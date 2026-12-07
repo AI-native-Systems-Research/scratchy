@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 
-@forward(workloads=[1, 2, 4, 8, 64, 128, 512, 1024, 2048, 4096])
+@forward(workloads=[1, 2, 4, 8, 64, 256, 512, 1024, 2048, 4096])
 def glm4_moe_lite():
     hidden_states = embed(input_ids, embed_tokens)
     for layer in range(num_hidden_layers):

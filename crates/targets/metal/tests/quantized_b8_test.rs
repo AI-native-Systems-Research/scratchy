@@ -167,6 +167,7 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
             // `MetalAffineQmmT::execute` routes b8 SplitK → Standard.
             let kernel = match pick_qmm_t_kernel(
                 m as u32,
+                std::num::NonZeroU32::new(m as u32).expect("rows"),
                 n as u32,
                 k as u32,
                 1,

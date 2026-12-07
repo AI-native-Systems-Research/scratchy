@@ -457,20 +457,36 @@ impl NaxDequant {
     /// overlaps: K = 1024 (16 steps) −0..−3% in every run; K = 704 (11 steps) swung
     /// between −3% and +1.2% across runs, so the loader keeps it.
     pub const PRODUCER_MIN_K_STEPS: u32 = 16;
-    /// The bucket from which the producer runs: the one whose every request has more than
-    /// 64 rows. Base M5, µs loader / producer at 128, 512 and 1024 rows: gpt-oss q
+    /// Rows of a bucket's smallest request from which the producer runs: more than two of its
+    /// 64-row tiles. Base M5, µs loader / producer at 128, 512 and 1024 rows: gpt-oss q
     /// 4096 x 2880 289 / 245, 927 / 840, 1829 / 1646; GLM-4.7-Flash o 2048 x 5120
     /// 261 / 255, 903 / 805, 1747 / 1569. At 64 rows it loses on the narrow shapes (GLM
-    /// q_a 768 x 2048 53 / 81), and the 64-row bucket keeps the loader.
-    pub const PRODUCER_MIN_M: u32 = 512;
+    /// q_a 768 x 2048 53 / 81), so a bucket a 65-row request runs in keeps the loader.
+    pub const PRODUCER_MIN_ROWS: u32 = 2 * NAX_QMM_TILE + 1;
+    /// Token x expert pairs of a bucket from which an expert GEMM's producer is measured to
+    /// win: below, the kernels run tens of microseconds and no ordering of the two separates
+    /// from the noise, so the loader runs there.
+    pub const PRODUCER_MIN_PAIRS: u32 = 2048;
 
-    /// The schedule for an `m × k` by `k × n` matmul: `Producer` only where it is
-    /// measured to beat MLX's loader, which runs everywhere else.
-    pub const fn for_shape(m: u32, n: u32, k: u32) -> Self {
-        if m >= Self::PRODUCER_MIN_M
-            && n.div_ceil(64) >= Self::PRODUCER_MIN_N_TILES
-            && k / 64 >= Self::PRODUCER_MIN_K_STEPS
-        {
+    /// Whether an `n`-column, `k`-deep matmul is wide and deep enough for the producer.
+    const fn tiles(n: u32, k: u32) -> bool {
+        n.div_ceil(64) >= Self::PRODUCER_MIN_N_TILES && k / 64 >= Self::PRODUCER_MIN_K_STEPS
+    }
+
+    /// The schedule for a `k`-deep, `n`-column matmul in a bucket whose smallest request has
+    /// `fewest_rows`: `Producer` only where it is measured to beat MLX's loader, which runs
+    /// everywhere else.
+    pub const fn for_shape(fewest_rows: std::num::NonZeroU32, n: u32, k: u32) -> Self {
+        if fewest_rows.get() >= Self::PRODUCER_MIN_ROWS && Self::tiles(n, k) {
+            Self::Producer
+        } else {
+            Self::Loader
+        }
+    }
+
+    /// The schedule for an expert GEMM over a bucket's `pairs` token x expert rows.
+    pub const fn for_pairs(pairs: u32, n: u32, k: u32) -> Self {
+        if pairs >= Self::PRODUCER_MIN_PAIRS && Self::tiles(n, k) {
             Self::Producer
         } else {
             Self::Loader
@@ -579,6 +595,7 @@ pub fn pick_qmm_t_split_k(m: u32, n: u32, k: u32, group_size: u32) -> u32 {
 /// the Standard qmm_t kernel instead.
 pub fn pick_qmm_t_kernel(
     m: u32,
+    fewest_rows: std::num::NonZeroU32,
     n: u32,
     k: u32,
     b: u32,
@@ -587,7 +604,9 @@ pub fn pick_qmm_t_kernel(
     is_nax: bool,
 ) -> QmmTKernel {
     let group_size = group.get();
-    if let QmmTBatchKernel::Nax(dequant) = pick_qmm_t_batch_kernel(m, n, k, group, is_nax) {
+    if let QmmTBatchKernel::Nax(dequant) =
+        pick_qmm_t_batch_kernel(m, fewest_rows, n, k, group, is_nax)
+    {
         return QmmTKernel::Nax(dequant);
     }
     // Split-K is instantiated for int4 codes alone: any other width takes the standard kernel.
@@ -625,6 +644,7 @@ impl From<QmmTBatchKernel> for QmmTKernel {
 /// the standard tile.
 pub fn pick_qmm_t_batch_kernel(
     m: u32,
+    fewest_rows: std::num::NonZeroU32,
     n: u32,
     k: u32,
     group: AffineGroupSize,
@@ -638,7 +658,7 @@ pub fn pick_qmm_t_batch_kernel(
     // so this threshold isn't normally reached.)
     const NAX_MIN_M: u32 = 32;
     match is_nax && m >= NAX_MIN_M && k.is_multiple_of(64) && group.nax().is_some() {
-        true => QmmTBatchKernel::Nax(NaxDequant::for_shape(m, n, k)),
+        true => QmmTBatchKernel::Nax(NaxDequant::for_shape(fewest_rows, n, k)),
         false => QmmTBatchKernel::Standard,
     }
 }
@@ -1962,6 +1982,7 @@ mod tests {
         // non-NAX SplitK/Standard routing.
         let k = pick_qmm_t_kernel(
             64,
+            std::num::NonZeroU32::new(64).expect("rows"),
             2048,
             2048,
             1,
@@ -1974,6 +1995,7 @@ mod tests {
         // B > 1 → always Standard
         let k = pick_qmm_t_kernel(
             64,
+            std::num::NonZeroU32::new(64).expect("rows"),
             2048,
             2048,
             2,
@@ -1986,6 +2008,7 @@ mod tests {
         // B == 1, splitk collapses to 1 → Standard
         let k = pick_qmm_t_kernel(
             512,
+            std::num::NonZeroU32::new(512).expect("rows"),
             2048,
             2048,
             1,
@@ -2076,31 +2099,51 @@ mod tests {
 
     #[test]
     fn nax_dequant_picks_the_producer_only_where_every_cutoff_holds() {
-        let (m, n, k) = (
-            NaxDequant::PRODUCER_MIN_M,
+        let rows = |r: u32| std::num::NonZeroU32::new(r).expect("rows");
+        let (fewest, n, k) = (
+            NaxDequant::PRODUCER_MIN_ROWS,
             64 * NaxDequant::PRODUCER_MIN_N_TILES,
             64 * NaxDequant::PRODUCER_MIN_K_STEPS,
         );
-        assert_eq!(NaxDequant::for_shape(m, n, k), NaxDequant::Producer);
-        assert_eq!(NaxDequant::for_shape(m - 64, n, k), NaxDequant::Loader);
-        assert_eq!(NaxDequant::for_shape(m, n - 64, k), NaxDequant::Loader);
-        assert_eq!(NaxDequant::for_shape(m, n, k - 64), NaxDequant::Loader);
         assert_eq!(
+            NaxDequant::for_shape(rows(fewest), n, k),
+            NaxDequant::Producer
+        );
+        assert_eq!(
+            NaxDequant::for_shape(rows(fewest - 1), n, k),
+            NaxDequant::Loader
+        );
+        assert_eq!(
+            NaxDequant::for_shape(rows(fewest), n - 64, k),
+            NaxDequant::Loader
+        );
+        assert_eq!(
+            NaxDequant::for_shape(rows(fewest), n, k - 64),
+            NaxDequant::Loader
+        );
+        let pairs = NaxDequant::PRODUCER_MIN_PAIRS;
+        assert_eq!(NaxDequant::for_pairs(pairs, n, k), NaxDequant::Producer);
+        assert_eq!(NaxDequant::for_pairs(pairs - 64, n, k), NaxDequant::Loader);
+        // The 512-row bucket: the producer's where its smallest request is past two tiles.
+        let pick = |fewest| {
             pick_qmm_t_kernel(
-                m,
+                512,
+                rows(fewest),
                 n,
                 k,
                 1,
                 AffineGroupSize::new(64).unwrap(),
                 AffineBits::new(4).unwrap(),
-                true
-            ),
-            QmmTKernel::Nax(NaxDequant::Producer)
-        );
+                true,
+            )
+        };
+        assert_eq!(pick(fewest), QmmTKernel::Nax(NaxDequant::Producer));
+        assert_eq!(pick(65), QmmTKernel::Nax(NaxDequant::Loader));
         // Gemma 4's router (128 outputs) stays on the loader at any length.
         assert_eq!(
             pick_qmm_t_kernel(
                 8192,
+                std::num::NonZeroU32::new(8192).expect("rows"),
                 128,
                 2816,
                 1,

@@ -185,6 +185,7 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
             // b4-only).
             let kernel = match pick_qmm_t_kernel(
                 m as u32,
+                std::num::NonZeroU32::new(m as u32).expect("rows"),
                 n as u32,
                 k as u32,
                 1,
@@ -348,6 +349,7 @@ fn qmm_t_b3_splitk_downgrades_to_standard() {
     ] {
         let kernel = pick_qmm_t_kernel(
             m,
+            std::num::NonZeroU32::new(m).expect("rows"),
             n,
             k,
             1,
