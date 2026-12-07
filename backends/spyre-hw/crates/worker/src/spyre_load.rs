@@ -121,6 +121,9 @@ fn adopt_from_owner(
             .alias_seg_from(owner, seg)
             .map_err(|e| format!("seg{seg} (resident {role:?}) alias failed: {e}"))?;
     }
+    borrower
+        .alias_scratch_from(owner)
+        .map_err(|e| format!("the scratch alias failed: {e}"))?;
     for (seg, image) in spill {
         borrower.write_seg_prefix(*seg, image).map_err(|e| {
             format!(
@@ -1460,14 +1463,14 @@ impl SpyreWorker {
                 // difference between this and the spilled tail below.
                 let bank_bytes: u64 = code.layout.weight_bank_bytes.iter().sum();
                 let seg_bytes = code.layout.segment_bytes;
+                // The owner's regions at the extent it allocates them ([`region_extent`]): the
+                // scratch at the world's arena, which every other session runs in.
+                //
+                // [`region_extent`]: scratchy_target_spyre::bundle_code::BundleLayout::region_extent
                 let non_kv_bytes: u64 = bank_bytes
-                    + seg_bytes
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| {
-                            *i != scratchy_target_spyre_card::superdsc_exec::SEG_KV.get()
-                        })
-                        .map(|(_, b)| *b)
+                    + (0..seg_bytes.len())
+                        .filter(|&i| i != scratchy_target_spyre_card::superdsc_exec::SEG_KV.get())
+                        .map(|i| code.layout.region_extent(i))
                         .sum::<u64>();
                 // ⛔⛔⛔ AND THE SPILLED WEIGHT TAIL IS CHARGED ONCE PER SESSION, NOT ONCE.
                 //
@@ -1510,13 +1513,17 @@ impl SpyreWorker {
                     let pc = prefill_code;
                     {
                         let weight = scratchy_target_spyre_card::superdsc_exec::SEG_WEIGHT.get();
-                        let kv = scratchy_target_spyre_card::superdsc_exec::SEG_KV.get();
+                        // Its own segments: every one a borrower allocates — the scratch it runs
+                        // in is the owner's arena, in either form.
                         let live: u64 = pc
                             .layout
                             .segment_bytes
                             .iter()
                             .enumerate()
-                            .filter(|(i, _)| *i != weight && *i != kv)
+                            .filter(|(i, _)| {
+                                scratchy_target_spyre::bundle_code::SessionRole::Borrower.holds(*i)
+                                    == scratchy_target_spyre::bundle_code::SegmentHold::Allocated
+                            })
                             .map(|(_, b)| *b)
                             .sum();
                         let spare: u64 = pc.layout.segment_bytes[weight]
@@ -1551,14 +1558,15 @@ impl SpyreWorker {
                 // second derivation of `prefill_m`). The prefix-capable prefill and the decode
                 // batch rungs build soft after the join and are charged for the same reason: their
                 // allocations are real whenever they succeed.
-                let seg_weight = scratchy_target_spyre_card::superdsc_exec::SEG_WEIGHT.get();
-                let seg_kv = scratchy_target_spyre_card::superdsc_exec::SEG_KV.get();
                 let non_resident =
                     |lay: &scratchy_target_spyre::bundle_code::BundleLayout<'static>| {
                         lay.segment_bytes
                             .iter()
                             .enumerate()
-                            .filter(|(i, _)| *i != seg_weight && *i != seg_kv)
+                            .filter(|(i, _)| {
+                                scratchy_target_spyre::bundle_code::SessionRole::Borrower.holds(*i)
+                                    == scratchy_target_spyre::bundle_code::SegmentHold::Allocated
+                            })
                             .map(|(_, b)| *b)
                             .sum::<u64>()
                     };
@@ -1783,8 +1791,6 @@ impl SpyreWorker {
                                     kv_dim,
                                     num_blocks,
                                 },
-                                &scratchy_target_spyre::bundle_code::RESIDENT_SEGMENTS
-                                    .map(|role| role.segment() as i64),
                                 prefill_consts,
                                 &anchor_pool,
                                 &spill_tids,
@@ -1914,7 +1920,6 @@ impl SpyreWorker {
                                                     kv_dim,
                                                     num_blocks,
                                                 },
-                                                &[1, 2],
                                                 rung_consts,
                                                 &rung_pool,
                                                 &rung_spill,
@@ -2034,7 +2039,6 @@ impl SpyreWorker {
                                                 kv_dim,
                                                 num_blocks,
                                             },
-                                            &[1, 2],
                                             scratchy_target_spyre_card::sdsc_runner::SessionConsts::of(
                                                 job.wiring,
                                             ),
@@ -2164,7 +2168,6 @@ impl SpyreWorker {
                                                     kv_dim,
                                                     num_blocks,
                                                 },
-                                                &[1, 2],
                                                 // The rung's own wiring: its model tables and its
                                                 // staged list, shipped beside its bundle.
                                                 scratchy_target_spyre_card::sdsc_runner::SessionConsts::of(

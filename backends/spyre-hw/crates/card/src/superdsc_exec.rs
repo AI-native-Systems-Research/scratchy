@@ -3155,8 +3155,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // the region is whole pages (`DevAddr::alloc`'s own granularity is not this law).
             // A segment that holds
             // weights (`WeightTail::holds_weights`: the weight segment and a spilled tail's slot)
-            // begins on an odd page ([`alloc_weight_region`]).
-            let bytes = self.segment_bytes[i];
+            // begins on an odd page ([`alloc_weight_region`]). The scratch segment's region is its
+            // world's arena ([`bundle::BundleLayout::region_extent`]), which every borrower's
+            // forwards run in.
+            let bytes = self.code.layout.region_extent(i);
             let region = if self.code.layout.weight_tail.holds_weights(i) {
                 alloc_weight_region(self.card, hold, bytes)
             } else {
@@ -3282,7 +3284,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             streamed[it.slot] = true;
         }
         let (mut first, mut later) = (Vec::new(), Vec::new());
-        for i in 0..NUM_SEGMENTS {
+        for (i, &is_streamed) in streamed.iter().enumerate().take(NUM_SEGMENTS) {
             if self.seg_borrowed[i] || (reserve_only && is_resident_seg(i)) {
                 continue;
             }
@@ -3290,7 +3292,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 self.seg_addr[i].as_ref().unwrap(),
                 format!("prepare: seg{i} zero fill"),
             );
-            match streamed[i] {
+            match is_streamed {
                 true => first.push(fill),
                 false => later.push(fill),
             }
@@ -6014,6 +6016,38 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         RankSeat::baked_window(self.code).map_err(|e| anyhow!("bundle {}: {e}", self.code.fp))
     }
 
+    /// ⭐ RUN THIS SESSION'S FORWARDS IN THE OWNER'S SCRATCH — the world's arena
+    /// ([`bundle::ScratchArena`]): the owner allocated its scratch segment at it
+    /// ([`bundle::BundleLayout::region_extent`]), and the bake proved every bundle of the world
+    /// fits inside it before it baked any. An intermediate is produced and consumed inside one
+    /// forward, so the region carries nothing from one session's forward to another's.
+    pub fn alias_scratch_from(&mut self, owner: &Executor<'a, '_, T>) -> Result<()> {
+        self.take_region(owner, scratchy_spyre_bundle::SCRATCH_SEGMENT.segment())
+    }
+
+    /// Point segment `i` at the owner's region, and mark it taken so this session's preamble
+    /// never H2Ds its own host shadow over the owner's live data. The one step both aliases end
+    /// in ([`Self::alias_seg_from`], [`Self::alias_scratch_from`]).
+    fn take_region(&mut self, owner: &Executor<'a, '_, T>, i: usize) -> Result<()> {
+        let src = owner.seg_addr[i]
+            .as_ref()
+            .ok_or_else(|| anyhow!("alias_seg(seg{i}): the owner has no region for it"))?;
+        // The rebuild can only express a single-chunk region (the same restriction every windowed
+        // transfer operates under). Refuse loudly rather than aliasing only the first chunk.
+        let c0 = src
+            .chunk0()
+            .filter(|_| src.is_single_chunk())
+            .ok_or_else(|| anyhow!("alias_seg(seg{i}): src region is MULTI-CHUNK — REFUSING"))?;
+        // Infallible by construction: `DevAddr::from_chunk` builds a descriptor value.
+        self.seg_addr[i] = Some(DevAddr::from_chunk(c0));
+        self.seg_aliased[i] = true;
+        debug!(
+            "[sdsc-superdsc] alias_seg(seg{i}): dst now SHARES src's region ({} B)",
+            c0.size.0
+        );
+        Ok(())
+    }
+
     pub fn alias_seg_from(&mut self, owner: &Executor<'a, '_, T>, seg: SegIdx) -> Result<()> {
         let i = seg.get();
         let (Some(dst), Some(src)) = (self.seg_addr[i].as_ref(), owner.seg_addr[i].as_ref()) else {
@@ -6059,21 +6093,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 bail!("alias_seg(seg{i}): '{nm}' placed in src but ABSENT in dst — REFUSING");
             }
         }
-        // The rebuild can only express a single-chunk region (the same restriction every windowed
-        // transfer operates under). Refuse loudly rather than aliasing only the first chunk.
-        let c0 = src
-            .chunk0()
-            .filter(|_| src.is_single_chunk())
-            .ok_or_else(|| anyhow!("alias_seg(seg{i}): src region is MULTI-CHUNK — REFUSING"))?;
-        // Infallible by construction: `DevAddr::from_chunk` builds a descriptor value.
-        self.seg_addr[i] = Some(DevAddr::from_chunk(c0));
-        // The borrowed segment is marked so this session's preamble can never H2D its own stale
-        // host shadow over the owner's live data.
-        self.seg_aliased[i] = true;
-        debug!(
-            "[sdsc-superdsc] alias_seg(seg{i}): dst now SHARES src's region ({} B)",
-            c0.size.0
-        );
+        self.take_region(owner, i)?;
         // ⭐⭐ AND THE WEIGHT SEGMENT'S EXTRA BANKS — because they ARE the weight segment. Aliasing
         // seg1 while leaving a bank pointing at this session's own (zero-filled) region would give
         // the borrower a working body and a suffix that reads zeros: an lm_head of zeros makes every

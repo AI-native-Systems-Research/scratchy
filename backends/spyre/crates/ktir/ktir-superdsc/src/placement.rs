@@ -129,6 +129,50 @@ pub enum WeightTail {
     Spilled { segment: u32, bytes: u64 },
 }
 
+/// ⭐ ONE SCRATCH REGION FOR A WHOLE WORLD — the largest [`SegRole::Intermediate`] extent any
+/// session of the world allocates, folded once over the world's sessions by the bake (`max`, never
+/// a sum) and stamped into every one of their layouts.
+///
+/// An intermediate is produced and consumed inside one forward (its role: lifetime-colored scratch,
+/// no host bind, no readback), and a world's forwards run one at a time on each card's queue, a
+/// step's host sends queued behind the previous step's compute. So every session of a world can run
+/// its forwards out of one region: the owner allocates it at this extent, every other session holds
+/// a placeholder and takes the owner's region. A world whose sessions each allocated their own paid
+/// the SUM — at gemma-4-26b's prompt ladder, 20 GB of a 96 GiB card for regions no two forwards
+/// ever used at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
+pub struct ScratchArena(u64);
+
+impl ScratchArena {
+    /// The arena that covers one session's intermediate extent.
+    pub const fn of_extent(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
+    /// The arena that covers every one of `extents` — each session's own intermediate extent.
+    pub fn covering(extents: impl IntoIterator<Item = u64>) -> Self {
+        extents
+            .into_iter()
+            .map(Self::of_extent)
+            .fold(Self::default(), Self::with)
+    }
+
+    /// Whether a session whose intermediate extent is `bytes` runs inside this arena.
+    pub const fn covers(self, bytes: u64) -> bool {
+        bytes <= self.0
+    }
+
+    /// The arena two worlds' sessions need together: the larger.
+    pub const fn with(self, other: ScratchArena) -> Self {
+        if self.0 >= other.0 { self } else { other }
+    }
+
+    /// The bytes.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
 impl WeightTail {
     /// ⭐ WHETHER SEGMENT `seg` HOLDS WEIGHTS — the weight segment, and the slot a spilled tail moved
     /// to. The one statement of which regions are weight regions: the bake's residency charges them
@@ -315,6 +359,12 @@ pub struct BundleLayout {
     /// ⭐ THE SEGMENT BUDGET'S VERDICT on the non-per-layer weight tail — see [`WeightTail`].
     #[serde(default)]
     pub weight_tail: WeightTail,
+    /// ⭐ THE SCRATCH REGION OF THE WORLD THIS LAYOUT RUNS IN — see [`ScratchArena`]. Stamped when
+    /// the bake places the world's pool, the same pass that places every session's KV pools, so
+    /// every layout a session launches carries its world's arena. A world fact, not this bundle's:
+    /// kept out of the bundle's own serialization.
+    #[serde(skip)]
+    pub world_scratch: ScratchArena,
     /// Matmul KERNEL weights → their device-tile [`RetileDescriptor`] (built ONLY via
     /// `DeviceTileLayout`, the same witness the per-core address uses). The PT array
     /// reads the device TILE layout `[out/64, in, 64]`, NOT the row-major flat bytes;
@@ -1061,6 +1111,9 @@ impl std::hash::Hash for BundleLayout {
             kv_bank_bytes,
             kv_block_banks: _,
             weight_tail,
+            // The world's fact, not this bundle's plan: the arena sizes the region a session
+            // allocates, and no program or placement of the bundle reads it.
+            world_scratch: _,
             kernel_weights,
             scalarmul_scales,
             weight_scale_folds,

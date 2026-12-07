@@ -2672,6 +2672,7 @@ fn layout_tokens<'b>(
         weight_bank_bytes,
         kv_bank_bytes,
         weight_tail,
+        world_scratch,
         places,
         kernel_weights,
         scalarmul_scales,
@@ -2684,6 +2685,21 @@ fn layout_tokens<'b>(
         step_bound_segs,
         resident_source_tids,
     } = l;
+    // ⛔ EVERY BUNDLE RUNS INSIDE ITS WORLD'S SCRATCH ARENA. A session that borrows the scratch
+    // launches its forwards in the owner's region, so a bundle whose final intermediate extent
+    // (every synthetic its emission minted included) passes the arena it was placed in would write
+    // past the owner's region on the card. Proved here, where the extents are final and every
+    // bundle the binary carries passes; a bundle placed in no world has no arena and fails too.
+    let scratch_seg = scratchy_target_spyre::bundle_code::SCRATCH_SEGMENT.segment();
+    assert!(
+        world_scratch.covers(segment_bytes[scratch_seg]),
+        "[spyre-superdsc] a bundle's scratch (seg{scratch_seg}) spans {} B, past the {} B arena of \
+         the world it was placed in — the world's pool fold read a narrower extent than the bundle \
+         emitted, or the bundle's session was placed in no world",
+        segment_bytes[scratch_seg],
+        world_scratch.get(),
+    );
+    let arena = proc_macro2::Literal::u64_unsuffixed(world_scratch.get());
     let segs = segment_bytes
         .iter()
         .map(|b| proc_macro2::Literal::u64_unsuffixed(*b));
@@ -2755,6 +2771,7 @@ fn layout_tokens<'b>(
             weight_bank_bytes: ::std::borrow::Cow::Borrowed(&[#(#wbanks),*]),
             kv_bank_bytes: ::std::borrow::Cow::Borrowed(&[#(#kvbanks),*]),
             weight_tail: #tail,
+            world_scratch: ::scratchy_target_spyre::bundle_code::ScratchArena::of_extent(#arena),
             places: __KPlaces::baked(&#places),
             kernel_weights: ::std::borrow::Cow::Borrowed(&#kws),
             scalarmul_scales: ::std::borrow::Cow::Borrowed(&[#(#scales),*]),
@@ -3809,8 +3826,9 @@ fn prove_one_kv_map(maps: impl IntoIterator<Item = (String, KvLayerMap)>) {
 trait PooledSession {
     /// What the session costs the card at `role` — `None` when its walk did not lower (its real pass fails the build).
     fn residency(&self, role: SessionRole) -> Option<Residency>;
-    /// The session at the bake's pool: its step's pages and every layout's pools.
-    fn place(&mut self, pool: PoolPages);
+    /// The session at the bake's pool: its step's pages and every layout's pools, and every layout
+    /// in its world's scratch arena.
+    fn place(&mut self, pool: PoolPages, scratch: scratchy_target_spyre::pool_pages::ScratchArena);
     /// Every placed walk's [`KvLayerMap`], each named — the ceiling's and every sweep rung's.
     /// Empty when the walk did not lower (its real pass fails the build).
     fn kv_maps(&self) -> Vec<(String, KvLayerMap)>;
@@ -3832,7 +3850,7 @@ impl<T: ktir_superdsc::collective::Tp> PooledSession for Declared<T> {
             &self.gk.paged,
         ))
     }
-    fn place(&mut self, pool: PoolPages) {
+    fn place(&mut self, pool: PoolPages, scratch: scratchy_target_spyre::pool_pages::ScratchArena) {
         for step in &mut self.gk.paged {
             *step = step.over_pool(pool);
         }
@@ -3840,6 +3858,7 @@ impl<T: ktir_superdsc::collective::Tp> PooledSession for Declared<T> {
             Ok((rolled, rungs)) => std::iter::once(rolled)
                 .chain(rungs.iter_mut().map(|(_, _, rung)| rung))
                 .try_for_each(|walk| {
+                    walk.layout.world_scratch = scratch;
                     scratchy_target_spyre::lower_subtile_tape_to_superdsc::place_kv_pools_at(
                         walk,
                         &self.gk.paged,
@@ -4007,16 +4026,13 @@ fn pool_world(
     context: ContextPages,
     serves: scratchy_target_spyre::pool_pages::Serves,
 ) -> PoolPages {
-    let pool = of_bake(
-        world
-            .iter()
-            .filter_map(|(role, s)| s.residency(*role))
-            .sum(),
-        context,
-        serves,
-    );
+    let residency: scratchy_target_spyre::pool_pages::Residency = world
+        .iter()
+        .filter_map(|(role, s)| s.residency(*role))
+        .sum();
+    let pool = of_bake(residency, context, serves);
     for (_, s) in world.iter_mut() {
-        s.place(pool);
+        s.place(pool, residency.scratch());
     }
     prove_one_kv_map(world.iter().flat_map(|(_, s)| s.kv_maps()));
     for (_, s) in world.iter() {
@@ -7668,7 +7684,7 @@ mod tests {
         use super::{PooledSession, pool_world};
         use ktir_superdsc::placement::BundleLayout;
         use scratchy_target_spyre::pool_pages::{
-            ContextPages, PoolPages, Residency, SessionRole, session_residency,
+            ContextPages, PoolPages, Residency, ScratchArena, SessionRole, session_residency,
         };
         use scratchy_target_spyre::wiring::{PagedStep, QueryExtent, RungCap, RungWidth};
         use std::cell::RefCell;
@@ -7679,6 +7695,7 @@ mod tests {
             step: PagedStep,
             asked: RefCell<Vec<SessionRole>>,
             places: u32,
+            scratch: ScratchArena,
         }
         impl Fake {
             fn at(&self, role: SessionRole) -> Residency {
@@ -7701,8 +7718,9 @@ mod tests {
                 self.asked.borrow_mut().push(role);
                 Some(self.at(role))
             }
-            fn place(&mut self, pool: PoolPages) {
+            fn place(&mut self, pool: PoolPages, scratch: ScratchArena) {
                 self.step = self.step.over_pool(pool);
+                self.scratch = scratch;
                 self.places += 1;
             }
             // A fake session lowers no walk, so it places no KV.
@@ -7751,6 +7769,7 @@ mod tests {
                 step: step(rows),
                 asked: RefCell::new(Vec::new()),
                 places: 0,
+                scratch: ScratchArena::default(),
             }
         };
         let roles = [
@@ -7786,6 +7805,12 @@ mod tests {
                 );
                 assert_eq!(s.places, 1, "each session is placed once");
                 assert_eq!(s.step.pages, pool, "every session runs at its world's pool");
+                let widest = sessions.iter().map(|w| w.layout.segment_bytes[0]);
+                assert_eq!(
+                    s.scratch,
+                    ScratchArena::covering(widest),
+                    "every session runs in its world's arena, its widest session's scratch"
+                );
             }
         };
         // One world: its own pool.

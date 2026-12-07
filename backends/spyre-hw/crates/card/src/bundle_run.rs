@@ -477,6 +477,10 @@ fn run_loaded(
         kv_bank_bytes: std::borrow::Cow::Owned(Vec::new()),
         // No weight tail to spill: a single-kernel bundle's parameters are one region each.
         weight_tail: scratchy_target_spyre::bundle_code::WeightTail::InPlace,
+        // A single-kernel bundle is a world of one session: its arena is its own scratch extent.
+        world_scratch: scratchy_target_spyre::bundle_code::ScratchArena::of_extent(
+            segment_bytes[scratchy_target_spyre::bundle_code::SCRATCH_SEGMENT.segment()],
+        ),
         places: places.into(),
         kernel_weights: std::borrow::Cow::Owned(Vec::new()),
         // The producer's scalar registry. `layout::for_node` fills it for an rmsnorm epsilon or a

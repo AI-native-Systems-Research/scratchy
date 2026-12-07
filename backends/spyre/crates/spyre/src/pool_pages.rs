@@ -25,7 +25,7 @@ use ktir_superdsc::sdsc_abstract::SchedulerBlockTokens;
 
 /// The context's pages and the pool's pages — each one type, beside the scheduler's block.
 pub use ktir_superdsc::sdsc_abstract::{ContextPages, PoolPages};
-pub use scratchy_spyre_bundle::{SegmentHold, SessionRole};
+pub use scratchy_spyre_bundle::{SCRATCH_SEGMENT, ScratchArena, SegmentHold, SessionRole};
 
 /// ⭐ THE CARD'S BUDGET — the tensor memory a session's pools are sized within: the card
 /// generation's own tensor memory at the serving step's utilization fraction. A newtype, not
@@ -121,19 +121,29 @@ impl PageBytes {
 /// ⭐ THE SESSION'S RESIDENCY — what a session costs the card per page count: the bytes that
 /// sit whatever the pool ([`Self::fixed`]) and the bytes one more page costs
 /// ([`Self::page`]). Read off the bake's own layout by [`session_residency`]; two sessions'
-/// residencies add ([`impl Add`]) to the residency their pages cost together.
+/// residencies add ([`impl Add`]) to the residency their pages cost together — their own bytes
+/// summed, their scratch covered by one arena ([`ScratchArena`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Residency {
-    /// The bytes that sit whatever the pool's page count.
-    fixed: FixedBytes,
+    /// The bytes the sessions allocate for themselves, whatever the pool's page count.
+    own: FixedBytes,
+    /// The scratch arena the sessions' owner allocates for all of them.
+    scratch: ScratchArena,
     /// The bytes one more page costs.
     page: PerPageBytes,
 }
 
 impl Residency {
-    /// The bytes that sit whatever the pool's page count.
+    /// The bytes that sit whatever the pool's page count: the sessions' own, and the one scratch
+    /// region their owner allocates at its arena ([`SegmentHold::alloc_bytes`], the card's rule).
     pub const fn fixed(self) -> FixedBytes {
-        self.fixed
+        FixedBytes::new(self.own.get() + SegmentHold::Allocated.alloc_bytes(self.scratch.get()))
+    }
+
+    /// The scratch arena the sessions' owner allocates — the largest intermediate extent any of
+    /// them launches.
+    pub const fn scratch(self) -> ScratchArena {
+        self.scratch
     }
 
     /// The bytes one more page costs.
@@ -152,7 +162,8 @@ impl Add for Residency {
     type Output = Residency;
     fn add(self, rhs: Residency) -> Residency {
         Residency {
-            fixed: FixedBytes::new(self.fixed().get() + rhs.fixed().get()),
+            own: FixedBytes::new(self.own.get() + rhs.own.get()),
+            scratch: self.scratch.with(rhs.scratch),
             page: PerPageBytes::new(self.page().get() + rhs.page().get()),
         }
     }
@@ -163,7 +174,8 @@ impl std::iter::Sum for Residency {
     fn sum<I: Iterator<Item = Residency>>(sessions: I) -> Residency {
         sessions.fold(
             Residency {
-                fixed: FixedBytes::new(0),
+                own: FixedBytes::new(0),
+                scratch: ScratchArena::default(),
                 page: PerPageBytes::new(0),
             },
             Add::add,
@@ -274,9 +286,13 @@ pub fn pools_page_bytes(pools: &[crate::wiring::KvPool]) -> PerPageBytes {
 /// the ceiling and every sweep rung; [`BundleLayout::segment_extents`] covers every declared
 /// synthetic), plus every extra weight bank.
 /// - The OWNER allocates the weights and their banks, and its pool is its pages, so its KV segment
-///   is charged per page.
-/// - A BORROWER pays a placeholder for each resident segment and each bank it aliases. Its spilled
-///   weight tail sits in its own non-resident segment, so it is its own.
+///   is charged per page. Its scratch is its world's arena, charged once for the world.
+/// - A BORROWER pays a placeholder for each segment it takes from the owner
+///   ([`scratchy_spyre_bundle::BORROWED_SEGMENTS`]) and each bank it aliases. Its spilled weight
+///   tail sits in its own intermediate colour, so it is its own.
+///
+/// Every session states its scratch extent ([`Residency::scratch`]), so the world's sum covers its
+/// widest session's.
 ///
 /// The per-page bytes are the pool's page ([`pools_page_bytes`]), paid by the owner alone because
 /// every borrower aliases its pool, plus one row pool page
@@ -293,6 +309,7 @@ pub fn session_residency<'a>(
     steps: &[crate::wiring::PagedStep],
 ) -> Residency {
     let (kv_seg, weight_seg) = (SegRole::Kv.segment(), SegRole::Weight.segment());
+    let scratch_seg = SCRATCH_SEGMENT.segment();
     let extents = crate::lower_subtile_tape_to_superdsc::session_segment_bytes(
         ceiling.segment_extents(),
         rungs.into_iter().map(BundleLayout::segment_extents),
@@ -301,9 +318,12 @@ pub fn session_residency<'a>(
     let mut fixed: u64 = extents
         .into_iter()
         .enumerate()
-        .map(|(seg, extent)| match (seg == kv_seg, role.holds(seg)) {
+        .map(|(seg, extent)| match (seg, role.holds(seg)) {
             // The pool this session allocates is its pages, charged per page below.
-            (true, SegmentHold::Allocated) => 0,
+            (seg, SegmentHold::Allocated) if seg == kv_seg => 0,
+            // The scratch this session allocates is its world's arena, charged once for the
+            // world ([`Residency::fixed`]).
+            (seg, SegmentHold::Allocated) if seg == scratch_seg => 0,
             (_, hold) if ceiling.weight_tail.holds_weights(seg) => hold.weight_region_bytes(extent),
             (_, hold) => hold.alloc_bytes(extent),
         })
@@ -324,7 +344,8 @@ pub fn session_residency<'a>(
         page += crate::wiring::KV_ROW_POOL_PAGE_BYTES;
     }
     Residency {
-        fixed: FixedBytes::new(fixed),
+        own: FixedBytes::new(fixed),
+        scratch: ScratchArena::covering([extents[scratch_seg]]),
         page: PerPageBytes::new(page),
     }
 }
@@ -433,9 +454,11 @@ mod tests {
         let pool = within(CardBudget::new(4096 + 100 * 1024 + 512), fixed, page);
         assert_eq!(pool.get(), 100, "the 512-byte remainder is dropped");
         let residency = Residency {
-            fixed,
+            own: FixedBytes::new(0),
+            scratch: ScratchArena::covering([4096]),
             page: PerPageBytes::new(1024),
         };
+        assert_eq!(residency.fixed(), fixed);
         assert_eq!(residency.at(pool), 4096 + 100 * 1024);
         let pool = within(CardBudget::new(4096 + 250 * 1024), fixed, page);
         assert_eq!(pool.get(), 250);
@@ -619,14 +642,15 @@ mod tests {
             a(8192) + w(weights) + a(400) + a(256) + a(256) + a(0) + w(bank) - 2 * run + grow
         );
         assert_eq!(o.page().get(), pool_page + run);
+        // A borrower holds the scratch as a placeholder too, and states the arena it needs.
         assert_eq!(
             r.fixed().get(),
-            a(16384) + ph + ph + a(400) + a(256) + a(256) + a(4096) + ph - 2 * run + grow
+            a(16384) + ph + ph + ph + a(400) + a(256) + a(256) + a(4096) + ph - 2 * run + grow
         );
         assert_eq!(r.page().get(), run);
         assert_eq!(
             b.fixed().get(),
-            a(12288) + ph + ph + a(400) + a(256) + a(256) + a(0) + ph
+            a(12288) + ph + ph + ph + a(400) + a(256) + a(256) + a(0) + ph
         );
         assert_eq!(b.page().get(), 0);
         let all = o + r + b;
@@ -634,9 +658,11 @@ mod tests {
             all.fixed().get() < 2 * weights,
             "the weights and their bank are charged once"
         );
+        assert_eq!(all.scratch(), ScratchArena::covering([16384]));
         assert_eq!(
             all.fixed().get(),
-            o.fixed().get() + r.fixed().get() + b.fixed().get()
+            o.fixed().get() + r.fixed().get() + b.fixed().get() - a(8192) - a(12288),
+            "the world's scratch is one arena, its widest session's"
         );
         assert_eq!(
             all.page().get(),

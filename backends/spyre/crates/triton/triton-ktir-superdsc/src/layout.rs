@@ -755,6 +755,9 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
         kv_block_banks: Default::default(),
         // No spilled tail, for the same reason: every parameter is its own region.
         weight_tail: WeightTail::InPlace,
+        // One kernel's bundle is placed in no world of sessions: its launch is a world of one,
+        // whose arena the card's runner states from the final extents (`bundle_run`).
+        world_scratch: Default::default(),
         // No matmul KERNEL re-tile descriptors. These are built ONLY from a `DeviceTileLayout`
         // witness so the shim's re-tile and the emitter's per-core address read one layout; an
         // entry invented here would be a second, unwitnessed layout. `Program::Matmul` on a

@@ -1721,6 +1721,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         kv_bank_bytes,
         kv_block_banks,
         weight_tail,
+        // Placed in no world yet: the bake's pool placement stamps the world's arena when it
+        // places the session's pools, and the token emission proves the bundle fits it.
+        world_scratch: Default::default(),
         kernel_weights: std::collections::BTreeMap::new(),
         scalarmul_scales,
         weight_scale_folds: weight_scale_folds
@@ -8030,6 +8033,9 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
         // as its own column; the placements below already name every pool's bank.
         kv_block_banks: _,
         weight_tail,
+        // ⭐ THE WORLD'S SCRATCH ARENA — stamped by the pool's placement, carried verbatim: what
+        // a session that allocates the scratch allocates it at.
+        world_scratch,
         kernel_weights,
         scalarmul_scales,
         weight_scale_folds,
@@ -8172,6 +8178,7 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
         weight_bank_bytes: std::borrow::Cow::Owned(weight_bank_bytes.clone()),
         kv_bank_bytes: std::borrow::Cow::Owned(kv_bank_bytes.clone()),
         weight_tail: *weight_tail,
+        world_scratch: *world_scratch,
         places: bundle::Places::from(places),
         kernel_weights: std::borrow::Cow::Owned(
             kernel_weights

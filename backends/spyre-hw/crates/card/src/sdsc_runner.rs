@@ -390,12 +390,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     }
 
     /// [`new`](Self::new) for a session whose WEIGHTS come from another session by alias — every
-    /// rung of the prefill and decode width ladders. It binds no weight: each `borrowed` segment is
-    /// declared dead-on-arrival before prepare, so prepare gives it a placeholder and skips its
-    /// H2D. The caller MUST [`alias_seg_from`](Self::alias_seg_from) every listed segment
-    /// immediately after this returns — a borrowed segment left un-aliased holds ONLY the
-    /// placeholder, so a failed alias must be fatal for this session, never a warning that leaves
-    /// it on a stub.
+    /// rung of the prefill and decode width ladders. It binds no weight: each segment a borrower
+    /// takes from the owner ([`scratchy_spyre_bundle::BORROWED_SEGMENTS`]) is declared
+    /// dead-on-arrival before prepare, so prepare gives it a placeholder and skips its H2D.
+    ///
+    /// The caller MUST adopt the owner's regions immediately after this returns — a borrowed
+    /// segment left un-aliased holds ONLY the placeholder, so a failed alias must be fatal for this
+    /// session, never a warning that leaves it on a stub.
     ///
     /// It binds its own constants all the same ([`SessionConsts`]). The sampler's staged tables are
     /// SOURCES placed in the ACTIVATION segment, which is never aliased (each session's seg3 is
@@ -407,7 +408,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         cards: &'c PerRank<T, crate::runtime::CardRuntime<'a, T>>,
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
         dims: SessionDims,
-        borrowed: &[i64],
         consts: SessionConsts<'_>,
         // ⛔ THE POOL'S OWN TABLES, FOR A SESSION WHOSE ATTENTION READS THEM. They are NOT covered by
         // `borrowed`: the pool statics are placed as an INTERMEDIATE colour segment
@@ -423,7 +423,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
             cards,
             code,
             dims,
-            borrowed,
             consts,
             pool_statics,
             spilled_tail,
@@ -441,7 +440,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         cards: &'c PerRank<T, crate::runtime::CardRuntime<'a, T>>,
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
         dims: SessionDims,
-        borrowed: &[i64],
         consts: SessionConsts<'_>,
         pool_statics: &[(u32, &'static scratchy_target_spyre::const_image::ConstImage)],
         spilled_tail: &[u32],
@@ -455,7 +453,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                 consts,
                 pool_statics,
             },
-            borrowed,
+            &scratchy_spyre_bundle::BORROWED_SEGMENTS,
             spilled_tail,
         )
     }
@@ -472,6 +470,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     /// `consts` — the prefill wiring's own ([`SessionConsts`]). The general mint puts the
     /// sampler's staged tables in EVERY prefill rung too, and they sit in the session's own seg3
     /// (never aliased), so the anchor stages its own copy exactly as a borrowing rung does.
+    ///
+    /// The SCRATCH is the one segment it does not reserve: its forwards run in the owner's arena
+    /// like every other session's ([`scratchy_spyre_bundle::SCRATCH_SEGMENT`]), and the arena — the
+    /// world's widest scratch, which the anchor's own usually is — is allocated once, by the owner,
+    /// ahead of its weights.
     pub fn new_reserving(
         cards: &'c PerRank<T, crate::runtime::CardRuntime<'a, T>>,
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
@@ -490,7 +493,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                 consts,
                 pool_statics,
             },
-            &[],
+            &[scratchy_spyre_bundle::SCRATCH_SEGMENT],
             spilled_tail,
         )
     }
@@ -504,7 +507,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
         dims: SessionDims,
         staged: Staged<'_, T>,
-        borrowed: &[i64],
+        borrowed: &[scratchy_target_spyre::lower_subtile_tape_to_superdsc::SegRole],
         spilled_tail: &[u32],
     ) -> Result<Self> {
         let mut sess = Self::build_inner(cards, code, dims, staged, borrowed, spilled_tail)?;
@@ -523,7 +526,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
         dims: SessionDims,
         staged: Staged<'_, T>,
-        borrowed: &[i64],
+        borrowed: &[scratchy_target_spyre::lower_subtile_tape_to_superdsc::SegRole],
         // The spilled weight tail's tids — the ONE resident slice the layout cannot state: the
         // spill is a load-time copy decision (a weight whose slot also holds an m-dependent
         // intermediate color cannot be aliased, so `adopt_from_owner` copies it into this
@@ -593,7 +596,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                 );
                 // BORROWED segments must be declared BEFORE prepare — afterwards the full region is already
                 // allocated and transferred, so the flag would be a silent no-op (the executor refuses).
-                for &seg in borrowed {
+                for role in borrowed {
+                    let seg = role.segment() as i64;
                     let s = SegIdx::checked(seg)
                         .ok_or_else(|| anyhow!("mark_borrowed: segment {seg} out of range"))?;
                     exec.mark_borrowed(s)?;
@@ -1051,6 +1055,14 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         // Rank r aliases the owner's rank r: both sessions are one executor per rank of `T`.
         for (r, e) in self.ranks.iter_mut() {
             e.alias_seg_from(owner.ranks.get(r), s)?;
+        }
+        Ok(())
+    }
+
+    /// Every rank runs its forwards in the owner's rank's scratch ([`Executor::alias_scratch_from`]).
+    pub fn alias_scratch_from(&mut self, owner: &SuperDscSession<'a, '_, T>) -> Result<()> {
+        for (r, e) in self.ranks.iter_mut() {
+            e.alias_scratch_from(owner.ranks.get(r))?;
         }
         Ok(())
     }
