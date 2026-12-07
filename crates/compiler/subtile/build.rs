@@ -63,18 +63,15 @@ fn emit_config_geometry() {
             .unwrap_or_else(|e| panic!("scratchy-subtile: cannot read {}: {e}", dir.display()))
             .filter_map(Result::ok)
             .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            // Only a model config declares geometry: the arch's declarations, drift files and
+            // checkpoint quantization copies are not models.
+            .filter(|p| scratchy_forward_compiler_frontend::hf_config::ConfigFile::is_model(p))
             .collect();
         files.sort();
         for path in files {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            // `weights.json` is the weight manifest, `quantizations.json` the preset list, and
-            // `*.overrides.json` a drift overlay — none of the three is a model.
-            if matches!(stem, "weights" | "quantizations") || stem.ends_with(".overrides") {
-                continue;
-            }
             let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
                 panic!("scratchy-subtile: cannot read {}: {e}", path.display())
             });

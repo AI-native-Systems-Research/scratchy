@@ -9040,13 +9040,7 @@ mod tests {
                 let path = entry.expect("config entry").path();
                 if path.is_dir() {
                     walk(&path, out);
-                } else if path.extension().is_some_and(|e| e == "json")
-                    && !matches!(
-                        path.file_name().and_then(|n| n.to_str()),
-                        Some("arch.json") | Some("quantizations.json") | Some("weights.json")
-                    )
-                    && !path.to_string_lossy().ends_with(".overrides.json")
-                {
+                } else if crate::hf_config::ConfigFile::is_model(&path) {
                     out.push(path);
                 }
             }
@@ -9879,15 +9873,20 @@ mod fingerprint_tests {
     use super::*;
     use crate::fixtures::{arch_configs, config_of, dsl_of, fuf_of, fuf_of_ast, variant_of};
 
-    /// The three fp8 checkpoints' layer-0 and layer-3 tensors, from their safetensors headers
-    /// (`tests/fixtures/fp8_checkpoint_layer_dtypes.json`): each resolves to fp8 iff the header
-    /// stores it F8_E4M3. A tensor that is a model weight's own reads `storage_format_for_weight`;
-    /// one inside a MoE bundle (a router's projection, an expert's) reads its bundle's format, unless
-    /// an `ignore` entry names its module, the way a target's loader must read each bundle tensor.
-    /// Only a Linear's `.weight` is ever quantized (compressed-tensors `targets: ["Linear"]`).
+    /// Each fp8 checkpoint's checked-in `quantization_config` (its
+    /// `<stem>-fp8-dynamic-per-channel.checkpoint-quantization.json`, verbatim by
+    /// `config::tests::every_checkpoint_quantization_copy_is_its_pinned_checkpoints`) against that
+    /// checkpoint's safetensors headers at its pinned revision
+    /// (`tests/fixtures/fp8_checkpoint_layer_dtypes.json`): a tensor a compiled weight loads is
+    /// fp8 iff the header stores it F8_E4M3. A tensor that is a model weight's own reads
+    /// `storage_format_for_weight`; one inside a MoE bundle (a router's projection, an expert's)
+    /// reads its bundle's format, unless an `ignore` entry names its module, the way a target's
+    /// loader must read each bundle tensor. Only a Linear's `.weight` is ever quantized
+    /// (compressed-tensors `targets: ["Linear"]`). A tensor no compiled weight loads (the MTP
+    /// head, the vision tower) is BF16 wherever an entry names it.
     #[test]
     fn fp8_storage_follows_each_checkpoints_header() {
-        use crate::quantization::{StorageFormat, ignore_entry_matches, storage_format_for_weight};
+        use crate::quantization::{StorageFormat, storage_format_for_weight};
         use scratchy_subtile::handoff::{BUNDLE_PREFIX_REWRITES, PER_EXPERT_TENSOR_LEAVES};
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/fp8_checkpoint_layer_dtypes.json");
@@ -9903,12 +9902,16 @@ mod fingerprint_tests {
             let model = variant_of(arch, stem, "fp8-dynamic-per-channel")
                 .unwrap_or_else(|| panic!("{stem}: the declared fp8 preset was refused"));
             let ignore = &model.quantization.as_ref().unwrap().modules_to_not_convert;
+            let names = |dotted: &str, module: &str| {
+                (ignore.iter()).any(|e| e.names(dotted, || module.to_string()))
+            };
             let (program, fuf) = fuf_of(arch, &model);
-            // Each layer-0/3 weight's checkpoint prefix (a bundle's as its tensors sit on disk).
+            // Each layer-0/3 and whole-model weight's checkpoint prefix (a bundle's as its tensors
+            // sit on disk).
             let mut weights: Vec<(String, String, StorageFormat)> = Vec::new();
             for input in fuf.nodes.iter().flat_map(|n| &n.inputs) {
                 if let crate::fuf::FufInput::Weight { id, index, storage } = input
-                    && matches!(index.map(|i| i.0), Some(0 | 3))
+                    && matches!(index.map(|i| i.0), None | Some(0 | 3))
                 {
                     let prefix =
                         safetensors_prefix(program.weight_naming(), &model.arch, *id, *index);
@@ -9923,14 +9926,26 @@ mod fingerprint_tests {
             }
             let tensors = fixture["models"][stem]["tensors"].as_object().unwrap();
             assert!(tensors.len() > 20, "{stem}: the fixture's layers 0 and 3");
-            let mut experts = 0;
-            for (name, dtype) in tensors {
-                // The loader reads HF's `model.language_model.` decoder under ours.
-                let name = name.replace("model.language_model.", "language_model.model.");
-                let (prefix, dotted, fmt) = (weights.iter())
+            let (mut experts, mut loaded, mut unloaded) = (0, 0, 0);
+            for (on_disk, dtype) in tensors {
+                // The loader reads a tensor under its other spelling too (HF's
+                // `model.language_model.` decoder under ours).
+                let name = scratchy_tensors::safetensors_alias(on_disk).unwrap_or(on_disk.clone());
+                let Some((prefix, dotted, fmt)) = (weights.iter())
                     .filter(|(p, ..)| name == *p || name.starts_with(&format!("{p}.")))
                     .max_by_key(|(p, ..)| p.len())
-                    .unwrap_or_else(|| panic!("{stem}: no model weight loads {name}"));
+                else {
+                    // Every decoder layer's tensor is some compiled weight's.
+                    assert!(
+                        !name.starts_with("language_model.model.layers."),
+                        "{stem}: no model weight loads {name}"
+                    );
+                    assert_eq!(dtype, "BF16", "{stem}: {on_disk} is loaded by no weight");
+                    let module = on_disk.strip_suffix(".weight").unwrap_or(on_disk);
+                    unloaded += usize::from(names("", module));
+                    continue;
+                };
+                loaded += 1;
                 let leaf = name[prefix.len()..].trim_start_matches('.');
                 let fp8 = match leaf {
                     "" | "weight" => matches!(fmt, StorageFormat::Fp8 { .. }),
@@ -9946,10 +9961,8 @@ mod fingerprint_tests {
                             assert!(expert_leaves.contains(&leaf.as_str()), "{stem}: {name}");
                             experts += 1;
                         }
-                        let (role, module) = (format!("{dotted}.{sub}"), format!("{prefix}.{sub}"));
                         matches!(fmt, StorageFormat::Fp8 { .. })
-                            && !(ignore.iter())
-                                .any(|e| ignore_entry_matches(e, &role, || module.clone()))
+                            && !names(&format!("{dotted}.{sub}"), &format!("{prefix}.{sub}"))
                     }
                 };
                 assert_eq!(
@@ -9963,6 +9976,12 @@ mod fingerprint_tests {
                 experts,
                 if arch == "qwen3-5" { 0 } else { 6 },
                 "{stem}'s expert tensors"
+            );
+            // Every part of the fixture is reached: the decoder's tensors through the compiled
+            // weights, the MTP head's and the vision tower's through `ignore` alone.
+            assert!(
+                loaded > 25 && unloaded > 5,
+                "{stem}: {loaded} loaded, {unloaded} named by `ignore` alone"
             );
         }
     }
@@ -10199,14 +10218,7 @@ mod fingerprint_tests {
             let mut n = 0;
             for e in std::fs::read_dir(&dir).expect("arch configs") {
                 let path = e.expect("entry").path();
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                if !name.ends_with(".json")
-                    || ["arch.json", "quantizations.json", "weights.json"].contains(&name)
-                    || name.ends_with(".overrides.json")
-                {
+                if !crate::hf_config::ConfigFile::is_model(&path) {
                     continue;
                 }
                 let stem = path.file_stem().unwrap().to_string_lossy().to_string();

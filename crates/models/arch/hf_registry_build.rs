@@ -46,7 +46,7 @@
 //! cost is never paid and the registry is simply emitted empty.
 
 use rayon::prelude::*;
-use scratchy_forward_compiler_macro::{QuantMethod, QuantizationConfig};
+use scratchy_forward_compiler_macro::{ConfigFile, QuantMethod, QuantizationConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -284,8 +284,8 @@ fn stem_compiled(stem: &str, arch: &str) -> bool {
 /// This arch's compiled configs grouped as `model_type -> {shape}` — scoped to
 /// configs whose `<stem>` feature is actually part of THIS build, not every
 /// config checked into the arch's directory (an arch dir holds every
-/// size/variant; only some are compiled). Skips
-/// `quantizations.json`/`weights.json` (not model configs).
+/// size/variant; only some are compiled). Reads the model configs and their
+/// drift files ([`ConfigFile`]), nothing else.
 ///
 /// Keyed by `model_type` because that field IS the Hub's own architecture-family
 /// tag, and one scratchy arch directory can hold configs that declare different
@@ -305,19 +305,13 @@ fn compiled_variants(arch: &str, configs_dir: &Path) -> BTreeMap<String, BTreeSe
     };
     for entry in rd.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if matches!(file_name, "quantizations.json" | "weights.json") {
-            continue;
-        }
-        let stem = file_name
-            .strip_suffix(".overrides.json")
-            .or_else(|| file_name.strip_suffix(".json"))
-            .unwrap_or(file_name);
+        let stem = match ConfigFile::of(file_name) {
+            Some(ConfigFile::Model(stem) | ConfigFile::Overrides(stem)) => stem,
+            _ => continue,
+        };
         if !stem_compiled(stem, arch) {
             continue;
         }

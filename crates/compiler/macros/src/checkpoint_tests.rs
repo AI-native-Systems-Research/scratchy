@@ -525,12 +525,7 @@ fn every_model(carrier: &str) -> Vec<ModelParams> {
     let model_configs = |dir: &Path| -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = (std::fs::read_dir(dir).into_iter().flatten().flatten())
             .map(|e| e.path())
-            .filter(|p| {
-                let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                n.ends_with(".json")
-                    && !n.ends_with(".overrides.json")
-                    && !matches!(n, "weights.json" | "quantizations.json" | "arch.json")
-            })
+            .filter(|p| crate::hf_config::ConfigFile::is_model(p))
             .collect();
         paths.sort();
         paths

@@ -34,7 +34,10 @@ pub use owned_tensor::OwnedTensor;
 pub use raw_mem::RawGpuMem;
 pub use rotary_facts::RopeTheta;
 pub use tensor::{GpuTensor, TensorView};
-pub use weight_path::{layer_weight_path_with_root, vision_block_weight_path};
+pub use weight_path::{
+    SAFETENSORS_PREFIX_ALIASES, layer_weight_path_with_root, safetensors_alias,
+    vision_block_weight_path,
+};
 pub use weight_source::WeightSource;
 
 /// The stream a weight load queues its host→device copies on. No backend
