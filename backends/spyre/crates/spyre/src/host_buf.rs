@@ -247,6 +247,13 @@ impl HostBuf {
     pub fn page_prefix(&self, staged: usize) -> &[u8] {
         &self.mapped()[..pages_of(staged)]
     }
+
+    /// The mapping's first byte, as a pointer — no reference to the buffer is made, so threads
+    /// that each hold a disjoint range of it (the boot reader's arena) reach their own bytes
+    /// without any of them borrowing the whole. Its `len` bytes from here are the buffer's.
+    pub fn base(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
 }
 
 impl std::ops::Deref for HostBuf {

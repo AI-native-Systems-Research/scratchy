@@ -2,14 +2,15 @@
 //! ⭐ THE BOOT READER — the read plan's windows ([`BootPlan`]) read once each, in plan order, from
 //! the checkpoint's files into host windows every card's boot stream shares.
 //!
-//! A window is read into its own buffer, walked by every rank that reads it ([`WeightStream`])
-//! and dropped when the last of them is past it. The bytes the process holds at once are the
-//! reads in flight and the windows a slower card has yet to walk, within [`READ_BUDGET_BYTES`].
-//! The reads go through the page cache: a checkpoint already cached is read from memory, and one
-//! that is not is read from the filesystem once, every byte of it, whatever the cache can keep.
-//! A source that is not a file view (a buffer the load built) is a window already in hand.
+//! A window is read into the reader's one arena ([`Arena`]), mapped once when the reader starts,
+//! walked by every rank that reads it ([`WeightStream`]), each holding it by a [`Lease`], and its
+//! bytes are free again when the last lease drops. The bytes the process holds at once are the
+//! arena: the reads in flight and the windows a slower card has yet to walk. The reads go through
+//! the page cache: a checkpoint already cached is read from memory, and one that is not is read
+//! from the filesystem once, every byte of it, whatever the cache can keep. A source that is not a
+//! file view (a buffer the load built) is a window already in hand, and takes no arena bytes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -20,9 +21,9 @@ use crate::boot_walk::{DeviceStep, PlayedWalk, SourceElement, Window};
 use crate::bundle_code::collective::{PerRank, World};
 use crate::host_buf::HostBuf;
 
-/// The source bytes the reader may hold at once — reads in flight and windows not yet walked by
-/// every rank — a hand-tuned constant, sized to the boot's peak-RSS target. A window larger than
-/// the budget is read alone.
+/// The source bytes the reader holds at once — its arena: reads in flight and windows not yet
+/// walked by every rank — a hand-tuned constant, sized to the boot's peak-RSS target. A plan
+/// whose largest file window is larger gets an arena of that window ([`Arena::new`]).
 pub const READ_BUDGET_BYTES: usize = 96 << 20;
 
 /// The reads in flight — measured on the card's network filesystem (the checkpoint end to end,
@@ -42,47 +43,50 @@ enum Source {
     },
 }
 
-/// One window's bytes once read: the read's buffer, or the bytes in hand.
-enum Held {
-    Read(HostBuf),
-    Memory(Arc<HostBytes>),
+/// ⭐ THE READ ARENA — every file window's bytes, in one mapping made once when the reader
+/// starts and returned when it drops. A window holds the arena bytes its placement gives it
+/// ([`Shared::place`]) from its read until its last lease drops; no two windows that hold bytes
+/// at once hold the same byte, so its read writes its own bytes and its leases read them with no
+/// other window's thread touching them. The arena is only ever reached through
+/// [`HostBuf::base`]: no reference to the whole of it is ever made.
+struct Arena {
+    buf: HostBuf,
 }
 
-/// ⭐ ONE WINDOW AS A STREAM HOLDS IT — its source elements' bytes, kept alive while held.
-#[derive(Clone)]
-pub struct ReadWindow {
-    held: Arc<Held>,
-    elems: Range<usize>,
-    elem: usize,
-}
-
-impl ReadWindow {
-    /// The window as the walk reads it: its source elements from its first on.
-    pub fn window(&self) -> Window<'_> {
-        let len = self.elems.len() * self.elem;
-        let bytes = match &*self.held {
-            Held::Read(buf) => &buf[..len],
-            Held::Memory(b) => {
-                let at = self.elems.start * self.elem;
-                &b.as_slice()[at..at + len]
-            }
-        };
-        Window::new(self.elems.start, bytes)
+impl Arena {
+    /// `budget` bytes ([`READ_BUDGET_BYTES`] for a boot), or the largest of `windows` when that is
+    /// larger — so every window fits the arena alone.
+    fn new(budget: usize, windows: impl Iterator<Item = usize>) -> std::io::Result<Self> {
+        let len = windows.fold(budget, usize::max);
+        HostBuf::zeroed(len)
+            .map(|buf| Self { buf })
+            .map_err(|e| std::io::Error::other(format!("the read arena: {e}")))
     }
+}
+
+/// Where a window's bytes are while it is held: its arena bytes, or its bytes of a source in hand.
+enum Place {
+    Arena(Range<usize>),
+    InHand(Arc<HostBytes>, Range<usize>),
+}
+
+/// A window as the reader takes it: its file's bytes `at`, read into its arena bytes, or a
+/// window in hand already.
+enum Admitted<'s> {
+    Read {
+        file: &'s std::fs::File,
+        at: u64,
+        bytes: Range<usize>,
+    },
+    InHand(Place),
 }
 
 /// One window's state in the reader.
 enum Slot {
-    /// Not read yet.
+    /// Not ready yet: not taken, or taken and being read.
     Waiting,
-    /// A read is in flight.
-    Reading,
-    /// Read: its bytes, the budget they hold, and the ranks still to walk it.
-    Ready {
-        win: ReadWindow,
-        bytes: usize,
-        left: u32,
-    },
+    /// Read: its place, and the ranks still to walk it.
+    Ready { place: Place, left: u32 },
     /// Every rank that reads it is past it.
     Done,
 }
@@ -90,7 +94,11 @@ enum Slot {
 struct State {
     slots: Vec<Slot>,
     next: usize,
-    held: usize,
+    /// The windows that hold arena bytes, in read order, with their bytes — the oldest's start
+    /// is where the arena's free bytes end. A window keeps its bytes here until it and every
+    /// older one are done, so a window done early never frees bytes an older one still sits
+    /// beside.
+    live: VecDeque<(usize, Range<usize>)>,
     failed: Option<String>,
 }
 
@@ -98,6 +106,7 @@ struct Shared {
     /// Per window, in read order: its weight's source and its source elements.
     windows: Vec<(usize, Range<usize>, u32)>,
     sources: Vec<Source>,
+    arena: Arena,
     state: Mutex<State>,
     turn: Condvar,
 }
@@ -107,67 +116,91 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The bytes a window's read holds: its elements', or nothing for bytes in hand.
-    fn cost(&self, k: usize) -> usize {
-        let (w, elems, _) = &self.windows[k];
-        match &self.sources[*w] {
-            Source::File { elem, .. } => elems.len() * elem,
-            Source::Memory { .. } => 0,
-        }
+    /// ⭐ THE ARENA'S PLACEMENT LAW — `len` bytes at the arena's next free bytes in read order:
+    /// just past the newest live window, or from the arena's start when they would cross its
+    /// end, and never over the oldest live window's. `None` while they do not fit yet: a live
+    /// window has to leave first. The live windows' bytes are one run (or two, wrapped), so the
+    /// free bytes past the newest one up to the oldest one are every byte a new window may take.
+    fn place(&self, s: &State, len: usize) -> Option<Range<usize>> {
+        let cap = self.arena.buf.len();
+        let (Some((_, oldest)), Some((_, newest))) = (s.live.front(), s.live.back()) else {
+            return Some(0..len);
+        };
+        let (head, tail) = (oldest.start, newest.end);
+        let start = match head < tail {
+            // The live bytes run head..tail: the free ones are past tail, then before head.
+            true if tail + len <= cap => tail,
+            true if len <= head => 0,
+            // Wrapped: the free bytes run tail..head.
+            false if tail + len <= head => tail,
+            true | false => return None,
+        };
+        Some(start..start + len)
     }
 
-    /// Read window `k`.
-    fn read(&self, k: usize) -> Result<ReadWindow, String> {
-        use std::os::unix::fs::FileExt;
+    /// Window `k` as the reader takes it, once the arena has its bytes (`None` until then).
+    fn admit<'s>(&'s self, s: &State, k: usize) -> Option<Admitted<'s>> {
         let (w, elems, _) = &self.windows[k];
         match &self.sources[*w] {
             Source::File { file, offset, elem } => {
-                let at = *offset + (elems.start * *elem) as u64;
-                let mut buf = HostBuf::zeroed(elems.len() * *elem)
-                    .map_err(|e| format!("a read window: {e}"))?;
-                file.read_exact_at(&mut buf, at)
-                    .map_err(|e| format!("a read at byte {at}: {e}"))?;
-                Ok(ReadWindow {
-                    held: Arc::new(Held::Read(buf)),
-                    elems: elems.clone(),
-                    elem: *elem,
-                })
+                self.place(s, elems.len() * elem)
+                    .map(|bytes| Admitted::Read {
+                        file,
+                        at: *offset + (elems.start * elem) as u64,
+                        bytes,
+                    })
             }
-            Source::Memory { bytes, elem } => Ok(ReadWindow {
-                held: Arc::new(Held::Memory(Arc::clone(bytes))),
-                elems: elems.clone(),
-                elem: *elem,
-            }),
+            Source::Memory { bytes, elem } => Some(Admitted::InHand(Place::InHand(
+                Arc::clone(bytes),
+                elems.start * elem..elems.end * elem,
+            ))),
         }
     }
 
-    /// A reading thread: take the next window when the budget admits it, read it, hand it over.
+    /// File bytes `at` read into arena bytes `bytes`.
+    fn read(&self, file: &std::fs::File, at: u64, bytes: &Range<usize>) -> Result<(), String> {
+        use std::os::unix::fs::FileExt;
+        // SAFETY: `bytes` is a window's placement inside the arena's mapping — no other held
+        // window's bytes meet it, and no lease of it exists before it is ready — so this read is
+        // the only reach of these bytes.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.arena.buf.base().add(bytes.start), bytes.len())
+        };
+        file.read_exact_at(dst, at)
+            .map_err(|e| format!("a read at byte {at}: {e}"))
+    }
+
+    /// A reading thread: take the next window once the arena has its bytes, read it, hand it over.
     fn reader(&self) {
         loop {
-            let (k, bytes) = {
+            let (k, admitted) = {
                 let mut s = self.state();
                 loop {
                     if s.failed.is_some() || s.next == s.slots.len() {
                         return;
                     }
-                    let bytes = self.cost(s.next);
-                    if s.held == 0 || s.held + bytes <= READ_BUDGET_BYTES {
-                        let k = s.next;
+                    let k = s.next;
+                    if let Some(admitted) = self.admit(&s, k) {
                         s.next += 1;
-                        s.held += bytes;
-                        s.slots[k] = Slot::Reading;
-                        break (k, bytes);
+                        if let Admitted::Read { bytes, .. } = &admitted {
+                            s.live.push_back((k, bytes.clone()));
+                        }
+                        break (k, admitted);
                     }
                     s = self.turn.wait(s).unwrap_or_else(PoisonError::into_inner);
                 }
             };
-            let read = self.read(k);
+            let read = match admitted {
+                Admitted::Read { file, at, bytes } => {
+                    self.read(file, at, &bytes).map(|()| Place::Arena(bytes))
+                }
+                Admitted::InHand(place) => Ok(place),
+            };
             let mut s = self.state();
             match read {
-                Ok(win) => {
+                Ok(place) => {
                     s.slots[k] = Slot::Ready {
-                        win,
-                        bytes,
+                        place,
                         left: self.windows[k].2,
                     }
                 }
@@ -187,13 +220,24 @@ pub struct BootReader {
 
 impl BootReader {
     /// Start reading `plan`'s windows, each weight's source (boot order) its `sources` entry and
-    /// its elements `elem` bytes wide. A file view's file is opened once.
+    /// its elements `elem` bytes wide, into an arena of [`READ_BUDGET_BYTES`]. A file view's file
+    /// is opened once.
     ///
     /// # Errors
-    /// An open the filesystem refuses, or a thread the host will not start.
+    /// An open the filesystem refuses, the arena's mapping, or a thread the host will not start.
     pub fn start<T: World>(
         plan: &BootPlan<T>,
         sources: Vec<(HostBytes, usize)>,
+    ) -> std::io::Result<Self> {
+        Self::start_in(plan, sources, READ_BUDGET_BYTES)
+    }
+
+    /// [`Self::start`] into an arena of `budget` bytes, or of the largest file window when that
+    /// is larger.
+    fn start_in<T: World>(
+        plan: &BootPlan<T>,
+        sources: Vec<(HostBytes, usize)>,
+        budget: usize,
     ) -> std::io::Result<Self> {
         let mut files: HashMap<Arc<Path>, Arc<std::fs::File>> = HashMap::new();
         let mut open = |path: &Path| -> std::io::Result<Arc<std::fs::File>> {
@@ -228,15 +272,25 @@ impl BootReader {
             .iter()
             .map(|w| (w.weight(), w.elems(), w.readers()))
             .collect();
+        let arena = Arena::new(
+            budget,
+            windows
+                .iter()
+                .filter_map(|(w, elems, _)| match &sources[*w] {
+                    Source::File { elem, .. } => Some(elems.len() * elem),
+                    Source::Memory { .. } => None,
+                }),
+        )?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 slots: windows.iter().map(|_| Slot::Waiting).collect(),
                 next: 0,
-                held: 0,
+                live: VecDeque::new(),
                 failed: None,
             }),
             windows,
             sources,
+            arena,
             turn: Condvar::new(),
         });
         let threads = (0..READS_IN_FLIGHT)
@@ -250,17 +304,39 @@ impl BootReader {
         Ok(Self { shared, threads })
     }
 
-    /// Window `k`, once read.
-    fn acquire(&self, k: usize) -> Result<ReadWindow, String> {
+    /// Window `k`, once read, held by one rank until the lease drops.
+    fn acquire(&self, k: usize) -> Result<Lease<'_>, String> {
         let mut s = self.shared.state();
         loop {
             if let Some(e) = &s.failed {
                 return Err(e.clone());
             }
             match &s.slots[k] {
-                Slot::Ready { win, .. } => return Ok(win.clone()),
+                Slot::Ready { place, .. } => {
+                    let bytes = match place {
+                        // SAFETY: `r` is the window's placement inside the arena's mapping, read
+                        // and ready; its bytes are written again only once every lease of it has
+                        // dropped (`release`), and this lease borrows them no longer than itself.
+                        Place::Arena(r) => unsafe {
+                            std::slice::from_raw_parts(
+                                self.shared.arena.buf.base().add(r.start),
+                                r.len(),
+                            )
+                        },
+                        // SAFETY: the source's bytes live in `Shared` as long as the reader does.
+                        Place::InHand(b, r) => unsafe {
+                            std::slice::from_raw_parts(b.as_slice().as_ptr().add(r.start), r.len())
+                        },
+                    };
+                    return Ok(Lease {
+                        reader: self,
+                        k,
+                        first: self.shared.windows[k].1.start,
+                        bytes,
+                    });
+                }
                 Slot::Done => return Err(format!("read window {k} is already released")),
-                Slot::Waiting | Slot::Reading => {}
+                Slot::Waiting => {}
             }
             s = self
                 .shared
@@ -270,21 +346,49 @@ impl BootReader {
         }
     }
 
-    /// One rank is past window `k`: the last one returns its bytes to the budget.
+    /// One rank is past window `k`: the last one frees it, and the arena's oldest done windows
+    /// return their bytes.
     fn release(&self, k: usize) {
         let mut s = self.shared.state();
-        let freed = match &mut s.slots[k] {
-            Slot::Ready { left, bytes, .. } => {
+        let last = match &mut s.slots[k] {
+            Slot::Ready { left, .. } => {
                 *left -= 1;
-                (*left == 0).then_some(*bytes)
+                *left == 0
             }
-            Slot::Waiting | Slot::Reading | Slot::Done => None,
+            Slot::Waiting | Slot::Done => false,
         };
-        if let Some(bytes) = freed {
+        if last {
             s.slots[k] = Slot::Done;
-            s.held -= bytes;
+            while let Some(&(old, _)) = s.live.front()
+                && matches!(s.slots[old], Slot::Done)
+            {
+                s.live.pop_front();
+            }
             self.shared.turn.notify_all();
         }
+    }
+}
+
+/// ⭐ ONE RANK'S HOLD OF ONE READ WINDOW — its bytes, borrowed from the reader for as long as the
+/// lease lives; dropping it is the rank's release ([`BootReader::release`]), so no window's bytes
+/// are reachable past its last reader.
+pub struct Lease<'r> {
+    reader: &'r BootReader,
+    k: usize,
+    first: usize,
+    bytes: &'r [u8],
+}
+
+impl Lease<'_> {
+    /// The window as the walk reads it: its source elements from its first on.
+    pub fn window(&self) -> Window<'_> {
+        Window::new(self.first, self.bytes)
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        self.reader.release(self.k);
     }
 }
 
@@ -446,16 +550,16 @@ impl WeightFeed {
 }
 
 /// ⭐ ONE RANK'S STREAM OF ONE WEIGHT — its walk played over its pieces of the plan, device bytes
-/// asked for in ascending order ([`Self::fill`]): each piece's window is acquired when the stream
-/// reaches it and released when the stream moves past it, so a window leaves the reader the
-/// moment its last rank is done with it.
+/// asked for in ascending order ([`Self::fill`]): each piece's window is leased when the stream
+/// reaches it and the lease dropped when the stream moves past it, so a window leaves the reader
+/// the moment its last rank is done with it.
 pub struct WeightStream<'r> {
     reader: &'r BootReader,
     walk: PlayedWalk<'r>,
     pieces: &'r [Piece],
-    /// The piece the stream is in, and its window while held.
+    /// The piece the stream is in, and the window it holds.
     at: usize,
-    held: Option<(usize, ReadWindow)>,
+    held: Option<Lease<'r>>,
     /// A device row cut by a fill's edge, walked whole once.
     row: Vec<u8>,
 }
@@ -477,21 +581,6 @@ impl<'r> WeightStream<'r> {
         self.walk.walk().device_bytes()
     }
 
-    /// The window piece `p` reads, held — the previous one released when it differs.
-    fn window_of(&mut self, p: usize) -> Result<Option<ReadWindow>, String> {
-        let Some(k) = self.pieces[p].window() else {
-            return Ok(None);
-        };
-        match &self.held {
-            Some((h, win)) if *h == k => return Ok(Some(win.clone())),
-            Some((h, _)) => self.reader.release(*h),
-            None => {}
-        }
-        let win = self.reader.acquire(k)?;
-        self.held = Some((k, win.clone()));
-        Ok(Some(win))
-    }
-
     /// Device bytes `bytes` into `out` (exactly their length), at or past the previous fill's end.
     ///
     /// # Errors
@@ -505,8 +594,21 @@ impl<'r> WeightStream<'r> {
                 self.at += 1;
             }
             let piece = self.pieces[self.at].rows();
-            let win = self.window_of(self.at)?;
-            let win = win.as_ref().map_or(Window::new(0, &[]), ReadWindow::window);
+            // The piece's window, held — the previous lease dropped first when it differs, so
+            // its bytes are back in the arena before this one waits on them.
+            let win = match self.pieces[self.at].window() {
+                None => Window::new(0, &[]),
+                Some(k) => {
+                    let lease = match self.held.take() {
+                        Some(held) if held.k == k => held,
+                        held => {
+                            drop(held);
+                            self.reader.acquire(k)?
+                        }
+                    };
+                    self.held.insert(lease).window()
+                }
+            };
             let dst = &mut out[pos - bytes.start..];
             if !pos.is_multiple_of(rb) || bytes.end - pos < rb {
                 // A row the fill's edge cuts: walked whole, the cut part copied.
@@ -524,15 +626,6 @@ impl<'r> WeightStream<'r> {
             }
         }
         Ok(())
-    }
-}
-
-impl Drop for WeightStream<'_> {
-    /// The stream's last window returns when the stream ends.
-    fn drop(&mut self) {
-        if let Some((k, _)) = self.held.take() {
-            self.reader.release(k);
-        }
     }
 }
 
@@ -575,6 +668,18 @@ mod tests {
     /// over the whole source — each window read once, the budget never exceeded.
     #[test]
     fn every_rank_streams_the_whole_walk_from_one_read() {
+        streams_every_rank(READ_BUDGET_BYTES);
+    }
+
+    /// The same streams through the smallest arena the placement law allows — the largest
+    /// window — so the arena wraps and every read waits for older windows' bytes: a placement
+    /// over a live window's bytes would corrupt a walk the comparison sees.
+    #[test]
+    fn every_rank_streams_the_whole_walk_through_a_wrapping_arena() {
+        streams_every_rank(1);
+    }
+
+    fn streams_every_rank(budget: usize) {
         let bf16 = DeviceStep::Sen16 { fold: None };
         let weights = vec![
             gemm(1024, 8192, SourceShard::Cols, DeviceStep::Fp8),
@@ -632,7 +737,7 @@ mod tests {
             sources,
             walks,
         } = bound;
-        let reader = BootReader::start(plan, sources).unwrap();
+        let reader = BootReader::start_in(plan, sources, budget).unwrap();
         std::thread::scope(|scope| {
             for r in ranks::<W>() {
                 let (reader, walks, srcs) = (&reader, &walks, &srcs);
@@ -658,7 +763,7 @@ mod tests {
         });
         let s = reader.shared.state();
         assert!(s.failed.is_none(), "{:?}", s.failed);
-        assert_eq!(s.held, 0, "every window returned");
+        assert!(s.live.is_empty(), "every window returned");
         assert!(s.slots.iter().all(|x| matches!(x, Slot::Done)));
     }
 
