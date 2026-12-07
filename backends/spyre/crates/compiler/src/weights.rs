@@ -116,6 +116,72 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
     (quote! { #struct_tokens #bindings }, struct_affine_rows)
 }
 
+/// One launch source the weight binding stages: the field it binds, whether it is the field's
+/// scale, which tensor of a multi-tensor bundle field, and whether it is a gemm's operand.
+pub(crate) struct WeightSource {
+    pub id: WeightId,
+    pub index: Option<scratchy_subtile::handoff::UnrollIndex>,
+    pub is_scale: bool,
+    /// `None` for the field's own primary tensor, `Some(..)` for a tensor of a MULTI-TENSOR
+    /// bundle.
+    pub bundle_tensor: Option<scratchy_subtile::handoff::BundleTensor>,
+    pub is_gemm: bool,
+}
+
+/// ⭐ THE SOURCES THE WEIGHT BINDING STAGES, ONCE — per source of `lowered`, the weight it binds,
+/// or `None` for a source that binds no weight. The binding (`superdsc_weights`) names a field
+/// for each, and the bake walks each onto the card (its boot traversal), so the two stage the
+/// same set.
+///
+/// A source's gemm-ness decides its staged orientation, and is read here, from the tape: a
+/// per-channel fp8 `weight_scale` is 2-D on disk and is NOT a gemm operand, so a rank test would
+/// mis-orient it. A plain source is a gemm's when a `MatmulTile` reads it as operand 1. A bundle
+/// tensor's gemm-ness is the tensor's own fact: an expansion op never sits at those positions
+/// (its matmuls are `ExpertMatmul`/`RouterLogits`, their weight operands elsewhere), and a gemm
+/// bundle tensor (the router's `[E,hidden]` projection, the experts' `[E·out,in]` codes) is
+/// staged by the same on-disk-`[n,k]`-verbatim + device-width contract every other gemm weight
+/// is — the flag its own `BundleTensor::is_gemm_operand()` states, the same fact the JSON
+/// manifest emits for the same source.
+pub(crate) fn weight_sources<E: scratchy_subtile::handoff::EmbedState>(
+    lowered: &scratchy_subtile::handoff::LoweredDecode<E>,
+) -> Vec<Option<WeightSource>> {
+    let gemm_operands: std::collections::HashSet<usize> = lowered
+        .input
+        .ops
+        .iter()
+        .filter(|od| matches!(od.op, SubOp::MatmulTile { .. }))
+        .filter_map(|od| match od.inputs.get(1) {
+            Some(InputRef::Ext(e)) => Some(*e),
+            _ => None,
+        })
+        .collect();
+    lowered
+        .bindings()
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let (id, index, is_scale, bundle_tensor) = match b {
+                SourceBinding::Weight { id, index } => (WeightId(*id), *index, false, None),
+                SourceBinding::WeightScale { id, index } => (WeightId(*id), *index, true, None),
+                SourceBinding::BundleTensor { id, index, tensor } => {
+                    (WeightId(*id), *index, false, Some(*tensor))
+                }
+                _ => return None,
+            };
+            Some(WeightSource {
+                id,
+                index,
+                is_scale,
+                bundle_tensor,
+                is_gemm: match bundle_tensor {
+                    Some(t) => t.is_gemm_operand(),
+                    None => gemm_operands.contains(&i),
+                },
+            })
+        })
+        .collect()
+}
+
 /// Emit `superdsc_weights(&Weights) -> Vec<(u32, GpuTensor)>` — the id → FIELD
 /// binding, as generated code.
 ///
@@ -172,34 +238,18 @@ fn emit_weight_bindings(
         }
     }
 
-    // Which externals are a GEMM's operand-1 — the fact that decides staged
-    // shape orientation. Computed HERE, from the tape, because it cannot be
-    // recovered downstream: a per-channel fp8 `weight_scale` is 2-D on disk
-    // and is NOT a gemm operand, so a rank test would mis-orient it.
-    let gemm_operands: std::collections::HashSet<usize> = lowered
-        .input
-        .ops
-        .iter()
-        .filter(|od| matches!(od.op, SubOp::MatmulTile { .. }))
-        .filter_map(|od| match od.inputs.get(1) {
-            Some(InputRef::Ext(e)) => Some(*e),
-            _ => None,
-        })
-        .collect();
-
     let mut arms: Vec<proc_macro2::TokenStream> = Vec::new();
-    for (i, b) in lowered.bindings().iter().enumerate() {
-        // Which tensor inside the field the source binds — `None` for the field's own
-        // primary tensor, `Some(..)` for a tensor of a MULTI-TENSOR bundle.
-        let mut bundle_tensor = None;
-        let (id, index, is_scale) = match b {
-            SourceBinding::Weight { id, index } => (WeightId(*id), *index, false),
-            SourceBinding::WeightScale { id, index } => (WeightId(*id), *index, true),
-            SourceBinding::BundleTensor { id, index, tensor } => {
-                bundle_tensor = Some(*tensor);
-                (WeightId(*id), *index, false)
-            }
-            _ => continue,
+    let mut impls: Vec<proc_macro2::TokenStream> = Vec::new();
+    for (i, source) in weight_sources(lowered).into_iter().enumerate() {
+        let Some(WeightSource {
+            id,
+            index,
+            is_scale,
+            bundle_tensor,
+            is_gemm,
+        }) = source
+        else {
+            continue;
         };
         let name = families.field_stem(id, index);
         let Some(expr) = access.get(&name) else {
@@ -284,24 +334,21 @@ fn emit_weight_bindings(
                 ));
             }
         };
-        // ⭐ A BUNDLE TENSOR'S GEMM-NESS IS THE TENSOR'S OWN FACT. `gemm_operands` reads
-        // `MatmulTile` operand-1 positions, which an expansion op never occupies — its matmuls are
-        // `ExpertMatmul`/`RouterLogits`, and their weight operands sit at other positions. A gemm
-        // bundle tensor (the router's `[E,hidden]` projection, the experts' `[E·out,in]` codes) is
-        // staged by the SAME on-disk-`[n,k]`-verbatim + device-width contract every other gemm
-        // weight is, so it must carry the flag its own `BundleTensor::is_gemm_operand()` states —
-        // the same fact the JSON manifest emits for the same source, so the two cannot disagree.
-        let is_gemm = match bundle_tensor {
-            Some(t) => t.is_gemm_operand(),
-            None => gemm_operands.contains(&i),
-        };
         let i = proc_macro2::Literal::u32_unsuffixed(i as u32);
+        impls.push(quote! {
+            impl ::scratchy_target_spyre::StagedSource<#i> for Weights {
+                fn bound(&self) -> ::anyhow::Result<::scratchy_target_spyre::BoundWeight> {
+                    let w = self;
+                    Ok(::scratchy_target_spyre::BoundWeight {
+                        id: #i,
+                        tensor: #tensor,
+                        is_gemm: #is_gemm,
+                    })
+                }
+            }
+        });
         arms.push(quote! {
-            out.push(::scratchy_target_spyre::BoundWeight {
-                id: #i,
-                tensor: #tensor,
-                is_gemm: #is_gemm,
-            });
+            <Weights as ::scratchy_target_spyre::StagedSource<#i>>::bound(w)?
         });
     }
 
@@ -342,14 +389,15 @@ fn emit_weight_bindings(
         ///
         /// Generated: each entry NAMES a field, so a source the struct cannot
         /// satisfy fails to compile here rather than failing to resolve a
-        /// string at model load.
-        #[allow(clippy::vec_init_then_push)]
+        /// string at model load. Each entry is its source's [`StagedSource`] impl.
+        ///
+        /// [`StagedSource`]: ::scratchy_target_spyre::StagedSource
         pub fn superdsc_weights(
             w: &Weights,
         ) -> ::anyhow::Result<::std::vec::Vec<::scratchy_target_spyre::BoundWeight>> {
-            let mut out = ::std::vec::Vec::new();
-            #(#arms)*
-            Ok(out)
+            Ok(::std::vec![#(#arms),*])
         }
+
+        #(#impls)*
     })
 }

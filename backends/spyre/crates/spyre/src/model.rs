@@ -51,6 +51,29 @@ impl BoundWeight {
     }
 }
 
+/// ⭐ ONE STAGED SOURCE'S BINDING, BY ITS SOURCE ID — the generated reach from a `Weights` value to
+/// the tensor that fills source `ID`. The struct emitter implements it for every source the
+/// binding stages, and every reader of a source's binding (the binding list, the boot) names this
+/// impl, so a source is bound once and a reader of a source the binding does not stage does not
+/// compile.
+pub trait StagedSource<const ID: u32> {
+    /// Source `ID`'s bound weight.
+    ///
+    /// # Errors
+    /// The field's own accessor's.
+    fn bound(&self) -> ::anyhow::Result<BoundWeight>;
+}
+
+/// The build's boot traversal and its weights' bound sources, in the traversal's order: one list
+/// the bake emits ([`SpyreWeights::superdsc_boot`]).
+#[cfg(feature = "boot-traversal")]
+pub struct BootBinding {
+    /// The boot traversal of the build's world.
+    pub traversal: &'static crate::boot_plan::BootTraversal<crate::bundle_code::collective::Build>,
+    /// Each of the traversal's weights' bound source, in its order.
+    pub sources: ::anyhow::Result<Vec<BoundWeight>>,
+}
+
 /// A loaded model's spyre surface. Every spyre-compiled arch's `Weights` implements it beside
 /// [`ScratchyWeights`]; each method answers from the ONE fingerprint-matched variant, so the
 /// bundle, the wiring and the weights can never come from two different variants.
@@ -90,6 +113,15 @@ pub trait SpyreWeights: ScratchyWeights {
     /// The per-model SHARDED WORLDS — one forward per tensor-parallel world the bake sharded
     /// this model for, beside the one-rank wiring [`Self::superdsc_wiring`] carries.
     fn superdsc_tp(&self) -> Option<&'static (dyn core::any::Any + Send + Sync)>;
+
+    /// The per-model BOOT TRAVERSAL of the build's world — every staged weight's walk onto every
+    /// card and the read plan over them ([`crate::boot_plan::BootTraversal`]), as the bake composed
+    /// it — with each of its weights' bound source, in the traversal's own order. The bake emits
+    /// the two from one list: each binding is that source's [`StagedSource`] impl, so a weight the
+    /// binding does not stage is a compile error in generated code. A bake that composes no
+    /// traversal fails the build.
+    #[cfg(feature = "boot-traversal")]
+    fn superdsc_boot(&self) -> BootBinding;
 
     /// The embedding table, for the host-side token gather.
     ///

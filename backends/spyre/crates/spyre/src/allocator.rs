@@ -59,13 +59,26 @@ pub enum HostBytes {
 /// never an anonymous mapping. That is what makes releasing a view's pages
 /// ([`HostBytes::release_resident`]) a loss of nothing: a released page faults
 /// back from the page cache, unchanged.
+/// The mapping covers the whole file from its first byte, so a view's offset into the mapping
+/// is its offset in the file ([`Shard::path`]): the boot reads a view's bytes from the file
+/// itself ([`crate::boot_read`]), never through the mapping.
 #[derive(Clone)]
-pub struct Shard(Arc<memmap2::Mmap>);
+pub struct Shard {
+    map: Arc<memmap2::Mmap>,
+    path: Arc<std::path::Path>,
+}
+
+impl Shard {
+    /// The file the mapping maps.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
 
 impl std::ops::Deref for Shard {
     type Target = memmap2::Mmap;
     fn deref(&self) -> &memmap2::Mmap {
-        &self.0
+        &self.map
     }
 }
 
@@ -122,33 +135,6 @@ impl HostBytes {
         v
     }
 
-    /// A pad's ONE door: the buffer widened to `new_len`, its tail born zero —
-    /// `Vec::resize(new_len, 0)`'s contract over every provenance. A `Mapped`
-    /// grows by `mremap` (the kernel moves the pages; no copy), an `Owned` by
-    /// the heap's own realloc, a `View` materializes first (the rewrite is the
-    /// transform's own law).
-    pub fn resized(self, new_len: usize) -> Result<HostBytes, crate::host_buf::HostBufError> {
-        match self {
-            HostBytes::Owned(mut v) => {
-                v.resize(new_len, 0);
-                Ok(HostBytes::Owned(v))
-            }
-            HostBytes::Mapped(mut m) => {
-                m.resize(new_len)?;
-                Ok(HostBytes::Mapped(m))
-            }
-            HostBytes::View {
-                backing,
-                offset,
-                len,
-            } => {
-                let mut copy = backing[offset..offset + len].to_vec();
-                copy.resize(new_len, 0);
-                Ok(HostBytes::Owned(copy))
-            }
-        }
-    }
-
     /// The bytes as an owned `Vec` — the consuming door at an ownership
     /// boundary. An `Owned` moves out, its bytes never copying; a `Mapped` and
     /// a `View` pay one copy, the carrier's own pages or keepalive leaving with
@@ -162,27 +148,6 @@ impl HostBytes {
                 offset,
                 len,
             } => backing[offset..offset + len].to_vec(),
-        }
-    }
-
-    /// The SAME bytes as another handle: a `View` clones its keepalive (free — the
-    /// backing is shared, never copied), an owned-outright value copies. THE
-    /// PER-RANK HANDLE OF A `Whole` SOURCE: every rank of a sharded world holds
-    /// all of it, so one backing serves every rank's handle and the copy is only
-    /// ever the non-mmap source's own.
-    pub fn shared_clone(&self) -> HostBytes {
-        match self {
-            HostBytes::Owned(v) => HostBytes::Owned(v.clone()),
-            HostBytes::Mapped(m) => HostBytes::Owned(m.to_vec()),
-            HostBytes::View {
-                backing,
-                offset,
-                len,
-            } => HostBytes::View {
-                backing: backing.clone(),
-                offset: *offset,
-                len: *len,
-            },
         }
     }
 
@@ -340,31 +305,19 @@ impl DeviceAllocator for SpyreAllocator {
 
     /// Hold the shard for the alias path. The store also keeps its own
     /// `Arc`s; this one is what makes an alias valid after `take` removes the
-    /// store's last reference to a tensor's `CpuTensorRef`.
-    ///
-    /// ⭐ AND DISPATCH THE PREFETCH THAT RIDES THE BRING-UP (the GPU target's own
-    /// `register_mmap` shape: background `pread`s). The view load's first
-    /// reader of the shard pages is staging, after the card join — on a
-    /// page-cache-cold boot that puts the whole checkpoint read on the boot
-    /// critical path. A sequential reader started here fills the page cache
-    /// while the bring-up runs, which is the overlap the load's old host copy
-    /// provided for free; see [`prefetch_shard`] for why the `madvise` hint
-    /// alone does not carry it on the card's network filesystem.
+    /// store's last reference to a tensor's `CpuTensorRef`, and its path is
+    /// what the card's boot reader opens to read the shard once, uncached
+    /// ([`crate::boot_read`]). Nothing reads the shard ahead: the page cache
+    /// holds no copy of a checkpoint the card boot reads past it.
     fn register_mmap(&self, path: &std::path::Path, mmap: Arc<memmap2::Mmap>) -> Result<()> {
         self.backings
             .lock()
             .expect("SpyreAllocator backings Mutex")
-            .push(Shard(mmap));
-        prefetch_shard(path);
+            .push(Shard {
+                map: mmap,
+                path: path.into(),
+            });
         Ok(())
-    }
-
-    /// The `madvise(MADV_WILLNEED)` half of the readahead — the hint every
-    /// kernel that honors it turns into readahead over the mapping. On the
-    /// card's network filesystem it is inert (measured: the mapping's pages
-    /// stay cold), which is why [`register_mmap`] dispatches the real reader.
-    fn prefault_mmap(&self, mmap: &memmap2::Mmap) {
-        will_need(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len());
     }
 
     unsafe fn alloc_and_copy_host(&mut self, src_host: *const u8, bytes: usize) -> Result<*mut u8> {
@@ -426,29 +379,6 @@ impl Drop for SpyreAllocator {
     }
 }
 
-/// `MADV_WILLNEED` over a mapping the store just opened — best-effort BY
-/// NATURE (it is an advice): a kernel that refuses it leaves the pages to
-/// fault on first read, exactly the behavior without the hint, which the
-/// refusal line names when it happens.
-#[cfg(target_os = "linux")]
-fn will_need(ptr: *mut std::ffi::c_void, mapped: usize) {
-    // SAFETY: `ptr`/`mapped` are the caller's live mapping (every caller
-    // passes a shard the store holds), and `madvise` reads only the VMA
-    // metadata.
-    unsafe {
-        if libc::madvise(ptr, mapped, libc::MADV_WILLNEED) != 0 {
-            let errno = std::io::Error::last_os_error();
-            tracing::debug!(
-                "MADV_WILLNEED refused ({errno}) — the shard's pages fault on first read"
-            );
-        }
-    }
-}
-
-/// Only Linux drives a card — elsewhere the store's pages fault on first read.
-#[cfg(not(target_os = "linux"))]
-fn will_need(_ptr: *mut std::ffi::c_void, _mapped: usize) {}
-
 /// `MADV_DONTNEED` over a mapping at the allocator's death — best-effort BY
 /// NATURE (it is an advice): the mapping's clean file pages return to the page
 /// cache, and a reader after the drop faults its page back. A kernel that
@@ -473,38 +403,6 @@ fn dont_need(ptr: *mut std::ffi::c_void, mapped: usize) {
 /// drop.
 #[cfg(not(target_os = "linux"))]
 fn dont_need(_ptr: *mut std::ffi::c_void, _mapped: usize) {}
-
-/// Read a registered shard sequentially, once, on a detached thread — the
-/// readahead the card's NFS owes the view load. `madvise`/`fadvise(WILLNEED)`
-/// are inert there (measured: pages stay cold behind the hint), and the view
-/// load's own first reader is staging, after the card join — so without this
-/// reader a client-cache-cold boot pays the checkpoint's network reads on the
-/// critical path, where the load's old host copy paid them under the bring-up.
-/// The thread is bounded by construction (it reads the file's own length once,
-/// then exits) and best-effort by nature: a failed or refused read leaves the
-/// pages to fault on demand in staging, exactly the behavior without it.
-fn prefetch_shard(path: &std::path::Path) {
-    let path = path.to_path_buf();
-    // A spawn refusal (thread exhaustion) is the same non-event as a refused
-    // read: the pages fault on demand.
-    let _ = std::thread::Builder::new()
-        .name("shard-prefetch".to_string())
-        .spawn(move || {
-            let Ok(mut file) = std::fs::File::open(&path) else {
-                return;
-            };
-            use std::io::Read;
-            // 8 MiB reads: whole RPCs on a network filesystem, not per-page
-            // round trips.
-            let mut buf = vec![0u8; 8 << 20];
-            loop {
-                match file.read(&mut buf) {
-                    Ok(0) | Err(_) => return,
-                    Ok(_) => {}
-                }
-            }
-        });
-}
 
 #[cfg(test)]
 mod tests {
@@ -613,25 +511,15 @@ mod tests {
         assert_eq!(view.as_slice(), &[10u8; 24]);
     }
 
-    /// The mapping provenance: born zero, read through the same door, widened
-    /// by the pad's one door with a born-zero tail, and copied — never
-    /// handle-shared — by `shared_clone`.
+    /// The mapping provenance: born zero, and written and read through the same
+    /// door.
     #[test]
-    fn a_mapped_carrier_reads_and_pads_and_copies() {
+    fn a_mapped_carrier_reads_what_it_was_written() {
         use crate::host_buf::HostBuf;
         let mut m = HostBytes::Mapped(HostBuf::zeroed(32).unwrap());
+        assert_eq!(m.as_slice(), &[0u8; 32]);
         m.make_owned().copy_from_slice(&[5u8; 32]);
         assert_eq!(m.as_slice(), &[5u8; 32]);
-
-        // The pad widens with a born-zero tail, keeping the provenance.
-        let widened = m.resized(64).unwrap();
-        assert_eq!(widened.len(), 64);
-        assert_eq!(&widened.as_slice()[..32], &[5u8; 32]);
-        assert_eq!(&widened.as_slice()[32..], &[0u8; 32]);
-
-        // An owned-outright value copies; the original keeps its bytes.
-        let copy = widened.shared_clone();
-        assert_eq!(copy.as_slice(), widened.as_slice());
     }
 
     /// The ownership boundary's consuming door: an `Owned` moves its own

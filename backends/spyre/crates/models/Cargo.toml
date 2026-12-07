@@ -21,6 +21,7 @@ spyre-lower = [
     "scratchy-target-spyre-compiler/spyre-lower",
     "scratchy-target-spyre/spyre-lower",
     "scratchy-target-spyre/prompt-ladders",
+    "scratchy-target-spyre/boot-traversal",
 ]
 # The device compile rides with `spyre-hw` alone: only its front writes launch groups onto the tape
 # (`superdsc_bake::tape()`), so only it links dxp (`scratchy-target-spyre-bake`) and reads the tape's

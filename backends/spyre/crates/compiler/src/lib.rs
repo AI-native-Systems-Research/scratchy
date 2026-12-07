@@ -176,6 +176,20 @@ impl TargetEmitter for Spyre {
         // These arms BIND the inner weights: the point is to reach real fields, which is why
         // this cannot be a lookup table in the worker.
         let superdsc_weight_arms = arms(&|model| quote! { #model::superdsc_weights(w) }, true);
+        // The boot traversal is the card bake's (`spyre-lower`), which states it beside the
+        // target's `boot-traversal`: the method exists exactly when the bake emits it.
+        let superdsc_boot_fn = if cfg!(feature = "spyre-lower") {
+            let superdsc_boot_arms = arms(&|model| quote! { #model::superdsc_boot(w) }, true);
+            quote! {
+                fn superdsc_boot(&self) -> ::scratchy_target_spyre::BootBinding {
+                    match self {
+                        #(#superdsc_boot_arms)*
+                    }
+                }
+            }
+        } else {
+            TokenStream::new()
+        };
         let superdsc_embed_arms = arms(&|model| quote! { #model::superdsc_embed(w) }, true);
         let rows = (cx.arch_rows)(quote! { ::scratchy_target_spyre::SpyreWeights });
         quote! {
@@ -214,6 +228,8 @@ impl TargetEmitter for Spyre {
                         #(#superdsc_tp_arms)*
                     })
                 }
+
+                #superdsc_boot_fn
 
                 fn superdsc_embed(
                     &self,

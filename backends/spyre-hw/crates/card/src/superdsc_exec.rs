@@ -35,6 +35,7 @@ use crate::runtime::{
 };
 use crate::step_stage::{PinnedSlot, Seat, SlotCard, StagedRun, StagedStep, StepPack, StepView};
 use scratchy_target_spyre::allocator::HostBytes;
+use scratchy_target_spyre::boot_read::WeightFeed;
 use scratchy_target_spyre::bundle_code::{
     self as bundle, KernelWeight, KvBank, NUM_SEGMENTS, Placement, SweptCols,
 };
@@ -880,9 +881,10 @@ pub(crate) fn flit_run(offset: bundle::FlitOffset, len: u64) -> (u64, u64) {
     )
 }
 
-/// The fill window step — the walk step of EVERY device-side zero fill, so `zero_seg` and
-/// `prepare`'s fills submit the same single-chunk window shapes (the window size only
-/// sets how many fill control blocks the walk submits; no host buffer rides the fill).
+/// The fill window step — the walk step of every device-side zero fill the host waits on, so
+/// `zero_seg` and `prepare`'s fills submit the same single-chunk window shapes (the window size
+/// only sets how many fill control blocks the walk submits; no host buffer rides the fill), and
+/// the bound of the boot ring's paced share ([`pace_step`]).
 const FILL_WINDOW: NonZeroU64 = match NonZeroU64::new(64 << 20) {
     Some(w) => w,
     None => unreachable!(),
@@ -891,21 +893,37 @@ const FILL_WINDOW: NonZeroU64 = match NonZeroU64::new(64 << 20) {
 /// ⭐ THE ONE ZERO-FILL WALK: [`DevAddr::windows`] at [`FILL_WINDOW`], so a multi-chunk
 /// (interleaved) region is filled chunk by chunk — every byte the region owns, none it does
 /// not — and each window is the single-chunk shape the fill control block resolves. Every
-/// device-side fill goes through here (`zero_seg`, `prepare`'s segment and bank fills); a
-/// second copy would drift from this one's window shape.
+/// device-side fill goes through here or its window-at-a-time form ([`fill_zero_windows`]);
+/// a second copy would drift from this one's window shape.
 fn fill_zero_walk(stream: &Stream<'_>, addr: &DevAddr, what: &str) -> Result<()> {
-    fill_zero_windows(stream, addr, what).collect()
+    fill_zero_windows(stream, addr, FILL_WINDOW, what).collect()
 }
 
-/// [`fill_zero_walk`], one window at a time: each `next` submits the next window's fill, so a
-/// caller can spread a region's fills over the gaps of other work on the stream.
+/// [`fill_zero_walk`] at `step`, one window at a time: each `next` submits the next window's
+/// fill, so the boot ring can pace a region's fills by its own sends ([`BootRing::send`]) at the
+/// share each send carries ([`pace_step`]).
 fn fill_zero_windows<'s>(
     stream: &'s Stream<'_>,
     addr: &'s DevAddr,
+    step: NonZeroU64,
     what: &'s str,
 ) -> impl Iterator<Item = Result<()>> + 's {
-    addr.windows(FILL_WINDOW)
+    addr.windows(step)
         .map(move |w| stream.fill_zero(&w).map_err(|e| anyhow!("{what}: {e}")))
+}
+
+/// ⭐ THE PACED FILL'S SHARE — the fill bytes the ring submits after each boot window it sends:
+/// the paced regions' bytes spread evenly over the boot's windows (its staged bytes in
+/// [`BOOT_WINDOW`]s, rounded up), in whole boot windows, at least one and at most
+/// [`FILL_WINDOW`]. The card takes its streams' work in submission order, so a fill bigger
+/// than what the host writes in one window holds the next window's send behind it; an even
+/// share rides the host's walk, and what the walk cannot hide is the device's own fill time.
+fn pace_step(fill_bytes: u64, staged_bytes: u64) -> NonZeroU64 {
+    const W: NonZeroU64 = NonZeroU64::new(BOOT_WINDOW.get() as u64).unwrap();
+    let sends = staged_bytes.div_ceil(W.get()).max(1);
+    let windows =
+        NonZeroU64::new(fill_bytes.div_ceil(sends).div_ceil(W.get())).unwrap_or(NonZeroU64::MIN);
+    windows.saturating_mul(W).min(FILL_WINDOW)
 }
 
 // ── THE BOOT RING ──────────────────────────────────────────────────────────────────────────
@@ -948,22 +966,34 @@ struct RingWindow {
 }
 
 /// ⭐ THE PINNED RING — [`RING_WINDOWS`] buffers of [`BOOT_WINDOW`] bytes, pinned on this card
-/// once. A buffer is handed out born zero and sent pre-mapped ([`Stream::h2d_pinned`]); a
+/// once. A buffer is handed out as its last window left it and sent pre-mapped
+/// ([`Stream::h2d_pinned`]) once the slot stream has written or zeroed every byte of it; a
 /// buffer whose send may still be in flight is never handed out again until the stream is
 /// synchronized — the ring is the only writer of its buffers, so that law holds by
 /// construction. Its own [`Drop`] synchronizes before the pin unmaps, on every exit.
+///
+/// ⭐ THE RING PACES THE REGIONS' FILLS: after each window it sends, it submits one window of
+/// `pace` (the fills of the regions no boot window writes, on a stream of their own, each
+/// window the share [`pace_step`] spreads over the boot's sends). The card takes its streams'
+/// work in the order it is submitted, so a boot window never waits behind more than one share.
 struct BootRing<'s, 'ctx> {
     stream: &'s Stream<'ctx>,
     pin: CardPinned<'ctx>,
     in_flight: [bool; RING_WINDOWS.get()],
     next: usize,
+    pace: &'s mut dyn Iterator<Item = Result<()>>,
 }
 
 impl<'s, 'ctx> BootRing<'s, 'ctx> {
-    fn new(stream: &'s Stream<'ctx>, mapper: &std::sync::Arc<PfIommuMapper<'ctx>>) -> Result<Self> {
+    fn new(
+        stream: &'s Stream<'ctx>,
+        mapper: &std::sync::Arc<PfIommuMapper<'ctx>>,
+        pace: &'s mut dyn Iterator<Item = Result<()>>,
+    ) -> Result<Self> {
         let pin = card_pinned(RING_BYTES, mapper).map_err(|e| anyhow!("the boot ring: {e}"))?;
         Ok(Self {
             stream,
+            pace,
             pin,
             in_flight: [false; RING_WINDOWS.get()],
             next: 0,
@@ -990,7 +1020,8 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
             .into_iter()
     }
 
-    /// The next buffer, born zero — synchronizing first when its last send may be in flight.
+    /// The next buffer — synchronizing first when its last send may be in flight. Its bytes are
+    /// the last window's: the slot stream writes or zeroes every byte it sends ([`SlotStream`]).
     fn acquire(&mut self) -> Result<usize> {
         let k = self.next;
         if self.in_flight[k] {
@@ -1000,7 +1031,6 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
             self.in_flight = [false; RING_WINDOWS.get()];
         }
         self.next = (k + 1) % RING_WINDOWS;
-        self.pin.bytes_mut()[k * BOOT_WINDOW.get()..(k + 1) * BOOT_WINDOW.get()].fill(0);
         Ok(k)
     }
 
@@ -1009,14 +1039,16 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
         &mut self.pin.bytes_mut()[k * BOOT_WINDOW.get()..k * BOOT_WINDOW.get() + w.len]
     }
 
-    /// Send buffer `k` into `w`'s device window.
-    fn send(&mut self, k: usize, w: &RingWindow, what: &str) -> Result<()> {
+    /// Send buffer `k` into `w`'s device window, its bytes from `written` on zeroed first: the
+    /// window's bytes no put wrote are the region's zeros.
+    fn send(&mut self, k: usize, w: &RingWindow, written: usize, what: &str) -> Result<()> {
+        self.bytes_mut(k, w)[written..].fill(0);
         let range = k * BOOT_WINDOW.get()..k * BOOT_WINDOW.get() + w.len;
         self.stream
             .h2d_pinned(self.pin.lend(range), &w.addr)
             .map_err(|e| anyhow!("{what}: the boot window at byte {}: {e}", w.start))?;
         self.in_flight[k] = true;
-        Ok(())
+        self.pace.next().transpose().map(|_| ())
     }
 }
 
@@ -1035,10 +1067,13 @@ impl Drop for BootRing<'_, '_> {
 /// copied into the ring window that holds them; a window is sent when the stream moves past
 /// it, and a window no staged byte lands in is never sent (the device fill already made it
 /// zeros). The cursor is the placements' disjointness law: a `put` that begins before the
-/// previous one ended would land on bytes already written, so it is refused.
+/// previous one ended would land on bytes already written, so it is refused. The same order
+/// writes each byte of a sent window once: a put's bytes, or the zeros of the gap before it
+/// and of the window's tail ([`BootRing::send`]).
 struct SlotStream {
     windows: std::vec::IntoIter<RingWindow>,
-    cur: Option<(RingWindow, usize)>,
+    /// The window in hand: its buffer, and the bytes of it written so far.
+    cur: Option<(RingWindow, usize, usize)>,
     cursor: usize,
     sent: usize,
     what: String,
@@ -1055,7 +1090,22 @@ impl SlotStream {
         }
     }
 
-    fn put(&mut self, ring: &mut BootRing<'_, '_>, offset: usize, mut bytes: &[u8]) -> Result<()> {
+    fn put(&mut self, ring: &mut BootRing<'_, '_>, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.put_fill(ring, offset, bytes.len(), |r, out| {
+            out.copy_from_slice(&bytes[r]);
+            Ok(())
+        })
+    }
+
+    /// [`Self::put`] of `len` bytes that `fill` writes, a ring window's part at a time: `fill(r,
+    /// out)` writes the value's bytes `r` into `out`, the ranges ascending and covering `0..len`.
+    fn put_fill(
+        &mut self,
+        ring: &mut BootRing<'_, '_>,
+        offset: usize,
+        len: usize,
+        mut fill: impl FnMut(std::ops::Range<usize>, &mut [u8]) -> Result<()>,
+    ) -> Result<()> {
         if offset < self.cursor {
             bail!(
                 "{}: placements overlap at byte {offset} — the previous weight ends at byte {} \
@@ -1065,12 +1115,12 @@ impl SlotStream {
             );
         }
         let mut p = offset;
-        while !bytes.is_empty() {
-            let (w, k) = match self.cur.take() {
-                Some((w, k)) if p < w.start + w.len => (w, k),
+        while p < offset + len {
+            let (w, k, written) = match self.cur.take() {
+                Some((w, k, written)) if p < w.start + w.len => (w, k, written),
                 held => {
-                    if let Some((w, k)) = held {
-                        ring.send(k, &w, &self.what)?;
+                    if let Some((w, k, written)) = held {
+                        ring.send(k, &w, written, &self.what)?;
                         self.sent += 1;
                     }
                     let w = loop {
@@ -1081,15 +1131,17 @@ impl SlotStream {
                             break w;
                         }
                     };
-                    (w, ring.acquire()?)
+                    (w, ring.acquire()?, 0)
                 }
             };
             let at = p - w.start;
-            let n = bytes.len().min(w.len - at);
-            ring.bytes_mut(k, &w)[at..at + n].copy_from_slice(&bytes[..n]);
-            bytes = &bytes[n..];
+            let n = (offset + len - p).min(w.len - at);
+            let out = &mut ring.bytes_mut(k, &w)[written..at + n];
+            let (gap, out) = out.split_at_mut(at - written);
+            gap.fill(0);
+            fill(p - offset..p - offset + n, out)?;
             p += n;
-            self.cur = Some((w, k));
+            self.cur = Some((w, k, at + n));
         }
         self.cursor = p;
         Ok(())
@@ -1097,8 +1149,8 @@ impl SlotStream {
 
     /// Send the window in hand; the count of windows this region sent.
     fn finish(mut self, ring: &mut BootRing<'_, '_>) -> Result<usize> {
-        if let Some((w, k)) = self.cur.take() {
-            ring.send(k, &w, &self.what)?;
+        if let Some((w, k, written)) = self.cur.take() {
+            ring.send(k, &w, written, &self.what)?;
             self.sent += 1;
         }
         Ok(self.sent)
@@ -1116,33 +1168,27 @@ enum StageMode {
     Verbatim,
 }
 
-/// A boot value's bytes when the boot stream reaches it — the load's deferred work for one
-/// value (a rank's cut, pad, narrowing and fold of one weight), run on the stream's own
-/// staging thread, so the value exists only from this call to its staging walk.
-/// `Sync` because a rank's weights cross the wave's threads by reference before its stream runs
-/// them.
-pub struct BootFeed(Box<dyn FnOnce() -> Result<HostBytes> + Send + Sync>);
-
-impl BootFeed {
-    pub fn new(feed: impl FnOnce() -> Result<HostBytes> + Send + Sync + 'static) -> Self {
-        Self(Box::new(feed))
-    }
-}
-
 /// ⭐ ONE BOOT BIND'S SOURCE: bytes in hand, a baked constant's image (expanded when the boot
-/// stream reaches it), or the feed that makes the bytes then ([`BootFeed`]).
+/// stream reaches it), or a weight's walk from the checkpoint straight into the ring
+/// ([`WeightFeed`]).
 pub enum BootSource {
     Bytes(HostBytes),
     Image(&'static scratchy_target_spyre::const_image::ConstImage),
-    Feed(BootFeed),
+    Walk(WeightFeed),
 }
 
-impl BootSource {
-    fn produce(self) -> Result<HostBytes> {
+/// An item's bytes as its stager hands them to the stream: staged, or walked into the ring as
+/// the stream writes it.
+enum StagedBytes {
+    Staged(HostBuf),
+    Walk(WeightFeed),
+}
+
+impl StagedBytes {
+    fn len(&self) -> usize {
         match self {
-            Self::Bytes(b) => Ok(b),
-            Self::Image(image) => Ok(HostBytes::Mapped(image.mapped()?)),
-            Self::Feed(BootFeed(f)) => f(),
+            Self::Staged(b) => b.len(),
+            Self::Walk(f) => f.device_bytes(),
         }
     }
 }
@@ -1213,18 +1259,29 @@ struct BootItem {
 
 impl BootItem {
     /// The most bytes the item stages — its placement ([`Fit::check`] holds the bytes to it),
-    /// the size its boot-budget grant takes before a fed source exists.
+    /// the size its boot-budget grant takes before its staged bytes exist. A walked weight stages
+    /// none: the walk writes the ring.
     fn staged(&self) -> usize {
-        self.fit.place as usize
+        match self.src {
+            BootSource::Walk(_) => 0,
+            BootSource::Bytes(_) | BootSource::Image(_) => self.fit.place as usize,
+        }
     }
 }
 
-/// One item's staged device bytes: its source produced, measured against its fit, and the
-/// staging walk ([`stage_weight`]) run over it into a buffer of the source's length (the walk
-/// is length-preserving — [`Fit::check`] holds a kernel weight to its device extent). The
-/// source's pages return the moment the walk ends.
-fn stage_item(item: BootItem) -> Result<HostBuf> {
-    let bytes = item.src.produce()?;
+/// One item's device bytes: a walked weight measured against its fit and handed on, its walk
+/// run as the stream writes the ring; any other source produced, measured against its fit, and
+/// the staging walk ([`stage_weight`]) run over it into a buffer of the source's length (the
+/// walk is length-preserving — [`Fit::check`] holds a kernel weight to its device extent).
+fn stage_item(item: BootItem) -> Result<StagedBytes> {
+    let bytes = match item.src {
+        BootSource::Walk(feed) => {
+            item.fit.check(feed.device_bytes())?;
+            return Ok(StagedBytes::Walk(feed));
+        }
+        BootSource::Bytes(b) => b,
+        BootSource::Image(image) => HostBytes::Mapped(image.mapped()?),
+    };
     item.fit.check(bytes.len())?;
     let src = bytes.as_slice();
     let mut dst = HostBuf::zeroed(src.len())?;
@@ -1236,7 +1293,7 @@ fn stage_item(item: BootItem) -> Result<HostBuf> {
         StageMode::Verbatim => dst.copy_from_slice(src),
     }
     bytes.release_resident();
-    Ok(dst)
+    Ok(StagedBytes::Staged(dst))
 }
 
 /// ⭐ THE ONE BOOT BUDGET OF THE PROCESS ([`BOOT_BUDGET_BYTES`]) — granted in the order its
@@ -1308,44 +1365,89 @@ impl Drop for BootGrant {
     }
 }
 
-/// One staged item, as a stager hands it to the stream: its slot and offset, its staged bytes,
-/// and the grant they hold.
-type Staged = (usize, usize, HostBuf, BootGrant);
+/// One staged item, as a stager hands it to the stream: its slot and offset, its bytes, and the
+/// grant they hold.
+type Staged = (usize, usize, StagedBytes, BootGrant);
 
 /// ⭐ A SESSION'S BOOT ITEMS, STAGED ON [`STAGE_THREADS`] THREADS AND HANDED TO `put` IN ORDER.
 /// Each stager takes the next item with its budget ticket, waits for its grant, stages it
 /// ([`stage_item`]) and hands it back; `put` takes the items in their (slot, offset) order,
 /// whatever order they finished in, and the item's grant returns when `put` is done with its
 /// bytes. So the staged bytes alive at once are the budget's, every card's stream together,
-/// and a stager never waits on a batch.
+/// and a stager never waits on a batch. A walked weight ([`BootSource::Walk`]) stages nothing:
+/// `put`'s side plays it itself, in its turn, and it holds no budget.
 ///
-/// ⭐ `idle` IS THE WORK THAT FILLS `put`'S WAITS: whenever the next item is not staged yet,
-/// `put`'s side takes one step of `idle` (in `prepare`, one synchronized device fill window,
-/// [`fill_zero_windows`]) rather than block, and blocks only once `idle` is spent. What `idle`
-/// has left when the items are done is the caller's. The time `put`'s side blocked for its
-/// next item is returned.
+/// The time `put`'s side blocked for its next item is returned.
+///
+/// ⭐ A STREAM HOLDS NO BUDGET WHILE ITS `put` WAITS ON THE BOOT READ. A walked weight's `put`
+/// waits for read windows the world's cards share ([`WeightFeed`]), and a window returns only
+/// once every card that reads it is past it, while the budget is the process's, granted in one
+/// line across every card. So a stream takes no ticket for an item past a walk its `put` has not
+/// finished: every grant is held by a stream whose `put` only waits on its own card, and every
+/// window by a card whose next grant only waits on those.
 fn stream_boot_items(
     items: Vec<BootItem>,
-    idle: &mut dyn Iterator<Item = Result<()>>,
-    mut put: impl FnMut(usize, usize, &[u8]) -> Result<()>,
+    mut put: impl FnMut(usize, usize, &StagedBytes) -> Result<()>,
 ) -> Result<Duration> {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::TryRecvError;
-    let n = items.len();
-    let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+    // Per item, the items `put` must be done with before it takes its ticket: every one up to
+    // and including the last walk before it.
+    let gate: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .scan(0, |walked, (i, it)| {
+            let g = *walked;
+            if let BootSource::Walk(_) = it.src {
+                *walked = i + 1;
+            }
+            Some(g)
+        })
+        .collect();
+    // The walks `put`'s side plays in their turn, and the items the stagers stage.
+    let mut walks: Vec<Option<BootItem>> = Vec::with_capacity(items.len());
+    let mut staging: Vec<(usize, BootItem)> = Vec::new();
+    for (i, it) in items.into_iter().enumerate() {
+        match it.src {
+            BootSource::Walk(_) => walks.push(Some(it)),
+            _ => {
+                walks.push(None);
+                staging.push((i, it));
+            }
+        }
+    }
+    let stagers = STAGE_THREADS.min(staging.len());
+    let queue = std::sync::Mutex::new(staging.into_iter().peekable());
     let stop = AtomicBool::new(false);
+    // How many items `put` is done with, and the turn the gated stagers wait on.
+    let (done, passed) = (std::sync::Mutex::new(0usize), std::sync::Condvar::new());
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<Staged>)>();
     std::thread::scope(|scope| {
-        for _ in 0..STAGE_THREADS.min(n) {
-            let (tx, queue, stop) = (tx.clone(), &queue, &stop);
+        for _ in 0..stagers {
+            let (tx, queue, stop, gate) = (tx.clone(), &queue, &stop, &gate);
+            let (done, passed) = (&done, &passed);
             scope.spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    // The ticket is issued under the queue's lock: a stream's tickets run in its
-                    // item order.
+                    // The ticket is issued under the queue's lock, past the item's gate: a
+                    // stream's tickets run in its item order.
                     let next = {
                         let mut q = queue
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let Some(&(i, _)) = q.peek() else {
+                            break;
+                        };
+                        let mut d = done
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        while *d < gate[i] && !stop.load(Ordering::Relaxed) {
+                            d = passed
+                                .wait(d)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        drop(d);
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
                         q.next().map(|(i, it)| (i, it, BOOT_BUDGET.ticket()))
                     };
                     let Some((i, item, ticket)) = next else {
@@ -1363,40 +1465,46 @@ fn stream_boot_items(
         drop(tx);
         // The receiver and every staged item not yet put drop with this call, so a stream that
         // fails returns every grant it held before the stagers are joined.
+        let (put_done, put_passed) = (&done, &passed);
         let consumed = (move || -> Result<Duration> {
             let mut pending: BTreeMap<usize, Staged> = BTreeMap::new();
             let mut wait = Duration::ZERO;
             let ended = || anyhow!("prepare: the boot stream's stagers ended early");
-            for next in 0..n {
-                let (slot, offset, buf, grant) = loop {
-                    if let Some(s) = pending.remove(&next) {
-                        break s;
+            for (next, walk) in walks.into_iter().enumerate() {
+                match walk {
+                    // A walk stages nothing: played here, in its turn.
+                    Some(item) => {
+                        let (slot, offset) = (item.slot, item.offset);
+                        put(slot, offset, &stage_item(item)?)?;
                     }
-                    let (i, staged) = match rx.try_recv() {
-                        Ok(got) => got,
-                        Err(TryRecvError::Empty) => match idle.next() {
-                            Some(step) => {
-                                step?;
-                                continue;
+                    None => {
+                        let (slot, offset, buf, grant) = loop {
+                            if let Some(s) = pending.remove(&next) {
+                                break s;
                             }
-                            None => {
-                                let t = Instant::now();
-                                let got = rx.recv().map_err(|_| ended())?;
-                                wait += t.elapsed();
-                                got
-                            }
-                        },
-                        Err(TryRecvError::Disconnected) => return Err(ended()),
-                    };
-                    pending.insert(i, staged?);
-                };
-                put(slot, offset, &buf)?;
-                drop((buf, grant));
+                            let t = Instant::now();
+                            let (i, staged) = rx.recv().map_err(|_| ended())?;
+                            wait += t.elapsed();
+                            pending.insert(i, staged?);
+                        };
+                        put(slot, offset, &buf)?;
+                        drop((buf, grant));
+                    }
+                }
+                *put_done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = next + 1;
+                put_passed.notify_all();
             }
             Ok(wait)
         })();
         if consumed.is_err() {
+            // Under the gate's lock, so a stager past its check sees the stop before it waits.
+            let _d = done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             stop.store(true, Ordering::Relaxed);
+            passed.notify_all();
         }
         consumed
     })
@@ -1597,9 +1705,9 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// ⭐ BY PROVENANCE, NOT ALWAYS OWNED: a weight staged off the page cache holds a
     /// [`HostBytes::View`] of its mmap (the load's zero-copy alias — see
     /// [`scratchy_target_spyre::allocator::HostBytes`]); a baked constant is its `'static`
-    /// image, expanded when the boot stream reaches it; a rank's share of a sharded weight is a
-    /// [`BootFeed`] that cuts it then. Staging is the binds' last reader: it takes this map by
-    /// value and drops each entry the moment its walk ends, so a source and its staged image
+    /// image, expanded when the boot stream reaches it; a weight on the card is its rank's walk
+    /// ([`WeightFeed`]), played into the ring then. Staging is the binds' last reader: it takes
+    /// this map by value and drops each entry the moment its walk ends, so a source and its staged image
     /// never both outlive that one walk.
     bound: BTreeMap<bundle::PlaceId, BootSource>,
     /// ⭐ THE BOOT BINDS' ID SET, for the session's whole life: written only by the one
@@ -2568,14 +2676,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     ///
     /// `None` for a bank this session has no region for, which callers turn into a refusal rather
     /// than a fallback.
-    fn slot_of(&self, seg: usize, bank: u32) -> Option<usize> {
-        match bank {
-            0 => (seg < NUM_SEGMENTS).then_some(seg),
-            b if seg == SEG_WEIGHT.get() && (b as usize) <= self.weight_bank_bytes.len() => {
-                Some(NUM_SEGMENTS + b as usize - 1)
-            }
-            _ => None,
-        }
+    fn slot_of(&self, p: &bundle::Placement) -> Option<usize> {
+        let (seg, bank) = (p.segment as usize, p.bank);
+        let held = match bank {
+            0 => seg < NUM_SEGMENTS,
+            b => seg == SEG_WEIGHT.get() && (b as usize) <= self.weight_bank_bytes.len(),
+        };
+        held.then(|| p.boot_slot())
     }
 
     /// ⭐ WHETHER THIS SESSION BINDS ANYTHING INTO A RESIDENT SEGMENT — what "reserve only"
@@ -2685,13 +2792,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 // bundle does not have: a wiring bug, not a condition to carry on from.
                 bail!("stage: weight {nm} has NO placement in this bundle — REFUSING");
             };
-            let Some(seg) = SegIdx::checked(p.segment as i64) else {
-                bail!(
-                    "stage: weight '{nm}' names segment {} — out of range",
-                    p.segment
-                );
-            };
-            let Some(slot) = self.slot_of(seg.get(), p.bank) else {
+            let Some(slot) = self.slot_of(p) else {
                 bail!(
                     "stage: weight '{nm}' names seg{} bank {}, which this session has no shadow for \
                      ({} weight bank(s))",
@@ -2988,8 +3089,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         //    ⭐ A REGION THE BOOT STREAM WRITES IS FILLED FIRST, AND SYNCHRONIZED: a fill and an
         //    H2D ride different DMA pipelines, so nothing but that sync orders its zeros before
         //    the windows that overwrite them. Every other region's fill (the KV pool, the
-        //    intermediates) is the boot stream's idle work ([`stream_boot_items`]): the stream
-        //    runs at its stagers' pace, so the card fills while they walk. ──
+        //    intermediates) rides a stream of its own, paced by the boot ring's sends
+        //    ([`BootRing`]), so the card fills them while the boot stream runs. ──
         let items = std::mem::take(&mut self.boot_items);
         // The slots the boot stream writes, in `slot_of`'s space (the segments, then the extra
         // weight banks).
@@ -3039,33 +3140,37 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         load.synchronize()
             .map_err(|e| anyhow!("prepare: sync after the streamed regions' fills: {e}"))?;
         lap("device-fill", &mut t0);
-        // One idle step is one fill window, synchronized: the card is never queued more than
-        // one window of fill ahead of the boot stream's next H2D.
-        let mut idle = later
+        // Every other region's fill on a stream of its own: the boot stream writes none of them,
+        // so nothing orders the two. The ring paces them by its sends ([`BootRing`]); what it
+        // leaves is submitted once the boot stream is done.
+        let fills = Stream::create(self.card)
+            .map_err(|e| anyhow!("prepare: could not create the fill stream: {e}"))?;
+        let step = pace_step(
+            later
+                .iter()
+                .map(|(addr, _)| addr.total_size().as_u64())
+                .sum(),
+            items.iter().map(|it| it.fit.place).sum(),
+        );
+        let mut pace = later
             .iter()
-            .flat_map(|(addr, what)| fill_zero_windows(&load, addr, what))
-            .map(|step| {
-                step.and_then(|()| {
-                    load.synchronize()
-                        .map_err(|e| anyhow!("prepare: sync after a fill window: {e}"))
-                })
-            });
+            .flat_map(|(addr, what)| fill_zero_windows(&fills, addr, step, what));
 
         // ── THE BOOT STREAM: every boot item, staged by the bake's own walkers on the stream's
         //    stagers within the process's boot budget ([`stream_boot_items`]), then, slot by slot
         //    in offset order, written window by window into the pinned ring and sent
-        //    ([`SlotStream`]), and dropped; the other regions' fills ride its waits. The ring's
+        //    ([`SlotStream`]), and dropped. The ring's
         //    own drop synchronizes before it unpins, on every exit. ──
         if !items.is_empty() {
             let mapper = PfIommuMapper::new(self.card.card());
-            let mut ring = BootRing::new(&load, &mapper)?;
+            let mut ring = BootRing::new(&load, &mapper, &mut pace)?;
             let mut open: Option<(usize, SlotStream)> = None;
             let (mut staged_bytes, mut windows) = (0usize, 0usize);
             // `SCRATCHY_SDSC_STAGE_TIME`: the ring's share of the stream against its waits for
             // the stagers.
             let mut t_ring = Duration::ZERO;
             let (seg_addr, bank_addr) = (&self.seg_addr, &self.weight_bank_addr);
-            let t_wait = stream_boot_items(items, &mut idle, |slot, offset, staged| {
+            let t_wait = stream_boot_items(items, |slot, offset, staged| {
                 let t = Instant::now();
                 let mut stream = match open.take() {
                     Some((s, stream)) if s == slot => stream,
@@ -3082,7 +3187,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     }
                 };
                 staged_bytes += staged.len();
-                stream.put(&mut ring, offset, staged)?;
+                match staged {
+                    StagedBytes::Staged(buf) => stream.put(&mut ring, offset, buf)?,
+                    StagedBytes::Walk(feed) => {
+                        let mut walk = feed.stream();
+                        stream.put_fill(&mut ring, offset, feed.device_bytes(), |r, out| {
+                            walk.fill(r, out)
+                                .map_err(|e| anyhow!("prepare: slot {slot}: the boot read: {e}"))
+                        })?
+                    }
+                }
                 open = Some((slot, stream));
                 t_ring += t.elapsed();
                 Ok(())
@@ -3108,13 +3222,17 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 );
             }
         }
-        // The fills the stream's waits left (every one, for a session that streams nothing);
-        // then every window and fill lands before the session is prepared.
-        for step in idle {
+        // The fills the ring did not pace (every one, for a session that streams nothing); then
+        // every window and fill lands before the session is prepared.
+        for step in pace {
             step?;
         }
         load.synchronize()
             .map_err(|e| anyhow!("prepare: sync after the boot stream: {e}"))?;
+        fills
+            .synchronize()
+            .map_err(|e| anyhow!("prepare: sync after the regions' fills: {e}"))?;
+        drop(fills);
         lap("tensor-h2d", &mut t0);
         // The load stream goes with them: drained above, so its destroy waits on nothing, and
         // every step of this session rides the card's launch stream from here on.

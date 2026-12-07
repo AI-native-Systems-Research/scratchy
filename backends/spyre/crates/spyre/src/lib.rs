@@ -61,6 +61,15 @@ pub mod tile_op {
 pub mod subtile_tape_to_tile_ir {
     pub use crate::ir::bridge::subtile_tape_tile_op::*;
 }
+/// The boot's read plan: every rank's walks of every weight, the source cut into windows each
+/// read once.
+pub mod boot_plan;
+/// The boot reader: the plan's windows read once each, past the page cache, into host windows
+/// every card's boot stream walks.
+pub mod boot_read;
+/// One rank's device bytes of one weight read straight from the checkpoint: the slice law, the
+/// pads, the narrowing and fold, and the retile, composed into one walk.
+pub mod boot_walk;
 /// ⭐ A LOAD-TIME CONSTANT'S BYTES AS THE BAKE DERIVED THEM — interned rows and their runs, a
 /// `static` a session copies instead of deriving the bytes at boot.
 pub mod const_image;
@@ -93,7 +102,9 @@ pub mod wiring;
 pub use allocator::{HostBytes, SpyreAllocator};
 /// A loaded model as spyre runs it (`SpyreWeights`), and the registry its loaders live in.
 pub mod model;
-pub use model::{BoundWeight, SpyreArchRegistration, SpyreWeights, try_load};
+#[cfg(feature = "boot-traversal")]
+pub use model::BootBinding;
+pub use model::{BoundWeight, SpyreArchRegistration, SpyreWeights, StagedSource, try_load};
 
 // ── `__gpu` facade for the `#[forward]` macro's spyre path ──
 //
