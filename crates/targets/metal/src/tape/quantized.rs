@@ -463,14 +463,6 @@ impl NaxDequant {
     /// 261 / 255, 903 / 805, 1747 / 1569. At 64 rows it loses on the narrow shapes (GLM
     /// q_a 768 x 2048 53 / 81), so a bucket a 65-row request runs in keeps the loader.
     pub const PRODUCER_MIN_ROWS: u32 = 2 * NAX_QMM_TILE + 1;
-    /// Token x expert pairs of a bucket's smallest request from which an expert GEMM's
-    /// producer runs: the 65-token request of a top-4 router. Below, the kernels run tens of
-    /// microseconds and no ordering of the two separates from the noise, so the loader runs
-    /// there. GLM-4.7-Flash's 138 expert GEMMs of a 128-token prefill, ms loader / producer:
-    /// base M5 145.2 / 146.4, even; an M5 Max reads the whole prefill 3 ms of 70 slower on
-    /// the loader.
-    pub const PRODUCER_MIN_PAIRS: u32 = 4 * (NAX_QMM_TILE + 1);
-
     /// Whether an `n`-column, `k`-deep matmul is wide and deep enough for the producer.
     const fn tiles(n: u32, k: u32) -> bool {
         n.div_ceil(64) >= Self::PRODUCER_MIN_N_TILES && k / 64 >= Self::PRODUCER_MIN_K_STEPS
@@ -480,17 +472,21 @@ impl NaxDequant {
     /// `fewest_rows`: `Producer` only where it is measured to beat MLX's loader, which runs
     /// everywhere else.
     pub const fn for_shape(fewest_rows: std::num::NonZeroU32, n: u32, k: u32) -> Self {
-        if fewest_rows.get() >= Self::PRODUCER_MIN_ROWS && Self::tiles(n, k) {
-            Self::Producer
-        } else {
-            Self::Loader
-        }
+        Self::for_pairs(fewest_rows.get(), n, k)
     }
 
-    /// The schedule for an expert GEMM in a bucket whose smallest request holds
-    /// `fewest_pairs` token x expert rows.
+    /// The schedule for an expert GEMM in a bucket whose smallest request holds `fewest_pairs`
+    /// token x expert rows: the rows cut of [`Self::for_shape`], each pair a row. A grouped
+    /// GEMM pads every expert's run to whole tiles, so it is past the cut in tiles well before
+    /// it is in pairs. Base M5, µs loader / producer over a routed layout:
+    ///
+    /// | gate shape (n x k), experts | 132-136 pairs | 260-264 | 512 | 1024 |
+    /// |---|---|---|---|---|
+    /// | 512 x 2048, 256 | 881 / 818 | 1376 / 1273 | 1797 / 1677 | 2031 / 1895 |
+    /// | 704 x 2816, 128 | 1331 / 1261 | 1756 / 1658 | 2036 / 1932 | 2070 / 1958 |
+    /// | 1536 x 2048, 64 | 1271 / 1199 | 1549 / 1450 | 1572 / 1468 | 1592 / 1462 |
     pub const fn for_pairs(fewest_pairs: u32, n: u32, k: u32) -> Self {
-        if fewest_pairs >= Self::PRODUCER_MIN_PAIRS && Self::tiles(n, k) {
+        if fewest_pairs >= Self::PRODUCER_MIN_ROWS && Self::tiles(n, k) {
             Self::Producer
         } else {
             Self::Loader
@@ -2125,9 +2121,8 @@ mod tests {
             NaxDequant::for_shape(rows(fewest), n, k - 64),
             NaxDequant::Loader
         );
-        let pairs = NaxDequant::PRODUCER_MIN_PAIRS;
-        assert_eq!(NaxDequant::for_pairs(pairs, n, k), NaxDequant::Producer);
-        assert_eq!(NaxDequant::for_pairs(pairs - 1, n, k), NaxDequant::Loader);
+        assert_eq!(NaxDequant::for_pairs(fewest, n, k), NaxDequant::Producer);
+        assert_eq!(NaxDequant::for_pairs(fewest - 1, n, k), NaxDequant::Loader);
         // The 512-row bucket: the producer's where its smallest request is past two tiles.
         let pick = |fewest| {
             pick_qmm_t_kernel(

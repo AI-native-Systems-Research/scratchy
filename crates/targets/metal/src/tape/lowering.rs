@@ -9958,8 +9958,6 @@ fn lower_moe_step(
                 // bits=3 rides NAX like 4/8: the loader's index math is
                 // bits=3-exact and metal_nax.h carries the dequantize
                 // branch; bits=2 likewise (4 codes per byte).
-                // Rows the experts multiply: the bucket's token × expert pairs.
-                let pairs = at.bucket_m * b.top_k.0;
                 let codes = (b.quant.codes.format(), gs, bits);
                 let dequant = MetalCodes::of(b.quant.codes.format()).nax.dequant(
                     at.fewest_rows.get() * b.top_k.0,
