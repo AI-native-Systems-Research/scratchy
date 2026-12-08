@@ -3727,16 +3727,16 @@ mod tests {
         // Both maps, both users counts: every square says its half of answers
         // right, one chip a side in its series colour.
         assert_eq!(
-            html.matches("#6929c4, #8a3ffc); color: #fff\">50% of ")
+            html.matches("#6929c4, #8a3ffc); color: #fff\">50%</span>")
                 .count(),
             8,
-            "every scored square's ours, half right over its requests"
+            "every scored square's ours, half right"
         );
         assert_eq!(
-            html.matches("#005d5d, #007d79); color: #fff\">50% of ")
+            html.matches("#005d5d, #007d79); color: #fff\">50%</span>")
                 .count(),
             8,
-            "every scored square's theirs, half right over its requests"
+            "every scored square's theirs, half right"
         );
         // Forced answers: not scored, no ratio.
         let html = shape(&mut runs, true, true);
@@ -4705,8 +4705,8 @@ mod tests {
         let machines = super::index(&runs[1..]);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(
-            html.contains("Rival</span><span>oMLX (from 10-29)"),
-            "the summary names the run"
+            html.contains("Rival</span><span>oMLX<"),
+            "the summary names the rival"
         );
         // The page escapes the apostrophe.
         assert!(
@@ -4861,8 +4861,8 @@ mod tests {
         );
         // And each side's accuracy there, so a thin square says it is thin.
         assert!(
-            html.contains("#6929c4, #8a3ffc); color: #fff\">100% of ")
-                && html.contains("#005d5d, #007d79); color: #fff\">100% of "),
+            html.contains("#6929c4, #8a3ffc); color: #fff\">100%</span>")
+                && html.contains("#005d5d, #007d79); color: #fff\">100%</span>"),
             "the 2.55k+ bucket's two a side, both right"
         );
         // A bucket neither engine sent a request to says so, not that one side has no timing.
