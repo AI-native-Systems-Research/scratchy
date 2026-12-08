@@ -1,7 +1,8 @@
 // Draws every [data-chart] with Carbon Charts, from the data and options the
 // site build rendered. A ratio heatmap stores log2(ratio), so a factor of two
-// either way is the same distance from ×1; its tooltip shows the ratio
-// itself, "×1.23", through Carbon's valueFormatter.
+// either way is the same distance from ×1; each of its cells carries its
+// tooltip — the verdict as a heading, its facts as label–value rows — which
+// its tooltip shows in place of the one Carbon builds itself.
 //
 // Not until the page has loaded: this script runs while the page is still
 // being parsed, but the Carbon components that lay it out (cds-stack,
@@ -161,11 +162,36 @@
     // A ratio heatmap joins the zoom: its domain takes the page's span before
     // its first draw, for a zoom that moved while it was still off screen.
     if (spec.ratio && spec.options.heatmap && zoomed()) zoomDomain(spec);
-    if (spec.ratio) {
-      var total = spec.options.locale.translations.total;
+    // A heatmap whose points carry a tip: Carbon's own tooltip lists the two
+    // axes and the cell's value, six lines that wrap and never say who won
+    // the cell. The build wrote each cell's facts instead — model, machine,
+    // shapes, each side's value — under the verdict as a heading. Each row is
+    // two columns, label dimmed on the left, so nothing wraps; the heading is
+    // bold. Carbon passes the tooltip's own rows, so the hovered cell is the
+    // one whose axis values they name; a point with no tip keeps Carbon's.
+    if (spec.kind === 'heatmap' && spec.data.some(function (p) { return p.tip; })) {
       spec.options.tooltip = {
-        valueFormatter: function (value, label) {
-          return label === total ? '×' + Math.pow(2, value).toFixed(2) : value;
+        customHTML: function (items, fallback) {
+          var x = items[0] && items[0].value, y = items[1] && items[1].value;
+          var point = null;
+          for (var i = 0; i < spec.data.length; i++) {
+            if (spec.data[i].x === x && spec.data[i].y === y) { point = spec.data[i]; break; }
+          }
+          if (!point || !point.tip) return fallback;
+          var row = function (r) {
+            return '<span style="display: flex; justify-content: space-between; gap: 1rem">' +
+              '<span style="opacity: 0.65">' + r[0] + '</span><span>' + r[1] + '</span></span>';
+          };
+          // The winner's name is a chip in its series colour — the same
+          // purple/teal the chart's own series carry, read through the tip's
+          // {light, dark} pair so it survives a theme switch.
+          var tag = point.tip.tag;
+          var chip = tag
+            ? ' <span style="display: inline-block; padding: 0 0.4rem; border-radius: 0.375rem; background: ' +
+              tag[0][theme().key] + '; color: #fff">' + tag[1] + '</span>'
+            : '';
+          return '<strong style="display: block; margin-bottom: 2px">' + point.tip.head + chip + '</strong>' +
+            point.tip.rows.map(row).join('');
         },
       };
     }

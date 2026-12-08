@@ -20,7 +20,8 @@ use crate::carbon::{
     Fold, Heading, Layer, Section, Stack, Table, TableCell, TableRow, Tile, headers, part,
 };
 use crate::charts::{
-    BarPoint, RatioSquare, TableAxes, colour, glance_maps, glance_mini, grouped_bars,
+    BarPoint, NOISE, RatioSquare, TableAxes, Tip, colour, glance_maps, glance_mini, grouped_bars,
+    verdict,
 };
 use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
 use crate::{DASH, Site, datafile, thousands_f};
@@ -37,9 +38,6 @@ const VLLM: &str = "vLLM";
 
 /// What the page's intro says, in bold, before any number.
 const ONE_AT_A_TIME: &str = "scratchy serves one request at a time; vLLM batches";
-
-/// Two numbers this close together are the same number.
-const NOISE: f64 = 0.04;
 
 /// How far a start cell's headline may sit from the sum of its phases, s: the pod's creation
 /// timestamp has one-second resolution.
@@ -451,13 +449,32 @@ fn glance(run: &Run) -> Element {
         };
         let squares = (metrics.iter())
             .flat_map(|&m| {
-                contexts.iter().map(move |k| RatioSquare {
-                    across: k.clone(),
-                    down: m.short().to_string(),
-                    ratio: cell(run, model, m, Some(k), None, None)
-                        .map(Cell::ratio)
-                        .filter(|r| r.is_finite()),
-                    highlight: false,
+                contexts.iter().map(move |k| {
+                    let c = cell(run, model, m, Some(k), None, None);
+                    let v = c.map(|c| verdict(m.short(), c.ratio(), SCRATCHY, VLLM));
+                    RatioSquare {
+                        across: k.clone(),
+                        down: m.short().to_string(),
+                        ratio: c.map(Cell::ratio).filter(|r| r.is_finite()),
+                        highlight: false,
+                        tip: Some(Tip {
+                            head: v
+                                .as_ref()
+                                .map_or_else(|| "not measured".to_string(), |v| v.text.clone()),
+                            tag: v.and_then(|v| v.tag),
+                            accuracy: None,
+                            rows: vec![
+                                ("Model", name(run, model).to_string()),
+                                ("GPU", run.gpu.clone()),
+                                ("Workload", format!("{k} tokens, one request")),
+                                (
+                                    SCRATCHY,
+                                    c.map_or_else(|| DASH.to_string(), |c| fmt(m, c.scratchy)),
+                                ),
+                                (VLLM, c.map_or_else(|| DASH.to_string(), |c| fmt(m, c.vllm))),
+                            ],
+                        }),
+                    }
                 })
             })
             .collect();

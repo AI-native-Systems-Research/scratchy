@@ -209,6 +209,10 @@ pub struct BarPoint<'a> {
 
 /// One cell of a heatmap. A highlight has its factor written in it
 /// (charts.js).
+///
+/// `tip` is the cell's tooltip, [`Tip`]: charts.js hands it to Carbon in
+/// place of the tooltip Carbon builds itself, which lists the axes and the
+/// value in six wrapped lines that never say who won the cell.
 #[derive(Serialize)]
 pub struct HeatPoint {
     pub x: String,
@@ -216,6 +220,27 @@ pub struct HeatPoint {
     pub value: Option<f64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub highlight: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tip: Option<Tip>,
+}
+
+/// A heat map cell's tooltip: a heading, then label–value rows — what model,
+/// on what machine, at what shapes, each side's value. Structure, not prose:
+/// charts.js draws the heading bold and each row as two columns, the label
+/// dimmed, so no line wraps.
+#[derive(Serialize)]
+pub struct Tip {
+    /// The verdict on the cell: the metric, the ratio and who it favours, or
+    /// why there is none.
+    pub head: String,
+    /// The winner, when there is one: its series colour and its name, drawn
+    /// as a tag after the heading.
+    pub tag: Option<(Themed, String)>,
+    pub rows: Vec<(&'static str, String)>,
+    /// Each side's accuracy, ours first, as a percent string: drawn as one
+    /// chip a side in the series colours, `None` where a side was not scored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accuracy: Option<(Option<String>, Option<String>)>,
 }
 
 #[derive(Serialize)]
@@ -742,6 +767,8 @@ pub struct RatioSquare {
     pub down: String,
     pub ratio: Option<f64>,
     pub highlight: bool,
+    /// The square's tooltip ([`Tip`]).
+    pub tip: Option<Tip>,
 }
 
 /// A grid of ratios as a tiny heatmap, colour only: no title, axes or
@@ -817,6 +844,7 @@ pub fn glance_mini(
             y: s.down,
             value: s.ratio.map(log2_ratio),
             highlight: s.highlight,
+            tip: s.tip,
         })
         .collect();
     rsx! {
@@ -889,6 +917,40 @@ pub fn glance_maps(
 /// same distance from ×1.
 pub fn log2_ratio(r: f64) -> f64 {
     (r.log2() * 1000.0).round() / 1000.0
+}
+
+/// The run-to-run spread a ratio this close to ×1 sits within: the band the
+/// ratio scale's gray middle step holds, so a cell there is even, not ahead.
+pub const NOISE: f64 = 0.04;
+
+/// The verdict on a ratio, a heat map cell tooltip's heading: the metric, the
+/// ratio, and who it favours — or that the two sides are within noise.
+/// "within noise" is the scale's own word for its gray middle step. The
+/// winner is handed back apart, as [`Tip`]'s tag: its series colour is the
+/// side it is (purple ours, teal theirs).
+pub fn verdict(metric: &str, ratio: f64, mine: &str, rival: &str) -> Verdict {
+    if (1.0 - NOISE..=1.0 + NOISE).contains(&ratio) {
+        Verdict {
+            text: format!("{metric} ×{ratio:.2}, within noise"),
+            tag: None,
+        }
+    } else if ratio > 1.0 {
+        Verdict {
+            text: format!("{metric} ×{ratio:.2} in favor of"),
+            tag: Some((colour("s1"), mine.to_string())),
+        }
+    } else {
+        Verdict {
+            text: format!("{metric} ×{:.2} in favor of", 1.0 / ratio),
+            tag: Some((colour("s2"), rival.to_string())),
+        }
+    }
+}
+
+/// What [`verdict`] says: the heading's text, and the winner as [`Tip`]'s tag.
+pub struct Verdict {
+    pub text: String,
+    pub tag: Option<(Themed, String)>,
 }
 
 /// The RATIO_STEPS colour a ratio heatmap gives a ratio, as Carbon's quantize

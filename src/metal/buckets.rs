@@ -116,6 +116,17 @@ pub fn rights_in(c: &TaskCell, buckets: Buckets, at: usize) -> usize {
         .count()
 }
 
+/// How many of a cell's requests in bucket `at` of `buckets` were scored, their answer marked
+/// right or wrong: what a bucket's accuracy is over.
+pub fn scored_in(c: &TaskCell, buckets: Buckets, at: usize) -> usize {
+    let (Some(prompts), Some(right)) = (c.prompt_tokens.as_deref(), c.task_right.as_deref()) else {
+        return 0;
+    };
+    (prompts.iter().zip(right))
+        .filter(|(p, r)| p.is_some_and(|p| bucket(buckets, p) == at) && r.is_some())
+        .count()
+}
+
 fn values(c: &TaskCell, timing: RequestTiming) -> Option<&[Option<f64>]> {
     match timing {
         RequestTiming::Ttft => c.ttfts_ms.as_deref(),
