@@ -849,7 +849,7 @@ impl<T: World> Weave<'_, T> {
         match self.copy[i] {
             Some(Placement::Split(Axis::ColCopies { blocks })) => {
                 return Some((
-                    n / blocks.get(),
+                    n / blocks,
                     SourceShard::ColCopies { blocks },
                     SourceShard::RowCopies { blocks },
                 ));
@@ -1483,13 +1483,7 @@ impl<T: World> Weave<'_, T> {
         let placed = |at: Vec<usize>, p: Placement| -> Vec<(usize, Placement)> {
             at.into_iter().map(|k| (k, p)).collect()
         };
-        let (split, hd, op, sinks, out): (
-            Vec<(usize, Placement)>,
-            u32,
-            _,
-            Option<(usize, SourceShard)>,
-            Placement,
-        ) = match desc.op {
+        let (split, hd, op, sinks, out) = match desc.op {
             SubOp::RopeRotate { head_dim, .. } => {
                 let mut split = vec![0];
                 split.extend(tables_as_wide(self));
@@ -1685,7 +1679,7 @@ impl<T: World> Weave<'_, T> {
                 if one.get() == 1 && cols == heads.get() * in_cols =>
             {
                 Some((
-                    local(rows, cols / heads.get()),
+                    local(rows, cols / heads),
                     Placement::Split(Axis::ColCopies { blocks: heads }),
                 ))
             }
