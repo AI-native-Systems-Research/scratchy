@@ -206,7 +206,7 @@ fn a_declared_synth_window_is_bounded_by_its_declaration() {
         .unwrap_err();
     assert!(err.contains("test: synth short"), "{err}");
     assert!(
-        err.contains("exceeds its declared synth footprint"),
+        err.contains("exceeds its declared footprint"),
         "{err}"
     );
     // — and a window that FITS the declaration still refuses on the disagreement itself.
