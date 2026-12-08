@@ -695,24 +695,6 @@ fn stage_registry_scalars<F: RopeForm>(op: &mut SubOp<F>) -> bool {
     }
 }
 
-/// Build the GLOBAL [`BundleLayout`] for one fused SuperDSC bundle (task #55).
-///
-/// Classification by liveness over `ir.nodes` (already a valid eval order):
-/// - a SOURCE tensor (`id < num_sources`) in `weight_ids` → [`SegRole::Weight`]
-///   (seg1, packed contiguously, resident — all weights are simultaneously live so
-///   no reuse, just dense packing);
-/// - a SOURCE not in `weight_ids` → [`SegRole::Activation`] (seg0, per-step input);
-/// - `ir.result` → [`SegRole::Logits`] (seg4);
-/// - every other tensor (produced by some op AND consumed) → [`SegRole::Intermediate`]
-///   (seg3), assigned by a lifetime-aware linear scan that REUSES the byte range of an
-///   intermediate whose `last_use` precedes the new tensor's `first_def`.
-///
-/// All sizes are f16 bytes (`rows*cols*2`), 128 B aligned. A build-time disjointness
-/// guard ([`bundle_layout_aliases`]) asserts no two SIMULTANEOUSLY-LIVE tensors in a
-/// segment overlap — a silent on-card aliasing write is a `cargo build` Err.
-/// THE KV POOLS — every attention's K and V cache tensors, each once, in layer order: what a card
-/// bake places in the KV segment ([`compute_bundle_layout`]) and an emulator bake leaves to the
-/// emulator, which holds them as the KTIR's own buffers.
 /// ⭐ THE EMITTER'S ROW PAD — `mq` rows padded up to whole fp16 sticks. THE one
 /// home of the pad every row-count statement takes: the emitter's own placement
 /// of the attention zero tensor (`compute_bundle_layout`, `mq_pad` off the
@@ -725,6 +707,9 @@ pub fn mq_pad(mq: usize) -> usize {
     mq.div_ceil(Fp16::ELEMS_PER_STICK as usize) * Fp16::ELEMS_PER_STICK as usize
 }
 
+/// THE KV POOLS — every attention's K and V cache tensors, each once, in layer order: what a card
+/// bake places in the KV segment ([`compute_bundle_layout`]) and an emulator bake leaves to the
+/// emulator, which holds them as the KTIR's own buffers.
 pub fn kv_pool_tids<F: RopeForm>(ir: &SubtileIR<F>) -> Vec<u32> {
     let mut pools: Vec<u32> = Vec::new();
     for n in &ir.nodes {
@@ -8249,12 +8234,6 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
         // The graph's own wiring facts — see the destructure above.
         num_sources: *num_sources,
         resident_source_tids: std::borrow::Cow::Owned(resident_source_tids.clone()),
-        // ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the layout's own fold over its final
-        // placements (synthetics included: emission has finished by the time this bakes), stated
-        // once at the bake and read by the card as the shadow law. The runtime never re-derives
-        // it — the deleted load-time walk reconstructed this same verdict from the session's bind
-        // history and a reserved-tid predicate.
-        step_bound_segs: l.step_bound_segs(),
     }
 }
 

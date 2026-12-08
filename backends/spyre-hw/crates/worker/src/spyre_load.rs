@@ -115,11 +115,10 @@ fn adopt_from_owner(
         scratchy_target_spyre::bundle_code::collective::PerRank<World, Vec<u8>>,
     )],
 ) -> Result<(), String> {
-    for role in scratchy_target_spyre::bundle_code::RESIDENT_SEGMENTS {
-        let seg = role.segment() as i64;
+    for seg in scratchy_target_spyre_card::superdsc_exec::SharedSeg::RESIDENT {
         borrower
             .alias_seg_from(owner, seg)
-            .map_err(|e| format!("seg{seg} (resident {role:?}) alias failed: {e}"))?;
+            .map_err(|e| format!("seg{} (resident) alias failed: {e}", seg.get()))?;
     }
     borrower
         .alias_scratch_from(owner)

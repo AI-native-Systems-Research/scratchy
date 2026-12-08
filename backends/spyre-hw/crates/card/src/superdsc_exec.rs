@@ -94,6 +94,110 @@ pub const SEG_KV: SegIdx = SegIdx::known::<2>();
 /// without disturbing the running softmax state or any other activation.
 pub const SEG_MASK: SegIdx = SegIdx::known::<3>();
 
+/// ⭐ A SEGMENT THE SESSION HOLDS AS ITS OWN — [`scratchy_spyre_bundle::SegShare::Own`]: the
+/// session allocates it itself and no other session's region stands behind it. The only kind of
+/// segment a step binds into ([`StepPlaced`], [`StagedRun`]), so a step's send can never reach
+/// an owner's region.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct OwnSeg(SegIdx);
+
+impl OwnSeg {
+    /// `seg`, when the bundle's share table ([`scratchy_spyre_bundle::SEGMENT_SHARE`]) calls it
+    /// the session's own.
+    fn of(seg: SegIdx) -> Option<Self> {
+        matches!(
+            scratchy_spyre_bundle::SEGMENT_SHARE[seg.get()],
+            scratchy_spyre_bundle::SegShare::Own
+        )
+        .then_some(Self(seg))
+    }
+
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+}
+
+/// ⭐ A SEGMENT THE SESSIONS OF A WORLD SHARE — resident or the arena
+/// ([`scratchy_spyre_bundle::SEGMENT_SHARE`]): the only kind a session borrows
+/// ([`Executor::mark_borrowed`]) or points at an owner's region ([`Executor::alias_seg_from`],
+/// [`Executor::alias_scratch_from`]). Every value is one of the consts below, each proved shared
+/// at compile time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SharedSeg(SegIdx);
+
+impl SharedSeg {
+    /// The segment `role` names. A role whose segment is the session's own fails the build at the
+    /// const that names it.
+    const fn of_role(role: scratchy_target_spyre::lower_subtile_tape_to_superdsc::SegRole) -> Self {
+        let i = role.segment();
+        assert!(
+            i < NUM_SEGMENTS,
+            "segment index out of range for this executor model"
+        );
+        assert!(
+            !matches!(
+                scratchy_spyre_bundle::SEGMENT_SHARE[i],
+                scratchy_spyre_bundle::SegShare::Own
+            ),
+            "a session's own segment is never shared"
+        );
+        Self(Seg(i))
+    }
+
+    /// The world's scratch ([`scratchy_spyre_bundle::SCRATCH_SEGMENT`]).
+    pub const SCRATCH: Self = Self::of_role(scratchy_spyre_bundle::SCRATCH_SEGMENT);
+
+    /// The resident segments ([`scratchy_spyre_bundle::RESIDENT_SEGMENTS`]), in that order.
+    pub const RESIDENT: [Self; scratchy_spyre_bundle::RESIDENT_SEGMENTS.len()] = {
+        let mut out = [Self::SCRATCH; scratchy_spyre_bundle::RESIDENT_SEGMENTS.len()];
+        let mut i = 0;
+        while i < out.len() {
+            out[i] = Self::of_role(scratchy_spyre_bundle::RESIDENT_SEGMENTS[i]);
+            i += 1;
+        }
+        out
+    };
+
+    /// How many segments the share table calls shared.
+    const COUNT: usize = {
+        let mut n = 0;
+        let mut i = 0;
+        while i < NUM_SEGMENTS {
+            if !matches!(
+                scratchy_spyre_bundle::SEGMENT_SHARE[i],
+                scratchy_spyre_bundle::SegShare::Own
+            ) {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    };
+
+    /// Every segment the share table calls shared, in index order — what a borrower takes from
+    /// the owner.
+    pub const ALL: [Self; Self::COUNT] = {
+        let mut out = [Self::SCRATCH; Self::COUNT];
+        let mut n = 0;
+        let mut i = 0;
+        while i < NUM_SEGMENTS {
+            if !matches!(
+                scratchy_spyre_bundle::SEGMENT_SHARE[i],
+                scratchy_spyre_bundle::SegShare::Own
+            ) {
+                out[n] = Self(Seg(i));
+                n += 1;
+            }
+            i += 1;
+        }
+        out
+    };
+
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+}
+
 /// ⭐ A STAGING SLOT'S EXTENT — the logical bytes rounded UP to a whole host page
 /// (the bundle's `page_cover`, spelled here): the extent a host-staged slot's device region is
 /// born at (the segment and weight-bank allocs in `prepare`). The boot ring sends the region
@@ -1970,7 +2074,7 @@ fn dump_prog_index(fp: &str) -> usize {
 /// statement of it.
 pub struct StepPlaced<'b> {
     id: bundle::PlaceId,
-    seg: SegIdx,
+    seg: OwnSeg,
     at: bundle::FlitOffset,
     src: crate::step_stage::StepSource<'b>,
 }
@@ -1993,7 +2097,7 @@ impl<'b> StepPlaced<'b> {
         self,
     ) -> (
         bundle::PlaceId,
-        SegIdx,
+        OwnSeg,
         bundle::FlitOffset,
         crate::step_stage::StepSource<'b>,
     ) {
@@ -2611,8 +2715,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     ///   SHORT IS LEGITIMATE, which is why this is `>` and not `!=`: several activations bind less
     ///   than their placement on purpose (pmask reserves `[nqh*mq, cap]` and binds one broadcast
     ///   row).
-    /// * A placement in a segment no step writes from the host ([`Self::step_bound_segs`]) is
-    ///   refused: the bundle's own role statement says no step binds there.
+    /// * A placement in a segment the sessions share ([`OwnSeg`]) is refused: a step binds only
+    ///   into the session's own segments.
     pub fn place_step<'b>(
         &self,
         id: bundle::PlaceId,
@@ -2653,13 +2757,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         let Some(seg) = SegIdx::checked(p.segment as i64) else {
             return Ok(None);
         };
-        if !self.step_bound_segs()[seg.get()] {
+        let Some(seg) = OwnSeg::of(seg) else {
             bail!(
-                "bind: activation '{id}' names seg{}, which no step writes from the host — the \
-                 placement and the bundle's own role statement disagree",
+                "bind: activation '{id}' names seg{}, which the sessions share — a step binds \
+                 only into the session's own segments",
                 p.segment
             );
-        }
+        };
         Ok(Some(StepPlaced {
             id,
             seg,
@@ -2825,7 +2929,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// This is what makes the prefill WIDTH LADDER cheap. Measured per session (granite-3.1-2b,
     /// 2.6 GB of weights): stage 1.70s + bind 0.40s + seg1 H2D 0.45s ≈ 2.6s, all of it producing a
     /// duplicate the alias then throws away.
-    pub fn mark_borrowed(&mut self, seg: SegIdx) -> Result<()> {
+    pub fn mark_borrowed(&mut self, seg: SharedSeg) -> Result<()> {
         // Must precede prepare: afterwards the full region is already allocated and H2D'd, so the
         // flag would silently do nothing. Refuse instead of pretending it took effect.
         if self.prepared {
@@ -2908,26 +3012,15 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// model allocated, memset, and held in RSS for the session's whole life.
     ///
     /// This is the BOOT-send statement only. Which segments a STEP writes from the host is a
-    /// different question with a different law — [`Self::step_bound_segs`] — and the two must
-    /// not be conflated: the weight segment's boot content is host-staged, yet no step ever
-    /// writes into it from the host.
+    /// different question with a different law — [`OwnSeg`] — and the two must not be
+    /// conflated: the weight segment's boot content is host-staged, yet no step ever writes into
+    /// it from the host.
     fn host_owned_seg(&self, i: usize) -> bool {
         use scratchy_target_spyre::lower_subtile_tape_to_superdsc::SegRole;
         i == SegRole::Weight.segment()
             || i == SegRole::Activation.segment()
             || i == SegRole::Logits.segment()
             || (self.code.layout.weight_tail.holds_weights(i) && self.stages_weights())
-    }
-
-    /// ⭐ THE SEGMENTS A STEP CAN WRITE FROM THE HOST — the one law that decides where a step's
-    /// bind may land ([`Self::place_step`]), READ off the bundle the bake packed (the layout's
-    /// own fold over its placements, [`bundle::StepBoundSegs`]): a segment is step-bound iff it
-    /// holds a placement whose role is not the weight segment's — the packed weights, the
-    /// banks, a spilled tail and the tp-recv window blocks minted into it AS weights are the
-    /// only placements the host never writes per step. The bake states the verdict once; this
-    /// never re-derives it.
-    fn step_bound_segs(&self) -> [bool; NUM_SEGMENTS] {
-        self.code.layout.step_bound_segs.0
     }
 
     /// ⭐ THE ONE DOOR THAT MATERIALIZES A HOST SHADOW FOR A READ. A device-only slot holds
@@ -5113,15 +5206,15 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // ([`flit_run`], the pack's run), and runs that sit end to end on BOTH sides — in the
         // placement and in the slot — go out as one send.
         //
-        // NEVER H2D a BORROWED segment: its device region belongs to another session, so a send
-        // into it would overwrite the owner's live data (for seg2 that is the whole KV cache).
+        // Every run lands in a segment the session holds as its own ([`OwnSeg`]), never one
+        // aliased onto an owner's region ([`SharedSeg`]), so no send here can reach another
+        // session's live data.
         //
         // The runs arrive in the order they land on the card — the pack's layout
         // ([`crate::step_stage::StepPack::pack`], the only maker of a step's view) — so runs that
         // touch on the card are neighbours here.
-        let me = self.tp_identity();
-        let aliased = &self.seg_aliased;
-        let sent_runs = || step.runs_for(me).filter(|r| !aliased[r.seg.get()]);
+        // Every run names the session's own segment ([`OwnSeg`]), so each one is sent.
+        let sent_runs = || step.runs_for(self.tp_identity());
         if d.phase_time {
             for r in sent_runs() {
                 eprintln!(
@@ -6022,13 +6115,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// fits inside it before it baked any. An intermediate is produced and consumed inside one
     /// forward, so the region carries nothing from one session's forward to another's.
     pub fn alias_scratch_from(&mut self, owner: &Executor<'a, '_, T>) -> Result<()> {
-        self.take_region(owner, scratchy_spyre_bundle::SCRATCH_SEGMENT.segment())
+        self.take_region(owner, SharedSeg::SCRATCH)
     }
 
-    /// Point segment `i` at the owner's region, and mark it taken so this session's preamble
-    /// never H2Ds its own host shadow over the owner's live data. The one step both aliases end
-    /// in ([`Self::alias_seg_from`], [`Self::alias_scratch_from`]).
-    fn take_region(&mut self, owner: &Executor<'a, '_, T>, i: usize) -> Result<()> {
+    /// Point shared segment `seg` at the owner's region, and mark it taken. The one step both
+    /// aliases end in ([`Self::alias_seg_from`], [`Self::alias_scratch_from`]).
+    fn take_region(&mut self, owner: &Executor<'a, '_, T>, seg: SharedSeg) -> Result<()> {
+        let i = seg.get();
         let src = owner.seg_addr[i]
             .as_ref()
             .ok_or_else(|| anyhow!("alias_seg(seg{i}): the owner has no region for it"))?;
@@ -6048,7 +6141,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         Ok(())
     }
 
-    pub fn alias_seg_from(&mut self, owner: &Executor<'a, '_, T>, seg: SegIdx) -> Result<()> {
+    pub fn alias_seg_from(&mut self, owner: &Executor<'a, '_, T>, seg: SharedSeg) -> Result<()> {
         let i = seg.get();
         let (Some(dst), Some(src)) = (self.seg_addr[i].as_ref(), owner.seg_addr[i].as_ref()) else {
             bail!("alias_seg(seg{i}): a session has no region for it");
@@ -6093,7 +6186,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 bail!("alias_seg(seg{i}): '{nm}' placed in src but ABSENT in dst — REFUSING");
             }
         }
-        self.take_region(owner, i)?;
+        self.take_region(owner, seg)?;
         // ⭐⭐ AND THE WEIGHT SEGMENT'S EXTRA BANKS — because they ARE the weight segment. Aliasing
         // seg1 while leaving a bank pointing at this session's own (zero-filled) region would give
         // the borrower a working body and a suffix that reads zeros: an lm_head of zeros makes every
@@ -6931,6 +7024,31 @@ mod tests {
     /// value exists only if the assert held.
     const _SEG6: SegIdx = SegIdx::known::<6>();
 
+    /// ⭐ EVERY SEGMENT IS EXACTLY ONE OF THE TWO — a step's own ([`OwnSeg`]) or a shared one
+    /// ([`SharedSeg`]), by the bundle's one share table: no segment a session borrows or aliases
+    /// can be named by a step bind, and the borrower's list is every shared segment.
+    #[test]
+    fn a_segment_is_the_sessions_own_or_shared_never_both() {
+        let shared: Vec<usize> = SharedSeg::ALL.iter().map(|s| s.get()).collect();
+        for seg in SegIdx::all() {
+            assert_eq!(
+                OwnSeg::of(seg).is_some(),
+                !shared.contains(&seg.get()),
+                "seg{}",
+                seg.get()
+            );
+        }
+        assert!(shared.contains(&SharedSeg::SCRATCH.get()));
+        assert!(
+            SharedSeg::RESIDENT
+                .iter()
+                .all(|r| shared.contains(&r.get()))
+        );
+        assert!(OwnSeg::of(SEG_MASK).is_some());
+        assert!(OwnSeg::of(SEG_KV).is_none() && OwnSeg::of(SEG_WEIGHT).is_none());
+        assert!(OwnSeg::of(SEG_INTERMEDIATE).is_none());
+    }
+
     /// ⭐ A PACKED BIND GOES OUT AS ITS OWN FLIT FOOTPRINT, ITS BYTES THE SEN RE-ENCODE, ITS PAD
     /// ZEROS: each run starts at the placement's own offset, covers the bind, and ends at the next
     /// flit; its bytes in the slot are `ieee_to_sen_bytes`' of the bound fp16 (the two-pass
@@ -6955,7 +7073,7 @@ mod tests {
         let binds = cases.iter().enumerate().rev().map(|(k, &(offset, n))| {
             let placed = StepPlaced {
                 id: bundle::PlaceId::Act(k as u32),
-                seg: SEG_MASK,
+                seg: OwnSeg::of(SEG_MASK).expect("seg3 is the session's own"),
                 at: bundle::FlitOffset::mint(offset),
                 src: crate::step_stage::StepSource::F16(&ieee_vals[..2 * n]),
             };
@@ -7020,9 +7138,10 @@ mod tests {
         use ktir_superdsc::collective::Rank;
         type W = ktir_superdsc::collective::TpWorld<2>;
         let (r0, r1) = (Rank::<W>::of::<0>(), Rank::<W>::of::<1>());
+        let seg = OwnSeg::of(SEG_MASK).expect("seg3 is the session's own");
         let place = |id, at, src| StepPlaced {
             id: bundle::PlaceId::Act(id),
-            seg: SEG_MASK,
+            seg,
             at: bundle::FlitOffset::mint(at),
             src,
         };

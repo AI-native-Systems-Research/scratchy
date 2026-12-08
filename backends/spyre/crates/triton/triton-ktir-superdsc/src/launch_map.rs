@@ -49,13 +49,6 @@ pub fn write_placements(
     for (i, b) in seg_bytes.iter().enumerate() {
         let _ = write!(s, "{}{}", if i == 0 { "" } else { ", " }, b);
     }
-    s.push_str("],\n  \"step_bound_segs\": [");
-    // ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the layout's own fold (`BundleLayout::
-    // step_bound_segs`, the ONE statement of the shadow law's verdict), written out so the
-    // launcher reads it off the file rather than re-deriving it from the placement rows.
-    for (i, b) in layout.step_bound_segs().0.iter().enumerate() {
-        let _ = write!(s, "{}{}", if i == 0 { "" } else { ", " }, b);
-    }
     s.push_str("],\n  \"places\": [\n");
     for (i, (tid, p)) in layout.placements.iter().enumerate() {
         let _ = writeln!(

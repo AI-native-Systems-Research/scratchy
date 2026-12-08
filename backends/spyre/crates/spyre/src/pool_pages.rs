@@ -288,7 +288,8 @@ pub fn pools_page_bytes(pools: &[crate::wiring::KvPool]) -> PerPageBytes {
 /// - The OWNER allocates the weights and their banks, and its pool is its pages, so its KV segment
 ///   is charged per page. Its scratch is its world's arena, charged once for the world.
 /// - A BORROWER pays a placeholder for each segment it takes from the owner
-///   ([`scratchy_spyre_bundle::BORROWED_SEGMENTS`]) and each bank it aliases. Its spilled weight
+///   (every segment [`scratchy_spyre_bundle::SEGMENT_SHARE`] does not call the session's own)
+///   and each bank it aliases. Its spilled weight
 ///   tail sits in its own intermediate colour, so it is its own.
 ///
 /// Every session states its scratch extent ([`Residency::scratch`]), so the world's sum covers its

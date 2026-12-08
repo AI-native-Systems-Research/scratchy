@@ -185,24 +185,34 @@ pub const RESIDENT_SEGMENTS: [ktir_superdsc::placement::SegRole; 2] = [
 pub const SCRATCH_SEGMENT: ktir_superdsc::placement::SegRole =
     ktir_superdsc::placement::SegRole::Intermediate;
 
-/// ⭐ THE SEGMENTS A BORROWER HOLDS AS A PLACEHOLDER AND TAKES FROM THE OWNER — the resident ones
-/// ([`RESIDENT_SEGMENTS`], placed identically in every bundle) and the scratch
-/// ([`SCRATCH_SEGMENT`], which fits inside the owner's arena).
-pub const BORROWED_SEGMENTS: [ktir_superdsc::placement::SegRole; 3] =
-    [RESIDENT_SEGMENTS[0], RESIDENT_SEGMENTS[1], SCRATCH_SEGMENT];
+/// ⭐ HOW THE SESSIONS OF A WORLD HOLD ONE SEGMENT — each segment has exactly one of these
+/// ([`SEGMENT_SHARE`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SegShare {
+    /// Placed identically in every bundle ([`RESIDENT_SEGMENTS`]): the owner allocates it, and
+    /// every other session aliases the owner's.
+    Resident,
+    /// The world's scratch ([`SCRATCH_SEGMENT`]): the owner allocates the world's arena, and every
+    /// session's forwards run in it.
+    Arena,
+    /// The session's own: it allocates the segment itself and no other session writes it. The
+    /// only kind of segment a step binds into, and the only kind that holds what no op writes
+    /// (the held segment, `ktir_superdsc::placement::HELD_SEGMENT`).
+    Own,
+}
 
-// ⛔ THE HELD SEGMENT IS NEVER BORROWED — a value no op writes is what the session put there, and
-// a borrowed segment is another session's. A table that borrows it fails the build.
-const _: () = {
+/// ⭐ EVERY SEGMENT'S ONE SHARE, by index — the resident segments and the arena as named above,
+/// and every other segment the session's own. A borrower takes exactly the segments this does not
+/// call [`SegShare::Own`] ([`SessionRole::holds`]), and a step binds only into those it does.
+pub const SEGMENT_SHARE: [SegShare; NUM_SEGMENTS] = {
+    let mut share = [SegShare::Own; NUM_SEGMENTS];
     let mut i = 0;
-    while i < BORROWED_SEGMENTS.len() {
-        assert!(
-            BORROWED_SEGMENTS[i].segment() != ktir_superdsc::placement::HELD_SEGMENT,
-            "the held segment is in BORROWED_SEGMENTS: a session would read another's bytes \
-             where no op of its own writes"
-        );
+    while i < RESIDENT_SEGMENTS.len() {
+        share[RESIDENT_SEGMENTS[i].segment()] = SegShare::Resident;
         i += 1;
     }
+    share[SCRATCH_SEGMENT.segment()] = SegShare::Arena;
+    share
 };
 
 /// ⭐ HOW A SESSION HOLDS ONE SEGMENT ON THE CARD — its own allocation, or the owner's, aliased.
@@ -273,13 +283,12 @@ pub enum SessionRole {
 }
 
 impl SessionRole {
-    /// How a session of this role holds segment `seg`: a borrower borrows [`BORROWED_SEGMENTS`] and allocates every other.
+    /// How a session of this role holds segment `seg`: a borrower borrows every segment the
+    /// sessions share ([`SEGMENT_SHARE`]) and allocates its own.
     pub fn holds(self, seg: usize) -> SegmentHold {
-        match self {
-            Self::Borrower if BORROWED_SEGMENTS.iter().any(|r| r.segment() == seg) => {
-                SegmentHold::Borrowed
-            }
-            Self::Borrower | Self::Owner => SegmentHold::Allocated,
+        match (self, SEGMENT_SHARE.get(seg)) {
+            (Self::Borrower, Some(SegShare::Resident | SegShare::Arena)) => SegmentHold::Borrowed,
+            (Self::Borrower | Self::Owner, _) => SegmentHold::Allocated,
         }
     }
 }
@@ -302,9 +311,7 @@ pub use ktir_superdsc::ktir_node::{Elementwise, Program};
 pub use ktir_superdsc::place::{HeldRole, OpLocalKind, OpLocalRole, PlaceId, SynthId, SynthRole};
 /// The segment budget's verdict on the weight tail, declared beside the producer's layout for the
 /// same reason as [`PlaceId`]: both ends read the one type.
-pub use ktir_superdsc::placement::{
-    FLIT_BYTES, FlitOffset, KvBank, ScratchArena, StepBoundSegs, WeightTail,
-};
+pub use ktir_superdsc::placement::{FLIT_BYTES, FlitOffset, KvBank, ScratchArena, WeightTail};
 
 /// One tensor's baked placement inside its segment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -545,12 +552,6 @@ pub struct BundleLayout<'a> {
     /// actually runs, the `SegRole::Logits` law: a bundle-stated fact survives renumbering
     /// because each bundle states its own.
     pub num_sources: u32,
-    /// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the bake's verdict ([`StepBoundSegs`], stated
-    /// once over the placements the bake packed), read by the card as the law that decides which
-    /// slots keep a host shadow after prepare. Never re-derived at load: the deleted walk combined
-    /// the session's bind history (`weight_ids`) with a reserved-tid predicate to reconstruct what
-    /// the placement pass's own roles had said all along.
-    pub step_bound_segs: StepBoundSegs,
     /// ⭐ THE SOURCES NO PER-STEP BIND FILLS — prefix-KV caches and load-time constant tables,
     /// the ids the completeness check excuses. The bake derives them from the same nodes the
     /// wiring's `layers`/`load_consts` lists derive from, and asserts each is a real source of
@@ -1333,26 +1334,30 @@ mod tests {
 
     #[test]
     fn a_borrower_holds_the_resident_segments_and_the_scratch_as_placeholders() {
-        use ktir_superdsc::placement::SegRole;
-        for r in BORROWED_SEGMENTS {
-            assert_eq!(
-                SessionRole::Borrower.holds(r.segment()),
-                SegmentHold::Borrowed
-            );
-            assert_eq!(
-                SessionRole::Owner.holds(r.segment()),
-                SegmentHold::Allocated
-            );
-        }
-        // The activations, the logits and the intermediate colours are every session's own: the
-        // colours hold the pool's statics and a spilled weight tail, which no arena carries.
+        use ktir_superdsc::placement::{HELD_SEGMENT, SegRole};
+        // The weights and the KV pool are resident, the intermediate segment is the arena, and
+        // the activations, the logits, the held segment and the last colour are every session's
+        // own: the colours hold the pool's statics and a spilled weight tail, which no arena
+        // carries.
+        let share = |seg: usize| SEGMENT_SHARE[seg];
+        assert_eq!(share(SegRole::Weight.segment()), SegShare::Resident);
+        assert_eq!(share(SegRole::Kv.segment()), SegShare::Resident);
+        assert_eq!(share(SegRole::Intermediate.segment()), SegShare::Arena);
         for seg in [
             SegRole::Activation.segment(),
             SegRole::Logits.segment(),
-            5,
+            HELD_SEGMENT,
             6,
         ] {
-            assert_eq!(SessionRole::Borrower.holds(seg), SegmentHold::Allocated);
+            assert_eq!(share(seg), SegShare::Own);
+        }
+        for seg in 0..NUM_SEGMENTS {
+            let borrowed = share(seg) != SegShare::Own;
+            assert_eq!(
+                SessionRole::Borrower.holds(seg) == SegmentHold::Borrowed,
+                borrowed
+            );
+            assert_eq!(SessionRole::Owner.holds(seg), SegmentHold::Allocated);
         }
         assert_eq!(
             (page_cover(0), page_cover(1), page_cover(4096)),
