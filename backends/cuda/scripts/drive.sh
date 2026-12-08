@@ -6,7 +6,7 @@
 # Environment (README.md): NAMESPACE (required), KUBE_CONTEXT (default: kubectl's current one),
 # WORKDIR (default: the current directory), the pod template's fields (IMAGE, NODE_SELECTOR_KEY,
 # NODE_SELECTOR_VALUE, TOLERATION_KEY, TOLERATION_VALUE, HF_SECRET), and what the run script reads
-# (REPO_URL, SHA, BASE, SHA_A, SHA_B, MODEL, FETCH_REFS, VLLM_VERSION), handed to the pod as /work/env.sh.
+# (REPO_URL, SHA, BASE, SHA_A, SHA_B, MODEL, FETCH_REFS, VLLM_VERSION, VLLM_PIP), handed to the pod as /work/env.sh.
 # BASELINE_COHERENCE, if set, is a local coherence-scr.json e2e.sh compares its tokens against.
 set -o pipefail
 SD=$(cd "$(dirname "$0")" && pwd)
@@ -31,7 +31,7 @@ sed "s|\${POD}|$POD|; s|\${NAMESPACE}|$NAMESPACE|; s|\${IMAGE}|$IMAGE|; s|\${NOD
   "$SD/pod-template.yml" > $render || exit 1
 grep -q "^  name: $POD$" $render && ! grep -q '\${' $render || { echo "pod template did not render: $render"; exit 1; }
 env_sh=logs/$POD/env.sh
-for v in REPO_URL SHA BASE SHA_A SHA_B MODEL FETCH_REFS VLLM_VERSION; do
+for v in REPO_URL SHA BASE SHA_A SHA_B MODEL FETCH_REFS VLLM_VERSION VLLM_PIP; do
   [ -n "${!v}" ] && printf 'export %s=%q\n' "$v" "${!v}"
 done > $env_sh
 alive(){ for i in 1 2 3 4 5; do k get pod $POD >/dev/null 2>&1 && return 0; /bin/sleep 60; done; return 1; }

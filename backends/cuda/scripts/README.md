@@ -21,7 +21,7 @@ out, and deletes the pod, always (also on failure or Ctrl-C).
 | `FETCH_REFS` | branches to fetch first, when a SHA is not otherwise fetchable | none |
 | `BASELINE_COHERENCE` | a local `coherence-scr.json` from an earlier run, whose tokens `e2e.sh` compares against | none |
 | `SCRATCHY_IMAGE_REPO` (`start.sh` s1, s2 scratchy; `images.sh`) | where the scratchy runtime images (`Dockerfile`) were pushed, e.g. `quay.io/<you>/scratchy-cuda`; each model's image is `<repo>:<sha8>-<stem>` at `SHA` (`models.sh`'s `scratchy_image`) | required |
-| `VLLM_IMAGE` (`start.sh` s1, s2), `VLLM_VERSION` (`start.sh` s3, `e2e.sh`) | vLLM's image, and the version pip installs | `models.sh`'s: `vllm/vllm-openai:v<VLLM_VERSION>`, `0.31.0` |
+| `VLLM_IMAGE` (`start.sh` s1, s2), `VLLM_VERSION`, `VLLM_PIP` (`start.sh` s3, `e2e.sh`) | vLLM's image, the version pip installs, and everything pip installs for it: vLLM plus the nvcc wheels pinned to its torch's CUDA, which move with `VLLM_VERSION` | `models.sh`'s: `vllm/vllm-openai:v<VLLM_VERSION>`, `0.31.0`, `vllm==<VLLM_VERSION> nvidia-cuda-nvcc==13.0.88 nvidia-cuda-crt==13.0.88` |
 | `DOWNLOADER_IMAGE`, `CUDA_DEVEL_IMAGE` (`start.sh`) | the shared weights downloader (s1, s2), and s3's base | `python:3.12-slim`, `nvidia/cuda:12.9.1-devel-ubuntu22.04` |
 | `DRY_RUN` (`start.sh`) | `1`: render the pod and print it through `kubectl --dry-run=client -o yaml`, creating nothing | unset |
 
@@ -72,7 +72,7 @@ NAMESPACE=… REPO_URL=… SHA=… MODEL=gemma ./drive.sh scratchy-cuda-nsys-gem
      phase); the start time is schedule + pull + server init + first answer;
    - `s2`, weights downloaded: the same, with the download inside the clock (creation to answer);
    - `s3`, install: `nvidia/cuda:12.9.1-devel-ubuntu22.04`, then apt, rustup, clone and `cargo build`
-     (scratchy at `SHA`) or a venv and `pip install vllm==$VLLM_VERSION`, then the download, all on
+     (scratchy at `SHA`) or a venv and `pip install $VLLM_PIP`, then the download, all on
      the clock.
 
    In `s1` and `s2` both engines take their weights from the same init container

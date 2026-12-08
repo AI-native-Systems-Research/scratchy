@@ -38,8 +38,12 @@ export VFLAGS="--max-model-len 8192 --no-enable-prefix-caching"
 # (Qwen3.8-27B: "exceeds available Mamba cache blocks (827)"). 64 covers the concurrency-16 cell.
 export VBATCH_SFLAGS="${SFLAGS/--max-num-seqs 1/--max-num-seqs 64}"
 
-# vLLM's version, the one pip installs (e2e.sh, start.sh s3), and its image at that version.
+# vLLM's version, the packages pip installs for it (e2e.sh, start.sh s3), and its image at that version.
 export VLLM_VERSION=${VLLM_VERSION:-0.31.0}
+# vLLM 0.31.0's torch pins CUDA 13.0 (cuda-toolkit 13.0.3), but nothing pins the nvcc wheel FlashInfer
+# compiles its sampling kernels with: pip took 13.5.79, whose headers refuse 13.0's ("CUDA compiler
+# and CUDA toolkit headers are incompatible") and the server never came up. Move these with VLLM_VERSION.
+export VLLM_PIP=${VLLM_PIP:-"vllm==$VLLM_VERSION nvidia-cuda-nvcc==13.0.88 nvidia-cuda-crt==13.0.88"}
 export VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:v$VLLM_VERSION}
 
 # The quant preset every model is built at: the CUDA build compiles FP8 only.

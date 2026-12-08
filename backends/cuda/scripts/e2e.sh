@@ -117,7 +117,7 @@ cat /results/gpu-bus.txt | tee -a /logs/exits.txt
 gpu_clean "pod start" || stop "GPU busy at pod start"
 python3 -m venv /opt/vllm
 # vLLM installs in the background while scratchy builds and runs (pip only downloads).
-( t0=$(date +%s); /opt/vllm/bin/pip install vllm==$VLLM_VERSION >/logs/vllm-pip.log 2>&1; rc=$?; echo "EXIT vllm-pip $rc WALL=$(( $(date +%s)-t0 ))s" >> /logs/exits.txt ) &
+( t0=$(date +%s); /opt/vllm/bin/pip install $VLLM_PIP >/logs/vllm-pip.log 2>&1; rc=$?; echo "EXIT vllm-pip $rc WALL=$(( $(date +%s)-t0 ))s" >> /logs/exits.txt ) &
 VPIP=$!
 python3 -m venv /opt/hf
 run hfpip /opt/hf/bin/pip install huggingface_hub || stop "huggingface_hub"
