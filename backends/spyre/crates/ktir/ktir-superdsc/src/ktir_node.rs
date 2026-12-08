@@ -756,12 +756,14 @@ impl KtirNode {
 }
 
 /// The scratchpad plan a program was lowered under ([`crate::emit::lx_plan`]): the division
-/// it chose and the tensors it pinned. A card bake lowers each program twice into one layout — the
-/// pass that declares the bundle's synthetics, then the real one — and the second lowers under the
-/// first's plan, with the first's tensors, rather than planning again around the first's own pins.
+/// it chose, whether its ops took their writers' offers, and the tensors it pinned. A card bake
+/// lowers each program twice into one layout — the pass that declares the bundle's synthetics,
+/// then the real one — and the second lowers under the first's plan, with the first's tensors,
+/// rather than planning again around the first's own pins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WalkPlan {
     pub division: Option<crate::placement::WalkDivision>,
+    pub writers: crate::placement::WriterDivision,
     pub pinned: Vec<crate::place::PlaceId>,
 }
 

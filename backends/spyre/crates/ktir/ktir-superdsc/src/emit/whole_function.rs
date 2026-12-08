@@ -4950,6 +4950,9 @@ pub fn lower_planned<T: crate::collective::Tp>(
     // The plan's division is this program's alone: every other function of the bundle divides as
     // its own ops do.
     layout.lx_division.set(None);
+    layout
+        .lx_writers
+        .set(crate::placement::WriterDivision::Declined);
     let ops = ops?;
     if *node.minted.lock().unwrap_or_else(|p| p.into_inner()) != probed {
         return err(format!(

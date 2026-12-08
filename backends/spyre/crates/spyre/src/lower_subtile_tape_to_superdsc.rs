@@ -1703,6 +1703,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         lx_planned: Default::default(),
         lx_probe: Default::default(),
         lx_division: Default::default(),
+        lx_writers: Default::default(),
         arrangements: std::cell::RefCell::new(std::collections::BTreeMap::new()),
         kv_request_stride_bytes,
         // ⛔ THE CLASS REGISTRIES, filled where their tables are placed above — the door resolves
@@ -7873,6 +7874,7 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
         lx_planned: _,
         lx_probe: _,
         lx_division: _,
+        lx_writers: _,
     } = l;
 
     let mut places: Vec<bundle::Placement> = placements

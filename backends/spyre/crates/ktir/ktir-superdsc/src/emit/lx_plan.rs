@@ -30,6 +30,7 @@ use crate::ktir_node::KtirNode;
 use crate::place::{PlaceId, SynthId};
 use crate::placement::{
     BundleLayout, LxPin, LxPlanWindow, LxProbe, LxShare, LxTouch, PinDivision, WalkDivision,
+    WriterDivision, WriterOffers,
 };
 
 /// The 128-byte pin granularity [`BundleLayout::synth_lx_core_local`] reserves at.
@@ -59,6 +60,14 @@ struct Lifetime {
 /// whether it reads it.
 type OpUses<'a> = (bool, Vec<(&'a str, bool)>);
 
+/// One candidate the plan probes: its row groups ([`BundleLayout::lx_division`]) and whether the
+/// ops take their writers' offers ([`BundleLayout::lx_writers`]). The default is the ops' own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Choice {
+    groups: Option<WalkDivision>,
+    writers: WriterDivision,
+}
+
 /// Plan `node`'s function into `layout` ([`BundleLayout::lx_planned`], [`BundleLayout::lx_division`]).
 /// `probe` lowers the function into the layout it is handed; it runs on copies of `layout`, once per
 /// candidate division, and its descriptors are thrown away. Run before the real lowering, which
@@ -71,6 +80,12 @@ type OpUses<'a> = (bool, Vec<(&'a str, bool)>);
 /// [`crate::placement::WalkDivision::HeadsInner`]) — is probed, and the one that leaves the fewest of
 /// its minted bytes in HBM wins (torch-spyre's `score_leaf`, `exhaustive_search.py`: the whole
 /// footprint of every buffer the placement does not pin); a tie keeps the ops' own.
+///
+/// ⭐ AND THE OPS' WRITERS' DIVISIONS ([`crate::work::EwDivision::Writer`]): an op reading what the op
+/// before it wrote may offer that op's split, which hands each core back what its own core wrote — the
+/// value can then stay in LX. Taking the offers is one more candidate, scored the same way, probed only
+/// when the ops' own probe saw an offer ([`LxProbe::offers`]), so a program that makes none pays no
+/// second probe.
 ///
 /// ⭐ ONCE PER PROGRAM. A program already planned into this layout ([`KtirNode::lx_plan`], its
 /// pinned tensors still planned here) lowers under that plan again, with the tensors it minted: a card
@@ -97,6 +112,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .all(|id| layout.lx_planned.borrow().contains_key(id))
     {
         layout.lx_division.set(done.division);
+        layout.lx_writers.set(done.writers);
         return Ok(None);
     }
     let minted = || -> BTreeSet<u32> {
@@ -114,7 +130,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     };
-    let mut best: Option<(u64, Option<WalkDivision>, Vec<Candidate>, MintRecord)> = None;
+    let mut best: Option<(u64, Choice, Vec<Candidate>, MintRecord)> = None;
     // A minted tensor's whole footprint, wherever the probe declared it.
     let footprint = |l: &BundleLayout, name: &str| -> u64 {
         l.synth
@@ -123,32 +139,50 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .or(l.lx.borrow().full_sizes.get(name).copied())
             .unwrap_or(0)
     };
-    let candidates = batch_groups(node)
-        .into_iter()
-        .map(WalkDivision::Batches)
-        .chain(heads_inner(node));
+    // The ops' own division first, so a tie keeps it; taking the writers' offers joins once the
+    // ops' own probe has seen one.
+    let own = Choice::default();
+    let mut candidates: Vec<Choice> = std::iter::once(None)
+        .chain(
+            batch_groups(node)
+                .into_iter()
+                .map(WalkDivision::Batches)
+                .chain(heads_inner(node))
+                .map(Some),
+        )
+        .map(|groups| Choice { groups, ..own })
+        .collect();
     // Every probe mints from the record the plan started with: a division that mints in another
     // order would otherwise find a key an earlier probe recorded under a tid this probe has since
     // handed to a different value, and address the two as one tensor.
     let initial = record();
-    for groups in std::iter::once(None).chain(candidates.map(Some)) {
+    let mut next = 0;
+    while let Some(&choice) = candidates.get(next) {
+        next += 1;
         *node.minted.lock().unwrap_or_else(|p| p.into_inner()) = initial.clone();
         let copy = layout.clone();
-        copy.lx_division.set(groups);
+        copy.lx_division.set(choice.groups);
+        copy.lx_writers.set(choice.writers);
         *copy.lx_probe.borrow_mut() = Some(LxProbe::binding(PinDivision::RowsFirst));
-        // A division the program cannot take — a form that refuses its shape — is no candidate, as
-        // torch-spyre's search drops an illegal split; the ops' own division must lower.
+        // A division the program cannot take — a form that refuses its shape, a writer's split the
+        // reader's bytes do not pay for — is no candidate, as torch-spyre's search drops an illegal
+        // split; the ops' own division must lower.
         let ops = match probe(&copy) {
             Ok(ops) => ops,
-            Err(_) if groups.is_some() => continue,
+            Err(_) if choice != own => continue,
             Err(e) => return Err(e),
         };
-        let touches = copy
+        let (touches, offers) = copy
             .lx_probe
             .borrow_mut()
             .take()
-            .map(|p| p.log)
-            .unwrap_or_default();
+            .map_or((Vec::new(), WriterOffers::None), |p| (p.log, p.offers));
+        if choice == own && offers == WriterOffers::Made {
+            candidates.push(Choice {
+                writers: WriterDivision::Taken,
+                ..own
+            });
+        }
         let life = lifetimes(ops.iter().map(|e| {
             (
                 e.walk.is_some(),
@@ -177,14 +211,15 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .map(|name| footprint(&copy, &name))
             .sum();
         if best.as_ref().is_none_or(|(b, ..)| in_hbm < *b) {
-            best = Some((in_hbm, groups, chosen, record()));
+            best = Some((in_hbm, choice, chosen, record()));
         }
     }
-    let (_, groups, chosen, minted_under) = best.unwrap_or_default();
+    let (_, choice, chosen, minted_under) = best.unwrap_or_default();
     // The real lowering mints as the chosen division's probe did, so the record it replays is that
     // probe's, whichever candidate ran last.
     *node.minted.lock().unwrap_or_else(|p| p.into_inner()) = minted_under;
-    layout.lx_division.set(groups);
+    layout.lx_division.set(choice.groups);
+    layout.lx_writers.set(choice.writers);
     let pinned: Vec<PlaceId> = chosen.iter().map(|c| PlaceId::Act(c.tid)).collect();
     let reach = chosen
         .iter()
@@ -207,7 +242,8 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             )
         }));
     *node.lx_plan.lock().unwrap_or_else(|p| p.into_inner()) = Some(crate::ktir_node::WalkPlan {
-        division: groups,
+        division: choice.groups,
+        writers: choice.writers,
         pinned,
     });
     Ok(Some(window))
