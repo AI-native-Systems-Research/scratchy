@@ -217,13 +217,13 @@ cargo clippy -p scratchy-models --features smollm2-135m,hf-completions -- -D war
 # Linux / workspace job: the root workspace, then spyre's two (backends/spyre, backends/spyre-hw).
 # Both spyre workspaces resolve senlib-rs (and deeptools-rs in it) at the tree's `senlib-rs/`:
 # with no real checkout there, write CI's manifest-only stub first.
-scripts/ci-senlib-stub.sh
+backends/spyre/scripts/ci-senlib-stub.sh
 cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct -- -D warnings
 (cd backends/spyre && \
   cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0 \
     --exclude scratchy-target-spyre-bake -- -D warnings)
 # The card workspace's own clippy compiles flex-rs, so it needs the real senlib-rs checkout:
-# it is scripts/spyre-hw-card-gate.sh, on a card host. Against the stub, CI lints the binary:
+# it is backends/spyre-hw/scripts/spyre-hw-card-gate.sh, on a card host. Against the stub, CI lints the binary:
 (cd backends/spyre-hw && cargo clippy -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli \
   --all-targets --features spyre-emu,model/granite-3.1-8b-instruct,snt1p0 -- -D warnings)
 # ... and the CUDA workspace (backends/cuda), no nvcc: CI's linux-cuda job lints it and runs its host and tape tests

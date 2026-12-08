@@ -82,7 +82,7 @@ cargo build --release --config patches/oco.toml -Fspyre-hw,snt1p0,model/granite-
 # for the senlib-rs branch a scratchy PR names (the checkout beside the tree):
 git -C ../senlib-rs checkout <branch>
 # to RUN what the build made on the card host (the loader-identity law), the env:
-. ../../scripts/spyre-card-env.sh
+. scripts/spyre-card-env.sh
 ./target/release/spyre chat RedHatAI/granite-3.1-8b-instruct-FP8-dynamic -q "..." --bench
 ```
 
@@ -98,7 +98,7 @@ git -C ../senlib-rs checkout <branch>
   its owners, not this repository.
 - Only `spyre-hw` builds the device compile (the bake, `scratchy-target-spyre-bake`); the
   emulator and `spyre-lower` builds resolve senlib-rs but compile none of it. CI resolves
-  against `scripts/ci-senlib-stub.sh`, which writes a manifest-only `senlib-rs/` stub beside
+  against `backends/spyre/scripts/ci-senlib-stub.sh`, which writes a manifest-only `senlib-rs/` stub beside
   the tree (and refuses to write over a real checkout).
 - On a pod the tree arrives by `oc rsync --delete` of a worktree, with no senlib-rs inside
   it: the pods have no credentials for github.ibm.com, so the pod's `senlib-rs` sits beside

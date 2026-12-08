@@ -55,9 +55,9 @@
 # The reference is never booted — only compared by bytes.
 #
 # Usage:
-#   scripts/spyre_card_timing.sh <candidate-scr> <reference-scr> \
+#   backends/spyre-hw/scripts/spyre_card_timing.sh <candidate-scr> <reference-scr> \
 #       [--model 2b|8b] [--cells long] [--port N]
-#   scripts/spyre_card_timing.sh --self-test
+#   backends/spyre-hw/scripts/spyre_card_timing.sh --self-test
 #
 # Environment:
 #   DS_1K   the shared conc-8 ~1k dataset (default
@@ -74,7 +74,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(dirname "$HERE")"
+REPO="$(cd "$HERE/../../.." && pwd)"
 
 CAND="" REF="" PORT=8079 MODEL_KIND="" CELLS="" SELF_TEST=no
 usage() { awk 'NR == 1 { next } /^#/ { print substr($0, 3); next } { exit }' "$0" >&2; exit 64; }
@@ -308,7 +308,7 @@ PY
 }
 
 # ---- self-test: the parser, the guards, the gates and the report -------------
-# No pod, no card: the same bar as scripts/spyre_pr_cells.sh's --self-test,
+# No pod, no card: the same bar as backends/spyre-hw/scripts/spyre_pr_cells.sh's --self-test,
 # plus the report assembler on fixtures — the numbers, ratios and refusals
 # the pod run will print, checked before any card time.
 self_test() {

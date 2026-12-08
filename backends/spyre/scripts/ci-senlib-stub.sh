@@ -21,7 +21,7 @@
 # metadata`, `cargo fmt`) runs against the stub, and any step that would COMPILE
 # flex-rs fails loudly on its unresolved imports instead of passing against a hollow
 # crate. The steps that must compile flex-rs (the card-surface clippy, the worker's
-# card path, the card crate's compile_fail doctests) are scripts/spyre-hw-card-gate.sh,
+# card path, the card crate's compile_fail doctests) are backends/spyre-hw/scripts/spyre-hw-card-gate.sh,
 # run on a card host with the real checkout in the tree — never here.
 #
 # Idempotent: rewrites the same bytes, so a job may call it before any step.
@@ -33,7 +33,7 @@
 # this script did not write).
 set -euo pipefail
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")/../../.." && pwd)
 # BESIDE the tree, where the layout contract puts the real checkout — never
 # inside it, so nothing synthesized lands where a checkout could be committed.
 stub="$(dirname "$root")/senlib-rs"
@@ -54,7 +54,7 @@ done
 mkdir -p "$stub/crates/flex-rs/src" "$stub/deeptools-rs/crates/dxp-frontend/src"
 
 cat >"$stub/Cargo.toml" <<'EOF'
-# CI stub (scripts/ci-senlib-stub.sh) — not the real senlib-rs workspace. The real
+# CI stub (backends/spyre/scripts/ci-senlib-stub.sh) — not the real senlib-rs workspace. The real
 # checkout is IBM-internal; this exists so the sibling path the card workspace's
 # manifests resolve against is present on a runner. Its flex-rs has no source.
 [workspace]
@@ -65,7 +65,7 @@ exclude = ["deeptools-rs"]
 EOF
 
 cat >"$stub/crates/flex-rs/Cargo.toml" <<'EOF'
-# CI stub (scripts/ci-senlib-stub.sh): the real flex-rs manifest's name, version and
+# CI stub (backends/spyre/scripts/ci-senlib-stub.sh): the real flex-rs manifest's name, version and
 # the features backends/spyre-hw names — and nothing else. No dependencies, so the
 # stub resolves standalone; no source, so nothing can compile against it and pass.
 # `alloc-census` is named by the seat's census wiring (the card crate's feature of
@@ -86,7 +86,7 @@ EOF
 : >"$stub/crates/flex-rs/src/lib.rs"
 
 cat >"$stub/deeptools-rs/Cargo.toml" <<'EOF'
-# CI stub (scripts/ci-senlib-stub.sh) — not the real deeptools-rs workspace, which is
+# CI stub (backends/spyre/scripts/ci-senlib-stub.sh) — not the real deeptools-rs workspace, which is
 # IBM-internal (in senlib-rs). Its dxp-frontend has no source.
 [workspace]
 resolver = "2"
@@ -94,7 +94,7 @@ members = ["crates/dxp-frontend"]
 EOF
 
 cat >"$stub/deeptools-rs/crates/dxp-frontend/Cargo.toml" <<'EOF'
-# CI stub (scripts/ci-senlib-stub.sh): the real dxp-frontend manifest's name, version and
+# CI stub (backends/spyre/scripts/ci-senlib-stub.sh): the real dxp-frontend manifest's name, version and
 # the features backends/spyre names — and nothing else. No dependencies, so the stub
 # resolves standalone; no source, so nothing can compile against it and pass.
 [package]

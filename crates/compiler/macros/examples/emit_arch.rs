@@ -37,8 +37,7 @@ fn main() {
     //     list: only those presets synthesize (what a build with those
     //     `quant/<preset>` features emits).
     //   - `emit_arch qwen3 "" qwen3-0.6b` — the empty string: dense-only,
-    //     matching a plain `-Fmodel/<stem>` build with no quant features (the
-    //     form `scripts/emit-arch.sh` passes by default).
+    //     matching a plain `-Fmodel/<stem>` build with no quant features.
     //   - `emit_arch qwen3` — no argument at all: every preset and every stem
     //     in the arch, the legacy bare-invocation behaviour.
     let quants = args.next().map(|presets| {
@@ -50,8 +49,8 @@ fn main() {
     });
     // The models to emit, as explicit stems of this arch — a value too: the
     // scope is never read out of the environment here. Zero stems = every
-    // config in the arch (the bare verification run); `scripts/emit-arch.sh`
-    // passes the one stem it means as this argument.
+    // config in the arch (the bare verification run); a scoped run names the
+    // one stem it means.
     let stems: Vec<String> = args.collect();
     let mut scope = if stems.is_empty() {
         Scope::all()
