@@ -949,7 +949,9 @@ fn glance(sweep: &Sweep) -> Element {
         Section { id: "glance", level: 2,
             Stack { gap: 4,
                 Heading { "At a glance" }
-                Tile { style: "width: fit-content; max-width: 100%",
+                // At least as wide as its four tabs, however few columns the
+                // sweep's degrees give the heat maps.
+                Tile { style: "width: fit-content; min-width: min(100%, 44rem); max-width: 100%",
                     Stack { gap: 5,
                         Tabs { selected: slug(HEAT_MAPS), kind: TabsKind::Contained,
                             TabItem { value: slug(HEAT_MAPS), target: Some(slug(HEAT_MAPS)), selected: true, "{HEAT_MAPS}" }
