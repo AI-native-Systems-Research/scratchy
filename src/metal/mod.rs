@@ -1,6 +1,6 @@
 //! metal.html, from data/metal/<machine>/*.json.gz.
 //!
-//! Each data file is one run of scripts/bench_metal_matrix.sh, gzipped and
+//! Each data file is one run of backends/metal/scripts/bench_metal_matrix.sh, gzipped and
 //! otherwise unedited, in its Mac's folder: <machine>/<YYYY-MM-DDTHHMMSSZ>-<sha8>.json.gz
 //! (older runs: <machine>/<YYYY-MM-DD>-<sha8>.json.gz). The page reads them at site-build
 //! time, so it cannot drift from what the runner measured.
@@ -132,9 +132,9 @@ fn newest(mut runs: Vec<Run>, n: usize) -> Vec<Run> {
 
 /// Every run file in [`DATA`]'s machine folders, parsed and marked, with each one's [`Run::file`]
 /// set. A Mac's folder holds whole runs, and, from the split streams on, a tree of one file per
-/// model and server (`<model>/<spec>/<server>/`, `scripts/split_run.py`), whose files are joined
-/// back into their runs ([`join`]). A file directly in [`DATA`], a tree of another depth, or a file
-/// whose folder or name does not match its run, is an error naming it.
+/// model and server (`<model>/<spec>/<server>/`, `backends/metal/scripts/split_run.py`), whose
+/// files are joined back into their runs ([`join`]). A file directly in [`DATA`], a tree of
+/// another depth, or a file whose folder or name does not match its run, is an error naming it.
 fn read(site: &Site) -> Result<Vec<Run>, String> {
     let data = site.root.join(DATA);
     let (mut files, mut errors) = (Vec::new(), Vec::new());
@@ -329,10 +329,10 @@ fn tree_files(
     }
 }
 
-/// One run from its files in the tree, which `scripts/split_run.py` split it into: each model's
-/// fields from every server's file, in the order the run measured its models. A run whose every
-/// file is a rival's is rivals-only ([`data::Config::rivals_only`]); scratchy's file, where there is
-/// one, gives the rest of the run.
+/// One run from its files in the tree, which `backends/metal/scripts/split_run.py` split it into:
+/// each model's fields from every server's file, in the order the run measured its models. A run
+/// whose every file is a rival's is rivals-only ([`data::Config::rivals_only`]); scratchy's file,
+/// where there is one, gives the rest of the run.
 fn join(mut pieces: Vec<serde_json::Value>) -> serde_json::Value {
     use serde_json::Value;
     let rival = |p: &Value| p["config"]["rivals_only"] == Value::Bool(true);
@@ -3303,7 +3303,7 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
     let body = if machines.is_empty() {
         rsx! {
             p {
-                "No runs published yet. Run " code { "scripts/bench_metal_matrix.sh" } " and copy its JSON, gzipped, into "
+                "No runs published yet. Run " code { "backends/metal/scripts/bench_metal_matrix.sh" } " and copy its JSON, gzipped, into "
                 code { "{DATA}/<machine>/" } " on the site branch."
             }
         }
@@ -3331,7 +3331,7 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
                          silicon, a section a dataset: real tasks, the same to every engine, and the random-token \
                          grid of fixed prompt and answer sizes, as users grow. \
                          {count} runs on {n_machines} machines, every number measured by "
-                        a { href: "{REPO}/blob/main/scripts/bench_metal_matrix.sh", code { "scripts/bench_metal_matrix.sh" } }
+                        a { href: "{REPO}/blob/main/backends/metal/scripts/bench_metal_matrix.sh", code { "backends/metal/scripts/bench_metal_matrix.sh" } }
                         "."
                     }
                     div { {about()} }
@@ -4636,8 +4636,8 @@ mod tests {
         );
     }
 
-    /// A run split into a file a server (`scripts/split_run.py`) joins back into the same run:
-    /// scratchy's fields from its file, the rival's from its own.
+    /// A run split into a file a server (`backends/metal/scripts/split_run.py`) joins back into
+    /// the same run: scratchy's fields from its file, the rival's from its own.
     #[test]
     fn a_runs_tree_files_join_back_into_the_run() {
         let whole: serde_json::Value =

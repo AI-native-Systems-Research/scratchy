@@ -1,4 +1,4 @@
-//! One run of scripts/bench_metal_matrix.sh, as the page reads it (schema 2).
+//! One run of backends/metal/scripts/bench_metal_matrix.sh, as the page reads it (schema 2).
 //! Every field the page needs is typed here, so a file missing one fails the
 //! build naming it, rather than rendering a blank.
 
@@ -735,8 +735,9 @@ pub struct TaskCell {
     #[serde(default)]
     pub task_share: Option<String>,
     /// Each request's joules, in the order sent: the power log's joules over the cell shared among
-    /// the requests in flight (`scripts/cell_energy.py` `per_request`), so a cell's requests sum
-    /// to its joules. None for a request that failed, and for a cell from before it was recorded.
+    /// the requests in flight (`backends/metal/scripts/cell_energy.py` `per_request`), so a cell's
+    /// requests sum to its joules. None for a request that failed, and for a cell from before it
+    /// was recorded.
     #[serde(default)]
     pub task_joules: Option<Vec<Option<f64>>>,
     /// Each request's joules before its first token, and after it (`cell_energy.py` `per_phase`):
@@ -769,9 +770,9 @@ pub struct TaskCell {
     pub spec_decode: Option<Drafts>,
 }
 
-/// What scratchy's server drafted with (`scripts/bench_metal_matrix.sh` `spec_decode`): the
-/// helper (`dflash2`, `mtp`), its repo, and the tokens it guesses a step; or none, and the
-/// server's own words why.
+/// What scratchy's server drafted with (`backends/metal/scripts/bench_metal_matrix.sh`
+/// `spec_decode`): the helper (`dflash2`, `mtp`), its repo, and the tokens it guesses a step; or
+/// none, and the server's own words why.
 #[derive(Clone, Deserialize, Debug, PartialEq)]
 pub struct SpecDecode {
     pub drafter: Option<String>,
@@ -791,9 +792,10 @@ pub struct Drafts {
     pub accepted_tokens: u64,
 }
 
-/// A cell's energy (`scripts/cell_energy.py`): the CPU, GPU and ANE counters' joules over the
-/// window its requests ran, the Mac's idle floor in them, DRAM not; and per request sent, per
-/// output token and, on a scored cell, per right answer (None where none was right).
+/// A cell's energy (`backends/metal/scripts/cell_energy.py`): the CPU, GPU and ANE counters'
+/// joules over the window its requests ran, the Mac's idle floor in them, DRAM not; and per
+/// request sent, per output token and, on a scored cell, per right answer (None where none was
+/// right).
 #[derive(Clone, Deserialize, Debug, PartialEq)]
 pub struct Energy {
     pub soc_j: f64,
