@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use dioxus::prelude::*;
 
 use crate::carbon::{
-    Alignment, ContentPanel, Definition, Heading, Section, Stack, TabItem, Tabs, TabsKind, Tile,
-    TipHeading,
+    Alignment, Chip, ContentPanel, Definition, Heading, Section, Stack, TabItem, Tabs, TabsKind,
+    Tile, TipHeading,
 };
 use crate::charts::{
-    RATIO_STEPS, STRIPED, ScaleFit, log2_ratio, ratio_ink, ratio_labels, ratio_scale, ratio_step,
+    RATIO_STEPS, STRIPED, ScaleFit, Tip, colour, log2_ratio, ratio_ink, ratio_labels, ratio_scale,
+    ratio_step, verdict,
 };
 
 use super::buckets::{self, Buckets};
@@ -17,9 +18,9 @@ use super::data::{At, Model, RequestTiming, Run, TaskCell};
 use super::numbers::{Engine, served};
 use super::{
     BLOCK_LABELS, ECDF_COLUMN, Entry, MachineRuns, Series, Sweep, bar_chart, ecdf_chart,
-    engine_key, grid_glance, grid_maps, helper, helper_info, in_order, kept, lineup, marks_key,
-    over_time_charts, parity, parity_info, previous_run, request_plots, runs_table, served_as,
-    slug, sweep_part, tasks, users_at,
+    engine_key, grid_glance, grid_maps, helper, helper_info, in_order, kept_share, lineup,
+    marks_key, over_time_charts, parity, parity_info, previous_run, request_plots, runs_table,
+    served_as, slug, sweep_part, tasks, users_at,
 };
 
 /// A summary square's side: the grid's, so one dataset's map is as small as the grid's are.
@@ -839,10 +840,10 @@ fn grid_latency(id: &str, mr: &MachineRuns, stem: &str, chip: &str) -> Element {
 pub(super) type MapAt = (usize, usize, usize, usize);
 
 /// One square of a summary map: how many times faster scratchy is and the engine it is set
-/// against ("oMLX (from Oct 27)"), or why it has no ratio; then its tooltip's lines.
+/// against ("oMLX (from Oct 27)"), or why it has no ratio; then its tooltip, [`Tip`].
 pub(super) struct MapSquare {
     pub ratio: Result<(f64, String), String>,
-    pub tip: Vec<String>,
+    pub tip: Tip,
     /// The hatch class of a square whose side gave up (styles.css), in place of the plain stripes.
     pub hatch: Option<&'static str>,
 }
@@ -906,7 +907,8 @@ impl SummaryMap<'_> {
                 })
         };
         // A tooltip's vertical reach: downward over the map's first two rows, whose tips would
-        // reach past the grid's top into the wrapper that clips it, upward everywhere else.
+        // reach past the grid's top, upward everywhere else — the wrapper's own top is padded
+        // out (below, at the wrapper) far enough that an upward tip never reaches past it.
         let row_reach =
             |row: usize, edge: &str| format!("{}{edge}", if row < 2 { "bottom" } else { "top" });
         // Over the map's first and last two columns the tooltip reaches inward, not off its edge;
@@ -927,8 +929,8 @@ impl SummaryMap<'_> {
                 Ok((r, _)) => log2_ratio(*r).to_string(),
                 Err(_) => String::new(),
             };
-            let (fill, label, verdict) = match &sq.ratio {
-                Ok((r, vs)) => {
+            let (fill, label) = match &sq.ratio {
+                Ok((r, _)) => {
                     let step = ratio_step(*r);
                     (
                         format!(
@@ -937,13 +939,11 @@ impl SummaryMap<'_> {
                             ratio_ink(step)
                         ),
                         self.labelled.contains(&at).then(|| format!("×{r:.1}")),
-                        format!("×{r:.2} vs {vs}"),
                     )
                 }
-                Err(why) => (
+                Err(_) => (
                     if sq.hatch.is_some() { "" } else { STRIPED }.to_string(),
                     None,
-                    why.clone(),
                 ),
             };
             rsx! {
@@ -956,15 +956,46 @@ impl SummaryMap<'_> {
                         if let Some(label) = label { "{label}" }
                     }
                     cds-tooltip-content { style: "text-align: left",
-                        TipHeading { heading: verdict }
-                        for line in &sq.tip { div { "{line}" } }
+                        TipHeading { heading: sq.tip.head.clone(), tag: sq.tip.tag.clone() }
+                        for (label, value) in &sq.tip.rows {
+                            div { style: "display: flex; justify-content: space-between; gap: 1rem",
+                                span { style: "opacity: 0.65", "{label}" }
+                                span { "{value}" }
+                            }
+                        }
+                        // Each side's accuracy, a chip a side in its series colour, so a thin
+                        // square says which side it is thin for; a dimmed dash where a side was
+                        // not scored.
+                        if let Some((ours, theirs)) = &sq.tip.accuracy {
+                            div { style: "display: flex; justify-content: space-between; gap: 1rem",
+                                span { style: "opacity: 0.65", "Accuracy" }
+                                span { style: "display: flex",
+                                    if let Some(a) = ours {
+                                        Chip { color: colour("s1"), label: a.clone() }
+                                    } else {
+                                        span { style: "opacity: 0.65", "—" }
+                                    }
+                                    if let Some(t) = theirs {
+                                        Chip { color: colour("s2"), label: t.clone() }
+                                    } else {
+                                        span { style: "opacity: 0.65", "—" }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         };
         let template = format!("max-content max-content repeat({}, {SQUARE})", groups * n);
+        // The scroll wrapper clips above and below the grid too (`overflow-x: auto` has no
+        // visible vertical), which would cut off every tooltip that opens upward. Its top is
+        // padded out by more than a tooltip is tall and pulled back with the same negative
+        // margin, so the page does not move but an upward tip stays inside the clip box. The
+        // scrollbar is at the bottom, where the padding is not, so it stays where it was.
         rsx! {
-            div { style: "display: flex; gap: 1.5rem; align-items: flex-start; overflow-x: auto",
+            div { style: "display: flex; gap: 1.5rem; align-items: flex-start; overflow-x: auto; \
+                          padding-top: 12rem; margin-top: -12rem",
                 div { style: "display: grid; grid-template-columns: {template} max-content max-content; column-gap: 2px; row-gap: 2px; align-items: center",
                     for (k, (group, models)) in self.groups.iter().enumerate() {
                         div { style: "grid-row: 1; grid-column: {col(k, 0)} / span {n}; text-align: center; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0",
@@ -1209,29 +1240,47 @@ fn summary_map(
                 }
                 for (b, &(bucket, _)) in bs.iter().enumerate() {
                     let got = ratio(p.as_ref(), row, b);
-                    // How many requests each side's median is over, or right answers its joules a
-                    // correct answer: a cell sends few, so a square of one or two can turn on a
-                    // single answer, and says so.
-                    let over = p.as_ref().and_then(|p| {
+                    // Each side's accuracy in the bucket, in percent over the requests it was
+                    // scored on: a cell sends few requests, so a square of one or two can turn
+                    // on a single answer, and says so. `None` a side nothing was scored for.
+                    let accuracy = p.as_ref().and_then(|p| {
                         let (ours, theirs) = (p.ours.get(&row.users), p.theirs.get(&row.users));
-                        let Measure(timing) = row.measure;
-                        let timed = |c: Option<&&TaskCell>| {
-                            c.map_or(0, |c| buckets::in_bucket(c, bs, timing, b).len())
+                        let pct = |c: Option<&&TaskCell>| {
+                            let (n, s) = (
+                                c.map_or(0, |c| buckets::rights_in(c, bs, b)),
+                                c.map_or(0, |c| buckets::scored_in(c, bs, b)),
+                            );
+                            (s > 0).then(|| {
+                                format!("{}% of {}", (100.0 * n as f64 / s as f64).round(), s)
+                            })
                         };
-                        let joules = match scale {
-                            Scale::Performance => String::new(),
-                            Scale::EnergyDelay => {
-                                let n = |c: Option<&&TaskCell>| {
-                                    c.map_or(0, |c| buckets::rights_in(c, bs, b))
-                                };
-                                format!("; {} and {} right answers", n(ours), n(theirs))
-                            }
-                        };
-                        let (a, t) = (timed(ours), timed(theirs));
-                        (a + t > 0 && got.is_ok())
-                            .then(|| format!("over {a} and {t} requests{joules}"))
+                        let sides = (pct(ours), pct(theirs));
+                        (sides.0.is_some() || sides.1.is_some()).then_some(sides)
                     });
                     let stem = p.as_ref().map_or("", |p| p.stem);
+                    // The metric a square's ratio is on: the row's measure, or the energy-delay
+                    // product the map as a whole scores.
+                    let metric = match scale {
+                        Scale::Performance => row.name,
+                        Scale::EnergyDelay => "EDP",
+                    };
+                    let (head, tag) = match &got {
+                        Ok((r, vs)) => {
+                            let v = verdict(metric, *r, "scratchy", vs);
+                            (v.text, v.tag)
+                        }
+                        Err(why) => (why.clone(), None),
+                    };
+                    // The rival every square of the map is against, and the earlier run a
+                    // borrowed cell came from: named whatever the verdict says, so a square
+                    // scratchy wins says who it beat.
+                    let rival = p.as_ref().and_then(|p| {
+                        let label = p.rival?.label();
+                        let from = (p.theirs.get(&row.users))
+                            .and_then(|c| c.borrowed_from.as_ref())
+                            .map(|d| format!(" (from {})", d.month_day()));
+                        Some(format!("{label}{}", from.unwrap_or_default()))
+                    });
                     // Hatched one way where scratchy's side gave up, the other where its rival's did.
                     let hatch =
                         p.as_ref()
@@ -1241,25 +1290,31 @@ fn summary_map(
                                 [false, true] => Some("hatch-theirs"),
                                 [false, false] => None,
                             });
-                    // scratchy's guesses kept over the whole cell: its helper's, not a bucket's.
+                    // The share of scratchy's speculative-decoding guesses it kept, over the
+                    // whole cell: its helper's, not a bucket's.
                     let helped = (p.as_ref())
-                        .and_then(|p| kept(p.ours.get(&row.users)?.spec_decode.as_ref()))
-                        .map(|k| format!("helper kept {k} guessed tokens, over the cell"));
-                    let tip = [
-                        Some(format!("{stem} on {chip}")),
-                        Some(format!(
-                            "{} · {bucket} prompt tokens · {}",
-                            row.name,
-                            users_at(row.users)
-                        )),
-                        over,
-                        helped,
+                        .and_then(|p| kept_share(p.ours.get(&row.users)?.spec_decode.as_ref()));
+                    let mut rows = vec![
+                        ("Model", stem.to_string()),
+                        ("Machine", chip.to_string()),
+                        ("Workload", format!("{bucket} @ {}", users_at(row.users))),
                     ];
+                    if let Some(rival) = rival {
+                        rows.push(("Rival", rival));
+                    }
+                    if let Some(helped) = helped {
+                        rows.push(("Spec decode", helped));
+                    }
                     squares.insert(
                         (m, r, k, b),
                         MapSquare {
                             ratio: got,
-                            tip: tip.into_iter().flatten().collect(),
+                            tip: Tip {
+                                head,
+                                tag,
+                                rows,
+                                accuracy,
+                            },
                             hatch,
                         },
                     );

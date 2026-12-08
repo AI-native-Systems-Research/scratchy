@@ -444,9 +444,35 @@ pub fn Definition(
 }
 
 /// A tooltip's heading: on a line of its own, set off from what it heads by a gap.
+/// With a `tag`, the winner's name follows as a chip in its series colour.
 #[component]
-pub fn TipHeading(#[props(into)] heading: String) -> Element {
-    rsx! { strong { style: "display: block; margin-bottom: 0.5rem", "{heading}" } }
+pub fn TipHeading(
+    #[props(into)] heading: String,
+    tag: Option<(crate::charts::Themed, String)>,
+) -> Element {
+    rsx! {
+        strong {
+            style: "display: block; margin-bottom: 0.5rem",
+            "{heading}"
+            if let Some((themed, name)) = &tag {
+                Chip { color: *themed, label: name.clone() }
+            }
+        }
+    }
+}
+
+/// A label in a series colour, drawn as a chip: the tooltip's winner tag, and
+/// each side's accuracy, read the same way.
+#[component]
+pub fn Chip(color: crate::charts::Themed, #[props(into)] label: String) -> Element {
+    rsx! {
+        span {
+            style: "display: inline-block; padding: 0 0.4rem; margin-left: 0.2rem; \
+                    border-radius: 0.375rem; \
+                    background: light-dark({color.light}, {color.dark}); color: #fff",
+            "{label}"
+        }
+    }
 }
 
 /// A [`Table`]'s headers from a list of names.

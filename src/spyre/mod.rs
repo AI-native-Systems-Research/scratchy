@@ -19,8 +19,8 @@ use crate::carbon::{
     TabsKind, Tile, headers, part,
 };
 use crate::charts::{
-    BarPoint, RatioSquare, Side, SparkAxes, Step, TableAxes, colour, glance_maps, glance_mini,
-    grouped_bars, highlight, sparkline,
+    BarPoint, NOISE, RatioSquare, Side, SparkAxes, Step, TableAxes, Tip, colour, glance_maps,
+    glance_mini, grouped_bars, highlight, sparkline, verdict,
 };
 use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
 use crate::{DASH, Site, datafile, slug, thousands_f};
@@ -46,10 +46,6 @@ const TORCH: Side = Side {
     line: "torch-spyre",
     fill: "torch-spyre ahead",
 };
-
-/// Two numbers this close together are the same number: the run-to-run
-/// spread the ratio scale's middle step holds.
-const NOISE: f64 = 0.04;
 
 // --------------------------------------------------------------------- load
 
@@ -689,11 +685,42 @@ fn glance(sweep: &Sweep) -> Element {
                             None
                         }
                     });
+                    let v = found.and_then(|hit| {
+                        let r = hit.ratio();
+                        r.is_finite()
+                            .then(|| verdict(metric.short(), r, SCRATCHY.line, TORCH.line))
+                    });
                     RatioSquare {
                         across: c.clone(),
                         down: b.to_string(),
                         ratio: found.map(Cell::ratio).filter(|r| r.is_finite()),
                         highlight: false,
+                        tip: Some(Tip {
+                            head: v
+                                .as_ref()
+                                .map_or_else(|| "not measured".to_string(), |v| v.text.clone()),
+                            tag: v.and_then(|v| v.tag),
+                            accuracy: None,
+                            rows: vec![
+                                ("Model", model.to_string()),
+                                ("dtype", dtype.label().to_string()),
+                                ("Workload", format!("{c} context @ batch {b}")),
+                                (
+                                    SCRATCHY.line,
+                                    found.map_or_else(
+                                        || DASH.to_string(),
+                                        |hit| fmt_unit(metric, hit.scratchy),
+                                    ),
+                                ),
+                                (
+                                    TORCH.line,
+                                    found.map_or_else(
+                                        || DASH.to_string(),
+                                        |hit| fmt_unit(metric, hit.torch),
+                                    ),
+                                ),
+                            ],
+                        }),
                     }
                 })
             })

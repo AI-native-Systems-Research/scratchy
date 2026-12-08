@@ -30,8 +30,8 @@ use crate::charts::{
     Axes, Axis, AxisDomain, BarPoint, Bounds, BubblePoint, Bubbles, Chart, ChartOptions,
     ColorLegend, Colour, ComboLayer, Enabled, Gradient, HeatPoint, HeatmapOptions, Hover,
     LineOptions, Locale, RATIO_RANGE, RATIO_STEPS, Ramp, ScaleFit, SparkAxes, SparkPoint, Step,
-    TableAxes, chart, colour, grouped_bars, log2_ratio, mini_heatmap, ratio_labels, ratio_scale,
-    sparkline,
+    TableAxes, Tip, chart, colour, grouped_bars, log2_ratio, mini_heatmap, ratio_labels,
+    ratio_scale, sparkline, verdict,
 };
 use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
 use crate::{Site, datafile, slug, thousands};
@@ -1078,11 +1078,21 @@ pub(super) fn helper_info(m: &Model) -> Element {
 
 /// How many of a cell's guessed tokens scratchy's helper kept, of how many: "74% of 1,229"; None
 /// where it guessed none.
+/// The share of a cell's speculative-decoding guesses it kept, "23%".
+pub(super) fn kept_share(d: Option<&data::Drafts>) -> Option<String> {
+    let d = d.filter(|d| d.draft_tokens > 0)?;
+    Some(format!(
+        "{:.0}%",
+        100.0 * d.accepted_tokens as f64 / d.draft_tokens as f64
+    ))
+}
+
+/// That share with how many guesses it is over: "23% of 1,229".
 pub(super) fn kept(d: Option<&data::Drafts>) -> Option<String> {
     let d = d.filter(|d| d.draft_tokens > 0)?;
-    let share = 100.0 * d.accepted_tokens as f64 / d.draft_tokens as f64;
     Some(format!(
-        "{share:.0}% of {}",
+        "{} of {}",
+        kept_share(Some(d)).unwrap_or_default(),
         thousands(d.draft_tokens as usize)
     ))
 }
@@ -1729,20 +1739,81 @@ fn why(c: Option<&Cell>, name: &str) -> String {
 /// Why a cell marked [`Cell::ttft_too_soon`] has no TTFT or TPOT.
 const TTFT_TOO_SOON: &str = "first token timed sooner than its prompt can be read";
 
+/// A cell's tooltip: the verdict as its heading, then the cell's facts — the
+/// model, the machine, the workload, each engine's value. With no ratio, the
+/// heading says why; the metric and scratchy's own value with no rival.
+fn cell_tip(
+    g: &ShapeGrid,
+    metric: Metric,
+    rung: (u32, u32),
+    rival: Option<Engine>,
+    stem: &str,
+    chip: &str,
+    name: &str,
+) -> Tip {
+    let (d, a) = rung;
+    let (cs, cr) = (
+        g.at(Some(Engine::Scratchy), rung),
+        rival.map(|r| g.at(Some(r), rung)).unwrap_or(None),
+    );
+    // A value with its unit, or what cfmt says instead of one ("no stream").
+    let value = |c: Option<&Cell>| match timing(c, metric) {
+        Some(_) => format!("{} {}", cfmt(c, metric), metric.unit()),
+        None => cfmt(c, metric),
+    };
+    let mut rows = vec![
+        ("Model", stem.to_string()),
+        ("Machine", chip.to_string()),
+        ("Workload", format!("{a} tokens @ {}", users_at(d))),
+        ("scratchy", value(cs)),
+    ];
+    let (head, tag) = match rival {
+        Some(rival) => {
+            rows.push((rival.label(), value(cr)));
+            match g.versus(metric, rung, rival).0 {
+                Some(r) => {
+                    let v = verdict(name, r, "scratchy", rival.label());
+                    (v.text, v.tag)
+                }
+                None => (g.versus(metric, rung, rival).1, None),
+            }
+        }
+        // Nothing to compare against: the metric and scratchy's own value.
+        None => (format!("{name} {value}", value = value(cs)), None),
+    };
+    Tip {
+        head,
+        tag,
+        rows,
+        accuracy: None,
+    }
+}
+
 /// One model's grid for one metric, coloured by scratchy against its rival.
-fn heat_map(g: &ShapeGrid, metric: Metric, title: &str, scale: &str) -> Element {
+fn heat_map(
+    g: &ShapeGrid,
+    metric: Metric,
+    title: &str,
+    scale: &str,
+    stem: &str,
+    chip: &str,
+    name: &str,
+) -> Element {
     let data = g
         .rungs()
-        .map(|(d, a)| HeatPoint {
-            x: a.to_string(),
-            y: d.to_string(),
-            value: match g.rival {
-                Some(rival) => g.versus(metric, (d, a), rival).0.map(log2_ratio),
-                // Nothing to compare against: scratchy's own value.
-                None => timing(g.at(Some(Engine::Scratchy), (d, a)), metric),
-            },
-            // A ratio grid has room for every square's factor.
-            highlight: g.rival.is_some(),
+        .map(|(d, a)| {
+            let tip = cell_tip(g, metric, (d, a), g.rival, stem, chip, name);
+            HeatPoint {
+                x: a.to_string(),
+                y: d.to_string(),
+                value: match g.rival {
+                    Some(rival) => g.versus(metric, (d, a), rival).0.map(log2_ratio),
+                    None => timing(g.at(Some(Engine::Scratchy), (d, a)), metric),
+                },
+                // A ratio grid has room for every square's factor.
+                highlight: g.rival.is_some(),
+                tip: Some(tip),
+            }
         })
         .collect();
     let (heading, total_label) = match g.rival {
@@ -1808,7 +1879,15 @@ fn heat_table(g: &ShapeGrid, metric: Metric, title: &str) -> Element {
 
 /// scratchy against one engine as a tiny ratio map, named under it: the
 /// small multiples beside the full maps, one per other engine.
-fn versus_mini(g: &ShapeGrid, metric: Metric, e: Engine, label: &str) -> Element {
+fn versus_mini(
+    g: &ShapeGrid,
+    metric: Metric,
+    e: Engine,
+    label: &str,
+    stem: &str,
+    chip: &str,
+    name: &str,
+) -> Element {
     let data = g
         .rungs()
         .map(|(d, a)| HeatPoint {
@@ -1816,6 +1895,7 @@ fn versus_mini(g: &ShapeGrid, metric: Metric, e: Engine, label: &str) -> Element
             y: d.to_string(),
             value: g.versus(metric, (d, a), e).0.map(log2_ratio),
             highlight: false,
+            tip: Some(cell_tip(g, metric, (d, a), Some(e), stem, chip, name)),
         })
         .collect();
     rsx! {
@@ -1870,7 +1950,9 @@ pub(super) fn grid_maps(m: &Model, mid: &str, run: &Run) -> Element {
                 // One row, the scale beside its maps: wrapping would drop the scale onto a line of
                 // its own under them. Scrolls sideways on a narrow screen, as the summary maps do.
                 div { style: "display: flex; gap: 1.5rem; align-items: flex-start; overflow-x: auto",
-                    for (gm, s) in &parts { {heat_map(s, gm.metric, gm.title, &format!("scale-{mid}-{a}"))} }
+                    for (gm, s) in &parts {
+                        {heat_map(s, gm.metric, gm.title, &format!("scale-{mid}-{a}"), m.stem.as_str(), run.machine.chip.as_str(), gm.name)}
+                    }
                     if g.rival.is_some() { {ratio_scale(ScaleFit::Fixed, &format!("scale-{mid}-{a}"))} }
                 }
                 if !others.is_empty() {
@@ -1878,7 +1960,9 @@ pub(super) fn grid_maps(m: &Model, mid: &str, run: &Run) -> Element {
                         Stack { gap: 1,
                             span { "{gm.title}, vs every engine" }
                             div { style: "display: flex; flex-wrap: wrap; gap: 1rem",
-                                for e in &others { {versus_mini(s, gm.metric, *e, &format!("{}, scratchy vs {}, {a}-token answers", gm.title, e.label()))} }
+                                for e in &others {
+                                    {versus_mini(s, gm.metric, *e, &format!("{}, scratchy vs {}, {a}-token answers", gm.title, e.label()), m.stem.as_str(), run.machine.chip.as_str(), gm.name)}
+                                }
                             }
                         }
                     }
@@ -3011,6 +3095,7 @@ pub(super) fn grid_glance(id: &str, machines: &BTreeMap<&str, MachineRuns>) -> E
                         let grid = grids[&(chip, stem, gm.name)].as_ref();
                         let cell =
                             (grid.ok()).and_then(|g| g.cells.iter().find(|c| (c.0, c.1) == (u, i)));
+                        let mut rival = None;
                         let ratio = match (grid, cell) {
                             (Ok(g), Some(&(_, _, Some(r), _))) => {
                                 Ok((r, g.rival.label().to_string()))
@@ -3021,18 +3106,37 @@ pub(super) fn grid_glance(id: &str, machines: &BTreeMap<&str, MachineRuns>) -> E
                                 .map_or("no ratio".to_string(), |(_, _, w)| w.clone())),
                             (Err(why), _) => Err(why.to_string()),
                         };
-                        let tip = [
-                            Some(format!("{stem} on {chip}")),
-                            Some(format!("{} · {i} prompt tokens · {}", gm.name, users_at(u))),
-                            (cell.and_then(|c| kept(c.3.as_ref())))
-                                .map(|k| format!("helper kept {k} guessed tokens")),
+                        if let Ok((_, vs)) = &ratio {
+                            rival = Some(vs.clone());
+                        }
+                        let (head, tag) = match &ratio {
+                            Ok((r, vs)) => {
+                                let v = verdict(gm.name, *r, "scratchy", vs);
+                                (v.text, v.tag)
+                            }
+                            Err(why) => (why.clone(), None),
+                        };
+                        let mut rows = vec![
+                            ("Model", stem.to_string()),
+                            ("Machine", chip.to_string()),
+                            ("Workload", format!("{i} tokens @ {}", users_at(u))),
                         ];
-                        let tip = tip.into_iter().flatten().collect();
+                        if let Some(vs) = rival {
+                            rows.push(("Rival", vs));
+                        }
+                        if let Some(k) = cell.and_then(|c| kept_share(c.3.as_ref())) {
+                            rows.push(("Spec decode", k));
+                        }
                         squares.insert(
                             (m, r, k, p),
                             MapSquare {
                                 ratio,
-                                tip,
+                                tip: Tip {
+                                    head,
+                                    tag,
+                                    rows,
+                                    accuracy: None,
+                                },
                                 hatch: None,
                             },
                         );
@@ -3432,7 +3536,10 @@ mod tests {
         assert!(html.contains("speed-up helper: DFlash2, guessing 7 tokens a step"));
         assert!(html.contains(">guesses kept<"), "the detail table's column");
         assert!(html.contains(">23% of 1,229<"), "a cell's guesses kept");
-        assert!(html.contains("helper kept 23% of 1,229 guessed tokens, over the cell"));
+        assert!(
+            html.contains("<span>23%<"),
+            "a summary square's spec decode share"
+        );
         runs[0].models[0].spec_decode = Some(SpecDecode {
             drafter: None,
             repo: None,
@@ -3454,7 +3561,10 @@ mod tests {
         }
         let machines = super::index(&runs);
         let html = render(section(RANDOM, &machines, &machines, &[]));
-        assert!(html.contains("helper kept 23% of 1,229 guessed tokens<"));
+        assert!(
+            html.contains("<span>23%<"),
+            "a grid square's spec decode share"
+        );
     }
 
     /// Score a RAG cell from a fixture that predates scoring: every answer right, 5 J a request, so
@@ -3493,7 +3603,7 @@ mod tests {
         }
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(html.contains("vs oMLX</strong>"), "ratios while all answer");
+        assert!(html.contains("in favor of"), "ratios while all answer");
         assert!(!html.contains("failed most requests"));
         // Each ratio square carries its log2, for charts.js to re-colour when
         // the scale's zoom moves the colour range.
@@ -3507,7 +3617,7 @@ mod tests {
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains("oMLX failed most requests"));
-        assert!(!html.contains("vs oMLX</strong>"), "no square has a ratio");
+        assert!(!html.contains("in favor of"), "no square has a ratio");
         // Every data-log2 is empty: no square has a ratio to re-colour.
         assert_eq!(
             html.matches("data-log2=\"").count(),
@@ -3603,21 +3713,30 @@ mod tests {
         assert!(html.contains("E2E × J"));
         // The Raw Performance map beside it: the same squares, the time alone, 1000 ms against 500, x0.50.
         assert!(
-            html.contains("End-to-end Latency · "),
+            html.contains("End-to-end Latency ×"),
             "the Time map's end-to-end squares"
         );
-        assert!(html.contains("×0.50 vs oMLX"), "1000 ms against 500");
         assert!(
-            html.contains("×0.90 vs oMLX"),
+            html.contains("End-to-end Latency ×2.00 in favor of") && html.contains(">oMLX</span>"),
+            "1000 ms against 500"
+        );
+        assert!(
+            html.contains("EDP ×1.11 in favor of") && html.contains(">oMLX</span>"),
             "18 J a right answer x 500 ms against 10 x 1000"
         );
-        assert!(
-            html.contains("; 4 and 4 right answers"),
-            "2 users, 8 requests a side"
+        // Both maps, both users counts: every square says its half of answers
+        // right, one chip a side in its series colour.
+        assert_eq!(
+            html.matches("#6929c4, #8a3ffc); color: #fff\">50% of ")
+                .count(),
+            8,
+            "every scored square's ours, half right over its requests"
         );
-        assert!(
-            html.contains("; 8 and 8 right answers"),
-            "4 users, 16 a side"
+        assert_eq!(
+            html.matches("#005d5d, #007d79); color: #fff\">50% of ")
+                .count(),
+            8,
+            "every scored square's theirs, half right over its requests"
         );
         // Forced answers: not scored, no ratio.
         let html = shape(&mut runs, true, true);
@@ -3627,7 +3746,7 @@ mod tests {
         // the times).
         let html = shape(&mut runs, false, false);
         assert!(html.contains("a side kept no joules a request"));
-        assert!(!html.contains("×0.90 vs oMLX"));
+        assert!(!html.contains("EDP ×1.11"));
         // A cell the power log missed part of has no energy: no ratio, and its squares say why,
         // not that its run kept no joules a request.
         shape(&mut runs, false, true);
@@ -3647,7 +3766,10 @@ mod tests {
         }
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(html.contains("×0.90 vs oMLX"), "cut off, and still scored");
+        assert!(
+            html.contains("EDP ×1.11 in favor of") && html.contains(">oMLX</span>"),
+            "cut off, and still scored"
+        );
     }
 
     /// The decode square is one decoded token's energy-delay product: TPOT × each request's DECODE
@@ -3686,17 +3808,14 @@ mod tests {
             .find("id=\"rag-summary-energy-delay-product-scale\"")
             .expect("the Energy-Delay Product map")];
         assert!(
-            pe.contains("×8.00 vs oMLX"),
+            pe.contains("EDP ×8.00 in favor of") && pe.contains(">scratchy</span>"),
             "TPOT × decode joules a token, 0.5 against 4"
         );
         assert!(
-            !pe.contains("×4.00 vs oMLX"),
+            !pe.contains("×4.00"),
             "not per request: the answer's length is out"
         );
-        assert!(
-            !pe.contains("×0.27 vs oMLX"),
-            "not the whole request's joules"
-        );
+        assert!(!pe.contains("×0.27"), "not the whole request's joules");
         let html = shape(&mut runs, false);
         assert!(
             html.contains("scratchy and oMLX kept no decode joules"),
@@ -4586,7 +4705,7 @@ mod tests {
         let machines = super::index(&runs[1..]);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(
-            html.contains("vs oMLX (from 10-29)</strong>"),
+            html.contains("Rival</span><span>oMLX (from 10-29)"),
             "the summary names the run"
         );
         // The page escapes the apostrophe.
@@ -4733,17 +4852,18 @@ mod tests {
         let squares = html.matches("width: 2.25rem; height: 2.25rem").count();
         assert_eq!(squares, 2 * 4 * 4);
         assert!(
-            html.contains("vs oMLX</strong>"),
+            html.contains("in favor of") && html.contains(">scratchy</span>"),
             "a ratio against its rival"
         );
         assert!(
-            html.contains("2.85k+ prompt tokens"),
+            html.contains("Workload</span><span>2.85k+ @"),
             "its bucket in its tooltip"
         );
-        // And how many requests each side's median is over, so a thin square says it is thin.
+        // And each side's accuracy there, so a thin square says it is thin.
         assert!(
-            html.contains("over 2 and 2 requests"),
-            "the 2.55k+ bucket's two a side"
+            html.contains("#6929c4, #8a3ffc); color: #fff\">100% of ")
+                && html.contains("#005d5d, #007d79); color: #fff\">100% of "),
+            "the 2.55k+ bucket's two a side, both right"
         );
         // A bucket neither engine sent a request to says so, not that one side has no timing.
         assert!(html.contains("no requests this long"), "the <2.3k bucket");
