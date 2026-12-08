@@ -25,7 +25,6 @@ Silicon.
 | build and run the CLI | [Building](BUILD.md) |
 | understand the proc-macro approach | [The compiler](COMPILER.md) |
 | teach scratchy a new architecture | [Adding a model architecture](MODELS.md) |
-| ship an image for Spyre | [Spyre on OpenShift](spyre/KUBERNETES.md) |
 | open a PR | [Contributing](CONTRIBUTING.md) |
 
 ## Quick start
