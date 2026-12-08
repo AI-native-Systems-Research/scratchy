@@ -96,6 +96,9 @@ pub struct Target {
     pub metric: Metric,
     #[serde(default = "one")]
     pub conc: u32,
+    /// The tensor-parallel degree the target's cell ran at (`Cell::tp`).
+    #[serde(default = "one")]
+    pub tp: u32,
     pub context: String,
     /// In the metric's unit (ms, or tok/s).
     pub value: f64,
@@ -180,7 +183,7 @@ impl Dtype {
 }
 
 /// One measured cell: both stacks' value at one model, dtype, metric,
-/// concurrency and context bucket.
+/// tensor-parallel degree, concurrency and context bucket.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cell {
@@ -189,6 +192,12 @@ pub struct Cell {
     pub metric: Metric,
     #[serde(default = "one")]
     pub conc: u32,
+    /// The tensor-parallel degree the cell ran at: the cards the model was
+    /// sharded across, both stacks serving it that wide. 1 — the default, and
+    /// what every file before the tp sweeps wrote — is the model whole on one
+    /// card.
+    #[serde(default = "one")]
+    pub tp: u32,
     /// The context bucket the cell sits in ("~1k"); a concurrency sweep's
     /// cells carry none.
     #[serde(default)]
@@ -253,6 +262,9 @@ pub struct ProgressCell {
     pub metric: Metric,
     #[serde(default = "one")]
     pub conc: u32,
+    /// The tensor-parallel degree the cell ran at (`Cell::tp`).
+    #[serde(default = "one")]
+    pub tp: u32,
     /// The context bucket the cell sits in ("~1k").
     pub context: String,
     /// main's value at the cell.
