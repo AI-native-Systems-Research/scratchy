@@ -2551,6 +2551,12 @@ pub fn share_law<T: crate::bundle_code::collective::World>(
             heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
         }
         SourceShard::GroupRows { group, .. } => rows.is_multiple_of(group.get()),
+        SourceShard::ColCopies { blocks } => {
+            w.is_multiple_of(blocks.get()) && cols.is_multiple_of(blocks.get())
+        }
+        SourceShard::RowCopies { blocks } => {
+            w.is_multiple_of(blocks.get()) && rows.is_multiple_of(blocks.get())
+        }
     };
     if !divides {
         return Err(SliceRefusal::Indivisible {

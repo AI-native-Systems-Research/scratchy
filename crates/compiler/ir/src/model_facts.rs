@@ -283,19 +283,29 @@ impl HeadGeometry {
     pub const fn kv_width(self) -> u32 {
         self.kv_width
     }
-    /// ONE TENSOR-PARALLEL RANK'S SHARE of this geometry for world `T`: the query and the kv heads
-    /// each split `T::RANKS` ways, every per-head fact (head dim, rot window, page) unchanged. `None`
-    /// when either head count does not divide by the world, or when the shares would break the GQA
-    /// law — a rank's query heads must read exactly that rank's kv heads, so the group size is kept.
+    /// ONE TENSOR-PARALLEL RANK'S SHARE of this geometry for world `T`: the query heads split
+    /// `T::RANKS` ways and the kv heads those query heads read, every per-head fact (head dim, rot
+    /// window, page) unchanged. The kv heads split `T::RANKS` ways when they divide by the world;
+    /// when there are fewer of them than ranks the share is the ONE kv head the rank's query heads
+    /// read ([`Self::kv_copies`]). `None` when the query heads do not divide by the world, when the
+    /// kv heads do neither, or when the shares would break the GQA law — a rank's query heads must
+    /// read exactly that rank's kv heads, so the group size is kept.
     /// The world is the type, never a number: the shard pass that asks is generic over the same `T`.
     pub const fn rank_local<T: scratchy_tp_world::World>(self) -> Option<Self> {
         let () = T::NONEMPTY;
         let world = T::RANKS;
         let (q, kv) = (self.q_heads.get(), self.kv_heads.get());
-        if !q.is_multiple_of(world) || !kv.is_multiple_of(world) {
+        if !q.is_multiple_of(world) {
             return None;
         }
-        let (lq, lkv) = (q / world, kv / world);
+        let lkv = if kv.is_multiple_of(world) {
+            kv / world
+        } else if self.kv_copies::<T>().is_some() {
+            1
+        } else {
+            return None;
+        };
+        let lq = q / world;
         if !lq.is_multiple_of(lkv) {
             return None;
         }
@@ -306,6 +316,20 @@ impl HeadGeometry {
             self.rot_dim,
             self.page,
         ))
+    }
+    /// ⭐ THE KV HEADS A WORLD COPIES RATHER THAN SPLITS: fewer kv heads than `T::RANKS`, dividing
+    /// it. The query heads still split `T::RANKS` ways, and a kv head serves `q / kv` of them in
+    /// order, so rank `r`'s query heads all read kv head `r · kv / T::RANKS`: each rank holds that
+    /// ONE head whole, and each kv head is held by `T::RANKS / kv` ranks. `None` when the kv heads
+    /// split by the world (every rank holds its own block of them), and when they do neither.
+    pub const fn kv_copies<T: scratchy_tp_world::World>(self) -> Option<core::num::NonZeroU32> {
+        let () = T::NONEMPTY;
+        let (world, kv) = (T::RANKS, self.kv_heads.get());
+        if kv < world && world.is_multiple_of(kv) {
+            core::num::NonZeroU32::new(kv)
+        } else {
+            None
+        }
     }
 }
 
@@ -590,9 +614,9 @@ impl Attention {
     pub const fn base(self) -> HeadGeometry {
         self.base
     }
-    /// ONE TENSOR-PARALLEL RANK'S SHARE of this attention for world `T`: every class split by the
-    /// world ([`HeadGeometry::rank_local`]), the scale, softcap, window and rope unchanged — the
-    /// softmax of one head never reads another head. `None` when either class does not split.
+    /// ONE TENSOR-PARALLEL RANK'S SHARE of this attention for world `T`: every class's own share
+    /// ([`HeadGeometry::rank_local`]), the scale, softcap, window and rope unchanged — the softmax
+    /// of one head never reads another head. `None` when either class has no share.
     pub const fn rank_local<T: scratchy_tp_world::World>(self) -> Option<Self> {
         let (Some(base), Some(global)) =
             (self.base.rank_local::<T>(), self.global.rank_local::<T>())

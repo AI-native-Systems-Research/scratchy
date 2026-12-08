@@ -1749,6 +1749,14 @@ fn source_shard_tokens(s: &scratchy_target_spyre::wiring::SourceShard) -> proc_m
                 ::scratchy_target_spyre::wiring::SourceShard::GroupRows { group: #group, block: #block }
             }
         }
+        S::ColCopies { blocks } => {
+            let blocks = nonzero(blocks.get(), "zero blocks");
+            quote! { ::scratchy_target_spyre::wiring::SourceShard::ColCopies { blocks: #blocks } }
+        }
+        S::RowCopies { blocks } => {
+            let blocks = nonzero(blocks.get(), "zero blocks");
+            quote! { ::scratchy_target_spyre::wiring::SourceShard::RowCopies { blocks: #blocks } }
+        }
     }
 }
 
