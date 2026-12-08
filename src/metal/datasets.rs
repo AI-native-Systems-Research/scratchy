@@ -840,7 +840,7 @@ fn grid_latency(id: &str, mr: &MachineRuns, stem: &str, chip: &str) -> Element {
 pub(super) type MapAt = (usize, usize, usize, usize);
 
 /// One square of a summary map: how many times faster scratchy is and the engine it is set
-/// against ("oMLX (from Oct 27)"), or why it has no ratio; then its tooltip, [`Tip`].
+/// against ("oMLX"), or why it has no ratio; then its tooltip, [`Tip`].
 pub(super) struct MapSquare {
     pub ratio: Result<(f64, String), String>,
     pub tip: Tip,
@@ -1222,9 +1222,7 @@ fn summary_map(
                 tasks::times(a, t, true).ok_or("no right answer on one side")?
             }
         };
-        let from = (theirs.borrowed_from.as_ref())
-            .map_or(String::new(), |w| format!(" (from {})", w.month_day()));
-        Ok((r, format!("{}{from}", rival.label())))
+        Ok((r, rival.label().to_string()))
     };
     let mut squares = BTreeMap::new();
     let mut map_machines = Vec::new();
