@@ -915,9 +915,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "percent-encoding",
  "time",
@@ -3231,6 +3231,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanoprogress"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "740ae294ec06507f2b5b25cc30e90d9a3d6ee0d2bda2c8d50ac980b47d2b0233"
+
+[[package]]
 name = "ndk-context"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3501,28 +3507,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "onig"
-version = "6.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cc3cbf698f9438986c11a880c90a6d04b9de27575afd28bbf45b154b6c709e2"
-dependencies = [
- "bitflags 2.13.1",
- "libc",
- "once_cell",
- "onig_sys",
-]
-
-[[package]]
-name = "onig_sys"
-version = "69.9.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e68317604e77e53b85896388e1a803c1d21b74c899ec9e5e1112db90735edd7"
-dependencies = [
- "cc",
- "pkg-config",
-]
 
 [[package]]
 name = "openssl-probe"
@@ -4638,6 +4622,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "scratchy-const-tokens"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+]
+
+[[package]]
 name = "scratchy-core-common"
 version = "0.1.0"
 dependencies = [
@@ -4657,19 +4650,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "scratchy-core-hub"
+version = "0.1.0"
+dependencies = [
+ "indicatif",
+ "scratchy-core-model",
+ "scratchy-hf-hub-downloader",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
 name = "scratchy-core-model"
 version = "0.1.0"
 dependencies = [
  "fs2",
- "indicatif",
  "inventory",
- "scratchy-core-common",
- "scratchy-hf-hub-downloader",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
  "tokenizers",
- "tracing",
 ]
 
 [[package]]
@@ -4678,8 +4678,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "inventory",
+ "scratchy-core-config",
  "scratchy-ir",
  "scratchy-layers",
+ "scratchy-state-decoder-gdn",
  "scratchy-tensors",
  "serde_json",
 ]
@@ -4700,10 +4702,11 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "rayon",
+ "regex",
  "scratchy-forward-compiler",
  "scratchy-forward-compiler-frontend",
  "scratchy-ir",
+ "scratchy-state-decoder-gdn",
  "scratchy-subtile",
  "scratchy-tensors",
  "serde_json",
@@ -4718,6 +4721,7 @@ version = "0.1.0"
 dependencies = [
  "dirs 7.0.0",
  "hex",
+ "scratchy-tls",
  "serde",
  "serde_json",
  "sha1 0.11.0",
@@ -4732,6 +4736,7 @@ version = "0.1.0"
 dependencies = [
  "scratchy-layers",
  "scratchy-quantizations",
+ "scratchy-state-decoder-gdn",
  "scratchy-tensors",
  "scratchy-tp-world",
 ]
@@ -4795,11 +4800,11 @@ name = "scratchy-serving-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "indicatif",
  "inventory",
  "itertools",
  "minijinja 3.0.4",
  "minijinja-contrib",
+ "nanoprogress",
  "rand 0.9.5",
  "rayon",
  "scratchy-core-common",
@@ -4829,6 +4834,7 @@ dependencies = [
  "inventory",
  "scratchy-core-common",
  "scratchy-core-config",
+ "scratchy-core-hub",
  "scratchy-core-model",
  "scratchy-serving-scheduler",
  "scratchy-serving-transport",
@@ -4877,6 +4883,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "scratchy-state-decoder-gdn"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "scratchy-tensors",
+ "tracing",
+]
+
+[[package]]
 name = "scratchy-subtile"
 version = "0.1.0"
 dependencies = [
@@ -4909,6 +4924,7 @@ dependencies = [
  "scratchy-ir",
  "scratchy-layers",
  "scratchy-quantizations",
+ "scratchy-state-decoder-gdn",
  "scratchy-subtile",
  "scratchy-tensors",
  "serde",
@@ -4923,6 +4939,7 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "scratchy-const-tokens",
  "scratchy-forward-compiler",
  "scratchy-forward-compiler-frontend",
  "scratchy-forward-compiler-macro",
@@ -4947,6 +4964,7 @@ dependencies = [
  "scratchy-models",
  "scratchy-models-build",
  "scratchy-quantizations",
+ "scratchy-state-decoder-gdn",
  "scratchy-target-metal",
  "scratchy-target-metal-compiler",
  "scratchy-tensors",
@@ -4969,6 +4987,7 @@ dependencies = [
  "scratchy-serving-engine",
  "scratchy-serving-scheduler",
  "scratchy-serving-worker",
+ "scratchy-state-decoder-gdn",
  "scratchy-target-metal",
  "scratchy-target-metal-models",
  "tokenizers",
@@ -4981,7 +5000,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "memmap2",
+ "serde",
  "typenum",
+]
+
+[[package]]
+name = "scratchy-tls"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "ureq",
 ]
 
 [[package]]
@@ -5984,12 +6012,12 @@ dependencies = [
  "dary_heap",
  "derive_builder",
  "esaxx-rs",
+ "fancy-regex 0.17.0",
  "getrandom 0.3.4",
  "itertools",
  "log",
  "macro_rules_attribute",
  "monostate",
- "onig",
  "paste",
  "rand 0.9.5",
  "rayon",
