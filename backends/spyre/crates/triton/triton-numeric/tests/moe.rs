@@ -236,10 +236,6 @@ fn padded(
     out
 }
 
-fn executed(kernel: &str, c: &Checkpoint) -> Vec<f64> {
-    executed_at(kernel, c, c.g.i)
-}
-
 /// The kernel bound at the intermediate `inter` (at least the checkpoint's), over the checkpoint's
 /// banks with each expert's rows widened to it by zeros: the gate and up rows, the down columns.
 fn executed_at(kernel: &str, c: &Checkpoint, inter: usize) -> Vec<f64> {
