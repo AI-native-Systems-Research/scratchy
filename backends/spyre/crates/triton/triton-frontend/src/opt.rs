@@ -86,6 +86,7 @@ pub fn make_ttir(m: &mut Module) -> Result<()> {
         changed |= fold_float_identities(m);
         changed |= fold_constant_int_casts(m);
         changed |= fold_constant_int_to_float(m);
+        changed |= fold_truncf_of_int_to_float(m);
         changed |= fold_splat_of_constant(m);
         changed |= rank_reduce_descriptor_loads(m);
         changed |= combine_add_ptrs(m);
@@ -602,6 +603,71 @@ pub fn fold_constant_int_to_float(m: &mut Module) -> bool {
     for f in &mut m.funcs {
         for b in &mut f.body.blocks {
             walk(&mut b.ops, &ints, &tys, &mut changed);
+        }
+    }
+    changed
+}
+
+/// `arith.truncf` of an `arith.sitofp` / `arith.uitofp` -> one `sitofp` / `uitofp` at the
+/// `truncf`'s type, when the `truncf` states no rounding mode: MLIR's `TruncFSIToFPToSIToFP` and
+/// `TruncFUIToFPToUIToFP` canonicalization patterns (`ArithCanonicalization.td`).
+///
+/// MEASURED in `moe_persistent_grouped`: the group's lane ids are
+/// `tl.arange(0, GROUP)[:, None].to(tl.float32).to(tl.float16)`, which the raw states as a `sitofp`
+/// to f32 and a `truncf` to f16, and the golden as one `sitofp` to f16. The `truncf` is rewritten in
+/// place, keeping its result value. The cast it read is left to `dce` in the same fixed point when
+/// nothing else reads it.
+pub fn fold_truncf_of_int_to_float(m: &mut Module) -> bool {
+    fn casts(ops: &[Op], out: &mut HashMap<ValueId, (String, ValueId)>) {
+        for op in ops {
+            if matches!(op.name.as_str(), "arith.sitofp" | "arith.uitofp")
+                && op.operands.len() == 1
+                && op.results.len() == 1
+            {
+                out.insert(op.results[0], (op.name.clone(), op.operands[0]));
+            }
+            for r in &op.regions {
+                for b in &r.blocks {
+                    casts(&b.ops, out);
+                }
+            }
+        }
+    }
+    fn walk(ops: &mut [Op], casts: &HashMap<ValueId, (String, ValueId)>, changed: &mut bool) {
+        for op in ops.iter_mut() {
+            for r in &mut op.regions {
+                for b in &mut r.blocks {
+                    walk(&mut b.ops, casts, changed);
+                }
+            }
+            if op.name != "arith.truncf"
+                || op.operands.len() != 1
+                || op.results.len() != 1
+                || op.attrs.contains_key("roundingmode")
+            {
+                continue;
+            }
+            let Some((name, x)) = casts.get(&op.operands[0]) else {
+                continue;
+            };
+            op.name = name.clone();
+            op.operands = vec![*x];
+            *changed = true;
+        }
+    }
+    let mut found = HashMap::new();
+    for f in &m.funcs {
+        for b in &f.body.blocks {
+            casts(&b.ops, &mut found);
+        }
+    }
+    if found.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for f in &mut m.funcs {
+        for b in &mut f.body.blocks {
+            walk(&mut b.ops, &found, &mut changed);
         }
     }
     changed

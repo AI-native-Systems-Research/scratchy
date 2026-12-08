@@ -4,8 +4,9 @@
 //! `tl.arange(start, end)` — `tt.make_range` — is the lane vector `start, start + 1, …, end - 1`.
 //! The card has no op that constructs it, and it needs none: every value is known when the kernel is
 //! compiled. So, as a compiler places a constant it cannot materialize in a register into a constant
-//! pool, this pass gives each distinct ramp of the kernel one appended `!tt.ptr<i32>` parameter whose
-//! buffer HOLDS the ramp, and rewrites each `tt.make_range` to the load of it:
+//! pool, this pass gives each distinct staged ramp of the kernel (its values and the shape its load
+//! lays them at) one appended `!tt.ptr<i32>` parameter whose buffer HOLDS the ramp, and rewrites
+//! each `tt.make_range` to the load of it:
 //!
 //! ```text
 //!   %lanes = tt.make_range {start = s, end = e} : tensor<Nxi32>
@@ -36,7 +37,7 @@ const PASS: &str = "StageLaneRamps";
 /// single-reader shape ops off it — reaches a value with several readers, the chain up to that value
 /// is cloned once per further reader, beside it, so each reading's chain is its own and folds into
 /// its own staged load. Identical readings still share one buffer (the staging keys its buffers by
-/// the ramp it holds).
+/// the ramp it holds and the shape it is laid at, [`LaidRamp`]).
 fn split_shared_ramps(module: &mut Module) {
     loop {
         let readers_of = |module: &Module, v: Ssa| -> Vec<walk::OpPath> {
@@ -116,6 +117,24 @@ fn split_shared_ramps(module: &mut Module) {
     }
 }
 
+/// ⭐ A STAGED RAMP IS ITS VALUES AND THE SHAPE ITS LOAD LAYS THEM AT: ONE CONSTANT. A `[1, 8]` row
+/// and an `[8, 1]` column of the same values are two constants, so two buffers and two parameters.
+/// The buffer map is keyed by it, and the load's extents and strides are read from it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LaidRamp {
+    ramp: LaneRamp,
+    dims: Vec<i64>,
+}
+
+impl LaidRamp {
+    /// Each extent's row-major stride: the ramp's values laid in order under `dims`.
+    fn strides(&self) -> Vec<i64> {
+        (0..self.dims.len())
+            .map(|i| self.dims[i + 1..].iter().product())
+            .collect()
+    }
+}
+
 /// Give every `tt.make_range` of `module`'s kernel its constant lane buffer.
 pub fn run(module: &mut Module) -> Result<()> {
     split_shared_ramps(module);
@@ -128,7 +147,7 @@ pub fn run(module: &mut Module) -> Result<()> {
             Some((p, o))
         })
         .collect();
-    let mut buffers: HashMap<LaneRamp, Ssa> = HashMap::new();
+    let mut buffers: HashMap<LaidRamp, Ssa> = HashMap::new();
     let mut appended = Vec::new();
     let mut edits = Vec::new();
     for (path, op) in ramps {
@@ -194,11 +213,12 @@ pub fn run(module: &mut Module) -> Result<()> {
                 _ => break,
             }
         }
-        let elem = ramp.elem().map_or(DType::I32, FloatElem::dtype);
-        let desc_elem = ramp.elem().map_or(DType::SI32, FloatElem::dtype);
-        let buffer = *buffers.entry(ramp).or_insert_with(|| {
+        let laid = LaidRamp { ramp, dims };
+        let elem = laid.ramp.elem().map_or(DType::I32, FloatElem::dtype);
+        let desc_elem = laid.ramp.elem().map_or(DType::SI32, FloatElem::dtype);
+        let buffer = *buffers.entry(laid.clone()).or_insert_with(|| {
             let b = module.fresh_named("lane_buffer");
-            appended.push((b, ramp));
+            appended.push((b, laid.ramp));
             b
         });
         let constant = |v: Ssa, ty: DType, n: i64| {
@@ -206,11 +226,9 @@ pub fn run(module: &mut Module) -> Result<()> {
                 .with_result(v, IrType::Scalar(ty))
                 .with_attr(AttrKey::Value, Attr::Int(n))
         };
-        // The buffer is the ramp's lanes, row-major under `dims`: each extent and its
-        // row-major stride, one zero offset per axis.
-        let strides: Vec<i64> = (0..dims.len())
-            .map(|i| dims[i + 1..].iter().product())
-            .collect();
+        // The buffer is the ramp's lanes laid at its shape: each extent and its row-major stride,
+        // one zero offset per axis.
+        let (dims, strides) = (laid.dims.clone(), laid.strides());
         let c0 = module.fresh_named("c0");
         let mut staged = vec![constant(c0, DType::I32, 0)];
         let mut extent_ssas = Vec::new();
