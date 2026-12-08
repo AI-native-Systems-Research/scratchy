@@ -24,7 +24,7 @@ use crate::charts::{
 };
 use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
 use crate::{DASH, Site, datafile, slug, thousands_f};
-use data::{Cell, Dtype, Metric, Notes, Progress, Provenance, Sweep};
+use data::{Cell, Dtype, Metric, NOISE, Notes, Progress, Provenance, Sweep, Verdict};
 
 /// The sweep files, relative to the site's root; copied to the same place under
 /// _site/, where the about table links to each.
@@ -396,7 +396,10 @@ fn cells<'a>(
         .cells
         .iter()
         .filter(|c| {
-            c.model == row.model && c.tp == row.tp && c.dtype == dtype && c.metric == metric
+            c.model == row.model
+                && c.tp == row.tp
+                && c.dtype == dtype
+                && c.metric == metric
                 && c.conc == conc
         })
         .collect();
@@ -463,19 +466,18 @@ fn fmt_unit(metric: Metric, v: f64) -> String {
     }
 }
 
-/// How a set of cells reads: who leads where. Ratios inside the noise band
-/// count as ties.
+/// How a set of cells reads: who leads where, by each cell's verdict (a cell
+/// the measurements cannot separate is a tie).
 fn lead_text(cells: &[&Cell]) -> String {
-    let (ahead, behind): (Vec<&Cell>, Vec<&Cell>) = cells.iter().partition(|c| {
-        let r = c.ratio();
-        r.is_finite() && r > 1.0 + NOISE
-    });
-    let behind: Vec<&Cell> = behind
-        .into_iter()
-        .filter(|c| {
-            let r = c.ratio();
-            r.is_finite() && r < 1.0 - NOISE
-        })
+    let ahead: Vec<&Cell> = cells
+        .iter()
+        .copied()
+        .filter(|c| c.verdict() == Verdict::Ahead)
+        .collect();
+    let behind: Vec<&Cell> = cells
+        .iter()
+        .copied()
+        .filter(|c| c.verdict() == Verdict::Behind)
         .collect();
     let ties = cells.len() - ahead.len() - behind.len();
     match (ahead.len(), behind.len()) {
@@ -811,11 +813,22 @@ fn scaling_tab(sweep: &Sweep, along: Along, intro: &str) -> Element {
     }
 }
 
+/// A cell's verdict as a table states it: by its 95% interval where it has
+/// samples, by the noise band where it has one value a side.
+fn verdict_label(c: &Cell) -> &'static str {
+    match (c.verdict(), c.interval.is_some()) {
+        (Verdict::Ahead, _) => "triton-scratchy faster",
+        (Verdict::Behind, _) => "torch-spyre faster",
+        (Verdict::Even, true) => "not separable",
+        (Verdict::Even, false) => "within noise",
+    }
+}
+
 /// One metric's table for one model: both stacks' values by context, the
 /// ratio, and scratchy's own ÷ perfect scaling.
 fn metric_table(sweep: &Sweep, cs: &[&Cell], first_header: &str) -> Element {
     rsx! {
-        Table { headers: headers([first_header, "torch-spyre", "triton-scratchy", "÷ perfect", "× vs torch-spyre"]),
+        Table { headers: headers([first_header, "torch-spyre", "triton-scratchy", "÷ perfect", "× vs torch-spyre", "95% interval", "verdict"]),
             for c in cs {
                 TableRow {
                     TableCell { "{c.context.as_deref().unwrap_or(DASH)}" }
@@ -828,6 +841,13 @@ fn metric_table(sweep: &Sweep, cs: &[&Cell], first_header: &str) -> Element {
                         }
                     }
                     TableCell { "×{c.ratio():.2}" }
+                    TableCell {
+                        {
+                            c.interval
+                                .map_or_else(|| DASH.to_string(), |(lo, hi)| format!("×{lo:.2}–×{hi:.2}"))
+                        }
+                    }
+                    TableCell { "{verdict_label(c)}" }
                 }
             }
         }
@@ -862,7 +882,8 @@ fn glance(sweep: &Sweep) -> Element {
     let column_labels: Vec<String> = degrees.iter().map(|d| format!("tp/{d}")).collect();
     // glance_maps hands a square back by its row's and column's labels; these
     // maps take each label back to what it names.
-    let row_of: BTreeMap<&str, &Series> = row_labels.iter().map(String::as_str).zip(&rows).collect();
+    let row_of: BTreeMap<&str, &Series> =
+        row_labels.iter().map(String::as_str).zip(&rows).collect();
     let degree_of: BTreeMap<&str, u32> = column_labels
         .iter()
         .map(String::as_str)
