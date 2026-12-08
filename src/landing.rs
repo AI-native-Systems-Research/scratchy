@@ -299,7 +299,6 @@ pub fn page(assets: &Published) -> Result<String, String> {
                     {doc("book/COMPILER.html", "The compiler", "The whole-forward DSL, and what the proc macro actually emits.")}
                     {doc("architectures.html", "Model architectures", "All 25 supported models in the DSL, diffable two at a time.")}
                     {doc("book/MODELS.html", "Adding an architecture", "The recipe for teaching scratchy a model it has never seen.")}
-                    {doc("book/spyre/KUBERNETES.html", "Spyre on OpenShift", "Building and shipping an image for the AIU.")}
                     {doc("book/CONTRIBUTING.html", "Contributing", "PR workflow, CI gates, and the architecture invariants.")}
                     {doc(REPO, "Source", "The repository, issues, and pull requests.")}
                 }
