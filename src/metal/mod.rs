@@ -1781,7 +1781,12 @@ fn cell_tip(
         // Nothing to compare against: the metric and scratchy's own value.
         None => (format!("{name} {value}", value = value(cs)), None),
     };
-    Tip { head, tag, rows, accuracy: None }
+    Tip {
+        head,
+        tag,
+        rows,
+        accuracy: None,
+    }
 }
 
 /// One model's grid for one metric, coloured by scratchy against its rival.
@@ -3090,6 +3095,7 @@ pub(super) fn grid_glance(id: &str, machines: &BTreeMap<&str, MachineRuns>) -> E
                         let grid = grids[&(chip, stem, gm.name)].as_ref();
                         let cell =
                             (grid.ok()).and_then(|g| g.cells.iter().find(|c| (c.0, c.1) == (u, i)));
+                        let mut rival = None;
                         let ratio = match (grid, cell) {
                             (Ok(g), Some(&(_, _, Some(r), _))) => {
                                 Ok((r, g.rival.label().to_string()))
@@ -3100,6 +3106,9 @@ pub(super) fn grid_glance(id: &str, machines: &BTreeMap<&str, MachineRuns>) -> E
                                 .map_or("no ratio".to_string(), |(_, _, w)| w.clone())),
                             (Err(why), _) => Err(why.to_string()),
                         };
+                        if let Ok((_, vs)) = &ratio {
+                            rival = Some(vs.clone());
+                        }
                         let (head, tag) = match &ratio {
                             Ok((r, vs)) => {
                                 let v = verdict(gm.name, *r, "scratchy", vs);
@@ -3112,6 +3121,9 @@ pub(super) fn grid_glance(id: &str, machines: &BTreeMap<&str, MachineRuns>) -> E
                             ("Machine", chip.to_string()),
                             ("Workload", format!("{i} tokens @ {}", users_at(u))),
                         ];
+                        if let Some(vs) = rival {
+                            rows.push(("Rival", vs));
+                        }
                         if let Some(k) = cell.and_then(|c| kept_share(c.3.as_ref())) {
                             rows.push(("Spec decode", k));
                         }
@@ -3119,7 +3131,12 @@ pub(super) fn grid_glance(id: &str, machines: &BTreeMap<&str, MachineRuns>) -> E
                             (m, r, k, p),
                             MapSquare {
                                 ratio,
-                                tip: Tip { head, tag, rows, accuracy: None },
+                                tip: Tip {
+                                    head,
+                                    tag,
+                                    rows,
+                                    accuracy: None,
+                                },
                                 hatch: None,
                             },
                         );
@@ -3710,14 +3727,14 @@ mod tests {
         // Both maps, both users counts: every square says its half of answers
         // right, one chip a side in its series colour.
         assert_eq!(
-            html.matches("#6929c4, #8a3ffc); color: #fff\">50%</span>").count(),
+            html.matches("#6929c4, #8a3ffc); color: #fff\">50% of ").count(),
             8,
-            "every scored square's ours, half right"
+            "every scored square's ours, half right over its requests"
         );
         assert_eq!(
-            html.matches("#005d5d, #007d79); color: #fff\">50%</span>").count(),
+            html.matches("#005d5d, #007d79); color: #fff\">50% of ").count(),
             8,
-            "every scored square's theirs, half right"
+            "every scored square's theirs, half right over its requests"
         );
         // Forced answers: not scored, no ratio.
         let html = shape(&mut runs, true, true);
@@ -4842,8 +4859,8 @@ mod tests {
         );
         // And each side's accuracy there, so a thin square says it is thin.
         assert!(
-            html.contains("#6929c4, #8a3ffc); color: #fff\">100%</span>")
-                && html.contains("#005d5d, #007d79); color: #fff\">100%</span>"),
+            html.contains("#6929c4, #8a3ffc); color: #fff\">100% of ")
+                && html.contains("#005d5d, #007d79); color: #fff\">100% of "),
             "the 2.55k+ bucket's two a side, both right"
         );
         // A bucket neither engine sent a request to says so, not that one side has no timing.

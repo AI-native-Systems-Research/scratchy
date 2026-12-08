@@ -1240,11 +1240,9 @@ fn summary_map(
                 }
                 for (b, &(bucket, _)) in bs.iter().enumerate() {
                     let got = ratio(p.as_ref(), row, b);
-                    // Each side's accuracy in the bucket, in percent: a cell sends few requests,
-                    // so a square of one or two can turn on a single answer, and says so.
-                    // Each side's accuracy in the bucket, in percent: a cell sends few requests,
-                    // so a square of one or two can turn on a single answer, and says so.
-                    // `None` a side nothing in the bucket was scored for.
+                    // Each side's accuracy in the bucket, in percent over the requests it was
+                    // scored on: a cell sends few requests, so a square of one or two can turn
+                    // on a single answer, and says so. `None` a side nothing was scored for.
                     let accuracy = p.as_ref().and_then(|p| {
                         let (ours, theirs) = (p.ours.get(&row.users), p.theirs.get(&row.users));
                         let pct = |c: Option<&&TaskCell>| {
@@ -1252,7 +1250,9 @@ fn summary_map(
                                 c.map_or(0, |c| buckets::rights_in(c, bs, b)),
                                 c.map_or(0, |c| buckets::scored_in(c, bs, b)),
                             );
-                            (s > 0).then(|| format!("{}%", (100.0 * n as f64 / s as f64).round()))
+                            (s > 0).then(|| {
+                                format!("{}% of {}", (100.0 * n as f64 / s as f64).round(), s)
+                            })
                         };
                         let sides = (pct(ours), pct(theirs));
                         (sides.0.is_some() || sides.1.is_some()).then_some(sides)
@@ -1271,14 +1271,15 @@ fn summary_map(
                         }
                         Err(why) => (why.clone(), None),
                     };
-                    // A rival borrowed from an earlier run says which one.
-                    let borrowed = p.as_ref().and_then(|p| {
-                        let cell = p.theirs.get(&row.users)?;
-                        Some(format!(
-                            "{} (from {})",
-                            p.rival?.label(),
-                            cell.borrowed_from.as_ref()?.month_day()
-                        ))
+                    // The rival every square of the map is against, and the earlier run a
+                    // borrowed cell came from: named whatever the verdict says, so a square
+                    // scratchy wins says who it beat.
+                    let rival = p.as_ref().and_then(|p| {
+                        let label = p.rival?.label();
+                        let from = (p.theirs.get(&row.users))
+                            .and_then(|c| c.borrowed_from.as_ref())
+                            .map(|d| format!(" (from {})", d.month_day()));
+                        Some(format!("{label}{}", from.unwrap_or_default()))
                     });
                     // Hatched one way where scratchy's side gave up, the other where its rival's did.
                     let hatch =
@@ -1298,8 +1299,8 @@ fn summary_map(
                         ("Machine", chip.to_string()),
                         ("Workload", format!("{bucket} @ {}", users_at(row.users))),
                     ];
-                    if let Some(borrowed) = borrowed {
-                        rows.push(("Rival", borrowed));
+                    if let Some(rival) = rival {
+                        rows.push(("Rival", rival));
                     }
                     if let Some(helped) = helped {
                         rows.push(("Spec decode", helped));

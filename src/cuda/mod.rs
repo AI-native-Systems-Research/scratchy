@@ -451,7 +451,11 @@ fn glance(run: &Run) -> Element {
             .flat_map(|&m| {
                 contexts.iter().map(move |k| {
                     let c = cell(run, model, m, Some(k), None, None);
-                    let v = c.map(|c| verdict(m.short(), c.ratio(), SCRATCHY, VLLM));
+                    // A cell a side failed to produce a number for has no ratio to
+                    // verdict on: the square is blank and the tip says "not measured".
+                    let v = c
+                        .filter(|c| c.ratio().is_finite())
+                        .map(|c| verdict(m.short(), c.ratio(), SCRATCHY, VLLM));
                     RatioSquare {
                         across: k.clone(),
                         down: m.short().to_string(),
