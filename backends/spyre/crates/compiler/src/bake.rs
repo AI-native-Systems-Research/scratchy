@@ -2344,10 +2344,9 @@ fn synth_role_tokens(
     match r {
         R::Rot => quote! { #b::Rot },
         // The chained head's synthetics (Front C): the per-request slabs the
-        // gather walks, their leg-2 transposes with the sentinel's reserved
-        // zero row, and the request-major leg-3 rows.
+        // gather walks and the request-major leg-3 rows (the leg-2 transposes,
+        // which carry the sentinel's zero row, are held: `held_role_tokens`).
         R::ChainSlab => quote! { #b::ChainSlab },
-        R::ChainSlabT => quote! { #b::ChainSlabT },
         R::ChainRow => quote! { #b::ChainRow },
         R::Xc => quote! { #b::Xc },
         R::Rs => quote! { #b::Rs },
@@ -2480,6 +2479,25 @@ fn place_id_tokens(
                 __KPlace::OpLocal { of: #of, role: #role }
             }
         }
+        P::Held { of, role } => {
+            let of = proc_macro2::Literal::u32_unsuffixed(*of);
+            let role = held_role_tokens(role);
+            quote! {
+                __KPlace::Held { of: #of, role: #role }
+            }
+        }
+    }
+}
+
+/// One held placement's role as tokens. Exhaustive over the roles, so a new held role breaks THIS
+/// match at build, as a new [`SynthRole`] breaks `synth_role_tokens`.
+pub(crate) fn held_role_tokens(
+    r: &scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::HeldRole,
+) -> proc_macro2::TokenStream {
+    use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::HeldRole as R;
+    let b = quote! { __KHeld };
+    match r {
+        R::ChainSlabT => quote! { #b::ChainSlabT },
     }
 }
 

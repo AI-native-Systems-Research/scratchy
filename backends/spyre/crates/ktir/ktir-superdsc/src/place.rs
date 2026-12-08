@@ -164,15 +164,6 @@ ktir_core::with_variant_names! {
         /// `[hidden, 64]` block per row at element base `row·hidden·64` (request-major;
         /// at width 1 this IS the single `[hidden, 64]` slab).
         ChainSlab,
-        /// ⭐ THE TRANSPOSED SLABS, `[width·(64+1), hidden]` — request r's rows `64r..64r+64`
-        /// are `EmbedRowGather`'s leg-2 transpose of r's [`ChainSlab`] block, and ROW `64r+64`
-        /// IS r's SENTINEL'S RESERVED ZERO ROW: never written by any op, staged zero once at
-        /// prepare (the synthetic-constants law), so the lane-64 sentinel pick (`l_tab`'s
-        /// past-`pad_vocab` mapping) reads a ZERO ROW, never past the placement. The one-row
-        /// cost per request — `hidden · 2 B` — is the price of keeping an already-broken chat
-        /// off the device bus (the loud `idx >= vocab` refusal at the readback still fires;
-        /// this row only keeps the bus quiet while it does).
-        ChainSlabT,
         /// ⭐⭐ THE REQUEST-MAJOR ROWS, `[width·row_entries, 64]` — `EmbedRowGather`'s leg-3
         /// destination at width > 1, ONE STICK WIDE (the KV fold's own card-proven dest class:
         /// `cols == one stick`, where the gather's row-major-over-entries write and the
@@ -257,7 +248,6 @@ impl fmt::Display for SynthRole {
             Self::GatherKtLx(i) => write!(f, "gktlx{i}"),
             Self::GatherVLx(h) => write!(f, "gvlx{h}"),
             Self::ChainSlab => f.write_str("cslab"),
-            Self::ChainSlabT => f.write_str("cslabt"),
             Self::ChainRow => f.write_str("crow"),
         }
     }
@@ -293,6 +283,66 @@ pub enum PlaceId {
     /// ([`crate::emit::lx_op_local_pair`]): every layout constructor takes a [`SynthId`], which has
     /// no variant for it.
     OpLocal { of: u32, role: OpLocalRole },
+    /// A HELD placement, derived from `of`: a device-internal buffer some of whose bytes NO op of
+    /// the program writes, so what a forward reads there is what the session placed there and
+    /// nothing else. Minted ONLY by [`BundleLayout::held`](crate::placement::BundleLayout::held)
+    /// through a [`HeldId`], into [`HELD_SEGMENT`](crate::placement::HELD_SEGMENT): every scratch
+    /// constructor takes a [`SynthId`], which has no variant for it, so the arena — scratch every
+    /// session of a world runs its forwards out of — cannot hold one.
+    Held { of: u32, role: HeldRole },
+}
+
+/// What a HELD placement ([`PlaceId::Held`]) is — the role it plays for the tensor it derives from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HeldRole {
+    /// ⭐ THE TRANSPOSED SLABS, `[width·(64+1), hidden]` — request r's rows `65r..65r+64` are
+    /// `EmbedRowGather`'s leg-2 transpose of r's [`SynthRole::ChainSlab`] block, and ROW `65r+64`
+    /// IS r's SENTINEL'S RESERVED ZERO ROW: never written by any op, so it holds the session's own
+    /// zero, and the lane-64 sentinel pick (`l_tab`'s past-`pad_vocab` mapping, the pick of every
+    /// rank that does not hold the token) reads a ZERO ROW, never past the placement. The one-row
+    /// cost per request — `hidden · 2 B` — is the price of keeping an already-broken chat off the
+    /// device bus (the loud `idx >= vocab` refusal at the readback still fires; this row only
+    /// keeps the bus quiet while it does).
+    ChainSlabT,
+}
+
+impl fmt::Display for HeldRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ChainSlabT => f.write_str("cslabt"),
+        }
+    }
+}
+
+/// A HELD placement's id — the one id [`BundleLayout::held`](crate::placement::BundleLayout::held)
+/// takes, and the only way to name a [`PlaceId::Held`]. Its fields are private and its one
+/// constructor is [`PlaceId::held`]; it converts to no [`SynthId`], so no scratch constructor can
+/// place it:
+///
+/// ```compile_fail,E0277
+/// use ktir_superdsc::place::{HeldRole, PlaceId, SynthId};
+/// let _: SynthId = PlaceId::Act(7).held(HeldRole::ChainSlabT).into();
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HeldId {
+    of: u32,
+    role: HeldRole,
+}
+
+impl HeldId {
+    /// The [`PlaceId`] it names — always [`PlaceId::Held`].
+    pub fn place(self) -> PlaceId {
+        PlaceId::Held {
+            of: self.of,
+            role: self.role,
+        }
+    }
+}
+
+impl fmt::Display for HeldId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.place().fmt(f)
+    }
 }
 
 /// The role of an op-local LX pin ([`PlaceId::OpLocal`]) — one named constant per pin kind, with no
@@ -336,7 +386,10 @@ impl PlaceId {
     /// The caller-numbered buffer this names, or that it derives from.
     pub fn tid(self) -> u32 {
         match self {
-            Self::Act(t) | Self::Synth { of: t, .. } | Self::OpLocal { of: t, .. } => t,
+            Self::Act(t)
+            | Self::Synth { of: t, .. }
+            | Self::OpLocal { of: t, .. }
+            | Self::Held { of: t, .. } => t,
         }
     }
     /// Is this a tensor the host may bind? False for a device-internal synthetic.
@@ -347,7 +400,16 @@ impl PlaceId {
     pub fn bindable(self) -> Option<u32> {
         match self {
             Self::Act(t) => Some(t),
-            Self::Synth { .. } | Self::OpLocal { .. } => None,
+            Self::Synth { .. } | Self::OpLocal { .. } | Self::Held { .. } => None,
+        }
+    }
+
+    /// Derive the held placement of `role` from this tensor — as the [`HeldId`]
+    /// [`BundleLayout::held`](crate::placement::BundleLayout::held) takes.
+    pub fn held(self, role: HeldRole) -> HeldId {
+        HeldId {
+            of: self.tid(),
+            role,
         }
     }
     /// Derive the op-local pin of `role` from this tensor — reached only by the pair that builds the
@@ -430,6 +492,7 @@ impl fmt::Display for PlaceId {
             Self::Act(t) => write!(f, "t{t}"),
             Self::Synth { of, role } => write!(f, "t{of}_{role}"),
             Self::OpLocal { of, role } => write!(f, "t{of}_{role}"),
+            Self::Held { of, role } => write!(f, "t{of}_{role}"),
         }
     }
 }

@@ -33,9 +33,10 @@ pub fn write_placements(
         message: format!("cannot create {}: {e}", dir.display()),
     })?;
     let mut s = String::new();
-    // ⛔⛔⛔ THE SYNTHETICS MUST BE IN THE SEGMENT SIZE, and `layout.segment_bytes` DELIBERATELY
+    // ⛔⛔⛔ THE MINTED TENSORS MUST BE IN THE SEGMENT SIZE, and `layout.segment_bytes` DELIBERATELY
     // EXCLUDES THEM — its own comment says so: they are bump-allocated during lowering and "do not
-    // exist yet" when the placement high-water is computed. The rmsnorm/silu decompositions mint
+    // exist yet" when the placement high-water is computed. `BundleLayout::segment_extents` is the
+    // one statement that covers them. The rmsnorm/silu decompositions mint
     // intermediates (`t{id}_sq`, `t{id}_silu`, ...) into the Intermediate segment DURING emission, so
     // a launch sized from the placements alone gives that segment a region the program stores PAST.
     //
@@ -43,12 +44,7 @@ pub fn write_placements(
     // accepted and the device raises a memory-access error on a store —
     // `HMI=STORE addr=0xd00 (26 flits) syndrome=0x1` — which is visible only once a tracing subscriber
     // exists for flex's completion thread. Without one it is a bare `sync rc=-1`.
-    let synth = layout.synth.borrow();
-    let mut seg_bytes = layout.segment_bytes;
-    let intermediate = ktir_superdsc::placement::SegRole::Intermediate.segment();
-    if intermediate < seg_bytes.len() {
-        seg_bytes[intermediate] = seg_bytes[intermediate].max(synth.high_water());
-    }
+    let seg_bytes = layout.segment_extents();
     s.push_str("{\n  \"segment_bytes\": [");
     for (i, b) in seg_bytes.iter().enumerate() {
         let _ = write!(s, "{}{}", if i == 0 { "" } else { ", " }, b);
@@ -79,15 +75,16 @@ pub fn write_placements(
         );
     }
     s.push_str("  ],\n  \"synth\": [\n");
-    for (i, (name, off, size)) in synth.iter().enumerate() {
+    let minted = layout.minted_places();
+    for (i, (name, m)) in minted.iter().enumerate() {
         let _ = writeln!(
             s,
             "    {{\"name\": \"{}\", \"segment\": {}, \"offset\": {}, \"size\": {}}}{}",
             name,
-            intermediate,
-            off.get(),
-            size,
-            if i + 1 == synth.len() { "" } else { "," }
+            m.segment,
+            m.offset.get(),
+            m.bytes,
+            if i + 1 == minted.len() { "" } else { "," }
         );
     }
     // ⛔⛔⛔ THE SCALARMUL SCALES, AND WITHOUT THEM A DECODER SILENTLY COMPUTES ITS OWN RESIDUAL.

@@ -20,7 +20,7 @@
 //! as the ONE implementation rather than something each consumer re-derives.
 
 use crate::addr::{DevOff, Win};
-use crate::place::{PlaceId, SynthId};
+use crate::place::{HeldId, PlaceId, SynthId};
 use crate::sdsc_abstract::{KindTag, StickKind, StickLayout, Stk};
 use crate::superdsc_error::SuperDscError;
 use crate::superdsc_opspec::{DataFormat, Df};
@@ -198,10 +198,20 @@ impl WeightTail {
 // enforcement chain.
 
 impl SegRole {
-    pub fn segment(self) -> usize {
+    pub const fn segment(self) -> usize {
         self as usize
     }
 }
+
+/// ⭐ THE HELD SEGMENT — where a value whose bytes no op writes lives: a [`PlaceId::Held`]
+/// ([`BundleLayout::held`]), and the paged steps' static seats (the `kv_row_pool` and the int32
+/// zero). Its one property is that the session allocates it ITSELF and fills it at boot: no other
+/// session's forward writes it, and no launch shifts it. So what an op reads there and no op
+/// writes is the session's own. The intermediate segment is not that: every session of a world
+/// runs its forwards out of one arena there. It is the second intermediate colour; a colour holds
+/// only values a forward writes before it reads them, and a held value sits past the packed
+/// colours, so the two share the segment without sharing a byte.
+pub const HELD_SEGMENT: usize = 5;
 
 /// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the bake's verdict over the placements it packed,
 /// stated ONCE here (beside the [`SegRole`] it is a fold over) and carried to the runtime as a
@@ -421,6 +431,10 @@ pub struct BundleLayout {
     /// so a runtime diagnostic can look up a synthetic intermediate's address by NAME, the same way
     /// it looks up a `t{id}`'s.
     pub synth: std::cell::RefCell<SynthAlloc>,
+    /// ⭐ HELD PLACEMENTS — the [`PlaceId::Held`]s the lowering minted ([`Self::held`]), bump-
+    /// allocated in [`HELD_SEGMENT`] above that segment's packed placements, never in the
+    /// intermediate segment [`Self::synth`] fills.
+    pub held: std::cell::RefCell<SynthAlloc>,
     /// ⭐ PINNED-LX INTERMEDIATES — the residency twin of [`Self::synth`]. A tensor declared
     /// here (via [`Self::synth_lx_op_local`]) is addressed in the per-core LX scratchpad at a pinned
     /// byte address instead of the Intermediate HBM segment: its producer replicates across
@@ -592,6 +606,39 @@ impl SynthAlloc {
             .iter()
             .map(|(name, &o)| (name.as_str(), o, self.sizes[name]))
     }
+}
+
+/// A minted tensor's place ([`BundleLayout::minted`]): its segment, its offset there, and the
+/// footprint its allocator reserved with the offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Minted {
+    pub segment: usize,
+    pub offset: FlitOffset,
+    pub bytes: u64,
+}
+
+/// The segment each minted allocator fills, as `[scratch, held]` — the scratch
+/// ([`BundleLayout::synth`]) in the intermediate segment, the held ([`BundleLayout::held`]) in
+/// [`HELD_SEGMENT`]. The one statement of it: the allocators are seeded from it
+/// ([`minted_allocators`]) and every lookup of a minted tensor reads it.
+const MINTED_SEGMENTS: [usize; 2] = [SegRole::Intermediate.segment(), HELD_SEGMENT];
+
+/// A layout's two minted allocators, `[scratch, held]`, each starting above its segment's packed
+/// placements (`segment_bytes`, the packed extents), so a minted tensor shares no byte with a
+/// packed one. Every layout constructor takes its allocators from here.
+pub fn minted_allocators(segment_bytes: &[u64; 7]) -> [std::cell::RefCell<SynthAlloc>; 2] {
+    MINTED_SEGMENTS.map(|seg| std::cell::RefCell::new(SynthAlloc::new(segment_bytes[seg])))
+}
+
+/// A minted tensor's declared footprint as the allocators take it. A tensor of no bytes has a zero
+/// extent, which no op can read or write, so it is refused where it is declared.
+fn declared_extent(name: &str, bytes: u64) -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(bytes).unwrap_or_else(|| {
+        panic!(
+            "'{name}' declared at 0 bytes — a tensor with a zero extent is not a tensor; the \
+             declaring site's dims (or the placement it shadows) are wrong"
+        )
+    })
 }
 
 /// LX scratchpad size per core — the SAME fact `superdsc_opspec`'s
@@ -1157,6 +1204,7 @@ impl std::hash::Hash for BundleLayout {
             rope_class_hds,
             attn_class_hds,
             synth,
+            held,
             lx: _,
             lx_planned: _,
             lx_probe: _,
@@ -1185,6 +1233,7 @@ impl std::hash::Hash for BundleLayout {
         rope_class_hds.hash(h);
         attn_class_hds.hash(h);
         synth.borrow().hash(h);
+        held.borrow().hash(h);
         kv_request_stride_bytes.hash(h);
         num_sources.hash(h);
         resident_source_tids.hash(h);
@@ -1358,9 +1407,9 @@ impl BundleLayout {
             }
             return Ok(());
         }
-        // A SYNTHETIC intermediate — declared or refused; the mint never allocates.
-        let s = self.synth.borrow();
-        match s.size(name) {
+        // A MINTED tensor (a synthetic or a held placement) — declared or refused; the mint never
+        // allocates.
+        match self.minted(name).map(|m| m.bytes) {
             None => Err(format!(
                 "{what}: '{name}' is windowed but was never declared to the layout. Every \
                  intermediate is known at bake — declare it with `BundleLayout::synth(id, dims)` \
@@ -1370,9 +1419,9 @@ impl BundleLayout {
                 if end_bytes > fp {
                     return Err(format!(
                         "{what}: the operand window [{off_elems}, {end_elems}) = {end_bytes}B of \
-                         '{name}' exceeds its declared synth footprint {fp}B — the sweep would \
-                         run past the intermediate into the next one. Fix the declared shape \
-                         (`BundleLayout::synth`) or the op's view/extents."
+                         '{name}' exceeds its declared footprint {fp}B — the sweep would run \
+                         past the tensor into the next one. Fix the declared shape \
+                         (`BundleLayout::synth` / `BundleLayout::held`) or the op's view/extents."
                     ));
                 }
                 if fp < shape_bytes {
@@ -1928,27 +1977,82 @@ impl BundleLayout {
     /// The byte-exact core of [`Self::synth_df`]: bump-allocate `bytes` for `id`, once.
     fn synth_bytes(&self, id: SynthId, bytes: u64) {
         let name = id.to_string();
-        let bytes = std::num::NonZeroU64::new(bytes).unwrap_or_else(|| {
-            panic!(
-                "synthetic '{name}' declared at 0 bytes — a tensor with a zero extent is not a \
-                 tensor; the declaring site's dims (or the placement it shadows) are wrong"
-            )
-        });
+        let bytes = declared_extent(&name, bytes);
         // The IDENTITY is recorded even when the OFFSET already exists: declaration order decides
         // the offset, never the identity.
         self.ids.borrow_mut().insert(name.clone(), id.place());
         self.synth.borrow_mut().take(name, bytes);
     }
 
-    /// ⭐ THE SEGMENT EXTENTS THIS LAYOUT ADDRESSES — [`Self::segment_bytes`], the Intermediate
-    /// segment grown to the synthetic allocator's high-water mark ([`SynthAlloc::high_water`]).
-    /// Every synthetic sits above the packed intermediates, so the packed extent alone ends below
+    /// Declare a HELD placement ([`PlaceId::Held`]) at its FULL fp16 shape (`dims`,
+    /// outermost→innermost) in [`HELD_SEGMENT`] — the ONE door a held id has, and it lands in no
+    /// segment a session shares. Idempotent per id, as [`Self::synth`] is.
+    pub fn held(&self, id: HeldId, dims: &[u32]) {
+        let name = id.to_string();
+        let bytes = declared_extent(&name, synth_footprint_bytes(dims, Df::Fp16));
+        self.ids.borrow_mut().insert(name.clone(), id.place());
+        self.held.borrow_mut().take(name, bytes);
+    }
+
+    /// ⭐ WHERE A TENSOR THE LOWERING MINTED LIVES — a [`PlaceId::Held`] in [`HELD_SEGMENT`]'s
+    /// allocator, any other minted name in the intermediate segment's ([`Self::synth`]), or `None`
+    /// when `name` was never declared. The one lookup every reader of a minted tensor's address or
+    /// footprint takes, so the segment a minted id lies in is stated here and nowhere else.
+    pub fn minted(&self, name: &str) -> Option<Minted> {
+        let [scratch, held] = self.minted_allocs();
+        let (alloc, segment) = match self.id_of(name) {
+            Some(PlaceId::Held { .. }) => held,
+            _ => scratch,
+        };
+        let a = alloc.borrow();
+        Some(Minted {
+            segment,
+            offset: a.offset(name)?,
+            bytes: a.size(name)?,
+        })
+    }
+
+    /// Every minted tensor, as `(name, place)`: the scratch's in name order, then the held ones.
+    pub fn minted_places(&self) -> Vec<(String, Minted)> {
+        self.minted_allocs()
+            .into_iter()
+            .flat_map(|(alloc, segment)| {
+                alloc
+                    .borrow()
+                    .iter()
+                    .map(|(name, offset, bytes)| {
+                        (
+                            name.to_owned(),
+                            Minted {
+                                segment,
+                                offset,
+                                bytes,
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The two allocators a minted tensor lies in, each with the segment it fills — the scratch
+    /// ([`Self::synth`], the intermediate segment) and the held ([`Self::held`],
+    /// [`HELD_SEGMENT`]). The one statement of which segment a minted tensor lies in.
+    fn minted_allocs(&self) -> [(&std::cell::RefCell<SynthAlloc>, usize); 2] {
+        let [scratch, held] = MINTED_SEGMENTS;
+        [(&self.synth, scratch), (&self.held, held)]
+    }
+
+    /// ⭐ THE SEGMENT EXTENTS THIS LAYOUT ADDRESSES — [`Self::segment_bytes`], each minted
+    /// allocator's segment grown to its high-water mark ([`SynthAlloc::high_water`]). Every minted
+    /// tensor sits above its segment's packed placements, so the packed extent alone ends below
     /// the last one the door declared. The one statement the bake's segment table and the
     /// session's residency read.
     pub fn segment_extents(&self) -> [u64; 7] {
         let mut extents = self.segment_bytes;
-        let seg = SegRole::Intermediate.segment();
-        extents[seg] = extents[seg].max(self.synth.borrow().high_water());
+        for (alloc, seg) in self.minted_allocs() {
+            extents[seg] = extents[seg].max(alloc.borrow().high_water());
+        }
         extents
     }
 

@@ -39,8 +39,8 @@ pub fn preamble() -> proc_macro2::TokenStream {
         };
         #[allow(unused_imports)]
         use ::scratchy_target_spyre::bundle_code::{
-            Elementwise as __KElem, FlitOffset as __KFlitOffset, KernelWeight as __KWeight,
-            LaunchProgram as __KProg,
+            Elementwise as __KElem, FlitOffset as __KFlitOffset, HeldRole as __KHeld,
+            KernelWeight as __KWeight, LaunchProgram as __KProg,
             OpLocalRole as __KOpLocal, PlaceId as __KPlace, PlaceRow as __KRow, PlaceTable as __KPlaceTable,
             Placement as __KPlacement, Places as __KPlaces, Program as __KProgram,
             SynthRole as __KRole,
@@ -501,6 +501,11 @@ fn place_id_tokens(
             let of = proc_macro2::Literal::u32_unsuffixed(of);
             let r = crate::bake::op_local_role_tokens(&role);
             quote! { __KPlace::OpLocal { of: #of, role: #r } }
+        }
+        PlaceId::Held { of, role } => {
+            let of = proc_macro2::Literal::u32_unsuffixed(of);
+            let r = crate::bake::held_role_tokens(&role);
+            quote! { __KPlace::Held { of: #of, role: #r } }
         }
     }
 }

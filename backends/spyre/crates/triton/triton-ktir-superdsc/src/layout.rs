@@ -48,8 +48,7 @@ use ktir_superdsc::emit::lower_ktir_to_superdsc::{Region, regions};
 use ktir_superdsc::ktir_node::{KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
 use ktir_superdsc::placement::{
-    BundleLayout, FlitOffset, SegRole, SynthAlloc, TensorPlacement, WeightTail, align128,
-    synth_footprint_bytes,
+    BundleLayout, FlitOffset, SegRole, TensorPlacement, WeightTail, align128, synth_footprint_bytes,
 };
 use ktir_superdsc::reserved_tids::{rope_p_class_tid, rope_p_table_class_hds, scalarmul_scale_tid};
 use ktir_superdsc::superdsc_opspec::Df;
@@ -696,18 +695,14 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     overlaps_none(name, &placements)?;
 
     // ── SYNTHETICS ───────────────────────────────────────────────────────────────────────────────
-    // `resolve_seg_base`'s synth arm hardcodes `SegRole::Intermediate.segment()`, so every
-    // intermediate a body invents lands in that segment — and under the role-packed scheme above
-    // NOTHING ELSE IS THERE: every parameter is `Activation` or `Logits` and P and the scale consts
-    // are `Activation`, so the intermediate segment belongs to the synthetics alone and this seed is
-    // 0 today. It is still read off `segment_bytes` rather than written as `0`, because that is what
-    // makes it stay true: `compute_bundle_layout` seeds it the same way (`next:
-    // seg_bytes[Intermediate]`, synthetics packed ABOVE the colored intermediates in one segment),
-    // and the day a role here becomes `Intermediate` the allocator must start above it rather than
-    // on top of it.
-    let synth = std::cell::RefCell::new(SynthAlloc::new(
-        segment_bytes[SegRole::Intermediate.segment()],
-    ));
+    // Every intermediate a body invents lands in the intermediate segment — and under the
+    // role-packed scheme above NOTHING ELSE IS THERE: every parameter is `Activation` or `Logits`
+    // and P and the scale consts are `Activation`, so the intermediate segment belongs to the
+    // synthetics alone and its seed is 0 today. The allocators are still seeded off
+    // `segment_bytes` rather than at `0` (`minted_allocators`, as `compute_bundle_layout` seeds
+    // its own), because that is what makes it stay true: the day a role here becomes
+    // `Intermediate` the allocator must start above it rather than on top of it.
+    let [synth, held] = ktir_superdsc::placement::minted_allocators(&segment_bytes);
 
     // IDENTITY BY OPERAND SPELLING, for every placed tensor, from the one site that knows the whole
     // set — `compute_bundle_layout`'s construction verbatim. A placement without its `ids` entry is
@@ -779,6 +774,7 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
         // `AttnDecode` program reaches layout to state a head dim.
         attn_class_hds: Vec::new(),
         synth,
+        held,
         // No pinned-LX intermediates: the triton shim emits no rmsnorm-style scratchpad
         // tensors, so the per-core pin registry starts empty — same role as `synth` above.
         lx: Default::default(),

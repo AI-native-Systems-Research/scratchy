@@ -1505,7 +1505,11 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     //    intermediates across the free segments {3,5,6} (lifetime-aware reuse) so no
     //    two SIMULTANEOUSLY-LIVE intermediates share a segment. ≤3 live fits; on
     //    overflow we fall back to seg3 offset-packing (the old behavior) for that tid.
-    let inter_segs = [SegRole::Intermediate.segment(), 5usize, 6usize];
+    let inter_segs = [
+        SegRole::Intermediate.segment(),
+        ktir_superdsc::placement::HELD_SEGMENT,
+        6usize,
+    ];
     // Per-segment: the live tensor's expiry (usize::MAX = free) + the running offset.
     let mut seg_live_exp = [0usize; 3]; // 0 = free (no live tensor)
     for &tid in &inter {
@@ -1662,8 +1666,8 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 
     // The paged steps' host-staged tables, one step per attention class: page table, mask stack, KV
     // write index and query rows in the activation segment; `kv_row_pool` and the int32 zero in the
-    // intermediate segment, which no launch shifts. `PagedStep::card_placements` states their
-    // sizes.
+    // held segment, which no launch shifts and no other session writes. `PagedStep::card_placements`
+    // states their sizes.
     for step in crate::lower_subtile_tape_to_ktir::paged_step_of_ir(
         ir,
         ActiveCap::FULL,
@@ -1675,7 +1679,10 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 crate::wiring::CardSeat::Step => {
                     (SegRole::Activation, SegRole::Activation.segment())
                 }
-                crate::wiring::CardSeat::Static => (SegRole::Intermediate, inter_segs[1]),
+                crate::wiring::CardSeat::Static => (
+                    SegRole::Intermediate,
+                    ktir_superdsc::placement::HELD_SEGMENT,
+                ),
             };
             let off = seg_bytes[seg];
             placements.insert(
@@ -1693,10 +1700,10 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         }
     }
 
-    // Synthetic intermediates (assigned lazily during lowering) start ABOVE the
-    // colored intermediates in seg3, so they never overlap a real intermediate.
-    let synth =
-        std::cell::RefCell::new(SynthAlloc::new(seg_bytes[SegRole::Intermediate.segment()]));
+    // Synthetic intermediates (declared during lowering) start ABOVE the colored intermediates,
+    // and held placements above the held segment's colours and static seats, so neither shares a
+    // byte with a packed placement.
+    let [synth, held] = ktir_superdsc::placement::minted_allocators(&seg_bytes);
     // Every placed tensor's spelling, registered at the one site that knows the whole set.
     let ids = std::cell::RefCell::new(
         placements
@@ -1731,6 +1738,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             .map(|(_, tid, scale)| (tid, scale))
             .collect(),
         synth,
+        held,
         // Pinned-LX registry starts empty (stick 1024 base): it fills only when a
         // decomposition declares an intermediate via `BundleLayout::synth_lx_op_local` (the
         // exx2 rmsnorm `rinv` stick) — every other bundle leaves it untouched.
@@ -8041,7 +8049,9 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
         kernel_weights,
         scalarmul_scales,
         weight_scale_folds,
-        synth,
+        // Read through `BundleLayout::minted_places`, which places each in its own segment.
+        synth: _,
+        held: _,
         // EMIT-ONLY, deliberately not baked: the arrangement authority is the build-time check that a
         // tensor has ONE device layout (`declare_arrangement` returns a build `Err` naming the tensor
         // otherwise). Its verdict is that the bundle compiled; there is nothing for the runtime to do
@@ -8098,26 +8108,27 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
             is_logits: p.role == SegRole::Logits,
         })
         .collect();
-    // SYNTHETIC intermediates are not SubtileIR tensors, so they have no `t{id}` — they are named
-    // directly and always live in the Intermediate segment.
-    let synth = synth.borrow();
-    places.extend(synth.iter().map(|(name, off, size)| {
+    // MINTED tensors — the synthetics and the held placements — are not SubtileIR tensors, so they
+    // have no `t{id}`: they are named directly, each in the segment its allocator fills
+    // (`BundleLayout::minted_places`, the scratch's and the held segment's).
+    places.extend(l.minted_places().into_iter().map(|(name, m)| {
         bundle::Placement {
-            // ⛔ REFUSES rather than defaulting. Every synthetic is minted through `PlaceId::synth`,
-            // which records the id; a name in `map` with no id means something allocated an
-            // intermediate by SPELLING it, which is the round-trip this replaced. A fabricated id
-            // here would place a real tensor under a wrong identity and the host would bind past it.
+            // ⛔ REFUSES rather than defaulting. Every minted tensor is declared through its id
+            // (`PlaceId::synth`, `PlaceId::held`), which records it; a name in an allocator with no
+            // id means something allocated a tensor by SPELLING it, which is the round-trip this
+            // replaced. A fabricated id here would place a real tensor under a wrong identity and
+            // the host would bind past it.
             id: *ids
                 .borrow()
-                .get(name)
-                .unwrap_or_else(|| panic!("synthetic '{name}' was allocated without an identity")),
-            segment: SegRole::Intermediate as u32,
-            // Synthetics are intermediates; only the WEIGHT segment is ever banked.
+                .get(&name)
+                .unwrap_or_else(|| panic!("minted '{name}' was allocated without an identity")),
+            segment: m.segment as u32,
+            // Minted tensors are never weights; only the WEIGHT segment is ever banked.
             bank: 0,
-            offset: off,
+            offset: m.offset,
             // The allocator reserves a name's size with its offset (`SynthAlloc::take`), and never
             // zero: a zero-length field is read by the device as `1 << 27` flits — 16 GiB.
-            size,
+            size: m.bytes,
             is_logits: false,
         }
     }));

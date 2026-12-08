@@ -24,7 +24,7 @@ use crate::ir::bridge::tiled_op_sdsc_op::{
     pointwise_broadcast_opspec_from_tile, pointwise_opspec_from_tile,
 };
 use crate::ktir_node::KtirNode;
-use crate::placement::{BundleLayout, SegRole, align128};
+use crate::placement::{BundleLayout, align128};
 use crate::sdsc_abstract::{FlatTag, KindTag, RowBlockedTag, StickKind, StickLayout, Stk};
 use crate::superdsc_error::SuperDscError;
 use crate::superdsc_opspec::{
@@ -3412,15 +3412,13 @@ fn resolve_seg_base(
             }
             return Ok((segment_base(p.segment)?, p.offset.get() + slice));
         }
-        // 2. A SYNTHETIC intermediate (silu/rmsnorm decomposition: `t{id}_silu`,
-        //    `t{id}_sq`, …) — no `t{id}` placement. Assign it a STABLE offset in the
-        //    Intermediate segment (seg3) on first sight, reused thereafter, so a
-        //    producer and consumer of the same name resolve to the SAME address and
-        //    it never collides with weights/activations.
-        let seg = SegRole::Intermediate.segment();
-        let s = l.synth.borrow();
-        let (off, fp) = if let (Some(o), Some(fp)) = (s.offset(name), s.size(name)) {
-            (o, fp)
+        // 2. A MINTED tensor — a SYNTHETIC intermediate (silu/rmsnorm decomposition:
+        //    `t{id}_silu`, `t{id}_sq`, …) or a HELD placement — no `t{id}` placement. Its
+        //    allocator gave it a STABLE offset in its own segment at declaration
+        //    (`BundleLayout::minted` names which), so a producer and consumer of the same name
+        //    resolve to the SAME address and it never collides with weights/activations.
+        let (seg, off, fp) = if let Some(m) = l.minted(name) {
+            (m.segment, m.offset, m.bytes)
         } else {
             // ⛔⛔⛔ THERE IS NO LAZY ALLOCATION. THIS IS A BUILD ERROR.
             //
@@ -3957,7 +3955,7 @@ pub fn emit_sdsc(
                 Some(crate::place::PlaceId::Act(tid)) => l.placements.get(&tid).map(|p| p.size),
                 _ => None,
             }
-            .or_else(|| l.synth.borrow().size(v.name));
+            .or_else(|| l.minted(v.name).map(|m| m.bytes));
             let full = full_bytes.is_none_or(|fp| arg_bytes >= fp);
             if active && full && !matches!(v.role, Role::Kernel) && !v.allocation.is_lx() {
                 let own = view_stick_layout(v, iter);
@@ -9322,25 +9320,34 @@ mod embed_row_gather_tests {
         );
         assert_eq!(
             l.id_of("t304_cslabt"),
-            Some(PlaceId::Synth {
+            Some(PlaceId::Held {
                 of: 304,
-                role: crate::place::SynthRole::ChainSlabT
+                role: crate::place::HeldRole::ChainSlabT
             }),
-            "the transposed slab's identity is the synth join"
+            "the transposed slab's identity is the held join: it carries the sentinel's zero row, \
+             which no op writes"
         );
-        let sizes = l.synth.borrow();
+        let place = |name: &str| l.minted(name).map(|m| (m.segment, m.bytes));
         assert_eq!(
-            sizes.size("t304_cslab").expect("the slab is reserved"),
-            crate::placement::align128((HIDDEN as u64) * 64 * 2),
-            "the slab is [hidden, 64] fp16"
+            place("t304_cslab"),
+            Some((
+                crate::placement::SegRole::Intermediate.segment(),
+                crate::placement::align128((HIDDEN as u64) * 64 * 2)
+            )),
+            "the slab is [hidden, 64] fp16 scratch, every byte written before it is read"
         );
         assert_eq!(
-            sizes
-                .size("t304_cslabt")
-                .expect("the transposed slab is reserved"),
-            crate::placement::align128((64 + 1) * (HIDDEN as u64) * 2),
+            place("t304_cslabt"),
+            Some((
+                crate::placement::HELD_SEGMENT,
+                crate::placement::align128((64 + 1) * (HIDDEN as u64) * 2)
+            )),
             "the transposed slab is [65, hidden] fp16 — 64 rows of transpose PLUS the \
-             sentinel's zero tail"
+             sentinel's zero tail — in the held segment"
+        );
+        assert!(
+            !l.synth.borrow().contains("t304_cslabt"),
+            "the transposed slab holds bytes no op writes, so the scratch has no place for it"
         );
     }
 }

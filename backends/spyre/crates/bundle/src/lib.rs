@@ -191,6 +191,20 @@ pub const SCRATCH_SEGMENT: ktir_superdsc::placement::SegRole =
 pub const BORROWED_SEGMENTS: [ktir_superdsc::placement::SegRole; 3] =
     [RESIDENT_SEGMENTS[0], RESIDENT_SEGMENTS[1], SCRATCH_SEGMENT];
 
+// ⛔ THE HELD SEGMENT IS NEVER BORROWED — a value no op writes is what the session put there, and
+// a borrowed segment is another session's. A table that borrows it fails the build.
+const _: () = {
+    let mut i = 0;
+    while i < BORROWED_SEGMENTS.len() {
+        assert!(
+            BORROWED_SEGMENTS[i].segment() != ktir_superdsc::placement::HELD_SEGMENT,
+            "the held segment is in BORROWED_SEGMENTS: a session would read another's bytes \
+             where no op of its own writes"
+        );
+        i += 1;
+    }
+};
+
 /// ⭐ HOW A SESSION HOLDS ONE SEGMENT ON THE CARD — its own allocation, or the owner's, aliased.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SegmentHold {
@@ -285,7 +299,7 @@ pub use ktir_superdsc::ktir_node::{Elementwise, Program};
 /// scratchy dependency of its own, and all three still reach these types through this crate.
 /// Recorded rather than reworded: the rule stands as written, and this note is the exception it does
 /// not name.
-pub use ktir_superdsc::place::{OpLocalKind, OpLocalRole, PlaceId, SynthId, SynthRole};
+pub use ktir_superdsc::place::{HeldRole, OpLocalKind, OpLocalRole, PlaceId, SynthId, SynthRole};
 /// The segment budget's verdict on the weight tail, declared beside the producer's layout for the
 /// same reason as [`PlaceId`]: both ends read the one type.
 pub use ktir_superdsc::placement::{

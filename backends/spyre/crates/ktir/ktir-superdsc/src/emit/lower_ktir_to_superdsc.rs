@@ -4859,9 +4859,9 @@ fn pointwise_width_the_output_holds(
                 .placements
                 .get(&tid)
                 .map(|p| p.size)
-                .or_else(|| l.synth.borrow().size(name))
+                .or_else(|| l.minted(name).map(|m| m.bytes))
                 .or_else(|| l.lx_full_size(name)),
-            _ => l.synth.borrow().size(name),
+            _ => l.minted(name).map(|m| m.bytes),
         }?;
         // A footprint is `synth_footprint_bytes`: the INNER (column) axis stick-rounded, the outer
         // multiplied. So one row costs a stick-rounded column count, and the width the buffer holds is
@@ -7805,9 +7805,10 @@ pub fn keep_by_index<T: crate::collective::Tp>(
 ///
 /// ⛔ THE WEIGHT IS READ IN PLACE — the one source this op names. The `[hidden, 64]` slab
 /// scratch and the `[64, hidden]` transposed placement plus the sentinel's reserved zero
-/// tail (the unwritten sticks `[hidden, hidden + hidden/64)`, never written by any op — [`SynthRole::ChainSlabT`](crate::place::SynthRole)) are
-/// per-step arena activations sized at expansion, minted through the placement's own
-/// synth identities (`t{out}_cslab` / `t{out}_cslabt` — the one lawful join, never a
+/// tail (the unwritten sticks `[hidden, hidden + hidden/64)`, never written by any op —
+/// [`HeldRole::ChainSlabT`](crate::place::HeldRole)) are sized at expansion and minted through
+/// the placement's own identities (`t{out}_cslab` a synth in the scratch, `t{out}_cslabt` a
+/// held placement in the session's own segment — the one lawful join, never a
 /// `format!`-spelled name matched at another site); a second staging of the embedding
 /// matrix anywhere in this realization is the dead hack, and the geometry below refuses
 /// to state one (nothing here names any weight-sized destination).
@@ -8036,14 +8037,20 @@ pub fn embed_row_gather<T: crate::collective::Tp>(
     // leg-3 SENTINEL ramp names the unwritten zero tail `[hidden, hidden + hidden/stk)` —
     // `l_tab`'s past-`pad_vocab` mapping, never written by any op, the same bytes the old
     // flat read reached. At W = 1 these are the tip's own `[hidden, stk]` / `[stk+1, hidden]`.
+    //
+    // ⛔ THE TRANSPOSED PLACEMENT IS HELD, NOT SCRATCH. Its sentinel rows are bytes no op writes,
+    // so it cannot lie in the scratch every session of a world runs its forwards out of — there,
+    // the sentinel reads whatever the last forward of any session left, and a rank that does not
+    // hold the token adds that into the all-reduce. Its id is a `HeldId`, which only
+    // `BundleLayout::held` takes, and that door places it in the session's own `HELD_SEGMENT`.
     let out_id = crate::place::PlaceId::Act(out.tid);
     let slab_id = out_id.synth(crate::place::SynthRole::ChainSlab);
-    let slabt_id = out_id.synth(crate::place::SynthRole::ChainSlabT);
+    let slabt_id = out_id.held(crate::place::HeldRole::ChainSlabT);
     let slab_name = crate::placement::syn(layout, slab_id);
-    let slabt_name = crate::placement::syn(layout, slabt_id);
+    let slabt_name = slabt_id.to_string();
     if let Some(l) = layout {
         l.synth(slab_id, &[width * hidden, stk]);
-        l.synth(slabt_id, &[width * (stk + 1), hidden]);
+        l.held(slabt_id, &[width * (stk + 1), hidden]);
     }
     // ⭐⭐⭐⭐⭐ THE LEG-4 ELISION — the row gather's request-major scratch IS the
     // `[W, hidden]` activation, byte for byte, exactly while
