@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::charts::Better;
 
@@ -126,7 +126,7 @@ impl Provenance {
 }
 
 /// What a cell measures.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub enum Metric {
     /// Inter-token latency, ms.
     #[serde(rename = "itl_ms")]
@@ -166,7 +166,7 @@ impl Metric {
 }
 
 /// The weights a cell ran.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Dtype {
     Fp16,

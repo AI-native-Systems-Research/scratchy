@@ -7,6 +7,7 @@
 //! charts every run of its bench script.
 
 mod data;
+pub mod import;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
