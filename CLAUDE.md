@@ -158,7 +158,7 @@ stub; the card workspace's flex-rs-compiling checks
 `backends/cuda` (`--workspace --all-targets` at the 27B FP8 scope, no nvcc) and runs
 its host tests, its ThunderKittens source check and the three FP8 models' tape tests;
 a PR skips them only when every changed file is in a crate outside the CUDA workspace's
-graph (`scripts/ci-cuda-scope.sh`, read from `backends/cuda/Cargo.lock`), and a push to
+graph (`scripts/ci-scope.sh`, read from `backends/cuda/Cargo.lock`), and a push to
 main always runs them. The **macOS** job, in `backends/metal` (the Metal workspace, whose
 crates depend on Apple-only `objc2`),
 runs `cargo clippy -p scratchy-target-metal-models --features scratchy-models/all,scratchy-models/mtp,vision -- -D warnings`
