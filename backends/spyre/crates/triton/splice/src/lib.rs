@@ -7349,6 +7349,52 @@ mod walk_on_the_card {
         }
     }
 
+    /// ⭐ A DECODE BATCH'S SLOT MERGE STAYS IN LX — the merged sum and output its `J` block slots fold
+    /// into after the walk, read and rewritten by every one of the `J - 1` combines and then read by
+    /// the normalising divide. The merge leaves `B · KV · G` query rows, fewer than the walk's blocks
+    /// at one or two kv heads a rank, and the divide splits those rows as the combines do — whole
+    /// rows a core ([`ktir_superdsc::work::row_groups`]) — so the plan keeps the merge core-local.
+    #[test]
+    fn a_decode_batch_keeps_its_slot_merge_in_lx() {
+        for (hd, kv_heads, group) in [
+            (256u32, 1u32, 16u32),
+            (512, 1, 16),
+            (256, 2, 8),
+            (128, 8, 4),
+        ] {
+            let (node, c) = batched_walk_heads(1, 128, hd, kv_heads, group);
+            let at = format!("hd={hd} kv={kv_heads} group={group}");
+            assert!(c.num_chunks > 1, "{at}: the slots merge after the walk");
+            let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
+            allocate_paged_cache(&node, &layout).expect("the cache allocates");
+            let mut sym = 0i64;
+            let ops = ktir_superdsc::emit::whole_function::lower_planned::<
+                ktir_superdsc::collective::TpWorld<1>,
+            >(
+                &node,
+                Some(&layout),
+                &mut sym,
+                &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
+            )
+            .unwrap_or_else(|e| panic!("{at}: the batch lowers: {}", e.message));
+            let merged: Vec<&str> = ops
+                .iter()
+                .filter(|e| e.walk.is_none() && e.op_name.starts_with("add"))
+                .flat_map(|e| e.arg_bindings.iter().filter(|a| !a.is_input))
+                .map(|a| a.buffer.as_str())
+                .collect();
+            assert!(!merged.is_empty(), "{at}: the slots merge by combines");
+            let spilled: Vec<&str> = merged
+                .into_iter()
+                .filter(|b| !layout.lx_core_local(b))
+                .collect();
+            assert!(
+                spilled.is_empty(),
+                "{at}: the slot merge outside LX: {spilled:?}"
+            );
+        }
+    }
+
     /// ⭐ THE LEADING-AXIS MAXIMUM FOLDS BY HALVING — `log₂ J` ops, not `J - 1`. A decode batch's
     /// one-chunk arm shares one maximum across its `J` block slots (`torch.amax(..., dim=0)`), and
     /// the card's reduce folds only along the stick, so the fold is a chain of combines; folding the
