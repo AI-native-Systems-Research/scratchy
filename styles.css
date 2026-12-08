@@ -118,6 +118,22 @@ cds-header-name::part(prefix) { color: var(--accent); }
  * a block, which breaks the sentence onto its own line. */
 cds-toggletip { display: inline-flex; vertical-align: middle; }
 
+/* A cds-tooltip's popover is high-contrast by design (its connectedCallback
+ * force-adds the highContrast attribute): an inverse box, dark in every
+ * theme. Carbon Charts' own tooltips are not — they take --cds-layer-02 and
+ * follow the page's theme — and a page carries both (the datasets summary
+ * maps' squares pop over, the heat maps' cells chart), so the two read as
+ * different widgets. The popover's shadow rule only consumes the theme
+ * tokens, so redirecting them on the host restyles the box where re-declaring
+ * --cds-popover-background-color could not (the shadow re-declares that one
+ * itself, beating anything inherited): the popover takes the chart tooltip's
+ * own background and text colour, in either theme. */
+cds-tooltip,
+cds-definition-tooltip {
+  --cds-background-inverse: var(--cds-layer-02);
+  --cds-text-inverse: var(--cds-text-primary);
+}
+
 /* cds-stack lays its children out as a CSS grid, and a grid item is by
  * default at least as wide as its widest content: one wide table or chart
  * then widens the whole stack past the screen, and every paragraph in it
