@@ -87,8 +87,8 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
     relative and none names the tree's own directory. Even a missing-optional-dep
     build (the emulator) refuses to resolve without it; CI runs against a
     synthesized manifest-only stub
-    (`scripts/ci-senlib-stub.sh`) — enough to resolve, hollow to compile — and the
-    checks that must compile flex-rs live in `scripts/spyre-hw-card-gate.sh`,
+    (`backends/spyre/scripts/ci-senlib-stub.sh`) — enough to resolve, hollow to compile — and the
+    checks that must compile flex-rs live in `backends/spyre-hw/scripts/spyre-hw-card-gate.sh`,
     run on a card host. A card host's link-bearing build applies red's
     export-controlled values per-invocation: `cargo --config patches/oco.toml …`
     from `backends/spyre-hw`, a relative `paths` override onto senlib-rs-red, which
@@ -128,7 +128,7 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
   reached through one is a second package and the build refuses). Which builds need it:
   `spyre-hw` (the bake), the `spyre` crate's `superdsc-dump` (and the tests that write dxp's
   input), `triton-ktir-superdsc`'s `dxp`, and the card crate's examples. CI resolves against
-  `scripts/ci-senlib-stub.sh`'s manifest-only stub and compiles none of them; the bake's
+  `backends/spyre/scripts/ci-senlib-stub.sh`'s manifest-only stub and compiles none of them; the bake's
   byte-identity check (`bake_artifacts`) runs with the real checkout.
   It obeys the same law as the rest of scratchy: **scratchy specializes the compiler for one
   model**, so every input of the device compiler (template facts, shapes, stage sizes, trip
@@ -154,7 +154,7 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
 (excluding only the bake, `scratchy-target-spyre-bake`, which links the device compiler), and in `backends/spyre-hw` the resolvable surface (the `spyre`
 binary's targets, the worker's emu clippy and unit tests) against the senlib-rs
 stub; the card workspace's flex-rs-compiling checks
-(`scripts/spyre-hw-card-gate.sh`) gate on a card host. The **linux-cuda** job lints
+(`backends/spyre-hw/scripts/spyre-hw-card-gate.sh`) gate on a card host. The **linux-cuda** job lints
 `backends/cuda` (`--workspace --all-targets` at the 27B FP8 scope, no nvcc) and runs
 its host tests, its ThunderKittens source check and the three FP8 models' tape tests;
 a PR skips them only when every changed file is in a crate outside the CUDA workspace's
@@ -175,7 +175,7 @@ not the CI arch):
 docker run --rm --platform linux/amd64 -v "$PWD":/work -w /work \
   -e SCRATCHY_SKIP_SENDNN_CXX=1 rust:1-bookworm bash -c '
     rustup component add clippy >/dev/null 2>&1
-    scripts/ci-senlib-stub.sh &&
+    backends/spyre/scripts/ci-senlib-stub.sh &&
     cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct -- -D warnings &&
     cd backends/spyre &&
     cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0 \

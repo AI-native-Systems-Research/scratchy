@@ -8,7 +8,7 @@
 # The standard cell set (the sweep grid's own parameters, from the
 # .sweep-legs cells.tsv the 10-19 sweep ran):
 #   rung-1  2b fp16 ~1k and ~10k — TTFT and ITL, the length-calibrated
-#           streaming client (scripts/bench_spyre_rung1.py, 3 streamed
+#           streaming client (backends/spyre-hw/scripts/bench_spyre_rung1.py, 3 streamed
 #           requests a run, medians), the serve's request-finished lines the
 #           authoritative length gate (#677);
 #   conc-8  2b and 8b fp16 ~1k — tok/s and TPOT, `vllm bench serve` on the
@@ -30,7 +30,7 @@
 # serve or any vfio holder, with a live build, or over an empty extraction.
 #
 # Usage:
-#   scripts/spyre_pr_cells.sh --pr 683 \
+#   backends/spyre-hw/scripts/spyre_pr_cells.sh --pr 683 \
 #       --title "perf(spyre): ..." --head <40-hex> --base <40-hex> \
 #       --2b <main-scr> <pr-scr> --8b <main-scr> <pr-scr> \
 #       [--cells rung1-2b,conc8-2b,conc8-8b] \
@@ -63,7 +63,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(dirname "$HERE")"
+REPO="$(cd "$HERE/../../.." && pwd)"
 
 # ---- arguments ---------------------------------------------------------------
 PR="" TITLE="" HEAD="" BASE="" OUT="" RUNS=2 PORT=8079
@@ -721,7 +721,7 @@ entry = {
     "base": base,
     "merged": datetime.date.today().isoformat(),
     "pod": pod,
-    "harness": (f"scripts/spyre_pr_cells.sh: rung-1 via the length-calibrated "
+    "harness": (f"backends/spyre-hw/scripts/spyre_pr_cells.sh: rung-1 via the length-calibrated "
                 f"streaming client (3 streamed requests, medians, the serve's "
                 f"request-finished lines the length gate) and the batched cells "
                 f"(conc 4 and 8, ~1k and ~10k) via vllm bench serve (16 "

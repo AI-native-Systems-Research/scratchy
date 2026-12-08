@@ -16,7 +16,7 @@
 #       (backends/cuda); the check reads every workspace's build output, since the macOS tests job
 #       builds the KTIR crates in the spyre one. The card workspace (backends/spyre-hw) resolves
 #       against the senlib-rs stub every job that runs this synthesizes first
-#       (scripts/ci-senlib-stub.sh), so its metadata reads here like any other workspace's — and no
+#       (backends/spyre/scripts/ci-senlib-stub.sh), so its metadata reads here like any other workspace's — and no
 #       macOS job compiles its crates, which is what the list states.
 set -euo pipefail
 
@@ -70,6 +70,9 @@ changed() {
             # CUDA crates read them) and its H100 scripts: no macOS job builds or reads them.
             backends/cuda/Cargo.toml | backends/cuda/Cargo.lock) continue ;;
             backends/cuda/kernels/* | backends/cuda/scripts/*) continue ;;
+            # The card host's gate and bench scripts: no macOS job runs or reads them. Not
+            # backends/spyre/scripts: every macOS job runs the senlib-rs stub it holds.
+            backends/spyre-hw/scripts/*) continue ;;
         esac
         while IFS= read -r dir; do
             case "$file" in "$dir"/*) owner=$dir; break ;; esac
@@ -88,7 +91,7 @@ lock() {
     # The listed directories' package names, from cargo's own manifest paths in the spyre and
     # CUDA workspaces; the build output checked is every workspace's. The card workspace's
     # metadata reads against the senlib-rs stub the calling job synthesized
-    # (scripts/ci-senlib-stub.sh) — resolution is all `--no-deps` metadata needs.
+    # (backends/spyre/scripts/ci-senlib-stub.sh) — resolution is all `--no-deps` metadata needs.
     local metadata metal spyre spyre_hw cuda packages names dir name
     metadata=$(cargo metadata --no-deps --format-version 1)
     metal=$(cargo metadata --no-deps --format-version 1 --manifest-path backends/metal/Cargo.toml)

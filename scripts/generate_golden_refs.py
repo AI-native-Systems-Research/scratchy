@@ -106,10 +106,6 @@ MODELS = {
     # (64 routed experts + 2 shared, top-6). 15.7B total params,
     # ~31 GB bf16. Fits single A100/L40S. max_model_len=2048.
     "deepseek_v2_lite": "deepseek-ai/DeepSeek-V2-Lite",
-    # DeepSeek V3 — synthetic 4-layer tiny model (see scripts/make_tiny_deepseek_v3.py).
-    # Uses q_lora_rank Q path + sigmoid routing with e_score_correction_bias.
-    # Local path; run make_tiny_deepseek_v3.py first to generate weights.
-    "deepseek_v3_tiny": "/tmp/deepseek-v3-tiny",
     # DeepSeek V3 — ByteDance-Seed/academic-ds-9B: real trained 9B MoE model using
     # full V3 architecture (hidden=2048, heads=16, q_lora_rank=1024, 16 layers,
     # 64 routed experts + 2 shared, topk=8, sigmoid/noaux_tc routing). Trained from

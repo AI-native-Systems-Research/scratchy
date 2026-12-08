@@ -41,9 +41,9 @@ never go in a cell; a cost-model number can go in `target` (step 3).
 
 The two sides are separate harnesses. The rung-1 triton-scratchy client
 is checked in:
-[`scripts/bench_spyre_rung1.py`](../../../scripts/bench_spyre_rung1.py).
+[`backends/spyre-hw/scripts/bench_spyre_rung1.py`](../../../backends/spyre-hw/scripts/bench_spyre_rung1.py).
 It sends the sweep's own base prompts
-(`scripts/spyre_rung1_prompts/`, one per bucket) as `Run {r}.\n{base}`
+(`backends/spyre-hw/scripts/spyre_rung1_prompts/`, one per bucket) as `Run {r}.\n{base}`
 per rep, takes as its length argument the number of tokens the SERVER
 must record (the bucket's `contexts` value), and a cell whose
 serve-recorded `prompt_tokens` is off the bucket by more than 2% is
@@ -208,7 +208,7 @@ harness.
 
 ## A perf PR's progress entry
 
-A perf PR's merge gate, `scripts/spyre_pr_cells.sh`, writes the PR's
+A perf PR's merge gate, `backends/spyre-hw/scripts/spyre_pr_cells.sh`, writes the PR's
 progress entry, `progress/<pr>.json.gz`, into the site worktree's
 `data/spyre/progress/`. It does not go in the perf PR: the perf PR is to
 main, and the site's data is on the `site` branch. Once the perf PR has

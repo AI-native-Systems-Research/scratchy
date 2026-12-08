@@ -74,7 +74,7 @@ serde_json = "1"
 # git), whose checkout sits BESIDE this tree — `../../../senlib-rs` from here, wherever the tree's own
 # directory is called, as the card workspace's flex-rs does. It is assumed to already be on the machine
 # (no script clones or wires it; the repository allows no clone without credentials); an absent checkout
-# fails resolution loudly. CI resolves against scripts/ci-senlib-stub.sh's manifest-only stub.
+# fails resolution loudly. CI resolves against backends/spyre/scripts/ci-senlib-stub.sh's manifest-only stub.
 dxp-frontend = { path = "../../../senlib-rs/deeptools-rs/crates/dxp-frontend" }
 tempfile = "3"
 # No default features: they add only `attributes`, the `#[instrument]` macro (tracing-attributes,
