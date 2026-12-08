@@ -243,51 +243,36 @@ pub fn bank_box(
     share.staged(experts, stated, staged)
 }
 
-/// Why a bank's checkpoint bytes could not be staged as its kernel binds them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BankStaging {
-    /// The element width has no byte-exact cut here.
-    Element { bytes: usize },
-    /// The bank's box does not stage ([`bank_box`]).
-    Rows(UnstagedRows),
-}
-
 /// ⭐ A WHOLE BANK'S CHECKPOINT BYTES, STAGED AS ITS KERNEL BINDS THEM — the cut ([`cut_box`])
 /// of the whole bank's box stepped by [`bank_box`]: each of `rows.experts` experts' stated
-/// `[rows, cols]` disk rows (`elem` bytes an element) at the head of its staged `[rows, cols]`,
-/// every other byte zero, the staged bank's `[experts · staged rows, staged cols]`.
+/// `[rows, cols]` disk rows at the head of its staged `[rows, cols]`, every other byte zero, the
+/// staged bank's `[experts · staged rows, staged cols]`. The cut is over bytes, a row of `cols`
+/// elements `cols` × the element's width ([`SourceElement::bytes`], the width the card's boot
+/// walk steps its rows by), so an element is always copied whole.
 ///
 /// [`cut_box`]: scratchy_subtile::tensor_parallel::cut_box
+/// [`SourceElement::bytes`]: crate::boot_walk::SourceElement::bytes
 ///
 /// # Errors
-/// [`BankStaging`], by name.
+/// [`UnstagedRows`], by name ([`bank_box`]).
 pub fn stage_bank_rows(
     rows: &BankRows,
     stated: &[u8],
-    elem: usize,
-) -> Result<Vec<u8>, BankStaging> {
+    elem: crate::boot_walk::SourceElement,
+) -> Result<Vec<u8>, UnstagedRows> {
     use crate::bundle_code::collective::{Rank, TpWorld};
     use scratchy_subtile::subtile_ir::SourceShape;
+    let width = elem.bytes() as u32;
     let (r, c) = rows.stated_shape();
     let one = Rank::<TpWorld<1>>::of::<0>();
-    let whole = SourceShard::Whole.share_box(SourceShape::lit(r as u32, c.get()), one);
-    let b = bank_box(rows, whole).map_err(BankStaging::Rows)?;
+    let whole = SourceShard::Whole.share_box(SourceShape::lit(r as u32, c.get() * width), one);
+    let b = bank_box(rows, whole)?;
     let (sr, sc) = rows.staged_shape();
-    let extents = (sr as usize, sc.get() as usize);
-    fn cut<const N: usize>(
-        stated: &[u8],
-        b: scratchy_subtile::tensor_parallel::ShareBox,
-        extents: (usize, usize),
-    ) -> Vec<u8> {
-        scratchy_subtile::tensor_parallel::cut_box(stated.as_chunks::<N>().0, b, extents)
-            .into_flattened()
-    }
-    match elem {
-        1 => Ok(cut::<1>(stated, b, extents)),
-        2 => Ok(cut::<2>(stated, b, extents)),
-        4 => Ok(cut::<4>(stated, b, extents)),
-        bytes => Err(BankStaging::Element { bytes }),
-    }
+    let extents = (sr as usize, (sc.get() * width) as usize);
+    Ok(
+        scratchy_subtile::tensor_parallel::cut_box(stated.as_chunks::<1>().0, b, extents)
+            .into_flattened(),
+    )
 }
 
 impl Wiring {
@@ -3148,6 +3133,7 @@ mod constant_tests {
 #[cfg(test)]
 mod bank_pad_tests {
     use super::*;
+    use crate::boot_walk::{FloatSource, SourceElement};
     use std::num::NonZeroU32;
 
     fn nz(v: u32) -> NonZeroU32 {
@@ -3160,7 +3146,7 @@ mod bank_pad_tests {
     fn a_banks_stated_rows_lead_their_staged_ones_and_the_rest_is_zero() {
         let rows = BankRows::new(nz(2), [nz(2), nz(3)], [nz(3), nz(4)]).unwrap();
         let stated: Vec<u8> = (1..=12).collect();
-        let staged = stage_bank_rows(&rows, &stated, 1).unwrap();
+        let staged = stage_bank_rows(&rows, &stated, SourceElement::Fp8).unwrap();
         assert_eq!(
             &staged[..],
             &[
@@ -3170,22 +3156,22 @@ mod bank_pad_tests {
         );
     }
 
-    /// A two-byte element is copied whole.
+    /// A two-byte element is copied whole, its staged rows padded.
     #[test]
     fn a_banks_elements_are_copied_whole() {
         let rows = BankRows::new(nz(1), [nz(1), nz(2)], [nz(2), nz(2)]).unwrap();
-        let staged = stage_bank_rows(&rows, &[1, 2, 3, 4], 2).unwrap();
+        let bf16 = SourceElement::Float(FloatSource::Bf16);
+        let staged = stage_bank_rows(&rows, &[1, 2, 3, 4], bf16).unwrap();
         assert_eq!(&staged[..], &[1, 2, 3, 4, 0, 0, 0, 0]);
     }
 
-    /// An element width with no byte-exact cut is refused by name.
+    /// A four-byte element is copied whole, its staged columns padded at its own width.
     #[test]
-    fn a_bank_of_an_uncut_element_width_is_refused() {
-        let rows = BankRows::new(nz(1), [nz(1), nz(2)], [nz(2), nz(2)]).unwrap();
-        assert_eq!(
-            stage_bank_rows(&rows, &[0; 6], 3),
-            Err(BankStaging::Element { bytes: 3 })
-        );
+    fn a_banks_column_pad_is_whole_elements() {
+        let rows = BankRows::new(nz(1), [nz(1), nz(1)], [nz(1), nz(2)]).unwrap();
+        let single = SourceElement::Float(FloatSource::F32);
+        let staged = stage_bank_rows(&rows, &[1, 2, 3, 4], single).unwrap();
+        assert_eq!(&staged[..], &[1, 2, 3, 4, 0, 0, 0, 0]);
     }
 
     /// Staged rows narrower than the stated ones are no bank.

@@ -505,22 +505,10 @@ fn weight_walks(
         scratchy_target_spyre_card::sdsc_runner::CardWeights,
     >,
 > {
-    use scratchy_target_spyre::boot_walk::{FloatSource, SourceElement};
     use scratchy_target_spyre_card::superdsc_exec::BootSource;
     let bound_boot = boot
         .bind(bound, |w, bw| {
-            let src = match bw.tensor.dtype() {
-                SDType::Fp8E4m3 => SourceElement::Fp8,
-                SDType::F16 => SourceElement::Float(FloatSource::F16),
-                SDType::BF16 => SourceElement::Float(FloatSource::Bf16),
-                SDType::F32 => SourceElement::Float(FloatSource::F32),
-                other => {
-                    return Err(format!(
-                        "source {} is a {other:?} checkpoint tensor, which no boot step reads",
-                        w.id()
-                    ));
-                }
-            };
+            let src = source_element(w.id(), bw.tensor.dtype())?;
             Ok((
                 share_from_store(gpu_tensor_bytes(&bw.tensor), Some(&mut *alloc)),
                 src,
@@ -600,6 +588,27 @@ fn share_from_store(src: &[u8], alloc: Option<&mut SpyreAllocator>) -> HostBytes
     }
 }
 
+/// ⭐ THE LOADER'S ELEMENT DOOR — the element source `id`'s checkpoint bytes are, as its header
+/// states it, minted once: the card's boot walk and the emulator's bank stager both take the
+/// [`SourceElement`] it mints. A tensor of an element no step reads is refused here, by name.
+///
+/// [`SourceElement`]: scratchy_target_spyre::boot_walk::SourceElement
+fn source_element(
+    id: u32,
+    dtype: SDType,
+) -> Result<scratchy_target_spyre::boot_walk::SourceElement, String> {
+    use scratchy_target_spyre::boot_walk::{FloatSource, SourceElement};
+    match dtype {
+        SDType::Fp8E4m3 => Ok(SourceElement::Fp8),
+        SDType::F16 => Ok(SourceElement::Float(FloatSource::F16)),
+        SDType::BF16 => Ok(SourceElement::Float(FloatSource::Bf16)),
+        SDType::F32 => Ok(SourceElement::Float(FloatSource::F32)),
+        other => Err(format!(
+            "source {id} is a {other:?} checkpoint tensor, which no step reads"
+        )),
+    }
+}
+
 /// The emulator's weights: each bound tensor whole, shared out of the allocator's store, in
 /// its shape, with the ScalarMul folds applied. The card stages through `weight_walks`.
 #[cfg(not(feature = "spyre-hw"))]
@@ -656,13 +665,11 @@ pub(crate) fn stage_bound_weights(
         // [`Wiring::bank_pads`]: scratchy_target_spyre::wiring::Wiring::bank_pads
         let (bytes, rows, cols) = match wiring.bank_pads.iter().find(|(id, _)| *id as usize == s_id)
         {
-            Some((_, bank)) => {
-                let staged = scratchy_target_spyre::wiring::stage_bank_rows(
-                    bank,
-                    bytes.as_slice(),
-                    dt.size_bytes(),
-                )
-                .map_err(|e| werr(format!("the bank pad of source {s_id}: {e:?}")))?;
+            Some((id, bank)) => {
+                let elem = source_element(*id, dt).map_err(werr)?;
+                let staged =
+                    scratchy_target_spyre::wiring::stage_bank_rows(bank, bytes.as_slice(), elem)
+                        .map_err(|e| werr(format!("the bank pad of source {s_id}: {e:?}")))?;
                 let (r, c) = bank.staged_shape();
                 (HostBytes::Owned(staged), r as usize, c.get() as usize)
             }
