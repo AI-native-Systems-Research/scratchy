@@ -3727,12 +3727,14 @@ mod tests {
         // Both maps, both users counts: every square says its half of answers
         // right, one chip a side in its series colour.
         assert_eq!(
-            html.matches("#6929c4, #8a3ffc); color: #fff\">50% of ").count(),
+            html.matches("#6929c4, #8a3ffc); color: #fff\">50% of ")
+                .count(),
             8,
             "every scored square's ours, half right over its requests"
         );
         assert_eq!(
-            html.matches("#005d5d, #007d79); color: #fff\">50% of ").count(),
+            html.matches("#005d5d, #007d79); color: #fff\">50% of ")
+                .count(),
             8,
             "every scored square's theirs, half right over its requests"
         );
