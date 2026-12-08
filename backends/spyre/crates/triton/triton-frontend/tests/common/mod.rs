@@ -255,38 +255,47 @@ const MOE: &[(&str, &str)] = &[
 
 /// `kernels/moe.py` at its emulator tests' small geometry (`H = 128`, `I = 64`, `E = 16`, top-8,
 /// Triton's gather floor), `tokens` tokens. The contractions meet triton-spyre's dot floor
-/// (`M >= 4, N >= 64, K >= 64`).
-fn moe_case(name: &str, kernel: &str, sig: &[(&str, &str)], tokens: i128, top_k: i128) -> Case {
-    build(
-        name,
-        "spyre/moe",
-        kernel,
-        sig,
-        &[
-            ("TOKENS", Val::Int(tokens)),
-            ("H", Val::Int(128)),
-            ("I", Val::Int(64)),
-            ("E", Val::Int(16)),
-            ("TOP_K", Val::Int(top_k)),
-            ("ROUTE_SCALE", Val::Float(0.25)),
-            ("STICK", Val::Int(64)),
-        ],
-    )
+/// (`M >= 4, N >= 64, K >= 64`). The persistent entry takes one more constexpr after [`MOE`]'s,
+/// `GROUP`, the experts it walks a trip; the gathered entry has none.
+fn moe_case(name: &str, kernel: &str, tokens: i128, top_k: i128, group: Option<i128>) -> Case {
+    let sig: Vec<(&str, &str)> = MOE
+        .iter()
+        .copied()
+        .chain(group.map(|_| ("GROUP", "constexpr")))
+        .collect();
+    let constexprs: Vec<(&str, Val)> = [
+        ("TOKENS", Val::Int(tokens)),
+        ("H", Val::Int(128)),
+        ("I", Val::Int(64)),
+        ("E", Val::Int(16)),
+        ("TOP_K", Val::Int(top_k)),
+        ("ROUTE_SCALE", Val::Float(0.25)),
+        ("STICK", Val::Int(64)),
+    ]
+    .into_iter()
+    .chain(group.map(|g| ("GROUP", Val::Int(g))))
+    .collect();
+    build(name, "spyre/moe", kernel, &sig, &constexprs)
 }
 
 /// The gathered entry point at one token.
 pub fn moe_gathered() -> Case {
-    moe_case("moe_gathered", "moe_gathered", MOE, 1, 8)
+    moe_case("moe_gathered", "moe_gathered", 1, 8, None)
 }
 
 /// The gathered entry point at one token and top-2, below Triton's 8-row gather floor.
 pub fn moe_gathered_top2() -> Case {
-    moe_case("moe_gathered_top2", "moe_gathered", MOE, 1, 2)
+    moe_case("moe_gathered_top2", "moe_gathered", 1, 2, None)
 }
 
-/// The persistent entry point at eight tokens.
+/// The persistent entry point at eight tokens, one expert a trip.
 pub fn moe_persistent() -> Case {
-    moe_case("moe_persistent", "moe_persistent", MOE, 8, 8)
+    moe_case("moe_persistent", "moe_persistent", 8, 8, Some(1))
+}
+
+/// The persistent entry point at eight tokens, four experts a trip: the grouped walk.
+pub fn moe_persistent_grouped() -> Case {
+    moe_case("moe_persistent_grouped", "moe_persistent", 8, 8, Some(4))
 }
 
 /// `kernels/moe_prefill.py`'s signature: `moe.py`'s first twelve, then the dense route.

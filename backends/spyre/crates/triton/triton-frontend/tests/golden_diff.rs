@@ -171,11 +171,18 @@ fn moe_gathered_top2_matches_golden() {
     check_case(&common::moe_gathered_top2());
 }
 
-/// The routed experts' persistent form (`kernels/moe.py`'s `moe_persistent`): the dense route, its
-/// expert-major store, and the expert loop's three dots.
+/// The routed experts' persistent form (`kernels/moe.py`'s `moe_persistent`) one expert a trip
+/// (`GROUP = 1`): each trip's route row and its three dots into the running sum.
 #[test]
 fn moe_persistent_matches_golden() {
     check_case(&common::moe_persistent());
+}
+
+/// The persistent form four experts a trip (`GROUP = 4`): the trip's route rows against the lane
+/// column, its three batched dots, and the four running sums summed after the walk.
+#[test]
+fn moe_persistent_grouped_matches_golden() {
+    check_case(&common::moe_persistent_grouped());
 }
 
 /// The PROMPT MoE kernel (`kernels/moe_prefill.py`): `moe.py`'s router over a token tile,

@@ -78,6 +78,7 @@ fn cases() -> Vec<(Case, Target)> {
         (common::moe_gathered(), Target::spyre()),
         (common::moe_gathered_top2(), Target::spyre()),
         (common::moe_persistent(), Target::spyre()),
+        (common::moe_persistent_grouped(), Target::spyre()),
         (common::moe_prefill(), Target::spyre()),
         (common::rope("rope", 4), Target::spyre()),
         (common::rope("rope_granite_q", 32), Target::spyre()),

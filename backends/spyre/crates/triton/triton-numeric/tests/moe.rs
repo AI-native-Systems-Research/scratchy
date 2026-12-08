@@ -29,6 +29,26 @@ struct Geometry {
     k: usize,
 }
 
+/// The kernel's entry point, with the constexpr only the persistent one takes: `GROUP`, the experts
+/// it walks a trip.
+#[derive(Clone, Copy)]
+enum Entry {
+    Gathered,
+    Persistent { group: usize },
+}
+
+impl Entry {
+    fn kernel(self) -> &'static str {
+        match self {
+            Entry::Gathered => "moe_gathered",
+            Entry::Persistent { .. } => "moe_persistent",
+        }
+    }
+}
+
+/// The persistent entry one expert a trip.
+const PERSISTENT: Entry = Entry::Persistent { group: 1 };
+
 const PTRS: [&str; 7] = [
     "x",
     "router_logits",
@@ -42,7 +62,7 @@ const PTRS: [&str; 7] = [
 /// `RouteScale`'s constant (a softmax temperature), as the op states it.
 const ROUTE_SCALE: f64 = 0.25;
 
-fn spec(kernel: &str, g: Geometry) -> KernelSpec {
+fn spec(entry: Entry, g: Geometry) -> KernelSpec {
     let mut signature = HashMap::new();
     for p in PTRS {
         signature.insert(
@@ -78,8 +98,15 @@ fn spec(kernel: &str, g: Geometry) -> KernelSpec {
         "STICK".to_string(),
         Val::Int(i128::from(<ktir_superdsc::superdsc_opspec::Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK)),
     );
+    if let Entry::Persistent { group } = entry {
+        signature.insert(
+            "GROUP".to_string(),
+            ArgSpec::parse("constexpr").expect("constexpr"),
+        );
+        constexprs.insert("GROUP".to_string(), Val::Int(group as i128));
+    }
     KernelSpec {
-        kernel: kernel.to_string(),
+        kernel: entry.kernel().to_string(),
         signature,
         constexprs,
         file: "moe.py".to_string(),
@@ -88,10 +115,10 @@ fn spec(kernel: &str, g: Geometry) -> KernelSpec {
 
 /// The lowered kernel and the buffers the compiler appended to its parameters.
 fn lowered(
-    kernel: &str,
+    entry: Entry,
     g: Geometry,
 ) -> (IRFunction<'static>, Vec<triton_ktir::ir::CompilerBuffer>) {
-    let mut tt = codegen::compile(SRC, &spec(kernel, g), Target::spyre())
+    let mut tt = codegen::compile(SRC, &spec(entry, g), Target::spyre())
         .unwrap_or_else(|e| panic!("codegen refused the kernel: {e}"));
     opt::make_ttir(&mut tt).unwrap_or_else(|e| panic!("make_ttir refused: {e}"));
     let mut m =
@@ -238,11 +265,11 @@ fn padded(
 
 /// The kernel bound at the intermediate `inter` (at least the checkpoint's), over the checkpoint's
 /// banks with each expert's rows widened to it by zeros: the gate and up rows, the down columns.
-fn executed_at(kernel: &str, c: &Checkpoint, inter: usize) -> Vec<f64> {
+fn executed_at(entry: Entry, c: &Checkpoint, inter: usize) -> Vec<f64> {
     use ktir_emulator::interpreter::Arg;
     use ktir_emulator::latency::HardwareConfig;
     let g = Geometry { i: inter, ..c.g };
-    let (f, compiler_buffers) = lowered(kernel, g);
+    let (f, compiler_buffers) = lowered(entry, g);
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
     let f16b = |v: &[f64]| {
         ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
@@ -307,20 +334,29 @@ fn worst(got: &[f64], want: &[f64]) -> f64 {
 /// magnitude under the control's distance (asserted ≥ 10×).
 const TOLERANCE: f64 = 2e-2;
 
-fn check(kernel: &str, g: Geometry, seed: u64) {
-    check_at(kernel, g, g.i, seed);
+fn check(entry: Entry, g: Geometry, seed: u64) {
+    check_at(entry, g, g.i, seed);
 }
 
 /// [`check`] with the kernel bound at the intermediate `inter` over zero-widened banks
 /// ([`executed_at`]), against the reference at the checkpoint's own.
-fn check_at(kernel: &str, g: Geometry, inter: usize, seed: u64) {
+fn check_at(entry: Entry, g: Geometry, inter: usize, seed: u64) {
     let c = Checkpoint::draw(g, seed);
-    let got = executed_at(kernel, &c, inter);
+    let got = executed_at(entry, &c, inter);
     let err = worst(&got, &reference(&c, 0));
     let control = worst(&got, &reference(&c, 1));
+    let group = match entry {
+        Entry::Gathered => String::new(),
+        Entry::Persistent { group } => format!(" GROUP={group}"),
+    };
     println!(
-        "{kernel} T={} H={} I={} (bound {inter}) E={} K={}: worst {err:.3e}, control {control:.3e}",
-        g.tokens, g.h, g.i, g.e, g.k
+        "{} T={} H={} I={} (bound {inter}) E={} K={}{group}: worst {err:.3e}, control {control:.3e}",
+        entry.kernel(),
+        g.tokens,
+        g.h,
+        g.i,
+        g.e,
+        g.k
     );
     assert!(
         err < TOLERANCE,
@@ -343,20 +379,20 @@ const SMALL: Geometry = Geometry {
 
 #[test]
 fn gathered_one_token() {
-    check("moe_gathered", SMALL, 1);
+    check(Entry::Gathered, SMALL, 1);
 }
 
 /// Below the gather floor: the two picks ride one 8-row gather group whose six pad slots weigh 0.
 #[test]
 fn gathered_top2() {
-    check("moe_gathered", Geometry { k: 2, ..SMALL }, 7);
+    check(Entry::Gathered, Geometry { k: 2, ..SMALL }, 7);
 }
 
 /// Top-2 past the gathered form's tokens: the persistent form's route needs no gather.
 #[test]
 fn persistent_top2() {
     check(
-        "moe_persistent",
+        PERSISTENT,
         Geometry {
             tokens: 8,
             k: 2,
@@ -371,7 +407,7 @@ fn persistent_top2() {
 /// those zeros — the block's output is the checkpoint's.
 #[test]
 fn gathered_padded_intermediate() {
-    check_at("moe_gathered", SMALL, 2 * SMALL.i, 9);
+    check_at(Entry::Gathered, SMALL, 2 * SMALL.i, 9);
 }
 
 /// The persistent form over the same widened banks — at eight experts, top-2, so its three whole
@@ -379,7 +415,7 @@ fn gathered_padded_intermediate() {
 #[test]
 fn persistent_padded_intermediate() {
     check_at(
-        "moe_persistent",
+        PERSISTENT,
         Geometry {
             tokens: 8,
             e: 8,
@@ -393,7 +429,7 @@ fn persistent_padded_intermediate() {
 
 #[test]
 fn gathered_two_tokens() {
-    check("moe_gathered", Geometry { tokens: 2, ..SMALL }, 2);
+    check(Entry::Gathered, Geometry { tokens: 2, ..SMALL }, 2);
 }
 
 /// Every axis several sticks (H = 3, I = 2), within the emulator's per-core LX budget: it holds each
@@ -401,7 +437,7 @@ fn gathered_two_tokens() {
 #[test]
 fn gathered_multi_stick() {
     check(
-        "moe_gathered",
+        Entry::Gathered,
         Geometry {
             tokens: 1,
             h: 192,
@@ -416,13 +452,24 @@ fn gathered_multi_stick() {
 /// The persistent form at eight tokens.
 #[test]
 fn persistent_eight_tokens() {
-    check("moe_persistent", Geometry { tokens: 8, ..SMALL }, 4);
+    check(PERSISTENT, Geometry { tokens: 8, ..SMALL }, 4);
+}
+
+/// The persistent form four experts a trip: each trip's route rows against the lane column, its
+/// three batched dots, and the four running sums summed after the walk.
+#[test]
+fn persistent_grouped_eight_tokens() {
+    check(
+        Entry::Persistent { group: 4 },
+        Geometry { tokens: 8, ..SMALL },
+        11,
+    );
 }
 
 #[test]
 fn persistent_sixteen_tokens() {
     check(
-        "moe_persistent",
+        PERSISTENT,
         Geometry {
             tokens: 16,
             ..SMALL
@@ -434,7 +481,7 @@ fn persistent_sixteen_tokens() {
 #[test]
 fn persistent_multi_stick() {
     check(
-        "moe_persistent",
+        PERSISTENT,
         Geometry {
             tokens: 8,
             h: 192,
