@@ -689,7 +689,7 @@ pub struct LaunchProgram<'a> {
 /// ⭐ THE BUILD'S WHOLE IMAGE SET, AS ITS BINARY HOLDS IT — one blob of zstd frames, one dictionary
 /// every frame is compressed against, and each frame's extent and decompressed size.
 ///
-/// The metal AOT precedent is `crates/targets/metal/src/aot.rs`'s `pack`: one dictionary trained on
+/// The metal AOT precedent is `backends/metal/crates/metal/src/aot.rs`'s `pack`: one dictionary trained on
 /// every metallib the build bakes, each metallib one frame against it, because the images are
 /// near-copies of one another and the dictionary carries the bytes they share. Measured on
 /// granite-3.1-8b fp8: 156 MB of distinct device images is ~97% redundant — one blob of frames

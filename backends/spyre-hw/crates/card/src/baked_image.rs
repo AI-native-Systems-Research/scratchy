@@ -1,5 +1,5 @@
 //! The bake's packed device images, decoded — the load half of the metal AOT precedent
-//! (`crates/targets/metal/src/tape/lowered.rs`, `BakedMetallib::decompress`): the dictionary is
+//! (`backends/metal/crates/metal/src/tape/lowered.rs`, `BakedMetallib::decompress`): the dictionary is
 //! digested once and shared by every frame of its build, each frame decompresses to its baked
 //! length, and a mismatch names both numbers.
 //!

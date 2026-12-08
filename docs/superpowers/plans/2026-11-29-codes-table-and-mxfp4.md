@@ -34,7 +34,7 @@ row, never a match arm per crate. Rows: MLX-affine (bits 2/3/4/8, groups 32/64/1
 4. **Prefill kernels.** `affine_gather_qmm_t` (and its NAX twin) through the same policy at the
    block loader. Golden test as above.
 5. **End to end.** `scr chat` greedy parity against mlx-lm on the checkpoint, base M5 and M5 Max;
-   switch `scripts/bench_metal_matrix.sh` and the O2 logits tests; then delete
+   switch `backends/metal/scripts/bench_metal_matrix.sh` and the O2 logits tests; then delete
    `scratchery/gpt-oss-20b-4bit` (after the switch merges).
 
 Follow-ups, their own PRs: `#[metal_kernel]` (KernelId + pipelines + op_abi from one attribute)

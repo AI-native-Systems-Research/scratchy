@@ -3,10 +3,11 @@
 /target/
 # The site branch, checked out here as a worktree.
 /site/
-# crates/targets/metal/tui is its own standalone workspace (excluded from the root one,
-# see root Cargo.toml) — its build output lands here, not under /target/.
-/crates/targets/metal/tui/target/
-# backends/spyre and backends/cuda are their own workspaces too (see their Cargo.toml).
+# backends/metal/crates/tui is its own standalone workspace (excluded from the metal one,
+# see backends/metal/Cargo.toml) — its build output lands here, not under backends/metal/target/.
+/backends/metal/crates/tui/target/
+# backends/metal, backends/spyre and backends/cuda are their own workspaces too (see their Cargo.toml).
+/backends/metal/target/
 /backends/spyre/target/
 /backends/spyre-hw/target/
 /backends/cuda/target/

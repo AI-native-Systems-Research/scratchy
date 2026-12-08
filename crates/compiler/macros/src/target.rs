@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! ⭐ THE TARGET SEAM. The pipeline is shared; what a target emits for a model is the target's.
-//! A target's compiler crate (`crates/targets/<target>/compiler`) implements [`TargetEmitter`],
+//! A target's compiler crate (`backends/<target>/crates/compiler`) implements [`TargetEmitter`],
 //! and the build that compiles the models hands it to [`crate::compile_carrier`], which calls it
 //! at each point a model's emission is the target's own.
 

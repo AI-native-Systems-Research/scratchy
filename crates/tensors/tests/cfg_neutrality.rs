@@ -1,5 +1,4 @@
-//! Architectural guard: target-specific `cfg` gates (any target under `crates/targets/` or
-//! `backends/`) are a code smell this workspace forbids outside of dedicated test code.
+//! Architectural guard: target-specific `cfg` gates (any target under `backends/`) are a code smell this workspace forbids outside of dedicated test code.
 //!
 //! Principle, not a file list: a backend is selected by which target crate the
 //! binary links (unconditional `dep:` + a feature on the *binary*), and dispatch
@@ -9,7 +8,7 @@
 //!
 //! The same holds for the manifests: no neutral crate has a feature named for a
 //! target or depends on one, and a crate named for a target lives under
-//! `crates/targets/<target>/`. CI runs this file on every push.
+//! `backends/<target>/`. CI runs this file on every push.
 //!
 //! These tests walk whole directory zones and fail listing every violation, so
 //! they keep working as files move. Renaming a file or moving code between
@@ -43,9 +42,8 @@ fn has_word(hay: &str, needle: &str) -> bool {
     false
 }
 
-/// Where the targets live, from the repository root: the root workspace's target crates, and the
-/// backends that are workspaces of their own (spyre's left `crates/targets` with its workspace).
-const TARGET_HOMES: &[&str] = &["crates/targets", "backends"];
+/// Where the targets live, from the repository root: the backends, each a workspace of its own.
+const TARGET_HOMES: &[&str] = &["backends"];
 
 /// The targets' names: each directory under a [`TARGET_HOMES`] entry, read off the tree so a new
 /// target is checked without a word here. A home that is gone fails here, rather than its targets
@@ -188,7 +186,7 @@ fn no_target_cfg_in_tensors() {
     assert_zone_clean("crates/tensors");
 }
 
-// NOTE: the crates under `crates/targets/` are split per-target — they ARE a
+// NOTE: the crates under `backends/` are split per-target — they ARE a
 // specific backend and may name it freely. They are deliberately
 // NOT in the agnostic zone list above. (A per-target crate must still pull its
 // deps unconditionally rather than cfg-gate them, but that is a Cargo concern,
@@ -458,7 +456,7 @@ fn target_crates_live_under_their_target() {
 }
 
 /// The scans above report what they should: a planted violation of each kind is found, and a
-/// target's own crate is left alone, in either target home.
+/// target's own crate is left alone.
 #[test]
 fn manifest_scans_catch_planted_violations() {
     let targets = vec!["cuda".to_string(), "metal".to_string(), "spyre".to_string()];
@@ -485,14 +483,17 @@ fn manifest_scans_catch_planted_violations() {
         ),
         ("serde".to_string(), None),
     ];
-    let mut metal = pkg("scratchy-target-metal", "crates/targets/metal/Cargo.toml");
+    let mut metal = pkg(
+        "scratchy-target-metal",
+        "backends/metal/crates/metal/Cargo.toml",
+    );
     metal.features = vec![("metal4".to_string(), Vec::new())];
     metal.deps = vec![(
         "objc2".to_string(),
         Some("cfg(target_os = \"macos\")".to_string()),
     )];
     let stray = pkg("scratchy-cuda-kernels", "crates/kernels/Cargo.toml");
-    // A target crate in the other home: its target's own, so neither neutral nor misplaced.
+    // Another target's crate: its target's own, so neither neutral nor misplaced.
     let mut backend = pkg(
         "scratchy-spyre-runtime",
         "backends/spyre/crates/runtime/Cargo.toml",
@@ -517,9 +518,6 @@ fn manifest_scans_catch_planted_violations() {
     );
     assert_eq!(
         misplaced_target_crates(&packages, &targets),
-        [
-            "scratchy-cuda-kernels is `crates/kernels/Cargo.toml`, not under crates/targets/cuda/ \
-             or backends/cuda/"
-        ]
+        ["scratchy-cuda-kernels is `crates/kernels/Cargo.toml`, not under backends/cuda/"]
     );
 }

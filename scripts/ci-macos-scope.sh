@@ -89,8 +89,9 @@ lock() {
     # CUDA workspaces; the build output checked is every workspace's. The card workspace's
     # metadata reads against the senlib-rs stub the calling job synthesized
     # (scripts/ci-senlib-stub.sh) — resolution is all `--no-deps` metadata needs.
-    local metadata spyre spyre_hw cuda packages names dir name
+    local metadata metal spyre spyre_hw cuda packages names dir name
     metadata=$(cargo metadata --no-deps --format-version 1)
+    metal=$(cargo metadata --no-deps --format-version 1 --manifest-path backends/metal/Cargo.toml)
     spyre=$(cargo metadata --no-deps --format-version 1 --manifest-path backends/spyre/Cargo.toml)
     spyre_hw=$(cargo metadata --no-deps --format-version 1 --manifest-path backends/spyre-hw/Cargo.toml)
     cuda=$(cargo metadata --no-deps --format-version 1 --manifest-path backends/cuda/Cargo.toml)
@@ -108,7 +109,8 @@ lock() {
     done <<<"$MACOS_UNBUILT"
     local compiled
     local dirs=()
-    for dir in "$(jq -r .target_directory <<<"$metadata")" "$(jq -r .target_directory <<<"$spyre")" \
+    for dir in "$(jq -r .target_directory <<<"$metadata")" "$(jq -r .target_directory <<<"$metal")" \
+        "$(jq -r .target_directory <<<"$spyre")" \
         "$(jq -r .target_directory <<<"$spyre_hw")" "$(jq -r .target_directory <<<"$cuda")"; do
         [ -d "$dir" ] && dirs+=("$dir")
     done

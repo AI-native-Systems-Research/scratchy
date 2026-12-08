@@ -63,26 +63,14 @@ jobs:
             . -> target
             backends/spyre -> target
             backends/spyre-hw -> target
+            backends/metal -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # Clippy is a superset of `cargo check`, so we run only clippy. The
-      # metal crates depend unconditionally on `objc2` (Apple-only) and can't
-      # compile on Linux — exclude them.
-      #
-      # EVERY one of them: every consumer's edge to metal is already `optional` and
-      # gated on a `metal` feature. `--workspace` is what reaches them — it builds every
-      # MEMBER as its own root, before features are ever consulted. Listing
-      # only `scratchy-target-metal` left `scratchy-target-metal-compiler` (a
-      # separate member since it was split out) building as a root, and it
-      # depends unconditionally on `scratchy-target-metal`, so `objc2` came
-      # back in through the side door.
+      # Clippy is a superset of `cargo check`, so we run only clippy. Every root member: the
+      # metal crates, which depend on Apple-only `objc2`, are a workspace of their own
+      # (backends/metal), linted by the macOS jobs.
       - name: Clippy
         run: cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct
-          --exclude scratchy-target-metal
-          --exclude scratchy-target-metal-cli
-          --exclude scratchy-target-metal-compiler
-          --exclude scratchy-target-metal-models
-          --exclude scratchy-target-metal-worker
           -- -D warnings
 
       # The spyre workspace (backends/spyre), every member: the lowering, the bake, the models,
@@ -134,9 +122,8 @@ jobs:
       # and linted: the macOS e2e step builds without `otel`. Here rather than
       # on macOS, whose tests job is the longer one.
       - name: Lint the otel e2e test
-        run: cargo clippy -p scratchy-e2e -p scratchy-models
-          --features e2e,otel,scratchy-models/granite-3.1-8b-instruct
-          --test e_otel -- -D warnings
+        working-directory: backends/metal
+        run: cargo clippy -p scratchy-e2e --features e2e,otel --test e_otel -- -D warnings
 
       # The common CLI core's test targets (its unit tests), and the `spyre` binary over them,
       # type-checked and linted: no other step builds them. The core is target-neutral, so it's
@@ -162,8 +149,8 @@ jobs:
       - name: Lint the probe-weights door
         run: cargo clippy -p scratchy-forward-compiler --features probe -- -D warnings
 
-      # The separation-of-concerns guard: outside the target homes (crates/targets/ and
-      # backends/, `TARGET_HOMES` in the test), no crate gates on a target's cfg, has a feature
+      # The separation-of-concerns guard: outside the target home (backends/,
+      # `TARGET_HOMES` in the test), no crate gates on a target's cfg, has a feature
       # named for one, or depends on one, and every crate named for a target lives under its
       # home's <target>/. It reads source and `cargo metadata`, so it builds nothing but
       # scratchy-tensors.
@@ -356,6 +343,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-metal-clippy
+          workspaces: backends/metal -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Clippy is a superset of `cargo check`, so we run only clippy + test.
@@ -365,6 +353,7 @@ jobs:
       # checkpoint carries one (heads have no configs of their own). `vision`:
       # `all` selects the vision arches, whose towers need it.
       - name: Clippy
+        working-directory: backends/metal
         run: cargo clippy -p scratchy-target-metal-models
           --features scratchy-models/all,scratchy-models/mtp,vision -- -D warnings
 
@@ -386,7 +375,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Power sampler
-        run: scripts/ci-power-sampler.sh
+        run: backends/metal/scripts/ci-power-sampler.sh
 
   macos-metal-tests:
     name: macos-arm64 (metal tests)
@@ -409,6 +398,7 @@ jobs:
           key: macos-metal-tests
           workspaces: |
             . -> target
+            backends/metal -> target
             backends/spyre -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -424,6 +414,7 @@ jobs:
       # that holds the GPU kernel suite (~155 tests: qmm/qmv/softmax/attention/rope/moe vs CPU
       # reference). The macos-26 runner has a real Apple GPU, so these execute.
       - name: Kernel tests
+        working-directory: backends/metal
         run: cargo test -p scratchy-target-metal
 
       # KTIR (Spyre IR) test suites: the emulator's dialect/interpreter/Metal-
@@ -451,7 +442,7 @@ jobs:
 
       # The Metal matrix's energy sampler on macOS 26; power-sampler-macos-27 runs it on 27.
       - name: Power sampler
-        run: scripts/ci-power-sampler.sh
+        run: backends/metal/scripts/ci-power-sampler.sh
 
       # Variant-selection gates (#202). These decide WHICH compiled model
       # variant claims a checkpoint, and both halves fail OPEN — a broken
@@ -471,8 +462,10 @@ jobs:
       # pipeline's own lib runs in the spyre job. Then its test targets at -D warnings, which no
       # other step lints.
       - name: Metal compiler tests
+        working-directory: backends/metal
         run: cargo test -p scratchy-target-metal-compiler
       - name: Clippy (metal compiler, tests)
+        working-directory: backends/metal
         run: cargo clippy -p scratchy-target-metal-compiler --tests -- -D warnings
 
       # Type-check the metal models crate's INTEGRATION tests (`tests/*.rs`). Nothing
@@ -488,29 +481,34 @@ jobs:
       # and qwen3_py_parity (`qwen3-0.6b` compiles the model it runs: without
       # it the file rotted unbuilt).
       - name: Model-crate integration tests type-check
+        working-directory: backends/metal
         run: cargo clippy -p scratchy-target-metal-models --tests
           --features scratchy-models/qwen3.5-35b-a3b,scratchy-models/qwen3.6-35b-a3b,scratchy-models/qwen3-0.6b -- -D warnings
 
       # Serving-layer unit tests: tool-call parsers (Hermes / Llama / Kimi /
       # Mistral / Jamba / Granite / Gemma-4), chat-template rendering, the
       # Anthropic `/v1/messages` translation. Pure logic, no GPU and no real
-      # model at runtime; the metal models crate's tests run beside them, and its
-      # build panics on an empty model scope, so name the smallest one.
+      # model at runtime.
       #
       # `serve` is required, not optional: without it `anthropic` and `server`
       # are not compiled, so their tests cannot run.
-      # `--test tape_hashes`: each baked model's resolved tape held to its pinned hash
-      # (crates/targets/metal/models/tape_hashes.txt), at this step's scope and on its build.
       - name: Serving-layer unit tests
-        run: cargo test -p scratchy-serving-api -p scratchy-target-metal-models
-          --features serve,scratchy-models/smollm2-135m --lib --test tape_hashes
+        run: cargo test -p scratchy-serving-api --features serve --lib
+
+      # The metal models crate's unit tests, in its own workspace. Its build panics on an empty
+      # model scope, so name the smallest one. `--test tape_hashes`: each baked model's resolved
+      # tape held to its pinned hash (backends/metal/crates/models/tape_hashes.txt), at this
+      # step's scope and on its build.
+      - name: Metal models crate tests
+        working-directory: backends/metal
+        run: cargo test -p scratchy-target-metal-models
+          --features scratchy-models/smollm2-135m --lib --test tape_hashes
 
       # The quarantined per-tool-spans path (#193) is off by default, so
       # nothing above compiles it. Type-check it and run its gated tests so it
-      # cannot rot. Cheap: same deps as the step above, one extra cfg.
+      # cannot rot. Cheap: the serving step's deps, one extra cfg.
       - name: Serving-layer unit tests (tool-spans quarantine)
-        run: cargo test -p scratchy-serving-api -p scratchy-target-metal-models
-          --features serve,tool-spans,scratchy-models/smollm2-135m --lib
+        run: cargo test -p scratchy-serving-api --features serve,tool-spans --lib
 
       # The metal e2e tests boot a server on a real model, so they need a Metal 4
       # GPU. This runner's paravirtual GPU has none, so each test would return
@@ -522,6 +520,7 @@ jobs:
       # targets are linted in the linux-workspace job. `--keep-going` reports
       # every failing test target, not just those in flight at the first failure.
       - name: Lint the metal e2e tests
+        working-directory: backends/metal
         run: cargo clippy -p scratchy-e2e -p scratchy-target-metal-models
           --features e2e,metal,scratchy-models/smollm2-135m
           --tests --keep-going -- -D warnings
@@ -532,6 +531,7 @@ jobs:
       # targets; then its manifest test (`arch_feature_passthrough`: no hand-forwarded model-scope
       # feature creeps back), which builds the default, network-free binary.
       - name: Lint and test scr
+        working-directory: backends/metal
         run: |
           cargo clippy -p scratchy-target-metal-cli --features claude,fetch,model/smollm2-135m --all-targets -- -D warnings
           cargo test -p scratchy-target-metal-cli --features model/smollm2-135m --test arch_feature_passthrough
@@ -924,10 +924,14 @@ jobs:
           key: nightly-compile-fail-codes
           workspaces: |
             . -> target
+            backends/metal -> target
             backends/spyre -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Doctests (compile_fail error codes)
-        run: cargo +nightly test --doc -p scratchy-tensors -p scratchy-target-metal
+        run: cargo +nightly test --doc -p scratchy-tensors
+      - name: Doctests (compile_fail error codes, metal workspace)
+        working-directory: backends/metal
+        run: cargo +nightly test --doc -p scratchy-target-metal
       - name: Doctests (compile_fail error codes, spyre workspace)
         working-directory: backends/spyre
         run: cargo +nightly test --doc -p ktir-core --features snt1p0
@@ -944,7 +948,7 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
-      # backends/spyre, backends/spyre-hw and backends/cuda are their own workspaces, so the root
+      # backends/spyre, backends/spyre-hw, backends/cuda and backends/metal are their own workspaces, so the root
       # --all above never reaches them. `cargo fmt` resolves backends/spyre's manifests, whose
       # device compiler sits in the in-tree senlib-rs checkout: the stub satisfies that resolution.
       # No `--all` here: it would also format the workspace's path dependencies outside it, and
@@ -953,6 +957,7 @@ jobs:
       - run: scripts/ci-senlib-stub.sh
       - run: cargo fmt --manifest-path backends/spyre/Cargo.toml -- --check
       - run: cargo fmt --manifest-path backends/cuda/Cargo.toml --all -- --check
+      - run: cargo fmt --manifest-path backends/metal/Cargo.toml --all -- --check
       # backends/spyre-hw is its own workspace too, but `cargo fmt` there resolves the
       # workspace's manifests and its flex-rs path dep reaches for the in-tree senlib-rs
       # checkout. rustfmt over the files needs no resolution at all — same config
@@ -966,4 +971,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Standard library only: no install step.
-      - run: python3 -m unittest discover -s scripts/tests -v
+      - run: python3 -m unittest discover -s backends/metal/scripts/tests -v

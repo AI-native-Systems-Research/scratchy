@@ -1,6 +1,6 @@
 ---
 name: omlx-bench
-description: oMLX-only benchmark runs on a Mac. Use to time oMLX as shipped, with 8-bit KV (affine8) and with speculative decoding (DFlash2), without rerunning scratchy, via scripts/bench_metal_matrix.sh --rivals-only. For scratchy's own runs, and for the setup, pre-flight and site steps this skill points to, use metal-bench.
+description: oMLX-only benchmark runs on a Mac. Use to time oMLX as shipped, with 8-bit KV (affine8) and with speculative decoding (DFlash2), without rerunning scratchy, via backends/metal/scripts/bench_metal_matrix.sh --rivals-only. For scratchy's own runs, and for the setup, pre-flight and site steps this skill points to, use metal-bench.
 ---
 
 # oMLX run (one Mac → oMLX's numbers alone)
@@ -67,7 +67,7 @@ prints nothing, and you hold the lock.
 
 ```bash
 source ~/.venvs/mlx/bin/activate
-./scripts/bench_metal_matrix.sh --full --rivals-only --engines omlx,omlx_kv8,omlx_spec \
+./backends/metal/scripts/bench_metal_matrix.sh --full --rivals-only --engines omlx,omlx_kv8,omlx_spec \
   [--models full] --pin scratchy=<sha> --pin oMLX=9de79bc3 2>&1 | tee ~/omlx-run.log
 echo "exit ${PIPESTATUS[0]}"
 ```
@@ -83,7 +83,7 @@ To rerun one setup, name it alone: `--engines omlx_spec`.
 **Smoke run** (minutes, never on the site):
 
 ```bash
-./scripts/bench_metal_matrix.sh --rivals-only --engines omlx_spec,omlx_kv8 --models qwen3.6-35b-a3b \
+./backends/metal/scripts/bench_metal_matrix.sh --rivals-only --engines omlx_spec,omlx_kv8 --models qwen3.6-35b-a3b \
   --scenarios cold --reps 1 --prime 1 --scale-axes grid --scale-grid-input 512 --scale-grid-output 64 \
   --scale-grid-conc 1 --scale-num-prompts 8 --scale-rounds 1 --scale-warmups 1 \
   --pin oMLX=9de79bc3 --unpinned --out-dir /tmp/omlx-smoke

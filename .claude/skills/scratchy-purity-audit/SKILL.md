@@ -45,7 +45,7 @@ tar -xf "$s/src.tar" -C "$s/src"
   7. the root-side (shared-crate) changes;
   8. build scripts.
 - **Main's precedent is the bar.** Compare against:
-  - `crates/targets/metal/src/tape/{step.rs,ids.rs,kernel_constants.rs}`: typed steps, newtyped ids, typed function-constant structs;
+  - `backends/metal/crates/metal/src/tape/{step.rs,ids.rs,kernel_constants.rs}`: typed steps, newtyped ids, typed function-constant structs;
   - `crates/compiler/ir/src/model_facts.rs`: `HeadDim(NonZeroU32)`, `Class<Kv, Hd, Rot, Page>` with laws as trait bounds, `Gdn`, `RopePairing`.
 
   A PR below main's bar is a finding even if it's internally consistent.
@@ -193,11 +193,11 @@ Anything else, including a second checkpoint check outside that one door, is a v
 
 ### P9. The device is a type of its constants
 - **The ruled design (2026-10-09):** the target is the chip's facts as const generics, `AppleGpu<const GEN: u32, const ULTRA: bool>` (the two facts `MTLDevice.architecture.name` carries). Every setting is a formula of them, read in the lowering as `T::…` with `T: MetalTarget`. There's one tape per variant, and the device picks its own at load.
-- **Main doesn't have it yet; this is known P9 debt.** Main's Metal device is `MetalTargetProfile`, a runtime struct of `f64` facts (`crates/targets/metal/src/tape/targets.rs:27`), picked by `profile_for(class: GenClass)` (`crates/targets/metal/compiler/src/static_tape.rs:1261`; `GenClass` at `crates/targets/metal/src/tape/lowered.rs:3155`). That is the class enum this rule forbids. A PR that adds a profile field, a `GenClass` arm or a copy of the pattern for another target is a finding. A PR that moves it toward `AppleGpu<GEN, ULTRA>` is the fix.
+- **Main doesn't have it yet; this is known P9 debt.** Main's Metal device is `MetalTargetProfile`, a runtime struct of `f64` facts (`backends/metal/crates/metal/src/tape/targets.rs:27`), picked by `profile_for(class: GenClass)` (`backends/metal/crates/compiler/src/static_tape.rs:1261`; `GenClass` at `backends/metal/crates/metal/src/tape/lowered.rs:3155`). That is the class enum this rule forbids. A PR that adds a profile field, a `GenClass` arm or a copy of the pattern for another target is a finding. A PR that moves it toward `AppleGpu<GEN, ULTRA>` is the fix.
 - No hard-coded device numbers in Rust or kernel source (`H100_SXM_SMS = 132`, `TARGET_CTAS = 264`), no per-chip hand tables, and no class enums or bands.
 - **Metal is MTL4 only.** Not a single line of Metal 3, not even in a test, an experiment or a microbench.
   - Main defines Metal 3 by the classic call, not the type. That means a command buffer from `queue.commandBuffer()` (MTL4 uses `device.newCommandBuffer()` and `beginCommandBufferWithAllocator`), or a classic `computeCommandEncoderWithDispatchType` or `memoryBarrierWithScope`.
-  - Main enforces the first: `guard_no_classic_mtl3` fails the build (`crates/targets/metal/build.rs:403`), and `clippy.toml:15` bans `MTLCommandQueue::commandBuffer`.
+  - Main enforces the first: `guard_no_classic_mtl3` fails the build (`backends/metal/crates/metal/build.rs:403`), and `clippy.toml:15` bans `MTLCommandQueue::commandBuffer`.
   - A classic call those checks miss (another receiver, or a file outside the guard's scanned directories) is still a finding.
   - A plain `MTLCommandQueue` handle, like main's `MetalDevice.queue`, is not a finding.
 

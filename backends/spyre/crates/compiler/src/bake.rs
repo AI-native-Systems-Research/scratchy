@@ -1908,7 +1908,7 @@ struct Drained {
 /// nothing parses it, at build time or after. `OUT_DIR` is cargo's own per-build directory for the crate
 /// being expanded, and every arch crate has a `build.rs`, so it is set here.
 ///
-/// The bytes are the metal AOT precedent's packed form (`crates/targets/metal/src/aot.rs`, `pack`):
+/// The bytes are the metal AOT precedent's packed form (`backends/metal/crates/metal/src/aot.rs`, `pack`):
 /// ONE dictionary trained on every image the build bakes, each DISTINCT image one zstd frame against
 /// it, all frames in one blob. Measured on granite-3.1-8b fp8, the images are ~97% redundant —
 /// 156 MB of distinct device code packs to single-digit MB. A launch group's token names its frame's
@@ -2987,7 +2987,7 @@ pub struct PackedImages {
 }
 
 /// ⭐ THE EMISSION'S ONE IMAGE TABLE, MATERIALIZED (the packing is the metal AOT precedent,
-/// `crates/targets/metal/src/aot.rs`'s `pack`): one dictionary trained on every image of the table
+/// `backends/metal/crates/metal/src/aot.rs`'s `pack`): one dictionary trained on every image of the table
 /// — near-copies share their bytes through it — and each distinct image (`rows`, one per row, in
 /// row order) one zstd frame against it, all frames in one `include_bytes!`'d blob written under
 /// `dir`; returns the one `static` every `BakedImage::Baked` names. No images, no output.
