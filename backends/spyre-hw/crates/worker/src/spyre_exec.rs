@@ -571,23 +571,24 @@ impl Worker for SpyreWorker {
         #[cfg(feature = "spyre-hw")]
         {
             decode_ids.clear();
-            decode_ids.extend(cr
-                .req_ids
-                .iter()
-                .enumerate()
-                .filter(|&(i, id)| {
-                    cr.num_computed_tokens.get(i).is_some()
-                        && solo_step_is_decode(
-                            scheduler_output
-                                .num_scheduled_tokens
-                                .get(id)
-                                .copied()
-                                .unwrap_or(0),
-                            cr.num_computed_tokens[i] as usize,
-                            input_batch.prompt_len(*id),
-                        )
-                })
-                .map(|(i, &id)| (id, cr.num_computed_tokens[i] as usize)));
+            decode_ids.extend(
+                cr.req_ids
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, id)| {
+                        cr.num_computed_tokens.get(i).is_some()
+                            && solo_step_is_decode(
+                                scheduler_output
+                                    .num_scheduled_tokens
+                                    .get(id)
+                                    .copied()
+                                    .unwrap_or(0),
+                                cr.num_computed_tokens[i] as usize,
+                                input_batch.prompt_len(*id),
+                            )
+                    })
+                    .map(|(i, &id)| (id, cr.num_computed_tokens[i] as usize)),
+            );
             // The join rows ride after the cached decoders — a deterministic seat
             // order is all the churn law needs; the fresh row's seed is its prompt's
             // final token either way.
@@ -725,9 +726,8 @@ impl Worker for SpyreWorker {
                 toks.clear();
                 // ⭐ THE LIVE ROWS' DRAWS, one per live slot, in slot order, so a law can never
                 // describe another request's row.
-                let mut draws: Vec<Option<&SampledDraw>> = scratchy_target_spyre::host_buf::relend(
-                    std::mem::take(draws_buf),
-                );
+                let mut draws: Vec<Option<&SampledDraw>> =
+                    scratchy_target_spyre::host_buf::relend(std::mem::take(draws_buf));
                 for &(id, start) in decode_ids.iter() {
                     let req = requests
                         .get(&id)
@@ -742,12 +742,12 @@ impl Worker for SpyreWorker {
                 }
                 let mut seqs_in: Vec<scratchy_target_spyre::paged_step::BatchSeq<'_>> =
                     scratchy_target_spyre::host_buf::relend(std::mem::take(seqs_buf));
-                seqs_in.extend(decode_ids.iter().zip(blocks.iter()).map(
-                    |((_, start), b)| scratchy_target_spyre::paged_step::BatchSeq {
+                seqs_in.extend(decode_ids.iter().zip(blocks.iter()).map(|((_, start), b)| {
+                    scratchy_target_spyre::paged_step::BatchSeq {
                         blocks: b,
                         pos: *start,
-                    },
-                ));
+                    }
+                }));
                 // Every decode rung is a decode batch (`batched_decode_head_major`), the W=1 seat
                 // one sequence of it: spyre-inference's sequence buckets start at 1.
                 let rows_in = LaunchRows::Batch { seqs: &seqs_in };

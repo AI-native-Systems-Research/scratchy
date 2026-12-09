@@ -731,8 +731,10 @@ impl ForwardShape {
             // host: prefill's input staging is this gather and nothing else.
             ForwardPhase::Prefill => [Some(step(ForwardKernel::EmbedRow, self.embed_src)), None],
         };
-        let cos = (self.cos_srcs.iter().enumerate()).map(move |(i, &(t, ..))| step(ForwardKernel::Cos(i), t));
-        let sin = (self.sin_srcs.iter().enumerate()).map(move |(i, &(t, ..))| step(ForwardKernel::Sin(i), t));
+        let cos = (self.cos_srcs.iter().enumerate())
+            .map(move |(i, &(t, ..))| step(ForwardKernel::Cos(i), t));
+        let sin = (self.sin_srcs.iter().enumerate())
+            .map(move |(i, &(t, ..))| step(ForwardKernel::Sin(i), t));
         // ⭐ THE PAGED STEPS' TABLES — a step each, the ones their card placements stage every
         // step, one set per attention class. See [`ForwardShape::paged`] for why the condition is
         // the wiring and not a caller's opinion, and [`kernel_values`] for why a forward with no
@@ -781,15 +783,15 @@ impl ForwardShape {
 /// [`host_tape`]: scratchy_subtile::host_tape
 pub fn operands(steps: &[ForwardStep]) -> impl Iterator<Item = Operand> + '_ {
     steps.iter().map(|s| match s.kernel {
-            ForwardKernel::Decode => Operand::resident(TensorId(0)),
-            _ => Operand {
-                // Every forward operand is an `Act`, so the neutral `TensorId` handle is exactly
-                // its tid — no synthetic (which would not be distinguishable by tid alone) ever
-                // reaches the host.
-                tensor: TensorId(s.tensor.tid()),
-                transfer: Transfer::ToDevice,
-            },
-        })
+        ForwardKernel::Decode => Operand::resident(TensorId(0)),
+        _ => Operand {
+            // Every forward operand is an `Act`, so the neutral `TensorId` handle is exactly
+            // its tid — no synthetic (which would not be distinguishable by tid alone) ever
+            // reaches the host.
+            tensor: TensorId(s.tensor.tid()),
+            transfer: Transfer::ToDevice,
+        },
+    })
 }
 
 /// The tape: a host step per producer, then the device step.
@@ -797,23 +799,20 @@ pub fn tape_steps<'a>(
     steps: &'a [ForwardStep],
     ops: &'a [Operand],
 ) -> impl Iterator<Item = Step<'a>> + 'a {
-    steps
-        .iter()
-        .enumerate()
-        .map(move |(i, s)| match s.kernel {
-            ForwardKernel::Decode => Step {
-                kernel: KernelId(i as u32),
-                site: Site::Device,
-                inputs: &[],
-                outputs: &[],
-            },
-            _ => Step {
-                kernel: KernelId(i as u32),
-                site: Site::Host,
-                inputs: &[],
-                outputs: &ops[i..i + 1],
-            },
-        })
+    steps.iter().enumerate().map(move |(i, s)| match s.kernel {
+        ForwardKernel::Decode => Step {
+            kernel: KernelId(i as u32),
+            site: Site::Device,
+            inputs: &[],
+            outputs: &[],
+        },
+        _ => Step {
+            kernel: KernelId(i as u32),
+            site: Site::Host,
+            inputs: &[],
+            outputs: &ops[i..i + 1],
+        },
+    })
 }
 
 #[cfg(test)]
@@ -1125,7 +1124,8 @@ mod tests {
                     }
                     _ => continue,
                 };
-                match kernel_values(&st, &sh, &inp, &mut Vec::new()).expect("a host kernel's table") {
+                match kernel_values(&st, &sh, &inp, &mut Vec::new()).expect("a host kernel's table")
+                {
                     Staged::Table(t) => assert_eq!(
                         filled(&t),
                         narrowed(&want),
@@ -1207,7 +1207,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            kinds.iter().filter(|&&k| k == ForwardKernel::Decode).count(),
+            kinds
+                .iter()
+                .filter(|&&k| k == ForwardKernel::Decode)
+                .count(),
             1,
             "exactly one device launch per forward"
         );
@@ -1314,9 +1317,8 @@ mod tests {
         };
         // The STEPS are identical — only the volume each fills differs, which is exactly why
         // taking the wrong number produced no structural complaint.
-        let kinds = |s: &ForwardShape| -> Vec<ForwardKernel> {
-            s.steps().map(|x| x.kernel).collect()
-        };
+        let kinds =
+            |s: &ForwardShape| -> Vec<ForwardKernel> { s.steps().map(|x| x.kernel).collect() };
         assert_eq!(
             kinds(&one),
             kinds(&many),

@@ -10,11 +10,11 @@ use crate::spyre_types::SuperDscSession;
 use crate::spyre_types::*;
 use crate::spyre_worker::*;
 use scratchy_serving_worker::error::ExecutorResult;
+use scratchy_target_spyre::host_buf::relend;
 #[cfg(feature = "spyre-hw")]
 use scratchy_target_spyre::paged_step::{BatchSeq, StepRows};
 #[cfg(not(feature = "spyre-hw"))]
 use scratchy_target_spyre::runner::SpyreSession;
-use scratchy_target_spyre::host_buf::relend;
 
 /// ⭐ #32 (c3) — A SUBMITTED LAUNCH THAT PICKS: the launch is on the card, the
 /// idx-stick read is enqueued, nothing collected. Everything the collect half
@@ -660,36 +660,36 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         // so the spares stay one per class; a sequence launch's stager builds its own.
         let lists = card_lists.pop().unwrap_or_default();
         let (step, sources) = match &rows_in {
-                // One request's list: a sequence launch is one request today — the packing that
-                // widens this list is the concurrent-prefill rung's own step, not this front's.
-                LaunchRows::Sequence { blocks, rows } => {
-                    let step = s.on_sequence_body(width, rung.walk);
-                    let card = scratchy_target_spyre::paged_step::card_step_sources(
-                        &step,
-                        &[scratchy_target_spyre::paged_step::RequestStep {
-                            blocks,
-                            rows: *rows,
-                        }],
-                    )
-                    .map_err(staging)?;
-                    (*step, card)
-                }
-                LaunchRows::Batch { seqs } => {
-                    let step = s.on_batch_body(width, rung.walk);
-                    let card =
-                        scratchy_target_spyre::paged_step::card_batch_sources(&step, seqs, lists)
-                            .map_err(staging)?;
-                    (*step, card)
-                }
-                // ⭐ THE WAVE'S OWN STEPS, one window per request — `card_step_sources` stages
-                // each request's three tables at its window's own tids and the empty slots past
-                // the live ones as no request's.
-                LaunchRows::Packed { steps, .. } => {
-                    let step = s.on_body_packed(rung.walk);
-                    let card = scratchy_target_spyre::paged_step::card_step_sources(&step, steps)
+            // One request's list: a sequence launch is one request today — the packing that
+            // widens this list is the concurrent-prefill rung's own step, not this front's.
+            LaunchRows::Sequence { blocks, rows } => {
+                let step = s.on_sequence_body(width, rung.walk);
+                let card = scratchy_target_spyre::paged_step::card_step_sources(
+                    &step,
+                    &[scratchy_target_spyre::paged_step::RequestStep {
+                        blocks,
+                        rows: *rows,
+                    }],
+                )
+                .map_err(staging)?;
+                (*step, card)
+            }
+            LaunchRows::Batch { seqs } => {
+                let step = s.on_batch_body(width, rung.walk);
+                let card =
+                    scratchy_target_spyre::paged_step::card_batch_sources(&step, seqs, lists)
                         .map_err(staging)?;
-                    (*step, card)
-                }
+                (*step, card)
+            }
+            // ⭐ THE WAVE'S OWN STEPS, one window per request — `card_step_sources` stages
+            // each request's three tables at its window's own tids and the empty slots past
+            // the live ones as no request's.
+            LaunchRows::Packed { steps, .. } => {
+                let step = s.on_body_packed(rung.walk);
+                let card = scratchy_target_spyre::paged_step::card_step_sources(&step, steps)
+                    .map_err(staging)?;
+                (*step, card)
+            }
         };
         paged.push(step);
         card.push(sources);
@@ -1084,13 +1084,12 @@ impl scratchy_subtile::host_tape::Launcher for ForwardLauncher<'_> {
             self.staged = None;
             return Ok(());
         }
-        let staged =
-            scratchy_target_spyre::forward_tape::kernel_values(
-                step,
-                self.shape,
-                self.inputs,
-                &mut self.freqs,
-            )?;
+        let staged = scratchy_target_spyre::forward_tape::kernel_values(
+            step,
+            self.shape,
+            self.inputs,
+            &mut self.freqs,
+        )?;
         self.staged = Some((step.tensor, staged));
         Ok(())
     }

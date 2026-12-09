@@ -29,8 +29,8 @@ use tracing::{debug, info};
 use crate::cb_plan;
 use crate::pinned::{CardPinned, HostLead, HostLeadMut, card_pinned};
 use crate::runtime::{
-    BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ChunkWindow, ClipWindows, ComputeWireBatch, DevAddr, HwError,
-    PeerLink, ReadPeek, ReadSignal, Stream,
+    BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ChunkWindow, ClipWindows,
+    ComputeWireBatch, DevAddr, HwError, PeerLink, ReadPeek, ReadSignal, Stream,
 };
 use crate::step_stage::{PinnedSlot, Seat, SlotCard, StagedStep, StepPack, StepView};
 use scratchy_target_spyre::allocator::HostBytes;
@@ -943,8 +943,11 @@ fn fill_zero_windows<'s>(
     step: NonZeroU64,
     what: &'s str,
 ) -> impl Iterator<Item = Result<()>> + 's {
-    addr.windows(step)
-        .map(move |w| stream.fill_zero(w.addr()).map_err(|e| anyhow!("{what}: {e}")))
+    addr.windows(step).map(move |w| {
+        stream
+            .fill_zero(w.addr())
+            .map_err(|e| anyhow!("{what}: {e}"))
+    })
 }
 
 /// ⭐ THE PACED FILL'S SHARE — the fill bytes the ring submits per [`BOOT_WINDOW`] of bytes it
@@ -6929,19 +6932,15 @@ mod tests {
             (16384, 2048),
         ];
         // Bound in the reverse of their placement order: the pack lays them out as they land.
-        let binds = cases
-            .iter()
-            .enumerate()
-            .rev()
-            .map(|(k, &(offset, n))| {
-                let placed = StepPlaced {
-                    id: bundle::PlaceId::Act(k as u32),
-                    seg: SEG_MASK,
-                    at: bundle::FlitOffset::mint(offset),
-                    src: crate::step_stage::StepSource::F16(&ieee_vals[..2 * n]),
-                };
-                (placed, crate::step_stage::Seat::<W>::Every)
-            });
+        let binds = cases.iter().enumerate().rev().map(|(k, &(offset, n))| {
+            let placed = StepPlaced {
+                id: bundle::PlaceId::Act(k as u32),
+                seg: SEG_MASK,
+                at: bundle::FlitOffset::mint(offset),
+                src: crate::step_stage::StepSource::F16(&ieee_vals[..2 * n]),
+            };
+            (placed, crate::step_stage::Seat::<W>::Every)
+        });
         pack.pack(binds).expect("mmap of the slot");
         let view = pack.view();
         let runs: Vec<_> = view.runs_for(None).collect();

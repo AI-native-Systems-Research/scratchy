@@ -2681,10 +2681,8 @@ mod tests {
     #[test]
     fn at_one_request_nothing_moves() {
         let one = step();
-        let seats: Vec<(u32, crate::wiring::CardSeat)> = one
-            .card_placements()
-            .map(|(t, s, _)| (t, s))
-            .collect();
+        let seats: Vec<(u32, crate::wiring::CardSeat)> =
+            one.card_placements().map(|(t, s, _)| (t, s)).collect();
         assert_eq!(
             seats,
             vec![

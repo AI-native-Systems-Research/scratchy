@@ -312,7 +312,11 @@ mod tests {
         let back: Vec<&'static str> = relend(v);
         assert!(back.is_empty());
         assert_eq!(back.capacity(), 16);
-        assert_eq!(back.as_ptr().cast::<u8>(), at, "the same allocation, re-lent");
+        assert_eq!(
+            back.as_ptr().cast::<u8>(),
+            at,
+            "the same allocation, re-lent"
+        );
     }
 
     /// The host page law's own width, for extents the tests state in pages.

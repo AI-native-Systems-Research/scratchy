@@ -1010,23 +1010,26 @@ impl PagedStep {
         let (batch, windows) = match self.batch() {
             Some(c) => {
                 let (chunks, entries) = (u64::from(c.num_chunks), u64::from(c.entries()));
-                (Some([
-                    (
-                        self.rep_rows(),
-                        CardSeat::Step,
-                        sticks(u64::from(c.index_rows())),
-                    ),
-                    (
-                        self.chunk_pages(),
-                        CardSeat::Step,
-                        chunks * self.card_walk_step(),
-                    ),
-                    (
-                        self.chunk_masks(),
-                        CardSeat::Step,
-                        chunks * entries * slots * 2,
-                    ),
-                ]), None)
+                (
+                    Some([
+                        (
+                            self.rep_rows(),
+                            CardSeat::Step,
+                            sticks(u64::from(c.index_rows())),
+                        ),
+                        (
+                            self.chunk_pages(),
+                            CardSeat::Step,
+                            chunks * self.card_walk_step(),
+                        ),
+                        (
+                            self.chunk_masks(),
+                            CardSeat::Step,
+                            chunks * entries * slots * 2,
+                        ),
+                    ]),
+                    None,
+                )
             }
             None => {
                 // One row per window at its own window tid of the step's class
