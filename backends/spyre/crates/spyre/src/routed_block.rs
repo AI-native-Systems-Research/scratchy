@@ -293,7 +293,6 @@ impl RoutedBlocks {
     /// overwrites. Each minted source's load constant is recorded ([`Self::load_consts`]).
     pub fn mint<F: RopeForm>(&mut self, ir: &mut SubtileIR<F>) -> Result<(), String> {
         use crate::wiring::LoadConst;
-        use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
         // The kernel's own parameters past the seven the graph states: their frames and kinds.
         let mut geometries: Vec<RoutedBlockGeometry> = Vec::new();
         let mut of_driver: Vec<(SubtileId, usize)> = Vec::new();
@@ -312,37 +311,12 @@ impl RoutedBlocks {
         let mut kinds: Vec<LoadConst> = Vec::new();
         let mut layout: Vec<usize> = Vec::new();
         for &g in &geometries {
-            let node = scratchy_triton_splice::routed_block_kernel(g)
-                .and_then(|k| k.program())
-                .map_err(|e| format!("the routed block at {g:?}: {e}"))?;
-            let regions = lk::regions(&node).map_err(|e| format!("{e:?}"))?;
-            let frame = |param: usize| -> Result<(u32, u32), String> {
-                let tid = node
-                    .bindings
-                    .get(param)
-                    .ok_or_else(|| format!("the routed block's kernel has no parameter {param}"))?
-                    .get();
-                regions
-                    .iter()
-                    .find(|r| r.tid == tid)
-                    .map(|r| (r.v_rows.get(), r.v_cols.get()))
-                    .ok_or_else(|| format!("the routed block's parameter {param} states no region"))
-            };
-            let buffers = scratchy_triton_splice::routed_block_compiler_buffers(g)?;
-            let first = scratchy_triton_splice::ROUTED_BLOCK_OPERANDS.len();
-            for (i, b) in buffers.iter().enumerate() {
-                let (rows, cols) = frame(first + i)?;
-                shapes.push(TensorShape {
-                    rows: Extent::lit(rows),
-                    cols: Extent::lit(cols),
-                });
-                kinds.push(LoadConst::CompilerBuffer {
-                    contents: b.contents(),
-                    rows,
-                    cols,
-                });
+            let consts = compiler_buffer_consts(g)?;
+            layout.push(consts.len());
+            for (shape, kind) in consts {
+                shapes.push(shape);
+                kinds.push(kind);
             }
-            layout.push(buffers.len());
         }
         let tids = insert_sources(ir, shapes);
         let mut next = 0usize;
@@ -497,4 +471,49 @@ impl RoutedBlocks {
     pub fn driven_by(&self, node: SubtileId) -> Option<&RoutedBlock> {
         self.by_driver.get(&node)
     }
+}
+
+/// ⭐ A BLOCK'S COMPILER BUFFERS AS ITS CALLER STAGES THEM — each buffer the kernel at `g` appended to
+/// its parameters, in their order, as the graph's source shape and its load constant, at the frame
+/// the door reads that parameter at (the kernel's own region of it). [`RoutedBlocks::mint`] inserts
+/// these; a test that runs the kernel on its own stages the same.
+pub fn compiler_buffer_consts(
+    g: RoutedBlockGeometry,
+) -> Result<Vec<(TensorShape, crate::wiring::LoadConst)>, String> {
+    use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
+    let node = scratchy_triton_splice::routed_block_kernel(g)
+        .and_then(|k| k.program())
+        .map_err(|e| format!("the routed block at {g:?}: {e}"))?;
+    let regions = lk::regions(&node).map_err(|e| format!("{e:?}"))?;
+    let frame = |param: usize| -> Result<(u32, u32), String> {
+        let tid = node
+            .bindings
+            .get(param)
+            .ok_or_else(|| format!("the routed block's kernel has no parameter {param}"))?
+            .get();
+        regions
+            .iter()
+            .find(|r| r.tid == tid)
+            .map(|r| (r.v_rows.get(), r.v_cols.get()))
+            .ok_or_else(|| format!("the routed block's parameter {param} states no region"))
+    };
+    let first = scratchy_triton_splice::ROUTED_BLOCK_OPERANDS.len();
+    scratchy_triton_splice::routed_block_compiler_buffers(g)?
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let (rows, cols) = frame(first + i)?;
+            Ok((
+                TensorShape {
+                    rows: Extent::lit(rows),
+                    cols: Extent::lit(cols),
+                },
+                crate::wiring::LoadConst::CompilerBuffer {
+                    contents: b.contents(),
+                    rows,
+                    cols,
+                },
+            ))
+        })
+        .collect()
 }

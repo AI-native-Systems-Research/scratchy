@@ -1849,8 +1849,9 @@ pub fn cut_box<E: SliceElement>(full: &[E], b: ShareBox, (rows, cols): (usize, u
 /// running sum ([`scratchy_tp_world::pairwise_partner`]) to its own, so after `log2(W)` rounds
 /// every rank holds the same tree, `((x0 + x1) + (x2 + x3)) + …` (spyre-comms'
 /// `AllReduce_PairwisePow2`). The ONE statement of the reduction order: the all-reduce and the
-/// reduce-scatter both consume it, so their sums are the same bits.
-fn pairwise_tree(mut sums: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+/// reduce-scatter both consume it, so their sums are the same bits, and so does a lockstep test
+/// that sums a target kernel's per-rank results.
+pub fn pairwise_tree(mut sums: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
     let w = sums.len() as u32;
     assert!(
         w.is_power_of_two(),
@@ -2019,7 +2020,7 @@ pub fn eval_ranks<F: RopeForm, T: World>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::one_layer_input;
+    use crate::fixtures::{one_layer_input, routed_block};
     use crate::subtile_ir::{eval_dag, lower_region};
 
     const NB: NonZeroU32 = NonZeroU32::new(128).unwrap();
@@ -3016,86 +3017,6 @@ mod tests {
         sharded_equals_unsharded_at::<TpWorld<2>>(&input, SplitGranule::of::<64>());
         sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
         sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<64>());
-    }
-
-    /// A routed-expert block, `hidden` wide, `experts` banks of `inter` channels, top-`k`:
-    /// x → router logits → top-k → scores; x sorted into pairs → gate, up → `gelu(gate)·up` →
-    /// down → unsort → combine → a norm (the first reader that needs the whole value).
-    fn routed_block(hidden: u32, inter: u32, experts: u32, k: u32) -> LoweringInput {
-        use crate::subtile_ir::{
-            ExpertBundle, ExpertProj, GainConvention, GatedAct, NumExperts, SharedExpertBound,
-            SourceShape, TopK,
-        };
-        let nz = |v: u32| NonZeroU32::new(v).expect("a nonzero fixture extent");
-        let (top, count) = (TopK::new(nz(k)), NumExperts::new(nz(experts)));
-        let bundle = ExpertBundle::SwitchGlu;
-        let proj = |proj, n| SubOp::ExpertMatmul {
-            proj,
-            n,
-            k: top,
-            weight: crate::lower::ExpertWeight::Dense,
-            bundle,
-        };
-        let op = |op, inputs| OpDesc::literal(op, 1, inputs);
-        use InputRef::{Ext, Op};
-        LoweringInput {
-            dims: Default::default(),
-            exported: None,
-            sources: vec![
-                SourceShape::lit(1, hidden),               // 0 x
-                SourceShape::lit(hidden, experts),         // 1 router [K = hidden, N = E]
-                SourceShape::lit(experts * inter, hidden), // 2 gate bank
-                SourceShape::lit(experts * inter, hidden), // 3 up bank
-                SourceShape::lit(experts * hidden, inter), // 4 down bank
-                SourceShape::lit(1, hidden),               // 5 norm gain
-            ],
-            ops: vec![
-                op(
-                    SubOp::MatmulTile {
-                        n: experts,
-                        weight: crate::lower::GemmWeight::Dense,
-                    },
-                    vec![Ext(0), Ext(1)],
-                ),
-                op(SubOp::RouteArgsort, vec![Op(0)]),
-                op(SubOp::RouteTopK { k: top }, vec![Op(1)]),
-                op(SubOp::RouteGatherScores, vec![Op(0), Op(2)]),
-                op(SubOp::RouteSoftmax, vec![Op(3)]),
-                op(
-                    SubOp::ExpertSort {
-                        experts: count,
-                        k: top,
-                        bundle,
-                    },
-                    vec![Ext(0), Op(2)],
-                ),
-                op(proj(ExpertProj::Gate, inter), vec![Op(5), Op(5), Ext(2)]),
-                op(proj(ExpertProj::Up, inter), vec![Op(5), Op(5), Ext(3)]),
-                op(
-                    SubOp::ExpertGatedAct {
-                        act: GatedAct::Gelu,
-                    },
-                    vec![Op(6), Op(7)],
-                ),
-                op(proj(ExpertProj::Down, hidden), vec![Op(8), Op(5), Ext(4)]),
-                op(SubOp::ExpertUnsort, vec![Op(9), Op(5)]),
-                op(
-                    SubOp::ExpertCombine {
-                        hidden,
-                        shared: SharedExpertBound(None),
-                    },
-                    vec![Op(10), Op(4)],
-                ),
-                op(
-                    SubOp::RmsNorm {
-                        eps: 1e-6,
-                        gain: GainConvention::Scale,
-                    },
-                    vec![Op(11), Ext(5)],
-                ),
-            ],
-            result: 12,
-        }
     }
 
     /// ⭐ THE REFERENCE'S EXPERT SPLIT, DERIVED: each rank computes a block of every expert's

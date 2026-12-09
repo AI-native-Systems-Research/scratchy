@@ -355,6 +355,116 @@ pub fn mlp_sublayer(h: u32, i: u32) -> LoweringInput {
     }
 }
 
+/// A decode ROUTED-EXPERT BLOCK, `hidden` wide, `experts` banks of `inter` channels, top-`k`:
+/// x → router logits → top-k → scores; x sorted into pairs → gate, up → `gelu(gate)·up` → down →
+/// unsort → combine → a norm (the first reader that needs the whole value). Sources: `0` x
+/// `[1, hidden]`, `1` the router `[hidden, experts]`, `2` the gate and `3` the up bank
+/// `[experts · inter, hidden]`, `4` the down bank `[experts · hidden, inter]`, `5` the norm gain.
+///
+/// The block tensor parallelism splits by each expert's channels: the analysis's own test of that
+/// split, and the lockstep test of a target's block kernel over each rank's share, both read it.
+/// Its positions are [`routed_block_at`]'s.
+pub fn routed_block(hidden: u32, inter: u32, experts: u32, k: u32) -> LoweringInput {
+    use crate::subtile_ir::{
+        ExpertBundle, ExpertProj, GatedAct, NumExperts, SharedExpertBound, TopK,
+    };
+    let nz = |v: u32| std::num::NonZeroU32::new(v).expect("a nonzero fixture extent");
+    let (top, count) = (TopK::new(nz(k)), NumExperts::new(nz(experts)));
+    let bundle = ExpertBundle::SwitchGlu;
+    let proj = |proj, n| SubOp::ExpertMatmul {
+        proj,
+        n,
+        k: top,
+        weight: crate::lower::ExpertWeight::Dense,
+        bundle,
+    };
+    let op = |op, inputs| OpDesc::literal(op, 1, inputs);
+    use InputRef::{Ext, Op};
+    use routed_block_at::{DOWN, GAIN, GATE, GATE_OP, LOGITS_OP, ROUTER, UP, X};
+    LoweringInput {
+        dims: Dims::default(),
+        exported: None,
+        sources: vec![
+            SourceShape::lit(1, hidden),
+            SourceShape::lit(hidden, experts),
+            SourceShape::lit(experts * inter, hidden),
+            SourceShape::lit(experts * inter, hidden),
+            SourceShape::lit(experts * hidden, inter),
+            SourceShape::lit(1, hidden),
+        ],
+        ops: vec![
+            op(
+                SubOp::MatmulTile {
+                    n: experts,
+                    weight: crate::lower::GemmWeight::Dense,
+                },
+                vec![Ext(X), Ext(ROUTER)],
+            ),
+            op(SubOp::RouteArgsort, vec![Op(LOGITS_OP)]),
+            op(SubOp::RouteTopK { k: top }, vec![Op(1)]),
+            op(SubOp::RouteGatherScores, vec![Op(LOGITS_OP), Op(2)]),
+            op(SubOp::RouteSoftmax, vec![Op(3)]),
+            op(
+                SubOp::ExpertSort {
+                    experts: count,
+                    k: top,
+                    bundle,
+                },
+                vec![Ext(X), Op(2)],
+            ),
+            op(proj(ExpertProj::Gate, inter), vec![Op(5), Op(5), Ext(GATE)]),
+            op(proj(ExpertProj::Up, inter), vec![Op(5), Op(5), Ext(UP)]),
+            op(
+                SubOp::ExpertGatedAct {
+                    act: GatedAct::Gelu,
+                },
+                vec![Op(GATE_OP), Op(7)],
+            ),
+            op(
+                proj(ExpertProj::Down, hidden),
+                vec![Op(8), Op(5), Ext(DOWN)],
+            ),
+            op(SubOp::ExpertUnsort, vec![Op(9), Op(5)]),
+            op(
+                SubOp::ExpertCombine {
+                    hidden,
+                    shared: SharedExpertBound(None),
+                },
+                vec![Op(10), Op(4)],
+            ),
+            op(
+                SubOp::RmsNorm {
+                    eps: 1e-6,
+                    gain: GainConvention::Scale,
+                },
+                vec![Op(11), Ext(GAIN)],
+            ),
+        ],
+        result: 12,
+    }
+}
+
+/// [`routed_block`]'s positions: its sources, in its `sources` order, and the two ops a reader
+/// of it names.
+pub mod routed_block_at {
+    /// The activation `[1, hidden]`.
+    pub const X: usize = 0;
+    /// The router `[hidden, experts]`.
+    pub const ROUTER: usize = 1;
+    /// The gate bank `[experts · inter, hidden]`.
+    pub const GATE: usize = 2;
+    /// The up bank `[experts · inter, hidden]`.
+    pub const UP: usize = 3;
+    /// The down bank `[experts · hidden, inter]`.
+    pub const DOWN: usize = 4;
+    /// The norm gain `[1, hidden]`.
+    pub const GAIN: usize = 5;
+    /// The router's projection, the logits.
+    pub const LOGITS_OP: usize = 0;
+    /// The gate projection.
+    pub const GATE_OP: usize = 6;
+}
+
 /// A decode VOCABULARY PROJECTION: `rmsnorm(x) · W`, `W: [h, v]`, as the forward's result.
 /// Sources: `0` x `[1, h]`, `1` the norm gain, `2` W.
 ///
