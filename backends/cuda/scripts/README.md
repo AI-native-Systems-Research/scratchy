@@ -29,9 +29,19 @@ A token is never written to a file: the pod reads it from the Secret, as `HF_TOK
 
 `models.sh` states once what every script serves: each model's pinned checkpoint, revision,
 scratchy model feature and pin file (`model_pins`), both engines' server flags (`SFLAGS`, vLLM's
-`VFLAGS`, and `VBATCH_SFLAGS` for vLLM's batching server), and scratchy's runtime image
-(`scratchy_image`). `chain.sh`, `start.sh` and `images.sh` source it on the driver; `drive.sh` copies it into
-the pod, where `e2e.sh` sources it as `/work/models.sh`.
+`VFLAGS`, and `VBATCH_SFLAGS` for vLLM's batching server), the bench client's flags
+(`bench_args IN OUT CONC`), and scratchy's runtime image (`scratchy_image`). `chain.sh`, `start.sh`
+and `images.sh` source it on the driver; `drive.sh` copies it into the pod, where `e2e.sh` and
+`nsys.sh` source it as `/work/models.sh`.
+
+`pod.sh` states once what the pod-side scripts do the same way: the `PATH`, `CUDA_COMPUTE_CAP` and
+`SCRATCHY_GPU` exports, `run` (a step and its `EXIT` line), `stop` (the `STOP:` line, then the
+script's done marker, `DONE`), GPU hygiene (`gpu_clean`, `gpu_wait_clean`), the server helpers
+(`waitready`, `kill_server`, `mem_start`/`mem_stop`, `server_json`), and the setup steps (apt and
+rustup, each script naming its own extra packages and components; vLLM's pip in the background;
+the `huggingface_hub` venv and the checkpoint). `drive.sh` copies it in beside `models.sh`, and
+`e2e.sh`, `kernels.sh` and `nsys.sh` source it as `/work/pod.sh`. `kernels.sh` serves no model, so
+it does not source `models.sh`.
 
 ## The order
 

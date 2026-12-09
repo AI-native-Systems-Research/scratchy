@@ -25,7 +25,9 @@
 set -o pipefail
 mkdir -p /logs /work /results /ck
 [ -f /work/env.sh ] && . /work/env.sh
-stop() { echo "STOP: $1" | tee -a /logs/exits.txt; cp /logs/gpu-hygiene.txt /results/ 2>/dev/null; echo MODEL_DONE >> /logs/exits.txt; exit 1; }
+# run, stop, GPU hygiene, the server helpers and the setup steps: pod.sh, which drive.sh copies in.
+DONE=MODEL_DONE
+. /work/pod.sh || { printf 'STOP: no /work/pod.sh (drive.sh copies it in)\n%s\n' $DONE >> /logs/exits.txt; exit 1; }
 [ -n "$REPO_URL" ] && [ -n "$SHA_A" ] && [ -n "$SHA_B" ] || stop "REPO_URL, SHA_A and SHA_B must be set"
 # The model's pins and both engines' server flags: models.sh, which drive.sh copies in.
 [ -f /work/models.sh ] || stop "no /work/models.sh (drive.sh copies it in)"
@@ -33,34 +35,8 @@ stop() { echo "STOP: $1" | tee -a /logs/exits.txt; cp /logs/gpu-hygiene.txt /res
 model_pins "$MODEL" || stop "MODEL must be 27b, 35b or gemma"
 TAG=$MODEL; CK=/ck/$TAG
 export SHA_A SHA_B MODEL
-export PATH=/usr/local/cuda/bin:/root/.cargo/bin:/opt/hf/bin:$PATH CUDA_COMPUTE_CAP=90 SCRATCHY_GPU=h100
-run() { local name=$1 t0 rc; shift; t0=$(date +%s); "$@" >/logs/$name.log 2>&1; rc=$?; echo "EXIT $name $rc WALL=$(( $(date +%s)-t0 ))s" | tee -a /logs/exits.txt; return $rc; }
-gpu_clean() {
-  local procs used
-  procs=$(nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv,noheader)
-  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1 | tr -d ' ')
-  echo "$(date +%T) $1 used_mib=$used procs=[$procs]" >> /logs/gpu-hygiene.txt
-  [ -z "$procs" ] && [ "${used:-99999}" -lt 1024 ]
-}
-gpu_wait_clean() { local i; for i in $(seq 1 12); do gpu_clean "$1 (try $i)" && return 0; sleep 5; done; stop "GPU busy: $1"; }
-waitready() { local i; for i in $(seq 1 $1); do curl -s -o /dev/null http://127.0.0.1:8000/v1/models && return 0; kill -0 $2 2>/dev/null || return 1; sleep 5; done; return 1; }
-kill_server() { kill $1 2>/dev/null; wait $1 2>/dev/null; gpu_wait_clean "after killing $2"; }
 # The clock every timing below reads: bash's own, no fork per stamp.
 [ -n "$EPOCHREALTIME" ] || stop "bash 5 (EPOCHREALTIME) is needed for the timings"
-# GPU memory used (MiB) every 200 ms, from before a server starts to after it is killed.
-mem_start() { MEMTAG=$1; nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -lms 200 >/results/mem-$1.csv 2>/logs/mem-$1.err & MEMP=$!; }
-mem_stop() {
-  local peak n
-  kill $MEMP 2>/dev/null; wait $MEMP 2>/dev/null
-  peak=$(tr -d ' ' </results/mem-$MEMTAG.csv | grep -E '^[0-9]+$' | sort -n | tail -1); n=$(grep -c . /results/mem-$MEMTAG.csv)
-  jq -n --arg tag "$MEMTAG" --argjson peak "${peak:-null}" --argjson n "${n:-0}" \
-    '{tag: $tag, interval_ms: 200, samples: $n, peak_mib: $peak}' >/results/mem-$MEMTAG.json
-}
-# A server's start (process launched) and ready (GET /v1/models answers) times.
-server_json() {
-  jq -n --arg tag "$1" --arg engine "$2" --argjson start "$3" --argjson ready "$4" \
-    '{tag: $tag, engine: $engine, start_s: $start, ready_s: $ready, init_s: ($ready - $start)}' >/results/server-$1.json
-}
 # The France cell: "What is the capital of France?" through /v1/chat/completions (each server's own
 # chat template), streamed, temperature 0 sent explicitly, max_tokens 32, 10 requests one after
 # another. Each SSE line is stamped as it arrives; TTFT is from the request to the first chunk that
@@ -102,27 +78,21 @@ france() {
 conc_cells() {
   local c A
   for c in 4 16; do
-    A="bench serve --base-url http://127.0.0.1:8000 --tokenizer $CK --dataset-name random --ignore-eos --max-concurrency $c --request-rate inf --seed 0 --temperature 0 --input-len 128 --output-len 128"
+    A=$(bench_args 128 128 $c)
     run warm-$2-c$c $1 $A --num-prompts 2 || echo "WARN warm-up $2 c=$c failed" | tee -a /logs/exits.txt
     run conc-$2-c$c $1 $A --num-prompts $((10 * c)) --save-result --result-dir /results --result-filename conc-$2-c$c.json || echo "WARN cell $2 c=$c failed" | tee -a /logs/exits.txt
   done
 }
 
 # ── setup ───────────────────────────────────────────────────────────
-run apt sh -c 'apt-get update -qq && apt-get install -y -qq git curl jq pkg-config libssl-dev ca-certificates build-essential python3 python3-venv python3-pip binutils' || stop apt
-run rustup sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal' || stop rustup
+apt_setup python3 python3-venv python3-pip binutils
+rustup_setup
 run env sh -c 'nvidia-smi; nvcc --version; rustc --version'
 nvidia-smi --query-gpu=pci.bus_id,name,uuid,clocks.max.sm --format=csv,noheader > /results/gpu-bus.txt
 cat /results/gpu-bus.txt | tee -a /logs/exits.txt
 gpu_clean "pod start" || stop "GPU busy at pod start"
-python3 -m venv /opt/vllm
-# vLLM installs in the background while scratchy builds and runs (pip only downloads).
-( t0=$(date +%s); /opt/vllm/bin/pip install $VLLM_PIP >/logs/vllm-pip.log 2>&1; rc=$?; echo "EXIT vllm-pip $rc WALL=$(( $(date +%s)-t0 ))s" >> /logs/exits.txt ) &
-VPIP=$!
-python3 -m venv /opt/hf
-run hfpip /opt/hf/bin/pip install huggingface_hub || stop "huggingface_hub"
-WANT=$(pin_want /work/pin.txt)
-run ckpt fetch /opt/hf/bin/hf /logs/hf-download.log || stop "checkpoint download or sha mismatch ($(tail -1 /logs/hf-download.log))"
+vllm_pip_start
+ckpt_setup
 
 # ── 1. build both SHAs, one clone, two worktrees (each its own target dir) ─
 run clone sh -c "git clone $REPO_URL /root/pr && cd /root/pr && git fetch origin ${FETCH_REFS:-} && for s in $SHA_A $SHA_B; do git cat-file -e \$s^{commit} 2>/dev/null || git fetch origin \$s; done && git worktree add --detach /root/a $SHA_A && git worktree add --detach /root/b $SHA_B && git -C /root/a submodule update --init --recursive && git -C /root/b submodule update --init --recursive" || stop clone
@@ -197,7 +167,7 @@ for rs in a:1 b:1 a:2 b:2; do
   echo "$(date +%T) serve $tag up" | tee -a /logs/exits.txt
   for c in $CELLS; do
     cin=${c%%:*}; cout=${c##*:}
-    A="bench serve --base-url http://127.0.0.1:8000 --tokenizer $CK --dataset-name random --ignore-eos --max-concurrency 1 --request-rate inf --seed 0 --temperature 0 --input-len $cin --output-len $cout"
+    A=$(bench_args $cin $cout 1)
     run warm-$tag-$cin-$cout $SCR $A --num-prompts 2 || { kill_server $SP $tag; stop "warm-up $tag $cin x $cout"; }
     run cell-$tag-$cin-$cout $SCR $A --num-prompts 10 --save-result --result-dir /results --result-filename ab-$tag-$cin-$cout.json || { kill_server $SP $tag; stop "cell $tag $cin x $cout"; }
     [ -s /results/ab-$tag-$cin-$cout.json ] || { kill_server $SP $tag; stop "cell $tag $cin x $cout wrote no result"; }
@@ -249,7 +219,7 @@ for rn in 1 2; do
   fi
   for c in $CELLS; do
     cin=${c%%:*}; cout=${c##*:}
-    A="bench serve --base-url http://127.0.0.1:8000 --tokenizer $CK --dataset-name random --ignore-eos --max-concurrency 1 --request-rate inf --seed 0 --temperature 0 --input-len $cin --output-len $cout"
+    A=$(bench_args $cin $cout 1)
     run warm-$tag-$cin-$cout $CLIENT $A --num-prompts 2 || echo "WARN $tag warm-up $cin x $cout failed" | tee -a /logs/exits.txt
     run cell-$tag-$cin-$cout $CLIENT $A --num-prompts 10 --save-result --result-dir /results --result-filename $tag-$cin-$cout.json || echo "WARN $tag cell $cin x $cout failed" | tee -a /logs/exits.txt
   done

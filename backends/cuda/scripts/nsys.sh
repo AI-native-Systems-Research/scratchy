@@ -15,7 +15,9 @@
 set -o pipefail
 mkdir -p /logs /work /results /ck
 [ -f /work/env.sh ] && . /work/env.sh
-stop() { echo "STOP: $1" | tee -a /logs/exits.txt; echo NSYS_DONE >> /logs/exits.txt; exit 1; }
+# run, stop, waitready and the setup steps: pod.sh, which drive.sh copies in.
+DONE=NSYS_DONE
+. /work/pod.sh || { printf 'STOP: no /work/pod.sh (drive.sh copies it in)\n%s\n' $DONE >> /logs/exits.txt; exit 1; }
 [ -n "$REPO_URL" ] && [ -n "$SHA" ] || stop "REPO_URL and SHA must be set"
 [ -f /work/models.sh ] || stop "no /work/models.sh (drive.sh copies it in)"
 . /work/models.sh
@@ -27,21 +29,15 @@ case $MODE in
         REPORTS="cuda_gpu_kern_sum cuda_gpu_trace cuda_api_sum osrt_sum" ;;
   *) stop "the third argument is gpu or host, not $MODE" ;;
 esac
-export PATH=/usr/local/cuda/bin:/root/.cargo/bin:/opt/hf/bin:$PATH CUDA_COMPUTE_CAP=90 SCRATCHY_GPU=h100
-run() { local name=$1 t0 rc; shift; t0=$(date +%s); "$@" >/logs/$name.log 2>&1; rc=$?; echo "EXIT $name $rc WALL=$(( $(date +%s)-t0 ))s" | tee -a /logs/exits.txt; return $rc; }
-waitready() { local i; for i in $(seq 1 $1); do curl -s -o /dev/null http://127.0.0.1:8000/v1/models && return 0; kill -0 $2 2>/dev/null || return 1; sleep 5; done; return 1; }
 
 # ── setup: the toolchain, Nsight Systems (from the CUDA apt repository the image carries), the checkpoint
-run apt sh -c 'apt-get update -qq && apt-get install -y -qq git curl jq pkg-config libssl-dev ca-certificates build-essential python3-venv' || stop apt
+apt_setup python3-venv
 command -v nsys >/dev/null || run nsys-apt sh -c 'apt-get install -y -qq cuda-nsight-systems-12-9 || apt-get install -y -qq nsight-systems' || stop "Nsight Systems install"
 NSYS=$(command -v nsys || ls /opt/nvidia/nsight-systems/*/bin/nsys /usr/local/cuda/bin/nsys 2>/dev/null | head -1)
 [ -x "$NSYS" ] || stop "no nsys binary after the install"
 run versions sh -c "nvidia-smi; nvcc --version; $NSYS --version" || stop "nvidia-smi, nvcc or nsys"
-run rustup sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal' || stop rustup
-python3 -m venv /opt/hf
-run hfpip /opt/hf/bin/pip install huggingface_hub || stop "huggingface_hub"
-WANT=$(pin_want /work/pin.txt)
-run ckpt fetch /opt/hf/bin/hf /logs/hf-download.log || stop "checkpoint download or sha mismatch ($(tail -1 /logs/hf-download.log))"
+rustup_setup
+ckpt_setup
 
 # ── build the one SHA
 run clone sh -c "git clone $REPO_URL /root/pr && cd /root/pr && git fetch origin ${FETCH_REFS:-} && { git cat-file -e $SHA^{commit} 2>/dev/null || git fetch origin $SHA; } && git checkout --detach $SHA && git submodule update --init --recursive" || stop clone
@@ -55,7 +51,7 @@ BIN=/root/pr/backends/cuda/target/release/cuda
   $BIN serve $CK $SFLAGS >/logs/serve.log 2>&1 &
 SP=$!
 waitready 360 $SP || { tail -40 /logs/serve.log | tee -a /logs/exits.txt; stop "serve did not come up under nsys"; }
-A="bench serve --base-url http://127.0.0.1:8000 --tokenizer $CK --dataset-name random --ignore-eos --max-concurrency 1 --request-rate inf --seed 0 --temperature 0 --input-len $IN --output-len $OUT"
+A=$(bench_args $IN $OUT 1)
 run warm $BIN $A --num-prompts 2 || stop "warm-up"
 # CPU sampling and context switches are start-time settings: off for the GPU timeline, on for `host`.
 run nsys-start "$NSYS" start --session=scr $COLLECT --output=/results/$NAME --force-overwrite=true || stop "nsys start"
