@@ -1989,8 +1989,7 @@ mod tests {
     fn test_build_tls_config_missing_certfile() {
         let result = build_tls_config("/nonexistent/cert.pem", "/nonexistent/key.pem", None);
         assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("ssl_certfile"), "error was: {err}");
+        assert!(result.unwrap_err().to_string().contains("ssl_certfile"));
     }
 
     #[cfg(feature = "tls")]
@@ -2000,8 +1999,7 @@ mod tests {
         let certfile = write_pem_file(&tmp, "server.crt", "not real but file exists");
         let result = build_tls_config(&certfile, "/nonexistent/key.pem", None);
         assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("ssl_keyfile"), "error was: {err}");
+        assert!(result.unwrap_err().to_string().contains("ssl_keyfile"));
     }
 
     #[test]
