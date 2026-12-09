@@ -102,12 +102,9 @@ pub trait EngineCoreClient {
         ))
     }
 
-    /// Run scheduling if there is work to do.
-    fn schedule_next(&mut self) -> EngineResult<Option<SchedulerOutput>> {
-        Err(crate::error::EngineError::Executor(
-            "schedule_next not supported".into(),
-        ))
-    }
+    /// Run scheduling if there is work to do, writing the step over `sched`
+    /// ([`EngineCore::schedule_next_into`]).
+    fn schedule_next_into(&mut self, sched: &mut SchedulerOutput) -> EngineResult<bool>;
 
     /// A step the executor failed, never to be finalized: it leads no more and its requests are
     /// aborted, with any a step behind it admitted onto the KV it was to write
@@ -500,9 +497,10 @@ impl InprocClient {
             );
         }
         while pipeline.gpu_in_flight < 2 && !pipeline.awaits_step {
-            if let Some(sched) = engine.schedule_next() {
-                let speculative = sched.is_speculative() && !sched.spec_pipeline.leads;
-                let carrier = StepCarrier::load(pipeline.spent.take(), sched);
+            let mut carrier = StepCarrier::reuse(pipeline.spent.take());
+            if engine.schedule_next_into(&mut carrier.sched) {
+                let speculative =
+                    carrier.sched.is_speculative() && !carrier.sched.spec_pipeline.leads;
                 if pipeline.sched_tx.send(PipelineMsg::Step(carrier)).is_err() {
                     return Err(EngineError::Executor("executor thread exited".into()));
                 }
@@ -512,6 +510,7 @@ impl InprocClient {
                     eprintln!("[pipe-trace]   sent gif={}", pipeline.gpu_in_flight);
                 }
             } else {
+                pipeline.spent = Some(carrier);
                 if pipe_trace {
                     eprintln!(
                         "[pipe-trace]   schedule_next=None gif={}",
@@ -682,8 +681,8 @@ impl EngineCoreClient for InprocClient {
         Ok(self.engine.finalize_step(sched, model))
     }
 
-    fn schedule_next(&mut self) -> EngineResult<Option<SchedulerOutput>> {
-        Ok(self.engine.schedule_next())
+    fn schedule_next_into(&mut self, sched: &mut SchedulerOutput) -> EngineResult<bool> {
+        Ok(self.engine.schedule_next_into(sched))
     }
 
     fn abandon_step(&mut self, sched: &SchedulerOutput) -> Vec<RequestId> {

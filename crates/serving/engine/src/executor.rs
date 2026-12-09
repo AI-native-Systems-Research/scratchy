@@ -484,16 +484,16 @@ pub struct StepCarrier {
 }
 
 impl StepCarrier {
-    /// The box for the next step: `held`, the box a finalized step came back in, holding `sched` (a
-    /// fresh box before any step has come back).
-    pub fn load(held: Option<Box<Self>>, sched: SchedulerOutput) -> Box<Self> {
-        match held {
-            Some(mut carrier) => {
-                carrier.sched = sched;
-                carrier
-            }
-            None => Box::new(Self { sched, spent: None }),
-        }
+    /// The box for the next step: `held`, the box a finalized step came back in, whose `sched` the
+    /// next schedule is written over ([`crate::engine_core::EngineCore::schedule_next_into`]);
+    /// a fresh box before any step has come back.
+    pub fn reuse(held: Option<Box<Self>>) -> Box<Self> {
+        held.unwrap_or_else(|| {
+            Box::new(Self {
+                sched: SchedulerOutput::make_empty(),
+                spent: None,
+            })
+        })
     }
 
     /// Run the step on `executor`: the spent output handed back first, then the schedule executed.

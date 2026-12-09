@@ -42,7 +42,17 @@ pub trait SchedulerInterface {
     /// scheduling step corresponds to a single forward pass of the model.
     /// The scheduler produces a mapping of `{req_id: num_tokens}` that
     /// specifies how many tokens to process for each request.
-    fn schedule(&mut self) -> SchedulerOutput;
+    ///
+    /// The step is written over `out`, an earlier step's output handed back once nothing reads
+    /// it: every field is replaced, and the buffers it already holds are refilled.
+    fn schedule_into(&mut self, out: &mut SchedulerOutput);
+
+    /// [`Self::schedule_into`] a fresh output.
+    fn schedule(&mut self) -> SchedulerOutput {
+        let mut out = SchedulerOutput::make_empty();
+        self.schedule_into(&mut out);
+        out
+    }
 
     /// Add a new request to the scheduler's internal queue.
     fn add_request(&mut self, request: Request);

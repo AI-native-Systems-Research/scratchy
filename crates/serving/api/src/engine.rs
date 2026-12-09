@@ -2385,10 +2385,11 @@ impl AsyncEngine {
                 //    correctly accounts for tokens still on the GPU.
                 let t_schedule = Instant::now();
                 while gpu_in_flight < 2 && !awaits_step {
-                    match client.schedule_next() {
-                        Ok(Some(sched)) => {
-                            let speculative = sched.is_speculative() && !sched.spec_pipeline.leads;
-                            let carrier = StepCarrier::load(spent.take(), sched);
+                    let mut carrier = StepCarrier::reuse(spent.take());
+                    match client.schedule_next_into(&mut carrier.sched) {
+                        Ok(true) => {
+                            let speculative = carrier.sched.is_speculative()
+                                && !carrier.sched.spec_pipeline.leads;
                             if executor_pipe
                                 .tx()
                                 .send(ExecutorWork::Execute(carrier))
@@ -2401,8 +2402,13 @@ impl AsyncEngine {
                             gpu_in_flight += 1;
                             awaits_step = speculative;
                         }
-                        Ok(None) => break, // Nothing to schedule.
+                        Ok(false) => {
+                            // Nothing to schedule.
+                            spent = Some(carrier);
+                            break;
+                        }
                         Err(e) => {
+                            spent = Some(carrier);
                             error!("schedule_next error: {}", e);
                             break;
                         }
@@ -7150,6 +7156,13 @@ mod tests {
             Vec::new()
         }
 
+        fn schedule_next_into(
+            &mut self,
+            _sched: &mut scratchy_serving_scheduler::scheduler::output::SchedulerOutput,
+        ) -> scratchy_serving_engine::error::EngineResult<bool> {
+            Ok(false)
+        }
+
         fn abort_running_requests(&mut self) {}
 
         fn shutdown(&mut self) -> scratchy_serving_engine::error::EngineResult<()> {
@@ -7293,6 +7306,15 @@ mod tests {
             let ids: Vec<RequestId> = sched.num_scheduled_tokens.keys().copied().collect();
             self.aborted.lock().unwrap().extend_from_slice(&ids);
             ids
+        }
+
+        // Its steps run through `get_output`: it keeps its executor, so the pipelined loop that
+        // schedules ahead never runs.
+        fn schedule_next_into(
+            &mut self,
+            _sched: &mut scratchy_serving_scheduler::scheduler::output::SchedulerOutput,
+        ) -> scratchy_serving_engine::error::EngineResult<bool> {
+            Ok(false)
         }
 
         fn abort_running_requests(&mut self) {}

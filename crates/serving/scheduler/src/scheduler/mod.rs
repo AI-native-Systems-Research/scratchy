@@ -30,5 +30,6 @@ pub use output::{
 };
 pub use recurrent_state::SnapshotBudget;
 pub use request_queue::{
-    FCFSRequestQueue, PriorityRequestQueue, RequestQueue, SchedulingPolicy, create_request_queue,
+    FCFSRequestQueue, PriorityRequestQueue, QueueIter, RequestQueue, SchedulingPolicy,
+    create_request_queue,
 };
