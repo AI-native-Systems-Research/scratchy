@@ -2621,6 +2621,220 @@ mod tests {
         sharded_equals_unsharded_at::<TpWorld<16>>(&one_layer_input(), SplitGranule::of::<1>());
     }
 
+    /// The op indices of one [`hybrid_layers`] layer the placements are asserted at.
+    struct HybridLayer {
+        kv_proj: usize,
+        writer: usize,
+        attention: usize,
+    }
+
+    /// A hybrid model's two attention layers as a front end states them (`gemma4-moe.py`): a
+    /// sliding layer of 8 kv heads, then a global one of 2 kv heads twice as wide, 16 query heads
+    /// in both. The q and k norms are per head; the sliding V has its own projection and the
+    /// global V is the unit norm of the K projection's per-head view; the rotary tables are tiled
+    /// to each rope's full width; the output projection is normed before it joins the residual.
+    fn hybrid_layers() -> (LoweringInput, [HybridLayer; 2]) {
+        use crate::subtile_ir::{AttnMask, EwKind, GainConvention, RopeClass, RopeFormTag};
+        use scratchy_ir::model_facts::{
+            Attention, AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, KvRope, QueryHeads,
+            Rope, RopePairing, RotDim,
+        };
+        let (h, q) = (2048u32, 16u32);
+        let geom = |kv: u32, hd: u32| {
+            HeadGeometry::new(
+                QueryHeads::new(q),
+                KvHeads::new(kv),
+                HeadDim::new(hd),
+                RotDim::new(hd),
+                BlockSize::new(16),
+            )
+        };
+        let attention = Attention::new(
+            geom(8, 64),
+            geom(2, 128),
+            AttnScale::new(0.125),
+            None,
+            None,
+            Some(Rope::new(RopePairing::Standard, KvRope::AtWrite, None)),
+        );
+        fn src(sources: &mut Vec<SourceShape>, rows: u32, cols: u32) -> InputRef {
+            sources.push(SourceShape::lit(rows, cols));
+            InputRef::Ext(sources.len() - 1)
+        }
+        fn push(ops: &mut Vec<OpDesc>, op: crate::lower::ArchOp, inputs: Vec<InputRef>) -> usize {
+            ops.push(OpDesc::literal(op, 1, inputs));
+            ops.len() - 1
+        }
+        let norm = SubOp::RmsNorm {
+            eps: 1e-6,
+            gain: GainConvention::Scale,
+        };
+        let dense = |n: u32| SubOp::MatmulTile {
+            n,
+            weight: GemmWeight::Dense,
+        };
+        let view = |heads: u32, cols: u32| SubOp::Reshape {
+            rows: RowScale::Times(NonZeroU32::new(heads).unwrap()),
+            cols,
+        };
+        let mut sources = vec![SourceShape::lit(1, h)];
+        let mut ops: Vec<OpDesc> = Vec::new();
+        let (s, o) = (&mut sources, &mut ops);
+        let mut x = InputRef::Ext(0);
+        let window = NonZeroU32::new(4).unwrap();
+        let classes = [
+            (8, 64, AttnMask::SlidingWindow { window }, RopeClass::Base),
+            (2, 128, AttnMask::Causal, RopeClass::Global),
+        ];
+        let mut layers = Vec::new();
+        for (layer, (kvh, hd, mask, rope)) in classes.into_iter().enumerate() {
+            let (qd, kvd) = (q * hd, kvh * hd);
+            let normed = push(o, norm, vec![x, src(s, 1, h)]);
+            let q_proj = push(o, dense(qd), vec![InputRef::Op(normed), src(s, h, qd)]);
+            let q_heads = push(o, view(q, hd), vec![InputRef::Op(q_proj)]);
+            let q_normed = push(o, norm, vec![InputRef::Op(q_heads), src(s, 1, hd)]);
+            let q_flat = push(o, view(1, qd), vec![InputRef::Op(q_normed)]);
+            let kv_proj = push(o, dense(kvd), vec![InputRef::Op(normed), src(s, h, kvd)]);
+            let k_heads = push(o, view(kvh, hd), vec![InputRef::Op(kv_proj)]);
+            let k_normed = push(o, norm, vec![InputRef::Op(k_heads), src(s, 1, hd)]);
+            let k_flat = push(o, view(1, kvd), vec![InputRef::Op(k_normed)]);
+            let v_heads = match mask {
+                AttnMask::Causal => k_heads,
+                AttnMask::SlidingWindow { .. } => {
+                    let v_proj = push(o, dense(kvd), vec![InputRef::Op(normed), src(s, h, kvd)]);
+                    push(o, view(kvh, hd), vec![InputRef::Op(v_proj)])
+                }
+            };
+            let v_normed = push(
+                o,
+                SubOp::RmsNormUnit { eps: 1e-6 },
+                vec![InputRef::Op(v_heads)],
+            );
+            let v_flat = push(o, view(1, kvd), vec![InputRef::Op(v_normed)]);
+            let (cos_q, sin_q) = (src(s, 1, qd), src(s, 1, qd));
+            let (cos_k, sin_k) = (src(s, 1, kvd), src(s, 1, kvd));
+            let (pk, pv) = (src(s, 8, kvd), src(s, 8, kvd));
+            let q_rot = push(
+                o,
+                SubOp::rope_rotate(HeadDim::new(hd)),
+                vec![InputRef::Op(q_flat), cos_q, sin_q],
+            );
+            let writer = push(
+                o,
+                SubOp::rope_append(attention, rope, layer as u32, mask, RopeFormTag::NeoX),
+                vec![
+                    InputRef::Op(k_flat),
+                    cos_k,
+                    sin_k,
+                    InputRef::Op(v_flat),
+                    pk,
+                    pv,
+                ],
+            );
+            let attn = push(
+                o,
+                SubOp::attn_decode(attention, 2, mask),
+                vec![
+                    InputRef::Op(q_rot),
+                    pk,
+                    pv,
+                    InputRef::Op(writer),
+                    InputRef::Op(v_flat),
+                ],
+            );
+            let o_proj = push(o, dense(h), vec![InputRef::Op(attn), src(s, qd, h)]);
+            let o_normed = push(o, norm, vec![InputRef::Op(o_proj), src(s, 1, h)]);
+            let res = push(
+                o,
+                SubOp::Elementwise(EwKind::Add),
+                vec![InputRef::Op(o_normed), x],
+            );
+            x = InputRef::Op(res);
+            layers.push(HybridLayer {
+                kv_proj,
+                writer,
+                attention: attn,
+            });
+        }
+        let InputRef::Op(result) = x else {
+            unreachable!("two layers were pushed")
+        };
+        let [sliding, global] = <[HybridLayer; 2]>::try_from(layers)
+            .unwrap_or_else(|_| unreachable!("two layers were pushed"));
+        (
+            LoweringInput {
+                dims: Dims::default(),
+                exported: None,
+                sources,
+                ops,
+                result,
+            },
+            [sliding, global],
+        )
+    }
+
+    /// ⭐ A HYBRID MODEL SPLITS BOTH ITS CLASSES AT EVERY WIDTH, as its front end states them: the
+    /// sliding class's 8 kv heads split by the world, the global class's 2 are split at two ranks
+    /// and copied at four and eight — and every attention of the rank's forward states the SAME
+    /// rank-local facts, the one statement a target reads its classes off. One settle a layer,
+    /// after the output projection; the forward is the unsharded one.
+    #[test]
+    fn a_hybrid_model_splits_both_classes_at_every_width() {
+        fn placed<T: World>() {
+            let (input, [sliding, global]) = hybrid_layers();
+            let sf = shard::<T>(
+                &input,
+                SplitGranule::of::<64>(),
+                PartialSettle::AllReduce,
+                &[],
+            )
+            .unwrap();
+            let tp = T::RANKS;
+            assert_eq!(
+                kinds(&sf),
+                vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce],
+                "tp{tp}: placements {:?}",
+                sf.placements
+            );
+            let by_world = Placement::Split(Axis::Cols);
+            let two = NonZeroU32::new(2).unwrap();
+            let global_kv = if tp == 2 {
+                by_world
+            } else {
+                Placement::Split(Axis::ColCopies { blocks: two })
+            };
+            assert_eq!(sf.placements[sliding.kv_proj], by_world, "tp{tp}");
+            assert_eq!(sf.placements[sliding.writer], by_world, "tp{tp}");
+            assert_eq!(sf.placements[global.kv_proj], global_kv, "tp{tp}");
+            assert_eq!(sf.placements[global.writer], global_kv, "tp{tp}");
+            for l in [&sliding, &global] {
+                assert_eq!(sf.placements[l.attention], by_world, "tp{tp}");
+            }
+            let stated: Vec<_> =
+                sf.local
+                    .ops
+                    .iter()
+                    .filter_map(|d| match d.op {
+                        SubOp::AttnDecode { attention, .. }
+                        | SubOp::RopeAppend { attention, .. } => Some(attention),
+                        _ => None,
+                    })
+                    .collect();
+            assert_eq!(stated.len(), 4, "tp{tp}");
+            assert!(
+                stated.iter().all(|a| *a == stated[0]),
+                "tp{tp}: the rank's attentions state different facts: {stated:?}"
+            );
+        }
+        placed::<TpWorld<2>>();
+        placed::<TpWorld<4>>();
+        placed::<TpWorld<8>>();
+        let (input, _) = hybrid_layers();
+        sharded_equals_unsharded_at::<TpWorld<2>>(&input, SplitGranule::of::<64>());
+        sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
+        sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<64>());
+    }
+
     /// ⭐ ONE KV HEAD IS EVERY RANK'S HEAD. The K and V projections are computed whole on every
     /// rank, never split and gathered back; the attention still splits by its query heads.
     #[test]
