@@ -629,25 +629,23 @@ fn send_fragment<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     }
 }
 
-/// ⭐ THE WINDOW CUT `node`'S COLLECTIVE USES — [`WindowCut::of_collective`] its index in the
-/// forward's own order (how many collectives precede it in `ir`), so consecutive collectives land
-/// in alternate cuts: a reduce-scatter is collective `k` and the all-gather after it `k + 1`, so
-/// the gather's sends land in the cut the scatter's consume still reads its blocks from — the
-/// two-cut law's own order, which is why the scatter's scratch writes into its cut's blocks are
-/// safe. The same index on every rank and in every bundle that carries the node.
-///
-/// [`WindowCut::of_collective`]: ktir_superdsc::collective::WindowCut::of_collective
-fn window_cut<F: RopeForm>(
+/// ⭐ THE WINDOW CUT `node`'S COLLECTIVE USES — its seat in the launch unit that plays it
+/// ([`crate::window_cuts::WindowCuts`], read once for the walk), so no two collectives a card
+/// plays back to back share a cut: a reduce-scatter and the all-gather after it are neighbours, so
+/// the gather's sends land in another cut than the one the scatter's consume still reads its
+/// blocks from, which is why the scatter's scratch writes into its cut's blocks are safe. The
+/// same cut on every rank and in every bundle that carries the node. A graph whose collectives
+/// the window law seats nowhere is refused here, by the law's own words.
+fn window_cut<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
-    ir: &SubtileIR<F>,
-) -> ktir_superdsc::collective::WindowCut {
-    let k = ir
-        .nodes
-        .iter()
-        .take_while(|n| n.id != node.id)
-        .filter(|n| is_collective(&n.op))
-        .count();
-    ktir_superdsc::collective::WindowCut::of_collective(k)
+    folds: &WeightFolds,
+) -> Result<ktir_superdsc::collective::WindowCut, NodeLowering<T>> {
+    folds
+        .cuts
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|cuts| cuts.of_node(node))
+        .map_err(NodeLowering::Unhandled)
 }
 
 /// The `[rows, cols]` region of `tensor` starting at its first byte — how a consume reads a
@@ -706,6 +704,7 @@ pub(crate) fn exchange_operand<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 fn all_reduce_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
+    folds: &WeightFolds,
     rows_are_requests: bool,
 ) -> NodeLowering<T> {
     use ktir_superdsc::collective::{CollectiveKind, Exchange, TpConsume, pairwise_rounds, ranks};
@@ -716,7 +715,10 @@ fn all_reduce_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         Ok(f) => f,
         Err(refusal) => return refusal,
     };
-    let cut = window_cut(node, ir);
+    let cut = match window_cut::<T, F>(node, folds) {
+        Ok(cut) => cut,
+        Err(refusal) => return refusal,
+    };
     // A region's fragment columns: the fragment's run of stick columns, at the region's own start.
     let fragment_of = |r: TensorRegion| TensorRegion {
         tensor: r.tensor,
@@ -791,6 +793,7 @@ fn all_reduce_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
+    folds: &WeightFolds,
     cols: u32,
 ) -> NodeLowering<T> {
     use ktir_superdsc::collective::{
@@ -817,7 +820,10 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         Ok(f) => f,
         Err(refusal) => return refusal,
     };
-    let cut = window_cut(node, ir);
+    let cut = match window_cut::<T, F>(node, folds) {
+        Ok(cut) => cut,
+        Err(refusal) => return refusal,
+    };
     let block_at = |rank: u32| TensorRegion {
         tensor: node.output.tensor,
         region: Region {
@@ -906,9 +912,9 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 /// pair holding `me` (whose `me`-leg is the output) has exactly one such block, every other pair
 /// has two and takes the lower rank's; at levels past the first the pair's blocks are the level
 /// before's targets (never `me`'s own leg), and the first of the pair is taken. Every pair writes
-/// one of its own two blocks, so nothing is written before its pair has read it; and the two-cut
-/// law — the scatter is collective `k`, its all-gather `k + 1` — guarantees nothing lands in this
-/// cut until every rank's consume of it has retired.
+/// one of its own two blocks, so nothing is written before its pair has read it; and the window
+/// law — the scatter's cut is never its neighbours' ([`window_cut`]) — guarantees nothing lands in
+/// this cut until every rank's consume of it has retired.
 ///
 /// The group's programs run IN ORDER (the launch group's own law, the same one the production
 /// MLP group's data-dependent chain runs by), so a level's reads see the level before's writes.
@@ -918,6 +924,7 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 fn reduce_scatter_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
+    folds: &WeightFolds,
     lc: scratchy_subtile::tensor_parallel::ColBlock,
     rows_are_requests: bool,
 ) -> NodeLowering<T> {
@@ -937,7 +944,10 @@ fn reduce_scatter_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // even-split law's one spelling ([`ColBlock::split`], which minted `lc`): `lc` columns of
     // whole sticks, so `lc / STICK_ELEMS` sticks, the operand's rows.
     let block = Fragment::baked(0, lc / STICK_ELEMS, rows);
-    let cut = window_cut(node, ir);
+    let cut = match window_cut::<T, F>(node, folds) {
+        Ok(cut) => cut,
+        Err(refusal) => return refusal,
+    };
     let out_cols = ir.tensors[node.output.tensor.index()].cols.len();
     let mut ops = Vec::new();
     // ⭐ ONE CONSUME PER RANK, its one scatter — the reduce-scatter's `consume_groups` law,
@@ -1045,7 +1055,13 @@ fn reduce_scatter_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 /// recognised ONCE for a walk over its nodes. Each recognizer scans the whole graph per candidate,
 /// so asking it again at every node made the walk cubic in the graph: 290,623 scans over
 /// 201 million nodes on granite-3.1-2b's front.
+///
+/// And, read once the same way, the receive-window cut of every collective of the IR
+/// ([`crate::window_cuts::WindowCuts`]): a cut is a seat in the unit that plays the collective,
+/// which no one node can state. A launched graph's refusal, when the window law seats its
+/// collectives nowhere, is held until a collective asks ([`window_cut`]).
 pub(crate) struct WeightFolds {
+    cuts: Result<crate::window_cuts::WindowCuts, String>,
     scalar_mul: Vec<(SubtileId, u32, f32)>,
     attn: Vec<(SubtileId, u32, u32, f32)>,
     /// The IR's [`read_through_nodes`], over the `scalar_mul` folds above.
@@ -1055,10 +1071,35 @@ pub(crate) struct WeightFolds {
 }
 
 impl WeightFolds {
+    /// For a walk of `ir` un-rolled, or one that reads a fact no cut changes: its collectives sit
+    /// in node order ([`crate::window_cuts::WindowCuts::unrolled`]).
     pub(crate) fn of<F: RopeForm>(ir: &SubtileIR<F>) -> Self {
+        Self::seated(ir, Ok(crate::window_cuts::WindowCuts::unrolled(ir)))
+    }
+
+    /// For the walk of `ir`'s launch `tape`: its collectives sit in the tape's units
+    /// ([`crate::window_cuts::WindowCuts::launched_by`]).
+    fn launched_by<F: RopeForm>(
+        ir: &SubtileIR<F>,
+        tape: &scratchy_subtile::subtile_tape::SubtileTape,
+    ) -> Self {
+        Self::seated(ir, crate::window_cuts::WindowCuts::launched_by(tape, ir))
+    }
+
+    /// For a walk of the launched `ir` that holds no tape: the same seats, off `ir`'s own launch
+    /// tape ([`crate::window_cuts::WindowCuts::of_launch_tape`]).
+    fn of_launch_tape<F: RopeForm>(ir: &SubtileIR<F>) -> Self {
+        Self::seated(ir, crate::window_cuts::WindowCuts::of_launch_tape(ir))
+    }
+
+    fn seated<F: RopeForm>(
+        ir: &SubtileIR<F>,
+        cuts: Result<crate::window_cuts::WindowCuts, String>,
+    ) -> Self {
         let scalar_mul = scalar_mul_weight_folds(ir);
         let read_through = read_through_nodes(ir, &scalar_mul);
         WeightFolds {
+            cuts,
             read_through_source: read_through_sources(ir, &read_through),
             read_through,
             scalar_mul,
@@ -1266,17 +1307,17 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // the partner's before the round's consume launches (`bundle::collective::cb_pipeline`).
         // What IS a program is each round's sum: one ordinary `Add` splice, so every rank holds
         // bit-identical sums at any world width (spyre-comms' `AllReduce_PairwisePow2`).
-        SubOp::AllReduce => all_reduce_consumes(node, ir, rows_are_requests),
+        SubOp::AllReduce => all_reduce_consumes(node, ir, folds, rows_are_requests),
         // ⭐ THE ALL-GATHER'S CONSUME: every rank's block lands at that rank's columns, read from
         // this rank's operand or the sender's window block; the bake carries one consume per rank
         // and each session plays its own (`bundle::collective::cb_pipeline`).
-        SubOp::AllGather { cols } => all_gather_consumes(node, ir, *cols),
+        SubOp::AllGather { cols } => all_gather_consumes(node, ir, folds, *cols),
         // ⭐ THE REDUCE-SCATTER'S CONSUMES: the sends move every peer its own column block of the
         // operand, and the consume group sums the `W` partials of this rank's block pairwise-tree
         // wise into the node's output — the all-gather after it restores the whole, so the pair
         // is the all-reduce bit for bit at a width that splits.
         SubOp::ReduceScatter { cols } => {
-            reduce_scatter_consumes(node, ir, *cols, rows_are_requests)
+            reduce_scatter_consumes(node, ir, folds, *cols, rows_are_requests)
         }
         // ⛔ THE 2b EXPANSION KINDS, named here instead of `expansion_ops!()`: the 2a
         // routing below made the macro's patterns for THOSE kinds unreachable
@@ -2145,7 +2186,9 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         Option<(u32, u32)>,
         Vec<(u32, ktir_superdsc::element_arrangement::ElementArrangement)>,
     );
-    let folds = WeightFolds::of(ir);
+    // The wiring's programs are the launched forward's, so its collectives sit where the rolled
+    // walk seats them: in the units of the graph's own launch tape.
+    let folds = WeightFolds::of_launch_tape(ir);
     let per_node: Vec<Result<Vec<WiredProgram>, SuperDscError>> = {
         use rayon::prelude::*;
         ir.nodes
@@ -2986,7 +3029,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     let crate::routed_block::FoldedGraph { ir, blocks } = graph;
     use scratchy_subtile::subtile_tape::{ComputeInput, Instr, LoopBound};
     let _pc = crate::pc::Pc::start("producer");
-    let folds = WeightFolds::of(ir);
+    let folds = WeightFolds::launched_by(ir, tape);
     // ⭐ THE GEMM WEIGHTS' HOST PAIRS — the union of each weight's matmul consumers'
     // view regions, computed ONCE here: the wiring's `tensor_shapes` and the
     // three-width-laws check's worker law both read this map, so the host pair
@@ -3095,39 +3138,15 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // machine routes ops to the prefix until the first OpenLoop flips it, so only the
     // suffix's start (the pre-pass below reads it) is named here.
     let suffix_start = loops[loops.len() - 1].0.end + 1;
-    // ⛔ A FORWARD THAT STOPS ENDS ON A WHOLE CUT CYCLE ([`ktir_superdsc::collective::StoppedEnd`]).
-    // Only a prompt chunk's forward (rows that are not requests) stops: a decode step always runs
-    // its suffix (its launch picks by type), and its prefix carries the on-card embedding row
-    // gather, so its own count is not this law's. The counts are in `ir`'s order, the order
-    // [`window_cut`] numbers collectives in: the collectives ahead of the suffix's first node, and
-    // the ones from it on (the tensor-parallel pass mints collectives into `ir`, not into the tape,
-    // so the tape's suffix names none of them). A count that ends on no whole cycle either way
-    // does not build.
+    // A prompt chunk's forward (rows that are not requests) is the one whose launches may stop
+    // short of their prompt, and such a launch stops before the suffix: the window law's seats
+    // ([`ktir_superdsc::collective::ForwardCuts`]) hold across that end as across every other, so
+    // the next forward starts behind the last layer. A decode step always runs its suffix (its
+    // launch picks by type).
     let ends = if rows_are_requests {
         LaunchEnds::Pick
     } else {
-        let first_suffix_node = instrs[suffix_start..].iter().find_map(|i| match i {
-            Instr::Compute { node, .. } => Some(*node),
-            _ => None,
-        });
-        let (before, from) = ir.nodes.split_at(
-            ir.nodes
-                .iter()
-                .position(|n| Some(n.id) == first_suffix_node)
-                .unwrap_or(ir.nodes.len()),
-        );
-        let count =
-            |nodes: &[SubtileNode<F>]| nodes.iter().filter(|n| is_collective(&n.op)).count();
-        let (before_suffix, suffix) = (count(before), count(from));
-        match ktir_superdsc::collective::StoppedEnd::of(before_suffix, suffix) {
-            Some(end) => LaunchEnds::Chunk(end),
-            None => panic!(
-                "a prompt chunk's forward carries {before_suffix} collective(s) before its suffix \
-                 and {suffix} in it — neither a stop before the suffix nor the whole forward is a \
-                 whole number of receive-window cut cycles, so the next forward's first send would \
-                 land in the cut its last collective is still read from"
-            ),
-        }
+        LaunchEnds::Chunk(ktir_superdsc::collective::StoppedEnd::SkipsSuffix)
     };
     // ⛔ `iters` per body, from the loop bounds — NOT the count of instrs in the range.
     debug_assert_eq!(loops.len(), per_layer_ext.len()); // one map per sibling loop, by construction

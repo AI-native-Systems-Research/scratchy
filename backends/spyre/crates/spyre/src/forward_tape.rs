@@ -706,9 +706,8 @@ pub enum ForwardPhase {
     /// contribution is the sticks' seed, and the chain names the sticks.
     Decode { chain: crate::wiring::ChainWiring },
     /// PREFILL — the host's own embed-row gather; there is no chain to carry. `stopped` is how a
-    /// chunk of it that does not finish its prompt ends — the cut law's mint over the program's own
-    /// collectives ([`ktir_superdsc::collective::StoppedEnd::of`]), which the worker launches such a
-    /// chunk by.
+    /// chunk of it that does not finish its prompt ends — the rolled walk's mint
+    /// ([`ktir_superdsc::collective::StoppedEnd`]), which the worker launches such a chunk by.
     Prefill { stopped: StoppedEnd },
 }
 

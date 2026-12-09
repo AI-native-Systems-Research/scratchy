@@ -500,7 +500,7 @@ mod tests {
             operand: scratchy_target_spyre::bundle_code::PlaceId::Act(7),
             fragment: fragments(1, 2048, Payload::from(WireBytes::CAP)).unwrap()[0],
             plays_at: me,
-            cut: WindowCut::of_collective(0),
+            cut: WindowCut::ALL[0],
             exchange: Exchange::EveryPeer,
         }
     }
@@ -516,7 +516,7 @@ mod tests {
     #[test]
     fn a_consume_site_sends_to_and_waits_on_every_peer() {
         fn check<T: Tp>() {
-            let cut = WindowCut::of_collective(1);
+            let cut = WindowCut::ALL[1];
             for me in ranks::<T>() {
                 let send = TpSend {
                     consume: consume(me),
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn a_pairwise_round_site_sends_to_and_waits_on_its_partner_alone() {
         fn check<T: Tp>() {
-            let cut = WindowCut::of_collective(0);
+            let cut = WindowCut::ALL[0];
             let slot = LandingSlot::of(cut, 0).unwrap();
             for me in ranks::<T>() {
                 for round in pairwise_rounds::<T>() {
@@ -635,7 +635,7 @@ mod tests {
         type W4 = TpWorld<4>;
         let me = Rank::<W4>::of::<0>();
         let cap = WireBytes::CAP.get();
-        let cut = WindowCut::of_collective(0);
+        let cut = WindowCut::ALL[0];
         let send = TpSend {
             consume: consume(me),
             source_segment: 0,

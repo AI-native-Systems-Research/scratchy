@@ -242,7 +242,7 @@ pub(crate) trait Stop {
     const SUFFIX: scratchy_target_spyre_card::sdsc_runner::SuffixLaunch;
 }
 
-/// Before the suffix: the collectives ahead of it end on a whole cut cycle.
+/// Before the suffix: a prompt chunk that does not finish its prompt.
 pub(crate) struct BeforeSuffix;
 
 impl Stop for BeforeSuffix {
@@ -250,8 +250,7 @@ impl Stop for BeforeSuffix {
         scratchy_target_spyre_card::sdsc_runner::SuffixLaunch::Skipped;
 }
 
-/// After it: only the whole forward's collectives end on one, so the suffix runs and its pick is
-/// left where the sampler wrote it.
+/// After it: the suffix runs and its pick is left where the sampler wrote it.
 pub(crate) struct AfterSuffix;
 
 impl Stop for AfterSuffix {
@@ -594,10 +593,10 @@ pub(crate) struct LaunchScratch {
     laws: Vec<RowLaw<'static>>,
 }
 
-/// ⭐ A LAUNCH WHOSE PICK NOBODY READS, STOPPED WHERE ITS PROGRAM'S CUT LAW SAYS — the bundle's
-/// baked end ([`scratchy_target_spyre::forward_tape::ForwardPhase::stopped_end`]) read, never
-/// re-derived: before the suffix ([`BeforeSuffix`]) when the collectives ahead of it end on a whole
-/// cut cycle, after it ([`AfterSuffix`]) when only the whole forward's do.
+/// ⭐ A LAUNCH WHOSE PICK NOBODY READS, STOPPED WHERE ITS PROGRAM SAYS — the bundle's baked end
+/// ([`scratchy_target_spyre::forward_tape::ForwardPhase::stopped_end`]) read, never re-derived:
+/// before the suffix ([`BeforeSuffix`]) for a prompt chunk, after it ([`AfterSuffix`]) for a
+/// program whose every launch runs its suffix.
 pub(crate) fn run_unread(
     rows_in: LaunchRows<'_>,
     sh: &Shared<'_>,

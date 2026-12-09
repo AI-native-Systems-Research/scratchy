@@ -121,7 +121,7 @@ pub type WidestWorld = TpWorld<{ MAX_WORLD as usize }>;
 ///
 /// ```
 /// use ktir_superdsc::collective::{Tp, TpWorld};
-/// assert_eq!(<TpWorld<8> as Tp>::MESSAGES_PER_CUT, 4);
+/// assert_eq!(<TpWorld<8> as Tp>::MESSAGES_PER_CUT, 2);
 /// ```
 pub trait Tp: World {
     /// The world's laws on this card, proven at build: at least one rank, and no wider than the
@@ -296,29 +296,49 @@ impl CollectiveOperand {
 pub const WINDOW_CUTS: usize = crate::reserved_tids::TP_WINDOW_CUTS as usize;
 
 /// ⭐ WHICH CUT OF THE RECEIVE WINDOW A COLLECTIVE USES — its send lands there, its consume reads
-/// there. The forward's `k`-th collective takes cut `k mod WINDOW_CUTS`: consecutive collectives
-/// alternate. A baked fact of the consume ([`TpConsume::cut`]), never re-derived at load.
+/// there. A baked fact of the consume ([`TpConsume::cut`]), never re-derived at load, and minted
+/// for a whole forward at once ([`ForwardCuts::of`]).
 ///
-/// Why two are enough, by the pipeline's own order: a send carries the CTRL barrier, so this
-/// rank's send for collective `k + 1` cannot start until its consume of `k` has completed; the
-/// peer cannot pass its wait on `k + 1` until that send lands; and only past that wait can the
-/// peer issue its send for `k + 2` — the next one into `k`'s cut. So no send lands in a cut its
-/// receiver is still reading, with no reverse signal (#1009 review, item 4: disjoint cuts of the
-/// one window). Each cut's messages land through sids of their own ([`LandingSlot`]).
+/// ⭐ THE LAW: NO TWO COLLECTIVES A CARD PLAYS BACK TO BACK SHARE A CUT. By the pipeline's own
+/// order: a send carries the CTRL barrier, so this rank's send for the collective after `k` cannot
+/// start until its consume of `k` has completed; the peer cannot finish that next collective until
+/// the send lands; and only past it can the peer send for the one after — the first that may land
+/// in `k`'s cut again. So no send lands in a cut its receiver is still reading, with no reverse
+/// signal (#1009 review, item 4: disjoint cuts of the one window). Each cut's messages land through
+/// sids of their own ([`LandingSlot`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WindowCut(u32);
 
 impl WindowCut {
-    /// The cut of the forward's `k`-th collective.
-    pub const fn of_collective(k: usize) -> Self {
-        Self((k % WINDOW_CUTS) as u32)
-    }
+    /// Every cut of the window, in the window's own order.
+    pub const ALL: [Self; WINDOW_CUTS] = {
+        let mut all = [Self(0); WINDOW_CUTS];
+        let mut k = 0;
+        while k < WINDOW_CUTS {
+            all[k] = Self(k as u32);
+            k += 1;
+        }
+        all
+    };
+
+    /// The seats of [`ForwardCuts`]' law, each a cut the window has ([`Self::baked`]'s own proof).
+    /// A unit's first collective, of two or more.
+    const FIRST: Self = Self::baked(0);
+    /// A unit's last collective, of two or more.
+    const LAST: Self = Self::baked(1);
+    /// The other cut the collectives between a unit's first and last alternate over, with
+    /// [`Self::FIRST`].
+    const BETWEEN: Self = Self::baked(2);
+    /// A prefix's only collective.
+    const ONLY_OF_PREFIX: Self = Self::baked(2);
+    /// A suffix's only collective.
+    const ONLY_OF_SUFFIX: Self = Self::baked(3);
 
     /// Re-mint from the index the `#[forward]` macro bakes.
     ///
     /// ```compile_fail
     /// use ktir_superdsc::collective::WindowCut;
-    /// const C: WindowCut = WindowCut::baked(2);
+    /// const C: WindowCut = WindowCut::baked(4);
     /// ```
     pub const fn baked(cut: u32) -> Self {
         assert!(
@@ -339,35 +359,143 @@ impl WindowCut {
     }
 }
 
-/// ⭐ HOW A PROMPT CHUNK WHOSE PICK NOBODY READS ENDS — the cut law ([`WindowCut`]) across the
-/// boundary such a chunk leaves. The card runs the next forward behind it with no collect between
-/// them, and that forward's first collective takes [`WindowCut::of_collective`]`(0)`; the law holds
-/// across the boundary only if the cut after the chunk's last collective IS that cut, so the chunk
-/// ends on a whole number of cut cycles. Minted by [`Self::of`] alone, from the program's own
-/// collective counts: a program whose collectives fit neither end does not build.
+/// A launch unit of a forward: what one launch plays whole, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StoppedEnd {
-    /// The collectives before the suffix are whole cycles: the chunk stops before its suffix, and
-    /// nothing past its bodies runs.
-    SkipsSuffix,
-    /// They are not, and the whole forward's are (an odd count ahead of a suffix whose one
-    /// collective is the logits' gather): the chunk runs its suffix, and its pick is never read.
-    RunsSuffix,
+pub enum LaunchUnit {
+    /// What runs once ahead of the layers.
+    Prefix,
+    /// One layer body, which a forward replays for every layer of its class.
+    Layer,
+    /// What runs once past the layers.
+    Suffix,
 }
 
-impl StoppedEnd {
-    /// The end a stopped forward of `before_suffix` collectives ahead of its suffix and `suffix` in
-    /// it takes — the shorter one that ends on a whole cut cycle, or `None` when neither does.
-    pub const fn of(before_suffix: usize, suffix: usize) -> Option<Self> {
-        let first = WindowCut::of_collective(0).index();
-        if WindowCut::of_collective(before_suffix).index() == first {
-            Some(Self::SkipsSuffix)
-        } else if WindowCut::of_collective(before_suffix + suffix).index() == first {
-            Some(Self::RunsSuffix)
-        } else {
-            None
+/// Why a forward's collectives have no cuts ([`ForwardCuts::of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutRefusal {
+    /// Layer body `layer` holds exactly one collective: a forward replays the body for the next
+    /// layer of its class, and the one cut it bakes would follow itself.
+    OnlyInLayer { layer: usize },
+    /// `unit` holds exactly one collective and layer body `layer` holds none: a forward of such
+    /// layers alone would play that one collective back to back with itself.
+    OnlyBesideLayerOfNone { unit: LaunchUnit, layer: usize },
+}
+
+impl std::fmt::Display for CutRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OnlyInLayer { layer } => write!(
+                f,
+                "layer body {layer} holds exactly one collective — the forward replays the body \
+                 for every layer of its class, so that collective's receive-window cut would \
+                 follow itself"
+            ),
+            Self::OnlyBesideLayerOfNone { unit, layer } => write!(
+                f,
+                "the {unit:?} holds exactly one collective and layer body {layer} holds none — a \
+                 forward over such layers plays that one collective back to back with itself, in \
+                 one receive-window cut"
+            ),
         }
     }
+}
+
+/// ⭐ THE CUT OF EVERY COLLECTIVE OF A FORWARD — [`WindowCut`]'s law, minted once for the whole
+/// forward from how many collectives each of its launch units holds. A card plays a forward as
+/// its prefix, one layer body per layer (the SAME body for every layer of a class, so a cut is a
+/// fact of the body, never of the layer), and its suffix; a prompt chunk that does not finish its
+/// prompt stops before the suffix, and the next forward starts behind either end. So a cut is a
+/// collective's SEAT IN ITS UNIT, chosen so that any unit may follow any other:
+///
+/// - a unit of two or more: its first takes cut 0, its last cut 1, and the ones between
+///   alternate cut 2 and cut 0 — no two neighbours inside it share a cut, and every unit of two or
+///   more starts on a cut no unit of two or more ends on;
+/// - a prefix's only collective takes cut 2: what plays ahead of it ends on cut 1 or cut 3, and
+///   the layer behind it starts on cut 0;
+/// - a suffix's only collective takes cut 3: the layer ahead of it ends on cut 1, and the next
+///   forward starts on cut 0 or cut 2;
+/// - a layer body's only collective has no cut ([`CutRefusal::OnlyInLayer`]), and neither has a
+///   prefix's or suffix's only collective beside a layer body of none
+///   ([`CutRefusal::OnlyBesideLayerOfNone`]).
+///
+/// An un-rolled graph is one unit, played once from its first node to its last
+/// ([`Self::unrolled`]): nothing replays it, so its collectives take a unit's seats and it has no
+/// refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardCuts {
+    prefix: Vec<WindowCut>,
+    layers: Vec<Vec<WindowCut>>,
+    suffix: Vec<WindowCut>,
+}
+
+impl ForwardCuts {
+    /// The cuts of a forward whose prefix holds `prefix` collectives, whose layer bodies hold
+    /// `layers` (one count per body) and whose suffix holds `suffix`.
+    pub fn of(prefix: usize, layers: &[usize], suffix: usize) -> Result<Self, CutRefusal> {
+        if let Some(layer) = layers.iter().position(|&n| n == 1) {
+            return Err(CutRefusal::OnlyInLayer { layer });
+        }
+        if let Some(layer) = layers.iter().position(|&n| n == 0) {
+            for (unit, n) in [(LaunchUnit::Prefix, prefix), (LaunchUnit::Suffix, suffix)] {
+                if n == 1 {
+                    return Err(CutRefusal::OnlyBesideLayerOfNone { unit, layer });
+                }
+            }
+        }
+        Ok(Self {
+            prefix: Self::seats(prefix, WindowCut::ONLY_OF_PREFIX),
+            // No layer body holds exactly one (refused above), so its `only` is never read.
+            layers: layers
+                .iter()
+                .map(|&n| Self::seats(n, WindowCut::FIRST))
+                .collect(),
+            suffix: Self::seats(suffix, WindowCut::ONLY_OF_SUFFIX),
+        })
+    }
+
+    /// The cuts of an un-rolled graph of `collectives`: one unit, with no layer body and no
+    /// suffix.
+    pub fn unrolled(collectives: usize) -> Self {
+        Self {
+            prefix: Self::seats(collectives, WindowCut::ONLY_OF_PREFIX),
+            layers: Vec::new(),
+            suffix: Vec::new(),
+        }
+    }
+
+    /// A unit's cuts by seat, for a unit of `n` collectives. `only` is the cut of a unit's only
+    /// collective.
+    fn seats(n: usize, only: WindowCut) -> Vec<WindowCut> {
+        (0..n)
+            .map(|i| match (i, n) {
+                (_, 1) => only,
+                (0, _) => WindowCut::FIRST,
+                (i, n) if i + 1 == n => WindowCut::LAST,
+                (i, _) if i % 2 == 1 => WindowCut::BETWEEN,
+                _ => WindowCut::FIRST,
+            })
+            .collect()
+    }
+
+    /// Each unit's cuts in the order the forward was stated: the prefix's, every layer body's,
+    /// the suffix's — one cut per collective, in the unit's own play order.
+    pub fn units(&self) -> impl Iterator<Item = &[WindowCut]> {
+        std::iter::once(self.prefix.as_slice())
+            .chain(self.layers.iter().map(Vec::as_slice))
+            .chain(std::iter::once(self.suffix.as_slice()))
+    }
+}
+
+/// ⭐ HOW A LAUNCH WHOSE PICK NOBODY READS ENDS. A prompt chunk that does not finish its prompt
+/// stops before its suffix: the card runs the next forward behind it with no collect between
+/// them, and [`ForwardCuts`]' seats hold across that boundary as across every other. A decode
+/// step always runs its suffix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoppedEnd {
+    /// The launch stops before its suffix, and nothing past its bodies runs.
+    SkipsSuffix,
+    /// The launch runs its suffix, and its pick is never read.
+    RunsSuffix,
 }
 
 /// ⭐ ONE MESSAGE'S FIXED PLACE IN A SENDER'S BLOCK OF THE RECEIVE WINDOW: message `message` of a
@@ -523,8 +651,7 @@ impl<T: Tp> RecvWindow<T> {
     /// of messages in `from`'s block. What a receiver programs for that sender, one `XSEG` entry
     /// per slot, at link.
     pub fn slots_from(self, from: Rank<T>) -> impl Iterator<Item = (LandingSlot<T>, u64)> {
-        (0..WINDOW_CUTS).flat_map(move |k| {
-            let cut = WindowCut::of_collective(k);
+        WindowCut::ALL.into_iter().flat_map(move |cut| {
             (0..self.block.message_count()).filter_map(move |m| {
                 LandingSlot::of(cut, m).map(|slot| (slot, self.slot_offset(from, slot)))
             })
@@ -890,28 +1017,65 @@ impl<T: Tp> TpConsume<T> {
 mod tests {
     use super::*;
 
-    /// ⭐ A STOPPED FORWARD TAKES THE SHORTER END THAT CLOSES A CUT CYCLE: before its suffix when
-    /// the collectives there do, after it when only the whole forward's do — and a forward whose
-    /// count closes neither has no end. Stated over the window's own cut count.
+    /// ⭐ NO TWO COLLECTIVES PLAYED BACK TO BACK SHARE A CUT, whatever a forward's units hold and
+    /// however it ends: every forward of up to five collectives a unit over two layer bodies is
+    /// played three times running — its prefix, each body behind itself and behind the other, and
+    /// its suffix or a stop before it — and every neighbouring pair of cuts differs. The shapes
+    /// with no such cuts are exactly the refused ones.
     #[test]
-    fn a_stopped_forward_ends_on_a_whole_cut_cycle() {
-        let cycle = WINDOW_CUTS;
-        assert_eq!(StoppedEnd::of(0, 0), Some(StoppedEnd::SkipsSuffix));
-        assert_eq!(StoppedEnd::of(cycle * 3, 1), Some(StoppedEnd::SkipsSuffix));
+    fn no_two_collectives_played_back_to_back_share_a_cut() {
+        let layer_counts = [0usize, 2, 3, 4, 5];
+        for p in 0..=5usize {
+            for s in 0..=5usize {
+                for a in layer_counts {
+                    for b in layer_counts {
+                        let only_beside_none = (a == 0 || b == 0) && (p == 1 || s == 1);
+                        let cuts = match ForwardCuts::of(p, &[a, b], s) {
+                            Ok(cuts) => cuts,
+                            Err(refusal) => {
+                                assert!(only_beside_none, "{p} [{a}, {b}] {s}: {refusal}");
+                                continue;
+                            }
+                        };
+                        assert!(!only_beside_none, "{p} [{a}, {b}] {s} was given cuts");
+                        let units: Vec<&[WindowCut]> = cuts.units().collect();
+                        let (prefix, body_a, body_b, suffix) =
+                            (units[0], units[1], units[2], units[3]);
+                        assert_eq!(
+                            (prefix.len(), body_a.len(), body_b.len(), suffix.len()),
+                            (p, a, b, s),
+                            "one cut per collective"
+                        );
+                        let forward = |stops: bool| -> Vec<WindowCut> {
+                            let mut played = prefix.to_vec();
+                            for body in [body_a, body_a, body_b, body_a, body_b, body_b] {
+                                played.extend_from_slice(body);
+                            }
+                            if !stops {
+                                played.extend_from_slice(suffix);
+                            }
+                            played
+                        };
+                        for first_stops in [false, true] {
+                            for second_stops in [false, true] {
+                                let mut played = forward(first_stops);
+                                played.extend(forward(second_stops));
+                                played.extend(forward(false));
+                                assert!(
+                                    played.windows(2).all(|w| w[0] != w[1]),
+                                    "{p} [{a}, {b}] {s}, stops {first_stops} then \
+                                     {second_stops}: {played:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         assert_eq!(
-            StoppedEnd::of(cycle * 3 - 1, 1),
-            Some(StoppedEnd::RunsSuffix),
-            "one short of a cycle, closed by the suffix's one collective"
-        );
-        assert_eq!(
-            StoppedEnd::of(cycle * 3 - 1, cycle),
-            None,
-            "one short of a cycle, and a suffix of a whole cycle leaves it one short"
-        );
-        assert_eq!(
-            StoppedEnd::of(cycle * 3 - 1, 0),
-            None,
-            "no suffix collective to close it"
+            ForwardCuts::of(0, &[2, 1], 0),
+            Err(CutRefusal::OnlyInLayer { layer: 1 }),
+            "a body replayed behind itself cannot hold one collective"
         );
     }
 
@@ -975,7 +1139,7 @@ mod tests {
                             operand: crate::place::PlaceId::Act(0),
                             fragment,
                             plays_at: me,
-                            cut: WindowCut::of_collective(0),
+                            cut: WindowCut::ALL[0],
                             exchange,
                         }
                         .opens()
@@ -1007,7 +1171,7 @@ mod tests {
             operand: crate::place::PlaceId::Act(0),
             fragment: operand[0],
             plays_at: Rank::<W>::of::<0>(),
-            cut: WindowCut::of_collective(0),
+            cut: WindowCut::ALL[0],
             exchange: Exchange::Scatter { block },
         };
         assert_eq!(consume.exchange.kind(), CollectiveKind::ReduceScatter);
@@ -1044,7 +1208,7 @@ mod tests {
             let slots: Vec<LandingSlot<T>> = (0..WINDOW_CUTS)
                 .flat_map(|k| {
                     (0..T::MESSAGES_PER_CUT)
-                        .map(move |m| LandingSlot::of(WindowCut::of_collective(k), m).unwrap())
+                        .map(move |m| LandingSlot::of(WindowCut::ALL[k], m).unwrap())
                 })
                 .collect();
             assert_eq!(slots.len() as u32, T::SLOTS_PER_RANK);
@@ -1054,7 +1218,7 @@ mod tests {
             assert_eq!(sids.len() as u32, T::RANKS * T::SLOTS_PER_RANK);
             assert!(sids.iter().all(|&s| u32::from(s) < MAX_SIDS));
             assert_eq!(
-                LandingSlot::<T>::of(WindowCut::of_collective(0), T::MESSAGES_PER_CUT),
+                LandingSlot::<T>::of(WindowCut::ALL[0], T::MESSAGES_PER_CUT),
                 None
             );
         }

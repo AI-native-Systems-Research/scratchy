@@ -4834,22 +4834,17 @@ pub(crate) fn dump_wavefront_mega(
                 // STAGE 1: bake the BODY bundle (proves the fast compile). STAGE 2 adds the
                 // prefix(embed)/suffix(lm_head) bundles + the executor loop over `iters`
                 // layers (per_layer weight/KV/hidden ivar threading).
-                use scratchy_subtile::subtile_ir::ValidatedGraph;
-                use scratchy_subtile::subtile_tape::{
-                    lower_dag_to_tape, reroll_layer_classes, reroll_subtile_tape,
-                };
-                let valid = ValidatedGraph::new(&krg).unwrap_or_else(|e| {
-                    panic!("[spyre-superdsc] {base}: SubtileIR invalid for reroll — {e:?}")
-                });
-                let tape_unrolled = lower_dag_to_tape(&valid);
-                // ⭐ THE CLASS-SPLIT ROLL FIRST. A hybrid-attention model (gemma-4:
-                // alternating sliding/global layers) has TWO distinct layer shapes, and
-                // the welded roll's smallest repeat unit is the whole 6-layer cell — a
-                // bake-unit ~6× larger than either class's body. `reroll_layer_classes`
-                // splits it into one sibling loop per class; `reroll_subtile_tape`
-                // remains the single-class roll every other model takes, byte-identical.
-                let tape_rolled = reroll_layer_classes(&tape_unrolled, &krg)
-                    .unwrap_or_else(|| reroll_subtile_tape(&tape_unrolled, &krg));
+                // ⭐ THE CLASS-SPLIT ROLL FIRST, the welded roll otherwise — the graph's one
+                // launch tape (`window_cuts::launch_tape`), which the window cuts are seated
+                // by as well. A hybrid-attention model (gemma-4: alternating sliding/global
+                // layers) has TWO distinct layer shapes, and the welded roll's smallest repeat
+                // unit is the whole 6-layer cell — a bake-unit ~6× larger than either class's
+                // body; the class roll splits it into one sibling loop per class, and every
+                // other model takes the welded roll, byte-identical.
+                let tape_rolled = scratchy_target_spyre::window_cuts::launch_tape(&krg)
+                    .unwrap_or_else(|e| {
+                        panic!("[spyre-superdsc] {base}: SubtileIR invalid for reroll — {e:?}")
+                    });
                 // ⭐ THE PAGE WALK'S RUNGS — spyre-inference's
                 // `num_blocks` buckets over this bundle's pool
                 // (`scratchy_target_spyre::paged_step::walk_buckets`). The body just

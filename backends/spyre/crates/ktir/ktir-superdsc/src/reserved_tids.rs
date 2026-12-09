@@ -643,10 +643,12 @@ pub const SCALARMUL_SCALE_WIDE_SLOTS: u32 = 1 << 20;
 /// `RESERVED_REGIONS_ARE_DISJOINT` holds the two apart.
 pub const TP_RECV_TID: u32 = PAGED_STEP_BASE - 9;
 
-/// How many disjoint cuts the receive window is. The forward's `k`-th collective uses cut
-/// `k % TP_WINDOW_CUTS` (`collective::WindowCut`), so a peer's send for collective `k + 1` never
-/// lands where this rank still reads `k`.
-pub const TP_WINDOW_CUTS: u32 = 2;
+/// How many disjoint cuts the receive window is. A collective's cut is its seat in the launch
+/// unit that plays it (`collective::ForwardCuts`), and the seats take four: a unit's first, its
+/// last, the ones between, and a prefix's or a suffix's only one. No two collectives a card plays
+/// back to back share a cut, so a peer's send for the next collective never lands where this rank
+/// still reads the one before.
+pub const TP_WINDOW_CUTS: u32 = 4;
 
 /// The widest world the window's tids are reserved for — the card's 64 write-done sids over the
 /// cuts, one landing slot per (sender, cut) at the least (`collective::MAX_WORLD`, which pins

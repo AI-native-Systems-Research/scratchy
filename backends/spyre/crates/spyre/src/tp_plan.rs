@@ -278,6 +278,15 @@ mod tests {
                 nodes.len() * n * rounds,
                 "world {n}: per all-reduce, per rank, log2(W) adds — and no send program"
             );
+            // The un-rolled graph's collectives and their cuts, in node order.
+            let collectives: Vec<_> = ir
+                .nodes
+                .iter()
+                .filter(|n| crate::lower_subtile_tape_to_superdsc::is_collective(&n.op))
+                .map(|n| n.id)
+                .collect();
+            let forward = ktir_superdsc::collective::ForwardCuts::unrolled(collectives.len());
+            let seats: &[WindowCut] = forward.units().next().unwrap();
             for (i, e) in ops.iter().enumerate() {
                 let c = e.tp_consume.expect("every program is a consume");
                 let k = i / (n * rounds);
@@ -295,8 +304,11 @@ mod tests {
                 assert_eq!(c.exchange.kind(), CollectiveKind::AllReduce);
                 assert_eq!(
                     c.cut,
-                    WindowCut::of_collective(k),
-                    "collectives alternate cuts"
+                    seats[collectives
+                        .iter()
+                        .position(|id| *id == nodes[k].id)
+                        .unwrap()],
+                    "each collective at its seat in the un-rolled graph"
                 );
                 assert_eq!(
                     c.fragment,
@@ -346,8 +358,8 @@ mod tests {
     /// `q_me` leg the pair holding `me` reads — then `W − 1` binary `Add`s, the pairwise tree level
     /// by level, each non-final sum into a window block of its pair, the final one writing the
     /// output; every program carries the rank's ONE consume. The gather after it is `W` block
-    /// copies per rank, a consume of its own at the NEXT cut (the scatter is collective `k`, the
-    /// gather `k + 1`). The sends are no program at all: F-send control blocks the CB pipeline
+    /// copies per rank, a consume of its own at ANOTHER cut (the scatter is the graph's first
+    /// collective, the gather its last). The sends are no program at all: F-send control blocks the CB pipeline
     /// issues from what the consume names.
     #[test]
     fn a_reduce_scatter_lowers_to_one_copy_and_w_minus_1_adds_per_rank() {
@@ -401,8 +413,8 @@ mod tests {
                 consume_fragments::<T>(CollectiveOperand::new(CollectiveRows::Tokens, cols), 1)
                     .unwrap()[0]
             };
-            let cut = WindowCut::of_collective(0);
-            let next_cut = WindowCut::of_collective(1);
+            let cut = WindowCut::ALL[0];
+            let next_cut = WindowCut::ALL[1];
             let block = |r: u32| cut.block_tid(ktir_superdsc::collective::Rank::<T>::baked(r));
             // ⭐ PER RANK: the scatter's copy and tree, then the gather's copies — names, consumes,
             // and exactly the bindings each program's operands state.
@@ -1375,12 +1387,12 @@ mod tests {
         assert!(
             !layout_of::<TpWorld<1>>(&weight_ids)
                 .placements
-                .contains_key(&WindowCut::of_collective(0).block_tid(rank0))
+                .contains_key(&WindowCut::ALL[0].block_tid(rank0))
         );
         fn check<T: Tp>(weight_ids: &std::collections::HashSet<u32>) {
             let layout = layout_of::<T>(weight_ids);
             let blocks: Vec<u32> = (0..WINDOW_CUTS)
-                .flat_map(|c| ranks::<T>().map(move |r| WindowCut::of_collective(c).block_tid(r)))
+                .flat_map(|c| ranks::<T>().map(move |r| WindowCut::ALL[c].block_tid(r)))
                 .collect();
             let first = layout.placements[&blocks[0]];
             assert_eq!(first.segment, SegRole::Weight.segment());

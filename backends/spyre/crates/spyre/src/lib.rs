@@ -45,6 +45,8 @@ pub mod ktir_superdsc_door;
 pub mod lower_subtile_tape_to_ktir;
 pub mod lower_subtile_tape_to_superdsc;
 mod op_abi;
+/// The receive-window cut of every collective of a graph, by its seat in the graph's launch tape.
+pub mod window_cuts;
 // ⚠️ TEMPORARY bake-time instrumentation — strip with its call sites before landing.
 mod pc;
 pub mod superdsc_bake;

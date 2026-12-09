@@ -1140,8 +1140,8 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // weight segment's base region (bank 0) directly above the packed weights: `WINDOW_CUTS`
     // adjacent cuts, each one block per sending rank of the forward's world, each block
     // `RecvWindow::block_for` the forward's collective operands (`tp_plan::collective_operand`),
-    // one placement per block's tid (`WindowCut::block_tid`) — collective `k` lands in cut
-    // `WindowCut::of_collective(k)`.
+    // one placement per block's tid (`WindowCut::block_tid`) — a collective lands in the cut of
+    // its seat in its launch unit (`crate::window_cuts`).
     //
     // ⛔ UNIFORM BY CONSTRUCTION, NOT BY COORDINATION. Every bundle of a forward (prefix, rolled
     // body, suffix) is baked over THIS one layout, and `weight_segment_parity` holds every layout
@@ -1190,9 +1190,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         }
         // One placement per (cut, sending rank): rank `s`'s block of cut `c`, where `s`'s sends
         // into `c` land on every card and where every consume reads `s`'s share.
-        for cut in (0..ktir_superdsc::collective::WINDOW_CUTS)
-            .map(ktir_superdsc::collective::WindowCut::of_collective)
-        {
+        for cut in ktir_superdsc::collective::WindowCut::ALL {
             for from in ktir_superdsc::collective::ranks::<T>() {
                 let tid = cut.block_tid(from);
                 placements.insert(
@@ -3362,7 +3360,7 @@ struct EmuReadback<'a> {
 }
 
 /// Whether `op` reads across ranks — the nodes a rank's reference evaluates against its peer, and
-/// the nodes the window's cuts number and a stopped forward's cut law counts ([`LaunchEnds`]).
+/// the nodes the window's cuts seat ([`crate::window_cuts`]).
 pub(crate) fn is_collective<F: RopeForm>(op: &SubOp<F>) -> bool {
     collective_kind(op).is_some()
 }
@@ -9083,15 +9081,14 @@ pub struct RolledSuperDsc<T: ktir_superdsc::collective::Tp> {
 }
 
 /// ⭐ HOW A PROGRAM'S LAUNCHES END. A program whose rows are requests picks at every launch; a prompt
-/// chunk's program has launches that do not finish their prompt, and the cut law
-/// ([`ktir_superdsc::collective::StoppedEnd::of`]) over its own collective counts says how those
-/// end. The wiring carries it on its phase (`ForwardPhase::Prefill`), and the worker launches such
-/// a chunk by it.
+/// chunk's program has launches that do not finish their prompt, and those stop before the suffix
+/// ([`ktir_superdsc::collective::StoppedEnd`]). The wiring carries it on its phase
+/// (`ForwardPhase::Prefill`), and the worker launches such a chunk by it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchEnds {
     /// Every launch picks: its rows are requests (a decode step, a decode batch).
     Pick,
-    /// A prompt chunk's: a launch that does not finish its prompt ends as the law minted.
+    /// A prompt chunk's: a launch that does not finish its prompt ends this way.
     Chunk(ktir_superdsc::collective::StoppedEnd),
 }
 
@@ -12225,8 +12222,9 @@ mod tests {
     /// the partial, one peer's block of it per peer (`TpConsume::send_fragment`, all peers
     /// equal-sized), at the operand's placement into the SENDER'S OWN block of the window, cut 0;
     /// the gather's send reads the scatter's output whole, into the sender's own block of cut 1.
-    /// At the decode settle it is one all-reduce — the send reads the partial whole into the
-    /// sender's own block of cut 0. A layout that lost the window refuses by name, the bake's gate.
+    /// At the decode settle it is one all-reduce, the graph's only collective — the send reads the
+    /// partial whole into the sender's own block of cut 2. A layout that lost the window refuses
+    /// by name, the bake's gate.
     #[test]
     fn a_baked_send_reads_the_partial_into_its_senders_block() {
         use crate::bundle_code::collective::{CollectiveKind, Rank, Tp, TpWorld, WindowCut, World};
@@ -12303,8 +12301,9 @@ mod tests {
                     }
                 );
             }
-            // The scatter's W sends at cut 0, the gather's W at cut 1 — the two-cut law's own
-            // order; at the decode settle the all-reduce's W sends all sit at cut 0.
+            // The scatter's W sends at cut 0 and the gather's W at cut 1 — the first and the last
+            // of the graph's two collectives; at the decode settle the all-reduce is the graph's
+            // only one, and its W sends all sit at cut 2 (`ForwardCuts`' seats).
             let scatters = sends
                 .iter()
                 .filter(|s| {
@@ -12323,9 +12322,9 @@ mod tests {
                 assert_eq!(
                     consume.cut,
                     match consume.exchange.kind() {
-                        CollectiveKind::ReduceScatter => WindowCut::of_collective(0),
-                        CollectiveKind::AllGather => WindowCut::of_collective(1),
-                        CollectiveKind::AllReduce => WindowCut::of_collective(0),
+                        CollectiveKind::ReduceScatter => WindowCut::ALL[0],
+                        CollectiveKind::AllGather => WindowCut::ALL[1],
+                        CollectiveKind::AllReduce => WindowCut::ALL[2],
                     }
                 );
             }
