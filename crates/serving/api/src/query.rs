@@ -24,7 +24,7 @@ use spnl_core::ir::{Generate, Query as SpnlQuery};
 use spnl_core::optimizer::llo::llir::{Bulk, Repeat, SingleGenerate, SingleGenerateQuery};
 
 use crate::engine::StreamDelta;
-use crate::error::{ServeError, ServeResult};
+use crate::error::{ApiJson, ServeError, ServeResult};
 use crate::protocol;
 use crate::server::AppState;
 #[cfg(feature = "rag")]
@@ -79,6 +79,15 @@ fn stream_response(
     Sse::new(full_stream).keep_alive(KeepAlive::default())
 }
 
+/// A span query's body: a full SPNL query (nested generates) or, for backward
+/// compatibility, a single-generate query, tried in that order.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum QueryBody {
+    Spnl(SpnlQuery),
+    Single(SingleGenerateQuery),
+}
+
 /// POST /v1/query/execute
 ///
 /// Accepts a JSON span query (SPNL format), tokenizes it with the model's
@@ -88,12 +97,15 @@ fn stream_response(
 pub(crate) async fn execute_query(
     State(state): State<Arc<AppState>>,
     Query(params): Query<ExecuteQueryParams>,
-    body: String,
+    // Read and typed by `ApiJson`, like every other JSON endpoint: the body is buffered under
+    // the router's limit (413 past it), must be `application/json`, and is deserialized by the
+    // extractor into the query's concrete types before the handler runs.
+    ApiJson(body): ApiJson<QueryBody>,
 ) -> Response {
     let stream = params.stream.unwrap_or(false);
     info!("POST /v1/query/execute (stream={})", stream);
 
-    match execute_query_inner(&state, &body, stream).await {
+    match execute_query_inner(&state, body, stream).await {
         Ok(response) => response,
         Err(e) => {
             error!("/v1/query/execute failed: {e}");
@@ -102,7 +114,11 @@ pub(crate) async fn execute_query(
     }
 }
 
-async fn execute_query_inner(state: &AppState, body: &str, stream: bool) -> ServeResult<Response> {
+async fn execute_query_inner(
+    state: &AppState,
+    body: QueryBody,
+    stream: bool,
+) -> ServeResult<Response> {
     let tokenizer = state
         .engine
         .tokenizer()
@@ -121,46 +137,42 @@ async fn execute_query_inner(state: &AppState, body: &str, stream: bool) -> Serv
 
     let cfg = SpanConfig::from_tokenizer(block_size, tokenizer);
 
-    // Try to parse as a full SpnlQuery first (supports nested generates).
-    // Fall back to SingleGenerateQuery for backward compatibility.
-    if let Ok(query) = serde_json::from_str::<SpnlQuery>(body) {
-        // RAG: index any Augment nodes, then rewrite them to retrieved fragments.
-        #[cfg(feature = "rag")]
-        let query = {
-            let aug_options = crate::augment::AugmentOptions {
-                current_model: Some(state.engine.model_name().to_string()),
-                embedder: Some(std::sync::Arc::new(
-                    crate::augment::embed::AsyncEngineEmbedder::new(state.engine.clone()),
-                )),
-                tokenizer: state.engine.tokenizer().cloned(),
-                sidecar_manager: Some(std::sync::Arc::new(crate::augment::SidecarManager::new())),
-                ..Default::default()
-            };
-            crate::augment::index(&query, &aug_options)
-                .await
-                .map_err(|e| ServeError::Validation(format!("RAG indexing failed: {e}")))?;
-            optimize_augments(&query, &aug_options)
-                .await
-                .map_err(|e| ServeError::Validation(format!("RAG retrieval failed: {e}")))?
+    let query = match body {
+        QueryBody::Spnl(query) => query,
+        QueryBody::Single(SingleGenerateQuery::SingleGenerate(spec)) => {
+            return execute_single(state, &spec, 1, stream, tokenizer, template, &cfg).await;
+        }
+        QueryBody::Single(SingleGenerateQuery::Bulk(Bulk::Repeat(Repeat {
+            n,
+            generate: spec,
+        }))) => {
+            return execute_single(state, &spec, n, stream, tokenizer, template, &cfg).await;
+        }
+        QueryBody::Single(SingleGenerateQuery::Bulk(Bulk::Map(map))) => {
+            return execute_map(state, &map, stream, tokenizer, template, &cfg).await;
+        }
+    };
+
+    // RAG: index any Augment nodes, then rewrite them to retrieved fragments.
+    #[cfg(feature = "rag")]
+    let query = {
+        let aug_options = crate::augment::AugmentOptions {
+            current_model: Some(state.engine.model_name().to_string()),
+            embedder: Some(std::sync::Arc::new(
+                crate::augment::embed::AsyncEngineEmbedder::new(state.engine.clone()),
+            )),
+            tokenizer: state.engine.tokenizer().cloned(),
+            sidecar_manager: Some(std::sync::Arc::new(crate::augment::SidecarManager::new())),
+            ..Default::default()
         };
-        return dispatch_spnl_query(state, &query, stream, tokenizer, template, &cfg, block_size)
-            .await;
-    }
-
-    let query: SingleGenerateQuery = serde_json::from_str(body)
-        .map_err(|e| ServeError::Validation(format!("Invalid span query: {e}")))?;
-
-    match query {
-        SingleGenerateQuery::SingleGenerate(spec) => {
-            execute_single(state, &spec, 1, stream, tokenizer, template, &cfg).await
-        }
-        SingleGenerateQuery::Bulk(Bulk::Repeat(Repeat { n, generate: spec })) => {
-            execute_single(state, &spec, n, stream, tokenizer, template, &cfg).await
-        }
-        SingleGenerateQuery::Bulk(Bulk::Map(map)) => {
-            execute_map(state, &map, stream, tokenizer, template, &cfg).await
-        }
-    }
+        crate::augment::index(&query, &aug_options)
+            .await
+            .map_err(|e| ServeError::Validation(format!("RAG indexing failed: {e}")))?;
+        optimize_augments(&query, &aug_options)
+            .await
+            .map_err(|e| ServeError::Validation(format!("RAG retrieval failed: {e}")))?
+    };
+    dispatch_spnl_query(state, &query, stream, tokenizer, template, &cfg, block_size).await
 }
 
 /// Dispatch a full `SpnlQuery` to the appropriate execution path.
@@ -630,5 +642,27 @@ fn build_completion_request(
         block_annotations: annotations,
         seal: false,
         volatile: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `QueryBody` reads every body the handler's old fallback read, into the same query: a
+    /// full SPNL query first, as `serde_json::from_str::<SpnlQuery>` did.
+    #[test]
+    fn query_body_reads_a_spnl_query_as_before() {
+        for body in [
+            r#"{"g": {"model": "m", "input": {"user": "hello"}}}"#,
+            r#"{"g": {"model": "m", "max_tokens": 8, "temperature": 0, "input": {"seq": [{"system": "s"}, {"user": "u"}]}}}"#,
+            r#"{"plus": [{"user": "hello"}, {"system": "world"}]}"#,
+        ] {
+            let direct: SpnlQuery = serde_json::from_str(body).unwrap();
+            match serde_json::from_str::<QueryBody>(body).unwrap() {
+                QueryBody::Spnl(query) => assert_eq!(query, direct, "{body}"),
+                QueryBody::Single(_) => panic!("{body} read as a single-generate query"),
+            }
+        }
     }
 }
