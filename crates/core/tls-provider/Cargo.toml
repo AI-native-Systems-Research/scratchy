@@ -27,3 +27,4 @@ zeroize = "1"
 [dev-dependencies]
 # The handshake test's self-signed certificate.
 rcgen = { workspace = true }
+webpki-roots = "1.0.12"

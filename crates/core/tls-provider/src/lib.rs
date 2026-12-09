@@ -45,11 +45,14 @@
 //!
 //! # Secret handling
 //!
-//! Every secret this crate touches is zeroized on drop: the ML-KEM
-//! decapsulation key and both component shared secrets sit in `Zeroizing`
-//! wrappers (libcrux's `MlKemSharedSecret` is a plain `Copy` array with no
-//! zeroize-on-drop of its own), ring zeroizes its X25519 ephemeral keys,
-//! and rustls's `SharedSecret` zeroizes the final 64-byte concatenation.
+//! Every secret this crate holds is zeroized on drop: the keygen and
+//! encapsulation seeds (they determine the decapsulation key and the
+//! ML-KEM secret), the ML-KEM decapsulation key (a `Drop` wrapper —
+//! libcrux's newtype has none), both component shared secrets (libcrux's
+//! `MlKemSharedSecret` is a plain `Copy` array), ring's X25519 ephemeral
+//! keys, and rustls's `SharedSecret`, which zeroizes the final
+//! concatenation. What libcrux copies onto its own stack is outside this
+//! crate's reach.
 //!
 //! # The transcribed table
 //!
@@ -64,12 +67,14 @@
 //!
 //! # Group preference
 //!
-//! `X25519MLKEM768` leads `kx_groups` (as it does in rustls's own
-//! aws-lc-rs default): clients prefer post-quantum, and a server without
-//! it answers HelloRetryRequest, costing one round trip before the
-//! classical exchange. Servers accept whichever group the client offers,
-//! so a PQ-incapable client negotiating with this tree's server pays
-//! nothing.
+//! `X25519MLKEM768` leads `kx_groups`; X25519 follows it, ahead of
+//! ring's own order (secp384r1 first). A TLS 1.3 server picks the first
+//! of the client's groups it supports, and the client carries a second
+//! key share only for X25519 (`hybrid_component`) — so that ordering,
+//! not the group list alone, is what keeps a classical-only server at
+//! one round trip. rustls's own aws-lc-rs default (hybrid, then
+//! secp384r1) pays a HelloRetryRequest against every classical server;
+//! this provider does not.
 
 use std::sync::Arc;
 
@@ -101,8 +106,20 @@ const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 pub fn crypto_provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec(),
+        // X25519 second, deliberately ahead of ring's own default order
+        // (secp384r1 first): a TLS 1.3 server picks the first of the
+        // CLIENT's groups it supports, and the client only carries a
+        // second key share for X25519 (`hybrid_component`) — so making
+        // X25519 the first classical group is what lets a classical-only
+        // server complete in one round trip. rustls's own aws-lc-rs
+        // default (hybrid, then secp384r1) does not do this and pays a
+        // HelloRetryRequest against every classical server.
         kx_groups: std::iter::once(&X25519MlKem768 as &dyn SupportedKxGroup)
-            .chain(rustls::crypto::ring::DEFAULT_KX_GROUPS.iter().copied())
+            .chain([
+                rustls::crypto::ring::kx_group::X25519,
+                rustls::crypto::ring::kx_group::SECP384R1,
+                rustls::crypto::ring::kx_group::SECP256R1,
+            ])
             .collect(),
         signature_verification_algorithms: SUPPORTED_SIG_ALGS,
         secure_random: &Ring,
@@ -141,17 +158,19 @@ impl SupportedKxGroup for X25519MlKem768 {
     /// The client path: generate the ML-KEM keypair (its encapsulation key
     /// is the client share's first half) and the X25519 ephemeral.
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        let keypair = mlkem768::generate_key_pair(random_seed()?);
+        let keypair = mlkem768::generate_key_pair(*random_seed()?);
         let (secret_key, encap_key) = keypair.into_parts();
         let x25519 = x25519_generate()?;
 
+        let x25519_pub = x25519_public(&x25519)?.as_ref().to_vec();
         let mut pub_key = Vec::with_capacity(MLKEM768_ENCAP_KEY_LEN + 32);
         pub_key.extend_from_slice(encap_key.as_ref());
-        pub_key.extend_from_slice(x25519_public(&x25519)?.as_ref());
+        pub_key.extend_from_slice(&x25519_pub);
 
         Ok(Box::new(Active {
             mlkem_secret_key: DecapsulationKey(secret_key),
             x25519,
+            x25519_pub,
             pub_key,
         }))
     }
@@ -180,7 +199,7 @@ impl SupportedKxGroup for X25519MlKem768 {
 
         let (ciphertext, mlkem_secret) = mlkem768::encapsulate(
             &mlkem768::MlKem768PublicKey::from(encap_key),
-            random_seed()?,
+            *random_seed()?,
         );
         let mlkem_secret = Zeroizing::new(mlkem_secret);
 
@@ -208,6 +227,10 @@ impl SupportedKxGroup for X25519MlKem768 {
 struct Active {
     mlkem_secret_key: DecapsulationKey,
     x25519: ring::agreement::EphemeralPrivateKey,
+    /// The X25519 half of our share, exposed through `hybrid_component` so
+    /// rustls can send it as a second key share: a classical-only server
+    /// then picks it and completes without a HelloRetryRequest round trip.
+    x25519_pub: Vec<u8>,
     pub_key: Vec<u8>,
 }
 
@@ -246,6 +269,24 @@ impl ActiveKeyExchange for Active {
         secret.extend_from_slice(mlkem_secret.as_ref());
         secret.extend_from_slice(x25519_secret.as_ref());
         Ok(SharedSecret::from(secret))
+    }
+
+    /// The classical half of our share, so rustls sends an X25519 key
+    /// share alongside the hybrid one (what rustls's own aws-lc-rs
+    /// `Hybrid` group does): a server without `X25519MLKEM768` picks the
+    /// X25519 share directly instead of answering HelloRetryRequest.
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        Some((NamedGroup::X25519, &self.x25519_pub))
+    }
+
+    /// The classical completion: the server chose our X25519 share, so the
+    /// secret is X25519's alone and the ML-KEM half of `self` is dropped,
+    /// zeroized, unused.
+    fn complete_hybrid_component(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> Result<SharedSecret, Error> {
+        Ok(SharedSecret::from(x25519_agree(self.x25519, peer_pub_key)?))
     }
 }
 
@@ -295,13 +336,16 @@ fn ring_rng() -> ring::rand::SystemRandom {
 /// A fresh seed for libcrux's deterministic keygen/encapsulation
 /// (`generate_key_pair` takes 64 bytes, `encapsulate` 32), drawn from
 /// ring's `SystemRandom` — the same entropy source the provider's
-/// `SecureRandom` serves rustls.
-fn random_seed<const N: usize>() -> Result<[u8; N], Error> {
+/// `SecureRandom` serves rustls. The seed determines the decapsulation
+/// key and the ML-KEM secret, so it is zeroized on drop like every other
+/// secret this crate touches (the copy libcrux takes by value lives in
+/// its own stack frames, outside this crate's reach).
+fn random_seed<const N: usize>() -> Result<Zeroizing<[u8; N]>, Error> {
     use ring::rand::SecureRandom as _;
 
-    let mut seed = [0u8; N];
+    let mut seed = Zeroizing::new([0u8; N]);
     ring_rng()
-        .fill(&mut seed)
+        .fill(&mut seed[..])
         .map_err(|_| Error::General("x25519mlkem768: SystemRandom failed".into()))?;
     Ok(seed)
 }
@@ -493,6 +537,65 @@ mod handshake_tests {
             server.negotiated_key_exchange_group().unwrap().name(),
             NamedGroup::X25519MLKEM768
         );
+    }
+
+    /// The regression the audit caught: a client on `crypto_provider()`
+    /// against a server with only ring's classical groups must complete
+    /// on X25519 in a single round trip — `Full`, not
+    /// `FullWithHelloRetryRequest` — because `hybrid_component` sends the
+    /// X25519 half as a second key share.
+    #[test]
+    fn a_classical_server_needs_no_hello_retry_request() {
+        use rustls::{ClientConnection, ServerConnection};
+        use std::sync::Arc;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::from(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
+        );
+
+        let client_config =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates({
+                    let mut roots = rustls::RootCertStore::empty();
+                    roots.add(cert_der.clone()).unwrap();
+                    roots
+                })
+                .with_no_client_auth();
+
+        // The server takes the tree's provider minus the hybrid group:
+        // ring's classical groups in ring's own order. A TLS 1.3 server
+        // picks the first of the client's groups it supports — the
+        // client's first classical group, X25519 — and completes on the
+        // second key share the client carries for it.
+        let mut classical = crypto_provider();
+        classical.kx_groups = rustls::crypto::ring::DEFAULT_KX_GROUPS.to_vec();
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(classical))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+
+        let mut client =
+            ClientConnection::new(Arc::new(client_config), "localhost".try_into().unwrap())
+                .unwrap();
+        let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
+
+        while client.is_handshaking() || server.is_handshaking() {
+            transfer(&mut client, &mut server);
+            transfer(&mut server, &mut client);
+        }
+
+        assert_eq!(
+            client.negotiated_key_exchange_group().unwrap().name(),
+            NamedGroup::X25519
+        );
+        assert_eq!(client.handshake_kind(), Some(rustls::HandshakeKind::Full));
+        assert_eq!(server.handshake_kind(), Some(rustls::HandshakeKind::Full));
     }
 
     /// One direction of the in-memory pipe: everything `from` wants to
