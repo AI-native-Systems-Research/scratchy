@@ -63,6 +63,9 @@ pub trait EngineCoreClient {
     /// Whether the scheduler is paused.
     fn is_scheduler_paused(&self) -> bool;
 
+    /// The most sequences the scheduler runs in one step (`SchedulerConfig::max_num_seqs`).
+    fn max_num_seqs(&self) -> usize;
+
     /// Put the engine to sleep, freeing GPU memory.
     fn sleep(&mut self, level: u32) -> EngineResult<()>;
 
@@ -639,6 +642,10 @@ impl EngineCoreClient for InprocClient {
 
     fn is_scheduler_paused(&self) -> bool {
         self.engine.is_scheduler_paused()
+    }
+
+    fn max_num_seqs(&self) -> usize {
+        self.engine.max_num_seqs()
     }
 
     fn sleep(&mut self, level: u32) -> EngineResult<()> {

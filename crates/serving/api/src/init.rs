@@ -1244,7 +1244,7 @@ fn resolve_default_max_num_batched_tokens(is_offline: bool) -> usize {
 /// guessed: `None` + a worker answer is the backend's own default, so `scr serve` with no
 /// flags runs at the width the backend sized its pools at rather than at a generic 256
 /// that merely happens to clamp to it.
-fn resolve_max_num_seqs(
+pub(crate) fn resolve_max_num_seqs(
     requested: Option<usize>,
     worker_cap: Option<usize>,
     is_offline: bool,

@@ -490,6 +490,11 @@ impl EngineCore {
         self.scheduler.pause_state() != PauseState::Unpaused
     }
 
+    /// The most sequences the scheduler runs in one step.
+    pub fn max_num_seqs(&self) -> usize {
+        self.scheduler.max_num_running_reqs()
+    }
+
     /// Finish all requests with the given status.
     fn finish_all_requests(&mut self, _status: RequestStatus) -> Vec<(RequestId, u32)> {
         // Collect all request IDs first to avoid borrow issues.

@@ -411,6 +411,9 @@ pub struct AsyncEngine {
     /// [`Self::set_scores_prompts`]); a request asking for prompt logprobs is refused when it does
     /// not ([`Self::check_prompt_logprobs`]).
     computes_prompt_logprobs: bool,
+    /// The most sequences the scheduler runs in one step, read from the client
+    /// ([`EngineCoreClient::max_num_seqs`]) before the step loop takes it. Reported by `/server_info`.
+    max_num_seqs: usize,
     /// Notified after every engine step so request handlers can check results.
     notify: Arc<Notify>,
     /// Optional tokenizer for encoding prompts and decoding outputs.
@@ -467,6 +470,7 @@ impl AsyncEngine {
         let (tx, rx) = mpsc::unbounded_channel();
         let (embed_tx, embed_rx) = mpsc::unbounded_channel();
         let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let max_num_seqs = client.max_num_seqs();
 
         Self {
             requests: Arc::new(Mutex::new(HashMap::new())),
@@ -477,6 +481,7 @@ impl AsyncEngine {
             model_name,
             max_model_len,
             computes_prompt_logprobs: false,
+            max_num_seqs,
             notify: Arc::new(Notify::new()),
             tokenizer: None,
             chat_template: None,
@@ -745,6 +750,11 @@ impl AsyncEngine {
     /// Get the maximum model length.
     pub fn max_model_len(&self) -> usize {
         self.max_model_len
+    }
+
+    /// The most sequences the scheduler runs in one step.
+    pub fn max_num_seqs(&self) -> usize {
+        self.max_num_seqs
     }
 
     /// A cheap snapshot of the currently-active request's live timing/counters,
@@ -7188,6 +7198,10 @@ mod tests {
             false
         }
 
+        fn max_num_seqs(&self) -> usize {
+            1
+        }
+
         fn sleep(&mut self, _level: u32) -> scratchy_serving_engine::error::EngineResult<()> {
             Ok(())
         }
@@ -7340,6 +7354,10 @@ mod tests {
 
         fn is_scheduler_paused(&self) -> bool {
             false
+        }
+
+        fn max_num_seqs(&self) -> usize {
+            1
         }
 
         fn sleep(&mut self, _level: u32) -> scratchy_serving_engine::error::EngineResult<()> {
