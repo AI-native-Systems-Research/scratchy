@@ -2798,8 +2798,11 @@ impl SpyreWorker {
                 // every card), so its pages fault at the first steps that write them and every
                 // later step reuses them; the load faults nothing per session for a request's
                 // binds.
-                let stage = crate::card::types::StepStage::new(cards)
-                    .map_err(|e| werr(format!("the step stage: pinning its slots: {e}")))?;
+                let stage = crate::card::types::StepStage {
+                    slots: scratchy_target_spyre_card::step_stage::StepStage::new(cards)
+                        .map_err(|e| werr(format!("the step stage: pinning its slots: {e}")))?,
+                    scratch: crate::card::forward::LaunchScratch::default(),
+                };
                 let sb = SuperDscBundle {
                     decode: ss,
                     decode_rungs: decode_ladder,

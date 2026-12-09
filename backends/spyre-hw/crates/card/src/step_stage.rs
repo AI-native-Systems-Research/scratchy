@@ -38,6 +38,7 @@ use flex_rs::pinned_host::Pinned;
 use ktir_superdsc::collective::{PerRank, Rank, Tp};
 use scratchy_target_spyre::bundle_code::{self as bundle, FlitOffset};
 use scratchy_target_spyre::forward_tape::CardTable;
+use scratchy_target_spyre::host_buf::relend;
 use scratchy_target_spyre::sen_convert;
 
 /// How many steps the stage holds at once: the one being packed, and the one before it, whose
@@ -283,6 +284,9 @@ pub struct StepPack<T: Tp, S> {
     end: usize,
     runs: Vec<StagedRun<T>>,
     row: Vec<sen_convert::SenF16>,
+    /// The bind buffer [`Self::pack`] gathers a step in — empty between steps, its items' borrow
+    /// re-lent to each step's ([`relend`]).
+    binds: Vec<(StepPlaced<'static>, Seat<T>)>,
 }
 
 impl<T: Tp, S: SlotStore> StepPack<T, S> {
@@ -298,6 +302,7 @@ impl<T: Tp, S: SlotStore> StepPack<T, S> {
             end: 0,
             runs: Vec::new(),
             row: Vec::new(),
+            binds: Vec::new(),
         }
     }
 
@@ -319,11 +324,19 @@ impl<T: Tp, S: SlotStore> StepPack<T, S> {
     ///
     /// The call is the whole step: the slot's previous step goes first, so a view is always one
     /// step's binds in that one order.
-    pub fn pack(&mut self, mut binds: Vec<(StepPlaced<'_>, Seat<T>)>) -> Result<(), S::Error> {
+    ///
+    /// The binds gather in the buffer the steps before this one grew ([`relend`]), handed back
+    /// empty, so a step's pack allocates nothing once a step as wide has been packed.
+    pub fn pack<'b>(
+        &mut self,
+        binds: impl IntoIterator<Item = (StepPlaced<'b>, Seat<T>)>,
+    ) -> Result<(), S::Error> {
         self.end = 0;
         self.runs.clear();
-        binds.sort_by_key(|(placed, _)| placed.lands_at());
-        let need: u64 = binds
+        let mut lent: Vec<(StepPlaced<'b>, Seat<T>)> = relend(std::mem::take(&mut self.binds));
+        lent.extend(binds);
+        lent.sort_by_key(|(placed, _)| placed.lands_at());
+        let need: u64 = lent
             .iter()
             .map(|(placed, _)| {
                 let (lo, hi) = placed.run();
@@ -335,9 +348,10 @@ impl<T: Tp, S: SlotStore> StepPack<T, S> {
         {
             self.slot.regrow(len)?;
         }
-        for (placed, seat) in binds {
+        for (placed, seat) in lent.drain(..) {
             self.put(placed, seat);
         }
+        self.binds = relend(lent);
         Ok(())
     }
 

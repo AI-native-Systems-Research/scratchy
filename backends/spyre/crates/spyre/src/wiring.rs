@@ -995,19 +995,22 @@ impl PagedStep {
     /// ([`crate::paged_step::card_step_sources`], [`crate::paged_step::card_batch_sources`],
     /// [`crate::paged_step::card_statics`]) stage within; `self` is the bundle's own step, at its
     /// whole walk.
-    pub fn card_placements(self) -> Vec<(u32, CardSeat, u64)> {
+    ///
+    /// An iterator, in placement order: a step's stager walks it every launch, and a walk builds
+    /// nothing.
+    pub fn card_placements(self) -> impl Iterator<Item = (u32, CardSeat, u64)> {
         let int32_stick = u64::from(scratchy_triton_splice::INT32_STICK);
-        let sticks = |words: u64| words.div_ceil(int32_stick) * int32_stick * 4;
+        let sticks = move |words: u64| words.div_ceil(int32_stick) * int32_stick * 4;
         let slots = u64::from(self.page_slots);
-        let mut v = vec![(
+        let head = std::iter::once((
             self.write_rows(),
             CardSeat::Step,
             sticks(u64::from(self.rows() * self.nkvh().get())),
-        )];
-        match self.batch() {
+        ));
+        let (batch, windows) = match self.batch() {
             Some(c) => {
                 let (chunks, entries) = (u64::from(c.num_chunks), u64::from(c.entries()));
-                v.extend([
+                (Some([
                     (
                         self.rep_rows(),
                         CardSeat::Step,
@@ -1023,7 +1026,7 @@ impl PagedStep {
                         CardSeat::Step,
                         chunks * entries * slots * 2,
                     ),
-                ]);
+                ]), None)
             }
             None => {
                 // One row per window at its own window tid of the step's class
@@ -1033,15 +1036,15 @@ impl PagedStep {
                 let w = u64::from(self.extent.per_request().get());
                 let windows = u64::from(self.extent.requests().get());
                 use scratchy_triton_splice::WindowTable as W;
-                let window_tid = |r: u64, table: W| {
+                let window_tid = move |r: u64, table: W| {
                     scratchy_triton_splice::paged_window_of_class(
                         self.class.index(),
                         r as u32,
                         table,
                     )
                 };
-                for r in 0..windows {
-                    v.extend([
+                let rows = (0..windows).flat_map(move |r| {
+                    [
                         (
                             window_tid(r, W::PageTable),
                             CardSeat::Step,
@@ -1053,15 +1056,16 @@ impl PagedStep {
                             self.card_window_mask_elems() as u64 * 2,
                         ),
                         (window_tid(r, W::QueryRows), CardSeat::Step, sticks(w)),
-                    ]);
-                }
+                    ]
+                });
+                (None, Some(rows))
             }
-        }
+        };
         // The int32 zero first: its bytes are the pool's page count's for no pool, so it is placed
         // where no page count reaches, and `kv_row_pool` — the pool's pages long — is the last
         // placement of its segment, growing in place at the end.
-        if self.reads_kv_row_pool() {
-            v.extend([
+        let statics = self.reads_kv_row_pool().then(|| {
+            [
                 (
                     self.int32_zero(),
                     CardSeat::Static,
@@ -1072,9 +1076,11 @@ impl PagedStep {
                     CardSeat::Static,
                     self.card_kv_row_pool_bytes(),
                 ),
-            ]);
-        }
-        v
+            ]
+        });
+        head.chain(batch.into_iter().flatten())
+            .chain(windows.into_iter().flatten())
+            .chain(statics.into_iter().flatten())
     }
 
     /// The walk of a body sweeping `swept` slots at `per_request` width: the splice's

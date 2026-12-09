@@ -29,7 +29,7 @@ use tracing::{debug, info};
 use crate::cb_plan;
 use crate::pinned::{CardPinned, HostLead, HostLeadMut, card_pinned};
 use crate::runtime::{
-    BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ComputeWireBatch, DevAddr, HwError,
+    BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ChunkWindow, ClipWindows, ComputeWireBatch, DevAddr, HwError,
     PeerLink, ReadPeek, ReadSignal, Stream,
 };
 use crate::step_stage::{PinnedSlot, Seat, SlotCard, StagedStep, StepPack, StepView};
@@ -944,7 +944,7 @@ fn fill_zero_windows<'s>(
     what: &'s str,
 ) -> impl Iterator<Item = Result<()>> + 's {
     addr.windows(step)
-        .map(move |w| stream.fill_zero(&w).map_err(|e| anyhow!("{what}: {e}")))
+        .map(move |w| stream.fill_zero(w.addr()).map_err(|e| anyhow!("{what}: {e}")))
 }
 
 /// ⭐ THE PACED FILL'S SHARE — the fill bytes the ring submits per [`BOOT_WINDOW`] of bytes it
@@ -1087,12 +1087,18 @@ const BOOT_BUDGET_BYTES: usize = 48 << 20;
 const STAGE_THREADS: usize = 4;
 
 /// One window of a region, as the ring sends it: its single-chunk device window, and the
-/// region bytes it covers (`start .. start + len`). Minted only by [`BootRing::windows`], whose
-/// walk steps at [`BOOT_WINDOW`], so `len` never exceeds a ring buffer.
+/// region bytes it covers (`start .. start + len()`). Minted only by [`BootRing::windows`], whose
+/// walk steps at [`BOOT_WINDOW`], so `len()` never exceeds a ring buffer.
 struct RingWindow {
-    addr: DevAddr,
+    addr: ChunkWindow,
     start: usize,
-    len: usize,
+}
+
+impl RingWindow {
+    /// The window's bytes — its device window's extent.
+    fn len(&self) -> usize {
+        self.addr.extent()
+    }
 }
 
 /// ⭐ THE PINNED RING — [`RING_WINDOWS`] buffers of [`BOOT_WINDOW`] bytes: one of the card's boot
@@ -1149,13 +1155,8 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
         let mut start = 0usize;
         addr.windows(STEP)
             .map(|w| {
-                let len = w.total_size().as_u64() as usize;
-                let window = RingWindow {
-                    addr: w,
-                    start,
-                    len,
-                };
-                start += len;
+                let window = RingWindow { addr: w, start };
+                start += window.len();
                 window
             })
             .collect::<Vec<_>>()
@@ -1167,7 +1168,7 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
     /// send may be in flight. Its bytes are the last window's: the slot stream writes or zeroes
     /// every byte it sends ([`SlotStream`]).
     fn acquire(&mut self, w: &RingWindow) -> Result<usize> {
-        if self.at + w.len > BOOT_WINDOW.get() {
+        if self.at + w.len() > BOOT_WINDOW.get() {
             self.buf = (self.buf + 1) % RING_WINDOWS;
             self.at = 0;
             if self.in_flight[self.buf] {
@@ -1179,14 +1180,14 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
         }
         let k = self.buf * BOOT_WINDOW.get() + self.at;
         self.at = scratchy_target_spyre::lower_subtile_tape_to_superdsc::align128(
-            (self.at + w.len) as u64,
+            (self.at + w.len()) as u64,
         ) as usize;
         Ok(k)
     }
 
-    /// The span at `k`'s bytes for `w` — `w.len` of them.
+    /// The span at `k`'s bytes for `w` — `w.len()` of them.
     fn bytes_mut(&mut self, k: usize, w: &RingWindow) -> &mut [u8] {
-        &mut self.pin.pin.bytes_mut()[k..k + w.len]
+        &mut self.pin.pin.bytes_mut()[k..k + w.len()]
     }
 
     /// Send the span at `k` into `w`'s device window, its bytes from `written` on zeroed first:
@@ -1200,10 +1201,10 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
     ) -> Result<()> {
         self.bytes_mut(k, w)[written..].fill(0);
         self.stream
-            .h2d_pinned(self.pin.pin.lend(k..k + w.len), &w.addr)
+            .h2d_pinned(&w.addr, |len| self.pin.pin.lend(k..k + len))
             .map_err(|e| anyhow!("{what}: the boot window at byte {}: {e}", w.start))?;
         self.in_flight[k / BOOT_WINDOW] = true;
-        self.unpaced += w.len;
+        self.unpaced += w.len();
         while self.unpaced >= BOOT_WINDOW.get() {
             self.unpaced -= BOOT_WINDOW.get();
             self.pace.next().transpose()?;
@@ -1278,7 +1279,7 @@ impl<W: std::fmt::Display> SlotStream<W> {
         let mut p = offset;
         while p < offset + len {
             let (w, k, written) = match self.cur.take() {
-                Some((w, k, written)) if p < w.start + w.len => (w, k, written),
+                Some((w, k, written)) if p < w.start + w.len() => (w, k, written),
                 held => {
                     if let Some((w, k, written)) = held {
                         ring.send(k, &w, written, &self.what)?;
@@ -1288,7 +1289,7 @@ impl<W: std::fmt::Display> SlotStream<W> {
                         let w = self.windows.next().ok_or_else(|| {
                             anyhow!("{}: byte {p} lies past the region's last window", self.what)
                         })?;
-                        if p < w.start + w.len {
+                        if p < w.start + w.len() {
                             break w;
                         }
                     };
@@ -1297,7 +1298,7 @@ impl<W: std::fmt::Display> SlotStream<W> {
                 }
             };
             let at = p - w.start;
-            let n = (offset + len - p).min(w.len - at);
+            let n = (offset + len - p).min(w.len() - at);
             let out = &mut ring.bytes_mut(k, &w)[written..at + n];
             let (gap, out) = out.split_at_mut(at - written);
             gap.fill(0);
@@ -1865,6 +1866,9 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// This segment's device region is BORROWED from another session, so `seg_host` is NOT its
     /// authoritative shadow and must never be H2D'd over it.
     seg_aliased: [bool; NUM_SEGMENTS],
+    /// The windows this session's step sends and reads have cut from its segments, each cut once
+    /// ([`ClipWindows`]).
+    clips: ClipWindows,
     /// Declared BEFORE prepare: this session's own copy is dead on arrival (an alias will repoint
     /// it), so prepare gives it a 128 B placeholder and skips its staging and its H2D.
     seg_borrowed: [bool; NUM_SEGMENTS],
@@ -2280,6 +2284,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             read_ring: Vec::new(),
             read_ring_free: Vec::new(),
             seg_aliased: [false; NUM_SEGMENTS],
+            clips: ClipWindows::default(),
             seg_borrowed: [false; NUM_SEGMENTS],
             bound: BTreeMap::new(),
             weight_ids: BTreeSet::new(),
@@ -5085,12 +5090,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// `card` takes the latch of this card's LAST send: the stream retires its transfers in order,
     /// so that one firing is every send of this card out of the slot having executed — the slot's
     /// quiet point ([`crate::step_stage::StepStage::quiet`]). The sends ahead of it carry no latch
-    /// of their own ([`Stream::h2d_on_compute`]). Each piece is one chunk of its region, cut by
-    /// [`DevAddr::clip`] and lent at exactly its length, so an enqueue is refused only by a dead
-    /// stream (the scheduler reports every later failure through the op's completion), and a dead
-    /// stream is the quiet point's escape.
+    /// of their own ([`Stream::h2d_on_compute`]). Each piece is one chunk of its region (a
+    /// [`ChunkWindow`], cut by [`DevAddr::clip`]) and the door lends the slot's bytes at its
+    /// extent, so no pairing is left to refuse: an enqueue fails only on a dead stream (the
+    /// scheduler reports every later failure through the op's completion), and a dead stream is
+    /// the quiet point's escape.
     fn refill_activations(
-        &self,
+        &mut self,
         step: &StagedStep<'_, 'a, T>,
         card: &mut SlotCard<T>,
         d: &Diag,
@@ -5108,10 +5114,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // The runs arrive in the order they land on the card — the pack's layout
         // ([`crate::step_stage::StepPack::pack`], the only maker of a step's view) — so runs that
         // touch on the card are neighbours here.
-        let sent_runs = || {
-            step.runs_for(self.tp_identity())
-                .filter(|r| !self.seg_aliased[r.seg.get()])
-        };
+        let me = self.tp_identity();
+        let aliased = &self.seg_aliased;
+        let sent_runs = || step.runs_for(me).filter(|r| !aliased[r.seg.get()]);
         if d.phase_time {
             for r in sent_runs() {
                 eprintln!(
@@ -5148,27 +5153,23 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             let addr = self.seg_addr[i]
                 .as_ref()
                 .ok_or_else(|| anyhow!("preamble: seg{i} has no region"))?;
-            // ⭐ CHUNK-CLIPPED ([`DevAddr::clip`]): no run ever crosses a chunk boundary on the
-            // wire.
-            for (piece, win) in addr.clip(lo..hi) {
-                let src = step.lend(
-                    card,
-                    from + (piece.start - lo) as usize,
-                    (piece.end - piece.start) as usize,
-                );
-                if let Some((i, src, win)) = ahead.replace((i, src, win)) {
+            // ⭐ CHUNK-CLIPPED ([`DevAddr::clip`], cut once per span by [`ClipWindows`]): no run
+            // ever crosses a chunk boundary on the wire.
+            for (piece, win) in self.clips.clip(addr, lo..hi) {
+                let at = from + (piece.start - lo) as usize;
+                if let Some((i, at, win)) = ahead.replace((i, at, win.clone())) {
                     stream
-                        .h2d_on_compute(src, &win)
+                        .h2d_on_compute(&win, |len| step.lend(card, at, len))
                         .map_err(|e| anyhow!("preamble H2D seg{i} window: {e}"))?;
                 }
                 sends += 1;
             }
             sent[i] += hi - lo;
         }
-        if let Some((i, src, win)) = ahead {
+        if let Some((i, at, win)) = ahead {
             card.record(
                 stream
-                    .h2d_on_compute_signaled(src, &win)
+                    .h2d_on_compute_signaled(&win, |len| step.lend(card, at, len))
                     .map_err(|e| anyhow!("preamble H2D seg{i} window: {e}"))?,
             );
         }
@@ -5742,13 +5743,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         let stream = self.card.launches();
         let ring = &mut self.read_ring[slot];
         let mut done = None;
-        for (piece, win) in addr.clip(a..b) {
+        for (piece, win) in self.clips.clip(addr, a..b) {
             done = Some(
                 stream
-                    .d2h_on_compute_signaled(
-                        ring.lend_mut((piece.start - a) as usize..(piece.end - a) as usize),
-                        &win,
-                    )
+                    .d2h_on_compute_signaled(win, |len| {
+                        let at = (piece.start - a) as usize;
+                        ring.lend_mut(at..at + len)
+                    })
                     .map_err(|e| anyhow!("read_tensor_raw({id}) D2H: {e}"))?,
             );
         }
@@ -6939,9 +6940,8 @@ mod tests {
                     at: bundle::FlitOffset::mint(offset),
                     src: crate::step_stage::StepSource::F16(&ieee_vals[..2 * n]),
                 };
-                (placed, crate::step_stage::Seat::Every)
-            })
-            .collect();
+                (placed, crate::step_stage::Seat::<W>::Every)
+            });
         pack.pack(binds).expect("mmap of the slot");
         let view = pack.view();
         let runs: Vec<_> = view.runs_for(None).collect();

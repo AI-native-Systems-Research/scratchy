@@ -86,14 +86,21 @@ fn pack_binds<T: ktir_superdsc::collective::Tp>(
     let own = seeds
         .iter()
         .map(|(e, id, me, words)| (*e, *id, StepSource::Words(words), Seat::Own(*me)));
-    let mut binds = Vec::new();
-    for (e, id, src, seat) in every.chain(own) {
-        if let Some(placed) = e.place_step(id, src)? {
-            binds.push((placed, seat));
-        }
-    }
-    pack.pack(binds)
-        .map_err(|e| anyhow!("the step stage: growing the slot: {e}"))?;
+    // The first bind that cannot be placed ends the walk, and the step with it.
+    let mut unplaced = Ok(());
+    let binds = every
+        .chain(own)
+        .map_while(|(e, id, src, seat)| match e.place_step(id, src) {
+            Ok(placed) => Some(placed.map(|placed| (placed, seat))),
+            Err(err) => {
+                unplaced = Err(err);
+                None
+            }
+        })
+        .flatten();
+    let grown = pack.pack(binds);
+    unplaced?;
+    grown.map_err(|e| anyhow!("the step stage: growing the slot: {e}"))?;
     if std::env::var_os("SCRATCHY_SDSC_PHASE_TIME").is_some() {
         let elems: usize = b
             .tables
@@ -136,16 +143,14 @@ impl<T: ktir_superdsc::collective::World> StepLanding<T> {
     /// walks the ranks taking each one's own submit, so the landing is
     /// one-per-card BY TYPE and no caller can build it of the wrong length or
     /// order.
-    fn mint(landed: Vec<(ForwardLatch, f64)>) -> Self {
-        let mut submits = landed.into_iter();
-        Self {
-            forwards: PerRank::from_fn(|_| {
+    fn mint(submits: &mut dyn Iterator<Item = Result<ForwardLatch>>) -> Result<Self> {
+        Ok(Self {
+            forwards: PerRank::try_from_fn(|_| {
                 submits
                     .next()
                     .expect("each_parallel answers one submit per rank")
-                    .0
-            }),
-        }
+            })?,
+        })
     }
 
     /// The lead card's (rank 0's) forward latch — a readless step's queue-arm form: the
@@ -755,6 +760,17 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         with: &mut PerRank<T, C>,
         f: impl Fn(&mut Executor<'a, 'c, T>, &mut C) -> Result<R> + Sync,
     ) -> Result<Vec<R>> {
+        self.each_parallel_into(with, f, |out| out.collect())
+    }
+
+    /// [`Self::each_parallel_with`], its rank-ordered results handed to `into` as they stand
+    /// instead of gathered: a step's landing takes them straight into its per-rank form.
+    fn each_parallel_into<C: Send, R: Send, X>(
+        &mut self,
+        with: &mut PerRank<T, C>,
+        f: impl Fn(&mut Executor<'a, 'c, T>, &mut C) -> Result<R> + Sync,
+        into: impl FnOnce(&mut dyn Iterator<Item = Result<R>>) -> Result<X>,
+    ) -> Result<X> {
         use ktir_superdsc::collective::World;
         let f = &f;
         let named = move |r: ktir_superdsc::collective::Rank<T>, out: Result<R>| {
@@ -772,8 +788,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
             let host = e.card_host();
             (host, move || named(r, f(e, c)))
         });
-        crate::host_thread::lend_each(|| named(Rank::<T>::of::<0>(), f(lead, lead_with)), peers)?
-            .collect()
+        into(&mut crate::host_thread::lend_each(
+            || named(Rank::<T>::of::<0>(), f(lead, lead_with)),
+            peers,
+        )?)
     }
 
     /// ⭐⭐⭐⭐⭐ WHICH BODY THE NEXT LAUNCH AT `start` WILL RUN, and what it declares — see
@@ -824,21 +842,29 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         // ⭐ EVERY CARD'S DOORBELL BEFORE ANY WAIT — this door waits on nothing, so the ranks' steps
         // are all in flight together and their collectives meet on the cards.
         let t0 = std::time::Instant::now();
-        let landed = self.each_parallel_with(cards, |e, card| {
-            let landed = e.submit_step(
-                step,
-                card,
-                NewTokens(n_new as i64),
-                SeqPos(seq_pos as i64),
-                form,
-            )?;
-            Ok((landed, t0.elapsed().as_secs_f64() * 1e3))
-        })?;
-        if std::env::var_os("SCRATCHY_SDSC_RB_TIME").is_some() {
-            let at = landed.iter().map(|(_, ms)| *ms).collect::<Vec<_>>();
-            eprintln!("[sdsc-submit] step {seq_pos}: rank submits done at {at:.2?} ms");
-        }
-        Ok((bind, StepLanding::mint(landed)))
+        let rb_time = std::env::var_os("SCRATCHY_SDSC_RB_TIME").is_some();
+        let landing = self.each_parallel_into(
+            cards,
+            |e, card| {
+                let landed = e.submit_step(
+                    step,
+                    card,
+                    NewTokens(n_new as i64),
+                    SeqPos(seq_pos as i64),
+                    form,
+                )?;
+                if rb_time {
+                    eprintln!(
+                        "[sdsc-submit] step {seq_pos}: rank {:?} submit done at {:.2} ms",
+                        e.tp_identity().map(|r| r.get()),
+                        t0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+                Ok(landed)
+            },
+            StepLanding::mint,
+        )?;
+        Ok((bind, landing))
     }
 
     /// ⭐ THE LEAD CARD'S STEP QUEUE — the submission-order cadence over the launch stream's
