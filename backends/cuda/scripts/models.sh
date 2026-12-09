@@ -2,7 +2,7 @@
 # fetched and checked, both engines' server flags, the bench client's flags, vLLM's version,
 # scratchy's Cargo features and runtime image, the France request and the matrix's shape. Sourced
 # by e2e.sh, nsys.sh and matrix.sh in the pod (as /work/models.sh, which drive.sh copies in), and by
-# start.sh, chain.sh and images.sh on the driver.
+# start.sh, chain.sh and images.sh on the driver (and by drive.sh, in a subshell, for matrix_args).
 # shellcheck shell=bash
 
 # Exports REPO and REV (the checkpoint and its pinned revision), STEM (scratchy's model feature) and
@@ -70,6 +70,21 @@ MATRIX_VFLAGS="$VFLAGS --tokenizer $VLLM_TOKENIZER"; export MATRIX_VFLAGS
 # and a queued row (above it) only up to QUEUED_ROWS_MAX, past which it only measures the queue,
 # for hours.
 row_runs() { [ "$1" -le "$2" ] || [ "$1" -le "$QUEUED_ROWS_MAX" ]; }
+# Whether matrix.sh's arguments $@ are valid, and why not on stdout: an optional `smoke` first
+# (which names at least one cell and runs without BASE), then cells C:IN, each in the matrix's
+# shape, so no off-matrix file is ever written. drive.sh checks them before it creates the pod.
+matrix_args() {
+  local cell
+  if [ "$1" = smoke ]; then
+    shift
+    [ $# -gt 0 ] || { echo "smoke names at least one cell C:IN"; return 1; }
+    [ -z "$BASE" ] || { echo "smoke serves SHA alone: unset BASE"; return 1; }
+  fi
+  for cell in "$@"; do
+    [[ " $MATRIX_CONC " == *" ${cell%%:*} "* && " $MATRIX_IN " == *" ${cell#*:} "* && $cell == *:* ]] ||
+      { echo "cell $cell is not C:IN with C in ($MATRIX_CONC) and IN in ($MATRIX_IN)"; return 1; }
+  done
+}
 # The bench client's flags against either server: random prompts of $1 tokens, $2 output tokens each
 # (--ignore-eos), $3 requests in flight, all sent at once, greedy, seed 0, the tokenizer the
 # checkpoint at $CK. Every caller adds its own --num-prompts (and --save-result).

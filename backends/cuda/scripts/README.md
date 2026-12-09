@@ -61,6 +61,7 @@ NAMESPACE=… SHA=… SCRATCHY_IMAGE_REPO=… ./start.sh s1 scratchy 27b 1    # 
 SHA=… SCRATCHY_IMAGE_REPO=… ./images.sh
 NAMESPACE=… REPO_URL=… SHA=… MODEL=gemma ./drive.sh scratchy-cuda-nsys-gemma nsys.sh pins/gemma-4-26b-a4b-it.txt [IN OUT [host]]
 NAMESPACE=… REPO_URL=… SHA=… [BASE=…] MODEL=35b ./drive.sh scratchy-cuda-matrix-35b matrix.sh pins/qwen3.6-35b-a3b.txt [C:IN ...]
+NAMESPACE=… REPO_URL=… SHA=… MODEL=27b ./drive.sh scratchy-cuda-smoke-27b matrix.sh pins/qwen3.8-27b.txt smoke C:IN [C:IN ...]
 ```
 
 1. `kernels.sh`, the GPU suite at `SHA`: the build, the ThunderKittens source check, ptxas over
@@ -139,7 +140,7 @@ the cell when `row_runs C L`: `C <= L`, or `C <= QUEUED_ROWS_MAX` (16). A row ab
 queued, and past 16 a queued cell takes hours and measures only the queue. A cell is 2 warm-up
 requests, then max(4 x `C`, 40) requests of `MATRIX_OUT` (256) output tokens, each call under
 `timeout 3600`, through `bench_args` and B's client for every server. The arguments `C:IN` (each in
-the matrix's shape, or the run stops) run only those cells, for a PR's check (for example `1:1024
+the matrix's shape, or `drive.sh` creates no pod and the run never starts) run only those cells, still on both engines twice, for a PR's check (for example `1:1024
 16:1024 64:1024`); none runs them all. Its files, all in `results/`, begin `matrix-` or are the
 `mem-`, `server-` or `server-info-` record of a `matrix-` tag, so a model's matrix folder merges
 with its `e2e.sh` folder:
@@ -148,6 +149,20 @@ with its `e2e.sh` folder:
 - `server-info-matrix-scr-<a|b>-r<n>.json`: the raw `/server_info` answer behind each `SEQS` line;
 - `mem-<tag>.csv`/`.json` and `server-<tag>.json` per server, as in `e2e.sh`;
 - `matrix-gpu-bus.txt`, `matrix-vllm-versions.txt`, `matrix-gpu-hygiene.txt`.
+
+`matrix.sh smoke C:IN [C:IN ...]`, the smoke run, answers one question on the H100 with the least
+GPU time, between the CPU checks and a full matrix: one model, `SHA`'s server alone (no `BASE`),
+once, at the named cells only, with no vLLM (no pip install, no tokenizer directory, no server).
+Each cell runs exactly as in the full run (the same checkpoint, server flags, client, warm-ups,
+request count and `row_runs`), so a smoke cell is the same measurement as one repetition of the matrix's. For a
+batching change name `1:128 16:128`; add `1:7936` for anything that depends on the context length.
+`drive.sh` checks the arguments before it creates the pod (`models.sh`'s `matrix_args`): `smoke`
+first, at least one cell, every cell in the matrix's shape, and `BASE` unset; anything else exits 2
+with no pod. Its files begin `smoke-` (`smoke-scr-b-r1-c<C>-<IN>-256.json`, `smoke-gpu-bus.txt`,
+`smoke-gpu-hygiene.txt`) or are the `mem-`, `server-` or `server-info-` record of the
+`smoke-scr-b-r1` tag, so the site's importer reads none of them: a smoke never updates the
+published matrix, and vLLM's side of a question still needs the full run. Its verdict is the
+`SMOKE` line; `drive.sh` prints it, then `GPU_HELD`, after the pod is deleted.
 
 `Dockerfile` builds the scratchy runtime image from that binary: `nvidia/cuda:12.9.1-base-ubuntu22.04`
 plus `COPY cuda`, amd64, one image per model (the model is fixed when the binary is compiled).
@@ -183,6 +198,14 @@ Every step appends to the pod's `/logs/exits.txt`, copied to `logs/<pod>/exits.t
   timed out, saved no result or saved `failed` above 0; the run goes on. For a cell that left no
   file it is the only record. The site refuses a folder holding a result with failed requests:
   run that model again, or remove the file on purpose;
+- `SMOKE PASS cells=<n> elapsed_s=<s>` or `SMOKE FAIL, no CELL line for: <C:IN ...>, cells=<n>
+  elapsed_s=<s>` (`matrix.sh smoke`): the
+  smoke's verdict, a PASS only when every cell asked for has its `CELL` line (a `NOT RUN` or `WARN`
+  cell has none), and the script's seconds from its start; a smoke that stopped first has none, and
+  `drive.sh` writes `SMOKE FAIL, no verdict: <its STOP line>` instead;
+- `GPU_HELD <s>s <pod>` (`drive.sh`, a smoke only): the seconds from `kubectl apply` to the pod's
+  deletion, its scheduling and image pull included, so an upper bound on the GPU time the smoke
+  used. A `drive.sh` that exits early (the pod never Ready, the pod gone, Ctrl-C) writes none;
 - `TAPE <side> <sha256>|missing` and `TAPES A vs B: equal|differ|not compared` (`e2e.sh`): each
   side's `TAPE_DUMP_ALL` hash from `tape_dump` (`/logs/tape-<side>.log`), and whether they match;
   `CUDA SOURCE A vs B: same|changed`: whether `backends/cuda` outside `scripts/` (the kernels and

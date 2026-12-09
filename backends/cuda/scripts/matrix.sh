@@ -1,7 +1,7 @@
 #!/bin/bash
 # One FP8 model's concurrency x prompt-length matrix, scratchy against vLLM on ONE GPU (pod-side; run
 # through drive.sh, README.md):
-#   MODEL=27b|35b|gemma REPO_URL=… SHA=… [BASE=…] ./drive.sh scratchy-cuda-matrix-35b matrix.sh pins/qwen3.6-35b-a3b.txt [C:IN ...]
+#   MODEL=27b|35b|gemma REPO_URL=… SHA=… [BASE=…] ./drive.sh scratchy-cuda-matrix-35b matrix.sh pins/qwen3.6-35b-a3b.txt [smoke] [C:IN ...]
 #   1. the checkpoint at its pinned revision, its files checked against the pin's sha256s, and vLLM's
 #      tokenizer directory (models.sh's vllm_tokenizer); vLLM's pip in the background, finished
 #      before the first server;
@@ -20,6 +20,11 @@
 # server_stop): GPU hygiene, GPU memory every 200 ms (mem-<tag>.csv/.json), its start and ready
 # times (server-<tag>.json). Every file in /results begins matrix-, or is the mem-, server- or
 # server-info- record of a matrix- tag, so this folder merges with e2e.sh's. MATRIX_DONE at the end.
+# `smoke` first, then at least one cell, is the smoke run: SHA's server alone (no BASE), once, at
+# those cells, through the same cell and server steps, and no vLLM (no pip, no tokenizer directory,
+# no server). Its files begin smoke- (or are the mem-, server- or server-info- record of a smoke-
+# tag), never a matrix round's. Its verdict, SMOKE PASS or SMOKE FAIL, passes only when every cell
+# asked for has its CELL line.
 set -o pipefail
 mkdir -p /logs /work /results /ck
 [ -f /work/env.sh ] && . /work/env.sh
@@ -33,11 +38,9 @@ DONE=MATRIX_DONE
 model_pins "$MODEL" || stop "MODEL must be 27b, 35b or gemma"
 CK=/ck/$MODEL
 [ -n "$EPOCHREALTIME" ] || stop "bash 5 (EPOCHREALTIME) is needed for the timings"
-# The cells asked for, each in the matrix's shape, so no off-matrix file is ever written.
-for cell in "$@"; do
-  [[ " $MATRIX_CONC " == *" ${cell%%:*} "* && " $MATRIX_IN " == *" ${cell#*:} "* && $cell == *:* ]] ||
-    stop "cell $cell is not C:IN with C in ($MATRIX_CONC) and IN in ($MATRIX_IN)"
-done
+# The mode and the cells asked for (models.sh's matrix_args, which drive.sh ran before the pod).
+why=$(matrix_args "$@") || stop "$why"
+MODE=matrix; [ "$1" = smoke ] && { MODE=smoke; shift; }
 PICK=${*:+ $* }
 
 # One cell on the running server: $1 its tag, $2 the concurrency, $3 the prompt length.
@@ -90,12 +93,12 @@ server() {
 apt_setup python3 python3-venv python3-pip
 rustup_setup
 run env sh -c 'nvidia-smi; nvcc --version; rustc --version'
-nvidia-smi --query-gpu=pci.bus_id,name,uuid,clocks.max.sm --format=csv,noheader > /results/matrix-gpu-bus.txt
-cat /results/matrix-gpu-bus.txt | tee -a /logs/exits.txt
+nvidia-smi --query-gpu=pci.bus_id,name,uuid,clocks.max.sm --format=csv,noheader > /results/$MODE-gpu-bus.txt
+cat /results/$MODE-gpu-bus.txt | tee -a /logs/exits.txt
 gpu_clean "pod start" || stop "GPU busy at pod start"
-vllm_pip_start
+[ $MODE = smoke ] || vllm_pip_start
 ckpt_setup
-run vllm-tokenizer vllm_tokenizer || stop "vLLM's tokenizer directory"
+[ $MODE = smoke ] || run vllm-tokenizer vllm_tokenizer || stop "vLLM's tokenizer directory"
 
 # ── build SHA (side B) and, with BASE, BASE (side A) in a second worktree ─
 clone_at "$SHA" "$BASE"
@@ -108,17 +111,30 @@ cd /work || stop "no /work"
 # One client for every server, B's: side A's server differs from B's by the server alone.
 CLIENT=/root/pr/backends/cuda/target/release/cuda
 # vLLM's install finishes before any server, so its pip never shares the host with a measured cell.
-vllm_pip_wait
-/opt/vllm/bin/pip list 2>/dev/null | grep -i -E '^(vllm|torch|transformers) ' > /results/matrix-vllm-versions.txt
+if [ $MODE = matrix ]; then
+  vllm_pip_wait
+  /opt/vllm/bin/pip list 2>/dev/null | grep -i -E '^(vllm|torch|transformers) ' > /results/matrix-vllm-versions.txt
+fi
 
-# ── scratchy, a fresh server per repetition, then vLLM in the same pod, twice ─
-for rn in 1 2; do
+# ── scratchy, a fresh server per repetition, then vLLM in the same pod, twice (a smoke: B once) ─
+REPS="1 2"; [ $MODE = smoke ] && REPS=1
+for rn in $REPS; do
   for s in $SIDES; do
-    server matrix-scr-${s%%:*}-r$rn scratchy 360 ${s#*:}/backends/cuda/target/release/cuda serve $CK $MATRIX_SFLAGS
+    tag=$MODE-scr-${s%%:*}-r$rn
+    server $tag scratchy 360 ${s#*:}/backends/cuda/target/release/cuda serve $CK $MATRIX_SFLAGS
   done
 done
-for rn in 1 2; do
-  server matrix-vllm-r$rn vllm 480 env PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK $MATRIX_SFLAGS $MATRIX_VFLAGS
-done
-cp /logs/gpu-hygiene.txt /results/matrix-gpu-hygiene.txt
+if [ $MODE = matrix ]; then
+  for rn in 1 2; do
+    server matrix-vllm-r$rn vllm 480 env PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK $MATRIX_SFLAGS $MATRIX_VFLAGS
+  done
+else
+  # A cell asked for and skipped (NOT RUN), failed (WARN) or missing has no CELL line on the smoke's
+  # one server ($tag, the loop's): the smoke fails.
+  miss=""
+  for cell in "$@"; do grep -q "^CELL $tag c=${cell%%:*} in=${cell#*:} " /logs/exits.txt || miss+=" $cell"; done
+  verdict=PASS; [ -z "$miss" ] || verdict="FAIL, no CELL line for:$miss,"
+  echo "SMOKE $verdict cells=$# elapsed_s=$SECONDS" | tee -a /logs/exits.txt
+fi
+cp /logs/gpu-hygiene.txt /results/$MODE-gpu-hygiene.txt
 echo MATRIX_DONE >> /logs/exits.txt
