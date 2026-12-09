@@ -58,7 +58,9 @@ pub(crate) fn allocations<R>(f: impl FnOnce() -> R) -> (R, u64) {
 #[cfg(test)]
 mod tests {
     use super::allocations;
-    use scratchy_core_common::{KvBlockTokens, Request, RequestId, SamplingParams};
+    use scratchy_core_common::{
+        EngineCoreOutputs, KvBlockTokens, Request, RequestId, SamplingParams,
+    };
     use scratchy_core_config::{SchedulerConfig, SchedulerPolicy};
     use scratchy_serving_engine::engine_core::{EngineCore, EngineCoreConfig};
     use scratchy_serving_engine::executor::NoopExecutor;
@@ -110,35 +112,38 @@ mod tests {
         engine
     }
 
-    /// A steady decode step's `finalize_step` allocates the outputs it hands its client — one
-    /// list, and each request's new tokens (a request's id is a `Copy` value, never a heap string)
-    /// — and nothing else but its requests' own growing histories, which double: on the steps where
-    /// they do, every request of the batch grows at once (#1269).
+    /// A steady decode step's `finalize_step_into` writes its outputs over the ones the step
+    /// before it handed out and got back — their list, and each request's token list (a request's
+    /// id is a `Copy` value, never a heap string) — and allocates nothing but its requests' own
+    /// growing histories, which double: on the steps where they do, every request of the batch
+    /// grows at once (#1269).
     #[test]
-    fn a_decode_step_finalizes_into_its_outputs_alone() {
+    fn a_decode_step_finalizes_into_the_outputs_handed_back() {
         let mut engine = engine();
         let mut executor = engine.take_executor().expect("an executor");
-        let mut step = |engine: &mut EngineCore| {
+        let mut outputs = EngineCoreOutputs::default();
+        let mut step = |engine: &mut EngineCore, outputs: &mut EngineCoreOutputs| {
             let sched = engine.schedule_next().expect("decoding");
             let out = executor.execute_model(&sched).expect("the noop executes");
-            allocations(|| engine.finalize_step(&sched, &out))
+            allocations(|| {
+                (engine.finalize_step_into(&sched, &out, outputs))
+                    .map(|outputs| outputs.outputs.len())
+            })
         };
         // Through the prefill, into steady decode.
         for _ in 0..4 {
-            step(&mut engine);
+            step(&mut engine, &mut outputs);
         }
-        let outputs = (1 + BATCH) as u64;
         let steps: Vec<u64> = (0..64)
             .map(|_| {
-                let (step_outputs, n) = step(&mut engine);
-                let step_outputs = step_outputs.expect("every request decodes a token");
-                assert_eq!(step_outputs.outputs.len(), BATCH);
+                let (step_outputs, n) = step(&mut engine, &mut outputs);
+                assert_eq!(step_outputs, Some(BATCH), "every request decodes a token");
                 n
             })
             .collect();
-        assert_eq!(steps.iter().min(), Some(&outputs), "per step: {steps:?}");
+        assert_eq!(steps.iter().min(), Some(&0), "per step: {steps:?}");
         for n in &steps {
-            assert_eq!((n - outputs) % BATCH as u64, 0, "per step: {steps:?}");
+            assert_eq!(n % BATCH as u64, 0, "per step: {steps:?}");
         }
     }
 }

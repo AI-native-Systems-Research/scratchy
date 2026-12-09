@@ -98,6 +98,10 @@ pub struct EngineCore {
     pipelines_speculative: bool,
     /// Steps scheduled leading ([`SpecPipeline::leads`]) and not yet finalized or abandoned.
     leading: usize,
+    /// The token lists of the outputs a finalized step was handed back ([`Self::finalize_step_into`]),
+    /// emptied, for the next step's outputs to fill: a steady step writes each request's tokens
+    /// into a list the step before it wrote, and allocates none.
+    spent_token_ids: Vec<Vec<u32>>,
 }
 
 /// Configuration for creating an EngineCore.
@@ -398,6 +402,7 @@ impl EngineCore {
             head_drafts,
             pipelines_speculative: false,
             leading: 0,
+            spent_token_ids: Vec::new(),
         }
     }
 
@@ -733,15 +738,30 @@ impl EngineCore {
             .is_some_and(|gate| sched.num_scheduled_tokens.len() > gate || chunks);
     }
 
-    /// Post-execution processing: update state from model output, process
-    /// aborts, run ngram proposer, and attach scheduler stats.
-    ///
-    /// Used by both the sync `step()` path and the async scheduling path.
+    /// [`Self::finalize_step_into`] a list of its own, for a caller with none to hand back.
     pub fn finalize_step(
         &mut self,
         scheduler_output: &SchedulerOutput,
         model_output: &ModelRunnerOutput,
     ) -> StepOutputs {
+        let mut outputs = EngineCoreOutputs::default();
+        (self.finalize_step_into(scheduler_output, model_output, &mut outputs))
+            .is_some()
+            .then_some(outputs)
+    }
+
+    /// Post-execution processing: update state from model output, process
+    /// aborts, run ngram proposer, and attach scheduler stats — written over `outputs`, the
+    /// outputs a step before this one handed out, handed back: this step's tokens land in their
+    /// token lists. `None` when the step produced nothing for its client.
+    ///
+    /// Used by both the sync `step()` path and the async scheduling path.
+    pub fn finalize_step_into<'o>(
+        &mut self,
+        scheduler_output: &SchedulerOutput,
+        model_output: &ModelRunnerOutput,
+        outputs: &'o mut EngineCoreOutputs,
+    ) -> Option<&'o EngineCoreOutputs> {
         self.end_lead(scheduler_output);
         // 1. Snapshot scheduler stats BEFORE processing outputs (which frees
         //    blocks for finished requests). This gives an accurate view of
@@ -761,7 +781,7 @@ impl EngineCore {
         self.process_aborts_queue();
 
         // 3. Update scheduler state and build outputs.
-        let mut outputs = self.update_from_output(scheduler_output, model_output);
+        let opened = self.update_from_output(scheduler_output, model_output, outputs);
 
         // 4. Propose speculative draft tokens for running requests via
         //    the Proposer trait. Two impls today: NgramProposer (CPU
@@ -871,11 +891,10 @@ impl EngineCore {
         // 6. Attach pre-captured scheduler stats to outputs.
         let mut stats = stats;
         stats.spec_decode_stats = spec_decode_stats;
-        if let Some(engine_outputs) = &mut outputs {
-            engine_outputs.scheduler_stats = Some(stats);
-        }
-
-        outputs
+        opened.then(|| {
+            outputs.scheduler_stats = Some(stats);
+            &*outputs
+        })
     }
 
     /// Update the scheduler state from model output and build engine outputs.
@@ -885,25 +904,36 @@ impl EngineCore {
     /// 1. Append new tokens to each request's state in the scheduler.
     /// 2. Check stop criteria (max_tokens, EOS, stop_token_ids).
     /// 3. Finish requests that hit a stop condition.
+    ///
+    /// Written over `outputs`, the outputs handed back ([`Self::finalize_step_into`]); whether the
+    /// step produced any for its client.
     fn update_from_output(
         &mut self,
         scheduler_output: &SchedulerOutput,
         model_output: &ModelRunnerOutput,
-    ) -> StepOutputs {
-        let timestamp = self.timestamp();
-        let mut client_outputs: StepOutputs = None;
+        outputs: &mut EngineCoreOutputs,
+    ) -> bool {
+        let EngineCoreOutputs {
+            engine_index,
+            outputs: list,
+            timestamp,
+            scheduler_stats,
+        } = outputs;
+        // Each output handed back gives up its token list, emptied, for one of this step's to fill.
+        let spent = list.drain(..).map(|output| {
+            let mut ids = output.new_token_ids;
+            ids.clear();
+            ids
+        });
+        self.spent_token_ids.extend(spent);
+        *engine_index = self.engine_index;
+        *timestamp = self.timestamp();
+        *scheduler_stats = None;
         // At most one output per scheduled request and one per request the schedule finished: the
-        // whole step's outputs in one allocation.
-        let (engine_index, capacity) = (
-            self.engine_index,
+        // whole step's outputs in the one list, the step before's.
+        list.reserve(
             scheduler_output.num_scheduled_tokens.len() + scheduler_output.finished_req_ids.len(),
         );
-        let opened = || EngineCoreOutputs {
-            engine_index,
-            outputs: Vec::with_capacity(capacity),
-            timestamp,
-            scheduler_stats: None,
-        };
         let mut finished_ids: Vec<(RequestId, RequestStatus)> = Vec::new();
 
         // ⛔ BUT A SNAPSHOT THE WORKER COULD NOT READ BACK FROM DISK HOLDS NOTHING. No request ran on
@@ -960,7 +990,7 @@ impl EngineCore {
 
                 let output = EngineCoreOutput {
                     request_id: req_id,
-                    new_token_ids: Vec::new(),
+                    new_token_ids: self.token_list(&[]),
                     finish_reason: Some(FinishReason::Stop),
                     stop_reason: None,
                     // Pooling requests surface no token usage, so a cache count
@@ -972,10 +1002,7 @@ impl EngineCore {
                     pooler_output: pooler_vec,
                 };
 
-                client_outputs
-                    .get_or_insert_with(opened)
-                    .outputs
-                    .push(output);
+                list.push(output);
                 continue;
             }
 
@@ -1102,7 +1129,7 @@ impl EngineCore {
             // Build the output for this request.
             let output = EngineCoreOutput {
                 request_id: req_id,
-                new_token_ids: new_token_ids_slice.to_vec(),
+                new_token_ids: self.token_list(new_token_ids_slice),
                 finish_reason,
                 stop_reason,
                 num_cached_tokens,
@@ -1112,10 +1139,7 @@ impl EngineCore {
                 pooler_output: None,
             };
 
-            client_outputs
-                .get_or_insert_with(opened)
-                .outputs
-                .push(output);
+            list.push(output);
         }
 
         // Finish requests that hit stop criteria.
@@ -1124,32 +1148,39 @@ impl EngineCore {
         }
 
         // Include already-finished request IDs from the scheduler (e.g. aborts).
-        if !scheduler_output.finished_req_ids.is_empty() {
-            let engine_outputs = client_outputs.get_or_insert_with(opened);
-
-            for &req_id in &scheduler_output.finished_req_ids {
-                // Only add if not already included from the loop above.
-                if !finished_ids.iter().any(|&(id, _)| id == req_id) {
-                    engine_outputs.outputs.push(EngineCoreOutput {
-                        request_id: req_id,
-                        new_token_ids: Vec::new(),
-                        finish_reason: Some(FinishReason::Stop),
-                        stop_reason: None,
-                        // Abort/finish-only output: carries no tokens, so it never
-                        // backs a usage response. If the request ever produced a
-                        // token, the real count already arrived on that output and
-                        // the API layer keeps it (its `> 0` guard is sticky).
-                        num_cached_tokens: 0,
-                        events: None,
-                        new_logprobs: None,
-                        new_prompt_logprobs: None,
-                        pooler_output: None,
-                    });
-                }
+        for &req_id in &scheduler_output.finished_req_ids {
+            // Only add if not already included from the loop above.
+            if !finished_ids.iter().any(|&(id, _)| id == req_id) {
+                let new_token_ids = self.token_list(&[]);
+                list.push(EngineCoreOutput {
+                    request_id: req_id,
+                    new_token_ids,
+                    finish_reason: Some(FinishReason::Stop),
+                    stop_reason: None,
+                    // Abort/finish-only output: carries no tokens, so it never
+                    // backs a usage response. If the request ever produced a
+                    // token, the real count already arrived on that output and
+                    // the API layer keeps it (its `> 0` guard is sticky).
+                    num_cached_tokens: 0,
+                    events: None,
+                    new_logprobs: None,
+                    new_prompt_logprobs: None,
+                    pooler_output: None,
+                });
             }
         }
 
-        client_outputs
+        // A step that finished requests answers its client, its stats with it, even when each one
+        // already has its output above.
+        !list.is_empty() || !scheduler_output.finished_req_ids.is_empty()
+    }
+
+    /// `ids`, in a token list a finalized step handed back ([`Self::spent_token_ids`]), or a new one
+    /// once none is left.
+    fn token_list(&mut self, ids: &[u32]) -> Vec<u32> {
+        let mut list = self.spent_token_ids.pop().unwrap_or_default();
+        list.extend_from_slice(ids);
+        list
     }
 
     /// Check stop criteria for a request given its newly generated tokens.
@@ -1724,8 +1755,9 @@ mod tests {
                 failed_fills: Vec::new(),
             };
 
-            let outputs = engine.update_from_output(&scheduler_output, &model_output);
-            let req_out = &outputs.as_ref().unwrap().outputs[0];
+            let mut outputs = EngineCoreOutputs::default();
+            assert!(engine.update_from_output(&scheduler_output, &model_output, &mut outputs));
+            let req_out = &outputs.outputs[0];
             assert_eq!(req_out.new_token_ids, [42, 1000], "{reason:?}");
             assert_eq!(req_out.finish_reason, Some(reason));
         }
@@ -1892,10 +1924,11 @@ mod tests {
         let scheduler_output = engine.scheduler.schedule();
 
         // Manually call update_from_output with our test model_output.
-        let outputs = engine.update_from_output(&scheduler_output, &model_output);
+        let mut outputs = EngineCoreOutputs::default();
+        assert!(engine.update_from_output(&scheduler_output, &model_output, &mut outputs));
 
         // Check that prompt logprobs are propagated.
-        let client_out = outputs.as_ref().unwrap();
+        let client_out = &outputs;
         let req_out = client_out
             .outputs
             .iter()
@@ -2330,10 +2363,11 @@ mod tests {
             failed_fills: Vec::new(),
         };
 
-        let outputs = engine.update_from_output(&scheduler_output, &model_output);
+        let mut outputs = EngineCoreOutputs::default();
+        assert!(engine.update_from_output(&scheduler_output, &model_output, &mut outputs));
 
         // Check the output.
-        let client_out = outputs.as_ref().unwrap();
+        let client_out = &outputs;
         let req_out = client_out
             .outputs
             .iter()
@@ -2393,8 +2427,9 @@ mod tests {
             failed_fills: Vec::new(),
         };
 
-        let outputs = engine.update_from_output(&scheduler_output, &model_output);
-        let client_out = outputs.as_ref().unwrap();
+        let mut outputs = EngineCoreOutputs::default();
+        assert!(engine.update_from_output(&scheduler_output, &model_output, &mut outputs));
+        let client_out = &outputs;
         let req_out = client_out
             .outputs
             .iter()
@@ -2444,8 +2479,9 @@ mod tests {
             failed_fills: Vec::new(),
         };
 
-        let outputs = engine.update_from_output(&scheduler_output, &model_output);
-        let client_out = outputs.as_ref().unwrap();
+        let mut outputs = EngineCoreOutputs::default();
+        assert!(engine.update_from_output(&scheduler_output, &model_output, &mut outputs));
+        let client_out = &outputs;
         let req_out = client_out
             .outputs
             .iter()
