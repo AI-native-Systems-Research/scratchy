@@ -97,7 +97,7 @@ async fn test_reasoning_parser_deepseek_r1_streaming() {
     let mut has_reasoning = false;
     let mut has_content = false;
     for chunk in &chunks {
-        for choice in &chunk.choices {
+        for choice in chunk.choices.iter() {
             if choice.delta.reasoning.is_some() {
                 has_reasoning = true;
             }
@@ -175,7 +175,7 @@ async fn test_reasoning_parser_qwen3_streaming() {
     let mut has_content = false;
     let mut has_reasoning = false;
     for chunk in &chunks {
-        for choice in &chunk.choices {
+        for choice in chunk.choices.iter() {
             if choice.delta.content.is_some() {
                 has_content = true;
             }
@@ -250,7 +250,7 @@ async fn test_include_reasoning_false_streaming() {
 
     // No reasoning deltas should appear.
     for chunk in &chunks {
-        for choice in &chunk.choices {
+        for choice in chunk.choices.iter() {
             assert!(
                 choice.delta.reasoning.is_none(),
                 "reasoning should be suppressed in streaming with include_reasoning=false"
@@ -312,7 +312,7 @@ async fn test_no_reasoning_parser_streaming() {
     assert!(!chunks.is_empty(), "should have chunks");
 
     for chunk in &chunks {
-        for choice in &chunk.choices {
+        for choice in chunk.choices.iter() {
             assert!(
                 choice.delta.reasoning.is_none(),
                 "reasoning should be None without parser"

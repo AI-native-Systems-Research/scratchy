@@ -141,7 +141,7 @@ impl Client {
     pub async fn chat_completion_stream(
         &self,
         request: &ChatCompletionRequest,
-    ) -> Result<Vec<ChatCompletionStreamResponse>> {
+    ) -> Result<Vec<ChatCompletionStreamResponse<'static>>> {
         assert!(request.stream, "use chat_completion for non-streaming");
 
         let resp = self
@@ -458,7 +458,7 @@ fn parse_anthropic_sse_events(body: &str) -> Result<Vec<serde_json::Value>> {
 }
 
 /// Parse SSE response body into individual JSON chunks.
-fn parse_sse_chunks(body: &str) -> Result<Vec<ChatCompletionStreamResponse>> {
+fn parse_sse_chunks(body: &str) -> Result<Vec<ChatCompletionStreamResponse<'static>>> {
     let mut chunks = Vec::new();
 
     for line in body.lines() {
@@ -467,7 +467,7 @@ fn parse_sse_chunks(body: &str) -> Result<Vec<ChatCompletionStreamResponse>> {
             if data == "[DONE]" {
                 break;
             }
-            let chunk: ChatCompletionStreamResponse =
+            let chunk: ChatCompletionStreamResponse<'static> =
                 serde_json::from_str(data).context(format!("failed to parse SSE chunk: {data}"))?;
             chunks.push(chunk);
         }

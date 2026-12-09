@@ -5,17 +5,13 @@
 //! internal chat completion engine.
 
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::info;
 use uuid::Uuid;
 
@@ -25,6 +21,7 @@ use crate::engine::StreamDelta;
 use crate::error::ApiJson;
 use crate::protocol;
 use crate::server::AppState;
+use crate::sse::{DeltaEvents, Deltas, Sse, SseWriter};
 
 // ---------------------------------------------------------------------------
 // Request types
@@ -550,409 +547,418 @@ pub async fn responses(
 // Streaming SSE
 // ---------------------------------------------------------------------------
 
+/// A responses stream's events, from `response.created` to `response.completed`.
+struct ResponsesEvents {
+    resp_id: String,
+    msg_item_id: String,
+    model: String,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    max_output_tokens: Option<u32>,
+    tool_choice: Option<ResponsesToolChoice>,
+    tools: Vec<Value>,
+    seq: u32,
+    started: bool,
+    text_started: bool,
+    accumulated_text: String,
+    func_call_items: Vec<Value>,
+}
+
 fn stream_responses(
     _request_id: scratchy_core_common::RequestId,
     model: String,
     request: ResponsesRequest,
     rx: tokio::sync::mpsc::UnboundedReceiver<StreamDelta>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
-    let (tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+) -> Sse<Deltas<ResponsesEvents>> {
+    let events = ResponsesEvents {
+        resp_id: new_resp_id(),
+        msg_item_id: new_item_id(),
+        model,
+        temperature: request.temperature,
+        top_p: request.top_p,
+        max_output_tokens: request.max_output_tokens,
+        tools: request
+            .tools
+            .iter()
+            .map(|t| serde_json::to_value(t).unwrap_or_default())
+            .collect(),
+        tool_choice: request.tool_choice,
+        seq: 0,
+        started: false,
+        text_started: false,
+        accumulated_text: String::new(),
+        func_call_items: Vec::new(),
+    };
+    Sse::deltas(rx, events)
+}
 
-    let resp_id = new_resp_id();
-    let msg_item_id = new_item_id();
-    let temperature = request.temperature;
-    let top_p = request.top_p;
-    let max_output_tokens = request.max_output_tokens;
-    let tool_choice = request.tool_choice.clone();
-    let tools: Vec<Value> = request
-        .tools
-        .iter()
-        .map(|t| serde_json::to_value(t).unwrap_or_default())
-        .collect();
-    let model = model.clone();
-
-    tokio::spawn(async move {
-        let mut seq: u32 = 0;
-        let mut started = false;
-        let mut text_started = false;
-        let mut accumulated_text = String::new();
-        let mut func_call_items: Vec<Value> = Vec::new();
-        let mut stream = UnboundedReceiverStream::new(rx);
-
+impl DeltaEvents for ResponsesEvents {
+    fn delta(&mut self, delta: StreamDelta, out: &mut SseWriter<'_>) {
+        let Self {
+            resp_id,
+            msg_item_id,
+            model,
+            temperature,
+            top_p,
+            max_output_tokens,
+            tool_choice,
+            tools,
+            seq,
+            started,
+            text_started,
+            accumulated_text,
+            func_call_items,
+        } = self;
         let mut next_seq = || {
-            let s = seq;
-            seq += 1;
+            let s = *seq;
+            *seq += 1;
             s
         };
+        let mut send = |event: &'static str, data: Value| out.json(Some(event), &data);
 
-        let send = |tx: &tokio::sync::mpsc::UnboundedSender<Result<Event, Infallible>>,
-                    event_type: &str,
-                    data: Value| {
-            let _ = tx.send(Ok(Event::default()
-                .event(event_type)
-                .json_data(data)
-                .unwrap()));
+        // The engine's running counts, so the finishing delta carries the totals — see
+        // `StreamUsage`. Not a sum of `new_token_ids`: the steps a tool parser buffers send
+        // no delta.
+        let usage = delta.usage;
+
+        let has_tool_calls = delta.tool_call_deltas.is_some();
+        let text = if has_tool_calls {
+            None
+        } else {
+            delta.text.filter(|t| !t.is_empty())
         };
 
-        while let Some(delta) = stream.next().await {
-            // The engine's running counts, so the finishing delta carries the totals — see
-            // `StreamUsage`. Not a sum of `new_token_ids`: the steps a tool parser buffers send
-            // no delta.
-            let usage = delta.usage;
+        if !*started {
+            *started = true;
 
-            let has_tool_calls = delta.tool_call_deltas.is_some();
-            let text = if has_tool_calls {
-                None
-            } else {
-                delta.text.filter(|t| !t.is_empty())
-            };
+            // response.created
+            let base_resp = serde_json::json!({
+                "id": resp_id,
+                "object": "response",
+                "created_at": protocol::unix_timestamp(),
+                "model": model,
+                "status": "queued",
+                "output": [],
+                "temperature": temperature,
+                "top_p": top_p,
+                "max_output_tokens": max_output_tokens,
+                "tool_choice": tool_choice,
+                "tools": tools,
+            });
 
-            if !started {
-                started = true;
+            send(
+                "response.created",
+                serde_json::json!({
+                    "type": "response.created",
+                    "sequence_number": next_seq(),
+                    "response": base_resp,
+                }),
+            );
 
-                // response.created
-                let base_resp = serde_json::json!({
-                    "id": resp_id,
-                    "object": "response",
-                    "created_at": protocol::unix_timestamp(),
-                    "model": model,
-                    "status": "queued",
-                    "output": [],
-                    "temperature": temperature,
-                    "top_p": top_p,
-                    "max_output_tokens": max_output_tokens,
-                    "tool_choice": tool_choice,
-                    "tools": tools,
-                });
+            // response.in_progress
+            let mut in_progress = base_resp.clone();
+            in_progress["status"] = Value::String("in_progress".to_string());
+            send(
+                "response.in_progress",
+                serde_json::json!({
+                    "type": "response.in_progress",
+                    "sequence_number": next_seq(),
+                    "response": in_progress,
+                }),
+            );
 
+            // output_item.added for the message
+            if !has_tool_calls {
                 send(
-                    &tx,
-                    "response.created",
+                    "response.output_item.added",
                     serde_json::json!({
-                        "type": "response.created",
+                        "type": "response.output_item.added",
                         "sequence_number": next_seq(),
-                        "response": base_resp,
+                        "output_index": 0,
+                        "item": {
+                            "id": msg_item_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [],
+                            "status": "in_progress"
+                        }
                     }),
                 );
 
-                // response.in_progress
-                let mut in_progress = base_resp.clone();
-                in_progress["status"] = Value::String("in_progress".to_string());
+                // content_part.added
                 send(
-                    &tx,
-                    "response.in_progress",
+                    "response.content_part.added",
                     serde_json::json!({
-                        "type": "response.in_progress",
-                        "sequence_number": next_seq(),
-                        "response": in_progress,
-                    }),
-                );
-
-                // output_item.added for the message
-                if !has_tool_calls {
-                    send(
-                        &tx,
-                        "response.output_item.added",
-                        serde_json::json!({
-                            "type": "response.output_item.added",
-                            "sequence_number": next_seq(),
-                            "output_index": 0,
-                            "item": {
-                                "id": msg_item_id,
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [],
-                                "status": "in_progress"
-                            }
-                        }),
-                    );
-
-                    // content_part.added
-                    send(
-                        &tx,
-                        "response.content_part.added",
-                        serde_json::json!({
-                            "type": "response.content_part.added",
-                            "sequence_number": next_seq(),
-                            "output_index": 0,
-                            "content_index": 0,
-                            "part": {
-                                "type": "output_text",
-                                "text": "",
-                                "annotations": []
-                            }
-                        }),
-                    );
-                    text_started = true;
-                }
-            }
-
-            // Text deltas
-            if let Some(ref t) = text {
-                if !text_started {
-                    // Late start — first delta had no text, now we get text
-                    send(
-                        &tx,
-                        "response.output_item.added",
-                        serde_json::json!({
-                            "type": "response.output_item.added",
-                            "sequence_number": next_seq(),
-                            "output_index": 0,
-                            "item": {
-                                "id": msg_item_id,
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [],
-                                "status": "in_progress"
-                            }
-                        }),
-                    );
-                    send(
-                        &tx,
-                        "response.content_part.added",
-                        serde_json::json!({
-                            "type": "response.content_part.added",
-                            "sequence_number": next_seq(),
-                            "output_index": 0,
-                            "content_index": 0,
-                            "part": {
-                                "type": "output_text",
-                                "text": "",
-                                "annotations": []
-                            }
-                        }),
-                    );
-                    text_started = true;
-                }
-
-                accumulated_text.push_str(t);
-                send(
-                    &tx,
-                    "response.output_text.delta",
-                    serde_json::json!({
-                        "type": "response.output_text.delta",
+                        "type": "response.content_part.added",
                         "sequence_number": next_seq(),
                         "output_index": 0,
                         "content_index": 0,
-                        "delta": t,
+                        "part": {
+                            "type": "output_text",
+                            "text": "",
+                            "annotations": []
+                        }
                     }),
                 );
+                *text_started = true;
             }
+        }
 
-            // Tool call deltas
-            if let Some(ref tc_deltas) = delta.tool_call_deltas {
-                for tc in tc_deltas {
-                    // Track function call arguments accumulation
-                    let output_idx = func_call_items.len();
-                    if tc.index as usize >= func_call_items.len() {
-                        // New function call item
-                        let fc_item_id = new_item_id();
-                        let call_id = tc.id.clone().unwrap_or_default();
-                        let name = tc.function_name.clone().unwrap_or_default();
-                        func_call_items.push(serde_json::json!({
-                            "id": fc_item_id,
-                            "call_id": call_id,
-                            "name": name,
-                            "arguments": "",
-                        }));
-                        let base_output_idx = if text_started {
-                            output_idx + 1
-                        } else {
-                            output_idx
-                        };
-                        send(
-                            &tx,
-                            "response.output_item.added",
-                            serde_json::json!({
-                                "type": "response.output_item.added",
-                                "sequence_number": next_seq(),
-                                "output_index": base_output_idx,
-                                "item": {
-                                    "id": fc_item_id,
-                                    "type": "function_call",
-                                    "call_id": call_id,
-                                    "name": name,
-                                    "arguments": "",
-                                    "status": "in_progress"
-                                }
-                            }),
-                        );
-                    }
-
-                    if let Some(args) = tc.function_arguments.as_deref().filter(|a| !a.is_empty()) {
-                        // Accumulate arguments
-                        if let Some(item) = func_call_items.get_mut(tc.index as usize) {
-                            let prev = item["arguments"].as_str().unwrap_or_default().to_string();
-                            item["arguments"] = Value::String(format!("{}{}", prev, args));
+        // Text deltas
+        if let Some(ref t) = text {
+            if !*text_started {
+                // Late start — first delta had no text, now we get text
+                send(
+                    "response.output_item.added",
+                    serde_json::json!({
+                        "type": "response.output_item.added",
+                        "sequence_number": next_seq(),
+                        "output_index": 0,
+                        "item": {
+                            "id": msg_item_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [],
+                            "status": "in_progress"
                         }
-                        let base_output_idx = if text_started {
-                            tc.index as usize + 1
-                        } else {
-                            tc.index as usize
-                        };
-                        send(
-                            &tx,
-                            "response.function_call_arguments.delta",
-                            serde_json::json!({
-                                "type": "response.function_call_arguments.delta",
-                                "sequence_number": next_seq(),
-                                "output_index": base_output_idx,
-                                "item_id": func_call_items[tc.index as usize]["id"],
-                                "delta": args,
-                            }),
-                        );
-                    }
-                }
+                    }),
+                );
+                send(
+                    "response.content_part.added",
+                    serde_json::json!({
+                        "type": "response.content_part.added",
+                        "sequence_number": next_seq(),
+                        "output_index": 0,
+                        "content_index": 0,
+                        "part": {
+                            "type": "output_text",
+                            "text": "",
+                            "annotations": []
+                        }
+                    }),
+                );
+                *text_started = true;
             }
 
-            // Finish
-            if delta.finish_reason.is_some() {
-                let status = if delta.finish_reason == Some(FinishReason::Length) {
-                    "incomplete"
-                } else {
-                    "completed"
-                };
+            accumulated_text.push_str(t);
+            send(
+                "response.output_text.delta",
+                serde_json::json!({
+                    "type": "response.output_text.delta",
+                    "sequence_number": next_seq(),
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": t,
+                }),
+            );
+        }
 
-                // Close text content part + message item
-                if text_started {
+        // Tool call deltas
+        if let Some(ref tc_deltas) = delta.tool_call_deltas {
+            for tc in tc_deltas {
+                // Track function call arguments accumulation
+                let output_idx = func_call_items.len();
+                if tc.index as usize >= func_call_items.len() {
+                    // New function call item
+                    let fc_item_id = new_item_id();
+                    let call_id = tc.id.clone().unwrap_or_default();
+                    let name = tc.function_name.clone().unwrap_or_default();
+                    func_call_items.push(serde_json::json!({
+                        "id": fc_item_id,
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": "",
+                    }));
+                    let base_output_idx = if *text_started {
+                        output_idx + 1
+                    } else {
+                        output_idx
+                    };
                     send(
-                        &tx,
-                        "response.output_text.done",
+                        "response.output_item.added",
                         serde_json::json!({
-                            "type": "response.output_text.done",
-                            "sequence_number": next_seq(),
-                            "output_index": 0,
-                            "content_index": 0,
-                            "text": accumulated_text,
-                        }),
-                    );
-                    send(
-                        &tx,
-                        "response.content_part.done",
-                        serde_json::json!({
-                            "type": "response.content_part.done",
-                            "sequence_number": next_seq(),
-                            "output_index": 0,
-                            "content_index": 0,
-                            "part": {
-                                "type": "output_text",
-                                "text": accumulated_text,
-                                "annotations": []
-                            }
-                        }),
-                    );
-                    send(
-                        &tx,
-                        "response.output_item.done",
-                        serde_json::json!({
-                            "type": "response.output_item.done",
-                            "sequence_number": next_seq(),
-                            "output_index": 0,
-                            "item": {
-                                "id": msg_item_id,
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [{
-                                    "type": "output_text",
-                                    "text": accumulated_text,
-                                    "annotations": []
-                                }],
-                                "status": status
-                            }
-                        }),
-                    );
-                }
-
-                // Close function call items
-                for (i, fc_item) in func_call_items.iter().enumerate() {
-                    let base_output_idx = if text_started { i + 1 } else { i };
-                    send(
-                        &tx,
-                        "response.function_call_arguments.done",
-                        serde_json::json!({
-                            "type": "response.function_call_arguments.done",
-                            "sequence_number": next_seq(),
-                            "output_index": base_output_idx,
-                            "item_id": fc_item["id"],
-                            "arguments": fc_item["arguments"],
-                        }),
-                    );
-                    send(
-                        &tx,
-                        "response.output_item.done",
-                        serde_json::json!({
-                            "type": "response.output_item.done",
+                            "type": "response.output_item.added",
                             "sequence_number": next_seq(),
                             "output_index": base_output_idx,
                             "item": {
-                                "id": fc_item["id"],
+                                "id": fc_item_id,
                                 "type": "function_call",
-                                "call_id": fc_item["call_id"],
-                                "name": fc_item["name"],
-                                "arguments": fc_item["arguments"],
-                                "status": "completed"
+                                "call_id": call_id,
+                                "name": name,
+                                "arguments": "",
+                                "status": "in_progress"
                             }
                         }),
                     );
                 }
 
-                // Build final output for response.completed
-                let mut final_output = Vec::new();
-                if text_started {
-                    final_output.push(serde_json::json!({
-                        "id": msg_item_id,
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{
+                if let Some(args) = tc.function_arguments.as_deref().filter(|a| !a.is_empty()) {
+                    // Accumulate arguments
+                    if let Some(item) = func_call_items.get_mut(tc.index as usize) {
+                        let prev = item["arguments"].as_str().unwrap_or_default().to_string();
+                        item["arguments"] = Value::String(format!("{}{}", prev, args));
+                    }
+                    let base_output_idx = if *text_started {
+                        tc.index as usize + 1
+                    } else {
+                        tc.index as usize
+                    };
+                    send(
+                        "response.function_call_arguments.delta",
+                        serde_json::json!({
+                            "type": "response.function_call_arguments.delta",
+                            "sequence_number": next_seq(),
+                            "output_index": base_output_idx,
+                            "item_id": func_call_items[tc.index as usize]["id"],
+                            "delta": args,
+                        }),
+                    );
+                }
+            }
+        }
+
+        // Finish
+        if delta.finish_reason.is_some() {
+            let status = if delta.finish_reason == Some(FinishReason::Length) {
+                "incomplete"
+            } else {
+                "completed"
+            };
+
+            // Close text content part + message item
+            if *text_started {
+                send(
+                    "response.output_text.done",
+                    serde_json::json!({
+                        "type": "response.output_text.done",
+                        "sequence_number": next_seq(),
+                        "output_index": 0,
+                        "content_index": 0,
+                        "text": accumulated_text,
+                    }),
+                );
+                send(
+                    "response.content_part.done",
+                    serde_json::json!({
+                        "type": "response.content_part.done",
+                        "sequence_number": next_seq(),
+                        "output_index": 0,
+                        "content_index": 0,
+                        "part": {
                             "type": "output_text",
                             "text": accumulated_text,
                             "annotations": []
-                        }],
-                        "status": status
-                    }));
-                }
-                for fc_item in &func_call_items {
-                    final_output.push(serde_json::json!({
-                        "id": fc_item["id"],
-                        "type": "function_call",
-                        "call_id": fc_item["call_id"],
-                        "name": fc_item["name"],
-                        "arguments": fc_item["arguments"],
-                        "status": "completed"
-                    }));
-                }
-
+                        }
+                    }),
+                );
                 send(
-                    &tx,
-                    "response.completed",
+                    "response.output_item.done",
                     serde_json::json!({
-                        "type": "response.completed",
+                        "type": "response.output_item.done",
                         "sequence_number": next_seq(),
-                        "response": {
-                            "id": resp_id,
-                            "object": "response",
-                            "created_at": protocol::unix_timestamp(),
-                            "model": model,
-                            "status": status,
-                            "output": final_output,
-                            "usage": {
-                                "input_tokens": usage.prompt_tokens,
-                                "output_tokens": usage.completion_tokens,
-                                "total_tokens": usage.prompt_tokens + usage.completion_tokens,
-                            },
-                            "temperature": temperature,
-                            "top_p": top_p,
-                            "max_output_tokens": max_output_tokens,
-                            "tool_choice": tool_choice,
-                            "tools": tools,
+                        "output_index": 0,
+                        "item": {
+                            "id": msg_item_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{
+                                "type": "output_text",
+                                "text": accumulated_text,
+                                "annotations": []
+                            }],
+                            "status": status
                         }
                     }),
                 );
             }
-        }
-    });
 
-    Sse::new(UnboundedReceiverStream::new(out_rx)).keep_alive(KeepAlive::default())
+            // Close function call items
+            for (i, fc_item) in func_call_items.iter().enumerate() {
+                let base_output_idx = if *text_started { i + 1 } else { i };
+                send(
+                    "response.function_call_arguments.done",
+                    serde_json::json!({
+                        "type": "response.function_call_arguments.done",
+                        "sequence_number": next_seq(),
+                        "output_index": base_output_idx,
+                        "item_id": fc_item["id"],
+                        "arguments": fc_item["arguments"],
+                    }),
+                );
+                send(
+                    "response.output_item.done",
+                    serde_json::json!({
+                        "type": "response.output_item.done",
+                        "sequence_number": next_seq(),
+                        "output_index": base_output_idx,
+                        "item": {
+                            "id": fc_item["id"],
+                            "type": "function_call",
+                            "call_id": fc_item["call_id"],
+                            "name": fc_item["name"],
+                            "arguments": fc_item["arguments"],
+                            "status": "completed"
+                        }
+                    }),
+                );
+            }
+
+            // Build final output for response.completed
+            let mut final_output = Vec::new();
+            if *text_started {
+                final_output.push(serde_json::json!({
+                    "id": msg_item_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": accumulated_text,
+                        "annotations": []
+                    }],
+                    "status": status
+                }));
+            }
+            for fc_item in func_call_items.iter() {
+                final_output.push(serde_json::json!({
+                    "id": fc_item["id"],
+                    "type": "function_call",
+                    "call_id": fc_item["call_id"],
+                    "name": fc_item["name"],
+                    "arguments": fc_item["arguments"],
+                    "status": "completed"
+                }));
+            }
+
+            send(
+                "response.completed",
+                serde_json::json!({
+                    "type": "response.completed",
+                    "sequence_number": next_seq(),
+                    "response": {
+                        "id": resp_id,
+                        "object": "response",
+                        "created_at": protocol::unix_timestamp(),
+                        "model": model,
+                        "status": status,
+                        "output": final_output,
+                        "usage": {
+                            "input_tokens": usage.prompt_tokens,
+                            "output_tokens": usage.completion_tokens,
+                            "total_tokens": usage.prompt_tokens + usage.completion_tokens,
+                        },
+                        "temperature": temperature,
+                        "top_p": top_p,
+                        "max_output_tokens": max_output_tokens,
+                        "tool_choice": tool_choice,
+                        "tools": tools,
+                    }
+                }),
+            );
+        }
+    }
+
+    /// `response.completed`, sent with the finishing delta, ends the stream: nothing follows it.
+    fn finish(&mut self, _out: &mut SseWriter<'_>) {}
 }
 
 // ---------------------------------------------------------------------------

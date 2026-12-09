@@ -141,7 +141,7 @@ async fn test_stream_intermediate_chunks() {
     if chunks.len() > 2 {
         // Middle chunks should have content but no finish_reason
         for chunk in &chunks[1..chunks.len() - 1] {
-            for choice in &chunk.choices {
+            for choice in chunk.choices.iter() {
                 assert!(
                     choice.finish_reason.is_none(),
                     "intermediate chunks should not have finish_reason"
@@ -202,7 +202,7 @@ async fn test_stream_n2() {
     let mut finished_indices: std::collections::HashSet<u32> = std::collections::HashSet::new();
 
     for chunk in &chunks {
-        for choice in &chunk.choices {
+        for choice in chunk.choices.iter() {
             seen_indices.insert(choice.index);
             if choice.finish_reason.is_some() {
                 finished_indices.insert(choice.index);
@@ -236,7 +236,7 @@ async fn test_stream_n3_all_finish() {
 
     let mut finished: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for chunk in &chunks {
-        for choice in &chunk.choices {
+        for choice in chunk.choices.iter() {
             if choice.finish_reason.is_some() {
                 finished.insert(choice.index);
             }

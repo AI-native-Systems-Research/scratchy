@@ -7,17 +7,13 @@
 //! response types (streaming SSE, JSON, error responses). Gated behind `serve`.
 
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use scratchy_core_common::BlockKind;
 
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use tokio_stream::StreamExt;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{error, info};
 
 use spnl_core::ir::{Generate, Query as SpnlQuery};
@@ -26,7 +22,7 @@ use spnl_core::optimizer::llo::llir::{Bulk, Repeat, SingleGenerate, SingleGenera
 use crate::engine::StreamDelta;
 use crate::error::{ApiJson, ServeError, ServeResult};
 use crate::protocol;
-use crate::server::AppState;
+use crate::server::{AppState, CompletionEvents};
 #[cfg(feature = "rag")]
 use crate::spans::optimize_augments;
 use crate::spans::{
@@ -34,6 +30,7 @@ use crate::spans::{
     outer_generate_to_single, query_variant_name, strip_generates, tokenize_map_input,
     tokenize_span_query,
 };
+use crate::sse::{Deltas, Sse};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Debug, serde::Deserialize)]
@@ -42,41 +39,13 @@ pub(crate) struct ExecuteQueryParams {
     stream: Option<bool>,
 }
 
+/// A query's stream: text completion chunks with no usage chunk, then `[DONE]`.
 fn stream_response(
     request_id: scratchy_core_common::RequestId,
     model: String,
     rx: tokio::sync::mpsc::UnboundedReceiver<StreamDelta>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
-    let stream = UnboundedReceiverStream::new(rx).map(move |delta| {
-        let finish_reason_str = delta.finish_reason.map(|r| r.to_string());
-
-        // `None` is a delta with no text: a finish.
-        let text = delta.text.unwrap_or_default();
-
-        let chunk = protocol::CompletionStreamResponse::new(
-            format!("cmpl-{}", request_id),
-            model.clone(),
-            vec![protocol::CompletionResponseStreamChoice {
-                index: delta.index,
-                text,
-                logprobs: None,
-                finish_reason: finish_reason_str,
-                stop_reason: delta.stop_reason.map(|sr| match sr {
-                    scratchy_core_common::StopReason::Token(id) => {
-                        serde_json::Value::Number(id.into())
-                    }
-                    scratchy_core_common::StopReason::String(s) => serde_json::Value::String(s),
-                }),
-            }],
-        );
-
-        let data = serde_json::to_string(&chunk).unwrap_or_default();
-        Ok(Event::default().data(data))
-    });
-
-    let done_stream = tokio_stream::once(Ok(Event::default().data("[DONE]")));
-    let full_stream = stream.chain(done_stream);
-    Sse::new(full_stream).keep_alive(KeepAlive::default())
+) -> Sse<Deltas<CompletionEvents>> {
+    Sse::deltas(rx, CompletionEvents::new(request_id, model, false))
 }
 
 /// A span query's body: a full SPNL query (nested generates) or, for backward
@@ -272,13 +241,12 @@ async fn execute_seq_query(
 
     if stream {
         // Return steps as a single SSE event (streaming not meaningful for Seq).
-        let json = serde_json::to_string(&NestedQueryResponse { steps })
-            .map_err(|e| ServeError::Internal(format!("serialize: {e}")))?;
-        let event_stream = tokio_stream::once(Ok::<Event, Infallible>(Event::default().data(json)));
-        let done_stream = tokio_stream::once(Ok(Event::default().data("[DONE]")));
-        Ok(Sse::new(event_stream.chain(done_stream))
-            .keep_alive(KeepAlive::default())
-            .into_response())
+        let response = NestedQueryResponse { steps };
+        Ok(Sse::written(|out| {
+            out.json(None, &response);
+            out.done();
+        })
+        .into_response())
     } else {
         Ok(Json(NestedQueryResponse { steps }).into_response())
     }

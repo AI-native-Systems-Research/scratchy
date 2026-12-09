@@ -20,7 +20,7 @@ live-stats = []
 # in-process engine — `llm`/`init`/`engine` + the sync span-query path used by
 # `LLM::chat_stream` — compiles WITHOUT this, so a local-inference client
 # (`scr chat`) never pulls axum/tower/axum-server.
-serve = ["dep:axum", "dep:tower-http", "dep:http", "tokio/net"]
+serve = ["dep:axum", "dep:tower-http", "dep:http", "dep:http-body", "dep:bytes", "tokio/net"]
 otel = ["scratchy-core-common/otel"]
 guided-decoding = ["scratchy-serving-worker/guided-decoding"]
 multimodal = ["scratchy-core-model/multimodal", "dep:image", "dep:scratchy-vision", "scratchy-forward-compiler/vision"]
@@ -61,7 +61,6 @@ axum-server = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pemfile = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-stream = { workspace = true }
 serde = { workspace = true }
 # No `preserve_order`: chat templates get the client's key order from
 # minijinja's maps instead (`protocol::OrderedJson`, `ChatTemplate::render_chat`).
@@ -80,6 +79,9 @@ rand = { workspace = true }
 # compiles every crate between them (the target backend crate, scratchy-layers,
 # -forward-compiler, -ir, -quantizations, -core-model, hf-hub-downloader) twice.
 http = { version = "1", optional = true }
+# The SSE body (`sse.rs`): its frames, and the buffer they are cut from.
+http-body = { version = "1", optional = true }
+bytes = { workspace = true, optional = true }
 tokenizers = { workspace = true }
 rayon = { workspace = true }
 minijinja = { workspace = true }

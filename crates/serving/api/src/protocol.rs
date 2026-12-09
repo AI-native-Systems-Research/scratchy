@@ -12,6 +12,7 @@
 //! - `vllm/entrypoints/openai/completion/protocol.py`
 //! - `vllm/entrypoints/openai/models/protocol.py`
 
+use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -927,30 +928,33 @@ pub struct ChatCompletionResponseStreamChoice {
 }
 
 /// A streaming chat completion response chunk.
+///
+/// A server's chunk borrows its stream's id and model and its one choice, so writing it
+/// allocates nothing; a parsed chunk owns them (`'static`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatCompletionStreamResponse {
-    pub id: String,
-    pub object: String,
+pub struct ChatCompletionStreamResponse<'a> {
+    pub id: Cow<'a, str>,
+    pub object: Cow<'a, str>,
     pub created: i64,
-    pub model: String,
-    pub choices: Vec<ChatCompletionResponseStreamChoice>,
+    pub model: Cow<'a, str>,
+    pub choices: Cow<'a, [ChatCompletionResponseStreamChoice]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageInfo>,
 }
 
-impl ChatCompletionStreamResponse {
+impl<'a> ChatCompletionStreamResponse<'a> {
     /// Create a new streaming chunk.
     pub fn new(
-        id: String,
-        model: String,
-        choices: Vec<ChatCompletionResponseStreamChoice>,
+        id: &'a str,
+        model: &'a str,
+        choices: &'a [ChatCompletionResponseStreamChoice],
     ) -> Self {
         Self {
-            id,
-            object: "chat.completion.chunk".to_string(),
+            id: Cow::Borrowed(id),
+            object: Cow::Borrowed("chat.completion.chunk"),
             created: unix_timestamp(),
-            model,
-            choices,
+            model: Cow::Borrowed(model),
+            choices: Cow::Borrowed(choices),
             usage: None,
         }
     }
@@ -1025,27 +1029,27 @@ pub struct CompletionResponseStreamChoice {
     pub stop_reason: Option<serde_json::Value>,
 }
 
-/// A streaming completion response chunk.
+/// A streaming completion response chunk, borrowing as [`ChatCompletionStreamResponse`] does.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CompletionStreamResponse {
-    pub id: String,
-    pub object: String,
+pub struct CompletionStreamResponse<'a> {
+    pub id: Cow<'a, str>,
+    pub object: Cow<'a, str>,
     pub created: i64,
-    pub model: String,
-    pub choices: Vec<CompletionResponseStreamChoice>,
+    pub model: Cow<'a, str>,
+    pub choices: Cow<'a, [CompletionResponseStreamChoice]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageInfo>,
 }
 
-impl CompletionStreamResponse {
+impl<'a> CompletionStreamResponse<'a> {
     /// Create a new streaming chunk.
-    pub fn new(id: String, model: String, choices: Vec<CompletionResponseStreamChoice>) -> Self {
+    pub fn new(id: &'a str, model: &'a str, choices: &'a [CompletionResponseStreamChoice]) -> Self {
         Self {
-            id,
-            object: "text_completion".to_string(),
+            id: Cow::Borrowed(id),
+            object: Cow::Borrowed("text_completion"),
             created: unix_timestamp(),
-            model,
-            choices,
+            model: Cow::Borrowed(model),
+            choices: Cow::Borrowed(choices),
             usage: None,
         }
     }
@@ -1600,22 +1604,19 @@ mod tests {
 
     #[test]
     fn test_chat_stream_response_serde() {
-        let chunk = ChatCompletionStreamResponse::new(
-            "chatcmpl-123".to_string(),
-            "gpt-4".to_string(),
-            vec![ChatCompletionResponseStreamChoice {
-                index: 0,
-                delta: DeltaMessage {
-                    role: Some("assistant".to_string()),
-                    content: Some("He".to_string()),
-                    reasoning: None,
-                    tool_calls: None,
-                },
-                logprobs: None,
-                finish_reason: None,
-                stop_reason: None,
-            }],
-        );
+        let choice = [ChatCompletionResponseStreamChoice {
+            index: 0,
+            delta: DeltaMessage {
+                role: Some("assistant".to_string()),
+                content: Some("He".to_string()),
+                reasoning: None,
+                tool_calls: None,
+            },
+            logprobs: None,
+            finish_reason: None,
+            stop_reason: None,
+        }];
+        let chunk = ChatCompletionStreamResponse::new("chatcmpl-123", "gpt-4", &choice);
         let json = serde_json::to_string(&chunk).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["object"], "chat.completion.chunk");
