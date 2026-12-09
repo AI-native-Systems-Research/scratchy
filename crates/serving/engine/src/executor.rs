@@ -15,9 +15,9 @@ use std::collections::HashMap;
 
 use scratchy_core_common::engine_io::EmbeddingData;
 
-use scratchy_core_common::LogprobsOutput;
 #[cfg(test)]
 use scratchy_core_common::TokenLogprob;
+use scratchy_core_common::{LogprobsOutput, RequestId};
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 
 use crate::error::EngineResult;
@@ -143,10 +143,10 @@ impl<T> Default for DrainCell<T> {
 /// as opaque byte buffers or omitted until Phase 5 (tensor infrastructure).
 pub struct ModelRunnerOutput {
     /// Ordered list of request IDs that were processed.
-    pub req_ids: Vec<String>,
+    pub req_ids: Vec<RequestId>,
 
     /// Request ID to index mapping (for fast lookup).
-    pub req_id_to_index: HashMap<String, usize>,
+    pub req_id_to_index: HashMap<RequestId, usize>,
 
     /// Per-request generated token IDs.
     ///
@@ -164,12 +164,12 @@ pub struct ModelRunnerOutput {
     /// Prompt log-probabilities for requests that requested them.
     ///
     /// Maps request ID to per-position logprobs for the prompt tokens.
-    pub prompt_logprobs_dict: HashMap<String, Vec<LogprobsOutput>>,
+    pub prompt_logprobs_dict: HashMap<RequestId, Vec<LogprobsOutput>>,
 
     /// Draft token IDs for speculative decoding.
     ///
     /// Maps request ID to draft token sequences.
-    pub draft_token_ids: Option<HashMap<String, Vec<u32>>>,
+    pub draft_token_ids: Option<HashMap<RequestId, Vec<u32>>>,
 
     /// Owned-data seed bundle for `DraftModelProposer`'s K-step chain.
     /// `Some` when the worker ran a target verify with a draft model
@@ -182,7 +182,7 @@ pub struct ModelRunnerOutput {
     ///
     /// Maps request ID to the embedding data (single or multi-vector).
     /// `None` when the engine is not in pooling mode.
-    pub pooler_output: Option<HashMap<String, EmbeddingData>>,
+    pub pooler_output: Option<HashMap<RequestId, EmbeddingData>>,
 
     /// ⭐ WHAT THE WORKER'S KV ACTUALLY LOOKS LIKE, per request — the slots its blocks must cover and
     /// the leading tokens a token-indexed prefix cache may claim ([`scratchy_core_common::KvExtent`]).
@@ -197,7 +197,7 @@ pub struct ModelRunnerOutput {
     /// must not hash a block over anything past the hole. Both numbers are facts about the history the
     /// worker just wrote, which is why they come back from the worker rather than being re-derived from
     /// the batch composition the scheduler chose.
-    pub kv_extent: HashMap<String, scratchy_core_common::KvExtent>,
+    pub kv_extent: HashMap<RequestId, scratchy_core_common::KvExtent>,
     /// THE POOL-WIDE REACH: the deepest slot ANY live request will occupy on its own account, which is the
     /// slot a batched step's shared write lands at or before.
     ///
@@ -240,7 +240,7 @@ pub type D2hResolver = Box<dyn FnOnce() -> Result<Vec<u32>, String> + Send>;
 /// `req_ids` order — the drafts it kept and the target's next — and the drafts it made for its
 /// next step; `Err` if that work failed.
 pub type SpecResolver =
-    Box<dyn FnOnce() -> Result<(Vec<Vec<u32>>, HashMap<String, Vec<u32>>), String> + Send>;
+    Box<dyn FnOnce() -> Result<(Vec<Vec<u32>>, HashMap<RequestId, Vec<u32>>), String> + Send>;
 
 /// How a deferred output resolves.
 pub enum D2hResolve {
@@ -304,9 +304,9 @@ impl ModelRunnerOutput {
     }
 
     /// Get the sampled token IDs for a specific request.
-    pub fn get_tokens(&self, req_id: &str) -> Option<&[u32]> {
+    pub fn get_tokens(&self, req_id: RequestId) -> Option<&[u32]> {
         self.req_id_to_index
-            .get(req_id)
+            .get(&req_id)
             .and_then(|&idx| self.sampled_token_ids.get(idx))
             .map(|v| v.as_slice())
     }
@@ -324,13 +324,13 @@ impl ModelRunnerOutput {
     /// Helper: build from a simple request-to-tokens map.
     ///
     /// Useful for testing and for simple executor implementations.
-    pub fn from_token_map(token_map: HashMap<String, Vec<u32>>) -> Self {
+    pub fn from_token_map(token_map: HashMap<RequestId, Vec<u32>>) -> Self {
         let mut req_ids = Vec::with_capacity(token_map.len());
         let mut req_id_to_index = HashMap::with_capacity(token_map.len());
         let mut sampled_token_ids = Vec::with_capacity(token_map.len());
         for (id, tokens) in token_map {
             let idx = req_ids.len();
-            req_id_to_index.insert(id.clone(), idx);
+            req_id_to_index.insert(id, idx);
             req_ids.push(id);
             sampled_token_ids.push(tokens);
         }
@@ -356,12 +356,12 @@ impl ModelRunnerOutput {
     /// More efficient than `from_token_map` — avoids the intermediate HashMap
     /// and its String clones. `req_ids` and `token_ids` must have the same length
     /// and be in the same order.
-    pub fn from_ordered(req_ids: Vec<String>, token_ids: Vec<u32>) -> Self {
+    pub fn from_ordered(req_ids: Vec<RequestId>, token_ids: Vec<u32>) -> Self {
         debug_assert_eq!(req_ids.len(), token_ids.len());
         let mut req_id_to_index = HashMap::with_capacity(req_ids.len());
         let mut sampled_token_ids = Vec::with_capacity(req_ids.len());
-        for (idx, id) in req_ids.iter().enumerate() {
-            req_id_to_index.insert(id.clone(), idx);
+        for (idx, &id) in req_ids.iter().enumerate() {
+            req_id_to_index.insert(id, idx);
             sampled_token_ids.push(vec![token_ids[idx]]);
         }
         Self {
@@ -386,12 +386,9 @@ impl ModelRunnerOutput {
     /// The `resolver` closure is called by `resolve()` to synchronize the
     /// device and read the sampled token IDs back.
     /// Until resolved, `sampled_token_ids` is empty.
-    pub fn deferred(req_ids: Vec<String>, resolver: D2hResolver) -> Self {
-        let req_id_to_index: HashMap<String, usize> = req_ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (id.clone(), i))
-            .collect();
+    pub fn deferred(req_ids: Vec<RequestId>, resolver: D2hResolver) -> Self {
+        let req_id_to_index: HashMap<RequestId, usize> =
+            req_ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
         Self {
             req_ids,
             req_id_to_index,
@@ -411,7 +408,7 @@ impl ModelRunnerOutput {
 
     /// A speculative step committed without waiting for it: its tokens and drafts once `resolver`
     /// runs ([`Self::resolve`]).
-    pub fn deferred_speculative(req_ids: Vec<String>, resolver: SpecResolver) -> Self {
+    pub fn deferred_speculative(req_ids: Vec<RequestId>, resolver: SpecResolver) -> Self {
         Self {
             d2h_resolver: Some(D2hResolve::Speculative(resolver)),
             ..Self::deferred(req_ids, Box::new(|| Ok(Vec::new())))
@@ -712,9 +709,9 @@ impl Executor for NoopExecutor {
         let mut req_ids = Vec::with_capacity(n);
         let mut req_id_to_index = HashMap::with_capacity(n);
         let mut sampled_token_ids = Vec::with_capacity(n);
-        for (i, req_id) in scheduler_output.num_scheduled_tokens.keys().enumerate() {
-            req_id_to_index.insert(req_id.clone(), i);
-            req_ids.push(req_id.clone());
+        for (i, &req_id) in scheduler_output.num_scheduled_tokens.keys().enumerate() {
+            req_id_to_index.insert(req_id, i);
+            req_ids.push(req_id);
             sampled_token_ids.push(vec![self.next_token_id]);
             self.next_token_id += 1;
         }
@@ -825,26 +822,27 @@ mod tests {
         let output = ModelRunnerOutput::empty();
         assert!(output.is_empty());
         assert_eq!(output.num_requests(), 0);
-        assert!(output.get_tokens("anything").is_none());
+        assert!(output.get_tokens(RequestId::mint()).is_none());
     }
 
     #[test]
     fn test_model_runner_output_from_token_map() {
+        let [r1, r2, r3] = std::array::from_fn(|_| RequestId::mint());
         let mut map = HashMap::new();
-        map.insert("req-1".to_string(), vec![100, 101]);
-        map.insert("req-2".to_string(), vec![200]);
+        map.insert(r1, vec![100, 101]);
+        map.insert(r2, vec![200]);
 
         let output = ModelRunnerOutput::from_token_map(map);
         assert_eq!(output.num_requests(), 2);
         assert!(!output.is_empty());
 
-        let tokens1 = output.get_tokens("req-1").unwrap();
+        let tokens1 = output.get_tokens(r1).unwrap();
         assert_eq!(tokens1, &[100, 101]);
 
-        let tokens2 = output.get_tokens("req-2").unwrap();
+        let tokens2 = output.get_tokens(r2).unwrap();
         assert_eq!(tokens2, &[200]);
 
-        assert!(output.get_tokens("req-3").is_none());
+        assert!(output.get_tokens(r3).is_none());
     }
 
     #[test]
@@ -885,8 +883,9 @@ mod tests {
         assert_eq!(mem.len(), 1);
 
         // Create a scheduler output with one request.
+        let r1 = RequestId::mint();
         let mut num_scheduled = std::collections::HashMap::new();
-        num_scheduled.insert("req-1".to_string(), 100);
+        num_scheduled.insert(r1, 100);
 
         let sched_output = SchedulerOutput {
             num_scheduled_tokens: num_scheduled,
@@ -896,11 +895,11 @@ mod tests {
 
         let output = executor.execute_model(&sched_output).unwrap();
         assert_eq!(output.num_requests(), 1);
-        assert_eq!(output.get_tokens("req-1").unwrap(), &[1000]);
+        assert_eq!(output.get_tokens(r1).unwrap(), &[1000]);
 
         // Second execution generates different token IDs.
         let output2 = executor.execute_model(&sched_output).unwrap();
-        assert_eq!(output2.get_tokens("req-1").unwrap(), &[1001]);
+        assert_eq!(output2.get_tokens(r1).unwrap(), &[1001]);
     }
 
     #[test]
@@ -916,9 +915,9 @@ mod tests {
         let mut executor = NoopExecutor::new(1024);
 
         let mut num_scheduled = std::collections::HashMap::new();
-        num_scheduled.insert("a".to_string(), 50);
-        num_scheduled.insert("b".to_string(), 30);
-        num_scheduled.insert("c".to_string(), 20);
+        num_scheduled.insert(RequestId::mint(), 50);
+        num_scheduled.insert(RequestId::mint(), 30);
+        num_scheduled.insert(RequestId::mint(), 20);
 
         let sched_output = SchedulerOutput {
             num_scheduled_tokens: num_scheduled,
@@ -933,7 +932,7 @@ mod tests {
         let tokens: std::collections::HashSet<u32> = output
             .req_ids
             .iter()
-            .filter_map(|id| output.get_tokens(id))
+            .filter_map(|&id| output.get_tokens(id))
             .flat_map(|v| v.iter().copied())
             .collect();
         assert_eq!(tokens.len(), 3);

@@ -386,7 +386,7 @@ impl std::fmt::Display for RequestStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     /// Unique identifier for this request.
-    pub request_id: String,
+    pub request_id: crate::RequestId,
 
     /// Index of the front-end client that owns this request.
     pub client_index: u32,
@@ -502,7 +502,7 @@ impl Request {
     /// Initializes all mutable counters to their default state.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        request_id: String,
+        request_id: crate::RequestId,
         prompt_token_ids: Vec<u32>,
         sampling_params: SamplingParams,
         arrival_time: f64,
@@ -612,8 +612,7 @@ impl PartialOrd for Request {
 /// Ordering used by the scheduler's priority queue.
 ///
 /// Lower priority value => higher scheduling priority.
-/// Ties are broken by arrival time (earlier first), then by request ID
-/// (lexicographic).
+/// Ties are broken by arrival time (earlier first), then by request ID.
 impl Ord for Request {
     fn cmp(&self, other: &Self) -> Ordering {
         self.priority
@@ -635,9 +634,9 @@ impl Ord for Request {
 mod tests {
     use super::*;
 
-    fn make_request(id: &str, priority: i32, arrival: f64) -> Request {
+    fn make_request(id: u128, priority: i32, arrival: f64) -> Request {
         Request::new(
-            id.into(),
+            crate::RequestId::of_bits(id),
             vec![1, 2, 3],
             SamplingParams::default(),
             arrival,
@@ -729,8 +728,8 @@ mod tests {
 
     #[test]
     fn test_new_request_defaults() {
-        let req = make_request("r1", 0, 1.0);
-        assert_eq!(req.request_id, "r1");
+        let req = make_request(1, 0, 1.0);
+        assert_eq!(req.request_id, crate::RequestId::of_bits(1));
         assert_eq!(req.status, RequestStatus::Waiting);
         assert_eq!(req.num_prompt_tokens, 3);
         assert_eq!(req.num_computed_tokens, 0);
@@ -743,7 +742,7 @@ mod tests {
 
     #[test]
     fn test_append_output_tokens() {
-        let mut req = make_request("r1", 0, 1.0);
+        let mut req = make_request(1, 0, 1.0);
         req.append_output_token_ids(&[10, 11]);
         assert_eq!(req.output_token_ids, vec![10, 11]);
         assert_eq!(req.all_token_ids, vec![1, 2, 3, 10, 11]);
@@ -753,14 +752,14 @@ mod tests {
 
     #[test]
     fn test_num_tokens_with_spec() {
-        let mut req = make_request("r1", 0, 1.0);
+        let mut req = make_request(1, 0, 1.0);
         req.spec_token_ids = vec![99, 100, 101];
         assert_eq!(req.num_tokens_with_spec(), 6); // 3 prompt + 3 spec
     }
 
     #[test]
     fn test_is_finished() {
-        let mut req = make_request("r1", 0, 1.0);
+        let mut req = make_request(1, 0, 1.0);
         assert!(!req.is_finished());
 
         req.status = RequestStatus::FinishedStopped;
@@ -772,55 +771,56 @@ mod tests {
 
     #[test]
     fn test_ordering_by_priority() {
-        let r_high = make_request("a", 0, 1.0); // higher priority (lower value)
-        let r_low = make_request("b", 10, 1.0);
+        let r_high = make_request(1, 0, 1.0); // higher priority (lower value)
+        let r_low = make_request(2, 10, 1.0);
         assert!(r_high < r_low);
     }
 
     #[test]
     fn test_ordering_by_arrival_time() {
-        let r_early = make_request("a", 0, 1.0);
-        let r_late = make_request("b", 0, 2.0);
+        let r_early = make_request(1, 0, 1.0);
+        let r_late = make_request(2, 0, 2.0);
         assert!(r_early < r_late);
     }
 
     #[test]
     fn test_ordering_by_request_id() {
-        let r_a = make_request("aaa", 0, 1.0);
-        let r_b = make_request("bbb", 0, 1.0);
+        let r_a = make_request(1, 0, 1.0);
+        let r_b = make_request(2, 0, 1.0);
         assert!(r_a < r_b);
     }
 
     #[test]
     fn test_equality_by_request_id() {
-        let r1 = make_request("r1", 0, 1.0);
-        let r2 = make_request("r1", 5, 99.0);
+        let r1 = make_request(1, 0, 1.0);
+        let r2 = make_request(1, 5, 99.0);
         assert_eq!(r1, r2); // equality is by request_id only
     }
 
     #[test]
     fn test_sort_requests() {
-        let r1 = make_request("c", 0, 3.0);
-        let r2 = make_request("a", 0, 1.0);
-        let r3 = make_request("b", 0, 2.0);
-        let r4 = make_request("d", -1, 10.0); // highest priority
+        let r1 = make_request(3, 0, 3.0);
+        let r2 = make_request(1, 0, 1.0);
+        let r3 = make_request(2, 0, 2.0);
+        let r4 = make_request(4, -1, 10.0); // highest priority
 
         let mut reqs = [r1, r2, r3, r4];
         reqs.sort();
 
-        let ids: Vec<&str> = reqs.iter().map(|r| r.request_id.as_str()).collect();
-        // d has priority -1 (first), then a,b,c ordered by arrival time
-        assert_eq!(ids, vec!["d", "a", "b", "c"]);
+        let ids: Vec<crate::RequestId> = reqs.iter().map(|r| r.request_id).collect();
+        // 4 has priority -1 (first), then 1, 2, 3 ordered by arrival time
+        let of = crate::RequestId::of_bits;
+        assert_eq!(ids, vec![of(4), of(1), of(2), of(3)]);
     }
 
     // -- Serde tests --
 
     #[test]
     fn test_request_serde_roundtrip() {
-        let req = make_request("r1", 0, 1.0);
+        let req = make_request(1, 0, 1.0);
         let json = serde_json::to_string(&req).unwrap();
         let req2: Request = serde_json::from_str(&json).unwrap();
-        assert_eq!(req2.request_id, "r1");
+        assert_eq!(req2.request_id, crate::RequestId::of_bits(1));
         assert_eq!(req2.num_prompt_tokens, 3);
         assert_eq!(req2.status, RequestStatus::Waiting);
     }

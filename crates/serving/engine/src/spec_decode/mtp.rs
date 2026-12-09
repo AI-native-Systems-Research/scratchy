@@ -179,6 +179,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use scratchy_core_common::RequestId;
+
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 
 use super::backend::{ForwardArgmaxRequest, SampledRows};
@@ -310,7 +312,7 @@ impl DraftVocab {
 /// A step's rows as its target runs them, in sequence order: what the head's passes read.
 #[derive(Clone, Copy, Debug)]
 pub struct StepRows<'a> {
-    pub req_ids: &'a [String],
+    pub req_ids: &'a [RequestId],
     pub input_ids: &'a [u32],
     pub positions: &'a [u32],
     pub slot_mapping: &'a [u32],
@@ -583,9 +585,9 @@ impl MtpDrafter {
     pub fn passes(
         &self,
         step: &StepRows<'_>,
-        history: &dyn Fn(&str) -> Option<Vec<u32>>,
-        plan: &HashSet<String>,
-        holds_draft_state: &mut dyn FnMut(&str) -> bool,
+        history: &dyn Fn(RequestId) -> Option<Vec<u32>>,
+        plan: &HashSet<RequestId>,
+        holds_draft_state: &mut dyn FnMut(RequestId) -> bool,
     ) -> Option<HeadPasses> {
         let stride = step.block_table_stride;
         let (mut prime, mut one) = (PassOne::empty(stride), PassOne::empty(stride));
@@ -605,14 +607,14 @@ impl MtpDrafter {
         };
         let mut wide = false;
         for i in (0..step.req_ids.len()).filter(|&i| plan.contains(&step.req_ids[i])) {
-            let tokens = history(&step.req_ids[i]).unwrap_or_default();
+            let tokens = history(step.req_ids[i]).unwrap_or_default();
             let rows = step.cu_seqlens_q[i] as usize..step.cu_seqlens_q[i + 1] as usize;
             let known = |&r: &usize| tokens.get(step.positions[r] as usize + 1).is_some();
             let split = match past_gate {
                 true => rows.end,
                 false => rows.start + rows.clone().take_while(known).count(),
             };
-            let split = match split < rows.end && !holds_draft_state(&step.req_ids[i]) {
+            let split = match split < rows.end && !holds_draft_state(step.req_ids[i]) {
                 true => rows.end,
                 false => split,
             };
@@ -736,13 +738,13 @@ impl MtpDrafter {
         picked: &[u32],
         step: &StepRows<'_>,
         produced: &[Vec<u32>],
-        history: &dyn Fn(&str) -> Option<Vec<u32>>,
-    ) -> HashMap<String, Vec<u32>> {
+        history: &dyn Fn(RequestId) -> Option<Vec<u32>>,
+    ) -> HashMap<RequestId, Vec<u32>> {
         let (k, passes) = (chain.drafts(), chain.passes());
         // Each sequence's newest row: the position before its newest token.
         let newest: Vec<Option<usize>> = (chain.steps.iter())
             .map(|&i| {
-                let tokens = history(&step.req_ids[i]).unwrap_or_default().len();
+                let tokens = history(step.req_ids[i]).unwrap_or_default().len();
                 tokens.checked_sub(2).filter(|_| !produced[i].is_empty())
             })
             .collect();
@@ -763,7 +765,7 @@ impl MtpDrafter {
                     step.req_ids[i],
                     newest + 1
                 );
-                Some((step.req_ids[i].clone(), d))
+                Some((step.req_ids[i], d))
             })
             .collect()
     }
@@ -773,14 +775,14 @@ impl Proposer for MtpProposer {
     fn plan(
         &mut self,
         sched: &SchedulerOutput,
-        takes_drafts: &dyn Fn(&str) -> bool,
-    ) -> HashSet<String> {
+        takes_drafts: &dyn Fn(RequestId) -> bool,
+    ) -> HashSet<RequestId> {
         // Every request `takes_drafts` admits is planned, gated or not: a step within the head's
         // budget chains for them, and a step past it runs pass 1 KV-only over their rows
         // (module docs), so head KV never has a hole.
         (sched.num_scheduled_tokens.keys())
-            .filter(|r| takes_drafts(r))
-            .cloned()
+            .copied()
+            .filter(|&r| takes_drafts(r))
             .collect()
     }
 
@@ -788,7 +790,7 @@ impl Proposer for MtpProposer {
         Some(self.config.max_seqs)
     }
 
-    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>) -> HashMap<String, Vec<u32>> {
+    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>) -> HashMap<RequestId, Vec<u32>> {
         // The worker drafted for the requests this step planned.
         ctx.worker_drafts.cloned().unwrap_or_default()
     }
@@ -802,7 +804,7 @@ mod tests {
     /// 11 tokens, `500..511`; the drafts `21..=23`); `b` runs an intermediate prefill chunk, 0..=2
     /// of an 8-token prompt.
     struct TwoSequences {
-        req_ids: Vec<String>,
+        req_ids: Vec<RequestId>,
         block_ids: Vec<Vec<u32>>,
         history_a: Vec<u32>,
         history_b: Vec<u32>,
@@ -841,19 +843,26 @@ mod tests {
         }
 
         /// The histories before the step.
-        fn before(&self) -> impl Fn(&str) -> Option<Vec<u32>> + '_ {
-            |id| match id {
-                "a" => Some(self.history_a.clone()),
-                "b" => Some(self.history_b.clone()),
-                _ => None,
+        fn before(&self) -> impl Fn(RequestId) -> Option<Vec<u32>> + '_ {
+            |id| {
+                if id == "a" {
+                    Some(self.history_a.clone())
+                } else if id == "b" {
+                    Some(self.history_b.clone())
+                } else {
+                    None
+                }
             }
         }
 
         /// The histories after it: `a` kept `kept` drafts and took its bonus token.
-        fn after(&self, kept: u32) -> impl Fn(&str) -> Option<Vec<u32>> + '_ {
-            move |id| match id {
-                "a" => Some((500..512 + kept).collect()),
-                _ => self.before()(id),
+        fn after(&self, kept: u32) -> impl Fn(RequestId) -> Option<Vec<u32>> + '_ {
+            move |id| {
+                if id == "a" {
+                    Some((500..512 + kept).collect())
+                } else {
+                    self.before()(id)
+                }
             }
         }
     }
@@ -861,7 +870,7 @@ mod tests {
     /// A step of three sequences: `a` and `b` as [`TwoSequences`]'s, plus `c` decoding at position
     /// 5 of its history (its block 7).
     struct ThreeSequences {
-        req_ids: Vec<String>,
+        req_ids: Vec<RequestId>,
         block_ids: Vec<Vec<u32>>,
         history_c: Vec<u32>,
         /// `a`'s every row, `b`'s and `c`'s last: rows 0..=3, 6 and 7.
@@ -897,12 +906,17 @@ mod tests {
         }
 
         /// The histories before the step: `a`'s and `b`'s as [`TwoSequences`]'s.
-        fn before(&self) -> impl Fn(&str) -> Option<Vec<u32>> + '_ {
-            |id| match id {
-                "a" => Some((500..511).collect()),
-                "b" => Some((700..708).collect()),
-                "c" => Some(self.history_c.clone()),
-                _ => None,
+        fn before(&self) -> impl Fn(RequestId) -> Option<Vec<u32>> + '_ {
+            |id| {
+                if id == "a" {
+                    Some((500..511).collect())
+                } else if id == "b" {
+                    Some((700..708).collect())
+                } else if id == "c" {
+                    Some(self.history_c.clone())
+                } else {
+                    None
+                }
             }
         }
     }
@@ -1011,12 +1025,12 @@ mod tests {
         assert_eq!(passes.drafting.expect("a drafts").chain.passes(), 3);
     }
 
-    fn ids(of: &[&str]) -> HashSet<String> {
-        of.iter().map(|&id| id.to_string()).collect()
+    fn ids(of: &[&str]) -> HashSet<RequestId> {
+        of.iter().map(|&id| RequestId::named(id)).collect()
     }
 
     /// A target that keeps every request's draft state.
-    fn any(_: &str) -> bool {
+    fn any(_: RequestId) -> bool {
         true
     }
 
@@ -1027,8 +1041,8 @@ mod tests {
     fn a_request_without_draft_state_only_primes() {
         let step = TwoSequences::new();
         let mut asked = Vec::new();
-        let mut refuse = |r: &str| {
-            asked.push(r.to_string());
+        let mut refuse = |r: RequestId| {
+            asked.push(r);
             false
         };
         let passes = DRAFTER
@@ -1057,9 +1071,12 @@ mod tests {
                 draft_vocab: draft_vocab.map(|(prefix, window)| DraftVocab { prefix, window }),
                 ..DRAFTER
             };
-            let history = |id: &str| match id {
-                "a" => Some(a.to_vec()),
-                _ => step.before()(id),
+            let history = |id: RequestId| {
+                if id == "a" {
+                    Some(a.to_vec())
+                } else {
+                    step.before()(id)
+                }
             };
             let prompt_lens = [prompt_a, 8];
             let rows = StepRows {
@@ -1178,9 +1195,12 @@ mod tests {
     #[test]
     fn a_prompt_s_newest_row_drafts_and_the_rest_prime() {
         let step = TwoSequences::new();
-        let ends = |id: &str| match id {
-            "b" => Some((700..703).collect()),
-            _ => step.before()(id),
+        let ends = |id: RequestId| {
+            if id == "b" {
+                Some((700..703).collect())
+            } else {
+                step.before()(id)
+            }
         };
         let passes = DRAFTER.passes(&step.rows(), &ends, &ids(&["a", "b"]), &mut any);
         let passes = passes.expect("passes");
@@ -1267,7 +1287,7 @@ mod tests {
                 &produced,
                 &step.after(3),
             );
-            d["a"].clone()
+            d[&RequestId::named("a")].clone()
         };
         assert_eq!(drafts(18), picked);
         assert_eq!(drafts(17), picked[..2]);
@@ -1372,7 +1392,7 @@ mod tests {
     /// its history takes no drafts. The proposer hands back the worker's drafts.
     #[test]
     fn a_step_past_the_head_s_sequences_plans_all_of_them() {
-        let takes = |_: &str| true;
+        let takes = |_: RequestId| true;
         let mut proposer = proposer();
         assert_eq!(proposer.max_seqs(), Some(2));
         assert_eq!(
@@ -1385,14 +1405,14 @@ mod tests {
             proposer.plan(&scheduled(&[("a", 11), ("b", 21)]), &takes),
             ids(&["a", "b"])
         );
-        let not_b = |id: &str| id != "b";
+        let not_b = |id: RequestId| id != "b";
         assert_eq!(
             proposer.plan(&scheduled(&[("a", 1), ("b", 0)]), &not_b),
             ids(&["a"])
         );
 
-        let drafts = HashMap::from([("a".to_string(), vec![7, 8])]);
-        let none = |_: &str| None;
+        let drafts = HashMap::from([(RequestId::named("a"), vec![7, 8])]);
+        let none = |_: RequestId| None;
         let mut ctx = ProposerStepCtx {
             scheduled_req_ids: &[],
             get_all_tokens: &none,

@@ -11,3 +11,7 @@ scratchy-core-common = { workspace = true }
 scratchy-core-config = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
+
+[dev-dependencies]
+# `RequestId::named`: the tests name their requests.
+scratchy-core-common = { workspace = true, features = ["test-support"] }

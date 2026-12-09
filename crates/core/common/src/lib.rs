@@ -18,6 +18,7 @@ pub mod forward_telemetry;
 pub mod kv;
 pub mod multimodal;
 pub mod request;
+pub mod request_id;
 pub mod sampled_rows;
 #[cfg(feature = "sampler-telemetry")]
 pub mod sampler_telemetry;
@@ -40,6 +41,7 @@ pub use multimodal::MultimodalData;
 pub use request::{
     BlockAnnotations, BlockKind, Request, RequestStatus, compute_block_flags_rope_on_read,
 };
+pub use request_id::RequestId;
 pub use sampling::{
     GpuSampleParams, LogprobsOutput, RequestOutputKind, SamplingParams, SamplingType, TokenLogprob,
     fnv_seed, fnv_seed64, seed_to_uniform,

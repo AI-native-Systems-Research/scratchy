@@ -20,7 +20,7 @@
 //! request's report instead of from scratch.
 
 use scratchy_core_common::kv::{CacheableTokens, KvExtent, KvSlotSpan};
-use scratchy_core_common::{Request, RequestStatus, SamplingParams};
+use scratchy_core_common::{Request, RequestId, RequestStatus, SamplingParams};
 use scratchy_core_config::SchedulerConfig;
 
 use super::core::{KVCacheManagerOps, Scheduler, SimpleBlockTracker, kbt};
@@ -49,18 +49,18 @@ enum WorkerReport {
     SharedWriteSlot,
 }
 
-fn wave_request(id: usize) -> Request {
+fn wave_request(id: RequestId, i: usize) -> Request {
     // Distinct prompts, so no request is served from another's cached prefix and every one prefills in
     // full — the shape that needs the most blocks, and the shape that starved.
-    let base = (id as u32 + 1) * 1_000_000;
+    let base = (i as u32 + 1) * 1_000_000;
     Request::new(
-        format!("r{id}"),
+        id,
         (base..base + PROMPT as u32).collect(),
         SamplingParams {
             max_tokens: Some(OUT),
             ..Default::default()
         },
-        id as f64,
+        i as f64,
         0,
         0,
         None,
@@ -82,7 +82,7 @@ fn history_end(r: &Request, pool_cursor: u32) -> u32 {
 /// One wave, driven to completion: per request, the step it was first given a token and the step it
 /// finished; and how many preemptions the wave took.
 struct Wave {
-    requests: Vec<(String, usize, usize)>,
+    requests: Vec<(RequestId, usize, usize)>,
     preemptions: usize,
 }
 
@@ -100,13 +100,13 @@ fn run_wave(report: WorkerReport) -> Wave {
         WorkerReport::SharedWriteSlot => Box::new(tracker.sharing_one_write_slot()),
     };
     let mut sched = Scheduler::new(&cfg, MAX_MODEL_LEN, tracker);
-    let ids: Vec<String> = (0..ROWS).map(|i| format!("r{i}")).collect();
-    for i in 0..ROWS {
-        sched.add_request(wave_request(i));
+    let ids: [RequestId; ROWS] = std::array::from_fn(|_| RequestId::mint());
+    for (i, &id) in ids.iter().enumerate() {
+        sched.add_request(wave_request(id, i));
     }
 
     // Every request the worker has been sent and not yet told is finished — what it reports over.
-    let mut worker_live: Vec<String> = Vec::new();
+    let mut worker_live: Vec<RequestId> = Vec::new();
     let mut first_token: Vec<Option<usize>> = vec![None; ROWS];
     let mut finished: Vec<Option<usize>> = vec![None; ROWS];
     let mut pool_cursor: u32 = 0;
@@ -125,22 +125,22 @@ fn run_wave(report: WorkerReport) -> Wave {
         }
         for nr in &out.scheduled_new_reqs {
             if !worker_live.contains(&nr.req_id) {
-                worker_live.push(nr.req_id.clone());
+                worker_live.push(nr.req_id);
             }
         }
         // The engine's part: a request whose chunk reached the end of its tokens samples one.
         let mut decoded_any = false;
-        for id in out.num_scheduled_tokens.keys() {
+        for &id in out.num_scheduled_tokens.keys() {
             let r = sched.get_request(id).expect("scheduled ⇒ known");
             if r.num_computed_tokens as usize >= r.num_tokens() {
-                let i = ids.iter().position(|x| x == id).expect("a wave request");
+                let i = ids.iter().position(|&x| x == id).expect("a wave request");
                 first_token[i].get_or_insert(step);
                 if r.num_prompt_tokens as usize != r.num_tokens() {
                     decoded_any = true;
                 }
                 sched.append_output_tokens(id, &[7]);
                 if sched.get_request(id).expect("known").num_output_tokens() >= OUT as usize {
-                    sched.finish_requests(&[id.as_str()], RequestStatus::FinishedLengthCapped);
+                    sched.finish_requests(&[id], RequestStatus::FinishedLengthCapped);
                     finished[i] = Some(step);
                 }
             }
@@ -152,12 +152,12 @@ fn run_wave(report: WorkerReport) -> Wave {
         if report == WorkerReport::SharedWriteSlot {
             let reach = worker_live
                 .iter()
-                .filter_map(|id| sched.get_request(id))
+                .filter_map(|&id| sched.get_request(id))
                 .map(|r| history_end(r, pool_cursor).max(r.num_prompt_tokens))
                 .max()
                 .unwrap_or(0);
             pool_cursor = pool_cursor.max(reach);
-            for id in &worker_live {
+            for &id in &worker_live {
                 let Some(r) = sched.get_request(id) else {
                     continue;
                 };
@@ -264,31 +264,32 @@ fn a_preempted_request_is_readmitted_as_a_request_that_holds_nothing() {
         2,
         "both prompts fit: one block each"
     );
-    sched.append_output_tokens("a", &[1]);
-    sched.append_output_tokens("b", &[2]);
+    let (a, b) = (RequestId::named("a"), RequestId::named("b"));
+    sched.append_output_tokens(a, &[1]);
+    sched.append_output_tokens(b, &[2]);
     let wide = KvExtent::new(KvSlotSpan::new(40), CacheableTokens::new(16));
-    sched.set_kv_extent("a", wide);
-    sched.set_kv_extent("b", wide);
+    sched.set_kv_extent(a, wide);
+    sched.set_kv_extent(b, wide);
     let out = sched.schedule();
     let preempted = out
         .preempted_req_ids
         .expect("a's decode at a 40-slot span needs three blocks, so the tail is preempted");
-    assert!(preempted.contains("b"), "the tail is preempted");
+    assert!(preempted.contains(&b), "the tail is preempted");
     // The worker still holds `b`, so its next report names it again.
-    sched.set_kv_extent("b", wide);
+    sched.set_kv_extent(b, wide);
 
     // `a` finishes; all three blocks are free. `b` is a fresh request of 17 tokens: two blocks.
-    sched.finish_requests(&["a"], RequestStatus::FinishedStopped);
+    sched.finish_requests(&[a], RequestStatus::FinishedStopped);
     let out = sched.schedule();
     let cr = &out.scheduled_cached_reqs;
-    let at = cr.req_ids.iter().position(|id| id == "b").unwrap_or_else(|| {
+    let at = cr.req_ids.iter().position(|&id| id == b).unwrap_or_else(|| {
         panic!(
             "b was not re-admitted into an empty three-block pool — it was sized by the 40-slot span its \
              freed blocks used to have (#694); kv_extent = {:?}",
-            sched.get_request("b").and_then(|r| r.kv_extent)
+            sched.get_request(b).and_then(|r| r.kv_extent)
         )
     });
-    assert!(cr.resumed_req_ids.contains("b"), "b comes back as a resume");
+    assert!(cr.resumed_req_ids.contains(&b), "b comes back as a resume");
     let blocks = cr.new_block_ids[at]
         .as_ref()
         .and_then(|g| g.first())

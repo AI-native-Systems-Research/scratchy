@@ -28,3 +28,7 @@ anyhow = { workspace = true }
 llguidance = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 toktrie = { workspace = true, optional = true }
+
+[dev-dependencies]
+# `RequestId::named`: the tests name their requests.
+scratchy-core-common = { workspace = true, features = ["test-support"] }

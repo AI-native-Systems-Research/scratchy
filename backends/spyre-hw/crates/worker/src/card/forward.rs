@@ -1644,7 +1644,7 @@ pub(crate) fn superdsc_forward_chunk(
                 cell: std::sync::Arc::new(scratchy_serving_engine::executor::DrainCell::new()),
                 sub,
                 seat,
-                owed: crate::card::exec::Owed::Prompt { id: id.to_string() },
+                owed: crate::card::exec::Owed::Prompt { id },
             });
         } else {
             run_card_launch::<Forwards>(rows_in, sh, sess, stage, meta, rung, laws)?;
@@ -1670,7 +1670,7 @@ pub(crate) fn superdsc_forward_chunk(
 /// whole: the gatherer builds it before any request runs, so nothing of the executor's
 /// borrows rides the wave.
 pub(crate) struct PackedTail {
-    pub(crate) id: String,
+    pub(crate) id: scratchy_core_common::RequestId,
     pub(crate) start: usize,
     pub(crate) toks: Vec<usize>,
     pub(crate) blocks: Vec<scratchy_target_spyre::paged_step::PoolPage>,
@@ -1760,7 +1760,7 @@ pub(crate) fn superdsc_forward_packed(
             .iter()
             .zip(sub.slots())
             .map(|(t, slot)| crate::card::exec::OwedTail {
-                id: t.id.clone(),
+                id: t.id,
                 pick: t.finishes.then_some(slot),
             })
             .collect();

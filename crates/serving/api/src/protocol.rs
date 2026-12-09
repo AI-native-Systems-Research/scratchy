@@ -567,10 +567,6 @@ pub struct ChatCompletionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_salt: Option<String>,
 
-    /// Custom request ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-
     /// Regex pattern for constrained decoding (mutually exclusive with `response_format` and `guided_grammar`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guided_regex: Option<String>,
@@ -752,10 +748,6 @@ pub struct CompletionRequest {
     /// Cache salt for prefix cache isolation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_salt: Option<String>,
-
-    /// Custom request ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
 
     /// Regex pattern for constrained decoding (mutually exclusive with `guided_grammar`).
     #[serde(skip_serializing_if = "Option::is_none")]

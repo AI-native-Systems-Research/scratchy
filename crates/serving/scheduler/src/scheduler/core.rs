@@ -18,7 +18,8 @@ use std::hash::{Hash, Hasher};
 
 use scratchy_core_common::multimodal::MultimodalData;
 use scratchy_core_common::{
-    BlockKind, HybridKvStores, KvBackedBlocks, KvBacking, KvBlockTokens, Request, RequestStatus,
+    BlockKind, HybridKvStores, KvBackedBlocks, KvBacking, KvBlockTokens, Request, RequestId,
+    RequestStatus,
 };
 use scratchy_core_config::{SchedulerConfig, SchedulerPolicy, SpansConfig};
 use tracing::warn;
@@ -144,7 +145,7 @@ pub trait KVCacheManagerOps: Send {
     ) -> Option<Vec<Vec<usize>>>;
 
     /// Free all blocks held by a request.
-    fn free(&mut self, request_id: &str);
+    fn free(&mut self, request_id: RequestId);
 
     /// 🦭 Seal: pad the request's token sequence to the next block boundary,
     /// hash the final block, and register it in the cache so future requests
@@ -153,10 +154,10 @@ pub trait KVCacheManagerOps: Send {
 
     /// Free blocks in volatile mode: push them to the front of the free queue
     /// so they are evicted first.
-    fn free_volatile(&mut self, request_id: &str);
+    fn free_volatile(&mut self, request_id: RequestId);
 
     /// Get the block IDs currently assigned to a request.
-    fn get_blocks(&self, request_id: &str) -> Vec<Vec<usize>>;
+    fn get_blocks(&self, request_id: RequestId) -> Vec<Vec<usize>>;
 
     /// Get the number of computed tokens from prefix cache for a new
     /// request.
@@ -225,7 +226,7 @@ pub trait KVCacheManagerOps: Send {
     /// with no slot to be had, it resumes cold.
     fn hold_recurrent_prefix(
         &mut self,
-        _request_id: &str,
+        _request_id: RequestId,
         plan: RecurrentPrefixPlan<SnapshotAt>,
     ) -> Held {
         Held::Admit(plan.located(|at, _| match at {
@@ -235,14 +236,14 @@ pub trait KVCacheManagerOps: Send {
     }
 
     /// Commit a plan from [`Self::plan_recurrent_prefix`] for a request that was just admitted.
-    fn admit_recurrent_prefix(&mut self, _request_id: &str, _plan: &RecurrentPrefixPlan) {}
+    fn admit_recurrent_prefix(&mut self, _request_id: RequestId, _plan: &RecurrentPrefixPlan) {}
 
     /// `request_id`'s chunk this step runs positions `(from, to]`: reserve a snapshot slot for
     /// each of its save points the chunk passes, where a slot is free or evictable. Every save
     /// point through `to` is consumed, reserved or not. At most [`MAX_STATE_SAVES_PER_STEP`].
     fn reserve_state_saves(
         &mut self,
-        _request_id: &str,
+        _request_id: RequestId,
         _from: u32,
         _to: u32,
     ) -> Vec<StateSnapshotOp> {
@@ -263,7 +264,7 @@ pub trait KVCacheManagerOps: Send {
     /// freed since. So does every block a request that took one of them from the cache registered:
     /// each of its keys attended KV nobody wrote. Returns `requests` and those, each once: none may
     /// run on.
-    fn forget_unwritten(&mut self, failed: StepId, requests: &[String]) -> Vec<String>;
+    fn forget_unwritten(&mut self, failed: StepId, requests: &[RequestId]) -> Vec<RequestId>;
 
     /// The snapshots this step moves between device memory and the disk tier (see
     /// [`SnapshotDiskOps`]), taken once its scheduling is done.
@@ -343,7 +344,7 @@ pub struct SimpleBlockTracker {
     free_queue: VecDeque<usize>,
 
     /// request_id -> (block_ids, num_blocks_held)
-    allocations: HashMap<String, (Vec<Vec<usize>>, usize)>,
+    allocations: HashMap<RequestId, (Vec<Vec<usize>>, usize)>,
 
     // --- Prefix caching fields ---
     /// Whether prefix caching is enabled.
@@ -360,7 +361,7 @@ pub struct SimpleBlockTracker {
     block_id_to_hash: HashMap<usize, u64>,
 
     /// Request ID → ordered list of block hashes.
-    req_to_hashes: HashMap<String, Vec<u64>>,
+    req_to_hashes: HashMap<RequestId, Vec<u64>>,
 
     /// The step being scheduled, or the last one if none is: what a block
     /// registered now is journaled under.
@@ -438,7 +439,7 @@ pub struct SimpleBlockTracker {
     /// Hybrid per-request block hashes, per group: `request_id ->
     /// Vec_by_group<GroupHashes>`. Extended as the request's tokens fill
     /// blocks, so each block is hashed and registered once.
-    hybrid_req_hashes: HashMap<String, Vec<GroupHashes>>,
+    hybrid_req_hashes: HashMap<RequestId, Vec<GroupHashes>>,
 
     /// Hybrid + caching: per running request, the sliding blocks that slid
     /// out of the window but cover its PROMPT's last window — what a re-sent
@@ -448,7 +449,7 @@ pub struct SimpleBlockTracker {
     /// block they may grow the store; they are freed with the request, or all
     /// at once by `release_kept_windows` when an allocation would otherwise
     /// fail: keeping a cache entry must never cost a preemption.
-    hybrid_kept: HashMap<String, Vec<usize>>,
+    hybrid_kept: HashMap<RequestId, Vec<usize>>,
 
     /// Per `space_slot`: how many `hybrid_kept` entries name the block. Each is
     /// also one of its `ref_cnt`.
@@ -465,7 +466,7 @@ struct RecurrentTracking {
     snapshots: StateSnapshots,
     /// `request_id -> (position, key)` save points still ahead of the request, ascending.
     /// Committed at admission, dropped when the request's blocks are freed.
-    save_points: HashMap<String, Vec<(u32, u64)>>,
+    save_points: HashMap<RequestId, Vec<(u32, u64)>>,
 }
 
 /// One request's full-block hashes in one hybrid group, and how many of its
@@ -482,7 +483,7 @@ struct StepJournal {
     step: StepId,
     /// Per request, each block it registered in the prefix cache while the
     /// step was scheduled.
-    registered: HashMap<String, Vec<(Origin, Registered)>>,
+    registered: HashMap<RequestId, Vec<(Origin, Registered)>>,
 }
 
 /// How a request came by a block it registered in the prefix cache.
@@ -819,9 +820,9 @@ impl SimpleBlockTracker {
     }
 
     /// Drop the recurrent-state bookkeeping of a request whose blocks are being freed.
-    fn forget_recurrent(&mut self, request_id: &str) {
+    fn forget_recurrent(&mut self, request_id: RequestId) {
         if let Some(rec) = self.recurrent.as_mut() {
-            rec.save_points.remove(request_id);
+            rec.save_points.remove(&request_id);
             rec.snapshots.drop_pending_of(request_id);
         }
     }
@@ -1113,7 +1114,7 @@ impl SimpleBlockTracker {
 
     /// Journal that request `id` registered `blocks` in the prefix cache, under the step being
     /// scheduled (`journal`).
-    fn record(&mut self, id: &str, blocks: impl IntoIterator<Item = (Origin, Registered)>) {
+    fn record(&mut self, id: RequestId, blocks: impl IntoIterator<Item = (Origin, Registered)>) {
         let mut blocks = blocks.into_iter().peekable();
         if blocks.peek().is_none() {
             return;
@@ -1126,10 +1127,10 @@ impl SimpleBlockTracker {
             });
         }
         let journal = self.journal.back_mut().expect("pushed above");
-        match journal.registered.get_mut(id) {
+        match journal.registered.get_mut(&id) {
             Some(registered) => registered.extend(blocks),
             None => {
-                journal.registered.insert(id.to_owned(), blocks.collect());
+                journal.registered.insert(id, blocks.collect());
             }
         }
     }
@@ -1369,7 +1370,7 @@ impl SimpleBlockTracker {
                 self.tallied(grp.space, slot, |t| t.kept_refs[slot] += 1);
             }
             self.hybrid_kept
-                .entry(request.request_id.clone())
+                .entry(request.request_id)
                 .or_default()
                 .extend(slots);
         }
@@ -1458,7 +1459,7 @@ impl SimpleBlockTracker {
 
         // Ensure a per-request entry with one (null-padded) table per group.
         self.allocations
-            .entry(request.request_id.clone())
+            .entry(request.request_id)
             .or_insert_with(|| (vec![Vec::new(); num_groups], 0));
 
         // 1. Free out-of-window blocks per sliding group BEFORE the capacity
@@ -1589,7 +1590,7 @@ impl SimpleBlockTracker {
 
         let held = total_tokens.div_ceil(groups[0].block_size.get());
         self.allocations
-            .insert(request.request_id.clone(), (tables.clone(), held));
+            .insert(request.request_id, (tables.clone(), held));
 
         // Register fresh FULL-block hashes (group-namespaced) so later requests
         // can hit them. Sliding groups register only in-window blocks: a NULL
@@ -1650,16 +1651,16 @@ impl SimpleBlockTracker {
         if !self.enable_caching {
             return;
         }
-        let id = &request.request_id;
+        let id = request.request_id;
         let (Some(groups), Some((tables, _))) =
-            (self.swa_groups.as_deref(), self.allocations.get(id))
+            (self.swa_groups.as_deref(), self.allocations.get(&id))
         else {
             return;
         };
         let all_tokens = &request.all_token_ids;
         let annotations = request.block_annotations.as_ref();
         let mm = request.mm_data.as_ref();
-        let mut req_hashes = (self.hybrid_req_hashes.get_mut(id))
+        let mut req_hashes = (self.hybrid_req_hashes.get_mut(&id))
             .map(std::mem::take)
             .unwrap_or_default();
         req_hashes.resize_with(groups.len(), GroupHashes::default);
@@ -1699,10 +1700,10 @@ impl SimpleBlockTracker {
             journaled.push((origin, Registered { group, slot, hash }));
         }
         self.record(id, journaled);
-        match self.hybrid_req_hashes.get_mut(id) {
+        match self.hybrid_req_hashes.get_mut(&id) {
             Some(kept) => *kept = req_hashes,
             None => {
-                self.hybrid_req_hashes.insert(id.clone(), req_hashes);
+                self.hybrid_req_hashes.insert(id, req_hashes);
             }
         }
     }
@@ -2075,16 +2076,15 @@ impl KVCacheManagerOps for SimpleBlockTracker {
                     }
                 }
                 debug_assert_eq!(all_ids.len(), needed, "block table must be dense+ordinal");
-                self.record(&request.request_id, journaled);
+                self.record(request.request_id, journaled);
 
                 // 4. req_to_hashes = positional full-block hashes (hit + miss
                 //    alike), so free/seal/re-admit accounting stays consistent.
                 let full_hashes: Vec<u64> =
                     all_hashes.iter().take(num_full_blocks).copied().collect();
-                self.req_to_hashes
-                    .insert(request.request_id.clone(), full_hashes);
+                self.req_to_hashes.insert(request.request_id, full_hashes);
                 self.allocations
-                    .insert(request.request_id.clone(), (vec![all_ids.clone()], needed));
+                    .insert(request.request_id, (vec![all_ids.clone()], needed));
                 return Some(vec![all_ids]);
             }
         }
@@ -2116,7 +2116,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
         // Merge with existing allocation.
         let entry = self
             .allocations
-            .entry(request.request_id.clone())
+            .entry(request.request_id)
             .or_insert_with(|| (vec![Vec::new()], 0));
         entry.0[0].extend(new_block_ids.iter().copied());
         entry.1 = needed;
@@ -2148,23 +2148,22 @@ impl KVCacheManagerOps for SimpleBlockTracker {
             }
 
             if !hashes.is_empty() {
-                self.req_to_hashes
-                    .insert(request.request_id.clone(), hashes);
+                self.req_to_hashes.insert(request.request_id, hashes);
             }
         }
 
         // Return all block IDs for this request (single KV cache group).
         let result = entry.0.clone();
-        self.record(&request.request_id, journaled);
+        self.record(request.request_id, journaled);
         Some(result)
     }
 
-    fn free(&mut self, request_id: &str) {
+    fn free(&mut self, request_id: RequestId) {
         self.forget_recurrent(request_id);
-        if let Some((block_ids_groups, _num_blocks)) = self.allocations.remove(request_id) {
+        if let Some((block_ids_groups, _num_blocks)) = self.allocations.remove(&request_id) {
             // Remove per-request hash tracking (hashes stay in block_hash_to_id).
-            self.req_to_hashes.remove(request_id);
-            self.hybrid_req_hashes.remove(request_id);
+            self.req_to_hashes.remove(&request_id);
+            self.hybrid_req_hashes.remove(&request_id);
 
             // Hybrid path: return each group's (non-null) blocks to its block
             // space as the request's cache. The null block is filtered.
@@ -2174,7 +2173,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
                 for (space, group) in spaces.into_iter().zip(&block_ids_groups) {
                     self.free_hybrid_blocks(space, group, Freed::Cached);
                 }
-                let kept = self.hybrid_kept.remove(request_id).unwrap_or_default();
+                let kept = self.hybrid_kept.remove(&request_id).unwrap_or_default();
                 self.free_kept(kept);
                 return;
             }
@@ -2235,10 +2234,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
             _ => return,
         };
 
-        let hashes = self
-            .req_to_hashes
-            .entry(request.request_id.clone())
-            .or_default();
+        let hashes = self.req_to_hashes.entry(request.request_id).or_default();
         // An aborted request's last chunk may still be in flight: sealed blocks are journaled too.
         let mut journaled = Vec::new();
         for i in hashes.len()..num_full_blocks {
@@ -2265,18 +2261,18 @@ impl KVCacheManagerOps for SimpleBlockTracker {
                 }
             }
         }
-        self.record(&request.request_id, journaled);
+        self.record(request.request_id, journaled);
     }
 
-    fn free_volatile(&mut self, request_id: &str) {
+    fn free_volatile(&mut self, request_id: RequestId) {
         // The lowest-free-first heap has no front to free to.
         if self.swa_groups.is_some() {
             return self.free(request_id);
         }
         self.forget_recurrent(request_id);
-        if let Some((block_ids_groups, _num_blocks)) = self.allocations.remove(request_id) {
-            self.req_to_hashes.remove(request_id);
-            self.hybrid_req_hashes.remove(request_id);
+        if let Some((block_ids_groups, _num_blocks)) = self.allocations.remove(&request_id) {
+            self.req_to_hashes.remove(&request_id);
+            self.hybrid_req_hashes.remove(&request_id);
 
             // Free blocks and push to the FRONT of the free queue so they
             // are evicted first (before non-volatile blocks).
@@ -2293,9 +2289,9 @@ impl KVCacheManagerOps for SimpleBlockTracker {
         }
     }
 
-    fn get_blocks(&self, request_id: &str) -> Vec<Vec<usize>> {
+    fn get_blocks(&self, request_id: RequestId) -> Vec<Vec<usize>> {
         self.allocations
-            .get(request_id)
+            .get(&request_id)
             .map(|(blocks, _)| blocks.clone())
             .unwrap_or_else(|| vec![Vec::new()])
     }
@@ -2556,7 +2552,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
 
     fn hold_recurrent_prefix(
         &mut self,
-        request_id: &str,
+        request_id: RequestId,
         plan: RecurrentPrefixPlan<SnapshotAt>,
     ) -> Held {
         // The restored slot is READ before this step's forward, so it is pinned for the step;
@@ -2585,35 +2581,34 @@ impl KVCacheManagerOps for SimpleBlockTracker {
         Held::Admit(plan)
     }
 
-    fn admit_recurrent_prefix(&mut self, request_id: &str, plan: &RecurrentPrefixPlan) {
+    fn admit_recurrent_prefix(&mut self, request_id: RequestId, plan: &RecurrentPrefixPlan) {
         let Some(rec) = self.recurrent.as_mut() else {
             return;
         };
         if plan.save_points.is_empty() {
-            rec.save_points.remove(request_id);
+            rec.save_points.remove(&request_id);
         } else {
-            rec.save_points
-                .insert(request_id.to_owned(), plan.save_points.clone());
+            rec.save_points.insert(request_id, plan.save_points.clone());
         }
     }
 
     fn reserve_state_saves(
         &mut self,
-        request_id: &str,
+        request_id: RequestId,
         from: u32,
         to: u32,
     ) -> Vec<StateSnapshotOp> {
         let Some(rec) = self.recurrent.as_mut() else {
             return Vec::new();
         };
-        let Some(points) = rec.save_points.get_mut(request_id) else {
+        let Some(points) = rec.save_points.get_mut(&request_id) else {
             return Vec::new();
         };
         // Consumed whether or not a slot is free: the scan passes them this step.
         let passed = points.iter().take_while(|&&(p, _)| p <= to).count();
         let passed: Vec<(u32, u64)> = points.drain(..passed).collect();
         if points.is_empty() {
-            rec.save_points.remove(request_id);
+            rec.save_points.remove(&request_id);
         }
         (passed.into_iter())
             .filter(|&(position, _)| position > from)
@@ -2621,7 +2616,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
             .filter_map(|(position, key)| {
                 let slot = self.reserve_snapshot(key, position, request_id)?;
                 Some(StateSnapshotOp {
-                    req_id: request_id.to_owned(),
+                    req_id: request_id,
                     slot,
                     position,
                     key,
@@ -2633,7 +2628,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
     fn commit_state_saves(&mut self, saves: &[StateSnapshotOp]) {
         if let Some(rec) = self.recurrent.as_mut() {
             for op in saves {
-                rec.snapshots.commit(op.slot, op.key, &op.req_id);
+                rec.snapshots.commit(op.slot, op.key, op.req_id);
             }
         }
     }
@@ -2650,7 +2645,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
         }
     }
 
-    fn forget_unwritten(&mut self, failed: StepId, requests: &[String]) -> Vec<String> {
+    fn forget_unwritten(&mut self, failed: StepId, requests: &[RequestId]) -> Vec<RequestId> {
         let mut doomed = requests.to_vec();
         let mut newly = doomed.clone();
         let mut gone = HashSet::new();
@@ -2668,16 +2663,16 @@ impl KVCacheManagerOps for SimpleBlockTracker {
                 gone.insert(block);
             }
             // A request that took one of them from the cache: every key it computed attended it.
-            let took: HashSet<&String> = (self.journal.iter())
+            let took: HashSet<RequestId> = (self.journal.iter())
                 .filter(|j| j.step >= failed)
                 .flat_map(|j| j.registered.iter())
                 .filter(|(_, blocks)| {
                     (blocks.iter()).any(|(o, b)| *o == Origin::Took && gone.contains(b))
                 })
-                .map(|(id, _)| id)
+                .map(|(&id, _)| id)
                 .collect();
-            newly = took.into_iter().cloned().collect();
-            doomed.extend(newly.iter().cloned());
+            newly = took.into_iter().collect();
+            doomed.extend(newly.iter().copied());
         }
         doomed
     }
@@ -2691,7 +2686,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
     fn commit_fills(&mut self, fills: &[SnapshotFill]) {
         if let Some(rec) = self.recurrent.as_mut() {
             for f in fills {
-                rec.snapshots.commit(f.slot, f.key, &f.req_id);
+                rec.snapshots.commit(f.slot, f.key, f.req_id);
             }
         }
     }
@@ -2709,7 +2704,7 @@ impl SimpleBlockTracker {
     /// ⭐ A SLOT FOR `key`'s NEW SNAPSHOT, written by `writer`'s step ([`Self::snapshot_slot`]).
     /// `None` when `key` has one, or every snapshot is read or written this step and no memory
     /// can be had.
-    fn reserve_snapshot(&mut self, key: u64, position: u32, writer: &str) -> Option<usize> {
+    fn reserve_snapshot(&mut self, key: u64, position: u32, writer: RequestId) -> Option<usize> {
         if self.recurrent.as_ref()?.snapshots.contains(key) {
             return None;
         }
@@ -2723,7 +2718,7 @@ impl SimpleBlockTracker {
 
     /// ⭐ READ `key`'s SNAPSHOT BACK FROM THE DISK TIER for `reader` to restore once the step comes
     /// back, into a slot ([`Self::snapshot_slot`]). `None` when no slot can be had.
-    fn fill_snapshot(&mut self, key: u64, reader: &str) -> Option<usize> {
+    fn fill_snapshot(&mut self, key: u64, reader: RequestId) -> Option<usize> {
         let slot = self.snapshot_slot(reader)?;
         self.recurrent.as_mut()?.snapshots.fill(slot, key, reader);
         Some(slot)
@@ -2732,7 +2727,7 @@ impl SimpleBlockTracker {
     /// ⭐ A SLOT FOR A SNAPSHOT `writer`'s step writes or restores: an empty one, else the slot of
     /// the snapshot it evicts — written out to the disk tier, where a hit reads it back. The pool
     /// is mapped at startup, so every slot is.
-    fn snapshot_slot(&mut self, writer: &str) -> Option<usize> {
+    fn snapshot_slot(&mut self, writer: RequestId) -> Option<usize> {
         let rec = self.recurrent.as_ref()?;
         rec.snapshots
             .empty_slot()
@@ -2786,15 +2781,15 @@ pub struct Scheduler {
 
     // -- Request state --
     /// All tracked requests: `req_id -> Request`.
-    requests: HashMap<String, Request>,
+    requests: HashMap<RequestId, Request>,
     /// Queue of requests waiting to be scheduled.
     waiting: Box<dyn RequestQueue>,
     /// Requests currently in the running state.
     running: Vec<Request>,
     /// Index: `req_id -> index in running`. Kept in sync for O(1) lookup.
-    running_req_idx: HashMap<String, usize>,
+    running_req_idx: HashMap<RequestId, usize>,
     /// Request IDs finished between the previous and current steps.
-    finished_req_ids: HashSet<String>,
+    finished_req_ids: HashSet<RequestId>,
     /// Scheduling pause state.
     pause_state: PauseState,
 
@@ -2883,7 +2878,7 @@ impl Scheduler {
     /// Push a request onto the running queue and update the O(1) index.
     fn running_push(&mut self, request: Request) {
         let idx = self.running.len();
-        self.running_req_idx.insert(request.request_id.clone(), idx);
+        self.running_req_idx.insert(request.request_id, idx);
         self.running.push(request);
     }
 
@@ -2923,7 +2918,7 @@ impl Scheduler {
             RequestStatus::Running,
             "Only running requests can be preempted"
         );
-        self.kv_cache.free(&request.request_id);
+        self.kv_cache.free(request.request_id);
         request.status = RequestStatus::Preempted;
         request.num_computed_tokens = 0;
         request.spec_token_ids.clear();
@@ -2951,8 +2946,8 @@ impl Scheduler {
         &self,
         running_reqs: &[usize],
         resumed_reqs: &[usize],
-        num_scheduled_tokens: &HashMap<String, usize>,
-        req_to_new_blocks: &HashMap<String, Vec<Vec<usize>>>,
+        num_scheduled_tokens: &HashMap<RequestId, usize>,
+        req_to_new_blocks: &HashMap<RequestId, Vec<Vec<usize>>>,
     ) -> CachedRequestData {
         let mut req_ids = Vec::new();
         let mut resumed_req_ids = HashSet::new();
@@ -2970,10 +2965,10 @@ impl Scheduler {
         for (idx, &slot) in running_reqs.iter().chain(resumed_reqs.iter()).enumerate() {
             let is_resumed = idx >= running_reqs.len();
             let req = &self.running[slot];
-            let req_id = req.request_id.clone();
+            let req_id = req.request_id;
 
             if is_resumed {
-                resumed_req_ids.insert(req_id.clone());
+                resumed_req_ids.insert(req_id);
             }
 
             if send_pp_tokens {
@@ -2984,7 +2979,7 @@ impl Scheduler {
                 new_token_ids.push(token_ids);
             }
 
-            // Block IDs: convert to the output format. Look up before moving req_id.
+            // Block IDs: convert to the output format.
             let blocks = req_to_new_blocks.get(&req_id).cloned();
             new_block_ids.push(blocks);
 
@@ -3055,19 +3050,18 @@ impl Scheduler {
     /// if the request was found and not already finished.
     fn finish_single_request(
         &mut self,
-        request_id: &str,
+        request_id: RequestId,
         status: RequestStatus,
-    ) -> Option<(String, u32)> {
+    ) -> Option<(RequestId, u32)> {
         // Check if the request exists.
-        let request = self.requests.get(request_id)?;
+        let request = self.requests.get(&request_id)?;
         if request.status.is_finished() {
             return None;
         }
         let client_index = request.client_index;
-        let req_id = request.request_id.clone();
 
         // Remove from running queue.
-        if let Some(&pos) = self.running_req_idx.get(request_id) {
+        if let Some(&pos) = self.running_req_idx.get(&request_id) {
             let mut request = self.running_remove(pos);
             // 🦭 Seal: pad + hash the final partial block so it's cacheable.
             if request.seal {
@@ -3077,43 +3071,43 @@ impl Scheduler {
             // so the blocks persist for future cache hits. Volatile eviction
             // (front-of-queue) happens at read time, not finish time.
             if request.volatile && !request.seal {
-                self.kv_cache.free_volatile(&request.request_id);
+                self.kv_cache.free_volatile(request.request_id);
             } else {
-                self.kv_cache.free(&request.request_id);
+                self.kv_cache.free(request.request_id);
             }
             request.status = status;
-            self.requests.insert(request.request_id.clone(), request);
+            self.requests.insert(request.request_id, request);
         } else {
             // Remove from waiting queue.
             self.waiting.remove_request(request_id);
-            if let Some(r) = self.requests.get_mut(request_id) {
+            if let Some(r) = self.requests.get_mut(&request_id) {
                 r.status = status;
             }
         }
 
-        self.finished_req_ids.insert(req_id.clone());
-        Some((req_id, client_index))
+        self.finished_req_ids.insert(request_id);
+        Some((request_id, client_index))
     }
 
     // -- Request accessors (used by EngineCore for stop criteria) --
 
     /// Get a reference to a request by ID.
-    pub fn get_request(&self, request_id: &str) -> Option<&Request> {
-        self.requests.get(request_id)
+    pub fn get_request(&self, request_id: RequestId) -> Option<&Request> {
+        self.requests.get(&request_id)
     }
 
     /// Get a mutable reference to a request by ID.
-    pub fn get_request_mut(&mut self, request_id: &str) -> Option<&mut Request> {
-        self.requests.get_mut(request_id)
+    pub fn get_request_mut(&mut self, request_id: RequestId) -> Option<&mut Request> {
+        self.requests.get_mut(&request_id)
     }
 
     /// Set speculative draft token IDs on a request, updating both the
     /// canonical `requests` map and the `running` list.
-    pub fn set_spec_token_ids(&mut self, request_id: &str, spec_token_ids: Vec<u32>) {
-        if let Some(request) = self.requests.get_mut(request_id) {
+    pub fn set_spec_token_ids(&mut self, request_id: RequestId, spec_token_ids: Vec<u32>) {
+        if let Some(request) = self.requests.get_mut(&request_id) {
             request.spec_token_ids = spec_token_ids.clone();
         }
-        if let Some(&idx) = self.running_req_idx.get(request_id) {
+        if let Some(&idx) = self.running_req_idx.get(&request_id) {
             self.running[idx].spec_token_ids = spec_token_ids;
         }
     }
@@ -3128,8 +3122,8 @@ impl Scheduler {
     /// Matches Python's `scheduler.update_from_output()`:
     ///   `request.num_computed_tokens -= num_rejected`
     ///   `request.num_output_placeholders -= num_rejected`
-    pub fn rewind_num_computed_tokens(&mut self, request_id: &str, num_rejected: usize) {
-        if let Some(request) = self.requests.get_mut(request_id) {
+    pub fn rewind_num_computed_tokens(&mut self, request_id: RequestId, num_rejected: usize) {
+        if let Some(request) = self.requests.get_mut(&request_id) {
             request.num_computed_tokens = request
                 .num_computed_tokens
                 .saturating_sub(num_rejected as u32);
@@ -3137,7 +3131,7 @@ impl Scheduler {
                 .num_output_placeholders
                 .saturating_sub(num_rejected as u32);
         }
-        if let Some(&idx) = self.running_req_idx.get(request_id) {
+        if let Some(&idx) = self.running_req_idx.get(&request_id) {
             let running_req = &mut self.running[idx];
             running_req.num_computed_tokens = running_req
                 .num_computed_tokens
@@ -3150,8 +3144,8 @@ impl Scheduler {
 
     /// Append output token IDs to a request, updating both the canonical
     /// `requests` map and the `running` list.
-    pub fn append_output_tokens(&mut self, request_id: &str, token_ids: &[u32]) {
-        if let Some(request) = self.requests.get_mut(request_id) {
+    pub fn append_output_tokens(&mut self, request_id: RequestId, token_ids: &[u32]) {
+        if let Some(request) = self.requests.get_mut(&request_id) {
             request.append_output_token_ids(token_ids);
             // Async scheduling: decrement placeholders now that actual
             // tokens have arrived from the GPU.
@@ -3170,7 +3164,7 @@ impl Scheduler {
             }
         }
         // Also update the running list copy via O(1) index lookup.
-        if let Some(&idx) = self.running_req_idx.get(request_id) {
+        if let Some(&idx) = self.running_req_idx.get(&request_id) {
             let running_req = &mut self.running[idx];
             running_req.append_output_token_ids(token_ids);
             running_req.num_output_placeholders = running_req
@@ -3223,10 +3217,10 @@ impl Scheduler {
     /// now stop being hits ([`KVCacheManagerOps::forget_unwritten`]). So do the snapshots it was to
     /// read back from disk. Returns the requests that cannot run on: the step's own, and any a step
     /// behind it admitted onto those blocks. The caller aborts them.
-    pub fn forget_unwritten(&mut self, failed: &SchedulerOutput) -> Vec<String> {
+    pub fn forget_unwritten(&mut self, failed: &SchedulerOutput) -> Vec<RequestId> {
         self.kv_cache
             .forget_fills(&failed.recurrent_state.disk.fills);
-        let requests: Vec<String> = failed.num_scheduled_tokens.keys().cloned().collect();
+        let requests: Vec<RequestId> = failed.num_scheduled_tokens.keys().copied().collect();
         self.kv_cache.forget_unwritten(failed.step, &requests)
     }
 
@@ -3246,14 +3240,14 @@ impl Scheduler {
     /// ⛔ ONLY FOR A REQUEST THAT IS RUNNING. A worker reports every request it still holds, and it is told
     /// only about FINISHED ones — so a preempted request, whose blocks are freed, keeps being reported, and
     /// writing that into its record would size its re-admission by KV it no longer has (#694).
-    pub fn set_kv_extent(&mut self, request_id: &str, extent: scratchy_core_common::KvExtent) {
-        if let Some(request) = self.requests.get_mut(request_id) {
+    pub fn set_kv_extent(&mut self, request_id: RequestId, extent: scratchy_core_common::KvExtent) {
+        if let Some(request) = self.requests.get_mut(&request_id) {
             if request.status != RequestStatus::Running {
                 return;
             }
             request.kv_extent = Some(extent);
         }
-        if let Some(&idx) = self.running_req_idx.get(request_id) {
+        if let Some(&idx) = self.running_req_idx.get(&request_id) {
             self.running[idx].kv_extent = Some(extent);
         }
     }
@@ -3348,16 +3342,16 @@ impl SchedulerInterface for Scheduler {
         let mut scheduled_running_reqs: Vec<usize> = Vec::new();
         let mut preempted_reqs: Vec<Request> = Vec::new();
 
-        let mut req_to_new_blocks: HashMap<String, Vec<Vec<usize>>> = HashMap::new();
+        let mut req_to_new_blocks: HashMap<RequestId, Vec<Vec<usize>>> = HashMap::new();
         // Spans Phase 2: per new request, the logical block indices that are
         // reused cache hits (shared via §a) → worker skips rewriting their KV.
-        let mut req_to_reused_blocks: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut num_scheduled_tokens: HashMap<String, usize> = HashMap::new();
+        let mut req_to_reused_blocks: HashMap<RequestId, Vec<usize>> = HashMap::new();
+        let mut num_scheduled_tokens: HashMap<RequestId, usize> = HashMap::new();
         let mut state_restores: Vec<StateSnapshotOp> = Vec::new();
         let mut admissions: Vec<RecurrentAdmissionOp> = Vec::new();
         let mut cached_kv: Vec<CachedKvOp> = Vec::new();
         let mut token_budget = self.max_num_scheduled_tokens;
-        let mut scheduled_spec_decode_tokens: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut scheduled_spec_decode_tokens: HashMap<RequestId, Vec<u32>> = HashMap::new();
 
         if self.pause_state == PauseState::PausedAll {
             token_budget = 0;
@@ -3460,7 +3454,7 @@ impl SchedulerInterface for Scheduler {
                 // Successfully allocated. Zero-copy: record the running index;
                 // the request is read by reference in make_cached_request_data.
                 scheduled_running_reqs.push(req_index);
-                let request_id = self.running[req_index].request_id.clone();
+                let request_id = self.running[req_index].request_id;
 
                 // Handle speculative decode tokens.
                 if !self.running[req_index].spec_token_ids.is_empty() {
@@ -3471,7 +3465,7 @@ impl SchedulerInterface for Scheduler {
                         let spec_ids = &self.running[req_index].spec_token_ids;
                         let truncated: Vec<u32> =
                             spec_ids.iter().take(num_scheduled_spec).copied().collect();
-                        scheduled_spec_decode_tokens.insert(request_id.clone(), truncated);
+                        scheduled_spec_decode_tokens.insert(request_id, truncated);
                     }
                     // Clear spec tokens for next step (both running list and canonical map).
                     self.running[req_index].spec_token_ids.clear();
@@ -3480,7 +3474,7 @@ impl SchedulerInterface for Scheduler {
                     }
                 }
 
-                req_to_new_blocks.insert(request_id.clone(), blocks);
+                req_to_new_blocks.insert(request_id, blocks);
                 num_scheduled_tokens.insert(request_id, num_new_tokens);
                 token_budget -= num_new_tokens;
                 req_index += 1;
@@ -3496,7 +3490,7 @@ impl SchedulerInterface for Scheduler {
                     // a silent livelock the no-progress watchdog only breaks
                     // after 60s (measured, real launch-claude traffic). Fail
                     // the request NOW with a real reason instead.
-                    let rid = self.running[req_index].request_id.clone();
+                    let rid = self.running[req_index].request_id;
                     warn!(
                         request_id = %rid,
                         computed = self.running[req_index].num_computed_tokens,
@@ -3504,7 +3498,7 @@ impl SchedulerInterface for Scheduler {
                         "KV pool exhausted mid-request with nothing to preempt \
                          — aborting the request (would otherwise livelock)"
                     );
-                    self.finish_requests(&[&rid], RequestStatus::FinishedAborted);
+                    self.finish_requests(&[rid], RequestStatus::FinishedAborted);
                     break;
                 }
 
@@ -3518,7 +3512,7 @@ impl SchedulerInterface for Scheduler {
                     self.preempt_request(&mut preempted);
 
                     // Remove from scheduled lists if it was already scheduled.
-                    let pid = preempted.request_id.clone();
+                    let pid = preempted.request_id;
                     if let Some(tokens) = num_scheduled_tokens.remove(&pid) {
                         token_budget += tokens;
                     }
@@ -3535,7 +3529,7 @@ impl SchedulerInterface for Scheduler {
                     self.preempt_request(&mut preempted);
 
                     // Restore budget if this request was scheduled.
-                    let pid = preempted.request_id.clone();
+                    let pid = preempted.request_id;
                     if let Some(tokens) = num_scheduled_tokens.remove(&pid) {
                         token_budget += tokens;
                     }
@@ -3575,7 +3569,7 @@ impl SchedulerInterface for Scheduler {
                         .expect("every queued request has a canonical record"),
                     None => break,
                 };
-                let request_id = request.request_id.clone();
+                let request_id = request.request_id;
 
                 // Get computed blocks from prefix cache. `cached_blocks[0]` is
                 // the per-logical-block hit list (usize::MAX for misses) —
@@ -3598,7 +3592,7 @@ impl SchedulerInterface for Scheduler {
                 let kv_hit_tokens = num_cached_tokens;
                 let planned = (self.kv_cache).plan_recurrent_prefix(&request, num_cached_tokens);
                 let held =
-                    planned.map(|plan| self.kv_cache.hold_recurrent_prefix(&request_id, plan));
+                    planned.map(|plan| self.kv_cache.hold_recurrent_prefix(request_id, plan));
                 let recurrent = match held {
                     Some(Held::Admit(plan)) => Some(plan),
                     // Its snapshot is being read back from disk: first in line for the step after.
@@ -3667,7 +3661,7 @@ impl SchedulerInterface for Scheduler {
                     if let Some(r) = self.requests.get_mut(&request_id) {
                         r.status = RequestStatus::FinishedIgnored;
                     }
-                    self.finished_req_ids.insert(request_id.clone());
+                    self.finished_req_ids.insert(request_id);
                     // Do NOT re-queue; move on to the next waiting request.
                     continue;
                 }
@@ -3729,19 +3723,19 @@ impl SchedulerInterface for Scheduler {
                             let reused: Vec<usize> =
                                 (0..hits.len()).filter(|&i| hits[i] != usize::MAX).collect();
                             if !reused.is_empty() {
-                                req_to_reused_blocks.insert(request_id.clone(), reused);
+                                req_to_reused_blocks.insert(request_id, reused);
                             }
                         }
                         if let Some(plan) = &recurrent {
-                            self.kv_cache.admit_recurrent_prefix(&request_id, plan);
+                            self.kv_cache.admit_recurrent_prefix(request_id, plan);
                             admissions.push(RecurrentAdmissionOp {
-                                req_id: request_id.clone(),
+                                req_id: request_id,
                                 resume: plan.tokens,
                                 save_points: plan.save_points.iter().map(|&(p, _)| p).collect(),
                             });
                             if let Some((slot, key)) = plan.restore {
                                 state_restores.push(StateSnapshotOp {
-                                    req_id: request_id.clone(),
+                                    req_id: request_id,
                                     slot,
                                     position: plan.tokens,
                                     key,
@@ -3749,7 +3743,7 @@ impl SchedulerInterface for Scheduler {
                             }
                             if kv_hit_tokens > num_computed_tokens {
                                 cached_kv.push(CachedKvOp {
-                                    req_id: request_id.clone(),
+                                    req_id: request_id,
                                     through: kv_hit_tokens,
                                 });
                             }
@@ -3782,8 +3776,8 @@ impl SchedulerInterface for Scheduler {
                             scheduled_resumed_reqs.push(self.running.len() - 1);
                         }
 
-                        req_to_new_blocks.insert(request_id.clone(), blocks);
-                        num_scheduled_tokens.insert(request_id.clone(), num_new_tokens);
+                        req_to_new_blocks.insert(request_id, blocks);
+                        num_scheduled_tokens.insert(request_id, num_new_tokens);
                         token_budget -= num_new_tokens;
 
                         // Update the requests map.
@@ -3824,7 +3818,7 @@ impl SchedulerInterface for Scheduler {
                 };
                 let saves = self
                     .kv_cache
-                    .reserve_state_saves(&request.request_id, from, to);
+                    .reserve_state_saves(request.request_id, from, to);
                 state_saves.extend(saves);
             }
         }
@@ -3861,7 +3855,7 @@ impl SchedulerInterface for Scheduler {
             &req_to_new_blocks,
         );
 
-        let preempted_req_ids: HashSet<String> =
+        let preempted_req_ids: HashSet<RequestId> =
             preempted_reqs.into_iter().map(|r| r.request_id).collect();
 
         let output = SchedulerOutput {
@@ -3899,16 +3893,15 @@ impl SchedulerInterface for Scheduler {
     }
 
     fn add_request(&mut self, request: Request) {
-        self.requests
-            .insert(request.request_id.clone(), request.clone());
+        self.requests.insert(request.request_id, request.clone());
         self.waiting.add_request(request);
     }
 
     fn finish_requests(
         &mut self,
-        request_ids: &[&str],
+        request_ids: &[RequestId],
         finished_status: RequestStatus,
-    ) -> Vec<(String, u32)> {
+    ) -> Vec<(RequestId, u32)> {
         let mut result = Vec::new();
         for &req_id in request_ids {
             if let Some(pair) = self.finish_single_request(req_id, finished_status) {
@@ -3922,11 +3915,11 @@ impl SchedulerInterface for Scheduler {
         self.running.len() + self.waiting.len()
     }
 
-    fn get_unfinished_request_ids(&self) -> Vec<String> {
+    fn get_unfinished_request_ids(&self) -> Vec<RequestId> {
         self.running
             .iter()
             .chain(self.waiting.iter())
-            .map(|r| r.request_id.clone())
+            .map(|r| r.request_id)
             .collect()
     }
 
@@ -3966,10 +3959,10 @@ impl SchedulerInterface for Scheduler {
     }
 
     fn shutdown(&mut self) {
-        // Free all running requests via drain to avoid intermediate Vec<String>.
+        // Free all running requests via drain to avoid an intermediate id list.
         self.running_req_idx.clear();
         for req in self.running.drain(..) {
-            self.kv_cache.free(&req.request_id);
+            self.kv_cache.free(req.request_id);
         }
 
         // Drain waiting queue.
@@ -3990,6 +3983,11 @@ mod tests {
     use super::*;
     use scratchy_core_common::SamplingParams;
     use scratchy_core_config::SchedulerConfig;
+
+    /// The test's request named `name` ([`RequestId::named`]).
+    fn rid(name: &str) -> RequestId {
+        RequestId::named(name)
+    }
 
     // Helper: create a default scheduler config for testing.
     fn test_scheduler_config() -> SchedulerConfig {
@@ -4085,7 +4083,7 @@ mod tests {
         let output = sched.schedule();
         assert_eq!(output.scheduled_new_reqs.len(), 1);
         assert_eq!(output.scheduled_new_reqs[0].req_id, "r1");
-        assert_eq!(*output.num_scheduled_tokens.get("r1").unwrap(), 10);
+        assert_eq!(*output.num_scheduled_tokens.get(&rid("r1")).unwrap(), 10);
         assert_eq!(output.total_num_scheduled_tokens, 10);
         assert_eq!(sched.get_request_counts(), (1, 0));
     }
@@ -4191,31 +4189,31 @@ mod tests {
         // Wave 1: admission, budget-capped.
         let out = sched.schedule();
         assert_eq!(out.scheduled_new_reqs.len(), 1);
-        assert_eq!(*out.num_scheduled_tokens.get("r1").unwrap(), 2048);
-        assert!(sched.get_request("r1").unwrap().is_prefill_chunk);
+        assert_eq!(*out.num_scheduled_tokens.get(&rid("r1")).unwrap(), 2048);
+        assert!(sched.get_request(rid("r1")).unwrap().is_prefill_chunk);
 
         // Wave 2: the MID-PROMPT continuation — must carry n = 2048, not 1.
         let out = sched.schedule();
         assert_eq!(out.scheduled_cached_reqs.num_reqs(), 1);
         assert_eq!(out.scheduled_cached_reqs.req_ids[0], "r1");
         assert_eq!(out.scheduled_cached_reqs.num_computed_tokens[0], 2048);
-        assert_eq!(*out.num_scheduled_tokens.get("r1").unwrap(), 2048);
-        assert!(sched.get_request("r1").unwrap().is_prefill_chunk);
+        assert_eq!(*out.num_scheduled_tokens.get(&rid("r1")).unwrap(), 2048);
+        assert!(sched.get_request(rid("r1")).unwrap().is_prefill_chunk);
 
         // Wave 3: the remainder finishes the prompt.
         let out = sched.schedule();
         assert_eq!(out.scheduled_cached_reqs.num_reqs(), 1);
         assert_eq!(out.scheduled_cached_reqs.num_computed_tokens[0], 4096);
-        assert_eq!(*out.num_scheduled_tokens.get("r1").unwrap(), 1778);
-        assert!(!sched.get_request("r1").unwrap().is_prefill_chunk);
+        assert_eq!(*out.num_scheduled_tokens.get(&rid("r1")).unwrap(), 1778);
+        assert!(!sched.get_request(rid("r1")).unwrap().is_prefill_chunk);
 
         // The prompt-final wave samples one token (the engine appends it);
         // the next step is a 1-token decode from the full context.
-        sched.append_output_tokens("r1", &[42]);
+        sched.append_output_tokens(rid("r1"), &[42]);
         let out = sched.schedule();
         assert_eq!(out.scheduled_cached_reqs.num_reqs(), 1);
         assert_eq!(out.scheduled_cached_reqs.num_computed_tokens[0], 5874);
-        assert_eq!(*out.num_scheduled_tokens.get("r1").unwrap(), 1);
+        assert_eq!(*out.num_scheduled_tokens.get(&rid("r1")).unwrap(), 1);
     }
 
     // ----- Unschedulable (never-fits) guard -----
@@ -4245,7 +4243,7 @@ mod tests {
 
         // It is finished (reported as ignored), NOT scheduled, NOT re-queued.
         assert!(
-            output.finished_req_ids.contains("toolong"),
+            output.finished_req_ids.contains(&rid("toolong")),
             "unschedulable request must be surfaced in finished_req_ids"
         );
         assert_eq!(output.scheduled_new_reqs.len(), 0);
@@ -4256,12 +4254,14 @@ mod tests {
             "request must leave the queue, not busy-spin"
         );
         // Status reflects vLLM's FinishedIgnored (Length finish reason).
-        let req = sched.get_request("toolong").expect("request still tracked");
+        let req = sched
+            .get_request(rid("toolong"))
+            .expect("request still tracked");
         assert_eq!(req.status, RequestStatus::FinishedIgnored);
 
         // A second schedule does not re-emit / re-queue it.
         let output2 = sched.schedule();
-        assert!(!output2.finished_req_ids.contains("toolong"));
+        assert!(!output2.finished_req_ids.contains(&rid("toolong")));
         assert_eq!(sched.get_num_unfinished_requests(), 0);
     }
 
@@ -4283,9 +4283,9 @@ mod tests {
         sched.add_request(make_request("ok", 100));
         let output = sched.schedule();
 
-        assert!(!output.finished_req_ids.contains("ok"));
+        assert!(!output.finished_req_ids.contains(&rid("ok")));
         assert_eq!(output.scheduled_new_reqs.len(), 1);
-        let req = sched.get_request("ok").expect("request tracked");
+        let req = sched.get_request(rid("ok")).expect("request tracked");
         assert_eq!(req.status, RequestStatus::Running);
     }
 
@@ -4305,7 +4305,7 @@ mod tests {
         assert_eq!(sched.get_request_counts(), (1, 0));
 
         // Finish it.
-        let finished = sched.finish_requests(&["r1"], RequestStatus::FinishedStopped);
+        let finished = sched.finish_requests(&[rid("r1")], RequestStatus::FinishedStopped);
         assert_eq!(finished.len(), 1);
         assert_eq!(finished[0].0, "r1");
         assert_eq!(sched.get_num_unfinished_requests(), 0);
@@ -4313,7 +4313,7 @@ mod tests {
 
         // The next schedule call should report the finished request.
         let output = sched.schedule();
-        assert!(output.finished_req_ids.contains("r1"));
+        assert!(output.finished_req_ids.contains(&rid("r1")));
     }
 
     #[test]
@@ -4321,7 +4321,7 @@ mod tests {
         let cfg = test_scheduler_config();
         let mut sched = Scheduler::with_simple_blocks(&cfg, 8192, 100, kbt(16));
 
-        let finished = sched.finish_requests(&["nonexistent"], RequestStatus::FinishedAborted);
+        let finished = sched.finish_requests(&[rid("nonexistent")], RequestStatus::FinishedAborted);
         assert!(finished.is_empty());
     }
 
@@ -4333,7 +4333,7 @@ mod tests {
         sched.add_request(make_request("r1", 10));
 
         // Finish before scheduling.
-        let finished = sched.finish_requests(&["r1"], RequestStatus::FinishedAborted);
+        let finished = sched.finish_requests(&[rid("r1")], RequestStatus::FinishedAborted);
         assert_eq!(finished.len(), 1);
         assert_eq!(sched.get_num_unfinished_requests(), 0);
     }
@@ -4386,12 +4386,12 @@ mod tests {
         assert_eq!(output1.scheduled_new_reqs[0].req_id, "r1");
 
         // Simulate r1 generating an output token.
-        sched.append_output_tokens("r1", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
 
         // Second step: r1 is running (needs 1 token), schedule it.
         let output2 = sched.schedule();
         // r1 should be in cached_reqs (already scheduled before).
-        assert!(output2.num_scheduled_tokens.contains_key("r1"));
+        assert!(output2.num_scheduled_tokens.contains_key(&rid("r1")));
     }
 
     // ----- Pause state tests -----
@@ -4420,7 +4420,7 @@ mod tests {
         assert_eq!(sched.get_request_counts(), (1, 0));
 
         // Simulate r1 producing a token.
-        sched.append_output_tokens("r1", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
 
         // Now pause new requests and add r2.
         sched.add_request(make_request("r2", 10));
@@ -4428,8 +4428,8 @@ mod tests {
 
         let output2 = sched.schedule();
         // r1 (running) should still be scheduled, but r2 (waiting) should not.
-        assert!(output2.num_scheduled_tokens.contains_key("r1"));
-        assert!(!output2.num_scheduled_tokens.contains_key("r2"));
+        assert!(output2.num_scheduled_tokens.contains_key(&rid("r1")));
+        assert!(!output2.num_scheduled_tokens.contains_key(&rid("r2")));
     }
 
     // ----- Shutdown test -----
@@ -4489,7 +4489,7 @@ mod tests {
 
         let output = sched.schedule();
         // Should schedule at most 50 tokens due to the threshold.
-        assert_eq!(*output.num_scheduled_tokens.get("r1").unwrap(), 50);
+        assert_eq!(*output.num_scheduled_tokens.get(&rid("r1")).unwrap(), 50);
     }
 
     // ----- Multiple scheduling steps test -----
@@ -4509,15 +4509,15 @@ mod tests {
 
         // Step 1: schedule up to 20 tokens.
         let output1 = sched.schedule();
-        assert_eq!(*output1.num_scheduled_tokens.get("r1").unwrap(), 20);
+        assert_eq!(*output1.num_scheduled_tokens.get(&rid("r1")).unwrap(), 20);
 
         // Step 2: schedule next chunk. The request is now running.
         let output2 = sched.schedule();
-        assert_eq!(*output2.num_scheduled_tokens.get("r1").unwrap(), 20);
+        assert_eq!(*output2.num_scheduled_tokens.get(&rid("r1")).unwrap(), 20);
 
         // Step 3: schedule remaining 10 tokens.
         let output3 = sched.schedule();
-        assert_eq!(*output3.num_scheduled_tokens.get("r1").unwrap(), 10);
+        assert_eq!(*output3.num_scheduled_tokens.get(&rid("r1")).unwrap(), 10);
     }
 
     // ----- has_requests / has_finished tests -----
@@ -4531,7 +4531,7 @@ mod tests {
         let _output = sched.schedule();
 
         // Finish r1.
-        sched.finish_requests(&["r1"], RequestStatus::FinishedStopped);
+        sched.finish_requests(&[rid("r1")], RequestStatus::FinishedStopped);
 
         // No unfinished, but has finished.
         assert!(!sched.has_unfinished_requests());
@@ -4566,11 +4566,8 @@ mod tests {
         // Both should be scheduled since max_num_seqs=2,
         // but r_high should come first in the new_reqs list because the
         // priority queue pops it first.
-        let scheduled_ids: Vec<&str> = output
-            .scheduled_new_reqs
-            .iter()
-            .map(|r| r.req_id.as_str())
-            .collect();
+        let scheduled_ids: Vec<RequestId> =
+            output.scheduled_new_reqs.iter().map(|r| r.req_id).collect();
         assert_eq!(scheduled_ids[0], "r_high");
         assert_eq!(scheduled_ids[1], "r_low");
     }
@@ -4603,9 +4600,9 @@ mod tests {
         let mut sched = Scheduler::with_simple_blocks(&cfg, 8192, 100, kbt(16));
 
         sched.add_request(make_request("r1", 5));
-        assert!(sched.get_request("r1").is_some());
-        assert_eq!(sched.get_request("r1").unwrap().request_id, "r1");
-        assert!(sched.get_request("nonexistent").is_none());
+        assert!(sched.get_request(rid("r1")).is_some());
+        assert_eq!(sched.get_request(rid("r1")).unwrap().request_id, "r1");
+        assert!(sched.get_request(rid("nonexistent")).is_none());
     }
 
     #[test]
@@ -4614,10 +4611,10 @@ mod tests {
         let mut sched = Scheduler::with_simple_blocks(&cfg, 8192, 100, kbt(16));
 
         sched.add_request(make_request("r1", 5));
-        if let Some(req) = sched.get_request_mut("r1") {
+        if let Some(req) = sched.get_request_mut(rid("r1")) {
             req.max_tokens = 42;
         }
-        assert_eq!(sched.get_request("r1").unwrap().max_tokens, 42);
+        assert_eq!(sched.get_request(rid("r1")).unwrap().max_tokens, 42);
     }
 
     #[test]
@@ -4631,9 +4628,9 @@ mod tests {
         let _ = sched.schedule();
 
         // Append output tokens.
-        sched.append_output_tokens("r1", &[100, 101]);
+        sched.append_output_tokens(rid("r1"), &[100, 101]);
 
-        let req = sched.get_request("r1").unwrap();
+        let req = sched.get_request(rid("r1")).unwrap();
         assert_eq!(req.output_token_ids, vec![100, 101]);
         assert_eq!(req.num_output_tokens(), 2);
         // all_token_ids should be prompt + output.
@@ -4646,7 +4643,7 @@ mod tests {
         let mut sched = Scheduler::with_simple_blocks(&cfg, 8192, 100, kbt(16));
 
         // Appending to a nonexistent request should not panic.
-        sched.append_output_tokens("nonexistent", &[1, 2, 3]);
+        sched.append_output_tokens(rid("nonexistent"), &[1, 2, 3]);
     }
 
     // ----- KV cache usage tests -----
@@ -4678,7 +4675,7 @@ mod tests {
         let mut tracker = SimpleBlockTracker::new(100, kbt(16));
         let req = make_request("r1", 32);
         tracker.allocate_slots(&req, 32, 0, &[]);
-        tracker.free("r1");
+        tracker.free(rid("r1"));
         assert!((tracker.usage() - 0.0).abs() < f64::EPSILON);
     }
 
@@ -4694,7 +4691,7 @@ mod tests {
         for r in 0..40u32 {
             let prompt: Vec<u32> = (0..64).map(|t| r * 1000 + t).collect();
             let req = Request::new(
-                format!("r{r}"),
+                rid(&format!("r{r}")),
                 prompt,
                 SamplingParams {
                     max_tokens: Some(1),
@@ -4708,7 +4705,7 @@ mod tests {
             let groups = tracker.allocate_slots(&req, 64, 0, &[]).unwrap();
             highest = highest.max(groups[0].iter().copied().max().unwrap());
             tracker.seal(&req);
-            tracker.free(&req.request_id);
+            tracker.free(req.request_id);
         }
         // One request at a time holds 4 blocks. Taking fresh IDs every time, 40 of them reach 159.
         assert!(highest < 8, "reached block {highest}");
@@ -4738,7 +4735,7 @@ mod tests {
         for r in 0..3u32 {
             let prompt: Vec<u32> = (0..64).map(|t| r * 1000 + t).collect();
             let req = Request::new(
-                format!("r{r}"),
+                rid(&format!("r{r}")),
                 prompt,
                 SamplingParams {
                     max_tokens: Some(1),
@@ -4751,7 +4748,7 @@ mod tests {
             );
             ids.extend(tracker.allocate_slots(&req, 64, 0, &[]).unwrap()[0].clone());
             tracker.seal(&req);
-            tracker.free(&req.request_id);
+            tracker.free(req.request_id);
         }
         assert_eq!(ids, (0..12).collect::<Vec<_>>());
     }
@@ -4772,13 +4769,17 @@ mod tests {
         sched.add_request(request_over("plain", prompt.clone(), None));
         let out = run_step(&mut sched);
         assert!(
-            out.num_scheduled_tokens["plain"] < 64,
+            out.num_scheduled_tokens[&rid("plain")] < 64,
             "a plain request takes the cached prefix: {out:?}"
         );
-        sched.finish_requests(&["plain"], RequestStatus::FinishedStopped);
+        sched.finish_requests(&[rid("plain")], RequestStatus::FinishedStopped);
         sched.add_request(request_over("scored", prompt, Some(1)));
         let out = run_step(&mut sched);
-        assert_eq!(out.num_scheduled_tokens.get("scored"), Some(&64), "{out:?}");
+        assert_eq!(
+            out.num_scheduled_tokens.get(&rid("scored")),
+            Some(&64),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -4841,19 +4842,25 @@ mod tests {
         // so placeholders are incremented to 1 (the prefill step will
         // produce 1 output token whose value is unknown).
         assert_eq!(output1.scheduled_new_reqs.len(), 1);
-        let req = sched.get_request("r1").unwrap();
+        let req = sched.get_request(rid("r1")).unwrap();
         assert_eq!(req.num_output_placeholders, 1);
 
         // Simulate prefill producing a first output token.
-        sched.append_output_tokens("r1", &[99]);
-        assert_eq!(sched.get_request("r1").unwrap().num_output_placeholders, 0);
+        sched.append_output_tokens(rid("r1"), &[99]);
+        assert_eq!(
+            sched
+                .get_request(rid("r1"))
+                .unwrap()
+                .num_output_placeholders,
+            0
+        );
 
         // Now schedule decode step 2.
         let output2 = sched.schedule();
-        assert!(output2.num_scheduled_tokens.contains_key("r1"));
+        assert!(output2.num_scheduled_tokens.contains_key(&rid("r1")));
 
         // After schedule, placeholder incremented again for the decode.
-        let req = sched.get_request("r1").unwrap();
+        let req = sched.get_request(rid("r1")).unwrap();
         assert_eq!(
             req.num_output_placeholders, 1,
             "Decode request should have 1 placeholder after async schedule"
@@ -4869,15 +4876,27 @@ mod tests {
         sched.schedule(); // prefill
 
         // First decode token from prefill.
-        sched.append_output_tokens("r1", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
 
         // Schedule decode (sets placeholder = 1).
         sched.schedule();
-        assert_eq!(sched.get_request("r1").unwrap().num_output_placeholders, 1);
+        assert_eq!(
+            sched
+                .get_request(rid("r1"))
+                .unwrap()
+                .num_output_placeholders,
+            1
+        );
 
         // Simulate GPU returning 1 token → decrement placeholder.
-        sched.append_output_tokens("r1", &[100]);
-        assert_eq!(sched.get_request("r1").unwrap().num_output_placeholders, 0);
+        sched.append_output_tokens(rid("r1"), &[100]);
+        assert_eq!(
+            sched
+                .get_request(rid("r1"))
+                .unwrap()
+                .num_output_placeholders,
+            0
+        );
     }
 
     #[test]
@@ -4892,15 +4911,15 @@ mod tests {
 
         // Prefill.
         let output1 = sched.schedule();
-        assert_eq!(*output1.num_scheduled_tokens.get("r1").unwrap(), 10);
+        assert_eq!(*output1.num_scheduled_tokens.get(&rid("r1")).unwrap(), 10);
 
         // Simulate prefill producing first token.
-        sched.append_output_tokens("r1", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
 
         // First decode schedule → r1 needs 1 token.
         let output2 = sched.schedule();
         assert_eq!(
-            *output2.num_scheduled_tokens.get("r1").unwrap(),
+            *output2.num_scheduled_tokens.get(&rid("r1")).unwrap(),
             1,
             "First decode step should schedule 1 token"
         );
@@ -4910,13 +4929,13 @@ mod tests {
         // pre-scheduling while GPU is still running.
         let output3 = sched.schedule();
         assert_eq!(
-            *output3.num_scheduled_tokens.get("r1").unwrap(),
+            *output3.num_scheduled_tokens.get(&rid("r1")).unwrap(),
             1,
             "Second decode should schedule 1 token (placeholder prevents overlap)"
         );
 
         // Placeholder should now be 2 (one for each in-flight step).
-        let req = sched.get_request("r1").unwrap();
+        let req = sched.get_request(rid("r1")).unwrap();
         assert_eq!(req.num_output_placeholders, 2);
     }
 
@@ -4930,12 +4949,18 @@ mod tests {
         sched.schedule(); // prefill (10 tokens)
 
         // Simulate generating 1st output token.
-        sched.append_output_tokens("r1", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
 
         // Decode step 1 → schedules 1 token, placeholder = 1.
         let output2 = sched.schedule();
-        assert_eq!(*output2.num_scheduled_tokens.get("r1").unwrap(), 1);
-        assert_eq!(sched.get_request("r1").unwrap().num_output_placeholders, 1);
+        assert_eq!(*output2.num_scheduled_tokens.get(&rid("r1")).unwrap(), 1);
+        assert_eq!(
+            sched
+                .get_request(rid("r1"))
+                .unwrap()
+                .num_output_placeholders,
+            1
+        );
 
         // Now pre-schedule step 2 (without finalization).
         // num_computed = 12 (10 prompt + 1 output + 1 placeholder),
@@ -4943,7 +4968,7 @@ mod tests {
         // Guard: 12 + 2 - 1 = 13 >= 12 → skip!
         let output3 = sched.schedule();
         assert!(
-            !output3.num_scheduled_tokens.contains_key("r1"),
+            !output3.num_scheduled_tokens.contains_key(&rid("r1")),
             "Max-tokens guard should prevent scheduling request about to finish"
         );
     }
@@ -4966,14 +4991,38 @@ mod tests {
         sched.schedule(); // prefill both
 
         // Both should have placeholder = 1 after completed prefill.
-        assert_eq!(sched.get_request("r1").unwrap().num_output_placeholders, 1);
-        assert_eq!(sched.get_request("r2").unwrap().num_output_placeholders, 1);
+        assert_eq!(
+            sched
+                .get_request(rid("r1"))
+                .unwrap()
+                .num_output_placeholders,
+            1
+        );
+        assert_eq!(
+            sched
+                .get_request(rid("r2"))
+                .unwrap()
+                .num_output_placeholders,
+            1
+        );
 
         // Simulate output tokens for both.
-        sched.append_output_tokens("r1", &[99]);
-        sched.append_output_tokens("r2", &[99]);
-        assert_eq!(sched.get_request("r1").unwrap().num_output_placeholders, 0);
-        assert_eq!(sched.get_request("r2").unwrap().num_output_placeholders, 0);
+        sched.append_output_tokens(rid("r1"), &[99]);
+        sched.append_output_tokens(rid("r2"), &[99]);
+        assert_eq!(
+            sched
+                .get_request(rid("r1"))
+                .unwrap()
+                .num_output_placeholders,
+            0
+        );
+        assert_eq!(
+            sched
+                .get_request(rid("r2"))
+                .unwrap()
+                .num_output_placeholders,
+            0
+        );
 
         // Generate several more tokens for r1 to consume more blocks.
         // r1 now has 8 prompt + 1 output = 9 tokens → 2 blocks.
@@ -4986,15 +5035,21 @@ mod tests {
 
         // One of the two should be preempted. Check which.
         // (FCFS preempts from the back, so r2 should be preempted.)
-        if sched.get_request("r2").unwrap().status == RequestStatus::Preempted {
+        if sched.get_request(rid("r2")).unwrap().status == RequestStatus::Preempted {
             assert_eq!(
-                sched.get_request("r2").unwrap().num_output_placeholders,
+                sched
+                    .get_request(rid("r2"))
+                    .unwrap()
+                    .num_output_placeholders,
                 0,
                 "Preemption must reset placeholders"
             );
-        } else if sched.get_request("r1").unwrap().status == RequestStatus::Preempted {
+        } else if sched.get_request(rid("r1")).unwrap().status == RequestStatus::Preempted {
             assert_eq!(
-                sched.get_request("r1").unwrap().num_output_placeholders,
+                sched
+                    .get_request(rid("r1"))
+                    .unwrap()
+                    .num_output_placeholders,
                 0,
                 "Preemption must reset placeholders"
             );
@@ -5017,8 +5072,14 @@ mod tests {
         sched.schedule(); // prefill
 
         // Placeholders = 0. Appending tokens should not underflow.
-        sched.append_output_tokens("r1", &[99, 100, 101]);
-        assert_eq!(sched.get_request("r1").unwrap().num_output_placeholders, 0);
+        sched.append_output_tokens(rid("r1"), &[99, 100, 101]);
+        assert_eq!(
+            sched
+                .get_request(rid("r1"))
+                .unwrap()
+                .num_output_placeholders,
+            0
+        );
     }
 
     #[test]
@@ -5030,11 +5091,14 @@ mod tests {
         sched.add_request(make_request("r1", 10));
         sched.schedule(); // prefill
 
-        sched.append_output_tokens("r1", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
 
         sched.schedule(); // decode
         assert_eq!(
-            sched.get_request("r1").unwrap().num_output_placeholders,
+            sched
+                .get_request(rid("r1"))
+                .unwrap()
+                .num_output_placeholders,
             0,
             "Sync mode should never set placeholders"
         );
@@ -5077,7 +5141,7 @@ mod tests {
 
         // Simulate completion: r1 fully computed and freed.
         r1.num_computed_tokens = 32;
-        tracker.free("r1");
+        tracker.free(rid("r1"));
 
         // Now both blocks should be in the cache.
         assert_eq!(tracker.num_cached_blocks(), 2);
@@ -5126,7 +5190,7 @@ mod tests {
         );
         tracker.allocate_slots(&r1, 32, 0, &[]).unwrap();
         r1.num_computed_tokens = 32;
-        tracker.free("r1");
+        tracker.free(rid("r1"));
 
         // Second request: 48 tokens, first 32 overlap.
         let prompt48: Vec<u32> = (0..48).collect();
@@ -5166,7 +5230,7 @@ mod tests {
         );
         tracker.allocate_slots(&r1, 32, 0, &[]).unwrap();
         r1.num_computed_tokens = 32;
-        tracker.free("r1");
+        tracker.free(rid("r1"));
 
         // Different prompt — no match.
         let prompt_b: Vec<u32> = (100..132).collect();
@@ -5208,7 +5272,7 @@ mod tests {
         );
         tracker.allocate_slots(&r1, 64, 0, &[]).unwrap();
         r1.num_computed_tokens = 64;
-        tracker.free("r1");
+        tracker.free(rid("r1"));
         assert_eq!(tracker.num_cached_blocks(), 4);
 
         // New request needs 2 blocks — must evict 2 cached blocks.
@@ -5254,7 +5318,7 @@ mod tests {
         );
         tracker.allocate_slots(&r1, 32, 0, &[]).unwrap();
         r1.num_computed_tokens = 32;
-        tracker.free("r1");
+        tracker.free(rid("r1"));
         assert_eq!(tracker.num_cached_blocks(), 2);
 
         tracker.reset_prefix_cache();
@@ -5301,7 +5365,7 @@ mod tests {
         let cached_block0 = r1_blocks[0][0];
         let cached_block1 = r1_blocks[0][1];
         r1.num_computed_tokens = 32;
-        tracker.free("r1");
+        tracker.free(rid("r1"));
 
         // r2 has same prompt + 8 extra tokens = 40 tokens total.
         let prompt40: Vec<u32> = (0..40).collect();
@@ -5339,9 +5403,9 @@ mod tests {
 
         for round in 0..20 {
             let prompt: Vec<u32> = (0..16).collect();
-            let id = format!("r{round}");
+            let id = rid(&format!("r{round}"));
             let r = Request::new(
-                id.clone(),
+                id,
                 prompt,
                 SamplingParams {
                     max_tokens: Some(1),
@@ -5359,7 +5423,7 @@ mod tests {
             for &bid in &blocks[0] {
                 assert!(bid < 4, "block ID {bid} out of bounds (round {round})");
             }
-            tracker.free(&id);
+            tracker.free(id);
         }
     }
 
@@ -5457,7 +5521,7 @@ mod tests {
         assert_eq!(tables[1], (1..=8).collect::<Vec<_>>());
         assert_eq!(t.max_allocated_block_id(1), 4);
         assert_eq!(t.max_allocated_block_id(0), 8);
-        t.free("r1");
+        t.free(rid("r1"));
         assert_eq!(t.num_free_blocks(), 63, "no leak/double-free");
     }
 
@@ -5482,7 +5546,7 @@ mod tests {
         assert!(t.allocate_slots(&request(7), 128, 0, &[]).is_none());
         assert_eq!(t.num_free_blocks(), 7, "the failed allocation took nothing");
         for i in 0..7u32 {
-            t.free(&format!("r{i}"));
+            t.free(rid(&format!("r{i}")));
         }
         assert_eq!(t.num_free_blocks(), 63, "no leak/double-free");
     }
@@ -5496,7 +5560,7 @@ mod tests {
         t.allocate_slots(&r1, 128, 0, &[]).unwrap();
         r1.num_computed_tokens = 128;
         t.seal(&r1);
-        let r1_tables = t.get_blocks("r1");
+        let r1_tables = t.get_blocks(rid("r1"));
 
         let mut r2 = hybrid_req("r2", 129);
         let (p, matched) = t.get_computed_blocks(&r2);
@@ -5509,8 +5573,8 @@ mod tests {
         r2.num_computed_tokens = p;
         let tables = t.allocate_slots(&r2, 1, 0, &matched).unwrap();
         assert_eq!(tables[0][..4], r1_tables[0][..]);
-        t.free("r1");
-        t.free("r2");
+        t.free(rid("r1"));
+        t.free(rid("r2"));
         assert_eq!(t.num_free_blocks(), 511, "no leak/double-free");
     }
 
@@ -5553,7 +5617,7 @@ mod tests {
             .for_each(|tok| *tok += 900_000);
         earlier.all_token_ids = earlier.prompt_token_ids.clone();
         t.allocate_slots(&earlier, n, 0, &[]).unwrap();
-        t.free("earlier");
+        t.free(rid("earlier"));
         t
     }
 
@@ -5574,7 +5638,7 @@ mod tests {
             r1.num_computed_tokens += 1;
             t.seal(&r1);
         }
-        t.free("r1");
+        t.free(rid("r1"));
         t.get_computed_blocks(&hybrid_req("r2", prompt_len)).0
     }
 
@@ -5667,13 +5731,13 @@ mod tests {
             "shared cached block ref-count must rise on reuse"
         );
         // Freeing r2 must NOT drop the shared block to 0 (r1 still holds it).
-        t.free("r2");
+        t.free(rid("r2"));
         assert!(
             t.ref_cnt[shared] > 0,
             "shared block still held by r1 after r2 freed (no premature free)"
         );
         // No double-free panic on freeing r1 either.
-        t.free("r1");
+        t.free(rid("r1"));
     }
 
     #[test]
@@ -5711,7 +5775,7 @@ mod tests {
              lockstep residency would commit the pool (the OOM this fix prevents)"
         );
 
-        tracker.free("r1");
+        tracker.free(rid("r1"));
         assert_eq!(
             tracker.num_free_blocks(),
             pool - 1,
@@ -5751,7 +5815,7 @@ mod tests {
             "max allocated block id {max_seen} climbed past two windows + prefill slack"
         );
 
-        tracker.free("r1");
+        tracker.free(rid("r1"));
         assert_eq!(tracker.num_free_blocks(), pool - 1, "no leak/double-free");
     }
 
@@ -5769,7 +5833,7 @@ mod tests {
             t.allocate_slots(&r1, 1, 0, &[]).unwrap();
             r1.num_computed_tokens += 1;
         }
-        let kept = t.hybrid_kept.get("r1").map_or(0, Vec::len);
+        let kept = t.hybrid_kept.get(&rid("r1")).map_or(0, Vec::len);
         assert!(kept > 0, "a 300-token reply slides the prompt's window out");
 
         let free = t.space_free(0);
@@ -5797,8 +5861,8 @@ mod tests {
         );
         assert!(t.hybrid_kept.is_empty(), "every kept window released");
 
-        t.free("r1");
-        t.free("r2");
+        t.free(rid("r1"));
+        t.free(rid("r2"));
         assert_eq!(t.num_free_blocks(), pool - 1, "no leak/double-free");
     }
 
@@ -5816,7 +5880,7 @@ mod tests {
             r1.num_computed_tokens += 1;
             t.seal(&r1);
         }
-        assert!(t.hybrid_kept.get("r1").is_some_and(|k| !k.is_empty()));
+        assert!(t.hybrid_kept.get(&rid("r1")).is_some_and(|k| !k.is_empty()));
         let mut fillers = Vec::new();
         if let Some(k) = leave_free {
             let need = |n: usize| n.div_ceil(32) + n.div_ceil(16);
@@ -5834,7 +5898,7 @@ mod tests {
             }
         }
         assert!(
-            t.hybrid_kept.contains_key("r1"),
+            t.hybrid_kept.contains_key(&rid("r1")),
             "test setup: the fill must not release r1's window"
         );
         (t, fillers)
@@ -5855,12 +5919,12 @@ mod tests {
                 .is_none()
         );
         assert!(
-            t.hybrid_kept.contains_key("r1"),
+            t.hybrid_kept.contains_key(&rid("r1")),
             "releasing r1's window can't make room, so it stays kept"
         );
         assert_eq!(t.space_free(0), 1, "the failed allocation took nothing");
         for id in ["r1", "r2"].into_iter().chain(fillers) {
-            t.free(id);
+            t.free(rid(id));
         }
         assert_eq!(t.num_free_blocks(), 63, "no leak/double-free");
     }
@@ -5889,9 +5953,11 @@ mod tests {
                     t.seal(&r2);
                 }
                 if leave_free.is_none() {
-                    let r1_kept = &t.hybrid_kept["r1"];
+                    let r1_kept = &t.hybrid_kept[&rid("r1")];
                     assert!(
-                        t.hybrid_kept["r2"].iter().any(|b| r1_kept.contains(b)),
+                        t.hybrid_kept[&rid("r2")]
+                            .iter()
+                            .any(|b| r1_kept.contains(b)),
                         "test setup: both requests keep the same blocks"
                     );
                 }
@@ -5901,7 +5967,7 @@ mod tests {
                     ["r2", "r1"]
                 };
                 for id in order.into_iter().chain(fillers) {
-                    t.free(id);
+                    t.free(rid(id));
                 }
                 assert_eq!(t.num_free_blocks(), 63, "no leak/double-free");
             }
@@ -5945,7 +6011,7 @@ mod tests {
                 pool: backed.0,
                 global: backed.1,
             });
-            t.free("r1");
+            t.free(rid("r1"));
             hybrid_prefill(&mut t, hybrid_req_at("r2", 64, 50_000));
             let reach = (t.max_allocated_block_id(0), t.max_allocated_block_id(1));
             let reused = t.get_computed_blocks(&hybrid_req("r3", 200)).0;
@@ -5972,13 +6038,13 @@ mod tests {
         // r2's, not the blocks r1 freed first and r3 freed again.
         let mut t = caching_hybrid_apart(40, 64);
         hybrid_prefill(&mut t, hybrid_req("r1", 64));
-        t.free("r1");
+        t.free(rid("r1"));
         hybrid_prefill(&mut t, hybrid_req_at("r2", 64, 50_000));
-        t.free("r2");
+        t.free(rid("r2"));
         let r3 = hybrid_req("r3", 96);
         assert_eq!(t.get_computed_blocks(&r3).0, 64, "r3 extends r1's prompt");
         hybrid_prefill(&mut t, r3);
-        t.free("r3");
+        t.free(rid("r3"));
         // Of the sliding store's 39 blocks, r2 and r3 left 4 + 6 cached: 29 were never used.
         hybrid_prefill(&mut t, hybrid_req_at("filler", (29 + 4) * 16, 900_000));
         assert_eq!(
@@ -6002,7 +6068,7 @@ mod tests {
         for turn in 0..500 {
             let id = format!("turn{turn}");
             hybrid_prefill(&mut t, hybrid_req(&id, 96));
-            t.free(&id);
+            t.free(rid(&id));
             for st in &t.hybrid_spaces {
                 let lens = (st.cached_lru.len(), st.free_min.len());
                 assert!(lens.0 <= 128 && lens.1 <= 128, "turn {turn}: {lens:?}");
@@ -6077,7 +6143,7 @@ mod tests {
             );
         }
 
-        t.free("r1");
+        t.free(rid("r1"));
         assert_eq!(
             t.num_free_blocks(),
             pool - 1,
@@ -6159,14 +6225,14 @@ mod tests {
         );
         sched.add_request(r1);
         let output1 = sched.schedule();
-        let sched_tokens_1 = *output1.num_scheduled_tokens.get("r1").unwrap();
+        let sched_tokens_1 = *output1.num_scheduled_tokens.get(&rid("r1")).unwrap();
         assert_eq!(
             sched_tokens_1, 32,
             "first request should schedule all 32 prompt tokens"
         );
 
         // Simulate completion: update computed tokens, finish, free.
-        sched.finish_requests(&["r1"], RequestStatus::FinishedStopped);
+        sched.finish_requests(&[rid("r1")], RequestStatus::FinishedStopped);
         // Consume the finished ID from the scheduler.
         let _ = sched.schedule();
 
@@ -6189,7 +6255,7 @@ mod tests {
         // Must schedule >0 tokens (the prompt's final row runs).
         let sched_tokens_2 = *output2
             .num_scheduled_tokens
-            .get("r2")
+            .get(&rid("r2"))
             .expect("r2 should be scheduled");
         assert!(
             sched_tokens_2 > 0,
@@ -6223,9 +6289,9 @@ mod tests {
             // Each request uses a different prompt so no cache hits.
             let base = (round * 16) as u32 + 1000;
             let prompt: Vec<u32> = (base..base + 16).collect();
-            let id = format!("r{round}");
+            let id = rid(&format!("r{round}"));
             let mut r = Request::new(
-                id.clone(),
+                id,
                 prompt,
                 SamplingParams {
                     max_tokens: Some(1),
@@ -6243,7 +6309,7 @@ mod tests {
                 assert!(bid < 4, "block ID {bid} out of bounds (round {round})");
             }
             r.num_computed_tokens = 16;
-            tracker.free(&id);
+            tracker.free(id);
         }
     }
 
@@ -6269,19 +6335,23 @@ mod tests {
 
         sched.add_request(make_request("r1", 10));
         sched.schedule(); // prefill
-        sched.append_output_tokens("r1", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
 
         // Set spec tokens on the request.
-        sched.set_spec_token_ids("r1", vec![100, 101, 102, 103, 104]);
+        sched.set_spec_token_ids(rid("r1"), vec![100, 101, 102, 103, 104]);
 
         let output = sched.schedule(); // decode with spec tokens
 
         // Should schedule 1 (real token) + 5 (spec tokens) = 6 new tokens.
-        let num_scheduled = output.num_scheduled_tokens.get("r1").copied().unwrap_or(0);
+        let num_scheduled = output
+            .num_scheduled_tokens
+            .get(&rid("r1"))
+            .copied()
+            .unwrap_or(0);
         assert_eq!(num_scheduled, 6, "Should schedule 1 real + 5 spec tokens");
 
         // Spec tokens should appear in scheduled_spec_decode_tokens.
-        let spec_tokens = output.scheduled_spec_decode_tokens.get("r1").unwrap();
+        let spec_tokens = output.scheduled_spec_decode_tokens.get(&rid("r1")).unwrap();
         assert_eq!(spec_tokens, &vec![100, 101, 102, 103, 104]);
     }
 
@@ -6293,14 +6363,14 @@ mod tests {
 
         sched.add_request(make_request("r1", 10));
         sched.schedule(); // prefill
-        sched.append_output_tokens("r1", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
 
-        sched.set_spec_token_ids("r1", vec![100, 101, 102]);
+        sched.set_spec_token_ids(rid("r1"), vec![100, 101, 102]);
 
         sched.schedule(); // consumes spec tokens
 
         // Spec tokens should be cleared.
-        let req = sched.get_request("r1").unwrap();
+        let req = sched.get_request(rid("r1")).unwrap();
         assert!(
             req.spec_token_ids.is_empty(),
             "spec_token_ids should be cleared after schedule"
@@ -6321,20 +6391,24 @@ mod tests {
 
         sched.add_request(make_request("r1", 2));
         sched.schedule(); // prefill (2 tokens)
-        sched.append_output_tokens("r1", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
 
-        sched.set_spec_token_ids("r1", vec![100, 101, 102, 103, 104]); // 5 draft tokens
+        sched.set_spec_token_ids(rid("r1"), vec![100, 101, 102, 103, 104]); // 5 draft tokens
 
         let output = sched.schedule(); // budget = 4, need 1+5=6, should truncate
 
-        let num_scheduled = output.num_scheduled_tokens.get("r1").copied().unwrap_or(0);
+        let num_scheduled = output
+            .num_scheduled_tokens
+            .get(&rid("r1"))
+            .copied()
+            .unwrap_or(0);
         assert!(
             num_scheduled <= 4,
             "num_scheduled_tokens ({num_scheduled}) should not exceed budget (4)"
         );
 
         // Spec tokens in output should be truncated accordingly.
-        if let Some(spec_tokens) = output.scheduled_spec_decode_tokens.get("r1") {
+        if let Some(spec_tokens) = output.scheduled_spec_decode_tokens.get(&rid("r1")) {
             assert!(
                 spec_tokens.len() < 5,
                 "Spec tokens should be truncated when budget is tight"
@@ -6365,12 +6439,12 @@ mod tests {
         let out_no = sched_no.schedule(); // prefill
         let out_sp = sched_sp.schedule(); // prefill
 
-        assert!(out_no.num_scheduled_tokens.contains_key("r1"));
-        assert!(out_sp.num_scheduled_tokens.contains_key("r1"));
+        assert!(out_no.num_scheduled_tokens.contains_key(&rid("r1")));
+        assert!(out_sp.num_scheduled_tokens.contains_key(&rid("r1")));
 
         // Append one token to move to decode.
-        sched_no.append_output_tokens("r1", &[99]);
-        sched_sp.append_output_tokens("r1", &[99]);
+        sched_no.append_output_tokens(rid("r1"), &[99]);
+        sched_sp.append_output_tokens(rid("r1"), &[99]);
 
         // Decode step: without lookahead, 1 token is easy.
         // With lookahead=5, we need 1+5=6 slots which might be tight.
@@ -6380,11 +6454,11 @@ mod tests {
         // Both should schedule (we have enough blocks), but this confirms
         // lookahead is wired into the allocation path.
         assert!(
-            out_no.num_scheduled_tokens.contains_key("r1"),
+            out_no.num_scheduled_tokens.contains_key(&rid("r1")),
             "No-spec should schedule"
         );
         assert!(
-            out_sp.num_scheduled_tokens.contains_key("r1"),
+            out_sp.num_scheduled_tokens.contains_key(&rid("r1")),
             "Spec should schedule"
         );
     }
@@ -6399,25 +6473,33 @@ mod tests {
         sched.add_request(make_request("r2", 10));
 
         sched.schedule(); // prefill both
-        sched.append_output_tokens("r1", &[99]);
-        sched.append_output_tokens("r2", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
+        sched.append_output_tokens(rid("r2"), &[99]);
 
         // Only r1 has spec tokens.
-        sched.set_spec_token_ids("r1", vec![100, 101, 102]);
+        sched.set_spec_token_ids(rid("r1"), vec![100, 101, 102]);
 
         let output = sched.schedule();
 
         // r1 should have 4 tokens (1 real + 3 spec).
-        let n1 = output.num_scheduled_tokens.get("r1").copied().unwrap_or(0);
+        let n1 = output
+            .num_scheduled_tokens
+            .get(&rid("r1"))
+            .copied()
+            .unwrap_or(0);
         assert_eq!(n1, 4, "r1 should schedule 1+3 tokens");
 
         // r2 should have 1 token (normal decode).
-        let n2 = output.num_scheduled_tokens.get("r2").copied().unwrap_or(0);
+        let n2 = output
+            .num_scheduled_tokens
+            .get(&rid("r2"))
+            .copied()
+            .unwrap_or(0);
         assert_eq!(n2, 1, "r2 should schedule 1 token");
 
         // Only r1 should have spec decode tokens in output.
-        assert!(output.scheduled_spec_decode_tokens.contains_key("r1"));
-        assert!(!output.scheduled_spec_decode_tokens.contains_key("r2"));
+        assert!(output.scheduled_spec_decode_tokens.contains_key(&rid("r1")));
+        assert!(!output.scheduled_spec_decode_tokens.contains_key(&rid("r2")));
     }
 
     #[test]
@@ -6443,24 +6525,28 @@ mod tests {
 
         sched.add_request(make_request("r1", 10));
         sched.schedule(); // prefill: num_computed_tokens = 10
-        sched.append_output_tokens("r1", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
 
         // Set 5 spec tokens and schedule them.
-        sched.set_spec_token_ids("r1", vec![100, 101, 102, 103, 104]);
+        sched.set_spec_token_ids(rid("r1"), vec![100, 101, 102, 103, 104]);
         let output = sched.schedule(); // num_computed_tokens += 6 (1 real + 5 spec)
 
-        let num_scheduled = output.num_scheduled_tokens.get("r1").copied().unwrap_or(0);
+        let num_scheduled = output
+            .num_scheduled_tokens
+            .get(&rid("r1"))
+            .copied()
+            .unwrap_or(0);
         assert_eq!(num_scheduled, 6);
 
         // After schedule: num_computed_tokens = 10 + 6 = 16.
-        let req = sched.get_request("r1").unwrap();
+        let req = sched.get_request(rid("r1")).unwrap();
         assert_eq!(req.num_computed_tokens, 16);
 
         // Simulate partial rejection: only 2 of 5 drafts accepted (3 rejected).
         // The model would return 3 tokens (2 accepted + 1 recovered/bonus).
-        sched.rewind_num_computed_tokens("r1", 3);
+        sched.rewind_num_computed_tokens(rid("r1"), 3);
 
-        let req = sched.get_request("r1").unwrap();
+        let req = sched.get_request(rid("r1")).unwrap();
         assert_eq!(
             req.num_computed_tokens, 13,
             "num_computed_tokens should be 16 - 3 = 13"
@@ -6475,16 +6561,16 @@ mod tests {
 
         sched.add_request(make_request("r1", 10));
         sched.schedule(); // prefill: num_computed = 10
-        sched.append_output_tokens("r1", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
 
-        sched.set_spec_token_ids("r1", vec![100, 101, 102]);
+        sched.set_spec_token_ids(rid("r1"), vec![100, 101, 102]);
         sched.schedule(); // num_computed = 10 + 4 = 14
 
         // All 3 drafts rejected: model returns 1 token (recovered).
         // num_accepted = 0, num_rejected = 3.
-        sched.rewind_num_computed_tokens("r1", 3);
+        sched.rewind_num_computed_tokens(rid("r1"), 3);
 
-        let req = sched.get_request("r1").unwrap();
+        let req = sched.get_request(rid("r1")).unwrap();
         assert_eq!(
             req.num_computed_tokens, 11,
             "num_computed_tokens should be 14 - 3 = 11"
@@ -6499,16 +6585,16 @@ mod tests {
 
         sched.add_request(make_request("r1", 10));
         sched.schedule();
-        sched.append_output_tokens("r1", &[99]);
+        sched.append_output_tokens(rid("r1"), &[99]);
 
-        sched.set_spec_token_ids("r1", vec![100, 101]);
+        sched.set_spec_token_ids(rid("r1"), vec![100, 101]);
         sched.schedule(); // num_computed = 10 + 3 = 13
 
         // All 2 drafts accepted: model returns 3 tokens (2 accepted + bonus).
         // num_accepted = 2, num_rejected = 0. No rewind.
-        sched.rewind_num_computed_tokens("r1", 0);
+        sched.rewind_num_computed_tokens(rid("r1"), 0);
 
-        let req = sched.get_request("r1").unwrap();
+        let req = sched.get_request(rid("r1")).unwrap();
         assert_eq!(req.num_computed_tokens, 13, "no rewind when all accepted");
     }
 
@@ -6545,7 +6631,7 @@ mod tests {
         assert!(output1.scheduled_cached_reqs.req_ids.is_empty());
 
         // Simulate prefill producing token 42.
-        sched.append_output_tokens("r1", &[42]);
+        sched.append_output_tokens(rid("r1"), &[42]);
 
         // Step 2: Decode. Request is now cached.
         let output2 = sched.schedule();
@@ -6575,7 +6661,7 @@ mod tests {
 
         // Prefill.
         sched.schedule();
-        sched.append_output_tokens("r1", &[100]);
+        sched.append_output_tokens(rid("r1"), &[100]);
 
         // Decode step 1: should see token 100.
         let out1 = sched.schedule();
@@ -6583,7 +6669,7 @@ mod tests {
         assert!(out1.scheduled_cached_reqs.new_token_ids[0].contains(&100));
 
         // Simulate decode producing token 200.
-        sched.append_output_tokens("r1", &[200]);
+        sched.append_output_tokens(rid("r1"), &[200]);
 
         // Decode step 2: should see token 200.
         let out2 = sched.schedule();
@@ -6591,7 +6677,7 @@ mod tests {
         assert!(out2.scheduled_cached_reqs.new_token_ids[0].contains(&200));
 
         // Simulate decode producing token 300.
-        sched.append_output_tokens("r1", &[300]);
+        sched.append_output_tokens(rid("r1"), &[300]);
 
         // Decode step 3: should see token 300.
         let out3 = sched.schedule();
@@ -6610,8 +6696,8 @@ mod tests {
 
         // Prefill both.
         sched.schedule();
-        sched.append_output_tokens("r1", &[10]);
-        sched.append_output_tokens("r2", &[20]);
+        sched.append_output_tokens(rid("r1"), &[10]);
+        sched.append_output_tokens(rid("r2"), &[20]);
 
         // Decode: both should have their correct new_token_ids.
         let out = sched.schedule();
@@ -6621,10 +6707,12 @@ mod tests {
         // Find which index is which request.
         for (i, req_id) in out.scheduled_cached_reqs.req_ids.iter().enumerate() {
             let tokens = &out.scheduled_cached_reqs.new_token_ids[i];
-            match req_id.as_str() {
-                "r1" => assert!(tokens.contains(&10), "r1 should have token 10"),
-                "r2" => assert!(tokens.contains(&20), "r2 should have token 20"),
-                _ => panic!("unexpected req_id"),
+            if *req_id == "r1" {
+                assert!(tokens.contains(&10), "r1 should have token 10");
+            } else if *req_id == "r2" {
+                assert!(tokens.contains(&20), "r2 should have token 20");
+            } else {
+                panic!("unexpected req_id");
             }
         }
     }
@@ -6637,7 +6725,7 @@ mod tests {
 
         sched.add_request(make_request("r1", 5));
         sched.schedule();
-        sched.append_output_tokens("r1", &[42]);
+        sched.append_output_tokens(rid("r1"), &[42]);
 
         let out = sched.schedule();
         assert!(
@@ -6662,7 +6750,7 @@ mod tests {
 
         sched.add_request(make_request("r1", 5));
         sched.schedule();
-        sched.append_output_tokens("r1", &[42]);
+        sched.append_output_tokens(rid("r1"), &[42]);
 
         let out = sched.schedule();
         assert!(
@@ -6706,12 +6794,12 @@ mod tests {
 
         // We have 4 full blocks + 1 partial (the last allocate_slots added a 5th
         // block for the partial tail). Only the 4 full blocks get hashed.
-        let alloc = tracker.get_blocks("r1");
+        let alloc = tracker.get_blocks(rid("r1"));
         assert_eq!(alloc[0].len(), 5);
         let original_block_ids: Vec<usize> = alloc[0][..4].to_vec();
 
         // Preempt: free blocks, reset computed tokens (but all_token_ids survives).
-        tracker.free("r1");
+        tracker.free(rid("r1"));
         r1.num_computed_tokens = 0;
         r1.status = RequestStatus::Preempted;
 
@@ -6746,8 +6834,8 @@ mod tests {
         let out1 = sched.schedule();
         assert_eq!(out1.scheduled_new_reqs.len(), 2);
 
-        sched.append_output_tokens("r1", &[1]);
-        sched.append_output_tokens("r2", &[2]);
+        sched.append_output_tokens(rid("r1"), &[1]);
+        sched.append_output_tokens(rid("r2"), &[2]);
 
         // r3 is a bystander sitting in waiting — should never be touched.
         sched.add_request(make_request("r3", 16));
@@ -6759,11 +6847,14 @@ mod tests {
             .as_ref()
             .expect("preemption expected");
         assert!(
-            preempted.contains("r2"),
+            preempted.contains(&rid("r2")),
             "expected r2 (tail) preempted, got {preempted:?}"
         );
-        assert!(!preempted.contains("r1"), "r1 should not be preempted");
-        assert!(!preempted.contains("r3"), "r3 was never running");
+        assert!(
+            !preempted.contains(&rid("r1")),
+            "r1 should not be preempted"
+        );
+        assert!(!preempted.contains(&rid("r3")), "r3 was never running");
 
         let (running, _) = sched.get_request_counts();
         assert_eq!(running, 1, "only r1 should be running");
@@ -6785,15 +6876,15 @@ mod tests {
         sched.add_request(make_request("r2", 16));
         let _out1 = sched.schedule();
 
-        sched.append_output_tokens("r1", &[10]);
-        sched.append_output_tokens("r2", &[20]);
+        sched.append_output_tokens(rid("r1"), &[10]);
+        sched.append_output_tokens(rid("r2"), &[20]);
 
         sched.add_request(make_request("r3", 16));
         let _out2 = sched.schedule(); // r2 preempted (tail)
 
         // Finish r1. If running_req_idx has a stale/wrong entry this panics
         // inside running_remove().
-        sched.finish_requests(&["r1"], RequestStatus::FinishedStopped);
+        sched.finish_requests(&[rid("r1")], RequestStatus::FinishedStopped);
 
         // r2 (waiting/preempted) + r3 (waiting) remain.
         assert_eq!(sched.get_num_unfinished_requests(), 2);
@@ -6818,7 +6909,7 @@ mod tests {
         assert_eq!(block_ids.len(), 4);
         assert_eq!(tracker.num_free_blocks(), 0);
 
-        tracker.free("r1");
+        tracker.free(rid("r1"));
         assert_eq!(tracker.num_free_blocks(), 4);
 
         // Allocate all 4 back: they should come out tail-first (block_ids[3]
@@ -6860,8 +6951,8 @@ mod tests {
 
         // Append 1 decode token: all_token_ids grows to 17, so next step
         // needs ceil(17/16)=2 blocks → triggers block allocation → preemption.
-        sched.append_output_tokens("r1", &[1]);
-        sched.append_output_tokens("r2", &[2]);
+        sched.append_output_tokens(rid("r1"), &[1]);
+        sched.append_output_tokens(rid("r2"), &[2]);
 
         // r_new arrives while r1/r2 are running.
         sched.add_request(make_request("r_new", 16));
@@ -6874,30 +6965,25 @@ mod tests {
             .as_ref()
             .expect("preemption expected");
         assert!(
-            preempted2.contains("r2"),
+            preempted2.contains(&rid("r2")),
             "r2 should be preempted: {preempted2:?}"
         );
-        assert!(!preempted2.contains("r1"));
+        assert!(!preempted2.contains(&rid("r1")));
 
         // waiting = [r2 (preempted, at front), r_new]. 0 free blocks (r1 holds both).
         // Finish r1 to release its 2 blocks.
-        sched.finish_requests(&["r1"], RequestStatus::FinishedStopped);
+        sched.finish_requests(&[rid("r1")], RequestStatus::FinishedStopped);
 
         // Step 3: Phase 2 tries r2 first (it was prepended). r2 needs
         // ceil(17/16)=2 blocks — gets both. r_new gets nothing.
         let out3 = sched.schedule();
-        let resumed: Vec<&str> = out3
-            .scheduled_cached_reqs
-            .resumed_req_ids
-            .iter()
-            .map(|s| s.as_str())
-            .collect();
+        let resumed = &out3.scheduled_cached_reqs.resumed_req_ids;
         assert!(
-            resumed.contains(&"r2"),
+            resumed.contains(&rid("r2")),
             "preempted r2 should be re-admitted: {resumed:?}"
         );
         assert!(
-            !out3.num_scheduled_tokens.contains_key("r_new"),
+            !out3.num_scheduled_tokens.contains_key(&rid("r_new")),
             "r_new should still be waiting (r2 consumed all free blocks)"
         );
     }
@@ -7014,7 +7100,7 @@ mod tests {
         assert!(blocks.is_some());
 
         // Free request 1 — blocks stay in cache.
-        tracker.free("r1");
+        tracker.free(rid("r1"));
 
         // Request 2: [doc_a, doc_b, query]
         let mut seq2 = Vec::new();
@@ -7088,7 +7174,7 @@ mod tests {
         let r1 = tracker.allocate_slots(&req1, 8, 0, &[]).unwrap();
         let bid_a = r1[0][0];
         let bid_b = r1[0][1];
-        tracker.free("r1");
+        tracker.free(rid("r1"));
 
         // req2: [doc_new, doc_a, doc_b] — block 0 MISSES (new content). doc_a and
         // doc_b are cached and content-hash the same (each a span-first block),
@@ -7197,7 +7283,7 @@ mod tests {
 
         // Block 0 (full: [10,20,30,40]) should have its hash registered.
         // Block 1 (partial: [50,60]) should NOT have its hash registered yet.
-        let hashes_so_far = tracker.req_to_hashes.get("inner");
+        let hashes_so_far = tracker.req_to_hashes.get(&rid("inner"));
         assert_eq!(
             hashes_so_far.map(|h| h.len()),
             Some(1),
@@ -7211,7 +7297,7 @@ mod tests {
         assert!(blocks2.is_some());
         // Still 2 blocks (ceil(7/4) = 2), no new allocation.
         assert_eq!(
-            tracker.req_to_hashes.get("inner").map(|h| h.len()),
+            tracker.req_to_hashes.get(&rid("inner")).map(|h| h.len()),
             Some(1),
             "still only 1 hash — block 1 is still partial"
         );
@@ -7223,7 +7309,7 @@ mod tests {
         assert!(blocks3.is_some());
         // Still 2 blocks. additional=0, early return — block 1 hash NOT registered.
         assert_eq!(
-            tracker.req_to_hashes.get("inner").map(|h| h.len()),
+            tracker.req_to_hashes.get(&rid("inner")).map(|h| h.len()),
             Some(1),
             "allocate_slots with additional=0 does NOT register new hashes"
         );
@@ -7231,13 +7317,13 @@ mod tests {
         // Step 4: seal() — this is where block 1's hash gets registered.
         tracker.seal(&req);
         assert_eq!(
-            tracker.req_to_hashes.get("inner").map(|h| h.len()),
+            tracker.req_to_hashes.get(&rid("inner")).map(|h| h.len()),
             Some(2),
             "seal() must register hash for block 1"
         );
 
         // Free the request (blocks go to LRU, hashes persist).
-        tracker.free("inner");
+        tracker.free(rid("inner"));
 
         // Step 5: Outer request with same 8 tokens → should hit both blocks.
         let outer_tokens: Vec<u32> = vec![10, 20, 30, 40, 50, 60, 100, 2];
@@ -7301,8 +7387,8 @@ mod tests {
         assert_eq!(tracker.num_free_blocks(), 2); // 4 total - 2 used
 
         // Free both: normal to back, volatile to front.
-        tracker.free("normal");
-        tracker.free_volatile("volatile");
+        tracker.free(rid("normal"));
+        tracker.free_volatile(rid("volatile"));
 
         // The next allocation should reuse the volatile block first
         // (it's at the front of the free queue).
@@ -7344,7 +7430,7 @@ mod tests {
             None,
         );
         tracker.allocate_slots(&req1, 4, 0, &[]);
-        tracker.free_volatile("r1");
+        tracker.free_volatile(rid("r1"));
 
         // Same tokens — should still hit the cached block.
         let req2 = Request::new(
@@ -7395,7 +7481,10 @@ mod tests {
         // Step 1: Prefill 8 tokens → 2 blocks.
         tracker.allocate_slots(&inner, 8, 0, &[]);
         inner.num_computed_tokens = 8;
-        assert_eq!(tracker.req_to_hashes.get("inner").map(|h| h.len()), Some(2));
+        assert_eq!(
+            tracker.req_to_hashes.get(&rid("inner")).map(|h| h.len()),
+            Some(2)
+        );
 
         // Steps 2-4: Decode tokens 100, 101, 102.
         for &tok in &[100u32, 101, 102] {
@@ -7427,7 +7516,7 @@ mod tests {
 
         // Step 6: seal() — registers ALL unregistered full block hashes.
         tracker.seal(&inner);
-        let inner_hashes = tracker.req_to_hashes.get("inner").unwrap();
+        let inner_hashes = tracker.req_to_hashes.get(&rid("inner")).unwrap();
         assert_eq!(
             inner_hashes.len(),
             3,
@@ -7437,7 +7526,7 @@ mod tests {
         // Sealed+volatile: seal wins, use normal free (back of LRU).
         // (finish_single_request in scheduler uses free() not free_volatile()
         // when request.seal is true.)
-        tracker.free("inner");
+        tracker.free(rid("inner"));
 
         // Outer request with same 12 tokens as prefix (+ more for its own query).
         let mut outer_tokens: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 100, 101, 102, 2];
@@ -7490,10 +7579,10 @@ mod tests {
 
         // seal() registers only the 1 full block. Partial block is not cached.
         tracker.seal(&req);
-        let hashes = tracker.req_to_hashes.get("r1").unwrap();
+        let hashes = tracker.req_to_hashes.get(&rid("r1")).unwrap();
         assert_eq!(hashes.len(), 1, "only full block registered");
 
-        tracker.free("r1");
+        tracker.free(rid("r1"));
 
         // Outer request starting with same 4 tokens → hits block 0.
         let req2 = Request::new(
@@ -7579,7 +7668,7 @@ mod tests {
         let (num_reqs, prompt_len, max_tokens) = (12usize, 512u32, 128u32);
         for i in 0..num_reqs {
             sched.add_request(Request::new(
-                format!("r{i}"),
+                rid(&format!("r{i}")),
                 (0..prompt_len).collect(),
                 SamplingParams {
                     max_tokens: Some(max_tokens),
@@ -7593,38 +7682,38 @@ mod tests {
         }
 
         // The worker's history length per request: prompt ++ every token sampled, in flight or not.
-        let mut worker_history: HashMap<String, usize> = HashMap::new();
-        let mut in_flight: Vec<String> = Vec::new();
+        let mut worker_history: HashMap<RequestId, usize> = HashMap::new();
+        let mut in_flight: Vec<RequestId> = Vec::new();
         let mut preempted_mid_decode = false;
         for _ in 0..10_000 {
             let out = sched.schedule();
             preempted_mid_decode |= out.preempted_req_ids.as_ref().is_some_and(|p| {
-                p.iter().any(|id| {
+                p.iter().any(|&id| {
                     sched
                         .get_request(id)
                         .is_some_and(|r| r.num_output_tokens() > 0)
                 })
             });
             let mut sampled = Vec::new();
-            for (id, &n) in &out.num_scheduled_tokens {
+            for (&id, &n) in &out.num_scheduled_tokens {
                 let r = sched.get_request(id).unwrap();
                 let start = r.num_computed_tokens as usize - n;
                 let history = worker_history
-                    .entry(id.clone())
+                    .entry(id)
                     .or_insert(r.num_prompt_tokens as usize);
                 if start + n >= *history {
                     *history += 1;
-                    sampled.push(id.clone());
+                    sampled.push(id);
                 }
             }
             // One-step lag: the PREVIOUS step's tokens land after this step was scheduled.
             for id in std::mem::replace(&mut in_flight, sampled) {
-                if sched.get_request(&id).unwrap().status.is_finished() {
+                if sched.get_request(id).unwrap().status.is_finished() {
                     continue;
                 }
-                sched.append_output_tokens(&id, &[7]);
-                if sched.get_request(&id).unwrap().num_output_tokens() >= max_tokens as usize {
-                    sched.finish_requests(&[id.as_str()], RequestStatus::FinishedLengthCapped);
+                sched.append_output_tokens(id, &[7]);
+                if sched.get_request(id).unwrap().num_output_tokens() >= max_tokens as usize {
+                    sched.finish_requests(&[id], RequestStatus::FinishedLengthCapped);
                 }
             }
             if !sched.has_unfinished_requests() {
@@ -7642,7 +7731,7 @@ mod tests {
             "{stores:?}: requests stuck after a mid-decode preemption: {unfinished:?}"
         );
         for i in 0..num_reqs {
-            let r = sched.get_request(&format!("r{i}")).unwrap();
+            let r = sched.get_request(rid(&format!("r{i}"))).unwrap();
             assert_eq!(
                 r.num_output_tokens(),
                 max_tokens as usize,
@@ -7683,8 +7772,8 @@ mod tests {
         let hit =
             |t: &SimpleBlockTracker| t.get_computed_blocks(&make_request("q", 32)).1[0].clone();
         assert_eq!(hit(&t), b2, "the latest registration stands");
-        t.free("r1");
-        t.free("r2");
+        t.free(rid("r1"));
+        t.free(rid("r2"));
         // r1's blocks were freed first, so they are recycled first.
         let params = SamplingParams {
             max_tokens: Some(100),
@@ -7713,8 +7802,8 @@ mod tests {
         };
         let (p0, t0) = hit(&t);
         assert!(p0 > 0, "expected a hit before any eviction");
-        t.free("r1");
-        t.free("r2");
+        t.free(rid("r1"));
+        t.free(rid("r2"));
         // r1 holds the lowest IDs; the lowest-free-first heap recycles them first.
         let params = SamplingParams {
             max_tokens: Some(100),
@@ -7737,11 +7826,11 @@ mod tests {
         t.get_computed_blocks(&make_request("probe", len)).0
     }
 
-    fn ids(ids: &[&str]) -> Vec<String> {
-        ids.iter().map(|id| id.to_string()).collect()
+    fn ids(ids: &[&str]) -> Vec<RequestId> {
+        ids.iter().map(|&id| rid(id)).collect()
     }
 
-    fn sorted(mut ids: Vec<String>) -> Vec<String> {
+    fn sorted(mut ids: Vec<RequestId>) -> Vec<RequestId> {
         ids.sort();
         ids
     }
@@ -7797,7 +7886,7 @@ mod tests {
         assert!(t.block_id_to_hash.contains_key(&q_blocks[4]));
 
         let failed = sorted(t.forget_unwritten(failed, &ids(&["r1"])));
-        assert_eq!(failed, ["q", "r1"]);
+        assert_eq!(failed, sorted(ids(&["q", "r1"])));
         assert_eq!(hit_of(&t, 64), 0);
         assert!(
             !t.block_id_to_hash.contains_key(&q_blocks[4]),
@@ -7815,7 +7904,7 @@ mod tests {
         t.allocate_slots(&make_request("r1", 64), 64, 0, &[])
             .unwrap();
         t.new_step_starts();
-        t.free("r1");
+        t.free(rid("r1"));
         let mut q = make_request("q", 96);
         let (hit, blocks) = t.get_computed_blocks(&q);
         assert_eq!(hit, 64, "r1's freed blocks are still hits");
@@ -7823,7 +7912,7 @@ mod tests {
         t.allocate_slots(&q, 32, 0, &blocks).unwrap();
 
         let failed = sorted(t.forget_unwritten(failed, &ids(&["r1"])));
-        assert_eq!(failed, ["q", "r1"]);
+        assert_eq!(failed, sorted(ids(&["q", "r1"])));
         assert_eq!(hit_of(&t, 64), 0);
     }
 
@@ -7914,7 +8003,7 @@ mod tests {
     /// Whether request `id`'s block `i` of group `g` is still mapped in the prefix cache.
     fn hybrid_mapped(t: &SimpleBlockTracker, id: &str, g: usize, i: usize) -> bool {
         let space = t.swa_groups.as_ref().unwrap()[g].space;
-        let slot = t.space_slot(space, t.get_blocks(id)[g][i]);
+        let slot = t.space_slot(space, t.get_blocks(rid(id))[g][i]);
         t.hybrid_id_to_key.contains_key(&slot)
     }
 
@@ -7936,7 +8025,7 @@ mod tests {
             assert!(hybrid_mapped(&t, "q", 0, 4), "{stores:?}");
 
             let failed = sorted(t.forget_unwritten(failed, &ids(&["r1"])));
-            assert_eq!(failed, ["q", "r1"], "{stores:?}");
+            assert_eq!(failed, sorted(ids(&["q", "r1"])), "{stores:?}");
             assert_eq!(hybrid_hit(&t), 0, "{stores:?}");
             assert!(!hybrid_mapped(&t, "q", 0, 4), "{stores:?}: q's own block");
         }
@@ -7984,15 +8073,15 @@ mod tests {
         let failed = t.new_step_starts();
         t.allocate_slots(&r, 128, 0, &[]).unwrap();
         // The sliding group's blocks of the failed step: tokens 128..256, blocks 8..16.
-        let hashes = &t.hybrid_req_hashes["r1"][1].hashes;
+        let hashes = &t.hybrid_req_hashes[&rid("r1")][1].hashes;
         let written: Vec<((u32, u64), usize)> = (8..16)
-            .map(|i| ((1, hashes[i]), t.get_blocks("r1")[1][i]))
+            .map(|i| ((1, hashes[i]), t.get_blocks(rid("r1"))[1][i]))
             .collect();
         t.new_step_starts();
         r.num_computed_tokens = 256;
         r.append_output_token_ids(&[7]);
         t.allocate_slots(&r, 1, 0, &[]).unwrap();
-        let tables = t.get_blocks("r1");
+        let tables = t.get_blocks(rid("r1"));
         assert!((tables[1][8..12].iter()).all(|&b| b == SimpleBlockTracker::NULL_BLOCK));
         let mapped = |t: &SimpleBlockTracker| {
             (written.iter())
@@ -8025,8 +8114,11 @@ mod tests {
         let behind = sched.schedule();
         assert_eq!(admitted_with(&behind, "r2"), Some(64), "onto r1's blocks");
 
-        assert_eq!(sorted(sched.forget_unwritten(&failed)), ["r1", "r2"]);
-        sched.finish_requests(&["r1", "r2"], RequestStatus::FinishedAborted);
+        assert_eq!(
+            sorted(sched.forget_unwritten(&failed)),
+            sorted(ids(&["r1", "r2"]))
+        );
+        sched.finish_requests(&[rid("r1"), rid("r2")], RequestStatus::FinishedAborted);
         sched.add_request(make_request("r3", 64));
         assert_eq!(admitted_with(&sched.schedule(), "r3"), Some(0));
     }
@@ -8040,7 +8132,7 @@ mod tests {
         let mut sched = Scheduler::new(&test_scheduler_config(), 8192, kv);
         sched.add_request(make_request("r1", 64));
         let failed = sched.schedule();
-        sched.finish_requests(&["r1"], RequestStatus::FinishedAborted);
+        sched.finish_requests(&[rid("r1")], RequestStatus::FinishedAborted);
         sched.add_request(make_request("r2", 80));
         let behind = sched.schedule();
         assert_eq!(
@@ -8049,8 +8141,11 @@ mod tests {
             "onto r1's freed blocks"
         );
 
-        assert_eq!(sorted(sched.forget_unwritten(&failed)), ["r1", "r2"]);
-        sched.finish_requests(&["r2"], RequestStatus::FinishedAborted);
+        assert_eq!(
+            sorted(sched.forget_unwritten(&failed)),
+            sorted(ids(&["r1", "r2"]))
+        );
+        sched.finish_requests(&[rid("r2")], RequestStatus::FinishedAborted);
         sched.add_request(make_request("r3", 64));
         assert_eq!(admitted_with(&sched.schedule(), "r3"), Some(0));
     }
@@ -8153,7 +8248,7 @@ mod tests {
                 disk_slots: 2,
                 ..apart(1)
             });
-        assert_eq!(t.reserve_snapshot(1, 16, "a"), Some(0));
+        assert_eq!(t.reserve_snapshot(1, 16, rid("a")), Some(0));
         t.commit_state_saves(&[StateSnapshotOp {
             req_id: "a".into(),
             slot: 0,
@@ -8162,7 +8257,7 @@ mod tests {
         }]);
         t.new_step_starts();
         assert_eq!(
-            t.reserve_snapshot(2, 32, "b"),
+            t.reserve_snapshot(2, 32, rid("b")),
             Some(0),
             "the victim's slot, the pool's only one"
         );
@@ -8183,14 +8278,14 @@ mod tests {
         let mut t = SimpleBlockTracker::with_caching(4, kbt(16)).with_state_snapshots(apart(2));
         let a = alloc(&mut t, &prompt_blocks("a", 4, 1)).unwrap();
         let key = t.block_id_to_hash[&a[2]];
-        assert_eq!(t.reserve_snapshot(key, 48, "a"), Some(0));
+        assert_eq!(t.reserve_snapshot(key, 48, rid("a")), Some(0));
         t.commit_state_saves(&[StateSnapshotOp {
             req_id: "a".into(),
             slot: 0,
             position: 48,
             key,
         }]);
-        t.free("a");
+        t.free(rid("a"));
         t.new_step_starts();
         // a's blocks wait in the free queue tail first: b's first block is a's last, which the
         // snapshot does not end at.
@@ -8213,10 +8308,10 @@ mod tests {
     fn kv_evicts_its_own_cached_blocks_and_never_a_snapshots_slot() {
         // The snapshot is older than a's cached blocks: c still evicts a's, and the snapshot stays.
         let mut t = shared();
-        assert_eq!(t.reserve_snapshot(9, 16, "w"), Some(0));
+        assert_eq!(t.reserve_snapshot(9, 16, rid("w")), Some(0));
         t.new_step_starts();
         alloc(&mut t, &prompt_blocks("a", 8, 1)).unwrap();
-        t.free("a");
+        t.free(rid("a"));
         t.new_step_starts();
         assert_eq!(
             alloc(&mut t, &prompt_blocks("c", 4, 2)),
@@ -8233,9 +8328,9 @@ mod tests {
         // The snapshot is newer: c evicts a's cached blocks and the snapshot stays.
         let mut t = shared();
         alloc(&mut t, &prompt_blocks("a", 8, 1)).unwrap();
-        t.free("a");
+        t.free(rid("a"));
         t.new_step_starts();
-        assert_eq!(t.reserve_snapshot(9, 16, "w"), Some(0));
+        assert_eq!(t.reserve_snapshot(9, 16, rid("w")), Some(0));
         t.new_step_starts();
         assert_eq!(
             alloc(&mut t, &prompt_blocks("c", 4, 2)),
@@ -8284,12 +8379,12 @@ mod tests {
     /// its history samples a token, and finishes at `max_tokens`. Returns the step's output.
     fn step_and_sample(sched: &mut Scheduler, max_tokens: u32) -> SchedulerOutput {
         let out = sched.schedule();
-        for id in out.num_scheduled_tokens.keys() {
+        for &id in out.num_scheduled_tokens.keys() {
             let r = sched.get_request(id).unwrap();
             if r.num_computed_tokens as usize >= r.num_tokens() {
                 sched.append_output_tokens(id, &[7]);
                 if sched.get_request(id).unwrap().num_output_tokens() >= max_tokens as usize {
-                    sched.finish_requests(&[id.as_str()], RequestStatus::FinishedLengthCapped);
+                    sched.finish_requests(&[id], RequestStatus::FinishedLengthCapped);
                 }
             }
         }
@@ -8308,8 +8403,8 @@ mod tests {
         }
         sched.add_request(request_from("r2", 0, prompt_len, reply));
         sched.schedule();
-        let reused = sched.get_request("r2").unwrap().num_cached_tokens as u32;
-        let tables = sched.kv_cache.get_blocks("r2");
+        let reused = sched.get_request(rid("r2")).unwrap().num_cached_tokens as u32;
+        let tables = sched.kv_cache.get_blocks(rid("r2"));
         let sliding = SwaGroup {
             is_sliding: true,
             window: 1024,
@@ -8395,13 +8490,13 @@ mod tests {
                     global: mapped[1],
                 },
             });
-            for id in out.num_scheduled_tokens.keys() {
+            for &id in out.num_scheduled_tokens.keys() {
                 let r = sched.get_request(id).unwrap();
                 if r.num_computed_tokens as usize >= r.num_tokens() {
                     sched.append_output_tokens(id, &[7]);
                     let max = sched.get_request(id).unwrap().sampling_params.max_tokens;
                     if Some(sched.get_request(id).unwrap().num_output_tokens() as u32) >= max {
-                        sched.finish_requests(&[id.as_str()], RequestStatus::FinishedLengthCapped);
+                        sched.finish_requests(&[id], RequestStatus::FinishedLengthCapped);
                         r1_ended |= id == "r1";
                     }
                 }
@@ -8414,7 +8509,10 @@ mod tests {
         }
         sched.add_request(request_from("r1 again", 0, 1418, 1));
         step(&mut sched);
-        sched.get_request("r1 again").unwrap().num_cached_tokens as u32
+        sched
+            .get_request(rid("r1 again"))
+            .unwrap()
+            .num_cached_tokens as u32
     }
 
     #[test]
@@ -8648,11 +8746,12 @@ mod tests {
                 t.seal(&r);
             }
             let groups = t.swa_groups.clone().unwrap();
-            let tables = t.get_blocks("r1");
+            let tables = t.get_blocks(rid("r1"));
             for (g, grp) in groups.iter().enumerate() {
                 let full = t.hash_all_blocks_bs(&r.all_token_ids, None, None, grp.block_size);
                 assert_eq!(
-                    t.hybrid_req_hashes["r1"][g].hashes, full,
+                    t.hybrid_req_hashes[&rid("r1")][g].hashes,
+                    full,
                     "{stores:?} group {g}"
                 );
                 for (i, &bid) in tables[g].iter().enumerate().take(full.len()) {
@@ -8676,7 +8775,7 @@ mod tests {
     /// Run `id`'s prefill to completion through committed steps, then finish it.
     fn prefill_and_finish(sched: &mut Scheduler, id: &str) {
         let done = |sched: &Scheduler| {
-            let r = sched.get_request(id).unwrap();
+            let r = sched.get_request(rid(id)).unwrap();
             r.num_computed_tokens >= r.num_tokens() as u32
         };
         for _ in 0..64 {
@@ -8686,7 +8785,7 @@ mod tests {
             run_step(sched);
         }
         assert!(done(sched), "{id} never finished its prefill");
-        sched.finish_requests(&[id], RequestStatus::FinishedStopped);
+        sched.finish_requests(&[rid(id)], RequestStatus::FinishedStopped);
         run_step(sched);
     }
 
@@ -8730,7 +8829,8 @@ mod tests {
         sched.add_request(make_request("r1", 600));
         let out = run_step(&mut sched);
         assert_eq!(
-            out.num_scheduled_tokens["r1"], 600,
+            out.num_scheduled_tokens[&rid("r1")],
+            600,
             "a snapshot does not split the prompt"
         );
         assert!(out.recurrent_state.restores.is_empty());
@@ -8932,8 +9032,8 @@ mod tests {
             }]
         );
         assert_eq!(out.scheduled_new_reqs[0].num_computed_tokens, 592);
-        assert_eq!(out.num_scheduled_tokens["t2"], 108);
-        assert_eq!(sched.get_request("t2").unwrap().num_cached_tokens, 592);
+        assert_eq!(out.num_scheduled_tokens[&rid("t2")], 108);
+        assert_eq!(sched.get_request(rid("t2")).unwrap().num_cached_tokens, 592);
         assert!(
             out.recurrent_state.cached_kv.is_empty(),
             "it resumes at the end of its KV hit"
@@ -8987,7 +9087,7 @@ mod tests {
         sched.add_request(request_with("r2", (0..96).chain(5000..5104).collect()));
         let out = run_step(&mut sched);
         assert_eq!(out.scheduled_new_reqs[0].num_computed_tokens, 0);
-        assert_eq!(out.num_scheduled_tokens["r2"], 200);
+        assert_eq!(out.num_scheduled_tokens[&rid("r2")], 200);
         assert!(out.recurrent_state.restores.is_empty());
         assert_eq!(
             out.recurrent_state.cached_kv,
@@ -9017,7 +9117,8 @@ mod tests {
             "a pending snapshot is not hittable"
         );
         assert_eq!(
-            out.num_scheduled_tokens["r2"], 600,
+            out.num_scheduled_tokens[&rid("r2")],
+            600,
             "no second split for the same prefix"
         );
         assert!(
@@ -9040,7 +9141,7 @@ mod tests {
         let failed = sched.schedule();
         assert_eq!(failed.recurrent_state.saves.len(), 1);
         // The step failed: the engine aborts its requests and never commits.
-        sched.finish_requests(&["r1"], RequestStatus::FinishedAborted);
+        sched.finish_requests(&[rid("r1")], RequestStatus::FinishedAborted);
         let _ = sched.schedule();
 
         sched.add_request(make_request("r2", 600));
@@ -9048,9 +9149,9 @@ mod tests {
         assert!(retry.recurrent_state.restores.is_empty());
         assert_eq!(
             (retry.recurrent_state.saves.iter())
-                .map(|op| (op.req_id.as_str(), op.position))
+                .map(|op| (op.req_id, op.position))
                 .collect::<Vec<_>>(),
-            vec![("r2", 592)],
+            vec![(rid("r2"), 592)],
             "r2 takes the snapshot r1 never wrote"
         );
         // r1's step ran after all (queued behind the failure) and reports back: it must not
@@ -9084,7 +9185,7 @@ mod tests {
         sched.add_request(request_with("b", with_user(2)));
         let out = run_step(&mut sched);
         assert!(out.recurrent_state.restores.is_empty());
-        assert_eq!(out.num_scheduled_tokens["b"], 612);
+        assert_eq!(out.num_scheduled_tokens[&rid("b")], 612);
         let saved: Vec<u32> = (out.recurrent_state.saves.iter())
             .map(|op| op.position)
             .collect();
@@ -9109,7 +9210,7 @@ mod tests {
                 let saved = (out.recurrent_state.saves.iter())
                     .map(|op| op.position)
                     .collect();
-                (out.num_scheduled_tokens["r1"], saved)
+                (out.num_scheduled_tokens[&rid("r1")], saved)
             })
             .collect();
         assert_eq!(chunks, vec![(256, vec![]), (256, vec![]), (88, vec![592])]);
@@ -9187,7 +9288,7 @@ mod tests {
         let first = run_step(&mut sched);
         let t1_blocks = first.scheduled_new_reqs[0].block_ids[0].clone();
         assert_eq!(t1_blocks.len(), 40);
-        sched.finish_requests(&["t1"], RequestStatus::FinishedStopped);
+        sched.finish_requests(&[rid("t1")], RequestStatus::FinishedStopped);
         run_step(&mut sched);
 
         sched.add_request(request_with(
@@ -9225,7 +9326,7 @@ mod tests {
         let out = run_step(&mut sched);
         assert!(out.recurrent_state.restores.is_empty() && out.recurrent_state.saves.is_empty());
         assert_eq!(out.scheduled_new_reqs[0].num_computed_tokens, 0);
-        assert_eq!(out.num_scheduled_tokens["mm"], 600);
+        assert_eq!(out.num_scheduled_tokens[&rid("mm")], 600);
     }
 
     #[test]
@@ -9248,10 +9349,10 @@ mod tests {
             .map(|op| op.position)
             .collect();
         assert_eq!(
-            (out.num_scheduled_tokens["b"], saved),
+            (out.num_scheduled_tokens[&rid("b")], saved),
             (912, vec![512, 896])
         );
-        sched.finish_requests(&["b"], RequestStatus::FinishedStopped);
+        sched.finish_requests(&[rid("b")], RequestStatus::FinishedStopped);
         run_step(&mut sched);
 
         let mut next = with_user(2);
@@ -9288,12 +9389,12 @@ mod tests {
             if out
                 .preempted_req_ids
                 .as_ref()
-                .is_some_and(|p| p.contains("r1"))
+                .is_some_and(|p| p.contains(&rid("r1")))
             {
                 preempted = true;
                 break;
             }
-            for id in out.num_scheduled_tokens.keys() {
+            for &id in out.num_scheduled_tokens.keys() {
                 let r = sched.get_request(id).unwrap();
                 if r.num_computed_tokens as usize >= r.num_tokens() {
                     sched.append_output_tokens(id, &[7]);
@@ -9304,7 +9405,7 @@ mod tests {
             preempted,
             "r0's decode must preempt r1 for this test to mean anything"
         );
-        sched.finish_requests(&["r0"], RequestStatus::FinishedStopped);
+        sched.finish_requests(&[rid("r0")], RequestStatus::FinishedStopped);
         let out = run_step(&mut sched);
         assert_eq!(
             out.recurrent_state.restores,
@@ -9315,7 +9416,11 @@ mod tests {
                 key: out.recurrent_state.restores[0].key,
             }]
         );
-        assert!(out.scheduled_cached_reqs.resumed_req_ids.contains("r1"));
+        assert!(
+            out.scheduled_cached_reqs
+                .resumed_req_ids
+                .contains(&rid("r1"))
+        );
         let i = out
             .scheduled_cached_reqs
             .req_ids
@@ -9353,9 +9458,9 @@ mod tests {
         prompt.extend(8000..8100);
         sched.add_request(request_with("r2", prompt));
         let out = run_step(&mut sched);
-        assert!(!out.num_scheduled_tokens.contains_key("r2"));
+        assert!(!out.num_scheduled_tokens.contains_key(&rid("r2")));
         assert!(out.recurrent_state.is_empty());
-        sched.finish_requests(&["blocker"], RequestStatus::FinishedStopped);
+        sched.finish_requests(&[rid("blocker")], RequestStatus::FinishedStopped);
         let out = run_step(&mut sched);
         assert_eq!(out.recurrent_state.restores.len(), 1);
         assert_eq!(out.recurrent_state.restores[0].req_id, "r2");
@@ -9381,7 +9486,7 @@ mod tests {
         let out = run_step(&mut sched);
         assert_eq!(out.recurrent_state.restores[0].position, 992);
         assert!(out.recurrent_state.saves.is_empty());
-        sched.finish_requests(&["a3"], RequestStatus::FinishedStopped);
+        sched.finish_requests(&[rid("a3")], RequestStatus::FinishedStopped);
         run_step(&mut sched);
         // A fourth snapshot evicts b's — the least recently used — not the conversation's 592.
         sched.add_request(request_with("x", (40_000..40_600).collect()));

@@ -18,12 +18,17 @@ otel = [
     "opentelemetry-otlp",
     "tracing-opentelemetry",
 ]
+# `RequestId::named`: a test's requests by the names it writes them under. Only dev-dependencies
+# turn it on; the engine mints every id.
+test-support = []
 
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# A request id is a UUID v4's 128 bits (`RequestId::mint`), named by its hyphenated form.
+uuid = { version = "1", features = ["v4"] }
 
 # OpenTelemetry (optional)
 opentelemetry = { workspace = true, optional = true }

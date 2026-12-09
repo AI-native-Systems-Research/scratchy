@@ -17,6 +17,8 @@ use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::info;
 
+use scratchy_core_common::RequestId;
+
 use crate::engine::StreamDelta;
 use crate::error::{ApiJson, ServeError};
 use crate::protocol;
@@ -585,7 +587,6 @@ fn convert_request(req: MessagesRequest) -> protocol::ChatCompletionRequest {
         skip_special_tokens: true,
         priority: 0,
         cache_salt: None,
-        request_id: None,
         guided_regex: None,
         guided_grammar: None,
         allowed_token_ids: None,
@@ -1158,7 +1159,7 @@ struct OpenBlock {
 struct AnthropicSseEncoder {
     msg_id: String,
     model: String,
-    request_id: String,
+    request_id: RequestId,
     started: bool,
     output_tokens: u32,
     /// Uncached prompt tokens (Anthropic `input_tokens`) — see [`AnthropicUsage`].
@@ -1171,7 +1172,7 @@ struct AnthropicSseEncoder {
 }
 
 impl AnthropicSseEncoder {
-    fn new(request_id: String, model: String) -> Self {
+    fn new(request_id: RequestId, model: String) -> Self {
         Self {
             msg_id: format!("msg_{request_id}"),
             model,
@@ -1406,7 +1407,7 @@ impl AnthropicSseEncoder {
 }
 
 fn stream_messages_response(
-    request_id: String,
+    request_id: RequestId,
     model: String,
     rx: tokio::sync::mpsc::UnboundedReceiver<StreamDelta>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {

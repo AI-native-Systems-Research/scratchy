@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::spyre_types::*;
+use scratchy_core_common::RequestId;
 use scratchy_core_model::weight::HfModelConfig;
 
 use scratchy_serving_worker::error::ExecutorError;
@@ -59,7 +60,7 @@ pub struct SpyreWorker {
     pub(crate) model_path: String,
     pub(crate) is_shutdown: bool,
     pub(crate) model: Option<Loaded>,
-    pub(crate) requests: HashMap<String, ReqState>,
+    pub(crate) requests: HashMap<RequestId, ReqState>,
     /// ⭐ #32 (c4) / §3.3 — THE IN-FLIGHT STEP QUEUE: submitted-but-uncollected steps,
     /// oldest first — every kind a schedule submits (a decode batch, a prompt's final
     /// chunk, a wave of tails), in submission order. A step whose driver can defer waits
@@ -81,7 +82,7 @@ pub struct SpyreWorker {
     /// steps drain first and bind seeds from the collected picks. `None` before the first batched
     /// step (everything churns).
     #[cfg(feature = "spyre-hw")]
-    pub(crate) seating: Option<(crate::spyre_types::RungId, Vec<String>)>,
+    pub(crate) seating: Option<(crate::spyre_types::RungId, Vec<RequestId>)>,
     /// ⭐ THE HOST'S PER-REQUEST BLOCK TABLE, IN THE STRUCT THE ENGINE ALREADY DEFINES FOR IT.
     ///
     /// `InputBatch` (`crates/serving/engine/src/input_batch.rs`) is backend-neutral and is what the GPU target

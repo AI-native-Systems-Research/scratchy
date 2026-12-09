@@ -10,7 +10,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
-use scratchy_core_common::Request;
+use scratchy_core_common::{Request, RequestId};
 
 // ---------------------------------------------------------------------------
 // SchedulingPolicy
@@ -52,7 +52,7 @@ pub trait RequestQueue: Send {
 
     /// Remove a specific request by its ID.
     /// Returns `true` if the request was found and removed.
-    fn remove_request(&mut self, request_id: &str) -> bool;
+    fn remove_request(&mut self, request_id: RequestId) -> bool;
 
     /// Number of requests in the queue.
     fn len(&self) -> usize;
@@ -114,7 +114,7 @@ impl RequestQueue for FCFSRequestQueue {
         self.inner.push_front(request);
     }
 
-    fn remove_request(&mut self, request_id: &str) -> bool {
+    fn remove_request(&mut self, request_id: RequestId) -> bool {
         if let Some(pos) = self.inner.iter().position(|r| r.request_id == request_id) {
             self.inner.remove(pos);
             true
@@ -184,7 +184,7 @@ impl RequestQueue for PriorityRequestQueue {
         self.heap.push(Reverse(request));
     }
 
-    fn remove_request(&mut self, request_id: &str) -> bool {
+    fn remove_request(&mut self, request_id: RequestId) -> bool {
         let original_len = self.heap.len();
         let items: Vec<_> = self
             .heap
@@ -234,9 +234,9 @@ mod tests {
     use super::*;
     use scratchy_core_common::SamplingParams;
 
-    fn make_request(id: &str, priority: i32, arrival: f64) -> Request {
+    fn make_request(id: RequestId, priority: i32, arrival: f64) -> Request {
         Request::new(
-            id.into(),
+            id,
             vec![1, 2, 3],
             SamplingParams::default(),
             arrival,
@@ -246,90 +246,101 @@ mod tests {
         )
     }
 
+    /// `N` freshly minted ids, named by the test as it binds them.
+    fn ids<const N: usize>() -> [RequestId; N] {
+        std::array::from_fn(|_| RequestId::mint())
+    }
+
     // -- FCFS queue tests --
 
     #[test]
     fn test_fcfs_add_and_pop() {
+        let [r1, r2, r3] = ids();
         let mut q = FCFSRequestQueue::new();
         assert!(q.is_empty());
         assert_eq!(q.len(), 0);
 
-        q.add_request(make_request("r1", 0, 1.0));
-        q.add_request(make_request("r2", 0, 2.0));
-        q.add_request(make_request("r3", 0, 3.0));
+        q.add_request(make_request(r1, 0, 1.0));
+        q.add_request(make_request(r2, 0, 2.0));
+        q.add_request(make_request(r3, 0, 3.0));
 
         assert_eq!(q.len(), 3);
         assert!(!q.is_empty());
 
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r1");
+        assert_eq!(r.request_id, r1);
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r2");
+        assert_eq!(r.request_id, r2);
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r3");
+        assert_eq!(r.request_id, r3);
         assert!(q.pop_request().is_none());
     }
 
     #[test]
     fn test_fcfs_peek() {
+        let [r1, r2] = ids();
         let mut q = FCFSRequestQueue::new();
         assert!(q.peek_request().is_none());
 
-        q.add_request(make_request("r1", 0, 1.0));
-        q.add_request(make_request("r2", 0, 2.0));
+        q.add_request(make_request(r1, 0, 1.0));
+        q.add_request(make_request(r2, 0, 2.0));
 
-        assert_eq!(q.peek_request().unwrap().request_id, "r1");
+        assert_eq!(q.peek_request().unwrap().request_id, r1);
         // Peek does not remove.
         assert_eq!(q.len(), 2);
     }
 
     #[test]
     fn test_fcfs_prepend() {
+        let [r0, r1] = ids();
         let mut q = FCFSRequestQueue::new();
-        q.add_request(make_request("r1", 0, 1.0));
-        q.prepend_request(make_request("r0", 0, 0.5));
+        q.add_request(make_request(r1, 0, 1.0));
+        q.prepend_request(make_request(r0, 0, 0.5));
 
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r0");
+        assert_eq!(r.request_id, r0);
     }
 
     #[test]
     fn test_fcfs_remove() {
+        let [r1, r2, r3] = ids();
         let mut q = FCFSRequestQueue::new();
-        q.add_request(make_request("r1", 0, 1.0));
-        q.add_request(make_request("r2", 0, 2.0));
-        q.add_request(make_request("r3", 0, 3.0));
+        q.add_request(make_request(r1, 0, 1.0));
+        q.add_request(make_request(r2, 0, 2.0));
+        q.add_request(make_request(r3, 0, 3.0));
 
-        assert!(q.remove_request("r2"));
+        assert!(q.remove_request(r2));
         assert_eq!(q.len(), 2);
-        assert!(!q.remove_request("r2")); // Already removed.
+        assert!(!q.remove_request(r2)); // Already removed.
 
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r1");
+        assert_eq!(r.request_id, r1);
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r3");
+        assert_eq!(r.request_id, r3);
     }
 
     #[test]
     fn test_fcfs_iter() {
+        let [r1, r2] = ids();
         let mut q = FCFSRequestQueue::new();
-        q.add_request(make_request("r1", 0, 1.0));
-        q.add_request(make_request("r2", 0, 2.0));
+        q.add_request(make_request(r1, 0, 1.0));
+        q.add_request(make_request(r2, 0, 2.0));
 
-        let ids: Vec<&str> = q.iter().map(|r| r.request_id.as_str()).collect();
-        assert_eq!(ids, vec!["r1", "r2"]);
+        let ids: Vec<RequestId> = q.iter().map(|r| r.request_id).collect();
+        assert_eq!(ids, vec![r1, r2]);
     }
 
     #[test]
     fn test_fcfs_drain_all() {
+        let [r1, r2] = ids();
         let mut q = FCFSRequestQueue::new();
-        q.add_request(make_request("r1", 0, 1.0));
-        q.add_request(make_request("r2", 0, 2.0));
+        q.add_request(make_request(r1, 0, 1.0));
+        q.add_request(make_request(r2, 0, 2.0));
 
         let drained = q.drain_all();
         assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0].request_id, "r1");
-        assert_eq!(drained[1].request_id, "r2");
+        assert_eq!(drained[0].request_id, r1);
+        assert_eq!(drained[1].request_id, r2);
         assert!(q.is_empty());
     }
 
@@ -337,87 +348,93 @@ mod tests {
 
     #[test]
     fn test_priority_add_and_pop() {
+        let [r_low, r_high, r_mid] = ids();
         let mut q = PriorityRequestQueue::new();
         assert!(q.is_empty());
 
         // Add in non-priority order.
-        q.add_request(make_request("r_low", 10, 1.0));
-        q.add_request(make_request("r_high", -1, 1.0));
-        q.add_request(make_request("r_mid", 5, 1.0));
+        q.add_request(make_request(r_low, 10, 1.0));
+        q.add_request(make_request(r_high, -1, 1.0));
+        q.add_request(make_request(r_mid, 5, 1.0));
 
         assert_eq!(q.len(), 3);
 
         // Should pop in priority order: r_high (-1), r_mid (5), r_low (10).
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r_high");
+        assert_eq!(r.request_id, r_high);
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r_mid");
+        assert_eq!(r.request_id, r_mid);
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r_low");
+        assert_eq!(r.request_id, r_low);
         assert!(q.pop_request().is_none());
     }
 
     #[test]
     fn test_priority_tiebreak_by_arrival() {
+        let [r_late, r_early] = ids();
         let mut q = PriorityRequestQueue::new();
-        q.add_request(make_request("r_late", 0, 2.0));
-        q.add_request(make_request("r_early", 0, 1.0));
+        q.add_request(make_request(r_late, 0, 2.0));
+        q.add_request(make_request(r_early, 0, 1.0));
 
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r_early");
+        assert_eq!(r.request_id, r_early);
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r_late");
+        assert_eq!(r.request_id, r_late);
     }
 
     #[test]
     fn test_priority_peek() {
+        let [r_low, r_high] = ids();
         let mut q = PriorityRequestQueue::new();
-        q.add_request(make_request("r_low", 10, 1.0));
-        q.add_request(make_request("r_high", -1, 1.0));
+        q.add_request(make_request(r_low, 10, 1.0));
+        q.add_request(make_request(r_high, -1, 1.0));
 
-        assert_eq!(q.peek_request().unwrap().request_id, "r_high");
+        assert_eq!(q.peek_request().unwrap().request_id, r_high);
         assert_eq!(q.len(), 2); // Peek does not remove.
     }
 
     #[test]
     fn test_priority_prepend_is_add() {
+        let [r_high, r_low] = ids();
         let mut q = PriorityRequestQueue::new();
-        q.add_request(make_request("r_high", -1, 1.0));
-        q.prepend_request(make_request("r_low", 10, 1.0));
+        q.add_request(make_request(r_high, -1, 1.0));
+        q.prepend_request(make_request(r_low, 10, 1.0));
 
         // Should still pop r_high first since priority determines order.
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r_high");
+        assert_eq!(r.request_id, r_high);
     }
 
     #[test]
     fn test_priority_remove() {
+        let [r1, r2, r3] = ids();
         let mut q = PriorityRequestQueue::new();
-        q.add_request(make_request("r1", 0, 1.0));
-        q.add_request(make_request("r2", 0, 2.0));
-        q.add_request(make_request("r3", 0, 3.0));
+        q.add_request(make_request(r1, 0, 1.0));
+        q.add_request(make_request(r2, 0, 2.0));
+        q.add_request(make_request(r3, 0, 3.0));
 
-        assert!(q.remove_request("r2"));
+        assert!(q.remove_request(r2));
         assert_eq!(q.len(), 2);
-        assert!(!q.remove_request("r2"));
+        assert!(!q.remove_request(r2));
 
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r1");
+        assert_eq!(r.request_id, r1);
         let r = q.pop_request().unwrap();
-        assert_eq!(r.request_id, "r3");
+        assert_eq!(r.request_id, r3);
     }
 
     #[test]
     fn test_priority_drain_all() {
+        let [r_low, r_high] = ids();
         let mut q = PriorityRequestQueue::new();
-        q.add_request(make_request("r_low", 10, 1.0));
-        q.add_request(make_request("r_high", -1, 1.0));
+        q.add_request(make_request(r_low, 10, 1.0));
+        q.add_request(make_request(r_high, -1, 1.0));
 
         let drained = q.drain_all();
         assert_eq!(drained.len(), 2);
         // drain_all returns in priority order.
-        assert_eq!(drained[0].request_id, "r_high");
-        assert_eq!(drained[1].request_id, "r_low");
+        assert_eq!(drained[0].request_id, r_high);
+        assert_eq!(drained[1].request_id, r_low);
         assert!(q.is_empty());
     }
 
@@ -425,23 +442,25 @@ mod tests {
 
     #[test]
     fn test_create_fcfs_queue() {
+        let [r1, r2] = ids();
         let mut q = create_request_queue(SchedulingPolicy::Fcfs);
-        q.add_request(make_request("r2", 0, 2.0));
-        q.add_request(make_request("r1", 0, 1.0));
+        q.add_request(make_request(r2, 0, 2.0));
+        q.add_request(make_request(r1, 0, 1.0));
 
         // FCFS: pop in insertion order.
-        assert_eq!(q.pop_request().unwrap().request_id, "r2");
-        assert_eq!(q.pop_request().unwrap().request_id, "r1");
+        assert_eq!(q.pop_request().unwrap().request_id, r2);
+        assert_eq!(q.pop_request().unwrap().request_id, r1);
     }
 
     #[test]
     fn test_create_priority_queue() {
+        let [r_low, r_high] = ids();
         let mut q = create_request_queue(SchedulingPolicy::Priority);
-        q.add_request(make_request("r_low", 10, 1.0));
-        q.add_request(make_request("r_high", -1, 1.0));
+        q.add_request(make_request(r_low, 10, 1.0));
+        q.add_request(make_request(r_high, -1, 1.0));
 
         // Priority: pop by priority.
-        assert_eq!(q.pop_request().unwrap().request_id, "r_high");
-        assert_eq!(q.pop_request().unwrap().request_id, "r_low");
+        assert_eq!(q.pop_request().unwrap().request_id, r_high);
+        assert_eq!(q.pop_request().unwrap().request_id, r_low);
     }
 }

@@ -43,7 +43,7 @@ pub(crate) struct ExecuteQueryParams {
 }
 
 fn stream_response(
-    request_id: String,
+    request_id: scratchy_core_common::RequestId,
     model: String,
     rx: tokio::sync::mpsc::UnboundedReceiver<StreamDelta>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
@@ -622,7 +622,6 @@ fn build_completion_request(
         add_special_tokens: true,
         priority: 0,
         cache_salt: None,
-        request_id: None,
         guided_regex: None,
         guided_grammar: None,
         allowed_token_ids: None,

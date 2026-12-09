@@ -419,7 +419,6 @@ fn convert_request(req: &ResponsesRequest) -> protocol::ChatCompletionRequest {
         skip_special_tokens: true,
         priority: 0,
         cache_salt: None,
-        request_id: None,
         guided_regex: None,
         guided_grammar: None,
         allowed_token_ids: None,
@@ -552,7 +551,7 @@ pub async fn responses(
 // ---------------------------------------------------------------------------
 
 fn stream_responses(
-    _request_id: String,
+    _request_id: scratchy_core_common::RequestId,
     model: String,
     request: ResponsesRequest,
     rx: tokio::sync::mpsc::UnboundedReceiver<StreamDelta>,

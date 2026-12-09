@@ -4,7 +4,7 @@
 //! Scheduler interface trait and pause state, ported from
 //! `vllm/v1/core/sched/interface.py`.
 
-use scratchy_core_common::{Request, RequestStatus};
+use scratchy_core_common::{Request, RequestId, RequestStatus};
 
 use super::output::SchedulerOutput;
 
@@ -53,15 +53,15 @@ pub trait SchedulerInterface {
     /// that were actually aborted (i.e., were not already finished).
     fn finish_requests(
         &mut self,
-        request_ids: &[&str],
+        request_ids: &[RequestId],
         finished_status: RequestStatus,
-    ) -> Vec<(String, u32)>;
+    ) -> Vec<(RequestId, u32)>;
 
     /// Number of unfinished requests in the scheduler's internal queue.
     fn get_num_unfinished_requests(&self) -> usize;
 
     /// Collect the IDs of all unfinished requests (running + waiting).
-    fn get_unfinished_request_ids(&self) -> Vec<String>;
+    fn get_unfinished_request_ids(&self) -> Vec<RequestId>;
 
     /// Returns `true` if there are unfinished requests.
     fn has_unfinished_requests(&self) -> bool {

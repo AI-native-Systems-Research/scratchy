@@ -7,6 +7,8 @@
 //! tensors while all other ops (embedding, projections, norms, MLP, lm_head)
 //! run on the full batched tensor.
 
+use scratchy_core_common::RequestId;
+
 /// Metadata describing a batch of requests packed into flat tensors.
 ///
 /// All token IDs and positions are concatenated in request order:
@@ -38,7 +40,7 @@ pub struct AttentionMetadata {
     /// Whether each request is prefill vs decode.
     pub is_prefill: Vec<bool>,
     /// Request IDs in batch order.
-    pub req_ids: Vec<String>,
+    pub req_ids: Vec<RequestId>,
 }
 
 impl AttentionMetadata {
@@ -53,7 +55,7 @@ impl AttentionMetadata {
         block_ids: Vec<Vec<usize>>,
         tokens_before: Vec<usize>,
         is_prefill: Vec<bool>,
-        req_ids: Vec<String>,
+        req_ids: Vec<RequestId>,
     ) -> Self {
         Self {
             num_reqs,
@@ -122,7 +124,7 @@ mod tests {
             vec![vec![0, 1], vec![2, 3]],
             vec![0, 9],
             vec![true, false],
-            vec!["req-0".into(), "req-1".into()],
+            vec![RequestId::mint(), RequestId::mint()],
         )
     }
 
@@ -147,7 +149,7 @@ mod tests {
             vec![vec![0], vec![1]],
             vec![9, 19],
             vec![false, false],
-            vec!["a".into(), "b".into()],
+            vec![RequestId::mint(), RequestId::mint()],
         );
         assert!(all_decode.is_all_decode());
     }

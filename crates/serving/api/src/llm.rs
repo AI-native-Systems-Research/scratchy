@@ -24,8 +24,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 
-use scratchy_core_common::EngineCoreRequest;
 pub use scratchy_core_common::SamplingParams;
+use scratchy_core_common::{EngineCoreRequest, RequestId};
 use scratchy_serving_engine::core_client::{EngineCoreClient, InprocClient};
 use scratchy_serving_engine::engine_core::StepOutcome;
 use scratchy_serving_engine::worker_factory::Served;
@@ -56,7 +56,7 @@ pub struct CompletionOutput {
 #[derive(Debug, Clone)]
 pub struct RequestOutput {
     /// Unique request identifier.
-    pub request_id: String,
+    pub request_id: RequestId,
     /// The original prompt text (if available).
     pub prompt: Option<String>,
     /// Prompt token IDs.
@@ -480,7 +480,7 @@ impl LLM {
     /// retires them. The background pipeline keeps up to two steps queued, and these steps
     /// are what finishes them. [`LLM::stop`] turns the result into the [`Interrupted`]
     /// error; a stop-string finish (see [`LLM::chat_stream`]) returns through it as success.
-    fn abort_and_drain(&mut self, request_ids: &[String]) -> Result<()> {
+    fn abort_and_drain(&mut self, request_ids: &[RequestId]) -> Result<()> {
         self.client
             .abort_requests(request_ids)
             .map_err(|e| anyhow::anyhow!("abort_requests failed: {e}"))?;
@@ -497,7 +497,7 @@ impl LLM {
     /// Stop an interrupted generation: abort its requests and step the engine until they are
     /// retired, then the [`Interrupted`] error it returns. The background pipeline keeps up to two
     /// steps queued, and these steps are what finishes them.
-    fn stop(&mut self, request_ids: &[String]) -> anyhow::Error {
+    fn stop(&mut self, request_ids: &[RequestId]) -> anyhow::Error {
         self.abort_and_drain(request_ids)
             .err()
             .unwrap_or_else(|| Interrupted.into())
@@ -509,7 +509,7 @@ impl LLM {
     /// under the next call on this `LLM` (#575).
     fn fail(
         &mut self,
-        request_ids: &[String],
+        request_ids: &[RequestId],
         error: scratchy_serving_engine::error::EngineError,
     ) -> anyhow::Error {
         // The step's failure stays the error a caller prints (`{e}` shows only the outermost
@@ -810,17 +810,12 @@ impl LLM {
             prompt_data.iter().map(|(ids, _)| ids.clone()).collect();
 
         let total = prompt_token_ids.len() * n;
-        let base_id = format!("llm-{}", uuid::Uuid::new_v4());
 
         // Submit all requests to the engine.
-        let mut request_ids: Vec<String> = Vec::with_capacity(total);
+        let mut request_ids: Vec<RequestId> = Vec::with_capacity(total);
         for (p_idx, prompt_ids) in prompt_token_ids.iter().enumerate() {
             for n_idx in 0..n {
-                let request_id = if total == 1 {
-                    base_id.clone()
-                } else {
-                    format!("{base_id}-{}", p_idx * n + n_idx)
-                };
+                let request_id = RequestId::mint();
 
                 let mut sp = params.clone();
                 sp.seed = sp.seed.map(|s| s.wrapping_add(n_idx as u64));
@@ -831,7 +826,7 @@ impl LLM {
 
                 self.client
                     .add_request(EngineCoreRequest {
-                        request_id: request_id.clone(),
+                        request_id,
                         prompt_token_ids: Some(prompt_ids.clone()),
                         sampling_params: Some(sp),
                         arrival_time: SystemTime::now()
@@ -858,10 +853,10 @@ impl LLM {
         // Sync step loop — mirrors Python's LLM._run_engine().
         // O(1) request-id -> slot lookup: avoids an O(num_requests) linear scan
         // per output per step (O(batch^2)/step) on the saturated hot path.
-        let id_to_idx: std::collections::HashMap<&str, usize> = request_ids
+        let id_to_idx: std::collections::HashMap<RequestId, usize> = request_ids
             .iter()
             .enumerate()
-            .map(|(i, id)| (id.as_str(), i))
+            .map(|(i, &id)| (id, i))
             .collect();
         let mut generated_tokens: Vec<Vec<u32>> = vec![Vec::new(); total];
         let mut finish_reasons: Vec<Option<String>> = vec![None; total];
@@ -901,7 +896,7 @@ impl LLM {
 
             let mut newly_finished = 0usize;
             for output in &outputs.outputs {
-                if let Some(&idx) = id_to_idx.get(output.request_id.as_str()) {
+                if let Some(&idx) = id_to_idx.get(&output.request_id) {
                     // Track TTFT / ITL timing.
                     if !output.new_token_ids.is_empty() {
                         let now = std::time::Instant::now();
@@ -1002,7 +997,7 @@ impl LLM {
             };
 
             results.push(RequestOutput {
-                request_id: request_ids[first_idx].clone(),
+                request_id: request_ids[first_idx],
                 prompt: prompt_text,
                 prompt_token_ids: prompt_token_ids[p_idx].clone(),
                 outputs: completion_outputs,
@@ -1110,11 +1105,11 @@ impl LLM {
             );
         }
 
-        let request_id = format!("llm-chat-{}", uuid::Uuid::new_v4());
+        let request_id = RequestId::mint();
         let _t_submit = std::time::Instant::now();
         self.client
             .add_request(EngineCoreRequest {
-                request_id: request_id.clone(),
+                request_id,
                 prompt_token_ids: Some(prompt_token_ids.clone()),
                 sampling_params: Some(sp),
                 arrival_time: SystemTime::now()
@@ -1369,7 +1364,6 @@ mod tests {
             add_special_tokens: true,
             priority: 0,
             cache_salt: None,
-            request_id: None,
             guided_regex: None,
             guided_grammar: None,
             allowed_token_ids: params.allowed_token_ids.clone(),
@@ -1436,7 +1430,7 @@ mod tests {
     #[test]
     fn test_request_output_debug() {
         let output = RequestOutput {
-            request_id: "test-id".to_string(),
+            request_id: RequestId::mint(),
             prompt: Some("Hello".to_string()),
             prompt_token_ids: vec![1, 2],
             outputs: vec![CompletionOutput {
