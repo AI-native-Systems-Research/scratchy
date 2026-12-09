@@ -368,6 +368,21 @@ fn models(sweep: &Sweep) -> Vec<Row> {
     ms
 }
 
+/// Items as a sentence names them: "a", "a and b", "a, b and c".
+fn spoken_list<T: std::fmt::Display>(items: &[T]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [init @ .., last] => format!(
+            "{} and {last}",
+            init.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// The sweep's context buckets, shortest first.
 fn contexts(sweep: &Sweep) -> Vec<String> {
     let mut cs: Vec<(u32, String)> = sweep
@@ -2087,7 +2102,7 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
     let (intro, tiles, body) = match &latest {
         None => (
             rsx! {
-                "scratchy's Spyre path against torch-spyre on one Spyre card, per A/B sweep."
+                "scratchy's Spyre path against torch-spyre on Spyre cards, per A/B sweep."
             },
             rsx! {},
             rsx! {
@@ -2113,23 +2128,31 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
             if !progress.is_empty() {
                 sections.push(("progress".to_string(), "Progress".to_string()));
             }
-            let names = models(sweep)
-                .iter()
-                .map(Row::label)
-                .collect::<Vec<_>>()
-                .join(" and ");
+            let mut names: Vec<&str> = sweep.cells.iter().map(|c| c.model.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            let mut degrees: Vec<u32> = sweep.cells.iter().map(|c| c.tp).collect();
+            degrees.sort_unstable();
+            degrees.dedup();
+            let names = spoken_list(&names);
+            let degrees = spoken_list(
+                &degrees
+                    .iter()
+                    .map(|w| format!("tp/{w}"))
+                    .collect::<Vec<_>>(),
+            );
             let torch = &sweep.torch_spyre;
             let ours = &sweep.triton_scratchy;
             (
                 rsx! {
                     p {
-                        "scratchy's Spyre path against torch-spyre on one Spyre card: {names}, \
-                         decode, prefill, concurrency and fp8, from the A/B sweep of \
+                        "scratchy's Spyre path against torch-spyre on Spyre cards: {names} at \
+                         {degrees}, decode, prefill, concurrency and fp8, from the A/B sweep of \
                          {sweep.date} — triton-scratchy at " code { "{ours.sha8()}" }
                         if let Some(since) = &sweep.since { " ({since} in)" }
                         ", torch-spyre measured {torch.measured} on \
-                         {torch.host.as_deref().unwrap_or(\"the card\")}. Two harnesses, one \
-                         card: compare ratios, not absolutes."
+                         {torch.host.as_deref().unwrap_or(\"the cards\")}. Two harnesses on the \
+                         same cards: compare ratios, not absolutes."
                     }
                     if !freshened.is_empty() {
                         p {
@@ -2175,8 +2198,8 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
             assets,
             title: "Spyre performance — scratchy",
             description: Some(
-                "scratchy's Spyre path against torch-spyre on one Spyre card: decode, prefill, \
-                 concurrency and fp8, per A/B sweep.",
+                "scratchy's Spyre path against torch-spyre on Spyre cards: decode, prefill, \
+                 concurrency, fp8 and tensor parallelism, per A/B sweep.",
             ),
             og: None,
             root: Root(0),
