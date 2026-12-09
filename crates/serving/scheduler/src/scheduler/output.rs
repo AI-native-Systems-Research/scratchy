@@ -9,8 +9,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use scratchy_core_common::SamplingParams;
 use scratchy_core_common::multimodal::MultimodalData;
+use scratchy_core_common::{RequestId, SamplingParams};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewRequestData {
     /// Unique request identifier.
-    pub req_id: String,
+    pub req_id: RequestId,
 
     /// The tokenized prompt. `None` when prompt embeddings are provided
     /// instead.
@@ -63,7 +63,7 @@ impl NewRequestData {
     /// Construct `NewRequestData` from the core fields of a request.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        req_id: String,
+        req_id: RequestId,
         prompt_token_ids: Option<Vec<u32>>,
         block_ids: Vec<Vec<usize>>,
         num_computed_tokens: u32,
@@ -97,12 +97,12 @@ impl NewRequestData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedRequestData {
     /// Request IDs in the order they appear in this batch.
-    pub req_ids: Vec<String>,
+    pub req_ids: Vec<RequestId>,
 
     /// Request IDs that are being resumed (e.g. after preemption). For
     /// resumed requests, `new_block_ids` replaces the existing block IDs
     /// rather than appending.
-    pub resumed_req_ids: HashSet<String>,
+    pub resumed_req_ids: HashSet<RequestId>,
 
     /// New token IDs for each request (used with pipeline parallelism).
     pub new_token_ids: Vec<Vec<u32>>,
@@ -154,7 +154,7 @@ pub struct SchedulerOutput {
 
     /// `req_id -> num_scheduled_tokens`: how many tokens are scheduled for
     /// each request in this step.
-    pub num_scheduled_tokens: HashMap<String, usize>,
+    pub num_scheduled_tokens: HashMap<RequestId, usize>,
 
     /// Total number of tokens scheduled across all requests.
     /// Equal to `sum(num_scheduled_tokens.values())`.
@@ -162,11 +162,11 @@ pub struct SchedulerOutput {
 
     /// `req_id -> spec_token_ids`: speculative decode draft tokens.
     /// Only requests with draft tokens are included.
-    pub scheduled_spec_decode_tokens: HashMap<String, Vec<u32>>,
+    pub scheduled_spec_decode_tokens: HashMap<RequestId, Vec<u32>>,
 
     /// `req_id -> encoder_input_indices`: encoder inputs that need processing
     /// in this step.
-    pub scheduled_encoder_inputs: HashMap<String, Vec<usize>>,
+    pub scheduled_encoder_inputs: HashMap<RequestId, Vec<usize>>,
 
     /// Number of common prefix blocks for all requests in each KV cache
     /// group. Used for cascade attention.
@@ -174,20 +174,20 @@ pub struct SchedulerOutput {
 
     /// Request IDs that finished between the previous and current steps.
     /// Workers use this to free cached states.
-    pub finished_req_ids: HashSet<String>,
+    pub finished_req_ids: HashSet<RequestId>,
 
     /// Multimodal hash strings for encoder outputs to be freed from the
     /// encoder cache.
     pub free_encoder_mm_hashes: Vec<String>,
 
     /// Request IDs preempted in this step (used by v2 model runner).
-    pub preempted_req_ids: Option<HashSet<String>>,
+    pub preempted_req_ids: Option<HashSet<RequestId>>,
 
     /// The requests a worker-side draft head runs for once this step's target forward has: their
     /// rows pass through it, and each that produces a token drafts the next step's. Planned by the
     /// engine's proposer after scheduling, not by the scheduler.
     #[serde(default)]
-    pub draft_req_ids: HashSet<String>,
+    pub draft_req_ids: HashSet<RequestId>,
 
     /// This step's head reads nothing back: it is past its drafter's gate, or every request it
     /// plans runs a prefill chunk short of its prompt's end, so gets no token to draft from. Its
@@ -254,7 +254,7 @@ pub struct SpecPipeline {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateSnapshotOp {
     /// The request whose live state is copied to or from the snapshot.
-    pub req_id: String,
+    pub req_id: RequestId,
     /// Index into the worker's snapshot pool.
     pub slot: usize,
     /// The snapshot holds the state after tokens `[0, position)`. Block-aligned; equal to the
@@ -273,7 +273,7 @@ pub struct StateSnapshotOp {
 /// blocks' — shared with every request that hits them — so the worker does not write it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedKvOp {
-    pub req_id: String,
+    pub req_id: RequestId,
     /// The end of the KV hit, block-aligned: every step of the request leaves the KV of the
     /// positions before it as cached.
     pub through: u32,
@@ -287,7 +287,7 @@ pub struct CachedKvOp {
 /// [`RecurrentPrefixPlan`]: crate::scheduler::core::RecurrentPrefixPlan
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecurrentAdmissionOp {
-    pub req_id: String,
+    pub req_id: RequestId,
     /// The position its prefill resumes at: 0, or the snapshot it restores.
     pub resume: u32,
     /// The positions its prefill snapshots, ascending.
@@ -335,7 +335,7 @@ pub struct SnapshotMove {
 /// its step comes back, for `req_id` too, which waits for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotFill {
-    pub req_id: String,
+    pub req_id: RequestId,
     pub slot: usize,
     pub disk: usize,
     pub key: u64,
@@ -415,22 +415,24 @@ mod tests {
 
     #[test]
     fn test_cached_request_data_with_entries() {
+        let (r1, r2) = (RequestId::mint(), RequestId::mint());
         let crd = CachedRequestData {
-            req_ids: vec!["r1".into(), "r2".into()],
-            resumed_req_ids: HashSet::from(["r2".into()]),
+            req_ids: vec![r1, r2],
+            resumed_req_ids: HashSet::from([r2]),
             new_token_ids: vec![vec![10], vec![20]],
             new_block_ids: vec![None, Some(vec![vec![5, 6]])],
             num_computed_tokens: vec![100, 50],
             num_output_tokens: vec![10, 5],
         };
         assert_eq!(crd.num_reqs(), 2);
-        assert!(crd.resumed_req_ids.contains("r2"));
+        assert!(crd.resumed_req_ids.contains(&r2));
     }
 
     #[test]
     fn test_new_request_data() {
+        let id = RequestId::mint();
         let nrd = NewRequestData::new(
-            "req-1".into(),
+            id,
             Some(vec![1, 2, 3]),
             vec![vec![0, 1, 2]],
             10,
@@ -438,7 +440,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(nrd.req_id, "req-1");
+        assert_eq!(nrd.req_id, id);
         assert_eq!(nrd.prompt_token_ids.as_ref().unwrap().len(), 3);
         assert_eq!(nrd.num_computed_tokens, 10);
     }
@@ -454,13 +456,14 @@ mod tests {
 
     #[test]
     fn test_scheduler_output_with_data() {
+        let (r1, r2) = (RequestId::mint(), RequestId::mint());
         let mut num_scheduled = HashMap::new();
-        num_scheduled.insert("r1".into(), 100);
-        num_scheduled.insert("r2".into(), 50);
+        num_scheduled.insert(r1, 100);
+        num_scheduled.insert(r2, 50);
 
         let so = SchedulerOutput {
             scheduled_new_reqs: vec![NewRequestData::new(
-                "r1".into(),
+                r1,
                 Some(vec![1, 2, 3]),
                 vec![vec![0]],
                 0,
@@ -469,7 +472,7 @@ mod tests {
                 None,
             )],
             scheduled_cached_reqs: CachedRequestData {
-                req_ids: vec!["r2".into()],
+                req_ids: vec![r2],
                 resumed_req_ids: HashSet::new(),
                 new_token_ids: Vec::new(),
                 new_block_ids: vec![None],
@@ -497,11 +500,12 @@ mod tests {
 
     #[test]
     fn test_scheduler_output_is_speculative() {
+        let r1 = RequestId::mint();
         let mut so = SchedulerOutput::make_empty();
         assert!(!so.is_speculative());
 
         // A step that drafts: the step after it needs its drafts.
-        so.draft_req_ids.insert("r1".into());
+        so.draft_req_ids.insert(r1);
         assert!(so.is_speculative());
 
         // Past the gate the head primes KV only — nothing drafted, nothing read back.
@@ -509,8 +513,7 @@ mod tests {
         assert!(!so.is_speculative());
 
         // A gated step that still verifies drafts decides what follows it: how many it keeps.
-        so.scheduled_spec_decode_tokens
-            .insert("r1".into(), vec![7, 8]);
+        so.scheduled_spec_decode_tokens.insert(r1, vec![7, 8]);
         assert!(so.is_speculative());
     }
 }

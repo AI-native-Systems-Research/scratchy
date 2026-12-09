@@ -105,8 +105,8 @@ pub enum StopReason {
 /// will be added as those subsystems are brought up.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineCoreRequest {
-    /// Unique request identifier.
-    pub request_id: String,
+    /// The request's engine-minted id.
+    pub request_id: crate::RequestId,
 
     /// The tokenized prompt. `None` when prompt embeddings are provided
     /// instead (multimodal / embedding models).
@@ -184,7 +184,7 @@ pub enum EmbeddingData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineCoreOutput {
     /// The request this output belongs to.
-    pub request_id: String,
+    pub request_id: crate::RequestId,
 
     /// Newly generated token IDs since the last output.
     pub new_token_ids: Vec<u32>,
@@ -396,8 +396,9 @@ mod tests {
 
     #[test]
     fn test_engine_core_request_minimal() {
+        let id = crate::RequestId::mint();
         let req = EngineCoreRequest {
-            request_id: "req-1".into(),
+            request_id: id,
             prompt_token_ids: Some(vec![1, 2, 3]),
             sampling_params: Some(SamplingParams::default()),
             arrival_time: 1000.0,
@@ -412,14 +413,15 @@ mod tests {
             volatile: false,
             cache_breakpoints: Vec::new(),
         };
-        assert_eq!(req.request_id, "req-1");
+        assert_eq!(req.request_id, id);
         assert_eq!(req.prompt_token_ids.as_ref().unwrap().len(), 3);
     }
 
     #[test]
     fn test_engine_core_request_serde_roundtrip() {
+        let id = crate::RequestId::mint();
         let req = EngineCoreRequest {
-            request_id: "req-2".into(),
+            request_id: id,
             prompt_token_ids: Some(vec![10, 20]),
             sampling_params: Some(SamplingParams {
                 temperature: 0.5,
@@ -440,7 +442,7 @@ mod tests {
         };
         let json = serde_json::to_string(&req).unwrap();
         let req2: EngineCoreRequest = serde_json::from_str(&json).unwrap();
-        assert_eq!(req2.request_id, "req-2");
+        assert_eq!(req2.request_id, id);
         assert_eq!(req2.client_index, 2);
         assert_eq!(req2.priority, 5);
         assert_eq!(req2.cache_salt.as_deref(), Some("salt-abc"));
@@ -452,7 +454,7 @@ mod tests {
     #[test]
     fn test_engine_core_output_not_finished() {
         let out = EngineCoreOutput {
-            request_id: "r1".into(),
+            request_id: crate::RequestId::mint(),
             new_token_ids: vec![42, 43],
             finish_reason: None,
             stop_reason: None,
@@ -468,7 +470,7 @@ mod tests {
     #[test]
     fn test_engine_core_output_finished() {
         let out = EngineCoreOutput {
-            request_id: "r1".into(),
+            request_id: crate::RequestId::mint(),
             new_token_ids: vec![42],
             finish_reason: Some(FinishReason::Stop),
             stop_reason: Some(StopReason::Token(50256)),
@@ -488,8 +490,9 @@ mod tests {
 
     #[test]
     fn test_engine_core_output_serde_roundtrip() {
+        let id = crate::RequestId::mint();
         let out = EngineCoreOutput {
-            request_id: "r1".into(),
+            request_id: id,
             new_token_ids: vec![1, 2, 3],
             finish_reason: Some(FinishReason::Length),
             stop_reason: None,
@@ -501,7 +504,7 @@ mod tests {
         };
         let json = serde_json::to_string(&out).unwrap();
         let out2: EngineCoreOutput = serde_json::from_str(&json).unwrap();
-        assert_eq!(out2.request_id, "r1");
+        assert_eq!(out2.request_id, id);
         assert_eq!(out2.new_token_ids, vec![1, 2, 3]);
         assert_eq!(out2.finish_reason, Some(FinishReason::Length));
         assert_eq!(out2.num_cached_tokens, 5);
@@ -524,7 +527,7 @@ mod tests {
             engine_index: 2,
             outputs: vec![
                 EngineCoreOutput {
-                    request_id: "a".into(),
+                    request_id: crate::RequestId::mint(),
                     new_token_ids: vec![10],
                     finish_reason: None,
                     stop_reason: None,
@@ -535,7 +538,7 @@ mod tests {
                     pooler_output: None,
                 },
                 EngineCoreOutput {
-                    request_id: "b".into(),
+                    request_id: crate::RequestId::mint(),
                     new_token_ids: vec![20],
                     finish_reason: Some(FinishReason::Stop),
                     stop_reason: Some(StopReason::String("END".into())),
@@ -585,7 +588,7 @@ mod tests {
         let outs = EngineCoreOutputs {
             engine_index: 1,
             outputs: vec![EngineCoreOutput {
-                request_id: "r1".into(),
+                request_id: crate::RequestId::mint(),
                 new_token_ids: vec![7, 8, 9],
                 finish_reason: None,
                 stop_reason: None,

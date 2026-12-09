@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use scratchy_core_common::RequestId;
 use scratchy_state_decoder_gdn::pool::{GdnStart, GdnStep};
 use scratchy_target_cuda::tape::KvTape;
 
@@ -22,7 +23,7 @@ use scratchy_target_cuda::tape::KvTape;
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlanError {
     /// More than one request runs tokens this step; the worker runs one.
-    ManyRequests { req_ids: Vec<String> },
+    ManyRequests { req_ids: Vec<RequestId> },
     /// No compiled bucket holds `tokens` rows; the largest is `largest`.
     NoBucket { tokens: usize, largest: u32 },
     /// A position past the bucket's rows does not fit a `u32`.
@@ -54,7 +55,10 @@ impl fmt::Display for PlanError {
                 "the CUDA worker runs one sequence per step; max_num_seqs is 1, and this step \
                  runs {} requests ({})",
                 req_ids.len(),
-                req_ids.join(", ")
+                (req_ids.iter())
+                    .map(RequestId::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             Self::NoBucket { tokens, largest } => write!(
                 f,
@@ -107,16 +111,16 @@ impl std::error::Error for PlanError {}
 /// `num_scheduled_tokens`: `None` when the step runs none, and a refusal naming them when it runs
 /// more than one.
 pub fn scheduled_request(
-    num_scheduled_tokens: &HashMap<String, usize>,
-) -> Result<Option<(&str, usize)>, PlanError> {
+    num_scheduled_tokens: &HashMap<RequestId, usize>,
+) -> Result<Option<(RequestId, usize)>, PlanError> {
     let mut running = (num_scheduled_tokens.iter()).filter(|&(_, &n)| n > 0);
     match (running.next(), running.next()) {
         (None, _) => Ok(None),
-        (Some((id, &n)), None) => Ok(Some((id.as_str(), n))),
+        (Some((&id, &n)), None) => Ok(Some((id, n))),
         (Some(_), Some(_)) => {
-            let mut req_ids: Vec<String> = (num_scheduled_tokens.iter())
+            let mut req_ids: Vec<RequestId> = (num_scheduled_tokens.iter())
                 .filter(|&(_, &n)| n > 0)
-                .map(|(id, _)| id.clone())
+                .map(|(&id, _)| id)
                 .collect();
             req_ids.sort();
             Err(PlanError::ManyRequests { req_ids })

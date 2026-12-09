@@ -16,10 +16,10 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use scratchy_core_common::RequestId;
 use scratchy_core_model::weight::HfModelConfig;
 use scratchy_serving_engine::error::{ExecutorError, ExecutorResult};
 use scratchy_serving_engine::executor::ModelRunnerOutput;
-use scratchy_serving_engine::gpu_budget::recurrent_slot_key;
 use scratchy_serving_engine::input_batch::InputBatch;
 use scratchy_serving_engine::worker::{SequenceState, Worker};
 use scratchy_serving_engine::worker_factory::{
@@ -226,28 +226,28 @@ impl CudaServingWorker {
     /// is greedy: the API refused anything else at its door (the factory's `served()`).
     fn admit(
         &mut self,
-        req_id: &str,
+        req_id: RequestId,
         prompt: &[u32],
         blocks: Vec<usize>,
         num_computed_tokens: u32,
     ) {
-        (self.input_batch).add_request(req_id.to_string(), prompt, blocks, num_computed_tokens);
+        (self.input_batch).add_request(req_id, prompt, blocks, num_computed_tokens);
     }
 
     /// The scheduler's `num_computed_tokens` for `req_id` this step.
-    fn computed(sched: &SchedulerOutput, req_id: &str) -> Option<u32> {
+    fn computed(sched: &SchedulerOutput, req_id: RequestId) -> Option<u32> {
         let new = (sched.scheduled_new_reqs.iter()).find(|r| r.req_id == req_id);
         if let Some(r) = new {
             return Some(r.num_computed_tokens);
         }
         let cached = &sched.scheduled_cached_reqs;
-        (cached.req_ids.iter().position(|id| id == req_id))
+        (cached.req_ids.iter().position(|&id| id == req_id))
             .and_then(|i| cached.num_computed_tokens.get(i).copied())
     }
 
     /// Run `req_id`'s `n` tokens from `start`: the forward, and its greedy token when the step
     /// reaches the end of the request's history.
-    fn step(&mut self, req_id: &str, start: u32, n: usize) -> ExecutorResult<Option<u32>> {
+    fn step(&mut self, req_id: RequestId, start: u32, n: usize) -> ExecutorResult<Option<u32>> {
         let batch = &self.input_batch;
         if !batch.contains(req_id) {
             return Err(exec(format!(
@@ -303,7 +303,7 @@ impl CudaServingWorker {
         let gdn = match tape.gdn {
             None => None,
             Some(_) => {
-                let row = GdnRow::new(recurrent_slot_key(req_id), 0, start);
+                let row = GdnRow::new(req_id, 0, start);
                 let (slots, codes) = running.gdn.step([row]).map_err(exec)?;
                 let fresh = gdn_fresh(codes[0], start)
                     .map_err(|e| exec(format!("request {req_id}: {e}")))?;
@@ -524,10 +524,10 @@ impl Worker for CudaServingWorker {
     fn execute_model(&mut self, sched: &SchedulerOutput) -> ExecutorResult<ModelRunnerOutput> {
         // 1. Requests that finished in the previous step: their slot and their history. Their KV
         //    blocks are the scheduler's to free.
-        for id in &sched.finished_req_ids {
+        for &id in &sched.finished_req_ids {
             self.input_batch.remove_request(id);
             if let Some(r) = &mut self.running {
-                r.gdn.release(recurrent_slot_key(id));
+                r.gdn.release(id);
             }
             if let Some(d) = &self.device {
                 info!(
@@ -539,14 +539,14 @@ impl Worker for CudaServingWorker {
         // A preempted request resumes by recomputing from the scheduler's cursor, so its GDN state
         // restarts from zero like a new request's, as metal's worker does.
         if let (Some(r), Some(preempted)) = (&mut self.running, &sched.preempted_req_ids) {
-            for id in preempted {
-                r.gdn.release(recurrent_slot_key(id));
+            for &id in preempted {
+                r.gdn.release(id);
             }
         }
         // 2. New requests: their prompt and blocks (one KV cache group).
         for nr in &sched.scheduled_new_reqs {
             self.admit(
-                &nr.req_id,
+                nr.req_id,
                 nr.prompt_token_ids.as_deref().unwrap_or(&[]),
                 nr.block_ids.first().cloned().unwrap_or_default(),
                 nr.num_computed_tokens,
@@ -555,14 +555,14 @@ impl Worker for CudaServingWorker {
         // Cached requests: the scheduler ships each one's whole block table, which replaces the
         // old; a resumed request starts again from its `num_computed_tokens`.
         let cached = &sched.scheduled_cached_reqs;
-        for (i, id) in cached.req_ids.iter().enumerate() {
+        for (i, &id) in cached.req_ids.iter().enumerate() {
             let blocks = (cached.new_block_ids.get(i))
                 .and_then(|g| g.as_ref())
                 .and_then(|groups| groups.first());
             if let Some(blocks) = blocks {
                 self.input_batch.update_blocks(id, blocks.clone());
             }
-            if cached.resumed_req_ids.contains(id)
+            if cached.resumed_req_ids.contains(&id)
                 && let Some(&computed) = cached.num_computed_tokens.get(i)
             {
                 self.input_batch.set_tokens_in_pool(id, computed as usize);
@@ -579,8 +579,7 @@ impl Worker for CudaServingWorker {
             ))
         })?;
         let token = self.step(req_id, start, n)?;
-        let mut out =
-            ModelRunnerOutput::from_ordered(vec![req_id.to_string()], vec![token.unwrap_or(0)]);
+        let mut out = ModelRunnerOutput::from_ordered(vec![req_id], vec![token.unwrap_or(0)]);
         if token.is_none() {
             out.sampled_token_ids[0].clear();
         }

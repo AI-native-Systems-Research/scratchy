@@ -33,7 +33,7 @@ pub enum ServeError {
     EngineShutdown,
 
     #[error("request not found: {0}")]
-    RequestNotFound(String),
+    RequestNotFound(scratchy_core_common::RequestId),
 
     #[error("internal error: {0}")]
     Internal(String),

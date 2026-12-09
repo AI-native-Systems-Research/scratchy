@@ -7,6 +7,11 @@ repository.workspace = true
 description = "Gated-DeltaNet's backend-neutral recurrent state (conv ring and ssm state), shared by Mamba-2. No backend: the state pool and its slot arithmetic only."
 
 [dependencies]
+scratchy-core-common = { workspace = true }
 scratchy-tensors = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+# `RequestId::named`: the tests name their requests.
+scratchy-core-common = { workspace = true, features = ["test-support"] }

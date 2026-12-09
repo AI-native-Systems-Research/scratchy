@@ -315,7 +315,7 @@ impl SampledDraw {
     /// admission, naming every knob it asked for. The day a knob gains a card
     /// leg, its arm moves from this refusal to the draw.
     pub(crate) fn of(
-        req_id: &str,
+        req_id: scratchy_core_common::RequestId,
         sp: Option<&scratchy_core_common::SamplingParams>,
     ) -> Result<Option<SampledDraw>, String> {
         let Some(sp) = sp else {

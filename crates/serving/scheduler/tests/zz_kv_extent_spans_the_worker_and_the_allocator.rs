@@ -174,7 +174,7 @@ fn a_shallow_request_under_a_deep_step_reach_holds_blocks_for_the_reach() {
          serving the write page from its own reserve, and 4 pays for masked pages nobody reads"
     );
     assert_eq!(
-        t.get_blocks("shallow")[0].len(),
+        t.get_blocks("shallow".into())[0].len(),
         3,
         "and the table the engine will SHIP must hold them too — `allocate_slots` returning 3 while the \
          stored table holds fewer is precisely how the worker ends up short"
@@ -258,7 +258,7 @@ fn an_extent_one_step_in_flight_is_allocated_for_the_slot_the_launch_will_write(
             launch_needs - 1
         );
         assert_eq!(
-            t.get_blocks("ragged")[0].len(),
+            t.get_blocks("ragged".into())[0].len(),
             launch_needs,
             "and the table the engine SHIPS must hold them — a grant the stored table does not carry is \
              exactly how the worker ends up short"

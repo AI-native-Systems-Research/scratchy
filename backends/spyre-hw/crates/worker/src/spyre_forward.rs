@@ -149,7 +149,7 @@ pub(crate) fn token_of_idx_word(r: usize, w: i32, vocab: usize) -> ExecutorResul
 /// token count live in.
 pub(crate) struct Chunk<'a> {
     pub(crate) state: &'a mut ReqState,
-    pub(crate) id: &'a str,
+    pub(crate) id: scratchy_core_common::RequestId,
     pub(crate) tokens: &'a mut scratchy_serving_engine::input_batch::InputBatch,
     pub(crate) start: usize,
     pub(crate) toks: &'a [usize],
@@ -174,7 +174,7 @@ pub(crate) fn run_request_step(
     // live rather than snapshotted: a snapshot of a store is a COPY, and reading one taken upstream of
     // the writes for this step is exactly the defect that broke every prompt past one scheduler step
     // (`b4856997`). `id` is what indexes it.
-    id: &str,
+    id: scratchy_core_common::RequestId,
     tokens: &mut scratchy_serving_engine::input_batch::InputBatch,
     start: usize,
     n: usize,

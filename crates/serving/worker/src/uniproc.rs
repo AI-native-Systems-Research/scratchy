@@ -253,6 +253,7 @@ impl Executor for UniProcExecutor {
 mod tests {
     use super::*;
     use crate::worker::NoopWorker;
+    use scratchy_core_common::RequestId;
     use std::collections::HashMap;
 
     fn make_test_executor() -> UniProcExecutor {
@@ -293,8 +294,8 @@ mod tests {
         exec.initialize_cache(512, 0).unwrap();
 
         let mut num_scheduled = HashMap::new();
-        num_scheduled.insert("req-1".to_string(), 100);
-        num_scheduled.insert("req-2".to_string(), 50);
+        num_scheduled.insert(RequestId::named("req-1"), 100);
+        num_scheduled.insert(RequestId::named("req-2"), 50);
 
         let sched_output = SchedulerOutput {
             num_scheduled_tokens: num_scheduled,
@@ -304,8 +305,8 @@ mod tests {
 
         let output = exec.execute_model(&sched_output).unwrap();
         assert_eq!(output.num_requests(), 2);
-        assert!(output.get_tokens("req-1").is_some());
-        assert!(output.get_tokens("req-2").is_some());
+        assert!(output.get_tokens(RequestId::named("req-1")).is_some());
+        assert!(output.get_tokens(RequestId::named("req-2")).is_some());
     }
 
     #[test]
@@ -376,7 +377,7 @@ mod tests {
         exec.initialize().unwrap();
 
         let mut num_scheduled = HashMap::new();
-        num_scheduled.insert("req-1".to_string(), 10);
+        num_scheduled.insert(RequestId::named("req-1"), 10);
 
         let sched_output = SchedulerOutput {
             num_scheduled_tokens: num_scheduled,
@@ -387,8 +388,8 @@ mod tests {
         let out1 = exec.execute_model(&sched_output).unwrap();
         let out2 = exec.execute_model(&sched_output).unwrap();
 
-        let t1 = out1.get_tokens("req-1").unwrap()[0];
-        let t2 = out2.get_tokens("req-1").unwrap()[0];
+        let t1 = out1.get_tokens(RequestId::named("req-1")).unwrap()[0];
+        let t2 = out2.get_tokens(RequestId::named("req-1")).unwrap()[0];
         assert_ne!(t1, t2);
         assert_eq!(t2, t1 + 1);
     }
@@ -431,7 +432,7 @@ mod tests {
 
         // Add a request and step.
         let req = scratchy_core_common::Request::new(
-            "test-1".to_string(),
+            RequestId::named("test-1"),
             (0..10u32).collect(),
             scratchy_core_common::SamplingParams {
                 max_tokens: Some(16),

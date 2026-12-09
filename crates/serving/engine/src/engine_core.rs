@@ -24,8 +24,8 @@ use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
 use scratchy_core_common::{
-    EngineCoreOutput, EngineCoreOutputs, FinishReason, KvBlockTokens, Request, RequestStatus,
-    SchedulerStats, StopReason,
+    EngineCoreOutput, EngineCoreOutputs, FinishReason, KvBlockTokens, Request, RequestId,
+    RequestStatus, SchedulerStats, StopReason,
 };
 use scratchy_core_config::SchedulerConfig;
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
@@ -67,7 +67,7 @@ pub struct EngineCore {
     start_time: Instant,
 
     /// Pending abort request IDs.
-    aborts_queue: VecDeque<Vec<String>>,
+    aborts_queue: VecDeque<Vec<RequestId>>,
 
     /// Whether async scheduling is enabled.
     async_scheduling: bool,
@@ -89,7 +89,7 @@ pub struct EngineCore {
 
     /// 🦭 Sealed request IDs that have already generated an EOS/stop token.
     /// Tracked so check_stop_criteria can defer stopping until block-aligned.
-    seal_eos_seen: HashSet<String>,
+    seal_eos_seen: HashSet<RequestId>,
 
     /// The drafts a step of a worker-side head makes; `None` without one.
     head_drafts: Option<usize>,
@@ -228,7 +228,7 @@ impl<T> StepOutcome<T> {
 
 /// Whether `req_id` takes speculative drafts: it is running, and its sampling does not read its
 /// history (a verify row's would need the drafts before it).
-fn takes_drafts(scheduler: &Scheduler, req_id: &str) -> bool {
+fn takes_drafts(scheduler: &Scheduler, req_id: RequestId) -> bool {
     scheduler
         .get_request(req_id)
         .is_some_and(|r| !r.status.is_finished() && !r.sampling_params.reads_history())
@@ -420,13 +420,12 @@ impl EngineCore {
     }
 
     /// Abort requests by ID.
-    pub fn abort_requests(&mut self, request_ids: &[String]) {
+    pub fn abort_requests(&mut self, request_ids: &[RequestId]) {
         for id in request_ids {
             self.seal_eos_seen.remove(id);
         }
-        let id_refs: Vec<&str> = request_ids.iter().map(String::as_str).collect();
         self.scheduler
-            .finish_requests(&id_refs, RequestStatus::FinishedAborted);
+            .finish_requests(request_ids, RequestStatus::FinishedAborted);
     }
 
     /// Abort all currently running and waiting requests.
@@ -436,9 +435,8 @@ impl EngineCore {
     pub fn abort_running_requests(&mut self) {
         let ids = self.scheduler.get_unfinished_request_ids();
         if !ids.is_empty() {
-            let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
             self.scheduler
-                .finish_requests(&id_refs, RequestStatus::FinishedAborted);
+                .finish_requests(&ids, RequestStatus::FinishedAborted);
         }
     }
 
@@ -446,7 +444,7 @@ impl EngineCore {
     ///
     /// This is used when aborts arrive asynchronously (e.g., from the
     /// input socket thread) and need to be processed during the main loop.
-    pub fn queue_aborts(&mut self, request_ids: Vec<String>) {
+    pub fn queue_aborts(&mut self, request_ids: Vec<RequestId>) {
         self.aborts_queue.push_back(request_ids);
     }
 
@@ -466,7 +464,7 @@ impl EngineCore {
     /// - `abort`: Abort all in-flight requests, set PAUSED_NEW.
     /// - `keep`: Set PAUSED_ALL (freeze everything).
     /// - `wait`: Not supported in in-process mode.
-    pub fn pause_scheduler(&mut self, mode: PauseMode) -> EngineResult<Vec<(String, u32)>> {
+    pub fn pause_scheduler(&mut self, mode: PauseMode) -> EngineResult<Vec<(RequestId, u32)>> {
         let mut aborted = Vec::new();
 
         if mode == PauseMode::Abort {
@@ -493,7 +491,7 @@ impl EngineCore {
     }
 
     /// Finish all requests with the given status.
-    fn finish_all_requests(&mut self, _status: RequestStatus) -> Vec<(String, u32)> {
+    fn finish_all_requests(&mut self, _status: RequestStatus) -> Vec<(RequestId, u32)> {
         // Collect all request IDs first to avoid borrow issues.
         let (running, waiting) = self.scheduler.get_request_counts();
         if running == 0 && waiting == 0 {
@@ -659,7 +657,7 @@ impl EngineCore {
     /// executor defers every step this marks.
     fn mark_pipeline(&mut self, sched: &mut SchedulerOutput) {
         let mut ids = sched.num_scheduled_tokens.iter();
-        let (Some((req_id, &scheduled)), None) = (ids.next(), ids.next()) else {
+        let (Some((&req_id, &scheduled)), None) = (ids.next(), ids.next()) else {
             return;
         };
         let Some(request) = self.scheduler.get_request(req_id) else {
@@ -675,13 +673,12 @@ impl EngineCore {
             && request.sampling_params.logprobs.is_none()
             && request.sampling_params.prompt_logprobs.is_none();
         if on_device
-            && sched.draft_req_ids.contains(req_id)
-            && sched.scheduled_spec_decode_tokens.contains_key(req_id)
+            && sched.draft_req_ids.contains(&req_id)
+            && sched.scheduled_spec_decode_tokens.contains_key(&req_id)
             && takes_drafts(&self.scheduler, req_id)
             && self.scheduler.get_request_counts().1 == 0
         {
-            let req_id = req_id.clone();
-            self.scheduler.set_spec_token_ids(&req_id, vec![0; drafts]);
+            self.scheduler.set_spec_token_ids(req_id, vec![0; drafts]);
             sched.spec_pipeline.leads = true;
             self.leading += 1;
         }
@@ -692,7 +689,7 @@ impl EngineCore {
     /// the next caller's) would drive them on. The KV it was to write is no prefix-cache hit
     /// ([`Scheduler::forget_unwritten`]), and a request a step behind it admitted onto that KV is
     /// aborted with them. Returns every request aborted.
-    pub fn abandon_step(&mut self, sched: &SchedulerOutput) -> Vec<String> {
+    pub fn abandon_step(&mut self, sched: &SchedulerOutput) -> Vec<RequestId> {
         self.end_lead(sched);
         let req_ids = self.scheduler.forget_unwritten(sched);
         self.abort_requests(&req_ids);
@@ -719,7 +716,7 @@ impl EngineCore {
         // request runs a prefill chunk short of its prompt's end (a long prompt's every chunk but
         // its last).
         let chunks = (sched.draft_req_ids.iter())
-            .all(|r| scheduler.get_request(r).is_some_and(|r| r.is_prefill_chunk));
+            .all(|&r| scheduler.get_request(r).is_some_and(|r| r.is_prefill_chunk));
         sched.primes_only = proposer
             .max_seqs()
             .is_some_and(|gate| sched.num_scheduled_tokens.len() > gate || chunks);
@@ -762,17 +759,17 @@ impl EngineCore {
         //    Both shapes funnel through the same `propose_for_step` →
         //    `set_spec_token_ids` flow here.
         if let Some(ref mut proposer) = self.proposer {
-            let scheduled_req_ids: Vec<&str> = scheduler_output
+            let scheduled_req_ids: Vec<RequestId> = scheduler_output
                 .num_scheduled_tokens
                 .keys()
-                .map(String::as_str)
+                .copied()
                 .collect();
             // `get_all_tokens` borrows the scheduler immutably; the
             // backend borrows the executor mutably. Resolve both into
             // owned data / a separate borrow before building ctx so
             // there's no overlap of scheduler + executor borrows.
             let scheduler_ref = &self.scheduler;
-            let get_all_tokens = |req_id: &str| -> Option<Vec<u32>> {
+            let get_all_tokens = |req_id: RequestId| -> Option<Vec<u32>> {
                 scheduler_ref.get_request(req_id).and_then(|r| {
                     if r.status.is_finished() {
                         None
@@ -781,7 +778,7 @@ impl EngineCore {
                     }
                 })
             };
-            let takes_drafts = |req_id: &str| takes_drafts(scheduler_ref, req_id);
+            let takes_drafts = |req_id: RequestId| takes_drafts(scheduler_ref, req_id);
             let backend = self.executor.as_mut().and_then(|e| e.spec_decode_backend());
             let mut ctx = ProposerStepCtx {
                 scheduled_req_ids: &scheduled_req_ids,
@@ -798,7 +795,7 @@ impl EngineCore {
                     continue;
                 }
                 // Still running, and drafting (`takes_drafts`).
-                let keeps_drafts = self.scheduler.get_request(&req_id).is_some_and(|r| {
+                let keeps_drafts = self.scheduler.get_request(req_id).is_some_and(|r| {
                     !r.status.is_finished()
                         && !r.all_token_ids.is_empty()
                         && !r.sampling_params.reads_history()
@@ -806,7 +803,7 @@ impl EngineCore {
                 if !keeps_drafts {
                     continue;
                 }
-                self.scheduler.set_spec_token_ids(&req_id, drafts);
+                self.scheduler.set_spec_token_ids(req_id, drafts);
             }
         }
 
@@ -816,7 +813,7 @@ impl EngineCore {
             let mut num_draft_tokens = 0usize;
             let mut num_accepted_tokens = 0usize;
 
-            for (req_id, draft_tokens) in &scheduler_output.scheduled_spec_decode_tokens {
+            for (&req_id, draft_tokens) in &scheduler_output.scheduled_spec_decode_tokens {
                 if draft_tokens.is_empty() {
                     continue;
                 }
@@ -896,7 +893,7 @@ impl EngineCore {
             timestamp,
             scheduler_stats: None,
         };
-        let mut finished_ids: Vec<(String, RequestStatus)> = Vec::new();
+        let mut finished_ids: Vec<(RequestId, RequestStatus)> = Vec::new();
 
         // ⛔ BUT A SNAPSHOT THE WORKER COULD NOT READ BACK FROM DISK HOLDS NOTHING. No request ran on
         // it — the one it was read for waits for this step — so it is forgotten before the commit,
@@ -916,8 +913,8 @@ impl EngineCore {
         // keys sit at their token positions; on one where they do not, this is what the next step's block
         // allocation is sized by and what bounds the prefix it may cache. Over the whole report rather
         // than the scheduled ids: a batched step can move the KV span of a request that only padded it.
-        for (req_id, extent) in &model_output.kv_extent {
-            self.scheduler.set_kv_extent(req_id, *extent);
+        for (&req_id, &extent) in &model_output.kv_extent {
+            self.scheduler.set_kv_extent(req_id, extent);
         }
         // ⭐ AND THE POOL-WIDE REACH, WHICH IS ABOUT THE REQUESTS THIS REPORT DOES NOT MENTION. The loop
         // above can only size requests the worker has already run; this is what sizes the next one ADMITTED,
@@ -932,7 +929,7 @@ impl EngineCore {
         }
 
         // Process each request that was scheduled.
-        for req_id in scheduler_output.num_scheduled_tokens.keys() {
+        for &req_id in scheduler_output.num_scheduled_tokens.keys() {
             // Check if this is a pooling request.
             let is_pooling_request = self.is_pooling
                 && self
@@ -945,13 +942,13 @@ impl EngineCore {
                 let pooler_vec = model_output
                     .pooler_output
                     .as_ref()
-                    .and_then(|m| m.get(req_id))
+                    .and_then(|m| m.get(&req_id))
                     .cloned();
 
-                finished_ids.push((req_id.clone(), RequestStatus::FinishedStopped));
+                finished_ids.push((req_id, RequestStatus::FinishedStopped));
 
                 let output = EngineCoreOutput {
-                    request_id: req_id.clone(),
+                    request_id: req_id,
                     new_token_ids: Vec::new(),
                     finish_reason: Some(FinishReason::Stop),
                     stop_reason: None,
@@ -993,7 +990,7 @@ impl EngineCore {
             // Matches Python: scheduler.update_from_output() lines 1324-1338.
             if let Some(scheduled_spec_ids) = scheduler_output
                 .scheduled_spec_decode_tokens
-                .get(req_id)
+                .get(&req_id)
                 .filter(|ids| !ids.is_empty())
                 && !generated.is_empty()
             {
@@ -1032,7 +1029,7 @@ impl EngineCore {
                     FinishReason::Stop => RequestStatus::FinishedStopped,
                     _ => RequestStatus::FinishedStopped,
                 };
-                finished_ids.push((req_id.clone(), status));
+                finished_ids.push((req_id, status));
                 debug!(
                     "Request {} finished: {:?} (stop_reason={:?})",
                     req_id, reason, stop_reason
@@ -1046,13 +1043,13 @@ impl EngineCore {
                 .and_then(|lp_vec| {
                     model_output
                         .req_id_to_index
-                        .get(req_id)
+                        .get(&req_id)
                         .and_then(|&idx| lp_vec.get(idx))
                 })
                 .and_then(|opt| opt.clone());
 
             // Extract prompt logprobs for this request if available.
-            let new_prompt_logprobs = model_output.prompt_logprobs_dict.get(req_id).map(|plp| {
+            let new_prompt_logprobs = model_output.prompt_logprobs_dict.get(&req_id).map(|plp| {
                 // Wrap in Option: first position is None (no prior context),
                 // rest are Some.
                 let mut result: Vec<Option<scratchy_core_common::LogprobsOutput>> =
@@ -1093,7 +1090,7 @@ impl EngineCore {
 
             // Build the output for this request.
             let output = EngineCoreOutput {
-                request_id: req_id.clone(),
+                request_id: req_id,
                 new_token_ids: new_token_ids_slice.to_vec(),
                 finish_reason,
                 stop_reason,
@@ -1111,19 +1108,19 @@ impl EngineCore {
         }
 
         // Finish requests that hit stop criteria.
-        for (req_id, status) in &finished_ids {
-            self.scheduler.finish_requests(&[req_id.as_str()], *status);
+        for &(req_id, status) in &finished_ids {
+            self.scheduler.finish_requests(&[req_id], status);
         }
 
         // Include already-finished request IDs from the scheduler (e.g. aborts).
         if !scheduler_output.finished_req_ids.is_empty() {
             let engine_outputs = client_outputs.get_or_insert_with(opened);
 
-            for req_id in &scheduler_output.finished_req_ids {
+            for &req_id in &scheduler_output.finished_req_ids {
                 // Only add if not already included from the loop above.
-                if !finished_ids.iter().any(|(id, _)| id == req_id) {
+                if !finished_ids.iter().any(|&(id, _)| id == req_id) {
                     engine_outputs.outputs.push(EngineCoreOutput {
-                        request_id: req_id.clone(),
+                        request_id: req_id,
                         new_token_ids: Vec::new(),
                         finish_reason: Some(FinishReason::Stop),
                         stop_reason: None,
@@ -1154,7 +1151,7 @@ impl EngineCore {
     /// token count is block-aligned we stop here.
     fn check_stop_criteria(
         &mut self,
-        req_id: &str,
+        req_id: RequestId,
         new_token_ids: &[u32],
     ) -> (Option<FinishReason>, Option<StopReason>) {
         let request = match self.scheduler.get_request(req_id) {
@@ -1166,10 +1163,10 @@ impl EngineCore {
         let is_sealed = request.seal;
 
         // 1. For sealed requests in padding mode, check block alignment.
-        if is_sealed && self.seal_eos_seen.contains(req_id) {
+        if is_sealed && self.seal_eos_seen.contains(&req_id) {
             let total_tokens = request.all_token_ids.len();
             if total_tokens % self.block_size.get() == 0 {
-                self.seal_eos_seen.remove(req_id);
+                self.seal_eos_seen.remove(&req_id);
                 return (Some(FinishReason::Stop), Some(StopReason::Token(0)));
             }
             return (None, None);
@@ -1178,10 +1175,10 @@ impl EngineCore {
         // 2. Check max_tokens. For sealed requests, defer until block-aligned.
         if num_output_tokens >= request.max_tokens {
             if is_sealed && request.all_token_ids.len() % self.block_size.get() != 0 {
-                self.seal_eos_seen.insert(req_id.to_string());
+                self.seal_eos_seen.insert(req_id);
                 return (None, None);
             }
-            self.seal_eos_seen.remove(req_id);
+            self.seal_eos_seen.remove(&req_id);
             return (Some(FinishReason::Length), None);
         }
 
@@ -1198,7 +1195,7 @@ impl EngineCore {
             if !params.ignore_eos && self.eos_token_ids.contains(&token_id) {
                 if is_sealed {
                     // Don't stop — record EOS and let SealPadProcessor pad.
-                    self.seal_eos_seen.insert(req_id.to_string());
+                    self.seal_eos_seen.insert(req_id);
                     return (None, None);
                 }
                 return (Some(FinishReason::Stop), Some(StopReason::Token(token_id)));
@@ -1207,7 +1204,7 @@ impl EngineCore {
             // 4. Check stop_token_ids.
             if params.stop_token_ids.contains(&token_id) {
                 if is_sealed {
-                    self.seal_eos_seen.insert(req_id.to_string());
+                    self.seal_eos_seen.insert(req_id);
                     return (None, None);
                 }
                 return (Some(FinishReason::Stop), Some(StopReason::Token(token_id)));
@@ -1368,6 +1365,11 @@ mod tests {
     use scratchy_core_config::SchedulerPolicy;
     use std::collections::HashMap;
 
+    /// The test's request by the name it writes it under.
+    fn rid(name: &str) -> RequestId {
+        RequestId::named(name)
+    }
+
     fn make_test_config() -> EngineCoreConfig {
         EngineCoreConfig {
             scheduler_config: SchedulerConfig {
@@ -1400,7 +1402,7 @@ mod tests {
             max_tokens: Some(16),
             ..Default::default()
         };
-        Request::new(id.to_string(), prompt_token_ids, params, 0.0, 0, 0, None)
+        Request::new(rid(id), prompt_token_ids, params, 0.0, 0, 0, None)
     }
 
     #[test]
@@ -1487,7 +1489,7 @@ mod tests {
         engine.add_request(make_request("req-2", 10));
         assert_eq!(engine.num_unfinished_requests(), 2);
 
-        engine.abort_requests(&["req-1".to_string()]);
+        engine.abort_requests(&[rid("req-1")]);
         assert_eq!(engine.num_unfinished_requests(), 1);
     }
 
@@ -1501,7 +1503,7 @@ mod tests {
         engine.add_request(make_request("req-2", 10));
 
         // Queue aborts (simulating async arrival).
-        engine.queue_aborts(vec!["req-1".to_string()]);
+        engine.queue_aborts(vec![rid("req-1")]);
         assert_eq!(engine.num_unfinished_requests(), 2); // Not processed yet.
 
         // Process aborts queue.
@@ -1560,7 +1562,7 @@ mod tests {
         engine.add_request(make_request("req-1", 10));
         let _ = engine.step().unwrap();
 
-        engine.abort_requests(&["req-1".to_string()]);
+        engine.abort_requests(&[rid("req-1")]);
 
         // The step after abort should still work (may have empty output).
         let (_, _) = engine.step().unwrap().into_tuple();
@@ -1623,7 +1625,7 @@ mod tests {
             max_tokens: Some(3),
             ..Default::default()
         };
-        let req = Request::new("req-1".to_string(), vec![1, 2, 3], params, 0.0, 0, 0, None);
+        let req = Request::new(rid("req-1"), vec![1, 2, 3], params, 0.0, 0, 0, None);
         engine.add_request(req);
         assert_eq!(engine.num_unfinished_requests(), 1);
 
@@ -1659,7 +1661,7 @@ mod tests {
             max_tokens: Some(100),
             ..Default::default()
         };
-        let req = Request::new("req-1".to_string(), vec![10, 20], params, 0.0, 0, 0, None);
+        let req = Request::new(rid("req-1"), vec![10, 20], params, 0.0, 0, 0, None);
         engine.add_request(req);
 
         // Step — the first generated token should be 1000 (EOS).
@@ -1692,12 +1694,12 @@ mod tests {
                 max_tokens: Some(max_tokens),
                 ..Default::default()
             };
-            let req = Request::new("req-1".to_string(), vec![10, 20], params, 0.0, 0, 0, None);
+            let req = Request::new(rid("req-1"), vec![10, 20], params, 0.0, 0, 0, None);
             engine.add_request(req);
             let scheduler_output = engine.scheduler.schedule();
             let model_output = ModelRunnerOutput {
-                req_ids: vec!["req-1".to_string()],
-                req_id_to_index: [("req-1".to_string(), 0)].into_iter().collect(),
+                req_ids: vec![rid("req-1")],
+                req_id_to_index: [(rid("req-1"), 0)].into_iter().collect(),
                 sampled_token_ids: vec![vec![42, 1000, 43, 44]],
                 logprobs: None,
                 prompt_logprobs_dict: std::collections::HashMap::new(),
@@ -1730,7 +1732,7 @@ mod tests {
             stop_token_ids: vec![1000],
             ..Default::default()
         };
-        let req = Request::new("req-1".to_string(), vec![10, 20], params, 0.0, 0, 0, None);
+        let req = Request::new(rid("req-1"), vec![10, 20], params, 0.0, 0, 0, None);
         engine.add_request(req);
 
         let (outputs, _) = engine.step().unwrap().into_tuple();
@@ -1759,7 +1761,7 @@ mod tests {
             ignore_eos: true,
             ..Default::default()
         };
-        let req = Request::new("req-1".to_string(), vec![10, 20], params, 0.0, 0, 0, None);
+        let req = Request::new(rid("req-1"), vec![10, 20], params, 0.0, 0, 0, None);
         engine.add_request(req);
 
         // Step — even though token 1000 (EOS) is generated, it shouldn't stop.
@@ -1795,7 +1797,7 @@ mod tests {
             max_tokens: Some(100),
             ..Default::default()
         };
-        let req = Request::new("req-1".to_string(), vec![100, 200], params, 0.0, 0, 0, None);
+        let req = Request::new(rid("req-1"), vec![100, 200], params, 0.0, 0, 0, None);
         engine.add_request(req);
 
         // Step until the request finishes. NoopExecutor generates 1000, 1001,
@@ -1826,7 +1828,7 @@ mod tests {
         // Simulate a ModelRunnerOutput with prompt_logprobs_dict populated.
         let mut prompt_logprobs_dict = std::collections::HashMap::new();
         prompt_logprobs_dict.insert(
-            "req-1".to_string(),
+            rid("req-1"),
             vec![
                 LogprobsOutput {
                     sampled: TokenLogprob {
@@ -1848,8 +1850,8 @@ mod tests {
         );
 
         let model_output = ModelRunnerOutput {
-            req_ids: vec!["req-1".to_string()],
-            req_id_to_index: [("req-1".to_string(), 0)].into_iter().collect(),
+            req_ids: vec![rid("req-1")],
+            req_id_to_index: [(rid("req-1"), 0)].into_iter().collect(),
             sampled_token_ids: vec![vec![42]],
             logprobs: None,
             prompt_logprobs_dict,
@@ -1966,8 +1968,8 @@ mod tests {
                 let out = executor.execute_model(&step).expect("runs");
                 let _ = engine.finalize_step(&step, &out);
                 (
-                    step.num_scheduled_tokens["a"],
-                    step.draft_req_ids.contains("a"),
+                    step.num_scheduled_tokens[&rid("a")],
+                    step.draft_req_ids.contains(&rid("a")),
                     step.primes_only,
                     step.is_speculative(),
                 )
@@ -2013,28 +2015,20 @@ mod tests {
             ..Default::default()
         };
         let request = |id: &str, params: &SamplingParams| {
-            Request::new(
-                id.to_string(),
-                vec![1, 2, 3, 4],
-                params.clone(),
-                0.0,
-                0,
-                0,
-                None,
-            )
+            Request::new(rid(id), vec![1, 2, 3, 4], params.clone(), 0.0, 0, 0, None)
         };
         // The prompt step of request "a", finalized with the drafts its head made.
         let prompt = |engine: &mut EngineCore, executor: &mut Box<dyn Executor>, a: Request| {
             engine.add_request(a);
             let prefill = engine.schedule_next().expect("the prompt");
             assert!(
-                prefill.draft_req_ids.contains("a"),
+                prefill.draft_req_ids.contains(&rid("a")),
                 "the prompt step drafts"
             );
             assert_eq!(prefill.spec_pipeline, Default::default());
             let out = executor.execute_model(&prefill).expect("runs");
             let _ = engine.finalize_step(&prefill, &out);
-            engine.scheduler.set_spec_token_ids("a", vec![7, 8]);
+            engine.scheduler.set_spec_token_ids(rid("a"), vec![7, 8]);
         };
 
         let plain = Box::new(NoopExecutor::new(1024));
@@ -2049,17 +2043,18 @@ mod tests {
         let mut executor = engine.take_executor().expect("an executor");
         prompt(&mut engine, &mut executor, request("a", &greedy));
         let lead = engine.schedule_next().expect("the first verify");
-        assert_eq!(lead.scheduled_spec_decode_tokens["a"], [7, 8]);
+        assert_eq!(lead.scheduled_spec_decode_tokens[&rid("a")], [7, 8]);
         assert!(lead.spec_pipeline.leads && !lead.spec_pipeline.behind);
         let out = executor.execute_model(&lead).expect("runs");
         let verify = engine
             .schedule_next()
             .expect("scheduled before the lead is finalized");
         assert_eq!(
-            verify.num_scheduled_tokens["a"], 3,
+            verify.num_scheduled_tokens[&rid("a")],
+            3,
             "its token and two drafts"
         );
-        assert_eq!(verify.scheduled_spec_decode_tokens["a"], [0, 0]);
+        assert_eq!(verify.scheduled_spec_decode_tokens[&rid("a")], [0, 0]);
         assert!(verify.spec_pipeline.behind && verify.spec_pipeline.leads);
 
         engine.add_request(request("b", &greedy));
@@ -2069,7 +2064,7 @@ mod tests {
         let out = executor.execute_model(&verify).expect("runs");
         let _ = engine.finalize_step(&verify, &out);
         let next = engine.schedule_next().expect("b is admitted");
-        assert!(next.num_scheduled_tokens.contains_key("b"));
+        assert!(next.num_scheduled_tokens.contains_key(&rid("b")));
         assert!(!next.spec_pipeline.leads, "two requests lead nothing");
 
         // A sampled request leads as a greedy one does; one whose steps need the host between
@@ -2133,14 +2128,14 @@ mod tests {
             max_tokens: Some(50),
             ..Default::default()
         };
-        let req = Request::new("spec-1".to_string(), prompt, params, 0.0, 0, 0, None);
+        let req = Request::new(rid("spec-1"), prompt, params, 0.0, 0, 0, None);
         engine.add_request(req);
 
         // First step: prefill + generate first token.
         let _ = engine.step().unwrap();
 
         // After step, the proposer should have set spec_token_ids on the request.
-        let request = engine.scheduler.get_request("spec-1");
+        let request = engine.scheduler.get_request(rid("spec-1"));
         // The request may have finished or still be running.
         if let Some(req) = request {
             // After one NoopExecutor step, all_token_ids has the prompt + 1 token.
@@ -2164,7 +2159,7 @@ mod tests {
             max_tokens: Some(50),
             ..Default::default()
         };
-        let req = Request::new("spec-2".to_string(), prompt, params, 0.0, 0, 0, None);
+        let req = Request::new(rid("spec-2"), prompt, params, 0.0, 0, 0, None);
         engine.add_request(req);
 
         // Step 1: prefill.
@@ -2176,7 +2171,7 @@ mod tests {
         // After step 2, the spec_token_ids should be either empty (consumed
         // by scheduler) or repopulated by the proposer for the next step.
         // The scheduler clears them during schedule().
-        if let Some(req) = engine.scheduler.get_request("spec-2") {
+        if let Some(req) = engine.scheduler.get_request(rid("spec-2")) {
             // Just verify no panics and the request is functional.
             assert!(!req.all_token_ids.is_empty());
         }
@@ -2293,7 +2288,7 @@ mod tests {
             max_tokens: Some(1),
             ..Default::default()
         };
-        let mut req = Request::new("pool-1".to_string(), vec![1, 2, 3], params, 0.0, 0, 0, None);
+        let mut req = Request::new(rid("pool-1"), vec![1, 2, 3], params, 0.0, 0, 0, None);
         req.is_pooling = true;
         engine.add_request(req);
 
@@ -2303,11 +2298,11 @@ mod tests {
         // Simulate a model output with pooler_output.
         let embedding = EmbeddingData::Single(vec![0.1, 0.2, 0.3, 0.4]);
         let mut pooler_output = HashMap::new();
-        pooler_output.insert("pool-1".to_string(), embedding.clone());
+        pooler_output.insert(rid("pool-1"), embedding.clone());
 
         let model_output = ModelRunnerOutput {
-            req_ids: vec!["pool-1".to_string()],
-            req_id_to_index: [("pool-1".to_string(), 0)].into_iter().collect(),
+            req_ids: vec![rid("pool-1")],
+            req_id_to_index: [(rid("pool-1"), 0)].into_iter().collect(),
             sampled_token_ids: vec![vec![]], // No tokens for pooling.
             logprobs: None,
             prompt_logprobs_dict: HashMap::new(),
@@ -2354,7 +2349,7 @@ mod tests {
             max_tokens: Some(1),
             ..Default::default()
         };
-        let mut req = Request::new("mv-1".to_string(), vec![1, 2, 3], params, 0.0, 0, 0, None);
+        let mut req = Request::new(rid("mv-1"), vec![1, 2, 3], params, 0.0, 0, 0, None);
         req.is_pooling = true;
         engine.add_request(req);
 
@@ -2366,11 +2361,11 @@ mod tests {
             vec![0.7, 0.8, 0.9],
         ]);
         let mut pooler_output = HashMap::new();
-        pooler_output.insert("mv-1".to_string(), multi_emb.clone());
+        pooler_output.insert(rid("mv-1"), multi_emb.clone());
 
         let model_output = ModelRunnerOutput {
-            req_ids: vec!["mv-1".to_string()],
-            req_id_to_index: [("mv-1".to_string(), 0)].into_iter().collect(),
+            req_ids: vec![rid("mv-1")],
+            req_id_to_index: [(rid("mv-1"), 0)].into_iter().collect(),
             sampled_token_ids: vec![vec![]],
             logprobs: None,
             prompt_logprobs_dict: HashMap::new(),
@@ -2412,7 +2407,7 @@ mod tests {
             max_tokens: Some(1),
             ..Default::default()
         };
-        let mut req = Request::new("pool-2".to_string(), vec![1, 2], params, 0.0, 0, 0, None);
+        let mut req = Request::new(rid("pool-2"), vec![1, 2], params, 0.0, 0, 0, None);
         req.is_pooling = true;
         engine.add_request(req);
 
@@ -2420,8 +2415,8 @@ mod tests {
 
         // Model output with empty pooler_output map.
         let model_output = ModelRunnerOutput {
-            req_ids: vec!["pool-2".to_string()],
-            req_id_to_index: [("pool-2".to_string(), 0)].into_iter().collect(),
+            req_ids: vec![rid("pool-2")],
+            req_id_to_index: [(rid("pool-2"), 0)].into_iter().collect(),
             sampled_token_ids: vec![vec![]],
             logprobs: None,
             prompt_logprobs_dict: HashMap::new(),
@@ -2502,15 +2497,7 @@ mod tests {
             ..Default::default()
         };
         // 2-token prompt → after first decode step, total = 3 tokens (not block-aligned).
-        let mut req = Request::new(
-            "sealed-1".to_string(),
-            vec![10, 20],
-            params,
-            0.0,
-            0,
-            0,
-            None,
-        );
+        let mut req = Request::new(rid("sealed-1"), vec![10, 20], params, 0.0, 0, 0, None);
         req.seal = true;
         engine.add_request(req);
 
@@ -2551,15 +2538,7 @@ mod tests {
         };
         // 3-token prompt → first decode = 4 tokens (block-aligned!).
         // EOS at position 4 means it finishes immediately after padding.
-        let mut req = Request::new(
-            "sealed-2".to_string(),
-            vec![10, 20, 30],
-            params,
-            0.0,
-            0,
-            0,
-            None,
-        );
+        let mut req = Request::new(rid("sealed-2"), vec![10, 20, 30], params, 0.0, 0, 0, None);
         req.seal = true;
         engine.add_request(req);
 
@@ -2622,15 +2601,7 @@ mod tests {
             seal: true,
             ..Default::default()
         };
-        let mut req = Request::new(
-            "sealed-3".to_string(),
-            vec![10, 20],
-            params,
-            0.0,
-            0,
-            0,
-            None,
-        );
+        let mut req = Request::new(rid("sealed-3"), vec![10, 20], params, 0.0, 0, 0, None);
         req.seal = true;
         engine.add_request(req);
 
@@ -2673,7 +2644,7 @@ mod tests {
             seal: true,
             ..Default::default()
         };
-        let mut req = Request::new("s1".to_string(), vec![10], params, 0.0, 0, 0, None);
+        let mut req = Request::new(rid("s1"), vec![10], params, 0.0, 0, 0, None);
         req.seal = true;
         engine.add_request(req);
 
@@ -2712,15 +2683,7 @@ mod tests {
             max_tokens: Some(100),
             ..Default::default()
         };
-        let req = Request::new(
-            "normal-1".to_string(),
-            vec![10, 20],
-            params,
-            0.0,
-            0,
-            0,
-            None,
-        );
+        let req = Request::new(rid("normal-1"), vec![10, 20], params, 0.0, 0, 0, None);
         engine.add_request(req);
 
         let (outputs, _) = engine.step().unwrap().into_tuple();
@@ -2847,7 +2810,7 @@ mod tests {
         engine.add_request(make_request("r2", 600));
         let behind = engine.schedule_next().unwrap();
         assert!(behind.recurrent_state.restores.is_empty());
-        assert_eq!(behind.num_scheduled_tokens["r2"], 600);
+        assert_eq!(behind.num_scheduled_tokens[&rid("r2")], 600);
 
         for step in [&saving, &behind] {
             let out = executor.execute_model(step).unwrap();
@@ -2870,7 +2833,7 @@ mod tests {
     #[derive(Default)]
     struct Seen {
         failed: usize,
-        first_chunk: HashMap<String, usize>,
+        first_chunk: HashMap<RequestId, usize>,
     }
 
     /// A [`NoopExecutor`] whose worker keeps one snapshot slot and two disk slots, and fails to
@@ -2890,8 +2853,8 @@ mod tests {
             out.failed_fills = fills.iter().map(|f| f.slot).collect();
             let mut seen = self.1.lock().unwrap();
             seen.failed += fills.len();
-            for (req_id, &n) in &scheduler_output.num_scheduled_tokens {
-                seen.first_chunk.entry(req_id.clone()).or_insert(n);
+            for (&req_id, &n) in &scheduler_output.num_scheduled_tokens {
+                seen.first_chunk.entry(req_id).or_insert(n);
             }
             Ok(out)
         }
@@ -2934,10 +2897,10 @@ mod tests {
             r
         };
         let running = |engine: &EngineCore, id: &str| {
-            (engine.scheduler.get_request(id)).is_some_and(|r| !r.status.is_finished())
+            (engine.scheduler.get_request(rid(id))).is_some_and(|r| !r.status.is_finished())
         };
         // What each request's client receives: its tokens and how it finished.
-        let mut received: HashMap<String, (usize, Option<FinishReason>)> = HashMap::new();
+        let mut received: HashMap<RequestId, (usize, Option<FinishReason>)> = HashMap::new();
         let mut step = |engine: &mut EngineCore| {
             let StepOutcome::Progressed { outputs, .. } = engine.step().unwrap() else {
                 panic!("a step that does nothing");
@@ -2966,15 +2929,16 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.failed, 1);
         assert_eq!(
-            seen.first_chunk["a2"], 600,
+            seen.first_chunk[&rid("a2")],
+            600,
             "a2 prefilled cold, all of its prompt"
         );
         assert_eq!(
-            received["a2"],
+            received[&rid("a2")],
             (16, Some(FinishReason::Length)),
             "a2's client gets its whole answer"
         );
-        assert_eq!(received["b"], (16, Some(FinishReason::Length)));
+        assert_eq!(received[&rid("b")], (16, Some(FinishReason::Length)));
 
         engine.add_request(prompt("a3", 1));
         let next = engine.scheduler.schedule();
@@ -2995,6 +2959,6 @@ mod tests {
         engine.add_request(make_request("r1", 600));
         let step = engine.schedule_next().unwrap();
         assert!(step.recurrent_state.is_empty());
-        assert_eq!(step.num_scheduled_tokens["r1"], 600);
+        assert_eq!(step.num_scheduled_tokens[&rid("r1")], 600);
     }
 }

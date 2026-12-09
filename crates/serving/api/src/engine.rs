@@ -42,7 +42,7 @@ use scratchy_core_common::engine_io::EmbeddingData;
 use scratchy_core_common::multimodal::{ImageData, MultimodalData};
 use scratchy_core_common::sampling::GuidedGrammar;
 use scratchy_core_common::{
-    EngineCoreOutput, EngineCoreRequest, FinishReason, SamplingParams, StopReason,
+    EngineCoreOutput, EngineCoreRequest, FinishReason, RequestId, SamplingParams, StopReason,
 };
 use scratchy_serving_engine::core_client::{DrainDoor, EngineCoreClient};
 use scratchy_serving_engine::engine_core::StepOutcome;
@@ -50,7 +50,6 @@ use scratchy_serving_engine::error::EngineError;
 use scratchy_serving_engine::executor::{Executor, ModelRunnerOutput, Pumped};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
-use uuid::Uuid;
 
 use crate::chat_template::ChatTemplate;
 use crate::detokenizer::IncrementalDetokenizer;
@@ -123,7 +122,7 @@ enum ControlMessage {
     IsSleeping(oneshot::Sender<bool>),
     /// Abort specific requests on the scheduler so they stop generating and
     /// free their sequence slots (the API-map removal alone leaves a zombie).
-    Abort(Vec<String>),
+    Abort(Vec<RequestId>),
 }
 
 /// Bundled arguments for `step_loop_sync` / `step_loop_async`.
@@ -132,7 +131,7 @@ struct StepLoopArgs {
     request_rx: mpsc::UnboundedReceiver<EngineCoreRequest>,
     embed_rx: mpsc::UnboundedReceiver<EmbedRequest>,
     control_rx: mpsc::UnboundedReceiver<ControlMessage>,
-    requests: Arc<Mutex<HashMap<String, RequestState>>>,
+    requests: Arc<Mutex<HashMap<RequestId, RequestState>>>,
     notify: Arc<Notify>,
     no_progress_timeout: Duration,
 }
@@ -388,7 +387,7 @@ pub struct LiveStats {
 pub struct AsyncEngine {
     /// In-flight request states. Only held briefly for HashMap reads/writes,
     /// never during model execution.
-    requests: Arc<Mutex<HashMap<String, RequestState>>>,
+    requests: Arc<Mutex<HashMap<RequestId, RequestState>>>,
     /// Channel to send new `EngineCoreRequest`s to the step loop.
     request_tx: mpsc::UnboundedSender<EngineCoreRequest>,
     /// Channel to send embedding requests to the step loop.
@@ -842,15 +841,22 @@ impl AsyncEngine {
         &self,
         request: protocol::ChatCompletionRequest,
     ) -> ServeResult<protocol::ChatCompletionResponse> {
+        self.chat_completion_as(request, RequestId::mint()).await
+    }
+
+    /// [`chat_completion`](Self::chat_completion) under the id its caller minted, so the caller can
+    /// [`abort_request`](Self::abort_request) it while it runs. A request of one choice runs under
+    /// `base_id`; each choice of `n > 1` runs under an id of its own.
+    pub async fn chat_completion_as(
+        &self,
+        request: protocol::ChatCompletionRequest,
+        base_id: RequestId,
+    ) -> ServeResult<protocol::ChatCompletionResponse> {
         if self.is_pooling {
             return Err(ServeError::Validation(
                 "server is in pooling mode — chat completions are not supported".to_string(),
             ));
         }
-        let base_id = request
-            .request_id
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
         let model = request
             .model
             .clone()
@@ -859,7 +865,7 @@ impl AsyncEngine {
         let n = validate_n(request.n, &sampling_params)?;
 
         // Tokenize prompt once.
-        let ec_request = self.chat_to_engine_request(&base_id, &request, &mut sampling_params)?;
+        let ec_request = self.chat_to_engine_request(base_id, &request, &mut sampling_params)?;
         let prompt_token_ids = ec_request.prompt_token_ids.clone().unwrap_or_default();
 
         let num_prompt_tokens = prompt_token_ids.len() as u32;
@@ -891,11 +897,7 @@ impl AsyncEngine {
         // Submit n child requests.
         let mut child_ids = Vec::with_capacity(n);
         for i in 0..n {
-            let child_id = if n == 1 {
-                base_id.clone()
-            } else {
-                format!("{base_id}-{i}")
-            };
+            let child_id = if n == 1 { base_id } else { RequestId::mint() };
 
             let mut sp = sampling_params.clone();
             sp.seed = sp.seed.map(|s| s.wrapping_add(i as u64));
@@ -916,11 +918,11 @@ impl AsyncEngine {
             };
 
             let mut ec_req = ec_request.clone();
-            ec_req.request_id = child_id.clone();
+            ec_req.request_id = child_id;
             ec_req.sampling_params = Some(sp);
 
             self.submit_request(
-                child_id.clone(),
+                child_id,
                 ec_req,
                 num_prompt_tokens,
                 None,
@@ -948,7 +950,7 @@ impl AsyncEngine {
         // held when the request came in, not a sibling's fresh prefill (`ChoiceUsage::totals`).
         let mut cached_tokens: Option<u32> = None;
 
-        for (i, child_id) in child_ids.iter().enumerate() {
+        for (i, &child_id) in child_ids.iter().enumerate() {
             let state = self.poll_until_done(child_id).await?;
             let completion_tokens = state.generated_token_ids.len() as u32;
             total_completion_tokens += completion_tokens;
@@ -1129,12 +1131,9 @@ impl AsyncEngine {
             .collect();
 
         // Apply chat template + tokenize to get the rendered prompt.
-        let base_id = request
-            .request_id
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
         let mut sampling_params = self.build_sampling_params_from_chat(&request)?;
-        let ec_request = self.chat_to_engine_request(&base_id, &request, &mut sampling_params)?;
+        let ec_request =
+            self.chat_to_engine_request(RequestId::mint(), &request, &mut sampling_params)?;
         let token_ids = ec_request.prompt_token_ids.unwrap_or_default();
 
         // Decode token IDs back to text for the prompt field.
@@ -1160,7 +1159,7 @@ impl AsyncEngine {
     pub async fn chat_completion_stream(
         &self,
         request: protocol::ChatCompletionRequest,
-    ) -> ServeResult<(String, String, mpsc::UnboundedReceiver<StreamDelta>)> {
+    ) -> ServeResult<(RequestId, String, mpsc::UnboundedReceiver<StreamDelta>)> {
         // TTFT ATTRIBUTION (SCRATCHY_TTFT_PHASE). The device side is instrumented down to the
         // microsecond by the worker's own phase timer, but everything BEFORE `submit_time` — chat-template
         // render + tokenize — was invisible, and that gap has measured a third of TTFT. This stamps
@@ -1168,17 +1167,14 @@ impl AsyncEngine {
         // `submit_to_first_token=` line is emitted where the first token lands. prep + submit_to_first
         // accounts for everything except HTTP/SSE framing and the client's own handling.
         let _t_arrive = Instant::now();
-        let base_id = request
-            .request_id
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let base_id = RequestId::mint();
         let model = request
             .model
             .clone()
             .unwrap_or_else(|| self.model_name.clone());
         let mut sampling_params = self.build_sampling_params_from_chat(&request)?;
         let n = validate_n(request.n, &sampling_params)?;
-        let ec_request = self.chat_to_engine_request(&base_id, &request, &mut sampling_params)?;
+        let ec_request = self.chat_to_engine_request(base_id, &request, &mut sampling_params)?;
         let prompt_token_ids = ec_request.prompt_token_ids.clone().unwrap_or_default();
 
         let num_prompt_tokens = prompt_token_ids.len() as u32;
@@ -1218,11 +1214,7 @@ impl AsyncEngine {
         let (tx, rx) = mpsc::unbounded_channel();
 
         for i in 0..n {
-            let child_id = if n == 1 {
-                base_id.clone()
-            } else {
-                format!("{base_id}-{i}")
-            };
+            let child_id = if n == 1 { base_id } else { RequestId::mint() };
 
             let mut sp = sampling_params.clone();
             sp.seed = sp.seed.map(|s| s.wrapping_add(i as u64));
@@ -1243,7 +1235,7 @@ impl AsyncEngine {
             };
 
             let mut ec_req = ec_request.clone();
-            ec_req.request_id = child_id.clone();
+            ec_req.request_id = child_id;
             ec_req.sampling_params = Some(sp);
 
             // Create streaming tool parser state if applicable.
@@ -1293,10 +1285,6 @@ impl AsyncEngine {
                 "server is in pooling mode — text completions are not supported".to_string(),
             ));
         }
-        let base_id = request
-            .request_id
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
         let model = request
             .model
             .clone()
@@ -1325,18 +1313,14 @@ impl AsyncEngine {
         }
 
         // Submit all child requests.
-        let mut child_ids: Vec<(String, u32)> = Vec::with_capacity(total);
+        let mut child_ids: Vec<(RequestId, u32)> = Vec::with_capacity(total);
 
         for (p_idx, prompt_ids) in prompts.iter().enumerate() {
             let num_prompt_tokens = prompt_ids.len() as u32;
 
             for n_idx in 0..n {
                 let choice_index = (p_idx * n + n_idx) as u32;
-                let child_id = if total == 1 {
-                    base_id.clone()
-                } else {
-                    format!("{base_id}-{choice_index}")
-                };
+                let child_id = RequestId::mint();
 
                 let mut sp = sampling_params.clone();
                 sp.seed = sp.seed.map(|s| s.wrapping_add(n_idx as u64));
@@ -1344,7 +1328,7 @@ impl AsyncEngine {
                 self.resolve_max_tokens(&mut sp, prompt_ids.len());
 
                 let ec_req = EngineCoreRequest {
-                    request_id: child_id.clone(),
+                    request_id: child_id,
                     prompt_token_ids: Some(prompt_ids.clone()),
                     sampling_params: Some(sp.clone()),
                     arrival_time: SystemTime::now()
@@ -1375,7 +1359,7 @@ impl AsyncEngine {
                 });
 
                 self.submit_request(
-                    child_id.clone(),
+                    child_id,
                     ec_req,
                     num_prompt_tokens,
                     None,
@@ -1400,7 +1384,7 @@ impl AsyncEngine {
         let mut choices = Vec::with_capacity(total);
         let mut total_completion_tokens = 0u32;
 
-        for (child_id, choice_index) in &child_ids {
+        for &(child_id, choice_index) in &child_ids {
             let state = self.poll_until_done(child_id).await?;
             let completion_tokens = state.generated_token_ids.len() as u32;
             total_completion_tokens += completion_tokens;
@@ -1450,7 +1434,7 @@ impl AsyncEngine {
             });
 
             choices.push(protocol::CompletionResponseChoice {
-                index: *choice_index,
+                index: choice_index,
                 text,
                 logprobs: completion_logprobs,
                 finish_reason: Some(finish_reason_str),
@@ -1484,16 +1468,13 @@ impl AsyncEngine {
     pub async fn completion_stream(
         &self,
         request: protocol::CompletionRequest,
-    ) -> ServeResult<(String, String, mpsc::UnboundedReceiver<StreamDelta>)> {
+    ) -> ServeResult<(RequestId, String, mpsc::UnboundedReceiver<StreamDelta>)> {
         if self.is_pooling {
             return Err(ServeError::Validation(
                 "server is in pooling mode — text completions are not supported".to_string(),
             ));
         }
-        let base_id = request
-            .request_id
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let base_id = RequestId::mint();
         let model = request
             .model
             .clone()
@@ -1531,9 +1512,9 @@ impl AsyncEngine {
             for n_idx in 0..n {
                 let choice_index = (p_idx * n + n_idx) as u32;
                 let child_id = if total == 1 {
-                    base_id.clone()
+                    base_id
                 } else {
-                    format!("{base_id}-{choice_index}")
+                    RequestId::mint()
                 };
 
                 let mut sp = sampling_params.clone();
@@ -1542,7 +1523,7 @@ impl AsyncEngine {
                 self.resolve_max_tokens(&mut sp, prompt_ids.len());
 
                 let ec_req = EngineCoreRequest {
-                    request_id: child_id.clone(),
+                    request_id: child_id,
                     prompt_token_ids: Some(prompt_ids.clone()),
                     sampling_params: Some(sp.clone()),
                     arrival_time: SystemTime::now()
@@ -1605,12 +1586,12 @@ impl AsyncEngine {
     ///
     /// Tells the scheduler to drop the sequence (so it stops generating and
     /// frees its slot) and removes it from request tracking.
-    pub async fn abort_request(&self, request_id: &str) {
+    pub async fn abort_request(&self, request_id: RequestId) {
         let _ = self
             .control_tx
-            .send(ControlMessage::Abort(vec![request_id.to_string()]));
+            .send(ControlMessage::Abort(vec![request_id]));
         let mut reqs = self.requests.lock().await;
-        reqs.remove(request_id);
+        reqs.remove(&request_id);
     }
 
     // -----------------------------------------------------------------------
@@ -1638,11 +1619,11 @@ impl AsyncEngine {
             // Pooling mode: route each input through the scheduler as a pooling request.
             let mut results = Vec::with_capacity(token_id_seqs.len());
             for token_ids in &token_id_seqs {
-                let request_id = Uuid::new_v4().to_string();
+                let request_id = RequestId::mint();
                 let num_prompt_tokens = token_ids.len() as u32;
 
                 let ec_request = EngineCoreRequest {
-                    request_id: request_id.clone(),
+                    request_id,
                     prompt_token_ids: Some(token_ids.clone()),
                     sampling_params: Some(SamplingParams {
                         max_tokens: Some(1), // Will never be used — pooling finishes in one pass.
@@ -1665,7 +1646,7 @@ impl AsyncEngine {
                 };
 
                 self.submit_request(
-                    request_id.clone(),
+                    request_id,
                     ec_request,
                     num_prompt_tokens,
                     None,
@@ -1679,7 +1660,7 @@ impl AsyncEngine {
                 .await?;
 
                 // Wait for the request to complete.
-                let state = self.poll_until_done(&request_id).await?;
+                let state = self.poll_until_done(request_id).await?;
 
                 // Extract the embedding data from the pooler output.
                 let emb = state.pooler_output.ok_or_else(|| {
@@ -1905,7 +1886,7 @@ impl AsyncEngine {
     /// shutdown waited on that connection forever (#587).
     async fn run_to_end(
         step_loop: impl Future<Output = ()>,
-        requests: Arc<Mutex<HashMap<String, RequestState>>>,
+        requests: Arc<Mutex<HashMap<RequestId, RequestState>>>,
         notify: Arc<Notify>,
         state: Arc<watch::Sender<StepLoop>>,
     ) {
@@ -2463,7 +2444,7 @@ impl AsyncEngine {
                             let aborted = client.abandon_step(&sched);
                             let err_msg = format!("Executor error: {e}");
                             Self::fail_requests(&mut *requests.lock().await, &err_msg, |id| {
-                                aborted.iter().any(|a| a == id)
+                                aborted.contains(&id)
                             });
                             notify.notify_waiters();
                             gpu_in_flight -= 1;
@@ -2593,7 +2574,7 @@ impl AsyncEngine {
     #[allow(clippy::too_many_arguments)]
     async fn submit_request(
         &self,
-        request_id: String,
+        request_id: RequestId,
         mut ec_request: EngineCoreRequest,
         num_prompt_tokens: u32,
         stream_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
@@ -2692,7 +2673,7 @@ impl AsyncEngine {
     /// just waits for the `Notify` signal after each step and checks
     /// whether the request is done. This allows many concurrent requests
     /// to wait efficiently without fighting over the engine mutex.
-    async fn poll_until_done(&self, request_id: &str) -> ServeResult<RequestState> {
+    async fn poll_until_done(&self, request_id: RequestId) -> ServeResult<RequestState> {
         loop {
             // Register interest in notifications BEFORE checking state.
             // This prevents the classic Notify race: if notify_waiters()
@@ -2704,10 +2685,10 @@ impl AsyncEngine {
                 // Step loop has exited — check one more time for results,
                 // then error out if the request isn't done.
                 let mut reqs = self.requests.lock().await;
-                if let Some(req_state) = reqs.get(request_id)
+                if let Some(req_state) = reqs.get(&request_id)
                     && req_state.finish_reason.is_some()
                 {
-                    let state = reqs.remove(request_id).unwrap();
+                    let state = reqs.remove(&request_id).unwrap();
                     if let Some(ref err) = state.error {
                         return Err(ServeError::Internal(err.clone()));
                     }
@@ -2721,16 +2702,16 @@ impl AsyncEngine {
             // Check if the request is done (brief lock).
             {
                 let mut reqs = self.requests.lock().await;
-                if let Some(req_state) = reqs.get(request_id)
+                if let Some(req_state) = reqs.get(&request_id)
                     && req_state.finish_reason.is_some()
                 {
-                    let state = reqs.remove(request_id).unwrap();
+                    let state = reqs.remove(&request_id).unwrap();
                     if let Some(ref err) = state.error {
                         return Err(ServeError::Internal(err.clone()));
                     }
                     return Ok(state);
-                } else if !reqs.contains_key(request_id) {
-                    return Err(ServeError::RequestNotFound(request_id.to_string()));
+                } else if !reqs.contains_key(&request_id) {
+                    return Err(ServeError::RequestNotFound(request_id));
                 }
             }
 
@@ -2750,7 +2731,7 @@ impl AsyncEngine {
     /// and the data it needs; `None` means the output had no detokenizer
     /// (or the request was not found).
     fn process_outputs_phase1(
-        requests: &mut HashMap<String, RequestState>,
+        requests: &mut HashMap<RequestId, RequestState>,
         outputs: &[EngineCoreOutput],
     ) -> Vec<Option<DetokWork>> {
         outputs
@@ -2870,12 +2851,12 @@ impl AsyncEngine {
     /// hangs its client forever, and its entry keeps `has_requests` true — so the no-progress
     /// watchdog re-fires every `no_progress_timeout` without ever clearing it.
     fn fail_requests(
-        requests: &mut HashMap<String, RequestState>,
+        requests: &mut HashMap<RequestId, RequestState>,
         err: &str,
-        pick: impl Fn(&str) -> bool,
+        pick: impl Fn(RequestId) -> bool,
     ) {
         let mut ended = Vec::new();
-        for (id, req_state) in requests.iter_mut() {
+        for (&id, req_state) in requests.iter_mut() {
             if req_state.finish_reason.is_some() || !pick(id) {
                 continue;
             }
@@ -2893,7 +2874,7 @@ impl AsyncEngine {
                     reasoning: None,
                     usage: req_state.stream_usage(),
                 });
-                ended.push(id.clone());
+                ended.push(id);
             }
         }
         for id in ended {
@@ -2904,10 +2885,10 @@ impl AsyncEngine {
     /// Phase 3: Under lock — put detokenizers back, apply detok results,
     /// send streaming deltas, handle finish/cleanup.
     fn process_outputs_phase3(
-        requests: &mut HashMap<String, RequestState>,
+        requests: &mut HashMap<RequestId, RequestState>,
         outputs: Vec<EngineCoreOutput>,
         detok_results: Vec<Option<DetokResult>>,
-    ) -> Vec<String> {
+    ) -> Vec<RequestId> {
         // The requests this call finishes by a STOP STRING alone — the engine kept
         // decoding them, because a stop string is not an engine-side criterion
         // (engine_core's `check_stop_criteria` knows EOS, stop tokens and
@@ -2916,7 +2897,7 @@ impl AsyncEngine {
         // request is then admitted under a still-running row, sharing its steps
         // (a 3.3x first-token latency), and its eventual retirement changes the
         // batch's composition under whoever is still decoding (#711).
-        let mut stop_string_finished: Vec<String> = Vec::new();
+        let mut stop_string_finished: Vec<RequestId> = Vec::new();
         for (output, detok_result) in outputs.into_iter().zip(detok_results) {
             let Some(req_state) = requests.get_mut(&output.request_id) else {
                 // Already logged in Phase 1.
@@ -2942,7 +2923,7 @@ impl AsyncEngine {
             // The engine's own finish for this step means it has already retired
             // the request — only a detokenizer-only finish leaves it running.
             if detokenizer_stop.is_some() && output.finish_reason.is_none() {
-                stop_string_finished.push(output.request_id.clone());
+                stop_string_finished.push(output.request_id);
             }
 
             let step_logprobs = output.new_logprobs.clone();
@@ -3303,7 +3284,7 @@ impl AsyncEngine {
     /// Convert a chat completion request to an engine core request.
     fn chat_to_engine_request(
         &self,
-        request_id: &str,
+        request_id: RequestId,
         request: &protocol::ChatCompletionRequest,
         sampling_params: &mut SamplingParams,
     ) -> ServeResult<EngineCoreRequest> {
@@ -3398,7 +3379,7 @@ impl AsyncEngine {
             };
 
         Ok(EngineCoreRequest {
-            request_id: request_id.to_string(),
+            request_id,
             prompt_token_ids: Some(token_ids),
             sampling_params: Some(sampling_params.clone()),
             arrival_time: SystemTime::now()
@@ -3457,7 +3438,7 @@ impl AsyncEngine {
     #[cfg(test)]
     fn completion_to_engine_request(
         &self,
-        request_id: &str,
+        request_id: RequestId,
         request: &protocol::CompletionRequest,
         sampling_params: &SamplingParams,
     ) -> ServeResult<EngineCoreRequest> {
@@ -3485,7 +3466,7 @@ impl AsyncEngine {
         };
 
         Ok(EngineCoreRequest {
-            request_id: request_id.to_string(),
+            request_id,
             prompt_token_ids: Some(token_ids),
             sampling_params: Some(sampling_params.clone()),
             arrival_time: SystemTime::now()
@@ -4093,10 +4074,10 @@ fn executor_thread_loop(
 /// is still decoding each of those (a stop string is not an engine-side
 /// criterion), and the caller must abort them engine-side (#711).
 async fn route_step_outputs(
-    requests: &Mutex<HashMap<String, RequestState>>,
+    requests: &Mutex<HashMap<RequestId, RequestState>>,
     outputs: scratchy_serving_engine::engine_core::StepOutputs,
-) -> Vec<String> {
-    let mut stop_string_finished: Vec<String> = Vec::new();
+) -> Vec<RequestId> {
+    let mut stop_string_finished: Vec<RequestId> = Vec::new();
     if let Some(engine_outputs) = outputs {
         // Update scheduler gauges from stats.
         #[cfg(feature = "metrics")]
@@ -4567,7 +4548,7 @@ impl EmptyText {
 /// generation cannot flood the log. Whoever reads this next gets in one line what cost this session many
 /// rounds of inference: WHICH ids, and whether they are one id repeated (a stuck argmax) or a spread.
 pub(crate) fn warn_if_empty_text(
-    request_id: &str,
+    request_id: RequestId,
     text: &str,
     token_ids: &[u32],
     eos_ends_it: bool,
@@ -4671,7 +4652,7 @@ mod tests {
     use scratchy_serving_transport::messages::PauseMode;
 
     /// One engine output through the server's output path: phase 1, the detokenizer, phase 3.
-    fn run_output(requests: &mut HashMap<String, RequestState>, output: EngineCoreOutput) {
+    fn run_output(requests: &mut HashMap<RequestId, RequestState>, output: EngineCoreOutput) {
         let work = AsyncEngine::process_outputs_phase1(requests, std::slice::from_ref(&output));
         let results = AsyncEngine::parallel_detokenize(work);
         AsyncEngine::process_outputs_phase3(requests, vec![output], results);
@@ -4790,7 +4771,6 @@ mod tests {
             skip_special_tokens: true,
             priority: 0,
             cache_salt: None,
-            request_id: None,
             guided_regex: None,
             guided_grammar: None,
             allowed_token_ids: None,
@@ -4937,7 +4917,7 @@ mod tests {
             };
             let mut params = engine.build_sampling_params_from_chat(&request).unwrap();
             let ec_request = engine
-                .chat_to_engine_request("test-1", &request, &mut params)
+                .chat_to_engine_request(RequestId::named("test-1"), &request, &mut params)
                 .unwrap();
             let sent = ec_request.sampling_params.unwrap().think_first;
             assert_eq!(
@@ -5085,10 +5065,11 @@ mod tests {
                 serde_json::json!(true),
             )]));
             let mut params = engine.build_sampling_params_from_chat(&request).unwrap();
-            let prefill = (engine.chat_to_engine_request("test-1", &request, &mut params))
-                .unwrap()
-                .prompt_token_ids
-                .unwrap();
+            let prefill =
+                (engine.chat_to_engine_request(RequestId::named("test-1"), &request, &mut params))
+                    .unwrap()
+                    .prompt_token_ids
+                    .unwrap();
 
             let state = Arc::new(crate::server::AppState {
                 engine: Arc::new(engine),
@@ -5144,7 +5125,7 @@ mod tests {
         let request = make_chat_request();
         let mut params = engine.build_sampling_params_from_chat(&request).unwrap();
         let ec_req = engine
-            .chat_to_engine_request("test-1", &request, &mut params)
+            .chat_to_engine_request(RequestId::named("test-1"), &request, &mut params)
             .unwrap();
         assert_eq!(ec_req.request_id, "test-1");
         assert!(ec_req.prompt_token_ids.is_some());
@@ -5178,7 +5159,7 @@ mod tests {
             };
             let mut params = engine.build_sampling_params_from_chat(&request).unwrap();
             let ec_req = engine
-                .chat_to_engine_request("test-1", &request, &mut params)
+                .chat_to_engine_request(RequestId::named("test-1"), &request, &mut params)
                 .unwrap();
             ec_req.prompt_token_ids.unwrap()
         };
@@ -5194,7 +5175,7 @@ mod tests {
         let request = make_chat_request();
         let mut params = engine.build_sampling_params_from_chat(&request).unwrap();
         let ec_req = engine
-            .chat_to_engine_request("test-1", &request, &mut params)
+            .chat_to_engine_request(RequestId::named("test-1"), &request, &mut params)
             .unwrap();
         assert_eq!(ec_req.request_id, "test-1");
         let ids = ec_req.prompt_token_ids.unwrap();
@@ -5241,7 +5222,6 @@ mod tests {
             add_special_tokens: true,
             priority: 0,
             cache_salt: None,
-            request_id: None,
             guided_regex: None,
             guided_grammar: None,
             allowed_token_ids: None,
@@ -5256,7 +5236,7 @@ mod tests {
             .build_sampling_params_from_completion(&request)
             .unwrap();
         let ec_req = engine
-            .completion_to_engine_request("comp-1", &request, &params)
+            .completion_to_engine_request(RequestId::named("comp-1"), &request, &params)
             .unwrap();
         assert_eq!(ec_req.request_id, "comp-1");
         assert_eq!(ec_req.prompt_token_ids, Some(vec![1, 2, 3, 4]));
@@ -5298,7 +5278,6 @@ mod tests {
             add_special_tokens: true,
             priority: 0,
             cache_salt: None,
-            request_id: None,
             guided_regex: None,
             guided_grammar: None,
             allowed_token_ids: None,
@@ -5313,7 +5292,7 @@ mod tests {
             .build_sampling_params_from_completion(&request)
             .unwrap();
         let ec_req = engine
-            .completion_to_engine_request("comp-1", &request, &params)
+            .completion_to_engine_request(RequestId::named("comp-1"), &request, &params)
             .unwrap();
         let ids = ec_req.prompt_token_ids.unwrap();
         assert!(!ids.is_empty());
@@ -5324,7 +5303,7 @@ mod tests {
     fn test_run_output_unknown_request() {
         let mut requests = HashMap::new();
         let output = EngineCoreOutput {
-            request_id: "unknown".to_string(),
+            request_id: RequestId::named("unknown"),
             new_token_ids: vec![1, 2, 3],
             finish_reason: None,
             stop_reason: None,
@@ -5347,9 +5326,9 @@ mod tests {
         let mut state = make_test_request_state(None);
         state.generated_token_ids = vec![10, 11];
         state.finish_reason = Some(FinishReason::Stop);
-        requests.insert("req-1".to_string(), state);
+        requests.insert(RequestId::named("req-1"), state);
         let output = || EngineCoreOutput {
-            request_id: "req-1".to_string(),
+            request_id: RequestId::named("req-1"),
             new_token_ids: vec![12, 13],
             finish_reason: None,
             stop_reason: None,
@@ -5363,7 +5342,10 @@ mod tests {
         assert!(work.iter().all(Option::is_none), "nothing to detokenize");
         let results = AsyncEngine::parallel_detokenize(work);
         AsyncEngine::process_outputs_phase3(&mut requests, vec![output()], results);
-        assert_eq!(requests["req-1"].generated_token_ids, [10, 11]);
+        assert_eq!(
+            requests[&RequestId::named("req-1")].generated_token_ids,
+            [10, 11]
+        );
     }
 
     /// A stop string is not an engine-side criterion, so a request it finishes is still running
@@ -5373,9 +5355,9 @@ mod tests {
     #[test]
     fn a_stop_string_finish_names_the_request_for_engine_abort() {
         let mut requests = HashMap::new();
-        requests.insert("req-1".to_string(), make_test_request_state(None));
+        requests.insert(RequestId::named("req-1"), make_test_request_state(None));
         let output = EngineCoreOutput {
-            request_id: "req-1".to_string(),
+            request_id: RequestId::named("req-1"),
             new_token_ids: vec![12, 13],
             finish_reason: None,
             stop_reason: None,
@@ -5390,12 +5372,15 @@ mod tests {
             AsyncEngine::process_outputs_phase3(&mut requests, vec![output], vec![detok]);
         assert_eq!(
             to_abort,
-            vec!["req-1".to_string()],
+            vec![RequestId::named("req-1")],
             "the engine still holds req-1"
         );
-        assert_eq!(requests["req-1"].finish_reason, Some(FinishReason::Stop));
         assert_eq!(
-            requests["req-1"].stop_reason,
+            requests[&RequestId::named("req-1")].finish_reason,
+            Some(FinishReason::Stop)
+        );
+        assert_eq!(
+            requests[&RequestId::named("req-1")].stop_reason,
             Some(StopReason::String("Century".to_string()))
         );
     }
@@ -5405,9 +5390,9 @@ mod tests {
     #[test]
     fn an_engine_finish_needs_no_abort() {
         let mut requests = HashMap::new();
-        requests.insert("req-1".to_string(), make_test_request_state(None));
+        requests.insert(RequestId::named("req-1"), make_test_request_state(None));
         let output = EngineCoreOutput {
-            request_id: "req-1".to_string(),
+            request_id: RequestId::named("req-1"),
             new_token_ids: vec![12, 13],
             finish_reason: Some(FinishReason::Length),
             stop_reason: None,
@@ -5427,9 +5412,9 @@ mod tests {
     #[test]
     fn a_running_request_names_no_abort() {
         let mut requests = HashMap::new();
-        requests.insert("req-1".to_string(), make_test_request_state(None));
+        requests.insert(RequestId::named("req-1"), make_test_request_state(None));
         let output = EngineCoreOutput {
-            request_id: "req-1".to_string(),
+            request_id: RequestId::named("req-1"),
             new_token_ids: vec![12, 13],
             finish_reason: None,
             stop_reason: None,
@@ -5443,19 +5428,19 @@ mod tests {
         let to_abort =
             AsyncEngine::process_outputs_phase3(&mut requests, vec![output], vec![detok]);
         assert!(to_abort.is_empty());
-        assert_eq!(requests["req-1"].finish_reason, None);
+        assert_eq!(requests[&RequestId::named("req-1")].finish_reason, None);
     }
 
     #[test]
     fn test_run_output_accumulates_tokens() {
         let mut requests = HashMap::new();
-        requests.insert("req-1".to_string(), make_test_request_state(None));
+        requests.insert(RequestId::named("req-1"), make_test_request_state(None));
 
         // First output.
         run_output(
             &mut requests,
             EngineCoreOutput {
-                request_id: "req-1".to_string(),
+                request_id: RequestId::named("req-1"),
                 new_token_ids: vec![10, 11],
                 finish_reason: None,
                 stop_reason: None,
@@ -5471,7 +5456,7 @@ mod tests {
         run_output(
             &mut requests,
             EngineCoreOutput {
-                request_id: "req-1".to_string(),
+                request_id: RequestId::named("req-1"),
                 new_token_ids: vec![12],
                 finish_reason: Some(FinishReason::Stop),
                 stop_reason: Some(StopReason::Token(50256)),
@@ -5483,7 +5468,7 @@ mod tests {
             },
         );
 
-        let state = requests.get("req-1").unwrap();
+        let state = requests.get(&RequestId::named("req-1")).unwrap();
         assert_eq!(state.generated_token_ids, vec![10, 11, 12]);
         assert_eq!(state.finish_reason, Some(FinishReason::Stop));
         assert_eq!(state.stop_reason, Some(StopReason::Token(50256)));
@@ -5507,13 +5492,13 @@ mod tests {
             let mut state = make_test_request_state(Some(tx));
             state.num_prompt_tokens = prompt_ids.len() as u32;
             state.detokenizer = Some(Arc::new(std::sync::Mutex::new(detok)));
-            requests.insert("req-1".to_string(), state);
+            requests.insert(RequestId::named("req-1"), state);
         }
 
         run_output(
             &mut requests,
             EngineCoreOutput {
-                request_id: "req-1".to_string(),
+                request_id: RequestId::named("req-1"),
                 new_token_ids: first.clone(),
                 finish_reason: None,
                 stop_reason: None,
@@ -5534,7 +5519,7 @@ mod tests {
         run_output(
             &mut requests,
             EngineCoreOutput {
-                request_id: "req-1".to_string(),
+                request_id: RequestId::named("req-1"),
                 new_token_ids: last.clone(),
                 finish_reason: Some(FinishReason::Length),
                 stop_reason: None,
@@ -5552,7 +5537,7 @@ mod tests {
         assert_eq!(delta.finish_reason, Some(FinishReason::Length));
 
         // Finished streaming request should be removed from the map.
-        assert!(!requests.contains_key("req-1"));
+        assert!(!requests.contains_key(&RequestId::named("req-1")));
     }
 
     #[test]
@@ -5574,13 +5559,13 @@ mod tests {
             let mut state = make_test_request_state(Some(tx));
             state.num_prompt_tokens = prompt_ids.len() as u32;
             state.detokenizer = Some(Arc::new(std::sync::Mutex::new(detok)));
-            requests.insert("req-1".to_string(), state);
+            requests.insert(RequestId::named("req-1"), state);
         }
 
         run_output(
             &mut requests,
             EngineCoreOutput {
-                request_id: "req-1".to_string(),
+                request_id: RequestId::named("req-1"),
                 new_token_ids: output_ids,
                 finish_reason: Some(FinishReason::Length),
                 stop_reason: None,
@@ -5609,9 +5594,9 @@ mod tests {
     fn a_request_with_no_detokenizer_streams_placeholders() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut requests =
-            HashMap::from([("req-1".to_string(), make_test_request_state(Some(tx)))]);
+            HashMap::from([(RequestId::named("req-1"), make_test_request_state(Some(tx)))]);
         let outputs = vec![EngineCoreOutput {
-            request_id: "req-1".to_string(),
+            request_id: RequestId::named("req-1"),
             new_token_ids: vec![10, 11],
             finish_reason: None,
             stop_reason: None,
@@ -5682,7 +5667,6 @@ mod tests {
             add_special_tokens: true,
             priority: 0,
             cache_salt: None,
-            request_id: None,
             guided_regex: None,
             guided_grammar: None,
             allowed_token_ids: None,
@@ -6177,13 +6161,13 @@ mod tests {
             let mut state = make_test_request_state(Some(tx));
             state.num_prompt_tokens = 3;
             state.choice.index = 7;
-            requests.insert("req-idx".to_string(), state);
+            requests.insert(RequestId::named("req-idx"), state);
         }
 
         run_output(
             &mut requests,
             EngineCoreOutput {
-                request_id: "req-idx".to_string(),
+                request_id: RequestId::named("req-idx"),
                 new_token_ids: vec![42],
                 finish_reason: Some(FinishReason::Stop),
                 stop_reason: None,
@@ -6967,13 +6951,13 @@ mod tests {
     #[test]
     fn test_run_output_stores_pooler_output() {
         let mut requests = HashMap::new();
-        requests.insert("pool-1".to_string(), make_test_request_state(None));
+        requests.insert(RequestId::named("pool-1"), make_test_request_state(None));
 
         let embedding = EmbeddingData::Single(vec![0.1, 0.2, 0.3]);
         run_output(
             &mut requests,
             EngineCoreOutput {
-                request_id: "pool-1".to_string(),
+                request_id: RequestId::named("pool-1"),
                 new_token_ids: vec![],
                 finish_reason: Some(FinishReason::Stop),
                 stop_reason: None,
@@ -6989,12 +6973,15 @@ mod tests {
         // Check that pooler_output was set before removal by using streaming.
         let mut requests2 = HashMap::new();
         let (tx, _rx) = mpsc::unbounded_channel();
-        requests2.insert("pool-2".to_string(), make_test_request_state(Some(tx)));
+        requests2.insert(
+            RequestId::named("pool-2"),
+            make_test_request_state(Some(tx)),
+        );
 
         run_output(
             &mut requests2,
             EngineCoreOutput {
-                request_id: "pool-2".to_string(),
+                request_id: RequestId::named("pool-2"),
                 new_token_ids: vec![],
                 finish_reason: None, // Not finished yet, so state stays.
                 stop_reason: None,
@@ -7006,7 +6993,7 @@ mod tests {
             },
         );
 
-        let state = requests2.get("pool-2").unwrap();
+        let state = requests2.get(&RequestId::named("pool-2")).unwrap();
         assert_eq!(state.pooler_output, Some(embedding));
     }
 
@@ -7146,7 +7133,7 @@ mod tests {
 
         fn abort_requests(
             &mut self,
-            _request_ids: &[String],
+            _request_ids: &[RequestId],
         ) -> scratchy_serving_engine::error::EngineResult<()> {
             Ok(())
         }
@@ -7155,7 +7142,7 @@ mod tests {
         fn abandon_step(
             &mut self,
             _sched: &scratchy_serving_scheduler::scheduler::output::SchedulerOutput,
-        ) -> Vec<String> {
+        ) -> Vec<RequestId> {
             Vec::new()
         }
 
@@ -7208,7 +7195,7 @@ mod tests {
     }
 
     /// The stop-string abort test's shared id recorders (added ids, aborted ids).
-    type IdLog = Arc<std::sync::Mutex<Vec<String>>>;
+    type IdLog = Arc<std::sync::Mutex<Vec<RequestId>>>;
 
     /// A client whose every request decodes to text containing the stop word, and which records
     /// every abort it is asked for. The stop word finishes each request API-side while the
@@ -7220,7 +7207,7 @@ mod tests {
         stop_word_tokens: Vec<u32>,
         added: IdLog,
         aborted: IdLog,
-        emitted: std::sync::Mutex<std::collections::HashSet<String>>,
+        emitted: std::sync::Mutex<std::collections::HashSet<RequestId>>,
     }
 
     impl StopStringClient {
@@ -7246,13 +7233,10 @@ mod tests {
         ) -> scratchy_serving_engine::error::EngineResult<
             StepOutcome<scratchy_core_common::EngineCoreOutputs>,
         > {
-            let pending: Vec<String> = {
+            let pending: Vec<RequestId> = {
                 let added = self.added.lock().unwrap().clone();
                 let mut emitted = self.emitted.lock().unwrap();
-                added
-                    .into_iter()
-                    .filter(|id| emitted.insert(id.clone()))
-                    .collect()
+                added.into_iter().filter(|&id| emitted.insert(id)).collect()
             };
             if pending.is_empty() {
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -7291,7 +7275,7 @@ mod tests {
 
         fn abort_requests(
             &mut self,
-            request_ids: &[String],
+            request_ids: &[RequestId],
         ) -> scratchy_serving_engine::error::EngineResult<()> {
             self.aborted.lock().unwrap().extend_from_slice(request_ids);
             Ok(())
@@ -7301,8 +7285,8 @@ mod tests {
         fn abandon_step(
             &mut self,
             sched: &scratchy_serving_scheduler::scheduler::output::SchedulerOutput,
-        ) -> Vec<String> {
-            let ids: Vec<String> = sched.num_scheduled_tokens.keys().cloned().collect();
+        ) -> Vec<RequestId> {
+            let ids: Vec<RequestId> = sched.num_scheduled_tokens.keys().copied().collect();
             self.aborted.lock().unwrap().extend_from_slice(&ids);
             ids
         }
@@ -8291,7 +8275,7 @@ mod tests {
         let mut state = make_test_request_state(Some(tx));
         state.reasoning_parser_state = Some(parser.create_streaming_state());
         state.include_reasoning = true;
-        requests.insert("req-1".to_string(), state);
+        requests.insert(RequestId::named("req-1"), state);
 
         let steps: &[(&str, Option<FinishReason>)] = &[
             ("```bash\ngit status\n```\n", None),
@@ -8305,7 +8289,7 @@ mod tests {
         ];
         for (text, finish) in steps {
             let output = EngineCoreOutput {
-                request_id: "req-1".to_string(),
+                request_id: RequestId::named("req-1"),
                 new_token_ids: vec![10],
                 finish_reason: *finish,
                 stop_reason: None,
@@ -8351,7 +8335,7 @@ mod tests {
         let mut state = make_test_request_state(Some(tx));
         state.reasoning_parser_state = Some(parser.create_streaming_state());
         state.include_reasoning = true;
-        requests.insert("req-1".to_string(), state);
+        requests.insert(RequestId::named("req-1"), state);
 
         // Simulate: no tokenizer, so delta_text is None but token IDs are present.
         // The reasoning parser needs delta_text to work, so simulate with DetokResult.
@@ -8359,7 +8343,7 @@ mod tests {
 
         // Simulate delta: "<think>" (single token ID 100 → skipped by parser).
         let output1 = EngineCoreOutput {
-            request_id: "req-1".to_string(),
+            request_id: RequestId::named("req-1"),
             new_token_ids: vec![100],
             finish_reason: None,
             stop_reason: None,
@@ -8376,7 +8360,7 @@ mod tests {
 
         // Simulate delta: "reasoning text" (token ID 10).
         let output2 = EngineCoreOutput {
-            request_id: "req-1".to_string(),
+            request_id: RequestId::named("req-1"),
             new_token_ids: vec![10],
             finish_reason: None,
             stop_reason: None,
@@ -8392,7 +8376,7 @@ mod tests {
 
         // Simulate delta: "</think>content" (token IDs 101, 20).
         let output3 = EngineCoreOutput {
-            request_id: "req-1".to_string(),
+            request_id: RequestId::named("req-1"),
             new_token_ids: vec![101, 20],
             finish_reason: None,
             stop_reason: None,
@@ -8408,7 +8392,7 @@ mod tests {
 
         // Simulate delta: " done" (token ID 21) — content after reasoning ended.
         let output4 = EngineCoreOutput {
-            request_id: "req-1".to_string(),
+            request_id: RequestId::named("req-1"),
             new_token_ids: vec![21],
             finish_reason: Some(FinishReason::Stop),
             stop_reason: None,
@@ -8466,7 +8450,7 @@ mod tests {
         state.reasoning_parser_state = Some(parser.create_streaming_state());
         state.tool_parser_state = Some(tools.create_streaming_state());
         state.include_reasoning = true;
-        requests.insert("req-1".to_string(), state);
+        requests.insert(RequestId::named("req-1"), state);
         let pieces: [(&[u32], &str); 5] = [
             (&[10], "I will run ls."),
             (&[101, 11], "\n</think>\n\n"),
@@ -8476,7 +8460,7 @@ mod tests {
         ];
         for (i, (ids, text)) in pieces.iter().enumerate() {
             let output = EngineCoreOutput {
-                request_id: "req-1".to_string(),
+                request_id: RequestId::named("req-1"),
                 new_token_ids: ids.to_vec(),
                 finish_reason: (i + 1 == pieces.len()).then_some(FinishReason::Stop),
                 stop_reason: None,
@@ -8521,7 +8505,7 @@ mod tests {
         let mut requests = HashMap::new();
         let mut state = make_test_request_state(Some(tx));
         state.tool_parser_state = Some(parser.create_streaming_state());
-        requests.insert("req-1".to_string(), state);
+        requests.insert(RequestId::named("req-1"), state);
 
         // Plain-text reply pieces, then the terminal control token with the
         // finish stamped on the same output — the shape the detokenizer
@@ -8533,7 +8517,7 @@ mod tests {
         ];
         for (ids, text, finish) in pieces {
             let output = EngineCoreOutput {
-                request_id: "req-1".to_string(),
+                request_id: RequestId::named("req-1"),
                 new_token_ids: ids.to_vec(),
                 finish_reason: finish,
                 stop_reason: None,
@@ -8577,11 +8561,11 @@ mod tests {
         let mut state = make_test_request_state(Some(tx));
         state.reasoning_parser_state = Some(parser.create_streaming_state());
         state.include_reasoning = false; // <-- suppress reasoning
-        requests.insert("req-1".to_string(), state);
+        requests.insert(RequestId::named("req-1"), state);
 
         // Send <think> token.
         let output = EngineCoreOutput {
-            request_id: "req-1".to_string(),
+            request_id: RequestId::named("req-1"),
             new_token_ids: vec![100],
             finish_reason: None,
             stop_reason: None,
@@ -8596,7 +8580,7 @@ mod tests {
 
         // Send reasoning text.
         let output = EngineCoreOutput {
-            request_id: "req-1".to_string(),
+            request_id: RequestId::named("req-1"),
             new_token_ids: vec![10],
             finish_reason: None,
             stop_reason: None,
@@ -8631,10 +8615,10 @@ mod tests {
         let mut requests = HashMap::new();
         let state = make_test_request_state(Some(tx));
         // reasoning_parser_state is None by default.
-        requests.insert("req-1".to_string(), state);
+        requests.insert(RequestId::named("req-1"), state);
 
         let output = EngineCoreOutput {
-            request_id: "req-1".to_string(),
+            request_id: RequestId::named("req-1"),
             new_token_ids: vec![42],
             finish_reason: Some(FinishReason::Stop),
             stop_reason: None,
@@ -8875,11 +8859,11 @@ mod tests {
         let mut state = make_test_request_state(Some(tx));
         state.reasoning_parser_state =
             Some(crate::reasoning_parser::GptOssReasoningParser.create_streaming_state());
-        let mut requests = HashMap::from([("req-1".to_string(), state)]);
+        let mut requests = HashMap::from([(RequestId::named("req-1"), state)]);
         let last = pieces.len() - 1;
         for (i, text) in pieces.iter().enumerate() {
             let outputs = vec![EngineCoreOutput {
-                request_id: "req-1".to_string(),
+                request_id: RequestId::named("req-1"),
                 new_token_ids: vec![20 + i as u32],
                 finish_reason: (i == last).then_some(FinishReason::Length),
                 stop_reason: None,
@@ -9006,11 +8990,11 @@ pub(crate) mod test_support {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut state = super::tests::make_test_request_state(Some(tx));
         configure(&mut state);
-        let mut requests = HashMap::from([("req-1".to_string(), state)]);
+        let mut requests = HashMap::from([(RequestId::named("req-1"), state)]);
         let last = pieces.len() - 1;
         for (i, (ids, text)) in pieces.into_iter().enumerate() {
             let outputs = vec![EngineCoreOutput {
-                request_id: "req-1".to_string(),
+                request_id: RequestId::named("req-1"),
                 new_token_ids: ids,
                 finish_reason: (i == last).then_some(finish),
                 stop_reason: None,

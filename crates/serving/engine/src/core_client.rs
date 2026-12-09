@@ -8,7 +8,7 @@
 //!
 //! Port of: `vllm/v1/engine/core_client.py`
 
-use scratchy_core_common::{EngineCoreOutputs, EngineCoreRequest, Request};
+use scratchy_core_common::{EngineCoreOutputs, EngineCoreRequest, Request, RequestId};
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 use scratchy_serving_transport::messages::PauseMode;
 use tracing::info;
@@ -39,7 +39,7 @@ pub trait EngineCoreClient {
     fn add_request(&mut self, request: EngineCoreRequest) -> EngineResult<()>;
 
     /// Abort requests by ID.
-    fn abort_requests(&mut self, request_ids: &[String]) -> EngineResult<()>;
+    fn abort_requests(&mut self, request_ids: &[RequestId]) -> EngineResult<()>;
 
     /// Abort all currently running requests.
     ///
@@ -114,7 +114,7 @@ pub trait EngineCoreClient {
     /// ([`EngineCore::abandon_step`]). Returns every request aborted. No default: the server's
     /// step loop aborts a failed step's requests through it alone, so a client that took the
     /// executor and kept a no-op here would leave them running.
-    fn abandon_step(&mut self, sched: &SchedulerOutput) -> Vec<String>;
+    fn abandon_step(&mut self, sched: &SchedulerOutput) -> Vec<RequestId>;
 
     /// Whether async scheduling is enabled on the underlying engine.
     fn async_scheduling(&self) -> bool {
@@ -603,7 +603,7 @@ impl EngineCoreClient for InprocClient {
         self.convert_and_add(request)
     }
 
-    fn abort_requests(&mut self, request_ids: &[String]) -> EngineResult<()> {
+    fn abort_requests(&mut self, request_ids: &[RequestId]) -> EngineResult<()> {
         self.engine.abort_requests(request_ids);
         Ok(())
     }
@@ -679,7 +679,7 @@ impl EngineCoreClient for InprocClient {
         Ok(self.engine.schedule_next())
     }
 
-    fn abandon_step(&mut self, sched: &SchedulerOutput) -> Vec<String> {
+    fn abandon_step(&mut self, sched: &SchedulerOutput) -> Vec<RequestId> {
         self.engine.abandon_step(sched)
     }
 
@@ -727,7 +727,7 @@ mod tests {
 
     fn make_ec_request(id: &str, num_tokens: usize) -> EngineCoreRequest {
         EngineCoreRequest {
-            request_id: id.to_string(),
+            request_id: RequestId::named(id),
             prompt_token_ids: Some((0..num_tokens as u32).collect()),
             sampling_params: Some(SamplingParams {
                 max_tokens: Some(16),
@@ -791,7 +791,7 @@ mod tests {
         client.add_request(make_ec_request("req-1", 10)).unwrap();
         client.add_request(make_ec_request("req-2", 10)).unwrap();
 
-        client.abort_requests(&["req-1".to_string()]).unwrap();
+        client.abort_requests(&[RequestId::named("req-1")]).unwrap();
 
         assert_eq!(client.engine().num_unfinished_requests(), 1);
     }
@@ -903,7 +903,7 @@ mod tests {
                 ));
             }
             let mut output = self.inner.execute_model(sched)?;
-            let drafts = sched.draft_req_ids.iter().map(|r| (r.clone(), vec![7, 8]));
+            let drafts = sched.draft_req_ids.iter().map(|&r| (r, vec![7, 8]));
             output.draft_token_ids = Some(drafts.collect());
             Ok(output)
         }
