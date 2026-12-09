@@ -58,7 +58,7 @@ pub(crate) struct DecodeScratch {
 /// THE STEP EXIT'S BUFFERS, kept across steps: the schedule's request order and each request's
 /// sampled token as the step lays them, and the output the engine handed back
 /// ([`Worker::recycle_output`]) — refilled in place by whichever exit the step takes
-/// ([`ModelRunnerOutput::refill_ordered`], [`ModelRunnerOutput::rearm_deferred`]).
+/// ([`ModelRunnerOutput::refill_ordered`], [`ModelRunnerOutput::rearm_landed`]).
 #[derive(Default)]
 pub(crate) struct ExitScratch {
     order: Vec<RequestId>,
@@ -253,7 +253,8 @@ impl Worker for SpyreWorker {
         // ⛔ AND A DRAIN CAN OUTLIVE ITS REQUEST. A request that finishes by EOS on one step has the
         // next step already in flight; the schedule after names it in `finished_req_ids`, so the
         // cleanup below drops it before that step is drained. The drain skips a gone request's
-        // bookkeeping (`collect_rows`), and fills every step's cell whatever the collect did.
+        // bookkeeping (`drain_one`), and lands or fails every step's piece whatever the collect
+        // did.
         // ⭐ THE ENTRY ROW: what this schedule found — steps still uncollected when it
         // arrived. The pre-schedule's worker-side proof: a Step landing on an
         // uncollected one is a pipeline; entry 0 at every decode step is the starved
@@ -299,12 +300,15 @@ impl Worker for SpyreWorker {
         order.clear();
         let mut sampled = std::mem::take(&mut self.exit.sampled);
         sampled.clear();
-        // ⭐ §3.3 — THE STEP'S OWED ANSWERS: one row per request this schedule owes a token
-        // (a prompt's final pick, a wave's finishing tail, a decode batch's rows — mixed
-        // steps alike). Each names its piece's cell and its pick of it; the step's exit —
-        // the deferred output, or the in-call drain through the same pop — fills them.
+        // ⭐ §3.3 — THE STEP'S ANSWER: every piece this schedule submits (a prompt's final
+        // pick, a wave's tails, a decode batch — mixed steps alike) is owed on it, and its
+        // drain lands the piece's tokens at the rows `owe_piece` laid; the step's exit — the
+        // deferred output, or the in-call drain through the same pop — reads it. `owes`: some
+        // piece owes the step a token.
         #[cfg(feature = "spyre-hw")]
-        let mut owed_rows: Vec<OwedRow> = Vec::new();
+        let answer = self.answers.open();
+        #[cfg(feature = "spyre-hw")]
+        let mut owes = false;
 
         // New requests = (chunked) prefill: register the prompt + empty KV cache.
         //
@@ -407,13 +411,15 @@ impl Worker for SpyreWorker {
                 #[cfg(not(feature = "spyre-hw"))]
                 StepPick::Token(tok) => sampled.push(Some(tok)),
                 #[cfg(feature = "spyre-hw")]
-                StepPick::Owed(piece) => crate::card::exec::owe_piece(
-                    &mut self.in_flight,
-                    &mut owed_rows,
-                    &mut order,
-                    &mut sampled,
-                    *piece,
-                ),
+                StepPick::Owed(piece) => {
+                    owes |= crate::card::exec::owe_piece(
+                        &mut self.in_flight,
+                        &answer,
+                        &mut order,
+                        &mut sampled,
+                        *piece,
+                    )
+                }
             }
         }
 
@@ -531,14 +537,14 @@ impl Worker for SpyreWorker {
                 }
                 if let Some(piece) = piece {
                     // ⭐ THE WAVE'S PICKS ARE OWED: the piece rides the queue and each
-                    // finishing tail's row names its window's pick of the piece's cell.
+                    // finishing tail's row takes its window's pick when the piece lands.
                     // The door lays the rows from the piece's OWN slots — minted at
                     // submit by the launch's width, tail `r` riding window `r` — so
                     // the exit never mints a second count; a mid-prompt tail owes
                     // nothing, its answer stays `None`.
-                    crate::card::exec::owe_piece(
+                    owes |= crate::card::exec::owe_piece(
                         &mut self.in_flight,
-                        &mut owed_rows,
+                        &answer,
                         &mut order,
                         &mut sampled,
                         piece,
@@ -564,13 +570,15 @@ impl Worker for SpyreWorker {
                     #[cfg(not(feature = "spyre-hw"))]
                     StepPick::Token(tok) => sampled.push(Some(tok)),
                     #[cfg(feature = "spyre-hw")]
-                    StepPick::Owed(piece) => crate::card::exec::owe_piece(
-                        &mut self.in_flight,
-                        &mut owed_rows,
-                        &mut order,
-                        &mut sampled,
-                        *piece,
-                    ),
+                    StepPick::Owed(piece) => {
+                        owes |= crate::card::exec::owe_piece(
+                            &mut self.in_flight,
+                            &answer,
+                            &mut order,
+                            &mut sampled,
+                            *piece,
+                        )
+                    }
                 }
             }
             // ⛔ `waved` STAYS SET: every gathered tail ran above — packed or solo — and the
@@ -689,7 +697,7 @@ impl Worker for SpyreWorker {
                     scratchy_serving_worker::step_segs::record_drain(
                         scratchy_serving_worker::step_segs::DrainSite::Churn,
                     );
-                    Self::drain_one(infl, model, requests, input_batch)?;
+                    Self::drain_one(infl, model, requests, input_batch, &mut self.drain)?;
                 }
             }
             if let Some(ri) = rung {
@@ -723,7 +731,7 @@ impl Worker for SpyreWorker {
                         scratchy_serving_worker::step_segs::record_drain(
                             scratchy_serving_worker::step_segs::DrainSite::Churn,
                         );
-                        Self::drain_one(infl, model, requests, input_batch)?;
+                        Self::drain_one(infl, model, requests, input_batch, &mut self.drain)?;
                     }
                 }
                 // ⭐ STAGED AFTER ANY DRAIN: the churn drain above takes `&mut model` (the
@@ -817,12 +825,15 @@ impl Worker for SpyreWorker {
                 // laid), paired with the live requests here — total and complete
                 // because `run_card_launch` refused a live count past the rung's
                 // width, so every live row meets a slot. ONE mint: the drain's rows
-                // and the exit's laid rows both consume this list.
-                let laid: Vec<(RequestId, crate::card::exec::SeatSlot)> = decode_ids
-                    .iter()
-                    .zip(sub.slots())
-                    .map(|(&(id, _start), slot)| (id, slot))
-                    .collect();
+                // and the exit's laid rows both consume this list, laid into the
+                // buffer a drained decode piece handed back.
+                let mut laid = self.drain.batch_rows();
+                laid.extend(
+                    decode_ids
+                        .iter()
+                        .zip(sub.slots())
+                        .map(|(&(id, _start), slot)| (id, slot)),
+                );
                 // ⭐ THE KV HISTORY AT SUBMIT (c4b) — ONE RULE FOR EVERY KIND OF STEP: the
                 // pool count a step reached is a position fact the host knew when it
                 // launched, written here, read by the next step's geometry before any
@@ -830,18 +841,17 @@ impl Worker for SpyreWorker {
                 for &(id, start) in decode_ids.iter() {
                     input_batch.set_tokens_in_pool(id, start + 1);
                 }
-                // The row is OWED: its pick parks on the piece's cell until a drain
-                // fills it, and the step's exit — the deferred output, or the in-call
-                // drain through the same pop — carries it into the output. The pick's
-                // bookkeeping (push_generated) runs at that drain; the door only lays
-                // the rows, from the piece's own slots.
-                crate::card::exec::owe_piece(
+                // The row is OWED: its pick lands on the step's answer when a drain
+                // collects the piece, and the step's exit — the deferred output, or
+                // the in-call drain through the same pop — carries it into the output.
+                // The pick's bookkeeping (push_generated) runs at that drain; the door
+                // only lays the rows, from the piece's own slots.
+                owes |= crate::card::exec::owe_piece(
                     &mut self.in_flight,
-                    &mut owed_rows,
+                    &answer,
                     &mut order,
                     &mut sampled,
                     InFlightStep {
-                        cell: scratchy_serving_engine::executor::DrainCell::new(),
                         sub,
                         seat: crate::card::types::StepSeat::Decode(ri),
                         owed: crate::card::exec::Owed::Decode { rows: laid },
@@ -886,52 +896,42 @@ impl Worker for SpyreWorker {
                 #[cfg(not(feature = "spyre-hw"))]
                 StepPick::Token(tok) => sampled.push(Some(tok)),
                 #[cfg(feature = "spyre-hw")]
-                StepPick::Owed(piece) => crate::card::exec::owe_piece(
-                    &mut self.in_flight,
-                    &mut owed_rows,
-                    &mut order,
-                    &mut sampled,
-                    *piece,
-                ),
+                StepPick::Owed(piece) => {
+                    owes |= crate::card::exec::owe_piece(
+                        &mut self.in_flight,
+                        &answer,
+                        &mut order,
+                        &mut sampled,
+                        *piece,
+                    )
+                }
             }
         }
         // ⭐ #32 (c5) — THE EXIT IS THE ONE PLACE THAT DECIDES WHERE THE DRAIN RUNS. Every
         // submitted step of this schedule is queued — a decode batch, a prompt's final chunk,
-        // a wave, ANY MIX, in submission order — each with its owed rows laid above. A driver
-        // whose engine handed down a drain door gives the whole queue to it: the output
-        // defers, carrying only the owing requests (the resolver answers row by row), and its
-        // resolver knocks, THEN waits — in that order, because a resolver that waited first
-        // would block the one thread that can fill the cells.
+        // a wave, ANY MIX, in submission order — each owed on the step's answer, its rows laid
+        // above. A driver whose engine handed down a drain door gives the whole queue to it:
+        // the output defers, carrying the step's landed tokens, and its resolve knocks, THEN
+        // waits — in that order, because a resolve that waited first would block the one
+        // thread that can land the pieces.
         #[cfg(feature = "spyre-hw")]
-        if !owed_rows.is_empty() {
+        if owes {
             if let Some(door) = self.drain_door.clone() {
-                // The knock names the LAST row's cell, so the drain pops every older piece on
-                // the way to it — submission order, one pop, one path.
-                // The output carries the schedule's whole order, as the in-call exit's does: a row
-                // that owes nothing (a prefill chunk, a mid-prompt tail) stays empty, and each owed
-                // row takes its token at its own index.
-                let last = owed_rows
-                    .last()
-                    .expect("checked non-empty")
-                    .cell
-                    .knock_cell();
-                let rows = owed_rows;
-                let resolver = move |out: &mut [Vec<u32>]| -> Result<(), String> {
-                    door.knock(last.clone()).map_err(|e| e.to_string())?;
-                    for r in &rows {
-                        out[r.index].push(r.token()?);
-                    }
-                    Ok(())
-                };
+                // The knock names the step's answer, owed by this schedule's newest piece, so
+                // the drain pops every older piece on the way to it — submission order, one
+                // pop, one path. The output carries the schedule's whole order, as the in-call
+                // exit's does: a row that owes nothing (a prefill chunk, a mid-prompt tail)
+                // stays empty, and each owed row takes its token at its own index.
+                let landed = answer.defer(door);
                 scratchy_serving_worker::step_segs::record_exit(
                     scratchy_serving_worker::step_segs::ExitSite::Deferred,
                 );
                 return Ok(self.exit.exit(order, sampled, |out, order, _| {
-                    out.rearm_deferred(order.iter().copied(), Box::new(resolver))
+                    out.rearm_landed(order.iter().copied(), landed)
                 }));
             }
             // NO DRAIN DOOR — a synchronous driver: drain the queue right here, through the
-            // SAME pop the knock takes, then read the cells.
+            // SAME pop the knock takes, then read the step's answer.
             //
             // ⛔ IN SUBMISSION ORDER. The step before this one may still be in flight (a stable
             // seating submits at depth 2), and each drain appends its pick to the request's
@@ -946,11 +946,9 @@ impl Worker for SpyreWorker {
                 scratchy_serving_worker::step_segs::record_drain(
                     scratchy_serving_worker::step_segs::DrainSite::Exit,
                 );
-                Self::drain_one(infl, model, requests, input_batch)?;
+                Self::drain_one(infl, model, requests, input_batch, &mut self.drain)?;
             }
-            for row in &owed_rows {
-                sampled[row.index] = Some(row.token().map_err(werr)?);
-            }
+            answer.take_into(&mut sampled).map_err(werr)?;
         } else {
             // Nothing owed: the schedule's rows all answer in the output itself.
             #[cfg(feature = "spyre-hw")]
@@ -978,13 +976,15 @@ impl Worker for SpyreWorker {
             );
             match self.model.as_mut() {
                 Some(model) => {
-                    let _ = Self::drain_one(infl, model, &mut self.requests, &mut self.input_batch);
+                    let _ = Self::drain_one(
+                        infl,
+                        model,
+                        &self.requests,
+                        &mut self.input_batch,
+                        &mut self.drain,
+                    );
                 }
-                None => infl
-                    .cell
-                    .fill(Err(scratchy_serving_engine::error::EngineError::Executor(
-                        "shutdown: the model was dropped before this step landed".into(),
-                    ))),
+                None => infl.fail("shutdown: the model was dropped before this step landed"),
             }
         }
         self.is_shutdown = true;
@@ -1042,23 +1042,24 @@ impl Worker for SpyreWorker {
                 return false;
             }
             let Some(model) = self.model.as_mut() else {
-                let e = scratchy_serving_engine::error::EngineError::Executor(
+                infl.fail("drain: the model is not loaded");
+                cell.fill_err(scratchy_serving_engine::error::EngineError::Executor(
                     "drain: the model is not loaded".into(),
-                );
-                infl.cell
-                    .fill(Err(scratchy_serving_engine::error::EngineError::Executor(
-                        "drain: the model is not loaded".into(),
-                    )));
-                cell.fill_err(e);
+                ));
                 return true;
             };
             // (the knock's own drain — the site tag records before the collect runs)
             scratchy_serving_worker::step_segs::record_drain(
                 scratchy_serving_worker::step_segs::DrainSite::Knock,
             );
-            if let Err(e) = Self::drain_one(infl, model, &mut self.requests, &mut self.input_batch)
-            {
-                // The step's own cell carries its error to its resolver. A failed collect
+            if let Err(e) = Self::drain_one(
+                infl,
+                model,
+                &self.requests,
+                &mut self.input_batch,
+                &mut self.drain,
+            ) {
+                // The step's own answer carries its error to its resolver. A failed collect
                 // leaves the stream sticky-dead, so every later step fails the same way —
                 // stop, and answer the knocked step with that failure: a knock that returns with
                 // its cell unfilled parks its resolver forever.

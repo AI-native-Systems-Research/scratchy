@@ -368,23 +368,25 @@ pub(crate) fn decode_idx_stick(
     rows: usize,
     idx_row_words: usize,
     vocab: usize,
-) -> ExecutorResult<Vec<u32>> {
+    picks: &mut Vec<u32>,
+) -> ExecutorResult<()> {
     // The idx stick's own format decides the stride — the same law every device
     // tensor's host-side address takes (`dev_off_stk`), never a guessed row pitch.
     // Words are read STRAIGHT off the landed bytes — no intermediate word buffer,
-    // the same zero-alloc law the visitor door that hands these bytes in obeys.
+    // the same zero-alloc law the visitor door that hands these bytes in obeys —
+    // into `picks`, emptied first: one token per row.
     let stk = <ktir_superdsc::superdsc_opspec::SenUint32 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK
         as usize;
-    (0..rows)
-        .map(|r| {
-            let off =
-                ktir_superdsc::sdsc_abstract::dev_off_stk(&[rows, idx_row_words], 1, &[r, 0], stk);
-            let word = bytes
-                .get(off * 4..off * 4 + 4)
-                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-            token_of_idx_word(r, word.unwrap_or(-1), vocab)
-        })
-        .collect()
+    picks.clear();
+    for r in 0..rows {
+        let off =
+            ktir_superdsc::sdsc_abstract::dev_off_stk(&[rows, idx_row_words], 1, &[r, 0], stk);
+        let word = bytes
+            .get(off * 4..off * 4 + 4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        picks.push(token_of_idx_word(r, word.unwrap_or(-1), vocab)?);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -419,19 +421,20 @@ mod idx_stick_tests {
     fn the_readback_refuses_the_all_nan_sentinel_and_passes_a_real_pick() {
         let vocab = 49155u32;
         let v = vocab as usize;
-        assert_eq!(
-            decode_idx_stick(&stick(&[12358, 0]), 2, ROW_WORDS, v).expect("two real picks"),
-            vec![12358, 0]
-        );
+        // The buffer holds the previous step's picks: the decode answers only this one's.
+        let mut out = vec![7, 7, 7];
+        decode_idx_stick(&stick(&[12358, 0]), 2, ROW_WORDS, v, &mut out).expect("two real picks");
+        assert_eq!(out, [12358, 0]);
         for picks in [
             vec![sample_sentinel(vocab)],
             vec![12358, sample_sentinel(vocab)],
         ] {
-            let err = decode_idx_stick(&stick(&picks), picks.len(), ROW_WORDS, v)
+            let err = decode_idx_stick(&stick(&picks), picks.len(), ROW_WORDS, v, &mut out)
                 .expect_err("the sentinel is never a token");
             assert!(err.to_string().contains("all-NaN sentinel:"), "{err}");
         }
-        let err = decode_idx_stick(&stick(&[vocab]), 1, ROW_WORDS, v).expect_err("past the vocab");
+        let err = decode_idx_stick(&stick(&[vocab]), 1, ROW_WORDS, v, &mut out)
+            .expect_err("past the vocab");
         assert!(
             err.to_string().contains("not the all-NaN sentinel"),
             "{err}"

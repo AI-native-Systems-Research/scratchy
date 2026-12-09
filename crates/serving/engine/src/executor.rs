@@ -26,41 +26,249 @@ use crate::error::EngineResult;
 // ModelRunnerOutput
 // ---------------------------------------------------------------------------
 
-/// ⭐ #32 (C) — ONE DEFERRED STEP'S ANSWER CELL: filled by the drain that owns
-/// the step ([`crate::core_client::DrainDoor`]'s knock → the executor thread's
-/// `drain_knock` pump), waited on by the resolver the deferred output carries.
+/// ⭐ #32 (C) — ONE DEFERRED STEP'S ANSWER: the tokens the drain lands for each
+/// piece of the step ([`OwedPiece::land`], from the executor thread's
+/// `drain_knock` pump answering a [`crate::core_client::DrainDoor`] knock),
+/// waited on by the step's output ([`LandedTokens::resolve`]) — or read in the
+/// call when nothing defers the step ([`OpenStep::take_into`]).
 ///
-/// `fill` is ONE-WAY and single-shot — the double fill is an assert, because
-/// two drains taking one step is a queue-law violation, not a load-bearing
-/// race to paper over. `wait` parks until the fill; the resolver that knocks
-/// and then waits is the deadlock fix's own order (a resolver that WAITED
-/// first would block the one thread that can fill the cell).
+/// ⭐ THE ANSWER IS THE STEP'S, NOT ONE PIECE'S. A step's pieces — a decode
+/// batch, a prompt's final chunk, a wave of tails — each land their own rows of
+/// the step's output, and the step is answered once its last owed piece has
+/// landed, or once one has failed. A piece lands once BY OWNERSHIP: its
+/// [`OwedPiece`] is moved into the landing, and one dropped unlanded fails its
+/// step, so no reader can park on a piece nobody will collect.
 ///
-/// ⭐ THE ANSWER IS EVERY ROW'S, NOT THE FIRST READER'S. One cell serves a
-/// whole step's owed rows — a wave of k tails, a decode batch of k requests —
-/// and the knock loop's `is_filled` polls the same fill, so the read must not
-/// consume: the answer is held behind an [`Arc`] and `wait` hands out shares.
-/// A consuming wait made the second row of a multi-row piece park on an
-/// emptied cell forever (serve c4: the wave's row 0 took the answer, row 1
-/// hung), and made a consumed cell read unfilled to the knock loop, which
-/// then drained an empty queue and errored the parked row ("the in-flight
-/// queue emptied before this step landed"). One answer, many readers — the
-/// type says so; a consuming read is unrepresentable.
-#[derive(Clone)]
-pub struct DrainCell<T>(std::sync::Arc<DrainCellInner<T>>);
-
-struct DrainCellInner<T> {
-    filled: std::sync::Mutex<Option<std::sync::Arc<EngineResult<T>>>>,
-    cv: std::sync::Condvar,
+/// The resolver knocks, then waits — the deadlock fix's own order (a resolver
+/// that WAITED first would block the one thread that can land the step).
+pub struct StepAnswer {
+    state: std::sync::Mutex<AnswerState>,
+    landed: std::sync::Condvar,
 }
 
-/// ⭐ THE KNOCK'S OWN VIEW OF A CELL — the one surface the knock protocol
-/// needs: has this step's answer landed ([`drain_knock`]'s harvest), and can
-/// the knock fail it when the step behind it cannot be answered. The cell's
-/// PAYLOAD is the worker's own typed answer (`DrainCell<T>` — a target's
-/// typed picks); the knock never reads it, so the cell a resolver knocks
-/// with and the pump polls is this trait, not the payload: any step's
-/// answer rides the same protocol whatever its type.
+/// A step's answer as it stands.
+struct AnswerState {
+    /// One token per row of the step's output, in its order — `None` for a row
+    /// no piece answers (a prompt's middle chunk).
+    tokens: Vec<Option<u32>>,
+    /// The pieces owed and not yet landed.
+    owed: usize,
+    /// The first failure among the step's pieces.
+    failed: Option<String>,
+}
+
+impl AnswerState {
+    /// The step is answered: every owed piece landed, or one failed.
+    fn answered(&self) -> bool {
+        self.owed == 0 || self.failed.is_some()
+    }
+
+    /// The answer laid into `rows` by `lay` (the output's rows, or the in-call
+    /// exit's sampled list), or the step's failure.
+    fn read(&self, lay: impl FnOnce(&[Option<u32>])) -> Result<(), String> {
+        match &self.failed {
+            Some(e) => Err(e.clone()),
+            None => {
+                lay(&self.tokens);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl StepAnswer {
+    fn unanswered() -> Self {
+        Self {
+            state: std::sync::Mutex::new(AnswerState {
+                tokens: Vec::new(),
+                owed: 0,
+                failed: None,
+            }),
+            landed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// The answer's lock. Every critical section writes whole plain fields, so a guard poisoned by
+    /// a panic elsewhere on its thread still holds a whole state.
+    fn lock(&self) -> std::sync::MutexGuard<'_, AnswerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Park until the step is answered, then `read` it.
+    fn wait<R>(&self, read: impl FnOnce(&AnswerState) -> R) -> R {
+        let mut s = self.lock();
+        while !s.answered() {
+            s = self
+                .landed
+                .wait(s)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        read(&s)
+    }
+
+    /// Settle one owed piece: its rows' tokens, or its failure.
+    fn settle(&self, landing: Result<&mut dyn Iterator<Item = (usize, u32)>, String>) {
+        let mut s = self.lock();
+        match landing {
+            Ok(rows) => {
+                for (row, token) in rows {
+                    if s.tokens.len() <= row {
+                        s.tokens.resize(row + 1, None);
+                    }
+                    s.tokens[row] = Some(token);
+                }
+            }
+            Err(e) => {
+                s.failed.get_or_insert(e);
+            }
+        }
+        s.owed -= 1;
+        drop(s);
+        self.landed.notify_all();
+    }
+}
+
+/// ⭐ A DEFERRING WORKER'S STEP ANSWERS, kept for the worker's life. Every step
+/// it runs opens one ([`Self::open`]): an answer nobody else holds any more —
+/// its step's output resolved or dropped, every piece of it landed — is
+/// re-armed in place, so from its second step on a worker answers into its
+/// own cells and token rows, never a fresh allocation. The executor thread
+/// owns this list; a reader holds only its own step's answer.
+#[derive(Default)]
+pub struct StepAnswers {
+    answers: Vec<std::sync::Arc<StepAnswer>>,
+}
+
+impl StepAnswers {
+    /// Open the next step's answer: no piece owed yet, no token laid.
+    pub fn open(&mut self) -> OpenStep {
+        for held in &mut self.answers {
+            // Only this list holds it: no output waits on it and no piece can land on it.
+            if let Some(free) = std::sync::Arc::get_mut(held) {
+                let s = free
+                    .state
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.tokens.clear();
+                s.owed = 0;
+                s.failed = None;
+                return OpenStep {
+                    answer: held.clone(),
+                };
+            }
+        }
+        let answer = std::sync::Arc::new(StepAnswer::unanswered());
+        self.answers.push(answer.clone());
+        OpenStep { answer }
+    }
+}
+
+/// ⭐ A STEP BEING RUN, its answer open for the pieces it owes ([`Self::owe`]).
+/// Its exit says who reads the answer: the step's output ([`Self::defer`]), the
+/// call itself ([`Self::take_into`]), or nobody (a step that owes no token
+/// drops it).
+pub struct OpenStep {
+    answer: std::sync::Arc<StepAnswer>,
+}
+
+impl OpenStep {
+    /// One more piece for the drain to land: the rows it answers are its own.
+    pub fn owe(&self) -> OwedPiece {
+        self.answer.lock().owed += 1;
+        OwedPiece {
+            answer: Some(self.answer.clone()),
+        }
+    }
+
+    /// The step defers: its output waits the landing its resolver knocks for through `door`.
+    pub fn defer(self, door: crate::core_client::DrainDoor) -> LandedTokens {
+        LandedTokens {
+            answer: self.answer,
+            door,
+        }
+    }
+
+    /// The step answers in the call, its pieces drained already: each landed token laid at
+    /// its row of `sampled`. `Err`: a piece failed.
+    pub fn take_into(self, sampled: &mut [Option<u32>]) -> Result<(), String> {
+        self.answer.wait(|s| {
+            s.read(|tokens| {
+                for (slot, token) in sampled.iter_mut().zip(tokens) {
+                    if token.is_some() {
+                        *slot = *token;
+                    }
+                }
+            })
+        })
+    }
+}
+
+/// ⭐ ONE PIECE OF A STEP, OWED: what the drain that collects the piece lands
+/// ([`Self::land`]) or fails ([`Self::fail`]) — once, by ownership. A piece
+/// dropped unsettled (a queue torn down under it) fails its step, so the step's
+/// reader is answered either way.
+pub struct OwedPiece {
+    answer: Option<std::sync::Arc<StepAnswer>>,
+}
+
+impl OwedPiece {
+    /// The piece's tokens, each at its row of the step's output.
+    pub fn land(mut self, rows: impl IntoIterator<Item = (usize, u32)>) {
+        if let Some(answer) = self.answer.take() {
+            answer.settle(Ok(&mut rows.into_iter()));
+        }
+    }
+
+    /// The piece failed: so does its step.
+    pub fn fail(mut self, e: impl std::fmt::Display) {
+        if let Some(answer) = self.answer.take() {
+            answer.settle(Err(e.to_string()));
+        }
+    }
+}
+
+impl Drop for OwedPiece {
+    fn drop(&mut self) {
+        if let Some(answer) = self.answer.take() {
+            answer.settle(Err(
+                "a piece of this step was dropped before a drain collected it".into(),
+            ));
+        }
+    }
+}
+
+/// ⭐ A DEFERRED STEP'S TOKENS, landed by its worker's drain: what a deferred
+/// output carries ([`ModelRunnerOutput::rearm_landed`]). Resolving it knocks
+/// the drain door for the step, then waits the landing.
+pub struct LandedTokens {
+    answer: std::sync::Arc<StepAnswer>,
+    door: crate::core_client::DrainDoor,
+}
+
+impl LandedTokens {
+    /// Knock for the step, wait for it to land, and lay each row's token into `rows` (the
+    /// output's rows, in its order). `Err`: the executor thread is gone, or a piece failed.
+    pub fn resolve(self, rows: &mut [Vec<u32>]) -> Result<(), String> {
+        self.door
+            .knock(self.answer.clone())
+            .map_err(|e| e.to_string())?;
+        self.answer.wait(|s| {
+            s.read(|tokens| {
+                for (row, token) in rows.iter_mut().zip(tokens) {
+                    row.extend(*token);
+                }
+            })
+        })
+    }
+}
+
+/// ⭐ THE KNOCK'S OWN VIEW OF A STEP — the one surface the knock protocol
+/// needs: has the step it was knocked for been answered ([`drain_knock`]'s
+/// harvest), and can the knock fail it when the step cannot be answered. The
+/// knock never reads the answer itself, so what a resolver knocks with and the
+/// pump polls is this trait, not the tokens.
 pub trait KnockCell: Send + Sync {
     /// Has this cell been filled? The knock loop's own ask — it drains only
     /// while the step it was knocked for is unanswered.
@@ -73,82 +281,16 @@ pub trait KnockCell: Send + Sync {
     fn fill_err(&self, e: crate::error::EngineError);
 }
 
-impl<T> DrainCellInner<T> {
-    fn fill(&self, tokens: EngineResult<T>) {
-        let mut g = self.filled.lock().unwrap();
-        assert!(
-            g.is_none(),
-            "a deferred step's DrainCell was filled twice — two drains took one step"
-        );
-        *g = Some(std::sync::Arc::new(tokens));
-        self.cv.notify_all();
-    }
-
+impl KnockCell for StepAnswer {
     fn is_filled(&self) -> bool {
-        self.filled.lock().unwrap().is_some()
-    }
-}
-
-impl<T: Send + Sync> KnockCell for DrainCellInner<T> {
-    fn is_filled(&self) -> bool {
-        DrainCellInner::is_filled(self)
+        self.lock().answered()
     }
 
     fn fill_err(&self, e: crate::error::EngineError) {
-        self.fill(Err(e))
-    }
-}
-
-impl<T> DrainCell<T> {
-    pub fn new() -> Self {
-        Self(std::sync::Arc::new(DrainCellInner {
-            filled: std::sync::Mutex::new(None),
-            cv: std::sync::Condvar::new(),
-        }))
-    }
-
-    /// The knock's handle on this cell ([`KnockCell`]): a share of the cell itself, so a step's
-    /// cell is one allocation however many knocks name it.
-    pub fn knock_cell(&self) -> std::sync::Arc<dyn KnockCell>
-    where
-        T: Send + Sync + 'static,
-    {
-        self.0.clone()
-    }
-
-    /// Fill the cell — once. The double fill panics by design: the drain's
-    /// pop is the single authority over which drain owns a step, so a second
-    /// fill means two drains took one step and one of them lied.
-    pub fn fill(&self, tokens: EngineResult<T>) {
-        self.0.fill(tokens)
-    }
-
-    /// Has this cell been filled? A cell stays filled through every read:
-    /// the answer is the rows' to share, not the first reader's to take.
-    pub fn is_filled(&self) -> bool {
-        self.0.is_filled()
-    }
-
-    /// Park until the fill, then a share of the answer. Every row of the
-    /// step waits this one cell, so the share — not the answer itself — is
-    /// what a reader takes; the latch stays set for the rows behind it and
-    /// for the knock loop's poll. A cell that was filled with an error hands
-    /// that error to every row — the resolver surfaces it as the deferred
-    /// output's own failure, never as a hang.
-    pub fn wait(&self) -> std::sync::Arc<EngineResult<T>> {
-        let mut g = self.0.filled.lock().unwrap();
-        loop {
-            if let Some(t) = g.clone() {
-                return t;
-            }
-            g = self.0.cv.wait(g).unwrap();
-        }
-    }
-}
-
-impl<T> Default for DrainCell<T> {
-    fn default() -> Self {
-        Self::new()
+        let mut s = self.lock();
+        s.failed.get_or_insert_with(|| e.to_string());
+        drop(s);
+        self.landed.notify_all();
     }
 }
 
@@ -252,8 +394,8 @@ pub struct ModelRunnerOutput {
 }
 
 /// A deferred step's tokens once its device work is done, written into the output's own rows: one
-/// empty row per request, in `req_ids` order, laid when the output was armed
-/// ([`ModelRunnerOutput::rearm_deferred`]), each taking that request's token. `Err` if that work
+/// empty row per request, in `req_ids` order, laid when the output was built
+/// ([`ModelRunnerOutput::deferred`]), each taking that request's token. `Err` if that work
 /// failed.
 pub type D2hResolver = Box<dyn FnOnce(&mut [Vec<u32>]) -> Result<(), String> + Send>;
 
@@ -273,7 +415,10 @@ pub type SpecResolver =
 
 /// How a deferred output resolves.
 pub enum D2hResolve {
+    /// Its resolver reads the step's tokens back itself.
     Tokens(D2hResolver),
+    /// Its worker's drain lands the step's tokens; resolving knocks for them and waits.
+    Landed(LandedTokens),
     Speculative(SpecResolver),
 }
 
@@ -320,6 +465,7 @@ impl ModelRunnerOutput {
         match self.d2h_resolver.take() {
             None => {}
             Some(D2hResolve::Tokens(resolver)) => resolver(&mut self.sampled_token_ids)?,
+            Some(D2hResolve::Landed(landed)) => landed.resolve(&mut self.sampled_token_ids)?,
             Some(D2hResolve::Speculative(resolver)) => {
                 let (tokens, drafts) = resolver()?;
                 self.sampled_token_ids = tokens;
@@ -394,7 +540,8 @@ impl ModelRunnerOutput {
     /// Until resolved, every row of `sampled_token_ids` is empty.
     pub fn deferred(req_ids: Vec<RequestId>, resolver: D2hResolver) -> Self {
         let mut out = Self::empty();
-        out.rearm_deferred(req_ids, resolver);
+        out.lay(req_ids);
+        out.d2h_resolver = Some(D2hResolve::Tokens(resolver));
         out
     }
 
@@ -424,14 +571,15 @@ impl ModelRunnerOutput {
     }
 
     /// ⭐ RE-ARM A SPENT OUTPUT AS A DEFERRED ONE, in place: the rows laid empty, one per request in
-    /// `req_ids` order, for `resolver` to fill when the step is resolved ([`Self::resolve`]).
-    pub fn rearm_deferred(
+    /// `req_ids` order, for the step's drain to land when the step is resolved
+    /// ([`Self::resolve`], [`LandedTokens::resolve`]).
+    pub fn rearm_landed(
         &mut self,
         req_ids: impl IntoIterator<Item = RequestId>,
-        resolver: D2hResolver,
+        landed: LandedTokens,
     ) {
         self.lay(req_ids);
-        self.d2h_resolver = Some(D2hResolve::Tokens(resolver));
+        self.d2h_resolver = Some(D2hResolve::Landed(landed));
     }
 
     /// THE ONE LAYING OF AN OUTPUT: every field emptied, its buffers kept — named field by field, so a
@@ -527,7 +675,7 @@ pub trait Executor: Send {
 
     /// ⭐ A FINALIZED STEP'S OUTPUT, HANDED BACK: the engine is done reading it, so its buffers are
     /// the executor's to answer a later step with ([`ModelRunnerOutput::refill_ordered`],
-    /// [`ModelRunnerOutput::rearm_deferred`]). Forwarded to the worker
+    /// [`ModelRunnerOutput::rearm_landed`]). Forwarded to the worker
     /// ([`crate::worker::Worker::recycle_output`]); an executor whose worker builds each output
     /// afresh lets it drop.
     fn recycle_output(&mut self, spent: ModelRunnerOutput) {
@@ -641,8 +789,8 @@ pub trait Executor: Send {
     /// [`drain_knock`]'s pump — feeding the executor every message that arrives
     /// while the knock waits — so a queued Step's submit is never made to wait
     /// behind the collect of a step already on the card. The pop inside the
-    /// worker's drain stays the single authority, so the double-fill assert on
-    /// [`DrainCell`] is the loud boundary if two drains ever take one step.
+    /// worker's drain stays the single authority: a popped piece's
+    /// [`OwedPiece`] is moved into its landing, so no two drains can land one.
     /// Default: nothing to drain — an executor whose worker never defers has no
     /// knock to answer.
     fn drain_ready(&mut self, _cell: &std::sync::Arc<dyn KnockCell>) -> bool {
@@ -859,60 +1007,99 @@ impl Executor for NoopExecutor {
 mod tests {
     use super::*;
 
+    /// A step is answered once its LAST owed piece lands, each piece at its own rows — a row no
+    /// piece answers stays empty — and the knock reads unanswered until then.
     #[test]
-    fn test_drain_cell_answer_is_every_rows() {
-        // One cell serves a whole step's owed rows: filled once, every row's
-        // wait must hand back the same answer. A consuming wait parked the
-        // second row of a multi-row piece on an emptied cell forever (the
-        // serve c4 deadlock: a wave's row 0 took the answer, row 1 hung).
-        let cell = DrainCell::new();
-        assert!(!cell.is_filled());
-        cell.fill(Ok(vec![7, 8, 9]));
-        assert!(cell.is_filled());
-        let first = cell.wait();
-        // The latch stays set through the read — the knock loop's poll and
-        // the rows behind this one read the same answer, not an emptied cell.
-        assert!(cell.is_filled());
-        let second = cell.wait();
-        assert!(cell.is_filled());
-        assert!(matches!(&*first, Ok(v) if v.as_slice() == [7, 8, 9]));
-        assert!(matches!(&*second, Ok(v) if v.as_slice() == [7, 8, 9]));
+    fn a_step_is_answered_once_every_piece_has_landed() {
+        let mut answers = StepAnswers::default();
+        let step = answers.open();
+        let (batch, tail) = (step.owe(), step.owe());
+        let knock: std::sync::Arc<dyn KnockCell> = step.answer.clone();
+        assert!(!knock.is_filled());
+        batch.land([(0, 7), (1, 8)]);
+        assert!(!knock.is_filled(), "one piece is still owed");
+        tail.land([(3, 9)]);
+        assert!(knock.is_filled());
+        let mut sampled = [None; 4];
+        step.take_into(&mut sampled).unwrap();
+        assert_eq!(sampled, [Some(7), Some(8), None, Some(9)]);
     }
 
+    /// A piece that fails fails its step, and so does one dropped before any drain collected it:
+    /// the step's reader gets the failure, never a park on a piece nobody will land.
     #[test]
-    fn test_drain_cell_error_reaches_every_row() {
-        // A cell filled with an error hands that error to every row — the
-        // resolver surfaces it as the deferred output's own failure, never
-        // as a hang.
-        let cell: DrainCell<Vec<u32>> = DrainCell::new();
-        cell.fill(Err(crate::error::EngineError::Executor("boom".into())));
-        let first = cell.wait();
-        let second = cell.wait();
-        assert!(first.is_err());
-        assert!(second.is_err());
-        assert!(cell.is_filled());
+    fn a_failed_or_dropped_piece_fails_its_step() {
+        let mut answers = StepAnswers::default();
+        let step = answers.open();
+        let (failed, landed) = (step.owe(), step.owe());
+        failed.fail("boom");
+        landed.land([(0, 1)]);
+        let err = step.take_into(&mut [None]).unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+
+        let step = answers.open();
+        drop(step.owe());
+        let err = step.take_into(&mut [None]).unwrap_err();
+        assert!(err.contains("dropped"), "{err}");
     }
 
+    /// A deferred step's output knocks for its step FIRST, then parks until the drain lands it —
+    /// and the landing's tokens are laid into the output's own rows.
     #[test]
-    fn test_drain_cell_wait_parks_until_the_fill() {
-        // The resolver parks before the drain fills: the fill's notify must
-        // wake it, and a row that waits again behind the first reads the
-        // same answer (the share, not a take).
-        let cell: DrainCell<Vec<u32>> = DrainCell::new();
-        let parked = cell.clone();
-        let handle = std::thread::spawn(move || {
-            let answer = parked.wait();
-            match &*answer {
-                Ok(v) => Some(v.clone()),
-                Err(_) => None,
-            }
+    fn a_landed_step_knocks_then_waits_for_its_landing() {
+        let mut answers = StepAnswers::default();
+        let step = answers.open();
+        let piece = step.owe();
+        let (knocked, knock) = std::sync::mpsc::channel();
+        let door = crate::core_client::DrainDoor::from_knock(move |cell| {
+            let _ = knocked.send(cell.is_filled());
+            Ok(())
         });
-        assert!(!handle.is_finished());
+        let landed = step.defer(door);
+        let resolver = std::thread::spawn(move || {
+            let mut rows = vec![Vec::new(), Vec::new()];
+            landed.resolve(&mut rows).map(|()| rows)
+        });
+        assert!(
+            !knock.recv().unwrap(),
+            "the knock found the step unanswered"
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
-        cell.fill(Ok(vec![42]));
-        assert_eq!(handle.join().unwrap(), Some(vec![42]));
-        // The answer is still there for the rows behind the parked one.
-        assert!(matches!(&*cell.wait(), Ok(v) if v.as_slice() == [42]));
+        assert!(
+            !resolver.is_finished(),
+            "the resolver waits for the landing"
+        );
+        piece.land([(1, 42)]);
+        assert_eq!(resolver.join().unwrap().unwrap(), [vec![], vec![42]]);
+    }
+
+    /// An answer nobody holds any more is reopened in place — its cell and token rows the next
+    /// step's — while one still held (a deferred output, an owed piece) is never reused.
+    #[test]
+    fn an_answer_nobody_holds_is_reopened_in_place() {
+        let mut answers = StepAnswers::default();
+        let step = answers.open();
+        step.owe().land([(0, 5)]);
+        let mut sampled = [None];
+        step.take_into(&mut sampled).unwrap();
+        assert_eq!(sampled, [Some(5)]);
+
+        let next = answers.open();
+        assert_eq!(answers.answers.len(), 1, "the spent answer was reopened");
+        let mut sampled = [None];
+        next.take_into(&mut sampled).unwrap();
+        assert_eq!(sampled, [None], "a reopened answer starts empty");
+
+        let held = answers.open();
+        let piece = held.owe();
+        drop(held);
+        let _other = answers.open();
+        assert_eq!(
+            answers.answers.len(),
+            2,
+            "an answer an owed piece holds is not reopened"
+        );
+        piece.land([(0, 1)]);
     }
 
     #[test]

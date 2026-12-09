@@ -68,7 +68,14 @@ pub struct SpyreWorker {
     /// cannot is drained in-call through the SAME pop — the door decides WHERE the drain
     /// runs, never WHETHER the step is submitted.
     #[cfg(feature = "spyre-hw")]
-    pub(crate) in_flight: std::collections::VecDeque<InFlightStep>,
+    pub(crate) in_flight: std::collections::VecDeque<QueuedStep>,
+    /// Every step's answer, kept for the worker's life: each step opens one, and its pieces'
+    /// drains land on it ([`scratchy_serving_engine::executor::StepAnswers`]).
+    #[cfg(feature = "spyre-hw")]
+    pub(crate) answers: scratchy_serving_engine::executor::StepAnswers,
+    /// The drain's buffers, kept across steps ([`crate::card::exec::DrainScratch`]).
+    #[cfg(feature = "spyre-hw")]
+    pub(crate) drain: crate::card::exec::DrainScratch,
     /// ⭐ #32 (c4) — THE ENGINE'S DRAIN DOOR, handed down by the pipeline's `start_pipeline`.
     /// `None` on every synchronous driver (no pipelined engine thread), which is exactly the
     /// "cannot defer" case: those steps still submit and defer, then drain themselves in-call.
@@ -120,6 +127,10 @@ impl SpyreWorker {
             requests: HashMap::new(),
             #[cfg(feature = "spyre-hw")]
             in_flight: Default::default(),
+            #[cfg(feature = "spyre-hw")]
+            answers: Default::default(),
+            #[cfg(feature = "spyre-hw")]
+            drain: Default::default(),
             #[cfg(feature = "spyre-hw")]
             drain_door: None,
             #[cfg(feature = "spyre-hw")]
@@ -233,4 +244,4 @@ inventory::submit!(
 );
 
 #[cfg(feature = "spyre-hw")]
-pub(crate) use crate::card::exec::{InFlightStep, OwedRow};
+pub(crate) use crate::card::exec::{InFlightStep, QueuedStep};
