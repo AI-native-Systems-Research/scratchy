@@ -248,11 +248,8 @@ fn whole_runs(dataset: &str, pairs: &[(&str, &Model)]) -> String {
                 let at = accuracy(c).map_or_else(|| no_accuracy(c), pct);
                 Some(format!("{} {at}", e.label()))
             };
-            // The rival that scored the run: its timed cells, if any, are no square either.
-            let rival = (Engine::RIVALS.into_iter())
-                .find(|&e| !accuracy_cells(e.tasks(m), dataset).is_empty());
             let sides: Vec<String> = std::iter::once(Engine::Scratchy)
-                .chain(rival)
+                .chain(rival_of(m, dataset))
                 .filter_map(side)
                 .collect();
             (!sides.is_empty()).then(|| format!("{} on the {chip} ({})", m.stem, sides.join(", ")))
@@ -793,7 +790,9 @@ mod tests {
         };
         let m: Model = serde_json::from_value(serde_json::json!({
             "stem": "nemotron-3-super-120b-a12b", "model_id": "m", "built": true,
-            "tasks": [whole(0.63, 400)], "tasks_omlx": [whole(0.002, 9)],
+            "tasks": [whole(0.63, 400)],
+            // Its rival is the one that timed its MuSiQue cells, as the rest of the section's is.
+            "tasks_omlx": [whole(0.002, 9), {"workload": "rag", "conc": 1, "completed": 1}],
         }))
         .unwrap();
         let squared: Model = serde_json::from_value(serde_json::json!({
