@@ -2241,6 +2241,11 @@ impl OpFunc {
 }
 
 impl OpFunc {
+    /// [`OpFunc::Exx2`]'s half stick: the reduce writes E[x] at lanes `0..EXX2_HALF_STICK` of each
+    /// row's stick and E[x²] at `EXX2_HALF_STICK..2·EXX2_HALF_STICK` (the DDL's
+    /// `stick_replicated_dim_offset_elements`), and no lane past them.
+    pub const EXX2_HALF_STICK: u32 = 8;
+
     /// `matmul` for a PLAIN 2-D matmul (batch==1); `batchmatmul` for a true batched matmul
     /// (batch>1, the attention bmm). PROVEN 2026-07-07 by diffing torch-spyre's OWN generate_sdsc:
     /// for a batch=1 mm the reference emits opFuncName "matmul" with 2-D tensors ([mb,in]/[in,out]/

@@ -265,7 +265,7 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     // contract agrees independently (`semantic.py`'s `descriptor_gather` asserts an int16/int32
     // index vector; `embedding.py` declares `desc_ids` as `*i32` for exactly this reason).
     for g in &gathers {
-        let idx_dtype = param_view_dtype(node, g.index_tid);
+        let idx_dtype = param_view_dtype(node, g.index.tid());
         if idx_dtype != Some(ktir_core::dtypes::DType::I32) {
             return Err(Error {
                 stage: "layout",
@@ -275,18 +275,19 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
                      (`GatherIndexConversion.cpp:133`) and its `idx32toaddr` program splits each entry \
                      into two 16-bit halves, so a narrower index has no lowering — it is refused rather \
                      than widened behind the caller's back.",
-                    g.index_tid,
+                    g.index.tid(),
                 ),
             });
         }
     }
-    let index_tids: std::collections::BTreeSet<u32> = gathers.iter().map(|g| g.index_tid).collect();
+    let index_tids: std::collections::BTreeSet<u32> =
+        gathers.iter().map(|g| g.index.tid()).collect();
     // ⭐ A CHAINED INDEX'S TABLE IS HELD AT THE CARD'S RUN PITCH — each position's run of `scale`
     // words at `INDEX_RUN_WORDS` words (`index_run_gather` copies that much per position), so the
     // table is `positions × INDEX_RUN_WORDS` words on the card, not the program's packed run.
     let chained: std::collections::BTreeMap<u32, u32> = gathers
         .iter()
-        .filter_map(|g| g.via.map(|c| (g.index_tid, c.scale)))
+        .filter_map(|g| g.via.map(|c| (g.index.tid(), c.scale)))
         .collect();
 
     // ⭐⭐⭐ THE PARAMETERS A CONVERT DOOR SWEEPS (the β ruling, front-b-noise, auditor

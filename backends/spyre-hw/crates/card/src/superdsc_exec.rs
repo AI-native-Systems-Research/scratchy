@@ -6112,8 +6112,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// ⭐ RUN THIS SESSION'S FORWARDS IN THE OWNER'S SCRATCH — the world's arena
     /// ([`bundle::ScratchArena`]): the owner allocated its scratch segment at it
     /// ([`bundle::BundleLayout::region_extent`]), and the bake proved every bundle of the world
-    /// fits inside it before it baked any. An intermediate is produced and consumed inside one
-    /// forward, so the region carries nothing from one session's forward to another's.
+    /// fits inside it before it baked any. The region keeps whatever the last forward of any
+    /// session left in it, so every value the lowering places there is typed by what this forward
+    /// wrote (`ktir_superdsc::emit::padded`): a `Filled` value's whole declared extent, or a
+    /// `Padded` value's written window, read past only by an op whose lanes stay apart.
     pub fn alias_scratch_from(&mut self, owner: &Executor<'a, '_, T>) -> Result<()> {
         self.take_region(owner, SharedSeg::SCRATCH)
     }

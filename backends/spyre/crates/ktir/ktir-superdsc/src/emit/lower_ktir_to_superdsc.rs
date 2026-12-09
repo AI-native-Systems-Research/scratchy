@@ -33,6 +33,7 @@
 //! ⭐ [`super::ktir_matmul_fp8`] IS THIS PATTERN ALREADY DONE — main's `lower_matmul_node` arity-3
 //! branch, unchanged, reached from facts the KTIR states — and the fp8 arm below calls it.
 
+use super::padded::{Buf, PadAxes, Padded};
 use super::{
     ConvertBand, ConvertBandSide, EmittedOp, In, assemble_convert, assemble_convert_band,
     assemble_pointwise_broadcast_off, bmm_site, check_pointwise_cols, check_pointwise_cols_df,
@@ -234,8 +235,9 @@ impl Region {
 /// function parameter it reinterprets. So all three facts are read off the program; none is threaded in.
 #[derive(Clone, Copy, Debug)]
 pub struct Gather {
-    /// The parameter holding the index vector — `crate::place::act_name(index_tid)` is its operand name.
-    pub index_tid: u32,
+    /// The index vector, [`Filled`](super::padded::Filled): the gather computes addresses from it.
+    /// `crate::place::act_name(index.tid())` is its operand name.
+    pub index: super::padded::Filled,
     /// The parameter being gathered FROM (the table).
     pub value_tid: u32,
     /// Entries the gather takes: the gathered tile's SLOW extent, one index per gathered row.
@@ -271,15 +273,15 @@ pub struct Gather {
 }
 
 /// ⭐ A CHAINED INDEX — a gather's run of index words starts at `position · scale`, the position read
-/// from entry `via_entry` of `via_tid`. The card runs it as the two gathers it is: one entry of the
-/// index table (the run, [`INDEX_RUN_WORDS`] per position) copied through `via_tid` into a scratch,
+/// from entry `via_entry` of `via`. The card runs it as the two gathers it is: one entry of the
+/// index table (the run, [`INDEX_RUN_WORDS`] per position) copied through `via` into a scratch,
 /// then the gather through the scratch — the two device ops torch-spyre runs for the same two
 /// subscripts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainedIndex {
-    /// The parameter the position is read from.
-    pub via_tid: u32,
-    /// The entry of `via_tid` holding the position.
+    /// The parameter the position is read from — an index, so [`Filled`](super::padded::Filled).
+    pub via: super::padded::Filled,
+    /// The entry of `via` holding the position.
     pub via_entry: crate::superdsc_opspec::EntryBase,
     /// Index words per position: position `p`'s run is the words `p · scale ..`.
     pub scale: u32,
@@ -363,10 +365,10 @@ pub fn gathers_of(k: &KtirNode) -> Result<Vec<Gather>, Error> {
         .collect();
     let mut out: Vec<Gather> = Vec::with_capacity(tiles.len());
     for tile in &tiles {
-        let param_tid = |slot: usize, what: &str| indirect_tile_param(k, tile, slot, what);
-        let value_tid = param_tid(0, "gathered")?;
-        let index_tid = param_tid(1, "index")?;
-        if value_tid == index_tid {
+        let param = |slot: usize, what: &str| indirect_tile_param(k, tile, slot, what);
+        let value_tid = param(0, "gathered")?.tid();
+        let index = param(1, "index")?;
+        if value_tid == index.tid() {
             return err(format!(
                 "{}: the gather's index view and the tensor it gathers are the SAME parameter \
                  (t{value_tid}) — one HBM allocation cannot be both this gather's `index_tensor` and \
@@ -441,7 +443,7 @@ pub fn gathers_of(k: &KtirNode) -> Result<Vec<Gather>, Error> {
             ));
         };
         out.push(Gather {
-            index_tid,
+            index,
             value_tid,
             entries,
             first_entry,
@@ -462,7 +464,7 @@ fn indirect_tile_param(
     tile: &Operation<'_>,
     slot: usize,
     what: &str,
-) -> Result<u32, Error> {
+) -> Result<super::padded::Filled, Error> {
     let f = &k.func;
     let view_v = tile.operands.get(slot).copied().ok_or_else(|| Error {
         message: format!(
@@ -494,7 +496,7 @@ fn indirect_tile_param(
                 f.name
             ),
         })?;
-    k.bindings.get(i).map(|b| b.get()).ok_or_else(|| Error {
+    super::padded::Filled::parameter(k, i).ok_or_else(|| Error {
         message: format!("{}: parameter {i} has no bound buffer", f.name),
     })
 }
@@ -661,24 +663,25 @@ fn chained_index_of(
             f.name
         ),
     })?;
-    let via_tid = indirect_tile_param(k, read, 0, "position table")?;
+    let via = indirect_tile_param(k, read, 0, "position table")?;
     let via_entry =
         crate::superdsc_opspec::EntryBase::of_entries(entry as u32).map_err(|msg| Error {
             message: format!("{}: the chained gather's position entry: {msg}", f.name),
         })?;
     Ok(Some(ChainedIndex {
-        via_tid,
+        via,
         via_entry,
         scale,
     }))
 }
 
 /// ⭐ A ROW SCATTER OF A COMPUTED VALUE — `entries` rows written to the rows of `value_tid` that
-/// `index_tid` names from `first_entry` on, each `cols` wide (spyre-inference's
+/// `index` names from `first_entry` on, each `cols` wide (spyre-inference's
 /// `out.index_copy_(0, query_row_index, attn)`).
 #[derive(Clone, Copy, Debug)]
 pub struct RowScatter {
-    pub index_tid: u32,
+    /// The row index, [`Filled`](super::padded::Filled): the scatter computes addresses from it.
+    pub index: super::padded::Filled,
     pub value_tid: u32,
     pub entries: u32,
     pub first_entry: crate::superdsc_opspec::EntryBase,
@@ -691,8 +694,8 @@ pub struct RowScatter {
 pub fn row_scatter_of(k: &KtirNode, tile: &Operation<'_>) -> Result<RowScatter, Error> {
     let f = &k.func;
     let consts = index_constants(f);
-    let value_tid = indirect_tile_param(k, tile, 0, "scattered")?;
-    let index_tid = indirect_tile_param(k, tile, 1, "index")?;
+    let value_tid = indirect_tile_param(k, tile, 0, "scattered")?.tid();
+    let index = indirect_tile_param(k, tile, 1, "index")?;
     let (entries, cols) = shape_2d(tile).ok_or_else(|| Error {
         message: format!(
             "{}: the scatter's indirect tile states no 2-D `shape`, so how many rows it writes is \
@@ -720,7 +723,7 @@ pub fn row_scatter_of(k: &KtirNode, tile: &Operation<'_>) -> Result<RowScatter, 
             ),
         })? as u32;
     Ok(RowScatter {
-        index_tid,
+        index,
         value_tid,
         entries,
         first_entry,
@@ -803,7 +806,7 @@ pub fn row_scatter<T: crate::collective::Tp>(
     let (src_name, dst_name, index_name) = (
         src.name(),
         crate::place::act_name(sc.value_tid),
-        crate::place::act_name(sc.index_tid),
+        crate::place::act_name(sc.index.tid()),
     );
     let mut ops = Vec::new();
     for (c, (src_base, dst_base, page_sticks)) in stick_columns(sc.entries, dst_rows, sc.cols)
@@ -886,7 +889,7 @@ pub fn row_gather<T: crate::collective::Tp>(
                         message: format!("{name}: {message}"),
                     })?;
             let gather = crate::superdsc_opspec::GatherIndex::of_scratch_rows(
-                crate::place::act_name(g.index_tid),
+                crate::place::act_name(g.index.tid()),
                 crate::superdsc_opspec::PageExtent::of_positions(page_sticks),
                 base,
             );
@@ -924,13 +927,14 @@ fn stored_through(f: &IRFunction<'static>, tile: Option<Ssa>) -> bool {
 
 /// ⭐⭐⭐ A PARAMETER'S ROWS SCATTERED — a `ktdp.store` of a `ktdp.load` through a
 /// `ktdp.construct_indirect_access_tile`: rows of [`Scatter::src_tid`] written to the rows of
-/// [`Scatter::value_tid`] that [`Scatter::index_tid`] names. The mirror of [`Gather`], read off the
+/// [`Scatter::value_tid`] that [`Scatter::index`] names. The mirror of [`Gather`], read off the
 /// same tile operands (slot 0 the destination's view, slot 1 the index's). A store of a COMPUTED
 /// value through an indirect tile is that op's own scatter ([`RowScatter`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Scatter {
-    /// The parameter holding the row index of every written row.
-    pub index_tid: u32,
+    /// The row index of every written row, [`Filled`](super::padded::Filled): the scatter computes
+    /// addresses from it.
+    pub index: super::padded::Filled,
     /// The parameter written THROUGH the index.
     pub value_tid: u32,
     /// The parameter the stored rows are loaded from.
@@ -975,9 +979,9 @@ pub fn scatters_of(k: &KtirNode) -> Result<Vec<Scatter>, Error> {
         else {
             continue;
         };
-        let value_tid = indirect_tile_param(k, tile, 0, "written")?;
-        let index_tid = indirect_tile_param(k, tile, 1, "index")?;
-        if value_tid == index_tid {
+        let value_tid = indirect_tile_param(k, tile, 0, "written")?.tid();
+        let index = indirect_tile_param(k, tile, 1, "index")?;
+        if value_tid == index.tid() {
             return err(format!(
                 "{}: the scatter's index view and the tensor it writes are the SAME parameter \
                  (t{value_tid}) — one allocation cannot be both the `index_tensor` and the \
@@ -1004,7 +1008,7 @@ pub fn scatters_of(k: &KtirNode) -> Result<Vec<Scatter>, Error> {
         let first_entry = indirect_tile_anchor(k, tile, &consts)?;
         let src = param_rows(k, &consts, load)?;
         out.push(Scatter {
-            index_tid,
+            index,
             value_tid,
             src_tid: src.src_tid,
             entries,
@@ -1134,7 +1138,7 @@ struct RunPiece {
 /// The stores of one `(source, destination, table)` triple — one run of rows [`load_scatters`]
 /// cuts into index-stick ops — with the width of their rows and the first store's value.
 struct ScatterRun {
-    key: (u32, u32, u32),
+    key: (u32, u32, super::padded::Filled),
     width: u32,
     value: Ssa,
     pieces: Vec<RunPiece>,
@@ -1180,7 +1184,7 @@ pub fn load_scatters<T: crate::collective::Tp>(
     // Each (source, destination, table) triple in first-store order, with its stores' pieces.
     let mut runs: Vec<ScatterRun> = Vec::new();
     for sc in &scatters {
-        let key = (sc.src_tid, sc.value_tid, sc.index_tid);
+        let key = (sc.src_tid, sc.value_tid, sc.index);
         let piece = RunPiece {
             entry: sc.first_entry,
             rows: sc.entries,
@@ -1204,14 +1208,14 @@ pub fn load_scatters<T: crate::collective::Tp>(
     }
     let mut ops = Vec::new();
     for ScatterRun {
-        key: (src_tid, dst_tid, index_tid),
+        key: (src_tid, dst_tid, index),
         width,
         value,
         mut pieces,
     } in runs
     {
         let RunExtent { e0, s0, total } = run_extent(name, &mut pieces)?;
-        let (src, dst, index) = (region(src_tid)?, region(dst_tid)?, region(index_tid)?);
+        let (src, dst, index) = (region(src_tid)?, region(dst_tid)?, region(index.tid())?);
         // ⭐ THE RUN MOVES BYTES AT THE FORMAT ITS VIEWS STATE — one match over the destination
         // view's element type ([`Region::is_fp8`]) into the run's type, at the arm that reads it. A
         // scatter copies; a source at another format than its destination is no scatter.
@@ -7051,8 +7055,9 @@ fn whole_view(name: &str, role: &str, x: &Region) -> Result<(), Error> {
 pub struct GatheredKernel {
     /// The bank — rows of `[k, n]` kernel blocks ([`crate::placement::RowOrder::KernelBlock`]).
     pub bank_tid: u32,
-    /// The index whose entry `i` names batch `i`'s block.
-    pub index_tid: u32,
+    /// The index whose entry `i` names batch `i`'s block, [`Filled`](super::padded::Filled): the
+    /// contraction computes its kernel's addresses from it.
+    pub index: super::padded::Filled,
     /// Where the gather's run of entries starts in the index.
     pub first_entry: crate::superdsc_opspec::EntryBase,
 }
@@ -7097,7 +7102,7 @@ pub fn gathered_matmul<T: crate::collective::Tp>(
         Fp16::DF,
         None,
         Some(GatherIndex {
-            name: crate::place::act_name(kernel.index_tid),
+            name: crate::place::act_name(kernel.index.tid()),
             entry_dim: KernelAxis::Batch,
             page: PageExtent::single_position(),
             per_position: None,
@@ -7262,7 +7267,7 @@ pub fn batch_transpose<T: crate::collective::Tp>(
 
 /// ⭐ A CHAINED INDEX'S FIRST GATHER — the run of `g`'s index words for one position, copied into
 /// the one-stick scratch `run` through entry `chain.via_entry` of the position table: the index table
-/// (`g.index_tid`, one stick per position on the card) is the gathered value, the position its
+/// (`g.index`, one stick per position on the card) is the gathered value, the position its
 /// index. The gather proper then reads its index words from `run` ([`ChainedIndex`]). The words are
 /// int32, so the copy is `zero + run` against the one-stick `zero`
 /// ([`GatheredWords::SenUint32`](crate::ir::bridge::tiled_op_sdsc_op::GatheredWords::SenUint32)).
@@ -7287,13 +7292,13 @@ pub fn index_run_gather<T: crate::collective::Tp>(
     }
     let sticks = INDEX_RUN_WORDS / stick;
     let gather = crate::superdsc_opspec::GatherIndex::of_scratch_rows(
-        crate::place::act_name(chain.via_tid),
+        crate::place::act_name(chain.via.tid()),
         crate::superdsc_opspec::PageExtent::of_positions(sticks),
         chain.via_entry,
     );
     let op = assemble_page_gather_copy(
         &format!("gather_run_o{run}"),
-        &crate::place::act_name(g.index_tid),
+        &crate::place::act_name(g.index.tid()),
         &crate::place::act_name(run),
         gather,
         PageGatherRows {
@@ -7450,14 +7455,15 @@ pub fn transpose<T: crate::collective::Tp>(
 /// The scratch a row top-k lowers through, minted by the walk: the rows at whole sticks
 /// (`[Rpad, N]`), the candidates on the device's token stick (`[N, Rpad]`), the `k` slots the pair
 /// writes (`[k, Rpad]`), those slots in the first rows of a whole-stick landing (`[S, Rpad]`, `S`
-/// the slot count at whole sticks) and the slots per row (`[Rpad, S]`, read at `[Rpad, k]`).
+/// the slot count at whole sticks) and the slots per row (`[Rpad, S]`, read at `[Rpad, k]`). Each
+/// is a [`Buf`]: what its writer leaves unwritten is the [`Padded`] that writer returns.
 #[derive(Clone, Copy, Debug)]
 pub struct TopkScratch {
-    pub rows_in: Region,
-    pub scan: Region,
-    pub slots: Region,
-    pub landing: Region,
-    pub rows_out: Region,
+    pub rows_in: Buf,
+    pub scan: Buf,
+    pub slots: Buf,
+    pub landing: Buf,
+    pub rows_out: Buf,
 }
 
 /// ⭐ A ROW TOP-K — `ktdp.topk_values` / `ktdp.topk_indices` over `x [R, N]`, written to `out
@@ -7473,81 +7479,50 @@ pub struct TopkScratch {
 /// `k` slots themselves, one a core ([`ktir_core::ddl_binds::TOPK_SLOTS_PER_CORE`]), and the
 /// landing copy gives the transpose back its whole sticks of rows.
 /// ⭐ ROWS ONTO THE DEVICE'S TOKEN STICK — `x [R, W]` copied into the first `R` rows of
-/// `rows_in [Rpad, W]` (the rows at whole sticks), then transposed into `scan [W, Rpad]` (its view
-/// the `R` covered tokens): the frame the top-k family reads, its candidates on a non-stick axis
+/// `rows_in [Rpad, W]` (the rows at whole sticks, the `Rpad - R` past them unwritten), then
+/// transposed into `scan [W, Rpad]` (its view the `R` covered tokens), where those unwritten rows
+/// are unwritten token lanes: the frame the top-k family reads, its candidates on a non-stick axis
 /// and its tokens on the stick.
 fn onto_token_stick<T: crate::collective::Tp>(
     name: &str,
     x: Region,
-    rows_in: Region,
-    scan: Region,
+    rows_in: Buf,
+    scan: Buf,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
-) -> Result<Vec<EmittedOp<T>>, Error> {
-    let rows = x.r_len.get();
-    let lit = Extent::lit;
-    let mut ops = elementwise(
+) -> super::padded::Written<T, Padded<super::padded::Lanes>> {
+    let (mut ops, rows) = super::padded::rows_into(
         &format!("{name}: the rows at whole sticks"),
-        Elementwise::Identity,
-        &[
-            x,
-            Region {
-                r_len: lit(rows),
-                r_cover: (0, rows),
-                ..rows_in
-            },
-        ],
-        &[None],
+        x,
+        x.r_len.get(),
+        rows_in,
         sym_id_base,
         layout,
     )?;
-    let padded_in = Region {
-        r_len: lit(rows),
-        r_cover: (0, rows),
-        is_out: false,
-        ..rows_in
-    };
-    ops.extend(transpose(name, &[padded_in, scan], sym_id_base, layout)?);
-    Ok(ops)
+    let (onto, scan) = super::padded::transposed(name, rows, scan, sym_id_base, layout)?;
+    ops.extend(onto);
+    Ok((ops, scan))
 }
 
 /// ⭐ ROWS OFF THE DEVICE'S TOKEN STICK — `src [W', Rpad]` (`W'` whole sticks of rows) transposed
-/// into `rows_out [Rpad, W']`, read at `[Rpad, W]`, and its `[R, W]` window copied into `out`:
-/// the inverse of [`onto_token_stick`]. `W'` is `W` at whole sticks, so `rows_out` IS a `[Rpad, W]`
+/// into `rows_out [Rpad, W']`, read at `[Rpad, W]`, and its written rows copied into `out`: the
+/// inverse of [`onto_token_stick`]. `W'` is `W` at whole sticks, so `rows_out` IS a `[Rpad, W]`
 /// tensor's stick-padded storage, and the copy sweeps it and `out` at the one padded width — the
 /// lanes past `W` land in `out`'s own pad.
-fn off_token_stick<T: crate::collective::Tp>(
+fn off_token_stick<T: crate::collective::Tp, A: PadAxes>(
     name: &str,
-    src: Region,
-    rows_out: Region,
+    src: Padded<A>,
+    rows_out: Buf,
     out: Region,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
-    let (rows, w) = (out.r_len.get(), out.c_len.get());
-    let mut ops = transpose(
-        name,
-        &[
-            Region {
-                is_out: false,
-                ..src
-            },
-            rows_out,
-        ],
-        sym_id_base,
-        layout,
-    )?;
-    let window = Region {
-        r_len: Extent::lit(rows),
-        r_cover: (0, rows),
-        is_out: false,
-        ..rows_out
-    };
-    ops.extend(elementwise(
+    let w = out.c_len.get();
+    let (mut ops, rows) = super::padded::transposed(name, src, rows_out, sym_id_base, layout)?;
+    ops.extend(super::padded::written_rows_onto_value(
         &format!("{name}: the first {w} lanes"),
-        Elementwise::Identity,
-        &[window, out],
-        &[None],
+        rows,
+        out,
         sym_id_base,
         layout,
     )?);
@@ -7565,47 +7540,25 @@ pub fn topk<T: crate::collective::Tp>(
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
-    let k = out.c_len.get();
-    let lit = Extent::lit;
-    let mut ops = onto_token_stick(name, x, s.rows_in, s.scan, sym_id_base, layout)?;
-    let geom = super::TopKGeom {
-        candidates: s.scan.v_rows.get(),
-        slots: s.slots.v_rows.get(),
-        tokens: s.slots.v_cols.get(),
-    };
-    ops.push(
-        super::try_assemble_topk(
-            &format!("topk_o{}", out.tid),
-            member,
-            geom,
-            &s.scan.name(),
-            &s.slots.name(),
-            sym_id_base,
-            layout,
-        )
-        .map_err(|message| Error {
-            message: format!("{name}: {message}"),
-        })?,
-    );
-    let landed = Region {
-        r_len: lit(k),
-        r_cover: (0, k),
-        ..s.landing
-    };
-    ops.extend(elementwise(
-        &format!("{name}: the slots at whole sticks"),
-        Elementwise::Identity,
-        &[
-            Region {
-                is_out: false,
-                ..s.slots
-            },
-            landed,
-        ],
-        &[None],
+    let (mut ops, scan) = onto_token_stick(name, x, s.rows_in, s.scan, sym_id_base, layout)?;
+    let (pair, slots) = super::padded::topk_pair(
+        name,
+        &format!("topk_o{}", out.tid),
+        member,
+        scan,
+        s.slots,
         sym_id_base,
         layout,
-    )?);
+    )?;
+    ops.push(pair);
+    let (landing, landed) = super::padded::written_rows_into(
+        &format!("{name}: the slots at whole sticks"),
+        slots,
+        s.landing,
+        sym_id_base,
+        layout,
+    )?;
+    ops.extend(landing);
     ops.extend(off_token_stick(
         name,
         landed,
@@ -7620,16 +7573,16 @@ pub fn topk<T: crate::collective::Tp>(
 /// The scratch a keep-by-index lowers through, minted by the walk: the values onto the token stick
 /// (`rows_in [Rpad, N]`, `scan [N, Rpad]`), the lanes onto it (`[Rpad, S]`, `[S, Rpad]`, `S` the
 /// slot count at whole sticks) and their `[k, Rpad]` slots, the kept values (`[N, Rpad]`), and the
-/// values per row again (`[Rpad, N]`).
+/// values per row again (`[Rpad, N]`). Each is a [`Buf`], as a [`TopkScratch`]'s.
 #[derive(Clone, Copy, Debug)]
 pub struct KeepScratch {
-    pub rows_in: Region,
-    pub scan: Region,
-    pub lane_rows: Region,
-    pub lane_scan: Region,
-    pub lanes: Region,
-    pub kept: Region,
-    pub rows_out: Region,
+    pub rows_in: Buf,
+    pub scan: Buf,
+    pub lane_rows: Buf,
+    pub lane_scan: Buf,
+    pub lanes: Buf,
+    pub kept: Buf,
+    pub rows_out: Buf,
 }
 
 /// ⭐ A KEEP BY INDEX — `ktdp.keep_by_index(v [R, N], i [R, k])`, written to `out [R, N]` — ON THE
@@ -7653,82 +7606,42 @@ pub fn keep_by_index<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
     let (rows, k) = (i.r_len.get(), i.c_len.get());
-    let lit = Extent::lit;
-    let mut ops = onto_token_stick(name, v, s.rows_in, s.scan, sym_id_base, layout)?;
+    let (mut ops, values) = onto_token_stick(name, v, s.rows_in, s.scan, sym_id_base, layout)?;
     // The lanes, `k` of a whole-stick row: copied at their own width into the padded rows, whose
     // `[Rpad, S]` storage the transpose reads whole, and cut back to their `k` slots.
-    ops.extend(elementwise(
+    let (window, lane_rows) = super::padded::window_into(
         &format!("{name}: the lanes at whole sticks"),
-        Elementwise::Identity,
-        &[
-            i,
-            Region {
-                r_len: lit(rows),
-                r_cover: (0, rows),
-                c_len: lit(k),
-                v_cols: lit(k),
-                ..s.lane_rows
-            },
-        ],
-        &[None],
+        i,
+        [rows, k],
+        s.lane_rows,
         sym_id_base,
         layout,
-    )?);
-    ops.extend(transpose(
-        name,
-        &[
-            Region {
-                r_len: lit(rows),
-                r_cover: (0, rows),
-                is_out: false,
-                ..s.lane_rows
-            },
-            s.lane_scan,
-        ],
-        sym_id_base,
-        layout,
-    )?);
-    ops.extend(elementwise(
+    )?;
+    ops.extend(window);
+    let (onto, lane_scan) =
+        super::padded::transposed(name, lane_rows, s.lane_scan, sym_id_base, layout)?;
+    ops.extend(onto);
+    let (cut, lanes) = super::padded::written_rows_onto(
         &format!("{name}: the {k} slots"),
-        Elementwise::Identity,
-        &[
-            Region {
-                r_len: lit(k),
-                r_cover: (0, k),
-                is_out: false,
-                ..s.lane_scan
-            },
-            s.lanes,
-        ],
-        &[None],
+        lane_scan,
+        s.lanes,
         sym_id_base,
         layout,
-    )?);
-    let geom = super::TopKGeom {
-        candidates: s.kept.v_rows.get(),
-        slots: s.lanes.v_rows.get(),
-        tokens: s.kept.v_cols.get(),
-    };
-    ops.push(
-        super::try_assemble_keepbyindex(
-            &format!("keep_o{}", out.tid),
-            geom,
-            super::KeepByIndexTensors {
-                values: &s.scan.name(),
-                indices: &s.lanes.name(),
-                out: &s.kept.name(),
-            },
-            fill,
-            sym_id_base,
-            layout,
-        )
-        .map_err(|message| Error {
-            message: format!("{name}: {message}"),
-        })?,
-    );
+    )?;
+    ops.extend(cut);
+    let (keep, kept) = super::padded::keep_by_index(
+        name,
+        &format!("keep_o{}", out.tid),
+        (values, lanes),
+        s.kept,
+        fill,
+        sym_id_base,
+        layout,
+    )?;
+    ops.push(keep);
     ops.extend(off_token_stick(
         name,
-        s.kept,
+        kept,
         s.rows_out,
         out,
         sym_id_base,
@@ -11012,6 +10925,114 @@ mod elementwise_tests {
         );
     }
 
+    /// The one gather a program states: an `[entries, cols]` indirect tile of the table bound to
+    /// `table` through the ids bound to `ids`, at entry 0, and its one load.
+    fn gather_of_program(table: u32, ids: u32, entries: i64, cols: i64) -> Gather {
+        use ktir_core::affine::{AffineExpr, AffineMap};
+        use ktir_core::arena::Arena;
+        use ktir_core::dtypes::DType;
+        use ktir_core::irtype::IrType;
+        let a: &'static Arena = Arena::global();
+        let shaped = |op: Operation<'static>, dims: Vec<i64>, dt: DType| {
+            op.with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(dims)))
+                .with_attr(a, AttrKey::Dtype, Attr::Dtype(dt))
+        };
+        let (p_t, p_i, zero, v_t, v_i, tile, load) =
+            (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4), Ssa(5), Ssa(6));
+        let sub = a.expr(AffineExpr::Add(
+            a.expr(AffineExpr::Sym(1)),
+            a.expr(AffineExpr::Dim(0)),
+        ));
+        let ops = vec![
+            Operation::new(a, Some(zero), OpKind::ArithConstant, &[]).with_attr(
+                a,
+                AttrKey::Value,
+                Attr::Int(0),
+            ),
+            shaped(
+                Operation::new(a, Some(v_t), OpKind::KtdpConstructMemoryView, &[p_t]),
+                vec![entries, cols],
+                DType::F16,
+            ),
+            shaped(
+                Operation::new(a, Some(v_i), OpKind::KtdpConstructMemoryView, &[p_i]),
+                vec![entries],
+                DType::I32,
+            ),
+            shaped(
+                Operation::new(
+                    a,
+                    Some(tile),
+                    OpKind::KtdpConstructIndirectAccessTile,
+                    &[v_t, v_i],
+                ),
+                vec![entries, cols],
+                DType::F16,
+            )
+            .with_attr(
+                a,
+                AttrKey::DimKinds,
+                Attr::StrList(a.names(vec!["indirect", "direct_sub"])),
+            )
+            .with_attr(a, AttrKey::DimData, Attr::IntList(a.ints(vec![0, 0])))
+            .with_attr(
+                a,
+                AttrKey::IntermediateVars,
+                Attr::Ssas(a.ssa(vec![zero, zero])),
+            )
+            .with_attr(
+                a,
+                AttrKey::DimSubs,
+                Attr::AffineMapList(a.maps(vec![
+                    AffineMap {
+                        num_dims: 2,
+                        num_syms: 2,
+                        exprs: std::slice::from_ref(sub),
+                    },
+                    AffineMap {
+                        num_dims: 2,
+                        num_syms: 2,
+                        exprs: a.exprs(vec![AffineExpr::Dim(1)]),
+                    },
+                ])),
+            ),
+            shaped(
+                Operation::new(a, Some(load), OpKind::KtdpLoad, &[tile]),
+                vec![entries, cols],
+                DType::F16,
+            ),
+        ];
+        let k = KtirNode {
+            func: IRFunction {
+                name: "gather_fixture",
+                arguments: a.args(vec![(p_t, IrType::Index), (p_i, IrType::Index)]),
+                operations: a.ops(ops),
+                grid: (1, 1, 1),
+                return_type: None,
+            },
+            program: crate::ktir_node::Program::Matmul,
+            bindings: vec![
+                crate::ktir_node::BufferId::new(table),
+                crate::ktir_node::BufferId::new(ids),
+            ],
+            mask: None,
+            node_out_tid: None,
+            answer_rows: None,
+            values: None,
+            minted: Default::default(),
+            lx_plan: Default::default(),
+        };
+        let gathers =
+            gathers_of(&k).unwrap_or_else(|e| panic!("the fixture gathers: {}", e.message));
+        let [g] = gathers[..] else {
+            panic!(
+                "the fixture states one gather, and {} were read",
+                gathers.len()
+            );
+        };
+        g
+    }
+
     /// ⛔ THE GATHERED TABLE IS NOT A BAND — the near-miss on the MOVED guard. The split above is
     /// guard-free now (the dense arms place the input's row corner per-operand), so the row-corner
     /// refusal the split used to carry travels WITH the arm that needs it: the gathered table is
@@ -11027,17 +11048,9 @@ mod elementwise_tests {
             reg(7, 22, cols, true),
             reg(9, 22, 1, false),
         ];
-        let g = Gather {
-            index_tid: 9,
-            value_tid: 5,
-            entries: 22,
-            first_entry: crate::superdsc_opspec::EntryBase::ZERO,
-            // This body never reads the gather's SSA identities (they are the walk's join keys);
-            // the fixture states the door's own contract — index, table, entry count.
-            tile: ktir_core::ir::Ssa(0),
-            load: ktir_core::ir::Ssa(1),
-            via: None,
-        };
+        // The door's own contract — index, table, entry count — as a program states it, read by
+        // [`gathers_of`], the one reader that mints a gather's index.
+        let g = gather_of_program(5, 9, 22, i64::from(cols));
         let mut sym = 0i64;
         let Err(e) = scalarmul_scaled::<crate::collective::TpWorld<1>>(
             "scalarmul_s6",
@@ -12119,7 +12132,7 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
     // than by relaxing the count. See [`split_regions`]. A BOUND scale joins the skip list for
     // the same reason (its `[1,1]` region is not tensor arity either); a registry slot needs no skip
     // because the split already drops reserved scale tids.
-    let mut skip: Vec<u32> = gather.iter().map(|g| g.index_tid).collect();
+    let mut skip: Vec<u32> = gather.iter().map(|g| g.index.tid()).collect();
     if let ScaleSource::Bound { tid } = scale {
         skip.push(*tid);
     }
@@ -12294,11 +12307,11 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
                 g.entries, g.entries,
             ));
         }
-        let idx_r = r.iter().find(|x| x.tid == g.index_tid).ok_or_else(|| Error {
+        let idx_r = r.iter().find(|x| x.tid == g.index.tid()).ok_or_else(|| Error {
             message: format!(
                 "{name}: the program gathers through t{}, which is not one of this node's parameters — \
                  an index buffer with no binding has no placement and no stated length",
-                g.index_tid
+                g.index.tid()
             ),
         })?;
         let idx_len = (idx_r.v_rows.get() as u64) * (idx_r.v_cols.get() as u64);
@@ -12309,7 +12322,7 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
                  op's `mb`, so dbo's idx→address program converts exactly {rows} entries: a shorter \
                  buffer is read past its end and the surplus rows gather from whatever is placed next. \
                  Emit one node per work item, or bind an index buffer covering the node.",
-                g.index_tid,
+                g.index.tid(),
                 idx_r.v_rows.get(),
                 idx_r.v_cols.get(),
             ));
@@ -12362,7 +12375,7 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
                 cols,
                 inputs: &gathered_inputs,
                 gathered_input: 1,
-                index_name: &crate::place::act_name(g.index_tid),
+                index_name: &crate::place::act_name(g.index.tid()),
                 run,
                 o: &out_h,
             },

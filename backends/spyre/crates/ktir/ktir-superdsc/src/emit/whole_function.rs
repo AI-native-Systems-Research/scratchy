@@ -2190,6 +2190,11 @@ enum Lowering {
         batch: crate::extent::Extent,
         input: super::lower_ktir_to_superdsc::BatchFrame,
     },
+    /// A 2-D `linalg.transpose` of a sub-stick row count, which reads its input's stick-padded
+    /// copy: the copy's first rows are the input's, every lane, and the rows past them were
+    /// written by no op ([`super::padded::rows_into`]). The variant owns that copy, so the
+    /// transpose is the one reader of it ([`super::padded::transposed_onto_value`]).
+    TransposeRowPad(super::padded::Padded<super::padded::Rows>),
     /// `ktdp.topk_values` / `ktdp.topk_indices` — a row tile's `k` largest, or their lanes, on the
     /// device's top-k pair member it names. See [`super::lower_ktir_to_superdsc::topk`].
     TopK(crate::superdsc_opspec::OpFunc),
@@ -4164,6 +4169,8 @@ impl FrameLaw {
             // states 512), so no row equality is demanded and the mint keeps the region the
             // walk states.
             Lowering::BatchTranspose { .. } => FrameLaw::OwnLaw,
+            // the 2-D block transpose reorders rows outright, read from a padded copy or not.
+            Lowering::TransposeRowPad(_) => FrameLaw::OwnLaw,
             // a contraction — the output frame is the `[b·m, n]` product, not either
             // operand's sweep.
             Lowering::BatchMatmul { .. } | Lowering::GatheredMatmul(_) => FrameLaw::OwnLaw,
@@ -5143,6 +5150,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
             Lowering::ScalarBinary(..) => 1,
             Lowering::BatchMatmul { .. } | Lowering::GatheredMatmul(_) => 2,
             Lowering::BatchTranspose { .. } => 1,
+            Lowering::TransposeRowPad(_) => 1,
             Lowering::TopK(_) => 1,
             Lowering::KeepByIndex(_) => 2,
             Lowering::Node(_) => op.operands.len(),
@@ -6447,7 +6455,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                         &table_rows_major.name(),
                                         &gathered.name(),
                                         crate::superdsc_opspec::GatherIndex::of_scratch_rows(
-                                            crate::place::act_name(g.index_tid),
+                                            crate::place::act_name(g.index.tid()),
                                             crate::superdsc_opspec::PageExtent::of_positions(
                                                 sticks,
                                             ),
@@ -6722,21 +6730,17 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                 }
                             };
                             let run = mint_scratch(k, layout, floor, src, Scratch::IndexRun);
-                            layout.synth_df(
-                                crate::place::SynthId::Act(run),
-                                &[1, super::lower_ktir_to_superdsc::INDEX_RUN_WORDS],
-                                crate::superdsc_opspec::Df::SenUint32,
-                            );
-                            out.extend(super::lower_ktir_to_superdsc::index_run_gather(
+                            let (copy, run) = super::padded::index_run(
                                 f.name,
                                 &g,
                                 chain,
                                 (run, zero),
                                 sym_id_base,
-                                Some(layout),
-                            )?);
+                                layout,
+                            )?;
+                            out.extend(copy);
                             Gather {
-                                index_tid: run,
+                                index: run,
                                 first_entry: crate::superdsc_opspec::EntryBase::ZERO,
                                 via: None,
                                 ..g
@@ -6810,7 +6814,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                 t_res,
                                 super::lower_ktir_to_superdsc::GatheredKernel {
                                     bank_tid: g.value_tid,
-                                    index_tid: g.index_tid,
+                                    index: g.index,
                                     first_entry: g.first_entry,
                                 },
                             );
@@ -7093,7 +7097,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                 &rows_major.name(),
                                 &dest_rows.name(),
                                 crate::superdsc_opspec::GatherIndex::of_scratch_rows(
-                                    crate::place::act_name(sc.index_tid),
+                                    crate::place::act_name(sc.index.tid()),
                                     crate::superdsc_opspec::PageExtent::of_positions(col_sticks),
                                     base,
                                 ),
@@ -7747,6 +7751,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // A batched contraction's `outs` init is no input, exactly as the 2-D one's.
             Lowering::BatchMatmul { .. } | Lowering::GatheredMatmul(_) => 2,
             Lowering::BatchTranspose { .. } => 1,
+            // The transpose's one input, read from its padded copy.
+            Lowering::TransposeRowPad(_) => 1,
             // The candidates; `k` is the result's own extent.
             Lowering::TopK(_) => 1,
             // The values and the lanes.
@@ -8278,13 +8284,20 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // whole sticks of both extents, and the input's rows become the output's stick: so the input
         // is copied into the first rows of a buffer whose rows are whole sticks, and that buffer is
         // transposed. The lanes past the input's rows land in the pad of each output row — the
-        // output's footprint already holds whole sticks per row — where no reader reads.
-        if matches!(program, Lowering::Node(Program::Transpose))
-            && let Some(&src) = per_op.first()
-        {
-            let stk = crate::work::FP16_ELEMS_PER_STICK;
-            let (mb, cols) = (src.v_rows.get(), src.v_cols.get());
-            if mb != 0 && !mb.is_multiple_of(stk) && cols.is_multiple_of(stk) {
+        // output's footprint already holds whole sticks per row — where no reader reads. The copy
+        // is the program's to read ([`Lowering::TransposeRowPad`]); `per_op` keeps the input.
+        let stk = crate::work::FP16_ELEMS_PER_STICK;
+        let row_pad = match (program, per_op.first()) {
+            (Lowering::Node(Program::Transpose), Some(&src)) => Some(src).filter(|s| {
+                let (mb, cols) = (s.v_rows.get(), s.v_cols.get());
+                mb != 0 && !mb.is_multiple_of(stk) && cols.is_multiple_of(stk)
+            }),
+            _ => None,
+        };
+        let program = match row_pad {
+            None => program,
+            Some(src) => {
+                let (mb, cols) = (src.v_rows.get(), src.v_cols.get());
                 let Some(layout) = layout else {
                     return err(format!(
                         "{}: a transpose of {mb} rows needs a `BundleLayout` to hold its \
@@ -8292,32 +8305,21 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         f.name
                     ));
                 };
-                let lit = crate::extent::Extent::lit;
                 let padded = mb.next_multiple_of(stk);
                 let tid = mint_scratch(k, layout, floor, named_values[0], Scratch::TransposeRowPad);
-                layout.synth(crate::place::SynthId::Act(tid), &[padded, cols]);
-                let whole = Region::whole(tid, [lit(padded), lit(cols)], true);
-                let copy_rows = Region {
-                    r_len: lit(mb),
-                    r_cover: (0, mb),
-                    ..whole
-                };
-                out.extend(super::lower_ktir_to_superdsc::elementwise(
+                let buf = super::padded::Buf::declare(layout, tid, [padded, cols], [padded, cols]);
+                let (copy, rows) = super::padded::rows_into(
                     &format!("{}: `%{}` stick-padded", f.name, named_values[0].0),
-                    Elementwise::Identity,
-                    &[src, copy_rows],
-                    &[None],
+                    src,
+                    mb,
+                    buf,
                     sym_id_base,
                     Some(layout),
-                )?);
-                // The transpose reads the padded view and is told the rows it covers: the
-                // input's own, so its output is the input's view, swapped.
-                per_op[0] = Region {
-                    is_out: false,
-                    ..copy_rows
-                };
+                )?;
+                out.extend(copy);
+                Lowering::TransposeRowPad(rows)
             }
-        }
+        };
         let op_gather = 'g: {
             if !declares_index {
                 break 'g None;
@@ -8329,7 +8331,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         .arguments
                         .iter()
                         .zip(k.bindings.iter())
-                        .position(|(_, b)| b.get() == g.index_tid)
+                        .position(|(_, b)| b.get() == g.index.tid())
                         .and_then(|i| regions(k).ok().and_then(|all| all.get(i).copied()));
                     let Some(mut idx_r) = idx_r else {
                         return err(format!(
@@ -8337,7 +8339,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
                              bound parameters — an index buffer with no binding has no placement and no \
                              stated length, and the descriptor makes dbo's idx→address program iterate \
                              one entry per row of the node",
-                            f.name, g.index_tid
+                            f.name,
+                            g.index.tid()
                         ));
                     };
                     idx_r.is_out = false;
@@ -9237,7 +9240,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
                  consulted. That is the right shape and the wrong rows, from a clean bake, and \
                  nothing downstream compares the two. The gathered value must be an input of an op \
                  this door lowers.",
-                f.name, ti, g.value_tid, g.index_tid,
+                f.name,
+                ti,
+                g.value_tid,
+                g.index.tid(),
             ));
         }
     }
@@ -10458,7 +10464,7 @@ fn page_legs<L: crate::ir::bridge::tiled_op_sdsc_op::LandingOp, T: crate::collec
                 &crate::place::act_name(g.value_tid),
                 land_name,
                 crate::superdsc_opspec::OnePositionIndex::of_scratch_rows(
-                    crate::place::act_name(g.index_tid),
+                    crate::place::act_name(g.index.tid()),
                     base,
                 ),
                 crate::ir::bridge::tiled_op_sdsc_op::IndexSelectPage::of_run(frame, run, offset),
@@ -11162,24 +11168,22 @@ struct WalkProof<'a> {
 }
 
 /// One scratch of an op's lowering: minted as `which` of the op's own tensors ([`OpScratch`]),
-/// declared `dims` in its layout, and read at `view`. A scratch lives in a layout, so an op that
-/// takes one without one is refused by name.
+/// declared `dims` in its layout, and viewed at `view`, as a [`super::padded::Buf`] no op has
+/// written. A scratch lives in a layout, so an op that takes one without one is refused by name.
 fn placed_scratch(
     name: &str,
     scratch: OpScratch<'_>,
     which: Scratch,
     dims: [u32; 2],
     view: [u32; 2],
-) -> Result<Region, Error> {
+) -> Result<super::padded::Buf, Error> {
     let Some(minted) = scratch.minted(which) else {
         return err(format!(
             "{name}: its lowering takes a {which:?} scratch, which needs a `BundleLayout` to hold it"
         ));
     };
     let (tid, layout) = minted?;
-    layout.synth(crate::place::SynthId::Act(tid), &dims);
-    let lit = crate::extent::Extent::lit;
-    Ok(Region::whole(tid, [lit(view[0]), lit(view[1])], true))
+    Ok(super::padded::Buf::declare(layout, tid, dims, view))
 }
 
 /// The scratch a row top-k `[rows, n] → [rows, k]` lowers through
@@ -11485,6 +11489,11 @@ fn emit_one<T: crate::collective::Tp>(
                 layout,
             );
         }
+        // A SUB-STICK TRANSPOSE, from the stick-padded copy the variant owns, into the op's result.
+        Lowering::TransposeRowPad(src) => {
+            let (_, out) = super::lower_ktir_to_superdsc::split_out(name, per_op, layout, 1)?;
+            return super::padded::transposed_onto_value(name, src, out, sym_id_base, layout);
+        }
         Lowering::Node(p) => p,
     };
     Ok(match program {
@@ -11655,7 +11664,7 @@ fn gathered_value_materializes<T: crate::collective::Tp>(
     // output; `assemble_pointwise_broadcast_gather` owns the one-index-stick ceiling and the
     // per-stick legs, so nothing here counts entries.
     let table_name = crate::place::act_name(g.value_tid);
-    let index_name = crate::place::act_name(g.index_tid);
+    let index_name = crate::place::act_name(g.index.tid());
     let inter_name = r.name();
     // ⭐ TRUE SHAPES, not `rbo`'s `1×64` annotation: the table and the intermediate declare the
     // swept `[rows, head]` — the scalarmul arm's convention (the index selects rows within the

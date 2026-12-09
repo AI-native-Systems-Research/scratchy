@@ -53,6 +53,8 @@ pub mod loop_fold;
 /// entry point the CALLER instantiates.
 pub mod lower_ktir_to_superdsc;
 pub mod lx_plan;
+/// An op's scratch is Filled or Padded: the window its writers filled, and what may read past it.
+pub mod padded;
 /// THE WHOLE-FUNCTION DOOR — walk a multi-op KTIR program in program order and dispatch each
 /// compute op to the per-kind entry point that already lowers it. A producer that hands over a
 /// whole kernel (a Triton-derived `IRFunction` holding an MLP's two projections and its silu, or a
@@ -1275,7 +1277,7 @@ pub struct PointwiseGather<'a, O: KindTag> {
     pub inputs: &'a [EwOperand<'a>],
     /// WHICH of `inputs` is read through the index. Must be the LAST input — see the refusal.
     pub gathered_input: usize,
-    /// The index buffer's operand spelling — `crate::place::act_name(index_tid)`, the same form every
+    /// The index buffer's operand spelling — `crate::place::act_name(index.tid())`, the same form every
     /// data operand here uses, so it resolves through the SAME [`BundleLayout`].
     pub index_name: &'a str,
     /// ⭐ THIS GATHER'S INDEX RUN — the stick-aligned start (the program's own anchor, in ENTRIES:
