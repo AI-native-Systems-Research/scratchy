@@ -8,8 +8,8 @@ use crate::carbon::{
     Alignment, ContentPanel, Definition, Heading, Section, Stack, TabItem, Tabs, Tile,
 };
 use crate::charts::{
-    RATIO_STEPS, STRIPED, ScaleFit, Tip, log2_ratio, ratio_ink, ratio_labels, ratio_scale,
-    ratio_step, tip_content, verdict,
+    LoadRow, RATIO_STEPS, STRIPED, ScaleFit, Tip, log2_ratio, ratio_ink, ratio_labels,
+    ratio_scale, ratio_step, tip_content, verdict,
 };
 
 use super::buckets::{self, Buckets};
@@ -931,42 +931,29 @@ fn summary_map(
                  prompt count; none of the runs shown did. The detail below has each pair's numbers." }
         };
     }
-    // Each machine's rows: P and D at 1 user, then joules a correct answer at each users count
-    // above it that any pair of the machine ran.
+    // Each machine's rows ([`LoadRow::rows`]) over the users counts any pair of the machine ran.
     let rows_of = |chip: &str| -> Vec<Row> {
-        let mut users: Vec<u32> = (grid.columns.iter())
+        let users: Vec<u32> = (grid.columns.iter())
             .filter_map(|&col| pair(chip, col))
             .flat_map(|p| p.ours.keys().copied().collect::<Vec<_>>())
             .collect();
-        users.sort_unstable();
-        users.dedup();
-        let mut rows = Vec::new();
-        if users.contains(&1) {
-            rows.push(Row {
-                label: "P".into(),
-                name: scale.row_name(RequestTiming::Ttft),
-                users: 1,
-                measure: Measure(RequestTiming::Ttft),
-                about: scale.row_about(RequestTiming::Ttft),
-            });
-            rows.push(Row {
-                label: "D".into(),
-                name: scale.row_name(RequestTiming::Tpot),
-                users: 1,
-                measure: Measure(RequestTiming::Tpot),
-                about: scale.row_about(RequestTiming::Tpot),
-            });
-        }
-        for &u in users.iter().filter(|&&u| u > 1) {
-            rows.push(Row {
-                label: format!("{u}u"),
-                name: scale.row_name(RequestTiming::E2el),
-                users: u,
-                measure: Measure(RequestTiming::E2el),
-                about: scale.row_about(RequestTiming::E2el),
-            });
-        }
-        rows
+        LoadRow::rows(users)
+            .into_iter()
+            .map(|load| {
+                let timing = match load {
+                    LoadRow::Prefill => RequestTiming::Ttft,
+                    LoadRow::Decode => RequestTiming::Tpot,
+                    LoadRow::EndToEnd(_) => RequestTiming::E2el,
+                };
+                Row {
+                    label: load.label(),
+                    name: scale.row_name(timing),
+                    users: load.users(),
+                    measure: Measure(timing),
+                    about: scale.row_about(timing),
+                }
+            })
+            .collect()
     };
     let bs = of(dataset).map_or(buckets::WHOLE, |d| d.buckets);
     // Why each side, scratchy then its rival, gave up at a users count, where it did.

@@ -145,6 +145,8 @@ struct BenchResult {
     ttfts: Vec<f64>,
     /// Seconds, each request's gaps between tokens.
     itls: Vec<Vec<f64>>,
+    /// Seconds, a request each: from sending it to its last token.
+    latencies: Vec<f64>,
 }
 
 /// `bench_spyre_rung1.py`'s output, the fields the page reads.
@@ -159,12 +161,19 @@ struct ClientRep {
     itl_p50_ms: f64,
 }
 
-/// One file's values: per request (TTFT and median ITL, ms), and per pass
-/// (throughput, tok/s) where the file is a batched pass.
+/// One file's values: per request (TTFT and median ITL, ms), and a batched
+/// pass's own where the file is one.
 struct Values {
     ttft: Vec<f64>,
     itl: Vec<f64>,
-    tok_s: Option<f64>,
+    pass: Option<Pass>,
+}
+
+/// What a batched pass measures beyond its requests' TTFT and ITL: its
+/// throughput (tok/s) and each request's end-to-end latency (ms).
+struct Pass {
+    tok_s: f64,
+    e2el: Vec<f64>,
 }
 
 fn median(mut vs: Vec<f64>) -> Option<f64> {
@@ -192,15 +201,24 @@ fn read(path: &Path, leg: &Leg) -> Result<Values, String> {
         return Ok(Values {
             ttft: r.reps.iter().map(|r| r.ttft_ms).collect(),
             itl: r.reps.iter().map(|r| r.itl_p50_ms).collect(),
-            tok_s: None,
+            pass: None,
         });
     }
     let r: BenchResult = serde_json::from_str(&text).map_err(|e| format!("{at}: {e}"))?;
-    if r.failed > 0 || r.completed == 0 || r.ttfts.len() != r.completed as usize {
+    let n = r.completed as usize;
+    if r.failed > 0 || n == 0 {
         return Err(format!(
             "{at}: {} of {} requests failed — a cell never leaves a request out",
             r.failed,
             r.completed + r.failed
+        ));
+    }
+    if r.ttfts.len() != n || r.latencies.len() != n {
+        return Err(format!(
+            "{at}: {} TTFTs and {} latencies for {n} completed requests — every request \
+             states both",
+            r.ttfts.len(),
+            r.latencies.len()
         ));
     }
     let itl = r
@@ -212,7 +230,10 @@ fn read(path: &Path, leg: &Leg) -> Result<Values, String> {
     Ok(Values {
         ttft: r.ttfts.iter().map(|s| s * 1000.0).collect(),
         itl,
-        tok_s: matches!(leg, Leg::Batch { .. }).then_some(r.output_throughput),
+        pass: matches!(leg, Leg::Batch { .. }).then(|| Pass {
+            tok_s: r.output_throughput,
+            e2el: r.latencies.iter().map(|s| s * 1000.0).collect(),
+        }),
     })
 }
 
@@ -356,8 +377,9 @@ fn cells(spec: &Sweep, results: &Path) -> Result<(Vec<Value>, Vec<String>), Stri
         };
         push(Metric::Ttft, values.ttft);
         push(Metric::Itl, values.itl);
-        if let Some(t) = values.tok_s {
-            push(Metric::TokS, vec![t]);
+        if let Some(Pass { tok_s, e2el }) = values.pass {
+            push(Metric::TokS, vec![tok_s]);
+            push(Metric::E2el, e2el);
         }
     }
 
@@ -443,7 +465,7 @@ pub fn write(import: &Import) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::{Import, Leg, Side, leg, stem, write};
-    use crate::spyre::data::Dtype;
+    use crate::spyre::data::{Dtype, Metric};
 
     #[test]
     fn a_result_file_is_read_by_its_name() {
@@ -506,9 +528,10 @@ mod tests {
     fn bench(n: usize, ttft_s: f64, gap_s: f64, failed: u32) -> String {
         let ttfts = vec![ttft_s; n];
         let itls = vec![vec![gap_s; 4]; n];
+        let latencies = vec![ttft_s + 4.0 * gap_s; n];
         serde_json::json!({
             "completed": n, "failed": failed, "output_throughput": 100.0,
-            "ttfts": ttfts, "itls": itls, "errors": vec![""; n]
+            "ttfts": ttfts, "itls": itls, "latencies": latencies, "errors": vec![""; n]
         })
         .to_string()
     }
@@ -532,6 +555,16 @@ mod tests {
             std::fs::write(
                 b.join("scr-rung1-p1061.json"),
                 r#"{"ttft_ms": 100.0, "itl_ms": 30.0, "reps": [{"ttft_ms": 100.0, "itl_p50_ms": 30.0}, {"ttft_ms": 110.0, "itl_p50_ms": 31.0}]}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                b.join("torch-conc4-conc-1024-pass1.json"),
+                bench(4, 0.2, 0.06, 0),
+            )
+            .unwrap();
+            std::fs::write(
+                b.join("scr-conc4-conc-1024-pass1.json"),
+                bench(4, 0.1, 0.03, 0),
             )
             .unwrap();
             std::fs::write(b.join("torch-rung1.server.log"), "log").unwrap();
@@ -566,17 +599,31 @@ mod tests {
         assert_eq!(path.file_name().unwrap(), "2026-12-09-4672650a.json.gz");
         let text = crate::datafile::read_json_gz(&path).unwrap();
         let sweep: crate::spyre::data::Sweep = serde_json::from_str(&text).unwrap();
-        assert_eq!(sweep.cells.len(), 2, "rung 1's TTFT and ITL");
-        for c in &sweep.cells {
-            assert_eq!((c.tp, c.conc, c.context.as_deref()), (2, 1, Some("~1k")));
+        assert_eq!(
+            sweep.cells.len(),
+            6,
+            "rung 1's TTFT and ITL, the batch-4 pass's TTFT, ITL, tok/s and E2EL"
+        );
+        for c in sweep.cells.iter().filter(|c| c.conc == 1) {
+            assert_eq!((c.tp, c.context.as_deref()), (2, Some("~1k")));
             assert!(c.interval.is_some(), "two boots a side give an interval");
         }
-        let itl = sweep
-            .cells
-            .iter()
-            .find(|c| c.metric.short() == "ITL")
-            .unwrap();
+        let at = |metric: Metric, conc: u32| {
+            sweep
+                .cells
+                .iter()
+                .find(|c| c.metric == metric && c.conc == conc)
+                .unwrap()
+        };
+        let itl = at(Metric::Itl, 1);
         assert!((itl.torch - 60.0).abs() < 1e-9 && (itl.scratchy - 30.5).abs() < 1e-9);
+        // Each request's TTFT plus its four gaps, in ms.
+        let e2el = at(Metric::E2el, 4);
+        assert!((e2el.torch - 440.0).abs() < 1e-9 && (e2el.scratchy - 220.0).abs() < 1e-9);
+        assert!(
+            e2el.interval.is_some(),
+            "four requests a boot give an interval"
+        );
     }
 
     #[test]

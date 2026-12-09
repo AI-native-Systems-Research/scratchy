@@ -965,6 +965,62 @@ pub fn verdict_for(metric: &str, ratio: f64, lead: Lead, mine: &str, rival: &str
     }
 }
 
+/// One row of a summary map, as metal.html and spyre.html both read load:
+/// prefill (P) and decode (D) with one user, then each request's end-to-end
+/// latency with each users count above one ("4u"). Once requests share the
+/// device, scheduling only moves a request's wait between its first token and
+/// the rest, so their sum is what compares. [`LoadRow::rows`] is the only way
+/// to one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoadRow {
+    Prefill,
+    Decode,
+    EndToEnd(Shared),
+}
+
+/// A users count above one: the load an end-to-end row is read at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shared(u32);
+
+impl Shared {
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl LoadRow {
+    /// The rows a set of users counts gives, top to bottom: P and D where one
+    /// user ran, then an end-to-end row per count above one, ascending.
+    pub fn rows(users: impl IntoIterator<Item = u32>) -> Vec<LoadRow> {
+        let users: BTreeSet<u32> = users.into_iter().collect();
+        let alone = users
+            .contains(&1)
+            .then_some([LoadRow::Prefill, LoadRow::Decode]);
+        let shared = users
+            .into_iter()
+            .filter(|&u| u > 1)
+            .map(|u| LoadRow::EndToEnd(Shared(u)));
+        alone.into_iter().flatten().chain(shared).collect()
+    }
+
+    /// Its label down the map's side: "P", "D", "4u".
+    pub fn label(self) -> String {
+        match self {
+            LoadRow::Prefill => "P".to_string(),
+            LoadRow::Decode => "D".to_string(),
+            LoadRow::EndToEnd(u) => format!("{}u", u.get()),
+        }
+    }
+
+    /// The users count it is read at.
+    pub fn users(self) -> u32 {
+        match self {
+            LoadRow::Prefill | LoadRow::Decode => 1,
+            LoadRow::EndToEnd(u) => u.get(),
+        }
+    }
+}
+
 /// What [`verdict`] says: the heading's text, and the winner as [`Tip`]'s tag.
 pub struct Verdict {
     pub text: String,
@@ -1607,9 +1663,27 @@ pub fn highlight<'s>(steps: impl Iterator<Item = (Better, &'s mut Step)>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Axis, AxisDomain, Better, RATIO_RANGE, RATIO_SPAN, RATIO_STEPS, Ramp, Side, Step,
+        Axis, AxisDomain, Better, LoadRow, RATIO_RANGE, RATIO_SPAN, RATIO_STEPS, Ramp, Side, Step,
         TableAxes, ratio_step, spark_points,
     };
+
+    #[test]
+    fn a_summary_map_reads_one_user_by_phase_and_load_end_to_end() {
+        let labels = |users: Vec<u32>| -> Vec<(String, u32)> {
+            LoadRow::rows(users)
+                .into_iter()
+                .map(|l| (l.label(), l.users()))
+                .collect()
+        };
+        let at = |l: &str, u: u32| (l.to_string(), u);
+        assert_eq!(
+            labels(vec![8, 1, 4, 4]),
+            [at("P", 1), at("D", 1), at("4u", 4), at("8u", 8)]
+        );
+        // No one-user run, no P or D: they are read alone.
+        assert_eq!(labels(vec![2]), [at("2u", 2)]);
+        assert!(labels(vec![0]).is_empty(), "no users is no row");
+    }
 
     const SCRATCHY: Side = Side {
         line: "scratchy",
