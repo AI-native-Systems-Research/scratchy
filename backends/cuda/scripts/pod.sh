@@ -1,8 +1,8 @@
 # What every pod-side run script does the same way, stated once: the exports, a step (`run`), a stop
 # (`stop`), GPU hygiene, the server helpers, the clone and the setup steps. drive.sh copies it in
-# beside models.sh; e2e.sh, kernels.sh and nsys.sh source it as /work/pod.sh, after setting DONE
-# (their last line, which drive.sh waits for). Sourcing it defines functions and exports; it runs
-# nothing.
+# beside models.sh; e2e.sh, kernels.sh, nsys.sh and matrix.sh source it as /work/pod.sh, after
+# setting DONE (their last line, which drive.sh waits for). Sourcing it defines functions and
+# exports; it runs nothing.
 # shellcheck shell=bash
 
 export PATH=/usr/local/cuda/bin:/root/.cargo/bin:/opt/hf/bin:$PATH CUDA_COMPUTE_CAP=90 SCRATCHY_GPU=h100

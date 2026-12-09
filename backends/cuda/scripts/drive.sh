@@ -1,7 +1,8 @@
 #!/bin/bash
 # usage: drive.sh POD SCRIPT PIN|- [script args...]
-# Runs SCRIPT (kernels.sh, e2e.sh or nsys.sh) in a fresh H100 pod named POD, waits for its last line, copies
-# its logs and results to $WORKDIR/logs/POD, and deletes the pod, always. One pod per call.
+# Runs SCRIPT (kernels.sh, e2e.sh, nsys.sh or matrix.sh) in a fresh H100 pod named POD, waits for
+# its last line, copies its logs and results to $WORKDIR/logs/POD, and deletes the pod, always.
+# One pod per call.
 #
 # Environment (README.md): NAMESPACE (required), KUBE_CONTEXT (default: kubectl's current one),
 # WORKDIR (default: the current directory), the pod template's fields (IMAGE, NODE_SELECTOR_KEY,
@@ -46,7 +47,7 @@ k cp $env_sh $POD:/work/env.sh
 k cp "$SCR" $POD:/work/run.sh
 for f in ab.py coh.py cmp.py report.py pids.py models.sh pod.sh; do k cp "$SD/$f" $POD:/work/$f; done
 k exec $POD -- sh -c "nohup bash /work/run.sh $* >/work/run.out 2>&1 &"
-until k exec $POD -- grep -q -E "MODEL_DONE|K_DONE|NSYS_DONE|STOP" /logs/exits.txt 2>/dev/null; do alive || { echo "POD GONE: $POD"; k get events --field-selector involvedObject.name=$POD 2>&1 | tail -5; exit 1; }; /bin/sleep 45; done
+until k exec $POD -- grep -q -E "MODEL_DONE|K_DONE|NSYS_DONE|MATRIX_DONE|STOP" /logs/exits.txt 2>/dev/null; do alive || { echo "POD GONE: $POD"; k get events --field-selector involvedObject.name=$POD 2>&1 | tail -5; exit 1; }; /bin/sleep 45; done
 k exec $POD -- sh -c 'cat /logs/exits.txt' > logs/$POD/exits.txt
 for f in $(k exec $POD -- sh -c 'ls /logs'); do k exec $POD -- cat /logs/$f > logs/$POD/$f 2>/dev/null; done
 # The results come out in two parts: one tar of everything but the built binaries and Nsight files,
