@@ -1245,17 +1245,11 @@ mod tests {
         let at = |c: u64, m: u64| {
             (1 << 20) + c * win.cut_bytes() + 2 * block.get() + m * RDMA_MESSAGE_CAP_BYTES
         };
-        assert_eq!(
-            slots,
-            [
-                (0, 0, at(0, 0)),
-                (0, 1, at(0, 1)),
-                (0, 2, at(0, 2)),
-                (1, 0, at(1, 0)),
-                (1, 1, at(1, 1)),
-                (1, 2, at(1, 2)),
-            ]
-        );
+        // The block is three messages, so three slots in every cut, cut by cut.
+        let want: Vec<(u32, u32, u64)> = (0..WINDOW_CUTS as u64)
+            .flat_map(|c| (0..3u64).map(move |m| (c as u32, m as u32, at(c, m))))
+            .collect();
+        assert_eq!(slots, want);
         let widest =
             Payload::new(u64::from(<TpWorld<4> as Tp>::MESSAGES_PER_CUT) * RDMA_MESSAGE_CAP_BYTES)
                 .unwrap();
