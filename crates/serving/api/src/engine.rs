@@ -5924,23 +5924,21 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_over_cap_fan_out_is_refused_before_any_prompt_is_tokenized() {
-        // Each prompt is also too long for the model's context, so if any per-prompt
-        // work ran first the error would be the length one. The fan-out cap runs
-        // before a single prompt is tokenized, so it is the fan-out error that wins.
+    async fn an_over_cap_fan_out_is_refused_before_any_prompt_is_processed() {
+        // truncate_prompt_tokens=0 is refused by truncate_prompt, once per prompt, which
+        // runs inside tokenize_completion_prompts — the per-prompt work the cap must
+        // precede. If the cap ran after it, the error would be the truncate one; the
+        // fan-out error is proof no per-prompt work ran.
         let engine = Arc::new(make_test_engine());
         engine.spawn_step_loop();
-        let over_cap_and_too_long = protocol::CompletionRequest {
+        let over_cap = protocol::CompletionRequest {
             n: 1,
+            truncate_prompt_tokens: Some(0),
             ..make_completion_request(Some(protocol::CompletionPrompt::MultipleTokenIds(
                 vec![vec![1; 5000]; MAX_SEQUENCES_PER_CALL + 1],
             )))
         };
-        let err = engine
-            .completion(over_cap_and_too_long)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = engine.completion(over_cap).await.unwrap_err().to_string();
         assert!(err.contains("fan out"), "error was: {err}");
     }
 
