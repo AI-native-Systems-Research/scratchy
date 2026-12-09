@@ -20,10 +20,11 @@ use crate::carbon::{
     TabsKind, Tile, headers, part,
 };
 use crate::charts::{
-    BarPoint, Lead, LoadRow, NOISE, RatioSquare, Side, SparkAxes, Step, TableAxes, Tip, colour,
-    glance_maps, glance_mini, grouped_bars, highlight, sparkline, verdict_for,
+    BarPoint, Lead, LoadRow, NOISE, Side, SparkAxes, Step, Tip, colour, grouped_bars, highlight,
+    sparkline, verdict_for,
 };
 use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
+use crate::summary_map::{MapRow, MapSquare, SummaryMap};
 use crate::{DASH, Site, datafile, slug, thousands_f};
 use data::{Cell, Dtype, Metric, Notes, Progress, Provenance, Sweep, Verdict};
 
@@ -933,6 +934,24 @@ fn read_by(load: LoadRow) -> Metric {
     }
 }
 
+/// What a summary-map row measures, under its name in its label's tooltip.
+fn load_about(load: LoadRow) -> String {
+    match load {
+        LoadRow::Prefill => "Time to first token, one request at a time: how long the prompt \
+                             takes before the answer starts."
+            .to_string(),
+        LoadRow::Decode => "Inter-token latency, one request at a time: how fast the answer \
+                            streams once it has started."
+            .to_string(),
+        LoadRow::EndToEnd(u) => format!(
+            "Each request's time from sending it to its last token, with {} requests at once. \
+             Once requests share the cards, scheduling only moves a request's wait between its \
+             first token and the rest, so their sum is what compares.",
+            u.get()
+        ),
+    }
+}
+
 /// The glance's heat maps as metal.html draws its summary map: a row per
 /// model and dtype, a column per tensor-parallel degree, each cell that row's
 /// map at that degree — P, D, then an end-to-end row per batch rung above one
@@ -940,94 +959,90 @@ fn read_by(load: LoadRow) -> Metric {
 /// is on one screen, every dimension of it along one axis.
 fn glance(sweep: &Sweep) -> Element {
     let contexts = contexts(sweep);
-    let rows = series(sweep);
+    let all = series(sweep);
     let degrees = degrees(sweep);
-    let row_labels: Vec<String> = rows.iter().map(Series::label).collect();
-    let column_labels: Vec<String> = degrees.iter().map(|d| format!("tp/{d}")).collect();
-    // glance_maps hands a square back by its row's and column's labels; these
-    // maps take each label back to what it names.
-    let row_of: BTreeMap<&str, &Series> =
-        row_labels.iter().map(String::as_str).zip(&rows).collect();
-    let degree_of: BTreeMap<&str, u32> = column_labels
-        .iter()
-        .map(String::as_str)
-        .zip(degrees.iter().copied())
-        .collect();
-    let row_names: Vec<&str> = row_labels.iter().map(String::as_str).collect();
-    let column_names: Vec<&str> = column_labels.iter().map(String::as_str).collect();
     let loads = LoadRow::rows(BATCHES);
-    let map_name = loads
-        .iter()
-        .map(|l| l.label())
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let map = |series: &Series, tp: u32| -> Element {
-        let owned = Row {
-            model: series.model.clone(),
-            tp,
-        };
-        let row = &owned;
-        let dtype = series.dtype;
-        let grid = TableAxes {
-            across: ("context", contexts.clone()),
-            down: ("load", loads.iter().map(|l| l.label()).collect()),
-        };
-        let squares = loads
+    let labels: Vec<String> = all.iter().map(Series::label).collect();
+    let tp_labels: Vec<String> = degrees.iter().map(|d| format!("tp/{d}")).collect();
+    let mut squares = BTreeMap::new();
+    for (m, s) in all.iter().enumerate() {
+        for (r, &load) in loads.iter().enumerate() {
+            let (metric, b) = (read_by(load), load.users());
+            for (k, &tp) in degrees.iter().enumerate() {
+                let row = Row {
+                    model: s.model.clone(),
+                    tp,
+                };
+                for (c, context) in contexts.iter().enumerate() {
+                    let found = cell(sweep, &row, s.dtype, metric, b, context)
+                        .filter(|hit| hit.ratio().is_finite());
+                    let side = |v: fn(&Cell) -> f64| {
+                        found.map_or_else(|| DASH.to_string(), |hit| fmt_unit(metric, v(hit)))
+                    };
+                    let (ratio, head, tag) = match found {
+                        Some(hit) => {
+                            let v = verdict_for(
+                                metric.short(),
+                                hit.ratio(),
+                                lead(hit),
+                                SCRATCHY.line,
+                                TORCH.line,
+                            );
+                            (Ok((hit.ratio(), TORCH.line.to_string())), v.text, v.tag)
+                        }
+                        None => (
+                            Err("not measured".to_string()),
+                            "not measured".to_string(),
+                            None,
+                        ),
+                    };
+                    squares.insert(
+                        (m, r, k, c),
+                        MapSquare {
+                            ratio,
+                            tip: Tip {
+                                head,
+                                tag,
+                                accuracy: None,
+                                rows: vec![
+                                    ("Model", row.label()),
+                                    ("dtype", s.dtype.label().to_string()),
+                                    ("Workload", format!("{context} context @ batch {b}")),
+                                    (SCRATCHY.line, side(|c| c.scratchy)),
+                                    (TORCH.line, side(|c| c.torch)),
+                                ],
+                            },
+                            hatch: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let mut map = SummaryMap {
+        groups: tp_labels.iter().map(|t| (t.as_str(), Vec::new())).collect(),
+        columns: contexts.clone(),
+        machines: labels
             .iter()
-            .flat_map(|&load| {
-                let (metric, b, down) = (read_by(load), load.users(), load.label());
-                contexts.iter().map(move |c| {
-                    let found = cell(sweep, row, dtype, metric, b, c);
-                    let v = found.and_then(|hit| {
-                        let r = hit.ratio();
-                        r.is_finite().then(|| {
-                            verdict_for(metric.short(), r, lead(hit), SCRATCHY.line, TORCH.line)
-                        })
-                    });
-                    RatioSquare {
-                        across: c.clone(),
-                        down: down.clone(),
-                        ratio: found.map(Cell::ratio).filter(|r| r.is_finite()),
-                        highlight: false,
-                        tip: Some(Tip {
-                            head: v
-                                .as_ref()
-                                .map_or_else(|| "not measured".to_string(), |v| v.text.clone()),
-                            tag: v.and_then(|v| v.tag),
-                            accuracy: None,
-                            rows: vec![
-                                ("Model", row.label()),
-                                ("dtype", dtype.label().to_string()),
-                                ("Workload", format!("{c} context @ batch {b}")),
-                                (
-                                    SCRATCHY.line,
-                                    found.map_or_else(
-                                        || DASH.to_string(),
-                                        |hit| fmt_unit(metric, hit.scratchy),
-                                    ),
-                                ),
-                                (
-                                    TORCH.line,
-                                    found.map_or_else(
-                                        || DASH.to_string(),
-                                        |hit| fmt_unit(metric, hit.torch),
-                                    ),
-                                ),
-                            ],
-                        }),
-                    }
-                })
+            .map(|l| {
+                let rows = loads
+                    .iter()
+                    .map(|&load| MapRow {
+                        label: load.label(),
+                        name: read_by(load).label().to_string(),
+                        about: load_about(load),
+                    })
+                    .collect();
+                (l.as_str(), rows)
             })
-            .collect();
-        glance_mini(
-            grid,
-            squares,
-            format!("scratchy/{}", TORCH.line),
-            &map_name,
-            "no ratios",
-            &format!("{} {}", row.label(), dtype.label()),
-        )
+            .collect(),
+        squares,
+        labelled: BTreeSet::new(),
+        legend: None,
     };
+    // Per model and dtype at one degree.
+    map.label_blocks();
+    let summary = map.render("spyre-summary-scale");
     rsx! {
         Section { id: "glance", level: 2,
             Stack { gap: 4,
@@ -1046,28 +1061,24 @@ fn glance(sweep: &Sweep) -> Element {
                             ContentPanel { id: slug(HEAT_MAPS), shown: true,
                                 Stack { gap: 5,
                                     p { style: "contain: inline-size",
-                                        "A row per model and dtype, a column per tensor-parallel \
-                                         degree: tp/1 is the model on one card, tp/W sharded across \
-                                         W cards, both stacks serving it that wide. Each block is \
-                                         one map, as metal.html's summary: P is prefill (time to \
-                                         first token) and D decode (inter-token latency), one \
-                                         request at a time; 4u and 8u are each request's \
-                                         end-to-end latency, from sending it to its last token, \
-                                         with 4 and 8 requests at once. Under load, scheduling \
-                                         only moves a request's wait between its first token and \
-                                         the rest, so their sum is what compares. Columns are \
-                                         context, short to long. Colour is how many times faster \
+                                        "One map, as metal.html's summary: a block of rows per \
+                                         model and dtype, a block of columns per tensor-parallel \
+                                         degree (tp/1 is the model on one card, tp/W sharded \
+                                         across W cards, both stacks serving it that wide), and \
+                                         in each block a column per context, short to long. P is \
+                                         prefill (time to first token) and D decode (inter-token \
+                                         latency), one request at a time; 4u and 8u are each \
+                                         request's end-to-end latency, from sending it to its last \
+                                         token, with 4 and 8 requests at once. Under load, \
+                                         scheduling only moves a request's wait between its first \
+                                         token and the rest, so their sum is what compares. Each \
+                                         row's range is at its right. Colour is how many times faster \
                                          triton-scratchy is than torch-spyre. Blue faster, red \
                                          slower, the middle step within noise. Hover a square for \
                                          its ratio and its verdict by its 95% interval; a striped \
                                          square is a cell the sweep did not measure."
                                     }
-                                    {glance_maps(&row_names, &column_names, "minmax(0, 8rem)", true, |row, column| {
-                                        match (row_of.get(row), degree_of.get(column)) {
-                                            (Some(series), Some(&tp)) => map(series, tp),
-                                            _ => rsx! {},
-                                        }
-                                    })}
+                                    {summary}
                                 }
                             }
                             ContentPanel { id: slug(BY_CONTEXT), shown: false,

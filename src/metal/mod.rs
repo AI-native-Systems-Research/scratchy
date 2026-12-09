@@ -32,9 +32,9 @@ use crate::charts::{
     ratio_labels, sparkline, verdict,
 };
 use crate::chrome::{self, Content, Head, Library, Published, Root, Tab};
+use crate::summary_map::{BLOCK_LABELS, MapAt, MapRow, MapSquare, SummaryMap};
 use crate::{Site, datafile, slug};
 use data::{At, Cell, Model, RequestTiming, Run, Scenario};
-use datasets::{MapAt, MapRow, MapSquare, SummaryMap};
 use numbers::{Engine, Metric, NO_STREAM, failed_note, fmt, marks, served, timing};
 
 /// The run files, relative to the site's root: a folder a Mac, named for its chip
@@ -1820,12 +1820,6 @@ pub(super) fn over_time_charts(
     }
     charts
 }
-
-/// How many of a summary map's squares have their factor written in them, per machine and
-/// model — one model on one Mac, the map's own block: its slowest and fastest always in, the
-/// interesting colour steps between as far as the count goes. A whole-map budget left most
-/// blocks unlabelled, their fastest squares reading as if they had lost their ink.
-pub(super) const BLOCK_LABELS: usize = 4;
 
 /// One overview heat map's ratios, at its run's [`glance_answer`]: the rival, and each square's
 /// (users, prompt, how many times faster scratchy is, and scratchy's guesses kept).
