@@ -66,7 +66,7 @@ pub fn bucketed(c: &TaskCell) -> bool {
         .is_some_and(|p| p.iter().any(Option::is_some))
 }
 
-/// The bucket's energy-delay product per right answer, for `timing`: the energy its scored
+/// The bucket's energy-delay-accuracy product, for `timing`: the energy its scored
 /// requests spent over that time's span ([`joules`]: prefill joules for TTFT, decode joules for
 /// TPOT, the whole request's for end-to-end; the power log integrated, shared among the requests in
 /// flight), summed and divided by how many were right, times the time they took, summed and
@@ -173,7 +173,7 @@ pub fn joules(c: &TaskCell, timing: RequestTiming) -> Option<Vec<Option<f64>>> {
 mod tests {
     use super::*;
 
-    /// A bucket's EDP per right answer: its requests' summed joules over its right answers, times
+    /// A bucket's EDAP: its requests' summed joules over its right answers, times
     /// their summed time over its requests — a wrong answer's joules counted against the right
     /// ones, accuracy once, a request missing its time in neither; none where none was right, or
     /// the cell kept no joules a request.

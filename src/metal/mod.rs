@@ -2707,10 +2707,10 @@ mod tests {
         let mut runs = fixtures(&[REQUESTS_FIXTURE]);
         let html = shape(&mut runs, true);
         let pe = &html[..html
-            .find("id=\"musique-summary-edp-per-right-answer-scale\"")
-            .expect("the EDP per right answer map")];
+            .find("id=\"musique-summary-energy-delay-accuracy-product-edap-scale\"")
+            .expect("the EDAP map")];
         assert!(
-            pe.contains("EDP ×8.00 in favor of") && pe.contains(">scratchy</span>"),
+            pe.contains("EDAP ×8.00 in favor of") && pe.contains(">scratchy</span>"),
             "TPOT × decode joules a token, 0.5 against 4"
         );
         assert!(
@@ -2813,7 +2813,7 @@ mod tests {
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         let map = &html[..html
-            .find("id=\"musique-summary-edp-per-right-answer-scale\"")
+            .find("id=\"musique-summary-energy-delay-accuracy-product-edap-scale\"")
             .expect("the summary map")];
         assert!(map.contains(">Sliding window<"), "the class, as a column");
         assert!(!map.contains(">granite-4.2-3b<"), "not a column of its own");
@@ -2888,9 +2888,9 @@ mod tests {
         }
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        // The summary's first map, EDP per right answer: one model's squares, 4 rows by 4 buckets.
+        // The summary's first map, EDAP: one model's squares, 4 rows by 4 buckets.
         let map = &html[..html
-            .find("id=\"musique-summary-edp-per-right-answer-scale\"")
+            .find("id=\"musique-summary-energy-delay-accuracy-product-edap-scale\"")
             .expect("the summary map")];
         assert_eq!(
             map.matches("width: 2.25rem; height: 2.25rem").count(),

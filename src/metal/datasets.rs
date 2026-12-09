@@ -196,7 +196,7 @@ pub(super) fn title(dataset: &str) -> String {
 pub(super) fn page_nav(dataset: &str) -> Vec<(String, String)> {
     let id = slug(&title(dataset));
     let mut nav = vec![
-        (format!("#{id}"), "EDP".to_string()),
+        (format!("#{id}"), "EDAP".to_string()),
         (
             format!("#{id}-latency"),
             "Latency distributions".to_string(),
@@ -1011,7 +1011,7 @@ fn summary_map(
                 if ours.energy.is_none() || theirs.energy.is_none() {
                     return Err("no energy on one side".into());
                 }
-                // The EDP of a right answer: the scored requests' summed energy over that time's
+                // The EDAP: the scored requests' summed energy over that time's
                 // span over the right answers, so a wrong one counts against the side, times
                 // their time a request ([`buckets::time_joules_per_right_in`], [`buckets::joules`]).
                 // A side that kept no such energy has none to multiply, so no square, and the
@@ -1085,11 +1085,11 @@ fn summary_map(
                         (sides.0.is_some() || sides.1.is_some()).then_some(sides)
                     });
                     let stem = p.as_ref().map_or("", |p| p.stem);
-                    // The metric a square's ratio is on: the row's measure, or the energy-delay
-                    // product the map as a whole scores.
+                    // The metric a square's ratio is on: the row's measure, or the
+                    // energy-delay-accuracy product the map as a whole scores.
                     let metric = match scale {
                         Scale::Performance => row.name,
-                        Scale::EnergyDelay => "EDP",
+                        Scale::EnergyDelay => "EDAP",
                     };
                     let (head, tag) = match &got {
                         Ok((r, vs)) => {
@@ -1247,9 +1247,9 @@ struct Row {
 #[derive(Clone, Copy, PartialEq)]
 struct Measure(RequestTiming);
 
-/// How a summary map compares its rows' times: the energy-delay product per right answer, the
-/// energy over each time's span a right answer cost times the time a request took (EDP per right
-/// answer, the first tab), or the time alone (Raw Performance). Smaller is better on both.
+/// How a summary map compares its rows' times: the energy-delay-accuracy product, every scored
+/// request's energy and time — a wrong answer's wasted energy included — divided by the right
+/// answers (EDAP, the first tab), or the time alone (Raw Performance). Smaller is better on both.
 #[derive(Clone, Copy, PartialEq)]
 enum Scale {
     EnergyDelay,
@@ -1276,7 +1276,7 @@ impl Scale {
     /// Its tab label, which also names its panel.
     fn title(self) -> &'static str {
         match self {
-            Scale::EnergyDelay => "EDP per right answer",
+            Scale::EnergyDelay => "Energy-Delay-Accuracy Product (EDAP)",
             Scale::Performance => "Raw Performance",
         }
     }
@@ -1286,17 +1286,13 @@ impl Scale {
         match self {
             Scale::EnergyDelay => rsx! {
                 p { style: "contain: inline-size",
-                    "The energy-delay product (EDP) is a request's time × the energy it spent over \
-                     that time, so waiting longer and burning more energy both raise it; smaller is \
-                     better ("
+                    "The energy-delay-accuracy product (EDAP): every scored request's energy and \
+                     time — wrong answers' wasted energy included — divided by the right answers \
+                     ("
                     a { href: EDP_SOURCES[0].1, "{EDP_SOURCES[0].0}" }
                     "; "
                     a { href: EDP_SOURCES[1].1, "{EDP_SOURCES[1].0}" }
-                    "). Each square compares scratchy's EDP per right answer with its rival's: the \
-                     joules every scored request spent, summed and divided by the right answers, \
-                     times the time those requests took, summed and divided by how many there are. \
-                     A wrong answer's energy is spent and buys nothing, so it counts against the \
-                     engine that gave it."
+                    "). Smaller is better."
                 }
             },
             Scale::Performance => rsx! {
@@ -1334,19 +1330,19 @@ impl Scale {
                 "End-to-end time with that many users at once: send to last token."
             }
             (Scale::EnergyDelay, RequestTiming::Ttft) => {
-                "The prefill's EDP per right answer with 1 user: every scored request's joules \
+                "The prefill's EDAP with 1 user: every scored request's joules \
                  before its first token, summed and divided by the right answers, times their mean \
                  time to first token. \
                  Smaller is better."
             }
             (Scale::EnergyDelay, RequestTiming::Tpot) => {
-                "One decoded token's EDP per right answer with 1 user: every scored request's decode \
+                "One decoded token's EDAP with 1 user: every scored request's decode \
                  joules a token, summed and divided by the right answers, times their mean time per \
                  output token. \
                  Smaller is better."
             }
             (Scale::EnergyDelay, RequestTiming::E2el) => {
-                "A request's EDP per right answer with that many users at once: every scored \
+                "A request's EDAP with that many users at once: every scored \
                  request's joules, summed and divided by the right answers, times their mean \
                  send-to-last-token time. \
                  Smaller is better."
