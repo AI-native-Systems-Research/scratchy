@@ -11,7 +11,7 @@ use std::fmt;
 use dioxus::prelude::*;
 use serde::Serialize;
 
-use crate::carbon::{Alignment, Definition, Layer, Stack, Tile, TipHeading};
+use crate::carbon::{Alignment, Chip, Definition, Layer, Stack, Tile, TipHeading};
 
 /// Draws every chart from its rendered spec.
 pub const CHARTS_JS: &str = include_str!("charts.js");
@@ -1012,98 +1012,283 @@ pub fn ratio_ink(step: usize) -> &'static str {
     }
 }
 
-/// One engine's mark on a [`range_dots`] row: its series class (`s1`, `s2`, as the charts colour
-/// it), its name, and its value with its range on a 0 to 1 scale, the tooltip's lines; or, where
-/// it has none, why, written on its line instead.
-pub struct RangeMark {
-    pub class: &'static str,
-    pub name: String,
-    pub at: Result<(f64, f64, f64), String>,
-    pub tip: Vec<String>,
-}
-
-/// A [`range_dots`] group: its heading, and its rows, each a label and its engines' marks.
-pub type RangeGroup = (String, Vec<(String, Vec<RangeMark>)>);
-
-/// Values with their ranges on one 0 to 100% line a row, grouped: each group a heading, each row
-/// a label and a line an engine, its dot at the value and a bar over its range, so two engines'
-/// ranges read as overlapping or apart at a glance. The first series is a filled dot, the rest
-/// hollow, so they read apart without colour too. Plain HTML: no chart data to fetch.
-pub fn range_dots(groups: &[RangeGroup]) -> Element {
-    let grid = "light-dark(#e0e0e0, #393939)";
-    let pct = |v: f64| format!("{:.2}%", (v * 100.0).clamp(0.0, 100.0));
-    // The engines named in the legend, in their first row's order.
-    let mut legend: Vec<(&'static str, String)> = Vec::new();
-    for (_, rows) in groups {
-        for (_, marks) in rows {
-            for m in marks {
-                if !legend.iter().any(|(c, _)| *c == m.class) {
-                    legend.push((m.class, m.name.clone()));
+/// A [`Tip`] drawn as a tooltip's content, in plain HTML as charts.js draws it in Carbon's: the
+/// heading bold, its winner's chip after it, then label–value rows, the label dimmed; and each
+/// side's accuracy, a chip a side in its series colour, a dimmed dash where a side was not scored.
+pub fn tip_content(tip: &Tip) -> Element {
+    rsx! {
+        cds-tooltip-content { style: "text-align: left",
+            TipHeading { heading: tip.head.clone(), tag: tip.tag.clone() }
+            for (label, value) in &tip.rows {
+                div { style: "display: flex; justify-content: space-between; gap: 1rem",
+                    span { style: "opacity: 0.65", "{label}" }
+                    span { "{value}" }
+                }
+            }
+            if let Some((ours, theirs)) = &tip.accuracy {
+                div { style: "display: flex; justify-content: space-between; gap: 1rem",
+                    span { style: "opacity: 0.65", "Accuracy" }
+                    span { style: "display: flex",
+                        if let Some(a) = ours {
+                            Chip { color: colour("s1"), label: a.clone() }
+                        } else {
+                            span { style: "opacity: 0.65", "—" }
+                        }
+                        if let Some(t) = theirs {
+                            Chip { color: colour("s2"), label: t.clone() }
+                        } else {
+                            span { style: "opacity: 0.65", "—" }
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/// A distribution as a box plot draws it: its whiskers' ends, its quartiles and median, and the
+/// values past the whiskers it marks as circles, in ascending order.
+#[derive(Debug, PartialEq)]
+pub struct Spread {
+    pub low: f64,
+    pub q1: f64,
+    pub median: f64,
+    pub q3: f64,
+    pub high: f64,
+    pub outliers: Vec<f64>,
+}
+
+/// One engine's box on a [`box_plots`] line: its series class (`s1`, `s2`), its name, its
+/// spread and the label its furthest outlier carries; or, where it has none, why, written on its
+/// line instead. Its tooltip is a [`Tip`].
+pub struct BoxMark {
+    pub class: &'static str,
+    pub name: String,
+    pub at: Result<(Spread, Option<String>), String>,
+    pub tip: Tip,
+}
+
+/// A [`box_plots`] group: its heading, and its rows, each a label and its outcomes, each an
+/// outcome's name and its engines' boxes.
+pub type BoxGroup = (String, Vec<(String, Vec<(&'static str, Vec<BoxMark>)>)>);
+
+/// Box plots on a log axis, grouped: a panel a group, each with its own axis over the decades its
+/// values span, `unit` after each tick; a row a label, split into its outcomes, a line each
+/// engine. The box spans the quartiles, a line at the median; its whiskers reach the furthest
+/// value inside the fences; circles mark the outliers, the furthest labelled. The first series is
+/// a filled box, the rest hollow, so they read apart without colour too. Plain HTML: no chart
+/// data to fetch.
+pub fn box_plots(groups: &[BoxGroup], unit: &str) -> Element {
+    let grid = "light-dark(#e0e0e0, #393939)";
+    let surface = "light-dark(#ffffff, #161616)";
+    let mut legend: Vec<(&'static str, String)> = Vec::new();
+    for m in groups
+        .iter()
+        .flat_map(|(_, rows)| rows)
+        .flat_map(|(_, outs)| outs)
+        .flat_map(|(_, ms)| ms)
+    {
+        if !legend.iter().any(|(c, _)| *c == m.class) {
+            legend.push((m.class, m.name.clone()));
+        }
+    }
     let first = legend.first().map(|(c, _)| *c);
-    let dot = move |class: &str| {
+    let fill = move |class: &str| {
         let c = colour(class);
         match Some(class) == first {
             true => format!("background: {c}; border: 2px solid {c}"),
-            false => format!("background: light-dark(#ffffff, #161616); border: 2px solid {c}"),
+            false => format!("background: {surface}; border: 2px solid {c}"),
         }
     };
-    // The axis a panel draws over its lines: 0 to 100% in quarters.
-    let axis = rsx! {
-        div {}
-        div { style: "position: relative; height: 1rem; font-size: 0.625rem; margin: 0 0.5rem",
-            for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
-                span { style: "position: absolute; left: {pct(t)}; transform: translateX(-50%)", "{t * 100.0:.0}%" }
-            }
-        }
+    // The median's line: the surface across a filled box, the series' own in a hollow one.
+    let median_ink = move |class: &str| match Some(class) == first {
+        true => surface.to_string(),
+        false => colour(class).to_string(),
+    };
+    // The legend's outlier circle: no series' own, as it stands for every series'.
+    let ring = colour("");
+    let tick = |v: f64| match v {
+        v if v >= 1000.0 => format!("{}k", crate::thousands((v / 1000.0) as usize)),
+        v if v >= 1.0 => format!("{v:.0}"),
+        v => format!("{v}"),
     };
     rsx! {
         Stack { gap: 3,
-            div { style: "display: flex; gap: 1.5rem; font-size: 0.75rem",
+            div { style: "display: flex; flex-wrap: wrap; gap: 1.5rem; font-size: 0.75rem",
                 for (class, name) in &legend {
                     span { style: "display: inline-flex; align-items: center; gap: 0.375rem",
-                        span { style: "width: 10px; height: 10px; border-radius: 50%; box-sizing: border-box; {dot(class)}" }
+                        span { style: "width: 14px; height: 8px; border-radius: 2px; box-sizing: border-box; {fill(class)}" }
+                        "{name}"
+                    }
+                }
+                span { style: "display: inline-flex; align-items: center; gap: 0.375rem",
+                    span { style: "width: 8px; height: 8px; border-radius: 50%; box-sizing: border-box; border: 2px solid {ring}" }
+                    "a request past the whiskers"
+                }
+            }
+            div { style: "display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 1rem 1.5rem; align-items: start",
+                for (heading, rows) in groups {
+                    {
+                        // The panel's decades: from the power of ten at or under its least value
+                        // to the one at least half a decade over its greatest, room for its label;
+                        // one at least.
+                        let values = || (rows.iter()).flat_map(|(_, outs)| outs).flat_map(|(_, ms)| ms)
+                            .filter_map(|m| m.at.as_ref().ok())
+                            .flat_map(|(s, _)| [s.low, s.high].into_iter().chain(s.outliers.iter().copied()));
+                        let lo = values().map(f64::log10).fold(f64::INFINITY, f64::min).floor();
+                        let hi = (values().map(f64::log10).fold(f64::NEG_INFINITY, f64::max) + 0.5).ceil();
+                        let (lo, hi) = if lo.is_finite() && hi.is_finite() { (lo, hi.max(lo + 1.0)) } else { (0.0, 1.0) };
+                        let x = move |v: f64| (v.log10() - lo) / (hi - lo) * 100.0;
+                        let pct = move |v: f64| format!("{:.2}%", x(v).clamp(0.0, 100.0));
+                        let decades = (hi - lo) as i32;
+                        let step = format!("{:.4}%", 100.0 / f64::from(decades));
+                        // The rule over a row's first outcome, as over its label.
+                        let rule = |k: usize| if k == 0 { format!("border-top: 1px solid {grid}") } else { String::new() };
+                        // A label right of its circle, in the half decade the axis leaves it; left,
+                        // over the surface, where a lone label is nearer the edge than that.
+                        let beside = move |v: f64| if x(v) > 88.0 { format!("transform: translate(calc(-100% - 7px), -50%); background: {surface}") } else { "transform: translate(7px, -50%)".to_string() };
+                        rsx! {
+                            div { style: "display: grid; grid-template-columns: max-content max-content minmax(0, 1fr); column-gap: 0.5rem; row-gap: 0.125rem; align-items: center",
+                                div { style: "grid-column: 1 / -1; font-weight: 600; font-size: 0.875rem; margin-bottom: 0.25rem", "{heading}" }
+                                div { style: "grid-column: 1 / 3" }
+                                div { style: "position: relative; height: 1rem; font-size: 0.625rem; margin: 0 0.5rem",
+                                    for d in 0..=decades {
+                                        span { style: "position: absolute; left: {pct(10f64.powf(lo + f64::from(d)))}; transform: translateX(-50%); white-space: nowrap",
+                                            "{tick(10f64.powf(lo + f64::from(d)))}"
+                                            if d == decades { " {unit}" }
+                                        }
+                                    }
+                                }
+                                for (label, outcomes) in rows {
+                                    div { style: "grid-row: span {outcomes.len()}; font-size: 0.75rem; white-space: nowrap; align-self: stretch; padding-top: 0.25rem; border-top: 1px solid {grid}", "{label}" }
+                                    for (k, (outcome, marks)) in outcomes.iter().enumerate() {
+                                        div { style: "font-size: 0.625rem; line-height: 1.1; opacity: 0.75; width: 2.75rem; align-self: stretch; display: flex; align-items: center; {rule(k)}", "{outcome}" }
+                                        div { style: "position: relative; height: calc({marks.len()} * 0.875rem + 0.375rem); margin: 0 0.5rem; background: linear-gradient(to right, {grid} 1px, transparent 1px) 0 0 / {step} 100%; border-right: 1px solid {grid}",
+                                            for (j, m) in marks.iter().enumerate() {
+                                                {
+                                                    let top = format!("calc({j} * 0.875rem + 0.625rem)");
+                                                    match &m.at {
+                                                        Ok((b, extreme)) => {
+                                                            let c = colour(m.class);
+                                                            let furthest = (b.outliers.iter().copied())
+                                                                .max_by(|a, z| (a.ln() - b.median.ln()).abs().total_cmp(&(z.ln() - b.median.ln()).abs()));
+                                                            rsx! {
+                                                                div { style: "position: absolute; top: {top}; left: {pct(b.low)}; width: calc({pct(b.high)} - {pct(b.low)}); height: 2px; transform: translateY(-50%); background: {c}" }
+                                                                div { style: "position: absolute; top: {top}; left: calc({pct(b.q1)} - 1px); width: calc({pct(b.q3)} - {pct(b.q1)} + 2px); height: 10px; transform: translateY(-50%); box-sizing: border-box; border-radius: 2px; {fill(m.class)}" }
+                                                                div { style: "position: absolute; top: {top}; left: {pct(b.median)}; width: 2px; height: 6px; transform: translate(-50%, -50%); background: {median_ink(m.class)}" }
+                                                                for o in &b.outliers {
+                                                                    div { style: "position: absolute; top: {top}; left: {pct(*o)}; width: 8px; height: 8px; border-radius: 50%; box-sizing: border-box; transform: translate(-50%, -50%); background: {surface}; border: 2px solid {c}" }
+                                                                }
+                                                                if let (Some(f), Some(text)) = (furthest, extreme) {
+                                                                    span { style: "position: absolute; top: {top}; left: {pct(f)}; {beside(f)}; font-size: 0.625rem; white-space: nowrap; line-height: 1", "{text}" }
+                                                                }
+                                                                // The hover target, over the median: a size of its own, as Carbon wraps
+                                                                // its trigger in an inline box a width in percent cannot fill.
+                                                                cds-tooltip { "align": "top", style: "position: absolute; top: {top}; left: {pct(b.median)}; transform: translate(-50%, -50%); display: flex",
+                                                                    div { tabindex: "0", style: "width: 14px; height: 14px" }
+                                                                    {tip_content(&m.tip)}
+                                                                }
+                                                            }
+                                                        }
+                                                        Err(why) => rsx! {
+                                                            div { style: "position: absolute; top: {top}; left: 0.25rem; transform: translateY(-50%); font-size: 0.6875rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: calc(100% - 0.5rem)",
+                                                                "{m.name}: {why}"
+                                                            }
+                                                        },
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One engine's line on a [`median_spans`] row: its series class (`s1`, `s2`), its name, its
+/// lowest, median and highest values on a 0 to 100 scale, and its tooltip.
+pub struct Span {
+    pub class: &'static str,
+    pub name: String,
+    pub low: f64,
+    pub median: f64,
+    pub high: f64,
+    pub tip: Tip,
+}
+
+/// Spans on one 0 to 100% axis, a row a label (a model) and a line an engine: a box from its
+/// lowest value to its highest, a line at its median, and the three written beside it, so two
+/// engines' rows read against each other at a glance. The first series is a filled box, the rest
+/// hollow, so they read apart without colour too. Plain HTML: no chart data to fetch.
+pub fn median_spans(rows: &[(String, Vec<Span>)]) -> Element {
+    let grid = "light-dark(#e0e0e0, #393939)";
+    let surface = "light-dark(#ffffff, #161616)";
+    let pct = |v: f64| format!("{:.2}%", v.clamp(0.0, 100.0));
+    let mut legend: Vec<(&'static str, String)> = Vec::new();
+    for s in rows.iter().flat_map(|(_, spans)| spans) {
+        if !legend.iter().any(|(c, _)| *c == s.class) {
+            legend.push((s.class, s.name.clone()));
+        }
+    }
+    let first = legend.first().map(|(c, _)| *c);
+    let fill = move |class: &str| {
+        let c = colour(class);
+        match Some(class) == first {
+            true => format!("background: {c}; border: 2px solid {c}"),
+            false => format!("background: {surface}; border: 2px solid {c}"),
+        }
+    };
+    let median_ink = move |class: &str| match Some(class) == first {
+        true => surface.to_string(),
+        false => colour(class).to_string(),
+    };
+    rsx! {
+        Stack { gap: 3,
+            div { style: "display: flex; flex-wrap: wrap; gap: 1.5rem; font-size: 0.75rem",
+                for (class, name) in &legend {
+                    span { style: "display: inline-flex; align-items: center; gap: 0.375rem",
+                        span { style: "width: 14px; height: 8px; border-radius: 2px; box-sizing: border-box; {fill(class)}" }
                         "{name}"
                     }
                 }
             }
-            // A panel a group, side by side as the latency plots are, each with its own axis.
-            div { style: "display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 1rem 1.5rem; align-items: start",
-                for (heading, rows) in groups {
-                    div { style: "display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 0.75rem; row-gap: 0.25rem; align-items: center",
-                        div { style: "grid-column: 1 / -1; font-weight: 600; font-size: 0.875rem; margin-bottom: 0.25rem", "{heading}" }
-                        {axis.clone()}
-                        for (label, marks) in rows {
-                            div { style: "font-size: 0.75rem; white-space: nowrap", "{label}" }
-                            div { style: "position: relative; height: calc({marks.len()} * 1rem + 0.25rem); margin: 0 0.5rem; background: linear-gradient(to right, {grid} 1px, transparent 1px) 0 0 / 25% 100%; border-right: 1px solid {grid}",
-                                for (k, m) in marks.iter().enumerate() {
-                                    {
-                                        let top = format!("calc({k} * 1rem + 0.625rem)");
-                                        match &m.at {
-                                            Ok((v, lo, hi)) => {
-                                                let c = colour(m.class);
-                                                rsx! {
-                                                    div { style: "position: absolute; top: {top}; left: {pct(*lo)}; width: calc({pct(*hi)} - {pct(*lo)}); height: 2px; transform: translateY(-50%); background: {c}" }
-                                                    cds-tooltip { "align": "top", style: "position: absolute; top: {top}; left: {pct(*v)}; transform: translate(-50%, -50%); display: flex",
-                                                        div { tabindex: "0", style: "width: 10px; height: 10px; border-radius: 50%; box-sizing: border-box; {dot(m.class)}" }
-                                                        cds-tooltip-content { style: "text-align: left",
-                                                            TipHeading { heading: m.name.clone() }
-                                                            for line in &m.tip { div { "{line}" } }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            Err(why) => rsx! {
-                                                div { style: "position: absolute; top: {top}; left: 0.25rem; transform: translateY(-50%); font-size: 0.6875rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: calc(100% - 0.5rem)",
-                                                    "{m.name}: {why}"
-                                                }
-                                            },
-                                        }
+            div { style: "display: grid; grid-template-columns: max-content minmax(8rem, 1fr) max-content; column-gap: 0.75rem; row-gap: 0.375rem; align-items: center; max-width: 52rem",
+                div {}
+                div { style: "position: relative; height: 1rem; font-size: 0.625rem; margin: 0 0.5rem",
+                    for t in [0.0, 25.0, 50.0, 75.0, 100.0] {
+                        span { style: "position: absolute; left: {pct(t)}; transform: translateX(-50%)", "{t:.0}%" }
+                    }
+                }
+                div { style: "font-size: 0.625rem; opacity: 0.75", "median (lowest–highest)" }
+                for (label, spans) in rows {
+                    div { style: "font-size: 0.75rem; white-space: nowrap", "{label}" }
+                    div { style: "position: relative; height: calc({spans.len()} * 1rem + 0.25rem); margin: 0 0.5rem; background: linear-gradient(to right, {grid} 1px, transparent 1px) 0 0 / 25% 100%; border-right: 1px solid {grid}",
+                        for (k, s) in spans.iter().enumerate() {
+                            {
+                                let top = format!("calc({k} * 1rem + 0.625rem)");
+                                rsx! {
+                                    div { style: "position: absolute; top: {top}; left: calc({pct(s.low)} - 1px); width: calc({pct(s.high)} - {pct(s.low)} + 2px); height: 10px; transform: translateY(-50%); box-sizing: border-box; border-radius: 2px; {fill(s.class)}" }
+                                    div { style: "position: absolute; top: {top}; left: {pct(s.median)}; width: 2px; height: 6px; transform: translate(-50%, -50%); background: {median_ink(s.class)}" }
+                                    // The hover target, over the median: a size of its own, as Carbon wraps its
+                                    // trigger in an inline box a width in percent cannot fill.
+                                    cds-tooltip { "align": "top", style: "position: absolute; top: {top}; left: {pct(s.median)}; transform: translate(-50%, -50%); display: flex",
+                                        div { tabindex: "0", style: "width: 14px; height: 14px" }
+                                        {tip_content(&s.tip)}
                                     }
                                 }
+                            }
+                        }
+                    }
+                    div { style: "display: grid; row-gap: 0; font-size: 0.75rem; font-variant-numeric: tabular-nums",
+                        for s in spans {
+                            div { style: "height: 1rem; line-height: 1rem; white-space: nowrap",
+                                strong { "{s.median:.0}%" }
+                                " ({s.low:.0}–{s.high:.0}%)"
                             }
                         }
                     }

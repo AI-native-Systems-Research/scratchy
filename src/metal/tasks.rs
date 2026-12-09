@@ -1,12 +1,15 @@
 //! The real-task view: each dataset workload a model ran, scratchy against the engine it is
 //! compared with, on the same tasks (`scr bench serve --dataset-name <workload>`).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use dioxus::prelude::*;
 
 use crate::DASH;
-use crate::carbon::{Fold, Stack, Table, TableCell, TableRow};
-use crate::charts::{RangeGroup, RangeMark, range_dots};
+use crate::carbon::{Chip, Fold, Stack, Table, TableCell, TableRow};
+use crate::charts::{BoxGroup, BoxMark, Span, Spread, Tip, box_plots, colour, median_spans};
 
+use super::buckets;
 use super::data::{Model, RequestTiming, TaskCell};
 use super::datasets;
 use super::kept;
@@ -41,9 +44,6 @@ pub fn request_ms(c: &TaskCell, t: RequestTiming) -> Vec<f64> {
     };
     kept.unwrap_or_default().iter().flatten().copied().collect()
 }
-
-/// Fewer tasks than this and a cell's accuracy is indicative: at 8 a task is 12.5 points of it.
-const FIRM_ACCURACY_TASKS: u32 = 100;
 
 /// The engine scratchy's task numbers are compared with: the first, in the heat maps' order,
 /// that ran this workload at this users count.
@@ -157,8 +157,8 @@ fn columns(drafted: bool) -> (Vec<String>, Vec<String>) {
         (
             "workload",
             "Timed: every answer forced to one length, so times compare across engines. Scored: \
-            the full run's larger sample, answers ending on their own; its accuracy is the \
-            accuracy table's.",
+            the full run's larger sample, answers ending on their own; its accuracy is in the \
+            accuracy plot's squares.",
         ),
         (
             "load",
@@ -233,12 +233,6 @@ fn per_token(c: &TaskCell) -> Option<f64> {
     e.j_per_output_token
 }
 
-/// A cell's joules a right answer, where it shows its accuracy and kept its energy.
-pub(super) fn per_right(c: &TaskCell) -> Option<f64> {
-    accuracy(c).filter(|&a| a > 0.0)?;
-    c.energy.as_ref().and_then(|e| e.j_per_right_answer)
-}
-
 /// Joules, to two decimals under 1, one under 100, whole above.
 fn joules(v: Option<f64>) -> String {
     v.map_or_else(
@@ -268,42 +262,6 @@ fn failed(c: &TaskCell) -> &'static str {
     }
 }
 
-fn pct(v: Option<f64>) -> String {
-    v.map_or_else(|| "—".to_string(), |v| format!("{:.0}%", v * 100.0))
-}
-
-/// A cell's accuracy as the table shows it: with its task count, and marked `~` where too few
-/// tasks make it indicative ([`FIRM_ACCURACY_TASKS`]); or why it has none ([`no_accuracy`]).
-fn right(c: &TaskCell) -> String {
-    let Some(a) = accuracy(c) else {
-        return no_accuracy(c);
-    };
-    let whole = match c.num_tasks {
-        Some(n) if n >= FIRM_ACCURACY_TASKS => format!("{} of {n}", pct(Some(a))),
-        Some(n) => format!("~{} of {n}", pct(Some(a))),
-        None => format!("~{}", pct(Some(a))),
-    };
-    match by_hops(c) {
-        Some(hops) => format!("{whole} ({hops})"),
-        None => whole,
-    }
-}
-
-/// A MuSiQue cell's accuracy by hop count, where it recorded one: "2-hop 52%, 3-hop 43%, 4-hop 38%".
-fn by_hops(c: &TaskCell) -> Option<String> {
-    let by = c.accuracy_by_group.as_ref().filter(|b| !b.is_empty())?;
-    let mut hops: Vec<(u32, Option<f64>)> = (by.iter())
-        .filter_map(|(g, &a)| Some((g.parse().ok()?, a)))
-        .collect();
-    hops.sort_unstable_by_key(|&(h, _)| h);
-    Some(
-        (hops.into_iter())
-            .map(|(h, a)| format!("{h}-hop {}", pct(a)))
-            .collect::<Vec<_>>()
-            .join(", "),
-    )
-}
-
 /// How many times better scratchy is: `rival / scratchy` for a time (lower is better), `scratchy
 /// / rival` for cached tokens. None where either side has no number.
 pub fn times(scratchy: Option<f64>, rival: Option<f64>, lower_better: bool) -> Option<f64> {
@@ -328,109 +286,254 @@ fn no_ratio(theirs: &TaskCell) -> Option<String> {
     })
 }
 
-/// An accuracy's 95% range, in points: the binomial interval over its tasks,
-/// ±1.96·√(p(1−p)/n), to one decimal. None where it shows no accuracy or kept no task count.
-fn range(c: &TaskCell) -> Option<f64> {
-    let (p, n) = (accuracy(c)?, f64::from(c.num_tasks.filter(|&n| n > 0)?));
-    Some((1960.0 * (p * (1.0 - p) / n).sqrt()).round() / 10.0)
-}
-
-/// A cell's accuracy with its range, "25% ±4.2", as the accuracy table shows it; or why it has
-/// none, or how many requests answered where most failed ([`right`]).
-fn scored(c: &TaskCell) -> String {
-    match (accuracy(c), range(c)) {
-        (Some(a), Some(r)) => format!("{} ±{r:.1}", pct(Some(a))),
-        (Some(a), None) => format!("~{}", pct(Some(a))),
-        _ => right(c),
-    }
-}
-
-/// A dataset's scored cells, a row each a machine, model and engine: scratchy's and its rival's
-/// side by side, each accuracy with its range, by hops, and joules a right answer; one with none
-/// says why. `pairs` is each machine and its models as the section reads them. Nothing where
-/// none of them was scored.
-pub fn accuracy_table(dataset: &str, pairs: &[(&str, &Model)]) -> Element {
-    // A row a cell: the model and Mac it ran on, the engine, the cell.
-    let rows: Vec<(String, &str, &TaskCell)> = (pairs.iter())
-        .flat_map(|&(chip, m)| {
-            let mut engines = vec![Engine::Scratchy];
-            engines.extend(rival_of(m, dataset));
-            (engines.into_iter()).flat_map(move |e| {
-                (accuracy_cells(e.tasks(m), dataset).into_iter())
-                    .map(move |c| (format!("{} on {chip}", m.stem), e.label(), c))
-            })
+/// A dataset's accuracy: each model's engines' accuracy over every square of the summary map
+/// they have, a box an engine from its lowest square to its highest with its median, every
+/// square's two percents in a grid under it; and, folded, what its right and wrong answers cost.
+/// `pairs` is each machine and its models as the section reads them. Nothing where none of them
+/// scored a square or kept its requests' joules.
+pub fn accuracy_view(dataset: &str, pairs: &[(&str, &Model)]) -> Element {
+    let bs = datasets::of(dataset).map_or(buckets::WHOLE, |d| d.buckets);
+    let squares: Vec<(&str, &Model, Option<Engine>, Vec<Square>)> = (pairs.iter())
+        .map(|&(chip, m)| {
+            let (rival, sq) = squares_of(m, dataset, bs);
+            (chip, m, rival, sq)
         })
+        .filter(|(_, _, _, sq)| !sq.is_empty())
         .collect();
-    if rows.is_empty() {
+    let spans = square_spans(&squares);
+    let boxes = cost_boxes(&scored_rows(dataset, pairs));
+    if spans.is_empty() && boxes.is_empty() {
         return rsx! {};
     }
-    let cols = [
-        ("model", "The model and the Mac it ran on."),
-        (
-            "engine",
-            "scratchy, or the engine it is set against on these same tasks.",
-        ),
-        ("load", "Users sending at once."),
-        (
-            "tasks",
-            "Tasks asked: the full run's sample, every engine the same ones.",
-        ),
-        (
-            "accuracy",
-            "The share of tasks answered right, a failed request counted wrong, ± its 95% \
-            range over the tasks. Not shown where most requests failed: the cell says how many \
-            answered.",
-        ),
-        (
-            "by hops",
-            "Accuracy over each hop count's questions: 2-hop, 3-hop and 4-hop.",
-        ),
-        (
-            "cut off",
-            "Answers cut off at the length limit before they ended on their own.",
-        ),
-        ("J/right answer", "Energy over the right answers alone."),
-    ];
-    let (headers, abouts): (Vec<String>, Vec<String>) = cols
-        .iter()
-        .map(|(h, a)| (h.to_string(), a.to_string()))
-        .unzip();
-    let groups = accuracy_dots(dataset, pairs);
     rsx! {
         Stack { gap: 2,
             // The dataset's own name, "MuSiQue accuracy": its scored cell's name is "MuSiQue, scored".
             strong { "{datasets::title(dataset).split(',').next().unwrap_or_default()} accuracy" }
-            p { style: "font-size: 0.875rem",
-                "Each dot is an engine's accuracy on the same tasks, its bar the 95% range. Where two \
-                 engines' bars overlap they are within noise of each other; where they do not, the gap \
-                 is real. Hover a dot for its numbers; the table view has every one."
-            }
-            {range_dots(&groups)}
-            Fold { title: "Table view",
-            Table { headers, abouts,
-                for (model, engine, c) in rows {
-                    TableRow {
-                        TableCell { "{model}" }
-                        TableCell { "{engine}" }
-                        TableCell { "{load_label(c)}" }
-                        TableCell { {c.num_tasks.map_or("—".to_string(), |n| crate::thousands(n as usize))} }
-                        TableCell { "{scored(c)}" }
-                        TableCell { "{by_hops(c).filter(|_| accuracy(c).is_some()).unwrap_or_default()}" }
-                        TableCell { {c.capped_answers.map_or("—".to_string(), |k| crate::thousands(k as usize))} }
-                        TableCell { "{joules(per_right(c))}" }
-                    }
+            if !spans.is_empty() {
+                p { style: "font-size: 0.875rem",
+                    "Each box is one engine's accuracy over every square of the summary map it has: \
+                     each Mac, users count and prompt length. Its left end is its lowest square, its \
+                     right end its highest, the line in it the median. A square has about 30 to 60 \
+                     requests, so one square's percent can be off by about ±13 points by chance; the \
+                     median is the steady number. Hover a box for its numbers; the grid below has \
+                     every square's."
+                }
+                {median_spans(&spans)}
+                Fold { title: "Each square's accuracy",
+                    {square_grids(&squares, bs)}
                 }
             }
+            if !boxes.is_empty() {
+                Fold { title: "What answers cost",
+                    Stack { gap: 2,
+                        p { style: "font-size: 0.875rem",
+                            "Each box is one engine's requests at one load, split by whether the answer is \
+                             right. The box spans the middle half of their energy, the line in it the \
+                             median; whiskers reach the furthest request within 1.5 box lengths, and \
+                             circles mark up to five past them, the furthest labelled where it is ten \
+                             times the median or more. A request's energy is its share of what the Mac \
+                             spent while it ran, so it falls as more users share the Mac. The wrong \
+                             answers' box shows what wrong answers cost: one that runs to the length \
+                             limit sits far to the right. The axis is logarithmic."
+                        }
+                        {box_plots(&boxes, "J")}
+                    }
+                }
             }
         }
     }
 }
 
-/// [`accuracy_table`]'s plot: a group a model, in the order the section reads them, a row a Mac
-/// it ran on (and a users count, where it scored several), a mark an engine, scratchy first: its
-/// accuracy and 95% range, or why it has none.
-fn accuracy_dots(dataset: &str, pairs: &[(&str, &Model)]) -> Vec<RangeGroup> {
-    let mut groups: Vec<RangeGroup> = Vec::new();
+/// One square of the summary map, as the accuracy plot reads it on one Mac: its users count, its
+/// prompt-length bucket, and each side's percent right there, scratchy's then its rival's
+/// ([`buckets::percent_right_in`], the square's own tooltip's), None a side scored none.
+struct Square {
+    users: u32,
+    bucket: usize,
+    sides: [Option<f64>; 2],
+}
+
+/// A model's squares on one Mac, as the summary map draws them: the cells it pairs
+/// ([`datasets::cells`]) against the rival it pairs them with, and each users count and bucket
+/// either side scored.
+fn squares_of(m: &Model, dataset: &str, bs: buckets::Buckets) -> (Option<Engine>, Vec<Square>) {
+    let rival = rival_of(m, dataset);
+    let by = |e: Engine| -> BTreeMap<u32, &TaskCell> {
+        (datasets::cells(m, e, dataset).into_iter())
+            .map(|c| (c.conc, c))
+            .collect()
+    };
+    let sides = [Some(by(Engine::Scratchy)), rival.map(by)];
+    let users: BTreeSet<u32> = (sides.iter().flatten())
+        .flat_map(|cells| cells.keys().copied())
+        .collect();
+    let squares = (users.into_iter())
+        .flat_map(|u| (0..bs.len()).map(move |b| (u, b)))
+        .filter_map(|(users, bucket)| {
+            let at = sides
+                .each_ref()
+                .map(|cells| buckets::percent_right_in(cells.as_ref()?.get(&users)?, bs, bucket));
+            at.iter().any(Option::is_some).then_some(Square {
+                users,
+                bucket,
+                sides: at,
+            })
+        })
+        .collect();
+    (rival, squares)
+}
+
+/// The lowest, median and highest of `values`; None for none.
+fn low_median_high(values: Vec<f64>) -> Option<(f64, f64, f64)> {
+    let low = values.iter().copied().reduce(f64::min)?;
+    let high = values.iter().copied().reduce(f64::max)?;
+    Some((low, super::numbers::median(values)?, high))
+}
+
+/// The accuracy plot's rows: a model each, in the order the section reads them, a line an engine
+/// over every square it has on every Mac, scratchy first; none for a model with no square.
+fn square_spans(
+    squares: &[(&str, &Model, Option<Engine>, Vec<Square>)],
+) -> Vec<(String, Vec<Span>)> {
+    // Each model's squares a side: the engine, its class, its percents and the Macs they are on.
+    type Side = (Engine, &'static str, Vec<f64>, Vec<String>);
+    let mut models: Vec<(String, Vec<Side>)> = Vec::new();
+    for (chip, m, rival, sq) in squares {
+        let k = match models.iter().position(|(stem, _)| *stem == m.stem) {
+            Some(k) => k,
+            None => {
+                models.push((m.stem.clone(), Vec::new()));
+                models.len() - 1
+            }
+        };
+        let engines = [Some((Engine::Scratchy, "s1")), rival.map(|e| (e, "s2"))];
+        for (side, engine) in engines.into_iter().enumerate() {
+            let Some((e, class)) = engine else { continue };
+            let values: Vec<f64> = sq.iter().filter_map(|s| s.sides[side]).collect();
+            if values.is_empty() {
+                continue;
+            }
+            let sides = &mut models[k].1;
+            let at = match sides.iter().position(|(f, _, _, _)| *f == e) {
+                Some(at) => at,
+                None => {
+                    sides.push((e, class, Vec::new(), Vec::new()));
+                    sides.len() - 1
+                }
+            };
+            sides[at].2.extend(values);
+            sides[at].3.push(chip.to_string());
+        }
+    }
+    (models.into_iter())
+        .map(|(stem, sides)| {
+            let spans = (sides.into_iter())
+                .filter_map(|(e, class, values, chips)| {
+                    let n = values.len();
+                    let (low, median, high) = low_median_high(values)?;
+                    let p = |v: f64| format!("{v:.0}%");
+                    Some(Span {
+                        class,
+                        name: e.label().to_string(),
+                        low,
+                        median,
+                        high,
+                        tip: Tip {
+                            head: format!("{}, {stem}", e.label()),
+                            tag: None,
+                            rows: vec![
+                                ("Median", p(median)),
+                                ("Lowest", p(low)),
+                                ("Highest", p(high)),
+                                ("Squares", crate::thousands(n)),
+                                ("Machines", chips.join(", ")),
+                            ],
+                            accuracy: None,
+                        },
+                    })
+                })
+                .collect::<Vec<Span>>();
+            (stem, spans)
+        })
+        .filter(|(_, spans)| !spans.is_empty())
+        .collect()
+}
+
+/// Every square's two percents, a small grid a model and Mac: a row a users count, a column a
+/// prompt-length bucket, scratchy's percent then its rival's, each a chip in its series colour,
+/// a dimmed dash where a side scored none. So each box's points are there to trace.
+fn square_grids(
+    squares: &[(&str, &Model, Option<Engine>, Vec<Square>)],
+    bs: buckets::Buckets,
+) -> Element {
+    let mut stems: Vec<&str> = Vec::new();
+    for (_, m, _, _) in squares {
+        if !stems.contains(&m.stem.as_str()) {
+            stems.push(&m.stem);
+        }
+    }
+    let users_label = |u: u32| format!("{u} user{}", if u == 1 { "" } else { "s" });
+    let side = |v: Option<f64>, class: &str| match v {
+        Some(v) => rsx! { Chip { color: colour(class), label: format!("{v:.0}%") } },
+        None => rsx! { span { style: "opacity: 0.65; margin-left: 0.2rem", "—" } },
+    };
+    rsx! {
+        Stack { gap: 4,
+            for stem in stems {
+                Stack { gap: 2,
+                    strong { style: "font-size: 0.875rem", "{stem}" }
+                    div { style: "display: flex; flex-wrap: wrap; gap: 1rem 2rem",
+                        for (chip, _, rival, sq) in squares.iter().filter(|(_, m, _, _)| m.stem == stem) {
+                            {
+                                let mut users: Vec<u32> = sq.iter().map(|s| s.users).collect();
+                                users.dedup();
+                                let vs = rival.map_or("scratchy alone".to_string(), |e| format!("scratchy | {}", e.label()));
+                                rsx! {
+                                    div { style: "display: grid; width: max-content; grid-template-columns: max-content repeat({bs.len()}, max-content); column-gap: 0.75rem; row-gap: 0.25rem; font-size: 0.75rem; align-items: center",
+                                        div { style: "grid-column: 1 / -1; font-weight: 600", "{chip}" }
+                                        div { style: "opacity: 0.65", "{vs}" }
+                                        for (label, _) in bs.iter() {
+                                            div { style: "opacity: 0.65", "{label}" }
+                                        }
+                                        for u in users {
+                                            div { "{users_label(u)}" }
+                                            for b in 0..bs.len() {
+                                                {
+                                                    let at = sq.iter().find(|s| s.users == u && s.bucket == b);
+                                                    rsx! {
+                                                        div { style: "display: flex; white-space: nowrap",
+                                                            {side(at.and_then(|s| s.sides[0]), "s1")}
+                                                            {side(at.and_then(|s| s.sides[1]), "s2")}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One row of [`accuracy_view`]'s cost plot: the model's stem, the Mac it ran on, the row's label (the
+/// Mac, and its users count where the model scored several), and each engine's cell there,
+/// scratchy first, with its series class.
+struct ScoredRow<'a> {
+    stem: &'a str,
+    chip: &'a str,
+    label: String,
+    cells: Vec<(Engine, &'static str, &'a TaskCell)>,
+}
+
+/// The rows [`accuracy_view`]'s cost plot draws, in the order the section reads its models: a row a
+/// Mac a model ran on and a users count it scored, each with scratchy's cell and its rival's.
+fn scored_rows<'a>(dataset: &str, pairs: &[(&'a str, &'a Model)]) -> Vec<ScoredRow<'a>> {
+    let mut rows = Vec::new();
     for &(chip, m) in pairs {
         let mut engines = vec![Engine::Scratchy];
         engines.extend(rival_of(m, dataset));
@@ -441,45 +544,215 @@ fn accuracy_dots(dataset: &str, pairs: &[(&str, &Model)]) -> Vec<RangeGroup> {
         users.sort_unstable();
         users.dedup();
         for &u in &users {
-            let marks: Vec<RangeMark> = (engines.iter().zip(["s1", "s2"]))
+            let cells: Vec<(Engine, &'static str, &TaskCell)> = (engines.iter().zip(["s1", "s2"]))
                 .filter_map(|(&e, class)| {
                     let c =
                         (accuracy_cells(e.tasks(m), dataset).into_iter()).find(|c| c.conc == u)?;
-                    let at = match (accuracy(c), range(c)) {
-                        (Some(a), Some(r)) => Ok((a, a - r / 100.0, a + r / 100.0)),
-                        (Some(a), None) => Ok((a, a, a)),
-                        _ => Err(no_accuracy(c)),
-                    };
-                    let mut tip = vec![
-                        format!("{} on {chip}", m.stem),
-                        format!("accuracy {}", scored(c)),
-                    ];
-                    tip.extend(by_hops(c).filter(|_| accuracy(c).is_some()));
-                    if let Some(n) = c.num_tasks {
-                        tip.push(format!("over {} tasks", crate::thousands(n as usize)));
-                    }
-                    Some(RangeMark {
-                        class,
-                        name: e.label().to_string(),
-                        at,
-                        tip,
-                    })
+                    Some((e, class, c))
                 })
                 .collect();
-            if marks.is_empty() {
+            if cells.is_empty() {
                 continue;
             }
             let label = match users.len() {
                 1 => chip.to_string(),
                 _ => format!("{chip}, {u} user{}", if u == 1 { "" } else { "s" }),
             };
-            let row = (label, marks);
-            match groups.iter_mut().find(|(stem, _)| stem == &m.stem) {
-                Some((_, rows)) => rows.push(row),
-                None => groups.push((m.stem.clone(), vec![row])),
-            }
+            rows.push(ScoredRow {
+                stem: &m.stem,
+                chip,
+                label,
+                cells,
+            });
         }
     }
+    rows
+}
+
+/// `rows` grouped by model, in their order: a group a model, its rows each its label and what
+/// `mark` makes of it.
+fn by_model<T>(
+    rows: &[ScoredRow],
+    mut mark: impl FnMut(&ScoredRow) -> T,
+) -> Vec<(String, Vec<(String, T)>)> {
+    let mut groups: Vec<(String, Vec<(String, T)>)> = Vec::new();
+    for r in rows {
+        let row = (r.label.clone(), mark(r));
+        match groups.iter_mut().find(|(stem, _)| stem == r.stem) {
+            Some((_, rows)) => rows.push(row),
+            None => groups.push((r.stem.to_string(), vec![row])),
+        }
+    }
+    groups
+}
+
+/// How many times its box's median a request's joules are for its circle to carry its value: a
+/// runaway, not the spread's ordinary tail.
+const RUNAWAY: f64 = 10.0;
+
+/// The most requests past a box's whiskers it marks as circles.
+const OUTLIERS: usize = 5;
+
+/// Positive values as a box plot on a log axis draws them: quartiles and median, whiskers to the
+/// furthest value within 1.5 times the box's length of it as the log axis draws them, and the
+/// [`OUTLIERS`] furthest values past them, by their distance from the median on that axis, in
+/// ascending order. None for no values.
+fn spread(values: &[f64]) -> Option<Spread> {
+    let mut v: Vec<f64> = values.iter().copied().filter(|&x| x > 0.0).collect();
+    v.sort_by(f64::total_cmp);
+    let q = |p| super::quantile(&v, p);
+    let (q1, median, q3) = (q(25.0)?, q(50.0)?, q(75.0)?);
+    let reach = 1.5 * (q3.ln() - q1.ln());
+    let within = |x: &f64| (q1.ln() - reach..=q3.ln() + reach).contains(&x.ln());
+    let (low, high) = (
+        *v.iter().find(|x| within(x))?,
+        *v.iter().rfind(|x| within(x))?,
+    );
+    let mut outliers: Vec<f64> = v.iter().copied().filter(|x| !within(x)).collect();
+    outliers.sort_by(|a, b| {
+        (b.ln() - median.ln())
+            .abs()
+            .total_cmp(&(a.ln() - median.ln()).abs())
+    });
+    outliers.truncate(OUTLIERS);
+    outliers.sort_by(f64::total_cmp);
+    Some(Spread {
+        low,
+        q1,
+        median,
+        q3,
+        high,
+        outliers,
+    })
+}
+
+/// A cell's requests whose answers were `right` (or wrong): each one's joules and its index in
+/// the order sent, those that kept both a score and joules. None where the cell kept no
+/// requests' joules or scores.
+fn joules_where(c: &TaskCell, right: bool) -> Option<Vec<(f64, usize)>> {
+    let (j, r) = (c.task_joules.as_deref()?, c.task_right.as_deref()?);
+    Some(
+        (j.iter().zip(r).enumerate())
+            .filter_map(|(k, (j, r))| ((*r)? == right).then_some(((*j)?, k)))
+            .collect(),
+    )
+}
+
+/// Joules with a unit, whole and grouped from 100 J: "3,843 J", "23.4 J".
+fn joules_unit(v: f64) -> String {
+    match v {
+        v if v >= 100.0 => format!("{} J", crate::thousands(v.round() as usize)),
+        v => format!("{} J", joules(Some(v))),
+    }
+}
+
+/// One request's cost, as a box's furthest one reads: its joules, its time end to end, and its
+/// answer's tokens, where the cell kept them.
+fn request_cost(c: &TaskCell, k: usize, j: f64) -> String {
+    let mut parts = vec![joules_unit(j)];
+    if let Some(t) = (c.e2els_ms.as_deref()).and_then(|t| *t.get(k)?) {
+        parts.push(ms(Some(t)));
+    }
+    if let Some(n) = (c.decode_tokens.as_deref()).and_then(|d| *d.get(k)?) {
+        parts.push(format!("{} tokens", crate::thousands(n as usize + 1)));
+    }
+    parts.join(", ")
+}
+
+/// One engine's box of a cell's `right` (or wrong) requests' joules, with its tooltip's rows; or
+/// why it has none.
+fn cost_box(r: &ScoredRow, e: Engine, class: &'static str, c: &TaskCell, right: bool) -> BoxMark {
+    let outcome = if right { "right" } else { "wrong" };
+    let mut rows = vec![
+        ("Model", r.stem.to_string()),
+        ("Machine", r.chip.to_string()),
+        ("Load", load_label(c)),
+    ];
+    let at = match joules_where(c, right) {
+        _ if mostly_failed(c) => Err(no_accuracy(c)),
+        None => Err("no energy a request".to_string()),
+        Some(js) => {
+            let values: Vec<f64> = js.iter().map(|&(j, _)| j).collect();
+            match spread(&values) {
+                None => Err(format!("no {outcome} answers")),
+                Some(b) => {
+                    let past = values.iter().filter(|&&v| v < b.low || v > b.high).count();
+                    let furthest = (b.outliers.iter().copied()).max_by(|a, z| {
+                        (a.ln() - b.median.ln())
+                            .abs()
+                            .total_cmp(&(z.ln() - b.median.ln()).abs())
+                    });
+                    let scored = c.task_right.iter().flatten().flatten().count();
+                    rows.push((
+                        "Answers",
+                        format!(
+                            "{} {outcome} of {}",
+                            crate::thousands(values.len()),
+                            crate::thousands(scored)
+                        ),
+                    ));
+                    rows.push(("Median", joules_unit(b.median)));
+                    rows.push((
+                        "Middle half",
+                        format!("{} to {}", joules_unit(b.q1), joules_unit(b.q3)),
+                    ));
+                    rows.push((
+                        "Whiskers",
+                        format!("{} to {}", joules_unit(b.low), joules_unit(b.high)),
+                    ));
+                    if past > 0 {
+                        rows.push(("Past the whiskers", crate::thousands(past)));
+                    }
+                    let label = furthest.and_then(|f| {
+                        let k = js.iter().find(|&&(j, _)| j == f).map_or(0, |&(_, k)| k);
+                        rows.push(("Furthest", request_cost(c, k, f)));
+                        (f >= RUNAWAY * b.median).then(|| joules_unit(f))
+                    });
+                    Ok((b, label))
+                }
+            }
+        }
+    };
+    BoxMark {
+        class,
+        name: e.label().to_string(),
+        at,
+        tip: Tip {
+            head: format!("{}, {outcome} answers", e.label()),
+            tag: None,
+            rows,
+            accuracy: None,
+        },
+    }
+}
+
+/// [`accuracy_view`]'s cost plot: [`scored_rows`], each split into its right and its
+/// wrong answers, a box an engine of the joules its requests spent; the rows that kept them.
+fn cost_boxes(rows: &[ScoredRow]) -> Vec<BoxGroup> {
+    let mut groups: Vec<BoxGroup> = by_model(rows, |r| {
+        ([true, false].into_iter())
+            .map(|right| {
+                let marks = (r.cells.iter())
+                    .map(|&(e, class, c)| cost_box(r, e, class, c, right))
+                    .collect();
+                (
+                    if right {
+                        "right answers"
+                    } else {
+                        "wrong answers"
+                    },
+                    marks,
+                )
+            })
+            .collect()
+    });
+    // A row none of whose cells kept their requests' joules draws nothing, nor a model with none.
+    for (_, rows) in &mut groups {
+        rows.retain(|(_, outcomes)| {
+            (outcomes.iter()).any(|(_, ms)| ms.iter().any(|m| m.at.is_ok()))
+        });
+    }
+    groups.retain(|(_, rows)| !rows.is_empty());
     groups
 }
 
@@ -628,26 +901,38 @@ pub fn load_label(c: &TaskCell) -> String {
 mod tests {
     use super::*;
 
-    /// Accuracy carries its task count, and under a hundred tasks reads as indicative.
+    /// A square's accuracy is its cell's right answers over its scored requests in its prompt-length
+    /// bucket, as few as they are; none in a bucket nothing was scored in, nor for a timed cell.
     #[test]
-    fn accuracy_says_how_many_tasks_it_is_over() {
+    fn a_squares_accuracy_is_its_right_answers_over_its_scored_requests() {
         let mut c: TaskCell = serde_json::from_value(serde_json::json!({
-            "workload": "rag", "conc": 1, "completed": 8, "accuracy": 0.375,
-            "capped_answers": 0, "num_tasks": 8,
+            "workload": "rag", "conc": 1, "completed": 8,
+            "prompt_tokens": [2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000],
+            "task_right": [true, true, true, false, false, false, false, false],
         }))
         .unwrap();
-        assert_eq!(right(&c), "~38% of 8");
-        c.num_tasks = Some(100);
-        assert_eq!(right(&c), "38% of 100");
-        c.num_tasks = None;
-        assert_eq!(right(&c), "~38%", "a run from before the count");
+        assert_eq!(
+            buckets::percent_right_in(&c, buckets::MUSIQUE, 0),
+            Some(37.5)
+        );
+        assert_eq!(
+            buckets::percent_right_in(&c, buckets::MUSIQUE, 3),
+            None,
+            "no request"
+        );
+        c.timed_answers = true;
+        assert_eq!(
+            buckets::percent_right_in(&c, buckets::MUSIQUE, 0),
+            None,
+            "not scored"
+        );
     }
 
-    /// A dataset cell's energy, where its run kept it: joules a request, an output token and, on
-    /// a scored cell that shows its accuracy, a right answer; and how many times less scratchy
-    /// spent a request than the rival, where the answers compare, as the total time is.
+    /// A dataset cell's energy, where its run kept it: joules a request and an output token; and
+    /// how many times less scratchy spent a request than the rival, where the answers compare, as
+    /// the total time is.
     #[test]
-    fn a_dataset_cells_energy_is_a_request_a_token_and_a_right_answer() {
+    fn a_dataset_cells_energy_is_a_request_and_a_token() {
         let cell = |tokens: f64, j: f64, accuracy: Option<f64>| -> TaskCell {
             serde_json::from_value(serde_json::json!({
                 "workload": "rag", "conc": 1, "completed": 8, "num_tasks": 8,
@@ -662,7 +947,6 @@ mod tests {
         let ours = cell(100.0, 40.0, Some(0.5));
         assert_eq!(joules(per_request(&ours)), "40.0");
         assert_eq!(joules(per_token(&ours)), "0.40");
-        assert_eq!(joules(per_right(&ours)), "80.0");
         // A third less energy a request than the rival's: x1.50.
         assert_eq!(
             energy_times(&ours, &cell(100.0, 60.0, Some(0.5))),
@@ -682,9 +966,6 @@ mod tests {
             energy_times(&ours, &cell(200.0, 60.0, Some(0.5))),
             Some(1.5)
         );
-        // Not scored, or none right: no figure a right answer.
-        assert_eq!(joules(per_right(&cell(100.0, 40.0, None))), "—");
-        assert_eq!(joules(per_right(&cell(100.0, 40.0, Some(0.0)))), "—");
         // A run from before cells kept energy.
         let old: TaskCell = serde_json::from_value(serde_json::json!({
             "workload": "rag", "conc": 1, "completed": 8,
@@ -709,10 +990,10 @@ mod tests {
         };
         let broken = cell(268, 2147);
         let whole = cell(2415, 0);
-        assert_eq!(right(&broken), "268 of 2,415 answered");
+        assert_eq!(accuracy(&broken), None);
+        assert_eq!(no_accuracy(&broken), "268 of 2,415 answered");
         assert_eq!(joules(per_request(&broken)), "—");
         assert_eq!(joules(per_token(&broken)), "—");
-        assert_eq!(joules(per_right(&broken)), "—");
         for (a, b) in [(&broken, &whole), (&whole, &broken)] {
             assert_eq!(ttft_times(a, b), None);
             assert_eq!(total_times(a, b), None);
@@ -720,23 +1001,47 @@ mod tests {
         }
         // A few failures leave the rest standing.
         let few = cell(2400, 15);
-        assert_eq!(right(&few), "6% of 2415");
+        assert_eq!(accuracy(&few), Some(0.06));
         assert_eq!(ttft_times(&few, &whole), Some(1.0));
     }
 
-    /// A MuSiQue cell that recorded its accuracy by hop count shows each beside the whole, in hop
-    /// order; one from before shows the whole alone.
+    /// A model's squares on one Mac are each users count and prompt-length bucket either side
+    /// scored, scratchy's percent then its rival's, the rival's empty where it scored none; and a
+    /// model's box per engine runs from its lowest square to its highest, its median between.
     #[test]
-    fn a_cells_accuracy_shows_by_hops() {
-        let mut c: TaskCell = serde_json::from_value(serde_json::json!({
-            "workload": "rag-accuracy", "conc": 4, "completed": 400, "accuracy": 0.47,
-            "capped_answers": 0, "num_tasks": 400,
-            "accuracy_by_group": {"4": 0.38, "2": 0.52, "3": 0.43},
+    fn a_models_accuracy_box_is_over_its_squares() {
+        let cell = |conc: u32, prompts: &[u32], right: &[bool]| {
+            serde_json::json!({"workload": "rag", "conc": conc, "completed": prompts.len(),
+                "prompt_tokens": prompts, "task_right": right})
+        };
+        let m: Model = serde_json::from_value(serde_json::json!({
+            "stem": "nemotron-3-nano-30b-a3b", "model_id": "m", "built": true,
+            // scratchy: 50% under 2.3k tokens and 75% over 2.85k at 1 user, 25% under 2.3k at 2.
+            "tasks": [
+                cell(1, &[2000, 2000, 3000, 3000, 3000, 3000], &[true, false, true, true, true, false]),
+                cell(2, &[2000, 2000, 2000, 2000], &[true, false, false, false]),
+            ],
+            // Its rival at 1 user alone: 100% under 2.3k, 0% over 2.85k.
+            "tasks_omlx": [cell(1, &[2000, 3000], &[true, false])],
         }))
         .unwrap();
-        assert_eq!(right(&c), "47% of 400 (2-hop 52%, 3-hop 43%, 4-hop 38%)");
-        c.accuracy_by_group = None;
-        assert_eq!(right(&c), "47% of 400");
+        let (rival, sq) = squares_of(&m, "rag", buckets::MUSIQUE);
+        assert!(rival == Some(Engine::Omlx), "its rival, oMLX");
+        let at: Vec<(u32, usize, [Option<f64>; 2])> =
+            sq.iter().map(|s| (s.users, s.bucket, s.sides)).collect();
+        assert_eq!(
+            at,
+            [
+                (1, 0, [Some(50.0), Some(100.0)]),
+                (1, 3, [Some(75.0), Some(0.0)]),
+                (2, 0, [Some(25.0), None]),
+            ]
+        );
+        let spans = square_spans(&[("Apple M3 Pro", &m, rival, sq)]);
+        let lines: Vec<(&str, f64, f64, f64)> = (spans[0].1.iter())
+            .map(|s| (s.class, s.low, s.median, s.high))
+            .collect();
+        assert_eq!(lines, [("s1", 25.0, 50.0, 75.0), ("s2", 0.0, 50.0, 100.0)]);
     }
 
     /// Answers forced to one length set their whole time against the rival's only where both ran
@@ -862,20 +1167,87 @@ mod tests {
         assert_eq!(load_label(&cell(None, 1, None)), "1 user");
     }
 
-    /// An accuracy's 95% range: the binomial interval over its tasks, in points.
+    /// A model the runs scored no square for draws no accuracy box: its cells timed, their answers
+    /// forced to one length.
     #[test]
-    fn an_accuracy_carries_its_range() {
-        let cell = |acc: f64, n: u32| -> TaskCell {
-            serde_json::from_value(serde_json::json!({"workload": "rag-accuracy", "conc": 4,
-                "completed": n, "num_tasks": n, "accuracy": acc, "capped_answers": 0}))
-            .unwrap()
+    fn a_model_with_no_scored_square_draws_no_box() {
+        let m: Model = serde_json::from_value(serde_json::json!({
+            "stem": "qwen3.5-122b-a10b", "model_id": "m", "built": true,
+            "tasks": [{"workload": "rag", "conc": 1, "completed": 2, "timed_answers": true,
+                "prompt_tokens": [2000, 3000], "task_right": [false, false]}],
+        }))
+        .unwrap();
+        let (_, sq) = squares_of(&m, "rag", buckets::MUSIQUE);
+        assert!(sq.is_empty());
+        assert!(square_spans(&[("Apple M3 Pro", &m, None, sq)]).is_empty());
+    }
+
+    /// A box on the log axis: quartiles and median, whiskers within 1.5 box lengths as the axis
+    /// draws them, and at most five requests past them, the furthest from the median always in.
+    #[test]
+    fn a_box_marks_the_furthest_requests_past_its_whiskers() {
+        // Thirty requests from 10 J to 40 J, a cheap one at 1 J, and six runaways.
+        let mut v: Vec<f64> = (0..30).map(|k| 10.0 + f64::from(k)).collect();
+        v[29] = 40.0;
+        v.extend([1.0, 300.0, 500.0, 900.0, 2000.0, 4000.0, 8000.0]);
+        let b = spread(&v).unwrap();
+        // Sorted, the 37 put the quartiles at the 10th, 19th and 28th: 18, 27 and 36 J.
+        assert_eq!((b.q1, b.median, b.q3), (18.0, 27.0, 36.0));
+        assert_eq!(
+            (b.low, b.high),
+            (10.0, 40.0),
+            "the whiskers stop at the ordinary requests"
+        );
+        assert_eq!(b.outliers, [1.0, 900.0, 2000.0, 4000.0, 8000.0]);
+        assert_eq!(spread(&[]), None);
+    }
+
+    /// A cell's requests split by their answers: the right ones' box and the wrong ones', each over
+    /// its own joules, a runaway wrong answer its wrong box's labelled outlier with its time and
+    /// tokens; a cell that kept no joules a request says so.
+    #[test]
+    fn a_runaway_wrong_answer_stands_out_in_the_wrong_box() {
+        // Sixteen requests, right and wrong in turn, the sixth a wrong answer run to the cap; the
+        // last unscored.
+        let mut right: Vec<Option<bool>> = (0..16).map(|k| Some(k % 2 == 0)).collect();
+        right.push(None);
+        let mut joules: Vec<f64> = (0..17).map(|k| 20.0 + f64::from(k)).collect();
+        let mut e2els: Vec<f64> = (0..17).map(|k| 900.0 + 10.0 * f64::from(k)).collect();
+        let mut tokens: Vec<u64> = (0..17).map(|k| 40 + k).collect();
+        (joules[5], e2els[5], tokens[5]) = (3843.0, 591_000.0, 2046);
+        let mut c: TaskCell = serde_json::from_value(serde_json::json!({
+            "workload": "rag-accuracy", "conc": 4, "completed": 17, "num_tasks": 17,
+            "accuracy": 0.5, "capped_answers": 1, "task_right": right,
+            "task_joules": joules, "e2els_ms": e2els, "decode_tokens": tokens,
+        }))
+        .unwrap();
+        let row = ScoredRow {
+            stem: "nemotron-3-nano-30b-a3b",
+            chip: "Apple M3 Pro",
+            label: String::new(),
+            cells: vec![],
         };
-        // 1.96 * sqrt(0.25 * 0.75 / 400) = 4.2 points; over 2,415 tasks, 1.7.
-        assert_eq!(range(&cell(0.25, 400)), Some(4.2));
-        assert_eq!(range(&cell(0.25, 2415)), Some(1.7));
-        assert_eq!(scored(&cell(0.25, 400)), "25% ±4.2");
-        // One decimal always: 1.96 * sqrt(0.5 * 0.5 / 2401) = 2.0 points.
-        assert_eq!(scored(&cell(0.5, 2401)), "50% ±2.0");
+        let wrong = cost_box(&row, Engine::Scratchy, "s1", &c, false);
+        let (b, label) = wrong.at.as_ref().unwrap();
+        assert_eq!(b.outliers, [3843.0]);
+        assert_eq!(label.as_deref(), Some("3,843 J"));
+        assert!(
+            (wrong.tip.rows.iter())
+                .any(|r| *r == ("Furthest", "3,843 J, 591.0 s, 2,047 tokens".into()))
+        );
+        let right = cost_box(&row, Engine::Scratchy, "s1", &c, true);
+        assert!(
+            right.at.as_ref().unwrap().0.outliers.is_empty(),
+            "the right answers: no runaway"
+        );
+        c.task_joules = None;
+        assert_eq!(
+            cost_box(&row, Engine::Scratchy, "s1", &c, false)
+                .at
+                .err()
+                .as_deref(),
+            Some("no energy a request")
+        );
     }
 
     /// A scored cell shows its accuracy whatever its answers did: cut off at the length limit, every
@@ -892,18 +1264,17 @@ mod tests {
         };
         for capped in [0, 331, 400] {
             assert_eq!(accuracy(&cell(capped)), Some(0.47));
-            assert_eq!(right(&cell(capped)), "47% of 400");
         }
         let timed: TaskCell = serde_json::from_value(serde_json::json!({
             "workload": "rag", "conc": 1, "completed": 8,
         }))
         .unwrap();
-        assert_eq!(right(&timed), "not scored");
+        assert_eq!(no_accuracy(&timed), "not scored");
         let mut broken = cell(0);
         broken.completed = Some(80);
         broken.failed = Some(320);
         assert_eq!(accuracy(&broken), None);
-        assert_eq!(right(&broken), "80 of 400 answered");
+        assert_eq!(no_accuracy(&broken), "80 of 400 answered");
     }
 
     #[test]

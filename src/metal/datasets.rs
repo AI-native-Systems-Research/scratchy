@@ -5,12 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use dioxus::prelude::*;
 
 use crate::carbon::{
-    Alignment, Chip, ContentPanel, Definition, Heading, Section, Stack, TabItem, Tabs, TabsKind,
-    Tile, TipHeading,
+    Alignment, ContentPanel, Definition, Heading, Section, Stack, TabItem, Tabs, TabsKind, Tile,
 };
 use crate::charts::{
-    RATIO_STEPS, STRIPED, ScaleFit, Tip, colour, log2_ratio, ratio_ink, ratio_labels, ratio_scale,
-    ratio_step, verdict,
+    RATIO_STEPS, STRIPED, ScaleFit, Tip, log2_ratio, ratio_ink, ratio_labels, ratio_scale,
+    ratio_step, tip_content, verdict,
 };
 
 use super::buckets::{self, Buckets};
@@ -372,7 +371,7 @@ fn dataset_summary(
     // The summary's columns: the lineup's classes, where the runs record one; else every model
     // shown, a column each.
     let summary_columns = summary_grid(ran, machines);
-    // Each machine's models as the section reads them, for the accuracy table: in page order.
+    // Each machine's models as the section reads them, for the accuracy view: in page order.
     let scored_pairs: Vec<(&str, &Model)> = (ran.iter())
         .flat_map(|(chip, stems)| {
             (stems.iter()).filter_map(move |stem| Some((*chip, machines[chip].latest(stem)?.m)))
@@ -399,7 +398,7 @@ fn dataset_summary(
                     }
                 }
             }
-            {tasks::accuracy_table(dataset, &scored_pairs)}
+            {tasks::accuracy_view(dataset, &scored_pairs)}
         }
     }
 }
@@ -955,35 +954,7 @@ impl SummaryMap<'_> {
                     div { tabindex: "0", class: sq.hatch, "data-log2": "{log2}", style: "width: {SQUARE}; height: {SQUARE}; {fill}; display: flex; align-items: center; justify-content: center; font-size: 0.625rem; font-weight: 600",
                         if let Some(label) = label { "{label}" }
                     }
-                    cds-tooltip-content { style: "text-align: left",
-                        TipHeading { heading: sq.tip.head.clone(), tag: sq.tip.tag.clone() }
-                        for (label, value) in &sq.tip.rows {
-                            div { style: "display: flex; justify-content: space-between; gap: 1rem",
-                                span { style: "opacity: 0.65", "{label}" }
-                                span { "{value}" }
-                            }
-                        }
-                        // Each side's accuracy, a chip a side in its series colour, so a thin
-                        // square says which side it is thin for; a dimmed dash where a side was
-                        // not scored.
-                        if let Some((ours, theirs)) = &sq.tip.accuracy {
-                            div { style: "display: flex; justify-content: space-between; gap: 1rem",
-                                span { style: "opacity: 0.65", "Accuracy" }
-                                span { style: "display: flex",
-                                    if let Some(a) = ours {
-                                        Chip { color: colour("s1"), label: a.clone() }
-                                    } else {
-                                        span { style: "opacity: 0.65", "—" }
-                                    }
-                                    if let Some(t) = theirs {
-                                        Chip { color: colour("s2"), label: t.clone() }
-                                    } else {
-                                        span { style: "opacity: 0.65", "—" }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    {tip_content(&sq.tip)}
                 }
             }
         };
@@ -1167,7 +1138,7 @@ fn summary_map(
                 if ours.timed_answers || theirs.timed_answers {
                     return Err("answers forced to a length, so not scored".into());
                 }
-                // A cell the accuracy table shows no accuracy for has no joules a correct answer
+                // A cell with no accuracy ([`tasks::accuracy`]) has no joules a correct answer
                 // either: the side's reason, as there.
                 for (side, c) in [("scratchy", *ours), (rival.label(), *theirs)] {
                     if tasks::accuracy(c).is_none() {
@@ -1244,11 +1215,8 @@ fn summary_map(
                     let accuracy = p.as_ref().and_then(|p| {
                         let (ours, theirs) = (p.ours.get(&row.users), p.theirs.get(&row.users));
                         let pct = |c: Option<&&TaskCell>| {
-                            let (n, s) = (
-                                c.map_or(0, |c| buckets::rights_in(c, bs, b)),
-                                c.map_or(0, |c| buckets::scored_in(c, bs, b)),
-                            );
-                            (s > 0).then(|| format!("{}%", (100.0 * n as f64 / s as f64).round()))
+                            let a = buckets::percent_right_in(c?, bs, b)?;
+                            Some(format!("{}%", a.round()))
                         };
                         let sides = (pct(ours), pct(theirs));
                         (sides.0.is_some() || sides.1.is_some()).then_some(sides)
@@ -1416,9 +1384,9 @@ struct Row {
 #[derive(Clone, Copy, PartialEq)]
 struct Measure(RequestTiming);
 
-/// How a summary map compares its rows' times: each request's energy-delay product, its time times
-/// its energy over that time (Energy-Delay Product, the first tab), or the time alone (Raw
-/// Performance). Smaller is better on both.
+/// How a summary map compares its rows' times: the energy-delay product per right answer, the
+/// energy over each time's span a right answer cost times the time a request took (EDP per right
+/// answer, the first tab), or the time alone (Raw Performance). Smaller is better on both.
 #[derive(Clone, Copy, PartialEq)]
 enum Scale {
     EnergyDelay,
@@ -1445,7 +1413,7 @@ impl Scale {
     /// Its tab label, which also names its panel.
     fn title(self) -> &'static str {
         match self {
-            Scale::EnergyDelay => "Energy-Delay Product",
+            Scale::EnergyDelay => "EDP per right answer",
             Scale::Performance => "Raw Performance",
         }
     }
@@ -1461,10 +1429,11 @@ impl Scale {
                     a { href: EDP_SOURCES[0].1, "{EDP_SOURCES[0].0}" }
                     "; "
                     a { href: EDP_SOURCES[1].1, "{EDP_SOURCES[1].0}" }
-                    "). Each square compares scratchy's EDP per right answer against oMLX's: the \
-                     energy all the answered requests spent, over the right answers, times the time \
-                     a request took. A wrong answer's energy is spent and buys nothing, so it counts \
-                     against the engine that gave it."
+                    "). Each square compares scratchy's EDP per right answer with its rival's: the \
+                     joules every scored request spent, summed and divided by the right answers, \
+                     times the time those requests took, summed and divided by how many there are. \
+                     A wrong answer's energy is spent and buys nothing, so it counts against the \
+                     engine that gave it."
                 }
             },
             Scale::Performance => rsx! {
@@ -1502,17 +1471,22 @@ impl Scale {
                 "End-to-end time with that many users at once: send to last token."
             }
             (Scale::EnergyDelay, RequestTiming::Ttft) => {
-                "The prefill's energy-delay product with 1 user: a right answer's time to first \
-                 token times the joules it spent before it, the median of them. Smaller is better."
+                "The prefill's EDP per right answer with 1 user: every scored request's joules \
+                 before its first token, summed and divided by the right answers, times their mean \
+                 time to first token. \
+                 Smaller is better."
             }
             (Scale::EnergyDelay, RequestTiming::Tpot) => {
-                "One decoded token's energy-delay product with 1 user: a right answer's time per \
-                 output token times its decode joules per token, the median of them. Smaller is \
-                 better."
+                "One decoded token's EDP per right answer with 1 user: every scored request's decode \
+                 joules a token, summed and divided by the right answers, times their mean time per \
+                 output token. \
+                 Smaller is better."
             }
             (Scale::EnergyDelay, RequestTiming::E2el) => {
-                "A request's energy-delay product with that many users at once: a right answer's \
-                 send-to-last-token time times its joules, the median of them. Smaller is better."
+                "A request's EDP per right answer with that many users at once: every scored \
+                 request's joules, summed and divided by the right answers, times their mean \
+                 send-to-last-token time. \
+                 Smaller is better."
             }
         }
     }
@@ -1635,7 +1609,7 @@ fn borrowed_note(lent: &[(Engine, String)]) -> Element {
 }
 
 /// An engine's measured cells of `dataset`, fewest users first.
-fn cells<'m>(m: &'m Model, e: Engine, dataset: &str) -> Vec<&'m TaskCell> {
+pub(super) fn cells<'m>(m: &'m Model, e: Engine, dataset: &str) -> Vec<&'m TaskCell> {
     let mut cs: Vec<&TaskCell> = (e.tasks(m).iter())
         .filter(|c| c.workload == dataset && c.measured())
         .collect();
