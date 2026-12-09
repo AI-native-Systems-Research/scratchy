@@ -945,9 +945,11 @@ fn stamp_window(json: &mut serde_json::Value, ended: f64) {
 }
 
 /// Write the results JSON where `--output-json` and `--save-result` say, stamped with the wall
-/// clock its requests ran over ([`stamp_window`]).
+/// clock its requests ran over ([`stamp_window`]) and the concurrency it was run at.
 fn write_results(args: &BenchServeArgs, model: &str, json: &serde_json::Value) -> Result<()> {
     let mut stamped = json.clone();
+    // `--max-concurrency`, null when unset, as vLLM's `bench serve` saves it.
+    stamped["max_concurrency"] = serde_json::json!(args.max_concurrency);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     stamp_window(&mut stamped, now.map_or(0.0, |d| d.as_secs_f64()));
     let json = &stamped;
@@ -2712,6 +2714,28 @@ mod tests {
         let mut none = serde_json::json!({});
         stamp_window(&mut none, 1.0);
         assert!(none.get("started_unix_s").is_none());
+    }
+
+    /// A saved result records `--max-concurrency` as `max_concurrency`, null when it was not
+    /// given, as vLLM's `bench serve` saves it.
+    #[test]
+    fn a_saved_result_records_its_max_concurrency() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = |conc: &[&str]| {
+            let mut flags = vec!["serve", "--save-result", "--result-filename", "r.json"];
+            flags.extend(["--result-dir", dir.path().to_str().unwrap()]);
+            flags.extend(conc);
+            let args = <BenchServeArgs as clap::Parser>::try_parse_from(flags).unwrap();
+            write_results(&args, "m", &serde_json::json!({"completed": 4})).unwrap();
+            let text = std::fs::read_to_string(dir.path().join("r.json")).unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+        let j = saved(&["--max-concurrency", "16"]);
+        assert_eq!(j["max_concurrency"], 16);
+        assert_eq!(j["completed"], 4, "the result's own fields stay");
+        let j = saved(&[]);
+        assert!(j["max_concurrency"].is_null(), "unset, the key is null");
+        assert!(j.get("max_concurrency").is_some(), "and still written");
     }
 
     /// A dataset workload's metrics: accuracy over every task sent, a failed request or a capped
