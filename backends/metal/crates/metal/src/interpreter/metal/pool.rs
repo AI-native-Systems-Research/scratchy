@@ -1285,6 +1285,19 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             let enc = cb
                 .computeCommandEncoder()
                 .expect("MTL4 computeCommandEncoder returned nil");
+            // The queue's event wait orders this command buffer after the one before it, but
+            // doesn't make that one's writes visible: without this barrier a step reading a
+            // recurrent state the step before restored from a snapshot reads stale lines, and
+            // nemotron's answers run to the token cap (#1116).
+            {
+                use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};
+                let stages = MTLStages::Dispatch | MTLStages::Blit;
+                enc.barrierAfterQueueStages_beforeStages_visibilityOptions(
+                    stages,
+                    stages,
+                    MTL4VisibilityOptions::Device,
+                );
+            }
             let ops = writes.map_or(&[][..], |w| &w.ops[..]);
             encode_input_writes(&enc, &self.device, ring.staging.as_deref(), 0, ops);
             let encoded = encode(&enc);
