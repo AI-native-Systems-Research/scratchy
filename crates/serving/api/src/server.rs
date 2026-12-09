@@ -1149,6 +1149,20 @@ mod tests {
 
     /// A test state whose scheduler runs at most `max_num_seqs` sequences in one step.
     fn make_test_state_running(max_model_len: usize, max_num_seqs: usize) -> Arc<AppState> {
+        make_test_state_running_opt(max_model_len, max_num_seqs, None)
+    }
+
+    /// A test state whose engine carries the test tokenizer, as `/v1/query/execute` requires.
+    fn make_test_state_with_tokenizer() -> Arc<AppState> {
+        make_test_state_running_opt(4096, 256, Some(Arc::new(crate::tokenizer::make_test_tokenizer())))
+    }
+
+    /// [`make_test_state_running`], optionally giving the engine a tokenizer.
+    fn make_test_state_running_opt(
+        max_model_len: usize,
+        max_num_seqs: usize,
+        tokenizer: Option<Arc<crate::tokenizer::Tokenizer>>,
+    ) -> Arc<AppState> {
         let engine_config = EngineCoreConfig {
             hybrid_kv: None,
             scheduler_config: SchedulerConfig {
@@ -1174,7 +1188,23 @@ mod tests {
         };
         let executor = Box::new(NoopExecutor::new(1024));
         let client = Box::new(InprocClient::new(engine_config, executor));
-        let engine = AsyncEngine::new(client, "test-model".to_string(), max_model_len);
+        let engine = match tokenizer {
+            None => AsyncEngine::new(client, "test-model".to_string(), max_model_len),
+            Some(tok) => {
+                let mut engine = AsyncEngine::with_tokenizer(
+                    client,
+                    "test-model".to_string(),
+                    max_model_len,
+                    tok,
+                );
+                // `/v1/query/execute` also requires a chat template.
+                engine.set_chat_template(Arc::new(crate::chat_template::ChatTemplate::new(
+                    "{% for message in messages %}{{ message.content }}{% endfor %}".to_string(),
+                )
+                .unwrap()));
+                engine
+            }
+        };
 
         Arc::new(AppState {
             engine: Arc::new(engine),
@@ -2127,6 +2157,37 @@ mod tests {
 
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_query_execute_map_fan_out_over_cap_is_400() {
+        // A bulk map fans out to one sequence per input; past the scheduler-concurrency
+        // cap the call is refused before any child request is minted.
+        let state = make_test_state_with_tokenizer();
+        state.engine.spawn_step_loop();
+        let app = build_router(state);
+
+        let inputs: Vec<String> = (0..257).map(|i| format!("input {i}")).collect();
+        let map = serde_json::json!({
+            "map": { "metadata": { "model": "test-model" }, "inputs": inputs }
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/query/execute")
+            .header("content-type", "application/json")
+            .body(Body::from(map.to_string()))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            json.to_string().contains("fan out"),
+            "error was: {json}"
+        );
     }
 
     #[test]

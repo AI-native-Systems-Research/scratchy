@@ -524,7 +524,9 @@ async fn execute_map(
     template: &crate::chat_template::ChatTemplate,
     cfg: &SpanConfig,
 ) -> ServeResult<Response> {
-    let mut all_ids: Vec<Vec<u32>> = Vec::with_capacity(map.inputs.len());
+    // Grown per input as each is tokenized, not reserved from the client-supplied count
+    // (CWE-789); the call's fan-out is bounded by `validate_fanout` at submission.
+    let mut all_ids: Vec<Vec<u32>> = Vec::new();
     // All map inputs get the same annotation structure (single relocatable block 0).
     let mut combined_annotations: Option<BTreeMap<usize, BlockKind>> = None;
     for input_text in &map.inputs {
