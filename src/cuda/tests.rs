@@ -217,13 +217,19 @@ fn a_context_of_no_tokens_is_refused() {
     );
 }
 
-/// Every cell is one request at a time: a cell naming a concurrency is refused outright.
+/// Every schema 1 cell is one request at a time: a cell naming another concurrency is refused.
 #[test]
 fn a_cell_at_another_concurrency_is_refused() {
-    let err = run_of(&CELL.replace(r#""context": "128","#, r#""context": "128", "conc": 16,"#))
-        .err()
-        .expect("refused");
-    assert!(err.contains("unknown field `conc`"), "{err}");
+    let run = run_of(&CELL.replace(r#""context": "128","#, r#""context": "128", "conc": 16,"#))
+        .expect("parses");
+    let p = problems(&run);
+    assert!(
+        p.iter().any(|e| e.contains(
+            "qwen3.6-35b-a3b TTFT at 128, 16 at once: a schema 1 cell is one request at a time, \
+             not 16 at once"
+        )),
+        "{p:?}"
+    );
 }
 
 #[test]
@@ -897,5 +903,441 @@ fn the_measured_image_sizes_import_without_an_unmeasured_side() {
     assert!(
         err.contains("has no image size measured on both sides"),
         "{err}"
+    );
+}
+
+/// The partial-matrix fixture: one model's schema 2 run, imported from [`matrix_folder`] by
+/// [`the_importer_writes_the_partial_matrix_fixture`].
+const MATRIX_FIXTURE: &str = "2026-12-09-054b1e01";
+
+fn matrix_fixture_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cuda")
+        .join(datafile::named(MATRIX_FIXTURE))
+}
+
+fn matrix_fixture() -> Run {
+    parse(&datafile::read_json_gz(&matrix_fixture_path()).expect("the matrix fixture reads"))
+        .expect("parses")
+}
+
+/// The matrix's shape, as `matrix.sh` runs it (#1644).
+const CONCS: [u32; 5] = [1, 4, 16, 64, 256];
+const PROMPTS: [u32; 3] = [128, 1024, 7936];
+
+/// One side's synthetic first-server values at a place, (tok/s, median TTFT, median TPOT), or
+/// None where it was not run: scratchy queues past one request, so its 64 and 256 rows are not
+/// run (#1644's rule), and vLLM's 256 × 7,936 cell is absent too, so that place has neither
+/// side. The second server reads 2% higher on every value.
+fn matrix_values(scratchy: bool, conc: u32, prompt: u32) -> Option<[f64; 3]> {
+    let (c, p) = (f64::from(conc), f64::from(prompt));
+    if scratchy {
+        // One request at a time: a queued row keeps its rate and waits its turn.
+        (conc <= 16).then_some([180.0 - p / 100.0, (40.0 + p / 10.0) * c, 5.2])
+    } else {
+        (conc < 256 || prompt < 7936).then_some([
+            (160.0 - p / 100.0) * c.powf(0.8),
+            100.0 + p / 20.0 * c.sqrt(),
+            5.2 + c / 50.0,
+        ])
+    }
+}
+
+/// A schema 2 spec for the 35B (the old fixture's provenance around it), and a results folder
+/// as `matrix.sh` leaves it, every cell's `bench serve` result at [`matrix_values`], each prompt
+/// a token over the length asked; with side A's files and an e2e.sh batch-1 pair beside them.
+fn matrix_folder(root: &Path) -> import::Import {
+    let _ = std::fs::remove_dir_all(root);
+    let dir = root.join("scratchy-cuda-matrix-35b/results/results");
+    std::fs::create_dir_all(&dir).unwrap();
+    let put =
+        |name: &str, v: serde_json::Value| std::fs::write(dir.join(name), v.to_string()).unwrap();
+    for r in [1u32, 2] {
+        let scale = if r == 1 { 1.0 } else { 1.02 };
+        for conc in CONCS {
+            for prompt in PROMPTS {
+                for (tag, scratchy) in [("scr-b", true), ("scr-a", true), ("vllm", false)] {
+                    let Some([tok_s, ttft, tpot]) = matrix_values(scratchy, conc, prompt) else {
+                        continue;
+                    };
+                    let n = (4 * conc).max(40);
+                    put(
+                        &format!("matrix-{tag}-r{r}-c{conc}-{prompt}-256.json"),
+                        serde_json::json!({
+                            "completed": n, "failed": 0, "max_concurrency": conc,
+                            "total_input_tokens": (prompt + 1) * n, "total_output_tokens": 256 * n,
+                            "output_throughput": tok_s * scale,
+                            "median_ttft_ms": ttft * scale, "median_tpot_ms": tpot * scale,
+                            "p99_ttft_ms": ttft * scale * 1.5, "p99_tpot_ms": tpot * scale * 1.5,
+                        }),
+                    );
+                }
+            }
+        }
+        // e2e.sh's batch-1 pair at 2,048 tokens, none of the matrix's prompts: read, never a cell.
+        for name in [
+            format!("ab-b-r{r}-2048-128.json"),
+            format!("vllm-r{r}-2048-128.json"),
+        ] {
+            put(
+                &name,
+                serde_json::json!({ "completed": 10, "failed": 0, "total_input_tokens": 20480,
+                                    "mean_ttft_ms": 70.0, "mean_tpot_ms": 5.3, "output_throughput": 180.0 }),
+            );
+        }
+    }
+    let mut spec: serde_json::Value =
+        serde_json::from_str(&datafile::read_json_gz(&fixture_path()).unwrap()).unwrap();
+    let o = spec.as_object_mut().unwrap();
+    for k in ["since", "levers", "cells"] {
+        o.remove(k);
+    }
+    let model = o["models"][1].clone();
+    for (k, v) in [
+        ("schema", serde_json::json!(2)),
+        ("date", serde_json::json!("2026-12-09")),
+        (
+            "contexts",
+            serde_json::json!({ "128": 128, "1k": 1024, "7.9k": 7936 }),
+        ),
+        ("concurrencies", serde_json::json!(CONCS)),
+        ("output_tokens", serde_json::json!(256)),
+        ("models", serde_json::json!([model])),
+        (
+            "notes",
+            serde_json::json!({ "matrix": [
+                "scratchy serves one sequence at a time, so its 64 and 256 rows are not run."
+            ] }),
+        ),
+    ] {
+        o.insert(k.to_string(), v);
+    }
+    for side in ["vllm", "scratchy"] {
+        o[side]["measured"] = serde_json::json!("2026-12-09");
+        o[side]["harness"] =
+            serde_json::json!("backends/cuda/scripts/matrix.sh, a synthetic fixture");
+    }
+    let path = root.join("spec.json");
+    std::fs::write(&path, spec.to_string()).unwrap();
+    import::Import {
+        spec: path,
+        out: root.to_path_buf(),
+        carried: None,
+        dirs: vec![("qwen3.6-35b-a3b".to_string(), dir)],
+        start: Vec::new(),
+        images: None,
+    }
+}
+
+/// The importer writes the partial-matrix fixture from [`matrix_folder`]: vLLM at all but one
+/// place, scratchy at 1, 4 and 16 at once, one place on neither side; a "one side only" line for
+/// each one-sided place, and e2e.sh's pair read but on no cell.
+#[test]
+fn the_importer_writes_the_partial_matrix_fixture() {
+    let root = std::env::temp_dir().join(format!("cuda-import-{}-matrix", std::process::id()));
+    let spec = matrix_folder(&root);
+    let written = import::write(&spec).expect("imports");
+    assert_eq!(written, root.join(datafile::named(MATRIX_FIXTURE)));
+    assert_eq!(
+        datafile::read_json_gz(&written).unwrap(),
+        datafile::read_json_gz(&matrix_fixture_path()).unwrap_or_default(),
+        "the fixture is the importer's output: to write it again, copy {}",
+        written.display()
+    );
+    let (run, lines) = import::run(&spec).expect("imports");
+    // 15 places, one on neither side, three metrics each.
+    assert_eq!(run.cells.len(), 14 * 3);
+    let one_sided = lines.iter().filter(|l| l.contains("one side only")).count();
+    assert_eq!(one_sided, 5, "{lines:?}");
+    for want in [
+        "qwen3.6-35b-a3b at concurrency 64, 128 in: one side only, scratchy not measured \
+         (matrix-vllm-r1-c64-128-256.json, matrix-vllm-r2-c64-128-256.json)",
+        "qwen3.6-35b-a3b at concurrency 256, 1k in: one side only, scratchy not measured",
+    ] {
+        assert!(
+            lines.iter().any(|l| l.starts_with(want)),
+            "want {want:?} in {lines:?}"
+        );
+    }
+    assert!(
+        lines.iter().any(|l| l.starts_with(
+            "qwen3.6-35b-a3b e2e.sh at concurrency 1, 2048 in (the matrix files are the page's)"
+        )),
+        "{lines:?}"
+    );
+    // Side A never reaches a cell: scratchy's runs are side B's two servers.
+    let at = |metric: Metric, conc: u32, k: &str| {
+        (run.cells.iter())
+            .find(|c| c.metric == metric && c.conc == conc && c.context.as_deref() == Some(k))
+            .unwrap_or_else(|| panic!("{metric:?} {conc} {k}"))
+    };
+    assert_eq!(at(Metric::TokS, 16, "1k").reps.scratchy.len(), 2);
+    let queued = at(Metric::Ttft, 64, "128");
+    assert!(queued.scratchy.is_nan() && queued.reps.scratchy.is_empty());
+    assert!(queued.p99.as_ref().is_some_and(|p| p.scratchy.is_none()));
+}
+
+#[test]
+fn the_partial_matrix_has_no_problems() {
+    let run = matrix_fixture();
+    assert_eq!(file_name(&run), datafile::named(MATRIX_FIXTURE));
+    assert!(problems(&run).is_empty(), "{:?}", problems(&run));
+}
+
+/// cuda.html built from the partial-matrix fixture alone.
+fn matrix_page() -> String {
+    let root = std::env::temp_dir().join(format!("cuda-site-{}-matrix", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(super::DATA)).unwrap();
+    std::fs::create_dir_all(root.join("_site")).unwrap();
+    std::fs::copy(
+        matrix_fixture_path(),
+        root.join(super::DATA).join(datafile::named(MATRIX_FIXTURE)),
+    )
+    .unwrap();
+    let site = crate::Site {
+        repo: root.clone(),
+        out: root.join("_site"),
+        root,
+    };
+    let assets = crate::chrome::Published {
+        styles: "styles.css".to_string(),
+        favicon: "favicon.png".to_string(),
+    };
+    let said = super::build(&site, &assets).expect("builds");
+    assert!(said.starts_with("cuda page: 1 runs"), "{said}");
+    std::fs::read_to_string(site.out.join("cuda.html")).unwrap()
+}
+
+/// Every one-sided and absent square of the matrix is striped, "not measured" in its tooltip
+/// and its table row, with no value, ratio or verdict; the measured ones carry the verdict a
+/// hand check gives.
+#[test]
+fn the_matrix_draws_what_was_not_measured_as_not_measured() {
+    let html = matrix_page();
+    // Each square's tooltip, by its workload.
+    let squares: Vec<&str> = (html.split("<cds-tooltip ").skip(1))
+        .filter_map(|s| s.split("</cds-tooltip>").next())
+        .filter(|s| s.contains("Workload"))
+        .collect();
+    assert_eq!(squares.len(), 15 * 3, "a square a place and metric");
+    let at = |workload: &str| -> Vec<&str> {
+        let want = format!("<span>{workload}</span>");
+        squares
+            .iter()
+            .copied()
+            .filter(|s| s.contains(&want))
+            .collect()
+    };
+    for conc in CONCS {
+        for (prompt, shown) in [(128, "128"), (1024, "1,024"), (7936, "7,936")] {
+            let here = at(&format!("{shown} in, 256 out, {conc} at once"));
+            assert_eq!(here.len(), 3, "{conc} × {prompt}");
+            let measured = matrix_values(true, conc, prompt).is_some()
+                && matrix_values(false, conc, prompt).is_some();
+            for s in here {
+                assert_eq!(
+                    s.contains("data-log2=\"\""),
+                    !measured,
+                    "{conc} × {prompt}: {s}"
+                );
+                if !measured {
+                    assert!(s.contains("not measured"), "{s}");
+                    assert!(
+                        !s.contains("in favor of")
+                            && !s.contains("within noise")
+                            && !s.contains('×'),
+                        "{s}"
+                    );
+                    assert!(!s.contains("<span>0 "), "{s}");
+                }
+            }
+        }
+    }
+    // The hand check, one request at a time: TTFT at 128 tokens is vLLM's 107.5 ms against
+    // scratchy's 53.3 (×2.02 scratchy); at 7,936, 501.8 against 841.9 (×1.68 vLLM); TPOT at 128
+    // is 5.27 against 5.25 (×1.00, within noise).
+    let one = |shown: &str| at(&format!("{shown} in, 256 out, 1 at once"));
+    // A square's verdict: its tooltip heading's text, then the winner's tag, if any.
+    let verdict = |s: &str| -> Vec<String> {
+        let heading = s.split("<strong").nth(1).unwrap_or_default();
+        let heading = heading.split("</strong>").next().unwrap_or_default();
+        (heading.split('<'))
+            .filter_map(|piece| piece.split_once('>').map(|(_, text)| text.trim()))
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let has = |squares: Vec<&str>, want: &[&str]| squares.iter().any(|s| verdict(s) == want);
+    assert!(has(one("128"), &["TTFT ×2.02 in favor of", "scratchy"]));
+    assert!(has(one("7,936"), &["TTFT ×1.68 in favor of", "vLLM"]));
+    assert!(has(one("128"), &["TPOT ×1.00, within noise"]));
+    // The table view: every place a row, the unmeasured ones saying so.
+    let rows: Vec<&str> = (html.split("<cds-table-row").skip(1))
+        .filter_map(|s| s.split("</cds-table-row>").next())
+        .filter(|r| r.contains("<cds-table-cell>Qwen3.6-35B-A3B</cds-table-cell>"))
+        .collect();
+    assert_eq!(rows.len(), 15 * 3);
+    let unmeasured = rows.iter().filter(|r| r.contains("not measured")).count();
+    assert_eq!(
+        unmeasured,
+        (5 + 1) * 3,
+        "five one-sided places and one on neither side"
+    );
+}
+
+/// The importer refuses a matrix file whose fields disagree with its name or the spec.
+#[test]
+fn the_importer_refuses_a_matrix_file_off_its_name_or_the_spec() {
+    let root = std::env::temp_dir().join(format!(
+        "cuda-import-{}-matrix-refusals",
+        std::process::id()
+    ));
+    let file = "matrix-vllm-r1-c16-1024-256.json";
+    for (edit, want) in [
+        (
+            ("max_concurrency", serde_json::json!(4)),
+            "max_concurrency 4 is not the concurrency 16 its name says",
+        ),
+        (
+            ("total_output_tokens", serde_json::json!(128 * 64)),
+            "128 output tokens a request (its name says 256), not the spec's output_tokens 256",
+        ),
+        (
+            ("total_input_tokens", serde_json::json!(1030 * 64)),
+            "1030.0 input tokens a request is not within 2 of the 1024 its name says",
+        ),
+    ] {
+        let spec = matrix_folder(&root);
+        let path = spec.dirs[0].1.join(file);
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v[edit.0] = edit.1;
+        std::fs::write(&path, v.to_string()).unwrap();
+        let err = import::run(&spec).err().expect("refused");
+        assert!(
+            err.contains(&format!("{file}: {want}")),
+            "want {want:?} in {err}"
+        );
+    }
+    // A concurrency the spec's matrix has no row for.
+    let spec = matrix_folder(&root);
+    let dir = &spec.dirs[0].1;
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(file)).unwrap()).unwrap();
+    v["max_concurrency"] = serde_json::json!(8);
+    std::fs::write(dir.join("matrix-vllm-r1-c8-1024-256.json"), v.to_string()).unwrap();
+    let err = import::run(&spec).err().expect("refused");
+    assert!(
+        err.contains(
+            "matrix-vllm-r1-c8-1024-256.json: concurrency 8 is none of the spec's concurrencies"
+        ),
+        "{err}"
+    );
+    // A prompt length the spec's matrix has no column for: within 2 tokens of its name, of none
+    // of the contexts.
+    let spec = matrix_folder(&root);
+    let dir = &spec.dirs[0].1;
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(file)).unwrap()).unwrap();
+    v["total_input_tokens"] = serde_json::json!(2049 * 64);
+    std::fs::write(dir.join("matrix-vllm-r1-c16-2048-256.json"), v.to_string()).unwrap();
+    let err = import::run(&spec).err().expect("refused");
+    assert!(
+        err.contains(
+            "matrix-vllm-r1-c16-2048-256.json: 2049.0 input tokens a request is within 2 of none \
+             of the spec's contexts"
+        ),
+        "{err}"
+    );
+}
+
+/// A schema 2 run whose `cells` are these, the matrix fixture's provenance around them.
+fn matrix_run_of(cells: &str) -> Run {
+    let mut v: serde_json::Value =
+        serde_json::from_str(&datafile::read_json_gz(&matrix_fixture_path()).unwrap()).unwrap();
+    v["cells"] = serde_json::from_str(&format!("[{cells}]")).unwrap();
+    parse(&v.to_string()).unwrap()
+}
+
+/// A one-sided TTFT cell at 64 at once, as the importer writes one.
+const ONE_SIDED: &str = r#"{ "model": "qwen3.6-35b-a3b", "metric": "ttft_ms", "context": "128", "conc": 64,
+                             "vllm": 150.0, "reps": { "vllm": [140.0, 160.0], "scratchy": [] }, "p99": { "vllm": 200.0 } }"#;
+
+#[test]
+fn problems_name_each_broken_matrix_rule() {
+    assert!(problems(&matrix_run_of(ONE_SIDED)).is_empty());
+    let tok_s = ONE_SIDED
+        .replace("ttft_ms", "tok_s")
+        .replace(r#", "p99": { "vllm": 200.0 }"#, "");
+    assert!(problems(&matrix_run_of(&tok_s)).is_empty());
+    let start = r#"{ "model": "qwen3.6-35b-a3b", "metric": "start_s", "scenario": "image-staged", "pull": "cold",
+        "vllm": 200.0, "reps": { "vllm": [200.0], "scratchy": [] },
+        "phases": { "vllm": [{ "image_cached": false, "schedule": 1, "pull": 9, "server_init": 180, "first_answer": 10 }],
+                    "scratchy": [] } }"#;
+    for (cells, want) in [
+        (
+            ONE_SIDED.replace("150.0", "160.0"),
+            "vllm headline 160 is not the mean of its runs (150)",
+        ),
+        (
+            ONE_SIDED.replace(r#""conc": 64"#, r#""conc": 8"#),
+            "concurrency 8 is not one of the run's",
+        ),
+        (
+            tok_s.replace(
+                r#""scratchy": [] }"#,
+                r#""scratchy": [] }, "p99": { "vllm": 200.0 }"#,
+            ),
+            "only a schema 2 TTFT or TPOT cell has a p99",
+        ),
+        (
+            ONE_SIDED.replace("200.0", "100.0"),
+            "vllm p99 100 is below its headline 150",
+        ),
+        (
+            start.to_string(),
+            "scratchy is not measured; only a schema 2 latency or throughput cell may leave a side out",
+        ),
+        (
+            ONE_SIDED
+                .replace(r#""vllm": 150.0"#, r#""vllm": 0.0"#)
+                .replace("[140.0, 160.0]", "[0.0]"),
+            "the measured side's value must be above 0",
+        ),
+        (
+            ONE_SIDED.replace(r#""scratchy": []"#, r#""scratchy": [40.0]"#),
+            "scratchy is not measured, so it has no runs",
+        ),
+        (
+            format!("{ONE_SIDED}, {ONE_SIDED}"),
+            "TTFT at 128, 64 at once is in the run twice",
+        ),
+    ] {
+        let p = problems(&matrix_run_of(&cells));
+        assert!(p.iter().any(|e| e.contains(want)), "want {want:?} in {p:?}");
+    }
+}
+
+/// A schema 1 run keeps its rules: no matrix fields, and no cell may leave a side out.
+#[test]
+fn a_schema_1_run_has_no_matrix() {
+    let one_sided = CELL
+        .replace(r#""scratchy": 40.0,"#, "")
+        .replace("[39.0, 41.0]", "[]");
+    let p = problems(&run_of(&one_sided).unwrap());
+    assert!(
+        p.iter().any(|e| e.contains(
+            "scratchy is not measured; only a schema 2 latency or throughput cell may leave a side out"
+        )),
+        "{p:?}"
+    );
+    let mut run = run_of(CELL).unwrap();
+    run.concurrencies = vec![1, 4];
+    let p = problems(&run);
+    assert!(
+        p.iter()
+            .any(|e| e.contains("a schema 1 run has no concurrencies")),
+        "{p:?}"
     );
 }

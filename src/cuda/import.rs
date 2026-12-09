@@ -28,6 +28,19 @@
 //! `mem-vllm-batch-r<n>.json` is left out: no scratchy server batches, so it has no side to pair
 //! with. Everything else in the folder (side A, logs, the raw `mem-*.csv`) is not the page's.
 //!
+//! A schema 2 spec (the matrix) reads its TTFT, TPOT and tok/s cells from `matrix.sh`'s files
+//! alone, `matrix-scr-b-r<n>-c<conc>-<in>-<out>.json` and `matrix-vllm-r<n>-c<conc>-<in>-<out>.json`,
+//! `bench serve`'s saved result, one a side, server start and cell. A file's own fields place it
+//! and must agree with its name: `max_concurrency` is the concurrency, one of the spec's
+//! `concurrencies`; `total_input_tokens / completed` is within 2 tokens of the name's prompt
+//! length and of one of the spec's `contexts` (random prompts land up to 2 tokens off the length
+//! asked); `total_output_tokens / completed` is the spec's `output_tokens`. Each headline is its
+//! side's mean over its server starts (`median_ttft_ms`, `median_tpot_ms`, `output_throughput`),
+//! and so is each p99 (`p99_ttft_ms`, `p99_tpot_ms`). A place one side alone measured is a
+//! one-sided cell, and a "one side only" line says so. The `ab-*`, `vllm-r*` and `conc-*` files
+//! are read and checked as above, but give no cell: their means are printed. Side A's
+//! `matrix-scr-a-*` is not the page's.
+//!
 //! `--start <file or folder>` (repeatable) adds start.sh's records, `start-<s1|s2|s3>-<engine>-
 //! <model>.json` (a folder is searched for them), matched to the spec's models by checkpoint and
 //! revision: each record's `total_s` and phases, one rep per record. A start cell holds the
@@ -48,7 +61,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::data::{Binary, Cell, Metric, Phases, Pull, Reps, Run, Scenario, SidePhases};
+use super::data::{Binary, Cell, Metric, P99, Phases, Pull, Reps, Run, Scenario, SidePhases};
 use super::{file_name, parse, problems};
 use crate::datafile;
 
@@ -135,9 +148,10 @@ struct Bench {
     tok_s: f64,
 }
 
-fn bench(path: &Path) -> Result<Bench, String> {
-    let (file, v) = json(path)?;
-    let completed = num(&file, &v, "completed")?;
+/// A saved `bench serve` result's completed requests; refused unless at least one completed and
+/// none failed.
+fn completed(file: &str, v: &serde_json::Value) -> Result<f64, String> {
+    let completed = num(file, v, "completed")?;
     let failed = v
         .get("failed")
         .and_then(serde_json::Value::as_f64)
@@ -145,11 +159,74 @@ fn bench(path: &Path) -> Result<Bench, String> {
     if completed < 1.0 || failed != 0.0 {
         return Err(format!("{file}: {completed} completed, {failed} failed"));
     }
+    Ok(completed)
+}
+
+fn bench(path: &Path) -> Result<Bench, String> {
+    let (file, v) = json(path)?;
+    let completed = completed(&file, &v)?;
     Ok(Bench {
         prompt: (num(&file, &v, "total_input_tokens")? / completed).round() as u32,
         ttft: num(&file, &v, "mean_ttft_ms")?,
         tpot: num(&file, &v, "mean_tpot_ms")?,
         tok_s: num(&file, &v, "output_throughput")?,
+        file,
+    })
+}
+
+/// How far a matrix file's prompt length may sit from the length asked: the random prompts land
+/// within 2 tokens of it (`crates/benches/src/datasets.rs`).
+const PROMPT_SLACK: f64 = 2.0;
+
+/// One side's values from one matrix cell's saved `bench serve` result.
+struct Matrix {
+    file: String,
+    /// Input tokens per request, as measured.
+    prompt: f64,
+    ttft: f64,
+    tpot: f64,
+    tok_s: f64,
+    p99_ttft: f64,
+    p99_tpot: f64,
+}
+
+/// A matrix file, refused unless its fields agree with its name (`conc`, `prompt`, `out`) and
+/// its output length is the spec's `output_tokens`.
+fn matrix(
+    path: &Path,
+    conc: u32,
+    prompt: u32,
+    out: u32,
+    output_tokens: u32,
+) -> Result<Matrix, String> {
+    let (file, v) = json(path)?;
+    let completed = completed(&file, &v)?;
+    let max = num(&file, &v, "max_concurrency")?;
+    if max != f64::from(conc) {
+        return Err(format!(
+            "{file}: max_concurrency {max} is not the concurrency {conc} its name says"
+        ));
+    }
+    let input = num(&file, &v, "total_input_tokens")? / completed;
+    if (input - f64::from(prompt)).abs() > PROMPT_SLACK {
+        return Err(format!(
+            "{file}: {input:.1} input tokens a request is not within 2 of the {prompt} its name says"
+        ));
+    }
+    let output = num(&file, &v, "total_output_tokens")? / completed;
+    if output != f64::from(output_tokens) || out != output_tokens {
+        return Err(format!(
+            "{file}: {output} output tokens a request (its name says {out}), not the spec's \
+             output_tokens {output_tokens}"
+        ));
+    }
+    Ok(Matrix {
+        prompt: input,
+        ttft: num(&file, &v, "median_ttft_ms")?,
+        tpot: num(&file, &v, "median_tpot_ms")?,
+        tok_s: num(&file, &v, "output_throughput")?,
+        p99_ttft: num(&file, &v, "p99_ttft_ms")?,
+        p99_tpot: num(&file, &v, "p99_tpot_ms")?,
         file,
     })
 }
@@ -186,6 +263,14 @@ enum Kind {
         scratchy: bool,
     },
     Binary,
+    /// A matrix cell's `bench serve` result: one side at one concurrency, prompt and output
+    /// length, by its name.
+    Matrix {
+        scratchy: bool,
+        conc: u32,
+        prompt: u32,
+        out: u32,
+    },
 }
 
 /// A run tag's server: scratchy's B runs, vLLM's latency runs, or vLLM's batching server.
@@ -252,6 +337,32 @@ fn kind(name: &str) -> Result<Option<Kind>, String> {
         }
     } else if stem == "binary-b" {
         Some(Kind::Binary)
+    } else if let Some(rest) = stem.strip_prefix("matrix-") {
+        // Side A's `matrix-scr-a-` is not the page's.
+        let side = (rest.strip_prefix("scr-b-").map(|r| (true, r)))
+            .or_else(|| rest.strip_prefix("vllm-").map(|r| (false, r)));
+        let Some((scratchy, r)) = side else {
+            return Ok(None);
+        };
+        let n = |p: &str, pre: &str| p.strip_prefix(pre).and_then(|x| x.parse::<u32>().ok());
+        match r.split('-').collect::<Vec<_>>().as_slice() {
+            [rep, c, i, o] if n(rep, "r").is_some() => match (n(c, "c"), n(i, ""), n(o, "")) {
+                (Some(conc), Some(prompt), Some(out)) => Some(Kind::Matrix {
+                    scratchy,
+                    conc,
+                    prompt,
+                    out,
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "{name}: a matrix file is named matrix-<scr-b|vllm>-r<n>-c<conc>-<in>-<out>.json"
+            )
+        })?
     } else {
         None
     })
@@ -294,7 +405,8 @@ struct At {
     scenario: Option<Scenario>,
 }
 
-/// One cell from both sides' runs, its headlines their means.
+/// One cell from both sides' runs at concurrency 1, its headlines their means: a side with no
+/// runs has NaN, not measured.
 fn cell_of(model: &str, at: At, reps: Reps, carried: Option<String>) -> Cell {
     Cell {
         model: model.to_string(),
@@ -302,9 +414,11 @@ fn cell_of(model: &str, at: At, reps: Reps, carried: Option<String>) -> Cell {
         context: at.context,
         scenario: at.scenario,
         pull: None,
+        conc: 1,
         vllm: super::mean(&reps.vllm),
         scratchy: super::mean(&reps.scratchy),
         reps,
+        p99: None,
         phases: None,
         note: None,
         carried,
@@ -313,6 +427,9 @@ fn cell_of(model: &str, at: At, reps: Reps, carried: Option<String>) -> Cell {
 
 /// How a cell's value is read out of a `bench serve` result.
 type Pick = fn(&Bench) -> f64;
+
+/// How a matrix cell's value, or its p99, is read out of a matrix file.
+type MatrixPick = fn(&Matrix) -> f64;
 
 /// Both sides' runs of one kind, and the files they came from.
 #[derive(Default)]
@@ -350,8 +467,11 @@ fn folder(run: &Run, model: &str, dir: &Path, carried: Option<&str>) -> Result<F
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
         .collect();
     names.sort();
+    let is_matrix = run.schema == 2;
     // (scratchy, conc, prompt) -> its results, in file order.
     let mut benches: BTreeMap<(bool, u32, u32), Vec<Bench>> = BTreeMap::new();
+    // (conc, context, scratchy) -> a matrix cell's results, one a server start, in file order.
+    let mut matrix_runs: BTreeMap<(u32, String, bool), Vec<Matrix>> = BTreeMap::new();
     let (mut france_runs, mut memory, mut binary) = (Runs::default(), Runs::default(), None);
     // The servers whose France answers did not all say "Paris" within their 32 tokens.
     let mut no_paris = std::collections::BTreeSet::new();
@@ -400,7 +520,36 @@ fn folder(run: &Run, model: &str, dir: &Path, carried: Option<&str>) -> Result<F
                         .ok_or_else(|| at(format!("{file}: no `size_bytes`")))?,
                 });
             }
-            None => {}
+            // A schema 1 spec reads no matrix file, as before the matrix.
+            Some(Kind::Matrix {
+                scratchy,
+                conc,
+                prompt,
+                out,
+            }) if is_matrix => {
+                let want = run
+                    .output_tokens
+                    .ok_or_else(|| at("a schema 2 spec needs its output_tokens".to_string()))?;
+                let m = matrix(&path, conc, prompt, out, want).map_err(at)?;
+                if !run.concurrencies.contains(&conc) {
+                    return Err(at(format!(
+                        "{}: concurrency {conc} is none of the spec's concurrencies",
+                        m.file
+                    )));
+                }
+                let k = (run.contexts.iter())
+                    .find(|(_, v)| (f64::from(**v) - m.prompt).abs() <= PROMPT_SLACK)
+                    .map(|(k, _)| k.clone())
+                    .ok_or_else(|| {
+                        at(format!(
+                            "{}: {:.1} input tokens a request is within 2 of none of the spec's \
+                             contexts",
+                            m.file, m.prompt
+                        ))
+                    })?;
+                matrix_runs.entry((conc, k, scratchy)).or_default().push(m);
+            }
+            Some(Kind::Matrix { .. }) | None => {}
         }
     }
     let source =
@@ -423,14 +572,26 @@ fn folder(run: &Run, model: &str, dir: &Path, carried: Option<&str>) -> Result<F
                 "conc {conc} at {prompt} tokens is measured on one side only"
             )));
         };
+        let tok_s = |bs: &[Bench]| super::mean(&bs.iter().map(|b| b.tok_s).collect::<Vec<_>>());
+        let files: Vec<&str> = s.iter().chain(v).map(|b| b.file.as_str()).collect();
+        // A matrix's latency and throughput come from its own files: e2e.sh's, at any prompt
+        // length, are checked and printed.
+        if is_matrix {
+            not_shown.push(format!(
+                "{model} e2e.sh at concurrency {conc}, {prompt} in (the matrix files are the \
+                 page's): vLLM {:.1} tok/s, scratchy {:.1} tok/s (mean output_throughput of {})",
+                tok_s(v),
+                tok_s(s),
+                files.join(", ")
+            ));
+            continue;
+        }
         let k = context(prompt).ok_or_else(|| {
             at(format!(
                 "{prompt} input tokens is none of the spec's contexts"
             ))
         })?;
-        let files: Vec<&str> = s.iter().chain(v).map(|b| b.file.as_str()).collect();
         if conc > 1 {
-            let tok_s = |bs: &[Bench]| super::mean(&bs.iter().map(|b| b.tok_s).collect::<Vec<_>>());
             not_shown.push(format!(
                 "{model} at concurrency {conc}, {k} in (one request at a time until #1298): \
                  vLLM {:.1} tok/s, scratchy {:.1} tok/s (mean output_throughput of {})",
@@ -456,6 +617,55 @@ fn folder(run: &Run, model: &str, dir: &Path, carried: Option<&str>) -> Result<F
                 scenario: None,
             };
             out.push(cell_of(model, where_, reps, source(&files)));
+        }
+    }
+    let mut places: Vec<(u32, String)> = matrix_runs
+        .keys()
+        .map(|(c, k, _)| (*c, k.clone()))
+        .collect();
+    places.dedup();
+    for (conc, k) in places {
+        let none = Vec::new();
+        let side = |scratchy: bool| {
+            matrix_runs
+                .get(&(conc, k.clone(), scratchy))
+                .unwrap_or(&none)
+        };
+        let (s, v) = (side(true), side(false));
+        let files: Vec<&str> = s.iter().chain(v).map(|m| m.file.as_str()).collect();
+        if s.is_empty() || v.is_empty() {
+            not_shown.push(format!(
+                "{model} at concurrency {conc}, {k} in: one side only, {} not measured ({})",
+                if s.is_empty() { "scratchy" } else { "vLLM" },
+                files.join(", ")
+            ));
+        }
+        let picks: &[(Metric, MatrixPick, Option<MatrixPick>)] = &[
+            (Metric::Ttft, |m| m.ttft, Some(|m| m.p99_ttft)),
+            (Metric::Tpot, |m| m.tpot, Some(|m| m.p99_tpot)),
+            (Metric::TokS, |m| m.tok_s, None),
+        ];
+        for &(metric, pick, p99) in picks {
+            let reps = Reps {
+                vllm: v.iter().map(pick).collect(),
+                scratchy: s.iter().map(pick).collect(),
+            };
+            let where_ = At {
+                metric,
+                context: Some(k.clone()),
+                scenario: None,
+            };
+            let mut c = cell_of(model, where_, reps, source(&files));
+            c.conc = conc;
+            // Each side's p99 as its headline is: the mean over its server starts.
+            let mean = |ms: &[Matrix], p: MatrixPick| {
+                (!ms.is_empty()).then(|| super::mean(&ms.iter().map(p).collect::<Vec<_>>()))
+            };
+            c.p99 = p99.map(|p| P99 {
+                vllm: mean(v, p),
+                scratchy: mean(s, p),
+            });
+            out.push(c);
         }
     }
     for (runs, what) in [(&france_runs, "France"), (&memory, "memory")] {
@@ -807,11 +1017,11 @@ pub fn run(import: &Import) -> Result<(Run, Vec<String>), String> {
     if let Some(images) = &import.images {
         cells.extend(image_cells(&run, images)?);
     }
-    // The spec's model order, then metric, prompt, scenario and pull.
+    // The spec's model order, then metric, concurrency, prompt, scenario and pull.
     let order = |c: &Cell| {
         let model = run.models.iter().position(|m| m.model == c.model);
         let prompt = (c.context.as_deref()).and_then(|k| run.contexts.get(k));
-        (model, c.metric, prompt, c.scenario, c.pull)
+        (model, c.metric, c.conc, prompt, c.scenario, c.pull)
     };
     cells.sort_by_key(order);
     run.cells = cells;
