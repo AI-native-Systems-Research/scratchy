@@ -6,6 +6,10 @@
 //! everything the page says about that run alone (the open levers, the notes under a section).
 //! A new run is one new file, and nothing on the page speaks for an older one.
 //!
+//! A schema 1 run is one request at a time. A schema 2 run is a matrix: its latency and throughput
+//! cells sit at a concurrency (`conc`, one of its `concurrencies`) as well as a prompt length, and
+//! each may leave out a side the run did not measure.
+//!
 //! A cell this run did not measure itself names where its value comes from (`carried`), and the
 //! page tags it. Every struct refuses fields it does not know, so a misspelt key fails the build
 //! rather than dropping out of the page.
@@ -27,6 +31,13 @@ pub struct Run {
     pub host: String,
     /// The prompt lengths the cells sit at, by name ("128": 128), each above 0.
     pub contexts: BTreeMap<String, u32>,
+    /// The matrix's rows, the requests in flight at once, ascending: schema 2 only. A schema 1
+    /// run has none and reads as `[1]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub concurrencies: Vec<u32>,
+    /// The output tokens every request asks for: schema 2 only (a schema 1 run asked 128).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u32>,
     pub vllm: Provenance,
     pub scratchy: Provenance,
     pub models: Vec<Model>,
@@ -128,6 +139,9 @@ pub struct Notes {
     /// Under "Open levers": what comes next.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub levers: Vec<String>,
+    /// Under the matrix: why a row or a side is absent, for example.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matrix: Vec<String>,
 }
 
 /// What a cell measures.
@@ -280,9 +294,8 @@ impl Pull {
     }
 }
 
-/// One cell: both servers' value at one model, metric, and prompt length or scenario, with every
-/// run behind each headline. Every cell is one request at a time: scratchy has no batched decode
-/// yet (#1298), so the page compares no other concurrency.
+/// One cell: both servers' value at one model, metric, and prompt length and concurrency or
+/// scenario, with every run behind each headline. A schema 1 cell is one request at a time.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cell {
@@ -297,10 +310,24 @@ pub struct Cell {
     /// How every run behind both headlines found its image: start cells only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull: Option<Pull>,
+    /// The requests in flight at once, one of the run's `concurrencies`: written only above 1, so
+    /// a schema 1 file round-trips unchanged.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub conc: u32,
+    /// Each side's headline. A schema 2 latency or throughput cell may leave one side out, which
+    /// reads as NaN: not measured, never 0. JSON has no NaN, so only an absent side is one.
+    #[serde(default = "unmeasured", skip_serializing_if = "is_unmeasured")]
     pub vllm: f64,
+    #[serde(default = "unmeasured", skip_serializing_if = "is_unmeasured")]
     pub scratchy: f64,
-    /// Every run behind each headline, in run order: each headline is its side's mean.
+    /// Every run behind each headline, in run order: each headline is its side's mean. A side not
+    /// measured has none.
     pub reps: Reps,
+    /// Each side's 99th-percentile TTFT or TPOT, ms, the mean over its runs as the headline is:
+    /// TTFT and TPOT cells of a schema 2 run only. The data file's alone; the page draws nothing
+    /// from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99: Option<P99>,
     /// Where the start time went, per side: start cells only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phases: Option<SidePhases>,
@@ -309,6 +336,32 @@ pub struct Cell {
     /// Where the values come from when this run did not measure them: a file, a comment URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried: Option<String>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
+fn unmeasured() -> f64 {
+    f64::NAN
+}
+
+fn is_unmeasured(v: &f64) -> bool {
+    v.is_nan()
+}
+
+/// Each side's p99, absent where the side was not measured.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct P99 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vllm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratchy: Option<f64>,
 }
 
 /// The runs behind a cell's headlines, per side.
@@ -384,7 +437,7 @@ impl Phases {
 
 impl Cell {
     /// How many times better scratchy is than vLLM at this cell: faster, smaller, or more
-    /// tokens per second.
+    /// tokens per second. NaN where a side was not measured.
     pub fn ratio(&self) -> f64 {
         if self.metric.higher_is_better() {
             self.scratchy / self.vllm

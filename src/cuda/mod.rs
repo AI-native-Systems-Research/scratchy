@@ -4,13 +4,13 @@
 //! <date>-<sha8>.json.gz for the day of the run and the commit scratchy ran. The page charts the
 //! latest run and lists every one in its about table, the way spyre.html does its sweeps.
 //!
-//! scratchy serves one request at a time today (#1298) and vLLM batches, so every cell is one
-//! request at a time; what batching would add is a line under the open levers.
+//! A schema 1 run is one request at a time. A schema 2 run is a matrix, concurrency by prompt
+//! length, which the glance draws whole; every other view reads its concurrency-1 row.
 
 mod data;
 pub mod import;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -19,14 +19,12 @@ use dioxus::prelude::*;
 use crate::carbon::{
     Fold, Heading, Layer, Section, Stack, Table, TableCell, TableRow, Tile, headers, part,
 };
-use crate::charts::{
-    BarPoint, NOISE, RatioSquare, TableAxes, Tip, colour, glance_maps, glance_mini, grouped_bars,
-    verdict,
-};
+use crate::charts::{BarPoint, NOISE, Tip, colour, grouped_bars, verdict};
 use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
+use crate::summary_map::{MapRow, MapSquare, SummaryMap};
 use crate::{DASH, Site, datafile, thousands_f};
 pub use data::Run;
-use data::{Cell, Metric, Phases, Pull, Scenario};
+use data::{Cell, Metric, Phases, Pull, Reps, Scenario};
 
 /// The run files, relative to the site's root; copied to the same place under _site/, where the
 /// about table links to each. Absent until the first run lands: the page then says so.
@@ -115,13 +113,35 @@ fn mean(xs: &[f64]) -> f64 {
     xs.iter().sum::<f64>() / xs.len() as f64
 }
 
-/// What is wrong inside one run, beyond what its types refuse: every cell at a model and prompt
-/// length the run has, measured on both sides, once; each headline its runs' mean; a start
-/// headline its phases' sum, and every run behind a start cell the cell's image pull.
+/// What is wrong inside one run, beyond what its types refuse: every cell at a model, prompt
+/// length and concurrency the run has, measured on both sides (or, a schema 2 latency or
+/// throughput cell, on one), once; each headline its runs' mean; a p99 at or above its headline;
+/// a start headline its phases' sum, and every run behind a start cell the cell's image pull.
 pub fn problems(run: &Run) -> Vec<String> {
     let mut out = Vec::new();
-    if run.schema != 1 {
-        out.push(format!("schema {} is not 1", run.schema));
+    let matrix = run.schema == 2;
+    match run.schema {
+        1 => {
+            if !run.concurrencies.is_empty() || run.output_tokens.is_some() {
+                out.push(
+                    "a schema 1 run has no concurrencies and no output_tokens (it is one request \
+                     at a time)"
+                        .to_string(),
+                );
+            }
+        }
+        2 => {
+            let c = &run.concurrencies;
+            if c.is_empty() || c[0] < 1 || c.windows(2).any(|w| w[0] >= w[1]) {
+                out.push(format!(
+                    "concurrencies {c:?} must be ascending, each at least 1"
+                ));
+            }
+            if !run.output_tokens.is_some_and(|n| n > 0) {
+                out.push("a schema 2 run needs its output_tokens, above 0".to_string());
+            }
+        }
+        n => out.push(format!("schema {n} is neither 1 nor 2")),
     }
     for (what, date) in [
         ("date", &run.date),
@@ -182,8 +202,74 @@ pub fn problems(run: &Run) -> Vec<String> {
             )),
             _ => {}
         }
-        if !(c.vllm.is_finite() && c.vllm > 0.0 && c.scratchy.is_finite() && c.scratchy > 0.0) {
-            out.push(format!("{at}: both values must be measured and above 0"));
+        // A side left out of the file reads as NaN; only a matrix cell may leave one out.
+        let absent: Vec<&str> = [("vllm", c.vllm), ("scratchy", c.scratchy)]
+            .into_iter()
+            .filter(|(_, v)| v.is_nan())
+            .map(|(side, _)| side)
+            .collect();
+        match absent.as_slice() {
+            [] => {
+                if !(c.vllm.is_finite()
+                    && c.vllm > 0.0
+                    && c.scratchy.is_finite()
+                    && c.scratchy > 0.0)
+                {
+                    out.push(format!("{at}: both values must be measured and above 0"));
+                }
+            }
+            [side] if matrix && c.metric.has_context() => {
+                let v = if *side == "vllm" { c.scratchy } else { c.vllm };
+                if !(v.is_finite() && v > 0.0) {
+                    out.push(format!("{at}: the measured side's value must be above 0"));
+                }
+            }
+            [side] => out.push(format!(
+                "{at}: {side} is not measured; only a schema 2 latency or throughput cell may \
+                 leave a side out"
+            )),
+            _ => out.push(format!(
+                "{at}: neither side is measured; leave the cell out"
+            )),
+        }
+        if !matrix && c.conc != 1 {
+            out.push(format!(
+                "{at}: a schema 1 cell is one request at a time, not {} at once",
+                c.conc
+            ));
+        } else if matrix && c.metric.has_context() && !run.concurrencies.contains(&c.conc) {
+            out.push(format!(
+                "{at}: concurrency {} is not one of the run's",
+                c.conc
+            ));
+        } else if !c.metric.has_context() && c.conc != 1 {
+            out.push(format!(
+                "{at}: a {} cell has no concurrency",
+                c.metric.short()
+            ));
+        }
+        match (&c.p99, c.metric) {
+            (Some(p), Metric::Ttft | Metric::Tpot) if matrix => {
+                for (side, p99, headline) in [
+                    ("vllm", p.vllm, c.vllm),
+                    ("scratchy", p.scratchy, c.scratchy),
+                ] {
+                    match p99 {
+                        None if !headline.is_nan() => {
+                            out.push(format!("{at}: {side} has no p99"));
+                        }
+                        Some(_) if headline.is_nan() => {
+                            out.push(format!("{at}: {side} is not measured, so it has no p99"));
+                        }
+                        Some(p) if !p.is_finite() || p < headline => out.push(format!(
+                            "{at}: {side} p99 {p} is below its headline {headline}"
+                        )),
+                        _ => {}
+                    }
+                }
+            }
+            (Some(_), _) => out.push(format!("{at}: only a schema 2 TTFT or TPOT cell has a p99")),
+            (None, _) => {}
         }
         match (c.pull, c.metric) {
             (None, Metric::Start) => out.push(format!(
@@ -194,14 +280,18 @@ pub fn problems(run: &Run) -> Vec<String> {
             }
             _ => {}
         }
-        if !seen.insert((&c.model, c.metric, &c.context, c.scenario, c.pull)) {
+        if !seen.insert((&c.model, c.metric, &c.context, c.conc, c.scenario, c.pull)) {
             out.push(format!("{at} is in the run twice"));
         }
         for (side, headline, reps) in [
             ("vllm", c.vllm, &c.reps.vllm),
             ("scratchy", c.scratchy, &c.reps.scratchy),
         ] {
-            if reps.is_empty() || reps.iter().any(|r| !(r.is_finite() && *r > 0.0)) {
+            if headline.is_nan() {
+                if !reps.is_empty() {
+                    out.push(format!("{at}: {side} is not measured, so it has no runs"));
+                }
+            } else if reps.is_empty() || reps.iter().any(|r| !(r.is_finite() && *r > 0.0)) {
                 out.push(format!("{at}: {side} needs its runs, each above 0"));
             } else if (headline - mean(reps)).abs() > 1e-6 * headline.abs().max(1.0) {
                 out.push(format!(
@@ -274,14 +364,19 @@ fn setup(c: &Cell) -> Option<String> {
     })
 }
 
-/// A cell's place, as an error or a tooltip names it.
+/// A cell's place, as an error or a tooltip names it: "… at 128", "… at 1k, 16 at once".
 fn cell_name(c: &Cell) -> String {
     let at = c
         .context
         .clone()
         .or_else(|| setup(c))
         .unwrap_or_else(|| DASH.to_string());
-    format!("{} {} at {at}", c.model, c.metric.short())
+    let conc = if c.conc == 1 {
+        String::new()
+    } else {
+        format!(", {} at once", c.conc)
+    };
+    format!("{} {} at {at}{conc}", c.model, c.metric.short())
 }
 
 // ---------------------------------------------------------------- accessors
@@ -301,6 +396,21 @@ fn context_label(run: &Run, k: &str) -> String {
     }
 }
 
+/// The matrix's rows, the requests in flight at once: a schema 1 run's one row is 1.
+fn concurrencies(run: &Run) -> Vec<u32> {
+    if run.concurrencies.is_empty() {
+        vec![1]
+    } else {
+        run.concurrencies.clone()
+    }
+}
+
+/// The output tokens each request asked for: a schema 1 run's asked 128, as its text says.
+fn output_tokens(run: &Run) -> u32 {
+    run.output_tokens.unwrap_or(128)
+}
+
+/// A cell at one request in flight (the matrix's 1u row), which every view but the map reads.
 fn cell<'a>(
     run: &'a Run,
     model: &str,
@@ -315,7 +425,60 @@ fn cell<'a>(
             && c.context.as_deref() == context
             && c.scenario == scenario
             && c.pull == pull
+            && c.conc == 1
     })
+}
+
+/// A matrix place's cell; where neither side was measured, one with no value on either side, so
+/// the map and its table draw every place.
+fn place(run: &Run, model: &str, metric: Metric, context: &str, conc: u32) -> Cell {
+    (run.cells.iter())
+        .find(|c| {
+            c.model == model
+                && c.metric == metric
+                && c.context.as_deref() == Some(context)
+                && c.conc == conc
+        })
+        .cloned()
+        .unwrap_or_else(|| Cell {
+            model: model.to_string(),
+            metric,
+            context: Some(context.to_string()),
+            scenario: None,
+            pull: None,
+            conc,
+            vllm: f64::NAN,
+            scratchy: f64::NAN,
+            reps: Reps {
+                vllm: Vec::new(),
+                scratchy: Vec::new(),
+            },
+            p99: None,
+            phases: None,
+            note: None,
+            carried: None,
+        })
+}
+
+/// How a latency or throughput part says which load it reads: a schema 2 run's 1u row.
+fn one_in_flight(run: &Run) -> &'static str {
+    if run.schema == 2 {
+        "The 1u row, one request in flight"
+    } else {
+        "One request at a time"
+    }
+}
+
+/// What a square, a tooltip or a table row says for a side the run did not measure.
+const NOT_MEASURED: &str = "not measured";
+
+/// A side's value with its unit, or "not measured".
+fn side_text(metric: Metric, v: f64) -> String {
+    if v.is_nan() {
+        NOT_MEASURED.to_string()
+    } else {
+        fmt(metric, v)
+    }
 }
 
 /// A value with its unit: "44.7 ms", "5.19 ms", "182.3 tok/s", "9,035 MB".
@@ -331,7 +494,9 @@ fn fmt(metric: Metric, v: f64) -> String {
 /// A ratio as the page writes it, and who it favours: "×1.63 scratchy", "×1.25 vLLM".
 fn ratio_text(c: &Cell) -> String {
     let r = c.ratio();
-    if (1.0 - NOISE..=1.0 + NOISE).contains(&r) {
+    if r.is_nan() {
+        NOT_MEASURED.to_string()
+    } else if (1.0 - NOISE..=1.0 + NOISE).contains(&r) {
         format!("×{r:.2}, within noise")
     } else if r > 1.0 {
         format!("×{r:.2} scratchy")
@@ -340,10 +505,10 @@ fn ratio_text(c: &Cell) -> String {
     }
 }
 
-/// The cells where vLLM is ahead past the noise.
+/// The cells where vLLM is ahead past the noise, one request in flight.
 fn vllm_leads(run: &Run) -> Vec<&Cell> {
     (run.cells.iter())
-        .filter(|c| c.ratio() < 1.0 - NOISE)
+        .filter(|c| c.conc == 1 && c.ratio() < 1.0 - NOISE)
         .collect()
 }
 
@@ -372,8 +537,9 @@ fn bars(groups: &[(String, f64, f64)], axes: (&str, &str, &str), label: &str) ->
     grouped_bars(data, keys, colours, axes, "220px", label)
 }
 
-/// Every cell of a list as a table: where, both values with every run, the ratio, the source.
-fn cell_table(run: &Run, cs: &[&Cell], first: &str) -> Element {
+/// Every cell of a list as a table: where, both values with every run, the ratio, the source. The
+/// matrix's (`by_conc`) leads with each cell's model and concurrency.
+fn cell_table(run: &Run, cs: &[&Cell], first: &str, by_conc: bool) -> Element {
     let at = |c: &Cell| {
         c.context
             .as_deref()
@@ -382,18 +548,42 @@ fn cell_table(run: &Run, cs: &[&Cell], first: &str) -> Element {
             .unwrap_or_else(|| DASH.to_string())
     };
     let runs = |m: Metric, xs: &[f64]| {
+        if xs.is_empty() {
+            return DASH.to_string();
+        }
         xs.iter()
             .map(|x| fmt(m, *x))
             .collect::<Vec<_>>()
             .join(" · ")
     };
+    let rest = [
+        first,
+        "vLLM",
+        "scratchy",
+        "vLLM runs",
+        "scratchy runs",
+        "×",
+        "source",
+    ];
+    let names = if by_conc {
+        headers(["model", "at once"])
+            .into_iter()
+            .chain(headers(rest))
+            .collect()
+    } else {
+        headers(rest)
+    };
     rsx! {
-        Table { headers: headers([first, "vLLM", "scratchy", "vLLM runs", "scratchy runs", "×", "source"]),
+        Table { headers: names,
             for c in cs {
                 TableRow {
+                    if by_conc {
+                        TableCell { "{name(run, &c.model)}" }
+                        TableCell { "{c.conc}" }
+                    }
                     TableCell { "{c.metric.short()} {at(c)}" }
-                    TableCell { "{fmt(c.metric, c.vllm)}" }
-                    TableCell { "{fmt(c.metric, c.scratchy)}" }
+                    TableCell { "{side_text(c.metric, c.vllm)}" }
+                    TableCell { "{side_text(c.metric, c.scratchy)}" }
                     TableCell { "{runs(c.metric, &c.reps.vllm)}" }
                     TableCell { "{runs(c.metric, &c.reps.scratchy)}" }
                     TableCell { "{ratio_text(c)}" }
@@ -434,85 +624,126 @@ fn name<'a>(run: &'a Run, stem: &'a str) -> &'a str {
         .map_or(stem, |m| m.name.as_str())
 }
 
-/// The heat maps, one request at a time: per model a grid of its latency and throughput cells, the
-/// prompt lengths across, colour how many times better scratchy is.
+/// The metrics the matrix has a column group each for, in its order.
+const MATRIX: [Metric; 3] = [Metric::TokS, Metric::Ttft, Metric::Tpot];
+
+/// The matrix, as spyre.html draws its glance: a row group per model, its rows the run's
+/// concurrencies (one, a schema 1 run's), a column group per metric, its columns the prompt
+/// lengths, colour how many times better scratchy is. A one-row matrix (a schema 1 run's) turns
+/// its row groups round, a row per model under its one concurrency: a model's name turned up
+/// beside a single row runs into the next one's. A place with a side, or both, not measured is
+/// striped; the table view under it lists every place.
 fn glance(run: &Run) -> Element {
-    let contexts = contexts(run);
-    let metrics = [Metric::Ttft, Metric::Tpot, Metric::TokS];
-    let mini = |model: &str| {
-        let grid = TableAxes {
-            across: ("prompt", contexts.clone()),
-            down: (
-                "metric",
-                metrics.iter().map(|m| m.short().to_string()).collect(),
-            ),
-        };
-        let squares = (metrics.iter())
-            .flat_map(|&m| {
-                contexts.iter().map(move |k| {
-                    let c = cell(run, model, m, Some(k), None, None);
-                    // A cell a side failed to produce a number for has no ratio to
-                    // verdict on: the square is blank and the tip says "not measured".
-                    let v = c
-                        .filter(|c| c.ratio().is_finite())
-                        .map(|c| verdict(m.short(), c.ratio(), SCRATCHY, VLLM));
-                    RatioSquare {
-                        across: k.clone(),
-                        down: m.short().to_string(),
-                        ratio: c.map(Cell::ratio).filter(|r| r.is_finite()),
-                        highlight: false,
-                        tip: Some(Tip {
-                            head: v
-                                .as_ref()
-                                .map_or_else(|| "not measured".to_string(), |v| v.text.clone()),
-                            tag: v.and_then(|v| v.tag),
-                            accuracy: None,
-                            rows: vec![
-                                ("Model", name(run, model).to_string()),
-                                ("GPU", run.gpu.clone()),
-                                ("Workload", format!("{k} tokens, one request")),
-                                (
-                                    SCRATCHY,
-                                    c.map_or_else(|| DASH.to_string(), |c| fmt(m, c.scratchy)),
-                                ),
-                                (VLLM, c.map_or_else(|| DASH.to_string(), |c| fmt(m, c.vllm))),
-                            ],
-                        }),
-                    }
-                })
+    let (contexts, concs, out) = (contexts(run), concurrencies(run), output_tokens(run));
+    let stems = models(run);
+    let by_model = concs.len() > 1;
+    // Each map line: its row group and row, and the model and concurrency it reads.
+    let lines: Vec<(usize, usize, &str, u32)> = (stems.iter().enumerate())
+        .flat_map(|(m, &model)| {
+            (concs.iter().enumerate()).map(move |(r, &conc)| {
+                if by_model {
+                    (m, r, model, conc)
+                } else {
+                    (r, m, model, conc)
+                }
             })
+        })
+        .collect();
+    let (mut squares, mut places) = (BTreeMap::new(), Vec::new());
+    for &(m, r, model, conc) in &lines {
+        for (g, &metric) in MATRIX.iter().enumerate() {
+            for (k, context) in contexts.iter().enumerate() {
+                let c = place(run, model, metric, context, conc);
+                let ratio = c.ratio();
+                let (ratio, head, tag) = if ratio.is_finite() {
+                    let v = verdict(metric.short(), ratio, SCRATCHY, VLLM);
+                    (Ok((ratio, VLLM.to_string())), v.text, v.tag)
+                } else {
+                    (
+                        Err(NOT_MEASURED.to_string()),
+                        NOT_MEASURED.to_string(),
+                        None,
+                    )
+                };
+                let workload =
+                    format!("{}, {out} out, {conc} at once", context_label(run, context));
+                let tip = Tip {
+                    head,
+                    tag,
+                    accuracy: None,
+                    rows: vec![
+                        ("Model", name(run, model).to_string()),
+                        ("GPU", run.gpu.clone()),
+                        ("Workload", workload),
+                        (SCRATCHY, side_text(metric, c.scratchy)),
+                        (VLLM, side_text(metric, c.vllm)),
+                    ],
+                };
+                let hatch = None;
+                squares.insert((m, r, g, k), MapSquare { ratio, tip, hatch });
+                places.push(c);
+            }
+        }
+    }
+    let row = |model: &str, conc: u32, label: String| MapRow {
+        label,
+        name: if conc == 1 {
+            "one request at a time".to_string()
+        } else {
+            format!("{conc} requests at once")
+        },
+        about: format!(
+            "{}: tokens per second, time to first token and time per output token with {conc} \
+             in flight at once, {out} output tokens a request.",
+            name(run, model)
+        ),
+    };
+    let only = format!("{}u", concs[0]);
+    let machines = if by_model {
+        (stems.iter())
+            .map(|&m| {
+                let rows = concs.iter().map(|&c| row(m, c, format!("{c}u"))).collect();
+                (name(run, m), rows)
+            })
+            .collect()
+    } else {
+        let rows = (stems.iter())
+            .map(|&m| row(m, concs[0], name(run, m).to_string()))
             .collect();
-        glance_mini(
-            grid,
-            squares,
-            "scratchy/vLLM".to_string(),
-            "one request",
-            "no ratios",
-            &format!("{}, one request at a time", name(run, model)),
-        )
+        vec![(only.as_str(), rows)]
+    };
+    let mut map = SummaryMap {
+        groups: MATRIX.iter().map(|m| (m.short(), Vec::new())).collect(),
+        columns: contexts.clone(),
+        machines,
+        squares,
+        labelled: BTreeSet::new(),
+        legend: None,
+    };
+    // Per row group under one metric.
+    map.label_blocks();
+    let summary = map.render("cuda-summary-scale");
+    let places: Vec<&Cell> = places.iter().collect();
+    let matrix = run.schema == 2;
+    let how = if matrix { "median" } else { "mean" };
+    let layout = if by_model {
+        "A block per model, a row per concurrency: the requests in flight at once (4u: four at \
+         once)."
+            .to_string()
+    } else {
+        match concs[0] {
+            1 => format!("A row per model, one request at a time ({only})."),
+            c => format!("A row per model, {c} requests in flight at once ({only})."),
+        }
     };
     let leads = vllm_leads(run);
-    let names: Vec<&str> = models(run).into_iter().map(|m| name(run, m)).collect();
-    // The glance hands a column back by its name; every name is one of the run's models.
-    let stem = |shown: &str| {
-        (run.models.iter())
-            .find(|m| m.name == shown)
-            .map_or("", |m| m.model.as_str())
-    };
     rsx! {
         Section { id: "glance", level: 2,
             Stack { gap: 4,
                 Heading { "At a glance" }
-                p { style: "contain: inline-size",
-                    "One grid per model, one request at a time: rows are time to first token, time \
-                     per output token and tokens per second, columns the prompt length in random \
-                     tokens. Colour is how many times better \
-                     scratchy is than vLLM: blue scratchy ahead, red vLLM ahead, the middle step \
-                     within noise. A striped square is a cell this run did not measure."
-                }
                 if !leads.is_empty() {
                     p {
-                        strong { "Where vLLM leads: " }
+                        strong { if matrix { "Where vLLM leads at 1u: " } else { "Where vLLM leads: " } }
                         for (i, c) in leads.iter().enumerate() {
                             if i > 0 { "; " }
                             "{name(run, &c.model)} {c.metric.short()} at {context_label(run, c.context.as_deref().unwrap_or(DASH))}, \
@@ -521,8 +752,21 @@ fn glance(run: &Run) -> Element {
                         "."
                     }
                 }
-                Tile { style: "width: fit-content; max-width: 100%",
-                    {glance_maps(&[run.gpu.as_str()], &names, "minmax(0, 11.5rem)", true, |_, shown| mini(stem(shown)))}
+                Tile { style: "width: fit-content; min-width: min(100%, 44rem); max-width: 100%",
+                    Stack { gap: 5,
+                        p { style: "contain: inline-size",
+                            "{layout} Columns: tokens per second over all requests, {how} \
+                             time to first token and {how} time per output token, each by prompt \
+                             length in random tokens, {out} output tokens a request. Blue: scratchy \
+                             ahead; red: vLLM ahead; middle: within noise. Striped: a side, or both, \
+                             not measured."
+                        }
+                        {summary}
+                        for n in &run.notes.matrix { p { "{n}" } }
+                        Fold { title: "Table view",
+                            {cell_table(run, &places, "cell", true)}
+                        }
+                    }
                 }
             }
         }
@@ -536,14 +780,18 @@ fn latency(run: &Run) -> Element {
         .into_iter()
         .filter_map(|m| {
             let cs: Vec<&Cell> = (run.cells.iter())
-                .filter(|c| c.model == m && matches!(c.metric, Metric::Ttft | Metric::Tpot))
+                .filter(|c| {
+                    c.model == m && c.conc == 1 && matches!(c.metric, Metric::Ttft | Metric::Tpot)
+                })
                 .collect();
             if cs.is_empty() {
                 return None;
             }
+            // A bar pair needs both sides; a one-sided cell is in the table only.
             let groups = |metric: Metric| -> Vec<(String, f64, f64)> {
                 (contexts(run).iter())
                     .filter_map(|k| cell(run, m, metric, Some(k), None, None))
+                    .filter(|c| c.ratio().is_finite())
                     .map(|c| {
                         let k = c.context.as_deref().unwrap_or_default();
                         (context_label(run, k), c.scratchy, c.vllm)
@@ -554,7 +802,7 @@ fn latency(run: &Run) -> Element {
             Some(part(
                 3,
                 name(run, m),
-                rsx! { "One request at a time; lower is better." },
+                rsx! { "{one_in_flight(run)}; lower is better." },
                 rsx! {
                     Stack { gap: 3,
                         if !ttft.is_empty() {
@@ -564,7 +812,7 @@ fn latency(run: &Run) -> Element {
                             {bars(&tpot, (&format!("Time per output token, {} (ms)", name(run, m)), "prompt", "TPOT ms"), &format!("{}, time per output token by prompt, scratchy against vLLM", name(run, m)))}
                         }
                         Fold { title: "Every run",
-                            {cell_table(run, &cs, "cell")}
+                            {cell_table(run, &cs, "cell", false)}
                         }
                     }
                 },
@@ -578,9 +826,17 @@ fn latency(run: &Run) -> Element {
         Section { id: "latency", level: 2,
             Stack { gap: 4,
                 Heading { "Latency" }
-                p {
-                    "Mean time to first token (TTFT) and mean time per output token (TPOT), 2 \
-                     warm-ups then 10 requests per run, a fresh server per run, 128 output tokens."
+                if run.schema == 2 {
+                    p {
+                        "Median time to first token (TTFT) and median time per output token \
+                         (TPOT), one request in flight (the map's 1u row): the mean of two runs, \
+                         a fresh server per run, {output_tokens(run)} output tokens."
+                    }
+                } else {
+                    p {
+                        "Mean time to first token (TTFT) and mean time per output token (TPOT), 2 \
+                         warm-ups then 10 requests per run, a fresh server per run, 128 output tokens."
+                    }
                 }
                 Tile {
                     Layer { level: 1,
@@ -602,13 +858,14 @@ fn throughput(run: &Run) -> Element {
         .into_iter()
         .filter_map(|m| {
             let cs: Vec<&Cell> = (run.cells.iter())
-                .filter(|c| c.model == m && c.metric == Metric::TokS)
+                .filter(|c| c.model == m && c.conc == 1 && c.metric == Metric::TokS)
                 .collect();
             if cs.is_empty() {
                 return None;
             }
             let groups: Vec<(String, f64, f64)> = (contexts(run).iter())
                 .filter_map(|k| cell(run, m, Metric::TokS, Some(k), None, None))
+                .filter(|c| c.ratio().is_finite())
                 .map(|c| {
                     let k = c.context.as_deref().unwrap_or_default();
                     (context_label(run, k), c.scratchy, c.vllm)
@@ -617,12 +874,12 @@ fn throughput(run: &Run) -> Element {
             Some(part(
                 3,
                 name(run, m),
-                rsx! { "One request at a time; higher is better." },
+                rsx! { "{one_in_flight(run)}; higher is better." },
                 rsx! {
                     Stack { gap: 3,
                         {bars(&groups, (&format!("Throughput, {} (tok/s)", name(run, m)), "prompt", "tok/s"), &format!("{}, tokens per second by prompt, scratchy against vLLM", name(run, m)))}
                         Fold { title: "Every run",
-                            {cell_table(run, &cs, "cell")}
+                            {cell_table(run, &cs, "cell", false)}
                         }
                     }
                 },
@@ -636,10 +893,18 @@ fn throughput(run: &Run) -> Element {
         Section { id: "throughput", level: 2,
             Stack { gap: 4,
                 Heading { "Throughput" }
-                p {
-                    "Output tokens per second, one request at a time, from the same runs as the \
-                     latency cells. scratchy has no batched decode yet (#1298), so the page \
-                     compares no other concurrency."
+                if run.schema == 2 {
+                    p {
+                        "Output tokens per second over all requests, one request in flight (the \
+                         map's 1u row), {output_tokens(run)} output tokens, from the same runs as \
+                         the latency cells. The map above has every concurrency."
+                    }
+                } else {
+                    p {
+                        "Output tokens per second, one request at a time, from the same runs as the \
+                         latency cells. scratchy has no batched decode yet (#1298), so the page \
+                         compares no other concurrency."
+                    }
                 }
                 Tile {
                     Layer { level: 1,
@@ -728,7 +993,7 @@ fn scenario_section(
                     Stack { gap: 3,
                         {bars(&groups, (&format!("{heading}, {} ({})", name(run, m), metric.unit()), "scenario", metric.unit()), &format!("{}, {} by scenario", name(run, m), metric.label()))}
                         Fold { title: "Every run",
-                            {cell_table(run, &mine, "cell")}
+                            {cell_table(run, &mine, "cell", false)}
                         }
                         if !phases.is_empty() {
                             Fold { title: "Phases",
@@ -858,6 +1123,7 @@ fn tiles(run: &Run) -> Element {
             ]
             .into_iter()
             .flatten()
+            .filter(|c| c.ratio().is_finite())
             .map(|c| tile(run, c))
             .collect::<Vec<_>>()
         })
@@ -1002,6 +1268,10 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
                 .map(|m| name(run, m))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let concs = (concurrencies(run).iter())
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
             rsx! {
                 Stack { gap: 4,
                     p {
@@ -1009,8 +1279,12 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
                          on one {run.gpu}: {names}, from the run of {run.date} — scratchy at "
                         a { href: "{REPO}/commit/{run.scratchy.commit.clone().unwrap_or_default()}", code { "{run.scratchy.sha8()}" } }
                         if let Some(since) = &run.since { " ({since} in)" }
-                        ". " strong { "{ONE_AT_A_TIME}." }
-                        " The head-to-head is one request at a time."
+                        if run.schema == 2 {
+                            ". The matrix runs {concs} requests in flight at once, by prompt length."
+                        } else {
+                            ". " strong { "{ONE_AT_A_TIME}." }
+                            " The head-to-head is one request at a time."
+                        }
                     }
                     if !missing.is_empty() {
                         p { "Not in this run yet: {missing.join(\", \")}." }

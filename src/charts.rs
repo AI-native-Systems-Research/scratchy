@@ -1,9 +1,8 @@
 //! The chart machinery the performance pages share: the specs charts.js
-//! hands Carbon Charts, the ratio heat maps' colour scale, the "At a glance"
-//! small multiples laid out beside it, and the sparkline that fills the gap
-//! between two lines — blue where scratchy is ahead, red where it is behind.
-//! metal.html and spyre.html render these with their own data; nothing here
-//! knows a page's own numbers.
+//! hands Carbon Charts, the ratio heat maps' colour scale, and the sparkline
+//! that fills the gap between two lines — blue where scratchy is ahead, red
+//! where it is behind. metal.html, spyre.html and cuda.html render these with
+//! their own data; nothing here knows a page's own numbers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -11,7 +10,7 @@ use std::fmt;
 use dioxus::prelude::*;
 use serde::Serialize;
 
-use crate::carbon::{Alignment, Chip, Definition, Layer, Stack, Tile, TipHeading};
+use crate::carbon::{Alignment, Chip, Definition, Stack, TipHeading};
 
 /// Draws every chart from its rendered spec.
 pub const CHARTS_JS: &str = include_str!("charts.js");
@@ -136,12 +135,6 @@ pub enum Chart<'a> {
         data: Vec<BarPoint<'a>>,
         options: ChartOptions<'a>,
     },
-    Heatmap {
-        data: Vec<HeatPoint>,
-        options: ChartOptions<'a>,
-        /// The values are log2(ratio): charts.js shows them as "×1.23".
-        ratio: bool,
-    },
     /// A sparkline: Carbon's ComboChart, two lines and the fills between them.
     Combo {
         data: Vec<SparkPoint>,
@@ -207,23 +200,6 @@ pub struct BarPoint<'a> {
     pub value: Option<f64>,
 }
 
-/// One cell of a heatmap. A highlight has its factor written in it
-/// (charts.js).
-///
-/// `tip` is the cell's tooltip, [`Tip`]: charts.js hands it to Carbon in
-/// place of the tooltip Carbon builds itself, which lists the axes and the
-/// value in six wrapped lines that never say who won the cell.
-#[derive(Serialize)]
-pub struct HeatPoint {
-    pub x: String,
-    pub y: String,
-    pub value: Option<f64>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub highlight: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tip: Option<Tip>,
-}
-
 /// A heat map cell's tooltip: a heading, then label–value rows — what model,
 /// on what machine, at what shapes, each side's value. Structure, not prose:
 /// charts.js draws the heading bold and each row as two columns, the label
@@ -249,15 +225,11 @@ pub struct ChartOptions<'a> {
     pub axes: Axes<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<Colour<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub heatmap: Option<HeatmapOptions>,
     pub height: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legend: Option<Enabled>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub locale: Option<Locale>,
     #[serde(rename = "comboChartTypes", skip_serializing_if = "Option::is_none")]
     pub combo: Option<Vec<ComboLayer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,11 +251,9 @@ impl<'a> ChartOptions<'a> {
             title,
             axes,
             color: None,
-            heatmap: None,
             height,
             width: None,
             legend: None,
-            locale: None,
             combo: None,
             bounds: None,
             bubble: None,
@@ -381,19 +351,12 @@ pub struct Ticks {
     pub labels: Option<Vec<String>>,
 }
 
-/// Carbon Charts' colour options: a colour per series, or the steps of a
-/// heatmap's quantized scale. Each colour is Themed: charts.js gives Carbon
-/// the page's.
+/// Carbon Charts' colour options: a colour per series. Each colour is
+/// Themed: charts.js gives Carbon the page's.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum Colour<'a> {
     Scale { scale: BTreeMap<&'a str, Themed> },
-    Gradient { gradient: Gradient },
-}
-
-#[derive(Serialize)]
-pub struct Gradient {
-    pub colors: &'static [Themed],
 }
 
 /// The widest speedup the ratio heatmaps tell apart, either way: ×4 faster
@@ -458,45 +421,9 @@ pub const RATIO_STEPS: [Themed; 33] = {
 };
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HeatmapOptions {
-    pub color_legend: ColorLegend,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color_domain: Option<Domain>,
-}
-
-#[derive(Serialize)]
-pub struct ColorLegend {
-    pub title: String,
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-}
-
-#[derive(Serialize)]
 pub struct Domain {
     pub min: f64,
     pub max: f64,
-}
-
-/// Carbon's heatmap tooltip lists the axis values, then the cell's value
-/// under `locale.translations.total` (Carbon's default: "Total"; it outranks
-/// `tooltip.totalLabel`).
-#[derive(Serialize)]
-pub struct Locale {
-    pub translations: Translations,
-}
-
-#[derive(Serialize)]
-pub struct Translations {
-    pub total: String,
-}
-
-impl Locale {
-    pub fn total(label: String) -> Option<Self> {
-        Some(Locale {
-            translations: Translations { total: label },
-        })
-    }
 }
 
 #[derive(Serialize)]
@@ -508,7 +435,6 @@ impl Chart<'_> {
     fn options(&self) -> &ChartOptions<'_> {
         match self {
             Chart::GroupedBar { options, .. }
-            | Chart::Heatmap { options, .. }
             | Chart::Combo { options, .. }
             | Chart::Bubble { options, .. } => options,
         }
@@ -624,27 +550,11 @@ pub fn kept() -> Vec<String> {
     KEPT.with(|k| k.borrow_mut().take()).unwrap_or_default()
 }
 
-/// The overview's ratio scale.
-const GLANCE_SCALE: &str = "scale-glance";
-
 thread_local! { static GLANCES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 
 /// Starts a page's glance count again, so each build numbers its glances from the first.
 pub fn new_page() {
     GLANCES.with(|n| n.set(0));
-}
-
-/// A glance's scale id: `scale-glance`, then `scale-glance-2`, `-3` for each later glance on the
-/// page ([`new_page`]), so no two share one. Counted per thread: a page is built on one.
-fn glance_scale_id() -> String {
-    let n = GLANCES.with(|n| {
-        n.set(n.get() + 1);
-        n.get()
-    });
-    match n {
-        1 => GLANCE_SCALE.to_string(),
-        n => format!("{GLANCE_SCALE}-{n}"),
-    }
 }
 
 /// A zoom button of the ratio scales: small, square, the page's own ink and
@@ -664,15 +574,6 @@ pub fn ratio_scale(fit: ScaleFit, id: &str) -> Element {
     let rows = RATIO_STEPS.len();
     let middle = rows / 2 + 1;
     let (place, track) = match fit {
-        ScaleFit::Beside => (
-            // Stretched to the rows beside it: from the top of the first
-            // row's grids (below its model names, 1.5rem) to the bottom of
-            // the last's (above its two label lines, 2.25rem). Beside a
-            // single row, it keeps a readable height.
-            "flex: none; align-self: stretch; margin-block: 1.5rem 2.25rem; min-height: 12rem; "
-                .to_string(),
-            "1fr",
-        ),
         ScaleFit::Fill => ("flex: none; align-self: stretch; ".to_string(), "1fr"),
     };
     rsx! {
@@ -719,196 +620,11 @@ pub fn ratio_scale(fit: ScaleFit, id: &str) -> Element {
     }
 }
 
-/// Where the ratio scale goes: fixed-size steps beside a model's grids, or
-/// stretched to the height of the overview's rows beside it.
+/// Where the ratio scale goes.
 #[derive(Clone, Copy, PartialEq)]
 pub enum ScaleFit {
-    Beside,
     /// Stretched to the whole height of the box it sits in: the one map's grid rows.
     Fill,
-}
-
-/// A ratio map's two axes, read like a table: `across` left to right, `down`
-/// top to bottom, each its title and its labels in order.
-pub struct TableAxes<'a> {
-    pub across: (&'a str, Vec<String>),
-    pub down: (&'a str, Vec<String>),
-}
-
-impl<'a> TableAxes<'a> {
-    /// As Carbon's label axes: across on x, down on y.
-    pub fn axes(self, visible: Option<bool>) -> Axes<'a> {
-        let labels = |maps_to, title, domain: Vec<String>| Axis {
-            maps_to,
-            title,
-            scale_type: Some("labels"),
-            ticks: None,
-            include_zero: None,
-            visible,
-            domain: Some(AxisDomain::Labels(domain)),
-        };
-        let (across, (down, mut rows)) = (self.across, self.down);
-        // Carbon draws a vertical axis's first label at the bottom.
-        rows.reverse();
-        Axes {
-            bottom: labels("x", across.0, across.1),
-            left: labels("y", down, rows),
-        }
-    }
-}
-
-/// One square of a ratio map: its place on the map's axes, how many times
-/// faster scratchy is there (None: no ratio), and whether charts.js writes
-/// that factor in it.
-pub struct RatioSquare {
-    pub across: String,
-    pub down: String,
-    pub ratio: Option<f64>,
-    pub highlight: bool,
-    /// The square's tooltip ([`Tip`]).
-    pub tip: Option<Tip>,
-}
-
-/// A grid of ratios as a tiny heatmap, colour only: no title, axes or
-/// legend, what is around it names it. Its box is as wide as it is given and
-/// as tall as square cells make it.
-pub fn mini_heatmap(
-    grid: TableAxes,
-    data: Vec<HeatPoint>,
-    total_label: String,
-    label: &str,
-) -> Element {
-    let aspect = format!("{} / {}", grid.across.1.len(), grid.down.1.len());
-    let spec = Chart::Heatmap {
-        data,
-        options: ChartOptions {
-            color: Some(Colour::Gradient {
-                gradient: Gradient {
-                    colors: &RATIO_STEPS,
-                },
-            }),
-            heatmap: Some(HeatmapOptions {
-                color_legend: ColorLegend {
-                    title: String::new(),
-                    kind: "quantize",
-                },
-                color_domain: Some(RATIO_RANGE),
-            }),
-            width: Some("100%".to_string()),
-            legend: Some(Enabled { enabled: false }),
-            locale: Locale::total(total_label),
-            // Its box decides.
-            ..ChartOptions::new(String::new(), grid.axes(Some(false)), "100%".to_string())
-        },
-        ratio: true,
-    };
-    chart(
-        &spec,
-        label,
-        &format!("width: 100%; aspect-ratio: {aspect}"),
-        Some(GLANCE_SCALE),
-    )
-}
-
-/// One of a glance's small multiples: `squares` as a mini_heatmap, `name`
-/// over the range of its ratios under it, or over `none` when no square has
-/// one: so a grid with nothing to show keeps its place and its shape, every
-/// square blank. Half its cell (glance_maps), however wide the cell is.
-/// `about` says whose grid it is.
-pub fn glance_mini(
-    grid: TableAxes,
-    squares: Vec<RatioSquare>,
-    total_label: String,
-    name: &str,
-    none: &str,
-    about: &str,
-) -> Element {
-    let ratios: Vec<f64> = squares.iter().filter_map(|s| s.ratio).collect();
-    let (range, label) = match (
-        ratios.iter().copied().reduce(f64::min),
-        ratios.iter().copied().reduce(f64::max),
-    ) {
-        (Some(lo), Some(hi)) => {
-            let range = format!("×{lo:.2}–×{hi:.2}");
-            let label = format!("{about}: scratchy {range}");
-            (range, label)
-        }
-        _ => (none.to_string(), format!("{about}: {none}")),
-    };
-    let data = squares
-        .into_iter()
-        .map(|s| HeatPoint {
-            x: s.across,
-            y: s.down,
-            value: s.ratio.map(log2_ratio),
-            highlight: s.highlight,
-            tip: s.tip,
-        })
-        .collect();
-    rsx! {
-        div { style: "flex: 1 1 0; min-width: 0",
-            Stack { gap: 2,
-                {mini_heatmap(grid, data, total_label, &label)}
-                // Name over range, centred under the grid.
-                div { style: "text-align: center",
-                    div { strong { "{name}" } }
-                    div { "{range}" }
-                }
-            }
-        }
-    }
-}
-
-/// A glance's heat maps beside their ratio scale: a row per `rows` (a
-/// machine on metal.html, a dtype on spyre.html), its name turned upward
-/// beside its first tile, then a tile per `columns` (a model), each the
-/// column's name over `cell(row, column)`, that row's grids of that model as
-/// glance_minis. The cells are one width, `column_width` (metal.html shares
-/// the panel's width among them), and on a narrow screen shrink together
-/// rather than wrap: so every grid on the page is one size, the columns line
-/// up down the rows, and the scale stands beside them all.
-pub fn glance_maps(
-    rows: &[&str],
-    columns: &[&str],
-    column_width: &str,
-    scale: bool,
-    cell: impl Fn(&str, &str) -> Element,
-) -> Element {
-    let grid = format!(
-        "flex: 1 1 auto; min-width: 0; align-self: start; display: grid; \
-         grid-template-columns: max-content repeat({}, {column_width}); row-gap: var(--cds-spacing-06)",
-        columns.len()
-    );
-    rsx! {
-        // The block a mini map finds its scale in: the page can hold several, one a section.
-        div { "data-glance": "", style: "display: flex; gap: 2rem",
-            div { style: "{grid}",
-                for row in rows {
-                    div { style: "grid-column: 1 / -1; display: grid; grid-template-columns: subgrid",
-                        // The row's name turned to read upward, spaced from its first tile's left edge by
-                        // padding-left, which the half turn puts on the tile's side.
-                        div { style: "writing-mode: vertical-rl; transform: rotate(180deg); text-align: center; padding-left: var(--cds-spacing-03)", strong { "{row}" } }
-                        // Each model on a tile of the next layer, so neighbouring models read apart.
-                        for column in columns {
-                            Layer { level: 1,
-                                Tile { style: "height: 100%; box-sizing: border-box; min-width: 0",
-                                    Stack { gap: 3,
-                                        div { style: "text-align: center", "{column}" }
-                                        div { style: "display: flex; gap: 0.5rem; align-items: flex-start",
-                                            {cell(row, column)}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // Its own id, the page's nth glance's: the minis inside find it by their block
-            // (charts.js), whose id they carry, so several glances can share a page.
-            if scale { {ratio_scale(ScaleFit::Beside, &glance_scale_id())} }
-        }
-    }
 }
 
 /// A ratio as a heatmap value: log2, so a factor of two either way is the
@@ -1663,8 +1379,8 @@ pub fn highlight<'s>(steps: impl Iterator<Item = (Better, &'s mut Step)>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Axis, AxisDomain, Better, LoadRow, RATIO_RANGE, RATIO_SPAN, RATIO_STEPS, Ramp, Side, Step,
-        TableAxes, ratio_step, spark_points,
+        Better, LoadRow, RATIO_RANGE, RATIO_SPAN, RATIO_STEPS, Ramp, Side, Step, ratio_step,
+        spark_points,
     };
 
     #[test]
@@ -1886,22 +1602,5 @@ mod tests {
                 "{step:?} on g100's tile"
             );
         }
-    }
-
-    #[test]
-    fn a_table_reads_its_first_row_on_top() {
-        let labels = |ls: &[&str]| ls.iter().map(|l| l.to_string()).collect::<Vec<_>>();
-        let axes = TableAxes {
-            across: ("context", labels(&["~123", "~1k", "~10k"])),
-            down: ("dtype", labels(&["fp16", "fp8"])),
-        }
-        .axes(None);
-        let domain = |a: &Axis| match &a.domain {
-            Some(AxisDomain::Labels(ls)) => ls.clone(),
-            _ => Vec::new(),
-        };
-        assert_eq!(domain(&axes.bottom), labels(&["~123", "~1k", "~10k"]));
-        // Carbon draws a vertical axis's first label at the bottom.
-        assert_eq!(domain(&axes.left), labels(&["fp8", "fp16"]));
     }
 }
