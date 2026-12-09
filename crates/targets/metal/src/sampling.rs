@@ -19,6 +19,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer as _, MTLComputePipelineState, MTLDevice, MTLSize};
+use scratchy_core_common::RequestId;
 
 use crate::mtl4_dispatch::{Buffer, shared_zeroed};
 use crate::off_tape::OffTapePipeline;
@@ -212,11 +213,14 @@ pub fn encode_sampler_stage_into_mtl4(
 /// [`seed_to_uniform`]: scratchy_core_common::seed_to_uniform
 pub fn gather_gpu_sample_params<'h>(
     jobs: &[(usize, u32)],
-    req_ids: &[String],
-    sampling_params_map: &std::collections::HashMap<String, scratchy_core_common::SamplingParams>,
-    seeded_rngs: &mut std::collections::HashMap<String, rand::rngs::StdRng>,
-    history: impl Fn(&str) -> (&'h [u32], &'h [u32]),
-    generated: impl Fn(&str) -> usize,
+    req_ids: &[RequestId],
+    sampling_params_map: &std::collections::HashMap<
+        RequestId,
+        scratchy_core_common::SamplingParams,
+    >,
+    seeded_rngs: &mut std::collections::HashMap<RequestId, rand::rngs::StdRng>,
+    history: impl Fn(RequestId) -> (&'h [u32], &'h [u32]),
+    generated: impl Fn(RequestId) -> usize,
     vocab: u32,
 ) -> scratchy_core_common::GpuSampleParams {
     use rand::Rng;
@@ -236,8 +240,8 @@ pub fn gather_gpu_sample_params<'h>(
     };
 
     for (n, &(i, row)) in jobs.iter().enumerate() {
-        let req_id = &req_ids[i];
-        let (t, k, tp, mp, rep, freq, pres) = sampling_params_map.get(req_id).map_or(
+        let req_id = req_ids[i];
+        let (t, k, tp, mp, rep, freq, pres) = sampling_params_map.get(&req_id).map_or(
             (1.0f32, 0i32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32),
             |p| {
                 (
@@ -262,7 +266,7 @@ pub fn gather_gpu_sample_params<'h>(
         if (rep - 1.0).abs() > f32::EPSILON || freq != 0.0 || pres != 0.0 {
             params.any_penalty = true;
         }
-        let seed = if let Some(rng) = seeded_rngs.get_mut(req_id) {
+        let seed = if let Some(rng) = seeded_rngs.get_mut(&req_id) {
             rng.random::<u32>()
         } else {
             // Generated-token count + the request's earlier rows (a verify step's) = the row's
@@ -283,8 +287,7 @@ pub fn gather_gpu_sample_params<'h>(
         let mut outs: Vec<Vec<i32>> = Vec::with_capacity(njobs);
         let mut prompts: Vec<Vec<i32>> = Vec::with_capacity(njobs);
         for &(i, _) in jobs {
-            let req_id = &req_ids[i];
-            let (prompt, generated) = history(req_id);
+            let (prompt, generated) = history(req_ids[i]);
             prompts.push(prompt.iter().map(|&t| t as i32).collect());
             outs.push(generated.iter().map(|&t| t as i32).collect());
         }
@@ -865,9 +868,9 @@ mod tests {
     /// are independent — one uniform on every row would correlate the drafts' acceptances.
     #[test]
     fn a_requests_rows_draw_at_their_own_positions() {
-        let req_ids = vec!["a".to_string(), "b".to_string()];
+        let req_ids = vec![RequestId::named("a"), RequestId::named("b")];
         let params: std::collections::HashMap<_, _> = (req_ids.iter())
-            .map(|r| (r.clone(), scratchy_core_common::SamplingParams::default()))
+            .map(|&r| (r, scratchy_core_common::SamplingParams::default()))
             .collect();
         let empty: &[u32] = &[];
         let gather = |jobs: &[(usize, u32)]| {
@@ -884,7 +887,10 @@ mod tests {
             .uniforms
         };
         let at = |req: &str, position: u32| {
-            scratchy_core_common::seed_to_uniform(scratchy_core_common::fnv_seed(req, position))
+            scratchy_core_common::seed_to_uniform(scratchy_core_common::fnv_seed(
+                RequestId::named(req),
+                position,
+            ))
         };
         // "a" verifies two drafts (rows 0..3), "b" decodes (row 3).
         let verify = gather(&[(0, 0), (0, 1), (0, 2), (1, 3)]);

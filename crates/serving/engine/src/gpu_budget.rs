@@ -323,20 +323,6 @@ pub fn select_prefill_bucket(
     }
 }
 
-/// Stable per-process u64 key for a request's GDN state slot.
-///
-/// `GdnSlotAllocator` keys on `u64`, but the engine identifies requests
-/// by `String`. A `DefaultHasher` (fixed SipHash keys `(0, 0)`) is
-/// deterministic across calls within a run, so the same `req_id` always
-/// maps to the same slot for its whole lifetime; collisions among the
-/// few hundred concurrently-live ids are astronomically unlikely.
-pub fn recurrent_slot_key(req_id: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    req_id.hash(&mut h);
-    h.finish()
-}
-
 #[cfg(test)]
 mod max_num_seqs_default_tests {
     use super::{

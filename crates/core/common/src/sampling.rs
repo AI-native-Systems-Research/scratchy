@@ -309,7 +309,7 @@ pub struct GpuSampleParams {
 /// Deterministic per-request seed for an UNSEEDED GPU-sampling request: Splash's
 /// `nextUniform` (runtime/model/Runtime.cpp:834), SplitMix64 of the request's
 /// seed plus its draw counter times the golden gamma, with FNV-1a of `req_id`
-/// as the seed and `position + 1` as the counter, so a request's successive
+/// ([`fnv_seed64`]) as the seed and `position + 1` as the counter, so a request's successive
 /// draws are independent (FNV-1a over the position's bytes alone leaves each
 /// draw a fixed shift of the one before it). Backend-
 /// AND TP-rank-independent (no process RNG, no per-rank state) so every
@@ -319,30 +319,25 @@ pub struct GpuSampleParams {
 /// from their own `StdRng` instead and never call this.
 ///
 /// NOT `DefaultHasher` (which uses a random per-process seed for DoS protection).
-pub fn fnv_seed(req_id: &str, position: u32) -> u32 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV offset basis
-    for b in req_id.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3); // FNV prime
-    }
+pub fn fnv_seed(req_id: crate::RequestId, position: u32) -> u32 {
     let counter = u64::from(position) + 1;
-    let mut v = h.wrapping_add(counter.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut v = fnv_seed64(req_id).wrapping_add(counter.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     v = (v ^ (v >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     v = (v ^ (v >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     v ^= v >> 31;
     (v >> 32) as u32 // upper 32 bits for maximum entropy
 }
 
-/// The un-truncated FNV-1a state behind [`fnv_seed`] — a PER-REQUEST seed for a
-/// draw whose per-position salt lives somewhere else (a device-side draw that
-/// stages one seed per request and lets the device's noise hash mix the position
-/// in, so the request-level seed must not already depend on it). Same basis, same prime,
-/// same "not `DefaultHasher`" law; the only difference is that nothing is cut
-/// off.
-pub fn fnv_seed64(req_id: &str) -> u64 {
+/// The FNV-1a state of a request's id — its 16 bytes, little-endian — the
+/// PER-REQUEST seed behind [`fnv_seed`], and the seed of a draw whose per-position
+/// salt lives somewhere else (a device-side draw that stages one seed per request
+/// and lets the device's noise hash mix the position in, so the request-level seed
+/// must not already depend on it). The same "not `DefaultHasher`" law: no process
+/// RNG, so every sampler derives the same seed for the same request.
+pub fn fnv_seed64(req_id: crate::RequestId) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV offset basis
-    for b in req_id.as_bytes() {
-        h ^= *b as u64;
+    for b in req_id.to_le_bytes() {
+        h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3); // FNV prime
     }
     h
@@ -548,10 +543,10 @@ mod tests {
         let mut grid = [[0u32; BINS]; BINS];
         let bin = |u: f32| ((u * BINS as f32) as usize).min(BINS - 1);
         for request in 0..4096 {
-            let req_id = format!("cmpl-{request}");
+            let req_id = crate::RequestId::of_bits(request);
             for position in 0..4 {
-                let this = seed_to_uniform(fnv_seed(&req_id, position));
-                let next = seed_to_uniform(fnv_seed(&req_id, position + 1));
+                let this = seed_to_uniform(fnv_seed(req_id, position));
+                let next = seed_to_uniform(fnv_seed(req_id, position + 1));
                 grid[bin(this)][bin(next)] += 1;
             }
         }
@@ -608,9 +603,10 @@ mod tests {
     /// property this derivation exists for.
     #[test]
     fn fnv_seed64_is_a_fixed_function_of_the_request_id() {
-        assert_eq!(fnv_seed64("req-1"), fnv_seed64("req-1"));
-        assert_ne!(fnv_seed64("req-1"), fnv_seed64("req-2"));
-        assert_ne!(fnv_seed64(""), 0);
+        let (one, two) = (crate::RequestId::of_bits(1), crate::RequestId::of_bits(2));
+        assert_eq!(fnv_seed64(one), fnv_seed64(one));
+        assert_ne!(fnv_seed64(one), fnv_seed64(two));
+        assert_ne!(fnv_seed64(crate::RequestId::of_bits(0)), 0);
     }
 
     #[test]

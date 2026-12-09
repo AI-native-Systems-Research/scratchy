@@ -59,12 +59,13 @@ pub enum Seat<T: Tp> {
 pub enum StepSource<'b> {
     /// A host kernel's table, written in the card's own fp16 at its card layout.
     Table(&'b dyn CardTable),
-    /// f32 values, narrowed to SEN169.
-    F32(&'b [f32]),
     /// IEEE-f16 bytes, re-encoded to SEN169.
     F16(&'b [u8]),
     /// Bytes that are already the device's (int32 index entries): copied verbatim.
     Raw(&'b [u8]),
+    /// An index table in the device's own words, laid down by its law
+    /// ([`scratchy_target_spyre::forward_tape::WordTable`]): verbatim, as [`Self::Raw`] is.
+    Index(&'b dyn scratchy_target_spyre::forward_tape::WordTable),
     /// 32-bit words that are already the device's (a chain seed), laid out little-endian.
     Words(&'b [u32]),
 }
@@ -76,24 +77,28 @@ impl StepSource<'_> {
             StepSource::Table(t) => {
                 scratchy_target_spyre::forward_tape::card_elems(t.layout()) as u64 * 2
             }
-            StepSource::F32(v) => v.len() as u64 * 2,
             StepSource::F16(b) | StepSource::Raw(b) => b.len() as u64,
+            StepSource::Index(t) => t.byte_len() as u64,
             StepSource::Words(w) => w.len() as u64 * 4,
         }
     }
 
     /// Whether the bind is the device's bytes verbatim (an index or a seed) rather than fp16.
     pub(crate) fn is_raw(&self) -> bool {
-        matches!(self, StepSource::Raw(_) | StepSource::Words(_))
+        matches!(
+            self,
+            StepSource::Raw(_) | StepSource::Index(_) | StepSource::Words(_)
+        )
     }
 
-    /// Lay the bytes into `dst`, which is exactly [`Self::len`] long.
-    fn write(&self, dst: &mut [u8]) {
+    /// Lay the bytes into `dst`, which is exactly [`Self::len`] long — a table's rows through
+    /// `row`, the pack's own row scratch.
+    fn write(&self, dst: &mut [u8], row: &mut Vec<sen_convert::SenF16>) {
         match self {
-            StepSource::Table(t) => scratchy_target_spyre::forward_tape::fill_card(*t, dst),
-            StepSource::F32(v) => sen_convert::f32_to_sen_bytes(v, dst),
+            StepSource::Table(t) => scratchy_target_spyre::forward_tape::fill_card(*t, dst, row),
             StepSource::F16(b) => sen_convert::ieee_to_sen_bytes(b, dst),
             StepSource::Raw(b) => dst.copy_from_slice(b),
+            StepSource::Index(t) => t.write(dst),
             StepSource::Words(w) => {
                 for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(w.iter()) {
                     *d = w.to_le_bytes();
@@ -270,11 +275,14 @@ impl<'s, T: Tp, S> StepView<'s, T, S> {
     }
 }
 
-/// ⭐ ONE SLOT BEING PACKED — the step's runs, laid end to end in the slot's store `S`.
+/// ⭐ ONE SLOT BEING PACKED — the step's runs, laid end to end in the slot's store `S`, and the
+/// row a table is written through: both kept across steps, so a step packs into what the steps
+/// before it grew.
 pub struct StepPack<T: Tp, S> {
     slot: S,
     end: usize,
     runs: Vec<StagedRun<T>>,
+    row: Vec<sen_convert::SenF16>,
 }
 
 impl<T: Tp, S: SlotStore> StepPack<T, S> {
@@ -289,6 +297,7 @@ impl<T: Tp, S: SlotStore> StepPack<T, S> {
             slot,
             end: 0,
             runs: Vec::new(),
+            row: Vec::new(),
         }
     }
 
@@ -342,7 +351,7 @@ impl<T: Tp, S: SlotStore> StepPack<T, S> {
         let need = self.end + span as usize;
         let dst = &mut self.slot.bytes_mut()[self.end..need];
         let (bind, pad) = dst.split_at_mut(len as usize);
-        src.write(bind);
+        src.write(bind, &mut self.row);
         pad.fill(0);
         self.runs.retain(|r| !(r.id == id && r.seat == seat));
         self.runs.push(StagedRun {

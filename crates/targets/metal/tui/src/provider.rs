@@ -20,6 +20,7 @@ use goose_provider_types::conversation::token_usage::{ProviderUsage, Usage};
 use goose_provider_types::errors::ProviderError;
 use goose_provider_types::model::ModelConfig;
 use rmcp::model::{CallToolRequestParams, Role, Tool, object};
+use scratchy_core_common::RequestId;
 use scratchy_serving_api::engine::{AsyncEngine, LiveStats};
 use scratchy_serving_api::init::{DownloadObserver, Hub, VllmConfig, initialize_stack};
 use scratchy_serving_api::protocol;
@@ -209,21 +210,11 @@ pub struct ScratchyProvider {
     /// The engine request id currently generating, so the UI can abort it
     /// (goose's cancel token never reaches the engine). Held only briefly,
     /// never across an await.
-    current_request: Arc<Mutex<Option<String>>>,
+    current_request: Arc<Mutex<Option<RequestId>>>,
     /// Model-download progress sink, handed to the engine build as the
     /// `download_observer` so HF shard progress renders in the TUI (a modal)
     /// instead of `indicatif` bars scribbling over the alt-screen.
     download: Arc<DownloadTracker>,
-}
-
-/// A process-unique engine request id we assign (so we know it and can abort it;
-/// left unset, the engine would generate its own that we couldn't reference).
-fn next_request_id() -> String {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    format!(
-        "tui-{}",
-        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )
 }
 
 impl ScratchyProvider {
@@ -273,7 +264,7 @@ impl ScratchyProvider {
     /// request, which frees its scheduler slot and ends the awaited
     /// `chat_completion`. No-op when idle.
     pub async fn abort(&self) {
-        let Some(rid) = self.current_request.lock().await.clone() else {
+        let Some(rid) = *self.current_request.lock().await else {
             return;
         };
         let engine = {
@@ -281,7 +272,7 @@ impl ScratchyProvider {
             let Some(h) = g.as_ref() else { return };
             h.engine.clone()
         };
-        engine.abort_request(&rid).await;
+        engine.abort_request(rid).await;
     }
 
     /// Live per-request engine stats for the ⚙ panel. Non-blocking: returns
@@ -573,11 +564,11 @@ impl Provider for ScratchyProvider {
         // message. (TUI streaming was tried and dropped — the per-token TUI
         // re-render cost ~30% tok/s, and the engine's streaming tool/reasoning
         // parsers were weaker than the whole-response path.)
-        let mut request = build_request(&spec, system, messages, tools, model_config)?;
-        let rid = next_request_id();
-        request.request_id = Some(rid.clone());
+        let request = build_request(&spec, system, messages, tools, model_config)?;
+        // The id the request runs under, minted here so Esc can abort it.
+        let rid = RequestId::mint();
         *self.current_request.lock().await = Some(rid);
-        let resp = engine.chat_completion(request).await;
+        let resp = engine.chat_completion_as(request, rid).await;
         *self.current_request.lock().await = None;
         let resp = resp.map_err(exec_err)?;
         let usage = ProviderUsage::new(

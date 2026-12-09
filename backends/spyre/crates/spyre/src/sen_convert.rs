@@ -25,6 +25,18 @@ pub struct IeeeF16(pub u16);
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct SenF16(pub u16);
 
+/// ⭐ SEN169 IS SIGN-MAGNITUDE — the sign is bit 15 alone, and the narrowing rounds the magnitude
+/// (`half`'s round-to-nearest-even, then [`ieee_to_sen`]'s, each sign-symmetric), so the
+/// narrowed `-v` is the narrowed `v` with its sign bit flipped
+/// ([`tests::negation_commutes_with_the_narrowing`]): a table signed after it is narrowed holds
+/// the bits it would signed before.
+impl core::ops::Neg for SenF16 {
+    type Output = SenF16;
+    fn neg(self) -> SenF16 {
+        SenF16(self.0 ^ 0x8000)
+    }
+}
+
 /// IEEE fp16 → SEN169. Verbatim `Ieeef16BinToFp16bin` (sen_data_convert.cpp):
 /// round-half-up 10→9 mantissa, subnormals normalized (flushed to signed zero if the exponent
 /// falls below sen minimum), INF/NaN → sen exp-field 63, and the rounding carry past IEEE max
@@ -243,14 +255,18 @@ pub fn f32_to_sen(v: f32) -> SenF16 {
 /// table, element by element. A host kernel narrowing a table's rows (an embedding row is
 /// `hidden` values) takes this; [`tests::the_slice_narrowing_is_the_scalar_one`] pins the two equal.
 ///
-/// `dst` must hold exactly `src.len()` values.
+/// `dst` must hold exactly `src.len()` values. The narrowing runs a stick at a time through a
+/// stack buffer, so no call allocates.
 pub fn f32_to_sen_slice(src: &[f32], dst: &mut [SenF16]) {
     use half::slice::HalfFloatSliceExt;
     assert_eq!(dst.len(), src.len());
-    let mut ieee = vec![half::f16::ZERO; src.len()];
-    ieee.convert_from_f32_slice(src);
-    for (d, v) in dst.iter_mut().zip(&ieee) {
-        *d = SenF16(SEN_TABLE[v.to_bits() as usize]);
+    let mut stick = [half::f16::ZERO; ktir_superdsc::sdsc_abstract::POOL_STICK as usize];
+    for (s, d) in src.chunks(stick.len()).zip(dst.chunks_mut(stick.len())) {
+        let ieee = &mut stick[..s.len()];
+        ieee.convert_from_f32_slice(s);
+        for (d, v) in d.iter_mut().zip(ieee.iter()) {
+            *d = SenF16(SEN_TABLE[v.to_bits() as usize]);
+        }
     }
 }
 
@@ -403,6 +419,28 @@ mod tests {
             .map(|i| f32::from_bits(i.wrapping_mul(0x9E37_79B9)))
             .collect();
         the_slice_narrowing_is_the_scalar_one_over(&vals);
+    }
+
+    /// [`SenF16`]'s negation is the narrowing's: every IEEE f16 and its negation narrow to bits
+    /// one sign bit apart, and so do a million f32s and theirs.
+    #[test]
+    fn negation_commutes_with_the_narrowing() {
+        for v in 0u16..=u16::MAX {
+            assert_eq!(
+                ieee_to_sen(IeeeF16(v ^ 0x8000)),
+                -ieee_to_sen(IeeeF16(v)),
+                "IEEE bits {v:#06x}"
+            );
+        }
+        for i in 0u32..1 << 20 {
+            let v = f32::from_bits(i.wrapping_mul(0x9E37_79B9));
+            assert_eq!(
+                f32_to_sen(-v),
+                -f32_to_sen(v),
+                "f32 bits {:#010x}",
+                v.to_bits()
+            );
+        }
     }
 
     /// The compile-time tables ARE the scalar functions (they were built from them; this pins the

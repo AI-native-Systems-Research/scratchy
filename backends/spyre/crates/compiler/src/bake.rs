@@ -6836,9 +6836,9 @@ pub(crate) fn dump_wavefront_mega(
             panic!("[spyre-superdsc] {stem} (tp={TP_WORLD}): {e}");
         }
         // ⛔⛔ AND EVERY BUNDLE OF A PHASE PLACES THE REGISTRY ITS PHASE'S WIRING BINDS — the emulator
-        // worker stages one wiring's scales for every bundle of a phase. (A card launch binds its own
-        // session's placed registry, `SuperDscSession::bake_facts`, so its rungs may differ: a decode
-        // batch rung's carries the batched kernel's clamp.)
+        // worker stages one wiring's scales for every bundle of a phase. (A card session binds its
+        // own bundle's placed registry, `wiring::session_constants` of its layout, so its rungs may
+        // differ: a decode batch rung's carries the batched kernel's clamp.)
         if !cfg!(feature = "spyre-lower") {
             let (decode_bound, prefill_bound) = &*registry_bound.borrow();
             let wrong: Vec<String> = registry_ledger

@@ -12,7 +12,7 @@ extern crate scratchy_target_metal_models as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use scratchy_core_common::SamplingParams;
+use scratchy_core_common::{RequestId, SamplingParams};
 use scratchy_target_metal::interpreter::metal::{GuestArena, HostArena, TerminalReads};
 // Read only by the metal embeddings path below (it walks a
 // StorageModeShared arena slot via `buf.contents()`), so the import follows
@@ -147,7 +147,7 @@ pub struct MetalWorker {
     gdn_snapshot_disk: Option<crate::snapshot_disk::SnapshotDisk>,
     /// Requests resumed short of their KV hit (`CachedKvOp`): the position below which their KV
     /// is the cached blocks', which their steps leave unwritten.
-    kv_cached_through: HashMap<String, usize>,
+    kv_cached_through: HashMap<RequestId, usize>,
     model_dir: Option<PathBuf>,
     hf_config: Option<HfModelConfig>,
     /// How `/v1/embeddings` turns this step's hidden states into one
@@ -164,19 +164,19 @@ pub struct MetalWorker {
     resolved_architecture: Option<String>,
     is_shutdown: bool,
     /// Per-request block annotations for span-aware RoPE.
-    annotation_buffers: HashMap<String, scratchy_core_common::BlockAnnotations>,
+    annotation_buffers: HashMap<RequestId, scratchy_core_common::BlockAnnotations>,
     /// Spans Phase 2: per-request logical block indices that are reused cache
     /// hits (shared via §a) → skip rewriting their KV (slot_mapping u32::MAX);
     /// the cached block already holds valid position-independent K.
-    reused_block_buffers: HashMap<String, std::collections::HashSet<usize>>,
+    reused_block_buffers: HashMap<RequestId, std::collections::HashSet<usize>>,
     /// Per-request multimodal data (images), only populated for requests
     /// scheduled at first as image-bearing.
-    mm_data_buffers: HashMap<String, scratchy_core_common::MultimodalData>,
-    sampling_params_map: HashMap<String, SamplingParams>,
+    mm_data_buffers: HashMap<RequestId, scratchy_core_common::MultimodalData>,
+    sampling_params_map: HashMap<RequestId, SamplingParams>,
     input_batch: InputBatch,
     preloaded_tokenizer: Option<tokenizers::Tokenizer>,
     /// Per-request seeded RNGs for deterministic sampling.
-    seeded_rngs: HashMap<String, rand::rngs::StdRng>,
+    seeded_rngs: HashMap<RequestId, rand::rngs::StdRng>,
     /// Optional progress callback for startup initialization.
     #[allow(clippy::type_complexity)]
     progress_callback: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
@@ -251,7 +251,7 @@ pub struct MetalWorker {
     /// Each scoring request's prompt logprobs so far, from its second prompt token: handed to the
     /// engine whole with its last prompt chunk, the step that emits its first token.
     prompt_logprobs_acc:
-        std::collections::HashMap<String, Vec<scratchy_core_common::LogprobsOutput>>,
+        std::collections::HashMap<RequestId, Vec<scratchy_core_common::LogprobsOutput>>,
     /// A multi-token-prediction head drafting over a prefix of its target's vocabulary: the rest
     /// of the target's lm_head, for the steps that draft over all of it ([`vocab_suffix_draft`]).
     draft_vocab_suffix: Option<
@@ -324,7 +324,7 @@ pub struct MetalWorker {
     /// the first time a request with a grammar is scheduled and dropped
     /// when the request finishes. Empty (zero overhead) otherwise.
     #[cfg(feature = "guided-decoding")]
-    grammar_states: HashMap<String, scratchy_serving_engine::grammar::GrammarGuide>,
+    grammar_states: HashMap<RequestId, scratchy_serving_engine::grammar::GrammarGuide>,
     /// Shared llguidance parser factory, lazily built over [`Self::grammar_vocab`] the first time
     /// a grammar request appears.
     #[cfg(feature = "guided-decoding")]
@@ -518,7 +518,7 @@ impl MetalWorker {
     #[cfg(feature = "vision")]
     fn build_per_req_mm_seq_info_metal(
         mm: &dyn scratchy_target_metal::MultimodalForward,
-        mm_data_buffers: &HashMap<String, scratchy_core_common::MultimodalData>,
+        mm_data_buffers: &HashMap<RequestId, scratchy_core_common::MultimodalData>,
         prepared: &PreparedInputs,
     ) -> Vec<Vec<SeqMmInfo>> {
         let mut per_req: Vec<Vec<SeqMmInfo>> = vec![Vec::new(); prepared.req_inputs.len()];
@@ -900,13 +900,12 @@ struct MetalBudget {
 // MetalWorker constructor + `Worker` impl
 // ---------------------------------------------------------------------------
 
-// `recurrent_slot_key` and the shared unset-`--max-num-seqs` resolver are
-// backend-neutral; they live in `scratchy-serving-engine` (cycle-free for
-// every worker) and are re-exported here.
+// The shared unset-`--max-num-seqs` resolver is backend-neutral; it lives in
+// `scratchy-serving-engine` (cycle-free for every worker) and is re-exported here.
+pub use scratchy_serving_engine::gpu_budget::resolve_default_max_num_seqs;
 use scratchy_serving_engine::gpu_budget::{
     MaxNumSeqsFacts, SnapshotPoolFacts, snapshot_pool_slots,
 };
-pub use scratchy_serving_engine::gpu_budget::{recurrent_slot_key, resolve_default_max_num_seqs};
 
 impl MetalWorker {
     pub fn new(config: WorkerCreateConfig) -> Self {
@@ -1657,7 +1656,7 @@ impl MetalWorker {
     #[cfg(feature = "vision")]
     unsafe fn run_mm_vision_forward_metal(
         mm: &dyn scratchy_target_metal::MultimodalForward,
-        mm_data_buffers: &HashMap<String, scratchy_core_common::MultimodalData>,
+        mm_data_buffers: &HashMap<RequestId, scratchy_core_common::MultimodalData>,
         prepared: &PreparedInputs,
         device: &mut GpuDevice,
     ) -> Option<(OwnedTensor, Vec<scratchy_target_metal::EmbedPatch>)> {
@@ -2045,9 +2044,9 @@ impl MetalWorker {
     /// input, a draft model and live sampler telemetry all do.
     fn deferrable(&self, sched: &SchedulerOutput) -> bool {
         #[cfg(feature = "guided-decoding")]
-        let constrained = |req_id: &String| self.grammar_states.contains_key(req_id);
+        let constrained = |req_id: &RequestId| self.grammar_states.contains_key(req_id);
         #[cfg(not(feature = "guided-decoding"))]
-        let constrained = |_: &String| false;
+        let constrained = |_: &RequestId| false;
         #[cfg(feature = "sampler-telemetry")]
         let telemetry =
             scratchy_core_common::sampler_telemetry::SamplerTelemetry::global().is_enabled();
@@ -2090,7 +2089,7 @@ impl MetalWorker {
     /// (`sampled_token_ids`), its `logprobs` top tokens each; any other `None`.
     fn read_logprobs(
         &mut self,
-        req_ids: &[String],
+        req_ids: &[RequestId],
         sampled_token_ids: &[Vec<u32>],
     ) -> ExecutorResult<Option<Vec<Option<Vec<scratchy_core_common::LogprobsOutput>>>>> {
         use scratchy_core_common::{LogprobsOutput, TokenLogprob};
@@ -2142,7 +2141,7 @@ impl MetalWorker {
         &mut self,
         rows: &[PromptRow],
         hidden: &[u8],
-        req_ids: &[String],
+        req_ids: &[RequestId],
         block_table_stride: usize,
     ) -> ExecutorResult<()> {
         use ::scratchy_serving_engine::spec_decode::{
@@ -2226,7 +2225,7 @@ impl MetalWorker {
     /// position, the prompt token there and its request's `prompt_logprobs` top tokens.
     fn read_prompt_logprobs(
         &mut self,
-        req_ids: &[String],
+        req_ids: &[RequestId],
         step: &PromptLogprobsStep,
     ) -> ExecutorResult<()> {
         use scratchy_core_common::{LogprobsOutput, TokenLogprob};
@@ -2241,7 +2240,7 @@ impl MetalWorker {
             rank: t.rank,
         };
         for (e, score) in step.entries.iter().zip(step.layout.read(buffer)) {
-            let req_id = &req_ids[e.req];
+            let req_id = req_ids[e.req];
             if score.emitted.token != e.token {
                 return Err(ExecutorError::WorkerExecution(format!(
                     "prompt logprobs of {req_id} at {}: scored token {}, prompt {}",
@@ -2249,10 +2248,10 @@ impl MetalWorker {
                 )));
             }
             // At most the kernel's `TOP`, as `logprobs`.
-            let top = (self.sampling_params_map.get(req_id))
+            let top = (self.sampling_params_map.get(&req_id))
                 .and_then(|p| p.prompt_logprobs)
                 .map_or(0, |n| n.max(0) as usize);
-            let scored = self.prompt_logprobs_acc.entry(req_id.clone()).or_default();
+            let scored = self.prompt_logprobs_acc.entry(req_id).or_default();
             // Position `p`'s entry is the request's `p`-th (position 0 has none): a re-scored
             // position replaces what it had.
             scored.truncate(e.position - 1);
@@ -2272,13 +2271,9 @@ impl MetalWorker {
             let (tokens, _) = (spec.read(&step.done, &step.argmax))
                 .map_err(|e| ExecutorError::WorkerExecution(format!("deferred forward: {e}")))?;
             self.input_batch
-                .resolve_rows(&spec.req_id, &tokens, spec.rows);
+                .resolve_rows(spec.req_id, &tokens, spec.rows);
             if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
-                alloc.verified(
-                    recurrent_slot_key(&spec.req_id),
-                    tokens.len() - 1,
-                    spec.rows - 1,
-                );
+                alloc.verified(spec.req_id, tokens.len() - 1, spec.rows - 1);
             }
             return Ok(());
         }
@@ -2289,7 +2284,7 @@ impl MetalWorker {
             step.rows.iter().map(|&(_, row)| row),
         )
         .map_err(|e| ExecutorError::WorkerExecution(format!("deferred forward: {e}")))?;
-        for ((req_id, _), token) in step.rows.iter().zip(tokens) {
+        for (&(req_id, _), token) in step.rows.iter().zip(tokens) {
             self.input_batch.resolve(req_id, token);
         }
         Ok(())
@@ -2337,7 +2332,7 @@ impl MetalWorker {
         used: &[u32],
         blocks: StepBlocks<'_>,
         passes: Option<&::scratchy_serving_engine::spec_decode::HeadPasses>,
-        req_ids: &[String],
+        req_ids: &[RequestId],
     ) -> ExecutorResult<Vec<scratchy_target_metal::select_rows::Selection>> {
         let StepBlocks {
             full: block_ids,
@@ -2553,7 +2548,7 @@ impl MetalWorker {
     fn behind_uniforms(
         &self,
         jobs: &[(usize, u32)],
-        req_ids: &[String],
+        req_ids: &[RequestId],
     ) -> ExecutorResult<Vec<scratchy_target_metal::select_rows::Selection>> {
         use scratchy_target_metal::select_rows::{SelectFrom, SelectInto, Selection};
         let fail = |what: &str| {
@@ -2565,8 +2560,8 @@ impl MetalWorker {
         let arena = (self.sampler_arena.as_ref()).ok_or_else(|| fail("no sampler"))?;
         let mut out = Vec::new();
         for (n, &(i, _)) in jobs.iter().enumerate() {
-            let req_id = &req_ids[i];
-            if self.seeded_rngs.contains_key(req_id) {
+            let req_id = req_ids[i];
+            if self.seeded_rngs.contains_key(&req_id) {
                 continue;
             }
             let ahead = jobs[..n].iter().filter(|&&(j, _)| j == i).count();
@@ -2602,13 +2597,17 @@ impl MetalWorker {
     /// before it reads its own: its rows were picked on the device by that one's chain, so if that
     /// one failed, so does it. `None` for a step not behind one. Behind a different request is a
     /// broken pipeline, an error.
-    fn lead_of(&self, behind: bool, req_ids: &[String]) -> ExecutorResult<Option<Arc<InFlight>>> {
+    fn lead_of(
+        &self,
+        behind: bool,
+        req_ids: &[RequestId],
+    ) -> ExecutorResult<Option<Arc<InFlight>>> {
         match (behind, self.spec_tail.as_ref(), req_ids) {
             (false, _, _) => Ok(None),
             (true, Some(tail), [one]) if tail.req_id == *one => Ok(Some(Arc::clone(&tail.done))),
             (true, tail, ids) => Err(ExecutorError::WorkerExecution(format!(
                 "{ids:?}: a step behind a speculative one, but the step before it ran {}",
-                tail.map_or("none", |t| t.req_id.as_str())
+                tail.map_or_else(|| "none".to_string(), |t| t.req_id.to_string())
             ))),
         }
     }
@@ -2619,19 +2618,19 @@ impl MetalWorker {
         argmax: Arc<ArgmaxSlot>,
         // Its chain, and whether the step is behind the speculative one before it (`spec_tail`).
         (layout, chain, behind): (ChainLayout, Arc<ChainBuffer>, bool),
-        req_ids: &[String],
+        req_ids: &[RequestId],
         q_lens: &[usize],
     ) -> ExecutorResult<ModelRunnerOutput> {
-        let ([req_id], [rows]) = (req_ids, q_lens) else {
+        let (&[req_id], [rows]) = (req_ids, q_lens) else {
             return Err(ExecutorError::WorkerExecution(format!(
                 "a pipelined speculative step of {} requests",
                 req_ids.len()
             )));
         };
-        let lead = self.lead_of(behind, std::slice::from_ref(req_id))?;
+        let lead = self.lead_of(behind, &[req_id])?;
         let done = Arc::new(done);
         let spec = SpecFlight {
-            req_id: req_id.clone(),
+            req_id,
             first: 0,
             rows: *rows,
             k: layout.k,
@@ -2642,7 +2641,7 @@ impl MetalWorker {
         };
         self.input_batch.commit_in_flight_rows(req_id, *rows, *rows);
         self.spec_tail = Some(SpecTail {
-            req_id: req_id.clone(),
+            req_id,
             first: spec.first,
             argmax: Arc::clone(&argmax),
             chain: Arc::clone(&spec.chain),
@@ -2654,7 +2653,7 @@ impl MetalWorker {
             let (done, argmax, spec) = (Arc::clone(&done), Arc::clone(&argmax), spec.clone());
             Box::new(move || {
                 let (tokens, drafts) = spec.read(&done, &argmax).map_err(|e| e.to_string())?;
-                let drafts = std::collections::HashMap::from([(spec.req_id.clone(), drafts)]);
+                let drafts = std::collections::HashMap::from([(spec.req_id, drafts)]);
                 Ok((vec![tokens], drafts))
             })
         };
@@ -2667,7 +2666,7 @@ impl MetalWorker {
             lead: None,
         });
         Ok(ModelRunnerOutput::deferred_speculative(
-            vec![req_id.clone()],
+            vec![req_id],
             resolver,
         ))
     }
@@ -2696,18 +2695,18 @@ impl MetalWorker {
         };
         let mut rows = Vec::with_capacity(attn.num_reqs);
         let mut saved: Vec<(usize, u64)> = Vec::new();
-        for (i, (req_id, input)) in attn.req_ids.iter().zip(&prepared.req_inputs).enumerate() {
+        for (i, (&req_id, input)) in attn.req_ids.iter().zip(&prepared.req_inputs).enumerate() {
             let (before, q_len) = (attn.tokens_before[i] as u32, attn.q_lens[i] as u32);
             let drafts = input.spec_token_ids.len();
             let mut row = GdnRow {
                 refused: self.input_batch.refused(req_id),
-                ..GdnRow::new(recurrent_slot_key(req_id), drafts, before)
+                ..GdnRow::new(req_id, drafts, before)
             };
             if row.refused {
                 rows.push(row);
                 continue;
             }
-            if let Some(op) = ops.restores.iter().find(|op| op.req_id == *req_id) {
+            if let Some(op) = ops.restores.iter().find(|op| op.req_id == req_id) {
                 if op.position != before {
                     let at = op.position;
                     return Err(bad(format!(
@@ -2722,7 +2721,7 @@ impl MetalWorker {
                 }
                 row.restore = Some(slot(op)?);
             }
-            let saves = ops.saves.iter().filter(|op| op.req_id == *req_id);
+            let saves = ops.saves.iter().filter(|op| op.req_id == req_id);
             for (n, op) in saves.enumerate() {
                 let at = op.position;
                 let through = (at.checked_sub(before))
@@ -3256,7 +3255,7 @@ impl MetalWorker {
     fn prepare_gpu_sampler(
         &mut self,
         jobs: &[(usize, u32)],
-        req_ids: &[String],
+        req_ids: &[RequestId],
     ) -> ExecutorResult<scratchy_target_metal::sampling::PendingSampler> {
         // `vocab` is the lm_head logits width (== METAL_VOCAB_SIZE == config
         // vocab_size). Take it from the model so the sampler params assemble
@@ -5155,7 +5154,7 @@ struct Cycle {
 /// when it finishes. A slot's ring holds what its last request committed; a request reads only
 /// the positions it committed itself.
 struct RingSlots {
-    by_request: HashMap<String, u32>,
+    by_request: HashMap<RequestId, u32>,
     free: Vec<u32>,
 }
 
@@ -5167,17 +5166,17 @@ impl RingSlots {
         }
     }
 
-    fn of(&mut self, request: &str) -> Result<u32, String> {
-        if let Some(&slot) = self.by_request.get(request) {
+    fn of(&mut self, request: RequestId) -> Result<u32, String> {
+        if let Some(&slot) = self.by_request.get(&request) {
             return Ok(slot);
         }
         let slot = (self.free.pop()).ok_or("every DFlash2 ring slot is taken")?;
-        self.by_request.insert(request.to_owned(), slot);
+        self.by_request.insert(request, slot);
         Ok(slot)
     }
 
-    fn release(&mut self, request: &str) {
-        if let Some(slot) = self.by_request.remove(request) {
+    fn release(&mut self, request: RequestId) {
+        if let Some(slot) = self.by_request.remove(&request) {
             self.free.push(slot);
         }
     }
@@ -5193,7 +5192,7 @@ struct Dflash2 {
     rings: scratchy_target_metal::dflash2::DraftRingPool,
     slots: RingSlots,
     /// Each request's cycle: drafted by one step, verified by the next.
-    cycles: HashMap<String, Cycle>,
+    cycles: HashMap<RequestId, Cycle>,
     /// A captured row's bytes: the target's hidden state at each layer the drafter reads.
     captured_row_bytes: usize,
     /// The cycle's buffer ([`CycleLayout`](scratchy_target_metal::dflash2::CycleLayout)), grown to
@@ -5205,7 +5204,7 @@ struct Dflash2 {
     window: scratchy_target_metal::dflash2::WindowLayout,
     /// Each request's admission: where its prefill resumed and the positions it snapshots
     /// ([`SequenceContext`](::scratchy_serving_engine::spec_decode::block::SequenceContext)).
-    contexts: HashMap<String, (u32, Vec<u32>)>,
+    contexts: HashMap<RequestId, (u32, Vec<u32>)>,
     /// The prefix-cache snapshots' context windows; `None` without snapshots.
     snapshot_windows: Option<SnapshotWindows>,
 }
@@ -5239,7 +5238,7 @@ impl Dflash2 {
     /// The seed request `req_id`'s kernels draw its uniforms from (`dflash2::draft_uniform`): the
     /// request's own (Splash's `SamplingConfig::seed`), or one of its id when it sets none.
     fn seed(
-        req_id: &str,
+        req_id: RequestId,
         params: Option<&scratchy_core_common::SamplingParams>,
     ) -> scratchy_target_metal::dflash2::DraftSeed {
         let unseeded = || u64::from(scratchy_core_common::fnv_seed(req_id, 0));
@@ -5248,10 +5247,10 @@ impl Dflash2 {
     }
 
     /// What `req_id` holds of the worker's: its ring slot and its cycle.
-    fn release(&mut self, req_id: &str) {
+    fn release(&mut self, req_id: RequestId) {
         self.slots.release(req_id);
-        self.cycles.remove(req_id);
-        self.contexts.remove(req_id);
+        self.cycles.remove(&req_id);
+        self.contexts.remove(&req_id);
     }
 }
 
@@ -6092,7 +6091,7 @@ struct InFlightStep {
     done: Arc<InFlight>,
     argmax: Arc<ArgmaxSlot>,
     /// `(request, argmax row)` of each row that samples a token.
-    rows: Vec<(String, usize)>,
+    rows: Vec<(RequestId, usize)>,
     /// A speculative step's: its tokens are the drafts it keeps and the target's next.
     spec: Option<SpecFlight>,
     /// A step's behind a speculative one without a chain of its own: waited on before its tokens
@@ -6104,7 +6103,7 @@ struct InFlightStep {
 /// `first`, and its chain — the drafts its head made, how many of its own it kept.
 #[derive(Clone)]
 struct SpecFlight {
-    req_id: String,
+    req_id: RequestId,
     first: usize,
     rows: usize,
     k: usize,
@@ -6190,7 +6189,7 @@ impl std::fmt::Display for SpecReadError {
 /// What a step behind a speculative one in flight reads from it on the device: its target's token
 /// a row (`argmax`), the drafts its head made and how many of its own it kept (`chain`).
 struct SpecTail {
-    req_id: String,
+    req_id: RequestId,
     first: usize,
     argmax: Arc<ArgmaxSlot>,
     chain: Arc<ChainBuffer>,
@@ -7581,22 +7580,22 @@ impl Worker for MetalWorker {
         };
 
         // ── 1. Lifecycle: drop finished requests ──────────────────
-        for req_id in &scheduler_output.finished_req_ids {
-            self.prompt_logprobs_acc.remove(req_id);
-            self.annotation_buffers.remove(req_id);
-            self.reused_block_buffers.remove(req_id);
-            self.kv_cached_through.remove(req_id);
-            self.mm_data_buffers.remove(req_id);
-            self.sampling_params_map.remove(req_id);
-            self.seeded_rngs.remove(req_id);
+        for &req_id in &scheduler_output.finished_req_ids {
+            self.prompt_logprobs_acc.remove(&req_id);
+            self.annotation_buffers.remove(&req_id);
+            self.reused_block_buffers.remove(&req_id);
+            self.kv_cached_through.remove(&req_id);
+            self.mm_data_buffers.remove(&req_id);
+            self.sampling_params_map.remove(&req_id);
+            self.seeded_rngs.remove(&req_id);
             #[cfg(feature = "guided-decoding")]
-            self.grammar_states.remove(req_id);
+            self.grammar_states.remove(&req_id);
             // Recycle the request's GDN recurrent-state slot (hybrid
             // arches only). The slot's state is now stale; the next
             // request to claim it is flagged fresh so it zero-inits
             // rather than continuing from a finished sequence's state.
             if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
-                alloc.release(recurrent_slot_key(req_id));
+                alloc.release(req_id);
             }
             // Its DFlash2 ring slot, which the next request to take it overwrites from its first
             // position on.
@@ -7610,9 +7609,9 @@ impl Worker for MetalWorker {
             self.gdn_slot_allocator.as_mut(),
             &scheduler_output.preempted_req_ids,
         ) {
-            for req_id in preempted {
-                alloc.release(recurrent_slot_key(req_id));
-                self.kv_cached_through.remove(req_id);
+            for &req_id in preempted {
+                alloc.release(req_id);
+                self.kv_cached_through.remove(&req_id);
             }
         }
         // So does its drafter's: it gives back its ring slot and its cycle in flight (the scheduler
@@ -7622,14 +7621,14 @@ impl Worker for MetalWorker {
         if let (Some(d), Some(preempted)) =
             (self.dflash2.as_mut(), &scheduler_output.preempted_req_ids)
         {
-            for req_id in preempted {
+            for &req_id in preempted {
                 d.release(req_id);
             }
         }
         self.input_batch.update_states(scheduler_output);
         // A recompute over cached KV, from the request's (re)admission on.
         for op in &scheduler_output.recurrent_state.cached_kv {
-            (self.kv_cached_through).insert(op.req_id.clone(), op.through as usize);
+            (self.kv_cached_through).insert(op.req_id, op.through as usize);
         }
 
         // ── 2. Lifecycle: the per-request state beside the batch ──
@@ -7644,7 +7643,7 @@ impl Worker for MetalWorker {
             }
             if let Some(ref params) = new_req.sampling_params {
                 self.sampling_params_map
-                    .insert(new_req.req_id.clone(), params.clone());
+                    .insert(new_req.req_id, params.clone());
                 // Seeded sampling: a request with an explicit RNG seed gets a
                 // per-request StdRng so its `uniform_random` draws are
                 // reproducible across steps (unseeded requests derive the
@@ -7652,10 +7651,8 @@ impl Worker for MetalWorker {
                 // sample block).
                 if let Some(seed) = params.seed {
                     use rand::SeedableRng;
-                    self.seeded_rngs.insert(
-                        new_req.req_id.clone(),
-                        rand::rngs::StdRng::seed_from_u64(seed),
-                    );
+                    self.seeded_rngs
+                        .insert(new_req.req_id, rand::rngs::StdRng::seed_from_u64(seed));
                 }
                 // Constrained / guided decoding: build this request's grammar
                 // FSM up front so the very first sampled token is masked. The
@@ -7671,7 +7668,7 @@ impl Worker for MetalWorker {
                             factory,
                         ) {
                             Ok(guide) => {
-                                self.grammar_states.insert(new_req.req_id.clone(), guide);
+                                self.grammar_states.insert(new_req.req_id, guide);
                             }
                             Err(e) => {
                                 tracing::warn!(
@@ -7687,8 +7684,7 @@ impl Worker for MetalWorker {
             // Stash multimodal pixel data (first scheduling only) so the
             // vision tower runs on this request's first prefill step.
             if let Some(ref mm) = new_req.mm_data {
-                self.mm_data_buffers
-                    .insert(new_req.req_id.clone(), mm.clone());
+                self.mm_data_buffers.insert(new_req.req_id, mm.clone());
             }
             // Spans (rope-on-read): stash the per-block relocatable
             // annotations so execute_model can OR bit 31 into the
@@ -7706,14 +7702,13 @@ impl Worker for MetalWorker {
                     // "diverge" from; the reused block IS the source of truth.
                     // (Coherence validated end-to-end.) The earlier structural
                     // refusal here was over-conservative.
-                    self.annotation_buffers
-                        .insert(new_req.req_id.clone(), ann.clone());
+                    self.annotation_buffers.insert(new_req.req_id, ann.clone());
                 }
                 // Phase 2: reused-hit blocks whose KV the worker should NOT
                 // rewrite (the shared cached block already holds valid K).
                 if let Some(ref reused) = new_req.reused_block_idxs {
                     self.reused_block_buffers
-                        .insert(new_req.req_id.clone(), reused.iter().copied().collect());
+                        .insert(new_req.req_id, reused.iter().copied().collect());
                 }
             }
         }
@@ -8040,9 +8035,9 @@ impl Worker for MetalWorker {
         // after the step (`score_prompt_rows`).
         let scores_prompt: Vec<bool> = (0..num_reqs)
             .map(|i| {
-                let req_id = &attn.req_ids[i];
+                let req_id = attn.req_ids[i];
                 let start = attn.seq_lens[i] - attn.q_lens[i];
-                (self.sampling_params_map.get(req_id)).is_some_and(|p| p.prompt_logprobs.is_some())
+                (self.sampling_params_map.get(&req_id)).is_some_and(|p| p.prompt_logprobs.is_some())
                     && start < self.input_batch.prompt_len(req_id)
             })
             .collect();
@@ -8053,7 +8048,7 @@ impl Worker for MetalWorker {
             |i| !prepared.req_inputs[i].spec_token_ids.is_empty(),
         )
         .map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
-        let req_ids_in_order: Vec<String> = attn.req_ids.clone();
+        let req_ids_in_order: Vec<RequestId> = attn.req_ids.clone();
         let q_lens: Vec<usize> = attn.q_lens.clone();
 
         // ── Constrained / guided decoding: gather this step's grammar
@@ -8215,7 +8210,7 @@ impl Worker for MetalWorker {
             .map(|v| v.iter().map(|&b| b as u32).collect())
             .collect();
         let (prompt_lens, history_lens): (Vec<u32>, Vec<u32>) = (req_ids_in_order.iter())
-            .map(|r| {
+            .map(|&r| {
                 let (prompt, generated) = self.input_batch.history(r);
                 (prompt.len() as u32, (prompt.len() + generated.len()) as u32)
             })
@@ -8237,14 +8232,14 @@ impl Worker for MetalWorker {
         };
         let head_passes = match self.mtp_drafter {
             Some(drafter) if !scheduler_output.draft_req_ids.is_empty() => {
-                let history = |r: &str| {
+                let history = |r: RequestId| {
                     let (prompt, generated) = self.input_batch.history(r);
                     Some([prompt, generated].concat())
                 };
                 // A hybrid target keeps a drafting sequence's verify rows in a draft lane, held
                 // from here through the step that replays them.
-                let mut holds_draft_state = |r: &str| match self.gdn_slot_allocator.as_mut() {
-                    Some(alloc) => alloc.hold_lane(recurrent_slot_key(r)),
+                let mut holds_draft_state = |r: RequestId| match self.gdn_slot_allocator.as_mut() {
+                    Some(alloc) => alloc.hold_lane(r),
                     None => true,
                 };
                 drafter.passes(
@@ -8263,7 +8258,7 @@ impl Worker for MetalWorker {
         // `setDraftContextPlan`), whether or not this step drafts.
         if let Some(d) = self.dflash2.as_mut() {
             for op in &scheduler_output.recurrent_state.admissions {
-                (d.contexts).insert(op.req_id.clone(), (op.resume, op.save_points.clone()));
+                (d.contexts).insert(op.req_id, (op.resume, op.save_points.clone()));
             }
         }
         let block_step = match self.dflash2.as_mut() {
@@ -8274,7 +8269,7 @@ impl Worker for MetalWorker {
                 // A snapshot this step restores gives back its window only if its save took one;
                 // one this step saves takes its sequence's window only at a position the
                 // sequence's plan captures a window for.
-                let restored = |r: &str| {
+                let restored = |r: RequestId| {
                     (ops.restores.iter())
                         .any(|op| op.req_id == r && windows.is_some_and(|w| w.saved[op.slot]))
                 };
@@ -8290,10 +8285,10 @@ impl Worker for MetalWorker {
                     .collect();
                 let contexts: Vec<SequenceContext<'_>> = (req_ids_in_order.iter())
                     .zip(&saves)
-                    .map(|(r, saves)| {
+                    .map(|(&r, saves)| {
                         let (resume, save_points) = d
                             .contexts
-                            .get(r)
+                            .get(&r)
                             .map_or((0, &[][..]), |(at, p)| (*at, &p[..]));
                         SequenceContext {
                             resume,
@@ -8310,7 +8305,7 @@ impl Worker for MetalWorker {
                     Some(passes) => {
                         let mut slots_of = |steps: &[usize]| {
                             (steps.iter())
-                                .map(|&i| d.slots.of(&req_ids_in_order[i]))
+                                .map(|&i| d.slots.of(req_ids_in_order[i]))
                                 .collect::<Result<Vec<u32>, String>>()
                                 .map_err(ExecutorError::WorkerExecution)
                         };
@@ -8329,14 +8324,14 @@ impl Worker for MetalWorker {
                             .collect::<ExecutorResult<Vec<Vec<u32>>>>()?;
                         let lanes = (passes.block.as_ref()).map_or(&[][..], |b| &b.lanes[..]);
                         let block_slots = (lanes.iter())
-                            .map(|l| d.slots.of(&req_ids_in_order[l.step]))
+                            .map(|l| d.slots.of(req_ids_in_order[l.step]))
                             .collect::<Result<Vec<u32>, String>>()
                             .map_err(ExecutorError::WorkerExecution)?;
                         // The snapshots' windows: a restore's given back before its rebuild, a
                         // save's taken whole before the first commit, then its sequence's rows up
                         // to it after the commit that ends there (Splash `copyWindow` before the
                         // command, its window captures in it: Runtime.cpp:1570-1606, 2701-2709).
-                        let snapshot = |req: &str, at: Option<u32>, ring_slot: u32| {
+                        let snapshot = |req: RequestId, at: Option<u32>, ring_slot: u32| {
                             let from = windows.map_or(0, |w| w.from);
                             let restore = ops.restores.iter().find(|op| op.req_id == req);
                             let save = (ops.saves.iter())
@@ -8356,7 +8351,7 @@ impl Worker for MetalWorker {
                             })
                         };
                         let restores = (rebuild_steps.iter().zip(&restoring))
-                            .map(|(&i, &slot)| snapshot(&req_ids_in_order[i], None, slot))
+                            .map(|(&i, &slot)| snapshot(req_ids_in_order[i], None, slot))
                             .collect::<ExecutorResult<Vec<_>>>()?;
                         let window = d.drafter.window as u32;
                         let mut taken = Vec::new();
@@ -8364,7 +8359,7 @@ impl Worker for MetalWorker {
                         for commit in &passes.commits {
                             let mut after = Vec::new();
                             for &(i, at) in &commit.saves {
-                                let req = &req_ids_in_order[i];
+                                let req = req_ids_in_order[i];
                                 let ring_slot =
                                     (d.slots.of(req)).map_err(ExecutorError::WorkerExecution)?;
                                 let snapshot = snapshot(req, Some(at), ring_slot)?;
@@ -8399,8 +8394,8 @@ impl Worker for MetalWorker {
                             lane_params: Vec::new(),
                         };
                         for lane in lanes {
-                            let req_id = &req_ids_in_order[lane.step];
-                            let params = self.sampling_params_map.get(req_id);
+                            let req_id = req_ids_in_order[lane.step];
+                            let params = self.sampling_params_map.get(&req_id);
                             let generated = self.input_batch.history(req_id).1.len() as u32;
                             let remaining = (params.and_then(|p| p.max_tokens))
                                 .map_or(u32::MAX, |m| m.saturating_sub(generated))
@@ -8420,7 +8415,7 @@ impl Worker for MetalWorker {
                                 params.map(|p| p.top_p),
                             );
                             // The cycle this step verifies: drafted by the step before.
-                            let cycle = match (lane.drafts, d.cycles.remove(req_id)) {
+                            let cycle = match (lane.drafts, d.cycles.remove(&req_id)) {
                                 (0, _) => None,
                                 (_, Some(cycle)) => Some(cycle),
                                 (_, None) => {
@@ -8611,11 +8606,11 @@ impl Worker for MetalWorker {
         // generated one, `logprobs`' to score). The forward hands their final hidden states back.
         let mut prompt_rows: Vec<PromptRow> = Vec::new();
         for i in (0..num_reqs).filter(|&i| scores_prompt[i]) {
-            let req_id = &attn.req_ids[i];
+            let req_id = attn.req_ids[i];
             let start = attn.seq_lens[i] - attn.q_lens[i];
             let prompt_len = self.input_batch.prompt_len(req_id);
             if start == 0 {
-                self.prompt_logprobs_acc.remove(req_id);
+                self.prompt_logprobs_acc.remove(&req_id);
             }
             for j in 0..attn.q_lens[i] {
                 let position = start + j + 1;
@@ -9089,10 +9084,10 @@ impl Worker for MetalWorker {
                 return Ok(self.finish_fills(fills, output));
             }
             let mut rows = Vec::with_capacity(num_reqs);
-            for (i, req_id) in req_ids_in_order.iter().enumerate() {
+            for (i, &req_id) in req_ids_in_order.iter().enumerate() {
                 if prepared.req_inputs[i].emits_token {
                     self.input_batch.commit_in_flight(req_id, q_lens[i]);
-                    rows.push((req_id.clone(), sampled_rows.last_of(i)));
+                    rows.push((req_id, sampled_rows.last_of(i)));
                 } else {
                     self.input_batch.commit_step(req_id, &[], q_lens[i], false);
                 }
@@ -9111,7 +9106,7 @@ impl Worker for MetalWorker {
             );
             let rows: Vec<usize> = step.rows.iter().map(|&(_, row)| row).collect();
             let output = ModelRunnerOutput::deferred(
-                step.rows.iter().map(|(req_id, _)| req_id.clone()).collect(),
+                step.rows.iter().map(|&(req_id, _)| req_id).collect(),
                 Box::new(move || {
                     sampled(&done, lead.as_deref(), &argmax, rows.into_iter())
                         .map_err(|e| e.to_string())
@@ -9161,9 +9156,9 @@ impl Worker for MetalWorker {
                     num_tokens * hidden,
                 )
             };
-            let mut map: std::collections::HashMap<String, EmbeddingData> =
+            let mut map: std::collections::HashMap<RequestId, EmbeddingData> =
                 std::collections::HashMap::with_capacity(num_reqs);
-            for (i, req_id) in req_ids_in_order.iter().enumerate() {
+            for (i, &req_id) in req_ids_in_order.iter().enumerate() {
                 let req_slice = &prepared.req_inputs[i];
                 let rows = req_slice.token_count;
                 if rows == 0 {
@@ -9193,7 +9188,7 @@ impl Worker for MetalWorker {
                 } else {
                     EmbeddingData::Single(pooled.remove(0))
                 };
-                map.insert(req_id.clone(), data);
+                map.insert(req_id, data);
             }
             Some(map)
         } else {
@@ -9222,14 +9217,14 @@ impl Worker for MetalWorker {
                         .collect()
                 })
                 .unwrap_or_default();
-        let mut req_id_to_index: std::collections::HashMap<String, usize> =
+        let mut req_id_to_index: std::collections::HashMap<RequestId, usize> =
             std::collections::HashMap::with_capacity(num_reqs);
         // Non-greedy rows were computed + prepared (`fused_sample_jobs` /
         // `self.pending_sampler`) BEFORE the forward and sampled ON the forward
         // CB, which copied their tokens over the argmax at their rows.
-        for (i, req_id) in req_ids_in_order.iter().enumerate() {
+        for (i, &req_id) in req_ids_in_order.iter().enumerate() {
             let req_slice = &prepared.req_inputs[i];
-            req_id_to_index.insert(req_id.clone(), i);
+            req_id_to_index.insert(req_id, i);
             // Intermediate chunk: the chunk stops short of the end of the
             // request's history (a prefill chunk, or a resume re-prefilling
             // what it had generated — `emits_token` false). Such a chunk
@@ -9282,11 +9277,7 @@ impl Worker for MetalWorker {
                     }
                 };
                 if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
-                    alloc.verified(
-                        recurrent_slot_key(req_id),
-                        num_accepted_drafts,
-                        req_slice.spec_token_ids.len(),
-                    );
+                    alloc.verified(req_id, num_accepted_drafts, req_slice.spec_token_ids.len());
                 }
                 sampled_token_ids.push(accepted_tokens);
                 was_spec_decode.push(true);
@@ -9326,7 +9317,7 @@ impl Worker for MetalWorker {
         // chunk and the on-GPU sampler's penalties read; appending AFTER
         // sampling means a step's penalty is based on tokens generated
         // strictly before it (standard vLLM behavior).
-        for (i, req_id) in req_ids_in_order.iter().enumerate() {
+        for (i, &req_id) in req_ids_in_order.iter().enumerate() {
             let q_len = q_lens[i];
             self.input_batch
                 .commit_step(req_id, &sampled_token_ids[i], q_len, was_spec_decode[i]);
@@ -9341,15 +9332,15 @@ impl Worker for MetalWorker {
         // module docs).
         let draft_token_ids = match (self.mtp_drafter, head_passes.as_ref()) {
             (Some(drafter), Some(passes)) => {
-                let history: std::collections::HashMap<String, Vec<u32>> = (scheduler_output)
+                let history: std::collections::HashMap<RequestId, Vec<u32>> = (scheduler_output)
                     .draft_req_ids
                     .iter()
-                    .map(|r| {
+                    .map(|&r| {
                         let (prompt, generated) = self.input_batch.history(r);
-                        (r.clone(), [prompt, generated].concat())
+                        (r, [prompt, generated].concat())
                     })
                     .collect();
-                let history = |r: &str| history.get(r).cloned();
+                let history = |r: RequestId| history.get(&r).cloned();
                 let drafts = (passes.drafting.as_ref()).map(|Drafting { chain, .. }| {
                     let picked = &picked_drafts;
                     drafter.drafts(chain, picked, &step_rows, &sampled_token_ids, &history)
@@ -9370,7 +9361,7 @@ impl Worker for MetalWorker {
                                 candidates: head_outcome.candidates[span(candidates)].to_vec(),
                                 q_probs: head_outcome.q_probs[span(candidates)].to_vec(),
                             };
-                            d.cycles.insert(req_ids_in_order[l.step].clone(), cycle);
+                            d.cycles.insert(req_ids_in_order[l.step], cycle);
                         }
                         let rows = &head_outcome.verify_rows;
                         d.drafter
@@ -9439,7 +9430,7 @@ impl Worker for MetalWorker {
         let prompt_logprobs_dict = (0..num_reqs)
             .filter(|&i| scores_prompt[i] && prepared.req_inputs[i].emits_token)
             .map(|i| {
-                let req_id = req_ids_in_order[i].clone();
+                let req_id = req_ids_in_order[i];
                 let scored = self.prompt_logprobs_acc.remove(&req_id).unwrap_or_default();
                 (req_id, scored)
             })

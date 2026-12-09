@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use scratchy_core_common::SamplingParams;
+use scratchy_core_common::{RequestId, SamplingParams};
 use scratchy_serving_engine::worker_factory::WorkerFactory;
 use scratchy_state_decoder_gdn::slots::{GdnRow, GdnSlotAllocator};
 use scratchy_target_cuda::tape::{ArenaOffset, ArenaSpan, KvClass, KvTape};
@@ -100,18 +100,16 @@ fn the_block_table_is_the_schedulers_ids_as_u32() {
 
 #[test]
 fn one_request_per_step() {
-    let none: HashMap<String, usize> = [("a".to_string(), 0)].into();
+    let [a, b] = ["a", "b"].map(RequestId::named);
+    let none: HashMap<RequestId, usize> = [(a, 0)].into();
     assert_eq!(scheduled_request(&none), Ok(None));
-    let one: HashMap<String, usize> = [("a".to_string(), 0), ("b".to_string(), 7)].into();
-    assert_eq!(scheduled_request(&one), Ok(Some(("b", 7))));
-    let two: HashMap<String, usize> = [("b".to_string(), 1), ("a".to_string(), 3)].into();
+    let one: HashMap<RequestId, usize> = [(a, 0), (b, 7)].into();
+    assert_eq!(scheduled_request(&one), Ok(Some((b, 7))));
+    let two: HashMap<RequestId, usize> = [(b, 1), (a, 3)].into();
     let e = scheduled_request(&two).unwrap_err();
-    assert_eq!(
-        e,
-        PlanError::ManyRequests {
-            req_ids: vec!["a".into(), "b".into()]
-        }
-    );
+    let mut both = vec![a, b];
+    both.sort();
+    assert_eq!(e, PlanError::ManyRequests { req_ids: both });
     let msg = e.to_string();
     assert!(
         msg.contains("one sequence per step") && msg.contains("max_num_seqs is 1"),
@@ -359,6 +357,7 @@ struct Planned {
 /// of 4096, through the shared GDN slot allocator, as the worker plans each step.
 fn plan_request(prompt: usize, decodes: usize) -> Vec<Planned> {
     let mut gdn = GdnSlotAllocator::new(1, None);
+    let id = RequestId::mint();
     let mut chunks = Vec::new();
     let mut start = 0;
     while start < prompt {
@@ -383,7 +382,7 @@ fn plan_request(prompt: usize, decodes: usize) -> Vec<Planned> {
             .unwrap();
             assert_eq!(ids.len(), bucket_m as usize);
             assert_eq!(positions[0], start as u32);
-            let (_, codes) = gdn.step([GdnRow::new(42, 0, start as u32)]).unwrap();
+            let (_, codes) = gdn.step([GdnRow::new(id, 0, start as u32)]).unwrap();
             Planned {
                 bucket_m,
                 fresh: gdn_fresh(codes[0], start as u32).unwrap(),
@@ -437,7 +436,8 @@ fn a_prompt_one_past_the_largest_bucket_ends_on_a_one_token_chunk() {
 #[test]
 fn a_gdn_start_other_than_fresh_at_zero_is_refused() {
     let mut gdn = GdnSlotAllocator::new(1, None);
-    let (_, codes) = gdn.step([GdnRow::new(1, 0, 0)]).unwrap();
+    let id = RequestId::mint();
+    let (_, codes) = gdn.step([GdnRow::new(id, 0, 0)]).unwrap();
     assert_eq!(gdn_fresh(codes[0], 0), Ok(true));
     assert_eq!(
         gdn_fresh(codes[0], 5),
@@ -446,7 +446,7 @@ fn a_gdn_start_other_than_fresh_at_zero_is_refused() {
             code: codes[0]
         })
     );
-    let (_, codes) = gdn.step([GdnRow::new(1, 0, 5)]).unwrap();
+    let (_, codes) = gdn.step([GdnRow::new(id, 0, 5)]).unwrap();
     assert_eq!(gdn_fresh(codes[0], 5), Ok(false));
     assert!(gdn_fresh(codes[0], 0).is_err());
 }

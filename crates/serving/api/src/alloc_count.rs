@@ -58,7 +58,7 @@ pub(crate) fn allocations<R>(f: impl FnOnce() -> R) -> (R, u64) {
 #[cfg(test)]
 mod tests {
     use super::allocations;
-    use scratchy_core_common::{KvBlockTokens, Request, SamplingParams};
+    use scratchy_core_common::{KvBlockTokens, Request, RequestId, SamplingParams};
     use scratchy_core_config::{SchedulerConfig, SchedulerPolicy};
     use scratchy_serving_engine::engine_core::{EngineCore, EngineCoreConfig};
     use scratchy_serving_engine::executor::NoopExecutor;
@@ -91,14 +91,14 @@ mod tests {
             hybrid_kv: None,
         };
         let mut engine = EngineCore::new(config, Box::new(NoopExecutor::new(1024)));
-        for i in 0..BATCH {
+        for _ in 0..BATCH {
             let params = SamplingParams {
                 max_tokens: Some(1000),
                 ..Default::default()
             };
             let prompt = (0..10).collect();
             engine.add_request(Request::new(
-                format!("req-{i}"),
+                RequestId::mint(),
                 prompt,
                 params,
                 0.0,
@@ -111,9 +111,9 @@ mod tests {
     }
 
     /// A steady decode step's `finalize_step` allocates the outputs it hands its client — one
-    /// list, and each request's id and new tokens — and nothing else but its requests' own growing
-    /// histories, which double: on the steps where they do, every request of the batch grows at
-    /// once (#1269).
+    /// list, and each request's new tokens (a request's id is a `Copy` value, never a heap string)
+    /// — and nothing else but its requests' own growing histories, which double: on the steps where
+    /// they do, every request of the batch grows at once (#1269).
     #[test]
     fn a_decode_step_finalizes_into_its_outputs_alone() {
         let mut engine = engine();
@@ -127,7 +127,7 @@ mod tests {
         for _ in 0..4 {
             step(&mut engine);
         }
-        let outputs = (1 + 2 * BATCH) as u64;
+        let outputs = (1 + BATCH) as u64;
         let steps: Vec<u64> = (0..64)
             .map(|_| {
                 let (step_outputs, n) = step(&mut engine);

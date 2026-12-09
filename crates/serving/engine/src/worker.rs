@@ -500,8 +500,8 @@ impl Worker for NoopWorker {
     ) -> ExecutorResult<ModelRunnerOutput> {
         let mut token_map = HashMap::new();
 
-        for req_id in scheduler_output.num_scheduled_tokens.keys() {
-            token_map.insert(req_id.clone(), vec![self.next_token_id]);
+        for &req_id in scheduler_output.num_scheduled_tokens.keys() {
+            token_map.insert(req_id, vec![self.next_token_id]);
             self.next_token_id += 1;
         }
 
@@ -537,6 +537,7 @@ impl Worker for NoopWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scratchy_core_common::RequestId;
 
     /// A worker that answers an unset `--max-num-seqs` with a fixed width
     /// and tracks what `align_max_num_seqs` told it — the shape a budget-sized worker
@@ -684,9 +685,10 @@ mod tests {
         let mut worker = NoopWorker::with_defaults(1024);
         worker.init_device().unwrap();
 
+        let (r1, r2) = (RequestId::mint(), RequestId::mint());
         let mut num_scheduled = HashMap::new();
-        num_scheduled.insert("req-1".to_string(), 50);
-        num_scheduled.insert("req-2".to_string(), 30);
+        num_scheduled.insert(r1, 50);
+        num_scheduled.insert(r2, 30);
 
         let sched_output = SchedulerOutput {
             num_scheduled_tokens: num_scheduled,
@@ -697,8 +699,8 @@ mod tests {
         let output = worker.execute_model(&sched_output).unwrap();
         assert_eq!(output.num_requests(), 2);
 
-        let t1 = output.get_tokens("req-1").unwrap();
-        let t2 = output.get_tokens("req-2").unwrap();
+        let t1 = output.get_tokens(r1).unwrap();
+        let t2 = output.get_tokens(r2).unwrap();
         assert_eq!(t1.len(), 1);
         assert_eq!(t2.len(), 1);
         // Tokens should be different.
@@ -710,8 +712,9 @@ mod tests {
         let mut worker = NoopWorker::with_defaults(1024);
         worker.init_device().unwrap();
 
+        let r1 = RequestId::mint();
         let mut num_scheduled = HashMap::new();
-        num_scheduled.insert("req-1".to_string(), 10);
+        num_scheduled.insert(r1, 10);
 
         let sched_output = SchedulerOutput {
             num_scheduled_tokens: num_scheduled,
@@ -723,8 +726,8 @@ mod tests {
         let out2 = worker.execute_model(&sched_output).unwrap();
 
         // Token IDs should increment.
-        let t1 = out1.get_tokens("req-1").unwrap()[0];
-        let t2 = out2.get_tokens("req-1").unwrap()[0];
+        let t1 = out1.get_tokens(r1).unwrap()[0];
+        let t2 = out2.get_tokens(r1).unwrap()[0];
         assert_eq!(t2, t1 + 1);
     }
 

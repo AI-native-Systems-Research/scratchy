@@ -30,6 +30,8 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::{Span, error, info};
 
+use scratchy_core_common::RequestId;
+
 use crate::engine::{AsyncEngine, StreamDelta, StreamUsage};
 use crate::error::ApiJson;
 use crate::protocol;
@@ -916,7 +918,7 @@ struct UsageTotals {
 
 /// Build an SSE stream for chat completions.
 fn stream_chat_response(
-    request_id: String,
+    request_id: RequestId,
     model: String,
     rx: tokio::sync::mpsc::UnboundedReceiver<StreamDelta>,
     include_usage: bool,
@@ -1056,14 +1058,13 @@ fn stream_chat_response(
 
 /// Build an SSE stream for text completions.
 fn stream_completion_response(
-    request_id: String,
+    request_id: RequestId,
     model: String,
     rx: tokio::sync::mpsc::UnboundedReceiver<StreamDelta>,
     include_usage: bool,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let usage = Arc::new(ChoiceUsage::default());
     let recorder = usage.clone();
-    let req_id = request_id.clone();
     let usage_chunk = include_usage.then(|| {
         let (id, model) = (format!("cmpl-{}", request_id), model.clone());
         move || {
@@ -1082,7 +1083,7 @@ fn stream_completion_response(
         let text = delta.text.unwrap_or_default();
 
         let chunk = protocol::CompletionStreamResponse::new(
-            format!("cmpl-{}", req_id),
+            format!("cmpl-{}", request_id),
             model.clone(),
             vec![protocol::CompletionResponseStreamChoice {
                 index: delta.index,
@@ -2282,7 +2283,8 @@ mod tests {
     #[tokio::test]
     async fn test_completion_stream_events() {
         let deltas: Vec<_> = completion_stream_events(false).await;
-        assert!(deltas.iter().all(|e| e["id"] == "cmpl-r"
+        let id = format!("cmpl-{}", RequestId::named("r"));
+        assert!(deltas.iter().all(|e| e["id"] == id.as_str()
             && e["object"] == "text_completion"
             && e["model"] == "m"
             && e.get("usage").is_none()));
@@ -2304,7 +2306,7 @@ mod tests {
         assert_eq!(
             *usage,
             serde_json::json!({
-                "id": "cmpl-r",
+                "id": id,
                 "object": "text_completion",
                 "model": "m",
                 "choices": [],

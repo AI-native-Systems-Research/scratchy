@@ -23,6 +23,8 @@
 
 use std::collections::HashMap;
 
+use scratchy_core_common::RequestId;
+
 use super::backend::{ForwardArgmaxRequest, KvPoolHandle, ModelHandle, SpecDecodeBackend};
 use super::{DraftModelProposerConfig, NgramProposer};
 
@@ -60,7 +62,7 @@ pub struct DraftSeedInputs {
     pub max_seqlen_k: usize,
     pub num_tokens: usize,
 
-    pub req_ids: Vec<String>,
+    pub req_ids: Vec<RequestId>,
     pub block_ids: Vec<Vec<u32>>,
     pub tokens_before: Vec<usize>,
     pub q_lens: Vec<usize>,
@@ -154,17 +156,17 @@ impl Sampled {
 pub struct ProposerStepCtx<'a> {
     /// Request IDs scheduled this step (the keys of
     /// `SchedulerOutput::num_scheduled_tokens`).
-    pub scheduled_req_ids: &'a [&'a str],
+    pub scheduled_req_ids: &'a [RequestId],
     /// Closure to fetch a request's full token history (prompt +
     /// accepted output so far). Returns `None` if the request is gone
     /// from the scheduler or has no tokens yet — proposer skips it.
     /// Boxed-as-closure rather than a generic so the trait stays
     /// object-safe.
-    pub get_all_tokens: &'a dyn Fn(&str) -> Option<Vec<u32>>,
+    pub get_all_tokens: &'a dyn Fn(RequestId) -> Option<Vec<u32>>,
     /// Worker-side drafts (from `ModelRunnerOutput.draft_token_ids`).
     /// `None` when the worker didn't run a draft chain this step.
     /// [`DraftModelProposer`] reads this; [`NgramProposer`] ignores it.
-    pub worker_drafts: Option<&'a HashMap<String, Vec<u32>>>,
+    pub worker_drafts: Option<&'a HashMap<RequestId, Vec<u32>>>,
     /// Mutable handle to the GPU backend, for proposers that need to
     /// issue forward+argmax calls (e.g. [`DraftModelProposer`] runs
     /// the lockstep prefill + K-step chain through it). `None` when
@@ -184,7 +186,7 @@ pub struct ProposerStepCtx<'a> {
     /// row — argmax, or sampled for a sampled request — equals it: rejection sampling of one-token
     /// drafts. A request whose sampling reads its token history (penalties) runs undrafted: a
     /// verify row's history would need the drafts before it.
-    pub takes_drafts: &'a dyn Fn(&str) -> bool,
+    pub takes_drafts: &'a dyn Fn(RequestId) -> bool,
 }
 
 /// Single-step speculative-decoding proposer interface.
@@ -203,8 +205,8 @@ pub trait Proposer {
     fn plan(
         &mut self,
         _sched: &scratchy_serving_scheduler::scheduler::output::SchedulerOutput,
-        _takes_drafts: &dyn Fn(&str) -> bool,
-    ) -> std::collections::HashSet<String> {
+        _takes_drafts: &dyn Fn(RequestId) -> bool,
+    ) -> std::collections::HashSet<RequestId> {
         std::collections::HashSet::new()
     }
 
@@ -215,11 +217,11 @@ pub trait Proposer {
         None
     }
 
-    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>) -> HashMap<String, Vec<u32>>;
+    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>) -> HashMap<RequestId, Vec<u32>>;
 }
 
 impl Proposer for NgramProposer {
-    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>) -> HashMap<String, Vec<u32>> {
+    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>) -> HashMap<RequestId, Vec<u32>> {
         let mut out = HashMap::with_capacity(ctx.scheduled_req_ids.len());
         for &req_id in ctx.scheduled_req_ids {
             let Some(history) = (ctx.get_all_tokens)(req_id) else {
@@ -230,7 +232,7 @@ impl Proposer for NgramProposer {
             }
             let drafts = self.propose(&history);
             if !drafts.is_empty() {
-                out.insert(req_id.to_string(), drafts);
+                out.insert(req_id, drafts);
             }
         }
         out
@@ -295,7 +297,7 @@ impl DraftModelProposer {
         backend: &mut dyn SpecDecodeBackend,
         k: usize,
         num_reqs: usize,
-    ) -> HashMap<String, Vec<u32>> {
+    ) -> HashMap<RequestId, Vec<u32>> {
         // ── 1. Lockstep prefill — draft KV mirrors target KV.
         // Skipped if the worker already ran it async on draft_queue
         // (parallel with target verify) and awaited completion.
@@ -348,7 +350,7 @@ impl DraftModelProposer {
         sampled: &[Sampled],
         backend: &mut dyn SpecDecodeBackend,
         k: usize,
-    ) -> HashMap<String, Vec<u32>> {
+    ) -> HashMap<RequestId, Vec<u32>> {
         let num_reqs = seed.req_ids.len();
 
         // ── 2. K decode steps on the draft.
@@ -363,10 +365,10 @@ impl DraftModelProposer {
                 seed.tokens_before[i] + advance
             })
             .collect();
-        let mut drafts: HashMap<String, Vec<u32>> = seed
+        let mut drafts: HashMap<RequestId, Vec<u32>> = seed
             .req_ids
             .iter()
-            .map(|rid| (rid.clone(), Vec::with_capacity(k)))
+            .map(|&rid| (rid, Vec::with_capacity(k)))
             .collect();
 
         let step_cu_seqlens: Vec<u32> = (0..=(num_reqs as u32)).collect();
@@ -573,7 +575,7 @@ impl DraftModelProposer {
 }
 
 impl Proposer for DraftModelProposer {
-    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>) -> HashMap<String, Vec<u32>> {
+    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>) -> HashMap<RequestId, Vec<u32>> {
         let Some(seed) = ctx.draft_seed else {
             return HashMap::new();
         };
@@ -668,7 +670,7 @@ mod tests {
             max_seqlen_q: 4,
             max_seqlen_k: 21,
             num_tokens: 6,
-            req_ids: ["a", "b", "c"].map(String::from).to_vec(),
+            req_ids: ["a", "b", "c"].map(RequestId::named).to_vec(),
             block_ids: vec![vec![100, 101], vec![200, 201], vec![300, 301]],
             tokens_before: vec![10, 0, 20],
             q_lens: vec![1, 4, 1],
@@ -682,7 +684,7 @@ mod tests {
 
     /// The drafts for `sampled` (index-wise with [`seed`]'s requests), and the forwards the draft
     /// ran for them.
-    fn propose(sampled: &[Vec<u32>]) -> (HashMap<String, Vec<u32>>, Vec<Forward>) {
+    fn propose(sampled: &[Vec<u32>]) -> (HashMap<RequestId, Vec<u32>>, Vec<Forward>) {
         let mut proposer = DraftModelProposer::new(DraftModelProposerConfig {
             model: "draft".into(),
             num_speculative_tokens: 2,
@@ -692,7 +694,7 @@ mod tests {
         let seed = seed();
         let mut draft = Draft::default();
         let drafts = proposer.propose_for_step(&mut ProposerStepCtx {
-            scheduled_req_ids: &["a", "b", "c"],
+            scheduled_req_ids: &["a", "b", "c"].map(RequestId::named),
             get_all_tokens: &|_| None,
             worker_drafts: None,
             backend: Some(&mut draft),

@@ -106,3 +106,5 @@ rcgen = { workspace = true }
 reqwest = { workspace = true }
 tempfile = { workspace = true }
 scratchy-serving-transport = { workspace = true }
+# `RequestId::named`: the tests name their requests.
+scratchy-core-common = { workspace = true, features = ["test-support"] }

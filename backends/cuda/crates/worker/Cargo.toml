@@ -31,7 +31,7 @@ scratchy-target-cuda = { path = "../cuda" }
 # `CudaModelEntry` rows they submit.
 scratchy-target-cuda-models = { path = "../models" }
 # The traits this crate implements (`Worker`, `WorkerFactory`), the shared per-request store
-# (`InputBatch`) and the GDN slot key: all below the target crates, so a backend can register.
+# (`InputBatch`): all below the target crates, so a backend can register.
 scratchy-serving-engine = { workspace = true }
 scratchy-serving-scheduler = { workspace = true }
 scratchy-core-common = { workspace = true }
@@ -44,6 +44,10 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 # The checkpoint's `quantization_config`, read as the raw JSON `HfModelConfig` keeps (`plan`).
 serde_json = { workspace = true }
+
+[dev-dependencies]
+# `RequestId::named`: the tests name their requests.
+scratchy-core-common = { workspace = true, features = ["test-support"] }
 
 # The device argmax against `plan::greedy_token`, bit for bit (W7): an H100 test.
 [[test]]

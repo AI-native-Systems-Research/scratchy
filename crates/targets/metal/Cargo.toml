@@ -107,6 +107,8 @@ serde_json = "1.0"
 # bf16 safetensors fixture and loads it through the real metal loader.
 half = { workspace = true }
 safetensors = { workspace = true }
+# `RequestId::named`: the tests name their requests.
+scratchy-core-common = { workspace = true, features = ["test-support"] }
 
 # build.rs uses only `xcrun` via std::process::Command — no crate
 # dependencies needed.

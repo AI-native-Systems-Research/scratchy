@@ -33,6 +33,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use scratchy_core_common::RequestId;
+
 use super::backend::ForwardArgmaxRequest;
 use super::draft_context::{DraftContextError, DraftContextPlan};
 use super::mtp::{DraftBudget, StepRows};
@@ -287,7 +289,7 @@ impl BlockDrafter {
     pub fn passes(
         &self,
         step: &StepRows<'_>,
-        plan: &HashSet<String>,
+        plan: &HashSet<RequestId>,
         contexts: &[SequenceContext<'_>],
     ) -> Result<Option<BlockPasses>, DraftContextError> {
         let seqs: Vec<usize> = (0..step.req_ids.len())
@@ -454,7 +456,7 @@ impl BlockDrafter {
         verify_rows: &[u32],
         step: &StepRows<'_>,
         produced: &[Vec<u32>],
-    ) -> HashMap<String, Vec<u32>> {
+    ) -> HashMap<RequestId, Vec<u32>> {
         let k = self.budget.drafts;
         (block.lanes.iter().enumerate())
             .filter(|(_, l)| !produced[l.step].is_empty())
@@ -466,7 +468,7 @@ impl BlockDrafter {
                     step.req_ids[l.step],
                     l.position + l.drafts
                 );
-                (step.req_ids[l.step].clone(), d)
+                (step.req_ids[l.step], d)
             })
             .collect()
     }
@@ -488,7 +490,7 @@ mod tests {
     };
 
     struct Step {
-        req_ids: Vec<String>,
+        req_ids: Vec<RequestId>,
         input_ids: Vec<u32>,
         positions: Vec<u32>,
         cu: Vec<u32>,
@@ -516,8 +518,8 @@ mod tests {
         }
     }
 
-    fn plan(ids: &[&str]) -> HashSet<String> {
-        ids.iter().map(|s| s.to_string()).collect()
+    fn plan(ids: &[&str]) -> HashSet<RequestId> {
+        ids.iter().map(|&s| RequestId::named(s)).collect()
     }
 
     /// A sequence verifying its block at positions 40..=47 (its anchor 500, drafts 501..=507)
@@ -553,16 +555,16 @@ mod tests {
         assert_eq!(block.cu_seqlens_q, [0, 8]);
         let proposals: Vec<u32> = (900..907).collect();
         let drafts = DRAFTER.drafts(&block, &proposals, &[8], &step.rows(), &[vec![1]]);
-        assert_eq!(drafts["a"], proposals);
+        assert_eq!(drafts[&RequestId::named("a")], proposals);
         let budgeted = DRAFTER.drafts(&block, &proposals, &[3], &step.rows(), &[vec![1]]);
         assert_eq!(
-            budgeted["a"],
+            budgeted[&RequestId::named("a")],
             [900, 901],
             "a verify of 3 rows checks 2 proposals"
         );
         let anchor = DRAFTER.drafts(&block, &proposals, &[1], &step.rows(), &[vec![1]]);
         assert!(
-            anchor["a"].is_empty(),
+            anchor[&RequestId::named("a")].is_empty(),
             "a verify of its anchor alone checks none"
         );
         let chunk = DRAFTER.drafts(&block, &proposals, &[8], &step.rows(), &[vec![]]);
@@ -708,7 +710,7 @@ mod tests {
             block.positions,
             [(31..39).collect::<Vec<_>>(), (13..21).collect()].concat()
         );
-        let five: Vec<String> = (0..5).map(|i| format!("s{i}")).collect();
+        let five: Vec<RequestId> = (0..5).map(|_| RequestId::mint()).collect();
         let wide = Step {
             req_ids: five.clone(),
             input_ids: vec![7; 5],
@@ -717,10 +719,9 @@ mod tests {
             history: vec![31; 5],
             sampled: SampledRows::of(&[0, 1, 2, 3, 4, 5], |_| false).expect("rows"),
         };
-        let ids: Vec<&str> = five.iter().map(String::as_str).collect();
         assert_eq!(
             (DRAFTER
-                .passes(&wide.rows(), &plan(&ids), &[])
+                .passes(&wide.rows(), &five.iter().copied().collect(), &[])
                 .expect("a valid plan"))
             .and_then(|p| p.block),
             None,

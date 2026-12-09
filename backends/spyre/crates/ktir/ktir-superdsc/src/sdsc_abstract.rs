@@ -2712,8 +2712,10 @@ impl<S: AsRef<[RotSign]>> SinTable<S> {
     /// ⭐ `sin'`'S ONE LAW, over any row-major buffer of whole heads of the table's own width (one
     /// head after another, row after row): every stick of every head times its sign. A plain table
     /// is left as it is. Every stager — the card's, the emulator's, the bake's numeric gate — calls
-    /// this and nothing else, and none of them states a head width: the table carries it.
-    pub fn sign_heads(&self, buf: &mut [f32]) {
+    /// this and nothing else, and none of them states a head width: the table carries it. The
+    /// values are any that negate (an f32, or a value already in the card's own fp16, whose sign
+    /// is its own bit).
+    pub fn sign_heads<V: Copy + core::ops::Neg<Output = V>>(&self, buf: &mut [V]) {
         let SinTable::Signed(t) = self else {
             return;
         };

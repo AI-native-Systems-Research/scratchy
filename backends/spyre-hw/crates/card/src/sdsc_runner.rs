@@ -11,12 +11,12 @@
 //! caller: the worker routes every sendnn bundle to `SuperDsc`. Under `sendnn` the only bundle that
 //! runs is the dxp-compiled SuperDSC bundle.
 
-/// The worker's [`LaunchEnd`] machinery names which suffix a forward launches by this enum's
-/// path through this module — re-exported, never restated.
-pub use crate::superdsc_exec::SuffixLaunch;
 use crate::superdsc_exec::{
     DeferredRead, Executor, ForwardLatch, KvDim, NewTokens, PoolPages, SegIdx, SeqPos, Vocab,
 };
+/// The worker's [`LaunchEnd`] machinery names which suffix a forward launches, and how its step
+/// reaches the card, by these enums' paths through this module — re-exported, never restated.
+pub use crate::superdsc_exec::{StepForm, SuffixLaunch};
 use anyhow::{Result, anyhow};
 use tracing::debug;
 
@@ -27,19 +27,20 @@ use ktir_superdsc::collective::{PerRank, Rank};
 /// once for the whole world into the step stage ([`crate::step_stage::StepStage`]):
 /// * `tables` — the host kernels' tables (embedding rows, rotary tables, the mask stack), each
 ///   written in the card's own fp16 ([`scratchy_target_spyre::forward_tape::CardTable`]);
-/// * `f32` — the constants, narrowed to SEN169 at the pack;
 /// * `f16` — IEEE-f16 bytes, re-encoded to SEN169 at the pack;
-/// * `i32` — the index tables, RAW LE words, copied verbatim;
+/// * `i32` — the index tables, RAW LE words laid by their law, verbatim;
 /// * `seeds` — the chained head's seeds, the one input NOT the same on every card: rank `r` sends
 ///   the words of ITS OWN vocabulary block ([`scratchy_target_spyre::forward_tape::ChainSeed::words`]).
 pub struct StepBinds<'s, 't> {
     pub tables: &'s [(
         scratchy_target_spyre::bundle_code::PlaceId,
-        Box<dyn scratchy_target_spyre::forward_tape::CardTable + 't>,
+        scratchy_target_spyre::forward_tape::HostTable<'t>,
     )],
-    pub f32: &'s [scratchy_target_spyre::wiring::Bind],
     pub f16: &'s [(scratchy_target_spyre::bundle_code::PlaceId, Vec<u8>)],
-    pub i32: &'s [(scratchy_target_spyre::bundle_code::PlaceId, Vec<u8>)],
+    pub i32: &'s [(
+        scratchy_target_spyre::bundle_code::PlaceId,
+        &'t dyn scratchy_target_spyre::forward_tape::WordTable,
+    )],
     pub seeds: &'s [(
         scratchy_target_spyre::bundle_code::PlaceId,
         scratchy_target_spyre::forward_tape::ChainSeed,
@@ -52,7 +53,7 @@ pub struct StepBinds<'s, 't> {
 /// step's inputs identically — one bundle, SPMD), each card's own for its seed. One body, so a
 /// new channel or a new guard cannot land on one step shape and skip the other.
 ///
-/// ⛔ An index table and a seed ride [`StepSource::Raw`] / [`StepSource::Words`], NEVER the fp16
+/// ⛔ An index table and a seed ride [`StepSource::Index`] / [`StepSource::Words`], NEVER the fp16
 /// re-encode: `ieee_to_sen_bytes` reads each 4-byte index entry as two fp16 values and rewrites
 /// both — turning block 37 into a different, valid, arbitrary block.
 fn pack_binds<T: ktir_superdsc::collective::Tp>(
@@ -78,10 +79,9 @@ fn pack_binds<T: ktir_superdsc::collective::Tp>(
     let every = b
         .tables
         .iter()
-        .map(|(id, t)| (*id, StepSource::Table(&**t)))
-        .chain(b.f32.iter().map(|(id, v)| (*id, StepSource::F32(&v[..]))))
+        .map(|(id, t)| (*id, StepSource::Table(t)))
         .chain(b.f16.iter().map(|(id, v)| (*id, StepSource::F16(v))))
-        .chain(b.i32.iter().map(|(id, v)| (*id, StepSource::Raw(v))))
+        .chain(b.i32.iter().map(|&(id, v)| (id, StepSource::Index(v))))
         .map(|(id, src)| (lead, id, src, Seat::Every));
     let own = seeds
         .iter()
@@ -98,14 +98,16 @@ fn pack_binds<T: ktir_superdsc::collective::Tp>(
         let elems: usize = b
             .tables
             .iter()
-            .map(|(_, t)| scratchy_target_spyre::forward_tape::card_elems(t.layout()))
+            .map(|(_, t)| {
+                use scratchy_target_spyre::forward_tape::CardTable;
+                scratchy_target_spyre::forward_tape::card_elems(t.layout())
+            })
             .sum();
         eprintln!(
-            "[sdsc-host] bind_loop={:.2} ms  ({} tables, {elems} sen written; {} f32 acts, {} f16 \
-             acts; {} KB packed for the world)",
+            "[sdsc-host] bind_loop={:.2} ms  ({} tables, {elems} sen written; {} f16 acts; {} KB \
+             packed for the world)",
             t_bind.elapsed().as_secs_f64() * 1e3,
             b.tables.len(),
-            b.f32.len(),
             b.f16.len(),
             pack.packed_bytes() >> 10,
         );
@@ -130,7 +132,7 @@ pub struct StepLanding<T: ktir_superdsc::collective::World> {
 
 impl<T: ktir_superdsc::collective::World> StepLanding<T> {
     /// Mint from the parallel submits — one latch per rank, in rank order
-    /// (`each_parallel` spawns over the ranks and joins in that order); the mint
+    /// (`each_parallel` lends over the ranks and answers in that order); the mint
     /// walks the ranks taking each one's own submit, so the landing is
     /// one-per-card BY TYPE and no caller can build it of the wrong length or
     /// order.
@@ -235,6 +237,33 @@ pub type CardWeights = Vec<(usize, crate::superdsc_exec::BootSource)>;
 /// count to check.
 pub type RankWeights<T> = Option<PerRank<T, CardWeights>>;
 
+/// ⭐ A SESSION'S CONSTANTS — everything besides its weights that it binds ONCE, before prepare,
+/// resident like a weight (each is a function of the graph alone, so no step ever sends one):
+///
+/// * the wiring's model tables, from which the session builds the synthetic constants ITS OWN
+///   bundle placed ([`scratchy_target_spyre::wiring::session_constants`] — the identity and
+///   rope-P class tables, the rmsnorm and fp8 sticks, the uniform fills, the scalar multipliers);
+/// * `load` — a staged load-constant list (the tables a spliced kernel declares as sources): the
+///   wiring's own ([`Self::of`]), or a decode rung's.
+///
+/// Both sit in the session's own activation segment, which no alias covers, so a borrowing
+/// session binds its own copy exactly as the owner does.
+#[derive(Clone, Copy)]
+pub struct SessionConsts<'a> {
+    pub wiring: &'static scratchy_target_spyre::wiring::Wiring,
+    pub load: &'a [scratchy_target_spyre::wiring::BakedLoadConst],
+}
+
+impl SessionConsts<'static> {
+    /// A session's constants under `wiring`, its staged list the wiring's own.
+    pub fn of(wiring: &'static scratchy_target_spyre::wiring::Wiring) -> Self {
+        Self {
+            wiring,
+            load: wiring.load_consts,
+        }
+    }
+}
+
 /// What a session binds before prepare — the private bundle of [`SuperDscSession::new_inner`]'s
 /// staged inputs.
 struct Staged<'a, T: ktir_superdsc::collective::Tp> {
@@ -242,8 +271,8 @@ struct Staged<'a, T: ktir_superdsc::collective::Tp> {
     /// `r`'s its own shard — and empty for every borrower, which reads the owner's bytes through the
     /// alias.
     weights: RankWeights<T>,
-    /// The wiring's staged-constant list — bound once before prepare (see [`SuperDscSession::new`]).
-    load_consts: &'a [scratchy_target_spyre::wiring::BakedLoadConst],
+    /// The session's constants — bound once before prepare (see [`SessionConsts`]).
+    consts: SessionConsts<'a>,
     /// The KV pool's own tables — bound once, verbatim, by each session whose kernels read them.
     pool_statics: &'a [(u32, &'static scratchy_target_spyre::const_image::ConstImage)],
 }
@@ -323,14 +352,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     /// numbers. Only the spilled weight tail is an argument (a load-time copy
     /// decision the layout cannot make for the caller).
     ///
-    /// `load_consts` is the wiring's OWN staged-constant list — the tables a
-    /// spliced kernel declares as sources. They are bound ONCE here, before
-    /// prepare, resident like a weight (each is a function of the graph
-    /// alone); a session that binds none passes an empty slice. A BORROWING
-    /// rung binds its OWN copy through
-    /// [`new_borrowing_with_consts`](Self::new_borrowing_with_consts) — the
-    /// tables sit in the per-session activation segment, which no alias
-    /// covers.
+    /// `consts` are the session's constants ([`SessionConsts`]), bound ONCE here, before prepare,
+    /// resident like a weight. A BORROWING rung binds its OWN copy through
+    /// [`new_borrowing_with_consts`](Self::new_borrowing_with_consts) — they sit in the
+    /// per-session activation segment, which no alias covers.
     ///
     /// `pool_statics` are the KV pool's own int32 tables
     /// ([`scratchy_target_spyre::paged_step::card_statics`], derived by the bake and carried on
@@ -341,7 +366,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
         dims: SessionDims,
         weights: RankWeights<T>,
-        load_consts: &[scratchy_target_spyre::wiring::BakedLoadConst],
+        consts: SessionConsts<'_>,
         pool_statics: &[(u32, &'static scratchy_target_spyre::const_image::ConstImage)],
         spilled_tail: &[u32],
     ) -> Result<Self> {
@@ -351,7 +376,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
             dims,
             Staged {
                 weights,
-                load_consts,
+                consts,
                 pool_statics,
             },
             &[],
@@ -359,57 +384,33 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         )
     }
 
-    /// [`new`](Self::new) for a session whose WEIGHTS come from another session by alias — every rung
-    /// of the prefill width ladder. Binds nothing and stages nothing: each `borrowed` segment is
-    /// declared dead-on-arrival before prepare, so prepare gives it a placeholder and skips its H2D.
+    /// [`new`](Self::new) for a session whose WEIGHTS come from another session by alias — every
+    /// rung of the prefill and decode width ladders. It binds no weight: each `borrowed` segment is
+    /// declared dead-on-arrival before prepare, so prepare gives it a placeholder and skips its
+    /// H2D. The caller MUST [`alias_seg_from`](Self::alias_seg_from) every listed segment
+    /// immediately after this returns — a borrowed segment left un-aliased holds ONLY the
+    /// placeholder, so a failed alias must be fatal for this session, never a warning that leaves
+    /// it on a stub.
     ///
-    /// The caller MUST [`alias_seg_from`](Self::alias_seg_from) every listed segment immediately
-    /// after this returns — a borrowed segment left un-aliased holds ONLY the placeholder, so a
-    /// failed alias must be fatal for this session, never a warning that leaves it on a stub.
-    pub fn new_borrowing(
-        cards: &'c PerRank<T, crate::runtime::CardRuntime<'a, T>>,
-        code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
-        vocab: usize,
-        kv_dim: usize,
-        num_blocks: usize,
-        borrowed: &[i64],
-        spilled_tail: &[u32],
-    ) -> Result<Self> {
-        Self::new_borrowing_with_consts(
-            cards,
-            code,
-            SessionDims {
-                vocab,
-                kv_dim,
-                num_blocks,
-            },
-            borrowed,
-            &[],
-            &[],
-            spilled_tail,
-        )
-    }
-
-    /// [`new_borrowing`](Self::new_borrowing) for a session that ALSO binds its own staged
-    /// constants — every BATCHED DECODE rung. The sampler's nine tables are SOURCES placed in
-    /// the ACTIVATION segment, which is never aliased (each session's seg3 is its own region,
-    /// and the tables' offsets are rung-local: the `[rows, PAD_V]` noise block packs ahead of
-    /// them at THIS rung's row count), so a borrower that binds nothing reads ZEROS where its
-    /// tables sit. Each rung stages its own copy — a few MB against the rung's programs, once
-    /// at load — through the same load-time channel the owner uses.
+    /// It binds its own constants all the same ([`SessionConsts`]). The sampler's nine tables are
+    /// SOURCES placed in the ACTIVATION segment, which is never aliased (each session's seg3 is
+    /// its own region, and the tables' offsets are rung-local: the `[rows, PAD_V]` noise block
+    /// packs ahead of them at THIS rung's row count), so a borrower that binds nothing reads ZEROS
+    /// where its tables sit. Each rung stages its own copy — a few MB against the rung's programs,
+    /// once at load — through the same load-time channel the owner uses.
     pub fn new_borrowing_with_consts(
         cards: &'c PerRank<T, crate::runtime::CardRuntime<'a, T>>,
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
         dims: SessionDims,
         borrowed: &[i64],
-        load_consts: &[scratchy_target_spyre::wiring::BakedLoadConst],
+        consts: SessionConsts<'_>,
         // ⛔ THE POOL'S OWN TABLES, FOR A SESSION WHOSE ATTENTION READS THEM. They are NOT covered by
         // `borrowed`: the pool statics are placed as an INTERMEDIATE colour segment
         // (`CardSeat::Static` -> `SegRole::Intermediate`), and the alias list is the RESIDENT segments
         // (weights, KV) alone — so a borrower that reads `kv_row_pool` and passes none here gathers
         // through an UNSTAGED buffer. That is a clean launch and garbage from the first token, which
         // is what the prompt trip did on the card the moment it began reading the pool. Same reason
-        // `load_consts` is per-session here rather than aliased.
+        // `consts` are per-session here rather than aliased.
         pool_statics: &[(u32, &'static scratchy_target_spyre::const_image::ConstImage)],
         spilled_tail: &[u32],
     ) -> Result<Self> {
@@ -418,7 +419,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
             code,
             dims,
             borrowed,
-            load_consts,
+            consts,
             pool_statics,
             spilled_tail,
         )?;
@@ -436,7 +437,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
         dims: SessionDims,
         borrowed: &[i64],
-        load_consts: &[scratchy_target_spyre::wiring::BakedLoadConst],
+        consts: SessionConsts<'_>,
         pool_statics: &[(u32, &'static scratchy_target_spyre::const_image::ConstImage)],
         spilled_tail: &[u32],
     ) -> Result<Self> {
@@ -446,7 +447,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
             dims,
             Staged {
                 weights: None,
-                load_consts,
+                consts,
                 pool_statics,
             },
             borrowed,
@@ -463,14 +464,14 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     /// decode's copy immediately afterwards. So reserving without populating keeps the placement and
     /// drops the bind + stage (6.97s of startup for granite-3.1-8b, measured).
     ///
-    /// `load_consts` — the prefill wiring's own staged-constant list. The general mint puts the
+    /// `consts` — the prefill wiring's own ([`SessionConsts`]). The general mint puts the
     /// sampler's nine tables in EVERY prefill rung too, and they sit in the session's own seg3
     /// (never aliased), so the anchor stages its own copy exactly as a borrowing rung does.
     pub fn new_reserving(
         cards: &'c PerRank<T, crate::runtime::CardRuntime<'a, T>>,
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
         dims: SessionDims,
-        load_consts: &[scratchy_target_spyre::wiring::BakedLoadConst],
+        consts: SessionConsts<'_>,
         // The pool's own tables, for the same reason the borrowing constructor takes them.
         pool_statics: &[(u32, &'static scratchy_target_spyre::const_image::ConstImage)],
         spilled_tail: &[u32],
@@ -481,7 +482,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
             dims,
             Staged {
                 weights: None,
-                load_consts,
+                consts,
                 pool_statics,
             },
             &[],
@@ -533,9 +534,14 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         } = dims;
         let Staged {
             weights,
-            load_consts,
+            consts,
             pool_statics,
         } = staged;
+        // ⭐ THE SYNTHETIC CONSTANTS THIS SESSION'S OWN BUNDLE PLACED — built once for the world
+        // (every card places one bundle identically) and bound on every rank below.
+        let synthetic =
+            scratchy_target_spyre::wiring::session_constants(consts.wiring, &code.layout);
+        let load_consts = consts.load;
         // The owner binds rank r's weight set on card r; a borrower binds none on any.
         let weights: PerRank<T, CardWeights> = match weights {
             Some(w) => w,
@@ -607,6 +613,17 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                 // step, while the build's own numeric gate passed, because the gate's
                 // emulator binds its own sources and never crosses this seat).
                 exec.bind_load_consts(load_consts)?;
+                // ⭐ THE SYNTHETIC CONSTANTS ride the weight channel too — their values, narrowed
+                // to SEN by the boot stream when its budget grants them, into placements every one
+                // of which this bundle made (`session_constants` lists exactly those). Every rank
+                // binds the world's one copy. Bound here, they are resident: no step sends one
+                // (`place_step` places nothing for a boot-bound id).
+                for (tid, values) in &synthetic {
+                    exec.bind_weight(
+                        scratchy_target_spyre::bundle_code::PlaceId::Act(*tid),
+                        crate::superdsc_exec::BootSource::Values(values.clone()),
+                    );
+                }
                 // The pool's int32 tables ride the same verbatim channel as an i32 load constant: their LE
                 // words ARE the device's.
                 for &(tid, image) in pool_statics {
@@ -615,7 +632,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                         image,
                     )?;
                 }
-                let n_staged = n_bound + load_consts.len() + pool_statics.len();
+                let n_staged = n_bound + load_consts.len() + synthetic.len() + pool_statics.len();
                 debug!(
                     "[timing] bind weights loop took {:.2}s",
                     t_bind.elapsed().as_secs_f64()
@@ -665,11 +682,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     /// placement laws are laws about THIS half alone.
     ///
     /// ⭐ A LONE SESSION'S RANKS PREPARE TOGETHER ([`Self::each_parallel`], the host half's own
-    /// law): one thread per rank on its card's node. Run serially the half re-serializes what the
+    /// law): each rank on its card's host thread, on its card's node. Run serially the half re-serializes what the
     /// host fan-out parallelized (measured at tp/2: the owner's two prepares back-to-back cost
     /// 0.34 s of boot).
     pub fn prepare(&mut self) -> Result<()> {
-        self.each_parallel("Prepare", |e| e.prepare()).map(drop)
+        self.each_parallel(|e| e.prepare()).map(drop)
     }
 
     /// [`Self::prepare`] with the WAVE's rank schedule: ranks in rank order, on the caller's
@@ -712,71 +729,51 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
             .collect()
     }
 
-    /// ⭐ [`Self::each`] ON EVERY CARD AT ONCE — one scoped thread per rank, the results in rank
-    /// order. A sharded step's host work (its refill, its CB render, its doorbell) is per card and
-    /// independent, and run serially the last card starts a whole `W - 1` submits after the first,
-    /// stalling every collective that waits on it (measured at tp/8: ~2.2 ms a rank, the eighth
-    /// card's doorbell 18 ms into the step). A world of one runs on the caller's thread.
+    /// ⭐ [`Self::each`] ON EVERY CARD AT ONCE — rank 0's `f` on the calling thread, every peer's
+    /// on its card's host thread ([`crate::host_thread`]), the results in rank order. A sharded
+    /// step's host work (its refill, its CB render, its doorbell) is per card and independent, and
+    /// run serially the last card starts a whole `W - 1` submits after the first, stalling every
+    /// collective that waits on it (measured at tp/8: ~2.2 ms a rank, the eighth card's doorbell
+    /// 18 ms into the step). A world of one is the same law with no peers: its card's share runs
+    /// where the step was packed.
     ///
-    /// Each rank's thread runs on its card's NUMA node (`CardRuntime::cpus`) before it touches the
-    /// card: its doorbell and its host writes stay on the card's socket.
-    ///
-    /// `name` prefixes the per-rank thread name, so the thread's phase (a step submit, a boot
-    /// prepare) and its placement can be read per rank.
+    /// The caller runs where the world's shared work runs (the worker pins it to the world's CPUs),
+    /// and each peer's host thread was pinned to its card's NUMA node (`CardRuntime::cpus`) at
+    /// bring-up: a step pays no spawn and no pin.
     fn each_parallel<R: Send>(
         &mut self,
-        name: &str,
         f: impl Fn(&mut Executor<'a, 'c, T>) -> Result<R> + Sync,
     ) -> Result<Vec<R>> {
-        self.each_parallel_with(name, &mut PerRank::from_fn(|_| ()), |e, ()| f(e))
+        self.each_parallel_with(&mut PerRank::from_fn(|_| ()), |e, ()| f(e))
     }
 
-    /// [`Self::each_parallel`] with a per-card companion: rank `r`'s thread also holds `with`'s
+    /// [`Self::each_parallel`] with a per-card companion: rank `r`'s job also holds `with`'s
     /// rank-`r` entry by `&mut` (a step's submit records its card's latch on the step stage's
     /// slot there), so each card writes only its own — by the [`PerRank`] pairing, never an index.
     fn each_parallel_with<C: Send, R: Send>(
         &mut self,
-        name: &str,
         with: &mut PerRank<T, C>,
         f: impl Fn(&mut Executor<'a, 'c, T>, &mut C) -> Result<R> + Sync,
     ) -> Result<Vec<R>> {
         use ktir_superdsc::collective::World;
-        if !<T as World>::SHARDED {
-            return self
-                .ranks
-                .values_mut()
-                .zip(with.values_mut())
-                .map(|(e, c)| f(e, c))
-                .collect();
-        }
         let f = &f;
-        std::thread::scope(|scope| {
-            let handles = self
-                .ranks
-                .iter_mut()
-                .zip(with.values_mut())
-                .map(|((r, e), c)| {
-                    // Named `<name>R<rank>`, so the thread's phase and placement can be read per
-                    // rank.
-                    std::thread::Builder::new()
-                        .name(format!("{name}R{}", r.get()))
-                        .spawn_scoped(scope, move || {
-                            let pinned = e
-                                .card_cpus()
-                                .pin_current_thread()
-                                .map_err(anyhow::Error::from);
-                            pinned
-                                .and_then(|()| f(e, c))
-                                .map_err(|err| err.context(format!("rank {}", r.get())))
-                        })
-                        .map_err(|err| anyhow!("rank {}: spawn its submit thread: {err}", r.get()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-                .collect()
-        })
+        let named = move |r: ktir_superdsc::collective::Rank<T>, out: Result<R>| {
+            out.map_err(|err| {
+                if <T as World>::SHARDED {
+                    err.context(format!("rank {}", r.get()))
+                } else {
+                    err
+                }
+            })
+        };
+        let (lead, peers) = self.ranks.split_first_mut();
+        let (lead_with, peers_with) = with.split_first_mut();
+        let peers = peers.zip(peers_with).map(|((r, e), (_, c))| {
+            let host = e.card_host();
+            (host, move || named(r, f(e, c)))
+        });
+        crate::host_thread::lend_each(|| named(Rank::<T>::of::<0>(), f(lead, lead_with)), peers)?
+            .collect()
     }
 
     /// ⭐⭐⭐⭐⭐ WHICH BODY THE NEXT LAUNCH AT `start` WILL RUN, and what it declares — see
@@ -788,15 +785,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     /// call sites agreeing.
     ///
     /// [`superdsc_exec::StepBody`]: crate::superdsc_exec::StepBody
-    /// ⭐ WHAT THIS SESSION'S OWN BUNDLE PLACED ([`scratchy_target_spyre::wiring::BakeFacts::of`] its layout) — the
-    /// constants a launch on it binds, its scalar registry index for index. Every rung's bundle
-    /// places its own: a decode batch rung's registry carries the batched kernel's clamp, which the
-    /// one-request decode's does not, so a launch bound through another bundle's facts read that
-    /// slot unbound.
-    pub fn bake_facts(&self) -> scratchy_target_spyre::wiring::BakeFacts {
-        scratchy_target_spyre::wiring::BakeFacts::of(&self.ranks.first().code().layout)
-    }
-
     pub fn step_body(&mut self, start: usize) -> Result<crate::superdsc_exec::StepBody> {
         // Every rank runs the same bundle at the same position, so every rank selects the same body.
         self.lead()
@@ -821,7 +809,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         b: &StepBinds<'_, '_>,
         n_new: usize,
         seq_pos: usize,
-        suffix: SuffixLaunch,
+        form: StepForm,
     ) -> Result<(std::time::Duration, StepLanding<T>)> {
         let t_bind = std::time::Instant::now();
         let ranks = &self.ranks;
@@ -836,13 +824,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         // ⭐ EVERY CARD'S DOORBELL BEFORE ANY WAIT — this door waits on nothing, so the ranks' steps
         // are all in flight together and their collectives meet on the cards.
         let t0 = std::time::Instant::now();
-        let landed = self.each_parallel_with("Submit", cards, |e, card| {
+        let landed = self.each_parallel_with(cards, |e, card| {
             let landed = e.submit_step(
                 step,
                 card,
                 NewTokens(n_new as i64),
                 SeqPos(seq_pos as i64),
-                suffix,
+                form,
             )?;
             Ok((landed, t0.elapsed().as_secs_f64() * 1e3))
         })?;

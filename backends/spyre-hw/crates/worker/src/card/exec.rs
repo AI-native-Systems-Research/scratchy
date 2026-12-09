@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use scratchy_core_common::RequestId;
 use scratchy_serving_worker::error::ExecutorResult;
 
 use crate::spyre_forward::*;
@@ -28,7 +29,7 @@ impl SpyreWorker {
     pub(crate) fn drain_one(
         infl: InFlightStep,
         model: &mut Loaded,
-        requests: &mut HashMap<String, ReqState>,
+        requests: &mut HashMap<RequestId, ReqState>,
         input_batch: &mut scratchy_serving_engine::input_batch::InputBatch,
     ) -> ExecutorResult<()> {
         let InFlightStep {
@@ -74,7 +75,7 @@ impl SpyreWorker {
         sess: &mut SuperDscSession,
         sub: &crate::spyre_forward::SubmittedDecode,
         owed: Owed,
-        requests: &mut HashMap<String, ReqState>,
+        requests: &mut HashMap<RequestId, ReqState>,
         input_batch: &mut scratchy_serving_engine::input_batch::InputBatch,
     ) -> ExecutorResult<LaunchPicks> {
         let picks = collect_decode_tokens(sess, sub)?;
@@ -95,7 +96,7 @@ impl SpyreWorker {
                     // WHERE a reply diverges between two cells names the step, and the step names the rung.
                     tracing::debug!("[spyre-worker] pick {id} = {tok}");
                     if requests.contains_key(&id) {
-                        input_batch.push_generated(&id, tok);
+                        input_batch.push_generated(id, tok);
                     }
                 }
                 Ok(picks)
@@ -108,7 +109,7 @@ impl SpyreWorker {
                 let tok = picks.prompt_final();
                 tracing::debug!("[spyre-worker] pick {id} (prompt-final) = {tok}");
                 if requests.contains_key(&id) {
-                    input_batch.push_generated(&id, tok);
+                    input_batch.push_generated(id, tok);
                 }
                 Ok(picks)
             }
@@ -122,7 +123,7 @@ impl SpyreWorker {
                         let tok = picks.pick(slot);
                         tracing::debug!("[spyre-worker] pick {} (wave) = {tok}", t.id);
                         if requests.contains_key(&t.id) {
-                            input_batch.push_generated(&t.id, tok);
+                            input_batch.push_generated(t.id, tok);
                         }
                     }
                 }
@@ -242,10 +243,10 @@ impl LaunchPicks {
 pub(crate) enum Owed {
     /// A DECODE BATCH: per live row, in submit order, `(request id, launch slot)`
     /// — the drain owns each row's pick.
-    Decode { rows: Vec<(String, SeatSlot)> },
+    Decode { rows: Vec<(RequestId, SeatSlot)> },
     /// A PROMPT-FINAL PICK: one request's first generated token. The prompt's pool count
     /// was set at submit (the chunk loop's KV-history law); the drain owns only the pick.
-    Prompt { id: String },
+    Prompt { id: RequestId },
     /// A WAVE'S TAILS: per tail, its request and its window's pick (a mid-prompt
     /// tail's is computed and never read — `None`). The tail's pool count was set
     /// at submit, with the wave's.
@@ -254,7 +255,7 @@ pub(crate) enum Owed {
 
 /// One tail of an owed wave — the drain's per-request bookkeeping for it.
 pub(crate) struct OwedTail {
-    pub(crate) id: String,
+    pub(crate) id: RequestId,
     /// The window whose pick is this tail's — `None` for a mid-prompt tail.
     pub(crate) pick: Option<SeatSlot>,
 }
@@ -267,7 +268,7 @@ pub(crate) struct OwedRow {
     /// Where the request's token lands in the step's output order (`order`/`sampled`).
     pub(crate) index: usize,
     /// The request the token belongs to — the deferred output's own id list.
-    pub(crate) id: String,
+    pub(crate) id: RequestId,
     /// The piece's cell: filled by whichever drain pops the piece, with the
     /// piece's own typed picks ([`LaunchPicks`]).
     pub(crate) cell: std::sync::Arc<scratchy_serving_engine::executor::DrainCell<LaunchPicks>>,
@@ -326,7 +327,7 @@ impl OwedRow {
 pub(crate) fn owe_piece(
     steps: &mut std::collections::VecDeque<InFlightStep>,
     owed: &mut Vec<OwedRow>,
-    order: &mut Vec<String>,
+    order: &mut Vec<RequestId>,
     sampled: &mut Vec<Option<u32>>,
     piece: InFlightStep,
 ) {
@@ -335,14 +336,14 @@ pub(crate) fn owe_piece(
         // A DECODE BATCH: one row per live request, each in the slot the
         // launch put its token in.
         Owed::Decode { rows } => {
-            for (id, slot) in rows {
-                order.push(id.clone());
+            for &(id, slot) in rows {
+                order.push(id);
                 sampled.push(None);
                 owed.push(OwedRow {
                     index: sampled.len() - 1,
-                    id: id.clone(),
+                    id,
                     cell: cell.clone(),
-                    pick: OwedPick::Slot(*slot),
+                    pick: OwedPick::Slot(slot),
                 });
             }
         }
@@ -351,12 +352,12 @@ pub(crate) fn owe_piece(
         // row.
         Owed::Wave { rows } => {
             for t in rows {
-                order.push(t.id.clone());
+                order.push(t.id);
                 sampled.push(None);
                 if let Some(slot) = t.pick {
                     owed.push(OwedRow {
                         index: sampled.len() - 1,
-                        id: t.id.clone(),
+                        id: t.id,
                         cell: cell.clone(),
                         pick: OwedPick::Slot(slot),
                     });
@@ -370,7 +371,7 @@ pub(crate) fn owe_piece(
             sampled.push(None);
             owed.push(OwedRow {
                 index: sampled.len() - 1,
-                id: id.clone(),
+                id: *id,
                 cell,
                 pick: OwedPick::One,
             });

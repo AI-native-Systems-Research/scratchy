@@ -1200,8 +1200,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         seg_bytes[w] = window.end();
     }
     // The rope permutation matrix P: a one-stick head's rotate is one matmul against it. It is a
-    // synthetic table the worker binds, so it lives in seg0 (re-bound per step); in seg1 it would
-    // never be staged and RoPE would lose its sin term.
+    // synthetic table each session binds once at load into its own activation segment (seg0); in
+    // seg1, the weights a borrowing session aliases, it would never be staged and RoPE would lose
+    // its sin term.
     //
     // One P per class, and only the one-stick head has one: a head whose half is whole sticks
     // rotates by stick moves and reads no table. A shared P across classes is impossible: a wide
@@ -1243,8 +1244,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     //   Sel_q 8.4 MB + SelT 8.4 MB + Sel_kv 0.5 MB + ONES_REDUCE 1.0 MB.
     // With the op count already cut 5x (RoPE row-batching), TTFT was dominated by a ~218 ms FIXED
     // cost that op-count work cannot touch; this dead H2D is the bulk of it.
-    // The ONES_REDUCE placement also drove the worker's `uses_ones_reduce` binding (read back out of
-    // bundle_layout.json), so unplacing it also stops the worker from staging the all-ones buffer.
+    // The ONES_REDUCE placement is also what the worker's constant set reads (`synthetic_constants`
+    // binds a constant exactly when its tid is placed), so unplacing it also stops the worker from
+    // staging the all-ones buffer.
     // Its qk-norm build guard (cols==hidden assert) went with it: that guard existed only to protect
     // the matmul-by-ones reduce's reuse of RMS_INVCOLS=1/hidden as a 1/cols scale, and the native
     // reduce it was replaced by folds 1/N itself, so the constraint no longer applies.
@@ -1300,8 +1302,8 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         }
         // `hd` below (ATTN_ZERO's per-row width) is the WIDEST class's, matching the max-fold this
         // block's placement used to make: ATTN_ZERO is one zero buffer shared by every class's
-        // pad-row zero-copies, and `synthetic_constants` binds `mq_pad * head_dim` zeros at the
-        // base head dim the wiring carries — unchanged by the class split.
+        // pad-row zero-copies, and `synthetic_constants` fills this whole placement with zeros —
+        // unchanged by the class split.
         let hd = hd_max as u64;
         let seg = SegRole::Activation.segment();
 
@@ -1378,7 +1380,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // needs handling here.)
 
     // ── RMSNorm Newton const [1,stick] ── If the tape has any RmsNorm, place `RMS_HALF_TID` in seg0
-    // (ACTIVATION, re-bound per step like ATTN_SCALE — a seg1 weight would only be H2D'd at prepare).
+    // (ACTIVATION, the session's own segment, bound once at load — never the aliased seg1 weights).
     // The worker binds 0.5 (EXACT in fp16); the rmsnorm derives 1.0/1.5/−1.0 on-card from it. The old
     // RMS_SEED_TID seed-floor placement was REMOVED: the amax-normalized reciprocal seed never
     // underflows, so no floor const is needed. See [`RMS_HALF_TID`].
