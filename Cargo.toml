@@ -97,7 +97,6 @@ prometheus = { version = "0.14", default-features = false }
 # Error handling
 thiserror = "2"
 anyhow = "1"
-dotenvy = "0.15"
 
 # Distributed slice registration — used by the macro-emitted
 # `#[forward]` registrations so `scratchy_forward_compiler::try_load`
@@ -242,9 +241,6 @@ scratchy-ir = { version = "0.1.0", path = "crates/compiler/ir" }
 scratchy-forward-compiler-frontend = { version = "0.1.0", path = "crates/compiler/frontend" }
 scratchy-subtile = { version = "0.1.0", path = "crates/compiler/subtile" }
 scratchy-bench = { path = "crates/benches" }
-scratchy-cli = { path = "crates/cli/scr", default-features = false }
-
-[profile.release]
 
 # Dev/test builds: line tables only. Panics and backtraces still resolve to
 # file:line; what goes is the variable/type info lldb steps with — the bulk of

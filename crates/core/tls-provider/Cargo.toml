@@ -14,15 +14,19 @@ rustls = { workspace = true }
 # through. Must stay version-compatible with the ring the rustls workspace
 # row links (0.17); cargo unifies the two into one instance.
 ring = "0.17"
-# The ML-KEM-768 half: Cryspen's formally verified implementation (F*
-# extracted, FIPS 203). `default-features = false` keeps the 1024 and 512
-# parameter sets and the simd backends out — only mlkem768 is linked.
-libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
 # The signature-verification algorithm constants for the provider's table
 # below. Must stay the same 0.103 instance rustls links, so the trait
 # objects are the same type; cargo unifies both on ^0.103.
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring"] }
 zeroize = "1"
+# The ML-KEM-768 half of the hybrid group. `zeroize` gives the
+# decapsulation key and shared secret zeroize-on-drop in the crate itself;
+# entropy comes from ring through the `rand_core` adapter, so `getrandom`
+# stays off.
+ml-kem = { version = "0.3.2", default-features = false, features = [
+    "zeroize",
+] }
+rand_core = "0.10"
 
 [dev-dependencies]
 # The handshake test's self-signed certificate.

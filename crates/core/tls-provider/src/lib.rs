@@ -45,14 +45,12 @@
 //!
 //! # Secret handling
 //!
-//! Every secret this crate holds is zeroized on drop: the keygen and
-//! encapsulation seeds (they determine the decapsulation key and the
-//! ML-KEM secret), the ML-KEM decapsulation key (a `Drop` wrapper —
-//! libcrux's newtype has none), both component shared secrets (libcrux's
-//! `MlKemSharedSecret` is a plain `Copy` array), ring's X25519 ephemeral
+//! Every secret this crate holds is zeroized on drop: the keygen seed
+//! (it determines the decapsulation key) and the X25519 secret in
+//! `Zeroizing`, the ML-KEM decapsulation key and shared secret by
+//! ml-kem's `zeroize` feature (`ZeroizeOnDrop`), ring's X25519 ephemeral
 //! keys, and rustls's `SharedSecret`, which zeroizes the final
-//! concatenation. What libcrux copies onto its own stack is outside this
-//! crate's reach.
+//! concatenation.
 //!
 //! # The transcribed table
 //!
@@ -78,7 +76,8 @@
 
 use std::sync::Arc;
 
-use libcrux_ml_kem::mlkem768;
+use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport};
+use ml_kem::{DecapsulationKey768, EncapsulationKey768};
 use rustls::crypto::{
     ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, GetRandomFailed, KeyProvider,
     SecureRandom, SharedSecret, SupportedKxGroup, WebPkiSupportedAlgorithms,
@@ -138,7 +137,7 @@ pub fn install_default() -> Result<(), Arc<CryptoProvider>> {
 }
 
 /// The `x25519mlkem768` key exchange group of RFC 10024: X25519 from ring,
-/// ML-KEM-768 from libcrux (formally verified), shared secret
+/// ML-KEM-768 from RustCrypto's `ml-kem`, shared secret
 /// ML-KEM ‖ X25519. See the crate docs for the wire format and secret
 /// handling.
 #[derive(Debug)]
@@ -155,20 +154,20 @@ impl SupportedKxGroup for X25519MlKem768 {
         version == ProtocolVersion::TLSv1_3
     }
 
-    /// The client path: generate the ML-KEM keypair (its encapsulation key
-    /// is the client share's first half) and the X25519 ephemeral.
+    /// The client path: generate the ML-KEM keypair from a ring-served
+    /// seed (its encapsulation key is the client share's first half) and
+    /// the X25519 ephemeral.
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        let keypair = mlkem768::generate_key_pair(*random_seed()?);
-        let (secret_key, encap_key) = keypair.into_parts();
+        let secret_key = DecapsulationKey768::from_seed((*random_seed::<64>()?).into());
         let x25519 = x25519_generate()?;
 
         let x25519_pub = x25519_public(&x25519)?.as_ref().to_vec();
         let mut pub_key = Vec::with_capacity(MLKEM768_ENCAP_KEY_LEN + 32);
-        pub_key.extend_from_slice(encap_key.as_ref());
+        pub_key.extend_from_slice(secret_key.encapsulation_key().to_bytes().as_ref());
         pub_key.extend_from_slice(&x25519_pub);
 
         Ok(Box::new(Active {
-            mlkem_secret_key: DecapsulationKey(secret_key),
+            mlkem_secret_key: secret_key,
             x25519,
             x25519_pub,
             pub_key,
@@ -189,19 +188,12 @@ impl SupportedKxGroup for X25519MlKem768 {
         let encap_key: &[u8; MLKEM768_ENCAP_KEY_LEN] =
             encap_key.try_into().expect("length checked above");
 
-        // FIPS 203 §7.2: the server must reject a malformed encapsulation
-        // key rather than encapsulate against it.
-        if !mlkem768::validate_public_key(&mlkem768::MlKem768PublicKey::from(encap_key)) {
-            return Err(Error::General(
-                "x25519mlkem768: malformed ML-KEM encapsulation key".into(),
-            ));
-        }
-
-        let (ciphertext, mlkem_secret) = mlkem768::encapsulate(
-            &mlkem768::MlKem768PublicKey::from(encap_key),
-            *random_seed()?,
-        );
-        let mlkem_secret = Zeroizing::new(mlkem_secret);
+        // FIPS 203 §7.2/§7.3: `new` refuses a non-canonical encapsulation
+        // key, so the server never encapsulates against a malformed one.
+        let encap_key = EncapsulationKey768::new(&(*encap_key).into()).map_err(|_| {
+            Error::General("x25519mlkem768: malformed ML-KEM encapsulation key".into())
+        })?;
+        let (ciphertext, mlkem_secret) = encap_key.encapsulate_with_rng(&mut RingRng(ring_rng()));
 
         let x25519 = x25519_generate()?;
         let mut pub_key = Vec::with_capacity(MLKEM768_CIPHERTEXT_LEN + 32);
@@ -211,7 +203,7 @@ impl SupportedKxGroup for X25519MlKem768 {
         let x25519_secret = Zeroizing::new(x25519_agree(x25519, x25519_share)?);
 
         let mut secret = Vec::with_capacity(64);
-        secret.extend_from_slice(mlkem_secret.as_ref());
+        secret.extend_from_slice(mlkem_secret.as_slice());
         secret.extend_from_slice(x25519_secret.as_ref());
 
         Ok(CompletedKeyExchange {
@@ -223,9 +215,10 @@ impl SupportedKxGroup for X25519MlKem768 {
 }
 
 /// The client half of an in-progress `x25519mlkem768` exchange: the
-/// decapsulation key and X25519 ephemeral, both zeroized on drop.
+/// decapsulation key and X25519 ephemeral, both zeroized on drop (the
+/// decapsulation key by ml-kem's `ZeroizeOnDrop`, the ephemeral by ring).
 struct Active {
-    mlkem_secret_key: DecapsulationKey,
+    mlkem_secret_key: DecapsulationKey768,
     x25519: ring::agreement::EphemeralPrivateKey,
     /// The X25519 half of our share, exposed through `hybrid_component` so
     /// rustls can send it as a second key share: a classical-only server
@@ -259,14 +252,11 @@ impl ActiveKeyExchange for Active {
 
         // ML-KEM decapsulation cannot fail (FIPS 203 implicit rejection
         // returns a pseudorandom secret), so there is no error path here.
-        let mlkem_secret = Zeroizing::new(mlkem768::decapsulate(
-            &self.mlkem_secret_key.0,
-            &mlkem768::MlKem768Ciphertext::from(ciphertext),
-        ));
+        let mlkem_secret = self.mlkem_secret_key.decapsulate(&(*ciphertext).into());
         let x25519_secret = Zeroizing::new(x25519_agree(self.x25519, x25519_share)?);
 
         let mut secret = Vec::with_capacity(64);
-        secret.extend_from_slice(mlkem_secret.as_ref());
+        secret.extend_from_slice(mlkem_secret.as_slice());
         secret.extend_from_slice(x25519_secret.as_ref());
         Ok(SharedSecret::from(secret))
     }
@@ -290,16 +280,38 @@ impl ActiveKeyExchange for Active {
     }
 }
 
-/// libcrux's private-key newtype is a plain byte array with no
-/// zeroize-on-drop of its own; this wrapper is where that law is enforced
-/// for the ML-KEM decapsulation key.
-struct DecapsulationKey(mlkem768::MlKem768PrivateKey);
+/// ml-kem takes its encapsulation randomness through `rand_core`; this
+/// adapter serves it from ring's `SystemRandom`, the same entropy source
+/// the provider's `SecureRandom` serves rustls — so no secret draw in the
+/// tree has a second entropy source.
+struct RingRng(ring::rand::SystemRandom);
 
-impl Drop for DecapsulationKey {
-    fn drop(&mut self) {
-        self.0[0..].fill(0);
+impl rand_core::TryRng for RingRng {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_ne_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_ne_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        use ring::rand::SecureRandom as _;
+
+        self.0
+            .fill(dst)
+            .expect("x25519mlkem768: SystemRandom failed");
+        Ok(())
     }
 }
+
+impl rand_core::TryCryptoRng for RingRng {}
 
 /// ring's X25519, for the classical half of the hybrid.
 fn x25519_generate() -> Result<ring::agreement::EphemeralPrivateKey, Error> {
@@ -333,13 +345,11 @@ fn ring_rng() -> ring::rand::SystemRandom {
     ring::rand::SystemRandom::new()
 }
 
-/// A fresh seed for libcrux's deterministic keygen/encapsulation
-/// (`generate_key_pair` takes 64 bytes, `encapsulate` 32), drawn from
-/// ring's `SystemRandom` — the same entropy source the provider's
-/// `SecureRandom` serves rustls. The seed determines the decapsulation
-/// key and the ML-KEM secret, so it is zeroized on drop like every other
-/// secret this crate touches (the copy libcrux takes by value lives in
-/// its own stack frames, outside this crate's reach).
+/// A fresh seed for ml-kem's deterministic keygen (`from_seed` takes 64
+/// bytes), drawn from ring's `SystemRandom` — the same entropy source the
+/// provider's `SecureRandom` serves rustls. The seed determines the
+/// decapsulation key, so it is zeroized on drop like every other secret
+/// this crate touches.
 fn random_seed<const N: usize>() -> Result<Zeroizing<[u8; N]>, Error> {
     use ring::rand::SecureRandom as _;
 
