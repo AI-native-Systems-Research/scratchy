@@ -649,6 +649,7 @@ async fn server_info(
         vllm_env,
         system_env,
         requests_served: Some(state.requests_served.load(Ordering::Relaxed)),
+        max_num_seqs: Some(state.engine.max_num_seqs()),
     })
 }
 
@@ -1143,11 +1144,16 @@ mod tests {
 
     /// A test state whose model has `max_model_len` tokens of context.
     fn make_test_state_of(max_model_len: usize) -> Arc<AppState> {
+        make_test_state_running(max_model_len, 256)
+    }
+
+    /// A test state whose scheduler runs at most `max_num_seqs` sequences in one step.
+    fn make_test_state_running(max_model_len: usize, max_num_seqs: usize) -> Arc<AppState> {
         let engine_config = EngineCoreConfig {
             hybrid_kv: None,
             scheduler_config: SchedulerConfig {
                 max_num_batched_tokens: 8192,
-                max_num_seqs: 256,
+                max_num_seqs,
                 max_num_scheduled_tokens: None,
                 policy: SchedulerPolicy::Fcfs,
                 enable_chunked_prefill: true,
@@ -1327,6 +1333,51 @@ mod tests {
         assert_eq!(parsed.scratchy_core_config["model"], "test-model");
         // The Hub access (its token) should NOT appear (serde skip).
         assert!(parsed.scratchy_core_config.get("hub").is_none());
+    }
+
+    /// `max_num_seqs` is the limit the scheduler runs at, after the worker's cap, not the
+    /// request: a driver reads it to know how many sequences this server runs at once. The limit
+    /// is set on the scheduler alone and read back through `/server_info`.
+    #[tokio::test]
+    async fn server_info_reports_the_scheduler_s_max_num_seqs() {
+        async fn reported(scheduler_max_num_seqs: usize) -> Option<usize> {
+            let request = Request::builder()
+                .uri("/server_info")
+                .body(Body::empty())
+                .unwrap();
+            let state = make_test_state_running(4096, scheduler_max_num_seqs);
+            let response = build_router(state).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<protocol::ServerInfoResponse>(&body)
+                .unwrap()
+                .max_num_seqs
+        }
+        use crate::init::resolve_max_num_seqs;
+        // The worker caps a request of 256 to the one sequence it runs.
+        assert_eq!(
+            reported(resolve_max_num_seqs(Some(256), Some(1), false)).await,
+            Some(1)
+        );
+        // A worker with no cap leaves the request as it is.
+        assert_eq!(
+            reported(resolve_max_num_seqs(Some(256), None, false)).await,
+            Some(256)
+        );
+    }
+
+    /// A server from before `max_num_seqs` sends no such key, and a reader sees `None`: it
+    /// cannot say, which is not any number.
+    #[test]
+    fn server_info_without_max_num_seqs_reads_as_none() {
+        let older = serde_json::json!({
+            "scratchy_core_config": null,
+            "vllm_env": {},
+            "system_env": {},
+            "requests_served": 0,
+        });
+        let parsed: protocol::ServerInfoResponse = serde_json::from_value(older).unwrap();
+        assert_eq!(parsed.max_num_seqs, None);
     }
 
     /// `requests_served` is provenance: it answers "did the client under test

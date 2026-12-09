@@ -2872,6 +2872,11 @@ impl Scheduler {
         self.kv_cache.num_cached_blocks()
     }
 
+    /// Maximum number of requests that can be in the running state (`SchedulerConfig::max_num_seqs`).
+    pub fn max_num_running_reqs(&self) -> usize {
+        self.max_num_running_reqs
+    }
+
     // -- Internal helpers --
 
     /// Push a request onto the running queue and update the O(1) index.

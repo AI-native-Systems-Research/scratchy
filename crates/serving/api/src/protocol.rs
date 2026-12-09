@@ -1183,7 +1183,7 @@ pub struct ServerInfoParams {
 /// Response for `GET /server_info`.
 ///
 /// Mirrors Python vLLM's `/server_info` endpoint with three top-level keys, plus
-/// `requests_served` — a scratchy addition, not vLLM parity.
+/// `requests_served` and `max_num_seqs` — scratchy additions, not vLLM parity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerInfoResponse {
     /// The VllmConfig used to initialize the stack.
@@ -1210,6 +1210,14 @@ pub struct ServerInfoResponse {
     /// zero — and a definite zero is what marks a run void.
     #[serde(default)]
     pub requests_served: Option<u64>,
+    /// The most sequences the scheduler runs in one step: the request after the worker's cap
+    /// (`init::resolve_max_num_seqs`), where `scratchy_core_config.max_num_seqs` is only the
+    /// request.
+    ///
+    /// `Option` + `serde(default)` as for `requests_served`: an older server omits the field,
+    /// which reads as `None`, not as any number.
+    #[serde(default)]
+    pub max_num_seqs: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
