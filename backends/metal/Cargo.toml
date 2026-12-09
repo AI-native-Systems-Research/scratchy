@@ -67,6 +67,7 @@ scratchy-state-decoder-gdn = { path = "../../crates/state/decoder/gdn" }
 scratchy-subtile = { path = "../../crates/compiler/subtile" }
 scratchy-target-metal-worker = { path = "crates/worker" }
 scratchy-tensors = { path = "../../crates/tensors" }
+scratchy-tls-provider = { path = "../../crates/core/tls-provider" }
 scratchy-vision = { path = "../../crates/models/vision" }
 
 # Dev/test builds: line tables only, as the root's (its Cargo.toml says why).

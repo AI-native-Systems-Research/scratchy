@@ -3,11 +3,12 @@
 //! Every HTTPS client in the workspace — model downloads, `chat --url`, bench
 //! dataset fetches, the RAG embedding POST, the weight prober, the Hub-registry
 //! build script — builds its agent from [`agent_config`], so the client side of
-//! the tree runs rustls on `ring`, the provider the server's TLS
-//! (`scratchy-serving-api`'s `tls` feature, server.rs) takes too: one TLS
-//! provider for the tree. The workspace's `ureq` is built
-//! `rustls-no-provider`: without this config an agent would panic on its
-//! first HTTPS call, so construction itself
+//! the tree runs rustls on the tree's one `CryptoProvider`
+//! (`scratchy-tls-provider`: ring + the RFC 10024 X25519MLKEM768 hybrid), the
+//! provider the server's TLS (`scratchy-serving-api`'s `tls` feature,
+//! server.rs) takes too: one TLS provider for the tree. The workspace's `ureq`
+//! is built `rustls-no-provider`: without this config an agent would panic on
+//! its first HTTPS call, so construction itself
 //! is owned here — root `clippy.toml` bans `ureq::Agent::config_builder`, the
 //! one-shot `ureq::get`/`post`/… verbs, `ureq::agent`/`run` and
 //! `TlsConfig::builder` outside this crate (this crate carries its own
@@ -30,8 +31,8 @@ pub fn agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope
 }
 
 /// The same config with certificate verification disabled, for the bench
-/// harness's loopback test server only. The handshake still runs on the ring
-/// provider — `rustls-no-provider` leaves no default to fall back to.
+/// harness's loopback test server only. The handshake still runs on the
+/// tree's provider — `rustls-no-provider` leaves no default to fall back to.
 pub fn insecure_agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder().tls_config(builder().disable_verification(true).build())
 }
@@ -42,5 +43,5 @@ fn tls_config() -> ureq::tls::TlsConfig {
 
 fn builder() -> ureq::tls::TlsConfigBuilder {
     ureq::tls::TlsConfig::builder()
-        .unversioned_rustls_crypto_provider(rustls::crypto::ring::default_provider().into())
+        .unversioned_rustls_crypto_provider(scratchy_tls_provider::crypto_provider().into())
 }

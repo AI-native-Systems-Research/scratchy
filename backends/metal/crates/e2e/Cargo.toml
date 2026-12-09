@@ -20,7 +20,6 @@ metrics = ["scratchy-serving-api/metrics"]
 [dependencies]
 # HTTP client
 reqwest = { workspace = true }
-rustls = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
@@ -40,6 +39,9 @@ tracing = { workspace = true }
 
 # Server stack (in-process startup)
 scratchy-core-common = { workspace = true }
+# The tree's one rustls CryptoProvider, installed as the process default for
+# reqwest (built rustls-no-provider) at each test entry point.
+scratchy-tls-provider = { workspace = true }
 # `fetch`: a test's model the HF cache lacks downloads at server startup.
 scratchy-serving-api = { workspace = true, features = ["fetch"] }
 # Metal backend — used only to probe Metal 4 availability so GPU-only e2e tests

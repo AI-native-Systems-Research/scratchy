@@ -79,7 +79,7 @@ async fn start_otel_server() -> (u16, String, OtelTestServer) {
     });
 
     // Wait for health.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = scratchy_tls_provider::install_default();
     let client = reqwest::Client::new();
     let health_url = format!("{base_url}/health");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);

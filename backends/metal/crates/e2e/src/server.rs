@@ -561,7 +561,7 @@ fn resolve_binary_path() -> Result<std::path::PathBuf> {
 
 /// Poll the /health endpoint until it returns 200 or we time out.
 async fn wait_for_health(base_url: &str, timeout: Duration) -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = scratchy_tls_provider::install_default();
     let client = reqwest::Client::new();
     let health_url = format!("{base_url}/health");
     let start = std::time::Instant::now();
@@ -591,7 +591,7 @@ async fn wait_for_health_with_child(
     child: &mut std::process::Child,
     timeout: Duration,
 ) -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = scratchy_tls_provider::install_default();
     let client = reqwest::Client::new();
     let health_url = format!("{base_url}/health");
     let start = std::time::Instant::now();

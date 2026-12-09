@@ -1,0 +1,29 @@
+[package]
+name = "scratchy-tls-provider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# Publishable (no `publish = false`): scratchy-tls names it unconditionally,
+# so it sits in the published set's graph and must package.
+description = "The tree's one rustls CryptoProvider: ring, plus the RFC 10024 X25519MLKEM768 hybrid key exchange"
+
+[dependencies]
+rustls = { workspace = true }
+# The X25519 half of the hybrid group and the RNG every secret draw goes
+# through. Must stay version-compatible with the ring the rustls workspace
+# row links (0.17); cargo unifies the two into one instance.
+ring = "0.17"
+# The ML-KEM-768 half: Cryspen's formally verified implementation (F*
+# extracted, FIPS 203). `default-features = false` keeps the 1024 and 512
+# parameter sets and the simd backends out — only mlkem768 is linked.
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
+# The signature-verification algorithm constants for the provider's table
+# below. Must stay the same 0.103 instance rustls links, so the trait
+# objects are the same type; cargo unifies both on ^0.103.
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring"] }
+zeroize = "1"
+
+[dev-dependencies]
+# The handshake test's self-signed certificate.
+rcgen = { workspace = true }

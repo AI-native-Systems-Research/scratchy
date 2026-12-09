@@ -26,8 +26,16 @@ guided-decoding = ["scratchy-serving-worker/guided-decoding"]
 multimodal = ["scratchy-core-model/multimodal", "dep:image", "dep:scratchy-vision", "scratchy-forward-compiler/vision"]
 # axum-server is the TLS listener ONLY — the plain-HTTP path binds a
 # tokio TcpListener and runs `axum::serve`. Keeping it here (not in `serve`)
-# means a non-TLS server build never pulls tokio-rustls/arc-swap/fs-err.
-tls = ["serve", "dep:axum-server", "rustls", "rustls-pemfile"]
+# means a non-TLS server build never pulls tokio-rustls/arc-swap/fs-err,
+# or the provider crate below (ring + libcrux's ML-KEM) — `rag`'s
+# scratchy-tls door brings those only when a client is built too.
+tls = [
+  "serve",
+  "dep:axum-server",
+  "rustls",
+  "rustls-pemfile",
+  "dep:scratchy-tls-provider",
+]
 metrics = ["prometheus"]
 # EXPERIMENTAL, off by default: serve a tools-bearing `/v1/messages` request as
 # per-tool relocatable spans instead of one flat chat prompt.
@@ -94,6 +102,9 @@ ndarray = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
 # The TLS config that agent takes (the tree's one client-TLS door).
 scratchy-tls = { workspace = true, optional = true }
+# The tree's one rustls CryptoProvider: the TLS server's `ServerConfig` is
+# built on it (server.rs), matching the client doors.
+scratchy-tls-provider = { workspace = true, optional = true }
 itertools = "0.14"
 
 [dev-dependencies]

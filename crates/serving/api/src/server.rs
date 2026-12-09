@@ -367,7 +367,7 @@ fn build_tls_config(
         .map_err(|e| format!("failed to parse private key: {}", e))?
         .ok_or("no private key found in ssl_keyfile")?;
 
-    let provider = rustls::crypto::ring::default_provider().into();
+    let provider = scratchy_tls_provider::crypto_provider().into();
 
     let tls_config = if let Some(ca_path) = ca_certs {
         info!("Client certificate verification enabled (CA: {})", ca_path);
@@ -1912,7 +1912,7 @@ mod tests {
         .expect("server did not start within 5s");
 
         // Connect with reqwest trusting the test CA.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = scratchy_tls_provider::install_default();
         let ca_cert = reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap();
         let client = reqwest::Client::builder()
             .add_root_certificate(ca_cert)
@@ -1972,7 +1972,7 @@ mod tests {
         .expect("server did not start within 5s");
 
         // Plain HTTP to an HTTPS port should fail.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = scratchy_tls_provider::install_default();
         let client = reqwest::Client::new();
         let result = client
             .get(format!("http://127.0.0.1:{}/health", listening_addr.port()))
