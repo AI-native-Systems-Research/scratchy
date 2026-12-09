@@ -4,17 +4,13 @@
 //! Anthropic Messages API (`/v1/messages`) — translation layer over the
 //! internal chat completion engine.
 
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::info;
 
 use scratchy_core_common::RequestId;
@@ -23,6 +19,9 @@ use crate::engine::StreamDelta;
 use crate::error::{ApiJson, ServeError};
 use crate::protocol;
 use crate::server::AppState;
+#[cfg(feature = "tool-spans")]
+use crate::sse::Written;
+use crate::sse::{DeltaEvents, Deltas, Sse, SseWriter};
 
 // ---------------------------------------------------------------------------
 // Request types
@@ -904,9 +903,7 @@ fn completion_to_messages_response(
 /// event stream. The prefill — the part spans accelerates — already happened;
 /// the decode is small, so buffering it before replaying is fine.
 #[cfg(feature = "tool-spans")]
-fn stream_buffered_messages_response(
-    msg: MessagesResponse,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+fn stream_buffered_messages_response(msg: MessagesResponse) -> Sse<Written> {
     let mut events: Vec<(&'static str, Value)> = Vec::new();
     events.push((
         "message_start",
@@ -1015,15 +1012,11 @@ fn stream_buffered_messages_response(
         serde_json::json!({ "type": "message_stop" }),
     ));
 
-    let sse: Vec<Result<Event, Infallible>> = events
-        .into_iter()
-        .map(|(name, payload)| {
-            Ok(Event::default()
-                .event(name)
-                .data(serde_json::to_string(&payload).unwrap_or_default()))
-        })
-        .collect();
-    Sse::new(tokio_stream::iter(sse)).keep_alive(KeepAlive::default())
+    Sse::written(|out| {
+        for &(name, ref payload) in &events {
+            out.json(Some(name), payload);
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1410,23 +1403,19 @@ fn stream_messages_response(
     request_id: RequestId,
     model: String,
     rx: tokio::sync::mpsc::UnboundedReceiver<StreamDelta>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
-    let (tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+) -> Sse<Deltas<AnthropicSseEncoder>> {
+    Sse::deltas(rx, AnthropicSseEncoder::new(request_id, model))
+}
 
-    tokio::spawn(async move {
-        let mut encoder = AnthropicSseEncoder::new(request_id, model);
-        let mut stream = UnboundedReceiverStream::new(rx);
-        while let Some(delta) = stream.next().await {
-            for (event, payload) in encoder.push(&delta) {
-                let _ = tx.send(Ok(Event::default()
-                    .event(event)
-                    .json_data(payload)
-                    .unwrap()));
-            }
+impl DeltaEvents for AnthropicSseEncoder {
+    fn delta(&mut self, delta: StreamDelta, out: &mut SseWriter<'_>) {
+        for (event, payload) in self.push(&delta) {
+            out.json(Some(event), &payload);
         }
-    });
+    }
 
-    Sse::new(UnboundedReceiverStream::new(out_rx)).keep_alive(KeepAlive::default())
+    /// The finishing delta's events end the stream: nothing follows it.
+    fn finish(&mut self, _out: &mut SseWriter<'_>) {}
 }
 
 // ---------------------------------------------------------------------------

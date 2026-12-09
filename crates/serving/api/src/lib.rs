@@ -44,4 +44,6 @@ pub mod responses;
 pub mod server;
 pub mod signal;
 pub mod spans;
+#[cfg(feature = "serve")]
+mod sse;
 pub mod tool_parser;

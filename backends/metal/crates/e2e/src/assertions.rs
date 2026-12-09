@@ -54,7 +54,7 @@ pub fn assert_valid_chat_response(resp: &ChatCompletionResponse) {
 /// Assert that a streaming chat completion response is well-formed.
 ///
 /// `chunks` should be the parsed SSE chunks (excluding `[DONE]`).
-pub fn assert_valid_stream(chunks: &[ChatCompletionStreamResponse]) {
+pub fn assert_valid_stream(chunks: &[ChatCompletionStreamResponse<'_>]) {
     assert!(!chunks.is_empty(), "stream should have at least one chunk");
 
     // All chunks should have the same id and model
@@ -81,10 +81,10 @@ pub fn assert_valid_stream(chunks: &[ChatCompletionStreamResponse]) {
 }
 
 /// Collect all text content from stream chunks into a single string.
-pub fn collect_stream_text(chunks: &[ChatCompletionStreamResponse]) -> String {
+pub fn collect_stream_text(chunks: &[ChatCompletionStreamResponse<'_>]) -> String {
     let mut text = String::new();
     for chunk in chunks {
-        for choice in &chunk.choices {
+        for choice in chunk.choices.iter() {
             if let Some(ref content) = choice.delta.content {
                 text.push_str(content);
             }
