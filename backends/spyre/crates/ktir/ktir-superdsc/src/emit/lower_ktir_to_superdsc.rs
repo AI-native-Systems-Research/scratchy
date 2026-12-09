@@ -60,7 +60,7 @@ use crate::sdsc_abstract::{MatK, MatM, MatN};
 use crate::superdsc_opspec::{
     DataFormat, Df, Fp8, Fp16, Fp32, ItDim, SdscFoldSet, SenUint32, StickExtent,
 };
-use crate::work::{CoreSplit, DeviceWidth, FP16_ELEMS_PER_STICK};
+use crate::work::{DeviceWidth, FP16_ELEMS_PER_STICK};
 use ktir_core::affine::AffineExpr;
 use ktir_core::attrkey::AttrKey;
 use ktir_core::ddl_binds::DeviceOp;
@@ -6166,33 +6166,6 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
     let n_dev =
         DeviceWidth::for_matmul(m, n, k, matches!(proof.origin, OperandOrigin::Windowed)).get();
     let macs = m as u64 * n_dev as u64 * k as u64;
-    // ── GUARD #11 (util floor) computed on the PROVEN partition `CoreSplit::plan` (Kani: disjoint +
-    //    covering, #50-free) — the SAME split the emit uses (`matmul_split_map` defers to CoreSplit for
-    //    batch=1). A FLOP-heavy matmul left on <8 cores is the 1.45× sengraph regression this emitter
-    //    exists to fix; the padding above is what fills them for a prime-stick output. ──
-    let sp = CoreSplit::plan(m, n_dev);
-    let cores = sp.ncores();
-    if macs >= (1 << 20) && cores < crate::device_gen::BUILD_UTIL_FLOOR_CORES {
-        return err(format!(
-            "MatmulTile t{}: {m}×{n_dev}×{k} ({macs} MACs) CoreSplit-divided onto only {cores} \
-             core(s) — below the util floor; the OUTPUT stick count is not splittable to ≥8 even \
-             after padding.",
-            out.tid
-        ));
-    }
-    // ── GUARD (priority-1, from OBSERVED on-card crash 2026-06-25): the per-core STICK extent (N on
-    //    OUTPUT/KERNEL) MUST stay a whole 64-fp16 stick — a sub-stick split DtException's the dxp
-    //    scheduler (L3DlOpsScheduler.cpp:1040). `CoreSplit` splits `out` by STICK COUNT (whole sticks by
-    //    construction) and never splits K, so this holds; kept as a build-time seal. ──
-    if !(n_dev / sp.stick_cores).is_multiple_of(FP16_ELEMS_PER_STICK) {
-        return err(format!(
-            "MatmulTile t{}: CoreSplit stick_cores={} leaves a SUB-STICK per-core N extent \
-             (N/core={}) — must be a multiple of {FP16_ELEMS_PER_STICK}.",
-            out.tid,
-            sp.stick_cores,
-            n_dev / sp.stick_cores
-        ));
-    }
     let op_name = format!("matmul_o{}", out.tid);
     // ⭐⭐⭐⭐⭐ THE WINDOWED EMISSION — every operand's corner and the kernel's physical `in`
     // extent, stated to the one assembler that can carry them.
@@ -6344,6 +6317,45 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
             layout,
         )?
     };
+    // ── GUARD #11 (util floor), MEASURED ON THE SPLIT THE OP CARRIES. A FLOP-heavy matmul left on
+    //    <8 cores is the 1.45× sengraph regression this emitter exists to fix; the padding above is
+    //    what fills them for a prime-stick output.
+    //
+    //    ⛔ The core count is the emitted descriptor's own `WorkSplit` (`numCoresUsed_`), never a
+    //    re-planned one: the splitter that divided the op is the one fact of how many cores it
+    //    runs on. A prefill matmul (`mb > 1`, a multi-stick `out`) is divided by the cost model
+    //    (`matmul_split_plan`), which can split `mb` and `out` both where `CoreSplit::plan`'s
+    //    rows-first split cannot — a 35-row, 25-stick tile is `{mb: 5, out: 5}`, 25 cores, as
+    //    emitted, and 7 by `CoreSplit::plan`. ──
+    let work = op.dsc().work;
+    let cores = work.cores();
+    if macs >= (1 << 20) && cores < crate::device_gen::BUILD_UTIL_FLOOR_CORES {
+        return err(format!(
+            "MatmulTile t{}: {m}×{n_dev}×{k} ({macs} MACs) is divided onto only {cores} core(s) — \
+             below the util floor; the OUTPUT stick count is not splittable to ≥8 even after \
+             padding.",
+            out.tid
+        ));
+    }
+    // ── GUARD (priority-1, from OBSERVED on-card crash 2026-06-25): the per-core STICK extent (N on
+    //    OUTPUT/KERNEL) MUST stay a whole 64-fp16 stick — a sub-stick split DtException's the dxp
+    //    scheduler (L3DlOpsScheduler.cpp:1040). The splitter divides `out` by STICK COUNT (whole
+    //    sticks by construction); this seals it on the op's own `out` extent and `out` slices (a dim
+    //    the split does not cut is one slice, whole on every core). ──
+    for d in op.dsc().dscs_.dsc.space.dims().as_slice() {
+        if !matches!(d.dim, crate::wire::Dim::Out) {
+            continue;
+        }
+        let out_slices = work.slices(d.dim).unwrap_or(1);
+        let per_core = d.size.get() / out_slices;
+        if !per_core.is_multiple_of(FP16_ELEMS_PER_STICK) {
+            return err(format!(
+                "MatmulTile t{}: the op's {out_slices} `out` slice(s) leave a SUB-STICK per-core N \
+                 extent (N/core={per_core}) — must be a multiple of {FP16_ELEMS_PER_STICK}.",
+                out.tid,
+            ));
+        }
+    }
     // Default path: one f16 matmul.
     Ok(vec![op])
 }
