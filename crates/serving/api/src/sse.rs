@@ -205,7 +205,6 @@ mod tests {
     fn delta(index: u32, text: &str) -> StreamDelta {
         StreamDelta {
             index,
-            new_token_ids: Vec::new(),
             text: Some(text.to_string()),
             finish_reason: None,
             stop_reason: None,

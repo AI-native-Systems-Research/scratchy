@@ -617,8 +617,8 @@ impl DeltaEvents for ResponsesEvents {
         let mut send = |event: &'static str, data: Value| out.json(Some(event), &data);
 
         // The engine's running counts, so the finishing delta carries the totals — see
-        // `StreamUsage`. Not a sum of `new_token_ids`: the steps a tool parser buffers send
-        // no delta.
+        // `StreamUsage`. Not a count over the deltas: the steps a tool parser buffers send no
+        // delta.
         let usage = delta.usage;
 
         let has_tool_calls = delta.tool_call_deltas.is_some();
@@ -1538,7 +1538,6 @@ mod tests {
         {
             tx.send(StreamDelta {
                 index: 0,
-                new_token_ids: vec![1],
                 text: Some(text.to_string()),
                 finish_reason: finish,
                 stop_reason: None,

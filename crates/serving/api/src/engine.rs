@@ -102,10 +102,33 @@ fn validate_n(n: u32, params: &SamplingParams) -> ServeResult<usize> {
 /// uncontended by construction — one work item per request, and only phase 2 mutates.
 type SharedDetok = Arc<std::sync::Mutex<IncrementalDetokenizer>>;
 
-/// Phase 1 work item: (new_token_ids, stop_terminated, finish_reason, detokenizer).
-type DetokWork = (Vec<u32>, bool, Option<FinishReason>, SharedDetok);
 /// Phase 2 result: (detokenizer_stop_string, delta_text). The detokenizer itself never travels.
 type DetokResult = (Option<String>, Option<String>);
+
+/// The lists routing a step's outputs fills and empties again ([`route_step_outputs`]), kept from
+/// one step to the next: a steady step routes through the lists the step before it left, and
+/// allocates none.
+#[derive(Default)]
+struct OutputRoute {
+    /// Each output's detokenizer: filled by phase 1, emptied by phase 2 ([`SharedDetoks`]).
+    detoks: Vec<Option<SharedDetok>>,
+    /// Each output's detokenized text: filled by phase 2, emptied by phase 3 ([`DetokTexts`]).
+    texts: Vec<Option<DetokResult>>,
+}
+
+/// Phase 1's handoff to phase 2: a step's outputs, and in the route's list the detokenizer each
+/// one shares, one entry per output.
+struct SharedDetoks<'s> {
+    outputs: &'s [EngineCoreOutput],
+    detoks: &'s mut Vec<Option<SharedDetok>>,
+}
+
+/// Phase 2's handoff to phase 3: a step's outputs, and in the route's list the text each one
+/// detokenized to, one entry per output.
+struct DetokTexts<'s> {
+    outputs: &'s [EngineCoreOutput],
+    texts: &'s mut Vec<Option<DetokResult>>,
+}
 
 // ---------------------------------------------------------------------------
 // ControlMessage — commands sent to the step loop from HTTP handlers.
@@ -308,9 +331,9 @@ pub struct StreamUsage {
     pub cached_tokens: u32,
     /// Tokens generated so far for this choice, this step's included — the
     /// count the `request finished` log reports. Cumulative, so the last delta
-    /// a consumer sees carries the total. Not the sum of the deltas'
-    /// `new_token_ids`: a step whose text a tool parser is still buffering
-    /// sends no delta at all, and its tokens reach no consumer any other way.
+    /// a consumer sees carries the total. Not a count over the deltas: a step
+    /// whose text a tool parser is still buffering sends no delta at all, and
+    /// its tokens reach no consumer any other way.
     pub completion_tokens: u32,
 }
 
@@ -319,8 +342,6 @@ pub struct StreamUsage {
 pub struct StreamDelta {
     /// Choice index in the response (for n>1 support).
     pub index: u32,
-    /// New token IDs generated in this step.
-    pub new_token_ids: Vec<u32>,
     /// Decoded text for this step (None if no tokenizer).
     pub text: Option<String>,
     /// Finish reason, if the request completed in this step.
@@ -2005,6 +2026,7 @@ impl AsyncEngine {
         } = args;
         async move {
             let mut last_progress = Instant::now();
+            let mut route = OutputRoute::default();
             loop {
                 // 0. Drain pending embedding requests (synchronous, bypasses scheduler).
                 while let Ok(embed_req) = embed_rx.try_recv() {
@@ -2084,53 +2106,11 @@ impl AsyncEngine {
                             }
                         };
 
-                        // 4. Update scheduler gauges from stats.
-                        #[cfg(feature = "metrics")]
-                        if let Some(stats) = &outputs.scheduler_stats {
-                            let m = crate::metrics::VllmMetrics::global();
-                            m.num_requests_running.set(stats.num_running_reqs as f64);
-                            m.num_requests_waiting.set(stats.num_waiting_reqs as f64);
-                            m.kv_cache_usage_perc.set(stats.kv_cache_usage);
-                            m.gpu_cache_blocks_used
-                                .set(stats.gpu_cache_blocks_used as i64);
-                            m.gpu_cache_blocks_total
-                                .set(stats.gpu_cache_blocks_total as i64);
-                            m.prefix_cache_blocks.set(stats.num_cached_blocks as i64);
-                            if let Some(sd) = &stats.spec_decode_stats {
-                                m.spec_decode_num_drafts.inc_by(sd.num_drafts as u64);
-                                m.spec_decode_num_draft_tokens
-                                    .inc_by(sd.num_draft_tokens as u64);
-                                m.spec_decode_num_accepted_tokens
-                                    .inc_by(sd.num_accepted_tokens as u64);
-                            }
-                        }
-
-                        // 5. Route outputs to requests (brief lock).
+                        // 4. Update scheduler gauges, route outputs to requests (brief locks).
+                        let stop_string_finished =
+                            route_step_outputs(&requests, &outputs, &mut route).await;
                         if !outputs.outputs.is_empty() {
                             last_progress = Instant::now();
-
-                            // Phase 1: accumulate tokens, take detokenizers (brief lock).
-                            let detok_work = {
-                                let mut reqs = requests.lock().await;
-                                Self::process_outputs_phase1(&mut reqs, &outputs.outputs)
-                            };
-
-                            // Phase 2: parallel detokenize (no lock held).
-                            // See the note at the other call site: rayon from async blocks a
-                            // tokio worker for the whole parallel phase.
-                            let detok_results = tokio::task::block_in_place(|| {
-                                Self::parallel_detokenize(detok_work)
-                            });
-
-                            // Phase 3: apply detok results, send streams (brief lock).
-                            let stop_string_finished = {
-                                let mut reqs = requests.lock().await;
-                                Self::process_outputs_phase3(
-                                    &mut reqs,
-                                    outputs.outputs,
-                                    detok_results,
-                                )
-                            };
 
                             // A stop string finished a request the engine is still decoding —
                             // abort it there, or it runs on to max_tokens under the next
@@ -2280,6 +2260,10 @@ impl AsyncEngine {
             // step sent rides back in this box, with this output for the executor to answer a later
             // step with.
             let mut spent: Option<Box<StepCarrier>> = None;
+            // ⭐ AND SO ARE ITS OUTPUTS: routed, they come back for the next finalized step to write
+            // over, and the lists routing them filled with them ([`OutputRoute`]).
+            let mut step_outputs = scratchy_core_common::EngineCoreOutputs::default();
+            let mut route = OutputRoute::default();
             let mut gpu_in_flight: u32 = 0;
             // A step in flight that drafts (the worker's head drafts the next step's tokens) or
             // verifies (the next step's positions depend on how many drafts it keeps): nothing is
@@ -2342,9 +2326,14 @@ impl AsyncEngine {
                     let t_finalize = Instant::now();
                     let finalized_tokens = prev.sched.total_num_scheduled_tokens;
                     let finalized_reqs = prev.sched.num_scheduled_tokens.len();
-                    match client.finalize_step(&prev.sched, &prev_output) {
+                    match client.finalize_step_into(&prev.sched, &prev_output, &mut step_outputs) {
                         Ok(outputs) => {
-                            let stop_string_finished = route_step_outputs(&requests, outputs).await;
+                            let stop_string_finished = match outputs {
+                                Some(outputs) => {
+                                    route_step_outputs(&requests, outputs, &mut route).await
+                                }
+                                None => Vec::new(),
+                            };
                             // A stop string finished a request the engine is still decoding —
                             // abort it there, or it runs on to max_tokens under the next
                             // request's steps (#711).
@@ -2550,8 +2539,11 @@ impl AsyncEngine {
 
             // Finalize any remaining deferred output before shutdown.
             if let Some((prev, prev_output)) = deferred.take() {
-                if let Ok(outputs) = client.finalize_step(&prev.sched, &prev_output) {
-                    let stop_string_finished = route_step_outputs(&requests, outputs).await;
+                if let Ok(Some(outputs)) =
+                    client.finalize_step_into(&prev.sched, &prev_output, &mut step_outputs)
+                {
+                    let stop_string_finished =
+                        route_step_outputs(&requests, outputs, &mut route).await;
                     // A stop string finished a request the engine is still decoding —
                     // abort it there, or it runs on to max_tokens under the next
                     // request's steps (#711).
@@ -2735,123 +2727,122 @@ impl AsyncEngine {
     // ------------------------------------------------------------------
 
     /// Phase 1: Under lock — accumulate tokens, timing, logprobs on each
-    /// request and take out the detokenizer for parallel processing.
+    /// request and share out the detokenizer for parallel processing.
     ///
-    /// Returns one entry per output. `Some(...)` contains the detokenizer
-    /// and the data it needs; `None` means the output had no detokenizer
-    /// (or the request was not found).
-    fn process_outputs_phase1(
+    /// Fills `detoks` with one entry per output. `Some(...)` is the request's detokenizer;
+    /// `None` means the output had no detokenizer (or the request was not found).
+    fn process_outputs_phase1<'s>(
         requests: &mut HashMap<RequestId, RequestState>,
-        outputs: &[EngineCoreOutput],
-    ) -> Vec<Option<DetokWork>> {
-        outputs
-            .iter()
-            .map(|output| {
-                let Some(req_state) = requests.get_mut(&output.request_id) else {
-                    debug!("Output for unknown request {}, ignoring", output.request_id);
-                    return None;
-                };
-                // Finished here already (a stop string matched; a non-streaming entry waits to be
-                // collected): what the steps still in flight for it produced is not its output.
-                if req_state.finish_reason.is_some() {
-                    return None;
-                }
+        outputs: &'s [EngineCoreOutput],
+        detoks: &'s mut Vec<Option<SharedDetok>>,
+    ) -> SharedDetoks<'s> {
+        let shared = outputs.iter().map(|output| {
+            let Some(req_state) = requests.get_mut(&output.request_id) else {
+                debug!("Output for unknown request {}, ignoring", output.request_id);
+                return None;
+            };
+            // Finished here already (a stop string matched; a non-streaming entry waits to be
+            // collected): what the steps still in flight for it produced is not its output.
+            if req_state.finish_reason.is_some() {
+                return None;
+            }
 
-                // Track output tokens.
-                #[cfg(feature = "metrics")]
-                {
-                    let metrics = crate::metrics::VllmMetrics::global();
-                    metrics
-                        .output_tokens_total
-                        .inc_by(output.new_token_ids.len() as u64);
-                }
+            // Track output tokens.
+            #[cfg(feature = "metrics")]
+            {
+                let metrics = crate::metrics::VllmMetrics::global();
+                metrics
+                    .output_tokens_total
+                    .inc_by(output.new_token_ids.len() as u64);
+            }
 
-                // --- TTFT / ITL timing ---
-                let now = Instant::now();
-                if !output.new_token_ids.is_empty() {
-                    if req_state.first_token_time.is_none() {
-                        req_state.first_token_time = Some(now);
-                        if std::env::var_os("SCRATCHY_TTFT_PHASE").is_some() {
-                            eprintln!(
-                                "[ttft-host] submit_to_first_token={:.2} ms  (queue + prefill forward + sample + detokenize)",
-                                now.duration_since(req_state.submit_time).as_secs_f64() * 1e3,
-                            );
-                        }
-                        #[cfg(feature = "metrics")]
-                        {
-                            let ttft = now.duration_since(req_state.submit_time).as_secs_f64();
-                            crate::metrics::VllmMetrics::global()
-                                .time_to_first_token_seconds
-                                .observe(ttft);
-                        }
-                    } else if let Some(last) = req_state.last_token_time {
-                        let itl = now.duration_since(last).as_secs_f64();
-                        #[cfg(feature = "metrics")]
-                        crate::metrics::VllmMetrics::global()
-                            .inter_token_latency_seconds
-                            .observe(itl);
-                        req_state.itl_count += 1;
-                        req_state.itl_sum += itl;
-                        #[cfg(feature = "live-stats")]
-                        req_state.itl_samples.push((itl * 1000.0) as f32);
+            // --- TTFT / ITL timing ---
+            let now = Instant::now();
+            if !output.new_token_ids.is_empty() {
+                if req_state.first_token_time.is_none() {
+                    req_state.first_token_time = Some(now);
+                    if std::env::var_os("SCRATCHY_TTFT_PHASE").is_some() {
+                        eprintln!(
+                            "[ttft-host] submit_to_first_token={:.2} ms  (queue + prefill forward + sample + detokenize)",
+                            now.duration_since(req_state.submit_time).as_secs_f64() * 1e3,
+                        );
                     }
-                    req_state.last_token_time = Some(now);
+                    #[cfg(feature = "metrics")]
+                    {
+                        let ttft = now.duration_since(req_state.submit_time).as_secs_f64();
+                        crate::metrics::VllmMetrics::global()
+                            .time_to_first_token_seconds
+                            .observe(ttft);
+                    }
+                } else if let Some(last) = req_state.last_token_time {
+                    let itl = now.duration_since(last).as_secs_f64();
+                    #[cfg(feature = "metrics")]
+                    crate::metrics::VllmMetrics::global()
+                        .inter_token_latency_seconds
+                        .observe(itl);
+                    req_state.itl_count += 1;
+                    req_state.itl_sum += itl;
+                    #[cfg(feature = "live-stats")]
+                    req_state.itl_samples.push((itl * 1000.0) as f32);
                 }
+                req_state.last_token_time = Some(now);
+            }
 
-                // Accumulate tokens and logprobs.
-                req_state.generated_token_ids.extend(&output.new_token_ids);
-                if let Some(lps) = &output.new_logprobs {
-                    req_state.logprobs.extend(lps.iter().cloned());
-                }
-                if let Some(plps) = &output.new_prompt_logprobs {
-                    req_state.prompt_logprobs = Some(plps.clone());
-                }
+            // Accumulate tokens and logprobs.
+            req_state.generated_token_ids.extend(&output.new_token_ids);
+            if let Some(lps) = &output.new_logprobs {
+                req_state.logprobs.extend(lps.iter().cloned());
+            }
+            if let Some(plps) = &output.new_prompt_logprobs {
+                req_state.prompt_logprobs = Some(plps.clone());
+            }
 
-                // Update cached tokens.
-                if output.num_cached_tokens > 0 {
-                    req_state.num_cached_tokens = output.num_cached_tokens;
-                }
+            // Update cached tokens.
+            if output.num_cached_tokens > 0 {
+                req_state.num_cached_tokens = output.num_cached_tokens;
+            }
 
-                // Store pooler output if present.
-                if output.pooler_output.is_some() {
-                    req_state.pooler_output = output.pooler_output.clone();
-                }
+            // Store pooler output if present.
+            if output.pooler_output.is_some() {
+                req_state.pooler_output = output.pooler_output.clone();
+            }
 
-                // SHARE the detokenizer with the parallel phase; do NOT move it out. Taking it here
-                // is what left the state publicly detokenizer-less for the whole of phase 2.
-                let stop_terminated = output.finish_reason == Some(FinishReason::Stop);
-                req_state.detokenizer.clone().map(|detok| {
-                    (
-                        output.new_token_ids.clone(),
-                        stop_terminated,
-                        output.finish_reason,
-                        detok,
-                    )
-                })
-            })
-            .collect()
+            // SHARE the detokenizer with the parallel phase; do NOT move it out. Taking it here
+            // is what left the state publicly detokenizer-less for the whole of phase 2.
+            req_state.detokenizer.clone()
+        });
+        detoks.clear();
+        detoks.extend(shared);
+        SharedDetoks { outputs, detoks }
     }
 
     /// Phase 2: No lock — run detokenization in parallel using Rayon.
     ///
-    /// Each work item runs `detok.update()` + `detok.get_next_output_text()`
-    /// concurrently across a thread pool, removing tokenizer decode calls
-    /// from the critical path.
-    fn parallel_detokenize(work: Vec<Option<DetokWork>>) -> Vec<Option<DetokResult>> {
-        work.into_par_iter()
-            .map(|item| {
-                item.map(|(new_token_ids, stop_terminated, finish_reason, detok)| {
+    /// Each output phase 1 shared a detokenizer for runs `detok.update()` +
+    /// `detok.get_next_output_text()` over its new tokens, concurrently across a thread pool,
+    /// removing tokenizer decode calls from the critical path. Empties phase 1's list into
+    /// `texts`, one entry per output.
+    fn parallel_detokenize<'s>(
+        SharedDetoks { outputs, detoks }: SharedDetoks<'s>,
+        texts: &'s mut Vec<Option<DetokResult>>,
+    ) -> DetokTexts<'s> {
+        (outputs.par_iter())
+            .zip(detoks.par_drain(..))
+            .map(|(output, detok)| {
+                detok.map(|detok| {
                     // Uncontended: one work item per request, and this is the only mutator. A
                     // poisoned lock hands back its inner value rather than propagating — the
                     // worst case is one stale delta, against losing the whole sequence's text.
                     let mut detok = detok.lock().unwrap_or_else(|e| e.into_inner());
-                    let detok_stop = detok.update(&new_token_ids, stop_terminated);
-                    let is_finished = finish_reason.is_some() || detok_stop.is_some();
+                    let stop_terminated = output.finish_reason == Some(FinishReason::Stop);
+                    let detok_stop = detok.update(&output.new_token_ids, stop_terminated);
+                    let is_finished = output.finish_reason.is_some() || detok_stop.is_some();
                     let delta_text = detok.get_next_output_text(is_finished, true);
                     (detok_stop, Some(delta_text))
                 })
             })
-            .collect()
+            .collect_into_vec(texts);
+        DetokTexts { outputs, texts }
     }
 
     /// End the requests `pick` selects, which the engine will produce no more output for, with
@@ -2875,7 +2866,6 @@ impl AsyncEngine {
             if let Some(tx) = req_state.stream_tx.take() {
                 let _ = tx.send(StreamDelta {
                     index: req_state.choice.index,
-                    new_token_ids: Vec::new(),
                     text: None,
                     finish_reason: Some(FinishReason::Abort),
                     stop_reason: None,
@@ -2892,12 +2882,11 @@ impl AsyncEngine {
         }
     }
 
-    /// Phase 3: Under lock — put detokenizers back, apply detok results,
-    /// send streaming deltas, handle finish/cleanup.
+    /// Phase 3: Under lock — apply detok results, send streaming deltas, handle finish/cleanup.
+    /// Empties phase 2's list.
     fn process_outputs_phase3(
         requests: &mut HashMap<RequestId, RequestState>,
-        outputs: Vec<EngineCoreOutput>,
-        detok_results: Vec<Option<DetokResult>>,
+        DetokTexts { outputs, texts }: DetokTexts<'_>,
     ) -> Vec<RequestId> {
         // The requests this call finishes by a STOP STRING alone — the engine kept
         // decoding them, because a stop string is not an engine-side criterion
@@ -2908,7 +2897,7 @@ impl AsyncEngine {
         // (a 3.3x first-token latency), and its eventual retirement changes the
         // batch's composition under whoever is still decoding (#711).
         let mut stop_string_finished: Vec<RequestId> = Vec::new();
-        for (output, detok_result) in outputs.into_iter().zip(detok_results) {
+        for (output, detok_result) in outputs.iter().zip(texts.drain(..)) {
             let Some(req_state) = requests.get_mut(&output.request_id) else {
                 // Already logged in Phase 1.
                 continue;
@@ -2929,7 +2918,6 @@ impl AsyncEngine {
             let (detokenizer_stop, delta_text) = detok_result
                 .unwrap_or_else(|| (None, Some(placeholder_text(&output.new_token_ids))));
 
-            // Captured before `output` is consumed by the stream deltas below.
             // The engine's own finish for this step means it has already retired
             // the request — only a detokenizer-only finish leaves it running.
             if detokenizer_stop.is_some() && output.finish_reason.is_none() {
@@ -2971,7 +2959,9 @@ impl AsyncEngine {
                 // (Gemma 4's channels open after content too) keep routing
                 // every delta; strictly reasoning-first formats stop here once
                 // content has been seen.
-                let (reasoning_delta, content_text_for_tools) =
+                // The step's content: its text past the reasoning, which the tool parser reads
+                // and, with none, is what the delta carries.
+                let (reasoning_delta, content_text) =
                     if let Some(ref mut rp_state) = req_state.reasoning_parser_state {
                         if !req_state.reasoning_ended || rp_state.interleaved() {
                             // The final delta folds in the parser's
@@ -3036,16 +3026,16 @@ impl AsyncEngine {
                             }
                         } else {
                             // Reasoning already ended — pass text to tool parser or as content.
-                            (None, delta_text.clone())
+                            (None, delta_text)
                         }
                     } else {
                         // No reasoning parser — pass text through as-is.
-                        (None, delta_text.clone())
+                        (None, delta_text)
                     };
 
                 // Phase 2: Tool parsing on content portion (only after reasoning ends).
                 if let Some(ref mut parser_state) = req_state.tool_parser_state {
-                    if let Some(ref content_text) = content_text_for_tools {
+                    if let Some(ref content_text) = content_text {
                         // The tool parser reads the content alone: past the reasoning, which
                         // it would otherwise emit as content (`</think>` included).
                         let previous_len = req_state.accumulated_content.len();
@@ -3066,7 +3056,6 @@ impl AsyncEngine {
                                 let attach_finish = is_finished && !req_state.tool_calls_emitted;
                                 let delta = StreamDelta {
                                     index: req_state.choice.index,
-                                    new_token_ids: output.new_token_ids.clone(),
                                     text: Some(content),
                                     finish_reason: if attach_finish {
                                         delta_finish_reason
@@ -3091,7 +3080,6 @@ impl AsyncEngine {
                                 if let Some(reasoning) = reasoning_delta {
                                     let delta = StreamDelta {
                                         index: req_state.choice.index,
-                                        new_token_ids: vec![],
                                         text: None,
                                         finish_reason: None,
                                         stop_reason: None,
@@ -3109,7 +3097,6 @@ impl AsyncEngine {
                                     req_state.tool_calls_emitted = true;
                                     let delta = StreamDelta {
                                         index: req_state.choice.index,
-                                        new_token_ids: output.new_token_ids.clone(),
                                         text: None,
                                         finish_reason: None,
                                         stop_reason: None,
@@ -3126,7 +3113,6 @@ impl AsyncEngine {
                                 if let Some(reasoning) = reasoning_delta {
                                     let delta = StreamDelta {
                                         index: req_state.choice.index,
-                                        new_token_ids: output.new_token_ids.clone(),
                                         text: None,
                                         finish_reason: None,
                                         stop_reason: None,
@@ -3160,7 +3146,6 @@ impl AsyncEngine {
                             // `length` (the call was cut off).
                             let finish_delta = StreamDelta {
                                 index: req_state.choice.index,
-                                new_token_ids: vec![],
                                 text: None,
                                 finish_reason: delta_finish_reason,
                                 stop_reason: delta_stop_reason.clone(),
@@ -3176,7 +3161,6 @@ impl AsyncEngine {
                         // reason (see the finish above).
                         let delta = StreamDelta {
                             index: req_state.choice.index,
-                            new_token_ids: output.new_token_ids.clone(),
                             text: None,
                             finish_reason: delta_finish_reason,
                             stop_reason: delta_stop_reason.clone(),
@@ -3190,7 +3174,6 @@ impl AsyncEngine {
                         // Only reasoning, no content for tool parser yet.
                         let delta = StreamDelta {
                             index: req_state.choice.index,
-                            new_token_ids: output.new_token_ids.clone(),
                             text: None,
                             finish_reason: None,
                             stop_reason: None,
@@ -3203,16 +3186,10 @@ impl AsyncEngine {
                     }
                 } else {
                     // No tool parsing — send content (or reasoning) directly.
-                    let text_out = if req_state.reasoning_parser_state.is_some() {
-                        content_text_for_tools
-                    } else {
-                        delta_text
-                    };
-                    if text_out.is_some() || reasoning_delta.is_some() || is_finished {
+                    if content_text.is_some() || reasoning_delta.is_some() || is_finished {
                         let delta = StreamDelta {
                             index: req_state.choice.index,
-                            new_token_ids: output.new_token_ids,
-                            text: text_out,
+                            text: content_text,
                             finish_reason: delta_finish_reason,
                             stop_reason: delta_stop_reason.clone(),
                             logprobs: step_logprobs.clone(),
@@ -3228,7 +3205,7 @@ impl AsyncEngine {
             // Update request state finish/stop reason.
             if is_finished && req_state.finish_reason.is_none() {
                 req_state.finish_reason = delta_finish_reason;
-                req_state.stop_reason = delta_stop_reason.or(output.stop_reason);
+                req_state.stop_reason = delta_stop_reason.or_else(|| output.stop_reason.clone());
             }
 
             // Log and clean up when done.
@@ -4085,57 +4062,51 @@ fn executor_thread_loop(
 /// criterion), and the caller must abort them engine-side (#711).
 async fn route_step_outputs(
     requests: &Mutex<HashMap<RequestId, RequestState>>,
-    outputs: scratchy_serving_engine::engine_core::StepOutputs,
+    outputs: &scratchy_core_common::EngineCoreOutputs,
+    route: &mut OutputRoute,
 ) -> Vec<RequestId> {
-    let mut stop_string_finished: Vec<RequestId> = Vec::new();
-    if let Some(engine_outputs) = outputs {
-        // Update scheduler gauges from stats.
-        #[cfg(feature = "metrics")]
-        if let Some(stats) = &engine_outputs.scheduler_stats {
-            let m = crate::metrics::VllmMetrics::global();
-            m.num_requests_running.set(stats.num_running_reqs as f64);
-            m.num_requests_waiting.set(stats.num_waiting_reqs as f64);
-            m.kv_cache_usage_perc.set(stats.kv_cache_usage);
-            m.gpu_cache_blocks_used
-                .set(stats.gpu_cache_blocks_used as i64);
-            m.gpu_cache_blocks_total
-                .set(stats.gpu_cache_blocks_total as i64);
-            m.prefix_cache_blocks.set(stats.num_cached_blocks as i64);
-            if let Some(sd) = &stats.spec_decode_stats {
-                m.spec_decode_num_drafts.inc_by(sd.num_drafts as u64);
-                m.spec_decode_num_draft_tokens
-                    .inc_by(sd.num_draft_tokens as u64);
-                m.spec_decode_num_accepted_tokens
-                    .inc_by(sd.num_accepted_tokens as u64);
-            }
-        }
-
-        if !engine_outputs.outputs.is_empty() {
-            // Phase 1: accumulate tokens, take detokenizers (brief lock).
-            let detok_work = {
-                let mut reqs = requests.lock().await;
-                AsyncEngine::process_outputs_phase1(&mut reqs, &engine_outputs.outputs)
-            };
-
-            // Phase 2: parallel detokenize (no lock held).
-            // RAYON FROM AN ASYNC FN BLOCKS A TOKIO WORKER, and the block scales with batch size —
-            // which is what stretched the window this phase used to leave open. `block_in_place`
-            // hands the worker's other tasks to a sibling thread for the duration.
-            let detok_results =
-                tokio::task::block_in_place(|| AsyncEngine::parallel_detokenize(detok_work));
-
-            // Phase 3: apply detok results, send streams (brief lock).
-            {
-                let mut reqs = requests.lock().await;
-                stop_string_finished.extend(AsyncEngine::process_outputs_phase3(
-                    &mut reqs,
-                    engine_outputs.outputs,
-                    detok_results,
-                ));
-            }
+    // Update scheduler gauges from stats.
+    #[cfg(feature = "metrics")]
+    if let Some(stats) = &outputs.scheduler_stats {
+        let m = crate::metrics::VllmMetrics::global();
+        m.num_requests_running.set(stats.num_running_reqs as f64);
+        m.num_requests_waiting.set(stats.num_waiting_reqs as f64);
+        m.kv_cache_usage_perc.set(stats.kv_cache_usage);
+        m.gpu_cache_blocks_used
+            .set(stats.gpu_cache_blocks_used as i64);
+        m.gpu_cache_blocks_total
+            .set(stats.gpu_cache_blocks_total as i64);
+        m.prefix_cache_blocks.set(stats.num_cached_blocks as i64);
+        if let Some(sd) = &stats.spec_decode_stats {
+            m.spec_decode_num_drafts.inc_by(sd.num_drafts as u64);
+            m.spec_decode_num_draft_tokens
+                .inc_by(sd.num_draft_tokens as u64);
+            m.spec_decode_num_accepted_tokens
+                .inc_by(sd.num_accepted_tokens as u64);
         }
     }
-    stop_string_finished
+
+    if outputs.outputs.is_empty() {
+        return Vec::new();
+    }
+    let OutputRoute { detoks, texts } = route;
+
+    // Phase 1: accumulate tokens, share out detokenizers (brief lock).
+    let shared = {
+        let mut reqs = requests.lock().await;
+        AsyncEngine::process_outputs_phase1(&mut reqs, &outputs.outputs, detoks)
+    };
+
+    // Phase 2: parallel detokenize (no lock held).
+    // RAYON FROM AN ASYNC FN BLOCKS A TOKIO WORKER, and the block scales with batch size —
+    // which is what stretched the window this phase used to leave open. `block_in_place`
+    // hands the worker's other tasks to a sibling thread for the duration.
+    let detokenized =
+        tokio::task::block_in_place(|| AsyncEngine::parallel_detokenize(shared, texts));
+
+    // Phase 3: apply detok results, send streams (brief lock).
+    let mut reqs = requests.lock().await;
+    AsyncEngine::process_outputs_phase3(&mut reqs, detokenized)
 }
 
 // ---------------------------------------------------------------------------
@@ -4663,9 +4634,28 @@ mod tests {
 
     /// One engine output through the server's output path: phase 1, the detokenizer, phase 3.
     fn run_output(requests: &mut HashMap<RequestId, RequestState>, output: EngineCoreOutput) {
-        let work = AsyncEngine::process_outputs_phase1(requests, std::slice::from_ref(&output));
-        let results = AsyncEngine::parallel_detokenize(work);
-        AsyncEngine::process_outputs_phase3(requests, vec![output], results);
+        let outputs = [output];
+        let OutputRoute {
+            mut detoks,
+            mut texts,
+        } = OutputRoute::default();
+        let shared = AsyncEngine::process_outputs_phase1(requests, &outputs, &mut detoks);
+        let detokenized = AsyncEngine::parallel_detokenize(shared, &mut texts);
+        AsyncEngine::process_outputs_phase3(requests, detokenized);
+    }
+
+    /// Phase 3 of one engine output, `text` phase 2's entry for it.
+    fn run_phase3(
+        requests: &mut HashMap<RequestId, RequestState>,
+        output: EngineCoreOutput,
+        text: Option<DetokResult>,
+    ) -> Vec<RequestId> {
+        let texts = &mut vec![text];
+        let detokenized = DetokTexts {
+            outputs: &[output],
+            texts,
+        };
+        AsyncEngine::process_outputs_phase3(requests, detokenized)
     }
 
     pub(super) fn make_test_request_state(
@@ -5348,10 +5338,18 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let work = AsyncEngine::process_outputs_phase1(&mut requests, &[output()]);
-        assert!(work.iter().all(Option::is_none), "nothing to detokenize");
-        let results = AsyncEngine::parallel_detokenize(work);
-        AsyncEngine::process_outputs_phase3(&mut requests, vec![output()], results);
+        let outputs = [output()];
+        let OutputRoute {
+            mut detoks,
+            mut texts,
+        } = OutputRoute::default();
+        let shared = AsyncEngine::process_outputs_phase1(&mut requests, &outputs, &mut detoks);
+        assert!(
+            shared.detoks.iter().all(Option::is_none),
+            "nothing to detokenize"
+        );
+        let detokenized = AsyncEngine::parallel_detokenize(shared, &mut texts);
+        AsyncEngine::process_outputs_phase3(&mut requests, detokenized);
         assert_eq!(
             requests[&RequestId::named("req-1")].generated_token_ids,
             [10, 11]
@@ -5378,8 +5376,7 @@ mod tests {
             pooler_output: None,
         };
         let detok = Some((Some("Century".to_string()), Some("…Cent".to_string())));
-        let to_abort =
-            AsyncEngine::process_outputs_phase3(&mut requests, vec![output], vec![detok]);
+        let to_abort = run_phase3(&mut requests, output, detok);
         assert_eq!(
             to_abort,
             vec![RequestId::named("req-1")],
@@ -5413,8 +5410,7 @@ mod tests {
             pooler_output: None,
         };
         let detok = Some((Some("Century".to_string()), Some("…Cent".to_string())));
-        let to_abort =
-            AsyncEngine::process_outputs_phase3(&mut requests, vec![output], vec![detok]);
+        let to_abort = run_phase3(&mut requests, output, detok);
         assert!(to_abort.is_empty(), "the engine finished it itself");
     }
 
@@ -5435,8 +5431,7 @@ mod tests {
             pooler_output: None,
         };
         let detok = Some((None, Some("…".to_string())));
-        let to_abort =
-            AsyncEngine::process_outputs_phase3(&mut requests, vec![output], vec![detok]);
+        let to_abort = run_phase3(&mut requests, output, detok);
         assert!(to_abort.is_empty());
         assert_eq!(requests[&RequestId::named("req-1")].finish_reason, None);
     }
@@ -5509,7 +5504,7 @@ mod tests {
             &mut requests,
             EngineCoreOutput {
                 request_id: RequestId::named("req-1"),
-                new_token_ids: first.clone(),
+                new_token_ids: first,
                 finish_reason: None,
                 stop_reason: None,
                 num_cached_tokens: 0,
@@ -5521,7 +5516,6 @@ mod tests {
         );
 
         let delta = rx.try_recv().unwrap();
-        assert_eq!(delta.new_token_ids, first);
         assert!(delta.finish_reason.is_none());
         assert_eq!(delta.text.as_deref(), Some("ab"));
 
@@ -5530,7 +5524,7 @@ mod tests {
             &mut requests,
             EngineCoreOutput {
                 request_id: RequestId::named("req-1"),
-                new_token_ids: last.clone(),
+                new_token_ids: last,
                 finish_reason: Some(FinishReason::Length),
                 stop_reason: None,
                 num_cached_tokens: 0,
@@ -5542,12 +5536,65 @@ mod tests {
         );
 
         let delta = rx.try_recv().unwrap();
-        assert_eq!(delta.new_token_ids, last);
         assert_eq!(delta.text.as_deref(), Some("c"));
         assert_eq!(delta.finish_reason, Some(FinishReason::Length));
 
         // Finished streaming request should be removed from the map.
         assert!(!requests.contains_key(&RequestId::named("req-1")));
+    }
+
+    /// A steady step routes its outputs through the lists the step before it left
+    /// ([`OutputRoute`]) and hands each stream its text without a copy: the routing thread
+    /// allocates nothing but its requests' own growing histories (each delta's text is the
+    /// detokenizer's, made where phase 2 runs).
+    #[test]
+    fn a_steady_step_routes_without_allocating() {
+        const REQUESTS: usize = 4;
+        let tok = Arc::new(make_test_tokenizer());
+        let prompt_ids = tok.encode("Hi", false).unwrap();
+        let mut requests = HashMap::new();
+        let mut streams = Vec::new();
+        let mut outputs = scratchy_core_common::EngineCoreOutputs::default();
+        for _ in 0..REQUESTS {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let mut state = make_test_request_state(Some(tx));
+            let detok =
+                IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+            state.detokenizer = Some(Arc::new(std::sync::Mutex::new(detok)));
+            let request_id = RequestId::mint();
+            requests.insert(request_id, state);
+            streams.push(rx);
+            outputs.outputs.push(EngineCoreOutput {
+                request_id,
+                new_token_ids: tok.encode("a", false).unwrap(),
+                finish_reason: None,
+                stop_reason: None,
+                num_cached_tokens: 0,
+                events: None,
+                new_logprobs: None,
+                new_prompt_logprobs: None,
+                pooler_output: None,
+            });
+        }
+        let requests = Mutex::new(requests);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let mut route = OutputRoute::default();
+        let steps: Vec<u64> = (0..64)
+            .map(|_| {
+                let (stop_string_finished, n) = crate::alloc_count::allocations(|| {
+                    runtime.block_on(route_step_outputs(&requests, &outputs, &mut route))
+                });
+                assert!(stop_string_finished.is_empty());
+                for stream in &mut streams {
+                    assert_eq!(stream.try_recv().unwrap().text.as_deref(), Some("a"));
+                }
+                n
+            })
+            .collect();
+        assert_eq!(steps.iter().min(), Some(&0), "per step: {steps:?}");
     }
 
     #[test]
@@ -5616,9 +5663,13 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         }];
-        let work = AsyncEngine::process_outputs_phase1(&mut requests, &outputs);
-        let results = AsyncEngine::parallel_detokenize(work);
-        AsyncEngine::process_outputs_phase3(&mut requests, outputs, results);
+        let OutputRoute {
+            mut detoks,
+            mut texts,
+        } = OutputRoute::default();
+        let shared = AsyncEngine::process_outputs_phase1(&mut requests, &outputs, &mut detoks);
+        let detokenized = AsyncEngine::parallel_detokenize(shared, &mut texts);
+        AsyncEngine::process_outputs_phase3(&mut requests, detokenized);
         let delta = rx.try_recv().unwrap();
         assert_eq!(delta.text.as_deref(), Some("<token_10><token_11>"));
     }
@@ -8333,7 +8384,7 @@ mod tests {
                 pooler_output: None,
             };
             let detok = Some((None, Some(text.to_string())));
-            AsyncEngine::process_outputs_phase3(&mut requests, vec![output], vec![detok]);
+            run_phase3(&mut requests, output, detok);
         }
 
         let mut content_parts = Vec::new();
@@ -8389,7 +8440,7 @@ mod tests {
         // A `DetokResult` no longer carries the detokenizer — it never leaves the request state.
         let detok1 = Some((None, Some("<think>".to_string())));
 
-        AsyncEngine::process_outputs_phase3(&mut requests, vec![output1], vec![detok1]);
+        run_phase3(&mut requests, output1, detok1);
 
         // Simulate delta: "reasoning text" (token ID 10).
         let output2 = EngineCoreOutput {
@@ -8405,7 +8456,7 @@ mod tests {
         };
         let detok2 = Some((None, Some("reasoning text".to_string())));
 
-        AsyncEngine::process_outputs_phase3(&mut requests, vec![output2], vec![detok2]);
+        run_phase3(&mut requests, output2, detok2);
 
         // Simulate delta: "</think>content" (token IDs 101, 20).
         let output3 = EngineCoreOutput {
@@ -8421,7 +8472,7 @@ mod tests {
         };
         let detok3 = Some((None, Some("</think>content".to_string())));
 
-        AsyncEngine::process_outputs_phase3(&mut requests, vec![output3], vec![detok3]);
+        run_phase3(&mut requests, output3, detok3);
 
         // Simulate delta: " done" (token ID 21) — content after reasoning ended.
         let output4 = EngineCoreOutput {
@@ -8437,7 +8488,7 @@ mod tests {
         };
         let detok4 = Some((None, Some(" done".to_string())));
 
-        AsyncEngine::process_outputs_phase3(&mut requests, vec![output4], vec![detok4]);
+        run_phase3(&mut requests, output4, detok4);
 
         // Collect all deltas from the channel.
         let mut reasoning_parts = Vec::new();
@@ -8504,7 +8555,7 @@ mod tests {
                 pooler_output: None,
             };
             let detok = Some((None, Some(text.to_string())));
-            AsyncEngine::process_outputs_phase3(&mut requests, vec![output], vec![detok]);
+            run_phase3(&mut requests, output, detok);
         }
         let (mut content, mut reasoning, mut calls) = (String::new(), String::new(), Vec::new());
         while let Ok(delta) = rx.try_recv() {
@@ -8561,7 +8612,7 @@ mod tests {
                 pooler_output: None,
             };
             let detok = Some((None, Some(text.to_string())));
-            AsyncEngine::process_outputs_phase3(&mut requests, vec![output], vec![detok]);
+            run_phase3(&mut requests, output, detok);
         }
 
         let mut content = String::new();
@@ -8609,7 +8660,7 @@ mod tests {
             pooler_output: None,
         };
         let detok = Some((None, Some("<think>".to_string())));
-        AsyncEngine::process_outputs_phase3(&mut requests, vec![output], vec![detok]);
+        run_phase3(&mut requests, output, detok);
 
         // Send reasoning text.
         let output = EngineCoreOutput {
@@ -8624,7 +8675,7 @@ mod tests {
             pooler_output: None,
         };
         let detok = Some((None, Some("thinking".to_string())));
-        AsyncEngine::process_outputs_phase3(&mut requests, vec![output], vec![detok]);
+        run_phase3(&mut requests, output, detok);
 
         // Collect deltas.
         let mut has_reasoning = false;
@@ -8663,7 +8714,7 @@ mod tests {
         };
         let detok = Some((None, Some("hello".to_string())));
 
-        AsyncEngine::process_outputs_phase3(&mut requests, vec![output], vec![detok]);
+        run_phase3(&mut requests, output, detok);
 
         let delta = rx.try_recv().unwrap();
         assert!(
@@ -8855,11 +8906,12 @@ mod tests {
         for reasoning in [false, true] {
             let (deltas, generated) =
                 super::test_support::buffered_tool_call_deltas(reasoning, FinishReason::Stop);
-            let summed: u32 = deltas.iter().map(|d| d.new_token_ids.len() as u32).sum();
+            // One token a step: fewer deltas than tokens is steps that sent none.
             assert!(
-                summed < generated,
+                deltas.len() < generated as usize,
                 "reasoning={reasoning}: the parser must buffer some steps for this to test anything \
-                 ({summed} of {generated} tokens on deltas)"
+                 ({} deltas for {generated} tokens)",
+                deltas.len()
             );
             let last = deltas.last().expect("a delta");
             assert!(last.finish_reason.is_some(), "reasoning={reasoning}");
@@ -8906,9 +8958,13 @@ mod tests {
                 new_prompt_logprobs: None,
                 pooler_output: None,
             }];
-            AsyncEngine::process_outputs_phase1(&mut requests, &outputs);
-            let detok = vec![Some((None, Some(text.to_string())))];
-            AsyncEngine::process_outputs_phase3(&mut requests, outputs, detok);
+            AsyncEngine::process_outputs_phase1(&mut requests, &outputs, &mut Vec::new());
+            let texts = &mut vec![Some((None, Some(text.to_string())))];
+            let detokenized = DetokTexts {
+                outputs: &outputs,
+                texts,
+            };
+            AsyncEngine::process_outputs_phase3(&mut requests, detokenized);
         }
         let mut content = String::new();
         while let Ok(delta) = rx.try_recv() {
@@ -9037,9 +9093,13 @@ pub(crate) mod test_support {
                 new_prompt_logprobs: None,
                 pooler_output: None,
             }];
-            AsyncEngine::process_outputs_phase1(&mut requests, &outputs);
-            let detok = vec![Some((None, Some(text.to_string())))];
-            AsyncEngine::process_outputs_phase3(&mut requests, outputs, detok);
+            AsyncEngine::process_outputs_phase1(&mut requests, &outputs, &mut Vec::new());
+            let texts = &mut vec![Some((None, Some(text.to_string())))];
+            let detokenized = DetokTexts {
+                outputs: &outputs,
+                texts,
+            };
+            AsyncEngine::process_outputs_phase3(&mut requests, detokenized);
         }
         let mut deltas = Vec::new();
         while let Ok(delta) = rx.try_recv() {

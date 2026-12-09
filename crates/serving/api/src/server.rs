@@ -819,8 +819,8 @@ fn wants_usage(stream_options: Option<&protocol::StreamOptions>) -> bool {
 /// last delta.
 ///
 /// The engine's counts are cumulative per choice, so the last delta of each choice carries its
-/// totals. Summing the deltas' `new_token_ids` instead undercounts: the steps a tool parser
-/// buffers send no delta, and a tool call's tokens are mostly those.
+/// totals. No count over the deltas gives them: the steps a tool parser buffers send no delta,
+/// and a tool call's tokens are mostly those.
 #[derive(Default)]
 struct ChoiceUsage(std::collections::HashMap<u32, StreamUsage>);
 
@@ -2586,7 +2586,6 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tx.send(StreamDelta {
             index: 0,
-            new_token_ids: vec![2167],
             text: None,
             finish_reason: None,
             stop_reason: None,

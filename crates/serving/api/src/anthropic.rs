@@ -1208,8 +1208,8 @@ impl AnthropicSseEncoder {
 
         // Usage, refreshed from every delta (last write wins) so a cache count
         // that lands a step late still corrects itself. The output count is the
-        // engine's running total, not a sum of `new_token_ids`: the steps a
-        // tool parser buffers send no delta, so a sum drops most of a tool
+        // engine's running total, not a count over the deltas: the steps a
+        // tool parser buffers send no delta, so a count drops most of a tool
         // call's tokens. The prompt side is split here rather than passed in,
         // because `message_start` below is emitted on the first delta and must
         // already carry the real numbers — this is the only path Claude Code
@@ -2242,7 +2242,6 @@ mod tests {
     ) -> StreamDelta {
         StreamDelta {
             index: 0,
-            new_token_ids: vec![1],
             text: text.map(str::to_string),
             finish_reason: finish,
             stop_reason: None,

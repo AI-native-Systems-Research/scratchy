@@ -91,12 +91,14 @@ pub trait EngineCoreClient {
         None
     }
 
-    /// Post-execution processing: update state from model output.
-    fn finalize_step(
+    /// Post-execution processing: update state from model output, written over the outputs a step
+    /// before handed out ([`EngineCore::finalize_step_into`]).
+    fn finalize_step_into<'o>(
         &mut self,
         _sched: &SchedulerOutput,
         _model: &ModelRunnerOutput,
-    ) -> EngineResult<StepOutputs> {
+        _outputs: &'o mut EngineCoreOutputs,
+    ) -> EngineResult<Option<&'o EngineCoreOutputs>> {
         Err(crate::error::EngineError::Executor(
             "finalize_step not supported".into(),
         ))
@@ -673,12 +675,13 @@ impl EngineCoreClient for InprocClient {
         self.engine.take_executor()
     }
 
-    fn finalize_step(
+    fn finalize_step_into<'o>(
         &mut self,
         sched: &SchedulerOutput,
         model: &ModelRunnerOutput,
-    ) -> EngineResult<StepOutputs> {
-        Ok(self.engine.finalize_step(sched, model))
+        outputs: &'o mut EngineCoreOutputs,
+    ) -> EngineResult<Option<&'o EngineCoreOutputs>> {
+        Ok(self.engine.finalize_step_into(sched, model, outputs))
     }
 
     fn schedule_next_into(&mut self, sched: &mut SchedulerOutput) -> EngineResult<bool> {
