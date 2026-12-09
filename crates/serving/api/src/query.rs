@@ -14,6 +14,7 @@ use scratchy_core_common::BlockKind;
 
 use axum::Json;
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use tokio_stream::StreamExt;
@@ -88,10 +89,22 @@ fn stream_response(
 pub(crate) async fn execute_query(
     State(state): State<Arc<AppState>>,
     Query(params): Query<ExecuteQueryParams>,
-    body: String,
+    // The raw body, read under the router's body limit like every other endpoint: a body
+    // past it is rejected here (413), non-UTF-8 is a 400, and nothing is deserialized
+    // until both hold. The extractor enforces the limit; this maps its rejections to
+    // the API's own error responses, as `ApiJson` does for the JSON endpoints.
+    body: Result<String, axum::extract::rejection::StringRejection>,
 ) -> Response {
     let stream = params.stream.unwrap_or(false);
     info!("POST /v1/query/execute (stream={})", stream);
+
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return ServeError::PayloadTooLarge(rejection.body_text()).into_response()
+        }
+        Err(rejection) => return ServeError::Validation(rejection.body_text()).into_response(),
+    };
 
     match execute_query_inner(&state, &body, stream).await {
         Ok(response) => response,
