@@ -18,18 +18,14 @@ use scratchy_subtile::host_tape::{KernelId, Operand, Site, Step, TensorId, Trans
 /// What a host kernel produced, in the format it is uploaded in.
 ///
 /// ⛔ THE DTYPE IS THE KERNEL'S, NOT THE CALLER'S. A per-step value table is written in the card's
-/// own fp16 by each card ([`Staged::Table`]); a constant is f32 the bind narrows; an index table and
-/// the chain's lane words are not values, and each rides the channel that carries it verbatim.
+/// own fp16 by each card ([`Staged::Table`]); an index table and the chain's lane words are not
+/// values, and each rides the channel that carries it verbatim. A constant is no step's: each
+/// session binds its own once, at load ([`crate::wiring::session_constants`]).
 pub enum Staged<'a> {
     /// ⭐ A HOST KERNEL'S TABLE IN THE CARD'S OWN FORMAT — the embedding rows, the rotary tables
     /// and the mask stack ([`CardTable`]): stated as the law of their rows, written in SEN169 at
     /// their card layout by each card straight into its own shadow, never built as f32.
-    Table(Box<dyn CardTable + 'a>),
-    /// ⭐ `Cow`, BECAUSE ONE KERNEL PRODUCES NOTHING. Every other host kernel computes its rows
-    /// per forward and genuinely owns them; `Const(i)` hands back a table the macro already put
-    /// in the binary, and copying it to satisfy an owned type was `2·hd²` floats per token for
-    /// the identity and rope-P kernels alone.
-    F32(std::borrow::Cow<'static, [f32]>),
+    Table(HostTable<'a>),
     /// ⭐ INT32 INDEX WORDS, LITTLE-ENDIAN — the paged step's page table, write rows and query rows
     /// (a decode batch's chunk pages and replicated rows), at the card's own layout.
     ///
@@ -37,8 +33,9 @@ pub enum Staged<'a> {
     /// page id names and the KV write scatters to the rows its index names. f16 carries integers
     /// exactly only to 2048 and a pool's rows pass that within a few pages, so narrowing would not
     /// lose precision visibly — it would gather and scatter a DIFFERENT ROW'S KEYS and read as fluent
-    /// text.
-    I32(Vec<u8>),
+    /// text. The words are the step's own tables' ([`crate::paged_step::CardSources::words`]),
+    /// borrowed: the pack writes them once, into the stage.
+    I32(&'a dyn WordTable),
     /// ⭐ THE CHAINED HEAD'S SEED, PER RANK — the tokens and the stick it seeds, not yet its
     /// words. They are RAW u32 lane values (`k·s + (i mod k)` lane patterns, stick ramps), which
     /// an f32 arm would round and an i32 arm would mistype: VALUE words the device's own
@@ -177,8 +174,6 @@ pub struct ForwardInputs<'a> {
     /// ABSOLUTE rotary position per row — a row's real position in ITS sequence, which for a
     /// decode batch is not its row index.
     pub positions: &'a [u32],
-    /// The baked constants, `(tid, values)`.
-    pub consts: &'a [(u32, crate::wiring::ConstValues)],
     /// Stage the embedding and rotary tables stick-scattered. UNCONDITIONAL for the device, but
     /// [`stick_scatter`] is the identity at one row, so decode may pass either.
     pub stick_major: bool,
@@ -190,7 +185,7 @@ pub struct ForwardInputs<'a> {
     /// ⛔ NOT DERIVABLE HERE. Which physical page holds a request's block is the scheduler's grant,
     /// and it CHURNS as requests are admitted, evicted and share a cached prefix — an input, read by
     /// the caller from the live block table, never recomputed from `positions`.
-    pub paged: Option<&'a [crate::paged_step::CardSources]>,
+    pub paged: Option<&'a [crate::paged_step::CardSources<'a>]>,
 }
 
 /// Run one host kernel and return the values it fills its operand with.
@@ -230,12 +225,12 @@ pub fn kernel_values<'a>(
             .flat_map(|c| c.masks.iter())
             .find(|(m, _)| *m == tid)
         {
-            return Ok(Staged::Table(Box::new(mask)));
+            return Ok(Staged::Table(HostTable(Table::Mask(mask))));
         }
         return cards
             .iter()
             .find_map(|c| c.words(tid))
-            .map(|w| Staged::I32(w.to_vec()))
+            .map(|w| Staged::I32(w))
             .ok_or_else(|| {
                 format!(
                     "paged step t{tid}: no class's step staged such a table — the forward's step \
@@ -299,18 +294,6 @@ pub fn kernel_values<'a>(
             rows,
         }));
     }
-    // ⭐ SERVED BEFORE THE OWNED TAIL, because a constant is not COMPUTED here — it is a table
-    // the macro put in the binary, and the arms below all build their rows. Routing it through
-    // them cost a copy of `2·hd²` floats per token for the identity and rope-P kernels alone.
-    if let ForwardKernel::Const(i) = step.kernel {
-        return Ok(Staged::F32(
-            inp.consts
-                .get(i)
-                .ok_or_else(|| format!("no constant {i}"))?
-                .1
-                .to_cow(),
-        ));
-    }
     // The layout every per-step table is staged at: the card's own, or row-major when the caller
     // stages row-major (the two coincide at one row — see [`stick_scatter`]).
     let layout = |cols: usize| {
@@ -330,11 +313,11 @@ pub fn kernel_values<'a>(
             {
                 return Err(format!("token {tok} is past the embedding table"));
             }
-            Box::new(EmbedRows {
+            HostTable(Table::Embed(EmbedRows {
                 layout: layout(h),
                 table: inp.embed_table,
                 tokens: inp.tokens,
-            })
+            }))
         }
         ForwardKernel::Cos(i) | ForwardKernel::Sin(i) => {
             let want_cos = matches!(step.kernel, ForwardKernel::Cos(_));
@@ -355,17 +338,16 @@ pub fn kernel_values<'a>(
             if inp.positions.len() < rows {
                 return Err(format!("no position for row {}", inp.positions.len()));
             }
-            Box::new(RotaryRows {
+            HostTable(Table::Rotary(RotaryRows {
                 layout: layout(w as usize),
                 positions: inp.positions,
                 kind,
                 freqs: crate::manifest::RopeFreqs::of(kind),
                 want_cos,
                 table,
-            })
+            }))
         }
         ForwardKernel::Paged => unreachable!("served above, where its index words stay INTEGERS"),
-        ForwardKernel::Const(_) => unreachable!("served above, where it is borrowed not built"),
         ForwardKernel::ChainSeed => unreachable!("served above, where it stays a raw word"),
         ForwardKernel::Decode => {
             return Err("Decode is a device step, not a host call".to_string());
@@ -423,6 +405,53 @@ pub trait CardTable: Sync {
     fn sen_row(&self, r: usize, row: &mut [crate::sen_convert::SenF16]);
 }
 
+/// ⭐ ONE HOST KERNEL'S TABLE, BY VALUE — the embedding rows, a rotary table, or a step's mask
+/// stack. Minted only by [`kernel_values`]; a step's tables are a list of these, so staging one
+/// allocates nothing.
+pub struct HostTable<'a>(Table<'a>);
+
+enum Table<'a> {
+    Embed(EmbedRows<'a>),
+    Rotary(RotaryRows<'a>),
+    Mask(&'a crate::paged_step::CardMask<'a>),
+}
+
+/// ⭐ AN INDEX TABLE IN THE DEVICE'S OWN WORDS — int32 entries the card reads verbatim (a page
+/// table, a write index, the sampler seat's words), stated as the law that lays them down, which
+/// the pack writes straight into the stage. Never narrowed: see [`Staged::I32`].
+pub trait WordTable: Sync {
+    /// The bytes the table lays down.
+    fn byte_len(&self) -> usize;
+    /// Lay them into `dst`, exactly [`Self::byte_len`] long.
+    fn write(&self, dst: &mut [u8]);
+}
+
+impl WordTable for Vec<u8> {
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+    fn write(&self, dst: &mut [u8]) {
+        dst.copy_from_slice(self);
+    }
+}
+
+impl CardTable for HostTable<'_> {
+    fn layout(&self) -> StickLayout {
+        match &self.0 {
+            Table::Embed(t) => t.layout(),
+            Table::Rotary(t) => t.layout(),
+            Table::Mask(t) => t.layout(),
+        }
+    }
+    fn sen_row(&self, r: usize, row: &mut [crate::sen_convert::SenF16]) {
+        match &self.0 {
+            Table::Embed(t) => t.sen_row(r, row),
+            Table::Rotary(t) => t.sen_row(r, row),
+            Table::Mask(t) => t.sen_row(r, row),
+        }
+    }
+}
+
 impl<T: CardTable + ?Sized> CardTable for &T {
     fn layout(&self) -> StickLayout {
         (**self).layout()
@@ -433,13 +462,15 @@ impl<T: CardTable + ?Sized> CardTable for &T {
 }
 
 /// Write `table` into `dst` — its SEN169 little-endian bytes at its card layout: exactly
-/// `2 · card_elems(table.layout())` bytes.
-pub fn fill_card(table: &dyn CardTable, dst: &mut [u8]) {
+/// `2 · card_elems(table.layout())` bytes. `row` is the writer's own scratch for one row, sized
+/// here to the table's width: a writer that keeps it allocates only for a table wider than every
+/// one it has written.
+pub fn fill_card(table: &dyn CardTable, dst: &mut [u8], row: &mut Vec<crate::sen_convert::SenF16>) {
     let layout = table.layout();
-    let mut row = vec![crate::sen_convert::SenF16::default(); layout.cols];
+    row.resize(layout.cols, crate::sen_convert::SenF16::default());
     let words = dst.as_chunks_mut::<2>().0;
     for r in 0..layout.rows {
-        table.sen_row(r, &mut row);
+        table.sen_row(r, row);
         for (c0, n, e0) in stick_runs(layout, r) {
             for (d, s) in words[e0..e0 + n].iter_mut().zip(&row[c0..c0 + n]) {
                 *d = s.0.to_le_bytes();
@@ -489,23 +520,37 @@ impl CardTable for RotaryRows<'_> {
     fn layout(&self) -> StickLayout {
         self.layout
     }
+    /// Written in place — [`tile_rotary_row`] of [`crate::manifest::RopeFreqs::cos_sin`]'s row,
+    /// value for value, with no row built on the way: each pair's angle once, narrowed a stick at a
+    /// time into the first head's column `i` ([`crate::sen_convert::f32_to_sen_slice`]), copied to
+    /// its pair column `i + half`, then the head copied into every whole head. A column no pair
+    /// writes (past the last whole head, or an odd head dim's last) stays zero, as the tiled row
+    /// leaves it.
     fn sen_row(&self, r: usize, row: &mut [crate::sen_convert::SenF16]) {
-        let (c, s) = self.freqs.cos_sin(self.positions[r]);
-        let (width, hd) = (self.layout.cols, self.kind.head_dim() as usize);
-        if let Some(t) = self.table.as_ref().filter(|t| t.is_signed()) {
-            // ⭐ THE DEVICE FORM: `sin'` for a rope whose rotate keeps its sign in the table —
-            // the tiled row signed through the baked form's one law (`SinTable::sign_heads`),
-            // the row the gate's f32 table is signed by, never derived here.
-            let mut tiled = tile_rotary_row(&s, width, hd);
-            t.sign_heads(&mut tiled);
-            crate::sen_convert::f32_to_sen_slice(&tiled, row);
-            return;
+        let hd = self.kind.head_dim() as usize;
+        let (half, pos) = (self.freqs.half(), self.positions[r]);
+        row.fill(crate::sen_convert::SenF16::default());
+        if let Some((head, rest)) = row.split_at_mut_checked(hd) {
+            const STICK: usize = ktir_superdsc::sdsc_abstract::POOL_STICK as usize;
+            let mut stick = [0.0f32; STICK];
+            for (n, dst) in head[..half].chunks_mut(STICK).enumerate() {
+                let vals = &mut stick[..dst.len()];
+                for (k, v) in vals.iter_mut().enumerate() {
+                    let (c, s) = self.freqs.pair(pos, n * STICK + k);
+                    *v = if self.want_cos { c } else { s };
+                }
+                crate::sen_convert::f32_to_sen_slice(vals, dst);
+            }
+            head.copy_within(..half, half);
+            for h in rest.chunks_exact_mut(hd) {
+                h.copy_from_slice(head);
+            }
         }
-        let hd_row: Vec<crate::sen_convert::SenF16> = if self.want_cos { &c } else { &s }
-            .iter()
-            .map(|&v| crate::sen_convert::f32_to_sen(v))
-            .collect();
-        row.copy_from_slice(&tile_rotary_row(&hd_row, width, hd));
+        // ⭐ THE DEVICE FORM: `sin'` for a rope whose rotate keeps its sign in the table — the
+        // baked form's one law (`SinTable::sign_heads`) over the narrowed row, never derived here.
+        if let Some(t) = &self.table {
+            t.sign_heads(row);
+        }
     }
 }
 
@@ -566,8 +611,6 @@ pub enum ForwardKernel {
     /// batch's replicated rows, chunk page ids and chunk masks instead). Present exactly when the
     /// bundle states a paged step ([`ForwardShape::paged`]).
     Paged,
-    /// Baked constant `i` (see [`crate::wiring::synthetic_constants`]).
-    Const(usize),
     /// ⭐⭐⭐ THE CHAINED HEAD'S SEED — the decompose of the token this step FEEDS
     /// (`t>>6` / `t&63`, splatted across the 32 u32 lanes of one stick),
     /// bound through the raw u32 channel into one of the two persistent sticks.
@@ -626,7 +669,6 @@ pub struct ForwardShape {
     /// attention reads no paged step. A projection of the wiring's own field, never a caller's
     /// opinion: a walk with no staged table gathers through zeros, i.e. page 0.
     pub paged: Vec<crate::wiring::PagedStep>,
-    pub n_consts: usize,
     /// ⭐⭐⭐ THE FORWARD'S OWN PHASE — which head the tape opens with, carried
     /// BY TYPE ([`ForwardPhase`]). DECODE opens with the chained head's two
     /// [`ForwardKernel::ChainSeed`] steps, the chain wiring riding the variant
@@ -704,14 +746,6 @@ impl ForwardShape {
                 }
             }
         }
-        for i in 0..self.n_consts {
-            // The const's own tid is resolved by the launcher from the same
-            // list the kernel index addresses, so it is not repeated here.
-            v.push(ForwardStep {
-                kernel: ForwardKernel::Const(i),
-                tensor: PlaceId::Act(u32::MAX),
-            });
-        }
         v.push(ForwardStep {
             kernel: ForwardKernel::Decode,
             tensor: PlaceId::Act(u32::MAX),
@@ -734,11 +768,10 @@ impl ForwardShape {
     /// eprintln until this branch made it a refusal, and even now the refusal fires at STAGING
     /// time, per forward, on the card. This answers the same question once, at load.
     ///
-    /// `Const` steps are excluded — their tensor comes from the constant list, not the step.
     pub fn unplaced(&self, layout: &crate::bundle_code::BundleLayout<'_>) -> Vec<PlaceId> {
         self.steps()
             .into_iter()
-            .filter(|s| !matches!(s.kernel, ForwardKernel::Const(_) | ForwardKernel::Decode))
+            .filter(|s| s.kernel != ForwardKernel::Decode)
             .map(|s| s.tensor)
             .filter(|id| layout.place(*id).is_none())
             .collect()
@@ -850,7 +883,6 @@ mod tests {
                 (8, 64, KIND, crate::wiring::SinTable::Plain),
             ],
             paged: vec![STEP],
-            n_consts: 3,
             phase: ForwardPhase::Prefill,
         }
     }
@@ -870,14 +902,13 @@ mod tests {
         })
     }
 
-    fn inputs(card: Option<&[crate::paged_step::CardSources]>) -> ForwardInputs<'_> {
+    fn inputs<'a>(card: Option<&'a [crate::paged_step::CardSources<'a>]>) -> ForwardInputs<'a> {
         ForwardInputs {
             hidden: 64,
             embed_table: no_embed(),
             tokens: &[],
             chain_seeds: None,
             positions: &[],
-            consts: &[],
             stick_major: true,
             paged: card,
         }
@@ -921,12 +952,16 @@ mod tests {
         let inp = inputs(Some(&cards));
         for t in [STEP.page_table(), STEP.write_rows(), STEP.query_rows()] {
             match staged(ForwardKernel::Paged, t, &inp).expect("a table") {
-                Staged::I32(w) => assert_eq!(Some(w.as_slice()), cards[0].words(t), "t{t}"),
+                Staged::I32(w) => {
+                    let mut got = vec![0u8; w.byte_len()];
+                    w.write(&mut got);
+                    assert_eq!(Some(got), cards[0].words(t).map(|c| c.to_bytes()), "t{t}");
+                }
                 _ => panic!("t{t}: an index table staged as anything but int32 words"),
             }
         }
         match staged(ForwardKernel::Paged, STEP.mask(), &inp).expect("a mask stack") {
-            Staged::Table(t) => assert_eq!(filled(&*t), filled(&cards[0].masks[0].1)),
+            Staged::Table(t) => assert_eq!(filled(&t), filled(&cards[0].masks[0].1)),
             _ => panic!("a mask stack is a value table in the card's own fp16"),
         }
         // The pool's statics are staged at load, so the tape has no step for them.
@@ -939,7 +974,7 @@ mod tests {
     /// A card table's bytes, as [`fill_card`] writes them into a shadow slot.
     fn filled(t: &dyn CardTable) -> Vec<u8> {
         let mut b = vec![0u8; 2 * card_elems(t.layout())];
-        fill_card(t, &mut b);
+        fill_card(t, &mut b, &mut Vec::new());
         b
     }
 
@@ -1010,13 +1045,40 @@ mod tests {
         );
         let tokens = [3usize, 0, 4];
         let positions = [7u32, 8, 9];
+        // A signed table whose head width spans TWO of the source's 64-wide heads: its second
+        // stick's sign falls on every other head, so a writer that signs by the column within a
+        // head, rather than within the row, fails here.
+        const SIGNED: crate::wiring::BakedSinTable =
+            crate::wiring::SinTable::Signed(crate::wiring::SignedSin::baked(
+                crate::wiring::HeadWidth::of_whole_sticks(128),
+                &[crate::wiring::RotSign::Plus, crate::wiring::RotSign::Minus],
+            ));
+        // A head whose pairs span three sticks (the writer narrows a head a stick at a time), and a
+        // proportional head whose pairs past its rotated dims pass through.
+        const WIDE: crate::wiring::RotaryKind = crate::wiring::RotaryKind::Default {
+            head_dim: 384,
+            theta_bits: 1_232_348_160,
+        };
+        const PROPORTIONAL: crate::wiring::RotaryKind = crate::wiring::RotaryKind::Proportional {
+            head_dim: 512,
+            theta_bits: 1_232_348_160,
+            rotated: 128,
+        };
         for (rows, stick_major) in [(1usize, true), (3, true), (4, true), (3, false)] {
             let sh = ForwardShape {
                 rows,
-                cos_srcs: &[(5, 128, KIND), (7, 64, KIND)],
+                cos_srcs: &[
+                    (5, 128, KIND),
+                    (7, 64, KIND),
+                    (10, 768, WIDE),
+                    (11, 1024, PROPORTIONAL),
+                ],
                 sin_srcs: &[
                     (6, 128, KIND, crate::wiring::SinTable::Plain),
                     (8, 64, KIND, crate::wiring::SinTable::Plain),
+                    (9, 256, KIND, SIGNED),
+                    (12, 768, WIDE, SIGNED),
+                    (13, 1024, PROPORTIONAL, SIGNED),
                 ],
                 ..shape()
             };
@@ -1046,22 +1108,24 @@ mod tests {
                     }
                     ForwardKernel::Cos(i) | ForwardKernel::Sin(i) => {
                         let cos = matches!(st.kernel, ForwardKernel::Cos(_));
-                        let (w, kind) = if cos {
+                        let (w, kind, table) = if cos {
                             let (_, w, kind) = sh.cos_srcs[i];
-                            (w, kind)
+                            (w, kind, crate::wiring::SinTable::Plain)
                         } else {
-                            let (_, w, kind, _) = sh.sin_srcs[i];
-                            (w, kind)
+                            let (_, w, kind, table) = sh.sin_srcs[i];
+                            (w, kind, table)
                         };
                         let w = w as usize;
                         let mut col = vec![0.0f32; rows * w];
                         for r in 0..rows {
                             let (c, s) = crate::manifest::rope_cos_sin_kind(inp.positions[r], kind);
-                            col[r * w..(r + 1) * w].copy_from_slice(&tile_rotary_row(
+                            let row = &mut col[r * w..(r + 1) * w];
+                            row.copy_from_slice(&tile_rotary_row(
                                 if cos { &c } else { &s },
                                 w,
                                 kind.head_dim() as usize,
                             ));
+                            table.sign_heads(row);
                         }
                         lay(w, col)
                     }
@@ -1069,7 +1133,7 @@ mod tests {
                 };
                 match kernel_values(&st, &sh, &inp).expect("a host kernel's table") {
                     Staged::Table(t) => assert_eq!(
-                        filled(&*t),
+                        filled(&t),
                         narrowed(&want),
                         "{:?} at {rows} row(s), stick-major {stick_major}",
                         st.kernel
@@ -1147,9 +1211,6 @@ mod tests {
                 ForwardKernel::Paged,
                 ForwardKernel::Paged,
                 ForwardKernel::Paged,
-                ForwardKernel::Const(0),
-                ForwardKernel::Const(1),
-                ForwardKernel::Const(2),
                 ForwardKernel::Decode,
             ]
         );
@@ -1211,7 +1272,7 @@ mod tests {
         let bound: Vec<PlaceId> = sh
             .steps()
             .into_iter()
-            .filter(|s| !matches!(s.kernel, ForwardKernel::Const(_) | ForwardKernel::Decode))
+            .filter(|s| s.kernel != ForwardKernel::Decode)
             .map(|s| s.tensor)
             .collect();
         let place = |id: PlaceId| Placement {
@@ -1287,8 +1348,8 @@ mod tests {
         let sh = ForwardShape { rows: 8, ..shape() };
         let mut seen = std::collections::BTreeSet::new();
         for st in sh.steps() {
-            if matches!(st.kernel, ForwardKernel::Const(_) | ForwardKernel::Decode) {
-                continue; // a Const's tensor comes from the constant list, not the step
+            if st.kernel == ForwardKernel::Decode {
+                continue;
             }
             assert!(
                 seen.insert(st.tensor),

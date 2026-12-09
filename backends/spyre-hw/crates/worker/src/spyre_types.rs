@@ -137,7 +137,7 @@ pub(crate) struct BundleMeta {
     /// `dxp_standalone` has no immediate operand and the card path needs a real address. Those tids
     /// are ordinary `func.arguments` of the program the emulator runs too, so an unbound one is a
     /// zero — which turns `x/(1+e)` into `x/e` and every scaled residual into nothing. The card
-    /// binds the same list through `wiring::constant_steps`; this is the emulator's copy of it.
+    /// binds the same list through `wiring::session_constants`; this is the emulator's copy of it.
     #[cfg(not(feature = "spyre-hw"))]
     pub(crate) scalarmul_scales: &'static [f32],
     /// ⭐ THE WIRING'S OWN PHASE — decode's chained head vs prefill — projected

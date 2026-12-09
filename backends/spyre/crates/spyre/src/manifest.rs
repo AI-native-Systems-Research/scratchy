@@ -503,24 +503,35 @@ impl RopeFreqs {
 
     /// The class's `(cos, sin)` rows at `pos` — each pair `(i, i + half)` holding one angle's.
     pub fn cos_sin(&self, pos: u32) -> (Vec<f32>, Vec<f32>) {
-        let half = self.hd / 2;
+        let half = self.half();
         let mut cos = vec![0.0f32; self.hd];
         let mut sin = vec![0.0f32; self.hd];
         for i in 0..half {
-            let (c, s) = match self.inv_freq.get(i) {
-                Some(&inv_freq) => {
-                    let (s, c) = (pos as f32 * inv_freq).sin_cos();
-                    (c, s)
-                }
-                // Pass-through: freq ∞ ⇒ angle 0 ⇒ identity.
-                None => (1.0, 0.0),
-            };
+            let (c, s) = self.pair(pos, i);
             cos[i] = c;
             sin[i] = s;
             cos[i + half] = c;
             sin[i + half] = s;
         }
         (cos, sin)
+    }
+
+    /// The pairs of a head — columns `i` and `i + half` share pair `i`'s angle.
+    pub fn half(&self) -> usize {
+        self.hd / 2
+    }
+
+    /// Pair `i`'s `(cos, sin)` at `pos` (`i < `[`Self::half`]) — the one angle [`Self::cos_sin`]
+    /// writes at columns `i` and `i + half`, for a stager writing a row in place.
+    pub fn pair(&self, pos: u32, i: usize) -> (f32, f32) {
+        match self.inv_freq.get(i) {
+            Some(&inv_freq) => {
+                let (s, c) = (pos as f32 * inv_freq).sin_cos();
+                (c, s)
+            }
+            // Pass-through: freq ∞ ⇒ angle 0 ⇒ identity.
+            None => (1.0, 0.0),
+        }
     }
 }
 

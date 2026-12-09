@@ -32,7 +32,7 @@ use crate::runtime::{
     BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ComputeWireBatch, DevAddr, HwError,
     PeerLink, ReadPeek, ReadSignal, Stream,
 };
-use crate::step_stage::{PinnedSlot, Seat, SlotCard, StagedRun, StagedStep, StepPack, StepView};
+use crate::step_stage::{PinnedSlot, Seat, SlotCard, StagedStep, StepPack, StepView};
 use scratchy_target_spyre::allocator::HostBytes;
 use scratchy_target_spyre::boot_read::WeightFeed;
 use scratchy_target_spyre::bundle_code::{
@@ -1331,12 +1331,15 @@ enum StageMode {
 }
 
 /// ⭐ ONE BOOT BIND'S SOURCE: bytes in hand, a baked constant's image (expanded when the boot
-/// stream reaches it), or a weight's walk from the checkpoint straight into the ring
-/// ([`WeightFeed`]).
+/// stream reaches it), a weight's walk from the checkpoint straight into the ring
+/// ([`WeightFeed`]), or a synthetic constant's values, narrowed into the card's own fp16 when its
+/// stage is granted ([`scratchy_target_spyre::wiring::ConstValues::card_image`]) — like a walk, it
+/// states its own device form, so no stage mode applies to it.
 pub enum BootSource {
     Bytes(HostBytes),
     Image(&'static scratchy_target_spyre::const_image::ConstImage),
     Walk(WeightFeed),
+    Values(scratchy_target_spyre::wiring::ConstValues),
 }
 
 /// An item's bytes as its stager hands them to the stream: staged, or walked into the ring as
@@ -1426,13 +1429,16 @@ impl BootItem {
     fn staged(&self) -> usize {
         match self.src {
             BootSource::Walk(_) => 0,
-            BootSource::Bytes(_) | BootSource::Image(_) => self.fit.place as usize,
+            BootSource::Bytes(_) | BootSource::Image(_) | BootSource::Values(_) => {
+                self.fit.place as usize
+            }
         }
     }
 }
 
 /// One item's device bytes: a walked weight measured against its fit and handed on, its walk
-/// run as the stream writes the ring; any other source produced, measured against its fit, and
+/// run as the stream writes the ring; a constant's values measured against its fit and narrowed
+/// into a buffer of their card bytes; any other source produced, measured against its fit, and
 /// the staging walk ([`stage_weight`]) run over it into a buffer of the source's length (the
 /// walk is length-preserving — [`Fit::check`] holds a kernel weight to its device extent).
 fn stage_item(item: BootItem) -> Result<StagedBytes> {
@@ -1440,6 +1446,10 @@ fn stage_item(item: BootItem) -> Result<StagedBytes> {
         BootSource::Walk(feed) => {
             item.fit.check(feed.device_bytes())?;
             return Ok(StagedBytes::Walk(feed));
+        }
+        BootSource::Values(v) => {
+            item.fit.check(v.card_bytes())?;
+            return Ok(StagedBytes::Staged(v.card_image()?));
         }
         BootSource::Bytes(b) => b,
         BootSource::Image(image) => HostBytes::Mapped(image.mapped()?),
@@ -1900,10 +1910,10 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     dump: Option<TensorDump>,
 
     // ── #603 PR2 2c — the replay player ──
-    /// Cached step images, keyed by (body, resident page count, fold shape) —
-    /// [`StepImageKey`]. EMPTY until the first eligible decode step derives
-    /// one; every batched or instrumented step takes the walk instead, so
-    /// nothing here is consulted (or populated) off the player's own path.
+    /// Cached step images, keyed by the body the ladder picks — [`StepImageKey`]. EMPTY until a
+    /// decode step first reaches a body and derives its image; a chunk or an instrumented step
+    /// takes the walk instead, so nothing here is consulted (or populated) off the player's own
+    /// path.
     step_images: StepImageCache,
     /// ⭐ THE RANK THIS SESSION RUNS AS — [`RankSeat::Alone`] for a world of one. Bound once, at
     /// load ([`Executor::load`] reads its card's link); every collective's send and wait names its
@@ -2439,10 +2449,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         Ok(())
     }
 
-    /// The CPUs this session's card's host threads run on (its NUMA node's): a thread that
-    /// submits this session's steps pins itself to them first.
-    pub fn card_cpus(&self) -> &flex_rs::numa::CardCpus {
-        self.card.cpus()
+    /// This session's card's host — where a per-rank fan-out runs this rank's share as a peer.
+    /// For the card's own `'c`, not this borrow: a fan-out lends the executor itself to it.
+    pub(crate) fn card_host(&self) -> &'c crate::host_thread::CardHost {
+        let card: &'c CardRuntime<'a, T> = self.card;
+        card.host()
     }
 
     // ──────────────────────────────────────────────────────────────────────────────────────────
@@ -4809,9 +4820,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         &mut self,
         step: &StagedStep<'_, 'a, T>,
         card: &mut SlotCard<T>,
-        n_new: NewTokens,
         seq_pos: SeqPos,
-        suffix: SuffixLaunch,
+        form: StepForm,
         d: &Diag,
     ) -> Result<(ForwardHalf, ForwardLatch)> {
         if !self.prepared {
@@ -4866,22 +4876,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         }
         let t1 = Instant::now();
 
-        // ⭐ #603 PR2 2c — a ONE-TOKEN step on a quiet diag replays from a cached image
-        // (canvas copy + patches + ONE doorbell); everything else takes the walk.
-        // `n_new == 1` is the step's own shape, not a toggle: a chunked-prefill step
-        // (n_new > 1) sweeps a fresh page count per chunk and would pay a derivation
-        // per chunk — PR4's rungs, not the player's. `try_replay_forward` states its
-        // own other refusals (batched fold, instruments) and hands back `None` for
-        // the walk.
-        // The player's images all carry the suffix, so a forward that skips it takes the walk.
-        let replayed = if n_new.0 == 1 && suffix == SuffixLaunch::Launched {
-            self.try_replay_forward(seq_pos)?
-        } else {
-            None
+        // ⭐ A DECODE STEP PLAYS ITS BODY'S IMAGE (canvas copy + patches + ONE doorbell); a chunk
+        // walks ([`StepForm`]). `try_replay_forward` hands a decode step back to the walk only
+        // while a Diag instrument reads walk state.
+        let replayed = match form {
+            StepForm::Decode => self.try_replay_forward(seq_pos)?,
+            StepForm::Chunk(_) => None,
         };
         let landed = match replayed {
             Some(landed) => landed,
-            None => self.launch_forward(seq_pos, suffix)?,
+            None => self.launch_forward(seq_pos, form.suffix())?,
         };
 
         if d.phase_time && !sharded {
@@ -5024,8 +5028,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// ([`Self::filler_of`]): a stick a stable seating handed to the card stays the card's until
     /// a step binds it again, here.
     ///
-    /// `suffix` is the caller's: [`SuffixLaunch::Launched`] for a step whose pick somebody will
-    /// read, [`SuffixLaunch::Skipped`] for one whose pick nobody reads. It is the only step door:
+    /// `form` is the caller's ([`StepForm`]): a decode step, which picks and plays its body's
+    /// image, or a chunk, walked, whose suffix is [`SuffixLaunch::Launched`] when somebody will
+    /// read its pick and [`SuffixLaunch::Skipped`] when nobody does. It is the only step door:
     /// the forward's whole body is `forward_half` (the refill, the doorbells, the accounting).
     ///
     /// Returns the forward's [`ForwardLatch`]: its latch fires when the card has retired this
@@ -5043,11 +5048,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         card: &mut SlotCard<T>,
         n_new: NewTokens,
         seq_pos: SeqPos,
-        suffix: SuffixLaunch,
+        form: StepForm,
     ) -> Result<ForwardLatch> {
         let d = Diag::get();
         self.take_step_binds(&step);
-        let (half, landed) = self.forward_half(&step, card, n_new, seq_pos, suffix, d)?;
+        let (half, landed) = self.forward_half(&step, card, seq_pos, form, d)?;
         if d.phase_time {
             Self::print_forward_phase(&half, n_new.0);
             report_phase_timers((half.t2 - half.t1).as_secs_f64() * 1e3);
@@ -5077,11 +5082,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// what the device holds. Every send is pre-mapped: its bytes are lent with their iova by
     /// this card's pin of the slot ([`StagedStep::lend`]), so the card DMAs them where they lie.
     ///
-    /// `card` takes each send's latch the moment it is enqueued: the stream retires its
-    /// transfers in order, so the last one firing is every send of this card out of the slot
-    /// having executed — the slot's quiet point ([`crate::step_stage::StepStage::quiet`]). It is
-    /// written per send, so a send that fails to enqueue still leaves the latch of the one before
-    /// it for the slot to wait.
+    /// `card` takes the latch of this card's LAST send: the stream retires its transfers in order,
+    /// so that one firing is every send of this card out of the slot having executed — the slot's
+    /// quiet point ([`crate::step_stage::StepStage::quiet`]). The sends ahead of it carry no latch
+    /// of their own ([`Stream::h2d_on_compute`]). Each piece is one chunk of its region, cut by
+    /// [`DevAddr::clip`] and lent at exactly its length, so an enqueue is refused only by a dead
+    /// stream (the scheduler reports every later failure through the op's completion), and a dead
+    /// stream is the quiet point's escape.
     fn refill_activations(
         &self,
         step: &StagedStep<'_, 'a, T>,
@@ -5101,12 +5108,12 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // The runs arrive in the order they land on the card — the pack's layout
         // ([`crate::step_stage::StepPack::pack`], the only maker of a step's view) — so runs that
         // touch on the card are neighbours here.
-        let runs: Vec<&StagedRun<T>> = step
-            .runs_for(self.tp_identity())
-            .filter(|r| !self.seg_aliased[r.seg.get()])
-            .collect();
+        let sent_runs = || {
+            step.runs_for(self.tp_identity())
+                .filter(|r| !self.seg_aliased[r.seg.get()])
+        };
         if d.phase_time {
-            for r in &runs {
+            for r in sent_runs() {
                 eprintln!(
                     "[sdsc-bind] '{}' -> seg{} off={} slot={} inputsize={:.3} MB",
                     r.id,
@@ -5127,18 +5134,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // barrier drains deques that hold nothing, and the queue's own FIFO orders the preamble CB
         // ahead of the step's compute CBs — the whole step submits with no host-side waits.
         let stream = self.card.launches();
-        let mut at = 0;
-        while let Some(first) = runs.get(at) {
+        // The piece enqueued once the next is known: the last one is the one that lands.
+        let mut ahead = None;
+        let mut runs = sent_runs().peekable();
+        while let Some(first) = runs.next() {
             let (i, lo, from) = (first.seg.get(), first.at.get(), first.from);
             let mut hi = lo + first.len;
-            at += 1;
-            while let Some(next) = runs.get(at)
-                && next.seg.get() == i
-                && next.at.get() == hi
-                && next.from == from + (hi - lo) as usize
-            {
+            while let Some(next) = runs.next_if(|next| {
+                next.seg.get() == i && next.at.get() == hi && next.from == from + (hi - lo) as usize
+            }) {
                 hi += next.len;
-                at += 1;
             }
             let addr = self.seg_addr[i]
                 .as_ref()
@@ -5151,14 +5156,21 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     from + (piece.start - lo) as usize,
                     (piece.end - piece.start) as usize,
                 );
-                card.record(
+                if let Some((i, src, win)) = ahead.replace((i, src, win)) {
                     stream
-                        .h2d_on_compute_signaled(src, &win)
-                        .map_err(|e| anyhow!("preamble H2D seg{i} window: {e}"))?,
-                );
+                        .h2d_on_compute(src, &win)
+                        .map_err(|e| anyhow!("preamble H2D seg{i} window: {e}"))?;
+                }
                 sends += 1;
             }
             sent[i] += hi - lo;
+        }
+        if let Some((i, src, win)) = ahead {
+            card.record(
+                stream
+                    .h2d_on_compute_signaled(src, &win)
+                    .map_err(|e| anyhow!("preamble H2D seg{i} window: {e}"))?,
+            );
         }
         let mut note = String::new();
         if d.phase_time {
@@ -6222,6 +6234,33 @@ pub enum SuffixLaunch {
     Skipped,
 }
 
+/// ⭐ HOW A STEP REACHES THE CARD, AS THE STEP'S OWN FACT — [`Executor::submit_step`] takes it from
+/// its caller, which knows what it is launching.
+///
+/// A decode step — of any width: each width is its own rung session, with its own bundle — plays
+/// its body's step image: nothing a launch addresses moves with the batch's rows (their
+/// positions, pages, pads and seeds ride the step's H2D, never a control block), so the image is
+/// every decode step's control blocks for that body, and the step costs a canvas copy and one
+/// doorbell. A chunk or a wave walks: a prompt's chunks sweep a fresh page count each, so an
+/// image per chunk would be a derivation per chunk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StepForm {
+    /// A decode step: its forward picks, from its body's image.
+    Decode,
+    /// A prompt chunk or a wave, walked, its suffix as its end states.
+    Chunk(SuffixLaunch),
+}
+
+impl StepForm {
+    /// Whether this step's forward launches its suffix — a decode step always picks.
+    pub const fn suffix(self) -> SuffixLaunch {
+        match self {
+            Self::Decode => SuffixLaunch::Launched,
+            Self::Chunk(suffix) => suffix,
+        }
+    }
+}
+
 /// ⭐⭐⭐⭐⭐ THE BODY ONE STEP RUNS, AND THE PER-BODY FACTS THE HOST MUST DECIDE FROM — as ONE value,
 /// minted only by [`Executor::step_body`].
 ///
@@ -6868,9 +6907,9 @@ mod tests {
     /// value exists only if the assert held.
     const _SEG6: SegIdx = SegIdx::known::<6>();
 
-    /// ⭐ A PACKED BIND GOES OUT AS ITS OWN FLIT FOOTPRINT, ITS BYTES THE ONE-PASS CONVERT, ITS PAD
+    /// ⭐ A PACKED BIND GOES OUT AS ITS OWN FLIT FOOTPRINT, ITS BYTES THE SEN RE-ENCODE, ITS PAD
     /// ZEROS: each run starts at the placement's own offset, covers the bind, and ends at the next
-    /// flit; its bytes in the slot are `f32_to_sen_bytes`' (byte-identical to the two-pass
+    /// flit; its bytes in the slot are `ieee_to_sen_bytes`' of the bound fp16 (the two-pass
     /// `f32_to_f16_le` → `ieee_to_sen_bytes`); the pad past the bind is zeros, as the
     /// device's boot fill is. Over lengths on both sides of the 128 B flit grid, so the end
     /// round-up moves, and at offsets already on the grid, so the start never does (a
@@ -6879,6 +6918,7 @@ mod tests {
     fn a_packed_bind_goes_out_as_its_flit_footprint() {
         type W = ktir_superdsc::collective::TpWorld<2>;
         let vals: Vec<f32> = (0..3000).map(|i| (i as f32 - 1500.0) * 0.37).collect();
+        let ieee_vals = sen_convert::f32_to_f16_le(&vals);
         let mut pack = crate::step_stage::StepPack::<W, HostBuf>::new(HostBuf::empty());
         let cases = [
             (0u64, 1usize),
@@ -6897,7 +6937,7 @@ mod tests {
                     id: bundle::PlaceId::Act(k as u32),
                     seg: SEG_MASK,
                     at: bundle::FlitOffset::mint(offset),
-                    src: crate::step_stage::StepSource::F32(&vals[..n]),
+                    src: crate::step_stage::StepSource::F16(&ieee_vals[..2 * n]),
                 };
                 (placed, crate::step_stage::Seat::Every)
             })
