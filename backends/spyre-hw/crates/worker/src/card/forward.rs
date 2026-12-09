@@ -1389,10 +1389,11 @@ impl scratchy_target_spyre::forward_tape::WordTable for SeatTable<'_, '_> {
 /// cannot defer) and for a prompt's final chunk (in-call: its first generated
 /// token, the one wait a prompt meets) — the only difference is when, never
 /// what.
-pub(crate) fn collect_decode_tokens(
+pub(crate) fn collect_decode_tokens<'p>(
     session: &mut SuperDscSession,
     sub: &SubmittedDecode,
-) -> ExecutorResult<crate::card::exec::LaunchPicks> {
+    picks: &'p mut Vec<u32>,
+) -> ExecutorResult<crate::card::exec::LaunchPicks<'p>> {
     // The probe's collect-half clocks: the fence is the wait (at depth ≥ 2 it waits
     // everything enqueued behind the read too, which is the pipeline's own cadence,
     // not an artifact), the pick is the decode, and the row lands in the table the
@@ -1407,13 +1408,19 @@ pub(crate) fn collect_decode_tokens(
     let t_fence = std::time::Instant::now();
     // ⭐ ZERO-ALLOC COLLECT: the decode runs ON the ring slot's landed bytes,
     // through the visitor door — no copy into a fresh Vec, no intermediate
-    // word buffer. The pick is the only thing this step allocates, and it is
-    // the step's own output crossing the engine's API, not a seam buffer.
-    let toks = session
+    // word buffer — into the drain's own pick buffer, kept across steps.
+    session
         .finish_deferred_read_with(&sub.read, &sub.step, |bytes| {
-            decode_idx_stick(bytes, sub.rows.get(), sub.idx_row_words as usize, sub.vocab)
+            decode_idx_stick(
+                bytes,
+                sub.rows.get(),
+                sub.idx_row_words as usize,
+                sub.vocab,
+                picks,
+            )
         })
         .map_err(|e| werr(format!("sampler idx readback (t{}): {e}", sub.result_id)))??;
+    let toks: &'p [u32] = picks;
     let t_pick = std::time::Instant::now();
     // ⭐ THE LEAD QUEUE'S OWN DRAIN, oldest-first through this step's read
     // landing: the arm order IS the submission order, and the FIFO guarantees
@@ -1442,7 +1449,7 @@ pub(crate) fn collect_decode_tokens(
     // still differing is a row computed wrong.
     if let Some((hread, row_tid, pad_vocab)) = &sub.dbg_seat {
         match session.finish_deferred_read_raw(hread, &sub.step) {
-            Ok(b) => log_decode_top2(&b, sub.rows.get(), *pad_vocab, sub.vocab, &toks, *row_tid),
+            Ok(b) => log_decode_top2(&b, sub.rows.get(), *pad_vocab, sub.vocab, toks, *row_tid),
             Err(e) => {
                 tracing::debug!("DECODE_READBACK t{row_tid}: the seat read failed: {e}")
             }
@@ -1452,7 +1459,7 @@ pub(crate) fn collect_decode_tokens(
     // localization's staged byte-groups, stated from the same collect the
     // pick came back at — the deferred home the readback always had.
     if let Some(tables) = &sub.dbg_tables {
-        log_seat_tables(session, sub, &toks, tables);
+        log_seat_tables(session, sub, toks, tables);
     }
     // ⭐ THE LAUNCH'S OWN TYPED PICKS — minted from the submitted step, so the
     // count is the stick's own law (one token per row it was given, decoded at
@@ -1738,7 +1745,6 @@ pub(crate) fn superdsc_forward_chunk(
             // readback — ride the piece's `sub` and print at the drain.
             let sub = run_card_launch::<Picks>(rows_in, sh, sess, stage, meta, rung, laws)?;
             owed = Some(crate::card::exec::InFlightStep {
-                cell: scratchy_serving_engine::executor::DrainCell::new(),
                 sub,
                 seat,
                 owed: crate::card::exec::Owed::Prompt { id },
@@ -1862,7 +1868,6 @@ pub(crate) fn superdsc_forward_packed(
             })
             .collect();
         Some(crate::card::exec::InFlightStep {
-            cell: scratchy_serving_engine::executor::DrainCell::new(),
             sub,
             seat: crate::card::types::StepSeat::Prefix(rung),
             owed: crate::card::exec::Owed::Wave { rows: wave_rows },

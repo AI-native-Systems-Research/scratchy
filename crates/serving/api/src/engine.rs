@@ -4024,8 +4024,8 @@ fn executor_thread_loop(
             // a queued Step is submitted before the drain parks on a step the
             // card is still running, so the card is never idle behind a
             // collect. The pop inside the worker's drain is the single
-            // authority, so the double-fill assert on `DrainCell` is the loud
-            // boundary if two drains ever take one step.
+            // authority: a popped piece's `OwedPiece` is moved into its
+            // landing, so no two drains can land one.
             Pumped::Knock(cell) => {
                 knocks.push(cell);
                 let answered = drain_knock(&mut *executor, &mut knocks, |ex| match rx.try_recv() {
@@ -7802,23 +7802,24 @@ mod tests {
     }
 
     /// A deferring executor: every step DEFERS once the engine has handed it a drain door —
-    /// the resolver knocks the door, then parks on the step's `DrainCell` — and `drain_ready`
-    /// answers the queue's oldest unfilled cell, the order a device's steps land in. With no
+    /// the resolver knocks the door, then parks on the step's answer — and `drain_ready`
+    /// lands the queue's oldest piece, the order a device's steps land in. With no
     /// door it resolves in the call (depth 1), which is what `scr serve`'s loop did before it
     /// wired #916's door through. The event log records the order things actually ran in.
     struct KnockingExecutor {
         inner: NoopExecutor,
         step: usize,
         door: Option<scratchy_serving_engine::core_client::DrainDoor>,
-        pending: Vec<PendingStep>,
+        answers: scratchy_serving_engine::executor::StepAnswers,
+        pending: std::collections::VecDeque<PendingStep>,
         events: Arc<std::sync::Mutex<Vec<String>>>,
         answered: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    /// One deferred step the double holds until its drain looks at it: its cell,
-    /// its tokens (the answer the drain fills in with), and its step number.
+    /// One deferred step the double holds until its drain looks at it: its owed piece,
+    /// its tokens (what the drain lands), and its step number.
     struct PendingStep(
-        std::sync::Arc<scratchy_serving_engine::executor::DrainCell<Vec<u32>>>,
+        scratchy_serving_engine::executor::OwedPiece,
         Vec<u32>,
         usize,
     );
@@ -7850,13 +7851,14 @@ mod tests {
                 return Ok(output);
             };
             let tokens = output.sampled_token_ids.into_iter().flatten().collect();
-            let cell = std::sync::Arc::new(scratchy_serving_engine::executor::DrainCell::new());
+            let open = self.answers.open();
             let step = self.step;
             self.step += 1;
             self.pending
-                .push(PendingStep(std::sync::Arc::clone(&cell), tokens, step));
+                .push_back(PendingStep(open.owe(), tokens, step));
             self.events.lock().unwrap().push(format!("exec:{step}"));
             let (events, answered) = (Arc::clone(&self.events), Arc::clone(&self.answered));
+            let landed = open.defer(door);
             Ok(
                 scratchy_serving_engine::executor::ModelRunnerOutput::deferred(
                     output.req_ids,
@@ -7864,20 +7866,8 @@ mod tests {
                         events.lock().unwrap().push(format!("knock:{step}"));
                         // A refused knock is the teardown race, not a lost step: the door's
                         // weak sender refuses exactly when the executor thread has finished
-                        // its shutdown, and shutdown error-fills every pending cell (the law
-                        // `shutdown` below states) — so the resolver falls through to the
-                        // wait and is answered either way. Never parked.
-                        let _ = door.knock(cell.knock_cell());
-                        let answer = match &*cell.wait() {
-                            Ok(tokens) => {
-                                scratchy_serving_engine::executor::push_one_per_row(
-                                    rows,
-                                    tokens.iter().copied(),
-                                );
-                                Ok(())
-                            }
-                            Err(e) => Err(e.to_string()),
-                        };
+                        // its shutdown, and the refusal is the resolver's answer — never parked.
+                        let answer = landed.resolve(rows);
                         events.lock().unwrap().push(format!("answer:{step}"));
                         answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         answer
@@ -7886,42 +7876,29 @@ mod tests {
             )
         }
 
-        /// The knock's answer: run the queue in order — the oldest unfilled step lands first —
-        /// until the knocked cell is filled, exactly what a worker's drain does for the steps
-        /// its queue holds behind the one asked for. This double's steps land the moment the
-        /// drain looks at them, so the non-blocking spelling never returns "not yet".
+        /// The knock's answer: run the queue in order — the oldest piece lands first — until
+        /// the knocked step is answered, exactly what a worker's drain does for the steps its
+        /// queue holds behind the one asked for. This double's steps land the moment the drain
+        /// looks at them, so the non-blocking spelling never returns "not yet".
         fn drain_ready(
             &mut self,
             cell: &std::sync::Arc<dyn scratchy_serving_engine::executor::KnockCell>,
         ) -> bool {
             while !cell.is_filled() {
-                let Some(PendingStep(oldest, tokens, step)) = self
-                    .pending
-                    .iter()
-                    .find(|PendingStep(c, _, _)| !c.is_filled())
-                    .map(|PendingStep(c, t, s)| {
-                        PendingStep(std::sync::Arc::clone(c), t.clone(), *s)
-                    })
-                else {
+                let Some(PendingStep(oldest, tokens, step)) = self.pending.pop_front() else {
                     break;
                 };
-                oldest.fill(Ok(tokens));
+                oldest.land(tokens.into_iter().enumerate());
                 self.events.lock().unwrap().push(format!("fill:{step}"));
             }
             true
         }
 
         /// A shutdown never leaves a resolver parked: every step still in flight is answered
-        /// with its failure, as a deferring worker's shutdown error-fills its in-flight cells.
+        /// with its failure, as a deferring worker's shutdown fails its in-flight pieces.
         fn shutdown(&mut self) {
-            for PendingStep(cell, _, step) in self
-                .pending
-                .iter()
-                .filter(|PendingStep(c, _, _)| !c.is_filled())
-            {
-                cell.fill(Err(scratchy_serving_engine::error::EngineError::Executor(
-                    format!("shutdown with step {step} still in flight"),
-                )));
+            for PendingStep(piece, _, step) in self.pending.drain(..) {
+                piece.fail(format!("shutdown with step {step} still in flight"));
             }
         }
 
@@ -8013,7 +7990,8 @@ mod tests {
                 inner: NoopExecutor::new(1024),
                 step: 0,
                 door: None,
-                pending: Vec::new(),
+                answers: Default::default(),
+                pending: Default::default(),
                 events: Arc::clone(&events),
                 answered: Arc::clone(&answered),
             };
