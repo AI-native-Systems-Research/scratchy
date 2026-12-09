@@ -1,6 +1,6 @@
 //! metal.html, from data/metal/<machine>/*.json.gz.
 //!
-//! Each data file is one run of backends/metal/scripts/bench_metal_matrix.sh, gzipped and
+//! Each data file is one run of scripts/bench_metal_matrix.sh, gzipped and
 //! otherwise unedited, in its Mac's folder: <machine>/<YYYY-MM-DDTHHMMSSZ>-<sha8>.json.gz
 //! (older runs: <machine>/<YYYY-MM-DD>-<sha8>.json.gz). The page reads them at site-build
 //! time, so it cannot drift from what the runner measured.
@@ -23,24 +23,19 @@ use std::path::Path;
 use dioxus::prelude::*;
 
 use crate::carbon::{
-    Alignment, ContentPanel, ContentSwitcher, ContentSwitcherItem, Fold, Heading, Stack, Table,
-    TableCell, TableRow, Toggletip, headers, part,
+    ContentPanel, ContentSwitcher, ContentSwitcherItem, Fold, Stack, Table, TableCell, TableRow,
+    headers, part,
 };
 use crate::charts::{
-    Axes, Axis, AxisDomain, BarPoint, Bounds, BubblePoint, Bubbles, Chart, ChartOptions,
-    ColorLegend, Colour, ComboLayer, Enabled, Gradient, HeatPoint, HeatmapOptions, Hover,
-    LineOptions, Locale, RATIO_RANGE, RATIO_STEPS, Ramp, ScaleFit, SparkAxes, SparkPoint, Step,
-    TableAxes, Tip, chart, colour, grouped_bars, log2_ratio, mini_heatmap, ratio_labels,
-    ratio_scale, sparkline, verdict,
+    Axes, Axis, AxisDomain, Bounds, BubblePoint, Bubbles, Chart, ChartOptions, Colour, ComboLayer,
+    Enabled, Hover, LineOptions, Ramp, SparkAxes, SparkPoint, Step, Tip, chart, colour,
+    ratio_labels, sparkline, verdict,
 };
-use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
-use crate::{Site, datafile, slug, thousands};
+use crate::chrome::{self, Content, Head, Library, Published, Root, Tab};
+use crate::{Site, datafile, slug};
 use data::{At, Cell, Model, RequestTiming, Run, Scenario};
 use datasets::{MapAt, MapRow, MapSquare, SummaryMap};
-use numbers::{
-    Engine, FAILED, Metric, NO_STREAM, SHORT, cfmt, failed_note, fmt, marks, marks_note, served,
-    timing,
-};
+use numbers::{Engine, Metric, NO_STREAM, failed_note, fmt, marks, served, timing};
 
 /// The run files, relative to the site's root: a folder a Mac, named for its chip
 /// ([`slug`]), holding every run of it. Copied to the same place under _site/, where each run
@@ -132,9 +127,9 @@ fn newest(mut runs: Vec<Run>, n: usize) -> Vec<Run> {
 
 /// Every run file in [`DATA`]'s machine folders, parsed and marked, with each one's [`Run::file`]
 /// set. A Mac's folder holds whole runs, and, from the split streams on, a tree of one file per
-/// model and server (`<model>/<spec>/<server>/`, `backends/metal/scripts/split_run.py`), whose
-/// files are joined back into their runs ([`join`]). A file directly in [`DATA`], a tree of
-/// another depth, or a file whose folder or name does not match its run, is an error naming it.
+/// model and server (`<model>/<spec>/<server>/`, `scripts/split_run.py`), whose files are joined
+/// back into their runs ([`join`]). A file directly in [`DATA`], a tree of another depth, or a file
+/// whose folder or name does not match its run, is an error naming it.
 fn read(site: &Site) -> Result<Vec<Run>, String> {
     let data = site.root.join(DATA);
     let (mut files, mut errors) = (Vec::new(), Vec::new());
@@ -329,10 +324,10 @@ fn tree_files(
     }
 }
 
-/// One run from its files in the tree, which `backends/metal/scripts/split_run.py` split it into:
-/// each model's fields from every server's file, in the order the run measured its models. A run
-/// whose every file is a rival's is rivals-only ([`data::Config::rivals_only`]); scratchy's file,
-/// where there is one, gives the rest of the run.
+/// One run from its files in the tree, which `scripts/split_run.py` split it into: each model's
+/// fields from every server's file, in the order the run measured its models. A run whose every
+/// file is a rival's is rivals-only ([`data::Config::rivals_only`]); scratchy's file, where there is
+/// one, gives the rest of the run.
 fn join(mut pieces: Vec<serde_json::Value>) -> serde_json::Value {
     use serde_json::Value;
     let rival = |p: &Value| p["config"]["rivals_only"] == Value::Bool(true);
@@ -625,201 +620,6 @@ fn task_sample(config: &data::Config) -> Option<String> {
     config.scaling.as_ref().and_then(|s| s.task_sample.clone())
 }
 
-/// The comparison engines' releases as the runner recorded them: every engine
-/// from `config.engines`, else the mlx-lm/ollama pair older runs kept.
-fn engine_versions(run: &Run) -> String {
-    let c = &run.config;
-    let parts: Vec<String> = match &c.engines {
-        Some(es) => es
-            .iter()
-            .filter(|e| e.key != "scratchy" && e.installed == Some(true))
-            .filter_map(|e| {
-                Some(format!(
-                    "{} {}",
-                    e.label,
-                    e.version.as_deref().filter(|v| !v.is_empty())?
-                ))
-            })
-            .collect(),
-        None => c
-            .engine_versions
-            .iter()
-            .flatten()
-            .filter_map(|(k, v)| {
-                let label = Engine::ALL.into_iter().find(|e| e.key() == k)?.label();
-                Some(format!("{label} {}", v.as_deref()?))
-            })
-            .collect(),
-    };
-    if parts.is_empty() {
-        "not recorded".to_string()
-    } else {
-        parts.join(" · ")
-    }
-}
-
-/// Whether the run was an agreed, fully pinned one.
-fn pinned(run: &Run) -> String {
-    match run.config.pinned {
-        None => "not recorded".to_string(),
-        Some(true) => "yes".to_string(),
-        Some(false) => match run.config.pin_problems.as_deref() {
-            Some(ps) if !ps.is_empty() => format!("no: {}", ps.join("; ")),
-            _ => "no".to_string(),
-        },
-    }
-}
-
-fn commit(run: &Run) -> Element {
-    rsx! { a { href: "{REPO}/commit/{run.repo.sha}", code { "{run.repo.sha8()}" } } }
-}
-
-/// The machine and its runs, folded under the pair's heading: `about` (the machine, the model's
-/// files and build), then a row a run.
-pub(super) fn runs_table(runs: &[&Run], about: Element) -> Element {
-    rsx! {
-        Fold { title: "This machine and its runs ({runs.len()})",
-            {about}
-            Table {
-                headers: headers(["when", "scratchy", "steps", "cold priming launches", "scratchy KV cache", "scratchy serve flags", "engine versions", "pinned", "data"]),
-                for run in runs.iter().rev() {
-                    {
-                        let [(_, flags), (_, kv)] = settings(run);
-                        let file = run.file.display();
-                        rsx! {
-                            TableRow {
-                                TableCell { "{run.generated_utc.minute()} UTC" }
-                                TableCell { {commit(run)} }
-                                TableCell { "{run.config.scenarios.join(\", \")}" }
-                                TableCell { {run.config.cold_priming_launches.map_or("not recorded".to_string(), |n| n.to_string())} }
-                                TableCell { "{kv}" }
-                                TableCell { code { "{flags}" } }
-                                TableCell { "{engine_versions(run)}" }
-                                TableCell { "{pinned(run)}" }
-                                TableCell { a { href: "{file}", "json.gz" } }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// What an engine served for this model, for its row: the ollama tag or GGUF
-/// file it loaded, with its quantization when it reported one. Runs from
-/// before `engine_models` kept only ollama's.
-pub(super) fn served_as(m: &Model, e: Engine) -> Option<String> {
-    let (model, quant) = match m.engine_models.as_ref().and_then(|em| em.get(e.key())) {
-        Some(s) => (s.model.clone(), s.quantization.clone()),
-        None if e == Engine::Ollama => {
-            let o = m.ollama.as_ref()?;
-            (o.tag.clone(), o.quantization.clone())
-        }
-        None => return None,
-    };
-    // The MLX engines serve scratchy's own checkpoint (`Engine::serves_mlx_checkpoint`): nothing to
-    // add. The others serve their own build, named here.
-    let model = match e {
-        _ if e.serves_mlx_checkpoint() => None,
-        Engine::Ollama => model,
-        _ => model.map(|m| m.rsplit(':').next().unwrap_or_default().to_string()),
-    };
-    let parts: Vec<String> = [model, quant]
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .collect();
-    (!parts.is_empty()).then(|| parts.join(", "))
-}
-
-/// Everything else that can move a run-to-run number besides scratchy's own
-/// code: the base shape, the other engines' releases, whether the run was
-/// pinned, macOS, and the model files. Unrecorded on either side never counts
-/// as a change, so runs from before a field existed do not all warn.
-fn conditions(run: &Run, m: &Model) -> [(&'static str, String); 5] {
-    let (i, o, c) = base_of(run, m);
-    let shape = if run.config.base().is_some() {
-        format!("{}/{}/{}", opt(i), opt(o), opt(c))
-    } else {
-        "not recorded".to_string()
-    };
-    let files = m
-        .model_files
-        .as_ref()
-        .and_then(|f| f.revision.as_deref())
-        .map_or("not recorded".to_string(), |r| {
-            r[..r.len().min(8)].to_string()
-        });
-    let pin = pinned(run);
-    [
-        ("base shape (in/out/users)", shape),
-        ("engine versions", engine_versions(run)),
-        (
-            "pinned",
-            pin.split(':').next().unwrap_or_default().to_string(),
-        ),
-        ("macOS", run.machine.macos.to_string()),
-        ("model files", files),
-    ]
-}
-
-fn conditions_changed(run: &Run, m: &Model, prev: Entry) -> String {
-    conditions(run, m)
-        .into_iter()
-        .zip(conditions(prev.run, prev.m))
-        .filter(|((_, now), (_, then))| {
-            now != then && now != "not recorded" && then != "not recorded"
-        })
-        .map(|((k, now), (_, then))| format!("{k} {then} then, {now} now"))
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-/// What differs from a model's previous run here, besides scratchy's own code: its settings and
-/// its conditions. Empty with no previous run, or none that scratchy served.
-pub(super) fn previous_run(seen: &[Entry]) -> Option<Element> {
-    let Entry { run, m } = *seen.last()?;
-    let prev = seen[..seen.len() - 1]
-        .iter()
-        .rev()
-        .find(|e| served(e.m))
-        .copied()?;
-    let changed = settings_changed(run, prev.run);
-    let around = conditions_changed(run, m, prev);
-    Some(rsx! {
-        p { style: "font-size: 0.875rem",
-            "Previous run here: {prev.run.generated_utc.date()}, "
-            code { "{prev.run.repo.sha8()}" }
-            ", its scratchy line drawn faint behind this one's."
-            if !changed.is_empty() {
-                " " strong { "Settings differ from that run" } " ({changed}), so a change is not the code alone."
-            }
-            if !around.is_empty() {
-                " " strong { "Also different" } ": {around}."
-            }
-        }
-    })
-}
-
-/// What the marks on a grid number mean: an answer that arrived in one piece, one that some did,
-/// a cell where requests failed, answers short of what was asked.
-pub(super) fn marks_key() -> Element {
-    info(
-        "",
-        rsx! {
-            strong { "no stream" } ": the answer arrived in one piece, so TTFT and TPOT could not be timed. "
-            strong { "†" } ": some answers did; the timing comes from the rest (the table views say how many). "
-            strong { "{FAILED}" } ": some requests failed (an error or a timeout, usually the engine running out of \
-                       memory), so every number in that cell covers only the rest. "
-            strong { "{SHORT}" } ": the answers came back short of the tokens asked for. Every request asks the \
-                       engine to ignore EOS and answer to length; ollama, oMLX before 0.7.3 and sometimes mlx-lm \
-                       stop at EOS anyway, so the cell measured less decode than its label says, which flatters \
-                       tok/s (the table views say what share)."
-        },
-    )
-}
-
 // ------------------------------------------------------------------ indexing
 
 /// One model's result within one run.
@@ -908,30 +708,6 @@ pub(super) fn in_order<'a>(machines: &BTreeMap<&'a str, MachineRuns<'a>>) -> Vec
 
 // ------------------------------------------------------------------- render
 
-/// The run settings that change scratchy's numbers on their own: its serve
-/// flags and KV cache setting, as the runner recorded them.
-fn settings(run: &Run) -> [(&'static str, &str); 2] {
-    fn or<'a>(v: &'a Option<String>, unset: &'static str) -> &'a str {
-        v.as_deref().filter(|s| !s.is_empty()).unwrap_or(unset)
-    }
-    let c = &run.config;
-    [
-        ("serve flags", or(&c.scratchy_serve_args, "none")),
-        ("KV cache", or(&c.kv_cache_dtype, "default")),
-    ]
-}
-
-/// Human-readable differences in settings between two runs, or "".
-fn settings_changed(run: &Run, prev: &Run) -> String {
-    settings(run)
-        .iter()
-        .zip(settings(prev))
-        .filter(|((_, now), (_, then))| now != then)
-        .map(|((k, now), (_, then))| format!("{k} {then} then, {now} now"))
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
 /// A model's base shape: the run's, with the users count the runner lowered
 /// for a model whose KV cache would not fit more (GLM-4.5-Air).
 fn base_of(run: &Run, m: &Model) -> (Option<u32>, Option<u32>, Option<u32>) {
@@ -1010,78 +786,6 @@ fn users_shape(m: &Model, run: &Run) -> (Option<u32>, Option<u32>) {
     }
 }
 
-/// The parity gate's verdict for the model line: scratchy and mlx-lm must
-/// give the same greedy answers before anything is timed. None for runs from
-/// before the gate.
-pub(super) fn parity(m: &Model) -> Option<String> {
-    m.parity_mlx_lm.map(|p| match (p, &m.parity_skipped) {
-        (None, Some(why)) => format!("answers not checked against mlx-lm: {why}"),
-        (Some(true), _) => match &m.parity_ties {
-            Some(ties) if !ties.is_empty() => {
-                let n = ties.values().flatten().count();
-                format!(
-                    "answers checked against mlx-lm, Apple's reference: they match, but for {n} \
-                     near-tie word{}",
-                    if n == 1 { "" } else { "s" }
-                )
-            }
-            _ => "answers checked against mlx-lm, Apple's reference: they match".to_string(),
-        },
-        (Some(false), _) => {
-            "answers checked against mlx-lm, Apple's reference: they differ".to_string()
-        }
-        (None, None) => "answers not checked (no mlx-lm)".to_string(),
-    })
-}
-
-pub(super) fn parity_info() -> Element {
-    info(
-        "",
-        rsx! {
-            "A correctness check, not a speed comparison: before anything is timed, scratchy and mlx-lm, \
-             Apple's own implementation of the model, answer the same short prompts, and the answers must \
-             match. Where they part, mlx-lm scores the word scratchy picked: one within a logit of mlx-lm's \
-             own top choice is a near-tie two correct implementations can break either way, and passes. A \
-             word further behind means scratchy loaded the model wrong, so that model is not timed at all."
-        },
-    )
-}
-
-/// The speed-up helper scratchy's server ran for a model, for its run line: "speed-up helper:
-/// DFlash2, guessing 7 tokens a step", or none; None where the run did not record it.
-pub(super) fn helper(m: &Model) -> Option<String> {
-    let s = m.spec_decode.as_ref()?;
-    let Some(drafter) = s.drafter.as_deref() else {
-        return Some("speed-up helper: none".to_string());
-    };
-    let name = match drafter {
-        "dflash2" => "DFlash2",
-        "mtp" => "MTP",
-        other => other,
-    };
-    Some(match s.drafts_per_step {
-        Some(n) => format!("speed-up helper: {name}, guessing {n} tokens a step"),
-        None => format!("speed-up helper: {name}"),
-    })
-}
-
-/// What [`helper`] means, and where the server ran none, its own words why.
-pub(super) fn helper_info(m: &Model) -> Element {
-    let why = (m.spec_decode.as_ref()).and_then(|s| s.why.as_deref());
-    info(
-        "",
-        rsx! {
-            "Speculative decoding: a small, fast helper (DFlash2, or the model's own \
-             multi-token-prediction head, MTP) guesses the next few tokens, and the model checks \
-             them all in one step. Each guess it keeps is a token it did not make one at a time; a \
-             wrong guess costs that step's extra work. scratchy runs a helper by itself where it finds \
-             one for the model; oMLX and mlx-lm guess nothing by default, so where scratchy has one, \
-             its numbers are with it and theirs without."
-            if let Some(why) = why { p { "The server: {why}" } }
-        },
-    )
-}
-
 /// How many of a cell's guessed tokens scratchy's helper kept, of how many: "74% of 1,229"; None
 /// where it guessed none.
 /// The share of a cell's speculative-decoding guesses it kept, "23%".
@@ -1091,380 +795,6 @@ pub(super) fn kept_share(d: Option<&data::Drafts>) -> Option<String> {
         "{:.0}%",
         100.0 * d.accepted_tokens as f64 / d.draft_tokens as f64
     ))
-}
-
-/// That share with how many guesses it is over: "23% of 1,229".
-pub(super) fn kept(d: Option<&data::Drafts>) -> Option<String> {
-    let d = d.filter(|d| d.draft_tokens > 0)?;
-    Some(format!(
-        "{} of {}",
-        kept_share(Some(d)).unwrap_or_default(),
-        thousands(d.draft_tokens as usize)
-    ))
-}
-
-fn info(label: &str, body: Element) -> Element {
-    rsx! { Toggletip { label, alignment: Alignment::Bottom, {body} } }
-}
-
-fn users_info() -> Element {
-    info(
-        "",
-        rsx! { "Requests in flight at once. An engine may batch fewer than it is offered." },
-    )
-}
-
-fn about() -> Element {
-    info(
-        "About these numbers",
-        rsx! {
-            "A dataset's tasks are the same to every engine, sampled by a seed of model, dataset and users \
-             count. The random-token grid's prompts are made up, a fixed size, and unique per request so no cache \
-             can answer them (warmups use prompts of their own). Greedy decoding (temperature 0) on every engine. \
-             oMLX (as shipped, and with 4-bit TurboQuant KV), mlx-lm, vllm-metal and Splash run the same MLX \
-             checkpoint as scratchy (Splash on the Qwen models only, with the draft model it ships); ollama, \
-             llama.cpp and mistral.rs run their own quantizations, named as what each served. Under every machine \
-             and model: its runs table, with engine versions and whether a run was pinned, and scratchy's build \
-             time for the model."
-        },
-    )
-}
-
-fn opt(v: Option<u32>) -> String {
-    v.map_or("?".to_string(), |v| v.to_string())
-}
-
-/// One line of a chart: its label, series colour, and (x, value) points; a
-/// point present but None was not measured.
-pub(super) struct Series {
-    pub(super) label: String,
-    pub(super) class: &'static str,
-    pub(super) pts: Vec<(u32, Option<f64>)>,
-}
-
-/// What a sweep's charts put on x.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Sweep {
-    /// Offered concurrent users, at the base shape (or the grid's middle cell).
-    Users,
-    /// Prompt tokens, at the base answer size and users.
-    Prompt,
-}
-
-impl Sweep {
-    fn at(self, c: &Cell) -> Option<u32> {
-        match (self, c.at) {
-            (Sweep::Users, At::Conc(n)) | (Sweep::Prompt, At::Input(n)) => Some(n),
-            _ => None,
-        }
-    }
-    fn xlabel(self) -> &'static str {
-        match self {
-            Sweep::Users => "offered concurrent users",
-            Sweep::Prompt => "prompt tokens",
-        }
-    }
-    fn metrics(self) -> [(Metric, &'static str, &'static str); 2] {
-        match self {
-            Sweep::Users => [
-                (Metric::Throughput, "Output tokens a second", "tok/s"),
-                (Metric::E2el, "End-to-end p50", "ms"),
-            ],
-            Sweep::Prompt => [
-                (Metric::Ttft, "TTFT p50", "ms"),
-                (Metric::PeakMem, "Peak memory", "MiB"),
-            ],
-        }
-    }
-}
-
-/// One bar chart: the sweep's points on x, each a category in the order
-/// measured, a bar per series at each.
-pub(super) fn bar_chart(
-    series: &[Series],
-    xs: &[u32],
-    (title, ylabel): (&str, &str),
-    sweep: Sweep,
-    height: &str,
-    label: &str,
-) -> Element {
-    let data = (series.iter())
-        .flat_map(|s| {
-            (s.pts.iter()).map(|&(x, value)| BarPoint {
-                group: &s.label,
-                key: x.to_string(),
-                value,
-            })
-        })
-        .collect();
-    // Each user count a category, in the order measured.
-    let keys = xs.iter().map(u32::to_string).collect();
-    let colours = series.iter().map(|s| (s.label.as_str(), colour(s.class)));
-    grouped_bars(
-        data,
-        keys,
-        colours,
-        (title, sweep.xlabel(), ylabel),
-        height,
-        label,
-    )
-}
-
-/// A model's full grid as a heatmap. With a rival, values are how many times
-/// faster scratchy is (as log2), coloured over RATIO_RANGE by RATIO_STEPS. Without one,
-/// scratchy's own values on Carbon's sequential palette.
-fn grid_heatmap(
-    title: String,
-    grid: TableAxes,
-    data: Vec<HeatPoint>,
-    total_label: String,
-    ratio: bool,
-    label: &str,
-    scale: Option<&str>,
-) -> Element {
-    let (rows, columns) = (grid.down.1.len(), grid.across.1.len());
-    let spec = Chart::Heatmap {
-        data,
-        options: ChartOptions {
-            color: ratio.then_some(Colour::Gradient {
-                gradient: Gradient {
-                    colors: &RATIO_STEPS,
-                },
-            }),
-            heatmap: Some(HeatmapOptions {
-                color_legend: ColorLegend {
-                    // Shown only without a rival; ratio grids use ratio_scale.
-                    title: total_label.clone(),
-                    kind: "quantize",
-                },
-                color_domain: ratio.then_some(RATIO_RANGE),
-            }),
-            width: Some(format!("{}px", 140 + 72 * columns)),
-            legend: ratio.then_some(Enabled { enabled: false }),
-            locale: Locale::total(total_label),
-            // Room for the axes (and Carbon's legend when it shows), then
-            // about 64px a cell. Carbon sets its box to this width.
-            ..ChartOptions::new(
-                title,
-                grid.axes(None),
-                format!("{}px", if ratio { 100 } else { 160 } + 56 * rows),
-            )
-        },
-        ratio,
-    };
-    // Narrower on a narrow screen. Never a scroll box: scrolling one way
-    // makes the other scroll too, and Carbon's tooltip, drawn inside the box,
-    // then grows a scrollbar that resizes the chart under the pointer, over
-    // and over.
-    chart(&spec, label, "max-width: 100%", scale)
-}
-
-/// A cell's value for a table view, with what its marks mean: how many
-/// requests went untimed, or failed.
-fn table_value(c: Option<&Cell>, metric: Metric) -> String {
-    let note = marks_note(c, metric);
-    if note.is_empty() {
-        cfmt(c, metric)
-    } else {
-        format!("{} ({note})", cfmt(c, metric))
-    }
-}
-
-fn sweep_cells(cells: &[Cell], sweep: Sweep) -> BTreeMap<u32, &Cell> {
-    cells
-        .iter()
-        .filter_map(|c| Some((sweep.at(c)?, c)))
-        .collect()
-}
-
-/// A sweep as small multiples: per metric, one small chart per engine scratchy
-/// is compared with, each scratchy (blue) against that one engine (orange), so
-/// however many engines a run has, no chart holds more than two. How scratchy
-/// moved between runs is the Over time tab's.
-pub(super) fn sweep_part<'a>(m: &'a Model, run: &Run, sweep: Sweep) -> Element {
-    let map_of = |mm: &'a Model, rr: &Run, e: Engine| -> BTreeMap<u32, &'a Cell> {
-        match sweep {
-            Sweep::Users => by_users(mm, rr, e),
-            Sweep::Prompt => sweep_cells(e.cells(mm), sweep),
-        }
-    };
-    // Every engine that ran this model, scratchy first, with its cells at
-    // this sweep's source (empty when it has none there).
-    let ran: Vec<(Engine, BTreeMap<u32, &Cell>)> = Engine::ALL
-        .iter()
-        .filter(|&&e| e.ran(m))
-        .map(|&e| (e, map_of(m, run, e)))
-        .collect();
-    // A sweep no engine has a cell for was not run: no section. Otherwise the
-    // section stays, and says who is missing, rather than vanish.
-    if ran.iter().all(|(_, cs)| cs.is_empty()) {
-        return rsx! {};
-    }
-    let cells: Vec<&(Engine, BTreeMap<u32, &Cell>)> =
-        ran.iter().filter(|(_, cs)| !cs.is_empty()).collect();
-    let empty = BTreeMap::new();
-    let mine = ran
-        .iter()
-        .find(|(e, _)| *e == Engine::Scratchy)
-        .map_or(&empty, |(_, cs)| cs);
-    let mut xs: Vec<u32> = cells
-        .iter()
-        .flat_map(|(_, cs)| cs.keys().copied())
-        .collect();
-    xs.sort_unstable();
-    xs.dedup();
-
-    let line =
-        |label: &str, class: &'static str, cs: &BTreeMap<u32, &Cell>, metric: Metric| Series {
-            label: label.to_string(),
-            class,
-            pts: xs
-                .iter()
-                .filter_map(|x| Some((*x, timing(Some(cs.get(x)?), metric))))
-                .collect(),
-        };
-    let rivals: Vec<&(Engine, BTreeMap<u32, &Cell>)> =
-        ran.iter().filter(|(e, _)| *e != Engine::Scratchy).collect();
-    let row = |metric: Metric, title: &str, ylabel: &str| -> Element {
-        let plotted =
-            |cs: &BTreeMap<u32, &Cell>| cs.values().any(|c| timing(Some(c), metric).is_some());
-        // One chart per engine scratchy is compared with, kept while either
-        // side has a point to draw; scratchy alone when there is none.
-        let pairs: Vec<(String, Vec<Series>)> = if rivals.is_empty() {
-            vec![(
-                "scratchy".to_string(),
-                vec![line("scratchy", "s1", mine, metric)],
-            )]
-        } else {
-            rivals
-                .iter()
-                .map(|(e, cs)| {
-                    let ss = vec![
-                        line("scratchy", "s1", mine, metric),
-                        line(e.label(), "s2", cs, metric),
-                    ];
-                    (format!("vs {}", e.label()), ss)
-                })
-                .collect()
-        };
-        let charts: Vec<(String, Vec<Series>)> = pairs
-            .into_iter()
-            .map(|(t, mut ss)| {
-                ss.retain(|s| s.pts.iter().any(|p| p.1.is_some()));
-                (t, ss)
-            })
-            .filter(|(_, ss)| !ss.is_empty())
-            .collect();
-        // Each engine not plotted, by why: no cells at all, every cell from a server that had
-        // stopped answering, or cells whose answers never streamed.
-        let (mut no_cells, mut dead, mut no_stream) = (Vec::new(), Vec::new(), Vec::new());
-        for (e, cs) in ran.iter().filter(|(_, cs)| !plotted(cs)) {
-            if cs.is_empty() {
-                no_cells.push(e.label())
-            } else if cs.values().all(|c| c.dead) {
-                dead.push(e.label())
-            } else {
-                no_stream.push(e.label())
-            }
-        }
-        rsx! {
-            // One of a row's measures, two a row across the panel, as the dataset sections' users
-            // charts are.
-            div { style: "min-width: 0",
-              Stack { gap: 2,
-                strong { "{title}" }
-                div { style: "display: flex; flex-direction: column; gap: 1rem",
-                    for (t, ss) in &charts {
-                        div {
-                            {bar_chart(ss, &xs, (t.as_str(), ylabel), sweep, "280px", &format!("{title}, scratchy {t}"))}
-                        }
-                    }
-                }
-                if !dead.is_empty() {
-                    p { "{dead.join(\", \")}: the server had stopped answering, so every request failed; not plotted." }
-                }
-                if !no_stream.is_empty() {
-                    p { "{no_stream.join(\", \")}: {NO_STREAM}, not plotted." }
-                }
-                if !no_cells.is_empty() {
-                    p { "{no_cells.join(\", \")}: no numbers for this sweep (its requests failed or it was not measured; see the run's logs), not plotted." }
-                }
-              }
-            }
-        }
-    };
-    let xs_text = match xs.split_last() {
-        Some((l, rest)) if !rest.is_empty() => format!(
-            "{} and {l}",
-            rest.iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Some((l, _)) => l.to_string(),
-        None => String::new(),
-    };
-    let (_, output, conc) = base_of(run, m);
-    let (ui, uo) = users_shape(m, run);
-    let from_grid = if matches!(users_from(m, run), UsersFrom::Grid { .. }) {
-        ", the grid's middle cell"
-    } else {
-        ""
-    };
-    let (heading, intro) = match sweep {
-        Sweep::Users => (
-            "As users are added",
-            rsx! {
-                "Throughput and end-to-end time with {xs_text} users at once " {users_info()}
-                "; {opt(ui)}-token prompts, {opt(uo)}-token answers{from_grid}. One small chart per engine, each scratchy \
-                 against that engine. A line that rises in the second row means \
-                 each request takes longer as more share the engine; once the GPU is busy, scheduling only moves \
-                 that wait between the first token and the rest, so the end-to-end time is what is compared."
-            },
-        ),
-        Sweep::Prompt => (
-            "As prompts get longer",
-            rsx! {
-                "Time to first token and the server's peak memory with {xs_text}-token prompts; {opt(output)}-token \
-                 answers, {opt(conc)} users at once. One small chart per engine, each scratchy against that engine. \
-                 Prompts past a model's own context are left out."
-            },
-        ),
-    };
-    let mut table_headers = vec![sweep.xlabel().to_string()];
-    table_headers.extend(xs.iter().map(u32::to_string));
-    let table_metrics: &[(Metric, &str)] = match sweep {
-        Sweep::Users => &[(Metric::Throughput, "tok/s"), (Metric::E2el, "E2EL ms")],
-        Sweep::Prompt => &[
-            (Metric::Ttft, "TTFT ms"),
-            (Metric::Throughput, "tok/s"),
-            (Metric::PeakMem, "peak MiB"),
-        ],
-    };
-    let [(m1, t1, y1), (m2, t2, y2)] = sweep.metrics();
-    part(
-        4,
-        heading,
-        intro,
-        rsx! {
-            div { style: "display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 1rem 1.5rem; align-items: start",
-                {row(m1, t1, y1)}
-                {row(m2, t2, y2)}
-            }
-            Fold { title: "Table view",
-                Table { headers: table_headers,
-                    for (e, cs) in &cells {
-                        for (metric, name) in table_metrics {
-                            TableRow {
-                                TableCell { "{e.label()} · {name}" }
-                                for x in &xs { TableCell { {table_value(cs.get(x).copied(), *metric)} } }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-    )
 }
 
 /// One engine's cells in one slice of the grid, by (row, column).
@@ -1491,29 +821,17 @@ impl Slice {
             Slice::Answer(a) => (output == a).then_some((users, input)),
         }
     }
-
-    /// Its rows and columns, each smallest first: the smallest on top.
-    fn axes(self, down: &[u32], across: &[u32]) -> TableAxes<'static> {
-        let (d, a) = ("users at once", "prompt tokens");
-        TableAxes {
-            across: (a, across.iter().map(u32::to_string).collect()),
-            down: (d, down.iter().map(u32::to_string).collect()),
-        }
-    }
 }
 
 /// A model's grid at one slice: its rows and columns, each engine's cells,
 /// and the engines scratchy is compared against.
 #[derive(Clone)]
 struct ShapeGrid<'a> {
-    slice: Slice,
     down: Vec<u32>,
     across: Vec<u32>,
     have: Vec<(Engine, ByShape<'a>)>,
     /// The headline comparison: the first of Engine::RIVALS with a live cell here.
     rival: Option<Engine>,
-    /// Every engine the run has a grid for, the rival first.
-    present: Vec<Engine>,
 }
 
 /// The users counts a model's grid ran at, fewest first. Cells from before
@@ -1540,20 +858,6 @@ fn glance_answer(run: &Run) -> u32 {
         .unwrap_or(128)
 }
 
-/// A run's grid answer lengths across its users counts, each a users × prompt
-/// map: the overview's first, then the rest, shortest first. A run that ran
-/// some lengths only at 1 user (`grid_users_output`) has no map for those.
-fn grid_answers(run: &Run) -> Vec<u32> {
-    let sc = run.config.scaling.as_ref();
-    let mut os = (sc.and_then(|s| s.grid_users_output.clone()))
-        .or_else(|| sc.and_then(|s| s.grid_output.clone()))
-        .unwrap_or_default();
-    let glance = glance_answer(run);
-    os.sort_unstable_by_key(|&o| (o != glance, o));
-    os.dedup();
-    os
-}
-
 impl<'a> ShapeGrid<'a> {
     /// None when scratchy has no cells in that slice.
     fn of(m: &'a Model, run: &'a Run, slice: Slice) -> Option<Self> {
@@ -1575,12 +879,10 @@ impl<'a> ShapeGrid<'a> {
             })
             .collect();
         let g = ShapeGrid {
-            slice,
             down,
             across,
             have,
             rival: None,
-            present: Vec::new(),
         };
         if g.cells(Engine::Scratchy).is_empty() || g.down.is_empty() || g.across.is_empty() {
             return None;
@@ -1594,11 +896,7 @@ impl<'a> ShapeGrid<'a> {
         let rival = (present.iter().copied())
             .find(|&e| g.cells(e).values().any(|c| !c.dead))
             .or(present.first().copied());
-        Some(ShapeGrid {
-            rival,
-            present,
-            ..g
-        })
+        Some(ShapeGrid { rival, ..g })
     }
 
     fn cells(&self, e: Engine) -> &ByShape<'a> {
@@ -1610,33 +908,8 @@ impl<'a> ShapeGrid<'a> {
             .1
     }
 
-    fn axes(&self) -> TableAxes<'static> {
-        self.slice.axes(&self.down, &self.across)
-    }
-
-    /// Only the users counts `load` scores ([`Load`]).
-    fn under(&self, load: Load) -> Self {
-        ShapeGrid {
-            down: load.users(&self.down),
-            ..self.clone()
-        }
-    }
-
-    /// Every (row, column), row by row.
-    fn rungs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.down
-            .iter()
-            .flat_map(|&d| self.across.iter().map(move |&a| (d, a)))
-    }
-
     fn at(&self, e: Option<Engine>, rung: (u32, u32)) -> Option<&'a Cell> {
         e.and_then(|e| self.cells(e).get(&rung).copied())
-    }
-
-    /// Whether scratchy has `metric` in any of its cells: energy only where the run kept it.
-    fn measures(&self, metric: Metric) -> bool {
-        self.rungs()
-            .any(|r| timing(self.at(Some(Engine::Scratchy), r), metric).is_some())
     }
 
     /// scratchy against `rival` at one cell: the ratio, and how it reads.
@@ -1663,8 +936,6 @@ struct GridMetric {
     name: &'static str,
     /// What it measures, under its name in its row's tooltip; under load, after the users count.
     about: &'static str,
-    /// A model section's title for its full map.
-    title: &'static str,
     /// The one map's row label: on its own at 1 user, after the users count under load ("2u").
     letter: &'static str,
 }
@@ -1677,7 +948,6 @@ const GRID_METRICS: [GridMetric; 3] = [
         load: Load::Alone,
         name: "Prefill",
         about: "Time to first token with 1 user: how long the prompt takes before the answer starts.",
-        title: "TTFT p50, 1 user",
         letter: "P",
     },
     GridMetric {
@@ -1685,7 +955,6 @@ const GRID_METRICS: [GridMetric; 3] = [
         load: Load::Alone,
         name: "Decode",
         about: "Time per output token with 1 user: how fast the answer streams once it has started.",
-        title: "TPOT p50, 1 user",
         letter: "D",
     },
     GridMetric {
@@ -1694,26 +963,7 @@ const GRID_METRICS: [GridMetric; 3] = [
         name: "End-to-end Latency",
         about: "From sending a request to its last token. Once the GPU is busy, scheduling only moves \
                 each request's wait between its first token and the rest, so their sum is what compares.",
-        title: "End-to-end p50, 2 or more users",
         letter: "u",
-    },
-];
-
-/// A model's own grid section: the overview's three, then its energy, joules an output token at 1
-/// user, so how much each answer cost sits beside how fast it came.
-const MODEL_GRID_METRICS: [GridMetric; 4] = [
-    GRID_METRICS[0],
-    GRID_METRICS[1],
-    GRID_METRICS[2],
-    GridMetric {
-        metric: Metric::Energy,
-        load: Load::Alone,
-        name: "Energy",
-        about: "Joules an output token with 1 user, from the CPU, GPU and ANE counters, not DRAM, \
-                the Mac's idle floor of about 1.6 W in it; read once a second, so a cell of under \
-                about 20 s is coarse.",
-        title: "J/token, 1 user",
-        letter: "J",
     },
 ];
 
@@ -1744,267 +994,6 @@ fn why(c: Option<&Cell>, name: &str) -> String {
 
 /// Why a cell marked [`Cell::ttft_too_soon`] has no TTFT or TPOT.
 const TTFT_TOO_SOON: &str = "first token timed sooner than its prompt can be read";
-
-/// A cell's tooltip: the verdict as its heading, then the cell's facts — the
-/// model, the machine, the workload, each engine's value. With no ratio, the
-/// heading says why; the metric and scratchy's own value with no rival.
-fn cell_tip(
-    g: &ShapeGrid,
-    metric: Metric,
-    rung: (u32, u32),
-    rival: Option<Engine>,
-    stem: &str,
-    chip: &str,
-    name: &str,
-) -> Tip {
-    let (d, a) = rung;
-    let (cs, cr) = (
-        g.at(Some(Engine::Scratchy), rung),
-        rival.map(|r| g.at(Some(r), rung)).unwrap_or(None),
-    );
-    // A value with its unit, or what cfmt says instead of one ("no stream").
-    let value = |c: Option<&Cell>| match timing(c, metric) {
-        Some(_) => format!("{} {}", cfmt(c, metric), metric.unit()),
-        None => cfmt(c, metric),
-    };
-    let mut rows = vec![
-        ("Model", stem.to_string()),
-        ("Machine", chip.to_string()),
-        ("Workload", format!("{a} tokens @ {}", users_at(d))),
-        ("scratchy", value(cs)),
-    ];
-    let (head, tag) = match rival {
-        Some(rival) => {
-            rows.push((rival.label(), value(cr)));
-            match g.versus(metric, rung, rival).0 {
-                Some(r) => {
-                    let v = verdict(name, r, "scratchy", rival.label());
-                    (v.text, v.tag)
-                }
-                None => (g.versus(metric, rung, rival).1, None),
-            }
-        }
-        // Nothing to compare against: the metric and scratchy's own value.
-        None => (format!("{name} {value}", value = value(cs)), None),
-    };
-    Tip {
-        head,
-        tag,
-        rows,
-        accuracy: None,
-    }
-}
-
-/// One model's grid for one metric, coloured by scratchy against its rival.
-fn heat_map(
-    g: &ShapeGrid,
-    metric: Metric,
-    title: &str,
-    scale: &str,
-    stem: &str,
-    chip: &str,
-    name: &str,
-) -> Element {
-    let data = g
-        .rungs()
-        .map(|(d, a)| {
-            let tip = cell_tip(g, metric, (d, a), g.rival, stem, chip, name);
-            HeatPoint {
-                x: a.to_string(),
-                y: d.to_string(),
-                value: match g.rival {
-                    Some(rival) => g.versus(metric, (d, a), rival).0.map(log2_ratio),
-                    None => timing(g.at(Some(Engine::Scratchy), (d, a)), metric),
-                },
-                // A ratio grid has room for every square's factor.
-                highlight: g.rival.is_some(),
-                tip: Some(tip),
-            }
-        })
-        .collect();
-    let (heading, total_label) = match g.rival {
-        Some(r) => (
-            format!("{title}, scratchy vs {}", r.label()),
-            format!("scratchy/{}", r.label()),
-        ),
-        None => (
-            format!("{title} ({})", metric.unit()),
-            format!("scratchy, {}", metric.unit()),
-        ),
-    };
-    grid_heatmap(
-        heading,
-        g.axes(),
-        data,
-        total_label,
-        g.rival.is_some(),
-        title,
-        g.rival.is_some().then_some(scale),
-    )
-}
-
-/// The grid's numbers for one metric, dense: per row one row per engine
-/// scratchy is compared with, each cell the ratio and its marks; just
-/// scratchy's values with none.
-fn heat_table(g: &ShapeGrid, metric: Metric, title: &str) -> Element {
-    let axes = g.axes();
-    let mut cols = vec![format!("{title}: {} ↓ / {} →", axes.down.0, axes.across.0)];
-    cols.extend(axes.across.1);
-    rsx! {
-        Table { headers: cols,
-            for &d in &g.down {
-                if g.present.is_empty() {
-                    TableRow {
-                        TableCell { "{d}" }
-                        for &a in &g.across { TableCell { {table_value(g.at(Some(Engine::Scratchy), (d, a)), metric)} } }
-                    }
-                }
-                for &e in &g.present {
-                    TableRow {
-                        TableCell { "{d} · vs {e.label()}" }
-                        for &a in &g.across {
-                            {
-                                // The ratio, then what its marks mean, side by side.
-                                let notes: Vec<String> = [(Engine::Scratchy, "scratchy"), (e, e.label())]
-                                    .into_iter()
-                                    .filter_map(|(who, name)| {
-                                        let n = marks_note(g.at(Some(who), (d, a)), metric);
-                                        (!n.is_empty()).then(|| format!("{name}: {n}"))
-                                    })
-                                    .collect();
-                                let text = g.versus(metric, (d, a), e).1;
-                                rsx! { TableCell { if notes.is_empty() { "{text}" } else { "{text} ({notes.join(\"; \")})" } } }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// scratchy against one engine as a tiny ratio map, named under it: the
-/// small multiples beside the full maps, one per other engine.
-fn versus_mini(
-    g: &ShapeGrid,
-    metric: Metric,
-    e: Engine,
-    label: &str,
-    stem: &str,
-    chip: &str,
-    name: &str,
-) -> Element {
-    let data = g
-        .rungs()
-        .map(|(d, a)| HeatPoint {
-            x: a.to_string(),
-            y: d.to_string(),
-            value: g.versus(metric, (d, a), e).0.map(log2_ratio),
-            highlight: false,
-            tip: Some(cell_tip(g, metric, (d, a), Some(e), stem, chip, name)),
-        })
-        .collect();
-    rsx! {
-        div { style: "flex: 0 0 7rem; width: 7rem",
-            Stack { gap: 1,
-                {mini_heatmap(g.axes(), data, format!("scratchy/{}", e.label()), label)}
-                div { style: "text-align: center; font-size: 0.75rem", "vs {e.label()}" }
-            }
-        }
-    }
-}
-
-pub(super) fn grid_maps(m: &Model, mid: &str, run: &Run) -> Element {
-    let grids: Vec<(u32, ShapeGrid)> = grid_answers(run)
-        .into_iter()
-        .filter_map(|a| Some((a, ShapeGrid::of(m, run, Slice::Answer(a))?)))
-        .collect();
-    if grids.is_empty() {
-        return rsx! {};
-    }
-    let answers = grids
-        .iter()
-        .map(|(a, _)| a.to_string())
-        .collect::<Vec<_>>()
-        .join(", then ");
-    let one = |a: u32, g: &ShapeGrid| -> Element {
-        let note = match g.rival {
-            None => {
-                "scratchy's own values; this run has no other engine to compare against".to_string()
-            }
-            Some(rival) => format!(
-                "Colour is how many times faster scratchy is than {}: blue is faster, red is slower, the middle \
-                 step is within noise. Hover a cell for its ratio{}; the table view has every cell against every engine",
-                rival.label(),
-                if g.present.len() > 1 {
-                    ". The small maps below compare with each other engine"
-                } else {
-                    ""
-                },
-            ),
-        };
-        let others: Vec<Engine> = g.present.iter().copied().skip(1).collect();
-        // Each metric's map over the users counts it scores, where the grid ran any.
-        let parts: Vec<(GridMetric, ShapeGrid)> = (MODEL_GRID_METRICS.iter())
-            .map(|&gm| (gm, g.under(gm.load)))
-            .filter(|(gm, s)| !s.down.is_empty() && s.measures(gm.metric))
-            .collect();
-        rsx! {
-            Stack { gap: 3,
-                strong { "{a}-token answers" }
-                p { "{note}." }
-                // One row, the scale beside its maps: wrapping would drop the scale onto a line of
-                // its own under them. Scrolls sideways on a narrow screen, as the summary maps do.
-                div { style: "display: flex; gap: 1.5rem; align-items: flex-start; overflow-x: auto",
-                    for (gm, s) in &parts {
-                        {heat_map(s, gm.metric, gm.title, &format!("scale-{mid}-{a}"), m.stem.as_str(), run.machine.chip.as_str(), gm.name)}
-                    }
-                    if g.rival.is_some() { {ratio_scale(ScaleFit::Fixed, &format!("scale-{mid}-{a}"))} }
-                }
-                if !others.is_empty() {
-                    for (gm, s) in &parts {
-                        Stack { gap: 1,
-                            span { "{gm.title}, vs every engine" }
-                            div { style: "display: flex; flex-wrap: wrap; gap: 1rem",
-                                for e in &others {
-                                    {versus_mini(s, gm.metric, *e, &format!("{}, scratchy vs {}, {a}-token answers", gm.title, e.label()), m.stem.as_str(), run.machine.chip.as_str(), gm.name)}
-                                }
-                            }
-                        }
-                    }
-                }
-                Fold { title: "Table view, {a}-token answers",
-                    Stack { gap: 4,
-                        for (gm, s) in &parts { {heat_table(s, gm.metric, gm.title)} }
-                    }
-                }
-            }
-        }
-    };
-    part(
-        4,
-        "Users × prompt size",
-        rsx! {
-            "Users at once down the side, fewest first; prompt size across the bottom, shortest first. One grid \
-             per answer length: {answers} tokens."
-            if let Some(max) = run.config.scaling.as_ref().and_then(|s| s.max_prompt) {
-                " Prompts longer than {max} tokens were not run: this Mac's memory does not hold them."
-            }
-            if let Some(max) = run.config.scaling.as_ref().and_then(|s| s.max_prompt_users) {
-                " Above 1 user, prompts longer than {max} tokens were not run either: their blank squares were \
-                 left out for memory, not measured."
-            }
-            if let Some(u) = run.config.scratchy_memory_util {
-                " scratchy ran at --gpu-memory-utilization {u} for this Mac's memory."
-            }
-        },
-        rsx! {
-            Stack { gap: 6,
-                for (a, g) in &grids { {one(*a, g)} }
-            }
-        },
-    )
-}
 
 /// A grid cell's place in the request plots: users at once, then answer tokens, then prompt
 /// tokens, each fewest first.
@@ -3299,73 +2288,83 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
             all: index(all),
         })
         .collect();
-    let mut sections: Vec<(String, String)> = Vec::new();
-    let body = if machines.is_empty() {
-        rsx! {
-            p {
-                "No runs published yet. Run " code { "backends/metal/scripts/bench_metal_matrix.sh" } " and copy its JSON, gzipped, into "
-                code { "{DATA}/<machine>/" } " on the site branch."
-            }
-        }
+    // A page a dataset the shown runs measured, under metal/, named for its label the page heads
+    // it with — the metal tree has no page of its own, the Performance tab opening the first
+    // dataset's. Each page carries the intro: whom scratchy runs against, and how every number was
+    // measured.
+    let shown: Vec<&str> = if machines.is_empty() {
+        Vec::new()
     } else {
-        // A section a dataset the shown runs measured, and a link to each: nothing else.
-        let shown = datasets::shown(&machines, &all_machines);
-        sections.extend(shown.iter().map(|d| (slug(d), datasets::title(d))));
-        rsx! {
-            for d in &shown { {datasets::section(d, &machines, &all_machines, &views)} }
-        }
+        datasets::shown(&machines, &all_machines)
     };
+    let pages: Vec<(String, String)> = (shown.iter())
+        .map(|d| {
+            let title = datasets::title(d);
+            (format!("metal/{}.html", slug(&title)), title)
+        })
+        .collect();
     let (count, n_machines) = (runs.len(), machines.len());
     let against =
         rivals_named(&machines).map_or("scratchy".to_string(), |r| format!("scratchy against {r}"));
-    let page = rsx! {
-        {chrome::header(Root(0), Some(Tab::Performance))}
-        {chrome::perf_side_nav("metal.html", &sections)}
-        Content {
-            div {
-              Stack { gap: 6,
-                Stack { gap: 4,
-                    Heading { "Metal performance" }
-                    p {
-                        "{against} on Apple \
-                         silicon, a section a dataset: real tasks, the same to every engine, and the random-token \
-                         grid of fixed prompt and answer sizes, as users grow. \
-                         {count} runs on {n_machines} machines, every number measured by "
-                        a { href: "{REPO}/blob/main/backends/metal/scripts/bench_metal_matrix.sh", code { "backends/metal/scripts/bench_metal_matrix.sh" } }
-                        "."
-                    }
-                    div { {about()} }
+    let mut written = Vec::new();
+    if pages.is_empty() {
+        // No runs: the Performance tab still opens somewhere, the first dataset's page.
+        crate::charts::new_page();
+        crate::charts::keep_apart();
+        let page = rsx! {
+            {chrome::header(Root(1), Some(Tab::Performance))}
+            {chrome::perf_side_nav(Root(1), "metal/musique.html", &[])}
+            Content {
+                p {
+                    "No runs published yet. Run " code { "scripts/bench_metal_matrix.sh" } " and copy its JSON, gzipped, into "
+                    code { "{DATA}/<machine>/" } " on the site branch."
                 }
-                {body}
-              }
             }
-        }
-        script { dangerous_inner_html: crate::charts::CHARTS_JS }
-    };
-    let description = format!(
-        "{against} on Apple silicon: startup, single-user speed, and scaling, per machine."
-    );
-    // The body first, so every chart has given its spec before the side file is written.
-    let body = dioxus_ssr::render_element(page);
-    let specs = crate::charts::kept();
-    let side = format!("[{}]", specs.join(","));
-    let side_name = crate::hashed_name("metal.charts.json", side.as_bytes());
-    let side_path = site.out.join(&side_name);
-    fs::write(&side_path, &side).map_err(|e| format!("{}: {e}", side_path.display()))?;
-    let html = chrome::document_html(
-        Head {
+        };
+        written.push(write_page(
+            site,
             assets,
-            title: "Metal performance — scratchy",
-            description: Some(&description),
-            og: None,
-            root: Root(0),
-            libraries: &[Library::CarbonCharts],
-            chart_data: Some(&side_name),
-        },
-        body,
-    )?;
-    let out = site.out.join("metal.html");
-    fs::write(&out, html).map_err(|e| format!("{}: {e}", out.display()))?;
+            "metal/musique.html",
+            "Metal performance — scratchy",
+            "scratchy on Apple silicon.",
+            page,
+            "metal.musique.charts.json",
+        )?);
+    }
+    // Each dataset's own page, its charts in its own side file: kept apart again for each, the
+    // charts giving their specs as the page's rsx is built. Its side nav nests the page's sections
+    // under its dataset, the other datasets beside it.
+    for (i, (d, (path, title))) in shown.iter().zip(&pages).enumerate() {
+        crate::charts::new_page();
+        crate::charts::keep_apart();
+        let nav: Vec<chrome::Nav> = (pages.iter().enumerate())
+            .map(|(j, (p, t))| chrome::Nav {
+                href: p.clone(),
+                label: t.clone(),
+                nested: if j == i {
+                    datasets::page_nav(d)
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect();
+        let page = rsx! {
+            {chrome::header(Root(1), Some(Tab::Performance))}
+            {chrome::perf_side_nav(Root(1), path, &nav)}
+            Content { div { {datasets::section(d, &machines, &all_machines, &views)} } }
+            script { dangerous_inner_html: crate::charts::CHARTS_JS }
+        };
+        let description = format!("{against} on Apple silicon: {title}.");
+        written.push(write_page(
+            site,
+            assets,
+            path,
+            &format!("{title} — metal — scratchy"),
+            &description,
+            page,
+            &format!("metal.{}.charts.json", slug(title)),
+        )?);
+    }
     // Every run the page reads is published where its runs table row links.
     for run in &all_runs {
         let dest = site.out.join(&run.file);
@@ -3376,9 +2375,57 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
             .map_err(|e| format!("{}: {e}", run.file.display()))?;
     }
     Ok(format!(
-        "metal page: {count} runs on {n_machines} machines -> {}",
-        out.display()
+        "metal pages: {count} runs on {n_machines} machines -> {}",
+        (written.iter())
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     ))
+}
+
+/// Writes one page: its body rendered first, so every chart has given its spec before the side
+/// file is written.
+fn write_page(
+    site: &Site,
+    assets: &Published,
+    path: &str,
+    title: &str,
+    description: &str,
+    page: Element,
+    side: &str,
+) -> Result<std::path::PathBuf, String> {
+    let body = dioxus_ssr::render_element(page);
+    let specs = crate::charts::kept();
+    let chart_data = (!specs.is_empty()).then(|| {
+        let joined = format!("[{}]", specs.join(","));
+        let side_name = crate::hashed_name(side, joined.as_bytes());
+        let side_path = site.out.join(&side_name);
+        fs::write(&side_path, &joined).map_err(|e| format!("{}: {e}", side_path.display()))?;
+        Ok::<String, String>(side_name)
+    });
+    let chart_data = chart_data.transpose()?;
+    let root = std::path::Path::new(path)
+        .components()
+        .count()
+        .saturating_sub(1);
+    let html = chrome::document_html(
+        Head {
+            title,
+            assets,
+            description: Some(description),
+            og: None,
+            root: Root(root),
+            libraries: &[Library::CarbonCharts],
+            chart_data: chart_data.as_deref(),
+        },
+        body,
+    )?;
+    let out = site.out.join(path);
+    if let Some(dir) = out.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    fs::write(&out, html).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -3497,91 +2544,27 @@ mod tests {
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         let at = |s: &str| html.find(s).unwrap_or_else(|| panic!("no {s}"));
-        assert!(at("multi-document QA, MuSiQue") < at("target=\"rag-summary\""));
-        // One run is no timeline: the Over time tab says so.
+        // The heading, then the heat maps' scale tabs, then the accuracy, latency and over-time
+        // sections, in order.
+        assert!(at("multi-document QA, MuSiQue") < at("musique-summary-scales"));
+        assert!(
+            at("musique-summary-scales") < at("id=\"musique-accuracy\""),
+            "the maps, then the accuracy"
+        );
+        assert!(at("id=\"musique-accuracy\"") < at("id=\"musique-latency\""));
+        assert!(at("id=\"musique-latency\"") < at("id=\"musique-over-time\""));
+        // One run is no timeline: the Over time section says so.
         assert!(html.contains("A timeline starts with a model"));
-        // The buttons: the machines, then the lineup's classes.
-        assert!(at("rag-latency-machine-apple-m3-pro") < at("rag-latency-model-sliding-window"));
-        // A pair a machine and class, in each of the latency tab and the detail: the lineup's
-        // four classes, gpt-oss-20b the only one this machine ran.
-        assert_eq!(
-            html.matches("<div id=\"rag-latency-apple-m3-pro-").count(),
-            4
-        );
-        assert_eq!(
-            html.matches("<div id=\"rag-detail-apple-m3-pro-").count(),
-            4
-        );
-        assert!(html.contains("Mamba-2 on Apple M3 Pro: not run yet."));
+        // The pair that ran is drawn under the latency heading; the classes that ran nothing are
+        // not (gpt-oss-20b the only one this machine ran).
+        assert!(html.contains("gpt-oss-20b on Apple M3 Pro"));
+        assert!(!html.contains("Mamba-2 on Apple M3 Pro"));
     }
 
     /// A run that recorded scratchy's speed-up helper says which it ran, in each pair's run line,
     /// and how many of its guesses each cell kept: in the summary squares' tooltips, Random's and a
     /// dataset's, and in the dataset's detail table. A run that did not, as every published one so
     /// far, shows none of it. A server that found a helper it could not use says why.
-    #[test]
-    fn a_run_says_which_speed_up_helper_scratchy_ran_and_what_it_kept() {
-        use super::data::{Drafts, SpecDecode};
-        use super::datasets::{RANDOM, section};
-        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
-        let machines = super::index(&runs);
-        let html = render(section("rag", &machines, &machines, &[]));
-        assert!(!html.contains("speed-up helper") && !html.contains("guesses kept"));
-        let drafts = Drafts {
-            draft_tokens: 1229,
-            accepted_tokens: 283,
-        };
-        let m = &mut runs[0].models[0];
-        m.spec_decode = Some(SpecDecode {
-            drafter: Some("dflash2".into()),
-            repo: Some("mlx-community/Qwen3.6-35B-A3B-DFlash2-4bit".into()),
-            drafts_per_step: Some(7),
-            why: None,
-        });
-        // Prompt counts on the RAG cells, so the summary has squares to draw.
-        for (cells, ours) in [(m.tasks.as_mut(), true), (m.tasks_omlx.as_mut(), false)] {
-            for c in cells.into_iter().flatten().filter(|c| c.workload == "rag") {
-                let n = c.ttfts_ms.as_ref().map_or(0, Vec::len);
-                c.prompt_tokens = Some(vec![Some(3200); n]);
-                c.spec_decode = ours.then_some(drafts);
-            }
-        }
-        let machines = super::index(&runs);
-        let html = render(section("rag", &machines, &machines, &[]));
-        assert!(html.contains("speed-up helper: DFlash2, guessing 7 tokens a step"));
-        assert!(html.contains(">guesses kept<"), "the detail table's column");
-        assert!(html.contains(">23% of 1,229<"), "a cell's guesses kept");
-        assert!(
-            html.contains("<span>23%<"),
-            "a summary square's spec decode share"
-        );
-        runs[0].models[0].spec_decode = Some(SpecDecode {
-            drafter: None,
-            repo: None,
-            drafts_per_step: None,
-            why: Some("this build compiled no head for qwen3; serving without drafting.".into()),
-        });
-        let machines = super::index(&runs);
-        let html = render(section("rag", &machines, &machines, &[]));
-        assert!(html.contains("speed-up helper: none"));
-        assert!(html.contains("The server: this build compiled no head for qwen3"));
-        // Random's squares: a grid cell's guesses kept.
-        let mut runs = fixtures(&["apple-m4-max-2026-10-29T013115Z-8385aba7.json"]);
-        for c in runs[0]
-            .models
-            .iter_mut()
-            .flat_map(|m| m.scaling.iter_mut().flatten())
-        {
-            c.spec_decode = Some(drafts);
-        }
-        let machines = super::index(&runs);
-        let html = render(section(RANDOM, &machines, &machines, &[]));
-        assert!(
-            html.contains("<span>23%<"),
-            "a grid square's spec decode share"
-        );
-    }
-
     /// Score a RAG cell from a fixture that predates scoring: every answer right, 5 J a request, so
     /// the summary map's one normalization (joules a correct answer) exists on every row.
     fn scored(c: &mut super::data::TaskCell) {
@@ -3691,106 +2674,6 @@ mod tests {
     /// time of its requests times the joules they took over how many were right, scratchy against
     /// its rival. A cell whose answers were forced was not scored, so has none; a run that kept
     /// no joules a request reads each cell's whole, and says so.
-    #[test]
-    fn a_users_square_is_e2e_times_joules_per_correct_answer() {
-        // Every prompt in one bucket; every other answer right; scratchy's requests 5 J each over
-        // 1000 ms, oMLX's 9 J over 500 ms: 10 J a right answer x 1000 ms against 18 x 500, x0.90.
-        let shape = |runs: &mut [Run], forced: bool, joules: bool| {
-            let m = &mut runs[0].models[0];
-            for (cells, j, e2el) in [
-                (m.tasks.as_mut(), 5.0, 1000.0),
-                (m.tasks_omlx.as_mut(), 9.0, 500.0),
-            ] {
-                for c in cells.into_iter().flatten().filter(|c| c.workload == "rag") {
-                    let n = c.ttfts_ms.as_ref().map_or(0, Vec::len);
-                    c.e2els_ms = Some(vec![Some(e2el); n]);
-                    c.median_e2el_ms = Some(e2el);
-                    c.prompt_tokens = Some(vec![Some(3200); n]);
-                    c.timed_answers = forced;
-                    c.capped_answers = Some(0);
-                    c.accuracy = Some(0.5);
-                    c.task_right = Some((0..n).map(|k| Some(k % 2 == 0)).collect());
-                    c.task_joules = joules.then(|| vec![Some(j); n]);
-                    c.energy = Some(super::data::Energy {
-                        soc_j: j * n as f64,
-                        window_s: 60.0,
-                        j_per_request: Some(j),
-                        j_per_output_token: None,
-                        j_per_right_answer: Some(j * 4.0),
-                    });
-                }
-            }
-            let machines = super::index(runs);
-            render(super::datasets::section("rag", &machines, &machines, &[]))
-        };
-        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
-        let html = shape(&mut runs, false, true);
-        assert!(html.contains("E2E × J"));
-        // The Raw Performance map beside it: the same squares, the time alone, 1000 ms against 500, x0.50.
-        assert!(
-            html.contains("End-to-end Latency ×"),
-            "the Time map's end-to-end squares"
-        );
-        assert!(
-            html.contains("End-to-end Latency ×2.00 in favor of") && html.contains(">oMLX</span>"),
-            "1000 ms against 500"
-        );
-        assert!(
-            html.contains("EDP ×1.11 in favor of") && html.contains(">oMLX</span>"),
-            "18 J a right answer x 500 ms against 10 x 1000"
-        );
-        // Both maps, both users counts: every square says its half of answers
-        // right, one chip a side in its series colour. The maps alone: the accuracy view's grid
-        // under them carries the same chips.
-        let maps = &html[..html
-            .find("<strong>MuSiQue accuracy</strong>")
-            .expect("the accuracy view")];
-        assert_eq!(
-            maps.matches("#6929c4, #8a3ffc); color: #fff\">50%</span>")
-                .count(),
-            8,
-            "every scored square's ours, half right"
-        );
-        assert_eq!(
-            maps.matches("#005d5d, #007d79); color: #fff\">50%</span>")
-                .count(),
-            8,
-            "every scored square's theirs, half right"
-        );
-        // Forced answers: not scored, no ratio.
-        let html = shape(&mut runs, true, true);
-        assert!(html.contains("answers forced to a length, so not scored"));
-        // No joules a request: nothing to multiply each request's time by, so no
-        // EDP per right answer square, and it says so (the Raw Performance map still compares
-        // the times).
-        let html = shape(&mut runs, false, false);
-        assert!(html.contains("a side kept no joules a request"));
-        assert!(!html.contains("EDP ×1.11"));
-        // A cell the power log missed part of has no energy: no ratio, and its squares say why,
-        // not that its run kept no joules a request.
-        shape(&mut runs, false, true);
-        for c in runs[0].models[0].tasks.iter_mut().flatten() {
-            c.energy = None;
-            c.task_joules = None;
-        }
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(html.contains("no energy on one side"));
-        assert!(!html.contains("a side kept no joules a request"));
-        // A cell's answers cut off at the length limit, every one, are still its answers: its
-        // accuracy, and so its joules a correct answer, stand.
-        shape(&mut runs, false, true);
-        for c in runs[0].models[0].tasks.iter_mut().flatten() {
-            c.capped_answers = c.completed;
-        }
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(
-            html.contains("EDP ×1.11 in favor of") && html.contains(">oMLX</span>"),
-            "cut off, and still scored"
-        );
-    }
-
     /// The decode square is one decoded token's energy-delay product: TPOT × each request's DECODE
     /// joules per decoded token, so neither the prefill's energy nor the answer's length moves it.
     /// The prefill square pairs TTFT with PREFILL joules. Without phase joules (a run from before
@@ -3824,7 +2707,7 @@ mod tests {
         let mut runs = fixtures(&[REQUESTS_FIXTURE]);
         let html = shape(&mut runs, true);
         let pe = &html[..html
-            .find("id=\"rag-summary-edp-per-right-answer-scale\"")
+            .find("id=\"musique-summary-edp-per-right-answer-scale\"")
             .expect("the EDP per right answer map")];
         assert!(
             pe.contains("EDP ×8.00 in favor of") && pe.contains(">scratchy</span>"),
@@ -3892,8 +2775,6 @@ mod tests {
         assert_eq!(shown(&machines, &all).last(), Some(&RANDOM));
         let random = render(section(RANDOM, &machines, &all, &[]));
         assert!(random.contains("gpt-oss-20b on Apple M3 Pro"), "drawn");
-        // Its detail names the older run its grid is from.
-        assert!(random.contains("Run 2026-10-27"), "the grid run, named");
         let rag = render(section("rag", &machines, &all, &[]));
         assert!(rag.contains("gpt-oss-20b on Apple M3 Pro"));
     }
@@ -3932,7 +2813,7 @@ mod tests {
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         let map = &html[..html
-            .find("id=\"rag-summary-edp-per-right-answer-scale\"")
+            .find("id=\"musique-summary-edp-per-right-answer-scale\"")
             .expect("the summary map")];
         assert!(map.contains(">Sliding window<"), "the class, as a column");
         assert!(!map.contains(">granite-4.2-3b<"), "not a column of its own");
@@ -4009,7 +2890,7 @@ mod tests {
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         // The summary's first map, EDP per right answer: one model's squares, 4 rows by 4 buckets.
         let map = &html[..html
-            .find("id=\"rag-summary-edp-per-right-answer-scale\"")
+            .find("id=\"musique-summary-edp-per-right-answer-scale\"")
             .expect("the summary map")];
         assert_eq!(
             map.matches("width: 2.25rem; height: 2.25rem").count(),
@@ -4061,35 +2942,16 @@ mod tests {
         ));
     }
 
-    /// A fold's title is the accordion's title slot, not an HTML title attribute, which the
-    /// browser shows as a tooltip over everything inside the fold.
+    /// The latency plots fill their panel: columns that grow with it, not ones leaving its right
+    /// side empty.
     #[test]
-    fn a_fold_has_no_title_tooltip() {
-        let runs = fixtures(&[REQUESTS_FIXTURE]);
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(html.contains("This machine and its runs"));
-        assert!(
-            !html.contains("<cds-accordion-item title="),
-            "no title attribute"
-        );
-        assert!(html.contains("<span slot=\"title\">This machine and its runs"));
-    }
-
-    /// The latency plots and users charts fill their panel: columns that grow with it, not ones
-    /// leaving its right side empty, and users charts two a row at a readable height.
-    #[test]
-    fn latency_and_users_charts_fill_their_panel() {
+    fn latency_charts_fill_their_panel() {
         let runs = fixtures(&[REQUESTS_FIXTURE]);
         let machines = super::index(&runs);
         let rag = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(
             rag.contains("repeat(auto-fit, minmax(16rem, 1fr))"),
             "ECDFs fill the row"
-        );
-        assert!(
-            rag.contains("minmax(min(100%, 20rem), 1fr)"),
-            "users charts two a row"
         );
         assert!(!rag.contains("max-width: 24rem"));
     }
@@ -4118,8 +2980,8 @@ mod tests {
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         let at = |t: &str| html.find(t).unwrap_or_else(|| panic!("no {t}"));
         assert!(
-            at("<strong>MuSiQue accuracy</strong>") < at("rag-latency-machine"),
-            "in the summary"
+            at("<strong>MuSiQue accuracy</strong>") < at("id=\"musique-latency\""),
+            "its own section, before the latency"
         );
         assert!(
             html.contains("<strong>50%</strong> (0–100%)"),
@@ -4176,9 +3038,9 @@ mod tests {
         ]);
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(html.contains("value=\"rag-latency-machine-apple-m3-pro\""));
-        assert!(html.contains("value=\"rag-latency-machine-apple-m5-max\""));
-        assert!(html.contains("on Apple M5 Max: not run yet."));
+        // The pair that ran is drawn; a machine that ran nothing of the dataset draws nothing.
+        assert!(html.contains("gpt-oss-20b on Apple M3 Pro"));
+        assert!(!html.contains("Apple M5 Max"));
     }
 
     #[test]
@@ -4192,9 +3054,8 @@ mod tests {
             &[],
         ));
         assert!(html.contains("this run did not keep its requests."));
-        // The rest of the pair still draws: its table and users curves.
+        // The rest of the pair still draws.
         assert!(html.contains("gpt-oss-20b on Apple M3 Pro"));
-        assert!(html.contains("Users"));
     }
 
     /// Where the site publishes the fixture named `name` (its `.json` name), relative to
@@ -4306,991 +3167,10 @@ mod tests {
         assert!(err.contains(".json.gz"), "{err}");
     }
 
-    /// The three M3 Pro fixtures [`newest_two_show`] and [`over_time_reads_every_run`] read, oldest
-    /// first.
-    const THREE_RUNS: [&str; 3] = [
-        "apple-m3-pro-2026-10-26T043309Z-2a9661c3.json",
-        "apple-m3-pro-2026-10-27T031941Z-f9739363.json",
-        REQUESTS_FIXTURE,
-    ];
-
-    /// The files of `runs`, relative to [`super::DATA`], sorted.
-    fn files_of(runs: &[Run]) -> Vec<String> {
-        let mut files: Vec<String> = (runs.iter())
-            .map(|r| {
-                (r.file.strip_prefix(super::DATA).unwrap())
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        files.sort();
-        files
-    }
-
-    /// With three runs of one Mac in its folder, the page's current sections read its newest two.
-    #[test]
-    fn newest_two_show() {
-        let site = site_with("newest-two", &THREE_RUNS);
-        let runs = super::load(&site).map(|l| l.shown).expect("the runs");
-        assert_eq!(
-            files_of(&runs),
-            [published(THREE_RUNS[1]), published(THREE_RUNS[2])]
-        );
-    }
-
-    /// With three runs of one Mac in its folder, Over time reads all three.
-    #[test]
-    fn over_time_reads_every_run() {
-        let site = site_with("every-run", &THREE_RUNS);
-        let runs = super::load(&site).map(|l| l.all).expect("the runs");
-        assert_eq!(files_of(&runs), THREE_RUNS.map(published));
-    }
-
-    /// A run in another Mac's folder is refused, naming the file and the folder it belongs in.
-    #[test]
-    fn a_run_in_another_macs_folder_is_refused() {
-        let name = "apple-m4-max-2026-10-28T041936Z-dbe48cd2.json";
-        let site = site_with("wrong-mac", &[]);
-        let wrong = site
-            .root
-            .join(super::DATA)
-            .join("apple-m3-pro/2026-10-28T041936Z-dbe48cd2.json.gz");
-        std::fs::create_dir_all(wrong.parent().unwrap()).unwrap();
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(FIXTURES)
-            .join(format!("{name}.gz"));
-        std::fs::copy(fixture, wrong).unwrap();
-        let err = super::load(&site)
-            .map(|l| l.all)
-            .err()
-            .expect("the wrong folder is refused");
-        assert!(
-            err.contains("apple-m3-pro/2026-10-28T041936Z-dbe48cd2.json.gz: name it apple-m4-max/2026-10-28T041936Z-dbe48cd2.json.gz"),
-            "{err}"
-        );
-    }
-
-    /// A run one folder too deep, in a folder inside its Mac's folder, is refused, naming the folder.
-    #[test]
-    fn a_run_in_a_folder_inside_a_macs_folder_is_refused() {
-        let name = "apple-m3-pro-2026-10-27T031941Z-f9739363.json";
-        let site = site_with("nested", &[]);
-        let deep = site
-            .root
-            .join(super::DATA)
-            .join("apple-m3-pro/history/2026-10-27T031941Z-f9739363.json.gz");
-        std::fs::create_dir_all(deep.parent().unwrap()).unwrap();
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(FIXTURES)
-            .join(format!("{name}.gz"));
-        std::fs::copy(fixture, deep).unwrap();
-        let err = super::load(&site)
-            .map(|l| l.all)
-            .err()
-            .expect("a nested run is refused");
-        assert!(err.contains("apple-m3-pro/history"), "{err}");
-        assert!(
-            err.contains("holds whole runs, or one file a model and server"),
-            "{err}"
-        );
-    }
-
-    /// A run directly in data/metal, outside any Mac's folder, is refused, naming it.
-    #[test]
-    fn a_run_outside_a_macs_folder_is_refused() {
-        let name = "apple-m3-pro-2026-10-27T031941Z-f9739363.json";
-        let site = site_with("flat", &[]);
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(FIXTURES)
-            .join(format!("{name}.gz"));
-        std::fs::copy(
-            fixture,
-            site.root.join(super::DATA).join(format!("{name}.gz")),
-        )
-        .unwrap();
-        let err = super::load(&site)
-            .map(|l| l.all)
-            .err()
-            .expect("a flat run is refused");
-        assert!(err.contains(&format!("{name}.gz")), "{err}");
-        assert!(err.contains("its Mac's folder"), "{err}");
-    }
-
-    /// Every run the page lists links to a file the site publishes, a replaced run's too: the
-    /// oldest of three of one Mac, whose one model the newer two ran is replaced there, and which the
-    /// page reads for the models and the grid they left out.
-    #[test]
-    fn every_run_links_to_a_published_file() {
-        use std::io::Write;
-        let grid = "apple-m3-pro-2026-10-27T031941Z-f9739363.json";
-        let replaced = published(grid);
-        let site = site_with("links", &[grid, REQUESTS_FIXTURE]);
-        // A third run, newer than both: the requests run again, a day later.
-        let mut again: serde_json::Value =
-            serde_json::from_str(&fixture_text(REQUESTS_FIXTURE)).unwrap();
-        again["generated_utc"] = "2026-11-03T23:05:45Z".into();
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-        gz.write_all(again.to_string().as_bytes()).unwrap();
-        let newer =
-            (site.root.join(super::DATA)).join("apple-m3-pro/2026-11-03T230545Z-f9dc285a.json.gz");
-        std::fs::write(newer, gz.finish().unwrap()).unwrap();
-        let shown = super::load(&site).unwrap().shown;
-        assert!(
-            (shown.iter())
-                .filter(|r| files_of(std::slice::from_ref(r)).contains(&replaced))
-                .all(|r| r.models.iter().all(|m| m.stem != "gpt-oss-20b")),
-            "the grid run's gpt-oss-20b is replaced"
-        );
-        let assets = crate::chrome::Published {
-            styles: String::new(),
-            favicon: String::new(),
-        };
-        super::build(&site, &assets).unwrap();
-        let html = std::fs::read_to_string(site.out.join("metal.html")).unwrap();
-        let links: std::collections::BTreeSet<&str> = (html.split("href=\"").skip(1))
-            .filter_map(|s| s.split('"').next())
-            .filter(|l| l.starts_with(super::DATA))
-            .collect();
-        assert!(
-            links.iter().any(|l| l.ends_with(&replaced)),
-            "no link to the replaced run: {links:?}"
-        );
-        for l in &links {
-            assert!(site.out.join(l).is_file(), "{l} is not published");
-        }
-    }
-
-    #[test]
-    fn the_left_nav_lists_the_datasets_and_nothing_else() {
-        let site = site_with(
-            "nav",
-            &[
-                REQUESTS_FIXTURE,
-                "apple-m3-pro-2026-10-27T031941Z-f9739363.json",
-            ],
-        );
-        let assets = crate::chrome::Published {
-            styles: String::new(),
-            favicon: String::new(),
-        };
-        super::build(&site, &assets).unwrap();
-        let html = std::fs::read_to_string(site.out.join("metal.html")).unwrap();
-        let start = html.find("<cds-side-nav").expect("a side nav");
-        let end = start + html[start..].find("</cds-side-nav>").expect("its end");
-        let nav = &html[start..end];
-        for s in ["ShareGPT chat", "MuSiQue", "Random tokens"] {
-            assert!(nav.contains(s), "no {s}");
-        }
-        for s in ["At a glance", "Over time", "Apple M3 Pro", "RAG accuracy"] {
-            assert!(!nav.contains(s), "{s} still there");
-        }
-    }
-
-    /// Every number keeps what it came from: each pair names its machine, its model's files and
-    /// build, and every run of that machine, with its commit, steps, engine versions and pins.
-    #[test]
-    fn a_pair_says_what_its_numbers_came_from() {
-        let runs = fixtures(&[REQUESTS_FIXTURE]);
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        // The machine.
-        assert!(html.contains("12 cores (6P + 6E)"), "its cores");
-        assert!(html.contains("36 GB unified memory"), "its memory");
-        assert!(html.contains("macOS 26.6.2"), "its macOS");
-        // The model's files and build.
-        assert!(html.contains("2782be51"), "its files revision");
-        assert!(html.contains("scratchy build 17 s"), "its build time");
-        assert!(html.contains("53 MiB binary"), "its binary size");
-        // The runs on this machine.
-        assert!(html.contains("This machine and its runs"));
-        assert!(html.contains("f9dc285a"), "its commit");
-        assert!(html.contains("oMLX 9de79bc3"), "the rival's version");
-        assert!(
-            html.contains("cold, warm") || html.contains("frozen, cold, warm"),
-            "its steps"
-        );
-    }
-
-    /// Every model a machine ran stays on the page, not only its lineup class's current one: the
-    /// M4 Max's large set (10-28) and its small set (10-29), both published, both drawn.
-    #[test]
-    fn every_model_a_machine_ran_is_drawn() {
-        // The M4 Max ran the large set (10-28) and then the small one (10-29), its current models
-        // both: every one of them is drawn, the large set's beside the small set's.
-        let runs = fixtures(&[
-            "apple-m4-max-2026-10-28T041936Z-dbe48cd2.json",
-            "apple-m4-max-2026-10-29T013115Z-8385aba7.json",
-        ]);
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section(
-            super::datasets::RANDOM,
-            &machines,
-            &machines,
-            &[],
-        ));
-        for stem in [
-            "gpt-oss-120b-3bit",
-            "qwen3.5-122b-a10b",
-            "granite-4.2-30b",
-            "gpt-oss-20b",
-            "granite-4.2-3b",
-        ] {
-            assert!(
-                html.contains(&format!("{stem} on Apple M4 Max")),
-                "{stem} is not drawn"
-            );
-        }
-    }
-
-    /// The random-token section's Over time draws the grid's timelines only, each under its
-    /// machine; a dataset's timelines are its own section's. Two runs of one model on one Mac, each
-    /// with grid and dataset cells, so both kinds of timeline exist for one to leak.
-    #[test]
-    fn the_grid_section_draws_no_dataset_timeline() {
-        let grid = fixtures(&["apple-m3-pro-2026-10-27T031941Z-f9739363.json"]);
-        let both = |mut run: Run, at: &str| -> Run {
-            let gpt = grid[0]
-                .models
-                .iter()
-                .find(|m| m.stem == "gpt-oss-20b")
-                .unwrap();
-            run.models[0].scaling = gpt.scaling.clone();
-            run.generated_utc = serde_json::from_value(serde_json::json!(at)).unwrap();
-            run
-        };
-        let mut two = fixtures(&[REQUESTS_FIXTURE, REQUESTS_FIXTURE]).into_iter();
-        let runs = vec![
-            both(two.next().unwrap(), "2026-11-01T00:00:00Z"),
-            both(two.next().unwrap(), "2026-11-02T00:00:00Z"),
-        ];
-        let machines = super::index(&runs);
-        let random = render(super::datasets::section(
-            super::datasets::RANDOM,
-            &machines,
-            &machines,
-            &[],
-        ));
-        let rag = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(
-            rag.contains("Over time"),
-            "the dataset section has its timeline"
-        );
-        assert!(random.contains("Over time"), "the grid section has its own");
-        // A dataset timeline is labelled by task_timeline as its model's TTFT at 1 user over its
-        // runs; the grid's are not.
-        let dataset_chart = "TTFT at 1 user over its runs";
-        assert!(rag.contains(dataset_chart), "the dataset section draws it");
-        assert!(
-            !random.contains(dataset_chart),
-            "a dataset timeline leaked into the grid's"
-        );
-    }
-
-    /// A run of one model alone replaces that model's runs and no other's: the models it left out
-    /// keep their own two newest runs.
-    #[test]
-    fn a_run_of_one_model_replaces_no_other_models_runs() {
-        let at =
-            |s: &str| -> super::data::Utc { serde_json::from_value(serde_json::json!(s)).unwrap() };
-        let grid = "apple-m3-pro-2026-10-27T031941Z-f9739363.json";
-        let mut runs = fixtures(&[grid, grid, REQUESTS_FIXTURE]);
-        runs[1].generated_utc = at("2026-10-28T00:00:00Z");
-        let stems = |r: &Run| -> Vec<String> { r.models.iter().map(|m| m.stem.clone()).collect() };
-        let (every, one) = (stems(&runs[0]), stems(&runs[2]));
-        assert!(one.len() == 1 && every.len() > 1 && every.contains(&one[0]));
-        let rest: Vec<String> = every.iter().filter(|s| **s != one[0]).cloned().collect();
-        let shown = super::newest(runs, super::SHOWN);
-        let held: Vec<Vec<String>> = shown.iter().map(stems).collect();
-        assert_eq!(held, [rest, every, one]);
-    }
-
-    /// A rivals-only run timed after scratchy's lends it its rivals, backward in time, but only on a
-    /// Mac in the same state; and it is never one of the Mac's shown runs.
-    #[test]
-    fn a_later_rivals_only_run_lends_to_scratchy_on_the_same_mac() {
-        let at =
-            |s: &str| -> super::data::Utc { serde_json::from_value(serde_json::json!(s)).unwrap() };
-        let pair = |macos: &str| -> Vec<Run> {
-            let mut two = fixtures(&[REQUESTS_FIXTURE, REQUESTS_FIXTURE]).into_iter();
-            let mut scratchy = two.next().unwrap();
-            scratchy.generated_utc = at("2026-12-03T00:00:00Z");
-            scratchy.models[0].tasks_omlx = None;
-            let mut omlx = two.next().unwrap();
-            omlx.generated_utc = at("2026-12-04T00:00:00Z");
-            omlx.config.rivals_only = true;
-            omlx.models[0].tasks = None;
-            omlx.machine.macos = macos.to_string().try_into().unwrap();
-            vec![scratchy, omlx]
-        };
-        let mut same = pair("26.6.2 (25G83)");
-        assert_eq!(
-            super::newest(same.clone(), 1).len(),
-            2,
-            "one shown run, and its lender"
-        );
-        super::borrow_earlier(&mut same);
-        let lent = same[0].models[0].tasks_omlx.iter().flatten();
-        assert!(
-            lent.clone().next().is_some()
-                && lent
-                    .clone()
-                    .all(|c| c.borrowed_from == Some(at("2026-12-04T00:00:00Z"))),
-            "scratchy's run took the later oMLX run's cells, dated"
-        );
-        let mut other = pair("27.0 (26A100)");
-        super::borrow_earlier(&mut other);
-        assert!(
-            other[0].models[0].tasks_omlx.is_none(),
-            "a Mac on another macOS lends nothing"
-        );
-    }
-
-    /// A run split into a file a server (`backends/metal/scripts/split_run.py`) joins back into
-    /// the same run: scratchy's fields from its file, the rival's from its own.
-    #[test]
-    fn a_runs_tree_files_join_back_into_the_run() {
-        let whole: serde_json::Value =
-            serde_json::from_str(&fixture_text(REQUESTS_FIXTURE)).unwrap();
-        let (mut scratchy, mut omlx) = (whole.clone(), whole.clone());
-        let model = |p: &mut serde_json::Value| p["models"][0].as_object_mut().unwrap().clone();
-        let mut ours = model(&mut scratchy);
-        ours.remove("tasks_omlx");
-        scratchy["models"] = serde_json::json!([ours]);
-        let theirs = model(&mut omlx);
-        omlx["models"] = serde_json::json!([{
-            "stem": theirs["stem"], "model_id": theirs["model_id"], "built": theirs["built"],
-            "tasks_omlx": theirs["tasks_omlx"],
-        }]);
-        omlx["config"]["rivals_only"] = true.into();
-        let joined = super::join(vec![omlx, scratchy]);
-        assert_eq!(joined["config"]["rivals_only"], false);
-        assert_eq!(
-            joined["models"][0]["tasks_omlx"],
-            whole["models"][0]["tasks_omlx"]
-        );
-        assert_eq!(joined["models"][0]["tasks"], whole["models"][0]["tasks"]);
-        let run: Run = serde_json::from_value(joined).unwrap();
-        assert!(
-            !run.config.rivals_only
-                && !super::numbers::Engine::Omlx
-                    .tasks(&run.models[0])
-                    .is_empty()
-        );
-    }
-
-    /// Drawn against an oMLX setup, a model that ran it has it as its rival; one that did not keeps
-    /// its own.
-    #[test]
-    fn against_a_setup_makes_it_the_rival_where_it_ran() {
-        use super::numbers::Engine;
-        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
-        let m = &runs[0].models[0];
-        assert_eq!(
-            super::tasks::rival_of(m, "rag").map(Engine::key),
-            Some("omlx")
-        );
-        let untouched = super::against(&runs, Engine::OmlxSpec);
-        let m = &untouched[0].models[0];
-        assert_eq!(
-            super::tasks::rival_of(m, "rag").map(Engine::key),
-            Some("omlx")
-        );
-        runs[0].models[0].tasks_omlx_spec = runs[0].models[0].tasks_omlx.clone();
-        let spec = super::against(&runs, Engine::OmlxSpec);
-        let m = &spec[0].models[0];
-        assert_eq!(
-            super::tasks::rival_of(m, "rag").map(Engine::key),
-            Some("omlx_spec")
-        );
-        assert!(
-            Engine::Omlx.tasks(m).iter().all(|c| c.workload != "rag"),
-            "oMLX's own rag cells are left out of that view"
-        );
-    }
-
-    /// A borrowed rival says where it came from wherever it is drawn: in the summary's label, and
-    /// beside the pair's charts and curves, not in the detail table alone.
-    #[test]
-    fn a_borrowed_rival_says_which_run_it_came_from() {
-        let mut two = fixtures(&[REQUESTS_FIXTURE, REQUESTS_FIXTURE]).into_iter();
-        let mut full = two.next().unwrap();
-        full.generated_utc =
-            serde_json::from_value(serde_json::json!("2026-10-29T00:00:00Z")).unwrap();
-        let mut quick = two.next().unwrap();
-        quick.generated_utc =
-            serde_json::from_value(serde_json::json!("2026-11-02T00:00:00Z")).unwrap();
-        // The quick run measured scratchy alone: its oMLX cells are the full run's, lent.
-        quick.models[0].tasks_omlx = None;
-        let mut runs = vec![full, quick];
-        super::borrow_earlier(&mut runs);
-        let lent =
-            (runs[1].models[0].tasks_omlx.iter().flatten()).any(|c| c.borrowed_from.is_some());
-        assert!(lent, "the quick run borrowed the full run's oMLX cells");
-        // Prompt counts on both runs' RAG cells, so the summary has buckets to draw.
-        for m in runs.iter_mut().map(|r| &mut r.models[0]) {
-            for cells in [m.tasks.as_mut(), m.tasks_omlx.as_mut()]
-                .into_iter()
-                .flatten()
-            {
-                for c in cells.iter_mut().filter(|c| c.workload == "rag") {
-                    let n = c.ttfts_ms.as_ref().map_or(0, Vec::len);
-                    c.prompt_tokens = Some(vec![Some(3200); n]);
-                    scored(c);
-                }
-            }
-        }
-        let machines = super::index(&runs[1..]);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(
-            html.contains("Rival</span><span>oMLX<"),
-            "the summary names the rival"
-        );
-        // The page escapes the apostrophe.
-        assert!(
-            html.contains("oMLX&#39;s numbers here are from its 10-29 run"),
-            "the pair says it"
-        );
-    }
-
-    /// A model run more than once on a machine names its previous run here, and what differs
-    /// from it besides the code. How scratchy moved between runs is the Over time tab's: no table of
-    /// its runs in the detail, and no line for the previous run on its curves. The M3 Pro's two
-    /// published grid runs of gpt-oss-20b, 10-29 and 11-03.
-    #[test]
-    fn a_model_run_twice_shows_its_before_and_after() {
-        let runs = fixtures(&[
-            "apple-m3-pro-2026-10-21T145041Z-a7820fbc.json",
-            "apple-m3-pro-2026-10-27T031941Z-f9739363.json",
-        ]);
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section(
-            super::datasets::RANDOM,
-            &machines,
-            &machines,
-            &[],
-        ));
-        assert!(
-            !html.contains("Runs of this model"),
-            "no runs table in the detail"
-        );
-        assert!(
-            html.contains("Previous run here"),
-            "the previous run is named"
-        );
-        assert!(
-            !html.contains("scratchy, previous"),
-            "no previous run's line on the curves"
-        );
-    }
-
-    /// A workload the page does not know yet keeps its own section and nav link, under its own
-    /// name: two of them never collapse into one.
-    #[test]
-    fn a_workload_the_page_does_not_know_keeps_its_own_section() {
-        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
-        for (cells, to) in [(
-            runs[0].models[0].tasks.as_mut().unwrap(),
-            ["new-one", "new-two"],
-        )] {
-            for c in cells.iter_mut() {
-                if c.workload == "rag" {
-                    c.workload = to[0].into();
-                } else if c.workload == "sharegpt" {
-                    c.workload = to[1].into();
-                }
-            }
-        }
-        let machines = super::index(&runs);
-        let shown = super::datasets::shown(&machines, &machines);
-        assert!(
-            shown.contains(&"new-one") && shown.contains(&"new-two"),
-            "{shown:?}"
-        );
-        let html = render(super::datasets::section(
-            "new-two",
-            &machines,
-            &machines,
-            &[],
-        ));
-        assert!(html.contains("id=\"new-two\""), "its own section");
-    }
-
-    /// A dataset's summary is set against the engine its pair is, the first that measured that
-    /// dataset: not one that measured only another.
-    #[test]
-    fn a_datasets_summary_uses_the_pairs_rival() {
-        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
-        // oMLX TurboQuant, ahead of oMLX among the rivals, measured sharegpt only.
-        let m = &mut runs[0].models[0];
-        let sharegpt: Vec<_> = (m.tasks_omlx.iter().flatten())
-            .filter(|c| c.workload == "sharegpt")
-            .cloned()
-            .collect();
-        m.tasks_omlx_tq = Some(sharegpt);
-        let m = &runs[0].models[0];
-        let pair = super::tasks::rival_of(m, "rag").expect("a rag rival");
-        assert_eq!(pair.label(), "oMLX", "not TurboQuant, which ran no rag");
-    }
-
-    /// A dataset's summary is the random-token map's look: per machine a row each for prefill
-    /// and decode at 1 user and end-to-end time at each users count above it (P, D, 2u, 4u), a
-    /// column per model under its class, each square scratchy's median against the rival's over
-    /// all of the cell's requests. Read where the run kept its prompt counts.
-    #[test]
-    fn a_datasets_summary_is_the_grid_maps_look_by_prompt_length() {
-        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
-        // The fixture is from before cells kept prompt counts: give its RAG cells some, two
-        // requests in the 2.55k+ bucket and the rest in 2.85k+.
-        let m = &mut runs[0].models[0];
-        for cells in [m.tasks.as_mut(), m.tasks_omlx.as_mut()]
-            .into_iter()
-            .flatten()
-        {
-            for c in cells.iter_mut().filter(|c| c.workload == "rag") {
-                let n = c.ttfts_ms.as_ref().map_or(0, Vec::len);
-                c.prompt_tokens = Some(
-                    (0..n)
-                        .map(|i| Some(if i < 2 { 2700 } else { 3200 }))
-                        .collect(),
-                );
-                c.tpots_ms = Some(vec![Some(20.0); n]);
-                scored(c);
-            }
-        }
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        // A map a scale, EDP per right answer and Raw Performance, a tab each, each its own ratio scale.
-        for scale in ["edp-per-right-answer", "raw-performance"] {
-            assert!(
-                html.contains(&format!("id=\"rag-summary-{scale}-scale\"")),
-                "its own ratio scale: {scale}"
-            );
-            assert!(
-                html.contains(&format!("target=\"rag-summary-{scale}\"")),
-                "a switch to {scale}"
-            );
-        }
-        // The rows the random-token map has, for this machine's users counts.
-        for row in [">P<", ">D<", ">2u<", ">4u<"] {
-            assert!(html.contains(row), "no {row} row");
-        }
-        // The model's class, and under it the model, as the random-token map has them.
-        assert!(
-            html.contains(">Sliding window<"),
-            "the class over its model"
-        );
-        assert!(html.contains(">gpt-oss-20b<"), "the model under its class");
-        // A column a bucket under its model, the random-token map's four.
-        for b in super::buckets::MUSIQUE {
-            let label = b.0.replace('<', "&#60;");
-            assert!(html.contains(&format!(">{label}<")), "no {} column", b.0);
-        }
-        // Squares of the grid's size: 4 rows by 4 buckets for its one model, in each of the two maps.
-        let squares = html.matches("width: 2.25rem; height: 2.25rem").count();
-        assert_eq!(squares, 2 * 4 * 4);
-        assert!(
-            html.contains("in favor of") && html.contains(">scratchy</span>"),
-            "a ratio against its rival"
-        );
-        assert!(
-            html.contains("Workload</span><span>2.85k+ @"),
-            "its bucket in its tooltip"
-        );
-        // And each side's accuracy there, so a thin square says it is thin.
-        assert!(
-            html.contains("#6929c4, #8a3ffc); color: #fff\">100%</span>")
-                && html.contains("#005d5d, #007d79); color: #fff\">100%</span>"),
-            "the 2.55k+ bucket's two a side, both right"
-        );
-        // A bucket neither engine sent a request to says so, not that one side has no timing.
-        assert!(html.contains("no requests this long"), "the <2.3k bucket");
-        assert!(!html.contains("no timing on one side"));
-    }
-
-    /// A summary square with no ratio says which engine it is missing: one that sent no request
-    /// that long, or one whose requests that long kept no timing.
-    #[test]
-    fn a_summary_square_names_the_side_with_no_timing() {
-        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
-        let m = &mut runs[0].models[0];
-        // scratchy's RAG requests all at 2,400 prompt tokens; oMLX's all at 3,200.
-        for (cells, len) in [(m.tasks.as_mut(), 2400), (m.tasks_omlx.as_mut(), 3200)] {
-            for c in cells.into_iter().flatten().filter(|c| c.workload == "rag") {
-                let n = c.ttfts_ms.as_ref().map_or(0, Vec::len);
-                c.prompt_tokens = Some(vec![Some(len); n]);
-                c.tpots_ms = Some(vec![Some(20.0); n]);
-                scored(c);
-            }
-        }
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(html.contains("oMLX sent no request this long"), "2.3k+");
-        let ours = html.contains("scratchy sent no request this long");
-        assert!(ours, "2.85k+");
-        // Requests that long, none of whose decode was timed: a one-token answer has no TPOT.
-        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
-        let m = &mut runs[0].models[0];
-        let both = [m.tasks.as_mut(), m.tasks_omlx.as_mut()];
-        for c in both.into_iter().flatten().flatten() {
-            let n = c.ttfts_ms.as_ref().map_or(0, Vec::len);
-            if c.workload == "rag" {
-                c.prompt_tokens = Some(vec![Some(3200); n]);
-                c.tpots_ms = Some(vec![Some(20.0); n]);
-                scored(c);
-            }
-        }
-        let omlx = m.tasks_omlx.iter_mut().flatten();
-        for c in omlx.filter(|c| c.workload == "rag" && c.conc == 1) {
-            c.tpots_ms = Some(vec![None; c.ttfts_ms.as_ref().map_or(0, Vec::len)]);
-        }
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(html.contains("oMLX timed none of its"), "decode at 2.85k+");
-    }
-
-    /// A run from before cells kept prompt counts has no buckets to draw: its summary says so,
-    /// rather than drawing a map of empty squares.
-    #[test]
-    fn a_summary_of_runs_without_prompt_counts_says_so() {
-        let runs = fixtures(&[REQUESTS_FIXTURE]);
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(html.contains("by prompt length from runs that kept each request"));
-        assert_eq!(html.matches("width: 2.25rem; height: 2.25rem").count(), 0);
-    }
-
-    /// A dataset's accuracy cell is no dataset of its own: the page lists no section for it. Its
-    /// result is a row of MuSiQue's detail table, not a line or a box under the summary map.
-    #[test]
-    fn the_accuracy_cell_is_musiques_not_a_section() {
-        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
-        let m = &mut runs[0].models[0];
-        let cell = |acc: f64| -> super::data::TaskCell {
-            serde_json::from_value(serde_json::json!({"workload": "rag-accuracy", "conc": 4,
-                "completed": 400, "num_tasks": 400, "accuracy": acc,
-                "capped_answers": 0, "median_ttft_ms": 4000.0}))
-            .unwrap()
-        };
-        m.tasks.as_mut().unwrap().push(cell(0.48));
-        m.tasks_omlx.as_mut().unwrap().push(cell(0.45));
-        let machines = super::index(&runs);
-        let shown = super::datasets::shown(&machines, &machines);
-        assert!(!shown.contains(&"rag-accuracy"), "{shown:?}");
-        assert!(shown.contains(&"rag"));
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(
-            !html.contains("Accuracy, 400 tasks at 4 users"),
-            "no accuracy line under the map"
-        );
-        assert!(
-            html.contains(">MuSiQue, scored<"),
-            "its row in the timing table"
-        );
-        // The accuracy view spreads the summary map's squares, and the accuracy cell is none of
-        // them: with the map's cells timed, there is no box to draw.
-        assert!(
-            !html.contains("<strong>MuSiQue accuracy</strong>"),
-            "no box from the accuracy cell"
-        );
-    }
-
-    /// MuSiQue's 1-user cell answers on its own, for the decode it times; above 1 user its
-    /// answers are forced (#1208). Each row says which, the section is plain "MuSiQue", and only
-    /// the 1-user cell's scored answers are a square of the accuracy box: a forced cell's are not.
-    #[test]
-    fn musiques_one_user_cell_is_named_natural_and_its_square_alone_is_scored() {
-        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
-        let tasks = runs[0].models[0].tasks.as_mut().unwrap();
-        for c in tasks
-            .iter_mut()
-            .filter(|c| c.workload == "rag" && c.conc == 1)
-        {
-            c.accuracy = Some(0.375);
-            c.num_tasks = Some(8);
-            score(c, |k| k < 3);
-        }
-        tasks.push(
-            serde_json::from_value(serde_json::json!({
-                "workload": "rag-accuracy", "conc": 4, "completed": 400, "num_tasks": 400,
-                "accuracy": 0.48, "capped_answers": 0,
-                "median_ttft_ms": 4000.0,
-            }))
-            .unwrap(),
-        );
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(
-            html.contains(">MuSiQue, natural answers<"),
-            "the 1-user row"
-        );
-        assert!(html.contains(">MuSiQue, timed<"), "the rows above 1 user");
-        assert!(
-            !html.contains("MuSiQue, timed multi-document"),
-            "the section is MuSiQue's, not its timed cells'"
-        );
-        // Its 3 of 8 right is the one square: the timed rows above 1 user are none.
-        assert!(
-            html.contains("<strong>38%</strong> (38–38%)"),
-            "the 1-user cell's square alone"
-        );
-    }
-
-    /// MuSiQue's accuracy cell keeps its timings as a row of the detail table, beside the cells
-    /// at each users count, and its requests' energy, right answers and wrong, in what they cost.
-    #[test]
-    fn musiques_accuracy_cell_is_a_row_of_its_table() {
-        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
-        let cell: super::data::TaskCell = serde_json::from_value(serde_json::json!({
-            "workload": "rag-accuracy", "conc": 4, "completed": 400, "num_tasks": 400,
-            "accuracy": 0.48, "capped_answers": 0,
-            "median_ttft_ms": 4000.0, "median_e2el_ms": 7500.0, "mean_output_tokens": 23.0,
-            "accuracy_by_group": {"2": 0.53, "3": 0.46, "4": 0.38},
-            "task_right": [true, false, false, false], "task_joules": [20.0, 30.0, 25.0, 900.0],
-        }))
-        .unwrap();
-        runs[0].models[0].tasks.as_mut().unwrap().push(cell);
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        assert!(html.contains(">MuSiQue, scored<"), "its timings' own row");
-        assert!(
-            html.contains(">MuSiQue, timed<"),
-            "a timed row named for what it is"
-        );
-        // Its requests' joules are what its answers cost, right and wrong apart; each outcome
-        // says what it is.
-        assert!(html.contains("What answers cost"), "the energy boxes");
-        assert!(html.contains(">right answers<") && html.contains(">wrong answers<"));
-        assert!(!html.contains(">right<"), "an outcome read as a direction");
-    }
-
-    /// A dataset's section is three tabs (Summary, Latency distributions, Over time), each its own
-    /// panel, under the machine and model strips; the detail of the chosen pair is below the tabs,
-    /// always shown, not a tab of its own.
-    #[test]
-    fn a_datasets_section_is_three_tabs_and_the_detail_below() {
-        let runs = fixtures(&[REQUESTS_FIXTURE]);
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        let at = |s: &str| html.find(s).unwrap_or_else(|| panic!("no {s}"));
-        let tab = |t: &str| at(&format!("target=\"rag-{}\"", super::slug(t)));
-        assert!(tab("Summary") < tab("Latency distributions"));
-        assert!(tab("Latency distributions") < tab("Over time"));
-        assert!(
-            !html.contains("target=\"rag-detail\""),
-            "the detail is no tab"
-        );
-        // The latency tab chooses its own machine and model, inside it, as main's does.
-        let latency = at("id=\"rag-latency-distributions\" data-panel");
-        let over_time = at("id=\"rag-over-time\" data-panel");
-        let picker = at("id=\"rag-latency-machines\"");
-        assert!(
-            latency < picker && picker < over_time,
-            "the latency tab's own buttons"
-        );
-        assert!(at("id=\"rag-latency-models\"") < over_time);
-        assert!(latency < at(" versus ") && at(" versus ") < over_time);
-        // The detail below the tabs, its own buttons over it.
-        let detail = at("id=\"rag-detail-machines\"");
-        assert!(over_time < detail && detail < at("data-pair=\"rag-detail\""));
-    }
-
-    /// Every machine and model class of the lineup gets a button, in both the latency tab and the
-    /// detail, as main's latency tab has them: one with nothing measured yet says so.
-    #[test]
-    fn every_machine_and_class_has_a_button_though_it_ran_nothing() {
-        let runs = fixtures(&[
-            REQUESTS_FIXTURE,
-            "apple-m4-max-2026-10-13T221900Z-2683d8c3.json",
-            "apple-m5-max-2026-10-14T111352Z-987b06a2.json",
-        ]);
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        for which in ["latency", "detail"] {
-            for chip in ["apple-m3-pro", "apple-m4-max", "apple-m5-max"] {
-                assert!(
-                    html.contains(&format!("value=\"rag-{which}-machine-{chip}\"")),
-                    "no {chip} in the {which} buttons"
-                );
-            }
-            for class in ["sliding-window", "mamba-2", "gated-deltanet", "dense"] {
-                assert!(
-                    html.contains(&format!("value=\"rag-{which}-model-{class}\"")),
-                    "no {class} in the {which} buttons"
-                );
-            }
-        }
-        // The M4 Max ran no MuSiQue: its pair says so.
-        assert!(html.contains("not run yet"));
-        // Each button names the model it shows, not its class: gpt-oss-20b, not Sliding window.
-        assert!(
-            html.contains(">gpt-oss-20b</cds-tab>"),
-            "a button named for its model"
-        );
-        assert!(
-            !html.contains(">Sliding window</cds-tab>"),
-            "a class name on a button"
-        );
-        // The script finds the pairs it hides and shows: every pair carries the attribute it
-        // looks for, so choosing a button shows the pair it names and no other.
-        for which in ["latency", "detail"] {
-            // The script's selector, as the page writes it inside its script tag.
-            let selector = format!("[data-pair=\"rag-{which}\"]");
-            assert!(
-                html.contains(&selector),
-                "the {which} script looks for {selector}"
-            );
-            let attribute = format!("\" data-pair=\"rag-{which}\"");
-            assert_eq!(
-                html.matches(&attribute).count(),
-                3 * 4,
-                "every {which} pair carries it"
-            );
-        }
-        assert!(
-            !html.contains("data-{which}"),
-            "an attribute name left unformatted"
-        );
-    }
-
-    #[test]
-    fn a_page_of_random_token_runs_only_still_draws() {
-        let runs = fixtures(&["apple-m3-pro-2026-10-27T031941Z-f9739363.json"]);
-        let machines = super::index(&runs);
-        let html = render(super::datasets::section(
-            super::datasets::RANDOM,
-            &machines,
-            &machines,
-            &[],
-        ));
-        let at = |s: &str| html.find(s).unwrap_or_else(|| panic!("no {s}"));
-        assert!(at("Random tokens") < at("Summary"));
-        assert!(at("Summary") < at("Latency distributions"));
-        assert!(html.contains("Apple M3 Pro"));
-        // The model detail: the grid's maps and the users curves, per model.
-        assert!(html.contains("gpt-oss-20b on Apple M3 Pro"));
-    }
-
-    #[test]
-    fn a_run_with_grid_and_dataset_cells_draws_each_from_its_own() {
-        // One run with both kinds: no fixture has both, so the grid-only run's gpt-oss-20b
-        // scaling joins REQUESTS_FIXTURE's gpt-oss-20b here.
-        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
-        let grid = fixtures(&["apple-m3-pro-2026-10-27T031941Z-f9739363.json"]);
-        let from = (grid[0].models.iter())
-            .find(|m| m.stem == "gpt-oss-20b")
-            .expect("gpt-oss in the grid run");
-        runs[0].models[0].scaling = from.scaling.clone();
-        let machines = super::index(&runs);
-        assert_eq!(
-            super::datasets::shown(&machines, &machines).last(),
-            Some(&super::datasets::RANDOM)
-        );
-        let random = render(super::datasets::section(
-            super::datasets::RANDOM,
-            &machines,
-            &machines,
-            &[],
-        ));
-        let rag = render(super::datasets::section("rag", &machines, &machines, &[]));
-        // Each section drew, from its own cells.
-        assert!(
-            random.contains("Random tokens") && random.contains("4096"),
-            "the grid's section drew"
-        );
-        assert!(
-            rag.contains("multi-document QA, MuSiQue"),
-            "the dataset's section drew"
-        );
-        assert!(
-            !random.contains("MuSiQue"),
-            "the grid's section reads no dataset"
-        );
-        assert!(
-            !rag.contains("4096"),
-            "a dataset's section reads no grid shape"
-        );
-    }
-
-    #[test]
-    fn a_cells_requests_read_per_repeat_and_untimed_ones_drop_out() {
-        use super::data::{Cell, RequestTiming};
-        let c: Cell = serde_json::from_value(serde_json::json!({
-            "axis": "grid", "rung": "1024x64", "conc": 2,
-            "median_ttft_ms": 900.0, "median_tpot_ms": 20.0, "output_throughput": 50.0,
-            "completed": 4, "unstreamed_requests": 1,
-            "requests": {"rep": [0, 0, 1, 1], "ttft_ms": [100.0, 200.0, 300.0, null],
-                         "tpot_ms": [15.0, 16.0, 17.0, null], "e2el_ms": [1.0, 2.0, 3.0, 4.0],
-                         "output_tokens": [64, 64, 64, 64]},
-        }))
-        .unwrap();
-        let rs = c.requests.as_ref().unwrap();
-        let ttft: Vec<_> = rs.of(RequestTiming::Ttft).collect();
-        assert_eq!(
-            ttft,
-            [
-                (0, Some(100.0)),
-                (0, Some(200.0)),
-                (1, Some(300.0)),
-                (1, None)
-            ]
-        );
-        let mut timed: Vec<f64> = ttft.iter().filter_map(|(_, v)| *v).collect();
-        timed.sort_by(f64::total_cmp);
-        assert_eq!(super::quantile(&timed, 50.0), Some(200.0));
-        assert_eq!(super::quantile(&timed, 25.0), Some(150.0));
-        assert_eq!(super::quantile(&[], 50.0), None);
-        // A run from before the run file kept requests reads as none.
-        let old: Cell = serde_json::from_value(serde_json::json!({
-            "axis": "grid", "rung": "1024x64", "conc": 2, "median_ttft_ms": 900.0,
-            "median_tpot_ms": 20.0, "output_throughput": 50.0, "completed": 4,
-            "unstreamed_requests": 0,
-        }))
-        .unwrap();
-        assert!(old.requests.is_none());
-    }
-
-    use super::{Run, slug};
+    use super::Run;
 
     /// The runs the tests read: copies of published runs, trimmed, that no data PR touches.
     pub(super) const FIXTURES: &str = "tests/fixtures/metal";
-
-    /// A model's own grid section maps its energy beside prefill and decode, joules an output
-    /// token at 1 user; the overview keeps its three.
-    #[test]
-    fn a_models_grid_maps_its_energy_and_the_overview_does_not() {
-        let names: Vec<&str> = super::MODEL_GRID_METRICS.iter().map(|gm| gm.name).collect();
-        assert_eq!(names, ["Prefill", "Decode", "End-to-end Latency", "Energy"]);
-        let energy = super::MODEL_GRID_METRICS[3];
-        assert!(matches!(energy.metric, super::numbers::Metric::Energy));
-        assert!(matches!(energy.load, super::Load::Alone));
-        assert!(energy.about.contains("not DRAM"), "what the counters cover");
-        assert!(super::GRID_METRICS.iter().all(|gm| gm.name != "Energy"));
-    }
-
-    /// A grid measures a metric where scratchy has it in any cell: energy only from a run whose
-    /// cells kept it, so a run from before draws no empty energy map.
-    #[test]
-    fn a_grid_draws_its_energy_only_where_its_run_kept_it() {
-        let name = "apple-m3-pro-2026-10-27T031941Z-f9739363.json";
-        let text = fixture_text(name);
-        let run: Run = serde_json::from_str(&text).unwrap();
-        let m = &run.models[0];
-        let g = super::ShapeGrid::of(m, &run, super::Slice::Answer(64)).expect("a map");
-        assert!(g.measures(super::numbers::Metric::Ttft));
-        assert!(
-            !g.measures(super::numbers::Metric::Energy),
-            "no energy kept"
-        );
-        // The same run, its cells with their energy.
-        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        for c in v["models"][0]["scaling"].as_array_mut().unwrap() {
-            c["energy"] = serde_json::json!({"soc_j": 100.0, "window_s": 10.0,
-                "j_per_request": 2.0, "j_per_output_token": 0.03});
-        }
-        let run: Run = serde_json::from_value(v).unwrap();
-        let g = super::ShapeGrid::of(&run.models[0], &run, super::Slice::Answer(64)).unwrap();
-        assert!(g.measures(super::numbers::Metric::Energy));
-    }
 
     /// A later run of scratchy alone, without the frozen rung, shows the engines and the frozen
     /// launches of the run before it, each marked with that run's time, and only its own scratchy
@@ -5515,42 +3395,6 @@ mod tests {
     /// A cell cut to its head: its per-request numbers, medians and accuracy over those requests
     /// alone; its counts of cut-off answers in proportion; what it kept only as a whole, the whole
     /// cell's. No head longer than the cell, or of nothing.
-    #[test]
-    fn a_cells_head_is_over_its_first_requests() {
-        let c: super::data::TaskCell = serde_json::from_value(serde_json::json!({
-            "workload": "rag", "conc": 4, "completed": 5, "failed": 1, "num_tasks": 6,
-            "capped_answers": 3, "mean_output_tokens": 30.0, "accuracy": 0.5,
-            "task_ids": ["a", "b", "c", "d", "e", "f"],
-            "task_groups": [2, 2, 3, 3, 4, 4],
-            "task_right": [true, false, false, true, true, true],
-            "ttfts_ms": [10.0, 20.0, null, 40.0, 50.0, 60.0],
-            "e2els_ms": [100.0, 200.0, null, 400.0, 500.0, 600.0],
-            "energy": {"soc_j": 600.0, "window_s": 10.0, "j_per_request": 100.0},
-        }))
-        .unwrap();
-        let h = c.head(4).unwrap();
-        assert_eq!(
-            (h.num_tasks, h.completed, h.failed),
-            (Some(4), Some(3), Some(1))
-        );
-        assert_eq!(
-            h.median_ttft_ms,
-            Some(20.0),
-            "10, 20 and 40: the failed one has none"
-        );
-        assert_eq!(h.median_e2el_ms, Some(200.0));
-        assert_eq!(h.accuracy, Some(0.5), "the failed one counted wrong");
-        let by = h.accuracy_by_group.unwrap();
-        assert_eq!((by["2"], by["3"]), (Some(0.5), Some(0.5)));
-        assert!(!by.contains_key("4"), "none of its tasks in the head");
-        assert_eq!(h.capped_answers, Some(2), "3 of 6, in proportion");
-        assert_eq!(h.mean_output_tokens, Some(30.0), "the whole cell's");
-        assert_eq!(h.energy, c.energy, "the whole cell's");
-        assert_eq!(h.task_ids.as_deref().map(<[String]>::len), Some(4));
-        assert!(c.head(7).is_none(), "longer than the cell");
-        assert!(c.head(0).is_none(), "of nothing");
-    }
-
     /// Every MuSiQue cell drawn from a share of the dev set is timed and scored alike (#994): each
     /// users count is a square of its engine's accuracy box and of the grid under it, and a row
     /// of what its answers cost.
@@ -6091,101 +3935,11 @@ mod tests {
     /// carries § and says what share it delivered, and a dead cell never does (#479). Whether
     /// scratchy answers to length is the matrix script's to judge as it measures (`run_cell`);
     /// the page marks whatever it is given.
-    #[test]
-    fn published_cells_that_stopped_answers_early_are_marked_short() {
-        use super::numbers::{Engine, Metric, SHORT, cfmt, marks_note, short};
-        let mut by_engine = std::collections::BTreeMap::<&str, usize>::new();
-        for f in fixture_names() {
-            let mut run: Run =
-                serde_json::from_str(&fixture_text(&f)).unwrap_or_else(|e| panic!("{f}: {e}"));
-            run.mark_dead();
-            run.mark_short();
-            for m in &run.models {
-                for e in Engine::ALL {
-                    for c in e.cells(m) {
-                        let Some(share) = short(Some(c)) else {
-                            assert!(!cfmt(Some(c), Metric::Tpot).contains(SHORT));
-                            continue;
-                        };
-                        assert!(!c.dead, "a dead cell is never also short");
-                        assert!(share < 0.99, "{share}");
-                        assert!(
-                            cfmt(Some(c), Metric::Tpot).contains(SHORT)
-                                || c.median_tpot_ms.is_none()
-                        );
-                        assert!(
-                            marks_note(Some(c), Metric::Tpot).contains("% of the answer tokens")
-                        );
-                        *by_engine.entry(e.key()).or_default() += 1;
-                    }
-                }
-            }
-        }
-        eprintln!("short cells by engine: {by_engine:?}");
-        assert!(
-            by_engine.get("omlx").is_some_and(|&n| n > 0),
-            "#479's oMLX cells stop short: {by_engine:?}"
-        );
-    }
-
     /// The published runs' cells a dead server measured (#413) are marked, and no other: the
     /// M3 Pro's gemma 4096-token cells from the one its OOM struck in (#412), 4096x16, which still streamed a
     /// few tokens, on. Every engine that stops at EOS early (ollama, oMLX) keeps its numbers, and
     /// so does scratchy's f378699e gemma cell at 16 users, live at 99% of its tokens. A marked
     /// cell counts every request failed, says why, and shows no number.
-    #[test]
-    fn the_published_cells_of_a_dead_server_and_only_those_are_marked() {
-        use super::numbers::{Engine, FAILED, Metric, cfmt, failed, failed_note, partial};
-        use crate::DASH;
-        let mut runs: Vec<Run> = Vec::new();
-        for f in fixture_names() {
-            let mut run: Run =
-                serde_json::from_str(&fixture_text(&f)).unwrap_or_else(|e| panic!("{f}: {e}"));
-            run.mark_dead();
-            runs.push(run);
-        }
-        let mut dead = std::collections::BTreeMap::<(String, String, &str, &str), usize>::new();
-        for r in &runs {
-            for m in &r.models {
-                for e in Engine::ALL {
-                    for c in e.cells(m).iter().filter(|c| c.dead) {
-                        let all = c.completed.unwrap_or(0) + c.failed.unwrap_or(0);
-                        assert_eq!(failed(Some(c)), all, "every request of a dead cell failed");
-                        assert!(failed_note(Some(c)).contains("stopped answering"));
-                        assert_eq!(cfmt(Some(c), Metric::Ttft), format!("{DASH}{FAILED}"));
-                        assert!(!partial(Some(c), Metric::Ttft));
-                        let machine = slug(r.machine.chip.as_str());
-                        let key = (machine, r.repo.sha8().to_string(), m.stem.as_str(), e.key());
-                        *dead.entry(key).or_default() += 1;
-                    }
-                }
-            }
-        }
-        let want = [
-            // The M3 Pro's full run: gpt-oss-20b's server ran out of memory at 4096x2048 (#775),
-            // then answered its next two cells, 128x64 and 1024x64 at 4 users, almost empty.
-            ("apple-m3-pro", "a7820fbc", "gpt-oss-20b", "scratchy", 3),
-            (
-                "apple-m3-pro",
-                "649ebce2",
-                "gemma-4-26b-a4b-it",
-                "scratchy",
-                3,
-            ),
-            (
-                "apple-m3-pro",
-                "cc51e0d8",
-                "gemma-4-26b-a4b-it",
-                "scratchy",
-                3,
-            ),
-        ];
-        let want: std::collections::BTreeMap<_, _> = (want.iter())
-            .map(|&(mc, sha, stem, e, n)| ((mc.to_string(), sha.to_string(), stem, e), n))
-            .collect();
-        assert_eq!(dead, want);
-    }
-
     /// The bench's own verdict on a cell is the one the page takes: a scratchy cell it recorded as
     /// a dead server's (`dead_server`, under half its answer tokens) shows no number, even in a
     /// run that counted its failures itself, where the page judges no cell by its tokens. Without

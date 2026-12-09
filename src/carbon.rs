@@ -589,8 +589,12 @@ pub fn SideNavMenu(#[props(into)] title: String, children: Element) -> Element {
 }
 
 #[component]
-pub fn SideNavMenuItem(#[props(into)] href: String, children: Element) -> Element {
-    rsx! { cds-side-nav-menu-item { "href": href, {children} } }
+pub fn SideNavMenuItem(
+    #[props(into)] href: String,
+    #[props(into)] style: Option<String>,
+    children: Element,
+) -> Element {
+    rsx! { cds-side-nav-menu-item { "href": href, "style": style, {children} } }
 }
 
 #[cfg(test)]

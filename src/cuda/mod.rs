@@ -962,7 +962,7 @@ fn about(runs: &[(PathBuf, Run)]) -> Element {
 
 pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
     let runs = load(site)?;
-    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut sections: Vec<chrome::Nav> = Vec::new();
     let body = match runs.last() {
         None => rsx! {
             p {
@@ -982,7 +982,11 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
                 ("accuracy", "Accuracy", true),
             ] {
                 if shown {
-                    sections.push((id.to_string(), label.to_string()));
+                    sections.push(chrome::Nav {
+                        href: format!("#{id}"),
+                        label: label.to_string(),
+                        nested: Vec::new(),
+                    });
                 }
             }
             let missing: Vec<&str> = [
@@ -1029,7 +1033,7 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
     };
     let page = rsx! {
         {chrome::header(Root(0), Some(Tab::Performance))}
-        {chrome::perf_side_nav("cuda.html", &sections)}
+        {chrome::perf_side_nav(Root(0), "cuda.html", &sections)}
         Content {
             Stack { gap: 6,
                 Heading { "CUDA performance" }

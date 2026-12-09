@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
 use super::numbers::{Engine, below_weights, median};
 
@@ -21,9 +21,6 @@ pub struct Run {
     pub repo: Repo,
     pub config: Config,
     pub models: Vec<Model>,
-    /// Models the runner left out on this machine, and why (memory).
-    #[serde(default)]
-    pub skipped_models: Option<Vec<Skipped>>,
     /// The file it was read from, relative to the site's root: where it is published, and what its
     /// runs table row links to.
     #[serde(skip)]
@@ -257,9 +254,6 @@ impl Utc {
         &self.0[5..10]
     }
     /// `YYYY-MM-DD HH:MM`.
-    pub fn minute(&self) -> String {
-        format!("{} {}", &self.0[..10], &self.0[11..16])
-    }
     /// `YYYY-MM-DDTHHMMSSZ`, as file names carry it.
     pub fn stamp(&self) -> String {
         format!("{}T{}Z", &self.0[..10], self.0[11..19].replace(':', ""))
@@ -269,9 +263,6 @@ impl Utc {
 #[derive(Clone, Deserialize)]
 pub struct Machine {
     pub chip: NonEmpty,
-    pub cores_total: u32,
-    pub cores_performance: Option<u32>,
-    pub cores_efficiency: Option<u32>,
     pub memory_gb: u32,
     pub macos: NonEmpty,
     /// The GPU's wired-memory limit the run set, 0 for the macOS default; absent in older runs.
@@ -308,24 +299,12 @@ impl Repo {
 }
 
 #[derive(Clone, Deserialize)]
-pub struct Skipped {
-    pub stem: String,
-    pub reason: Option<String>,
-}
-
-#[derive(Clone, Deserialize)]
 pub struct Config {
-    pub scenarios: Vec<String>,
     /// The run timed only the rivals it named, no scratchy (`--rivals-only`): it is not a run of
     /// its own on the page, but lends its rivals' numbers to scratchy's runs.
     #[serde(default)]
     pub rivals_only: bool,
-    pub cold_priming_launches: Option<u32>,
-    pub kv_cache_dtype: Option<String>,
-    pub scratchy_serve_args: Option<String>,
     /// scratchy's `--gpu-memory-utilization` where the runner set it for the Mac's memory.
-    #[serde(default)]
-    pub scratchy_memory_util: Option<f64>,
     pub scaling: Option<Scaling>,
     /// Whether the bench counted a request whose stream ended aborted or errored as failed
     /// (#510); absent before it, where [`Run::mark_dead`] judges by the answer tokens instead.
@@ -333,15 +312,7 @@ pub struct Config {
     pub failures_counted: Option<bool>,
     /// Every engine with its version and pin; runs before pins have only
     /// `engine_versions` (mlx-lm and ollama).
-    #[serde(default)]
-    pub engines: Option<Vec<EngineInfo>>,
-    #[serde(default)]
-    pub engine_versions: Option<BTreeMap<String, Option<String>>>,
     /// Whether every engine matched its pin; absent before pins.
-    #[serde(default)]
-    pub pinned: Option<bool>,
-    #[serde(default)]
-    pub pin_problems: Option<Vec<String>>,
     /// Every model the runner measures (`--models full`); the first runs to
     /// record a list kept only the default round, as `default_models`.
     #[serde(default)]
@@ -387,14 +358,6 @@ impl Class {
             &self.small
         }
     }
-}
-
-#[derive(Clone, Deserialize)]
-pub struct EngineInfo {
-    pub key: String,
-    pub label: String,
-    pub installed: Option<bool>,
-    pub version: Option<String>,
 }
 
 impl Config {
@@ -491,24 +454,6 @@ pub struct Limits {
     pub base_conc: Option<u32>,
 }
 
-/// What one engine served for a model.
-#[derive(Clone, Deserialize)]
-pub struct Served {
-    pub model: Option<String>,
-    pub quantization: Option<String>,
-}
-
-/// Which version of a model's files a run used.
-#[derive(Clone, Deserialize)]
-pub struct Files {
-    pub revision: Option<String>,
-}
-
-/// Some(value) when the field is present, even as null; None when absent.
-fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<bool>>, D::Error> {
-    Ok(Some(Option::<bool>::deserialize(d)?))
-}
-
 /// The shape every non-grid measurement uses.
 #[derive(Clone, Deserialize, PartialEq)]
 pub struct Base {
@@ -522,9 +467,6 @@ pub struct Model {
     pub stem: String,
     pub model_id: String,
     pub built: bool,
-    pub quant: Option<String>,
-    pub footprint: Option<Footprint>,
-    pub ollama: Option<Ollama>,
     pub cache_ladder: Option<Vec<Rep>>,
     pub cache_ladder_mlx_lm: Option<Vec<Rep>>,
     pub cache_ladder_ollama: Option<Vec<Rep>>,
@@ -580,31 +522,19 @@ pub struct Model {
     pub tasks_splash: Option<Vec<TaskCell>>,
     /// Per engine key, what it served: the ollama tag or GGUF file and its
     /// quantization, and the files' revision.
-    #[serde(default)]
-    pub engine_models: Option<BTreeMap<String, Served>>,
     /// Per engine key, why its own memory guard declined this model outright
     /// (oMLX refusing the load), in the engine's words. Engines here never
     /// served, so their cells are absent by refusal, not by omission.
     #[serde(default)]
     pub engine_declined: Option<BTreeMap<String, NonEmpty>>,
     /// The revision of the MLX checkpoint scratchy (and the MLX engines) ran.
-    #[serde(default)]
-    pub model_files: Option<Files>,
     /// The mlx-lm parity gate: Some(Some(true)) passed, Some(Some(false))
     /// failed (nothing timed), Some(None) not run, None from before the gate.
-    #[serde(default, deserialize_with = "present")]
-    pub parity_mlx_lm: Option<Option<bool>>,
     /// Why the parity gate did not judge this model, where the runner skipped it on purpose.
-    #[serde(default)]
-    pub parity_skipped: Option<String>,
     /// The gate's prompts that passed on near-ties, each with the logit gaps of the tokens where
     /// scratchy's answer parted from mlx-lm's top; absent where every answer matched exactly.
-    #[serde(default)]
-    pub parity_ties: Option<BTreeMap<String, Vec<f64>>>,
     /// The speed-up helper scratchy's server ran (speculative decoding), as its startup line said;
     /// None where the run did not record it.
-    #[serde(default)]
-    pub spec_decode: Option<SpecDecode>,
     #[serde(default)]
     pub scaling_limits: Option<Limits>,
     /// Only its presence matters: whether scratchy served anything warm.
@@ -618,18 +548,6 @@ pub struct Model {
 
 /// The [`Model::borrowed`] key for scratchy's frozen launches.
 pub const BORROWED_FROZEN: &str = "scratchy frozen";
-
-#[derive(Clone, Deserialize)]
-pub struct Footprint {
-    pub build_seconds: Option<u32>,
-    pub binary_bytes: Option<u64>,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct Ollama {
-    pub tag: Option<String>,
-    pub quantization: Option<String>,
-}
 
 /// The startup scenarios a cache ladder steps through.
 #[derive(Deserialize, Clone, Copy, PartialEq)]
@@ -670,23 +588,13 @@ pub struct TaskCell {
     #[serde(default)]
     pub failed: Option<u32>,
     pub median_ttft_ms: Option<f64>,
-    #[serde(default)]
-    pub median_e2el_ms: Option<f64>,
     /// The median request's time per output token, and the cell's output tokens a second: its
     /// users curves. None in runs from before the run file kept them.
-    #[serde(default)]
-    pub median_tpot_ms: Option<f64>,
-    #[serde(default)]
-    pub output_throughput: Option<f64>,
     /// Answer tokens a task took, on average.
-    #[serde(default)]
-    pub mean_output_tokens: Option<f64>,
     /// Every answer token the cell's requests delivered.
     #[serde(default)]
     pub total_output_tokens: Option<u64>,
     /// Prompt tokens the server's cache served, on average; None where it sent no count.
-    #[serde(default)]
-    pub mean_cached_tokens: Option<f64>,
     /// The share of answers right, by the dataset's own text scoring; None where nothing is
     /// scored (chat turns, the shared-prefix questions).
     #[serde(default)]
@@ -770,20 +678,6 @@ pub struct TaskCell {
     pub spec_decode: Option<Drafts>,
 }
 
-/// What scratchy's server drafted with (`backends/metal/scripts/bench_metal_matrix.sh`
-/// `spec_decode`): the helper (`dflash2`, `mtp`), its repo, and the tokens it guesses a step; or
-/// none, and the server's own words why.
-#[derive(Clone, Deserialize, Debug, PartialEq)]
-pub struct SpecDecode {
-    pub drafter: Option<String>,
-    #[serde(default)]
-    pub repo: Option<String>,
-    #[serde(default)]
-    pub drafts_per_step: Option<u32>,
-    #[serde(default)]
-    pub why: Option<String>,
-}
-
 /// A cell's speculative decoding, over its requests: the tokens scratchy's helper guessed, and
 /// those the model kept.
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq)]
@@ -860,8 +754,6 @@ impl TaskCell {
             completed: completed.map(|c| c as u32),
             failed: completed.map(|c| (n - c) as u32),
             median_ttft_ms: median(&ttfts),
-            median_e2el_ms: median(&e2els),
-            median_tpot_ms: median(&tpots),
             accuracy: accuracy.or(self.accuracy.filter(|_| right.is_none())),
             accuracy_by_group: accuracy_by_group.or_else(|| self.accuracy_by_group.clone()),
             capped_answers: part(self.capped_answers),
@@ -884,13 +776,6 @@ impl TaskCell {
 
     /// Answer tokens a task took, on average: as recorded, or from the cell's total where only
     /// that is (a ShareGPT single-turn cell, timed on the completions path).
-    pub fn answer_tokens(&self) -> Option<f64> {
-        self.mean_output_tokens.or_else(|| {
-            let n = self.completed.filter(|&n| n > 0)?;
-            Some(self.total_output_tokens? as f64 / f64::from(n))
-        })
-    }
-
     /// Whether it measured anything: some request answered.
     pub fn measured(&self) -> bool {
         self.completed.unwrap_or(0) > 0 && !self.timed_out
@@ -1042,7 +927,6 @@ pub struct Cell {
     pub requests: Option<Requests>,
     /// What its requests cost in energy, over all its repeats; None in runs from before cells
     /// kept it.
-    pub energy: Option<Energy>,
     /// How many of its guessed tokens scratchy's speed-up helper kept, over all its repeats.
     pub spec_decode: Option<Drafts>,
 }
@@ -1191,8 +1075,6 @@ struct RawCell {
     #[serde(default)]
     requests: Option<Requests>,
     #[serde(default)]
-    energy: Option<Energy>,
-    #[serde(default)]
     spec_decode: Option<Drafts>,
 }
 
@@ -1238,7 +1120,6 @@ impl TryFrom<RawCell> for Cell {
             dead_server: c.dead_server,
             short: None,
             requests: c.requests,
-            energy: c.energy,
             spec_decode: c.spec_decode,
         })
     }

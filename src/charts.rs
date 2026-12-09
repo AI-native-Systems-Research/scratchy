@@ -664,7 +664,6 @@ pub fn ratio_scale(fit: ScaleFit, id: &str) -> Element {
     let rows = RATIO_STEPS.len();
     let middle = rows / 2 + 1;
     let (place, track) = match fit {
-        ScaleFit::Fixed => (String::new(), "0.5rem"),
         ScaleFit::Beside => (
             // Stretched to the rows beside it: from the top of the first
             // row's grids (below its model names, 1.5rem) to the bottom of
@@ -724,7 +723,6 @@ pub fn ratio_scale(fit: ScaleFit, id: &str) -> Element {
 /// stretched to the height of the overview's rows beside it.
 #[derive(Clone, Copy, PartialEq)]
 pub enum ScaleFit {
-    Fixed,
     Beside,
     /// Stretched to the whole height of the box it sits in: the one map's grid rows.
     Fill,
@@ -1609,8 +1607,8 @@ pub fn highlight<'s>(steps: impl Iterator<Item = (Better, &'s mut Step)>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Axis, AxisDomain, Better, RATIO_RANGE, RATIO_SPAN, RATIO_STEPS, Ramp, ScaleFit, Side, Step,
-        TableAxes, ratio_scale, ratio_step, spark_points,
+        Axis, AxisDomain, Better, RATIO_RANGE, RATIO_SPAN, RATIO_STEPS, Ramp, Side, Step,
+        TableAxes, ratio_step, spark_points,
     };
 
     const SCRATCHY: Side = Side {
@@ -1814,20 +1812,6 @@ mod tests {
                 "{step:?} on g100's tile"
             );
         }
-    }
-
-    #[test]
-    fn the_scale_carries_its_zoom() {
-        let html = dioxus_ssr::render_element(ratio_scale(ScaleFit::Fixed, "scale-test"));
-        // The build's span, the floor the zoom narrows to and never past, and
-        // the two ends charts.js relabels as it moves.
-        assert!(html.contains(r#"data-span="2""#));
-        assert!(html.contains(r#"data-end="fast""#));
-        assert!(html.contains(r#"data-end="slow""#));
-        // The zoom's two directions, − spent at the floor it starts on, + not.
-        assert!(html.contains(r#"data-zoom-out="" disabled="true""#));
-        assert!(html.contains(r#"data-zoom-in="""#));
-        assert!(!html.contains(r#"data-zoom-in="" disabled"#));
     }
 
     #[test]
