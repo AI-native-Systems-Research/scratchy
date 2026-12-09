@@ -376,7 +376,7 @@ impl PageTableForm {
                 card
             }
             // The whole `[nkvh · blocks]` row of gather entries, as a decode batch's chunk ids.
-            PageTableForm::Trip { .. } => pitched(logical, self.shape()[1] * 4, step),
+            PageTableForm::Trip { .. } => pitched(logical, self.shape()[1], step),
         }
     }
 }
@@ -699,127 +699,245 @@ pub fn batch_sources(
     step: &BatchStep,
     seqs: &[BatchSeq<'_>],
 ) -> Result<StepSources, PagedStepError> {
-    let chunking = step.chunking();
-    // ⛔ THE LIVE SEQUENCES ARE ROWS `0..n`, THE PADDING `n..b`. The kernel stores its output as the
-    // first `b` rows of `out`, row `s` sequence `s`'s (`out[:num_seqs].copy_(attn)`), and the
-    // worker reads sequence `s`'s token from launch slot `s`; this staging is what makes the two
-    // the same rows — `rep` below names sequence `s` at row `s` and a pad row as row 0 (#1038).
-    let (b, n) = (step.rows() as usize, seqs.len());
-    if n == 0 || n > b {
-        return Err(PagedStepError(format!(
-            "a decode batch of {n} sequence(s) in a {b}-sequence bundle"
-        )));
-    }
-    let (slots, nkvh) = (step.page_slots as usize, step.nkvh().get() as usize);
-    let (j, c) = (
-        chunking.blocks_per_chunk as usize,
-        chunking.num_chunks as usize,
-    );
-    let padded = c * j;
-    // ⭐ EACH SEQUENCE'S OWN SPAN, in blocks, stated ONCE — from [`anchor_of`] its one query to its
-    // position: every block it holds for a causal sequence, the window's sweep for a windowed one,
-    // whatever the position. The check below and the staging after it both read this list.
-    let spans: Vec<(usize, usize)> = seqs
-        .iter()
-        .map(|q| {
-            let anchor = anchor_of(step, q.pos);
-            (anchor, q.pos / slots - anchor + 1)
-        })
-        .collect();
-    for (s, (q, &(anchor, touched))) in seqs.iter().zip(&spans).enumerate() {
-        let need = (q.pos + 1).div_ceil(slots);
-        if touched > step.walk.get() as usize || q.blocks.len() < need {
-            return Err(PagedStepError(format!(
-                "sequence {s} at position {} touches {touched} block(s) from its anchor \
-                 {anchor}; it holds {} and the bundle walks {}",
-                q.pos,
-                q.blocks.len(),
-                step.walk.get()
-            )));
+    let t = BatchTables::of(*step, seqs)?;
+    let words = |w: BatchWords| {
+        let mut bytes = vec![0u8; t.logical_words(w) * 4];
+        for (k, d) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *d = t.word(w, k).to_le_bytes();
         }
-        if let Some(p) = q.blocks[..need]
-            .iter()
-            .map(|p| p.get())
-            .find(|&p| p >= step.pages.get())
-        {
-            return Err(PagedStepError(format!(
-                "sequence {s}: block page {p} is past the pool's {} page(s)",
-                step.pages.get()
-            )));
-        }
-    }
-    // Each entry as the `rows_per_page` rows `x · rows_per_page + a` the kernel gathers by.
-    let per = chunking.rows_per_page as i32;
-    let fold = |x: &[i32]| -> Vec<i32> {
-        x.iter()
-            .flat_map(|&v| (0..per).map(move |a| v * per + a))
-            .collect()
+        bytes
     };
-    // query_row_ids, repeated once per block slot: entry `j · B + s`.
-    let rep: Vec<i32> = (0..j)
-        .flat_map(|_| (0..b).map(|s| if s < n { s as i32 } else { 0 }))
+    let (rows, cols) = t.mask_shape();
+    let mask = (0..rows * cols)
+        .map(|k| t.mask_value(k / cols, k % cols))
         .collect();
-    // block_ids_padded `[C·J, B]`: row `i`, column `s` = sequence `s`'s block `i`.
-    let mut pages = vec![0i32; padded * b];
-    // mask_bs_bb `[B, C·J, slots]`, filled `-inf` as theirs is (`spyre_attn.py:1123`): a block slot
-    // past every touched one contributes zero; the touched tiles take [`mask_cell`]'s values.
-    let mut mask_bs = vec![f32::NEG_INFINITY; b * padded * slots];
-    for (s, (q, &(anchor, touched))) in seqs.iter().zip(&spans).enumerate() {
-        // The sequence's walk anchors at its own query's reach and stages the blocks it touches
-        // from there; the block slots past them stay the null page under fully-masked rows.
-        for i in 0..touched {
-            pages[i * b + s] = q.blocks[anchor + i].get() as i32;
-            for col in 0..slots {
-                mask_bs[(s * padded + i) * slots + col] =
-                    mask_cell(step, q.pos, (anchor + i) * slots + col);
+    Ok(StepSources {
+        masks: vec![(step.chunk_masks(), mask, vec![rows, cols])],
+        int32: BatchWords::ALL
+            .into_iter()
+            .map(|w| (t.tid(w), words(w), vec![t.logical_words(w)]))
+            .collect(),
+    })
+}
+
+/// ⭐ A DECODE BATCH'S STEP TABLES, AS THEIR LAW — the batch's step and its sequences, checked once
+/// ([`Self::of`]), from which every table is a function of its index: the chunk masks a value
+/// table ([`Self::mask_value`]), the folded query rows, the chunk page ids and the KV write index
+/// word tables ([`Self::word`]). [`batch_sources`] materializes them for the logical stagers; the
+/// card writes them straight into its stage ([`CardMask::Batch`], [`CardWords::Batch`]), so a
+/// decode step builds no table on the way.
+///
+/// ⛔ THE LIVE SEQUENCES ARE ROWS `0..n`, THE PADDING `n..b`. The kernel stores its output as the
+/// first `b` rows of `out`, row `s` sequence `s`'s (`out[:num_seqs].copy_(attn)`), and the worker
+/// reads sequence `s`'s token from launch slot `s`; this staging is what makes the two the same
+/// rows — the query rows name sequence `s` at row `s` and a pad row as row 0 (#1038).
+#[derive(Clone, Copy, Debug)]
+pub struct BatchTables<'a> {
+    step: BatchStep,
+    seqs: &'a [BatchSeq<'a>],
+}
+
+/// Which of a decode batch's word tables ([`BatchTables::word`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BatchWords {
+    /// `query_row_ids` repeated once per block slot, folded: entry `j · B + s`.
+    RepRows,
+    /// `block_ids_padded` `[C·J, B]`, folded: row `i`, column `s` = sequence `s`'s block `i`.
+    ChunkPages,
+    /// One token per real row at its position, head-major; a padded row at the null slot.
+    WriteRows,
+}
+
+impl BatchWords {
+    /// Every word table a decode batch stages, in its staging order.
+    pub const ALL: [BatchWords; 3] = [
+        BatchWords::RepRows,
+        BatchWords::ChunkPages,
+        BatchWords::WriteRows,
+    ];
+}
+
+impl<'a> BatchTables<'a> {
+    /// The batch's tables over `seqs` — refused when the batch does not fit its bundle, a sequence
+    /// touches more blocks than the bundle walks or holds fewer than its position needs, or names
+    /// a page past the pool.
+    pub fn of(step: BatchStep, seqs: &'a [BatchSeq<'a>]) -> Result<Self, PagedStepError> {
+        let t = Self { step, seqs };
+        let (b, n) = (t.b(), seqs.len());
+        if n == 0 || n > b {
+            return Err(PagedStepError(format!(
+                "a decode batch of {n} sequence(s) in a {b}-sequence bundle"
+            )));
+        }
+        for (s, q) in seqs.iter().enumerate() {
+            let (anchor, touched) = t.span(q);
+            let need = (q.pos + 1).div_ceil(t.slots());
+            if touched > step.walk.get() as usize || q.blocks.len() < need {
+                return Err(PagedStepError(format!(
+                    "sequence {s} at position {} touches {touched} block(s) from its anchor \
+                     {anchor}; it holds {} and the bundle walks {}",
+                    q.pos,
+                    q.blocks.len(),
+                    step.walk.get()
+                )));
+            }
+            if let Some(p) = q.blocks[..need]
+                .iter()
+                .map(|p| p.get())
+                .find(|&p| p >= step.pages.get())
+            {
+                return Err(PagedStepError(format!(
+                    "sequence {s}: block page {p} is past the pool's {} page(s)",
+                    step.pages.get()
+                )));
+            }
+        }
+        Ok(t)
+    }
+
+    fn b(&self) -> usize {
+        self.step.rows() as usize
+    }
+
+    fn slots(&self) -> usize {
+        self.step.page_slots as usize
+    }
+
+    /// `C · J` — the block slots of every chunk.
+    fn padded(&self) -> usize {
+        let c = self.step.chunking();
+        c.num_chunks as usize * c.blocks_per_chunk as usize
+    }
+
+    /// Each entry as the `rows_per_page` rows `x · rows_per_page + a` the kernel gathers by.
+    fn per(&self) -> usize {
+        self.step.chunking().rows_per_page as usize
+    }
+
+    /// ⭐ A SEQUENCE'S OWN SPAN, in blocks — from [`anchor_of`] its one query to its position:
+    /// every block it holds for a causal sequence, the window's sweep for a windowed one, whatever
+    /// the position. The check and every table read this one statement.
+    fn span(&self, q: &BatchSeq<'_>) -> (usize, usize) {
+        let anchor = anchor_of(&self.step, q.pos);
+        (anchor, q.pos / self.slots() - anchor + 1)
+    }
+
+    /// The chunk masks' `[C·J·B, slots]`.
+    pub fn mask_shape(&self) -> (usize, usize) {
+        (self.padded() * self.b(), self.slots())
+    }
+
+    /// ⭐ THE CHUNK MASKS `[C·J, B, slots]` — row `i·B + s` is sequence `s`'s block slot `i`, read
+    /// by every kv head through the kernel's broadcast, so staged once, not once per kv head.
+    /// `-inf` as theirs is filled (`spyre_attn.py:1123`): a block slot past every touched one
+    /// contributes zero, and a touched tile takes [`mask_cell`]'s values. A row past the batch is
+    /// `-inf` in every block slot, so its softmax would be NaN: its block 0 is [`MASKED`] (theirs,
+    /// `mask_bs_bb[n:, 0] = finfo.min`, `spyre_attn.py:1138`).
+    pub fn mask_value(&self, row: usize, col: usize) -> f32 {
+        let (i, s) = (row / self.b(), row % self.b());
+        match self.seqs.get(s) {
+            Some(q) => {
+                let (anchor, touched) = self.span(q);
+                if i < touched {
+                    mask_cell(&self.step, q.pos, (anchor + i) * self.slots() + col)
+                } else {
+                    f32::NEG_INFINITY
+                }
+            }
+            None if i == 0 => MASKED,
+            None => f32::NEG_INFINITY,
+        }
+    }
+
+    /// The tid table `w` stages at.
+    pub fn tid(&self, w: BatchWords) -> u32 {
+        match w {
+            BatchWords::RepRows => self.step.rep_rows(),
+            BatchWords::ChunkPages => self.step.chunk_pages(),
+            BatchWords::WriteRows => self.step.write_rows(),
+        }
+    }
+
+    /// Table `w`'s logical words.
+    pub fn logical_words(&self, w: BatchWords) -> usize {
+        let j = self.step.chunking().blocks_per_chunk as usize;
+        match w {
+            BatchWords::RepRows => j * self.b() * self.per(),
+            BatchWords::ChunkPages => self.padded() * self.b() * self.per(),
+            BatchWords::WriteRows => self.step.nkvh().get() as usize * self.b(),
+        }
+    }
+
+    /// Word `k` of table `w`, logical order.
+    pub fn word(&self, w: BatchWords, k: usize) -> i32 {
+        let (b, per) = (self.b(), self.per());
+        let fold = |v: usize| (v * per + k % per) as i32;
+        match w {
+            BatchWords::RepRows => {
+                let s = (k / per) % b;
+                fold(if s < self.seqs.len() { s } else { 0 })
+            }
+            BatchWords::ChunkPages => {
+                let (i, s) = ((k / per) / b, (k / per) % b);
+                // The sequence's walk anchors at its own query's reach and stages the blocks it
+                // touches from there; the block slots past them stay the null page.
+                fold(match self.seqs.get(s) {
+                    Some(q) => {
+                        let (anchor, touched) = self.span(q);
+                        if i < touched {
+                            q.blocks[anchor + i].get() as usize
+                        } else {
+                            0
+                        }
+                    }
+                    None => 0,
+                })
+            }
+            BatchWords::WriteRows => {
+                let (h, r) = (k / b, k % b);
+                (match self.seqs.get(r) {
+                    Some(q) => self.step.cache_row(q.blocks, q.pos, h),
+                    None => self.step.null_cache_row(h),
+                }) as i32
             }
         }
     }
-    // A row past the batch is -inf in every block slot, so its softmax would be NaN: its block 0
-    // is [`MASKED`] (theirs, `mask_bs_bb[n:, 0] = finfo.min`, `spyre_attn.py:1138`).
-    for s in n..b {
-        for col in 0..slots {
-            mask_bs[(s * padded) * slots + col] = MASKED;
+
+    /// The pitch table `w` is laid at on the card — the chunk page ids one chunk a trip at the
+    /// card's walk step ([`pitched_at`]); every other table is its logical words, unpitched.
+    fn card_pitch(&self, w: BatchWords) -> Option<(usize, usize)> {
+        match w {
+            BatchWords::ChunkPages => Some((
+                self.step.chunking().index_rows() as usize,
+                self.step.card_walk_step() as usize,
+            )),
+            BatchWords::RepRows | BatchWords::WriteRows => None,
         }
     }
-    // `[C·J, B, slots]`: row `i`, sequence `s` is mask_bs_bb[s, i]. Every kv head reads that one row
-    // through the kernel's broadcast, so it is staged once, not once per kv head.
-    let mut chunk_masks = Vec::with_capacity(padded * b * slots);
-    for i in 0..padded {
-        for s in 0..b {
-            chunk_masks.extend_from_slice(
-                &mask_bs[(s * padded + i) * slots..(s * padded + i + 1) * slots],
-            );
+
+    /// Table `w`'s bytes on the card.
+    fn card_bytes(&self, w: BatchWords) -> usize {
+        let words = self.logical_words(w);
+        match self.card_pitch(w) {
+            Some((row, step)) => pitched_len(words, row, step),
+            None => words * 4,
         }
     }
-    // One token per real row, at its position; a padded row at the null slot.
-    let mut write = Vec::with_capacity(nkvh * b);
-    for h in 0..nkvh {
-        for r in 0..b {
-            let row = match seqs.get(r) {
-                Some(q) => step.cache_row(q.blocks, q.pos, h),
-                None => step.null_cache_row(h),
+
+    /// Lay table `w` into `dst`, exactly [`Self::card_bytes`] long.
+    fn write_card(&self, w: BatchWords, dst: &mut [u8]) {
+        let pitch = self.card_pitch(w);
+        if pitch.is_some() {
+            dst.fill(0);
+        }
+        for k in 0..self.logical_words(w) {
+            let at = match pitch {
+                Some((row, step)) => pitched_at(k, row, step),
+                None => k * 4,
             };
-            write.push(row as i32);
+            dst[at..at + 4].copy_from_slice(&self.word(w, k).to_le_bytes());
         }
     }
-    let e = j * b;
-    Ok(StepSources {
-        masks: vec![(step.chunk_masks(), chunk_masks, vec![c * e, slots])],
-        int32: vec![
-            (
-                step.rep_rows(),
-                le_words(fold(&rep)),
-                vec![e * per as usize],
-            ),
-            (
-                step.chunk_pages(),
-                le_words(fold(&pages)),
-                vec![c * e * per as usize],
-            ),
-            (step.write_rows(), le_words(write), vec![nkvh * b]),
-        ],
-    })
 }
 
 /// ⭐ ONE STEP ON THE CARD — the step's own operands ([`step_sources`], [`batch_sources`]) as the
@@ -830,7 +948,8 @@ pub fn batch_sources(
 /// zero are no step's: they are the same for every step of a pool, staged once at load
 /// ([`card_statics`]).
 /// ⭐ ONE MASK TABLE OF A CARD STEP — a prompt window's [`CausalStack`] (its law), or a decode
-/// batch's chunk masks as the `[rows, page_slots]` values [`batch_sources`] builds, row-major.
+/// batch's chunk masks ([`BatchTables::mask_value`], its law), each written by the card in its own
+/// fp16 row by row.
 ///
 /// ⭐ THE MASK AS THE CARD READS IT is laid by [`crate::forward_tape::card_layout`]: stick-major over
 /// the whole `[rows, page_slots]` stack, row `r`'s stick `s` at stick `s · rows + r` — the layout
@@ -839,77 +958,121 @@ pub fn batch_sources(
 /// at 64-slot pages, it is the row-major stack byte for byte; at 128 slots the row-major stack read
 /// stick-major handed every odd query row the next row's masked half — MEASURED on card, granite
 /// 2b and 8b prompt-blind, the P·V rows of odd prompt positions all zero.
-#[derive(Clone, Debug, PartialEq)]
-pub enum CardMask {
+#[derive(Clone, Debug)]
+pub enum CardMask<'a> {
     Causal(CausalStack),
-    Values {
-        rows: usize,
-        cols: usize,
-        values: Vec<f32>,
-    },
+    Batch(BatchTables<'a>),
 }
 
-impl CardMask {
-    fn logical(&self) -> (usize, usize, std::borrow::Cow<'_, [f32]>) {
-        match self {
-            CardMask::Causal(s) => (s.lines(), s.slots, std::borrow::Cow::Owned(s.values())),
-            CardMask::Values { rows, cols, values } => {
-                (*rows, *cols, std::borrow::Cow::Borrowed(values.as_slice()))
-            }
-        }
-    }
-
+impl CardMask<'_> {
     /// The table's values at its card layout — what the card's fp16 holds, before the narrowing.
     pub fn card_values(&self) -> Vec<f32> {
-        let (rows, cols, v) = self.logical();
+        let (rows, cols, v) = match self {
+            CardMask::Causal(s) => (s.lines(), s.slots, s.values()),
+            CardMask::Batch(t) => {
+                let (rows, cols) = t.mask_shape();
+                let v = (0..rows * cols)
+                    .map(|k| t.mask_value(k / cols, k % cols))
+                    .collect();
+                (rows, cols, v)
+            }
+        };
         crate::forward_tape::stick_scatter(rows, cols, &v)
     }
 }
 
-impl crate::forward_tape::CardTable for CardMask {
+impl crate::forward_tape::CardTable for CardMask<'_> {
     fn layout(&self) -> ktir_superdsc::sdsc_abstract::StickLayout {
         match self {
             CardMask::Causal(s) => s.layout(),
-            CardMask::Values { rows, cols, .. } => crate::forward_tape::card_layout(*rows, *cols),
+            CardMask::Batch(t) => {
+                let (rows, cols) = t.mask_shape();
+                crate::forward_tape::card_layout(rows, cols)
+            }
         }
     }
     fn sen_row(&self, r: usize, row: &mut [crate::sen_convert::SenF16]) {
         match self {
             CardMask::Causal(s) => s.sen_row(r, row),
-            CardMask::Values { cols, values, .. } => {
-                crate::sen_convert::f32_to_sen_slice(&values[r * cols..(r + 1) * cols], row)
+            CardMask::Batch(t) => {
+                for (col, v) in row.iter_mut().enumerate() {
+                    *v = crate::sen_convert::f32_to_sen(t.mask_value(r, col));
+                }
             }
         }
     }
 }
 
-pub struct CardSources {
+/// ⭐ ONE INDEX TABLE OF A CARD STEP — a sequence step's words, built ([`card_step_sources`]), or
+/// one of a decode batch's word tables as its law ([`BatchTables::word`]), which the card writes
+/// straight into its stage.
+#[derive(Clone, Debug)]
+pub enum CardWords<'a> {
+    Bytes(Vec<u8>),
+    Batch(BatchTables<'a>, BatchWords),
+}
+
+impl CardWords<'_> {
+    /// The table's bytes as the card holds them.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = vec![0u8; crate::forward_tape::WordTable::byte_len(self)];
+        crate::forward_tape::WordTable::write(self, &mut b);
+        b
+    }
+}
+
+impl crate::forward_tape::WordTable for CardWords<'_> {
+    fn byte_len(&self) -> usize {
+        match self {
+            CardWords::Bytes(b) => b.len(),
+            CardWords::Batch(t, w) => t.card_bytes(*w),
+        }
+    }
+    fn write(&self, dst: &mut [u8]) {
+        match self {
+            CardWords::Bytes(b) => dst.copy_from_slice(b),
+            CardWords::Batch(t, w) => t.write_card(*w, dst),
+        }
+    }
+}
+
+pub struct CardSources<'a> {
     /// ⭐ EVERY MASK THE STEP STAGES, ONE PER TABLE — a packed prefill stages one mask stack per
     /// window at its own window tid; every other step stages exactly one. A single `(tid, values)`
     /// pair would be a second `mask` field the packed path grows around, so the list is the one
     /// spelling and a one-mask step is a one-entry list.
-    pub masks: Vec<(u32, CardMask)>,
-    pub int32: Vec<(u32, Vec<u8>)>,
+    pub masks: Vec<(u32, CardMask<'a>)>,
+    pub int32: Vec<(u32, CardWords<'a>)>,
 }
 
-impl CardSources {
+impl<'a> CardSources<'a> {
     /// The int32 table staged at `tid`.
-    pub fn words(&self, tid: u32) -> Option<&[u8]> {
-        self.int32
-            .iter()
-            .find(|(t, _)| *t == tid)
-            .map(|(_, w)| w.as_slice())
+    pub fn words(&self, tid: u32) -> Option<&CardWords<'a>> {
+        self.int32.iter().find(|(t, _)| *t == tid).map(|(_, w)| w)
     }
 }
 
-/// `logical`'s rows of `row` bytes with row `i` at byte `i · step` — an index table one row per walk
-/// trip, at the card's walk step.
+/// `logical`'s int32 words laid `row` a row, row `i` at byte `i · step` — an index table one row
+/// per walk trip, at the card's walk step ([`pitched_at`]).
 fn pitched(logical: &[u8], row: usize, step: usize) -> Vec<u8> {
-    let mut out = vec![0u8; logical.len().div_ceil(row) * step];
-    for (i, r) in logical.chunks(row).enumerate() {
-        out[i * step..i * step + r.len()].copy_from_slice(r);
+    let words = logical.as_chunks::<4>().0;
+    let mut out = vec![0u8; pitched_len(words.len(), row, step)];
+    for (k, w) in words.iter().enumerate() {
+        let at = pitched_at(k, row, step);
+        out[at..at + 4].copy_from_slice(w);
     }
     out
+}
+
+/// ⭐ THE PITCH LAW — the byte logical word `k` of a table laid `row` words a trip sits at, the
+/// trips `step` bytes apart; the bytes between a trip's words and the next trip are zero.
+const fn pitched_at(k: usize, row: usize, step: usize) -> usize {
+    (k / row) * step + (k % row) * 4
+}
+
+/// The bytes a pitched table of `words` logical words spans ([`pitched_at`]).
+const fn pitched_len(words: usize, row: usize, step: usize) -> usize {
+    words.div_ceil(row) * step
 }
 
 fn le_words(w: Vec<i32>) -> Vec<u8> {
@@ -935,7 +1098,7 @@ pub struct RequestStep<'a> {
 pub fn card_step_sources(
     step: &SequenceStep,
     reqs: &[RequestStep<'_>],
-) -> Result<CardSources, PagedStepError> {
+) -> Result<CardSources<'static>, PagedStepError> {
     let (stacks, logical_int32) = step_tables(step, reqs)?;
     let (form, cap) = (
         PageTableForm::of(step),
@@ -957,9 +1120,9 @@ pub fn card_step_sources(
         .filter(|(tid, ..)| *tid != step.kv_row_pool() && *tid != step.int32_zero())
         .map(|(tid, bytes, _)| {
             if !page_tables.contains(&tid) {
-                return (tid, bytes);
+                return (tid, CardWords::Bytes(bytes));
             }
-            (tid, form.card(&bytes, trip))
+            (tid, CardWords::Bytes(form.card(&bytes, trip)))
         })
         .collect();
     // THE MASK STACKS — each window's law, which each card writes in its own fp16 (`CardTable`):
@@ -971,39 +1134,20 @@ pub fn card_step_sources(
     Ok(CardSources { masks, int32 })
 }
 
-/// [`batch_sources`] on the card: a decode batch's step, its chunk page ids one chunk per trip.
-pub fn card_batch_sources(
+/// [`batch_sources`] on the card: a decode batch's step as its law ([`BatchTables`]), its chunk
+/// page ids one chunk per trip. Nothing is built: each card writes every table into its stage.
+pub fn card_batch_sources<'a>(
     step: &BatchStep,
-    seqs: &[BatchSeq<'_>],
-) -> Result<CardSources, PagedStepError> {
-    let logical = batch_sources(step, seqs)?;
-    let rows = step.chunking().index_rows() as usize;
-    let int32 = logical
-        .int32
-        .into_iter()
-        .map(|(tid, bytes, _)| {
-            if tid == step.chunk_pages() {
-                (
-                    tid,
-                    pitched(&bytes, rows * 4, step.card_walk_step() as usize),
-                )
-            } else {
-                (tid, bytes)
-            }
-        })
-        .collect();
-    let masks = logical
-        .masks
-        .into_iter()
-        .map(|(tid, values, shape)| {
-            let (rows, cols) = match shape.split_last() {
-                Some((&w, lead)) => (lead.iter().product(), w),
-                None => (0, 0),
-            };
-            (tid, CardMask::Values { rows, cols, values })
-        })
-        .collect();
-    Ok(CardSources { masks, int32 })
+    seqs: &'a [BatchSeq<'a>],
+) -> Result<CardSources<'a>, PagedStepError> {
+    let t = BatchTables::of(*step, seqs)?;
+    Ok(CardSources {
+        masks: vec![(step.chunk_masks(), CardMask::Batch(t))],
+        int32: BatchWords::ALL
+            .into_iter()
+            .map(|w| (t.tid(w), CardWords::Batch(t, w)))
+            .collect(),
+    })
 }
 
 /// ⭐ ONE REQUEST'S STEP ON EITHER KIND OF BUNDLE — its prompt rows on a sequence bundle
@@ -1945,8 +2089,32 @@ mod tests {
         assert!(zero.iter().all(|&b| b == 0) && !zero.is_empty());
     }
 
-    fn ints(b: &[u8]) -> Vec<i32> {
-        b.as_chunks::<4>()
+    /// A word table's bytes, whatever holds them — built bytes, or a card source's law.
+    trait TableBytes {
+        fn table_bytes(&self) -> Vec<u8>;
+    }
+
+    impl TableBytes for [u8] {
+        fn table_bytes(&self) -> Vec<u8> {
+            self.to_vec()
+        }
+    }
+
+    impl TableBytes for Vec<u8> {
+        fn table_bytes(&self) -> Vec<u8> {
+            self.clone()
+        }
+    }
+
+    impl TableBytes for CardWords<'_> {
+        fn table_bytes(&self) -> Vec<u8> {
+            self.to_bytes()
+        }
+    }
+
+    fn ints(b: &(impl TableBytes + ?Sized)) -> Vec<i32> {
+        b.table_bytes()
+            .as_chunks::<4>()
             .0
             .iter()
             .map(|x| i32::from_le_bytes(*x))
@@ -2107,7 +2275,7 @@ mod tests {
         }
         for t in [s.rep_rows(), s.write_rows()] {
             let (_, w, _) = logical.int32.iter().find(|(x, ..)| *x == t).unwrap();
-            assert_eq!(card.words(t).unwrap(), w.as_slice());
+            assert_eq!(card.words(t).unwrap().to_bytes(), *w);
         }
         assert_eq!(card.masks[0].1.card_values(), logical.masks[0].1);
     }
@@ -2175,7 +2343,8 @@ mod tests {
             }
             for (tid, w) in &card.int32 {
                 assert!(
-                    w.len() as u64 <= size(*tid, crate::wiring::CardSeat::Step),
+                    crate::forward_tape::WordTable::byte_len(w) as u64
+                        <= size(*tid, crate::wiring::CardSeat::Step),
                     "t{tid}"
                 );
             }
@@ -2378,7 +2547,10 @@ mod tests {
             "the write rows stay the graph's own rows, one region for the whole graph"
         );
         for (tid, words) in &card.int32 {
-            assert!(words.len() as u64 <= size(*tid), "t{tid}");
+            assert!(
+                crate::forward_tape::WordTable::byte_len(words) as u64 <= size(*tid),
+                "t{tid}"
+            );
         }
         for (tid, mask) in &card.masks {
             assert!(
@@ -2453,17 +2625,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            card.words(s.page_table()).unwrap(),
-            solo.words(one.page_table()).unwrap(),
+            card.words(s.page_table()).unwrap().to_bytes(),
+            solo.words(one.page_table()).unwrap().to_bytes(),
             "the live window's page table is the one-request law's"
         );
         assert_eq!(
-            &card.masks[0].1, &solo.masks[0].1,
+            card.masks[0].1.card_values(),
+            solo.masks[0].1.card_values(),
             "the live window's mask is the one-request law's"
         );
         assert_eq!(
-            card.words(s.query_rows()).unwrap(),
-            solo.words(one.query_rows()).unwrap(),
+            card.words(s.query_rows()).unwrap().to_bytes(),
+            solo.words(one.query_rows()).unwrap().to_bytes(),
             "the live window's query rows are the one-request law's"
         );
         // A launch wider than the capacity refuses; so does an empty one. (Two requests in a

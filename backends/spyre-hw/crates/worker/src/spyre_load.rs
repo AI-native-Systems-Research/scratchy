@@ -1076,10 +1076,10 @@ impl SpyreWorker {
             .name("checkpoint-drop".into())
             .spawn(move || drop(gw))
             .ok();
-        // NOTE: the RoPE rotate-half permutation P (ROPE_P_TID) is NOT a load-time weight.
-        // It is a synthetic seg0 ACTIVATION re-bound per step in `superdsc_forward_chunk`
-        // (see the `acts` block there) — a seg1 weight would only be H2D'd at PrepareModel,
-        // which binds ONLY the manifest's model weights, leaving a synthetic P at ZERO.
+        // NOTE: the RoPE rotate-half permutation P (ROPE_P_TID) is NOT a checkpoint weight. It
+        // is a synthetic constant in each session's own seg0 ACTIVATION segment, bound once
+        // before prepare (`wiring::session_constants`) — in seg1 a borrowing session would read
+        // the owner's aliased weights, leaving its synthetic P at ZERO.
 
         // KTIR: ONE resident session over [prefill rungs, decode rungs]. sendnn: N layer-group
         // [prefill, decode] sessions (the host threads the hidden state group→group).
@@ -1630,20 +1630,11 @@ impl SpyreWorker {
                 // and so agree "by construction" — which is exactly what was also true of the
                 // K-split merge-init zero: a bind for a tid the emitter names nowhere, matching no
                 // placement, reported by nothing for as long as it existed.
-                let n_consts =
-                    scratchy_target_spyre::wiring::synthetic_constants(&df.constant_env(
-                        &wirings.decode,
-                        // The emitter's own row pad (one stick) — the ONE home
-                        // (`mq_pad`), never a second spelling of the stick here.
-                        scratchy_target_spyre::lower_subtile_tape_to_superdsc::mq_pad(1),
-                        scratchy_target_spyre::wiring::StagedRows::ONE,
-                    ))
-                    .len();
                 // One row: the load-time check only asks WHICH tensors the tape names, and that set
                 // does not vary with the row count.
                 let unplaced = wirings
                     .decode
-                    .forward_shape(scratchy_target_spyre::wiring::StagedRows::ONE, n_consts)
+                    .forward_shape(scratchy_target_spyre::wiring::StagedRows::ONE)
                     .unplaced(&code.layout);
                 if !unplaced.is_empty() {
                     return Err(werr(format!(
@@ -1739,12 +1730,15 @@ impl SpyreWorker {
                         // the BORROWING form — identical to every ladder rung: placeholders here,
                         // `adopt_from_owner` onto decode's regions after the owner is built — when
                         // it does not. What that costs is the placement effect, never the run.
-                        // ⭐ THE PREFILL WIRING'S OWN STAGED CONSTANTS — the general mint puts
-                        // the sampler's nine tables in every prefill rung, and they sit in each
+                        // ⭐ THE PREFILL WIRING'S OWN CONSTANTS — the general mint puts the
+                        // sampler's nine tables in every prefill rung, and they sit in each
                         // session's own seg3 (never aliased), so every prefill session stages
                         // its own copy through the same load-time channel the decode rungs use —
                         // the anchor's from ITS OWN cell.
-                        let prefill_consts = anchor.wiring.load_consts;
+                        let prefill_consts =
+                            scratchy_target_spyre_card::sdsc_runner::SessionConsts::of(
+                                &anchor.wiring,
+                            );
                         // The pool's own tables, staged per prefill session — see
                         // [`prefill_pool_statics`] for why they cannot be aliased.
                         let anchor_pool = prefill_pool_statics(wirings);
@@ -1886,10 +1880,13 @@ impl SpyreWorker {
                                 std::thread::spawn(move || {
                                     part.into_iter()
                                         .map(|(rung, rcode)| {
-                                            // ⭐ THE RUNG'S OWN STAGED CONSTANTS — the general
-                                            // mint's nine tables, staged through the rung's own
-                                            // seg3, from the wiring it was baked under.
-                                            let rung_consts = rung.wiring.load_consts;
+                                            // ⭐ THE RUNG'S OWN CONSTANTS — the general mint's
+                                            // nine tables, staged through the rung's own seg3,
+                                            // from the wiring it was baked under.
+                                            let rung_consts =
+                                                scratchy_target_spyre_card::sdsc_runner::SessionConsts::of(
+                                                    &rung.wiring,
+                                                );
                                             let r = SuperDscSession::build_borrowing_with_consts(
                                                 cards,
                                                 rcode,
@@ -2019,7 +2016,9 @@ impl SpyreWorker {
                                                 num_blocks,
                                             },
                                             &[1, 2],
-                                            job.wiring.load_consts,
+                                            scratchy_target_spyre_card::sdsc_runner::SessionConsts::of(
+                                                job.wiring,
+                                            ),
                                             &pool,
                                             &spill,
                                         )
@@ -2203,7 +2202,12 @@ impl SpyreWorker {
                                                     num_blocks,
                                                 },
                                                 &[1, 2],
-                                                job.rung_consts,
+                                                // The decode wiring's model tables (a batch rung
+                                                // runs under it) and the rung's own staged list.
+                                                scratchy_target_spyre_card::sdsc_runner::SessionConsts {
+                                                    wiring: &wirings.decode,
+                                                    load: job.rung_consts,
+                                                },
                                                 // A decode rung's rows are its requests', so its
                                                 // attention reads its pages through `chunk_page_ids`
                                                 // and stages no pool (`PagedStep::reads_kv_row_pool`).
@@ -2265,7 +2269,7 @@ impl SpyreWorker {
                         num_blocks,
                     },
                     Some(weights),
-                    wirings.decode.load_consts,
+                    scratchy_target_spyre_card::sdsc_runner::SessionConsts::of(&wirings.decode),
                     pool_statics,
                     &spill_tids,
                 )

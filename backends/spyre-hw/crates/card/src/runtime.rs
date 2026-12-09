@@ -76,6 +76,7 @@ use flex_rs::stream::{
 use flex_rs::topology::populate_domain_topology;
 use scratchy_target_spyre::host_buf::HostBufError;
 
+use crate::host_thread::CardHost;
 use crate::pinned::{HostLead, HostLeadMut};
 use crate::superdsc_exec::BootRings;
 
@@ -96,9 +97,14 @@ use crate::superdsc_exec::BootRings;
 pub struct CardRuntime<'a, T: ktir_superdsc::collective::Tp> {
     card: &'a flex_rs::card::Card,
     /// ⭐ THE CPUS THIS CARD'S HOST THREADS RUN ON — its NUMA node's, read from sysfs at open
-    /// (`flex_rs::numa`). Its response worker, its rank's submit thread and its bring-up thread
-    /// each pin themselves to it first.
+    /// (`flex_rs::numa`). Its response worker, its host thread and its bring-up thread each pin
+    /// themselves to it first.
     cpus: CardCpus,
+    /// ⭐ THE CARD'S HOST — the thread a per-rank fan-out runs this card's share on when the card is
+    /// a peer ([`crate::host_thread`]): a step's submit, a session's prepare. Spawned the first
+    /// time a fan-out lends it a job, so a lead card never has one. Stopped by [`Self::shutdown`],
+    /// or when the runtime drops.
+    host: CardHost,
     memory: CardMemory,
     /// ⭐ THE CARD'S ONE IOMMU MAPPER — the scheduler's own, shared with every host buffer pinned
     /// for this card ([`flex_rs::pinned_host::PinnedHost`]), so one table records
@@ -179,6 +185,7 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
         let cpus = CardCpus::read(pci).map_err(BringUpError::Placement)?;
         cpus.pin_current_thread().map_err(BringUpError::Pin)?;
         tracing::info!("[spyre-card] card {index} ({pci}): host threads on {cpus}");
+        let host = CardHost::new(index, cpus.clone());
         // Real single on-card domain, sized off the card's actual HBM capacity and RCU core count —
         // `flex::populateDomainTopology` (`device_memory_topology.cpp`), ported natively as
         // `topology::populate_domain_topology`. A hardcoded placeholder here once mis-sized the
@@ -232,6 +239,7 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
         Ok(Self {
             card,
             cpus,
+            host,
             memory,
             mapper: iommu_mapper,
             rt,
@@ -262,6 +270,11 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
     /// thread that drives this card calls `pin_current_thread` on it first.
     pub fn cpus(&self) -> &CardCpus {
         &self.cpus
+    }
+
+    /// The card's host — where a per-rank fan-out runs this card's share as a peer.
+    pub(crate) fn host(&self) -> &CardHost {
+        &self.host
     }
 
     /// This card's key in the RB telemetry ring (`flex_rs::rb_telemetry::RbTiming::source`) —
@@ -327,9 +340,12 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
     /// stream). Its deferred error, if any, is logged by the stream's own
     /// teardown path, never swallowed into this void return's silence on
     /// purpose: teardown is past the point a caller could act on it.
+    ///
+    /// The card's host thread, if it ever ran, stops last.
     pub fn shutdown(&self) {
         let _ = self.launches.drain_for_teardown();
         self.rt.shutdown();
+        self.host.stop();
     }
 }
 
@@ -1274,15 +1290,33 @@ impl<'a> Stream<'a> {
     /// step stage's slot those bytes sit in may be rewritten only once every in-flight H2D out of
     /// it has executed. The LAST H2D a card enqueues out of a slot is the one the slot's quiet
     /// point waits — FIFO retires the whole prefix behind it — so no whole-stream synchronize is
-    /// needed, and the steps' compute behind those DMAs keeps executing.
+    /// needed, and the steps' compute behind those DMAs keeps executing. A card's sends before its
+    /// last ride [`Self::h2d_on_compute`], with no latch of their own.
     pub fn h2d_on_compute_signaled(
         &self,
         src: Pinned<'_>,
         addr: &DevAddr,
     ) -> Result<ReadSignal, HwError> {
+        let signal = ReadSignal::new();
+        self.h2d_on_compute_shaped(src, addr, Some(&signal))?;
+        Ok(signal)
+    }
+
+    /// [`Self::h2d_on_compute_signaled`] with no landing of its own — a step's send that another
+    /// send FIFO-behind it on this stream lands for.
+    pub fn h2d_on_compute(&self, src: Pinned<'_>, addr: &DevAddr) -> Result<(), HwError> {
+        self.h2d_on_compute_shaped(src, addr, None)
+    }
+
+    /// The one body of the step's sends: pre-mapped, on the compute pipeline, its CB barrier set.
+    fn h2d_on_compute_shaped(
+        &self,
+        src: Pinned<'_>,
+        addr: &DevAddr,
+        signal: Option<&ReadSignal>,
+    ) -> Result<(), HwError> {
         let (bytes, iova) = src.parts();
         premapped_pairing(bytes, addr).map_err(HwError::Premapped)?;
-        let signal = ReadSignal::new();
         self.h2d_shaped(
             bytes,
             addr,
@@ -1313,9 +1347,8 @@ impl<'a> Stream<'a> {
                 pipeline_barrier: true,
                 ..Default::default()
             },
-            Some(&signal),
-        )?;
-        Ok(signal)
+            signal,
+        )
     }
 
     /// ⭐ A BOOT WINDOW'S H2D: PRE-MAPPED, ON THIS STREAM'S OWN DMA PIPELINE. `src` is bytes of a
@@ -1338,8 +1371,8 @@ impl<'a> Stream<'a> {
         )
     }
 
-    /// The one body behind [`Self::h2d`], [`Self::h2d_pinned`] and
-    /// [`Self::h2d_on_compute_signaled`]: the slice-length law and the
+    /// The one body behind [`Self::h2d`], [`Self::h2d_pinned`] and the step's
+    /// sends ([`Self::h2d_on_compute_shaped`]): the slice-length law and the
     /// `DmaParams` construction, parameterized by the shaping the door names
     /// and the per-op completion hook (`None` leaves the op silent, the doors'
     /// behavior before #32). One body, so a new guard cannot land on one

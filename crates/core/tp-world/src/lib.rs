@@ -297,6 +297,13 @@ impl<T: World, X> PerRank<T, X> {
         &mut self.items[0]
     }
 
+    /// Rank 0's value and every other rank's with its rank, mutably and disjointly — every world
+    /// has a rank 0.
+    pub fn split_first_mut(&mut self) -> (&mut X, impl Iterator<Item = (Rank<T>, &mut X)>) {
+        let (first, peers) = self.items.split_at_mut(1);
+        (&mut first[0], ranks::<T>().skip(1).zip(peers.iter_mut()))
+    }
+
     /// Rank 0's value — every world has one.
     pub fn first(&self) -> &X {
         &self.items[0]
@@ -411,6 +418,16 @@ mod tests {
                 assert_eq!(*v.get(r), r.get() * 10);
             }
             assert_eq!(*v.first(), 0);
+            let mut w = v.clone();
+            let (first, peers) = w.split_first_mut();
+            assert_eq!(*first, 0);
+            let peers: alloc::vec::Vec<(u32, u32)> = peers.map(|(r, x)| (r.get(), *x)).collect();
+            assert_eq!(
+                peers,
+                (1..T::RANKS)
+                    .map(|r| (r, r * 10))
+                    .collect::<alloc::vec::Vec<_>>()
+            );
             let e: Result<PerRank<T, u32>, u32> = PerRank::try_from_fn(|r| {
                 if r.get() + 1 == T::RANKS {
                     Err(r.get())

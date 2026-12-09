@@ -18,6 +18,8 @@ pub(crate) mod cb_plan;
 /// proof instrument, framed around the serving loop's collected decode steps.
 #[cfg(feature = "alloc-census")]
 pub mod census;
+/// One card's persistent host thread, and the fan-out that lends each rank's job to its card's.
+pub mod host_thread;
 /// One card opened alone and exercised once — the probe behind `spyre card info --probe`.
 pub mod inspect;
 /// The host side of every card transfer: a host buffer pinned on its cards and lent with its iova,

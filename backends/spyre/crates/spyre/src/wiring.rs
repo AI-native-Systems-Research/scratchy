@@ -154,15 +154,6 @@ pub fn switch_glu_down_s(l: &scratchy_layers::layers_moe::SwitchGluExpertsLayer)
 /// Asked once, here, where the artifact lives.
 #[derive(Clone, Copy, Debug)]
 pub struct BakeFacts {
-    /// The bundle placed `ONES_REDUCE_TID` — it was emitted with the matmul-by-ones row sum, so
-    /// the worker must bind the all-ones seg0 weight. NOT a runtime env: a bundle-vs-env mismatch
-    /// leaves the matmul reading an unbound (zero) seg0, and `recip(0) = inf`.
-    pub uses_ones_reduce: bool,
-    /// Length in f32 elements of that placement (`size / 2`). The fp8-prefill L2 amax enlarges
-    /// ONES to `[max(hidden, max fp8-K), stick]`, so binding only `hidden * 64` would leave
-    /// down_proj's tail rows reading adjacent seg0 consts. `None` when unplaced — a placed
-    /// `ONES_REDUCE` is at least a full stick of pairs, so `None` is exactly "unplaced".
-    pub ones_reduce_len: Option<std::num::NonZeroUsize>,
     /// The bundle placed `IDENTITY_TID` — the KV cachewr / GQA-replicate matmul-by-identity.
     pub uses_identity: bool,
     /// granite ScalarMul multipliers; index `i` is const tid `scalarmul_scale_tid(i)`.
@@ -173,8 +164,6 @@ impl BakeFacts {
     /// A bundle that placed nothing — the KTIR-emulator path, which has no SuperDSC layout to
     /// ask. ⛔ NOT A DEFAULT FOR THE CARD PATH: `require_identity` refuses this on decode.
     pub const NONE: BakeFacts = BakeFacts {
-        uses_ones_reduce: false,
-        ones_reduce_len: None,
         uses_identity: false,
         scalarmul_scales: &[],
     };
@@ -182,10 +171,7 @@ impl BakeFacts {
     /// Read them off the generated layout.
     pub fn of(layout: &'static bundle::BundleLayout<'static>) -> Self {
         use crate::lower_subtile_tape_to_superdsc as sd;
-        let ones = layout.place_of_tid(sd::ONES_REDUCE_TID);
         BakeFacts {
-            uses_ones_reduce: ones.is_some(),
-            ones_reduce_len: ones.and_then(|p| std::num::NonZeroUsize::new((p.size / 2) as usize)),
             uses_identity: layout.place_of_tid(sd::IDENTITY_TID).is_some(),
             scalarmul_scales: match &layout.scalarmul_scales {
                 std::borrow::Cow::Borrowed(v) => v,
@@ -212,37 +198,28 @@ impl BakeFacts {
              compute_bundle_layout's has_attn placement gate and this lookup have desynced."
         ))
     }
+}
 
-    /// The constant environment for a forward of `rows` rows at this geometry.
-    ///
-    /// One call instead of the eight-field literal both binders spelled out — and the two of them
-    /// drifted twice before, each time leaving a placed constant unfilled on one path only
-    /// (`IDENTITY_TID` and `ATTN_ZERO_TID`, both found on card).
-    pub fn constant_env(
-        &self,
-        // ⭐ THE WHOLE WIRING, not just its geometry: the identity and rope-P tables are EMITTED
-        // constants that live beside it, and taking them from the same static the geometry came
-        // from is what stops a caller pairing one model's dims with another's tables.
-        w: &'static Wiring,
-        mq_pad: usize,
-        // ⛔ THE LAUNCH'S ROWS. `reductions = rows > 1` decides whether the reduce constants are
-        // bound at all, so a capacity here binds them on a decode step that never reads them.
-        rows: StagedRows,
-    ) -> ConstantEnv {
-        ConstantEnv {
-            hidden: w.geometry.hidden as usize,
-            head_dim: w.geometry.head_dim as usize,
-            mq_pad,
-            uses_ones_reduce: self.uses_ones_reduce,
-            ones_reduce_len: self.ones_reduce_len,
-            uses_identity: self.uses_identity,
-            rows: rows.get(),
-            scalarmul_scales: self.scalarmul_scales,
-            rope_class_hds: w.rope_class_hds,
-            attn_class_hds: w.attn_class_hds,
-            rms_invcols: w.rms_invcols,
-        }
-    }
+/// ⭐⭐⭐ THE SYNTHETIC CONSTANTS A SESSION OF `layout` BINDS — once, before prepare, resident like
+/// a weight. Every value is a function of the model's tables (`w`'s) and of what `layout` placed,
+/// so nothing about a launch reaches it: a session binds them at load and no step ever sends one.
+///
+/// ⭐ THE LAYOUT IS THE SESSION'S OWN, never the wiring's bundle's: a decode batch rung runs under
+/// the one-request decode's wiring, and its constants are the ones ITS bundle placed.
+pub fn session_constants(
+    // ⭐ THE WHOLE WIRING, not just its geometry: the identity and rope-P tables are EMITTED
+    // constants that live beside it, and taking them from the same static the geometry came from is
+    // what stops a caller pairing one model's dims with another's tables.
+    w: &'static Wiring,
+    layout: &'static bundle::BundleLayout<'static>,
+) -> Vec<(u32, ConstValues)> {
+    synthetic_constants(&ConstantEnv {
+        layout,
+        scalarmul_scales: BakeFacts::of(layout).scalarmul_scales,
+        rope_class_hds: w.rope_class_hds,
+        attn_class_hds: w.attn_class_hds,
+        rms_invcols: w.rms_invcols,
+    })
 }
 
 impl Wiring {
@@ -285,13 +262,11 @@ impl Wiring {
         // ⛔ THE ROWS THIS LAUNCH FILLS — 1 for a decode step, `mq` for a prompt chunk. NOT the
         // bundle's capacity: see [`Self::baked_row_capacity`], which this is checked against.
         rows: StagedRows,
-        n_consts: usize,
     ) -> crate::forward_tape::ForwardShape {
         self.forward_shape_within(
             self.baked_row_capacity(),
             rows,
             self.paged.iter().map(|p| p.step).collect(),
-            n_consts,
         )
     }
 
@@ -320,7 +295,6 @@ impl Wiring {
         // The steps of the body that runs — this wiring's own for its own bundle, one per
         // attention class, already at the body's baked walk (`PagedStep::on_sequence_body`).
         paged: Vec<PagedStep>,
-        n_consts: usize,
     ) -> crate::forward_tape::ForwardShape {
         assert!(
             cap.admits(rows),
@@ -335,7 +309,6 @@ impl Wiring {
             cos_srcs: self.cos_srcs,
             sin_srcs: self.sin_srcs,
             paged,
-            n_consts,
             // The phase projects straight off the wiring's own field — the
             // tip's law: `phase: self.phase`, never a second derivation.
             phase: self.phase,
@@ -381,18 +354,13 @@ impl GathersKv {
 /// one module, differing only by crate path is the collision this whole newtype exists to
 /// prevent; introducing one while fixing another would be its own joke. One for a decode step, `mq` for a prompt chunk.
 ///
-/// ⛔ THIS IS NOT [`RowCapacity`], AND THE DIFFERENCE HAS NOW COST TWO BUGS IN ONE FILE.
-/// A bundle is baked to HOLD some number of rows; a launch FILLS some number, at most that. Both
-/// are `usize`, both are called "rows", and granite's decode bundle holds 96 while a decode step
-/// fills 1 — so passing the wrong one is not a crash, it is a plausible number:
+/// ⛔ THIS IS NOT [`RowCapacity`]. A bundle is baked to HOLD some number of rows; a launch FILLS
+/// some number, at most that. Both are `usize`, both are called "rows", and granite's decode
+/// bundle holds 96 while a decode step fills 1 — so passing the wrong one is not a crash, it is a
+/// plausible number: a decode step handed the capacity stages 96 rows of embedding, 96 rotary rows
+/// and a 96-row causal mask into buffers one row is read from.
 ///
-///   * `ForwardShape::rows` took the capacity, so every decode step staged 96 rows of embedding,
-///     96 rotary rows and a 96-row causal mask into buffers one row is read from.
-///   * `ConstantEnv::rows` took the capacity, so `reductions = rows > 1` was TRUE on the decode
-///     path and bound two reduce constants the pre-tape decode binder never bound.
-///
-/// Both were written by the same hand, in the same file, from the same assumption — which is why
-/// the fix is a TYPE and not two corrected call sites. There is no `From<usize>` and no
+/// So the distinction is a TYPE. There is no `From<usize>` and no
 /// conversion from a capacity: the ways in are [`Self::of_launch`], at the site that knows how
 /// many rows it is about to stage, and [`Self::of_rung`], a launch of a rung's every baked row.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -1265,7 +1233,7 @@ pub struct Wiring {
     /// ⛔ THE TABLES ARE BUILT AT LOAD, NOT BAKED AS LITERALS — a hybrid model's widest attention
     /// class is `hd = 512` (gemma-4 production), and a 512² table is 262,144 f32 literals for one field,
     /// which is the expansion-cost rule broken in its most expensive form. The bake carries the
-    /// class HEAD DIMS (a handful of u32s); `constant_acts` stages each class's table at load
+    /// class HEAD DIMS (a handful of u32s); [`session_constants`] stages each class's table at load
     /// through the SAME shared helpers the emission used (`stage_kernel_table` + `rope_p_entry`),
     /// so the value and the proof still cannot drift — and [`Wiring::verify_kernel_tables`]
     /// cross-checks the class set against the PLACEMENTS the bake made.
@@ -1300,7 +1268,7 @@ pub struct Wiring {
     ///
     /// ⛔ IT IS HERE BECAUSE A ScalarMul SCALE REACHES THE DEVICE AS A BOUND `[1,1]` CONST — that is
     /// `subtile→superdsc`'s own mechanism, so those constants appear in `func.arguments` like any
-    /// other buffer and BOTH consumers must fill them: the card through [`constant_steps`], the
+    /// other buffer and BOTH consumers must fill them: the card through [`session_constants`], the
     /// emulator through its own source binding. `BakeFacts` carries the same list for the card off the
     /// `BundleLayout`; this is the copy the emulator path has, on a program it resolved by fingerprint
     /// rather than through a layout it never asks for.
@@ -1772,17 +1740,29 @@ pub fn stage_col_stick_heads<const N: usize>(
     stride_bytes: usize,
     elem: impl Fn(usize) -> [u8; N],
 ) -> Vec<u8> {
+    let mut out = vec![0u8; rows * stride_bytes];
+    stage_col_stick_heads_into(&mut out, stride_bytes, elem);
+    out
+}
+
+/// [`stage_col_stick_heads`] into `dst` — `dst.len() / stride_bytes` rows, every byte written
+/// (each row's element at its head, the rest of its stick zero), for a stager whose bytes go
+/// straight into a step's stage.
+pub fn stage_col_stick_heads_into<const N: usize>(
+    dst: &mut [u8],
+    stride_bytes: usize,
+    elem: impl Fn(usize) -> [u8; N],
+) {
     assert!(
         stride_bytes >= N,
         "a `[rows, 1]` row stride of {stride_bytes} B cannot hold a {N}-byte element — the \
          placement's own reservation law and the element's dtype disagree"
     );
-    let mut out = vec![0u8; rows * stride_bytes];
-    for r in 0..rows {
-        let head = r * stride_bytes;
-        out[head..head + N].copy_from_slice(&elem(r));
+    for (r, row) in dst.chunks_exact_mut(stride_bytes).enumerate() {
+        let (head, pad) = row.split_at_mut(N);
+        head.copy_from_slice(&elem(r));
+        pad.fill(0);
     }
-    out
 }
 
 /// ⭐ THE CHAINED HEAD'S TWO DECOMPOSE TABLES — the ChainStage's own host
@@ -1962,14 +1942,27 @@ pub fn stage_gate_sweep<const N: usize>(
     sweep_stride: usize,
     elem: impl Fn(usize) -> [u8; N],
 ) -> Vec<u8> {
+    let mut out = vec![0u8; rows * sweep_stride];
+    stage_gate_sweep_into(&mut out, head_stride, sweep_stride, elem);
+    out
+}
+
+/// [`stage_gate_sweep`] into `dst` — `dst.len() / sweep_stride` rows, every byte written.
+pub fn stage_gate_sweep_into<const N: usize>(
+    dst: &mut [u8],
+    head_stride: usize,
+    sweep_stride: usize,
+    elem: impl Fn(usize) -> [u8; N],
+) {
     assert!(
         sweep_stride.is_multiple_of(head_stride) && sweep_stride >= head_stride,
         "the gate's sweep stride {sweep_stride} B is not a whole multiple of the head stride \
          {head_stride} B — the stick-blocked image requires the sweep to be whole head-sticks"
     );
-    let mut out = stage_col_stick_heads::<N>(rows, head_stride, elem);
-    out.resize(rows * sweep_stride, 0);
-    out
+    let rows = dst.len() / sweep_stride;
+    let (heads, sweep) = dst.split_at_mut(rows * head_stride);
+    stage_col_stick_heads_into::<N>(heads, head_stride, elem);
+    sweep.fill(0);
 }
 
 /// ⭐ THE SAMPLER'S PER-STEP SEAT — the named class of the five sources the
@@ -2613,22 +2606,34 @@ impl Wiring {
 
 // ── SYNTHETIC CONSTANTS ─────────────────────────────────────────────────────
 
-/// What the synthetic-constant set depends on. Everything here is either model
-/// geometry or a fact read off the BAKED bundle's own placements — never an
-/// environment variable, and never a phase label.
-#[derive(Clone, Copy, Debug)]
-pub struct ConstantEnv {
-    pub hidden: usize,
-    pub head_dim: usize,
-    /// Padded query rows this bundle was baked at (1 for decode).
-    pub mq_pad: usize,
-    /// From the bundle's own placements, not a runtime flag.
-    pub uses_ones_reduce: bool,
-    /// Baked `ONES_REDUCE` placement length in f32 elements; `None` ⇒ fall back to
-    /// `hidden` × the fp16 stick (one stick per hidden column).
-    pub ones_reduce_len: Option<std::num::NonZeroUsize>,
-    /// From the bundle's own placements.
-    pub uses_identity: bool,
+/// ⭐ A BUNDLE'S PLACEMENT TABLE, AS THE CONSTANT SET READS IT — the bytes tensor `tid` was placed
+/// at, `None` when the bundle placed no such tensor. The baked layout a session runs and the
+/// emitter's own plan (a one-kernel leg's) both answer it.
+pub trait Placements {
+    fn placed_bytes(&self, tid: u32) -> Option<u64>;
+}
+
+impl Placements for bundle::BundleLayout<'_> {
+    fn placed_bytes(&self, tid: u32) -> Option<u64> {
+        self.place_of_tid(tid).map(|p| p.size)
+    }
+}
+
+impl Placements for ktir_superdsc::placement::BundleLayout {
+    fn placed_bytes(&self, tid: u32) -> Option<u64> {
+        self.placements.get(&tid).map(|p| p.size)
+    }
+}
+
+/// What the synthetic-constant set depends on. Everything here is either a model table or the
+/// BAKED bundle's own placements — never an environment variable, a phase label, or a launch.
+#[derive(Clone, Copy)]
+pub struct ConstantEnv<'l> {
+    /// ⭐ THE BUNDLE THE CONSTANTS BIND INTO — its placements are the whole law of which constants
+    /// exist and how long a fill is: a constant binds exactly when its tid is placed, and a fill
+    /// spans its placement. A placed constant a program never reads costs one resident stick at
+    /// load; an unplaced one is not a buffer at all.
+    pub layout: &'l dyn Placements,
     /// ⭐ THE KERNEL-TABLE CLASS SETS (see [`Wiring::rope_class_hds`]). The tables themselves are
     /// BUILT HERE, at load, by [`synthetic_constants`] through the same shared helpers the
     /// emission used — the bake carries only the head dims, because a widest-class `hd=512` table
@@ -2637,17 +2642,6 @@ pub struct ConstantEnv {
     pub attn_class_hds: &'static [u32],
     /// The EMITTED `1/hidden` stick — see [`Wiring::rms_invcols`].
     pub rms_invcols: &'static [f32],
-    /// The bundle's BAKED query-row count — 1 for decode, M for batched prefill.
-    ///
-    /// ⛔ THIS REPLACED A HAND-PASSED `reductions: bool`, which was the one
-    /// input here that was a PHASE LABEL rather than a bundle fact. The reduce
-    /// constants belong to the multi-row rmsnorm path, and whether a bundle
-    /// takes it is `rows > 1` — a number the bake already decided.
-    ///
-    /// A placement query does NOT work for this one: `RMS_INVCOLS` is placed
-    /// under the same guard as `RMS_HALF` ("the tape has any RmsNorm"), so a
-    /// decode bundle PLACES it and simply never reads it. Placed is not read.
-    pub rows: usize,
     /// Per-index ScalarMul multipliers from `bundle_layout.json`.
     /// ⛔ `'static`, NOT `'a`: a `[1,1]` scalarmul const is ONE ELEMENT of this array, handed out
     /// as a subslice rather than copied into a fresh `vec![sc]` per scale per forward. The array
@@ -2677,24 +2671,10 @@ static FP8_INV448: [f32; FP16_ELEMS_PER_STICK as usize] =
 /// ⭐ THE POINT IS THE TYPE, NOT THE ALLOCATION. `Borrowed` is the shape every
 /// entry is headed for — the `#[forward]` macro already emits `scalarmul_scales`
 /// and the whole `BundleLayout` as `static`s, and these belong beside them. The
-/// `Owned` arm is the WORK REMAINING, and it is now visible in the type rather
-/// than buried in a `vec!` inside a per-forward function: `IDENTITY` and
+/// `Owned` arm is the WORK REMAINING, and it is visible in the type: `IDENTITY` and
 /// `ROPE_P` are pure functions of `head_dim`, `RMS_INVCOLS` of `hidden`,
-/// `ONES_REDUCE` of the baked placement length. Every one is a bake fact.
-///
-/// ⛔ `ATTN_ZERO` IS THE ONE THAT IS NOT, and it is worth naming: its LENGTH is
-/// `mq_pad * head_dim`, and `mq_pad` is the launch's padded row count. Its
-/// values are zeros, so a `static` at the bundle's capacity would serve every
-/// launch by slicing — but that is a change to what the bind reads, not a
-/// retyping, so it is not folded in here.
-/// ONE BIND: which tensor, and the row it gets.
-///
-/// ⭐ `Cow` IS THE WHOLE POINT. A kernel output is computed per forward and owns its rows; a
-/// constant is a table the `#[forward]` macro put in the binary and is borrowed straight into
-/// the bind loop, which only ever reads it (`f32_to_f16_le`). Named because the pair appears in
-/// eleven signatures and clippy is right that the raw form is unreadable at that count.
-pub type Bind = (bundle::PlaceId, std::borrow::Cow<'static, [f32]>);
-
+/// `ONES_REDUCE` and `ATTN_ZERO` of their baked placements. Every one is a bake fact.
+#[derive(Clone)]
 pub enum ConstValues {
     /// A table the `#[forward]` macro put in the binary.
     Borrowed(&'static [f32]),
@@ -2702,39 +2682,48 @@ pub enum ConstValues {
     /// head dim the bake carries, but a widest-class table at `hd=512` is 262,144 f32 literals the
     /// expansion would have to emit, so the bake carries the head dims and the load stages the
     /// bytes through the same shared helpers the emission used. OWNED because no `static` holds
-    /// them; the bind loop reads each exactly once per step, the same read pattern `Borrowed` has.
-    Owned(Vec<f32>),
+    /// them, and SHARED because every rank of a world binds the same table: a session's boot binds
+    /// each once per card, at load, from the one copy.
+    Owned(std::sync::Arc<[f32]>),
     /// `len` copies of one compile-time value.
     ///
-    /// ⭐ THE VALUE IS THE CONSTANT; THE LENGTH IS NOT, AND THAT IS THE WHOLE DISTINCTION. Both
-    /// members are uniform fills whose extent is decided elsewhere: `ONES_REDUCE`'s comes from the
-    /// baked placement (the fp8-prefill L2 amax enlarges it past `hidden`), and `ATTN_ZERO`'s is
-    /// `mq_pad · head_dim` — the LAUNCH's padded row count. Emitting them as slices would mean
-    /// inventing a bound for the length, so the shape says what is actually known instead.
+    /// ⭐ THE VALUE IS THE CONSTANT; THE LENGTH IS ITS PLACEMENT'S. Both members are uniform fills
+    /// whose extent the bake decided: `ONES_REDUCE`'s (the fp8-prefill L2 amax enlarges it past
+    /// `hidden`) and `ATTN_ZERO`'s (`mq_pad · head_dim` at the widest attention's rows). Emitting
+    /// them as slices would mean inventing a bound for the length, so the shape says what is
+    /// actually known instead.
     Fill { value: f32, len: usize },
 }
 
 impl ConstValues {
-    /// The values for the bind ABI, BORROWED WHERE THEY CAN BE.
-    ///
-    /// ⭐ THIS IS WHY THE ENUM EARNS ITS KEEP. `run_step` only ever reads the row (it feeds
-    /// `f32_to_f16_le`), so an emitted table has no reason to be copied on the way there — and
-    /// the two biggest constants are the `[hd,hd]` identity and rope-P kernels, `2·hd²` floats
-    /// that were memcpy'd per token to be read once. A `Fill` still materialises, because `len`
-    /// copies of a value is not a slice that exists anywhere.
-    pub fn to_cow(&self) -> std::borrow::Cow<'static, [f32]> {
+    /// The bytes the values span on the card: one fp16 each.
+    pub fn card_bytes(&self) -> usize {
+        self.len() * ktir_superdsc::superdsc_opspec::FP16_BYTES as usize
+    }
+
+    /// ⭐ THE VALUES AS THE CARD HOLDS THEM — SEN169 little-endian, [`Self::card_bytes`] long,
+    /// through the one narrowing every value the card reads takes
+    /// ([`crate::sen_convert::f32_to_sen`]). A session's boot makes each constant's image the
+    /// moment its boot stream sends it, when the boot budget grants it: no other copy of a
+    /// constant's bytes exists, and the image's drop returns its pages.
+    pub fn card_image(&self) -> Result<crate::host_buf::HostBuf, crate::host_buf::HostBufError> {
+        let mut image = crate::host_buf::HostBuf::zeroed(self.card_bytes())?;
         match self {
-            ConstValues::Borrowed(v) => std::borrow::Cow::Borrowed(v),
-            ConstValues::Owned(v) => std::borrow::Cow::Owned(v.clone()),
-            ConstValues::Fill { value, len } => std::borrow::Cow::Owned(vec![*value; *len]),
+            ConstValues::Borrowed(v) => crate::sen_convert::f32_to_sen_bytes(v, &mut image),
+            ConstValues::Owned(v) => crate::sen_convert::f32_to_sen_bytes(v, &mut image),
+            ConstValues::Fill { value, .. } => image
+                .as_chunks_mut::<2>()
+                .0
+                .fill(crate::sen_convert::f32_to_sen(*value).0.to_le_bytes()),
         }
+        Ok(image)
     }
 
     /// The values, materialised.
     pub fn to_vec(&self) -> Vec<f32> {
         match self {
             ConstValues::Borrowed(v) => v.to_vec(),
-            ConstValues::Owned(v) => v.clone(),
+            ConstValues::Owned(v) => v.to_vec(),
             ConstValues::Fill { value, len } => vec![*value; *len],
         }
     }
@@ -2768,89 +2757,85 @@ impl ConstValues {
 ///     the pad-row zero-copy read unbound seg0 garbage.
 ///
 /// Both are "declared, gated correctly, and never filled on one of the two
-/// paths". A single list makes that unrepresentable: the two callers now differ
-/// only in the [`ConstantEnv`] they pass, which is DATA.
-pub fn synthetic_constants(env: &ConstantEnv) -> Vec<(u32, ConstValues)> {
+/// paths". A single list makes that unrepresentable: the callers differ only in
+/// the [`ConstantEnv`] they pass, which is DATA.
+///
+/// ⭐ THE PLACEMENT IS THE GATE, ONCE. Each constant is in the list exactly when
+/// `env.layout` placed its tid ([`ConstantEnv::layout`]), so the list IS the
+/// bundle's set — a boot bind of every entry names a placement, and no entry is
+/// built for a buffer that does not exist.
+pub fn synthetic_constants(env: &ConstantEnv<'_>) -> Vec<(u32, ConstValues)> {
     use crate::lower_subtile_tape_to_superdsc as sd;
     use ktir_superdsc::sdsc_abstract::{rope_p_entry, stage_kernel_table};
     let mut out: Vec<(u32, ConstValues)> = Vec::new();
-    let (hd, h) = (env.head_dim, env.hidden);
+    // `values` reads the bytes the bundle placed the constant at.
+    let mut push = |tid: u32, values: &dyn Fn(u64) -> ConstValues| {
+        if let Some(bytes) = env.layout.placed_bytes(tid) {
+            out.push((tid, values(bytes)));
+        }
+    };
+    // A uniform fill spans its own fp16 placement — the bake decided the extent.
+    let span = |bytes: u64| (bytes / ktir_superdsc::superdsc_opspec::FP16_BYTES) as usize;
 
     // RMSNorm Newton-rsqrt bound const: 0.5 (EXACT in fp16). The on-card
     // rmsnorm derives 1.0/1.5/-1.0 from it — exact math, not tunable.
-    out.push((sd::RMS_HALF_TID, ConstValues::Borrowed(&RMS_HALF)));
+    push(sd::RMS_HALF_TID, &|_| ConstValues::Borrowed(&RMS_HALF));
 
     // fp8 W8A8 activation-quant clamp consts — E4M3 bounds ±448 plus 1/448 for
-    // the `qfp8ch` per-token amax→a_scale. Bound unconditionally: the per-step
-    // refill skips them on a dense bundle where they are not placed. (Unbound
-    // was the "clamp consts never bound ⇒ garbage quant" gap.)
-    out.push((sd::FP8_POS448_TID, ConstValues::Borrowed(&FP8_POS448)));
-    out.push((sd::FP8_NEG448_TID, ConstValues::Borrowed(&FP8_NEG448)));
-    out.push((sd::FP8_INV448_TID, ConstValues::Borrowed(&FP8_INV448)));
+    // the `qfp8ch` per-token amax→a_scale, placed iff the tape has an fp8 matmul.
+    push(sd::FP8_POS448_TID, &|_| ConstValues::Borrowed(&FP8_POS448));
+    push(sd::FP8_NEG448_TID, &|_| ConstValues::Borrowed(&FP8_NEG448));
+    push(sd::FP8_INV448_TID, &|_| ConstValues::Borrowed(&FP8_INV448));
 
-    // Multi-row rmsnorm only: at rows == 1 the reduce is a plain reduce-MAX and
-    // neither constant is read (a decode bundle still PLACES `RMS_INVCOLS`,
-    // which is why this asks the row count and not the placement).
-    let reductions = env.rows > 1;
-    if reductions {
-        // 1/hidden — the mq>1 sum-based amax pre-scale/un-scale (reduce-MAX is
-        // unusable on a multi-row tensor, so amax = sum|x| via a multi-row SUM).
-        out.push((sd::RMS_INVCOLS_TID, ConstValues::Borrowed(env.rms_invcols)));
-    }
-    // ⛔ BOTH REDUCE CONSTS ARE GATED THE SAME WAY, not just RMS_INVCOLS.
-    // `ONES_REDUCE` and `RMS_INVCOLS` belong to the SAME fact — this bundle
-    // takes the multi-row reduce path — so gating them differently would let a
-    // decode bundle bind one and not the other. Decode is rows==1 and takes
-    // neither; that was the previous behaviour and it is now one condition
-    // rather than two omissions.
-    if reductions && env.uses_ones_reduce {
-        // Bind the FULL baked placement length: the fp8-prefill L2 amax enlarges
-        // ONES to cover down_proj (K = intermediate > hidden), and binding only
-        // one stick per hidden column leaves the tail rows reading adjacent
-        // seg0 consts. The stick is Fp16's own (the ladder's derivation), never
-        // a spelled 64.
-        let len = match env.ones_reduce_len {
-            Some(len) => len.get(),
-            None => h * FP16_ELEMS_PER_STICK as usize,
-        };
-        out.push((sd::ONES_REDUCE_TID, ConstValues::Fill { value: 1.0, len }));
-    }
-    if env.uses_identity {
-        // ⭐ ONE IDENTITY PER ATTENTION CLASS, BUILT AT LOAD. A reserved seg0 tid has no
-        // RetileDescriptor, so the host fill IS the device layout, and each class's table is
-        // consumed as that class's `[hd_c, hd_c]` matmul KERNEL — staged through the SAME
-        // `stage_kernel_table` the emission's addressing law comes from. One table per DISTINCT
-        // attention head dim because a hybrid model's single max-hd placement holding a base-hd
-        // table zeroes the wide class's upper lanes (the gemma-4 defect, dump-proven).
-        for (class, &hd) in env.attn_class_hds.iter().enumerate() {
-            let table = stage_kernel_table(hd as usize, |i, j| if i == j { 1.0 } else { 0.0 });
-            out.push((sd::identity_class_tid(class), ConstValues::Owned(table)));
-        }
+    // 1/hidden — the mq>1 sum-based amax pre-scale/un-scale (reduce-MAX is
+    // unusable on a multi-row tensor, so amax = sum|x| via a multi-row SUM). A
+    // one-row bundle places it beside `RMS_HALF` and never reads it.
+    push(sd::RMS_INVCOLS_TID, &|_| {
+        ConstValues::Borrowed(env.rms_invcols)
+    });
+    // The FULL baked placement: the fp8-prefill L2 amax enlarges ONES to cover
+    // down_proj (K = intermediate > hidden), and binding only one stick per
+    // hidden column leaves the tail rows reading adjacent seg0 consts.
+    push(sd::ONES_REDUCE_TID, &|p| ConstValues::Fill {
+        value: 1.0,
+        len: span(p),
+    });
+    // ⭐ ONE IDENTITY PER ATTENTION CLASS, BUILT AT LOAD. A reserved seg0 tid has no
+    // RetileDescriptor, so the host fill IS the device layout, and each class's table is
+    // consumed as that class's `[hd_c, hd_c]` matmul KERNEL — staged through the SAME
+    // `stage_kernel_table` the emission's addressing law comes from. One table per DISTINCT
+    // attention head dim because a hybrid model's single max-hd placement holding a base-hd
+    // table zeroes the wide class's upper lanes (the gemma-4 defect, dump-proven).
+    for (class, &hd) in env.attn_class_hds.iter().enumerate() {
+        push(sd::identity_class_tid(class), &|_| {
+            ConstValues::Owned(
+                stage_kernel_table(hd as usize, |i, j| if i == j { 1.0 } else { 0.0 }).into(),
+            )
+        });
     }
 
     // Zeros for new_k/new_v's PADDING rows [mq..mq_pad), which the emitter
     // clears via a real copy from this tensor.
-    out.push((
-        sd::ATTN_ZERO_TID,
-        ConstValues::Fill {
-            value: 0.0,
-            len: env.mq_pad * hd,
-        },
-    ));
+    push(sd::ATTN_ZERO_TID, &|p| ConstValues::Fill {
+        value: 0.0,
+        len: span(p),
+    });
 
-    if hd >= 2 {
-        // One rope-P per rope class, built at load from the Kani-proven `rope_p_entry` and staged
-        // through the kernel layout. Only a one-stick head's rope reads a table; one table per
-        // class, never a composite.
-        for (class, &hd_c) in env.rope_class_hds.iter().enumerate() {
-            if hd_c < 2 {
-                continue;
-            }
-            let table = stage_kernel_table(hd_c as usize, |inn, o| {
-                rope_p_entry(hd_c as usize, inn, o) as f32
-            });
-            out.push((sd::rope_p_class_tid(class), ConstValues::Owned(table)));
+    // One rope-P per rope class, built at load from the Kani-proven `rope_p_entry` and staged
+    // through the kernel layout. Only a one-stick head's rope reads a table; one table per
+    // class, never a composite.
+    for (class, &hd_c) in env.rope_class_hds.iter().enumerate() {
+        if hd_c < 2 {
+            continue;
         }
+        push(sd::rope_p_class_tid(class), &|_| {
+            ConstValues::Owned(
+                stage_kernel_table(hd_c as usize, |inn, o| {
+                    rope_p_entry(hd_c as usize, inn, o) as f32
+                })
+                .into(),
+            )
+        });
     }
 
     // granite ScalarMul multipliers: `t{scalarmul_scale_tid(i)} = [scale_i]`, a
@@ -2858,156 +2843,16 @@ pub fn synthetic_constants(env: &ConstantEnv) -> Vec<(u32, ConstValues)> {
     for i in 0..env.scalarmul_scales.len() {
         // A SUBSLICE of the emitted scales, not a copy of one: the layout already carries this
         // array as a `static`, and a `[1,1]` const is one element of it.
-        out.push((
-            sd::scalarmul_scale_tid(i),
-            ConstValues::Borrowed(&env.scalarmul_scales[i..=i]),
-        ));
+        push(sd::scalarmul_scale_tid(i), &|_| {
+            ConstValues::Borrowed(&env.scalarmul_scales[i..=i])
+        });
     }
 
     out
 }
 
-// ── THE CONSTANTS, AS TAPE STEPS ────────────────────────────────────────────
-
-/// One `ToDevice` operand per constant, in bind order.
-///
-/// Split from [`constant_steps`] so the steps can BORROW this: a step's operand
-/// list is a slice, and the caller owns the storage. That is the same shape the
-/// generated form takes, where both are `static`.
-pub fn constant_operands(
-    consts: &[(u32, ConstValues)],
-) -> Vec<scratchy_subtile::host_tape::Operand> {
-    use scratchy_subtile::host_tape::{Operand, TensorId, Transfer};
-    consts
-        .iter()
-        .map(|(tid, _)| Operand {
-            tensor: TensorId(*tid),
-            // A constant is produced on the HOST and read by the device, so it
-            // goes up. This is the `ToDevice`-output case — the one the first
-            // cut of the player could not express.
-            transfer: Transfer::ToDevice,
-        })
-        .collect()
-}
-
-/// The constants as a tape: one HOST step per constant (it is computed, not
-/// read from a device), each uploading its own output.
-///
-/// ⛔ `KernelId(i)` INDEXES THE CONSTANT LIST. A constant IS a kernel — a tiny
-/// CPU one that fills a buffer — so it needs no new step kind, exactly as a
-/// weight load needs none. The launcher's `host_call(KernelId(i))` produces
-/// `consts[i]`, and the `ToDevice` output then uploads it.
-pub fn constant_steps(
-    ops: &[scratchy_subtile::host_tape::Operand],
-) -> Vec<scratchy_subtile::host_tape::Step<'_>> {
-    use scratchy_subtile::host_tape::{KernelId, Site, Step};
-    (0..ops.len())
-        .map(|i| Step {
-            kernel: KernelId(i as u32),
-            site: Site::Host,
-            inputs: &[],
-            outputs: &ops[i..i + 1],
-        })
-        .collect()
-}
-
-/// The launcher that turns tape steps into the `acts` list a SuperDSC step
-/// binds — spyre's `h2d`, for constants.
-///
-/// ⛔ IT STAGES, THEN UPLOADS, rather than looking the value up on `h2d`. The
-/// shortcut (have `h2d` find the constant by tid and skip `host_call`) would
-/// work and would be shorter, but it would model a host kernel as doing
-/// nothing, and the whole claim being tested is that a constant IS a kernel
-/// whose output happens to go up. Staging keeps the two halves distinct, and
-/// the tid assertion below then actually checks that the step's kernel and its
-/// operand agree — a check the shortcut cannot make because it has no second
-/// opinion to compare against.
-pub struct ActsLauncher<'a> {
-    consts: &'a [(u32, ConstValues)],
-    staged: Option<(u32, &'a ConstValues)>,
-    /// The binds, in play order — handed to `run_step` verbatim.
-    pub acts: Vec<Bind>,
-}
-
-/// A tape step named a kernel and an operand that disagree.
-#[derive(Debug)]
-pub struct LaunchError(pub String);
-
-impl<'a> ActsLauncher<'a> {
-    pub fn new(consts: &'a [(u32, ConstValues)]) -> Self {
-        Self {
-            consts,
-            staged: None,
-            acts: Vec::with_capacity(consts.len()),
-        }
-    }
-}
-
-impl scratchy_subtile::host_tape::Launcher for ActsLauncher<'_> {
-    type Error = LaunchError;
-
-    fn host_call(&mut self, k: scratchy_subtile::host_tape::KernelId) -> Result<(), Self::Error> {
-        let c = self
-            .consts
-            .get(k.0 as usize)
-            .ok_or_else(|| LaunchError(format!("no constant kernel {}", k.0)))?;
-        self.staged = Some((c.0, &c.1));
-        Ok(())
-    }
-
-    fn h2d(&mut self, t: scratchy_subtile::host_tape::TensorId) -> Result<(), Self::Error> {
-        let (tid, vals) = self
-            .staged
-            .take()
-            .ok_or_else(|| LaunchError(format!("h2d t{} with nothing staged", t.0)))?;
-        // The step's OPERAND and its KERNEL must name the same tensor. They are
-        // built from one list so they agree by construction — which is exactly
-        // why checking is cheap and why a future generated tape, where they
-        // come from different emission sites, gets the check for free.
-        if tid != t.0 {
-            return Err(LaunchError(format!(
-                "step uploads t{} but its kernel produced t{tid}",
-                t.0
-            )));
-        }
-        self.acts.push((bundle::PlaceId::Act(tid), vals.to_cow()));
-        Ok(())
-    }
-
-    fn d2h(&mut self, t: scratchy_subtile::host_tape::TensorId) -> Result<(), Self::Error> {
-        Err(LaunchError(format!(
-            "d2h t{} — the constant tape reads nothing back",
-            t.0
-        )))
-    }
-
-    fn launch(&mut self, k: scratchy_subtile::host_tape::KernelId) -> Result<(), Self::Error> {
-        Err(LaunchError(format!(
-            "launch {} — the constant tape has no device step",
-            k.0
-        )))
-    }
-}
-
-/// Play the constant tape and return the binds, in order.
-///
-/// This is what the per-forward binder calls instead of pushing
-/// [`synthetic_constants`] directly. Same tids, same values, same order —
-/// pinned by `playing_the_constant_tape_matches_synthetic_constants`.
-pub fn constant_acts(env: &ConstantEnv) -> Result<Vec<Bind>, LaunchError> {
-    let consts = synthetic_constants(env);
-    let ops = constant_operands(&consts);
-    let steps = constant_steps(&ops);
-    let mut l = ActsLauncher::new(&consts);
-    scratchy_subtile::host_tape::play(
-        &scratchy_subtile::host_tape::HostTape { steps: &steps },
-        &mut l,
-    )?;
-    Ok(l.acts)
-}
-
 #[cfg(test)]
-mod constant_tape_tests {
+mod constant_tests {
     use super::*;
 
     /// ⭐⭐⭐ A CAPACITY CANNOT BE PASSED WHERE A LAUNCH'S ROWS ARE WANTED. That is the whole
@@ -3036,39 +2881,31 @@ mod constant_tape_tests {
         assert!(StagedRows::of_launch(0).is_none());
     }
 
-    use scratchy_subtile::host_tape::{HostTape, KernelId, Launcher, TensorId, play};
+    use crate::lower_subtile_tape_to_superdsc as sd;
+    use bundle::{BundleLayout, FlitOffset, PlaceId, Placement};
 
-    #[derive(Default)]
-    struct Trace(Vec<String>);
-    impl Launcher for Trace {
-        type Error = ();
-        fn h2d(&mut self, t: TensorId) -> Result<(), ()> {
-            self.0.push(format!("h2d {}", t.0));
-            Ok(())
-        }
-        fn d2h(&mut self, t: TensorId) -> Result<(), ()> {
-            self.0.push(format!("d2h {}", t.0));
-            Ok(())
-        }
-        fn launch(&mut self, k: KernelId) -> Result<(), ()> {
-            self.0.push(format!("launch {}", k.0));
-            Ok(())
-        }
-        fn host_call(&mut self, k: KernelId) -> Result<(), ()> {
-            self.0.push(format!("host {}", k.0));
-            Ok(())
+    /// A layout that places exactly `tids`, each its own `size` bytes.
+    fn placing(tids: &[(u32, u64)]) -> BundleLayout<'static> {
+        BundleLayout {
+            places: tids
+                .iter()
+                .map(|&(tid, size)| Placement {
+                    id: PlaceId::Act(tid),
+                    segment: 0,
+                    bank: 0,
+                    offset: FlitOffset::mint(0),
+                    size,
+                    is_logits: false,
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            ..BundleLayout::default()
         }
     }
 
-    fn env(rows: usize) -> ConstantEnv {
+    fn env<'l>(layout: &'l BundleLayout<'_>) -> ConstantEnv<'l> {
         ConstantEnv {
-            hidden: 2048,
-            head_dim: 64,
-            mq_pad: 64,
-            uses_ones_reduce: true,
-            ones_reduce_len: None,
-            uses_identity: true,
-            rows,
+            layout,
             scalarmul_scales: &[1.5, 2.5],
             // A uniform-model class set: one rope class, one attention class, both the base 64 —
             // which resolves to the class-0 sentinels `ROPE_P_TID`/`IDENTITY_TID`, exactly what a
@@ -3079,77 +2916,100 @@ mod constant_tape_tests {
         }
     }
 
-    /// ⭐ THE EQUIVALENCE THAT MAKES THE PORT SAFE: playing the constant tape
-    /// visits exactly the tids `synthetic_constants` produces, in exactly that
-    /// order. The live binder pushes that list directly today; this proves the
-    /// tape formulation is the same sequence before anything is rewired.
-    ///
-    /// Run for BOTH row regimes, because the set differs between them (the two
-    /// reduce constants are multi-row only) — an equivalence that only held for
-    /// decode would hide precisely the drift this work is removing.
+    /// Every synthetic constant of [`env`]'s model, in the list's order.
+    fn every_constant() -> Vec<u32> {
+        vec![
+            sd::RMS_HALF_TID,
+            sd::FP8_POS448_TID,
+            sd::FP8_NEG448_TID,
+            sd::FP8_INV448_TID,
+            sd::RMS_INVCOLS_TID,
+            sd::ONES_REDUCE_TID,
+            sd::identity_class_tid(0),
+            sd::ATTN_ZERO_TID,
+            sd::rope_p_class_tid(0),
+            sd::scalarmul_scale_tid(0),
+            sd::scalarmul_scale_tid(1),
+        ]
+    }
+
+    fn ids(layout: &BundleLayout<'_>) -> Vec<u32> {
+        synthetic_constants(&env(layout))
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    /// ⭐ THE PLACEMENT IS THE SET. A bundle that placed every constant binds every one, in the
+    /// list's order; a dense bundle (no fp8 clamps, no reduce ones) binds the rest and only the
+    /// rest; a bundle that placed none binds none — so every boot bind names a placement.
     #[test]
-    fn playing_the_constant_tape_matches_synthetic_constants() {
-        for rows in [1usize, 64] {
-            let consts = synthetic_constants(&env(rows));
-            let ops = constant_operands(&consts);
-            let steps = constant_steps(&ops);
+    fn a_constant_binds_exactly_when_its_bundle_placed_it() {
+        let stick = 2 * FP16_ELEMS_PER_STICK as u64;
+        let all = every_constant();
+        let full = placing(&all.iter().map(|&t| (t, stick)).collect::<Vec<_>>());
+        assert_eq!(ids(&full), all);
 
-            let mut t = Trace::default();
-            play(&HostTape { steps: &steps }, &mut t).expect("plays");
+        let dropped = [
+            sd::FP8_POS448_TID,
+            sd::FP8_NEG448_TID,
+            sd::FP8_INV448_TID,
+            sd::ONES_REDUCE_TID,
+        ];
+        let dense: Vec<u32> = all
+            .iter()
+            .copied()
+            .filter(|t| !dropped.contains(t))
+            .collect();
+        let dense_layout = placing(&dense.iter().map(|&t| (t, stick)).collect::<Vec<_>>());
+        assert_eq!(ids(&dense_layout), dense);
 
-            // Every constant is: run its host kernel, then upload it.
-            let want: Vec<String> = consts
-                .iter()
-                .enumerate()
-                .flat_map(|(i, (tid, _))| [format!("host {i}"), format!("h2d {tid}")])
-                .collect();
-            assert_eq!(
-                t.0, want,
-                "rows={rows}: the tape must visit the same constants, in the same order, \
-                 as the list the live binder pushes"
+        assert!(ids(&BundleLayout::default()).is_empty());
+    }
+
+    /// ⭐ A FILL SPANS ITS OWN PLACEMENT — `ONES_REDUCE`'s enlarged one and `ATTN_ZERO`'s, each
+    /// `size / 2` fp16 elements of its one value: the bake decided the extent, and nothing about a
+    /// launch reaches it.
+    #[test]
+    fn a_fill_spans_its_own_placement() {
+        let (ones, zero) = (3 * 4096u64, 64 * 128 * 2);
+        let layout = placing(&[(sd::ONES_REDUCE_TID, ones), (sd::ATTN_ZERO_TID, zero)]);
+        let consts = synthetic_constants(&env(&layout));
+        assert_eq!(consts.len(), 2);
+        for (tid, v) in consts {
+            let (bytes, value) = if tid == sd::ONES_REDUCE_TID {
+                (ones, 1.0)
+            } else {
+                (zero, 0.0)
+            };
+            assert_eq!(v.len() as u64 * 2, bytes, "t{tid} spans its placement");
+            assert!(
+                v.to_vec().iter().all(|&x| x == value),
+                "t{tid} is all {value}"
             );
         }
     }
 
-    /// ⭐ THE FUNCTION THE WORKER ACTUALLY CALLS, locked against the list it
-    /// replaced. `playing_the_constant_tape_matches_synthetic_constants` pins
-    /// the TRACE; this pins the RESULT — the `(name, values)` pairs handed to
-    /// `run_step` — so the wired path cannot drift from the direct one.
+    /// ⭐ A CONSTANT'S BOOT BYTES ARE ITS VALUES NARROWED. The session's boot sends
+    /// [`ConstValues::card_image`]; every arm — a fill included — is the one-pass f32→SEN of its
+    /// values, bit for bit.
     #[test]
-    fn constant_acts_equals_pushing_the_list_directly() {
-        for rows in [1usize, 64] {
-            let want: Vec<Bind> = synthetic_constants(&env(rows))
-                .into_iter()
-                .map(|(tid, v)| (bundle::PlaceId::Act(tid), v.to_cow()))
-                .collect();
-            let got = constant_acts(&env(rows)).expect("plays");
-            assert_eq!(got.len(), want.len(), "rows={rows}: same number of binds");
-            for (g, w) in got.iter().zip(&want) {
-                assert_eq!(g.0, w.0, "rows={rows}: same bind name, same order");
-                assert_eq!(g.1, w.1, "rows={rows}: same values for {}", g.0);
-            }
-        }
-    }
-
-    /// The row regimes really do differ, so the test above is not vacuously
-    /// comparing two identical lists. Multi-row adds `RMS_INVCOLS` and
-    /// `ONES_REDUCE`; decode has neither.
-    #[test]
-    fn the_multi_row_regime_adds_exactly_the_two_reduce_constants() {
-        use crate::lower_subtile_tape_to_superdsc as sd;
-        let ids = |rows| -> Vec<u32> {
-            synthetic_constants(&env(rows))
-                .into_iter()
-                .map(|(t, _)| t)
-                .collect()
-        };
-        let (one, many) = (ids(1), ids(64));
-        let extra: Vec<u32> = many.iter().filter(|t| !one.contains(t)).copied().collect();
-        assert_eq!(
-            extra,
-            vec![sd::RMS_INVCOLS_TID, sd::ONES_REDUCE_TID],
-            "multi-row adds the reduce pair and nothing else"
+    fn a_constants_boot_bytes_are_its_values_narrowed() {
+        use crate::sen_convert::f32_to_sen_bytes;
+        let stick = 2 * FP16_ELEMS_PER_STICK as u64;
+        let full = placing(
+            &every_constant()
+                .iter()
+                .map(|&t| (t, stick))
+                .collect::<Vec<_>>(),
         );
+        for (tid, v) in synthetic_constants(&env(&full)) {
+            let boot = v.card_image().expect("a constant's image maps");
+            let vals = v.to_vec();
+            let mut step = vec![0u8; vals.len() * 2];
+            f32_to_sen_bytes(&vals, &mut step);
+            assert_eq!(&boot[..], &step[..], "t{tid}");
+        }
     }
 
     /// ⭐ THE PER-CLASS BIND — a hybrid class set binds one P and one identity PER CLASS, at that
@@ -3158,12 +3018,17 @@ mod constant_tape_tests {
     /// tables are built HERE (a 512² literal table would be 262k f32 of expansion).
     #[test]
     fn a_hybrid_class_set_binds_one_table_per_class_at_its_own_tid() {
-        use crate::lower_subtile_tape_to_superdsc as sd;
         use ktir_superdsc::sdsc_abstract::{rope_p_entry, stage_kernel_table};
-        let mut env = env(1);
+        let layout = placing(
+            &[0, 1]
+                .into_iter()
+                .flat_map(|c| [sd::rope_p_class_tid(c), sd::identity_class_tid(c)])
+                .map(|t| (t, 128 * 128 * 2))
+                .collect::<Vec<_>>(),
+        );
+        let mut env = env(&layout);
         env.rope_class_hds = &[128, 64];
         env.attn_class_hds = &[128, 64];
-        env.uses_identity = true;
         let consts = synthetic_constants(&env);
         let get = |tid: u32| {
             consts
