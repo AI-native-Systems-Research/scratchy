@@ -127,6 +127,18 @@ pub fn scored_in(c: &TaskCell, buckets: Buckets, at: usize) -> usize {
         .count()
 }
 
+/// A cell's accuracy in bucket `at` of `buckets`, in percent: its right answers there over its
+/// scored requests there ([`rights_in`], [`scored_in`]). What a summary square's tooltip gives
+/// each side, and what the accuracy plot spreads; None where none was scored, and for a cell
+/// whose answers are forced to one length, which marks every answer wrong and is never scored.
+pub fn percent_right_in(c: &TaskCell, buckets: Buckets, at: usize) -> Option<f64> {
+    if c.timed_answers {
+        return None;
+    }
+    let scored = scored_in(c, buckets, at);
+    (scored > 0).then(|| 100.0 * rights_in(c, buckets, at) as f64 / scored as f64)
+}
+
 fn values(c: &TaskCell, timing: RequestTiming) -> Option<&[Option<f64>]> {
     match timing {
         RequestTiming::Ttft => c.ttfts_ms.as_deref(),

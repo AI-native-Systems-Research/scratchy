@@ -3456,6 +3456,15 @@ mod tests {
             .unwrap_or_else(|| panic!("no {workload} cell at {users} users"))
     }
 
+    /// Scores a cell's requests, every prompt in MuSiQue's first bucket, the `k`th right where
+    /// `right(k)` is: its answers its own, so each users count is one square of the summary map.
+    fn score(c: &mut super::data::TaskCell, right: impl Fn(usize) -> bool) {
+        let n = c.ttfts_ms.as_ref().map_or(0, Vec::len);
+        c.timed_answers = false;
+        c.prompt_tokens = Some(vec![Some(2000); n]);
+        c.task_right = Some((0..n).map(|k| Some(right(k))).collect());
+    }
+
     #[test]
     fn a_dataset_cells_requests_read_from_its_run_file() {
         use super::data::RequestTiming;
@@ -3731,15 +3740,19 @@ mod tests {
             "18 J a right answer x 500 ms against 10 x 1000"
         );
         // Both maps, both users counts: every square says its half of answers
-        // right, one chip a side in its series colour.
+        // right, one chip a side in its series colour. The maps alone: the accuracy view's grid
+        // under them carries the same chips.
+        let maps = &html[..html
+            .find("<strong>MuSiQue accuracy</strong>")
+            .expect("the accuracy view")];
         assert_eq!(
-            html.matches("#6929c4, #8a3ffc); color: #fff\">50%</span>")
+            maps.matches("#6929c4, #8a3ffc); color: #fff\">50%</span>")
                 .count(),
             8,
             "every scored square's ours, half right"
         );
         assert_eq!(
-            html.matches("#005d5d, #007d79); color: #fff\">50%</span>")
+            maps.matches("#005d5d, #007d79); color: #fff\">50%</span>")
                 .count(),
             8,
             "every scored square's theirs, half right"
@@ -3748,7 +3761,7 @@ mod tests {
         let html = shape(&mut runs, true, true);
         assert!(html.contains("answers forced to a length, so not scored"));
         // No joules a request: nothing to multiply each request's time by, so no
-        // Energy-Delay Product square, and it says so (the Raw Performance map still compares
+        // EDP per right answer square, and it says so (the Raw Performance map still compares
         // the times).
         let html = shape(&mut runs, false, false);
         assert!(html.contains("a side kept no joules a request"));
@@ -3811,8 +3824,8 @@ mod tests {
         let mut runs = fixtures(&[REQUESTS_FIXTURE]);
         let html = shape(&mut runs, true);
         let pe = &html[..html
-            .find("id=\"rag-summary-energy-delay-product-scale\"")
-            .expect("the Energy-Delay Product map")];
+            .find("id=\"rag-summary-edp-per-right-answer-scale\"")
+            .expect("the EDP per right answer map")];
         assert!(
             pe.contains("EDP ×8.00 in favor of") && pe.contains(">scratchy</span>"),
             "TPOT × decode joules a token, 0.5 against 4"
@@ -3919,7 +3932,7 @@ mod tests {
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         let map = &html[..html
-            .find("id=\"rag-summary-energy-delay-product-scale\"")
+            .find("id=\"rag-summary-edp-per-right-answer-scale\"")
             .expect("the summary map")];
         assert!(map.contains(">Sliding window<"), "the class, as a column");
         assert!(!map.contains(">granite-4.2-3b<"), "not a column of its own");
@@ -3994,9 +4007,9 @@ mod tests {
         }
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        // The summary's first map, Energy-Delay Product: one model's squares, 4 rows by 4 buckets.
+        // The summary's first map, EDP per right answer: one model's squares, 4 rows by 4 buckets.
         let map = &html[..html
-            .find("id=\"rag-summary-energy-delay-product-scale\"")
+            .find("id=\"rag-summary-edp-per-right-answer-scale\"")
             .expect("the summary map")];
         assert_eq!(
             map.matches("width: 2.25rem; height: 2.25rem").count(),
@@ -4081,22 +4094,26 @@ mod tests {
         assert!(!rag.contains("max-width: 24rem"));
     }
 
-    /// MuSiQue's accuracy is its own table under the summary, a row a model and engine, the
-    /// rival's beside scratchy's, held-back ones saying why; the timing tables carry no
-    /// accuracy, so a timed row has no column it can never fill.
+    /// MuSiQue's accuracy sits under the summary: a box an engine from its lowest square to its
+    /// highest, its median beside it, the rival's beside scratchy's, every square's two percents
+    /// folded under it; the timing tables carry no accuracy, so a timed row has no column it can
+    /// never fill.
     #[test]
-    fn musique_accuracy_is_a_table_of_its_own() {
+    fn musique_accuracy_is_a_box_an_engine_under_the_summary() {
         let mut runs = fixtures(&[REQUESTS_FIXTURE]);
         let m = &mut runs[0].models[0];
-        let cell = |acc: f64, capped: u32| -> super::data::TaskCell {
-            serde_json::from_value(serde_json::json!({"workload": "rag-accuracy", "conc": 4,
-                "completed": 400, "num_tasks": 400, "accuracy": acc,
-                "capped_answers": capped, "median_ttft_ms": 4000.0,
-                "accuracy_by_group": {"2": 0.3, "3": 0.2, "4": 0.1}}))
-            .unwrap()
-        };
-        m.tasks.as_mut().unwrap().push(cell(0.25, 10));
-        m.tasks_omlx.as_mut().unwrap().push(cell(0.1, 331));
+        // scratchy: half right at 1 user, all at 2, none at 4; oMLX a quarter right at each.
+        for c in (m.tasks.iter_mut().flatten()).filter(|c| c.workload == "rag") {
+            let conc = c.conc;
+            score(c, |k| match conc {
+                1 => k % 2 == 0,
+                2 => true,
+                _ => false,
+            });
+        }
+        for c in (m.tasks_omlx.iter_mut().flatten()).filter(|c| c.workload == "rag") {
+            score(c, |k| k % 4 == 0);
+        }
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         let at = |t: &str| html.find(t).unwrap_or_else(|| panic!("no {t}"));
@@ -4104,28 +4121,20 @@ mod tests {
             at("<strong>MuSiQue accuracy</strong>") < at("rag-latency-machine"),
             "in the summary"
         );
-        assert!(html.contains("25% ±4.2"), "scratchy's, with its range");
-        assert!(html.contains("2-hop 30%, 3-hop 20%, 4-hop 10%"));
         assert!(
-            html.contains("10% ±2.9"),
-            "oMLX's, 331 of its 400 answers cut off, shown all the same"
+            html.contains("<strong>50%</strong> (0–100%)"),
+            "scratchy's median, lowest and highest square"
         );
-        // Above the table, a plot: scratchy's dot over its range, oMLX's reason on its own line.
-        assert!(html.contains("Each dot is an engine"), "the plot's note");
-        assert!(!html.contains("cut off:"), "no mark is held back");
-        assert!(html.contains("left: 25.00%"), "scratchy's dot at its 25%");
+        assert!(html.contains("<strong>25%</strong> (25–25%)"), "oMLX's");
         assert!(
-            at("Each dot is an engine") < at("Table view"),
-            "the table folded under it"
+            at("Each box is one engine") < at("Each square&#39;s accuracy"),
+            "the squares folded under it"
         );
         assert!(
             !html.contains("timed, not scored"),
             "no accuracy column on timed rows"
         );
-        assert!(
-            !html.contains(">J/right answer<")
-                || at(">J/right answer<") < at("rag-latency-machine")
-        );
+        assert!(!html.contains(">J/right answer<"));
     }
 
     /// The latency switch sets the 1-user bubble charts' axes only: each curve under load is
@@ -4850,8 +4859,8 @@ mod tests {
         }
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        // A map a scale, Energy-Delay Product and Raw Performance, a tab each, each its own ratio scale.
-        for scale in ["energy-delay-product", "raw-performance"] {
+        // A map a scale, EDP per right answer and Raw Performance, a tab each, each its own ratio scale.
+        for scale in ["edp-per-right-answer", "raw-performance"] {
             assert!(
                 html.contains(&format!("id=\"rag-summary-{scale}-scale\"")),
                 "its own ratio scale: {scale}"
@@ -4951,7 +4960,7 @@ mod tests {
     }
 
     /// A dataset's accuracy cell is no dataset of its own: the page lists no section for it. Its
-    /// result is a row of MuSiQue's detail table, not a line under the summary map too.
+    /// result is a row of MuSiQue's detail table, not a line or a box under the summary map.
     #[test]
     fn the_accuracy_cell_is_musiques_not_a_section() {
         let mut runs = fixtures(&[REQUESTS_FIXTURE]);
@@ -4977,30 +4986,28 @@ mod tests {
             html.contains(">MuSiQue, scored<"),
             "its row in the timing table"
         );
+        // The accuracy view spreads the summary map's squares, and the accuracy cell is none of
+        // them: with the map's cells timed, there is no box to draw.
         assert!(
-            html.contains("<strong>MuSiQue accuracy</strong>"),
-            "its own table"
-        );
-        assert!(
-            html.contains("48% ±4.9") && html.contains("45% ±4.9"),
-            "both engines' rows"
+            !html.contains("<strong>MuSiQue accuracy</strong>"),
+            "no box from the accuracy cell"
         );
     }
 
     /// MuSiQue's 1-user cell answers on its own, for the decode it times; above 1 user its
-    /// answers are forced (#1208). Each row says which, the section is plain "MuSiQue", and the
-    /// 1-user cell's handful of scored tasks is no accuracy row: the accuracy cell's are.
+    /// answers are forced (#1208). Each row says which, the section is plain "MuSiQue", and only
+    /// the 1-user cell's scored answers are a square of the accuracy box: a forced cell's are not.
     #[test]
-    fn musiques_one_user_cell_is_named_natural_and_is_no_accuracy_row() {
+    fn musiques_one_user_cell_is_named_natural_and_its_square_alone_is_scored() {
         let mut runs = fixtures(&[REQUESTS_FIXTURE]);
         let tasks = runs[0].models[0].tasks.as_mut().unwrap();
         for c in tasks
             .iter_mut()
             .filter(|c| c.workload == "rag" && c.conc == 1)
         {
-            c.timed_answers = false;
             c.accuracy = Some(0.375);
             c.num_tasks = Some(8);
+            score(c, |k| k < 3);
         }
         tasks.push(
             serde_json::from_value(serde_json::json!({
@@ -5021,15 +5028,15 @@ mod tests {
             !html.contains("MuSiQue, timed multi-document"),
             "the section is MuSiQue's, not its timed cells'"
         );
-        assert!(html.contains("48% ±4.9"), "the accuracy cell's row");
+        // Its 3 of 8 right is the one square: the timed rows above 1 user are none.
         assert!(
-            !html.contains("38%"),
-            "the 1-user cell is no accuracy row or dot"
+            html.contains("<strong>38%</strong> (38–38%)"),
+            "the 1-user cell's square alone"
         );
     }
 
     /// MuSiQue's accuracy cell keeps its timings as a row of the detail table, beside the cells
-    /// at each users count, and its accuracy, by hop count, in the accuracy table.
+    /// at each users count, and its requests' energy, right answers and wrong, in what they cost.
     #[test]
     fn musiques_accuracy_cell_is_a_row_of_its_table() {
         let mut runs = fixtures(&[REQUESTS_FIXTURE]);
@@ -5038,6 +5045,7 @@ mod tests {
             "accuracy": 0.48, "capped_answers": 0,
             "median_ttft_ms": 4000.0, "median_e2el_ms": 7500.0, "mean_output_tokens": 23.0,
             "accuracy_by_group": {"2": 0.53, "3": 0.46, "4": 0.38},
+            "task_right": [true, false, false, false], "task_joules": [20.0, 30.0, 25.0, 900.0],
         }))
         .unwrap();
         runs[0].models[0].tasks.as_mut().unwrap().push(cell);
@@ -5048,12 +5056,11 @@ mod tests {
             html.contains(">MuSiQue, timed<"),
             "a timed row named for what it is"
         );
-        assert!(html.contains("48% ±4.9"), "its accuracy and range");
-        assert!(html.contains("2-hop 53%, 3-hop 46%, 4-hop 38%"));
-        // Its columns say what they are: accuracy, and energy a right answer.
-        assert!(html.contains(">accuracy<"), "the accuracy column");
-        assert!(html.contains(">J/right answer<"), "energy a right answer");
-        assert!(!html.contains(">right<"), "a column read as a direction");
+        // Its requests' joules are what its answers cost, right and wrong apart; each outcome
+        // says what it is.
+        assert!(html.contains("What answers cost"), "the energy boxes");
+        assert!(html.contains(">right answers<") && html.contains(">wrong answers<"));
+        assert!(!html.contains(">right<"), "an outcome read as a direction");
     }
 
     /// A dataset's section is three tabs (Summary, Latency distributions, Over time), each its own
@@ -5545,7 +5552,8 @@ mod tests {
     }
 
     /// Every MuSiQue cell drawn from a share of the dev set is timed and scored alike (#994): each
-    /// users count's accuracy is a row of the accuracy table, and a row of its plot.
+    /// users count is a square of its engine's accuracy box and of the grid under it, and a row
+    /// of what its answers cost.
     #[test]
     fn every_shared_musique_cell_is_an_accuracy_row() {
         let mut runs = fixtures(&[REQUESTS_FIXTURE]);
@@ -5561,16 +5569,29 @@ mod tests {
                 c.task_share = Some(format!("{k}/3"));
                 c.accuracy = Some(base + 0.01 * f64::from(k));
                 c.num_tasks = Some(100);
+                // A quarter right a share on scratchy (25, 50, 75%), its rival a quarter less.
+                let n = c.ttfts_ms.as_ref().map_or(0, Vec::len);
+                let rights = n * k as usize / 4 - if base < 0.4 { n / 4 } else { 0 };
+                score(c, |j| j < rights);
+                c.task_joules = Some(vec![Some(10.0); n]);
             }
         }
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines, &[]));
-        for a in ["41% ±", "42% ±", "43% ±", "31% ±", "32% ±", "33% ±"] {
-            assert!(html.contains(a), "{a}");
+        assert!(
+            html.contains("<strong>50%</strong> (25–75%)"),
+            "scratchy's box over its three users counts' squares"
+        );
+        assert!(html.contains("<strong>25%</strong> (0–50%)"), "its rival's");
+        for chip in ["25%", "50%", "75%"] {
+            assert!(
+                html.contains(&format!("#6929c4, #8a3ffc); color: #fff\">{chip}</span>")),
+                "a grid square a users count: {chip}"
+            );
         }
         assert!(
             html.contains("Apple M3 Pro, 1 user<"),
-            "a plot row a users count"
+            "an energy row a users count"
         );
         assert!(html.contains("Apple M3 Pro, 4 users<"));
     }
