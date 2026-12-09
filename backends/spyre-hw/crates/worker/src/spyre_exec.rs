@@ -39,6 +39,22 @@ pub(crate) fn solo_step_is_decode(
     num_scheduled == 1 && num_computed + 1 >= prompt_len
 }
 
+/// ⭐ THE DECODE BATCH'S HOST LISTS, KEPT ACROSS STEPS — the live rows in slot order, their pages,
+/// seeds, draws and sequences, and the set of requests the batch took. Each is refilled from empty
+/// every step (a row's pages into the row's own buffer), its borrowing lists lent at the step's
+/// borrows ([`relend`](scratchy_target_spyre::host_buf::relend)), so a decode step allocates
+/// none of them once a batch as wide has run.
+#[cfg(feature = "spyre-hw")]
+#[derive(Default)]
+pub(crate) struct DecodeScratch {
+    ids: Vec<(RequestId, usize)>,
+    blocks: Vec<Vec<scratchy_target_spyre::paged_step::PoolPage>>,
+    toks: Vec<usize>,
+    draws: Vec<Option<&'static SampledDraw>>,
+    seqs: Vec<scratchy_target_spyre::paged_step::BatchSeq<'static>>,
+    batched: std::collections::HashSet<RequestId>,
+}
+
 impl Worker for SpyreWorker {
     /// The Spyre worker applies no grammar.
     fn set_grammar_vocab(
@@ -332,7 +348,7 @@ impl Worker for SpyreWorker {
                     .collect::<ExecutorResult<_>>()?;
                 let blocks = input_batch
                     .block_table(nr.req_id)
-                    .map(scratchy_target_spyre::paged_step::request_pages)
+                    .map(|t| scratchy_target_spyre::paged_step::request_pages(t).collect())
                     .unwrap_or_default();
                 wave.push(PackedTail {
                     id: nr.req_id,
@@ -432,7 +448,7 @@ impl Worker for SpyreWorker {
                 .collect::<ExecutorResult<_>>()?;
             let blocks = input_batch
                 .block_table(id)
-                .map(scratchy_target_spyre::paged_step::request_pages)
+                .map(|t| scratchy_target_spyre::paged_step::request_pages(t).collect())
                 .unwrap_or_default();
             let draw = requests.get(&id).expect("checked contains_key").draw;
             wave.push(PackedTail {
@@ -542,27 +558,37 @@ impl Worker for SpyreWorker {
         // holding) the per-request path below did; a DECODE step never takes either — one request
         // is the W=1 OWNER here, and a live count past the widest rung refuses below.
         #[cfg(feature = "spyre-hw")]
-        let mut batched: std::collections::HashSet<RequestId> = std::collections::HashSet::new();
+        let DecodeScratch {
+            ids: decode_ids,
+            blocks,
+            toks,
+            draws: draws_buf,
+            seqs: seqs_buf,
+            batched,
+        } = &mut self.decode_scratch;
+        #[cfg(feature = "spyre-hw")]
+        batched.clear();
         #[cfg(feature = "spyre-hw")]
         {
-            let mut decode_ids: Vec<(RequestId, usize)> = cr
-                .req_ids
-                .iter()
-                .enumerate()
-                .filter(|&(i, id)| {
-                    cr.num_computed_tokens.get(i).is_some()
-                        && solo_step_is_decode(
-                            scheduler_output
-                                .num_scheduled_tokens
-                                .get(id)
-                                .copied()
-                                .unwrap_or(0),
-                            cr.num_computed_tokens[i] as usize,
-                            input_batch.prompt_len(*id),
-                        )
-                })
-                .map(|(i, &id)| (id, cr.num_computed_tokens[i] as usize))
-                .collect();
+            decode_ids.clear();
+            decode_ids.extend(
+                cr.req_ids
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, id)| {
+                        cr.num_computed_tokens.get(i).is_some()
+                            && solo_step_is_decode(
+                                scheduler_output
+                                    .num_scheduled_tokens
+                                    .get(id)
+                                    .copied()
+                                    .unwrap_or(0),
+                                cr.num_computed_tokens[i] as usize,
+                                input_batch.prompt_len(*id),
+                            )
+                    })
+                    .map(|(i, &id)| (id, cr.num_computed_tokens[i] as usize)),
+            );
             // The join rows ride after the cached decoders — a deterministic seat
             // order is all the churn law needs; the fresh row's seed is its prompt's
             // final token either way.
@@ -646,15 +672,19 @@ impl Worker for SpyreWorker {
                 // `token_at` is its prompt's final token, a continuing row's is the pick the drain
                 // just wrote into the pool. Churn is a SCHEDULER fact, known before submit — the
                 // host never waits on a card result to learn it.
-                let seating_now: Vec<RequestId> = decode_ids.iter().map(|&(id, _)| id).collect();
+                let seating_now = || decode_ids.iter().map(|&(id, _)| id);
                 let churned = match &self.seating {
                     None => true,
                     Some((last_rung, last_ids)) => {
-                        *last_rung != ri || last_ids.as_slice() != seating_now.as_slice()
+                        *last_rung != ri || !last_ids.iter().copied().eq(seating_now())
                     }
                 };
-                self.seating = Some((ri, seating_now));
                 if churned {
+                    // The new seating, laid into the stored one's own buffer.
+                    let (rung, ids) = self.seating.get_or_insert_with(|| (ri, Vec::new()));
+                    *rung = ri;
+                    ids.clear();
+                    ids.extend(seating_now());
                     while let Some(infl) = self.in_flight.pop_front() {
                         scratchy_serving_worker::step_segs::record_drain(
                             scratchy_serving_worker::step_segs::DrainSite::Churn,
@@ -681,25 +711,24 @@ impl Worker for SpyreWorker {
                 // this step decodes — its token count before the step. The paged step's tables are
                 // built from exactly these; a padding slot writes the null slot and is read by
                 // nobody.
-                let blocks: Vec<Vec<scratchy_target_spyre::paged_step::PoolPage>> = decode_ids
-                    .iter()
-                    .map(|&(id, _)| {
-                        input_batch
-                            .block_table(id)
-                            .map(scratchy_target_spyre::paged_step::request_pages)
-                            .unwrap_or_default()
-                    })
-                    .collect();
+                blocks.resize_with(decode_ids.len(), Vec::new);
+                for (pages, &(id, _)) in blocks.iter_mut().zip(decode_ids.iter()) {
+                    pages.clear();
+                    if let Some(table) = input_batch.block_table(id) {
+                        pages.extend(scratchy_target_spyre::paged_step::request_pages(table));
+                    }
+                }
                 // ⭐⭐⭐ THE TOKEN IS READ ONLY ON A CHURNED SEATING. A stable step's seeds are the
                 // card's own ChainStage writes — `token_at` here would be the PREVIOUS step's
                 // pick, uncollected, and reading it is exactly the fence the seed law deletes. On
                 // churn the drain above has already collected, so `token_at(id, start)` answers:
                 // a FRESH row's prompt-final token, or a continuing row's just-collected pick.
-                let mut toks: Vec<usize> = Vec::with_capacity(decode_ids.len());
+                toks.clear();
                 // ⭐ THE LIVE ROWS' DRAWS, one per live slot, in slot order, so a law can never
                 // describe another request's row.
-                let mut draws: Vec<Option<&SampledDraw>> = Vec::with_capacity(decode_ids.len());
-                for &(id, start) in &decode_ids {
+                let mut draws: Vec<Option<&SampledDraw>> =
+                    scratchy_target_spyre::host_buf::relend(std::mem::take(draws_buf));
+                for &(id, start) in decode_ids.iter() {
                     let req = requests
                         .get(&id)
                         .ok_or_else(|| werr(format!("unknown cached req {id}")))?;
@@ -711,16 +740,14 @@ impl Worker for SpyreWorker {
                         toks.push(tok);
                     }
                 }
-                let seqs_in: Vec<scratchy_target_spyre::paged_step::BatchSeq<'_>> = decode_ids
-                    .iter()
-                    .zip(&blocks)
-                    .map(
-                        |((_, start), b)| scratchy_target_spyre::paged_step::BatchSeq {
-                            blocks: b,
-                            pos: *start,
-                        },
-                    )
-                    .collect();
+                let mut seqs_in: Vec<scratchy_target_spyre::paged_step::BatchSeq<'_>> =
+                    scratchy_target_spyre::host_buf::relend(std::mem::take(seqs_buf));
+                seqs_in.extend(decode_ids.iter().zip(blocks.iter()).map(|((_, start), b)| {
+                    scratchy_target_spyre::paged_step::BatchSeq {
+                        blocks: b,
+                        pos: *start,
+                    }
+                }));
                 // Every decode rung is a decode batch (`batched_decode_head_major`), the W=1 seat
                 // one sequence of it: spyre-inference's sequence buckets start at 1.
                 let rows_in = LaunchRows::Batch { seqs: &seqs_in };
@@ -739,13 +766,15 @@ impl Worker for SpyreWorker {
                     seqs,
                     SamplerLaws {
                         seeds: if churned {
-                            ktir_superdsc::sdsc_abstract::SeedSource::Host(&toks)
+                            ktir_superdsc::sdsc_abstract::SeedSource::Host(toks.as_slice())
                         } else {
                             ktir_superdsc::sdsc_abstract::SeedSource::OnCard
                         },
                         laws: SeatLaws::Batch { draws: &draws },
                     },
                 )?;
+                *draws_buf = scratchy_target_spyre::host_buf::relend(draws);
+                *seqs_buf = scratchy_target_spyre::host_buf::relend(seqs_in);
                 // ⭐ #32 (c4) — THE STEP IS SUBMITTED; its collect is QUEUED, not run.
                 // Everything the drain needs rides in `InFlightStep` — the seat it
                 // was submitted on, and per live row, in `decode_ids` order, the
@@ -786,7 +815,7 @@ impl Worker for SpyreWorker {
                         owed: crate::card::exec::Owed::Decode { rows: laid },
                     },
                 );
-                for &(id, _start) in &decode_ids {
+                for &(id, _start) in decode_ids.iter() {
                     batched.insert(id);
                 }
             }

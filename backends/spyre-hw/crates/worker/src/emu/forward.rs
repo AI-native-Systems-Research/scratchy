@@ -45,9 +45,9 @@ pub(crate) fn forward_chunk(
     // the request whose prefix a cache hit shares), and this forward's write scatters positions
     // `start..start + n` into them; the paged step below checks the grant reaches that far.
     // The block table as pool pages — the one mapping (`paged_step::request_pages`).
-    let blocks = tokens
+    let blocks: Vec<_> = tokens
         .block_table(id)
-        .map(scratchy_target_spyre::paged_step::request_pages)
+        .map(|t| scratchy_target_spyre::paged_step::request_pages(t).collect())
         .unwrap_or_default();
     // The number of activation ROWS the bound buffers carry: the baked `m_cap`. Each forward fills
     // n <= m_cap real rows; the remaining pad rows REPLICATE the last real token (see the staging

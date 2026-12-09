@@ -83,6 +83,9 @@ pub struct SpyreWorker {
     /// step (everything churns).
     #[cfg(feature = "spyre-hw")]
     pub(crate) seating: Option<(crate::spyre_types::RungId, Vec<RequestId>)>,
+    /// The decode batch's host lists, kept across steps ([`crate::spyre_exec::DecodeScratch`]).
+    #[cfg(feature = "spyre-hw")]
+    pub(crate) decode_scratch: crate::spyre_exec::DecodeScratch,
     /// ⭐ THE HOST'S PER-REQUEST BLOCK TABLE, IN THE STRUCT THE ENGINE ALREADY DEFINES FOR IT.
     ///
     /// `InputBatch` (`crates/serving/engine/src/input_batch.rs`) is backend-neutral and is what the GPU target
@@ -118,6 +121,8 @@ impl SpyreWorker {
             drain_door: None,
             #[cfg(feature = "spyre-hw")]
             seating: None,
+            #[cfg(feature = "spyre-hw")]
+            decode_scratch: Default::default(),
             input_batch: scratchy_serving_engine::input_batch::InputBatch::new(),
             declared_context: None,
             // Matches the CLI's own `--gpu-memory-utilization` default; `declare_workload` overwrites

@@ -10,6 +10,7 @@ use crate::spyre_types::SuperDscSession;
 use crate::spyre_types::*;
 use crate::spyre_worker::*;
 use scratchy_serving_worker::error::ExecutorResult;
+use scratchy_target_spyre::host_buf::relend;
 #[cfg(feature = "spyre-hw")]
 use scratchy_target_spyre::paged_step::{BatchSeq, StepRows};
 #[cfg(not(feature = "spyre-hw"))]
@@ -523,6 +524,42 @@ pub(crate) struct SamplerLaws<'a> {
     pub(crate) laws: SeatLaws<'a>,
 }
 
+/// ⭐ A LAUNCH'S HOST BUFFERS, KEPT ACROSS LAUNCHES — every list [`run_card_launch`] gathers a
+/// step in: the classes' paged steps and card tables, the rows' tokens and positions, the forward
+/// tape and its operands, the launcher's binds and the seat's laws. Each is lent to one launch at
+/// that launch's borrows ([`relend`]) and handed back empty, so a launch allocates none of them
+/// once a launch as wide has run.
+#[derive(Default)]
+pub(crate) struct LaunchScratch {
+    paged: Vec<scratchy_target_spyre::wiring::PagedStep>,
+    card: Vec<scratchy_target_spyre::paged_step::CardSources<'static>>,
+    /// Each class's table lists from the launch before, emptied
+    /// ([`scratchy_target_spyre::paged_step::CardSources::emptied`]) for the next decode batch.
+    card_lists: Vec<scratchy_target_spyre::paged_step::CardSources<'static>>,
+    tokens: Vec<usize>,
+    positions: Vec<u32>,
+    steps: Vec<scratchy_target_spyre::forward_tape::ForwardStep>,
+    ops: Vec<scratchy_subtile::host_tape::Operand>,
+    tape: Vec<scratchy_subtile::host_tape::Step<'static>>,
+    tables: Vec<(
+        scratchy_target_spyre::bundle_code::PlaceId,
+        scratchy_target_spyre::forward_tape::HostTable<'static>,
+    )>,
+    /// The rotary tables' frequency rows, handed back for the next launch's
+    /// ([`scratchy_target_spyre::forward_tape::HostTable::into_spare`]).
+    freqs: Vec<Vec<f32>>,
+    acts_i32: Vec<(
+        scratchy_target_spyre::bundle_code::PlaceId,
+        &'static dyn scratchy_target_spyre::forward_tape::WordTable,
+    )>,
+    seeds: Vec<(
+        scratchy_target_spyre::bundle_code::PlaceId,
+        scratchy_target_spyre::forward_tape::ChainSeed,
+    )>,
+    card_owned_sticks: Vec<scratchy_target_spyre::bundle_code::PlaceId>,
+    laws: Vec<RowLaw<'static>>,
+}
+
 /// ⭐ ONE CARD LAUNCH ON THE PAGED STEP — the forward tape at the rung's `width` rows, the step's
 /// tables for the body that runs, and the minted sampler's seat; then the launch.
 ///
@@ -597,57 +634,72 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     let staging = |e: scratchy_target_spyre::paged_step::PagedStepError| {
         werr(format!("card launch at {seq_pos}: paged step: {e}"))
     };
-    let staged: Vec<(
-        scratchy_target_spyre::wiring::PagedStep,
-        scratchy_target_spyre::paged_step::CardSources<'_>,
-    )> = b
-        .wiring
-        .paged
-        .iter()
-        .map(|p| p.step)
-        .zip(walks)
-        .map(|(s, rung)| -> ExecutorResult<_> {
-            Ok(match &rows_in {
-                // One request's list: a sequence launch is one request today — the packing that
-                // widens this list is the concurrent-prefill rung's own step, not this front's.
-                LaunchRows::Sequence { blocks, rows } => {
-                    let step = s.on_sequence_body(width, rung.walk);
-                    let card = scratchy_target_spyre::paged_step::card_step_sources(
-                        &step,
-                        &[scratchy_target_spyre::paged_step::RequestStep {
-                            blocks,
-                            rows: *rows,
-                        }],
-                    )
+    // The launch's buffers, each lent at this launch's borrows and handed back below.
+    let LaunchScratch {
+        paged: paged_buf,
+        card: card_buf,
+        card_lists,
+        tokens: tokens_buf,
+        positions: positions_buf,
+        steps: steps_buf,
+        ops: ops_buf,
+        tape: tape_buf,
+        tables: tables_buf,
+        freqs: freqs_buf,
+        acts_i32: acts_buf,
+        seeds: seeds_buf,
+        card_owned_sticks: sticks_buf,
+        laws: laws_buf,
+    } = &mut step_stage.scratch;
+    let mut paged = std::mem::take(paged_buf);
+    paged.clear();
+    let mut card: Vec<scratchy_target_spyre::paged_step::CardSources<'_>> =
+        relend(std::mem::take(card_buf));
+    for (s, rung) in b.wiring.paged.iter().map(|p| p.step).zip(walks) {
+        // The class's lists from the launch before — every class takes one and hands one back,
+        // so the spares stay one per class; a sequence launch's stager builds its own.
+        let lists = card_lists.pop().unwrap_or_default();
+        let (step, sources) = match &rows_in {
+            // One request's list: a sequence launch is one request today — the packing that
+            // widens this list is the concurrent-prefill rung's own step, not this front's.
+            LaunchRows::Sequence { blocks, rows } => {
+                let step = s.on_sequence_body(width, rung.walk);
+                let card = scratchy_target_spyre::paged_step::card_step_sources(
+                    &step,
+                    &[scratchy_target_spyre::paged_step::RequestStep {
+                        blocks,
+                        rows: *rows,
+                    }],
+                )
+                .map_err(staging)?;
+                (*step, card)
+            }
+            LaunchRows::Batch { seqs } => {
+                let step = s.on_batch_body(width, rung.walk);
+                let card =
+                    scratchy_target_spyre::paged_step::card_batch_sources(&step, seqs, lists)
+                        .map_err(staging)?;
+                (*step, card)
+            }
+            // ⭐ THE WAVE'S OWN STEPS, one window per request — `card_step_sources` stages
+            // each request's three tables at its window's own tids and the empty slots past
+            // the live ones as no request's.
+            LaunchRows::Packed { steps, .. } => {
+                let step = s.on_body_packed(rung.walk);
+                let card = scratchy_target_spyre::paged_step::card_step_sources(&step, steps)
                     .map_err(staging)?;
-                    (*step, card)
-                }
-                LaunchRows::Batch { seqs } => {
-                    let step = s.on_batch_body(width, rung.walk);
-                    let card = scratchy_target_spyre::paged_step::card_batch_sources(&step, seqs)
-                        .map_err(staging)?;
-                    (*step, card)
-                }
-                // ⭐ THE WAVE'S OWN STEPS, one window per request — `card_step_sources` stages
-                // each request's three tables at its window's own tids and the empty slots past
-                // the live ones as no request's.
-                LaunchRows::Packed { steps, .. } => {
-                    let step = s.on_body_packed(rung.walk);
-                    let card = scratchy_target_spyre::paged_step::card_step_sources(&step, steps)
-                        .map_err(staging)?;
-                    (*step, card)
-                }
-            })
-        })
-        .collect::<ExecutorResult<_>>()?;
-    let (steps, card): (
-        Vec<scratchy_target_spyre::wiring::PagedStep>,
-        Vec<scratchy_target_spyre::paged_step::CardSources<'_>>,
-    ) = staged.into_iter().unzip();
+                (*step, card)
+            }
+        };
+        paged.push(step);
+        card.push(sources);
+    }
     // ⭐ ONE TOKEN PER BOUND ROW — a pad row takes its live row's (`LaunchRows::live_of`). An
     // `OnCard` launch binds none: its seeds are the card's own ChainStage writes, which only a
     // decode-phase bundle's tape reads.
-    let tokens: Vec<usize> = match seeds {
+    let mut tokens = std::mem::take(tokens_buf);
+    tokens.clear();
+    match seeds {
         ktir_superdsc::sdsc_abstract::SeedSource::Host(t) => {
             if t.len() != live {
                 return Err(werr(format!(
@@ -655,7 +707,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
                     t.len()
                 )));
             }
-            (0..mq).map(|r| t[rows_in.live_of(r)]).collect()
+            tokens.extend((0..mq).map(|r| t[rows_in.live_of(r)]));
         }
         ktir_superdsc::sdsc_abstract::SeedSource::OnCard => {
             if matches!(
@@ -667,15 +719,16 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
                      token is a host fact and the EmbedRow push reads it",
                 ));
             }
-            Vec::new()
         }
-    };
+    }
     for &tok in &tokens {
         if tok >= vocab {
             return Err(werr(format!("card launch: token {tok} >= vocab {vocab}")));
         }
     }
-    let positions: Vec<u32> = (0..mq).map(|r| rows_in.pos(r) as u32).collect();
+    let mut positions = std::mem::take(positions_buf);
+    positions.clear();
+    positions.extend((0..mq).map(|r| rows_in.pos(r) as u32));
     // Whole fp16 sticks — the pool's own `POOL_STICK` (the emitter's own pad law), never a
     // literal 64.
     let stick = ktir_superdsc::sdsc_abstract::POOL_STICK as usize;
@@ -689,7 +742,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     let shape = b.wiring.forward_shape_within(
         scratchy_target_spyre::wiring::RowCapacity::of_baked_rung(width),
         launch_rows,
-        steps,
+        paged,
     );
     let inputs = scratchy_target_spyre::forward_tape::ForwardInputs {
         hidden: h,
@@ -706,18 +759,30 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         stick_major: true,
         paged: Some(card.as_slice()),
     };
-    let fsteps = shape.steps();
-    let fops = scratchy_target_spyre::forward_tape::operands(&fsteps);
-    let ftape = scratchy_target_spyre::forward_tape::tape_steps(&fsteps, &fops);
+    let mut fsteps = std::mem::take(steps_buf);
+    fsteps.clear();
+    fsteps.extend(shape.steps());
+    let mut fops = std::mem::take(ops_buf);
+    fops.clear();
+    fops.extend(scratchy_target_spyre::forward_tape::operands(&fsteps));
+    let mut ftape: Vec<scratchy_subtile::host_tape::Step<'_>> = relend(std::mem::take(tape_buf));
+    ftape.extend(scratchy_target_spyre::forward_tape::tape_steps(
+        &fsteps, &fops,
+    ));
+    let mut seeds_lent = std::mem::take(seeds_buf);
+    seeds_lent.clear();
+    let mut sticks_lent = std::mem::take(sticks_buf);
+    sticks_lent.clear();
     let mut launcher = ForwardLauncher {
         shape: &shape,
         steps: &fsteps,
         inputs: &inputs,
         staged: None,
-        tables: Vec::new(),
-        acts_i32: Vec::new(),
-        seeds: Vec::new(),
-        card_owned_sticks: Vec::new(),
+        tables: relend(std::mem::take(tables_buf)),
+        freqs: std::mem::take(freqs_buf),
+        acts_i32: relend(std::mem::take(acts_buf)),
+        seeds: seeds_lent,
+        card_owned_sticks: sticks_lent,
         launched: false,
     };
     scratchy_subtile::host_tape::play(
@@ -734,9 +799,11 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     for id in &launcher.card_owned_sticks {
         pf.hand_to_card(*id);
     }
-    let tables = launcher.tables;
+    let mut tables = launcher.tables;
+    *freqs_buf = launcher.freqs;
     let mut acts_i32 = launcher.acts_i32;
     let seeds = launcher.seeds;
+    *sticks_buf = launcher.card_owned_sticks;
     // ⭐ EVERY LAUNCH OF A BUNDLE THAT MINTS THE DRAW BINDS ITS SAMPLER SEAT, every row of it,
     // before anything runs — a [`Forwards`] launch included. Its suffix is skipped, but the
     // seat's five sources are placed in this bundle all the same, and the launch's completeness
@@ -752,25 +819,31 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     // (seat, width) pair as its binding (the pair is `Copy`, so the staging block below reads the
     // same one).
     let end_seat = E::seat((seat, seat_width));
-    let laws: Vec<RowLaw<'_>> = match (seat_laws, &rows_in) {
+    let mut laws: Vec<RowLaw<'_>> = relend(std::mem::take(laws_buf));
+    match (seat_laws, &rows_in) {
         // A PROMPT CHUNK: one request, row `r` at its own position, a pad row clamped to the
         // last real one (the consumed pick is the last baked row's, so the pad row carries the
         // draw the last real row would).
-        (SeatLaws::Prompt { draw }, LaunchRows::Sequence { rows, .. }) => (0..seat_width.get())
-            .map(|r| RowLaw {
+        (SeatLaws::Prompt { draw }, LaunchRows::Sequence { rows, .. }) => {
+            laws.extend((0..seat_width.get()).map(|r| RowLaw {
                 draw,
                 step: rows.pos(r) as u32,
-            })
-            .collect(),
+            }))
+        }
         // A DECODE: live row `s` runs its own request's draw at its own position, and a pad row
         // runs live 0's ([`pad_law_of`]).
-        (SeatLaws::Batch { draws }, LaunchRows::Batch { .. }) => {
-            batch_seat_laws(draws, live, |s| rows_in.pos(s) as u32, seat_width.get())?
-        }
+        (SeatLaws::Batch { draws }, LaunchRows::Batch { .. }) => batch_seat_laws(
+            &mut laws,
+            draws,
+            live,
+            |s| rows_in.pos(s) as u32,
+            seat_width.get(),
+        )?,
         // ⭐ A WAVE OF TAILS: seat row `r` is request `r`'s folded answer row — its law is
         // request `r`'s draw at request `r`'s LAST position, and a pad seat row (an empty
         // window's answer) runs live 0's, the pad clamp.
         (SeatLaws::Packed { draws }, LaunchRows::Packed { steps, .. }) => batch_seat_laws(
+            &mut laws,
             draws,
             steps.len(),
             |s| (steps[s].rows.end() - 1) as u32,
@@ -862,9 +935,26 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     let stage = t_stage.elapsed();
     let t_submit = std::time::Instant::now();
     let (bind, step) = pf
-        .submit_bound(step_stage, &binds, mq, seq_pos, form)
+        .submit_bound(&mut step_stage.slots, &binds, mq, seq_pos, form)
         .map_err(|e| werr(format!("superdsc submit (mq={mq}, at={seq_pos}): {e}")))?;
     let t_doorbell = std::time::Instant::now();
+    // The launch's buffers, handed back for the next launch — the borrowers first.
+    freqs_buf.extend(tables.drain(..).filter_map(|(_, t)| t.into_spare()));
+    *tables_buf = relend(tables);
+    *acts_buf = relend(acts_i32);
+    *seeds_buf = seeds;
+    *laws_buf = relend(laws);
+    *tape_buf = relend(ftape);
+    *ops_buf = fops;
+    *steps_buf = fsteps;
+    card_lists.extend(
+        card.drain(..)
+            .map(scratchy_target_spyre::paged_step::CardSources::emptied),
+    );
+    *card_buf = relend(card);
+    *tokens_buf = tokens;
+    *positions_buf = positions;
+    *paged_buf = shape.paged;
     let door = t_doorbell.duration_since(t_submit);
     let (out, defer) = E::defer(pf, end_seat, b, vocab, kind, step)?;
     match kind {
@@ -922,6 +1012,8 @@ pub(crate) struct ForwardLauncher<'a> {
         scratchy_target_spyre::bundle_code::PlaceId,
         scratchy_target_spyre::forward_tape::HostTable<'a>,
     )>,
+    /// The frequency rows earlier launches' rotary tables handed back, for this launch's.
+    pub(crate) freqs: Vec<Vec<f32>>,
     /// ⭐ RAW LE 32-bit binds — the paged step's index tables (borrowed from the step's own
     /// tables) and the sampler seat's words. Kept apart from [`Self::tables`] because they need a
     /// DIFFERENT shadow write: a value is written in the card's fp16, an index must be copied
@@ -992,8 +1084,12 @@ impl scratchy_subtile::host_tape::Launcher for ForwardLauncher<'_> {
             self.staged = None;
             return Ok(());
         }
-        let staged =
-            scratchy_target_spyre::forward_tape::kernel_values(step, self.shape, self.inputs)?;
+        let staged = scratchy_target_spyre::forward_tape::kernel_values(
+            step,
+            self.shape,
+            self.inputs,
+            &mut self.freqs,
+        )?;
         self.staged = Some((step.tensor, staged));
         Ok(())
     }
@@ -1066,13 +1162,14 @@ fn pad_law_of<'a>(live0: &RowLaw<'a>) -> RowLaw<'a> {
 /// live slot `s` of the `live` runs its request's draw at that request's own
 /// position (`pos(s)`), and a padding slot runs live 0's ([`pad_law_of`]).
 /// Extracted from the staging arm so the pad clamp is pinnable without a
-/// launch.
+/// launch. The laws are laid into `laws`, the launch's own buffer, from empty.
 fn batch_seat_laws<'a>(
+    laws: &mut Vec<RowLaw<'a>>,
     draws: &[Option<&'a SampledDraw>],
     live: usize,
     pos: impl Fn(usize) -> u32,
     seat_rows: usize,
-) -> ExecutorResult<Vec<RowLaw<'a>>> {
+) -> ExecutorResult<()> {
     if draws.len() != live || draws.len() > seat_rows {
         return Err(werr(format!(
             "card launch: {} seat law(s) for {live} live row(s) in a {seat_rows}-row seat — one \
@@ -1080,7 +1177,7 @@ fn batch_seat_laws<'a>(
             draws.len(),
         )));
     }
-    let mut laws: Vec<RowLaw<'_>> = Vec::with_capacity(seat_rows);
+    laws.clear();
     for s in 0..seat_rows {
         match draws.get(s) {
             Some(&draw) => laws.push(RowLaw { draw, step: pos(s) }),
@@ -1095,7 +1192,7 @@ fn batch_seat_laws<'a>(
             }),
         }
     }
-    Ok(laws)
+    Ok(())
 }
 
 /// ⭐ THE SEAT LAWS ONE LAUNCH RUNS ITS ROWS UNDER — the three shapes a caller
@@ -1571,9 +1668,9 @@ pub(crate) fn superdsc_forward_chunk(
     // ⭐ THE REQUEST'S KV BLOCKS — the scheduler's grant, read out of the one store it was installed
     // in, as pool pages. Its pages already hold the keys of positions `0..start` (this request's
     // earlier chunks, or the request whose prefix a cache hit shares).
-    let blocks = tokens
+    let blocks: Vec<_> = tokens
         .block_table(id)
-        .map(scratchy_target_spyre::paged_step::request_pages)
+        .map(|t| scratchy_target_spyre::paged_step::request_pages(t).collect())
         .unwrap_or_default();
     let end = start + n;
     let mut pos = start;
@@ -1918,7 +2015,8 @@ mod pad_clamp_tests {
             })
             .collect();
         let draws: Vec<Option<&SampledDraw>> = owned.iter().map(Some).collect();
-        let laws = batch_seat_laws(&draws, positions.len(), |s| positions[s], 4)
+        let mut laws = Vec::new();
+        batch_seat_laws(&mut laws, &draws, positions.len(), |s| positions[s], 4)
             .expect("the full laws lay");
         assert_eq!(laws.len(), 4);
         for (s, row) in laws.iter().enumerate() {
@@ -1934,7 +2032,8 @@ mod pad_clamp_tests {
     fn a_greedy_live_0_clamps_its_pads_to_greedy() {
         let seat = seat_of(4);
         let draws: [Option<&SampledDraw>; 2] = [None, None];
-        let laws = batch_seat_laws(&draws, TWO_OF_FOUR.len(), |s| TWO_OF_FOUR[s], 4)
+        let mut laws = Vec::new();
+        batch_seat_laws(&mut laws, &draws, TWO_OF_FOUR.len(), |s| TWO_OF_FOUR[s], 4)
             .expect("the greedy laws lay");
         // The law itself: pads 2 and 3 carry live 0's law — greedy, at live
         // 0's own step salt (the word the gate's 0 makes inert).
@@ -1954,7 +2053,8 @@ mod pad_clamp_tests {
         // Live 0 sampled, live 1 greedy: the pads clamp LIVE 0'S law, not the
         // last live row's and not the greedy one.
         let draws: [Option<&SampledDraw>; 2] = [Some(&draw), None];
-        let laws = batch_seat_laws(&draws, TWO_OF_FOUR.len(), |s| TWO_OF_FOUR[s], 4)
+        let mut laws = Vec::new();
+        batch_seat_laws(&mut laws, &draws, TWO_OF_FOUR.len(), |s| TWO_OF_FOUR[s], 4)
             .expect("the sampled laws lay");
         for r in [2usize, 3] {
             let pad = laws[r]
@@ -2003,9 +2103,9 @@ mod pad_clamp_tests {
             paged: Vec::new(),
             phase: scratchy_target_spyre::forward_tape::ForwardPhase::Decode { chain },
         };
-        let steps = shape.steps();
-        let ops = operands(&steps);
-        let ftape = tape_steps(&steps, &ops);
+        let steps: Vec<_> = shape.steps().collect();
+        let ops: Vec<_> = operands(&steps).collect();
+        let ftape: Vec<_> = tape_steps(&steps, &ops).collect();
 
         // (the hand-off list, whether the seeds staged, and the tape's own launch flag)
         // The zero-row table — the same constructor every table takes, over zero bytes:
@@ -2031,6 +2131,7 @@ mod pad_clamp_tests {
                 inputs: &inputs,
                 staged: None,
                 tables: Vec::new(),
+                freqs: Vec::new(),
                 acts_i32: Vec::new(),
                 seeds: Vec::new(),
                 card_owned_sticks: Vec::new(),

@@ -193,10 +193,14 @@ pub struct ForwardInputs<'a> {
 /// ⭐ THIS IS THE WHOLE PER-MODEL FORWARD, and it does not touch a session — which is why it
 /// lives in the target crate rather than the worker. The worker's launcher is left with h2d,
 /// launch and readback.
+///
+/// `spare` holds the frequency rows earlier launches' rotary tables handed back
+/// ([`HostTable::into_spare`]); a rotary table takes one before it allocates.
 pub fn kernel_values<'a>(
     step: &ForwardStep,
     shape: &ForwardShape,
     inp: &ForwardInputs<'a>,
+    spare: &mut Vec<Vec<f32>>,
 ) -> Result<Staged<'a>, String> {
     // ⭐ NO `head_dim`/`rope_theta` HERE ANY MORE. The rotary kernels read BOTH
     // off each source's own `RotaryKind` — a hybrid-attention arch (gemma-4)
@@ -342,7 +346,7 @@ pub fn kernel_values<'a>(
                 layout: layout(w as usize),
                 positions: inp.positions,
                 kind,
-                freqs: crate::manifest::RopeFreqs::of(kind),
+                freqs: crate::manifest::RopeFreqs::of_in(kind, spare.pop().unwrap_or_default()),
                 want_cos,
                 table,
             }))
@@ -409,6 +413,16 @@ pub trait CardTable: Sync {
 /// stack. Minted only by [`kernel_values`]; a step's tables are a list of these, so staging one
 /// allocates nothing.
 pub struct HostTable<'a>(Table<'a>);
+
+impl HostTable<'_> {
+    /// A rotary table's frequency row, handed back for a later launch's [`kernel_values`].
+    pub fn into_spare(self) -> Option<Vec<f32>> {
+        match self.0 {
+            Table::Rotary(r) => Some(r.freqs.into_buf()),
+            Table::Embed(_) | Table::Mask(_) => None,
+        }
+    }
+}
 
 enum Table<'a> {
     Embed(EmbedRows<'a>),
@@ -695,62 +709,47 @@ pub enum ForwardPhase {
 impl ForwardShape {
     /// The steps, in play order: host kernels fill their operands, then the
     /// device program runs, then the logits come back.
-    pub fn steps(&self) -> Vec<ForwardStep> {
-        let mut v = Vec::new();
-        match self.phase {
+    ///
+    /// An iterator: a launch gathers it into the buffer the launches before it grew, and a walk of
+    /// it builds nothing.
+    pub fn steps(&self) -> impl Iterator<Item = ForwardStep> + '_ {
+        let step = |kernel, tid| ForwardStep {
+            kernel,
+            tensor: PlaceId::Act(tid),
+        };
+        let head = match self.phase {
             // ⭐ THE CHAIN REPLACES THE EMBED ROW PUSH — the device's own
             // EmbedRowGather reads the row out of the persistent sticks, so the
             // host's one contribution is the sticks' seed (the decompose of the
             // token this step feeds). Two steps, one per stick, both before
             // everything else the row used to precede.
-            ForwardPhase::Decode { chain } => {
-                v.push(ForwardStep {
-                    kernel: ForwardKernel::ChainSeed,
-                    tensor: PlaceId::Act(chain.s_src),
-                });
-                v.push(ForwardStep {
-                    kernel: ForwardKernel::ChainSeed,
-                    tensor: PlaceId::Act(chain.l_src),
-                });
-            }
+            ForwardPhase::Decode { chain } => [
+                Some(step(ForwardKernel::ChainSeed, chain.s_src)),
+                Some(step(ForwardKernel::ChainSeed, chain.l_src)),
+            ],
             // ⭐ PREFILL'S OWN HEAD — the chunk's token rows, gathered on the
             // host: prefill's input staging is this gather and nothing else.
-            ForwardPhase::Prefill => v.push(ForwardStep {
-                kernel: ForwardKernel::EmbedRow,
-                tensor: PlaceId::Act(self.embed_src),
-            }),
-        }
-        for (i, &(t, ..)) in self.cos_srcs.iter().enumerate() {
-            v.push(ForwardStep {
-                kernel: ForwardKernel::Cos(i),
-                tensor: PlaceId::Act(t),
-            });
-        }
-        for (i, &(t, ..)) in self.sin_srcs.iter().enumerate() {
-            v.push(ForwardStep {
-                kernel: ForwardKernel::Sin(i),
-                tensor: PlaceId::Act(t),
-            });
-        }
+            ForwardPhase::Prefill => [Some(step(ForwardKernel::EmbedRow, self.embed_src)), None],
+        };
+        let cos = (self.cos_srcs.iter().enumerate())
+            .map(move |(i, &(t, ..))| step(ForwardKernel::Cos(i), t));
+        let sin = (self.sin_srcs.iter().enumerate())
+            .map(move |(i, &(t, ..))| step(ForwardKernel::Sin(i), t));
         // ⭐ THE PAGED STEPS' TABLES — a step each, the ones their card placements stage every
         // step, one set per attention class. See [`ForwardShape::paged`] for why the condition is
         // the wiring and not a caller's opinion, and [`kernel_values`] for why a forward with no
         // KV blocks is a refusal rather than a buffer.
-        for p in &self.paged {
-            for (tid, seat, _) in p.card_placements() {
-                if seat == crate::wiring::CardSeat::Step {
-                    v.push(ForwardStep {
-                        kernel: ForwardKernel::Paged,
-                        tensor: PlaceId::Act(tid),
-                    });
-                }
-            }
-        }
-        v.push(ForwardStep {
-            kernel: ForwardKernel::Decode,
-            tensor: PlaceId::Act(u32::MAX),
-        });
-        v
+        let paged = self
+            .paged
+            .iter()
+            .flat_map(|p| p.card_placements())
+            .filter(|&(_, seat, _)| seat == crate::wiring::CardSeat::Step)
+            .map(move |(tid, ..)| step(ForwardKernel::Paged, tid));
+        (head.into_iter().flatten())
+            .chain(cos)
+            .chain(sin)
+            .chain(paged)
+            .chain(std::iter::once(step(ForwardKernel::Decode, u32::MAX)))
     }
 }
 
@@ -770,7 +769,6 @@ impl ForwardShape {
     ///
     pub fn unplaced(&self, layout: &crate::bundle_code::BundleLayout<'_>) -> Vec<PlaceId> {
         self.steps()
-            .into_iter()
             .filter(|s| s.kernel != ForwardKernel::Decode)
             .map(|s| s.tensor)
             .filter(|id| layout.place(*id).is_none())
@@ -783,42 +781,38 @@ impl ForwardShape {
 /// its logits come back through the launcher's own return).
 ///
 /// [`host_tape`]: scratchy_subtile::host_tape
-pub fn operands(steps: &[ForwardStep]) -> Vec<Operand> {
-    steps
-        .iter()
-        .map(|s| match s.kernel {
-            ForwardKernel::Decode => Operand::resident(TensorId(0)),
-            _ => Operand {
-                // Every forward operand is an `Act`, so the neutral `TensorId` handle is exactly
-                // its tid — no synthetic (which would not be distinguishable by tid alone) ever
-                // reaches the host.
-                tensor: TensorId(s.tensor.tid()),
-                transfer: Transfer::ToDevice,
-            },
-        })
-        .collect()
+pub fn operands(steps: &[ForwardStep]) -> impl Iterator<Item = Operand> + '_ {
+    steps.iter().map(|s| match s.kernel {
+        ForwardKernel::Decode => Operand::resident(TensorId(0)),
+        _ => Operand {
+            // Every forward operand is an `Act`, so the neutral `TensorId` handle is exactly
+            // its tid — no synthetic (which would not be distinguishable by tid alone) ever
+            // reaches the host.
+            tensor: TensorId(s.tensor.tid()),
+            transfer: Transfer::ToDevice,
+        },
+    })
 }
 
 /// The tape: a host step per producer, then the device step.
-pub fn tape_steps<'a>(steps: &[ForwardStep], ops: &'a [Operand]) -> Vec<Step<'a>> {
-    steps
-        .iter()
-        .enumerate()
-        .map(|(i, s)| match s.kernel {
-            ForwardKernel::Decode => Step {
-                kernel: KernelId(i as u32),
-                site: Site::Device,
-                inputs: &[],
-                outputs: &[],
-            },
-            _ => Step {
-                kernel: KernelId(i as u32),
-                site: Site::Host,
-                inputs: &[],
-                outputs: &ops[i..i + 1],
-            },
-        })
-        .collect()
+pub fn tape_steps<'a>(
+    steps: &'a [ForwardStep],
+    ops: &'a [Operand],
+) -> impl Iterator<Item = Step<'a>> + 'a {
+    steps.iter().enumerate().map(move |(i, s)| match s.kernel {
+        ForwardKernel::Decode => Step {
+            kernel: KernelId(i as u32),
+            site: Site::Device,
+            inputs: &[],
+            outputs: &[],
+        },
+        _ => Step {
+            kernel: KernelId(i as u32),
+            site: Site::Host,
+            inputs: &[],
+            outputs: &ops[i..i + 1],
+        },
+    })
 }
 
 #[cfg(test)]
@@ -922,10 +916,9 @@ mod tests {
         let shape = shape();
         let step = shape
             .steps()
-            .into_iter()
             .find(|s| s.kernel == kernel && s.tensor == PlaceId::Act(tid))
             .expect("the paged shape carries the step");
-        kernel_values(&step, &shape, inp)
+        kernel_values(&step, &shape, inp, &mut Vec::new())
     }
 
     /// ⭐⭐⭐ THE TAPE'S TABLES ARE THE CARD STEP'S — `paged_step::card_step_sources`, the bytes the
@@ -965,7 +958,7 @@ mod tests {
             _ => panic!("a mask stack is a value table in the card's own fp16"),
         }
         // The pool's statics are staged at load, so the tape has no step for them.
-        assert!(shape().steps().iter().all(|s| {
+        assert!(shape().steps().all(|s| {
             s.tensor != PlaceId::Act(STEP.kv_row_pool())
                 && s.tensor != PlaceId::Act(STEP.int32_zero())
         }));
@@ -1131,7 +1124,8 @@ mod tests {
                     }
                     _ => continue,
                 };
-                match kernel_values(&st, &sh, &inp).expect("a host kernel's table") {
+                match kernel_values(&st, &sh, &inp, &mut Vec::new()).expect("a host kernel's table")
+                {
                     Staged::Table(t) => assert_eq!(
                         filled(&t),
                         narrowed(&want),
@@ -1174,7 +1168,6 @@ mod tests {
         };
         let tids: Vec<PlaceId> = batch
             .steps()
-            .iter()
             .filter(|s| s.kernel == ForwardKernel::Paged)
             .map(|s| s.tensor)
             .collect();
@@ -1197,8 +1190,7 @@ mod tests {
     /// hand-written bind block gets to be sloppy about and a tape cannot.
     #[test]
     fn a_forward_binds_then_launches_exactly_once() {
-        let s = shape().steps();
-        let kinds: Vec<ForwardKernel> = s.iter().map(|x| x.kernel).collect();
+        let kinds: Vec<ForwardKernel> = shape().steps().map(|x| x.kernel).collect();
         assert_eq!(
             kinds,
             vec![
@@ -1215,14 +1207,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            s.iter()
-                .filter(|x| x.kernel == ForwardKernel::Decode)
+            kinds
+                .iter()
+                .filter(|&&k| k == ForwardKernel::Decode)
                 .count(),
             1,
             "exactly one device launch per forward"
         );
         assert_eq!(
-            s.last().map(|x| x.kernel),
+            kinds.last().copied(),
             Some(ForwardKernel::Decode),
             "the launch is LAST — every bind precedes it"
         );
@@ -1235,7 +1228,7 @@ mod tests {
     fn a_bake_fact_removes_the_step_rather_than_branching() {
         let mut sh = shape();
         sh.paged = Vec::new();
-        let kinds: Vec<ForwardKernel> = sh.steps().iter().map(|x| x.kernel).collect();
+        let kinds: Vec<ForwardKernel> = sh.steps().map(|x| x.kernel).collect();
         assert!(!kinds.contains(&ForwardKernel::Paged));
         assert_eq!(kinds.last(), Some(&ForwardKernel::Decode));
     }
@@ -1243,9 +1236,9 @@ mod tests {
     /// Every host step uploads its own output; the device step moves nothing.
     #[test]
     fn host_steps_upload_and_the_device_step_does_not() {
-        let s = shape().steps();
-        let ops = operands(&s);
-        let tape = tape_steps(&s, &ops);
+        let s: Vec<ForwardStep> = shape().steps().collect();
+        let ops: Vec<Operand> = operands(&s).collect();
+        let tape: Vec<Step<'_>> = tape_steps(&s, &ops).collect();
         for (st, fs) in tape.iter().zip(&s) {
             match fs.kernel {
                 ForwardKernel::Decode => {
@@ -1271,7 +1264,6 @@ mod tests {
         let sh = ForwardShape { rows: 1, ..shape() };
         let bound: Vec<PlaceId> = sh
             .steps()
-            .into_iter()
             .filter(|s| s.kernel != ForwardKernel::Decode)
             .map(|s| s.tensor)
             .collect();
@@ -1325,9 +1317,8 @@ mod tests {
         };
         // The STEPS are identical — only the volume each fills differs, which is exactly why
         // taking the wrong number produced no structural complaint.
-        let kinds = |s: &ForwardShape| -> Vec<ForwardKernel> {
-            s.steps().into_iter().map(|x| x.kernel).collect()
-        };
+        let kinds =
+            |s: &ForwardShape| -> Vec<ForwardKernel> { s.steps().map(|x| x.kernel).collect() };
         assert_eq!(
             kinds(&one),
             kinds(&many),

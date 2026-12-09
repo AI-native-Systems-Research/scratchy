@@ -486,67 +486,9 @@ pub enum HwError {
     /// card's mapper, or because the pin does not cover the buffer. Never a
     /// submission: nothing was sent on any stream.
     HostPin(HostPinError),
-    /// A pre-mapped transfer ([`Stream::h2d_pinned`], the pinned compute
-    /// doors) was refused before submission — the window is not one chunk, or
-    /// the host slice is not exactly the window's extent.
-    Premapped(PremappedRefusal),
     /// The host buffer a pinned transfer needs could not be mapped
     /// ([`crate::pinned`]'s constructors). Never a submission.
     HostBuf(HostBufError),
-}
-
-/// Why a pre-mapped transfer was refused before submission ([`HwError::Premapped`]):
-/// the facts the pre-mapped recipe states about the transfer it is handed — the
-/// device window resolves one chunk, and the host slice is exactly that window's
-/// extent.
-#[derive(Debug)]
-pub enum PremappedRefusal {
-    /// The window spans more than one chunk. The pre-mapped recipe resolves one
-    /// chunk per transfer (the pool's `copyRaw` law); a caller walking a
-    /// multi-chunk region must cut it with [`DevAddr::windows`] first.
-    NotOneChunk { chunks: usize },
-    /// The host slice's length is not the window's extent. The transfer length
-    /// is the window's total size — the pin's iova maps the slice exactly, so
-    /// any other length would DMA pages the mapping does not own.
-    LengthMismatch { len: u64, window: u64 },
-}
-
-impl fmt::Display for PremappedRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotOneChunk { chunks } => write!(
-                f,
-                "refused before submission: the device window spans {chunks} chunks and the \
-                 pre-mapped recipe resolves one — cut the region into single-chunk windows with \
-                 DevAddr::windows"
-            ),
-            Self::LengthMismatch { len, window } => write!(
-                f,
-                "refused before submission: the {len} B host slice is not the {window} B window — \
-                 the pre-mapped transfer length is the window's extent, the span its iova maps"
-            ),
-        }
-    }
-}
-
-/// The pre-mapped pairing [`Stream::h2d_pinned`] demands of its (slice, window)
-/// pair, stated apart from the door so it is checkable without a card: the window
-/// resolves one chunk, and the slice is exactly that window's extent. Everything
-/// past this check needs a live stream; the check itself is a fact about the pair.
-fn premapped_pairing(bytes: &[u8], addr: &DevAddr) -> Result<(), PremappedRefusal> {
-    if !addr.is_single_chunk() {
-        return Err(PremappedRefusal::NotOneChunk {
-            chunks: addr.0.chunks().len(),
-        });
-    }
-    let window = addr.total_size();
-    if bytes.len() as u64 != window.as_u64() {
-        return Err(PremappedRefusal::LengthMismatch {
-            len: bytes.len() as u64,
-            window: window.as_u64(),
-        });
-    }
-    Ok(())
 }
 
 impl fmt::Display for HwError {
@@ -569,7 +511,6 @@ impl fmt::Display for HwError {
             Self::Reset(e) => write!(f, "{e}"),
             Self::CbRender(e) => write!(f, "CB image render (no submission): {e}"),
             Self::HostPin(e) => write!(f, "{e}"),
-            Self::Premapped(e) => write!(f, "pre-mapped transfer: {e}"),
             Self::HostBuf(e) => write!(f, "{e}"),
         }
     }
@@ -1292,34 +1233,39 @@ impl<'a> Stream<'a> {
     /// point waits — FIFO retires the whole prefix behind it — so no whole-stream synchronize is
     /// needed, and the steps' compute behind those DMAs keeps executing. A card's sends before its
     /// last ride [`Self::h2d_on_compute`], with no latch of their own.
-    pub fn h2d_on_compute_signaled(
+    pub fn h2d_on_compute_signaled<'s>(
         &self,
-        src: Pinned<'_>,
-        addr: &DevAddr,
+        win: &ChunkWindow,
+        lend: impl FnOnce(usize) -> Pinned<'s>,
     ) -> Result<ReadSignal, HwError> {
         let signal = ReadSignal::new();
-        self.h2d_on_compute_shaped(src, addr, Some(&signal))?;
+        self.h2d_on_compute_shaped(win, lend, Some(&signal))?;
         Ok(signal)
     }
 
     /// [`Self::h2d_on_compute_signaled`] with no landing of its own — a step's send that another
     /// send FIFO-behind it on this stream lands for.
-    pub fn h2d_on_compute(&self, src: Pinned<'_>, addr: &DevAddr) -> Result<(), HwError> {
-        self.h2d_on_compute_shaped(src, addr, None)
+    pub fn h2d_on_compute<'s>(
+        &self,
+        win: &ChunkWindow,
+        lend: impl FnOnce(usize) -> Pinned<'s>,
+    ) -> Result<(), HwError> {
+        self.h2d_on_compute_shaped(win, lend, None)
     }
 
     /// The one body of the step's sends: pre-mapped, on the compute pipeline, its CB barrier set.
-    fn h2d_on_compute_shaped(
+    /// The bytes are lent at the window's extent, the pre-mapped recipe's length.
+    fn h2d_on_compute_shaped<'s>(
         &self,
-        src: Pinned<'_>,
-        addr: &DevAddr,
+        win: &ChunkWindow,
+        lend: impl FnOnce(usize) -> Pinned<'s>,
         signal: Option<&ReadSignal>,
     ) -> Result<(), HwError> {
+        let src = lend(win.extent());
         let (bytes, iova) = src.parts();
-        premapped_pairing(bytes, addr).map_err(HwError::Premapped)?;
         self.h2d_shaped(
             bytes,
-            addr,
+            win.addr(),
             DmaShaping {
                 iova: Some(IovaAddress(iova)),
                 pipeline_shape: DmaPipelineShape::ComputePipeline,
@@ -1354,15 +1300,19 @@ impl<'a> Stream<'a> {
     /// ⭐ A BOOT WINDOW'S H2D: PRE-MAPPED, ON THIS STREAM'S OWN DMA PIPELINE. `src` is bytes of a
     /// buffer pinned on this card once ([`flex_rs::pinned_host::PinnedHost`]), lent with its iova,
     /// so the transfer DMAs them where they lie — no per-call pin, no shadow. The pairing is the
-    /// pre-mapped recipe's, refused before submission: `addr` is one chunk and `src` exactly its
+    /// pre-mapped recipe's, by type: `win` is one chunk ([`ChunkWindow`]) and `lend` is handed its
     /// extent. The caller's buffer stays put until the stream is synchronized: the ring that lends
     /// it (`superdsc_exec`'s boot ring) synchronizes before it rewrites a window in flight.
-    pub fn h2d_pinned(&self, src: Pinned<'_>, addr: &DevAddr) -> Result<(), HwError> {
+    pub fn h2d_pinned<'s>(
+        &self,
+        win: &ChunkWindow,
+        lend: impl FnOnce(usize) -> Pinned<'s>,
+    ) -> Result<(), HwError> {
+        let src = lend(win.extent());
         let (bytes, iova) = src.parts();
-        premapped_pairing(bytes, addr).map_err(HwError::Premapped)?;
         self.h2d_shaped(
             bytes,
-            addr,
+            win.addr(),
             DmaShaping {
                 iova: Some(IovaAddress(iova)),
                 ..Default::default()
@@ -1423,7 +1373,8 @@ impl<'a> Stream<'a> {
     ///
     /// **Pre-mapped.** `dst` is bytes of a buffer pinned on this card once, lent with its iova
     /// ([`flex_rs::pinned_host::PinnedHost::lend_mut`]), so the card writes them where they lie: no
-    /// per-call pin, no shadow, no copy back. `addr` is one chunk and `dst` exactly its extent.
+    /// per-call pin, no shadow, no copy back. `win` is one chunk ([`ChunkWindow`]) and `lend` is
+    /// handed its extent.
     ///
     /// **On the compute pipeline** (`runtime_scheduler.cpp:519-540`). The `[compute..., logits
     /// D2H]` junction is still a pipeline switch by tag, so an auto-barrier still fires — but it
@@ -1438,17 +1389,17 @@ impl<'a> Stream<'a> {
     ///
     /// ⛔ THE HOST BUFFER OUTLIVES THIS CALL while the DMA is in flight: the caller's ring slot
     /// stays put until the finish half returns it, the callback the proof of landing.
-    pub fn d2h_on_compute_signaled(
+    pub fn d2h_on_compute_signaled<'s>(
         &self,
-        dst: PinnedMut<'_>,
-        addr: &DevAddr,
+        win: &ChunkWindow,
+        lend: impl FnOnce(usize) -> PinnedMut<'s>,
     ) -> Result<ReadSignal, HwError> {
+        let dst = lend(win.extent());
         let (bytes, iova) = dst.parts();
-        premapped_pairing(bytes, addr).map_err(HwError::Premapped)?;
         let signal = ReadSignal::new();
         self.d2h_shaped(
             bytes,
-            addr,
+            win.addr(),
             DmaShaping {
                 iova: Some(IovaAddress(iova)),
                 pipeline_shape: DmaPipelineShape::ComputePipeline,
@@ -1885,11 +1836,11 @@ impl DevAddr {
     /// Every window lies inside one chunk and together they cover each chunk's bytes exactly once.
     /// [`Self::window`] cannot build this walk: it addresses chunk 0 only, so past chunk 0's end it
     /// names bytes the region does not own.
-    pub fn windows(&self, step: NonZeroU64) -> impl Iterator<Item = DevAddr> {
+    pub fn windows(&self, step: NonZeroU64) -> impl Iterator<Item = ChunkWindow> {
         let step = step.get();
         self.0.chunks().iter().flat_map(move |c| {
             (0..c.size.0).step_by(step as usize).map(move |off| {
-                DevAddr::from_chunk(Chunk0 {
+                ChunkWindow::of(Chunk0 {
                     region: c.addr.region_id,
                     offset: ByteOffset(c.addr.offset.0 + off),
                     size: ByteSize(step.min(c.size.0 - off)),
@@ -1905,9 +1856,9 @@ impl DevAddr {
     /// IS the chunk, and the region's being non-empty is the allocation door's fact
     /// ([`scratchy_spyre_bundle::SegmentHold::alloc_bytes`]: every segment region is at least
     /// its 128 B placeholder), not this walk's.
-    pub fn chunk_windows(&self) -> impl Iterator<Item = DevAddr> {
+    pub fn chunk_windows(&self) -> impl Iterator<Item = ChunkWindow> {
         self.0.chunks().iter().map(|c| {
-            DevAddr::from_chunk(Chunk0 {
+            ChunkWindow::of(Chunk0 {
                 region: c.addr.region_id,
                 offset: c.addr.offset,
                 size: c.size,
@@ -1924,14 +1875,14 @@ impl DevAddr {
     pub fn clip(
         &self,
         span: std::ops::Range<u64>,
-    ) -> impl Iterator<Item = (std::ops::Range<u64>, DevAddr)> + '_ {
+    ) -> impl Iterator<Item = (std::ops::Range<u64>, ChunkWindow)> + '_ {
         let mut end = 0u64;
         self.0.chunks().iter().filter_map(move |c| {
             let start = end;
             end += c.size.0;
             let (a, b) = (span.start.max(start), span.end.min(end));
             (a < b).then(|| {
-                let win = DevAddr::from_chunk(Chunk0 {
+                let win = ChunkWindow::of(Chunk0 {
                     region: c.addr.region_id,
                     offset: ByteOffset(c.addr.offset.0 + (a - start)),
                     size: ByteSize(b - a),
@@ -1940,6 +1891,15 @@ impl DevAddr {
                 (a..b, win)
             })
         })
+    }
+
+    /// The allocation this descriptor names, by its first chunk: region, offset and extent. Two
+    /// regions with the same first chunk are the same allocation, since allocations never overlap.
+    fn identity(&self) -> Option<(RegionId, ByteOffset, ByteSize)> {
+        self.0
+            .chunks()
+            .first()
+            .map(|c| (c.addr.region_id, c.addr.offset, c.size))
     }
 
     /// A shifted single-chunk window `sh` bytes into this region — size = the bytes remaining
@@ -1968,6 +1928,70 @@ impl DevAddr {
             size: len,
             domain: c0.domain,
         }))
+    }
+}
+
+/// ⭐ ONE CHUNK OF A REGION — the window a pre-mapped transfer DMAs. Minted only by the region's
+/// own cuts ([`DevAddr::windows`], [`DevAddr::chunk_windows`], [`DevAddr::clip`]), each of which
+/// cuts inside one chunk, so the pre-mapped recipe's one-chunk law is this type's. The doors that
+/// take one ([`Stream::h2d_pinned`], [`Stream::h2d_on_compute`],
+/// [`Stream::d2h_on_compute_signaled`]) lend the host bytes at the window's own [`Self::extent`],
+/// so the slice is its extent by construction.
+#[derive(Clone)]
+pub struct ChunkWindow(DevAddr);
+
+impl ChunkWindow {
+    fn of(c: Chunk0) -> Self {
+        Self(DevAddr::from_chunk(c))
+    }
+
+    /// The window's extent in bytes — the length every pre-mapped transfer into it lends.
+    pub fn extent(&self) -> usize {
+        self.0.total_size().as_u64() as usize
+    }
+
+    /// The device descriptor of the window.
+    pub fn addr(&self) -> &DevAddr {
+        &self.0
+    }
+}
+
+/// ⭐ A REGION'S CLIPPED WINDOWS, CUT ONCE PER SPAN — [`DevAddr::clip`]'s pieces, kept by the
+/// allocation and the span they were cut for. A step's sends and its readback name the same
+/// spans step after step (a bind's placement and a read's row are fixed for the session), and a
+/// DMA names its window by an owned descriptor, so the descriptors are cut the first time a span
+/// is sent and lent (a refcount) on every transfer after it. Keyed by the allocation itself
+/// ([`DevAddr::identity`]), so a segment re-pointed at another region can never be handed the
+/// old region's windows.
+#[derive(Default)]
+pub struct ClipWindows(std::collections::HashMap<ClipSpan, Box<[ClipPiece]>>);
+
+/// One piece of a clipped span: the region-absolute bytes it carries, and its window.
+pub type ClipPiece = (std::ops::Range<u64>, ChunkWindow);
+
+/// What [`ClipWindows`] keeps a cut by: the allocation ([`DevAddr::identity`]) and the span.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClipSpan {
+    region: (RegionId, ByteOffset, ByteSize),
+    start: u64,
+    end: u64,
+}
+
+impl ClipWindows {
+    /// `region`'s bytes `span`, as [`DevAddr::clip`] cuts them — the one cut, made once.
+    pub fn clip(&mut self, region: &DevAddr, span: std::ops::Range<u64>) -> &[ClipPiece] {
+        match region.identity() {
+            Some(at) => self
+                .0
+                .entry(ClipSpan {
+                    region: at,
+                    start: span.start,
+                    end: span.end,
+                })
+                .or_insert_with(|| region.clip(span).collect()),
+            // A region of no chunks: `clip` cuts nothing from it.
+            None => &[],
+        }
     }
 }
 
@@ -2273,8 +2297,8 @@ mod tests {
     fn walk(addr: &DevAddr, step: u64) -> Vec<(u64, u64, u64, u32)> {
         addr.windows(NonZeroU64::new(step).expect("a nonzero step"))
             .map(|w| {
-                assert!(w.is_single_chunk(), "a window is one chunk");
-                let c = w.chunk0().expect("a window has a chunk");
+                assert!(w.addr().is_single_chunk(), "a window is one chunk");
+                let c = w.addr().chunk0().expect("a window has a chunk");
                 (c.region.0, c.offset.0, c.size.0, c.domain.0)
             })
             .collect()
@@ -2328,8 +2352,8 @@ mod tests {
         let got: Vec<(u64, u64, u64, u32)> = addr
             .chunk_windows()
             .map(|w| {
-                assert!(w.is_single_chunk(), "a window is one chunk");
-                let c = w.chunk0().expect("a window has a chunk");
+                assert!(w.addr().is_single_chunk(), "a window is one chunk");
+                let c = w.addr().chunk0().expect("a window has a chunk");
                 (c.region.0, c.offset.0, c.size.0, c.domain.0)
             })
             .collect();
@@ -2367,36 +2391,5 @@ mod tests {
         }
         assert_eq!(walk(&addr, 8), old);
         assert_eq!(old.len(), 3);
-    }
-
-    /// ⭐ THE PRE-MAPPED DOOR'S REFUSALS ARE CARDLESS — the two facts of
-    /// [`Stream::h2d_pinned`]'s pairing, stated in [`premapped_pairing`] apart
-    /// from the door so they are checkable without a runtime: a window that
-    /// spans chunks, and a slice that is not the window's extent, are both
-    /// refused BY NAME before any stream is touched. The paired case — one
-    /// chunk, slice == extent — is the walk `Executor::prepare` feeds the door,
-    /// covered by the window-walk tests above.
-    #[test]
-    fn premapped_pairing_refuses_a_multi_chunk_window_and_a_mislength_slice() {
-        let multi = DevAddr(Arc::new(CompositeAddress::from_chunks(vec![
-            chunk(7, 4096, 20, 0),
-            chunk(9, 0, 8, 1),
-        ])));
-        let bytes = vec![0u8; 28];
-        match premapped_pairing(&bytes, &multi) {
-            Err(PremappedRefusal::NotOneChunk { chunks }) => assert_eq!(chunks, 2),
-            other => panic!("a 2-chunk window is refused by name, got {other:?}"),
-        }
-
-        let one = DevAddr(Arc::new(CompositeAddress::from_chunk(chunk(5, 256, 17, 0))));
-        match premapped_pairing(&bytes, &one) {
-            Err(PremappedRefusal::LengthMismatch { len, window }) => {
-                assert_eq!((len, window), (28, 17));
-            }
-            other => panic!("a 28 B slice into a 17 B window is refused by name, got {other:?}"),
-        }
-
-        let one28 = DevAddr(Arc::new(CompositeAddress::from_chunk(chunk(5, 256, 28, 0))));
-        assert!(premapped_pairing(&bytes, &one28).is_ok());
     }
 }

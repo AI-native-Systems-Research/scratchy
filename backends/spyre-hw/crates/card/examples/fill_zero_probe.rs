@@ -107,7 +107,9 @@ fn probe_body(card: &CardRuntime<'_>) -> Result<()> {
     let mut windows = 0usize;
     let t = Instant::now();
     for w in dev.windows(std::num::NonZeroU64::new(WINDOW).expect("a nonzero step")) {
-        stream.fill_zero(&w).context("fill_zero over a window")?;
+        stream
+            .fill_zero(w.addr())
+            .context("fill_zero over a window")?;
         windows += 1;
     }
     stream.synchronize().context("synchronize")?;

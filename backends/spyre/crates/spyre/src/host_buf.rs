@@ -290,9 +290,34 @@ impl Drop for HostBuf {
     }
 }
 
+/// ⭐ A BUFFER RE-LENT AT ANOTHER BORROW — `v`'s allocation as a `Vec` of `B`, its items dropped.
+/// `A` and `B` are one item type at two lifetimes, so the collect runs in place and keeps the
+/// allocation, and no item is converted: a list of borrowing items is kept across the steps that
+/// fill it, each step lending it at its own borrows and handing it back.
+pub fn relend<A, B>(v: Vec<A>) -> Vec<B> {
+    v.into_iter().filter_map(|_| None).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The re-lent buffer is the buffer: its allocation survives, and it comes back empty.
+    #[test]
+    fn a_relent_buffer_keeps_its_allocation() {
+        let held = String::from("a step's borrow");
+        let mut v: Vec<&str> = Vec::with_capacity(16);
+        v.push(&held);
+        let at = v.as_ptr().cast::<u8>();
+        let back: Vec<&'static str> = relend(v);
+        assert!(back.is_empty());
+        assert_eq!(back.capacity(), 16);
+        assert_eq!(
+            back.as_ptr().cast::<u8>(),
+            at,
+            "the same allocation, re-lent"
+        );
+    }
 
     /// The host page law's own width, for extents the tests state in pages.
     const HOST_PAGE: usize = scratchy_spyre_bundle::HOST_PAGE_BYTES as usize;

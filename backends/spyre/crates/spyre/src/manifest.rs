@@ -487,6 +487,12 @@ pub struct RopeFreqs {
 
 impl RopeFreqs {
     pub fn of(kind: crate::wiring::RotaryKind) -> RopeFreqs {
+        Self::of_in(kind, Vec::new())
+    }
+
+    /// [`Self::of`], written into `inv_freq`'s own allocation — a launch hands back the row its
+    /// last table owned ([`Self::into_buf`]), so a step's tables reuse it.
+    pub fn of_in(kind: crate::wiring::RotaryKind, mut inv_freq: Vec<f32>) -> RopeFreqs {
         let (hd, theta) = (kind.head_dim() as usize, kind.theta());
         let half = hd / 2;
         let rotated_pairs = match kind {
@@ -495,10 +501,16 @@ impl RopeFreqs {
         };
         // The exponent's denominator is the FULL hd — the Default class's own law at rotated ==
         // hd, and ProportionalRoPE's defining difference from ordinary partial rope.
-        let inv_freq = (0..rotated_pairs.min(half))
-            .map(|i| theta.powf(-(2.0 * i as f32) / hd as f32))
-            .collect();
+        inv_freq.clear();
+        inv_freq.extend(
+            (0..rotated_pairs.min(half)).map(|i| theta.powf(-(2.0 * i as f32) / hd as f32)),
+        );
         RopeFreqs { hd, inv_freq }
+    }
+
+    /// The frequency row's allocation, for the next [`Self::of_in`].
+    pub fn into_buf(self) -> Vec<f32> {
+        self.inv_freq
     }
 
     /// The class's `(cos, sin)` rows at `pos` — each pair `(i, i + half)` holding one angle's.

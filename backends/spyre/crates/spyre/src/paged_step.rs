@@ -72,12 +72,10 @@ impl PoolPage {
 
 /// ⭐ A REQUEST'S PAGES — its scheduler block table, every block as its [`PoolPage`], in order. THE
 /// ONE mapping of a block table onto the pool: every front that stages a request's step (the card's
-/// prompt chunks and decode steps, the emulator's) reads its pages through this.
-pub fn request_pages(block_table: &[usize]) -> Vec<PoolPage> {
-    block_table
-        .iter()
-        .map(|&b| PoolPage::of_block(b as u32))
-        .collect()
+/// prompt chunks and decode steps, the emulator's) reads its pages through this. An iterator, so a
+/// decode step lays its rows' pages into the buffers the steps before it grew.
+pub fn request_pages(block_table: &[usize]) -> impl Iterator<Item = PoolPage> + '_ {
+    block_table.iter().map(|&b| PoolPage::of_block(b as u32))
 }
 
 /// The pool one device region holds, in token slots: the model's context where it fits in one
@@ -1036,6 +1034,7 @@ impl crate::forward_tape::WordTable for CardWords<'_> {
     }
 }
 
+#[derive(Default)]
 pub struct CardSources<'a> {
     /// ⭐ EVERY MASK THE STEP STAGES, ONE PER TABLE — a packed prefill stages one mask stack per
     /// window at its own window tid; every other step stages exactly one. A single `(tid, values)`
@@ -1043,6 +1042,17 @@ pub struct CardSources<'a> {
     /// spelling and a one-mask step is a one-entry list.
     pub masks: Vec<(u32, CardMask<'a>)>,
     pub int32: Vec<(u32, CardWords<'a>)>,
+}
+
+impl CardSources<'_> {
+    /// These lists, emptied and re-lent at another borrow ([`crate::host_buf::relend`]): a
+    /// launch's tables are gathered in the lists the launches before it grew.
+    pub fn emptied<'b>(self) -> CardSources<'b> {
+        CardSources {
+            masks: crate::host_buf::relend(self.masks),
+            int32: crate::host_buf::relend(self.int32),
+        }
+    }
 }
 
 impl<'a> CardSources<'a> {
@@ -1135,19 +1145,22 @@ pub fn card_step_sources(
 }
 
 /// [`batch_sources`] on the card: a decode batch's step as its law ([`BatchTables`]), its chunk
-/// page ids one chunk per trip. Nothing is built: each card writes every table into its stage.
+/// page ids one chunk per trip. Nothing is built: each card writes every table into its stage,
+/// and the sources are listed in `lists`, the launch's own, re-lent ([`CardSources::emptied`]).
 pub fn card_batch_sources<'a>(
     step: &BatchStep,
     seqs: &'a [BatchSeq<'a>],
+    lists: CardSources<'_>,
 ) -> Result<CardSources<'a>, PagedStepError> {
     let t = BatchTables::of(*step, seqs)?;
-    Ok(CardSources {
-        masks: vec![(step.chunk_masks(), CardMask::Batch(t))],
-        int32: BatchWords::ALL
+    let mut card = lists.emptied();
+    card.masks.push((step.chunk_masks(), CardMask::Batch(t)));
+    card.int32.extend(
+        BatchWords::ALL
             .into_iter()
-            .map(|w| (t.tid(w), CardWords::Batch(t, w)))
-            .collect(),
-    })
+            .map(|w| (t.tid(w), CardWords::Batch(t, w))),
+    );
+    Ok(card)
 }
 
 /// ⭐ ONE REQUEST'S STEP ON EITHER KIND OF BUNDLE — its prompt rows on a sequence bundle
@@ -1482,16 +1495,15 @@ mod tests {
         assert_eq!(words(s.rep_rows()), vec![0, 1, 2, 3, 0, 1, 2, 3]);
         // Slot 0 pages (5, 11), slot 1 the padding's page 0, each at `page · 2 + a`.
         assert_eq!(words(s.chunk_pages()), vec![10, 11, 22, 23, 0, 1, 0, 1]);
-        let card = card_batch_sources(&bat(s), &seqs).unwrap();
+        let card = card_batch_sources(&bat(s), &seqs, CardSources::default()).unwrap();
         let got = ints(card.words(s.chunk_pages()).unwrap());
         assert_eq!(got.len(), s.card_walk_step() as usize / 4);
         assert_eq!(&got[..8], &[10, 11, 22, 23, 0, 1, 0, 1]);
         assert!(got[8..].iter().all(|&v| v == 0));
         assert_eq!(
             s.card_placements()
-                .iter()
                 .find(|(t, ..)| *t == s.rep_rows())
-                .map(|&(.., bytes)| bytes),
+                .map(|(.., bytes)| bytes),
             Some(u64::from(scratchy_triton_splice::INT32_STICK) * 4),
             "the folded query rows fit their one stick"
         );
@@ -2225,7 +2237,9 @@ mod tests {
             pos: 133,
         }];
         let (_, want, shape) = &batch_sources(&bat(b), &seqs).unwrap().masks[0];
-        let got = card_batch_sources(&bat(b), &seqs).unwrap().masks[0]
+        let got = card_batch_sources(&bat(b), &seqs, CardSources::default())
+            .unwrap()
+            .masks[0]
             .1
             .card_values();
         let (n, w) = (shape[0], shape[1]);
@@ -2256,7 +2270,7 @@ mod tests {
             pos: 61,
         }];
         let logical = batch_sources(&bat(s), &seqs).unwrap();
-        let card = card_batch_sources(&bat(s), &seqs).unwrap();
+        let card = card_batch_sources(&bat(s), &seqs, CardSources::default()).unwrap();
         let (_, want, _) = logical
             .int32
             .iter()
@@ -2327,11 +2341,11 @@ mod tests {
     #[test]
     fn every_card_source_fits_its_placement() {
         let fits = |placed: PagedStep, card: &CardSources, statics: &[(u32, Vec<u8>)]| {
-            let at = placed.card_placements();
             let size = |tid: u32, seat: crate::wiring::CardSeat| {
-                at.iter()
+                placed
+                    .card_placements()
                     .find(|(t, s, _)| *t == tid && *s == seat)
-                    .map(|&(.., b)| b)
+                    .map(|(.., b)| b)
                     .unwrap_or_else(|| panic!("t{tid} is staged but not placed"))
             };
             for (mask_tid, mask) in &card.masks {
@@ -2387,7 +2401,11 @@ mod tests {
                 blocks: &blocks,
                 pos: walk as usize * 4 - 1,
             }];
-            fits(full, &card_batch_sources(&bat(body), &seqs).unwrap(), &[]);
+            fits(
+                full,
+                &card_batch_sources(&bat(body), &seqs, CardSources::default()).unwrap(),
+                &[],
+            );
         }
     }
 
@@ -2411,9 +2429,8 @@ mod tests {
         );
         let placed = |tid: u32| {
             s.card_placements()
-                .iter()
                 .find(|(t, ..)| *t == tid)
-                .map(|&(.., bytes)| bytes)
+                .map(|(.., bytes)| bytes)
                 .unwrap()
         };
         assert_eq!(
@@ -2523,9 +2540,8 @@ mod tests {
         // size (the pool's whole walk), the write rows the graph's own rows.
         let size = |tid: u32| {
             s.card_placements()
-                .iter()
                 .find(|(t, ..)| *t == tid)
-                .map(|&(.., b)| b)
+                .map(|(.., b)| b)
                 .unwrap()
         };
         for r in 0..2u32 {
@@ -2665,11 +2681,8 @@ mod tests {
     #[test]
     fn at_one_request_nothing_moves() {
         let one = step();
-        let seats: Vec<(u32, crate::wiring::CardSeat)> = one
-            .card_placements()
-            .iter()
-            .map(|&(t, s, _)| (t, s))
-            .collect();
+        let seats: Vec<(u32, crate::wiring::CardSeat)> =
+            one.card_placements().map(|(t, s, _)| (t, s)).collect();
         assert_eq!(
             seats,
             vec![
@@ -2687,9 +2700,8 @@ mod tests {
         let wtid = |r: u32, table: W| ktir_superdsc::reserved_tids::paged_window_tid(r, table);
         let own = |s: &PagedStep, tid: u32| {
             s.card_placements()
-                .iter()
                 .find(|(t, ..)| *t == tid)
-                .map(|&(.., b)| b)
+                .map(|(.., b)| b)
                 .unwrap()
         };
         // The packed rung's rows: window 0's three, then window 1's three, each exactly the
@@ -2697,8 +2709,7 @@ mod tests {
         assert_eq!(
             packed
                 .card_placements()
-                .iter()
-                .map(|&(t, _, _)| t)
+                .map(|(t, _, _)| t)
                 .collect::<Vec<_>>(),
             vec![
                 packed.write_rows(),
