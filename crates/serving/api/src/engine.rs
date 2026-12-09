@@ -47,7 +47,7 @@ use scratchy_core_common::{
 use scratchy_serving_engine::core_client::{DrainDoor, EngineCoreClient};
 use scratchy_serving_engine::engine_core::StepOutcome;
 use scratchy_serving_engine::error::EngineError;
-use scratchy_serving_engine::executor::{Executor, ModelRunnerOutput, Pumped};
+use scratchy_serving_engine::executor::{Executor, ModelRunnerOutput, Pumped, StepCarrier};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 
@@ -2275,10 +2275,11 @@ impl AsyncEngine {
             // tokens that are in-flight on the GPU but not yet finalized.
             // This allows schedule(N+1) to run before finalize(N) without
             // double-scheduling the same position.
-            let mut deferred: Option<(
-                Box<scratchy_serving_scheduler::scheduler::output::SchedulerOutput>,
-                ModelRunnerOutput,
-            )> = None;
+            let mut deferred: Option<(Box<StepCarrier>, ModelRunnerOutput)> = None;
+            // ⭐ A FINALIZED STEP'S CARRIERS ARE SPENT, NOT DROPPED ([`StepCarrier`]): the next
+            // step sent rides back in this box, with this output for the executor to answer a later
+            // step with.
+            let mut spent: Option<Box<StepCarrier>> = None;
             let mut gpu_in_flight: u32 = 0;
             // A step in flight that drafts (the worker's head drafts the next step's tokens) or
             // verifies (the next step's positions depend on how many drafts it keeps): nothing is
@@ -2337,11 +2338,11 @@ impl AsyncEngine {
                 // 2. Finalize the previously completed step. The GPU is
                 //    already running (or about to run) the next batch, so
                 //    this CPU work overlaps with GPU execution.
-                if let Some((prev_sched, prev_output)) = deferred.take() {
+                if let Some((mut prev, prev_output)) = deferred.take() {
                     let t_finalize = Instant::now();
-                    let finalized_tokens = prev_sched.total_num_scheduled_tokens;
-                    let finalized_reqs = prev_sched.num_scheduled_tokens.len();
-                    match client.finalize_step(&prev_sched, &prev_output) {
+                    let finalized_tokens = prev.sched.total_num_scheduled_tokens;
+                    let finalized_reqs = prev.sched.num_scheduled_tokens.len();
+                    match client.finalize_step(&prev.sched, &prev_output) {
                         Ok(outputs) => {
                             let stop_string_finished = route_step_outputs(&requests, outputs).await;
                             // A stop string finished a request the engine is still decoding —
@@ -2375,6 +2376,8 @@ impl AsyncEngine {
                         );
                     }
                     notify.notify_waiters();
+                    prev.spent = Some(prev_output);
+                    spent = Some(prev);
                 }
 
                 // 3. Pre-schedule: fill the pipeline up to 2 in-flight
@@ -2385,9 +2388,10 @@ impl AsyncEngine {
                     match client.schedule_next() {
                         Ok(Some(sched)) => {
                             let speculative = sched.is_speculative() && !sched.spec_pipeline.leads;
+                            let carrier = StepCarrier::load(spent.take(), sched);
                             if executor_pipe
                                 .tx()
-                                .send(ExecutorWork::Execute(Box::new(sched)))
+                                .send(ExecutorWork::Execute(carrier))
                                 .await
                                 .is_err()
                             {
@@ -2441,7 +2445,7 @@ impl AsyncEngine {
                             error!("Executor error: {}", e);
                             // Aborts the step's requests in the engine, too, and any a step behind
                             // it admitted onto the KV it never wrote.
-                            let aborted = client.abandon_step(&sched);
+                            let aborted = client.abandon_step(&sched.sched);
                             let err_msg = format!("Executor error: {e}");
                             Self::fail_requests(&mut *requests.lock().await, &err_msg, |id| {
                                 aborted.contains(&id)
@@ -2539,8 +2543,8 @@ impl AsyncEngine {
             }
 
             // Finalize any remaining deferred output before shutdown.
-            if let Some((prev_sched, prev_output)) = deferred.take() {
-                if let Ok(outputs) = client.finalize_step(&prev_sched, &prev_output) {
+            if let Some((prev, prev_output)) = deferred.take() {
+                if let Ok(outputs) = client.finalize_step(&prev.sched, &prev_output) {
                     let stop_string_finished = route_step_outputs(&requests, outputs).await;
                     // A stop string finished a request the engine is still decoding —
                     // abort it there, or it runs on to max_tokens under the next
@@ -3878,8 +3882,8 @@ use scratchy_serving_engine::error::EngineResult;
 
 /// Work item sent from the step loop to the executor thread.
 enum ExecutorWork {
-    /// Execute a model forward pass.
-    Execute(Box<scratchy_serving_scheduler::scheduler::output::SchedulerOutput>),
+    /// Execute a model forward pass ([`StepCarrier::execute`]).
+    Execute(Box<StepCarrier>),
     /// Compute embeddings (reply goes back via the oneshot).
     Embed(
         Vec<Vec<u32>>,
@@ -3902,12 +3906,9 @@ enum ExecutorWork {
 
 /// Result sent back from the executor thread to the step loop.
 enum ExecutorResult {
-    /// Model forward pass result, together with the scheduler output that
+    /// Model forward pass result, together with the carrier of the scheduler output that
     /// produced it (returned so the step loop can finalize without cloning).
-    Model(
-        EngineResult<ModelRunnerOutput>,
-        Box<scratchy_serving_scheduler::scheduler::output::SchedulerOutput>,
-    ),
+    Model(EngineResult<ModelRunnerOutput>, Box<StepCarrier>),
 }
 
 /// Owns the async executor thread's channel sender and join handle, so the
@@ -3960,8 +3961,8 @@ fn dispatch_executor_work(
     work: ExecutorWork,
 ) -> Pumped {
     match work {
-        ExecutorWork::Execute(sched) => {
-            let result = executor.execute_model(&sched);
+        ExecutorWork::Execute(mut sched) => {
+            let result = sched.execute(executor);
             // Send the sched back so the step loop can finalize without cloning.
             if tx
                 .blocking_send(ExecutorResult::Model(result, sched))
@@ -4017,6 +4018,9 @@ fn executor_thread_loop(
         executor.shutdown();
         return;
     }
+    // The pending knocks, one buffer for the thread's life: a knock's drain returns only once every
+    // knock it held is answered, so each knock starts from an empty set.
+    let mut knocks = Vec::new();
     while let Some(work) = rx.blocking_recv() {
         match dispatch_executor_work(&mut *executor, &tx, work) {
             Pumped::Ran => {}
@@ -4030,7 +4034,7 @@ fn executor_thread_loop(
             // authority, so the double-fill assert on `DrainCell` is the loud
             // boundary if two drains ever take one step.
             Pumped::Knock(cell) => {
-                let mut knocks = vec![cell];
+                knocks.push(cell);
                 let answered = drain_knock(&mut *executor, &mut knocks, |ex| match rx.try_recv() {
                     Ok(work) => dispatch_executor_work(ex, &tx, work),
                     Err(TryRecvError::Empty) => Pumped::Idle,
@@ -7662,11 +7666,11 @@ mod tests {
             let before = self.steps;
             self.steps += 1;
             let (streamed, stalls) = (Arc::clone(&self.streamed), Arc::clone(&self.stalls));
-            let tokens = output.sampled_token_ids.into_iter().flatten().collect();
+            let tokens: Vec<u32> = output.sampled_token_ids.into_iter().flatten().collect();
             Ok(
                 scratchy_serving_engine::executor::ModelRunnerOutput::deferred(
                     output.req_ids,
-                    Box::new(move || {
+                    Box::new(move |rows| {
                         std::thread::sleep(Duration::from_millis(2));
                         let deadline = Instant::now() + Duration::from_secs(1);
                         while streamed.load(SeqCst) < before {
@@ -7676,7 +7680,8 @@ mod tests {
                             }
                             std::thread::sleep(Duration::from_millis(1));
                         }
-                        Ok(tokens)
+                        scratchy_serving_engine::executor::push_one_per_row(rows, tokens);
+                        Ok(())
                     }),
                 ),
             )
@@ -7764,21 +7769,27 @@ mod tests {
             Ok(
                 scratchy_serving_engine::executor::ModelRunnerOutput::deferred(
                     output.req_ids,
-                    Box::new(move || {
+                    Box::new(move |rows| {
                         events.lock().unwrap().push(format!("knock:{step}"));
                         // A refused knock is the teardown race, not a lost step: the door's
                         // weak sender refuses exactly when the executor thread has finished
                         // its shutdown, and shutdown error-fills every pending cell (the law
                         // `shutdown` below states) — so the resolver falls through to the
                         // wait and is answered either way. Never parked.
-                        let _ = door.knock(cell.clone());
-                        let tokens = match &*cell.wait() {
-                            Ok(tokens) => Ok(tokens.clone()),
+                        let _ = door.knock(cell.knock_cell());
+                        let answer = match &*cell.wait() {
+                            Ok(tokens) => {
+                                scratchy_serving_engine::executor::push_one_per_row(
+                                    rows,
+                                    tokens.iter().copied(),
+                                );
+                                Ok(())
+                            }
                             Err(e) => Err(e.to_string()),
                         };
                         events.lock().unwrap().push(format!("answer:{step}"));
                         answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        tokens
+                        answer
                     }),
                 ),
             )

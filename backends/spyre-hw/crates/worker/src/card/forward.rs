@@ -1738,7 +1738,7 @@ pub(crate) fn superdsc_forward_chunk(
             // readback — ride the piece's `sub` and print at the drain.
             let sub = run_card_launch::<Picks>(rows_in, sh, sess, stage, meta, rung, laws)?;
             owed = Some(crate::card::exec::InFlightStep {
-                cell: std::sync::Arc::new(scratchy_serving_engine::executor::DrainCell::new()),
+                cell: scratchy_serving_engine::executor::DrainCell::new(),
                 sub,
                 seat,
                 owed: crate::card::exec::Owed::Prompt { id },
@@ -1862,7 +1862,7 @@ pub(crate) fn superdsc_forward_packed(
             })
             .collect();
         Some(crate::card::exec::InFlightStep {
-            cell: std::sync::Arc::new(scratchy_serving_engine::executor::DrainCell::new()),
+            cell: scratchy_serving_engine::executor::DrainCell::new(),
             sub,
             seat: crate::card::types::StepSeat::Prefix(rung),
             owed: crate::card::exec::Owed::Wave { rows: wave_rows },

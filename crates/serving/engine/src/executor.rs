@@ -73,9 +73,25 @@ pub trait KnockCell: Send + Sync {
     fn fill_err(&self, e: crate::error::EngineError);
 }
 
-impl<T: Send + Sync> KnockCell for DrainCell<T> {
+impl<T> DrainCellInner<T> {
+    fn fill(&self, tokens: EngineResult<T>) {
+        let mut g = self.filled.lock().unwrap();
+        assert!(
+            g.is_none(),
+            "a deferred step's DrainCell was filled twice — two drains took one step"
+        );
+        *g = Some(std::sync::Arc::new(tokens));
+        self.cv.notify_all();
+    }
+
     fn is_filled(&self) -> bool {
-        DrainCell::is_filled(self)
+        self.filled.lock().unwrap().is_some()
+    }
+}
+
+impl<T: Send + Sync> KnockCell for DrainCellInner<T> {
+    fn is_filled(&self) -> bool {
+        DrainCellInner::is_filled(self)
     }
 
     fn fill_err(&self, e: crate::error::EngineError) {
@@ -91,23 +107,26 @@ impl<T> DrainCell<T> {
         }))
     }
 
+    /// The knock's handle on this cell ([`KnockCell`]): a share of the cell itself, so a step's
+    /// cell is one allocation however many knocks name it.
+    pub fn knock_cell(&self) -> std::sync::Arc<dyn KnockCell>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.0.clone()
+    }
+
     /// Fill the cell — once. The double fill panics by design: the drain's
     /// pop is the single authority over which drain owns a step, so a second
     /// fill means two drains took one step and one of them lied.
     pub fn fill(&self, tokens: EngineResult<T>) {
-        let mut g = self.0.filled.lock().unwrap();
-        assert!(
-            g.is_none(),
-            "a deferred step's DrainCell was filled twice — two drains took one step"
-        );
-        *g = Some(std::sync::Arc::new(tokens));
-        self.0.cv.notify_all();
+        self.0.fill(tokens)
     }
 
     /// Has this cell been filled? A cell stays filled through every read:
     /// the answer is the rows' to share, not the first reader's to take.
     pub fn is_filled(&self) -> bool {
-        self.0.filled.lock().unwrap().is_some()
+        self.0.is_filled()
     }
 
     /// Park until the fill, then a share of the answer. Every row of the
@@ -232,9 +251,19 @@ pub struct ModelRunnerOutput {
     pub d2h_resolver: Option<D2hResolve>,
 }
 
-/// A deferred step's tokens, one per request in `req_ids` order, once its device work is done; `Err`
-/// if that work failed.
-pub type D2hResolver = Box<dyn FnOnce() -> Result<Vec<u32>, String> + Send>;
+/// A deferred step's tokens once its device work is done, written into the output's own rows: one
+/// empty row per request, in `req_ids` order, laid when the output was armed
+/// ([`ModelRunnerOutput::rearm_deferred`]), each taking that request's token. `Err` if that work
+/// failed.
+pub type D2hResolver = Box<dyn FnOnce(&mut [Vec<u32>]) -> Result<(), String> + Send>;
+
+/// The answer of a step that sampled ONE token for each request it ran, written into a deferred
+/// output's rows ([`D2hResolver`]): the `i`-th token is the `i`-th request's.
+pub fn push_one_per_row(rows: &mut [Vec<u32>], tokens: impl IntoIterator<Item = u32>) {
+    for (row, t) in rows.iter_mut().zip(tokens) {
+        row.push(t);
+    }
+}
 
 /// A deferred speculative step's outputs once its device work is done: each request's tokens, in
 /// `req_ids` order — the drafts it kept and the target's next — and the drafts it made for its
@@ -290,10 +319,7 @@ impl ModelRunnerOutput {
     pub fn resolve(&mut self) -> Result<(), String> {
         match self.d2h_resolver.take() {
             None => {}
-            Some(D2hResolve::Tokens(resolver)) => {
-                let token_ids = resolver()?;
-                self.sampled_token_ids = token_ids.into_iter().map(|t| vec![t]).collect();
-            }
+            Some(D2hResolve::Tokens(resolver)) => resolver(&mut self.sampled_token_ids)?,
             Some(D2hResolve::Speculative(resolver)) => {
                 let (tokens, drafts) = resolver()?;
                 self.sampled_token_ids = tokens;
@@ -353,57 +379,23 @@ impl ModelRunnerOutput {
 
     /// Build from pre-ordered req_ids and per-request token IDs.
     ///
-    /// More efficient than `from_token_map` — avoids the intermediate HashMap
-    /// and its String clones. `req_ids` and `token_ids` must have the same length
-    /// and be in the same order.
+    /// More efficient than `from_token_map` — avoids the intermediate HashMap.
+    /// The `i`-th token is the `i`-th request's ([`Self::refill_ordered`]).
     pub fn from_ordered(req_ids: Vec<RequestId>, token_ids: Vec<u32>) -> Self {
-        debug_assert_eq!(req_ids.len(), token_ids.len());
-        let mut req_id_to_index = HashMap::with_capacity(req_ids.len());
-        let mut sampled_token_ids = Vec::with_capacity(req_ids.len());
-        for (idx, &id) in req_ids.iter().enumerate() {
-            req_id_to_index.insert(id, idx);
-            sampled_token_ids.push(vec![token_ids[idx]]);
-        }
-        Self {
-            req_ids,
-            req_id_to_index,
-            sampled_token_ids,
-            logprobs: None,
-            prompt_logprobs_dict: HashMap::new(),
-            draft_token_ids: None,
-            draft_seed_inputs: None,
-            pooler_output: None,
-            kv_extent: HashMap::new(),
-            kv_pool_reach: None,
-            kv_backed: None,
-            failed_fills: Vec::new(),
-            d2h_resolver: None,
-        }
+        let mut out = Self::empty();
+        out.refill_ordered(req_ids, token_ids.into_iter().map(Some));
+        out
     }
 
     /// Build a deferred output whose token IDs will be resolved lazily.
     ///
     /// The `resolver` closure is called by `resolve()` to synchronize the
-    /// device and read the sampled token IDs back.
-    /// Until resolved, `sampled_token_ids` is empty.
+    /// device and write the sampled token IDs into the output's rows.
+    /// Until resolved, every row of `sampled_token_ids` is empty.
     pub fn deferred(req_ids: Vec<RequestId>, resolver: D2hResolver) -> Self {
-        let req_id_to_index: HashMap<RequestId, usize> =
-            req_ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-        Self {
-            req_ids,
-            req_id_to_index,
-            sampled_token_ids: Vec::new(),
-            logprobs: None,
-            prompt_logprobs_dict: HashMap::new(),
-            draft_token_ids: None,
-            draft_seed_inputs: None,
-            pooler_output: None,
-            kv_extent: HashMap::new(),
-            kv_pool_reach: None,
-            kv_backed: None,
-            failed_fills: Vec::new(),
-            d2h_resolver: Some(D2hResolve::Tokens(resolver)),
-        }
+        let mut out = Self::empty();
+        out.rearm_deferred(req_ids, resolver);
+        out
     }
 
     /// A speculative step committed without waiting for it: its tokens and drafts once `resolver`
@@ -411,8 +403,105 @@ impl ModelRunnerOutput {
     pub fn deferred_speculative(req_ids: Vec<RequestId>, resolver: SpecResolver) -> Self {
         Self {
             d2h_resolver: Some(D2hResolve::Speculative(resolver)),
-            ..Self::deferred(req_ids, Box::new(|| Ok(Vec::new())))
+            ..Self::deferred(req_ids, Box::new(|_| Ok(())))
         }
+    }
+
+    /// ⭐ REFILL A SPENT OUTPUT IN PLACE: one row per request in `req_ids` order, each holding its
+    /// `tokens` entry (`None`: a row that sampled nothing, an intermediate prefill chunk). Every
+    /// buffer the output already holds — the id list, the index, each request's row — is reused,
+    /// so a worker handed back the output it answered last step ([`Executor::recycle_output`])
+    /// answers this one without allocating while the batch fits what it held.
+    pub fn refill_ordered(
+        &mut self,
+        req_ids: impl IntoIterator<Item = RequestId>,
+        tokens: impl IntoIterator<Item = Option<u32>>,
+    ) {
+        self.lay(req_ids);
+        for (row, t) in self.sampled_token_ids.iter_mut().zip(tokens) {
+            row.extend(t);
+        }
+    }
+
+    /// ⭐ RE-ARM A SPENT OUTPUT AS A DEFERRED ONE, in place: the rows laid empty, one per request in
+    /// `req_ids` order, for `resolver` to fill when the step is resolved ([`Self::resolve`]).
+    pub fn rearm_deferred(
+        &mut self,
+        req_ids: impl IntoIterator<Item = RequestId>,
+        resolver: D2hResolver,
+    ) {
+        self.lay(req_ids);
+        self.d2h_resolver = Some(D2hResolve::Tokens(resolver));
+    }
+
+    /// THE ONE LAYING OF AN OUTPUT: every field emptied, its buffers kept — named field by field, so a
+    /// field added to the output fails this build until its refill is stated — then the id list, its
+    /// index and one empty row per request.
+    fn lay(&mut self, ids: impl IntoIterator<Item = RequestId>) {
+        let Self {
+            req_ids,
+            req_id_to_index,
+            sampled_token_ids,
+            logprobs,
+            prompt_logprobs_dict,
+            draft_token_ids,
+            draft_seed_inputs,
+            pooler_output,
+            kv_extent,
+            kv_pool_reach,
+            kv_backed,
+            failed_fills,
+            d2h_resolver,
+        } = self;
+        req_ids.clear();
+        req_ids.extend(ids);
+        req_id_to_index.clear();
+        req_id_to_index.extend(req_ids.iter().enumerate().map(|(i, &id)| (id, i)));
+        sampled_token_ids.truncate(req_ids.len());
+        sampled_token_ids.iter_mut().for_each(Vec::clear);
+        sampled_token_ids.resize_with(req_ids.len(), Vec::new);
+        *logprobs = None;
+        prompt_logprobs_dict.clear();
+        *draft_token_ids = None;
+        *draft_seed_inputs = None;
+        *pooler_output = None;
+        kv_extent.clear();
+        *kv_pool_reach = None;
+        *kv_backed = None;
+        failed_fills.clear();
+        *d2h_resolver = None;
+    }
+}
+
+/// ⭐ ONE STEP'S CARRIERS, IN ONE BOX THAT CIRCULATES between an engine's step loop and its executor
+/// thread: the schedule the step runs, and the output of a step the loop finalized before it, spent —
+/// handed back for the executor to answer a later step with ([`Executor::recycle_output`]). The loop
+/// refills the box it got back with its next schedule ([`Self::load`]), so a steady batch moves its
+/// schedule, and the output's buffers, without allocating either.
+pub struct StepCarrier {
+    pub sched: SchedulerOutput,
+    pub spent: Option<ModelRunnerOutput>,
+}
+
+impl StepCarrier {
+    /// The box for the next step: `held`, the box a finalized step came back in, holding `sched` (a
+    /// fresh box before any step has come back).
+    pub fn load(held: Option<Box<Self>>, sched: SchedulerOutput) -> Box<Self> {
+        match held {
+            Some(mut carrier) => {
+                carrier.sched = sched;
+                carrier
+            }
+            None => Box::new(Self { sched, spent: None }),
+        }
+    }
+
+    /// Run the step on `executor`: the spent output handed back first, then the schedule executed.
+    pub fn execute(&mut self, executor: &mut dyn Executor) -> EngineResult<ModelRunnerOutput> {
+        if let Some(spent) = self.spent.take() {
+            executor.recycle_output(spent);
+        }
+        executor.execute_model(&self.sched)
     }
 }
 
@@ -435,6 +524,15 @@ pub trait Executor: Send {
         &mut self,
         scheduler_output: &SchedulerOutput,
     ) -> EngineResult<ModelRunnerOutput>;
+
+    /// ⭐ A FINALIZED STEP'S OUTPUT, HANDED BACK: the engine is done reading it, so its buffers are
+    /// the executor's to answer a later step with ([`ModelRunnerOutput::refill_ordered`],
+    /// [`ModelRunnerOutput::rearm_deferred`]). Forwarded to the worker
+    /// ([`crate::worker::Worker::recycle_output`]); an executor whose worker builds each output
+    /// afresh lets it drop.
+    fn recycle_output(&mut self, spent: ModelRunnerOutput) {
+        drop(spent);
+    }
 
     /// Get the maximum number of concurrent batches.
     ///

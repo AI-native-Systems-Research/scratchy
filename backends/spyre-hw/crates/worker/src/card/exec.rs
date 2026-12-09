@@ -46,14 +46,18 @@ impl SpyreWorker {
         // ⛔ ONE FILL, AFTER EVERY EXIT. The step's resolver parks on `cell` until it is filled, so a
         // collect that returned before filling it hung that resolver for good — and the serve loop
         // with it (#1030: a request finished by EOS, its overshoot step still in flight).
-        let picked = Self::collect_rows(sess, &sub, owed, requests, input_batch);
-        cell.fill(match &picked {
-            Ok(picks) => Ok(picks.clone()),
-            Err(e) => Err(scratchy_serving_engine::error::EngineError::Executor(
-                e.to_string(),
-            )),
-        });
-        picked.map(|_| ())
+        match Self::collect_rows(sess, &sub, owed, requests, input_batch) {
+            Ok(picks) => {
+                cell.fill(Ok(picks));
+                Ok(())
+            }
+            Err(e) => {
+                cell.fill(Err(scratchy_serving_engine::error::EngineError::Executor(
+                    e.to_string(),
+                )));
+                Err(e)
+            }
+        }
     }
 
     /// The collect itself: the step's picks and the bookkeeping the drain owns — which
@@ -140,7 +144,7 @@ impl SpyreWorker {
 pub(crate) struct InFlightStep {
     /// The cell this step's answer parks on — the launch's own typed picks
     /// ([`LaunchPicks`]); filled by whichever drain pops this.
-    pub(crate) cell: std::sync::Arc<scratchy_serving_engine::executor::DrainCell<LaunchPicks>>,
+    pub(crate) cell: scratchy_serving_engine::executor::DrainCell<LaunchPicks>,
     /// The submitted step: its deferred idx-stick read, its landing, the decode law's inputs.
     pub(crate) sub: crate::spyre_forward::SubmittedDecode,
     /// Which session the step was submitted on — resolved back to the session at the drain
@@ -267,11 +271,9 @@ pub(crate) struct OwedTail {
 pub(crate) struct OwedRow {
     /// Where the request's token lands in the step's output order (`order`/`sampled`).
     pub(crate) index: usize,
-    /// The request the token belongs to — the deferred output's own id list.
-    pub(crate) id: RequestId,
     /// The piece's cell: filled by whichever drain pops the piece, with the
     /// piece's own typed picks ([`LaunchPicks`]).
-    pub(crate) cell: std::sync::Arc<scratchy_serving_engine::executor::DrainCell<LaunchPicks>>,
+    pub(crate) cell: scratchy_serving_engine::executor::DrainCell<LaunchPicks>,
     /// Which pick of the piece is this request's.
     pub(crate) pick: OwedPick,
 }
@@ -341,7 +343,6 @@ pub(crate) fn owe_piece(
                 sampled.push(None);
                 owed.push(OwedRow {
                     index: sampled.len() - 1,
-                    id,
                     cell: cell.clone(),
                     pick: OwedPick::Slot(slot),
                 });
@@ -357,7 +358,6 @@ pub(crate) fn owe_piece(
                 if let Some(slot) = t.pick {
                     owed.push(OwedRow {
                         index: sampled.len() - 1,
-                        id: t.id,
                         cell: cell.clone(),
                         pick: OwedPick::Slot(slot),
                     });
@@ -367,11 +367,10 @@ pub(crate) fn owe_piece(
         // A PROMPT-FINAL PICK: the request's first generated token — one
         // row, the piece's own answer. Its `order` entry is the caller's: the
         // per-request loop names the request before it asks for the step.
-        Owed::Prompt { id } => {
+        Owed::Prompt { .. } => {
             sampled.push(None);
             owed.push(OwedRow {
                 index: sampled.len() - 1,
-                id: *id,
                 cell,
                 pick: OwedPick::One,
             });

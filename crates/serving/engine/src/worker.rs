@@ -90,6 +90,13 @@ pub trait Worker: Send {
         scheduler_output: &SchedulerOutput,
     ) -> ExecutorResult<ModelRunnerOutput>;
 
+    /// ⭐ A FINALIZED STEP'S OUTPUT, HANDED BACK for the worker to answer a later step with
+    /// ([`crate::executor::Executor::recycle_output`]). A worker that builds each output afresh
+    /// lets it drop.
+    fn recycle_output(&mut self, spent: ModelRunnerOutput) {
+        drop(spent);
+    }
+
     /// Compile or warm up the model for inference.
     ///
     /// This may include JIT compilation, etc.
