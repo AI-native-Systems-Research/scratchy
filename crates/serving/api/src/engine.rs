@@ -5898,12 +5898,13 @@ mod tests {
         );
 
         // prompts x n is the fan-out: 129 prompts at n=2 is over the cap too.
-        let fanned_over = protocol::CompletionRequest {
-            n: 2,
-            ..make_completion_request(Some(protocol::CompletionPrompt::MultipleTokenIds(
-                vec![vec![1, 2]; 129],
-            )))
-        };
+        let fanned_over =
+            protocol::CompletionRequest {
+                n: 2,
+                ..make_completion_request(Some(protocol::CompletionPrompt::MultipleTokenIds(
+                    vec![vec![1, 2]; 129],
+                )))
+            };
         assert!(engine.completion(fanned_over).await.is_err());
     }
 

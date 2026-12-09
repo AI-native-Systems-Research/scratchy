@@ -1154,7 +1154,11 @@ mod tests {
 
     /// A test state whose engine carries the test tokenizer, as `/v1/query/execute` requires.
     fn make_test_state_with_tokenizer() -> Arc<AppState> {
-        make_test_state_running_opt(4096, 256, Some(Arc::new(crate::tokenizer::make_test_tokenizer())))
+        make_test_state_running_opt(
+            4096,
+            256,
+            Some(Arc::new(crate::tokenizer::make_test_tokenizer())),
+        )
     }
 
     /// [`make_test_state_running`], optionally giving the engine a tokenizer.
@@ -1198,10 +1202,13 @@ mod tests {
                     tok,
                 );
                 // `/v1/query/execute` also requires a chat template.
-                engine.set_chat_template(Arc::new(crate::chat_template::ChatTemplate::new(
-                    "{% for message in messages %}{{ message.content }}{% endfor %}".to_string(),
-                )
-                .unwrap()));
+                engine.set_chat_template(Arc::new(
+                    crate::chat_template::ChatTemplate::new(
+                        "{% for message in messages %}{{ message.content }}{% endfor %}"
+                            .to_string(),
+                    )
+                    .unwrap(),
+                ));
                 engine
             }
         };
@@ -2184,10 +2191,7 @@ mod tests {
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(
-            json.to_string().contains("fan out"),
-            "error was: {json}"
-        );
+        assert!(json.to_string().contains("fan out"), "error was: {json}");
     }
 
     #[test]
