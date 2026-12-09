@@ -25,6 +25,8 @@
 //!       `--port N` picks another port, `--no-open` skips opening a browser
 //!   cargo run --release --manifest-path site/Cargo.toml -- cuda-import …  write a CUDA run's
 //!       data file from its results folders (src/cuda/import.rs)
+//!   cargo run --release --manifest-path site/Cargo.toml -- spyre-import …  write a Spyre
+//!       sweep's data file from its results folder (src/spyre/import.rs)
 
 mod archs;
 mod book;
@@ -158,11 +160,14 @@ enum Command {
     Serve { port: u16, open: bool },
     /// Write a CUDA run's data file from its results folders.
     CudaImport(cuda::import::Import),
+    /// Write a Spyre sweep's data file from its results folder.
+    SpyreImport(spyre::import::Import),
 }
 
 const USAGE: &str = "usage: scratchy-site [serve [--port N] [--no-open]]\n       \
                      scratchy-site cuda-import <spec> <out dir> [--carried <source>] [--start <file or dir>]... \
-                     [--images <file>] <model>=<dir>...";
+                     [--images <file>] <model>=<dir>...\n       \
+                     scratchy-site spyre-import <spec> <out dir> <results dir>";
 
 fn parse(args: &[String]) -> Result<Command, String> {
     let Some((first, rest)) = args.split_first() else {
@@ -170,6 +175,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
     };
     if first == "cuda-import" {
         return cuda::import::args(rest).map(Command::CudaImport);
+    }
+    if first == "spyre-import" {
+        return spyre::import::args(rest).map(Command::SpyreImport);
     }
     if first != "serve" {
         return Err(USAGE.to_string());
@@ -205,6 +213,9 @@ fn main() -> ExitCode {
     let run = parse(&args).and_then(|cmd| match cmd {
         Command::Build => build(&site),
         Command::Serve { port, open } => serve::run(&site, port, open),
+        Command::SpyreImport(import) => spyre::import::write(&import).map(|p| {
+            println!("spyre sweep written: {}", p.display());
+        }),
         Command::CudaImport(import) => cuda::import::write(&import).map(|p| {
             println!("cuda run written: {}", p.display());
         }),

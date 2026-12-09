@@ -15,9 +15,9 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::charts::Better;
+use crate::charts::{Better, NOISE};
 
 /// A whole A/B sweep.
 #[derive(Clone, Deserialize)]
@@ -96,6 +96,9 @@ pub struct Target {
     pub metric: Metric,
     #[serde(default = "one")]
     pub conc: u32,
+    /// The tensor-parallel degree the target's cell ran at (`Cell::tp`).
+    #[serde(default = "one")]
+    pub tp: u32,
     pub context: String,
     /// In the metric's unit (ms, or tok/s).
     pub value: f64,
@@ -123,7 +126,7 @@ impl Provenance {
 }
 
 /// What a cell measures.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub enum Metric {
     /// Inter-token latency, ms.
     #[serde(rename = "itl_ms")]
@@ -163,7 +166,7 @@ impl Metric {
 }
 
 /// The weights a cell ran.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Dtype {
     Fp16,
@@ -180,27 +183,148 @@ impl Dtype {
 }
 
 /// One measured cell: both stacks' value at one model, dtype, metric,
-/// concurrency and context bucket.
+/// tensor-parallel degree, concurrency and context bucket. The file states a
+/// cell's values one of two ways, never both: `torch` and `scratchy` as one
+/// number each (every sweep before the sampled ones), or `samples`, each
+/// stack's values boot by boot — and then the page derives the values (each
+/// stack's median) and the ratio's 95% interval from them.
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawCell")]
 pub struct Cell {
     pub model: String,
     pub dtype: Dtype,
     pub metric: Metric,
-    #[serde(default = "one")]
+    /// The batch: requests decoded at once (1 when the file leaves it out).
     pub conc: u32,
+    /// The tensor-parallel degree the cell ran at: the cards the model was
+    /// sharded across, both stacks serving it that wide. 1 — the default, and
+    /// what every file before the tp sweeps wrote — is the model whole on one
+    /// card.
+    pub tp: u32,
     /// The context bucket the cell sits in ("~1k"); a concurrency sweep's
     /// cells carry none.
-    #[serde(default)]
     pub context: Option<String>,
+    /// torch-spyre's value: as the file states it, or the median of its samples.
     pub torch: f64,
+    /// triton-scratchy's value: as the file states it, or the median of its samples.
     pub scratchy: f64,
-    #[serde(default)]
+    /// The 95% interval of [`Cell::ratio`], from the samples: present when both
+    /// stacks were measured over at least two boots.
+    pub interval: Option<(f64, f64)>,
     pub note: Option<String>,
+}
+
+/// Each stack's samples at one cell, boot by boot, in the metric's unit: a
+/// boot's list holds one value per request (a TTFT, a request's median
+/// inter-token latency) or one per pass (a throughput).
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Samples {
+    pub torch: Vec<Vec<f64>>,
+    pub scratchy: Vec<Vec<f64>>,
+}
+
+/// A cell as the file writes it; [`Cell`] is what the page reads.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCell {
+    model: String,
+    dtype: Dtype,
+    metric: Metric,
+    #[serde(default = "one")]
+    conc: u32,
+    #[serde(default = "one")]
+    tp: u32,
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default)]
+    torch: Option<f64>,
+    #[serde(default)]
+    scratchy: Option<f64>,
+    #[serde(default)]
+    samples: Option<Samples>,
+    #[serde(default)]
+    note: Option<String>,
 }
 
 fn one() -> u32 {
     1
+}
+
+impl TryFrom<RawCell> for Cell {
+    type Error = String;
+
+    fn try_from(raw: RawCell) -> Result<Cell, String> {
+        let RawCell {
+            model,
+            dtype,
+            metric,
+            conc,
+            tp,
+            context,
+            torch,
+            scratchy,
+            samples,
+            note,
+        } = raw;
+        let at = format!("{model} {}", metric.short());
+        let (torch, scratchy, interval) = match (torch, scratchy, samples) {
+            (Some(t), Some(s), None) => (t, s, None),
+            (None, None, Some(samples)) => {
+                for (side, boots) in [("torch", &samples.torch), ("scratchy", &samples.scratchy)] {
+                    if boots.is_empty() || boots.iter().any(Vec::is_empty) {
+                        return Err(format!(
+                            "{at}: {side}'s samples need at least one boot, and \
+                             every boot at least one value"
+                        ));
+                    }
+                    if boots.iter().flatten().any(|v| !(v.is_finite() && *v > 0.0)) {
+                        return Err(format!(
+                            "{at}: every {side} sample must be measured and above 0"
+                        ));
+                    }
+                }
+                let t = median(samples.torch.iter().flatten().copied().collect());
+                let s = median(samples.scratchy.iter().flatten().copied().collect());
+                let interval = (samples.torch.len() >= 2 && samples.scratchy.len() >= 2)
+                    .then(|| ratio_interval(metric.better(), &samples));
+                (t, s, interval)
+            }
+            (_, _, Some(_)) => {
+                return Err(format!(
+                    "{at}: a cell states its samples or its two values, never both"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "{at}: a cell needs both `torch` and `scratchy`, or `samples`"
+                ));
+            }
+        };
+        Ok(Cell {
+            model,
+            dtype,
+            metric,
+            conc,
+            tp,
+            context,
+            torch,
+            scratchy,
+            interval,
+            note,
+        })
+    }
+}
+
+/// Where a cell leaves the two stacks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    /// triton-scratchy is faster.
+    Ahead,
+    /// torch-spyre is faster.
+    Behind,
+    /// The measurements cannot tell the two apart.
+    Even,
 }
 
 impl Cell {
@@ -210,6 +334,88 @@ impl Cell {
             .better()
             .faster(Some(self.scratchy), Some(self.torch))
             .unwrap_or(f64::NAN)
+    }
+
+    /// Who the cell says is faster: by the ratio's 95% interval where the cell
+    /// has one (ahead or behind only when the whole interval is), by the
+    /// [`NOISE`] band where it has a single value a side.
+    pub fn verdict(&self) -> Verdict {
+        let (lo, hi) = self
+            .interval
+            .unwrap_or_else(|| (self.ratio() / (1.0 + NOISE), self.ratio() * (1.0 + NOISE)));
+        if lo > 1.0 {
+            Verdict::Ahead
+        } else if hi < 1.0 {
+            Verdict::Behind
+        } else {
+            Verdict::Even
+        }
+    }
+}
+
+/// The median of a set of values (the mean of the middle two when even).
+fn median(mut vs: Vec<f64>) -> f64 {
+    vs.sort_by(f64::total_cmp);
+    let n = vs.len();
+    if n % 2 == 1 {
+        vs[n / 2]
+    } else {
+        (vs[n / 2 - 1] + vs[n / 2]) / 2.0
+    }
+}
+
+/// The bootstrap's resamples: enough that the interval's ends move by well
+/// under a percent between seeds.
+const RESAMPLES: usize = 4000;
+
+/// The 95% interval of the ratio of the two stacks' medians, by a two-level
+/// bootstrap: each resample draws each stack's boots with replacement, then
+/// each drawn boot's values with replacement, so the interval carries the
+/// spread between boots as well as within one. The generator is seeded, so
+/// the same samples give the same interval on every build.
+fn ratio_interval(better: Better, samples: &Samples) -> (f64, f64) {
+    let mut rng = SplitMix(0x5eed_5b1e);
+    let mut ratios: Vec<f64> = (0..RESAMPLES)
+        .map(|_| {
+            let t = median(resample(&mut rng, &samples.torch));
+            let s = median(resample(&mut rng, &samples.scratchy));
+            better.faster(Some(s), Some(t)).unwrap_or(f64::NAN)
+        })
+        .collect();
+    ratios.sort_by(f64::total_cmp);
+    let at = |q: f64| ratios[((ratios.len() - 1) as f64 * q).round() as usize];
+    (at(0.025), at(0.975))
+}
+
+/// One resample of a stack: its boots drawn with replacement, then each drawn
+/// boot's values drawn with replacement, pooled.
+fn resample(rng: &mut SplitMix, boots: &[Vec<f64>]) -> Vec<f64> {
+    let mut out = Vec::new();
+    for _ in 0..boots.len() {
+        let boot = &boots[rng.below(boots.len())];
+        for _ in 0..boot.len() {
+            out.push(boot[rng.below(boot.len())]);
+        }
+    }
+    out
+}
+
+/// A small seeded generator (SplitMix64), for a bootstrap that builds the
+/// same every time.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// A uniform index below `n`.
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
     }
 }
 
@@ -253,6 +459,9 @@ pub struct ProgressCell {
     pub metric: Metric,
     #[serde(default = "one")]
     pub conc: u32,
+    /// The tensor-parallel degree the cell ran at (`Cell::tp`).
+    #[serde(default = "one")]
+    pub tp: u32,
     /// The context bucket the cell sits in ("~1k").
     pub context: String,
     /// main's value at the cell.
@@ -273,4 +482,117 @@ pub struct ProgressCell {
 pub struct Reps {
     pub main: Vec<f64>,
     pub pr: Vec<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cell, NOISE, Verdict};
+
+    /// An ITL cell (lower is better) with `values` as its value fields.
+    fn cell(values: &str) -> Result<Cell, serde_json::Error> {
+        serde_json::from_str(&format!(
+            r#"{{ "model": "m", "dtype": "fp16", "metric": "itl_ms", "context": "~1k", {values} }}"#
+        ))
+    }
+
+    /// Three boots of `n` values each, boot `b` request `r` at
+    /// `base + spread * ((b * n + r) % 7) / 6` — a repeatable spread.
+    fn boots(base: f64, spread: f64, n: usize) -> String {
+        let boot = |b: usize| {
+            (0..n)
+                .map(|r| format!("{}", base + spread * ((b * n + r) % 7) as f64 / 6.0))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!("[[{}], [{}], [{}]]", boot(0), boot(1), boot(2))
+    }
+
+    #[test]
+    fn a_cell_states_its_values_or_its_samples_never_both_never_neither() {
+        let both = cell(
+            r#""torch": 2.0, "scratchy": 1.0, "samples": { "torch": [[2.0]], "scratchy": [[1.0]] }"#,
+        );
+        assert!(both.err().unwrap().to_string().contains("never both"));
+        let neither = cell(r#""note": "n""#);
+        assert!(neither.err().unwrap().to_string().contains("needs both"));
+        let half = cell(r#""torch": 2.0"#);
+        assert!(half.err().unwrap().to_string().contains("needs both"));
+    }
+
+    #[test]
+    fn a_sample_must_be_measured_and_every_boot_hold_one() {
+        let zero = cell(r#""samples": { "torch": [[2.0, 0.0]], "scratchy": [[1.0]] }"#);
+        assert!(zero.err().unwrap().to_string().contains("above 0"));
+        let empty = cell(r#""samples": { "torch": [[2.0], []], "scratchy": [[1.0]] }"#);
+        assert!(
+            empty
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("at least one value")
+        );
+    }
+
+    #[test]
+    fn a_sampled_cells_values_are_each_stacks_median() {
+        let c = cell(
+            r#""samples": { "torch": [[30.0, 10.0], [20.0]], "scratchy": [[4.0, 1.0, 3.0, 2.0]] }"#,
+        )
+        .unwrap();
+        assert_eq!(c.torch, 20.0);
+        assert_eq!(c.scratchy, 2.5);
+        assert_eq!(c.ratio(), 8.0);
+    }
+
+    #[test]
+    fn a_clear_gap_is_a_verdict_and_an_overlap_is_not() {
+        // scratchy at ~20 ms against torch at ~30 ms, each spread over 2 ms:
+        // the whole interval sits above 1.
+        let gap = cell(&format!(
+            r#""samples": {{ "torch": {}, "scratchy": {} }}"#,
+            boots(30.0, 2.0, 10),
+            boots(20.0, 2.0, 10)
+        ))
+        .unwrap();
+        let (lo, hi) = gap.interval.unwrap();
+        assert!(
+            lo > 1.0 && lo <= gap.ratio() && gap.ratio() <= hi,
+            "{lo} {hi}"
+        );
+        assert_eq!(gap.verdict(), Verdict::Ahead);
+        // The same spread around one centre: no verdict, however many samples.
+        let overlap = cell(&format!(
+            r#""samples": {{ "torch": {}, "scratchy": {} }}"#,
+            boots(20.0, 4.0, 10),
+            boots(20.5, 4.0, 10)
+        ))
+        .unwrap();
+        let (lo, hi) = overlap.interval.unwrap();
+        assert!(lo < 1.0 && hi > 1.0, "{lo} {hi}");
+        assert_eq!(overlap.verdict(), Verdict::Even);
+    }
+
+    #[test]
+    fn the_interval_is_the_same_on_every_build() {
+        let samples = format!(
+            r#""samples": {{ "torch": {}, "scratchy": {} }}"#,
+            boots(30.0, 6.0, 16),
+            boots(26.0, 6.0, 16)
+        );
+        assert_eq!(
+            cell(&samples).unwrap().interval,
+            cell(&samples).unwrap().interval
+        );
+    }
+
+    #[test]
+    fn one_boot_a_side_has_no_interval_and_falls_back_to_the_noise_band() {
+        let c =
+            cell(r#""samples": { "torch": [[20.0, 21.0]], "scratchy": [[20.0, 20.5]] }"#).unwrap();
+        assert_eq!(c.interval, None);
+        assert!((c.ratio() - 1.0).abs() < NOISE);
+        assert_eq!(c.verdict(), Verdict::Even);
+        let single = cell(r#""torch": 30.0, "scratchy": 20.0"#).unwrap();
+        assert_eq!(single.verdict(), Verdict::Ahead);
+    }
 }

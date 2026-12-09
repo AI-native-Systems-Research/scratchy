@@ -929,21 +929,41 @@ pub const NOISE: f64 = 0.04;
 /// winner is handed back apart, as [`Tip`]'s tag: its series colour is the
 /// side it is (purple ours, teal theirs).
 pub fn verdict(metric: &str, ratio: f64, mine: &str, rival: &str) -> Verdict {
-    if (1.0 - NOISE..=1.0 + NOISE).contains(&ratio) {
-        Verdict {
-            text: format!("{metric} ×{ratio:.2}, within noise"),
-            tag: None,
-        }
+    let lead = if (1.0 - NOISE..=1.0 + NOISE).contains(&ratio) {
+        Lead::Even("within noise")
     } else if ratio > 1.0 {
-        Verdict {
+        Lead::Mine
+    } else {
+        Lead::Rival
+    };
+    verdict_for(metric, ratio, lead, mine, rival)
+}
+
+/// Who a ratio favours, as a caller has decided it: by the noise band
+/// ([`verdict`]), or by a sampled cell's interval.
+pub enum Lead {
+    Mine,
+    Rival,
+    /// Neither side, in the caller's word for why: "within noise", "not
+    /// separable".
+    Even(&'static str),
+}
+
+/// The tooltip heading for a ratio whose lead is already decided.
+pub fn verdict_for(metric: &str, ratio: f64, lead: Lead, mine: &str, rival: &str) -> Verdict {
+    match lead {
+        Lead::Even(why) => Verdict {
+            text: format!("{metric} ×{ratio:.2}, {why}"),
+            tag: None,
+        },
+        Lead::Mine => Verdict {
             text: format!("{metric} ×{ratio:.2} in favor of"),
             tag: Some((colour("s1"), mine.to_string())),
-        }
-    } else {
-        Verdict {
+        },
+        Lead::Rival => Verdict {
             text: format!("{metric} ×{:.2} in favor of", 1.0 / ratio),
             tag: Some((colour("s2"), rival.to_string())),
-        }
+        },
     }
 }
 

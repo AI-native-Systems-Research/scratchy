@@ -7,6 +7,7 @@
 //! charts every run of its bench script.
 
 mod data;
+pub mod import;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -19,12 +20,12 @@ use crate::carbon::{
     TabsKind, Tile, headers, part,
 };
 use crate::charts::{
-    BarPoint, NOISE, RatioSquare, Side, SparkAxes, Step, TableAxes, Tip, colour, glance_maps,
-    glance_mini, grouped_bars, highlight, sparkline, verdict,
+    BarPoint, Lead, NOISE, RatioSquare, Side, SparkAxes, Step, TableAxes, Tip, colour, glance_maps,
+    glance_mini, grouped_bars, highlight, sparkline, verdict_for,
 };
 use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
 use crate::{DASH, Site, datafile, slug, thousands_f};
-use data::{Cell, Dtype, Metric, Notes, Progress, Provenance, Sweep};
+use data::{Cell, Dtype, Metric, Notes, Progress, Provenance, Sweep, Verdict};
 
 /// The sweep files, relative to the site's root; copied to the same place under
 /// _site/, where the about table links to each.
@@ -117,7 +118,7 @@ fn problems(sweep: &Sweep) -> Vec<String> {
     for c in &sweep.cells {
         let at = format!(
             "{} {} {} conc {} at {}",
-            c.model,
+            Row::of(c).label(),
             c.dtype.label(),
             c.metric.short(),
             c.conc,
@@ -133,17 +134,32 @@ fn problems(sweep: &Sweep) -> Vec<String> {
         if !(c.torch.is_finite() && c.torch > 0.0 && c.scratchy.is_finite() && c.scratchy > 0.0) {
             out.push(format!("{at}: both values must be measured and above 0"));
         }
-        if !seen.insert((&c.model, c.dtype, c.metric, c.conc, &c.context)) {
+        if !seen.insert((Row::of(c), c.dtype, c.metric, c.conc, &c.context)) {
             out.push(format!("{at} is in the sweep twice"));
         }
     }
     if let Some(t) = &sweep.target
-        && cell(sweep, &t.model, t.dtype, t.metric, t.conc, &t.context).is_none()
+        && cell(
+            sweep,
+            &Row {
+                model: t.model.clone(),
+                tp: t.tp,
+            },
+            t.dtype,
+            t.metric,
+            t.conc,
+            &t.context,
+        )
+        .is_none()
     {
         out.push(format!(
             "target {}: no cell at {} {} {} conc {} at {}",
             t.label,
-            t.model,
+            Row {
+                model: t.model.clone(),
+                tp: t.tp
+            }
+            .label(),
             t.dtype.label(),
             t.metric.short(),
             t.conc,
@@ -302,13 +318,69 @@ fn is_date(s: &str) -> bool {
 
 // ---------------------------------------------------------------- accessors
 
-/// The models the sweep measured, in name order (granite's sizes sort with
-/// their names).
-fn models(sweep: &Sweep) -> Vec<String> {
-    let mut ms: Vec<String> = sweep.cells.iter().map(|c| c.model.clone()).collect();
+/// One row of the sweep's matrix: a model at a tensor-parallel degree. tp/1
+/// is the model whole on one card; a sharded row is the same model served
+/// across that many cards, both stacks.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Row {
+    model: String,
+    tp: u32,
+}
+
+impl Row {
+    /// The row a cell sits in: its model at its degree.
+    fn of(cell: &Cell) -> Row {
+        Row {
+            model: cell.model.clone(),
+            tp: cell.tp,
+        }
+    }
+
+    /// The name a grid or table heads the row with: the model alone at tp/1,
+    /// the model with its degree above it.
+    fn label(&self) -> String {
+        if self.tp > 1 {
+            format!("{} · tp/{}", self.model, self.tp)
+        } else {
+            self.model.clone()
+        }
+    }
+
+    /// The short name a panel or chart title carries: the model's size, with
+    /// its degree above one.
+    fn size(&self) -> String {
+        let base = size_name(&self.model);
+        if self.tp > 1 {
+            format!("{base} · tp/{}", self.tp)
+        } else {
+            base.to_string()
+        }
+    }
+}
+
+/// The models the sweep measured, each at its tensor-parallel degree, in name
+/// order (granite's sizes sort with their names; a model's degrees sort
+/// together after it).
+fn models(sweep: &Sweep) -> Vec<Row> {
+    let mut ms: Vec<Row> = sweep.cells.iter().map(Row::of).collect();
     ms.sort();
     ms.dedup();
     ms
+}
+
+/// Items as a sentence names them: "a", "a and b", "a, b and c".
+fn spoken_list<T: std::fmt::Display>(items: &[T]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [init @ .., last] => format!(
+            "{} and {last}",
+            init.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
 /// The sweep's context buckets, shortest first.
@@ -327,11 +399,11 @@ fn tokens(sweep: &Sweep, bucket: &str) -> f64 {
     f64::from(sweep.contexts.get(bucket).copied().unwrap_or(0))
 }
 
-/// The cells at one model, dtype, metric and concurrency, shortest context
+/// The cells at one row, dtype, metric and concurrency, shortest context
 /// first; a concurrency sweep's context-less cells keep file order.
 fn cells<'a>(
     sweep: &'a Sweep,
-    model: &str,
+    row: &Row,
     dtype: Dtype,
     metric: Metric,
     conc: u32,
@@ -339,7 +411,13 @@ fn cells<'a>(
     let mut cs: Vec<&Cell> = sweep
         .cells
         .iter()
-        .filter(|c| c.model == model && c.dtype == dtype && c.metric == metric && c.conc == conc)
+        .filter(|c| {
+            c.model == row.model
+                && c.tp == row.tp
+                && c.dtype == dtype
+                && c.metric == metric
+                && c.conc == conc
+        })
         .collect();
     let at = |c: &Cell| {
         c.context
@@ -354,14 +432,15 @@ fn cells<'a>(
 /// The cell at one point of the sweep, if it has one.
 fn cell<'a>(
     sweep: &'a Sweep,
-    model: &str,
+    row: &Row,
     dtype: Dtype,
     metric: Metric,
     conc: u32,
     context: &str,
 ) -> Option<&'a Cell> {
     sweep.cells.iter().find(|c| {
-        c.model == model
+        c.model == row.model
+            && c.tp == row.tp
             && c.dtype == dtype
             && c.metric == metric
             && c.conc == conc
@@ -403,19 +482,18 @@ fn fmt_unit(metric: Metric, v: f64) -> String {
     }
 }
 
-/// How a set of cells reads: who leads where. Ratios inside the noise band
-/// count as ties.
+/// How a set of cells reads: who leads where, by each cell's verdict (a cell
+/// the measurements cannot separate is a tie).
 fn lead_text(cells: &[&Cell]) -> String {
-    let (ahead, behind): (Vec<&Cell>, Vec<&Cell>) = cells.iter().partition(|c| {
-        let r = c.ratio();
-        r.is_finite() && r > 1.0 + NOISE
-    });
-    let behind: Vec<&Cell> = behind
-        .into_iter()
-        .filter(|c| {
-            let r = c.ratio();
-            r.is_finite() && r < 1.0 - NOISE
-        })
+    let ahead: Vec<&Cell> = cells
+        .iter()
+        .copied()
+        .filter(|c| c.verdict() == Verdict::Ahead)
+        .collect();
+    let behind: Vec<&Cell> = cells
+        .iter()
+        .copied()
+        .filter(|c| c.verdict() == Verdict::Behind)
         .collect();
     let ties = cells.len() - ahead.len() - behind.len();
     match (ahead.len(), behind.len()) {
@@ -504,38 +582,140 @@ fn bars(
     grouped_bars(data, keys, colours, axes, height, label)
 }
 
-/// One model's sparkline panel at one batch: its cells as steps along the
-/// context axis.
-struct Panel<'a> {
+/// One line pair of the scaling views: a model at one dtype, both stacks.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Series {
     model: String,
+    dtype: Dtype,
+}
+
+impl Series {
+    /// The series a cell belongs to.
+    fn of(cell: &Cell) -> Series {
+        Series {
+            model: cell.model.clone(),
+            dtype: cell.dtype,
+        }
+    }
+
+    /// The name a grid heads the series' column or row with.
+    fn label(&self) -> String {
+        format!("{} {}", self.model, self.dtype.label())
+    }
+
+    /// Whether a cell is one of the series'.
+    fn holds(&self, cell: &Cell) -> bool {
+        cell.model == self.model && cell.dtype == self.dtype
+    }
+}
+
+/// The model and dtype pairs the sweep measured, in name order, fp16 first.
+fn series(sweep: &Sweep) -> Vec<Series> {
+    let ss: BTreeSet<Series> = sweep.cells.iter().map(Series::of).collect();
+    ss.into_iter().collect()
+}
+
+/// The tensor-parallel degrees the sweep measured, smallest first.
+fn degrees(sweep: &Sweep) -> Vec<u32> {
+    let ds: BTreeSet<u32> = sweep.cells.iter().map(|c| c.tp).collect();
+    ds.into_iter().collect()
+}
+
+/// The context a scaling view that holds context still holds it at: the
+/// sweep's middle bucket, a chat-length prompt between the short and the long.
+fn held_context(sweep: &Sweep) -> String {
+    let cs = contexts(sweep);
+    cs.get(cs.len() / 2).cloned().unwrap_or_default()
+}
+
+/// The three dimensions of the sweep's matrix a scaling view runs along. Each
+/// view rows its grid by one of the other two and holds the third at one value
+/// ([`Along::held`]), so every line is one dimension changing alone.
+#[derive(Clone, Copy)]
+enum Along {
+    /// Prompt length: the context buckets, a row per degree, at batch 1.
+    Context,
+    /// Concurrency: the batch rungs, a row per degree, at the held context.
+    Batch,
+    /// Tensor parallelism: the degrees, a row per batch rung, at the held context.
+    Tp,
+}
+
+impl Along {
+    /// The axis caption under the lines.
+    fn axis(self) -> &'static str {
+        match self {
+            Along::Context => "context tokens",
+            Along::Batch => "batch",
+            Along::Tp => "tensor-parallel degree",
+        }
+    }
+
+    /// The values the view's grid rows by.
+    fn rows(self, sweep: &Sweep) -> Vec<u32> {
+        match self {
+            Along::Context | Along::Batch => degrees(sweep),
+            Along::Tp => BATCHES.to_vec(),
+        }
+    }
+
+    /// A row's heading.
+    fn row_label(self, row: u32) -> String {
+        match self {
+            Along::Context | Along::Batch => format!("tp/{row}"),
+            Along::Tp => format!("batch {row}"),
+        }
+    }
+
+    /// What the view holds still, as its captions say it.
+    fn held(self, context: &str) -> String {
+        match self {
+            Along::Context => "at batch 1".to_string(),
+            Along::Batch | Along::Tp => format!("at context {context}"),
+        }
+    }
+
+    /// Whether a cell sits on the view's row `row`, at the value it holds.
+    fn on(self, cell: &Cell, row: u32, context: &str) -> bool {
+        let at_context = cell.context.as_deref() == Some(context);
+        match self {
+            Along::Context => cell.tp == row && cell.conc == 1,
+            Along::Batch => cell.tp == row && at_context,
+            Along::Tp => cell.conc == row && at_context,
+        }
+    }
+
+    /// A cell's place along the axis.
+    fn x(self, sweep: &Sweep, cell: &Cell) -> f64 {
+        match self {
+            Along::Context => tokens(sweep, cell.context.as_deref().unwrap_or("")),
+            Along::Batch => f64::from(cell.conc),
+            Along::Tp => f64::from(cell.tp),
+        }
+    }
+
+    /// A cell's tick under the axis.
+    fn tick(self, cell: &Cell) -> String {
+        match self {
+            Along::Context => cell.context.clone().unwrap_or_default(),
+            Along::Batch => cell.conc.to_string(),
+            Along::Tp => format!("tp/{}", cell.tp),
+        }
+    }
+}
+
+/// One sparkline of a scaling view: a series' cells on one row, in axis order,
+/// and the steps the line draws through them.
+struct Line<'a> {
     cells: Vec<&'a Cell>,
     steps: Vec<Step>,
 }
 
-/// One model's cells at one batch, as a sparkline's steps.
-fn panel<'a>(sweep: &'a Sweep, model: &str, dtype: Dtype, metric: Metric, conc: u32) -> Panel<'a> {
-    let cs = cells(sweep, model, dtype, metric, conc);
-    let steps = cs
-        .iter()
-        .map(|c| Step {
-            x: tokens(sweep, c.context.as_deref().unwrap_or("")),
-            scratchy: Some(c.scratchy),
-            rival: Some(c.torch),
-            highlight: false,
-        })
-        .collect();
-    Panel {
-        model: model.to_string(),
-        cells: cs,
-        steps,
-    }
-}
-
-/// The sparkline small multiple: every batch rung's models along the context
-/// buckets, scratchy against torch-spyre — a row per batch, a column per
-/// model, the gap filled blue ahead and red behind. The columns are headed
-/// as the heat maps head theirs; a rung the sweep left unmeasured says so.
-fn spark_panel(sweep: &Sweep, dtype: Dtype, metric: Metric) -> Element {
+/// The scaling small multiple: each model and dtype's cells along one
+/// dimension, scratchy against torch-spyre — a column per model and dtype, a
+/// row per value of a second dimension, the third held still — the gap filled
+/// blue ahead and red behind. A row the sweep left unmeasured says so.
+fn scaling_panel(sweep: &Sweep, metric: Metric, along: Along) -> Element {
     let value = match metric {
         Metric::Itl => "ITL ms",
         Metric::Ttft => "TTFT ms",
@@ -543,66 +723,86 @@ fn spark_panel(sweep: &Sweep, dtype: Dtype, metric: Metric) -> Element {
     };
     let axes = SparkAxes {
         better: metric.better(),
-        along: "context tokens",
+        along: along.axis(),
         value,
         carry: false,
     };
-    let models = models(sweep);
-    let rungs: Vec<(u32, Vec<Panel>)> = BATCHES
-        .iter()
-        .map(|&b| {
-            let mut ps: Vec<Panel> = models
+    let context = held_context(sweep);
+    let columns = series(sweep);
+    let rows: Vec<(u32, Vec<Line>)> = along
+        .rows(sweep)
+        .into_iter()
+        .map(|row| {
+            let lines = columns
                 .iter()
-                .map(|m| panel(sweep, m, dtype, metric, b))
+                .map(|s| {
+                    let mut cs: Vec<&Cell> = sweep
+                        .cells
+                        .iter()
+                        .filter(|c| s.holds(c) && c.metric == metric && along.on(c, row, &context))
+                        .collect();
+                    cs.sort_by(|a, b| along.x(sweep, a).total_cmp(&along.x(sweep, b)));
+                    let mut steps: Vec<Step> = cs
+                        .iter()
+                        .map(|c| Step {
+                            x: along.x(sweep, c),
+                            scratchy: Some(c.scratchy),
+                            rival: Some(c.torch),
+                            highlight: false,
+                        })
+                        .collect();
+                    highlight(steps.iter_mut().map(|st| (metric.better(), st)));
+                    Line { cells: cs, steps }
+                })
                 .collect();
-            for p in &mut ps {
-                highlight(p.steps.iter_mut().map(|st| (metric.better(), st)));
-            }
-            (b, ps)
+            (row, lines)
         })
         .collect();
     let grid = format!(
-        "display: grid; grid-template-columns: 5.5rem repeat({}, minmax(0, 16rem)); \
+        "display: grid; grid-template-columns: 5.5rem repeat({}, minmax(0, 14rem)); \
          column-gap: 1.5rem; row-gap: 1.25rem; align-items: start",
-        models.len()
+        columns.len()
     );
+    let held = along.held(&context);
     rsx! {
         div { style: "{grid}",
             div {}
-            for m in &models {
-                div { style: "text-align: center", "{m}" }
+            for s in &columns {
+                div { style: "text-align: center", "{s.label()}" }
             }
-            for (rung, ps) in &rungs {
-                div { "batch {rung}" }
-                if ps.iter().all(|p| p.cells.is_empty()) {
+            for (row, lines) in &rows {
+                div { "{along.row_label(*row)}" }
+                if lines.iter().all(|l| l.cells.is_empty()) {
                     div { style: "grid-column: 2 / -1; font-size: 0.875rem; color: var(--cds-text-secondary)",
-                        "not yet measured at this batch"
+                        "not measured at {along.row_label(*row)}"
                     }
                 } else {
-                    for p in ps {
-                        if p.steps.len() >= 2 {
+                    for (line, s) in lines.iter().zip(&columns) {
+                        if line.steps.len() >= 2 {
                             {sparkline(
-                                &p.steps,
+                                &line.steps,
                                 axes,
                                 SCRATCHY,
                                 TORCH,
-                                Some(p.cells.iter().map(|c| c.context.clone().unwrap_or_default()).collect()),
+                                Some(line.cells.iter().map(|c| along.tick(c)).collect()),
                                 "5rem",
                                 &format!(
-                                    "{}, {} by context at batch {rung}, triton-scratchy against torch-spyre",
-                                    p.model, metric.label()
+                                    "{}, {} by {} at {}, {held}, triton-scratchy against torch-spyre",
+                                    s.label(),
+                                    metric.label(),
+                                    along.axis(),
+                                    along.row_label(*row),
                                 ),
                             )}
-                        } else if let Some(only) = p.cells.first() {
+                        } else if let Some(only) = line.cells.first() {
                             p { style: "font-size: 0.875rem; color: var(--cds-text-secondary)",
                                 "One cell only: {fmt_value(metric, only.scratchy)} against \
-                                 {fmt_value(metric, only.torch)} at \
-                                 {only.context.as_deref().unwrap_or(DASH)} — \
-                                 ×{only.ratio():.2}. Rest of the curve pending re-measure."
+                                 {fmt_value(metric, only.torch)} at {along.tick(only)} — \
+                                 ×{only.ratio():.2}."
                             }
                         } else {
                             p { style: "font-size: 0.875rem; color: var(--cds-text-secondary)",
-                                "not yet measured at this batch"
+                                "not measured"
                             }
                         }
                     }
@@ -612,11 +812,58 @@ fn spark_panel(sweep: &Sweep, dtype: Dtype, metric: Metric) -> Element {
     }
 }
 
+/// One scaling view's tab: its prefill grid, then its decode grid.
+fn scaling_tab(sweep: &Sweep, along: Along, intro: &str) -> Element {
+    let held = along.held(&held_context(sweep));
+    rsx! {
+        div { style: "contain: inline-size",
+            Stack { gap: 4,
+                p { "{intro} Everything else held still, {held}. Blue fill where triton-scratchy \
+                     is ahead, red where it is behind; each fill carries its × factor." }
+                strong { "Prefill: time to first token" }
+                {scaling_panel(sweep, Metric::Ttft, along)}
+                strong { "Decode: inter-token latency" }
+                {scaling_panel(sweep, Metric::Itl, along)}
+            }
+        }
+    }
+}
+
+/// A cell's verdict as a table states it: by its 95% interval where it has
+/// samples, by the noise band where it has one value a side.
+fn verdict_label(c: &Cell) -> &'static str {
+    match (c.verdict(), c.interval.is_some()) {
+        (Verdict::Ahead, _) => "triton-scratchy faster",
+        (Verdict::Behind, _) => "torch-spyre faster",
+        (Verdict::Even, _) => even_word(c),
+    }
+}
+
+/// Why a cell is even, in the page's words: its interval spans ×1 where it
+/// has samples, its ratio sits in the noise band where it has one value a side.
+fn even_word(c: &Cell) -> &'static str {
+    if c.interval.is_some() {
+        "not separable"
+    } else {
+        "within noise"
+    }
+}
+
+/// Who a cell favours, as its tooltip heads it: the same verdict its table
+/// row states.
+fn lead(c: &Cell) -> Lead {
+    match c.verdict() {
+        Verdict::Ahead => Lead::Mine,
+        Verdict::Behind => Lead::Rival,
+        Verdict::Even => Lead::Even(even_word(c)),
+    }
+}
+
 /// One metric's table for one model: both stacks' values by context, the
 /// ratio, and scratchy's own ÷ perfect scaling.
 fn metric_table(sweep: &Sweep, cs: &[&Cell], first_header: &str) -> Element {
     rsx! {
-        Table { headers: headers([first_header, "torch-spyre", "triton-scratchy", "÷ perfect", "× vs torch-spyre"]),
+        Table { headers: headers([first_header, "torch-spyre", "triton-scratchy", "÷ perfect", "× vs torch-spyre", "95% interval", "verdict"]),
             for c in cs {
                 TableRow {
                     TableCell { "{c.context.as_deref().unwrap_or(DASH)}" }
@@ -629,6 +876,13 @@ fn metric_table(sweep: &Sweep, cs: &[&Cell], first_header: &str) -> Element {
                         }
                     }
                     TableCell { "×{c.ratio():.2}" }
+                    TableCell {
+                        {
+                            c.interval
+                                .map_or_else(|| DASH.to_string(), |(lo, hi)| format!("×{lo:.2}–×{hi:.2}"))
+                        }
+                    }
+                    TableCell { "{verdict_label(c)}" }
                 }
             }
         }
@@ -637,10 +891,12 @@ fn metric_table(sweep: &Sweep, cs: &[&Cell], first_header: &str) -> Element {
 
 // ----------------------------------------------------------------- sections
 
-/// The glance's first panel's name.
+/// The glance's panels' names: the heat maps, then a scaling view per
+/// dimension of the matrix.
 const HEAT_MAPS: &str = "Heat maps";
-const DECODE_SPARKS: &str = "Decode by context";
-const PREFILL_SPARKS: &str = "Prefill by context";
+const BY_CONTEXT: &str = "Prompt length";
+const BY_BATCH: &str = "Concurrency";
+const BY_TP: &str = "Tensor parallelism";
 
 /// The batch rungs the grids and sparklines row by: the requests a cell
 /// decodes at once. Sixteen and up corrupt on this stack, so eight is the
@@ -648,25 +904,36 @@ const PREFILL_SPARKS: &str = "Prefill by context";
 /// or a pending line (sparklines).
 const BATCHES: [u32; 3] = [1, 4, 8];
 
-/// The glance's heat maps as metal.html draws its own: a row per dtype, a
-/// column per model, each cell the model's prefill grid then its decode
-/// grid — the batch rungs down, the context buckets across.
+/// The glance's heat maps as metal.html draws its own: a row per model and
+/// dtype, a column per tensor-parallel degree, each cell that row's prefill
+/// grid then its decode grid — the batch rungs down, the context buckets
+/// across. So the whole matrix is on one screen, every dimension of it along
+/// one axis.
 fn glance(sweep: &Sweep) -> Element {
-    let (models, contexts) = (models(sweep), contexts(sweep));
-    let dtypes: BTreeSet<Dtype> = sweep.cells.iter().map(|c| c.dtype).collect();
-    let stems: Vec<&str> = models.iter().map(String::as_str).collect();
-    let rows: Vec<&str> = dtypes.iter().map(|d| d.label()).collect();
+    let contexts = contexts(sweep);
+    let rows = series(sweep);
+    let degrees = degrees(sweep);
+    let row_labels: Vec<String> = rows.iter().map(Series::label).collect();
+    let column_labels: Vec<String> = degrees.iter().map(|d| format!("tp/{d}")).collect();
+    // glance_maps hands a square back by its row's and column's labels; these
+    // maps take each label back to what it names.
+    let row_of: BTreeMap<&str, &Series> =
+        row_labels.iter().map(String::as_str).zip(&rows).collect();
+    let degree_of: BTreeMap<&str, u32> = column_labels
+        .iter()
+        .map(String::as_str)
+        .zip(degrees.iter().copied())
+        .collect();
+    let row_names: Vec<&str> = row_labels.iter().map(String::as_str).collect();
+    let column_names: Vec<&str> = column_labels.iter().map(String::as_str).collect();
     let metrics = [(Metric::Ttft, "Prefill"), (Metric::Itl, "Decode")];
-    // glance_maps hands a row back as its label; the dtypes' labels are the
-    // only labels a row can be.
-    let dtype_of = |row: &str| {
-        if row == Dtype::Fp8.label() {
-            Dtype::Fp8
-        } else {
-            Dtype::Fp16
-        }
-    };
-    let mini = |model: &str, dtype: Dtype, metric: Metric, name: &str| -> Element {
+    let mini = |series: &Series, tp: u32, metric: Metric, name: &str| -> Element {
+        let owned = Row {
+            model: series.model.clone(),
+            tp,
+        };
+        let row = &owned;
+        let dtype = series.dtype;
         let grid = TableAxes {
             across: ("context", contexts.clone()),
             down: ("batch", BATCHES.iter().map(|b| b.to_string()).collect()),
@@ -678,17 +945,18 @@ fn glance(sweep: &Sweep) -> Element {
                     // Batched decode is measured as throughput, so a decode
                     // grid lights a square the sweep has no ITL cell for
                     // from its tok/s cell at the same batch and context.
-                    let found = cell(sweep, model, dtype, metric, b, c).or_else(|| {
+                    let found = cell(sweep, row, dtype, metric, b, c).or_else(|| {
                         if metric == Metric::Itl {
-                            cell(sweep, model, dtype, Metric::TokS, b, c)
+                            cell(sweep, row, dtype, Metric::TokS, b, c)
                         } else {
                             None
                         }
                     });
                     let v = found.and_then(|hit| {
                         let r = hit.ratio();
-                        r.is_finite()
-                            .then(|| verdict(metric.short(), r, SCRATCHY.line, TORCH.line))
+                        r.is_finite().then(|| {
+                            verdict_for(metric.short(), r, lead(hit), SCRATCHY.line, TORCH.line)
+                        })
                     });
                     RatioSquare {
                         across: c.clone(),
@@ -702,7 +970,7 @@ fn glance(sweep: &Sweep) -> Element {
                             tag: v.and_then(|v| v.tag),
                             accuracy: None,
                             rows: vec![
-                                ("Model", model.to_string()),
+                                ("Model", row.label()),
                                 ("dtype", dtype.label().to_string()),
                                 ("Workload", format!("{c} context @ batch {b}")),
                                 (
@@ -731,67 +999,78 @@ fn glance(sweep: &Sweep) -> Element {
             format!("scratchy/{}", TORCH.line),
             name,
             "no ratios",
-            &format!("{model} {} {}", dtype.label(), metric.label()),
+            &format!("{} {} {}", row.label(), dtype.label(), metric.label()),
         )
     };
     rsx! {
         Section { id: "glance", level: 2,
             Stack { gap: 4,
                 Heading { "At a glance" }
-                Tile { style: "width: fit-content; max-width: 100%",
+                // At least as wide as its four tabs, however few columns the
+                // sweep's degrees give the heat maps.
+                Tile { style: "width: fit-content; min-width: min(100%, 44rem); max-width: 100%",
                     Stack { gap: 5,
                         Tabs { selected: slug(HEAT_MAPS), kind: TabsKind::Contained,
                             TabItem { value: slug(HEAT_MAPS), target: Some(slug(HEAT_MAPS)), selected: true, "{HEAT_MAPS}" }
-                            TabItem { value: slug(PREFILL_SPARKS), target: Some(slug(PREFILL_SPARKS)), selected: false, "{PREFILL_SPARKS}" }
-                            TabItem { value: slug(DECODE_SPARKS), target: Some(slug(DECODE_SPARKS)), selected: false, "{DECODE_SPARKS}" }
+                            TabItem { value: slug(BY_CONTEXT), target: Some(slug(BY_CONTEXT)), selected: false, "{BY_CONTEXT}" }
+                            TabItem { value: slug(BY_BATCH), target: Some(slug(BY_BATCH)), selected: false, "{BY_BATCH}" }
+                            TabItem { value: slug(BY_TP), target: Some(slug(BY_TP)), selected: false, "{BY_TP}" }
                         }
                         div {
                             ContentPanel { id: slug(HEAT_MAPS), shown: true,
                                 Stack { gap: 5,
                                     p { style: "contain: inline-size",
-                                        "Each model and dtype block holds the model's prefill (time to \
-                                         first token) grid, then its decode (inter-token latency) grid — \
-                                         a row per dtype, a column per model — on one IBM Spyre card. \
-                                         Inside a grid, rows are batch, the requests decoded at once (1, \
-                                         4, 8), and columns context, short to long. Colour is how \
-                                         many times faster triton-scratchy is than torch-spyre. Blue \
-                                         faster, red slower, the middle step within noise. Hover a \
-                                         square for its ratio; a striped square is a cell the sweep did \
-                                         not measure. A batched decode square the sweep has no ITL \
-                                         cell for falls back to its throughput (tok/s) cell there."
+                                        "A row per model and dtype, a column per tensor-parallel \
+                                         degree: tp/1 is the model on one card, tp/W sharded across \
+                                         W cards, both stacks serving it that wide. Each block holds \
+                                         the prefill (time to first token) grid, then the decode \
+                                         (inter-token latency) grid. Inside a grid, rows are batch, \
+                                         the requests decoded at once (1, 4, 8), and columns \
+                                         context, short to long. Colour is how many times faster \
+                                         triton-scratchy is than torch-spyre. Blue faster, red \
+                                         slower, the middle step within noise. Hover a square for \
+                                         its ratio; a striped square is a cell the sweep did not \
+                                         measure. A batched decode square the sweep has no ITL cell \
+                                         for falls back to its throughput (tok/s) cell there."
                                     }
-                                    {glance_maps(&rows, &stems, "minmax(0, 11.5rem)", true, |row, model| rsx! {
-                                        for (metric, name) in metrics {
-                                            {mini(model, dtype_of(row), metric, name)}
+                                    {glance_maps(&row_names, &column_names, "minmax(0, 11.5rem)", true, |row, column| {
+                                        match (row_of.get(row), degree_of.get(column)) {
+                                            (Some(series), Some(&tp)) => rsx! {
+                                                for (metric, name) in metrics {
+                                                    {mini(series, tp, metric, name)}
+                                                }
+                                            },
+                                            _ => rsx! {},
                                         }
                                     })}
                                 }
                             }
-                            ContentPanel { id: slug(PREFILL_SPARKS), shown: false,
-                                div { style: "contain: inline-size",
-                                    Stack { gap: 4,
-                                        p { "Time to first token as prompts grow, fp16: a row per \
-                                             batch, the requests decoded at once (1, 4, 8). Blue \
-                                             fill where triton-scratchy is ahead, red where it is \
-                                             behind; each fill carries its × factor. A panel whose \
-                                             axis ends early stops at the longest context the sweep \
-                                             measured at that batch." }
-                                        {spark_panel(sweep, Dtype::Fp16, Metric::Ttft)}
-                                    }
-                                }
+                            ContentPanel { id: slug(BY_CONTEXT), shown: false,
+                                {scaling_tab(
+                                    sweep,
+                                    Along::Context,
+                                    "Prompt-length scaling: each stack's latency as the prompt grows, \
+                                     a column per model and dtype, a row per tensor-parallel degree.",
+                                )}
                             }
-                            ContentPanel { id: slug(DECODE_SPARKS), shown: false,
-                                div { style: "contain: inline-size",
-                                    Stack { gap: 4,
-                                        p { "triton-scratchy against torch-spyre as context grows, \
-                                             fp16: a row per batch, the requests decoded at once (1, \
-                                             4, 8). Blue fill where triton-scratchy is ahead, red \
-                                             where it is behind; each fill carries its × factor. A \
-                                             panel whose axis ends early stops at the longest context \
-                                             the sweep measured at that batch." }
-                                        {spark_panel(sweep, Dtype::Fp16, Metric::Itl)}
-                                    }
-                                }
+                            ContentPanel { id: slug(BY_BATCH), shown: false,
+                                {scaling_tab(
+                                    sweep,
+                                    Along::Batch,
+                                    "Concurrency scaling: each stack's latency as more requests \
+                                     share the cards (batch 1, 4, 8), a column per model and dtype, \
+                                     a row per tensor-parallel degree. Past batch 1 decode is each \
+                                     request's inter-token latency under that batch (TPOT).",
+                                )}
+                            }
+                            ContentPanel { id: slug(BY_TP), shown: false,
+                                {scaling_tab(
+                                    sweep,
+                                    Along::Tp,
+                                    "Tensor-parallel scaling: each stack's latency as the model is \
+                                     sharded across more cards (tp/1, 2, 4, 8), a column per model \
+                                     and dtype, a row per batch.",
+                                )}
                             }
                         }
                     }
@@ -841,7 +1120,7 @@ fn metric_section(
             let lead = lead_text(&cs);
             Some(part(
                 3,
-                &format!("{}, {}, one request at a time", size_name(m), dtype.label()),
+                &format!("{}, {}, one request at a time", m.size(), dtype.label()),
                 rsx! {
                     "{metric.label()} by context bucket (p50 where a median). {lead}. Lower is \
                      better; × vs torch-spyre and ÷ perfect are in the table."
@@ -850,11 +1129,12 @@ fn metric_section(
                     Stack { gap: 3,
                         {bars(
                             &groups,
-                            (&(spec.title)(size_name(m)), spec.xlabel, spec.ylabel),
+                            (&(spec.title)(&m.size()), spec.xlabel, spec.ylabel),
                             "220px",
                             &format!(
                                 "{}, {} by context, triton-scratchy against torch-spyre",
-                                m, metric.label()
+                                m.label(),
+                                metric.label()
                             ),
                         )}
                         Fold { title: "Table view",
@@ -961,7 +1241,7 @@ fn conc_section(sweep: &Sweep) -> Element {
                 .filter_map(|m| {
                     let cs = cells(sweep, m, Dtype::Fp16, Metric::TokS, conc);
                     let c = cs.first().copied()?;
-                    Some((size_name(m).to_string(), Some(c.torch), Some(c.scratchy), c))
+                    Some((m.size(), Some(c.torch), Some(c.scratchy), c))
                 })
                 .collect();
             if rows.is_empty() {
@@ -1051,7 +1331,7 @@ fn fp8_section(sweep: &Sweep) -> Element {
         .filter_map(|m| {
             let cs = cells(sweep, m, Dtype::Fp8, Metric::Itl, 1);
             let c = cs.first().copied()?;
-            Some((size_name(m).to_string(), Some(c.torch), Some(c.scratchy)))
+            Some((m.size(), Some(c.torch), Some(c.scratchy)))
         })
         .collect();
     let itl: Vec<&Cell> = all
@@ -1083,7 +1363,7 @@ fn fp8_section(sweep: &Sweep) -> Element {
                                 for c in &all {
                                     TableRow {
                                         TableCell {
-                                            "{size_name(&c.model)} · {c.metric.short()} · \
+                                            "{Row::of(c).size()} · {c.metric.short()} · \
                                              {c.context.as_deref().unwrap_or(DASH)}"
                                         }
                                         TableCell { "{fmt_value(c.metric, c.torch)}" }
@@ -1130,25 +1410,16 @@ struct ProgressRow {
     note: Option<String>,
 }
 
-/// A cell's place on the sweep grid: model, dtype, metric, concurrency and
-/// context bucket — the key of every progress table row and timeline.
-type CellKey = (String, Dtype, Metric, u32, String);
+/// A cell's place on the sweep grid: model, dtype, metric, concurrency,
+/// tensor-parallel degree and context bucket — the key of every progress
+/// table row and timeline.
+type CellKey = (String, Dtype, Metric, u32, u32, String);
 
 /// The cells the perf PRs are moving: every key any progress entry measured.
 fn moved_keys(progress: &[(PathBuf, Progress)]) -> BTreeSet<CellKey> {
     progress
         .iter()
-        .flat_map(|(_, p)| {
-            p.cells.iter().map(|c| {
-                (
-                    c.model.clone(),
-                    c.dtype,
-                    c.metric,
-                    c.conc,
-                    c.context.clone(),
-                )
-            })
-        })
+        .flat_map(|(_, p)| p.cells.iter().map(cell_key))
         .collect()
 }
 
@@ -1166,8 +1437,7 @@ fn progress_rows(
     // Sweeps load oldest first: each one with the cell supersedes the last.
     for (_, s) in sweeps {
         for c in &s.cells {
-            let Some(context) = &c.context else { continue };
-            let key = (c.model.clone(), c.dtype, c.metric, c.conc, context.clone());
+            let Some(key) = sweep_key(c) else { continue };
             if !moved.contains(&key) {
                 continue;
             }
@@ -1233,8 +1503,7 @@ fn progress_timelines(
         let mut sources: Vec<TimelineSource> = Vec::new();
         for (_, s) in sweeps {
             for c in &s.cells {
-                let Some(context) = &c.context else { continue };
-                if (c.model.clone(), c.dtype, c.metric, c.conc, context.clone()) == key {
+                if sweep_key(c).is_some_and(|k| k == key) {
                     sources.push(TimelineSource {
                         order: (s.date.clone(), false, 0),
                         name: s.date[5..].to_string(),
@@ -1298,10 +1567,9 @@ fn progress_timelines(
 fn apply_progress(sweep: &mut Sweep, rows: &BTreeMap<CellKey, ProgressRow>) -> Vec<String> {
     let mut sources = BTreeSet::new();
     for c in &mut sweep.cells {
-        let Some(context) = c.context.clone() else {
+        let Some(key) = sweep_key(c) else {
             continue;
         };
-        let key = (c.model.clone(), c.dtype, c.metric, c.conc, context);
         let Some(row) = rows.get(&key) else { continue };
         // Only a PR-sourced row is newer than this sweep's own value: a
         // sweep newer than every PR leaves the cell as it measured it.
@@ -1333,7 +1601,7 @@ fn progress_vocabulary(
     progress: &[(PathBuf, Progress)],
     sweeps: &[(PathBuf, Sweep)],
 ) -> Vec<String> {
-    let models: BTreeSet<String> = sweeps.iter().flat_map(|(_, s)| models(s)).collect();
+    let rows: BTreeSet<Row> = sweeps.iter().flat_map(|(_, s)| models(s)).collect();
     let contexts: BTreeSet<String> = sweeps
         .iter()
         .flat_map(|(_, s)| s.contexts.keys().cloned())
@@ -1341,10 +1609,13 @@ fn progress_vocabulary(
     let mut out = Vec::new();
     for (_, p) in progress {
         for c in &p.cells {
-            if !models.contains(c.model.as_str()) {
+            if !rows.contains(&Row {
+                model: c.model.clone(),
+                tp: c.tp,
+            }) {
                 out.push(format!(
-                    "progress {}: model {} is not one the sweeps measured",
-                    p.pr, c.model
+                    "progress {}: model {} at tp/{} is not one the sweeps measured",
+                    p.pr, c.model, c.tp
                 ));
             }
             if !contexts.contains(c.context.as_str()) {
@@ -1365,17 +1636,37 @@ fn cell_key(c: &data::ProgressCell) -> CellKey {
         c.dtype,
         c.metric,
         c.conc,
+        c.tp,
         c.context.clone(),
     )
 }
 
+/// A sweep cell's place on the same grid: the progress machinery's key for a
+/// cell the sweeps measured. A concurrency sweep's context-less cell has no
+/// place on the grid, so it keys nothing.
+fn sweep_key(c: &Cell) -> Option<CellKey> {
+    let context = c.context.as_deref()?;
+    Some((
+        c.model.clone(),
+        c.dtype,
+        c.metric,
+        c.conc,
+        c.tp,
+        context.to_string(),
+    ))
+}
+
 /// A cell's name in the Progress section's tables and timelines: model size,
-/// dtype, metric, concurrency and context bucket.
+/// dtype, metric, tensor-parallel degree, concurrency and context bucket.
 fn cell_name(key: &CellKey) -> String {
-    let (model, dtype, metric, conc, context) = key;
+    let (model, dtype, metric, conc, tp, context) = key;
     let base = format!(
         "{} · {} · {}",
-        size_name(model),
+        Row {
+            model: model.clone(),
+            tp: *tp,
+        }
+        .size(),
         dtype.label(),
         metric.short()
     );
@@ -1637,7 +1928,7 @@ fn tiles(sweep: &Sweep) -> Element {
         out.push(tile(
             format!(
                 "fp8 decode · {} · {}",
-                size_name(&m),
+                m.size(),
                 c.context.as_deref().unwrap_or("short context")
             ),
             format!("×{:.1}", c.ratio()),
@@ -1652,7 +1943,17 @@ fn tiles(sweep: &Sweep) -> Element {
     }
     // The sweep's target, beside where its cell is today.
     if let Some(t) = &sweep.target
-        && let Some(c) = cell(sweep, &t.model, t.dtype, t.metric, t.conc, &t.context)
+        && let Some(c) = cell(
+            sweep,
+            &Row {
+                model: t.model.clone(),
+                tp: t.tp,
+            },
+            t.dtype,
+            t.metric,
+            t.conc,
+            &t.context,
+        )
     {
         let now = format!(
             "today {} (torch-spyre {})",
@@ -1697,7 +1998,7 @@ fn tiles(sweep: &Sweep) -> Element {
             }
         });
         out.push(tile(
-            format!("fp16 decode · {} · conc-1", size_name(&m)),
+            format!("fp16 decode · {} · conc-1", m.size()),
             format!("×{:.2}", first.ratio()),
             format!(
                 "{} torch-spyre — {} vs {} ms at {}",
@@ -1719,7 +2020,7 @@ fn tiles(sweep: &Sweep) -> Element {
         let c = cs[0];
         let ahead = c.ratio() > 1.0;
         out.push(tile(
-            format!("fp16 throughput · {} · conc-{conc}", size_name(&m)),
+            format!("fp16 throughput · {} · conc-{conc}", m.size()),
             format!("×{:.2}", c.ratio()),
             format!(
                 "{} torch-spyre — {} vs {} tok/s",
@@ -1821,7 +2122,7 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
     let (intro, tiles, body) = match &latest {
         None => (
             rsx! {
-                "scratchy's Spyre path against torch-spyre on one Spyre card, per A/B sweep."
+                "scratchy's Spyre path against torch-spyre on Spyre cards, per A/B sweep."
             },
             rsx! {},
             rsx! {
@@ -1847,19 +2148,31 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
             if !progress.is_empty() {
                 sections.push(("progress".to_string(), "Progress".to_string()));
             }
-            let names = models(sweep).join(" and ");
+            let mut names: Vec<&str> = sweep.cells.iter().map(|c| c.model.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            let mut degrees: Vec<u32> = sweep.cells.iter().map(|c| c.tp).collect();
+            degrees.sort_unstable();
+            degrees.dedup();
+            let names = spoken_list(&names);
+            let degrees = spoken_list(
+                &degrees
+                    .iter()
+                    .map(|w| format!("tp/{w}"))
+                    .collect::<Vec<_>>(),
+            );
             let torch = &sweep.torch_spyre;
             let ours = &sweep.triton_scratchy;
             (
                 rsx! {
                     p {
-                        "scratchy's Spyre path against torch-spyre on one Spyre card: {names}, \
-                         decode, prefill, concurrency and fp8, from the A/B sweep of \
+                        "scratchy's Spyre path against torch-spyre on Spyre cards: {names} at \
+                         {degrees}, decode, prefill, concurrency and fp8, from the A/B sweep of \
                          {sweep.date} — triton-scratchy at " code { "{ours.sha8()}" }
                         if let Some(since) = &sweep.since { " ({since} in)" }
                         ", torch-spyre measured {torch.measured} on \
-                         {torch.host.as_deref().unwrap_or(\"the card\")}. Two harnesses, one \
-                         card: compare ratios, not absolutes."
+                         {torch.host.as_deref().unwrap_or(\"the cards\")}. Two harnesses on the \
+                         same cards: compare ratios, not absolutes."
                     }
                     if !freshened.is_empty() {
                         p {
@@ -1905,8 +2218,8 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
             assets,
             title: "Spyre performance — scratchy",
             description: Some(
-                "scratchy's Spyre path against torch-spyre on one Spyre card: decode, prefill, \
-                 concurrency and fp8, per A/B sweep.",
+                "scratchy's Spyre path against torch-spyre on Spyre cards: decode, prefill, \
+                 concurrency, fp8 and tensor parallelism, per A/B sweep.",
             ),
             og: None,
             root: Root(0),
@@ -2013,6 +2326,35 @@ mod tests {
         assert!(p[2].starts_with("target t: no cell"), "{p:?}");
     }
 
+    #[test]
+    fn a_cell_at_another_tp_is_another_row_not_a_duplicate() {
+        // The same model, dtype, metric, concurrency and context at tp/1 and
+        // tp/4: two rows of the matrix, neither twice — and the tp/4 row's
+        // label names its degree, the tp/1 row's the model alone.
+        let sharded = format!(
+            "{}, {}",
+            CELL,
+            CELL.replace("granite-3.1-2b", "granite-3.1-8b")
+                .replace(r#""dtype""#, r#""tp": 4, "dtype""#)
+        );
+        let s = sweep(&sharded, "").expect("parses");
+        assert!(problems(&s).is_empty(), "{:?}", problems(&s));
+        let rows = super::models(&s);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].label(), "granite-3.1-2b");
+        assert_eq!(rows[1].label(), "granite-3.1-8b · tp/4");
+        assert_eq!(rows[1].size(), "8b · tp/4");
+        // And the degree keys the grid: each row holds its own cell, one.
+        assert_eq!(
+            super::cells(&s, &rows[0], Dtype::Fp16, Metric::Itl, 1).len(),
+            1
+        );
+        assert_eq!(
+            super::cells(&s, &rows[1], Dtype::Fp16, Metric::Itl, 1).len(),
+            1
+        );
+    }
+
     /// A progress entry of `cells`, with `extra` fields after them.
     fn progress(cells: &str, extra: &str) -> serde_json::Result<Progress> {
         serde_json::from_str(&format!(
@@ -2093,7 +2435,7 @@ mod tests {
         let off = progress_vocabulary(&[(PathBuf::new(), away)], &sweeps);
         assert_eq!(off.len(), 2, "{off:?}");
         assert!(
-            off[0].contains("model granite-3.1-3b is not one the sweeps measured"),
+            off[0].contains("model granite-3.1-3b at tp/1 is not one the sweeps measured"),
             "{off:?}"
         );
         assert!(
@@ -2141,6 +2483,7 @@ mod tests {
             Dtype::Fp16,
             Metric::TokS,
             8,
+            1,
             "~1k".to_string(),
         );
         assert_eq!(rows.len(), 1, "an unmoved sweep cell has no row");
@@ -2183,6 +2526,7 @@ mod tests {
             Dtype::Fp16,
             Metric::TokS,
             8,
+            1,
             "~1k".to_string(),
         );
         let (steps, names) = timelines.get(&key).expect("the moved cell has a timeline");
@@ -2220,6 +2564,7 @@ mod tests {
             Dtype::Fp16,
             Metric::TokS,
             8,
+            1,
             "~1k".to_string(),
         );
         let row = |is_pr: bool| super::ProgressRow {
