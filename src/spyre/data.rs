@@ -137,6 +137,10 @@ pub enum Metric {
     /// Decoded tokens per second.
     #[serde(rename = "tok_s")]
     TokS,
+    /// A request's end-to-end latency, from sending it to its last token,
+    /// ms: what a batched cell is judged by ([`crate::charts::LoadRow`]).
+    #[serde(rename = "e2el_ms")]
+    E2el,
 }
 
 impl Metric {
@@ -145,6 +149,7 @@ impl Metric {
             Metric::Itl => "decode ITL",
             Metric::Ttft => "prefill TTFT",
             Metric::TokS => "throughput",
+            Metric::E2el => "end-to-end latency",
         }
     }
 
@@ -154,13 +159,24 @@ impl Metric {
             Metric::Itl => "ITL",
             Metric::Ttft => "TTFT",
             Metric::TokS => "tok/s",
+            Metric::E2el => "E2EL",
+        }
+    }
+
+    /// Its value axis's title: its name and unit.
+    pub fn axis_title(self) -> &'static str {
+        match self {
+            Metric::Itl => "ITL ms",
+            Metric::Ttft => "TTFT ms",
+            Metric::TokS => "tok/s",
+            Metric::E2el => "E2EL ms",
         }
     }
 
     pub fn better(self) -> Better {
         match self {
             Metric::TokS => Better::Higher,
-            Metric::Itl | Metric::Ttft => Better::Lower,
+            Metric::Itl | Metric::Ttft | Metric::E2el => Better::Lower,
         }
     }
 }

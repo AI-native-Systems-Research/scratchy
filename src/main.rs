@@ -40,6 +40,7 @@ mod landing;
 mod metal;
 mod serve;
 mod spyre;
+mod summary_map;
 
 use std::fs;
 use std::path::{Path, PathBuf};

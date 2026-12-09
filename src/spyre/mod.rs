@@ -20,10 +20,11 @@ use crate::carbon::{
     TabsKind, Tile, headers, part,
 };
 use crate::charts::{
-    BarPoint, Lead, NOISE, RatioSquare, Side, SparkAxes, Step, TableAxes, Tip, colour, glance_maps,
-    glance_mini, grouped_bars, highlight, sparkline, verdict_for,
+    BarPoint, Lead, LoadRow, NOISE, Side, SparkAxes, Step, Tip, colour, grouped_bars, highlight,
+    sparkline, verdict_for,
 };
 use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
+use crate::summary_map::{MapRow, MapSquare, SummaryMap};
 use crate::{DASH, Site, datafile, slug, thousands_f};
 use data::{Cell, Dtype, Metric, Notes, Progress, Provenance, Sweep, Verdict};
 
@@ -462,8 +463,8 @@ fn size_name(stem: &str) -> &str {
 fn fmt_value(metric: Metric, v: f64) -> String {
     match metric {
         Metric::Itl | Metric::TokS => thousands_f(v, 1),
-        Metric::Ttft if v < 1000.0 => format!("{} ms", thousands_f(v, 0)),
-        Metric::Ttft => {
+        Metric::Ttft | Metric::E2el if v < 1000.0 => format!("{} ms", thousands_f(v, 0)),
+        Metric::Ttft | Metric::E2el => {
             let s = v / 1000.0;
             format!("{} s", thousands_f(s, if s >= 10.0 { 1 } else { 2 }))
         }
@@ -478,7 +479,7 @@ fn fmt_unit(metric: Metric, v: f64) -> String {
         Metric::Itl => format!("{n} ms"),
         Metric::TokS => format!("{n} tok/s"),
         // Already in ms or s.
-        Metric::Ttft => fmt_value(metric, v),
+        Metric::Ttft | Metric::E2el => fmt_value(metric, v),
     }
 }
 
@@ -526,7 +527,7 @@ fn perfect(sweep: &Sweep, cells: &[&Cell], at: &Cell) -> Option<f64> {
     let base = match metric {
         Metric::Itl => cells.first(),
         Metric::Ttft => cells.get(1),
-        Metric::TokS => None,
+        Metric::TokS | Metric::E2el => None,
     }?;
     let (bt, bv) = (tokens(sweep, base.context.as_deref()?), base.scratchy);
     let (t, v) = (tokens(sweep, at.context.as_deref()?), at.scratchy);
@@ -635,9 +636,11 @@ fn held_context(sweep: &Sweep) -> String {
 enum Along {
     /// Prompt length: the context buckets, a row per degree, at batch 1.
     Context,
-    /// Concurrency: the batch rungs, a row per degree, at the held context.
+    /// Concurrency: the batch rungs above one, a row per degree, at the held
+    /// context.
     Batch,
-    /// Tensor parallelism: the degrees, a row per batch rung, at the held context.
+    /// Tensor parallelism: the degrees, a row per summary-map load
+    /// ([`LoadRow`]), at the held context.
     Tp,
 }
 
@@ -651,11 +654,33 @@ impl Along {
         }
     }
 
-    /// The values the view's grid rows by.
-    fn rows(self, sweep: &Sweep) -> Vec<u32> {
+    /// The values the view's grid of `metric` rows by: the degrees, or the
+    /// batch rungs the summary map reads by `metric` ([`read_by`]).
+    fn rows(self, sweep: &Sweep, metric: Metric) -> Vec<u32> {
         match self {
             Along::Context | Along::Batch => degrees(sweep),
-            Along::Tp => BATCHES.to_vec(),
+            Along::Tp => LoadRow::rows(BATCHES)
+                .into_iter()
+                .filter(|&l| read_by(l) == metric)
+                .map(LoadRow::users)
+                .collect(),
+        }
+    }
+
+    /// The view's panels, top to bottom, each its metric and title: one
+    /// request's prefill and decode where the view holds or rows by one
+    /// request, each request's end-to-end latency where it reaches load.
+    fn panels(self) -> &'static [(Metric, &'static str)] {
+        const PREFILL: (Metric, &str) = (Metric::Ttft, "Prefill: time to first token");
+        const DECODE: (Metric, &str) = (Metric::Itl, "Decode: inter-token latency");
+        const LOADED: (Metric, &str) = (
+            Metric::E2el,
+            "Under load: each request's end-to-end latency",
+        );
+        match self {
+            Along::Context => &[PREFILL, DECODE],
+            Along::Batch => &[LOADED],
+            Along::Tp => &[PREFILL, DECODE, LOADED],
         }
     }
 
@@ -716,21 +741,16 @@ struct Line<'a> {
 /// row per value of a second dimension, the third held still — the gap filled
 /// blue ahead and red behind. A row the sweep left unmeasured says so.
 fn scaling_panel(sweep: &Sweep, metric: Metric, along: Along) -> Element {
-    let value = match metric {
-        Metric::Itl => "ITL ms",
-        Metric::Ttft => "TTFT ms",
-        Metric::TokS => "tok/s",
-    };
     let axes = SparkAxes {
         better: metric.better(),
         along: along.axis(),
-        value,
+        value: metric.axis_title(),
         carry: false,
     };
     let context = held_context(sweep);
     let columns = series(sweep);
     let rows: Vec<(u32, Vec<Line>)> = along
-        .rows(sweep)
+        .rows(sweep, metric)
         .into_iter()
         .map(|row| {
             let lines = columns
@@ -812,7 +832,7 @@ fn scaling_panel(sweep: &Sweep, metric: Metric, along: Along) -> Element {
     }
 }
 
-/// One scaling view's tab: its prefill grid, then its decode grid.
+/// One scaling view's tab: a grid per panel ([`Along::panels`]).
 fn scaling_tab(sweep: &Sweep, along: Along, intro: &str) -> Element {
     let held = along.held(&held_context(sweep));
     rsx! {
@@ -820,10 +840,10 @@ fn scaling_tab(sweep: &Sweep, along: Along, intro: &str) -> Element {
             Stack { gap: 4,
                 p { "{intro} Everything else held still, {held}. Blue fill where triton-scratchy \
                      is ahead, red where it is behind; each fill carries its × factor." }
-                strong { "Prefill: time to first token" }
-                {scaling_panel(sweep, Metric::Ttft, along)}
-                strong { "Decode: inter-token latency" }
-                {scaling_panel(sweep, Metric::Itl, along)}
+                for &(metric, title) in along.panels() {
+                    strong { "{title}" }
+                    {scaling_panel(sweep, metric, along)}
+                }
             }
         }
     }
@@ -904,104 +924,119 @@ const BY_TP: &str = "Tensor parallelism";
 /// or a pending line (sparklines).
 const BATCHES: [u32; 3] = [1, 4, 8];
 
-/// The glance's heat maps as metal.html draws its own: a row per model and
-/// dtype, a column per tensor-parallel degree, each cell that row's prefill
-/// grid then its decode grid — the batch rungs down, the context buckets
-/// across. So the whole matrix is on one screen, every dimension of it along
-/// one axis.
+/// The metric a summary-map row reads a cell by: TTFT and ITL with one
+/// request, each request's end-to-end latency under load.
+fn read_by(load: LoadRow) -> Metric {
+    match load {
+        LoadRow::Prefill => Metric::Ttft,
+        LoadRow::Decode => Metric::Itl,
+        LoadRow::EndToEnd(_) => Metric::E2el,
+    }
+}
+
+/// What a summary-map row measures, under its name in its label's tooltip.
+fn load_about(load: LoadRow) -> String {
+    match load {
+        LoadRow::Prefill => "Time to first token, one request at a time.".to_string(),
+        LoadRow::Decode => "Inter-token latency, one request at a time.".to_string(),
+        LoadRow::EndToEnd(u) => format!(
+            "Each request's time to its last token, {} requests at once.",
+            u.get()
+        ),
+    }
+}
+
+/// The glance's heat maps as metal.html draws its summary map: a row per
+/// model and dtype, a column per tensor-parallel degree, each cell that row's
+/// map at that degree — P, D, then an end-to-end row per batch rung above one
+/// ([`LoadRow::rows`]) down, the context buckets across. So the whole matrix
+/// is on one screen, every dimension of it along one axis.
 fn glance(sweep: &Sweep) -> Element {
     let contexts = contexts(sweep);
-    let rows = series(sweep);
+    let all = series(sweep);
     let degrees = degrees(sweep);
-    let row_labels: Vec<String> = rows.iter().map(Series::label).collect();
-    let column_labels: Vec<String> = degrees.iter().map(|d| format!("tp/{d}")).collect();
-    // glance_maps hands a square back by its row's and column's labels; these
-    // maps take each label back to what it names.
-    let row_of: BTreeMap<&str, &Series> =
-        row_labels.iter().map(String::as_str).zip(&rows).collect();
-    let degree_of: BTreeMap<&str, u32> = column_labels
-        .iter()
-        .map(String::as_str)
-        .zip(degrees.iter().copied())
-        .collect();
-    let row_names: Vec<&str> = row_labels.iter().map(String::as_str).collect();
-    let column_names: Vec<&str> = column_labels.iter().map(String::as_str).collect();
-    let metrics = [(Metric::Ttft, "Prefill"), (Metric::Itl, "Decode")];
-    let mini = |series: &Series, tp: u32, metric: Metric, name: &str| -> Element {
-        let owned = Row {
-            model: series.model.clone(),
-            tp,
-        };
-        let row = &owned;
-        let dtype = series.dtype;
-        let grid = TableAxes {
-            across: ("context", contexts.clone()),
-            down: ("batch", BATCHES.iter().map(|b| b.to_string()).collect()),
-        };
-        let squares = BATCHES
-            .iter()
-            .flat_map(|&b| {
-                contexts.iter().map(move |c| {
-                    // Batched decode is measured as throughput, so a decode
-                    // grid lights a square the sweep has no ITL cell for
-                    // from its tok/s cell at the same batch and context.
-                    let found = cell(sweep, row, dtype, metric, b, c).or_else(|| {
-                        if metric == Metric::Itl {
-                            cell(sweep, row, dtype, Metric::TokS, b, c)
-                        } else {
-                            None
+    let loads = LoadRow::rows(BATCHES);
+    let labels: Vec<String> = all.iter().map(Series::label).collect();
+    let tp_labels: Vec<String> = degrees.iter().map(|d| format!("tp/{d}")).collect();
+    let mut squares = BTreeMap::new();
+    for (m, s) in all.iter().enumerate() {
+        for (r, &load) in loads.iter().enumerate() {
+            let (metric, b) = (read_by(load), load.users());
+            for (k, &tp) in degrees.iter().enumerate() {
+                let row = Row {
+                    model: s.model.clone(),
+                    tp,
+                };
+                for (c, context) in contexts.iter().enumerate() {
+                    let found = cell(sweep, &row, s.dtype, metric, b, context)
+                        .filter(|hit| hit.ratio().is_finite());
+                    let side = |v: fn(&Cell) -> f64| {
+                        found.map_or_else(|| DASH.to_string(), |hit| fmt_unit(metric, v(hit)))
+                    };
+                    let (ratio, head, tag) = match found {
+                        Some(hit) => {
+                            let v = verdict_for(
+                                metric.short(),
+                                hit.ratio(),
+                                lead(hit),
+                                SCRATCHY.line,
+                                TORCH.line,
+                            );
+                            (Ok((hit.ratio(), TORCH.line.to_string())), v.text, v.tag)
                         }
-                    });
-                    let v = found.and_then(|hit| {
-                        let r = hit.ratio();
-                        r.is_finite().then(|| {
-                            verdict_for(metric.short(), r, lead(hit), SCRATCHY.line, TORCH.line)
-                        })
-                    });
-                    RatioSquare {
-                        across: c.clone(),
-                        down: b.to_string(),
-                        ratio: found.map(Cell::ratio).filter(|r| r.is_finite()),
-                        highlight: false,
-                        tip: Some(Tip {
-                            head: v
-                                .as_ref()
-                                .map_or_else(|| "not measured".to_string(), |v| v.text.clone()),
-                            tag: v.and_then(|v| v.tag),
-                            accuracy: None,
-                            rows: vec![
-                                ("Model", row.label()),
-                                ("dtype", dtype.label().to_string()),
-                                ("Workload", format!("{c} context @ batch {b}")),
-                                (
-                                    SCRATCHY.line,
-                                    found.map_or_else(
-                                        || DASH.to_string(),
-                                        |hit| fmt_unit(metric, hit.scratchy),
-                                    ),
-                                ),
-                                (
-                                    TORCH.line,
-                                    found.map_or_else(
-                                        || DASH.to_string(),
-                                        |hit| fmt_unit(metric, hit.torch),
-                                    ),
-                                ),
-                            ],
-                        }),
-                    }
-                })
+                        None => (
+                            Err("not measured".to_string()),
+                            "not measured".to_string(),
+                            None,
+                        ),
+                    };
+                    squares.insert(
+                        (m, r, k, c),
+                        MapSquare {
+                            ratio,
+                            tip: Tip {
+                                head,
+                                tag,
+                                accuracy: None,
+                                rows: vec![
+                                    ("Model", row.label()),
+                                    ("dtype", s.dtype.label().to_string()),
+                                    ("Workload", format!("{context} context @ batch {b}")),
+                                    (SCRATCHY.line, side(|c| c.scratchy)),
+                                    (TORCH.line, side(|c| c.torch)),
+                                ],
+                            },
+                            hatch: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let mut map = SummaryMap {
+        groups: tp_labels.iter().map(|t| (t.as_str(), Vec::new())).collect(),
+        columns: contexts.clone(),
+        machines: labels
+            .iter()
+            .map(|l| {
+                let rows = loads
+                    .iter()
+                    .map(|&load| MapRow {
+                        label: load.label(),
+                        name: read_by(load).label().to_string(),
+                        about: load_about(load),
+                    })
+                    .collect();
+                (l.as_str(), rows)
             })
-            .collect();
-        glance_mini(
-            grid,
-            squares,
-            format!("scratchy/{}", TORCH.line),
-            name,
-            "no ratios",
-            &format!("{} {} {}", row.label(), dtype.label(), metric.label()),
-        )
+            .collect(),
+        squares,
+        labelled: BTreeSet::new(),
+        legend: None,
     };
+    // Per model and dtype at one degree.
+    map.label_blocks();
+    let summary = map.render("spyre-summary-scale");
     rsx! {
         Section { id: "glance", level: 2,
             Stack { gap: 4,
@@ -1020,29 +1055,13 @@ fn glance(sweep: &Sweep) -> Element {
                             ContentPanel { id: slug(HEAT_MAPS), shown: true,
                                 Stack { gap: 5,
                                     p { style: "contain: inline-size",
-                                        "A row per model and dtype, a column per tensor-parallel \
-                                         degree: tp/1 is the model on one card, tp/W sharded across \
-                                         W cards, both stacks serving it that wide. Each block holds \
-                                         the prefill (time to first token) grid, then the decode \
-                                         (inter-token latency) grid. Inside a grid, rows are batch, \
-                                         the requests decoded at once (1, 4, 8), and columns \
-                                         context, short to long. Colour is how many times faster \
-                                         triton-scratchy is than torch-spyre. Blue faster, red \
-                                         slower, the middle step within noise. Hover a square for \
-                                         its ratio; a striped square is a cell the sweep did not \
-                                         measure. A batched decode square the sweep has no ITL cell \
-                                         for falls back to its throughput (tok/s) cell there."
+                                        "P and D: time to first token and inter-token latency, one \
+                                         request at a time. 4u and 8u: each request's end-to-end \
+                                         latency, 4 and 8 at once. Columns: context, short to long, \
+                                         per tp degree. Blue: triton-scratchy faster; red: slower; \
+                                         middle: within noise. Striped: not measured."
                                     }
-                                    {glance_maps(&row_names, &column_names, "minmax(0, 11.5rem)", true, |row, column| {
-                                        match (row_of.get(row), degree_of.get(column)) {
-                                            (Some(series), Some(&tp)) => rsx! {
-                                                for (metric, name) in metrics {
-                                                    {mini(series, tp, metric, name)}
-                                                }
-                                            },
-                                            _ => rsx! {},
-                                        }
-                                    })}
+                                    {summary}
                                 }
                             }
                             ContentPanel { id: slug(BY_CONTEXT), shown: false,
@@ -1057,10 +1076,9 @@ fn glance(sweep: &Sweep) -> Element {
                                 {scaling_tab(
                                     sweep,
                                     Along::Batch,
-                                    "Concurrency scaling: each stack's latency as more requests \
-                                     share the cards (batch 1, 4, 8), a column per model and dtype, \
-                                     a row per tensor-parallel degree. Past batch 1 decode is each \
-                                     request's inter-token latency under that batch (TPOT).",
+                                    "Concurrency scaling: each request's end-to-end latency as \
+                                     more requests share the cards (batch 4, 8), a column per \
+                                     model and dtype, a row per tensor-parallel degree.",
                                 )}
                             }
                             ContentPanel { id: slug(BY_TP), shown: false,
@@ -1069,7 +1087,8 @@ fn glance(sweep: &Sweep) -> Element {
                                     Along::Tp,
                                     "Tensor-parallel scaling: each stack's latency as the model is \
                                      sharded across more cards (tp/1, 2, 4, 8), a column per model \
-                                     and dtype, a row per batch.",
+                                     and dtype: prefill and decode with one request, then each \
+                                     request's end-to-end latency a row per batch above one.",
                                 )}
                             }
                         }
@@ -1217,8 +1236,8 @@ fn prefill_section(sweep: &Sweep) -> Element {
     )
 }
 
-/// The concurrency sweeps: tokens per second at more than one request at
-/// once, one block per concurrency.
+/// The concurrency sweeps: each request's end-to-end latency at more than one
+/// request at once, one block per concurrency.
 fn conc_section(sweep: &Sweep) -> Element {
     let concs: Vec<u32> = {
         let cs: BTreeSet<u32> = sweep
@@ -1239,7 +1258,7 @@ fn conc_section(sweep: &Sweep) -> Element {
             let rows: Vec<(String, Option<f64>, Option<f64>, &Cell)> = models
                 .iter()
                 .filter_map(|m| {
-                    let cs = cells(sweep, m, Dtype::Fp16, Metric::TokS, conc);
+                    let cs = cells(sweep, m, Dtype::Fp16, Metric::E2el, conc);
                     let c = cs.first().copied()?;
                     Some((m.size(), Some(c.torch), Some(c.scratchy), c))
                 })
@@ -1256,29 +1275,37 @@ fn conc_section(sweep: &Sweep) -> Element {
                 3,
                 &format!("conc {conc}, fp16"),
                 rsx! {
-                    "Decoded tokens per second with {conc} requests at once. {lead}. Higher is \
-                     better."
+                    "Each request's end-to-end latency, from sending it to its last token, with \
+                     {conc} requests at once: the median over every request of every boot, at \
+                     the shortest context. {lead}. Lower is better."
                 },
                 rsx! {
                     Stack { gap: 3,
                         {bars(
                             &groups,
                             (
-                                &format!("Throughput at conc {conc} (tok/s, higher is better)"),
+                                &format!("End-to-end latency at conc {conc} (ms, lower is better)"),
                                 "model",
-                                "tok/s",
+                                Metric::E2el.axis_title(),
                             ),
                             "220px",
-                            &format!("throughput at conc {conc}, triton-scratchy against torch-spyre"),
+                            &format!("end-to-end latency at conc {conc}, triton-scratchy against torch-spyre"),
                         )}
                         Fold { title: "Table view",
-                            Table { headers: headers(["model", "torch-spyre", "triton-scratchy", "× vs torch-spyre"]),
+                            Table { headers: headers(["model", "torch-spyre", "triton-scratchy", "× vs torch-spyre", "95% interval", "verdict"]),
                                 for (name, _, _, c) in &rows {
                                     TableRow {
                                         TableCell { "{name}" }
-                                        TableCell { "{fmt_value(Metric::TokS, c.torch)}" }
-                                        TableCell { "{fmt_value(Metric::TokS, c.scratchy)}" }
+                                        TableCell { "{fmt_value(Metric::E2el, c.torch)}" }
+                                        TableCell { "{fmt_value(Metric::E2el, c.scratchy)}" }
                                         TableCell { "×{c.ratio():.2}" }
+                                        TableCell {
+                                            {
+                                                c.interval
+                                                    .map_or_else(|| DASH.to_string(), |(lo, hi)| format!("×{lo:.2}–×{hi:.2}"))
+                                            }
+                                        }
+                                        TableCell { "{verdict_label(c)}" }
                                     }
                                 }
                             }
@@ -1302,7 +1329,7 @@ fn conc_section(sweep: &Sweep) -> Element {
                         for b in &blocks { {b} }
                         {closing_notes(
                             sweep.cells.iter().filter(|c| {
-                                c.conc > 1 && c.dtype == Dtype::Fp16 && c.metric == Metric::TokS
+                                c.conc > 1 && c.dtype == Dtype::Fp16 && c.metric == Metric::E2el
                             }),
                             &sweep.notes.conc,
                         )}
@@ -1680,17 +1707,12 @@ fn cell_name(key: &CellKey) -> String {
 /// One cell's timeline as a sparkline: its steps and tick names against
 /// torch, the axis titles from the cell's metric.
 fn timeline_chart(key: &CellKey, steps: &[Step], names: &[String]) -> Element {
-    let value = match key.2 {
-        Metric::Itl => "ITL ms",
-        Metric::Ttft => "TTFT ms",
-        Metric::TokS => "tok/s",
-    };
     sparkline(
         steps,
         SparkAxes {
             better: key.2.better(),
             along: "measured",
-            value,
+            value: key.2.axis_title(),
             carry: true,
         },
         SCRATCHY,
@@ -2011,22 +2033,27 @@ fn tiles(sweep: &Sweep) -> Element {
             if ahead { Tone::Good } else { Tone::Bad },
         ));
     }
-    // Concurrency: the smallest model's throughput cell at its highest conc.
+    // Concurrency: the smallest model's end-to-end cell at its highest conc,
+    // shortest context.
     let conc = sweep.cells.iter().map(|c| c.conc).max().unwrap_or(1);
     let best = (conc > 1)
-        .then(|| with(Metric::TokS, Dtype::Fp16, conc, true))
+        .then(|| with(Metric::E2el, Dtype::Fp16, conc, true))
         .flatten();
     if let Some((m, cs)) = best {
         let c = cs[0];
         let ahead = c.ratio() > 1.0;
         out.push(tile(
-            format!("fp16 throughput · {} · conc-{conc}", m.size()),
+            format!(
+                "fp16 end-to-end · {} · conc-{conc} · {}",
+                m.size(),
+                c.context.as_deref().unwrap_or(DASH)
+            ),
             format!("×{:.2}", c.ratio()),
             format!(
-                "{} torch-spyre — {} vs {} tok/s",
+                "{} torch-spyre — {} vs {}",
                 if ahead { "ahead of" } else { "behind" },
-                fmt_value(Metric::TokS, c.scratchy),
-                fmt_value(Metric::TokS, c.torch)
+                fmt_unit(Metric::E2el, c.scratchy),
+                fmt_unit(Metric::E2el, c.torch)
             ),
             c.note.clone(),
             if ahead { Tone::Good } else { Tone::Bad },
@@ -2194,13 +2221,10 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
             (
                 rsx! {
                     p {
-                        "scratchy's Spyre path against torch-spyre on Spyre cards: {names} at \
-                         {degrees}, decode, prefill, concurrency and fp8, from the A/B sweep of \
-                         {sweep.date} — triton-scratchy at " code { "{ours.sha8()}" }
-                        if let Some(since) = &sweep.since { " ({since} in)" }
-                        ", torch-spyre measured {torch.measured} on \
-                         {torch.host.as_deref().unwrap_or(\"the cards\")}. Two harnesses on the \
-                         same cards: compare ratios, not absolutes."
+                        "triton-scratchy at " code { "{ours.sha8()}" }
+                        if let Some(since) = &sweep.since { " ({since})" }
+                        " against torch-spyre ({torch.measured}): {names} at {degrees}, same \
+                         cards, sweep of {sweep.date}. Compare ratios, not absolutes."
                     }
                     if !freshened.is_empty() {
                         p {
