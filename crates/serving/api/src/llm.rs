@@ -1556,9 +1556,9 @@ mod tests {
             let mut req_ids = Vec::with_capacity(n);
             let mut req_id_to_index = HashMap::with_capacity(n);
             let mut sampled_token_ids = Vec::with_capacity(n);
-            for (i, req_id) in scheduler_output.num_scheduled_tokens.keys().enumerate() {
-                req_id_to_index.insert(req_id.clone(), i);
-                req_ids.push(req_id.clone());
+            for (i, &req_id) in scheduler_output.num_scheduled_tokens.keys().enumerate() {
+                req_id_to_index.insert(req_id, i);
+                req_ids.push(req_id);
                 sampled_token_ids.push(vec![self.script[self.next % self.script.len()]]);
                 self.next += 1;
                 self.emitted.fetch_add(1, Ordering::SeqCst);

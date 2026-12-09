@@ -259,7 +259,7 @@ impl InputBatch {
         let cached = &sched.scheduled_cached_reqs;
         for (&req_id, groups) in cached.req_ids.iter().zip(&cached.new_block_ids) {
             if let Some((full, sliding)) = groups.as_deref().and_then(<[_]>::split_first) {
-                self.update_blocks_hybrid(req_id, full.clone(), sliding.to_vec());
+                self.update_blocks_hybrid(req_id, full, sliding);
             }
         }
     }
@@ -366,24 +366,34 @@ impl InputBatch {
 
     /// Update block table for a cached request that got new blocks (single
     /// KV-cache group; non-SWA models).
-    pub fn update_blocks(&mut self, req_id: RequestId, new_block_ids: Vec<usize>) {
-        self.update_blocks_hybrid(req_id, new_block_ids, Vec::new());
+    pub fn update_blocks(&mut self, req_id: RequestId, new_block_ids: &[usize]) {
+        self.update_blocks_hybrid(req_id, new_block_ids, &[]);
     }
 
     /// Update block table for a cached request that got new blocks. The
     /// scheduler ships the FULL table each step, so this REPLACES (not
-    /// appends). `sliding_new[s]` is sliding group `s`'s full table (empty on
-    /// non-SWA models, leaving the slot's sliding tables untouched).
+    /// appends) — into the slot's own tables, which keep their buffers, so a
+    /// request's steady decode replaces its table without allocating.
+    /// `sliding_new[s]` is sliding group `s`'s full table (empty on non-SWA
+    /// models, leaving the slot's sliding tables untouched).
     pub fn update_blocks_hybrid(
         &mut self,
         req_id: RequestId,
-        new_block_ids: Vec<usize>,
-        sliding_new: Vec<Vec<usize>>,
+        new_block_ids: &[usize],
+        sliding_new: &[Vec<usize>],
     ) {
         if let Some(&slot) = self.req_id_to_slot.get(&req_id) {
-            self.block_tables[slot] = new_block_ids;
+            let table = &mut self.block_tables[slot];
+            table.clear();
+            table.extend_from_slice(new_block_ids);
             if !sliding_new.is_empty() {
-                self.sliding_groups[slot] = sliding_new;
+                let groups = &mut self.sliding_groups[slot];
+                groups.truncate(sliding_new.len());
+                groups.resize_with(sliding_new.len(), Vec::new);
+                for (group, new) in groups.iter_mut().zip(sliding_new) {
+                    group.clear();
+                    group.extend_from_slice(new);
+                }
             }
         }
     }
@@ -1025,7 +1035,7 @@ mod tests {
         batch.add_request(rid("r1"), &[10], vec![0], 0);
         assert_eq!(batch.block_table(rid("r1")), Some(&[0][..]));
 
-        batch.update_blocks(rid("r1"), vec![0, 1, 2]);
+        batch.update_blocks(rid("r1"), &[0, 1, 2]);
         assert_eq!(batch.block_table(rid("r1")), Some(&[0, 1, 2][..]));
     }
 
@@ -2187,7 +2197,7 @@ mod tests {
         let mut batch = InputBatch::new();
         batch.add_request(rid("r1"), &[10, 20], vec![0, 1], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 2)]), |_| vec![99]);
-        batch.update_blocks(rid("r1"), vec![0, 1, 2, 3]);
+        batch.update_blocks(rid("r1"), &[0, 1, 2, 3]);
         batch.update_states(&preempting(step(&[]), &[rid("r1")]));
 
         batch.update_states(&resumed(step(&[(rid("r1"), 0, 3)]), rid("r1"), vec![7, 8]));

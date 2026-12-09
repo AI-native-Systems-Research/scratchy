@@ -108,6 +108,10 @@ impl Executor for UniProcExecutor {
         Ok(output)
     }
 
+    fn recycle_output(&mut self, spent: ModelRunnerOutput) {
+        self.worker.recycle_output(spent);
+    }
+
     fn spec_decode_backend(
         &mut self,
     ) -> Option<&mut dyn scratchy_serving_engine::spec_decode::SpecDecodeBackend> {

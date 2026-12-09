@@ -560,7 +560,7 @@ impl Worker for CudaServingWorker {
                 .and_then(|g| g.as_ref())
                 .and_then(|groups| groups.first());
             if let Some(blocks) = blocks {
-                self.input_batch.update_blocks(id, blocks.clone());
+                self.input_batch.update_blocks(id, blocks);
             }
             if cached.resumed_req_ids.contains(&id)
                 && let Some(&computed) = cached.num_computed_tokens.get(i)

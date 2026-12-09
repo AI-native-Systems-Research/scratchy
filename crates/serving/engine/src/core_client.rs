@@ -15,7 +15,7 @@ use tracing::info;
 
 use crate::engine_core::{EngineCore, EngineCoreConfig, StepOutcome, StepOutputs};
 use crate::error::{EngineError, EngineResult};
-use crate::executor::{Executor, ModelRunnerOutput, Pumped, drain_knock};
+use crate::executor::{Executor, ModelRunnerOutput, Pumped, StepCarrier, drain_knock};
 
 // ---------------------------------------------------------------------------
 // EngineCoreClient trait
@@ -150,6 +150,9 @@ struct PipelineState {
     /// The last batch queued drafts or verifies, and is in flight: nothing is queued behind it
     /// ([`SchedulerOutput::is_speculative`]).
     awaits_step: bool,
+    /// The last finalized step's carriers, spent ([`StepCarrier`]): the next step sent rides back
+    /// in this box, with this output for the executor to answer a later step with.
+    spent: Option<Box<StepCarrier>>,
     _thread: std::thread::JoinHandle<()>,
 }
 
@@ -176,8 +179,8 @@ impl EmbedSender {
 
 /// Messages sent to the background executor thread.
 enum PipelineMsg {
-    /// Execute a model step.
-    Step(Box<SchedulerOutput>),
+    /// Execute a model step ([`StepCarrier::execute`]).
+    Step(Box<StepCarrier>),
     /// Compute embeddings (bypasses scheduler).
     Embed(
         Vec<Vec<u32>>,
@@ -258,7 +261,7 @@ impl DrainDoor {
 
 /// Results from the background executor thread.
 enum PipelineResult {
-    Step(Box<SchedulerOutput>, EngineResult<ModelRunnerOutput>),
+    Step(Box<StepCarrier>, EngineResult<ModelRunnerOutput>),
 }
 
 /// ⭐ ONE DISPATCH, BOTH CALLERS OF IT. Every `PipelineMsg` this channel can
@@ -274,9 +277,9 @@ fn dispatch_pipeline_msg(
     msg: PipelineMsg,
 ) -> Pumped {
     match msg {
-        PipelineMsg::Step(sched) => {
-            let result = executor.execute_model(&sched);
-            if tx.send(PipelineResult::Step(sched, result)).is_err() {
+        PipelineMsg::Step(mut carrier) => {
+            let result = carrier.execute(executor);
+            if tx.send(PipelineResult::Step(carrier, result)).is_err() {
                 // The client is gone: the loop's own exit tail runs the
                 // shutdown drain.
                 return Pumped::Stop;
@@ -307,6 +310,9 @@ fn executor_bg_loop(
         executor.shutdown();
         return;
     }
+    // The pending knocks, one buffer for the thread's life: a knock's drain returns only once every
+    // knock it held is answered, so each knock starts from an empty set.
+    let mut knocks = Vec::new();
     while let Ok(msg) = rx.recv() {
         match dispatch_pipeline_msg(&mut *executor, &tx, msg) {
             Pumped::Ran => {}
@@ -319,7 +325,7 @@ fn executor_bg_loop(
             // call pre-sends), the executor parks on N's landing, and decode
             // serializes at depth 1 with the card idle behind every collect.
             Pumped::Knock(cell) => {
-                let mut knocks = vec![cell];
+                knocks.push(cell);
                 let answered = drain_knock(&mut *executor, &mut knocks, |ex| match rx.try_recv() {
                     Ok(msg) => dispatch_pipeline_msg(ex, &tx, msg),
                     Err(TryRecvError::Empty) => Pumped::Idle,
@@ -408,6 +414,7 @@ impl InprocClient {
                 result_rx,
                 gpu_in_flight: 0,
                 awaits_step: false,
+                spent: None,
                 _thread: thread,
             });
         }
@@ -495,11 +502,8 @@ impl InprocClient {
         while pipeline.gpu_in_flight < 2 && !pipeline.awaits_step {
             if let Some(sched) = engine.schedule_next() {
                 let speculative = sched.is_speculative() && !sched.spec_pipeline.leads;
-                if pipeline
-                    .sched_tx
-                    .send(PipelineMsg::Step(Box::new(sched)))
-                    .is_err()
-                {
+                let carrier = StepCarrier::load(pipeline.spent.take(), sched);
+                if pipeline.sched_tx.send(PipelineMsg::Step(carrier)).is_err() {
                     return Err(EngineError::Executor("executor thread exited".into()));
                 }
                 pipeline.gpu_in_flight += 1;
@@ -521,7 +525,7 @@ impl InprocClient {
         // 2. Block on the oldest batch. A deferred output resolves here: its
         //    device work is done, and the batch behind it is already queued.
         if pipeline.gpu_in_flight > 0 {
-            let PipelineResult::Step(sched, result) = pipeline
+            let PipelineResult::Step(mut carrier, result) = pipeline
                 .result_rx
                 .recv()
                 .map_err(|_| EngineError::Executor("executor thread exited".into()))?;
@@ -535,12 +539,15 @@ impl InprocClient {
             let model_output = match resolved {
                 Ok(output) => output,
                 Err(e) => {
-                    engine.abandon_step(&sched);
+                    engine.abandon_step(&carrier.sched);
                     return Err(e);
                 }
             };
+            let outputs = engine.finalize_step(&carrier.sched, &model_output);
+            carrier.spent = Some(model_output);
+            pipeline.spent = Some(carrier);
             return Ok(StepOutcome::Progressed {
-                outputs: engine.finalize_step(&sched, &model_output),
+                outputs,
                 model_executed: true,
             });
         }

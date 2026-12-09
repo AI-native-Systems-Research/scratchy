@@ -9107,9 +9107,11 @@ impl Worker for MetalWorker {
             let rows: Vec<usize> = step.rows.iter().map(|&(_, row)| row).collect();
             let output = ModelRunnerOutput::deferred(
                 step.rows.iter().map(|&(req_id, _)| req_id).collect(),
-                Box::new(move || {
-                    sampled(&done, lead.as_deref(), &argmax, rows.into_iter())
-                        .map_err(|e| e.to_string())
+                Box::new(move |out| {
+                    let tokens = sampled(&done, lead.as_deref(), &argmax, rows.into_iter())
+                        .map_err(|e| e.to_string())?;
+                    scratchy_serving_engine::executor::push_one_per_row(out, tokens);
+                    Ok(())
                 }),
             );
             self.in_flight.push_back(step);

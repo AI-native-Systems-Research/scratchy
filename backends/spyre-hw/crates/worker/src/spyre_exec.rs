@@ -55,7 +55,39 @@ pub(crate) struct DecodeScratch {
     batched: std::collections::HashSet<RequestId>,
 }
 
+/// THE STEP EXIT'S BUFFERS, kept across steps: the schedule's request order and each request's
+/// sampled token as the step lays them, and the output the engine handed back
+/// ([`Worker::recycle_output`]) — refilled in place by whichever exit the step takes
+/// ([`ModelRunnerOutput::refill_ordered`], [`ModelRunnerOutput::rearm_deferred`]).
+#[derive(Default)]
+pub(crate) struct ExitScratch {
+    order: Vec<RequestId>,
+    sampled: Vec<Option<u32>>,
+    spent: Option<ModelRunnerOutput>,
+}
+
+impl ExitScratch {
+    /// The step's output, refilled from the handed-back one (empty — no buffers — before the first
+    /// is handed back), and the order and sampled lists returned for the next step.
+    fn exit(
+        &mut self,
+        order: Vec<RequestId>,
+        sampled: Vec<Option<u32>>,
+        fill: impl FnOnce(&mut ModelRunnerOutput, &[RequestId], &[Option<u32>]),
+    ) -> ModelRunnerOutput {
+        let mut out = self.spent.take().unwrap_or_else(ModelRunnerOutput::empty);
+        fill(&mut out, &order, &sampled);
+        self.order = order;
+        self.sampled = sampled;
+        out
+    }
+}
+
 impl Worker for SpyreWorker {
+    fn recycle_output(&mut self, spent: ModelRunnerOutput) {
+        self.exit.spent = Some(spent);
+    }
+
     /// The Spyre worker applies no grammar.
     fn set_grammar_vocab(
         &mut self,
@@ -263,8 +295,10 @@ impl Worker for SpyreWorker {
             input_batch.remove_request(fid);
         }
 
-        let mut order: Vec<RequestId> = Vec::new();
-        let mut sampled: Vec<Option<u32>> = Vec::new();
+        let mut order = std::mem::take(&mut self.exit.order);
+        order.clear();
+        let mut sampled = std::mem::take(&mut self.exit.sampled);
+        sampled.clear();
         // ⭐ §3.3 — THE STEP'S OWED ANSWERS: one row per request this schedule owes a token
         // (a prompt's final pick, a wave's finishing tail, a decode batch's rows — mixed
         // steps alike). Each names its piece's cell and its pick of it; the step's exit —
@@ -407,7 +441,7 @@ impl Worker for SpyreWorker {
             // scheduler ships the FULL table every step, so this REPLACES rather than appends. That is
             // also exactly what a RESUMED request needs — its old blocks were freed and re-allocated.
             if !ids.is_empty() {
-                input_batch.update_blocks(id, ids.to_vec());
+                input_batch.update_blocks(id, ids);
             }
             let computed = cr.num_computed_tokens.get(i).copied().unwrap_or(0) as usize;
             if !requests.contains_key(&id) {
@@ -807,9 +841,7 @@ impl Worker for SpyreWorker {
                     &mut order,
                     &mut sampled,
                     InFlightStep {
-                        cell: std::sync::Arc::new(
-                            scratchy_serving_engine::executor::DrainCell::new(),
-                        ),
+                        cell: scratchy_serving_engine::executor::DrainCell::new(),
                         sub,
                         seat: crate::card::types::StepSeat::Decode(ri),
                         owed: crate::card::exec::Owed::Decode { rows: laid },
@@ -875,17 +907,28 @@ impl Worker for SpyreWorker {
             if let Some(door) = self.drain_door.clone() {
                 // The knock names the LAST row's cell, so the drain pops every older piece on
                 // the way to it — submission order, one pop, one path.
-                let last = owed_rows.last().expect("checked non-empty").cell.clone();
-                let req_ids: Vec<RequestId> = owed_rows.iter().map(|r| r.id).collect();
+                // The output carries the schedule's whole order, as the in-call exit's does: a row
+                // that owes nothing (a prefill chunk, a mid-prompt tail) stays empty, and each owed
+                // row takes its token at its own index.
+                let last = owed_rows
+                    .last()
+                    .expect("checked non-empty")
+                    .cell
+                    .knock_cell();
                 let rows = owed_rows;
-                let resolver = move || -> Result<Vec<u32>, String> {
+                let resolver = move |out: &mut [Vec<u32>]| -> Result<(), String> {
                     door.knock(last.clone()).map_err(|e| e.to_string())?;
-                    rows.iter().map(|r| r.token()).collect()
+                    for r in &rows {
+                        out[r.index].push(r.token()?);
+                    }
+                    Ok(())
                 };
                 scratchy_serving_worker::step_segs::record_exit(
                     scratchy_serving_worker::step_segs::ExitSite::Deferred,
                 );
-                return Ok(ModelRunnerOutput::deferred(req_ids, Box::new(resolver)));
+                return Ok(self.exit.exit(order, sampled, |out, order, _| {
+                    out.rearm_deferred(order.iter().copied(), Box::new(resolver))
+                }));
             }
             // NO DRAIN DOOR — a synchronous driver: drain the queue right here, through the
             // SAME pop the knock takes, then read the cells.
@@ -918,14 +961,9 @@ impl Worker for SpyreWorker {
 
         // One sampled token per request, in processing order; intermediate
         // prefill chunks (None) carry no token.
-        let tokens: Vec<u32> = sampled.iter().map(|s| s.unwrap_or(0)).collect();
-        let mut out = ModelRunnerOutput::from_ordered(order, tokens);
-        for (idx, s) in sampled.iter().enumerate() {
-            if s.is_none() {
-                out.sampled_token_ids[idx].clear();
-            }
-        }
-        Ok(out)
+        Ok(self.exit.exit(order, sampled, |out, order, sampled| {
+            out.refill_ordered(order.iter().copied(), sampled.iter().copied())
+        }))
     }
 
     fn shutdown(&mut self) {
