@@ -2006,19 +2006,25 @@ mod tests {
     async fn test_query_execute_body_over_limit_is_413() {
         // make_test_state's model has 4096 tokens of context, so the router's
         // body limit is the 2 MiB floor. A body past it must never reach the
-        // deserializer: the extractor rejects it and the handler answers 413.
+        // deserializer: `ApiJson` rejects it and the handler answers 413 in the
+        // API's own error shape.
         let state = make_test_state();
         let app = build_router(state);
 
         let request = Request::builder()
             .method("POST")
             .uri("/v1/query/execute")
-            .header("content-type", "text/plain")
+            .header("content-type", "application/json")
             .body(Body::from("x".repeat(3 * 1024 * 1024)))
             .unwrap();
 
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["type"], "RequestTooLargeError");
     }
 
     #[tokio::test]
@@ -2029,8 +2035,29 @@ mod tests {
         let request = Request::builder()
             .method("POST")
             .uri("/v1/query/execute")
-            .header("content-type", "text/plain")
+            .header("content-type", "application/json")
             .body(Body::from(vec![0xff, 0xfe, 0xfd]))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["type"], "BadRequestError");
+    }
+
+    #[tokio::test]
+    async fn test_query_execute_requires_json_content_type() {
+        let state = make_test_state();
+        let app = build_router(state);
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/query/execute")
+            .header("content-type", "text/plain")
+            .body(Body::from(r#"{"g":{"model":"m","input":{"user":"hi"}}}"#))
             .unwrap();
 
         let response = app.oneshot(request).await.unwrap();
