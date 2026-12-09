@@ -189,13 +189,8 @@ fn lowered(node: &KtirNode) -> Result<(BundleLayout, Vec<EmittedOp<W1>>)> {
 /// W8A8 clamp sticks `FP8_{POS,NEG,INV}448`, the registry slots at `scalarmul_scale_tid(i)` (here
 /// this program's own `registry_constants`), and the rest. The paged step's int32 zero stick is
 /// zero words, as `paged_step` stages it. Any other reserved placement is refused by name: this leg
-/// would not know what to stage there. `rows` is the program's query rows, the bundle's `mq_pad`.
-fn reserved_inputs(
-    dir: &Path,
-    node: &KtirNode,
-    layout: &BundleLayout,
-    rows: u32,
-) -> Result<Vec<String>> {
+/// would not know what to stage there.
+fn reserved_inputs(dir: &Path, node: &KtirNode, layout: &BundleLayout) -> Result<Vec<String>> {
     // `ConstantEnv::scalarmul_scales` is `'static` (the bake emits it as a `static`); this leg's are
     // computed once per program, so they are leaked to that lifetime for the run.
     let scales: &'static [f32] = Box::leak(
@@ -205,16 +200,10 @@ fn reserved_inputs(
     );
     let synthetic = scratchy_target_spyre::wiring::synthetic_constants(
         &scratchy_target_spyre::wiring::ConstantEnv {
-            hidden: (NQH * HD) as usize,
-            head_dim: HD as usize,
-            mq_pad: rows as usize,
-            uses_ones_reduce: false,
-            ones_reduce_len: None,
-            uses_identity: false,
+            layout,
             rope_class_hds: &[],
             attn_class_hds: &[],
             rms_invcols: &[],
-            rows: rows as usize,
             scalarmul_scales: scales,
         },
     );
@@ -352,7 +341,7 @@ fn written_pools(root: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
             format!("t0={}", put(&dir, "x.bin", &f16_bytes(&rows(which)))?),
             format!("stick:t0={T}"),
         ];
-        inputs.extend(reserved_inputs(&dir, &node, &layout, T)?);
+        inputs.extend(reserved_inputs(&dir, &node, &layout)?);
         let out = dir.join("q.bin");
         run(&dir, inputs, vec![format!("raw:t1={}", out.display())])?;
         std::fs::read(&out).with_context(|| format!("read {}", out.display()))
@@ -394,7 +383,7 @@ fn written_pools(root: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
         format!("t4={}", put(&dir, "row_index.bin", &u32_bytes(&index))?),
         "raw:t4".to_string(),
     ];
-    inputs.extend(reserved_inputs(&dir, &node, &layout, T)?);
+    inputs.extend(reserved_inputs(&dir, &node, &layout)?);
     let (k, v) = (dir.join("k_pool.bin"), dir.join("v_pool.bin"));
     run(
         &dir,
@@ -500,7 +489,7 @@ fn attend(
             inputs.push("stick:t3=1".to_string());
         }
     }
-    inputs.extend(reserved_inputs(dir, node, layout, rows)?);
+    inputs.extend(reserved_inputs(dir, node, layout)?);
     let o = dir.join(format!("{tag}_out.bin"));
     run(dir, inputs, vec![format!("t{out}={}", o.display())])?;
     let bytes = std::fs::read(&o).with_context(|| format!("read {}", o.display()))?;

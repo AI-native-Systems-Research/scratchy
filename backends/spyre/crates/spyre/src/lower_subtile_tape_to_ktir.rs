@@ -1636,7 +1636,7 @@ pub struct BundleWiring {
     /// ⛔ CARRIED HERE BECAUSE A CONSTANT A DESCRIPTOR READS IS A BOUND TENSOR. `dxp_standalone`
     /// has no immediate operand, so the programs read these off reserved tids that
     /// appear in `func.arguments` like any other buffer — which means BOTH consumers of this KTIR
-    /// must fill them, the card path through `wiring::constant_steps` and the emulator through its
+    /// must fill them, the card path through `wiring::session_constants` and the emulator through its
     /// own source binding. This is the one list they read, so they cannot disagree about it.
     pub scalarmul_scales: Vec<f32>,
     /// The weight folds this graph admits: `(tensor id, multiplier)` for each matmul weight the

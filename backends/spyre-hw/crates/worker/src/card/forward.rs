@@ -599,7 +599,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     };
     let staged: Vec<(
         scratchy_target_spyre::wiring::PagedStep,
-        scratchy_target_spyre::paged_step::CardSources,
+        scratchy_target_spyre::paged_step::CardSources<'_>,
     )> = b
         .wiring
         .paged
@@ -642,7 +642,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         .collect::<ExecutorResult<_>>()?;
     let (steps, card): (
         Vec<scratchy_target_spyre::wiring::PagedStep>,
-        Vec<scratchy_target_spyre::paged_step::CardSources>,
+        Vec<scratchy_target_spyre::paged_step::CardSources<'_>>,
     ) = staged.into_iter().unzip();
     // ⭐ ONE TOKEN PER BOUND ROW — a pad row takes its live row's (`LaunchRows::live_of`). An
     // `OnCard` launch binds none: its seeds are the card's own ChainStage writes, which only a
@@ -676,11 +676,9 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         }
     }
     let positions: Vec<u32> = (0..mq).map(|r| rows_in.pos(r) as u32).collect();
-    // The stick-padded row count the constants' tables are laid at — whole
-    // fp16 sticks, the pool's own `POOL_STICK` (the emitter's own pad law),
-    // never a literal 64.
+    // Whole fp16 sticks — the pool's own `POOL_STICK` (the emitter's own pad law), never a
+    // literal 64.
     let stick = ktir_superdsc::sdsc_abstract::POOL_STICK as usize;
-    let mq_pad = mq.div_ceil(stick) * stick;
     if h % stick != 0 {
         return Err(werr(format!(
             "card launch: hidden={h} is not a whole number of {stick}-element sticks"
@@ -688,18 +686,10 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     }
     let launch_rows = scratchy_target_spyre::wiring::StagedRows::of_launch(mq)
         .ok_or_else(|| werr("card launch with zero rows".to_string()))?;
-    // ⭐ THE SESSION'S OWN FACTS: the constants this launch's bundle placed, index for index —
-    // never the wiring's bundle's (a decode batch rung runs under the one-request decode's wiring).
-    let consts = scratchy_target_spyre::wiring::synthetic_constants(&pf.bake_facts().constant_env(
-        b.wiring,
-        mq_pad,
-        launch_rows,
-    ));
     let shape = b.wiring.forward_shape_within(
         scratchy_target_spyre::wiring::RowCapacity::of_baked_rung(width),
         launch_rows,
         steps,
-        consts.len(),
     );
     let inputs = scratchy_target_spyre::forward_tape::ForwardInputs {
         hidden: h,
@@ -713,7 +703,6 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
             ktir_superdsc::sdsc_abstract::SeedSource::OnCard => None,
         },
         positions: &positions,
-        consts: &consts,
         stick_major: true,
         paged: Some(card.as_slice()),
     };
@@ -726,7 +715,6 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         inputs: &inputs,
         staged: None,
         tables: Vec::new(),
-        acts: Vec::with_capacity(fsteps.len()),
         acts_i32: Vec::new(),
         seeds: Vec::new(),
         card_owned_sticks: Vec::new(),
@@ -747,7 +735,6 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         pf.hand_to_card(*id);
     }
     let tables = launcher.tables;
-    let acts = launcher.acts;
     let mut acts_i32 = launcher.acts_i32;
     let seeds = launcher.seeds;
     // ⭐ EVERY LAUNCH OF A BUNDLE THAT MINTS THE DRAW BINDS ITS SAMPLER SEAT, every row of it,
@@ -765,62 +752,62 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     // (seat, width) pair as its binding (the pair is `Copy`, so the staging block below reads the
     // same one).
     let end_seat = E::seat((seat, seat_width));
-    {
-        let laws: Vec<RowLaw<'_>> = match (seat_laws, &rows_in) {
-            // A PROMPT CHUNK: one request, row `r` at its own position, a pad row clamped to the
-            // last real one (the consumed pick is the last baked row's, so the pad row carries the
-            // draw the last real row would).
-            (SeatLaws::Prompt { draw }, LaunchRows::Sequence { rows, .. }) => (0..seat_width.get())
-                .map(|r| RowLaw {
-                    draw,
-                    step: rows.pos(r) as u32,
-                })
-                .collect(),
-            // A DECODE: live row `s` runs its own request's draw at its own position, and a pad row
-            // runs live 0's ([`pad_law_of`]).
-            (SeatLaws::Batch { draws }, LaunchRows::Batch { .. }) => {
-                let live_pos: Vec<u32> = (0..live).map(|s| rows_in.pos(s) as u32).collect();
-                batch_seat_laws(draws, &live_pos, seat_width.get())?
-            }
-            // ⭐ A WAVE OF TAILS: seat row `r` is request `r`'s folded answer row — its law is
-            // request `r`'s draw at request `r`'s LAST position, and a pad seat row (an empty
-            // window's answer) runs live 0's, the pad clamp.
-            (SeatLaws::Packed { draws }, LaunchRows::Packed { steps, .. }) => {
-                let last: Vec<u32> = steps.iter().map(|s| (s.rows.end() - 1) as u32).collect();
-                batch_seat_laws(draws, &last, seat_width.get())?
-            }
-            // ⭐ THE LAWS AND THE LAUNCH'S ROWS ARE PAIRED — the enum's own law. A mismatch is
-            // refused where the seat is staged, never silently resolved: staging one
-            // request's Prompt laws over a wave's windows would draw every window with one
-            // request's seed, and a Batch's per-row laws over a wave would salt every seat
-            // row with request 0's positions.
-            _ => {
-                return Err(werr(
-                    "card launch: the seat laws do not match the launch's rows — Prompt laws on a \
-                     sequence, Batch laws on a decode, Packed laws on a wave"
-                        .to_string(),
-                ));
-            }
-        };
-        acts_i32.extend(sample_binds(seat, seat_width, &laws)?);
-    }
+    let laws: Vec<RowLaw<'_>> = match (seat_laws, &rows_in) {
+        // A PROMPT CHUNK: one request, row `r` at its own position, a pad row clamped to the
+        // last real one (the consumed pick is the last baked row's, so the pad row carries the
+        // draw the last real row would).
+        (SeatLaws::Prompt { draw }, LaunchRows::Sequence { rows, .. }) => (0..seat_width.get())
+            .map(|r| RowLaw {
+                draw,
+                step: rows.pos(r) as u32,
+            })
+            .collect(),
+        // A DECODE: live row `s` runs its own request's draw at its own position, and a pad row
+        // runs live 0's ([`pad_law_of`]).
+        (SeatLaws::Batch { draws }, LaunchRows::Batch { .. }) => {
+            batch_seat_laws(draws, live, |s| rows_in.pos(s) as u32, seat_width.get())?
+        }
+        // ⭐ A WAVE OF TAILS: seat row `r` is request `r`'s folded answer row — its law is
+        // request `r`'s draw at request `r`'s LAST position, and a pad seat row (an empty
+        // window's answer) runs live 0's, the pad clamp.
+        (SeatLaws::Packed { draws }, LaunchRows::Packed { steps, .. }) => batch_seat_laws(
+            draws,
+            steps.len(),
+            |s| (steps[s].rows.end() - 1) as u32,
+            seat_width.get(),
+        )?,
+        // ⭐ THE LAWS AND THE LAUNCH'S ROWS ARE PAIRED — the enum's own law. A mismatch is
+        // refused where the seat is staged, never silently resolved: staging one
+        // request's Prompt laws over a wave's windows would draw every window with one
+        // request's seed, and a Batch's per-row laws over a wave would salt every seat
+        // row with request 0's positions.
+        _ => {
+            return Err(werr(
+                "card launch: the seat laws do not match the launch's rows — Prompt laws on a \
+                 sequence, Batch laws on a decode, Packed laws on a wave"
+                    .to_string(),
+            ));
+        }
+    };
+    let seat_tables = sample_binds(seat, seat_width, &laws)?;
+    acts_i32.extend(seat_tables.iter().map(|(id, w)| {
+        (
+            *id,
+            w as &dyn scratchy_target_spyre::forward_tape::WordTable,
+        )
+    }));
     if flags().phase_time {
-        let elems: usize = acts.iter().map(|(_, v)| v.len()).sum();
         eprintln!(
-            "[sdsc-host] card_stage={:.2} ms  ({} tables, {} acts, {} f32 built, {} int32 binds)",
+            "[sdsc-host] card_stage={:.2} ms  ({} tables, {} int32 binds)",
             t_stage.elapsed().as_secs_f64() * 1e3,
             tables.len(),
-            acts.len(),
-            elems,
             acts_i32.len(),
         );
     }
-    log_binds(&format!("launch mq={mq} at={seq_pos}"), b.wiring, &acts);
     // ⭐ EVERY CHANNEL OF THE STEP, ONCE — packed once for the world into the step stage, then
     // every card sends its runs out of it and rings its doorbell (`SuperDscSession::submit_bound`).
     let binds = scratchy_target_spyre_card::sdsc_runner::StepBinds {
         tables: &tables,
-        f32: &acts,
         f16: &[],
         i32: &acts_i32,
         seeds: &seeds,
@@ -863,10 +850,19 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         .as_ref()
         .is_some_and(|s| !s.fired());
     let depth = pf.lead_steps().depth() + 1;
+    // ⭐ HOW THE STEP REACHES THE CARD — a decode batch whose end picks plays its body's image;
+    // every chunk and wave walks, launching the suffix its end states.
+    let form = match (kind, E::SUFFIX) {
+        (
+            scratchy_serving_worker::step_segs::StepKind::Decode,
+            scratchy_target_spyre_card::sdsc_runner::SuffixLaunch::Launched,
+        ) => scratchy_target_spyre_card::sdsc_runner::StepForm::Decode,
+        (_, suffix) => scratchy_target_spyre_card::sdsc_runner::StepForm::Chunk(suffix),
+    };
     let stage = t_stage.elapsed();
     let t_submit = std::time::Instant::now();
     let (bind, step) = pf
-        .submit_bound(step_stage, &binds, mq, seq_pos, E::SUFFIX)
+        .submit_bound(step_stage, &binds, mq, seq_pos, form)
         .map_err(|e| werr(format!("superdsc submit (mq={mq}, at={seq_pos}): {e}")))?;
     let t_doorbell = std::time::Instant::now();
     let door = t_doorbell.duration_since(t_submit);
@@ -905,44 +901,6 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     Ok(out)
 }
 
-/// Every activation a forward binds, against what the BAKE says that tensor is — one line, at
-/// `debug`, per launch.
-///
-/// ⛔ THIS IS THE LIST NOBODY COULD SEE. Both binders build `acts` and hand it to `run_step`, and
-/// no log ever stated what was in it. A decode step that staged 96 rows where one is read looked
-/// identical, from outside, to one that staged one — the tape's step LIST does not depend on the
-/// row count, only the volume does. `expected` comes from the generated wiring's own
-/// `tensor_shapes`, so a bind that disagrees with the bundle is visible without a card.
-///
-/// `<=` is legitimate: a walk body's step stages a prefix of its pool-wide placement. `>` is caught
-/// and refused by the executor.
-fn log_binds(
-    what: &str,
-    w: &scratchy_target_spyre::wiring::Wiring,
-    acts: &[scratchy_target_spyre::wiring::Bind],
-) {
-    if !tracing::enabled!(tracing::Level::DEBUG) {
-        return;
-    }
-    let one = |id: scratchy_target_spyre::bundle_code::PlaceId, got: usize| -> String {
-        let want = w
-            .tensor_shapes
-            .get(id.tid() as usize)
-            .map(|&(r, c)| r as usize * c as usize);
-        match want {
-            Some(n) if n == got => format!("{id}={got}"),
-            Some(n) => format!("{id}={got}/{n}{}", if got > n { "!!" } else { "" }),
-            None => format!("{id}={got}/?"),
-        }
-    };
-    let f32s: Vec<String> = acts.iter().map(|(id, v)| one(*id, v.len())).collect();
-    tracing::debug!(
-        "[sdsc-binds] {what}: {} f32 [{}]",
-        acts.len(),
-        f32s.join(" ")
-    );
-}
-
 /// The worker's launcher — the third half of the split: spyre supplies the kernels and the tape,
 /// this supplies the I/O.
 ///
@@ -962,13 +920,16 @@ pub(crate) struct ForwardLauncher<'a> {
     /// own shadow on its own thread ([`scratchy_target_spyre_card::sdsc_runner::StepBinds::tables`]).
     pub(crate) tables: Vec<(
         scratchy_target_spyre::bundle_code::PlaceId,
-        Box<dyn scratchy_target_spyre::forward_tape::CardTable + 'a>,
+        scratchy_target_spyre::forward_tape::HostTable<'a>,
     )>,
-    pub(crate) acts: Vec<scratchy_target_spyre::wiring::Bind>,
-    /// ⭐ RAW LE 32-bit binds — the paged step's index tables and the chain's seed words. Kept apart
-    /// from [`Self::acts`] because they need a DIFFERENT shadow write: a value is re-encoded to the
-    /// card's fp16 (`ieee_to_sen_bytes`), an index must be copied verbatim.
-    pub(crate) acts_i32: Vec<(scratchy_target_spyre::bundle_code::PlaceId, Vec<u8>)>,
+    /// ⭐ RAW LE 32-bit binds — the paged step's index tables (borrowed from the step's own
+    /// tables) and the sampler seat's words. Kept apart from [`Self::tables`] because they need a
+    /// DIFFERENT shadow write: a value is written in the card's fp16, an index must be copied
+    /// verbatim.
+    pub(crate) acts_i32: Vec<(
+        scratchy_target_spyre::bundle_code::PlaceId,
+        &'a dyn scratchy_target_spyre::forward_tape::WordTable,
+    )>,
     /// ⭐ THE CHAIN'S SEEDS — per rank, so not in [`Self::acts_i32`]: every card of a sharded world
     /// binds its own vocabulary block's words (`SuperDscSession::stage_step_acts_seeded`).
     pub(crate) seeds: Vec<(
@@ -1033,21 +994,7 @@ impl scratchy_subtile::host_tape::Launcher for ForwardLauncher<'_> {
         }
         let staged =
             scratchy_target_spyre::forward_tape::kernel_values(step, self.shape, self.inputs)?;
-        // A `Const` step's TENSOR comes from the constant list the kernel index addresses, not
-        // from the step (the shape does not repeat it).
-        let tensor = match step.kernel {
-            scratchy_target_spyre::forward_tape::ForwardKernel::Const(i) => {
-                scratchy_target_spyre::bundle_code::PlaceId::Act(
-                    self.inputs
-                        .consts
-                        .get(i)
-                        .ok_or_else(|| format!("no constant {i}"))?
-                        .0,
-                )
-            }
-            _ => step.tensor,
-        };
-        self.staged = Some((tensor, staged));
+        self.staged = Some((step.tensor, staged));
         Ok(())
     }
 
@@ -1070,15 +1017,9 @@ impl scratchy_subtile::host_tape::Launcher for ForwardLauncher<'_> {
         // The KERNEL decided the format; the transfer just honours it.
         match staged {
             scratchy_target_spyre::forward_tape::Staged::Table(t) => self.tables.push((tensor, t)),
-            scratchy_target_spyre::forward_tape::Staged::F32(v) => {
-                // `Staged::F32` already carries the borrow/own distinction — a computed kernel
-                // output is Owned, a constant table is Borrowed — so it passes straight through.
-                self.acts.push((tensor, v))
-            }
-            // ⛔ ITS OWN LIST, AND ITS OWN ENCODING. Routing int32 entries through `acts` would
-            // round every address through an f32 and then re-encode it as fp16 — a valid, different
-            // page number, fluent output from another row's keys. The step packs them verbatim
-            // (`StepSource::Raw`).
+            // ⛔ ITS OWN LIST, AND ITS OWN ENCODING. Routing int32 entries through an fp16 channel
+            // would re-encode every address as fp16 — a valid, different page number, fluent
+            // output from another row's keys. The step packs them verbatim (`StepSource::Raw`).
             scratchy_target_spyre::forward_tape::Staged::I32(bytes) => {
                 self.acts_i32.push((tensor, bytes));
             }
@@ -1122,28 +1063,28 @@ fn pad_law_of<'a>(live0: &RowLaw<'a>) -> RowLaw<'a> {
 }
 
 /// ⭐ THE DECODE'S OWN LAW WALK — one law per baked row of the seat:
-/// live slot `s` runs its request's draw at that request's own position
-/// (`positions[s]`), and a padding slot runs live 0's ([`pad_law_of`]).
+/// live slot `s` of the `live` runs its request's draw at that request's own
+/// position (`pos(s)`), and a padding slot runs live 0's ([`pad_law_of`]).
 /// Extracted from the staging arm so the pad clamp is pinnable without a
 /// launch.
 fn batch_seat_laws<'a>(
     draws: &[Option<&'a SampledDraw>],
-    positions: &[u32],
+    live: usize,
+    pos: impl Fn(usize) -> u32,
     seat_rows: usize,
 ) -> ExecutorResult<Vec<RowLaw<'a>>> {
-    if draws.len() != positions.len() || draws.len() > seat_rows {
+    if draws.len() != live || draws.len() > seat_rows {
         return Err(werr(format!(
-            "card launch: {} seat law(s) for {} live row(s) in a {seat_rows}-row seat — one law \
-             per live request, in slot order",
+            "card launch: {} seat law(s) for {live} live row(s) in a {seat_rows}-row seat — one \
+             law per live request, in slot order",
             draws.len(),
-            positions.len()
         )));
     }
     let mut laws: Vec<RowLaw<'_>> = Vec::with_capacity(seat_rows);
     for s in 0..seat_rows {
-        match (draws.get(s), positions.get(s)) {
-            (Some(&draw), Some(&step)) => laws.push(RowLaw { draw, step }),
-            _ => laws.push(match laws.first() {
+        match draws.get(s) {
+            Some(&draw) => laws.push(RowLaw { draw, step: pos(s) }),
+            None => laws.push(match laws.first() {
                 Some(live0) => pad_law_of(live0),
                 // A launch with no live row at all: nothing replicates, and
                 // the greedy law stands.
@@ -1213,13 +1154,13 @@ pub(crate) enum SeatLaws<'a> {
 /// `gate_row_words`) — the gate still lands at row r's stick HEAD, the same
 /// byte, with the sweep's tail zero-filled by the staging. Emitted as LE
 /// words for the raw (`acts_i32`) channel, which binds verbatim — i32 words
-/// for the seed tables, IEEE f32 for inv_t; the f32 `Bind` channel converts
+/// for the seed tables, IEEE f32 for inv_t; a value table's channel converts
 /// to SEN169 and is NOT verbatim.
-fn sample_binds(
+fn sample_binds<'l, 'a>(
     seat: &scratchy_target_spyre::wiring::SampleSeat,
     width: SeatWidth,
-    laws: &[RowLaw<'_>],
-) -> ExecutorResult<Vec<(scratchy_target_spyre::bundle_code::PlaceId, Vec<u8>)>> {
+    laws: &'l [RowLaw<'a>],
+) -> ExecutorResult<SeatBinds<'l, 'a>> {
     let rows = width.get();
     if laws.len() != rows {
         return Err(werr(format!(
@@ -1252,7 +1193,7 @@ fn sample_binds(
     // request's seed split low/high, its step salt, and the gate's 1. One word
     // per table, at each row's stick head. ⭐ NO ROW WORD (the P3 localization
     // ruling): the key is request-owned alone, identical in every row.
-    let word_of = |k: usize, r: usize| -> i32 { seat_words(&laws[r]).0[k] };
+    //
     // ⭐ THE SEAT STAGES THROUGH THE ONE COL LAW — `stage_col_stick_heads`,
     // the same fn the bake's ten UNIFORM tables spread through
     // (`LoadConst::card_bytes`), so the seat's words and the uniform tables
@@ -1268,34 +1209,80 @@ fn sample_binds(
     // writes the gate at row r's stick HEAD (the same byte the one-stick law
     // ever stated) and zero-fills the sweep's second sticks.
     let gate_stride_bytes = seat.gate_row_words as usize * 4;
-    let mut binds = Vec::with_capacity(1 + seat.seed_words.len());
-    for (k, &tid) in seat.seed_words.iter().enumerate() {
-        let table = if k == 3 {
-            scratchy_target_spyre::wiring::stage_gate_sweep::<4>(
-                rows,
-                stride_bytes,
-                gate_stride_bytes,
-                |r| word_of(k, r).to_le_bytes(),
-            )
-        } else {
-            scratchy_target_spyre::wiring::stage_col_stick_heads::<4>(rows, stride_bytes, |r| {
-                word_of(k, r).to_le_bytes()
-            })
-        };
-        binds.push((scratchy_target_spyre::bundle_code::PlaceId::Act(tid), table));
+    let table = |word: SeatWord| SeatTable {
+        laws,
+        word,
+        stride_bytes,
+        gate_stride_bytes,
+    };
+    let [s0, s1, s2, s3] = seat.seed_words;
+    let act = scratchy_target_spyre::bundle_code::PlaceId::Act;
+    Ok([
+        (act(s0), table(SeatWord::Seed(0))),
+        (act(s1), table(SeatWord::Seed(1))),
+        (act(s2), table(SeatWord::Seed(2))),
+        (act(s3), table(SeatWord::Gate)),
+        (act(seat.invt), table(SeatWord::InvT)),
+    ])
+}
+
+/// The seat's five word tables at their tids: the seed quadruple's four, then inv_t.
+type SeatBinds<'l, 'a> = [(
+    scratchy_target_spyre::bundle_code::PlaceId,
+    SeatTable<'l, 'a>,
+); 5];
+
+/// Which of the seat's five word tables: a seed word `k` of the quadruple, the gate (its fourth,
+/// the one carrying the β reservation), or inv_t.
+#[derive(Clone, Copy)]
+enum SeatWord {
+    Seed(usize),
+    Gate,
+    InvT,
+}
+
+/// ⭐ ONE OF THE SEAT'S WORD TABLES, AS ITS LAW — row `r`'s word of its law ([`seat_words`]) at
+/// the row's stick head, through the one col law (`stage_col_stick_heads_into`; the gate's sweep
+/// through `stage_gate_sweep_into`), written by the pack straight into the step's stage.
+struct SeatTable<'l, 'a> {
+    laws: &'l [RowLaw<'a>],
+    word: SeatWord,
+    stride_bytes: usize,
+    gate_stride_bytes: usize,
+}
+
+impl scratchy_target_spyre::forward_tape::WordTable for SeatTable<'_, '_> {
+    fn byte_len(&self) -> usize {
+        self.laws.len()
+            * match self.word {
+                SeatWord::Gate => self.gate_stride_bytes,
+                SeatWord::Seed(_) | SeatWord::InvT => self.stride_bytes,
+            }
     }
-    // inv_t per row: the greedy law's 1.0, or the draw's own 1/T — at
-    // temperature 1.0 the two are the same bytes and only the seed and gate
-    // words differ. The same col law and the same stride (an f32 word shares
-    // the u32 stick geometry).
-    let invt = scratchy_target_spyre::wiring::stage_col_stick_heads::<4>(rows, stride_bytes, |r| {
-        seat_words(&laws[r]).1.to_le_bytes()
-    });
-    binds.push((
-        scratchy_target_spyre::bundle_code::PlaceId::Act(seat.invt),
-        invt,
-    ));
-    Ok(binds)
+    fn write(&self, dst: &mut [u8]) {
+        let laws = self.laws;
+        match self.word {
+            SeatWord::Seed(k) => scratchy_target_spyre::wiring::stage_col_stick_heads_into::<4>(
+                dst,
+                self.stride_bytes,
+                |r| seat_words(&laws[r]).0[k].to_le_bytes(),
+            ),
+            SeatWord::Gate => scratchy_target_spyre::wiring::stage_gate_sweep_into::<4>(
+                dst,
+                self.stride_bytes,
+                self.gate_stride_bytes,
+                |r| seat_words(&laws[r]).0[3].to_le_bytes(),
+            ),
+            // inv_t per row: the greedy law's 1.0, or the draw's own 1/T — at temperature 1.0
+            // the two are the same bytes and only the seed and gate words differ. The same col
+            // law and the same stride (an f32 word shares the u32 stick geometry).
+            SeatWord::InvT => scratchy_target_spyre::wiring::stage_col_stick_heads_into::<4>(
+                dst,
+                self.stride_bytes,
+                |r| seat_words(&laws[r]).1.to_le_bytes(),
+            ),
+        }
+    }
 }
 
 /// ⭐ #32 (c3) — THE COLLECT HALF of every launch that picks: park on the idx
@@ -1899,8 +1886,13 @@ mod pad_clamp_tests {
         )
         .expect("the seat stages");
         let head_stride = seat.seed_row_words as usize * 4;
-        assert_eq!(binds.len(), 5, "{ctx}: four seed tables and inv_t");
-        for (tid, bytes) in &binds {
+        for (tid, table) in &binds {
+            let bytes = {
+                use scratchy_target_spyre::forward_tape::WordTable;
+                let mut b = vec![0xA5u8; table.byte_len()];
+                table.write(&mut b);
+                b
+            };
             for r in [2usize, 3] {
                 assert_eq!(
                     &bytes[r * head_stride..r * head_stride + 4],
@@ -1926,7 +1918,8 @@ mod pad_clamp_tests {
             })
             .collect();
         let draws: Vec<Option<&SampledDraw>> = owned.iter().map(Some).collect();
-        let laws = batch_seat_laws(&draws, &positions, 4).expect("the full laws lay");
+        let laws = batch_seat_laws(&draws, positions.len(), |s| positions[s], 4)
+            .expect("the full laws lay");
         assert_eq!(laws.len(), 4);
         for (s, row) in laws.iter().enumerate() {
             let law = row.draw.unwrap_or_else(|| {
@@ -1941,7 +1934,8 @@ mod pad_clamp_tests {
     fn a_greedy_live_0_clamps_its_pads_to_greedy() {
         let seat = seat_of(4);
         let draws: [Option<&SampledDraw>; 2] = [None, None];
-        let laws = batch_seat_laws(&draws, &TWO_OF_FOUR, 4).expect("the greedy laws lay");
+        let laws = batch_seat_laws(&draws, TWO_OF_FOUR.len(), |s| TWO_OF_FOUR[s], 4)
+            .expect("the greedy laws lay");
         // The law itself: pads 2 and 3 carry live 0's law — greedy, at live
         // 0's own step salt (the word the gate's 0 makes inert).
         assert!(laws[2].draw.is_none() && laws[3].draw.is_none());
@@ -1960,7 +1954,8 @@ mod pad_clamp_tests {
         // Live 0 sampled, live 1 greedy: the pads clamp LIVE 0'S law, not the
         // last live row's and not the greedy one.
         let draws: [Option<&SampledDraw>; 2] = [Some(&draw), None];
-        let laws = batch_seat_laws(&draws, &TWO_OF_FOUR, 4).expect("the sampled laws lay");
+        let laws = batch_seat_laws(&draws, TWO_OF_FOUR.len(), |s| TWO_OF_FOUR[s], 4)
+            .expect("the sampled laws lay");
         for r in [2usize, 3] {
             let pad = laws[r]
                 .draw
@@ -2006,7 +2001,6 @@ mod pad_clamp_tests {
             cos_srcs: &[],
             sin_srcs: &[],
             paged: Vec::new(),
-            n_consts: 0,
             phase: scratchy_target_spyre::forward_tape::ForwardPhase::Decode { chain },
         };
         let steps = shape.steps();
@@ -2028,7 +2022,6 @@ mod pad_clamp_tests {
                 tokens: &[],
                 chain_seeds,
                 positions: &[],
-                consts: &[],
                 stick_major: true,
                 paged: None,
             };
@@ -2038,7 +2031,6 @@ mod pad_clamp_tests {
                 inputs: &inputs,
                 staged: None,
                 tables: Vec::new(),
-                acts: Vec::new(),
                 acts_i32: Vec::new(),
                 seeds: Vec::new(),
                 card_owned_sticks: Vec::new(),
