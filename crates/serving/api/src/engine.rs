@@ -86,14 +86,27 @@ fn validate_n(n: u32, params: &SamplingParams) -> ServeResult<usize> {
 }
 
 /// A call's fan-out (`prompts * n`) may not exceed [`MAX_SEQUENCES_PER_CALL`]. One law, stated
-/// here, consumed by every fan-out site (completion and completion_stream).
-fn validate_fanout(total: usize) -> ServeResult<()> {
+/// here, consumed by every fan-out site (completion and completion_stream). Returns the checked
+/// total. Callers run it BEFORE any per-prompt work — a call over the cap must be refused before
+/// a single prompt is tokenized, not after all of them were.
+pub(crate) fn validate_fanout(prompts: usize, n: usize) -> ServeResult<usize> {
+    let total = prompts * n;
     if total > MAX_SEQUENCES_PER_CALL {
         return Err(ServeError::Validation(format!(
             "a call may fan out to at most {MAX_SEQUENCES_PER_CALL} sequences (prompts x n), got {total}"
         )));
     }
-    Ok(())
+    Ok(total)
+}
+
+/// How many sequences a completion prompt fans out to, counted before any tokenization: a
+/// prompt list is one sequence per entry, anything else one.
+fn prompt_sequence_count(prompt: Option<&protocol::CompletionPrompt>) -> usize {
+    match prompt {
+        Some(protocol::CompletionPrompt::Multiple(texts)) => texts.len(),
+        Some(protocol::CompletionPrompt::MultipleTokenIds(seqs)) => seqs.len(),
+        _ => 1,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1341,6 +1354,9 @@ impl AsyncEngine {
         let sampling_params = self.build_sampling_params_from_completion(&request)?;
         let n = validate_n(request.n, &sampling_params)?;
 
+        // Refuse an over-cap fan-out before any per-prompt work.
+        let total = validate_fanout(prompt_sequence_count(request.prompt.as_ref()), n)?;
+
         // Normalize prompt to Vec<Vec<u32>>.
         let mut prompts = self.tokenize_completion_prompts(&request)?;
 
@@ -1348,8 +1364,6 @@ impl AsyncEngine {
         for p in &mut prompts {
             truncate_prompt(p, request.truncate_prompt_tokens)?;
         }
-        let total = prompts.len() * n;
-        validate_fanout(total)?;
 
         // Per-HTTP-request metrics (once).
         let total_prompt_tokens: u32 = prompts.iter().map(|p| p.len() as u32).sum();
@@ -1532,6 +1546,9 @@ impl AsyncEngine {
         let sampling_params = self.build_sampling_params_from_completion(&request)?;
         let n = validate_n(request.n, &sampling_params)?;
 
+        // Refuse an over-cap fan-out before any per-prompt work.
+        let total = validate_fanout(prompt_sequence_count(request.prompt.as_ref()), n)?;
+
         // Normalize prompt to Vec<Vec<u32>>.
         let mut prompts = self.tokenize_completion_prompts(&request)?;
 
@@ -1539,8 +1556,6 @@ impl AsyncEngine {
         for p in &mut prompts {
             truncate_prompt(p, request.truncate_prompt_tokens)?;
         }
-        let total = prompts.len() * n;
-        validate_fanout(total)?;
 
         // Per-HTTP-request metrics (once).
         // Per-HTTP-request metrics (once).
@@ -5906,6 +5921,27 @@ mod tests {
                 )))
             };
         assert!(engine.completion(fanned_over).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_over_cap_fan_out_is_refused_before_any_prompt_is_tokenized() {
+        // Each prompt is also too long for the model's context, so if any per-prompt
+        // work ran first the error would be the length one. The fan-out cap runs
+        // before a single prompt is tokenized, so it is the fan-out error that wins.
+        let engine = Arc::new(make_test_engine());
+        engine.spawn_step_loop();
+        let over_cap_and_too_long = protocol::CompletionRequest {
+            n: 1,
+            ..make_completion_request(Some(protocol::CompletionPrompt::MultipleTokenIds(
+                vec![vec![1; 5000]; MAX_SEQUENCES_PER_CALL + 1],
+            )))
+        };
+        let err = engine
+            .completion(over_cap_and_too_long)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("fan out"), "error was: {err}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

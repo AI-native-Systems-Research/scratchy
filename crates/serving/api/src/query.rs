@@ -524,9 +524,10 @@ async fn execute_map(
     template: &crate::chat_template::ChatTemplate,
     cfg: &SpanConfig,
 ) -> ServeResult<Response> {
-    // Grown per input as each is tokenized, not reserved from the client-supplied count
-    // (CWE-789); the call's fan-out is bounded by `validate_fanout` at submission.
-    let mut all_ids: Vec<Vec<u32>> = Vec::new();
+    // One sequence per input, n=1: refuse an over-cap fan-out before a single input is
+    // tokenized. The checked count is the only value that may size an allocation here.
+    let total = crate::engine::validate_fanout(map.inputs.len(), 1)?;
+    let mut all_ids: Vec<Vec<u32>> = Vec::with_capacity(total);
     // All map inputs get the same annotation structure (single relocatable block 0).
     let mut combined_annotations: Option<BTreeMap<usize, BlockKind>> = None;
     for input_text in &map.inputs {
