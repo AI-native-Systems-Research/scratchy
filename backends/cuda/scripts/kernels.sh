@@ -13,8 +13,9 @@
 set -o pipefail
 mkdir -p /logs /work
 [ -f /work/env.sh ] && . /work/env.sh
-# run, stop, GPU hygiene and the setup steps: pod.sh, which drive.sh copies in. Not models.sh: this
-# script serves no model, and models.sh's exports would reach every cargo build's environment.
+# run, stop, GPU hygiene, the clone and the setup steps: pod.sh, which drive.sh copies in. Not
+# models.sh: this script serves no model, and models.sh's exports would reach every cargo build's
+# environment.
 DONE=K_DONE
 . /work/pod.sh || { printf 'STOP: no /work/pod.sh (drive.sh copies it in)\n%s\n' $DONE >> /logs/exits.txt; exit 1; }
 [ -n "$REPO_URL" ] && [ -n "$SHA" ] || stop "REPO_URL and SHA must be set"
@@ -40,12 +41,7 @@ apt_setup python3 binutils
 rustup_setup clippy,rustfmt
 run env    sh -c 'rustc --version; nvidia-smi; nvidia-smi --query-gpu=pci.bus_id,clocks.max.sm --format=csv; nvcc --version; compute-sanitizer --version'
 gpu_clean "pod start" || stop "GPU busy at pod start"
-run clone  sh -c "git clone $REPO_URL /root/pr && cd /root/pr && git fetch origin ${FETCH_REFS:-} && for s in $SHA $BASE; do git cat-file -e \$s^{commit} 2>/dev/null || git fetch origin \$s; done && git checkout --detach $SHA && git submodule update --init --recursive" || stop clone
-if [ -n "$BASE" ]; then
-  run base sh -c "cd /root/pr && git worktree add --detach /root/base $BASE && git -C /root/base submodule update --init --recursive" || stop base
-  [ "$(git -C /root/base rev-parse HEAD)" = $BASE ] || stop "the base worktree is not at BASE"
-fi
-[ "$(git -C /root/pr rev-parse HEAD)" = $SHA ] || stop "the checkout is not at SHA"
+clone_at "$SHA" "$BASE"
 W=$(ws /root/pr); cd $W
 run build cargo build --release -p scratchy-target-cuda --features nvcc || stop "build"
 run tkcheck cargo test -p scratchy-target-cuda --test kernels_use_thunderkittens -- --nocapture

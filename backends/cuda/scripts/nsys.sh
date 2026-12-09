@@ -15,7 +15,7 @@
 set -o pipefail
 mkdir -p /logs /work /results /ck
 [ -f /work/env.sh ] && . /work/env.sh
-# run, stop, waitready and the setup steps: pod.sh, which drive.sh copies in.
+# run, stop, waitready, the clone and the setup steps: pod.sh, which drive.sh copies in.
 DONE=NSYS_DONE
 . /work/pod.sh || { printf 'STOP: no /work/pod.sh (drive.sh copies it in)\n%s\n' $DONE >> /logs/exits.txt; exit 1; }
 [ -n "$REPO_URL" ] && [ -n "$SHA" ] || stop "REPO_URL and SHA must be set"
@@ -40,8 +40,7 @@ rustup_setup
 ckpt_setup
 
 # ── build the one SHA
-run clone sh -c "git clone $REPO_URL /root/pr && cd /root/pr && git fetch origin ${FETCH_REFS:-} && { git cat-file -e $SHA^{commit} 2>/dev/null || git fetch origin $SHA; } && git checkout --detach $SHA && git submodule update --init --recursive" || stop clone
-[ "$(git -C /root/pr rev-parse HEAD)" = "$SHA" ] || stop "checkout is not $SHA"
+clone_at "$SHA"
 cd /root/pr/backends/cuda || stop "no backends/cuda at $SHA"
 run build cargo build --release --features "$(scratchy_features)" || stop "cuda build"
 BIN=/root/pr/backends/cuda/target/release/cuda

@@ -25,7 +25,7 @@
 set -o pipefail
 mkdir -p /logs /work /results /ck
 [ -f /work/env.sh ] && . /work/env.sh
-# run, stop, GPU hygiene, the server helpers and the setup steps: pod.sh, which drive.sh copies in.
+# run, stop, GPU hygiene, the server helpers, the clone and the setup steps: pod.sh (drive.sh copies it).
 DONE=MODEL_DONE
 . /work/pod.sh || { printf 'STOP: no /work/pod.sh (drive.sh copies it in)\n%s\n' $DONE >> /logs/exits.txt; exit 1; }
 [ -n "$REPO_URL" ] && [ -n "$SHA_A" ] && [ -n "$SHA_B" ] || stop "REPO_URL, SHA_A and SHA_B must be set"
@@ -95,7 +95,7 @@ vllm_pip_start
 ckpt_setup
 
 # ── 1. build both SHAs, one clone, two worktrees (each its own target dir) ─
-run clone sh -c "git clone $REPO_URL /root/pr && cd /root/pr && git fetch origin ${FETCH_REFS:-} && for s in $SHA_A $SHA_B; do git cat-file -e \$s^{commit} 2>/dev/null || git fetch origin \$s; done && git worktree add --detach /root/a $SHA_A && git worktree add --detach /root/b $SHA_B && git -C /root/a submodule update --init --recursive && git -C /root/b submodule update --init --recursive" || stop clone
+clone_then "git worktree add --detach /root/a $SHA_A && git worktree add --detach /root/b $SHA_B && git -C /root/a submodule update --init --recursive && git -C /root/b submodule update --init --recursive" "$SHA_A" "$SHA_B"
 [ "$(git -C /root/a rev-parse HEAD)" = $SHA_A ] && [ "$(git -C /root/b rev-parse HEAD)" = $SHA_B ] || stop "worktree SHAs"
 for p in backends/metal/crates/e2e/testdata/prompts.txt crates/targets/metal/e2e/testdata/prompts.txt crates/e2e/testdata/prompts.txt; do
   [ -f /root/b/$p ] && { cp /root/b/$p /work/prompts.txt; break; }
@@ -157,13 +157,7 @@ cd /work
 CELLS="128:128 2048:128"
 for rs in a:1 b:1 a:2 b:2; do
   side=${rs%%:*}; rn=${rs##*:}; tag=$side-r$rn; bin=BIN_$side; dev=DEV_$side; SCR=${!bin}
-  gpu_clean "before serve $tag" || gpu_wait_clean "before serve $tag"
-  mem_start scr-$tag
-  t_start=$EPOCHREALTIME
-  $SCR serve $CK ${!dev} $SFLAGS >/logs/serve-$tag.log 2>&1 &
-  SP=$!
-  waitready 360 $SP || { tail -40 /logs/serve-$tag.log | tee -a /logs/exits.txt; kill $SP 2>/dev/null; mem_stop; stop "serve $tag did not come up"; }
-  server_json scr-$tag scratchy $t_start $EPOCHREALTIME
+  server_start "scr-$tag" scratchy "serve $tag" "/logs/serve-$tag.log" 360 "$SCR" serve "$CK" ${!dev} $SFLAGS
   echo "$(date +%T) serve $tag up" | tee -a /logs/exits.txt
   for c in $CELLS; do
     cin=${c%%:*}; cout=${c##*:}
@@ -186,30 +180,22 @@ for rs in a:1 b:1 a:2 b:2; do
   france scr-$tag
   # The page's commit (B) also takes the concurrency cells, queued at --max-num-seqs 1.
   [ $side = b ] && conc_cells $SCR scr-$tag
-  kill_server $SP $tag
-  mem_stop
+  server_stop "$tag"
 done
 
 # ── 3. vLLM in the same pod, twice, each a fresh server: the D2 reference and its speed ─────
 # Same flags as scratchy, prefix caching off (scratchy has none on): the latency cells, the France
 # cell and, at run 1, the coherence. Then, per run, a second server that batches (up to 64 sequences)
 # (no --max-num-seqs 1) for the concurrency cells only. The client is scratchy's, as for scratchy.
-wait $VPIP
-grep -q "EXIT vllm-pip 0" /logs/exits.txt || stop "vllm pip install"
+vllm_pip_wait
 /opt/vllm/bin/pip list 2>/dev/null | grep -i -E '^(vllm|torch|transformers) ' > /results/vllm-versions.txt
 bin=BIN_b; CLIENT=${!bin}
 for rn in 1 2; do
   tag=vllm-r$rn
-  gpu_clean "before $tag" || gpu_wait_clean "before $tag"
-  mem_start $tag
-  t_start=$EPOCHREALTIME
-  PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK $SFLAGS $VFLAGS >/logs/vllm-serve-r$rn.log 2>&1 &
-  VP=$!
-  waitready 480 $VP || { tail -40 /logs/vllm-serve-r$rn.log | tee -a /logs/exits.txt; kill $VP 2>/dev/null; mem_stop; stop "$tag did not come up"; }
-  server_json $tag vllm $t_start $EPOCHREALTIME
+  server_start "$tag" vllm "$tag" "/logs/vllm-serve-r$rn.log" 480 env "PATH=/opt/vllm/bin:$PATH" /opt/vllm/bin/vllm serve "$CK" $SFLAGS $VFLAGS
   echo "$tag up" | tee -a /logs/exits.txt
   if [ $rn = 1 ]; then
-    run coh-vllm /opt/vllm/bin/python -I /work/coh.py vllm $CK /results/coherence-vllm.json || { kill_server $VP vllm; mem_stop; stop "vllm coherence"; }
+    run coh-vllm /opt/vllm/bin/python -I /work/coh.py vllm $CK /results/coherence-vllm.json || { server_stop vllm; stop "vllm coherence"; }
     if [ $MODEL = gemma ]; then
       # Report-only, as scratchy's: vLLM's prompt ids, and its chat-templated coherence (the reference).
       run pids-vllm /opt/vllm/bin/python -I /work/pids.py vllm ref /results/prompt-ids-vllm-ref.json
@@ -224,20 +210,12 @@ for rn in 1 2; do
     run cell-$tag-$cin-$cout $CLIENT $A --num-prompts 10 --save-result --result-dir /results --result-filename $tag-$cin-$cout.json || echo "WARN $tag cell $cin x $cout failed" | tee -a /logs/exits.txt
   done
   france $tag
-  kill_server $VP $tag
-  mem_stop
+  server_stop "$tag"
   # vLLM batching up to 64 sequences (VBATCH_SFLAGS, models.sh), for the concurrency cells only.
   tag=vllm-batch-r$rn
-  gpu_clean "before $tag" || gpu_wait_clean "before $tag"
-  mem_start $tag
-  t_start=$EPOCHREALTIME
-  PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK $VBATCH_SFLAGS $VFLAGS >/logs/vllm-serve-batch-r$rn.log 2>&1 &
-  VP=$!
-  waitready 480 $VP || { tail -40 /logs/vllm-serve-batch-r$rn.log | tee -a /logs/exits.txt; kill $VP 2>/dev/null; mem_stop; stop "$tag did not come up"; }
-  server_json $tag vllm $t_start $EPOCHREALTIME
+  server_start "$tag" vllm "$tag" "/logs/vllm-serve-batch-r$rn.log" 480 env "PATH=/opt/vllm/bin:$PATH" /opt/vllm/bin/vllm serve "$CK" $VBATCH_SFLAGS $VFLAGS
   conc_cells $CLIENT $tag
-  kill_server $VP $tag
-  mem_stop
+  server_stop "$tag"
 done
 
 if [ $MODEL = gemma ]; then

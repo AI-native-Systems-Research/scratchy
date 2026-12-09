@@ -37,11 +37,14 @@ and `images.sh` source it on the driver; `drive.sh` copies it into the pod, wher
 `pod.sh` states once what the pod-side scripts do the same way: the `PATH`, `CUDA_COMPUTE_CAP` and
 `SCRATCHY_GPU` exports, `run` (a step and its `EXIT` line), `stop` (the `STOP:` line, then the
 script's done marker, `DONE`), GPU hygiene (`gpu_clean`, `gpu_wait_clean`), the server helpers
-(`waitready`, `kill_server`, `mem_start`/`mem_stop`, `server_json`), and the setup steps (apt and
-rustup, each script naming its own extra packages and components; vLLM's pip in the background;
-the `huggingface_hub` venv and the checkpoint). `drive.sh` copies it in beside `models.sh`, and
-`e2e.sh`, `kernels.sh` and `nsys.sh` source it as `/work/pod.sh`. `kernels.sh` serves no model, so
-it does not source `models.sh`.
+(`waitready`, `kill_server`, `mem_start`/`mem_stop`, `server_json`, and `server_start`/`server_stop`,
+which start a fresh server with all of them around it and end it), the clone (`clone_then`: the
+repository and every SHA a script needs; `clone_at SHA [BASE]`: `/root/pr` checked out at `SHA`,
+`/root/base` a worktree at `BASE`, each checked), and the setup steps (apt and rustup, each script
+naming its own extra packages and components; vLLM's pip in the background, `vllm_pip_start` and
+`vllm_pip_wait`; the `huggingface_hub` venv and the checkpoint). `drive.sh` copies it in beside
+`models.sh`, and `e2e.sh`, `kernels.sh` and `nsys.sh` source it as `/work/pod.sh`. `kernels.sh`
+serves no model, so it does not source `models.sh`.
 
 ## The order
 
