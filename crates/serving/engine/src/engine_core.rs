@@ -621,31 +621,37 @@ impl EngineCore {
     /// Run scheduling if there is work to do.
     ///
     /// Returns `Some(scheduler_output)` when tokens are scheduled,
-    /// `None` when there is nothing to execute.
+    /// `None` when there is nothing to execute ([`Self::schedule_next_into`] a fresh output).
     pub fn schedule_next(&mut self) -> Option<SchedulerOutput> {
+        let mut sched = SchedulerOutput::make_empty();
+        self.schedule_next_into(&mut sched).then_some(sched)
+    }
+
+    /// Run scheduling if there is work to do, writing the step over `sched` — an earlier step's
+    /// output handed back, whose buffers the step refills.
+    ///
+    /// Returns `true` when `sched` holds a step to execute, `false` when there is nothing to
+    /// execute (`sched` then holds nothing anyone reads).
+    pub fn schedule_next_into(&mut self, sched: &mut SchedulerOutput) -> bool {
         if !self.scheduler.has_requests() {
-            return None;
+            return false;
         }
         // Behind a leading step runs its one request alone: one still waiting is admitted once
         // that step is finalized.
         if self.leading > 0 && self.scheduler.get_request_counts().1 > 0 {
-            return None;
+            return false;
         }
-        let mut sched = self.scheduler.schedule();
-        self.plan_drafts(&mut sched);
-        self.mark_pipeline(&mut sched);
+        self.scheduler.schedule_into(sched);
+        self.plan_drafts(sched);
+        self.mark_pipeline(sched);
         // Still return the output if there are finished request IDs to clean up,
         // even when no tokens are scheduled. The executor needs to see these IDs
         // to release per-request resources (KV cache buffers, token buffers, etc.).
         // Likewise memory or snapshots it moves: the scheduler counts them moved — a snapshot
         // read back from disk for a request that was not admitted after all is a hit for the next.
-        if sched.total_num_scheduled_tokens == 0
-            && sched.finished_req_ids.is_empty()
-            && sched.recurrent_state.is_empty()
-        {
-            return None;
-        }
-        Some(sched)
+        sched.total_num_scheduled_tokens > 0
+            || !sched.finished_req_ids.is_empty()
+            || !sched.recurrent_state.is_empty()
     }
 
     /// Where `sched` stands in the speculative pipeline ([`SpecPipeline`]): behind, when it verifies

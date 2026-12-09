@@ -64,10 +64,30 @@ pub trait RequestQueue: Send {
 
     /// Iterate over the queue in policy order.
     /// The iterator yields shared references; the queue is not modified.
-    fn iter(&self) -> Box<dyn Iterator<Item = &Request> + '_>;
+    fn iter(&self) -> QueueIter<'_>;
 
     /// Drain all requests from the queue, returning them in policy order.
     fn drain_all(&mut self) -> Vec<Request>;
+}
+
+/// A queue's requests, borrowed: one iterator type for both policies, so walking the waiting
+/// queue (every step reads its depths) allocates nothing.
+pub struct QueueIter<'a>(Queued<'a>);
+
+enum Queued<'a> {
+    Fcfs(std::collections::vec_deque::Iter<'a, Request>),
+    Priority(std::collections::binary_heap::Iter<'a, Reverse<Request>>),
+}
+
+impl<'a> Iterator for QueueIter<'a> {
+    type Item = &'a Request;
+
+    fn next(&mut self) -> Option<&'a Request> {
+        match &mut self.0 {
+            Queued::Fcfs(it) => it.next(),
+            Queued::Priority(it) => it.next().map(|Reverse(r)| r),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -127,8 +147,8 @@ impl RequestQueue for FCFSRequestQueue {
         self.inner.len()
     }
 
-    fn iter(&self) -> Box<dyn Iterator<Item = &Request> + '_> {
-        Box::new(self.inner.iter())
+    fn iter(&self) -> QueueIter<'_> {
+        QueueIter(Queued::Fcfs(self.inner.iter()))
     }
 
     fn drain_all(&mut self) -> Vec<Request> {
@@ -200,8 +220,8 @@ impl RequestQueue for PriorityRequestQueue {
         self.heap.len()
     }
 
-    fn iter(&self) -> Box<dyn Iterator<Item = &Request> + '_> {
-        Box::new(self.heap.iter().map(|Reverse(r)| r))
+    fn iter(&self) -> QueueIter<'_> {
+        QueueIter(Queued::Priority(self.heap.iter()))
     }
 
     fn drain_all(&mut self) -> Vec<Request> {

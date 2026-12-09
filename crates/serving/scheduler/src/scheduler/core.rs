@@ -27,7 +27,7 @@ use tracing::warn;
 use super::interface::{PauseState, SchedulerInterface};
 use super::output::{
     CachedKvOp, CachedRequestData, NewRequestData, RecurrentAdmissionOp, RecurrentStateOps,
-    SchedulerOutput, SnapshotDiskOps, SnapshotFill, StateSnapshotOp, StepId,
+    SchedulerOutput, SnapshotDiskOps, SnapshotFill, SpecPipeline, StateSnapshotOp, StepId,
 };
 use super::recurrent_state::{SnapshotBudget, StateSnapshots};
 use super::request_queue::{RequestQueue, SchedulingPolicy, create_request_queue};
@@ -127,9 +127,9 @@ impl RecurrentPrefixPlan<SnapshotAt> {
 pub trait KVCacheManagerOps: Send {
     /// Try to allocate blocks for a request.
     ///
-    /// Returns the block IDs (one `Vec<usize>` per KV cache group) if
-    /// allocation succeeded, or `None` if there are insufficient free
-    /// blocks.
+    /// Lends the request's block table (one `Vec<usize>` per KV cache group, the one
+    /// [`Self::get_blocks`] lends) if allocation succeeded, or `None` if there are insufficient
+    /// free blocks.
     fn allocate_slots(
         &mut self,
         request: &Request,
@@ -142,7 +142,7 @@ pub trait KVCacheManagerOps: Send {
         // (currently_held > 0). `matched_block_ids[g][i]` = cached block id for
         // group `g`, logical block `i` (or `usize::MAX` = miss → alloc fresh).
         matched_block_ids: &[Vec<usize>],
-    ) -> Option<Vec<Vec<usize>>>;
+    ) -> Option<&[Vec<usize>]>;
 
     /// Free all blocks held by a request.
     fn free(&mut self, request_id: RequestId);
@@ -156,8 +156,9 @@ pub trait KVCacheManagerOps: Send {
     /// so they are evicted first.
     fn free_volatile(&mut self, request_id: RequestId);
 
-    /// Get the block IDs currently assigned to a request.
-    fn get_blocks(&self, request_id: RequestId) -> Vec<Vec<usize>>;
+    /// The block IDs currently assigned to a request, one table per KV cache group, lent; a
+    /// request holding none lends one empty group.
+    fn get_blocks(&self, request_id: RequestId) -> &[Vec<usize>];
 
     /// Get the number of computed tokens from prefix cache for a new
     /// request.
@@ -1433,7 +1434,7 @@ impl SimpleBlockTracker {
         num_new_tokens: usize,
         num_lookahead_tokens: usize,
         matched_block_ids: &[Vec<usize>],
-    ) -> Option<Vec<Vec<usize>>> {
+    ) -> Option<&[Vec<usize>]> {
         let groups = self.swa_groups.clone().expect("hybrid path without groups");
         let num_groups = groups.len();
         let total_tokens =
@@ -1503,19 +1504,18 @@ impl SimpleBlockTracker {
             }
         }
 
-        let tables_clone = {
-            let (tables, held) = self
+        {
+            let (_, held) = self
                 .allocations
                 .get_mut(&request.request_id)
                 .expect("entry just inserted");
             *held = total_tokens.div_ceil(groups[0].block_size.get());
-            tables.clone()
-        };
+        }
         // Register full-block hashes (group-namespaced) for any NEWLY full,
         // in-window blocks so subsequent requests can hit them. Sliding NULL
         // slots are skipped, so an out-of-window block is never registered.
         self.register_hybrid_hashes(request);
-        Some(tables_clone)
+        Some(self.get_blocks(request.request_id))
     }
 
     /// Hybrid allocation for a FRESH request that has cache hits. `matched[g]`
@@ -1530,7 +1530,7 @@ impl SimpleBlockTracker {
         total_tokens: usize,
         groups: &[SwaGroup],
         matched: &[Vec<usize>],
-    ) -> Option<Vec<Vec<usize>>> {
+    ) -> Option<&[Vec<usize>]> {
         let num_groups = groups.len();
 
         // Per-group target block count for total_tokens (group-local bs).
@@ -1589,15 +1589,14 @@ impl SimpleBlockTracker {
         }
 
         let held = total_tokens.div_ceil(groups[0].block_size.get());
-        self.allocations
-            .insert(request.request_id, (tables.clone(), held));
+        self.allocations.insert(request.request_id, (tables, held));
 
         // Register fresh FULL-block hashes (group-namespaced) so later requests
         // can hit them. Sliding groups register only in-window blocks: a NULL
         // (out-of-window) slot is skipped, so no stale hash is recorded.
         self.register_hybrid_hashes(request);
 
-        Some(tables)
+        Some(self.get_blocks(request.request_id))
     }
 
     /// Free blocks a reuse plan consumes, per block space: every slot that is
@@ -1873,7 +1872,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
         num_new_tokens: usize,
         num_lookahead_tokens: usize,
         matched_block_ids: &[Vec<usize>],
-    ) -> Option<Vec<Vec<usize>>> {
+    ) -> Option<&[Vec<usize>]> {
         let total_tokens =
             request.num_computed_tokens as usize + num_new_tokens + num_lookahead_tokens;
         // ⭐ BLOCKS ARE SIZED BY SLOTS, HASHES BY FULL TOKEN-ADDRESSED BLOCKS, AND ON SOME BACKENDS THOSE
@@ -2084,20 +2083,15 @@ impl KVCacheManagerOps for SimpleBlockTracker {
                     all_hashes.iter().take(num_full_blocks).copied().collect();
                 self.req_to_hashes.insert(request.request_id, full_hashes);
                 self.allocations
-                    .insert(request.request_id, (vec![all_ids.clone()], needed));
-                return Some(vec![all_ids]);
+                    .insert(request.request_id, (vec![all_ids], needed));
+                return Some(self.get_blocks(request.request_id));
             }
         }
 
         let additional = needed.saturating_sub(currently_held);
         if additional == 0 {
-            // No new blocks needed — return existing allocation.
-            return Some(
-                self.allocations
-                    .get(&request.request_id)
-                    .map(|(blocks, _)| blocks.clone())
-                    .unwrap_or_else(|| vec![Vec::new()]),
-            );
+            // No new blocks needed — lend the existing allocation.
+            return Some(self.get_blocks(request.request_id));
         }
 
         // Pre-compute block hashes before mutably borrowing allocations.
@@ -2152,10 +2146,9 @@ impl KVCacheManagerOps for SimpleBlockTracker {
             }
         }
 
-        // Return all block IDs for this request (single KV cache group).
-        let result = entry.0.clone();
         self.record(request.request_id, journaled);
-        Some(result)
+        // Lend all block IDs for this request (single KV cache group).
+        Some(self.get_blocks(request.request_id))
     }
 
     fn free(&mut self, request_id: RequestId) {
@@ -2289,11 +2282,11 @@ impl KVCacheManagerOps for SimpleBlockTracker {
         }
     }
 
-    fn get_blocks(&self, request_id: RequestId) -> Vec<Vec<usize>> {
+    fn get_blocks(&self, request_id: RequestId) -> &[Vec<usize>] {
+        const NO_BLOCKS: &[Vec<usize>] = &[Vec::new()];
         self.allocations
             .get(&request_id)
-            .map(|(blocks, _)| blocks.clone())
-            .unwrap_or_else(|| vec![Vec::new()])
+            .map_or(NO_BLOCKS, |(blocks, _)| blocks)
     }
 
     fn get_computed_blocks(&self, request: &Request) -> (u32, Vec<Vec<usize>>) {
@@ -2792,6 +2785,10 @@ pub struct Scheduler {
     finished_req_ids: HashSet<RequestId>,
     /// Scheduling pause state.
     pause_state: PauseState,
+    /// The step's scheduled running and resumed requests, as indices into `running`: the lists
+    /// [`SchedulerInterface::schedule_into`] refills each step.
+    step_running: Vec<usize>,
+    step_resumed: Vec<usize>,
 
     // -- KV cache --
     /// The KV cache manager (abstracted via trait).
@@ -2835,6 +2832,8 @@ impl Scheduler {
             running_req_idx: HashMap::new(),
             finished_req_ids: HashSet::new(),
             pause_state: PauseState::Unpaused,
+            step_running: Vec::new(),
+            step_resumed: Vec::new(),
 
             kv_cache,
         }
@@ -2941,26 +2940,34 @@ impl Scheduler {
         }
     }
 
-    /// Build `CachedRequestData` for running + resumed requests.
+    /// Writes the step's running and resumed requests over `out` as `CachedRequestData`, row `i`
+    /// reusing the buffers the earlier step's row `i` held.
     fn make_cached_request_data(
         &self,
         running_reqs: &[usize],
         resumed_reqs: &[usize],
         num_scheduled_tokens: &HashMap<RequestId, usize>,
-        req_to_new_blocks: &HashMap<RequestId, Vec<Vec<usize>>>,
-    ) -> CachedRequestData {
-        let mut req_ids = Vec::new();
-        let mut resumed_req_ids = HashSet::new();
-        let mut new_token_ids = Vec::new();
-        let mut new_block_ids = Vec::new();
-        let mut num_computed_tokens_vec = Vec::new();
-        let mut num_output_tokens_vec = Vec::new();
+        out: &mut CachedRequestData,
+    ) {
+        let CachedRequestData {
+            req_ids,
+            resumed_req_ids,
+            new_token_ids,
+            new_block_ids,
+            num_computed_tokens: num_computed_tokens_vec,
+            num_output_tokens: num_output_tokens_vec,
+        } = out;
+        req_ids.clear();
+        resumed_req_ids.clear();
+        num_computed_tokens_vec.clear();
+        num_output_tokens_vec.clear();
 
         // When PP is active and async scheduling is off, the scheduler sends
         // sampled tokens back because there's no direct communication between
         // the first-stage worker and the last-stage worker.
         // Matches Python: vllm/v1/core/sched/scheduler.py _make_cached_request_data
         let send_pp_tokens = self.use_pp && !self.async_scheduling;
+        let rows = running_reqs.len() + resumed_reqs.len();
 
         for (idx, &slot) in running_reqs.iter().chain(resumed_reqs.iter()).enumerate() {
             let is_resumed = idx >= running_reqs.len();
@@ -2975,13 +2982,19 @@ impl Scheduler {
                 let num_tokens = num_scheduled_tokens.get(&req_id).copied().unwrap_or(0);
                 let start = req.num_computed_tokens as usize;
                 let end = (start + num_tokens).min(req.all_token_ids.len());
-                let token_ids = req.all_token_ids[start..end].to_vec();
-                new_token_ids.push(token_ids);
+                let token_ids = &req.all_token_ids[start..end];
+                match new_token_ids.get_mut(idx) {
+                    Some(row) => token_ids.clone_into(row),
+                    None => new_token_ids.push(token_ids.to_vec()),
+                }
             }
 
-            // Block IDs: convert to the output format.
-            let blocks = req_to_new_blocks.get(&req_id).cloned();
-            new_block_ids.push(blocks);
+            // Block IDs: the request's whole table, as the tracker holds it.
+            let blocks = self.kv_cache.get_blocks(req_id);
+            match new_block_ids.get_mut(idx) {
+                Some(row) => blocks.clone_into(row.get_or_insert_with(Vec::new)),
+                None => new_block_ids.push(Some(blocks.to_vec())),
+            }
 
             req_ids.push(req_id);
 
@@ -2989,15 +3002,8 @@ impl Scheduler {
             num_output_tokens_vec
                 .push(req.num_output_tokens() as u32 + req.num_output_placeholders);
         }
-
-        CachedRequestData {
-            req_ids,
-            resumed_req_ids,
-            new_token_ids,
-            new_block_ids,
-            num_computed_tokens: num_computed_tokens_vec,
-            num_output_tokens: num_output_tokens_vec,
-        }
+        new_token_ids.truncate(if send_pp_tokens { rows } else { 0 });
+        new_block_ids.truncate(rows);
     }
 
     /// Update computed token counts after scheduling and clear finished IDs.
@@ -3043,7 +3049,7 @@ impl Scheduler {
             }
         }
 
-        // finished_req_ids already moved into the output via mem::take.
+        // finished_req_ids already moved into the output (swapped for its emptied set).
     }
 
     /// Try to finish a single request. Returns the `(req_id, client_index)`
@@ -3254,14 +3260,14 @@ impl Scheduler {
 }
 
 impl SchedulerInterface for Scheduler {
-    fn schedule(&mut self) -> SchedulerOutput {
+    fn schedule_into(&mut self, out: &mut SchedulerOutput) {
         // The scheduling algorithm, ported from Python's Scheduler.schedule():
         //
         // 1. Schedule RUNNING requests first: assign tokens, handle preemption
         //    when blocks run out.
         // 2. Schedule WAITING requests next: compute prefix cache hits,
         //    assign tokens, allocate blocks.
-        // 3. Build and return SchedulerOutput.
+        // 3. Write the SchedulerOutput over `out`.
 
         // ⭐⭐⭐ THE STEP'S REACH, COMPUTED BEFORE ANYTHING IS ALLOCATED.
         //
@@ -3338,26 +3344,64 @@ impl SchedulerInterface for Scheduler {
         // rather than deep-cloning the (growing) Request every step. Only new
         // requests, whose full data is sent to the worker once per lifetime,
         // are cloned (into NewRequestData below).
-        let mut scheduled_resumed_reqs: Vec<usize> = Vec::new();
-        let mut scheduled_running_reqs: Vec<usize> = Vec::new();
+        // The index lists are the scheduler's own, refilled each step.
+        let mut scheduled_resumed_reqs = std::mem::take(&mut self.step_resumed);
+        let mut scheduled_running_reqs = std::mem::take(&mut self.step_running);
+        scheduled_resumed_reqs.clear();
+        scheduled_running_reqs.clear();
         let mut preempted_reqs: Vec<Request> = Vec::new();
 
-        let mut req_to_new_blocks: HashMap<RequestId, Vec<Vec<usize>>> = HashMap::new();
         // Spans Phase 2: per new request, the logical block indices that are
         // reused cache hits (shared via §a) → worker skips rewriting their KV.
         let mut req_to_reused_blocks: HashMap<RequestId, Vec<usize>> = HashMap::new();
-        let mut num_scheduled_tokens: HashMap<RequestId, usize> = HashMap::new();
-        let mut state_restores: Vec<StateSnapshotOp> = Vec::new();
-        let mut admissions: Vec<RecurrentAdmissionOp> = Vec::new();
-        let mut cached_kv: Vec<CachedKvOp> = Vec::new();
+
+        // Every field of `out` is named, so a field added to the output is a build error here
+        // until this step writes it.
+        let SchedulerOutput {
+            scheduled_new_reqs: new_reqs_data,
+            scheduled_cached_reqs,
+            num_scheduled_tokens,
+            total_num_scheduled_tokens,
+            scheduled_spec_decode_tokens,
+            scheduled_encoder_inputs,
+            num_common_prefix_blocks,
+            finished_req_ids,
+            free_encoder_mm_hashes,
+            preempted_req_ids,
+            draft_req_ids,
+            primes_only,
+            spec_pipeline,
+            recurrent_state:
+                RecurrentStateOps {
+                    admissions,
+                    restores: state_restores,
+                    saves: state_saves,
+                    cached_kv,
+                    disk,
+                },
+            step,
+        } = out;
+        new_reqs_data.clear();
+        num_scheduled_tokens.clear();
+        scheduled_spec_decode_tokens.clear();
+        scheduled_encoder_inputs.clear();
+        num_common_prefix_blocks.clear();
+        free_encoder_mm_hashes.clear();
+        draft_req_ids.clear();
+        *primes_only = false;
+        *spec_pipeline = SpecPipeline::default();
+        admissions.clear();
+        state_restores.clear();
+        state_saves.clear();
+        cached_kv.clear();
+
         let mut token_budget = self.max_num_scheduled_tokens;
-        let mut scheduled_spec_decode_tokens: HashMap<RequestId, Vec<u32>> = HashMap::new();
 
         if self.pause_state == PauseState::PausedAll {
             token_budget = 0;
         }
 
-        let step = self.kv_cache.new_step_starts();
+        *step = self.kv_cache.new_step_starts();
 
         // ---------------------------------------------------------------
         // Phase 1: Schedule RUNNING requests
@@ -3443,14 +3487,17 @@ impl SchedulerInterface for Scheduler {
             // `kv_cache` and `running` are disjoint fields of `self`, so the
             // borrow checker permits `&mut self.kv_cache` (the method receiver)
             // alongside `&self.running[req_index]` — no Request clone needed.
-            let new_blocks = self.kv_cache.allocate_slots(
-                &self.running[req_index],
-                num_new_tokens,
-                self.num_lookahead_tokens,
-                &[], // running/decode: blocks already held, no new cache reuse
-            );
+            let allocated = self
+                .kv_cache
+                .allocate_slots(
+                    &self.running[req_index],
+                    num_new_tokens,
+                    self.num_lookahead_tokens,
+                    &[], // running/decode: blocks already held, no new cache reuse
+                )
+                .is_some();
 
-            if let Some(blocks) = new_blocks {
+            if allocated {
                 // Successfully allocated. Zero-copy: record the running index;
                 // the request is read by reference in make_cached_request_data.
                 scheduled_running_reqs.push(req_index);
@@ -3474,7 +3521,6 @@ impl SchedulerInterface for Scheduler {
                     }
                 }
 
-                req_to_new_blocks.insert(request_id, blocks);
                 num_scheduled_tokens.insert(request_id, num_new_tokens);
                 token_budget -= num_new_tokens;
                 req_index += 1;
@@ -3516,7 +3562,6 @@ impl SchedulerInterface for Scheduler {
                     if let Some(tokens) = num_scheduled_tokens.remove(&pid) {
                         token_budget += tokens;
                     }
-                    req_to_new_blocks.remove(&pid);
                     scheduled_spec_decode_tokens.remove(&pid);
                     scheduled_running_reqs.retain(|&idx| idx != preempt_idx);
 
@@ -3533,7 +3578,6 @@ impl SchedulerInterface for Scheduler {
                     if let Some(tokens) = num_scheduled_tokens.remove(&pid) {
                         token_budget += tokens;
                     }
-                    req_to_new_blocks.remove(&pid);
                     scheduled_spec_decode_tokens.remove(&pid);
                     scheduled_running_reqs.retain(|&idx| idx != preempt_idx);
 
@@ -3704,15 +3748,18 @@ impl SchedulerInterface for Scheduler {
                 let orig_computed = request.num_computed_tokens;
                 request.num_computed_tokens = num_computed_tokens;
 
-                let new_blocks = self.kv_cache.allocate_slots(
-                    &request,
-                    num_new_tokens,
-                    effective_lookahead,
-                    &cached_blocks,
-                );
+                let allocated = self
+                    .kv_cache
+                    .allocate_slots(
+                        &request,
+                        num_new_tokens,
+                        effective_lookahead,
+                        &cached_blocks,
+                    )
+                    .is_some();
 
-                match new_blocks {
-                    Some(blocks) => {
+                match allocated {
+                    true => {
                         // Spans Phase 2: record which logical blocks are reused
                         // cache hits (matched != usize::MAX) so the worker can
                         // skip rewriting their KV. Only for span requests; the
@@ -3776,7 +3823,6 @@ impl SchedulerInterface for Scheduler {
                             scheduled_resumed_reqs.push(self.running.len() - 1);
                         }
 
-                        req_to_new_blocks.insert(request_id, blocks);
                         num_scheduled_tokens.insert(request_id, num_new_tokens);
                         token_budget -= num_new_tokens;
 
@@ -3789,7 +3835,7 @@ impl SchedulerInterface for Scheduler {
                             }
                         }
                     }
-                    None => {
+                    false => {
                         // Cannot allocate -- put request back and stop.
                         request.num_computed_tokens = orig_computed;
                         self.waiting.prepend_request(request);
@@ -3802,13 +3848,12 @@ impl SchedulerInterface for Scheduler {
         // ---------------------------------------------------------------
         // Phase 3: Build SchedulerOutput
         // ---------------------------------------------------------------
-        let total_num_scheduled_tokens: usize = num_scheduled_tokens.values().sum();
+        *total_num_scheduled_tokens = num_scheduled_tokens.values().sum();
 
         // Recurrent-state saves, reserved only now that this step's set of requests is final (a
         // request preempted above runs nothing). In `running` order, so which save gets the last
         // free slot does not depend on hash-map iteration. A row that verifies drafts passes its
         // save points without taking them: its scan runs past what it keeps.
-        let mut state_saves: Vec<StateSnapshotOp> = Vec::new();
         for request in &self.running {
             if let Some(&n) = num_scheduled_tokens.get(&request.request_id) {
                 let to = request.num_computed_tokens + n as u32;
@@ -3825,71 +3870,43 @@ impl SchedulerInterface for Scheduler {
 
         // Build NewRequestData for newly scheduled requests.
         // Use into_iter() to move fields out instead of cloning.
-        let new_reqs_data: Vec<NewRequestData> = scheduled_new_reqs
-            .into_iter()
-            .map(|req| {
-                let blocks = req_to_new_blocks
-                    .get(&req.request_id)
-                    .cloned()
-                    .unwrap_or_else(|| vec![Vec::new()]);
-                let reused = req_to_reused_blocks.get(&req.request_id).cloned();
-                let mut nrd = NewRequestData::new(
-                    req.request_id,
-                    Some(req.prompt_token_ids),
-                    blocks,
-                    req.num_computed_tokens,
-                    Some(req.sampling_params),
-                    req.mm_data,
-                    req.block_annotations,
-                );
-                nrd.reused_block_idxs = reused;
-                nrd
-            })
-            .collect();
+        new_reqs_data.extend(scheduled_new_reqs.into_iter().map(|req| {
+            let blocks = self.kv_cache.get_blocks(req.request_id).to_vec();
+            let reused = req_to_reused_blocks.get(&req.request_id).cloned();
+            let mut nrd = NewRequestData::new(
+                req.request_id,
+                Some(req.prompt_token_ids),
+                blocks,
+                req.num_computed_tokens,
+                Some(req.sampling_params),
+                req.mm_data,
+                req.block_annotations,
+            );
+            nrd.reused_block_idxs = reused;
+            nrd
+        }));
 
         // Build CachedRequestData.
-        let cached_reqs_data = self.make_cached_request_data(
+        self.make_cached_request_data(
             &scheduled_running_reqs,
             &scheduled_resumed_reqs,
-            &num_scheduled_tokens,
-            &req_to_new_blocks,
-        );
-
-        let preempted_req_ids: HashSet<RequestId> =
-            preempted_reqs.into_iter().map(|r| r.request_id).collect();
-
-        let output = SchedulerOutput {
-            scheduled_new_reqs: new_reqs_data,
-            scheduled_cached_reqs: cached_reqs_data,
             num_scheduled_tokens,
-            total_num_scheduled_tokens,
-            scheduled_spec_decode_tokens,
-            scheduled_encoder_inputs: HashMap::new(),
-            num_common_prefix_blocks: Vec::new(),
-            finished_req_ids: std::mem::take(&mut self.finished_req_ids),
-            free_encoder_mm_hashes: Vec::new(),
-            preempted_req_ids: if preempted_req_ids.is_empty() {
-                None
-            } else {
-                Some(preempted_req_ids)
-            },
-            draft_req_ids: HashSet::new(),
-            primes_only: false,
-            spec_pipeline: Default::default(),
-            recurrent_state: RecurrentStateOps {
-                admissions,
-                restores: state_restores,
-                cached_kv,
-                saves: state_saves,
-                disk: self.kv_cache.take_snapshot_disk_ops(),
-            },
-            step,
+            scheduled_cached_reqs,
+        );
+        self.step_running = scheduled_running_reqs;
+        self.step_resumed = scheduled_resumed_reqs;
+
+        *preempted_req_ids = match preempted_reqs.is_empty() {
+            true => None,
+            false => Some(preempted_reqs.into_iter().map(|r| r.request_id).collect()),
         };
+        // The scheduler keeps the set this output held, emptied, for the next step's finishes.
+        finished_req_ids.clear();
+        std::mem::swap(finished_req_ids, &mut self.finished_req_ids);
+        *disk = self.kv_cache.take_snapshot_disk_ops();
 
         // Post-schedule updates.
-        self.update_after_schedule(&output);
-
-        output
+        self.update_after_schedule(out);
     }
 
     fn add_request(&mut self, request: Request) {
@@ -5560,7 +5577,7 @@ mod tests {
         t.allocate_slots(&r1, 128, 0, &[]).unwrap();
         r1.num_computed_tokens = 128;
         t.seal(&r1);
-        let r1_tables = t.get_blocks(rid("r1"));
+        let r1_tables = t.get_blocks(rid("r1")).to_vec();
 
         let mut r2 = hybrid_req("r2", 129);
         let (p, matched) = t.get_computed_blocks(&r2);
@@ -6107,7 +6124,7 @@ mod tests {
             320usize.div_ceil(16),
             "sliding bs=16 → 20 blocks"
         );
-        for tbl in &g0 {
+        for tbl in g0 {
             assert!(
                 tbl.iter().all(|&b| b != 0),
                 "no null during first alloc (computed=0)"
@@ -8214,7 +8231,7 @@ mod tests {
     }
 
     fn alloc(t: &mut SimpleBlockTracker, r: &Request) -> Option<Vec<usize>> {
-        (t.allocate_slots(r, r.num_tokens(), 0, &[])).map(|mut groups| groups.remove(0))
+        (t.allocate_slots(r, r.num_tokens(), 0, &[])).map(|groups| groups[0].clone())
     }
 
     fn holds_snapshot(t: &SimpleBlockTracker, key: u64) -> bool {
