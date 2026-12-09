@@ -20,12 +20,12 @@ use crate::carbon::{
     TabsKind, Tile, headers, part,
 };
 use crate::charts::{
-    BarPoint, NOISE, RatioSquare, Side, SparkAxes, Step, TableAxes, Tip, colour, glance_maps,
-    glance_mini, grouped_bars, highlight, sparkline, verdict,
+    BarPoint, Lead, NOISE, RatioSquare, Side, SparkAxes, Step, TableAxes, Tip, colour, glance_maps,
+    glance_mini, grouped_bars, highlight, sparkline, verdict_for,
 };
 use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
 use crate::{DASH, Site, datafile, slug, thousands_f};
-use data::{Cell, Dtype, Metric, NOISE, Notes, Progress, Provenance, Sweep, Verdict};
+use data::{Cell, Dtype, Metric, Notes, Progress, Provenance, Sweep, Verdict};
 
 /// The sweep files, relative to the site's root; copied to the same place under
 /// _site/, where the about table links to each.
@@ -835,8 +835,27 @@ fn verdict_label(c: &Cell) -> &'static str {
     match (c.verdict(), c.interval.is_some()) {
         (Verdict::Ahead, _) => "triton-scratchy faster",
         (Verdict::Behind, _) => "torch-spyre faster",
-        (Verdict::Even, true) => "not separable",
-        (Verdict::Even, false) => "within noise",
+        (Verdict::Even, _) => even_word(c),
+    }
+}
+
+/// Why a cell is even, in the page's words: its interval spans ×1 where it
+/// has samples, its ratio sits in the noise band where it has one value a side.
+fn even_word(c: &Cell) -> &'static str {
+    if c.interval.is_some() {
+        "not separable"
+    } else {
+        "within noise"
+    }
+}
+
+/// Who a cell favours, as its tooltip heads it: the same verdict its table
+/// row states.
+fn lead(c: &Cell) -> Lead {
+    match c.verdict() {
+        Verdict::Ahead => Lead::Mine,
+        Verdict::Behind => Lead::Rival,
+        Verdict::Even => Lead::Even(even_word(c)),
     }
 }
 
@@ -935,8 +954,9 @@ fn glance(sweep: &Sweep) -> Element {
                     });
                     let v = found.and_then(|hit| {
                         let r = hit.ratio();
-                        r.is_finite()
-                            .then(|| verdict(metric.short(), r, SCRATCHY.line, TORCH.line))
+                        r.is_finite().then(|| {
+                            verdict_for(metric.short(), r, lead(hit), SCRATCHY.line, TORCH.line)
+                        })
                     });
                     RatioSquare {
                         across: c.clone(),
@@ -950,7 +970,7 @@ fn glance(sweep: &Sweep) -> Element {
                             tag: v.and_then(|v| v.tag),
                             accuracy: None,
                             rows: vec![
-                                ("Model", model.to_string()),
+                                ("Model", row.label()),
                                 ("dtype", dtype.label().to_string()),
                                 ("Workload", format!("{c} context @ batch {b}")),
                                 (

@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::charts::Better;
+use crate::charts::{Better, NOISE};
 
 /// A whole A/B sweep.
 #[derive(Clone, Deserialize)]
@@ -326,11 +326,6 @@ pub enum Verdict {
     /// The measurements cannot tell the two apart.
     Even,
 }
-
-/// Two single values this close together are the same number: the
-/// run-to-run spread a sweep without samples cannot measure, and the ratio
-/// scale's middle step.
-pub const NOISE: f64 = 0.04;
 
 impl Cell {
     /// How many times faster scratchy is than torch-spyre at this cell.
