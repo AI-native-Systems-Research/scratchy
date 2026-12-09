@@ -16,8 +16,7 @@ use std::path::PathBuf;
 use dioxus::prelude::*;
 
 use crate::carbon::{
-    ContentPanel, Fold, Heading, Layer, Section, Stack, TabItem, Table, TableCell, TableRow, Tabs,
-    TabsKind, Tile, headers, part,
+    Fold, Heading, Section, Stack, Table, TableCell, TableRow, Tile, headers, part,
 };
 use crate::charts::{
     BarPoint, Lead, LoadRow, NOISE, Side, SparkAxes, Step, Tip, colour, grouped_bars, highlight,
@@ -25,7 +24,7 @@ use crate::charts::{
 };
 use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
 use crate::summary_map::{MapRow, MapSquare, SummaryMap};
-use crate::{DASH, Site, datafile, slug, thousands_f};
+use crate::{DASH, Site, datafile, thousands_f};
 use data::{Cell, Dtype, Metric, Notes, Progress, Provenance, Sweep, Verdict};
 
 /// The sweep files, relative to the site's root; copied to the same place under
@@ -832,17 +831,25 @@ fn scaling_panel(sweep: &Sweep, metric: Metric, along: Along) -> Element {
     }
 }
 
-/// One scaling view's tab: a grid per panel ([`Along::panels`]).
-fn scaling_tab(sweep: &Sweep, along: Along, intro: &str) -> Element {
+/// One scaling view's section: a grid per panel ([`Along::panels`]).
+fn scaling_section(sweep: &Sweep, id: &str, heading: &str, along: Along, intro: &str) -> Element {
     let held = along.held(&held_context(sweep));
     rsx! {
-        div { style: "contain: inline-size",
+        Section { id: "{id}", level: 2,
             Stack { gap: 4,
-                p { "{intro} Everything else held still, {held}. Blue fill where triton-scratchy \
-                     is ahead, red where it is behind; each fill carries its × factor." }
-                for &(metric, title) in along.panels() {
-                    strong { "{title}" }
-                    {scaling_panel(sweep, metric, along)}
+                Heading { "{heading}" }
+                Tile {
+                    Stack { gap: 4,
+                        p { style: "contain: inline-size",
+                            "{intro} Everything else held still, {held}. Blue fill where \
+                             triton-scratchy is ahead, red where it is behind; each fill carries \
+                             its × factor."
+                        }
+                        for &(metric, title) in along.panels() {
+                            strong { "{title}" }
+                            {scaling_panel(sweep, metric, along)}
+                        }
+                    }
                 }
             }
         }
@@ -910,13 +917,6 @@ fn metric_table(sweep: &Sweep, cs: &[&Cell], first_header: &str) -> Element {
 }
 
 // ----------------------------------------------------------------- sections
-
-/// The glance's panels' names: the heat maps, then a scaling view per
-/// dimension of the matrix.
-const HEAT_MAPS: &str = "Heat maps";
-const BY_CONTEXT: &str = "Prompt length";
-const BY_BATCH: &str = "Concurrency";
-const BY_TP: &str = "Tensor parallelism";
 
 /// The batch rungs the grids and sparklines row by: the requests a cell
 /// decodes at once. Sixteen and up corrupt on this stack, so eight is the
@@ -1041,57 +1041,16 @@ fn glance(sweep: &Sweep) -> Element {
         Section { id: "glance", level: 2,
             Stack { gap: 4,
                 Heading { "At a glance" }
-                // At least as wide as its four tabs, however few columns the
-                // sweep's degrees give the heat maps.
                 Tile { style: "width: fit-content; min-width: min(100%, 44rem); max-width: 100%",
                     Stack { gap: 5,
-                        Tabs { selected: slug(HEAT_MAPS), kind: TabsKind::Contained,
-                            TabItem { value: slug(HEAT_MAPS), target: Some(slug(HEAT_MAPS)), selected: true, "{HEAT_MAPS}" }
-                            TabItem { value: slug(BY_CONTEXT), target: Some(slug(BY_CONTEXT)), selected: false, "{BY_CONTEXT}" }
-                            TabItem { value: slug(BY_BATCH), target: Some(slug(BY_BATCH)), selected: false, "{BY_BATCH}" }
-                            TabItem { value: slug(BY_TP), target: Some(slug(BY_TP)), selected: false, "{BY_TP}" }
+                        p { style: "contain: inline-size",
+                            "P and D: time to first token and inter-token latency, one \
+                             request at a time. 4u and 8u: each request's end-to-end \
+                             latency, 4 and 8 at once. Columns: context, short to long, \
+                             per tp degree. Blue: triton-scratchy faster; red: slower; \
+                             middle: within noise. Striped: not measured."
                         }
-                        div {
-                            ContentPanel { id: slug(HEAT_MAPS), shown: true,
-                                Stack { gap: 5,
-                                    p { style: "contain: inline-size",
-                                        "P and D: time to first token and inter-token latency, one \
-                                         request at a time. 4u and 8u: each request's end-to-end \
-                                         latency, 4 and 8 at once. Columns: context, short to long, \
-                                         per tp degree. Blue: triton-scratchy faster; red: slower; \
-                                         middle: within noise. Striped: not measured."
-                                    }
-                                    {summary}
-                                }
-                            }
-                            ContentPanel { id: slug(BY_CONTEXT), shown: false,
-                                {scaling_tab(
-                                    sweep,
-                                    Along::Context,
-                                    "Prompt-length scaling: each stack's latency as the prompt grows, \
-                                     a column per model and dtype, a row per tensor-parallel degree.",
-                                )}
-                            }
-                            ContentPanel { id: slug(BY_BATCH), shown: false,
-                                {scaling_tab(
-                                    sweep,
-                                    Along::Batch,
-                                    "Concurrency scaling: each request's end-to-end latency as \
-                                     more requests share the cards (batch 4, 8), a column per \
-                                     model and dtype, a row per tensor-parallel degree.",
-                                )}
-                            }
-                            ContentPanel { id: slug(BY_TP), shown: false,
-                                {scaling_tab(
-                                    sweep,
-                                    Along::Tp,
-                                    "Tensor-parallel scaling: each stack's latency as the model is \
-                                     sharded across more cards (tp/1, 2, 4, 8), a column per model \
-                                     and dtype: prefill and decode with one request, then each \
-                                     request's end-to-end latency a row per batch above one.",
-                                )}
-                            }
-                        }
+                        {summary}
                     }
                 }
             }
@@ -1173,7 +1132,6 @@ fn metric_section(
                 Heading { "{spec.heading}" }
                 p { {intro} }
                 Tile {
-                  Layer { level: 1,
                     Stack { gap: 6,
                         for b in &blocks { {b} }
                         {closing_notes(
@@ -1181,7 +1139,6 @@ fn metric_section(
                             (spec.notes)(&sweep.notes),
                         )}
                     }
-                  }
                 }
             }
         }
@@ -1324,7 +1281,6 @@ fn conc_section(sweep: &Sweep) -> Element {
                 Heading { "Concurrency" }
                 p { "How the two stacks hold up as requests share the card." }
                 Tile {
-                  Layer { level: 1,
                     Stack { gap: 6,
                         for b in &blocks { {b} }
                         {closing_notes(
@@ -1334,7 +1290,6 @@ fn conc_section(sweep: &Sweep) -> Element {
                             &sweep.notes.conc,
                         )}
                     }
-                  }
                 }
             }
         }
@@ -1375,7 +1330,6 @@ fn fp8_section(sweep: &Sweep) -> Element {
                     "fp8 weights, one request at a time. {lead}. Lower is better."
                 }
                 Tile {
-                  Layer { level: 1,
                     Stack { gap: 5,
                         if !groups.is_empty() {
                             {bars(
@@ -1402,7 +1356,6 @@ fn fp8_section(sweep: &Sweep) -> Element {
                         }
                         {closing_notes(all.iter().copied(), &sweep.notes.fp8)}
                     }
-                  }
                 }
             }
         }
@@ -1752,7 +1705,6 @@ fn progress_section(progress: &[(PathBuf, Progress)], sweeps: &[(PathBuf, Sweep)
                      moving, from a PR or a sweep, each naming its source."
                 }
                 Tile {
-                  Layer { level: 1,
                     Table { headers: headers([
                             "cell", "latest triton-scratchy", "source", "torch-spyre", "× vs torch-spyre",
                         ]),
@@ -1779,7 +1731,6 @@ fn progress_section(progress: &[(PathBuf, Progress)], sweeps: &[(PathBuf, Sweep)
                             }
                         }
                     }
-                  }
                 }
                 for (key, row) in &rows {
                     if let Some(note) = &row.note {
@@ -1827,7 +1778,6 @@ fn progress_section(progress: &[(PathBuf, Progress)], sweeps: &[(PathBuf, Sweep)
                     },
                     rsx! {
                         Tile {
-                          Layer { level: 1,
                             Table { headers: headers([
                                     "PR · merged", "title", "cell", "main", "PR", "Δ",
                                 ]),
@@ -1849,7 +1799,6 @@ fn progress_section(progress: &[(PathBuf, Progress)], sweeps: &[(PathBuf, Sweep)
                                     }
                                 }
                             }
-                          }
                         }
                         for (_, p) in progress.iter().rev() {
                             p { style: "font-size: 0.875rem",
@@ -2165,6 +2114,17 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
                 label: "At a glance".to_string(),
                 nested: Vec::new(),
             });
+            for (href, label) in [
+                ("scaling-prompt-length", "By prompt length"),
+                ("scaling-concurrency", "By concurrency"),
+                ("scaling-tensor-parallelism", "By tensor parallelism"),
+            ] {
+                sections.push(chrome::Nav {
+                    href: format!("#{href}"),
+                    label: label.to_string(),
+                    nested: Vec::new(),
+                });
+            }
             sections.push(chrome::Nav {
                 href: "#decode".to_string(),
                 label: "Decode".to_string(),
@@ -2239,6 +2199,33 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
                 tiles(sweep),
                 rsx! {
                     {glance(sweep)}
+                    {scaling_section(
+                        sweep,
+                        "scaling-prompt-length",
+                        "Scaling by prompt length",
+                        Along::Context,
+                        "Each stack's latency as the prompt grows, a column per model and dtype, \
+                         a row per tensor-parallel degree.",
+                    )}
+                    {scaling_section(
+                        sweep,
+                        "scaling-concurrency",
+                        "Scaling by concurrency",
+                        Along::Batch,
+                        "Each request's end-to-end latency as more requests share the cards \
+                         (batch 4, 8), a column per model and dtype, a row per tensor-parallel \
+                         degree.",
+                    )}
+                    {scaling_section(
+                        sweep,
+                        "scaling-tensor-parallelism",
+                        "Scaling by tensor parallelism",
+                        Along::Tp,
+                        "Each stack's latency as the model is sharded across more cards \
+                         (tp/1, 2, 4, 8), a column per model and dtype: prefill and decode with \
+                         one request, then each request's end-to-end latency a row per batch \
+                         above one.",
+                    )}
                     {decode_section(sweep)}
                     {prefill_section(sweep)}
                     {conc_section(sweep)}

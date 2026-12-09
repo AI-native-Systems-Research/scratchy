@@ -162,33 +162,15 @@ pub fn ContentSwitcherItem(target: String, selected: bool, children: Element) ->
 
 /// A `cds-tabs` over panels, as [`ContentSwitcher`] is: each [`TabItem`] with a `target` shows
 /// the element whose id it is and Carbon hides the others' ([`ContentPanel`]), and the panel ids
-/// are links. `id` names it for a script that reads its `value`; `kind` is its style.
+/// are links. `id` names it for a script that reads its `value`.
 #[component]
-pub fn Tabs(
-    selected: String,
-    #[props(default)] kind: TabsKind,
-    #[props(default)] id: Option<String>,
-    children: Element,
-) -> Element {
-    // Either kind shares the row's whole width, each tab an equal part: Carbon's full-width, which
-    // Carbon lays out for contained tabs only; switcher.js lays line tabs out the same.
-    let kind = match kind {
-        TabsKind::Line => None,
-        TabsKind::Contained => Some("contained"),
-    };
+pub fn Tabs(selected: String, #[props(default)] id: Option<String>, children: Element) -> Element {
+    // The tabs share the row's whole width, each an equal part: Carbon's full-width, which
+    // switcher.js lays line tabs out too.
     rsx! {
-        cds-tabs { id, "value": selected, "type": kind, "full-width": true, {children} }
+        cds-tabs { id, "value": selected, "full-width": true, {children} }
         script { dangerous_inner_html: SWITCHER_JS }
     }
-}
-
-/// A `cds-tabs`' style: Carbon's line tabs, which nest within a panel, or its contained tabs,
-/// always attached to the panel under them.
-#[derive(Clone, Copy, PartialEq, Default)]
-pub enum TabsKind {
-    #[default]
-    Line,
-    Contained,
 }
 
 /// One `cds-tab`: its label, its value, and the id of the panel it shows, if it shows one.
