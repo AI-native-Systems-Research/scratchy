@@ -44,7 +44,7 @@ impl Tab {
         match self {
             Tab::Models => "architectures.html",
             Tab::Docs => "book/index.html",
-            Tab::Performance => "metal.html",
+            Tab::Performance => "metal/musique.html",
         }
     }
 
@@ -260,27 +260,53 @@ pub fn top_links(root: Root, active: Option<Tab>) -> Element {
 }
 
 /// Pages under the Performance tab, in left-nav order. A new page joins the
-/// left nav by adding one row here, without touching the others.
+/// left nav by adding one row here, without touching the others. Metal is the
+/// first dataset's page: the metal tree has no page of its own.
 const PERFORMANCE: [(&str, &str); 3] = [
-    ("metal.html", "Metal"),
+    ("metal/musique.html", "Metal"),
     ("spyre.html", "Spyre"),
     ("cuda.html", "CUDA"),
 ];
 
-/// The Performance left nav: the page being built expands to its own in-page
-/// sections, given as (anchor, label); every other page is a link.
-pub fn perf_side_nav(active: &str, sections: &[(String, String)]) -> Element {
+/// One entry of a Performance page's expanded left nav: a link — an in-page anchor (`#glance`) or
+/// a page of its own (`metal/random-tokens.html`), from the site's root — and, where it is the
+/// page being built, its own sections nested under it, indented one level.
+pub struct Nav {
+    pub href: String,
+    pub label: String,
+    pub nested: Vec<(String, String)>,
+}
+
+/// The Performance left nav: the page being built expands to its own sections; every other page
+/// is a link. A page under metal/ expands the Metal entry wherever in the tree it is, its datasets
+/// each an entry with the current one's sections nested.
+pub fn perf_side_nav(root: Root, active: &str, sections: &[Nav]) -> Element {
+    let metal = active.starts_with("metal/");
     rsx! {
-        SideNav { label: "Performance", top: top_links(Root(0), Some(Tab::Performance)),
+        SideNav { label: "Performance", top: top_links(root, Some(Tab::Performance)),
             for (href, label) in PERFORMANCE {
-                if href == active {
+                if href == active || (metal && href.starts_with("metal/")) {
                     SideNavMenu { title: label,
-                        for (anchor, text) in sections {
-                            SideNavMenuItem { href: "#{anchor}", "{text}" }
+                        for s in sections {
+                            SideNavMenuItem {
+                                href: if s.href.starts_with('#') {
+                                    s.href.clone()
+                                } else {
+                                    format!("{root}{}", s.href)
+                                },
+                                "{s.label}",
+                            }
+                            for (anchor, text) in &s.nested {
+                                SideNavMenuItem {
+                                    href: "{anchor}",
+                                    style: "padding-inline-start: 2rem",
+                                    "{text}",
+                                }
+                            }
                         }
                     }
                 } else {
-                    SideNavLink { href, "{label}" }
+                    SideNavLink { href: "{root}{href}", "{label}" }
                 }
             }
         }

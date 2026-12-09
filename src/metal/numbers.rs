@@ -251,11 +251,6 @@ pub enum Metric {
     /// between its TTFT and its TPOT, and this is their sum.
     E2el,
     Throughput,
-    /// The server's peak memory footprint during the cell.
-    PeakMem,
-    /// Joules an output token: the CPU, GPU and ANE counters' energy over the cell's requests
-    /// ([`super::data::Energy`]), where its run kept it.
-    Energy,
 }
 
 impl Metric {
@@ -270,26 +265,6 @@ impl Metric {
             Metric::Tpot => c.median_tpot_ms.filter(|_| !c.ttft_too_soon),
             Metric::E2el => c.e2el_ms(),
             Metric::Throughput => c.output_throughput,
-            Metric::PeakMem => c.server_mem_peak_mib.filter(|_| !c.mem_below_weights),
-            Metric::Energy => c.energy.as_ref().and_then(|e| e.j_per_output_token),
-        }
-    }
-
-    /// Decimals it is written with.
-    pub fn decimals(self) -> usize {
-        match self {
-            Metric::Ttft | Metric::E2el | Metric::PeakMem => 0,
-            Metric::Tpot | Metric::Throughput => 1,
-            Metric::Energy => 2,
-        }
-    }
-
-    pub fn unit(self) -> &'static str {
-        match self {
-            Metric::Throughput => "tok/s",
-            Metric::Ttft | Metric::Tpot | Metric::E2el => "ms",
-            Metric::PeakMem => "MiB",
-            Metric::Energy => "J/token",
         }
     }
 
@@ -297,9 +272,7 @@ impl Metric {
     pub fn better(self) -> Better {
         match self {
             Metric::Throughput => Better::Higher,
-            Metric::Ttft | Metric::Tpot | Metric::E2el | Metric::PeakMem | Metric::Energy => {
-                Better::Lower
-            }
+            Metric::Ttft | Metric::Tpot | Metric::E2el => Better::Lower,
         }
     }
 
@@ -420,82 +393,4 @@ pub fn marks(c: Option<&Cell>, metric: Metric) -> String {
 /// short ([`Cell::short`]).
 pub fn short(c: Option<&Cell>) -> Option<f64> {
     c.and_then(|c| c.short)
-}
-
-pub fn short_note(c: Option<&Cell>) -> String {
-    short(c).map_or_else(String::new, |share| {
-        format!(
-            "answers stopped early: {:.0}% of the answer tokens asked for",
-            share * 100.0
-        )
-    })
-}
-
-/// What a cell's marks mean, for a table view or a tooltip; "" without any.
-pub fn marks_note(c: Option<&Cell>, metric: Metric) -> String {
-    let mut parts = Vec::new();
-    if partial(c, metric) {
-        parts.push(untimed_note(c));
-    }
-    if failed(c) > 0 {
-        parts.push(failed_note(c));
-    }
-    if short(c).is_some() {
-        parts.push(short_note(c));
-    }
-    parts.join("; ")
-}
-
-pub fn untimed_note(c: Option<&Cell>) -> String {
-    let completed = c
-        .and_then(|c| c.completed)
-        .map_or("?".to_string(), |n| n.to_string());
-    format!("{} of {completed} untimed", untimed(c))
-}
-
-/// A cell's value as text: says "no stream" rather than show a timing the
-/// engine never produced, and marks one taken from only some requests, or
-/// from a cell where requests failed.
-pub fn cfmt(c: Option<&Cell>, metric: Metric) -> String {
-    if c.is_some_and(|c| c.dead) {
-        return DASH.to_string() + FAILED;
-    }
-    if c.is_some() && metric.is_timing() && !streamed(c) {
-        return NO_STREAM.to_string() + if failed(c) > 0 { FAILED } else { "" };
-    }
-    fmt(timing(c, metric), metric.decimals()) + &marks(c, metric)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A grid cell's energy reads as joules an output token, lower better, where the run kept it:
-    /// none from a run from before cells did, and none from a dead cell.
-    #[test]
-    fn a_grid_cells_energy_is_joules_an_output_token() {
-        let cell = |energy: serde_json::Value| -> Cell {
-            serde_json::from_value(serde_json::json!({
-                "axis": "grid", "rung": "1024x64", "conc": 1, "median_ttft_ms": 100.0,
-                "median_tpot_ms": 10.0, "output_throughput": 50.0, "completed": 8,
-                "unstreamed_requests": 0, "energy": energy,
-            }))
-            .unwrap()
-        };
-        let c = cell(serde_json::json!({"soc_j": 320.0, "window_s": 16.0,
-            "j_per_request": 40.0, "j_per_output_token": 0.625}));
-        assert_eq!(timing(Some(&c), Metric::Energy), Some(0.625));
-        assert!(matches!(Metric::Energy.better(), Better::Lower));
-        assert_eq!(Metric::Energy.unit(), "J/token");
-        assert_eq!(Metric::Energy.decimals(), 2);
-        // scratchy at 0.5 J a token against 0.75: 1.5 times less.
-        assert_eq!(Metric::Energy.faster(Some(0.5), Some(0.75)), Some(1.5));
-        assert_eq!(
-            timing(Some(&cell(serde_json::Value::Null)), Metric::Energy),
-            None
-        );
-        let mut dead = c.clone();
-        dead.dead = true;
-        assert_eq!(timing(Some(&dead), Metric::Energy), None);
-    }
 }

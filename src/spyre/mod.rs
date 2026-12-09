@@ -2118,7 +2118,7 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
         let sources = apply_progress(&mut fresh, &rows);
         (fresh, sources)
     });
-    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut sections: Vec<chrome::Nav> = Vec::new();
     let (intro, tiles, body) = match &latest {
         None => (
             rsx! {
@@ -2133,20 +2133,48 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
             },
         ),
         Some((sweep, freshened)) => {
-            sections.push(("glance".to_string(), "At a glance".to_string()));
-            sections.push(("decode".to_string(), "Decode".to_string()));
-            sections.push(("prefill".to_string(), "Prefill".to_string()));
+            sections.push(chrome::Nav {
+                href: "#glance".to_string(),
+                label: "At a glance".to_string(),
+                nested: Vec::new(),
+            });
+            sections.push(chrome::Nav {
+                href: "#decode".to_string(),
+                label: "Decode".to_string(),
+                nested: Vec::new(),
+            });
+            sections.push(chrome::Nav {
+                href: "#prefill".to_string(),
+                label: "Prefill".to_string(),
+                nested: Vec::new(),
+            });
             if sweep.cells.iter().any(|c| c.conc > 1) {
-                sections.push(("conc".to_string(), "Concurrency".to_string()));
+                sections.push(chrome::Nav {
+                    href: "#conc".to_string(),
+                    label: "Concurrency".to_string(),
+                    nested: Vec::new(),
+                });
             }
             if sweep.cells.iter().any(|c| c.dtype == Dtype::Fp8) {
-                sections.push(("fp8".to_string(), "fp8".to_string()));
+                sections.push(chrome::Nav {
+                    href: "#fp8".to_string(),
+                    label: "fp8".to_string(),
+                    nested: Vec::new(),
+                });
             }
             if says_what_moved(sweep) {
-                sections.push(("moved".to_string(), "What moved".to_string()));
+                sections.push(chrome::Nav {
+                    href: "#moved".to_string(),
+                    label: "What moved".to_string(),
+                    nested: Vec::new(),
+                });
             }
             if !progress.is_empty() {
-                sections.push(("progress".to_string(), "Progress".to_string()));
+                sections.push(chrome::Nav {
+                    href: "#progress".to_string(),
+                    label: "Progress".to_string(),
+                    nested: Vec::new(),
+                });
             }
             let mut names: Vec<&str> = sweep.cells.iter().map(|c| c.model.as_str()).collect();
             names.sort_unstable();
@@ -2199,7 +2227,7 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
     };
     let page = rsx! {
         {chrome::header(Root(0), Some(Tab::Performance))}
-        {chrome::perf_side_nav("spyre.html", &sections)}
+        {chrome::perf_side_nav(Root(0), "spyre.html", &sections)}
         Content {
             Stack { gap: 6,
                 Stack { gap: 4,

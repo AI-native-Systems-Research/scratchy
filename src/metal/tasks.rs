@@ -5,25 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dioxus::prelude::*;
 
-use crate::DASH;
-use crate::carbon::{Chip, Fold, Stack, Table, TableCell, TableRow};
+use crate::carbon::{Chip, Fold, Stack};
 use crate::charts::{BoxGroup, BoxMark, Span, Spread, Tip, box_plots, colour, median_spans};
 
 use super::buckets;
 use super::data::{Model, RequestTiming, TaskCell};
 use super::datasets;
-use super::kept;
 use super::numbers::Engine;
-
-/// A cell's name in a table row: its dataset's, MuSiQue's saying how its answers ran. Its cells
-/// answer on their own (#1208, #994); runs before those forced them to one length, and say so.
-pub fn cell_label(c: &TaskCell) -> String {
-    match (c.workload.as_str(), c.timed_answers) {
-        ("rag", true) => "MuSiQue, timed".to_string(),
-        ("rag", false) => "MuSiQue, natural answers".to_string(),
-        (w, _) => datasets::title(w),
-    }
-}
 
 /// The engine a model's `dataset` cells are set against: the first rival that measured any of
 /// them. None for scratchy alone.
@@ -45,16 +33,6 @@ pub fn request_ms(c: &TaskCell, t: RequestTiming) -> Vec<f64> {
     kept.unwrap_or_default().iter().flatten().copied().collect()
 }
 
-/// The engine scratchy's task numbers are compared with: the first, in the heat maps' order,
-/// that ran this workload at this users count.
-pub fn rival<'a>(m: &'a Model, workload: &str, conc: u32) -> Option<(Engine, &'a TaskCell)> {
-    Engine::RIVALS.into_iter().find_map(|e| {
-        (e.tasks(m).iter())
-            .find(|c| c.workload == workload && c.conc == conc && c.measured())
-            .map(|c| (e, c))
-    })
-}
-
 /// A cell's value, as the table shows it.
 fn ms(v: Option<f64>) -> String {
     v.map_or_else(
@@ -67,10 +45,6 @@ fn ms(v: Option<f64>) -> String {
             }
         },
     )
-}
-
-fn n(v: Option<f64>) -> String {
-    v.map_or_else(|| "—".to_string(), |v| format!("{v:.0}"))
 }
 
 /// Whether most of a cell's requests failed: its times are the few that answered, its accuracy
@@ -101,138 +75,6 @@ pub(super) fn no_accuracy(c: &TaskCell) -> String {
     }
 }
 
-/// How many times faster scratchy is to its first token than the rival: none where either mostly
-/// failed.
-fn ttft_times(c: &TaskCell, r: &TaskCell) -> Option<f64> {
-    (!mostly_failed(c) && !mostly_failed(r))
-        .then(|| times(c.median_ttft_ms, r.median_ttft_ms, true))
-        .flatten()
-}
-
-/// How far apart two cells' mean answers may be, as a share of the longer, for their whole
-/// answers' times to be compared: an engine that stops at EOS where the other runs on (oMLX does,
-/// despite `ignore_eos`) answers in fewer tokens, and its time is no faster for it.
-const SAME_LENGTH: f64 = 0.10;
-
-/// Why two cells' whole answers do not compare, end to end and in energy a request; None where
-/// they do. Answers ending on their own compare at any length: an engine's answer is its own, and
-/// whether it was right is its accuracy (#994). Answers forced to one length compare only where
-/// both ran about that length ([`SAME_LENGTH`]): an engine that stops at EOS despite `ignore_eos`
-/// answered less than it was asked, and is no faster for it. A
-/// forced cell never compares with one answering on its own; nor a cell most of whose requests
-/// failed.
-fn unlike_answers(c: &TaskCell, r: &TaskCell) -> Option<&'static str> {
-    if mostly_failed(c) || mostly_failed(r) {
-        return Some("most requests failed");
-    }
-    match (c.timed_answers, r.timed_answers) {
-        (false, false) => None,
-        (true, true) => {
-            let (a, b) = (c.answer_tokens(), r.answer_tokens());
-            let one = a
-                .zip(b)
-                .is_some_and(|(a, b)| (a - b).abs() <= SAME_LENGTH * a.max(b));
-            (!one).then_some("answers forced to different lengths")
-        }
-        _ => Some("one engine's answers forced, the other's their own"),
-    }
-}
-
-/// How many times faster scratchy is to its whole answer than the rival, where the two answers
-/// compare ([`unlike_answers`]).
-fn total_times(c: &TaskCell, r: &TaskCell) -> Option<f64> {
-    (unlike_answers(c, r).is_none())
-        .then(|| times(c.median_e2el_ms, r.median_e2el_ms, true))
-        .flatten()
-}
-
-/// What the energy columns cover: the counters, the idle floor, and the sampling.
-const ENERGY_COVERS: &str = "From the CPU, GPU and ANE energy counters, not DRAM, with the Mac's \
-     idle floor of about 1.6 W in it; read once a second, so a cell under about 20 s is coarse.";
-
-/// Each column's header and what it means, shown where it is read ([`Table`]'s definitions); with
-/// `drafted`, scratchy's guesses kept too, after its own numbers.
-fn columns(drafted: bool) -> (Vec<String>, Vec<String>) {
-    let cols = [
-        (
-            "workload",
-            "Timed: every answer forced to one length, so times compare across engines. Scored: \
-            the full run's larger sample, answers ending on their own; its accuracy is in the \
-            accuracy plot's squares.",
-        ),
-        (
-            "load",
-            "Users sending at once, each its next request when its last answer returns.",
-        ),
-        (
-            "TTFT",
-            "Time to first token, the median: how long before the answer starts.",
-        ),
-        (
-            "total",
-            "From sending a request to its last token, the median.",
-        ),
-        ("answer tok", "Output tokens an answer took, on average."),
-        (
-            "cached tok",
-            "Prompt tokens the engine's cache served, on average.",
-        ),
-        (
-            "J/request",
-            &format!("Energy a request, over every request sent. {ENERGY_COVERS}"),
-        ),
-        (
-            "J/token",
-            &format!("Energy an output token. {ENERGY_COVERS}"),
-        ),
-        (
-            "vs",
-            "The engine scratchy is set against on these same tasks.",
-        ),
-        (
-            "TTFT",
-            "How many times faster scratchy is to its first token.",
-        ),
-        (
-            "total",
-            "How many times faster scratchy is end to end; shown only where both \
-            engines' answers were about one length.",
-        ),
-        (
-            "J/request",
-            "How many times less energy scratchy spent a request; shown only where \
-            both engines' answers were about one length.",
-        ),
-    ];
-    let (mut headers, mut abouts): (Vec<String>, Vec<String>) = cols
-        .iter()
-        .map(|(h, a)| (h.to_string(), a.to_string()))
-        .unzip();
-    if drafted {
-        headers.insert(6, "guesses kept".to_string());
-        abouts.insert(
-            6,
-            "Of the tokens scratchy's speed-up helper guessed, the share the model kept. Past where \
-             an answer would have ended on its own, guesses are harder: a timed row, forced to its \
-             length, keeps fewer."
-                .to_string(),
-        );
-    }
-    (headers, abouts)
-}
-
-/// A cell's joules a request, an output token, and a right answer where it is scored and shows
-/// its accuracy; None where its run kept no energy, or most of its requests failed.
-fn per_request(c: &TaskCell) -> Option<f64> {
-    let e = c.energy.as_ref().filter(|_| !mostly_failed(c))?;
-    e.j_per_request
-}
-
-fn per_token(c: &TaskCell) -> Option<f64> {
-    let e = c.energy.as_ref().filter(|_| !mostly_failed(c))?;
-    e.j_per_output_token
-}
-
 /// Joules, to two decimals under 1, one under 100, whole above.
 fn joules(v: Option<f64>) -> String {
     v.map_or_else(
@@ -245,45 +87,11 @@ fn joules(v: Option<f64>) -> String {
     )
 }
 
-/// How many times less energy scratchy spent a request than the rival, where the two answers
-/// compare ([`unlike_answers`]), as the total time's ratio is.
-fn energy_times(c: &TaskCell, r: &TaskCell) -> Option<f64> {
-    (unlike_answers(c, r).is_none())
-        .then(|| times(per_request(c), per_request(r), true))
-        .flatten()
-}
-
-/// The mark of a cell some of whose requests failed, as the random cells carry it.
-fn failed(c: &TaskCell) -> &'static str {
-    if c.failed.unwrap_or(0) > 0 {
-        super::numbers::FAILED
-    } else {
-        ""
-    }
-}
-
 /// How many times better scratchy is: `rival / scratchy` for a time (lower is better), `scratchy
 /// / rival` for cached tokens. None where either side has no number.
 pub fn times(scratchy: Option<f64>, rival: Option<f64>, lower_better: bool) -> Option<f64> {
     let (s, r) = (scratchy?, rival?);
     (s > 0.0 && r > 0.0).then(|| if lower_better { r / s } else { s / r })
-}
-
-fn x(v: Option<f64>) -> String {
-    v.map_or_else(String::new, |v| format!("×{v:.2}"))
-}
-
-/// Why a pair's cells have no ratio, where it is the rival's doing: most of its requests failed.
-fn no_ratio(theirs: &TaskCell) -> Option<String> {
-    mostly_failed(theirs).then(|| {
-        let done = theirs.completed.unwrap_or(0) as usize;
-        let sent = done + theirs.failed.unwrap_or(0) as usize;
-        format!(
-            "rival: {} of {} answered",
-            crate::thousands(done),
-            crate::thousands(sent)
-        )
-    })
 }
 
 /// A dataset's accuracy: each model's engines' accuracy over every square of the summary map
@@ -756,18 +564,6 @@ fn cost_boxes(rows: &[ScoredRow]) -> Vec<BoxGroup> {
     groups
 }
 
-/// [`tasks_table`]'s rows of one workload: its detail in a dataset's section. Nothing for a model
-/// that did not run it.
-pub fn detail_table(m: &Model, dataset: &str) -> Element {
-    table(m, Some(dataset))
-}
-
-/// Whether a cell belongs in `dataset`'s table: its own, and its scored cell's
-/// ([`datasets::Dataset::scored`]), for MuSiQue MuSiQue over more tasks.
-fn of_dataset(c: &TaskCell, dataset: &str) -> bool {
-    c.workload == dataset || datasets::of(dataset).and_then(|d| d.scored) == Some(&c.workload)
-}
-
 /// One engine's cells that are `dataset`'s accuracy rows: scored, their answers their own. Where
 /// the dataset has a cell run for its accuracy ([`datasets::Dataset::scored`]) and the engine ran
 /// one, that one: MuSiQue's 1-user timing cell, scored along the way over a handful of tasks, is
@@ -793,84 +589,6 @@ fn accuracy_cells<'a>(cells: &'a [TaskCell], dataset: &str) -> Vec<&'a TaskCell>
         .filter(|c| c.workload == dataset && c.task_share.is_some())
         .filter(graded)
         .collect()
-}
-
-fn table(m: &Model, only: Option<&str>) -> Element {
-    let ours: Vec<&TaskCell> = (Engine::Scratchy.tasks(m).iter())
-        .filter(|c| only.is_none_or(|w| of_dataset(c, w)))
-        .collect();
-    if ours.is_empty() {
-        return rsx! {};
-    }
-    let mut cells = ours;
-    cells.sort_by_key(|c| (datasets::order(&c.workload), c.conc));
-    // The open-loop note, only where the run timed its cells open loop (`--open-loop`).
-    let open_loop = cells.iter().any(|c| c.load.as_deref() == Some("rate"));
-    // A column of scratchy's guesses kept, only where a run recorded its speed-up helper's.
-    let drafted = cells.iter().any(|c| c.spec_decode.is_some());
-    let (headers, abouts) = columns(drafted);
-    rsx! {
-        Table {
-            headers,
-            abouts,
-            for c in cells {
-                {
-                    let name = cell_label(c);
-                    let them = rival(m, &c.workload, c.conc);
-                    let ttft = them.and_then(|(_, r)| ttft_times(c, r));
-                    let total = them.and_then(|(_, r)| total_times(c, r));
-                    let spent = them.and_then(|(_, r)| energy_times(c, r));
-                    // A borrowed rival says which run it is from, as the grid's borrowed engines do.
-                    let vs = them.map_or_else(
-                        || "—".to_string(),
-                        |(e, r)| match &r.borrowed_from {
-                            Some(when) => format!("{} (from {})", e.label(), when.month_day()),
-                            None => e.label().to_string(),
-                        },
-                    );
-                    rsx! {
-                        TableRow {
-                            TableCell { "{name}" }
-                            TableCell { "{load_label(c)}" }
-                            if c.measured() {
-                                // A cell where some requests failed covers only the others: marked,
-                                // as the random cells are.
-                                TableCell { "{ms(c.median_ttft_ms)}{failed(c)}" }
-                                TableCell { "{ms(c.median_e2el_ms)}" }
-                                TableCell { "{n(c.answer_tokens())}" }
-                                TableCell { "{n(c.mean_cached_tokens)}" }
-                                if drafted {
-                                    TableCell { {kept(c.spec_decode.as_ref()).unwrap_or_else(|| DASH.to_string())} }
-                                }
-                                TableCell { "{joules(per_request(c))}" }
-                                TableCell { "{joules(per_token(c))}" }
-                            } else {
-                                TableCell { colspan: if drafted { 7 } else { 6 }, "no answers" }
-                            }
-                            TableCell { "{vs}" }
-                            // A rival that mostly failed says so, rather than leave its ratios blank.
-                            if let Some(why) = them.and_then(|(_, r)| no_ratio(r)) {
-                                TableCell { colspan: 3, "{why}" }
-                            } else {
-                                TableCell { "{x(ttft)}" }
-                                TableCell { "{x(total)}" }
-                                TableCell { "{x(spent)}" }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if open_loop {
-            p { style: "font-size: 0.875rem",
-                "Load: an open-loop cell offers its requests at a fixed rate, a fraction of scratchy's \
-                 own one-user rate on that model and workload (1 user (base)), and every engine is \
-                 offered the same rate. Engines are compared at equal traffic: one slower than \
-                 scratchy at one user is offered more than it gets through alone, so it queues, and \
-                 its first token comes later."
-            }
-        }
-    }
 }
 
 /// The workloads a model's dataset cells cover, in the page's order: the overview's columns.
@@ -928,81 +646,24 @@ mod tests {
         );
     }
 
-    /// A dataset cell's energy, where its run kept it: joules a request and an output token; and
-    /// how many times less scratchy spent a request than the rival, where the answers compare, as
-    /// the total time is.
+    /// A cell most of whose requests failed shows no accuracy and says how many of its requests
+    /// answered; a few failures leave the rest standing.
     #[test]
-    fn a_dataset_cells_energy_is_a_request_and_a_token() {
-        let cell = |tokens: f64, j: f64, accuracy: Option<f64>| -> TaskCell {
-            serde_json::from_value(serde_json::json!({
-                "workload": "rag", "conc": 1, "completed": 8, "num_tasks": 8,
-                "accuracy": accuracy, "capped_answers": 0,
-                "mean_output_tokens": tokens,
-                "energy": {"soc_j": j * 8.0, "window_s": 20.0, "j_per_request": j,
-                    "j_per_output_token": j / tokens,
-                    "j_per_right_answer": accuracy.filter(|&a| a > 0.0).map(|a| j / a)},
-            }))
-            .unwrap()
-        };
-        let ours = cell(100.0, 40.0, Some(0.5));
-        assert_eq!(joules(per_request(&ours)), "40.0");
-        assert_eq!(joules(per_token(&ours)), "0.40");
-        // A third less energy a request than the rival's: x1.50.
-        assert_eq!(
-            energy_times(&ours, &cell(100.0, 60.0, Some(0.5))),
-            Some(1.5)
-        );
-        // Answers forced to different lengths: no ratio, as for the total time. Answers ending on
-        // their own compare at any length.
-        let forced = |c: TaskCell| TaskCell {
-            timed_answers: true,
-            ..c
-        };
-        assert_eq!(
-            energy_times(&forced(ours.clone()), &forced(cell(200.0, 60.0, Some(0.5)))),
-            None
-        );
-        assert_eq!(
-            energy_times(&ours, &cell(200.0, 60.0, Some(0.5))),
-            Some(1.5)
-        );
-        // A run from before cells kept energy.
-        let old: TaskCell = serde_json::from_value(serde_json::json!({
-            "workload": "rag", "conc": 1, "completed": 8,
-        }))
-        .unwrap();
-        assert_eq!(joules(per_request(&old)), "—");
-    }
-
-    /// A cell most of whose requests failed shows no accuracy, energy or ratio, on either side of
-    /// a pair, and says how many of its requests answered.
-    #[test]
-    fn a_mostly_failed_cell_shows_no_accuracy_energy_or_ratio() {
+    fn a_mostly_failed_cell_shows_no_accuracy() {
         let cell = |completed: u32, failed: u32| -> TaskCell {
             serde_json::from_value(serde_json::json!({
                 "workload": "rag-accuracy", "conc": 4, "completed": completed, "failed": failed,
-                "num_tasks": completed + failed, "accuracy": 0.06, "capped_answers": 0, "mean_output_tokens": 30.0,
-                "median_ttft_ms": 100.0, "median_e2el_ms": 1000.0,
-                "energy": {"soc_j": 6500.0, "window_s": 144.0, "j_per_request": 2.7,
-                    "j_per_output_token": 0.09, "j_per_right_answer": 48.4},
+                "num_tasks": completed + failed, "accuracy": 0.06, "capped_answers": 0,
+                "mean_output_tokens": 30.0, "median_ttft_ms": 100.0, "median_e2el_ms": 1000.0,
             }))
             .unwrap()
         };
         let broken = cell(268, 2147);
-        let whole = cell(2415, 0);
         assert_eq!(accuracy(&broken), None);
         assert_eq!(no_accuracy(&broken), "268 of 2,415 answered");
-        assert_eq!(joules(per_request(&broken)), "—");
-        assert_eq!(joules(per_token(&broken)), "—");
-        for (a, b) in [(&broken, &whole), (&whole, &broken)] {
-            assert_eq!(ttft_times(a, b), None);
-            assert_eq!(total_times(a, b), None);
-            assert_eq!(energy_times(a, b), None);
-        }
         // A few failures leave the rest standing.
         let few = cell(2400, 15);
         assert_eq!(accuracy(&few), Some(0.06));
-        assert_eq!(ttft_times(&few, &whole), Some(1.0));
     }
 
     /// A model's squares on one Mac are each users count and prompt-length bucket either side
@@ -1042,96 +703,6 @@ mod tests {
             .map(|s| (s.class, s.low, s.median, s.high))
             .collect();
         assert_eq!(lines, [("s1", 25.0, 50.0, 75.0), ("s2", 0.0, 50.0, 100.0)]);
-    }
-
-    /// Answers forced to one length set their whole time against the rival's only where both ran
-    /// about that length, capped or not; answers ending on their own, at any length (#994); a forced
-    /// cell never against one answering on its own. The first token's always is.
-    #[test]
-    fn a_total_ratio_needs_answers_like_for_like() {
-        let cell = |tokens: f64, capped: u32| TaskCell {
-            workload: "rag".into(),
-            conc: 1,
-            completed: Some(8),
-            failed: Some(0),
-            median_ttft_ms: Some(100.0),
-            median_e2el_ms: Some(1000.0),
-            mean_output_tokens: Some(tokens),
-            total_output_tokens: None,
-            mean_cached_tokens: None,
-            accuracy: None,
-            capped_answers: Some(capped),
-            num_tasks: Some(8),
-            load: None,
-            request_rate: None,
-            timed_answers: true,
-            timed_out: false,
-            median_tpot_ms: None,
-            output_throughput: None,
-            ttfts_ms: None,
-            e2els_ms: None,
-            prompt_tokens: None,
-            tpots_ms: None,
-            accuracy_by_group: None,
-            task_ids: None,
-            task_groups: None,
-            task_right: None,
-            task_share: None,
-            task_joules: None,
-            task_prefill_joules: None,
-            task_decode_joules: None,
-            decode_tokens: None,
-            borrowed_from: None,
-            energy: None,
-            spec_decode: None,
-        };
-        assert_eq!(total_times(&cell(100.0, 0), &cell(105.0, 0)), Some(1.0));
-        assert_eq!(
-            total_times(&cell(100.0, 0), &cell(150.0, 0)),
-            None,
-            "longer"
-        );
-        assert_eq!(
-            total_times(&cell(100.0, 0), &cell(100.0, 5)),
-            Some(1.0),
-            "capped or not"
-        );
-        assert_eq!(
-            ttft_times(&cell(100.0, 0), &cell(50.0, 0)),
-            Some(1.0),
-            "any length"
-        );
-        assert_eq!(
-            ttft_times(&cell(100.0, 0), &cell(100.0, 5)),
-            Some(1.0),
-            "a capped rival"
-        );
-        let mut unknown = cell(100.0, 0);
-        unknown.mean_output_tokens = None;
-        assert_eq!(total_times(&cell(100.0, 0), &unknown), None, "no length");
-        let natural = |tokens: f64, capped: u32| TaskCell {
-            timed_answers: false,
-            ..cell(tokens, capped)
-        };
-        assert_eq!(
-            total_times(&natural(100.0, 0), &natural(150.0, 0)),
-            Some(1.0),
-            "their own, any length"
-        );
-        assert_eq!(
-            total_times(&natural(100.0, 0), &natural(100.0, 5)),
-            Some(1.0),
-            "their own, capped or not"
-        );
-        assert_eq!(
-            total_times(&natural(100.0, 0), &cell(100.0, 0)),
-            None,
-            "forced against their own"
-        );
-        assert_eq!(
-            unlike_answers(&natural(100.0, 0), &cell(100.0, 0)),
-            Some("one engine's answers forced, the other's their own")
-        );
     }
 
     /// A run's workloads, in the order it ran them.
@@ -1283,15 +854,5 @@ mod tests {
         assert_eq!(times(Some(200.0), Some(100.0), false), Some(2.0));
         assert_eq!(times(None, Some(1.0), true), None);
         assert_eq!(times(Some(0.0), Some(1.0), true), None);
-    }
-
-    #[test]
-    fn a_completions_cell_takes_its_answer_tokens_from_its_total() {
-        let c: TaskCell = serde_json::from_value(serde_json::json!({
-            "workload": "sharegpt", "conc": 1, "completed": 8, "median_ttft_ms": 165.0,
-            "total_output_tokens": 2432,
-        }))
-        .unwrap();
-        assert_eq!(c.answer_tokens(), Some(304.0));
     }
 }
