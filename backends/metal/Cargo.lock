@@ -2556,6 +2556,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -2584,6 +2585,7 @@ version = "0.1.0"
 dependencies = [
  "fs2",
  "inventory",
+ "scratchy-core-common",
  "serde",
  "serde_json",
  "thiserror",
@@ -2862,6 +2864,7 @@ name = "scratchy-state-decoder-gdn"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "scratchy-core-common",
  "scratchy-tensors",
  "tracing",
 ]

@@ -1529,6 +1529,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1546,6 +1547,7 @@ version = "0.1.0"
 dependencies = [
  "fs2",
  "inventory",
+ "scratchy-core-common",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1686,6 +1688,7 @@ name = "scratchy-state-decoder-gdn"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "scratchy-core-common",
  "scratchy-tensors",
  "tracing",
 ]
