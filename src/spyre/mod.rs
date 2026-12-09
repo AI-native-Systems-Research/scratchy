@@ -937,16 +937,10 @@ fn read_by(load: LoadRow) -> Metric {
 /// What a summary-map row measures, under its name in its label's tooltip.
 fn load_about(load: LoadRow) -> String {
     match load {
-        LoadRow::Prefill => "Time to first token, one request at a time: how long the prompt \
-                             takes before the answer starts."
-            .to_string(),
-        LoadRow::Decode => "Inter-token latency, one request at a time: how fast the answer \
-                            streams once it has started."
-            .to_string(),
+        LoadRow::Prefill => "Time to first token, one request at a time.".to_string(),
+        LoadRow::Decode => "Inter-token latency, one request at a time.".to_string(),
         LoadRow::EndToEnd(u) => format!(
-            "Each request's time from sending it to its last token, with {} requests at once. \
-             Once requests share the cards, scheduling only moves a request's wait between its \
-             first token and the rest, so their sum is what compares.",
+            "Each request's time to its last token, {} requests at once.",
             u.get()
         ),
     }
@@ -1061,22 +1055,11 @@ fn glance(sweep: &Sweep) -> Element {
                             ContentPanel { id: slug(HEAT_MAPS), shown: true,
                                 Stack { gap: 5,
                                     p { style: "contain: inline-size",
-                                        "One map, as metal.html's summary: a block of rows per \
-                                         model and dtype, a block of columns per tensor-parallel \
-                                         degree (tp/1 is the model on one card, tp/W sharded \
-                                         across W cards, both stacks serving it that wide), and \
-                                         in each block a column per context, short to long. P is \
-                                         prefill (time to first token) and D decode (inter-token \
-                                         latency), one request at a time; 4u and 8u are each \
-                                         request's end-to-end latency, from sending it to its last \
-                                         token, with 4 and 8 requests at once. Under load, \
-                                         scheduling only moves a request's wait between its first \
-                                         token and the rest, so their sum is what compares. Each \
-                                         row's range is at its right. Colour is how many times faster \
-                                         triton-scratchy is than torch-spyre. Blue faster, red \
-                                         slower, the middle step within noise. Hover a square for \
-                                         its ratio and its verdict by its 95% interval; a striped \
-                                         square is a cell the sweep did not measure."
+                                        "P and D: time to first token and inter-token latency, one \
+                                         request at a time. 4u and 8u: each request's end-to-end \
+                                         latency, 4 and 8 at once. Columns: context, short to long, \
+                                         per tp degree. Blue: triton-scratchy faster; red: slower; \
+                                         middle: within noise. Striped: not measured."
                                     }
                                     {summary}
                                 }
@@ -2238,13 +2221,10 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
             (
                 rsx! {
                     p {
-                        "scratchy's Spyre path against torch-spyre on Spyre cards: {names} at \
-                         {degrees}, decode, prefill, concurrency and fp8, from the A/B sweep of \
-                         {sweep.date} — triton-scratchy at " code { "{ours.sha8()}" }
-                        if let Some(since) = &sweep.since { " ({since} in)" }
-                        ", torch-spyre measured {torch.measured} on \
-                         {torch.host.as_deref().unwrap_or(\"the cards\")}. Two harnesses on the \
-                         same cards: compare ratios, not absolutes."
+                        "triton-scratchy at " code { "{ours.sha8()}" }
+                        if let Some(since) = &sweep.since { " ({since})" }
+                        " against torch-spyre ({torch.measured}): {names} at {degrees}, same \
+                         cards, sweep of {sweep.date}. Compare ratios, not absolutes."
                     }
                     if !freshened.is_empty() {
                         p {
