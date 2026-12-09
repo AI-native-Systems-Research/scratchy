@@ -109,8 +109,10 @@ pub fn accuracy_view(dataset: &str, pairs: &[(&str, &Model)]) -> Element {
         .filter(|(_, _, _, sq)| !sq.is_empty())
         .collect();
     let spans = square_spans(&squares);
+    let chance = chance_note(&squares);
+    let whole = whole_runs(dataset, pairs);
     let boxes = cost_boxes(&scored_rows(dataset, pairs));
-    if spans.is_empty() && boxes.is_empty() {
+    if spans.is_empty() && whole.is_empty() && boxes.is_empty() {
         return rsx! {};
     }
     rsx! {
@@ -121,14 +123,17 @@ pub fn accuracy_view(dataset: &str, pairs: &[(&str, &Model)]) -> Element {
                 p { style: "font-size: 0.875rem",
                     "Each box is one engine's accuracy over every square of the summary map it has: \
                      each Mac, users count and prompt length. Its left end is its lowest square, its \
-                     right end its highest, the line in it the median. A square has about 30 to 60 \
-                     requests, so one square's percent can be off by about ±13 points by chance; the \
-                     median is the steady number. Hover a box for its numbers; the grid below has \
-                     every square's."
+                     right end its highest, the line in it the median. {chance} Hover a box for its \
+                     numbers; the grid below has every square's."
                 }
                 {median_spans(&spans)}
                 Fold { title: "Each square's accuracy",
                     {square_grids(&squares, bs)}
+                }
+            }
+            if !whole.is_empty() {
+                p { style: "font-size: 0.875rem",
+                    "Scored only as a whole run, with no square of the summary map, so no box: {whole}."
                 }
             }
             if !boxes.is_empty() {
@@ -159,6 +164,8 @@ struct Square {
     users: u32,
     bucket: usize,
     sides: [Option<f64>; 2],
+    /// Each side's scored requests there ([`buckets::scored_in`]): what its percent is over.
+    scored: [usize; 2],
 }
 
 /// A model's squares on one Mac, as the summary map draws them: the cells it pairs
@@ -178,17 +185,77 @@ fn squares_of(m: &Model, dataset: &str, bs: buckets::Buckets) -> (Option<Engine>
     let squares = (users.into_iter())
         .flat_map(|u| (0..bs.len()).map(move |b| (u, b)))
         .filter_map(|(users, bucket)| {
-            let at = sides
-                .each_ref()
-                .map(|cells| buckets::percent_right_in(cells.as_ref()?.get(&users)?, bs, bucket));
+            let cell = |side: usize| sides[side].as_ref()?.get(&users).copied();
+            let at = [0, 1].map(|side| buckets::percent_right_in(cell(side)?, bs, bucket));
+            let scored = [0, 1].map(|side| {
+                at[side]
+                    .and(cell(side))
+                    .map_or(0, |c| buckets::scored_in(c, bs, bucket))
+            });
             at.iter().any(Option::is_some).then_some(Square {
                 users,
                 bucket,
                 sides: at,
+                scored,
             })
         })
         .collect();
     (rival, squares)
+}
+
+/// What chance does to one square, as the caption says it: the fewest and most requests a square's
+/// percent is over, and the margin of a 50% at the median count (95%, ±1.96·√(¼/n)), the widest
+/// it is at that count. Empty where no square is scored.
+fn chance_note(squares: &[(&str, &Model, Option<Engine>, Vec<Square>)]) -> String {
+    let counts: Vec<f64> = (squares.iter())
+        .flat_map(|(_, _, _, sq)| sq.iter())
+        .flat_map(|s| {
+            (0..2)
+                .filter(|&k| s.sides[k].is_some())
+                .map(|k| s.scored[k] as f64)
+        })
+        .collect();
+    let Some((low, median, high)) = low_median_high(counts) else {
+        return String::new();
+    };
+    let margin = 100.0 * 1.96 * (0.25 / median).sqrt();
+    format!(
+        "A square's percent is over {low:.0} to {high:.0} scored requests, so it can be off by \
+         chance: by about ±{margin:.0} points at the median, {median:.0}; the median of the \
+         squares is the steady number."
+    )
+}
+
+/// The Macs' models whose `dataset` accuracy is a whole run's alone, no square of the summary map
+/// scored, each with the percent each side scored there (how many it answered, where most of its
+/// requests failed); the order the section reads them.
+fn whole_runs(dataset: &str, pairs: &[(&str, &Model)]) -> String {
+    let bs = datasets::of(dataset).map_or(buckets::WHOLE, |d| d.buckets);
+    let pct = |v: f64| {
+        let v = 100.0 * v;
+        if v < 1.0 {
+            format!("{v:.1}%")
+        } else {
+            format!("{v:.0}%")
+        }
+    };
+    (pairs.iter())
+        .filter(|(_, m)| squares_of(m, dataset, bs).1.is_empty())
+        .filter_map(|&(chip, m)| {
+            // A side's percent, or how many it answered where most of its requests failed.
+            let side = |e: Engine| {
+                let c = accuracy_cells(e.tasks(m), dataset).into_iter().next()?;
+                let at = accuracy(c).map_or_else(|| no_accuracy(c), pct);
+                Some(format!("{} {at}", e.label()))
+            };
+            let sides: Vec<String> = std::iter::once(Engine::Scratchy)
+                .chain(rival_of(m, dataset))
+                .filter_map(side)
+                .collect();
+            (!sides.is_empty()).then(|| format!("{} on the {chip} ({})", m.stem, sides.join(", ")))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The lowest, median and highest of `values`; None for none.
@@ -703,6 +770,41 @@ mod tests {
             .map(|s| (s.class, s.low, s.median, s.high))
             .collect();
         assert_eq!(lines, [("s1", 25.0, 50.0, 75.0), ("s2", 0.0, 50.0, 100.0)]);
+        // Its squares are over 2, 4 and 4 requests and the rival's over 1 and 1: the median is 2.
+        let (rival, sq) = squares_of(&m, "rag", buckets::MUSIQUE);
+        assert_eq!(
+            chance_note(&[("Apple M3 Pro", &m, rival, sq)]),
+            "A square's percent is over 1 to 4 scored requests, so it can be off by chance: by \
+             about ±69 points at the median, 2; the median of the squares is the steady number."
+        );
+    }
+
+    /// A model scored only as a whole run, no square scored, is named under the boxes with each
+    /// side's whole-run percent, or how many it answered where most failed; one with a square is
+    /// not.
+    #[test]
+    fn a_model_scored_only_as_a_whole_run_is_named_under_the_boxes() {
+        let whole = |a: f64, done: u32| {
+            serde_json::json!({"workload": "rag-accuracy", "conc": 4, "completed": done,
+                "failed": 400 - done, "num_tasks": 400, "accuracy": a})
+        };
+        let m: Model = serde_json::from_value(serde_json::json!({
+            "stem": "nemotron-3-super-120b-a12b", "model_id": "m", "built": true,
+            "tasks": [whole(0.63, 400)],
+            // Its rival is the one that timed its MuSiQue cells, as the rest of the section's is.
+            "tasks_omlx": [whole(0.002, 9), {"workload": "rag", "conc": 1, "completed": 1}],
+        }))
+        .unwrap();
+        let squared: Model = serde_json::from_value(serde_json::json!({
+            "stem": "gpt-oss-20b", "model_id": "m", "built": true,
+            "tasks": [{"workload": "rag", "conc": 1, "completed": 1, "prompt_tokens": [2000],
+                "task_right": [true]}],
+        }))
+        .unwrap();
+        assert_eq!(
+            whole_runs("rag", &[("Apple M5 Max", &m), ("Apple M5 Max", &squared)]),
+            "nemotron-3-super-120b-a12b on the Apple M5 Max (scratchy 63%, oMLX 9 of 400 answered)"
+        );
     }
 
     /// A run's workloads, in the order it ran them.
