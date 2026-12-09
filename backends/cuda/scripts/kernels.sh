@@ -15,7 +15,7 @@ mkdir -p /logs /work
 [ -f /work/env.sh ] && . /work/env.sh
 export PATH=/usr/local/cuda/bin:/root/.cargo/bin:$PATH
 export CUDA_COMPUTE_CAP=90 SCRATCHY_GPU=h100
-run() { n=$1; shift; s=$(date +%s); "$@" >/logs/$n.log 2>&1; rc=$?; e=$(date +%s); echo "EXIT $n $rc WALL=$((e-s))s" | tee -a /logs/exits.txt; return $rc; }
+run() { local name=$1 t0 rc; shift; t0=$(date +%s); "$@" >/logs/$name.log 2>&1; rc=$?; echo "EXIT $name $rc WALL=$(( $(date +%s)-t0 ))s" | tee -a /logs/exits.txt; return $rc; }
 stop() { echo "STOP: $1" | tee -a /logs/exits.txt; echo K_DONE >> /logs/exits.txt; exit 1; }
 [ -n "$REPO_URL" ] && [ -n "$SHA" ] || stop "REPO_URL and SHA must be set"
 # A test binary from cargo's own "Executable" line in the build logs (newer cargo puts it under build/, not deps/).
