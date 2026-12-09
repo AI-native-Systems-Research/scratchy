@@ -5,13 +5,18 @@
 /// none): the same type the bake baked every bundle for, so a session and its bundles agree by type.
 pub(crate) type World = scratchy_target_spyre::bundle_code::collective::Build;
 
+use crate::spyre_types::SessionRole;
+
 /// A session over the build's world: one executor per rank of [`World`], each BORROWING its
 /// card's runtime for `'static` (and that runtime borrowing its CARD for `'static` — both
 /// process-lifetimes, because the loaded model lives for the process and so do the cards it runs
 /// on; the loader opens the cards once, leaks them, and hands out `&'static Cards`; see
-/// `load_inner`).
-pub(crate) type SuperDscSession =
-    scratchy_target_spyre_card::sdsc_runner::SuperDscSession<'static, 'static, World>;
+/// `load_inner`). Role-generic with the PF as the default: the VF load names
+/// `VfRuntime<'static>` at its bring-up and every session below flows through this alias
+/// unchanged (step 5's S1 — the role parameter the card crate's session type already carries).
+pub(crate) type SuperDscSession<
+    R = scratchy_target_spyre_card::runtime::CardRuntime<'static, World>,
+> = scratchy_target_spyre_card::sdsc_runner::SuperDscSession<'static, 'static, World, R>;
 
 /// The world's step stage — every session's step inputs, packed once and sent to every card
 /// from the same bytes, pinned on every card ([`scratchy_target_spyre_card::step_stage::StepStage`]),
@@ -28,11 +33,10 @@ pub(crate) type StepLanding = scratchy_target_spyre_card::sdsc_runner::StepLandi
 
 /// The build's card RUNTIMES, one per rank of [`World`] — OWNED here, once, for the process; every
 /// session borrows them, and each of them borrows its card from the world's claim, leaked once
-/// for the process at the load site.
-pub(crate) type Cards = scratchy_target_spyre::bundle_code::collective::PerRank<
-    World,
-    scratchy_target_spyre_card::runtime::CardRuntime<'static, World>,
->;
+/// for the process at the load site. Role-generic with the PF as the default
+/// ([`SuperDscSession`]'s own law).
+pub(crate) type Cards<R = scratchy_target_spyre_card::runtime::CardRuntime<'static, World>> =
+    scratchy_target_spyre::bundle_code::collective::PerRank<World, R>;
 
 /// The BAKED logits tensor of a bundle: `[rows, width]`, STICK-BLOCKED on the vocab axis.
 ///
@@ -76,14 +80,14 @@ impl LogitsGeom {
 
 /// One rung of the batched-decode ladder: a bundle baked for exactly `seqs` requests, aliasing the
 /// one-request decode session's weights and page pool.
-pub(crate) struct DecodeRung {
+pub(crate) struct DecodeRung<R: SessionRole = crate::spyre_types::DefaultRole> {
     /// The row count this rung's bundle was BAKED at — every launch on it binds exactly this many
     /// rows, live or padding, and every mask/fold/logits extent below derives from it.
     pub(crate) seqs: ktir_superdsc::sdsc_abstract::RungWidth,
     /// The rung's own session, aliasing the owner's weights and KV pool. Which body of its walk
     /// ladder a step runs is the session's own answer (`SuperDscSession::step_body`), and the step
     /// the host stages is that body's, at the walk its rung records (`RungBody::walk`).
-    pub(crate) sess: SuperDscSession,
+    pub(crate) sess: SuperDscSession<R>,
 }
 
 /// WHICH SESSION A DECODE STEP RUNS ON — the one-request OWNER, or one rung of the ladder.
@@ -117,9 +121,9 @@ pub(crate) enum StepSeat {
 /// ONE DECODE SEAT: the launch-width facts plus the session they describe, whichever rung
 /// was chosen. The fields are exactly `DecodeRung`'s, so the launch reads one shape and
 /// never re-derives an owner fact it could get wrong — `seqs` is `1` on the owner.
-pub(crate) struct DecodeSeat<'a> {
+pub(crate) struct DecodeSeat<'a, R: SessionRole = crate::spyre_types::DefaultRole> {
     pub(crate) seqs: ktir_superdsc::sdsc_abstract::RungWidth,
-    pub(crate) sess: &'a mut SuperDscSession,
+    pub(crate) sess: &'a mut SuperDscSession<R>,
     /// The world's step stage, lent to the step this seat submits.
     pub(crate) stage: &'a mut StepStage,
 }
@@ -128,7 +132,7 @@ pub(crate) struct DecodeSeat<'a> {
 /// runs on silicon. The sengraph families (offline_decoder `GroupedSession`, the static-paged and
 /// default-mode single-graph sessions) are GONE — they were the pre-SuperDSC bring-up path and the
 /// router sent nothing to them.
-pub(crate) enum SendnnSession {
+pub(crate) enum SendnnSession<R: SessionRole = crate::spyre_types::DefaultRole> {
     /// SUPERDSC (the typed-Rust SuperDSC OpSpec emitter path). The lowering owns the
     /// 32-core work-division and emits a dxp bundle (a DIRECTORY of per-supernode dxp
     /// blobs + plan), NOT a single sengraph JSON the DeepTools toolchain compiles. The
@@ -149,7 +153,7 @@ pub(crate) enum SendnnSession {
     /// `decode`'s seg2 (`read_seg`/`write_seg`, byte-identical layout) and decodes the last
     /// prompt token via `decode` → first-gen logits. `prefill` is `None` when the prefill
     /// bundle didn't bake (its slot fell back to the decode fp) → sequential mq=1 prefill.
-    SuperDsc(SuperDscBundle),
+    SuperDsc(SuperDscBundle<R>),
 }
 
 /// The SUPERDSC session pair: the m=1 `decode` reroll program + an optional m=N `prefill`
@@ -157,13 +161,13 @@ pub(crate) enum SendnnSession {
 /// activations / seg3 intermediates are m-larger, so they cannot share all segments); their
 /// seg2 KV layout is byte-identical, so the worker hands the prompt's KV from `prefill` to
 /// `decode` via a raw seg2 copy after the batched-prefill forward.
-pub(crate) struct SuperDscBundle {
+pub(crate) struct SuperDscBundle<R: SessionRole = crate::spyre_types::DefaultRole> {
     /// The one-request decode session — the OWNER of the resident weights and the KV pool (with
     /// the pool's statics, `paged_step::card_statics`), which every other session aliases.
-    pub(crate) decode: SuperDscSession,
+    pub(crate) decode: SuperDscSession<R>,
     /// ⭐ THE PROMPT-CHUNK LADDER — every rung a prompt chunk can run on, each its session and the
     /// meta of the wiring cell that session was built from ([`ChunkLadder`]).
-    pub(crate) chunks: ChunkLadder,
+    pub(crate) chunks: ChunkLadder<R>,
     /// DECODE BATCH LADDER `(seqs, session)`, ascending — one session per baked request count.
     ///
     /// A decode step runs one token of each RUNNING request. Without this the worker runs one
@@ -174,10 +178,10 @@ pub(crate) struct SuperDscBundle {
     /// Rungs alias the decode session's weights (seg1) and page pool (seg2), so the ladder costs
     /// programs and activations, not another copy of the model — exactly as the prefill ladder does.
     /// EMPTY ⇒ no ladder; every request runs its own forward, as before.
-    pub(crate) decode_rungs: Vec<DecodeRung>,
+    pub(crate) decode_rungs: Vec<DecodeRung<R>>,
     /// ⭐ THE PACKED CONTINUATION RUNGS — a wave of continuation tails batched into one launch
     /// ([`PrefixLadder`]). A lone chunk never runs here: its rung is [`Self::chunks`]'s.
-    pub(crate) packed: PrefixLadder,
+    pub(crate) packed: PrefixLadder<R>,
     /// ⭐ THE WORLD'S STEP STAGE — the one place every session's step inputs live, for the step
     /// that sends them. Held here because this bundle is the world's one submitter: every
     /// session's submit borrows it by `&mut`, so no two steps pack at once. It lives as long as
@@ -251,25 +255,25 @@ impl<T> NonEmpty<T> {
 /// ⭐ ONE PROMPT-CHUNK RUNG — its baked row count, its session, and the meta of the wiring cell the
 /// session was built from, held together, so a launch's session and its wiring cannot come from two
 /// rungs. Built only by the loader ([`ChunkFamily::of_built`]).
-pub(crate) struct ChunkRung {
+pub(crate) struct ChunkRung<R: SessionRole = crate::spyre_types::DefaultRole> {
     pub(crate) width: ktir_superdsc::sdsc_abstract::RungWidth,
     pub(crate) meta: crate::spyre_types::BundleMeta,
-    pub(crate) sess: SuperDscSession,
+    pub(crate) sess: SuperDscSession<R>,
 }
 
 /// ⭐ ONE FAMILY OF CHUNK RUNGS, NEVER EMPTY — its widest rung, and the narrower ones ascending.
 /// Holding the widest apart is what makes the selection total: every chunk has a rung, so no
 /// chunk can be refused for want of one.
-pub(crate) struct ChunkFamily {
-    narrower: Vec<ChunkRung>,
-    widest: ChunkRung,
+pub(crate) struct ChunkFamily<R: SessionRole = crate::spyre_types::DefaultRole> {
+    narrower: Vec<ChunkRung<R>>,
+    widest: ChunkRung<R>,
 }
 
-impl ChunkFamily {
+impl<R: SessionRole> ChunkFamily<R> {
     /// The family of the rungs the loader built — at least one, the manifest's family being never
     /// empty by type. The widest is held apart (the last of a width tie, as a sort-and-pop takes),
     /// the rest ascend.
-    pub(crate) fn of_built(rungs: NonEmpty<ChunkRung>) -> Self {
+    pub(crate) fn of_built(rungs: NonEmpty<ChunkRung<R>>) -> Self {
         let mut widest = rungs.first;
         let mut narrower = Vec::with_capacity(rungs.rest.len());
         for rung in rungs.rest {
@@ -293,7 +297,7 @@ impl ChunkFamily {
         }
     }
 
-    fn rung(&mut self, seat: FamilySeat) -> &mut ChunkRung {
+    fn rung(&mut self, seat: FamilySeat) -> &mut ChunkRung<R> {
         match seat {
             FamilySeat::Narrower(i) => &mut self.narrower[i],
             FamilySeat::Widest => &mut self.widest,
@@ -313,9 +317,9 @@ impl ChunkFamily {
 /// ⭐ THE PROMPT-CHUNK LADDER — both families, each never empty: the rungs a prompt's first chunk
 /// runs on, and the prefix-capable rungs every later chunk runs on. [`Self::rung_for`] is the ONE
 /// place a chunk's rung is chosen: by its reach, then its rows.
-pub(crate) struct ChunkLadder {
-    pub(crate) first: ChunkFamily,
-    pub(crate) continuation: ChunkFamily,
+pub(crate) struct ChunkLadder<R: SessionRole = crate::spyre_types::DefaultRole> {
+    pub(crate) first: ChunkFamily<R>,
+    pub(crate) continuation: ChunkFamily<R>,
 }
 
 /// Which rung of a [`ChunkFamily`] — a narrower one by its place, or the widest.
@@ -334,7 +338,7 @@ pub(crate) struct ChunkSeat {
     seat: FamilySeat,
 }
 
-impl ChunkLadder {
+impl<R: SessionRole> ChunkLadder<R> {
     /// The rung a chunk starting at `start` with `left` rows still to run takes.
     pub(crate) fn seat_for(&self, start: usize, left: usize) -> ChunkSeat {
         let reach = ChunkReach::of_start(start);
@@ -346,7 +350,7 @@ impl ChunkLadder {
     }
 
     /// The rung `seat` names.
-    pub(crate) fn rung(&mut self, seat: ChunkSeat) -> &mut ChunkRung {
+    pub(crate) fn rung(&mut self, seat: ChunkSeat) -> &mut ChunkRung<R> {
         match seat.reach {
             ChunkReach::First => self.first.rung(seat.seat),
             ChunkReach::Continuation => self.continuation.rung(seat.seat),
@@ -361,19 +365,21 @@ impl ChunkLadder {
 /// The field is private and [`Self::of_built`] is its only mint, so the entries are exactly the
 /// sessions that were BUILT from baked bundles; [`Self::packed_fill`] returns a [`PrefixRung`] naming
 /// one of them or nothing, so a wave cannot be handed a pair no bundle was baked at.
-pub(crate) struct PrefixLadder(Vec<PrefixRungBuilt>);
+pub(crate) struct PrefixLadder<R: SessionRole = crate::spyre_types::DefaultRole>(
+    Vec<PrefixRungBuilt<R>>,
+);
 
 /// One BUILT rung of [`PrefixLadder`] — its per-request width, the count of tails its wave batches
 /// into one launch, its own meta, and its session. The loader mints these from the bundles the bake
 /// shipped; the ladder is their only home.
-pub(crate) struct PrefixRungBuilt {
+pub(crate) struct PrefixRungBuilt<R: SessionRole = crate::spyre_types::DefaultRole> {
     pub(crate) width: usize,
     pub(crate) seqs: usize,
     /// ⭐ THE RUNG'S OWN WIRING'S META — its OWN pair's cell (its extent pair, its `s`-row seat,
     /// its own consts are the pair's, no representative's). The wave front launches through it
     /// beside the session, so a launch's wiring and its session cannot come from two rungs.
     pub(crate) meta: crate::spyre_types::BundleMeta,
-    pub(crate) sess: SuperDscSession,
+    pub(crate) sess: SuperDscSession<R>,
 }
 
 /// ONE CHOICE OF [`PrefixLadder`] RUNG, made once per wave group and carried — its width, its
@@ -397,11 +403,11 @@ impl PrefixRung {
     }
 }
 
-impl PrefixLadder {
+impl<R: SessionRole> PrefixLadder<R> {
     /// The ladder of the sessions that built, sorted ascending by (width, seqs) (the manifest's
     /// order already, stated again here so a caller cannot hand it an unsorted list that the
     /// selections below would misread).
-    pub(crate) fn of_built(mut rungs: Vec<PrefixRungBuilt>) -> PrefixLadder {
+    pub(crate) fn of_built(mut rungs: Vec<PrefixRungBuilt<R>>) -> PrefixLadder<R> {
         rungs.sort_by_key(|r| (r.width, r.seqs));
         PrefixLadder(rungs)
     }
@@ -454,18 +460,18 @@ impl PrefixLadder {
     pub(crate) fn packed_parts(
         &mut self,
         rung: PrefixRung,
-    ) -> (&crate::spyre_types::BundleMeta, &mut SuperDscSession) {
+    ) -> (&crate::spyre_types::BundleMeta, &mut SuperDscSession<R>) {
         let cell = &mut self.0[rung.index];
         (&cell.meta, &mut cell.sess)
     }
 }
 
-impl SuperDscBundle {
+impl<R: SessionRole> SuperDscBundle<R> {
     /// ⭐ THE SESSION A SUBMITTED STEP RAN ON — the seat its owed piece carries, resolved back
     /// to the session at the drain. Only the submitting session can finish a step's read (each
     /// rung is its own executor and stream), so the piece states which one it was as a VALUE,
     /// decided at the submit and carried — never recovered by probing the sessions.
-    pub(crate) fn step_session(&mut self, seat: StepSeat) -> &mut SuperDscSession {
+    pub(crate) fn step_session(&mut self, seat: StepSeat) -> &mut SuperDscSession<R> {
         match seat {
             StepSeat::Decode(r) => self.decode_seat(r).sess,
             StepSeat::Chunk(c) => &mut self.chunks.rung(c).sess,
@@ -497,7 +503,7 @@ impl SuperDscBundle {
     /// THE SEAT A DECODE STEP LAUNCHES THROUGH — the owner's facts and session for
     /// [`RungId::Owner`], the rung's own for a ladder entry. ONE accessor, so a launch
     /// cannot read one rung's width off another rung's session.
-    pub(crate) fn decode_seat(&mut self, id: RungId) -> DecodeSeat<'_> {
+    pub(crate) fn decode_seat(&mut self, id: RungId) -> DecodeSeat<'_, R> {
         match id {
             RungId::Owner => DecodeSeat {
                 // The owner is the m=1 bake; 1 is a baked width by `RungWidth`'s own law.

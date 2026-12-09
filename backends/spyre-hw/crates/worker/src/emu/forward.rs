@@ -4,8 +4,6 @@
 #[cfg(feature = "spyre-hw")]
 use crate::card::pool::*;
 use crate::spyre_forward::*;
-#[cfg(feature = "spyre-hw")]
-use crate::spyre_types::SuperDscSession;
 use crate::spyre_types::*;
 use crate::spyre_worker::*;
 use scratchy_serving_worker::error::ExecutorResult;

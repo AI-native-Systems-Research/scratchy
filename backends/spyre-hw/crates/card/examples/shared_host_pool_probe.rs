@@ -159,8 +159,13 @@ fn probe_body(card: &CardRuntime<'_>) -> Result<()> {
     );
 
     // --- 3. the data path: slot 0 -> device -> slot 1 ---
-    let dev = DevAddr::alloc(card, ByteSize(SLOT_BYTES as u64), MemoryType::Tensor)
-        .context("device buffer alloc")?;
+    let dev = DevAddr::alloc(
+        card,
+        scratchy_target_spyre_card::plan::AllocSlot::Scratch,
+        ByteSize(SLOT_BYTES as u64),
+        MemoryType::Tensor,
+    )
+    .context("device buffer alloc")?;
     let dev_composite = arc_from_dev(&dev)?;
     let pattern = pattern_bytes(SLOT_BYTES);
     pool.slot_mut(0)?.copy_from_slice(&pattern);
@@ -179,8 +184,13 @@ fn probe_body(card: &CardRuntime<'_>) -> Result<()> {
     );
 
     // --- 4. the validation set refuses before any DMA ---
-    let big = DevAddr::alloc(card, ByteSize((2 * SLOT_BYTES) as u64), MemoryType::Tensor)
-        .context("oversize device buffer alloc")?;
+    let big = DevAddr::alloc(
+        card,
+        scratchy_target_spyre_card::plan::AllocSlot::Scratch,
+        ByteSize((2 * SLOT_BYTES) as u64),
+        MemoryType::Tensor,
+    )
+    .context("oversize device buffer alloc")?;
     let big_composite = arc_from_dev(&big)?;
     match pool.enqueue_copy(&stream, 0, Some(big_composite.clone()), true) {
         Err(SharedHostPoolError::DeviceSizeExceedsSlot {

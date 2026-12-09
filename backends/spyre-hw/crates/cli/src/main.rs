@@ -49,6 +49,14 @@ use clap::{Parser, Subcommand};
 #[derive(Parser, Debug)]
 #[command(name = "spyre", version, about, long_about = None)]
 struct SpyreCli {
+    /// ⭐ THE SPYRE TARGET'S SR-IOV DOOR: serve on a virtual function instead of the physical
+    /// card. This binary's own flag — the shared `scratchy_cli` surface carries no VF door —
+    /// and the one runtime fact that selects the role, stated to the spyre worker's factory
+    /// before any command runs. The emulator has no SR-IOV: a `--vf` run on it is refused by
+    /// name at the factory, not silently served on a PF.
+    #[arg(long, global = true)]
+    vf: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -78,6 +86,10 @@ async fn main() -> anyhow::Result<()> {
     // Load .env file if present (before clap parses, so env vars are visible).
     dotenvy::dotenv().ok();
     let cli = SpyreCli::parse();
+    // The role door is stated before any command runs — the factory reads it once, at
+    // `create`, and everything below is generic over the role.
+    #[cfg(any(feature = "spyre-hw", feature = "spyre-emu"))]
+    scratchy_target_spyre_worker::spyre_worker::set_serve_on_vf(cli.vf);
     let r = match cli.command {
         Command::Shared(command) => scratchy_cli::run::<SpyreCli>(*command).await,
         #[cfg(feature = "spyre-hw")]

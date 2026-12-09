@@ -167,8 +167,8 @@ pub(crate) struct Chunk<'a> {
 /// the token; the card tier owes it — the prompt-final launch's read is deferred, its
 /// piece rides the executor's step queue, and the caller's output defers on the
 /// piece's cell. Nothing in this call waits on the card.
-pub(crate) fn run_request_step(
-    model: &mut Loaded,
+pub(crate) fn run_request_step<R: SessionRole>(
+    model: &mut Loaded<R>,
     req: &mut ReqState,
     // ⛔ THE TOKENS ARE READ AND WRITTEN THROUGH THE STORE, NOT THROUGH `req`. `InputBatch` is borrowed
     // live rather than snapshotted: a snapshot of a store is a COPY, and reading one taken upstream of

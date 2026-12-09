@@ -88,6 +88,12 @@ name = "fill_zero_probe"
 [[example]]
 name = "cards_all_gather"
 
+# Gate 3 — the VF transport's cross-rank exchange: two live VFs of one world, linked on the
+# ONE shared host window, per-message F-sends and replay-stamped waits through the submit
+# walk's own CB shape, byte-exact on both ranks over repeated rounds (the counter replay law).
+[[example]]
+name = "vf_transport_exchange"
+
 # The fp8 KV cache's card leg: the production write and paged attention programs at granite-8b's
 # geometry, ONE run separating the write from the read — the write's pool bytes against the
 # device's own `qfp8ch`, the read over that reference pool and over the write's, an fp16-pool

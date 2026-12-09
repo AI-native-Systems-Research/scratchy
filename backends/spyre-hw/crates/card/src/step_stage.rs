@@ -30,10 +30,9 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use crate::pinned::{WorldPinned, world_pinned};
-use crate::runtime::{CardRuntime, HwError, ReadSignal};
+use crate::pinned::{PinSource, WorldPinned, world_pinned};
+use crate::runtime::{CardSurface, HwError, ReadSignal};
 use crate::superdsc_exec::{SegIdx, StepPlaced};
-use flex_rs::iommu::PfIommuMapper;
 use flex_rs::pinned_host::Pinned;
 use ktir_superdsc::collective::{PerRank, Rank, Tp};
 use scratchy_target_spyre::bundle_code::{self as bundle, FlitOffset};
@@ -148,20 +147,20 @@ const ONE_PAGE: NonZeroUsize =
     };
 
 /// ⭐ THE STAGE'S SLOT — its bytes pinned on every card of the world ([`WorldPinned`]), and the
-/// cards' mappers it pins a grown buffer through. A growth makes the larger buffer and pins it
-/// on every card before the old one is dropped, so the slot is pinned on every card at every
+/// cards' pin sources it pins a grown buffer through. A growth makes the larger buffer and pins
+/// it on every card before the old one is dropped, so the slot is pinned on every card at every
 /// moment it exists.
 pub struct PinnedSlot<'a, T: Tp> {
     bytes: WorldPinned<'a, T>,
-    mappers: PerRank<T, Arc<PfIommuMapper<'a>>>,
+    pins: PerRank<T, Arc<dyn PinSource<'a> + 'a>>,
 }
 
 impl<'a, T: Tp> PinnedSlot<'a, T> {
-    /// A one-page slot pinned on the card each mapper maps for, rank by rank.
-    pub(crate) fn on(mappers: PerRank<T, Arc<PfIommuMapper<'a>>>) -> Result<Self, HwError> {
+    /// A one-page slot pinned on the card each source pins for, rank by rank.
+    pub(crate) fn on(pins: PerRank<T, Arc<dyn PinSource<'a> + 'a>>) -> Result<Self, HwError> {
         Ok(Self {
-            bytes: world_pinned(ONE_PAGE, &mappers)?,
-            mappers,
+            bytes: world_pinned(ONE_PAGE, &pins)?,
+            pins,
         })
     }
 }
@@ -177,7 +176,7 @@ impl<T: Tp> SlotStore for PinnedSlot<'_, T> {
     fn regrow(&mut self, len: NonZeroUsize) -> Result<(), HwError> {
         // The new buffer is pinned on every card before the assignment drops the old one (its
         // pins, then its pages): no card's pin is ever missing.
-        self.bytes = world_pinned(len, &self.mappers)?;
+        self.bytes = world_pinned(len, &self.pins)?;
         Ok(())
     }
 }
@@ -417,10 +416,10 @@ pub struct StepStage<'a, T: Tp> {
 
 impl<'a, T: Tp> StepStage<'a, T> {
     /// The stage over the world's cards, each slot pinned on every card.
-    pub fn new(cards: &PerRank<T, CardRuntime<'a, T>>) -> Result<Self, HwError> {
+    pub fn new<R: CardSurface<'a, T>>(cards: &PerRank<T, R>) -> Result<Self, HwError> {
         let slot = || -> Result<StageSlot<'a, T>, HwError> {
             Ok(StageSlot {
-                pack: StepPack::new(PinnedSlot::on(cards.map(|_, c| c.mapper().clone()))?),
+                pack: StepPack::new(PinnedSlot::on(cards.map(|_, c| c.pin_source()))?),
                 cards: PerRank::from_fn(SlotCard::new),
             })
         };

@@ -450,12 +450,22 @@ fn exchange(cards: &[CardRuntime<'_>], n: usize, mode: Mode) -> Result<()> {
                 .iter()
                 .map(|c| Stream::create(c).map_err(|e| anyhow!("create stream: {e}")))
                 .collect::<Result<_>>()?;
-            let waits = |me: usize| -> Vec<BatchedCb> {
+            // The waits state their landings too (the mint's own shape): peer
+            // `from`'s message `m` lands at the window placement its send
+            // states, read on THIS card's own segment — the same `half`
+            // layout the send's window end names.
+            let waits = |me: usize, s: &Side<'_, '_>| -> Vec<BatchedCb> {
                 (0..n)
                     .filter(|&from| from != me)
                     .flat_map(|from| {
                         (0..MSGS).map(move |m| BatchedCb::Wait {
                             sids: vec![Mode::sid(from, m)],
+                            landings: vec![RdmaEnd {
+                                base: s.half(from, m),
+                                segment: s.segment as u8,
+                                offset: 0,
+                            }],
+                            bytes: cap_msg,
                         })
                     })
                     .collect()
@@ -463,7 +473,12 @@ fn exchange(cards: &[CardRuntime<'_>], n: usize, mode: Mode) -> Result<()> {
             for (i, s) in sides.iter().enumerate() {
                 let mut sends = Vec::new();
                 let mut first_send = true;
+                let mut first_peer = true;
                 for k in (0..n).filter(|&k| k != i) {
+                    // the first peer's messages are their slots' row heads — the mint's own
+                    // law (`cb_plan::site_cbs`: every peer's list is the same slot
+                    // enumeration, so the first peer's are the heads)
+                    let row_head = std::mem::replace(&mut first_peer, false);
                     for m in 0..MSGS {
                         sends.push(BatchedCb::Send(RdmaSend {
                             sid: Mode::sid(i, m),
@@ -486,6 +501,7 @@ fn exchange(cards: &[CardRuntime<'_>], n: usize, mode: Mode) -> Result<()> {
                                     last: m == MSGS - 1,
                                 },
                             },
+                            row_head,
                             barrier: std::mem::replace(&mut first_send, false),
                         }));
                     }
@@ -501,7 +517,7 @@ fn exchange(cards: &[CardRuntime<'_>], n: usize, mode: Mode) -> Result<()> {
                     }
                     _ => {
                         let mut items = sends;
-                        items.extend(waits(i));
+                        items.extend(waits(i, s));
                         streams[i]
                             .submit_batch(&items, true, None)
                             .map_err(|e| anyhow!("card {i} batch ({} items): {e}", items.len()))?;
@@ -543,9 +559,9 @@ fn exchange(cards: &[CardRuntime<'_>], n: usize, mode: Mode) -> Result<()> {
                     );
                 }
                 println!("split2: submitting the waits (a hang here = the wait cannot consume)");
-                for (i, stream) in streams.iter().enumerate() {
-                    let items = waits(i);
-                    stream
+                for (i, s) in sides.iter().enumerate() {
+                    let items = waits(i, s);
+                    streams[i]
                         .submit_batch(&items, true, None)
                         .map_err(|e| anyhow!("card {i} waits ({} items): {e}", items.len()))?;
                 }

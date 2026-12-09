@@ -175,6 +175,7 @@ fn main() -> anyhow::Result<()> {
 fn rounds(card: &CardRuntime<'_>) -> anyhow::Result<()> {
     let addr = DevAddr::alloc(
         card,
+        scratchy_target_spyre_card::plan::AllocSlot::Scratch,
         flex_rs::address::ByteSize(SIZE_BYTES as u64),
         flex_rs::memory_region::MemoryType::Tensor,
     )

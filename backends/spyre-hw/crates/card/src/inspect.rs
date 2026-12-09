@@ -120,8 +120,14 @@ fn round_trips(runtime: &CardRuntime<'_, TpWorld<1>>) -> Result<(), ProbeRefusal
             why: e.to_string(),
         }
     };
-    let device =
-        DevAddr::alloc(runtime, ByteSize(PROBE_BYTES), MemoryType::Tensor).map_err(transfer(0))?;
+    // The probe's scratch is slotless (PF-concrete: it is `CardRuntime`, the card opened alone).
+    let device = DevAddr::alloc(
+        runtime,
+        crate::plan::AllocSlot::Scratch,
+        ByteSize(PROBE_BYTES),
+        MemoryType::Tensor,
+    )
+    .map_err(transfer(0))?;
     let stream = runtime.launches();
     let len = PROBE_BYTES as usize;
     // Page-aligned host buffers, as every one-time transfer's host side is ([`HostLead`]).

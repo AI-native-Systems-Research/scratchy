@@ -292,8 +292,8 @@ fn reference_pool(root: &Path, which: u32) -> Result<Vec<u8>> {
     let op = ktir_superdsc::emit::assemble_convert::<W1>(
         "qfp8ch_ref",
         "qfp8ch",
-        Extent::lit(POOL_ROWS),
-        Extent::lit(HD),
+        ktir_superdsc::extent::Extent::lit(POOL_ROWS),
+        ktir_superdsc::extent::Extent::lit(HD),
         &ktir_superdsc::emit::rb(&act_name(src), POOL_ROWS, HD),
         &ktir_superdsc::emit::rb_df(&act_name(dst), POOL_ROWS, HD, Df::Fp8),
         &mut sym,

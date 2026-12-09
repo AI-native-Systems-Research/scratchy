@@ -13,10 +13,12 @@
 //! - STREAM CREATION IS SERIALIZED — see the ⛔ doc on [`Stream::create`].
 //! - Session-lifetime device handles are leaked ON PURPOSE at their drop sites (`OpProg`/
 //!   `Executor` in [`crate::superdsc_exec`]) — see the ⛔ doc on [`DevAddr`].
-//! - No process-wide card: one [`CardRuntime`] per open card, over the real senlib scheduler, and
-//!   every stream and allocation names the `CardRuntime` it acts on.
-//! - ONE LAUNCH STREAM PER CARD, minted at bring-up ([`CardRuntime::launches`]) with the step
-//!   queue over it ([`CardRuntime::steps`]) — executors borrow it; the card's teardown drains it.
+//! - No process-wide card: one [`PfRuntime`] per open card, over the real senlib scheduler, and
+//!   every stream and allocation names the `PfRuntime` it acts on.
+//! - ONE LAUNCH STREAM PER CARD, minted at bring-up ([`PfRuntime::launches`]) with the step
+//!   queue over it ([`PfRuntime::steps`]) — executors borrow it; the card's teardown drains it.
+//! - THE STREAM SURFACE IS A ROLE TRAIT ([`CardStream`]): the doors the session code holds,
+//!   stated once, with [`Stream`] as the PF's pure-delegation implementation.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -51,23 +53,22 @@ pub use flex_rs::card_table::{CardTable, CardTableError, EnumeratedCard};
 // The claim is senlib-rs's ([`flex_rs::card_claim`]); the re-export keeps the
 // `runtime::ClaimRefusal` path every consumer already speaks.
 pub use flex_rs::card_claim::ClaimRefusal;
-use flex_rs::compute::{BootstrapOffset, ComputeParams, KernelName};
+use flex_rs::compute::{BootstrapOffset, ComputeParams, KernelName, WireStamp};
 use flex_rs::device_memory_allocator::DeviceMemoryAllocator;
 use flex_rs::dma::{
     DmaDirection, DmaParams, DmaPipelineShape, DmaShaping, FillParams, FillPattern, FillPipeline,
     HostVirtualAddress, IovaAddress,
 };
 use flex_rs::flex_config::DeviceKind;
-use flex_rs::iommu::PfIommuMapper;
+use flex_rs::iommu::{IommuMapping, PfIommuMapper};
 use flex_rs::memory_region::{DomainId, MemoryType};
 use flex_rs::numa::{CardCpus, PinError, PlacementError};
-use flex_rs::pinned_host::{HostPinError, Pinned, PinnedMut};
+use flex_rs::pinned_host::{CardPin, HostPinError, PinIova, Pinned, PinnedMut};
 use flex_rs::runtime::{RuntimeContext, RuntimeContextError};
 use flex_rs::scheduler::{
-    DeviceAddressResolver, FlexAllocatorAddressResolver, HardwareSubmit, QueueCapacitySource,
-    RdmaOperand, RdmaSendParams, SchedulerBackendConfig, SchedulerFactoryError,
-    SenlibHardwareSubmit, SenlibQueueCapacity, build_compute_cb, build_rdma_send_cb,
-    create_scheduler,
+    FlexAllocatorAddressResolver, HardwareSubmit, QueueCapacitySource, RdmaOperand, RdmaSendParams,
+    SchedulerBackendConfig, SchedulerFactoryError, SenlibHardwareSubmit, SenlibQueueCapacity,
+    TensorSegmentResolver, build_compute_cb, build_rdma_send_cb, create_scheduler,
 };
 use flex_rs::stream::{
     DeviceId, RuntimeStream, RuntimeStreamError, RuntimeStreamMode, RuntimeStreamPriority,
@@ -77,14 +78,13 @@ use flex_rs::topology::populate_domain_topology;
 use scratchy_target_spyre::host_buf::HostBufError;
 
 use crate::host_thread::CardHost;
-use crate::pinned::{HostLead, HostLeadMut};
-use crate::superdsc_exec::BootRings;
+use crate::pinned::{HostLead, HostLeadMut, HostPages, PinSource};
 
 /// ⭐ ONE OPEN SPYRE CARD AND THE FLEX RUNTIME DRIVING IT. Nothing card-scoped is process-global:
-/// every stream, allocation and capacity query goes through the `CardRuntime` it acts on, and a
+/// every stream, allocation and capacity query goes through the `PfRuntime` it acts on, and a
 /// process that drives several cards holds several (senlib serves them all in one process —
 /// nickm5 held 8 open and linked at once, 2026-11-06). A one-card process is the same code with
-/// one `CardRuntime`.
+/// one `PfRuntime`.
 ///
 /// Built in two phases over a card its owner opened ([`WorldCards::claim`] then
 /// [`WorldCards::build_all`]): the card BORROWED for `'a` — never cloned — its capacity read from
@@ -94,7 +94,7 @@ use crate::superdsc_exec::BootRings;
 /// submitter, capacity source, IOMMU mapper, scheduler, context) borrows the card with the same
 /// `'a`, so one card has one owner and the compiler — not a refcount — checks that nothing
 /// outlives it.
-pub struct CardRuntime<'a, T: ktir_superdsc::collective::Tp> {
+pub struct PfRuntime<'a, T: ktir_superdsc::collective::Tp> {
     card: &'a flex_rs::card::Card,
     /// ⭐ THE CPUS THIS CARD'S HOST THREADS RUN ON — its NUMA node's, read from sysfs at open
     /// (`flex_rs::numa`). Its response worker, its host thread and its bring-up thread each pin
@@ -107,7 +107,7 @@ pub struct CardRuntime<'a, T: ktir_superdsc::collective::Tp> {
     host: CardHost,
     memory: CardMemory,
     /// ⭐ THE CARD'S ONE IOMMU MAPPER — the scheduler's own, shared with every host buffer pinned
-    /// for this card ([`flex_rs::pinned_host::PinnedHost`]), so one table records
+    /// for this card ([`flex_rs::pinned_host::PinnedHost`], [`Stream::pin_h2d`]), so one table records
     /// every mapping the card holds.
     mapper: Arc<PfIommuMapper<'a>>,
     rt: Arc<RuntimeContext<'a>>,
@@ -132,22 +132,15 @@ pub struct CardRuntime<'a, T: ktir_superdsc::collective::Tp> {
     /// the lead's pick) — a peer's queue exists and stays empty, the same
     /// shape every card gets.
     steps: flex_rs::step::StepQueue<'a>,
-    /// ⭐ THE CARD'S BOOT RINGS — the pinned buffers every session's prepare streams its host
-    /// bytes through (`superdsc_exec`'s boot ring), pinned once here, at bring-up, through the
-    /// card's one mapper, as many as the world's share of the process's boot streams
-    /// ([`BootRings`]). A prepare holds one for its whole boot stream, so the prepares on one
-    /// card take turns of its rings: the card takes its streams' transfers in submission order
-    /// anyway, and a prepare's syncs wait behind no more streams than the card has rings.
-    boot_rings: BootRings<'a>,
     /// This card's p2p link, when it runs one rank of a sharded world — set once, by
     /// [`link_peers`]. A card's `XSEG` entries point at one window's slots, so the card holds at
     /// most one link for its life.
     link: std::sync::OnceLock<PeerLink<T>>,
 }
 
-impl<'a, T: ktir_superdsc::collective::Tp> fmt::Debug for CardRuntime<'a, T> {
+impl<'a, T: ktir_superdsc::collective::Tp> fmt::Debug for PfRuntime<'a, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CardRuntime")
+        f.debug_struct("PfRuntime")
             .field("pci", &self.card.pci())
             .field("cpus", &self.cpus)
             .field("memory", &self.memory)
@@ -155,7 +148,7 @@ impl<'a, T: ktir_superdsc::collective::Tp> fmt::Debug for CardRuntime<'a, T> {
     }
 }
 
-impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
+impl<'a, T: ktir_superdsc::collective::Tp> PfRuntime<'a, T> {
     /// Build one card's runtime over a card its owner already opened ([`WorldCards::claim`])
     /// — the card BORROWED for `'a`, its capacity read from the card.
     ///
@@ -200,7 +193,7 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
             FlexAllocator::new(init, topo, dma).map_err(BringUpError::AllocatorInit)?,
         ));
 
-        let addr_resolver: Arc<dyn DeviceAddressResolver> =
+        let addr_resolver: Arc<dyn TensorSegmentResolver> =
             Arc::new(FlexAllocatorAddressResolver::new(allocator.clone()));
         let hw: Arc<dyn HardwareSubmit + 'a> =
             Arc::new(SenlibHardwareSubmit::new(card, cpus.clone()));
@@ -235,7 +228,6 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
         )
         .map_err(BringUpError::LaunchStream)?;
         let steps = launches.step_queue().map_err(BringUpError::LaunchStream)?;
-        let boot_rings = BootRings::pin::<T>(&iommu_mapper).map_err(BringUpError::BootRing)?;
         Ok(Self {
             card,
             cpus,
@@ -245,15 +237,8 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
             rt,
             launches,
             steps,
-            boot_rings,
             link: std::sync::OnceLock::new(),
         })
-    }
-
-    /// ⭐ THE CARD'S BOOT RINGS — the turns a prepare's boot stream takes on this card (see the
-    /// field's ⭐ doc).
-    pub(crate) fn boot_rings(&self) -> &BootRings<'a> {
-        &self.boot_rings
     }
 
     /// The senlib card this runtime drives — borrowed for the card's own `'a`, not refcounted.
@@ -315,7 +300,7 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
 
     /// THE CARD'S REAL MEMORY CAPACITY, read from the card at [`Self::open`] — the one
     /// [`CardMemory`] constructor. A card that cannot report its capacity does not open, so a
-    /// caller holding a `CardRuntime` never has a capacity to guess.
+    /// caller holding a `PfRuntime` never has a capacity to guess.
     pub fn memory(&self) -> CardMemory {
         self.memory
     }
@@ -349,6 +334,437 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
     }
 }
 
+/// The alias the PF-concrete consumers name the PF runtime by — the worker's card types, the
+/// world bring-up ([`WorldCards`], [`ServeSpan`]), the PF-only doors ([`link_peers`],
+/// [`point_landing_slots`]) and the probes/examples. A consumer the VF proof must reach names
+/// [`CardSurface`] instead; this alias exists so those PF-concrete spellings keep meaning exactly
+/// [`PfRuntime`], never a role hidden behind one name. No parameter bounds: an alias's bounds
+/// are never enforced at its use sites, so stating one is noise the lint rightly rejects.
+pub type CardRuntime<'a, T> = PfRuntime<'a, T>;
+
+/// ⭐ 4b — A ROLE'S REPLAY IMAGE, as the submit door reads it: how many CBs the image carries.
+/// Scratchy's own image-bound — flex-rs's `CanvasPayload` sits on the role's BATCH types
+/// (`ComputeWireBatch` / `VfCanvasBatch`), not on the rendered images a session caches between
+/// steps, so this trait is the one statement of "an image is countable CBs" the replay player
+/// and the cache accounting read. The PF's image is
+/// `Arc<Vec<ControlBlockWire>>` ([`CardStream::Rendered`]).
+pub trait RenderedCanvas: Send + Sync + 'static {
+    /// The CBs the image carries.
+    fn num_cbs(&self) -> usize;
+}
+
+impl RenderedCanvas for Arc<Vec<ControlBlockWire>> {
+    fn num_cbs(&self) -> usize {
+        self.len()
+    }
+}
+
+/// ⭐ 4b — THE STREAM SURFACE EVERY ROLE SERVES: the doors the session code holds, stated once
+/// over the role's own stream type, exactly as [`CardSurface`] states the runtime's doors. The
+/// PF's implementation is [`Stream`], and every door of that implementation is PURE DELEGATION
+/// to the inherent method that already held the law — no body moves, no law is restated — so a
+/// role-generic consumer (`Executor` over `R: CardSurface<'a, T>`) compiles against
+/// `R::Stream` unchanged while the PF's behavior stays byte-for-byte what it was.
+///
+/// What is deliberately NOT here: the PF-only stream doors — [`Stream::create`] (the surface's
+/// [`CardSurface::create_stream`] mints it), [`Stream::step_queue`], [`Stream::drain_for_teardown`]
+/// — stay on the PF type or ride the surface, never a second statement of a door this trait
+/// already names.
+///
+/// ⭐ THE STEP-IMAGE DOOR IS ROWS, NOT ONE CANVAS ([`Self::submit_step_image`]): a role submits
+/// a step's image ROWS because that is the most a role can be promised to share — the PF
+/// concatenates them into one canvas and rings one doorbell; a role whose images cannot be
+/// concatenated (sealed per-record wire) submits them as consecutive pipelined submissions with
+/// the landing on the last. The EDEP1 lead law lives in the PF's implementation of that door,
+/// stated once there.
+pub trait CardStream<'a>: Send + Sync {
+    /// Wait for every submission this stream owes.
+    fn synchronize(&self) -> Result<(), HwError>;
+
+    /// The stream's sticky error state — see [`Stream::is_dead`]'s own law (the waiter's
+    /// dead-stream escape).
+    fn is_dead(&self) -> bool;
+
+    /// Async H2D of `src`, a page-aligned buffer's leading bytes, into `addr` — the lead-length
+    /// law is the door's own ([`Stream::h2d`]).
+    fn h2d(&self, src: HostLead<'_>, addr: &DevAddr) -> Result<(), HwError>;
+
+    /// Async D2H into `dst`, a page-aligned buffer's leading bytes, from the device window
+    /// `addr`.
+    fn d2h(&self, dst: HostLeadMut<'_>, addr: &DevAddr) -> Result<(), HwError>;
+
+    /// Device-side zero fill of `addr` — the card writes the pattern itself
+    /// ([`Stream::fill_zero`]).
+    fn fill_zero(&self, addr: &DevAddr) -> Result<(), HwError>;
+
+    /// The compute-pipeline H2D with the op's completion callback armed — the shadow-write
+    /// law's quiet point ([`Stream::h2d_on_compute_signaled`]). The window's host bytes are
+    /// LENT at its extent (`lend` — the step stage's slot); a role whose stream DMAs host
+    /// pointers unwraps them, the PF's pre-mapped iova rides the pin.
+    fn h2d_on_compute_signaled<'s>(
+        &self,
+        win: &ChunkWindow,
+        lend: impl FnOnce(usize) -> Pinned<'s>,
+    ) -> Result<ReadSignal, HwError>;
+
+    /// [`Self::h2d_on_compute_signaled`] with no landing of its own — a step's send that
+    /// another send FIFO-behind it on this stream lands for ([`Stream::h2d_on_compute`]).
+    fn h2d_on_compute<'s>(
+        &self,
+        win: &ChunkWindow,
+        lend: impl FnOnce(usize) -> Pinned<'s>,
+    ) -> Result<(), HwError>;
+
+    /// The compute-pipeline D2H with the op's completion callback armed — the read-scoped
+    /// drain's one park ([`Stream::d2h_on_compute_signaled`]). The window's host bytes are
+    /// LENT at its extent (`lend` — the read ring's slot); a role whose stream DMAs host
+    /// pointers unwraps them, the PF's pre-mapped iova rides the pin.
+    fn d2h_on_compute_signaled<'s>(
+        &self,
+        win: &ChunkWindow,
+        lend: impl FnOnce(usize) -> PinnedMut<'s>,
+    ) -> Result<ReadSignal, HwError>;
+
+    /// Submit a staged batch as ONE doorbell ([`Stream::submit_batch`]'s own law: a plain
+    /// compute batch takes the per-op door, a collective's batch is rendered and submitted as
+    /// wires with the leased tags stamped on).
+    fn submit_batch(
+        &self,
+        items: &[BatchedCb],
+        pipeline_barrier: bool,
+        land: Option<&ReadSignal>,
+    ) -> Result<(), HwError>;
+
+    /// Render the wire bytes of a staged batch WITHOUT submitting it — the image-render door
+    /// ([`Stream`'s PF body, moved here whole]): the same `build_compute_cb` /
+    /// `build_rdma_send_cb` the submit path runs, at caller-chosen tags, over the role's own
+    /// resolver. Nothing here rings a doorbell, leases a tag, or touches a queue: the images
+    /// are plain data until [`Self::submit_step_image`] submits them.
+    fn render_batch(&self, items: &[BatchedCb], first_tag: u32) -> Result<Self::Rendered, HwError>;
+
+    /// ⭐ SUBMIT ONE STEP'S IMAGE ROWS — the replay player's door. The rows are the step's
+    /// launch rows in walk order, each a [`Self::render_batch`] image; `pipeline_barrier` is
+    /// the OR of the step's per-row host fences; `land` is the `*_signaled` twin's hook on the
+    /// submission. The PF concatenates the rows into ONE canvas (stamping the EDEP1 lead law
+    /// on the first CB) and rings ONE doorbell; a role that cannot concatenate its images
+    /// submits them as consecutive pipelined submissions with the landing on the last. An
+    /// empty run of rows is the submit door's own empty-batch refusal, never a new check here.
+    fn submit_step_image<'r>(
+        &self,
+        rows: impl Iterator<Item = &'r Self::Rendered>,
+        pipeline_barrier: bool,
+        land: Option<&ReadSignal>,
+    ) -> Result<(), HwError>;
+
+    /// The role's replay image — what [`Self::render_batch`] produces and
+    /// [`Self::submit_step_image`] consumes. PF: `Arc<Vec<ControlBlockWire>>`.
+    type Rendered: RenderedCanvas;
+}
+
+/// ⭐ B4 — THE RUNTIME IS A ROLE TRAIT WITH TWO STRUCTS, NOT ONE STRUCT WITH A ROLE PARAMETER.
+///
+/// The `&'a Card` vs `&'a mut VfCard` asymmetry (a VF backend owns its card exclusively) breaks a
+/// uniform `PfRuntime<'a, R, T>`: the fields differ. So this trait states the ONE runtime surface
+/// scratchy's consumers hold, and each role implements it once — flex-rs's own `StreamRole`
+/// pattern (`flex_rs::stream`): [`PfRuntime`] is today's runtime over `RuntimeContext` +
+/// `FlexAllocator` + `create_scheduler`; a second role supplies its own placement and mapping
+/// without this trait naming PF types.
+///
+/// What is deliberately NOT here: the PF-only doors — [`PfRuntime::card`], [`PfRuntime::link`],
+/// [`PfRuntime::context`], [`PfRuntime::memory`] — stay on the PF type, and a consumer that
+/// needs one names [`PfRuntime`] (or the [`CardRuntime`] alias). The WORLD doors
+/// ([`Self::link_peers`]/[`Self::point_landing_slots`]) are the exception step 5 made: the
+/// worker's load body is role-generic and calls them, so they live on the surface with their
+/// laws in the PF impls and each role's impl stating its own world's fact — still never an
+/// enum arm refusing at runtime.
+///
+/// ⛔ A SURFACE OVER `'a` IS LIVE FOR `'a` (`where Self: 'a`), stated HERE and nowhere else. The
+/// trait's doors hand out `Self::Stream` borrows (streams over `'a`, [`CardStream`]) and pins
+/// out of `&self`, so a runtime that serves
+/// a surface for `'a` cannot die inside `'a` — and every consumer bound (`R: CardSurface<'a, T>`)
+/// inherits the fact instead of restating `R: 'a` at its own door.
+pub trait CardSurface<'a, T: ktir_superdsc::collective::Tp>: Send + Sync
+where
+    Self: 'a,
+{
+    /// The role's pre-mapped-H2D pin — the guard that owns the role's IOMMU mapping of a host
+    /// slice and borrows the bytes it pinned (PF: [`H2dPin`]), so the iova a window is sent from
+    /// and the host bytes it reads are derived from ONE value. Minted only by [`Self::pin_h2d`],
+    /// sent only by [`Self::send_pinned_window`].
+    type H2dPin<'p>
+    where
+        'a: 'p;
+
+    /// ⭐ THE ROLE THE RUNTIME SERVES — flex-rs's own [`flex_rs::stream::StreamRole`], so the
+    /// surface's step queue ([`Self::steps`]) is the role's queue type exactly as flex-rs
+    /// states it. PF: [`flex_rs::stream::Pf`].
+    type Role: flex_rs::stream::StreamRole;
+
+    /// ⭐ THE ROLE'S STREAM TYPE — the [`CardStream`] this surface's stream doors hand out
+    /// ([`Self::launches`], [`Self::create_stream`], [`Self::pin_h2d`]). PF: [`Stream`].
+    type Stream: CardStream<'a>;
+
+    /// ⭐ THE CARD'S ONE LAUNCH STREAM — every executor on this card borrows it to launch (the
+    /// field law on [`PfRuntime`]).
+    fn launches(&self) -> &Self::Stream;
+
+    /// ⭐ THE CARD'S STEP QUEUE — the landings of the steps submitted on the launch stream, in
+    /// submission order (the flex step door's own law), over the role's stream
+    /// ([`Self::Role`]).
+    fn steps(&self) -> &flex_rs::step::StepQueue<'a, Self::Role>;
+
+    /// The CPUs this card's host threads run on — its NUMA node's. A thread that drives this card
+    /// pins itself to them first.
+    fn cpus(&self) -> &CardCpus;
+
+    /// ⭐ THE CARD'S HOST — the persistent thread a per-rank fan-out runs this card's share on
+    /// when the card is a peer ([`crate::host_thread`]): a step's submit, a session's prepare.
+    /// Spawned the first time a fan-out lends it a job, so a lead card never has one. Each role's
+    /// runtime states its own; the thread is pinned to the card's NUMA node ([`Self::cpus`]) the
+    /// moment it spawns.
+    fn host(&self) -> &CardHost;
+
+    /// This card's key in the RB telemetry ring — the identity its hardware submitter records
+    /// completions under.
+    fn telemetry_key(&self) -> usize;
+
+    /// Tear this runtime down — the one-shot leak probe. BREAKS every live session on this card.
+    fn reset(&self) -> Result<(), HwError>;
+
+    /// ⭐ STOP THIS CARD'S HOST THREADS — the serve span's join-law door ([`ServeSpan`]'s Drop):
+    /// bounded drain, then force, so the span's scope joins threads that are already stopping,
+    /// never parked ones. PF: the vendor's teardown door ([`PfRuntime::shutdown`]); a role whose
+    /// threads end another way states its own stop here. NOT [`Self::reset`] — that is the
+    /// mid-process leak probe; this is teardown.
+    fn halt(&self);
+
+    /// ⭐ THE ROLE'S TENSOR CAPACITY, in bytes — the census's funding fact, or `None` on a role
+    /// that states no capacity number (its quota door is a refusal at allocation, not a total to
+    /// budget against; the VF's firmware answers Allocate with Grant-or-Refused and reports no
+    /// total). A census that reads `None` funds no optional residency — the role's own law.
+    fn tensor_capacity(&self) -> Option<u64>;
+
+    /// ⭐ THE WORLD DOOR: LINK A SHARDED WORLD'S CARDS — each card's base-address table gets
+    /// every peer's region-2 address, and every peer's route to it exists, before the entry that
+    /// names the address is installed ([`link_peers_pf`]'s law, which IS the PF impl). A role
+    /// with no peer link REFUSES BY NAME — the `seat()`/`Unlinked` precedent for the same
+    /// no-link fact. Only a sharded bundle reaches this door (a world of one bakes no window),
+    /// and a role that cannot serve a sharded world is refused at its own bring-up first.
+    fn link_peers(
+        &self,
+        peers: &PerRank<T, Self>,
+        window: RecvWindow<T>,
+    ) -> Result<(), AttachRefusal<T>>
+    where
+        Self: Sized;
+
+    /// ⭐ THE WORLD DOOR: POINT EVERY CARD'S LANDING SLOTS AT ITS RECEIVE WINDOW — the owner
+    /// session's, once its weight segment exists (the loader calls this on the card the owner
+    /// seats). The PF impl is the session-level law's body (each executor's slots, then the
+    /// one-address check); a role that serves a world of ONE states that world's fact here —
+    /// there are no slots to point, the PF body's own `!SHARDED` early-return's law.
+    fn point_landing_slots<'c>(
+        &self,
+        peers: &PerRank<T, Self>,
+        sess: &mut crate::sdsc_runner::SuperDscSession<'a, 'c, T, Self>,
+    ) -> anyhow::Result<()>
+    where
+        Self: Sized;
+
+    /// THE ALLOC DOOR — `nbytes` of device memory of the given [`MemoryType`], FOR the VA
+    /// segment slot `slot` (B8: the vendor's VF addressing law keys every allocation to the
+    /// segment its windows serve, so the door carries the slot and each role reads its own
+    /// placement law out of it — the PF's `FlexAllocator` ignores it, the VF's pools by it).
+    /// [`DevAddr::alloc`] is this door's free-fn spelling, so the law is stated once per role.
+    fn alloc(
+        &self,
+        slot: crate::plan::AllocSlot,
+        nbytes: ByteSize,
+        kind: MemoryType,
+    ) -> Result<DevAddr, HwError>;
+
+    /// The seat a session over `code` takes on this card —
+    /// [`crate::superdsc_exec::RankSeat::of`]'s law (stated once, there) over this role's link
+    /// fact. PF: the card's p2p link ([`PfRuntime::link`]); a role with no peer link seats a
+    /// world of one and refuses a sharded bundle by name.
+    fn seat(
+        &self,
+        code: &scratchy_target_spyre::bundle_code::BundleCode<'_, T>,
+    ) -> Result<crate::superdsc_exec::RankSeat<T>, crate::superdsc_exec::SeatRefusal<T>>;
+
+    /// A dedicated stream of this role's — [`Stream::create`]'s values on PF (Normal priority,
+    /// STRICT_ORDERING, untracked): the load stream a session's one-time uploads ride, drained
+    /// before the session's first step. NOT the launch stream ([`Self::launches`]).
+    fn create_stream(&self) -> Result<Self::Stream, HwError>;
+
+    /// ⭐ THE PRE-MAPPED H2D PIN DOOR — pin `src` on `stream` for pre-mapped sends, through the
+    /// role's own mapping (what `PfIommuMapper::new(card)` provides on PF; a second role supplies
+    /// its own). The guard that comes back owns the mapping and borrows the slice it pinned.
+    fn pin_h2d<'p>(
+        &self,
+        stream: &'p Self::Stream,
+        src: &'p [u8],
+    ) -> Result<Self::H2dPin<'p>, HwError>
+    where
+        'a: 'p;
+
+    /// Send byte range `range` of a pin's shadow into `window` — the pre-mapped transfer, from
+    /// the role's mapping (the pin's own [`H2dPin::send_window`] on PF).
+    fn send_pinned_window<'p>(
+        &self,
+        pin: &Self::H2dPin<'p>,
+        window: &DevAddr,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), HwError>
+    where
+        'a: 'p;
+
+    /// ⭐ THE ROLE'S PIN SOURCE — a cheap clonable handle that pins a whole host mapping on this
+    /// card, stating the iova the mapping gives each byte ([`PinSource`]'s own law, the role's
+    /// container behind it). The readback ring's slot, the step stage's slot, and the selftest's
+    /// pack pin through it — the bytes and their iova derive from one value, whatever container
+    /// this role's card maps through.
+    fn pin_source(&self) -> std::sync::Arc<dyn PinSource<'a> + 'a>;
+}
+
+impl<'a, T: ktir_superdsc::collective::Tp> CardSurface<'a, T> for PfRuntime<'a, T> {
+    type H2dPin<'p>
+        = H2dPin<'p, 'a>
+    where
+        'a: 'p;
+    type Role = flex_rs::stream::Pf;
+    type Stream = Stream<'a>;
+
+    fn launches(&self) -> &Stream<'a> {
+        PfRuntime::launches(self)
+    }
+
+    fn steps(&self) -> &flex_rs::step::StepQueue<'a> {
+        PfRuntime::steps(self)
+    }
+
+    fn cpus(&self) -> &CardCpus {
+        PfRuntime::cpus(self)
+    }
+
+    fn host(&self) -> &CardHost {
+        PfRuntime::host(self)
+    }
+
+    fn telemetry_key(&self) -> usize {
+        PfRuntime::telemetry_key(self)
+    }
+
+    fn reset(&self) -> Result<(), HwError> {
+        PfRuntime::reset(self)
+    }
+
+    fn halt(&self) {
+        PfRuntime::shutdown(self)
+    }
+
+    fn tensor_capacity(&self) -> Option<u64> {
+        Some(self.memory.tensor_capacity())
+    }
+
+    fn link_peers(
+        &self,
+        peers: &PerRank<T, Self>,
+        window: RecvWindow<T>,
+    ) -> Result<(), AttachRefusal<T>> {
+        link_peers_pf(peers, window)
+    }
+
+    fn point_landing_slots<'c>(
+        &self,
+        peers: &PerRank<T, Self>,
+        sess: &mut crate::sdsc_runner::SuperDscSession<'a, 'c, T, Self>,
+    ) -> anyhow::Result<()> {
+        point_landing_slots_pf(peers, sess)
+    }
+
+    /// The slot is IGNORED here by law: the PF's placement is the `FlexAllocator`'s, stated
+    /// once there (B8) — the door carries the slot for the roles whose addressing keys on it.
+    fn alloc(
+        &self,
+        _slot: crate::plan::AllocSlot,
+        nbytes: ByteSize,
+        kind: MemoryType,
+    ) -> Result<DevAddr, HwError> {
+        let directive = AllocationDirective::new(
+            flex_rs::domain::PlacementPolicy::Bind,
+            vec![DomainId(0)],
+            None,
+            kind,
+        )
+        .map_err(|e| HwError::Alloc(AllocError::Directive(e)))?;
+        let allocator = self
+            .rt
+            .get_allocator()
+            .map_err(|e| HwError::Alloc(AllocError::Context(e)))?;
+        let mut guard = allocator.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .allocate(nbytes, &directive)
+            .map(|a| DevAddr(Arc::new(a)))
+            .map_err(|e| HwError::Alloc(AllocError::Allocator(e)))
+    }
+
+    fn seat(
+        &self,
+        code: &scratchy_target_spyre::bundle_code::BundleCode<'_, T>,
+    ) -> Result<crate::superdsc_exec::RankSeat<T>, crate::superdsc_exec::SeatRefusal<T>> {
+        crate::superdsc_exec::RankSeat::of(code, self.link.get())
+    }
+
+    fn create_stream(&self) -> Result<Stream<'a>, HwError> {
+        Stream::create(self)
+    }
+
+    fn pin_h2d<'p>(
+        &self,
+        stream: &'p Stream<'a>,
+        src: &'p [u8],
+    ) -> Result<Self::H2dPin<'p>, HwError>
+    where
+        'a: 'p,
+    {
+        // One mapper per pin, where prepare held one per prepare: the mapper is its page size and
+        // a table (`PfIommuMapper::new`), and every mapping the door mints carries its own
+        // `Arc<PfIommuMapper>` and unpins through it — so the pins and unpins are the same pins
+        // and unpins, each owning its table entry instead of sharing prepare's.
+        let mapper = PfIommuMapper::new(self.card);
+        stream.pin_h2d(&mapper, src)
+    }
+
+    fn send_pinned_window<'p>(
+        &self,
+        pin: &Self::H2dPin<'p>,
+        window: &DevAddr,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), HwError>
+    where
+        'a: 'p,
+    {
+        pin.send_window(window, range)
+    }
+
+    fn pin_source(&self) -> std::sync::Arc<dyn PinSource<'a> + 'a> {
+        Arc::new(PfPinSource(Arc::clone(self.mapper())))
+    }
+}
+
+/// The PF's pin source — the runtime's own one IOMMU mapper ([`PfRuntime::mapper`]), cloned
+/// cheap exactly as the stage's slots always held it.
+struct PfPinSource<'a>(Arc<PfIommuMapper<'a>>);
+
+impl<'a> PinSource<'a> for PfPinSource<'a> {
+    fn pin(&self, buf: &HostPages) -> Result<Box<dyn PinIova + Send + Sync + 'a>, HwError> {
+        Ok(Box::new(
+            CardPin::of(&self.0, buf).map_err(HwError::HostPin)?,
+        ))
+    }
+}
+
 /// `flex::PROG_OFFSET_BASE` — the device VA base every `job_bin_ptr` is rebased by at launch.
 pub fn prog_offset_base() -> u64 {
     flex_rs::compute::PROG_OFFSET_BASE.0
@@ -370,7 +786,7 @@ pub fn prog_offset_base() -> u64 {
 /// `flex_senlib_device_memory_size()` and a `u64` written `8 * 1024 * 1024 * 1024` are the same
 /// type. So they are not the same type any more.
 ///
-/// The private field is the whole guard: [`CardRuntime::build`] is the ONLY constructor in the
+/// The private field is the whole guard: [`PfRuntime::build`] is the ONLY constructor in the
 /// crate, and it can only answer from `DeviceHandle::GetDmpaSize()`. A future literal cannot be
 /// spent where a `CardMemory` is demanded — `8 * 1024 * 1024 * 1024` does not typecheck as one — so
 /// re-introducing a hardcoded KV budget is a BUILD ERROR, not a silently mis-sized pool. That is the
@@ -406,7 +822,7 @@ impl CardMemory {
     /// the two quantities an allocation actually has to fit.
     ///
     /// Deliberately not `From<u64>`/`new`: the value leaves this type freely, but nothing outside
-    /// [`CardRuntime::build`] can put one IN.
+    /// [`PfRuntime::build`] can put one IN.
     pub const fn bytes(self) -> u64 {
         self.0
     }
@@ -478,17 +894,97 @@ pub enum HwError {
     /// `RuntimeContext::reset` refused.
     Reset(RuntimeContextError),
     /// Rendering compute-CB wire images OFF the submit path refused — the CB
-    /// encoder cannot express an operand ([`Stream::render_batch`]).
+    /// encoder cannot express an operand ([`CardStream::render_batch`]).
     /// Never a submission: nothing was sent to the device.
     CbRender(SchedulerError),
-    /// Pinning host memory for a pre-mapped transfer
-    /// ([`PinnedHost`](flex_rs::pinned_host::PinnedHost)) was refused — by the
+    /// Pinning host memory for a pre-mapped transfer ([`Stream::pin_h2d`],
+    /// [`PinnedHost`](flex_rs::pinned_host::PinnedHost)) was refused — by the
     /// card's mapper, or because the pin does not cover the buffer. Never a
     /// submission: nothing was sent on any stream.
     HostPin(HostPinError),
+    /// A pre-mapped transfer ([`H2dPin::send_window`], the pinned compute
+    /// doors) was refused before submission — the window is not one chunk, or
+    /// the host slice is not exactly the window's extent.
+    Premapped(PremappedRefusal),
     /// The host buffer a pinned transfer needs could not be mapped
     /// ([`crate::pinned`]'s constructors). Never a submission.
     HostBuf(HostBufError),
+    /// A VF-door scheduler refusal — the flex-rs VF backend's own named errors
+    /// (`VfBackend::new`'s firmware facts, `compute_pair`'s placement laws), boxed as the
+    /// scheduler's error. Never a PF door.
+    Vf(SchedulerError),
+    /// A collective's P2P control block reached a role whose stream cannot carry it:
+    /// flex-rs's own law — `StreamRole::P2p` is `Unported` for the VF, so its stream has no
+    /// P2P launch doors. Refused at the render door, never submitted.
+    P2pUnported,
+    /// A collective's send/wait reached the VF render door before the world's VFs were linked
+    /// ([`CardSurface::link_peers`]) — the transport's one fact, the shared host window, does
+    /// not exist yet. Refused at the render door, never submitted.
+    P2pUnlinked,
+}
+
+/// Why a pre-mapped transfer was refused before submission ([`HwError::Premapped`]):
+/// the facts the pre-mapped recipe states about the transfer it is handed — the
+/// device window resolves one chunk, the host slice is exactly that window's
+/// extent, and the byte range is inside the pinned buffer.
+#[derive(Debug)]
+pub enum PremappedRefusal {
+    /// The window spans more than one chunk. The pre-mapped recipe resolves one
+    /// chunk per transfer (the pool's `copyRaw` law); a caller walking a
+    /// multi-chunk region must cut it with [`DevAddr::windows`] first.
+    NotOneChunk { chunks: usize },
+    /// The host slice's length is not the window's extent. The transfer length
+    /// is the window's total size — the pin's iova maps the slice exactly, so
+    /// any other length would DMA pages the mapping does not own.
+    LengthMismatch { len: u64, window: u64 },
+    /// The byte range is not inside the pinned shadow: the window walk and the
+    /// shadow disagree about the transfer's extent, so the host side and the
+    /// iova side of the transfer would not be the same bytes.
+    RangeOutsideShadow { start: u64, end: u64, shadow: u64 },
+}
+
+impl fmt::Display for PremappedRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotOneChunk { chunks } => write!(
+                f,
+                "refused before submission: the device window spans {chunks} chunks and the \
+                 pre-mapped recipe resolves one — cut the region into single-chunk windows with \
+                 DevAddr::windows"
+            ),
+            Self::LengthMismatch { len, window } => write!(
+                f,
+                "refused before submission: the {len} B host slice is not the {window} B window — \
+                 the pre-mapped transfer length is the window's extent, the span its iova maps"
+            ),
+            Self::RangeOutsideShadow { start, end, shadow } => write!(
+                f,
+                "refused before submission: byte range {start}..{end} is outside the {shadow} B \
+                 pinned shadow — the window walk and the shadow disagree about the transfer's \
+                 extent"
+            ),
+        }
+    }
+}
+
+/// The pre-mapped pairing [`H2dPin::send_window`] demands of its (slice, window)
+/// pair, stated apart from the door so it is checkable without a card: the window
+/// resolves one chunk, and the slice is exactly that window's extent. Everything
+/// past this check needs a live stream; the check itself is a fact about the pair.
+pub(crate) fn premapped_pairing(bytes: &[u8], addr: &DevAddr) -> Result<(), PremappedRefusal> {
+    if !addr.is_single_chunk() {
+        return Err(PremappedRefusal::NotOneChunk {
+            chunks: addr.0.chunks().len(),
+        });
+    }
+    let window = addr.total_size();
+    if bytes.len() as u64 != window.as_u64() {
+        return Err(PremappedRefusal::LengthMismatch {
+            len: bytes.len() as u64,
+            window: window.as_u64(),
+        });
+    }
+    Ok(())
 }
 
 impl fmt::Display for HwError {
@@ -511,7 +1007,21 @@ impl fmt::Display for HwError {
             Self::Reset(e) => write!(f, "{e}"),
             Self::CbRender(e) => write!(f, "CB image render (no submission): {e}"),
             Self::HostPin(e) => write!(f, "{e}"),
+            Self::Premapped(e) => write!(f, "{e}"),
             Self::HostBuf(e) => write!(f, "{e}"),
+            Self::Vf(e) => write!(f, "VF door: {e}"),
+            Self::P2pUnported => write!(
+                f,
+                "a collective's P2P control block reached a VF stream — P2P is unported on the \
+                 VF role (flex-rs's `StreamRole::P2p` is `Unported`); refused at render, never \
+                 submitted"
+            ),
+            Self::P2pUnlinked => write!(
+                f,
+                "a collective's send/wait reached the VF render door before the world's VFs were \
+                 linked (`link_peers`) — the shared host window does not exist yet; refused at \
+                 render, never submitted"
+            ),
         }
     }
 }
@@ -604,7 +1114,7 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
     /// serve span), joined in rank order.
     ///
     /// `scope` is the SERVE SPAN's scope — the one `create_scheduler` parks each card's
-    /// completion threads on (see [`CardRuntime::build`]), so it must outlive every runtime
+    /// completion threads on (see [`PfRuntime::build`]), so it must outlive every runtime
     /// built here.
     ///
     /// # Errors
@@ -612,14 +1122,14 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
     pub fn build_all<'a, 'scope>(
         &'a self,
         scope: &'scope std::thread::Scope<'scope, '_>,
-    ) -> Result<PerRank<T, CardRuntime<'a, T>>, String>
+    ) -> Result<PerRank<T, PfRuntime<'a, T>>, String>
     where
         'a: 'scope,
     {
         std::thread::scope(|build| {
             let handles = PerRank::<T, _>::from_fn(|r| {
                 let card = self.cards.get(r);
-                build.spawn(move || CardRuntime::build(card, scope))
+                build.spawn(move || PfRuntime::build(card, scope))
             });
             handles.try_map_into(|r, h| {
                 h.join()
@@ -667,14 +1177,7 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
             "the serve-span host returns the build result before it parks, or dies with \
                      the worker — neither leaves the channel silently empty",
         );
-        SpanBuild {
-            built,
-            span: ServeSpan {
-                release: Some(release_tx),
-                host: Some(host),
-                runtimes: None,
-            },
-        }
+        (ServeSpan::parked(release_tx, host), built)
     }
 
     /// One line naming every rank's card — the world's card set, for the log.
@@ -722,72 +1225,83 @@ fn open_card(index: u32, pci: &str) -> Result<OpenCard, BringUpError> {
     Ok(OpenCard { index, card })
 }
 
-/// What [`WorldCards::build_on_serve_span`] returns: the world's runtimes (or the first rank's
-/// build failure, named), and the span hosting every card's completion threads.
-///
-/// ⭐ THE RUNTIMES DROP BEFORE THE SPAN — a struct drops its fields in declaration order, so a
-/// `SpanBuild` dropped whole (a load step failing before its owner takes it apart) drops the
-/// runtimes first, their completion threads see their scheduler references go and exit, and
-/// only then does the span's [`Drop`] join the hosting thread. Span first, the join would wait
-/// on completion threads whose runtimes were still alive behind it: a hang, never an error.
-pub struct SpanBuild<T: ktir_superdsc::collective::Tp> {
-    pub built: Result<PerRank<T, CardRuntime<'static, T>>, String>,
-    pub span: ServeSpan<T>,
-}
+/// The pair a serve-span build returns: the span hosting every card's host threads, and the
+/// world's runtimes (or the first rank's build failure, named). Role-generic with the PF as the
+/// default — the PF's [`WorldCards::build_on_serve_span`] and the VF's
+/// [`crate::vf::build_on_serve_span`] both end in this shape, the one the worker's join consumes.
+pub type SpanBuild<T, R = PfRuntime<'static, T>> = (ServeSpan<T, R>, Result<PerRank<T, R>, String>);
 
-/// ⭐ THE WORKER'S SERVE SPAN — the one `thread::scope` that hosts every card's completion
-/// threads. A worker driven by the shared engine (`Box<dyn Worker>`, held for the process) has
-/// no frame of its own to run a scope in: the engine calls in from its own threads. So the serve
-/// span lives HERE, on a dedicated hosting thread whose body IS the scope:
-/// [`WorldCards::build_on_serve_span`] builds the runtimes nested inside it (per-rank
-/// construction threads, each pinned to its card's node), the built runtimes — whose data
-/// borrows only the leaked cards, never the scope — return over a channel, and the thread parks
-/// for the span. Only the completion THREADS live in the scope; that is why the runtimes may
-/// outlive the frame that built them.
+/// ⭐ THE WORKER'S SERVE SPAN — the one `thread::scope` that hosts every card's host threads
+/// (the PF's completion threads, a VF's feeder). A worker driven by the shared engine
+/// (`Box<dyn Worker>`, held for the process) has no frame of its own to run a scope in: the
+/// engine calls in from its own threads. So the serve span lives HERE, on a dedicated hosting
+/// thread whose body IS the scope: [`WorldCards::build_on_serve_span`] (PF) and
+/// [`crate::vf::build_on_serve_span`] (VF) build the runtimes nested inside it, the built
+/// runtimes — whose data borrows only the leaked cards and regions, never the scope — return
+/// over a channel, and the thread parks for the span. Only those THREADS live in the scope;
+/// that is why the runtimes may outlive the frame that built them.
 ///
 /// Dropping this handle ends the span, in order:
 ///
-/// 1. **The join law.** Every card's completion thread is STOPPED first
-///    ([`CardRuntime::shutdown`] — the vendor's bounded-drain door), so the scope's own join
-///    at exit drains threads that are already stopping, never parked ones. Ranks stop in rank
-///    order; each stop is bounded by the door's own 5 s drain + force law.
+/// 1. **The join law.** Every card's host thread is STOPPED first
+///    ([`CardSurface::halt`] — the PF's vendor bounded-drain door, the VF's feeder stop), so
+///    the scope's own join at exit drains threads that are already stopping, never parked
+///    ones. Ranks stop in rank order; each stop is bounded by its own door's drain + force law.
 /// 2. **The every-path release.** [`Drop`] IS the release — it runs on every path after the
 ///    runtimes were built (a failed later load step, a worker dropped without serving, a panic
 ///    unwind), not only happy teardown. A span whose build FAILED releases the same way: its
-///    runtimes were already dropped with the error, their completion threads saw their scheduler
+///    runtimes were already dropped with the error, their host threads saw their scheduler
 ///    references go, and the hosting thread's park returned when this handle's sender dropped.
 /// 3. **The channel-drop law.** If the worker dies before the build result is taken, the
-///    hosting thread's send fails — the send itself DROPS the runtimes, so their completion
-///    threads exit — and the park below it returns immediately (the release sender died with
-///    the handle). No deadlock, no stranded thread.
-pub struct ServeSpan<T: ktir_superdsc::collective::Tp> {
+///    hosting thread's send fails — the send itself DROPS the runtimes, so their host threads
+///    exit — and the park below it returns immediately (the release sender died with the
+///    handle). No deadlock, no stranded thread.
+pub struct ServeSpan<
+    T: ktir_superdsc::collective::Tp,
+    R: CardSurface<'static, T> = PfRuntime<'static, T>,
+> {
     /// The hosting thread's release signal — `send(())` ends the park, the scope closes, the
-    /// completion threads join. `None` only inside [`Drop`], which takes it.
+    /// hosted threads join. `None` only inside [`Drop`], which takes it.
     release: Option<std::sync::mpsc::Sender<()>>,
     /// The hosting thread — joined in [`Drop`] after the release, so its scope (and the join it
     /// performs) is finished before the drop returns.
     host: Option<std::thread::JoinHandle<()>>,
-    /// The LEAKED runtimes whose completion threads this span hosts — adopted once the caller
-    /// has leaked them, shut down in rank order at [`Drop`] before the hosting thread is
+    /// The LEAKED runtimes whose host threads this span hosts — adopted once the caller
+    /// has leaked them, halted in rank order at [`Drop`] before the hosting thread is
     /// released. `None` when the build failed (nothing was leaked; nothing to stop).
-    runtimes: Option<&'static PerRank<T, CardRuntime<'static, T>>>,
+    runtimes: Option<&'static PerRank<T, R>>,
 }
 
-impl<T: ktir_superdsc::collective::Tp> ServeSpan<T> {
+impl<T: ktir_superdsc::collective::Tp, R: CardSurface<'static, T>> ServeSpan<T, R> {
     /// Adopt the leaked runtimes this span hosts — the one mint, called once by the owner that
-    /// leaked them. Their completion threads are stopped at [`Drop`], before the span releases.
-    pub fn adopt(&mut self, runtimes: &'static PerRank<T, CardRuntime<'static, T>>) {
+    /// leaked them. Their host threads are stopped at [`Drop`], before the span releases.
+    pub fn adopt(&mut self, runtimes: &'static PerRank<T, R>) {
         self.runtimes = Some(runtimes);
+    }
+
+    /// The span over an ALREADY-PARKED host — the two builders' one mint (the PF's
+    /// [`WorldCards::build_on_serve_span`], the VF's [`crate::vf::build_on_serve_span`]):
+    /// the hosting thread is parked on `release`, `host` is its handle, and no runtimes
+    /// are adopted yet (the caller leaks and adopts them at its join).
+    pub(crate) fn parked(
+        release: std::sync::mpsc::Sender<()>,
+        host: std::thread::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            release: Some(release),
+            host: Some(host),
+            runtimes: None,
+        }
     }
 }
 
-impl<T: ktir_superdsc::collective::Tp> Drop for ServeSpan<T> {
+impl<T: ktir_superdsc::collective::Tp, R: CardSurface<'static, T>> Drop for ServeSpan<T, R> {
     fn drop(&mut self) {
-        // The join law: stop every card's completion thread BEFORE the hosting thread is
+        // The join law: stop every card's host thread BEFORE the hosting thread is
         // released, so the scope's join drains already-stopping threads.
         if let Some(runtimes) = self.runtimes.take() {
             for (_, card) in runtimes.iter() {
-                card.shutdown();
+                card.halt();
             }
         }
         // The every-path release: this runs however the worker got here. The send errors when
@@ -885,12 +1399,10 @@ pub enum BringUpError {
     Placement(PlacementError),
     /// The bring-up thread could not be run on the card's NUMA node.
     Pin(PinError),
-    /// The card's ONE LAUNCH STREAM ([`CardRuntime::launches`]) could not be
+    /// The card's ONE LAUNCH STREAM ([`PfRuntime::launches`]) could not be
     /// created — a card that cannot open its launch stream does not open at
     /// all, so no executor is ever left to mint its own.
     LaunchStream(HwError),
-    /// The card's boot rings ([`CardRuntime::boot_rings`]) could not be mapped or pinned.
-    BootRing(HwError),
 }
 
 impl fmt::Display for BringUpError {
@@ -903,7 +1415,6 @@ impl fmt::Display for BringUpError {
             Self::Placement(e) => write!(f, "card NUMA placement: {e}"),
             Self::Pin(e) => write!(f, "bring-up thread: {e}"),
             Self::LaunchStream(e) => write!(f, "card launch stream: {e}"),
-            Self::BootRing(e) => write!(f, "card boot ring: {e}"),
         }
     }
 }
@@ -920,6 +1431,11 @@ pub enum AllocError {
     Allocator(FlexAllocatorError),
     /// A `Bind` placement came back as other than the one chunk it is.
     NotOneChunk { chunks: usize },
+    /// The VF's alloc door refused — the region table's own law (B8): its regions are keyed
+    /// by the plan's allocation keys and sized at open from the plan prepare walks, so each
+    /// refusal names which of those two facts the allocation contradicted. See
+    /// [`VfRegionRefusal`].
+    VfRegion(VfRegionRefusal),
 }
 
 impl fmt::Display for AllocError {
@@ -934,6 +1450,88 @@ impl fmt::Display for AllocError {
                     "a bound allocation came back as {chunks} chunk(s), not one"
                 )
             }
+            Self::VfRegion(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// Why the VF's alloc door refused — the facts [`AllocError::VfRegion`] names. The
+/// backstop class: the open sizes its regions from the plan's own entries
+/// ([`crate::plan::DevicePlan::entries`]) and hands the pool each entry's placement, and
+/// prepare walks the same constructor, so a refusal here is a plan/open disagreement,
+/// never a tuning fact.
+#[derive(Debug)]
+pub enum VfRegionRefusal {
+    /// A slotless allocation (a probe's scratch): the VF's regions are placed by the
+    /// plan's slots — there is no placement for a slotless allocation, and the refusal
+    /// says so rather than picking one.
+    Slotless,
+    /// The slot's allocation has no placement left — the open handed the pool one
+    /// placement per plan entry at this slot and cover, and the walk asked for one
+    /// more: the open and the plan disagree.
+    Unassigned {
+        slot: crate::plan::AllocSlot,
+        asked: u64,
+    },
+    /// The placement's region cannot hold the allocation: `cursor..cursor + asked` runs
+    /// past the `len` bytes the region was opened with — the open and the plan disagree.
+    Exhausted {
+        slot: crate::plan::AllocSlot,
+        cursor: u64,
+        asked: u64,
+        len: u64,
+    },
+    /// An entry's cover is past the translation length field's maximum (2^27 flits): one
+    /// VF region cannot hold it, and no packing can split a plan entry — the entry must
+    /// be smaller (the PF's own answer to an allocation this large is the banks).
+    TooLarge {
+        slot: crate::plan::AllocSlot,
+        flits: u64,
+    },
+    /// The plans' packing demands more regions than the activation protocol can name:
+    /// an allocation index must be [1..16] (`xlat_activate_message_sbf.hpp`), sixteen
+    /// live allocations per VF — the whole index space, confirmed by the firmware's own
+    /// door (a seventeenth Allocate is answered with Retry).
+    TooManyRegions { regions: usize },
+}
+
+impl fmt::Display for VfRegionRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Slotless => write!(
+                f,
+                "a slotless allocation has no VF region — the VF's regions are placed \
+                 by the plan's slots"
+            ),
+            Self::Unassigned { slot, asked } => write!(
+                f,
+                "{slot}'s allocation of {asked} B has no VF placement left — the open \
+                 and the plan disagree"
+            ),
+            Self::Exhausted {
+                slot,
+                cursor,
+                asked,
+                len,
+            } => write!(
+                f,
+                "{slot}'s VF region is exhausted: {cursor}..{} B asked of \
+                 {len} B (the open and the plan disagree)",
+                cursor + asked
+            ),
+            Self::TooLarge { slot, flits } => write!(
+                f,
+                "{slot}'s entry covers {flits} flits, past the translation length \
+                 field's 2^27-flit maximum — one VF region cannot hold it, and no \
+                 packing can split a plan entry"
+            ),
+            Self::TooManyRegions { regions } => write!(
+                f,
+                "the plans' packing demands {regions} regions, past the activation \
+                 protocol's sixteen-allocation index space ([1..16], \
+                 xlat_activate_message_sbf.hpp) — the firmware answers a seventeenth \
+                 live Allocate with Retry"
+            ),
         }
     }
 }
@@ -992,7 +1590,7 @@ impl ReadSignal {
     }
 
     /// ⭐ THE QUEUE-ARM FORM — the landing's own `Arc`, for arming a card's step queue
-    /// ([`CardRuntime::steps`]). The queue holds landings by `Arc` and parks the oldest at its
+    /// ([`PfRuntime::steps`]). The queue holds landings by `Arc` and parks the oldest at its
     /// drain; this is the SAME latch the finish half parks, handed to the one cadence that
     /// drains landings in submission order — not a second completion form, and not a waiter:
     /// the queue's drain and the read's finish are the same thread, one after the other.
@@ -1010,7 +1608,7 @@ impl ReadSignal {
     /// outlives the call site by the caller's own laws (the ring slot's
     /// index, the shadow's seat ownership). The waiter parks on the same
     /// pair the callback fires, with no intermediary state to agree on.
-    fn arm(&self) -> UserCallback {
+    pub(crate) fn arm(&self) -> UserCallback {
         self.landing.callback()
     }
 
@@ -1074,7 +1672,7 @@ impl<'a> Stream<'a> {
     /// Compute address sets would cross-edge concurrent sessions sharing resident weights into
     /// full serialization. Delegates to [`Self::create_with`].
     pub fn create<T: ktir_superdsc::collective::Tp>(
-        card: &CardRuntime<'a, T>,
+        card: &PfRuntime<'a, T>,
     ) -> Result<Stream<'a>, HwError> {
         Self::create_with(
             card,
@@ -1093,7 +1691,7 @@ impl<'a> Stream<'a> {
     /// `OP_ORDERING` streams whose cross-stream ordering the tracker carries instead of a
     /// host-side lock; see `examples/hazard_concurrency.rs`, the #546 concurrency leg.
     pub fn create_with<T: ktir_superdsc::collective::Tp>(
-        card: &CardRuntime<'a, T>,
+        card: &PfRuntime<'a, T>,
         priority: RuntimeStreamPriority,
         mode: RuntimeStreamMode,
         track_hazards: bool,
@@ -1102,9 +1700,9 @@ impl<'a> Stream<'a> {
     }
 
     /// The one creation body behind every stream door, over a context the
-    /// caller already holds — factored out so [`CardRuntime::build`] can
+    /// caller already holds — factored out so [`PfRuntime::build`] can
     /// mint the card's launch stream from its own freshly built context
-    /// without going through a `CardRuntime` that does not exist yet.
+    /// without going through a `PfRuntime` that does not exist yet.
     /// Carries the ⛔ serialization law's lock (see the doc above): every
     /// stream creation in the process, the launch stream's included, is one
     /// at a time.
@@ -1125,7 +1723,7 @@ impl<'a> Stream<'a> {
 
     /// ⭐ THE STEP QUEUE OVER THIS STREAM — the flex step door's landings,
     /// in this stream's submission order. Minted once per card, over the
-    /// card's launch stream ([`CardRuntime::steps`]); a stream handle cannot
+    /// card's launch stream ([`PfRuntime::steps`]); a stream handle cannot
     /// outlive the queue it minted, so the queue borrows nothing the stream
     /// does not already hold.
     pub fn step_queue(&self) -> Result<flex_rs::step::StepQueue<'a>, HwError> {
@@ -1199,17 +1797,7 @@ impl<'a> Stream<'a> {
     /// costs a fraction of that — `fill_zero_probe` measures the real rate on
     /// the card it runs on.
     pub fn fill_zero(&self, addr: &DevAddr) -> Result<(), HwError> {
-        let stream = self.live()?;
-        // `FillParams::new` takes the caller's size verbatim (the C++ member-init
-        // list has no validation), so the window's own extent is the byte count —
-        // the same pairing `h2d` gets from a slice's length.
-        let params = FillParams::new(
-            addr.0.clone(),
-            addr.total_size(),
-            FillPattern(0),
-            FillPipeline::Dmai,
-        );
-        stream.launch_fill(params).map_err(HwError::Stream)
+        fill_on_stream(&self.live()?, addr)
     }
 
     /// ⭐ A STEP'S H2D: PRE-MAPPED, ON THE COMPUTE PIPELINE, ITS LANDING ARMED.
@@ -1325,8 +1913,9 @@ impl<'a> Stream<'a> {
     /// sends ([`Self::h2d_on_compute_shaped`]): the slice-length law and the
     /// `DmaParams` construction, parameterized by the shaping the door names
     /// and the per-op completion hook (`None` leaves the op silent, the doors'
-    /// behavior before #32). One body, so a new guard cannot land on one
-    /// door's shape and skip the others.
+    /// behavior before #32). One body — [`h2d_on_stream`], the free fn both
+    /// roles' streams submit — so a new guard cannot land on one door's shape
+    /// and skip the others.
     fn h2d_shaped(
         &self,
         bytes: &[u8],
@@ -1334,32 +1923,35 @@ impl<'a> Stream<'a> {
         shaping: DmaShaping,
         signal: Option<&ReadSignal>,
     ) -> Result<(), HwError> {
-        let region = addr.total_size();
-        if ByteSize(bytes.len() as u64) > region {
-            return Err(HwError::OverrunsRegion {
-                len: bytes.len() as u64,
-                region: region.as_u64(),
-            });
-        }
-        let stream = self.live()?;
-        // `bytes.len()` is the caller's own explicit DMA byte count — NOT `addr.total_size()`, whose
-        // alignment pad can exceed the logical byte count the slice carries. Using
-        // `DmaParams::from_device_allocation` here would silently substitute the region's padded
-        // extent for the slice's length, over-reading past the caller's host buffer whenever the
-        // two differ — the exact defect the slice-typed door above exists to make unrepresentable.
-        // `Some(...)` here can never trip `DmaParamsError::NullDeviceAddress`: `addr` is an owned
-        // `DevAddr`, not a nullable pointer.
-        let params = DmaParams::with_explicit_size(
-            HostVirtualAddress(bytes.as_ptr() as usize),
-            ByteSize(bytes.len() as u64),
-            DmaDirection::HostToDevice,
-            Some(addr.0.clone()),
-            shaping,
-        )
-        .expect("device_address is Some, constructed from an owned DevAddr");
-        stream
-            .launch_h2d(params, signal.map(ReadSignal::arm))
-            .map_err(HwError::Stream)
+        h2d_on_stream(&self.live()?, bytes, addr, shaping, signal)
+    }
+
+    /// ⭐ PIN A HOST SHADOW FOR PRE-MAPPED H2D — the constructor of the guard that carries
+    /// the transfer's safety ([`H2dPin`]). The mapper pins and IOMMU-maps the slice's own
+    /// pages ONCE (`PfIommuMapper::map`), and the guard that comes back owns that mapping
+    /// and borrows the slice it was pinned from — so the iova a window is sent from and
+    /// the bytes it reads are derived from ONE value and cannot disagree, and the borrow
+    /// cannot end while a transfer may still be reading the bytes (the guard's [`Drop`]
+    /// synchronizes before it unpins). Those per-call costs are the plain door's rate —
+    /// 6-7 GB/s host-blocking, against ~59 GB/s pre-mapped (card-measured,
+    /// `h2d_streams_probe`, 2026-11-10) — which is why boot weight staging, a one-shot
+    /// multi-GiB transfer from a THP-backed region, wants this door.
+    ///
+    /// A mapping that does not cover the whole slice is refused BY NAME before any window
+    /// is sent ([`HostPinError::ShortPin`]): the shim's mapping carries its first
+    /// scatter-gather entry's length, not the size asked for, so a pin the driver split
+    /// does not own an iova for every byte of the shadow.
+    pub fn pin_h2d<'p>(
+        &'p self,
+        mapper: &std::sync::Arc<PfIommuMapper<'a>>,
+        src: &'p [u8],
+    ) -> Result<H2dPin<'p, 'a>, HwError> {
+        let mapping = flex_rs::pinned_host::pin_span(mapper, src).map_err(HwError::HostPin)?;
+        Ok(H2dPin {
+            src,
+            stream: self,
+            mapping,
+        })
     }
 
     /// Async D2H into `dst`, a page-aligned buffer's leading bytes ([`HostLeadMut`]), from the
@@ -1422,8 +2014,9 @@ impl<'a> Stream<'a> {
 
     /// The one body behind [`Self::d2h`] and [`Self::d2h_on_compute_signaled`]: the shaping and
     /// the per-op completion hook are the doors' only differences (`None` leaves the op silent,
-    /// `Some` arms the read's own landing signal). One body, so a new guard cannot land on one
-    /// door's shape and skip the other.
+    /// `Some` arms the read's own landing signal). One body — [`d2h_on_stream`], the free fn
+    /// both roles' streams submit — so a new guard cannot land on one door's shape and skip
+    /// the other.
     fn d2h_shaped(
         &self,
         bytes: &mut [u8],
@@ -1431,20 +2024,7 @@ impl<'a> Stream<'a> {
         shaping: DmaShaping,
         signal: Option<&ReadSignal>,
     ) -> Result<(), HwError> {
-        let stream = self.live()?;
-        // See `h2d`: the slice's own length is the explicit transfer size — substituting
-        // `addr.total_size()` would risk writing past the caller's host buffer.
-        let params = DmaParams::with_explicit_size(
-            HostVirtualAddress(bytes.as_mut_ptr() as usize),
-            ByteSize(bytes.len() as u64),
-            DmaDirection::DeviceToHost,
-            Some(addr.0.clone()),
-            shaping,
-        )
-        .expect("device_address is Some, constructed from an owned DevAddr");
-        stream
-            .launch_d2h(params, signal.map(ReadSignal::arm))
-            .map_err(HwError::Stream)
+        d2h_on_stream(&self.live()?, bytes, addr, shaping, signal)
     }
 
     /// N compute launches as ONE submission — one doorbell for the whole list (the vendor's
@@ -1490,63 +2070,9 @@ impl<'a> Stream<'a> {
             .map_err(HwError::Stream)
     }
 
-    /// Render the wire bytes of a staged batch WITHOUT submitting it (#603
-    /// PR2's image-render door): the same `flex_rs::scheduler::build_compute_cb`
-    /// the submit path runs per compute CB, and `build_rdma_send_cb` for a
-    /// collective's send, over the same resolver TYPE the Pf backend
-    /// resolves with (`FlexAllocatorAddressResolver` on the runtime's own
-    /// allocator — the very `Arc` `build_runtime` handed the backend, so the
-    /// region map both read is one map), at CALLER-chosen tags. Tags only
-    /// reach the CTRL section's tag field; a caller comparing two renders
-    /// feeds both sides the same `first_tag` and the field cancels — the
-    /// 2b patch stage stamps real pool-leased tags there.
-    ///
-    /// Nothing here rings a doorbell, leases a tag, or touches a queue: the
-    /// images are plain bytes until a caller submits them. The replay canvas
-    /// (`cb_plan::WalkCanvas`) renders the walk's own staged batch THROUGH
-    /// THIS ONE DOOR, so what it caches is exactly what the device would be
-    /// handed.
-    pub fn render_batch(
-        &self,
-        items: &[BatchedCb],
-        first_tag: u32,
-    ) -> Result<Vec<ControlBlockWire>, HwError> {
-        let resolver = FlexAllocatorAddressResolver::new(
-            self.rt
-                .get_allocator()
-                .map_err(|e| HwError::Alloc(AllocError::Context(e)))?,
-        );
-        let compute = |l: &BatchedCompute, tag: ResponseTag| {
-            build_compute_cb(&resolver, &l.params(), tag).map_err(HwError::CbRender)
-        };
-        let mut cbs = Vec::with_capacity(items.len());
-        for (i, item) in items.iter().enumerate() {
-            let tag = ResponseTag(first_tag + i as u32);
-            cbs.push(match item {
-                BatchedCb::Compute(l) => compute(l, tag)?,
-                BatchedCb::Consume(l) => compute(l, tag)?.with_ctrl_barrier(),
-                // ⭐ THE SEND WAITS FOR ITS PRODUCER: the barrier keeps the DMA engine from
-                // reading the operand before the compute that writes it has retired.
-                BatchedCb::Send(s) => build_rdma_send_cb(&resolver, &s.params(), tag, s.barrier)
-                    .map_err(HwError::CbRender)?,
-                // The wait is the scheduler submit's own CB (`submit_p2p_rdma_wait`): the Rdma10
-                // wdone-barrier words, sync set, on an empty segment table.
-                BatchedCb::Wait { sids } => ControlBlockWire::p2p_rdma_wait(
-                    tag,
-                    flex_rs::hal_sbf::rdma10_wdone_wait(
-                        &sids.iter().map(|&s| u64::from(s)).collect::<Vec<_>>(),
-                        true,
-                    )
-                    .map_err(|e| HwError::CbRender(format!("rdma10_wdone_wait: {e}").into()))?,
-                ),
-            });
-        }
-        Ok(cbs)
-    }
-
     /// Submit a staged batch as ONE doorbell. A batch of plain compute launches takes
     /// `Self::compute_batch`, the door it always took; a batch that carries a collective's
-    /// control blocks is rendered through [`Self::render_batch`] and submitted as wires
+    /// control blocks is rendered through [`CardStream::render_batch`] and submitted as wires
     /// ([`Self::compute_wires`]) with the leased tags stamped on, so the sends, waits and consumes
     /// ride the same FIFO as the compute that produces and consumes their bytes.
     ///
@@ -1570,15 +2096,11 @@ impl<'a> Stream<'a> {
                 land,
             );
         }
-        let canvas = Arc::new(self.render_batch(items, 0)?);
+        let canvas = self.render_batch(items, 0)?;
         self.compute_wires(
             ComputeWireBatch {
                 canvas,
-                patch: Box::new(|tags, cbs| {
-                    for (cb, tag) in cbs.iter_mut().zip(tags.iter()) {
-                        cb.set_tag(*tag);
-                    }
-                }),
+                patch: tag_stamp(),
             },
             pipeline_barrier,
             land,
@@ -1586,7 +2108,7 @@ impl<'a> Stream<'a> {
     }
 
     /// #603 PR2's replay submit door — the write side of
-    /// [`Self::render_batch`]'s images: submit a canvas the render
+    /// [`CardStream::render_batch`]'s images: submit a canvas the render
     /// door produced (and the prepare gates proved) as ONE doorbell, with
     /// the batch's stamp closure applying the step's patches and the
     /// pool-leased tags to the copy the backend takes under the submission
@@ -1625,6 +2147,340 @@ impl Drop for Stream<'_> {
     }
 }
 
+/// ⭐ THE ONE TAG STAMP — the replay patch every wire-canvas submission runs on the backend's
+/// copy: the pool-leased tags (one per CB, in CB order) written over the render-time ones,
+/// nothing else. Stated ONCE here because two doors need it — [`Stream::submit_batch`]'s
+/// collective arm and [`CardStream::submit_step_image`]'s replay submission — and a second
+/// copy of a stamp is a second place a CB's tag law can drift.
+fn tag_stamp() -> Box<WireStamp> {
+    Box::new(|tags, cbs| {
+        for (cb, tag) in cbs.iter_mut().zip(tags.iter()) {
+            cb.set_tag(*tag);
+        }
+    })
+}
+
+/// ⭐ 4b — THE ONE H2D BODY BOTH ROLES' STREAMS SUBMIT — the slice-length law and the
+/// `DmaParams` construction over the role's own live [`RuntimeStream`], so a new guard
+/// cannot land on one role's door and skip the other's. The PF's [`Stream::h2d_shaped`]
+/// resolves its stream and calls this; the VF's stream holds its `RuntimeStream` directly
+/// and calls this. The doors' own docs ([`Stream::h2d`]'s slice law) still state the law;
+/// this is the one submission body under them.
+pub(crate) fn h2d_on_stream<'a, R: flex_rs::stream::StreamRole>(
+    stream: &std::sync::Arc<RuntimeStream<'a, R>>,
+    bytes: &[u8],
+    addr: &DevAddr,
+    shaping: DmaShaping,
+    signal: Option<&ReadSignal>,
+) -> Result<(), HwError> {
+    let region = addr.total_size();
+    if ByteSize(bytes.len() as u64) > region {
+        return Err(HwError::OverrunsRegion {
+            len: bytes.len() as u64,
+            region: region.as_u64(),
+        });
+    }
+    // `bytes.len()` is the caller's own explicit DMA byte count — NOT `addr.total_size()`, whose
+    // alignment pad can exceed the logical byte count the slice carries. Using
+    // `DmaParams::from_device_allocation` here would silently substitute the region's padded
+    // extent for the slice's length, over-reading past the caller's host buffer whenever the
+    // two differ — the exact defect the slice-typed door exists to make unrepresentable.
+    // `Some(...)` here can never trip `DmaParamsError::NullDeviceAddress`: `addr` is an owned
+    // `DevAddr`, not a nullable pointer.
+    let params = DmaParams::with_explicit_size(
+        HostVirtualAddress(bytes.as_ptr() as usize),
+        ByteSize(bytes.len() as u64),
+        DmaDirection::HostToDevice,
+        Some(addr.0.clone()),
+        shaping,
+    )
+    .expect("device_address is Some, constructed from an owned DevAddr");
+    stream
+        .launch_h2d(params, signal.map(ReadSignal::arm))
+        .map_err(HwError::Stream)
+}
+
+/// ⭐ 4b — [`h2d_on_stream`]'s D2H twin: the slice-length law and the `DmaParams`
+/// construction for a readback, over the role's own live [`RuntimeStream`]. One body
+/// under both roles' `d2h` doors.
+pub(crate) fn d2h_on_stream<'a, R: flex_rs::stream::StreamRole>(
+    stream: &std::sync::Arc<RuntimeStream<'a, R>>,
+    bytes: &mut [u8],
+    addr: &DevAddr,
+    shaping: DmaShaping,
+    signal: Option<&ReadSignal>,
+) -> Result<(), HwError> {
+    // See `h2d_on_stream`: the slice's own length is the explicit transfer size — substituting
+    // `addr.total_size()` would risk writing past the caller's host buffer.
+    let params = DmaParams::with_explicit_size(
+        HostVirtualAddress(bytes.as_mut_ptr() as usize),
+        ByteSize(bytes.len() as u64),
+        DmaDirection::DeviceToHost,
+        Some(addr.0.clone()),
+        shaping,
+    )
+    .expect("device_address is Some, constructed from an owned DevAddr");
+    stream
+        .launch_d2h(params, signal.map(ReadSignal::arm))
+        .map_err(HwError::Stream)
+}
+
+/// ⭐ 4b — THE ONE FILL BODY BOTH ROLES' STREAMS SUBMIT: the `FillParams` construction
+/// (`FillParams::new` takes the caller's size verbatim — the C++ member-init list has no
+/// validation — so the window's own extent is the byte count, the same pairing `h2d`
+/// gets from a slice's length), over the role's own live [`RuntimeStream`].
+pub(crate) fn fill_on_stream<'a, R: flex_rs::stream::StreamRole>(
+    stream: &std::sync::Arc<RuntimeStream<'a, R>>,
+    addr: &DevAddr,
+) -> Result<(), HwError> {
+    let params = FillParams::new(
+        addr.0.clone(),
+        addr.total_size(),
+        FillPattern(0),
+        FillPipeline::Dmai,
+    );
+    stream.launch_fill(params).map_err(HwError::Stream)
+}
+
+/// ⭐ 4b — THE PF'S STREAM SURFACE, pure delegation: every door calls the inherent method that
+/// already held the law ([`Stream`]), the render door IS the body that method held, and the
+/// step-image door is the merge the replay player used to do at its own site — so a
+/// role-generic consumer and the PF-concrete one run the same code that ran before the trait
+/// existed.
+impl<'a> CardStream<'a> for Stream<'a> {
+    type Rendered = Arc<Vec<ControlBlockWire>>;
+
+    fn synchronize(&self) -> Result<(), HwError> {
+        Stream::synchronize(self)
+    }
+
+    fn is_dead(&self) -> bool {
+        Stream::is_dead(self)
+    }
+
+    fn h2d(&self, src: HostLead<'_>, addr: &DevAddr) -> Result<(), HwError> {
+        Stream::h2d(self, src, addr)
+    }
+
+    fn d2h(&self, dst: HostLeadMut<'_>, addr: &DevAddr) -> Result<(), HwError> {
+        Stream::d2h(self, dst, addr)
+    }
+
+    fn fill_zero(&self, addr: &DevAddr) -> Result<(), HwError> {
+        Stream::fill_zero(self, addr)
+    }
+
+    fn h2d_on_compute_signaled<'s>(
+        &self,
+        win: &ChunkWindow,
+        lend: impl FnOnce(usize) -> Pinned<'s>,
+    ) -> Result<ReadSignal, HwError> {
+        Stream::h2d_on_compute_signaled(self, win, lend)
+    }
+
+    fn h2d_on_compute<'s>(
+        &self,
+        win: &ChunkWindow,
+        lend: impl FnOnce(usize) -> Pinned<'s>,
+    ) -> Result<(), HwError> {
+        Stream::h2d_on_compute(self, win, lend)
+    }
+
+    fn d2h_on_compute_signaled<'s>(
+        &self,
+        win: &ChunkWindow,
+        lend: impl FnOnce(usize) -> PinnedMut<'s>,
+    ) -> Result<ReadSignal, HwError> {
+        Stream::d2h_on_compute_signaled(self, win, lend)
+    }
+
+    fn submit_batch(
+        &self,
+        items: &[BatchedCb],
+        pipeline_barrier: bool,
+        land: Option<&ReadSignal>,
+    ) -> Result<(), HwError> {
+        Stream::submit_batch(self, items, pipeline_barrier, land)
+    }
+
+    /// Render the wire bytes of a staged batch WITHOUT submitting it (#603
+    /// PR2's image-render door): the same `flex_rs::scheduler::build_compute_cb`
+    /// the submit path runs per compute CB, and `build_rdma_send_cb` for a
+    /// collective's send, over the same resolver TYPE the Pf backend
+    /// resolves with (`FlexAllocatorAddressResolver` on the runtime's own
+    /// allocator — the very `Arc` `build_runtime` handed the backend, so the
+    /// region map both read is one map), at CALLER-chosen tags. Tags only
+    /// reach the CTRL section's tag field; a caller comparing two renders
+    /// feeds both sides the same `first_tag` and the field cancels — the
+    /// 2b patch stage stamps real pool-leased tags there.
+    ///
+    /// Nothing here rings a doorbell, leases a tag, or touches a queue: the
+    /// images are plain bytes until a caller submits them. The replay canvas
+    /// (`cb_plan::WalkCanvas`) renders the walk's own staged batch THROUGH
+    /// THIS ONE DOOR, so what it caches is exactly what the device would be
+    /// handed.
+    fn render_batch(&self, items: &[BatchedCb], first_tag: u32) -> Result<Self::Rendered, HwError> {
+        let resolver = FlexAllocatorAddressResolver::new(
+            self.rt
+                .get_allocator()
+                .map_err(|e| HwError::Alloc(AllocError::Context(e)))?,
+        );
+        let compute = |l: &BatchedCompute, tag: ResponseTag| {
+            build_compute_cb(&resolver, &l.params(), tag).map_err(HwError::CbRender)
+        };
+        let mut cbs = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let tag = ResponseTag(first_tag + i as u32);
+            cbs.push(match item {
+                BatchedCb::Compute(l) => compute(l, tag)?,
+                BatchedCb::Consume(l) => compute(l, tag)?.with_ctrl_barrier(),
+                // ⭐ THE SEND WAITS FOR ITS PRODUCER: the barrier keeps the DMA engine from
+                // reading the operand before the compute that writes it has retired.
+                BatchedCb::Send(s) => build_rdma_send_cb(&resolver, &s.params(), tag, s.barrier)
+                    .map_err(HwError::CbRender)?,
+                // The wait is the scheduler submit's own CB (`submit_p2p_rdma_wait`): the Rdma10
+                // wdone-barrier words, sync set, on an empty segment table. The wait's LANDING
+                // fields are unread here by law: this transport's XSEG landed the peer's bytes in
+                // the device window directly, hardware-routed — the wait is pure sync.
+                BatchedCb::Wait { sids, .. } => ControlBlockWire::p2p_rdma_wait(
+                    tag,
+                    flex_rs::hal_sbf::rdma10_wdone_wait(
+                        &sids.iter().map(|&s| u64::from(s)).collect::<Vec<_>>(),
+                        true,
+                    )
+                    .map_err(|e| HwError::CbRender(format!("rdma10_wdone_wait: {e}").into()))?,
+                ),
+            });
+        }
+        Ok(Arc::new(cbs))
+    }
+
+    /// One step's rows, concatenated — the merge preserves the invariant
+    /// (a concatenation of rendered walks is a rendered walk) — and stamps the
+    /// canvas's first CB with the same EDEP1 the submit path stamps
+    /// (`ResponseWorker::prepare_cbs`, the vendor `Finalize` port at
+    /// control_block_stream.cpp:423): the replay patch rewrites tags in place
+    /// and never touches the CTRL mode bits, so what derivation stores is what
+    /// every replay of this image submits — a cached image must not hold the
+    /// EDEP0 its rows were rendered with. The submit-side stamp makes the two
+    /// agree rather than this one being load-bearing (a double-set of the same
+    /// value is fine; a miss is the defect).
+    fn submit_step_image<'r>(
+        &self,
+        rows: impl Iterator<Item = &'r Self::Rendered>,
+        pipeline_barrier: bool,
+        land: Option<&ReadSignal>,
+    ) -> Result<(), HwError> {
+        let mut cbs = Vec::new();
+        for row in rows {
+            cbs.extend(row.iter().copied());
+        }
+        if let Some(first) = cbs.first_mut() {
+            first.set_edep(1);
+        }
+        self.compute_wires(
+            ComputeWireBatch {
+                canvas: Arc::new(cbs),
+                patch: tag_stamp(),
+            },
+            pipeline_barrier,
+            land,
+        )
+    }
+}
+
+/// ⭐ THE GUARD THAT CARRIES A PRE-MAPPED H2D'S SAFETY: it owns the IOMMU
+/// mapping and borrows the host bytes that mapping was pinned from, so the two
+/// facts a pre-mapped transfer states — which host bytes it reads, and which
+/// iova those bytes map to — are DERIVED from one value and cannot disagree.
+/// [`H2dPin::send_window`] takes a byte range and derives both: `src[range]`
+/// for the bytes, `iova + range.start` for the address, the same linear
+/// arithmetic the #606 pool's slot resolution rides and the law the scheduler
+/// states by advancing a caller iova with its host address.
+///
+/// The borrow is the lifetime proof, and the guard's [`Drop`] is what makes it
+/// hold on EVERY exit, not just the caller's happy path: a refused later
+/// window, a failed synchronize, a panic unwind — each one drops the guard,
+/// the guard SYNCHRONIZES THE STREAM BEFORE THE MAPPING UNPINS, and only then
+/// does the pin go away. A transfer can never read an iova that is already
+/// unpinned, or host pages the borrow no longer covers. A caller that holds
+/// pins across its own synchronize and drops them after pays one extra
+/// (already-drained) sync per guard, never a race.
+///
+/// Built by [`Stream::pin_h2d`], which refuses a mapping that does not cover
+/// the whole slice ([`HostPinError::ShortPin`] — the shim's mapping
+/// carries its first scatter-gather entry's length, not the size asked for).
+pub struct H2dPin<'a, 'ctx> {
+    src: &'a [u8],
+    stream: &'a Stream<'ctx>,
+    mapping: IommuMapping<'ctx>,
+}
+
+impl H2dPin<'_, '_> {
+    /// Send byte range `range` of the pinned shadow into `window` — the same
+    /// transfer as [`Stream::h2d`] on the same consumer path the #606 pool
+    /// rides: `DmaShaping::iova` tells the backend the caller already pinned
+    /// and IOMMU-mapped the host pages, so it skips its per-call DmaBuf setup
+    /// and VFIO pin and DMAs straight from the pin's mapping.
+    ///
+    /// The pairing the recipe states, refused before submission (cardless,
+    /// like [`HwError::OverrunsRegion`]): `window` is a SINGLE-CHUNK window —
+    /// the transfer resolves one chunk, so a caller walking a multi-chunk
+    /// region cuts it with [`DevAddr::windows`] first — the range's slice IS
+    /// the window's extent, the pool's `copyRaw` law, and the range is inside
+    /// the shadow the pin borrows. The slice and the iova both come from the
+    /// guard, so they cannot disagree.
+    pub fn send_window(
+        &self,
+        window: &DevAddr,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), HwError> {
+        let bytes = self.src.get(range.clone()).ok_or(HwError::Premapped(
+            PremappedRefusal::RangeOutsideShadow {
+                start: range.start as u64,
+                end: range.end as u64,
+                shadow: self.src.len() as u64,
+            },
+        ))?;
+        premapped_pairing(bytes, window).map_err(HwError::Premapped)?;
+        // The mapping's iova maps `src[0]` (the constructor refused a shorter
+        // pin), so `iova + range.start` maps `bytes` — the mapping's iova
+        // advanced by the host offset. `bytes.len()` equals the window's
+        // extent by the refusal above, so the explicit size is the window's
+        // total size — the padded-extent over-read `h2d_shaped`'s doc guards
+        // against cannot happen here: the equality is the proof the slice
+        // spans the window.
+        let params = DmaParams::with_explicit_size(
+            HostVirtualAddress(bytes.as_ptr() as usize),
+            ByteSize(bytes.len() as u64),
+            DmaDirection::HostToDevice,
+            Some(window.0.clone()),
+            DmaShaping {
+                iova: Some(IovaAddress(self.mapping.iova() + range.start)),
+                ..Default::default()
+            },
+        )
+        .expect("device_address is Some, constructed from an owned DevAddr");
+        self.stream
+            .live()?
+            .launch_h2d(params, None)
+            .map_err(HwError::Stream)
+    }
+}
+
+impl Drop for H2dPin<'_, '_> {
+    fn drop(&mut self) {
+        // ⭐ THE PIN OUTLIVES ITS DMA, ON EVERY EXIT: synchronize BEFORE the
+        // mapping unpins (`IommuMapping`'s own drop), so an in-flight transfer
+        // never reads an iova that is already unpinned. Best-effort by
+        // necessity — a refusal here is logged and the unpin proceeds, which
+        // is no worse than the vendor's own RAII on a dying stream.
+        if let Err(e) = self.stream.synchronize() {
+            tracing::debug!("pre-mapped H2D pin: sync before unpin refused: {e}");
+        }
+    }
+}
+
 /// The byte types [`DevAddr`]'s signature speaks, re-exported so the player imports every device
 /// address type from this one module — the typed card surface hands out the types it takes.
 pub use flex_rs::address::{ByteOffset, ByteSize};
@@ -1633,7 +2489,7 @@ pub use flex_rs::address::{ByteOffset, ByteSize};
 /// this one module.
 pub use flex_rs::compute::ComputeWireBatch;
 pub use flex_rs::control_block_wire::{ControlBlockWire, ResponseTag};
-/// The world's placement the worker builds from its cards' ([`CardRuntime::cpus`]) and pins its
+/// The world's placement the worker builds from its cards' ([`PfRuntime::cpus`]) and pins its
 /// load and decode-loop threads to.
 pub use flex_rs::numa::WorldCpus;
 
@@ -1653,7 +2509,7 @@ pub struct BatchedCompute {
 impl BatchedCompute {
     /// The launch's parameters — `kernel_name=""` and no tensor byte offsets, the one shape every
     /// batched launch takes (see `Stream::compute_batch`).
-    fn params(&self) -> ComputeParams {
+    pub(crate) fn params(&self) -> ComputeParams {
         ComputeParams::new(
             self.prog.0.clone(),
             self.tensor_allocs.iter().map(|a| a.0.clone()).collect(),
@@ -1664,7 +2520,7 @@ impl BatchedCompute {
     }
 }
 
-/// One control block of a staged batch ([`Stream::submit_batch`], [`Stream::render_batch`]).
+/// One control block of a staged batch ([`Stream::submit_batch`], [`CardStream::render_batch`]).
 pub enum BatchedCb {
     /// A compute launch.
     Compute(BatchedCompute),
@@ -1675,7 +2531,19 @@ pub enum BatchedCb {
     Send(RdmaSend),
     /// Wait for one message from each of several peers to land: one write-done count on each sid
     /// the PEERS signal for that message's landing slot — the wdone barrier's own sid set.
-    Wait { sids: Vec<u8> },
+    ///
+    /// The wait also states its LANDINGS — `landings[i]` is where `sids[i]`'s message lands, the
+    /// peer's own block of this rank's window segment, with the bytes that land there (the same
+    /// `end()` resolution the send's window end takes, over the peer's block). The PF's transport
+    /// never reads them (its XSEG lands the peer's bytes in the device window directly,
+    /// hardware-routed); a transport whose peers land in HOST memory reads them to pull each slot
+    /// home (the VF's H2D, one per peer). Stated by the mint once, beside the send's own window
+    /// end — `sids` and `landings` are the same list, zipped by construction.
+    Wait {
+        sids: Vec<u8>,
+        landings: Vec<RdmaEnd>,
+        bytes: scratchy_target_spyre::bundle_code::collective::WireBytes,
+    },
 }
 
 /// One end of a send, addressed as the launch it is aimed from addresses it: the allocation backing
@@ -1698,6 +2566,14 @@ pub struct RdmaSend {
     pub window: RdmaEnd,
     /// This message's place in its send's run.
     pub place: flex_rs::scheduler::RunPlace,
+    /// Whether this message is its slot's ROW HEAD — the first of its collective's messages to
+    /// land in that slot ([`cb_plan::site_cbs`]: the exchange's first peer's messages, every
+    /// peer's list the same slot enumeration by the even-split law the waits already read). The
+    /// VF's render fills the slot's counter row at the head and only there — ONCE per
+    /// (collective, slot), the count law's own cadence, one fill and one wait, both minted in
+    /// the same section. The PF's transport never reads it (its XSEG lands bytes
+    /// hardware-routed) — the same shape as the wait's `landings`.
+    pub row_head: bool,
     /// Whether this send waits for everything ahead of it to retire (the CTRL barrier). The FIRST
     /// send of a collective takes it — its operand is the compute just before it — and every later
     /// send of the same collective reads that same operand, already waited for, so it rides the
@@ -1752,53 +2628,21 @@ pub struct Chunk0 {
 /// needs it — a batch item outlives the loop that built its shifted bases, so it must own its
 /// handles instead of borrowing them.
 #[derive(Clone)]
-pub struct DevAddr(Arc<CompositeAddress>);
+pub struct DevAddr(pub(crate) Arc<CompositeAddress>);
 
 impl DevAddr {
-    /// Allocate `nbytes` of device memory of the given [`MemoryType`]. The region is never freed
-    /// (see the struct doc); this handle describes it.
-    pub fn alloc<T: ktir_superdsc::collective::Tp>(
-        card: &CardRuntime<'_, T>,
+    /// Allocate `nbytes` of device memory of the given [`MemoryType`], for the VA segment slot
+    /// `slot`. The region is never freed (see the struct doc); this handle describes it. The
+    /// free-fn spelling of the role's alloc door ([`CardSurface::alloc`]), generic over the
+    /// role — the placement law itself is stated once, in the role's own implementation of the
+    /// door.
+    pub fn alloc<'a, T: ktir_superdsc::collective::Tp, R: CardSurface<'a, T>>(
+        card: &R,
+        slot: crate::plan::AllocSlot,
         nbytes: ByteSize,
         kind: MemoryType,
     ) -> Result<DevAddr, HwError> {
-        let rt = &card.rt;
-        let directive = AllocationDirective::new(
-            flex_rs::domain::PlacementPolicy::Bind,
-            vec![DomainId(0)],
-            None,
-            kind,
-        )
-        .map_err(|e| HwError::Alloc(AllocError::Directive(e)))?;
-        let allocator = rt
-            .get_allocator()
-            .map_err(|e| HwError::Alloc(AllocError::Context(e)))?;
-        let mut guard = allocator.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .allocate(nbytes, &directive)
-            .map(|a| DevAddr(Arc::new(a)))
-            .map_err(|e| HwError::Alloc(AllocError::Allocator(e)))
-    }
-
-    /// [`Self::alloc`] as the ONE chunk a `Bind` placement is — its region, offset, size and domain,
-    /// which a window inside it ([`Self::from_chunk`]) is cut from. The region is never freed.
-    pub fn alloc_bound<T: ktir_superdsc::collective::Tp>(
-        card: &CardRuntime<'_, T>,
-        nbytes: ByteSize,
-        kind: MemoryType,
-    ) -> Result<Chunk0, HwError> {
-        let whole = Self::alloc(card, nbytes, kind)?;
-        match whole.0.chunks() {
-            [c] => Ok(Chunk0 {
-                region: c.addr.region_id,
-                offset: c.addr.offset,
-                size: c.size,
-                domain: c.domain_id,
-            }),
-            chunks => Err(HwError::Alloc(AllocError::NotOneChunk {
-                chunks: chunks.len(),
-            })),
-        }
+        card.alloc(slot, nbytes, kind)
     }
 
     /// A new single-chunk address naming the window (region, offset, size, domain) — the shifted
@@ -2024,6 +2868,10 @@ pub enum AttachRefusal<T: ktir_superdsc::collective::Tp> {
     Bat { tid: u8, why: String },
     /// A landing slot's xseg word did not compose, or its `XSEG` entry could not be programmed.
     Xseg(String),
+    /// The VF transport's own link facts: a MultiAiu message the sync plane needs is missing
+    /// from a card's firmware Hello set, or the shared host window would not map into a card's
+    /// IOMMU container. A load refusal — the world cannot serve over an unlinked transport.
+    VfLink(String),
 }
 
 impl<T: ktir_superdsc::collective::Tp> fmt::Display for AttachRefusal<T> {
@@ -2049,6 +2897,7 @@ impl<T: ktir_superdsc::collective::Tp> fmt::Display for AttachRefusal<T> {
             ),
             Self::Bat { tid, why } => write!(f, "base-address-table entry {tid}: {why}"),
             Self::Xseg(e) => write!(f, "programming a landing slot's XSEG entry failed: {e}"),
+            Self::VfLink(e) => write!(f, "linking the VF transport: {e}"),
         }
     }
 }
@@ -2062,7 +2911,7 @@ impl<T: ktir_superdsc::collective::Tp> std::error::Error for AttachRefusal<T> {}
 /// the receive window. A session on a linked card has done both, so its sends have somewhere to
 /// land and its waits have something to count.
 ///
-/// ONE PER CARD, held by its [`CardRuntime`]: the card's `XSEG` entries point at one window's slots,
+/// ONE PER CARD, held by its [`PfRuntime`]: the card's `XSEG` entries point at one window's slots,
 /// so every bundle the card runs (decode, prefill, every rung) lands its peer's sends in the one
 /// window the link programmed — [`crate::superdsc_exec::Executor::load`] refuses a bundle whose
 /// window is elsewhere.
@@ -2108,10 +2957,12 @@ impl<T: ktir_superdsc::collective::Tp> PeerLink<T> {
 /// regions this card's messages land through, because the kernel walks a pin page by page,
 /// serially across cards however many threads ask: the pin's cost is the bytes it names.
 ///
+/// The PF impl of [`CardSurface::link_peers`] — the door is the surface's, the law lives here.
+///
 /// # Errors
 /// [`AttachRefusal`], by name.
-pub fn link_peers<T: ktir_superdsc::collective::Tp>(
-    cards: &PerRank<T, CardRuntime<'_, T>>,
+fn link_peers_pf<T: ktir_superdsc::collective::Tp>(
+    cards: &PerRank<T, PfRuntime<'_, T>>,
     window: RecvWindow<T>,
 ) -> Result<(), AttachRefusal<T>> {
     let region2: PerRank<T, u64> =
@@ -2165,6 +3016,27 @@ pub fn link_peers<T: ktir_superdsc::collective::Tp>(
     Ok(())
 }
 
+/// ⭐ POINT EVERY CARD'S LANDING SLOTS AT ITS RECEIVE WINDOW, then check every rank's window
+/// lands at one address — the owner session's, once it is prepared (its weight segment holds
+/// the window every borrower aliases). A world of one points nothing. The PF impl of
+/// [`CardSurface::point_landing_slots`]; the door is the surface's, the law lives here.
+///
+/// # Errors
+/// A rank whose slots will not point, or windows that land apart.
+fn point_landing_slots_pf<'a, 'c, T: ktir_superdsc::collective::Tp>(
+    cards: &PerRank<T, PfRuntime<'a, T>>,
+    sess: &mut crate::sdsc_runner::SuperDscSession<'a, 'c, T, PfRuntime<'a, T>>,
+) -> anyhow::Result<()> {
+    use ktir_superdsc::collective::World;
+    if !<T as World>::SHARDED {
+        return Ok(());
+    }
+    sess.each(|e| e.point_landing_slots())?;
+    let landing = refuse_if_windows_apart(cards).map_err(|e| anyhow::anyhow!("{e}"))?;
+    tracing::info!("[spyre-tp] every rank's receive window lands at 0x{landing:x}");
+    Ok(())
+}
+
 /// ⭐ POINT EVERY PEER'S LANDING SLOTS AT THIS CARD'S WINDOW — one `XSEG` entry per (peer, slot),
 /// each programmed once: an F-send lands where its sid's entry points and nowhere else (#1009, E8a),
 /// so peer `from`'s message into slot `s` signals `Sid::of(from, s)` and that entry names the slot —
@@ -2186,7 +3058,7 @@ pub fn link_peers<T: ktir_superdsc::collective::Tp>(
 /// [`AttachRefusal`]: an unlinked card, a slot past the allocation, a second pointing at another
 /// address, or a word that will not compose or program.
 pub fn point_landing_slots<T: ktir_superdsc::collective::Tp>(
-    card: &CardRuntime<'_, T>,
+    card: &PfRuntime<'_, T>,
     window_region: &DevAddr,
 ) -> Result<(), AttachRefusal<T>> {
     let Some(link) = card.link.get() else {
@@ -2270,7 +3142,7 @@ impl std::error::Error for WindowsApart {}
 /// # Errors
 /// [`WindowsApart`], naming every rank's landing.
 pub fn refuse_if_windows_apart<T: ktir_superdsc::collective::Tp>(
-    cards: &PerRank<T, CardRuntime<'_, T>>,
+    cards: &PerRank<T, PfRuntime<'_, T>>,
 ) -> Result<u64, WindowsApart> {
     let landings: Vec<Option<u64>> = cards
         .values()
@@ -2391,5 +3263,54 @@ mod tests {
         }
         assert_eq!(walk(&addr, 8), old);
         assert_eq!(old.len(), 3);
+    }
+
+    /// ⭐ THE PRE-MAPPED DOOR'S REFUSALS ARE CARDLESS — the two facts of
+    /// [`H2dPin::send_window`]'s pairing, stated in [`premapped_pairing`] apart
+    /// from the door so they are checkable without a runtime: a window that
+    /// spans chunks, and a slice that is not the window's extent, are both
+    /// refused BY NAME before any stream is touched. The paired case — one
+    /// chunk, slice == extent — is the walk `Executor::prepare` feeds the door,
+    /// covered by the window-walk tests above.
+    #[test]
+    fn premapped_pairing_refuses_a_multi_chunk_window_and_a_mislength_slice() {
+        let multi = DevAddr(Arc::new(CompositeAddress::from_chunks(vec![
+            chunk(7, 4096, 20, 0),
+            chunk(9, 0, 8, 1),
+        ])));
+        let bytes = vec![0u8; 28];
+        match premapped_pairing(&bytes, &multi) {
+            Err(PremappedRefusal::NotOneChunk { chunks }) => assert_eq!(chunks, 2),
+            other => panic!("a 2-chunk window is refused by name, got {other:?}"),
+        }
+
+        let one = DevAddr(Arc::new(CompositeAddress::from_chunk(chunk(5, 256, 17, 0))));
+        match premapped_pairing(&bytes, &one) {
+            Err(PremappedRefusal::LengthMismatch { len, window }) => {
+                assert_eq!((len, window), (28, 17));
+            }
+            other => panic!("a 28 B slice into a 17 B window is refused by name, got {other:?}"),
+        }
+
+        let one28 = DevAddr(Arc::new(CompositeAddress::from_chunk(chunk(5, 256, 28, 0))));
+        assert!(premapped_pairing(&bytes, &one28).is_ok());
+    }
+
+    /// The refusal that needs a live stream to fire — a byte range outside the
+    /// pinned shadow — still NAMES its facts when it does: the numbers an
+    /// overrunning walk would have to be diagnosed from are in the refusal's own
+    /// text. The refusal itself is constructed by the card
+    /// ([`H2dPin::send_window`]); its words are a fact about the type, checkable
+    /// cardlessly.
+    #[test]
+    fn premapped_refusal_names_an_outside_range() {
+        let outside = PremappedRefusal::RangeOutsideShadow {
+            start: 64,
+            end: 128,
+            shadow: 96,
+        };
+        let text = outside.to_string();
+        assert!(text.contains("64..128"), "names the range: {text}");
+        assert!(text.contains("96"), "names the shadow's extent: {text}");
     }
 }

@@ -234,17 +234,16 @@ mod tests {
     /// ⭐ THE EMISSION, END TO END ON THE HOST, AT EVERY WORLD: an MLP sublayer whose hidden width
     /// does NOT split (2112 columns: a whole number of sticks, never a multiple of `W` sticks),
     /// lowered to SubtileIR, through the producer's own node lowering and the launch index. Its
-    /// all-reduce stays an all-reduce, and becomes, PER RANK, `log2(W)` device programs —
-    /// spyre-comms' pairwise rounds, one add each — each carrying its round's consume marker that
-    /// plays at that rank. Round 0 sends and adds the partial; every later round the output the
-    /// round before wrote. Its sends are no program at all: F-send control blocks the CB pipeline
-    /// issues from what the consume names. Each (rank, round) consume is its own launch group.
-    /// (A width that splits lowers to the reduce-scatter and its gather — the test below.)
+    /// all-reduce stays an all-reduce, and becomes, PER RANK, `W - 1` device programs — the flat
+    /// fold's binary adds over every rank's block in absolute rank order — all carrying ONE consume
+    /// marker that plays at that rank and fuses them into its single launch group. Its sends are
+    /// no program at all: F-send control blocks the CB pipeline issues from what the consume
+    /// names. (A width that splits lowers to the reduce-scatter and its gather — the test below.)
     #[test]
-    fn an_all_reduce_lowers_to_one_consume_group_per_rank_and_round_naming_its_sends() {
+    fn an_all_reduce_lowers_to_one_consume_group_per_rank_of_chained_adds() {
         use crate::lower_subtile_tape_to_ktir::{NodeLowering, WeightFolds, lower_one_node};
         use crate::lower_subtile_tape_to_superdsc::{FoldGrouping, launch_index};
-        use ktir_superdsc::collective::{CollectiveKind, Exchange, WindowCut, pairwise_rounds};
+        use ktir_superdsc::collective::{CollectiveKind, WindowCut};
         use ktir_superdsc::ktir_node::ActiveCap;
         use ktir_superdsc::place::PlaceId;
         use scratchy_subtile::fixtures::mlp_sublayer;
@@ -252,7 +251,6 @@ mod tests {
 
         fn check<T: Tp>() {
             let n = T::RANKS as usize;
-            let rounds = T::PAIRWISE_ROUNDS as usize;
             let b = tp_bake::<T>(&mlp_sublayer(2112, 8192), SPYRE_DECODE_SETTLE).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let mut ops = Vec::new();
@@ -273,26 +271,37 @@ mod tests {
                     NodeLowering::HostRouted(k) => panic!("the collective was host-routed: {k}"),
                 }
             }
+            if n == 1 {
+                assert!(
+                    nodes.is_empty(),
+                    "a world of one weaves no all-reduce — the fold would be empty"
+                );
+            }
             assert_eq!(
                 ops.len(),
-                nodes.len() * n * rounds,
-                "world {n}: per all-reduce, per rank, log2(W) adds — and no send program"
+                nodes.len() * n * (n - 1),
+                "world {n}: per all-reduce, per rank, W-1 adds — and no send program"
             );
+            let per_rank = n * (n - 1);
+            // Per (collective, rank): the fold's adds read exactly the PEER ranks' blocks of the
+            // cut between them — each add its own fold position's block, the union every peer's —
+            // and the rank's own share from its operand, never its own window block.
+            let mut read_by: std::collections::BTreeMap<
+                (usize, u32),
+                std::collections::BTreeSet<u32>,
+            > = std::collections::BTreeMap::new();
             for (i, e) in ops.iter().enumerate() {
                 let c = e.tp_consume.expect("every program is a consume");
-                let k = i / (n * rounds);
-                let round = pairwise_rounds::<T>().nth(i % rounds).unwrap();
-                let sent = if round.get() == 0 {
-                    nodes[k].inputs[0].tensor
-                } else {
-                    nodes[k].output.tensor
-                };
+                let k = i / per_rank;
+                let me = (i % per_rank) / (n - 1);
                 assert_eq!(
-                    (c.operand, c.exchange),
-                    (PlaceId::Act(sent.index() as u32), Exchange::Pairwise(round)),
-                    "round 0 sends the partial, later rounds the running sum"
+                    (c.kind, c.operand),
+                    (
+                        CollectiveKind::AllReduce,
+                        PlaceId::Act(nodes[k].inputs[0].tensor.index() as u32)
+                    ),
+                    "the consume sends the partial itself"
                 );
-                assert_eq!(c.exchange.kind(), CollectiveKind::AllReduce);
                 assert_eq!(
                     c.cut,
                     WindowCut::of_collective(k),
@@ -306,26 +315,26 @@ mod tests {
                 );
                 assert_eq!(
                     c.plays_at.get() as usize,
-                    (i % (n * rounds)) / rounds,
-                    "each rank's rounds play at that rank"
+                    me,
+                    "each rank's adds play at that rank"
                 );
-                // Each round's add reads its partner's block of the cut, and no other.
-                let read: std::collections::BTreeSet<u32> = e
-                    .ktir
-                    .as_ref()
-                    .expect("a program")
-                    .bindings
-                    .iter()
-                    .map(|b| b.get())
-                    .collect();
-                let partner = c.plays_at.partner(round);
+                let read = read_by.entry((k, me as u32)).or_default();
+                read.extend(
+                    e.ktir
+                        .as_ref()
+                        .expect("a program")
+                        .bindings
+                        .iter()
+                        .map(|b| b.get()),
+                );
+            }
+            for ((k, me), read) in read_by {
+                let cut = WindowCut::of_collective(k);
                 for s in ranks::<T>() {
                     assert_eq!(
-                        read.contains(&c.cut.block_tid(s)),
-                        s == partner,
-                        "world {n}: rank {} round {} reads rank {}'s block iff it is the partner",
-                        c.plays_at.get(),
-                        round.get(),
+                        read.contains(&cut.block_tid(s)),
+                        s.get() != me,
+                        "world {n}: rank {me}'s fold reads rank {}'s block iff it is a peer",
                         s.get()
                     );
                 }
@@ -333,8 +342,8 @@ mod tests {
             let shifts = launch_index(&ops, FoldGrouping::Split);
             assert_eq!(
                 shifts.len(),
-                nodes.len() * n * rounds,
-                "one launch group per (collective, rank, round)"
+                nodes.len() * n,
+                "one launch group per (collective, rank) — the adds fuse into the consume"
             );
         }
         at_every_world!(check);
@@ -342,10 +351,11 @@ mod tests {
 
     /// ⭐ THE REDUCE-SCATTER'S EMISSION, END TO END ON THE HOST, AT EVERY WORLD: the splitting
     /// width's all-reduce is a reduce-scatter and the gather after it. PER RANK, the scatter's
-    /// consume group is ONE block copy — the operand's own column block `me` into the output, the
-    /// `q_me` leg the pair holding `me` reads — then `W − 1` binary `Add`s, the pairwise tree level
-    /// by level, each non-final sum into a window block of its pair, the final one writing the
-    /// output; every program carries the rank's ONE consume. The gather after it is `W` block
+    /// consume group is ONE block copy — the operand's own column block `me` into the output,
+    /// the fold's `q_me` leg — then `W − 1` binary `Add`s, the FLAT LEFT FOLD in absolute rank
+    /// order the all-reduce's own consume states: the running sum before `me`'s leg in the window
+    /// block of the leg just consumed, from `me`'s leg on in the output; every program carries
+    /// the rank's ONE consume. The gather after it is `W` block
     /// copies per rank, a consume of its own at the NEXT cut (the scatter is collective `k`, the
     /// gather `k + 1`). The sends are no program at all: F-send control blocks the CB pipeline
     /// issues from what the consume names.
@@ -353,7 +363,7 @@ mod tests {
     fn a_reduce_scatter_lowers_to_one_copy_and_w_minus_1_adds_per_rank() {
         use crate::lower_subtile_tape_to_ktir::{NodeLowering, WeightFolds, lower_one_node};
         use crate::lower_subtile_tape_to_superdsc::{FoldGrouping, launch_index};
-        use ktir_superdsc::collective::{CollectiveKind, Exchange, WindowCut};
+        use ktir_superdsc::collective::{CollectiveKind, WindowCut};
         use ktir_superdsc::ktir_node::ActiveCap;
         use ktir_superdsc::place::PlaceId;
         use scratchy_subtile::fixtures::mlp_sublayer;
@@ -411,7 +421,7 @@ mod tests {
                     .iter()
                     .filter(|e| {
                         e.tp_consume.is_some_and(|c| {
-                            c.exchange.kind() == CollectiveKind::ReduceScatter && c.plays_at == me
+                            c.kind == CollectiveKind::ReduceScatter && c.plays_at == me
                         })
                     })
                     .collect();
@@ -424,13 +434,11 @@ mod tests {
                 for e in &mine {
                     let c = e.tp_consume.unwrap();
                     assert_eq!(
-                        (c.exchange.kind(), c.operand, c.exchange, c.cut),
+                        (c.kind, c.operand, c.block, c.cut),
                         (
                             CollectiveKind::ReduceScatter,
                             PlaceId::Act(partial),
-                            Exchange::Scatter {
-                                block: fragment(2048 / T::RANKS)
-                            },
+                            fragment(2048 / T::RANKS),
                             cut
                         ),
                         "rank {}'s one scatter consume names the partial, at cut 0",
@@ -452,39 +460,25 @@ mod tests {
                     std::collections::BTreeSet::from([partial, scattered]),
                     "the copy reads the operand and writes the output"
                 );
-                // The tree's programs, level by level: level `l` pairs the level before's items
-                // — `W / 2^(l+1)` adds, the last level's one writing the output — each named
-                // for its level and its pair.
-                let mut at = 1usize;
-                for level in 0..n.trailing_zeros() {
-                    for i in 0..(n >> (level + 1)) {
-                        assert_eq!(
-                            mine[at].op_name,
-                            format!(
-                                "tpscatter_s{}_r{}_l{}_{}",
-                                scatter.id.index(),
-                                me.get(),
-                                level,
-                                i
-                            )
-                        );
-                        at += 1;
-                    }
+                // The fold's adds, one per leg past the first, each named for its leg.
+                for (i, e) in mine[1..].iter().enumerate() {
+                    assert_eq!(
+                        e.op_name,
+                        format!("tpscatter_s{}_r{}_a{}", scatter.id.index(), me.get(), i + 1)
+                    );
                 }
-                assert_eq!(at, mine.len(), "the tree's programs, level by level");
-                // ⭐ THE PAIRING, STATED LITERALLY AT W = 4 — not recomputed from the law the
-                // lowering runs: level 0 pairs the partials `(q0, q1)` and `(q2, q3)`, level 1
-                // the two sums, the final writing the output. `q_me` is the output (the copy
-                // wrote it); every other `q_s` is rank `s`'s landing; a pair's sum lands in the
-                // block of the pair's member that is not `me`'s own leg — the other member's for
-                // `me`'s own pair, the first's for every other.
+                // ⭐ THE FOLD, STATED LITERALLY AT W = 4 — not recomputed from the law the
+                // lowering runs: the flat left fold in absolute rank order, `q_me` in the output
+                // (the copy wrote it), every other `q_s` rank `s`'s landing. The running sum
+                // before `me`'s leg lives in the block of the leg just consumed, from `me`'s
+                // leg on in the output.
                 if T::RANKS == 4 {
                     let (o, w) = (scattered, block);
                     let literal: [([u32; 2], u32); 3] = match me.get() {
-                        0 => [([o, w(1)], w(1)), ([w(2), w(3)], w(2)), ([w(1), w(2)], o)],
-                        1 => [([w(0), o], w(0)), ([w(2), w(3)], w(2)), ([w(0), w(2)], o)],
-                        2 => [([w(0), w(1)], w(0)), ([o, w(3)], w(3)), ([w(0), w(3)], o)],
-                        _ => [([w(0), w(1)], w(0)), ([w(2), o], w(2)), ([w(0), w(2)], o)],
+                        0 => [([o, w(1)], o), ([o, w(2)], o), ([o, w(3)], o)],
+                        1 => [([w(0), o], o), ([o, w(2)], o), ([o, w(3)], o)],
+                        2 => [([w(0), w(1)], w(1)), ([w(1), o], o), ([o, w(3)], o)],
+                        _ => [([w(0), w(1)], w(1)), ([w(1), w(2)], w(2)), ([w(2), o], o)],
                     };
                     for (row, e) in literal.iter().zip(&mine[1..]) {
                         let (reads, write) = row;
@@ -494,13 +488,13 @@ mod tests {
                         assert_eq!(
                             set_of(e),
                             want,
-                            "rank {}'s literal tree: reads {reads:?}, writes {write}",
+                            "rank {}'s literal fold: reads {reads:?}, writes {write}",
                             me.get()
                         );
                     }
                 }
                 // `me`'s own block: nothing lands in it and nothing reads it — `q_me` comes from
-                // the operand, and no pair's target is `me`'s own leg.
+                // the operand, and no leg of the fold is `me`'s own landing.
                 for e in &mine {
                     assert!(
                         !set_of(e).contains(&block(me.get())),
@@ -514,7 +508,7 @@ mod tests {
                     .iter()
                     .filter(|e| {
                         e.tp_consume.is_some_and(|c| {
-                            c.exchange.kind() == CollectiveKind::AllGather && c.plays_at == me
+                            c.kind == CollectiveKind::AllGather && c.plays_at == me
                         })
                     })
                     .collect();
@@ -522,7 +516,7 @@ mod tests {
                 for (s, e) in gathered.iter().enumerate() {
                     let c = e.tp_consume.unwrap();
                     assert_eq!(
-                        (c.exchange.kind(), c.operand, c.cut),
+                        (c.kind, c.operand, c.cut),
                         (CollectiveKind::AllGather, PlaceId::Act(scattered), next_cut),
                         "the gather reads the scatter's output at the next cut"
                     );
@@ -653,11 +647,7 @@ mod tests {
             let shifts = launch_index(&ops, FoldGrouping::Split);
             let consumes: Vec<_> = shifts.iter().filter_map(|s| s.tp).collect();
             assert_eq!(consumes.len(), n, "one consume group per rank");
-            assert!(
-                consumes
-                    .iter()
-                    .all(|c| c.exchange.kind() == CollectiveKind::AllGather)
-            );
+            assert!(consumes.iter().all(|c| c.kind == CollectiveKind::AllGather));
             let groups: Vec<crate::bundle_code::LaunchGroup<'static, T>> = shifts
                 .iter()
                 .map(|kv| crate::bundle_code::LaunchGroup {
@@ -768,12 +758,12 @@ mod tests {
     }
 
     /// ⭐ THE STATIC AUDIT (#1007 §5), AT EVERY WORLD — the ALL-REDUCE path, at a width that does
-    /// not split: every partner's block a rank's round consumes
-    /// read is addressed, in the very input dxp compiles, at its TYPED placement
-    /// (`SEGMENT_OFFSETS[segment]` plus the offset, the emitter's own segment law), once per core the
-    /// reading descriptor runs on; the rank's OWN block, and every peer that is no round's partner,
-    /// are never read. (Compiled by hand with `dxp_standalone` through the `dump_tp_consume_sdsc`
-    /// example. The reduce-scatter path has its own audit below,
+    /// not split: every peer's block a rank's fold consumes read is addressed, in the very input
+    /// dxp compiles, at its TYPED placement (`SEGMENT_OFFSETS[segment]` plus the offset, the
+    /// emitter's own segment law), once per core the reading descriptor runs on; the rank's OWN
+    /// block is never read — its share comes from its operand. (Compiled by hand with
+    /// `dxp_standalone` through the `dump_tp_consume_sdsc` example. The reduce-scatter path has
+    /// its own audit below,
     /// [`each_scatter_consume_reads_each_peers_block_at_its_typed_placement`].)
     #[test]
     fn each_consume_reads_its_partners_blocks_at_their_typed_placement() {
@@ -811,9 +801,6 @@ mod tests {
                     "rank {}'s consume states no address",
                     me.get()
                 );
-                let partners: Vec<_> = ktir_superdsc::collective::pairwise_rounds::<T>()
-                    .map(|round| me.partner(round))
-                    .collect();
                 for s in ranks::<T>() {
                     let (want, size) = at(cut.block_tid(s));
                     let reads: Vec<u64> = starts
@@ -821,13 +808,12 @@ mod tests {
                         .copied()
                         .filter(|a| (want..want + size).contains(a))
                         .collect();
-                    if !partners.contains(&s) {
+                    if s == me {
                         assert!(
                             reads.is_empty(),
-                            "world {}: rank {} reads rank {}'s block, no round's partner",
+                            "world {}: rank {} reads its own block, not its operand",
                             T::RANKS,
-                            me.get(),
-                            s.get()
+                            me.get()
                         );
                     } else {
                         assert!(
@@ -890,7 +876,7 @@ mod tests {
             let cut = ops
                 .iter()
                 .filter_map(|e| e.tp_consume)
-                .find(|c| c.exchange.kind() == CollectiveKind::ReduceScatter)
+                .find(|c| c.kind == CollectiveKind::ReduceScatter)
                 .unwrap()
                 .cut;
             let at = |tid: u32| {
@@ -1107,9 +1093,7 @@ mod tests {
                 let c = ops
                     .iter()
                     .filter_map(|e| e.tp_consume)
-                    .find(|c| {
-                        c.exchange.kind() == CollectiveKind::ReduceScatter && c.plays_at == me
-                    })
+                    .find(|c| c.kind == CollectiveKind::ReduceScatter && c.plays_at == me)
                     .unwrap();
                 assert_eq!(c.operand, ktir_superdsc::place::PlaceId::Act(partial));
                 assert_eq!(

@@ -18,7 +18,8 @@ use flex_rs::control_block_wire::ControlBlockWire;
 use flex_rs::scheduler::RunPlace;
 
 use crate::runtime::{
-    BatchedCb, BatchedCompute, ByteSize, DevAddr, RdmaEnd, RdmaSend, Stream, prog_offset_base,
+    BatchedCb, BatchedCompute, ByteSize, CardStream, DevAddr, RdmaEnd, RdmaSend, RenderedCanvas,
+    prog_offset_base,
 };
 use crate::superdsc_exec::{LaunchWhere, Ops, SEG_INTERMEDIATE, SEG_KV, SEG_MASK, SEG_WEIGHT};
 use scratchy_target_spyre::bundle_code::collective::{
@@ -202,12 +203,16 @@ pub(crate) fn launch_site<T: ktir_superdsc::collective::Tp>(
 }
 
 /// A collective's consume as a session BOUND it: the send its baked placements name, for the rank
-/// that plays it. Minted only at bind (`superdsc_exec::bind_ops`), for the consumes the session
-/// plays.
+/// that plays it, and the window the bundle bakes (the send's own resolution ran over it — one
+/// value, both facts). Minted only at bind (`superdsc_exec::bind_ops`), for the consumes the
+/// session plays.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BoundCollective<T: ktir_superdsc::collective::Tp> {
     pub(crate) send: TpSend<T>,
     pub(crate) me: Rank<T>,
+    /// The baked window — the ONE layout statement a wait's landing reads
+    /// (`RecvWindow::slot_offset`), the same value the send's `window_offset` was cut from.
+    pub(crate) window: ktir_superdsc::collective::RecvWindow<T>,
 }
 
 /// What [`site_cbs`] reads off a group: its launch order, its consume (the bundle's), and the
@@ -269,10 +274,18 @@ pub(crate) fn site_cbs<T: ktir_superdsc::collective::Tp>(
             // ⭐ THE CUT: a send is its messages (`TpSend::messages`), one F-send each, to peer
             // `to` — reading `to`'s own fragment of the operand (`TpConsume::send_fragment`) —
             // signalling this rank's sid for each slot.
-            CbStep::Send { to, .. } => {
-                let (Some(BoundCollective { send, me }), Some(l)) = (bound, launch.as_ref()) else {
+            CbStep::Send { to, consume, .. } => {
+                let (Some(BoundCollective { send, me, .. }), Some(l)) = (bound, launch.as_ref())
+                else {
                     bail!("group {index} sends with no binding or after its launch");
                 };
+                // ⭐ THE ROW HEAD — the exchange's FIRST peer's messages: every peer's list is
+                // the same slot enumeration (the even-split law the wait mint below already
+                // reads), so the first peer's are their slots' heads, ONE per (collective,
+                // slot). The VF's render fills a slot's counter row at its head and only
+                // there — the count law's own cadence: the fill a wait counts is one per
+                // collective per slot, minted here beside the wait that consumes it.
+                let row_head = consume.peers().next() == Some(to);
                 for m in send.messages(to) {
                     out.push(BatchedCb::Send(RdmaSend {
                         sid: Sid::of(me, m.slot).get(),
@@ -287,6 +300,7 @@ pub(crate) fn site_cbs<T: ktir_superdsc::collective::Tp>(
                         // independently — its own sid, its own XSEG entry, its own wait — so the
                         // run exists only in these flags; never emit them.
                         place: RunPlace::ALONE,
+                        row_head,
                         barrier: std::mem::replace(&mut first_send, false),
                     }));
                 }
@@ -294,7 +308,10 @@ pub(crate) fn site_cbs<T: ktir_superdsc::collective::Tp>(
             // ⭐ AND THE PAIRING: every one of peer `from`'s messages bumps its slot's counter on
             // `from`'s sid exactly once — because each is its own run's last (`RunPlace::ALONE`
             // above, per the count law on `Message`) — and a wait consumes exactly one count, so
-            // `from`'s N messages are waited for N times, once per slot. Every rank's send is
+            // `from`'s N messages are waited for N times, once per slot. This rank's row fill
+            // for the slot lands once per collective too, at the head minted above, so the
+            // fill count and the wait count advance together, replay by replay. Every rank's
+            // send is
             // this rank's own — the forward is SPMD and the fragment is the payload's — so this
             // rank's messages name `from`'s slots too.
             // ⭐ ONE WAIT CB PER MESSAGE SLOT, OVER EVERY PEER OF THE EXCHANGE AT ONCE. The wdone
@@ -305,8 +322,13 @@ pub(crate) fn site_cbs<T: ktir_superdsc::collective::Tp>(
             // peer for an all-gather, the round's one partner for an all-reduce round); the CB for
             // the slot is staged at the first and covers them all, so the later steps stage nothing.
             CbStep::Wait { from, consume, .. } => {
-                let Some(BoundCollective { send, .. }) = bound else {
+                let Some(BoundCollective { send, window, .. }) = bound else {
                     bail!("group {index} waits with no binding");
+                };
+                // the landing's launch: the window end resolves against the same
+                // `tensor_allocs` the send's does, so both ends state one layout
+                let Some(l) = launch.as_ref() else {
+                    bail!("group {index} waits before its launch binds the window");
                 };
                 if consume.peers().next() != Some(from) {
                     continue;
@@ -317,6 +339,14 @@ pub(crate) fn site_cbs<T: ktir_superdsc::collective::Tp>(
                 for m in send.messages(from) {
                     out.push(BatchedCb::Wait {
                         sids: consume.peers().map(|p| Sid::of(p, m.slot).get()).collect(),
+                        // each peer's landing — the peer's own block of this rank's window, the
+                        // SAME message's slot in it (`RecvWindow::slot_offset`, the one layout
+                        // law), through the SAME `end()` the send's window end takes
+                        landings: consume
+                            .peers()
+                            .map(|p| end(l, WINDOW_SEGMENT as u8, window.slot_offset(p, m.slot)))
+                            .collect::<Result<Vec<_>>>()?,
+                        bytes: m.bytes,
                     });
                 }
             }
@@ -337,7 +367,7 @@ pub(crate) fn site_cbs<T: ktir_superdsc::collective::Tp>(
 
 /// The base-address-table entry a send to `to` names: the peer's rank, the entry
 /// `runtime::link_peers` installs that card's region-2 address at on every other card.
-pub(crate) fn base_addr_entry<T: ktir_superdsc::collective::Tp>(to: Rank<T>) -> u8 {
+pub fn base_addr_entry<T: ktir_superdsc::collective::Tp>(to: Rank<T>) -> u8 {
     // A rank is below `collective::MAX_WORLD`, far below a byte.
     to.get() as u8
 }
@@ -371,69 +401,71 @@ pub(crate) fn walk_items<T: ktir_superdsc::collective::Tp>(
 }
 
 /// ⭐ THE REPLAY CANVAS, AS A TYPE — the walk's own staged batch, rendered
-/// through the one render door. The field is private to this module and the
-/// constructors below are its only producers: a canvas that is not a rendered
-/// walk cannot be written, so there is no second construction to compare
-/// against and no parity left to prove at load — the plan twin this type
-/// replaced was a second statement of the walk, and the boot-time parity gate
-/// that checked it was the compensation for that second statement.
+/// through the one render door ([`CardStream::render_batch`]). The field is
+/// private to this module and the constructor below is its only producer: a
+/// canvas that is not a rendered walk cannot be written, so there is no second
+/// construction to compare against and no parity left to prove at load — the
+/// plan twin this type replaced was a second statement of the walk, and the
+/// boot-time parity gate that checked it was the compensation for that second
+/// statement.
 ///
 /// Nothing a launch addresses moves with the step's position (a walk's body
 /// shifts by its own trip; every other group launches where the bake placed
-/// it), so one canvas per launch row IS every step's CBs for that row.
-pub(crate) struct WalkCanvas {
-    cbs: std::sync::Arc<Vec<ControlBlockWire>>,
-    /// The walk's host fence — the OR over every row merged into this canvas.
+/// it), so one canvas per launch row IS every step's CBs for that row. The
+/// image type is the role's (`C: RenderedCanvas` — the PF's is
+/// `Arc<Vec<ControlBlockWire>>`), so a session over any role's stream caches
+/// the same walk as that role's images.
+pub(crate) struct WalkCanvas<C: RenderedCanvas = std::sync::Arc<Vec<ControlBlockWire>>> {
+    cbs: C,
+    /// The walk's host fence for this row.
     barrier: bool,
 }
 
-impl WalkCanvas {
+impl<C: RenderedCanvas> WalkCanvas<C> {
     /// THE constructor: the walk's own enumeration (`fold_plan::launches`),
     /// staged by [`walk_items`] and rendered by the same door the submit path
     /// renders through. A non-empty ops list stages at least one launch, so a
     /// canvas from this door is never empty.
-    pub(crate) fn of_walk<T: ktir_superdsc::collective::Tp>(
+    pub(crate) fn of_walk<'a, T: ktir_superdsc::collective::Tp, S: CardStream<'a, Rendered = C>>(
         ops: &Ops<T>,
         tables: &SegTables<'_>,
         where_: &LaunchWhere,
-        stream: &Stream<'_>,
+        stream: &S,
     ) -> Result<Self> {
         let (items, barrier) = walk_items(ops, tables, where_)?;
         Ok(Self {
-            cbs: std::sync::Arc::new(stream.render_batch(&items, 1)?),
+            cbs: stream.render_batch(&items, 1)?,
             barrier,
         })
     }
 
-    /// One derivation's rows, concatenated. The merge preserves the invariant
-    /// — a concatenation of rendered walks is a rendered walk — and stamps the
-    /// canvas's first CB with the same EDEP1 the submit path stamps
-    /// (`ResponseWorker::prepare_cbs`, the vendor `Finalize` port at
-    /// control_block_stream.cpp:423): the replay patch rewrites tags in place
-    /// and never touches the CTRL mode bits, so what derivation stores is what
-    /// every replay of this image submits — a cached image must not hold the
-    /// EDEP0 its rows were rendered with. The submit-side stamp makes the two
-    /// agree rather than this one being load-bearing (a double-set of the same
-    /// value is fine; a miss is the defect).
-    pub(crate) fn merged(mut rows: Vec<Self>) -> Self {
-        let mut cbs = Vec::new();
-        let mut barrier = false;
-        for row in rows.drain(..) {
-            cbs.extend(row.cbs.iter().copied());
-            barrier |= row.barrier;
-        }
-        if let Some(first) = cbs.first_mut() {
-            first.set_edep(1);
-        }
-        Self {
-            cbs: std::sync::Arc::new(cbs),
-            barrier,
-        }
+    /// The rendered image — shared by every replay's submission, which stamps
+    /// pool-leased tags on the copy the submit door takes. Read-only: a caller
+    /// can submit this image but can never construct one.
+    pub(crate) fn image(&self) -> &C {
+        &self.cbs
     }
 
+    /// The walk's host fence over this row.
+    pub(crate) fn barrier(&self) -> bool {
+        self.barrier
+    }
+
+    /// How many CBs the canvas renders — the player's accounting line.
+    pub(crate) fn len(&self) -> usize {
+        self.cbs.num_cbs()
+    }
+
+    /// The zero-CB degenerate — true only of a canvas no walk staged.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cbs.num_cbs() == 0
+    }
+}
+
+impl WalkCanvas<std::sync::Arc<Vec<ControlBlockWire>>> {
     /// The degenerate zero-row canvas. A derivation never produces one (a
     /// prepared session's prefix and suffix lists are allocated
-    /// unconditionally, so a derivation merges at least one row); only the
+    /// unconditionally, so a derivation carries at least one row); only the
     /// cardless cache-accounting test holds one, for a payload it never
     /// replays.
     #[cfg(test)]
@@ -442,28 +474,6 @@ impl WalkCanvas {
             cbs: std::sync::Arc::new(Vec::new()),
             barrier: false,
         }
-    }
-
-    /// The rendered CBs — shared by every replay's submission batch, which
-    /// clones them out to stamp pool-leased tags. Read-only: a caller can
-    /// submit this canvas but can never construct one.
-    pub(crate) fn cbs(&self) -> &std::sync::Arc<Vec<ControlBlockWire>> {
-        &self.cbs
-    }
-
-    /// The walk's host fence over the whole canvas.
-    pub(crate) fn barrier(&self) -> bool {
-        self.barrier
-    }
-
-    /// How many CBs the canvas renders — the player's accounting line.
-    pub(crate) fn len(&self) -> usize {
-        self.cbs.len()
-    }
-
-    /// The zero-row degenerate — true only of [`WalkCanvas::empty`].
-    pub(crate) fn is_empty(&self) -> bool {
-        self.cbs.is_empty()
     }
 }
 
@@ -474,8 +484,8 @@ mod tests {
     use flex_rs::address::{ByteOffset, RegionId};
     use flex_rs::memory_region::DomainId;
     use scratchy_target_spyre::bundle_code::collective::{
-        CutPayload, Exchange, LandingSlot, Payload, Rank, Tp, TpWorld, WindowCut, WireBytes, World,
-        fragments, pairwise_rounds, ranks,
+        CollectiveKind, CutPayload, FLIT_BYTES, LandingSlot, Payload, RDMA_MESSAGE_CAP_BYTES, Rank,
+        RecvWindow, Tp, TpWorld, WindowCut, WireBytes, World, fragments, ranks,
     };
 
     /// One launch over seven distinct segment bases, region `10 + segment`.
@@ -496,13 +506,27 @@ mod tests {
     }
 
     fn consume<T: Tp>(me: Rank<T>) -> TpConsume<T> {
+        let fragment = fragments(1, 2048, Payload::from(WireBytes::CAP)).unwrap()[0];
         TpConsume {
+            kind: CollectiveKind::AllReduce,
             operand: scratchy_target_spyre::bundle_code::PlaceId::Act(7),
-            fragment: fragments(1, 2048, Payload::from(WireBytes::CAP)).unwrap()[0],
+            fragment,
+            // Inert here: only a scatter's sends read the block.
+            block: fragment,
             plays_at: me,
             cut: WindowCut::of_collective(0),
-            exchange: Exchange::EveryPeer,
         }
+    }
+
+    /// The window a binding bakes — a block of three messages at the offset the tests' sends
+    /// name, valid at every world the checks run (a world's `MESSAGES_PER_CUT` is at least
+    /// three at every width up to 8).
+    fn window<T: Tp>() -> RecvWindow<T> {
+        RecvWindow::new(
+            1 << 20,
+            Payload::new(2 * RDMA_MESSAGE_CAP_BYTES + FLIT_BYTES).unwrap(),
+        )
+        .unwrap()
     }
 
     fn region(e: &RdmaEnd) -> u64 {
@@ -531,7 +555,11 @@ mod tests {
                     SiteTp {
                         index: 5,
                         consume: Some(consume(me)),
-                        bound: Some(BoundCollective { send, me }),
+                        bound: Some(BoundCollective {
+                            send,
+                            me,
+                            window: window(),
+                        }),
                     },
                     launch(),
                 )
@@ -550,6 +578,11 @@ mod tests {
                     );
                     assert_eq!(s.place, RunPlace::ALONE);
                     assert_eq!(
+                        s.row_head,
+                        i == 0,
+                        "only the first peer's messages are their slots' row heads"
+                    );
+                    assert_eq!(
                         s.barrier,
                         i == 0,
                         "only the first send waits on the compute"
@@ -564,64 +597,12 @@ mod tests {
                     );
                 }
                 let want: Vec<u8> = peers.iter().map(|&p| Sid::of(p, slot).get()).collect();
-                assert!(matches!(&cbs[n], BatchedCb::Wait { sids } if *sids == want));
+                assert!(matches!(&cbs[n], BatchedCb::Wait { sids, .. } if *sids == want));
                 assert!(matches!(cbs[n + 1], BatchedCb::Consume(_)));
             }
         }
         check::<TpWorld<2>>();
         check::<TpWorld<3>>();
-        check::<TpWorld<4>>();
-        check::<TpWorld<8>>();
-    }
-
-    /// An all-reduce round's site, at every power-of-two world: ONE send, to the round's partner
-    /// alone (its BAT entry), barriered behind the compute that wrote the running sum; ONE wait,
-    /// on the partner's sid alone; then the barriered consume.
-    #[test]
-    fn a_pairwise_round_site_sends_to_and_waits_on_its_partner_alone() {
-        fn check<T: Tp>() {
-            let cut = WindowCut::of_collective(0);
-            let slot = LandingSlot::of(cut, 0).unwrap();
-            for me in ranks::<T>() {
-                for round in pairwise_rounds::<T>() {
-                    let c = TpConsume {
-                        exchange: Exchange::Pairwise(round),
-                        ..consume(me)
-                    };
-                    let send = TpSend {
-                        consume: c,
-                        source_segment: 3,
-                        source_offset: 4096,
-                        window_offset: 1 << 20,
-                        bytes: CutPayload::new(Payload::new(4096).unwrap()).unwrap(),
-                        cut,
-                    };
-                    let cbs = site_cbs(
-                        SiteTp {
-                            index: 5,
-                            consume: Some(c),
-                            bound: Some(BoundCollective { send, me }),
-                        },
-                        launch(),
-                    )
-                    .unwrap();
-                    let partner = me.partner(round);
-                    assert_eq!(cbs.len(), 3, "world {} round {}", T::RANKS, round.get());
-                    let BatchedCb::Send(s) = &cbs[0] else {
-                        panic!("the send leads");
-                    };
-                    assert_eq!(
-                        (s.sid, s.dest_tid, s.barrier),
-                        (Sid::of(me, slot).get(), partner.get() as u8, true)
-                    );
-                    assert!(
-                        matches!(&cbs[1], BatchedCb::Wait { sids } if *sids == [Sid::of(partner, slot).get()])
-                    );
-                    assert!(matches!(cbs[2], BatchedCb::Consume(_)));
-                }
-            }
-        }
-        check::<TpWorld<2>>();
         check::<TpWorld<4>>();
         check::<TpWorld<8>>();
     }
@@ -649,7 +630,11 @@ mod tests {
             SiteTp {
                 index: 1,
                 consume: Some(consume(me)),
-                bound: Some(BoundCollective { send, me }),
+                bound: Some(BoundCollective {
+                    send,
+                    me,
+                    window: window(),
+                }),
             },
             launch(),
         )
@@ -682,6 +667,12 @@ mod tests {
                  a non-last message's sid can never satisfy its wait"
             );
             assert_eq!(
+                sends.iter().map(|s| s.row_head).collect::<Vec<_>>(),
+                [p == 0, p == 0],
+                "the first peer's every message is its slot's row head — one fill per \
+                 (collective, slot), the count law's cadence with the waits below"
+            );
+            assert_eq!(
                 sends.iter().map(|s| s.sid).collect::<Vec<_>>(),
                 [Sid::of(me, slot(0)).get(), Sid::of(me, slot(1)).get()]
             );
@@ -689,7 +680,7 @@ mod tests {
         let waits = &cbs[2 * peers.len()..2 * peers.len() + 2];
         for m in 0..2 {
             let want: Vec<u8> = peers.iter().map(|&p| Sid::of(p, slot(m)).get()).collect();
-            assert!(matches!(&waits[m as usize], BatchedCb::Wait { sids } if *sids == want));
+            assert!(matches!(&waits[m as usize], BatchedCb::Wait { sids, .. } if *sids == want));
         }
         assert!(matches!(cbs.last(), Some(BatchedCb::Consume(_))));
     }
