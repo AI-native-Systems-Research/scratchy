@@ -67,6 +67,13 @@ use scratchy_serving_engine::worker_factory::Served;
 /// directly — an attacker-controlled allocation size (CWE-789).
 const MAX_N: u32 = 128;
 
+/// Upper bound on the sequences one call may fan out to (`prompts * n`), sized to the scheduler's
+/// default `max_num_seqs` — the concurrency a single call can reasonably claim before it
+/// monopolizes the queue. Without this, a client-supplied prompt count feeds
+/// `Vec::with_capacity(total)` and one child request per sequence directly — an
+/// attacker-controlled allocation size (CWE-789), the same defect `MAX_N` closes for `n`.
+const MAX_SEQUENCES_PER_CALL: usize = 256;
+
 fn validate_n(n: u32, params: &SamplingParams) -> ServeResult<usize> {
     if n > MAX_N {
         return Err(ServeError::Validation(format!(
@@ -76,6 +83,30 @@ fn validate_n(n: u32, params: &SamplingParams) -> ServeResult<usize> {
     // `params` carries the temperature the request samples at, generation defaults applied.
     (params.check_greedy_n(n)).map_err(|msg| ServeError::Validation(msg.into_owned()))?;
     Ok(n.max(1) as usize)
+}
+
+/// A call's fan-out (`prompts * n`) may not exceed [`MAX_SEQUENCES_PER_CALL`]. One law, stated
+/// here, consumed by every fan-out site (completion and completion_stream). Returns the checked
+/// total. Callers run it BEFORE any per-prompt work — a call over the cap must be refused before
+/// a single prompt is tokenized, not after all of them were.
+pub(crate) fn validate_fanout(prompts: usize, n: usize) -> ServeResult<usize> {
+    let total = prompts * n;
+    if total > MAX_SEQUENCES_PER_CALL {
+        return Err(ServeError::Validation(format!(
+            "a call may fan out to at most {MAX_SEQUENCES_PER_CALL} sequences (prompts x n), got {total}"
+        )));
+    }
+    Ok(total)
+}
+
+/// How many sequences a completion prompt fans out to, counted before any tokenization: a
+/// prompt list is one sequence per entry, anything else one.
+fn prompt_sequence_count(prompt: Option<&protocol::CompletionPrompt>) -> usize {
+    match prompt {
+        Some(protocol::CompletionPrompt::Multiple(texts)) => texts.len(),
+        Some(protocol::CompletionPrompt::MultipleTokenIds(seqs)) => seqs.len(),
+        _ => 1,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1323,6 +1354,9 @@ impl AsyncEngine {
         let sampling_params = self.build_sampling_params_from_completion(&request)?;
         let n = validate_n(request.n, &sampling_params)?;
 
+        // Refuse an over-cap fan-out before any per-prompt work.
+        let total = validate_fanout(prompt_sequence_count(request.prompt.as_ref()), n)?;
+
         // Normalize prompt to Vec<Vec<u32>>.
         let mut prompts = self.tokenize_completion_prompts(&request)?;
 
@@ -1330,7 +1364,6 @@ impl AsyncEngine {
         for p in &mut prompts {
             truncate_prompt(p, request.truncate_prompt_tokens)?;
         }
-        let total = prompts.len() * n;
 
         // Per-HTTP-request metrics (once).
         let total_prompt_tokens: u32 = prompts.iter().map(|p| p.len() as u32).sum();
@@ -1513,6 +1546,9 @@ impl AsyncEngine {
         let sampling_params = self.build_sampling_params_from_completion(&request)?;
         let n = validate_n(request.n, &sampling_params)?;
 
+        // Refuse an over-cap fan-out before any per-prompt work.
+        let total = validate_fanout(prompt_sequence_count(request.prompt.as_ref()), n)?;
+
         // Normalize prompt to Vec<Vec<u32>>.
         let mut prompts = self.tokenize_completion_prompts(&request)?;
 
@@ -1520,7 +1556,6 @@ impl AsyncEngine {
         for p in &mut prompts {
             truncate_prompt(p, request.truncate_prompt_tokens)?;
         }
-        let total = prompts.len() * n;
 
         // Per-HTTP-request metrics (once).
         // Per-HTTP-request metrics (once).
@@ -5842,6 +5877,69 @@ mod tests {
             make_completion_request(Some(protocol::CompletionPrompt::TokenIds(vec![1; 5000])));
         assert!(engine.completion(too_long).await.is_err());
         assert_eq!(engine.calls_submitted(), 2, "a refused call never counts");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_calls_fan_out_is_capped_at_the_schedulers_concurrency() {
+        let engine = Arc::new(make_test_engine());
+        engine.spawn_step_loop();
+
+        // 256 prompts x n=1 is the cap and passes.
+        let at_cap = protocol::CompletionRequest {
+            n: 1,
+            ..make_completion_request(Some(protocol::CompletionPrompt::MultipleTokenIds(
+                vec![vec![1, 2]; MAX_SEQUENCES_PER_CALL],
+            )))
+        };
+        assert_eq!(
+            engine.completion(at_cap).await.unwrap().choices.len(),
+            MAX_SEQUENCES_PER_CALL
+        );
+
+        // One more prompt (or the same count with n>1) is refused before any
+        // child request is minted or any capacity is reserved.
+        let over_cap = protocol::CompletionRequest {
+            n: 1,
+            ..make_completion_request(Some(protocol::CompletionPrompt::MultipleTokenIds(
+                vec![vec![1, 2]; MAX_SEQUENCES_PER_CALL + 1],
+            )))
+        };
+        let err = engine.completion(over_cap).await.unwrap_err().to_string();
+        assert!(err.contains("fan out"), "error was: {err}");
+        assert_eq!(
+            engine.calls_submitted(),
+            1,
+            "an over-cap call never counts as submitted"
+        );
+
+        // prompts x n is the fan-out: 129 prompts at n=2 is over the cap too.
+        let fanned_over =
+            protocol::CompletionRequest {
+                n: 2,
+                ..make_completion_request(Some(protocol::CompletionPrompt::MultipleTokenIds(
+                    vec![vec![1, 2]; 129],
+                )))
+            };
+        assert!(engine.completion(fanned_over).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_over_cap_fan_out_is_refused_before_any_prompt_is_processed() {
+        // truncate_prompt_tokens=0 is refused by truncate_prompt, once per prompt, which
+        // runs inside tokenize_completion_prompts — the per-prompt work the cap must
+        // precede. If the cap ran after it, the error would be the truncate one; the
+        // fan-out error is proof no per-prompt work ran.
+        let engine = Arc::new(make_test_engine());
+        engine.spawn_step_loop();
+        let over_cap = protocol::CompletionRequest {
+            n: 1,
+            truncate_prompt_tokens: Some(0),
+            ..make_completion_request(Some(protocol::CompletionPrompt::MultipleTokenIds(
+                vec![vec![1; 5000]; MAX_SEQUENCES_PER_CALL + 1],
+            )))
+        };
+        let err = engine.completion(over_cap).await.unwrap_err().to_string();
+        assert!(err.contains("fan out"), "error was: {err}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
