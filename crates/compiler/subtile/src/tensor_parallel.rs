@@ -1012,8 +1012,8 @@ impl<T: World> Weave<'_, T> {
                 return Err(ShardRefusal::GroupsEscape { op: j });
             }
             // A copy is held by several ranks: gathering it would need an all-gather that reads
-            // one rank of each block, which no target lowers. [`shard`] takes the copy law back
-            // from the projection behind it and analyses the forward again.
+            // one rank of each block, which no target lowers. [`shard`] analyses the forward
+            // again with every copy withdrawn.
             Placement::Split(Axis::ColCopies { .. } | Axis::HeadRowCopies { .. }) => {
                 return Err(ShardRefusal::HeadCopyEscape { op: j });
             }
