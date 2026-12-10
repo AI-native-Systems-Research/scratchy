@@ -106,13 +106,13 @@ impl BundleTensor {
         }
     }
 
-    /// Whether the forward states this tensor as the TRANSPOSE of its on-disk bytes — the fact
-    /// that decides its staged shape's orientation and the frame its slice law is cut in. The
-    /// router's projection is stated `[k = hidden, n = E]` over its disk `[E, hidden]`, as every
-    /// projection's weight is; an expert bank is stated `[E·out, in]`, its disk order itself, and a
-    /// gain or scale is a row.
-    pub const fn stated_transposed(self) -> bool {
-        matches!(self, Self::RouterGate)
+    /// Whether this tensor is a GEMM's weight operand — the fact that decides its staged
+    /// shape's orientation (a gemm weight is `[n, k]` on disk; a gain or scale is not).
+    pub const fn is_gemm_operand(self) -> bool {
+        matches!(
+            self,
+            Self::RouterGate | Self::ExpertGateW | Self::ExpertUpW | Self::ExpertDownW
+        )
     }
 }
 

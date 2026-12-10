@@ -437,13 +437,6 @@ impl LoweringInput {
 /// the other becomes `up` regardless of input order. Op references are
 /// re-indexed after the dropped `Silu`s are removed.
 pub fn fuse_silu_mul(input: &LoweringInput) -> LoweringInput {
-    fuse_silu_mul_indexed(input).0
-}
-
-/// [`fuse_silu_mul`], with its re-indexing: each input op's index in the fused input, `None` for a
-/// `Silu` the fusion dropped (its `Mul` became the `SiluMul`). The one statement of the map, for a
-/// caller that keys facts of the unfused input onto the fused one.
-pub fn fuse_silu_mul_indexed(input: &LoweringInput) -> (LoweringInput, Vec<Option<usize>>) {
     use std::collections::HashMap;
     let n = input.ops.len();
 
@@ -490,7 +483,7 @@ pub fn fuse_silu_mul_indexed(input: &LoweringInput) -> (LoweringInput, Vec<Optio
         }
     }
     if fuse_at.is_empty() {
-        return (input.clone(), (0..n).map(Some).collect());
+        return input.clone();
     }
 
     // Old op index → new index, with the dropped `Silu`s removed.
@@ -537,18 +530,11 @@ pub fn fuse_silu_mul_indexed(input: &LoweringInput) -> (LoweringInput, Vec<Optio
             });
         }
     }
-    let index = new_idx
-        .iter()
-        .map(|&j| (j != usize::MAX).then_some(j))
-        .collect();
-    (
-        LoweringInput {
-            sources: input.sources.clone(),
-            dims: input.dims.clone(),
-            ops,
-            result: new_idx[input.result],
-            exported: input.exported.map(|e| new_idx[e]),
-        },
-        index,
-    )
+    LoweringInput {
+        sources: input.sources.clone(),
+        dims: input.dims.clone(),
+        ops,
+        result: new_idx[input.result],
+        exported: input.exported.map(|e| new_idx[e]),
+    }
 }

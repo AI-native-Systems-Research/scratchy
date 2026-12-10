@@ -1171,7 +1171,7 @@ pub(crate) fn read_through_sources<F: RopeForm>(
     source
 }
 
-/// ⭐ ONE NODE OF THE WALK, UNDER THE ROUTED-BLOCK FOLD: a step the fold absorbed lowers nothing of
+/// ⭐ ONE NODE OF THE WALK, UNDER THE ROUTED BLOCKS: a step a block absorbed lowers nothing of
 /// its own, the combine that drives a block lowers the block's one program
 /// ([`scratchy_triton_splice::lower_routed_block`]), and every other node is [`lower_one_node`]'s.
 pub(crate) fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
@@ -1854,7 +1854,7 @@ pub struct BundleWiring {
     /// device's own ChainStage writes) and once per block in the block
     /// path; `Unchained` is every graph the mint did not touch.
     pub chain: crate::wiring::ChainFact,
-    /// ⭐ THE BANKS STAGED WIDER THAN THEIR CHECKPOINT — `(tid, rows)` for every folded block's bank
+    /// ⭐ THE BANKS STAGED WIDER THAN THEIR CHECKPOINT — `(tid, rows)` for every routed block's bank
     /// whose kernel binds rows its checkpoint does not state
     /// ([`crate::routed_block::RoutedBlocks::banks`], the placement's reading): the worker stages
     /// each expert's stated rows inside its staged ones, the rest zero.
@@ -2130,7 +2130,7 @@ pub fn paged_step_of_ir<F: RopeForm>(
 /// wiring pass that threads `None` does not get placement-independent answers, it gets no answers.
 pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
-    // The routed blocks the fold took whole: their minted buffers are load constants the
+    // The routed blocks: their minted buffers are load constants the
     // wiring lists ([`load_consts_of_ir`]).
     blocks: &crate::routed_block::RoutedBlocks,
     weight_ids: &std::collections::HashSet<u32>,
@@ -2459,7 +2459,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
         u32,
         ktir_superdsc::element_arrangement::ElementArrangement,
     >,
-    // The routed blocks the fold took whole, whose kernels' buffers were minted as sources
+    // The routed blocks, whose kernels' buffers were minted as sources
     // ([`crate::routed_block::RoutedBlocks::mint`]).
     blocks: &crate::routed_block::RoutedBlocks,
 ) -> Result<Vec<(u32, crate::wiring::LoadConst)>, SuperDscError> {
@@ -3012,7 +3012,7 @@ fn slot_holds(slot: Option<&TensorPlacement>, desc: &RetileDescriptor) -> Result
 /// weights) for the executor's per-iteration address advance.
 pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     tape: &scratchy_subtile::subtile_tape::SubtileTape,
-    // The graph, and the routed-experts blocks the fold took whole in it.
+    // The graph, and the routed-experts blocks found in it.
     graph: crate::routed_block::FoldedGraph<'_, F>,
     weight_ids: &std::collections::HashSet<u32>,
     // Swept KV extent for the decode attention (paged-attn ladder rung); FULL ⇒ full cap (byte-identical).

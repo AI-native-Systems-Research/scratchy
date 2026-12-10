@@ -3012,7 +3012,7 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
 }
 
 /// ⭐ A ROUTED-EXPERTS BLOCK'S GEOMETRY — every constexpr `kernels/moe.py` takes: each the fact the
-/// folded block's own steps state — its rows (`tokens`), the combine's `hidden`, the gate
+/// routed block's own steps state — its rows (`tokens`), the combine's `hidden`, the gate
 /// projection's width (`inter`), the sort's `experts` and `top_k`, and `RouteScale`'s constant —
 /// and the experts the persistent form walks a trip (`group`, [`RoutedBlockGeometry::grouped`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3490,7 +3490,7 @@ pub fn routed_block_compiler_buffers(
         .clone())
 }
 
-/// The folded block's operands, each the graph tensor its step states — the block's input (the
+/// The routed block's operands, each the graph tensor its step states — the block's input (the
 /// sort's), the router logits (the argsort's), the three expert banks (the projections' weights),
 /// the per-expert scale (`RouteExpertScale`'s), the combine's output — and the compiler's
 /// buffers, in the kernel's parameter order.

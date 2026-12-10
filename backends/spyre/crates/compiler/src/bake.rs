@@ -3761,7 +3761,7 @@ struct Declared<T: ktir_superdsc::collective::Tp> {
     #[cfg(feature = "spyre-emu")]
     query_rows: scratchy_triton_splice::GraphExtent,
     krg: scratchy_subtile::subtile_ir::SubtileIR,
-    /// The routed blocks the fold took whole in `krg`, their buffers minted, which the emulator's
+    /// The routed blocks found in `krg`, their buffers minted, which the emulator's
     /// numeric gate stages as the bake does.
     #[cfg(feature = "spyre-emu")]
     blocks: scratchy_target_spyre::routed_block::RoutedBlocks,
@@ -4567,7 +4567,7 @@ pub(crate) fn dump_wavefront_mega(
                          overflowing count is a bake bug, named here at the mint"
                     )
                 });
-                let (fused, fused_index) = scratchy_subtile::lower::fuse_silu_mul_indexed(&lwd.input);
+                let fused = scratchy_subtile::lower::fuse_silu_mul(&lwd.input);
                 let mut krg = scratchy_subtile::subtile_ir::lower_region(&fused, knb);
                 scratchy_target_spyre::routed_block::plain_router_ops(&mut krg);
                 // ⭐⭐⭐ THE CHAINED HEAD'S WIDENING PASS — ABOVE every mint, tie-gated
@@ -4711,12 +4711,11 @@ pub(crate) fn dump_wavefront_mega(
                         );
                     }
                 }
-                // ⭐ THE FOLD'S BLOCKS — the shared fold pass over the forward, its verdicts
-                // carried onto `krg`, and each block kernel's buffers minted as sources. LAST of
-                // the mints: a later source insert would move the minted ids.
-                let mut blocks =
-                    scratchy_target_spyre::routed_block::RoutedBlocks::of(lwd, &fused_index, &krg)
-                        .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
+                // ⭐ THE ROUTED BLOCKS — each found from its combine in the forward `krg` was
+                // lowered from, and each block kernel's buffers minted as sources. LAST of the
+                // mints: a later source insert would move the minted ids.
+                let mut blocks = scratchy_target_spyre::routed_block::RoutedBlocks::of(&fused, &krg)
+                    .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
                 blocks
                     .mint(&mut krg)
                     .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));

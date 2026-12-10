@@ -1,26 +1,21 @@
-//! ⭐ THE ROUTED-EXPERTS BLOCK AS ONE NODE — spyre's one row of the shared fold pass
-//! ([`scratchy_subtile::tape_folding`]), and its verdicts carried onto this crate's graph.
+//! ⭐ THE ROUTED-EXPERTS BLOCK AS ONE PROGRAM — spyre runs a routed-experts block as one program
+//! (`kernels/moe.py`), so its lowering finds each block's steps in the forward and lowers them
+//! together.
 //!
-//! Spyre runs a routed-experts block as one program (`kernels/moe.py`), so its fold table holds one
-//! row: [`FoldPattern::RoutedBlock`], at the routing kinds that kernel computes. The pass reads the
-//! forward's own op list, one step per op (the graph lowered untiled, as metal's is); the walk
-//! lowers spyre's tiled, silu-fused graph, so each verdict is carried over by source op through
-//! [`fuse_silu_mul_indexed`]'s own re-indexing and [`SubtileIR::op_output`]'s provenance. A step
-//! the fold absorbed lowers nothing; the combine that drives it lowers the block.
+//! A block is found from its combine, back along the forward's own operand edges (`BlockOps::at`):
+//! the routing `kernels/moe.py` computes, the gated experts, the combine. Its steps are carried
+//! onto this crate's graph by [`SubtileIR::op_output`]'s provenance. A step a block holds lowers
+//! nothing; the combine that drives it lowers the block.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use scratchy_subtile::extent::Extent;
-use scratchy_subtile::handoff::{EmbedState, LoweredDecode};
+use scratchy_subtile::lower::{InputRef, LoweringInput};
 use scratchy_subtile::ops::SubOpKind;
 use scratchy_subtile::subtile_ir::{
-    RopeForm, SubOp, SubtileIR, SubtileId, TensorId, TensorShape, ValidatedGraph, insert_sources,
-    lower_region,
+    RopeForm, SubOp, SubtileIR, SubtileId, TensorId, TensorShape, insert_sources,
 };
-use scratchy_subtile::subtile_tape::lower_dag_to_tape;
-use scratchy_subtile::tape_folding::{
-    FoldPattern, FusedShape, FusionTable, ModelFoldFacts, ROUTE_TAIL_STAGES, fold_tape,
-};
+use scratchy_subtile::tape_folding::ROUTE_TAIL_STAGES;
 use scratchy_triton_splice::{RoutedBlockGeometry, RoutedBlockTensors};
 
 /// ⭐ THE ROUTER'S NORM AND PROJECTION, STATED AS THE PLAIN OPS THEY ARE — the block's kernel takes
@@ -48,53 +43,206 @@ pub fn plain_router_ops<F: RopeForm>(ir: &mut SubtileIR<F>) {
     }
 }
 
-/// The commands spyre's fold table names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpyreFusion {
-    /// A routed-experts block, run by `kernels/moe.py`.
-    RoutedBlock,
+/// The forward's ops as a block is read off them: each op's operands, its kind, and the node of
+/// this crate's graph that computes it.
+struct ForwardOps<'a, F: RopeForm> {
+    forward: &'a LoweringInput,
+    ir: &'a SubtileIR<F>,
+    /// An op-output tensor → the nodes of `ir` writing it.
+    writers: BTreeMap<TensorId, Vec<SubtileId>>,
+    /// How many operand edges of the forward read each op.
+    readers: Vec<usize>,
 }
 
-/// The block `kernels/moe.py` computes: top-k of the router logits (argsort, the last `k`), their
-/// gather, `RouteScale`, a softmax over the `k`, `RouteExpertScale`; the gated experts; the combine.
-const ROUTED_BLOCK: FoldPattern<SpyreFusion> = {
-    use SubOpKind as K;
-    FoldPattern::RoutedBlock {
-        combine: K::ExpertCombine,
-        unsort: K::ExpertUnsort,
-        matmul: K::ExpertMatmul,
-        act: K::ExpertGatedAct,
-        sort: K::ExpertSort,
-        top_k: K::RouteTopK,
-        argsort: K::RouteArgsort,
-        gather: K::RouteGatherScores,
-        scores: [
-            Some(K::RouteScale),
-            Some(K::RouteSoftmax),
-            Some(K::RouteExpertScale),
-            None,
-        ],
-        kernel: SpyreFusion::RoutedBlock,
+impl<'a, F: RopeForm> ForwardOps<'a, F> {
+    fn new(forward: &'a LoweringInput, ir: &'a SubtileIR<F>) -> Self {
+        let mut writers: BTreeMap<TensorId, Vec<SubtileId>> = BTreeMap::new();
+        for n in &ir.nodes {
+            writers.entry(n.output.tensor).or_default().push(n.id);
+        }
+        let mut readers = vec![0usize; forward.ops.len()];
+        for op in &forward.ops {
+            for input in &op.inputs {
+                if let InputRef::Op(p) = *input {
+                    readers[p] += 1;
+                }
+            }
+        }
+        Self {
+            forward,
+            ir,
+            writers,
+            readers,
+        }
     }
-};
 
-/// Spyre's fusions, as declared data.
-pub const SPYRE_FUSIONS: FusionTable<SpyreFusion> = FusionTable {
-    counted: &[],
-    sweeps: &[&[ROUTED_BLOCK]],
-    rows: None,
-};
+    /// The nodes of the graph computing op `op`.
+    fn nodes(&self, op: usize) -> &[SubtileId] {
+        self.ir
+            .op_output
+            .get(op)
+            .and_then(|t| self.writers.get(t))
+            .map_or(&[], Vec::as_slice)
+    }
 
-/// The block pattern reads no model fact.
-const FACTS: ModelFoldFacts = ModelFoldFacts {
-    fold_projections: false,
-    matvec_ends: false,
-    matvec_norms: false,
-    row_programs: false,
-    hidden_out: false,
-};
+    /// Op `op`'s kind.
+    fn kind(&self, op: usize) -> Option<SubOpKind> {
+        self.nodes(op)
+            .first()
+            .map(|id| self.ir.nodes[id.index()].op.kind())
+    }
 
-/// One folded block's steps in this crate's graph, by role (the driver is the combine).
+    /// The one node computing op `op`: a block's steps are whole ops.
+    fn node(&self, op: usize) -> Result<SubtileId, String> {
+        match self.nodes(op) {
+            [one] => Ok(*one),
+            _ => Err(format!(
+                "op {op} of a routed block is not ONE node of the graph: a block's steps are \
+                 whole ops"
+            )),
+        }
+    }
+
+    /// The op producing operand `k` of `j`, when an op produces it.
+    fn in_op(&self, j: usize, k: usize) -> Option<usize> {
+        match self.forward.ops[j].inputs.get(k) {
+            Some(InputRef::Op(p)) => Some(*p),
+            _ => None,
+        }
+    }
+
+    /// The op at operand `k` of `j`, when it is of `kind`.
+    fn at(&self, j: usize, k: usize, kind: SubOpKind) -> Option<usize> {
+        self.in_op(j, k).filter(|&p| self.kind(p) == Some(kind))
+    }
+
+    /// How many of `c`'s operands `p` produces.
+    fn edges(&self, c: usize, p: usize) -> usize {
+        self.forward.ops[c]
+            .inputs
+            .iter()
+            .filter(|x| matches!(x, InputRef::Op(q) if *q == p))
+            .count()
+    }
+}
+
+/// One block's steps as ops of the forward, by role (the driver is the combine).
+struct BlockOps {
+    argsort: usize,
+    top_k: usize,
+    gather: usize,
+    scores: [Option<usize>; ROUTE_TAIL_STAGES],
+    sort: usize,
+    gate: usize,
+    up: usize,
+    act: usize,
+    down: usize,
+    unsort: usize,
+}
+
+impl BlockOps {
+    /// The score stages `kernels/moe.py` computes between the gather and the combine, in order:
+    /// `RouteScale`, a softmax over the picks, `RouteExpertScale`.
+    const SCORES: [SubOpKind; 3] = [
+        SubOpKind::RouteScale,
+        SubOpKind::RouteSoftmax,
+        SubOpKind::RouteExpertScale,
+    ];
+
+    /// The block the combine `combine` drives — the block `kernels/moe.py` computes: top-k of the
+    /// router logits (argsort, the last `k`), their gather, the score stages; the gated experts;
+    /// the combine — each role at the operand that states it, of the kind it is, and every reader
+    /// of every step a step of the block. `None` when `combine` drives no such block.
+    fn at<F: RopeForm>(ops: &ForwardOps<'_, F>, combine: usize) -> Option<Self> {
+        use SubOpKind as K;
+        let unsort = ops.at(combine, 0, K::ExpertUnsort)?;
+        let down = ops.at(unsort, 0, K::ExpertMatmul)?;
+        let sort = ops.at(unsort, 1, K::ExpertSort)?;
+        let act = ops.at(down, 0, K::ExpertGatedAct)?;
+        let gate = ops.at(act, 0, K::ExpertMatmul)?;
+        let up = ops.at(act, 1, K::ExpertMatmul)?;
+        // Every projection reads the one sort, as its operand 1 (the routing the pair rows carry);
+        // the gate and up read it as their operand 0 too (their rows).
+        let reads_sort = |j: usize, k: usize| ops.in_op(j, k) == Some(sort);
+        if !(reads_sort(down, 1)
+            && reads_sort(gate, 0)
+            && reads_sort(gate, 1)
+            && reads_sort(up, 0)
+            && reads_sort(up, 1))
+        {
+            return None;
+        }
+        let top_k = ops.at(sort, 1, K::RouteTopK)?;
+        let argsort = ops.at(top_k, 0, K::RouteArgsort)?;
+        let logits = ops.in_op(argsort, 0);
+        // The scores: back from the combine's operand 1 through the stages, last first.
+        let mut scores = [None; ROUTE_TAIL_STAGES];
+        let mut cur = ops.in_op(combine, 1);
+        for (n, &kind) in Self::SCORES.iter().enumerate().rev() {
+            let c = cur.filter(|&c| ops.kind(c) == Some(kind))?;
+            // Each stage's operands past its 0th: the picks, or a weight.
+            if ops.forward.ops[c]
+                .inputs
+                .iter()
+                .skip(1)
+                .any(|x| matches!(x, InputRef::Op(q) if *q != top_k))
+            {
+                return None;
+            }
+            scores[n] = Some(c);
+            cur = ops.in_op(c, 0);
+        }
+        let gather = cur.filter(|&c| ops.kind(c) == Some(K::RouteGatherScores))?;
+        if ops.in_op(gather, 0) != logits || ops.in_op(gather, 1) != Some(top_k) {
+            return None;
+        }
+        let block = Self {
+            argsort,
+            top_k,
+            gather,
+            scores,
+            sort,
+            gate,
+            up,
+            act,
+            down,
+            unsort,
+        };
+        // ⛔ EVERY READER INSIDE: each step's every operand edge comes from a step of the block,
+        // and no step is the forward's result.
+        let inner = block.inner();
+        for &p in &inner {
+            let edges: usize = inner
+                .iter()
+                .chain(std::iter::once(&combine))
+                .map(|&c| ops.edges(c, p))
+                .sum();
+            if edges != ops.readers[p] || p == ops.forward.result {
+                return None;
+            }
+        }
+        Some(block)
+    }
+
+    /// Every step of the block but its combine.
+    fn inner(&self) -> Vec<usize> {
+        let mut inner = vec![
+            self.argsort,
+            self.top_k,
+            self.gather,
+            self.sort,
+            self.gate,
+            self.up,
+            self.act,
+            self.down,
+            self.unsort,
+        ];
+        inner.extend(self.scores.iter().flatten());
+        inner
+    }
+}
+
+/// One routed block's steps in this crate's graph, by role (the driver is the combine).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoutedBlockNodes {
     pub argsort: SubtileId,
@@ -109,16 +257,16 @@ pub struct RoutedBlockNodes {
     pub unsort: SubtileId,
 }
 
-/// One folded block: its steps by role, and its kernel's geometry — read off those steps and its
+/// One routed block: its steps by role, and its kernel's geometry — read off those steps and its
 /// expert group chosen ([`scratchy_triton_splice::RoutedBlockGeometry::grouped`]) once, when the
-/// fold took it.
+/// block was found.
 #[derive(Clone, Copy, Debug)]
 pub struct RoutedBlock {
     pub nodes: RoutedBlockNodes,
     pub geometry: RoutedBlockGeometry,
 }
 
-/// Every folded block of a graph: by its driving combine, and the set of the steps it absorbed —
+/// Every routed block of a graph: by its driving combine, and the set of the steps it absorbed —
 /// and, once [`RoutedBlocks::mint`] ran, each block's minted buffers.
 #[derive(Clone, Debug, Default)]
 pub struct RoutedBlocks {
@@ -128,7 +276,7 @@ pub struct RoutedBlocks {
     load_consts: Vec<(u32, crate::wiring::LoadConst)>,
 }
 
-/// A graph and the routed blocks the fold took in it — one fact, since the blocks are verdicts
+/// A graph and the routed blocks found in it — one fact, since the blocks are verdicts
 /// about this graph's own nodes and minted sources: a lowering takes both or neither.
 #[derive(Clone, Copy, Debug)]
 pub struct FoldedGraph<'a, F: RopeForm> {
@@ -144,78 +292,36 @@ pub struct MintedBuffers {
 }
 
 impl RoutedBlocks {
-    /// The fold of `lowered`'s forward, carried onto `ir` — the graph lowered from
-    /// `fuse_silu_mul_indexed(&lowered.input)`, whose re-indexing `fused_index` is.
-    pub fn of<E: EmbedState, F: RopeForm>(
-        lowered: &LoweredDecode<E>,
-        fused_index: &[Option<usize>],
-        ir: &SubtileIR<F>,
-    ) -> Result<Self, String> {
-        let graph = lower_region(&lowered.input, std::num::NonZeroU32::MAX);
-        let valid = ValidatedGraph::new(&graph)
-            .map_err(|e| format!("the routed-block fold's untiled graph is invalid: {e:?}"))?;
-        let tape = lower_dag_to_tape(&valid);
-        let folds = fold_tape(&graph, &tape, lowered, &SPYRE_FUSIONS, FACTS)
-            .map_err(|e| format!("the routed-block fold refused the forward: {e}"))?;
-        // A source op of the forward → the node of `ir` writing its output.
-        let node_of = |op: usize| -> Result<SubtileId, String> {
-            let fused = fused_index.get(op).copied().flatten().ok_or_else(|| {
-                format!("op {op} of a routed block has no op in the fused forward")
-            })?;
-            let tensor = *ir
-                .op_output
-                .get(fused)
-                .ok_or_else(|| format!("fused op {fused} states no output in the graph"))?;
-            let mut writers = ir.nodes.iter().filter(|n| n.output.tensor == tensor);
-            match (writers.next(), writers.next()) {
-                (Some(n), None) => Ok(n.id),
-                _ => Err(format!(
-                    "op {op} of a routed block is not ONE node of the graph: a block's steps are \
-                     whole ops"
-                )),
-            }
-        };
+    /// The routed blocks of `ir` — the graph lowered from `forward` — each found from its combine
+    /// (`BlockOps::at`) and carried onto `ir`'s own nodes.
+    pub fn of<F: RopeForm>(forward: &LoweringInput, ir: &SubtileIR<F>) -> Result<Self, String> {
+        let ops = ForwardOps::new(forward, ir);
         let mut blocks = RoutedBlocks::default();
         // Each geometry's group, searched once: a block's verdict is its geometry's alone (its rows
         // and its shape), never its layer's, so every block of one geometry takes the first's.
         let mut verdicts: Vec<(RoutedBlockGeometry, RoutedBlockGeometry)> = Vec::new();
-        for (driver, fusion) in folds.fusions() {
-            let FusedShape::RoutedBlock {
-                argsort,
-                top_k,
-                gather,
-                scores,
-                sort,
-                gate,
-                up,
-                act,
-                down,
-                unsort,
-            } = fusion.shape
-            else {
+        for combine in 0..forward.ops.len() {
+            if ops.kind(combine) != Some(SubOpKind::ExpertCombine) {
+                continue;
+            }
+            let Some(block) = BlockOps::at(&ops, combine) else {
                 continue;
             };
-            let node = |slot| -> Result<SubtileId, String> {
-                let op = folds
-                    .source_op(slot)
-                    .ok_or_else(|| "a folded step states no source op".to_string())?;
-                node_of(op)
-            };
             let mut score_nodes = [None; ROUTE_TAIL_STAGES];
-            for (n, s) in scores.iter().enumerate() {
-                score_nodes[n] = s.map(node).transpose()?;
+            for (n, s) in block.scores.iter().enumerate() {
+                score_nodes[n] = s.map(|op| ops.node(op)).transpose()?;
             }
             let nodes = RoutedBlockNodes {
-                argsort: node(argsort)?,
-                top_k: node(top_k)?,
-                gather: node(gather)?,
+                argsort: ops.node(block.argsort)?,
+                top_k: ops.node(block.top_k)?,
+                gather: ops.node(block.gather)?,
                 scores: score_nodes,
-                sort: node(sort)?,
-                gate: node(gate)?,
-                up: node(up)?,
-                act: node(act)?,
-                down: node(down)?,
-                unsort: node(unsort)?,
+                sort: ops.node(block.sort)?,
+                gate: ops.node(block.gate)?,
+                up: ops.node(block.up)?,
+                act: ops.node(block.act)?,
+                down: ops.node(block.down)?,
+                unsort: ops.node(block.unsort)?,
             };
             let mut inner = vec![
                 nodes.argsort,
@@ -230,7 +336,7 @@ impl RoutedBlocks {
             ];
             inner.extend(nodes.scores.iter().flatten());
             blocks.absorbed.extend(inner);
-            let driver = node(driver)?;
+            let driver = ops.node(combine)?;
             let stated = Self::geometry(ir, driver, &nodes)?;
             let geometry = match verdicts.iter().find(|(s, _)| *s == stated) {
                 Some(&(_, grouped)) => grouped,
@@ -394,7 +500,7 @@ impl RoutedBlocks {
         Ok(())
     }
 
-    /// The tensors every folded block allocates as rows of kernel blocks
+    /// The tensors every routed block allocates as rows of kernel blocks
     /// ([`Self::allocate_banks`]) — the same operands, read the same way — each with its rows as
     /// the checkpoint states them and as the block's kernel binds them
     /// ([`scratchy_triton_splice::RoutedBlockGeometry::bank_rows`]). A bank whose tensor is not
@@ -447,7 +553,7 @@ impl RoutedBlocks {
         self.minted.get(&driver)
     }
 
-    /// How many blocks the fold took.
+    /// How many routed blocks the graph has.
     pub fn count(&self) -> usize {
         self.by_driver.len()
     }
@@ -457,17 +563,17 @@ impl RoutedBlocks {
         self.by_driver.values().map(|b| b.geometry)
     }
 
-    /// How many steps the fold's blocks absorbed.
+    /// How many steps the blocks absorbed.
     pub fn absorbed_count(&self) -> usize {
         self.absorbed.len()
     }
 
-    /// Whether a fold took `node` into a block: it lowers nothing of its own.
+    /// Whether a block absorbed `node`: it lowers nothing of its own.
     pub fn absorbs(&self, node: SubtileId) -> bool {
         self.absorbed.contains(&node)
     }
 
-    /// The block `node` drives, when it is a folded block's combine.
+    /// The block `node` drives, when it is a routed block's combine.
     pub fn driven_by(&self, node: SubtileId) -> Option<&RoutedBlock> {
         self.by_driver.get(&node)
     }

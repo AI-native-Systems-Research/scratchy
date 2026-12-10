@@ -140,7 +140,7 @@ pub(crate) struct WeightSource {
 /// (its matmuls are `ExpertMatmul`/`RouterLogits`, their weight operands elsewhere). The router's
 /// projection is stated as its disk transpose, as every `MatmulTile` weight is, so it is staged by
 /// the same on-disk-`[n,k]`-verbatim + device-width contract; an expert bank is stated in its disk
-/// order and is staged and cut as the rows it is (`BundleTensor::stated_transposed`).
+/// order and is staged and cut as the rows it is ([`stated_transposed`]).
 pub(crate) fn weight_sources<E: scratchy_subtile::handoff::EmbedState>(
     lowered: &scratchy_subtile::handoff::LoweredDecode<E>,
 ) -> Vec<Option<WeightSource>> {
@@ -173,12 +173,21 @@ pub(crate) fn weight_sources<E: scratchy_subtile::handoff::EmbedState>(
                 is_scale,
                 bundle_tensor,
                 is_gemm: match bundle_tensor {
-                    Some(t) => t.stated_transposed(),
+                    Some(t) => stated_transposed(t),
                     None => gemm_operands.contains(&i),
                 },
             })
         })
         .collect()
+}
+
+/// Whether the forward states bundle tensor `t` as the TRANSPOSE of its on-disk bytes — the fact
+/// that decides its staged shape's orientation and the frame its slice law is cut in. The router's
+/// projection is stated `[k = hidden, n = E]` over its disk `[E, hidden]`, as every projection's
+/// weight is; an expert bank is stated `[E·out, in]`, its disk order itself, and a gain or scale
+/// is a row.
+const fn stated_transposed(t: scratchy_subtile::handoff::BundleTensor) -> bool {
+    matches!(t, scratchy_subtile::handoff::BundleTensor::RouterGate)
 }
 
 /// Emit `superdsc_weights(&Weights) -> Vec<(u32, GpuTensor)>` — the id → FIELD

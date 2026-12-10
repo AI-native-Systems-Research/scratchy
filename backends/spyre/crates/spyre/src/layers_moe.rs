@@ -347,8 +347,8 @@ impl SwitchGluExpertsOps for SwitchGluExpertsLayer {
         // ⭐ NO HOST COPY BUT THE SPLIT ITSELF. `down_proj` IS its bank byte for byte (`[E, H, I]`
         // row-major is `[E·H, I]`), so it is a reshape and an aliased take — the mapping's own
         // pages. The gate and up banks are each expert's halves of its `2·I` rows, so they are
-        // written ONCE, straight from the lent mapping into the allocator's own buffers, one
-        // expert per task.
+        // written ONCE, straight from the fused tensor's aliased take into the allocator's own
+        // buffers, one expert per task.
         let fused = format!("{experts_base}.gate_up_proj");
         if gw.contains(&fused) {
             use rayon::prelude::*;
@@ -358,25 +358,32 @@ impl SwitchGluExpertsOps for SwitchGluExpertsLayer {
                 .tensor_info(&down)
                 .map(|(s, d)| (s.to_vec(), d))
                 .ok_or_else(|| anyhow::anyhow!("weight not found: {down}"))?;
-            let (expert_gate_w, expert_up_w) = gw.take_lent(&fused, |gw, gu, gdt, gsh| {
-                anyhow::ensure!(
-                    gsh == [e, 2 * i, h] && dsh == [e, h, i] && gdt == ddt && gdt.size_bytes() == 2,
-                    "SwitchGluExpertsLayer (spyre): {experts_base}.gate_up_proj is {gdt:?} {gsh:?} \
-                     and .down_proj {ddt:?} {dsh:?}, expected one 16-bit format at [{e}, {}, {h}] \
-                     and [{e}, {h}, {i}]",
-                    2 * i
-                );
-                let (block, half) = (2 * i * h * 2, i * h * 2);
-                let mut bank = |at: usize| {
-                    gw.alloc_packed_with(&[e * i, h], gdt, |dst| {
-                        dst.par_chunks_exact_mut(half)
-                            .zip(gu.par_chunks_exact(block))
-                            .for_each(|(d, x)| d.copy_from_slice(&x[at..at + half]));
-                        Ok(())
-                    })
-                };
-                Ok((bank(0)?, bank(half)?))
-            })?;
+            let (gsh, gdt) = gw
+                .tensor_info(&fused)
+                .map(|(s, d)| (s.to_vec(), d))
+                .ok_or_else(|| anyhow::anyhow!("weight not found: {fused}"))?;
+            anyhow::ensure!(
+                gsh == [e, 2 * i, h] && dsh == [e, h, i] && gdt == ddt && gdt.size_bytes() == 2,
+                "SwitchGluExpertsLayer (spyre): {experts_base}.gate_up_proj is {gdt:?} {gsh:?} \
+                 and .down_proj {ddt:?} {dsh:?}, expected one 16-bit format at [{e}, {}, {h}] \
+                 and [{e}, {h}, {i}]",
+                2 * i
+            );
+            let (block, half) = (2 * i * h * 2, i * h * 2);
+            let gate_up = gw.take_keep_dtype(&fused)?;
+            // SAFETY: `gate_up` is the fused tensor's `e · block` bytes as the allocator holds
+            // them (the mapping's own pages, or its copy of them), alive for the allocator's
+            // lifetime; the two banks below are separate allocations.
+            let gu = unsafe { std::slice::from_raw_parts(gate_up.raw_ptr(), e * block) };
+            let mut bank = |at: usize| {
+                gw.alloc_packed_with(&[e * i, h], gdt, |dst| {
+                    dst.par_chunks_exact_mut(half)
+                        .zip(gu.par_chunks_exact(block))
+                        .for_each(|(d, x)| d.copy_from_slice(&x[at..at + half]));
+                    Ok(())
+                })
+            };
+            let (expert_gate_w, expert_up_w) = (bank(0)?, bank(half)?);
             gw.reshape_in_place(&down, &[e * h, i])?;
             let expert_down_w = gw.take_keep_dtype(&down)?;
             // A 16-bit bank has no scales or biases: one shared `[1]` placeholder for each unused

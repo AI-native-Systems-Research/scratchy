@@ -596,7 +596,7 @@ pub(crate) fn scalar_registry<F: RopeForm>(ir: &SubtileIR<F>) -> Vec<f32> {
 /// door's refusal, never a silent slot.
 pub fn bundle_registry<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
-    // The routed blocks the fold took whole: each node is read through the walk's own lowering,
+    // The routed blocks: each node is read through the walk's own lowering,
     // so a block's program states its constants here as the walk emits it.
     blocks: &crate::routed_block::RoutedBlocks,
     paged_rows: scratchy_triton_splice::PagedRows,
@@ -771,7 +771,7 @@ impl KernelTableClasses {
 
 pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
-    // The routed blocks the fold took whole: their minted buffers are load constants, resident
+    // The routed blocks: their minted buffers are load constants, resident
     // like the graph's own ([`crate::lower_subtile_tape_to_ktir::load_consts_of_ir`]).
     blocks: &crate::routed_block::RoutedBlocks,
     weight_ids: &std::collections::HashSet<u32>,
@@ -5133,7 +5133,7 @@ pub struct GateRung<'a> {
     /// `ShardedForward::sources`) — `None` for a world of one. A sharded rung is gated on both
     /// ranks at once ([`numeric_gate_sharded`]).
     pub shards: Option<&'a [scratchy_subtile::tensor_parallel::SourceShard]>,
-    /// The routed blocks the fold took whole in the graph under test, so the gate stages their
+    /// The routed blocks found in the graph under test, so the gate stages their
     /// minted buffers as the bake does ([`crate::lower_subtile_tape_to_ktir::load_consts_of_ir`]).
     pub blocks: &'a crate::routed_block::RoutedBlocks,
 }
