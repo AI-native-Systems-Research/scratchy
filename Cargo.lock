@@ -3095,7 +3095,6 @@ dependencies = [
  "ndarray",
  "prometheus",
  "rand",
- "rayon",
  "rcgen",
  "reqwest",
  "rustls",
