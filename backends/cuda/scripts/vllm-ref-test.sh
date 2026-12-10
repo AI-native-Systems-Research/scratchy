@@ -14,7 +14,8 @@ set -o pipefail
 SD=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=vllm-ref.sh
 . "$SD/vllm-ref.sh"
-mkdir -p "$SD/../target" && W=$(mktemp -d "$SD/../target/vllm-ref-test.XXXXXX") || exit 1
+# Not under the checkout: keep refuses a temporary directory, and a checkout may sit in one.
+mkdir -p "$HOME/.cache" && W=$(mktemp -d "$HOME/.cache/vllm-ref-test.XXXXXX") || exit 1
 trap 'rm -rf "$W"' EXIT
 REF_SH="$SD/vllm-ref.sh" HEAD_SHA=$(git -C "$SD" rev-parse HEAD) FAILS=0
 GPU="NVIDIA H100 80GB HBM3, 81559 MiB, Disabled, 1980 MHz, 580.178.04"
@@ -37,7 +38,7 @@ served() {
 }
 # A full matrix run's vLLM side at today's flags: both servers, its resolved packages.
 vllm_side() {
-  served "$1" 1 "$MATRIX_SFLAGS $MATRIX_VFLAGS"; served "$1" 2 "$MATRIX_SFLAGS $MATRIX_VFLAGS"
+  local r; for r in $MATRIX_REPS; do served "$1" $r "$MATRIX_VLLM_FLAGS"; done
   printf 'torch 2.13.0\ntransformers 5.17.0\nvllm %s\n' "$VLLM_VERSION" > "$1/results/results/matrix-vllm-versions.txt"
 }
 # Run $1's cell of tag $2 at concurrency $3, prompt length $4: its result as the client saves it with
@@ -53,10 +54,12 @@ cell() {
 }
 # The two cells every synthetic run has: 1:128 and 4:1024 (the matrix's first column and row).
 C1=${MATRIX_CONC%% *} I1=${MATRIX_IN%% *} C2=$(echo $MATRIX_CONC | cut -d' ' -f2) I2=$(echo $MATRIX_IN | cut -d' ' -f2)
+# The first and last repetition (models.sh).
+RF=${MATRIX_REPS%% *} RL=${MATRIX_REPS##* }
 # A reference run $1 (model 35b): vLLM at 200 tok/s, both repetitions of both cells.
-refrun() { mkrun "$1" 35b "$2"; vllm_side "$1"; local r; for r in 1 2; do cell "$1" matrix-vllm-r$r $C1 $I1 200; cell "$1" matrix-vllm-r$r $C2 $I2 200; done; }
+refrun() { mkrun "$1" 35b "$2"; vllm_side "$1"; local r; for r in $MATRIX_REPS; do cell "$1" matrix-vllm-r$r $C1 $I1 200; cell "$1" matrix-vllm-r$r $C2 $I2 200; done; }
 # A smoke run $1 (model 35b): scratchy at 100 tok/s, once, at both cells.
-smokerun() { mkrun "$1" 35b "$2"; cell "$1" smoke-scr-b-r1 $C1 $I1 100; cell "$1" smoke-scr-b-r1 $C2 $I2 100; }
+smokerun() { mkrun "$1" 35b "$2"; cell "$1" smoke-scr-b-r$RF $C1 $I1 100; cell "$1" smoke-scr-b-r$RF $C2 $I2 100; }
 
 # keep RUN NAME: keeps RUN as $W/ref-NAME (out, rc). vs REF RUN: compares (out, rc).
 keep_as() { out=$("$REF_SH" keep "$1" "$W/ref-$2" 2>&1); rc=$?; }
@@ -80,7 +83,7 @@ B=$W/ref-base
 vs "$B" "$W/s"
 expect "match: a ratio per cell, the reference's date and SHA, never this head's" 0 \
   "^REFERENCE vLLM cells of 35b measured 2026-[0-9-]+T.* at ${HEAD_SHA:0:8} .*: reused, not measured at this run's ${HEAD_SHA:0:8}" \
-  "^MATCH c=$C1 in=$I1 out=$MATRIX_OUT scratchy r1 vs vLLM r1,r2 of .*output_throughput 100/200=0.5 " \
+  "^MATCH c=$C1 in=$I1 out=$MATRIX_OUT scratchy r$RF vs vLLM r${MATRIX_REPS// /,r} of .*output_throughput 100/200=0.5 " \
   "^MATCH c=$C2 in=$I2 " "^COMPARED matched=2 missed=0$" "!KEY MISS"
 # A scratchy-only change: the reference at the commit before, whose client is the same.
 OLD=$(git -C "$SD" log -1 --format=%H "HEAD~1" 2>/dev/null)
@@ -96,53 +99,66 @@ if [ -n "$CHG" ] && git -C "$SD" rev-parse -q --verify "$CHG~1" >/dev/null; then
 fi
 
 # ── a changed key field misses, with its reason ─
-cp -R "$W/s" "$W/s-ctx"; ( model_pins 35b && CK=/ck/35b MATRIX_VFLAGS=${MATRIX_VFLAGS/$CONTEXT/$((CONTEXT * 2))} matrix_key "$GPU" tok0 ) > "$W/s-ctx/key.json"
+cp -R "$W/s" "$W/s-ctx"; ( model_pins 35b && CK=/ck/35b MATRIX_VLLM_FLAGS=${MATRIX_VLLM_FLAGS/$CONTEXT/$((CONTEXT * 2))} matrix_key "$GPU" tok0 ) > "$W/s-ctx/key.json"
 vs "$B" "$W/s-ctx"; expect "a changed context limit misses" 1 "^KEY MISS vLLM max_model_len: reference $CONTEXT, this run $((CONTEXT * 2))$" "!^MATCH" "^COMPARED matched=0 missed=2$"
 cp -R "$W/s" "$W/s-tok"; jq '.tokenizer = "tok1"' "$W/s/key.json" > "$W/s-tok/key.json"
 vs "$B" "$W/s-tok"; expect "a changed tokenizer misses" 1 "^KEY MISS tokenizer: reference tok0, this run tok1$" "!^MATCH"
+cp -R "$W/s" "$W/s-cls"; ( model_pins 35b && CK=/ck/35b TOKENIZER_CLASS=Qwen2Tokenizer matrix_key "$GPU" tok0 ) > "$W/s-cls/key.json"
+vs "$B" "$W/s-cls"; expect "a different vLLM tokenizer class misses" 1 "^KEY MISS vllm_tokenizer_class: reference $TOKENIZER_CLASS, this run Qwen2Tokenizer$" "!^MATCH"
 cp -R "$W/s" "$W/s-pfx"; jq '.vllm_flags |= sub(" --no-enable-prefix-caching"; "")' "$W/s/key.json" > "$W/s-pfx/key.json"
 vs "$B" "$W/s-pfx"; expect "a changed prefix-cache flag misses" 1 "^KEY MISS vLLM enable_prefix_caching: reference false, this run unrecorded$" "!^MATCH"
 cp -R "$W/s" "$W/s-vtok"; jq '.vllm_flags |= sub(" --tokenizer [^ ]+"; "")' "$W/s/key.json" > "$W/s-vtok/key.json"
 vs "$B" "$W/s-vtok"; expect "a vLLM without the tokenizer directory misses" 1 "^KEY MISS vLLM tokenizer: reference $VLLM_TOKENIZER, this run unrecorded$" "!^MATCH"
-mkdir -p "$W/r-pfx"; cp -R "$W/r/." "$W/r-pfx"; served "$W/r-pfx" 1 "$MATRIX_SFLAGS ${MATRIX_VFLAGS/--no-/--}"; served "$W/r-pfx" 2 "$MATRIX_SFLAGS ${MATRIX_VFLAGS/--no-/--}"
+mkdir -p "$W/r-pfx"; cp -R "$W/r/." "$W/r-pfx"; for r in $MATRIX_REPS; do served "$W/r-pfx" $r "${MATRIX_VLLM_FLAGS/--no-/--}"; done
 keep_as "$W/r-pfx" pfx; vs "$W/ref-pfx" "$W/s"; expect "a reference served with its prefix cache on misses" 1 "^KEY MISS vLLM enable_prefix_caching: reference true, this run false$" "!^MATCH"
-cp -R "$W/s" "$W/s-url"; URL=http://127.0.0.1:8000/v1/chat/completions cell "$W/s-url" smoke-scr-b-r1 $C1 $I1 100
+cp -R "$W/s" "$W/s-url"; URL=http://127.0.0.1:8000/v1/chat/completions cell "$W/s-url" smoke-scr-b-r$RF $C1 $I1 100
 vs "$B" "$W/s-url"; expect "a changed client protocol misses that cell" 1 "^NO COMPARISON c=$C1 in=$I1 out=$MATRIX_OUT: client protocol: .*/v1/chat/completions vs .*/v1/completions" "^MATCH c=$C2 in=$I2 " "^COMPARED matched=1 missed=1$"
 cp -R "$W/s" "$W/s-old"; rm "$W/s-old/key.json"
 vs "$B" "$W/s-old"; expect "a run that recorded no settings misses" 1 "^KEY MISS checkpoint: unrecorded in this run$" "^KEY MISS vLLM server flags: unrecorded in this run$" "!^MATCH"
 cp -R "$W/s" "$W/s-mod"; printf 'export SHA=%s\nexport MODEL=gemma\n' "$HEAD_SHA" > "$W/s-mod/env.sh"
 vs "$B" "$W/s-mod"; expect "another model misses" 1 "^KEY MISS model: reference 35b, this run gemma$" "!^MATCH"
+# A field matrix_key records, deleted from both sides, or empty on both, is unrecorded: a miss.
+for c in "deleted:del(.gpu)" "empty:.gpu = \"\""; do
+  name=${c%%:*}; mkdir -p "$W/r-$name"; cp -R "$W/r/." "$W/r-$name"; cp -R "$W/s" "$W/s-$name"
+  jq "${c#*:}" "$W/r/key.json" > "$W/r-$name/key.json"; jq "${c#*:}" "$W/s/key.json" > "$W/s-$name/key.json"
+  keep_as "$W/r-$name" "$name"; vs "$W/ref-$name" "$W/s-$name"
+  expect "a field $name on both sides misses" 1 "^KEY MISS gpu: unrecorded in the reference$" "!^MATCH"
+done
+# A probe that failed (matrix_key given nothing) records null, and the run it describes misses.
+cp -R "$W/s" "$W/s-notok"; ( model_pins 35b && CK=/ck/35b matrix_key "$GPU" "" ) > "$W/s-notok/key.json"
+vs "$B" "$W/s-notok"; expect "a run whose tokenizer is unrecorded misses" 1 "^KEY MISS tokenizer: unrecorded in this run$" "!^MATCH"
+out=$(jq -c '.tokenizer' "$W/s-notok/key.json"); rc=0; expect "matrix_key records an empty probe as null" 0 "^null$"
 
 # ── zero, failed, incomplete or mixed repetitions never give a ratio ─
 mkdir -p "$W/r-bad"; cp -R "$W/r/." "$W/r-bad"
-rm "$W/r-bad/results/results/matrix-vllm-r"[12]"-c$C2-$I2-$MATRIX_OUT.json"
-cell "$W/r-bad" matrix-vllm-r2 $C1 $I1 200 '.failed = 1 | .completed -= 1'
-keep_as "$W/r-bad" bad; expect "keep lists what is missing" 0 "^KEPT 2 " "!^MISSING c=$C1 in=$I1 " "^MISSING c=$C2 in=$I2 r1: no file \(missing, not zero\)$" "^MISSING c=$C2 in=$I2 r2: "
+rm "$W/r-bad/results/results/matrix-vllm-r"*"-c$C2-$I2-$MATRIX_OUT.json"
+cell "$W/r-bad" matrix-vllm-r$RL $C1 $I1 200 '.failed = 1 | .completed -= 1'
+keep_as "$W/r-bad" bad; expect "keep lists what is missing" 0 "^KEPT 2 " "!^MISSING c=$C1 in=$I1 " "^MISSING c=$C2 in=$I2 r$RF: no file \(missing, not zero\)$" "^MISSING c=$C2 in=$I2 r$RL: "
 vs "$W/ref-bad" "$W/s"
 expect "a missing cell (both repetitions) and a failed repetition give no ratio" 1 \
-  "^NO COMPARISON c=$C2 in=$I2 out=$MATRIX_OUT: reference has no r1 \(missing, not zero\); reference has no r2" \
-  "^NO COMPARISON c=$C1 in=$I1 out=$MATRIX_OUT: matrix-vllm-r2-c$C1-$I1-$MATRIX_OUT.json: 1 failed$" "!^MATCH"
-# NAME:FILTER:REASON, FILTER applied to a reference r1 and REASON its NO COMPARISON's.
+  "^NO COMPARISON c=$C2 in=$I2 out=$MATRIX_OUT: reference has no r$RF \(missing, not zero\); reference has no r$RL" \
+  "^NO COMPARISON c=$C1 in=$I1 out=$MATRIX_OUT: matrix-vllm-r$RL-c$C1-$I1-$MATRIX_OUT.json: 1 failed$" "!^MATCH"
+# NAME:FILTER:REASON, FILTER applied to a reference's first repetition and REASON its NO COMPARISON's.
 for c in "incomplete:.completed -= 1:completed" \
          "zero:.completed = 0 | .total_input_tokens = 0 | .total_output_tokens = 0 | .output_throughput = 0:0 completed" \
          "no-metric:del(.median_tpot_ms):a metric is missing" "wrong-length:.total_input_tokens += 1: in and "; do
   name=${c%%:*} rest=${c#*:}; mkdir -p "$W/r-$name"; cp -R "$W/r/." "$W/r-$name"
-  cell "$W/r-$name" matrix-vllm-r1 $C1 $I1 200 "${rest%:*}"
+  cell "$W/r-$name" matrix-vllm-r$RF $C1 $I1 200 "${rest%:*}"
   keep_as "$W/r-$name" "$name"; vs "$W/ref-$name" "$W/s"
-  expect "a repetition $name gives no ratio" 1 "^NO COMPARISON c=$C1 in=$I1 out=$MATRIX_OUT: matrix-vllm-r1-c$C1-$I1-$MATRIX_OUT.json: .*${rest##*:}" "^MATCH c=$C2 "
+  expect "a repetition $name gives no ratio" 1 "^NO COMPARISON c=$C1 in=$I1 out=$MATRIX_OUT: matrix-vllm-r$RF-c$C1-$I1-$MATRIX_OUT.json: .*${rest##*:}" "^MATCH c=$C2 "
 done
-mkdir -p "$W/r-one"; cp -R "$W/r/." "$W/r-one"; rm "$W/r-one/results/results/matrix-vllm-r2-c$C1-$I1-$MATRIX_OUT.json"
-keep_as "$W/r-one" one; vs "$W/ref-one" "$W/s"; expect "one repetition of two gives no ratio" 1 "^NO COMPARISON c=$C1 in=$I1 out=$MATRIX_OUT: reference has no r2 \(missing, not zero\)$" "^MATCH c=$C2 "
-mkdir -p "$W/r-mix"; cp -R "$W/r/." "$W/r-mix"; served "$W/r-mix" 2 "$(sflags 64) $MATRIX_VFLAGS"
-keep_as "$W/r-mix" mix; vs "$W/ref-mix" "$W/s"; expect "two reference servers started differently give no ratio" 1 "^KEY MISS vLLM server args: the reference servers r1 and r2 were started differently$" "!^MATCH"
-mkdir -p "$W/r-warm"; cp -R "$W/r/." "$W/r-warm"; printf 'num_prompts: 1, input_len: %s\n' $I1 > "$W/r-warm/warm-matrix-vllm-r2-c$C1-$I1.log"
+mkdir -p "$W/r-one"; cp -R "$W/r/." "$W/r-one"; rm "$W/r-one/results/results/matrix-vllm-r$RL-c$C1-$I1-$MATRIX_OUT.json"
+keep_as "$W/r-one" one; vs "$W/ref-one" "$W/s"; expect "one repetition of two gives no ratio" 1 "^NO COMPARISON c=$C1 in=$I1 out=$MATRIX_OUT: reference has no r$RL \(missing, not zero\)$" "^MATCH c=$C2 "
+mkdir -p "$W/r-mix"; cp -R "$W/r/." "$W/r-mix"; served "$W/r-mix" $RL "$(sflags 64) $MATRIX_VFLAGS"
+keep_as "$W/r-mix" mix; vs "$W/ref-mix" "$W/s"; expect "two reference servers started differently give no ratio" 1 "^KEY MISS vLLM server args: the reference servers r${MATRIX_REPS// / and r} were started differently$" "!^MATCH"
+mkdir -p "$W/r-warm"; cp -R "$W/r/." "$W/r-warm"; printf 'num_prompts: 1, input_len: %s\n' $I1 > "$W/r-warm/warm-matrix-vllm-r$RL-c$C1-$I1.log"
 keep_as "$W/r-warm" warm; vs "$W/ref-warm" "$W/s"; expect "repetitions with different warm-ups give no ratio" 1 "^NO COMPARISON c=$C1 in=$I1 out=$MATRIX_OUT: client warmups: " "^MATCH c=$C2 "
-cp -R "$W/s" "$W/s-two"; cell "$W/s-two" smoke-scr-b-r2 $C1 $I1 100 '.failed = 1'
-vs "$B" "$W/s-two"; expect "a failed repetition on this run's side gives no ratio" 1 "^NO COMPARISON c=$C1 in=$I1 out=$MATRIX_OUT: smoke-scr-b-r2-c$C1-$I1-$MATRIX_OUT.json: 1 failed$" "^MATCH c=$C2 "
+cp -R "$W/s" "$W/s-two"; cell "$W/s-two" smoke-scr-b-r$RL $C1 $I1 100 '.failed = 1'
+vs "$B" "$W/s-two"; expect "a failed repetition on this run's side gives no ratio" 1 "^NO COMPARISON c=$C1 in=$I1 out=$MATRIX_OUT: smoke-scr-b-r$RL-c$C1-$I1-$MATRIX_OUT.json: 1 failed$" "^MATCH c=$C2 "
 
 # ── stale provenance: a kept file changed, or a reference that does not say where it came from ─
-cp -R "$B" "$W/ref-stale"; jq '.output_throughput = 400' "$B/matrix-vllm-r1-c$C1-$I1-$MATRIX_OUT.json" > "$W/ref-stale/matrix-vllm-r1-c$C1-$I1-$MATRIX_OUT.json"
-vs "$W/ref-stale" "$W/s"; expect "a kept file changed since keep gives no ratio" 1 "^NO COMPARISON c=$C1 in=$I1 out=$MATRIX_OUT: matrix-vllm-r1-c$C1-$I1-$MATRIX_OUT.json changed or gone since kept$" "^MATCH c=$C2 "
+cp -R "$B" "$W/ref-stale"; jq '.output_throughput = 400' "$B/matrix-vllm-r$RF-c$C1-$I1-$MATRIX_OUT.json" > "$W/ref-stale/matrix-vllm-r$RF-c$C1-$I1-$MATRIX_OUT.json"
+vs "$W/ref-stale" "$W/s"; expect "a kept file changed since keep gives no ratio" 1 "^NO COMPARISON c=$C1 in=$I1 out=$MATRIX_OUT: matrix-vllm-r$RF-c$C1-$I1-$MATRIX_OUT.json changed or gone since kept$" "^MATCH c=$C2 "
 cp -R "$B" "$W/ref-anon"; jq 'del(.measured)' "$B/ref.json" > "$W/ref-anon/ref.json"
 vs "$W/ref-anon" "$W/s"; expect "a reference without its date gives no ratio" 1 "^KEY MISS the reference does not say which run, SHA or date it came from$" "!^MATCH"
 
@@ -157,19 +173,19 @@ if [ -n "$1" ]; then
   for m in $MODELS; do
     keep_as "$1/$m" "real-$m"
     # The 2026-12-09 runs: the 27B lacks both repetitions of the longest column; the others lack nothing.
-    all=$(( $(wc -w <<< "$MATRIX_CONC") * $(wc -w <<< "$MATRIX_IN") * 2 )) miss=0
-    [ "$m" != 27b ] || miss=$(( 2 * $(wc -w <<< "$MATRIX_CONC") ))
+    all=$(( $(wc -w <<< "$MATRIX_CONC") * $(wc -w <<< "$MATRIX_IN") * $(wc -w <<< "$MATRIX_REPS") )) miss=0
+    [ "$m" != 27b ] || miss=$(( $(wc -w <<< "$MATRIX_REPS") * $(wc -w <<< "$MATRIX_CONC") ))
     expect "real $m: $((all - miss)) files kept, $miss listed missing" 0 "^KEPT $((all - miss)) vLLM files of $m " "!^MISSING c=[0-9]+ in=($I1|$I2) "
     [ "$(grep -c '^MISSING ' <<< "$out")" = $miss ] || { echo "FAIL real $m: not $miss MISSING lines"; FAILS=$((FAILS + 1)); }
     # Its servers said they ran at exactly the flags models.sh renders at CONTEXT, its limit then.
     out="$(jq -cS '.key.served | unique' "$W/ref-real-$m/ref.json") vs $(flag_args "$MATRIX_SFLAGS $(vflags $CONTEXT)" | jq -cS '[.]')"; rc=0
     expect "real $m: vLLM's logged args read as models.sh's flags at the context" 0 "^(.*) vs \1$"
-    mkrun "$W/s-real-$m" "$m"; cell "$W/s-real-$m" smoke-scr-b-r1 $C1 $I1 100; cell "$W/s-real-$m" smoke-scr-b-r1 $C1 "${MATRIX_IN##* }" 100
+    mkrun "$W/s-real-$m" "$m"; cell "$W/s-real-$m" smoke-scr-b-r$RF $C1 $I1 100; cell "$W/s-real-$m" smoke-scr-b-r$RF $C1 "${MATRIX_IN##* }" 100
     vs "$W/ref-real-$m" "$W/s-real-$m"
     expect "real $m: today's smoke misses, on vLLM's tokenizer and the settings the run did not record" 1 \
       "^KEY MISS vLLM tokenizer: reference unrecorded, this run $VLLM_TOKENIZER$" \
       "!^KEY MISS vLLM (max_model_len|dtype|kv_cache_dtype|max_num_seqs|enable_prefix_caching)" "^KEY MISS checkpoint: unrecorded in the reference$" "!^MATCH"
-    [ "$m" != 27b ] || expect "real 27b: its ${MATRIX_IN##* }-token cells say missing, never zero" 1 "^NO COMPARISON c=$C1 in=${MATRIX_IN##* } .*reference has no r1 \(missing, not zero\); reference has no r2"
+    [ "$m" != 27b ] || expect "real 27b: its ${MATRIX_IN##* }-token cells say missing, never zero" 1 "^NO COMPARISON c=$C1 in=${MATRIX_IN##* } .*reference has no r$RF \(missing, not zero\); reference has no r$RL"
   done
 fi
 

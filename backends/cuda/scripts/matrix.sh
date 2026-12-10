@@ -101,8 +101,10 @@ gpu_clean "pod start" || stop "GPU busy at pod start"
 ckpt_setup
 [ $MODE = smoke ] || run vllm-tokenizer vllm_tokenizer || stop "vLLM's tokenizer directory"
 # The settings vllm-ref.sh matches a kept vLLM reference on (models.sh's matrix_key), a smoke's too.
-matrix_key "$(nvidia-smi --query-gpu=name,memory.total,mig.mode.current,clocks.max.sm,driver_version --format=csv,noheader)" \
-  "$(cd $CK && sha256sum tokenizer* | sha256sum | cut -d' ' -f1)" > /logs/key.json
+# A probe that fails records nothing (matrix_key's null), and never stops the run.
+gpu=$(nvidia-smi --query-gpu=name,memory.total,mig.mode.current,clocks.max.sm,driver_version --format=csv,noheader 2>/dev/null) || gpu=""
+tok=$(cd $CK && sha256sum tokenizer* 2>/dev/null) && tok=$(echo "$tok" | sha256sum | cut -d' ' -f1) || tok=""
+matrix_key "$gpu" "$tok" > /logs/key.json
 
 # ── build SHA (side B) and, with BASE, BASE (side A) in a second worktree ─
 clone_at "$SHA" "$BASE"
@@ -121,7 +123,7 @@ if [ $MODE = matrix ]; then
 fi
 
 # ── scratchy, a fresh server per repetition, then vLLM in the same pod, twice (a smoke: B once) ─
-REPS="1 2"; [ $MODE = smoke ] && REPS=1
+REPS=$MATRIX_REPS; [ $MODE = smoke ] && REPS=${MATRIX_REPS%% *}
 for rn in $REPS; do
   for s in $SIDES; do
     tag=$MODE-scr-${s%%:*}-r$rn
@@ -129,8 +131,8 @@ for rn in $REPS; do
   done
 done
 if [ $MODE = matrix ]; then
-  for rn in 1 2; do
-    server matrix-vllm-r$rn vllm 480 env PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK $MATRIX_SFLAGS $MATRIX_VFLAGS
+  for rn in $MATRIX_REPS; do
+    server matrix-vllm-r$rn vllm 480 env PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK $MATRIX_VLLM_FLAGS
   done
 else
   # A cell asked for and skipped (NOT RUN), failed (WARN) or missing has no CELL line on the smoke's

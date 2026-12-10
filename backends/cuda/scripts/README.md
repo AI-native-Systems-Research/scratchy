@@ -32,13 +32,13 @@ scratchy model feature and pin file (`model_pins`), the context (`CONTEXT`, 8,19
 engines' server flags (`SFLAGS`, vLLM's `VFLAGS` at that context, `VBATCH_SFLAGS` for vLLM's
 batching server, `MATRIX_SFLAGS`, up to `MATRIX_SEQS` sequences (256, the matrix's top row), for
 both engines' matrix servers, and `MATRIX_VFLAGS` for vLLM's, with its tokenizer directory
-(`VLLM_TOKENIZER`, made by `vllm_tokenizer`); `sflags SEQS` and `vflags LIMIT`
-render them), the bench client's flags
+(`VLLM_TOKENIZER`, made by `vllm_tokenizer`), the two together its whole command line
+`MATRIX_VLLM_FLAGS`; `sflags SEQS` and `vflags LIMIT` render them), the bench client's flags
 (`bench_args IN OUT CONC`), the matrix's shape (`MATRIX_CONC`, `MATRIX_IN`, `MATRIX_OUT` and
 `QUEUED_ROWS_MAX`) with its row rule (`row_runs C L`: whether a server of sequence limit `L` runs
-concurrency `C`) and its cell (`MATRIX_WARMUPS` warm-up requests, then `cell_requests C`), the
-settings a matrix run records for comparisons against kept vLLM results (`matrix_key`), and
-scratchy's runtime image (`scratchy_image`). `chain.sh`, `start.sh`, `images.sh` and `vllm-ref.sh`
+concurrency `C`), its repetitions (`MATRIX_REPS`) and its cell (`MATRIX_WARMUPS` warm-up requests,
+then `cell_requests C`), the settings a matrix run records for comparisons against kept vLLM
+results (`matrix_key`), and scratchy's runtime image (`scratchy_image`). `chain.sh`, `start.sh`, `images.sh` and `vllm-ref.sh`
 source it on the driver; `drive.sh` copies it into the pod, where `e2e.sh`, `nsys.sh`
 and `matrix.sh` source it as `/work/models.sh`.
 
@@ -155,7 +155,10 @@ with its `e2e.sh` folder:
 Beside its logs (not in `results/`, which the site reads), every matrix run and smoke writes
 `key.json` (`models.sh`'s `matrix_key`): the checkpoint and its revision, a digest of its tokenizer
 files, the GPU (name, memory, MIG mode, clock, driver), what pip installs for vLLM, the flags the
-matrix's vLLM serves at (a smoke records them too), and the client's flags. `vllm-ref.sh` matches on it.
+matrix's vLLM serves at (`MATRIX_VLLM_FLAGS`, which a smoke records too) and the tokenizer class
+its tokenizer directory names (`TOKENIZER_CLASS`, as `vllm_tokenizer_class`), and the client's
+flags. A probe that fails (no `nvidia-smi` answer, no `tokenizer*` file) records `null`, and never stops the
+run. `vllm-ref.sh` matches on it.
 
 `matrix.sh smoke C:IN [C:IN ...]`, the smoke run, answers one question on the H100 with the least
 GPU time, between the CPU checks and a full matrix: one model, `SHA`'s server alone (no `BASE`),
@@ -188,15 +191,16 @@ measuring them is about half of a full run's GPU time:
   once (an existing `REF` is refused) and may not be under `/tmp` or `$TMPDIR`.
 - `compare REF RUN` pairs each side-B cell of `RUN` (a smoke's `smoke-scr-b-`, or a matrix run's
   `matrix-scr-b-`) with `REF`'s cell of the same concurrency, prompt and output length, and prints
-  a ratio only when the whole match key is recorded on both sides and equal: the model, the
-  checkpoint and its revision, the tokenizer files' digest, the GPU and its driver, the pod image,
-  what pip installs for vLLM, the client's flags (dataset, seed, sampling, request rate), the bench
-  client's source at each run's SHA (`crates/benches` and the tokenizer it loads, so a scratchy
-  server-only change keeps the match and a client change loses it), vLLM's server flags (a
-  reference's as its two servers logged them, `RUN`'s as `key.json` records them), and per cell
-  the URL the client sent to (the protocol), its warm-ups and request count. Both of `REF`'s
-  repetitions must be there, unchanged since kept (sha256), with every request completed and none
-  failed, and `RUN`'s repetitions the same. Anything else is `NO COMPARISON` with each reason.
+  a ratio only when every field of the match key is recorded on both sides, non-empty, and equal.
+  Every field `matrix_key` writes is required, so one that neither side recorded is a miss. The key
+  is the model, the checkpoint and its revision, the tokenizer files' digest, the GPU and its
+  driver, the pod image, what pip installs for vLLM, the client's flags (dataset, seed, sampling,
+  request rate), the bench client's source at each run's SHA (`crates/benches` and the tokenizer it
+  loads, so a scratchy server-only change keeps the match and a client change loses it), vLLM's
+  server flags (a reference's as its servers logged them, `RUN`'s as `key.json` records them) and
+  the tokenizer class it reads, and per cell the URL the client sent to (the protocol), its warm-ups and request count. Every one of
+  `REF`'s repetitions (`MATRIX_REPS`) must be there, unchanged since kept (sha256), with every
+  request completed and none failed, and `RUN`'s repetitions the same. Anything else is `NO COMPARISON` with each reason.
 - It starts no pod and no server, and writes nothing the site reads: a miss is answered by a full
   matrix run asked for on purpose. Every comparison names the reference's SHA and date, and says
   it was not measured at `RUN`'s SHA.

@@ -67,6 +67,10 @@ vllm_tokenizer() {
 }
 # The matrix's vLLM: e2e.sh's context and prefix cache, and that tokenizer.
 MATRIX_VFLAGS="$VFLAGS --tokenizer $VLLM_TOKENIZER"; export MATRIX_VFLAGS
+# The matrix's vLLM server, every flag: what matrix.sh starts it with, and what matrix_key records.
+export MATRIX_VLLM_FLAGS="$MATRIX_SFLAGS $MATRIX_VFLAGS"
+# The matrix's repetitions, each a fresh server per engine (a smoke runs the first alone).
+export MATRIX_REPS="1 2"
 # Whether a server of sequence limit $2 runs matrix row $1 (concurrency): every row up to its limit,
 # and a queued row (above it) only up to QUEUED_ROWS_MAX, past which it only measures the queue,
 # for hours.
@@ -115,11 +119,14 @@ france_body() { printf '{"model":"%s","messages":[{"role":"user","content":"What
 
 # What a matrix run (or smoke) records for vllm-ref.sh's match key, as /logs/key.json: the checkpoint at
 # its revision, $2 the digest of its tokenizer files, $1 the GPU (nvidia-smi's name, memory, MIG mode,
-# clock and driver), what pip installs for vLLM, the flags the matrix's vLLM serves at (which a smoke
-# records too, though it serves none), and the client's flags with bench_args's IN, OUT and C unfilled.
+# clock and driver), what pip installs for vLLM, the flags the matrix's vLLM serves at and the
+# tokenizer class its tokenizer directory names (which a smoke records too, though it serves none),
+# and the client's flags with bench_args's IN, OUT and C unfilled.
+# An empty value (a probe that failed) is null: unrecorded. Its fields are the key's required ones.
 matrix_key() {
   jq -n --arg checkpoint "$REPO@$REV" --arg tokenizer "$2" --arg gpu "$1" --arg vllm_pip "$VLLM_PIP" \
-    --arg vllm_flags "$MATRIX_SFLAGS $MATRIX_VFLAGS" --arg client_args "$(bench_args IN OUT C)" '$ARGS.named'
+    --arg vllm_flags "$MATRIX_VLLM_FLAGS" --arg vllm_tokenizer_class "$TOKENIZER_CLASS" --arg client_args "$(bench_args IN OUT C)" \
+    '$ARGS.named | map_values(if . == "" then null else . end)'
 }
 
 # scratchy's runtime image for STEM (Dockerfile): the one pushed for the commit being measured, SHA,
