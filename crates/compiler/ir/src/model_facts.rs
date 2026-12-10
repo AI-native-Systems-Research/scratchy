@@ -629,6 +629,11 @@ impl Attention {
             ..self
         })
     }
+    /// Whether world `T` copies either class's kv heads rather than splitting them
+    /// ([`HeadGeometry::kv_copies`]).
+    pub const fn copies_kv_heads<T: scratchy_tp_world::World>(self) -> bool {
+        self.base.kv_copies::<T>().is_some() || self.global.kv_copies::<T>().is_some()
+    }
     /// The global class.
     pub const fn global(self) -> HeadGeometry {
         self.global

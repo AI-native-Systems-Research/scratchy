@@ -55,8 +55,9 @@
 //! on the rank's query heads against it: no gather of Q, K or V, and one settle after the output
 //! projection, as for any other attention. One kv head is the plain case of it: every rank
 //! computes and holds that head whole. A copy is not a split — several ranks hold the same block —
-//! so no collective makes it whole; a forward in which something else reads the K or V whole is
-//! analysed without the copy ([`shard`]), and that attention is replicated.
+//! so no collective makes it whole; a forward in which anything reads a copied K or V whole is
+//! analysed with NO copy at all ([`shard`], [`KvCopies::Withdrawn`]): every attention with a
+//! copied class is replicated, so every attention of the rank's forward states one set of facts.
 //!
 //! # Gathered rows
 //!
@@ -697,9 +698,9 @@ pub enum ShardRefusal {
     /// contraction that reads it.
     GroupsEscape { op: usize },
     /// A copied head ([`Axis::ColCopies`], [`Axis::HeadRowCopies`]) reaches a consumer that needs
-    /// the whole value, and no projection stands behind it to take the copy law back from. A copy
-    /// is taken only for an attention's K and V, off a projection [`shard`] withdraws the law from
-    /// when this happens, so a forward a front end states never ends here.
+    /// the whole value. [`shard`] answers it by analysing the forward again with the copies
+    /// withdrawn ([`KvCopies::Withdrawn`]), where no value is placed as a copy, so a forward a front
+    /// end states never ends here.
     HeadCopyEscape { op: usize },
     /// A [`RowGather`] whose sources are not a `[m, k]` row over a `[k, n]` table, or whose row
     /// is gathered twice.
@@ -754,9 +755,32 @@ struct Weave<'a, T: World> {
     /// The vocabulary projection computing the forward's result, when it ends with one: the one
     /// contraction whose N-split may pad.
     result_projection: Option<usize>,
+    /// Whether this analysis takes the copied kv heads, and on which projections.
+    copies: KvCopies<'a>,
+}
+
+/// ⭐ ONE ANALYSIS EITHER TAKES EVERY COPIED KV HEAD OR NONE. An attention op carries the model's
+/// attention facts, both classes of them, and a target reads its classes off those facts: a
+/// forward in which some attentions state the rank's share and others the whole model's has two
+/// families of facts and lowers on no target. So the copies are one decision for a forward.
+#[derive(Clone, Copy)]
+enum KvCopies<'a> {
     /// Per input op: where a K or V projection's output lives ([`kv_copy_projections`]) — stated
     /// only where an attention has fewer kv heads than ranks.
-    copy: &'a [Option<Placement>],
+    Taken(&'a [Option<Placement>]),
+    /// No projection computes a copy, and no attention with a copied class is rank-local
+    /// ([`Weave::rank_local`]): the analysis of a forward whose kv heads do not split.
+    Withdrawn,
+}
+
+impl KvCopies<'_> {
+    /// Where input op `i`'s output lives, when it is a K or V projection computing a copied head.
+    fn at(self, i: usize) -> Option<Placement> {
+        match self {
+            Self::Taken(copy) => copy[i],
+            Self::Withdrawn => None,
+        }
+    }
 }
 
 /// What one op's rule decided: the local op to emit, its output placement, its operands, and
@@ -843,10 +867,10 @@ impl<T: World> Weave<'_, T> {
     /// How contraction `i`'s `n` output columns split, when they do: the local width and the
     /// weight's and a per-channel scale's slice laws (`(cols law, rows law)`). Even everywhere; the
     /// padded block ([`split_block`]) only for the result's projection; and a K or V projection of
-    /// an attention with fewer kv heads than ranks ([`Self::copy`]) computes the rank's one kv
+    /// an attention with fewer kv heads than ranks ([`Self::copies`]) computes the rank's one kv
     /// head — the whole of it, unsplit, when the attention has one kv head.
     fn n_split(&self, i: usize, n: u32) -> Option<(u32, SourceShard, SourceShard)> {
-        match self.copy[i] {
+        match self.copies.at(i) {
             Some(Placement::Split(Axis::ColCopies { blocks })) => {
                 return Some((
                     n / blocks,
@@ -1453,10 +1477,25 @@ impl<T: World> Weave<'_, T> {
         }
     }
 
-    /// The head-local rules. Rotary and the KV writers carry a column split that falls on head
-    /// boundaries; attention carries one when its query heads split `W` ways and its kv heads go
-    /// with them ([`kv_place`]), so each rank's query heads read exactly the kv heads that
-    /// rank holds.
+    /// The rank's share of `attention` in this analysis: [`Attention::rank_local`], and none for
+    /// an attention with a copied class once the copies are withdrawn ([`KvCopies::Withdrawn`]) —
+    /// its kv heads then neither split nor copy, as before a copy was ever taken.
+    ///
+    /// [`Attention::rank_local`]: scratchy_ir::model_facts::Attention::rank_local
+    fn rank_local(
+        &self,
+        attention: scratchy_ir::model_facts::Attention,
+    ) -> Option<scratchy_ir::model_facts::Attention> {
+        match self.copies {
+            KvCopies::Withdrawn if attention.copies_kv_heads::<T>() => None,
+            KvCopies::Taken(_) | KvCopies::Withdrawn => attention.rank_local::<T>(),
+        }
+    }
+
+    /// The head-local rules. Rotary carries the head-aligned cut its activation has — the world's
+    /// column split, or a copied kv head — and the KV writers theirs; attention carries one when
+    /// its query heads split `W` ways and its kv heads go with them ([`kv_place`]), so each rank's
+    /// query heads read exactly the kv heads that rank holds.
     fn heads(&mut self, i: usize, desc: &OpDesc) -> Result<Decision, ShardRefusal> {
         // The operands that split by heads (op outputs must already be head-split; sources
         // adopt a column split), the head dim the split must fall on, the local op, and the
@@ -1485,15 +1524,19 @@ impl<T: World> Weave<'_, T> {
         };
         let (split, hd, op, sinks, out) = match desc.op {
             SubOp::RopeRotate { head_dim, .. } => {
+                // The cut the rotated activation has. A float8 cache's K is rotated here, ahead
+                // of its quantize and its writer ([`crate::kv_codec::expand_kv_quantize`]), so a
+                // copied kv head passes through as the writer's own rotation carries it.
+                let cut = match desc.inputs[0] {
+                    InputRef::Op(j) => match self.place[j] {
+                        copied @ Placement::Split(Axis::ColCopies { .. }) => copied,
+                        _ => by_world,
+                    },
+                    InputRef::Ext(_) => by_world,
+                };
                 let mut split = vec![0];
                 split.extend(tables_as_wide(self));
-                (
-                    placed(split, by_world),
-                    head_dim.get(),
-                    desc.op,
-                    None,
-                    by_world,
-                )
+                (placed(split, cut), head_dim.get(), desc.op, None, cut)
             }
             // `[K, cos, sin, V, K_cache, V_cache]` (a legacy fixture may stop at V). The op carries
             // the model's attention facts, so the rank-local op carries the rank's share of them.
@@ -1506,7 +1549,7 @@ impl<T: World> Weave<'_, T> {
                 layout,
                 _form,
             } => {
-                let Some(local) = attention.rank_local::<T>() else {
+                let Some(local) = self.rank_local(attention) else {
                     return self.replicate(i);
                 };
                 let kv = kv_place::<T>(attention.class(attn.class()));
@@ -1540,7 +1583,7 @@ impl<T: World> Weave<'_, T> {
                 attn,
                 layout,
             } => {
-                let Some(local) = attention.rank_local::<T>() else {
+                let Some(local) = self.rank_local(attention) else {
                     return self.replicate(i);
                 };
                 let kv = kv_place::<T>(attention.class(attn.class()));
@@ -1561,7 +1604,7 @@ impl<T: World> Weave<'_, T> {
             } => {
                 let geom = attention.class(mask.class());
                 let nq = geom.q_heads().get();
-                let Some(local) = attention.rank_local::<T>() else {
+                let Some(local) = self.rank_local(attention) else {
                     return self.replicate(i);
                 };
                 // `[q, (k, v)…]`, or `[q, pk, pv, nk, nv, sinks]`.
@@ -1768,7 +1811,7 @@ fn kv_place<T: World>(geom: scratchy_ir::model_facts::HeadGeometry) -> Placement
 /// unmixed (the per-head view, a row reduction, a channel-local op, a head-local one), each by its
 /// first op operand: the contraction against a weight that computed it. `None` when anything else
 /// stands between. An op that does not carry a copy on is no hazard to name here: it asks for the
-/// whole value, and [`shard`] takes the copy law back.
+/// whole value, and [`shard`] analyses the forward with the copies withdrawn.
 fn projection_behind(input: &LoweringInput, mut r: InputRef) -> Option<usize> {
     loop {
         let InputRef::Op(j) = r else {
@@ -1842,36 +1885,32 @@ fn kv_copy_projections<T: World>(input: &LoweringInput) -> Vec<Option<Placement>
 ///
 /// A K or V projection of an attention with fewer kv heads than ranks computes each rank's copy of
 /// one kv head ([`kv_copy_projections`]). A copy has no whole form a collective makes, so where a
-/// reader of one turns out to need the whole value the law is taken back from the projection
-/// behind it and the forward is analysed again — that projection then splits as any other does,
-/// and its attention is replicated. Each pass takes one projection's law back, so the passes end.
+/// reader of one turns out to need the whole value the forward is analysed once more with every
+/// copy withdrawn ([`KvCopies::Withdrawn`]): each such attention is replicated, as it was before
+/// a copy was ever taken, and no attention of the forward states facts another does not.
 pub fn shard<T: World>(
     input: &LoweringInput,
     granule: SplitGranule,
     settle: PartialSettle,
     gathers: &[RowGather],
 ) -> Result<ShardedForward<T>, ShardRefusal> {
-    let mut copy = kv_copy_projections::<T>(input);
-    loop {
-        let escaped = match shard_copying::<T>(input, granule, settle, gathers, &copy) {
-            Err(ShardRefusal::HeadCopyEscape { op }) => op,
-            done => return done,
-        };
-        let behind = projection_behind(input, InputRef::Op(escaped));
-        if behind.and_then(|p| copy[p].take()).is_none() {
-            return Err(ShardRefusal::HeadCopyEscape { op: escaped });
+    let copy = kv_copy_projections::<T>(input);
+    match shard_copying::<T>(input, granule, settle, gathers, KvCopies::Taken(&copy)) {
+        Err(ShardRefusal::HeadCopyEscape { .. }) => {
+            shard_copying::<T>(input, granule, settle, gathers, KvCopies::Withdrawn)
         }
+        done => done,
     }
 }
 
-/// [`shard`] under one statement of which projections compute a copied kv head (`copy`, per
-/// input op).
+/// [`shard`] under one statement of the copied kv heads (`copies`): taken on the projections that
+/// compute them, or withdrawn.
 fn shard_copying<T: World>(
     input: &LoweringInput,
     granule: SplitGranule,
     settle: PartialSettle,
     gathers: &[RowGather],
-    copy: &[Option<Placement>],
+    copies: KvCopies<'_>,
 ) -> Result<ShardedForward<T>, ShardRefusal> {
     let () = T::NONEMPTY;
     let n = input.ops.len();
@@ -1895,7 +1934,7 @@ fn shard_copying<T: World>(
         collectives: Vec::new(),
         padded: Vec::with_capacity(n),
         result_projection: result_projection(input),
-        copy,
+        copies,
     };
     // ⭐ THE GATHER'S RULE, DECIDED BEFORE ITS ROW IS READ. A row is read by the forward's first
     // ops, its table by the vocabulary projection at the end; the row's placement is the table's
@@ -2835,6 +2874,141 @@ mod tests {
         sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<64>());
     }
 
+    /// The float8 cache's form of `input`, by the codec's own expansion
+    /// ([`crate::kv_codec::expand_kv_quantize`]): each rotating writer becomes a rotation, the K
+    /// and V quantizes and a plain append.
+    fn float8(input: LoweringInput) -> LoweringInput {
+        crate::kv_codec::expand_kv_quantize(
+            &crate::fixtures::front_end_lowered(input),
+            scratchy_ir::KvCacheScales::Unscaled,
+        )
+        .unwrap()
+        .input
+    }
+
+    /// The attention facts every attention and KV writer of `ops` states.
+    fn stated_attentions(ops: &[OpDesc]) -> Vec<scratchy_ir::model_facts::Attention> {
+        ops.iter()
+            .filter_map(|d| match d.op {
+                SubOp::AttnDecode { attention, .. }
+                | SubOp::RopeAppend { attention, .. }
+                | SubOp::KvAppend { attention, .. } => Some(attention),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// ⭐ A FLOAT8 CACHE SPLITS AS THE 16-BIT ONE DOES. Its K is rotated by a step of its own,
+    /// ahead of the quantize and the writer; that rotation carries a copied kv head as the
+    /// writer's own rotation does. Both classes of the hybrid model at every width: one settle a
+    /// layer and no gather, every quantize on the rank's own heads (none encoded again over a
+    /// gathered operand), one set of attention facts, and the unsharded forward.
+    #[test]
+    fn a_float8_cache_splits_both_classes_at_every_width() {
+        fn placed<T: World>() {
+            let (dense, _) = hybrid_layers();
+            let input = float8(dense);
+            let sf = shard::<T>(
+                &input,
+                SplitGranule::of::<64>(),
+                PartialSettle::AllReduce,
+                &[],
+            )
+            .unwrap();
+            let tp = T::RANKS;
+            assert_eq!(
+                kinds(&sf),
+                vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce],
+                "tp{tp}: placements {:?}",
+                sf.placements
+            );
+            let by_world = Placement::Split(Axis::Cols);
+            let global_kv = if tp == 2 {
+                by_world
+            } else {
+                Placement::Split(Axis::ColCopies {
+                    blocks: NonZeroU32::new(2).unwrap(),
+                })
+            };
+            // The sliding layer's K and V quantizes and writer, then the global layer's.
+            let kv_steps: Vec<Placement> = (input.ops.iter().enumerate())
+                .filter(|(_, d)| matches!(d.op, SubOp::KvQuantize { .. } | SubOp::KvAppend { .. }))
+                .map(|(i, _)| sf.placements[i])
+                .collect();
+            assert_eq!(
+                kv_steps,
+                [
+                    by_world, by_world, by_world, global_kv, global_kv, global_kv
+                ],
+                "tp{tp}"
+            );
+            let quantizes = (sf.local.ops.iter())
+                .filter(|d| matches!(d.op, SubOp::KvQuantize { .. }))
+                .count();
+            assert_eq!(quantizes, 4, "tp{tp}: a quantize was encoded again");
+            let stated = stated_attentions(&sf.local.ops);
+            assert_eq!(stated.len(), 4, "tp{tp}");
+            assert!(
+                stated.iter().all(|a| *a == stated[0]),
+                "tp{tp}: the rank's attentions state different facts: {stated:?}"
+            );
+        }
+        placed::<TpWorld<2>>();
+        placed::<TpWorld<4>>();
+        placed::<TpWorld<8>>();
+        let (dense, _) = hybrid_layers();
+        let input = float8(dense);
+        sharded_equals_unsharded_at::<TpWorld<2>>(&input, SplitGranule::of::<64>());
+        sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
+        sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<64>());
+    }
+
+    /// ⭐ A COPY READ WHOLE WITHDRAWS EVERY COPY, NEVER ONE LAYER'S. The hybrid model exports its
+    /// global layer's K projection, so that copied head is read whole. The forward is then
+    /// analysed with no copy: BOTH layers' attentions are replicated and every one states the
+    /// model's own facts — never the sliding layers the rank's share and the global ones the
+    /// whole model's, which no target lowers. Both cache forms; the forward is the unsharded one.
+    #[test]
+    fn a_copy_read_whole_withdraws_every_copy() {
+        fn withdrawn<T: World>(input: &LoweringInput) {
+            let sf = shard::<T>(
+                input,
+                SplitGranule::of::<64>(),
+                PartialSettle::AllReduce,
+                &[],
+            )
+            .unwrap();
+            let tp = T::RANKS;
+            let attentions: Vec<Placement> = (input.ops.iter().enumerate())
+                .filter(|(_, d)| matches!(d.op, SubOp::AttnDecode { .. }))
+                .map(|(i, _)| sf.placements[i])
+                .collect();
+            assert_eq!(attentions, [Placement::Whole, Placement::Whole], "tp{tp}");
+            assert_eq!(
+                stated_attentions(&sf.local.ops),
+                stated_attentions(&input.ops),
+                "tp{tp}: a replicated attention states the model's own facts"
+            );
+            assert!(
+                sf.placements.iter().all(|p| !matches!(
+                    p,
+                    Placement::Split(Axis::ColCopies { .. } | Axis::HeadRowCopies { .. })
+                )),
+                "tp{tp}: a copy was taken: {:?}",
+                sf.placements
+            );
+        }
+        let (mut dense, [_, global]) = hybrid_layers();
+        dense.exported = Some(global.kv_proj);
+        let cached = float8(dense.clone());
+        for input in [&dense, &cached] {
+            withdrawn::<TpWorld<4>>(input);
+            withdrawn::<TpWorld<8>>(input);
+            sharded_equals_unsharded_at::<TpWorld<4>>(input, SplitGranule::of::<64>());
+            sharded_equals_unsharded_at::<TpWorld<8>>(input, SplitGranule::of::<64>());
+        }
+    }
+
     /// ⭐ ONE KV HEAD IS EVERY RANK'S HEAD. The K and V projections are computed whole on every
     /// rank, never split and gathered back; the attention still splits by its query heads.
     #[test]
@@ -2874,9 +3048,9 @@ mod tests {
     }
 
     /// ⭐ A COPY READ WHOLE IS TAKEN BACK, NOT REFUSED. The forward exports V, so V is read whole:
-    /// no collective makes a copy whole, so the analysis takes the copy law back — from V's
-    /// projection, then from K's, whose writer can no longer split — and the attention is
-    /// replicated, as it was before a copy was ever taken. The forward is still the unsharded one.
+    /// no collective makes a copy whole, so the forward is analysed with the copies withdrawn and
+    /// the attention is replicated, as it was before a copy was ever taken. The forward is still
+    /// the unsharded one.
     #[test]
     fn a_copied_head_read_whole_is_replicated_instead() {
         let mut input = crate::fixtures::one_layer_input_shaped(2048, 128, 8192, 64);
