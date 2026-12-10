@@ -1003,7 +1003,8 @@ impl DeltaEvents for ChatEvents {
             (None, tool_calls_json)
         } else {
             // `None` is a delta with no content: reasoning only, or a finish.
-            (delta.text.filter(|text| !text.is_empty()), None)
+            let text = delta.text.as_deref().filter(|text| !text.is_empty());
+            (text.map(std::borrow::Cow::Borrowed), None)
         };
 
         let choice = [protocol::ChatCompletionResponseStreamChoice {
@@ -1099,7 +1100,7 @@ impl DeltaEvents for CompletionEvents {
         let choice = [protocol::CompletionResponseStreamChoice {
             index: delta.index,
             // `None` is a delta with no text: a finish.
-            text: delta.text.unwrap_or_default(),
+            text: std::borrow::Cow::Borrowed(delta.text.as_deref().unwrap_or_default()),
             logprobs: None,
             finish_reason: delta.finish_reason.map(|r| r.to_string()),
             stop_reason: delta.stop_reason.map(stop_reason_json),

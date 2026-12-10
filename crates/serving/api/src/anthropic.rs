@@ -2242,7 +2242,7 @@ mod tests {
     ) -> StreamDelta {
         StreamDelta {
             index: 0,
-            text: text.map(str::to_string),
+            text: text.map(crate::engine::test_support::lent),
             finish_reason: finish,
             stop_reason: None,
             logprobs: None,

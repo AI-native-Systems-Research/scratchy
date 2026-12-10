@@ -13,11 +13,20 @@
 extern crate alloc;
 
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 
-/// A tensor-parallel world. Its one implementor is [`TpWorld<N>`]; a target states its own limits
-/// on a world as a trait over this one (its collective protocol's own world bound).
+mod sealed {
+    /// [`super::World`]'s seal: its one implementor is [`super::TpWorld`], so a world's
+    /// [`super::World::Ranks`] is an array of the world's own length, always.
+    pub trait Sealed {}
+}
+
+/// A tensor-parallel world. Its one implementor is [`TpWorld<N>`] (the trait is sealed); a target
+/// states its own limits on a world as a trait over this one (its collective protocol's own world
+/// bound).
 pub trait World:
-    Copy
+    sealed::Sealed
+    + Copy
     + Clone
     + Default
     + core::fmt::Debug
@@ -49,6 +58,32 @@ pub trait World:
         );
         Self::RANKS.trailing_zeros()
     };
+
+    /// ⭐ ONE `X` PER RANK, INLINE — `[X; N]` for [`TpWorld<N>`]: [`PerRank`]'s storage, its
+    /// length the world's own type, so one value per rank is never a heap allocation.
+    type Ranks<X>;
+    /// The by-value iterator over [`Self::Ranks`], in rank order.
+    type RanksIntoIter<X>: Iterator<Item = X>;
+    /// `f(r)` for every rank index `r`, in rank order.
+    fn ranks_from_fn<X>(f: impl FnMut(usize) -> X) -> Self::Ranks<X>;
+    /// `f(r, x)` for every rank index and value, in rank order; the first error stops it.
+    ///
+    /// # Errors
+    /// The first rank's error.
+    fn ranks_try_map<X, Y, E>(
+        items: Self::Ranks<X>,
+        f: impl FnMut(usize, X) -> Result<Y, E>,
+    ) -> Result<Self::Ranks<Y>, E>;
+    /// Every value, in rank order.
+    fn ranks_slice<X>(items: &Self::Ranks<X>) -> &[X];
+    /// Every value, mutably, in rank order.
+    fn ranks_slice_mut<X>(items: &mut Self::Ranks<X>) -> &mut [X];
+    /// Every value, by value, in rank order.
+    fn ranks_into_iter<X>(items: Self::Ranks<X>) -> Self::RanksIntoIter<X>;
+    /// A mutable borrow of every value, each at its own rank.
+    fn ranks_each_mut<X>(items: &mut Self::Ranks<X>) -> Self::Ranks<&mut X>;
+    /// Each rank's values of `a` and `b`, paired at that rank.
+    fn ranks_zip<X, Y>(a: Self::Ranks<X>, b: Self::Ranks<Y>) -> Self::Ranks<(X, Y)>;
 }
 
 /// ⭐ THE WORLD OF `N` RANKS — the newtype a build's `tp/N` names (`tp/1` is the default, a world
@@ -75,6 +110,8 @@ pub trait World:
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TpWorld<const N: usize>;
 
+impl<const N: usize> sealed::Sealed for TpWorld<N> {}
+
 impl<const N: usize> World for TpWorld<N> {
     const RANKS: u32 = {
         assert!(
@@ -83,6 +120,90 @@ impl<const N: usize> World for TpWorld<N> {
         );
         N as u32
     };
+
+    type Ranks<X> = [X; N];
+    type RanksIntoIter<X> = core::array::IntoIter<X, N>;
+
+    fn ranks_from_fn<X>(f: impl FnMut(usize) -> X) -> [X; N] {
+        core::array::from_fn(f)
+    }
+
+    fn ranks_try_map<X, Y, E>(
+        items: [X; N],
+        mut f: impl FnMut(usize, X) -> Result<Y, E>,
+    ) -> Result<[Y; N], E> {
+        let mut out = Filling::<Y, N>::new();
+        for (r, x) in items.into_iter().enumerate() {
+            out.push(f(r, x)?);
+        }
+        // `items` is `[X; N]`, so the loop ran N times and pushed N values.
+        Ok(out.into_full())
+    }
+
+    fn ranks_slice<X>(items: &[X; N]) -> &[X] {
+        items
+    }
+
+    fn ranks_slice_mut<X>(items: &mut [X; N]) -> &mut [X] {
+        items
+    }
+
+    fn ranks_into_iter<X>(items: [X; N]) -> core::array::IntoIter<X, N> {
+        items.into_iter()
+    }
+
+    fn ranks_each_mut<X>(items: &mut [X; N]) -> [&mut X; N] {
+        items.each_mut()
+    }
+
+    fn ranks_zip<X, Y>(a: [X; N], b: [Y; N]) -> [(X, Y); N] {
+        let mut out = Filling::<(X, Y), N>::new();
+        for pair in a.into_iter().zip(b) {
+            out.push(pair);
+        }
+        // `a` and `b` are both `[_; N]`, so the zip pushed N pairs.
+        out.into_full()
+    }
+}
+
+/// An array of `N` being filled in order — the fallible map's buffer. What it holds is the
+/// initialized prefix `items[..len]`; dropped part-filled (an error, a panic), it drops exactly
+/// that prefix.
+struct Filling<Y, const N: usize> {
+    items: [MaybeUninit<Y>; N],
+    len: usize,
+}
+
+impl<Y, const N: usize> Filling<Y, N> {
+    fn new() -> Self {
+        Self {
+            items: [const { MaybeUninit::uninit() }; N],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, y: Y) {
+        self.items[self.len].write(y);
+        self.len += 1;
+    }
+
+    /// The filled array. Called only after exactly `N` pushes ([`World::ranks_try_map`]'s loop
+    /// over an `[X; N]`); `push` past `N` panics at the index, so `len == N` here.
+    fn into_full(self) -> [Y; N] {
+        let filled = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `filled.len == N` (above), so every element is initialized; `ManuallyDrop`
+        // keeps the guard's drop from dropping them a second time.
+        unsafe { core::ptr::read(&filled.items).map(|y| y.assume_init()) }
+    }
+}
+
+impl<Y, const N: usize> Drop for Filling<Y, N> {
+    fn drop(&mut self) {
+        for y in &mut self.items[..self.len] {
+            // SAFETY: `items[..len]` is exactly the initialized prefix.
+            unsafe { y.assume_init_drop() }
+        }
+    }
 }
 
 /// ⭐ EVERY WORLD A BUILD CAN NAME, smallest first — one rank (no `tp/N`), then `tp/2`, `tp/4`,
@@ -229,18 +350,45 @@ pub fn pairwise_rounds<T: World>() -> impl Iterator<Item = PairwiseRound<T>> {
 /// over [`ranks`], or by [`PerRank::from_array`] from an array of the world's own length, so it
 /// holds exactly `T::RANKS` values by construction and indexing it by a
 /// [`Rank<T>`] is always in bounds. A list of cards, sessions or weight sets per rank is one of
-/// these: no length to check, no index to refuse.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// these: no length to check, no index to refuse. Its values are held inline ([`World::Ranks`],
+/// an array of the world's own length): minting one allocates nothing.
 pub struct PerRank<T: World, X> {
-    items: alloc::boxed::Box<[X]>,
+    items: T::Ranks<X>,
     world: PhantomData<T>,
 }
 
+// SAFETY: `World` is sealed and its one implementor's `Ranks<X>` is `[X; N]`, which is `Send`
+// exactly when `X` is; `PhantomData<T>` is `Send` by `World`'s own bound.
+unsafe impl<T: World, X: Send> Send for PerRank<T, X> {}
+// SAFETY: as for `Send` — `[X; N]` is `Sync` exactly when `X` is.
+unsafe impl<T: World, X: Sync> Sync for PerRank<T, X> {}
+
+impl<T: World, X: Clone> Clone for PerRank<T, X> {
+    fn clone(&self) -> Self {
+        self.map(|_, x| x.clone())
+    }
+}
+
+impl<T: World, X: core::fmt::Debug> core::fmt::Debug for PerRank<T, X> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.values()).finish()
+    }
+}
+
+impl<T: World, X: PartialEq> PartialEq for PerRank<T, X> {
+    fn eq(&self, other: &Self) -> bool {
+        self.values().eq(other.values())
+    }
+}
+
+impl<T: World, X: Eq> Eq for PerRank<T, X> {}
+
 impl<T: World, X> PerRank<T, X> {
     /// `f(r)` for every rank, in rank order.
-    pub fn from_fn(f: impl FnMut(Rank<T>) -> X) -> Self {
+    pub fn from_fn(mut f: impl FnMut(Rank<T>) -> X) -> Self {
+        let () = T::NONEMPTY;
         Self {
-            items: ranks::<T>().map(f).collect(),
+            items: T::ranks_from_fn(|r| f(Rank(r as u32, PhantomData))),
             world: PhantomData,
         }
     }
@@ -249,71 +397,82 @@ impl<T: World, X> PerRank<T, X> {
     ///
     /// # Errors
     /// The first rank's error.
-    pub fn try_from_fn<E>(f: impl FnMut(Rank<T>) -> Result<X, E>) -> Result<Self, E> {
+    pub fn try_from_fn<E>(mut f: impl FnMut(Rank<T>) -> Result<X, E>) -> Result<Self, E> {
+        let () = T::NONEMPTY;
         Ok(Self {
-            items: ranks::<T>().map(f).collect::<Result<_, E>>()?,
+            items: T::ranks_try_map(T::ranks_from_fn(|_| ()), |r, ()| {
+                f(Rank(r as u32, PhantomData))
+            })?,
             world: PhantomData,
         })
     }
 
+    fn slice(&self) -> &[X] {
+        T::ranks_slice(&self.items)
+    }
+
+    fn slice_mut(&mut self) -> &mut [X] {
+        T::ranks_slice_mut(&mut self.items)
+    }
+
     /// Rank `r`'s value.
     pub fn get(&self, r: Rank<T>) -> &X {
-        // `r < T::RANKS == self.items.len()` by both types' construction.
-        &self.items[r.get() as usize]
+        // `r < T::RANKS`, the array's own length, by both types' construction.
+        &self.slice()[r.get() as usize]
     }
 
     /// Rank `r`'s value, mutably.
     pub fn get_mut(&mut self, r: Rank<T>) -> &mut X {
-        &mut self.items[r.get() as usize]
+        &mut self.slice_mut()[r.get() as usize]
     }
 
     /// Every rank with its value, in rank order.
     pub fn iter(&self) -> impl Iterator<Item = (Rank<T>, &X)> {
-        ranks::<T>().zip(self.items.iter())
+        ranks::<T>().zip(self.slice().iter())
     }
 
     /// Every rank with its value, mutably, in rank order.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (Rank<T>, &mut X)> {
-        ranks::<T>().zip(self.items.iter_mut())
+        ranks::<T>().zip(self.slice_mut().iter_mut())
     }
 
     /// Every value, in rank order.
     pub fn values(&self) -> impl Iterator<Item = &X> {
-        self.items.iter()
+        self.slice().iter()
     }
 
     /// Every value, mutably, in rank order.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut X> {
-        self.items.iter_mut()
+        self.slice_mut().iter_mut()
     }
 
     /// Every value, by value, in rank order.
     pub fn into_values(self) -> impl Iterator<Item = X> {
-        alloc::vec::Vec::from(self.items).into_iter()
+        T::ranks_into_iter(self.items)
     }
 
     /// Rank 0's value, mutably.
     pub fn first_mut(&mut self) -> &mut X {
-        &mut self.items[0]
+        &mut self.slice_mut()[0]
     }
 
     /// Rank 0's value and every other rank's with its rank, mutably and disjointly — every world
     /// has a rank 0.
     pub fn split_first_mut(&mut self) -> (&mut X, impl Iterator<Item = (Rank<T>, &mut X)>) {
-        let (first, peers) = self.items.split_at_mut(1);
+        let (first, peers) = self.slice_mut().split_at_mut(1);
         (&mut first[0], ranks::<T>().skip(1).zip(peers.iter_mut()))
     }
 
     /// Rank 0's value — every world has one.
     pub fn first(&self) -> &X {
-        &self.items[0]
+        &self.slice()[0]
     }
 
     /// Rank 0's value, by value — every world has one (a world of one's only value).
     pub fn into_first(self) -> X {
         // `T::RANKS >= 1` (`World::NONEMPTY`), so there is a rank 0.
         let () = T::NONEMPTY;
-        match alloc::vec::Vec::from(self.items).into_iter().next() {
+        match T::ranks_into_iter(self.items).next() {
             Some(x) => x,
             None => unreachable!("a world has at least one rank"),
         }
@@ -322,6 +481,30 @@ impl<T: World, X> PerRank<T, X> {
     /// `f` of every rank's value, as the same world's.
     pub fn map<Y>(&self, mut f: impl FnMut(Rank<T>, &X) -> Y) -> PerRank<T, Y> {
         PerRank::from_fn(|r| f(r, self.get(r)))
+    }
+
+    /// A mutable borrow of every rank's value, each at its own rank — disjoint by construction.
+    pub fn each_mut(&mut self) -> PerRank<T, &mut X> {
+        PerRank {
+            items: T::ranks_each_mut(&mut self.items),
+            world: PhantomData,
+        }
+    }
+
+    /// Each rank's value here and in `other`, paired at that rank.
+    pub fn zip<Y>(self, other: PerRank<T, Y>) -> PerRank<T, (X, Y)> {
+        PerRank {
+            items: T::ranks_zip(self.items, other.items),
+            world: PhantomData,
+        }
+    }
+
+    /// `f` of every rank's value, by value, as the same world's.
+    pub fn map_into<Y>(self, mut f: impl FnMut(Rank<T>, X) -> Y) -> PerRank<T, Y> {
+        match self.try_map_into(|r, x| Ok::<_, core::convert::Infallible>(f(r, x))) {
+            Ok(mapped) => mapped,
+            Err(never) => match never {},
+        }
     }
 
     /// `f` of every rank's value, by value, as the same world's; the first error stops it.
@@ -333,10 +516,7 @@ impl<T: World, X> PerRank<T, X> {
         mut f: impl FnMut(Rank<T>, X) -> Result<Y, E>,
     ) -> Result<PerRank<T, Y>, E> {
         Ok(PerRank {
-            items: ranks::<T>()
-                .zip(alloc::vec::Vec::from(self.items))
-                .map(|(r, x)| f(r, x))
-                .collect::<Result<_, E>>()?,
+            items: T::ranks_try_map(self.items, |r, x| f(Rank(r as u32, PhantomData), x))?,
             world: PhantomData,
         })
     }
@@ -348,7 +528,7 @@ impl<const N: usize, X> PerRank<TpWorld<N>, X> {
     pub fn from_array(items: [X; N]) -> Self {
         let () = <TpWorld<N> as World>::NONEMPTY;
         Self {
-            items: alloc::boxed::Box::new(items),
+            items,
             world: PhantomData,
         }
     }
@@ -457,5 +637,37 @@ mod tests {
         check::<1>();
         check::<3>();
         check::<8>();
+    }
+
+    /// A fill the first error stops drops exactly the values it filled, once each; a full one
+    /// drops all of them once, when it goes.
+    #[test]
+    fn a_stopped_fill_drops_what_it_filled_once() {
+        use core::cell::Cell;
+        struct Counted<'a>(&'a Cell<u32>);
+        impl Drop for Counted<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let drops = Cell::new(0);
+        let stopped: Result<PerRank<TpWorld<4>, Counted<'_>>, u32> = PerRank::try_from_fn(|r| {
+            if r.get() == 2 {
+                Err(2)
+            } else {
+                Ok(Counted(&drops))
+            }
+        });
+        assert!(matches!(stopped, Err(2)));
+        assert_eq!(
+            drops.get(),
+            2,
+            "ranks 0 and 1 were filled, and dropped once each"
+        );
+        let full =
+            PerRank::<TpWorld<4>, Counted<'_>>::try_from_fn(|_| Ok::<_, ()>(Counted(&drops)));
+        assert_eq!(drops.get(), 2, "a full fill drops nothing while it lives");
+        drop(full);
+        assert_eq!(drops.get(), 6, "and all four, once each, when it goes");
     }
 }

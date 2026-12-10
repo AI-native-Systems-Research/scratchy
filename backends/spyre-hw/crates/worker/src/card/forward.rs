@@ -1427,7 +1427,7 @@ pub(crate) fn collect_decode_tokens<'p>(
     // every older landing has fired once this read has landed — so the pops
     // are free, and the depth row returns to truth at every collect.
     session
-        .drain_steps_through(&sub.read.landing())
+        .drain_steps_through(sub.read.landing())
         .map_err(|e| {
             werr(format!(
                 "draining the lead queue through the read's landing: {e}"

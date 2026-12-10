@@ -1538,7 +1538,7 @@ mod tests {
         {
             tx.send(StreamDelta {
                 index: 0,
-                text: Some(text.to_string()),
+                text: Some(crate::engine::test_support::lent(text)),
                 finish_reason: finish,
                 stop_reason: None,
                 logprobs: None,

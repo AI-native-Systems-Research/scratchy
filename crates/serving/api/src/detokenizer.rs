@@ -288,10 +288,18 @@ impl IncrementalDetokenizer {
             .unwrap_or_default()
     }
 
-    /// Get next output text
+    /// Get next output text, owned: [`next_output_text`](Self::next_output_text)'s.
     ///
     /// Python: BaseIncrementalDetokenizer.get_next_output_text (line 150-166)
     pub fn get_next_output_text(&mut self, finished: bool, delta: bool) -> String {
+        self.next_output_text(finished, delta).to_owned()
+    }
+
+    /// The next output text, borrowed from the text detokenized so far: all of it past the
+    /// stop strings' holdback or, with `delta`, the part of that not returned before.
+    ///
+    /// Python: BaseIncrementalDetokenizer.get_next_output_text (line 150-166)
+    pub fn next_output_text(&mut self, finished: bool, delta: bool) -> &str {
         // Python line 155: buffer_length = 0 if finished else self.stop_buffer_length
         let buffer_length = if finished { 0 } else { self.stop_buffer_length };
 
@@ -302,11 +310,8 @@ impl IncrementalDetokenizer {
         let cut = self.output_text.len().saturating_sub(buffer_length);
         let cut = self.output_text.floor_char_boundary(cut);
         if !delta {
-            // Python line 157-159: Return full text
-            if buffer_length == 0 {
-                return self.output_text.clone();
-            }
-            return self.output_text[..cut].to_string();
+            // Python line 157-159: Return full text (the holdback is 0 once finished)
+            return &self.output_text[..cut];
         }
 
         // Python line 161-166: Delta mode
@@ -314,9 +319,9 @@ impl IncrementalDetokenizer {
         let last_offset = self.last_output_text_offset;
         if last_offset < length {
             self.last_output_text_offset = length;
-            return self.output_text[last_offset..length].to_string();
+            return &self.output_text[last_offset..length];
         }
-        String::new()
+        ""
     }
 
     pub fn num_output_tokens(&self) -> usize {

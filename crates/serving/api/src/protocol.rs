@@ -902,13 +902,14 @@ impl ChatCompletionResponse {
 // Chat completion streaming response
 // ---------------------------------------------------------------------------
 
-/// A delta message in a streaming chat completion.
+/// A delta message in a streaming chat completion. A server's borrows its step's text, as its
+/// chunk ([`ChatCompletionStreamResponse`]) borrows the rest; a parsed one owns it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DeltaMessage {
+pub struct DeltaMessage<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -917,9 +918,9 @@ pub struct DeltaMessage {
 
 /// A choice in a streaming chat completion response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatCompletionResponseStreamChoice {
+pub struct ChatCompletionResponseStreamChoice<'a> {
     pub index: u32,
-    pub delta: DeltaMessage,
+    pub delta: DeltaMessage<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<ChatCompletionLogProbs>,
     pub finish_reason: Option<String>,
@@ -937,7 +938,7 @@ pub struct ChatCompletionStreamResponse<'a> {
     pub object: Cow<'a, str>,
     pub created: i64,
     pub model: Cow<'a, str>,
-    pub choices: Cow<'a, [ChatCompletionResponseStreamChoice]>,
+    pub choices: Cow<'a, [ChatCompletionResponseStreamChoice<'a>]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageInfo>,
 }
@@ -947,7 +948,7 @@ impl<'a> ChatCompletionStreamResponse<'a> {
     pub fn new(
         id: &'a str,
         model: &'a str,
-        choices: &'a [ChatCompletionResponseStreamChoice],
+        choices: &'a [ChatCompletionResponseStreamChoice<'a>],
     ) -> Self {
         Self {
             id: Cow::Borrowed(id),
@@ -1017,11 +1018,11 @@ impl CompletionResponse {
 // Completion streaming response
 // ---------------------------------------------------------------------------
 
-/// A choice in a streaming completion response.
+/// A choice in a streaming completion response, its text borrowed as [`DeltaMessage`]'s is.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CompletionResponseStreamChoice {
+pub struct CompletionResponseStreamChoice<'a> {
     pub index: u32,
-    pub text: String,
+    pub text: Cow<'a, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<CompletionLogProbs>,
     pub finish_reason: Option<String>,
@@ -1036,14 +1037,18 @@ pub struct CompletionStreamResponse<'a> {
     pub object: Cow<'a, str>,
     pub created: i64,
     pub model: Cow<'a, str>,
-    pub choices: Cow<'a, [CompletionResponseStreamChoice]>,
+    pub choices: Cow<'a, [CompletionResponseStreamChoice<'a>]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageInfo>,
 }
 
 impl<'a> CompletionStreamResponse<'a> {
     /// Create a new streaming chunk.
-    pub fn new(id: &'a str, model: &'a str, choices: &'a [CompletionResponseStreamChoice]) -> Self {
+    pub fn new(
+        id: &'a str,
+        model: &'a str,
+        choices: &'a [CompletionResponseStreamChoice<'a>],
+    ) -> Self {
         Self {
             id: Cow::Borrowed(id),
             object: Cow::Borrowed("text_completion"),
@@ -1616,7 +1621,7 @@ mod tests {
             index: 0,
             delta: DeltaMessage {
                 role: Some("assistant".to_string()),
-                content: Some("He".to_string()),
+                content: Some("He".into()),
                 reasoning: None,
                 tool_calls: None,
             },
@@ -1747,7 +1752,7 @@ mod tests {
     fn test_delta_message_with_content() {
         let delta = DeltaMessage {
             role: Some("assistant".to_string()),
-            content: Some("hi".to_string()),
+            content: Some("hi".into()),
             ..Default::default()
         };
         let json = serde_json::to_string(&delta).unwrap();

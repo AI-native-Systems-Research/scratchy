@@ -138,18 +138,13 @@ pub struct StepLanding<T: ktir_superdsc::collective::World> {
 }
 
 impl<T: ktir_superdsc::collective::World> StepLanding<T> {
-    /// Mint from the parallel submits — one latch per rank, in rank order
-    /// (`each_parallel` lends over the ranks and answers in that order); the mint
-    /// walks the ranks taking each one's own submit, so the landing is
-    /// one-per-card BY TYPE and no caller can build it of the wrong length or
-    /// order.
-    fn mint(submits: &mut dyn Iterator<Item = Result<ForwardLatch>>) -> Result<Self> {
+    /// Mint from the parallel submits — rank `r`'s own submit's latch at rank `r`
+    /// (`each_parallel` answers one per rank), so the landing is one-per-card BY TYPE
+    /// and no caller can build it of the wrong length or order. The first rank's
+    /// failed submit is the step's error.
+    fn mint(submits: PerRank<T, Result<ForwardLatch>>) -> Result<Self> {
         Ok(Self {
-            forwards: PerRank::try_from_fn(|_| {
-                submits
-                    .next()
-                    .expect("each_parallel answers one submit per rank")
-            })?,
+            forwards: submits.try_map_into(|_, submit| submit)?,
         })
     }
 
@@ -760,16 +755,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         with: &mut PerRank<T, C>,
         f: impl Fn(&mut Executor<'a, 'c, T>, &mut C) -> Result<R> + Sync,
     ) -> Result<Vec<R>> {
-        self.each_parallel_into(with, f, |out| out.collect())
+        self.each_parallel_into(with, f, |out| out.into_values().collect())
     }
 
-    /// [`Self::each_parallel_with`], its rank-ordered results handed to `into` as they stand
-    /// instead of gathered: a step's landing takes them straight into its per-rank form.
+    /// [`Self::each_parallel_with`], its results handed to `into` one per rank as they stand
+    /// instead of gathered: a step's landing takes them straight as its per-rank form.
     fn each_parallel_into<C: Send, R: Send, X>(
         &mut self,
         with: &mut PerRank<T, C>,
         f: impl Fn(&mut Executor<'a, 'c, T>, &mut C) -> Result<R> + Sync,
-        into: impl FnOnce(&mut dyn Iterator<Item = Result<R>>) -> Result<X>,
+        into: impl FnOnce(PerRank<T, Result<R>>) -> Result<X>,
     ) -> Result<X> {
         use ktir_superdsc::collective::World;
         let f = &f;
@@ -782,16 +777,12 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                 }
             })
         };
-        let (lead, peers) = self.ranks.split_first_mut();
-        let (lead_with, peers_with) = with.split_first_mut();
-        let peers = peers.zip(peers_with).map(|((r, e), (_, c))| {
-            let host = e.card_host();
-            (host, move || named(r, f(e, c)))
-        });
-        into(&mut crate::host_thread::lend_each(
-            || named(Rank::<T>::of::<0>(), f(lead, lead_with)),
-            peers,
-        )?)
+        let jobs = self
+            .ranks
+            .each_mut()
+            .zip(with.each_mut())
+            .map_into(|r, (e, c)| (e.card_host(), move || named(r, f(e, c))));
+        into(crate::host_thread::lend_each(jobs)?)
     }
 
     /// ⭐⭐⭐⭐⭐ WHICH BODY THE NEXT LAUNCH AT `start` WILL RUN, and what it declares — see
@@ -883,16 +874,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     /// each pop's park returns immediately, and what the queue keeps is exactly the steps
     /// still outstanding — the depth fact, returned to truth at every collect. Called by the
     /// one collect door, with the collected step's own read as `through`.
-    pub fn drain_steps_through(
-        &mut self,
-        through: &std::sync::Arc<flex_rs::step::Landing>,
-    ) -> Result<()> {
+    pub fn drain_steps_through(&mut self, through: &flex_rs::step::Landing) -> Result<()> {
         loop {
             let popped = self
                 .lead_steps()
                 .drain_oldest()
                 .map_err(|e| anyhow!("{e}"))?;
-            if std::sync::Arc::ptr_eq(&popped, through) {
+            if popped == through.ticket() {
                 return Ok(());
             }
         }

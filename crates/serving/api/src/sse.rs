@@ -203,9 +203,14 @@ mod tests {
     use http_body_util::BodyExt;
 
     fn delta(index: u32, text: &str) -> StreamDelta {
+        lent_delta(index, crate::engine::test_support::lent(text))
+    }
+
+    /// A delta whose text `text`'s lender lent.
+    fn lent_delta(index: u32, text: crate::engine::DeltaText) -> StreamDelta {
         StreamDelta {
             index,
-            text: Some(text.to_string()),
+            text: Some(text),
             finish_reason: None,
             stop_reason: None,
             logprobs: None,
@@ -280,7 +285,8 @@ mod tests {
     }
 
     /// Once its first frames have sized the buffer, a frame hyper has sent and dropped hands its
-    /// bytes back: framing a delta allocates nothing.
+    /// bytes back, and each delta's text goes back to the one lender its step loop lends from:
+    /// framing a delta allocates nothing.
     #[test]
     fn a_steady_delta_frames_without_allocating() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -291,9 +297,10 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut sse = Sse::deltas(rx, Texts);
         let mut cx = Context::from_waker(std::task::Waker::noop());
+        let lender = std::sync::Arc::<crate::engine::TextLender>::default();
         let mut steady = 0;
         for step in 0..64 {
-            tx.send(delta(0, "token")).unwrap();
+            tx.send(lent_delta(0, lender.lend("token"))).unwrap();
             let (frame, allocations) =
                 crate::alloc_count::allocations(|| match Pin::new(&mut sse).poll_frame(&mut cx) {
                     Poll::Ready(Some(Ok(frame))) => frame.into_data().ok(),
