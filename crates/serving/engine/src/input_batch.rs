@@ -10,9 +10,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use scratchy_core_common::RequestId;
+use scratchy_core_common::{Bound, Bounded, KvBlockTokens, RequestId, TokenBound};
 use scratchy_core_model::AttentionMetadata;
-use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
+use scratchy_serving_scheduler::scheduler::output::{NewRequestData, SchedulerOutput};
 
 // ---------------------------------------------------------------------------
 // The per-slot conservation law
@@ -34,11 +34,11 @@ use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 ///
 /// So this list generates all three motions, plus a [`NewSlot`] whose struct literal the compiler
 /// refuses to accept until every field has a value. Adding a per-slot field is now: add one line here,
-/// and the build fails at `add_request_hybrid` until the new field is supplied. Forgetting the swap or
+/// and the build fails at `add_row` until the new field is supplied. Forgetting the swap or
 /// the pop is no longer expressible.
 ///
 /// ⭐ The Struct-of-Arrays LAYOUT IS PRESERVED DELIBERATELY: `fast_path_info` hands a replay over every
-/// slot `&[Vec<usize>]` and `&[usize]` directly, which an array-of-structs cannot do without allocating on
+/// slot `&[Bounded<usize>]` and `&[usize]` directly, which an array-of-structs cannot do without allocating on
 /// the decode hot path. The guard is about the motions, not the layout.
 macro_rules! per_slot_fields {
     // `$(#[$m:meta])*` and not `#[doc = $d:expr]`: a two-line doc comment is TWO `#[doc]` attributes,
@@ -90,18 +90,29 @@ per_slot_fields! {
     /// prefill reads in between.
     tokens_in_pool: usize,
     /// Block table (full/global KV-cache group block ids), REPLACED wholesale each step.
-    block_tables: Vec<usize>,
+    block_tables: Bounded<usize>,
     /// Per-SLIDING-GROUP block tables (gemma4 SWA); empty on non-SWA requests.
-    sliding_groups: Vec<Vec<usize>>,
+    sliding_groups: Vec<Bounded<usize>>,
     /// This request's PROMPT, whole. `prompt_len` is derived from it and never stored.
     prompt: Vec<u32>,
     /// Everything sampled since, in order. `prompt ++ generated` is the token history.
-    generated: Vec<u32>,
+    generated: Bounded<u32>,
     /// Tokens sampled by steps still on the device: they follow `prompt ++ generated`, and a step
     /// that reads one takes it from the device ([`PendingInput`]) until [`InputBatch::resolve`].
     in_flight: usize,
     /// Whether this request's latest step opened ([`InputBatch::open_step`]) and has yet to commit.
     step: StepState,
+    /// The most this request ever holds, which its stores were sized to at admission.
+    bound: TokenBound,
+}
+
+/// The block table of a request bounded by `bound` in a KV-cache group of `block`-token blocks,
+/// holding `blocks`: room for every block of every KV position its allocations reach, the room
+/// the scheduler gives the table it ships (one entry per block, null-padded where out of window).
+fn table(bound: TokenBound, block: KvBlockTokens, blocks: &[usize]) -> Bounded<usize> {
+    let mut table = Bounded::new(bound.kv_blocks(block));
+    table.extend_from_slice(blocks);
+    table
 }
 
 /// Where a request's latest step stands. A step opens before the worker runs it and closes when it
@@ -162,21 +173,27 @@ pub struct InputBatch {
     /// Tokens of each request already written to the KV block pool.
     tokens_in_pool: Vec<usize>,
     /// Block table per request (full/global KV-cache group block IDs).
-    block_tables: Vec<Vec<usize>>,
+    block_tables: Vec<Bounded<usize>>,
     /// Per-request, per-SLIDING-GROUP block tables (vLLM group-shared layout):
     /// `sliding_groups[req][sliding_group]`. Empty inner vec on non-SWA reqs.
-    sliding_groups: Vec<Vec<Vec<usize>>>,
+    sliding_groups: Vec<Vec<Bounded<usize>>>,
     /// THE PROMPT, whole, per slot. Every length about it is derived from this — there is no
     /// `prompt_len` vec, because a stored length is a second store of one quantity.
     prompt: Vec<Vec<u32>>,
     /// Everything sampled since, in order, per slot. `prompt ++ generated` IS the token history — what
     /// every step reads its chunk from, and the samplers their seed position (and the penalty samplers their
     /// histories) — and [`Self::token_at`] is the one place the boundary arithmetic lives.
-    generated: Vec<Vec<u32>>,
+    generated: Vec<Bounded<u32>>,
     /// Per slot, the tokens sampled by steps still on the device, which follow `generated`.
     in_flight: Vec<usize>,
     /// Per slot, whether the latest step opened and has yet to commit.
     step: Vec<StepState>,
+    /// Per slot, the most its request ever holds.
+    bound: Vec<TokenBound>,
+    /// The tokens one block of the full KV-cache group holds.
+    full_block: KvBlockTokens,
+    /// The tokens one block of each sliding KV-cache group holds, in group order.
+    sliding_blocks: Box<[KvBlockTokens]>,
 
     // --- Reusable per-step buffers (cleared + refilled each step) ---
     flat_token_ids: Vec<u32>,
@@ -195,15 +212,16 @@ pub struct InputBatch {
     req_ids_buf: Vec<RequestId>,
 }
 
-impl Default for InputBatch {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl InputBatch {
-    /// Create an empty InputBatch.
-    pub fn new() -> Self {
+    /// An empty batch whose requests keep their KV in one group, in blocks of `block` tokens.
+    pub fn new(block: KvBlockTokens) -> Self {
+        Self::hybrid(block, [])
+    }
+
+    /// An empty batch whose requests keep their KV in a full group of `full`-token blocks and
+    /// one sliding group per block size of `sliding`, in group order — the groups the
+    /// scheduler's hybrid layout allocates.
+    pub fn hybrid(full: KvBlockTokens, sliding: impl IntoIterator<Item = KvBlockTokens>) -> Self {
         Self {
             req_id_to_slot: HashMap::new(),
             req_ids: Vec::new(),
@@ -214,6 +232,9 @@ impl InputBatch {
             generated: Vec::new(),
             in_flight: Vec::new(),
             step: Vec::new(),
+            bound: Vec::new(),
+            full_block: full,
+            sliding_blocks: sliding.into_iter().collect(),
             flat_token_ids: Vec::new(),
             flat_positions: Vec::new(),
             step_rows: Vec::new(),
@@ -243,18 +264,7 @@ impl InputBatch {
     pub fn update_states(&mut self, sched: &SchedulerOutput) {
         self.remove_finished(&sched.finished_req_ids);
         for new_req in &sched.scheduled_new_reqs {
-            // Group 0 = full (global layers); groups 1.. = the sliding groups (gemma4 SWA).
-            let (full, sliding) = new_req
-                .block_ids
-                .split_first()
-                .map_or((Vec::new(), Vec::new()), |(f, s)| (f.clone(), s.to_vec()));
-            self.add_request_hybrid(
-                new_req.req_id,
-                new_req.prompt_token_ids.as_deref().unwrap_or(&[]),
-                full,
-                sliding,
-                new_req.num_computed_tokens,
-            );
+            self.admit(new_req);
         }
         let cached = &sched.scheduled_cached_reqs;
         for (&req_id, groups) in cached.req_ids.iter().zip(&cached.new_block_ids) {
@@ -264,30 +274,40 @@ impl InputBatch {
         }
     }
 
-    /// Add a new request (single KV-cache group; non-SWA models). `prompt` is the WHOLE prompt.
-    pub fn add_request(
-        &mut self,
-        req_id: RequestId,
-        prompt: &[u32],
-        block_ids: Vec<usize>,
-        num_computed_tokens: u32,
-    ) {
-        self.add_request_hybrid(req_id, prompt, block_ids, Vec::new(), num_computed_tokens);
+    /// Admit a request the scheduler schedules for the first time: its WHOLE prompt, its block
+    /// tables (group 0 the full/global layers, groups 1.. the sliding groups of gemma4 SWA), and
+    /// its [`TokenBound`] — its generated tokens and each group's block table are slices of
+    /// that bound at the group's block size, so no step of its decode grows them.
+    /// A request already holding a slot under this id is replaced, never duplicated.
+    pub fn admit(&mut self, new_req: &NewRequestData) {
+        let (full, sliding): (&[usize], &[Vec<usize>]) = match new_req.block_ids.split_first() {
+            Some((full, sliding)) => (full.as_slice(), sliding),
+            None => (&[], &[]),
+        };
+        self.add_row(
+            new_req.req_id,
+            new_req.prompt_token_ids.as_deref().unwrap_or(&[]),
+            full,
+            sliding,
+            new_req.num_computed_tokens,
+            new_req.token_bound,
+        );
     }
 
-    /// Add a new request with its SLIDING KV-cache group block tables (gemma4
-    /// SWA): `sliding_groups[s]` is sliding group `s`'s blocks for this request.
-    /// Empty is identical to [`Self::add_request`]. `prompt` is the WHOLE prompt; a request already
-    /// holding a slot under this id is replaced, never duplicated.
-    pub fn add_request_hybrid(
+    /// The one way a request's row is made.
+    fn add_row(
         &mut self,
         req_id: RequestId,
         prompt: &[u32],
-        block_ids: Vec<usize>,
-        sliding_groups: Vec<Vec<usize>>,
+        block_ids: &[usize],
+        sliding_groups: &[Vec<usize>],
         num_computed_tokens: u32,
+        bound: TokenBound,
     ) {
         self.remove_request(req_id);
+        let sliding_groups: Vec<Bounded<usize>> = (sliding_groups.iter().enumerate())
+            .map(|(g, blocks)| table(bound, self.sliding_blocks[g], blocks))
+            .collect();
         let slot = self.req_ids.len();
         self.req_id_to_slot.insert(req_id, slot);
         // ⛔ ONE LITERAL, EVERY FIELD, NO ORDER TO GET WRONG. Nothing here pushes to an individual vec:
@@ -297,12 +317,13 @@ impl InputBatch {
             req_ids: req_id,
             // When prefix caching supplies computed tokens, their KV is already in the pool.
             tokens_in_pool: num_computed_tokens as usize,
-            block_tables: block_ids,
+            block_tables: table(bound, self.full_block, block_ids),
             sliding_groups,
             prompt: prompt.to_vec(),
-            generated: Vec::new(),
+            generated: Bounded::new(bound.sampled()),
             in_flight: 0,
             step: StepState::Committed,
+            bound,
         });
     }
 
@@ -372,8 +393,8 @@ impl InputBatch {
 
     /// Update block table for a cached request that got new blocks. The
     /// scheduler ships the FULL table each step, so this REPLACES (not
-    /// appends) — into the slot's own tables, which keep their buffers, so a
-    /// request's steady decode replaces its table without allocating.
+    /// appends) — into the slot's own tables, slices of its [`TokenBound`], so a
+    /// request's decode replaces its table without allocating.
     /// `sliding_new[s]` is sliding group `s`'s full table (empty on non-SWA
     /// models, leaving the slot's sliding tables untouched).
     pub fn update_blocks_hybrid(
@@ -383,16 +404,21 @@ impl InputBatch {
         sliding_new: &[Vec<usize>],
     ) {
         if let Some(&slot) = self.req_id_to_slot.get(&req_id) {
-            let table = &mut self.block_tables[slot];
-            table.clear();
-            table.extend_from_slice(new_block_ids);
+            let full = &mut self.block_tables[slot];
+            full.clear();
+            full.extend_from_slice(new_block_ids);
             if !sliding_new.is_empty() {
+                let bound = self.bound[slot];
                 let groups = &mut self.sliding_groups[slot];
                 groups.truncate(sliding_new.len());
-                groups.resize_with(sliding_new.len(), Vec::new);
-                for (group, new) in groups.iter_mut().zip(sliding_new) {
-                    group.clear();
-                    group.extend_from_slice(new);
+                for (g, new) in sliding_new.iter().enumerate() {
+                    match groups.get_mut(g) {
+                        Some(group) => {
+                            group.clear();
+                            group.extend_from_slice(new);
+                        }
+                        None => groups.push(table(bound, self.sliding_blocks[g], new)),
+                    }
                 }
             }
         }
@@ -402,12 +428,20 @@ impl InputBatch {
     pub fn block_table(&self, req_id: RequestId) -> Option<&[usize]> {
         self.req_id_to_slot
             .get(&req_id)
-            .map(|&slot| self.block_tables[slot].as_slice())
+            .map(|&slot| &self.block_tables[slot][..])
+    }
+
+    /// The room of a request's block table ([`Self::block_table`]): as many blocks as it ever
+    /// holds.
+    pub fn block_table_room(&self, req_id: RequestId) -> Option<Bound> {
+        self.req_id_to_slot
+            .get(&req_id)
+            .map(|&slot| self.block_tables[slot].bound())
     }
 
     /// Get the stored SLIDING KV-cache group block tables for a request
     /// (gemma4 SWA). Empty on uniform models.
-    pub fn sliding_groups(&self, req_id: RequestId) -> Option<&[Vec<usize>]> {
+    pub fn sliding_groups(&self, req_id: RequestId) -> Option<&[Bounded<usize>]> {
         self.req_id_to_slot
             .get(&req_id)
             .map(|&slot| self.sliding_groups[slot].as_slice())
@@ -444,7 +478,7 @@ impl InputBatch {
     /// Returns `(req_ids, block_tables, tokens_in_pool)` without building
     /// full `PreparedInputs`. This avoids the cost of `prepare_inputs` when
     /// the GPU self-updates all metadata.
-    pub fn fast_path_info(&self) -> (&[RequestId], &[Vec<usize>], &[usize]) {
+    pub fn fast_path_info(&self) -> (&[RequestId], &[Bounded<usize>], &[usize]) {
         (&self.req_ids, &self.block_tables, &self.tokens_in_pool)
     }
 
@@ -574,7 +608,7 @@ impl InputBatch {
             query_start_loc.push(offset);
             q_lens.push(num_scheduled);
             seq_lens.push(num_computed + num_scheduled);
-            batch_block_ids.push(self.block_tables[slot].clone());
+            batch_block_ids.push(self.block_tables[slot].to_vec());
             batch_tokens_before.push(num_computed);
             is_prefill_vec.push(num_computed < prompt.len());
             batch_req_ids.push(req_id);
@@ -606,8 +640,7 @@ impl InputBatch {
                     .map(|&(slot, _, _)| {
                         self.sliding_groups[slot]
                             .get(g)
-                            .cloned()
-                            .unwrap_or_default()
+                            .map_or_else(Vec::new, |table| table.to_vec())
                     })
                     .collect::<Vec<Vec<usize>>>()
             })
@@ -748,10 +781,7 @@ impl InputBatch {
         self.req_id_to_slot
             .get(&req_id)
             .map_or((&[], &[]), |&slot| {
-                (
-                    self.prompt[slot].as_slice(),
-                    self.generated[slot].as_slice(),
-                )
+                (self.prompt[slot].as_slice(), &self.generated[slot][..])
             })
     }
 
@@ -857,15 +887,66 @@ pub struct ReqSlice {
 
 #[cfg(test)]
 mod tests {
-    use scratchy_serving_scheduler::scheduler::output::NewRequestData;
-
     use crate::spec_decode::greedy_rejection_sample;
+    use scratchy_core_common::TokenWindow;
 
     use super::*;
 
     /// The test's request by the name it writes it under.
     fn rid(name: &str) -> RequestId {
         RequestId::named(name)
+    }
+
+    /// The tests' KV block: four tokens.
+    fn blocks_of_four() -> KvBlockTokens {
+        KvBlockTokens::new(4).unwrap()
+    }
+
+    /// The context the tests' run serves.
+    const CONTEXT: usize = 4096;
+
+    /// The window of a run serving `context` tokens over the tests' blocks.
+    fn window(context: usize) -> TokenWindow {
+        TokenWindow::new(context, 0, blocks_of_four())
+    }
+
+    /// The tests' admissions and lifecycle, in a run serving [`CONTEXT`].
+    impl InputBatch {
+        /// Admit `req_id` (single KV-cache group). `prompt` is the WHOLE prompt.
+        fn add_request(
+            &mut self,
+            req_id: RequestId,
+            prompt: &[u32],
+            block_ids: Vec<usize>,
+            num_computed_tokens: u32,
+        ) {
+            self.add_request_hybrid(req_id, prompt, block_ids, Vec::new(), num_computed_tokens);
+        }
+
+        /// Admit `req_id` with its SLIDING KV-cache group block tables: `sliding_groups[s]` is
+        /// sliding group `s`'s blocks.
+        fn add_request_hybrid(
+            &mut self,
+            req_id: RequestId,
+            prompt: &[u32],
+            block_ids: Vec<usize>,
+            sliding_groups: Vec<Vec<usize>>,
+            num_computed_tokens: u32,
+        ) {
+            self.add_row(
+                req_id,
+                prompt,
+                &block_ids,
+                &sliding_groups,
+                num_computed_tokens,
+                window(CONTEXT).bound(prompt.len(), None, false),
+            );
+        }
+
+        /// [`InputBatch::update_states`].
+        fn update(&mut self, sched: &SchedulerOutput) {
+            self.update_states(sched);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -891,6 +972,28 @@ mod tests {
     /// `s` admitting `req_id` for the first time, scheduling `num_scheduled` of its `prompt` from
     /// `num_computed` (its prefix-cache hit).
     fn admitting(
+        s: SchedulerOutput,
+        req_id: RequestId,
+        prompt: &[u32],
+        blocks: Vec<usize>,
+        num_computed: u32,
+        num_scheduled: usize,
+    ) -> SchedulerOutput {
+        let window = window(CONTEXT);
+        admitting_in(
+            window,
+            s,
+            req_id,
+            prompt,
+            blocks,
+            num_computed,
+            num_scheduled,
+        )
+    }
+
+    /// [`admitting`], in a run of `window`.
+    fn admitting_in(
+        window: TokenWindow,
         mut s: SchedulerOutput,
         req_id: RequestId,
         prompt: &[u32],
@@ -906,6 +1009,7 @@ mod tests {
             None,
             None,
             None,
+            window.bound(prompt.len(), None, false),
         ));
         s.num_scheduled_tokens.insert(req_id, num_scheduled);
         s.total_num_scheduled_tokens += num_scheduled;
@@ -956,7 +1060,7 @@ mod tests {
         s: &SchedulerOutput,
         sampled: impl Fn(RequestId) -> Vec<u32>,
     ) -> Vec<(RequestId, Vec<u32>, Vec<u32>)> {
-        b.update_states(s);
+        b.update(s);
         let p = b.prepare_inputs(s);
         let mut packed = Vec::new();
         for r in &p.req_inputs {
@@ -983,7 +1087,7 @@ mod tests {
 
     #[test]
     fn test_add_and_remove_request() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         assert_eq!(batch.num_active(), 0);
 
         batch.add_request(rid("r1"), &[10, 20, 30], vec![0, 1], 0);
@@ -1007,7 +1111,7 @@ mod tests {
 
     #[test]
     fn test_remove_nonexistent() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10], vec![0], 0);
         batch.remove_request(rid("nonexistent")); // should not panic
         assert_eq!(batch.num_active(), 1);
@@ -1015,7 +1119,7 @@ mod tests {
 
     #[test]
     fn test_swap_remove_preserves_mapping() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10], vec![0], 0);
         batch.add_request(rid("r2"), &[20], vec![1], 0);
         batch.add_request(rid("r3"), &[30], vec![2], 0);
@@ -1031,7 +1135,7 @@ mod tests {
 
     #[test]
     fn test_update_blocks() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10], vec![0], 0);
         assert_eq!(batch.block_table(rid("r1")), Some(&[0][..]));
 
@@ -1039,9 +1143,45 @@ mod tests {
         assert_eq!(batch.block_table(rid("r1")), Some(&[0, 1, 2][..]));
     }
 
+    /// A request admitted in a run serving `context` tokens decodes to the end of that context
+    /// in the slices its admission sized: every step's token and every block grant, the last
+    /// filling the history to `context` and the table to its blocks.
+    #[test]
+    fn an_admitted_row_holds_its_history_to_the_end_of_the_context() {
+        const PROMPT: u32 = 10;
+        const CONTEXT: u32 = 300;
+        let mut batch = InputBatch::new(blocks_of_four());
+        let id = rid("r1");
+        let prompt: Vec<u32> = (0..PROMPT).collect();
+        let table = |tokens: u32| (0..tokens.div_ceil(4) as usize).collect::<Vec<usize>>();
+        let s = admitting_in(
+            window(CONTEXT as usize),
+            SchedulerOutput::make_empty(),
+            id,
+            &prompt,
+            table(PROMPT),
+            0,
+            PROMPT as usize,
+        );
+        batch.update_states(&s);
+        assert_eq!(
+            batch.block_table_room(id),
+            Some(Bound::new(CONTEXT.div_ceil(4) as usize))
+        );
+        for n in 0..CONTEXT - PROMPT {
+            batch.push_generated(id, 1000 + n);
+            let mut s = step(&[(id, PROMPT + n, 1)]);
+            s.scheduled_cached_reqs.new_block_ids[0] = Some(vec![table(PROMPT + n + 1)]);
+            batch.update_states(&s);
+        }
+        let generated: Vec<u32> = (1000..1000 + CONTEXT - PROMPT).collect();
+        assert_eq!(batch.history(id), (&prompt[..], &generated[..]));
+        assert_eq!(batch.block_table(id), Some(&table(CONTEXT)[..]));
+    }
+
     #[test]
     fn test_remove_finished() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10], vec![0], 0);
         batch.add_request(rid("r2"), &[20], vec![1], 0);
         batch.add_request(rid("r3"), &[30], vec![2], 0);
@@ -1058,7 +1198,7 @@ mod tests {
     /// Removing the LAST active request leaves an empty batch.
     #[test]
     fn test_remove_last_request_leaves_empty_batch() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[1, 2], vec![0], 0);
         batch.remove_request(rid("r1"));
         assert_eq!(batch.num_active(), 0);
@@ -1069,7 +1209,7 @@ mod tests {
     /// requests must remain slot-consistent and individually removable.
     #[test]
     fn test_remove_first_of_many_slot_consistency() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         for i in 0u32..5 {
             batch.add_request(rid(&format!("r{i}")), &[i], vec![i as usize], 0);
         }
@@ -1091,7 +1231,7 @@ mod tests {
     /// remain valid (no off-by-one errors from the swap-remove).
     #[test]
     fn test_remove_middle_request_slot_consistency() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("a"), &[1], vec![10], 0);
         batch.add_request(rid("b"), &[2], vec![20], 0);
         batch.add_request(rid("c"), &[3], vec![30], 0);
@@ -1110,7 +1250,7 @@ mod tests {
     /// another request gets the same slot index via swap-remove.
     #[test]
     fn test_commit_step_noop_for_removed_request() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20, 30], vec![0], 0);
         batch.add_request(rid("r2"), &[40, 50], vec![1], 0);
         run(
@@ -1135,7 +1275,7 @@ mod tests {
     /// slot, no stale history, blocks or pool cursor.
     #[test]
     fn test_readmitted_req_id_replaces_its_slot() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[1, 2, 3], vec![0, 1], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 3)]), |_| vec![99]);
         for n in 3..8 {
@@ -1160,7 +1300,7 @@ mod tests {
     /// `NoBucketFits` panic.
     #[test]
     fn a_request_the_scheduler_left_out_is_not_packed() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("stale"), &[1, 2], vec![0], 0);
         run(&mut batch, &step(&[(rid("stale"), 0, 2)]), |_| vec![7]);
         let big: Vec<u32> = (100..104).collect();
@@ -1173,7 +1313,7 @@ mod tests {
             4,
         );
 
-        batch.update_states(&s);
+        batch.update(&s);
         let p = batch.prepare_inputs(&s);
         assert_eq!(p.attn_meta.total_tokens, s.total_num_scheduled_tokens);
         assert_eq!(p.attn_meta.req_ids, vec![rid("big")]);
@@ -1191,7 +1331,7 @@ mod tests {
     /// the slots it leaves out contribute nothing.
     #[test]
     fn the_packed_token_count_is_the_scheduled_token_count() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         for (i, id) in [rid("a"), rid("b"), rid("c"), rid("d")]
             .into_iter()
             .enumerate()
@@ -1205,7 +1345,7 @@ mod tests {
             step(&[(rid("a"), 11, 1), (rid("c"), 10, 1)]),
         ];
         for s in &schedules {
-            batch.update_states(s);
+            batch.update(s);
             let p = batch.prepare_inputs(s);
             assert_eq!(p.attn_meta.total_tokens, s.total_num_scheduled_tokens);
             assert_eq!(p.flat_token_ids.len(), s.total_num_scheduled_tokens);
@@ -1230,7 +1370,7 @@ mod tests {
     /// over every slot assumes.
     #[test]
     fn rows_are_in_slot_order() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         for (i, id) in [rid("a"), rid("b"), rid("c")].into_iter().enumerate() {
             batch.add_request(id, &[1, 2], vec![i], 0);
         }
@@ -1246,7 +1386,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "holds no InputBatch slot")]
     fn a_scheduled_request_without_a_slot_panics() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         let _ = batch.prepare_inputs(&step(&[(rid("ghost"), 0, 1)]));
     }
 
@@ -1254,7 +1394,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn a_chunk_past_the_history_panics() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], vec![0], 0);
         let _ = batch.prepare_inputs(&step(&[(rid("r1"), 7, 10)]));
     }
@@ -1263,7 +1403,7 @@ mod tests {
     /// prompt, cached ones get their block tables replaced — and a preempted one keeps its slot.
     #[test]
     fn update_states_admits_drops_replaces_blocks_and_keeps_the_preempted() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("done"), &[1], vec![0], 0);
         batch.add_request(rid("running"), &[2, 3], vec![1], 0);
         batch.push_generated(rid("running"), 9);
@@ -1278,7 +1418,7 @@ mod tests {
             ),
             &[rid("preempted")],
         );
-        batch.update_states(&s);
+        batch.update(&s);
 
         assert!(!batch.contains(rid("done")));
         assert!(
@@ -1300,7 +1440,7 @@ mod tests {
     /// Only a step of every slot decoding one token is a step a replay over all slots runs exactly.
     #[test]
     fn schedules_one_token_per_slot_only_when_every_slot_decodes_one() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("a"), &[1, 2], vec![0], 0);
         batch.add_request(rid("b"), &[1, 2], vec![1], 0);
         assert!(batch.schedules_one_token_per_slot(&step(&[(rid("a"), 2, 1), (rid("b"), 2, 1)])));
@@ -1328,7 +1468,7 @@ mod tests {
 
     #[test]
     fn test_prepare_inputs_prefill() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20, 30], vec![0, 1], 0);
 
         let prepared = batch.prepare_inputs(&step(&[(rid("r1"), 0, 3)]));
@@ -1347,7 +1487,7 @@ mod tests {
     /// its own positions — and the prompt is still the whole prompt.
     #[test]
     fn test_prepare_inputs_prefill_with_offset() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[1, 2, 3, 4, 5, 10, 20, 30], vec![0], 5);
 
         let prepared = batch.prepare_inputs(&step(&[(rid("r1"), 5, 3)]));
@@ -1360,7 +1500,7 @@ mod tests {
 
     #[test]
     fn test_prefill_to_decode_transition() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20, 30], vec![0, 1], 0);
 
         let prepared = batch.prepare_inputs(&step(&[(rid("r1"), 0, 3)]));
@@ -1380,7 +1520,7 @@ mod tests {
     /// emits, and leaves the history to the resolve — which appends tokens in the order they came.
     #[test]
     fn an_in_flight_token_is_a_pending_input_until_it_resolves() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20], vec![0], 0);
         let p = batch.prepare_inputs(&step(&[(rid("r1"), 0, 2)]));
         assert!(p.pending.is_empty() && p.req_inputs[0].emits_token);
@@ -1430,7 +1570,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "in-flight tokens")]
     fn a_chunk_past_the_in_flight_tokens_panics() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20], vec![0], 0);
         batch.commit_in_flight(rid("r1"), 2);
         let _ = batch.prepare_inputs(&step(&[(rid("r1"), 3, 1)]));
@@ -1443,7 +1583,7 @@ mod tests {
     /// batch will ever have, the panic above. A request whose steps commit opens every time.
     #[test]
     fn a_step_queued_behind_a_failed_one_is_refused_at_open() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20, 30], vec![0], 0);
         batch.add_request(rid("r2"), &[40], vec![1], 0);
 
@@ -1481,7 +1621,7 @@ mod tests {
 
     #[test]
     fn test_decode_multiple_steps() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20], vec![0], 0);
 
         run(&mut batch, &step(&[(rid("r1"), 0, 2)]), |_| vec![30]);
@@ -1497,7 +1637,7 @@ mod tests {
 
     #[test]
     fn test_mixed_prefill_and_decode() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20], vec![0], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 2)]), |_| vec![30]);
 
@@ -1509,7 +1649,7 @@ mod tests {
             0,
             3,
         );
-        batch.update_states(&s);
+        batch.update(&s);
         let prepared = batch.prepare_inputs(&s);
         assert_eq!(prepared.attn_meta.num_reqs, 2);
         assert_eq!(prepared.attn_meta.total_tokens, 4);
@@ -1525,7 +1665,7 @@ mod tests {
     /// scheduler's `num_computed`; only the chunk that reaches the end of the prompt emits a token.
     #[test]
     fn test_chunked_prefill_continuation() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         let prompt: Vec<u32> = (0..10).collect();
         batch.add_request(rid("r1"), &prompt, vec![0, 1, 2], 0);
 
@@ -1563,7 +1703,7 @@ mod tests {
     /// Two chunks of 32 read `prompt[0..32]` then `prompt[32..64]`.
     #[test]
     fn test_chunked_prefill_second_chunk_slice() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         let prompt: Vec<u32> = (0..64).collect();
         batch.add_request(rid("r1"), &prompt, vec![0, 1, 2, 3], 0);
         let packed = run(&mut batch, &step(&[(rid("r1"), 0, 32)]), |_| vec![]);
@@ -1577,13 +1717,13 @@ mod tests {
     #[test]
     fn test_chunked_prefill_slot_mapping_invariant() {
         let block_size = 4usize;
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[0, 1, 2, 3, 4, 5, 6, 7], vec![0], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 4)]), |_| vec![]);
 
         let mut s = step(&[(rid("r1"), 4, 4)]);
         s.scheduled_cached_reqs.new_block_ids[0] = Some(vec![vec![0, 1]]);
-        batch.update_states(&s);
+        batch.update(&s);
         let p2 = batch.prepare_inputs(&s);
         assert_eq!(p2.attn_meta.seq_lens[0], 8);
         assert!(
@@ -1594,7 +1734,7 @@ mod tests {
 
     #[test]
     fn test_seq_lens_formula_for_prefill() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[1, 2, 3, 4, 5], vec![0, 1], 0);
         let p = batch.prepare_inputs(&step(&[(rid("r1"), 0, 5)]));
         assert_eq!(p.attn_meta.seq_lens[0], 5, "seq_lens = 0 + 5 = 5");
@@ -1611,7 +1751,7 @@ mod tests {
 
     #[test]
     fn test_query_start_loc_consistency() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20], vec![0], 0);
         batch.add_request(rid("r2"), &[30, 40, 50], vec![1], 0);
 
@@ -1631,7 +1771,7 @@ mod tests {
     /// `seq_lens[i]` = `tokens_before[i]` + `q_lens[i]` in a mixed decode / fresh / cached batch.
     #[test]
     fn test_seq_lens_equals_tokens_before_plus_q_lens() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[1, 2], vec![0], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 2)]), |_| vec![99]);
         batch.add_request(rid("r2"), &[10, 20, 30], vec![1, 2], 0);
@@ -1654,7 +1794,7 @@ mod tests {
 
     #[test]
     fn test_tokens_in_pool_tracking() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20, 30], vec![0], 0);
         assert_eq!(batch.tokens_in_pool_for(rid("r1")), 0);
 
@@ -1668,7 +1808,7 @@ mod tests {
     /// spans credit advances it WITHOUT an executed step, and the step follows the jump.
     #[test]
     fn the_scheduler_sets_the_pool_cursor_of_every_scheduled_step() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         let prompt: Vec<u32> = (0..12).collect();
         batch.add_request(rid("r1"), &prompt, vec![0, 1, 2], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 4)]), |_| vec![]);
@@ -1682,7 +1822,7 @@ mod tests {
     /// Sliding-group tables follow the packed rows, not the raw slot order.
     #[test]
     fn sliding_groups_follow_the_packed_rows() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::hybrid(blocks_of_four(), [blocks_of_four()]);
         batch.add_request_hybrid(rid("a"), &[1], vec![0], vec![vec![100]], 0);
         batch.add_request_hybrid(rid("b"), &[2], vec![1], vec![vec![200]], 0);
 
@@ -1691,13 +1831,64 @@ mod tests {
         assert_eq!(prepared.attn_meta.sliding_groups, vec![vec![vec![200]]]);
     }
 
+    /// A hybrid row's groups keep their KV in blocks of their own sizes (gemma4: the full group's
+    /// page-unified 32, a sliding group's 16): each group's table holds every block of its whole
+    /// bound at its own size — a sliding table, null-padded where out of window, has twice the
+    /// full table's entries — and a decode replaces each to the end of its bound.
+    #[test]
+    fn a_hybrid_row_holds_each_groups_table_at_its_own_block_size() {
+        const PROMPT: usize = 10;
+        const CONTEXT: usize = 320;
+        let block = |tokens| KvBlockTokens::new(tokens).unwrap();
+        let (full, sliding) = (block(32), block(16));
+        let mut batch = InputBatch::hybrid(full, [sliding]);
+        let id = rid("r1");
+        let prompt: Vec<u32> = (0..PROMPT as u32).collect();
+        let table = |tokens: usize, block: KvBlockTokens| -> Vec<usize> {
+            (0..tokens.div_ceil(block.get())).collect()
+        };
+        let mut s = SchedulerOutput::make_empty();
+        s.scheduled_new_reqs.push(NewRequestData::new(
+            id,
+            Some(prompt.clone()),
+            vec![table(PROMPT, full), table(PROMPT, sliding)],
+            0,
+            None,
+            None,
+            None,
+            TokenWindow::new(CONTEXT, 0, sliding).bound(PROMPT, None, false),
+        ));
+        s.num_scheduled_tokens.insert(id, PROMPT);
+        s.total_num_scheduled_tokens += PROMPT;
+        batch.update_states(&s);
+        assert_eq!(
+            batch.block_table_room(id),
+            Some(Bound::new(CONTEXT.div_ceil(32)))
+        );
+        assert_eq!(
+            batch.sliding_groups(id).map(|groups| groups[0].bound()),
+            Some(Bound::new(CONTEXT.div_ceil(16)))
+        );
+        for n in PROMPT..CONTEXT {
+            batch.push_generated(id, n as u32);
+            let mut s = step(&[(id, n as u32, 1)]);
+            s.scheduled_cached_reqs.new_block_ids[0] =
+                Some(vec![table(n + 1, full), table(n + 1, sliding)]);
+            batch.update_states(&s);
+        }
+        assert_eq!(batch.block_table(id), Some(&table(CONTEXT, full)[..]));
+        let sliding_table = batch.sliding_groups(id).map(|groups| groups[0].to_vec());
+        assert_eq!(sliding_table, Some(table(CONTEXT, sliding)));
+        assert_eq!(batch.history(id).1.len(), CONTEXT - PROMPT);
+    }
+
     // -----------------------------------------------------------------------
     // Speculative decode
     // -----------------------------------------------------------------------
 
     #[test]
     fn test_spec_decode_tokens() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10], vec![0], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 1)]), |_| vec![20]);
 
@@ -1713,7 +1904,7 @@ mod tests {
 
     #[test]
     fn test_spec_decode_commit() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10], vec![0], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 1)]), |_| vec![20]);
         assert_eq!(batch.tokens_in_pool_for(rid("r1")), 1);
@@ -1727,7 +1918,7 @@ mod tests {
 
     #[test]
     fn test_spec_decode_multi_token_commit() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20, 30], vec![0], 0);
 
         run(&mut batch, &step(&[(rid("r1"), 0, 3)]), |_| vec![40]);
@@ -1751,7 +1942,7 @@ mod tests {
 
     #[test]
     fn test_spec_decode_partial_accept_commit() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20], vec![0], 0);
 
         run(&mut batch, &step(&[(rid("r1"), 0, 2)]), |_| vec![30]);
@@ -1786,7 +1977,7 @@ mod tests {
     /// is linear (exactly +1 per step).
     #[test]
     fn test_fast_path_token_counts_linear_growth() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20, 30], vec![0, 1], 0);
 
         // Step 1: prefill.
@@ -1996,13 +2187,13 @@ mod tests {
         for i in 0..decodes {
             run(b, &step(&[(id, n + i, 1)]), move |_| vec![101 + i]);
         }
-        b.update_states(&preempting(step(&[]), &[id]));
+        b.update(&preempting(step(&[]), &[id]));
     }
 
     /// Preemption keeps the slot and its history, and the request does not run while preempted.
     #[test]
     fn test_preempted_request_keeps_its_slot_and_does_not_run() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r2"), &[40, 50], vec![2], 0);
         ran_then_preempted(&mut batch, rid("r1"), &[10, 20, 30], 1);
         assert!(batch.contains(rid("r1")));
@@ -2017,11 +2208,11 @@ mod tests {
     /// scheduler's cursor, onto the blocks it ships, as a prefill.
     #[test]
     fn test_resumed_request_re_prefills_its_history() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         ran_then_preempted(&mut batch, rid("r1"), &[10, 20, 30], 1);
 
         let s = resumed(step(&[(rid("r1"), 0, 5)]), rid("r1"), vec![5, 6]);
-        batch.update_states(&s);
+        batch.update(&s);
         assert_eq!(batch.block_table(rid("r1")), Some(&[5, 6][..]));
         let p = batch.prepare_inputs(&s);
         assert_eq!(p.flat_token_ids, &[10, 20, 30, 100, 101]);
@@ -2037,12 +2228,12 @@ mod tests {
     /// A resumed request's pool cursor is the scheduler's (0 from scratch), not what it had before.
     #[test]
     fn test_resumed_tokens_in_pool_is_zero_from_scratch() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         ran_then_preempted(&mut batch, rid("r1"), &[10, 20, 30, 40, 50], 2);
         assert_eq!(batch.tokens_in_pool_for(rid("r1")), 7);
 
         let s = resumed(step(&[(rid("r1"), 0, 3)]), rid("r1"), vec![0, 1]);
-        batch.update_states(&s);
+        batch.update(&s);
         let p = batch.prepare_inputs(&s);
         assert_eq!(
             batch.tokens_in_pool_for(rid("r1")),
@@ -2057,11 +2248,11 @@ mod tests {
     /// Resume with a partial prefix cache: the KV of the first `num_computed` tokens is still valid.
     #[test]
     fn test_resumed_with_partial_prefix_cache() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         ran_then_preempted(&mut batch, rid("r1"), &[10, 20, 30, 40], 1);
 
         let s = resumed(step(&[(rid("r1"), 2, 4)]), rid("r1"), vec![0, 1]);
-        batch.update_states(&s);
+        batch.update(&s);
         let p = batch.prepare_inputs(&s);
         assert_eq!(p.flat_token_ids, &[30, 40, 100, 101]);
         assert_eq!(p.flat_positions, &[2, 3, 4, 5]);
@@ -2073,14 +2264,14 @@ mod tests {
     #[test]
     fn test_resumed_chunk_is_the_scheduled_chunk() {
         let block_size = 16;
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         // 10 prompt tokens + 20 generated before preemption = a 30-token history.
         batch.add_request(rid("r1"), &(0..10).collect::<Vec<u32>>(), vec![0], 0);
         for t in 10..30 {
             batch.push_generated(rid("r1"), t);
         }
         let s = resumed(step(&[(rid("r1"), 0, 16)]), rid("r1"), vec![0]);
-        batch.update_states(&s);
+        batch.update(&s);
         let p = batch.prepare_inputs(&s);
 
         assert_eq!(p.req_inputs[0].token_count, 16);
@@ -2101,7 +2292,7 @@ mod tests {
     #[test]
     fn test_chunked_resumption_two_steps() {
         let block_size = 16;
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &(0..40).collect::<Vec<u32>>(), vec![0], 0);
 
         let s1 = resumed(step(&[(rid("r1"), 0, 16)]), rid("r1"), vec![0]);
@@ -2116,7 +2307,7 @@ mod tests {
 
         let mut s2 = step(&[(rid("r1"), 16, 24)]);
         s2.scheduled_cached_reqs.new_block_ids[0] = Some(vec![vec![0, 1, 2]]);
-        batch.update_states(&s2);
+        batch.update(&s2);
         let p2 = batch.prepare_inputs(&s2);
         assert_eq!(p2.flat_token_ids, (16..40).collect::<Vec<u32>>());
         assert_eq!(p2.attn_meta.seq_lens[0], 16 + 24);
@@ -2128,10 +2319,10 @@ mod tests {
     #[test]
     fn test_resumed_chunk_matches_block_capacity() {
         let block_size = 16usize;
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &(0..1024).collect::<Vec<u32>>(), vec![0], 0);
         let s = resumed(step(&[(rid("r1"), 0, 128)]), rid("r1"), (0..8).collect());
-        batch.update_states(&s);
+        batch.update(&s);
         let p = batch.prepare_inputs(&s);
         assert_eq!(p.flat_token_ids.len(), 128);
         assert_eq!(p.attn_meta.block_ids[0].len() * block_size, 128);
@@ -2145,7 +2336,7 @@ mod tests {
     /// Preempted and resumed in the same scheduler step.
     #[test]
     fn test_same_step_preemption_and_resumption() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20, 30], vec![0, 1], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 3)]), |_| vec![99]);
         run(&mut batch, &step(&[(rid("r1"), 3, 1)]), |_| vec![100]);
@@ -2155,7 +2346,7 @@ mod tests {
             resumed(step(&[(rid("r1"), 0, 2)]), rid("r1"), vec![5, 6]),
             &[rid("r1")],
         );
-        batch.update_states(&s);
+        batch.update(&s);
         let p = batch.prepare_inputs(&s);
         assert_eq!(p.flat_token_ids, &[10, 20]);
         assert!(p.attn_meta.is_prefill[0]);
@@ -2166,10 +2357,10 @@ mod tests {
     /// Preempted, resumed, preempted again, resumed again — the history carries through each cycle.
     #[test]
     fn test_multiple_preemption_cycles() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[1, 2, 3, 4], vec![0, 1], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 4)]), |_| vec![10]);
-        batch.update_states(&preempting(step(&[]), &[rid("r1")]));
+        batch.update(&preempting(step(&[]), &[rid("r1")]));
 
         // First resumption: a full re-prefill of prompt ++ [10].
         let packed = run(
@@ -2180,11 +2371,11 @@ mod tests {
         assert_eq!(packed[0].1, vec![1, 2, 3, 4, 10]);
         run(&mut batch, &step(&[(rid("r1"), 5, 1)]), |_| vec![12]);
         assert_eq!(batch.tokens_in_pool_for(rid("r1")), 6);
-        batch.update_states(&preempting(step(&[]), &[rid("r1")]));
+        batch.update(&preempting(step(&[]), &[rid("r1")]));
 
         // Second resumption: partial prefix cache, num_computed=6, one token left.
         let s = resumed(step(&[(rid("r1"), 6, 1)]), rid("r1"), vec![4, 5]);
-        batch.update_states(&s);
+        batch.update(&s);
         let p = batch.prepare_inputs(&s);
         assert_eq!(p.flat_token_ids, &[12]);
         assert_eq!(p.flat_positions, &[6]);
@@ -2194,13 +2385,13 @@ mod tests {
     /// The block table a resume ships replaces whatever the request held before.
     #[test]
     fn test_resumed_block_table_overwrite() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20], vec![0, 1], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 2)]), |_| vec![99]);
         batch.update_blocks(rid("r1"), &[0, 1, 2, 3]);
-        batch.update_states(&preempting(step(&[]), &[rid("r1")]));
+        batch.update(&preempting(step(&[]), &[rid("r1")]));
 
-        batch.update_states(&resumed(step(&[(rid("r1"), 0, 3)]), rid("r1"), vec![7, 8]));
+        batch.update(&resumed(step(&[(rid("r1"), 0, 3)]), rid("r1"), vec![7, 8]));
         assert_eq!(
             batch.block_table(rid("r1")),
             Some(&[7, 8][..]),
@@ -2211,7 +2402,7 @@ mod tests {
     /// After a resume, decode continues from the history's end.
     #[test]
     fn test_resumed_then_normal_decode_progression() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         ran_then_preempted(&mut batch, rid("r1"), &[10, 20, 30], 0);
 
         run(
@@ -2229,12 +2420,12 @@ mod tests {
     /// A decode, a resume and a brand-new request in one step.
     #[test]
     fn test_mixed_batch_with_preempted_and_new() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20], vec![0], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 2)]), |_| vec![99]);
         batch.add_request(rid("r2"), &[30, 40, 50], vec![1, 2], 0);
         run(&mut batch, &step(&[(rid("r2"), 0, 3)]), |_| vec![100]);
-        batch.update_states(&preempting(step(&[]), &[rid("r2")]));
+        batch.update(&preempting(step(&[]), &[rid("r2")]));
 
         let s = admitting(
             resumed(
@@ -2248,7 +2439,7 @@ mod tests {
             0,
             2,
         );
-        batch.update_states(&s);
+        batch.update(&s);
         assert_eq!(batch.num_active(), 3);
         let prepared = batch.prepare_inputs(&s);
         assert_eq!(prepared.attn_meta.num_reqs, 3);
@@ -2276,7 +2467,7 @@ mod tests {
     /// Positions of a resumed prefill start at the scheduler's cursor.
     #[test]
     fn test_resumed_prefill_positions() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20, 30, 40, 50, 60, 70], vec![0, 1], 0);
         let p = batch.prepare_inputs(&resumed(step(&[(rid("r1"), 0, 3)]), rid("r1"), vec![0, 1]));
         assert_eq!(p.flat_positions, &[0, 1, 2]);
@@ -2294,7 +2485,7 @@ mod tests {
     /// query_start_loc invariants with a resumed multi-token prefill beside a decode.
     #[test]
     fn test_query_start_loc_with_resumed_prefill() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[1, 2], vec![0], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 2)]), |_| vec![99]);
         batch.add_request(rid("r2"), &[10, 20, 30, 40, 50], vec![1, 2, 3], 0);
@@ -2319,7 +2510,7 @@ mod tests {
     /// Every request preempted at once: nothing runs; every one resumes as a prefill.
     #[test]
     fn test_preempt_all_requests_simultaneously() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         let ids: Vec<RequestId> = (0..6).map(|_| RequestId::mint()).collect();
         for (i, &id) in ids.iter().enumerate() {
             batch.add_request(id, &[i as u32, i as u32 + 1], vec![i], 0);
@@ -2328,7 +2519,7 @@ mod tests {
         run(&mut batch, &step(&all), |_| vec![100]);
 
         let s = preempting(step(&[]), &ids);
-        batch.update_states(&s);
+        batch.update(&s);
         assert_eq!(batch.num_active(), 6);
         let p = batch.prepare_inputs(&s);
         assert_eq!(p.attn_meta.num_reqs, 0);
@@ -2340,7 +2531,7 @@ mod tests {
         for (i, &id) in ids.iter().enumerate() {
             s = resumed(s, id, vec![10 + i, 20 + i]);
         }
-        batch.update_states(&s);
+        batch.update(&s);
         let prepared = batch.prepare_inputs(&s);
         assert!(prepared.attn_meta.is_prefill.iter().all(|&p| p));
         assert!(prepared.req_inputs.iter().all(|r| r.emits_token));
@@ -2350,17 +2541,17 @@ mod tests {
     /// 10 preempt/resume cycles: each resume re-prefills the grown history onto fresh blocks.
     #[test]
     fn test_many_preemption_cycles_stress() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         let prompt: Vec<u32> = (1..=8).collect();
         batch.add_request(rid("r1"), &prompt, vec![0, 1], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 8)]), |_| vec![99]);
 
         for cycle in 0u32..10 {
-            batch.update_states(&preempting(step(&[]), &[rid("r1")]));
+            batch.update(&preempting(step(&[]), &[rid("r1")]));
             let history = batch.token_count(rid("r1"));
             let blocks: Vec<usize> = vec![cycle as usize * 2, cycle as usize * 2 + 1];
             let s = resumed(step(&[(rid("r1"), 0, history)]), rid("r1"), blocks.clone());
-            batch.update_states(&s);
+            batch.update(&s);
             assert_eq!(batch.block_table(rid("r1")).unwrap(), blocks.as_slice());
             let p = batch.prepare_inputs(&s);
             assert_eq!(batch.tokens_in_pool_for(rid("r1")), 0, "cycle {cycle}");
@@ -2377,7 +2568,7 @@ mod tests {
     /// A resumed prefill's tokens_before is the scheduler's cursor: 0 from scratch, K with a hit.
     #[test]
     fn test_tokens_before_for_resumed_prefill() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[1, 2, 3], vec![0, 1], 0);
         batch.add_request(rid("r2"), &(0..10).collect::<Vec<u32>>(), vec![2, 3, 4], 0);
 
@@ -2404,7 +2595,7 @@ mod tests {
     /// Preempting a request with speculative-decode history leaves the others untouched.
     #[test]
     fn test_preempt_request_with_spec_decode_history() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[1, 2], vec![0], 0);
         batch.add_request(rid("r2"), &[3, 4], vec![1], 0);
         run(
@@ -2421,7 +2612,7 @@ mod tests {
         run(&mut batch, &step(&[(rid("r2"), 2, 1)]), |_| vec![21]);
         assert_eq!(batch.tokens_in_pool_for(rid("r2")), 3);
 
-        batch.update_states(&preempting(step(&[]), &[rid("r1")]));
+        batch.update(&preempting(step(&[]), &[rid("r1")]));
         assert_eq!(batch.tokens_in_pool_for(rid("r2")), 3);
         let prepared = batch.prepare_inputs(&step(&[(rid("r2"), 3, 1)]));
         assert_eq!(prepared.attn_meta.req_ids, vec![rid("r2")]);
@@ -2432,7 +2623,7 @@ mod tests {
     /// A resume as a single-token chunk: seq_lens = 0 + 1.
     #[test]
     fn test_resumed_single_token_chunk() {
-        let mut batch = InputBatch::new();
+        let mut batch = InputBatch::new(blocks_of_four());
         ran_then_preempted(&mut batch, rid("r1"), &[1, 2, 3, 4, 5], 100);
         assert_eq!(batch.tokens_in_pool_for(rid("r1")), 105);
 
@@ -2468,7 +2659,7 @@ mod tests {
     /// expressible through the API — this is what notices if someone hand-edits one vec anyway.
     #[test]
     fn every_per_slot_vec_holds_the_same_number_of_slots() {
-        let mut b = InputBatch::new();
+        let mut b = InputBatch::new(blocks_of_four());
         let check = |b: &InputBatch, want: usize, when: &str| {
             for (name, len) in b.per_slot_lens() {
                 assert_eq!(
@@ -2499,7 +2690,7 @@ mod tests {
     /// `prompt ++ generated` is ONE sequence and `token_at` is the only place that knows the boundary.
     #[test]
     fn token_at_reads_across_the_prompt_generated_boundary() {
-        let mut b = InputBatch::new();
+        let mut b = InputBatch::new(blocks_of_four());
         b.add_request(rid("r"), &[10, 11, 12], vec![0], 0);
         assert_eq!(b.prompt_len(rid("r")), 3);
         assert_eq!(b.token_count(rid("r")), 3);
@@ -2533,7 +2724,7 @@ mod tests {
     /// tail and the generated head.
     #[test]
     fn a_chunk_reads_across_the_prompt_generated_boundary() {
-        let mut b = InputBatch::new();
+        let mut b = InputBatch::new(blocks_of_four());
         b.add_request(rid("r"), &[10, 11, 12], vec![0], 0);
         b.push_generated(rid("r"), 90);
         b.push_generated(rid("r"), 91);
@@ -2548,7 +2739,7 @@ mod tests {
     /// An emitted token is appended to the history; a chunk that emits nothing appends nothing.
     #[test]
     fn commit_step_appends_exactly_what_was_emitted() {
-        let mut b = InputBatch::new();
+        let mut b = InputBatch::new(blocks_of_four());
         b.add_request(rid("r"), &[1, 2, 3, 4], vec![0], 0);
         b.commit_step(rid("r"), &[], 2, false);
         assert_eq!(b.token_count(rid("r")), 4);
@@ -2562,7 +2753,7 @@ mod tests {
     /// owns the slot mapping rather than in a backend's private map.
     #[test]
     fn the_tokens_follow_their_request_through_a_swap_remove() {
-        let mut b = InputBatch::new();
+        let mut b = InputBatch::new(blocks_of_four());
         b.add_request(rid("a"), &[10, 11], vec![0], 0);
         b.add_request(rid("victim"), &[90], vec![1], 0);
         b.add_request(rid("z"), &[70, 71, 72], vec![2], 0);
@@ -2586,7 +2777,7 @@ mod tests {
     /// An unknown request is not a slot: reads answer nothing and writes do not create one.
     #[test]
     fn the_token_store_has_no_answer_for_a_request_it_does_not_have() {
-        let mut b = InputBatch::new();
+        let mut b = InputBatch::new(blocks_of_four());
         assert_eq!(b.token_at(rid("ghost"), 0), None);
         assert_eq!(b.token_count(rid("ghost")), 0);
         assert_eq!(b.prompt_len(rid("ghost")), 0);

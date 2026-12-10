@@ -446,6 +446,7 @@ mod tests {
             0,
             0,
             None,
+            engine.token_window().bound(10, Some(16), false),
         );
         engine.add_request(req);
 

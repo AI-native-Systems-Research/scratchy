@@ -25,14 +25,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 
 pub use scratchy_core_common::SamplingParams;
-use scratchy_core_common::{EngineCoreRequest, RequestId};
+use scratchy_core_common::{EngineCoreRequest, RequestId, TokenBound, TokenWindow};
 use scratchy_serving_engine::core_client::{EngineCoreClient, InprocClient};
 use scratchy_serving_engine::engine_core::StepOutcome;
 use scratchy_serving_engine::worker_factory::Served;
 
 use crate::chat_template::ChatTemplate;
 use crate::detokenizer::IncrementalDetokenizer;
+use crate::engine::bound_request;
 use crate::init::VllmConfig;
+use crate::text_lender::TextLender;
 use crate::tokenizer::Tokenizer;
 
 // ---------------------------------------------------------------------------
@@ -356,9 +358,12 @@ fn stalled_step(context: &str) -> anyhow::Error {
 pub struct LLM {
     client: InprocClient,
     tokenizer: Option<Arc<Tokenizer>>,
+    /// The text buffers every detokenized output is lent, given back when dropped.
+    lender: Arc<TextLender>,
     chat_template: Option<ChatTemplate>,
     model_name: String,
-    max_model_len: usize,
+    /// The engine's token window: every request's bound is minted over it.
+    window: TokenWindow,
     block_size: usize,
     /// Model-recommended sampling defaults (`generation_config.json`),
     /// Python vLLM `generation_config="auto"` parity.
@@ -445,11 +450,12 @@ impl LLM {
         // and hands each batch back as soon as it is finalized.
         stack.client.start_pipeline();
         Ok(Self {
+            window: stack.client.token_window(),
             client: stack.client,
             tokenizer: stack.tokenizer,
+            lender: Arc::default(),
             chat_template: stack.chat_template,
             model_name: stack.model_name,
-            max_model_len: stack.max_model_len,
             block_size: stack.block_size,
             generation_defaults: stack.generation_defaults,
             scores_prompts: stack.scores_prompts,
@@ -545,7 +551,7 @@ impl LLM {
 
     /// The maximum context length.
     pub fn max_model_len(&self) -> usize {
-        self.max_model_len
+        self.window.max_model_len()
     }
 
     /// The tokenizer, if one was loaded.
@@ -568,15 +574,6 @@ impl LLM {
         }
     }
 
-    /// Resolve `max_tokens` to fit within `max_model_len - prompt_len`.
-    fn resolve_max_tokens(&self, sp: &mut SamplingParams, num_prompt_tokens: usize) {
-        let remaining = self.max_model_len.saturating_sub(num_prompt_tokens);
-        match sp.max_tokens {
-            None => sp.max_tokens = Some(remaining as u32),
-            Some(val) => sp.max_tokens = Some(val.min(remaining as u32)),
-        }
-    }
-
     /// Admission guard — the in-process twin of the server's `check_prompt_fits`.
     ///
     /// `scr chat`, `scr batch` and `--bench` submit through this facade, not through the
@@ -584,13 +581,13 @@ impl LLM {
     /// dies mid-forward: measured on granite-3.1-8b, a 5874-token prompt against a 4096-slot
     /// window crawled one token at a time for 4m42s before the worker's mask-ceiling
     /// refusal killed the run. `>=` matches the server's check: a prompt equal to the window
-    /// leaves no room for even one output token (`resolve_max_tokens` would silently zero it).
+    /// leaves no room for even one output token (`bound_request` would silently zero it).
     fn check_prompt_fits(&self, num_prompt_tokens: usize) -> Result<()> {
-        if num_prompt_tokens >= self.max_model_len {
+        if num_prompt_tokens >= self.window.max_model_len() {
             anyhow::bail!(
                 "prompt is {num_prompt_tokens} tokens but this model serves at most {} — the \
                  limit is what the backend's KV memory funds and its prefix mask addresses",
-                self.max_model_len
+                self.window.max_model_len()
             );
         }
         Ok(())
@@ -813,6 +810,7 @@ impl LLM {
 
         // Submit all requests to the engine.
         let mut request_ids: Vec<RequestId> = Vec::with_capacity(total);
+        let mut token_bounds: Vec<TokenBound> = Vec::with_capacity(total);
         for (p_idx, prompt_ids) in prompt_token_ids.iter().enumerate() {
             for n_idx in 0..n {
                 let request_id = RequestId::mint();
@@ -822,7 +820,8 @@ impl LLM {
                 sp.seal = seal;
                 sp.volatile = volatile;
                 self.check_prompt_fits(prompt_ids.len())?;
-                self.resolve_max_tokens(&mut sp, prompt_ids.len());
+                let token_bound = bound_request(self.window, &mut sp, prompt_ids.len(), seal);
+                token_bounds.push(token_bound);
 
                 self.client
                     .add_request(EngineCoreRequest {
@@ -843,6 +842,7 @@ impl LLM {
                         seal,
                         volatile,
                         cache_breakpoints: Vec::new(),
+                        token_bound,
                     })
                     .map_err(|e| anyhow::anyhow!("add_request failed: {e}"))?;
 
@@ -959,10 +959,9 @@ impl LLM {
                         let mut detok = IncrementalDetokenizer::new(
                             Arc::clone(tok),
                             &prompt_token_ids[p_idx],
-                            params.stop.clone(),
-                            params.min_tokens,
-                            params.include_stop_str_in_output,
-                            params.skip_special_tokens,
+                            token_bounds[idx].outputs(),
+                            &self.lender,
+                            &params,
                         );
                         detok.update(&generated_tokens[idx], false);
                         detok.get_next_output_text(true, false)
@@ -1096,11 +1095,11 @@ impl LLM {
         let _d_tok = _t_tok.elapsed();
         let mut sp = params.clone();
         self.check_prompt_fits(prompt_token_ids.len())?;
-        self.resolve_max_tokens(&mut sp, prompt_token_ids.len());
+        let token_bound = bound_request(self.window, &mut sp, prompt_token_ids.len(), false);
         if std::env::var_os("VLLM_DEBUG_PARAMS").is_some() {
             eprintln!(
                 "[debug-params] max_model_len={} prompt={} sp={sp:?}",
-                self.max_model_len,
+                self.window.max_model_len(),
                 prompt_token_ids.len()
             );
         }
@@ -1126,6 +1125,7 @@ impl LLM {
                 seal: false,
                 volatile: false,
                 cache_breakpoints: Vec::new(),
+                token_bound,
             })
             .map_err(|e| anyhow::anyhow!("add_request failed: {e}"))?;
         let _d_submit = _t_submit.elapsed();
@@ -1138,10 +1138,9 @@ impl LLM {
             IncrementalDetokenizer::new(
                 Arc::clone(tok),
                 &prompt_token_ids,
-                params.stop.clone(),
-                params.min_tokens,
-                params.include_stop_str_in_output,
-                params.skip_special_tokens,
+                token_bound.outputs(),
+                &self.lender,
+                &params,
             )
         });
         let mut full_text = String::new();
@@ -1630,12 +1629,17 @@ mod tests {
                 }),
             ),
             tokenizer: Some(Arc::new(make_test_tokenizer())),
+            lender: Arc::default(),
             chat_template: Some(
                 ChatTemplate::new("{% for m in messages %}{{ m.content }}{% endfor %}".to_string())
                     .unwrap(),
             ),
             model_name: "test-model".to_string(),
-            max_model_len: 4096,
+            window: TokenWindow::new(
+                4096,
+                0,
+                scratchy_core_common::KvBlockTokens::new(16).expect("16 > 0"),
+            ),
             block_size: 16,
             generation_defaults: GenerationDefaults {
                 temperature: None,

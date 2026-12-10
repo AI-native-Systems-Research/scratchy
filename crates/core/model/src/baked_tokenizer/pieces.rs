@@ -309,6 +309,26 @@ impl<'a> Pieces<'a> {
 }
 
 impl Joined<'_> {
+    /// The most bytes one token adds to a decode's text, in any context. Where a decode reads
+    /// bytes as UTF-8, each invalid sequence is one U+FFFD: a byte-level piece's ASCII byte stays
+    /// one byte and any other may become a U+FFFD of its own; a byte token's one byte may become
+    /// a U+FFFD even when ASCII ([`flush`]); any other byte-fallback piece is its own text.
+    pub fn longest_render(&self) -> usize {
+        let fffd = char::REPLACEMENT_CHARACTER.len_utf8();
+        let ids = (self.pieces.ends.len() / 4) as u32;
+        (0..ids)
+            .filter_map(|id| self.pieces.piece(id))
+            .map(|(bytes, flags)| match self.join {
+                Join::ByteLevel => (bytes.iter())
+                    .map(|b| if b.is_ascii() { 1 } else { fffd })
+                    .sum(),
+                Join::ByteFallback { .. } if flags & BYTE != 0 => fffd * bytes.len(),
+                Join::ByteFallback { .. } => bytes.len(),
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// `ids` decoded as `tokenizers`' decode would, into `out` (cleared first), `run` the scratch
     /// a byte run gathers in: allocates only to grow `run` or `out` past what they hold.
     pub fn decode_into(

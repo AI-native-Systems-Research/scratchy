@@ -175,8 +175,6 @@ pub struct InitializedSyncStack {
     pub chat_template: Option<ChatTemplate>,
     /// Model name for display.
     pub model_name: String,
-    /// Maximum model length.
-    pub max_model_len: usize,
     /// KV cache block size in tokens.
     pub block_size: usize,
     /// Model-recommended sampling defaults (`generation_config.json`).
@@ -1640,7 +1638,6 @@ pub fn initialize_stack_sync(config: &VllmConfig) -> Result<InitializedSyncStack
         tokenizer: core.tokenizer,
         chat_template,
         model_name: core.model_name,
-        max_model_len: core.max_model_len,
         block_size: config.block_size,
         generation_defaults,
         scores_prompts: core.scores_prompts,
@@ -1730,7 +1727,6 @@ pub fn initialize_stack(config: &VllmConfig) -> Result<InitializedStack> {
     let mut engine = build_engine(
         client,
         model_name.clone(),
-        max_model_len,
         core.tokenizer,
         core.model_dir.as_deref(),
         config.chat_template.as_deref(),
@@ -1890,13 +1886,12 @@ pub(crate) fn resolve_chat_template(
 fn build_engine(
     client: Box<dyn scratchy_serving_engine::core_client::EngineCoreClient + Send>,
     model_name: String,
-    max_model_len: usize,
     tokenizer: Option<Arc<Tokenizer>>,
     model_dir: Option<&Path>,
     chat_template_override: Option<&str>,
 ) -> Result<AsyncEngine> {
     let Some(tokenizer) = tokenizer else {
-        return Ok(AsyncEngine::new(client, model_name, max_model_len));
+        return Ok(AsyncEngine::new(client, model_name));
     };
     let chat_template = model_dir
         .map(|dir| resolve_chat_template(chat_template_override, dir))
@@ -1906,13 +1901,12 @@ fn build_engine(
         Some(template) => AsyncEngine::with_tokenizer_and_template(
             client,
             model_name,
-            max_model_len,
             tokenizer,
             Arc::new(template),
         ),
         None => {
             info!("No chat template found, using plain concatenation");
-            AsyncEngine::with_tokenizer(client, model_name, max_model_len, tokenizer)
+            AsyncEngine::with_tokenizer(client, model_name, tokenizer)
         }
     })
 }

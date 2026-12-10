@@ -161,6 +161,11 @@ pub struct EngineCoreRequest {
     /// request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cache_breakpoints: Vec<u32>,
+
+    /// ⭐ THE MOST THE REQUEST EVER HOLDS, minted where it is made from the engine's window
+    /// ([`crate::TokenWindow::bound`]) over its prompt, its resolved `max_tokens` and its `seal`.
+    /// The engine's [`crate::Request`] takes it, and every store sized per request reads it.
+    pub token_bound: crate::TokenBound,
 }
 
 // ---------------------------------------------------------------------------
@@ -412,6 +417,12 @@ mod tests {
             seal: false,
             volatile: false,
             cache_breakpoints: Vec::new(),
+            token_bound: crate::TokenWindow::new(
+                4096,
+                0,
+                crate::KvBlockTokens::new(16).expect("16 > 0"),
+            )
+            .bound(3, None, false),
         };
         assert_eq!(req.request_id, id);
         assert_eq!(req.prompt_token_ids.as_ref().unwrap().len(), 3);
@@ -420,6 +431,8 @@ mod tests {
     #[test]
     fn test_engine_core_request_serde_roundtrip() {
         let id = crate::RequestId::mint();
+        let block = crate::KvBlockTokens::new(16).expect("a test block size is nonzero");
+        let token_bound = crate::TokenWindow::new(4096, 0, block).bound(2, Some(128), false);
         let req = EngineCoreRequest {
             request_id: id,
             prompt_token_ids: Some(vec![10, 20]),
@@ -439,10 +452,12 @@ mod tests {
             seal: false,
             volatile: false,
             cache_breakpoints: Vec::new(),
+            token_bound,
         };
         let json = serde_json::to_string(&req).unwrap();
         let req2: EngineCoreRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(req2.request_id, id);
+        assert_eq!(req2.token_bound, token_bound);
         assert_eq!(req2.client_index, 2);
         assert_eq!(req2.priority, 5);
         assert_eq!(req2.cache_salt.as_deref(), Some("salt-abc"));

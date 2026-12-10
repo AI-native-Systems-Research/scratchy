@@ -9,6 +9,7 @@
 //! Port of: `vllm/v1/engine/core_client.py`
 
 use scratchy_core_common::{EngineCoreOutputs, EngineCoreRequest, Request, RequestId};
+use scratchy_serving_scheduler::scheduler::core::StepsInFlight;
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 use scratchy_serving_transport::messages::PauseMode;
 use tracing::info;
@@ -16,6 +17,11 @@ use tracing::info;
 use crate::engine_core::{EngineCore, EngineCoreConfig, StepOutcome, StepOutputs};
 use crate::error::{EngineError, EngineResult};
 use crate::executor::{Executor, ModelRunnerOutput, Pumped, StepCarrier, drain_knock};
+
+/// ⭐ THE ENGINE'S PIPELINE DEPTH: a step is scheduled while at most one step before it still
+/// runs. Both step loops fill to it (here and the API server's), and the block tracker is given
+/// it ([`EngineCore::new`]).
+pub const STEPS_IN_FLIGHT: StepsInFlight = StepsInFlight::behind(1);
 
 // ---------------------------------------------------------------------------
 // EngineCoreClient trait
@@ -65,6 +71,10 @@ pub trait EngineCoreClient {
 
     /// The most sequences the scheduler runs in one step (`SchedulerConfig::max_num_seqs`).
     fn max_num_seqs(&self) -> usize;
+
+    /// The window the engine serves every request in: each request's
+    /// [`EngineCoreRequest::token_bound`] is minted from it.
+    fn token_window(&self) -> scratchy_core_common::TokenWindow;
 
     /// Put the engine to sleep, freeing GPU memory.
     fn sleep(&mut self, level: u32) -> EngineResult<()>;
@@ -148,7 +158,7 @@ struct PipelineState {
     sched_tx: std::sync::mpsc::SyncSender<PipelineMsg>,
     result_rx: std::sync::mpsc::Receiver<PipelineResult>,
     /// Number of batches currently in-flight on the executor thread.
-    gpu_in_flight: u32,
+    gpu_in_flight: usize,
     /// The last batch queued drafts or verifies, and is in flight: nothing is queued behind it
     /// ([`SchedulerOutput::is_speculative`]).
     awaits_step: bool,
@@ -466,6 +476,7 @@ impl InprocClient {
             ec_request.client_index,
             ec_request.priority,
             ec_request.cache_salt,
+            ec_request.token_bound,
         );
         request.is_pooling = ec_request.is_pooling;
         request.mm_data = ec_request.mm_data;
@@ -480,7 +491,7 @@ impl InprocClient {
 
     /// Pipelined get_output matching Python's `step_with_batch_queue`.
     ///
-    /// 1. Pre-schedule: fill the pipeline up to 2 in-flight batches.
+    /// 1. Pre-schedule: fill the pipeline up to [`STEPS_IN_FLIGHT`] batches.
     /// 2. Block on the oldest batch, resolve and finalize it — while the one
     ///    queued behind it runs — and return its outputs. A finished batch's
     ///    tokens never wait on a later batch.
@@ -488,7 +499,7 @@ impl InprocClient {
         engine: &mut EngineCore,
         pipeline: &mut PipelineState,
     ) -> EngineResult<StepOutcome<StepOutputs>> {
-        // 1. Pre-schedule: fill pipeline up to 2 in-flight batches.
+        // 1. Pre-schedule: fill pipeline up to `STEPS_IN_FLIGHT` batches.
         // PIPE TRACE (SCRATCHY_PIPE_TRACE): the loop's own state per call — gif at entry,
         // each iteration's outcome — beside the scheduler's SCRATCHY_SCHED_TRACE lines it
         // names which world ran: gif=1 at entry is the pre-send firing (a step sent while
@@ -501,7 +512,7 @@ impl InprocClient {
                 pipeline.gpu_in_flight, pipeline.awaits_step
             );
         }
-        while pipeline.gpu_in_flight < 2 && !pipeline.awaits_step {
+        while pipeline.gpu_in_flight < STEPS_IN_FLIGHT.get() && !pipeline.awaits_step {
             let mut carrier = StepCarrier::reuse(pipeline.spent.take());
             if engine.schedule_next_into(&mut carrier.sched) {
                 let speculative =
@@ -650,6 +661,10 @@ impl EngineCoreClient for InprocClient {
         self.engine.max_num_seqs()
     }
 
+    fn token_window(&self) -> scratchy_core_common::TokenWindow {
+        self.engine.token_window()
+    }
+
     fn sleep(&mut self, level: u32) -> EngineResult<()> {
         self.engine.sleep(level)
     }
@@ -760,7 +775,16 @@ mod tests {
             seal: false,
             volatile: false,
             cache_breakpoints: Vec::new(),
+            token_bound: any_request(),
         }
+    }
+
+    /// The bound of any request the tests' engines serve: a window past each of theirs, filled,
+    /// with lookahead for any of their drafts.
+    fn any_request() -> scratchy_core_common::TokenBound {
+        let block =
+            scratchy_core_common::KvBlockTokens::new(16).expect("a test block size is nonzero");
+        scratchy_core_common::TokenWindow::new(1 << 15, 8, block).rows()
     }
 
     #[test]

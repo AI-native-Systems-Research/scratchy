@@ -7,6 +7,9 @@
 
 use std::sync::Arc;
 
+use scratchy_core_common::{Bound, Bounded, SamplingParams};
+
+use crate::text_lender::{DeltaText, TextLender};
 use crate::tokenizer::Tokenizer;
 
 /// Incremental detokenizer for streaming text generation.
@@ -21,14 +24,14 @@ pub struct IncrementalDetokenizer {
     /// Skip special tokens flag
     skip_special_tokens: bool,
 
-    /// All token IDs (prompt + generated)
-    token_ids: Vec<u32>,
+    /// All token IDs (prompt + generated), with room for the prompt and its completion.
+    token_ids: Bounded<u32>,
 
     /// Number of prompt tokens
     num_prompt_tokens: usize,
 
-    /// Accumulated output text
-    output_text: String,
+    /// Accumulated output text, in a buffer the engine lends.
+    output_text: DeltaText,
 
     /// Offset for delta mode
     last_output_text_offset: usize,
@@ -91,18 +94,27 @@ impl PromptFloor {
 }
 
 impl IncrementalDetokenizer {
-    /// Create new detokenizer
+    /// The tokens the stream holds past the prompt: those of the delta it last returned and of
+    /// the character it renders now, each at most [`PromptFloor::STEP_BACK`] when every token
+    /// renders some text. A run of tokens that renders none (skipped special tokens) widens it.
+    const WINDOW: usize = 2 * PromptFloor::STEP_BACK;
+
+    /// Create new detokenizer for a completion of at most `completion` tokens, stopping and
+    /// rendering as `params` say. Its token ids are made with room for all of them, and its text
+    /// is a buffer `text` lends, given back when the detokenizer drops.
     ///
     /// Python: FastIncrementalDetokenizer.__init__ (line 170-208)
     pub fn new(
         tokenizer: Arc<Tokenizer>,
         prompt_token_ids: &[u32],
-        stop_strings: Vec<String>,
-        min_tokens: u32,
-        include_stop_str_in_output: bool,
-        skip_special_tokens: bool,
+        completion: Bound,
+        text: &Arc<TextLender>,
+        params: &SamplingParams,
     ) -> Self {
         let num_prompt_tokens = prompt_token_ids.len();
+        let stop_strings = params.stop.clone();
+        let include_stop_str_in_output = params.include_stop_str_in_output;
+        let skip_special_tokens = params.skip_special_tokens;
 
         // Python line 88-91: stop_buffer_length calculation
         let stop_buffer_length = if !stop_strings.is_empty() && !include_stop_str_in_output {
@@ -116,27 +128,48 @@ impl IncrementalDetokenizer {
             0
         };
 
+        let mut token_ids = Bounded::new(Bound::new(num_prompt_tokens + completion.get()));
+        token_ids.extend_from_slice(prompt_token_ids);
+        // The stream's first renders are the prompt's, then each is its window's: every render
+        // buffer takes the prompt's render and [`Self::WINDOW`] tokens' past it. A decode error
+        // leaves them the room of what decoded, as `decode_next` ignores one.
+        let mut stream_ids = Vec::with_capacity(num_prompt_tokens + Self::WINDOW);
+        stream_ids.extend_from_slice(prompt_token_ids);
+        let (mut run, mut render) = (Vec::new(), String::new());
+        let _ = tokenizer.decode_into(prompt_token_ids, skip_special_tokens, &mut run, &mut render);
+        let mut output_text = text.lend("");
+        // A tokenizer that decodes through `tokenizers` writes text that library made; only a piece
+        // table's decode writes into these buffers. The output text holds the whole completion, each
+        // token's text at most `longest` bytes, and once, in its first text, the prompt's tail a
+        // render re-reads ([`PromptFloor`]), within a window.
+        if let Some(longest) = tokenizer.longest_render() {
+            run.reserve_exact(Self::WINDOW * longest);
+            render.reserve_exact(Self::WINDOW * longest);
+            output_text.reserve(Bound::new((completion.get() + Self::WINDOW) * longest));
+        }
+        let stream_prefix = String::with_capacity(render.capacity());
+
         // Python line 182-185: Initialize DecodeStream with prompt tokens
         // self.stream = DecodeStream(ids=request.prompt_token_ids, skip_special_tokens=...)
         // This initializes the stream state with the prompt tokens
         Self {
             tokenizer,
             skip_special_tokens,
-            token_ids: prompt_token_ids.to_vec(),
+            token_ids,
             num_prompt_tokens,
-            output_text: String::new(),
+            output_text,
             last_output_text_offset: 0,
             stop_strings,
-            min_tokens,
+            min_tokens: params.min_tokens,
             include_stop_str_in_output,
             stop_buffer_length,
             // Initialize DecodeStream state with prompt tokens
-            stream_ids: prompt_token_ids.to_vec(),
-            stream_prefix: String::new(),
+            stream_ids,
+            stream_prefix,
             stream_prefix_index: 0,
             prompt_floor: None,
-            render: String::new(),
-            run: Vec::new(),
+            render,
+            run,
         }
     }
 
@@ -190,8 +223,8 @@ impl IncrementalDetokenizer {
     /// from /tmp/zoo/tokenizers/tokenizers/src/tokenizer/mod.rs lines 1085-1128
     ///
     /// Appends the token's new text to `output_text`. Every render decodes into a buffer the
-    /// stream keeps ([`Tokenizer::decode_into`]), so a token allocates nothing once they have
-    /// grown to the stream's window.
+    /// stream keeps ([`Tokenizer::decode_into`]), made with room for the stream's window
+    /// ([`Self::WINDOW`]), so a token allocates nothing.
     fn decode_next(&mut self, next_token_id: u32) {
         self.token_ids.push(next_token_id);
         let skip = self.skip_special_tokens;
@@ -404,17 +437,41 @@ mod tests {
     use super::*;
     use crate::tokenizer::make_test_tokenizer;
 
+    /// The most tokens a test's completion runs to.
+    const COMPLETION: Bound = Bound::new(4096);
+
+    /// Sampling that stops at `stop`, leaving the stop string out of the text, and renders
+    /// special tokens.
+    fn stopping(stop: &[&str]) -> SamplingParams {
+        SamplingParams {
+            stop: stop.iter().map(|s| s.to_string()).collect(),
+            skip_special_tokens: false,
+            ..SamplingParams::default()
+        }
+    }
+
+    /// A detokenizer of `prompt` sampled as `params`, its text in a buffer of its own.
+    fn detokenizing(
+        tok: &Arc<Tokenizer>,
+        prompt: &[u32],
+        params: &SamplingParams,
+    ) -> IncrementalDetokenizer {
+        IncrementalDetokenizer::new(Arc::clone(tok), prompt, COMPLETION, &Arc::default(), params)
+    }
+
+    /// A detokenizer of `prompt` with no stop strings.
+    fn plain(tok: &Arc<Tokenizer>, prompt: &[u32]) -> IncrementalDetokenizer {
+        detokenizing(tok, prompt, &stopping(&[]))
+    }
+
     fn make_detokenizer(prompt: &str, stop_strings: Vec<String>) -> IncrementalDetokenizer {
         let tok = Arc::new(make_test_tokenizer());
         let prompt_ids = tok.encode(prompt, false).unwrap();
-        IncrementalDetokenizer::new(
-            tok,
-            &prompt_ids,
-            stop_strings,
-            0,     // min_tokens
-            false, // include_stop_str_in_output
-            false, // skip_special_tokens
-        )
+        let params = SamplingParams {
+            stop: stop_strings,
+            ..stopping(&[])
+        };
+        detokenizing(&tok, &prompt_ids, &params)
     }
 
     // -- check_stop_strings tests --
@@ -498,8 +555,7 @@ mod tests {
         let prompt = "Hello";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let mut detok = plain(&tok, &prompt_ids);
 
         // Encode some continuation text and feed it token by token.
         let continuation = " world";
@@ -526,8 +582,7 @@ mod tests {
         let prompt = "Hi";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let mut detok = plain(&tok, &prompt_ids);
 
         // Feed tokens in two batches.
         let full = tok.encode(&format!("{prompt} ab cd"), false).unwrap();
@@ -561,14 +616,7 @@ mod tests {
         let prompt = "Say";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok = IncrementalDetokenizer::new(
-            Arc::clone(&tok),
-            &prompt_ids,
-            vec!["STOP".to_string()],
-            0,
-            false,
-            false,
-        );
+        let mut detok = detokenizing(&tok, &prompt_ids, &stopping(&["STOP"]));
 
         // Encode text that contains the stop string.
         let full = tok
@@ -597,14 +645,11 @@ mod tests {
         let prompt = "Say";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok = IncrementalDetokenizer::new(
-            Arc::clone(&tok),
-            &prompt_ids,
-            vec!["STOP".to_string()],
-            0,
-            true, // include_stop_str_in_output
-            false,
-        );
+        let params = SamplingParams {
+            include_stop_str_in_output: true,
+            ..stopping(&["STOP"])
+        };
+        let mut detok = detokenizing(&tok, &prompt_ids, &params);
 
         let full = tok
             .encode(&format!("{prompt} hello STOP bye"), false)
@@ -629,14 +674,8 @@ mod tests {
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
         // Use a stop string to create a buffer.
-        let mut detok = IncrementalDetokenizer::new(
-            Arc::clone(&tok),
-            &prompt_ids,
-            vec!["END".to_string()], // 3-char stop buffer
-            0,
-            false,
-            false,
-        );
+        // A 3-char stop buffer.
+        let mut detok = detokenizing(&tok, &prompt_ids, &stopping(&["END"]));
 
         let full = tok.encode(&format!("{prompt} hello there"), false).unwrap();
         let new_ids = &full[prompt_ids.len()..];
@@ -656,14 +695,14 @@ mod tests {
     fn test_detokenizer_holdback_never_splits_a_character() {
         // "END" holds back 2 bytes; '—' is 3.
         let mut detok = make_detokenizer("X", vec!["END".to_string()]);
-        detok.output_text = "ab—".to_string();
+        detok.output_text.push_str("ab—");
         assert_eq!(detok.get_next_output_text(false, false), "ab");
         let mut deltas = detok.get_next_output_text(false, true);
         assert_eq!(
             deltas, "ab",
             "the holdback ends inside '—': the cut is before it"
         );
-        detok.output_text.push('c');
+        detok.output_text.push_str("c");
         deltas += &detok.get_next_output_text(false, true);
         assert_eq!(deltas, "ab", "still inside '—'");
         detok.output_text.push_str("de");
@@ -679,14 +718,12 @@ mod tests {
         let prompt = "A";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok = IncrementalDetokenizer::new(
-            Arc::clone(&tok),
-            &prompt_ids,
-            vec!["B".to_string()],
-            100, // min_tokens = 100 -- stop strings won't trigger
-            false,
-            false,
-        );
+        // min_tokens = 100 -- stop strings won't trigger.
+        let params = SamplingParams {
+            min_tokens: 100,
+            ..stopping(&["B"])
+        };
+        let mut detok = detokenizing(&tok, &prompt_ids, &params);
 
         // Even if "B" appears, it won't trigger because min_tokens is high.
         let full = tok.encode(&format!("{prompt} B C"), false).unwrap();
@@ -722,8 +759,7 @@ mod tests {
         let prompt = "Hello";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let mut detok = plain(&tok, &prompt_ids);
 
         // Add a single token
         let full = tok.encode(&format!("{prompt} world"), false).unwrap();
@@ -743,8 +779,7 @@ mod tests {
         let prompt = "Say";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let mut detok = plain(&tok, &prompt_ids);
 
         // Test with multibyte UTF-8 characters
         let full = tok.encode(&format!("{prompt} 你好世界"), false).unwrap();
@@ -767,8 +802,7 @@ mod tests {
         let prompt = "Count";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let mut detok = plain(&tok, &prompt_ids);
 
         // Add tokens one at a time
         let full = tok.encode(&format!("{prompt} 1 2 3"), false).unwrap();
@@ -799,8 +833,7 @@ mod tests {
         let prompt = "Test";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let mut detok = plain(&tok, &prompt_ids);
 
         // The detokenizer should initialize with prompt tokens in stream_ids
         assert_eq!(detok.stream_ids.len(), prompt_ids.len());
@@ -823,8 +856,7 @@ mod tests {
         let prompt = "A";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let mut detok = plain(&tok, &prompt_ids);
 
         // Add multiple tokens
         let full = tok.encode(&format!("{prompt} B C D"), false).unwrap();
@@ -852,8 +884,7 @@ mod tests {
         let prompt = "Count";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let mut detok = plain(&tok, &prompt_ids);
 
         let full = tok
             .encode(&format!("{prompt} one two three"), false)
@@ -898,8 +929,7 @@ mod tests {
         let prompt = "Say";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let mut detok = plain(&tok, &prompt_ids);
 
         let full = tok.encode(&format!("{prompt} hello world"), false).unwrap();
         let new_ids = &full[prompt_ids.len()..];
@@ -924,8 +954,7 @@ mod tests {
         let prompt = "X";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let mut detok = plain(&tok, &prompt_ids);
 
         // Add a single token
         let full = tok.encode(&format!("{prompt} Y"), false).unwrap();
@@ -951,8 +980,7 @@ mod tests {
         let prompt = "Test";
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let mut detok = plain(&tok, &prompt_ids);
 
         // Mix of ASCII and multibyte UTF-8
         let test_strings = vec![
@@ -998,8 +1026,7 @@ mod tests {
         let prompt = ""; // Empty prompt
         let prompt_ids = tok.encode(prompt, false).unwrap();
 
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let mut detok = plain(&tok, &prompt_ids);
 
         let full = tok.encode("Hello world", false).unwrap();
 
@@ -1036,8 +1063,7 @@ mod tests {
             }
             ids
         };
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &ids(prompt), vec![], 0, false, false);
+        let mut detok = plain(&tok, &ids(prompt));
         for id in ids(generated) {
             detok.update(&[id], false);
         }
@@ -1083,8 +1109,7 @@ mod tests {
     /// per step.
     fn fallback_output_after(prompt: &[u32], generated: &[u32]) -> String {
         let tok = Arc::new(byte_fallback_tokenizer());
-        let mut detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), prompt, vec![], 0, false, false);
+        let mut detok = plain(&tok, prompt);
         for &id in generated {
             detok.update(&[id], false);
         }
@@ -1120,29 +1145,34 @@ mod tests {
         );
     }
 
-    /// A decode token allocates nothing but its request's own history — the output text and the
-    /// token ids, which grow by doubling — once the stream's buffers have grown to its window
-    /// (#1269): `text` decoded twice, counted on the second pass.
-    fn a_token_allocates_only_its_history(tok: Tokenizer, prompt: &[u32], text: &[u32]) {
-        let mut detok = IncrementalDetokenizer::new(Arc::new(tok), prompt, vec![], 0, false, true);
-        for &id in text {
-            detok.update(&[id], false);
-        }
-        let once = detok.output_text.clone();
-        for &id in text {
-            let history = (detok.token_ids.capacity(), detok.output_text.capacity());
-            let ((), allocations) = crate::alloc_count::allocations(|| {
-                detok.update(&[id], false);
-            });
-            let grew = u64::from(detok.token_ids.capacity() != history.0)
-                + u64::from(detok.output_text.capacity() != history.1);
-            assert_eq!(allocations, grew, "token {id}");
-        }
-        assert_eq!(detok.output_text, once.repeat(2));
+    /// A decode token allocates nothing, from the first (#1269): its id and every render of its
+    /// stream land in the room the detokenizer was made with, and its text in the room the
+    /// buffer the engine lent took for the completion, from a fresh engine's first request on.
+    /// `text` is decoded twice, as a completion of exactly that length, by two requests in turn.
+    fn a_token_allocates_nothing(tok: Tokenizer, prompt: &[u32], text: &[u32]) {
+        let (tok, lender) = (Arc::new(tok), Arc::<TextLender>::default());
+        let completion = Bound::new(2 * text.len());
+        let params = SamplingParams::default();
+        let detokenize = || {
+            let mut detok =
+                IncrementalDetokenizer::new(Arc::clone(&tok), prompt, completion, &lender, &params);
+            for &id in [text, text].concat().iter() {
+                let ((), allocations) = crate::alloc_count::allocations(|| {
+                    detok.update(&[id], false);
+                });
+                assert_eq!(allocations, 0, "token {id}");
+            }
+            assert_eq!(detok.output_token_ids(), [text, text].concat());
+            detok.output_text().to_owned()
+        };
+        let earlier = detokenize();
+        let once = &earlier[..earlier.len() / 2];
+        assert_eq!(earlier, once.repeat(2));
+        assert_eq!(detokenize(), earlier);
     }
 
     #[test]
-    fn a_byte_level_token_allocates_only_its_history() {
+    fn a_byte_level_token_allocates_nothing() {
         let tok = crate::tokenizer::make_baked_tokenizer(
             &crate::tokenizer::test_tokenizer_with_added_json(),
         );
@@ -1153,11 +1183,11 @@ mod tests {
             .into_iter())
         .chain([256, 257, 258])
         .collect::<Vec<_>>();
-        a_token_allocates_only_its_history(tok, &prompt, &text);
+        a_token_allocates_nothing(tok, &prompt, &text);
     }
 
     #[test]
-    fn a_byte_fallback_token_allocates_only_its_history() {
+    fn a_byte_fallback_token_allocates_nothing() {
         use crate::tokenizer::{
             SENTENCEPIECE_WORDS, make_baked_tokenizer, test_sentencepiece_json,
         };
@@ -1182,7 +1212,7 @@ mod tests {
         ];
         for strip in [true, false] {
             let prompt = [special, word("▁the")];
-            a_token_allocates_only_its_history(
+            a_token_allocates_nothing(
                 make_baked_tokenizer(&test_sentencepiece_json(strip)),
                 &prompt,
                 &text,

@@ -884,7 +884,7 @@ fn merge_spnl_params_sync(
     }
 }
 
-/// Resolve max_tokens against model context length (no-op placeholder; mirrors LLM::resolve_max_tokens).
+/// Resolve max_tokens against model context length (no-op placeholder; `LLM` clamps it to the window by `bound_request`).
 fn resolve_max_tokens_sync(
     sp: &mut scratchy_core_common::SamplingParams,
     _prompt_len: usize,

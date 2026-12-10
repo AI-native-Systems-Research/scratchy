@@ -260,7 +260,7 @@ const CLAUDE_CODE_DEFAULT_OUTPUT_RESERVE: u32 = 32_000;
 /// 32000, because an Anthropic-API server rejects a request whose
 /// `input + max_tokens` passes the window. Scratchy never makes that rejection:
 /// the engine clamps the completion budget to the window's remainder
-/// (`resolve_max_tokens`, crates/serving/api/src/engine.rs), so an overflowing
+/// (`bound_request`, crates/serving/api/src/engine.rs), so an overflowing
 /// request stops early at its cap instead of failing. Against scratchy the
 /// reservation's only effect is to shrink the window the session may use —
 /// 65536 − 32000 left less room than Claude Code's own startup prompt, which

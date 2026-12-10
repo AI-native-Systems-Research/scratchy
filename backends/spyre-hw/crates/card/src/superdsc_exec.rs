@@ -381,7 +381,7 @@ impl StepImage {
 /// What an image is keyed by — WHICH body the ladder picks for this step. Nothing else a launch
 /// addresses varies with the step: a walk's body shifts by its own trip, and every other group
 /// launches where the bake placed it.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 struct StepImageKey {
     sel: BodySel,
 }
@@ -397,19 +397,40 @@ struct StepImageKey {
 /// counter was the defect. Two methods rather than one lookup-or-derive
 /// closure because the derive path needs `&mut self`, which a closure over
 /// the cache's own borrow cannot capture.
+///
+/// One slot per body the selector can pick ([`BodySel`]): the ladderless body, and each rung of
+/// the baked ladder, sized when the session binds its rungs ([`Self::over`]). A first derivation
+/// fills its slot and allocates nothing of the cache's own.
 #[derive(Default)]
 struct StepImageCache {
-    map: std::collections::HashMap<StepImageKey, StepImage>,
+    body: Option<StepImage>,
+    rungs: Box<[Option<StepImage>]>,
 }
 
 impl StepImageCache {
+    /// The cache over a ladder of `rungs` rungs, every slot empty.
+    fn over(rungs: usize) -> Self {
+        Self {
+            body: None,
+            rungs: std::iter::repeat_n(None, rungs).collect(),
+        }
+    }
+
+    /// The slot `key`'s body caches its image in.
+    fn slot(&mut self, key: &StepImageKey) -> &mut Option<StepImage> {
+        match key.sel {
+            BodySel::Body => &mut self.body,
+            BodySel::Rung(i) => &mut self.rungs[i],
+        }
+    }
+
     /// ⭐ THE HIT ARM — lookup, timing, AND THE COUNT: `replay_hits` is the
     /// numerator of the cadence line's `% from cached`, and the hit arm never
     /// counted it — no line of code ever incremented it. Timed as the player
     /// always timed a hit — around the get+clone, guard acquisition included.
     fn lookup_cached(&mut self, key: &StepImageKey) -> Option<StepImage> {
         let t0 = Instant::now();
-        let hit = self.map.get(key).cloned();
+        let hit = self.slot(key).clone();
         if hit.is_some() {
             let mut t = timers();
             t.replay_hits += 1;
@@ -428,7 +449,7 @@ impl StepImageCache {
             t.replay_derives += 1;
             t.replay_derive_ms += started.elapsed().as_secs_f64() * 1e3;
         }
-        self.map.insert(key, image);
+        *self.slot(&key) = Some(image);
     }
 }
 
@@ -1976,8 +1997,9 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// The windows this session's step sends and reads have cut from its segments, each cut once
     /// ([`ClipWindows`]).
     clips: ClipWindows,
-    /// The rows a walked forward launches ([`Self::forward_rows`]), filled anew over the list the
-    /// walk before it left.
+    /// The rows a forward launches ([`Self::forward_rows`]), written over in place by each walked
+    /// forward and each image derivation. Its room is the most rows any bound body launches,
+    /// taken at load ([`Self::load_bodies`]), so no forward grows it.
     walk_rows: Vec<(ListSel, LaunchWhere)>,
     /// Declared BEFORE prepare: this session's own copy is dead on arrival (an alias will repoint
     /// it), so prepare gives it a 128 B placeholder and skips its staging and its H2D.
@@ -2562,6 +2584,20 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             self.prefix_ops.len(),
             self.suffix_ops.len()
         );
+        // One image slot per rung the selector can pick, over the rungs just bound.
+        self.step_images = StepImageCache::over(self.body_rungs.len());
+        // The walk's rows take room for the most any body just bound launches: each body's rows
+        // are written over them once, for each suffix — the ladderless body when this bundle is
+        // its one body, each rung of its ladder otherwise.
+        let mut rows = std::mem::take(&mut self.walk_rows);
+        let bodies = (rungs.is_empty().then_some(BodySel::Body).into_iter())
+            .chain((0..self.body_rungs.len()).map(BodySel::Rung));
+        for sel in bodies {
+            for suffix in [SuffixLaunch::Launched, SuffixLaunch::Skipped] {
+                self.forward_rows(sel, suffix, &mut rows);
+            }
+        }
+        self.walk_rows = rows;
         Ok(())
     }
 
@@ -5298,6 +5334,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // slot. One call site here and one on the host, both taking `seq_pos` and nothing else, so
         // the body the host staged for IS the body launched.
         let sel = self.step_body(seq_pos)?.sel;
+        // Taken out so `launch_rows` can borrow the session whole, as `launch_list` does its ops.
         let mut rows = std::mem::take(&mut self.walk_rows);
         self.forward_rows(sel, suffix, &mut rows);
         let landed = self.launch_rows(&rows);
@@ -5445,7 +5482,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             Some(hit) => hit,
             None => {
                 let t1 = Instant::now();
-                let image = self.derive_step_image(sel)?;
+                let mut rows = std::mem::take(&mut self.walk_rows);
+                self.forward_rows(sel, SuffixLaunch::Launched, &mut rows);
+                let image = self.derive_step_image(sel, &rows);
+                self.walk_rows = rows;
+                let image = image?;
                 self.step_images.note_derived(key, image.clone(), t1);
                 image
             }
@@ -5500,14 +5541,21 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// CBs, in the order the walk would submit them): the rows are
     /// [`Self::forward_rows`]' own, with the suffix every image carries, each
     /// rendered from the walk's own enumeration at its own `where_`,
-    /// concatenated into one canvas.
-    fn derive_step_image(&self, sel: BodySel) -> Result<StepImage> {
+    /// concatenated into one canvas. `forward` is `sel`'s launched rows
+    /// ([`Self::forward_rows`]).
+    ///
+    /// Never inlined: a rung's one-time derivation is its own frame, apart from
+    /// the step that reaches it.
+    #[inline(never)]
+    fn derive_step_image(
+        &self,
+        sel: BodySel,
+        forward: &[(ListSel, LaunchWhere)],
+    ) -> Result<StepImage> {
         let stream = self.launches();
         let mut row_canvases: Vec<cb_plan::WalkCanvas> = Vec::new();
         let mut rows = 0usize;
-        let mut forward = Vec::new();
-        self.forward_rows(sel, SuffixLaunch::Launched, &mut forward);
-        for (ls, where_) in forward {
+        for &(ls, where_) in forward {
             let ops = self.list(ls);
             row_canvases.push(cb_plan::WalkCanvas::of_walk(
                 ops,
@@ -7212,7 +7260,7 @@ mod tests {
             let t = timers();
             (t.replay_hits, t.replay_derives)
         };
-        let mut cache = StepImageCache::default();
+        let mut cache = StepImageCache::over(1);
         let key = StepImageKey {
             sel: BodySel::Rung(0),
         };

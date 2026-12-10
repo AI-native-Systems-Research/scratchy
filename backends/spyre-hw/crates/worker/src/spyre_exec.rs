@@ -48,7 +48,7 @@ pub(crate) fn solo_step_is_decode(
 #[derive(Default)]
 pub(crate) struct DecodeScratch {
     ids: Vec<(RequestId, usize)>,
-    blocks: Vec<Vec<scratchy_target_spyre::paged_step::PoolPage>>,
+    blocks: Vec<scratchy_core_common::Bounded<scratchy_target_spyre::paged_step::PoolPage>>,
     toks: Vec<usize>,
     draws: Vec<Option<&'static SampledDraw>>,
     seqs: Vec<scratchy_target_spyre::paged_step::BatchSeq<'static>>,
@@ -98,7 +98,7 @@ impl Worker for SpyreWorker {
     /// THE CONTEXT THE POOL CAN ADDRESS, so the ENGINE rejects an over-long prompt at admission
     /// instead of the worker killing the whole batch mid-forward — what the run serves
     /// ([`Loaded::served_context`]): the declared context, which the baked pool holds by the load's
-    /// own check. The emulator sizes no pool and reports `usize::MAX`, a cap that never binds.
+    /// own check. The emulator sizes no pool and serves the declared context, or the model's.
     fn kv_max_addressable_tokens(&self) -> Option<usize> {
         self.model.as_ref().map(|m| m.served_context)
     }
@@ -340,7 +340,6 @@ impl Worker for SpyreWorker {
                 .copied()
                 .unwrap_or(0);
             let start = nr.num_computed_tokens as usize;
-            let prompt = nr.prompt_token_ids.clone().unwrap_or_default();
             requests.insert(
                 nr.req_id,
                 ReqState {
@@ -360,13 +359,9 @@ impl Worker for SpyreWorker {
             // hybrid model gets a table per attention class (`allocate_slots_hybrid`), which this
             // backend does not bake.
             // ⭐ AND THE TOKENS THEMSELVES, in the same store as the block table. `ReqState` used to hold
-            // `tokens` + `prompt_len`; the length is now derived from this one value.
-            input_batch.add_request(
-                nr.req_id,
-                &prompt,
-                nr.block_ids.first().cloned().unwrap_or_default(),
-                nr.num_computed_tokens,
-            );
+            // `tokens` + `prompt_len`; the length is now derived from this one value. Both are
+            // sized here by the request's `token_bound` (`InputBatch::admit`).
+            input_batch.admit(nr);
             #[cfg(feature = "spyre-hw")]
             if n > 1 {
                 let draw = requests.get(&nr.req_id).expect("just inserted").draw;
@@ -764,11 +759,26 @@ impl Worker for SpyreWorker {
                 // this step decodes — its token count before the step. The paged step's tables are
                 // built from exactly these; a padding slot writes the null slot and is read by
                 // nobody.
-                blocks.resize_with(decode_ids.len(), Vec::new);
+                // A slot's list has the room of its request's block table
+                // (`InputBatch::block_table_room`, one page a block), made the first step a
+                // request whose table has more room sits in it.
+                use scratchy_core_common::{Bound, Bounded};
+                use scratchy_target_spyre::paged_step::{PoolPage, request_pages};
+                blocks.resize_with(decode_ids.len(), || {
+                    Bounded::filled(Bound::new(0), PoolPage::NULL)
+                });
                 for (pages, &(id, _)) in blocks.iter_mut().zip(decode_ids.iter()) {
                     pages.clear();
-                    if let Some(table) = input_batch.block_table(id) {
-                        pages.extend(scratchy_target_spyre::paged_step::request_pages(table));
+                    if let (Some(table), Some(room)) = (
+                        input_batch.block_table(id),
+                        input_batch.block_table_room(id),
+                    ) {
+                        if pages.bound() < room {
+                            *pages = Bounded::filled(room, PoolPage::NULL);
+                        }
+                        for page in request_pages(table) {
+                            pages.push(page);
+                        }
                     }
                 }
                 // ⭐⭐⭐ THE TOKEN IS READ ONLY ON A CHURNED SEATING. A stable step's seeds are the

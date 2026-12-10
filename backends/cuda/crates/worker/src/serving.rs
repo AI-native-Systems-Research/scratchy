@@ -25,7 +25,7 @@ use scratchy_serving_engine::worker::{SequenceState, Worker};
 use scratchy_serving_engine::worker_factory::{
     WorkerCreateConfig, WorkerCreationResult, resolve_model_path,
 };
-use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
+use scratchy_serving_scheduler::scheduler::output::{NewRequestData, SchedulerOutput};
 use scratchy_state_decoder_gdn::slots::{GdnRow, GdnSlotAllocator};
 use scratchy_target_cuda::registry::{self, CudaModelEntry};
 use scratchy_target_cuda::runtime::{
@@ -200,12 +200,13 @@ fn init(e: impl std::fmt::Display) -> ExecutorError {
 
 impl CudaServingWorker {
     fn new(cfg: WorkerCreateConfig) -> Self {
+        let input_batch = InputBatch::new(cfg.block_size);
         Self {
             cfg,
             device: None,
             model: None,
             running: None,
-            input_batch: InputBatch::new(),
+            input_batch,
             ids: Vec::new(),
             positions: Vec::new(),
             table: Vec::new(),
@@ -222,16 +223,11 @@ impl CudaServingWorker {
         self.model.as_ref().and_then(|m| m.kv)
     }
 
-    /// Admit a new request: its whole prompt and block table into the `InputBatch`. Its sampling
-    /// is greedy: the API refused anything else at its door (the factory's `served()`).
-    fn admit(
-        &mut self,
-        req_id: RequestId,
-        prompt: &[u32],
-        blocks: Vec<usize>,
-        num_computed_tokens: u32,
-    ) {
-        (self.input_batch).add_request(req_id, prompt, blocks, num_computed_tokens);
+    /// Admit a new request: its whole prompt and block table into the `InputBatch`, sized to its
+    /// `token_bound`. Its sampling is greedy: the API refused anything else at its door (the
+    /// factory's `served()`).
+    fn admit(&mut self, new_req: &NewRequestData) {
+        (self.input_batch).admit(new_req);
     }
 
     /// The scheduler's `num_computed_tokens` for `req_id` this step.
@@ -545,12 +541,7 @@ impl Worker for CudaServingWorker {
         }
         // 2. New requests: their prompt and blocks (one KV cache group).
         for nr in &sched.scheduled_new_reqs {
-            self.admit(
-                nr.req_id,
-                nr.prompt_token_ids.as_deref().unwrap_or(&[]),
-                nr.block_ids.first().cloned().unwrap_or_default(),
-                nr.num_computed_tokens,
-            );
+            self.admit(nr);
         }
         // Cached requests: the scheduler ships each one's whole block table, which replaces the
         // old; a resumed request starts again from its `num_computed_tokens`.

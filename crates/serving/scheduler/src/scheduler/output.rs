@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use scratchy_core_common::multimodal::MultimodalData;
-use scratchy_core_common::{RequestId, SamplingParams};
+use scratchy_core_common::{RequestId, SamplingParams, TokenBound};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -57,6 +57,10 @@ pub struct NewRequestData {
     /// scheduler when the ordinal-reuse branch fires.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reused_block_idxs: Option<Vec<usize>>,
+
+    /// ⭐ THE MOST THE REQUEST EVER HOLDS ([`TokenBound`]): what a worker sizes the request's row
+    /// by, the outputs it generates and the KV positions its block tables reach.
+    pub token_bound: TokenBound,
 }
 
 impl NewRequestData {
@@ -70,6 +74,7 @@ impl NewRequestData {
         sampling_params: Option<SamplingParams>,
         mm_data: Option<MultimodalData>,
         block_annotations: Option<scratchy_core_common::BlockAnnotations>,
+        token_bound: TokenBound,
     ) -> Self {
         Self {
             req_id,
@@ -80,6 +85,7 @@ impl NewRequestData {
             mm_data,
             block_annotations,
             reused_block_idxs: None,
+            token_bound,
         }
     }
 }
@@ -111,6 +117,11 @@ pub struct CachedRequestData {
     /// entry is a vector of block-ID vectors, one per KV cache group.
     pub new_block_ids: Vec<Option<Vec<Vec<usize>>>>,
 
+    /// The rows of `new_block_ids` a step with fewer requests left over, kept for a later step's
+    /// rows to be written over: a row takes its room once, when it is made.
+    #[serde(skip)]
+    pub(crate) spare_block_ids: Vec<Vec<Vec<usize>>>,
+
     /// Number of computed tokens for each request.
     pub num_computed_tokens: Vec<u32>,
 
@@ -126,6 +137,7 @@ impl CachedRequestData {
             resumed_req_ids: HashSet::new(),
             new_token_ids: Vec::new(),
             new_block_ids: Vec::new(),
+            spare_block_ids: Vec::new(),
             num_computed_tokens: Vec::new(),
             num_output_tokens: Vec::new(),
         }
@@ -404,6 +416,12 @@ impl SchedulerOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scratchy_core_common::{KvBlockTokens, TokenWindow};
+
+    /// A request's bound in a 4096-token window: what the step output carries, whatever its value.
+    fn bound() -> TokenBound {
+        TokenWindow::new(4096, 0, KvBlockTokens::new(16).expect("16 > 0")).bound(3, None, false)
+    }
 
     #[test]
     fn test_cached_request_data_empty() {
@@ -421,6 +439,7 @@ mod tests {
             resumed_req_ids: HashSet::from([r2]),
             new_token_ids: vec![vec![10], vec![20]],
             new_block_ids: vec![None, Some(vec![vec![5, 6]])],
+            spare_block_ids: Vec::new(),
             num_computed_tokens: vec![100, 50],
             num_output_tokens: vec![10, 5],
         };
@@ -439,6 +458,7 @@ mod tests {
             None,
             None,
             None,
+            bound(),
         );
         assert_eq!(nrd.req_id, id);
         assert_eq!(nrd.prompt_token_ids.as_ref().unwrap().len(), 3);
@@ -470,12 +490,14 @@ mod tests {
                 None,
                 None,
                 None,
+                bound(),
             )],
             scheduled_cached_reqs: CachedRequestData {
                 req_ids: vec![r2],
                 resumed_req_ids: HashSet::new(),
                 new_token_ids: Vec::new(),
                 new_block_ids: vec![None],
+                spare_block_ids: Vec::new(),
                 num_computed_tokens: vec![50],
                 num_output_tokens: vec![10],
             },

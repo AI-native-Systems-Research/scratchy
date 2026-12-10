@@ -1175,7 +1175,7 @@ mod tests {
         };
         let executor = Box::new(NoopExecutor::new(1024));
         let client = Box::new(InprocClient::new(engine_config, executor));
-        let engine = AsyncEngine::new(client, "test-model".to_string(), max_model_len);
+        let engine = AsyncEngine::new(client, "test-model".to_string());
 
         Arc::new(AppState {
             engine: Arc::new(engine),
@@ -1276,7 +1276,7 @@ mod tests {
         };
         let executor = Box::new(NoopExecutor::new(1024));
         let client = Box::new(InprocClient::new(engine_config, executor));
-        let engine = Arc::new(AsyncEngine::new(client, "test-model".to_string(), 4096));
+        let engine = Arc::new(AsyncEngine::new(client, "test-model".to_string()));
 
         Arc::new(AppState {
             engine,
@@ -1733,7 +1733,7 @@ mod tests {
         };
         let executor = Box::new(NoopExecutor::new(1024));
         let client = Box::new(InprocClient::new(engine_config, executor));
-        let engine = Arc::new(AsyncEngine::new(client, "test-model".to_string(), 4096));
+        let engine = Arc::new(AsyncEngine::new(client, "test-model".to_string()));
 
         Arc::new(AppState {
             engine,
@@ -1923,7 +1923,7 @@ mod tests {
         };
         let executor = Box::new(NoopExecutor::new(1024));
         let client = Box::new(InprocClient::new(engine_config, executor));
-        let engine = Arc::new(AsyncEngine::new(client, "test-model".to_string(), 4096));
+        let engine = Arc::new(AsyncEngine::new(client, "test-model".to_string()));
 
         // Use port 0 to get a random available port.
         Arc::new(AppState {
@@ -2168,7 +2168,7 @@ mod tests {
         };
         let executor = Box::new(NoopExecutor::new(1024));
         let client = Box::new(InprocClient::new(engine_config, executor));
-        let mut engine = AsyncEngine::new(client, "test-model".to_string(), 4096);
+        let mut engine = AsyncEngine::new(client, "test-model".to_string());
         engine.set_is_pooling(true);
         let engine = Arc::new(engine);
         engine.spawn_step_loop();

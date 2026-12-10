@@ -909,6 +909,7 @@ use scratchy_serving_engine::gpu_budget::{
 
 impl MetalWorker {
     pub fn new(config: WorkerCreateConfig) -> Self {
+        let input_batch = InputBatch::new(config.block_size);
         Self {
             config,
             kv_cache: None,
@@ -934,7 +935,7 @@ impl MetalWorker {
             reused_block_buffers: HashMap::new(),
             mm_data_buffers: HashMap::new(),
             sampling_params_map: HashMap::new(),
-            input_batch: InputBatch::new(),
+            input_batch,
             preloaded_tokenizer: None,
             seeded_rngs: HashMap::new(),
             progress_callback: None,
@@ -6874,6 +6875,15 @@ impl Worker for MetalWorker {
             .map(|l| l.full_block_size())
             .unwrap_or(self.config.block_size.get());
         self.kv_is_hybrid = hybrid_layout.is_some();
+        // The batch keeps one table per group the scheduler's hybrid layout allocates, each in
+        // blocks of its group's own size.
+        if let Some(layout) = &hybrid_layout {
+            let groups = layout.engine_groups();
+            if let Some(((_, _, full), sliding)) = groups.split_first() {
+                self.input_batch =
+                    InputBatch::hybrid(*full, sliding.iter().map(|&(_, _, block)| block));
+            }
+        }
 
         // Slot s ↔ tensor s/2 (K at s%2==0, V at s%2==1) — must match the
         // pool's alloc order T0K, T0V, T1K, … (slot = c % n_slots). All

@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use scratchy_core_model::baked_tokenizer::pieces::{self, PieceBuf, Pieces};
+use scratchy_core_model::baked_tokenizer::pieces::{self, Joined, PieceBuf, Pieces};
 use scratchy_core_model::baked_tokenizer::{self, Baked, BakedTokenizer};
 use scratchy_serving_engine::grammar_vocab::{GrammarToken, GrammarTokens};
 use tokenizers::tokenizer::PostProcessor as _;
@@ -32,6 +32,9 @@ pub struct Tokenizer {
     special_ids: HashSet<u32>,
     /// The EOS token ID, if present.
     eos_token_id: Option<u32>,
+    /// The most bytes one token adds to a decode's text ([`Joined::longest_render`]), when the
+    /// tokenizer decodes through its piece table; `None` otherwise.
+    longest_render: Option<usize>,
 }
 
 /// The `tokenizers` tokenizer a [`Tokenizer`] wraps: parsed from a `tokenizer.json`, or compiled
@@ -113,10 +116,12 @@ impl Tokenizer {
             .token_to_id("</s>")
             .or_else(|| t.token_to_id("<|endoftext|>"))
             .or_else(|| t.token_to_id("<|end_of_text|>")));
+        let longest_render = Self::longest_render_of(&inner);
         Self {
             inner,
             special_ids,
             eos_token_id,
+            longest_render,
         }
     }
 
@@ -172,6 +177,7 @@ impl Tokenizer {
         if let Inner::Baked(_, pieces) = &mut self.inner {
             *pieces = None;
         }
+        self.longest_render = Self::longest_render_of(&self.inner);
     }
 
     /// Encode text into token IDs.
@@ -226,15 +232,29 @@ impl Tokenizer {
         run: &mut Vec<u8>,
         out: &mut String,
     ) -> ServeResult<()> {
-        let joined = match &self.inner {
-            Inner::Baked(_, Some(pieces)) => pieces.joined(),
-            _ => None,
-        };
-        match joined {
+        match Self::joined(&self.inner) {
             Some(joined) => joined.decode_into(ids, skip_special_tokens, run, out),
             None => *out = self.decode(ids, skip_special_tokens)?,
         }
         Ok(())
+    }
+
+    /// The most bytes one token adds to the text [`Self::decode_into`] decodes, when it decodes
+    /// through the tokenizer's piece table; `None` when it decodes through `tokenizers`.
+    pub fn longest_render(&self) -> Option<usize> {
+        self.longest_render
+    }
+
+    /// The piece table [`Self::decode_into`] decodes through, if any.
+    fn joined(inner: &Inner) -> Option<Joined<'static>> {
+        match inner {
+            Inner::Baked(_, Some(pieces)) => pieces.joined(),
+            _ => None,
+        }
+    }
+
+    fn longest_render_of(inner: &Inner) -> Option<usize> {
+        Self::joined(inner).map(|joined| joined.longest_render())
     }
 
     /// Get the string representation of a single token ID.
@@ -671,7 +691,8 @@ mod tests {
     /// The compiled-in tokenizer of `json` decodes every window of ids through its piece table
     /// exactly as `tokenizers` decodes it from the file: random windows of up to 12 ids, drawn from
     /// every id the tokenizer has and two it has not, keeping and skipping special tokens. Byte runs
-    /// that are valid UTF-8, cut short, and invalid all come up.
+    /// that are valid UTF-8, cut short, and invalid all come up. No window's text is longer than
+    /// its ids at [`Tokenizer::longest_render`] each.
     fn decodes_as_the_file_does(json: &serde_json::Value, ids: u32) {
         let file = Tokenizer::from_hf_tokenizer(json.to_string().parse().unwrap());
         let baked = make_baked_tokenizer(json);
@@ -679,6 +700,9 @@ mod tests {
             matches!(baked.inner, Inner::Baked(_, Some(_))),
             "the bake has a piece table"
         );
+        let longest = baked
+            .longest_render()
+            .expect("a piece table states its longest render");
         let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut draw = |n: u32| {
             state = (state.wrapping_mul(6_364_136_223_846_793_005))
@@ -695,6 +719,11 @@ mod tests {
                     .decode_into(&window, skip, &mut run, &mut out)
                     .expect("the pieces decode");
                 assert_eq!(out, want, "ids {window:?}, skip_special_tokens {skip}");
+                assert!(
+                    out.len() <= window.len() * longest,
+                    "ids {window:?}: {} bytes past {longest} a token",
+                    out.len()
+                );
             }
         }
     }

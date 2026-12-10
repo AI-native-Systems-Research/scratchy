@@ -42,8 +42,9 @@ use scratchy_core_common::multimodal::{ImageData, MultimodalData};
 use scratchy_core_common::sampling::GuidedGrammar;
 use scratchy_core_common::{
     EngineCoreOutput, EngineCoreRequest, FinishReason, RequestId, SamplingParams, StopReason,
+    TokenBound, TokenWindow,
 };
-use scratchy_serving_engine::core_client::{DrainDoor, EngineCoreClient};
+use scratchy_serving_engine::core_client::{DrainDoor, EngineCoreClient, STEPS_IN_FLIGHT};
 use scratchy_serving_engine::engine_core::StepOutcome;
 use scratchy_serving_engine::error::EngineError;
 use scratchy_serving_engine::executor::{Executor, ModelRunnerOutput, Pumped, StepCarrier};
@@ -55,6 +56,7 @@ use crate::detokenizer::IncrementalDetokenizer;
 use crate::error::{ServeError, ServeResult};
 use crate::protocol;
 use crate::reasoning_parser::{ReasoningDelta, ReasoningParser, StreamingReasoningParserState};
+pub use crate::text_lender::{DeltaText, TextLender};
 use crate::tokenizer::Tokenizer;
 use crate::tool_parser::{
     DeltaToolCall, StreamingToolParserState, ToolCallParser, ToolParserDelta,
@@ -65,6 +67,25 @@ use scratchy_serving_engine::worker_factory::Served;
 /// this, a client-supplied `n` feeds `Vec::with_capacity(n)`/`Vec::with_capacity(prompts*n)`
 /// directly — an attacker-controlled allocation size (CWE-789).
 const MAX_N: u32 = 128;
+
+/// ⭐ RESOLVE `max_tokens` TO THE WINDOW AND MINT THE REQUEST'S BOUND: `None` takes what the
+/// window leaves the prompt ([`TokenWindow::completion`]), `Some(v)` is capped at it, and the
+/// request's [`TokenBound`] is minted over the result, once ([`TokenWindow::bound`]). Its
+/// detokenizer and its engine request both take it.
+pub(crate) fn bound_request(
+    window: TokenWindow,
+    sampling_params: &mut SamplingParams,
+    num_prompt_tokens: usize,
+    seal: bool,
+) -> TokenBound {
+    let remaining = window.completion(num_prompt_tokens) as u32;
+    sampling_params.max_tokens = Some(
+        sampling_params
+            .max_tokens
+            .map_or(remaining, |v| v.min(remaining)),
+    );
+    window.bound(num_prompt_tokens, sampling_params.max_tokens, seal)
+}
 
 fn validate_n(n: u32, params: &SamplingParams) -> ServeResult<usize> {
     if n > MAX_N {
@@ -119,6 +140,7 @@ struct StepLoopArgs {
     requests: Arc<Mutex<HashMap<RequestId, RequestState>>>,
     notify: Arc<Notify>,
     no_progress_timeout: Duration,
+    lender: Arc<TextLender>,
 }
 
 /// Where the background step loop is in its life.
@@ -321,76 +343,6 @@ pub struct StreamDelta {
     pub usage: StreamUsage,
 }
 
-/// ⭐ A STEP'S TEXT, IN A BUFFER ITS STEP LOOP LENDS ([`TextLender`]). Dropped, by whichever
-/// encoder wrote it out, the buffer goes back to the loop for a later step's text, so a steady
-/// stream's text allocates nothing. It reads as the `str` it holds.
-pub struct DeltaText {
-    text: String,
-    lender: Arc<TextLender>,
-}
-
-/// A step loop's idle text buffers, which its [`DeltaText`]s go back to when dropped: as many as
-/// the loop ever had in flight at once, each as long as the longest text it held.
-#[derive(Debug, Default)]
-pub struct TextLender {
-    idle: std::sync::Mutex<Vec<String>>,
-}
-
-impl TextLender {
-    /// `text`, in one of this loop's idle buffers: a new one only while every buffer it lent
-    /// is still in flight, and grown only past the longest text that buffer held.
-    pub fn lend(self: &Arc<Self>, text: &str) -> DeltaText {
-        let mut lent = self.idle().pop().unwrap_or_default();
-        lent.push_str(text);
-        DeltaText {
-            text: lent,
-            lender: Arc::clone(self),
-        }
-    }
-
-    /// The idle buffers. A poisoned lock hands back its list: a buffer is plain bytes, and a
-    /// panicked holder left no text half-made in one (each is emptied before it goes back).
-    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
-        self.idle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-impl Drop for DeltaText {
-    fn drop(&mut self) {
-        let mut text = std::mem::take(&mut self.text);
-        text.clear();
-        self.lender.idle().push(text);
-    }
-}
-
-impl std::ops::Deref for DeltaText {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.text
-    }
-}
-
-impl Clone for DeltaText {
-    fn clone(&self) -> Self {
-        self.lender.lend(&self.text)
-    }
-}
-
-impl std::fmt::Debug for DeltaText {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&**self, f)
-    }
-}
-
-impl serde::Serialize for DeltaText {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // AsyncEngine
 // ---------------------------------------------------------------------------
@@ -460,7 +412,9 @@ pub struct AsyncEngine {
         )>,
     >,
     model_name: String,
-    max_model_len: usize,
+    /// The window the engine serves every request in, as its client states it
+    /// ([`EngineCoreClient::token_window`]): each request's bound is minted from it.
+    window: TokenWindow,
     /// Whether the worker scores prompt rows (`Worker::scores_prompts`, set at init through
     /// [`Self::set_scores_prompts`]); a request asking for prompt logprobs is refused when it does
     /// not ([`Self::check_prompt_logprobs`]).
@@ -472,6 +426,9 @@ pub struct AsyncEngine {
     notify: Arc<Notify>,
     /// Optional tokenizer for encoding prompts and decoding outputs.
     tokenizer: Option<Arc<Tokenizer>>,
+    /// The engine's text buffers: every request's detokenized text and every step's delta is
+    /// lent from here, and given back when dropped.
+    lender: Arc<TextLender>,
     /// Optional chat template for formatting chat messages.
     chat_template: Option<Arc<ChatTemplate>>,
     /// Optional tool call parser for extracting structured tool calls from output.
@@ -516,15 +473,12 @@ impl AsyncEngine {
     ///
     /// **Important**: call `spawn_step_loop` to start the background engine
     /// loop. Without it, submitted requests will never be processed.
-    pub fn new(
-        client: Box<dyn EngineCoreClient + Send>,
-        model_name: String,
-        max_model_len: usize,
-    ) -> Self {
+    pub fn new(client: Box<dyn EngineCoreClient + Send>, model_name: String) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (embed_tx, embed_rx) = mpsc::unbounded_channel();
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let max_num_seqs = client.max_num_seqs();
+        let window = client.token_window();
 
         Self {
             requests: Arc::new(Mutex::new(HashMap::new())),
@@ -533,11 +487,12 @@ impl AsyncEngine {
             control_tx,
             pending_loop: std::sync::Mutex::new(Some((client, rx, embed_rx, control_rx))),
             model_name,
-            max_model_len,
+            window,
             computes_prompt_logprobs: false,
             max_num_seqs,
             notify: Arc::new(Notify::new()),
             tokenizer: None,
+            lender: Arc::default(),
             chat_template: None,
             tool_parser: None,
             reasoning_parser: None,
@@ -625,10 +580,9 @@ impl AsyncEngine {
     pub fn with_tokenizer(
         client: Box<dyn EngineCoreClient + Send>,
         model_name: String,
-        max_model_len: usize,
         tokenizer: Arc<Tokenizer>,
     ) -> Self {
-        let mut engine = Self::new(client, model_name, max_model_len);
+        let mut engine = Self::new(client, model_name);
         engine.tokenizer = Some(tokenizer);
         engine
     }
@@ -637,11 +591,10 @@ impl AsyncEngine {
     pub fn with_tokenizer_and_template(
         client: Box<dyn EngineCoreClient + Send>,
         model_name: String,
-        max_model_len: usize,
         tokenizer: Arc<Tokenizer>,
         chat_template: Arc<ChatTemplate>,
     ) -> Self {
-        let mut engine = Self::new(client, model_name, max_model_len);
+        let mut engine = Self::new(client, model_name);
         engine.tokenizer = Some(tokenizer);
         engine.chat_template = Some(chat_template);
         engine
@@ -803,7 +756,7 @@ impl AsyncEngine {
 
     /// Get the maximum model length.
     pub fn max_model_len(&self) -> usize {
-        self.max_model_len
+        self.window.max_model_len()
     }
 
     /// The most sequences the scheduler runs in one step.
@@ -938,14 +891,14 @@ impl AsyncEngine {
         // they ever reach the scheduler (avoids the never-schedulable busy-spin).
         self.check_prompt_fits(prompt_token_ids.len())?;
 
-        // Resolve max_tokens: None → remaining capacity, Some(v) → min(v, remaining).
-        self.resolve_max_tokens(&mut sampling_params, prompt_token_ids.len());
+        // `max_tokens` resolved against the window where the request was made, with its bound.
+        let token_bound = ec_request.token_bound;
 
         debug!(
             request_id = %base_id,
             prompt_tokens = num_prompt_tokens,
             max_tokens = ?sampling_params.max_tokens,
-            max_model_len = self.max_model_len,
+            max_model_len = self.window.max_model_len(),
             temperature = sampling_params.temperature,
             "chat completion request"
         );
@@ -971,10 +924,9 @@ impl AsyncEngine {
                     IncrementalDetokenizer::new(
                         Arc::clone(tok),
                         &prompt_token_ids,
-                        sp.stop.clone(),
-                        sp.min_tokens,
-                        sp.include_stop_str_in_output,
-                        sp.skip_special_tokens,
+                        token_bound.outputs(),
+                        &self.lender,
+                        &sp,
                     )
                 })
             } else {
@@ -984,6 +936,7 @@ impl AsyncEngine {
             let mut ec_req = ec_request.clone();
             ec_req.request_id = child_id;
             ec_req.sampling_params = Some(sp);
+            ec_req.token_bound = token_bound;
 
             self.submit_request(
                 child_id,
@@ -1249,8 +1202,8 @@ impl AsyncEngine {
             );
         }
 
-        // Resolve max_tokens: None → remaining capacity, Some(v) → min(v, remaining).
-        self.resolve_max_tokens(&mut sampling_params, prompt_token_ids.len());
+        // `max_tokens` resolved against the window where the request was made, with its bound.
+        let token_bound = ec_request.token_bound;
 
         // Per-HTTP-request metrics.
         #[cfg(feature = "metrics")]
@@ -1283,10 +1236,9 @@ impl AsyncEngine {
                     IncrementalDetokenizer::new(
                         Arc::clone(tok),
                         &prompt_token_ids,
-                        sp.stop.clone(),
-                        sp.min_tokens,
-                        sp.include_stop_str_in_output,
-                        sp.skip_special_tokens,
+                        token_bound.outputs(),
+                        &self.lender,
+                        &sp,
                     )
                 })
             } else {
@@ -1296,6 +1248,7 @@ impl AsyncEngine {
             let mut ec_req = ec_request.clone();
             ec_req.request_id = child_id;
             ec_req.sampling_params = Some(sp);
+            ec_req.token_bound = token_bound;
 
             // Create streaming tool parser state if applicable.
             let tool_state = if use_tool_parser {
@@ -1384,7 +1337,8 @@ impl AsyncEngine {
                 let mut sp = sampling_params.clone();
                 sp.seed = sp.seed.map(|s| s.wrapping_add(n_idx as u64));
                 sp.seal = request.seal;
-                self.resolve_max_tokens(&mut sp, prompt_ids.len());
+                let token_bound =
+                    bound_request(self.window, &mut sp, prompt_ids.len(), request.seal);
 
                 let ec_req = EngineCoreRequest {
                     request_id: child_id,
@@ -1404,16 +1358,16 @@ impl AsyncEngine {
                     seal: request.seal,
                     volatile: request.volatile,
                     cache_breakpoints: Vec::new(),
+                    token_bound,
                 };
 
                 let detokenizer = self.tokenizer.as_ref().map(|tok| {
                     IncrementalDetokenizer::new(
                         Arc::clone(tok),
                         prompt_ids,
-                        sp.stop.clone(),
-                        sp.min_tokens,
-                        sp.include_stop_str_in_output,
-                        sp.skip_special_tokens,
+                        token_bound.outputs(),
+                        &self.lender,
+                        &sp,
                     )
                 });
 
@@ -1574,7 +1528,8 @@ impl AsyncEngine {
                 let mut sp = sampling_params.clone();
                 sp.seed = sp.seed.map(|s| s.wrapping_add(n_idx as u64));
                 sp.seal = request.seal;
-                self.resolve_max_tokens(&mut sp, prompt_ids.len());
+                let token_bound =
+                    bound_request(self.window, &mut sp, prompt_ids.len(), request.seal);
 
                 let ec_req = EngineCoreRequest {
                     request_id: child_id,
@@ -1594,16 +1549,16 @@ impl AsyncEngine {
                     seal: request.seal,
                     volatile: request.volatile,
                     cache_breakpoints: Vec::new(),
+                    token_bound,
                 };
 
                 let detokenizer = self.tokenizer.as_ref().map(|tok| {
                     IncrementalDetokenizer::new(
                         Arc::clone(tok),
                         prompt_ids,
-                        sp.stop.clone(),
-                        sp.min_tokens,
-                        sp.include_stop_str_in_output,
-                        sp.skip_special_tokens,
+                        token_bound.outputs(),
+                        &self.lender,
+                        &sp,
                     )
                 });
 
@@ -1697,6 +1652,7 @@ impl AsyncEngine {
                     seal: false,
                     volatile: false,
                     cache_breakpoints: Vec::new(),
+                    token_bound: self.window.bound(token_ids.len(), Some(1), false),
                 };
 
                 self.submit_request(
@@ -1882,6 +1838,7 @@ impl AsyncEngine {
             requests: Arc::clone(&self.requests),
             notify: Arc::clone(&self.notify),
             no_progress_timeout: self.no_progress_timeout,
+            lender: Arc::clone(&self.lender),
         };
         let requests = Arc::clone(&self.requests);
         let notify = Arc::clone(&self.notify);
@@ -2056,10 +2013,10 @@ impl AsyncEngine {
             requests,
             notify,
             no_progress_timeout,
+            lender,
         } = args;
         async move {
             let mut last_progress = Instant::now();
-            let lender = Arc::<TextLender>::default();
             loop {
                 // 0. Drain pending embedding requests (synchronous, bypasses scheduler).
                 while let Ok(embed_req) = embed_rx.try_recv() {
@@ -2213,6 +2170,7 @@ impl AsyncEngine {
             requests,
             notify,
             no_progress_timeout,
+            lender,
         } = args;
         // Take the executor out of the client for the dedicated thread.
         let mut executor = client
@@ -2299,8 +2257,7 @@ impl AsyncEngine {
             // over, and their texts go out in buffers earlier steps' streams gave back
             // ([`TextLender`]).
             let mut step_outputs = scratchy_core_common::EngineCoreOutputs::default();
-            let lender = Arc::<TextLender>::default();
-            let mut gpu_in_flight: u32 = 0;
+            let mut gpu_in_flight: usize = 0;
             // A step in flight that drafts (the worker's head drafts the next step's tokens) or
             // verifies (the next step's positions depend on how many drafts it keeps): nothing is
             // scheduled behind it until it is finalized.
@@ -2405,11 +2362,11 @@ impl AsyncEngine {
                     spent = Some(prev);
                 }
 
-                // 3. Pre-schedule: fill the pipeline up to 2 in-flight
+                // 3. Pre-schedule: fill the pipeline up to `STEPS_IN_FLIGHT`
                 //    batches. With placeholder tracking, the scheduler
                 //    correctly accounts for tokens still on the GPU.
                 let t_schedule = Instant::now();
-                while gpu_in_flight < 2 && !awaits_step {
+                while gpu_in_flight < STEPS_IN_FLIGHT.get() && !awaits_step {
                     let mut carrier = StepCarrier::reuse(spent.take());
                     match client.schedule_next_into(&mut carrier.sched) {
                         Ok(true) => {
@@ -2631,11 +2588,11 @@ impl AsyncEngine {
         // cap it never fires, because capping the config is not the same as validating a request against it.
         // HERE it fails exactly one request, before any batch is formed, and every other request in the
         // file is served normally.
-        if num_prompt_tokens as usize > self.max_model_len {
+        if num_prompt_tokens as usize > self.window.max_model_len() {
             return Err(crate::error::ServeError::Validation(format!(
                 "prompt is {num_prompt_tokens} tokens but this model serves at most {} — the \
                  limit is what the backend's KV memory funds and its prefix mask addresses",
-                self.max_model_len
+                self.window.max_model_len()
             )));
         }
         // ⛔ AND SAMPLING THE BACKEND CANNOT SERVE, HERE TOO, for the same reason: refused in the
@@ -2648,11 +2605,8 @@ impl AsyncEngine {
             metrics.requests_active.inc();
         }
 
-        // The tokens it can generate, room for which its history takes now, not one step at a time:
-        // the bound `resolve_max_tokens` set (none when its caller set none).
-        let max_tokens = (ec_request.sampling_params.as_ref())
-            .and_then(|params| params.max_tokens)
-            .map_or(0, |max| max as usize);
+        // The tokens it can generate, room for which its history takes now, not one step at a time.
+        let max_tokens = ec_request.token_bound.outputs().get();
         // Insert request state (brief lock, no engine interaction).
         {
             let mut reqs = self.requests.lock().await;
@@ -2941,7 +2895,7 @@ impl AsyncEngine {
         // delta's token ids as `<token_N>` content).
         let (detokenizer_stop, delta_text) = detok_result.unwrap_or_else(|| {
             let mut text = lender.lend("");
-            write_placeholder_text(&mut text.text, &output.new_token_ids);
+            write_placeholder_text(&mut text, &output.new_token_ids);
             (None, Some(text))
         });
 
@@ -3390,6 +3344,9 @@ impl AsyncEngine {
                 _ => None,
             };
 
+        // The request's one bound, minted with it: `max_tokens` resolves against the window here.
+        let token_bound = bound_request(self.window, sampling_params, token_ids.len(), false);
+
         Ok(EngineCoreRequest {
             request_id,
             prompt_token_ids: Some(token_ids),
@@ -3408,6 +3365,7 @@ impl AsyncEngine {
             seal: false,
             volatile: false,
             cache_breakpoints,
+            token_bound,
         })
     }
 
@@ -3452,7 +3410,7 @@ impl AsyncEngine {
         &self,
         request_id: RequestId,
         request: &protocol::CompletionRequest,
-        sampling_params: &SamplingParams,
+        sampling_params: &mut SamplingParams,
     ) -> ServeResult<EngineCoreRequest> {
         let token_ids = match &request.prompt {
             Some(protocol::CompletionPrompt::Single(text)) => {
@@ -3477,6 +3435,9 @@ impl AsyncEngine {
             None => vec![0],
         };
 
+        // The request's one bound, minted with it: `max_tokens` resolves against the window here.
+        let token_bound = bound_request(self.window, sampling_params, token_ids.len(), false);
+
         Ok(EngineCoreRequest {
             request_id,
             prompt_token_ids: Some(token_ids),
@@ -3495,6 +3456,7 @@ impl AsyncEngine {
             seal: false,
             volatile: false,
             cache_breakpoints: Vec::new(),
+            token_bound,
         })
     }
 
@@ -3600,7 +3562,7 @@ impl AsyncEngine {
     /// Admission guard: reject a prompt that cannot fit in the model's context
     /// window.
     ///
-    /// `resolve_max_tokens` only clamps the completion budget via
+    /// `bound_request` only clamps the completion budget via
     /// `saturating_sub`, so an over-length prompt silently resolves to a
     /// `max_tokens` of 0 and is admitted into the scheduler's WAITING queue,
     /// where it can never be placed (its KV demand exceeds total capacity) and
@@ -3608,27 +3570,16 @@ impl AsyncEngine {
     /// 100%-CPU meltdown). Reject up front with a vLLM-parity 400, mirroring
     /// vLLM's `_validate_model_input` length check.
     fn check_prompt_fits(&self, num_prompt_tokens: usize) -> ServeResult<()> {
-        if num_prompt_tokens >= self.max_model_len {
+        if num_prompt_tokens >= self.window.max_model_len() {
             return Err(ServeError::Validation(format!(
                 "This model's maximum context length is {} tokens, however you \
                  requested {} input tokens. Please reduce the length of the \
                  messages.",
-                self.max_model_len, num_prompt_tokens
+                self.window.max_model_len(),
+                num_prompt_tokens
             )));
         }
         Ok(())
-    }
-
-    /// Resolve `max_tokens` to fit within `max_model_len - prompt_len`.
-    ///
-    /// - If `None`, sets it to the remaining capacity.
-    /// - If `Some(val)`, caps it at the remaining capacity.
-    fn resolve_max_tokens(&self, sampling_params: &mut SamplingParams, num_prompt_tokens: usize) {
-        let remaining = self.max_model_len.saturating_sub(num_prompt_tokens);
-        match sampling_params.max_tokens {
-            None => sampling_params.max_tokens = Some(remaining as u32),
-            Some(val) => sampling_params.max_tokens = Some(val.min(remaining as u32)),
-        }
     }
 
     /// ⛔ `prompt_logprobs` IS REFUSED, NOT ANSWERED WITH NONE, on a backend that computes no
@@ -4214,7 +4165,7 @@ fn truncate_prompt(tokens: &mut Vec<u32>, truncate: Option<i64>) -> ServeResult<
     let Some(n) = truncate else { return Ok(()) };
     if n == -1 {
         // -1 means "use model's max input length", which is already enforced
-        // by resolve_max_tokens — nothing to do here.
+        // by bound_request — nothing to do here.
         return Ok(());
     }
     if n < 1 {
@@ -4572,8 +4523,7 @@ fn placeholder_text(token_ids: &[u32]) -> String {
 }
 
 /// [`placeholder_text`]'s text, written onto the end of `s`.
-fn write_placeholder_text(s: &mut String, token_ids: &[u32]) {
-    use std::fmt::Write;
+fn write_placeholder_text(s: &mut impl std::fmt::Write, token_ids: &[u32]) {
     for id in token_ids {
         let _ = write!(s, "<token_{id}>");
     }
@@ -4807,14 +4757,14 @@ mod tests {
     fn make_test_engine() -> AsyncEngine {
         let executor = Box::new(NoopExecutor::new(1024));
         let client = Box::new(InprocClient::new(make_engine_config(), executor));
-        AsyncEngine::new(client, "test-model".to_string(), 4096)
+        AsyncEngine::new(client, "test-model".to_string())
     }
 
     fn make_test_engine_with_tokenizer() -> AsyncEngine {
         let executor = Box::new(NoopExecutor::new(1024));
         let client = Box::new(InprocClient::new(make_engine_config(), executor));
         let tok = Arc::new(make_test_tokenizer());
-        AsyncEngine::with_tokenizer(client, "test-model".to_string(), 4096, tok)
+        AsyncEngine::with_tokenizer(client, "test-model".to_string(), tok)
     }
 
     fn make_chat_request() -> protocol::ChatCompletionRequest {
@@ -5144,7 +5094,7 @@ mod tests {
                 Box::new(NoopExecutor::new(1024)),
             ));
             let mut engine =
-                AsyncEngine::with_tokenizer(client, "test-model".to_string(), 4096, Arc::new(tok));
+                AsyncEngine::with_tokenizer(client, "test-model".to_string(), Arc::new(tok));
             let template = ChatTemplate::new(template.to_string()).unwrap();
             engine.set_chat_template(Arc::new(template.with_bos_token("<s>".to_string())));
             engine.set_default_chat_template_kwargs(HashMap::from([(
@@ -5319,11 +5269,11 @@ mod tests {
             volatile: false,
         };
 
-        let params = engine
+        let mut params = engine
             .build_sampling_params_from_completion(&request)
             .unwrap();
         let ec_req = engine
-            .completion_to_engine_request(RequestId::named("comp-1"), &request, &params)
+            .completion_to_engine_request(RequestId::named("comp-1"), &request, &mut params)
             .unwrap();
         assert_eq!(ec_req.request_id, "comp-1");
         assert_eq!(ec_req.prompt_token_ids, Some(vec![1, 2, 3, 4]));
@@ -5375,11 +5325,11 @@ mod tests {
             volatile: false,
         };
 
-        let params = engine
+        let mut params = engine
             .build_sampling_params_from_completion(&request)
             .unwrap();
         let ec_req = engine
-            .completion_to_engine_request(RequestId::named("comp-1"), &request, &params)
+            .completion_to_engine_request(RequestId::named("comp-1"), &request, &mut params)
             .unwrap();
         let ids = ec_req.prompt_token_ids.unwrap();
         assert!(!ids.is_empty());
@@ -5569,8 +5519,16 @@ mod tests {
             tok.encode("ab", false).unwrap(),
             tok.encode("c", false).unwrap(),
         );
-        let detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let detok = IncrementalDetokenizer::new(
+            Arc::clone(&tok),
+            &prompt_ids,
+            scratchy_core_common::Bound::new(64),
+            &Arc::default(),
+            &SamplingParams {
+                skip_special_tokens: false,
+                ..SamplingParams::default()
+            },
+        );
         let (tx, mut rx) = mpsc::unbounded_channel();
 
         let mut requests = HashMap::new();
@@ -5625,59 +5583,91 @@ mod tests {
     }
 
     /// A steady step routes its outputs, detokenized where they lie by a tokenizer the build
-    /// compiled in (as a served one is), and hands each stream its text in a buffer an earlier
-    /// step's stream gave back ([`TextLender`]): routing allocates nothing but its requests' own
-    /// growing histories.
+    /// compiled in (as a served one is), into texts and deltas in buffers the engine lends
+    /// ([`TextLender`]). Once an earlier serving has grown the lender's buffers, and past the
+    /// warm-up that sizes each stream's channel, routing allocates nothing, at every step, while
+    /// the requests' texts grow across several doublings.
     #[test]
     fn a_steady_step_routes_without_allocating() {
         const REQUESTS: usize = 4;
+        /// The steps that size each stream's channel's blocks.
+        const WARM_UP: usize = 64;
+        const STEADY: usize = 512;
+        const TOKENS: usize = WARM_UP + STEADY;
         let tok = Arc::new(crate::tokenizer::make_baked_tokenizer(
             &crate::tokenizer::test_tokenizer_with_added_json(),
         ));
         let prompt_ids = tok.encode("Hi", false).unwrap();
-        let mut requests = HashMap::new();
-        let mut streams = Vec::new();
-        let mut outputs = scratchy_core_common::EngineCoreOutputs::default();
-        for _ in 0..REQUESTS {
-            let (tx, rx) = mpsc::unbounded_channel();
-            let mut state = make_test_request_state(Some(tx));
-            let detok =
-                IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
-            state.detokenizer = Some(detok);
-            let request_id = RequestId::mint();
-            requests.insert(request_id, state);
-            streams.push(rx);
-            outputs.outputs.push(EngineCoreOutput {
-                request_id,
-                new_token_ids: tok.encode("a", false).unwrap(),
-                finish_reason: None,
-                stop_reason: None,
-                num_cached_tokens: 0,
-                events: None,
-                new_logprobs: None,
-                new_prompt_logprobs: None,
-                pooler_output: None,
-            });
-        }
-        let requests = Mutex::new(requests);
+        let params = SamplingParams {
+            skip_special_tokens: false,
+            ..SamplingParams::default()
+        };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .build()
             .unwrap();
         let lender = Arc::<TextLender>::default();
-        let steps: Vec<u64> = (0..64)
-            .map(|_| {
-                let (stop_string_finished, n) = crate::alloc_count::allocations(|| {
-                    runtime.block_on(route_step_outputs(&requests, &outputs, &lender))
+        // `REQUESTS` requests served `TOKENS` tokens each, their texts lent by `lender`: what
+        // each step allocates.
+        let serve = || -> Vec<u64> {
+            let mut requests = HashMap::new();
+            let mut streams = Vec::new();
+            let mut outputs = scratchy_core_common::EngineCoreOutputs::default();
+            for _ in 0..REQUESTS {
+                let (tx, rx) = mpsc::unbounded_channel();
+                let mut state = make_test_request_state(Some(tx));
+                let detok = IncrementalDetokenizer::new(
+                    Arc::clone(&tok),
+                    &prompt_ids,
+                    scratchy_core_common::Bound::new(TOKENS),
+                    &lender,
+                    &params,
+                );
+                state.detokenizer = Some(detok);
+                state.generated_token_ids = Vec::with_capacity(TOKENS);
+                #[cfg(feature = "live-stats")]
+                state.itl_samples.reserve_exact(TOKENS);
+                let request_id = RequestId::mint();
+                requests.insert(request_id, state);
+                streams.push(rx);
+                outputs.outputs.push(EngineCoreOutput {
+                    request_id,
+                    new_token_ids: tok.encode("a", false).unwrap(),
+                    finish_reason: None,
+                    stop_reason: None,
+                    num_cached_tokens: 0,
+                    events: None,
+                    new_logprobs: None,
+                    new_prompt_logprobs: None,
+                    pooler_output: None,
                 });
-                assert!(stop_string_finished.is_empty());
-                for stream in &mut streams {
-                    assert_eq!(stream.try_recv().unwrap().text.as_deref(), Some("a"));
-                }
-                n
-            })
-            .collect();
-        assert_eq!(steps.iter().min(), Some(&0), "per step: {steps:?}");
+            }
+            let requests = Mutex::new(requests);
+            let steps: Vec<u64> = (0..TOKENS)
+                .map(|_| {
+                    let (stop_string_finished, n) = crate::alloc_count::allocations(|| {
+                        runtime.block_on(route_step_outputs(&requests, &outputs, &lender))
+                    });
+                    assert!(stop_string_finished.is_empty());
+                    for stream in &mut streams {
+                        assert_eq!(stream.try_recv().unwrap().text.as_deref(), Some("a"));
+                    }
+                    n
+                })
+                .collect();
+            for state in requests.into_inner().values() {
+                let detok = state.detokenizer.as_ref().unwrap();
+                assert_eq!(detok.num_output_tokens(), TOKENS);
+                assert_eq!(detok.output_text(), "a".repeat(TOKENS));
+            }
+            steps
+        };
+        // The first serving grows the lender's buffers to its texts and its deltas; the second
+        // is lent them back.
+        serve();
+        let steps = serve();
+        let steady = &steps[WARM_UP..];
+        assert!(steady.iter().all(|&n| n == 0), "per step: {steady:?}");
     }
 
     #[test]
@@ -5690,8 +5680,16 @@ mod tests {
         let full_ids = tok.encode(&full_text, false).unwrap();
         let output_ids = full_ids[prompt_ids.len()..].to_vec();
 
-        let detok =
-            IncrementalDetokenizer::new(Arc::clone(&tok), &prompt_ids, vec![], 0, false, false);
+        let detok = IncrementalDetokenizer::new(
+            Arc::clone(&tok),
+            &prompt_ids,
+            scratchy_core_common::Bound::new(64),
+            &Arc::default(),
+            &SamplingParams {
+                skip_special_tokens: false,
+                ..SamplingParams::default()
+            },
+        );
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut requests = HashMap::new();
@@ -6193,7 +6191,6 @@ mod tests {
         let engine = Arc::new(AsyncEngine::with_tokenizer(
             client,
             "test-model".to_string(),
-            4096,
             tok,
         ));
         engine.spawn_step_loop();
@@ -7241,7 +7238,7 @@ mod tests {
         let mut config = make_engine_config();
         config.async_scheduling = async_scheduling;
         let client = Box::new(InprocClient::new(config, executor));
-        let mut engine = AsyncEngine::new(client, "test-model".to_string(), 4096);
+        let mut engine = AsyncEngine::new(client, "test-model".to_string());
         engine.set_async_scheduling(async_scheduling);
         engine
     }
@@ -7320,6 +7317,10 @@ mod tests {
             1
         }
 
+        fn token_window(&self) -> TokenWindow {
+            mock_window()
+        }
+
         fn sleep(&mut self, _level: u32) -> scratchy_serving_engine::error::EngineResult<()> {
             Ok(())
         }
@@ -7336,9 +7337,16 @@ mod tests {
         }
     }
 
+    /// The window the mock clients serve: `make_engine_config`'s.
+    fn mock_window() -> TokenWindow {
+        let config = make_engine_config();
+        let lookahead = config.scheduler_config.num_lookahead_tokens;
+        TokenWindow::new(config.max_model_len, lookahead, config.block_size)
+    }
+
     fn make_no_progress_engine() -> AsyncEngine {
         let client: Box<dyn EngineCoreClient + Send> = Box::new(NoProgressClient);
-        let mut engine = AsyncEngine::new(client, "test-model".to_string(), 4096);
+        let mut engine = AsyncEngine::new(client, "test-model".to_string());
         engine.set_no_progress_timeout(Duration::from_secs(2));
         engine
     }
@@ -7478,6 +7486,10 @@ mod tests {
             1
         }
 
+        fn token_window(&self) -> TokenWindow {
+            mock_window()
+        }
+
         fn sleep(&mut self, _level: u32) -> scratchy_serving_engine::error::EngineResult<()> {
             Ok(())
         }
@@ -7507,7 +7519,6 @@ mod tests {
         let engine = Arc::new(AsyncEngine::with_tokenizer(
             client,
             "test-model".to_string(),
-            4096,
             tok,
         ));
         engine.spawn_step_loop();
@@ -8009,7 +8020,7 @@ mod tests {
         config.async_scheduling = true;
         config.scheduler_config.async_scheduling = Some(true);
         let client = Box::new(InprocClient::new(config, Box::new(executor)));
-        let mut engine = AsyncEngine::new(client, "test-model".to_string(), 4096);
+        let mut engine = AsyncEngine::new(client, "test-model".to_string());
         engine.set_async_scheduling(true);
         let engine = Arc::new(engine);
         engine.spawn_step_loop();
@@ -8068,7 +8079,7 @@ mod tests {
             config.async_scheduling = true;
             config.scheduler_config.async_scheduling = Some(true);
             let client = Box::new(InprocClient::new(config, Box::new(executor)));
-            let mut engine = AsyncEngine::new(client, "test-model".to_string(), 4096);
+            let mut engine = AsyncEngine::new(client, "test-model".to_string());
             engine.set_async_scheduling(true);
             let engine = Arc::new(engine);
             engine.spawn_step_loop();
@@ -8174,7 +8185,7 @@ mod tests {
             },
         ));
         let client = Box::new(InprocClient::new(config, Box::new(FailingExecutor)));
-        let mut engine = AsyncEngine::new(client, "test-model".to_string(), 4096);
+        let mut engine = AsyncEngine::new(client, "test-model".to_string());
         engine.set_async_scheduling(true);
         let engine = Arc::new(engine);
         engine.spawn_step_loop();

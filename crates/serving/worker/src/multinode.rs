@@ -163,6 +163,12 @@ mod tests {
             }),
             None,
             None,
+            scratchy_core_common::TokenWindow::new(
+                4096,
+                0,
+                scratchy_core_common::KvBlockTokens::new(16).expect("16 > 0"),
+            )
+            .bound(3, None, false),
         )
     }
 
