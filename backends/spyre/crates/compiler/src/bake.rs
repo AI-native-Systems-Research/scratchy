@@ -2651,47 +2651,39 @@ fn launch_tokens<T: scratchy_target_spyre::bundle_code::collective::Tp>(
             // The window cut, re-minted through the const fn that refuses a cut the window
             // does not have.
             let cut = proc_macro2::Literal::u32_unsuffixed(c.cut.index() as u32);
-            // The exchange: every peer, a pairwise round re-minted through `PairwiseRound::baked`
-            // (the const fn that refuses a round past the world's), or a scatter re-minted through
-            // its block's parts — rank 0's block, the same `Fragment::baked` law as the consume's
-            // own fragment.
-            let exchange = {
-                use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::collective::Exchange as X;
-                match c.exchange {
-                    X::EveryPeer => {
-                        quote! { ::scratchy_target_spyre::bundle_code::collective::Exchange::EveryPeer }
+            // The kind — data, not a law: the one enum's arm, restated for the static.
+            let kind = {
+                use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::collective::CollectiveKind as K;
+                match c.kind {
+                    K::AllReduce => {
+                        quote! { ::scratchy_target_spyre::bundle_code::collective::CollectiveKind::AllReduce }
                     }
-                    X::Scatter { block } => {
-                        let [b_first, b_sticks, b_rows] =
-                            [block.first_stick(), block.sticks(), block.rows()]
-                                .map(proc_macro2::Literal::u32_unsuffixed);
-                        quote! {
-                            ::scratchy_target_spyre::bundle_code::collective::Exchange::Scatter {
-                                block: ::scratchy_target_spyre::bundle_code::collective::Fragment::baked(
-                                    #b_first, #b_sticks, #b_rows,
-                                ),
-                            }
-                        }
+                    K::AllGather => {
+                        quote! { ::scratchy_target_spyre::bundle_code::collective::CollectiveKind::AllGather }
                     }
-                    X::Pairwise(round) => {
-                        let r = proc_macro2::Literal::u32_unsuffixed(round.get());
-                        quote! {
-                            ::scratchy_target_spyre::bundle_code::collective::Exchange::Pairwise(
-                                ::scratchy_target_spyre::bundle_code::collective::PairwiseRound::baked(#r),
-                            )
-                        }
+                    K::ReduceScatter => {
+                        quote! { ::scratchy_target_spyre::bundle_code::collective::CollectiveKind::ReduceScatter }
                     }
                 }
             };
+            // The even-split block, re-minted through the same `Fragment::baked` law as the
+            // consume's own fragment — rank 0's block for a reduce-scatter, the fragment itself
+            // for every other kind (inert, never read).
+            let [b_first, b_sticks, b_rows] =
+                [c.block.first_stick(), c.block.sticks(), c.block.rows()]
+                    .map(proc_macro2::Literal::u32_unsuffixed);
             quote! {
                 ::core::option::Option::Some(::scratchy_target_spyre::bundle_code::collective::TpConsume {
+                    kind: #kind,
                     operand: #operand,
                     fragment: ::scratchy_target_spyre::bundle_code::collective::Fragment::baked(
                         #first, #sticks, #rows,
                     ),
+                    block: ::scratchy_target_spyre::bundle_code::collective::Fragment::baked(
+                        #b_first, #b_sticks, #b_rows,
+                    ),
                     plays_at: #plays_at,
                     cut: ::scratchy_target_spyre::bundle_code::collective::WindowCut::baked(#cut),
-                    exchange: #exchange,
                 })
             }
         }

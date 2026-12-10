@@ -83,7 +83,7 @@ impl ExitScratch {
     }
 }
 
-impl Worker for SpyreWorker {
+impl<R: SessionRole> Worker for SpyreWorker<R> {
     fn recycle_output(&mut self, spent: ModelRunnerOutput) {
         self.exit.spent = Some(spent);
     }
@@ -797,7 +797,7 @@ impl Worker for SpyreWorker {
                 // is sampled ON THE CARD by the rung's minted sampler; the idx stick's raw D2H is
                 // enqueued and comes back through the SAME collect door whether this schedule
                 // defers it to the drain or collects it right here.
-                let sub = run_card_launch::<Picks>(
+                let sub = run_card_launch::<Picks, R>(
                     rows_in,
                     &sh,
                     sess,

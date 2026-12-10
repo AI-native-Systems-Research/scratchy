@@ -57,9 +57,9 @@
 //!
 //! - At `W = 1` [`shard`] is the identity: same ops, same sources, no collective.
 //! - The forward is SPMD: every rank runs `ShardedForward::local` verbatim.
-//! - Every [`Placement::Whole`] value is bit-identical on every rank: an all-reduce sums as ONE
-//!   pairwise tree on every rank ([`eval_collective`]; [`eval_ranks`] is the reference every
-//!   target's lowering answers to).
+//! - Every [`Placement::Whole`] value is bit-identical on every rank: an all-reduce sums the same
+//!   blocks in the same absolute rank order on every rank ([`eval_collective`]; [`eval_ranks`] is
+//!   the reference every target's lowering answers to).
 //! - What the analysis cannot shard is replicated, never refused. The two refusals
 //!   ([`ShardRefusal`]) are inputs no forward should contain.
 
@@ -1556,41 +1556,16 @@ pub fn slice_source<E: SliceElement, T: World>(
     out
 }
 
-/// ⭐ THE PAIRWISE TREE — an all-reduce's own sums. In round `i` every rank adds its partner's
-/// running sum ([`scratchy_tp_world::pairwise_partner`]) to its own, so after `log2(W)` rounds
-/// every rank holds the same tree, `((x0 + x1) + (x2 + x3)) + …` (spyre-comms'
-/// `AllReduce_PairwisePow2`). The ONE statement of the reduction order: the all-reduce and the
-/// reduce-scatter both consume it, so their sums are the same bits.
-fn pairwise_tree(mut sums: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
-    let w = sums.len() as u32;
-    assert!(
-        w.is_power_of_two(),
-        "a pairwise all-reduce over {w} ranks: a power-of-two world"
-    );
-    for round in 0..w.trailing_zeros() {
-        sums = (0..w)
-            .map(|r| {
-                let partner = scratchy_tp_world::pairwise_partner(r, round);
-                sums[r as usize]
-                    .iter()
-                    .zip(&sums[partner as usize])
-                    .map(|(mine, theirs)| *mine + *theirs)
-                    .collect()
-            })
-            .collect();
-    }
-    sums
-}
-
-/// ⭐ WHAT A COLLECTIVE MEANS — its value, given every rank's buffers in ABSOLUTE RANK ORDER
-/// (`ranks[r]` is rank `r`'s). An [`SubOp::AllReduce`] is the PAIRWISE TREE sum of its operand
-/// ([`pairwise_tree`]); an [`SubOp::AllGather`] concatenates their column blocks in rank order.
-/// Both write the same bytes on every rank — the one value this returns. The one law
-/// [`eval_ranks`] and any lockstep reference over a rank's own buffers read.
+/// ⭐ WHAT A COLLECTIVE MEANS — its value on every rank, given every rank's buffers in ABSOLUTE
+/// RANK ORDER (`ranks[r]` is rank `r`'s). An [`SubOp::AllReduce`] is the FLAT RANK-ORDER sum of its
+/// operand: every rank folds the same blocks in the same absolute rank order, a left fold
+/// `((x0 + x1) + x2) + …`, so every rank executes the identical sequence of additions and holds
+/// the same bits; an [`SubOp::AllGather`] concatenates their column blocks in rank order. The one
+/// law [`eval_ranks`] and any lockstep reference over a rank's own buffers read — and the lowering
+/// (`lower_subtile_tape_to_ktir::all_reduce_consumes`) states the same fold.
 ///
 /// # Panics
-/// On a node that is not a collective, or an all-reduce over a world that is not a power of two
-/// (no typed world is one: [`World::PAIRWISE_ROUNDS`]).
+/// On a node that is not a collective.
 pub fn eval_collective<F: RopeForm>(
     node: &crate::subtile_ir::SubtileNode<F>,
     graph: &SubtileIR<F>,
@@ -1598,13 +1573,19 @@ pub fn eval_collective<F: RopeForm>(
 ) -> Vec<f32> {
     use crate::subtile_ir::gather;
     match node.op {
-        SubOp::AllReduce => pairwise_tree(
-            ranks
+        SubOp::AllReduce => {
+            let mut blocks: Vec<Vec<f32>> = ranks
                 .iter()
                 .map(|b| gather(&node.inputs[0], graph, b).0)
-                .collect(),
-        )
-        .swap_remove(0),
+                .collect();
+            let mut sum = blocks.swap_remove(0);
+            for block in &blocks {
+                for (mine, theirs) in sum.iter_mut().zip(block) {
+                    *mine += *theirs;
+                }
+            }
+            sum
+        }
         SubOp::AllGather { cols } => {
             let parts: Vec<(Vec<f32>, u32, u32)> = ranks
                 .iter()
@@ -1635,13 +1616,12 @@ pub fn eval_collective<F: RopeForm>(
 /// ⭐ A COLLECTIVE'S BYTES ON EVERY RANK — one `Vec` per rank, in ABSOLUTE RANK ORDER (`ranks[r]`
 /// is rank `r`'s). The all-reduce and the all-gather write the same bytes everywhere: their one
 /// value ([`eval_collective`]), `W` times. The reduce-scatter does not: rank `r` holds column
-/// block `r` of the pairwise-tree sum — exactly the all-reduce's own rounds over the FULL
-/// operand ([`pairwise_tree`]), then sliced at the rank's block. No collective is assumed to
+/// block `r` of the SAME flat left fold the all-reduce states ([`eval_collective`]) — one
+/// reduction order, both collectives — sliced at the rank's block. No collective is assumed to
 /// write the same bytes on every rank; [`eval_ranks`] reads this law.
 ///
 /// # Panics
-/// On a node that is not a collective, or a tree over a world that is not a power of two
-/// ([`pairwise_tree`]).
+/// On a node that is not a collective.
 pub fn eval_collective_ranks<F: RopeForm>(
     node: &crate::subtile_ir::SubtileNode<F>,
     graph: &SubtileIR<F>,
@@ -1664,10 +1644,17 @@ pub fn eval_collective_ranks<F: RopeForm>(
                 parts[0].2 as usize,
                 cols.get() as usize,
             );
-            let sums = pairwise_tree(parts.into_iter().map(|p| p.0).collect());
-            sums.into_iter()
-                .enumerate()
-                .map(|(r, sum)| {
+            // The same flat left fold `eval_collective` states for the all-reduce: the first
+            // block the accumulator, every later one added to it in absolute rank order.
+            let mut blocks: Vec<Vec<f32>> = parts.into_iter().map(|p| p.0).collect();
+            let mut sum = blocks.swap_remove(0);
+            for block in &blocks {
+                for (mine, theirs) in sum.iter_mut().zip(block) {
+                    *mine += *theirs;
+                }
+            }
+            (0..ranks.len())
+                .map(|r| {
                     let origin = r * lc;
                     (0..rows)
                         .flat_map(|i| sum[i * whole + origin..i * whole + origin + lc].to_vec())
@@ -1682,7 +1669,7 @@ pub fn eval_collective_ranks<F: RopeForm>(
 /// Evaluate a sharded forward's local graph on every rank IN LOCKSTEP — the host reference for
 /// what the collectives mean. `sources(r)` is rank `r`'s source buffers (already sliced). Every
 /// non-collective node runs per rank through [`crate::subtile_ir::eval_node`]; an
-/// [`SubOp::AllReduce`] sums its operand over ranks as the pairwise tree and an
+/// [`SubOp::AllReduce`] sums its operand over ranks in absolute rank order and an
 /// [`SubOp::AllGather`] concatenates column blocks in rank order ([`eval_collective`]), both
 /// writing the same bytes on every rank, and a [`SubOp::ReduceScatter`] leaves rank `r` its
 /// column block `r` of the tree sum ([`eval_collective_ranks`]) — a collective writes what it
@@ -1897,7 +1884,8 @@ mod tests {
 
     /// A tensor-parallel forward computes the same function, under every settle: every rank's
     /// result equals the unsharded forward's, to f32 reassociation — and every rank's result is
-    /// BIT-IDENTICAL to every other's, because the settle sums the same pairwise tree everywhere.
+    /// BIT-IDENTICAL to every other's: the all-reduce folds the same blocks in the same absolute
+    /// rank order everywhere, and the scatter-gather's gather restores every rank the same bytes.
     fn sharded_equals_unsharded<T: World>() {
         let input = one_layer_input();
         let full = sources_of(&input);
@@ -2057,11 +2045,13 @@ mod tests {
         ));
     }
 
-    /// ⭐ THE LATTICE'S BIT LAW: an all-gather of a reduce-scatter IS the all-reduce, bit for
-    /// bit — the same pairwise tree over the FULL operand ([`pairwise_tree`]), the same rank
-    /// order, the gather restoring exactly what the scatter split. Random partials, every typed
-    /// world.
-    fn a_reduce_scatter_then_all_gather_is_the_all_reduce_bit_for_bit<T: World>() {
+    /// ⭐ THE LATTICE'S SETTLE LAW: an all-gather of a reduce-scatter IS the all-reduce — ONE
+    /// stated order over the same sums. Both collectives fold FLAT in absolute rank order
+    /// ([`eval_collective`], [`eval_collective_ranks`]), so the bits are equal at EVERY world,
+    /// not merely within f32 reassociation: the bit law is what makes the two settles
+    /// interchangeable. Both programs stay BIT-IDENTICAL across ranks (asserted exactly below).
+    /// Random partials, every typed world.
+    fn a_reduce_scatter_then_all_gather_is_the_all_reduce<T: World>() {
         let (rows, cols) = (4u32, 4096u32);
         let lc = ColBlock::split::<T>(cols, SplitGranule::of::<64>()).unwrap();
         let input = |ops: Vec<OpDesc>, result: usize| LoweringInput {
@@ -2115,7 +2105,10 @@ mod tests {
             .zip(b)
             .filter(|(x, y)| x.to_bits() != y.to_bits())
             .count();
-        assert_eq!(differing, 0, "AG(RS(x)) is not AR(x) bit for bit");
+        assert_eq!(
+            differing, 0,
+            "AG(RS(x)) is AR(x): one flat fold in absolute rank order, both collectives"
+        );
         for r in 1..T::RANKS as usize {
             assert_eq!(
                 &ar_out[r][ar.result.index()],
@@ -2132,17 +2125,17 @@ mod tests {
 
     #[test]
     fn two_ranks_reduce_scatter_then_all_gather_is_the_all_reduce() {
-        a_reduce_scatter_then_all_gather_is_the_all_reduce_bit_for_bit::<TpWorld<2>>();
+        a_reduce_scatter_then_all_gather_is_the_all_reduce::<TpWorld<2>>();
     }
 
     #[test]
     fn four_ranks_reduce_scatter_then_all_gather_is_the_all_reduce() {
-        a_reduce_scatter_then_all_gather_is_the_all_reduce_bit_for_bit::<TpWorld<4>>();
+        a_reduce_scatter_then_all_gather_is_the_all_reduce::<TpWorld<4>>();
     }
 
     #[test]
     fn eight_ranks_reduce_scatter_then_all_gather_is_the_all_reduce() {
-        a_reduce_scatter_then_all_gather_is_the_all_reduce_bit_for_bit::<TpWorld<8>>();
+        a_reduce_scatter_then_all_gather_is_the_all_reduce::<TpWorld<8>>();
     }
 
     /// The tied-embedding decode step: a decode layer under a final norm and a vocabulary

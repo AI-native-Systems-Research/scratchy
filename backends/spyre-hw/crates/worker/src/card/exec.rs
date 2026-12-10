@@ -19,7 +19,7 @@ use crate::spyre_worker::*;
 ///     query rows of ONE `predict_perrow` (sub-batched at mq when B>mq) — the CB
 ///     win. Each row attends only its own request's blocks (PROVEN: per-row
 ///     block_table honored; rows don't cross-contaminate).
-impl SpyreWorker {
+impl<R: SessionRole> SpyreWorker<R> {
     /// ⭐ #32 (c4) — THE DRAIN'S ONE POP: collect one in-flight step and own its whole
     /// bookkeeping. The same body runs for every caller — the knock (`drain_ready`), the
     /// in-call drain of a driver with no drain door, and the entry-drain that empties the
@@ -28,7 +28,7 @@ impl SpyreWorker {
     /// error, so a parked resolver can never hang.
     pub(crate) fn drain_one(
         queued: QueuedStep,
-        model: &mut Loaded,
+        model: &mut Loaded<R>,
         requests: &HashMap<RequestId, ReqState>,
         input_batch: &mut scratchy_serving_engine::input_batch::InputBatch,
         scratch: &mut DrainScratch,

@@ -20,8 +20,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use flex_rs::iommu::PfIommuMapper;
-use flex_rs::pinned_host::{CardPin, HostMapping, PinnedHost};
+use flex_rs::pinned_host::{HostMapping, PinIova, PinnedHost};
 use ktir_superdsc::collective::{PerRank, Tp};
 use scratchy_target_spyre::host_buf::HostBuf;
 
@@ -53,31 +52,45 @@ unsafe impl HostMapping for HostPages {
     }
 }
 
-/// A host buffer pinned on one card.
-pub type CardPinned<'a> = PinnedHost<HostPages, CardPin<'a>>;
+/// A host buffer pinned on one card — the pin's iova stated by its own mapping
+/// ([`PinIova`]), whatever role's container made it. The readback ring's slot.
+pub type CardPinned<'a> = PinnedHost<HostPages, Box<dyn PinIova + Send + Sync + 'a>>;
 
-/// A host buffer pinned on every card of world `T`.
-pub type WorldPinned<'a, T> = PinnedHost<HostPages, PerRank<T, CardPin<'a>>>;
+/// A host buffer pinned on every card of world `T` — the step stage's slot.
+pub type WorldPinned<'a, T> =
+    PinnedHost<HostPages, PerRank<T, Box<dyn PinIova + Send + Sync + 'a>>>;
 
-/// A zero-filled buffer of `len` bytes, pinned on the card `mapper` maps for.
-pub fn card_pinned<'a>(
-    len: NonZeroUsize,
-    mapper: &Arc<PfIommuMapper<'a>>,
-) -> Result<CardPinned<'a>, HwError> {
-    let buf = HostBuf::zeroed(len.get()).map_err(HwError::HostBuf)?;
-    CardPinned::on_card(HostPages(buf), mapper).map_err(HwError::HostPin)
+/// ⭐ A CARD'S SOURCE OF PINS — a cheap clonable handle that pins a whole host mapping on
+/// its card, stating the iova the mapping gives each byte (the PF's one IOMMU mapper; a VF's
+/// feeder, the card behind its lock). [`CardSurface::pin_source`](crate::runtime::CardSurface::pin_source)
+/// hands it out; the ring's slot, the stage's slot, and the selftest's pack all pin through
+/// it — the bytes and their iova derive from one value, whatever container mapped them.
+pub trait PinSource<'a>: Send + Sync + 'a {
+    /// Pin `buf`'s whole mapping on this source's card. The pin is shareable by every card's
+    /// submit thread (a stage's slot is `Sync`) while the mapping it holds stays linear.
+    fn pin(&self, buf: &HostPages) -> Result<Box<dyn PinIova + Send + Sync + 'a>, HwError>;
 }
 
-/// A zero-filled buffer of `len` bytes, pinned on every rank's card (`mappers`, rank by rank).
+/// A zero-filled buffer of `len` bytes, pinned on the card `pins` maps for.
+pub fn card_pinned<'a>(
+    len: NonZeroUsize,
+    pins: &Arc<dyn PinSource<'a> + 'a>,
+) -> Result<CardPinned<'a>, HwError> {
+    PinnedHost::new(
+        HostPages(HostBuf::zeroed(len.get()).map_err(HwError::HostBuf)?),
+        |b| pins.pin(b),
+    )
+}
+
+/// A zero-filled buffer of `len` bytes, pinned on every rank's card (`pins`, rank by rank).
 pub fn world_pinned<'a, T: Tp>(
     len: NonZeroUsize,
-    mappers: &PerRank<T, Arc<PfIommuMapper<'a>>>,
+    pins: &PerRank<T, Arc<dyn PinSource<'a> + 'a>>,
 ) -> Result<WorldPinned<'a, T>, HwError> {
-    let buf = HostBuf::zeroed(len.get()).map_err(HwError::HostBuf)?;
-    WorldPinned::new(HostPages(buf), |b| {
-        PerRank::try_from_fn(|r| CardPin::of(mappers.get(r), b))
-    })
-    .map_err(HwError::HostPin)
+    PinnedHost::new(
+        HostPages(HostBuf::zeroed(len.get()).map_err(HwError::HostBuf)?),
+        |b| PerRank::try_from_fn(|r| pins.get(r).pin(b)),
+    )
 }
 
 /// ⭐ THE LEADING BYTES OF A HOST MAPPING, FOR A TRANSFER TO READ — a [`HostBuf`]'s first `len`

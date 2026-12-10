@@ -73,7 +73,7 @@ pub fn group_steps<T: Tp>(
 
 /// THE CB PIPELINE OF A BUNDLE — the groups `session` plays ([`plays_on`]), each as its
 /// [`group_steps`], in launch order. Each consume sends once to and waits once on each of its
-/// exchange's peers, and the write-done counter returns to where it started after every replay of
+/// peers, and the write-done counter returns to where it started after every replay of
 /// the bundle.
 pub fn cb_pipeline<'g, T: Tp>(
     groups: &'g [crate::LaunchGroup<'_, T>],
@@ -95,8 +95,9 @@ pub fn cb_pipeline<'g, T: Tp>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TpSend<T: Tp> {
     /// The consume these sends are for — the one statement of every peer's fragment
-    /// ([`TpConsume::send_fragment`]: the one fragment for every exchange but a scatter, each
-    /// peer's own column block for a scatter, every peer's the same size by the even-split law).
+    /// ([`TpConsume::send_fragment`]: the one fragment for every kind but a reduce-scatter, each
+    /// peer's own column block for a reduce-scatter, every peer's the same size by the even-split
+    /// law).
     pub consume: TpConsume<T>,
     /// The program segment the operand lives in.
     pub source_segment: u8,
@@ -345,56 +346,17 @@ mod tests {
         }
     }
 
-    fn consume_at<T: Tp>(me: Rank<T>, cut: usize) -> TpConsume<T> {
+    fn consume_at<T: Tp>(kind: CollectiveKind, me: Rank<T>, cut: usize) -> TpConsume<T> {
         TpConsume {
+            kind,
             operand: crate::PlaceId::Act(7),
             fragment: frag(),
+            // Inert for the kinds these tests walk: only a scatter's sends read the block
+            // ([`TpConsume::send_fragment`]).
+            block: frag(),
             plays_at: me,
             cut: WindowCut::of_collective(cut),
-            exchange: Exchange::EveryPeer,
         }
-    }
-
-    /// An all-reduce round's consume group, at every power-of-two world: a rank sends to and waits
-    /// on its round's partner alone, then launches; over the rounds the partners are distinct, and
-    /// the write-done ledger closes.
-    #[test]
-    fn a_pairwise_round_sends_to_and_waits_on_its_partner_alone() {
-        fn check<T: Tp>() {
-            for me in ranks::<T>() {
-                let mut groups = Vec::new();
-                for round in pairwise_rounds::<T>() {
-                    groups.push(consume_group(TpConsume {
-                        exchange: Exchange::Pairwise(round),
-                        ..consume_at(me, 0)
-                    }));
-                }
-                let mut want = Vec::new();
-                for (group, round) in pairwise_rounds::<T>().enumerate() {
-                    let consume = groups[group].kv.tp.unwrap();
-                    let partner = me.partner(round);
-                    want.push(CbStep::Send {
-                        group,
-                        consume,
-                        to: partner,
-                    });
-                    want.push(CbStep::Wait {
-                        group,
-                        consume,
-                        from: partner,
-                    });
-                    want.push(CbStep::Launch { group });
-                }
-                let steps: Vec<CbStep<T>> = cb_pipeline(&groups, me).collect();
-                assert_eq!(steps, want, "rank {} of {}", me.get(), T::RANKS);
-                assert_eq!(wdone_balance(cb_pipeline(&groups, me)), 0);
-            }
-        }
-        check::<TpWorld<1>>();
-        check::<TpWorld<2>>();
-        check::<TpWorld<4>>();
-        check::<TpWorld<8>>();
-        check::<WidestWorld>();
     }
 
     /// The pipeline law, at every world width: a rank plays its own consume group — a send to
@@ -405,12 +367,16 @@ mod tests {
         fn check<T: Tp>() {
             let ranks: Vec<Rank<T>> = ranks::<T>().collect();
             let mut groups = vec![crate::LaunchGroup::default()];
-            groups.extend(ranks.iter().map(|&r| consume_group(consume_at(r, 0))));
+            groups.extend(
+                ranks
+                    .iter()
+                    .map(|&r| consume_group(consume_at(CollectiveKind::AllReduce, r, 0))),
+            );
             groups.push(crate::LaunchGroup::default());
             let last = groups.len() - 1;
             for (i, &me) in ranks.iter().enumerate() {
                 let mine = 1 + i;
-                let consume = consume_at(me, 0);
+                let consume = consume_at(CollectiveKind::AllReduce, me, 0);
                 let mut want = vec![CbStep::Launch { group: 0 }];
                 want.extend(me.peers().map(|to| CbStep::Send {
                     group: mine,
@@ -443,7 +409,7 @@ mod tests {
     fn a_consume_reads_the_window_unshifted_and_unbanked() {
         let plain = crate::KvShifts::<TpWorld<4>>::default();
         let me = Rank::<TpWorld<4>>::of::<1>();
-        let consuming = consume_group(consume_at(me, 0)).kv;
+        let consuming = consume_group(consume_at(CollectiveKind::AllReduce, me, 0)).kv;
         assert_eq!(plain.weight_slot(4096, 2), (4096, 2));
         assert_eq!(consuming.weight_slot(4096, 2), (0, 0));
     }
@@ -503,7 +469,7 @@ mod tests {
                     let cut = WindowCut::of_collective(k);
                     let consume = TpConsume {
                         fragment,
-                        ..consume_at(me, k)
+                        ..consume_at(CollectiveKind::AllReduce, me, k)
                     };
                     assert_eq!(
                         TpSend::resolve(&places, consume).unwrap(),
@@ -551,11 +517,12 @@ mod tests {
         // Rank 0's block: 4096 cols / W = 4 → 16 sticks, the operand's rows.
         let block = Fragment::baked(0, 16, 512);
         let consume = TpConsume {
+            kind: CollectiveKind::ReduceScatter,
             operand: crate::PlaceId::Act(7),
             fragment: f,
+            block,
             plays_at: me,
             cut: WindowCut::of_collective(0),
-            exchange: Exchange::Scatter { block },
         };
         let send = TpSend::resolve(&places, consume).unwrap();
         for p in ranks::<W4>() {
@@ -598,10 +565,10 @@ mod tests {
         let operand = placed(crate::PlaceId::Act(7), 0, 0, frag().bytes().get());
         let places = layout(with(window_of::<W4>(block), operand));
         let groups = [
-            consume_group(consume_at(me, 0)),
+            consume_group(consume_at(CollectiveKind::AllReduce, me, 0)),
             crate::LaunchGroup::<W4>::default(),
-            consume_group(consume_at(me, 1)),
-            consume_group(consume_at(me, 2)),
+            consume_group(consume_at(CollectiveKind::AllReduce, me, 1)),
+            consume_group(consume_at(CollectiveKind::AllReduce, me, 2)),
         ];
         let landed: Vec<(usize, u64)> = sends(&places, &groups)
             .unwrap()
@@ -626,7 +593,7 @@ mod tests {
         let cap = WireBytes::CAP.get();
         let cut = WindowCut::of_collective(1);
         let send = TpSend::<W2> {
-            consume: consume_at(Rank::<W2>::of::<0>(), 1),
+            consume: consume_at(CollectiveKind::AllReduce, Rank::<W2>::of::<0>(), 1),
             source_segment: 0,
             source_offset: 8192,
             window_offset: 1 << 30,
@@ -667,7 +634,7 @@ mod tests {
     #[test]
     fn an_unplaced_send_refuses_by_name() {
         type W2 = TpWorld<2>;
-        let consume = consume_at(Rank::<W2>::of::<0>(), 0);
+        let consume = consume_at(CollectiveKind::AllReduce, Rank::<W2>::of::<0>(), 0);
         let whole = frag().bytes().get();
         let window = || window_of::<W2>(WireBytes::CAP.get());
         let operand = || placed(crate::PlaceId::Act(7), 0, 0, whole);

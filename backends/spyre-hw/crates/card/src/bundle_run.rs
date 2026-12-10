@@ -284,8 +284,8 @@ impl Payload {
 /// the rule here would be a copy of it to drift from. SHORT IS LEGITIMATE for a raw bind where it
 /// is not for an fp16 one (a pmask's one broadcast row, the index table's one pass block), so this
 /// does NOT demand the exact size the fp16 arm does.
-fn place_input<'b, T: ktir_superdsc::collective::Tp>(
-    exec: &crate::superdsc_exec::Executor<'_, '_, T>,
+fn place_input<'b, 'a, T: ktir_superdsc::collective::Tp, R: crate::runtime::CardSurface<'a, T>>(
+    exec: &crate::superdsc_exec::Executor<'a, '_, T, R>,
     tid: u32,
     bytes: &'b [u8],
     raw: bool,
@@ -331,24 +331,102 @@ pub fn run(dir: &Path, input: &[String], output: &[String]) -> Result<()> {
     let table =
         crate::runtime::CardTable::enumerate().map_err(|e| anyhow!("Spyre card table: {e}"))?;
     let world = crate::runtime::WorldCards::<Alone>::claim(&table).map_err(|e| anyhow!("{e}"))?;
+    // The parse needs no card — it runs before the scope so the card's span is the launch
+    // alone, the same shape [`run_vf`] states for its open.
+    let parsed = parse_bundle(dir, input, output)?;
     std::thread::scope(|scope| {
         let card = world
             .build_all(scope)
             .map_err(|e| anyhow!("{e}"))?
             .into_first();
-        run_loaded(dir, input, output, &card)
+        launch_parsed(&parsed, &card)
     })
 }
 
-/// The run's body over its card — everything [`run`] does once the card's runtime is built: the
-/// parse of the producer's launch map and the inputs, the executor's load, staging, launches
-/// and read-backs.
-fn run_loaded(
-    dir: &Path,
-    input: &[String],
-    output: &[String],
-    card: &crate::runtime::CardRuntime<'_, Alone>,
-) -> Result<()> {
+/// ⭐ THE PARSE PHASE — everything a launch of EITHER ROLE reads off the command line and
+/// the bundle directory, as one value: the placements map, the leaked `&'static` code, and
+/// the caller's bindings. The VF leg ([`run_vf`]) needs the parse BEFORE any runtime exists
+/// (its regions are sized from the plan the code states, B9), so the parse is its own door
+/// and the launch phase ([`launch_parsed`]) consumes this value — one statement of what a
+/// bundle says, shared by both roles.
+struct ParsedBundle {
+    pf: PlacementsFile,
+    code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, Alone>,
+    sticks: BTreeMap<u32, u64>,
+    raws: std::collections::BTreeSet<u32>,
+    inputs: BTreeMap<u32, Payload>,
+    synth_out: Vec<(String, Option<u64>, String)>,
+    outputs: BTreeMap<u32, String>,
+    raw_outs: std::collections::BTreeMap<u32, String>,
+    out_ids: Vec<u32>,
+}
+
+impl ParsedBundle {
+    // ⛔⛔⛔ REFUSED, NOT ASSUMED ROW-MAJOR. A tensor spanning more than one 64-lane stick is
+    // addressed STICK-MAJOR by the descriptors (see `dev_order`), and binding or reading it
+    // row-major returns a fluent, plausible, WRONG answer — measured 0.0193 within_2pct on
+    // rmsnorm_granite, with only the `(r, r)` diagonal tiles exact and nothing zeroed to give it
+    // away. So the row count is STATED per tensor and a tensor wide enough for the question to
+    // matter must state it. `stick:tN=1` is the identity, and saying it out loud is the point.
+    fn layout_of(&self, tid: u32, size: u64, what: &str) -> Result<Option<(usize, usize)>> {
+        let elems = size / 2;
+        match self.sticks.get(&tid) {
+            Some(&rows) => {
+                // `is_multiple_of` rather than `%`, and not only because clippy says so: it is TOTAL
+                // where `%` is not. `stick:t0=0` parses, `rows > elems` does not catch it, and
+                // `elems % 0` is a divide-by-zero PANIC where this refuses by name — `0` is a
+                // multiple of nothing but `0`, so a non-empty placement bails with the message below.
+                if rows > elems || !elems.is_multiple_of(rows) {
+                    bail!(
+                        "stick:t{tid}={rows}: the placement holds {elems} fp16 elements, which do \
+                         not divide into {rows} rows"
+                    );
+                }
+                let cols = elems / rows;
+                if rows > 1 && !cols.is_multiple_of(FP16_ELEMS_PER_STICK as u64) {
+                    bail!(
+                        "stick:t{tid}={rows}: {cols} columns is not a whole number of \
+                         {FP16_ELEMS_PER_STICK}-lane sticks, so the stick-major map would leave holes \
+                         it cannot fill"
+                    );
+                }
+                Ok((rows > 1).then_some((rows as usize, cols as usize)))
+            }
+            None if elems > FP16_ELEMS_PER_STICK as u64 => bail!(
+                "t{tid} ({what}) spans {elems} fp16 elements — more than one \
+                 {FP16_ELEMS_PER_STICK}-lane stick — and no \
+                 `stick:t{tid}=<rows>` states the row count the descriptors address it with. The device \
+                 layout is stick-major, (c/{FP16_ELEMS_PER_STICK})·rows·{STICK_BYTES} + \
+                 r·{STICK_BYTES} + (c%{FP16_ELEMS_PER_STICK})·2, so binding this row-major \
+                 would return a wrong answer that looks right: MEASURED 0.0193 within_2pct on \
+                 rmsnorm_granite, exactly the (r, r) diagonal tiles correct. Pass `stick:t{tid}=1` if \
+                 the tensor really is one row — that map is the identity."
+            ),
+            None => Ok(None),
+        }
+    }
+
+    // WHICH TENSORS ARE WEIGHTS IS THE LAYOUT'S CALL, NOT A TID RANGE. This used to key off
+    // `tid >= RESERVED_TID_FLOOR` alone, which silently mis-sorted a REAL weight: an rmsnorm gamma is
+    // a plain kernel argument (`t1`) and so took the source path, while the layout had placed it in
+    // `SegRole::Weight`. A weight segment is REPLICATED to every core and an activation segment is
+    // PARTITIONED across them, so a row-invariant operand bound as a source has each core reading its
+    // own slice — measured on card as core k fetching `gamma[k·128 … (k+1)·128)`, with every other
+    // stage of the norm exact. Reading the role off `placements.json` keeps the launcher and the
+    // layout saying the same thing by construction.
+    fn is_weight(&self, tid: u32) -> bool {
+        tid >= RESERVED_TID_FLOOR
+            || self
+                .pf
+                .places
+                .iter()
+                .any(|p| p.tid == tid && p.role == "Weight")
+    }
+}
+
+/// The parse — [`run`]'s own body up to the executor, unchanged, returning the value the
+/// launch phase and the VF leg both consume.
+fn parse_bundle(dir: &Path, input: &[String], output: &[String]) -> Result<ParsedBundle> {
     // ── The producer's launch map ──
     let pf: PlacementsFile = serde_json::from_str(
         &std::fs::read_to_string(dir.join("placements.json")).with_context(|| {
@@ -704,51 +782,36 @@ fn run_loaded(
             );
         }
     }
+    Ok(ParsedBundle {
+        pf,
+        code,
+        sticks,
+        raws,
+        inputs,
+        synth_out,
+        outputs,
+        raw_outs,
+        out_ids,
+    })
+}
 
-    // ⛔⛔⛔ REFUSED, NOT ASSUMED ROW-MAJOR. A tensor spanning more than one 64-lane stick is
-    // addressed STICK-MAJOR by the descriptors (see `dev_order`), and binding or reading it
-    // row-major returns a fluent, plausible, WRONG answer — measured 0.0193 within_2pct on
-    // rmsnorm_granite, with only the `(r, r)` diagonal tiles exact and nothing zeroed to give it
-    // away. So the row count is STATED per tensor and a tensor wide enough for the question to
-    // matter must state it. `stick:tN=1` is the identity, and saying it out loud is the point.
-    let layout_of = |tid: u32, size: u64, what: &str| -> Result<Option<(usize, usize)>> {
-        let elems = size / 2;
-        match sticks.get(&tid) {
-            Some(&rows) => {
-                // `is_multiple_of` rather than `%`, and not only because clippy says so: it is TOTAL
-                // where `%` is not. `stick:t0=0` parses, `rows > elems` does not catch it, and
-                // `elems % 0` is a divide-by-zero PANIC where this refuses by name — `0` is a
-                // multiple of nothing but `0`, so a non-empty placement bails with the message below.
-                if rows > elems || !elems.is_multiple_of(rows) {
-                    bail!(
-                        "stick:t{tid}={rows}: the placement holds {elems} fp16 elements, which do \
-                         not divide into {rows} rows"
-                    );
-                }
-                let cols = elems / rows;
-                if rows > 1 && !cols.is_multiple_of(FP16_ELEMS_PER_STICK as u64) {
-                    bail!(
-                        "stick:t{tid}={rows}: {cols} columns is not a whole number of \
-                         {FP16_ELEMS_PER_STICK}-lane sticks, so the stick-major map would leave holes \
-                         it cannot fill"
-                    );
-                }
-                Ok((rows > 1).then_some((rows as usize, cols as usize)))
-            }
-            None if elems > FP16_ELEMS_PER_STICK as u64 => bail!(
-                "t{tid} ({what}) spans {elems} fp16 elements — more than one \
-                 {FP16_ELEMS_PER_STICK}-lane stick — and no \
-                 `stick:t{tid}=<rows>` states the row count the descriptors address it with. The device \
-                 layout is stick-major, (c/{FP16_ELEMS_PER_STICK})·rows·{STICK_BYTES} + \
-                 r·{STICK_BYTES} + (c%{FP16_ELEMS_PER_STICK})·2, so binding this row-major \
-                 would return a wrong answer that looks right: MEASURED 0.0193 within_2pct on \
-                 rmsnorm_granite, exactly the (r, r) diagonal tiles correct. Pass `stick:t{tid}=1` if \
-                 the tensor really is one row — that map is the identity."
-            ),
-            None => Ok(None),
-        }
-    };
-
+/// ⭐ THE LAUNCH PHASE — the run's body over its card, generic over the runtime role
+/// ([`crate::runtime::CardSurface`]) so the PF leg ([`run`]) and the VF leg ([`run_vf`])
+/// run this SAME body: the executor's load, staging, launches and read-backs. The locals
+/// below re-bind the parse's fields by reference so the body is the one that ran before
+/// the parse/launch split, unchanged — every door it names is role-generic.
+fn launch_parsed<'a, R: crate::runtime::CardSurface<'a, Alone>>(
+    parsed: &ParsedBundle,
+    card: &R,
+) -> Result<()> {
+    let pf = &parsed.pf;
+    let code = parsed.code;
+    let raws = &parsed.raws;
+    let inputs = &parsed.inputs;
+    let synth_out = &parsed.synth_out;
+    let outputs = &parsed.outputs;
+    let raw_outs = &parsed.raw_outs;
+    let out_ids = &parsed.out_ids;
     let mut exec = crate::superdsc_exec::Executor::load(
         card,
         code,
@@ -792,20 +855,9 @@ fn run_loaded(
         }
     }
     println!("  <- shadows before stage_weights");
-    // WHICH TENSORS ARE WEIGHTS IS THE LAYOUT'S CALL, NOT A TID RANGE. This used to key off
-    // `tid >= RESERVED_TID_FLOOR` alone, which silently mis-sorted a REAL weight: an rmsnorm gamma is
-    // a plain kernel argument (`t1`) and so took the source path, while the layout had placed it in
-    // `SegRole::Weight`. A weight segment is REPLICATED to every core and an activation segment is
-    // PARTITIONED across them, so a row-invariant operand bound as a source has each core reading its
-    // own slice — measured on card as core k fetching `gamma[k·128 … (k+1)·128)`, with every other
-    // stage of the norm exact. Reading the role off `placements.json` keeps the launcher and the
-    // layout saying the same thing by construction.
-    let is_weight = |tid: u32| -> bool {
-        tid >= RESERVED_TID_FLOOR || pf.places.iter().any(|p| p.tid == tid && p.role == "Weight")
-    };
     // The producer's reserved device constants AND the layout's weights: staged once, bound before
     // prepare.
-    for (tid, payload) in inputs.iter().filter(|(t, _)| is_weight(**t)) {
+    for (tid, payload) in inputs.iter().filter(|(t, _)| parsed.is_weight(**t)) {
         let bytes = payload.bytes(*tid)?;
         let want = pf
             .places
@@ -835,7 +887,7 @@ fn run_loaded(
                 bytes.len()
             );
         }
-        let bytes = match layout_of(*tid, want, "weight")? {
+        let bytes = match parsed.layout_of(*tid, want, "weight")? {
             Some((rows, cols)) => restick(&bytes, rows, cols, true),
             None => bytes,
         };
@@ -891,7 +943,7 @@ fn run_loaded(
     let weight_segs: std::collections::BTreeSet<_> = pf
         .places
         .iter()
-        .filter(|p| p.role == "Weight" || is_weight(p.tid))
+        .filter(|p| p.role == "Weight" || parsed.is_weight(p.tid))
         .map(|p| p.segment)
         .collect();
     // ⭐ AND THE SEGMENTS ONLY A SYNTHETIC NAMES. A lowering bump-allocates its intermediates into
@@ -921,7 +973,7 @@ fn run_loaded(
     // not). The run's inputs are one step, measured here and packed and sent by `run_prefix_only`,
     // which owns the pack through its stream's wait.
     let mut sources: Vec<(u32, Vec<u8>, bool, String)> = Vec::new();
-    for (tid, payload) in inputs.iter().filter(|(t, _)| !is_weight(**t)) {
+    for (tid, payload) in inputs.iter().filter(|(t, _)| !parsed.is_weight(**t)) {
         let bytes = payload.bytes(*tid)?;
         let want = pf
             .places
@@ -942,7 +994,7 @@ fn run_loaded(
                 bytes.len()
             );
         }
-        let bytes = match layout_of(*tid, want, "input")? {
+        let bytes = match parsed.layout_of(*tid, want, "input")? {
             Some((rows, cols)) => restick(&bytes, rows, cols, true),
             None => bytes,
         };
@@ -963,7 +1015,7 @@ fn run_loaded(
     // producer's `placements.json` now lists every synthetic with its segment and offset — so a
     // `--output synth:<name>=<path>` reads one straight out of its segment and the host can compare it
     // against torch stage by stage.
-    for (name, rows, path) in &synth_out {
+    for (name, rows, path) in synth_out {
         let Some(sy) = pf.synth.iter().find(|s| &s.name == name) else {
             bail!("--output synth:{name}: no such synthetic in placements.json");
         };
@@ -1026,7 +1078,7 @@ fn run_loaded(
         println!("read synth {name} -> {path} ({} B)", ieee.len());
     }
 
-    for (tid, path) in &outputs {
+    for (tid, path) in outputs {
         let p = pf
             .places
             .iter()
@@ -1036,7 +1088,7 @@ fn run_loaded(
             ktir_superdsc::place::PlaceId::Act(*tid),
             (p.size / 2) as usize,
         )?;
-        let bytes = match layout_of(*tid, p.size, "output")? {
+        let bytes = match parsed.layout_of(*tid, p.size, "output")? {
             Some((rows, cols)) => restick(&bytes, rows, cols, false),
             None => bytes,
         };
@@ -1047,7 +1099,7 @@ fn run_loaded(
     // raw ("raw sen-fp16 bytes, NO conversion" — its own doc); the placement's own (offset, size)
     // names this tensor's window inside it, the same coordinates every other read in this file
     // resolves through, so the slice cannot disagree with where the descriptors wrote.
-    for (tid, path) in &raw_outs {
+    for (tid, path) in raw_outs {
         let p = pf
             .places
             .iter()
@@ -1081,4 +1133,38 @@ fn run_loaded(
         );
     }
     Ok(())
+}
+
+/// ⭐ THE VF LEG — the same parse and the same launch body over ONE OPEN VF: the plan is
+/// stated from the code before any runtime exists (B9 — `LaunchLists` from the code alone,
+/// [`crate::plan::DevicePlan`] from the lists), the VF's regions are opened and sized from
+/// it, and the runtime is built over them inside the run's own scope (the feeder thread
+/// rides it, ended by the runtime's drop). The world of the lone run is `Alone`'s own —
+/// one rank, one VF — so the role's one open statement (`open_world_vfs`) is consumed at
+/// its width here.
+pub fn run_vf(dir: &Path, input: &[String], output: &[String]) -> Result<()> {
+    let parsed = parse_bundle(dir, input, output)?;
+    // A lone session owns every segment: nothing is borrowed.
+    let seg_borrowed = [false; scratchy_target_spyre::bundle_code::NUM_SEGMENTS];
+    let lists = crate::superdsc_exec::LaunchLists::of(parsed.code, None)
+        .map_err(|e| anyhow!("launch lists: {e}"))?;
+    let plan = crate::plan::DevicePlan::of(parsed.code, &lists, &seg_borrowed)
+        .map_err(|e| anyhow!("device plan: {e}"))?;
+    // The whole plan-independent bring-up — scan, token, CPUs, open — is the role's ONE
+    // statement (`open_world_vfs`), shared with the worker's bring-up thread, at the lone
+    // run's own width: one rank, one VF.
+    let opened = crate::vf::open_world_vfs::<1>().map_err(|e| anyhow!("VF bring-up: {e}"))?;
+    let crate::vf::VfOpened { cards, cpus } = opened;
+    let mut card = *cards.into_first();
+    let cpus = cpus.into_first();
+    // The regions' grants ride the runtime (whose `halt` would return them); the
+    // lone run's card is a local, so its own drop — the goodbye exchange —
+    // closes the context when this run ends.
+    let (regions, grants, pool) =
+        crate::vf::open_regions(&mut card, &[plan]).map_err(|e| anyhow!("VF regions: {e}"))?;
+    std::thread::scope(|scope| {
+        let rt = crate::vf::VfRuntime::new(0, &mut card, &regions, grants, pool, cpus, scope)
+            .map_err(|e| anyhow!("VF runtime: {e}"))?;
+        launch_parsed(&parsed, &rt)
+    })
 }
