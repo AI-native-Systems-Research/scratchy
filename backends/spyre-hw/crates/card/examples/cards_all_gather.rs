@@ -455,7 +455,7 @@ fn exchange(cards: &[CardRuntime<'_>], n: usize, mode: Mode) -> Result<()> {
                     .filter(|&from| from != me)
                     .flat_map(|from| {
                         (0..MSGS).map(move |m| BatchedCb::Wait {
-                            sids: vec![Mode::sid(from, m)],
+                            sid: Mode::sid(from, m),
                         })
                     })
                     .collect()
