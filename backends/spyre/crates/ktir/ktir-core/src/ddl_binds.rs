@@ -679,7 +679,7 @@ pub fn topk_slots(candidates: u32, k: u32, word_bytes: u64) -> Option<u32> {
 /// The most slots one core of a `topk.ddl` ring holds, AS THIS CRATE STAGES IT: 1. The emitter pins
 /// the template's datastage minimum on the k dim at ONE slot (the vendor pair fixtures' per-core
 /// geometry, `emit_sdsc_tiled`'s datastage law), so a core holding more runs past its staging.
-/// MEASURED on the card (nickm3, 2026-12-03): the pair at 8 slots on a ring of 8 and the by-index
+/// MEASURED on the card (2026-12-03): the pair at 8 slots on a ring of 8 and the by-index
 /// keep at 8 on 8 are element-exact; the pair at 8 on a ring of 2 (4 a core) and at 64 on 8 (8 a
 /// core) return slot 0 alone right (`topk_probe 64 8`, `topk_probe 128 64`, `keep_probe`).
 /// torch-spyre runs up to 4 a core (`TOPK_MAX_K_PER_CORE`, `work_division_constraints.py:774`)
@@ -702,7 +702,7 @@ pub fn topk_ring(slots: u32, cores: u32) -> Option<u32> {
 /// `e`'s block where it lies. `None` when the entries already hold the cores or `n`'s sticks have no
 /// such division.
 ///
-/// MEASURED on the card (nickm4, 2026-12-06, one gathered contraction 512 times in one launch):
+/// MEASURED on the card (2026-12-06, one gathered contraction 512 times in one launch):
 /// `[704, 2816]` blocks at 8 entries ~0.40 ms (8 cores), as 32 `[704, 704]` blocks ~0.27–0.30 ms.
 pub fn gathered_column_blocks(entries: u32, n: u32, word_bytes: u64) -> Option<u32> {
     let stick = stick_elems(word_bytes);
@@ -796,12 +796,12 @@ impl DeviceGen for Gen1 {
     }];
     /// GEN1'S ONE MEASURED KEEPER: the integer cast moves its fp32 input lane for lane — over a
     /// standard input it writes standard, over the widen's stagger it writes that stagger, both
-    /// element-exact (`convert_lanes_probe`, 0000:9f:00.0, 2026-12-03, `[2, 64]`).
+    /// element-exact (`convert_lanes_probe`, 2026-12-03, `[2, 64]`).
     const ARRANGEMENT_KEEPERS: &'static [ArrangementKeeper] = &[ArrangementKeeper {
         op: DeviceOp::Fp32ToInt32,
         keeps: ElementArrangement::Dl16ToFp32,
         citation: "fp32toint32 over dl16tofp32's output (convert_lanes_probe widen_int, \
-                   2026-12-03, 9f:00.0): the widen's stagger, element-exact",
+                   2026-12-03): the widen's stagger, element-exact",
     }];
     /// GEN1'S TABLE. Every row cites the gen1 vendor templates (read on the
     /// card pod, 2026-11-07) and line; an op gen1 does not bind is a row
@@ -1140,7 +1140,7 @@ impl DeviceGen for Gen1 {
         //    (ties keep the lower index, :217-229), and the by-index keep and mask over a scan's
         //    output. Bound at fp16 and fp32 (:35-38). The pair is admitted at fp16, the format the
         //    card measured it at: `torch.topk`'s order, element-exact (`topk_probe`,
-        //    0000:9f:00.0, 2026-12-03). The by-index pair and fp32 await a card cell of their own
+        //    2026-12-03). The by-index pair and fp32 await a card cell of their own
         //    (the fp32 `log` precedent).
         DeviceOpRow {
             op: DeviceOp::TopkIndex,
@@ -1162,7 +1162,7 @@ impl DeviceGen for Gen1 {
             admitted: &[DdlDf::Fp16],
             arrangement: ElementArrangement::Standard,
             citation: "topk.ddl:38 keepbyindex [%type_fp16, %type_fp32]; card: keep_probe \
-                       2026-12-03 (nickm3), fills 0 and -inf element-exact",
+                       2026-12-03, fills 0 and -inf element-exact",
         },
         DeviceOpRow {
             op: DeviceOp::MaskByIndex,

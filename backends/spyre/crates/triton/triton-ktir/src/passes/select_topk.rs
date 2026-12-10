@@ -3,7 +3,7 @@
 //!
 //! The device computes each row's `k` largest in one op pair (`topk.ddl`: `topkvalue`, `topkindex`),
 //! descending, ties to the LOWER index — `torch.topk`'s order, measured element-exact on the card
-//! (`topk_probe`, 0000:9f:00.0, 2026-12-03). Triton has no top-k with indices, so a kernel states
+//! (`topk_probe`, 2026-12-03). Triton has no top-k with indices, so a kernel states
 //! it as its rounds. Over `x [R, N]`, the lanes `L = arange(0, N)` and the slots `S = arange(0, K)`
 //! held as floats, with `taken` starting at zeros:
 //!

@@ -2096,7 +2096,7 @@ pub enum OpFunc {
     Where3,
     /// ⭐⭐⭐ `topkindex` / `topkvalue` — the vendor's fused top-k PAIR (`topk.ddl`), the k largest
     /// with slots DESCENDING (slot 0 = the max), ties keeping the LOWER index — `torch.topk`'s
-    /// order. MEASURED on the card (`topk_probe`, 0000:9f:00.0, 2026-12-03: `[64 candidates, 64
+    /// order. MEASURED on the card (`topk_probe`, 2026-12-03: `[64 candidates, 64
     /// tokens]`, 8 slots, four-way ties in every token, element-exact at every slot of every
     /// token) against the template the bake compiles (deeptools-rs `topk.ddl:217-229`, a stable
     /// insertion: an element equal to a slot stops below it).
