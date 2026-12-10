@@ -2,8 +2,9 @@
 # One FP8 model's concurrency x prompt-length matrix, scratchy against vLLM on ONE GPU (pod-side; run
 # through drive.sh, README.md):
 #   MODEL=27b|35b|gemma REPO_URL=… SHA=… [BASE=…] ./drive.sh scratchy-cuda-matrix-35b matrix.sh pins/qwen3.6-35b-a3b.txt [C:IN ...]
-#   1. the checkpoint at its pinned revision, its files checked against the pin's sha256s; vLLM's pip
-#      in the background, finished before the first server;
+#   1. the checkpoint at its pinned revision, its files checked against the pin's sha256s, and vLLM's
+#      tokenizer directory (models.sh's vllm_tokenizer); vLLM's pip in the background, finished
+#      before the first server;
 #   2. the `cuda` CLI built with nvcc at SHA (side B, the page's) and, when BASE is set, at BASE
 #      (side A) in a second worktree, each its own target dir;
 #   3. scratchy, a fresh server per repetition (A1, B1, A2, B2 with BASE; B1, B2 without), then vLLM
@@ -94,6 +95,7 @@ cat /results/matrix-gpu-bus.txt | tee -a /logs/exits.txt
 gpu_clean "pod start" || stop "GPU busy at pod start"
 vllm_pip_start
 ckpt_setup
+run vllm-tokenizer vllm_tokenizer || stop "vLLM's tokenizer directory"
 
 # ── build SHA (side B) and, with BASE, BASE (side A) in a second worktree ─
 clone_at "$SHA" "$BASE"

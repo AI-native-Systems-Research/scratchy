@@ -52,8 +52,20 @@ export MATRIX_IN="128 1024 $((CONTEXT - MATRIX_OUT))"
 # scratchy's worker caps it to what its build serves, and /server_info reports the cap.
 export MATRIX_SEQS=${MATRIX_CONC##* }
 MATRIX_SFLAGS=$(sflags "$MATRIX_SEQS"); export MATRIX_SFLAGS
-# The matrix's vLLM: one MATRIX_OUT of headroom over CONTEXT, as its server can add a token to a prompt.
-MATRIX_VFLAGS=$(vflags $((CONTEXT + MATRIX_OUT))); export MATRIX_VFLAGS
+# vLLM's tokenizer in the matrix: the checkpoint's own tokenizer.json, as scratchy's server and its
+# bench client use, for every model. The class a checkpoint's tokenizer_config.json names can
+# rebuild it with a split pattern of its own (transformers' Qwen2Tokenizer splits words at combining
+# marks: ~5% more tokens a random prompt, #1660). VLLM_TOKENIZER is a copy of the checkpoint's files
+# but its weights, whose tokenizer_config.json names TOKENIZER_CLASS, which loads tokenizer.json as
+# written. vllm_tokenizer makes it from $CK, once per pod, after the download.
+export TOKENIZER_CLASS=TokenizersBackend VLLM_TOKENIZER=/ck/vllm-tokenizer
+vllm_tokenizer() {
+  mkdir -p "$VLLM_TOKENIZER" && find "$CK" -maxdepth 1 -type f ! -name '*.safetensors*' -exec cp -t "$VLLM_TOKENIZER" {} + &&
+    [ -f "$VLLM_TOKENIZER/tokenizer.json" ] && [ -f "$VLLM_TOKENIZER/tokenizer_config.json" ] &&
+    jq --arg c "$TOKENIZER_CLASS" '.tokenizer_class = $c' "$CK/tokenizer_config.json" > "$VLLM_TOKENIZER/tokenizer_config.json"
+}
+# The matrix's vLLM: e2e.sh's context and prefix cache, and that tokenizer.
+MATRIX_VFLAGS="$VFLAGS --tokenizer $VLLM_TOKENIZER"; export MATRIX_VFLAGS
 # Whether a server of sequence limit $2 runs matrix row $1 (concurrency): every row up to its limit,
 # and a queued row (above it) only up to QUEUED_ROWS_MAX, past which it only measures the queue,
 # for hours.

@@ -31,7 +31,8 @@ A token is never written to a file: the pod reads it from the Secret, as `HF_TOK
 scratchy model feature and pin file (`model_pins`), the context (`CONTEXT`, 8,192 tokens), both
 engines' server flags (`SFLAGS`, vLLM's `VFLAGS` at that context, `VBATCH_SFLAGS` for vLLM's
 batching server, `MATRIX_SFLAGS`, up to `MATRIX_SEQS` sequences (256, the matrix's top row), for
-both engines' matrix servers, and `MATRIX_VFLAGS` for vLLM's; `sflags SEQS` and `vflags LIMIT`
+both engines' matrix servers, and `MATRIX_VFLAGS` for vLLM's, with its tokenizer directory
+(`VLLM_TOKENIZER`, made by `vllm_tokenizer`); `sflags SEQS` and `vflags LIMIT`
 render them), the bench client's flags
 (`bench_args IN OUT CONC`), the matrix's shape (`MATRIX_CONC`, `MATRIX_IN`, `MATRIX_OUT` and
 `QUEUED_ROWS_MAX`) with its row rule (`row_runs C L`: whether a server of sequence limit `L` runs
@@ -122,11 +123,15 @@ model: it builds the `cuda` CLI with `nvcc` at `SHA` (side B, the page's) and, w
 at `BASE` (side A) in a second worktree, and waits for vLLM's background install, so no pip runs
 beside a measured cell. scratchy serves first, a fresh server per repetition (A1, B1, A2, B2 with
 `BASE`; B1, B2 without), then vLLM twice; every server starts with `MATRIX_SFLAGS`
-(vLLM adds `MATRIX_VFLAGS`: its prefix cache off, and its context limit at `CONTEXT` + `MATRIX_OUT`,
-8,448 tokens, not `CONTEXT`'s 8,192, because vLLM's server can add a token to a prompt, as it does
-to the Qwen3.8-27B's, and refuses a 7,936-token prompt plus 256 output tokens at 8,192). Each
-server's sequence limit `L` comes from the server: scratchy's is `max_num_seqs` in
-`GET /server_info?config_format=json` (a server that omits it, or sends `null` or 0, counts as 1,
+(vLLM adds `MATRIX_VFLAGS`: `VFLAGS`, so its context limit is `CONTEXT` and its prefix cache off,
+and `--tokenizer VLLM_TOKENIZER`). `VLLM_TOKENIZER` (`/ck/vllm-tokenizer`) is a copy of the
+checkpoint's files but its weights whose `tokenizer_config.json` names `TOKENIZER_CLASS`
+(`TokenizersBackend`), made once after the download, so vLLM tokenizes with the checkpoint's own
+`tokenizer.json`, as scratchy's server and the bench client do, for every model. The class a
+checkpoint names can rebuild the tokenizer with a split pattern of its own: transformers'
+`Qwen2Tokenizer` splits words at combining marks, and gave the Qwen3.8-27B's random prompts ~5%
+more tokens (#1660). Each server's sequence limit `L` comes from the server: scratchy's is
+`max_num_seqs` in `GET /server_info?config_format=json` (a server that omits it, or sends `null` or 0, counts as 1,
 as every CUDA server before batching runs), vLLM's is its `--max-num-seqs`, which it refuses to
 start below. Then, per prompt length (`MATRIX_IN`: 128, 1,024 and `CONTEXT` - `MATRIX_OUT`,
 7,936) and concurrency `C` in ascending order (`MATRIX_CONC`: 1, 4, 16, 64, 256), the server runs
