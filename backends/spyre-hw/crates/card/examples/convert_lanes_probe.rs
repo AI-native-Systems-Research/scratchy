@@ -27,7 +27,7 @@ use ktir_superdsc::collective::TpWorld;
 use ktir_superdsc::emit::EmittedOp;
 use ktir_superdsc::extent::Extent;
 use ktir_superdsc::place::{PlaceId, act_name};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 use ktir_superdsc::superdsc_opspec::Df;
 
 type W1 = TpWorld<1>;
@@ -66,7 +66,7 @@ fn layout(tensors: &[Tensor]) -> BundleLayout {
                 role: t.role,
                 segment: seg,
                 bank: 0,
-                offset: off,
+                offset: FlitOffset::mint(off),
                 size,
             },
         );
@@ -99,7 +99,7 @@ fn convert(
 
 fn bake(dir: &Path, ops: &[EmittedOp<W1>], l: &BundleLayout) -> Result<()> {
     let _ = std::fs::remove_dir_all(dir);
-    triton_ktir_superdsc::bake::write_placements(dir, l)
+    triton_ktir_superdsc::launch_map::write_placements(dir, l)
         .map_err(|e| anyhow!("{}: {e}", dir.display()))?;
     triton_ktir_superdsc::bake::compile(dir, ops).map_err(|e| anyhow!("{}: {e}", dir.display()))
 }

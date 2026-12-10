@@ -19,7 +19,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use ktir_superdsc::collective::TpWorld;
 use ktir_superdsc::emit::{EmittedOp, KeepByIndexTensors, TopKGeom};
 use ktir_superdsc::place::{PlaceId, act_name};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 use ktir_superdsc::superdsc_opspec::OpFunc;
 
 type W1 = TpWorld<1>;
@@ -69,7 +69,7 @@ fn layout(tids: [u32; 3]) -> BundleLayout {
                 role,
                 segment: seg,
                 bank: 0,
-                offset: off,
+                offset: FlitOffset::mint(off),
                 size,
             },
         );
@@ -81,7 +81,7 @@ fn layout(tids: [u32; 3]) -> BundleLayout {
 
 fn bake(dir: &Path, ops: &[EmittedOp<W1>], l: &BundleLayout) -> Result<()> {
     let _ = std::fs::remove_dir_all(dir);
-    triton_ktir_superdsc::bake::write_placements(dir, l)
+    triton_ktir_superdsc::launch_map::write_placements(dir, l)
         .map_err(|e| anyhow!("{}: {e}", dir.display()))?;
     triton_ktir_superdsc::bake::compile(dir, ops).map_err(|e| anyhow!("{}: {e}", dir.display()))
 }
