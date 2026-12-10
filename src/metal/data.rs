@@ -479,6 +479,10 @@ pub struct Model {
     #[serde(default)]
     pub cache_ladder_omlx_spec: Option<Vec<Rep>>,
     #[serde(default)]
+    pub cache_ladder_omlx_kv8_spec: Option<Vec<Rep>>,
+    #[serde(default)]
+    pub cache_ladder_omlx_tq_spec: Option<Vec<Rep>>,
+    #[serde(default)]
     pub cache_ladder_vllm_metal: Option<Vec<Rep>>,
     #[serde(default)]
     pub cache_ladder_llama_cpp: Option<Vec<Rep>>,
@@ -498,6 +502,10 @@ pub struct Model {
     #[serde(default)]
     pub scaling_omlx_spec: Option<Vec<Cell>>,
     #[serde(default)]
+    pub scaling_omlx_kv8_spec: Option<Vec<Cell>>,
+    #[serde(default)]
+    pub scaling_omlx_tq_spec: Option<Vec<Cell>>,
+    #[serde(default)]
     pub scaling_vllm_metal: Option<Vec<Cell>>,
     #[serde(default)]
     pub scaling_llama_cpp: Option<Vec<Cell>>,
@@ -516,6 +524,10 @@ pub struct Model {
     pub tasks_omlx_kv8: Option<Vec<TaskCell>>,
     #[serde(default)]
     pub tasks_omlx_spec: Option<Vec<TaskCell>>,
+    #[serde(default)]
+    pub tasks_omlx_kv8_spec: Option<Vec<TaskCell>>,
+    #[serde(default)]
+    pub tasks_omlx_tq_spec: Option<Vec<TaskCell>>,
     #[serde(default)]
     pub tasks_mlx_lm: Option<Vec<TaskCell>>,
     #[serde(default)]

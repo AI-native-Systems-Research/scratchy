@@ -267,6 +267,14 @@ fn ran<'a>(
         .collect()
 }
 
+/// Shows the panel the select before it names, of the panels after it, and hides the rest.
+const SELECT_PANELS_JS: &str = "(function (me) {\
+  var select = me.previousElementSibling.firstElementChild, panels = me.nextElementSibling;\
+  select.addEventListener('cds-select-selected', function (e) {\
+    panels.querySelectorAll(':scope > [data-panel]').forEach(function (p) { p.hidden = p.id !== e.detail.value; });\
+  });\
+})(document.currentScript);";
+
 /// The runs as compared against one oMLX setup (`super::against`): its summary maps are drawn
 /// from them, a tab each beside the first rival's.
 pub(super) struct Against<'a> {
@@ -345,12 +353,15 @@ pub(super) fn section(
         let tab = |key: &str| format!("{id}-against-{key}");
         rsx! {
             div {
-                Tabs { selected: tab("first"), id: "{id}-against",
-                    TabItem { value: tab("first"), target: Some(tab("first")), selected: true, "First rival" }
-                    for (e, _) in &others {
-                        TabItem { value: tab(e.key()), target: Some(tab(e.key())), selected: false, "{e.label()}" }
+                div { style: "max-inline-size: 20rem",
+                    cds-select { "id": "{id}-against", "label-text": "Compare against", "value": tab("first"),
+                        cds-select-item { "value": tab("first"), "selected": true, "First rival" }
+                        for (e, _) in &others {
+                            cds-select-item { "value": tab(e.key()), "{e.label()}" }
+                        }
                     }
                 }
+                script { dangerous_inner_html: SELECT_PANELS_JS }
                 div { style: "padding-top: var(--cds-spacing-05)",
                     ContentPanel { id: tab("first"), shown: true, {summary} }
                     for (e, map) in others {

@@ -15,6 +15,8 @@ pub enum Engine {
     Omlx,
     OmlxKv8,
     OmlxSpec,
+    OmlxKv8Spec,
+    OmlxTqSpec,
     MlxLm,
     VllmMetal,
     Ollama,
@@ -24,12 +26,14 @@ pub enum Engine {
 }
 
 impl Engine {
-    pub const ALL: [Engine; 11] = [
+    pub const ALL: [Engine; 13] = [
         Engine::Scratchy,
         Engine::OmlxTq,
         Engine::Omlx,
         Engine::OmlxKv8,
         Engine::OmlxSpec,
+        Engine::OmlxKv8Spec,
+        Engine::OmlxTqSpec,
         Engine::MlxLm,
         Engine::VllmMetal,
         Engine::Ollama,
@@ -37,17 +41,18 @@ impl Engine {
         Engine::Mistralrs,
         Engine::Splash,
     ];
-    /// The engines scratchy is compared against, preferred first for the
-    /// headline comparison: oMLX TurboQuant (4-bit KV, as scratchy's
-    /// default), then oMLX as shipped, then the others. Runs from before oMLX
-    /// fall back to mlx-lm, then ollama, as they always did. oMLX's 8-bit KV and speculative
-    /// setups follow oMLX as shipped, so neither is the headline rival. Splash comes last:
-    /// it serves only the Qwen family, so it is never the headline rival.
-    pub const RIVALS: [Engine; 10] = [
-        Engine::OmlxTq,
+    /// The engines scratchy is compared against, preferred first for the headline comparison:
+    /// oMLX as shipped, then oMLX TurboQuant (4-bit KV) for a run that timed only that, then the
+    /// others. Runs from before oMLX fall back to mlx-lm, then ollama, as they always did. oMLX's
+    /// 8-bit KV, speculative and combined setups follow, so none is the headline rival. Splash
+    /// comes last: it serves only the Qwen family, so it is never the headline rival.
+    pub const RIVALS: [Engine; 12] = [
         Engine::Omlx,
+        Engine::OmlxTq,
         Engine::OmlxKv8,
         Engine::OmlxSpec,
+        Engine::OmlxKv8Spec,
+        Engine::OmlxTqSpec,
         Engine::MlxLm,
         Engine::VllmMetal,
         Engine::Ollama,
@@ -63,6 +68,8 @@ impl Engine {
             Engine::Omlx => "oMLX",
             Engine::OmlxKv8 => "oMLX 8-bit KV",
             Engine::OmlxSpec => "oMLX speculative",
+            Engine::OmlxKv8Spec => "oMLX 8-bit KV + speculative",
+            Engine::OmlxTqSpec => "oMLX TurboQuant + speculative",
             Engine::MlxLm => "mlx-lm",
             Engine::VllmMetal => "vllm-metal",
             Engine::Ollama => "ollama",
@@ -80,6 +87,8 @@ impl Engine {
             Engine::Omlx => "oMLX ahead",
             Engine::OmlxKv8 => "oMLX 8-bit KV ahead",
             Engine::OmlxSpec => "oMLX speculative ahead",
+            Engine::OmlxKv8Spec => "oMLX 8-bit KV + speculative ahead",
+            Engine::OmlxTqSpec => "oMLX TurboQuant + speculative ahead",
             Engine::MlxLm => "mlx-lm ahead",
             Engine::VllmMetal => "vllm-metal ahead",
             Engine::Ollama => "ollama ahead",
@@ -106,6 +115,8 @@ impl Engine {
             Engine::Omlx => "omlx",
             Engine::OmlxKv8 => "omlx_kv8",
             Engine::OmlxSpec => "omlx_spec",
+            Engine::OmlxKv8Spec => "omlx_kv8_spec",
+            Engine::OmlxTqSpec => "omlx_tq_spec",
             Engine::MlxLm => "mlx_lm",
             Engine::VllmMetal => "vllm_metal",
             Engine::Ollama => "ollama",
@@ -130,6 +141,8 @@ impl Engine {
             | Engine::Omlx
             | Engine::OmlxKv8
             | Engine::OmlxSpec
+            | Engine::OmlxKv8Spec
+            | Engine::OmlxTqSpec
             | Engine::VllmMetal
             | Engine::Ollama
             | Engine::LlamaCpp
@@ -152,6 +165,8 @@ impl Engine {
             Engine::Omlx => (&m.cache_ladder_omlx, &m.scaling_omlx),
             Engine::OmlxKv8 => (&m.cache_ladder_omlx_kv8, &m.scaling_omlx_kv8),
             Engine::OmlxSpec => (&m.cache_ladder_omlx_spec, &m.scaling_omlx_spec),
+            Engine::OmlxKv8Spec => (&m.cache_ladder_omlx_kv8_spec, &m.scaling_omlx_kv8_spec),
+            Engine::OmlxTqSpec => (&m.cache_ladder_omlx_tq_spec, &m.scaling_omlx_tq_spec),
             Engine::MlxLm => (&m.cache_ladder_mlx_lm, &m.scaling_mlx_lm),
             Engine::VllmMetal => (&m.cache_ladder_vllm_metal, &m.scaling_vllm_metal),
             Engine::Ollama => (&m.cache_ladder_ollama, &m.scaling_ollama),
@@ -169,6 +184,14 @@ impl Engine {
             Engine::Omlx => (&mut m.cache_ladder_omlx, &mut m.scaling_omlx),
             Engine::OmlxKv8 => (&mut m.cache_ladder_omlx_kv8, &mut m.scaling_omlx_kv8),
             Engine::OmlxSpec => (&mut m.cache_ladder_omlx_spec, &mut m.scaling_omlx_spec),
+            Engine::OmlxKv8Spec => (
+                &mut m.cache_ladder_omlx_kv8_spec,
+                &mut m.scaling_omlx_kv8_spec,
+            ),
+            Engine::OmlxTqSpec => (
+                &mut m.cache_ladder_omlx_tq_spec,
+                &mut m.scaling_omlx_tq_spec,
+            ),
             Engine::MlxLm => (&mut m.cache_ladder_mlx_lm, &mut m.scaling_mlx_lm),
             Engine::VllmMetal => (&mut m.cache_ladder_vllm_metal, &mut m.scaling_vllm_metal),
             Engine::Ollama => (&mut m.cache_ladder_ollama, &mut m.scaling_ollama),
@@ -189,6 +212,8 @@ impl Engine {
             | Engine::Omlx
             | Engine::OmlxKv8
             | Engine::OmlxSpec
+            | Engine::OmlxKv8Spec
+            | Engine::OmlxTqSpec
             | Engine::MlxLm
             | Engine::VllmMetal
             | Engine::Splash => true,
@@ -209,6 +234,8 @@ impl Engine {
             Engine::Omlx => &m.tasks_omlx,
             Engine::OmlxKv8 => &m.tasks_omlx_kv8,
             Engine::OmlxSpec => &m.tasks_omlx_spec,
+            Engine::OmlxKv8Spec => &m.tasks_omlx_kv8_spec,
+            Engine::OmlxTqSpec => &m.tasks_omlx_tq_spec,
             Engine::MlxLm => &m.tasks_mlx_lm,
             Engine::Splash => &m.tasks_splash,
             Engine::VllmMetal | Engine::Ollama | Engine::LlamaCpp | Engine::Mistralrs => &None,
@@ -226,6 +253,8 @@ impl Engine {
             Engine::Omlx => Some(&mut m.tasks_omlx),
             Engine::OmlxKv8 => Some(&mut m.tasks_omlx_kv8),
             Engine::OmlxSpec => Some(&mut m.tasks_omlx_spec),
+            Engine::OmlxKv8Spec => Some(&mut m.tasks_omlx_kv8_spec),
+            Engine::OmlxTqSpec => Some(&mut m.tasks_omlx_tq_spec),
             Engine::MlxLm => Some(&mut m.tasks_mlx_lm),
             Engine::Splash => Some(&mut m.tasks_splash),
             Engine::VllmMetal | Engine::Ollama | Engine::LlamaCpp | Engine::Mistralrs => None,
