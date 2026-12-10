@@ -1479,7 +1479,7 @@ impl<T: World> Weave<'_, T> {
 
     /// The rank's share of `attention` in this analysis: [`Attention::rank_local`], and none for
     /// an attention with a copied class once the copies are withdrawn ([`KvCopies::Withdrawn`]) —
-    /// its kv heads then neither split nor copy, as before a copy was ever taken.
+    /// its kv heads then neither split nor copy, so it is replicated.
     ///
     /// [`Attention::rank_local`]: scratchy_ir::model_facts::Attention::rank_local
     fn rank_local(
@@ -1886,8 +1886,8 @@ fn kv_copy_projections<T: World>(input: &LoweringInput) -> Vec<Option<Placement>
 /// A K or V projection of an attention with fewer kv heads than ranks computes each rank's copy of
 /// one kv head ([`kv_copy_projections`]). A copy has no whole form a collective makes, so where a
 /// reader of one turns out to need the whole value the forward is analysed once more with every
-/// copy withdrawn ([`KvCopies::Withdrawn`]): each such attention is replicated, as it was before
-/// a copy was ever taken, and no attention of the forward states facts another does not.
+/// copy withdrawn ([`KvCopies::Withdrawn`]): each such attention is replicated, and no attention
+/// of the forward states facts another does not.
 pub fn shard<T: World>(
     input: &LoweringInput,
     granule: SplitGranule,
@@ -2665,6 +2665,8 @@ mod tests {
         kv_proj: usize,
         writer: usize,
         attention: usize,
+        /// The layer's output: its residual sum.
+        out: usize,
     }
 
     /// A hybrid model's two attention layers as a front end states them (`gemma4-moe.py`): a
@@ -2722,11 +2724,16 @@ mod tests {
         let mut x = InputRef::Ext(0);
         let window = NonZeroU32::new(4).unwrap();
         let classes = [
-            (8, 64, AttnMask::SlidingWindow { window }, RopeClass::Base),
-            (2, 128, AttnMask::Causal, RopeClass::Global),
+            (
+                0,
+                8,
+                64,
+                AttnMask::SlidingWindow { window },
+                RopeClass::Base,
+            ),
+            (1, 2, 128, AttnMask::Causal, RopeClass::Global),
         ];
-        let mut layers = Vec::new();
-        for (layer, (kvh, hd, mask, rope)) in classes.into_iter().enumerate() {
+        let [sliding, global] = classes.map(|(layer, kvh, hd, mask, rope)| {
             let (qd, kvd) = (q * hd, kvh * hd);
             let normed = push(o, norm, vec![x, src(s, 1, h)]);
             let q_proj = push(o, dense(qd), vec![InputRef::Op(normed), src(s, h, qd)]);
@@ -2760,7 +2767,7 @@ mod tests {
             );
             let writer = push(
                 o,
-                SubOp::rope_append(attention, rope, layer as u32, mask, RopeFormTag::NeoX),
+                SubOp::rope_append(attention, rope, layer, mask, RopeFormTag::NeoX),
                 vec![
                     InputRef::Op(k_flat),
                     cos_k,
@@ -2789,24 +2796,20 @@ mod tests {
                 vec![InputRef::Op(o_normed), x],
             );
             x = InputRef::Op(res);
-            layers.push(HybridLayer {
+            HybridLayer {
                 kv_proj,
                 writer,
                 attention: attn,
-            });
-        }
-        let InputRef::Op(result) = x else {
-            unreachable!("two layers were pushed")
-        };
-        let [sliding, global] = <[HybridLayer; 2]>::try_from(layers)
-            .unwrap_or_else(|_| unreachable!("two layers were pushed"));
+                out: res,
+            }
+        });
         (
             LoweringInput {
                 dims: Dims::default(),
                 exported: None,
                 sources,
                 ops,
-                result,
+                result: global.out,
             },
             [sliding, global],
         )
@@ -3049,8 +3052,7 @@ mod tests {
 
     /// ⭐ A COPY READ WHOLE IS TAKEN BACK, NOT REFUSED. The forward exports V, so V is read whole:
     /// no collective makes a copy whole, so the forward is analysed with the copies withdrawn and
-    /// the attention is replicated, as it was before a copy was ever taken. The forward is still
-    /// the unsharded one.
+    /// the attention is replicated. The forward is still the unsharded one.
     #[test]
     fn a_copied_head_read_whole_is_replicated_instead() {
         let mut input = crate::fixtures::one_layer_input_shaped(2048, 128, 8192, 64);
