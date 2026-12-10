@@ -83,7 +83,6 @@ http = { version = "1", optional = true }
 http-body = { version = "1", optional = true }
 bytes = { workspace = true, optional = true }
 tokenizers = { workspace = true }
-rayon = { workspace = true }
 minijinja = { workspace = true }
 minijinja-contrib = { workspace = true }
 prometheus = { workspace = true, optional = true }

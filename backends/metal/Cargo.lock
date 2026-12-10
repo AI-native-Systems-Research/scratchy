@@ -2769,7 +2769,6 @@ dependencies = [
  "ndarray",
  "prometheus",
  "rand",
- "rayon",
  "rustls",
  "rustls-pemfile",
  "scratchy-core-common",
