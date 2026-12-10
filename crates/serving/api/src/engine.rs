@@ -103,7 +103,7 @@ fn validate_n(n: u32, params: &SamplingParams) -> ServeResult<usize> {
 type SharedDetok = Arc<std::sync::Mutex<IncrementalDetokenizer>>;
 
 /// Phase 2 result: (detokenizer_stop_string, delta_text). The detokenizer itself never travels.
-type DetokResult = (Option<String>, Option<String>);
+type DetokResult = (Option<String>, Option<DeltaText>);
 
 /// The lists routing a step's outputs fills and empties again ([`route_step_outputs`]), kept from
 /// one step to the next: a steady step routes through the lists the step before it left, and
@@ -114,6 +114,8 @@ struct OutputRoute {
     detoks: Vec<Option<SharedDetok>>,
     /// Each output's detokenized text: filled by phase 2, emptied by phase 3 ([`DetokTexts`]).
     texts: Vec<Option<DetokResult>>,
+    /// The buffers every step's texts are written into, back from the streams that sent them.
+    lender: Arc<TextLender>,
 }
 
 /// Phase 1's handoff to phase 2: a step's outputs, and in the route's list the detokenizer each
@@ -124,10 +126,11 @@ struct SharedDetoks<'s> {
 }
 
 /// Phase 2's handoff to phase 3: a step's outputs, and in the route's list the text each one
-/// detokenized to, one entry per output.
+/// detokenized to, one entry per output, with the lender phase 3 writes any text of its own into.
 struct DetokTexts<'s> {
     outputs: &'s [EngineCoreOutput],
     texts: &'s mut Vec<Option<DetokResult>>,
+    lender: &'s Arc<TextLender>,
 }
 
 // ---------------------------------------------------------------------------
@@ -266,14 +269,14 @@ struct RequestState {
     /// Whether to include reasoning content in the response.
     include_reasoning: bool,
 
-    /// Accumulated generated text so far (for streaming tool parsing).
+    /// Accumulated generated text so far (for streaming reasoning parsing; empty without it).
     accumulated_text: String,
 
     /// The generated text past the reasoning so far: what the streaming tool parser reads when a
     /// reasoning parser routes text first.
     accumulated_content: String,
 
-    /// Accumulated generated token IDs (for streaming reasoning parsing).
+    /// Accumulated generated token IDs (for streaming reasoning parsing; empty without it).
     accumulated_token_ids: Vec<u32>,
 
     /// Whether any tool call deltas have been emitted (for setting finish_reason).
@@ -343,7 +346,7 @@ pub struct StreamDelta {
     /// Choice index in the response (for n>1 support).
     pub index: u32,
     /// Decoded text for this step (None if no tokenizer).
-    pub text: Option<String>,
+    pub text: Option<DeltaText>,
     /// Finish reason, if the request completed in this step.
     pub finish_reason: Option<FinishReason>,
     /// Stop reason, if applicable.
@@ -356,6 +359,76 @@ pub struct StreamDelta {
     pub reasoning: Option<String>,
     /// Token counts, repeated on every delta — see [`StreamUsage`].
     pub usage: StreamUsage,
+}
+
+/// ⭐ A STEP'S TEXT, IN A BUFFER ITS STEP LOOP LENDS ([`TextLender`]). Dropped, by whichever
+/// encoder wrote it out, the buffer goes back to the loop for a later step's text, so a steady
+/// stream's text allocates nothing. It reads as the `str` it holds.
+pub struct DeltaText {
+    text: String,
+    lender: Arc<TextLender>,
+}
+
+/// A step loop's idle text buffers, which its [`DeltaText`]s go back to when dropped: as many as
+/// the loop ever had in flight at once, each as long as the longest text it held.
+#[derive(Debug, Default)]
+pub struct TextLender {
+    idle: std::sync::Mutex<Vec<String>>,
+}
+
+impl TextLender {
+    /// `text`, in one of this loop's idle buffers: a new one only while every buffer it lent
+    /// is still in flight, and grown only past the longest text that buffer held.
+    pub fn lend(self: &Arc<Self>, text: &str) -> DeltaText {
+        let mut lent = self.idle().pop().unwrap_or_default();
+        lent.push_str(text);
+        DeltaText {
+            text: lent,
+            lender: Arc::clone(self),
+        }
+    }
+
+    /// The idle buffers. A poisoned lock hands back its list: a buffer is plain bytes, and a
+    /// panicked holder left no text half-made in one (each is emptied before it goes back).
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Drop for DeltaText {
+    fn drop(&mut self) {
+        let mut text = std::mem::take(&mut self.text);
+        text.clear();
+        self.lender.idle().push(text);
+    }
+}
+
+impl std::ops::Deref for DeltaText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl Clone for DeltaText {
+    fn clone(&self) -> Self {
+        self.lender.lend(&self.text)
+    }
+}
+
+impl std::fmt::Debug for DeltaText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl serde::Serialize for DeltaText {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2037,6 +2110,7 @@ impl AsyncEngine {
         async move {
             let mut last_progress = Instant::now();
             let mut route = OutputRoute::default();
+            let mut step_thread = StepThread::spawn();
             loop {
                 // 0. Drain pending embedding requests (synchronous, bypasses scheduler).
                 while let Ok(embed_req) = embed_rx.try_recv() {
@@ -2106,7 +2180,7 @@ impl AsyncEngine {
                         // `no_progress_timeout` watchdog below, which aborts only after a stall has
                         // persisted. The blocking loops in `llm.rs` cannot make this choice, and
                         // [`StepOutcome`] is what forces each loop to say which one it is.
-                        let (outputs, model_executed) = match outcome {
+                        let (mut outputs, model_executed) = match outcome {
                             StepOutcome::Progressed {
                                 outputs,
                                 model_executed,
@@ -2117,8 +2191,13 @@ impl AsyncEngine {
                         };
 
                         // 4. Update scheduler gauges, route outputs to requests (brief locks).
-                        let stop_string_finished =
-                            route_step_outputs(&requests, &outputs, &mut route).await;
+                        let stop_string_finished = route_step_outputs(
+                            &requests,
+                            &mut outputs,
+                            &mut route,
+                            &mut step_thread,
+                        )
+                        .await;
                         if !outputs.outputs.is_empty() {
                             last_progress = Instant::now();
 
@@ -2214,10 +2293,10 @@ impl AsyncEngine {
         // the drain parks on a step the card is still running.
         // ⚠️ `blocking_send` PANICS from an async runtime thread: knocks
         // arrive only from BLOCKING threads — this loop resolves every
-        // deferred output inside `spawn_blocking` (step 4 below), never on a
-        // tokio worker. That contract is the one trap in this shape; a future
-        // resolver that knocks from an async context must move the knock onto
-        // a blocking thread first.
+        // deferred output on the loop's own step thread ([`StepThread`],
+        // step 4 below), never on a tokio worker. That contract is the one
+        // trap in this shape; a future resolver that knocks from an async
+        // context must move the knock onto a blocking thread first.
         // ⚠️ The door holds a WEAK sender, never a strong one: the executor
         // owns the door, and a strong clone held on the executor's own thread
         // keeps the channel open from the receiving side — the pipeline's
@@ -2266,6 +2345,9 @@ impl AsyncEngine {
             // This allows schedule(N+1) to run before finalize(N) without
             // double-scheduling the same position.
             let mut deferred: Option<(Box<StepCarrier>, ModelRunnerOutput)> = None;
+            // Step 4's wait and phase 2's detokenize, on the thread this loop owns
+            // ([`StepThread`]).
+            let mut step_thread = StepThread::spawn();
             // ⭐ A FINALIZED STEP'S CARRIERS ARE SPENT, NOT DROPPED ([`StepCarrier`]): the next
             // step sent rides back in this box, with this output for the executor to answer a later
             // step with.
@@ -2339,8 +2421,14 @@ impl AsyncEngine {
                     match client.finalize_step_into(&prev.sched, &prev_output, &mut step_outputs) {
                         Ok(outputs) => {
                             let stop_string_finished = match outputs {
-                                Some(outputs) => {
-                                    route_step_outputs(&requests, outputs, &mut route).await
+                                Some(_) => {
+                                    route_step_outputs(
+                                        &requests,
+                                        &mut step_outputs,
+                                        &mut route,
+                                        &mut step_thread,
+                                    )
+                                    .await
                                 }
                                 None => Vec::new(),
                             };
@@ -2429,14 +2517,7 @@ impl AsyncEngine {
                     let t_recv = Instant::now();
                     let received = match model_rx.recv().await {
                         Some(ExecutorResult::Model(result, sched)) => {
-                            let resolved = tokio::task::spawn_blocking(move || {
-                                result
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|mut output| output.resolve().map(|()| output))
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("resolving the step: {e}")));
-                            Some((resolved, sched))
+                            Some((step_thread.resolve(result).await, sched))
                         }
                         None => None,
                     };
@@ -2549,11 +2630,16 @@ impl AsyncEngine {
 
             // Finalize any remaining deferred output before shutdown.
             if let Some((prev, prev_output)) = deferred.take() {
-                if let Ok(Some(outputs)) =
+                if let Ok(Some(_)) =
                     client.finalize_step_into(&prev.sched, &prev_output, &mut step_outputs)
                 {
-                    let stop_string_finished =
-                        route_step_outputs(&requests, outputs, &mut route).await;
+                    let stop_string_finished = route_step_outputs(
+                        &requests,
+                        &mut step_outputs,
+                        &mut route,
+                        &mut step_thread,
+                    )
+                    .await;
                     // A stop string finished a request the engine is still decoding —
                     // abort it there, or it runs on to max_tokens under the next
                     // request's steps (#711).
@@ -2629,13 +2715,18 @@ impl AsyncEngine {
             metrics.requests_active.inc();
         }
 
+        // The tokens it can generate, room for which its history takes now, not one step at a time:
+        // the bound `resolve_max_tokens` set (none when its caller set none).
+        let max_tokens = (ec_request.sampling_params.as_ref())
+            .and_then(|params| params.max_tokens)
+            .map_or(0, |max| max as usize);
         // Insert request state (brief lock, no engine interaction).
         {
             let mut reqs = self.requests.lock().await;
             reqs.insert(
                 request_id,
                 RequestState {
-                    generated_token_ids: Vec::new(),
+                    generated_token_ids: Vec::with_capacity(max_tokens),
                     num_prompt_tokens,
                     num_cached_tokens: 0,
                     finish_reason: None,
@@ -2829,12 +2920,13 @@ impl AsyncEngine {
     /// Phase 2: No lock — run detokenization in parallel using Rayon.
     ///
     /// Each output phase 1 shared a detokenizer for runs `detok.update()` +
-    /// `detok.get_next_output_text()` over its new tokens, concurrently across a thread pool,
+    /// `detok.next_output_text()` over its new tokens, concurrently across a thread pool,
     /// removing tokenizer decode calls from the critical path. Empties phase 1's list into
-    /// `texts`, one entry per output.
+    /// `texts`, one entry per output, each text in a buffer `lender` lends.
     fn parallel_detokenize<'s>(
         SharedDetoks { outputs, detoks }: SharedDetoks<'s>,
         texts: &'s mut Vec<Option<DetokResult>>,
+        lender: &'s Arc<TextLender>,
     ) -> DetokTexts<'s> {
         (outputs.par_iter())
             .zip(detoks.par_drain(..))
@@ -2847,12 +2939,16 @@ impl AsyncEngine {
                     let stop_terminated = output.finish_reason == Some(FinishReason::Stop);
                     let detok_stop = detok.update(&output.new_token_ids, stop_terminated);
                     let is_finished = output.finish_reason.is_some() || detok_stop.is_some();
-                    let delta_text = detok.get_next_output_text(is_finished, true);
+                    let delta_text = lender.lend(detok.next_output_text(is_finished, true));
                     (detok_stop, Some(delta_text))
                 })
             })
             .collect_into_vec(texts);
-        DetokTexts { outputs, texts }
+        DetokTexts {
+            outputs,
+            texts,
+            lender,
+        }
     }
 
     /// End the requests `pick` selects, which the engine will produce no more output for, with
@@ -2896,7 +2992,11 @@ impl AsyncEngine {
     /// Empties phase 2's list.
     fn process_outputs_phase3(
         requests: &mut HashMap<RequestId, RequestState>,
-        DetokTexts { outputs, texts }: DetokTexts<'_>,
+        DetokTexts {
+            outputs,
+            texts,
+            lender,
+        }: DetokTexts<'_>,
     ) -> Vec<RequestId> {
         // The requests this call finishes by a STOP STRING alone — the engine kept
         // decoding them, because a stop string is not an engine-side criterion
@@ -2925,8 +3025,11 @@ impl AsyncEngine {
             // missing: a delta's `text: None` means "no text" to every encoder, which is what a
             // reasoning-only or finish delta carries (#601: the chat encoder streamed a reasoning
             // delta's token ids as `<token_N>` content).
-            let (detokenizer_stop, delta_text) = detok_result
-                .unwrap_or_else(|| (None, Some(placeholder_text(&output.new_token_ids))));
+            let (detokenizer_stop, delta_text) = detok_result.unwrap_or_else(|| {
+                let mut text = lender.lend("");
+                write_placeholder_text(&mut text.text, &output.new_token_ids);
+                (None, Some(text))
+            });
 
             // The engine's own finish for this step means it has already retired
             // the request — only a detokenizer-only finish leaves it running.
@@ -2955,13 +3058,16 @@ impl AsyncEngine {
             let usage = req_state.stream_usage();
 
             if let Some(tx) = &req_state.stream_tx {
-                // Track accumulated text and token IDs for reasoning/tool parsing.
-                if let Some(ref text) = delta_text {
-                    req_state.accumulated_text.push_str(text);
+                // Track accumulated text and token IDs for reasoning parsing, its one reader: a
+                // stream with no reasoning parser keeps no history.
+                if req_state.reasoning_parser_state.is_some() {
+                    if let Some(ref text) = delta_text {
+                        req_state.accumulated_text.push_str(text);
+                    }
+                    req_state
+                        .accumulated_token_ids
+                        .extend_from_slice(&output.new_token_ids);
                 }
-                req_state
-                    .accumulated_token_ids
-                    .extend_from_slice(&output.new_token_ids);
 
                 // Phase 1: Reasoning parsing (runs before tool parsing).
                 // If reasoning parser is active and reasoning hasn't ended yet,
@@ -3020,7 +3126,7 @@ impl AsyncEngine {
                                 ReasoningDelta::Content(c) => {
                                     // Reasoning ended previously, this is content.
                                     req_state.reasoning_ended = true;
-                                    (None, Some(c))
+                                    (None, Some(lender.lend(&c)))
                                 }
                                 ReasoningDelta::Split { reasoning, content } => {
                                     // Reasoning ends in this delta.
@@ -3030,7 +3136,7 @@ impl AsyncEngine {
                                     } else {
                                         None
                                     };
-                                    (reasoning_out, content)
+                                    (reasoning_out, content.map(|c| lender.lend(&c)))
                                 }
                                 ReasoningDelta::None => (None, None),
                             }
@@ -3066,7 +3172,7 @@ impl AsyncEngine {
                                 let attach_finish = is_finished && !req_state.tool_calls_emitted;
                                 let delta = StreamDelta {
                                     index: req_state.choice.index,
-                                    text: Some(content),
+                                    text: Some(lender.lend(&content)),
                                     finish_reason: if attach_finish {
                                         delta_finish_reason
                                     } else {
@@ -3941,6 +4047,188 @@ impl Drop for ExecutorPipeline {
     }
 }
 
+/// ⭐ THE LOOP'S BLOCKING WORK, ON ONE THREAD THE LOOP OWNS FOR ITS LIFE: step 4's wait
+/// ([`ModelRunnerOutput::resolve`], which blocks for the step's device work) and phase 2's
+/// detokenize (rayon, whose wait grows with the batch). Neither runs on the loop's tokio worker:
+/// the resolve held the streams the loop had just woken until the loop next yielded, and their
+/// chunks went out in bursts; and the worker a `block_in_place` hands off launches its stand-in
+/// through the blocking pool, a task allocated for every step. The loop hands each job here and
+/// awaits it back, one at a time, so a step resolves only once the loop reaches step 4 for it —
+/// never earlier, which would knock the executor into its drain before the step queued behind it
+/// was sent — over channels made once, never a task spawned per step. Phase 2's job moves the
+/// step's outputs and the route's lists here and back, so they stay the ones the step before left.
+///
+/// A blocking thread, never a runtime's: the resolve's knock (`blocking_send`) panics from an
+/// async context. A resolve that panics fails its own step; a detokenize that panics unwinds the
+/// loop, as it did run on the loop's own thread. The thread goes on to serve the next job either
+/// way. Nothing here needs a teardown: dropping the thread's handle closes its job channel and the
+/// thread ends once its current job returns.
+struct StepThread {
+    jobs: tokio::sync::mpsc::Sender<StepJob>,
+    resolved: tokio::sync::mpsc::Receiver<Box<StepResult>>,
+    detokenized: tokio::sync::mpsc::Receiver<Detokenized>,
+    /// The home a step's result moves to the thread and back in, made once at [`Self::spawn`]:
+    /// a step's result is far larger than phase 2's job, so the job carries this box, never the
+    /// result itself. Between steps it holds the empty `Err` the last result left behind, which
+    /// the next resolve writes its step's result over before it moves. `None` only once the
+    /// thread is gone, taking the box with it.
+    resolving: Option<Box<StepResult>>,
+}
+
+/// A step's result as the [`StepThread`] resolves it: `Err` fails the step.
+type StepResult = Result<ModelRunnerOutput, String>;
+
+/// A job for the [`StepThread`].
+enum StepJob {
+    /// Step 4's: a step's result, to resolve where it lies.
+    Resolve(Box<StepResult>),
+    /// Phase 2's: a step's outputs, phase 1 done, and the route's lists holding what it shared.
+    Detokenize(PhaseTwo),
+}
+
+/// Phase 2's work, moved to the [`StepThread`] and back: the step's outputs, and the
+/// [`OutputRoute`]'s lists and a handle on its lender — never the route itself, whose stand-in
+/// would be a new lender every step.
+struct PhaseTwo {
+    outputs: scratchy_core_common::EngineCoreOutputs,
+    detoks: Vec<Option<SharedDetok>>,
+    texts: Vec<Option<DetokResult>>,
+    lender: Arc<TextLender>,
+}
+
+/// Phase 2 done on the [`StepThread`]: its work, the texts filled, and the panic the detokenize
+/// raised, if it did.
+struct Detokenized {
+    work: PhaseTwo,
+    panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl StepThread {
+    fn spawn() -> Self {
+        let (jobs, mut job_rx) = tokio::sync::mpsc::channel::<StepJob>(1);
+        let (resolved_tx, resolved) = tokio::sync::mpsc::channel(1);
+        let (detokenized_tx, detokenized) = tokio::sync::mpsc::channel(1);
+        std::thread::Builder::new()
+            .name("scratchy-step-thread".into())
+            .spawn(move || {
+                while let Some(job) = job_rx.blocking_recv() {
+                    let sent = match job {
+                        StepJob::Resolve(mut result) => {
+                            Self::resolve_here(&mut result);
+                            resolved_tx.blocking_send(result).is_ok()
+                        }
+                        StepJob::Detokenize(mut work) => {
+                            let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                let PhaseTwo {
+                                    outputs,
+                                    detoks,
+                                    texts,
+                                    lender,
+                                } = &mut work;
+                                let shared = SharedDetoks {
+                                    outputs: &outputs.outputs,
+                                    detoks,
+                                };
+                                AsyncEngine::parallel_detokenize(shared, texts, lender);
+                            }))
+                            .err();
+                            let done = Detokenized { work, panic };
+                            detokenized_tx.blocking_send(done).is_ok()
+                        }
+                    };
+                    if !sent {
+                        break;
+                    }
+                }
+            })
+            .expect("failed to spawn the step thread");
+        Self {
+            jobs,
+            resolved,
+            detokenized,
+            resolving: Some(Box::new(Err(String::new()))),
+        }
+    }
+
+    /// Step 4's job, on this thread: `result`'s device work waited out, its tokens read back,
+    /// in place. A resolve that fails or panics leaves the step's `Err`.
+    fn resolve_here(result: &mut StepResult) {
+        let Ok(output) = result else {
+            return;
+        };
+        let resolved = std::panic::catch_unwind(AssertUnwindSafe(|| output.resolve()))
+            .unwrap_or_else(|payload| {
+                Err(format!(
+                    "resolving the step: the resolve panicked: {}",
+                    panic_message(&*payload)
+                ))
+            });
+        if let Err(message) = resolved {
+            *result = Err(message);
+        }
+    }
+
+    /// `result` resolved on the step thread: its device work waited out, its tokens read back.
+    /// `Err` fails the step.
+    async fn resolve(&mut self, result: EngineResult<ModelRunnerOutput>) -> StepResult {
+        let gone = || "resolving the step: the step thread is gone".to_string();
+        let mut home = self.resolving.take().ok_or_else(gone)?;
+        *home = result.map_err(|e| e.to_string());
+        self.jobs
+            .send(StepJob::Resolve(home))
+            .await
+            .map_err(|_| gone())?;
+        let mut home = self.resolved.recv().await.ok_or_else(gone)?;
+        let resolved = std::mem::replace(&mut *home, Err(String::new()));
+        self.resolving = Some(home);
+        resolved
+    }
+
+    /// Phase 2 of `outputs`, which phase 1 shared into `route`, on the step thread: both move
+    /// there and back ([`PhaseTwo`]), `route`'s texts filled ([`DetokTexts`]). A detokenize that
+    /// panicked unwinds here, on the loop.
+    async fn detokenize(
+        &mut self,
+        outputs: &mut scratchy_core_common::EngineCoreOutputs,
+        route: &mut OutputRoute,
+    ) {
+        let OutputRoute {
+            detoks,
+            texts,
+            lender,
+        } = route;
+        let job = StepJob::Detokenize(PhaseTwo {
+            outputs: std::mem::take(outputs),
+            detoks: std::mem::take(detoks),
+            texts: std::mem::take(texts),
+            lender: Arc::clone(lender),
+        });
+        let done = match self.jobs.send(job).await {
+            Ok(()) => self.detokenized.recv().await,
+            Err(_) => None,
+        };
+        let Some(Detokenized {
+            work:
+                PhaseTwo {
+                    outputs: back,
+                    detoks: shared,
+                    texts: filled,
+                    lender: _,
+                },
+            panic,
+        }) = done
+        else {
+            panic!("detokenizing the step: the step thread is gone");
+        };
+        *outputs = back;
+        *detoks = shared;
+        *texts = filled;
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
 /// ⭐ ONE DISPATCH, BOTH CALLERS OF IT. Every `ExecutorWork` this channel can
 /// carry is handled here, once — the loop's own `blocking_recv` and the knock's
 /// pump ([`drain_knock`]) both route through this statement, so a new variant
@@ -4072,8 +4360,9 @@ fn executor_thread_loop(
 /// criterion), and the caller must abort them engine-side (#711).
 async fn route_step_outputs(
     requests: &Mutex<HashMap<RequestId, RequestState>>,
-    outputs: &scratchy_core_common::EngineCoreOutputs,
+    outputs: &mut scratchy_core_common::EngineCoreOutputs,
     route: &mut OutputRoute,
+    step_thread: &mut StepThread,
 ) -> Vec<RequestId> {
     // Update scheduler gauges from stats.
     #[cfg(feature = "metrics")]
@@ -4099,22 +4388,24 @@ async fn route_step_outputs(
     if outputs.outputs.is_empty() {
         return Vec::new();
     }
-    let OutputRoute { detoks, texts } = route;
-
     // Phase 1: accumulate tokens, share out detokenizers (brief lock).
-    let shared = {
+    {
         let mut reqs = requests.lock().await;
-        AsyncEngine::process_outputs_phase1(&mut reqs, &outputs.outputs, detoks)
-    };
+        AsyncEngine::process_outputs_phase1(&mut reqs, &outputs.outputs, &mut route.detoks);
+    }
 
-    // Phase 2: parallel detokenize (no lock held).
+    // Phase 2: parallel detokenize (no lock held), on the loop's step thread.
     // RAYON FROM AN ASYNC FN BLOCKS A TOKIO WORKER, and the block scales with batch size —
-    // which is what stretched the window this phase used to leave open. `block_in_place`
-    // hands the worker's other tasks to a sibling thread for the duration.
-    let detokenized =
-        tokio::task::block_in_place(|| AsyncEngine::parallel_detokenize(shared, texts));
+    // which is what stretched the window this phase used to leave open.
+    step_thread.detokenize(outputs, route).await;
 
     // Phase 3: apply detok results, send streams (brief lock).
+    let OutputRoute { texts, lender, .. } = route;
+    let detokenized = DetokTexts {
+        outputs: &outputs.outputs,
+        texts,
+        lender,
+    };
     let mut reqs = requests.lock().await;
     AsyncEngine::process_outputs_phase3(&mut reqs, detokenized)
 }
@@ -4483,12 +4774,17 @@ impl ToolCallStream {
 
 /// Generate placeholder text from token IDs (used when no tokenizer is available).
 fn placeholder_text(token_ids: &[u32]) -> String {
-    use std::fmt::Write;
     let mut s = String::new();
+    write_placeholder_text(&mut s, token_ids);
+    s
+}
+
+/// [`placeholder_text`]'s text, written onto the end of `s`.
+fn write_placeholder_text(s: &mut String, token_ids: &[u32]) {
+    use std::fmt::Write;
     for id in token_ids {
         let _ = write!(s, "<token_{id}>");
     }
-    s
 }
 
 /// What a finished request's generated ids can mean when every one of them rendered to nothing.
@@ -4634,6 +4930,7 @@ mod tests {
         }
     }
 
+    use super::test_support::lent;
     use super::*;
     use crate::tokenizer::make_test_tokenizer;
     use scratchy_core_config::{SchedulerConfig, SchedulerPolicy};
@@ -4648,9 +4945,10 @@ mod tests {
         let OutputRoute {
             mut detoks,
             mut texts,
+            lender,
         } = OutputRoute::default();
         let shared = AsyncEngine::process_outputs_phase1(requests, &outputs, &mut detoks);
-        let detokenized = AsyncEngine::parallel_detokenize(shared, &mut texts);
+        let detokenized = AsyncEngine::parallel_detokenize(shared, &mut texts, &lender);
         AsyncEngine::process_outputs_phase3(requests, detokenized);
     }
 
@@ -4664,6 +4962,7 @@ mod tests {
         let detokenized = DetokTexts {
             outputs: &[output],
             texts,
+            lender: &Arc::default(),
         };
         AsyncEngine::process_outputs_phase3(requests, detokenized)
     }
@@ -5352,13 +5651,14 @@ mod tests {
         let OutputRoute {
             mut detoks,
             mut texts,
+            lender,
         } = OutputRoute::default();
         let shared = AsyncEngine::process_outputs_phase1(&mut requests, &outputs, &mut detoks);
         assert!(
             shared.detoks.iter().all(Option::is_none),
             "nothing to detokenize"
         );
-        let detokenized = AsyncEngine::parallel_detokenize(shared, &mut texts);
+        let detokenized = AsyncEngine::parallel_detokenize(shared, &mut texts, &lender);
         AsyncEngine::process_outputs_phase3(&mut requests, detokenized);
         assert_eq!(
             requests[&RequestId::named("req-1")].generated_token_ids,
@@ -5385,7 +5685,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok = Some((Some("Century".to_string()), Some("…Cent".to_string())));
+        let detok = Some((Some("Century".to_string()), Some(lent("…Cent"))));
         let to_abort = run_phase3(&mut requests, output, detok);
         assert_eq!(
             to_abort,
@@ -5419,7 +5719,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok = Some((Some("Century".to_string()), Some("…Cent".to_string())));
+        let detok = Some((Some("Century".to_string()), Some(lent("…Cent"))));
         let to_abort = run_phase3(&mut requests, output, detok);
         assert!(to_abort.is_empty(), "the engine finished it itself");
     }
@@ -5440,7 +5740,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok = Some((None, Some("…".to_string())));
+        let detok = Some((None, Some(lent("…"))));
         let to_abort = run_phase3(&mut requests, output, detok);
         assert!(to_abort.is_empty());
         assert_eq!(requests[&RequestId::named("req-1")].finish_reason, None);
@@ -5554,9 +5854,9 @@ mod tests {
     }
 
     /// A steady step routes its outputs through the lists the step before it left
-    /// ([`OutputRoute`]) and hands each stream its text without a copy: the routing thread
-    /// allocates nothing but its requests' own growing histories (each delta's text is the
-    /// detokenizer's, made where phase 2 runs).
+    /// ([`OutputRoute`]) and hands each stream its text in a buffer an earlier step's stream gave
+    /// back ([`TextLender`]): the routing thread allocates nothing but its requests' own growing
+    /// histories. (The count is this thread's; phase 2's, on the [`StepThread`], is the census's.)
     #[test]
     fn a_steady_step_routes_without_allocating() {
         const REQUESTS: usize = 4;
@@ -5592,10 +5892,16 @@ mod tests {
             .build()
             .unwrap();
         let mut route = OutputRoute::default();
+        let mut step_thread = StepThread::spawn();
         let steps: Vec<u64> = (0..64)
             .map(|_| {
                 let (stop_string_finished, n) = crate::alloc_count::allocations(|| {
-                    runtime.block_on(route_step_outputs(&requests, &outputs, &mut route))
+                    runtime.block_on(route_step_outputs(
+                        &requests,
+                        &mut outputs,
+                        &mut route,
+                        &mut step_thread,
+                    ))
                 });
                 assert!(stop_string_finished.is_empty());
                 for stream in &mut streams {
@@ -5676,9 +5982,10 @@ mod tests {
         let OutputRoute {
             mut detoks,
             mut texts,
+            lender,
         } = OutputRoute::default();
         let shared = AsyncEngine::process_outputs_phase1(&mut requests, &outputs, &mut detoks);
-        let detokenized = AsyncEngine::parallel_detokenize(shared, &mut texts);
+        let detokenized = AsyncEngine::parallel_detokenize(shared, &mut texts, &lender);
         AsyncEngine::process_outputs_phase3(&mut requests, detokenized);
         let delta = rx.try_recv().unwrap();
         assert_eq!(delta.text.as_deref(), Some("<token_10><token_11>"));
@@ -8379,7 +8686,7 @@ mod tests {
                 new_prompt_logprobs: None,
                 pooler_output: None,
             };
-            let detok = Some((None, Some(text.to_string())));
+            let detok = Some((None, Some(lent(text))));
             run_phase3(&mut requests, output, detok);
         }
 
@@ -8389,7 +8696,7 @@ mod tests {
                 content_parts.push(t);
             }
         }
-        let content = content_parts.join("");
+        let content: String = content_parts.iter().map(|t| &**t).collect();
         assert_eq!(
             content, "```bash\ngit status\n```\none thought",
             "flood cycles must vanish and the final held word must flush"
@@ -8434,7 +8741,7 @@ mod tests {
             pooler_output: None,
         };
         // A `DetokResult` no longer carries the detokenizer — it never leaves the request state.
-        let detok1 = Some((None, Some("<think>".to_string())));
+        let detok1 = Some((None, Some(lent("<think>"))));
 
         run_phase3(&mut requests, output1, detok1);
 
@@ -8450,7 +8757,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok2 = Some((None, Some("reasoning text".to_string())));
+        let detok2 = Some((None, Some(lent("reasoning text"))));
 
         run_phase3(&mut requests, output2, detok2);
 
@@ -8466,7 +8773,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok3 = Some((None, Some("</think>content".to_string())));
+        let detok3 = Some((None, Some(lent("</think>content"))));
 
         run_phase3(&mut requests, output3, detok3);
 
@@ -8482,7 +8789,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok4 = Some((None, Some(" done".to_string())));
+        let detok4 = Some((None, Some(lent(" done"))));
 
         run_phase3(&mut requests, output4, detok4);
 
@@ -8509,7 +8816,7 @@ mod tests {
             content_parts
         );
         assert_eq!(
-            content_parts.join(""),
+            content_parts.iter().map(|t| &**t).collect::<String>(),
             "content done",
             "content should be everything after </think>"
         );
@@ -8550,7 +8857,7 @@ mod tests {
                 new_prompt_logprobs: None,
                 pooler_output: None,
             };
-            let detok = Some((None, Some(text.to_string())));
+            let detok = Some((None, Some(lent(text))));
             run_phase3(&mut requests, output, detok);
         }
         let (mut content, mut reasoning, mut calls) = (String::new(), String::new(), Vec::new());
@@ -8607,7 +8914,7 @@ mod tests {
                 new_prompt_logprobs: None,
                 pooler_output: None,
             };
-            let detok = Some((None, Some(text.to_string())));
+            let detok = Some((None, Some(lent(text))));
             run_phase3(&mut requests, output, detok);
         }
 
@@ -8655,7 +8962,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok = Some((None, Some("<think>".to_string())));
+        let detok = Some((None, Some(lent("<think>"))));
         run_phase3(&mut requests, output, detok);
 
         // Send reasoning text.
@@ -8670,7 +8977,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok = Some((None, Some("thinking".to_string())));
+        let detok = Some((None, Some(lent("thinking"))));
         run_phase3(&mut requests, output, detok);
 
         // Collect deltas.
@@ -8708,7 +9015,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok = Some((None, Some("hello".to_string())));
+        let detok = Some((None, Some(lent("hello"))));
 
         run_phase3(&mut requests, output, detok);
 
@@ -8717,7 +9024,7 @@ mod tests {
             delta.reasoning.is_none(),
             "reasoning should be None without parser"
         );
-        assert_eq!(delta.text, Some("hello".to_string()));
+        assert_eq!(delta.text.as_deref(), Some("hello"));
     }
 
     // -----------------------------------------------------------------------
@@ -8955,16 +9262,17 @@ mod tests {
                 pooler_output: None,
             }];
             AsyncEngine::process_outputs_phase1(&mut requests, &outputs, &mut Vec::new());
-            let texts = &mut vec![Some((None, Some(text.to_string())))];
+            let texts = &mut vec![Some((None, Some(lent(text))))];
             let detokenized = DetokTexts {
                 outputs: &outputs,
                 texts,
+                lender: &Arc::default(),
             };
             AsyncEngine::process_outputs_phase3(&mut requests, detokenized);
         }
         let mut content = String::new();
         while let Ok(delta) = rx.try_recv() {
-            content.extend(delta.text);
+            content.extend(delta.text.as_deref());
         }
         content
     }
@@ -9021,6 +9329,11 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+
+    /// `text` as a step's text, in a buffer of its own ([`TextLender`]).
+    pub(crate) fn lent(text: &str) -> DeltaText {
+        Arc::<TextLender>::default().lend(text)
+    }
 
     /// The deltas the engine streams for a qwen3_coder tool call the parser buffers for most of
     /// its steps, with the number of tokens generated. `reasoning` puts a reasoning parser in
@@ -9090,10 +9403,11 @@ pub(crate) mod test_support {
                 pooler_output: None,
             }];
             AsyncEngine::process_outputs_phase1(&mut requests, &outputs, &mut Vec::new());
-            let texts = &mut vec![Some((None, Some(text.to_string())))];
+            let texts = &mut vec![Some((None, Some(lent(text))))];
             let detokenized = DetokTexts {
                 outputs: &outputs,
                 texts,
+                lender: &Arc::default(),
             };
             AsyncEngine::process_outputs_phase3(&mut requests, detokenized);
         }

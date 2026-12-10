@@ -377,6 +377,56 @@ impl std::fmt::Display for RequestStatus {
 // Request
 // ---------------------------------------------------------------------------
 
+/// ⭐ A REQUEST'S TOKEN HISTORY, WITH THE ROOM IT TOOK AT ADMISSION ([`Request::new`]): every
+/// token its request can generate fits without the history growing. A clone takes the same room,
+/// so a copy of the request (the scheduler keeps one per running request) grows no more than the
+/// request does. It reads as the tokens it holds; [`Request::append_output_token_ids`] is the one
+/// writer. A deserialized history holds its tokens and no more room.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TokenHistory(Vec<u32>);
+
+impl TokenHistory {
+    /// `tokens`, with room for `room` more.
+    pub fn with_room(tokens: &[u32], room: usize) -> Self {
+        let mut history = Vec::with_capacity(tokens.len() + room);
+        history.extend_from_slice(tokens);
+        Self(history)
+    }
+
+    /// `tokens` appended, within the room the history holds.
+    fn extend(&mut self, tokens: &[u32]) {
+        self.0.extend_from_slice(tokens);
+    }
+}
+
+impl Clone for TokenHistory {
+    fn clone(&self) -> Self {
+        Self::with_room(&self.0, self.0.capacity() - self.0.len())
+    }
+}
+
+impl From<Vec<u32>> for TokenHistory {
+    /// `tokens`, with no room beyond them.
+    fn from(tokens: Vec<u32>) -> Self {
+        Self(tokens)
+    }
+}
+
+impl std::ops::Deref for TokenHistory {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        &self.0
+    }
+}
+
+impl PartialEq<Vec<u32>> for TokenHistory {
+    fn eq(&self, other: &Vec<u32>) -> bool {
+        self.0 == *other
+    }
+}
+
 /// Core scheduler-level representation of an in-flight request.
 ///
 /// Ported from the Python `Request` class in `vllm/v1/request.py`.
@@ -410,10 +460,10 @@ pub struct Request {
     pub prompt_token_ids: Vec<u32>,
 
     /// Tokens generated so far (output only, excludes prompt).
-    pub output_token_ids: Vec<u32>,
+    pub output_token_ids: TokenHistory,
 
     /// Concatenation of `prompt_token_ids` and `output_token_ids`.
-    pub all_token_ids: Vec<u32>,
+    pub all_token_ids: TokenHistory,
 
     /// Speculative-decoding draft token IDs (if any).
     pub spec_token_ids: Vec<u32>,
@@ -512,6 +562,10 @@ impl Request {
     ) -> Self {
         let num_prompt_tokens = prompt_token_ids.len() as u32;
         let max_tokens = sampling_params.max_tokens.unwrap_or(u32::MAX);
+        // Room for every token it can generate, taken now rather than one step at a time: the
+        // bound its sampling states (none when it states none).
+        let room = sampling_params.max_tokens.map_or(0, |max| max as usize);
+        let all_token_ids = TokenHistory::with_room(&prompt_token_ids, room);
 
         Self {
             request_id,
@@ -521,9 +575,9 @@ impl Request {
             arrival_time,
             status: RequestStatus::Waiting,
             max_tokens,
-            all_token_ids: prompt_token_ids.clone(),
+            all_token_ids,
             prompt_token_ids,
-            output_token_ids: Vec::new(),
+            output_token_ids: TokenHistory::with_room(&[], room),
             spec_token_ids: Vec::new(),
             num_computed_tokens: 0,
             num_prompt_tokens,
@@ -546,8 +600,8 @@ impl Request {
     /// Append one or more output token IDs, updating both `output_token_ids`
     /// and `all_token_ids`.
     pub fn append_output_token_ids(&mut self, token_ids: &[u32]) {
-        self.output_token_ids.extend_from_slice(token_ids);
-        self.all_token_ids.extend_from_slice(token_ids);
+        self.output_token_ids.extend(token_ids);
+        self.all_token_ids.extend(token_ids);
     }
 
     /// The total number of tokens (prompt + output) currently tracked.
@@ -738,6 +792,34 @@ mod tests {
         assert_eq!(req.num_preemptions, 0);
         assert!(req.output_token_ids.is_empty());
         assert_eq!(req.all_token_ids, vec![1, 2, 3]);
+    }
+
+    /// A copy of a request (the scheduler's running copy) holds the room its request took: every
+    /// token it can generate lands without the copy's history growing.
+    #[test]
+    fn a_cloned_request_keeps_its_room() {
+        let params = SamplingParams {
+            max_tokens: Some(64),
+            ..Default::default()
+        };
+        let req = Request::new(
+            crate::RequestId::of_bits(1),
+            vec![1, 2, 3],
+            params,
+            0.0,
+            0,
+            0,
+            None,
+        );
+        let mut copy = req.clone();
+        let all = copy.all_token_ids.0.as_ptr();
+        let out = copy.output_token_ids.0.as_ptr();
+        for token in 0..64 {
+            copy.append_output_token_ids(&[token]);
+        }
+        assert_eq!(copy.all_token_ids.0.as_ptr(), all);
+        assert_eq!(copy.output_token_ids.0.as_ptr(), out);
+        assert_eq!(copy.num_tokens(), 67);
     }
 
     #[test]

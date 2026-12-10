@@ -1976,6 +1976,9 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// The windows this session's step sends and reads have cut from its segments, each cut once
     /// ([`ClipWindows`]).
     clips: ClipWindows,
+    /// The rows a walked forward launches ([`Self::forward_rows`]), filled anew over the list the
+    /// walk before it left.
+    walk_rows: Vec<(ListSel, LaunchWhere)>,
     /// Declared BEFORE prepare: this session's own copy is dead on arrival (an alias will repoint
     /// it), so prepare gives it a 128 B placeholder and skips its staging and its H2D.
     seg_borrowed: [bool; NUM_SEGMENTS],
@@ -2154,11 +2157,11 @@ impl DeferredRead {
         self.done.peek_handle()
     }
 
-    /// ⭐ THE QUEUE-ARM FORM — the read's own landing, as the step door's `Arc`, for arming the
-    /// lead card's step queue. A read-bearing step's landing IS its D2H's latch (design §3.8.2:
-    /// it needs nothing new — the crossing already carries it), so the queue's depth and busy
-    /// facts read this latch exactly as a readless step's read their forward's.
-    pub fn landing(&self) -> std::sync::Arc<flex_rs::step::Landing> {
+    /// ⭐ THE QUEUE-ARM FORM — the read's own landing, for arming the lead card's step queue. A
+    /// read-bearing step's landing IS its D2H's latch (design §3.8.2: it needs nothing new — the
+    /// crossing already carries it), so the queue's depth and busy facts read this latch exactly
+    /// as a readless step's read their forward's.
+    pub fn landing(&self) -> &flex_rs::step::Landing {
         self.done.landing()
     }
 }
@@ -2392,6 +2395,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             read_ring_free: Vec::new(),
             seg_aliased: [false; NUM_SEGMENTS],
             clips: ClipWindows::default(),
+            walk_rows: Vec::new(),
             seg_borrowed: [false; NUM_SEGMENTS],
             bound: BTreeMap::new(),
             weight_ids: BTreeSet::new(),
@@ -5294,14 +5298,22 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // slot. One call site here and one on the host, both taking `seq_pos` and nothing else, so
         // the body the host staged for IS the body launched.
         let sel = self.step_body(seq_pos)?.sel;
-        let rows = self.forward_rows(sel, suffix);
+        let mut rows = std::mem::take(&mut self.walk_rows);
+        self.forward_rows(sel, suffix, &mut rows);
+        let landed = self.launch_rows(&rows);
+        self.walk_rows = rows;
+        landed
+    }
+
+    /// [`Self::launch_forward`]'s rows, launched in order, the forward's landing on the last.
+    fn launch_rows(&mut self, rows: &[(ListSel, LaunchWhere)]) -> Result<ForwardLatch> {
         let Some((&(last, last_where), lead)) = rows.split_last() else {
             return Ok(ForwardLatch::Nothing);
         };
         for &(ls, where_) in lead {
             self.launch_list(ls, where_, None)?;
         }
-        let landing = ReadSignal::new();
+        let landing = self.launches().signal()?;
         self.launch_list(last, last_where, Some(&landing))?;
         Ok(ForwardLatch::Queued {
             landing,
@@ -5328,7 +5340,14 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// by the walk ([`Self::launch_forward`]) and by the replay image's derivation
     /// ([`Self::derive_step_image`]), so the image is the walk's own sequence by construction.
     /// Each row is a list and where it lands; a list with no ops launches nothing and is no row.
-    fn forward_rows(&self, sel: BodySel, suffix: SuffixLaunch) -> Vec<(ListSel, LaunchWhere)> {
+    /// The rows are written over `rows`.
+    fn forward_rows(
+        &self,
+        sel: BodySel,
+        suffix: SuffixLaunch,
+        rows: &mut Vec<(ListSel, LaunchWhere)>,
+    ) {
+        rows.clear();
         let zero = [0u64; NUM_SEGMENTS];
         let row = |byte_off, weight_bank, kv_bank| LaunchWhere {
             byte_off,
@@ -5338,7 +5357,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // launch today serves one, and the span law is inert at one.
             requests: fold_plan::Requests::default(),
         };
-        let mut rows: Vec<(ListSel, LaunchWhere)> = Vec::new();
         match self.rolled.as_ref() {
             Some(r) => {
                 rows.push((
@@ -5394,7 +5412,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             None => rows.push((self.list_sel_for(sel, 0), row(zero, 0, KvBank::BASE))),
         }
         rows.retain(|(ls, _)| !self.list(*ls).is_empty());
-        rows
     }
 
     // ──────────────────────────────────────────────────────────────────────────────────────────
@@ -5446,7 +5463,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         let stream = self.launches();
         let t1 = Instant::now();
         let cbs = image.data.canvas.len();
-        let landing = ReadSignal::new();
+        let landing = stream.signal()?;
         let r = stream.compute_wires(batch, image.barrier(), Some(&landing));
         let t2 = Instant::now();
         if let Err(e) = r {
@@ -5488,7 +5505,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         let stream = self.launches();
         let mut row_canvases: Vec<cb_plan::WalkCanvas> = Vec::new();
         let mut rows = 0usize;
-        for (ls, where_) in self.forward_rows(sel, SuffixLaunch::Launched) {
+        let mut forward = Vec::new();
+        self.forward_rows(sel, SuffixLaunch::Launched, &mut forward);
+        for (ls, where_) in forward {
             let ops = self.list(ls);
             row_canvases.push(cb_plan::WalkCanvas::of_walk(
                 ops,

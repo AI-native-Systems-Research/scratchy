@@ -20,6 +20,7 @@ use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use flex_rs::numa::{CardCpus, PinError};
+use ktir_superdsc::collective::{PerRank, World};
 
 /// A lent job: run once, on the card's thread, never unwinding out of [`Lent::run`].
 trait Lent: Send {
@@ -247,23 +248,24 @@ impl<J: FnOnce() -> R + Send, R: Send> Lent for Lend<J, R> {
     }
 }
 
-/// One job of a fan-out: the card it runs on, its ticket once lent, and the job itself — in an
+/// One rank's job of a fan-out: the card thread it is lent to (none for the lead's, which runs on
+/// the caller — the lead's card has no thread), its ticket once lent, and the job itself — in an
 /// `UnsafeCell`, because the card's thread writes it while the fan-out holds the slot shared.
 struct Slot<'t, J, R> {
-    thread: &'t HostThread,
+    thread: Option<&'t HostThread>,
     ticket: Cell<Option<u64>>,
     lend: UnsafeCell<Lend<J, R>>,
 }
 
 /// Waits out every job a fan-out lent, on every path out of [`lend_each`] (an unwind included), so
 /// no job outlives the borrows it was lent.
-struct AwaitLent<'s, 't, J, R>(&'s [Slot<'t, J, R>]);
+struct AwaitLent<'s, 't, T: World, J, R>(&'s PerRank<T, Slot<'t, J, R>>);
 
-impl<J, R> Drop for AwaitLent<'_, '_, J, R> {
+impl<T: World, J, R> Drop for AwaitLent<'_, '_, T, J, R> {
     fn drop(&mut self) {
-        for slot in self.0 {
-            if let Some(ticket) = slot.ticket.get() {
-                slot.thread.await_finished(ticket);
+        for slot in self.0.values() {
+            if let (Some(thread), Some(ticket)) = (slot.thread, slot.ticket.get()) {
+                thread.await_finished(ticket);
             }
         }
     }
@@ -271,12 +273,18 @@ impl<J, R> Drop for AwaitLent<'_, '_, J, R> {
 
 /// Lend `slots` to their cards, each card's queue lock held from its push until every later slot
 /// is pushed — the locks taken in the slots' order, so every fan-out reaches the cards in one
-/// order.
-fn lend_from<J: FnOnce() -> R + Send, R: Send>(slots: &[Slot<'_, J, R>]) -> Result<(), LendError> {
-    let Some((slot, rest)) = slots.split_first() else {
+/// order. A slot with no thread (the lead's) is the caller's own, and is not lent.
+fn lend_from<'s, 't: 's, J: FnOnce() -> R + Send + 's, R: Send + 's>(
+    mut slots: impl Iterator<Item = &'s Slot<'t, J, R>>,
+) -> Result<(), LendError> {
+    let Some(slot) = slots.next() else {
         return Ok(());
     };
-    let mut queue = slot.thread.shared.lock();
+    let Some(thread) = slot.thread else {
+        return lend_from(slots);
+    };
+    let rest = slots;
+    let mut queue = thread.shared.lock();
     if queue.stopped {
         return Err(LendError::Stopped);
     }
@@ -292,52 +300,57 @@ fn lend_from<J: FnOnce() -> R + Send, R: Send>(slots: &[Slot<'_, J, R>]) -> Resu
     drop(queue);
     // Woken once its lock is free (every later card already holds its job), so the thread takes
     // its job on its first wake instead of waking into a held lock.
-    slot.thread.shared.work.notify_one();
+    thread.shared.work.notify_one();
     lent
 }
 
-/// ⭐ THE LEAD'S JOB ON THE CALLER, EVERY PEER'S ON ITS CARD'S HOST THREAD, ALL AT ONCE — `lead`
-/// runs here once every `(host, job)` is lent, and the results come back lead first, then the
-/// peers in the order given, once every job has finished. The caller works the lead's share
+/// ⭐ THE LEAD'S JOB ON THE CALLER, EVERY PEER'S ON ITS CARD'S HOST THREAD, ALL AT ONCE — rank
+/// `r`'s job on card `r`'s host: the lead's (rank 0's) runs here once every peer's is lent, and the
+/// results come back one per rank once every job has finished. The caller works the lead's share
 /// instead of waiting through it: a world of one lends nothing and runs where it is. A job's panic
-/// is re-raised here, the first in that order.
+/// is re-raised here, the first in rank order. The fan-out is held one slot per rank, inline: it
+/// allocates nothing.
 ///
 /// # Errors
 /// [`LendError`] when a peer's thread did not come up (nothing is lent then) or has stopped (every
 /// job lent before it has still finished); the lead's job has not run.
-pub(crate) fn lend_each<'t, L, J, R>(
-    lead: L,
-    peers: impl IntoIterator<Item = (&'t CardHost, J)>,
-) -> Result<impl Iterator<Item = R>, LendError>
+pub(crate) fn lend_each<T, J, R>(
+    jobs: PerRank<T, (&CardHost, J)>,
+) -> Result<PerRank<T, R>, LendError>
 where
-    L: FnOnce() -> R,
+    T: World,
     J: FnOnce() -> R + Send,
     R: Send,
 {
-    let slots: Vec<Slot<'t, J, R>> = peers
-        .into_iter()
-        .map(|(host, job)| {
-            Ok(Slot {
-                thread: host.thread().map_err(LendError::Down)?,
-                ticket: Cell::new(None),
-                lend: UnsafeCell::new(Lend {
-                    job: Some(job),
-                    out: None,
-                }),
-            })
-        })
-        .collect::<Result<_, LendError>>()?;
-    let lead = {
+    let mut hosted = jobs.map_into(|_, (host, job)| {
+        let slot = Slot {
+            thread: None,
+            ticket: Cell::new(None),
+            lend: UnsafeCell::new(Lend {
+                job: Some(job),
+                out: None,
+            }),
+        };
+        (host, slot)
+    });
+    // The lead's share is the caller's own: its card never has a thread (module doc). Each
+    // peer's is lent to its card's.
+    let (_, peers) = hosted.split_first_mut();
+    for (_, (host, slot)) in peers {
+        slot.thread = Some(host.thread().map_err(LendError::Down)?);
+    }
+    let slots = hosted.map_into(|_, (_, slot)| slot);
+    {
         let _waits = AwaitLent(&slots);
-        lend_from(&slots).map(|()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(lead)))
-    }?;
-    let peers = slots
-        .into_iter()
-        .map(|slot| match slot.lend.into_inner().out {
-            Some(out) => out,
-            None => unreachable!("every slot was lent, and `AwaitLent` waited each one finished"),
-        });
-    Ok(std::iter::once(lead)
-        .chain(peers)
-        .map(|out| out.unwrap_or_else(|payload| std::panic::resume_unwind(payload))))
+        lend_from(slots.values())?;
+        // SAFETY: the lead's slot has no thread, so `lend_from` lent it to none: nothing but this
+        // call ever touches its cell.
+        unsafe { (*slots.first().lend.get()).run() };
+    }
+    Ok(slots.map_into(|_, slot| match slot.lend.into_inner().out {
+        Some(out) => out.unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+        None => {
+            unreachable!("every slot ran: the lead's here, each peer's waited out by `AwaitLent`")
+        }
+    }))
 }

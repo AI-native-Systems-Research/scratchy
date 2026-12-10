@@ -961,7 +961,7 @@ impl std::error::Error for AllocError {}
 /// by a comment: a handle with no `wait` method cannot break the ring law,
 /// so the signal itself is not `Clone`.
 pub struct ReadSignal {
-    landing: std::sync::Arc<flex_rs::step::Landing>,
+    landing: flex_rs::step::Landing,
 }
 
 /// ⭐ #32 (E) — THE PEEK HANDLE: a read-only view of one transfer's
@@ -985,31 +985,25 @@ impl ReadPeek {
 }
 
 impl ReadSignal {
-    pub fn new() -> Self {
-        Self {
-            landing: std::sync::Arc::new(flex_rs::step::Landing::new()),
-        }
-    }
-
-    /// ⭐ THE QUEUE-ARM FORM — the landing's own `Arc`, for arming a card's step queue
-    /// ([`CardRuntime::steps`]). The queue holds landings by `Arc` and parks the oldest at its
+    /// ⭐ THE QUEUE-ARM FORM — the landing itself, for arming a card's step queue
+    /// ([`CardRuntime::steps`]). The queue keeps the landing's ticket and parks the oldest at its
     /// drain; this is the SAME latch the finish half parks, handed to the one cadence that
     /// drains landings in submission order — not a second completion form, and not a waiter:
     /// the queue's drain and the read's finish are the same thread, one after the other.
-    pub fn landing(&self) -> std::sync::Arc<flex_rs::step::Landing> {
-        self.landing.clone()
+    pub fn landing(&self) -> &flex_rs::step::Landing {
+        &self.landing
     }
 
     /// The latch handed to `launch_d2h`/`launch_h2d` as the op's user
-    /// callback: the landing's own `(flag, condvar)` pair, by `Arc` clone —
-    /// the LAST per-crossing heap allocation on the seam, gone. Firing it
-    /// (flex-rs's `UserCallback::Latch` arm, under the same catch_unwind
-    /// protection the boxed closure got) sets the flag and wakes the parker;
-    /// it runs on the scheduler's completion thread, touches nothing but
-    /// this latch, and cannot borrow the transfer's host buffer — the buffer
-    /// outlives the call site by the caller's own laws (the ring slot's
-    /// index, the shadow's seat ownership). The waiter parks on the same
-    /// pair the callback fires, with no intermediary state to agree on.
+    /// callback: this landing's ticket on its stream's one latch, by `Arc`
+    /// clone — no allocation per crossing. Firing it (flex-rs's
+    /// `UserCallback::Latch` arm, under the same catch_unwind protection the
+    /// boxed closure got) raises the latch and wakes the parker; it runs on
+    /// the scheduler's completion thread, touches nothing but the latch, and
+    /// cannot borrow the transfer's host buffer — the buffer outlives the
+    /// call site by the caller's own laws (the ring slot's index, the
+    /// shadow's seat ownership). The waiter parks on the same latch the
+    /// callback raises, with no intermediary state to agree on.
     fn arm(&self) -> UserCallback {
         self.landing.callback()
     }
@@ -1030,12 +1024,6 @@ impl ReadSignal {
     /// stream died underneath it.
     pub fn wait_or(&self, dead: impl Fn() -> bool) -> bool {
         self.landing.wait_or(dead)
-    }
-}
-
-impl Default for ReadSignal {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -1130,6 +1118,15 @@ impl<'a> Stream<'a> {
     /// does not already hold.
     pub fn step_queue(&self) -> Result<flex_rs::step::StepQueue<'a>, HwError> {
         Ok(flex_rs::step::StepQueue::on(&self.live()?))
+    }
+
+    /// ⭐ THE NEXT SIGNAL ON THIS STREAM — a landing on the stream's own latch, for the launch on
+    /// this stream the caller arms it on next ([`RuntimeStream::landing`]). A signal is
+    /// one of the stream's landings, so it is minted by the stream it rides and by nothing else.
+    pub fn signal(&self) -> Result<ReadSignal, HwError> {
+        Ok(ReadSignal {
+            landing: self.live()?.landing(),
+        })
     }
 
     /// The live `RuntimeStream` this handle names. `Err(StreamGone)` after the stream was destroyed
@@ -1238,7 +1235,7 @@ impl<'a> Stream<'a> {
         win: &ChunkWindow,
         lend: impl FnOnce(usize) -> Pinned<'s>,
     ) -> Result<ReadSignal, HwError> {
-        let signal = ReadSignal::new();
+        let signal = self.signal()?;
         self.h2d_on_compute_shaped(win, lend, Some(&signal))?;
         Ok(signal)
     }
@@ -1396,7 +1393,7 @@ impl<'a> Stream<'a> {
     ) -> Result<ReadSignal, HwError> {
         let dst = lend(win.extent());
         let (bytes, iova) = dst.parts();
-        let signal = ReadSignal::new();
+        let signal = self.signal()?;
         self.d2h_shaped(
             bytes,
             win.addr(),

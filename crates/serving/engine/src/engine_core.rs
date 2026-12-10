@@ -805,7 +805,7 @@ impl EngineCore {
                     if r.status.is_finished() {
                         None
                     } else {
-                        Some(r.all_token_ids.clone())
+                        Some(r.all_token_ids.to_vec())
                     }
                 })
             };
@@ -2940,7 +2940,7 @@ mod tests {
         let prompt = |id: &str, seed: u32| {
             let mut r = make_request(id, 600);
             r.prompt_token_ids = (0..600).map(|t| seed * 10_000 + t).collect();
-            r.all_token_ids = r.prompt_token_ids.clone();
+            r.all_token_ids = r.prompt_token_ids.clone().into();
             r
         };
         let running = |engine: &EngineCore, id: &str| {

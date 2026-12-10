@@ -5558,7 +5558,7 @@ mod tests {
             r.prompt_token_ids
                 .iter_mut()
                 .for_each(|tok| *tok += i * 1000);
-            r.all_token_ids = r.prompt_token_ids.clone();
+            r.all_token_ids = r.prompt_token_ids.clone().into();
             r
         };
         for i in 0..7u32 {
@@ -5637,7 +5637,7 @@ mod tests {
             .prompt_token_ids
             .iter_mut()
             .for_each(|tok| *tok += 900_000);
-        earlier.all_token_ids = earlier.prompt_token_ids.clone();
+        earlier.all_token_ids = earlier.prompt_token_ids.clone().into();
         t.allocate_slots(&earlier, n, 0, &[]).unwrap();
         t.free(rid("earlier"));
         t
@@ -5876,7 +5876,7 @@ mod tests {
         r2.prompt_token_ids
             .iter_mut()
             .for_each(|tok| *tok += 50_000);
-        r2.all_token_ids = r2.prompt_token_ids.clone();
+        r2.all_token_ids = r2.prompt_token_ids.clone().into();
         assert!(
             t.allocate_slots(&r2, n, 0, &[]).is_some(),
             "kept blocks must be released before an allocation fails"
@@ -5914,7 +5914,7 @@ mod tests {
             for (id, n, off) in [("f1", a, 50_000u32), ("f2", b, 80_000u32)] {
                 let mut f = hybrid_req(id, n);
                 f.prompt_token_ids.iter_mut().for_each(|tok| *tok += off);
-                f.all_token_ids = f.prompt_token_ids.clone();
+                f.all_token_ids = f.prompt_token_ids.clone().into();
                 t.allocate_slots(&f, n, 0, &[]).unwrap();
                 fillers.push(id);
             }
@@ -6000,7 +6000,7 @@ mod tests {
     fn hybrid_req_at(id: &str, n: usize, first: u32) -> Request {
         let mut r = hybrid_req(id, n);
         r.prompt_token_ids = (first..first + n as u32).collect();
-        r.all_token_ids = r.prompt_token_ids.clone();
+        r.all_token_ids = r.prompt_token_ids.clone().into();
         r
     }
 
@@ -7960,7 +7960,8 @@ mod tests {
             max_tokens: Some(100),
             ..Default::default()
         };
-        let probe = Request::new("p".into(), r.all_token_ids.clone(), params, 1.0, 0, 0, None);
+        let tokens = r.all_token_ids.to_vec();
+        let probe = Request::new("p".into(), tokens, params, 1.0, 0, 0, None);
         assert_eq!(t.get_computed_blocks(&probe).0, 64);
 
         assert_eq!(t.forget_unwritten(failed, &ids(&["r1"])), ["r1"]);
