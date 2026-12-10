@@ -227,7 +227,7 @@ pub fn gather_copy_opspec(
         df,
     );
     let mut op = pointwise_opspec_from_tile_split(
-        &tile_op,
+        &FramedTile::own(&tile_op),
         OpFunc::Identity,
         &[src],
         dst, // ⛔⛔⛔ RANK-3, AND THIS IS A CARD-MEASURED REQUIREMENT, NOT A PRESENTATION CHOICE. This flag was
@@ -578,7 +578,7 @@ pub fn scatter_copy_opspec(
     );
     // Rank-3 and `mb`-only core splits: the gather copy's two card-measured laws (see its call).
     let mut op = pointwise_opspec_from_tile_split(
-        &tile_op,
+        &FramedTile::own(&tile_op),
         OpFunc::Identity,
         &[src],
         dst,
@@ -697,7 +697,7 @@ pub fn page_gather_copy_opspec(
         df,
     );
     let mut op = pointwise_opspec_from_tile_split(
-        &tile_op,
+        &FramedTile::own(&tile_op),
         op_func,
         &ins,
         dst,
@@ -1446,19 +1446,103 @@ pub fn pointwise_opspec_from_tile(
     let division = layout.map_or(EwDivision::Law.resolve(stick_major, core_local), |l| {
         l.ew_law(stick_major, core_local)
     });
+    // Every operand is its whole tensor, so a stick-major op is whole.
+    let tile = FramedTile::of(division, stick_major, tile_op);
     pointwise_opspec_from_tile_split(
-        tile_op,
+        &tile,
         op,
         in_names,
         o_name,
         head_major,
         Division {
-            budget: division.budget(tile_op),
+            budget: division.budget(tile.op()),
             splitter: division.splitter(),
         },
         // Whole-tensor output — every caller but the gather copy, whose runs land at a base.
         OutView::whole(),
     )
+}
+
+/// How a pointwise op's operands present its rows: its own frame, or a grouped trip's batches over
+/// the flat rows ([`FramedTile::of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowsFrame {
+    Own,
+    TripBatches,
+}
+
+/// A pointwise op's tile and the frame its operands present its rows in: its own tile, or the tile
+/// folded over a grouped trip's batches ([`FramedTile::of`]).
+enum FramedTile<'a> {
+    Own(&'a TileOp),
+    TripBatches(TileOp),
+}
+
+impl<'a> FramedTile<'a> {
+    /// ⭐ AN OP OVER A GROUPED TRIP'S BATCHES STATES THEM ([`crate::work::batch_fold`]) — the one
+    /// choice both pointwise builders make: a `whole` op (stick-major, every operand its whole
+    /// tensor) under the trip's division ([`EwDivision::Batches`]) whose rows are the trip's batches
+    /// iterates `[x, mb]` over the flat rows the trip's contractions write in their folded frame, so
+    /// its cores are numbered by the same `slice_of` and hold the same rows of every value of the
+    /// trip. Any other op keeps its own tile.
+    fn of(division: EwDivision, whole: bool, tile_op: &'a TileOp) -> Self {
+        let folded = match division {
+            EwDivision::Batches { batches, rows, .. } if whole => {
+                crate::work::batch_fold(batches, rows, tile_op)
+            }
+            _ => None,
+        };
+        folded.map_or(FramedTile::Own(tile_op), FramedTile::TripBatches)
+    }
+
+    /// A gather's op, in its own frame.
+    fn own(tile_op: &'a TileOp) -> Self {
+        FramedTile::Own(tile_op)
+    }
+
+    fn op(&self) -> &TileOp {
+        match self {
+            FramedTile::Own(t) => t,
+            FramedTile::TripBatches(t) => t,
+        }
+    }
+
+    fn frame(&self) -> RowsFrame {
+        match self {
+            FramedTile::Own(_) => RowsFrame::Own,
+            FramedTile::TripBatches(_) => RowsFrame::TripBatches,
+        }
+    }
+}
+
+/// A trip-batched op's operand ([`RowsFrame::TripBatches`]), as the batched contraction states its
+/// activation and output: `[x, mb, out]` over the flat rows, to dxp innermost-first, each at its
+/// scale over the batches, the rows and the stick (`EwOperand::scale_batched`).
+fn trip_batches_arg(
+    is_input: bool,
+    name: &str,
+    scale: [Scale; 3],
+    plan: &crate::superdsc_opspec::WorkPlan,
+    df: Df,
+) -> Result<AnyTensorArg, String> {
+    Ok(AnyTensorArg::R3(
+        TensorArg::<3>::new(
+            is_input,
+            name.to_string(),
+            Role::Output,
+            scale,
+            plan.iter_syms(["x", "mb", "out"]),
+            ["x", "mb", "out"],
+            "out",
+            Allocation::Hbm,
+        )
+        .map_err(|e| e.0)?
+        .with_df(df)
+        .map_err(|e| e.0)?
+        .with_frame(crate::superdsc_opspec::ViewFrame::FoldedRows)
+        .with_device_order(["mb", "x", "out"])
+        .map_err(|e| e.0)?,
+    ))
 }
 
 /// The OUTPUT arg's own view — ONE value because it is one fact: where the output's window
@@ -1510,7 +1594,7 @@ struct Division<S> {
 /// unit is a function of which dims got split (see [`gather_copy_cores`]). Every other caller takes
 /// the [`EwDivision`] law through the wrapper above.
 fn pointwise_opspec_from_tile_split<S>(
-    tile_op: &TileOp,
+    tile: &FramedTile<'_>,
     op: OpFunc,
     in_names: &[&str],
     o_name: &str,
@@ -1523,6 +1607,7 @@ fn pointwise_opspec_from_tile_split<S>(
 where
     S: Fn(&[crate::superdsc_opspec::ItDim], u32) -> crate::work_split::Splits,
 {
+    let (tile_op, frame) = (tile.op(), tile.frame());
     let rows = tile_op
         .dims
         .iter()
@@ -1545,6 +1630,9 @@ where
     // `off` is the operand's own base in elements: 0 for every input (see `gather_copy_opspec`'s
     // `dst_off` for why the gathered source must not take one) and `out_offset` for the output.
     let mk = |is_input: bool, name: &str, off: u32| -> Result<AnyTensorArg, String> {
+        if frame == RowsFrame::TripBatches {
+            return trip_batches_arg(is_input, name, [Scale::Active; 3], &plan, tile_op.df);
+        }
         if stickmajor {
             Ok(AnyTensorArg::R2(
                 TensorArg::<2>::new(
@@ -1671,8 +1759,26 @@ pub fn pointwise_broadcast_opspec_from_tile(
         .filter(|i| i.y_broadcast() > 1)
         .map(|i| (i.y_broadcast(), i.y_order()))
         .collect();
-    // The row-split mode's order — `Some` exactly when an operand is a y-broadcast.
-    let spray = stated_ys.first().map(|&(_, order)| order);
+    // ⭐ AN OUTER SPRAY OVER ROWS THE TILE STATES FLAT IS A TRIP'S BATCHES — the source's rows sprayed
+    // down `y · mb` rows the tile states as one `mb` (no `y` past one): the batched contraction's own
+    // frame, the source read at its base for every batch ([`EwOperand::scale_batched`]), its rows
+    // folded into the batches by the trip's division ([`FramedTile::of`]). It is not the row-split
+    // mode.
+    let tile_states_y = tile_op
+        .dims
+        .iter()
+        .any(|d| d.dim == crate::wire::Dim::Y && d.size.get() > 1);
+    let batched_spray = (!stated_ys.is_empty()
+        && !tile_states_y
+        && stated_ys
+            .iter()
+            .all(|&(_, order)| order == crate::emit::SprayOrder::Outer))
+    .then(|| stated_ys[0].0);
+    // The row-split mode's order — `Some` exactly when an operand is a y-broadcast the tile states.
+    let spray = match batched_spray {
+        Some(_) => None,
+        None => stated_ys.first().map(|&(_, order)| order),
+    };
     if let Some(order) = spray {
         // ONE spray per op: every y-broadcast operand of one op sprays the broadcast's own extent,
         // at its own order, so a disagreement is two ops fused under one name.
@@ -1753,6 +1859,13 @@ pub fn pointwise_broadcast_opspec_from_tile(
     // `mb` under a `y` every core walks, which the card measured as row-mixing — so an op that
     // sprays takes this division or none.
     let spray_rows = spray.map(|order| order.rows());
+    // A stick-major op none of whose operands is a window of its tensor is whole ([`FramedTile::of`]),
+    // and so is a trip's batches sprayed: its rows are the batches' flat rows at any width.
+    let whole = (stickmajor || batched_spray.is_some())
+        && !any_row_window
+        && out_offset == 0
+        && inputs.iter().all(|i| i.col_offset() == 0);
+    let mut frame = RowsFrame::Own;
     let tiled = match (&division, spray_rows) {
         (CoreDivision::Gathered(g), None) => tile_op
             .tile(crate::device_gen::whole(), |_, _| g.splits(), "out")
@@ -1774,8 +1887,27 @@ pub fn pointwise_broadcast_opspec_from_tile(
                 (EwDivision::Writer(_), None) => EwDivision::Law.resolve(stickmajor, core_local),
                 (d, _) => d.resolve(stickmajor, core_local),
             };
-            tile_op
-                .tile(d.budget(tile_op), d.splitter(), "out")
+            let tile = FramedTile::of(d, whole, tile_op);
+            frame = tile.frame();
+            // The tile must state the same batches the operands spray, as a row-split op's tile
+            // states its spray on `y` (above).
+            let tile_x = tile
+                .op()
+                .dims
+                .iter()
+                .find(|d| d.dim == crate::wire::Dim::X)
+                .map(|d| d.size.get());
+            if let Some(y) = batched_spray
+                && tile_x != Some(y)
+            {
+                return Err(format!(
+                    "{o_name}: the y-broadcast operands spray {y} over rows the tile states flat, \
+                     and the tile states {tile_x:?} batches — the tile and the operands disagree \
+                     on the op's batches"
+                ));
+            }
+            tile.op()
+                .tile(d.budget(tile.op()), d.splitter(), "out")
                 .map_err(|e| e.0)?
         }
         (stated, Some(_)) => {
@@ -1858,6 +1990,9 @@ pub fn pointwise_broadcast_opspec_from_tile(
               off: u32,
               dev_rows: Option<u32>|
      -> Result<AnyTensorArg, String> {
+        if frame == RowsFrame::TripBatches {
+            return trip_batches_arg(is_input, name, scale, &plan, df);
+        }
         if stickmajor {
             let t = TensorArg::<2>::new(
                 is_input,
@@ -1918,9 +2053,10 @@ pub fn pointwise_broadcast_opspec_from_tile(
         ins.push(mk(
             true,
             inp.name(),
-            match spray {
-                Some(order) => inp.scale_sprayed(order),
-                None => inp.scale(),
+            match (spray, frame) {
+                (Some(order), _) => inp.scale_sprayed(order),
+                (None, RowsFrame::TripBatches) => inp.scale_batched(),
+                (None, RowsFrame::Own) => inp.scale(),
             },
             inp.col_offset(),
             inp.row_window().map(|w| w.parent_rows()),

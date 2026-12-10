@@ -88,6 +88,7 @@ fn spliced_rmsnorm_lowers_through_the_door() {
         // The layout the tape walk computes for this graph.
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
+            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -146,6 +147,7 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
         // wiring, not an assertion here: the door refuses below).
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
+            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -219,6 +221,7 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
         let scale_ir = rmsnorm_ir(m, c, GainConvention::Scale);
         let scale_layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &scale_ir,
+            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -284,6 +287,7 @@ fn spliced_silumul_lowers_through_the_door() {
         // The layout the tape walk computes for this graph.
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
+            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -379,6 +383,7 @@ fn a_column_chunked_silumul_splices_through_the_door() {
     let weight_ids: HashSet<u32> = [0u32, 1u32].into_iter().collect();
     let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
         &chunked,
+        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
         &weight_ids,
         PagedRows::Sequence,
         &[],
@@ -481,6 +486,7 @@ fn spliced_elementwise_lowers_through_the_door() {
             // The layout the tape walk computes for this graph.
             let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,
+                &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
                 &weight_ids,
                 PagedRows::Sequence,
                 &[],
@@ -594,6 +600,7 @@ fn spliced_dense_matmul_lowers_through_the_door() {
         // true` is the decode/batched shape).
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
+            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -865,8 +872,6 @@ fn spliced_node_group(
     at: usize,
 ) -> scratchy_target_spyre::bundle_code::LaunchGroup<'static, ktir_superdsc::collective::TpWorld<1>>
 {
-    use std::borrow::Cow;
-
     let node = &ir.nodes[at];
     let spliced =
         scratchy_triton_splice::lower::<ktir_superdsc::collective::TpWorld<1>, _>(node, ir, true)
@@ -875,9 +880,24 @@ fn spliced_node_group(
         .ktir
         .as_ref()
         .expect("spliced op carries its program");
+    ktir_node_group(k_node)
+}
+
+/// A program as a one-program launch group bound by its own numbering.
+#[cfg(feature = "spyre-emu")]
+fn ktir_node_group(
+    k_node: &ktir_superdsc::ktir_node::KtirNode,
+) -> scratchy_target_spyre::bundle_code::LaunchGroup<'static, ktir_superdsc::collective::TpWorld<1>>
+{
+    use std::borrow::Cow;
 
     // The launch binding: parameter `i` -> `bindings[i]`, exactly the pairing
     // `build_spec` reads off `LaunchProgram::args` — the tape's own numbering.
+    assert_eq!(
+        k_node.func.arguments.len(),
+        k_node.bindings.len(),
+        "every parameter is bound, each exactly once"
+    );
     let args: Vec<(
         ktir_core::ir::Ssa,
         scratchy_target_spyre::bundle_code::PlaceId,
@@ -885,10 +905,11 @@ fn spliced_node_group(
         .func
         .arguments
         .iter()
-        .map(|(ssa, _ty)| {
+        .zip(&k_node.bindings)
+        .map(|((ssa, _ty), b)| {
             (
                 *ssa,
-                scratchy_target_spyre::bundle_code::PlaceId::Act(k_node.bindings[ssa.slot()].get()),
+                scratchy_target_spyre::bundle_code::PlaceId::Act(b.get()),
             )
         })
         .collect();
@@ -1146,6 +1167,7 @@ fn spliced_scalarmul_lowers_through_the_door() {
         // The layout the tape walk computes for this graph.
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
+            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -1203,6 +1225,7 @@ fn spliced_column_chunked_scalarmul_lowers_per_chunk() {
     let weight_ids: HashSet<u32> = [0u32].into_iter().collect();
     let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
         &ir,
+        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
         &weight_ids,
         PagedRows::Sequence,
         &[],
@@ -1499,6 +1522,7 @@ fn batched_decode_odd_vocab_lm_head_splices() {
 
     let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
         &ir,
+        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
         &weight_ids,
         PagedRows::Sequence,
         &[],
@@ -1555,6 +1579,7 @@ fn spliced_prefill_lm_head_fold_lowers_through_the_door() {
         let weight_ids: HashSet<u32> = [0u32, 1u32].into_iter().collect();
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
+            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -1633,6 +1658,7 @@ fn spliced_fp8_matmul_lowers_through_the_door() {
         // The layout the tape walk computes for this graph.
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
+            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -1933,6 +1959,7 @@ fn spliced_rope_lowers_through_the_door() {
             // The layout the tape walk computes for this graph.
             let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,
+                &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
                 &weight_ids,
                 PagedRows::Sequence,
                 &[],
@@ -2734,6 +2761,7 @@ fn the_pools_page_count_moves_no_synthetic() {
             }
             compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,
+                &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
                 &HashSet::new(),
                 PagedRows::Sequence,
                 &[],
@@ -4052,6 +4080,7 @@ fn the_tall_wide_hidden_rmsnorm_mean_splits_through_the_door() {
     let weight_ids: HashSet<u32> = [0u32, 1u32].into_iter().collect();
     let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
         &ir,
+        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
         &weight_ids,
         PagedRows::Sequence,
         &[],
@@ -4135,4 +4164,332 @@ fn the_tall_wide_hidden_rmsnorm_mean_splits_through_the_door() {
          split's slices are single-trip by construction, but the program's wide pointwise \
          applies tile"
     );
+}
+
+/// ⭐ THE ROUTED BLOCK IN LOCKSTEP — `kernels/moe.py` run on each rank's share of a routed-expert
+/// block, the ranks' results summed as the all-reduce sums them, against the block run on one rank.
+/// Every piece is the one the bake takes:
+/// - the split is the analysis's own: [`scratchy_subtile::tensor_parallel::shard`] of the shared
+///   fixture, at spyre's granule and decode settle;
+/// - each rank's kernel is the one bound at the rank's geometry: the width its gate projection
+///   states, and the form and expert group that geometry takes ([`RoutedBlockGeometry::grouped`]);
+/// - each rank's banks are the checkpoint's, cut by the rank's slice law and staged as its kernel
+///   binds them ([`scratchy_target_spyre::wiring::bank_box`]);
+/// - its compiler buffers are the ones the bake mints
+///   ([`scratchy_target_spyre::routed_block::compiler_buffer_consts`]);
+/// - the ranks' results sum by the pairwise tree
+///   ([`scratchy_subtile::tensor_parallel::pairwise_tree`]).
+///
+/// [`RoutedBlockGeometry::grouped`]: scratchy_triton_splice::RoutedBlockGeometry::grouped
+#[cfg(feature = "spyre-emu")]
+mod routed_block_lockstep {
+    use scratchy_subtile::fixtures::routed_block_at::{DOWN, GATE, GATE_OP, LOGITS_OP, UP, X};
+    use scratchy_subtile::subtile_ir::{SourceShape, SubOp};
+    use scratchy_subtile::tensor_parallel::{
+        Placement, Rank, SourceShard, TpWorld, World, cut_box, pairwise_tree, ranks, shard,
+    };
+    use scratchy_target_spyre::tp_plan::{SPYRE_DECODE_SETTLE, SPYRE_SPLIT_GRANULE};
+    use scratchy_triton_splice::{
+        ExpertGroup, ROUTED_BLOCK_OPERANDS, RoutedBlockGeometry, RoutedOperand,
+    };
+
+    /// A block's rows and shape; each case states its intermediate.
+    #[derive(Clone, Copy, Debug)]
+    struct Block {
+        tokens: u32,
+        hidden: u32,
+        experts: u32,
+        top_k: u32,
+        /// The kernel entry the block's rows take at this shape.
+        entry: &'static str,
+    }
+
+    /// One row at top-8 of 16 experts: the one-row decode rung's form.
+    const GATHERED_ONE: Block = Block {
+        tokens: 1,
+        hidden: 128,
+        experts: 16,
+        top_k: 8,
+        entry: "moe_gathered",
+    };
+
+    /// Two rows at top-8 of 16 experts: 16 expert blocks moved, no more than the bank holds.
+    const GATHERED: Block = Block {
+        tokens: 2,
+        ..GATHERED_ONE
+    };
+
+    /// Eight rows at top-2 of 8 experts: 16 expert blocks, past the bank's 8.
+    const PERSISTENT: Block = Block {
+        tokens: 8,
+        hidden: 128,
+        experts: 8,
+        top_k: 2,
+        entry: "moe_persistent",
+    };
+
+    /// The routing's softmax temperature, an input of every geometry here (the fixture states no
+    /// scale op for the bake to read one from), the same on every rank and on the one-rank block.
+    const ROUTE_SCALE: f32 = 0.25;
+
+    /// The block's f16 arithmetic rounds through about four steps in sequence, and the ranks' f16
+    /// partials add one more: a few 1e-3 of the output scale. 2e-2 is an order of magnitude over
+    /// it, and an order of magnitude under the control's distance (asserted ≥ 10×).
+    const TOLERANCE: f32 = 2e-2;
+
+    /// Deterministic values in `±scale` (a fixed LCG; no RNG dependency).
+    fn fill(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    /// One draw of the block's inputs: x and the router's logits as the forward states them, the
+    /// banks as the tape's sources hold them (`[E·I, H]` gate and up, `[E·H, I]` down).
+    struct Checkpoint {
+        x: Vec<f32>,
+        logits: Vec<f32>,
+        gate: Vec<f32>,
+        up: Vec<f32>,
+        down: Vec<f32>,
+        scale: Vec<f32>,
+    }
+
+    fn draw(b: Block, inter: u32, seed: u64) -> Checkpoint {
+        let (t, h, i, e) = (
+            b.tokens as usize,
+            b.hidden as usize,
+            inter as usize,
+            b.experts as usize,
+        );
+        Checkpoint {
+            x: fill(t * h, seed, 1.0),
+            logits: fill(t * e, seed + 1, 3.0),
+            gate: fill(e * i * h, seed + 2, 1.0 / (h as f32).sqrt()),
+            up: fill(e * i * h, seed + 3, 1.0 / (h as f32).sqrt()),
+            down: fill(e * h * i, seed + 4, 1.0 / (i as f32).sqrt()),
+            scale: fill(e, seed + 5, 0.5).iter().map(|v| v + 1.0).collect(),
+        }
+    }
+
+    /// Each rank's `[tokens, hidden]` result in world `T`, in rank order.
+    fn per_rank<T: World>(b: Block, inter: u32, c: &Checkpoint) -> Vec<Vec<f32>> {
+        let input = scratchy_subtile::fixtures::routed_block(b.hidden, inter, b.experts, b.top_k);
+        let sf = shard::<T>(&input, SPYRE_SPLIT_GRANULE, SPYRE_DECODE_SETTLE, &[])
+            .unwrap_or_else(|e| panic!("{} ranks: the block does not shard: {e:?}", T::RANKS));
+        // The kernel's boundary is the reference's: x and the router's logits in, each read whole
+        // by every rank.
+        assert_eq!(sf.placements[LOGITS_OP], Placement::Whole);
+        assert_eq!(sf.sources[X], SourceShard::Whole);
+        let SubOp::ExpertMatmul { n: inter_local, .. } = sf.local.ops[sf.op_map[GATE_OP]].op else {
+            panic!("the gate is an expert projection on every rank");
+        };
+        let g = RoutedBlockGeometry {
+            tokens: b.tokens,
+            hidden: b.hidden,
+            inter: inter_local,
+            experts: b.experts,
+            top_k: b.top_k,
+            route_scale: ROUTE_SCALE,
+            group: ExpertGroup::ONE,
+        }
+        .grouped()
+        .unwrap_or_else(|e| panic!("{} ranks: {e}", T::RANKS));
+        let kernel = scratchy_triton_splice::routed_block_kernel(g)
+            .unwrap_or_else(|e| panic!("{} ranks: {e}", T::RANKS));
+        assert_eq!(kernel.spec.kernel, b.entry, "the form {g:?} takes");
+        ranks::<T>()
+            .map(|r| on_rank(g, &input.sources, &sf.sources, r, c))
+            .collect()
+    }
+
+    /// The block's kernel at `g` on rank `r`: its banks cut by the rank's slice laws and staged as
+    /// the kernel binds them, through the production session entry.
+    fn on_rank<T: World>(
+        g: RoutedBlockGeometry,
+        shapes: &[SourceShape],
+        shards: &[SourceShard],
+        r: Rank<T>,
+        c: &Checkpoint,
+    ) -> Vec<f32> {
+        use scratchy_target_spyre::HostBytes;
+        use scratchy_tensors::DType;
+        let node = scratchy_triton_splice::routed_block_kernel(g)
+            .and_then(|k| k.program())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let tid = |op: RoutedOperand| -> u64 {
+            let at = ROUTED_BLOCK_OPERANDS
+                .iter()
+                .position(|&o| o == op)
+                .expect("a stated operand of the block");
+            u64::from(node.bindings[at].get())
+        };
+        let f16 = |v: &[f32]| -> Vec<u8> {
+            v.iter()
+                .flat_map(|&a| half::f16::from_f32(a).to_le_bytes())
+                .collect()
+        };
+        let mut weights = Vec::new();
+        for (op, src, full) in [
+            (RoutedOperand::Gate, GATE, &c.gate),
+            (RoutedOperand::Up, UP, &c.up),
+            (RoutedOperand::Down, DOWN, &c.down),
+        ] {
+            let rows = g
+                .bank_rows(op)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .expect("a bank of the block");
+            let share = shards[src].share_box(shapes[src], r);
+            let staged = scratchy_target_spyre::wiring::bank_box(&rows, share)
+                .unwrap_or_else(|e| panic!("rank {}: `{}`: {e:?}", r.get(), op.name()));
+            let (sr, sc) = rows.staged_shape();
+            let extents = (sr as usize, sc.get() as usize);
+            weights.push((
+                tid(op) as usize,
+                HostBytes::Owned(f16(&cut_box(full, staged, extents))),
+                DType::F16,
+                vec![extents.0, extents.1],
+            ));
+        }
+        weights.push((
+            tid(RoutedOperand::PerExpertScale) as usize,
+            HostBytes::Owned(f16(&c.scale)),
+            DType::F16,
+            vec![1, g.experts as usize],
+        ));
+        let consts = scratchy_target_spyre::routed_block::compiler_buffer_consts(g)
+            .unwrap_or_else(|e| panic!("{e}"));
+        for ((_, k), b) in consts
+            .iter()
+            .zip(&node.bindings[ROUTED_BLOCK_OPERANDS.len()..])
+        {
+            let (bytes, dt, [rows, cols]) = k.build::<T>(None);
+            weights.push((
+                b.get() as usize,
+                HostBytes::Owned(bytes),
+                dt,
+                vec![rows, cols],
+            ));
+        }
+        let out = tid(RoutedOperand::Out);
+        let (t, h, e) = (g.tokens as usize, g.hidden as usize, g.experts as usize);
+        let mut session = scratchy_target_spyre::runner::SpyreSession::new_multi(
+            &[(&[super::ktir_node_group(&node)], &[out])],
+            weights,
+        )
+        .unwrap_or_else(|e| panic!("rank {}: the block's session: {e}", r.get()));
+        let got = session
+            .run_step(
+                0,
+                vec![
+                    (tid(RoutedOperand::X), c.x.clone(), vec![t, h]),
+                    (
+                        tid(RoutedOperand::RouterLogits),
+                        c.logits.clone(),
+                        vec![t, e],
+                    ),
+                    (out, vec![0.0; t * h], vec![t, h]),
+                ],
+                &[(out, t * h)],
+            )
+            .unwrap_or_else(|e| panic!("rank {}: the block's run: {e}", r.get()));
+        got[&out].clone()
+    }
+
+    /// The largest difference, over the reference's largest magnitude.
+    fn worst(got: &[f32], want: &[f32]) -> f32 {
+        let scale = want.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-3);
+        got.iter()
+            .zip(want)
+            .map(|(g, w)| (g - w).abs() / scale)
+            .fold(0f32, f32::max)
+    }
+
+    /// The ranks of `T` summed against the block on one rank, and the control: the same sum with
+    /// rank 0's share left out, which a block that splits must miss by far.
+    fn check<T: World>(b: Block, inter: u32, seed: u64) {
+        let c = draw(b, inter, seed);
+        let one = per_rank::<TpWorld<1>>(b, inter, &c).swap_remove(0);
+        let shares = per_rank::<T>(b, inter, &c);
+        let summed = pairwise_tree(shares.clone()).swap_remove(0);
+        let mut without = shares;
+        without[0].iter_mut().for_each(|v| *v = 0.0);
+        let control = pairwise_tree(without).swap_remove(0);
+        let (err, off) = (worst(&summed, &one), worst(&control, &one));
+        println!(
+            "{} {} ranks, intermediate {inter}: worst {err:.3e}, control {off:.3e}",
+            b.entry,
+            T::RANKS
+        );
+        assert!(
+            err < TOLERANCE,
+            "{} at {} ranks, intermediate {inter}: the ranks' sum differs from one rank by \
+             {err:.3e} of the output scale",
+            b.entry,
+            T::RANKS
+        );
+        assert!(
+            off > 10.0 * TOLERANCE,
+            "{} at {} ranks, intermediate {inter}: the control is only {off:.3e} away",
+            b.entry,
+            T::RANKS
+        );
+    }
+
+    /// 704 over 2, the world a card pair checks, at one row: a 384-channel block, the last rank's
+    /// 320 real.
+    #[test]
+    fn gathered_one_token_704_over_two() {
+        check::<TpWorld<2>>(GATHERED_ONE, 704, 10);
+    }
+
+    /// The same at two rows.
+    #[test]
+    fn gathered_two_tokens_704_over_two() {
+        check::<TpWorld<2>>(GATHERED, 704, 16);
+    }
+
+    /// 176 channels over 2 ranks: a 128-channel block, the last rank's 48 real.
+    #[test]
+    fn gathered_two_ranks_short_last() {
+        check::<TpWorld<2>>(GATHERED, 176, 11);
+    }
+
+    /// 176 over 4: a 64-channel block, rank 2's 48 real and rank 3's none.
+    #[test]
+    fn gathered_four_ranks_short_and_empty() {
+        check::<TpWorld<4>>(GATHERED, 176, 12);
+    }
+
+    #[test]
+    fn persistent_two_ranks_short_last() {
+        check::<TpWorld<2>>(PERSISTENT, 176, 13);
+    }
+
+    #[test]
+    fn persistent_four_ranks_short_and_empty() {
+        check::<TpWorld<4>>(PERSISTENT, 176, 14);
+    }
+
+    /// gemma-4-26b's 704 over 4: a 192-channel block, the last rank's 128 real.
+    #[test]
+    fn gathered_704_over_four() {
+        check::<TpWorld<4>>(GATHERED, 704, 15);
+    }
+
+    #[test]
+    fn persistent_704_over_four() {
+        check::<TpWorld<4>>(PERSISTENT, 704, 17);
+    }
+
+    #[test]
+    fn persistent_704_over_two() {
+        check::<TpWorld<2>>(PERSISTENT, 704, 18);
+    }
 }

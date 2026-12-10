@@ -132,19 +132,21 @@ fn defer_seat_tables(
         )
         .ok()
     }
-    // A staged table's `(tid, rows)` by its kernel operand number (the doc
-    // order in `sample_staged_tables`).
+    // A staged table's `(tid, rows)` by its table name.
     fn uniform(
         consts: &'static [scratchy_target_spyre::wiring::BakedLoadConst],
-        operand: u8,
+        table: scratchy_target_spyre::wiring::SampleTable,
     ) -> Option<(u32, usize)> {
         consts.iter().find_map(|c| match c.kind() {
-            scratchy_target_spyre::wiring::LoadConst::SampleTable {
-                operand: o, rows, ..
-            } if o == operand => Some((c.tid(), rows as usize)),
+            scratchy_target_spyre::wiring::LoadConst::SampleTable { table: t, rows, .. }
+                if t == table =>
+            {
+                Some((c.tid(), rows as usize))
+            }
             _ => None,
         })
     }
+    use scratchy_target_spyre::wiring::SampleTable;
     let rows = width.get();
     let mut seeds = Vec::with_capacity(seat.seed_words.len());
     for (k, &tid) in seat.seed_words.iter().enumerate() {
@@ -172,20 +174,24 @@ fn defer_seat_tables(
     const U32_ELEMS_PER_STICK: usize =
         <ktir_superdsc::superdsc_opspec::SenUint32 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK
             as usize;
-    // ⭐ THE PLACEMENT IS THE LAUNCH'S ROWS on a batched rung: the wiring's
-    // kind carries the single-request meta while the rung's graph mints the
-    // table at the baked width, so reading the LAUNCH's width (max'd with the
-    // table's own) is what measures whether every stick head the launch
-    // addresses actually holds the constant — a staged one-word stream
+    // ⭐ THE PLACEMENT IS THE LAUNCH'S ROWS: reading the LAUNCH's width (max'd
+    // with the table's own) is what measures whether every stick head the
+    // launch addresses actually holds the constant — a staged one-word stream
     // leaves rows past 0 reading ZERO.
     let mut hash: [Option<(scratchy_target_spyre_card::superdsc_exec::DeferredRead, u32)>; 4] =
         [None, None, None, None];
-    for (h, operand) in [(0usize, 10u8), (1, 11), (2, 12), (3, 13)] {
-        hash[h] = uniform(b.wiring.load_consts, operand).and_then(|(tid, trows)| {
+    let hash_tables = [
+        SampleTable::Hc1,
+        SampleTable::Hc2,
+        SampleTable::Hc3,
+        SampleTable::C256,
+    ];
+    for (slot, table) in hash.iter_mut().zip(hash_tables) {
+        *slot = uniform(b.wiring.load_consts, table).and_then(|(tid, trows)| {
             defer_words(pf, tid, trows.max(rows) * U32_ELEMS_PER_STICK).map(|r| (r, tid))
         });
     }
-    let lane = uniform(b.wiring.load_consts, 14)
+    let lane = uniform(b.wiring.load_consts, SampleTable::Lane)
         .and_then(|(tid, _)| defer_words(pf, tid, 4).map(|r| (r, tid)));
     Some(SeatTables {
         seeds,
@@ -506,6 +512,11 @@ impl SubmittedDecode {
     pub(crate) fn slots(&self) -> impl Iterator<Item = crate::card::exec::SeatSlot> {
         self.rows.slots()
     }
+
+    /// The first of [`Self::slots`] — the first window's, a lone packed tail's own.
+    pub(crate) fn first_slot(&self) -> crate::card::exec::SeatSlot {
+        self.rows.first()
+    }
 }
 
 /// ⭐ THE SUFFIX'S MINTED SAMPLER, ONE BUNDLE: where the seeds come from and the per-row
@@ -569,9 +580,9 @@ pub(crate) struct LaunchScratch {
 /// per trip. The launch is handed the same position, so the body staged for and the body launched
 /// are one body by construction.
 ///
-/// `b` is the wiring the rung runs under — its own for a prompt chunk and the one-request decode,
-/// the one-request decode's for a decode batch rung (the same tape at `width` rows, addressed by
-/// fingerprint; `width` is the rung's own baked row count, which every extent here is sized by).
+/// `b` is the wiring the rung runs under — always its own: a prompt chunk's, the one-request
+/// decode's, a decode batch rung's (`DecodeBatchRung::wiring`); `width` is the rung's own baked row
+/// count, which every extent here is sized by.
 ///
 /// ⭐⭐ EVERY LAUNCH IS SUBMITTED, NONE IS WAITED ON. A decode step, every chunk of a prompt and a
 /// wave of tails all take this one body: stage, submit on the card's launch stream
@@ -1686,13 +1697,53 @@ pub(crate) fn superdsc_forward_chunk(
     // chunks submit back to back, and the ONE host wait a prompt meets is the drain that
     // owes this piece.
     let mut owed: Option<crate::card::exec::InFlightStep> = None;
+    // The request's tokens at positions `from..to`, as a chunk seeds them.
+    let toks_at = |from: usize, to: usize| {
+        (from..to)
+            .map(|p| {
+                tokens.token_at(id, p).map(|t| t as usize).ok_or_else(|| {
+                    werr(format!(
+                        "superdsc prefill: chunk wants token {p} but this request has {}",
+                        tokens.token_count(id),
+                    ))
+                })
+            })
+            .collect::<ExecutorResult<Vec<usize>>>()
+    };
     while pos < end {
         let left = end - pos;
         // ⭐ THE ONE SELECTION — the chunk's rung by its reach and rows, its session and its wiring
         // borrowed together off that one rung, and THE SEAT IT RAN ON carried beside them, so the
         // prompt-final chunk's piece can state which session owes its read (the drain resolves it
         // back through `SuperDscBundle::step_session`).
-        let seat = chunks.seat_for(pos, left);
+        let seat = match chunks.seat_for(pos, left) {
+            crate::card::types::LoneSeat::Family(seat) => seat,
+            crate::card::types::LoneSeat::Packed(rung) => {
+                // ⭐ A LONE TAIL ON A PACKED RUNG — a wave of one: its rows are the rung's first
+                // window, the windows past it padded, and its pick that window's slot. The rung's
+                // window holds every row left (the seat rule's own condition), so it finishes
+                // this step's tokens.
+                let tail = PackedTail {
+                    id,
+                    start: pos,
+                    toks: toks_at(pos, end)?,
+                    blocks: blocks.clone(),
+                    draw: req.draw,
+                    finishes: end >= tokens.prompt_len(id),
+                };
+                let tail = std::slice::from_ref(&tail);
+                if let Some(sub) = packed_launch(sh, &mut chunks.packed, stage, rung, tail)? {
+                    let pick = crate::card::exec::OwedPick::Slot(sub.first_slot());
+                    owed = Some(crate::card::exec::InFlightStep {
+                        sub,
+                        seat: crate::card::types::StepSeat::Prefix(rung),
+                        owed: crate::card::exec::Owed::Prompt { id, pick },
+                    });
+                }
+                pos = end;
+                continue;
+            }
+        };
         let ChunkRung {
             width: rung,
             meta,
@@ -1702,16 +1753,7 @@ pub(crate) fn superdsc_forward_chunk(
         let seat = crate::card::types::StepSeat::Chunk(seat);
         let width = rung.count();
         let real = left.min(width);
-        let chunk_toks: Vec<usize> = (pos..pos + real)
-            .map(|p| {
-                tokens.token_at(id, p).map(|t| t as usize).ok_or_else(|| {
-                    werr(format!(
-                        "superdsc prefill: chunk wants token {p} but this request has {}",
-                        tokens.token_count(id),
-                    ))
-                })
-            })
-            .collect::<ExecutorResult<Vec<usize>>>()?;
+        let chunk_toks: Vec<usize> = toks_at(pos, pos + real)?;
         let last = pos + real == end;
         let finishes = last && end >= tokens.prompt_len(id);
         // ⭐ THE CHUNK'S END IS ITS OWN: a chunk that does not finish the prompt only
@@ -1747,7 +1789,10 @@ pub(crate) fn superdsc_forward_chunk(
             owed = Some(crate::card::exec::InFlightStep {
                 sub,
                 seat,
-                owed: crate::card::exec::Owed::Prompt { id },
+                owed: crate::card::exec::Owed::Prompt {
+                    id,
+                    pick: crate::card::exec::OwedPick::One,
+                },
             });
         } else {
             run_card_launch::<Forwards>(rows_in, sh, sess, stage, meta, rung, laws)?;
@@ -1808,6 +1853,41 @@ pub(crate) fn superdsc_forward_packed(
     rung: PrefixRung,
     tails: &[PackedTail],
 ) -> ExecutorResult<Option<crate::card::exec::InFlightStep>> {
+    Ok(packed_launch(sh, prefix, stage, rung, tails)?.map(|sub| {
+        // ⭐ THE WAVE'S SLOTS, MINTED BY THE LAUNCH ITSELF — one per window
+        // the rung's seat laid ([`SubmittedDecode::slots`]), tail `r` riding
+        // window `r`. ONE mint, consumed by the drain's owed rows and the
+        // exit's laid rows alike; a mid-prompt tail's pick is computed and
+        // never read — the wave's own law.
+        let wave_rows: Vec<crate::card::exec::OwedTail> = tails
+            .iter()
+            .zip(sub.slots())
+            .map(|(t, slot)| crate::card::exec::OwedTail {
+                id: t.id,
+                pick: t.finishes.then_some(slot),
+            })
+            .collect();
+        crate::card::exec::InFlightStep {
+            sub,
+            seat: crate::card::types::StepSeat::Prefix(rung),
+            owed: crate::card::exec::Owed::Wave { rows: wave_rows },
+        }
+    }))
+}
+
+/// ⭐ THE PACKED LAUNCH — `tails` on the packed rung `rung`, tail `r` riding window `r`
+/// ([`superdsc_forward_packed`] states the window law), its windows past the tails padded. The
+/// submitted step when any tail finishes its prompt (the readback carries one pick per window,
+/// owed through the caller's piece); `None` when every tail only forwards. Both a wave and a
+/// lone tail the chunk ladder seats on a packed rung ([`crate::card::types::LoneSeat::Packed`])
+/// launch through here, so the two cannot stage a window two ways.
+fn packed_launch(
+    sh: &Shared<'_>,
+    prefix: &mut PrefixLadder,
+    stage: &mut crate::card::types::StepStage,
+    rung: PrefixRung,
+    tails: &[PackedTail],
+) -> ExecutorResult<Option<crate::spyre_forward::SubmittedDecode>> {
     let (meta, sess) = prefix.packed_parts(rung);
     let (w, s) = (rung.width(), rung.seqs());
     // ⭐ REQUEST `r`'S OWN STEP — its tail's rows from its own start, at most the window's
@@ -1838,8 +1918,8 @@ pub(crate) fn superdsc_forward_packed(
     // ([`Forwards`] — no read, no wait, the host returns while the card runs the wave), and
     // a wave with a finishing tail picks ([`Picks`] — the readback carries `s` picks, one
     // per window, and they are owed through the piece).
-    let piece = if tails.iter().any(|t| t.finishes) {
-        let sub = run_card_launch::<Picks>(
+    let sub = if tails.iter().any(|t| t.finishes) {
+        Some(run_card_launch::<Picks>(
             LaunchRows::Packed {
                 steps: &steps,
                 width: w,
@@ -1853,25 +1933,7 @@ pub(crate) fn superdsc_forward_packed(
                 seeds: ktir_superdsc::sdsc_abstract::SeedSource::Host(&seeds),
                 laws: SeatLaws::Packed { draws: &draws },
             },
-        )?;
-        // ⭐ THE WAVE'S SLOTS, MINTED BY THE LAUNCH ITSELF — one per window
-        // the rung's seat laid ([`SubmittedDecode::slots`]), tail `r` riding
-        // window `r`. ONE mint, consumed by the drain's owed rows and the
-        // exit's laid rows alike; a mid-prompt tail's pick is computed and
-        // never read — the wave's own law.
-        let wave_rows: Vec<crate::card::exec::OwedTail> = tails
-            .iter()
-            .zip(sub.slots())
-            .map(|(t, slot)| crate::card::exec::OwedTail {
-                id: t.id,
-                pick: t.finishes.then_some(slot),
-            })
-            .collect();
-        Some(crate::card::exec::InFlightStep {
-            sub,
-            seat: crate::card::types::StepSeat::Prefix(rung),
-            owed: crate::card::exec::Owed::Wave { rows: wave_rows },
-        })
+        )?)
     } else {
         run_card_launch::<Forwards>(
             LaunchRows::Packed {
@@ -1895,7 +1957,7 @@ pub(crate) fn superdsc_forward_packed(
         tails.len(),
         seeds.len()
     );
-    Ok(piece)
+    Ok(sub)
 }
 
 /// Run the prompt tokens `toks` at absolute positions `start..start+toks.len()` on the card's

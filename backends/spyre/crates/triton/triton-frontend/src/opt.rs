@@ -41,10 +41,10 @@
 //! 5. [`symbol_dce`] -- the private helpers, once nothing calls them.
 //!
 //! `ttir-combine` and `reorder-broadcast` are NOT ported whole, and that is a measurement
-//! rather than an omission: `tests/make_ttir.rs` diffs all thirteen configurations
-//! field by field and neither pass changes any of them. The two `ttir-combine` patterns a
-//! kernel has needed are ported one by one, each with the kernel that needed it:
-//! [`rank_reduce_descriptor_loads`] and [`combine_add_ptrs`].
+//! rather than an omission: `tests/make_ttir.rs` diffs every configuration field by field,
+//! and the patterns a kernel has needed are ported one by one, each with the kernel that
+//! needed it: `ttir-combine`'s [`rank_reduce_descriptor_loads`] and [`combine_add_ptrs`], and
+//! `reorder-broadcast`'s unary [`move_broadcast_after_elementwise`].
 //!
 //! # WHAT THIS DELIBERATELY DOES NOT REPRODUCE, AND WHY IT CANNOT MATTER
 //!
@@ -81,17 +81,23 @@ pub fn make_ttir(m: &mut Module) -> Result<()> {
         let mut changed = false;
         changed |= fold_identity_casts(m);
         changed |= fold_constant_arith(m);
+        changed |= fold_constant_selects(m);
         changed |= fold_int_identities(m);
         changed |= fold_float_identities(m);
         changed |= fold_constant_int_casts(m);
         changed |= fold_constant_int_to_float(m);
+        changed |= fold_truncf_of_int_to_float(m);
         changed |= fold_splat_of_constant(m);
         changed |= rank_reduce_descriptor_loads(m);
         changed |= combine_add_ptrs(m);
         changed |= sort_commutative_operands(m);
+        changed |= move_broadcast_after_elementwise(m);
         changed |= promote_single_trip_loops(m);
-        changed |= cse(m);
+        // DEAD CODE GOES BEFORE CSE, as the C++ pipeline orders them (its canonicalizer, which
+        // erases dead ops, runs before `cse`): merging a dead occurrence with a live one first
+        // would keep the dead one's position.
         changed |= dce(m);
+        changed |= cse(m);
         if !changed {
             break;
         }
@@ -602,6 +608,71 @@ pub fn fold_constant_int_to_float(m: &mut Module) -> bool {
     changed
 }
 
+/// `arith.truncf` of an `arith.sitofp` / `arith.uitofp` -> one `sitofp` / `uitofp` at the
+/// `truncf`'s type, when the `truncf` states no rounding mode: MLIR's `TruncFSIToFPToSIToFP` and
+/// `TruncFUIToFPToUIToFP` canonicalization patterns (`ArithCanonicalization.td`).
+///
+/// MEASURED in `moe_persistent_grouped`: the group's lane ids are
+/// `tl.arange(0, GROUP)[:, None].to(tl.float32).to(tl.float16)`, which the raw states as a `sitofp`
+/// to f32 and a `truncf` to f16, and the golden as one `sitofp` to f16. The `truncf` is rewritten in
+/// place, keeping its result value. The cast it read is left to `dce` in the same fixed point when
+/// nothing else reads it.
+pub fn fold_truncf_of_int_to_float(m: &mut Module) -> bool {
+    fn casts(ops: &[Op], out: &mut HashMap<ValueId, (String, ValueId)>) {
+        for op in ops {
+            if matches!(op.name.as_str(), "arith.sitofp" | "arith.uitofp")
+                && op.operands.len() == 1
+                && op.results.len() == 1
+            {
+                out.insert(op.results[0], (op.name.clone(), op.operands[0]));
+            }
+            for r in &op.regions {
+                for b in &r.blocks {
+                    casts(&b.ops, out);
+                }
+            }
+        }
+    }
+    fn walk(ops: &mut [Op], casts: &HashMap<ValueId, (String, ValueId)>, changed: &mut bool) {
+        for op in ops.iter_mut() {
+            for r in &mut op.regions {
+                for b in &mut r.blocks {
+                    walk(&mut b.ops, casts, changed);
+                }
+            }
+            if op.name != "arith.truncf"
+                || op.operands.len() != 1
+                || op.results.len() != 1
+                || op.attrs.contains_key("roundingmode")
+            {
+                continue;
+            }
+            let Some((name, x)) = casts.get(&op.operands[0]) else {
+                continue;
+            };
+            op.name = name.clone();
+            op.operands = vec![*x];
+            *changed = true;
+        }
+    }
+    let mut found = HashMap::new();
+    for f in &m.funcs {
+        for b in &f.body.blocks {
+            casts(&b.ops, &mut found);
+        }
+    }
+    if found.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for f in &mut m.funcs {
+        for b in &mut f.body.blocks {
+            walk(&mut b.ops, &found, &mut changed);
+        }
+    }
+    changed
+}
+
 fn collect_identity_casts(ops: &[Op], tys: &[Type], subst: &mut HashMap<ValueId, ValueId>) {
     for op in ops {
         let identity = matches!(
@@ -747,6 +818,104 @@ fn fold_arith_ops(ops: &mut [Op], consts: &HashMap<ValueId, (f64, bool)>, tys: &
         changed = true;
     }
     changed
+}
+
+/// `select(cmpf p c1 c2, a, b)` with both compared values constants -> the operand the compare
+/// picks: `CmpFOp::fold` makes the compare a constant (`applyCmpPredicate` over its constant
+/// operands) and `SelectOp::fold` takes the operand a constant condition picks. The compare,
+/// unread then, is dead code.
+///
+/// MEASURED: `kernels/moe.py`'s first top-k round compares `taken == 0.0` with `taken` the zeros it
+/// starts at, and the golden has neither that compare nor the two selects on it.
+pub fn fold_constant_selects(m: &mut Module) -> bool {
+    let consts = float_constants(m);
+    let tys: Vec<Type> = m.values.iter().map(|v| v.ty.clone()).collect();
+    fn compares(ops: &[Op], out: &mut HashMap<ValueId, (&'static str, ValueId, ValueId)>) {
+        for op in ops {
+            if op.name == "arith.cmpf"
+                && let ([a, b], [r], Some(Attr::Pred(p))) = (
+                    op.operands.as_slice(),
+                    op.results.as_slice(),
+                    op.attrs.get("predicate"),
+                )
+            {
+                out.insert(*r, (*p, *a, *b));
+            }
+            for r in &op.regions {
+                for b in &r.blocks {
+                    compares(&b.ops, out);
+                }
+            }
+        }
+    }
+    fn selects(ops: &[Op], out: &mut Vec<(ValueId, ValueId, ValueId, ValueId)>) {
+        for op in ops {
+            if op.name == "arith.select"
+                && let ([c, t, f], [r]) = (op.operands.as_slice(), op.results.as_slice())
+            {
+                out.push((*r, *c, *t, *f));
+            }
+            for r in &op.regions {
+                for b in &r.blocks {
+                    selects(&b.ops, out);
+                }
+            }
+        }
+    }
+    let mut cmps = HashMap::new();
+    let mut sels = Vec::new();
+    for f in &m.funcs {
+        for b in &f.body.blocks {
+            compares(&b.ops, &mut cmps);
+            selects(&b.ops, &mut sels);
+        }
+    }
+    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    for (r, c, t, f) in sels {
+        let Some(&(p, a, b)) = cmps.get(&c) else {
+            continue;
+        };
+        let (Some(&(x, _)), Some(&(y, _))) = (consts.get(&a), consts.get(&b)) else {
+            continue;
+        };
+        let Some(holds) = cmp_predicate(p, x, y) else {
+            continue;
+        };
+        let pick = if holds { t } else { f };
+        if tys[pick.0 as usize] == tys[r.0 as usize] {
+            subst.insert(r, pick);
+        }
+    }
+    if subst.is_empty() {
+        return false;
+    }
+    substitute(m, &subst);
+    true
+}
+
+/// `arith.cmpf`'s predicate over two values (`applyCmpPredicate`): the ordered predicates are false
+/// on a NaN, the unordered ones true.
+fn cmp_predicate(p: &str, x: f64, y: f64) -> Option<bool> {
+    let unordered = x.is_nan() || y.is_nan();
+    Some(match p {
+        "false" => false,
+        "true" => true,
+        "oeq" => !unordered && x == y,
+        "ogt" => !unordered && x > y,
+        "oge" => !unordered && x >= y,
+        "olt" => !unordered && x < y,
+        "ole" => !unordered && x <= y,
+        "one" => !unordered && x != y,
+        "ord" => !unordered,
+        "ueq" => unordered || x == y,
+        "ugt" => unordered || x > y,
+        "uge" => unordered || x >= y,
+        "ult" => unordered || x < y,
+        "ule" => unordered || x <= y,
+        "une" => unordered || x != y,
+        "uno" => unordered,
+        _ => return None,
+    })
 }
 
 /// `exp(c)` / `exp2(c)` where the value is exact: `-inf -> +0`, `±0 -> 1`, `+inf -> +inf`,
@@ -1257,6 +1426,90 @@ fn fold_splats(
         changed = true;
     }
     changed
+}
+
+/// The unary elementwise ops [`move_broadcast_after_elementwise`] reorders: each computes every
+/// element of its result from the same element of its one operand.
+const UNARY_ELEMENTWISE: &[&str] = &[
+    "arith.extf",
+    "arith.truncf",
+    "arith.sitofp",
+    "arith.uitofp",
+    "arith.fptosi",
+    "arith.fptoui",
+    "arith.extsi",
+    "arith.extui",
+    "arith.trunci",
+];
+
+/// `op(tt.broadcast %x)` -> `tt.broadcast(op %x)`: a unary elementwise op over a broadcast is
+/// computed over the broadcast's source and the result broadcast — `reorder-broadcast`'s
+/// `MoveBroadcastAfterElementwisePattern` (`lib/Dialect/Triton/Transforms/ReorderBroadcast.cpp`),
+/// at its unary form.
+///
+/// MEASURED: `kernels/moe.py`'s gathered index — `tl.broadcast_to(indices[:, None], ...)
+/// .to(tl.float32)` — is `arith.extf` over the `tt.broadcast` in the raw, and the golden casts the
+/// `[SLOTS, 1]` column first and broadcasts the cast.
+pub fn move_broadcast_after_elementwise(m: &mut Module) -> bool {
+    let mut changed = false;
+    let mut minted: Vec<ValueInfo> = Vec::new();
+    let next = m.values.len() as u32;
+    for f in 0..m.funcs.len() {
+        let defs = broadcast_sources(&m.funcs[f].body);
+        let tys: Vec<Type> = m.values.iter().map(|v| v.ty.clone()).collect();
+        for b in &mut m.funcs[f].body.blocks {
+            let mut i = 0;
+            while i < b.ops.len() {
+                let op = &b.ops[i];
+                let reorder = UNARY_ELEMENTWISE.contains(&op.name.as_str())
+                    && op.operands.len() == 1
+                    && op.results.len() == 1
+                    && defs.contains_key(&op.operands[0]);
+                if !reorder {
+                    i += 1;
+                    continue;
+                }
+                let src = defs[&op.operands[0]];
+                let res_ty = tys[op.results[0].0 as usize].clone();
+                let src_ty = tys[src.0 as usize].clone();
+                let narrow = Type::tensor(src_ty.shape(), res_ty.scalar().clone());
+                let v = ValueId(next + minted.len() as u32);
+                minted.push(ValueInfo {
+                    ty: narrow,
+                    loc: op.loc.clone(),
+                    described: None,
+                });
+                let mut cast = op.clone();
+                cast.operands = vec![src];
+                cast.results = vec![v];
+                let mut bcast = Op::new("tt.broadcast", op.loc.clone());
+                bcast.operands = vec![v];
+                bcast.results = op.results.clone();
+                b.ops[i] = bcast;
+                b.ops.insert(i, cast);
+                changed = true;
+                i += 2;
+            }
+        }
+    }
+    m.values.extend(minted);
+    changed
+}
+
+/// Every `tt.broadcast` result of `r`, by the value it broadcasts.
+fn broadcast_sources(r: &Region) -> HashMap<ValueId, ValueId> {
+    let mut out = HashMap::new();
+    for b in &r.blocks {
+        for op in &b.ops {
+            if op.name == "tt.broadcast" && op.operands.len() == 1 && op.results.len() == 1 {
+                out.insert(op.results[0], op.operands[0]);
+            }
+            for inner in &op.regions {
+                out.extend(broadcast_sources(inner));
+            }
+        }
+    }
+    out
 }
 
 /// Operations MLIR marks `Commutative`, whose operands its folder therefore reorders.

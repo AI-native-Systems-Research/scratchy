@@ -251,24 +251,27 @@ pub fn matmul_opspec_off_operands_phys_gathered<DF: DataFormat>(
         // bake sets it per group, `superdsc_bake::ChunkExplore`) and
         // the plan splits `mb` only (enforced below), or `skip_addr` shrinks below one expert plane.
         if g.entry_dim == crate::superdsc_opspec::KernelAxis::Batch && g.per_position.is_none() {
-            // ⭐⭐⭐⭐⭐ THE PLAN SPLITS `mb` ONLY, AT THE ENTRY AXIS'S OWN `core_split` —
-            // enforced where the plan is made. The generic splitter pairs with the form,
-            // and at a prefill geometry with a MULTI-STICK `out` (the 26b DOWN chunk's
-            // 704 = 11 sticks) the cost model K- and N-splits — legal and PSUM-accumulated
-            // on an ungathered matmul, but under this gather `skip_addr` is the pin × the
-            // per-core extents of the UNPINNED `in`/`out`, so a split there makes every
-            // index entry step a FRACTION of the expert plane it names (the emit-time
-            // guard refuses that BY NAME — this division never trips it). This IS the
-            // probe's card-proven plan stated as law: {in:1, mb:32, out:1} at mb=96 is
-            // `core_split(96, 32)`, the same expression the single-stick-`out` reduce
-            // branch takes — so at every geometry that emits today (single-stick `out`,
-            // the reduce branch) the division is byte-identical, and the multi-stick
-            // geometries the guard refused now get the probe's own shape instead.
-            let mb_split = crate::work::core_split(
-                op.iter.extent(MbAxis::DIM),
-                crate::device_gen::BUILD_CORES,
-            );
-            let mb_only = crate::work_split::Splits::NONE.with(MbAxis::DIM, mb_split);
+            // ⭐⭐⭐⭐⭐ THE PLAN SPLITS `mb` ONLY, ONE ENTRY A CORE — enforced where the plan is
+            // made. The generic splitter pairs with the form, and at a prefill geometry with a
+            // MULTI-STICK `out` (the 26b DOWN chunk's 704 = 11 sticks) the cost model K- and
+            // N-splits — legal and PSUM-accumulated on an ungathered matmul, but under this gather
+            // `skip_addr` is the pin × the per-core extents of the UNPINNED `in`/`out`, so a split
+            // there makes every index entry step a FRACTION of the expert plane it names (the
+            // emit-time guard refuses that BY NAME — this division never trips it). And `mb`
+            // divides one entry a core ([`OneEntryACore`]'s card table: two or more a core read
+            // the wrong planes), so an entry count past the cores has no plan.
+            //
+            // [`OneEntryACore`]: crate::superdsc_opspec::OneEntryACore
+            let entries = op.iter.extent(MbAxis::DIM);
+            let one_a_core =
+                crate::superdsc_opspec::OneEntryACore::of(entries).ok_or_else(|| {
+                    format!(
+                        "the token-plane gathered contraction divides one entry a core: {entries} \
+                     entries on {} cores has no division",
+                        crate::device_gen::BUILD_CORES
+                    )
+                })?;
+            let mb_only = crate::work_split::Splits::NONE.with(MbAxis::DIM, one_a_core.get());
             if op.iter.splits() != mb_only {
                 let dims = op.iter.dims().to_vec();
                 op.iter = crate::superdsc_opspec::WorkPlan::divide(
@@ -1049,39 +1052,46 @@ impl BatchDims {
     }
 }
 
-/// ⭐⭐ torch-spyre's ALL-HEADS CONTRACTION — `[b, m, k] × [b, k, n] → [b, m, n]` as ONE `batchmatmul`
-/// over `N_ {x: b, mb: m, out: n, in: k}`, split `{x: b}`: core `x` contracts batch `x`'s `[m, k]`
-/// against its own `[k, n]` kernel. Its compiled decode trip states exactly this (its QKᵀ and P·V,
-/// `numWkSlicesPerDim_ {x: 8, mb: 1, out: 1, in: 1}`), one kv head a core, so the op divides as the
-/// trip's elementwise ops do and every intermediate can stay in that core's LX.
+/// ⭐⭐ torch-spyre's BATCH-DIVIDED CONTRACTION — `[b, m, k] × [b, k, n] → [b, m, n]` as ONE
+/// `batchmatmul` over `N_ {x: b, mb: m, out: n, in: k}`, split `{x: b, mb: chunks}`: core `(x, mb)`
+/// contracts row run `mb` of batch `x`'s `[m, k]` against batch `x`'s own `[k, n]` kernel.
+/// - At one chunk it is the compiled decode trip's QKᵀ and P·V (`numWkSlicesPerDim_ {x: 8, mb: 1,
+///   out: 1, in: 1}`), one kv head a core.
+/// - At more it is the reference's grouped expert trip (`work_div {G, T}`), each batch's rows over
+///   the cores the batches leave, each core reading its batch's kernel block from HBM at its own
+///   start.
 ///
-/// ⛔ ITS KERNEL IS CORE-LOCAL LX, AS THE REFERENCE'S IS. A 3-D per-batch kernel read from HBM with a
-/// distinct start per core FAULTED on the card ([`matmul_opspec_batched_off`]'s doc); the reference never
-/// patches its kernel per core because each core's block is already in its own LX. The caller refuses
-/// the form unless the scratchpad plan put the kernel there.
+/// Either way the op divides as the trip's elementwise ops do whenever its cores number its batch
+/// as their high digit ([`crate::work_split::WorkSplit::slice_of`]), so every intermediate can stay
+/// in each core's LX.
 ///
 /// The activation and output are the flat frames a walk's rank-3 values live in, `[b·m, k]` and
-/// `[b·m, n]` stick-major ([`crate::superdsc_opspec::ViewFrame::FoldedRows`]: core `x` starts at row
-/// `x·m`), stated to dxp innermost-first as the reference states them (`['mb','x','in']`,
-/// `['mb','x','out']`); the kernel is the blocks a batched transpose or a page gather lays one after
-/// another, batch `x`'s stick-major `[k, n]` at `x·k·n` (`['in','out','x']`, the reference's own
-/// kernel order).
+/// `[b·m, n]` stick-major ([`crate::superdsc_opspec::ViewFrame::FoldedRows`]: core `(x, mb)` starts
+/// at row `x·m + mb·m/chunks`), stated to dxp innermost-first as the reference states them
+/// (`['mb','x','in']`, `['mb','x','out']`).
+///
+/// The kernel is the blocks a batched transpose, a page gather or a bank lays one after another:
+/// batch `x`'s stick-major `[k, n]` at `(first + x)·k·n` (`['in','out','x']`, the reference's own
+/// kernel order), `first` the run's first block.
 pub fn matmul_opspec_x_batched(
     dims: BatchDims,
+    chunks: std::num::NonZeroU32,
+    first: u32,
     (a_name, w_name, o_name): (&str, &str, &str),
 ) -> Result<OpSpec, String> {
     use crate::superdsc_opspec::{ItDim, ViewFrame};
-    let (batch, _, n, k) = dims.numbers();
+    let (batch, m, n, k) = dims.numbers();
     StickExtent::<Fp16>::new(n)?;
     StickExtent::<Fp16>::new(k)?;
-    // One batch a core, or past the cores, as many consecutive batches a core as divide evenly
-    // (a decode batch's `J · B · KV` blocks).
-    let cores = crate::work::core_split(batch, crate::device_gen::BUILD_CORES);
-    if batch <= 1 || cores <= 1 {
+    // One batch a core group, or past the cores, as many consecutive batches a group as divide
+    // evenly (a decode batch's `J · B · KV` blocks): the trip's one split law.
+    let splits = crate::work::batch_splits(batch, chunks, crate::device_gen::BUILD_CORES);
+    let cores = splits.of_dim(crate::wire::Dim::X);
+    if batch <= 1 || cores <= 1 || !m.is_multiple_of(chunks.get()) {
         return Err(format!(
-            "matmul_opspec_x_batched('{o_name}'): a batch of {batch} divides over no cores of \
-             {cores}",
-            cores = crate::device_gen::BUILD_CORES
+            "matmul_opspec_x_batched('{o_name}'): a batch of {batch} by {m} rows divides over no \
+             {chunks} row runs of {cores} core groups",
+            cores = crate::device_gen::BUILD_CORES / chunks
         ));
     }
     let dim =
@@ -1100,9 +1110,7 @@ pub fn matmul_opspec_x_batched(
         dim(OutAxis::DIM, dims.n, false, true),
         dim(InAxis::DIM, dims.k, true, true),
     ];
-    let plan = WorkPlan::divide(&dims, crate::device_gen::whole(), |_, _| {
-        crate::work_split::Splits::NONE.with(crate::wire::Dim::X, cores)
-    })?;
+    let plan = WorkPlan::divide(&dims, crate::device_gen::whole(), |_, _| splits)?;
     let active = [Scale::Active, Scale::Active, Scale::Active];
     let input = TensorArg::<3>::new(
         true,
@@ -1130,7 +1138,8 @@ pub fn matmul_opspec_x_batched(
     )
     .map_err(|e| e.0)?
     .with_device_order([InAxis::NAME, OutAxis::NAME, "x"])
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.0)?
+    .with_offset(first * k * n);
     let output = TensorArg::<3>::new(
         false,
         o_name.to_string(),
@@ -1427,6 +1436,11 @@ fn rows_split_kernel(plan: &WorkPlan, w_name: &str) -> Result<TensorArg<3>, Stri
 mod x_batched_tests {
     use super::*;
 
+    /// `n` row runs a batch.
+    fn runs(n: u32) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(n).expect("a run count past zero")
+    }
+
     /// Each operand's `(layoutDimOrder_, per-core start offsets from core 0, in bytes)`.
     fn operands(op: &OpSpec) -> Vec<(Vec<String>, Vec<u64>)> {
         let folds = crate::superdsc_opspec::SdscFoldSet::new(op.iter.cores_used());
@@ -1448,9 +1462,105 @@ mod x_batched_tests {
                     .iter()
                     .map(|v| v.as_str().expect("a dim").to_string())
                     .collect();
-                (order, (0..8).map(|c| at(c) - at(0)).collect())
+                let cores = op.iter.cores_used().get();
+                (order, (0..cores).map(|c| at(c) - at(0)).collect())
             })
             .collect()
+    }
+
+    /// ⭐ THE GROUPED EXPERT TRIP AT 256 ROWS, 8 EXPERTS A TRIP: `[8, 256, 2816] × [8, 2816, 768]`,
+    /// each expert's rows in 4 runs. The batch is the split's high digit (8 slices against 4), so
+    /// core `c` holds expert `c / 4`, run `c mod 4`: flat row `64·c` of the activation and the output
+    /// (128 bytes a row into the stick-major frame), the row block rows first hands it. Its kernel is
+    /// expert `c / 4`'s block of the run that starts at the bank's block 16.
+    #[test]
+    fn the_grouped_trip_hands_each_core_its_experts_row_run() {
+        let op = matmul_opspec_x_batched(
+            BatchDims::lit(8, (256, 768, 2816)),
+            runs(4),
+            16,
+            ("x", "g", "o"),
+        )
+        .expect("the grouped gate builds");
+        assert_eq!(op.iter.split_of(crate::wire::Dim::X), 8);
+        assert_eq!(op.iter.split_of(crate::wire::Dim::Mb), 4);
+        assert_eq!(op.iter.cores_used().get(), 32);
+        let ops = operands(&op);
+        let rows = (0..32).map(|c| c * 64 * 128).collect::<Vec<u64>>();
+        let block = 2816 * 768 * 2;
+        assert_eq!(ops[0].1, rows, "row run c of the flat activation");
+        assert_eq!(
+            ops[1].1,
+            (0..32).map(|c| c / 4 * block).collect::<Vec<u64>>(),
+            "expert c / 4's block"
+        );
+        assert_eq!(ops[2].1, rows, "row run c of the flat output");
+    }
+
+    /// At 4 experts a trip the row runs are the high digit (8 slices against 4): core `c` holds
+    /// expert `c mod 4`, run `c / 4`, so its flat row is `256·(c mod 4) + 32·(c / 4)` — not the row
+    /// block rows first hands it.
+    #[test]
+    fn at_four_experts_a_trip_the_row_runs_are_the_high_digit() {
+        let op = matmul_opspec_x_batched(
+            BatchDims::lit(4, (256, 768, 2816)),
+            runs(8),
+            0,
+            ("x", "g", "o"),
+        )
+        .expect("the grouped gate builds");
+        let ops = operands(&op);
+        assert_eq!(
+            ops[0].1,
+            (0..32)
+                .map(|c| (256 * (c % 4) + 32 * (c / 4)) * 128)
+                .collect::<Vec<u64>>()
+        );
+    }
+
+    /// ⭐ ONE NUMBERING FOR THE TRIP — at 4 experts a trip of 512 rows, the down contraction's
+    /// `[4·512, 2816]` output and the elementwise op over it (the route weighting's add) hand core `c`
+    /// the same flat rows: the op states the trip's batches ([`crate::work::batch_fold`]) and both
+    /// number their cores by one `slice_of` over `{x: 4, mb: 8}`, so its rows are `512·(c mod 4) +
+    /// 64·(c / 4)` for both, not the `64·c` rows first would hand the op.
+    #[test]
+    fn a_trips_elementwise_op_holds_its_contractions_rows() {
+        let down = matmul_opspec_x_batched(
+            BatchDims::lit(4, (512, 2816, 768)),
+            runs(8),
+            0,
+            ("a", "d", "o"),
+        )
+        .expect("the grouped down builds");
+        let (r, c) = (4 * 512, 2816);
+        let (o, acc) = (crate::emit::rb("o", r, c), crate::emit::rb("acc", r, c));
+        let add = crate::emit::pointwise_broadcast_opspec_df(
+            crate::emit::op_func_from_str("add"),
+            crate::extent::Extent::lit(r),
+            crate::extent::Extent::lit(c),
+            &[
+                crate::emit::In::full(&acc).ew(),
+                crate::emit::In::full(&o).ew(),
+            ],
+            "acc2",
+            crate::addr::OutCorner::ZERO,
+            false,
+            Df::Fp16,
+            None,
+            crate::work::EwDivision::Batches {
+                batches: 4,
+                rows: 512,
+                chunks: runs(8),
+            },
+        )
+        .expect("the trip's add builds");
+        let rows: Vec<u64> = (0..32)
+            .map(|c| (512 * (c % 4) + 64 * (c / 4)) * 128)
+            .collect();
+        assert_eq!(operands(&down)[2].1, rows, "the contraction's output rows");
+        for (i, (_, at)) in operands(&add).iter().enumerate() {
+            assert_eq!(*at, rows, "the add's operand {i} rows");
+        }
     }
 
     /// ⭐ THE REFERENCE'S QKᵀ AT granite-3.1-2b's 128-SLOT PAGE — 8 kv heads, a core each: core `x`
@@ -1460,8 +1570,13 @@ mod x_batched_tests {
     /// states its order to dxp innermost-first, as the reference's compiled program does.
     #[test]
     fn the_all_heads_contraction_hands_each_core_its_kv_head() {
-        let op = matmul_opspec_x_batched(BatchDims::lit(8, (4, 128, 64)), ("q", "kt", "sc"))
-            .expect("the 2b score leg builds");
+        let op = matmul_opspec_x_batched(
+            BatchDims::lit(8, (4, 128, 64)),
+            runs(1),
+            0,
+            ("q", "kt", "sc"),
+        )
+        .expect("the 2b score leg builds");
         assert_eq!(
             op.iter.split_of(crate::wire::Dim::X),
             8,
@@ -1494,8 +1609,13 @@ mod x_batched_tests {
     /// the second a plane on) against kv head `x`'s `[128, 64]` V block, into its 4 rows of `[32, 64]`.
     #[test]
     fn the_value_contraction_reads_the_flat_probabilities() {
-        let op = matmul_opspec_x_batched(BatchDims::lit(8, (4, 64, 128)), ("p", "v", "pv"))
-            .expect("the 2b value leg builds");
+        let op = matmul_opspec_x_batched(
+            BatchDims::lit(8, (4, 64, 128)),
+            runs(1),
+            0,
+            ("p", "v", "pv"),
+        )
+        .expect("the 2b value leg builds");
         let ops = operands(&op);
         let step = |bytes: u64| (0..8).map(|c| c * bytes).collect::<Vec<u64>>();
         assert_eq!(ops[0].1, step(4 * 64 * 2), "row x·4 of the first plane");

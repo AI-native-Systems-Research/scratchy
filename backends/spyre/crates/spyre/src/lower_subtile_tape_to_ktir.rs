@@ -629,30 +629,23 @@ fn send_fragment<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     }
 }
 
-/// ⭐ THE WINDOW CUT `node`'S COLLECTIVE USES — [`WindowCut::of_collective`] its index in the
-/// forward's own order (how many collectives precede it in `ir`), so consecutive collectives land
-/// in alternate cuts: a reduce-scatter is collective `k` and the all-gather after it `k + 1`, so
-/// the gather's sends land in the cut the scatter's consume still reads its blocks from — the
-/// two-cut law's own order, which is why the scatter's scratch writes into its cut's blocks are
-/// safe. The same index on every rank and in every bundle that carries the node.
-///
-/// [`WindowCut::of_collective`]: ktir_superdsc::collective::WindowCut::of_collective
-fn window_cut<F: RopeForm>(
+/// ⭐ THE WINDOW CUT `node`'S COLLECTIVE USES — its seat in the launch unit that plays it
+/// ([`crate::window_cuts::WindowCuts`], read once for the walk), so no two collectives a card
+/// plays back to back share a cut: a reduce-scatter and the all-gather after it are neighbours, so
+/// the gather's sends land in another cut than the one the scatter's consume still reads its
+/// blocks from, which is why the scatter's scratch writes into its cut's blocks are safe. The
+/// same cut on every rank and in every bundle that carries the node. A graph whose collectives
+/// the window law seats nowhere is refused here, by the law's own words.
+fn window_cut<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
-    ir: &SubtileIR<F>,
-) -> ktir_superdsc::collective::WindowCut {
-    let k = ir
-        .nodes
-        .iter()
-        .take_while(|n| n.id != node.id)
-        .filter(|n| {
-            matches!(
-                n.op,
-                SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. }
-            )
-        })
-        .count();
-    ktir_superdsc::collective::WindowCut::of_collective(k)
+    folds: &WeightFolds,
+) -> Result<ktir_superdsc::collective::WindowCut, NodeLowering<T>> {
+    folds
+        .cuts
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|cuts| cuts.of_node(node))
+        .map_err(NodeLowering::Unhandled)
 }
 
 /// The `[rows, cols]` region of `tensor` starting at its first byte — how a consume reads a
@@ -711,6 +704,7 @@ pub(crate) fn exchange_operand<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 fn all_reduce_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
+    folds: &WeightFolds,
     rows_are_requests: bool,
 ) -> NodeLowering<T> {
     use ktir_superdsc::collective::{CollectiveKind, Exchange, TpConsume, pairwise_rounds, ranks};
@@ -721,7 +715,10 @@ fn all_reduce_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         Ok(f) => f,
         Err(refusal) => return refusal,
     };
-    let cut = window_cut(node, ir);
+    let cut = match window_cut::<T, F>(node, folds) {
+        Ok(cut) => cut,
+        Err(refusal) => return refusal,
+    };
     // A region's fragment columns: the fragment's run of stick columns, at the region's own start.
     let fragment_of = |r: TensorRegion| TensorRegion {
         tensor: r.tensor,
@@ -796,6 +793,7 @@ fn all_reduce_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
+    folds: &WeightFolds,
     cols: u32,
 ) -> NodeLowering<T> {
     use ktir_superdsc::collective::{
@@ -822,7 +820,10 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         Ok(f) => f,
         Err(refusal) => return refusal,
     };
-    let cut = window_cut(node, ir);
+    let cut = match window_cut::<T, F>(node, folds) {
+        Ok(cut) => cut,
+        Err(refusal) => return refusal,
+    };
     let block_at = |rank: u32| TensorRegion {
         tensor: node.output.tensor,
         region: Region {
@@ -911,9 +912,9 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 /// pair holding `me` (whose `me`-leg is the output) has exactly one such block, every other pair
 /// has two and takes the lower rank's; at levels past the first the pair's blocks are the level
 /// before's targets (never `me`'s own leg), and the first of the pair is taken. Every pair writes
-/// one of its own two blocks, so nothing is written before its pair has read it; and the two-cut
-/// law — the scatter is collective `k`, its all-gather `k + 1` — guarantees nothing lands in this
-/// cut until every rank's consume of it has retired.
+/// one of its own two blocks, so nothing is written before its pair has read it; and the window
+/// law — the scatter's cut is never its neighbours' ([`window_cut`]) — guarantees nothing lands in
+/// this cut until every rank's consume of it has retired.
 ///
 /// The group's programs run IN ORDER (the launch group's own law, the same one the production
 /// MLP group's data-dependent chain runs by), so a level's reads see the level before's writes.
@@ -923,6 +924,7 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 fn reduce_scatter_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
+    folds: &WeightFolds,
     lc: scratchy_subtile::tensor_parallel::ColBlock,
     rows_are_requests: bool,
 ) -> NodeLowering<T> {
@@ -942,7 +944,10 @@ fn reduce_scatter_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // even-split law's one spelling ([`ColBlock::split`], which minted `lc`): `lc` columns of
     // whole sticks, so `lc / STICK_ELEMS` sticks, the operand's rows.
     let block = Fragment::baked(0, lc / STICK_ELEMS, rows);
-    let cut = window_cut(node, ir);
+    let cut = match window_cut::<T, F>(node, folds) {
+        Ok(cut) => cut,
+        Err(refusal) => return refusal,
+    };
     let out_cols = ir.tensors[node.output.tensor.index()].cols.len();
     let mut ops = Vec::new();
     // ⭐ ONE CONSUME PER RANK, its one scatter — the reduce-scatter's `consume_groups` law,
@@ -1050,17 +1055,167 @@ fn reduce_scatter_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 /// recognised ONCE for a walk over its nodes. Each recognizer scans the whole graph per candidate,
 /// so asking it again at every node made the walk cubic in the graph: 290,623 scans over
 /// 201 million nodes on granite-3.1-2b's front.
+///
+/// And, read once the same way, the receive-window cut of every collective of the IR
+/// ([`crate::window_cuts::WindowCuts`]): a cut is a seat in the unit that plays the collective,
+/// which no one node can state. A launched graph's refusal, when the window law seats its
+/// collectives nowhere, is held until a collective asks ([`window_cut`]).
 pub(crate) struct WeightFolds {
+    cuts: Result<crate::window_cuts::WindowCuts, String>,
     scalar_mul: Vec<(SubtileId, u32, f32)>,
     attn: Vec<(SubtileId, u32, u32, f32)>,
+    /// The IR's [`read_through_nodes`], over the `scalar_mul` folds above.
+    read_through: Vec<SubtileId>,
+    /// Their [`read_through_sources`].
+    read_through_source: std::collections::BTreeMap<TensorId, TensorId>,
 }
 
 impl WeightFolds {
+    /// For a walk of `ir` un-rolled, or one that reads a fact no cut changes: its collectives sit
+    /// in node order ([`crate::window_cuts::WindowCuts::unrolled`]).
     pub(crate) fn of<F: RopeForm>(ir: &SubtileIR<F>) -> Self {
+        Self::seated(ir, Ok(crate::window_cuts::WindowCuts::unrolled(ir)))
+    }
+
+    /// For the walk of `ir`'s launch `tape`: its collectives sit in the tape's units
+    /// ([`crate::window_cuts::WindowCuts::launched_by`]).
+    fn launched_by<F: RopeForm>(
+        ir: &SubtileIR<F>,
+        tape: &scratchy_subtile::subtile_tape::SubtileTape,
+    ) -> Self {
+        Self::seated(ir, crate::window_cuts::WindowCuts::launched_by(tape, ir))
+    }
+
+    /// For a walk of the launched `ir` that holds no tape: the same seats, off `ir`'s own launch
+    /// tape ([`crate::window_cuts::WindowCuts::of_launch_tape`]).
+    fn of_launch_tape<F: RopeForm>(ir: &SubtileIR<F>) -> Self {
+        Self::seated(ir, crate::window_cuts::WindowCuts::of_launch_tape(ir))
+    }
+
+    fn seated<F: RopeForm>(
+        ir: &SubtileIR<F>,
+        cuts: Result<crate::window_cuts::WindowCuts, String>,
+    ) -> Self {
+        let scalar_mul = scalar_mul_weight_folds(ir);
+        let read_through = read_through_nodes(ir, &scalar_mul);
         WeightFolds {
-            scalar_mul: scalar_mul_weight_folds(ir),
+            cuts,
+            read_through_source: read_through_sources(ir, &read_through),
+            read_through,
+            scalar_mul,
             attn: attn_scale_weight_folds(ir),
         }
+    }
+}
+
+/// ⭐ A RESHAPE THAT CHANGES NO EXTENT EMITS NO COPY. A reshape is a copy on this target only
+/// because a tensor's stick layout is a function of its rows and cols: `dev_off_stk` places
+/// element `(i, j)` by the ROW COUNT, so a view with other rows re-lays every element, and the
+/// reshape's lowering is that RESTICKIFY (`reshape.py`'s stick walk). A reshape whose output has
+/// its operand's rows and cols has its operand's layout, element for element: its output IS its
+/// operand's bytes. A per-head view of one head (`[m, hd] → [m·1, hd]`, and its flatten back) is
+/// one, whether the config states one head or a sharded world leaves each rank one. (A reshape
+/// node reads its operand whole and writes its output whole: `lower_region` tiles only the
+/// elementwise ops.) The graph's result is the one tensor whose placement is not the layout's to
+/// alias: it is the worker's readback window.
+fn reshape_changes_no_extent<F: RopeForm>(node: &SubtileNode<F>, ir: &SubtileIR<F>) -> bool {
+    let SubOp::Reshape { .. } = node.op else {
+        return false;
+    };
+    let (from, to) = (node.inputs[0].tensor, node.output.tensor);
+    let extents = |t: TensorId| {
+        let s = ir.shape(t);
+        (s.rows.len(), s.cols.len())
+    };
+    extents(from) == extents(to) && to != ir.result
+}
+
+/// ⭐ THE NODES WHOSE OUTPUT IS THEIR OPERAND'S BYTES, in node order: each writes nothing, every
+/// reader of its output binds its operand 0 instead, the layout places its output at its operand's
+/// placement, and its operand's bytes live as long as its output's readers do.
+///   * a folded `ScalarMul` (`scalar_mul`, the IR's [`scalar_mul_weight_folds`]): its multiplier
+///     rides the staged weight bytes, and its operand holds the folded product;
+///   * a reshape that changes no extent ([`reshape_changes_no_extent`]).
+///
+/// Every site that treats such a node as gone (the walk, the liveness, the layout's alias, the
+/// golden's skip) reads this list, and only this list.
+pub(crate) fn read_through_nodes<F: RopeForm>(
+    ir: &SubtileIR<F>,
+    scalar_mul: &[(SubtileId, u32, f32)],
+) -> Vec<SubtileId> {
+    let mut ids: Vec<SubtileId> = ir
+        .nodes
+        .iter()
+        .filter(|n| reshape_changes_no_extent(n, ir))
+        .map(|n| n.id)
+        .chain(scalar_mul.iter().map(|&(id, _, _)| id))
+        .collect();
+    ids.sort_by_key(|id| id.index());
+    ids
+}
+
+/// Each [`read_through_nodes`] output tid, mapped to the operand its readers bind: the operand of
+/// the first node of a run of them, so a reader of a run's last output binds the bytes the run
+/// began on.
+pub(crate) fn read_through_sources<F: RopeForm>(
+    ir: &SubtileIR<F>,
+    read_through: &[SubtileId],
+) -> std::collections::BTreeMap<TensorId, TensorId> {
+    let mut source = std::collections::BTreeMap::new();
+    for id in read_through {
+        let node = &ir.nodes[id.index()];
+        let operand = node.inputs[0].tensor;
+        let root = source.get(&operand).copied().unwrap_or(operand);
+        source.insert(node.output.tensor, root);
+    }
+    source
+}
+
+/// ⭐ ONE NODE OF THE WALK, UNDER THE ROUTED BLOCKS: a step a block absorbed lowers nothing of
+/// its own, the combine that drives a block lowers the block's one program
+/// ([`scratchy_triton_splice::lower_routed_block`]), and every other node is [`lower_one_node`]'s.
+pub(crate) fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    folds: &WeightFolds,
+    blocks: &crate::routed_block::RoutedBlocks,
+    active_cap: ActiveCap,
+    rows_are_requests: bool,
+    query_rows: scratchy_triton_splice::GraphExtent,
+) -> NodeLowering<T> {
+    if blocks.absorbs(node.id) {
+        return NodeLowering::Ops(Vec::new());
+    }
+    let Some(block) = blocks.driven_by(node.id) else {
+        return lower_one_node(node, ir, folds, active_cap, rows_are_requests, query_rows);
+    };
+    let lowered = (|| -> Result<Vec<EmittedOp<T>>, String> {
+        let g = block.geometry;
+        let minted = blocks
+            .minted(node.id)
+            .ok_or_else(|| "a routed block lowered before its buffers were minted".to_string())?;
+        let tensors = crate::routed_block::RoutedBlocks::operands(ir, node.id, &block.nodes)?;
+        let buffer = |t: scratchy_subtile::subtile_ir::TensorId| {
+            ktir_superdsc::ktir_node::BufferId::new(t.index() as u32)
+        };
+        let compiler_buffers: Vec<ktir_superdsc::ktir_node::BufferId> = minted
+            .compiler_buffers
+            .iter()
+            .copied()
+            .map(buffer)
+            .collect();
+        scratchy_triton_splice::lower_routed_block(
+            format!("moe_s{}", node.id.index()),
+            g,
+            scratchy_triton_splice::RoutedBlockOperands {
+                tensors,
+                compiler_buffers: &compiler_buffers,
+            },
+        )
+    })();
+    match lowered {
+        Ok(v) => NodeLowering::Ops(v),
+        Err(e) => NodeLowering::Unhandled(e),
     }
 }
 
@@ -1103,24 +1258,19 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // tid the producer's own op writes, holding exactly the folded product the reader wanted),
     // and on the card the producer's placement IS the bytes the layout alias pointed the folded
     // tid at, so the descriptor half does not move.
-    let fold_sources: std::collections::BTreeMap<u32, _> = folds
-        .scalar_mul
-        .iter()
-        .map(|&(id, _, _)| {
-            let folded = &ir.nodes[id.index()];
-            (folded.output.tensor.index() as u32, folded.inputs[0])
-        })
-        .collect();
+    // A reshape that changes no extent is the same case ([`read_through_nodes`]): its output is its
+    // operand's bytes, in its operand's layout, so a reader keeps its region and binds the operand.
+    let fold_sources = &folds.read_through_source;
     let rewritten;
     let node: &SubtileNode<F> = if node
         .inputs
         .iter()
-        .any(|r| fold_sources.contains_key(&(r.tensor.index() as u32)))
+        .any(|r| fold_sources.contains_key(&r.tensor))
     {
         let mut owned = node.clone();
         for r in &mut owned.inputs {
-            if let Some(src) = fold_sources.get(&(r.tensor.index() as u32)) {
-                *r = *src;
+            if let Some(&src) = fold_sources.get(&r.tensor) {
+                r.tensor = src;
             }
         }
         rewritten = owned;
@@ -1157,17 +1307,17 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // the partner's before the round's consume launches (`bundle::collective::cb_pipeline`).
         // What IS a program is each round's sum: one ordinary `Add` splice, so every rank holds
         // bit-identical sums at any world width (spyre-comms' `AllReduce_PairwisePow2`).
-        SubOp::AllReduce => all_reduce_consumes(node, ir, rows_are_requests),
+        SubOp::AllReduce => all_reduce_consumes(node, ir, folds, rows_are_requests),
         // ⭐ THE ALL-GATHER'S CONSUME: every rank's block lands at that rank's columns, read from
         // this rank's operand or the sender's window block; the bake carries one consume per rank
         // and each session plays its own (`bundle::collective::cb_pipeline`).
-        SubOp::AllGather { cols } => all_gather_consumes(node, ir, *cols),
+        SubOp::AllGather { cols } => all_gather_consumes(node, ir, folds, *cols),
         // ⭐ THE REDUCE-SCATTER'S CONSUMES: the sends move every peer its own column block of the
         // operand, and the consume group sums the `W` partials of this rank's block pairwise-tree
         // wise into the node's output — the all-gather after it restores the whole, so the pair
         // is the all-reduce bit for bit at a width that splits.
         SubOp::ReduceScatter { cols } => {
-            reduce_scatter_consumes(node, ir, *cols, rows_are_requests)
+            reduce_scatter_consumes(node, ir, folds, *cols, rows_are_requests)
         }
         // ⛔ THE 2b EXPANSION KINDS, named here instead of `expansion_ops!()`: the 2a
         // routing below made the macro's patterns for THOSE kinds unreachable
@@ -1189,9 +1339,13 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // every MoE row and the door has no MoE arm, so a graph still
         // stating these sub-ops cannot bake on the card; the message names
         // the one path that exists.
-        SubOp::RouterNorm { .. }
-        | SubOp::RouterLogits { .. }
-        | SubOp::RouteScale { .. }
+        SubOp::RouterNorm { .. } | SubOp::RouterLogits { .. } => Unhandled(format!(
+            "{:?} t{} reached the walk as a router op — the bake states it as the plain op it is \
+             (`routed_block::plain_router_ops`) before any lowering reads the graph",
+            node.op,
+            node.output.tensor.index() as u32,
+        )),
+        SubOp::RouteScale { .. }
         | SubOp::RouteSoftmax
         | SubOp::RouteRenorm
         | SubOp::RouteArgsort
@@ -1249,6 +1403,13 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // replaces used to refuse the RESTICKIFY by name — the stick-walk kernel
         // (`reshape.py`, one `[1, 64]` identity per flat stick through the door's own
         // `lmlast` mechanism) IS that re-laying copy now. ──
+        //
+        // A reshape that changes no extent re-lays nothing, so it is no copy: its output is its
+        // operand's bytes ([`reshape_changes_no_extent`]), its readers bind the operand (above),
+        // and the layout places its output at the operand's placement.
+        SubOp::Reshape { .. } if folds.read_through.contains(&node.id) => {
+            HostRouted("ReshapeChangesNoExtent")
+        }
         SubOp::TanhSoftCap { .. }
         | SubOp::RmsNormUnit { .. }
         | SubOp::ScalarWeightMul
@@ -1295,7 +1456,7 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         }
         // ⭐ THE TOKEN DRAW — one kernel, spliced like every other: the row, its
         // noise and temperature (per-step operands the RUNTIME binds, never load
-        // constants), the nine vocab-derived tables, the [1, 64] idx stick out.
+        // constants), the vocab-derived tables, the [1, 64] idx stick out.
         // The tables are tape sources the expansion stages at load (functions of
         // the vocab alone); the splice binds them positionally, exactly as it
         // binds silumul's gate and up. `lower_all`, not `lower`: a prefill rung's
@@ -1472,6 +1633,8 @@ pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // rather than a bool, so there is one spelling of "the layer structure" and not two).
     let bundle_layout = compute_bundle_layout::<T, F>(
         ir,
+        // The unrolled lowering walks node by node: it folds nothing.
+        &crate::routed_block::RoutedBlocks::default(),
         weight_ids,
         scratchy_triton_splice::PagedRows::of_requests(rows_are_requests),
         &[],
@@ -1691,6 +1854,11 @@ pub struct BundleWiring {
     /// device's own ChainStage writes) and once per block in the block
     /// path; `Unchained` is every graph the mint did not touch.
     pub chain: crate::wiring::ChainFact,
+    /// ⭐ THE BANKS STAGED WIDER THAN THEIR CHECKPOINT — `(tid, rows)` for every routed block's bank
+    /// whose kernel binds rows its checkpoint does not state
+    /// ([`crate::routed_block::RoutedBlocks::banks`], the placement's reading): the worker stages
+    /// each expert's stated rows inside its staged ones, the rest zero.
+    pub bank_pads: Vec<(u32, scratchy_triton_splice::BankRows)>,
 }
 
 /// One program's parameter order: `args[i]` is the tensor the i-th parameter addresses.
@@ -1962,6 +2130,9 @@ pub fn paged_step_of_ir<F: RopeForm>(
 /// wiring pass that threads `None` does not get placement-independent answers, it gets no answers.
 pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
+    // The routed blocks: their minted buffers are load constants the
+    // wiring lists ([`load_consts_of_ir`]).
+    blocks: &crate::routed_block::RoutedBlocks,
     weight_ids: &std::collections::HashSet<u32>,
     active_cap: ActiveCap,
     paged_rows: scratchy_triton_splice::PagedRows,
@@ -1984,7 +2155,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     let classes = crate::lower_subtile_tape_to_superdsc::KernelTableClasses::of(ir);
     let registries = WiringRegistries {
         scalarmul_scales: crate::lower_subtile_tape_to_superdsc::bundle_registry::<T, F>(
-            ir, paged_rows, query_rows,
+            ir, blocks, paged_rows, query_rows,
         )?,
         // Same rule as the placement pass's own field: the fold list the worker applies to
         // staged bytes at load, keyed by weight tid (the `SubtileId` half is a placement-pass
@@ -2015,7 +2186,9 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         Option<(u32, u32)>,
         Vec<(u32, ktir_superdsc::element_arrangement::ElementArrangement)>,
     );
-    let folds = WeightFolds::of(ir);
+    // The wiring's programs are the launched forward's, so its collectives sit where the rolled
+    // walk seats them: in the units of the graph's own launch tape.
+    let folds = WeightFolds::of_launch_tape(ir);
     let per_node: Vec<Result<Vec<WiredProgram>, SuperDscError>> = {
         use rayon::prelude::*;
         ir.nodes
@@ -2029,10 +2202,11 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 // and the prefill arm's window family (a packed rung's one-op-per-window unroll)
                 // refused a symbolic batch's 96-request pair outright. The wiring's programs and the
                 // shipped ones must come from ONE lowering of each node.
-                let ops = match lower_one_node::<T, F>(
+                let ops = match lower_walked_node::<T, F>(
                     node,
                     ir,
                     &folds,
+                    blocks,
                     ActiveCap::FULL,
                     paged_rows == scratchy_triton_splice::PagedRows::Batch,
                     query_rows,
@@ -2202,7 +2376,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ⭐ THE LOAD-CONST LIST AND THE SEAT, derived with the merged arrangement facts in hand —
     // the one derivations, so the wiring's ids, arrangements and the layout's placements cannot
     // disagree (the `weight_copies` one-mint law).
-    let load_consts = load_consts_of_ir(ir, &staggered)?;
+    let load_consts = load_consts_of_ir(ir, &staggered, blocks)?;
     let sample_seat = sample_seat_of_ir(ir)?;
     // ⭐ THE CHAIN FACT, off the same minted nodes — after `load_consts` so
     // the one-node law's error propagates before the first-wins read.
@@ -2253,6 +2427,13 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // reads — the one derivation, so the wiring's seeds and the mint's
         // facts cannot disagree (the `weight_copies` one-mint law).
         chain,
+        // ⭐ THE BANK PADS, off the same reading the placement reserves the banks by.
+        bank_pads: blocks
+            .banks(ir)
+            .map_err(SuperDscError)?
+            .into_iter()
+            .filter(|(_, rows)| rows.stated() != rows.staged())
+            .collect(),
     })
 }
 
@@ -2278,9 +2459,12 @@ pub fn load_consts_of_ir<F: RopeForm>(
         u32,
         ktir_superdsc::element_arrangement::ElementArrangement,
     >,
+    // The routed blocks, whose kernels' buffers were minted as sources
+    // ([`crate::routed_block::RoutedBlocks::mint`]).
+    blocks: &crate::routed_block::RoutedBlocks,
 ) -> Result<Vec<(u32, crate::wiring::LoadConst)>, SuperDscError> {
-    // ⭐ THE SAMPLER'S MINT — the twenty operand tables (built by the shared
-    // `sample_staged_tables` derivation the kind names; the ten UNIFORM tables
+    // ⭐ THE SAMPLER'S MINT — its operand tables (built by the shared
+    // `sample_staged_table` derivation the kind names; the UNIFORM tables
     // stage at the rung's own `[rows, 1]` — the seed words' own class — and the
     // per-lane tables are functions of the vocab alone; `padoff` is the pad
     // law's offset row, which the kernel adds
@@ -2309,24 +2493,24 @@ pub fn load_consts_of_ir<F: RopeForm>(
             };
             assert_eq!(
                 node.inputs.len(),
-                26,
-                "the Sample node's arity is the registry's own row (logits + the four seed word \
-                 tables + inv_t + twenty tables)"
+                scratchy_subtile::subtile_ir::SAMPLE_ARITY,
+                "the Sample node's arity is the registry's own row (logits + the seed word \
+                 tables + inv_t + every SampleTable)"
             );
-            node.inputs[6..]
+            node.inputs[scratchy_subtile::subtile_ir::SAMPLE_TABLES_AT..]
                 .iter()
-                .enumerate()
-                .map(|(i, tr)| {
+                .zip(scratchy_subtile::subtile_ir::SampleTable::ALL)
+                .map(|(tr, table)| {
                     (
                         tr.tensor.index() as u32,
                         crate::wiring::LoadConst::SampleTable {
                             vocab,
                             // The rung's own row count — the mint's own fact, so
-                            // the ten uniform tables bake as [rows, 1] (the seed
+                            // the uniform tables bake as [rows, 1] (the seed
                             // words' own class) and the worker writes nothing for
                             // them. The per-lane tables ignore it.
                             rows,
-                            operand: (i + 1) as u8,
+                            table,
                             // The bake's own arrangement fact: a table the sampler's staggered
                             // pointwise island reads lane-for-lane is staged ALREADY permuted —
                             // `build()` is pure in it, so the worker decides nothing.
@@ -2361,7 +2545,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
             ));
         }
         (Some(node), None) => {
-            let SubOp::ChainStage { pad_vocab, k, .. } = node.op else {
+            let SubOp::ChainStage { table_rows, k, .. } = node.op else {
                 unreachable!("the filter matched a ChainStage")
             };
             assert_eq!(
@@ -2392,7 +2576,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
                     (
                         tr.tensor.index() as u32,
                         crate::wiring::LoadConst::ChainStageTable {
-                            pad_vocab,
+                            table_rows,
                             k,
                             hidden,
                             block,
@@ -2405,6 +2589,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
     };
     let mut consts = sample;
     consts.extend(chain);
+    consts.extend(blocks.load_consts().iter().copied());
     Ok(consts)
 }
 
@@ -2571,9 +2756,9 @@ pub fn sample_seat_of_ir<F: RopeForm>(
             };
             assert_eq!(
                 node.inputs.len(),
-                26,
-                "the Sample node's arity is the registry's own row (logits + four seed word \
-                 tables + inv_t + twenty tables)"
+                scratchy_subtile::subtile_ir::SAMPLE_ARITY,
+                "the Sample node's arity is the registry's own row (logits + the seed word \
+                 tables + inv_t + every SampleTable)"
             );
             // ⭐ FOUR SEED WORD TABLES, each `[rows, 1]` i32 — the auditor's
             // wall-4 ruling (a), the row word dropped from the key by the P3
@@ -2727,6 +2912,97 @@ pub fn node_output_on_f16_stick<F: RopeForm>(
     matches!(df, ktir_superdsc::superdsc_opspec::Df::Fp16)
 }
 
+/// ⭐ A MATMUL KERNEL WEIGHT'S RE-TILE — the `[in_k, out_n]` kernel, stick-blocked on `out`, read
+/// from the `[out, in]` disk order its checkpoint stores, at the weight's device format `df`: the
+/// shim's host re-tile, built SOLELY from the same tile witness the per-core address takes, so the
+/// two cannot diverge. Every kernel weight the manifest stages takes it — a dense projection's, and
+/// a bank of kernel blocks' (the dense `[k, rows·n]` kernel its bytes are).
+fn kernel_retile(
+    w_tid: u32,
+    in_k: u32,
+    out_n: u32,
+    df: Df,
+) -> Result<RetileDescriptor, SuperDscError> {
+    match df {
+        Df::Fp8 => {
+            // fp8 W8A8 weight = the AIU matmulfp8 PACKED tile. Each 128-byte stick holds 64 N-cols each
+            // carrying its 2 K-bytes BYTE-ADJACENT — the matmulfp8 in-fold (gen_fp8_kernel_in_fold) reads the
+            // 2-pack as "2 fp8 per fp16-width slot, CONTIGUOUS". Device order (outer→inner):
+            // [N/64 n-sticks, K/2 k-pairs, 64 n-inner, 2 k-inner]; device[n_stick][k_outer][n_in][k_inner] =
+            // host[64·n_stick + 2N·k_outer + n_in + N·k_inner] = weight[2·k_outer+k_inner][64·n_stick+n_in].
+            // The [.,.,2,64] order (2 K-rows as two separate 64-N blocks) and a FLAT 128-stick layout BOTH
+            // scramble the weights → garbage; only this [.,.,64,2] order runs coherent (on-card 2026-07-16,
+            // `scr chat` → "Paris"). (K even + N%64==0 hold for every granite fp8 proj.)
+            // ⭐ THE fp8 K-PAD (`work::fp8_k_pad`) — the whole-stick law, ONE authority: the
+            // activation quantize's tail, the worker's staged rebuild, the placement's reserved
+            // rows, and this packed retile's K all take the SAME pad. A dense fp8 weight whose k
+            // is not a whole 128-elem stick (gemma-4-26b's dense GeGLU DOWN: k=2112 = 16.5
+            // sticks) widens to 2176 — the extra 64 K-rows are ZERO on the host, real staged
+            // bytes, inert to the contraction. Without the pad the retile enumerates n·k elements
+            // against the worker's n·k_pad staged rebuild, and the matmul's k_pad-wide tile read
+            // overruns the staged buffer. A no-op at every 128-aligned k (granite, g8b, g12b —
+            // byte-identical staging).
+            let k = fp8_k_pad(in_k) as u64;
+            let n = out_n as u64;
+            if !k.is_multiple_of(2) || !n.is_multiple_of(64) {
+                return Err(SuperDscError(format!(
+                    "fp8 W8A8 weight t{w_tid}: packed tile needs K({k})%2==0 and N({n})%64==0"
+                )));
+            }
+            Ok(RetileDescriptor {
+                device_size: vec![n / 64, k / 2, 64, 2],
+                // DISK ORDER, like the fp16 tile below. The worker no longer transposes, so this map
+                // reads the `[out, in]` buffer safetensors stores. Converting it is mechanical: a term
+                // that stepped an IN index by `x` was `x*n` against `[in, out]` and becomes `x*1`; a
+                // term that stepped an OUT index by `y` was `y*1` and becomes `y*k`. So
+                // `[64, 2n, 1, n]` → `[64k, 2, k, 1]`, which resolves `host[o*k + i]` for every
+                // coordinate (checked exhaustively against the transposed map's `host[i*n + o]`).
+                //
+                // MISSING THIS BRANCH is what made granite-3.1-8b emit garbage: it is fp8, so its
+                // GEMM weights come through here and not the fp16 path, and they were still being read
+                // as though something had transposed them.
+                stride_map: vec![64 * k, 2, k, 1],
+                stick_size: Fp8::ELEMS_PER_STICK,
+                word_length: Fp8::WORD_LENGTH,
+            })
+        }
+        Df::Fp16 => {
+            let tile =
+                DeviceTileLayout::<Fp16>::new(&["in", "out"], "out", &[in_k as u64, out_n as u64])?;
+            Ok(RetileDescriptor {
+                device_size: tile.device_size(),
+                // DISK ORDER: the worker binds a GEMM weight in the `[out, in]` orientation
+                // safetensors stores it, so the re-tile reads it there rather than from a transposed
+                // copy. Same elements, one fewer pass over the model at load.
+                stride_map: tile.stride_map_disk_order(),
+                stick_size: Fp16::ELEMS_PER_STICK,
+                word_length: Fp16::WORD_LENGTH,
+            })
+        }
+        other => Err(SuperDscError(format!(
+            "kernel weight t{w_tid}: a matmul kernel is staged at fp16 or fp8, not {other:?}"
+        ))),
+    }
+}
+
+/// The bytes a re-tile stages: `prod(device_size) · word_length`.
+fn retile_bytes(desc: &RetileDescriptor) -> u64 {
+    desc.device_size.iter().product::<u64>() * u64::from(desc.word_length)
+}
+
+/// ⛔ THE RESERVATION LAW — a kernel weight's slot holds at least the bytes its re-tile stages
+/// ([`retile_bytes`]); over-reservation is the safe direction, under-reservation aliases the next
+/// placement. `Err` names which way it broke.
+fn slot_holds(slot: Option<&TensorPlacement>, desc: &RetileDescriptor) -> Result<(), &'static str> {
+    match slot {
+        None => Err("the bake reserved no placement for the weight"),
+        Some(p) if p.size < retile_bytes(desc) => {
+            Err("the placement under-reserves the manifest's tile (aliases the next placement)")
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// RE-ROLLED tape-driven SuperDSC lowering — the mirror of `lower_subtile_tape_to_tk_tape`
 /// for SuperDSC (the fix for the 40-min unrolled-bundle compile). Walks the rerolled
 /// `tape` (`subtile_tape::reroll_subtile_tape`): pre-loop Computes → `prefix`; the
@@ -2736,7 +3012,8 @@ pub fn node_output_on_f16_stick<F: RopeForm>(
 /// weights) for the executor's per-iteration address advance.
 pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     tape: &scratchy_subtile::subtile_tape::SubtileTape,
-    ir: &SubtileIR<F>,
+    // The graph, and the routed-experts blocks found in it.
+    graph: crate::routed_block::FoldedGraph<'_, F>,
     weight_ids: &std::collections::HashSet<u32>,
     // Swept KV extent for the decode attention (paged-attn ladder rung); FULL ⇒ full cap (byte-identical).
     // The driver calls this once per rung with a different `active_cap`; every rung shares the SAME
@@ -2749,9 +3026,10 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // The model the graph is of: whose dims table its programs' declared dims are numbered by.
     model: ModelName<'_>,
 ) -> Result<RolledSuperDsc<T>, SuperDscError> {
+    let crate::routed_block::FoldedGraph { ir, blocks } = graph;
     use scratchy_subtile::subtile_tape::{ComputeInput, Instr, LoopBound};
     let _pc = crate::pc::Pc::start("producer");
-    let folds = WeightFolds::of(ir);
+    let folds = WeightFolds::launched_by(ir, tape);
     // ⭐ THE GEMM WEIGHTS' HOST PAIRS — the union of each weight's matmul consumers'
     // view regions, computed ONCE here: the wiring's `tensor_shapes` and the
     // three-width-laws check's worker law both read this map, so the host pair
@@ -2787,6 +3065,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // boundaries to know which (class, iteration) launches must stay in one bank.
     let mut bundle_layout = compute_bundle_layout::<T, F>(
         ir,
+        blocks,
         weight_ids,
         scratchy_triton_splice::PagedRows::of_requests(rows_are_requests),
         &per_layer_ext,
@@ -2859,43 +3138,6 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // machine routes ops to the prefix until the first OpenLoop flips it, so only the
     // suffix's start (the pre-pass below reads it) is named here.
     let suffix_start = loops[loops.len() - 1].0.end + 1;
-    // ⛔ A FORWARD THAT STOPS BEFORE ITS SUFFIX ENDS ON A WHOLE CUT CYCLE. A prompt chunk whose pick
-    // nobody reads launches the prefix and the bodies only, and the card runs the next forward
-    // behind it with no collect between them; that forward's first collective takes
-    // `WindowCut::of_collective(0)` ([`window_cut`]: a forward's collectives take their cuts in its
-    // own order). The two-cut law ([`ktir_superdsc::collective::WindowCut`]) holds across that
-    // boundary only if the next cut after the stopped forward's last collective IS that cut — so
-    // the collectives before the suffix are a whole number of cut cycles, or this program does not
-    // build. Only a prompt chunk's forward (rows that are not requests) stops early: a decode step
-    // always runs its suffix (its launch picks by type), and its prefix carries the on-card
-    // embedding row gather, so its own count is not this law's. The count is in `ir`'s order, the
-    // order [`window_cut`] numbers collectives in: every collective ahead of the suffix's first
-    // node (the tensor-parallel pass mints collectives into `ir`, not into the tape, so the tape's
-    // suffix names none of them).
-    if !rows_are_requests {
-        let first_suffix_node = instrs[suffix_start..].iter().find_map(|i| match i {
-            Instr::Compute { node, .. } => Some(*node),
-            _ => None,
-        });
-        let before_suffix = ir
-            .nodes
-            .iter()
-            .take_while(|n| Some(n.id) != first_suffix_node)
-            .filter(|n| {
-                matches!(
-                    n.op,
-                    SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. }
-                )
-            })
-            .count();
-        assert!(
-            ktir_superdsc::collective::WindowCut::of_collective(before_suffix)
-                == ktir_superdsc::collective::WindowCut::of_collective(0),
-            "a forward stopped before its suffix carries {before_suffix} collective(s) — not a \
-             whole number of receive-window cut cycles, so the next forward's first send would \
-             land in the cut its last collective is still read from"
-        );
-    }
     // ⛔ `iters` per body, from the loop bounds — NOT the count of instrs in the range.
     debug_assert_eq!(loops.len(), per_layer_ext.len()); // one map per sibling loop, by construction
     // ── The walk: prefix, each body, suffix, with per-segment lowering context ──
@@ -3111,10 +3353,6 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                         // below builds each as `[dev_out/64, KB, 64]` (in=KB) — exactly the block matmul's read
                         // (`ksplit_block_weight_kslice_offset_matches_read`). Worker gathers the K-slice bytes.
                     }
-                    // The router's gemm has no per-op card path — the MoE lowers only
-                    // from `kernels/moe.py` through KTIR; the worklist below refuses
-                    // the op itself, nothing to collect.
-                    Some(1) if matches!(n.op, SubOp::RouterLogits { .. }) => {}
                     // Bank-staged no longer: the gathered expert gemm has no per-op
                     // card path (the MoE lowers only from `kernels/moe.py` through
                     // KTIR); the worklist below refuses the op itself, nothing to
@@ -3238,7 +3476,15 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                         group_weight_banks[seg].insert(p.bank);
                     }
                 }
-                match lower_one_node(n, ir, &folds, active_cap, rows_are_requests, query_rows) {
+                match lower_walked_node(
+                    n,
+                    ir,
+                    &folds,
+                    blocks,
+                    active_cap,
+                    rows_are_requests,
+                    query_rows,
+                ) {
                     NodeLowering::Ops(v) => {
                         if seg == 0 {
                             prefix.extend(v);
@@ -3518,63 +3764,12 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         .map(|t| t.index() as u32)
         .collect();
     for (w_tid, in_k, out_n) in &kernel0 {
-        let desc = if fp8_weight_tids.contains(w_tid) {
-            // fp8 W8A8 weight = the AIU matmulfp8 PACKED tile. Each 128-byte stick holds 64 N-cols each
-            // carrying its 2 K-bytes BYTE-ADJACENT — the matmulfp8 in-fold (gen_fp8_kernel_in_fold) reads the
-            // 2-pack as "2 fp8 per fp16-width slot, CONTIGUOUS". Device order (outer→inner):
-            // [N/64 n-sticks, K/2 k-pairs, 64 n-inner, 2 k-inner]; device[n_stick][k_outer][n_in][k_inner] =
-            // host[64·n_stick + 2N·k_outer + n_in + N·k_inner] = weight[2·k_outer+k_inner][64·n_stick+n_in].
-            // The [.,.,2,64] order (2 K-rows as two separate 64-N blocks) and a FLAT 128-stick layout BOTH
-            // scramble the weights → garbage; only this [.,.,64,2] order runs coherent (on-card 2026-07-16,
-            // `scr chat` → "Paris"). (K even + N%64==0 hold for every granite fp8 proj.)
-            // ⭐ THE fp8 K-PAD (`work::fp8_k_pad`) — the whole-stick law, ONE authority: the
-            // activation quantize's tail, the worker's staged rebuild, the placement's reserved
-            // rows, and this packed retile's K all take the SAME pad. A dense fp8 weight whose k
-            // is not a whole 128-elem stick (gemma-4-26b's dense GeGLU DOWN: k=2112 = 16.5
-            // sticks) widens to 2176 — the extra 64 K-rows are ZERO on the host, real staged
-            // bytes, inert to the contraction. Without the pad the retile enumerates n·k elements
-            // against the worker's n·k_pad staged rebuild, and the matmul's k_pad-wide tile read
-            // overruns the staged buffer. A no-op at every 128-aligned k (granite, g8b, g12b —
-            // byte-identical staging).
-            let k = fp8_k_pad(*in_k) as u64;
-            let n = *out_n as u64;
-            if !k.is_multiple_of(2) || !n.is_multiple_of(64) {
-                return Err(SuperDscError(format!(
-                    "fp8 W8A8 weight t{w_tid}: packed tile needs K({k})%2==0 and N({n})%64==0"
-                )));
-            }
-            RetileDescriptor {
-                device_size: vec![n / 64, k / 2, 64, 2],
-                // DISK ORDER, like the fp16 tile below. The worker no longer transposes, so this map
-                // reads the `[out, in]` buffer safetensors stores. Converting it is mechanical: a term
-                // that stepped an IN index by `x` was `x*n` against `[in, out]` and becomes `x*1`; a
-                // term that stepped an OUT index by `y` was `y*1` and becomes `y*k`. So
-                // `[64, 2n, 1, n]` → `[64k, 2, k, 1]`, which resolves `host[o*k + i]` for every
-                // coordinate (checked exhaustively against the transposed map's `host[i*n + o]`).
-                //
-                // MISSING THIS BRANCH is what made granite-3.1-8b emit garbage: it is fp8, so its
-                // GEMM weights come through here and not the fp16 path, and they were still being read
-                // as though something had transposed them.
-                stride_map: vec![64 * k, 2, k, 1],
-                stick_size: Fp8::ELEMS_PER_STICK,
-                word_length: Fp8::WORD_LENGTH,
-            }
+        let df = if fp8_weight_tids.contains(w_tid) {
+            Df::Fp8
         } else {
-            let tile = DeviceTileLayout::<Fp16>::new(
-                &["in", "out"],
-                "out",
-                &[*in_k as u64, *out_n as u64],
-            )?;
-            RetileDescriptor {
-                device_size: tile.device_size(),
-                // DISK ORDER: the worker binds a GEMM weight in the `[out, in]` orientation
-                // safetensors stores it, so the re-tile reads it there rather than from a transposed
-                // copy. Same elements, one fewer pass over the model at load.
-                stride_map: tile.stride_map_disk_order(),
-                stick_size: Fp16::ELEMS_PER_STICK,
-                word_length: Fp16::WORD_LENGTH,
-            }
+            Df::Fp16
         };
+        let desc = kernel_retile(*w_tid, *in_k, *out_n, df)?;
         // ⛔⛔⛔ THE THREE WIDTH LAWS, HELD EQUAL AT BAKE (the staging-consistency guard, W29).
         //
         // For every gemm weight the manifest declares — the entry AND each of its per-layer
@@ -3608,7 +3803,6 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         //      the bake's own placements and descriptors; it needs no emulator run (and the
         //      emulator could not witness it — see the gate at the collection above).
         {
-            let wl = desc.word_length as u64;
             // ⛔ THE DESYNC GUARD — the collection pushes only MatmulTile-consumed
             // primaries, and the map's key set is exactly that same set (the two walks
             // share one gate), so a primary missing from the map is a two-walk
@@ -3622,7 +3816,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                      the walk disagree, and the host pair law has no region to read"
                 )));
             }
-            let manifest_bytes = desc.device_size.iter().product::<u64>() * wl;
+            let manifest_bytes = retile_bytes(&desc);
             let mut tids = std::iter::once(*w_tid)
                 .chain(per_layer.get(w_tid).into_iter().flatten().copied())
                 .collect::<Vec<u32>>();
@@ -3675,17 +3869,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                         "the gemm's output width and the weight tensor's own cols disagree",
                     ));
                 }
-                match slot {
-                    None => {
-                        return Err(refuse("the bake reserved no placement for the weight"));
-                    }
-                    Some(p) if p.size < manifest_bytes => {
-                        return Err(refuse(
-                            "the placement under-reserves the manifest's tile (aliases the next placement)",
-                        ));
-                    }
-                    Some(_) => {}
-                }
+                slot_holds(slot, &desc).map_err(refuse)?;
             }
         }
         bundle_layout.kernel_weights.insert(*w_tid, desc.clone());
@@ -3694,6 +3878,24 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 bundle_layout.kernel_weights.insert(t, desc.clone());
             }
         }
+    }
+    // ⭐ A BANK OF KERNEL BLOCKS IS STAGED AS THE DENSE WEIGHT ITS BYTES ARE — rows of `[k, n]`
+    // kernel blocks ([`ktir_superdsc::placement::RowOrder::KernelBlock`], the allocation every
+    // reader of the bank takes) are the `[k, rows·n]` kernel's tile, and its checkpoint's
+    // `[rows·n, k]` weights that kernel's `[out, in]` disk order: the dense weight's re-tile
+    // ([`kernel_retile`]) over those extents, read off the allocation, never restated.
+    for (tid, block, rows) in bundle_layout.kernel_row_banks()? {
+        let (k, n) = (block.rows as u32, rows * block.cols as u32);
+        let desc = kernel_retile(tid, k, n, block.df)?;
+        slot_holds(bundle_layout.placements.get(&tid), &desc).map_err(|what| {
+            SuperDscError(format!(
+                "reroll-superdsc: bank t{tid} of `[{k}, {}]` kernel blocks re-tiles as a `[{k}, \
+                 {n}]` kernel of {} bytes — {what}",
+                block.cols,
+                retile_bytes(&desc)
+            ))
+        })?;
+        bundle_layout.kernel_weights.insert(tid, desc);
     }
     let seg3 = SegRole::Intermediate.segment();
     let synth_high = bundle_layout.synth.borrow().high_water();
@@ -3839,7 +4041,21 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 continue;
             };
             if p0.segment == w_seg && matches!(p0.role, SegRole::Weight) {
-                let entry = (pj.bank as u8, pj.offset.get().wrapping_sub(p0.offset.get()));
+                // ⛔ A SHIFT IS NON-NEGATIVE: the launch hands the slot its bank's base advanced by
+                // it, a window that must begin inside the bank's region — a layer seated below its
+                // class's layer 0 has no shift (`bank_weight_segment`'s seating law).
+                let shift = pj.offset.get().checked_sub(p0.offset.get()).ok_or_else(|| {
+                    SuperDscError(format!(
+                        "reroll-superdsc: body {body}'s layer {iter} weight t{} sits at bank {} \
+                         offset {}, below its class's layer-0 t{t0} at offset {} — a launch \
+                         window begins inside its bank, so no non-negative shift addresses it",
+                        tids[iter as usize],
+                        pj.bank,
+                        pj.offset.get(),
+                        p0.offset.get()
+                    ))
+                })?;
+                let entry = (pj.bank as u8, shift);
                 if let Some(prev) = w_entry
                     && prev != entry
                 {

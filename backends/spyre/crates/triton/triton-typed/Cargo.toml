@@ -1,0 +1,13 @@
+[package]
+name = "triton-typed"
+description = "Triton kernels as typed Rust: the typed-Rust emit pass, so rustc type-checks each kernel"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[dependencies]
+triton-frontend = { path = "../triton-frontend" }
+
+[build-dependencies]
+triton-frontend = { path = "../triton-frontend" }

@@ -141,58 +141,32 @@ pub fn assemble_rmsnorm<T: crate::collective::Tp>(
     //    `exx2scale` const (same channel the mean reduce's `scaling_factor` used), and
     //    `useZeroMean` stays the RAW 0 — the vendor's production spelling (the =1 rewrite names
     //    an op the runtime smc table cannot resolve) — see OpInfo::Exx2Scale.
-    // THE ONE PROBE-AND-SPLIT BODY owns the long form: a hidden width too wide for one LX pass
-    // splits into single-shot slices and their running combine; a fitting one (every shipped
-    // row count) is this family's own single descriptor below, unchanged.
-    let rmmean_op = format!("rmmean_{prefix}");
-    let split = assemble_reduce_split(
-        ReduceSplit::new(
-            &rmmean_op,
-            ReduceGeometry::new(
-                op_func_from_str("exx2"),
-                rows,
-                cols,
-                Df::Fp16,
-                layout.map_or(ReduceDivision::Rows, BundleLayout::reduce_rows),
-            )
-            .map_err(crate::superdsc_error::SuperDscError)?,
-            ReduceDataLeg::whole(&x),
-            ReduceAccumLeg::new(&mean, crate::addr::DevOff::ZERO),
-            out_id,
-        )
-        .map_err(crate::superdsc_error::SuperDscError)?,
+    //    The reduce writes those two half-sticks and no lane past them, so `mean` is Padded on its
+    //    lanes ([`crate::emit::padded::moments_into`]).
+    let (moments, mean) = crate::emit::padded::moments_into(
+        &format!("rmmean_{prefix}"),
+        (rows_e, cols_e),
+        &x,
+        mean,
+        out_id,
         sym_id_base,
         layout,
     )?;
-    if let Some(split) = split {
-        ops.extend(split);
-    } else {
-        ops.push(assemble_reduce_seeded(
-            &rmmean_op,
-            "exx2",
-            rows_e,
-            cols_e,
-            &x,
-            &mean,
-            sym_id_base,
-            layout,
-        )?);
-    }
-    // 2. E[x²] + eps  (the `+ eps` inside torch.rsqrt). `mean` holds both half-stick values, so
-    //    elements [0..8) compute E[x]+eps and the pad elements compute over stale bytes — both
-    //    unread (the tail reads element 8 only), the same computed-but-unread padding class the
-    //    elementary chain always had.
-    ops.push(pw2(
+    ops.extend(moments);
+    // 2. E[x²] + eps  (the `+ eps` inside torch.rsqrt). The add sweeps `mean`'s stick: lanes
+    //    [0..8) compute E[x]+eps, [8..16) E[x²]+eps, and the lanes past them compute over bytes no
+    //    op wrote. Lane by lane, so `meps` is Padded over `mean`'s window, and the tail reads only
+    //    a lane inside it.
+    let (eps_add, meps) = crate::emit::padded::pointwise_onto(
         &format!("rmeps_{prefix}"),
         "add",
-        t_rows,
-        s_cols,
-        In::full(&mean),
-        In::scalar(&eps),
-        &meps,
+        (t_rows, s_cols),
+        (&mean, In::scalar(&eps)),
+        meps,
         sym_id_base,
         layout,
-    )?); // E[x²] + eps
+    )?; // E[x²] + eps
+    ops.extend(eps_add);
     // 3 + 4. THE PIN, ITS WRITER AND ITS READER, AS ONE CONSTRUCTION (`lx_op_local_pair`):
     //   3. rinv = rsqrt(E[x²]+eps) — ONE native `rsqrt` (torch.rsqrt), not sqrt+reciprocal.
     //   4. apply: xn = x·r (r per-row, out-broadcast over cols); out = xn·gamma ([1,cols], mb-broadcast).
@@ -215,6 +189,12 @@ pub fn assemble_rmsnorm<T: crate::collective::Tp>(
             "rmsnorm {prefix}: a norm needs at least one row"
         ))
     })?;
+    // E[x²]'s first lane, read from `meps`'s element-local image: inside the window its writers
+    // wrote.
+    let second_moment = meps.col_at(
+        &format!("rmsnorm {prefix}"),
+        crate::superdsc_opspec::OpFunc::EXX2_HALF_STICK,
+    )?;
     let (rsqrt_op, xn_op) = crate::emit::lx_op_local_pair(
         crate::emit::OpLocalPair {
             of: out_id,
@@ -224,14 +204,14 @@ pub fn assemble_rmsnorm<T: crate::collective::Tp>(
             writer: crate::emit::PinWriter {
                 op_name: format!("rmrsqrt_{prefix}"),
                 op_func: "rsqrt",
-                inputs: vec![In::full(&meps).ew()],
+                inputs: vec![meps.swept().ew()],
             },
             reader: crate::emit::PinReader {
                 op_name: format!("rmxn_{prefix}"),
                 op_func: "multiply",
                 cols: f_cols,
                 before: vec![In::full(&x).ew()],
-                pin: crate::emit::PinRead::ColAt(crate::addr::DevOff::from_view_step(8)),
+                pin: second_moment,
                 after: vec![],
                 out: &xn,
             },

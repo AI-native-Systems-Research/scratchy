@@ -33,6 +33,7 @@
 //! ⭐ [`super::ktir_matmul_fp8`] IS THIS PATTERN ALREADY DONE — main's `lower_matmul_node` arity-3
 //! branch, unchanged, reached from facts the KTIR states — and the fp8 arm below calls it.
 
+use super::padded::{Buf, PadAxes, Padded};
 use super::{
     ConvertBand, ConvertBandSide, EmittedOp, In, assemble_convert, assemble_convert_band,
     assemble_pointwise_broadcast_off, bmm_site, check_pointwise_cols, check_pointwise_cols_df,
@@ -234,8 +235,9 @@ impl Region {
 /// function parameter it reinterprets. So all three facts are read off the program; none is threaded in.
 #[derive(Clone, Copy, Debug)]
 pub struct Gather {
-    /// The parameter holding the index vector — `crate::place::act_name(index_tid)` is its operand name.
-    pub index_tid: u32,
+    /// The index vector, [`Filled`](super::padded::Filled): the gather computes addresses from it.
+    /// `crate::place::act_name(index.tid())` is its operand name.
+    pub index: super::padded::Filled,
     /// The parameter being gathered FROM (the table).
     pub value_tid: u32,
     /// Entries the gather takes: the gathered tile's SLOW extent, one index per gathered row.
@@ -271,15 +273,15 @@ pub struct Gather {
 }
 
 /// ⭐ A CHAINED INDEX — a gather's run of index words starts at `position · scale`, the position read
-/// from entry `via_entry` of `via_tid`. The card runs it as the two gathers it is: one entry of the
-/// index table (the run, [`INDEX_RUN_WORDS`] per position) copied through `via_tid` into a scratch,
+/// from entry `via_entry` of `via`. The card runs it as the two gathers it is: one entry of the
+/// index table (the run, [`INDEX_RUN_WORDS`] per position) copied through `via` into a scratch,
 /// then the gather through the scratch — the two device ops torch-spyre runs for the same two
 /// subscripts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainedIndex {
-    /// The parameter the position is read from.
-    pub via_tid: u32,
-    /// The entry of `via_tid` holding the position.
+    /// The parameter the position is read from — an index, so [`Filled`](super::padded::Filled).
+    pub via: super::padded::Filled,
+    /// The entry of `via` holding the position.
     pub via_entry: crate::superdsc_opspec::EntryBase,
     /// Index words per position: position `p`'s run is the words `p · scale ..`.
     pub scale: u32,
@@ -363,10 +365,10 @@ pub fn gathers_of(k: &KtirNode) -> Result<Vec<Gather>, Error> {
         .collect();
     let mut out: Vec<Gather> = Vec::with_capacity(tiles.len());
     for tile in &tiles {
-        let param_tid = |slot: usize, what: &str| indirect_tile_param(k, tile, slot, what);
-        let value_tid = param_tid(0, "gathered")?;
-        let index_tid = param_tid(1, "index")?;
-        if value_tid == index_tid {
+        let param = |slot: usize, what: &str| indirect_tile_param(k, tile, slot, what);
+        let value_tid = param(0, "gathered")?.tid();
+        let index = param(1, "index")?;
+        if value_tid == index.tid() {
             return err(format!(
                 "{}: the gather's index view and the tensor it gathers are the SAME parameter \
                  (t{value_tid}) — one HBM allocation cannot be both this gather's `index_tensor` and \
@@ -441,7 +443,7 @@ pub fn gathers_of(k: &KtirNode) -> Result<Vec<Gather>, Error> {
             ));
         };
         out.push(Gather {
-            index_tid,
+            index,
             value_tid,
             entries,
             first_entry,
@@ -462,7 +464,7 @@ fn indirect_tile_param(
     tile: &Operation<'_>,
     slot: usize,
     what: &str,
-) -> Result<u32, Error> {
+) -> Result<super::padded::Filled, Error> {
     let f = &k.func;
     let view_v = tile.operands.get(slot).copied().ok_or_else(|| Error {
         message: format!(
@@ -494,7 +496,7 @@ fn indirect_tile_param(
                 f.name
             ),
         })?;
-    k.bindings.get(i).map(|b| b.get()).ok_or_else(|| Error {
+    super::padded::Filled::parameter(k, i).ok_or_else(|| Error {
         message: format!("{}: parameter {i} has no bound buffer", f.name),
     })
 }
@@ -661,24 +663,25 @@ fn chained_index_of(
             f.name
         ),
     })?;
-    let via_tid = indirect_tile_param(k, read, 0, "position table")?;
+    let via = indirect_tile_param(k, read, 0, "position table")?;
     let via_entry =
         crate::superdsc_opspec::EntryBase::of_entries(entry as u32).map_err(|msg| Error {
             message: format!("{}: the chained gather's position entry: {msg}", f.name),
         })?;
     Ok(Some(ChainedIndex {
-        via_tid,
+        via,
         via_entry,
         scale,
     }))
 }
 
 /// ⭐ A ROW SCATTER OF A COMPUTED VALUE — `entries` rows written to the rows of `value_tid` that
-/// `index_tid` names from `first_entry` on, each `cols` wide (spyre-inference's
+/// `index` names from `first_entry` on, each `cols` wide (spyre-inference's
 /// `out.index_copy_(0, query_row_index, attn)`).
 #[derive(Clone, Copy, Debug)]
 pub struct RowScatter {
-    pub index_tid: u32,
+    /// The row index, [`Filled`](super::padded::Filled): the scatter computes addresses from it.
+    pub index: super::padded::Filled,
     pub value_tid: u32,
     pub entries: u32,
     pub first_entry: crate::superdsc_opspec::EntryBase,
@@ -691,8 +694,8 @@ pub struct RowScatter {
 pub fn row_scatter_of(k: &KtirNode, tile: &Operation<'_>) -> Result<RowScatter, Error> {
     let f = &k.func;
     let consts = index_constants(f);
-    let value_tid = indirect_tile_param(k, tile, 0, "scattered")?;
-    let index_tid = indirect_tile_param(k, tile, 1, "index")?;
+    let value_tid = indirect_tile_param(k, tile, 0, "scattered")?.tid();
+    let index = indirect_tile_param(k, tile, 1, "index")?;
     let (entries, cols) = shape_2d(tile).ok_or_else(|| Error {
         message: format!(
             "{}: the scatter's indirect tile states no 2-D `shape`, so how many rows it writes is \
@@ -720,7 +723,7 @@ pub fn row_scatter_of(k: &KtirNode, tile: &Operation<'_>) -> Result<RowScatter, 
             ),
         })? as u32;
     Ok(RowScatter {
-        index_tid,
+        index,
         value_tid,
         entries,
         first_entry,
@@ -803,7 +806,7 @@ pub fn row_scatter<T: crate::collective::Tp>(
     let (src_name, dst_name, index_name) = (
         src.name(),
         crate::place::act_name(sc.value_tid),
-        crate::place::act_name(sc.index_tid),
+        crate::place::act_name(sc.index.tid()),
     );
     let mut ops = Vec::new();
     for (c, (src_base, dst_base, page_sticks)) in stick_columns(sc.entries, dst_rows, sc.cols)
@@ -886,7 +889,7 @@ pub fn row_gather<T: crate::collective::Tp>(
                         message: format!("{name}: {message}"),
                     })?;
             let gather = crate::superdsc_opspec::GatherIndex::of_scratch_rows(
-                crate::place::act_name(g.index_tid),
+                crate::place::act_name(g.index.tid()),
                 crate::superdsc_opspec::PageExtent::of_positions(page_sticks),
                 base,
             );
@@ -924,13 +927,14 @@ fn stored_through(f: &IRFunction<'static>, tile: Option<Ssa>) -> bool {
 
 /// ⭐⭐⭐ A PARAMETER'S ROWS SCATTERED — a `ktdp.store` of a `ktdp.load` through a
 /// `ktdp.construct_indirect_access_tile`: rows of [`Scatter::src_tid`] written to the rows of
-/// [`Scatter::value_tid`] that [`Scatter::index_tid`] names. The mirror of [`Gather`], read off the
+/// [`Scatter::value_tid`] that [`Scatter::index`] names. The mirror of [`Gather`], read off the
 /// same tile operands (slot 0 the destination's view, slot 1 the index's). A store of a COMPUTED
 /// value through an indirect tile is that op's own scatter ([`RowScatter`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Scatter {
-    /// The parameter holding the row index of every written row.
-    pub index_tid: u32,
+    /// The row index of every written row, [`Filled`](super::padded::Filled): the scatter computes
+    /// addresses from it.
+    pub index: super::padded::Filled,
     /// The parameter written THROUGH the index.
     pub value_tid: u32,
     /// The parameter the stored rows are loaded from.
@@ -975,9 +979,9 @@ pub fn scatters_of(k: &KtirNode) -> Result<Vec<Scatter>, Error> {
         else {
             continue;
         };
-        let value_tid = indirect_tile_param(k, tile, 0, "written")?;
-        let index_tid = indirect_tile_param(k, tile, 1, "index")?;
-        if value_tid == index_tid {
+        let value_tid = indirect_tile_param(k, tile, 0, "written")?.tid();
+        let index = indirect_tile_param(k, tile, 1, "index")?;
+        if value_tid == index.tid() {
             return err(format!(
                 "{}: the scatter's index view and the tensor it writes are the SAME parameter \
                  (t{value_tid}) — one allocation cannot be both the `index_tensor` and the \
@@ -1004,7 +1008,7 @@ pub fn scatters_of(k: &KtirNode) -> Result<Vec<Scatter>, Error> {
         let first_entry = indirect_tile_anchor(k, tile, &consts)?;
         let src = param_rows(k, &consts, load)?;
         out.push(Scatter {
-            index_tid,
+            index,
             value_tid,
             src_tid: src.src_tid,
             entries,
@@ -1134,7 +1138,7 @@ struct RunPiece {
 /// The stores of one `(source, destination, table)` triple — one run of rows [`load_scatters`]
 /// cuts into index-stick ops — with the width of their rows and the first store's value.
 struct ScatterRun {
-    key: (u32, u32, u32),
+    key: (u32, u32, super::padded::Filled),
     width: u32,
     value: Ssa,
     pieces: Vec<RunPiece>,
@@ -1180,7 +1184,7 @@ pub fn load_scatters<T: crate::collective::Tp>(
     // Each (source, destination, table) triple in first-store order, with its stores' pieces.
     let mut runs: Vec<ScatterRun> = Vec::new();
     for sc in &scatters {
-        let key = (sc.src_tid, sc.value_tid, sc.index_tid);
+        let key = (sc.src_tid, sc.value_tid, sc.index);
         let piece = RunPiece {
             entry: sc.first_entry,
             rows: sc.entries,
@@ -1204,14 +1208,14 @@ pub fn load_scatters<T: crate::collective::Tp>(
     }
     let mut ops = Vec::new();
     for ScatterRun {
-        key: (src_tid, dst_tid, index_tid),
+        key: (src_tid, dst_tid, index),
         width,
         value,
         mut pieces,
     } in runs
     {
         let RunExtent { e0, s0, total } = run_extent(name, &mut pieces)?;
-        let (src, dst, index) = (region(src_tid)?, region(dst_tid)?, region(index_tid)?);
+        let (src, dst, index) = (region(src_tid)?, region(dst_tid)?, region(index.tid())?);
         // ⭐ THE RUN MOVES BYTES AT THE FORMAT ITS VIEWS STATE — one match over the destination
         // view's element type ([`Region::is_fp8`]) into the run's type, at the arm that reads it. A
         // scatter copies; a source at another format than its destination is no scatter.
@@ -2290,6 +2294,10 @@ pub fn elementwise_op_func(name: &str, kind: Elementwise) -> Result<(DeviceOp, u
         // emulator's ordered `cmpf oeq` verbatim, so the numeric rung and the card compute the
         // same predicate. Used by the first-max sampler's one-hot selectors.
         Elementwise::Equal => (DeviceOp::Equal, 2),
+        // The device's select: `where3(mask, a, b)` — the mask first, then the chosen-when-nonzero
+        // and the chosen-when-zero operands (`broadcast_ops.ddl:291-296`).
+        Elementwise::Where => (DeviceOp::Where3, 3),
+        Elementwise::Identity => (DeviceOp::Identity, 1),
         // ⛔ THE DDL HAS NO PRIMITIVE FOR THESE TWO, AND SUBSTITUTING THE NEAREST ONE IS THE BUG.
         // `QuickGelu` is x·σ(1.702x) and `GeluErf` is the exact-erf gelu — neither is
         // `OpFunc::Gelu`'s tanh polynomial, so emitting "gelu" for them would run a DIFFERENT
@@ -2447,8 +2455,9 @@ pub enum SprayOf {
     /// The source's whole `[mb, out]` rows.
     Tile,
     /// One value per source row, sprayed along the stick as well — a per-row scalar (`Col`)
-    /// sprayed down a leading axis too: `[B, KV, G] -> [J, B, KV, G, block]`, a decode batch's
-    /// one-chunk running max against its scores. The source is the reduction's `[rows, 1]`
+    /// sprayed down a leading axis too (`[B, KV, G] -> [J, B, KV, G, block]`, a decode batch's
+    /// one-chunk running max against its scores), or repeated in a row down the axis before the
+    /// stick (`[K, 1, 1] -> [K, G, block]`, each of `K` values over its own `G` rows). The source is the reduction's `[rows, 1]`
     /// column at one stick per row, read at `out`'s stride-0 stick and `y`'s stride-0 dim.
     RowScalars,
 }
@@ -2474,6 +2483,14 @@ impl Spray {
         Spray {
             count,
             order: crate::emit::SprayOrder::Outer,
+            of: SprayOf::RowScalars,
+        }
+    }
+
+    pub const fn inner_row_scalars(count: u32) -> Spray {
+        Spray {
+            count,
+            order: crate::emit::SprayOrder::Inner,
             of: SprayOf::RowScalars,
         }
     }
@@ -2552,6 +2569,20 @@ pub fn elementwise_df<T: crate::collective::Tp>(
             ins.len(),
         ));
     }
+    // ⛔ A UNARY'S ONLY INPUT CANNOT BE THE BROADCAST. `f(vector) -> tile` is not a pointwise op at
+    // all — it is a broadcast MATERIALIZATION with an `f` applied, and emitting it as one would put
+    // the whole output's worth of work on a descriptor whose only input is one lane per row. The
+    // ONE unary that IS a materialization is the byte move: `identity` over a spray writes the
+    // dense tile the spray states (the walk's spray materializer, the form [`fill`] emits over a
+    // sprayed scalar). Every other unary is named rather than given a meaning here.
+    if arity == 1 && op != DeviceOp::Identity && bcast.iter().any(Option::is_some) {
+        return err(format!(
+            "Elementwise({kind:?}) {name}: the only input of a unary op is marked broadcast, so the \
+             output would be a SPRAY of a vector rather than a function of a tile. A broadcast is an \
+             operand mode of an op that also reads a dense operand; a materialization is the byte \
+             move's, and this door does not invent another"
+        ));
+    }
     // ⛔⛔⛔ THE BROADCAST AND PER-ROW ARMS CANNOT CARRY A CORNER — COLUMN OR ROW — AND ONE NEVER
     // REACHES THEM FROM THIS FRONT END. A broadcast operand is addressed at its OWN extent (`In::col`:
     // one lane per row; `In::mb`: one row of values) and the per-row chain writes LANE 0 of a
@@ -2563,19 +2594,37 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // NAME rather than mis-addressing — the same contract `base_addressed` states for a row corner
     // on every other body. The DENSE arm below carries both corners; this guard is what keeps the
     // other two from silently dropping them.
+    // ⭐ EXCEPT ONE ROW OF A ONE-STICK SOURCE READ AS A ROW VECTOR ([`mb_row_at`]): that row is one
+    // stick at a known element of the stick-major source, which `In::mb_at` places exactly; AND A
+    // ROW OF A WIDER ONE BESIDE A WIDER OUTPUT ([`mb_rows_by_column`]), whose column-wise spray
+    // places the row at each column.
+    let corner_free_or_placed = |(i, x): (usize, &Region)| {
+        let mode = bcast.get(i).copied().flatten();
+        (x.c_start == 0 && x.r_start == 0)
+            || mb_row_at(x, mode, df).is_some()
+            || (x.c_start == 0 && mb_rows_by_column(x, mode, &out, df))
+    };
     if (bcast.iter().any(Option::is_some) || out.c_len.get() == 1)
         && (out.c_start != 0
-            || ins.iter().any(|x| x.c_start != 0)
             || out.r_start != 0
-            || ins.iter().any(|x| x.r_start != 0))
+            || !ins.iter().enumerate().all(corner_free_or_placed))
     {
-        let (who, cs) = ins
+        let (who, corner) = ins
             .iter()
-            .find(|x| x.c_start != 0)
-            .map(|x| (format!("input t{}", x.tid), x.c_start))
-            .unwrap_or_else(|| (format!("the output t{}", out.tid), out.c_start));
+            .map(|x| (format!("input t{}", x.tid), x))
+            .chain(std::iter::once((format!("the output t{}", out.tid), &out)))
+            .find(|(_, x)| x.c_start != 0 || x.r_start != 0)
+            .map(|(who, x)| {
+                let corner = if x.c_start != 0 {
+                    format!("column corner {}", x.c_start)
+                } else {
+                    format!("row corner {}", x.r_start)
+                };
+                (who, corner)
+            })
+            .unwrap_or_default();
         return err(format!(
-            "Elementwise({kind:?}) {name}: {who} states column corner {cs} of its view, and the \
+            "Elementwise({kind:?}) {name}: {who} states {corner} of its view, and the \
              arm this shape routes to (a broadcast operand or the per-row one-stick chain) \
              addresses its operands at the BUFFER BASE or at a broadcast mode — neither can place \
              a column window, and neither a row corner (`base_addressed`'s own argument). A \
@@ -2624,19 +2673,23 @@ pub fn elementwise_df<T: crate::collective::Tp>(
                 layout,
             );
         }
-        if out.c_start != 0
-            || ins.iter().any(|x| x.c_start != 0)
-            || out.r_start != 0
-            || ins.iter().any(|x| x.r_start != 0)
-        {
+        // ⭐ A ROW BAND OF A WHOLE-COLUMN TENSOR IS ADDRESSED AT `df`'s STICK BASIS: its corner is
+        // a row of its parent ([`band_corner`] at `df`), and its columns are the parent's whole
+        // width, so the sweep is the parent's stored row. A COLUMN window — a corner or a width
+        // narrower than its view — is a shape this door has not proven at a non-fp16 format, and
+        // is refused by name rather than mis-addressed.
+        let whole_cols = |x: &Region| x.c_start == 0 && x.c_len.get() == x.v_cols.get();
+        if !(whole_cols(&out) && ins.iter().all(whole_cols)) {
             return err(format!(
-                "Elementwise({kind:?}) {name}: a CORNERED fp32 op — the window corners are \
-                 addressed on the fp16 element basis ([`chunk_window`]/[`band_corner`] state \
-                 `Df::Fp16` offsets), and an fp32 window is a shape this door has not proven. It \
-                 is refused by name rather than mis-addressed"
+                "Elementwise({kind:?}) {name}: a COLUMN-WINDOWED {df:?} op — a corner or a width \
+                 narrower than its view on the stick axis is a shape this door has not proven at a \
+                 non-fp16 format. It is refused by name rather than mis-addressed"
             ));
         }
-        let cols = out.c_len.get();
+        // ⭐ A ROW NARROWER THAN THE POINTWISE UNIT WALKS THE WHOLE UNIT, as an fp16 one walks its
+        // stick: the buffers it addresses are reserved at the same width
+        // ([`DeviceWidth::for_pointwise_row`]), and the lanes past the row are pad nobody reads.
+        let cols = DeviceWidth::for_pointwise_row(out.c_len.get(), df).get();
         check_pointwise_cols_df(cols, "Elementwise", out.tid, df)?;
         let rows_e = pointwise_rows(name, &out)?;
         let rows = rows_e.get();
@@ -2646,15 +2699,33 @@ pub fn elementwise_df<T: crate::collective::Tp>(
         // operands borrow them, because an `EwOperand` holds a `&Stk` that must outlive the
         // builder call. All-dense `In::full` — the documented degenerate case of the
         // generalization — with the `df` riding the `TileOp` into every `TensorArg`.
-        let out_h = rb(&out.name(), rows, cols);
+        // Every handle declares its STORAGE — its view's rows at the padded `cols` — so a band's
+        // corner addresses within its parent.
+        let out_h = rb(&out.name(), out.v_rows.get(), cols);
         let in_names: Vec<String> = ins.iter().map(|x| x.name()).collect();
+        // Every operand is swept at the padded `cols` the output is (their extents agree, above).
         let in_handles: Vec<_> = in_names
             .iter()
             .zip(ins.iter())
-            .map(|(n, x)| rb(n, x.v_rows.get(), x.c_len.get()))
+            .map(|(n, x)| rb(n, x.v_rows.get(), cols))
             .collect();
-        let ew: Vec<_> = in_handles.iter().map(|h| In::full(h).ew()).collect();
-        let (mb, out_ext) = (rows_e, out.c_len);
+        let ew: Vec<_> = in_handles
+            .iter()
+            .zip(ins.iter())
+            .map(|(h, x)| {
+                Ok(if is_whole_view(x, rows) {
+                    In::full(h).ew()
+                } else {
+                    In::row_window(h, band_corner(name, rows, x, df)?).ew()
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let out_off: crate::addr::OutCorner = if is_whole_view(&out, rows) {
+            crate::addr::DevOff::ZERO.into()
+        } else {
+            crate::addr::OutCorner::Row(band_corner(name, rows, &out, df)?)
+        };
+        let (mb, out_ext) = (rows_e, Extent::lit(cols));
         let tile_op = pointwise_tile_op_df(mb, out_ext, Extent::lit(1), arity as u32 + 1, df);
         return Ok(vec![assemble_pointwise_broadcast_off_from_tile(
             &op_name,
@@ -2664,8 +2735,7 @@ pub fn elementwise_df<T: crate::collective::Tp>(
             cols,
             &ew,
             &out_h,
-            // WHOLE-TENSOR by the corner refusal above, not by default.
-            crate::addr::DevOff::ZERO,
+            out_off,
             sym_id_base,
             layout,
         )?]);
@@ -2705,7 +2775,6 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // `1/x`, and the fix was to stop shipping it rather than to hand-build the iteration. The DSM fills
     // them. A comment claiming we emit the table describes the bug, not the fix.
     let cols = out.c_len.get();
-    check_pointwise_cols(cols, "Elementwise", out.tid)?;
     // ⭐ THE SWEEP IS COMPUTED BEFORE THE EXTENTS LAW, because the law is now stated OVER it: a
     // windowed (banded) output's sweep is its window, not its whole view, and the operands are
     // held to that basis ([`pointwise_extents_agree`]'s two-basis law below).
@@ -2749,15 +2818,28 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // program states is the parent's, and the piece's mint is the sweep the program states.
     // Such an operand is a row band of a taller parent and routes to the banded form below,
     // which carries the parent's row count by type.
+    //
+    // ⭐ A WHOLE AXIS WALKS ITS STICK-PADDED STORAGE ([`StickExtent::padding`]): every operand here
+    // is its whole tensor, so a sub-stick width is the axis's whole width, and the allocator's
+    // whole sticks are what the op sweeps — the pad lanes computed unmasked, as the vendor's own
+    // pointwise computes them. A sub-stick COLUMN WINDOW of a wider tensor has no pad of its own
+    // (its next lanes are its neighbour's columns), so the windowed forms below keep the
+    // whole-stick law.
     if out.c_start == 0
         && ins.iter().all(|x| x.c_start == 0)
         && is_whole_view(&out, rows)
         && ins.iter().all(|x| is_whole_view(x, rows))
+        && out.c_len.get() == out.v_cols.get()
+        && ins.iter().all(|x| x.c_len.get() == x.v_cols.get())
     {
         let in_names: Vec<String> = ins.iter().map(|x| x.name()).collect();
         let in_refs: Vec<&str> = in_names.iter().map(|s| s.as_str()).collect();
-        let (mb, out_ext) = (rows_e, out.c_len);
-        let tile_op = pointwise_tile_op(mb, out_ext, Extent::lit(1), arity as u32 + 1);
+        let out_ext = StickExtent::<Fp16>::padding(cols)
+            .map_err(|message| Error {
+                message: format!("Elementwise({kind:?}) {name}: {message}"),
+            })?
+            .extent();
+        let tile_op = pointwise_tile_op(rows_e, out_ext, Extent::lit(1), arity as u32 + 1);
         let op = assemble_pointwise_seeded_from_tile(
             &op_name,
             &tile_op,
@@ -2769,6 +2851,26 @@ pub fn elementwise_df<T: crate::collective::Tp>(
         )?;
         return Ok(vec![op]);
     }
+    // ⭐ A WHOLE COLUMN AXIS WALKS ITS STICK-PADDED STORAGE IN A BAND TOO: a row band whose columns
+    // are its tensor's whole width owns each row's stick, pad lanes included, so the band sweeps the
+    // stick as the whole-view arm above does. A sub-stick column window has no pad of its own and
+    // keeps the whole-stick law.
+    let whole_cols = |x: &Region| x.c_start == 0 && x.c_len.get() == x.v_cols.get();
+    let padded = whole_cols(&out) && ins.iter().all(whole_cols);
+    let stored = |c: u32| -> Result<u32, Error> {
+        if padded {
+            Ok(StickExtent::<Fp16>::padding(c)
+                .map_err(|message| Error {
+                    message: format!("Elementwise({kind:?}) {name}: {message}"),
+                })?
+                .extent()
+                .get())
+        } else {
+            Ok(c)
+        }
+    };
+    let cols = stored(cols)?;
+    check_pointwise_cols(cols, "Elementwise", out.tid)?;
     // ⛔⛔⛔ THE CORNERS ARE PER-OPERAND, AND THE PAIRING IS THE PROGRAM'S OWN — the rotate-half
     // finding. The old law here required every input's column corner to equal the output's,
     // because the tiling front end mints one block per operand set and nothing else was known to
@@ -2806,11 +2908,11 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // corner itself past-the-end (chunk 1 of the `[25, 15360]` MLP intermediate: corner 204800
     // against a 179200-element declaration), which the operand mint refuses — the same
     // annotation-only dims the `rbo` comment promises nothing reads but the checks.
-    let out_h = rb(&out.name(), out.v_rows.get(), out.v_cols.get());
+    let out_h = rb(&out.name(), out.v_rows.get(), stored(out.v_cols.get())?);
     let in_handles: Vec<_> = ins
         .iter()
-        .map(|x| rb(&x.name(), x.v_rows.get(), x.v_cols.get()))
-        .collect();
+        .map(|x| Ok(rb(&x.name(), x.v_rows.get(), stored(x.v_cols.get())?)))
+        .collect::<Result<Vec<_>, Error>>()?;
     let ew: Vec<_> = in_handles
         .iter()
         .zip(ins.iter())
@@ -2822,7 +2924,7 @@ pub fn elementwise_df<T: crate::collective::Tp>(
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let (mb, out_ext) = (rows_e, out.c_len);
+    let (mb, out_ext) = (rows_e, Extent::lit(cols));
     let tile_op = pointwise_tile_op(mb, out_ext, Extent::lit(1), arity as u32 + 1);
     Ok(vec![assemble_pointwise_broadcast_off_from_tile(
         &op_name,
@@ -3356,18 +3458,6 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     // door holds it from [`elementwise_op_func`] already, and the INTEGER door holds the same
     // class of fact from [`IntBinary::op_func`] — a descriptor name that feeds the bundle
     // fingerprint, so the two doors cannot drift about which op a broadcast arm emits.
-    // ⛔ A UNARY'S ONLY INPUT CANNOT BE THE BROADCAST. `f(vector) -> tile` is not a pointwise op at
-    // all — it is a broadcast MATERIALIZATION with an `f` applied, and emitting it as one would put
-    // the whole output's worth of work on a descriptor whose only input is one lane per row. Nothing
-    // produces it, so it is named rather than given a meaning here.
-    if ins.len() < 2 {
-        return err(format!(
-            "{what} {name}: the only input of a unary op is marked broadcast, so the \
-             output would be a SPRAY of a vector rather than a function of a tile. A broadcast is an \
-             operand mode of an op that also reads a dense operand; a materialization is a different \
-             op and this door does not invent one"
-        ));
-    }
     // EVERY OPERAND'S EXTENT AGAINST WHAT ITS FLAG CLAIMS — the dense ones at the output's extent
     // (the law [`pointwise_extents_agree`] states), the broadcast ones degenerate on the sprayed axis
     // and matching the output on the other. A `Col` operand must still have the output's ROW count:
@@ -3396,10 +3486,10 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     // (spyre-inference's prompt mask tile, rows `i · P..(i + 1) · P` of the `[num_blocks · P,
     // block]` stack).
     let lanes = df.elems_per_stick();
-    if out.c_len.get() > lanes
-        && ins.iter().zip(bcast).any(|(x, b)| {
-            matches!(b, Some(BcastAxis::Mb)) && x.v_rows.get() > 1 && x.v_cols.get() > lanes
-        })
+    if ins
+        .iter()
+        .zip(bcast)
+        .any(|(x, b)| mb_rows_by_column(x, *b, out, df))
     {
         let as_rows: Vec<Option<BcastAxis>> = bcast
             .iter()
@@ -3512,7 +3602,16 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
                 },
             ),
         };
-        if (x.v_rows.get(), x.c_len.get()) != want {
+        // ⭐ AN `Mb` OPERAND READS ONE ROW FROM ITS BASE, so a one-row window at row 0 of a taller
+        // view IS the row it reads — a walk's trip-0 row of a table (`rows.load([j, 0])`), which the
+        // relaunch's step moves per trip. Every other mode holds its view.
+        let held = match bcast[i] {
+            Some(BcastAxis::Mb) if x.r_start == 0 || mb_row_at(x, bcast[i], df).is_some() => {
+                x.r_len.get()
+            }
+            _ => x.v_rows.get(),
+        };
+        if (held, x.c_len.get()) != want {
             return err(format!(
                 "{what} {name}: input {i} t{} is `[{}, {}]` but its operand mode \
                  ({:?}) requires `[{}, {}]` against the `[{}, {}]` output t{}. A `Col` operand is one \
@@ -3540,10 +3639,18 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     // same pad-up a `[rows, 1]` output takes: the mint's footprint already reserved it. The fold is
     // stated at the op's own `df` (an fp16 one-stick is 64, an fp32 one 32), the same basis
     // `synth_footprint_bytes` reserved the intermediate at.
+    //
+    // ⭐ AND A WHOLE SUB-STICK AXIS WALKS ITS STICK-PADDED STORAGE ([`Df::stick_padded`], the dense
+    // arm's own law): the `[rows, 1]` one-stick width is that pad-up at one element, and an
+    // `[rows, 8]` row is the same pad-up at eight — the pad lanes computed unmasked, as the
+    // vendor's pointwise computes them. A window narrower than its view is not the whole axis and
+    // keeps its own width (the whole-stick check below refuses it if it is sub-stick).
     let cols = if let Some(s) = split {
         s.out as u32
-    } else if out.c_len.get() == 1 {
-        df.elems_per_stick()
+    } else if out.c_len.get() == out.v_cols.get() || out.c_len.get() == 1 {
+        df.stick_padded(out.c_len.get()).map_err(|message| Error {
+            message: format!("{what} {name}: {message}"),
+        })?
     } else {
         out.c_len.get()
     };
@@ -3572,26 +3679,42 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
             | Some(BcastAxis::Y(Spray {
                 of: SprayOf::RowScalars,
                 ..
-            })) => rb(n, x.v_rows.get(), df.elems_per_stick()),
+            })) => Ok(rb(n, x.v_rows.get(), df.elems_per_stick())),
             // ⭐⭐⭐ AND IN THE Y MODE EVERY OPERAND IS STICK-WIDE for the same reason: the op's
             // `out` dim IS the one stick the frame law allows, so the dense operand's storage is
             // `[v_rows, 64]` — the footprint its `(v_rows, c_len < 64)` mint already reserved —
             // and the swept window the mint checks (`rows × stick` dense, `rows/y × stick` for
             // the spray) fits it exactly.
-            _ => rb(
+            //
+            // ⭐ AND A WHOLE-AXIS OPERAND STATES ITS STICK-PADDED STORAGE ([`Df::stick_padded`]),
+            // the footprint `synth_footprint_bytes` reserved it at — an `[1, 8]` row is one
+            // stick, which is what the padded sweep reads. A stick-multiple axis pads to itself.
+            _ => Ok(rb(
                 n,
                 x.v_rows.get(),
-                if split.is_some() { cols } else { x.c_len.get() },
-            ),
+                if split.is_some() {
+                    cols
+                } else if x.c_len.get() == x.v_cols.get() {
+                    df.stick_padded(x.c_len.get()).map_err(|message| Error {
+                        message: format!("{what} {name}: input t{}: {message}", x.tid),
+                    })?
+                } else {
+                    x.c_len.get()
+                },
+            )),
         })
-        .collect();
+        .collect::<Result<Vec<_>, Error>>()?;
     let ew: Vec<_> = in_handles
         .iter()
+        .zip(ins)
         .zip(bcast)
-        .map(|(h, b)| match b {
+        .map(|((h, x), b)| match b {
             None => In::full(h).ew(),
             Some(BcastAxis::Col) => In::col(h).ew(),
-            Some(BcastAxis::Mb) => In::mb(h).ew(),
+            Some(BcastAxis::Mb) => match mb_row_at(x, *b, df) {
+                Some(at) => In::mb_at(h, at).ew(),
+                None => In::mb(h).ew(),
+            },
             Some(BcastAxis::Y(sp)) => In::y_broadcast(h, *sp).ew(),
         })
         .collect();
@@ -3639,6 +3762,33 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
         sym_id_base,
         layout,
     )?])
+}
+
+/// ⭐ ONE ROW OF A ONE-STICK SOURCE, READ AS A ROW VECTOR — its element in the stick-major
+/// source. Row `r` of a source one stick wide is the one stick at element `r · stick`, so a
+/// row-vector (`Mb`) operand placed there reads exactly the row the program loads (an unrolled
+/// walk's per-trip row of a table). `None` for any other operand: a row of a wider source
+/// is several sticks a view-height apart, which one row-vector read does not state.
+/// ⭐ A ROW VECTOR SEVERAL STICKS WIDE, READ FROM A MULTI-ROW VIEW, BESIDE AN OUTPUT WIDER THAN ONE
+/// STICK: [`elementwise_broadcast`] sprays it one stick column at a time
+/// ([`elementwise_y_by_column`]), each column's stick read at the row's own offset — so its row
+/// corner is placed there, and that arm checks the operand's window against its own law.
+pub(crate) fn mb_rows_by_column(x: &Region, mode: Option<BcastAxis>, out: &Region, df: Df) -> bool {
+    let lanes = df.elems_per_stick();
+    matches!(mode, Some(BcastAxis::Mb))
+        && out.c_len.get() > lanes
+        && x.v_rows.get() > 1
+        && x.v_cols.get() > lanes
+}
+
+fn mb_row_at(x: &Region, mode: Option<BcastAxis>, df: Df) -> Option<crate::addr::DevOff> {
+    let stick = df.elems_per_stick();
+    (mode == Some(BcastAxis::Mb)
+        && x.r_start != 0
+        && x.r_len.get() == 1
+        && x.c_start == 0
+        && x.v_cols.get() <= stick)
+        .then(|| crate::addr::DevOff::from_view_step(x.r_start * stick))
 }
 
 /// ⭐ THE OPERAND A ROW SPLIT SPRAYS — the `Y` operand, whose rows are one spray's (`mb`: its arm has
@@ -3935,7 +4085,10 @@ fn sprays_outermost(bcast: &[Option<BcastAxis>]) -> bool {
 /// * a `Tile` source of `mb` rows: per spray `j`, the dense operands and the output at rows
 ///   `j · mb..(j + 1) · mb`, the source's own rows read as a dense operand ([`In::sliced`]);
 /// * a `RowScalars` source: per spray `j`, its one stick per row read as a per-row scalar
-///   ([`In::col_at`], main's per-head-block reduced scalar).
+///   ([`In::col_at`], main's per-head-block reduced scalar);
+/// * a `Col` operand — one value per OUTPUT row, every row of the op's: per spray `j`, its own
+///   rows `j · mb..(j + 1) · mb`, one stick a row, read as that op's per-row scalars
+///   ([`In::col_at`]).
 fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     req: BcastReq<'_>,
     (y, rows_e): (u32, Extent),
@@ -3954,13 +4107,13 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     } = req;
     let stick = df.elems_per_stick();
     let cols = out.c_len.get();
-    // A sub-stick row is stored one stick wide (the mint's footprint), and runs as that one stick.
-    let width = if cols < stick { stick } else { cols };
-    if y < 2 || !rows.is_multiple_of(y) || !width.is_multiple_of(stick) || out.c_start != 0 {
+    // A row is stored at whole sticks (the mint's footprint), its last stick padded when its
+    // columns end inside one, and runs at that stored width: the pad lanes compute into the pad.
+    let width = cols.next_multiple_of(stick);
+    if y < 2 || !rows.is_multiple_of(y) || out.c_start != 0 {
         return err(format!(
             "{what} {name}: an outer spray of {y} over the `[{rows}, {cols}]` output t{} — the \
-             spray needs rows == y*mb (whole sprays of rows) and whole {stick}-element stick \
-             columns from column 0",
+             spray needs rows == y*mb (whole sprays of rows) from column 0",
             out.tid
         ));
     }
@@ -3978,6 +4131,7 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
                 of: SprayOf::RowScalars,
                 count,
             })) if *count == y => (mb, 1),
+            Some(BcastAxis::Col) => (rows, 1),
             Some(other) => {
                 return err(format!(
                     "{what} {name}: input {i} t{} is a {other:?} operand beside an outer spray of \
@@ -3999,6 +4153,59 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
             ));
         }
     }
+    // ⭐ UNDER A TRIP'S BATCHES, A SPRAY'S MATERIALIZATION IS ONE OP. Where the scratchpad plan
+    // divides the program by a trip's batches ([`crate::work::EwDivision::Batches`]) and the spray's
+    // copies are those batches — `y` of them, `mb` rows each — an op that reads nothing but `Tile`
+    // sprays writes the spray itself (the copy a batch-divided contraction reads, one batch a copy)
+    // in the batched contraction's own frame: `[x, mb, out]` over the flat rows, each source read at
+    // its base for every batch, its cores the trip's. An op that also reads a dense, `RowScalars` or
+    // `Col` operand takes the flat ops below. (The law's two flags name the default it resolves
+    // where no plan divides the program; under a plan's division neither is read.)
+    let trip_batches = layout.is_some_and(|l| {
+        matches!(
+            l.ew_law(true, false),
+            crate::work::EwDivision::Batches { batches, rows, .. } if batches == y && rows == mb
+        )
+    });
+    let tile_sprays: Option<Vec<Spray>> = bcast
+        .iter()
+        .map(|b| match b {
+            Some(BcastAxis::Y(sp)) if sp.of == SprayOf::Tile => Some(*sp),
+            _ => None,
+        })
+        .collect();
+    if let (true, Some(sprays)) = (trip_batches, tile_sprays) {
+        // At the stored width, as the flat ops below run: the pad lanes compute into the pad.
+        let tile_op = pointwise_tile_op_df(
+            rows_e,
+            Extent::lit(width),
+            Extent::lit(1),
+            ins.len() as u32 + 1,
+            df,
+        );
+        let out_h = rb(&out.name(), out.v_rows.get(), width);
+        let handles: Vec<_> = ins
+            .iter()
+            .map(|x| rb(&x.name(), x.v_rows.get(), width))
+            .collect();
+        let ew: Vec<_> = handles
+            .iter()
+            .zip(&sprays)
+            .map(|(h, sp)| In::y_broadcast(h, *sp).ew())
+            .collect();
+        return Ok(vec![assemble_pointwise_broadcast_off_from_tile(
+            &format!("{op_func}_o{}", out.tid),
+            &tile_op,
+            op_func,
+            rows,
+            width,
+            &ew,
+            &out_h,
+            crate::addr::DevOff::ZERO,
+            sym_id_base,
+            layout,
+        )?]);
+    }
     // A stick-major `[v_rows, v_cols]` tensor's stick column `c` is the contiguous block
     // `c · v_rows · stick` in, its row `r` one stick into that.
     let at = |x: &Region, c: u32, row: u32| -> crate::addr::DevOff {
@@ -4018,7 +4225,8 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
             Some(BcastAxis::Y(Spray {
                 of: SprayOf::RowScalars,
                 ..
-            })) => rb(&x.name(), x.v_rows.get(), stick),
+            }))
+            | Some(BcastAxis::Col) => rb(&x.name(), x.v_rows.get(), stick),
             _ => rb(
                 &x.name(),
                 x.v_rows.get(),
@@ -4034,9 +4242,10 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     };
     let mut ops = Vec::new();
     let row_vector = mb == 1
-        && bcast
-            .iter()
-            .all(|b| !matches!(b, Some(BcastAxis::Y(sp)) if sp.of == SprayOf::RowScalars));
+        && bcast.iter().all(|b| {
+            !matches!(b, Some(BcastAxis::Y(sp)) if sp.of == SprayOf::RowScalars)
+                && *b != Some(BcastAxis::Col)
+        });
     if row_vector {
         let tile_op = pointwise_tile_op_df(rows_e, Extent::lit(stick), Extent::lit(1), n_in, df);
         for c in 0..columns {
@@ -4085,6 +4294,7 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
                         of: SprayOf::RowScalars,
                         ..
                     })) => In::col_at(h, at(x, 0, 0)).ew(),
+                    Some(BcastAxis::Col) => In::col_at(h, at(x, 0, j * mb)).ew(),
                     _ => In::sliced(h, at(x, c, j * mb)).ew(),
                 })
                 .collect();
@@ -4625,6 +4835,8 @@ fn pointwise_width_the_output_holds(
     rows: u32,
     view_cols: u32,
     cols: u32,
+    // The format the op addresses its tensors at: a buffer's bytes are its elements at this word.
+    df: Df,
 ) -> Result<(u32, u32), Error> {
     let Some(l) = layout else {
         // No layout (every unit test; the gate probes): the op keeps its floored width and the
@@ -4651,15 +4863,18 @@ fn pointwise_width_the_output_holds(
                 .placements
                 .get(&tid)
                 .map(|p| p.size)
-                .or_else(|| l.synth.borrow().size(name))
+                .or_else(|| l.minted(name).map(|m| m.bytes))
                 .or_else(|| l.lx_full_size(name)),
-            _ => l.synth.borrow().size(name),
+            _ => l.minted(name).map(|m| m.bytes),
         }?;
         // A footprint is `synth_footprint_bytes`: the INNER (column) axis stick-rounded, the outer
         // multiplied. So one row costs a stick-rounded column count, and the width the buffer holds is
-        // its size divided by the rows, in whole fp16 sticks.
+        // its size divided by the rows, in whole pointwise units of the op's own format
+        // ([`DeviceWidth::pointwise_unit`]).
         let row_bytes = (bytes / rows as u64).max(1);
-        Some(((row_bytes / 2) as u32 / FP16_ELEMS_PER_STICK) * FP16_ELEMS_PER_STICK)
+        let elems = (row_bytes / u64::from(df.word_length())) as u32;
+        let unit = DeviceWidth::pointwise_unit(df);
+        Some((elems / unit) * unit)
     };
     let Some(held) = names.iter().filter_map(|n| held_of(n)).min() else {
         return Ok((cols, cols));
@@ -4759,7 +4974,7 @@ mod pointwise_width_caps {
     /// view of `view` columns and a floored ask of `cols`.
     fn width_for(size: u64, view: u32, cols: u32) -> Result<u32, Error> {
         let l = placed(size);
-        pointwise_width_the_output_holds(Some(&l), &[&act_name(1)], ROWS, view, cols)
+        pointwise_width_the_output_holds(Some(&l), &[&act_name(1)], ROWS, view, cols, Df::Fp16)
             .map(|(op, _)| op)
     }
 
@@ -4822,7 +5037,7 @@ mod pointwise_width_caps {
         let narrow = narrow.as_str();
         let out = act_name(1);
         assert_eq!(
-            pointwise_width_the_output_holds(Some(&l), &[&out, narrow], ROWS, 64, 512)
+            pointwise_width_the_output_holds(Some(&l), &[&out, narrow], ROWS, 64, 512, Df::Fp16)
                 .expect("the narrow input's floor pad drops")
                 .0,
             64,
@@ -4830,7 +5045,7 @@ mod pointwise_width_caps {
              allocator rather than in `placements` — both halves of the bug this once had"
         );
         assert_eq!(
-            pointwise_width_the_output_holds(Some(&l), &[&out], ROWS, 64, 512)
+            pointwise_width_the_output_holds(Some(&l), &[&out], ROWS, 64, 512, Df::Fp16)
                 .expect("the output alone holds the pad")
                 .0,
             512,
@@ -4856,6 +5071,7 @@ mod pointwise_width_caps {
             512,
             512,
             DeviceWidth::for_pointwise(512).get(),
+            Df::Fp16,
         ) else {
             panic!(
                 "the vacuous reproduction was ACCEPTED — the add bakes at [512, 256] and half \
@@ -6261,6 +6477,24 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
             w.tid, n_start, framing,
         ));
     }
+    // ⛔ A WEIGHT IN A ROW-OUTERMOST BUFFER IS READ AS ITS ROWS ARE ALLOCATED. The kernel law above
+    // addresses `[k_full, n_full]` stick-blocked on n. Rows of `[k, n]` kernel blocks
+    // ([`crate::placement::RowOrder::KernelBlock`]), n whole sticks, ARE that law's bytes over
+    // `[k, rows·n]`, so a weight read from them at `k_full == k` lies where the law reads it. Rows
+    // of elements in order ([`crate::placement::RowOrder::Elements`]) are not kernel bytes at all.
+    if let Some(order) = layout.and_then(|l| l.row_order(w.tid)) {
+        match order {
+            crate::placement::RowOrder::KernelBlock(block) if block.rows == k_full as usize => {}
+            other => {
+                return err(format!(
+                    "{name}: weight (W) t{} is read as a `[{k_full}, {n_full}]` kernel, but its \
+                     rows are allocated {other:?} — only rows of `[{k_full}, n]` kernel blocks lie \
+                     where a contraction reads its kernel",
+                    w.tid
+                ));
+            }
+        }
+    }
     let w_off = crate::addr::rc_of(k_full, n_full, k_start, n_start, Df::Fp16);
     let o_off = crate::addr::col_of(m, out.v_cols.get(), out.c_start, Df::Fp16);
     // ⛔⛔⛔ A WHOLE-TENSOR PROGRAM KEEPS THE BASE EMISSION, BYTE-IDENTICAL. Nine fixtures are
@@ -6449,6 +6683,7 @@ pub fn scalar_binary<T: crate::collective::Tp>(
         rows,
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
+        Df::Fp16,
     )?;
     let c_name = registry_const(name, value, layout)?;
     let (x_h, out_h, c_h) = (
@@ -6475,11 +6710,12 @@ pub fn scalar_binary<T: crate::collective::Tp>(
 
 /// A buffer SEEDED with one value — a walk's carried state at the value the program initialises it
 /// to (`tensor.splat` of a constant): the registry's bound `[1,1]` const, sprayed over the whole
-/// buffer by an `identity`.
+/// buffer by an `identity`, at the buffer's own format `df`.
 pub fn fill<T: crate::collective::Tp>(
     name: &str,
     value: f32,
     out: &Region,
+    df: Df,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
@@ -6490,9 +6726,10 @@ pub fn fill<T: crate::collective::Tp>(
         rows,
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
+        df,
     )?;
     let c_name = registry_const(name, value, layout)?;
-    let (out_h, c_h) = (rb(&out.name(), rows, store_cols), rbo(&c_name));
+    let (out_h, c_h) = (rb_df(&out.name(), rows, store_cols, df), rbo(&c_name));
     let inputs = [In::scalar(&c_h).ew()];
     // The width the output holds is the region's own, or the device's where it pads.
     let cols_e = if cols == out.c_len.get() {
@@ -6550,22 +6787,13 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
     let batch = batch_e.get();
-    let (ins, out) = split_out(name, r, layout, 2)?;
+    // The kernel may sit at a row corner — the run of its bank's blocks a walk's trip reads
+    // ([`kernel_run`]) — so the operands split with no base-address guard, and each states its
+    // own: the activation and the output are whole views, the kernel a run of whole blocks.
+    let (ins, out) = split_regions(name, r, layout, 2, &[])?;
     let (a, w) = (ins[0], ins[1]);
-    for (x, role) in [(&a, "activation"), (&w, "kernel"), (&out, "output")] {
-        if x.r_start != 0
-            || x.c_start != 0
-            || x.r_len.get() != x.v_rows.get()
-            || x.c_len.get() != x.v_cols.get()
-        {
-            return err(format!(
-                "{name}: the batched contraction's {role} t{} is a window of its `[{}, {}]` view — \
-                 its per-batch slices are addressed from the buffer base",
-                x.tid,
-                x.v_rows.get(),
-                x.v_cols.get()
-            ));
-        }
+    for (x, role) in [(&a, "activation"), (&out, "output")] {
+        whole_view(name, role, x)?;
     }
     let stick = Fp16::ELEMS_PER_STICK;
     // The kernel's own block count: under the query-row-major form each KV head's block serves a
@@ -6573,11 +6801,14 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // one per batch.
     let kernel_batches = match activation {
         BatchFrame::HeadsInner { fold } => fold.kv_heads(),
-        BatchFrame::Flat | BatchFrame::Blocks => batch,
+        BatchFrame::Flat | BatchFrame::Blocks | BatchFrame::Shared => batch,
     };
+    // The activation's own block count: a shared activation is one block every batch reads.
+    let shared = activation == BatchFrame::Shared;
+    let a_batches = if shared { 1 } else { batch };
     if batch == 0
-        || !a.v_rows.get().is_multiple_of(batch)
-        || !w.v_rows.get().is_multiple_of(kernel_batches)
+        || !a.v_rows.get().is_multiple_of(a_batches)
+        || !w.r_len.get().is_multiple_of(kernel_batches)
     {
         return err(format!(
             "{name}: a {batch}-batch contraction over t{} `[{}, {}]` and t{} `[{}, {}]` — each \
@@ -6586,25 +6817,28 @@ pub fn batch_matmul<T: crate::collective::Tp>(
             a.v_rows.get(),
             a.v_cols.get(),
             w.tid,
-            w.v_rows.get(),
+            w.r_len.get(),
             w.v_cols.get()
         ));
     }
-    let (m, k, n) = (a.v_rows.get() / batch, a.v_cols.get(), w.v_cols.get());
-    if w.v_rows.get() / kernel_batches != k
-        || (out.v_rows.get(), out.v_cols.get()) != (batch * m, n)
+    let (m, k, n) = (a.v_rows.get() / a_batches, a.v_cols.get(), w.v_cols.get());
+    if w.r_len.get() / kernel_batches != k || (out.v_rows.get(), out.v_cols.get()) != (batch * m, n)
     {
         return err(format!(
             "{name}: the batched contraction does not state `[b, m, k] × [b, k, n] → [b, m, n]` in \
-             its flat frames: A `[{}, {}]`, W `[{}, {}]`, O `[{}, {}]` at batch {batch}",
+             its flat frames: A t{} `[{}, {}]`, W t{} `[{}, {}]`, O t{} `[{}, {}]` at batch {batch}",
+            a.tid,
             a.v_rows.get(),
             a.v_cols.get(),
-            w.v_rows.get(),
+            w.tid,
+            w.r_len.get(),
             w.v_cols.get(),
+            out.tid,
             out.v_rows.get(),
             out.v_cols.get()
         ));
     }
+    let run = kernel_run(name, &w, k)?;
     if !k.is_multiple_of(stick) || !n.is_multiple_of(stick) {
         return err(format!(
             "{name}: the batched contraction's k = {k} and n = {n} must be whole {stick}-element sticks"
@@ -6617,7 +6851,11 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // `[b, m, k] × [b, k, n] → [b, m, n]`, each extent the region's it is read from.
     let dims = crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::BatchDims {
         batch: batch_e,
-        m: a.v_rows.per(batch_e),
+        m: if shared {
+            a.v_rows
+        } else {
+            a.v_rows.per(batch_e)
+        },
         n: out.v_cols,
         k: a.v_cols,
     };
@@ -6626,6 +6864,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // own block read from HBM at one start — the group of query heads that share a kv head folded
     // into the contraction's own flat row (torch-spyre's prompt QKᵀ and P·V, unexpanded).
     if let BatchFrame::HeadsInner { fold } = activation {
+        whole_view(name, "kernel", &w)?;
         let Some(crate::placement::WalkDivision::HeadsInner { chunks }) =
             layout.and_then(|l| l.lx_division.get())
         else {
@@ -6652,27 +6891,37 @@ pub fn batch_matmul<T: crate::collective::Tp>(
             layout,
         )?]);
     }
-    // ⭐ THE ALL-HEADS FORM, under the scratchpad plan that divides the walk one batch a core
-    // ([`crate::emit::lx_plan`]): ONE contraction, core `x` on batch `x`, its kernel in that core's
-    // LX — torch-spyre's own decode trip. The plan takes the division only if it keeps the kernel
-    // core-local; the probe says the form needs it, and the real lowering refuses it otherwise.
+    // ⭐ THE BATCH-DIVIDED FORM, under the scratchpad plan that divides the walk one batch a core
+    // group ([`crate::emit::lx_plan`]): ONE contraction, core `(x, mb)` on row run `mb` of batch `x`.
+    // - One run a batch is torch-spyre's own decode trip, its kernel in that core's LX. The plan takes
+    //   the division only if it keeps the kernel core-local; the probe says the form needs it, and the
+    //   real lowering holds the plan to it.
+    // - More runs is its grouped expert trip, each batch's kernel the bank's block, read from HBM by
+    //   the cores of its rows at the run's own first block.
+    // - Its activation is the flat frame, a block of rows a batch: the device's batched contraction
+    //   has no operand without the batch, so a Shared activation runs one contraction a batch below,
+    //   each reading it in place.
     if let Some(l) = layout
-        && l.lx_division.get() == Some(crate::placement::WalkDivision::Batches(batch))
+        && let Some(chunks) = l.lx_division.get().and_then(|d| d.batch_runs(batch))
         && activation == BatchFrame::Flat
     {
         let w_name = w.name();
-        if l.lx_probe.borrow().is_some() {
-            l.note_lx_touch(name, &w_name, crate::placement::LxShare::Required);
-        } else if !l.lx_core_local(&w_name) {
-            return err(format!(
-                "{name}: the all-heads contraction's kernel t{} is not core-local in LX — the plan \
-                 that divides this walk one batch a core keeps it there, and a per-core kernel read \
-                 from HBM faulted on the card",
-                w.tid
-            ));
+        if chunks.get() == 1 {
+            whole_view(name, "kernel", &w)?;
+            if l.lx_probe.borrow().is_some() {
+                l.note_lx_touch(name, &w_name, crate::placement::LxShare::Required);
+            } else if !l.lx_core_local(&w_name) {
+                return err(format!(
+                    "{name}: the all-heads contraction's kernel t{} is not core-local in LX — the \
+                     plan that divides this walk one batch a core keeps it there",
+                    w.tid
+                ));
+            }
         }
         let op = crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::matmul_opspec_x_batched(
             dims,
+            chunks,
+            run.first,
             (&a.name(), &w_name, &out.name()),
         )
         .map_err(|message| Error {
@@ -6688,23 +6937,24 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         )?]);
     }
     let (a_h, w_h, o_h) = (
-        rb(&a.name(), rows, k),
-        Stk::<KernelTag>::kernel(k as usize, (batch * n) as usize, w.name()),
+        rb(&a.name(), if shared { m } else { rows }, k),
+        Stk::<KernelTag>::kernel(k as usize, (run.view_blocks * n) as usize, w.name()),
         rb(&out.name(), rows, n),
     );
-    // One contraction per batch, its activation the flat frame's rows or its own block.
-    let flat = match activation {
-        BatchFrame::Flat => true,
-        BatchFrame::Blocks => false,
-        BatchFrame::HeadsInner { .. } => {
-            return err(format!(
-                "{name}: a query-row-major activation has no per-batch rows of its own"
-            ));
-        }
+    // One contraction per batch, its activation the flat frame's rows, its own block, or the one
+    // block every batch shares: the activation's rows and batch `i`'s offset into them.
+    let a_at = |i: u32| match activation {
+        BatchFrame::Flat => Ok((rows, i * m * stick)),
+        BatchFrame::Blocks => Ok((m, i * m * k)),
+        BatchFrame::Shared => Ok((m, 0)),
+        BatchFrame::HeadsInner { .. } => err(format!(
+            "{name}: a query-row-major activation has no per-batch rows of its own"
+        )),
     };
     let mut ops = Vec::with_capacity(batch as usize);
     for i in 0..batch {
         use crate::ir::bridge::tiled_op_sdsc_op::{RowsOperand, RowsShape, assemble_matmul_rows};
+        let (a_rows, a_off) = a_at(i)?;
         ops.push(
             assemble_matmul_rows(
                 &format!("bmm{i}_o{}", out.tid),
@@ -6713,15 +6963,15 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                     n: MatN::of_declared_features(dims.n),
                     k: MatK::of_declared_features(dims.k),
                     rows,
-                    a_rows: if flat { rows } else { m },
+                    a_rows,
                 },
                 RowsOperand {
                     h: &a_h,
-                    off: if flat { i * m * stick } else { i * m * k },
+                    off: a_off,
                 },
                 RowsOperand {
                     h: &w_h,
-                    off: i * k * n,
+                    off: (run.first + i) * k * n,
                 },
                 RowsOperand {
                     h: &o_h,
@@ -6738,6 +6988,140 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     Ok(ops)
 }
 
+/// ⭐ THE RUN OF KERNEL BLOCKS A BATCHED CONTRACTION READS — whole `[k, n]` blocks of its kernel's
+/// one-stick-wide `[blocks·k, n]` view, one after another: every block of the view (a bank read
+/// whole), or the run a window of its rows names (a walk over the bank's blocks, unrolled, reading one
+/// trip's). Each block is addressed from the buffer base, block `j` at `j·k·n` elements, so the run is
+/// stated by the view's block count and its first block — and a window that cuts a block, or any
+/// column window, names no run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelRun {
+    /// The blocks the kernel's view holds — the extent its handle states.
+    view_blocks: u32,
+    /// The run's first block.
+    first: u32,
+}
+
+fn kernel_run(name: &str, w: &Region, k: u32) -> Result<KernelRun, Error> {
+    let whole_cols = w.c_start == 0 && w.c_len.get() == w.v_cols.get();
+    if !whole_cols
+        || k == 0
+        || !w.r_start.is_multiple_of(k)
+        || !w.r_len.get().is_multiple_of(k)
+        || !w.v_rows.get().is_multiple_of(k)
+    {
+        return err(format!(
+            "{name}: the batched contraction's kernel t{} is the `[{}, {}]` window at ({}, {}) of its \
+             `[{}, {}]` view — a kernel is a run of whole `[{k}, {}]` blocks of its view",
+            w.tid,
+            w.r_len.get(),
+            w.c_len.get(),
+            w.r_start,
+            w.c_start,
+            w.v_rows.get(),
+            w.v_cols.get(),
+            w.v_cols.get()
+        ));
+    }
+    Ok(KernelRun {
+        view_blocks: w.v_rows.get() / k,
+        first: w.r_start / k,
+    })
+}
+
+/// A batched contraction's operand is its whole view: its per-batch slices are addressed from the
+/// buffer base, so a window of the view names no batch.
+fn whole_view(name: &str, role: &str, x: &Region) -> Result<(), Error> {
+    if x.r_start != 0
+        || x.c_start != 0
+        || x.r_len.get() != x.v_rows.get()
+        || x.c_len.get() != x.v_cols.get()
+    {
+        return err(format!(
+            "{name}: the batched contraction's {role} t{} is a window of its `[{}, {}]` view — \
+             its per-batch slices are addressed from the buffer base",
+            x.tid,
+            x.v_rows.get(),
+            x.v_cols.get()
+        ));
+    }
+    Ok(())
+}
+
+/// ⭐ A GATHERED KERNEL — the bank of `[k, n]` kernel blocks a gather reads rows of, the index it
+/// reads them through and where its run of entries starts: a batched contraction's kernel, read
+/// where it lies ([`gathered_matmul`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatheredKernel {
+    /// The bank — rows of `[k, n]` kernel blocks ([`crate::placement::RowOrder::KernelBlock`]).
+    pub bank_tid: u32,
+    /// The index whose entry `i` names batch `i`'s block, [`Filled`](super::padded::Filled): the
+    /// contraction computes its kernel's addresses from it.
+    pub index: super::padded::Filled,
+    /// Where the gather's run of entries starts in the index.
+    pub first_entry: crate::superdsc_opspec::EntryBase,
+}
+
+/// `[b, 1, k] × gather(bank, idx) → [b, 1, n]` — a batched contraction of ONE ROW AN ENTRY whose
+/// kernel is gathered rows of `[k, n]` kernel blocks, on the device's token-plane gathered matmul:
+/// row `i` of the `[b, k]` activation against the block entry `i` of the index names, the kernel
+/// read through the index (`addr = idx · skip + base`) where it lies in the bank, never copied out.
+///
+/// The bank holds each block stick-blocked on `n`, the device's own `[k, n]` kernel layout, and the
+/// form divides `mb` only, so one entry steps exactly one block (`skip_addr` = the op's per-core
+/// `k · n`): an entry is the plain block number the gather's index holds.
+pub fn gathered_matmul<T: crate::collective::Tp>(
+    name: &str,
+    kernel: GatheredKernel,
+    r: &[Region],
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    use crate::superdsc_opspec::{GatherIndex, KernelAxis, PageExtent};
+    let (ins, out) = split_out(name, r, layout, 2)?;
+    let a = ins[0];
+    for (x, role) in [(&a, "activation"), (&out, "output")] {
+        whole_view(name, role, x)?;
+    }
+    let op = crate::ir::bridge::tiled_op_sdsc_op::matmul::matmul_opspec_off_operands_phys_gathered::<
+        Fp16,
+    >(
+        MatM::of_declared_rows(a.v_rows),
+        MatN::of_declared_features(out.v_cols),
+        MatK::of_declared_features(a.v_cols),
+        crate::sdsc_abstract::MatY::unbatched(),
+        crate::ir::bridge::tiled_op_sdsc_op::SharedKernelBmmForm::batch_inner_proven(
+            bmm_site::TapeLoweringSite::witness(),
+        ),
+        &a.name(),
+        &crate::place::act_name(kernel.bank_tid),
+        &out.name(),
+        0,
+        0,
+        0,
+        Fp16::DF,
+        None,
+        Some(GatherIndex {
+            name: crate::place::act_name(kernel.index.tid()),
+            entry_dim: KernelAxis::Batch,
+            page: PageExtent::single_position(),
+            per_position: None,
+            first_entry: kernel.first_entry,
+        }),
+    )
+    .map_err(|message| Error {
+        message: format!("{name}: {message}"),
+    })?;
+    let folds = crate::superdsc_opspec::SdscFoldSet::new(op.iter.cores_used());
+    Ok(vec![emit_sdsc_tiled(
+        &format!("gmm_o{}", out.tid),
+        &op,
+        &folds,
+        sym_id_base,
+        layout,
+    )?])
+}
+
 /// Where a batched operand's `[r, c]` batch blocks sit in its buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchFrame {
@@ -6747,6 +7131,10 @@ pub enum BatchFrame {
     /// The blocks one after another: block `i` the stick-major `[r, c]` run at `i·r·c` (a page read
     /// `[kv, block, 128]`, permuted per kv head).
     Blocks,
+    /// ONE stick-major `[r, c]` block every batch reads: a source sprayed down the batch axis
+    /// (`[r, c] → [b, r, c]`, [`BcastAxis::Y`] of [`Spray::outer`]`(b)`) — batch `i`'s rows ARE the
+    /// source's rows, so each batch reads the source at its base and the spray is never written.
+    Shared,
     /// The query-row-major frame of the prompt trip ([`crate::placement::WalkDivision::HeadsInner`]):
     /// the stick-major flat frame `[r·b, c]` with batch `i`'s row `p` at flat row `p·b + i`, every
     /// batch's row `p` together — read and written by the row-split contraction
@@ -6879,7 +7267,7 @@ pub fn batch_transpose<T: crate::collective::Tp>(
 
 /// ⭐ A CHAINED INDEX'S FIRST GATHER — the run of `g`'s index words for one position, copied into
 /// the one-stick scratch `run` through entry `chain.via_entry` of the position table: the index table
-/// (`g.index_tid`, one stick per position on the card) is the gathered value, the position its
+/// (`g.index`, one stick per position on the card) is the gathered value, the position its
 /// index. The gather proper then reads its index words from `run` ([`ChainedIndex`]). The words are
 /// int32, so the copy is `zero + run` against the one-stick `zero`
 /// ([`GatheredWords::SenUint32`](crate::ir::bridge::tiled_op_sdsc_op::GatheredWords::SenUint32)).
@@ -6904,13 +7292,13 @@ pub fn index_run_gather<T: crate::collective::Tp>(
     }
     let sticks = INDEX_RUN_WORDS / stick;
     let gather = crate::superdsc_opspec::GatherIndex::of_scratch_rows(
-        crate::place::act_name(chain.via_tid),
+        crate::place::act_name(chain.via.tid()),
         crate::superdsc_opspec::PageExtent::of_positions(sticks),
         chain.via_entry,
     );
     let op = assemble_page_gather_copy(
         &format!("gather_run_o{run}"),
-        &crate::place::act_name(g.index_tid),
+        &crate::place::act_name(g.index.tid()),
         &crate::place::act_name(run),
         gather,
         PageGatherRows {
@@ -6970,14 +7358,29 @@ pub fn transpose<T: crate::collective::Tp>(
             },
         ));
     }
-    // The OUTPUT's own view must BE the transpose. Otherwise the descriptor would write a shape the
-    // program never declared — and the two extents would still be stick-aligned, so nothing above
-    // catches it.
-    if (out.v_rows.get(), out.v_cols.get()) != (cols, mb) {
+    // The input's access tiles must cover it from row 0 — `Region::r_len` is block 0's height alone —
+    // and the rows they cover are the rows transposed. The descriptor sweeps the VIEW's rows, so the
+    // view may exceed the covered rows only by the stick pad (`whole_function`'s padded transpose
+    // hands over a `⌈rows⌉`-row copy covering its `rows`); for every other input the cover IS the
+    // view.
+    let held = a.r_cover.1;
+    if a.r_cover.0 != 0 || held == 0 || held.next_multiple_of(stk) != mb {
         return err(format!(
-            "{name}: reads t{} `[{mb}, {cols}]` and writes t{} `[{}, {}]` — a transpose's output view \
-             is its input's, swapped (`[{cols}, {mb}]`). The descriptor iterates the INPUT shape and \
-             carries the reorder on the output's own stick order, so it cannot reshape as well.",
+            "{name}: the program's access tiles over its input t{} cover rows {}..{} of a {mb}-row \
+             view — one descriptor transposes all of it, so the windows must tile `0..{mb}`, or \
+             `0..rows` of a view that is those rows padded to the {stk}-element stick.",
+            a.tid, a.r_cover.0, a.r_cover.1,
+        ));
+    }
+    // The OUTPUT's own view must BE the transpose of the covered rows. Otherwise the descriptor would
+    // write a shape the program never declared — and the two extents would still be stick-aligned,
+    // so nothing above catches it.
+    if (out.v_rows.get(), out.v_cols.get()) != (cols, held) {
+        return err(format!(
+            "{name}: reads t{} `[{held}, {cols}]` and writes t{} `[{}, {}]` — a transpose's output \
+             view is its input's, swapped (`[{cols}, {held}]`). The descriptor iterates the INPUT \
+             shape and carries the reorder on the output's own stick order, so it cannot reshape as \
+             well.",
             a.tid,
             out.tid,
             out.v_rows.get(),
@@ -7008,15 +7411,7 @@ pub fn transpose<T: crate::collective::Tp>(
     // which is the input's column extent by the check above.
     if node_rows(name, &out)?.get() != cols {
         return err(format!(
-            "{name}: the output's store windows do not cover its `[{cols}, {mb}]` view"
-        ));
-    }
-    // The input's access tiles must likewise cover it — `Region::r_len` is block 0's height alone.
-    if a.r_cover != (0, mb) {
-        return err(format!(
-            "{name}: the program's access tiles over its input t{} cover rows {}..{} of a {mb}-row \
-             view — one descriptor transposes all of it, so the windows must tile `0..{mb}`.",
-            a.tid, a.r_cover.0, a.r_cover.1,
+            "{name}: the output's store windows do not cover its `[{cols}, {held}]` view"
         ));
     }
     // ⛔⛔⛔ THE RELAYOUT GOES OUT ON THE **RESTICKIFY** DOOR, NOT ON `OpFunc::Transpose`.
@@ -7055,6 +7450,204 @@ pub fn transpose<T: crate::collective::Tp>(
     .map_err(|message| Error {
         message: format!("{name}: {message}"),
     })
+}
+
+/// The scratch a row top-k lowers through, minted by the walk: the rows at whole sticks
+/// (`[Rpad, N]`), the candidates on the device's token stick (`[N, Rpad]`), the `k` slots the pair
+/// writes (`[k, Rpad]`), those slots in the first rows of a whole-stick landing (`[S, Rpad]`, `S`
+/// the slot count at whole sticks) and the slots per row (`[Rpad, S]`, read at `[Rpad, k]`). Each
+/// is a [`Buf`]: what its writer leaves unwritten is the [`Padded`] that writer returns.
+#[derive(Clone, Copy, Debug)]
+pub struct TopkScratch {
+    pub rows_in: Buf,
+    pub scan: Buf,
+    pub slots: Buf,
+    pub landing: Buf,
+    pub rows_out: Buf,
+}
+
+/// ⭐ A ROW TOP-K — `ktdp.topk_values` / `ktdp.topk_indices` over `x [R, N]`, written to `out
+/// [R, K]` — ON THE DEVICE PAIR (`topk.ddl`), which scans a candidate axis that is NOT the stick
+/// and writes `[slots, tokens]` with the tokens on the stick. So the rows go there and back:
+///
+/// ```text
+///   x [R, N] ─copy→ [Rpad, N] ─transpose→ [N, Rpad] ─pair→ [k, Rpad] ─copy→ [S, Rpad]
+///            ─transpose→ [Rpad, S] ─copy of the [R, k] window→ out
+/// ```
+///
+/// The pad rows are tokens no reader reads; each token's slots are its own. The pair runs at the
+/// `k` slots themselves, one a core ([`ktir_core::ddl_binds::TOPK_SLOTS_PER_CORE`]), and the
+/// landing copy gives the transpose back its whole sticks of rows.
+/// ⭐ ROWS ONTO THE DEVICE'S TOKEN STICK — `x [R, W]` copied into the first `R` rows of
+/// `rows_in [Rpad, W]` (the rows at whole sticks, the `Rpad - R` past them unwritten), then
+/// transposed into `scan [W, Rpad]` (its view the `R` covered tokens), where those unwritten rows
+/// are unwritten token lanes: the frame the top-k family reads, its candidates on a non-stick axis
+/// and its tokens on the stick.
+fn onto_token_stick<T: crate::collective::Tp>(
+    name: &str,
+    x: Region,
+    rows_in: Buf,
+    scan: Buf,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> super::padded::Written<T, Padded<super::padded::Lanes>> {
+    let (mut ops, rows) = super::padded::rows_into(
+        &format!("{name}: the rows at whole sticks"),
+        x,
+        x.r_len.get(),
+        rows_in,
+        sym_id_base,
+        layout,
+    )?;
+    let (onto, scan) = super::padded::transposed(name, rows, scan, sym_id_base, layout)?;
+    ops.extend(onto);
+    Ok((ops, scan))
+}
+
+/// ⭐ ROWS OFF THE DEVICE'S TOKEN STICK — `src [W', Rpad]` (`W'` whole sticks of rows) transposed
+/// into `rows_out [Rpad, W']`, read at `[Rpad, W]`, and its written rows copied into `out`: the
+/// inverse of [`onto_token_stick`]. `W'` is `W` at whole sticks, so `rows_out` IS a `[Rpad, W]`
+/// tensor's stick-padded storage, and the copy sweeps it and `out` at the one padded width — the
+/// lanes past `W` land in `out`'s own pad.
+fn off_token_stick<T: crate::collective::Tp, A: PadAxes>(
+    name: &str,
+    src: Padded<A>,
+    rows_out: Buf,
+    out: Region,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let w = out.c_len.get();
+    let (mut ops, rows) = super::padded::transposed(name, src, rows_out, sym_id_base, layout)?;
+    ops.extend(super::padded::written_rows_onto_value(
+        &format!("{name}: the first {w} lanes"),
+        rows,
+        out,
+        sym_id_base,
+        layout,
+    )?);
+    Ok(ops)
+}
+
+pub fn topk<T: crate::collective::Tp>(
+    name: &str,
+    member: crate::superdsc_opspec::OpFunc,
+    // The rows `x` and the slots `out`, as the windowed split ([`split_regions`]) hands them: they
+    // are read and written only by the copies onto and off the token stick — the windowed
+    // pointwise arm, which places a row corner (an unrolled loop's row of a batch).
+    (x, out): (Region, Region),
+    s: TopkScratch,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let (mut ops, scan) = onto_token_stick(name, x, s.rows_in, s.scan, sym_id_base, layout)?;
+    let (pair, slots) = super::padded::topk_pair(
+        name,
+        &format!("topk_o{}", out.tid),
+        member,
+        scan,
+        s.slots,
+        sym_id_base,
+        layout,
+    )?;
+    ops.push(pair);
+    let (landing, landed) = super::padded::written_rows_into(
+        &format!("{name}: the slots at whole sticks"),
+        slots,
+        s.landing,
+        sym_id_base,
+        layout,
+    )?;
+    ops.extend(landing);
+    ops.extend(off_token_stick(
+        name,
+        landed,
+        s.rows_out,
+        out,
+        sym_id_base,
+        layout,
+    )?);
+    Ok(ops)
+}
+
+/// The scratch a keep-by-index lowers through, minted by the walk: the values onto the token stick
+/// (`rows_in [Rpad, N]`, `scan [N, Rpad]`), the lanes onto it (`[Rpad, S]`, `[S, Rpad]`, `S` the
+/// slot count at whole sticks) and their `[k, Rpad]` slots, the kept values (`[N, Rpad]`), and the
+/// values per row again (`[Rpad, N]`). Each is a [`Buf`], as a [`TopkScratch`]'s.
+#[derive(Clone, Copy, Debug)]
+pub struct KeepScratch {
+    pub rows_in: Buf,
+    pub scan: Buf,
+    pub lane_rows: Buf,
+    pub lane_scan: Buf,
+    pub lanes: Buf,
+    pub kept: Buf,
+    pub rows_out: Buf,
+}
+
+/// ⭐ A KEEP BY INDEX — `ktdp.keep_by_index(v [R, N], i [R, k])`, written to `out [R, N]` — ON THE
+/// DEVICE'S `keepbyindex`, which reads values `[N, tokens]` and the pair's `[k, tokens]` lanes with
+/// the tokens on the stick, and writes `[N, tokens]`. Both go onto the token stick
+/// ([`onto_token_stick`]) — the lanes then cut to their `k` slots — and the kept values come back
+/// off it ([`off_token_stick`]):
+///
+/// ```text
+///   v [R, N] ─→ [N, Rpad] ┐
+///   i [R, k] ─→ [S, Rpad] ─copy of the k slots→ [k, Rpad] ┴keepbyindex→ [N, Rpad] ─→ out [R, N]
+/// ```
+pub fn keep_by_index<T: crate::collective::Tp>(
+    name: &str,
+    // The values `v`, the lanes `i` and the result `out`, as the windowed split hands them, as
+    // [`topk`]'s: they move only by the copies onto and off the token stick.
+    (v, i, out): (Region, Region, Region),
+    fill: f32,
+    s: KeepScratch,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let (rows, k) = (i.r_len.get(), i.c_len.get());
+    let (mut ops, values) = onto_token_stick(name, v, s.rows_in, s.scan, sym_id_base, layout)?;
+    // The lanes, `k` of a whole-stick row: copied at their own width into the padded rows, whose
+    // `[Rpad, S]` storage the transpose reads whole, and cut back to their `k` slots.
+    let (window, lane_rows) = super::padded::window_into(
+        &format!("{name}: the lanes at whole sticks"),
+        i,
+        [rows, k],
+        s.lane_rows,
+        sym_id_base,
+        layout,
+    )?;
+    ops.extend(window);
+    let (onto, lane_scan) =
+        super::padded::transposed(name, lane_rows, s.lane_scan, sym_id_base, layout)?;
+    ops.extend(onto);
+    let (cut, lanes) = super::padded::written_rows_onto(
+        &format!("{name}: the {k} slots"),
+        lane_scan,
+        s.lanes,
+        sym_id_base,
+        layout,
+    )?;
+    ops.extend(cut);
+    let (keep, kept) = super::padded::keep_by_index(
+        name,
+        &format!("keep_o{}", out.tid),
+        (values, lanes),
+        s.kept,
+        fill,
+        sym_id_base,
+        layout,
+    )?;
+    ops.push(keep);
+    ops.extend(off_token_stick(
+        name,
+        kept,
+        s.rows_out,
+        out,
+        sym_id_base,
+        layout,
+    )?);
+    Ok(ops)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -7125,9 +7718,10 @@ pub fn transpose<T: crate::collective::Tp>(
 ///
 /// ⛔ THE WEIGHT IS READ IN PLACE — the one source this op names. The `[hidden, 64]` slab
 /// scratch and the `[64, hidden]` transposed placement plus the sentinel's reserved zero
-/// tail (the unwritten sticks `[hidden, hidden + hidden/64)`, never written by any op — [`SynthRole::ChainSlabT`](crate::place::SynthRole)) are
-/// per-step arena activations sized at expansion, minted through the placement's own
-/// synth identities (`t{out}_cslab` / `t{out}_cslabt` — the one lawful join, never a
+/// tail (the unwritten sticks `[hidden, hidden + hidden/64)`, never written by any op —
+/// [`HeldRole::ChainSlabT`](crate::place::HeldRole)) are sized at expansion and minted through
+/// the placement's own identities (`t{out}_cslab` a synth in the scratch, `t{out}_cslabt` a
+/// held placement in the session's own segment — the one lawful join, never a
 /// `format!`-spelled name matched at another site); a second staging of the embedding
 /// matrix anywhere in this realization is the dead hack, and the geometry below refuses
 /// to state one (nothing here names any weight-sized destination).
@@ -7356,14 +7950,20 @@ pub fn embed_row_gather<T: crate::collective::Tp>(
     // leg-3 SENTINEL ramp names the unwritten zero tail `[hidden, hidden + hidden/stk)` —
     // `l_tab`'s past-`pad_vocab` mapping, never written by any op, the same bytes the old
     // flat read reached. At W = 1 these are the tip's own `[hidden, stk]` / `[stk+1, hidden]`.
+    //
+    // ⛔ THE TRANSPOSED PLACEMENT IS HELD, NOT SCRATCH. Its sentinel rows are bytes no op writes,
+    // so it cannot lie in the scratch every session of a world runs its forwards out of — there,
+    // the sentinel reads whatever the last forward of any session left, and a rank that does not
+    // hold the token adds that into the all-reduce. Its id is a `HeldId`, which only
+    // `BundleLayout::held` takes, and that door places it in the session's own `HELD_SEGMENT`.
     let out_id = crate::place::PlaceId::Act(out.tid);
     let slab_id = out_id.synth(crate::place::SynthRole::ChainSlab);
-    let slabt_id = out_id.synth(crate::place::SynthRole::ChainSlabT);
+    let slabt_id = out_id.held(crate::place::HeldRole::ChainSlabT);
     let slab_name = crate::placement::syn(layout, slab_id);
-    let slabt_name = crate::placement::syn(layout, slabt_id);
+    let slabt_name = slabt_id.to_string();
     if let Some(l) = layout {
         l.synth(slab_id, &[width * hidden, stk]);
-        l.synth(slabt_id, &[width * (stk + 1), hidden]);
+        l.held(slabt_id, &[width * (stk + 1), hidden]);
     }
     // ⭐⭐⭐⭐⭐ THE LEG-4 ELISION — the row gather's request-major scratch IS the
     // `[W, hidden]` activation, byte for byte, exactly while
@@ -8026,7 +8626,7 @@ pub fn split_out_excluding(
 /// addressing guard. The door the windowed pointwise arm needs: its operands carry row corners the
 /// per-operand window emission places, so which operands are inputs is a fact about the parameter
 /// list, not about how any one body addresses them.
-fn split_regions(
+pub(crate) fn split_regions(
     name: &str,
     r: &[Region],
     layout: Option<&BundleLayout>,
@@ -8865,31 +9465,51 @@ mod elementwise_tests {
         }
     }
 
-    /// ⛔ THE COLUMN-WISE SPRAY STATES DENSE AND `Y` OPERANDS ONLY — a per-row `Col` operand beside
-    /// a multi-stick row split is a mode the per-column form does not address, refused by name.
+    /// ⭐ A PER-ROW `Col` OPERAND BESIDE A MULTI-STICK OUTER SPRAY — one value per OUTPUT row,
+    /// stored one stick a row — is read by spray `j` at its own rows `j·64..(j + 1)·64`, the
+    /// stick at `j·64·64` in, as that op's per-row scalars, on every stick column of `out`; the
+    /// `[64, 128]` source and the output go one stick column at a time as in the dense case. The
+    /// offsets are the whole claim, so they are what is pinned.
     #[test]
-    fn a_col_operand_beside_a_multi_stick_row_split_is_refused() {
+    fn a_col_operand_beside_a_multi_stick_outer_spray_reads_each_sprays_own_rows() {
         let r = node(
             reg(5, 256, 1, false),
             reg(6, 64, 128, false),
             reg(7, 256, 128, true),
         );
         let mut sym = 0i64;
-        let Err(e) = elementwise::<crate::collective::TpWorld<1>>(
+        let ops = elementwise::<crate::collective::TpWorld<1>>(
             "sub_s3",
             Elementwise::Sub,
             &r,
             &[Some(BcastAxis::Col), Some(BcastAxis::Y(Spray::outer(4)))],
             &mut sym,
             None,
-        ) else {
-            panic!("a Col operand beside a multi-stick row split must not emit");
-        };
-        assert!(
-            e.message.contains("dense and `Y` operands only"),
-            "names the column-wise spray's operand law: {}",
-            e.message
+        )
+        .unwrap_or_else(|e| panic!("the outer spray lowers a Col operand: {}", e.message));
+        assert_eq!(
+            ops.len(),
+            4 * 2,
+            "one descriptor per spray and stick column of `out`"
         );
+        for (k, op) in ops.iter().enumerate() {
+            let (j, c) = (k as u32 / 2, k as u32 % 2);
+            assert_eq!(
+                bound_at(op, "t7"),
+                c * 256 * 64 + j * 64 * 64,
+                "spray {j} column {c}: the output's rows"
+            );
+            assert_eq!(
+                bound_at(op, "t5"),
+                j * 64 * 64,
+                "spray {j} column {c}: the Col operand's own rows, one stick a row"
+            );
+            assert_eq!(
+                bound_at(op, "t6"),
+                c * 64 * 64,
+                "spray {j} column {c}: the source's column, read whole"
+            );
+        }
     }
 
     /// ⛔⛔⛔ THE AXIS AND THE EXTENT MUST AGREE, and this is the refusal that makes the flag a
@@ -9197,10 +9817,12 @@ mod elementwise_tests {
             Elementwise::Maximum => 18,
             Elementwise::Minimum => 19,
             Elementwise::Equal => 20,
+            Elementwise::Where => 21,
+            Elementwise::Identity => 22,
         }
     }
 
-    const DECLARED: usize = 21;
+    const DECLARED: usize = 23;
 
     #[test]
     fn all_declares_every_variant_exactly_once() {
@@ -9233,9 +9855,9 @@ mod elementwise_tests {
                         "{k:?} mapped to an empty op-func key"
                     );
                     assert!(
-                        arity == 1 || arity == 2,
+                        arity == 1 || arity == 2 || (arity == 3 && key == DeviceOp::Where3),
                         "{k:?} has arity {arity}; this emitter builds unary and binary pointwise \
-                         ops only"
+                         ops, and the one ternary — the select, `where3`"
                     );
                 }
                 Err(e) => {
@@ -9750,6 +10372,8 @@ mod elementwise_tests {
             (Elementwise::Minimum, 2),
             (Elementwise::Sub, 2),
             (Elementwise::Equal, 2),
+            (Elementwise::Where, 3),
+            (Elementwise::Identity, 1),
         ] {
             assert_eq!(elementwise_op_func("p", k).unwrap().1, want, "{k:?} arity");
         }
@@ -10301,6 +10925,114 @@ mod elementwise_tests {
         );
     }
 
+    /// The one gather a program states: an `[entries, cols]` indirect tile of the table bound to
+    /// `table` through the ids bound to `ids`, at entry 0, and its one load.
+    fn gather_of_program(table: u32, ids: u32, entries: i64, cols: i64) -> Gather {
+        use ktir_core::affine::{AffineExpr, AffineMap};
+        use ktir_core::arena::Arena;
+        use ktir_core::dtypes::DType;
+        use ktir_core::irtype::IrType;
+        let a: &'static Arena = Arena::global();
+        let shaped = |op: Operation<'static>, dims: Vec<i64>, dt: DType| {
+            op.with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(dims)))
+                .with_attr(a, AttrKey::Dtype, Attr::Dtype(dt))
+        };
+        let (p_t, p_i, zero, v_t, v_i, tile, load) =
+            (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4), Ssa(5), Ssa(6));
+        let sub = a.expr(AffineExpr::Add(
+            a.expr(AffineExpr::Sym(1)),
+            a.expr(AffineExpr::Dim(0)),
+        ));
+        let ops = vec![
+            Operation::new(a, Some(zero), OpKind::ArithConstant, &[]).with_attr(
+                a,
+                AttrKey::Value,
+                Attr::Int(0),
+            ),
+            shaped(
+                Operation::new(a, Some(v_t), OpKind::KtdpConstructMemoryView, &[p_t]),
+                vec![entries, cols],
+                DType::F16,
+            ),
+            shaped(
+                Operation::new(a, Some(v_i), OpKind::KtdpConstructMemoryView, &[p_i]),
+                vec![entries],
+                DType::I32,
+            ),
+            shaped(
+                Operation::new(
+                    a,
+                    Some(tile),
+                    OpKind::KtdpConstructIndirectAccessTile,
+                    &[v_t, v_i],
+                ),
+                vec![entries, cols],
+                DType::F16,
+            )
+            .with_attr(
+                a,
+                AttrKey::DimKinds,
+                Attr::StrList(a.names(vec!["indirect", "direct_sub"])),
+            )
+            .with_attr(a, AttrKey::DimData, Attr::IntList(a.ints(vec![0, 0])))
+            .with_attr(
+                a,
+                AttrKey::IntermediateVars,
+                Attr::Ssas(a.ssa(vec![zero, zero])),
+            )
+            .with_attr(
+                a,
+                AttrKey::DimSubs,
+                Attr::AffineMapList(a.maps(vec![
+                    AffineMap {
+                        num_dims: 2,
+                        num_syms: 2,
+                        exprs: std::slice::from_ref(sub),
+                    },
+                    AffineMap {
+                        num_dims: 2,
+                        num_syms: 2,
+                        exprs: a.exprs(vec![AffineExpr::Dim(1)]),
+                    },
+                ])),
+            ),
+            shaped(
+                Operation::new(a, Some(load), OpKind::KtdpLoad, &[tile]),
+                vec![entries, cols],
+                DType::F16,
+            ),
+        ];
+        let k = KtirNode {
+            func: IRFunction {
+                name: "gather_fixture",
+                arguments: a.args(vec![(p_t, IrType::Index), (p_i, IrType::Index)]),
+                operations: a.ops(ops),
+                grid: (1, 1, 1),
+                return_type: None,
+            },
+            program: crate::ktir_node::Program::Matmul,
+            bindings: vec![
+                crate::ktir_node::BufferId::new(table),
+                crate::ktir_node::BufferId::new(ids),
+            ],
+            mask: None,
+            node_out_tid: None,
+            answer_rows: None,
+            values: None,
+            minted: Default::default(),
+            lx_plan: Default::default(),
+        };
+        let gathers =
+            gathers_of(&k).unwrap_or_else(|e| panic!("the fixture gathers: {}", e.message));
+        let [g] = gathers[..] else {
+            panic!(
+                "the fixture states one gather, and {} were read",
+                gathers.len()
+            );
+        };
+        g
+    }
+
     /// ⛔ THE GATHERED TABLE IS NOT A BAND — the near-miss on the MOVED guard. The split above is
     /// guard-free now (the dense arms place the input's row corner per-operand), so the row-corner
     /// refusal the split used to carry travels WITH the arm that needs it: the gathered table is
@@ -10316,17 +11048,9 @@ mod elementwise_tests {
             reg(7, 22, cols, true),
             reg(9, 22, 1, false),
         ];
-        let g = Gather {
-            index_tid: 9,
-            value_tid: 5,
-            entries: 22,
-            first_entry: crate::superdsc_opspec::EntryBase::ZERO,
-            // This body never reads the gather's SSA identities (they are the walk's join keys);
-            // the fixture states the door's own contract — index, table, entry count.
-            tile: ktir_core::ir::Ssa(0),
-            load: ktir_core::ir::Ssa(1),
-            via: None,
-        };
+        // The door's own contract — index, table, entry count — as a program states it, read by
+        // [`gathers_of`], the one reader that mints a gather's index.
+        let g = gather_of_program(5, 9, 22, i64::from(cols));
         let mut sym = 0i64;
         let Err(e) = scalarmul_scaled::<crate::collective::TpWorld<1>>(
             "scalarmul_s6",
@@ -11408,7 +12132,7 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
     // than by relaxing the count. See [`split_regions`]. A BOUND scale joins the skip list for
     // the same reason (its `[1,1]` region is not tensor arity either); a registry slot needs no skip
     // because the split already drops reserved scale tids.
-    let mut skip: Vec<u32> = gather.iter().map(|g| g.index_tid).collect();
+    let mut skip: Vec<u32> = gather.iter().map(|g| g.index.tid()).collect();
     if let ScaleSource::Bound { tid } = scale {
         skip.push(*tid);
     }
@@ -11472,6 +12196,7 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
         rows,
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
+        Df::Fp16,
     )?;
     let scale_name = crate::place::act_name(scale_tid);
     let op_name = format!("scalarmul_o{}", out.tid);
@@ -11582,11 +12307,11 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
                 g.entries, g.entries,
             ));
         }
-        let idx_r = r.iter().find(|x| x.tid == g.index_tid).ok_or_else(|| Error {
+        let idx_r = r.iter().find(|x| x.tid == g.index.tid()).ok_or_else(|| Error {
             message: format!(
                 "{name}: the program gathers through t{}, which is not one of this node's parameters — \
                  an index buffer with no binding has no placement and no stated length",
-                g.index_tid
+                g.index.tid()
             ),
         })?;
         let idx_len = (idx_r.v_rows.get() as u64) * (idx_r.v_cols.get() as u64);
@@ -11597,7 +12322,7 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
                  op's `mb`, so dbo's idx→address program converts exactly {rows} entries: a shorter \
                  buffer is read past its end and the surplus rows gather from whatever is placed next. \
                  Emit one node per work item, or bind an index buffer covering the node.",
-                g.index_tid,
+                g.index.tid(),
                 idx_r.v_rows.get(),
                 idx_r.v_cols.get(),
             ));
@@ -11650,7 +12375,7 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
                 cols,
                 inputs: &gathered_inputs,
                 gathered_input: 1,
-                index_name: &crate::place::act_name(g.index_tid),
+                index_name: &crate::place::act_name(g.index.tid()),
                 run,
                 o: &out_h,
             },

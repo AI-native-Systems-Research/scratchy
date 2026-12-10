@@ -703,9 +703,9 @@ pub fn lower_all<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_
     query_rows: GraphExtent,
 ) -> Result<Vec<EmittedOp<T>>, String> {
     // ── THE HEAD-NORM SANDWICH'S THREE SEATS — the split (head) is where the fused
-    // program is emitted; the flatten-back (tail) and the middle (norm) self-identify
-    // as fused-away and emit NOTHING. The match is dataflow-based
-    // ([`sandwich_at_split`]), so it is a pure function of the graph — every walk
+    // programs (one per norm reading the view) are emitted; the flatten-backs (tails) and
+    // the middles (norms) self-identify as fused-away and emit NOTHING. The match is
+    // dataflow-based ([`sandwiches_at_split`]), so it is a pure function of the graph — every walk
     // reaches the same answer at the same nodes, and any failed check falls back to
     // the byte-identical un-fused lowering (the ordinary reshape/norm rows below).
     // ⛔ THE MATCHER ACCEPTS GAINED (`Scale`/`OnePlusScale`) AND `RmsNormUnit`
@@ -718,8 +718,12 @@ pub fn lower_all<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_
         if is_sandwich_flatten(node, ir) {
             return Ok(Vec::new());
         }
-        if let Some(sandwich) = sandwich_at_split(node, ir) {
-            return lower_sandwich_node(&sandwich);
+        if let Some(sandwiches) = sandwiches_at_split(node, ir) {
+            let mut programs = Vec::new();
+            for sandwich in &sandwiches {
+                programs.extend(lower_sandwich_node(sandwich)?);
+            }
+            return Ok(programs);
         }
     }
     if matches!(&node.op, SubOp::RmsNorm { .. } | SubOp::RmsNormUnit { .. })
@@ -835,9 +839,13 @@ fn tail_requests(query_rows: GraphExtent) -> u32 {
 //  flatten restores exactly the arrangement the split left and head window `h` of the
 //  output is the split input's columns `h·D..(h+1)·D`.
 //
-//  ⛔ EVERY CHECK IS A REFUSAL BACK TO THE UN-FUSED PATH. Any extra consumer of the
-//  split's output (a skip connection reading the flat q), any op between norm and
-//  flatten, an in-place alias (split output == flatten output), a windowed region (the
+//  A view read by SEVERAL such norms (a shared per-head K view, normalized gained for K
+//  and unit for V) folds to one windowed program per norm, every one over the original
+//  tensor: the view is bytes nobody needs once every reader of it is fused.
+//
+//  ⛔ EVERY CHECK IS A REFUSAL BACK TO THE UN-FUSED PATH. Any reader of the split's
+//  output that is not such a norm (a skip connection reading the per-head rows), any op
+//  between norm and flatten, an in-place alias (split output == flatten output), a windowed region (the
 //  splice's own addition: the kernel addresses the TENSOR BASES where the builder's
 //  `load_region` honored a region's corner) — the matcher returns `None` and all three
 //  nodes lower exactly as they did before this existed, through their ordinary rows.
@@ -905,15 +913,25 @@ fn producer_of<F: scratchy_subtile::subtile_ir::RopeForm>(
     it.next().is_none().then_some(p)
 }
 
-/// Match the sandwich AT THE SPLIT — the one position the fused program is emitted
-/// from. Both gained conventions and the unit form match: the gained forms are two
-/// entries of the same windowed body, and the door resolves the OnePlusScale form's
-/// offset off the program's own addf (the plain rmsnorm row's law), so the matcher
-/// stays a pure function of the graph for every convention.
-fn sandwich_at_split<'a, F: scratchy_subtile::subtile_ir::RopeForm>(
+/// Match the sandwiches AT THE SPLIT — the one position their fused programs are
+/// emitted from. The split is a pure view (the Reshape law: the same bytes, re-read as
+/// `H` rows of `D` per row), so a per-head norm reading the WHOLE view reads exactly
+/// the split source's head windows. The view folds away when EVERY reader of it is a
+/// per-head norm whose only reader is a flatten-back restoring the source's extents —
+/// one sandwich per such norm, each its own windowed program over the split's SOURCE.
+/// One reader is the q/k norm; two are a shared per-head K view normalized twice
+/// (gained for K, unit for V). Any other reader of the view (a skip connection reading
+/// the per-head rows) means the view's bytes are needed: nothing folds, and every node
+/// lowers through its ordinary row.
+///
+/// Both gained conventions and the unit form match: the gained forms are two entries
+/// of the same windowed body, and the door resolves the OnePlusScale form's offset off
+/// the program's own addf (the plain rmsnorm row's law), so the matcher stays a pure
+/// function of the graph for every convention.
+fn sandwiches_at_split<'a, F: scratchy_subtile::subtile_ir::RopeForm>(
     node: &'a SubtileNode<F>,
     ir: &'a SubtileIR<F>,
-) -> Option<HeadNormSandwich<'a, F>> {
+) -> Option<Vec<HeadNormSandwich<'a, F>>> {
     use scratchy_subtile::subtile_ir::RowScale;
     let SubOp::Reshape {
         rows: RowScale::Times(heads),
@@ -930,11 +948,49 @@ fn sandwich_at_split<'a, F: scratchy_subtile::subtile_ir::RopeForm>(
         return None;
     }
     let src = &node.inputs[0];
-    let split_out = node.output.tensor;
-    // The split's single consumer must be the per-head norm, reading the whole view.
-    let [norm] = consumers_of(ir, split_out)[..] else {
+    // ⭐ THE SPLICE'S OWN LAW, the one the builder did not need: the kernel addresses
+    // the TENSOR BASES (its descriptors bind the split's source and the flatten's
+    // output directly), where the builder's `load_region` honored a region's corner.
+    // A windowed sandwich stays un-fused — the ordinary reshape + norm + reshape rows
+    // spell it.
+    if !whole_region(ir, src) {
         return None;
-    };
+    }
+    let readers = consumers_of(ir, node.output.tensor);
+    if readers.is_empty() {
+        return None;
+    }
+    readers
+        .into_iter()
+        .map(|norm| sandwich_at_norm(node, norm, *head_dim, ir))
+        .collect()
+}
+
+/// Whether `tr` is the WHOLE of its tensor — the corner at the base and every row and
+/// column read, the one region the windowed kernel's base-bound descriptors address.
+fn whole_region<F: scratchy_subtile::subtile_ir::RopeForm>(
+    ir: &SubtileIR<F>,
+    tr: &scratchy_subtile::subtile_ir::TensorRegion,
+) -> bool {
+    let s = &ir.tensors[tr.tensor.index()];
+    tr.region.rows.start == 0
+        && tr.region.rows.len() == s.rows.len()
+        && tr.region.cols.start == 0
+        && tr.region.cols.len() == s.cols.len()
+}
+
+/// The one sandwich `norm` closes over the per-head view `split` writes: `norm` reads
+/// the whole view, and its only reader is the flatten-back restoring the split source's
+/// extents. `None` for any other reader of the view — which refuses the view's fold.
+fn sandwich_at_norm<'a, F: scratchy_subtile::subtile_ir::RopeForm>(
+    split: &'a SubtileNode<F>,
+    norm: &'a SubtileNode<F>,
+    head_dim: u32,
+    ir: &'a SubtileIR<F>,
+) -> Option<HeadNormSandwich<'a, F>> {
+    use scratchy_subtile::subtile_ir::RowScale;
+    let src = &split.inputs[0];
+    let split_out = split.output.tensor;
     let (eps, gained, oneplus) = match &norm.op {
         SubOp::RmsNorm {
             eps,
@@ -980,26 +1036,15 @@ fn sandwich_at_split<'a, F: scratchy_subtile::subtile_ir::RopeForm>(
     {
         return None;
     }
-    // ⭐ THE SPLICE'S OWN LAW, the one the builder did not need: the kernel addresses
-    // the TENSOR BASES (its descriptors bind the split's source and the flatten's
-    // output directly), where the builder's `load_region` honored a region's corner.
-    // A windowed sandwich stays un-fused — the ordinary reshape + norm + reshape rows
-    // spell it.
-    let whole = |tr: &scratchy_subtile::subtile_ir::TensorRegion| {
-        let s = &ir.tensors[tr.tensor.index()];
-        tr.region.rows.start == 0
-            && tr.region.rows.len() == s.rows.len()
-            && tr.region.cols.start == 0
-            && tr.region.cols.len() == s.cols.len()
-    };
-    if !whole(src) || !whole(&flatten.output) || gained && !whole(&norm.inputs[1]) {
+    // The splice's base-bound law (above, for the source) for the output and gamma.
+    if !whole_region(ir, &flatten.output) || gained && !whole_region(ir, &norm.inputs[1]) {
         return None;
     }
     Some(HeadNormSandwich {
-        split: node,
+        split,
         norm,
         flatten,
-        head_dim: *head_dim,
+        head_dim,
         eps,
         gained,
         oneplus,
@@ -1015,8 +1060,9 @@ fn is_sandwich_norm<F: scratchy_subtile::subtile_ir::RopeForm>(
     let Some(x) = node.inputs.first() else {
         return false;
     };
-    producer_of(ir, x.tensor)
-        .is_some_and(|split| sandwich_at_split(split, ir).is_some_and(|s| s.norm.id == node.id))
+    producer_of(ir, x.tensor).is_some_and(|split| {
+        sandwiches_at_split(split, ir).is_some_and(|ss| ss.iter().any(|s| s.norm.id == node.id))
+    })
 }
 
 /// Whether `node` is the TAIL (flatten-back) of a sandwich — same derivation, one hop up.
@@ -1112,24 +1158,22 @@ fn lower_sandwich_node<
         constexprs,
     };
     let module = compile_kernel(src, &spec, &[1])?;
-    // The synthetic node: the NORM's op (so `mint`'s `program_stem` answers the
-    // sandwich's own `rmsnorm` stem), the SPLIT's id (the naming law), and the
-    // bindings in the kernel's parameter order — the split's source, the gamma row
-    // (gained form only), the flatten's output.
+    // The synthetic node: the NORM's op and id (so `mint` names it `rmsnorm_s{norm.id}`,
+    // the norm whose program it is — one name per sandwich, however many norms read the
+    // view), and the bindings in the kernel's parameter order — the split's source, the
+    // gamma row (gained form only), the flatten's output.
     let mut inputs = vec![*x_r];
     if *gained {
         inputs.push(norm.inputs[1]);
     }
     let synth = SubtileNode {
-        id: split.id,
+        id: norm.id,
         op: norm.op,
         inputs,
         output: *out_r,
     };
     let program = Program::WindowedRmsNorm { unit: !*gained };
     let k = mint(&synth, &module, &program, default_bindings(&synth))?;
-    // `mint` already named the node `rmsnorm_s{split.id}` (the program stem + the
-    // split's id, main's own naming law for the fused form).
     let name = k.func.name.to_string();
     let mut e = EmittedOp::bare(name);
     e.ktir = Some(k);
@@ -1420,20 +1464,17 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
         // refuses them before the splice — the MoE lowers only from
         // `kernels/moe.py` through KTIR.
         SubOp::ScalarWeightMul => 2,
-        // ⭐ THE SAMPLER'S ARITY IS 26: the logits row, its per-row seed
-        // quadruple's FOUR `[rows, 1]` word tables and its per-row temperature
-        // reciprocals, then the twenty staged tables (two decreasing ramps,
-        // two increasing index tables, two widen tables, the pad law's offset
-        // row, the two-level ramp's group pair, then the noise section's own
-        // eleven — the four i32 hash/fold constants, the lane table, the
-        // fold's five f32 constants, the fp16 clamp) — every kernel parameter
-        // but the output is a tape operand, per the splice's own positional
-        // law. (Four word tables, not one `[rows, 4]` table: the Col operand
-        // mode addresses the stick head alone — the int-bcast leg's measured
-        // law — so each word rides its own corner-free table, the auditor's
-        // wall-4 ruling (a); the row word is GONE from the key — the P3
-        // localization ruling, 2026-10-27, request-owned noise alone.)
-        SubOp::Sample { .. } => 26,
+        // ⭐ THE SAMPLER'S ARITY IS THE MINT'S (`SAMPLE_ARITY`): the logits
+        // row, its per-row seed quadruple's FOUR `[rows, 1]` word tables and
+        // its per-row temperature reciprocals, then every staged
+        // `SampleTable` — every kernel parameter but the output is a tape
+        // operand, per the splice's own positional law. (Four word tables,
+        // not one `[rows, 4]` table: the Col operand mode addresses the stick
+        // head alone — the int-bcast leg's measured law — so each word rides
+        // its own corner-free table, the auditor's wall-4 ruling (a); the row
+        // word is GONE from the key — the P3 localization ruling, 2026-10-27,
+        // request-owned noise alone.)
+        SubOp::Sample { .. } => scratchy_subtile::subtile_ir::SAMPLE_ARITY,
         SubOp::TanhSoftCap { .. }
         | SubOp::RmsNormUnit { .. }
         | SubOp::Reshape { .. }
@@ -2968,6 +3009,541 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
         out.push(e);
     }
     Ok(out)
+}
+
+/// ⭐ A ROUTED-EXPERTS BLOCK'S GEOMETRY — every constexpr `kernels/moe.py` takes: each the fact the
+/// routed block's own steps state — its rows (`tokens`), the combine's `hidden`, the gate
+/// projection's width (`inter`), the sort's `experts` and `top_k`, and `RouteScale`'s constant —
+/// and the experts the persistent form walks a trip (`group`, [`RoutedBlockGeometry::grouped`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoutedBlockGeometry {
+    pub tokens: u32,
+    pub hidden: u32,
+    pub inter: u32,
+    pub experts: u32,
+    pub top_k: u32,
+    pub route_scale: f32,
+    pub group: ExpertGroup,
+}
+
+/// ⭐ THE EXPERTS ONE TRIP OF THE PERSISTENT WALK TAKES — `moe_persistent`'s `GROUP`, the
+/// reference's `tile_size=group` (R:574), each expert of the trip on its own group of cores with the
+/// rows over the cores the group leaves (`work_div {G, T}`, R:561-578). Minted only where the
+/// reference's own fit holds (`_expert_group_fits`, R:191-202): the group is at most the cores and
+/// divides them and the experts (R:200, no short last trip). How a trip's rows divide over the cores
+/// the group leaves is the ladder's to state, over the batched contraction the trip lowers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertGroup(std::num::NonZeroU32);
+
+impl ExpertGroup {
+    /// One expert a trip (R:582-590): every geometry admits it.
+    pub const ONE: ExpertGroup = ExpertGroup(std::num::NonZeroU32::MIN);
+
+    /// `group` experts a trip of `experts` on `cores` cores — `None` where the group exceeds the
+    /// cores or does not divide them or the experts.
+    pub const fn new(group: u32, experts: u32, cores: u32) -> Option<ExpertGroup> {
+        let Some(g) = std::num::NonZeroU32::new(group) else {
+            return None;
+        };
+        if group > cores || !cores.is_multiple_of(group) || !experts.is_multiple_of(group) {
+            return None;
+        }
+        Some(ExpertGroup(g))
+    }
+
+    /// The experts a trip.
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// One of the block's kernel parameters the graph states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutedOperand {
+    X,
+    RouterLogits,
+    Gate,
+    Up,
+    Down,
+    PerExpertScale,
+    Out,
+}
+
+impl RoutedOperand {
+    /// The parameter's name in `kernels/moe.py`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            RoutedOperand::X => "x",
+            RoutedOperand::RouterLogits => "router_logits",
+            RoutedOperand::Gate => "gate",
+            RoutedOperand::Up => "up",
+            RoutedOperand::Down => "down",
+            RoutedOperand::PerExpertScale => "per_expert_scale",
+            RoutedOperand::Out => "out",
+        }
+    }
+}
+
+/// The block's kernel parameters the graph states, in the kernel's order; the compiler's buffers
+/// follow them.
+pub const ROUTED_BLOCK_OPERANDS: [RoutedOperand; 7] = {
+    use RoutedOperand as O;
+    [
+        O::X,
+        O::RouterLogits,
+        O::Gate,
+        O::Up,
+        O::Down,
+        O::PerExpertScale,
+        O::Out,
+    ]
+};
+
+/// The operands the block's kernel reads by whole-row gathers — each expert's block one row of
+/// its bank (`moe_gathered`'s `g_rows`/`u_rows`/`d_rows`), and as a contraction's kernel
+/// (`moe_persistent`'s `g_tiles`/`u_tiles`/`d_tiles`), so each bank is allocated as rows of the
+/// projection's kernel blocks ([`RoutedBlockGeometry::bank_block`]).
+pub const ROUTED_BLOCK_ROW_GATHERED: [RoutedOperand; 3] =
+    [RoutedOperand::Gate, RoutedOperand::Up, RoutedOperand::Down];
+
+impl RoutedBlockGeometry {
+    /// ⭐ THE FORM BY THE EXPERT BYTES IT MOVES — the block streams its experts' weights, and
+    /// nothing else it moves comes near them. The persistent form (`moe_persistent`) contracts
+    /// against every expert's block where the bank holds it: `experts` blocks, each read once. The
+    /// gathered form (`moe_gathered`, one token after another in one program, as the reference's
+    /// `_gathered_tokens` loops its gathered kernel inside one compiled region) contracts each
+    /// token against its `top_k` selected blocks where the bank holds them (the walk lowers the
+    /// gather its contraction reads as the contraction's own indexed kernel read): `tokens ·
+    /// top_k` blocks, each read once. The block takes the gathered form while it moves no more.
+    fn gathered(&self) -> bool {
+        u64::from(self.tokens) * u64::from(self.top_k) <= u64::from(self.experts)
+    }
+
+    /// ⭐ THE TRIP WIDTH, BY THE BLOCK'S DEVICE TIME — of every group the reference's fit admits
+    /// ([`ExpertGroup`]: one expert a trip, and each divisor of the cores that divides the experts),
+    /// the persistent walk takes the one whose whole block, lowered as the bake lowers it, the device
+    /// runs soonest ([`Self::device_time`]); on a tie, the fewest trips. A cost that is the same at
+    /// every group drops out of the comparison by itself. The gathered form walks no experts: one.
+    pub fn grouped(self) -> Result<RoutedBlockGeometry, String> {
+        let one = RoutedBlockGeometry {
+            group: ExpertGroup::ONE,
+            ..self
+        };
+        if self.gathered() {
+            return Ok(one);
+        }
+        let cores = ktir_superdsc::device_gen::BUILD_CORES;
+        let mut best: Option<((ktir_core::ddl_binds::DeviceTime, u32), RoutedBlockGeometry)> = None;
+        for group in std::iter::once(ExpertGroup::ONE)
+            .chain((2..=cores).filter_map(|w| ExpertGroup::new(w, self.experts, cores)))
+        {
+            let at = RoutedBlockGeometry { group, ..self };
+            let trips = self.experts / group.get();
+            let score = (at.device_time()?, trips);
+            if best.as_ref().is_none_or(|(b, _)| score < *b) {
+                best = Some((score, at));
+            }
+        }
+        Ok(best.map_or(one, |(_, at)| at))
+    }
+
+    /// The device time of the whole block at this geometry ([`ktir_superdsc::emit::device_time`]),
+    /// lowered on its own as the bake lowers it ([`lower_routed_block_alone`]): its scratchpad plan
+    /// has pinned what it keeps, so the plan adds nothing on top.
+    pub fn device_time(self) -> Result<ktir_core::ddl_binds::DeviceTime, String> {
+        let (ops, layout) = lower_routed_block_alone(self)?;
+        Ok(ktir_superdsc::emit::device_time(
+            &ops,
+            &layout,
+            &std::collections::BTreeSet::new(),
+        ))
+    }
+
+    /// ⭐ THE INTERMEDIATE THE BLOCK IS BOUND AT — the model's `inter`, or the wider width a
+    /// gathered contraction of the gate bank splits over the cores at
+    /// ([`ktir_core::ddl_binds::gathered_column_width`]) when the gathered kernel bound there reads
+    /// its gate in more entries than at `inter` (its column blocks: the split pass's own claim,
+    /// never restated here). The entries are the rows the gathered kernel's own gathers of the gate
+    /// bank state. Both forms bind it, for both read the one bank: the gate and up blocks' columns
+    /// past `inter` and the down blocks' rows past it are zero weights, inert to every contraction
+    /// they enter (a pad column's gate and up are 0, `gelu(0) · 0 = 0`, and `0 · w` adds 0 to the
+    /// down).
+    pub fn bound_inter(&self) -> Result<u32, String> {
+        let gate_rows = |inter: u32| {
+            let gathered = RoutedBlockGeometry { tokens: 1, ..*self };
+            let k = routed_block_kernel_at(gathered, inter)?;
+            let module = compile_kernel(k.src, &k.spec, &[1])?;
+            let at = ROUTED_BLOCK_OPERANDS
+                .iter()
+                .position(|&o| o == RoutedOperand::Gate)
+                .ok_or("the block states no gate operand")?;
+            gathered_rows(&module, at)
+        };
+        let (entries, word) = gate_rows(self.inter)?;
+        let width = ktir_core::ddl_binds::gathered_column_width(entries, self.inter, word)
+            .ok_or_else(|| {
+                format!(
+                    "the block at {self:?}: a gathered contraction of {entries} entries over a \
+                     {}-wide gate binds at no whole-stick width",
+                    self.inter
+                )
+            })?;
+        if width == self.inter || gate_rows(width)?.0 <= entries {
+            return Ok(self.inter);
+        }
+        Ok(width)
+    }
+
+    /// The `[k, n]` kernel block one expert's row of the bank at `op` holds — its projection's
+    /// contraction, `x · Wᵀ` over `W [n, k]` at the bound intermediate ([`Self::bound_inter`]).
+    /// `None` for an operand that is no bank.
+    pub fn bank_block(
+        &self,
+        op: RoutedOperand,
+    ) -> Result<Option<(std::num::NonZeroU32, std::num::NonZeroU32)>, String> {
+        Ok(self.block_at(op, self.bound_inter()?))
+    }
+
+    /// ⭐ EACH BANK'S ROWS, AS THE CHECKPOINT STATES THEM AND AS THE KERNEL BINDS THEM — one
+    /// expert's `[n, k]` disk rows at the stated intermediate and at the bound one
+    /// ([`Self::bank_block`]), `experts` of them. `None` for an operand that is no bank.
+    pub fn bank_rows(&self, op: RoutedOperand) -> Result<Option<BankRows>, String> {
+        let bound = self.bound_inter()?;
+        let disk = |b: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>| b.map(|(k, n)| [n, k]);
+        let experts = std::num::NonZeroU32::new(self.experts);
+        let (Some(experts), Some(stated), Some(staged)) = (
+            experts,
+            disk(self.block_at(op, self.inter)),
+            disk(self.block_at(op, bound)),
+        ) else {
+            return Ok(None);
+        };
+        BankRows::new(experts, stated, staged).map(Some).ok_or_else(|| {
+            format!(
+                "the block at {self:?}: `{}` binds {staged:?} rows an expert, narrower than its \
+                 stated {stated:?}",
+                op.name()
+            )
+        })
+    }
+
+    /// The one block law: the gate and up `[hidden, inter]`, the down `[inter, hidden]`, as `[k, n]`
+    /// at the intermediate `inter`.
+    fn block_at(
+        &self,
+        op: RoutedOperand,
+        inter: u32,
+    ) -> Option<(std::num::NonZeroU32, std::num::NonZeroU32)> {
+        let (k, n) = match op {
+            RoutedOperand::Gate | RoutedOperand::Up => (self.hidden, inter),
+            RoutedOperand::Down => (inter, self.hidden),
+            RoutedOperand::X
+            | RoutedOperand::RouterLogits
+            | RoutedOperand::PerExpertScale
+            | RoutedOperand::Out => return None,
+        };
+        std::num::NonZeroU32::new(k).zip(std::num::NonZeroU32::new(n))
+    }
+}
+
+/// ⭐ A BANK'S ROWS: `experts` groups of one expert's `[rows, cols]` disk rows, `stated` as the
+/// checkpoint holds them and `staged` as the kernel binds them ([`RoutedBlockGeometry::bank_rows`]).
+/// The staged rows widen the stated ones with zeros — the zero pad the bound intermediate takes, inert
+/// through the block's activation and its down contraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BankRows {
+    experts: std::num::NonZeroU32,
+    stated: [std::num::NonZeroU32; 2],
+    staged: [std::num::NonZeroU32; 2],
+}
+
+impl BankRows {
+    /// The bank of `experts` experts' `stated` rows staged as `staged` — `None` where a staged
+    /// extent is narrower than its stated one: the staged rows HOLD the stated ones, so every copy
+    /// of a stated row lands inside its staged one.
+    pub const fn new(
+        experts: std::num::NonZeroU32,
+        stated: [std::num::NonZeroU32; 2],
+        staged: [std::num::NonZeroU32; 2],
+    ) -> Option<BankRows> {
+        if staged[0].get() < stated[0].get() || staged[1].get() < stated[1].get() {
+            return None;
+        }
+        Some(BankRows {
+            experts,
+            stated,
+            staged,
+        })
+    }
+
+    /// How many experts' rows the bank holds.
+    pub fn experts(&self) -> std::num::NonZeroU32 {
+        self.experts
+    }
+
+    /// One expert's `[rows, cols]` disk rows, as the checkpoint states them.
+    pub fn stated(&self) -> [std::num::NonZeroU32; 2] {
+        self.stated
+    }
+
+    /// One expert's `[rows, cols]` disk rows, as the kernel binds them — at least the stated ones.
+    pub fn staged(&self) -> [std::num::NonZeroU32; 2] {
+        self.staged
+    }
+
+    /// The bank's rows as groups: `[experts, stated rows, staged rows]`, one group an expert — the
+    /// numbers a share box is staged by.
+    pub fn row_groups(&self) -> [std::num::NonZeroU32; 3] {
+        [self.experts, self.stated[0], self.staged[0]]
+    }
+
+    /// The whole bank's `(rows, cols)` over one expert's `[rows, cols]`: `experts` blocks of them,
+    /// stacked, over one expert's columns.
+    fn stacked(&self, [rows, cols]: [std::num::NonZeroU32; 2]) -> (u64, std::num::NonZeroU32) {
+        (u64::from(self.experts.get()) * u64::from(rows.get()), cols)
+    }
+
+    /// The whole bank's `(rows, cols)` as the checkpoint states it.
+    pub fn stated_shape(&self) -> (u64, std::num::NonZeroU32) {
+        self.stacked(self.stated)
+    }
+
+    /// The whole bank's `(rows, cols)` as the kernel binds it.
+    pub fn staged_shape(&self) -> (u64, std::num::NonZeroU32) {
+        self.stacked(self.staged)
+    }
+
+    /// The bank's staged elements: its [`BankRows::staged_shape`]'s rows times its columns.
+    pub fn staged_elems(&self) -> u64 {
+        let (rows, cols) = self.staged_shape();
+        rows * u64::from(cols.get())
+    }
+}
+
+/// The rows every gather of the kernel parameter at `at` reads and its elements' bytes
+/// ([`triton_ktir::ir::Module::gathered_tables`]) — the one count each gather of that table
+/// states. A kernel that gathers it nowhere, or at two counts, or at a format with no device word,
+/// states no such count.
+fn gathered_rows(module: &triton_ktir::ir::Module, at: usize) -> Result<(u32, u64), String> {
+    use triton_ktir::ir::DType;
+    let mut counts = std::collections::BTreeSet::new();
+    for g in module.gathered_tables.iter().filter(|g| g.param == at) {
+        let word = match g.elem {
+            DType::F16 => ktir_core::dtypes::DType::F16.bytes_per_elem() as u64,
+            other => {
+                return Err(format!(
+                    "a gather of parameter {at} reads {other:?} rows, no device word"
+                ));
+            }
+        };
+        counts.insert((g.rows, word));
+    }
+    match counts.into_iter().collect::<Vec<_>>()[..] {
+        [one] => Ok(one),
+        ref other => Err(format!(
+            "the kernel's gathers of parameter {at} state {} row counts ({other:?}), not one",
+            other.len()
+        )),
+    }
+}
+
+/// The block's kernel at its geometry: `moe.py`'s gathered or persistent entry, by token count, its
+/// pointers in the kernel's order and its constexprs off the geometry.
+pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String> {
+    routed_block_kernel_at(g, g.bound_inter()?)
+}
+
+/// [`routed_block_kernel`] with its intermediate bound at `inter`.
+fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKernel, String> {
+    let row = TritonKernelRow::Spliced {
+        src: include_str!("../../../../kernels/moe.py"),
+        file: "moe.py",
+        entry: if g.gathered() {
+            "moe_gathered"
+        } else {
+            "moe_persistent"
+        },
+        program: Program::Walk,
+    };
+    let mut pointers = Vec::new();
+    for p in ROUTED_BLOCK_OPERANDS {
+        pointers.push((p.name(), fixed("*fp16")?));
+    }
+    let mut constexprs = vec![
+        ("TOKENS", int(g.tokens)),
+        ("H", int(g.hidden)),
+        ("I", int(inter)),
+        ("E", int(g.experts)),
+        ("TOP_K", int(g.top_k)),
+        ("ROUTE_SCALE", Bound::Float(f64::from(g.route_scale))),
+        // The device's fp16 stick — the reference's `spyre_moe_stick` (`get_elem_in_stick`).
+        (
+            "STICK",
+            int(<ktir_superdsc::superdsc_opspec::Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK),
+        ),
+    ];
+    // The walk's trip width, the persistent entry's alone: the gathered form walks no experts.
+    if !g.gathered() {
+        constexprs.push(("GROUP", int(g.group.get())));
+    }
+    paged_kernel(row, pointers, constexprs)
+}
+
+/// ⭐ THE BLOCK'S BANKS ALLOCATED AS ROWS OF KERNEL BLOCKS — each operand the kernel `node` gathers
+/// whole rows of ([`ROUTED_BLOCK_ROW_GATHERED`]), at the tensor `tid_of` names for it, at the
+/// format the kernel's own parameter states, each row one expert's `[k, n]` kernel block
+/// ([`RoutedBlockGeometry::bank_block`]) — the layout both forms read: a row gathered whole, a
+/// row read as a contraction's kernel.
+pub fn allocate_routed_block_banks(
+    node: &KtirNode,
+    g: RoutedBlockGeometry,
+    tid_of: impl Fn(RoutedOperand) -> Result<u32, String>,
+    layout: &ktir_superdsc::placement::BundleLayout,
+) -> Result<(), String> {
+    allocate_routed_block_banks_at(node, g, g.bound_inter()?, tid_of, layout)
+}
+
+/// [`allocate_routed_block_banks`] with the intermediate bound at `inter`.
+fn allocate_routed_block_banks_at(
+    node: &KtirNode,
+    g: RoutedBlockGeometry,
+    inter: u32,
+    tid_of: impl Fn(RoutedOperand) -> Result<u32, String>,
+    layout: &ktir_superdsc::placement::BundleLayout,
+) -> Result<(), String> {
+    for op in ROUTED_BLOCK_ROW_GATHERED {
+        let (Some(at), Some((k, n))) = (
+            ROUTED_BLOCK_OPERANDS.iter().position(|&o| o == op),
+            g.block_at(op, inter),
+        ) else {
+            return Err(format!(
+                "{}: `{}` is not a stated bank of the block at {g:?}",
+                node.func.name,
+                op.name()
+            ));
+        };
+        triton_ktir_superdsc::layout::allocate_param_row_outermost(
+            node,
+            at,
+            tid_of(op)?,
+            triton_ktir_superdsc::layout::ParamRows::KernelBlocks { k, n },
+            layout,
+        )?;
+    }
+    Ok(())
+}
+
+/// ⭐ THE BLOCK LOWERED ON ITS OWN — `g`'s kernel from Triton source to SuperDSC as the bake lowers
+/// every program, under the scratchpad plan
+/// ([`ktir_superdsc::emit::whole_function::lower_planned`]), into a layout of its own regions with
+/// its banks allocated as the bake allocates them ([`allocate_routed_block_banks`]), after the
+/// bake's arrangement propagation over the same program. The block's program states no collective,
+/// so it lowers in a world of one.
+pub fn lower_routed_block_alone(
+    g: RoutedBlockGeometry,
+) -> Result<
+    (
+        Vec<EmittedOp<ktir_superdsc::collective::TpWorld<1>>>,
+        ktir_superdsc::placement::BundleLayout,
+    ),
+    String,
+> {
+    use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
+    let inter = g.bound_inter()?;
+    let node = routed_block_kernel_at(g, inter)?.program()?;
+    ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(&node)
+        .map_err(|e| format!("arrangement: {}", e.message))?;
+    let flat =
+        ktir_superdsc::emit::loop_fold::flatten(&node).map_err(|e| format!("flatten: {e:?}"))?;
+    let at_trip0 = flat.as_ref().map_or(&node, |f| &f.node);
+    let regions = lk::regions(at_trip0).map_err(|e| format!("regions: {e:?}"))?;
+    let layout = triton_ktir_superdsc::layout::for_regions(&node, &regions)
+        .map_err(|e| format!("layout: {e}"))?;
+    let tid_of = |op: RoutedOperand| {
+        ROUTED_BLOCK_OPERANDS
+            .iter()
+            .position(|&o| o == op)
+            .and_then(|i| node.bindings.get(i))
+            .map(|b| b.get())
+            .ok_or_else(|| format!("no binding for `{}`", op.name()))
+    };
+    allocate_routed_block_banks_at(&node, g, inter, tid_of, &layout)?;
+    let mut sym = 0i64;
+    let ops = ktir_superdsc::emit::whole_function::lower_planned(
+        &node,
+        Some(&layout),
+        &mut sym,
+        &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
+    )
+    .map_err(|e| format!("door: {}", e.message))?;
+    Ok((ops, layout))
+}
+
+/// The buffers the block's kernel's compiler appended to its parameters, in their order — the
+/// constants its caller mints and stages for it ([`triton_ktir::ir::CompilerBuffer`]).
+pub fn routed_block_compiler_buffers(
+    g: RoutedBlockGeometry,
+) -> Result<Vec<triton_ktir::ir::CompilerBuffer>, String> {
+    let k = routed_block_kernel(g)?;
+    Ok(compile_kernel(k.src, &k.spec, &[1])?
+        .compiler_buffers
+        .clone())
+}
+
+/// The routed block's operands, each the graph tensor its step states — the block's input (the
+/// sort's), the router logits (the argsort's), the three expert banks (the projections' weights),
+/// the per-expert scale (`RouteExpertScale`'s), the combine's output — and the compiler's
+/// buffers, in the kernel's parameter order.
+pub struct RoutedBlockOperands<'a> {
+    pub tensors: RoutedBlockTensors<'a>,
+    pub compiler_buffers: &'a [BufferId],
+}
+
+/// The graph tensor at each of the block's stated operands ([`RoutedOperand`]).
+#[derive(Clone, Copy, Debug)]
+pub struct RoutedBlockTensors<'a> {
+    pub x: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub logits: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub gate: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub up: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub down: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub per_expert_scale: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub out: &'a scratchy_subtile::subtile_ir::TensorRegion,
+}
+
+impl<'a> RoutedBlockTensors<'a> {
+    /// The tensor bound at `op`.
+    pub const fn get(&self, op: RoutedOperand) -> &'a scratchy_subtile::subtile_ir::TensorRegion {
+        match op {
+            RoutedOperand::X => self.x,
+            RoutedOperand::RouterLogits => self.logits,
+            RoutedOperand::Gate => self.gate,
+            RoutedOperand::Up => self.up,
+            RoutedOperand::Down => self.down,
+            RoutedOperand::PerExpertScale => self.per_expert_scale,
+            RoutedOperand::Out => self.out,
+        }
+    }
+}
+
+/// ⭐ THE BLOCK SPLICED — the one program `moe.py` is, bound to the graph's tensors. The only
+/// routed-experts knowledge past the fold: which kernel entry, its constexprs, and which tensor is
+/// which parameter.
+pub fn lower_routed_block<T: ktir_superdsc::collective::Tp>(
+    name: String,
+    g: RoutedBlockGeometry,
+    o: RoutedBlockOperands<'_>,
+) -> Result<Vec<EmittedOp<T>>, String> {
+    let positional = routed_block_kernel(g)?.program()?;
+    let mut bindings: Vec<BufferId> = ROUTED_BLOCK_OPERANDS
+        .iter()
+        .map(|&op| BufferId::new(o.tensors.get(op).tensor.index() as u32))
+        .collect();
+    bindings.extend_from_slice(o.compiler_buffers);
+    let k = rebind(positional, name.clone(), bindings, None)?;
+    let mut e = EmittedOp::bare(name);
+    e.ktir = Some(k);
+    Ok(vec![e])
 }
 
 /// ⭐ A KV POOL'S ELEMENT FORMAT, AS THE TAPE STATES IT — one answer per KV writer, read by every
@@ -4506,29 +5082,22 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
         (SubOp::Sample { vocab, rows: _ }, "sample_fwd") => {
             // The token draw's own facts, all derived from the node's vocab and
             // row count — never a model name: PAD_V is the power-of-two padded
-            // row, STRICTLY above the vocab (the descriptor block's law and the
-            // sentinel's — a power-of-two vocab still needs pad lanes), ONE
-            // derivation shared with the host reference and the load-time table
-            // staging), NB its block count, BLOCK the stick (the two-level
-            // ramp's lane width and the output stick), B the row count this
-            // rung serves (the grid's own width). The signature states every
-            // kernel parameter's dtype: the fp16 row, the PER-ROW SEED WORD
-            // TABLES in i32 — four `[rows, 1]` tables, one per word of the
-            // quadruple (seed_lo, seed_hi, step, greedy_gate), each
-            // loaded corner-free at `[pid, 0]` (the Col operand mode reads
-            // the stick head alone — the int-bcast leg's measured law — so
-            // no word rides a windowed column; the auditor's wall-4 ruling
-            // (a); the row word is gone from the key — the P3 localization
-            // ruling, request-owned noise alone); the noise is computed on
-            // the card, no f32 noise staging
-            // rides — then the per-row temperature reciprocals in f32,
-            // the nine selection tables in f32 (the selection is f32 — a sum
-            // the f16 grid would round), the noise section's own tables — the
-            // hash multipliers and the wrap-fold's 2^8 in i32, the lane and the
-            // fold's five f32 constants, the FEST-domain clamp in fp16 — and
-            // the i32 output stick (the index-ingestion law).
-            let pad_v = scratchy_subtile::subtile_ir::sample_pad_vocab(*vocab);
-            let nb = pad_v / scratchy_subtile::subtile_ir::SAMPLE_BLOCK;
+            // row (`sample_pad_vocab`, ONE derivation shared with the host
+            // reference and the load-time table staging), BLOCK the output
+            // stick, B the row count this rung serves (the grid's own width).
+            // The signature states every kernel parameter's dtype: the fp16
+            // row, the PER-ROW SEED WORD TABLES in i32 — four `[rows, 1]`
+            // tables, one per word of the quadruple (seed_lo, seed_hi, step,
+            // greedy_gate), each loaded corner-free at `[pid, 0]` (the Col
+            // operand mode reads the stick head alone — the int-bcast leg's
+            // measured law — so no word rides a windowed column; the
+            // auditor's wall-4 ruling (a); the row word is gone from the key
+            // — the P3 localization ruling, request-owned noise alone); the
+            // noise is computed on the card, no f32 noise staging rides —
+            // then the per-row temperature reciprocals in f32, every staged
+            // `SampleTable` at its own dtype (the selection is f32 — a sum the
+            // f16 grid would round), and the i32 output stick (the
+            // index-ingestion law).
             signature.insert(
                 "logits_ptr".to_string(),
                 ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
@@ -4539,46 +5108,21 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     ArgSpec::parse("*i32").map_err(|e| e.to_string())?,
                 );
             }
-            for p in [
-                "invt_ptr",
-                "bramp_ptr",
-                "lramp_ptr",
-                "binc_ptr",
-                "linc_ptr",
-                "ones_ptr",
-                "sixtyfour_ptr",
-                "padoff_ptr",
-                "gramp_ptr",
-                "ginc_ptr",
-            ] {
-                signature.insert(
-                    p.to_string(),
-                    ArgSpec::parse("*fp32").map_err(|e| e.to_string())?,
-                );
-            }
-            for p in ["hc1_ptr", "hc2_ptr", "hc3_ptr", "c256_ptr"] {
-                signature.insert(
-                    p.to_string(),
-                    ArgSpec::parse("*i32").map_err(|e| e.to_string())?,
-                );
-            }
-            for p in [
-                "lane_ptr",
-                "fm8_ptr",
-                "ftop_ptr",
-                "fzero_ptr",
-                "fhalf_ptr",
-                "fm22_ptr",
-            ] {
-                signature.insert(
-                    p.to_string(),
-                    ArgSpec::parse("*fp32").map_err(|e| e.to_string())?,
-                );
-            }
             signature.insert(
-                "cmin_ptr".to_string(),
-                ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
+                "invt_ptr".to_string(),
+                ArgSpec::parse("*fp32").map_err(|e| e.to_string())?,
             );
+            for t in scratchy_subtile::subtile_ir::SampleTable::ALL {
+                let ty = match t.elem() {
+                    scratchy_subtile::subtile_ir::SampleElem::F32 => "*fp32",
+                    scratchy_subtile::subtile_ir::SampleElem::I32 => "*i32",
+                    scratchy_subtile::subtile_ir::SampleElem::F16 => "*fp16",
+                };
+                signature.insert(
+                    t.param().to_string(),
+                    ArgSpec::parse(ty).map_err(|e| e.to_string())?,
+                );
+            }
             signature.insert(
                 "idx_ptr".to_string(),
                 ArgSpec::parse("*i32").map_err(|e| e.to_string())?,
@@ -4592,7 +5136,6 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             let logits = &node.inputs[0].region;
             ce("V", Bound::Int(lit(*vocab)))?;
             ce("PAD_V", Bound::Int(declared_extent(logits.cols.extent())))?;
-            ce("NB", Bound::Int(lit(nb)))?;
             ce(
                 "BLOCK",
                 Bound::Int(lit(scratchy_subtile::subtile_ir::SAMPLE_BLOCK)),
@@ -5490,8 +6033,8 @@ fn program_stem<F: scratchy_subtile::subtile_ir::RopeForm>(
         Program::Matmul => "matmul",
         Program::Rope => "rope",
         Program::ScalarMul => "scalarmul",
-        // ⭐ THE SANDWICH'S OWN STEM — `rmsnorm_s{split.id}` (the split's id, not the
-        // middle norm's), main's naming law for the fused per-head norm.
+        // ⭐ THE SANDWICH'S OWN STEM — `rmsnorm_s{norm.id}`, the fused per-head norm named
+        // by the norm it is.
         Program::WindowedRmsNorm { .. } => "rmsnorm",
         Program::RmsNormUnit => "rmsnormunit",
         Program::TanhSoftCap => "tanhsoftcap",
@@ -5538,8 +6081,21 @@ mod production_ktir_dump {
     const LMLAST: &str = include_str!("../../../../kernels/lmlast.py");
     const MATMUL: &str = include_str!("../../../../kernels/matmul.py");
     const MATMUL_FP8: &str = include_str!("../../../../kernels/matmul_fp8.py");
-    const MOE: &str = include_str!("../../../../kernels/moe.py");
     const MOE_PREFILL: &str = include_str!("../../../../kernels/moe_prefill.py");
+    /// `moe.py`'s two forms, each at the token count the splice picks it at.
+    const MOE_FORMS: [(&str, u32); 2] = [("moe_gathered", 1), ("moe_persistent", 64)];
+    /// The routed block at the emulator tests' small geometry, `tokens` rows.
+    fn moe_geometry(tokens: u32) -> RoutedBlockGeometry {
+        RoutedBlockGeometry {
+            tokens,
+            hidden: 128,
+            inter: 64,
+            experts: 64,
+            top_k: 8,
+            route_scale: 0.25,
+            group: ExpertGroup::ONE,
+        }
+    }
     const RESHAPE: &str = include_str!("../../../../kernels/reshape.py");
     const SAMPLE: &str = include_str!("../../../../kernels/sample_fwd.py");
     const RMSNORM: &str = include_str!("../../../../kernels/rmsnorm.py");
@@ -6127,29 +6683,18 @@ mod production_ktir_dump {
                 ("SCALE_FLOOR", Val::Float(1.0 / 448.0 / 448.0)),
             ]
         };
-        let moe_ptrs: &[(&str, &str)] = &[
-            ("desc_xr", "*fp16"),
-            ("desc_rg", "*fp16"),
-            ("desc_rw", "*fp16"),
-            ("desc_pes", "*fp16"),
-            ("desc_xe", "*fp16"),
-            ("desc_wg", "*fp8e4nv"),
-            ("desc_sg", "*fp16"),
-            ("desc_wu", "*fp8e4nv"),
-            ("desc_su", "*fp16"),
-            ("desc_wd", "*fp8e4nv"),
-            ("desc_sd", "*fp16"),
-            ("desc_o", "*fp16"),
-            ("desc_ids", "*i32"),
-            ("desc_rs", "*fp16"),
-            ("desc_act", "*fp16"),
-        ];
-        v.push((
-            "moe_fwd",
-            MOE,
-            spec("moe.py", "moe_fwd", moe_ptrs, &moe_ces("M", 1)),
-            vec![1],
-        ));
+        // `moe.py`: both entry points as the splice binds them (`routed_block_kernel`), at the
+        // emulator tests' small geometry — one token runs the gathered form, a whole-stick 64 the
+        // persistent.
+        for (name, tokens) in MOE_FORMS {
+            let k =
+                routed_block_kernel(moe_geometry(tokens)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                k.spec.kernel, name,
+                "the splice picks the entry by token count"
+            );
+            v.push((name, k.src, k.spec, vec![1]));
+        }
         // `moe_prefill.py`'s signature: `moe.py`'s first twelve, then the dense route
         // (`desc_dense`) — no id/scratch sticks, the route is dense in the prompt form.
         v.push((
@@ -6181,8 +6726,8 @@ mod production_ktir_dump {
         // proof guards, and the ONE kernel the grid-[B] fix is allowed to move. The
         // spec mirrors the `SubOp::Sample` arm of `kernel_spec`'s registry row: the
         // logits row, its per-row seed quadruple's four word tables and temperature
-        // reciprocal, the twenty staged tables (the nine of the selection cascade and
-        // the noise section's own eleven), and the `[B, 64]` idx stick out. ──
+        // reciprocal, the fifteen staged tables (the four of the selection and the
+        // noise section's own eleven), and the `[B, 64]` idx stick out. ──
         {
             let sample_ptrs: &[(&str, &str)] = &[
                 ("logits_ptr", "*fp16"),
@@ -6191,15 +6736,10 @@ mod production_ktir_dump {
                 ("stp_ptr", "*i32"),
                 ("sgate_ptr", "*i32"),
                 ("invt_ptr", "*fp32"),
-                ("bramp_ptr", "*fp32"),
-                ("lramp_ptr", "*fp32"),
-                ("binc_ptr", "*fp32"),
-                ("linc_ptr", "*fp32"),
-                ("ones_ptr", "*fp32"),
-                ("sixtyfour_ptr", "*fp32"),
+                ("rramp_ptr", "*fp32"),
+                ("negones_ptr", "*fp32"),
+                ("padv_ptr", "*fp32"),
                 ("padoff_ptr", "*fp32"),
-                ("gramp_ptr", "*fp32"),
-                ("ginc_ptr", "*fp32"),
                 ("hc1_ptr", "*i32"),
                 ("hc2_ptr", "*i32"),
                 ("hc3_ptr", "*i32"),
@@ -6228,7 +6768,6 @@ mod production_ktir_dump {
                         &[
                             ("V", Val::Int(49155)),
                             ("PAD_V", Val::Int(65536)),
-                            ("NB", Val::Int(1024)),
                             ("BLOCK", Val::Int(64)),
                             ("B", Val::Int(b)),
                         ],
@@ -6288,6 +6827,7 @@ mod production_ktir_dump {
             | "paged_kv_write_hd128"
             | "paged_kv_write_rows_hd128"
             | "paged_kv_write_prompt_hd128" => Program::PagedKvWrite,
+            "moe_gathered" | "moe_persistent" => Program::Walk,
             other => panic!(
                 "`{other}` is in the dump table but `program_of` states no Program for it — \
                  a dumped kernel with no program is a silent skip of the SDSC leg, which the \
@@ -6304,13 +6844,9 @@ mod production_ktir_dump {
             // driver would have to state from the fixture's constexprs (`bake_py`'s rope
             // arm). The KTIR-text leg still covers it.
             "rope_fwd" => Some("the model-geometry const door (rope_at::<HD>)"),
-            // The paged step's card lowering is not ported: the door refuses both programs by
-            // name. The KTIR-text leg covers them.
-            // No `Program` variant exists and none is inventable here: the MoE lowers
-            // only from `kernels/moe.py` through KTIR, and no per-op row names a
-            // program for it. Stating one in a dump driver would be routing invented
-            // outside the registry.
-            "moe_fwd" | "moe_prefill_fwd" => Some("no Program variant — the MoE has no door row"),
+            // No splice binds `moe_prefill.py`, so no row names a program for it. Stating one in a
+            // dump driver would be routing invented outside the registry.
+            "moe_prefill_fwd" => Some("no Program variant — no splice binds it"),
             _ => None,
         }
     }
@@ -6373,6 +6909,18 @@ mod production_ktir_dump {
         if matches!(program_of(name), Program::PagedAttn | Program::PagedKvWrite) {
             allocate_paged_cache(node, &layout)?;
         }
+        if let Some(&(_, tokens)) = MOE_FORMS.iter().find(|(form, _)| *form == name) {
+            // The block's banks at the kernel's own parameters, allocated as the bake does.
+            let at = |op: RoutedOperand| {
+                ROUTED_BLOCK_OPERANDS
+                    .iter()
+                    .position(|&o| o == op)
+                    .and_then(|i| node.bindings.get(i))
+                    .map(|b| b.get())
+                    .ok_or_else(|| format!("{name}: no binding for `{}`", op.name()))
+            };
+            allocate_routed_block_banks(node, moe_geometry(tokens), at, &layout)?;
+        }
         let windowed = |ops: Result<
             Vec<ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>>,
             lk::Error,
@@ -6401,7 +6949,8 @@ mod production_ktir_dump {
             | Program::Sample
             | Program::PagedAttn
             | Program::PagedKvWrite
-            | Program::KvQuantize => windowed(lower_planned(
+            | Program::KvQuantize
+            | Program::Walk => windowed(lower_planned(
                 node,
                 Some(&layout),
                 &mut sym,
@@ -6513,7 +7062,7 @@ mod production_ktir_dump {
         skipped.sort_unstable();
         assert_eq!(
             skipped,
-            ["moe_fwd", "moe_prefill_fwd", "rope_fwd"],
+            ["moe_prefill_fwd", "rope_fwd"],
             "the named skips moved"
         );
     }

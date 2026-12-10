@@ -1732,6 +1732,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+ "triton-ktir",
  "triton-ktir-superdsc",
 ]
 
@@ -2351,6 +2352,13 @@ dependencies = [
  "triton-frontend",
  "triton-ktir",
  "triton-ktir-superdsc",
+]
+
+[[package]]
+name = "triton-typed"
+version = "0.1.0"
+dependencies = [
+ "triton-frontend",
 ]
 
 [[package]]

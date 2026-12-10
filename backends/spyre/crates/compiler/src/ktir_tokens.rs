@@ -39,8 +39,8 @@ pub fn preamble() -> proc_macro2::TokenStream {
         };
         #[allow(unused_imports)]
         use ::scratchy_target_spyre::bundle_code::{
-            Elementwise as __KElem, FlitOffset as __KFlitOffset, KernelWeight as __KWeight,
-            LaunchProgram as __KProg,
+            Elementwise as __KElem, FlitOffset as __KFlitOffset, HeldRole as __KHeld,
+            KernelWeight as __KWeight, LaunchProgram as __KProg,
             OpLocalRole as __KOpLocal, PlaceId as __KPlace, PlaceRow as __KRow, PlaceTable as __KPlaceTable,
             Placement as __KPlacement, Places as __KPlaces, Program as __KProgram,
             SynthRole as __KRole,
@@ -417,6 +417,7 @@ fn program_kind_tokens(
         Program::BlockCopy => quote! { __KProgram::BlockCopy },
         Program::Rope => quote! { __KProgram::Rope },
         Program::PagedAttn => quote! { __KProgram::PagedAttn },
+        Program::Walk => quote! { __KProgram::Walk },
         Program::PagedKvWrite => quote! { __KProgram::PagedKvWrite },
         Program::KvQuantize => quote! { __KProgram::KvQuantize },
         Program::Transpose => quote! { __KProgram::Transpose },
@@ -500,6 +501,11 @@ fn place_id_tokens(
             let of = proc_macro2::Literal::u32_unsuffixed(of);
             let r = crate::bake::op_local_role_tokens(&role);
             quote! { __KPlace::OpLocal { of: #of, role: #r } }
+        }
+        PlaceId::Held { of, role } => {
+            let of = proc_macro2::Literal::u32_unsuffixed(of);
+            let r = crate::bake::held_role_tokens(&role);
+            quote! { __KPlace::Held { of: #of, role: #r } }
         }
     }
 }

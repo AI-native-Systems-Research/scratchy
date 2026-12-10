@@ -434,20 +434,17 @@ fn a_short_last_chunk_maps_no_page_past_its_real_rows() {
     assert_eq!(phys(&map), vec![10, 11, 12, 13]);
 }
 
-/// ⛔⛔⛔ A CAPPED LADDER REFUSES. A chunk-form model (granite-2b's head dim) whose baked ladder stops
-/// at 256 fails the bake, naming why: a ceiling that never asked for the window (the resident-cache cap
-/// that hid the 512 rungs), or the rungs that did not lower and their reasons. The ladder that reaches
-/// the window passes, and so does a sub-blocked model's own shorter ladder.
+/// ⛔⛔⛔ A CAPPED LADDER REFUSES. A chunk-form ladder (every model's: the window is whole sticks, and
+/// the head width never decides the form) whose baked ladder stops at 256 fails the bake, naming why: a
+/// ceiling that never asked for the window (the resident-cache cap that hid the 512 rungs), or the
+/// rungs that did not lower and their reasons. The ladder that reaches the window passes, and so does a
+/// sub-blocked ladder's own shorter one.
 #[test]
 fn a_chunk_form_ladder_baked_short_of_the_window_refuses() {
-    let chunk_form = NewBlockForm::of(
-        WINDOW,
-        ktir_superdsc::sdsc_abstract::HeadWidth::of_whole_sticks(64),
-        false,
-    ) == NewBlockForm::Chunk;
+    let chunk_form = NewBlockForm::of(WINDOW, false) == NewBlockForm::Chunk;
     assert!(
         chunk_form,
-        "granite-2b's causal block is chunk-formed at the window"
+        "a prompt chunk's causal block is chunk-formed at the window"
     );
     let to_256 = [7u32, 63, 128, 192, 256];
 
@@ -476,7 +473,7 @@ fn a_chunk_form_ladder_baked_short_of_the_window_refuses() {
         PagedKvPool::prefill_ladder_reaches_the_window(true, WINDOW, &full, &[]),
         Ok(())
     );
-    // A model whose causal block stays sub-blocked bakes its own 128-row ladder by design.
+    // A ladder whose causal block stays sub-blocked bakes its own 128-row ladder by design.
     assert_eq!(
         PagedKvPool::prefill_ladder_reaches_the_window(false, 128, &[7, 63, 128], &[]),
         Ok(())

@@ -125,6 +125,15 @@ ktir_core::with_variant_names! {
         /// other elementwise op expresses it: `maximum` answers the larger operand, not the
         /// compare, and a subtract-then-sign trick rounds near-ties into false zeros in f16.
         Equal,
+        /// `c ? a : b` — `arith.select` over a 0/1 mask `c`. `OpFunc::Where3`, dxp `"where3"`, the
+        /// device's own select (`broadcast_ops.ddl:36`, `:291-296`): `NOTEQUAL(c, 0)` into the state
+        /// register, then `SELECT(state, a, b)` — the operand chosen whole, so an infinite or NaN `a`
+        /// or `b` passes through exactly as the select states it. Three inputs: the mask, `a`, `b`.
+        Where,
+        /// `y = x` — the device's byte move (`unary_parallel.ddl:45`), one input. The walk emits it
+        /// to MATERIALIZE a spray an op that addresses no spray reads (a contraction's operand):
+        /// the copy reads the source in its spray mode and writes the dense tile.
+        Identity,
     }
 }
 
@@ -156,6 +165,8 @@ impl Elementwise {
         Elementwise::Maximum,
         Elementwise::Minimum,
         Elementwise::Equal,
+        Elementwise::Where,
+        Elementwise::Identity,
     ];
 }
 
@@ -227,17 +238,15 @@ pub enum Program {
     Matmul,
     /// The token draw — `kernels/sample_fwd.py`: the FIRST-maximum index of
     /// `xm·inv_T + g·gate` over each row's `[1, PAD_V]` padded span, as that
-    /// row's `[1, 64]` i32 idx stick. TWENTY-SEVEN tensor parameters — the row,
+    /// row's `[1, 64]` i32 idx stick. Its tensor parameters are the row,
     /// its SEED quadruple's four word tables and its temperature reciprocal
     /// (the per-row operand classes: `[B, PAD_V]` f32, four `[B, 1]` si32
     /// words — request-owned alone, no row word, the P3 localization ruling —
-    /// and `[B, 1]` f32), the twenty
-    /// staged tables that are functions of the vocab alone (the pad law's
-    /// offset row, the two-level ramp's three decreasing tables, the three
-    /// increasing index tables, the ones and sixtyfour widen tables, then the
-    /// noise section's own eleven — the four i32 hash/fold constants, the
-    /// lane table, the fold's five f32 constants, the fp16 island's clamp),
-    /// and the output stick. The body is whole-row `tt.reduce` maxima,
+    /// and `[B, 1]` f32), the staged tables that are functions of the vocab
+    /// alone (the first-max's flat ramp and its two widen tables, the pad
+    /// law's offset row, then the noise section's own eleven — the four i32
+    /// hash/fold constants, the lane table, the fold's five f32 constants,
+    /// the fp16 island's clamp), and the output stick. The body is whole-row `tt.reduce` maxima,
     /// equality compares and staged-table multiplies over generic ops, with
     /// the whole selection IN F32 (the score is a sum; f16's 10-bit mantissa
     /// would round near-ties into ties the reference never sees), the noise
@@ -261,6 +270,10 @@ pub enum Program {
     /// page index table, `kv_row_pool` (the decode kernel's), the mask stack, `out`. The paged form's
     /// SuperDSC lowering is the generic whole-function route.
     PagedAttn,
+    /// A WHOLE-FUNCTION BODY with no program of its own: the generic walk lowers it from its ops,
+    /// and the label states no fact any reader reads (no reserved constant, no registry scale, no
+    /// per-`Program` body). The label a splice gives a kernel whose every op the walk lowers.
+    Walk,
     /// THE PAGED KV CACHE WRITE — `kernels/reshape_and_cache_head_major.py`, spyre-inference's
     /// `reshape_and_cache_head_major`: this step's K and V rows SCATTERED into the pools
     /// (`ktdp.store` through an indirect access tile). Their parameters: `key`, `value`, the K pool,
@@ -397,11 +410,10 @@ pub enum Program {
     ///
     /// `pad_vocab` — the table range's derivation, stated once at the mint from the pick's
     /// own argmax (`sample_pad_vocab`) so producer and consumer can never disagree on the
-    /// range the decompose is exact over. The mint asserts the group law on it (a whole
-    /// multiple of the sampler group) beside the extent; nothing derives it twice.
+    /// range the decompose is exact over; nothing derives it twice.
     ///
     /// `table_rows` — the tables' OWN row count, stated ONCE at the mint as
-    /// `pad_vocab + SAMPLE_SENTINEL_OFFSET + 1` (the sentinel row included). The door's
+    /// `sample_sentinel + 1` (the sentinel row included). The door's
     /// extent check reads THIS payload, never a re-derivation: this leaf crate carries no
     /// sentinel arithmetic, and the one mint that computed the extent is the one statement
     /// of it.
@@ -756,14 +768,15 @@ impl KtirNode {
 }
 
 /// The scratchpad plan a program was lowered under ([`crate::emit::lx_plan`]): the division
-/// it chose, whether its ops took their writers' offers, and the tensors it pinned. A card bake
-/// lowers each program twice into one layout — the pass that declares the bundle's synthetics,
-/// then the real one — and the second lowers under the first's plan, with the first's tensors,
-/// rather than planning again around the first's own pins.
+/// it chose, whether its ops took their writers' offers, where its lane-for-lane results go, and
+/// the tensors it pinned. A card bake lowers each program twice into one layout — the pass that
+/// declares the bundle's synthetics, then the real one — and the second lowers under the first's
+/// plan, with the first's tensors, rather than planning again around the first's own pins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WalkPlan {
     pub division: Option<crate::placement::WalkDivision>,
     pub writers: crate::placement::WriterDivision,
+    pub placement: crate::placement::ResultPlacement,
     pub pinned: Vec<crate::place::PlaceId>,
 }
 
@@ -819,8 +832,9 @@ pub enum Scratch {
     BatchActivationBlocks,
     /// The wide levels of a leading-axis fold that halves (`emit::whole_function`'s reduce arm).
     FoldTreeWide,
-    /// A walk's carried value, copied once after the last trip for a reader that slices it across
-    /// cores, so the carried buffer itself stays core-local (`emit::whole_function`, #1026).
+    /// A carry's value (a walk's carried value, or a run's), copied once at the carry's end for a
+    /// reader after it that slices it across cores, so the carry's buffer itself stays core-local
+    /// (`emit::whole_function`'s `Carry`, #1026).
     CarriedHandback,
     /// ⭐ THE RANK-2 PAGE GATHER'S ROW-MAJOR LANDING — the `[T, w]` frame's entries gathered as
     /// one-row blocks before the one whole stick permute restickifies them
@@ -844,6 +858,40 @@ pub enum Scratch {
     Fp8Raw,
     /// The raw output times the per-token scale, before the per-channel one.
     Fp8Dequant,
+    /// ⭐ A PER-ROW SCALAR'S COLUMN REPEATED IN A ROW — `[K, 1]` as the `[K·G, 1]` column a `Col`
+    /// operand reads (`emit::whole_function`'s inner row-scalars arm). Its own variant: the buffer
+    /// is the column of the spray's VALUE, a shape no other site mints under that value.
+    RowScalarColumn,
+    /// ⭐ A TRANSPOSE'S INPUT AT WHOLE STICKS OF ROWS — `[mb, cols]` copied into the first rows of
+    /// `[⌈mb⌉₆₄, cols]` so the device transposes whole sticks (`emit::whole_function`'s padded
+    /// transpose). Its own variant: the buffer is the input's value at another row count.
+    TransposeRowPad,
+    /// A row top-k's rows at whole sticks, `[Rpad, N]` (`emit::lower_ktir_to_superdsc::topk`).
+    TopkRowsIn,
+    /// A row top-k's candidates on the device's token stick, `[N, Rpad]`.
+    TopkScan,
+    /// The device top-k pair's `k` slots, `[k, Rpad]`.
+    TopkSlots,
+    /// Those slots in the first rows of a whole-stick landing, `[S, Rpad]`.
+    TopkLanding,
+    /// The slots per row, `[Rpad, S]`.
+    TopkRowsOut,
+    /// A keep-by-index's lanes at whole sticks of rows, `[Rpad, S]`
+    /// (`emit::lower_ktir_to_superdsc::keep_by_index`; its values ride `TopkRowsIn`/`TopkScan`).
+    KeepLaneRows,
+    /// Its lanes on the device's token stick, `[S, Rpad]`.
+    KeepLaneScan,
+    /// Its lanes' `k` slots, `[k, Rpad]`.
+    KeepLanes,
+    /// The values it keeps, on the token stick, `[N, Rpad]`.
+    KeepKept,
+    /// The kept values per row, `[Rpad, N]`.
+    KeepRowsOut,
+    /// ⭐ A SPRAYED ROW OUT OF ITS MULTI-ROW VIEW — the one row a contraction's spray reads,
+    /// copied into its own `[1, cols]` tile (`emit::whole_function`'s spray materializer). Its own
+    /// variant: the buffer is the spray's source at one row, a shape no other site mints under the
+    /// spray's value.
+    SprayedRow,
 }
 
 impl Clone for KtirNode {
@@ -902,14 +950,17 @@ pub enum ReduceKind {
     Sum,
     /// `arith.maxnumf` as the combiner.
     Max,
+    /// `arith.minnumf` as the combiner — `summeanmaxexx2.ddl:47`'s `min`.
+    Min,
 }
 
 impl ReduceKind {
-    /// The `opFuncName` this kind emits. `sfp` for both.
+    /// The `opFuncName` this kind emits. `sfp` for all three.
     pub const fn op_func(self) -> &'static str {
         match self {
             ReduceKind::Sum => "sum",
             ReduceKind::Max => "max",
+            ReduceKind::Min => "min",
         }
     }
 }

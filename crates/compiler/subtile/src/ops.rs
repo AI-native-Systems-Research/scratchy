@@ -210,17 +210,14 @@ macro_rules! for_each_subop {
                 rows = [in0], gemm_w = [none], tp = [collective];
             // The token draw: one `[rows, PAD_V]` logits block, its four
             // per-row `[rows, 1]` seed word tables and per-row temperature
-            // reciprocals, plus the twenty staged tables (functions of the
-            // vocab alone — the periodic block pair, the lane pair, the two
-            // widen tables, the pad law's offset row, the two-level ramp's
-            // group pair, and the noise section's own eleven: the four i32
-            // hash/fold constants, the lane table, the fold's five f32
-            // constants, the fp16 clamp), out ONE `[rows, 64]` idx stick —
-            // the output width is the device's own stick, never a shape read
-            // (the whole row is one tile in, one stick out, every lane
-            // equal). ⭐ NO ROW WORD in the key (the P3 localization
-            // ruling, 2026-10-27): the seed quadruple is request-owned.
-            Sample [SubOp::Sample { .. }] arity = (|n| n == 26), cols = [stick],
+            // reciprocals, plus every staged `SampleTable` (functions of the
+            // vocab alone), out ONE `[rows, 64]` idx stick — the output width
+            // is the device's own stick, never a shape read (the whole row is
+            // one tile in, one stick out, every lane equal). ⭐ NO ROW WORD in
+            // the key (the P3 localization ruling, 2026-10-27): the seed
+            // quadruple is request-owned.
+            Sample [SubOp::Sample { .. }]
+                arity = (|n| n == $crate::subtile_ir::SAMPLE_ARITY), cols = [stick],
                 rows = [in0], gemm_w = [none], tp = [whole];
             // The chained head's row gather: `[s_stick, l_stick, embed_matrix]` —
             // the s stick's rows out (one per request), `hidden` wide (the op's
@@ -283,15 +280,15 @@ macro_rules! for_each_subop {
             ExpertSort [SubOp::ExpertSort { .. }] arity = (|n| n == 2), cols = [pairs in0 k],
                 rows = [m], gemm_w = [none], tp = [whole];
             ExpertMatmul [SubOp::ExpertMatmul { .. }] arity = (|n| n == 3 || n == 4), cols = [pairs n k],
-                rows = [m], gemm_w = [in 2], tp = [whole];
+                rows = [m], gemm_w = [in 2], tp = [group_contract];
             ExpertGatedAct [SubOp::ExpertGatedAct { .. }] arity = (|n| n == 2), cols = [in0],
-                rows = [m], gemm_w = [none], tp = [whole];
+                rows = [m], gemm_w = [none], tp = [pointwise];
             ExpertAct [SubOp::ExpertAct { .. }] arity = (|n| n == 1), cols = [in0],
-                rows = [m], gemm_w = [none], tp = [whole];
+                rows = [m], gemm_w = [none], tp = [pointwise];
             ExpertUnsort [SubOp::ExpertUnsort] arity = (|n| n == 2), cols = [in0], rows = [m],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [linear_in_first];
             ExpertCombine [SubOp::ExpertCombine { .. }] arity = (|n| n == 2), cols = [field hidden],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [linear_in_first];
             SampleRowsGather [SubOp::SampleRowsGather] arity = (|n| n == 1), cols = [in0],
                 rows = [in0], gemm_w = [none], tp = [whole];
             SampleRowsScatter [SubOp::SampleRowsScatter] arity = (|n| n == 1), cols = [in0],
@@ -488,6 +485,12 @@ macro_rules! __tp_body {
     };
     ([rowwise]) => {
         $crate::tensor_parallel::TpRule::Rowwise
+    };
+    ([group_contract]) => {
+        $crate::tensor_parallel::TpRule::GroupContract
+    };
+    ([linear_in_first]) => {
+        $crate::tensor_parallel::TpRule::LinearInFirst
     };
     ([heads]) => {
         $crate::tensor_parallel::TpRule::Heads

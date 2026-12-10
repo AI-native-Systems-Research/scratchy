@@ -205,10 +205,7 @@ fn a_declared_synth_window_is_bounded_by_its_declaration() {
         .win(&big_stk, DevOff::ZERO, ROWS, COLS, "test: synth short")
         .unwrap_err();
     assert!(err.contains("test: synth short"), "{err}");
-    assert!(
-        err.contains("exceeds its declared synth footprint"),
-        "{err}"
-    );
+    assert!(err.contains("exceeds its declared footprint"), "{err}");
     // — and a window that FITS the declaration still refuses on the disagreement itself.
     let err = layout
         .win(&big_stk, DevOff::ZERO, 1, 64, "test: synth disagreement")

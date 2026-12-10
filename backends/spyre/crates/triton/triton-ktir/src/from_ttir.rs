@@ -62,8 +62,8 @@ const PASS: &str = "from-ttir";
 /// `OpKind::from_spelling` would happily turn into an `Other`, because "we do not model
 /// this" and "we model this as Other on purpose" must not look the same.
 ///
-/// THE SIX DELIBERATE `Other`s: `arith.negf`, `math.rsqrt`, `arith.cmpf`,
-/// `arith.sitofp`, `arith.fptosi`, and `arith.uitofp` have no `OpKind` variant.
+/// THE DELIBERATE `Other`s: `arith.negf`, `math.rsqrt`, `arith.sitofp`, `arith.fptosi`,
+/// and `arith.uitofp` have no `OpKind` variant.
 /// They are listed here so the choice is visible, and it is safe because a consumer keys
 /// on `OpKind::spelling()` for exactly these -- `triton-superdsc-lower`'s op map reads
 /// `arith.negf` (its SiLU recogniser's head) and `math.rsqrt` through the spelling, and
@@ -102,10 +102,11 @@ pub const OP_SET: &[&str] = &[
     // `ArithSitofp`/`ArithFptosi` all along, and `predicate` rides
     // `ATTR_KEYS` below (`Attr::Pred` is carried by `attr_value`, whose own
     // comment says that hole was found by reading the reader). `sitofp` and
-    // `negf` are NAMED variants of our `OpKind` (they are device-facts keys);
-    // `cmpf`/`fptosi` still ride `Other`, with `to_ktir_emit`'s Other arm
-    // naming their variant.
-    "arith.cmpf", // Other, on purpose
+    // `negf` are NAMED variants of our `OpKind` (they are device-facts keys), and
+    // so is `cmpf` (`ArithCmpf`, pure, so DCE takes a compare nothing reads);
+    // `fptosi` still rides `Other`, with `to_ktir_emit`'s Other arm naming its
+    // variant.
+    "arith.cmpf",
     "arith.cmpi",
     "arith.select",
     "arith.sitofp",

@@ -180,6 +180,41 @@ pub const RESIDENT_SEGMENTS: [ktir_superdsc::placement::SegRole; 2] = [
     ktir_superdsc::placement::SegRole::Kv,
 ];
 
+/// ⭐ THE SCRATCH SEGMENT — the intermediates every session of a world runs its forwards out of: the
+/// owner's one region at the world's [`ScratchArena`], taken by every other session.
+pub const SCRATCH_SEGMENT: ktir_superdsc::placement::SegRole =
+    ktir_superdsc::placement::SegRole::Intermediate;
+
+/// ⭐ HOW THE SESSIONS OF A WORLD HOLD ONE SEGMENT — each segment has exactly one of these
+/// ([`SEGMENT_SHARE`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SegShare {
+    /// Placed identically in every bundle ([`RESIDENT_SEGMENTS`]): the owner allocates it, and
+    /// every other session aliases the owner's.
+    Resident,
+    /// The world's scratch ([`SCRATCH_SEGMENT`]): the owner allocates the world's arena, and every
+    /// session's forwards run in it.
+    Arena,
+    /// The session's own: it allocates the segment itself and no other session writes it. The
+    /// only kind of segment a step binds into, and the only kind that holds what no op writes
+    /// (the held segment, `ktir_superdsc::placement::HELD_SEGMENT`).
+    Own,
+}
+
+/// ⭐ EVERY SEGMENT'S ONE SHARE, by index — the resident segments and the arena as named above,
+/// and every other segment the session's own. A borrower takes exactly the segments this does not
+/// call [`SegShare::Own`] ([`SessionRole::holds`]), and a step binds only into those it does.
+pub const SEGMENT_SHARE: [SegShare; NUM_SEGMENTS] = {
+    let mut share = [SegShare::Own; NUM_SEGMENTS];
+    let mut i = 0;
+    while i < RESIDENT_SEGMENTS.len() {
+        share[RESIDENT_SEGMENTS[i].segment()] = SegShare::Resident;
+        i += 1;
+    }
+    share[SCRATCH_SEGMENT.segment()] = SegShare::Arena;
+    share
+};
+
 /// ⭐ HOW A SESSION HOLDS ONE SEGMENT ON THE CARD — its own allocation, or the owner's, aliased.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SegmentHold {
@@ -240,7 +275,7 @@ impl SegmentHold {
     }
 }
 
-/// ⭐ A SESSION'S ROLE ON THE CARD — the owner allocates the resident segments ([`RESIDENT_SEGMENTS`]: the weights with every extra bank, and the KV pool); every other session borrows them.
+/// ⭐ A SESSION'S ROLE ON THE CARD — the owner allocates the resident segments ([`RESIDENT_SEGMENTS`]: the weights with every extra bank, and the KV pool) and the world's scratch ([`SCRATCH_SEGMENT`]); every other session borrows them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SessionRole {
     Owner,
@@ -248,13 +283,12 @@ pub enum SessionRole {
 }
 
 impl SessionRole {
-    /// How a session of this role holds segment `seg`: a borrower borrows the resident ones and allocates every other.
+    /// How a session of this role holds segment `seg`: a borrower borrows every segment the
+    /// sessions share ([`SEGMENT_SHARE`]) and allocates its own.
     pub fn holds(self, seg: usize) -> SegmentHold {
-        match self {
-            Self::Borrower if RESIDENT_SEGMENTS.iter().any(|r| r.segment() == seg) => {
-                SegmentHold::Borrowed
-            }
-            Self::Borrower | Self::Owner => SegmentHold::Allocated,
+        match (self, SEGMENT_SHARE.get(seg)) {
+            (Self::Borrower, Some(SegShare::Resident | SegShare::Arena)) => SegmentHold::Borrowed,
+            (Self::Borrower | Self::Owner, _) => SegmentHold::Allocated,
         }
     }
 }
@@ -274,10 +308,10 @@ pub use ktir_superdsc::ktir_node::{Elementwise, Program};
 /// scratchy dependency of its own, and all three still reach these types through this crate.
 /// Recorded rather than reworded: the rule stands as written, and this note is the exception it does
 /// not name.
-pub use ktir_superdsc::place::{OpLocalKind, OpLocalRole, PlaceId, SynthId, SynthRole};
+pub use ktir_superdsc::place::{HeldRole, OpLocalKind, OpLocalRole, PlaceId, SynthId, SynthRole};
 /// The segment budget's verdict on the weight tail, declared beside the producer's layout for the
 /// same reason as [`PlaceId`]: both ends read the one type.
-pub use ktir_superdsc::placement::{FLIT_BYTES, FlitOffset, KvBank, StepBoundSegs, WeightTail};
+pub use ktir_superdsc::placement::{FLIT_BYTES, FlitOffset, KvBank, ScratchArena, WeightTail};
 
 /// One tensor's baked placement inside its segment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -464,6 +498,10 @@ pub struct BundleLayout<'a> {
     /// [`WeightTail::Spilled`] is the work list every borrowing session's tail copy reads; see
     /// [`WeightTail`] for why this is a field.
     pub weight_tail: WeightTail,
+    /// ⭐ THE SCRATCH REGION OF THE WORLD THIS BUNDLE RUNS IN ([`ScratchArena`]) — what a session
+    /// that allocates the scratch segment allocates it at ([`Self::region_extent`]), so every
+    /// other session of the world fits inside it.
+    pub world_scratch: ScratchArena,
     /// Every placed tensor, in a deterministic order.
     pub places: Places<'a>,
     /// The matmul kernel weights that must be staged tiled.
@@ -514,12 +552,6 @@ pub struct BundleLayout<'a> {
     /// actually runs, the `SegRole::Logits` law: a bundle-stated fact survives renumbering
     /// because each bundle states its own.
     pub num_sources: u32,
-    /// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the bake's verdict ([`StepBoundSegs`], stated
-    /// once over the placements the bake packed), read by the card as the law that decides which
-    /// slots keep a host shadow after prepare. Never re-derived at load: the deleted walk combined
-    /// the session's bind history (`weight_ids`) with a reserved-tid predicate to reconstruct what
-    /// the placement pass's own roles had said all along.
-    pub step_bound_segs: StepBoundSegs,
     /// ⭐ THE SOURCES NO PER-STEP BIND FILLS — prefix-KV caches and load-time constant tables,
     /// the ids the completeness check excuses. The bake derives them from the same nodes the
     /// wiring's `layers`/`load_consts` lists derive from, and asserts each is a real source of
@@ -547,6 +579,18 @@ impl<'a> BundleLayout<'a> {
     /// The graph result's placement (`SegRole::Logits`).
     pub fn logits(&self) -> Option<&Placement> {
         self.places.iter().find(|p| p.is_logits)
+    }
+
+    /// ⭐ THE EXTENT SEGMENT `seg`'S REGION IS ALLOCATED AT by a session that allocates it — its
+    /// own extent, and for the scratch segment ([`SCRATCH_SEGMENT`]) the world's arena
+    /// ([`Self::world_scratch`]; the bake proves it covers the bundle's own scratch). The one
+    /// statement the card's `prepare` allocates by and the worker's budget charges by.
+    pub fn region_extent(&self, seg: usize) -> u64 {
+        if seg == SCRATCH_SEGMENT.segment() {
+            self.world_scratch.get()
+        } else {
+            self.segment_bytes[seg]
+        }
     }
 
     /// How many BANKS the weight segment occupies — always ≥ 1, and exactly 1 for every bundle
@@ -1289,22 +1333,32 @@ mod tests {
     }
 
     #[test]
-    fn a_borrower_holds_the_resident_segments_as_placeholders() {
-        use ktir_superdsc::placement::SegRole;
-        for r in RESIDENT_SEGMENTS {
-            assert_eq!(
-                SessionRole::Borrower.holds(r.segment()),
-                SegmentHold::Borrowed
-            );
-            assert_eq!(
-                SessionRole::Owner.holds(r.segment()),
-                SegmentHold::Allocated
-            );
+    fn a_borrower_holds_the_resident_segments_and_the_scratch_as_placeholders() {
+        use ktir_superdsc::placement::{HELD_SEGMENT, SegRole};
+        // The weights and the KV pool are resident, the intermediate segment is the arena, and
+        // the activations, the logits, the held segment and the last colour are every session's
+        // own: the colours hold the pool's statics and a spilled weight tail, which no arena
+        // carries.
+        let share = |seg: usize| SEGMENT_SHARE[seg];
+        assert_eq!(share(SegRole::Weight.segment()), SegShare::Resident);
+        assert_eq!(share(SegRole::Kv.segment()), SegShare::Resident);
+        assert_eq!(share(SegRole::Intermediate.segment()), SegShare::Arena);
+        for seg in [
+            SegRole::Activation.segment(),
+            SegRole::Logits.segment(),
+            HELD_SEGMENT,
+            6,
+        ] {
+            assert_eq!(share(seg), SegShare::Own);
         }
-        assert_eq!(
-            SessionRole::Borrower.holds(SegRole::Intermediate.segment()),
-            SegmentHold::Allocated
-        );
+        for seg in 0..NUM_SEGMENTS {
+            let borrowed = share(seg) != SegShare::Own;
+            assert_eq!(
+                SessionRole::Borrower.holds(seg) == SegmentHold::Borrowed,
+                borrowed
+            );
+            assert_eq!(SessionRole::Owner.holds(seg), SegmentHold::Allocated);
+        }
         assert_eq!(
             (page_cover(0), page_cover(1), page_cover(4096)),
             (0, 4096, 4096)
@@ -1319,6 +1373,27 @@ mod tests {
             SegmentHold::Allocated.alloc_bytes(4097),
             2 * HOST_PAGE_BYTES
         );
+    }
+
+    /// ⭐ THE SCRATCH SEGMENT IS ALLOCATED AT ITS WORLD'S ARENA; every other segment at its own
+    /// extent, whatever the arena.
+    #[test]
+    fn the_scratch_region_is_the_worlds_arena() {
+        let scratch = SCRATCH_SEGMENT.segment();
+        let l = BundleLayout {
+            segment_bytes: [1000, 20, 30, 40, 50, 60, 70],
+            world_scratch: ScratchArena::covering([1000, 4096, 2048]),
+            ..BundleLayout::default()
+        };
+        assert_eq!(l.region_extent(scratch), 4096);
+        for seg in (0..NUM_SEGMENTS).filter(|&s| s != scratch) {
+            assert_eq!(l.region_extent(seg), l.segment_bytes[seg]);
+        }
+        assert_eq!(
+            ScratchArena::covering([8, 3]).with(ScratchArena::covering([5])),
+            ScratchArena::covering([8])
+        );
+        assert_eq!(ScratchArena::covering([]), ScratchArena::default());
     }
 
     /// ⭐ AN OWNED WEIGHT REGION'S BYTES BEGIN ON AN ODD STAGGER PAGE, whatever page its allocation

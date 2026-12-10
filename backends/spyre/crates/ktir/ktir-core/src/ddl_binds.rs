@@ -100,6 +100,27 @@ pub enum ElementArrangement {
     Dl16ToFp32,
 }
 
+/// ⭐ ONE MEASURED INVERSE — `op`, reading an input whose buffer carries `undoes`, writes its output
+/// in STANDARD order: the op's own measured lane permutation is the inverse of `undoes`'s, so the
+/// two compose to the identity. A generation's rows are its card's measurements of both
+/// permutations; a staggered input with no row here composes to no fact the table states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrangementInverse {
+    pub op: DeviceOp,
+    pub undoes: ElementArrangement,
+    pub citation: &'static str,
+}
+
+/// ⭐ ONE MEASURED KEEPER — `op`, reading an input whose buffer carries `keeps`, writes its output in
+/// that SAME arrangement: the op moves each element lane for lane, so a staggered input's order
+/// survives it. A generation's rows are its card's measurements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrangementKeeper {
+    pub op: DeviceOp,
+    pub keeps: ElementArrangement,
+    pub citation: &'static str,
+}
+
 /// The device family an op is asked in — the layout half of the table's
 /// key. The pointwise door, the reduce door and the convert door are three
 /// different asks of the card; `max` at the reduce door and `maximum` at
@@ -112,6 +133,9 @@ pub enum DeviceFamily {
     Reduce,
     /// The convert door (`convert`).
     Convert,
+    /// The top-k door (`topk.ddl`): a scan of the stick axis keeping `k` slots, and the
+    /// by-index keep and mask over a scan's indices.
+    TopK,
 }
 
 /// The device ops, spelled ONCE: the enum and its exhaustive list [`ALL`]
@@ -150,6 +174,7 @@ device_ops!(
     Maximum,
     Minimum,
     Equal,
+    Where3,
     Gelu,
     Reciprocal,
     Tanh,
@@ -162,6 +187,7 @@ device_ops!(
     Rsqrt,
     Mish,
     Log,
+    Identity,
     // ── the convert family
     AddI32ToI32,
     MulI32ToI32,
@@ -177,6 +203,11 @@ device_ops!(
     Max,
     Min,
     AbsMax,
+    // ── the top-k family
+    TopkIndex,
+    TopkValue,
+    KeepByIndex,
+    MaskByIndex,
 );
 
 impl DeviceOp {
@@ -193,6 +224,7 @@ impl DeviceOp {
             DeviceOp::Maximum => "maximum",
             DeviceOp::Minimum => "minimum",
             DeviceOp::Equal => "equal",
+            DeviceOp::Where3 => "where3",
             DeviceOp::Gelu => "gelu",
             DeviceOp::Reciprocal => "reciprocal",
             DeviceOp::Tanh => "tanh",
@@ -205,6 +237,7 @@ impl DeviceOp {
             DeviceOp::Rsqrt => "rsqrt",
             DeviceOp::Mish => "mish",
             DeviceOp::Log => "log",
+            DeviceOp::Identity => "identity",
             DeviceOp::AddI32ToI32 => "addi32toi32",
             DeviceOp::MulI32ToI32 => "muli32toi32",
             DeviceOp::Int32ToFp32 => "int32tofp32",
@@ -218,6 +251,10 @@ impl DeviceOp {
             DeviceOp::Max => "max",
             DeviceOp::Min => "min",
             DeviceOp::AbsMax => "absmax",
+            DeviceOp::TopkIndex => "topkindex",
+            DeviceOp::TopkValue => "topkvalue",
+            DeviceOp::KeepByIndex => "keepbyindex",
+            DeviceOp::MaskByIndex => "maskbyindex",
         }
     }
 
@@ -231,6 +268,7 @@ impl DeviceOp {
             | DeviceOp::Maximum
             | DeviceOp::Minimum
             | DeviceOp::Equal
+            | DeviceOp::Where3
             | DeviceOp::Gelu
             | DeviceOp::Reciprocal
             | DeviceOp::Tanh
@@ -242,7 +280,8 @@ impl DeviceOp {
             | DeviceOp::Sqrt
             | DeviceOp::Rsqrt
             | DeviceOp::Mish
-            | DeviceOp::Log => DeviceFamily::Pointwise,
+            | DeviceOp::Log
+            | DeviceOp::Identity => DeviceFamily::Pointwise,
             DeviceOp::AddI32ToI32 | DeviceOp::MulI32ToI32 => DeviceFamily::Pointwise,
             DeviceOp::Int32ToFp32
             | DeviceOp::Fp32ToInt32
@@ -253,6 +292,10 @@ impl DeviceOp {
             DeviceOp::Sum | DeviceOp::Mean | DeviceOp::Max | DeviceOp::Min | DeviceOp::AbsMax => {
                 DeviceFamily::Reduce
             }
+            DeviceOp::TopkIndex
+            | DeviceOp::TopkValue
+            | DeviceOp::KeepByIndex
+            | DeviceOp::MaskByIndex => DeviceFamily::TopK,
         }
     }
 }
@@ -303,6 +346,54 @@ impl TensorMemoryBytes {
     /// The bytes, for the arithmetic that spends them.
     pub const fn get(self) -> u64 {
         self.0
+    }
+}
+
+/// A span of device time — the unit a generation's two rates are stated in
+/// ([`DeviceGen::HBM_BYTE`], [`DeviceGen::OP_FIXED`]) and a lowering's time is summed in. A
+/// newtype, not a bare count: a rate enters through the constructor of the unit it was measured in,
+/// and only a [`DeviceGen`] impl states one, so the constructors are private to this crate; every
+/// other crate builds a time from the rates alone, by scaling and summing them. The value leaves
+/// through `femtos()`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct DeviceTime(u64);
+
+impl DeviceTime {
+    /// A rate measured in femtoseconds.
+    const fn from_femtos(femtos: u64) -> Self {
+        Self(femtos)
+    }
+
+    /// A rate measured in nanoseconds.
+    const fn from_nanos(nanos: u64) -> Self {
+        Self(nanos * 1_000_000)
+    }
+
+    /// The time, in femtoseconds.
+    pub const fn femtos(self) -> u64 {
+        self.0
+    }
+}
+
+impl core::ops::Add for DeviceTime {
+    type Output = DeviceTime;
+    fn add(self, other: DeviceTime) -> DeviceTime {
+        DeviceTime(self.0 + other.0)
+    }
+}
+
+/// A time taken `n` times over: a rate times the bytes it is paid on, or an op's time times its
+/// launches.
+impl core::ops::Mul<u64> for DeviceTime {
+    type Output = DeviceTime;
+    fn mul(self, n: u64) -> DeviceTime {
+        DeviceTime(self.0 * n)
+    }
+}
+
+impl core::iter::Sum for DeviceTime {
+    fn sum<I: Iterator<Item = DeviceTime>>(times: I) -> DeviceTime {
+        times.fold(DeviceTime::default(), core::ops::Add::add)
     }
 }
 
@@ -370,6 +461,14 @@ pub trait DeviceGen {
     /// has to refuse. An op this generation does not bind is a row with
     /// `dfs: &[]`, never an absent row.
     const DEVICE_OPS: [DeviceOpRow; DEVICE_OP_COUNT];
+    /// This generation's measured arrangement inverses ([`ArrangementInverse`]): the compositions of
+    /// a staggered input with an op's own stagger that land standard. Read by
+    /// [`output_arrangement_over`] alone.
+    const ARRANGEMENT_INVERSES: &'static [ArrangementInverse];
+    /// This generation's measured arrangement keepers ([`ArrangementKeeper`]): the ops that carry
+    /// a staggered input's arrangement through to their output. Read by [`output_arrangement_over`]
+    /// alone.
+    const ARRANGEMENT_KEEPERS: &'static [ArrangementKeeper];
     /// ⛔ THE KEY-ORDER PIN, EVERY GENERATION'S — the compile-time half of
     /// the table's law, stated ONCE here over [`Self::DEVICE_OPS`]: entry
     /// `i` MUST state the row for `DeviceOp::ALL[i]`, the variant list the
@@ -458,6 +557,13 @@ pub trait DeviceGen {
     /// is flat for a few KiB a core, so a free elementwise division spends one core per this many of
     /// the bytes the op moves (`ktir-superdsc`'s `CoreBudget::for_bytes`).
     const BYTES_PER_CORE: u64;
+    /// The time one byte of HBM costs an op over the whole machine, read or written alike — the
+    /// slope of a plain op's time over the bytes it moves. One of the two device rates a lowering's
+    /// time is priced by (`ktir-superdsc`'s `device_time`).
+    const HBM_BYTE: DeviceTime;
+    /// The time an op costs the card beside its bytes, over the whole machine — the intercept of the
+    /// same line. The other of the two device rates (`device_time`).
+    const OP_FIXED: DeviceTime;
     /// The fewest cores a FLOP-heavy matmul (`macs ≥ 2^20`) may be split onto — the floor the
     /// windowed drop test, guard #11 and the bridge's floor test share.
     const UTIL_FLOOR_CORES: u32;
@@ -548,6 +654,100 @@ pub struct Gen1;
 /// so this alias) to it — a one-line change in one place, not a grep.
 pub type Baked = Chip;
 
+/// Elements of `word_bytes` each in one stick of the baked generation: its flit over the word
+/// (`getNumElemsInStick = (STICK_BYTESIZE << 3) >> bitWidth`, the stick law on
+/// [`DeviceGen::FLIT_BYTES`]).
+pub const fn stick_elems(word_bytes: u64) -> u32 {
+    (<Baked as DeviceGen>::FLIT_BYTES / word_bytes) as u32
+}
+
+/// The width a row top-k's `k` slots land at, `k` at whole sticks, when the device top-k pair
+/// ([`DeviceOp::TopkIndex`], [`DeviceOp::TopkValue`]) lowers `k` slots over `candidates` of
+/// `word_bytes` each: the candidates whole sticks holding at least that width, and `k` on a ring
+/// of the cores ([`topk_ring`]). The pair scans a candidate axis that is not the stick and writes
+/// its slots with the tokens on the stick, so a row top-k transposes whole sticks of both extents
+/// there and back, its `k` slots padded to the landing width. `None` is a top-k the pair does not
+/// lower.
+pub fn topk_slots(candidates: u32, k: u32, word_bytes: u64) -> Option<u32> {
+    let width = stick_padded(k, word_bytes)?;
+    (stick_padded(candidates, word_bytes)? == candidates
+        && width <= candidates
+        && topk_ring(k, <Baked as DeviceGen>::CORES).is_some())
+    .then_some(width)
+}
+
+/// The most slots one core of a `topk.ddl` ring holds, AS THIS CRATE STAGES IT: 1. The emitter pins
+/// the template's datastage minimum on the k dim at ONE slot (the vendor pair fixtures' per-core
+/// geometry, `emit_sdsc_tiled`'s datastage law), so a core holding more runs past its staging.
+/// MEASURED on the card (2026-12-03): the pair at 8 slots on a ring of 8 and the by-index
+/// keep at 8 on 8 are element-exact; the pair at 8 on a ring of 2 (4 a core) and at 64 on 8 (8 a
+/// core) return slot 0 alone right (`topk_probe 64 8`, `topk_probe 128 64`, `keep_probe`).
+/// torch-spyre runs up to 4 a core (`TOPK_MAX_K_PER_CORE`, `work_division_constraints.py:774`)
+/// with a datastage of its own; that is the staging this crate does not state.
+pub const TOPK_SLOTS_PER_CORE: u32 = 1;
+
+/// The ring a `topk.ddl` op runs `slots` slots on within `cores`: the smallest divisor of the
+/// slots that leaves at most [`TOPK_SLOTS_PER_CORE`] a core (torch-spyre's choice for the
+/// by-index ops, which leaves the most cores to the token instances). `None` when no ring of at
+/// most `cores` does.
+pub fn topk_ring(slots: u32, cores: u32) -> Option<u32> {
+    (1..=cores.min(slots)).find(|d| slots.is_multiple_of(*d) && slots / d <= TOPK_SLOTS_PER_CORE)
+}
+
+/// ⭐ THE COLUMN BLOCKS A GATHERED CONTRACTION'S BLOCKS ARE READ IN — `s` whole-stick column blocks
+/// of each `[k, n]` block of `word_bytes` elements, when its `entries` entries, one a core (the
+/// device's token-plane gathered contraction), leave cores idle: the most `s` dividing `n`'s sticks
+/// that `entries · s` cores hold. Each column block of a block stick-blocked on `n` is itself a
+/// `[k, n / s]` stick-blocked block, contiguous, so entry `e · s + q` reads block `q` of entry
+/// `e`'s block where it lies. `None` when the entries already hold the cores or `n`'s sticks have no
+/// such division.
+///
+/// MEASURED on the card (2026-12-06, one gathered contraction 512 times in one launch):
+/// `[704, 2816]` blocks at 8 entries ~0.40 ms (8 cores), as 32 `[704, 704]` blocks ~0.27–0.30 ms.
+pub fn gathered_column_blocks(entries: u32, n: u32, word_bytes: u64) -> Option<u32> {
+    let stick = stick_elems(word_bytes);
+    let cores = <Baked as DeviceGen>::CORES;
+    if entries == 0 || !n.is_multiple_of(stick) {
+        return None;
+    }
+    let sticks = n / stick;
+    (2..=sticks)
+        .filter(|d| {
+            sticks.is_multiple_of(*d) && entries.checked_mul(*d).is_some_and(|c| c <= cores)
+        })
+        .max()
+}
+
+/// ⭐ THE WIDTH A GATHERED CONTRACTION'S `n` IS BOUND AT — of the whole-stick widths at or past
+/// `n`, the one whose [`gathered_column_blocks`] leave the fewest sticks a core (a width with no
+/// blocks is one block), and of those the narrowest. A core streams its block's sticks, so the
+/// slowest core's sticks are the contraction's time; columns past `n` are zero weights, which a
+/// contraction makes inert. An `n` of a prime count of sticks (eleven) that its entries leave cores
+/// idle at binds one stick past it (twelve, in four blocks of three at eight entries).
+///
+/// The search ends at twice `n`'s sticks: the narrowest width of `s` blocks of `p` sticks covering
+/// `n`'s `t` sticks is `s · ⌈t / s⌉ < t + s`, and `s ≤ t` (`s` divides the width's sticks, and
+/// more blocks than `t` would leave a core one stick, which `t` sticks in `t` blocks already does).
+/// `None` for an empty axis or no entries.
+pub fn gathered_column_width(entries: u32, n: u32, word_bytes: u64) -> Option<u32> {
+    let stick = stick_elems(word_bytes);
+    if entries == 0 || n == 0 {
+        return None;
+    }
+    let sticks = n.div_ceil(stick);
+    let per_core = |w: u32| w / gathered_column_blocks(entries, w * stick, word_bytes).unwrap_or(1);
+    (sticks..=2 * sticks)
+        .min_by_key(|&w| (per_core(w), w))
+        .map(|w| w * stick)
+}
+
+/// `logical` elements of `word_bytes` each at whole sticks — the storage an axis occupies.
+/// `None` for an empty axis, which occupies no stick.
+pub fn stick_padded(logical: u32, word_bytes: u64) -> Option<u32> {
+    let stick = stick_elems(word_bytes);
+    (logical > 0).then(|| logical.div_ceil(stick) * stick)
+}
+
 /// The chip this build bakes for, named by its feature — `snt1p0` is Spyre
 /// generation 1, [`Gen1`]. THE ONE SELECTION: a build that names no chip
 /// does not compile (the `compile_error!` beside this), the law senlib-rs
@@ -582,6 +782,27 @@ impl Gen1 {
 }
 
 impl DeviceGen for Gen1 {
+    /// GEN1'S ONE MEASURED INVERSE: the narrow-back over the widen's stagger. Both permutations are
+    /// card measurements of the same 8-byte input-group map in opposite directions — the
+    /// `dl16tofp32` widen a 1-bit right rotation of the group index (probe-8, granite-2b fp8,
+    /// 2026-10-26), the `fp32todl16` narrow the 1-bit left rotation (convert-probe, 2026-11-07,
+    /// element-exact at [256,2048] and [1,2048]) — so a narrow reading a widened buffer writes
+    /// standard order.
+    const ARRANGEMENT_INVERSES: &'static [ArrangementInverse] = &[ArrangementInverse {
+        op: DeviceOp::Fp32ToDl16,
+        undoes: ElementArrangement::Dl16ToFp32,
+        citation: "dl16tofp32 ror (probe-8, 2026-10-26) ∘ fp32todl16 rol (convert-probe, \
+                   2026-11-07): inverse rotations of one group index",
+    }];
+    /// GEN1'S ONE MEASURED KEEPER: the integer cast moves its fp32 input lane for lane — over a
+    /// standard input it writes standard, over the widen's stagger it writes that stagger, both
+    /// element-exact (`convert_lanes_probe`, 2026-12-03, `[2, 64]`).
+    const ARRANGEMENT_KEEPERS: &'static [ArrangementKeeper] = &[ArrangementKeeper {
+        op: DeviceOp::Fp32ToInt32,
+        keeps: ElementArrangement::Dl16ToFp32,
+        citation: "fp32toint32 over dl16tofp32's output (convert_lanes_probe widen_int, \
+                   2026-12-03): the widen's stagger, element-exact",
+    }];
     /// GEN1'S TABLE. Every row cites the gen1 vendor templates (read on the
     /// card pod, 2026-11-07) and line; an op gen1 does not bind is a row
     /// with `dfs: &[]` — stated, never absent.
@@ -636,6 +857,14 @@ impl DeviceGen for Gen1 {
             admitted: &[DdlDf::Fp16, DdlDf::Fp32],
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:41 equal [%type_fp16, %type_fp32]",
+        },
+        DeviceOpRow {
+            op: DeviceOp::Where3,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            arrangement: ElementArrangement::Standard,
+            citation: "broadcast_ops.ddl:36 where3 [%type_fp16, %type_fp32], 3 inputs; :291-296 \
+                   NOTEQUAL(inp1, 0) into the state reg, then SELECT(state, inp2, inp3)",
         },
         // ── unary_parallel.ddl — the one-input family, most rows bound at both
         //    formats (the fp32 rows ride an internal tensor).
@@ -753,6 +982,17 @@ impl DeviceGen for Gen1 {
             citation: "unary_pipeline.ddl:22 log [%type_fp16] (PE+SFP \
                    pipeline) / unary_parallel.ddl:40 log [%type_fp32] \
                    (parallel)",
+        },
+        // The byte move. Its bind states NO type list — it moves bytes at every format — so it is
+        // bound at both float formats the pointwise family states, and admitted at both: a byte
+        // move computes nothing a format could get wrong.
+        DeviceOpRow {
+            op: DeviceOp::Identity,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            arrangement: ElementArrangement::Standard,
+            citation: "unary_parallel.ddl:45 identity [] over %inptensor_shuf -> %outtensor_shuf \
+                   (a byte move at any format; :46 shuffle is its alias)",
         },
         // ── the integer broadcast ops — the MoE lanes chain's own rows (the
         //    i32 mul/add). Bound in fp32 MODE over uint32 tensors, the value
@@ -896,6 +1136,41 @@ impl DeviceGen for Gen1 {
             citation: "summeanmaxexx2.ddl:53 absmax (stick) / :54 absmaxnonstick; \
                    summeanmaxexx2_fp32.ddl:54 / :55",
         },
+        // ── topk.ddl — a scan of a NON-stick axis into `k` slots, descending, a STABLE insertion
+        //    (ties keep the lower index, :217-229), and the by-index keep and mask over a scan's
+        //    output. Bound at fp16 and fp32 (:35-38). The pair is admitted at fp16, the format the
+        //    card measured it at: `torch.topk`'s order, element-exact (`topk_probe`,
+        //    2026-12-03). The by-index pair and fp32 await a card cell of their own
+        //    (the fp32 `log` precedent).
+        DeviceOpRow {
+            op: DeviceOp::TopkIndex,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[DdlDf::Fp16],
+            arrangement: ElementArrangement::Standard,
+            citation: "topk.ddl:35 topkindex [%type_fp16, %type_fp32]; card: topk_probe 2026-12-03",
+        },
+        DeviceOpRow {
+            op: DeviceOp::TopkValue,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[DdlDf::Fp16],
+            arrangement: ElementArrangement::Standard,
+            citation: "topk.ddl:36 topkvalue [%type_fp16, %type_fp32]; card: topk_probe 2026-12-03",
+        },
+        DeviceOpRow {
+            op: DeviceOp::KeepByIndex,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[DdlDf::Fp16],
+            arrangement: ElementArrangement::Standard,
+            citation: "topk.ddl:38 keepbyindex [%type_fp16, %type_fp32]; card: keep_probe \
+                       2026-12-03, fills 0 and -inf element-exact",
+        },
+        DeviceOpRow {
+            op: DeviceOp::MaskByIndex,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[],
+            arrangement: ElementArrangement::Standard,
+            citation: "topk.ddl:37 maskbyindex [%type_fp16, %type_fp32]",
+        },
     ];
 
     /// GEN1'S GEOMETRY. Every constant cites the device's own statement —
@@ -987,6 +1262,17 @@ impl DeviceGen for Gen1 {
     /// at 24 KiB, 16–19% at 32 KiB). A binary op moves three times its output, so 32 KiB of output
     /// is 96 KiB = 32 cores at 3 KiB a core.
     const BYTES_PER_CORE: u64 = 3 * 1024;
+
+    /// HBM_BYTE = 6.6 ps and OP_FIXED = 1.6 µs: measured on the card (2026-12-07, scratchy
+    /// #1583 7481418908), the response blocks' exec cycles at 1.012 GHz over 8 and 24 chained
+    /// copies, two runs each agreeing within 5.2%. One fp16 `identity` op over 32 cores at 64 to 2048
+    /// rows of 2048 and of 2816, in three placements: HBM into a core-local pin, a pin out to HBM,
+    /// and HBM to HBM. The line `OP_FIXED + bytes moved · HBM_BYTE` fitted over all 36 points by
+    /// relative error is 1.6 µs and 6.6 ps a byte, off by 16% RMS and at most 38% (at the smallest
+    /// ops). A byte written costs what a byte read costs: from 2 MiB up, 6.8–6.9 ps written against
+    /// 7.7–7.9 read.
+    const HBM_BYTE: DeviceTime = DeviceTime::from_femtos(6_600);
+    const OP_FIXED: DeviceTime = DeviceTime::from_nanos(1_600);
 
     /// UTIL_FLOOR_CORES = 8: the fewest cores a FLOP-heavy matmul may land on — below it the gemm
     /// streams its weight through a quarter of the machine (the 1.45× sengraph regression the
@@ -1150,9 +1436,55 @@ pub fn output_arrangement<G: DeviceGen>(op: DeviceOp) -> ElementArrangement {
     row::<G>(op).arrangement
 }
 
+/// The arrangement `op`'s output carries on `G` when its input carries `input`: a standard input
+/// is the op's own row ([`output_arrangement`]); a staggered one lands standard where the
+/// generation measured the op to invert it ([`DeviceGen::ARRANGEMENT_INVERSES`]), stays staggered
+/// where it measured the op to keep it ([`DeviceGen::ARRANGEMENT_KEEPERS`]), and is `None` — no
+/// fact the table states — everywhere else.
+pub fn output_arrangement_over<G: DeviceGen>(
+    op: DeviceOp,
+    input: ElementArrangement,
+) -> Option<ElementArrangement> {
+    match input {
+        ElementArrangement::Standard => Some(output_arrangement::<G>(op)),
+        staggered
+            if G::ARRANGEMENT_INVERSES
+                .iter()
+                .any(|r| r.op == op && r.undoes == staggered) =>
+        {
+            Some(ElementArrangement::Standard)
+        }
+        staggered => G::ARRANGEMENT_KEEPERS
+            .iter()
+            .any(|r| r.op == op && r.keeps == staggered)
+            .then_some(staggered),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A gathered contraction's `n` binds at the width its column blocks split over the cores at,
+    /// and that width's split is the one [`gathered_column_blocks`] reads: eleven sticks (704) at
+    /// eight entries bind at 768 in four 3-stick blocks, 44 sticks (2816) as they are in four
+    /// 11-stick blocks; entries that already hold the cores bind at whole sticks alone.
+    #[test]
+    fn a_gathered_width_splits_over_the_cores_at_the_fewest_sticks_a_core() {
+        let w = |entries, n| gathered_column_width(entries, n, 2);
+        assert_eq!(w(8, 704), Some(768));
+        assert_eq!(gathered_column_blocks(8, 768, 2), Some(4));
+        assert_eq!(w(8, 2816), Some(2816));
+        assert_eq!(gathered_column_blocks(8, 2816, 2), Some(4));
+        assert_eq!(w(8, 768), Some(768));
+        assert_eq!(w(32, 704), Some(704));
+        assert_eq!(w(64, 700), Some(704));
+        assert_eq!(w(16, 704), Some(768));
+        assert_eq!(gathered_column_blocks(16, 768, 2), Some(2));
+        assert_eq!(w(8, 64), Some(64));
+        assert_eq!(w(0, 704), None);
+        assert_eq!(w(8, 0), None);
+    }
 
     /// THE LAW THIS TABLE EXISTS FOR: exp is bound fp32 alone in the
     /// pointwise family — the fact the RED-stop has always consulted (and
@@ -1181,17 +1513,33 @@ mod tests {
         );
     }
 
-    /// The fp32 log is the one row (today) where admission NARROWS the bind.
-    /// The inclusion law itself (`admitted ⊆ dfs`, every row, every
-    /// generation) is the trait's own const — a build error — so this test
-    /// states Gen1's POLICY datum alone.
+    /// The (op, format) pairs where admission NARROWS the bind, each pending a
+    /// card cell: the fp32 log, the top-k pair and the by-index keep at fp32 (the
+    /// card measured both at fp16), and the by-index mask at both formats. The inclusion law
+    /// itself (`admitted ⊆ dfs`, every row, every generation) is the trait's own
+    /// const — a build error — so this test states Gen1's POLICY datum alone.
     #[test]
-    fn the_fp32_log_is_the_one_narrowed_admission() {
-        let mut strict = 0;
-        for r in Gen1::DEVICE_OPS {
-            strict += (r.admitted.len() < r.dfs.len()) as usize;
-        }
-        assert_eq!(strict, 1, "the fp32 log is the one narrowed admission");
+    fn the_narrowed_admissions_are_the_ones_pending_a_card_cell() {
+        let narrowed: Vec<(DeviceOp, DdlDf)> = Gen1::DEVICE_OPS
+            .iter()
+            .flat_map(|r| {
+                r.dfs
+                    .iter()
+                    .filter(|df| !r.admitted.contains(df))
+                    .map(move |&df| (r.op, df))
+            })
+            .collect();
+        assert_eq!(
+            narrowed,
+            [
+                (DeviceOp::Log, DdlDf::Fp32),
+                (DeviceOp::TopkIndex, DdlDf::Fp32),
+                (DeviceOp::TopkValue, DdlDf::Fp32),
+                (DeviceOp::KeepByIndex, DdlDf::Fp32),
+                (DeviceOp::MaskByIndex, DdlDf::Fp16),
+                (DeviceOp::MaskByIndex, DdlDf::Fp32),
+            ]
+        );
     }
 
     /// The two-tensor family and the one-input family collapse to f16 as
@@ -1247,6 +1595,35 @@ mod tests {
         assert_eq!(
             output_arrangement::<Gen1>(DeviceOp::Fp32ToDl16),
             ElementArrangement::Standard
+        );
+    }
+
+    /// The narrow back over the widen's stagger lands standard — the measured inverse — the
+    /// integer cast keeps it — the measured keeper — and no other op over a staggered input
+    /// composes to a stated fact: a second widen stays unstated.
+    #[test]
+    fn the_widens_stagger_composes_only_through_measured_rows() {
+        let st = ElementArrangement::Dl16ToFp32;
+        assert_eq!(
+            output_arrangement_over::<Gen1>(DeviceOp::Fp32ToDl16, st),
+            Some(ElementArrangement::Standard)
+        );
+        assert_eq!(
+            output_arrangement_over::<Gen1>(DeviceOp::Dl16ToFp32, st),
+            None
+        );
+        assert_eq!(
+            output_arrangement_over::<Gen1>(DeviceOp::Fp32ToInt32, st),
+            Some(ElementArrangement::Dl16ToFp32)
+        );
+        assert_eq!(
+            output_arrangement_over::<Gen1>(DeviceOp::Int32ToFp32, st),
+            None
+        );
+        // A standard input reads the op's own row.
+        assert_eq!(
+            output_arrangement_over::<Gen1>(DeviceOp::Dl16ToFp32, ElementArrangement::Standard),
+            Some(ElementArrangement::Dl16ToFp32)
         );
     }
 

@@ -881,13 +881,13 @@ impl Semantic {
                     a
                 } else {
                     let t = Type::Tensor(want.clone(), std::rc::Rc::new(ta.scalar().clone()));
-                    self.emit1("tt.broadcast", &[a], t, &[])
+                    self.broadcast_value(a, t)
                 };
                 let nb = if sb == want {
                     b
                 } else {
                     let t = Type::Tensor(want.clone(), std::rc::Rc::new(tb.scalar().clone()));
-                    self.emit1("tt.broadcast", &[b], t, &[])
+                    self.broadcast_value(b, t)
                 };
                 Ok((na, nb))
             }
@@ -935,7 +935,23 @@ impl Semantic {
             return Ok(v);
         }
         let out = Type::Tensor(shape.clone(), std::rc::Rc::new(ty.scalar().clone()));
-        Ok(self.emit1("tt.broadcast", &[v], out, &[]))
+        Ok(self.broadcast_value(v, out))
+    }
+
+    /// `v` broadcast to `out` — the one `tt.broadcast` this front end emits. A broadcast of a SPLAT
+    /// CONSTANT is that constant at the new shape, as MLIR's constant-operand fold makes it and real
+    /// Triton's `make_ir` prints it (`arith.constant dense<…> : tensor<…>`), exactly as [`Self::splat`]
+    /// folds a splat of a constant.
+    fn broadcast_value(&mut self, v: ValueId, out: Type) -> ValueId {
+        if let Some(Attr::DenseSplat(scalar, _)) = self.constant_value_of(v) {
+            return self.emit1(
+                "arith.constant",
+                &[],
+                out.clone(),
+                &[("value", Attr::DenseSplat(scalar, out))],
+            );
+        }
+        self.emit1("tt.broadcast", &[v], out, &[])
     }
 
     // ===------------------------------------------------------------------===//
@@ -1304,9 +1320,12 @@ impl Semantic {
     /// what every compare in this front end produces. The result type is the pair's
     /// type, which is `create_select`'s contract: the condition selects, it does not
     /// widen.
+    /// `tl.where` -> `arith.select`, as `semantic.py`'s `where` (`:1638-1652`): `x` and `y` are
+    /// type-checked together (pointers allowed on both sides, the arithmetic check on), then a
+    /// block condition is broadcast against `x` and `x` against `y` — all three to one shape, which
+    /// any of the three may set — while a scalar condition is broadcast to `x`.
     pub fn select(&mut self, cond: &Val, lhs: &Val, rhs: &Val) -> Result<ValueId> {
-        let (l, r) = self.binary_op_type_checking(lhs, rhs, false, false, false, false)?;
-        let ty = self.ty(l);
+        let (l, r) = self.binary_op_type_checking(lhs, rhs, true, true, true, false)?;
         let c = self.to_tensor(cond)?;
         let cs = self.ty(c).scalar().clone();
         if !cs.is_int() || cs.int_bitwidth() != Some(1) {
@@ -1316,7 +1335,15 @@ impl Semantic {
                 0,
             ));
         }
-        let c = self.broadcast_to(c, &ty.shape_ext())?;
+        let (c, l, r) = if self.ty(c).is_tensor() {
+            let (c, l) = self.broadcast_pair(c, l)?;
+            let (l, r) = self.broadcast_pair(l, r)?;
+            (c, l, r)
+        } else {
+            let (c, _) = self.broadcast_pair(c, l)?;
+            (c, l, r)
+        };
+        let ty = self.ty(l);
         Ok(self.emit1("arith.select", &[c, l, r], ty, &[]))
     }
 

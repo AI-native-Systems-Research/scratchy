@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use crate::pinned::{WorldPinned, world_pinned};
 use crate::runtime::{CardRuntime, HwError, ReadSignal};
-use crate::superdsc_exec::{SegIdx, StepPlaced};
+use crate::superdsc_exec::{OwnSeg, StepPlaced};
 use flex_rs::iommu::PfIommuMapper;
 use flex_rs::pinned_host::Pinned;
 use ktir_superdsc::collective::{PerRank, Rank, Tp};
@@ -115,7 +115,7 @@ impl StepSource<'_> {
 #[derive(Clone, Copy, Debug)]
 pub struct StagedRun<T: Tp> {
     pub(crate) id: bundle::PlaceId,
-    pub(crate) seg: SegIdx,
+    pub(crate) seg: OwnSeg,
     /// The placement's own offset in its segment.
     pub(crate) at: FlitOffset,
     /// Where the run's bytes begin in the slot.

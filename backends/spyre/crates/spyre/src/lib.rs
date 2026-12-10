@@ -45,6 +45,8 @@ pub mod ktir_superdsc_door;
 pub mod lower_subtile_tape_to_ktir;
 pub mod lower_subtile_tape_to_superdsc;
 mod op_abi;
+/// The receive-window cut of every collective of a graph, by its seat in the graph's launch tape.
+pub mod window_cuts;
 // ⚠️ TEMPORARY bake-time instrumentation — strip with its call sites before landing.
 mod pc;
 pub mod superdsc_bake;
@@ -83,6 +85,9 @@ pub mod forward_tape;
 pub mod host_buf;
 pub mod manifest;
 pub mod paged_step;
+pub mod routed_block;
+/// The compiler record a spliced kernel's staged buffers are generated from.
+pub use triton_ktir;
 /// ⭐ THE POOL-PAGES LAW — how many pages of KV pool a card's budget holds: the budget over
 /// the session's residency (fixed bytes plus bytes per page), floored at the model's own
 /// context pages. The ONE formula a pool is sized by.

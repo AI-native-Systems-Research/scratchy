@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! ⭐⭐⭐⭐⭐ RUNG 4 — THE GATHERED MATMUL'S **B** MATERIALIZES, AND THESE ARE ITS PROOFS.
+//! ⭐⭐⭐⭐⭐ RUNG 4 — A GATHERED MATMUL OPERAND MATERIALIZES, AND THESE ARE ITS PROOFS.
 //!
-//! The whole-function door's gather guard refuses a gathered operand on anything but a
-//! `ScalarMul` — fail-closed, because every other assembler would read the table at its base and
-//! ignore the ids: the right shape and the wrong rows, from a clean bake. RUNG 4's exception is a
-//! `linalg.matmul` whose B is the gathered table, and the materialization is
-//! `whole_function::gathered_matmul_materializes`: a KERNEL-less gathered `identity` copy into a
-//! minted intermediate, the matmul reading the intermediate as plain-B `[k, n]`.
+//! Only `ScalarMul` reads a gathered operand in place (its body declares the index); every other
+//! assembler would read the table at its base and ignore the ids — the right shape and the wrong
+//! rows, from a clean bake. So every other reader of a gathered value reads its materialization,
+//! `whole_function::gathered_value_materializes`: a KERNEL-less gathered `identity` copy into a
+//! minted intermediate, the matmul reading the intermediate as a plain operand.
 //!
 //! # WHY THAT SHAPE AND NOT AN INDEX ON THE MATMUL ITSELF
 //!
@@ -28,8 +27,8 @@
 //! * CONTROL (the wrong-rows trap): the copy declares the INDEX operand and points its value
 //!   operand at the TABLE's tid — the two facts whose absence is the silent direct read the guard
 //!   exists to refuse, and the matmul does not name the table at all;
-//! * CONTROL (fail-closed survival): a gather whose table is the matmul's **A** still refuses,
-//!   with the original guard message — the exception did not swallow the fail-closed rule.
+//! * the A SIDE: a gather feeding the matmul's **A** materializes the same way, and the matmul's
+//!   A is the intermediate, not the table — the same address test.
 
 use ktir_core::affine::{AffineExpr, AffineMap};
 use ktir_core::arena::Arena;
@@ -57,16 +56,27 @@ const HEAD: i64 = 64;
 enum GatheredSlot {
     /// The fixture's own shape: the gathered load is the matmul's B (operand 1).
     B,
-    /// The gathered load feeds the matmul's **A** (operand 0), with B a plain load of the table —
-    /// a gather this arm must NOT materialize. The walk's fail-closed refusal owns it.
+    /// The gathered load feeds the matmul's **A** (operand 0): the gathered `[64, 64]` rows times a
+    /// plain `[64, 64]` P. It materializes exactly as B does — a contraction's operand cannot carry
+    /// the gather on either side.
     A,
+}
+
+impl GatheredSlot {
+    /// `(m, P's rows, P's cols)`: B is `[8, 64] · gathered [64, 64]`, A is `gathered [64, 64] ·
+    /// [64, 64]`.
+    fn extents(self) -> (i64, i64, i64) {
+        match self {
+            GatheredSlot::B => (M, M, K),
+            GatheredSlot::A => (K, K, HEAD),
+        }
+    }
 }
 
 /// One rung-4 program with a zero `outs`:
 ///
 /// * `GatheredSlot::B` — `o = matmul(p, gather(v, ids))`, the fixture's own shape;
-/// * `GatheredSlot::A` — `o = matmul(gather(v, ids), p)`, the same gather feeding the A slot with
-///   B a plain load of the table.
+/// * `GatheredSlot::A` — `o = matmul(gather(v, ids), p)`, the same gather feeding the A slot.
 ///
 /// Built from the op kinds `gather_of`, `region_for_operand` and `lower_function` actually read —
 // `construct_memory_view`, `construct_access_tile`, `construct_indirect_access_tile`,
@@ -100,6 +110,7 @@ fn paged_program(slot: GatheredSlot) -> KtirNode {
         GatheredSlot::B => (val_a, prod),
         GatheredSlot::A => (prod, val_a),
     };
+    let (m, p_rows, p_cols) = slot.extents();
 
     // The indirect dim's subscript — `Sym(0) + Dim(0)`, the one form `gather_subscripts` builds
     // and the one `gathers_of` folds into an entry base. Interned before the ops vec because its
@@ -114,11 +125,11 @@ fn paged_program(slot: GatheredSlot) -> KtirNode {
             AttrKey::Value,
             Attr::Int(0),
         ),
-        // P: [8, 64]
+        // P: [8, 64] (B slot) or [64, 64] (A slot)
         shape(
             Operation::new(a, Some(v_a), OpKind::KtdpConstructMemoryView, &[p_p]),
-            M,
-            K,
+            p_rows,
+            p_cols,
         ),
         shape(
             Operation::new(
@@ -127,13 +138,13 @@ fn paged_program(slot: GatheredSlot) -> KtirNode {
                 OpKind::KtdpConstructAccessTile,
                 &[v_a, zero, zero],
             ),
-            M,
-            K,
+            p_rows,
+            p_cols,
         ),
         shape(
             Operation::new(a, Some(val_a), OpKind::KtdpLoad, &[t_a]),
-            M,
-            K,
+            p_rows,
+            p_cols,
         ),
         // V: [128, 64] — the table.
         shape(
@@ -224,10 +235,10 @@ fn paged_program(slot: GatheredSlot) -> KtirNode {
             K,
             HEAD,
         ),
-        // OUT: [8, 64]
+        // OUT: [m, 64]
         shape(
             Operation::new(a, Some(v_o), OpKind::KtdpConstructMemoryView, &[p_out]),
-            M,
+            m,
             HEAD,
         ),
         shape(
@@ -237,13 +248,13 @@ fn paged_program(slot: GatheredSlot) -> KtirNode {
                 OpKind::KtdpConstructAccessTile,
                 &[v_o, zero, zero],
             ),
-            M,
+            m,
             HEAD,
         ),
         // The zero outs.
         shape(
             Operation::new(a, Some(outs), OpKind::TensorEmpty, &[]),
-            M,
+            m,
             HEAD,
         ),
         // THE CONTRACTION — plain-B, NO indexing maps: the gathered rows contracted where they lie.
@@ -254,7 +265,7 @@ fn paged_program(slot: GatheredSlot) -> KtirNode {
                 OpKind::LinalgMatmul,
                 &[a_operand, b_operand, outs],
             ),
-            M,
+            m,
             HEAD,
         ),
         Operation::new(a, None, OpKind::KtdpStore, &[matmul, t_o]),
@@ -301,12 +312,13 @@ fn layout_for(k: &KtirNode) -> BundleLayout {
     for (i, b) in k.bindings.iter().enumerate() {
         let tid = b.get();
         l.ids.borrow_mut().insert(act_name(tid), PlaceId::Act(tid));
-        // Bytes per parameter: P [8,64] f16, V [128,64] f16, ids [64] i32, OUT [8,64] f16.
+        // Bytes per parameter, at the larger slot's extents: P [64,64] f16, V [128,64] f16,
+        // ids [64] i32, OUT [64,64] f16.
         let bytes: u64 = match i {
-            0 => (M as u64) * (K as u64) * 2,
+            0 => (K as u64) * (HEAD as u64) * 2,
             1 => (V as u64) * (HEAD as u64) * 2,
             2 => (K as u64) * 4,
-            _ => (M as u64) * (HEAD as u64) * 2,
+            _ => (K as u64) * (HEAD as u64) * 2,
         };
         l.placements.insert(
             tid,
@@ -466,25 +478,38 @@ fn the_gathered_matmul_emits_the_copy_then_the_matmul() {
     );
 }
 
-/// ⛔ CONTROL — A GATHER THAT FEEDS THE MATMUL'S **A** STILL REFUSES, with the fail-closed guard's
-/// own message. The exception must not have swallowed the rule.
+/// ⭐⭐ A GATHER THAT FEEDS THE MATMUL'S **A** MATERIALIZES THE SAME WAY, and the matmul's A is the
+/// intermediate — never the table read at its base, the wrong-rows trap. Proven by the same address
+/// test as the B side.
 ///
-/// ⭐ THE CONTROL'S OWN TRAP, WHICH THE FIRST DRAFT FELL INTO: the first control swapped the
-/// TABLE the gather reads while leaving the gathered load in the matmul's B slot — which is a
-/// DIFFERENT (and perfectly lowerable) program, `p @ gather(p, ids)`, and the door materialized
-/// it correctly. The control that isolates the guard swaps the SLOT: same table, same ids, same
-/// extents, the gathered value at operand 0 and a plain load at operand 1. That is also exactly
-/// the shape a TID-comparing guard would have mis-lowered (both operands are `[64, 64]` at
-/// K=64=HEAD_DIM, attention's own square), which is why the emission checks VALUE IDENTITY
-/// (`in_values[1] == gathered_result`) and not tids.
+/// The swap is by SLOT, same table and ids: both operands are `[64, 64]`, attention's own square,
+/// so a TID join would mis-lower it — which is why the walk joins by VALUE IDENTITY.
 #[test]
-fn a_gather_over_the_matmuls_a_is_still_refused_by_the_guard() {
-    let e = match emitted(&paged_program(GatheredSlot::A)) {
-        Err(e) => e,
-        Ok(_) => panic!("a gather over A is not the matmul's B -- the door must refuse it"),
-    };
-    assert!(
-        e.contains("declares an index operand only for `Program::ScalarMul`"),
-        "the ORIGINAL fail-closed refusal must fire -- got {e}"
+fn a_gather_over_the_matmuls_a_materializes_and_the_matmul_reads_the_copy() {
+    let ops = emitted(&paged_program(GatheredSlot::A))
+        .expect("a gathered A lowers through the whole-function door");
+    assert_eq!(
+        ops.len(),
+        3,
+        "two materialized copy legs, then the contraction -- got {:?}",
+        ops.iter().map(|o| o.op_name.clone()).collect::<Vec<_>>()
+    );
+    for copy in &ops[..2] {
+        assert_eq!(
+            value_tensor_address(copy),
+            Some(TABLE_ADDR),
+            "each copy leg gathers from the table at {TABLE_ADDR:#x}: {:?}",
+            copy.op_name
+        );
+    }
+    // ⭐ THE TRAP, ON THE A SIDE: the matmul's INPUT (A) is the intermediate, not the table. A
+    // descriptor over the table at its base would put INPUT at `TABLE_ADDR`.
+    let a_addr = alloc_address(&ops[2], "INPUT");
+    assert!(a_addr.is_some(), "the matmul declares an INPUT (A) operand");
+    assert_ne!(
+        a_addr,
+        Some(TABLE_ADDR),
+        "the matmul's A is at {a_addr:#?}, NOT the table's {TABLE_ADDR:#x} -- an A at the table's \
+         address is the direct-read trap (right shape, wrong rows)"
     );
 }

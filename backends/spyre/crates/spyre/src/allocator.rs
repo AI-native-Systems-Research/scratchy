@@ -355,6 +355,17 @@ impl DeviceAllocator for SpyreAllocator {
         self.allocs.push(HostBytes::Owned(buf));
         Ok(ptr)
     }
+
+    /// ⭐ THE SAME OWNED HOST BUFFER [`alloc_and_copy_host`](Self::alloc_and_copy_host) copies
+    /// into, handed to the caller to write: this allocator's "device memory" is host bytes that
+    /// staging walks, so a loader that builds a tensor on the host (a split, a repack) writes it
+    /// here once instead of into a second buffer that is then copied.
+    unsafe fn alloc_host_writable(&mut self, bytes: usize) -> Result<Option<*mut u8>> {
+        let mut buf = vec![0u8; bytes];
+        let ptr = buf.as_mut_ptr();
+        self.allocs.push(HostBytes::Owned(buf));
+        Ok(Some(ptr))
+    }
 }
 
 impl Drop for SpyreAllocator {

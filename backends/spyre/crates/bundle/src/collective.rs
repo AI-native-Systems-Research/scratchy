@@ -150,7 +150,7 @@ pub enum SendUnplaced {
 pub fn baked_window<T: Tp>(
     layout: &crate::BundleLayout<'_>,
 ) -> Result<Option<RecvWindow<T>>, SendUnplaced> {
-    let tid = |cut: usize, from: Rank<T>| WindowCut::of_collective(cut).block_tid(from);
+    let tid = |cut: usize, from: Rank<T>| WindowCut::ALL[cut].block_tid(from);
     if !T::SHARDED {
         return Ok(None);
     }
@@ -350,7 +350,7 @@ mod tests {
             operand: crate::PlaceId::Act(7),
             fragment: frag(),
             plays_at: me,
-            cut: WindowCut::of_collective(cut),
+            cut: WindowCut::ALL[cut],
             exchange: Exchange::EveryPeer,
         }
     }
@@ -467,7 +467,7 @@ mod tests {
             .enumerate()
             .map(|(i, (c, r))| {
                 placed(
-                    crate::PlaceId::Act(WindowCut::of_collective(c).block_tid(r)),
+                    crate::PlaceId::Act(WindowCut::ALL[c].block_tid(r)),
                     WINDOW_SEGMENT,
                     (1 << 20) + i as u64 * block,
                     block,
@@ -499,8 +499,7 @@ mod tests {
             let operand = placed(crate::PlaceId::Act(7), 0, 8192, 4 * 256 * 2);
             let places = layout(with(window_of::<T>(block), operand));
             for me in ranks::<T>() {
-                for k in 0..WINDOW_CUTS {
-                    let cut = WindowCut::of_collective(k);
+                for (k, cut) in WindowCut::ALL.into_iter().enumerate() {
                     let consume = TpConsume {
                         fragment,
                         ..consume_at(me, k)
@@ -554,7 +553,7 @@ mod tests {
             operand: crate::PlaceId::Act(7),
             fragment: f,
             plays_at: me,
-            cut: WindowCut::of_collective(0),
+            cut: WindowCut::ALL[0],
             exchange: Exchange::Scatter { block },
         };
         let send = TpSend::resolve(&places, consume).unwrap();
@@ -562,10 +561,7 @@ mod tests {
             let m: Vec<TpMessage<W4>> = send.messages(p).collect();
             assert_eq!(m.len(), 1, "one message per peer");
             assert_eq!(m[0].source_offset, 4096 + u64::from(p.get()) * (1 << 20));
-            assert_eq!(
-                m[0].slot,
-                LandingSlot::of(WindowCut::of_collective(0), 0).unwrap()
-            );
+            assert_eq!(m[0].slot, LandingSlot::of(WindowCut::ALL[0], 0).unwrap());
         }
     }
 
@@ -588,10 +584,9 @@ mod tests {
         );
     }
 
-    /// Consecutive collectives alternate cuts, and each one's send lands in its own; the forward's
-    /// third collective is back in the first's cut.
+    /// Each collective's send lands in its own cut's block of the window.
     #[test]
-    fn consecutive_collectives_send_into_alternate_cuts() {
+    fn a_collectives_send_lands_in_its_own_cut() {
         type W4 = TpWorld<4>;
         let me = Rank::<W4>::of::<0>();
         let block = WireBytes::CAP.get();
@@ -609,10 +604,13 @@ mod tests {
             .map(|s| (s.group, s.send.window_offset))
             .collect();
         let cut = 4 * block;
-        assert_eq!(landed, [(0, 1 << 20), (2, (1 << 20) + cut), (3, 1 << 20)]);
-        assert_eq!(WindowCut::baked(1), WindowCut::of_collective(1));
         assert_eq!(
-            WindowCut::of_collective(1).block_tid(me),
+            landed,
+            [(0, 1 << 20), (2, (1 << 20) + cut), (3, (1 << 20) + 2 * cut)]
+        );
+        assert_eq!(WindowCut::baked(1), WindowCut::ALL[1]);
+        assert_eq!(
+            WindowCut::ALL[1].block_tid(me),
             ktir_superdsc::reserved_tids::tp_recv_block_tid(1, 0)
         );
     }
@@ -624,7 +622,7 @@ mod tests {
     fn a_wide_send_is_a_run_of_messages_at_matching_offsets() {
         type W2 = TpWorld<2>;
         let cap = WireBytes::CAP.get();
-        let cut = WindowCut::of_collective(1);
+        let cut = WindowCut::ALL[1];
         let send = TpSend::<W2> {
             consume: consume_at(Rank::<W2>::of::<0>(), 1),
             source_segment: 0,

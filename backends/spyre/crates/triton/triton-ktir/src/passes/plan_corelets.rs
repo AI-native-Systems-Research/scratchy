@@ -305,17 +305,14 @@ fn plan_loop(module: &mut Module, path: &OpPath) -> Result<()> {
 
 /// Is `op` an elementwise TILE compute op the `split` pattern handles?
 ///
-/// Classified by dialect so the set is not a brittle allowlist, but the op must
-/// PRODUCE A SHAPED RESULT. Loop-index and address arithmetic live in the same
-/// dialects but operate on scalars -- they are data-movement plumbing, not compute.
-/// Without the shaped-result gate a pure data-movement region is misclassified
-/// `split` and gets a bogus plan instead of a clean RED-stop.
+/// Classified by dialect ([`OpKind::is_elementwise`]) so the set is not a brittle
+/// allowlist, but the op must PRODUCE A SHAPED RESULT. Loop-index and address
+/// arithmetic live in the same dialects but operate on scalars -- they are
+/// data-movement plumbing, not compute. Without the shaped-result gate a pure
+/// data-movement region is misclassified `split` and gets a bogus plan instead of a
+/// clean RED-stop.
 fn is_elementwise_compute(op: &Op) -> bool {
-    let s = op.kind.spelling();
-    if !(s.starts_with("arith.") || s.starts_with("math.")) {
-        return false;
-    }
-    op.result_types.iter().any(|t| t.dims().is_some())
+    op.kind.is_elementwise() && op.result_types.iter().any(|t| t.dims().is_some())
 }
 
 /// Does every reduction in this body reduce along its operand's LAST axis?

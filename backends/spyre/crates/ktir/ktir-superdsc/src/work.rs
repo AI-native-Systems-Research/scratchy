@@ -15,6 +15,7 @@ use crate::device_gen::DeviceGen;
 use crate::superdsc_opspec::{CoreBudget, DataFormat, Df, Fp16, ItDim, WorkPlan};
 use crate::wire::Dim;
 use crate::work_split::Splits;
+use std::num::NonZeroU32;
 
 /// Corelets per compute tile — READ from the baked generation's table
 /// (`<Baked as DeviceGen>::CORELETS`, the vendor's own default, under its
@@ -196,27 +197,36 @@ impl CoreSplit {
     }
 
     /// The PURE planning math (no env, no I/O): distribute up to `cap` cores over `[rows, cols]`,
-    /// splitting the larger output extent first. Kani-provable — the only loop (`core_split`) is
-    /// bounded by the concrete `cap`. `plan` = this with the env-derived cap.
+    /// one output extent split first and the other over the cores left. The split is the order that
+    /// occupies more cores, the larger extent first when both occupy as many: 35 rows split first
+    /// take 7 cores and leave 4, which 11 sticks do not divide, where the 11 sticks first take 11.
+    /// Kani-provable — the only loop (`core_split`) is bounded by the concrete `cap`. `plan` = this
+    /// with the env-derived cap.
     pub fn plan_capped(rows: u32, cols: u32, cap: u32) -> CoreSplit {
         let sc = stick_count(cols);
-        let (first_is_rows, big, small) = if rows >= sc {
-            (true, rows, sc)
-        } else {
-            (false, sc, rows)
+        let rows_first = {
+            let row_cores = core_split(rows, cap);
+            CoreSplit {
+                row_cores,
+                stick_cores: core_split(sc, (cap / row_cores).max(1)),
+            }
         };
-        let big_split = core_split(big, cap);
-        let small_split = core_split(small, (cap / big_split).max(1));
-        if first_is_rows {
+        let sticks_first = {
+            let stick_cores = core_split(sc, cap);
             CoreSplit {
-                row_cores: big_split,
-                stick_cores: small_split,
+                row_cores: core_split(rows, (cap / stick_cores).max(1)),
+                stick_cores,
             }
+        };
+        let (larger, other) = if rows >= sc {
+            (rows_first, sticks_first)
         } else {
-            CoreSplit {
-                row_cores: small_split,
-                stick_cores: big_split,
-            }
+            (sticks_first, rows_first)
+        };
+        if other.ncores() > larger.ncores() {
+            other
+        } else {
+            larger
         }
     }
 
@@ -448,16 +458,13 @@ impl DeviceWidth {
     /// `n_dev = n` would hit. `UTIL_FLOOR_CORES` is the floor both the drop test and guard #11
     /// use — named once, not three hard-coded `8`s.
     pub fn for_matmul(m: u32, logical_n: u32, k: u32, windowed: bool) -> DeviceWidth {
-        if windowed {
-            let n64 = logical_n.next_multiple_of(FP16_ELEMS_PER_STICK);
-            if n64 > logical_n
-                && CoreSplit::plan(m, logical_n).ncores()
-                    >= crate::device_gen::BUILD_UTIL_FLOOR_CORES
-            {
-                // The logical width already meets the util floor the bump was buying — and its
-                // stick rounding is kept by returning `n64`, not `logical_n`.
-                return DeviceWidth(n64);
-            }
+        if windowed
+            && CoreSplit::plan(m, logical_n).ncores() >= crate::device_gen::BUILD_UTIL_FLOOR_CORES
+        {
+            // The logical width already meets the util floor the bump was buying — whole sticks
+            // or not: a window whose width is whole sticks has no padded columns behind it either
+            // (a bank's tile is followed by the next tile). The stick rounding is kept.
+            return DeviceWidth(logical_n.next_multiple_of(FP16_ELEMS_PER_STICK));
         }
         DeviceWidth::for_output(m, logical_n, k)
     }
@@ -498,6 +505,27 @@ impl DeviceWidth {
     /// one-stick sweep to 8 sticks (2048 B/row) for no device reason at all.
     pub fn for_convert(logical_cols: u32) -> DeviceWidth {
         DeviceWidth(logical_cols.next_multiple_of(FP16_ELEMS_PER_STICK))
+    }
+
+    /// The device width a POINTWISE op sweeps a `[·, logical_cols]` row of format `df` at — whole
+    /// [`Self::pointwise_unit`]s. A row narrower than one walks the whole unit, the lanes past it
+    /// pad nobody reads; the buffers it addresses are reserved at the same width.
+    pub fn for_pointwise_row(logical_cols: u32, df: Df) -> DeviceWidth {
+        DeviceWidth(logical_cols.next_multiple_of(Self::pointwise_unit(df)))
+    }
+
+    /// The unit a FLOAT pointwise sweep of format `df` comes in: whole sticks of `df`, and whole
+    /// 64-element widths — the dxp scheduler takes no sub-stick tile (`L3DlOpsScheduler:1040`)
+    /// and the door's float tile basis is the 64-element stick. For fp16 they are one stick;
+    /// fp32's 32-element stick takes two; fp8's 128-element stick is already whole widths. (The
+    /// int32 ops sweep their own 32-element stick and do not read this.)
+    pub const fn pointwise_unit(df: Df) -> u32 {
+        let stick = df.elems_per_stick();
+        if stick > FP16_ELEMS_PER_STICK {
+            stick
+        } else {
+            FP16_ELEMS_PER_STICK
+        }
     }
 
     pub fn get(self) -> u32 {
@@ -609,6 +637,99 @@ pub enum EwDivision {
     /// statement: the op takes it only while its program is lowered under a plan that takes the
     /// offers ([`crate::placement::BundleLayout::ew_writer`]), and the law's division otherwise.
     Writer(WriterSplit),
+    /// ⭐ A GROUPED TRIP'S DIVISION — the scratchpad plan's [`crate::placement::WalkDivision::Batches`]
+    /// past one run a batch: an op over the trip's `batches` batches of `rows` rows states them
+    /// ([`batch_fold`]), split by batch and each batch's rows into `chunks` runs ([`batch_rows`]),
+    /// numbered as the walk's batched contractions number them
+    /// ([`crate::work_split::WorkSplit::slice_of`] over the same `{x, mb}`), so a core holds the same
+    /// rows of every value of the trip.
+    Batches {
+        batches: u32,
+        rows: u32,
+        chunks: NonZeroU32,
+    },
+}
+
+/// ⭐ AN OP'S ROWS STATED AS A TRIP'S BATCHES — `tile_op`'s `mb` rows restated as `batches` batches
+/// of `rows` rows, `x` ahead of `mb`: the `[x, mb]` frame a batched contraction iterates over the
+/// flat `[b·m, stick]` value a walk's rank-3 values live in
+/// ([`crate::superdsc_opspec::ViewFrame::FoldedRows`]), stated by an elementwise op over the same
+/// bytes so that one [`crate::work_split::WorkSplit::slice_of`] numbers both ops' cores. `None` where
+/// its rows are not the trip's batches: `mb` other than `batches · rows`, or an op that already states
+/// an `x` or a `y` past one (its rows are not one flat run of rows).
+pub fn batch_fold(
+    batches: u32,
+    rows: u32,
+    tile_op: &crate::ir::island::tile_op::TileOp,
+) -> Option<crate::ir::island::tile_op::TileOp> {
+    let dims = tile_op.dims.as_slice();
+    if dims
+        .iter()
+        .any(|d| d.dim == Dim::X || (d.dim == Dim::Y && d.size.get() > 1))
+    {
+        return None;
+    }
+    let mb = dims.iter().find(|d| d.dim == Dim::Mb)?;
+    if batches < 2 || mb.size.get() != batches * rows {
+        return None;
+    }
+    let mut folded: Vec<ItDim> = Vec::with_capacity(dims.len() + 1);
+    for d in dims {
+        if d.dim == Dim::Mb {
+            folded.push(ItDim {
+                dim: Dim::X,
+                size: crate::extent::Extent::lit(batches),
+                is_reduction: false,
+                is_stick: false,
+                df: d.df,
+            });
+            folded.push(ItDim {
+                size: crate::extent::Extent::lit(rows),
+                ..*d
+            });
+        } else {
+            folded.push(*d);
+        }
+    }
+    Some(crate::ir::island::tile_op::TileOp {
+        dims: crate::superdsc_opspec::OpDims::of(&folded),
+        ..*tile_op
+    })
+}
+
+/// ⭐ A GROUPED TRIP'S SPLIT — the one law every op of the trip divides by: `x` by batch, as many
+/// core groups as divide the batches over the cores the runs leave ([`core_split`]), and each
+/// batch's `mb` rows into `chunks` runs. The batched contraction (`matmul_opspec_x_batched`) and the
+/// elementwise ops ([`batch_rows`]) both take their split from here, so one
+/// [`crate::work_split::WorkSplit::slice_of`] numbers every op's cores.
+pub const fn batch_splits(batches: u32, chunks: NonZeroU32, max_cores: u32) -> Splits {
+    Splits::NONE
+        .with(Dim::X, core_split(batches, max_cores / chunks.get()))
+        .with(Dim::Mb, chunks.get())
+}
+
+/// The row runs a batch's rows take when `batches` batches divide over `max_cores` cores one batch a
+/// core group ([`batch_splits`]): the cores each batch's group holds — `None` over no cores.
+pub const fn batch_row_runs(batches: u32, max_cores: u32) -> Option<NonZeroU32> {
+    NonZeroU32::new(max_cores / core_split(batches, max_cores))
+}
+
+/// [`EwDivision::Batches`]: an op stating the trip's batches ([`batch_fold`]) splits by
+/// [`batch_splits`]; an op whose rows are not the trip's batches divides into the same count of row
+/// groups ([`row_groups`]).
+pub const fn batch_rows(
+    dims: &[ItDim],
+    max_cores: u32,
+    batches: u32,
+    rows: u32,
+    chunks: NonZeroU32,
+) -> Splits {
+    match (row_dim(dims, Dim::X), row_dim(dims, Dim::Mb)) {
+        (Some(x), Some(mb)) if x.size.get() == batches && mb.size.get() == rows => {
+            batch_splits(batches, chunks, max_cores)
+        }
+        _ => row_groups(dims, max_cores, batches * chunks.get()),
+    }
 }
 
 /// ⭐ A WRITER'S SPLIT A READER CAN TAKE — the cuts of an op's [`WorkPlan`] when they cut none of its
@@ -702,7 +823,7 @@ impl EwDivision {
             | EwDivision::RowsFirst
             | EwDivision::SticksFirst
             | EwDivision::Writer(_) => CoreBudget::for_bytes(op.operand_bytes()),
-            EwDivision::Groups(_) => CoreBudget::whole(),
+            EwDivision::Groups(_) | EwDivision::Batches { .. } => CoreBudget::whole(),
         }
     }
 
@@ -739,6 +860,11 @@ impl EwDivision {
             EwDivision::SticksFirst => distribute_cores_sticks_first(dims, max_cores),
             EwDivision::Groups(n) => row_groups(dims, max_cores, n),
             EwDivision::Writer(w) => w.splits(),
+            EwDivision::Batches {
+                batches,
+                rows,
+                chunks,
+            } => batch_rows(dims, max_cores, batches, rows, chunks),
         }
     }
 }
@@ -877,6 +1003,44 @@ const _: () = assert!(core_split(320, 32) == 32 && core_split(200, 32) == 25);
 const _: () = assert!(core_split(1, 32) == 1 && core_split(0, 32) == 1);
 const _: () = assert!(matches!(one_row_core_fill(200, 64, 32), (8, 4)));
 const _: () = assert!(matches!(index_core_split(64, 32, 32), Some(32)));
+
+#[cfg(test)]
+mod core_plan_tests {
+    use super::CoreSplit;
+
+    /// The order that occupies more cores: 35 rows first take 7 and leave 4, which 11 sticks do
+    /// not divide; the 11 sticks first take 11.
+    #[test]
+    fn the_split_order_is_the_one_that_occupies_more_cores() {
+        let sp = CoreSplit::plan_capped(35, 704, 32);
+        assert_eq!((sp.row_cores, sp.stick_cores), (1, 11));
+    }
+
+    /// A windowed weight whose width is whole sticks keeps that width when its logical split
+    /// already meets the util floor — no columns stand behind a window to pad into — and takes
+    /// the bump when it does not.
+    #[test]
+    fn a_whole_stick_window_keeps_its_width_when_the_floor_is_met() {
+        use super::DeviceWidth;
+        assert_eq!(DeviceWidth::for_matmul(25, 384, 2816, true).get(), 384);
+        assert_eq!(DeviceWidth::for_matmul(32, 384, 2816, true).get(), 384);
+        // One row over six sticks splits onto six cores, under the floor: the bump stands.
+        assert_eq!(
+            DeviceWidth::for_matmul(1, 384, 2816, true).get(),
+            DeviceWidth::for_output(1, 384, 2816).get()
+        );
+        assert!(DeviceWidth::for_output(1, 384, 2816).get() > 384);
+    }
+
+    /// Both orders occupying as many cores, the larger extent splits first.
+    #[test]
+    fn a_tie_splits_the_larger_extent_first() {
+        let sp = CoreSplit::plan_capped(64, 64, 32);
+        assert_eq!((sp.row_cores, sp.stick_cores), (32, 1));
+        let sp = CoreSplit::plan_capped(4, 4096, 32);
+        assert_eq!((sp.row_cores, sp.stick_cores), (1, 32));
+    }
+}
 
 #[cfg(test)]
 mod gather_split_tests {

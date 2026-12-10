@@ -115,6 +115,37 @@ pub struct Lowered {
     /// one position's window of a grid-partitioned parameter. [`execute`] stages them from
     /// the parameters' bindings and merges stored windows back.
     pub clones: Vec<PartitionClone>,
+    /// The buffers the compiler appended after the kernel's own parameters (and before the
+    /// clones), `triton_ktir::ir::Module::compiler_buffers`. [`execute`] binds each from its record
+    /// ([`bound_compiler_buffer`]).
+    pub compiler_buffers: Vec<triton_ktir::ir::CompilerBuffer>,
+}
+
+/// A compiler buffer as the emulator binds it — its bytes, shape and dtype — read off its one
+/// record (`BufferContents::initial`). Every binder of a lowered kernel takes this.
+pub fn bound_compiler_buffer(
+    b: &triton_ktir::ir::CompilerBuffer,
+) -> (Vec<u8>, Vec<usize>, ktir_core::dtypes::DType) {
+    use ktir_core::dtypes::DType;
+    use triton_ktir::ir::{FloatElem, Initial};
+    match b.contents().initial() {
+        Initial::I32 { shape, values } => (
+            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            shape,
+            DType::I32,
+        ),
+        Initial::Float {
+            shape,
+            elem,
+            values,
+        } => {
+            let dtype = match elem {
+                FloatElem::F16 => DType::F16,
+                FloatElem::F32 => DType::F32,
+            };
+            (ktir_core::codec::encode(&values, dtype), shape, dtype)
+        }
+    }
 }
 
 /// `.py` SOURCE to their `IRFunction`. Every leg is a value; nothing reads a golden.
@@ -156,6 +187,7 @@ pub fn lower(config: &str) -> Result<Lowered> {
         spec,
         grid,
         clones,
+        compiler_buffers: m.compiler_buffers.clone(),
     })
 }
 
@@ -359,16 +391,21 @@ impl Run {
 /// [`refold_matmul_accumulators`].) `bindings` names the kernel's parameters only.
 pub fn execute(l: &Lowered, bindings: &[Binding]) -> Result<Run> {
     let all: Vec<Ssa> = l.func.arguments.iter().map(|(s, _)| *s).collect();
-    let n_params = all.len().checked_sub(l.clones.len()).ok_or_else(|| {
+    let appended = l.clones.len() + l.compiler_buffers.len();
+    let n_params = all.len().checked_sub(appended).ok_or_else(|| {
         refuse(
             "bind",
             format!(
-                "the clone manifest names {} clone(s) but the function takes only {} argument(s)",
+                "the compiler appended {} buffer(s) and the clone manifest names {} clone(s), but \
+                 the function takes only {} argument(s)",
+                l.compiler_buffers.len(),
                 l.clones.len(),
                 all.len()
             ),
         )
     })?;
+    // The kernel's own parameters, then the compiler's buffers, then the clones.
+    let n_before_clones = n_params + l.compiler_buffers.len();
     let params = &all[..n_params];
     if params.len() != bindings.len() {
         return Err(refuse(
@@ -384,12 +421,12 @@ pub fn execute(l: &Lowered, bindings: &[Binding]) -> Result<Run> {
         ));
     }
     for (i, c) in l.clones.iter().enumerate() {
-        if c.clone_arg != n_params + i || c.param_arg >= n_params {
+        if c.clone_arg != n_before_clones + i || c.param_arg >= n_params {
             return Err(refuse(
                 "bind",
                 format!(
                     "clone {i} of the manifest is {c:?}, but the clones must be arguments \
-                     {n_params}.. in order, each cloning one of the {n_params} parameters"
+                     {n_before_clones}.. in order, each cloning one of the {n_params} parameters"
                 ),
             ));
         }
@@ -418,6 +455,13 @@ pub fn execute(l: &Lowered, bindings: &[Binding]) -> Result<Run> {
                 dtype: b.dtype,
             },
         ));
+    }
+    for (ssa, b) in all[n_params..n_before_clones]
+        .iter()
+        .zip(&l.compiler_buffers)
+    {
+        let (data, shape, dtype) = bound_compiler_buffer(b);
+        args.push((*ssa, Arg::TensorBytes { data, shape, dtype }));
     }
     for c in &l.clones {
         let b = &bindings[c.param_arg];

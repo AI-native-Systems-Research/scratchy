@@ -175,7 +175,6 @@ fn fptosi_island(module: &Module) -> HashSet<Ssa> {
         // The COMPARISON walk: an op with a protected result that READS an i1 takes
         // that i1's comparison's f32 operands into the island (and back into the
         // value walk above, so the sweep covers everything they in turn read).
-        // `arith.cmpf` rides `Other` for the same reason `fptosi` does.
         let mut grew = false;
         for op in module.ops_deep() {
             if !op.results.iter().any(|r| protected.contains(r)) {
@@ -188,7 +187,7 @@ fn fptosi_island(module: &Module) -> HashSet<Ssa> {
                 let Some(cmp) = index.def_of(*u) else {
                     continue;
                 };
-                if !matches!(&cmp.kind, OpKind::Other(s) if s == "arith.cmpf") {
+                if cmp.kind != OpKind::ArithCmpf {
                     continue;
                 }
                 for c in &cmp.operands {
@@ -234,6 +233,22 @@ fn is_descriptor_or_ktdp_op(op: &Op) -> bool {
 }
 
 /// --- Step 1: remove `arith.extf` (f16 -> f32).
+/// ⛔ THE VALUES A PINNED OP READS. Step 2 never retypes an op with a protected operand or result
+/// (the island's own pin), so such an op stays f32 — and an operand narrowed under it would leave an
+/// f32 op reading f16. Every value a pinned op reads keeps its f32: step 1 keeps its widen, and step
+/// 2 does not retype its producer.
+fn read_by_pinned(module: &Module, protected: &HashSet<Ssa>) -> HashSet<Ssa> {
+    module
+        .ops_deep()
+        .into_iter()
+        .filter(|o| {
+            o.operands.iter().any(|v| protected.contains(v))
+                || o.results.iter().any(|r| protected.contains(r))
+        })
+        .flat_map(|o| o.operands.iter().copied())
+        .collect()
+}
+
 fn step_1_remove_extf(module: &mut Module, protected: &HashSet<Ssa>) {
     // ONE `find` with the WHOLE predicate -- collected for EVERY extf, not one per
     // loop trip: the `while find` shape re-walked the whole module (and re-ran the
@@ -242,6 +257,7 @@ fn step_1_remove_extf(module: &mut Module, protected: &HashSet<Ssa>) {
     // every surviving path stays valid and each rewrite sees the same module the
     // per-trip scan did: `replace_all_uses` only touches operands, never paths.
     let index = module.def_index();
+    let read_by_pinned = read_by_pinned(module, protected);
     let victims: Vec<OpPath> = walk::paths(module)
         .into_iter()
         .filter(|p| {
@@ -251,7 +267,7 @@ fn step_1_remove_extf(module: &mut Module, protected: &HashSet<Ssa>) {
             }
             // A protected extf is the HEAD of an exactness island (its result reaches
             // an `arith.fptosi`); removing it would splice f16 into the island.
-            if protected.contains(&op.results[0]) {
+            if protected.contains(&op.results[0]) || read_by_pinned.contains(&op.results[0]) {
                 return false;
             }
             let in_elem = op
@@ -290,6 +306,7 @@ fn step_2_collapse_island(module: &mut Module, protected: &HashSet<Ssa>) {
         // Types only change in the APPLY phase below, so a snapshot taken at the
         // top of each round sees exactly what the old per-call scan saw.
         let index = module.def_index();
+        let read_by_pinned = read_by_pinned(module, protected);
         let mut retype: Vec<OpPath> = Vec::new();
         for path in walk::paths(module) {
             let op = walk::at(module, &path).expect("path");
@@ -318,7 +335,10 @@ fn step_2_collapse_island(module: &mut Module, protected: &HashSet<Ssa>) {
             // the DOOR reads that type to pick the convert -- an f16-typed extf cannot
             // be lowered as the f32 widen it is. The head keeps its widen type.
             if op.operands.iter().any(|v| protected.contains(v))
-                || op.results.iter().any(|r| protected.contains(r))
+                || op
+                    .results
+                    .iter()
+                    .any(|r| protected.contains(r) || read_by_pinned.contains(r))
             {
                 continue;
             }
@@ -550,6 +570,30 @@ fn red_stop_on_genuine_f32<G: ddl_binds::DeviceGen>(
                     }
                     _ => {}
                 }
+                // ⭐ A CONSTANT COMPUTES NOTHING: its value is data at its readers' format. An f32
+                // constant whose every reader is an op the card admits at fp32 (or one that moves
+                // data) is that data, never a device ask of its own; a constant any other op reads
+                // keeps the refusal below.
+                if op.kind == OpKind::ArithConstant
+                    && let Some(&res) = op.results.get(i)
+                {
+                    let readers: Vec<_> = module
+                        .ops_deep()
+                        .into_iter()
+                        .filter(|u| u.operands.contains(&res))
+                        .collect();
+                    let all_f32 = !readers.is_empty()
+                        && readers.iter().all(|u| match device_form(u, &index) {
+                            Some(DeviceForm::Op(key)) => {
+                                ddl_binds::admits::<G>(key, ddl_binds::DdlDf::Fp32)
+                            }
+                            Some(DeviceForm::MovesData) => true,
+                            _ => false,
+                        });
+                    if all_f32 {
+                        continue;
+                    }
+                }
                 return Err(Refusal::new(
                     PASS,
                     format!(
@@ -560,8 +604,17 @@ fn red_stop_on_genuine_f32<G: ddl_binds::DeviceGen>(
                          unary_parallel.ddl:40 but not admitted — owner decision, \
                          pending a card cell). Refusing to silently degrade it to f16 \
                          (SP-E2-03 RED-stop: f32 of an fp32-unbound op is an owner \
-                         decision, not a pass code-around). The op is '{}'.",
-                        op.kind.spelling()
+                         decision, not a pass code-around). The op is '{}'. Its result is \
+                         {t:?}, read by {:?}.",
+                        op.kind.spelling(),
+                        op.results.get(i).map(|res| {
+                            module
+                                .ops_deep()
+                                .into_iter()
+                                .filter(|u| u.operands.contains(res))
+                                .map(|u| u.kind.spelling())
+                                .collect::<Vec<_>>()
+                        }),
                     ),
                 ));
             }
@@ -604,7 +657,36 @@ fn device_form(op: &Op, index: &DefIndex) -> Option<DeviceForm> {
         OpKind::ArithMinnumf => DeviceForm::Op(ddl_binds::DeviceOp::Minimum),
         OpKind::MathExp => DeviceForm::Op(ddl_binds::DeviceOp::Exp),
         OpKind::MathLog => DeviceForm::Op(ddl_binds::DeviceOp::Log),
-        OpKind::TtBroadcast => DeviceForm::MovesData,
+        // A broadcast and a shape op move data, dtype-free: the same values under another shape.
+        OpKind::TtBroadcast | OpKind::TtExpandDims | OpKind::TtReshape => DeviceForm::MovesData,
+        // The compare at `oeq` is the device's `equal`; no other predicate has a device op, so
+        // it mints no form.
+        OpKind::ArithCmpf if matches!(op.attr(&AttrKey::Predicate), Some(Attr::Str(p)) if p == "oeq") => {
+            DeviceForm::Op(ddl_binds::DeviceOp::Equal)
+        }
+        OpKind::ArithSelect => DeviceForm::Op(ddl_binds::DeviceOp::Where3),
+        // The f16 → f32 widen is the device's `dl16tofp32` convert.
+        OpKind::ArithExtf if op.operands.iter().any(|u| elem(u) == Some(DType::F16)) => {
+            DeviceForm::Op(ddl_binds::DeviceOp::Dl16ToFp32)
+        }
+        // A reduction is the device reduce its combiner is: ONE `addf`, `maxnumf` or `minnumf`
+        // before the return is `sum`, `max` or `min`; any other combiner mints no form.
+        OpKind::TtReduce => {
+            let combiners: Vec<&OpKind> = op
+                .regions
+                .first()?
+                .ops
+                .iter()
+                .map(|o| &o.kind)
+                .filter(|k| **k != OpKind::TtReduceReturn)
+                .collect();
+            DeviceForm::Op(match combiners.as_slice() {
+                [OpKind::ArithAddf] => ddl_binds::DeviceOp::Sum,
+                [OpKind::ArithMaxnumf] => ddl_binds::DeviceOp::Max,
+                [OpKind::ArithMinnumf] => ddl_binds::DeviceOp::Min,
+                _ => return None,
+            })
+        }
         // The DDL's int32tofp32 is keyed on an IEEE_INT32 input: a sitofp
         // from an i1 (the compare/select pattern) is a different op and
         // has NO form.
@@ -1107,6 +1189,123 @@ module {
     %b = arith.constant dense<2.000000e+00> : tensor<1x64xf32>
     %eq = arith.cmpf oeq, %a, %b : tensor<1x64xi1>
     %mask = arith.sitofp %eq : tensor<1x64xi1> to tensor<1x64xf32>
+    tt.return
+  }
+}
+";
+        let mut m = parse::parse(src).unwrap();
+        let e = run::<ddl_binds::Baked>(&mut m).unwrap_err();
+        assert!(e.message.contains("genuine f32 compute remains"), "got {e}");
+    }
+
+    /// A CONSTANT IS ITS READERS' DATA: an f32 constant read only by the card's fp32 `equal` (a
+    /// compare at `oeq`) and `where3` (a select) stands, and so does the select's f32 result.
+    #[test]
+    fn an_f32_constant_read_by_fp32_admitted_ops_stands() {
+        let src = "\
+module {
+  tt.func public @k(%q: !tt.ptr<f16>) attributes {noinline = false} {
+    %a = arith.constant dense<1.000000e+00> : tensor<1x64xf32>
+    %b = arith.constant dense<2.000000e+00> : tensor<1x64xf32>
+    %eq = arith.cmpf oeq, %a, %b : tensor<1x64xi1>
+    %s = arith.select %eq, %a, %b : tensor<1x64xi1>, tensor<1x64xf32>
+    tt.return
+  }
+}
+";
+        let mut m = parse::parse(src).unwrap();
+        run::<ddl_binds::Baked>(&mut m)
+            .expect("every f32 reader is the card's fp32 equal or where3");
+    }
+
+    /// A WIDEN A PINNED OP READS STAYS: `%s` reads the protected `%x` (it reaches the fptosi), so
+    /// step 2 keeps it f32, and the widen of `%p16` it also reads must survive — never an f32 select
+    /// reading an f16 operand.
+    #[test]
+    fn a_widen_read_by_a_pinned_select_stays() {
+        let src = "\
+module {
+  tt.func public @k(%q: !tt.ptr<f16>) attributes {noinline = false} {
+    %x16 = arith.constant dense<1.000000e+00> : tensor<1x64xf16>
+    %x = arith.extf %x16 : tensor<1x64xf16> to tensor<1x64xf32>
+    %m = arith.cmpf oeq, %x, %x : tensor<1x64xi1>
+    %keep = arith.select %m, %x, %x : tensor<1x64xi1>, tensor<1x64xf32>
+    %i = arith.fptosi %keep : tensor<1x64xf32> to tensor<1x64xi32>
+    %p16 = arith.constant dense<2.000000e+00> : tensor<1x64xf16>
+    %p = arith.extf %p16 : tensor<1x64xf16> to tensor<1x64xf32>
+    %s = arith.select %m, %p, %x : tensor<1x64xi1>, tensor<1x64xf32>
+    tt.return
+  }
+}
+";
+        let mut m = parse::parse(src).unwrap();
+        run::<ddl_binds::Baked>(&mut m).expect("every f32 op here is fp32-admitted");
+        let extfs = m
+            .ops_deep()
+            .iter()
+            .filter(|o| o.kind == OpKind::ArithExtf)
+            .count();
+        assert_eq!(
+            extfs, 2,
+            "both widens stand: the island's head and the pinned select's operand"
+        );
+    }
+
+    /// An f32 reduction whose combiner is one `maxnumf` is the card's fp32 `max` reduce, so its f32
+    /// result stands.
+    #[test]
+    fn an_f32_max_reduce_is_the_cards_fp32_max() {
+        let src = "\
+module {
+  tt.func public @k(%q: !tt.ptr<f16>) attributes {noinline = false} {
+    %i = arith.constant dense<5> : tensor<1x64xi32>
+    %f = arith.sitofp %i : tensor<1x64xi32> to tensor<1x64xf32>
+    %m = \"tt.reduce\"(%f) <{axis = 1 : i32}> ({
+    ^bb0(%a: f32, %b: f32):
+      %c = arith.maxnumf %a, %b : f32
+      tt.reduce.return %c : f32
+    }) : (tensor<1x64xf32>) -> tensor<1xf32>
+    tt.return
+  }
+}
+";
+        let mut m = parse::parse(src).unwrap();
+        run::<ddl_binds::Baked>(&mut m).expect("the max reduce is bound at fp32");
+    }
+
+    /// The near miss: a reduction whose combiner is a multiply is no device reduce, so its f32
+    /// result keeps the refusal.
+    #[test]
+    fn an_f32_product_reduce_still_red_stops() {
+        let src = "\
+module {
+  tt.func public @k(%q: !tt.ptr<f16>) attributes {noinline = false} {
+    %i = arith.constant dense<5> : tensor<1x64xi32>
+    %f = arith.sitofp %i : tensor<1x64xi32> to tensor<1x64xf32>
+    %m = \"tt.reduce\"(%f) <{axis = 1 : i32}> ({
+    ^bb0(%a: f32, %b: f32):
+      %c = arith.mulf %a, %b : f32
+      tt.reduce.return %c : f32
+    }) : (tensor<1x64xf32>) -> tensor<1xf32>
+    tt.return
+  }
+}
+";
+        let mut m = parse::parse(src).unwrap();
+        let e = run::<ddl_binds::Baked>(&mut m).unwrap_err();
+        assert!(e.message.contains("The op is 'tt.reduce'."), "got {e}");
+    }
+
+    /// The near miss: a compare at a predicate the card has no op for (`olt`) mints no form, so an
+    /// f32 constant it reads keeps the refusal.
+    #[test]
+    fn an_f32_constant_read_by_an_unbound_compare_still_red_stops() {
+        let src = "\
+module {
+  tt.func public @k(%q: !tt.ptr<f16>) attributes {noinline = false} {
+    %a = arith.constant dense<1.000000e+00> : tensor<1x64xf32>
+    %b = arith.constant dense<2.000000e+00> : tensor<1x64xf32>
+    %lt = arith.cmpf olt, %a, %b : tensor<1x64xi1>
     tt.return
   }
 }

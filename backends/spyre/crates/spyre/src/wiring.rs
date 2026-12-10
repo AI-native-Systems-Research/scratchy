@@ -30,6 +30,9 @@ pub use ktir_superdsc::element_arrangement::{
 use ktir_superdsc::sdsc_abstract::SchedulerBlockTokens;
 use ktir_superdsc::superdsc_opspec::Df;
 use scratchy_tensors::GpuTensor;
+pub use scratchy_triton_splice::BankRows;
+// The sampler's table names — [`LoadConst::SampleTable`]'s literal names one through this prefix.
+pub use scratchy_subtile::subtile_ir::SampleTable;
 
 // The query's extent pair and its two halves, re-exported for the wiring's own emission: the
 // models crate (where `#[forward]` expands) names every wiring type through this crate's root,
@@ -220,6 +223,56 @@ pub fn session_constants(
         attn_class_hds: w.attn_class_hds,
         rms_invcols: w.rms_invcols,
     })
+}
+
+/// ⭐ A BANK'S SHARE, STAGED AS ITS KERNEL BINDS IT ([`Wiring::bank_pads`]) — the share box
+/// [`SourceShard::share_box`] minted, stepped once ([`ShareBox::staged`]) to `rows.experts` groups
+/// of each expert's stated disk rows at the head of its staged ones. The one reading of a
+/// [`BankRows`] into the box: the boot walk and the emulator's staging both take it.
+///
+/// [`ShareBox`]: scratchy_subtile::tensor_parallel::ShareBox
+/// [`ShareBox::staged`]: scratchy_subtile::tensor_parallel::ShareBox::staged
+///
+/// # Errors
+/// [`UnstagedRows`] when the share is not the bank's experts' groups of stated rows.
+pub fn bank_box(
+    rows: &BankRows,
+    share: scratchy_subtile::tensor_parallel::ShareBox,
+) -> Result<scratchy_subtile::tensor_parallel::ShareBox, UnstagedRows> {
+    let [experts, stated, staged] = rows.row_groups();
+    share.staged(experts, stated, staged)
+}
+
+/// ⭐ A WHOLE BANK'S CHECKPOINT BYTES, STAGED AS ITS KERNEL BINDS THEM — the cut ([`cut_box`])
+/// of the whole bank's box stepped by [`bank_box`]: each of `rows.experts` experts' stated
+/// `[rows, cols]` disk rows at the head of its staged `[rows, cols]`, every other byte zero, the
+/// staged bank's `[experts · staged rows, staged cols]`. The cut is over bytes, a row of `cols`
+/// elements `cols` × the element's width ([`SourceElement::bytes`], the width the card's boot
+/// walk steps its rows by), so an element is always copied whole.
+///
+/// [`cut_box`]: scratchy_subtile::tensor_parallel::cut_box
+/// [`SourceElement::bytes`]: crate::boot_walk::SourceElement::bytes
+///
+/// # Errors
+/// [`UnstagedRows`], by name ([`bank_box`]).
+pub fn stage_bank_rows(
+    rows: &BankRows,
+    stated: &[u8],
+    elem: crate::boot_walk::SourceElement,
+) -> Result<Vec<u8>, UnstagedRows> {
+    use crate::bundle_code::collective::{Rank, TpWorld};
+    use scratchy_subtile::subtile_ir::SourceShape;
+    let width = elem.bytes() as u32;
+    let (r, c) = rows.stated_shape();
+    let one = Rank::<TpWorld<1>>::of::<0>();
+    let whole = SourceShard::Whole.share_box(SourceShape::lit(r as u32, c.get() * width), one);
+    let b = bank_box(rows, whole)?;
+    let (sr, sc) = rows.staged_shape();
+    let extents = (sr as usize, (sc.get() * width) as usize);
+    Ok(
+        scratchy_subtile::tensor_parallel::cut_box(stated.as_chunks::<1>().0, b, extents)
+            .into_flattened(),
+    )
 }
 
 impl Wiring {
@@ -1297,6 +1350,12 @@ pub struct Wiring {
     /// (the consuming op's orientation, the same evidence the retile reads), stated here
     /// once for the worker's staging, which cannot re-derive it from `tensor_shapes` alone.
     pub row_pads: &'static [RowPad],
+    /// ⭐ THE BANKS STAGED WIDER THAN THEIR CHECKPOINT — `(source id, rows)` for every expert bank
+    /// whose kernel binds more rows than its checkpoint states
+    /// ([`crate::lower_subtile_tape_to_ktir::BundleWiring::bank_pads`]): each expert's stated
+    /// `[rows, cols]` disk rows sit at the head of its staged ones, the rest zero. Empty for every
+    /// model whose banks bind as stated.
+    pub bank_pads: &'static [(u32, BankRows)],
     /// ⭐ THE LOAD-TIME CONSTANTS — `(tid, kind)` for every resident buffer the
     /// graph's own producer minted below the `SourceBinding` layer, staged ONCE
     /// at load, never a per-step source. Each entry carries the card bytes the
@@ -1422,11 +1481,11 @@ pub enum ChainFact {
 /// choosing fp32-verbatim vs fp16-convert off the ENTRY'S OWN dtype.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadConst {
-    /// One of the sampler's twenty operand tables, by the kernel's operand
-    /// order (the table's own position among the node's table inputs — the
-    /// row, the seed and the temperature precede them and are never load
-    /// constants). Bytes from [`sample_staged_tables`] — the one derivation
-    /// every stager reads, so a table defect cannot hide on one leg only.
+    /// One of the sampler's operand tables, named by its
+    /// [`scratchy_subtile::subtile_ir::SampleTable`] variant (the row, the
+    /// seeds and the temperature precede them and are never load constants).
+    /// Bytes from [`sample_staged_table`] — the one derivation every stager
+    /// reads, so a table defect cannot hide on one leg only.
     /// `arrangement` is
     /// the BAKE'S OWN propagation fact (the propagation pass `ktir_superdsc::emit::whole_function::staggered_sources`): the table the
     /// sampler's staggered pointwise island reads lane-for-lane is staged
@@ -1445,7 +1504,7 @@ pub enum LoadConst {
         /// tables ignore it (their shapes are whole-row, functions of the vocab
         /// alone).
         rows: u32,
-        operand: u8,
+        table: SampleTable,
         arrangement: ElementArrangement,
     },
     /// One of the chained head's two decompose tables, by the ChainStage's
@@ -1460,16 +1519,83 @@ pub enum LoadConst {
     /// at the mint beside it — the l-tab's LANE RAMP
     /// `64·(i mod (hidden/64)) + (t&63)` reads its entry count from it), so
     /// the staging is self-contained: the fill never re-derives either.
+    /// `table_rows` is the tables' own row count, the ChainStage node's own
+    /// field (the sentinel row included) — the extent the mint stated, never
+    /// re-derived from the pad.
     ///
     /// `block` is the mint's own block width ([`ChainWiring::block`]); the rank's origin is bound
     /// when the session stages the table ([`Self::build`]'s `me`).
     ChainStageTable {
-        pad_vocab: u32,
+        table_rows: u32,
         k: u32,
         hidden: u32,
         block: u32,
         operand: u8,
     },
+    /// ⭐ A BUFFER A SPLICED KERNEL'S COMPILER PLACED — a lane ramp, an identity, a spilled index
+    /// ([`triton_ktir::ir::BufferContents`]). Its values are the module's own record
+    /// ([`triton_ktir::ir::BufferContents::initial`]), laid in the `[rows, cols]` frame the door
+    /// reads the kernel's parameter at.
+    CompilerBuffer {
+        contents: triton_ktir::ir::BufferContents,
+        rows: u32,
+        cols: u32,
+    },
+}
+
+/// ⭐ A SPLICED KERNEL'S BUFFER IN THE DOOR'S OWN FRAME — dense row-major `[rows, cols]` bytes laid by
+/// the row-blocked address law at the dtype's own stick: the stick-padded rows the door's pad-up law
+/// walks, a per-row column at each stick head, a one-row table its own bytes.
+fn card_frame(bytes: &[u8], dt: scratchy_tensors::DType, rows: u32, cols: u32) -> Vec<u8> {
+    let df = match dt {
+        scratchy_tensors::DType::I32 => ktir_superdsc::superdsc_opspec::Df::SenUint32,
+        scratchy_tensors::DType::F32 => ktir_superdsc::superdsc_opspec::Df::Fp32,
+        _ => ktir_superdsc::superdsc_opspec::Df::Fp16,
+    };
+    let (rows, cols) = (rows as usize, cols as usize);
+    let layout = ktir_superdsc::sdsc_abstract::StickLayout::row_blocked_df(rows, cols, df);
+    let word = dt.size_bytes();
+    let span = layout.dev_off(rows - 1, cols - 1) + 1;
+    let mut out = vec![0u8; span.next_multiple_of(layout.lanes()) * word];
+    for r in 0..rows {
+        for c in 0..cols {
+            let (src, dst) = ((r * cols + c) * word, layout.dev_off(r, c) * word);
+            out[dst..dst + word].copy_from_slice(&bytes[src..src + word]);
+        }
+    }
+    out
+}
+
+/// A compiler buffer's values as its dtype's bytes, row-major.
+fn compiler_buffer_values(
+    contents: triton_ktir::ir::BufferContents,
+) -> (Vec<u8>, scratchy_tensors::DType) {
+    use triton_ktir::ir::{FloatElem, Initial};
+    match contents.initial() {
+        Initial::I32 { values, .. } => (
+            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            scratchy_tensors::DType::I32,
+        ),
+        Initial::Float {
+            elem: FloatElem::F16,
+            values,
+            ..
+        } => (
+            values
+                .iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                .collect(),
+            scratchy_tensors::DType::F16,
+        ),
+        Initial::Float {
+            elem: FloatElem::F32,
+            values,
+            ..
+        } => (
+            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            scratchy_tensors::DType::F32,
+        ),
+    }
 }
 
 impl LoadConst {
@@ -1490,13 +1616,10 @@ impl LoadConst {
             LoadConst::SampleTable {
                 vocab,
                 rows,
-                operand,
+                table,
                 arrangement,
             } => {
-                let (bytes, dt, shape) = sample_staged_tables(vocab, rows)
-                    .into_iter()
-                    .nth((operand - 1) as usize)
-                    .expect("the mint emits operand 1..=20 — the registry's own row");
+                let (bytes, dt, shape) = sample_staged_table(table, vocab, rows);
                 let bytes = match (dt, arrangement) {
                     // The stagger is an f32-word-stream fact; an f16 table never carries it.
                     (scratchy_tensors::DType::F32, ElementArrangement::Dl16ToFp32) => {
@@ -1518,35 +1641,47 @@ impl LoadConst {
             // The fill reads the kind's own `hidden` — the ramp's entry
             // count, the mint's own statement — never re-derived here.
             LoadConst::ChainStageTable {
-                pad_vocab,
+                table_rows,
                 k,
                 hidden,
                 block,
                 operand,
             } => {
                 let (bytes, dt, shape) =
-                    chain_staged_tables(pad_vocab, k, hidden, chain_block(block, me))
+                    chain_staged_tables(table_rows, k, hidden, chain_block(block, me))
                         .into_iter()
                         .nth((operand - 1) as usize)
                         .expect("the mint emits operand 1..=2 — the registry's own row");
                 (bytes, dt, shape)
             }
+            // The dense form: the record's values, row-major in the frame. The mint proved the
+            // record's count is the frame's (`rows · cols`).
+            LoadConst::CompilerBuffer {
+                contents,
+                rows,
+                cols,
+            } => {
+                let (bytes, dt) = compiler_buffer_values(contents);
+                (bytes, dt, [rows as usize, cols as usize])
+            }
         }
     }
 
-    /// The ten UNIFORM `[rows, 1]` tables — the seeds' own class, by the
-    /// kernel's operand order: `hc1`/`hc2`/`hc3`/`c256` (10..=13) and
-    /// `fm8`/`ftop`/`fzero`/`fhalf`/`fm22` (15..=19) are 4-byte words, `cmin`
-    /// (20) is the fp16 clamp. Every other operand is whole-row (`lane` is
-    /// 14) or `[1, BLOCK]` — their staging is verbatim, never spread.
+    /// The UNIFORM `[rows, 1]` tables — the seeds' own class, the tables whose
+    /// form ([`scratchy_subtile::subtile_ir::SampleTable::form`]) says so.
+    /// Every other table is whole-row or `[1, BLOCK]` — its staging is
+    /// verbatim, never spread.
     pub fn is_uniform_col(&self) -> bool {
         match *self {
-            LoadConst::SampleTable { operand, .. } => {
-                (10..=13).contains(&operand) || (15..=20).contains(&operand)
+            LoadConst::SampleTable { table, .. } => {
+                table.form() == scratchy_subtile::subtile_ir::SampleTableForm::UniformCol
             }
             // The chain's decompose tables are whole-row multi-stick ramps —
             // never the seeds' one-word-per-row class.
             LoadConst::ChainStageTable { .. } => false,
+            // A compiler buffer is laid by its frame's address law in `card_bytes`, never the
+            // seeds' spread.
+            LoadConst::CompilerBuffer { .. } => false,
         }
     }
 
@@ -1575,19 +1710,22 @@ impl LoadConst {
         // other kind — the chain's decompose ramps — falls through VERBATIM,
         // and a second such kind arrives here by this match failing to
         // compile, never by silently taking the per-row spread.
-        let (rows, operand, arrangement) = match *self {
+        let (rows, table, arrangement) = match *self {
             LoadConst::SampleTable {
                 rows,
-                operand,
+                table,
                 arrangement,
                 ..
-            } => (rows, operand, arrangement),
+            } => (rows, table, arrangement),
             LoadConst::ChainStageTable { .. } => return (bytes, dt, shape),
+            LoadConst::CompilerBuffer { rows, cols, .. } => {
+                return (card_frame(&bytes, dt, rows, cols), dt, shape);
+            }
         };
         if self.is_uniform_col() {
             if matches!(arrangement, ElementArrangement::Dl16ToFp32) {
                 panic!(
-                    "the sampler's uniform col table (operand {operand}) carries the \
+                    "the sampler's uniform col table ({table:?}) carries the \
                      Dl16ToFp32 stagger — a `[rows, 1]` table has no lane stream to permute; \
                      the propagation marked a table the mint knows is per-row"
                 );
@@ -1595,25 +1733,16 @@ impl LoadConst {
             let stride = col_row_stride_bytes(dt);
             // The dense form carries row r's word at `r · elem` — the spread
             // reads exactly that element and lands it at the row's stick head.
-            let bytes = match dt {
-                scratchy_tensors::DType::I32 | scratchy_tensors::DType::F32 => {
-                    stage_col_stick_heads::<4>(rows as usize, stride, |r| {
-                        bytes[r * 4..r * 4 + 4]
-                            .try_into()
-                            .expect("a whole i32/f32 element")
-                    })
+            let bytes = match table.elem() {
+                scratchy_subtile::subtile_ir::SampleElem::I32
+                | scratchy_subtile::subtile_ir::SampleElem::F32 => {
+                    let (words, _) = bytes.as_chunks::<4>();
+                    stage_col_stick_heads::<4>(rows as usize, stride, |r| words[r])
                 }
-                scratchy_tensors::DType::F16 => {
-                    stage_col_stick_heads::<2>(rows as usize, stride, |r| {
-                        bytes[r * 2..r * 2 + 2]
-                            .try_into()
-                            .expect("a whole f16 element")
-                    })
+                scratchy_subtile::subtile_ir::SampleElem::F16 => {
+                    let (words, _) = bytes.as_chunks::<2>();
+                    stage_col_stick_heads::<2>(rows as usize, stride, |r| words[r])
                 }
-                other => panic!(
-                    "the sampler's uniform col table (operand {operand}) builds as {other:?} \
-                     — no `[rows, 1]` card spelling is stated for that dtype"
-                ),
             };
             return (bytes, dt, shape);
         }
@@ -1776,7 +1905,7 @@ pub fn stage_col_stick_heads_into<const N: usize>(
 
 /// ⭐ THE CHAINED HEAD'S TWO DECOMPOSE TABLES — the ChainStage's own host
 /// contract, stated ONCE for every stager (the same law as
-/// [`sample_staged_tables`]): the bake-time numeric gate and the worker's
+/// [`sample_staged_table`]): the bake-time numeric gate and the worker's
 /// load-time staging read this same fn, so a table defect cannot hide on one
 /// leg only. In the stage's OPERAND ORDER — `stab, ltab` — each entry is
 /// `(bytes, dtype, [rows, cols])`:
@@ -1801,13 +1930,12 @@ pub fn stage_col_stick_heads_into<const N: usize>(
 /// step in the per-step path — idempotent with the device's own writes — and
 /// once per block in the block path) all compute `s = t>>6` / `l = t&63`
 /// from the same pick and encode `s` in the same `k·s + (i mod k)` lane
-/// pattern. Tables are functions of `pad_vocab`, `k`, and `hidden`, constant
+/// pattern. Tables are functions of `table_rows`, `k`, and `hidden`, constant
 /// across decode steps, staged ONCE.
 ///
-/// The SENTINEL (all-NaN row, #666): the device answers `G·4096 + 4160`
-/// (`sample_sentinel` — `PAD_V + 4160` at every pad of whole 4096-lane
-/// groups, and below it otherwise), so the tables run to `pad_vocab +
-/// SAMPLE_SENTINEL_OFFSET + 1` rows to keep that pick's gather IN EXTENT.
+/// The SENTINEL (all-NaN row, #666): the device answers `PAD_V`
+/// (`sample_sentinel`), so the tables run to the mint's `table_rows` — the
+/// sentinel's row included — to keep that pick's gather IN EXTENT.
 /// Past `pad_vocab` every row stages the sentinel's own values — `stab` =
 /// the s=0 LANE PATTERN (every lane names a quarter of slab 0, the clamp's
 /// bus safety: no special-cased row class), `ltab` = the SENTINEL RAMP
@@ -1832,7 +1960,7 @@ pub fn stage_col_stick_heads_into<const N: usize>(
 /// one (`raw_ids`' law: LE bytes are the device encoding for raw integer
 /// words), never the IEEE→SEN convert `bind_weight` would run.
 pub fn chain_staged_tables(
-    pad_vocab: u32,
+    table_rows: u32,
     k: u32,
     hidden: u32,
     block: scratchy_subtile::subtile_ir::ChainBlock,
@@ -1850,8 +1978,7 @@ pub fn chain_staged_tables(
          (the mint's stated k; a fill outside the window is a caller defect)",
         scratchy_subtile::subtile_ir::CHAIN_IDX_BLOCK
     );
-    let rows =
-        pad_vocab as usize + scratchy_subtile::subtile_ir::SAMPLE_SENTINEL_OFFSET as usize + 1;
+    let rows = table_rows as usize;
     let lanes = scratchy_subtile::subtile_ir::CHAIN_IDX_BLOCK as usize;
     // The stab row is the LANE PATTERN, not a splat: lane i names entry
     // k·s + (i mod k) of the weight's slab-major staging, `s` the pick's slab
@@ -2061,18 +2188,21 @@ pub struct SampleSeat {
     pub gate_row_words: u32,
 }
 
-/// ⭐ THE SAMPLER'S TWENTY STAGED TABLES — the kernel's own host contract
+/// ⭐ ONE OF THE SAMPLER'S STAGED TABLES — the kernel's own host contract
 /// (`kernels/sample_fwd.py`'s docstring), stated ONCE for every stager: the
 /// bake-time numeric gate and the worker's load-time staging read this same
 /// fn, so a table defect cannot hide on one leg only (the synth weights' own
-/// law). The tables are functions of the vocab alone, constant across decode
-/// steps, staged ONCE.
+/// law). The tables are functions of the vocab and the rung's rows alone,
+/// constant across decode steps, staged ONCE. Each arm states the table's
+/// VALUES; the encoding is the table's own element type
+/// ([`SampleTable::elem`], the one statement of it) and the shape its own
+/// form's ([`SampleTable::shape`]).
 ///
 /// ⭐ THE SELECTION TABLES ARE F32 — the selection's own dtype. The score is a
 /// sum `x·inv_t + g`; comparing it in f16 would round near-ties into ties the
-/// host reference never sees, so the whole selection runs f32 and the tables
-/// state the SAME numbers the f16 argmax tables carried (#813's own values),
-/// re-stated in the wider dtype — exact integers either way.
+/// host reference never sees, so the whole selection runs f32 — and every
+/// selection value is an exact f32 integer (the mint refuses a padded row past
+/// `SAMPLE_RAMP_EXACT`).
 ///
 /// ⭐ THE NOISE SECTION'S ELEVEN ARE DTYPE-FAITHFUL TO THE KERNEL'S LOADS:
 /// `hc1`/`hc2`/`hc3`/`c256` are i32 (the hash's wrapping-integer class —
@@ -2082,26 +2212,16 @@ pub struct SampleSeat {
 /// staged through the SEN convert like every fp16 weight, a REAL conversion
 /// since SEN169 ≠ IEEE binary16).
 ///
-/// In the kernel's OPERAND ORDER — `bramp, lramp, binc, linc, ones, sixtyfour,
-/// padoff, gramp, ginc, hc1, hc2, hc3, c256, lane, fm8, ftop, fzero, fhalf,
-/// fm22, cmin` — each entry is `(bytes, dtype, [rows, cols])`:
+/// The tables, in the kernel's OPERAND ORDER ([`SampleTable::ALL`]); each is
+/// `(bytes, dtype, [rows, cols])`:
 ///
-/// * `bramp` — strictly DECREASING in the block index WITHIN EACH GROUP and
-///   PERIODIC across groups (`GROUP_BLOCKS - (b % GROUP_BLOCKS)`), so the
-///   second `max` lands on the FIRST block holding the row's maximum inside
-///   the first maximal group; its lane values top out at 64, exact at
-///   ANY vocab. 0 on the pad lanes, which can never win a max the real lanes
-///   contest.
-/// * `lramp` — strictly decreasing within each block, PERIODIC (`BLOCK - l`),
-///   so the third `max` lands on the first lane of that block.
-/// * `binc` / `linc` — the INCREASING 0-based block-within-group / lane index
-///   tables the one-hot reads the selected numbers back out through
-///   (`binc` periodic, `GROUP_BLOCKS` wide); on the pad lanes they stage
-///   `GROUP_BLOCKS` / `BLOCK` — the SENTINEL's own values.
-/// * `ones` / `sixtyfour` — the `[1, BLOCK]` widen tables: the ones broadcast
-///   the selected numbers out to the output stick, the scale row carries the
-///   `·64` of the wide integer combine (used twice: once for the block term,
-///   once squared for the group term's `·4096`; exact in f32 below 2^24).
+/// * `rramp` — the FIRST-MAX RAMP: `PAD_V − i` on the real lanes, strictly
+///   DECREASING, so the max of `mask · rramp` is the FIRST maximal lane's; 0
+///   on the pad lanes, which can never win — and the all-NaN row's masked max
+///   when no real lane is in the mask.
+/// * `negones` / `padv` — the `[1, BLOCK]` widen tables: −1.0 broadcasts the
+///   ramp's max out to the output stick negated, and `PAD_V` added to it reads
+///   the lane back (`PAD_V − max`; exact in f32 below 2^24).
 /// * `padoff` — THE PAD LAW: 0.0 on `[0, vocab)`, f32::MIN (−FLT_MAX,
 ///   0xFF7FFFFF) on the pads — the fp32 reduce template's own "negInf"
 ///   (`summeanmaxexx2_fp32.ddl:71`), NEVER IEEE −inf (an exponent-all-ones
@@ -2111,15 +2231,6 @@ pub struct SampleSeat {
 ///   NaN rides through, keeping the all-NaN sentinel intact). Carried as a
 ///   staged table — the same host contract as every other constant — never
 ///   a V-constexpr mask.
-/// * `gramp` — the TWO-LEVEL RAMP's outer level: strictly DECREASING in the
-///   group index (`G - g`), constant across each group's 4096 lanes, 0 on the
-///   pad lanes. Its ceiling is the group count, which the admission gate
-///   keeps ≤ 2048, so the FIRST maximal GROUP wins the first `max` at any
-///   vocab the gate admits (a single flat block ramp would need NB = 8192 at
-///   gemma-4's PAD_V 524288, past fp16's exact range: that is why the ramp is
-///   two-level).
-/// * `ginc` — the INCREASING 0-based group index table; `G` on the pad lanes
-///   (the sentinel's group half).
 /// * `hc1` / `hc2` / `hc3` — the counter hash's multipliers, the staged
 ///   spellings of `0x9E3779B1` / `0x85EBCA77` / `0xC2B2AE3D` (multiplication
 ///   by an odd constant is a bijection mod 2^32; the squares between them
@@ -2148,15 +2259,13 @@ pub struct SampleSeat {
 ///   both entries (subnormal/FTZ behavior never reached). `[rows, 1]` — the
 ///   `maximum`'s broadcast operand, the seeds' own class.
 ///
-/// The SENTINEL (all-NaN row, #666): the one-hot falls on the pad lanes,
-/// where the tables stage `ginc = G`, `binc = GROUP_BLOCKS`, `linc = BLOCK`,
-/// so idx = `G·4096 + GROUP_BLOCKS·64 + BLOCK` =
+/// The SENTINEL (all-NaN row, #666): no real lane is in the mask, the ramp's
+/// masked max is 0, and idx = `PAD_V` =
 /// [`scratchy_subtile::subtile_ir::sample_sentinel`], past the last real lane.
 ///
-/// Every selection value is a small exact integer (`G ≤ 2048` by the admission
-/// gate; `padoff` stages only 0.0 and −inf); every noise value is either an
-/// exact i32 constant or an exact f32/fp16 power of two, so the staging round
-/// trips bit-exactly.
+/// Every selection value is an exact f32 integer (`padoff` stages only 0.0
+/// and −FLT_MAX); every noise value is either an exact i32 constant or an
+/// exact f32/fp16 power of two, so the staging round trips bit-exactly.
 ///
 /// ⭐ THE COL ENTRIES ARE THE VALUE FORM — `rows` words, memref-dense, the
 /// spelling the emulator's legs stage (a `[rows, 1]` view over these bytes
@@ -2165,187 +2274,81 @@ pub struct SampleSeat {
 /// worker stages [`LoadConst::card_bytes`] — these same values spread through
 /// [`stage_col_stick_heads`], the seat's own law (Finding 1, 2026-10-27: the
 /// dense form staged onto the card left every row past 0 reading ZERO).
-pub fn sample_staged_tables(
+pub fn sample_staged_table(
+    table: SampleTable,
     vocab: u32,
     rows: u32,
-) -> Vec<(Vec<u8>, scratchy_tensors::DType, [usize; 2])> {
-    let pad_v = scratchy_subtile::subtile_ir::sample_pad_vocab(vocab) as usize;
-    let block = scratchy_subtile::subtile_ir::SAMPLE_BLOCK as usize;
-    let group_blocks = scratchy_subtile::subtile_ir::SAMPLE_GROUP_BLOCKS as usize;
-    let groups = scratchy_subtile::subtile_ir::sample_groups(pad_v as u32) as usize;
-    let v = vocab as usize;
-    // A whole-row f32 table under a per-lane rule: lane `i < vocab` takes
-    // `real(i)`, a pad lane takes `pad`.
-    let f32_row = |real: &dyn Fn(usize) -> usize, pad: usize| -> Vec<u8> {
-        (0..pad_v)
-            .flat_map(|i| {
-                let x = if i < v { real(i) } else { pad };
-                (x as f32).to_le_bytes()
-            })
-            .collect()
+) -> (Vec<u8>, scratchy_tensors::DType, [usize; 2]) {
+    use scratchy_subtile::subtile_ir::SampleElem;
+    let pad_v = scratchy_subtile::subtile_ir::sample_pad_vocab(vocab);
+    let shape = table.shape(
+        scratchy_subtile::extent::Extent::lit(rows),
+        scratchy_subtile::extent::Extent::lit(pad_v),
+    );
+    let (r, c) = (shape.rows.len() as usize, shape.cols.len() as usize);
+    let (v, pad) = (vocab as usize, pad_v as f64);
+    // The table's value at element (row, col). Every Row table is shared by
+    // the rows, every UniformCol table by the lanes: the value is a function
+    // of the lane alone, the form says which lanes there are.
+    let value = |lane: usize| -> f64 {
+        match table {
+            // rramp: PAD_V − i on the real lanes, 0 on the pads.
+            SampleTable::Rramp => {
+                if lane < v {
+                    pad - lane as f64
+                } else {
+                    0.0
+                }
+            }
+            SampleTable::Negones => -1.0,
+            SampleTable::Padv => pad,
+            // padoff: THE PAD LAW — 0.0 on the real lanes, f32::MIN (−FLT_MAX,
+            // 0xFF7FFFFF) on the pads. ⭐ NEVER IEEE −inf: the hardware's
+            // fp32 domain does not use IEEE inf — the fp32 reduce template's own
+            // "negInf" seed is 0xFF7FFFFF, a FINITE number
+            // (`summeanmaxexx2_fp32.ddl:71`), and an exponent-all-ones lane reads
+            // as NaN on the card, so an IEEE −inf staged verbatim poisons the max
+            // into NaN. −FLT_MAX loses every max a real lane contests exactly the
+            // way −inf does (both are below every finite score), with no NaN to
+            // ride through. (#813's f16 pads never hit this: `ieee_to_sen`
+            // saturates −inf to SEN's finite minimum on that path.)
+            SampleTable::Padoff => {
+                if lane < v {
+                    0.0
+                } else {
+                    f64::from(f32::MIN)
+                }
+            }
+            // The counter hash's multipliers — the staged spellings of
+            // 0x9E3779B1 / 0x85EBCA77 / 0xC2B2AE3D.
+            SampleTable::Hc1 => -1640531535.0,
+            SampleTable::Hc2 => -2048144777.0,
+            SampleTable::Hc3 => -1028477379.0,
+            SampleTable::C256 => 256.0,
+            // lane: every lane its own index, pads included (the hash runs
+            // per lane; the pad lanes lose on the pad law, never on the noise).
+            SampleTable::Lane => lane as f64,
+            SampleTable::Fm8 => 2f64.powi(-8),
+            SampleTable::Ftop => 8388607.0,
+            SampleTable::Fzero => 0.0,
+            SampleTable::Fhalf => 0.5,
+            SampleTable::Fm22 => 2f64.powi(-22),
+            SampleTable::Cmin => 2f64.powi(-14),
+        }
     };
-    // A whole-row i32 splat's per-row form — the hash constants' own value
-    // (SenUint32, the same 4-byte geometry as f32; the LE words ARE the device
-    // encoding), ONE WORD PER ROW of a `[rows, 1]` table. ⭐ THE WALL-5 MEASURED
-    // LAW holds — a uniform constant is never a whole-row splat (which burns
-    // PAD_V·4 B of local store to carry one repeated word; ten of them tip the
-    // 2 MiB LX) — and ⭐ THE 2026-10-27 RULING restages it as the SEED WORDS'
-    // OWN CLASS: `[rows, 1]` at the rung's own row count, the same word at
-    // every row's stick head, so the `Col` operand mode reads row r's word
-    // exactly as it reads a seed word, at every band height (a `[1, 1]` table
-    // at a multi-row rung would demand a scalar broadcast no door states).
-    let i32_col =
-        |x: i32| -> Vec<u8> { (0..rows as usize).flat_map(|_| x.to_le_bytes()).collect() };
-    // A whole-row f32 splat's per-row form — the fold's constants, the same law.
-    let f32_col =
-        |x: f32| -> Vec<u8> { (0..rows as usize).flat_map(|_| x.to_le_bytes()).collect() };
-    vec![
-        // bramp: GROUP_BLOCKS - (b % GROUP_BLOCKS), periodic, pads 0.
-        (
-            f32_row(&|i| group_blocks - (i / block) % group_blocks, 0),
-            scratchy_tensors::DType::F32,
-            [1, pad_v],
-        ),
-        // lramp: BLOCK - l, periodic, pads 0.
-        (
-            f32_row(&|i| block - i % block, 0),
-            scratchy_tensors::DType::F32,
-            [1, pad_v],
-        ),
-        // binc: the block-within-group index, periodic, pads GROUP_BLOCKS.
-        (
-            f32_row(&|i| (i / block) % group_blocks, group_blocks),
-            scratchy_tensors::DType::F32,
-            [1, pad_v],
-        ),
-        // linc: the lane index, pads BLOCK.
-        (
-            f32_row(&|i| i % block, block),
-            scratchy_tensors::DType::F32,
-            [1, pad_v],
-        ),
-        // ones: [1, BLOCK] of 1.0.
-        (
-            (0..block).flat_map(|_| 1.0f32.to_le_bytes()).collect(),
-            scratchy_tensors::DType::F32,
-            [1, block],
-        ),
-        // sixtyfour: [1, BLOCK] of 64.0.
-        (
-            (0..block).flat_map(|_| 64.0f32.to_le_bytes()).collect(),
-            scratchy_tensors::DType::F32,
-            [1, block],
-        ),
-        // padoff: THE PAD LAW — 0.0 on the real lanes, f32::MIN (−FLT_MAX,
-        // 0xFF7FFFFF) on the pads. Not an `f32_row` operand: the pad value is
-        // −FLT_MAX, not a small integer. ⭐ NEVER IEEE −inf: the hardware's
-        // fp32 domain does not use IEEE inf — the fp32 reduce template's own
-        // "negInf" seed is 0xFF7FFFFF, a FINITE number
-        // (`summeanmaxexx2_fp32.ddl:71`), and an exponent-all-ones lane reads
-        // as NaN on the card, so an IEEE −inf staged verbatim poisons the max
-        // into NaN. −FLT_MAX loses every max a real lane contests exactly the
-        // way −inf does (both are below every finite score), with no NaN to
-        // ride through. (#813's f16 pads never hit this: `ieee_to_sen`
-        // saturates −inf to SEN's finite minimum on that path.)
-        (
-            (0..pad_v)
-                .flat_map(|i| {
-                    let x = if i < v { 0.0 } else { f32::MIN };
-                    x.to_le_bytes()
-                })
-                .collect(),
-            scratchy_tensors::DType::F32,
-            [1, pad_v],
-        ),
-        // gramp: G - g, constant per group, pads 0 — the two-level ramp's
-        // outer level.
-        (
-            f32_row(&|i| groups - i / (block * group_blocks), 0),
-            scratchy_tensors::DType::F32,
-            [1, pad_v],
-        ),
-        // ginc: the group index, pads G — the sentinel's group half.
-        (
-            f32_row(&|i| i / (block * group_blocks), groups),
-            scratchy_tensors::DType::F32,
-            [1, pad_v],
-        ),
-        // hc1 / hc2 / hc3: the counter hash's multipliers, i32 — the
-        // staged spellings of 0x9E3779B1 / 0x85EBCA77 / 0xC2B2AE3D. `[rows, 1]`,
-        // the same word at every row's stick head (the seeds' own class): uniform
-        // constants broadcast by their consuming multiplies through the int-bcast
-        // operand mode, never whole-row splats.
-        (
-            i32_col(-1640531535),
-            scratchy_tensors::DType::I32,
-            [rows as usize, 1],
-        ),
-        (
-            i32_col(-2048144777),
-            scratchy_tensors::DType::I32,
-            [rows as usize, 1],
-        ),
-        (
-            i32_col(-1028477379),
-            scratchy_tensors::DType::I32,
-            [rows as usize, 1],
-        ),
-        // c256: the wrap-fold's 2^8, i32 — `[rows, 1]`, one word per row.
-        (
-            i32_col(256),
-            scratchy_tensors::DType::I32,
-            [rows as usize, 1],
-        ),
-        // lane: the per-lane index 0..PAD_V-1 as f32 (exact below 2^24) —
-        // every lane its own index, pads included (the hash runs per lane;
-        // the pad lanes lose on the pad law, never on the noise).
-        (
-            (0..pad_v).flat_map(|i| (i as f32).to_le_bytes()).collect(),
-            scratchy_tensors::DType::F32,
-            [1, pad_v],
-        ),
-        // fm8 / ftop / fzero / fhalf / fm22: the fold's f32 constants —
-        // 2^-8, 2^23 - 1, 0, 0.5, 2^-22. `[rows, 1]`, the same word at every
-        // row's stick head (the seeds' own class): uniform constants broadcast
-        // by their consuming ops, never whole-row splats.
-        (
-            f32_col(0.00390625),
-            scratchy_tensors::DType::F32,
-            [rows as usize, 1],
-        ),
-        (
-            f32_col(8388607.0),
-            scratchy_tensors::DType::F32,
-            [rows as usize, 1],
-        ),
-        (
-            f32_col(0.0),
-            scratchy_tensors::DType::F32,
-            [rows as usize, 1],
-        ),
-        (
-            f32_col(0.5),
-            scratchy_tensors::DType::F32,
-            [rows as usize, 1],
-        ),
-        (
-            f32_col(2f32.powi(-22)),
-            scratchy_tensors::DType::F32,
-            [rows as usize, 1],
-        ),
-        // cmin: the fp16 island's clamp 2^-14 (fp16's smallest normal) —
-        // fp16, the FEST log's domain guard; staged through the SEN convert
-        // like every fp16 weight (a REAL conversion: SEN169 ≠ IEEE binary16).
-        // `[rows, 1]` — the same word at every row's stick head, the
-        // `maximum`'s broadcast operand in the seeds' own class.
-        (
-            (0..rows as usize)
-                .flat_map(|_| half::f16::from_f32(2f32.powi(-14)).to_le_bytes())
-                .collect(),
-            scratchy_tensors::DType::F16,
-            [rows as usize, 1],
-        ),
-    ]
+    // Every value above is exact in its element type (small integers and
+    // powers of two below 2^24, −FLT_MAX, i32 words), so each cast is exact.
+    let bytes = (0..r)
+        .flat_map(|_| 0..c)
+        .flat_map(|lane| match table.elem() {
+            SampleElem::F32 => (value(lane) as f32).to_le_bytes().to_vec(),
+            SampleElem::I32 => (value(lane) as i32).to_le_bytes().to_vec(),
+            // Staged through the SEN convert like every fp16 weight (a REAL
+            // conversion: SEN169 ≠ IEEE binary16).
+            SampleElem::F16 => half::f16::from_f64(value(lane)).to_le_bytes().to_vec(),
+        })
+        .collect();
+    (bytes, table.elem().dtype(), [r, c])
 }
 
 /// The per-model wiring set: one [`Wiring`] per baked PROGRAM.
@@ -2370,7 +2373,7 @@ pub struct Wirings {
 /// [`DiskOrder`] rides it: where a weight's bytes sit on disk, the fact every reader that
 /// walks the bytes takes instead of a gemm flag.
 pub use scratchy_subtile::subtile_ir::SourceShape;
-pub use scratchy_subtile::tensor_parallel::{DiskOrder, SourceShard};
+pub use scratchy_subtile::tensor_parallel::{DiskOrder, GroupSplitGemm, SourceShard, UnstagedRows};
 
 /// ⭐ ONE SHARDED WORLD'S FORWARD, AS `#[forward]` BAKED IT — what a session spanning the cards of
 /// world `T` loads instead of the one-rank wiring.
@@ -2388,12 +2391,7 @@ pub struct TpForward<T: crate::bundle_code::collective::World> {
     /// ([`crate::manifest::SengraphBundleGroup`]): the decode batch rungs and the prompt ladders —
     /// every rung the one-rank world serves, baked for this world, so a sharded session serves every
     /// prompt length and live request count on its own world's bundles.
-    pub decode_rungs: &'static [(
-        crate::manifest::RungSeqs,
-        crate::manifest::SweptCols,
-        crate::manifest::BundleSentinel,
-        crate::manifest::RungLoadConsts,
-    )],
+    pub decode_rungs: &'static [crate::manifest::DecodeBatchRung],
     /// The world's prompt ladders (a card bake's field, as the bundle group's is:
     /// `prompt-ladders`, turned on by the models crate's `spyre-lower` alone).
     #[cfg(feature = "prompt-ladders")]
@@ -2422,8 +2420,9 @@ pub enum SliceRefusal {
         rows: u32,
         cols: u32,
     },
-    /// A head-block split of a gemm weight — a law the analysis gives caches, not weights.
-    HeadSplitGemm { id: u32 },
+    /// A row-group split of a gemm weight — a law the analysis gives caches and expert banks,
+    /// not gemm weights ([`GroupSplitGemm`]).
+    GroupSplitGemm { id: u32, split: GroupSplitGemm },
 }
 
 impl std::fmt::Display for SliceRefusal {
@@ -2449,8 +2448,11 @@ impl std::fmt::Display for SliceRefusal {
                 f,
                 "source {id} [{rows}, {cols}] does not split {shard:?} across the world"
             ),
-            Self::HeadSplitGemm { id } => {
-                write!(f, "source {id} is a gemm weight with a head-block split")
+            Self::GroupSplitGemm { id, split } => {
+                write!(
+                    f,
+                    "source {id} is a gemm weight with a row-group split ({split:?})"
+                )
             }
         }
     }
@@ -2548,6 +2550,7 @@ pub fn share_law<T: crate::bundle_code::collective::World>(
         SourceShard::HeadRows { heads } => {
             heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
         }
+        SourceShard::GroupRows { group, .. } => rows.is_multiple_of(group.get()),
     };
     if !divides {
         return Err(SliceRefusal::Indivisible {
@@ -2561,7 +2564,7 @@ pub fn share_law<T: crate::bundle_code::collective::World>(
     // ([`SourceShard::disk_order`]) for every reader that walks the bytes.
     shard
         .disk_order(rows, cols, order)
-        .map_err(|_| SliceRefusal::HeadSplitGemm { id })
+        .map_err(|split| SliceRefusal::GroupSplitGemm { id, split })
 }
 
 /// [`TpForward::slice_source_bytes`] once the source's law is known.
@@ -3070,38 +3073,110 @@ mod constant_tests {
         );
     }
 
-    /// The staged pad lanes spell the sampler's all-NaN answer (#666): an all-NaN row's one-hot
-    /// falls on a pad lane, whose `ginc`, `binc` and `linc` read back idx = `ginc·4096 + binc·64 +
-    /// linc` — `sample_sentinel`, the host reference's answer, past the vocab (the readback's
-    /// refusal) and inside the chain tables' extent (the next step's gather stays in bounds).
-    /// At a small vocab, granite's, and gemma-4's power of two, which pads to the next one.
+    /// The staged selection tables spell the kernel's first-max and its all-NaN answer (#666):
+    /// over `rramp`, `negones` and `padv` the kernel's `idx = padv + max(mask · rramp) · negones`
+    /// reads back the FIRST maximal real lane for every mask, and `sample_sentinel` — past the
+    /// vocab, the readback's refusal — for the all-NaN row's empty mask. At a small vocab,
+    /// granite's, and gemma-4's power of two, which is its own pad.
     #[test]
-    fn the_staged_pad_lanes_spell_the_all_nan_sentinel() {
-        use scratchy_subtile::subtile_ir::{
-            SAMPLE_BLOCK, SAMPLE_GROUP_BLOCKS, SAMPLE_SENTINEL_OFFSET, sample_pad_vocab,
-            sample_sentinel,
+    fn the_staged_selection_tables_spell_the_first_max_and_the_sentinel() {
+        use scratchy_subtile::subtile_ir::{SampleTable, sample_pad_vocab, sample_sentinel};
+        let f32s = |t: SampleTable, vocab: u32| -> Vec<f32> {
+            let (bytes, dt, _) = sample_staged_table(t, vocab, 1);
+            assert_eq!(dt, scratchy_tensors::DType::F32);
+            let (words, _) = bytes.as_chunks::<4>();
+            words.iter().map(|w| f32::from_le_bytes(*w)).collect()
         };
         for vocab in [5u32, 49155, 262144] {
-            let tables = sample_staged_tables(vocab, 1);
-            // The last lane of a `[1, pad_v]` f32 table is a pad lane at every vocab.
-            let pad = |t: usize| {
-                let (bytes, dt, _) = &tables[t];
-                assert_eq!(*dt, scratchy_tensors::DType::F32);
-                let last = bytes.len() - 4;
-                f32::from_le_bytes(bytes[last..].try_into().unwrap()) as u32
+            let rramp = f32s(SampleTable::Rramp, vocab);
+            let (negones, padv) = (
+                f32s(SampleTable::Negones, vocab),
+                f32s(SampleTable::Padv, vocab),
+            );
+            assert_eq!(rramp.len(), sample_pad_vocab(vocab) as usize);
+            // The kernel's readback over a mask of lanes, on every lane of the output stick.
+            let pick = |mask: &[usize]| -> Vec<u32> {
+                let r = mask.iter().map(|&i| rramp[i]).fold(0.0f32, f32::max);
+                negones
+                    .iter()
+                    .zip(&padv)
+                    .map(|(n, p)| (r * n + p) as u32)
+                    .collect()
             };
-            let (binc, linc, ginc) = (pad(2), pad(3), pad(8));
-            let idx = ginc * (SAMPLE_BLOCK * SAMPLE_GROUP_BLOCKS) + binc * SAMPLE_BLOCK + linc;
-            assert_eq!(idx, sample_sentinel(vocab), "vocab {vocab}");
+            let last = vocab as usize - 1;
+            for mask in [
+                vec![0],
+                vec![last],
+                vec![1.min(last), last],
+                vec![last / 2, last],
+            ] {
+                let want = mask[0] as u32;
+                assert!(
+                    pick(&mask).iter().all(|&i| i == want),
+                    "vocab {vocab}, mask {mask:?}"
+                );
+            }
+            // The all-NaN row: no lane is in the mask, and a pad lane (rramp 0) never adds one.
+            let pads: Vec<usize> = (vocab as usize..rramp.len()).collect();
+            let sentinel = sample_sentinel(vocab);
+            assert!(pick(&pads).iter().all(|&i| i == sentinel), "vocab {vocab}");
             assert!(
-                idx >= vocab,
+                sentinel >= vocab,
                 "vocab {vocab}: the sentinel is past the vocab"
             );
-            assert!(
-                idx < sample_pad_vocab(vocab) + SAMPLE_SENTINEL_OFFSET + 1,
-                "vocab {vocab}: the chain's tables reach the sentinel's row"
-            );
         }
+    }
+}
+
+#[cfg(test)]
+mod bank_pad_tests {
+    use super::*;
+    use crate::boot_walk::{FloatSource, SourceElement};
+    use std::num::NonZeroU32;
+
+    fn nz(v: u32) -> NonZeroU32 {
+        NonZeroU32::new(v).unwrap()
+    }
+
+    /// Each expert's stated rows land at the head of its staged ones, in their order, and every
+    /// other element is zero — both pads at once: rows within an expert, columns within a row.
+    #[test]
+    fn a_banks_stated_rows_lead_their_staged_ones_and_the_rest_is_zero() {
+        let rows = BankRows::new(nz(2), [nz(2), nz(3)], [nz(3), nz(4)]).unwrap();
+        let stated: Vec<u8> = (1..=12).collect();
+        let staged = stage_bank_rows(&rows, &stated, SourceElement::Fp8).unwrap();
+        assert_eq!(
+            &staged[..],
+            &[
+                1, 2, 3, 0, 4, 5, 6, 0, 0, 0, 0, 0, //
+                7, 8, 9, 0, 10, 11, 12, 0, 0, 0, 0, 0,
+            ]
+        );
+    }
+
+    /// A two-byte element is copied whole, its staged rows padded.
+    #[test]
+    fn a_banks_elements_are_copied_whole() {
+        let rows = BankRows::new(nz(1), [nz(1), nz(2)], [nz(2), nz(2)]).unwrap();
+        let bf16 = SourceElement::Float(FloatSource::Bf16);
+        let staged = stage_bank_rows(&rows, &[1, 2, 3, 4], bf16).unwrap();
+        assert_eq!(&staged[..], &[1, 2, 3, 4, 0, 0, 0, 0]);
+    }
+
+    /// A four-byte element is copied whole, its staged columns padded at its own width.
+    #[test]
+    fn a_banks_column_pad_is_whole_elements() {
+        let rows = BankRows::new(nz(1), [nz(1), nz(1)], [nz(1), nz(2)]).unwrap();
+        let single = SourceElement::Float(FloatSource::F32);
+        let staged = stage_bank_rows(&rows, &[1, 2, 3, 4], single).unwrap();
+        assert_eq!(&staged[..], &[1, 2, 3, 4, 0, 0, 0, 0]);
+    }
+
+    /// Staged rows narrower than the stated ones are no bank.
+    #[test]
+    fn a_staged_extent_narrower_than_its_stated_one_is_no_bank() {
+        assert_eq!(BankRows::new(nz(1), [nz(2), nz(2)], [nz(1), nz(2)]), None);
+        assert_eq!(BankRows::new(nz(1), [nz(2), nz(2)], [nz(2), nz(1)]), None);
     }
 }
 
@@ -3231,12 +3306,14 @@ mod tp_slice_tests {
             ),
             Err(SliceRefusal::Element { id: 1, bytes: 3 })
         );
-        let heads = SourceShard::HeadRows {
-            heads: std::num::NonZeroU32::new(2).unwrap(),
-        };
+        let two = std::num::NonZeroU32::new(2).unwrap();
+        let heads = SourceShard::HeadRows { heads: two };
         assert_eq!(
             cut_source_bytes::<W2>(heads, r0, 1, &[0; 8], 1, (2, 4), DiskOrder::GemmTransposed),
-            Err(SliceRefusal::HeadSplitGemm { id: 1 })
+            Err(SliceRefusal::GroupSplitGemm {
+                id: 1,
+                split: GroupSplitGemm::Heads { heads: two }
+            })
         );
     }
 

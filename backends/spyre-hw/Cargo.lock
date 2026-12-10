@@ -2450,6 +2450,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+ "triton-ktir",
  "triton-ktir-superdsc",
 ]
 

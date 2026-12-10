@@ -1531,13 +1531,10 @@ impl<'a> Stream<'a> {
                     .map_err(HwError::CbRender)?,
                 // The wait is the scheduler submit's own CB (`submit_p2p_rdma_wait`): the Rdma10
                 // wdone-barrier words, sync set, on an empty segment table.
-                BatchedCb::Wait { sids } => ControlBlockWire::p2p_rdma_wait(
+                BatchedCb::Wait { sid } => ControlBlockWire::p2p_rdma_wait(
                     tag,
-                    flex_rs::hal_sbf::rdma10_wdone_wait(
-                        &sids.iter().map(|&s| u64::from(s)).collect::<Vec<_>>(),
-                        true,
-                    )
-                    .map_err(|e| HwError::CbRender(format!("rdma10_wdone_wait: {e}").into()))?,
+                    flex_rs::hal_sbf::rdma10_wdone_wait(&[u64::from(*sid)], true)
+                        .map_err(|e| HwError::CbRender(format!("rdma10_wdone_wait: {e}").into()))?,
                 ),
             });
         }
@@ -1673,9 +1670,12 @@ pub enum BatchedCb {
     Consume(BatchedCompute),
     /// A collective's F-send into the peer's receive window.
     Send(RdmaSend),
-    /// Wait for one message from each of several peers to land: one write-done count on each sid
-    /// the PEERS signal for that message's landing slot — the wdone barrier's own sid set.
-    Wait { sids: Vec<u8> },
+    /// Wait for ONE message of ONE peer to land: one write-done count on the sid that peer signals
+    /// for the message's landing slot. A wait names one sid and no more: the count law
+    /// (`ktir_superdsc::collective::Message`) is measured for a wait on one sid, so an exchange
+    /// with several peers is as many waits, and the consume behind them starts only once every
+    /// one has retired.
+    Wait { sid: u8 },
 }
 
 /// One end of a send, addressed as the launch it is aimed from addresses it: the allocation backing

@@ -277,9 +277,7 @@ pub trait DataFormat: private::SealedDf + Copy + core::fmt::Debug {
 pub enum Fp16 {}
 impl DataFormat for Fp16 {
     // 64 = Gen1's 128-B flit / 2-B word (the stick law on the trait's doc).
-    const ELEMS_PER_STICK: u32 =
-        (<ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::FLIT_BYTES
-            / Self::WORD_LENGTH as u64) as u32;
+    const ELEMS_PER_STICK: u32 = ktir_core::ddl_binds::stick_elems(Self::WORD_LENGTH as u64);
     const NAME: &'static str = "SEN169_FP16";
     const WORD_LENGTH: u32 = 2;
     const DF: Df = Df::Fp16;
@@ -294,9 +292,7 @@ impl DataFormat for Fp16 {
 pub enum Fp32 {}
 impl DataFormat for Fp32 {
     // 32 = Gen1's 128-B flit / 4-B word (the stick law on the trait's doc).
-    const ELEMS_PER_STICK: u32 =
-        (<ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::FLIT_BYTES
-            / Self::WORD_LENGTH as u64) as u32;
+    const ELEMS_PER_STICK: u32 = ktir_core::ddl_binds::stick_elems(Self::WORD_LENGTH as u64);
     const NAME: &'static str = "IEEE_FP32";
     const WORD_LENGTH: u32 = 4;
     const DF: Df = Df::Fp32;
@@ -317,9 +313,7 @@ pub enum SenInt8 {}
 impl DataFormat for SenInt8 {
     // 128 = Gen1's 128-B flit / 1-B word, the packed int8 residency (the
     // stick law on the trait's doc).
-    const ELEMS_PER_STICK: u32 =
-        (<ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::FLIT_BYTES
-            / Self::WORD_LENGTH as u64) as u32;
+    const ELEMS_PER_STICK: u32 = ktir_core::ddl_binds::stick_elems(Self::WORD_LENGTH as u64);
     const NAME: &'static str = "SENINT8";
     const WORD_LENGTH: u32 = 1; // 1 byte/elem — the packed int8 residency (½ f16 = the bandwidth win)
     const DF: Df = Df::SenInt8;
@@ -337,9 +331,7 @@ pub enum Fp8 {}
 impl DataFormat for Fp8 {
     // 128 = Gen1's 128-B flit / 1-B word, the packed fp8 residency (the
     // stick law on the trait's doc).
-    const ELEMS_PER_STICK: u32 =
-        (<ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::FLIT_BYTES
-            / Self::WORD_LENGTH as u64) as u32;
+    const ELEMS_PER_STICK: u32 = ktir_core::ddl_binds::stick_elems(Self::WORD_LENGTH as u64);
     const NAME: &'static str = "SEN143_FP8";
     const WORD_LENGTH: u32 = 1; // 1 byte/elem — packed fp8 residency (½ f16 = the ÷2 bandwidth win)
     const DF: Df = Df::Fp8;
@@ -374,9 +366,7 @@ impl DataFormat for Fp8 {
 pub enum SenUint32 {}
 impl DataFormat for SenUint32 {
     // 32 = Gen1's 128-B flit / 4-B word (the stick law on the trait's doc).
-    const ELEMS_PER_STICK: u32 =
-        (<ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::FLIT_BYTES
-            / Self::WORD_LENGTH as u64) as u32;
+    const ELEMS_PER_STICK: u32 = ktir_core::ddl_binds::stick_elems(Self::WORD_LENGTH as u64);
     const NAME: &'static str = "SENUINT32";
     const WORD_LENGTH: u32 = 4;
     const DF: Df = Df::SenUint32;
@@ -471,6 +461,19 @@ impl Df {
             Df::SenUint32 => <SenUint32 as DataFormat>::ELEMS_PER_STICK,
         }
     }
+    /// ⭐ THE STICK PAD-UP, stated once: the whole sticks of this format a `logical`-element axis
+    /// occupies, in elements — [`StickExtent::padding`]'s law, read where the format is a value.
+    /// `Err` only for an empty axis, which occupies no stick.
+    pub fn stick_padded(self, logical: u32) -> Result<u32, String> {
+        ktir_core::ddl_binds::stick_padded(logical, u64::from(self.word_length())).ok_or_else(
+            || {
+                format!(
+                    "an axis of 0 elements occupies no {}-element {self:?} stick",
+                    self.elems_per_stick()
+                )
+            },
+        )
+    }
     /// Bytes per element (`wordLength`) — from the type-level [`DataFormat`] impl.
     pub const fn word_length(self) -> u32 {
         match self {
@@ -541,6 +544,19 @@ impl<DF: DataFormat> StickExtent<DF> {
             elems: extent,
             _df: PhantomData,
         })
+    }
+
+    /// ⭐ THE STICK-PADDED EXTENT — the whole sticks a `logical`-element axis occupies on the
+    /// device. The allocator hands out whole sticks, so a sub-stick axis IS this many elements
+    /// wide in memory, and an op walking it walks the pad lanes too: the vendor pads every
+    /// iteration space to stick alignment (`_get_padded_iteration_space`,
+    /// codegen/superdsc.py:477-507). What the pad lanes hold is the reader's concern, stated once
+    /// per reader: a reduction over the axis masks them with its identity
+    /// (`reduce_coordinate_mask`), a pointwise op computes them unmasked ("Unmasked, the valid
+    /// lanes are correct", `_get_coordinate_mask`), and a contraction over a padded K is refused
+    /// at its own door. `Err` only for an empty axis, which occupies no stick.
+    pub fn padding(logical: u32) -> Result<Self, String> {
+        Self::new(DF::DF.stick_padded(logical)?)
     }
 
     /// Element extent.
@@ -1957,6 +1973,9 @@ pub enum OpFunc {
     AddI32ToI32,
     Sum,
     Max,
+    /// `min` — the same `summeanmaxexx2.ddl` template's row-minimum (`:47`), fp16, its pad lanes
+    /// masked with the template's own `posInf` identity.
+    Min,
     Mean,
     /// ⭐ `exx2` — the machine's OWN fused `mean(x²)` reduce: the same `summeanmaxexx2.ddl` template
     /// [`Mean`] rides (its `%exx2_op` bind, `:50`), computing the square INSIDE the reduce's SFP
@@ -2076,15 +2095,11 @@ pub enum OpFunc {
     /// broadcast.
     Where3,
     /// ⭐⭐⭐ `topkindex` / `topkvalue` — the vendor's fused top-k PAIR (`topk.ddl`), the k largest
-    /// with slots DESCENDING (slot 0 = the max), ties keeping the LAST index among equals — the
-    /// ripple's compare is `state = GREATERTHAN(running, candidate)` with
-    /// `val = SELECT(state, running, candidate)` (`topk.ddl:180-181`), so a candidate EQUAL to the
-    /// running max makes `state` false and DISPLACES it: the later scan position wins. (An earlier
-    /// revision of this comment claimed the FIRST index — a doc-only claim the fixture tests never
-    /// executed, since a fixture JSON carries descriptors, not values; `moe.py`'s own ripple note
-    /// — "among equal values the later scan position first" — was the correct reading all along.
-    /// ⛔ CONSEQUENCE FOR THE SAMPLER: `topkindex` at k=1 is LAST-max argmax, which violates
-    /// #631's first-max law — the greedy decode door rung may NOT lower first-max to this pair.)
+    /// with slots DESCENDING (slot 0 = the max), ties keeping the LOWER index — `torch.topk`'s
+    /// order. MEASURED on the card (`topk_probe`, 2026-12-03: `[64 candidates, 64
+    /// tokens]`, 8 slots, four-way ties in every token, element-exact at every slot of every
+    /// token) against the template the bake compiles (deeptools-rs `topk.ddl:217-229`, a stable
+    /// insertion: an element equal to a slot stops below it).
     /// `topkindex` emits the `[.., k]` indices, `topkvalue` the `[.., k]` values at those indices —
     /// the pair the graph compiler's fission produces (`nodeFissionFusion.cpp:6542+` fissures a
     /// "TopK" into "TopKValue"+"TopKIndex"), and the optimizer's own decomposition law
@@ -2115,6 +2130,12 @@ pub enum OpFunc {
     /// unit, arity, consts) the door emits against.
     TopKIndex,
     TopKValue,
+    /// `keepbyindex` — the masking leg of the same template (`topk.ddl:38`): the values `[in, y]`
+    /// kept at the lanes the pair's indices `[out, y]` name, every other element the descriptor's
+    /// `maskval` (`topk.ddl:60`, [`OpInfo::MaskValue`]). Its ring is the pair's: each core holds
+    /// its slots' indices, the selected flag passes core to core, and the end core writes
+    /// `SELECT(flag, x, maskval)` (`topk.ddl:247-293`).
+    KeepByIndex,
 }
 
 /// How an op function's DDL template binds a reduction's accumulator ([`OpFunc::reduction_binding`]).
@@ -2173,7 +2194,8 @@ impl OpFunc {
             OpFunc::MulI32ToI32 => Some(OpFunc::AddI32ToI32),
             OpFunc::AddI32ToI32 => Some(OpFunc::Sum),
             OpFunc::Sum => Some(OpFunc::Max),
-            OpFunc::Max => Some(OpFunc::Mean),
+            OpFunc::Max => Some(OpFunc::Min),
+            OpFunc::Min => Some(OpFunc::Mean),
             OpFunc::Mean => Some(OpFunc::Exx2),
             OpFunc::Exx2 => Some(OpFunc::Identity),
             OpFunc::Identity => Some(OpFunc::Maximum),
@@ -2187,7 +2209,8 @@ impl OpFunc {
             OpFunc::NotEqual => Some(OpFunc::Where3),
             OpFunc::Where3 => Some(OpFunc::TopKIndex),
             OpFunc::TopKIndex => Some(OpFunc::TopKValue),
-            OpFunc::TopKValue => None,
+            OpFunc::TopKValue => Some(OpFunc::KeepByIndex),
+            OpFunc::KeepByIndex => None,
         }
     }
 
@@ -2218,6 +2241,11 @@ impl OpFunc {
 }
 
 impl OpFunc {
+    /// [`OpFunc::Exx2`]'s half stick: the reduce writes E[x] at lanes `0..EXX2_HALF_STICK` of each
+    /// row's stick and E[x²] at `EXX2_HALF_STICK..2·EXX2_HALF_STICK` (the DDL's
+    /// `stick_replicated_dim_offset_elements`), and no lane past them.
+    pub const EXX2_HALF_STICK: u32 = 8;
+
     /// `matmul` for a PLAIN 2-D matmul (batch==1); `batchmatmul` for a true batched matmul
     /// (batch>1, the attention bmm). PROVEN 2026-07-07 by diffing torch-spyre's OWN generate_sdsc:
     /// for a batch=1 mm the reference emits opFuncName "matmul" with 2-D tensors ([mb,in]/[in,out]/
@@ -2277,6 +2305,7 @@ impl OpFunc {
             OpFunc::AddI32ToI32 => "addi32toi32",
             OpFunc::Sum => "sum",
             OpFunc::Max => "max",
+            OpFunc::Min => "min",
             OpFunc::Mean => "mean",
             // The ONLY runtime-supported spelling: plain `exx2` maps to OpFuncs::EXX2 →
             // exx2_fwd.smc (updatelibrary.cpp's libMapping). The `exx2_zeromean` spelling ddc
@@ -2299,6 +2328,7 @@ impl OpFunc {
             // arch_enums.cpp opFuncsToString :491-492).
             OpFunc::TopKIndex => "topkindex",
             OpFunc::TopKValue => "topkvalue",
+            OpFunc::KeepByIndex => "keepbyindex",
         }
     }
 
@@ -2380,9 +2410,10 @@ impl OpFunc {
             // SFP constants and the ring are ALL `ddl.internal_tensor`s or template-internal
             // constant units (`topk.ddl:87-115`), reached by no `ddl.get_external_constant` in
             // either operation_bind. Only `keepbyindex` (the masking leg, not this pair) reads an
-            // external `maskval`. Stated explicitly — not left to the `_` default — so the fact is
-            // pinned where the next reader looks for it.
-            OpFunc::TopKIndex | OpFunc::TopKValue => &[],
+            // external `maskval`, and it is the op's own data, not the op function's: it rides
+            // [`OpInfo::MaskValue`]. Stated explicitly — not left to the `_` default — so the fact
+            // is pinned where the next reader looks for it.
+            OpFunc::TopKIndex | OpFunc::TopKValue | OpFunc::KeepByIndex => &[],
             _ => &[],
         }
     }
@@ -2413,7 +2444,7 @@ impl OpFunc {
             // `summeanmaxexx2.ddl` binds the data AND the seeded accumulator — TWO inputs (the reduce
             // fixture: accum is `inputLabeledDs[1]`). The accumulator counts because these rows
             // bind it so ([`OpFunc::reduction_binding`] `Seeded`), so one data operand is the bind.
-            OpFunc::Sum | OpFunc::Max | OpFunc::Mean | OpFunc::Exx2 => Some(2),
+            OpFunc::Sum | OpFunc::Max | OpFunc::Min | OpFunc::Mean | OpFunc::Exx2 => Some(2),
             OpFunc::QuantScalePerTokenFp8 => Some(1),
             // `unary_pipeline.ddl:16` binds clip as `([%type_fp16], [%inptensor], [%outtensor])` —
             // ONE input. Both bounds are external constants, so unlike the seeded reduces there is no
@@ -2426,6 +2457,9 @@ impl OpFunc {
             // state is internal, so passing an accumulator makes it unmatchable exactly like the
             // fused scale above.
             OpFunc::TopKIndex | OpFunc::TopKValue => Some(1),
+            // `topk.ddl:38` binds keepbyindex as `([%inp1_tensor, %topk_output_tensor],
+            // [%mask_output_tensor])`: the values and the pair's indices.
+            OpFunc::KeepByIndex => Some(2),
             _ => None,
         }
     }
@@ -2437,7 +2471,9 @@ impl OpFunc {
     pub const fn reduction_binding(self) -> ReductionBinding {
         match self {
             // `summeanmaxexx2.ddl`: the accumulator is the output AND `inputLabeledDs[1]`.
-            OpFunc::Sum | OpFunc::Max | OpFunc::Mean | OpFunc::Exx2 => ReductionBinding::Seeded,
+            OpFunc::Sum | OpFunc::Max | OpFunc::Min | OpFunc::Mean | OpFunc::Exx2 => {
+                ReductionBinding::Seeded
+            }
             // The contraction's K, the fused per-token scale (`quant_scale_per_token.ddl:41`, an
             // on-chip `ddl.internal_tensor`) and the top-k ring (`topk.ddl:36-37`): the running
             // state is the template's own, so the output is only the output.
@@ -2445,7 +2481,8 @@ impl OpFunc {
             | OpFunc::BatchMatmul
             | OpFunc::QuantScalePerTokenFp8
             | OpFunc::TopKIndex
-            | OpFunc::TopKValue => ReductionBinding::Internal,
+            | OpFunc::TopKValue
+            | OpFunc::KeepByIndex => ReductionBinding::Internal,
             OpFunc::Transpose
             | OpFunc::Restickify
             | OpFunc::Add
@@ -2526,6 +2563,12 @@ impl OpFunc {
     /// in `emit_sdsc_tiled` alone.
     pub fn is_topk_pair(self) -> bool {
         matches!(self, OpFunc::TopKIndex | OpFunc::TopKValue)
+    }
+
+    /// Whether `topk.ddl` serves this op function: the pair, and the by-index keep over the pair's
+    /// indices (the vendor's `isTopkLikeOpFunc`, `dsc/dscdefn.cpp:164`).
+    pub fn in_topk_template(self) -> bool {
+        self.is_topk_pair() || self == OpFunc::KeepByIndex
     }
 
     /// True for the transcendental sfp ops that need the SFP polynomial constant
@@ -3721,6 +3764,9 @@ pub enum OpInfo {
     Exx2Scale(u32),
     /// A `clip`'s two bounds ([`ClipBounds`]), its `clipMin`/`clipMax` external constants.
     Clip(ClipBounds),
+    /// A `keepbyindex`'s `maskval` external constant (`topk.ddl:60`): the SEN169 word written to
+    /// every element the indices do not name.
+    MaskValue(u16),
     /// A SECOND `computeOp_` entry chained onto this (matmul) op's own PE/SFP-resident output,
     /// mirroring IBM's own golden fixture (`sdsc_bmm_lxopt.json`'s `MatMul_122`: `batchmatmul` +
     /// `biasadd`, the second reading AND writing the first's own output labeled-ds in place).
@@ -4693,6 +4739,45 @@ impl GatherRun {
     /// A run starting `dest` entries into the destination, with an explicit source base in elements.
     pub const fn split(dest: DestEntry, src_elems: u32) -> GatherRun {
         GatherRun { dest, src_elems }
+    }
+}
+
+/// ⭐⭐⭐ THE TOKEN-PLANE GATHERED CONTRACTION'S ENTRIES — at most ONE A CORE, the division the card
+/// computes it under.
+///
+/// MEASURED on the card (2026-12-06, one gathered contraction a bundle against a bank stick-blocked
+/// as the bake allocates it, every output element checked against the host): one entry a core is
+/// exact — 8, 16 and 32 entries, at `[k, n]` = `[2816, 704]` and `[704, 2816]`. Every division that
+/// puts two or more entries on a core is wrong from a clean bake, at one-stick and multi-stick `n`
+/// alike:
+///
+/// | entries | cores | `[k, n]`      | within 2% |
+/// |---------|-------|---------------|-----------|
+/// | 33      | 11    | `[2816, 704]` | 97.7%     |
+/// | 40      | 20    | `[704, 2816]` | 80.6%     |
+/// | 48      | 24    | `[2816, 704]` | 74.6%     |
+/// | 64      | 32    | `[2816, 64]`  | 67.6%     |
+/// | 96      | 32    | `[2816, 64]`  | 54.5%     |
+///
+/// So an entry count past the machine's cores has no division at all: [`Self::of`] is `None` there,
+/// the walk's fold leaves such a chain to land its rows, and the builder's token-plane arm divides
+/// `mb` by exactly this count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OneEntryACore(NonZeroU32);
+
+impl OneEntryACore {
+    /// `entries` index entries, one a core of the baked generation — `None` for none or for more
+    /// than its cores.
+    pub const fn of(entries: u32) -> Option<OneEntryACore> {
+        match NonZeroU32::new(entries) {
+            Some(e) if entries <= crate::device_gen::BUILD_CORES => Some(OneEntryACore(e)),
+            _ => None,
+        }
+    }
+
+    /// The entries, which are the cores the contraction divides over.
+    pub const fn get(self) -> u32 {
+        self.0.get()
     }
 }
 

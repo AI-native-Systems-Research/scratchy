@@ -1448,7 +1448,7 @@ impl StickLayout {
         Self::row_blocked_df(m, feat, Df::Fp16)
     }
     /// [`row_blocked`](Self::row_blocked) with an EXPLICIT device format (the fp8/int8 activation path).
-    pub(crate) const fn row_blocked_df(m: usize, feat: usize, df: Df) -> Self {
+    pub const fn row_blocked_df(m: usize, feat: usize, df: Df) -> Self {
         StickLayout {
             rows: m,
             cols: feat,
@@ -1470,6 +1470,23 @@ impl StickLayout {
             df,
             kind: StickKind::Kernel,
         }
+    }
+    /// ⭐ A KERNEL BLOCK'S WHOLE-STICK COLUMN BLOCKS — the `[k, n']` kernel block each run of
+    /// `elems` elements of this `[k, n]` kernel block holds. Stick-blocked on `n`, the block is its
+    /// `n / stick` stick columns of `k` sticks one after another, so each run of `n' / stick` of them
+    /// is a stick-major `[k, n']` block, contiguous: column block `q` is elements `q·k·n'..`. The
+    /// block itself where `elems` is all of it; `None` unless this is a kernel block and `elems` is
+    /// `k · n'` with `n'` whole sticks dividing `n`.
+    pub fn column_block(self, elems: u64) -> Option<StickLayout> {
+        let (k, n, stick) = (self.rows as u64, self.cols as u64, self.lanes() as u64);
+        let cols = (self.kind == StickKind::Kernel && k > 0 && elems.is_multiple_of(k))
+            .then_some(elems / k)
+            .filter(|c| *c > 0 && c.is_multiple_of(stick) && n.is_multiple_of(*c))?;
+        Some(StickLayout::kernel_df(
+            self.rows,
+            usize::try_from(cols).ok()?,
+            self.df,
+        ))
     }
     /// A FLAT row-major `[rows, cols]` tensor (stick NOT on the last re-tiled dim). fp16.
     pub fn flat(rows: usize, cols: usize) -> Self {
@@ -5659,7 +5676,7 @@ impl PagedKvPool {
     /// [..., 192, 256]`, and every TTFT cell matched the 256-row build to the millisecond.
     ///
     /// So the check is on what LOWERED. `chunk_form` says the model's causal block is chunk-formed at
-    /// the window's width (`NewBlockForm::of(PREFILL_CHUNK_SLOTS, hd, false) == Chunk`) — a model whose
+    /// the window's width (`NewBlockForm::of(PREFILL_CHUNK_SLOTS, false) == Chunk`) — a model whose
     /// block stays sub-blocked keeps its own shorter ladder by design. `baked` is every rung that
     /// lowered, `refused` every rung that did not and why, and `attempted` the ceiling the ladder was
     /// asked to reach. `Err` names the shortfall and each refusing rung's reason.
@@ -7291,8 +7308,8 @@ impl PageScratch {
 /// all `mq_pad` columns — the split-KV chunk's own form — it is a fixed handful of ops at any width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewBlockForm {
-    /// Stick-wide sub-blocks folded per query head: decode, every batch, every prompt rung that is not a
-    /// whole number of sticks, and every head dim past [`NewBlockForm::CHUNK_MAX_SLABS`].
+    /// Stick-wide sub-blocks folded per query head: decode, every batch, and every prompt rung that is
+    /// not a whole number of sticks.
     SubBlocks,
     /// One block per chunk ROW BLOCK ([`ChunkRowBlocks`]: a kv head at one feature slab, a query head
     /// above it) over all `mq_pad` columns: a prompt chunk whose width is a whole number of sticks (so
@@ -7302,21 +7319,12 @@ pub enum NewBlockForm {
 }
 
 impl NewBlockForm {
-    /// ⭐ THE WIDEST HEAD DIM, IN FEATURE SLABS, THE CHUNK FORM IS BUILT AT: one slab (granite-2b) and two
-    /// (granite-8b) — the two whose per-row-block score and per-slab value forms the split-KV chunk runs
-    /// on card. A wider head dim (the gemma bakes' 256 and 512) keeps the sub-blocks byte for byte.
-    pub(crate) const CHUNK_MAX_SLABS: u32 = 2;
-
-    /// The form a launch of `mq` rows at head width `hd` takes; `rows_are_requests` is a decode batch.
-    /// Takes the typed [`HeadWidth`], so the whole-stick law is by construction and the slab count
-    /// is [`HeadWidth::sticks`], never re-divided here.
-    pub const fn of(mq: u32, hd: HeadWidth, rows_are_requests: bool) -> NewBlockForm {
-        if !rows_are_requests
-            && mq >= POOL_STICK
-            && mq.is_multiple_of(POOL_STICK)
-            && hd.sticks() >= 1
-            && hd.sticks() <= Self::CHUNK_MAX_SLABS
-        {
+    /// The form a launch of `mq` rows takes; `rows_are_requests` is a decode batch. Every head width
+    /// is a whole number of feature slabs ([`HeadWidth`]), and a chunk row block exists at every slab
+    /// count ([`ChunkRowBlocks::of_group`]: a kv head's group at one slab, a query head above it), so
+    /// the head width never decides the form.
+    pub const fn of(mq: u32, rows_are_requests: bool) -> NewBlockForm {
+        if !rows_are_requests && mq >= POOL_STICK && mq.is_multiple_of(POOL_STICK) {
             NewBlockForm::Chunk
         } else {
             NewBlockForm::SubBlocks

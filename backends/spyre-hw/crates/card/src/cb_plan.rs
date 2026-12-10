@@ -297,26 +297,16 @@ pub(crate) fn site_cbs<T: ktir_superdsc::collective::Tp>(
             // `from`'s N messages are waited for N times, once per slot. Every rank's send is
             // this rank's own — the forward is SPMD and the fragment is the payload's — so this
             // rank's messages name `from`'s slots too.
-            // ⭐ ONE WAIT CB PER MESSAGE SLOT, OVER EVERY PEER OF THE EXCHANGE AT ONCE. The wdone
-            // barrier waits on a SET of sids (its list bitmask) and consumes one count from each —
-            // measured on four cards (`cards_all_gather`, `ONE_WAIT=1`: byte-exact, every wdone
-            // back to 0) — so the exchange's peers' landings into slot `s` are one CB, not one per
-            // peer. The pipeline names every peer's wait step in order (`TpConsume::peers`: every
-            // peer for an all-gather, the round's one partner for an all-reduce round); the CB for
-            // the slot is staged at the first and covers them all, so the later steps stage nothing.
-            CbStep::Wait { from, consume, .. } => {
+            // ⭐ ONE WAIT CB PER (PEER, MESSAGE SLOT) — a wait names one sid, by type
+            // (`BatchedCb::Wait`), so the consume behind an exchange's waits starts only once
+            // every one of them has retired: every peer's every message has landed.
+            CbStep::Wait { from, .. } => {
                 let Some(BoundCollective { send, .. }) = bound else {
                     bail!("group {index} waits with no binding");
                 };
-                if consume.peers().next() != Some(from) {
-                    continue;
-                }
-                // Any peer's messages enumerate the slots — every peer's fragment is the same
-                // size (the even-split law on `TpConsume::send_fragment`) — and `from` is the
-                // exchange's first peer here.
                 for m in send.messages(from) {
                     out.push(BatchedCb::Wait {
-                        sids: consume.peers().map(|p| Sid::of(p, m.slot).get()).collect(),
+                        sid: Sid::of(from, m.slot).get(),
                     });
                 }
             }
@@ -500,7 +490,7 @@ mod tests {
             operand: scratchy_target_spyre::bundle_code::PlaceId::Act(7),
             fragment: fragments(1, 2048, Payload::from(WireBytes::CAP)).unwrap()[0],
             plays_at: me,
-            cut: WindowCut::of_collective(0),
+            cut: WindowCut::ALL[0],
             exchange: Exchange::EveryPeer,
         }
     }
@@ -511,12 +501,12 @@ mod tests {
 
     /// A consume site, at every world: a send to every peer — each reading its operand through the
     /// consume launch's own base for that segment, landing at this rank's block through its
-    /// weight-segment base, signalling on this rank's sid, naming the peer's BAT entry — then a
-    /// wait on every peer's sid, then the barriered consume.
+    /// weight-segment base, signalling on this rank's sid, naming the peer's BAT entry — then one
+    /// wait per peer, on that peer's sid, then the barriered consume.
     #[test]
     fn a_consume_site_sends_to_and_waits_on_every_peer() {
         fn check<T: Tp>() {
-            let cut = WindowCut::of_collective(1);
+            let cut = WindowCut::ALL[1];
             for me in ranks::<T>() {
                 let send = TpSend {
                     consume: consume(me),
@@ -538,8 +528,8 @@ mod tests {
                 .unwrap();
                 let peers: Vec<Rank<T>> = me.peers().collect();
                 let n = peers.len();
-                // A send to every peer, ONE wait over every peer's sid, the consume.
-                assert_eq!(cbs.len(), n + 2, "world {}", <T as World>::RANKS);
+                // A send to every peer, a wait on every peer's sid, the consume.
+                assert_eq!(cbs.len(), 2 * n + 1, "world {}", <T as World>::RANKS);
                 for (i, to) in peers.iter().enumerate() {
                     let BatchedCb::Send(s) = &cbs[i] else {
                         panic!("the sends lead");
@@ -563,9 +553,11 @@ mod tests {
                         (11, 1, 1 << 20)
                     );
                 }
-                let want: Vec<u8> = peers.iter().map(|&p| Sid::of(p, slot).get()).collect();
-                assert!(matches!(&cbs[n], BatchedCb::Wait { sids } if *sids == want));
-                assert!(matches!(cbs[n + 1], BatchedCb::Consume(_)));
+                for (i, &from) in peers.iter().enumerate() {
+                    let want = Sid::of(from, slot).get();
+                    assert!(matches!(&cbs[n + i], BatchedCb::Wait { sid } if *sid == want));
+                }
+                assert!(matches!(cbs[2 * n], BatchedCb::Consume(_)));
             }
         }
         check::<TpWorld<2>>();
@@ -580,7 +572,7 @@ mod tests {
     #[test]
     fn a_pairwise_round_site_sends_to_and_waits_on_its_partner_alone() {
         fn check<T: Tp>() {
-            let cut = WindowCut::of_collective(0);
+            let cut = WindowCut::ALL[0];
             let slot = LandingSlot::of(cut, 0).unwrap();
             for me in ranks::<T>() {
                 for round in pairwise_rounds::<T>() {
@@ -615,7 +607,7 @@ mod tests {
                         (Sid::of(me, slot).get(), partner.get() as u8, true)
                     );
                     assert!(
-                        matches!(&cbs[1], BatchedCb::Wait { sids } if *sids == [Sid::of(partner, slot).get()])
+                        matches!(&cbs[1], BatchedCb::Wait { sid } if *sid == Sid::of(partner, slot).get())
                     );
                     assert!(matches!(cbs[2], BatchedCb::Consume(_)));
                 }
@@ -635,7 +627,7 @@ mod tests {
         type W4 = TpWorld<4>;
         let me = Rank::<W4>::of::<0>();
         let cap = WireBytes::CAP.get();
-        let cut = WindowCut::of_collective(0);
+        let cut = WindowCut::ALL[0];
         let send = TpSend {
             consume: consume(me),
             source_segment: 0,
@@ -655,8 +647,8 @@ mod tests {
         )
         .unwrap();
         let peers: Vec<Rank<W4>> = me.peers().collect();
-        // Two messages to each peer, one wait per message slot over every peer, the consume.
-        assert_eq!(cbs.len(), peers.len() * 2 + 2 + 1);
+        // Two messages to each peer, one wait per (peer, message), the consume.
+        assert_eq!(cbs.len(), peers.len() * 2 + peers.len() * 2 + 1);
         for (p, to) in peers.iter().enumerate() {
             let sends: Vec<&RdmaSend> = cbs[2 * p..2 * p + 2]
                 .iter()
@@ -686,10 +678,15 @@ mod tests {
                 [Sid::of(me, slot(0)).get(), Sid::of(me, slot(1)).get()]
             );
         }
-        let waits = &cbs[2 * peers.len()..2 * peers.len() + 2];
-        for m in 0..2 {
-            let want: Vec<u8> = peers.iter().map(|&p| Sid::of(p, slot(m)).get()).collect();
-            assert!(matches!(&waits[m as usize], BatchedCb::Wait { sids } if *sids == want));
+        let waits = &cbs[2 * peers.len()..4 * peers.len()];
+        for (p, &from) in peers.iter().enumerate() {
+            for m in 0..2u32 {
+                let want = Sid::of(from, slot(m)).get();
+                assert!(matches!(
+                    &waits[2 * p + m as usize],
+                    BatchedCb::Wait { sid } if *sid == want
+                ));
+            }
         }
         assert!(matches!(cbs.last(), Some(BatchedCb::Consume(_))));
     }

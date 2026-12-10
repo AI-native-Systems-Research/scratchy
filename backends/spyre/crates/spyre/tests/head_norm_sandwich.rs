@@ -29,6 +29,9 @@
 //!         (a skip connection reading the flat view) and the matcher returns
 //!         `None`, and the graph lowers to EXACTLY the un-fused programs
 //!         (compared by serialized descriptor bytes + program kinds).
+//!   (iv)  A SHARED VIEW — one per-head view read by two norms (gemma-4's k_eq_v
+//!         K and V) folds to one windowed program per norm, no reshape left, and
+//!         both outputs reproduce `eval_dag` on the emulator.
 //!
 //! The golden oracle is `scratchy_subtile::subtile_ir::eval_dag` — the host
 //! reference the whole tree already treats as ground truth, and which treats a
@@ -386,6 +389,170 @@ fn a_whole_row_rmsnorm_never_enters_the_windowed_path() {
             ktir_superdsc::ktir_node::Program::RmsNorm,
             "the whole-row norm lowers through the ordinary rmsnorm door"
         );
+    }
+}
+
+// ── GATE (iv): A SHARED VIEW — every norm reading it folds, the view vanishes ────
+
+/// gemma-4's global-layer K/V shape (`attention_k_eq_v`), hand-built: ONE per-head view
+/// of the K projection, normalized twice — gained for K, unit for V — each flattened back:
+///
+///   t0 = x `[m, H·D]` (source)          t1 = gamma `[1, D]` (source)
+///   t2 = split view `[m·H, D]`           Reshape{Times(H), D}
+///   t3 = K norm `[m·H, D]`               RmsNorm(t2, t1)
+///   t4 = V norm `[m·H, D]`               RmsNormUnit(t2)
+///   t5 = K flatten-back `[m, H·D]`       Reshape{Times(1), H·D}(t3)
+///   t6 = V flatten-back `[m, H·D]`       Reshape{Times(1), H·D}(t4)
+///   t7 = a sink `Add(t5, t6)`
+fn shared_view_ir(
+    m: u32,
+    heads: u32,
+    d: u32,
+    gain: GainConvention,
+) -> SubtileIR<scratchy_subtile::subtile_ir::NeoX> {
+    let full = heads * d;
+    let split_rows = m * heads;
+    let tensors = vec![
+        TensorShape::lit(m, full),
+        TensorShape::lit(1, d),
+        TensorShape::lit(split_rows, d),
+        TensorShape::lit(split_rows, d),
+        TensorShape::lit(split_rows, d),
+        TensorShape::lit(m, full),
+        TensorShape::lit(m, full),
+        TensorShape::lit(m, full),
+    ];
+    let tr = |t: usize| TensorRegion {
+        tensor: TensorId::from_index(t),
+        region: tensors[t].whole(),
+    };
+    let mk = |id: usize, op: SubOp, inputs: Vec<TensorRegion>, output: usize| SubtileNode {
+        id: SubtileId::from_index(id),
+        op,
+        inputs,
+        output: tr(output),
+    };
+    let split = SubOp::Reshape {
+        rows: RowScale::Times(heads.try_into().unwrap()),
+        cols: d,
+    };
+    let flatten = SubOp::Reshape {
+        rows: RowScale::Times(1.try_into().unwrap()),
+        cols: full,
+    };
+    let nodes = vec![
+        mk(0, split, vec![tr(0)], 2),
+        mk(1, SubOp::RmsNorm { eps: 1e-6, gain }, vec![tr(2), tr(1)], 3),
+        mk(2, SubOp::RmsNormUnit { eps: 1e-6 }, vec![tr(2)], 4),
+        mk(3, flatten, vec![tr(3)], 5),
+        mk(4, flatten, vec![tr(4)], 6),
+        mk(5, SubOp::Elementwise(EwKind::Add), vec![tr(5), tr(6)], 7),
+    ];
+    SubtileIR {
+        dims: Dims::default(),
+        tensors,
+        num_sources: 2,
+        nodes,
+        result: TensorId::from_index(7),
+        op_output: Vec::new(),
+    }
+}
+
+/// A view read by TWO per-head norms folds to TWO windowed programs over the original
+/// tensor — no reshape program at all — and both flattened outputs, and the sink reading
+/// them, reproduce `eval_dag`'s UN-fused value on the emulator.
+#[test]
+fn a_shared_view_folds_into_one_windowed_program_per_norm() {
+    for &(m, heads, d) in &[(7u32, 2u32, 256u32), (1, 2, 512)] {
+        for &gain in &[GainConvention::Scale, GainConvention::OnePlusScale] {
+            let ir = shared_view_ir(m, heads, d, gain);
+            let srcs: Vec<Vec<f32>> = (0..ir.num_sources as usize)
+                .map(|id| {
+                    let t = ir.tensors[id];
+                    synth(id, (t.rows.len() * t.cols.len()) as usize)
+                })
+                .collect();
+            let refs: Vec<&[f32]> = srcs.iter().map(|v| v.as_slice()).collect();
+            let bufs = scratchy_subtile::subtile_ir::eval_dag(&ir, &refs);
+            let weight_ids = std::collections::HashSet::new();
+            let (ops, _layout) = superdsc::lower_graph_to_ktir::<
+                ktir_superdsc::collective::TpWorld<1>,
+                _,
+            >(
+                &ir,
+                &weight_ids,
+                superdsc::ActiveCap::FULL,
+                false,
+                superdsc_pair_of_one_request(&ir, m),
+                scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
+            )
+            .unwrap_or_else(|e| panic!("lower the shared view (m={m}, H={heads}, D={d}): {e:?}"));
+            let programs: Vec<(&str, ktir_superdsc::ktir_node::Program)> = ops
+                .iter()
+                .filter_map(|e| e.ktir.as_ref().map(|k| (k.func.name, k.program)))
+                .collect();
+            let windowed: Vec<&str> = programs
+                .iter()
+                .filter(|(_, p)| {
+                    matches!(p, ktir_superdsc::ktir_node::Program::WindowedRmsNorm { .. })
+                })
+                .map(|(n, _)| *n)
+                .collect();
+            assert_eq!(
+                windowed,
+                ["rmsnorm_s1", "rmsnorm_s2"],
+                "one windowed program per norm, each named by its norm (m={m}, H={heads}, D={d}): {programs:?}"
+            );
+            assert!(
+                programs
+                    .iter()
+                    .all(|(_, p)| *p != ktir_superdsc::ktir_node::Program::Reshape),
+                "every reshape folds away: {programs:?}"
+            );
+
+            let outputs = [5u64, 6, 7];
+            let groups =
+                superdsc::ktir_groups(&ops, superdsc::FoldGrouping::Split, Some(0)).unwrap();
+            let mut session = scratchy_target_spyre::runner::SpyreSession::new_multi(
+                &[(&groups, &outputs)],
+                Vec::new(),
+            )
+            .expect("build the shared-view session");
+            let out = session
+                .run_step(
+                    0,
+                    srcs.iter()
+                        .enumerate()
+                        .map(|(id, v)| {
+                            (
+                                id as u64,
+                                v.clone(),
+                                vec![
+                                    ir.tensors[id].rows.len() as usize,
+                                    ir.tensors[id].cols.len() as usize,
+                                ],
+                            )
+                        })
+                        .collect(),
+                    &outputs.map(|t| (t, 0)),
+                )
+                .expect("run the shared-view graph");
+            for tid in outputs {
+                let golden = &bufs[tid as usize];
+                let got = &out[&tid];
+                assert_eq!(
+                    got.len(),
+                    golden.len(),
+                    "t{tid} width (m={m}, H={heads}, D={d})"
+                );
+                for (i, (g, w)) in golden.iter().zip(got).enumerate() {
+                    assert!(
+                        (g - w).abs() <= 2e-2 * g.abs().max(1.0),
+                        "m={m}, H={heads}, D={d}, {gain:?}: t{tid}[{i}] golden={g} windowed={w}"
+                    );
+                }
+            }
+        }
     }
 }
 

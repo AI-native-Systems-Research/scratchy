@@ -20,7 +20,7 @@
 //! as the ONE implementation rather than something each consumer re-derives.
 
 use crate::addr::{DevOff, Win};
-use crate::place::{PlaceId, SynthId};
+use crate::place::{HeldId, PlaceId, SynthId};
 use crate::sdsc_abstract::{KindTag, StickKind, StickLayout, Stk};
 use crate::superdsc_error::SuperDscError;
 use crate::superdsc_opspec::{DataFormat, Df};
@@ -129,6 +129,50 @@ pub enum WeightTail {
     Spilled { segment: u32, bytes: u64 },
 }
 
+/// ⭐ ONE SCRATCH REGION FOR A WHOLE WORLD — the largest [`SegRole::Intermediate`] extent any
+/// session of the world allocates, folded once over the world's sessions by the bake (`max`, never
+/// a sum) and stamped into every one of their layouts.
+///
+/// An intermediate is produced and consumed inside one forward (its role: lifetime-colored scratch,
+/// no host bind, no readback), and a world's forwards run one at a time on each card's queue, a
+/// step's host sends queued behind the previous step's compute. So every session of a world can run
+/// its forwards out of one region: the owner allocates it at this extent, every other session holds
+/// a placeholder and takes the owner's region. A world whose sessions each allocated their own paid
+/// the SUM — at gemma-4-26b's prompt ladder, 20 GB of a 96 GiB card for regions no two forwards
+/// ever used at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
+pub struct ScratchArena(u64);
+
+impl ScratchArena {
+    /// The arena that covers one session's intermediate extent.
+    pub const fn of_extent(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
+    /// The arena that covers every one of `extents` — each session's own intermediate extent.
+    pub fn covering(extents: impl IntoIterator<Item = u64>) -> Self {
+        extents
+            .into_iter()
+            .map(Self::of_extent)
+            .fold(Self::default(), Self::with)
+    }
+
+    /// Whether a session whose intermediate extent is `bytes` runs inside this arena.
+    pub const fn covers(self, bytes: u64) -> bool {
+        bytes <= self.0
+    }
+
+    /// The arena two worlds' sessions need together: the larger.
+    pub const fn with(self, other: ScratchArena) -> Self {
+        if self.0 >= other.0 { self } else { other }
+    }
+
+    /// The bytes.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
 impl WeightTail {
     /// ⭐ WHETHER SEGMENT `seg` HOLDS WEIGHTS — the weight segment, and the slot a spilled tail moved
     /// to. The one statement of which regions are weight regions: the bake's residency charges them
@@ -154,26 +198,20 @@ impl WeightTail {
 // enforcement chain.
 
 impl SegRole {
-    pub fn segment(self) -> usize {
+    pub const fn segment(self) -> usize {
         self as usize
     }
 }
 
-/// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the bake's verdict over the placements it packed,
-/// stated ONCE here (beside the [`SegRole`] it is a fold over) and carried to the runtime as a
-/// bundle field, never re-derived by walking the placements at load.
-///
-/// A segment is step-bound iff it holds a placement whose role is not [`SegRole::Weight`]: the
-/// weight segment's residents — the packed weights, the banks, a spilled tail, and the tp-recv
-/// window blocks minted into it AS weights — are the only placements the host never writes per
-/// step. Everything else it may: `Activation` placements are the per-step inputs and the consts
-/// re-bound per step, `Intermediate` (and its color segments 5/6) placements are written where a
-/// step's own bind names them, and the `Kv` pools and the `Logits` row round out the segments a
-/// step can reach. The runtime's shadow law consumes this as-is — a step-bound slot is born with
-/// a sized host shadow, every other host-staged slot is device-only past the boot wave — so the
-/// verdict decides host RSS, and it is the bake's to state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
-pub struct StepBoundSegs(pub [bool; 7]);
+/// ⭐ THE HELD SEGMENT — where a value whose bytes no op writes lives: a [`PlaceId::Held`]
+/// ([`BundleLayout::held`]), and the paged steps' static seats (the `kv_row_pool` and the int32
+/// zero). Its one property is that the session allocates it ITSELF and fills it at boot: no other
+/// session's forward writes it, and no launch shifts it. So what an op reads there and no op
+/// writes is the session's own. The intermediate segment is not that: every session of a world
+/// runs its forwards out of one arena there. It is the second intermediate colour; a colour holds
+/// only values a forward writes before it reads them, and a held value sits past the packed
+/// colours, so the two share the segment without sharing a byte.
+pub const HELD_SEGMENT: usize = 5;
 
 /// ⭐ ONE LAYER'S KV REGION — the bank of the KV segment that holds one (class, iteration) launch
 /// block's pools. Every layer's pools are their OWN device allocation, at the same intra-layer
@@ -242,6 +280,22 @@ pub struct RetileDescriptor {
     pub word_length: u32,
 }
 
+/// The order of each row of a buffer allocated row-outermost — what a row's bytes are, which every
+/// reader of the row takes from here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowOrder {
+    /// The row's elements in order — the paged KV cache's rows.
+    Elements,
+    /// The row is one matmul kernel block, stick-blocked on its `n` ([`StickLayout::kernel_df`]) —
+    /// a dense weight's staged tile, one a row.
+    KernelBlock(StickLayout),
+}
+
+/// Every row-outermost buffer's [`RowOrder`], written only by its allocation
+/// ([`BundleLayout::allocate_row_outermost`], [`BundleLayout::allocate_kernel_rows`]).
+#[derive(Clone, Debug, Default)]
+pub struct RowOrders(std::cell::RefCell<std::collections::BTreeMap<u32, RowOrder>>);
+
 /// The whole-bundle memory plan: every tensor → (segment, offset, size, role),
 /// plus each segment's total packed bytes. Exported as `bundle_layout.json` for
 /// the resident executor (which allocates one region per occupied segment).
@@ -299,6 +353,12 @@ pub struct BundleLayout {
     /// ⭐ THE SEGMENT BUDGET'S VERDICT on the non-per-layer weight tail — see [`WeightTail`].
     #[serde(default)]
     pub weight_tail: WeightTail,
+    /// ⭐ THE SCRATCH REGION OF THE WORLD THIS LAYOUT RUNS IN — see [`ScratchArena`]. Stamped when
+    /// the bake places the world's pool, the same pass that places every session's KV pools, so
+    /// every layout a session launches carries its world's arena. A world fact, not this bundle's:
+    /// kept out of the bundle's own serialization.
+    #[serde(skip)]
+    pub world_scratch: ScratchArena,
     /// Matmul KERNEL weights → their device-tile [`RetileDescriptor`] (built ONLY via
     /// `DeviceTileLayout`, the same witness the per-core address uses). The PT array
     /// reads the device TILE layout `[out/64, in, 64]`, NOT the row-major flat bytes;
@@ -355,6 +415,10 @@ pub struct BundleLayout {
     /// so a runtime diagnostic can look up a synthetic intermediate's address by NAME, the same way
     /// it looks up a `t{id}`'s.
     pub synth: std::cell::RefCell<SynthAlloc>,
+    /// ⭐ HELD PLACEMENTS — the [`PlaceId::Held`]s the lowering minted ([`Self::held`]), bump-
+    /// allocated in [`HELD_SEGMENT`] above that segment's packed placements, never in the
+    /// intermediate segment [`Self::synth`] fills.
+    pub held: std::cell::RefCell<SynthAlloc>,
     /// ⭐ PINNED-LX INTERMEDIATES — the residency twin of [`Self::synth`]. A tensor declared
     /// here (via [`Self::synth_lx_op_local`]) is addressed in the per-core LX scratchpad at a pinned
     /// byte address instead of the Intermediate HBM segment: its producer replicates across
@@ -390,6 +454,10 @@ pub struct BundleLayout {
     /// cleared with [`Self::lx_division`]; [`WriterDivision::Declined`] outside a planned program.
     #[serde(skip)]
     pub lx_writers: std::cell::Cell<WriterDivision>,
+    /// ⭐ THE SCRATCHPAD PLAN'S RESULT PLACEMENT — where a program's lane-for-lane results go while it
+    /// is lowered under a plan ([`ResultPlacement`]); [`ResultPlacement::Minted`] otherwise.
+    #[serde(skip)]
+    pub result_placement: std::cell::Cell<ResultPlacement>,
     /// THE arrangement authority: `tensor name → its ONE device [`StickLayout`]`. The FIRST op to
     /// address a tensor declares its layout; every later op must address it EQUIVALENTLY
     /// ([`StickLayout::addr_eq`]) or `declare_arrangement` returns a build `Err` naming the tensor. A
@@ -398,6 +466,10 @@ pub struct BundleLayout {
     /// Interior-mutable so the `&layout`-threaded `emit_sdsc` can declare on first sight.
     #[serde(skip)]
     pub arrangements: std::cell::RefCell<std::collections::BTreeMap<String, StickLayout>>,
+    /// The order of each row of every buffer allocated row-outermost — stated with its arrangement,
+    /// by the one allocation ([`Self::row_order`]); empty where a layout is built.
+    #[serde(skip)]
+    pub row_orders: RowOrders,
     /// BYTES BETWEEN TWO REQUESTS' KV inside one page+layer — [`PagedKvPool::request_stride`] in
     /// bytes, or 0 when this bundle has no paged KV.
     ///
@@ -518,6 +590,39 @@ impl SynthAlloc {
             .iter()
             .map(|(name, &o)| (name.as_str(), o, self.sizes[name]))
     }
+}
+
+/// A minted tensor's place ([`BundleLayout::minted`]): its segment, its offset there, and the
+/// footprint its allocator reserved with the offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Minted {
+    pub segment: usize,
+    pub offset: FlitOffset,
+    pub bytes: u64,
+}
+
+/// The segment each minted allocator fills, as `[scratch, held]` — the scratch
+/// ([`BundleLayout::synth`]) in the intermediate segment, the held ([`BundleLayout::held`]) in
+/// [`HELD_SEGMENT`]. The one statement of it: the allocators are seeded from it
+/// ([`minted_allocators`]) and every lookup of a minted tensor reads it.
+const MINTED_SEGMENTS: [usize; 2] = [SegRole::Intermediate.segment(), HELD_SEGMENT];
+
+/// A layout's two minted allocators, `[scratch, held]`, each starting above its segment's packed
+/// placements (`segment_bytes`, the packed extents), so a minted tensor shares no byte with a
+/// packed one. Every layout constructor takes its allocators from here.
+pub fn minted_allocators(segment_bytes: &[u64; 7]) -> [std::cell::RefCell<SynthAlloc>; 2] {
+    MINTED_SEGMENTS.map(|seg| std::cell::RefCell::new(SynthAlloc::new(segment_bytes[seg])))
+}
+
+/// A minted tensor's declared footprint as the allocators take it. A tensor of no bytes has a zero
+/// extent, which no op can read or write, so it is refused where it is declared.
+fn declared_extent(name: &str, bytes: u64) -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(bytes).unwrap_or_else(|| {
+        panic!(
+            "'{name}' declared at 0 bytes — a tensor with a zero extent is not a tensor; the \
+             declaring site's dims (or the placement it shadows) are wrong"
+        )
+    })
 }
 
 /// LX scratchpad size per core — the SAME fact `superdsc_opspec`'s
@@ -762,9 +867,15 @@ impl LxPlanWindow {
 /// divisions torch-spyre's compiled walks take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkDivision {
-    /// One batch of the walk's batched contractions a core, `n` of them: its decode trip (all-heads
-    /// contractions split by batch, each core's kernel in its LX).
-    Batches(u32),
+    /// The walk's batched contractions split by batch, `batches` of them of `rows` rows each, each
+    /// batch's rows into `chunks` contiguous runs, one run a core.
+    /// - One chunk is the decode trip: all-heads contractions, each core's kernel in its LX.
+    /// - More is the grouped expert trip: each batch's kernel read from HBM by the cores of its rows.
+    Batches {
+        batches: u32,
+        rows: u32,
+        chunks: std::num::NonZeroU32,
+    },
     /// The walk's per-head rows held query-row-major (row `p·heads + h`) and split into `chunks`
     /// contiguous runs, one a core: its prompt trip (contractions split by rows, every core reading
     /// one shared kernel per query head from HBM).
@@ -775,8 +886,22 @@ impl WalkDivision {
     /// The row groups the walk's elementwise and reduce ops divide into.
     pub const fn row_groups(self) -> u32 {
         match self {
-            WalkDivision::Batches(n) => n,
+            WalkDivision::Batches {
+                batches, chunks, ..
+            } => batches * chunks.get(),
             WalkDivision::HeadsInner { chunks } => chunks,
+        }
+    }
+
+    /// The row runs each batch's rows split into when this divides the walk by a batched
+    /// contraction's own `batch` batches, one batch a core group ([`WalkDivision::Batches`]); `None`
+    /// otherwise.
+    pub const fn batch_runs(self, batch: u32) -> Option<std::num::NonZeroU32> {
+        match self {
+            WalkDivision::Batches {
+                batches, chunks, ..
+            } if batches == batch => Some(chunks),
+            WalkDivision::Batches { .. } | WalkDivision::HeadsInner { .. } => None,
         }
     }
 
@@ -784,10 +909,23 @@ impl WalkDivision {
     /// op: the decode trip's, one batch a core, and the prompt trip's, every batch on every core.
     pub const fn one_op_over(self, batch: u32) -> bool {
         match self {
-            WalkDivision::Batches(n) => n == batch,
+            WalkDivision::Batches { .. } => self.batch_runs(batch).is_some(),
             WalkDivision::HeadsInner { .. } => true,
         }
     }
+}
+
+/// Where a lane-for-lane op's result is placed ([`BundleLayout::result_placement`]) — a placement,
+/// so the scratchpad plan's to choose ([`crate::emit::lx_plan`]), never a law of the op.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResultPlacement {
+    /// Every result in a buffer of its own: the tree's placement.
+    #[default]
+    Minted,
+    /// A result written over a lane operand it reads for the last time, where the two share one
+    /// frame: the operand's bytes are dead once the op has read each lane, so the result takes its
+    /// buffer and no further value is placed.
+    OverDyingOperand,
 }
 
 /// ⭐ WHETHER A CORE-LOCAL TENSOR TAKES THIS WINDOW. Each core's slice sits at the pin, so the views
@@ -914,7 +1052,14 @@ pub fn synth_footprint_bytes(dims: &[u32], df: Df) -> u64 {
     let stick_elems = df.elems_per_stick();
     let word_length = df.word_length();
     let inner = dims.last().copied().unwrap_or(stick_elems);
-    let inner_stick = inner.div_ceil(stick_elems) * stick_elems;
+    // ⭐ AN fp32 ROW HOLDS THE WIDTH A POINTWISE OP SWEEPS IT AT — whole pointwise units
+    // ([`crate::work::DeviceWidth::pointwise_unit`]), two fp32 sticks for a row narrower than 64
+    // lanes. A `[·, 1]` column is read lane 0 per row (the per-row law) and holds its one stick.
+    let unit = match df {
+        Df::Fp32 if inner > 1 => crate::work::DeviceWidth::pointwise_unit(df),
+        _ => stick_elems,
+    };
+    let inner_stick = inner.div_ceil(unit) * unit;
     // The product of the outer dims (1 for a rank-1 tensor). A zero outer dim is a zero-byte
     // tensor, which the allocator's door refuses — never rounded up to one row.
     let outer: u64 = dims
@@ -1034,18 +1179,24 @@ impl std::hash::Hash for BundleLayout {
             kv_bank_bytes,
             kv_block_banks: _,
             weight_tail,
+            // The world's fact, not this bundle's plan: the arena sizes the region a session
+            // allocates, and no program or placement of the bundle reads it.
+            world_scratch: _,
             kernel_weights,
             scalarmul_scales,
             weight_scale_folds,
             rope_class_hds,
             attn_class_hds,
             synth,
+            held,
             lx: _,
             lx_planned: _,
             lx_probe: _,
             lx_division: _,
             lx_writers: _,
+            result_placement: _,
             arrangements: _,
+            row_orders: _,
             kv_request_stride_bytes,
             num_sources,
             resident_source_tids,
@@ -1066,6 +1217,7 @@ impl std::hash::Hash for BundleLayout {
         rope_class_hds.hash(h);
         attn_class_hds.hash(h);
         synth.borrow().hash(h);
+        held.borrow().hash(h);
         kv_request_stride_bytes.hash(h);
         num_sources.hash(h);
         resident_source_tids.hash(h);
@@ -1076,26 +1228,6 @@ impl BundleLayout {
     /// The identity behind an emitted operand's spelling, or `None` if nothing minted it.
     pub fn id_of(&self, name: &str) -> Option<PlaceId> {
         self.ids.borrow().get(name).copied()
-    }
-
-    /// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the ONE fold that states it, over the
-    /// placements this layout packed (synthetics included: they are intermediates, minted into
-    /// the Intermediate segment during emission, so they count exactly as the placed
-    /// intermediates do). Ask it when the placements are FINAL — at the bake, after emission —
-    /// and carry the [`StepBoundSegs`] it answers to the runtime as a bundle field; the runtime
-    /// reads the verdict and never re-derives it.
-    pub fn step_bound_segs(&self) -> StepBoundSegs {
-        let mut has = [false; 7];
-        for p in self.placements.values() {
-            if p.role != SegRole::Weight && p.segment < has.len() {
-                has[p.segment] = true;
-            }
-        }
-        let intermediate = SegRole::Intermediate.segment();
-        if !self.synth.borrow().is_empty() && intermediate < has.len() {
-            has[intermediate] = true;
-        }
-        StepBoundSegs(has)
     }
 
     /// ⭐ THE P TABLE A ROPE OF HEAD DIM `hd` READS — its class's tid off [`Self::rope_class_hds`]
@@ -1239,9 +1371,9 @@ impl BundleLayout {
             }
             return Ok(());
         }
-        // A SYNTHETIC intermediate — declared or refused; the mint never allocates.
-        let s = self.synth.borrow();
-        match s.size(name) {
+        // A MINTED tensor (a synthetic or a held placement) — declared or refused; the mint never
+        // allocates.
+        match self.minted(name).map(|m| m.bytes) {
             None => Err(format!(
                 "{what}: '{name}' is windowed but was never declared to the layout. Every \
                  intermediate is known at bake — declare it with `BundleLayout::synth(id, dims)` \
@@ -1251,9 +1383,9 @@ impl BundleLayout {
                 if end_bytes > fp {
                     return Err(format!(
                         "{what}: the operand window [{off_elems}, {end_elems}) = {end_bytes}B of \
-                         '{name}' exceeds its declared synth footprint {fp}B — the sweep would \
-                         run past the intermediate into the next one. Fix the declared shape \
-                         (`BundleLayout::synth`) or the op's view/extents."
+                         '{name}' exceeds its declared footprint {fp}B — the sweep would run \
+                         past the tensor into the next one. Fix the declared shape \
+                         (`BundleLayout::synth` / `BundleLayout::held`) or the op's view/extents."
                     ));
                 }
                 if fp < shape_bytes {
@@ -1364,9 +1496,20 @@ impl BundleLayout {
     }
 
     /// The division an elementwise op under the law takes: the scratchpad plan's row groups while it
-    /// is in force ([`Self::lx_division`]), else the law's own resolution.
+    /// is in force ([`Self::lx_division`]) — its batches, where the plan divides a grouped trip's
+    /// batches into row runs, so an op over the trip's batches numbers its cores as the trip's
+    /// contractions do — else the law's own resolution.
     pub fn ew_law(&self, stick_major: bool, core_local: bool) -> crate::work::EwDivision {
         match self.lx_division.get() {
+            Some(WalkDivision::Batches {
+                batches,
+                rows,
+                chunks,
+            }) if chunks.get() > 1 => crate::work::EwDivision::Batches {
+                batches,
+                rows,
+                chunks,
+            },
             Some(d) => crate::work::EwDivision::Groups(d.row_groups()),
             None => crate::work::EwDivision::Law.resolve(stick_major, core_local),
         }
@@ -1798,27 +1941,82 @@ impl BundleLayout {
     /// The byte-exact core of [`Self::synth_df`]: bump-allocate `bytes` for `id`, once.
     fn synth_bytes(&self, id: SynthId, bytes: u64) {
         let name = id.to_string();
-        let bytes = std::num::NonZeroU64::new(bytes).unwrap_or_else(|| {
-            panic!(
-                "synthetic '{name}' declared at 0 bytes — a tensor with a zero extent is not a \
-                 tensor; the declaring site's dims (or the placement it shadows) are wrong"
-            )
-        });
+        let bytes = declared_extent(&name, bytes);
         // The IDENTITY is recorded even when the OFFSET already exists: declaration order decides
         // the offset, never the identity.
         self.ids.borrow_mut().insert(name.clone(), id.place());
         self.synth.borrow_mut().take(name, bytes);
     }
 
-    /// ⭐ THE SEGMENT EXTENTS THIS LAYOUT ADDRESSES — [`Self::segment_bytes`], the Intermediate
-    /// segment grown to the synthetic allocator's high-water mark ([`SynthAlloc::high_water`]).
-    /// Every synthetic sits above the packed intermediates, so the packed extent alone ends below
+    /// Declare a HELD placement ([`PlaceId::Held`]) at its FULL fp16 shape (`dims`,
+    /// outermost→innermost) in [`HELD_SEGMENT`] — the ONE door a held id has, and it lands in no
+    /// segment a session shares. Idempotent per id, as [`Self::synth`] is.
+    pub fn held(&self, id: HeldId, dims: &[u32]) {
+        let name = id.to_string();
+        let bytes = declared_extent(&name, synth_footprint_bytes(dims, Df::Fp16));
+        self.ids.borrow_mut().insert(name.clone(), id.place());
+        self.held.borrow_mut().take(name, bytes);
+    }
+
+    /// ⭐ WHERE A TENSOR THE LOWERING MINTED LIVES — a [`PlaceId::Held`] in [`HELD_SEGMENT`]'s
+    /// allocator, any other minted name in the intermediate segment's ([`Self::synth`]), or `None`
+    /// when `name` was never declared. The one lookup every reader of a minted tensor's address or
+    /// footprint takes, so the segment a minted id lies in is stated here and nowhere else.
+    pub fn minted(&self, name: &str) -> Option<Minted> {
+        let [scratch, held] = self.minted_allocs();
+        let (alloc, segment) = match self.id_of(name) {
+            Some(PlaceId::Held { .. }) => held,
+            _ => scratch,
+        };
+        let a = alloc.borrow();
+        Some(Minted {
+            segment,
+            offset: a.offset(name)?,
+            bytes: a.size(name)?,
+        })
+    }
+
+    /// Every minted tensor, as `(name, place)`: the scratch's in name order, then the held ones.
+    pub fn minted_places(&self) -> Vec<(String, Minted)> {
+        self.minted_allocs()
+            .into_iter()
+            .flat_map(|(alloc, segment)| {
+                alloc
+                    .borrow()
+                    .iter()
+                    .map(|(name, offset, bytes)| {
+                        (
+                            name.to_owned(),
+                            Minted {
+                                segment,
+                                offset,
+                                bytes,
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The two allocators a minted tensor lies in, each with the segment it fills — the scratch
+    /// ([`Self::synth`], the intermediate segment) and the held ([`Self::held`],
+    /// [`HELD_SEGMENT`]). The one statement of which segment a minted tensor lies in.
+    fn minted_allocs(&self) -> [(&std::cell::RefCell<SynthAlloc>, usize); 2] {
+        let [scratch, held] = MINTED_SEGMENTS;
+        [(&self.synth, scratch), (&self.held, held)]
+    }
+
+    /// ⭐ THE SEGMENT EXTENTS THIS LAYOUT ADDRESSES — [`Self::segment_bytes`], each minted
+    /// allocator's segment grown to its high-water mark ([`SynthAlloc::high_water`]). Every minted
+    /// tensor sits above its segment's packed placements, so the packed extent alone ends below
     /// the last one the door declared. The one statement the bake's segment table and the
     /// session's residency read.
     pub fn segment_extents(&self) -> [u64; 7] {
         let mut extents = self.segment_bytes;
-        let seg = SegRole::Intermediate.segment();
-        extents[seg] = extents[seg].max(self.synth.borrow().high_water());
+        for (alloc, seg) in self.minted_allocs() {
+            extents[seg] = extents[seg].max(alloc.borrow().high_water());
+        }
         extents
     }
 
@@ -1895,9 +2093,85 @@ impl BundleLayout {
     /// arrangement authority and before any op addresses it, so an op that then addresses it
     /// stick-major is the authority's build `Err`.
     pub fn allocate_row_outermost<DF: DataFormat>(&self, tid: u32) -> Result<(), SuperDscError> {
+        self.allocate_rows::<DF>(tid, RowOrder::Elements)
+    }
+
+    /// ⭐ A BUFFER ALLOCATED AS ROWS OF MATMUL KERNEL BLOCKS — row-outermost
+    /// ([`Self::allocate_row_outermost`]: each row one contiguous run, so a gather of a row is one
+    /// copy), each row one `[k, n]` kernel block stick-blocked on `n` ([`StickLayout::kernel_df`]):
+    /// the layout a dense weight is staged in ([`crate::superdsc_opspec::DeviceTileLayout`]'s
+    /// `["in", "out"]` tile), one block a row. A contraction reads a row where it lies, as its kernel,
+    /// and a gather of rows lands the blocks a batched contraction reads. The buffer's elements must
+    /// be whole blocks, and `n` whole `DF` sticks.
+    pub fn allocate_kernel_rows<DF: DataFormat>(
+        &self,
+        tid: u32,
+        k: std::num::NonZeroU32,
+        n: std::num::NonZeroU32,
+    ) -> Result<(), SuperDscError> {
+        let block = StickLayout::kernel_df(k.get() as usize, n.get() as usize, DF::DF);
+        let held = self.row_outermost_layout(tid, DF::DF)?;
+        let elems = (held.rows * held.cols) as u64;
+        let block_elems = u64::from(k.get()) * u64::from(n.get());
+        if !n.get().is_multiple_of(DF::ELEMS_PER_STICK) || !elems.is_multiple_of(block_elems) {
+            return Err(SuperDscError(format!(
+                "t{tid}: {elems} {} elements as rows of `[{k}, {n}]` kernel blocks — a block's `n` \
+                 must be whole {}-element sticks and the buffer whole blocks",
+                DF::DF.dataformat(),
+                DF::ELEMS_PER_STICK
+            )));
+        }
+        self.allocate_rows::<DF>(tid, RowOrder::KernelBlock(block))
+    }
+
+    /// The one statement of a row-outermost allocation: the arrangement, and the order of each row.
+    fn allocate_rows<DF: DataFormat>(
+        &self,
+        tid: u32,
+        order: RowOrder,
+    ) -> Result<(), SuperDscError> {
         let want = self.row_outermost_layout(tid, DF::DF)?;
-        self.declare_arrangement(&crate::place::act_name(tid), want)
-            .map(drop)
+        self.declare_arrangement(&crate::place::act_name(tid), want)?;
+        let mut orders = self.row_orders.0.borrow_mut();
+        match orders.get(&tid) {
+            Some(held) if *held != order => Err(SuperDscError(format!(
+                "t{tid}: its rows are allocated {held:?} and then {order:?} — a buffer's rows have \
+                 ONE order"
+            ))),
+            _ => {
+                orders.insert(tid, order);
+                Ok(())
+            }
+        }
+    }
+
+    /// Every buffer allocated as rows of kernel blocks ([`Self::allocate_kernel_rows`]): its tid,
+    /// its `[k, n]` block, and its row count — the placement's elements over the block's, whole by
+    /// the allocation.
+    pub fn kernel_row_banks(&self) -> Result<Vec<(u32, StickLayout, u32)>, SuperDscError> {
+        let mut banks = Vec::new();
+        for (&tid, order) in self.row_orders.0.borrow().iter() {
+            let RowOrder::KernelBlock(block) = order else {
+                continue;
+            };
+            let held = self.row_outermost_layout(tid, block.df)?;
+            let rows = u32::try_from((held.rows * held.cols) / (block.rows * block.cols)).map_err(
+                |_| SuperDscError(format!("t{tid}: more `{block:?}` rows than a u32 counts")),
+            )?;
+            banks.push((tid, *block, rows));
+        }
+        Ok(banks)
+    }
+
+    /// The order of each row of `tid`, where it is allocated row-outermost
+    /// ([`Self::allocate_row_outermost`], [`Self::allocate_kernel_rows`]); `None` otherwise.
+    pub fn row_order(&self, tid: u32) -> Option<RowOrder> {
+        self.row_orders
+            .0
+            .borrow()
+            .get(&tid)
+            .copied()
+            .filter(|_| self.is_row_outermost(tid))
     }
 
     /// ⭐ A ROW-OUTERMOST BUFFER RE-PLACED — `tid`'s arrangement re-stated at its placement's present
@@ -1949,93 +2223,6 @@ impl BundleLayout {
             .checked_div(cols)
             .filter(|&rows| rows * cols == elems)?;
         u32::try_from(rows).ok()
-    }
-}
-
-#[cfg(test)]
-mod step_bound_segs_tests {
-    use super::*;
-
-    fn placed(tid: u32, role: SegRole, segment: usize) -> BundleLayout {
-        let mut layout = BundleLayout::default();
-        layout.placements.insert(
-            tid,
-            TensorPlacement {
-                tid,
-                role,
-                segment,
-                bank: 0,
-                offset: FlitOffset::mint(0),
-                size: 128,
-            },
-        );
-        layout
-    }
-
-    /// ⭐ THE VERDICT IS THE ROLES' OWN — every segment holding a non-`Weight` placement is
-    /// step-bound, and the weight segment alone never is: its packed weights, its banks, a
-    /// spilled tail (moved as `Weight`-role placements) and the tp-recv window blocks (minted
-    /// into it AS weights) are the placements the host never writes per step. The runtime's
-    /// shadow law reads this fold off the bundle and never re-derives it, so the fold's own
-    /// test states the whole law: weights and window blocks leave their segment unmarked,
-    /// everything else marks its own.
-    #[test]
-    fn only_a_weight_role_leaves_its_segment_unmarked() {
-        let activation = SegRole::Activation.segment();
-        let weight = SegRole::Weight.segment();
-        let intermediate = SegRole::Intermediate.segment();
-        // A weight, a window block minted as a Weight beside it, and a spilled tail row also as
-        // a Weight: none of them marks the weight segment.
-        let mut layout = placed(1, SegRole::Weight, weight);
-        for tid in [2, 3] {
-            layout.placements.insert(
-                tid,
-                TensorPlacement {
-                    tid,
-                    role: SegRole::Weight,
-                    segment: weight,
-                    bank: 0,
-                    offset: FlitOffset::mint(tid as u64 * 8 * 128),
-                    size: 8 * 128,
-                },
-            );
-        }
-        let has = layout.step_bound_segs().0;
-        assert!(!has[weight]);
-        // One per-step activation marks the activation segment, and only it.
-        layout.placements.insert(
-            4,
-            TensorPlacement {
-                tid: 4,
-                role: SegRole::Activation,
-                segment: activation,
-                bank: 0,
-                offset: FlitOffset::mint(0),
-                size: 128,
-            },
-        );
-        let has = layout.step_bound_segs().0;
-        assert!(has[activation]);
-        assert!(!has[weight]);
-        assert!(!has[intermediate]);
-        // An intermediate marks its own segment.
-        let layout = placed(5, SegRole::Intermediate, intermediate);
-        assert!(layout.step_bound_segs().0[intermediate]);
-    }
-
-    /// A synthetic minted during emission counts as the intermediate it is — the runtime walks
-    /// the baked places list, synthetics included, so the fold must count them too or the
-    /// Intermediate segment's verdict would depend on whether a real intermediate happens to sit
-    /// beside them.
-    #[test]
-    fn a_synthetic_marks_the_intermediate_segment() {
-        let mut layout = placed(1, SegRole::Weight, SegRole::Weight.segment());
-        assert!(!layout.step_bound_segs().0[SegRole::Intermediate.segment()]);
-        layout.synth.get_mut().take(
-            "t1_sq".to_string(),
-            std::num::NonZeroU64::new(128).expect("128 B"),
-        );
-        assert!(layout.step_bound_segs().0[SegRole::Intermediate.segment()]);
     }
 }
 

@@ -869,6 +869,19 @@ pub enum KvOperand {
 /// mis-roll — the failure mode this exists to end is invisible at the tape and only shows up as
 /// wrong tokens on the device.
 impl<F: RopeForm, S: OpStage> SubOp<F, S> {
+    /// Whether the op adds a term no operand states — a combine with an undeclared shared expert
+    /// ([`SharedExpertBound`]), whose term the target owns — so the op is not linear in its
+    /// operands alone.
+    pub const fn adds_an_unstated_term(&self) -> bool {
+        matches!(
+            self,
+            SubOp::ExpertCombine {
+                shared: SharedExpertBound(Some(_)),
+                ..
+            }
+        )
+    }
+
     /// The layer this node belongs to, when it carries one.
     ///
     /// Only the KV-cache writer names its layer on the tape; everything else in a layer is
@@ -1811,9 +1824,8 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     /// as the `[rows, BLOCK]` i32 idx stick the device's index ingestion
     /// reads — one program per row, at EVERY decode rung (the solo m=1 rung
     /// and every batched rung alike; a batched rung without the sampler does
-    /// not build). `inputs` = `[logits, slo, shi, stp, sgate, invt,
-    /// bramp, lramp, binc, linc, ones, sixtyfour, padoff, gramp, ginc, hc1,
-    /// hc2, hc3, c256, lane, fm8, ftop, fzero, fhalf, fm22, cmin]`: the
+    /// not build). `inputs` = `[logits, slo, shi, stp, sgate, invt]` then
+    /// every [`SampleTable`] in operand order ([`SAMPLE_ARITY`] in all): the
     /// `[rows, PAD_V]` fp16 block (whose pad bytes are NOT this op's
     /// contract — the lm-head's zero-pad columns write 0.0 there every
     /// step), the FIVE PER-ROW, PER-STEP staged operands (the seed
@@ -1821,22 +1833,21 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     /// step, greedy_gate — from which the card computes the noise
     /// itself, zeros
     /// at the greedy temperature 0 — and the `[rows, 1]` f32 temperature
-    /// reciprocals), then the twenty staged tables, functions of `vocab`
-    /// alone, constant across decode steps — the two decreasing ramps that
-    /// make the maxima first-max by monotonicity, the two increasing index
-    /// tables that read the selection back out, the two widen tables that
-    /// keep every broadcast a two-tensor multiply, the OFFSET row that
-    /// carries the pad law (0.0 on the real lanes, f32::MIN (−FLT_MAX,
-    /// 0xFF7FFFFF) on the pads — the fp32 reduce template's own "negInf",
-    /// NEVER IEEE −inf, which the card reads as NaN; the kernel adds it
-    /// LAST, after the score's two roundings, so a pad lane can never win
-    /// and an all-−FLT_MAX row still answers lane 0), the two-level
-    /// ramp's GROUP pair, and the noise section's own eleven (the four i32
-    /// hash/fold constants, the lane table, the fold's five f32 constants,
-    /// the fp16 island's clamp — ten of them ONE-WORD `[1, 1]` tables, the
-    /// wall-5 measured law). An all-NaN row answers past the last real lane (the
-    /// sentinel); the consumer refuses `idx >= vocab` loudly rather than feed
-    /// a NaN-born index to the detokenizer.
+    /// reciprocals), then the staged tables, functions of `vocab` and the
+    /// rung's rows alone, constant across decode steps — the flat decreasing
+    /// ramp that makes the masked max first-max by monotonicity, the two
+    /// widen tables that read it back out as the lane (`PAD_V − max`), the
+    /// OFFSET row that carries the pad law (0.0 on the real lanes, f32::MIN
+    /// (−FLT_MAX, 0xFF7FFFFF) on the pads — the fp32 reduce template's own
+    /// "negInf", NEVER IEEE −inf, which the card reads as NaN; the kernel
+    /// adds it LAST, after the score's two roundings, so a pad lane can
+    /// never win and an all-−FLT_MAX row still answers lane 0), and the
+    /// noise section's own eleven (the four i32 hash/fold constants, the
+    /// lane table, the fold's five f32 constants, the fp16 island's clamp —
+    /// ten of them ONE-WORD `[rows, 1]` tables, the wall-5 measured law). An
+    /// all-NaN row answers past the last real lane (the sentinel); the
+    /// consumer refuses `idx >= vocab` loudly rather than feed a NaN-born
+    /// index to the detokenizer.
     Sample { vocab: u32, rows: u32 },
     // ── The chained head (constructed only by the chain mint, `mint_embed_chain`) ──
     /// ⭐ THE CHAINED INPUT ROWS — `[width, hidden]` embedding rows gathered out
@@ -1905,7 +1916,7 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     /// agree on what the node produced.
     ///
     /// `pad_vocab` and `table_rows` state the DECOMPOSE'S OWN EXTENT —
-    /// `table_rows = pad_vocab + SAMPLE_SENTINEL_OFFSET + 1`, every
+    /// `table_rows = sample_sentinel(vocab) + 1`, every
     /// answerable pick up to the sentinel INCLUSIVE, the sentinel the LAST
     /// row — the pick's own mint's derivation, never re-derived from
     /// `pad_vocab` a second time. `k` is the SLAB-GATHER ENTRY COUNT
@@ -1931,43 +1942,170 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
 }
 
 /// The token draw's padded row: the vocab rounded up to a power-of-two whole
-/// row, STRICTLY ABOVE the vocab — the descriptor block's own law (the block
-/// must be a power of two) AND the sentinel law's (a power-of-two vocab still
-/// needs pad lanes to land its all-NaN one-hot on, so a vocab that is already
-/// a power of two rounds to the NEXT one up: gemma-4's 262144 pads to
-/// 524288), and never narrower than one pick group (`SAMPLE_BLOCK · SAMPLE_GROUP_BLOCKS`):
-/// [`mint_embed_chain`]'s sentinel is the last row only for a whole number of groups, which a power
-/// of two at least one group wide is. Read by the host reference, the splice and the load-time
-/// staging.
+/// row — the descriptor block's own law (the block must be a power of two) —
+/// and never narrower than one stick ([`SAMPLE_BLOCK`]). A vocab that is
+/// already a power of two is its own pad (gemma-4's 262144): the first-max's
+/// flat ramp answers an all-NaN row with [`sample_sentinel`], past the vocab,
+/// without a pad lane to land on. Read by the host reference, the splice and
+/// the load-time staging.
 pub fn sample_pad_vocab(vocab: u32) -> u32 {
-    let pad = vocab.max(1).next_power_of_two();
-    let strictly_above = if pad == vocab { pad * 2 } else { pad };
-    strictly_above.max(SAMPLE_BLOCK * SAMPLE_GROUP_BLOCKS)
+    vocab.max(1).next_power_of_two().max(SAMPLE_BLOCK)
 }
+
+/// The largest padded row the first-max's flat ramp states exactly: the ramp
+/// stages `PAD_V − i` as f32 and the draw reads its maximum back as an
+/// integer, so every lane value must be an exact f32 integer — `2^24`, f32's
+/// exact-integer range. [`mint_sample`] refuses a wider row by name.
+pub const SAMPLE_RAMP_EXACT: u32 = 1 << f32::MANTISSA_DIGITS;
 
 /// The token draw's stick width — the idx stick's own lane count and the
-/// per-lane tables' (`ones`, `sixtyfour`) width. ONE derivation for every
-/// reader: the registry's `[stick]` out-cols class, the splice's `NB`/`BLOCK`
-/// constexprs, the host reference's sentinel arithmetic, and the mint's
-/// output tensor — four sites that must all move together if the stick ever
-/// widens.
+/// `[1, BLOCK]` widen tables' (`negones`, `padv`) width. ONE derivation for
+/// every reader: the registry's `[stick]` out-cols class, the splice's
+/// `BLOCK` constexpr, the pad's floor, and the mint's output tensor — sites
+/// that must all move together if the stick ever widens.
 pub const SAMPLE_BLOCK: u32 = 64;
 
-/// The token draw's GROUP width — the number of 64-lane blocks per group in
-/// the two-level ramp. The staged block ramp is PERIODIC with this period
-/// (strictly decreasing within each group, restarting per group), so its lane
-/// values top out at 64 — exact at ANY vocab — while the group ramp above it
-/// tops out at the group count, which the admission gate keeps ≤ 2048 (exact
-/// in the f32 selection). ONE derivation shared by the staged tables, the
-/// admission gate, and the sentinel arithmetic.
-pub const SAMPLE_GROUP_BLOCKS: u32 = 64;
+/// The sampler's table of tables: ONE row per [`SampleTable`] — its variant,
+/// the kernel parameter it binds, its form and its element type — written
+/// once, from which the enum, its operand order ([`SampleTable::ALL`], the
+/// declaration order) and every per-table fact are generated together.
+macro_rules! sample_tables {
+    ($($(#[$doc:meta])* $table:ident => $param:literal, $form:ident, $elem:ident;)*) => {
+        /// The sampler's LOAD-TIME TABLES, in the kernel's operand order after
+        /// the row, the seed word tables and the temperature: the mint inserts
+        /// one source per variant in this order, and the splice's signature,
+        /// the staging and the worker's readback name a table by its variant,
+        /// never by a number.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum SampleTable {
+            $($(#[$doc])* $table,)*
+        }
 
-/// The token draw's group count — `pad_vocab` split into
-/// [`SAMPLE_GROUP_BLOCKS`]-block groups. The two-level ramp's outer level and
-/// the group index table's ceiling.
-pub fn sample_groups(pad_vocab: u32) -> u32 {
-    pad_vocab / (SAMPLE_BLOCK * SAMPLE_GROUP_BLOCKS)
+        impl SampleTable {
+            /// Every table, in operand order — the declaration order.
+            pub const ALL: [SampleTable; [$(SampleTable::$table),*].len()] =
+                [$(SampleTable::$table),*];
+
+            /// The kernel parameter this table binds (`sample_fwd.py`'s
+            /// signature).
+            pub const fn param(self) -> &'static str {
+                match self {
+                    $(SampleTable::$table => $param,)*
+                }
+            }
+
+            /// The table's form.
+            pub const fn form(self) -> SampleTableForm {
+                match self {
+                    $(SampleTable::$table => SampleTableForm::$form,)*
+                }
+            }
+
+            /// The kernel's element type for this table (`sample_fwd.py`'s
+            /// loads).
+            pub const fn elem(self) -> SampleElem {
+                match self {
+                    $(SampleTable::$table => SampleElem::$elem,)*
+                }
+            }
+        }
+    };
 }
+
+sample_tables! {
+    /// The first-max's flat ramp: `PAD_V − i` on every lane, strictly
+    /// decreasing, so the max of `mask · rramp` is the FIRST maximal lane's.
+    Rramp => "rramp_ptr", Row, F32;
+    /// `[1, BLOCK]` of −1.0 — widens the ramp's max out to the output stick,
+    /// negated.
+    Negones => "negones_ptr", Stick, F32;
+    /// `[1, BLOCK]` of `PAD_V` — `PAD_V − max` is the first-max lane.
+    Padv => "padv_ptr", Stick, F32;
+    /// The pad law: 0.0 on `[0, V)`, −FLT_MAX on `[V, PAD_V)`.
+    Padoff => "padoff_ptr", Row, F32;
+    /// The counter hash's three multipliers.
+    Hc1 => "hc1_ptr", UniformCol, I32;
+    Hc2 => "hc2_ptr", UniformCol, I32;
+    Hc3 => "hc3_ptr", UniformCol, I32;
+    /// The wrap-fold's 2^8.
+    C256 => "c256_ptr", UniformCol, I32;
+    /// The per-lane index `0..PAD_V` — the hash's lane word.
+    Lane => "lane_ptr", Row, F32;
+    /// The fold's five constants.
+    Fm8 => "fm8_ptr", UniformCol, F32;
+    Ftop => "ftop_ptr", UniformCol, F32;
+    Fzero => "fzero_ptr", UniformCol, F32;
+    Fhalf => "fhalf_ptr", UniformCol, F32;
+    Fm22 => "fm22_ptr", UniformCol, F32;
+    /// The FEST log's domain clamp 2^-14.
+    Cmin => "cmin_ptr", UniformCol, F16;
+}
+
+/// A [`SampleTable`]'s element type — the three the kernel loads its tables
+/// in, and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleElem {
+    F32,
+    I32,
+    F16,
+}
+
+impl SampleElem {
+    /// The staged bytes' dtype.
+    pub const fn dtype(self) -> scratchy_tensors::DType {
+        match self {
+            SampleElem::F32 => scratchy_tensors::DType::F32,
+            SampleElem::I32 => scratchy_tensors::DType::I32,
+            SampleElem::F16 => scratchy_tensors::DType::F16,
+        }
+    }
+}
+
+/// Where a [`SampleTable`] lies: what its shape is a function of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleTableForm {
+    /// `[1, PAD_V]` — one value per lane, shared by every row.
+    Row,
+    /// `[1, BLOCK]` — the output stick's widen tables.
+    Stick,
+    /// `[rows, 1]` — one uniform word at every row's stick head (the seed
+    /// words' own class).
+    UniformCol,
+}
+
+impl SampleTable {
+    /// The table's place among the node's TABLE inputs, 1-based — the
+    /// position [`ALL`](Self::ALL) gives it, which is the declaration's.
+    pub const fn operand(self) -> u8 {
+        self as u8 + 1
+    }
+
+    /// The table's shape at a rung of `rows` rows over a `pad_vocab` row.
+    pub fn shape(self, rows: Extent, pad_vocab: Extent) -> TensorShape {
+        match self.form() {
+            SampleTableForm::Row => TensorShape {
+                rows: Extent::lit(1),
+                cols: pad_vocab,
+            },
+            SampleTableForm::Stick => TensorShape {
+                rows: Extent::lit(1),
+                cols: Extent::lit(SAMPLE_BLOCK),
+            },
+            SampleTableForm::UniformCol => TensorShape {
+                rows,
+                cols: Extent::lit(1),
+            },
+        }
+    }
+}
+
+/// The [`SubOp::Sample`] node's first [`SampleTable`] seat: past the logits
+/// row, the seed word tables and the temperature.
+pub const SAMPLE_TABLES_AT: usize = 1 + SAMPLE_SEED_WORDS as usize + 1;
+
+/// The [`SubOp::Sample`] node's arity: the per-step seats, then every
+/// [`SampleTable`] in [`SampleTable::ALL`]'s order.
+pub const SAMPLE_ARITY: usize = SAMPLE_TABLES_AT + SampleTable::ALL.len();
 
 /// The token draw's SEED WORD COUNT — the per-row quadruple
 /// `(seed_lo, seed_hi, step, greedy_gate)`, minted as FOUR separate
@@ -2137,7 +2275,7 @@ pub enum SampleRows {
 /// Append the token draw to a graph — every rung's own row count, the solo m=1
 /// decode rung, every batched rung, and every prefill rung alike: five per-row
 /// per-step staged sources (the seed quadruple's four `[rows, 1]` i32 word
-/// tables, invt), twenty staged-table sources, the result tail chain's
+/// tables, invt), one source per [`SampleTable`], the result tail chain's
 /// tensors widened to `[rows, PAD_V]`, the `Sample` node
 /// reading the widened block (every row on a decode rung; the folded answer
 /// rows alone on a prefill rung — [`SampleRows`]), and the graph's RESULT
@@ -2158,14 +2296,14 @@ pub enum SampleRows {
 /// of the row it was drawn from (the test oracle's logits readback is that
 /// row's own reader, and it is why the row must survive the mint).
 ///
-/// ⭐ THE TWENTY-FIVE SOURCES ARE INSERTED AT `[num_sources,
-/// num_sources+25)`, NOT APPENDED: sources must hold
+/// ⭐ THE STAGED SOURCES ARE INSERTED AT `[num_sources, num_sources +
+/// SAMPLE_ARITY - 1)`, NOT APPENDED: sources must hold
 /// `tensors[0..num_sources]`, so the insert renumbers every op-output
-/// `TensorId` up by twenty-five — nodes' input/output regions, `op_output`,
+/// `TensorId` up by that count — nodes' input/output regions, `op_output`,
 /// and `result` (validate demands the result is an op output, so it always
 /// moves). Source ids below the old `num_sources` are UNTOUCHED, which is
 /// what keeps the caller's `weight_ids` and the wiring's binding scan valid
-/// against the minted graph. The twenty tables carry NO `SourceBinding` and
+/// against the minted graph. The tables carry NO `SourceBinding` and
 /// stage at LOAD through the wiring's `load_consts` (the rope tables' law);
 /// the four seed word tables and invt carry none either but stage EVERY STEP
 /// through the worker's sampler seat (the mint's facts name their tids) —
@@ -2195,6 +2333,38 @@ pub enum SampleRows {
 /// rung mints at the FOLDED rung's own request capacity whatever its `mq` (the
 /// suffix computes S logits rows; a draw at `mq` would read rows nobody wrote
 /// and break the kernel's grid law).
+/// ⭐ SOURCES INSERTED AT THE GRAPH'S SOURCE CEILING — the one statement of the insert every mint of
+/// minted sources makes: `shapes` become sources `[num_sources, num_sources + n)`, every op-output
+/// tid moves up by `n` (the nodes' inputs and outputs, [`SubtileIR::op_output`], the result), and
+/// every source id below the old ceiling stays — the caller's weight ids and bindings among them.
+/// Returns the new sources' ids, in `shapes` order.
+pub fn insert_sources<F: RopeForm>(
+    graph: &mut SubtileIR<F>,
+    shapes: impl IntoIterator<Item = TensorShape>,
+) -> Vec<TensorId> {
+    let shapes: Vec<TensorShape> = shapes.into_iter().collect();
+    let shift = shapes.len() as u32;
+    let n_src = graph.num_sources;
+    let bump = |t: &mut TensorId| {
+        if t.0 >= n_src {
+            t.0 += shift;
+        }
+    };
+    for node in &mut graph.nodes {
+        for inp in &mut node.inputs {
+            bump(&mut inp.tensor);
+        }
+        bump(&mut node.output.tensor);
+    }
+    for t in &mut graph.op_output {
+        bump(t);
+    }
+    bump(&mut graph.result);
+    graph.tensors.splice(n_src as usize..n_src as usize, shapes);
+    graph.num_sources += shift;
+    (n_src..n_src + shift).map(TensorId).collect()
+}
+
 pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) -> SampleMint {
     let result_rows = graph.tensors[graph.result.index()].rows.len();
     let vocab = graph.tensors[graph.result.index()].cols.len();
@@ -2208,177 +2378,36 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
         !rows.is_empty(),
         "the sampler serves at least one row; this graph's result tensor has {result_rows} rows"
     );
-    // The twenty-five staged sources, in the kernel's operand order after the
-    // row: the per-row per-step word tables first (the seed quadruple's FOUR
-    // `[rows, 1]` i32 tables and the temperature reciprocals), then the
-    // twenty load-time tables — the two decreasing ramps and the two
-    // increasing index tables (whole-row `[1, PAD_V]`, shared by every row),
-    // the two per-lane widen tables (`[1, BLOCK]`), the pad law's offset row,
-    // the two-level ramp's group pair, then the noise section's own eleven:
-    // the four i32 hash/fold constants, the fold's five f32 constants and
-    // the fp16 island's clamp — ⭐ TEN `[rows, 1]` TABLES, the SEED WORDS'
+    // ⭐ THE RAMP'S EXACT RANGE: the first-max stages `PAD_V − i` as f32 and
+    // reads its max back as the lane, so the padded row may not pass f32's
+    // exact integers. A build failure, naming both numbers.
+    assert!(
+        pad_vocab.len() <= SAMPLE_RAMP_EXACT,
+        "the token draw's padded row is {} lanes, past the first-max ramp's exact f32 range \
+         {SAMPLE_RAMP_EXACT} (from vocab {vocab})",
+        pad_vocab.len()
+    );
+    // The staged sources, in the kernel's operand order after the row: the
+    // per-row per-step word tables first (the seed quadruple's FOUR
+    // `[rows, 1]` i32 tables and the temperature reciprocals — each `[rows,
+    // 1]`, invt's own class, staged EVERY STEP by the worker; ⭐ NO ROW WORD,
+    // auditor ruling 2026-10-27, the P3 localization: the hash key is
+    // request-owned alone), then every load-time [`SampleTable`] at its own
+    // form's shape. ⭐ THE UNIFORM TABLES ARE `[rows, 1]`, the SEED WORDS'
     // OWN CLASS (the auditor's 2026-10-27 ruling): the same word at every
-    // row's stick head, baked by the bake at the rung's own rows, so the
-    // worker writes nothing for them and the consuming ops read them through
-    // the broadcast operand modes at every band height — never whole-row
-    // splats (the wall-5 measured law: ten `[1, PAD_V]` splats are PAD_V·4 B
-    // each of local store for one repeated word, 2.5 MiB against the 2 MiB
-    // LX) — and the lane table, the one GENUINELY per-lane fact of the
-    // eleven, whole-row. The array's LENGTH is the single derivation of
-    // the renumber shift below.
-    let tables = [
-        // The seed quadruple's four word tables — each `[rows, 1]` i32,
-        // invt's own class, staged EVERY STEP by the worker (one stick per
-        // row, the word at the stick head; the auditor's wall-4 ruling (a)).
-        // ⭐ NO ROW WORD (auditor ruling 2026-10-27, the P3 localization):
-        // the hash key is request-owned alone — the seed and the request's
-        // own step count — never the baked row the request lands in.
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        // invt — [rows, 1] f32, staged every step with the seed words.
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        // bramp, lramp — the periodic decreasing ramps.
-        TensorShape {
-            rows: Extent::lit(1),
-            cols: pad_vocab,
-        },
-        TensorShape {
-            rows: Extent::lit(1),
-            cols: pad_vocab,
-        },
-        // binc, linc — the periodic increasing index tables.
-        TensorShape {
-            rows: Extent::lit(1),
-            cols: pad_vocab,
-        },
-        TensorShape {
-            rows: Extent::lit(1),
-            cols: pad_vocab,
-        },
-        // ones, sixtyfour — the [1, BLOCK] widen tables.
-        TensorShape {
-            rows: Extent::lit(1),
-            cols: Extent::lit(SAMPLE_BLOCK),
-        },
-        TensorShape {
-            rows: Extent::lit(1),
-            cols: Extent::lit(SAMPLE_BLOCK),
-        },
-        // padoff — the pad law's offset row.
-        TensorShape {
-            rows: Extent::lit(1),
-            cols: pad_vocab,
-        },
-        // gramp, ginc — the two-level ramp's group pair.
-        TensorShape {
-            rows: Extent::lit(1),
-            cols: pad_vocab,
-        },
-        TensorShape {
-            rows: Extent::lit(1),
-            cols: pad_vocab,
-        },
-        // hc1, hc2, hc3, c256 — the i32 hash and wrap-fold constants,
-        // `[rows, 1]`: the same word at every row's stick head, the seed
-        // words' own class (baked by the bake at the rung's rows; the worker
-        // writes nothing for them), broadcast by their consuming ops.
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        // lane — the per-lane index row, staged f32 (the fptosi exit reads
-        // it as an integer-valued f32).
-        TensorShape {
-            rows: Extent::lit(1),
-            cols: pad_vocab,
-        },
-        // fm8, ftop, fzero, fhalf, fm22 — the fold's f32 constants,
-        // `[rows, 1]` (the seeds' own class, broadcast operands).
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        // cmin — the fp16 island's clamp (2^-14, the smallest normal),
-        // `[rows, 1]`: the `maximum`'s broadcast operand, the seeds' own
-        // class.
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-    ];
-    let shift = tables.len() as u32;
+    // row's stick head, baked at the rung's own rows, so the worker writes
+    // nothing for them — never whole-row splats (the wall-5 measured law: a
+    // `[1, PAD_V]` splat is PAD_V·4 B of local store for one repeated word).
+    let per_step = (0..=SAMPLE_SEED_WORDS).map(|_| TensorShape {
+        rows,
+        cols: Extent::lit(1),
+    });
+    let tables = SampleTable::ALL.map(|t| t.shape(rows, pad_vocab));
     let n_src = graph.num_sources;
-    // 1) Renumber every op-output tid up by `shift`, so the insert below
-    //    leaves sources at [0, num_sources+shift) and op outputs above them.
-    let bump = |tr: &mut TensorRegion| {
-        if tr.tensor.0 >= n_src {
-            tr.tensor.0 += shift;
-        }
-    };
-    for node in &mut graph.nodes {
-        for inp in &mut node.inputs {
-            bump(inp);
-        }
-        bump(&mut node.output);
-    }
-    for t in &mut graph.op_output {
-        if t.0 >= n_src {
-            t.0 += shift;
-        }
-    }
-    if graph.result.0 >= n_src {
-        graph.result.0 += shift;
-    }
-    // 2) Insert the twenty-five sources and widen the RESULT TAIL CHAIN to
-    //    the padded width — the whole chain, per the mint's own law above. The
-    //    ROWS are untouched: the rung keeps its own row count.
-    graph.tensors.splice(n_src as usize..n_src as usize, tables);
-    graph.num_sources += shift;
+    // Insert the sources ([`insert_sources`]), then widen the RESULT TAIL CHAIN to the
+    // padded width — the whole chain, per the mint's own law above. The ROWS are untouched: the
+    // rung keeps its own row count.
+    insert_sources(graph, per_step.chain(tables));
     let seed_words: [TensorId; SAMPLE_SEED_WORDS as usize] =
         core::array::from_fn(|k| TensorId(n_src + k as u32));
     let invt = TensorId(n_src + SAMPLE_SEED_WORDS);
@@ -2418,7 +2447,7 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
         }
     }
     // 3) The idx stick's op-output tensor, then the node reading the whole
-    //    widened block, the per-row word tables, and the twenty tables.
+    //    widened block, the per-row word tables, and the staged tables.
     let idx = TensorId(graph.tensors.len() as u32);
     graph.tensors.push(TensorShape {
         rows,
@@ -2431,7 +2460,7 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
             cols: Range::new(0, graph.tensors[t.index()].cols),
         },
     };
-    let mut inputs = Vec::with_capacity(26);
+    let mut inputs = Vec::with_capacity(SAMPLE_ARITY);
     // The logits the draw reads: the whole result block on an All graph, and
     // the [S, vocab] window the folded tail writes on a Folded graph — rows
     // 0..S, the rows `lower_prefill_lm_head_fold`'s m=S matmul writes (the
@@ -2552,32 +2581,18 @@ fn fold_gathered_tail<F: RopeForm>(graph: &mut SubtileIR<F>, gathered: TensorId,
 pub const CHAIN_IDX_BLOCK: u32 = 32;
 
 // ⭐ THE PICK'S OWN LAWS ARE THE SAMPLER'S, NEVER A SECOND COPY: the pad
-// ([`sample_pad_vocab`]), the stick ([`SAMPLE_BLOCK`]), the group split
-// ([`sample_groups`]) and the sentinel arithmetic all live with the token
-// draw (Front A's card-proven op), and every chain reader points there. The
-// #603 tip carried `argmax_*` twins of these facts; they are deleted — two
-// copies of one fact WILL drift, and the sentinel arithmetic was checked
-// identical before the swap (the offset from the pad is
-// `SAMPLE_GROUP_BLOCKS * SAMPLE_BLOCK + SAMPLE_BLOCK` in both laws).
+// ([`sample_pad_vocab`]), the stick ([`SAMPLE_BLOCK`]) and the sentinel
+// ([`sample_sentinel`]) all live with the token draw, and every chain reader
+// points there.
 
-/// The sampler's sentinel OFFSET from the padded row — the distance from
-/// `PAD_V` to the all-NaN row's answer [`sample_sentinel`], `G·4096 + 4160`
-/// (`G·4096 = PAD_V` at every pad of whole 4096-lane groups): the staged
-/// tables' `ginc`/`binc`/`linc` pad-lane combine, `SAMPLE_GROUP_BLOCKS ·
-/// SAMPLE_BLOCK + SAMPLE_BLOCK` = 4160. The offset the chain's table range
-/// reads — ONE derivation, no argmax twin.
-pub const SAMPLE_SENTINEL_OFFSET: u32 = SAMPLE_GROUP_BLOCKS * SAMPLE_BLOCK + SAMPLE_BLOCK;
-
-/// The sampler's answer for an ALL-NaN row (#666): a NaN lane never wins the
-/// ordered max and never satisfies the equality, so the one-hot falls on the
-/// pad lanes, whose staged tables read back `ginc = G`, `binc =
-/// SAMPLE_GROUP_BLOCKS` and `linc = SAMPLE_BLOCK` — idx = `G·4096 + 4160`,
-/// past the last real lane at every vocab. ONE derivation, read by the host
-/// reference's `None` arm and by the tests that pin the staged tables to it;
-/// the worker's idx-stick readback refuses it.
+/// The sampler's answer for an ALL-NaN row (#666): a NaN lane never satisfies
+/// the equality against the row's max, so the mask is all zero, the flat
+/// ramp's masked max is 0, and the draw answers `PAD_V − 0 = PAD_V` — past
+/// the last real lane at every vocab. ONE derivation, read by the host
+/// reference's `None` arm, the chain's table extent and the tests that pin the
+/// staged tables to it; the worker's idx-stick readback refuses it.
 pub fn sample_sentinel(vocab: u32) -> u32 {
-    sample_groups(sample_pad_vocab(vocab)) * (SAMPLE_BLOCK * SAMPLE_GROUP_BLOCKS)
-        + SAMPLE_SENTINEL_OFFSET
+    sample_pad_vocab(vocab)
 }
 
 /// The chained slab's fp16 stick width — the `[hidden, 64]` slab's one-stick
@@ -3014,11 +3029,12 @@ pub struct TiedEmbedWiden {
 /// is byte-identical under this pass. The caller gates on the model's own
 /// tie fact; the pass itself states only the tail's structure.
 ///
-/// ⛔ NOT IDEMPOTENT, BY DESIGN: `sample_pad_vocab` always exceeds its input
-/// (a power of two, doubled when the vocab already is one), so a second call
-/// on a widened graph would widen again. The pass runs ONCE per graph, and
+/// ⛔ RUN ONCE PER GRAPH: the pad is stated off the graph's own vocab, so a
+/// second call on a widened graph would read the widened width as the vocab.
 /// [`mint_embed_chain`]'s assert — the widened cols against the pad stated
-/// off the SAME vocab — is the typed proof it ran exactly right.
+/// off the SAME vocab — is the typed proof it ran exactly right. At a
+/// power-of-two vocab the pad IS the vocab and the widening states the width
+/// the weight already has.
 pub fn widen_tied_embed_weight<F: RopeForm>(graph: &mut SubtileIR<F>) -> Option<TiedEmbedWiden> {
     // The mints' own tail walk, None instead of panic at every non-admitting
     // turn: this pass runs on every rung's graph, where the mints' admission
@@ -3263,53 +3279,13 @@ pub fn mint_embed_chain<F: RopeForm>(
     let hidden = w_rows;
 
     // 3) THE FOUR-SOURCE INSERT — the persistent s/l sticks AND the
-    //    decompose's two staged tables at `[num_sources, +4)`; every
-    //    op-output tid bumps up by four.
+    //    decompose's two staged tables at `[num_sources, +4)` ([`insert_sources`],
+    //    below, where their shapes are stated); every op-output tid bumps up by four.
     let n_src = graph.num_sources;
-    let bump = |tr: &mut TensorRegion| {
-        if tr.tensor.0 >= n_src {
-            tr.tensor.0 += 4;
-        }
-    };
-    for node in &mut graph.nodes {
-        for inp in &mut node.inputs {
-            bump(inp);
-        }
-        bump(&mut node.output);
-    }
-    for ot in &mut graph.op_output {
-        if ot.0 >= n_src {
-            ot.0 += 4;
-        }
-    }
-    if graph.result.0 >= n_src {
-        graph.result.0 += 4;
-    }
     // The tables' row count: every answerable pick `t` up to the sentinel
-    // `pad_vocab + SAMPLE_SENTINEL_OFFSET` INCLUSIVE — the pick contract's
-    // whole range, one row per pick (the sentinel is the LAST row). THE
-    // GROUP LAW LIVES HERE, beside the one statement of the extent: the
-    // sentinel pick is `G·4096 + SAMPLE_SENTINEL_OFFSET` with
-    // `G = sample_groups(pad_vocab)`, which equals
-    // `pad_vocab + SAMPLE_SENTINEL_OFFSET` — the last table row — only
-    // when `pad_vocab` is a whole multiple of the pick group
-    // (`SAMPLE_BLOCK · SAMPLE_GROUP_BLOCKS`). A pad that is not a group
-    // multiple drops the sentinel pick SHORT of the last row — `G` is the
-    // rounded-DOWN group count, so `G·4096 ≤ pad_vocab` and the pick lands
-    // inside the past-pad marks, never past the staged bytes; what breaks
-    // is the ONE-TO-ONE law this extent states (the sentinel is the LAST
-    // row, the answerable range's own upper end) — so the mint refuses it
-    // here, at the single site that computes the extent, rather than
-    // letting a downstream door re-derive the arithmetic.
-    let group = SAMPLE_BLOCK * SAMPLE_GROUP_BLOCKS;
-    assert!(
-        pad_vocab != 0 && pad_vocab.is_multiple_of(group),
-        "mint_embed_chain: the padded vocab {pad_vocab} is not a whole multiple of the \
-         pick group {group} — the sentinel pick would land short of the last table row \
-         and the sentinel-is-the-last-row law would be false; the chain mints only \
-         group-multiple pads"
-    );
-    let table_rows = pad_vocab + SAMPLE_SENTINEL_OFFSET + 1;
+    // INCLUSIVE — the pick contract's whole range, one row per pick, the
+    // sentinel ([`sample_sentinel`], the padded row's own width) the LAST row.
+    let table_rows = sample_sentinel(vocab) + 1;
     // ⭐ THE L INDEX'S OWN STICK COUNT — chain_l_sticks' one STATEMENT call:
     // the mint derives it and states the two l shapes from it, so the fill
     // (wiring's staged tables), the door (both gather doors read the
@@ -3323,8 +3299,8 @@ pub fn mint_embed_chain<F: RopeForm>(
     let stick_rows = graph.dims.scaled(width, l_sticks, 1);
     // The tables' extents are the chain's laws over the vocabulary, numbers of their own.
     let (table_rows_extent, idx_block) = (Extent::lit(table_rows), Extent::lit(CHAIN_IDX_BLOCK));
-    graph.tensors.splice(
-        n_src as usize..n_src as usize,
+    insert_sources(
+        graph,
         [
             TensorShape {
                 rows: width,
@@ -3358,7 +3334,6 @@ pub fn mint_embed_chain<F: RopeForm>(
     let l_stick = TensorId(n_src + 1);
     let s_tab = TensorId(n_src + 2);
     let l_tab = TensorId(n_src + 3);
-    graph.num_sources += 4;
     // The pick stick is an op output (asserted above), so the bump moved it.
     let pick_stick = TensorId(pick_stick.0 + 4);
 
@@ -3855,13 +3830,9 @@ pub fn eval_node<F: RopeForm>(
                     // max is the first-max; an all-−inf row ties every lane
                     // at m = −inf and answers lane 0.
                     Some(first) => first as u32,
-                    // The all-NaN sentinel: the pad lanes stage ginc = G,
-                    // binc = GROUP_BLOCKS and linc = BLOCK, so the combine
-                    // answers G·4096 + 64·64 + 64 — at every admitted
-                    // production shape (PAD_V a whole number of 4096-lane
-                    // groups) that is PAD_V + 4160, far past the last real
-                    // lane. The kernel's own arithmetic, not the flat
-                    // ramp's PAD_V + BLOCK.
+                    // The all-NaN sentinel: no lane equals the max, the
+                    // flat ramp's masked max is 0, and the kernel answers
+                    // PAD_V − 0 — past the last real lane.
                     None => sample_sentinel(vocab as u32),
                 };
                 out.extend(std::iter::repeat_n(idx as f32, out_cols as usize));
@@ -6314,15 +6285,15 @@ mod tests {
     // The toy graph, per (width, hidden): sources `embed [width, hidden]`
     // (t0) and the tied matrix `[hidden, VOCAB]` (t1); ops
     // `MatmulTile(n=VOCAB, m=width)` then the stand-in `ScalarMul(m=width)`
-    // over its output. VOCAB 2048 pads to 4096 — a whole pick-group
-    // multiple, the mint's extent law — and the stand-in's `[width, VOCAB]`
+    // over its output. VOCAB 2900 pads to 4096 — a pad region `[vocab, pad)`
+    // the value tests pick inside — and the stand-in's `[width, VOCAB]`
     // output stands in for the pick stick: the mint states the pick's ROWS,
     // never its lane format (the producer's own contract, the doors' law).
     // The value tests' matrix keeps TWO shape duties: column 0 is `e_0`
     // (`W[0][0] = 1`, zeros below — so the stand-in's word 0 IS the pick
     // `t`, feeding the stage's check) and row 0 is the column index
     // (`W[0][j] = j`).
-    const FIXTURE_VOCAB: u32 = 2048;
+    const FIXTURE_VOCAB: u32 = 2900;
 
     /// ⭐ A FOLDED TAIL GATHERS THE FOLD'S OWN ROWS — ONE ON A SOLO RUNG. A sharded prompt
     /// chunk's projection computes only its answer row (at row 0, the fold's), and the draw
@@ -6513,7 +6484,7 @@ mod tests {
             assert_eq!(
                 (widen.vocab, widen.pad_vocab),
                 (FIXTURE_VOCAB, 4096),
-                "the pad is the pick-group multiple the mint's extent law demands"
+                "the pad is the next power of two"
             );
 
             let mint = mint_embed_chain(&mut g, TensorId(0), TensorId(3), FIXTURE_VOCAB);
@@ -6529,7 +6500,8 @@ mod tests {
                 "the persistent sticks are the NEW sources at the old boundary"
             );
             assert_eq!(g.num_sources, 6, "four sources were inserted");
-            let table_rows = 4096 + SAMPLE_SENTINEL_OFFSET + 1;
+            // Every pick up to the sentinel (the pad itself) inclusive.
+            let table_rows = 4096 + 1;
             // hidden 2: k=1, l_sticks=1 — the degenerate's shapes.
             assert_eq!(
                 (g.tensors[2].rows.len(), g.tensors[2].cols.len()),
@@ -6607,7 +6579,7 @@ mod tests {
                 stage.op,
                 SubOp::ChainStage {
                     pad_vocab: 4096,
-                    table_rows: 8257,
+                    table_rows: 4097,
                     k: 1
                 }
             ));
@@ -6654,7 +6626,7 @@ mod tests {
                 g.tensors[l_tab.index()].rows.len(),
                 g.tensors[l_tab.index()].cols.len()
             ),
-            (8257, 64),
+            (4097, 64),
             "the l table's row width is the pair law: l_tab cols == the l stick's cols"
         );
         assert!(matches!(
@@ -7255,7 +7227,7 @@ mod tests {
             let mut g = lower_region(&input, nz(64));
             let mint = mint_sample(&mut g, SampleRows::All);
             // The seed words stay zero (the greedy gate among them) and inv_t is 1.0.
-            // The twenty tables are the worker's load-time staging, which the reference
+            // The staged tables are the worker's load-time staging, which the reference
             // never reads, so they ride as zeros at the minted graph's own sizes.
             let mut srcs: Vec<Vec<f32>> = (0..g.num_sources as usize)
                 .map(|s| vec![0.0; (g.tensors[s].rows.len() * g.tensors[s].cols.len()) as usize])
@@ -7276,7 +7248,7 @@ mod tests {
         assert_eq!(
             draw(&[f32::NAN; 5]),
             stick(sample_sentinel(5)),
-            "an all-NaN row draws the sentinel: G·4096 + 4160, at vocab 5 (G = 0) 4160"
+            "an all-NaN row draws the sentinel: PAD_V, at vocab 5 the one-stick pad 64"
         );
         assert!(sample_sentinel(5) >= 5, "the sentinel is past the vocab");
     }

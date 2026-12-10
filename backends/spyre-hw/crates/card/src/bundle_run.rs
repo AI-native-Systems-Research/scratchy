@@ -64,12 +64,6 @@ struct SynthRow {
 #[derive(Debug, serde::Deserialize)]
 struct PlacementsFile {
     segment_bytes: Vec<u64>,
-    /// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the bake's verdict over its own placements
-    /// (`BundleLayout::step_bound_segs`, the ONE statement of the shadow law's verdict), written
-    /// by `launch_map::write_placements` so this reads it instead of re-deriving it from the rows. A
-    /// fixed `[bool; NUM_SEGMENTS]`: the count is the type's own, so a file that states another
-    /// length is a parse error here, never a runtime walk over it.
-    step_bound_segs: [bool; scratchy_target_spyre::bundle_code::NUM_SEGMENTS],
     places: Vec<PlaceRow>,
     #[serde(default)]
     synth: Vec<SynthRow>,
@@ -477,6 +471,10 @@ fn run_loaded(
         kv_bank_bytes: std::borrow::Cow::Owned(Vec::new()),
         // No weight tail to spill: a single-kernel bundle's parameters are one region each.
         weight_tail: scratchy_target_spyre::bundle_code::WeightTail::InPlace,
+        // A single-kernel bundle is a world of one session: its arena is its own scratch extent.
+        world_scratch: scratchy_target_spyre::bundle_code::ScratchArena::of_extent(
+            segment_bytes[scratchy_target_spyre::bundle_code::SCRATCH_SEGMENT.segment()],
+        ),
         places: places.into(),
         kernel_weights: std::borrow::Cow::Owned(Vec::new()),
         // The producer's scalar registry. `layout::for_node` fills it for an rmsnorm epsilon or a
@@ -514,10 +512,6 @@ fn run_loaded(
         // single-kernel bundle has no prefix-KV cache for the device to fill and no load-time
         // constant tables for an owner to bind.
         resident_source_tids: std::borrow::Cow::Owned(Vec::new()),
-        // The bake's own verdict, read off the file — never re-derived from the parsed rows (the
-        // fold lives once, in `BundleLayout::step_bound_segs`, and the producer wrote its answer
-        // here). The file's count is the parse's own: a wrong length never reaches this line.
-        step_bound_segs: scratchy_target_spyre::bundle_code::StepBoundSegs(pf.step_bound_segs),
     };
 
     println!("  parsed segment_bytes {:?}", segment_bytes);

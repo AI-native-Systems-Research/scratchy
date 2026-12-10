@@ -88,6 +88,7 @@ scratchy-triton-splice = { path = "../triton/splice" }
 # The registry constants a spliced program reads (`layout::registry_constants`) — the bundle
 # registry holds them (`bundle_registry`); the splice already depends on it.
 triton-ktir-superdsc = { path = "../triton/triton-ktir-superdsc" }
+triton-ktir = { path = "../triton/triton-ktir" }
 scratchy-tensors = { path = "../../../../crates/tensors" }
 # `madvise` on the weight mappings (`allocator`).
 libc = { workspace = true }
