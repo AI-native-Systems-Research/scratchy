@@ -589,7 +589,6 @@ fn row_pad_entries(
 
 fn emit_superdsc_wiring(
     gk: &scratchy_target_spyre::lower_subtile_tape_to_superdsc::BundleWiring,
-    ends: scratchy_target_spyre::lower_subtile_tape_to_superdsc::LaunchEnds,
     lwd: &BakeTape,
     model: &ModelParams,
     decode_position: u32,
@@ -1478,12 +1477,9 @@ fn emit_superdsc_wiring(
     // fact, never a second derivation: a rung the mint chained is a DECODE
     // rung (the mint runs on decode slots only, and it refuses — panics — a
     // decode slot it cannot chain), so `Chained` ⇒ `Decode { chain }` and
-    // `Unchained` ⇒ `Prefill`, byte-identical to the pre-mint behavior. A prompt program's phase
-    // carries how its unfinished chunks end — the rolled walk's mint (`LaunchEnds`), the one
-    // statement of it; a chained program's launches all pick.
-    use scratchy_target_spyre::lower_subtile_tape_to_superdsc::LaunchEnds;
-    let phase_tok = match (&gk.chain, ends) {
-        (scratchy_target_spyre::wiring::ChainFact::Chained { chain }, LaunchEnds::Pick) => {
+    // `Unchained` ⇒ `Prefill`, byte-identical to the pre-mint behavior.
+    let phase_tok = match &gk.chain {
+        scratchy_target_spyre::wiring::ChainFact::Chained { chain } => {
             let s_src = u32l(chain.s_src);
             let l_src = u32l(chain.l_src);
             let k = u32l(chain.k);
@@ -1503,29 +1499,9 @@ fn emit_superdsc_wiring(
                 }
             }
         }
-        (scratchy_target_spyre::wiring::ChainFact::Unchained, LaunchEnds::Chunk(stopped)) => {
-            let stopped = match stopped {
-                scratchy_target_spyre::forward_tape::StoppedEnd::SkipsSuffix => {
-                    quote! { ::scratchy_target_spyre::forward_tape::StoppedEnd::SkipsSuffix }
-                }
-                scratchy_target_spyre::forward_tape::StoppedEnd::RunsSuffix => {
-                    quote! { ::scratchy_target_spyre::forward_tape::StoppedEnd::RunsSuffix }
-                }
-            };
-            quote! {
-                ::scratchy_target_spyre::forward_tape::ForwardPhase::Prefill { stopped: #stopped }
-            }
+        scratchy_target_spyre::wiring::ChainFact::Unchained => {
+            quote! { ::scratchy_target_spyre::forward_tape::ForwardPhase::Prefill }
         }
-        (chain, ends) => panic!(
-            "{}: a wiring whose chain fact is {} lowered a program whose launches end {ends:?} — the \
-             chain is minted on decode slots alone, whose rows are requests and whose every launch \
-             picks",
-            model.name,
-            match chain {
-                scratchy_target_spyre::wiring::ChainFact::Chained { .. } => "chained",
-                scratchy_target_spyre::wiring::ChainFact::Unchained => "unchained",
-            }
-        ),
     };
     quote! {
         ::scratchy_target_spyre::wiring::Wiring {
@@ -4477,7 +4453,6 @@ pub(crate) fn dump_wavefront_mega(
                 // variant; the box changes no ownership the arm below does not already
                 // borrow (`&gk` derefs through it where the wiring is built).
                 gk: Box<scratchy_target_spyre::lower_subtile_tape_to_superdsc::BundleWiring>,
-                ends: scratchy_target_spyre::lower_subtile_tape_to_superdsc::LaunchEnds,
                 decode_position: u32,
             },
             // ⭐ ONE WEIGHT-SEGMENT PARITY LEDGER ENTRY — this bundle's packed weight
@@ -4992,12 +4967,8 @@ pub(crate) fn dump_wavefront_mega(
                 // synthesizes a placeholder group to carry the SUPERDSC_BUNDLE sentinel.
                 let group_graphs: Vec<(u32, u32, u32, String)> = Vec::new();
                 use scratchy_target_spyre::lower_subtile_tape_to_superdsc as superdsc;
-                // How the program's launches end — the rolled walk's mint, which the wiring's phase
-                // carries. Assigned by the arm that lowered; the other arm does not return.
-                let ends: superdsc::LaunchEnds;
                 match walked {
                     Ok((rolled, rungs)) => {
-                                ends = rolled.ends;
                                 // ⭐ AND THE PARITY LEDGER'S ENTRY FOR THIS BUNDLE — the
                                 // ceiling's packed weight segment, as the runtime's alias
                                 // guard reads it. One entry per baked bundle; the ledger is
@@ -6025,7 +5996,6 @@ pub(crate) fn dump_wavefront_mega(
                     fx.push(BakeEffect::Wiring {
                         slot,
                         gk: Box::new(gk),
-                        ends,
                         decode_position: cap.saturating_sub(1),
                     });
                 }
@@ -6099,12 +6069,10 @@ pub(crate) fn dump_wavefront_mega(
                     BakeEffect::Wiring {
                         slot,
                         gk,
-                        ends,
                         decode_position,
                     } => {
                         let w = emit_superdsc_wiring(
                             &gk,
-                            ends,
                             lwd,
                             model,
                             decode_position,

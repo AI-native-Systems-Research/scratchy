@@ -486,18 +486,6 @@ impl ForwardCuts {
     }
 }
 
-/// ⭐ HOW A LAUNCH WHOSE PICK NOBODY READS ENDS. A prompt chunk that does not finish its prompt
-/// stops before its suffix: the card runs the next forward behind it with no collect between
-/// them, and [`ForwardCuts`]' seats hold across that boundary as across every other. A decode
-/// step always runs its suffix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StoppedEnd {
-    /// The launch stops before its suffix, and nothing past its bodies runs.
-    SkipsSuffix,
-    /// The launch runs its suffix, and its pick is never read.
-    RunsSuffix,
-}
-
 /// ⭐ ONE MESSAGE'S FIXED PLACE IN A SENDER'S BLOCK OF THE RECEIVE WINDOW: message `message` of a
 /// send into cut `cut`, at the sender's block of that cut plus `message` whole messages
 /// ([`RecvWindow::slot_offset`]). The slot is the SENDER'S budget: which rank sent it is the sid

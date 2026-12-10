@@ -178,7 +178,7 @@ pub(crate) fn forward_chunk(
                     vec![rows * l_sticks, lanes],
                 ));
             }
-            scratchy_target_spyre::forward_tape::ForwardPhase::Prefill { .. } => {
+            scratchy_target_spyre::forward_tape::ForwardPhase::Prefill => {
                 // The embedding is this chunk's rows of the hidden state.
                 dynamic.push((b.embed_src as u64, emb, vec![rows, sh.hidden]));
             }

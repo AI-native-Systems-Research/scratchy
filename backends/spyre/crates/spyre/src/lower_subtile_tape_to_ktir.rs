@@ -3138,16 +3138,6 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // machine routes ops to the prefix until the first OpenLoop flips it, so only the
     // suffix's start (the pre-pass below reads it) is named here.
     let suffix_start = loops[loops.len() - 1].0.end + 1;
-    // A prompt chunk's forward (rows that are not requests) is the one whose launches may stop
-    // short of their prompt, and such a launch stops before the suffix: the window law's seats
-    // ([`ktir_superdsc::collective::ForwardCuts`]) hold across that end as across every other, so
-    // the next forward starts behind the last layer. A decode step always runs its suffix (its
-    // launch picks by type).
-    let ends = if rows_are_requests {
-        LaunchEnds::Pick
-    } else {
-        LaunchEnds::Chunk(ktir_superdsc::collective::StoppedEnd::SkipsSuffix)
-    };
     // ⛔ `iters` per body, from the loop bounds — NOT the count of instrs in the range.
     debug_assert_eq!(loops.len(), per_layer_ext.len()); // one map per sibling loop, by construction
     // ── The walk: prefix, each body, suffix, with per-segment lowering context ──
@@ -4247,7 +4237,6 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         suffix_weight_bank,
         kv_request_stride,
         suffix_in_tid,
-        ends,
     })
 }
 

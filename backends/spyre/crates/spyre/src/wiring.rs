@@ -1387,9 +1387,7 @@ pub struct Wiring {
     /// once here and projected into the shape (`phase: self.phase`, never a
     /// second derivation). `Decode` carries the chained head's stick sources
     /// ([`ChainWiring`], the mint's payload); `Prefill` is every unchained
-    /// program, byte-identical behavior to before the mint existed, and carries
-    /// how a chunk of it that does not finish its prompt ends (`StoppedEnd`,
-    /// minted by the rolled walk).
+    /// program, byte-identical behavior to before the mint existed.
     ///
     /// ⛔ THIS ONE FIELD IS THE WORKER'S WHOLE CONTRACT with the chain: on
     /// `Decode`, the per-step embed-row push is REPLACED by the sticks' seed
