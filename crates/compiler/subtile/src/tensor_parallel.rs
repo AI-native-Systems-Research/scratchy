@@ -12,7 +12,8 @@
 //!
 //! Every value is in one [`Placement`]:
 //! - [`Placement::Whole`] — every rank holds all of it, bit-identical;
-//! - [`Placement::Split`] — rank `r` holds block `r` of `W` equal blocks of one axis;
+//! - [`Placement::Split`] — rank `r` holds block `r` of `W` equal blocks of one axis (or, of fewer
+//!   blocks than ranks, its copy of one: see "Copied kv heads");
 //! - [`Placement::Partial`] — every rank holds a same-shaped addend; the value is their sum.
 //!
 //! Each op's rule maps its operands' placements to its output's, and DEMANDS a placement where
@@ -42,6 +43,21 @@
 //! ([`SourceShard::ColBlocks`]). Padding is taken only there because the result's one reader is
 //! the all-gather that crops it off ([`SubOp::AllGather`]'s `cols` is the real width): no op ever
 //! reads a padded column as a value.
+//!
+//! # Copied kv heads
+//!
+//! An attention's query heads split `W` ways. Its kv heads split with them when they divide by the
+//! world. When there are FEWER kv heads than ranks (and they divide the world), no rank's share is
+//! a block of them: rank `r`'s query heads all read ONE kv head, `r · kv / W` ([`copy_block`]). So
+//! the K and V projections of such an attention — found from its KV writer back through the
+//! dataflow ([`kv_copy_projections`]) — compute that one head on each rank ([`Axis::ColCopies`],
+//! their weights loaded by [`SourceShard::ColCopies`]), the cache holds it, and the attention runs
+//! on the rank's query heads against it: no gather of Q, K or V, and one settle after the output
+//! projection, as for any other attention. One kv head is the plain case of it: every rank
+//! computes and holds that head whole. A copy is not a split — several ranks hold the same block —
+//! so no collective makes it whole; a forward in which anything reads a copied K or V whole is
+//! analysed with NO copy at all ([`shard`], [`KvCopies::Withdrawn`]): every attention with a
+//! copied class is replicated, so every attention of the rank's forward states one set of facts.
 //!
 //! # Gathered rows
 //!
@@ -156,6 +172,16 @@ pub enum Axis {
         group: NonZeroU32,
         block: NonZeroU32,
     },
+    /// `blocks` contiguous column blocks, FEWER than the world and dividing it: rank `r` holds
+    /// block `r · blocks / W` whole ([`copy_block`]), so every block is held, bit-identical, by
+    /// `W / blocks` ranks. The K and V of an attention with fewer kv heads than ranks: each rank
+    /// holds the one kv head its query heads read. Two blocks at the least — one block held by
+    /// every rank is [`Placement::Whole`].
+    ColCopies { blocks: NonZeroU32 },
+    /// [`Self::ColCopies`] through the per-head view: rank `r` holds head `r · heads / W` of EVERY
+    /// token, one row per token. Only a view back over the same `heads` turns it into
+    /// [`Self::ColCopies`] again.
+    HeadRowCopies { heads: NonZeroU32 },
 }
 
 /// Where a value lives across the group.
@@ -195,6 +221,12 @@ pub enum SourceShard {
         group: NonZeroU32,
         block: NonZeroU32,
     },
+    /// Rank `r` loads column block `r · blocks / W` of `blocks` equal blocks ([`copy_block`]) — a
+    /// kv projection's weight and a KV cache under [`Axis::ColCopies`].
+    ColCopies { blocks: NonZeroU32 },
+    /// Rank `r` loads row block `r · blocks / W` of `blocks` equal blocks — a copied projection's
+    /// per-channel scale, and its gemm weight's transposed (on-disk) form.
+    RowCopies { blocks: NonZeroU32 },
 }
 
 /// A gemm weight whose slice law is a row-group split — a head block ([`SourceShard::HeadRows`])
@@ -416,6 +448,14 @@ impl SourceShard {
                 rows: Extent::lit(s.rows.len() / group * block.get()),
                 cols: s.cols,
             },
+            Self::ColCopies { blocks } => SourceShape {
+                rows: s.rows,
+                cols: dims.quotient(s.cols, blocks.get()),
+            },
+            Self::RowCopies { blocks } => SourceShape {
+                rows: dims.quotient(s.rows, blocks.get()),
+                cols: s.cols,
+            },
         }
     }
 
@@ -439,6 +479,8 @@ impl SourceShard {
             Self::GroupRows { group, block } => {
                 (rows / group.get() as usize * block.get() as usize, cols)
             }
+            Self::ColCopies { blocks } => (rows, cols / blocks.get() as usize),
+            Self::RowCopies { blocks } => (rows / blocks.get() as usize, cols),
         }
     }
 
@@ -467,6 +509,9 @@ impl SourceShard {
             // Rank r holds a padded block of rows/cols in either byte order.
             Self::ColBlocks { block } => Self::RowBlocks { block },
             Self::RowBlocks { block } => Self::ColBlocks { block },
+            // Rank r holds the same block of rows/cols in either byte order.
+            Self::ColCopies { blocks } => Self::RowCopies { blocks },
+            Self::RowCopies { blocks } => Self::ColCopies { blocks },
             // Rank 0 holds the value and every other rank zeros, in either byte order.
             Self::Whole | Self::Partial => self,
             Self::HeadRows { heads } => return Err(GroupSplitGemm::Heads { heads }),
@@ -508,8 +553,25 @@ impl SourceShard {
                 let real = block_real(rows, first, block.get() as usize);
                 ShareBox::plain(first * cols, real, cols, cols)
             }
+            Self::ColCopies { blocks } => {
+                let block = cols / blocks.get() as usize;
+                ShareBox::plain(copy_block(blocks, rank) * block, rows, cols, block)
+            }
+            Self::RowCopies { blocks } => {
+                let block = rows / blocks.get() as usize;
+                ShareBox::plain(copy_block(blocks, rank) * block * cols, block, cols, cols)
+            }
         }
     }
+}
+
+/// ⭐ THE COPY LAW'S ONE STATEMENT — the block rank `rank` holds of `blocks` blocks, fewer than the
+/// world and dividing it: block `r · blocks / W`, so ranks `[b · W / blocks, (b + 1) · W / blocks)`
+/// hold block `b`. It is the kv head rank `r`'s query heads read
+/// ([`scratchy_ir::model_facts::HeadGeometry::kv_copies`]): the query heads split `W` ways in
+/// order, and each kv head serves `q / kv` of them in order.
+pub const fn copy_block<T: World>(blocks: NonZeroU32, rank: Rank<T>) -> usize {
+    rank.get() as usize * blocks.get() as usize / T::RANKS as usize
 }
 
 /// The elements of a `block`-element block from `start` that lie inside `extent`.
@@ -635,6 +697,11 @@ pub enum ShardRefusal {
     /// collective gathers every group's blocks, and an expert projection's split is closed by the
     /// contraction that reads it.
     GroupsEscape { op: usize },
+    /// A copied head ([`Axis::ColCopies`], [`Axis::HeadRowCopies`]) reaches a consumer that needs
+    /// the whole value. [`shard`] answers it by analysing the forward again with the copies
+    /// withdrawn ([`KvCopies::Withdrawn`]), where no value is placed as a copy, so a forward a front
+    /// end states never ends here.
+    HeadCopyEscape { op: usize },
     /// A [`RowGather`] whose sources are not a `[m, k]` row over a `[k, n]` table, or whose row
     /// is gathered twice.
     MalformedGather { gather: RowGather },
@@ -688,6 +755,32 @@ struct Weave<'a, T: World> {
     /// The vocabulary projection computing the forward's result, when it ends with one: the one
     /// contraction whose N-split may pad.
     result_projection: Option<usize>,
+    /// Whether this analysis takes the copied kv heads, and on which projections.
+    copies: KvCopies<'a>,
+}
+
+/// ⭐ ONE ANALYSIS EITHER TAKES EVERY COPIED KV HEAD OR NONE. An attention op carries the model's
+/// attention facts, both classes of them, and a target reads its classes off those facts: a
+/// forward in which some attentions state the rank's share and others the whole model's has two
+/// families of facts and lowers on no target. So the copies are one decision for a forward.
+#[derive(Clone, Copy)]
+enum KvCopies<'a> {
+    /// Per input op: where a K or V projection's output lives ([`kv_copy_projections`]) — stated
+    /// only where an attention has fewer kv heads than ranks.
+    Taken(&'a [Option<Placement>]),
+    /// No projection computes a copy, and no attention with a copied class is rank-local
+    /// ([`Weave::rank_local`]): the analysis of a forward whose kv heads do not split.
+    Withdrawn,
+}
+
+impl KvCopies<'_> {
+    /// Where input op `i`'s output lives, when it is a K or V projection computing a copied head.
+    fn at(self, i: usize) -> Option<Placement> {
+        match self {
+            Self::Taken(copy) => copy[i],
+            Self::Withdrawn => None,
+        }
+    }
 }
 
 /// What one op's rule decided: the local op to emit, its output placement, its operands, and
@@ -753,14 +846,42 @@ impl<T: World> Weave<'_, T> {
             SourceShard::Partial
             | SourceShard::ColBlocks { .. }
             | SourceShard::RowBlocks { .. } => true,
+            SourceShard::ColCopies { blocks } => {
+                T::RANKS.is_multiple_of(blocks.get())
+                    && self.input.sources[e]
+                        .cols
+                        .len()
+                        .is_multiple_of(blocks.get())
+            }
+            SourceShard::RowCopies { blocks } => {
+                T::RANKS.is_multiple_of(blocks.get())
+                    && self.input.sources[e]
+                        .rows
+                        .len()
+                        .is_multiple_of(blocks.get())
+            }
         };
         fits && self.src[e].is_none_or(|s| s == want)
     }
 
     /// How contraction `i`'s `n` output columns split, when they do: the local width and the
     /// weight's and a per-channel scale's slice laws (`(cols law, rows law)`). Even everywhere; the
-    /// padded block ([`split_block`]) only for the result's projection.
+    /// padded block ([`split_block`]) only for the result's projection; and a K or V projection of
+    /// an attention with fewer kv heads than ranks ([`Self::copies`]) computes the rank's one kv
+    /// head — the whole of it, unsplit, when the attention has one kv head.
     fn n_split(&self, i: usize, n: u32) -> Option<(u32, SourceShard, SourceShard)> {
+        match self.copies.at(i) {
+            Some(Placement::Split(Axis::ColCopies { blocks })) => {
+                return Some((
+                    n / blocks,
+                    SourceShard::ColCopies { blocks },
+                    SourceShard::RowCopies { blocks },
+                ));
+            }
+            // One kv head: every rank computes it whole.
+            Some(_) => return None,
+            None => {}
+        }
         if self.splits(n) {
             return Some((n / T::RANKS, SourceShard::Cols, SourceShard::Rows));
         }
@@ -890,6 +1011,12 @@ impl<T: World> Weave<'_, T> {
             Placement::Split(Axis::Groups { .. }) => {
                 return Err(ShardRefusal::GroupsEscape { op: j });
             }
+            // A copy is held by several ranks: gathering it would need an all-gather that reads
+            // one rank of each block, which no target lowers. [`shard`] analyses the forward
+            // again with every copy withdrawn.
+            Placement::Split(Axis::ColCopies { .. } | Axis::HeadRowCopies { .. }) => {
+                return Err(ShardRefusal::HeadCopyEscape { op: j });
+            }
         };
         let reads = InputRef::Op(self.op_map[j]);
         let at = self.weave(op, kind, reads, self.input.ops[j].m, cols);
@@ -923,13 +1050,15 @@ impl<T: World> Weave<'_, T> {
         }
     }
 
-    /// The dim of local `op`'s width, standing for input op `i`: none for a width the registry
-    /// derives, input op `i`'s own for a width the split left whole, the quotient by the world for
-    /// an even share, and a padded block's own number.
+    /// The dim of local `op`'s width, standing for input op `i` placed `out`: none for a width the
+    /// registry derives, input op `i`'s own for a width the split left whole, the quotient by the
+    /// world for an even share, the quotient by the blocks for a copied one, and a padded block's
+    /// own number.
     fn local_cols(
         &mut self,
         i: usize,
         op: &SubOp<crate::subtile_ir::NeoX, crate::subtile_ir::Arch>,
+        out: Placement,
     ) -> ColsDim {
         if !op.carries_cols() {
             return ColsDim::Derived;
@@ -941,6 +1070,10 @@ impl<T: World> Weave<'_, T> {
             desc.cols
         } else if local * T::RANKS == whole.len() {
             ColsDim::Of(self.dims.quotient(whole, T::RANKS).dim())
+        } else if let Placement::Split(Axis::ColCopies { blocks }) = out
+            && local * blocks.get() == whole.len()
+        {
+            ColsDim::Of(self.dims.quotient(whole, blocks.get()).dim())
         } else {
             ColsDim::Lit
         }
@@ -1086,9 +1219,15 @@ impl<T: World> Weave<'_, T> {
                 if let Some((local_n, cols_law, _)) = n_split {
                     let mut adopt = vec![(we, cols_law)];
                     adopt.extend(scale_shard);
+                    // The output is cut as the weight's columns are: a copied projection's by
+                    // its blocks, every other N-split's by the world.
+                    let axis = match cols_law {
+                        SourceShard::ColCopies { blocks } => Axis::ColCopies { blocks },
+                        _ => Axis::Cols,
+                    };
                     Ok(Decision {
                         op: SubOp::MatmulTile { n: local_n, weight },
-                        out: Placement::Split(Axis::Cols),
+                        out: Placement::Split(axis),
                         inputs,
                         adopt,
                     })
@@ -1287,6 +1426,15 @@ impl<T: World> Weave<'_, T> {
                     Placement::Split(Axis::HeadRows { .. }) if rows == 1 => {
                         Follow::Adopts(e, SourceShard::Whole)
                     }
+                    Placement::Split(Axis::ColCopies { blocks }) if cols == out.1 => {
+                        Follow::Adopts(e, SourceShard::ColCopies { blocks })
+                    }
+                    Placement::Split(Axis::ColCopies { .. }) if cols == 1 => {
+                        Follow::Adopts(e, SourceShard::Whole)
+                    }
+                    Placement::Split(Axis::HeadRowCopies { .. }) if rows == 1 => {
+                        Follow::Adopts(e, SourceShard::Whole)
+                    }
                     Placement::Split(_) => Follow::Blocks,
                 }
             }
@@ -1299,7 +1447,7 @@ impl<T: World> Weave<'_, T> {
             Some(InputRef::Op(j)) => self.place[*j],
             _ => Placement::Whole,
         };
-        if let Placement::Split(axis @ Axis::HeadRows { .. }) = p {
+        if let Placement::Split(axis @ (Axis::HeadRows { .. } | Axis::HeadRowCopies { .. })) = p {
             let rest: Vec<(usize, SourceShard)> = self.ext_whole_except(i, &[0]);
             if rest.iter().all(|(e, s)| self.can_adopt(*e, *s)) {
                 return Ok(Decision {
@@ -1313,9 +1461,41 @@ impl<T: World> Weave<'_, T> {
         self.replicate(i)
     }
 
-    /// The head-local rules. Rotary and the KV writers carry a column split that falls on head
-    /// boundaries; attention carries one when BOTH its query and its kv heads split `W` ways, so
-    /// each rank's query heads read exactly that rank's kv heads.
+    /// How a head-local operand placed `p` is cut: the slice law a source takes, and the number
+    /// of column blocks its width is cut into. `None` for a placement no head-local operand takes.
+    fn head_cut(p: Placement) -> Option<(SourceShard, u32)> {
+        match p {
+            Placement::Whole => Some((SourceShard::Whole, 1)),
+            Placement::Split(Axis::Cols) => Some((SourceShard::Cols, T::RANKS)),
+            Placement::Split(Axis::ColCopies { blocks }) => {
+                Some((SourceShard::ColCopies { blocks }, blocks.get()))
+            }
+            Placement::Split(
+                Axis::HeadRows { .. } | Axis::HeadRowCopies { .. } | Axis::Groups { .. },
+            )
+            | Placement::Partial => None,
+        }
+    }
+
+    /// The rank's share of `attention` in this analysis: [`Attention::rank_local`], and none for
+    /// an attention with a copied class once the copies are withdrawn ([`KvCopies::Withdrawn`]) —
+    /// its kv heads then neither split nor copy, so it is replicated.
+    ///
+    /// [`Attention::rank_local`]: scratchy_ir::model_facts::Attention::rank_local
+    fn rank_local(
+        &self,
+        attention: scratchy_ir::model_facts::Attention,
+    ) -> Option<scratchy_ir::model_facts::Attention> {
+        match self.copies {
+            KvCopies::Withdrawn if attention.copies_kv_heads::<T>() => None,
+            KvCopies::Taken(_) | KvCopies::Withdrawn => attention.rank_local::<T>(),
+        }
+    }
+
+    /// The head-local rules. Rotary carries the head-aligned cut its activation has — the world's
+    /// column split, or a copied kv head — and the KV writers theirs; attention carries one when
+    /// its query heads split `W` ways and its kv heads go with them ([`kv_place`]), so each rank's
+    /// query heads read exactly the kv heads that rank holds.
     fn heads(&mut self, i: usize, desc: &OpDesc) -> Result<Decision, ShardRefusal> {
         // The operands that split by heads (op outputs must already be head-split; sources
         // adopt a column split), the head dim the split must fall on, the local op, and the
@@ -1337,110 +1517,139 @@ impl<T: World> Weave<'_, T> {
                 })
                 .collect()
         };
-        let (split, hd, op, sinks): (Vec<usize>, u32, _, Option<(usize, SourceShard)>) =
-            match desc.op {
-                SubOp::RopeRotate { head_dim, .. } => {
-                    let mut split = vec![0];
-                    split.extend(tables_as_wide(self));
-                    (split, head_dim.get(), desc.op, None)
-                }
-                // `[K, cos, sin, V, K_cache, V_cache]` (a legacy fixture may stop at V). The op carries
-                // the model's attention facts, so the rank-local op carries the rank's share of them.
-                SubOp::RopeAppend {
-                    attention,
+        // Each split operand with the placement it must be in, and the output's own.
+        let by_world = Placement::Split(Axis::Cols);
+        let placed = |at: Vec<usize>, p: Placement| -> Vec<(usize, Placement)> {
+            at.into_iter().map(|k| (k, p)).collect()
+        };
+        let (split, hd, op, sinks, out) = match desc.op {
+            SubOp::RopeRotate { head_dim, .. } => {
+                // The cut the rotated activation has. A float8 cache's K is rotated here, ahead
+                // of its quantize and its writer ([`crate::kv_codec::expand_kv_quantize`]), so a
+                // copied kv head passes through as the writer's own rotation carries it.
+                let cut = match desc.inputs[0] {
+                    InputRef::Op(j) => match self.place[j] {
+                        copied @ Placement::Split(Axis::ColCopies { .. }) => copied,
+                        _ => by_world,
+                    },
+                    InputRef::Ext(_) => by_world,
+                };
+                let mut split = vec![0];
+                split.extend(tables_as_wide(self));
+                (placed(split, cut), head_dim.get(), desc.op, None, cut)
+            }
+            // `[K, cos, sin, V, K_cache, V_cache]` (a legacy fixture may stop at V). The op carries
+            // the model's attention facts, so the rank-local op carries the rank's share of them.
+            SubOp::RopeAppend {
+                attention,
+                rope,
+                layer,
+                attn,
+                pairing,
+                layout,
+                _form,
+            } => {
+                let Some(local) = self.rank_local(attention) else {
+                    return self.replicate(i);
+                };
+                let kv = kv_place::<T>(attention.class(attn.class()));
+                let mut split: Vec<usize> = [0, 3, 4, 5]
+                    .into_iter()
+                    .filter(|k| *k < desc.inputs.len())
+                    .collect();
+                split.extend(tables_as_wide(self));
+                let op = SubOp::RopeAppend {
+                    attention: local,
                     rope,
                     layer,
                     attn,
                     pairing,
                     layout,
                     _form,
-                } => {
-                    let Some(local) = attention.rank_local::<T>() else {
-                        return self.replicate(i);
-                    };
-                    let mut split: Vec<usize> = [0, 3, 4, 5]
-                        .into_iter()
-                        .filter(|k| *k < desc.inputs.len())
-                        .collect();
-                    split.extend(tables_as_wide(self));
-                    let op = SubOp::RopeAppend {
-                        attention: local,
-                        rope,
-                        layer,
-                        attn,
-                        pairing,
-                        layout,
-                        _form,
-                    };
-                    (split, rope.head_dim(attention).get(), op, None)
-                }
-                // `[K, V, K_cache, V_cache]`.
-                SubOp::KvAppend {
-                    attention,
+                };
+                (
+                    placed(split, kv),
+                    rope.head_dim(attention).get(),
+                    op,
+                    None,
+                    kv,
+                )
+            }
+            // `[K, V, K_cache, V_cache]`.
+            SubOp::KvAppend {
+                attention,
+                head_dim,
+                layer,
+                attn,
+                layout,
+            } => {
+                let Some(local) = self.rank_local(attention) else {
+                    return self.replicate(i);
+                };
+                let kv = kv_place::<T>(attention.class(attn.class()));
+                let op = SubOp::KvAppend {
+                    attention: local,
                     head_dim,
                     layer,
                     attn,
                     layout,
-                } => {
-                    let Some(local) = attention.rank_local::<T>() else {
+                };
+                (placed(vec![0, 1, 2, 3], kv), head_dim.get(), op, None, kv)
+            }
+            SubOp::AttnDecode {
+                attention,
+                valid_len,
+                mask,
+                ..
+            } => {
+                let geom = attention.class(mask.class());
+                let nq = geom.q_heads().get();
+                let Some(local) = self.rank_local(attention) else {
+                    return self.replicate(i);
+                };
+                // `[q, (k, v)…]`, or `[q, pk, pv, nk, nv, sinks]`.
+                let n = desc.inputs.len();
+                let sinks = if n == 6 {
+                    let InputRef::Ext(se) = desc.inputs[5] else {
                         return self.replicate(i);
                     };
-                    let op = SubOp::KvAppend {
-                        attention: local,
-                        head_dim,
-                        layer,
-                        attn,
-                        layout,
+                    let (sr, sc) = self.src_shape(se);
+                    let shard = match (sr == nq, sc == nq) {
+                        (_, true) => SourceShard::Cols,
+                        (true, false) => SourceShard::Rows,
+                        (false, false) => return self.replicate(i),
                     };
-                    (vec![0, 1, 2, 3], head_dim.get(), op, None)
-                }
-                SubOp::AttnDecode {
-                    attention,
-                    valid_len,
-                    mask,
-                    ..
-                } => {
-                    let geom = attention.class(mask.class());
-                    let nq = geom.q_heads().get();
-                    let Some(local) = attention.rank_local::<T>() else {
-                        return self.replicate(i);
-                    };
-                    // `[q, (k, v)…]`, or `[q, pk, pv, nk, nv, sinks]`.
-                    let n = desc.inputs.len();
-                    let sinks = if n == 6 {
-                        let InputRef::Ext(se) = desc.inputs[5] else {
-                            return self.replicate(i);
-                        };
-                        let (sr, sc) = self.src_shape(se);
-                        let shard = match (sr == nq, sc == nq) {
-                            (_, true) => SourceShard::Cols,
-                            (true, false) => SourceShard::Rows,
-                            (false, false) => return self.replicate(i),
-                        };
-                        Some((se, shard))
-                    } else {
-                        None
-                    };
-                    let segs = if sinks.is_some() { 5 } else { n };
-                    let op = SubOp::attn_decode(local, valid_len, mask);
-                    ((0..segs).collect(), geom.head_dim().get(), op, sinks)
-                }
-                _ => return self.replicate(i),
+                    Some((se, shard))
+                } else {
+                    None
+                };
+                let segs = if sinks.is_some() { 5 } else { n };
+                let op = SubOp::attn_decode(local, valid_len, mask);
+                // The query by the world; every K and V segment as the class's kv heads go.
+                let kv = kv_place::<T>(geom);
+                let mut split = vec![(0, by_world)];
+                split.extend(placed((1..segs).collect(), kv));
+                (split, geom.head_dim().get(), op, sinks, by_world)
+            }
+            _ => return self.replicate(i),
+        };
+        let head_split = |me: &Self, r: InputRef, p: Placement| -> bool {
+            let Some((law, blocks)) = Self::head_cut(p) else {
+                return false;
             };
-        let head_split = |me: &Self, r: InputRef| -> bool {
             match r {
                 InputRef::Op(j) => {
-                    me.place[j] == Placement::Split(Axis::Cols)
-                        && !me.padded[j]
-                        && (me.shape[j].1 / T::RANKS).is_multiple_of(hd)
+                    me.place[j] == p && !me.padded[j] && (me.shape[j].1 / blocks).is_multiple_of(hd)
                 }
                 InputRef::Ext(e) => {
-                    me.can_adopt(e, SourceShard::Cols)
-                        && (me.src_shape(e).1 / T::RANKS).is_multiple_of(hd)
+                    me.can_adopt(e, law) && (me.src_shape(e).1 / blocks).is_multiple_of(hd)
                 }
             }
         };
-        if !split.iter().all(|k| head_split(self, desc.inputs[*k])) {
+        if !split
+            .iter()
+            .all(|(k, p)| head_split(self, desc.inputs[*k], *p))
+        {
             return self.replicate(i);
         }
         let mut adopt: Vec<(usize, SourceShard)> = sinks.into_iter().collect();
@@ -1449,11 +1658,11 @@ impl<T: World> Weave<'_, T> {
             if sinks.is_some_and(|(se, _)| se == e) {
                 continue;
             }
-            let shard = if split.contains(&k) {
-                SourceShard::Cols
-            } else {
-                SourceShard::Whole
-            };
+            let shard = split
+                .iter()
+                .find(|(at, _)| *at == k)
+                .and_then(|(_, p)| Self::head_cut(*p))
+                .map_or(SourceShard::Whole, |(law, _)| law);
             adopt.push((e, shard));
         }
         if !adopt.iter().all(|(e, s)| self.can_adopt(*e, *s)) {
@@ -1461,7 +1670,7 @@ impl<T: World> Weave<'_, T> {
         }
         Ok(Decision {
             op,
-            out: Placement::Split(Axis::Cols),
+            out,
             inputs: desc.inputs.iter().map(|r| self.as_is(*r)).collect(),
             adopt,
         })
@@ -1498,6 +1707,24 @@ impl<T: World> Weave<'_, T> {
                 if one.get() == 1 && cols == heads.get() * in_cols =>
             {
                 Some((local(rows, cols / w), Placement::Split(Axis::Cols)))
+            }
+            // A copied head: the rank holds one head, so its view is one row a token, and the
+            // view back is that head's columns.
+            (Placement::Split(Axis::ColCopies { blocks }), RowScale::Times(heads))
+                if heads == blocks && in_cols == heads.get() * cols =>
+            {
+                Some((
+                    local(RowScale::Times(NonZeroU32::MIN), cols),
+                    Placement::Split(Axis::HeadRowCopies { heads }),
+                ))
+            }
+            (Placement::Split(Axis::HeadRowCopies { heads }), RowScale::Times(one))
+                if one.get() == 1 && cols == heads.get() * in_cols =>
+            {
+                Some((
+                    local(rows, cols / heads),
+                    Placement::Split(Axis::ColCopies { blocks: heads }),
+                ))
             }
             _ => None,
         };
@@ -1568,15 +1795,122 @@ fn result_projection(input: &LoweringInput) -> Option<usize> {
     }
 }
 
+/// ⭐ WHERE THE K AND V OF A CLASS LIVE once its attention is rank-local
+/// ([`scratchy_ir::model_facts::HeadGeometry::rank_local`]): split `W` ways when its kv heads
+/// divide by the world; where there are fewer kv heads than ranks, each rank's copy of the one
+/// head it reads ([`Axis::ColCopies`]) — which, of a single kv head, is the whole value.
+fn kv_place<T: World>(geom: scratchy_ir::model_facts::HeadGeometry) -> Placement {
+    match geom.kv_copies::<T>() {
+        None => Placement::Split(Axis::Cols),
+        Some(blocks) if blocks.get() == 1 => Placement::Whole,
+        Some(blocks) => Placement::Split(Axis::ColCopies { blocks }),
+    }
+}
+
+/// The projection behind the value `r`, reached back through the ops that carry a head's columns
+/// unmixed (the per-head view, a row reduction, a channel-local op, a head-local one), each by its
+/// first op operand: the contraction against a weight that computed it. `None` when anything else
+/// stands between. An op that does not carry a copy on is no hazard to name here: it asks for the
+/// whole value, and [`shard`] analyses the forward with the copies withdrawn.
+fn projection_behind(input: &LoweringInput, mut r: InputRef) -> Option<usize> {
+    loop {
+        let InputRef::Op(j) = r else {
+            return None;
+        };
+        let od = &input.ops[j];
+        match od.op.tp_rule() {
+            TpRule::Contract => {
+                return matches!(od.inputs.as_slice(), [_, InputRef::Ext(_), ..]).then_some(j);
+            }
+            TpRule::View
+            | TpRule::Rowwise
+            | TpRule::Linear
+            | TpRule::Pointwise
+            | TpRule::Encode
+            | TpRule::Heads => {
+                r = *od.inputs.iter().find(|x| matches!(x, InputRef::Op(_)))?;
+            }
+            TpRule::GroupContract | TpRule::LinearInFirst | TpRule::Collective | TpRule::Whole => {
+                return None;
+            }
+        }
+    }
+}
+
+/// ⭐ THE PROJECTIONS THAT COMPUTE A COPIED KV HEAD, read off the dataflow: per input op, where the
+/// K or V it projects must live ([`kv_place`]), for a class with fewer kv heads than ranks
+/// ([`scratchy_ir::model_facts::HeadGeometry::kv_copies`]) whose attention is rank-local. A KV
+/// writer names its class and its K and V operands; the projection is the one behind each
+/// ([`projection_behind`]), `kv_heads · head_dim` wide. On such a projection each rank computes the
+/// one kv head its query heads read ([`Weave::n_split`]), so K and V reach the writer and the
+/// attention with no collective. Nothing at one rank.
+fn kv_copy_projections<T: World>(input: &LoweringInput) -> Vec<Option<Placement>> {
+    let mut copy = vec![None; input.ops.len()];
+    if !T::SHARDED {
+        return copy;
+    }
+    for od in &input.ops {
+        let (attention, class, kv_side): (_, _, [usize; 2]) = match od.op {
+            SubOp::RopeAppend {
+                attention, attn, ..
+            } => (attention, attn.class(), [0, 3]),
+            SubOp::KvAppend {
+                attention, attn, ..
+            } => (attention, attn.class(), [0, 1]),
+            _ => continue,
+        };
+        if attention.rank_local::<T>().is_none() {
+            continue;
+        }
+        let geom = attention.class(class);
+        if geom.kv_copies::<T>().is_none() {
+            continue;
+        }
+        for k in kv_side {
+            let behind = od.inputs.get(k).and_then(|r| projection_behind(input, *r));
+            if let Some(p) = behind
+                && matches!(input.ops[p].op, SubOp::MatmulTile { n, .. } if n == geom.kv_width())
+            {
+                copy[p] = Some(kv_place::<T>(geom));
+            }
+        }
+    }
+    copy
+}
+
 /// Weave tensor parallelism into `input`: the forward every rank of world `T` runs, each source's
 /// slice law, and every collective the dataflow demands. `settle` is the target's economics input
 /// ([`PartialSettle`]); `gathers` are the sources the front end states as gathered rows
 /// ([`RowGather`]). See the module docs.
+///
+/// A K or V projection of an attention with fewer kv heads than ranks computes each rank's copy of
+/// one kv head ([`kv_copy_projections`]). A copy has no whole form a collective makes, so where a
+/// reader of one turns out to need the whole value the forward is analysed once more with every
+/// copy withdrawn ([`KvCopies::Withdrawn`]): each such attention is replicated, and no attention
+/// of the forward states facts another does not.
 pub fn shard<T: World>(
     input: &LoweringInput,
     granule: SplitGranule,
     settle: PartialSettle,
     gathers: &[RowGather],
+) -> Result<ShardedForward<T>, ShardRefusal> {
+    let copy = kv_copy_projections::<T>(input);
+    match shard_copying::<T>(input, granule, settle, gathers, KvCopies::Taken(&copy)) {
+        Err(ShardRefusal::HeadCopyEscape { .. }) => {
+            shard_copying::<T>(input, granule, settle, gathers, KvCopies::Withdrawn)
+        }
+        done => done,
+    }
+}
+
+/// [`shard`] under one statement of the copied kv heads (`copies`): taken on the projections that
+/// compute them, or withdrawn.
+fn shard_copying<T: World>(
+    input: &LoweringInput,
+    granule: SplitGranule,
+    settle: PartialSettle,
+    gathers: &[RowGather],
+    copies: KvCopies<'_>,
 ) -> Result<ShardedForward<T>, ShardRefusal> {
     let () = T::NONEMPTY;
     let n = input.ops.len();
@@ -1600,6 +1934,7 @@ pub fn shard<T: World>(
         collectives: Vec::new(),
         padded: Vec::with_capacity(n),
         result_projection: result_projection(input),
+        copies,
     };
     // ⭐ THE GATHER'S RULE, DECIDED BEFORE ITS ROW IS READ. A row is read by the forward's first
     // ops, its table by the vocabulary projection at the end; the row's placement is the table's
@@ -1669,7 +2004,7 @@ pub fn shard<T: World>(
             .any(|r| matches!(r, InputRef::Op(j) if wv.padded[*j]));
         wv.padded.push(split_cols && (pads || inherits));
         wv.op_map.push(wv.ops.len());
-        let cols = wv.local_cols(i, &d.op);
+        let cols = wv.local_cols(i, &d.op, d.out);
         wv.ops.push(OpDesc {
             op: d.op,
             m: input_op.m,
@@ -2243,12 +2578,12 @@ mod tests {
         sharded_equals_unsharded::<TpWorld<8>>();
     }
 
-    /// Sixteen ranks cannot split 8 kv heads: attention is replicated instead (its q/k/v
+    /// Sixteen ranks cannot split 24 query heads: attention is replicated instead (its q/k/v
     /// gathered), and the forward is still the unsharded one. An unsplittable op costs
     /// collectives, never correctness.
     #[test]
     fn an_unsplittable_attention_is_replicated_not_refused() {
-        let input = one_layer_input();
+        let input = crate::fixtures::one_layer_input_shaped(1536, 512, 8192, 64);
         let sf = shard::<TpWorld<16>>(
             &input,
             SplitGranule::of::<1>(),
@@ -2257,7 +2592,598 @@ mod tests {
         )
         .unwrap();
         assert!(kinds(&sf).contains(&CollectiveKind::AllGather));
+        assert_eq!(sf.placements[6], Placement::Whole, "the attention");
         sharded_equals_unsharded_at::<TpWorld<16>>(&input, SplitGranule::of::<1>());
+    }
+
+    /// The two settles of a decode layer whose attention is rank-local — after the output
+    /// projection and after the MLP — as `settle` spells them, and nothing else: no gather.
+    fn two_settles(settle: PartialSettle) -> Vec<CollectiveKind> {
+        match settle {
+            PartialSettle::ScatterGather => vec![
+                CollectiveKind::ReduceScatter,
+                CollectiveKind::AllGather,
+                CollectiveKind::ReduceScatter,
+                CollectiveKind::AllGather,
+            ],
+            PartialSettle::AllReduce => vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce],
+        }
+    }
+
+    /// ⭐ FEWER KV HEADS THAN RANKS: EACH RANK HOLDS THE ONE ITS QUERY HEADS READ. Two kv heads at
+    /// four and eight ranks, eight at sixteen: the K and V projections compute one head a rank,
+    /// the writer and the caches hold it, the attention splits by its query heads — no gather of
+    /// Q, K or V — and the forward is the unsharded one.
+    #[test]
+    fn fewer_kv_heads_than_ranks_are_copied_not_gathered() {
+        fn placed<T: World>(kv_heads: u32, settle: PartialSettle) {
+            let input = crate::fixtures::one_layer_input_shaped(2048, kv_heads * 64, 8192, 64);
+            let sf = shard::<T>(&input, SplitGranule::of::<1>(), settle, &[]).unwrap();
+            assert_eq!(kinds(&sf), two_settles(settle), "tp{}", T::RANKS);
+            let blocks = NonZeroU32::new(kv_heads).unwrap();
+            // K, V and the rope append: one kv head a rank.
+            for i in [2, 3, 5] {
+                assert_eq!(
+                    sf.placements[i],
+                    Placement::Split(Axis::ColCopies { blocks }),
+                    "tp{} op {i}",
+                    T::RANKS
+                );
+            }
+            // The query's rope and the attention: the query heads, split by the world.
+            for i in [4, 6] {
+                assert_eq!(
+                    sf.placements[i],
+                    Placement::Split(Axis::Cols),
+                    "tp{} op {i}",
+                    T::RANKS
+                );
+            }
+            // k_w, v_w and the two caches load the rank's head.
+            for e in [3, 4, 7, 8] {
+                assert_eq!(
+                    sf.sources[e],
+                    SourceShard::ColCopies { blocks },
+                    "tp{} source {e}",
+                    T::RANKS
+                );
+            }
+        }
+        for settle in [PartialSettle::ScatterGather, PartialSettle::AllReduce] {
+            placed::<TpWorld<4>>(2, settle);
+            placed::<TpWorld<8>>(2, settle);
+            placed::<TpWorld<16>>(8, settle);
+        }
+        let two = crate::fixtures::one_layer_input_shaped(2048, 128, 8192, 64);
+        sharded_equals_unsharded_at::<TpWorld<4>>(&two, SplitGranule::of::<1>());
+        sharded_equals_unsharded_at::<TpWorld<8>>(&two, SplitGranule::of::<1>());
+        sharded_equals_unsharded_at::<TpWorld<16>>(&one_layer_input(), SplitGranule::of::<1>());
+    }
+
+    /// The op indices of one [`hybrid_layers`] layer the placements are asserted at.
+    struct HybridLayer {
+        kv_proj: usize,
+        writer: usize,
+        attention: usize,
+        /// The layer's output: its residual sum.
+        out: usize,
+    }
+
+    /// [`hybrid_layers_of`] with two global kv heads (`gemma4-moe.py`).
+    fn hybrid_layers() -> (LoweringInput, [HybridLayer; 2]) {
+        hybrid_layers_of(2)
+    }
+
+    /// A hybrid model's two attention layers as a front end states them: a sliding layer of 8 kv
+    /// heads, then a global one of `global_kv` kv heads twice as wide, 16 query heads in both.
+    /// The q and k norms are per head; the sliding V has its own projection and the global V is
+    /// the unit norm of the K projection's per-head view; the rotary tables are tiled to each
+    /// rope's full width; the output projection is normed before it joins the residual.
+    fn hybrid_layers_of(global_kv: u32) -> (LoweringInput, [HybridLayer; 2]) {
+        use crate::subtile_ir::{AttnMask, EwKind, GainConvention, RopeClass, RopeFormTag};
+        use scratchy_ir::model_facts::{
+            Attention, AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, KvRope, QueryHeads,
+            Rope, RopePairing, RotDim,
+        };
+        let (h, q) = (2048u32, 16u32);
+        let geom = |kv: u32, hd: u32| {
+            HeadGeometry::new(
+                QueryHeads::new(q),
+                KvHeads::new(kv),
+                HeadDim::new(hd),
+                RotDim::new(hd),
+                BlockSize::new(16),
+            )
+        };
+        let attention = Attention::new(
+            geom(8, 64),
+            geom(global_kv, 128),
+            AttnScale::new(0.125),
+            None,
+            None,
+            Some(Rope::new(RopePairing::Standard, KvRope::AtWrite, None)),
+        );
+        fn src(sources: &mut Vec<SourceShape>, rows: u32, cols: u32) -> InputRef {
+            sources.push(SourceShape::lit(rows, cols));
+            InputRef::Ext(sources.len() - 1)
+        }
+        fn push(ops: &mut Vec<OpDesc>, op: crate::lower::ArchOp, inputs: Vec<InputRef>) -> usize {
+            ops.push(OpDesc::literal(op, 1, inputs));
+            ops.len() - 1
+        }
+        let norm = SubOp::RmsNorm {
+            eps: 1e-6,
+            gain: GainConvention::Scale,
+        };
+        let dense = |n: u32| SubOp::MatmulTile {
+            n,
+            weight: GemmWeight::Dense,
+        };
+        let view = |heads: u32, cols: u32| SubOp::Reshape {
+            rows: RowScale::Times(NonZeroU32::new(heads).unwrap()),
+            cols,
+        };
+        let mut sources = vec![SourceShape::lit(1, h)];
+        let mut ops: Vec<OpDesc> = Vec::new();
+        let (s, o) = (&mut sources, &mut ops);
+        let mut x = InputRef::Ext(0);
+        let window = NonZeroU32::new(4).unwrap();
+        let classes = [
+            (
+                0,
+                8,
+                64,
+                AttnMask::SlidingWindow { window },
+                RopeClass::Base,
+            ),
+            (1, global_kv, 128, AttnMask::Causal, RopeClass::Global),
+        ];
+        let [sliding, global] = classes.map(|(layer, kvh, hd, mask, rope)| {
+            let (qd, kvd) = (q * hd, kvh * hd);
+            let normed = push(o, norm, vec![x, src(s, 1, h)]);
+            let q_proj = push(o, dense(qd), vec![InputRef::Op(normed), src(s, h, qd)]);
+            let q_heads = push(o, view(q, hd), vec![InputRef::Op(q_proj)]);
+            let q_normed = push(o, norm, vec![InputRef::Op(q_heads), src(s, 1, hd)]);
+            let q_flat = push(o, view(1, qd), vec![InputRef::Op(q_normed)]);
+            let kv_proj = push(o, dense(kvd), vec![InputRef::Op(normed), src(s, h, kvd)]);
+            let k_heads = push(o, view(kvh, hd), vec![InputRef::Op(kv_proj)]);
+            let k_normed = push(o, norm, vec![InputRef::Op(k_heads), src(s, 1, hd)]);
+            let k_flat = push(o, view(1, kvd), vec![InputRef::Op(k_normed)]);
+            let v_heads = match mask {
+                AttnMask::Causal => k_heads,
+                AttnMask::SlidingWindow { .. } => {
+                    let v_proj = push(o, dense(kvd), vec![InputRef::Op(normed), src(s, h, kvd)]);
+                    push(o, view(kvh, hd), vec![InputRef::Op(v_proj)])
+                }
+            };
+            let v_normed = push(
+                o,
+                SubOp::RmsNormUnit { eps: 1e-6 },
+                vec![InputRef::Op(v_heads)],
+            );
+            let v_flat = push(o, view(1, kvd), vec![InputRef::Op(v_normed)]);
+            let (cos_q, sin_q) = (src(s, 1, qd), src(s, 1, qd));
+            let (cos_k, sin_k) = (src(s, 1, kvd), src(s, 1, kvd));
+            let (pk, pv) = (src(s, 8, kvd), src(s, 8, kvd));
+            let q_rot = push(
+                o,
+                SubOp::rope_rotate(HeadDim::new(hd)),
+                vec![InputRef::Op(q_flat), cos_q, sin_q],
+            );
+            let writer = push(
+                o,
+                SubOp::rope_append(attention, rope, layer, mask, RopeFormTag::NeoX),
+                vec![
+                    InputRef::Op(k_flat),
+                    cos_k,
+                    sin_k,
+                    InputRef::Op(v_flat),
+                    pk,
+                    pv,
+                ],
+            );
+            let attn = push(
+                o,
+                SubOp::attn_decode(attention, 2, mask),
+                vec![
+                    InputRef::Op(q_rot),
+                    pk,
+                    pv,
+                    InputRef::Op(writer),
+                    InputRef::Op(v_flat),
+                ],
+            );
+            let o_proj = push(o, dense(h), vec![InputRef::Op(attn), src(s, qd, h)]);
+            let o_normed = push(o, norm, vec![InputRef::Op(o_proj), src(s, 1, h)]);
+            let res = push(
+                o,
+                SubOp::Elementwise(EwKind::Add),
+                vec![InputRef::Op(o_normed), x],
+            );
+            x = InputRef::Op(res);
+            HybridLayer {
+                kv_proj,
+                writer,
+                attention: attn,
+                out: res,
+            }
+        });
+        (
+            LoweringInput {
+                dims: Dims::default(),
+                exported: None,
+                sources,
+                ops,
+                result: global.out,
+            },
+            [sliding, global],
+        )
+    }
+
+    /// ⭐ A HYBRID MODEL SPLITS BOTH ITS CLASSES AT EVERY WIDTH, as its front end states them: the
+    /// sliding class's 8 kv heads split by the world, the global class's 2 are split at two ranks
+    /// and copied at four and eight — and every attention of the rank's forward states the SAME
+    /// rank-local facts, the one statement a target reads its classes off. One settle a layer,
+    /// after the output projection; the forward is the unsharded one.
+    #[test]
+    fn a_hybrid_model_splits_both_classes_at_every_width() {
+        fn placed<T: World>() {
+            let (input, [sliding, global]) = hybrid_layers();
+            let sf = shard::<T>(
+                &input,
+                SplitGranule::of::<64>(),
+                PartialSettle::AllReduce,
+                &[],
+            )
+            .unwrap();
+            let tp = T::RANKS;
+            assert_eq!(
+                kinds(&sf),
+                vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce],
+                "tp{tp}: placements {:?}",
+                sf.placements
+            );
+            let by_world = Placement::Split(Axis::Cols);
+            let two = NonZeroU32::new(2).unwrap();
+            let global_kv = if tp == 2 {
+                by_world
+            } else {
+                Placement::Split(Axis::ColCopies { blocks: two })
+            };
+            assert_eq!(sf.placements[sliding.kv_proj], by_world, "tp{tp}");
+            assert_eq!(sf.placements[sliding.writer], by_world, "tp{tp}");
+            assert_eq!(sf.placements[global.kv_proj], global_kv, "tp{tp}");
+            assert_eq!(sf.placements[global.writer], global_kv, "tp{tp}");
+            for l in [&sliding, &global] {
+                assert_eq!(sf.placements[l.attention], by_world, "tp{tp}");
+            }
+            let stated: Vec<_> =
+                sf.local
+                    .ops
+                    .iter()
+                    .filter_map(|d| match d.op {
+                        SubOp::AttnDecode { attention, .. }
+                        | SubOp::RopeAppend { attention, .. } => Some(attention),
+                        _ => None,
+                    })
+                    .collect();
+            assert_eq!(stated.len(), 4, "tp{tp}");
+            assert!(
+                stated.iter().all(|a| *a == stated[0]),
+                "tp{tp}: the rank's attentions state different facts: {stated:?}"
+            );
+        }
+        placed::<TpWorld<2>>();
+        placed::<TpWorld<4>>();
+        placed::<TpWorld<8>>();
+        let (input, _) = hybrid_layers();
+        sharded_equals_unsharded_at::<TpWorld<2>>(&input, SplitGranule::of::<64>());
+        sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
+        sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<64>());
+    }
+
+    /// The float8 cache's form of `input`, by the codec's own expansion
+    /// ([`crate::kv_codec::expand_kv_quantize`]): each rotating writer becomes a rotation, the K
+    /// and V quantizes and a plain append.
+    fn float8(input: LoweringInput) -> LoweringInput {
+        crate::kv_codec::expand_kv_quantize(
+            &crate::fixtures::front_end_lowered(input),
+            scratchy_ir::KvCacheScales::Unscaled,
+        )
+        .unwrap()
+        .input
+    }
+
+    /// The attention facts every attention and KV writer of `ops` states.
+    fn stated_attentions(ops: &[OpDesc]) -> Vec<scratchy_ir::model_facts::Attention> {
+        ops.iter()
+            .filter_map(|d| match d.op {
+                SubOp::AttnDecode { attention, .. }
+                | SubOp::RopeAppend { attention, .. }
+                | SubOp::KvAppend { attention, .. } => Some(attention),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// ⭐ A FLOAT8 CACHE SPLITS AS THE 16-BIT ONE DOES. Its K is rotated by a step of its own,
+    /// ahead of the quantize and the writer; that rotation carries a copied kv head as the
+    /// writer's own rotation does. Both classes of the hybrid model at every width: one settle a
+    /// layer and no gather, every quantize on the rank's own heads (none encoded again over a
+    /// gathered operand), one set of attention facts, and the unsharded forward.
+    #[test]
+    fn a_float8_cache_splits_both_classes_at_every_width() {
+        fn placed<T: World>() {
+            let (dense, _) = hybrid_layers();
+            let input = float8(dense);
+            let sf = shard::<T>(
+                &input,
+                SplitGranule::of::<64>(),
+                PartialSettle::AllReduce,
+                &[],
+            )
+            .unwrap();
+            let tp = T::RANKS;
+            assert_eq!(
+                kinds(&sf),
+                vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce],
+                "tp{tp}: placements {:?}",
+                sf.placements
+            );
+            let by_world = Placement::Split(Axis::Cols);
+            let global_kv = if tp == 2 {
+                by_world
+            } else {
+                Placement::Split(Axis::ColCopies {
+                    blocks: NonZeroU32::new(2).unwrap(),
+                })
+            };
+            // The sliding layer's K and V quantizes and writer, then the global layer's.
+            let kv_steps: Vec<Placement> = (input.ops.iter().enumerate())
+                .filter(|(_, d)| matches!(d.op, SubOp::KvQuantize { .. } | SubOp::KvAppend { .. }))
+                .map(|(i, _)| sf.placements[i])
+                .collect();
+            assert_eq!(
+                kv_steps,
+                [
+                    by_world, by_world, by_world, global_kv, global_kv, global_kv
+                ],
+                "tp{tp}"
+            );
+            let quantizes = (sf.local.ops.iter())
+                .filter(|d| matches!(d.op, SubOp::KvQuantize { .. }))
+                .count();
+            assert_eq!(quantizes, 4, "tp{tp}: a quantize was encoded again");
+            let stated = stated_attentions(&sf.local.ops);
+            assert_eq!(stated.len(), 4, "tp{tp}");
+            assert!(
+                stated.iter().all(|a| *a == stated[0]),
+                "tp{tp}: the rank's attentions state different facts: {stated:?}"
+            );
+        }
+        placed::<TpWorld<2>>();
+        placed::<TpWorld<4>>();
+        placed::<TpWorld<8>>();
+        let (dense, _) = hybrid_layers();
+        let input = float8(dense);
+        sharded_equals_unsharded_at::<TpWorld<2>>(&input, SplitGranule::of::<64>());
+        sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
+        sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<64>());
+    }
+
+    /// ⭐ ONE GLOBAL KV HEAD BESIDE EIGHT SLIDING ONES SPLITS AT EVERY WIDTH (`gemma4.py`'s 12B
+    /// shape), in both cache forms. The global layer's K and V are computed and written whole on
+    /// every rank — its writer, and a float8 cache's rotation and quantizes ahead of it — while
+    /// the sliding layer's split by the world; both attentions split by their query heads. One
+    /// settle a layer, no gather, one set of attention facts, and the unsharded forward.
+    #[test]
+    fn one_global_kv_head_splits_both_classes_in_both_cache_forms() {
+        fn placed<T: World>(input: &LoweringInput) {
+            let sf = shard::<T>(
+                input,
+                SplitGranule::of::<64>(),
+                PartialSettle::AllReduce,
+                &[],
+            )
+            .unwrap();
+            let tp = T::RANKS;
+            assert_eq!(
+                kinds(&sf),
+                vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce],
+                "tp{tp}: placements {:?}",
+                sf.placements
+            );
+            let by_world = Placement::Split(Axis::Cols);
+            // Each layer's cache steps in order: its writer, and a float8 cache's quantizes.
+            let cache_steps: Vec<Placement> = (input.ops.iter().enumerate())
+                .filter(|(_, d)| {
+                    matches!(
+                        d.op,
+                        SubOp::RopeAppend { .. }
+                            | SubOp::KvQuantize { .. }
+                            | SubOp::KvAppend { .. }
+                    )
+                })
+                .map(|(i, _)| sf.placements[i])
+                .collect();
+            let (sliding, global) = cache_steps.split_at(cache_steps.len() / 2);
+            assert!(
+                sliding.iter().all(|p| *p == by_world),
+                "tp{tp}: {sliding:?}"
+            );
+            assert!(
+                global.iter().all(|p| *p == Placement::Whole),
+                "tp{tp}: {global:?}"
+            );
+            let attentions: Vec<Placement> = (input.ops.iter().enumerate())
+                .filter(|(_, d)| matches!(d.op, SubOp::AttnDecode { .. }))
+                .map(|(i, _)| sf.placements[i])
+                .collect();
+            assert_eq!(attentions, [by_world, by_world], "tp{tp}");
+            let stated = stated_attentions(&sf.local.ops);
+            assert_eq!(stated.len(), 4, "tp{tp}");
+            assert!(
+                stated.iter().all(|a| *a == stated[0]),
+                "tp{tp}: the rank's attentions state different facts: {stated:?}"
+            );
+        }
+        let (dense, _) = hybrid_layers_of(1);
+        let cached = float8(dense.clone());
+        for input in [&dense, &cached] {
+            placed::<TpWorld<2>>(input);
+            placed::<TpWorld<4>>(input);
+            placed::<TpWorld<8>>(input);
+            sharded_equals_unsharded_at::<TpWorld<2>>(input, SplitGranule::of::<64>());
+            sharded_equals_unsharded_at::<TpWorld<4>>(input, SplitGranule::of::<64>());
+            sharded_equals_unsharded_at::<TpWorld<8>>(input, SplitGranule::of::<64>());
+        }
+    }
+
+    /// ⭐ A COPY READ WHOLE WITHDRAWS EVERY COPY, NEVER ONE LAYER'S. The hybrid model exports its
+    /// global layer's K projection, so that copied head is read whole. The forward is then
+    /// analysed with no copy: BOTH layers' attentions are replicated and every one states the
+    /// model's own facts — never the sliding layers the rank's share and the global ones the
+    /// whole model's, which no target lowers. Both cache forms; the forward is the unsharded one.
+    #[test]
+    fn a_copy_read_whole_withdraws_every_copy() {
+        fn withdrawn<T: World>(input: &LoweringInput) {
+            let sf = shard::<T>(
+                input,
+                SplitGranule::of::<64>(),
+                PartialSettle::AllReduce,
+                &[],
+            )
+            .unwrap();
+            let tp = T::RANKS;
+            let attentions: Vec<Placement> = (input.ops.iter().enumerate())
+                .filter(|(_, d)| matches!(d.op, SubOp::AttnDecode { .. }))
+                .map(|(i, _)| sf.placements[i])
+                .collect();
+            assert_eq!(attentions, [Placement::Whole, Placement::Whole], "tp{tp}");
+            assert_eq!(
+                stated_attentions(&sf.local.ops),
+                stated_attentions(&input.ops),
+                "tp{tp}: a replicated attention states the model's own facts"
+            );
+            assert!(
+                sf.placements.iter().all(|p| !matches!(
+                    p,
+                    Placement::Split(Axis::ColCopies { .. } | Axis::HeadRowCopies { .. })
+                )),
+                "tp{tp}: a copy was taken: {:?}",
+                sf.placements
+            );
+        }
+        let (mut dense, [_, global]) = hybrid_layers();
+        dense.exported = Some(global.kv_proj);
+        let cached = float8(dense.clone());
+        for input in [&dense, &cached] {
+            withdrawn::<TpWorld<4>>(input);
+            withdrawn::<TpWorld<8>>(input);
+            sharded_equals_unsharded_at::<TpWorld<4>>(input, SplitGranule::of::<64>());
+            sharded_equals_unsharded_at::<TpWorld<8>>(input, SplitGranule::of::<64>());
+        }
+    }
+
+    /// ⭐ ONE KV HEAD IS EVERY RANK'S HEAD. The K and V projections are computed whole on every
+    /// rank, never split and gathered back; the attention still splits by its query heads.
+    #[test]
+    fn one_kv_head_stays_whole_under_a_split_attention() {
+        let input = crate::fixtures::one_layer_input_shaped(2048, 64, 8192, 64);
+        fn placed<T: World>(input: &LoweringInput, settle: PartialSettle) {
+            let sf = shard::<T>(input, SplitGranule::of::<1>(), settle, &[]).unwrap();
+            assert_eq!(kinds(&sf), two_settles(settle), "tp{}", T::RANKS);
+            for i in [2, 3, 5] {
+                assert_eq!(sf.placements[i], Placement::Whole, "tp{} op {i}", T::RANKS);
+            }
+            for i in [4, 6] {
+                assert_eq!(
+                    sf.placements[i],
+                    Placement::Split(Axis::Cols),
+                    "tp{} op {i}",
+                    T::RANKS
+                );
+            }
+            for e in [3, 4, 7, 8] {
+                assert_eq!(
+                    sf.sources[e],
+                    SourceShard::Whole,
+                    "tp{} source {e}",
+                    T::RANKS
+                );
+            }
+        }
+        for settle in [PartialSettle::ScatterGather, PartialSettle::AllReduce] {
+            placed::<TpWorld<2>>(&input, settle);
+            placed::<TpWorld<4>>(&input, settle);
+            placed::<TpWorld<8>>(&input, settle);
+        }
+        sharded_equals_unsharded_at::<TpWorld<2>>(&input, SplitGranule::of::<1>());
+        sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<1>());
+        sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<1>());
+    }
+
+    /// ⭐ A COPY READ WHOLE IS TAKEN BACK, NOT REFUSED. The forward exports V, so V is read whole:
+    /// no collective makes a copy whole, so the forward is analysed with the copies withdrawn and
+    /// the attention is replicated. The forward is still the unsharded one.
+    #[test]
+    fn a_copied_head_read_whole_is_replicated_instead() {
+        let mut input = crate::fixtures::one_layer_input_shaped(2048, 128, 8192, 64);
+        input.exported = Some(3);
+        let sf = shard::<TpWorld<4>>(
+            &input,
+            SplitGranule::of::<1>(),
+            PartialSettle::AllReduce,
+            &[],
+        )
+        .unwrap();
+        for i in [5, 6] {
+            assert_eq!(sf.placements[i], Placement::Whole, "op {i}");
+        }
+        assert!(kinds(&sf).contains(&CollectiveKind::AllGather));
+        sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<1>());
+    }
+
+    /// The copy laws cut the block [`copy_block`] names: two blocks at four ranks, so ranks 0 and
+    /// 1 load the first and ranks 2 and 3 the second.
+    #[test]
+    fn the_copy_slice_laws_load_the_ranks_block() {
+        type W = TpWorld<4>;
+        let blocks = NonZeroU32::new(2).unwrap();
+        // [2, 4]: 0 1 2 3 / 4 5 6 7.
+        let full = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let cols = SourceShard::ColCopies { blocks };
+        let rows = SourceShard::RowCopies { blocks };
+        let ranks = [
+            Rank::<W>::of::<0>(),
+            Rank::<W>::of::<1>(),
+            Rank::<W>::of::<2>(),
+            Rank::<W>::of::<3>(),
+        ];
+        for (r, rank) in ranks.into_iter().enumerate() {
+            let block = if r < 2 { 0.0 } else { 1.0 };
+            assert_eq!(
+                slice_source(&full, SourceShape::lit(2, 4), cols, rank),
+                vec![
+                    2.0 * block,
+                    2.0 * block + 1.0,
+                    4.0 + 2.0 * block,
+                    5.0 + 2.0 * block
+                ],
+                "rank {r} by columns"
+            );
+            // [4, 2]: 0 1 / 2 3 / 4 5 / 6 7.
+            assert_eq!(
+                slice_source(&full, SourceShape::lit(4, 2), rows, rank),
+                vec![
+                    4.0 * block,
+                    4.0 * block + 1.0,
+                    4.0 * block + 2.0,
+                    4.0 * block + 3.0
+                ],
+                "rank {r} by rows"
+            );
+        }
     }
 
     fn sharded_equals_unsharded_at<T: World>(input: &LoweringInput, g: SplitGranule) {
@@ -2927,8 +3853,8 @@ mod tests {
 
     /// The decode layer with Gemma's V: normed per head (`v_norm`, `RMSNormNoScale(head_dim)`) —
     /// split into its kv heads, unit-normed, flattened back — between `v_proj` and its readers.
-    fn per_head_v_norm_input() -> LoweringInput {
-        let (h, kv, hd) = (2048, 512, 64);
+    fn per_head_v_norm_input(kv: u32) -> LoweringInput {
+        let (h, hd) = (2048, 64);
         let mut input = crate::fixtures::one_layer_input_shaped(h, kv, 8192, hd);
         // Ops after `v_proj` (3) move up by the three the norm inserts; V's readers read the
         // flatten (6) where they read the projection.
@@ -2972,7 +3898,7 @@ mod tests {
     /// unsharded one.
     #[test]
     fn a_per_head_v_norm_keeps_the_kv_write_head_split() {
-        let input = per_head_v_norm_input();
+        let input = per_head_v_norm_input(512);
         // At tp4 a rank holds 2 of the 8 KV heads; at tp8 exactly one, so a norm wider than a
         // head could not keep the split there.
         fn placed<T: World>(input: &LoweringInput, settle: PartialSettle) {
@@ -3257,5 +4183,48 @@ mod tests {
             SourceShard::HeadRows { heads }.disk_order(64, 128, DiskOrder::GemmTransposed),
             Err(GroupSplitGemm::Heads { heads })
         );
+    }
+
+    /// ⭐ A PER-HEAD NORM KEEPS A COPIED HEAD A COPY. Two kv heads at four and eight ranks: the
+    /// view turns V's one head a rank into one row a token, the norm keeps it, the flatten turns
+    /// it back — no gather of V — and the forward is the unsharded one.
+    #[test]
+    fn a_per_head_v_norm_keeps_a_copied_head() {
+        let input = per_head_v_norm_input(128);
+        let blocks = NonZeroU32::new(2).unwrap();
+        fn placed<T: World>(input: &LoweringInput, blocks: NonZeroU32, settle: PartialSettle) {
+            let sf = shard::<T>(input, SplitGranule::of::<64>(), settle, &[]).unwrap();
+            assert_eq!(kinds(&sf), two_settles(settle), "tp{}", T::RANKS);
+            // V, its flatten and the rope append hold the rank's head.
+            for i in [3, 6, 8] {
+                assert_eq!(
+                    sf.placements[i],
+                    Placement::Split(Axis::ColCopies { blocks }),
+                    "tp{} op {i}",
+                    T::RANKS
+                );
+            }
+            // The per-head view and its norm: that head's one row a token.
+            for i in [4, 5] {
+                assert_eq!(
+                    sf.placements[i],
+                    Placement::Split(Axis::HeadRowCopies { heads: blocks }),
+                    "tp{} op {i}",
+                    T::RANKS
+                );
+            }
+            assert_eq!(
+                sf.placements[9],
+                Placement::Split(Axis::Cols),
+                "tp{} the attention",
+                T::RANKS
+            );
+        }
+        for settle in [PartialSettle::ScatterGather, PartialSettle::AllReduce] {
+            placed::<TpWorld<4>>(&input, blocks, settle);
+            placed::<TpWorld<8>>(&input, blocks, settle);
+        }
+        sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
+        sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<64>());
     }
 }
