@@ -1,7 +1,8 @@
 # What the H100 benchmark serves, stated once: each FP8 model's pinned checkpoint and how it is
-# fetched and checked, both engines' server flags, vLLM's version, scratchy's Cargo features and
-# runtime image, and the France request. Sourced by e2e.sh in the pod (as /work/models.sh, which
-# drive.sh copies in), and by start.sh, chain.sh and images.sh on the driver.
+# fetched and checked, both engines' server flags, the bench client's flags, vLLM's version,
+# scratchy's Cargo features and runtime image, and the France request. Sourced by e2e.sh and nsys.sh
+# in the pod (as /work/models.sh, which drive.sh copies in), and by start.sh, chain.sh and images.sh
+# on the driver.
 # shellcheck shell=bash
 
 # Exports REPO and REV (the checkpoint and its pinned revision), STEM (scratchy's model feature) and
@@ -37,6 +38,10 @@ export VFLAGS="--max-model-len 8192 --no-enable-prefix-caching"
 # 0.31's default of 1024: a hybrid model's Mamba-style state can't hold 1024 sequences
 # (Qwen3.8-27B: "exceeds available Mamba cache blocks (827)"). 64 covers the concurrency-16 cell.
 export VBATCH_SFLAGS="${SFLAGS/--max-num-seqs 1/--max-num-seqs 64}"
+# The bench client's flags against either server: random prompts of $1 tokens, $2 output tokens each
+# (--ignore-eos), $3 requests in flight, all sent at once, greedy, seed 0, the tokenizer the
+# checkpoint at $CK. Every caller adds its own --num-prompts (and --save-result).
+bench_args() { echo "bench serve --base-url http://127.0.0.1:8000 --tokenizer $CK --dataset-name random --ignore-eos --max-concurrency $3 --request-rate inf --seed 0 --temperature 0 --input-len $1 --output-len $2"; }
 
 # vLLM's version, the packages pip installs for it (e2e.sh, start.sh s3), and its image at that version.
 export VLLM_VERSION=${VLLM_VERSION:-0.31.0}

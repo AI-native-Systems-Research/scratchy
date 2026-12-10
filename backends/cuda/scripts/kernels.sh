@@ -13,20 +13,14 @@
 set -o pipefail
 mkdir -p /logs /work
 [ -f /work/env.sh ] && . /work/env.sh
-export PATH=/usr/local/cuda/bin:/root/.cargo/bin:$PATH
-export CUDA_COMPUTE_CAP=90 SCRATCHY_GPU=h100
-run() { local name=$1 t0 rc; shift; t0=$(date +%s); "$@" >/logs/$name.log 2>&1; rc=$?; echo "EXIT $name $rc WALL=$(( $(date +%s)-t0 ))s" | tee -a /logs/exits.txt; return $rc; }
-stop() { echo "STOP: $1" | tee -a /logs/exits.txt; echo K_DONE >> /logs/exits.txt; exit 1; }
+# run, stop, GPU hygiene, the clone and the setup steps: pod.sh, which drive.sh copies in. Not
+# models.sh: this script serves no model, and models.sh's exports would reach every cargo build's
+# environment.
+DONE=K_DONE
+. /work/pod.sh || { printf 'STOP: no /work/pod.sh (drive.sh copies it in)\n%s\n' $DONE >> /logs/exits.txt; exit 1; }
 [ -n "$REPO_URL" ] && [ -n "$SHA" ] || stop "REPO_URL and SHA must be set"
 # A test binary from cargo's own "Executable" line in the build logs (newer cargo puts it under build/, not deps/).
 binof(){ echo "$1/$(grep -h -o "Executable tests/$2\.rs ([^)]*)" /logs/*build*.log 2>/dev/null | tail -1 | sed 's/.*(\(.*\))/\1/')"; }
-gpu_clean() {
-  local procs used
-  procs=$(nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv,noheader)
-  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1 | tr -d ' ')
-  echo "$(date +%T) $1 used_mib=$used procs=[$procs]" >> /logs/gpu-hygiene.txt
-  [ -z "$procs" ] && [ "${used:-99999}" -lt 1024 ]
-}
 # The CUDA workspace of a checkout, and its kernels: backends/cuda, or the root before it existed.
 ws(){ [ -f $1/backends/cuda/Cargo.toml ] && echo $1/backends/cuda || echo $1; }
 kernels_of(){ [ -f $1/backends/cuda/Cargo.toml ] && echo $1/backends/cuda/kernels || echo $1/crates/targets/cuda/kernels; }
@@ -43,16 +37,11 @@ suite(){
   fi
 }
 
-run apt    sh -c 'apt-get update -qq && apt-get install -y -qq git curl jq pkg-config libssl-dev ca-certificates build-essential python3 binutils' || stop apt
-run rustup sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy,rustfmt' || stop rustup
+apt_setup python3 binutils
+rustup_setup clippy,rustfmt
 run env    sh -c 'rustc --version; nvidia-smi; nvidia-smi --query-gpu=pci.bus_id,clocks.max.sm --format=csv; nvcc --version; compute-sanitizer --version'
 gpu_clean "pod start" || stop "GPU busy at pod start"
-run clone  sh -c "git clone $REPO_URL /root/pr && cd /root/pr && git fetch origin ${FETCH_REFS:-} && for s in $SHA $BASE; do git cat-file -e \$s^{commit} 2>/dev/null || git fetch origin \$s; done && git checkout --detach $SHA && git submodule update --init --recursive" || stop clone
-if [ -n "$BASE" ]; then
-  run base sh -c "cd /root/pr && git worktree add --detach /root/base $BASE && git -C /root/base submodule update --init --recursive" || stop base
-  [ "$(git -C /root/base rev-parse HEAD)" = $BASE ] || stop "the base worktree is not at BASE"
-fi
-[ "$(git -C /root/pr rev-parse HEAD)" = $SHA ] || stop "the checkout is not at SHA"
+clone_at "$SHA" "$BASE"
 W=$(ws /root/pr); cd $W
 run build cargo build --release -p scratchy-target-cuda --features nvcc || stop "build"
 run tkcheck cargo test -p scratchy-target-cuda --test kernels_use_thunderkittens -- --nocapture
