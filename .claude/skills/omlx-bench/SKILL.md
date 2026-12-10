@@ -18,6 +18,8 @@ a **Done when** check. Meet it before you start the next step.
 | `omlx_kv8` | 8-bit KV, as scratchy's int8 KV codec | `turboquant_kv_enabled`, `turboquant_kv_scheme: affine8`, `turboquant_kv_bits: 8` |
 | `omlx_spec` | DFlash2 speculative decoding | `dflash_enabled`, `dflash_draft_model` = the draft as `<repo>@<revision>` (its snapshot path only in oMLX's own settings file), draft quantized at load to 4-bit g64 |
 | `omlx_tq` | TurboQuant 4-bit KV, an ablation | `turboquant_kv_enabled`, `turboquant_kv_bits: 4` |
+| `omlx_kv8_spec` | 8-bit KV and DFlash2 together | `omlx_kv8`'s and `omlx_spec`'s, in one object |
+| `omlx_tq_spec` | TurboQuant 4-bit KV and DFlash2 together | `omlx_tq`'s and `omlx_spec`'s, in one object |
 
 Each setup gets its own oMLX home (`raw/omlx-home-<setup>`), so one setup's
 settings never reach another. The model's JSON records the settings each
@@ -30,7 +32,7 @@ mlx-community 4-bit copy of that draft does not load in oMLX (its config
 lacks `num_target_layers`), so oMLX quantizes incoai's bf16 draft instead.
 GLM-4.7-Flash has MTP weights, but oMLX's MTP path doesn't take
 `glm4_moe_lite`, and gpt-oss and nemotron have no draft: on those models
-`omlx_spec` is not run, and the page shows no square for it.
+`omlx_spec` and the two combined setups are not run, and the page shows no square for them.
 
 **Drafting is measured per cell.** oMLX logs each finished request's
 drafting (`MTP[i] ... accept=<accepted>/<drafted>`); the script sums the log
@@ -39,7 +41,7 @@ scratchy's `/metrics` counters are.
 
 ## 1. Setup
 
-oMLX installed from source at 0.7.3 (`9de79bc3`), as `metal-bench` step 1
+oMLX installed from source at 0.8.5 (`318f6c65`), as `metal-bench` step 1
 says. Then the draft, once per Mac:
 
 ```bash
@@ -47,7 +49,7 @@ hf download incoai/Qwen3.6-35B-A3B-DFlash2
 ```
 
 **Done when:** `omlx --version` runs, `git -C ~/omlx rev-parse --short=8 HEAD`
-prints `9de79bc3`, and `ls ~/.cache/huggingface/hub/models--incoai--Qwen3.6-35B-A3B-DFlash2/refs/main` exists.
+prints `318f6c65`, and `ls ~/.cache/huggingface/hub/models--incoai--Qwen3.6-35B-A3B-DFlash2/refs/main` exists.
 
 ## 2. Pre-flight
 
@@ -67,8 +69,8 @@ prints nothing, and you hold the lock.
 
 ```bash
 source ~/.venvs/mlx/bin/activate
-./backends/metal/scripts/bench_metal_matrix.sh --full --rivals-only --engines omlx,omlx_kv8,omlx_spec \
-  [--models full] --pin scratchy=<sha> --pin oMLX=9de79bc3 2>&1 | tee ~/omlx-run.log
+./backends/metal/scripts/bench_metal_matrix.sh --full --rivals-only --engines omlx,omlx_kv8,omlx_spec,omlx_kv8_spec \
+  [--models full] --pin scratchy=<sha> --pin oMLX=318f6c65 2>&1 | tee ~/omlx-run.log
 echo "exit ${PIPESTATUS[0]}"
 ```
 
@@ -76,7 +78,7 @@ echo "exit ${PIPESTATUS[0]}"
 scratchy's cells. It builds the `scr` client the cells are timed with once,
 for the first model, and scratchy's pin is that client's commit. It needs
 `--engines`, and refuses `--open-loop` (whose rival rates are scratchy's own).
-Pin oMLX as `9de79bc3`, 8 characters, so later runs match it.
+Pin oMLX as `318f6c65`, 8 characters, so later runs match it.
 
 To rerun one setup, name it alone: `--engines omlx_spec`.
 
@@ -86,7 +88,7 @@ To rerun one setup, name it alone: `--engines omlx_spec`.
 ./backends/metal/scripts/bench_metal_matrix.sh --rivals-only --engines omlx_spec,omlx_kv8 --models qwen3.6-35b-a3b \
   --scenarios cold --reps 1 --prime 1 --scale-axes grid --scale-grid-input 512 --scale-grid-output 64 \
   --scale-grid-conc 1 --scale-num-prompts 8 --scale-rounds 1 --scale-warmups 1 \
-  --pin oMLX=9de79bc3 --unpinned --out-dir /tmp/omlx-smoke
+  --pin oMLX=318f6c65 --unpinned --out-dir /tmp/omlx-smoke
 ```
 
 **Done when:** the run printed `exit 0`, and the header lists each setup you
@@ -119,7 +121,7 @@ EOF
 
 **Done when:** you've reported every line. For the site: `AC Power`,
 `rivals_only True`, `pinned True`, every setup has cells on every model it
-runs, and `omlx_spec` shows accepted tokens (a spec setup with none drafted
+runs, and `omlx_spec` and each combined setup show accepted tokens (a spec setup with none drafted
 did not draft: its settings did not take). A declined model means the
 memory guard refused it: close what is open and rerun that setup alone.
 
