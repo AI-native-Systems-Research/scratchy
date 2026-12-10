@@ -2669,12 +2669,17 @@ mod tests {
         out: usize,
     }
 
-    /// A hybrid model's two attention layers as a front end states them (`gemma4-moe.py`): a
-    /// sliding layer of 8 kv heads, then a global one of 2 kv heads twice as wide, 16 query heads
-    /// in both. The q and k norms are per head; the sliding V has its own projection and the
-    /// global V is the unit norm of the K projection's per-head view; the rotary tables are tiled
-    /// to each rope's full width; the output projection is normed before it joins the residual.
+    /// [`hybrid_layers_of`] with two global kv heads (`gemma4-moe.py`).
     fn hybrid_layers() -> (LoweringInput, [HybridLayer; 2]) {
+        hybrid_layers_of(2)
+    }
+
+    /// A hybrid model's two attention layers as a front end states them: a sliding layer of 8 kv
+    /// heads, then a global one of `global_kv` kv heads twice as wide, 16 query heads in both.
+    /// The q and k norms are per head; the sliding V has its own projection and the global V is
+    /// the unit norm of the K projection's per-head view; the rotary tables are tiled to each
+    /// rope's full width; the output projection is normed before it joins the residual.
+    fn hybrid_layers_of(global_kv: u32) -> (LoweringInput, [HybridLayer; 2]) {
         use crate::subtile_ir::{AttnMask, EwKind, GainConvention, RopeClass, RopeFormTag};
         use scratchy_ir::model_facts::{
             Attention, AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, KvRope, QueryHeads,
@@ -2692,7 +2697,7 @@ mod tests {
         };
         let attention = Attention::new(
             geom(8, 64),
-            geom(2, 128),
+            geom(global_kv, 128),
             AttnScale::new(0.125),
             None,
             None,
@@ -2731,7 +2736,7 @@ mod tests {
                 AttnMask::SlidingWindow { window },
                 RopeClass::Base,
             ),
-            (1, 2, 128, AttnMask::Causal, RopeClass::Global),
+            (1, global_kv, 128, AttnMask::Causal, RopeClass::Global),
         ];
         let [sliding, global] = classes.map(|(layer, kvh, hd, mask, rope)| {
             let (qd, kvd) = (q * hd, kvh * hd);
@@ -2964,6 +2969,74 @@ mod tests {
         sharded_equals_unsharded_at::<TpWorld<2>>(&input, SplitGranule::of::<64>());
         sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
         sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<64>());
+    }
+
+    /// ⭐ ONE GLOBAL KV HEAD BESIDE EIGHT SLIDING ONES SPLITS AT EVERY WIDTH (`gemma4.py`'s 12B
+    /// shape), in both cache forms. The global layer's K and V are computed and written whole on
+    /// every rank — its writer, and a float8 cache's rotation and quantizes ahead of it — while
+    /// the sliding layer's split by the world; both attentions split by their query heads. One
+    /// settle a layer, no gather, one set of attention facts, and the unsharded forward.
+    #[test]
+    fn one_global_kv_head_splits_both_classes_in_both_cache_forms() {
+        fn placed<T: World>(input: &LoweringInput) {
+            let sf = shard::<T>(
+                input,
+                SplitGranule::of::<64>(),
+                PartialSettle::AllReduce,
+                &[],
+            )
+            .unwrap();
+            let tp = T::RANKS;
+            assert_eq!(
+                kinds(&sf),
+                vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce],
+                "tp{tp}: placements {:?}",
+                sf.placements
+            );
+            let by_world = Placement::Split(Axis::Cols);
+            // Each layer's cache steps in order: its writer, and a float8 cache's quantizes.
+            let cache_steps: Vec<Placement> = (input.ops.iter().enumerate())
+                .filter(|(_, d)| {
+                    matches!(
+                        d.op,
+                        SubOp::RopeAppend { .. }
+                            | SubOp::KvQuantize { .. }
+                            | SubOp::KvAppend { .. }
+                    )
+                })
+                .map(|(i, _)| sf.placements[i])
+                .collect();
+            let (sliding, global) = cache_steps.split_at(cache_steps.len() / 2);
+            assert!(
+                sliding.iter().all(|p| *p == by_world),
+                "tp{tp}: {sliding:?}"
+            );
+            assert!(
+                global.iter().all(|p| *p == Placement::Whole),
+                "tp{tp}: {global:?}"
+            );
+            let attentions: Vec<Placement> = (input.ops.iter().enumerate())
+                .filter(|(_, d)| matches!(d.op, SubOp::AttnDecode { .. }))
+                .map(|(i, _)| sf.placements[i])
+                .collect();
+            assert_eq!(attentions, [by_world, by_world], "tp{tp}");
+            let stated = stated_attentions(&sf.local.ops);
+            assert_eq!(stated.len(), 4, "tp{tp}");
+            assert!(
+                stated.iter().all(|a| *a == stated[0]),
+                "tp{tp}: the rank's attentions state different facts: {stated:?}"
+            );
+        }
+        let (dense, _) = hybrid_layers_of(1);
+        let cached = float8(dense.clone());
+        for input in [&dense, &cached] {
+            placed::<TpWorld<2>>(input);
+            placed::<TpWorld<4>>(input);
+            placed::<TpWorld<8>>(input);
+            sharded_equals_unsharded_at::<TpWorld<2>>(input, SplitGranule::of::<64>());
+            sharded_equals_unsharded_at::<TpWorld<4>>(input, SplitGranule::of::<64>());
+            sharded_equals_unsharded_at::<TpWorld<8>>(input, SplitGranule::of::<64>());
+        }
     }
 
     /// ⭐ A COPY READ WHOLE WITHDRAWS EVERY COPY, NEVER ONE LAYER'S. The hybrid model exports its
