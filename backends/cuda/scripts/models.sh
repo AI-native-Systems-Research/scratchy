@@ -2,7 +2,8 @@
 # fetched and checked, both engines' server flags, the bench client's flags, vLLM's version,
 # scratchy's Cargo features and runtime image, the France request and the matrix's shape. Sourced
 # by e2e.sh, nsys.sh and matrix.sh in the pod (as /work/models.sh, which drive.sh copies in), and by
-# start.sh, chain.sh and images.sh on the driver (and by drive.sh, in a subshell, for matrix_args).
+# start.sh, chain.sh, images.sh and vllm-ref.sh on the driver (and by drive.sh, in a subshell, for
+# matrix_args).
 # shellcheck shell=bash
 
 # Exports REPO and REV (the checkpoint and its pinned revision), STEM (scratchy's model feature) and
@@ -70,6 +71,9 @@ MATRIX_VFLAGS="$VFLAGS --tokenizer $VLLM_TOKENIZER"; export MATRIX_VFLAGS
 # and a queued row (above it) only up to QUEUED_ROWS_MAX, past which it only measures the queue,
 # for hours.
 row_runs() { [ "$1" -le "$2" ] || [ "$1" -le "$QUEUED_ROWS_MAX" ]; }
+# A matrix cell's warm-up requests, then its measured requests at concurrency $1: max(4 x C, 40).
+export MATRIX_WARMUPS=2
+cell_requests() { echo $(( 4 * $1 > 40 ? 4 * $1 : 40 )); }
 # Whether matrix.sh's arguments $@ are valid, and why not on stdout: an optional `smoke` first
 # (which names at least one cell and runs without BASE), then cells C:IN, each in the matrix's
 # shape, so no off-matrix file is ever written. drive.sh checks them before it creates the pod.
@@ -108,6 +112,15 @@ tape_features() { echo "scratchy-models/$STEM,scratchy-quantizations/$QUANT"; }
 # The France request every server answers (e2e.sh's cell, start.sh's first answer): one user turn,
 # greedy, at most 32 tokens; $1 the model id. printf, not jq: start.sh ships it into images without jq.
 france_body() { printf '{"model":"%s","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":32}' "$1"; }
+
+# What a matrix run (or smoke) records for vllm-ref.sh's match key, as /logs/key.json: the checkpoint at
+# its revision, $2 the digest of its tokenizer files, $1 the GPU (nvidia-smi's name, memory, MIG mode,
+# clock and driver), what pip installs for vLLM, the flags the matrix's vLLM serves at (which a smoke
+# records too, though it serves none), and the client's flags with bench_args's IN, OUT and C unfilled.
+matrix_key() {
+  jq -n --arg checkpoint "$REPO@$REV" --arg tokenizer "$2" --arg gpu "$1" --arg vllm_pip "$VLLM_PIP" \
+    --arg vllm_flags "$MATRIX_SFLAGS $MATRIX_VFLAGS" --arg client_args "$(bench_args IN OUT C)" '$ARGS.named'
+}
 
 # scratchy's runtime image for STEM (Dockerfile): the one pushed for the commit being measured, SHA,
 # to the repository SCRATCHY_IMAGE_REPO (e.g. quay.io/<you>/scratchy-cuda). Both come from the run,

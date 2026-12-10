@@ -19,7 +19,8 @@
 # setup, a build or a server that never comes up. Around every server (pod.sh's server_start and
 # server_stop): GPU hygiene, GPU memory every 200 ms (mem-<tag>.csv/.json), its start and ready
 # times (server-<tag>.json). Every file in /results begins matrix-, or is the mem-, server- or
-# server-info- record of a matrix- tag, so this folder merges with e2e.sh's. MATRIX_DONE at the end.
+# server-info- record of a matrix- tag, so this folder merges with e2e.sh's. /logs/key.json records the
+# settings vllm-ref.sh matches a kept vLLM reference on (models.sh's matrix_key). MATRIX_DONE at the end.
 # `smoke` first, then at least one cell, is the smoke run: SHA's server alone (no BASE), once, at
 # those cells, through the same cell and server steps, and no vLLM (no pip, no tokenizer directory,
 # no server). Its files begin smoke- (or are the mem-, server- or server-info- record of a smoke-
@@ -46,8 +47,8 @@ PICK=${*:+ $* }
 # One cell on the running server: $1 its tag, $2 the concurrency, $3 the prompt length.
 cell() {
   local tag=$1 c=$2 in=$3 n A f rc why=""
-  n=$(( 4 * c > 40 ? 4 * c : 40 )); f=$tag-c$c-$in-$MATRIX_OUT.json; A=$(bench_args $in $MATRIX_OUT $c)
-  run warm-$tag-c$c-$in timeout 3600 $CLIENT $A --num-prompts 2 || {
+  n=$(cell_requests $c); f=$tag-c$c-$in-$MATRIX_OUT.json; A=$(bench_args $in $MATRIX_OUT $c)
+  run warm-$tag-c$c-$in timeout 3600 $CLIENT $A --num-prompts $MATRIX_WARMUPS || {
     echo "WARN cell $tag c=$c in=$in: warm-up exited $?" | tee -a /logs/exits.txt; return; }
   run cell-$tag-c$c-$in timeout 3600 $CLIENT $A --num-prompts $n --save-result --result-dir /results --result-filename $f
   rc=$?
@@ -99,6 +100,9 @@ gpu_clean "pod start" || stop "GPU busy at pod start"
 [ $MODE = smoke ] || vllm_pip_start
 ckpt_setup
 [ $MODE = smoke ] || run vllm-tokenizer vllm_tokenizer || stop "vLLM's tokenizer directory"
+# The settings vllm-ref.sh matches a kept vLLM reference on (models.sh's matrix_key), a smoke's too.
+matrix_key "$(nvidia-smi --query-gpu=name,memory.total,mig.mode.current,clocks.max.sm,driver_version --format=csv,noheader)" \
+  "$(cd $CK && sha256sum tokenizer* | sha256sum | cut -d' ' -f1)" > /logs/key.json
 
 # ── build SHA (side B) and, with BASE, BASE (side A) in a second worktree ─
 clone_at "$SHA" "$BASE"

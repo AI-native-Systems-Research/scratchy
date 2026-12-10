@@ -36,8 +36,10 @@ both engines' matrix servers, and `MATRIX_VFLAGS` for vLLM's, with its tokenizer
 render them), the bench client's flags
 (`bench_args IN OUT CONC`), the matrix's shape (`MATRIX_CONC`, `MATRIX_IN`, `MATRIX_OUT` and
 `QUEUED_ROWS_MAX`) with its row rule (`row_runs C L`: whether a server of sequence limit `L` runs
-concurrency `C`), and scratchy's runtime image (`scratchy_image`). `chain.sh`, `start.sh` and
-`images.sh` source it on the driver; `drive.sh` copies it into the pod, where `e2e.sh`, `nsys.sh`
+concurrency `C`) and its cell (`MATRIX_WARMUPS` warm-up requests, then `cell_requests C`), the
+settings a matrix run records for comparisons against kept vLLM results (`matrix_key`), and
+scratchy's runtime image (`scratchy_image`). `chain.sh`, `start.sh`, `images.sh` and `vllm-ref.sh`
+source it on the driver; `drive.sh` copies it into the pod, where `e2e.sh`, `nsys.sh`
 and `matrix.sh` source it as `/work/models.sh`.
 
 `pod.sh` states once what the pod-side scripts do the same way: the `PATH`, `CUDA_COMPUTE_CAP` and
@@ -150,6 +152,11 @@ with its `e2e.sh` folder:
 - `mem-<tag>.csv`/`.json` and `server-<tag>.json` per server, as in `e2e.sh`;
 - `matrix-gpu-bus.txt`, `matrix-vllm-versions.txt`, `matrix-gpu-hygiene.txt`.
 
+Beside its logs (not in `results/`, which the site reads), every matrix run and smoke writes
+`key.json` (`models.sh`'s `matrix_key`): the checkpoint and its revision, a digest of its tokenizer
+files, the GPU (name, memory, MIG mode, clock, driver), what pip installs for vLLM, the flags the
+matrix's vLLM serves at (a smoke records them too), and the client's flags. `vllm-ref.sh` matches on it.
+
 `matrix.sh smoke C:IN [C:IN ...]`, the smoke run, answers one question on the H100 with the least
 GPU time, between the CPU checks and a full matrix: one model, `SHA`'s server alone (no `BASE`),
 once, at the named cells only, with no vLLM (no pip install, no tokenizer directory, no server).
@@ -161,8 +168,55 @@ first, at least one cell, every cell in the matrix's shape, and `BASE` unset; an
 with no pod. Its files begin `smoke-` (`smoke-scr-b-r1-c<C>-<IN>-256.json`, `smoke-gpu-bus.txt`,
 `smoke-gpu-hygiene.txt`) or are the `mem-`, `server-` or `server-info-` record of the
 `smoke-scr-b-r1` tag, so the site's importer reads none of them: a smoke never updates the
-published matrix, and vLLM's side of a question still needs the full run. Its verdict is the
-`SMOKE` line; `drive.sh` prints it, then `GPU_HELD`, after the pod is deleted.
+published matrix, and vLLM's side of a question needs the full run or a kept reference
+(`vllm-ref.sh`, below). Its verdict is the `SMOKE` line; `drive.sh` prints it, then `GPU_HELD`,
+after the pod is deleted.
+
+`vllm-ref.sh` compares a scratchy-only run against vLLM results kept from an earlier full matrix
+run, on the laptop, from files. vLLM's numbers do not move when only scratchy changes, and
+measuring them is about half of a full run's GPU time:
+
+```bash
+./vllm-ref.sh keep logs/scratchy-cuda-matrix-35b ~/cuda-refs/35b-<date>    # once, from a full run
+./vllm-ref.sh compare ~/cuda-refs/35b-<date> logs/scratchy-cuda-smoke-35b   # each smoke after it
+```
+
+- `keep RUN REF` copies `RUN`'s raw `matrix-vllm-` results into the new directory `REF` (never a
+  log, `env.sh` or credential), and writes `REF/ref.json`: the source run, its SHA, when vLLM was
+  measured (its first request), when it was kept, each file's sha256, the cells it has no file for
+  (missing, never zero) and the run's match key. `REF` is named on the command line, is written
+  once (an existing `REF` is refused) and may not be under `/tmp` or `$TMPDIR`.
+- `compare REF RUN` pairs each side-B cell of `RUN` (a smoke's `smoke-scr-b-`, or a matrix run's
+  `matrix-scr-b-`) with `REF`'s cell of the same concurrency, prompt and output length, and prints
+  a ratio only when the whole match key is recorded on both sides and equal: the model, the
+  checkpoint and its revision, the tokenizer files' digest, the GPU and its driver, the pod image,
+  what pip installs for vLLM, the client's flags (dataset, seed, sampling, request rate), the bench
+  client's source at each run's SHA (`crates/benches` and the tokenizer it loads, so a scratchy
+  server-only change keeps the match and a client change loses it), vLLM's server flags (a
+  reference's as its two servers logged them, `RUN`'s as `key.json` records them), and per cell
+  the URL the client sent to (the protocol), its warm-ups and request count. Both of `REF`'s
+  repetitions must be there, unchanged since kept (sha256), with every request completed and none
+  failed, and `RUN`'s repetitions the same. Anything else is `NO COMPARISON` with each reason.
+- It starts no pod and no server, and writes nothing the site reads: a miss is answered by a full
+  matrix run asked for on purpose. Every comparison names the reference's SHA and date, and says
+  it was not measured at `RUN`'s SHA.
+
+What it prints: `KEPT <n> vLLM files of <model> …` and one `MISSING c=<C> in=<IN> r<n>` per absent
+file (`keep`); `REFERENCE …` (where and when the vLLM numbers were measured), one
+`KEY MISS <field>: …` per run-level key field unrecorded or different, then per cell
+`MATCH c=<C> in=<IN> out=<OUT> … output_throughput <scratchy>/<vLLM>=<ratio> median_ttft_ms …
+median_tpot_ms …` (each side's mean over its repetitions) or `NO COMPARISON c=<C> in=<IN>
+out=<OUT>: <why>; …`, and `COMPARED matched=<m> missed=<x>` (`compare`, which exits 0 only when
+every cell matched). A refused argument exits 2.
+
+A run before `key.json` existed records no checkpoint revision, tokenizer, GPU, vLLM install or client
+flags, so it can be kept but never matches. The 2026-12-09 runs also served vLLM without
+`--tokenizer` (as their serve logs say), so it tokenized the Qwen3.8-27B's prompts with
+transformers' own split pattern (#1660), where today's matrix serves it with `MATRIX_VFLAGS`'s
+`--tokenizer VLLM_TOKENIZER`: the key reports that as `KEY MISS vLLM tokenizer`, with no exception
+for it.
+`vllm-ref-test.sh [RUNS]` is the CPU check: synthetic runs for each rule, and, given a folder of real
+full matrix runs (`27b`, `35b`, `gemma`), those kept and compared against a smoke at today's settings.
 
 `Dockerfile` builds the scratchy runtime image from that binary: `nvidia/cuda:12.9.1-base-ubuntu22.04`
 plus `COPY cuda`, amd64, one image per model (the model is fixed when the binary is compiled).
