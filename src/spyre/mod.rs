@@ -2183,8 +2183,8 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
                     p {
                         "triton-scratchy at " code { "{ours.sha8()}" }
                         if let Some(since) = &sweep.since { " ({since})" }
-                        " against torch-spyre ({torch.measured}): {names} at {degrees}, same \
-                         cards, sweep of {sweep.date}. Compare ratios, not absolutes."
+                        " against torch-spyre ({torch.measured}): {names} at {degrees}, \
+                         sweep of {sweep.date}. Compare ratios, not absolutes."
                     }
                     if !freshened.is_empty() {
                         p {
