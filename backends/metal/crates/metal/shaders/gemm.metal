@@ -7,10 +7,10 @@
 using namespace metal;
 
 // ---------------------------------------------------------------------------
-// gemm_bf16_specialized
+// gemm_{bf16,f16}_specialized
 // ---------------------------------------------------------------------------
 //
-// Generic dense GEMM for bf16 inputs:
+// Generic dense GEMM for bf16 and f16 inputs:
 //
 //     C = A @ B^T,   A: [M, K], B: [N, K] (transposed-right), C: [M, N]
 //
@@ -51,20 +51,26 @@ SCRATCHY_CONSTANT_OPTIONAL(uint, GEMM_M, 0);
 SCRATCHY_CONSTANT_OPTIONAL(uint, GEMM_N, 1);
 SCRATCHY_CONSTANT_OPTIONAL(uint, GEMM_K, 2);
 
-// Shared C = A @ B^T body (A:[M,K], B:[N,K], C:[M,N]) with M/N/K passed
-// explicitly: the dense kernels pass the baked GEMM_M/N/K.
-inline void gemm_t_bf16_body(
-    device bfloat*       output,
-    device const bfloat* input,
-    device const bfloat* weight,
-    uint M, uint N, uint K,
-    uint w_ld,           // weight (B) ROW stride
-    threadgroup bfloat*  a_pad,
-    threadgroup bfloat*  b_pad,
-    threadgroup float*   c_scratch,
-    uint3 tgid, uint tid)
+// C = A @ B^T (A:[M,K], B:[N,K], C:[M,N]) at the baked GEMM_M/N/K, in `T` (bf16 or f16) with
+// `simdgroup_matrix<T, 8, 8>` MMA and float accumulators. f16 runs here too, not through MPS'
+// `MPSMatrixMultiplication`, so the metal backend has no classic command-buffer GEMM path; its
+// output matches the MPS path modulo accumulation order.
+template <typename T>
+[[kernel]] void gemm_specialized(
+    device       T* output [[buffer(0)]],
+    device const T* input  [[buffer(1)]],
+    device const T* weight [[buffer(2)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]])
 {
     constexpr uint TILE = 8u;
+    threadgroup T     a_pad[TILE * TILE];
+    threadgroup T     b_pad[TILE * TILE];
+    threadgroup float c_scratch[TILE * TILE];
+    const uint M = GEMM_M, N = GEMM_N, K = GEMM_K;
+    // dense: w row stride == contraction == GEMM_K.
+    const uint w_ld = GEMM_K;
+    const uint tid = tid3.x;
     const uint m_base = tgid.y * TILE;
     const uint n_base = tgid.x * TILE;
     if (m_base >= M || n_base >= N) return;
@@ -77,8 +83,8 @@ inline void gemm_t_bf16_body(
     for (uint k_base = 0u; k_base < K; k_base += TILE) {
         const bool k_full = (k_base + TILE <= K);
 
-        simdgroup_bfloat8x8 A;
-        simdgroup_bfloat8x8 B;
+        simdgroup_matrix<T, 8, 8> A;
+        simdgroup_matrix<T, 8, 8> B;
 
         if (m_full && k_full) {
             simdgroup_load(A, input + m_base * K + k_base, K);
@@ -88,7 +94,7 @@ inline void gemm_t_bf16_body(
                 uint c = t % TILE;
                 uint mr = m_base + r;
                 uint kc = k_base + c;
-                a_pad[r * TILE + c] = (mr < M && kc < K) ? input[mr * K + kc] : bfloat(0);
+                a_pad[r * TILE + c] = (mr < M && kc < K) ? input[mr * K + kc] : T(0);
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
             simdgroup_load(A, a_pad, TILE);
@@ -104,7 +110,7 @@ inline void gemm_t_bf16_body(
                 uint c = t % TILE;
                 uint nr = n_base + r;
                 uint kc = k_base + c;
-                b_pad[r * TILE + c] = (nr < N && kc < K) ? weight[nr * w_ld + kc] : bfloat(0);
+                b_pad[r * TILE + c] = (nr < N && kc < K) ? weight[nr * w_ld + kc] : T(0);
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
             simdgroup_load(B, b_pad, TILE, ulong2(0, 0), true);
@@ -119,7 +125,7 @@ inline void gemm_t_bf16_body(
         for (uint t = tid; t < TILE * TILE; t += 32u) {
             uint r = t / TILE;
             uint c = t % TILE;
-            output[(m_base + r) * N + (n_base + c)] = bfloat(c_scratch[r * TILE + c]);
+            output[(m_base + r) * N + (n_base + c)] = T(c_scratch[r * TILE + c]);
         }
     } else {
         for (uint t = tid; t < TILE * TILE; t += 32u) {
@@ -128,132 +134,14 @@ inline void gemm_t_bf16_body(
             uint mr = m_base + r;
             uint nc = n_base + c;
             if (mr < M && nc < N) {
-                output[mr * N + nc] = bfloat(c_scratch[r * TILE + c]);
+                output[mr * N + nc] = T(c_scratch[r * TILE + c]);
             }
         }
     }
 }
 
-#if SCRATCHY_COMPILES(gemm_bf16_specialized)
-kernel void gemm_bf16_specialized(
-    device       bfloat* output [[buffer(0)]],
-    device const bfloat* input  [[buffer(1)]],
-    device const bfloat* weight [[buffer(2)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint3 tid3 [[thread_position_in_threadgroup]])
-{
-    constexpr uint TILE = 8u;
-    threadgroup bfloat a_pad[TILE * TILE];
-    threadgroup bfloat b_pad[TILE * TILE];
-    threadgroup float  c_scratch[TILE * TILE];
-    // dense: w row stride == contraction == GEMM_K.
-    gemm_t_bf16_body(output, input, weight, GEMM_M, GEMM_N, GEMM_K, GEMM_K,
-                     a_pad, b_pad, c_scratch, tgid, tid3.x);
-}
-#endif
-
-// f16 counterpart of `gemm_t_bf16_body` — identical tiling and dispatch
-// convention, with `half` inputs and `simdgroup_half8x8` MMA (float
-// accumulators). Lets f16 dense GEMM run as a normal MTL4 compute
-// dispatch instead of MPS' `MPSMatrixMultiplication`, so the metal
-// backend has no classic command-buffer GEMM path. Output matches the
-// MPS path modulo accumulation order.
-inline void gemm_t_f16_body(
-    device half*       output,
-    device const half* input,
-    device const half* weight,
-    uint M, uint N, uint K,
-    uint w_ld,
-    threadgroup half*  a_pad,
-    threadgroup half*  b_pad,
-    threadgroup float* c_scratch,
-    uint3 tgid, uint tid)
-{
-    constexpr uint TILE = 8u;
-    const uint m_base = tgid.y * TILE;
-    const uint n_base = tgid.x * TILE;
-    if (m_base >= M || n_base >= N) return;
-
-    const bool m_full = (m_base + TILE <= M);
-    const bool n_full = (n_base + TILE <= N);
-
-    simdgroup_float8x8 acc = simdgroup_float8x8(0.0f);
-
-    for (uint k_base = 0u; k_base < K; k_base += TILE) {
-        const bool k_full = (k_base + TILE <= K);
-
-        simdgroup_half8x8 A;
-        simdgroup_half8x8 B;
-
-        if (m_full && k_full) {
-            simdgroup_load(A, input + m_base * K + k_base, K);
-        } else {
-            for (uint t = tid; t < TILE * TILE; t += 32u) {
-                uint r = t / TILE;
-                uint c = t % TILE;
-                uint mr = m_base + r;
-                uint kc = k_base + c;
-                a_pad[r * TILE + c] = (mr < M && kc < K) ? input[mr * K + kc] : half(0);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            simdgroup_load(A, a_pad, TILE);
-        }
-
-        if (n_full && k_full) {
-            simdgroup_load(B, weight + n_base * w_ld + k_base, w_ld, ulong2(0, 0), true);
-        } else {
-            for (uint t = tid; t < TILE * TILE; t += 32u) {
-                uint r = t / TILE;
-                uint c = t % TILE;
-                uint nr = n_base + r;
-                uint kc = k_base + c;
-                b_pad[r * TILE + c] = (nr < N && kc < K) ? weight[nr * w_ld + kc] : half(0);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            simdgroup_load(B, b_pad, TILE, ulong2(0, 0), true);
-        }
-        simdgroup_multiply_accumulate(acc, A, B, acc);
-    }
-
-    simdgroup_store(acc, c_scratch, TILE);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (m_full && n_full) {
-        for (uint t = tid; t < TILE * TILE; t += 32u) {
-            uint r = t / TILE;
-            uint c = t % TILE;
-            output[(m_base + r) * N + (n_base + c)] = half(c_scratch[r * TILE + c]);
-        }
-    } else {
-        for (uint t = tid; t < TILE * TILE; t += 32u) {
-            uint r = t / TILE;
-            uint c = t % TILE;
-            uint mr = m_base + r;
-            uint nc = n_base + c;
-            if (mr < M && nc < N) {
-                output[mr * N + nc] = half(c_scratch[r * TILE + c]);
-            }
-        }
-    }
-}
-
-#if SCRATCHY_COMPILES(gemm_f16_specialized)
-kernel void gemm_f16_specialized(
-    device       half* output [[buffer(0)]],
-    device const half* input  [[buffer(1)]],
-    device const half* weight [[buffer(2)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint3 tid3 [[thread_position_in_threadgroup]])
-{
-    constexpr uint TILE = 8u;
-    threadgroup half  a_pad[TILE * TILE];
-    threadgroup half  b_pad[TILE * TILE];
-    threadgroup float c_scratch[TILE * TILE];
-    // dense: w row stride == contraction == GEMM_K.
-    gemm_t_f16_body(output, input, weight, GEMM_M, GEMM_N, GEMM_K, GEMM_K,
-                    a_pad, b_pad, c_scratch, tgid, tid3.x);
-}
-#endif
+SCRATCHY_KERNEL(gemm_bf16_specialized, gemm_specialized<bfloat>)
+SCRATCHY_KERNEL(gemm_f16_specialized, gemm_specialized<half>)
 
 // ── Blocked simdgroup GEMM: bf16 dense ─────────────────────────────────────
 // C = A[M,K] @ B[N,K]^T. 32×32 output tile, 4 simdgroups (WM=WN=2), BK=16,

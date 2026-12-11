@@ -32,7 +32,6 @@ use super::forward::{
     CommitFeedback, Deferral, Delivered, DeviceInputInto, ForwardError, ForwardInputs,
     ForwardReads, InFlight,
 };
-use super::lowered::{LoweredMetalTape, ModelSources};
 use super::pipelines::SpecializedPipelines;
 use super::runtime::{InputWrite, InputWrites, Padding, RuntimeBindings};
 use super::worker::{
@@ -44,6 +43,7 @@ use crate::tape::constants::TapeVariant;
 use crate::tape::ids::{DecodeRows, MaxBlocksPerSeq};
 use crate::tape::lowered::PerScratch;
 use crate::tape::lowered::{ClassedTape, KvAddressing};
+use crate::tape::lowered::{LoweredMetalTape, ModelSources};
 use objc2::runtime::ProtocolObject;
 use scratchy_ir::{CanonicalParams, Instruction};
 
@@ -2440,13 +2440,12 @@ fn bytes_of(src: &[u32]) -> &[u8] {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::interpreter::metal::__re::{Buffer, MTLDevice, MTLResourceOptions};
-    use crate::interpreter::metal::lowered::{
+    use crate::interpreter::metal::test_support::{alloc, empty_runtime, zeroed_f16};
+    use crate::tape::ids::{LayerId, SourceIx};
+    use crate::tape::lowered::{
         Binding, DispatchShape, KernelId, LoweredCommand, LoweredMetalTape, SourceRef, WeightTensor,
     };
-    use crate::tape::ids::{LayerId, SourceIx};
     use scratchy_layers::RmsNorm;
-    use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -2500,67 +2499,11 @@ mod tests {
     /// `(&MTLBuffer, offset)` when it resolves the tapes' sources.
     fn build_test_weights(device: &Device) -> (Arc<TestWeights>, Arc<MetalAllocator>) {
         let mut allocator = MetalAllocator::new(device.clone());
-        let bytes = vec![0u8; TestWeights::Q_SIZE * 2];
-        let ptr = unsafe {
-            allocator
-                .alloc_and_copy_host(bytes.as_ptr(), bytes.len())
-                .expect("rmsnorm weight alloc")
-        };
-        let tensor = unsafe { GpuTensor::new(ptr, &[TestWeights::Q_SIZE], DType::F16) };
+        let tensor = zeroed_f16(&mut allocator, &[TestWeights::Q_SIZE]);
         let weights = Arc::new(TestWeights {
             rmsnorm_layer: RmsNorm::new(tensor, 1e-5),
         });
         (weights, Arc::new(allocator))
-    }
-
-    fn alloc(device: &Device, bytes: u64) -> Buffer {
-        device
-            .newBufferWithLength_options(
-                bytes.max(1) as usize,
-                MTLResourceOptions::StorageModeShared,
-            )
-            .expect("newBuffer")
-    }
-
-    fn empty_runtime(device: &Device, num_layers: usize) -> RuntimeBindings {
-        RuntimeBindings {
-            input_ids: alloc(device, 16),
-            positions: alloc(device, 16),
-            slot_mappings: vec![alloc(device, 16)],
-            cu_seqlens_q: alloc(device, 16),
-            seq_used_k: alloc(device, 16),
-            span_ids: alloc(device, 16),
-            block_tables: vec![alloc(device, 16)],
-            layer_to_group: Vec::new(),
-            kv_cache_k: (0..num_layers).map(|_| alloc(device, 16)).collect(),
-            kv_cache_v: (0..num_layers).map(|_| alloc(device, 16)).collect(),
-            block_unrotated_flags: (0..num_layers).map(|_| alloc(device, 16)).collect(),
-            int8: None,
-            num_tokens_u32: alloc(device, 4),
-            num_sample_rows_u32: alloc(device, 4),
-            sample_indices: alloc(device, 16),
-            gdn_state_conv: ::std::vec::Vec::new(),
-            gdn_state_ssm: ::std::vec::Vec::new(),
-            gdn_lanes_conv: ::std::vec::Vec::new(),
-            gdn_lanes_ssm: ::std::vec::Vec::new(),
-            gdn_state_indices: alloc(device, 16),
-            gdn_is_fresh: alloc(device, 16),
-            vision_rope_freqs: alloc(device, 16),
-            pixels: alloc(device, 16),
-            vision_pos_embeds: alloc(device, 16),
-            target_hidden: alloc(device, 16),
-            mm_embeds: alloc(device, 16),
-            mm_dst_rows: alloc(device, 16),
-            mrope_cos_sin: alloc(device, 16),
-            vision_cu_seqlens_full: alloc(device, 16),
-            vision_cu_seqlens_window: alloc(device, 16),
-            vision_window_index: alloc(device, 16),
-            vision_reverse_indices: alloc(device, 16),
-            vision_position_ids: alloc(device, 16),
-            draft_capture: alloc(device, 16),
-            draft: None,
-            written: Default::default(),
-        }
     }
 
     /// Single-bucket synthetic tape: one RmsNorm command. Enough to
@@ -2588,7 +2531,7 @@ mod tests {
                 threads_per_threadgroup: (crate::tape::kernel_constants::NORM_THREADS, 1, 1),
                 m_scaling: None,
             },
-            bindings: crate::interpreter::metal::lowered::baked(vec![
+            bindings: crate::tape::lowered::baked(vec![
                 Binding::ArenaSlot {
                     slot: 0,
                     binding_index: 0,
@@ -2608,8 +2551,7 @@ mod tests {
         LoweredMetalTape {
             bucket_m,
             num_arena_slots: 2,
-            commands: crate::interpreter::metal::lowered::baked_commands(vec![cmd.into()])
-                .expect("commands"),
+            commands: crate::tape::lowered::baked_commands(vec![cmd.into()]).expect("commands"),
             splitk_scratch_bytes: 0,
             barrier_before: &[],
             // Straight-line: this fixture is one hand-built body, no rolled layer loop.

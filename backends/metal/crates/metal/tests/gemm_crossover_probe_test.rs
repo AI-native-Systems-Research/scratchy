@@ -23,7 +23,7 @@ use scratchy_target_metal::mtl4_dispatch::{
     Mtl4DispatchBatch, Pipeline, shared_slice, shared_zeroed,
 };
 use scratchy_target_metal::specialized_pipeline_cache::{PipelineKey, SpecializedPipelineCache};
-use scratchy_target_metal::targets::is_nax_capable;
+use scratchy_target_metal::tape::targets::is_nax_capable;
 
 /// Dispatches per timed command buffer.
 const ITERS: usize = 64;

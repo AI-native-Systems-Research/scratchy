@@ -106,8 +106,8 @@ pub struct DeclaredArchSpec {
     /// holding tensors under it carries its head, which then loads from the target's own store.
     pub checkpoint_prefix: Option<String>,
     /// The head's attention reads its target's KV (`num_kv_shared_layers`: every layer of it): it
-    /// writes none and has no KV pool of its own; each layer reads the target layer its config's
-    /// overrides name for its class (`target_kv_sliding_layer`, `target_kv_full_layer`).
+    /// writes none and has no KV pool of its own; each layer reads its target's last layer of its
+    /// class (`target_kv_sliding_layer`, `target_kv_full_layer`, from the target config).
     pub reads_target_kv: bool,
     /// The weights a head borrows from its target (`embed_tokens`, `lm_head`); `None`: both.
     pub borrows: Option<Vec<String>>,

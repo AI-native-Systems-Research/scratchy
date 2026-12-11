@@ -48,21 +48,6 @@ mod op_abi;
 /// The receive-window cut of every collective of a graph, by its seat in the graph's launch tape.
 pub mod window_cuts;
 // ⚠️ TEMPORARY bake-time instrumentation — strip with its call sites before landing.
-mod pc;
-pub mod superdsc_bake;
-/// Spyre's half of tensor parallelism: the world and split granule the shared analysis takes as
-/// input, and the ring schedule its collectives run as.
-pub mod tp_plan;
-/// Path shims kept from `scratchy-subtile`'s lib so the moved lowering
-/// keeps its existing `crate::…` references: the modules themselves
-/// live under `ir::island` / `ir::bridge`.
-pub mod tile_op {
-    pub use crate::ir::island::tile_op::*;
-    pub use crate::ir::island::tiled_op::TiledOp;
-}
-pub mod subtile_tape_to_tile_ir {
-    pub use crate::ir::bridge::subtile_tape_tile_op::*;
-}
 /// The boot's read plan: every rank's walks of every weight, the source cut into windows each
 /// read once.
 pub mod boot_plan;
@@ -85,7 +70,12 @@ pub mod forward_tape;
 pub mod host_buf;
 pub mod manifest;
 pub mod paged_step;
+mod pc;
 pub mod routed_block;
+pub mod superdsc_bake;
+/// Spyre's half of tensor parallelism: the world and split granule the shared analysis takes as
+/// input, and the ring schedule its collectives run as.
+pub mod tp_plan;
 /// The compiler record a spliced kernel's staged buffers are generated from.
 pub use triton_ktir;
 /// ⭐ THE POOL-PAGES LAW — how many pages of KV pool a card's budget holds: the budget over

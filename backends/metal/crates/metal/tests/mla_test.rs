@@ -28,7 +28,7 @@ use scratchy_target_metal::tape::kernel_constants::{
 };
 use scratchy_target_metal::tape::lowered::MetalDtype;
 use scratchy_target_metal::tape::lowering::mla_attend_tiling;
-use scratchy_target_metal::targets::is_nax_capable;
+use scratchy_target_metal::tape::targets::is_nax_capable;
 
 type Device = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>>;
 type Buffer = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn MTLBuffer>>;

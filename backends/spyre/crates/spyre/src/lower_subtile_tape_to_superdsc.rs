@@ -30,7 +30,7 @@
 // wire format — silence the lint for the whole module.
 #![allow(non_snake_case)]
 
-pub use crate::ir::bridge::tiled_op_sdsc_op::matmul_opspec_off;
+pub use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::matmul_opspec_off;
 // Re-exports: external crates reference these matmul-family functions directly through this
 // module's path (`scratchy-forward-compiler-macro`'s codegen: `superdsc::assemble_matmul`;
 // `scratchy-sdsc`'s emit.rs: `mono::assemble_matmul_split`) — keep those paths resolving after
@@ -43,9 +43,10 @@ pub use crate::ir::bridge::tiled_op_sdsc_op::matmul_opspec_off;
 // `per_core_start_derives_from_spyre_layout`, is the ONLY thing that pins mb-split per-core start
 // bytes against torch-spyre, i.e. exactly the machinery under suspicion for the composite-m
 // garble. Nothing caught it because CI never builds this crate with `--features superdsc`.
-pub use crate::ir::bridge::tiled_op_sdsc_op::{
+pub use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::{
     assemble_matmul, assemble_matmul_off, assemble_matmul_seeded, assemble_matmul_split,
 };
+
 use ktir_core::attrkey::AttrKey;
 use ktir_core::ir::Attr;
 use ktir_core::opkind::OpKind;
@@ -10043,9 +10044,11 @@ mod tests {
     // integration-test results, and this crate's `tests/` directory is green — so `cargo test -p …`
     // printed dozens of `ok` lines with this target's `error:` above them. Same shape as the
     // `#![cfg(kani)]` proofs that were vacuous for ~100 commits.
-    use crate::ir::bridge::tiled_op_sdsc_op::matmul::dims::{matmul_dims, matmul_split_map};
-    use crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::matmul_opspec;
-    use crate::ir::bridge::tiled_op_sdsc_op::reduce::reduce_opspec_df;
+    use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::matmul::dims::{
+        matmul_dims, matmul_split_map,
+    };
+    use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::matmul::opspec::matmul_opspec;
+    use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::reduce::reduce_opspec_df;
 
     /// Guard the SEN169_FP16 (1-6-9) encoding the reduce `scaling_factor` const needs.
     /// The bit patterns are pinned against the SFP-constant table (`plus1=0x3E00`,
