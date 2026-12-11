@@ -17,6 +17,7 @@ use scratchy_ir::model_facts::HeadGeometry;
 
 use crate::argmax::Buffer;
 use crate::interpreter::metal::runtime::{Int8KvBuffers, KvScratch};
+use crate::tape::targets::{AppleSilicon, MetalTarget};
 
 /// The bytes a row's scale takes: one `f32`.
 const SCALE_BYTES: usize = 4;
@@ -227,52 +228,29 @@ pub fn build_int8_provision(
     }
 }
 
-/// The floats one lane of the int8 decode holds of its Q and O fragments, at most. A hand-picked
-/// register budget, measured on a base M5. In the kernel alone (an 8192-key context, 16 query
-/// heads over 2, µs a call) 128 floats spill — head_dim 256 at a key group of one ran 1498
-/// against two's 293, 512 at two 2890 against four's 404 — and 64 run: 128 at one ran 93 against
-/// two's 146. Serving (8192-token prompts, batch 1, TPOT, two interleaved runs) sets it below
-/// that: Gemma 4 26B-A4B (head_dim 512) ran 3-4% slower at four (64 floats) than at eight in both
-/// runs, gpt-oss-20b (64) 1.5% faster at one (32 floats) than at two, and Nemotron-3-Nano (128)
-/// and Qwen3.6-35B-A3B (256) the same at one or two and two or four.
-pub const DECODE_LANE_FRAGMENT_FLOATS: u32 = 32;
-
 /// The simdgroups of the int8 decode (`attention_decode_gqa_int8`) that share a key block, each a
 /// slice of the head dims (`ATTN_DECODE_SG`): the fewest whose slice's Q and O fragments
 /// (`head_dim / (8 · key group)` 8x8 fragments each, two floats a lane a fragment) fit
-/// [`DECODE_LANE_FRAGMENT_FLOATS`]. The rest of a threadgroup's `head_dim / 32` simdgroups take
-/// other key blocks.
+/// [`MetalTarget::DECODE_LANE_FRAGMENT_FLOATS`]. The rest of a threadgroup's `head_dim / 32`
+/// simdgroups take other key blocks.
 pub const fn decode_key_group(head_dim: u32) -> u32 {
     let mut group = 1;
-    while 4 * head_dim / (8 * group) > DECODE_LANE_FRAGMENT_FLOATS {
+    while 4 * head_dim / (8 * group) > AppleSilicon::DECODE_LANE_FRAGMENT_FLOATS {
         group *= 2;
     }
     group
 }
 
-/// The most simdgroups the decode's combine (`attention_via_cache_v2_combine`) sums a query
-/// head's partials over. A hand-picked constant.
-pub const COMBINE_MAX_SIMDGROUPS: u32 = 4;
-
 /// The simdgroups of the decode's combine (`ATTN_COMBINE_GROUPS`): one a lane slice of the head
-/// dims, at most [`COMBINE_MAX_SIMDGROUPS`].
+/// dims, at most [`MetalTarget::COMBINE_MAX_SIMDGROUPS`].
 pub const fn combine_groups(head_dim: u32) -> u32 {
     let slices = head_dim / 32;
-    if slices < COMBINE_MAX_SIMDGROUPS {
+    if slices < AppleSilicon::COMBINE_MAX_SIMDGROUPS {
         slices
     } else {
-        COMBINE_MAX_SIMDGROUPS
+        AppleSilicon::COMBINE_MAX_SIMDGROUPS
     }
 }
-
-/// The keys of the rung's KV cap one threadgroup of the int8 decode takes: a hand-picked constant.
-pub const DECODE_SPLIT_KEYS: u32 = 256;
-
-/// At most this many threadgroups a KV head's keys spread over: a hand-picked constant.
-pub const DECODE_MAX_SPLITS: u32 = 16;
-
-/// The rows of the matrix units' fragments the int8 decode serves its query heads in.
-pub const DECODE_FRAGMENT_ROWS: u32 = 8;
 
 /// How the int8 decode (`attention_decode_gqa_int8`) and its combine
 /// (`attention_via_cache_v2_combine`) cut one class's work, every part a law of the class's
@@ -288,23 +266,23 @@ pub struct Int8DecodeShape {
 impl Int8DecodeShape {
     /// The shape of a class of `head_dim` and GQA group `group` whose queries read at most `keys`
     /// keys: a threadgroup serves the largest divisor of the group that fits
-    /// [`DECODE_FRAGMENT_ROWS`]; the keys spread over one threadgroup per [`DECODE_SPLIT_KEYS`],
-    /// at most [`DECODE_MAX_SPLITS`]; the key group is [`decode_key_group`]'s and the combine's
-    /// simdgroups [`combine_groups`]'.
+    /// [`MetalTarget::DECODE_FRAGMENT_ROWS`]; the keys spread over one threadgroup per
+    /// [`MetalTarget::DECODE_SPLIT_KEYS`], at most [`MetalTarget::DECODE_MAX_SPLITS`]; the key
+    /// group is [`decode_key_group`]'s and the combine's simdgroups [`combine_groups`]'.
     pub const fn of(head_dim: u32, group: u32, keys: u32) -> Self {
         let mut heads = 1;
         let mut r = 2;
-        while r <= group && r <= DECODE_FRAGMENT_ROWS {
+        while r <= group && r <= AppleSilicon::DECODE_FRAGMENT_ROWS {
             if group.is_multiple_of(r) {
                 heads = r;
             }
             r += 1;
         }
-        let splits = keys.div_ceil(DECODE_SPLIT_KEYS);
+        let splits = keys.div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         let splits = if splits < 1 {
             1
-        } else if splits > DECODE_MAX_SPLITS {
-            DECODE_MAX_SPLITS
+        } else if splits > AppleSilicon::DECODE_MAX_SPLITS {
+            AppleSilicon::DECODE_MAX_SPLITS
         } else {
             splits
         };

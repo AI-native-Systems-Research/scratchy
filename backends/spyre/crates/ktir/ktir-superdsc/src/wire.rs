@@ -2886,16 +2886,21 @@ pub fn build_coordinates(
 /// alias, and a tiled op's per-trip tiles of the SAME tensor only ever advance
 /// WITHIN one segment (task #50 — this is what lets GUARD #14 lift). There are 7
 /// segments; an op with >7 distinct dataspaces is a build-time `Err` (we cannot
-/// give every tensor a non-aliasing segment), surfaced by [`segment_base`].
-pub const SEGMENT_OFFSETS: [u64; 7] = [
-    0x0,
-    0x4_0000_0000,
-    0x8_0000_0000,
-    0xC_0000_0000,
-    0x10_0000_0000,
-    0x14_0000_0000,
-    0x18_0000_0000,
-];
+/// give every tensor a non-aliasing segment), surfaced by [`segment_base`]. The baked
+/// generation's segments (`<Baked as DeviceGen>::NUM_SEGMENTS`), segment `i` at `i` segments'
+/// bytes (`<Baked as DeviceGen>::MAX_SEGMENT_BYTES`).
+pub const SEGMENT_OFFSETS: [u64;
+    <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::NUM_SEGMENTS] = {
+    let mut offsets =
+        [0; <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::NUM_SEGMENTS];
+    let mut i = 0;
+    while i < offsets.len() {
+        offsets[i] = i as u64
+            * <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::MAX_SEGMENT_BYTES;
+        i += 1;
+    }
+    offsets
+};
 /// 16 GiB segment stride (torch-spyre `constants.py:55` `SEGMENT_SIZE`).
 pub const SEGMENT_SIZE: u64 = 0x4_0000_0000;
 

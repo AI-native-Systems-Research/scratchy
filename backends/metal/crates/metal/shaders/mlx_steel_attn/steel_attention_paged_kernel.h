@@ -140,6 +140,9 @@ SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_SINKS, 21);
 //     together. Unset: the cache, byte-identical.
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_DENSE, 22);
 constant constexpr bool ATTN_PAGED_DENSE_ON = ATTN_PAGED_DENSE_SET;
+// 23  ATTN_PAGED_TG_BYTES — the threadgroup memory the chip holds, in bytes
+//     (`THREADGROUP_MEMORY_BYTES`): the budget a double-buffered layout fits.
+SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_TG_BYTES, 23);
 
 // The tile a bake runs a steel paged attention at (`SteelTile` / `SteelWideTile`, the lowering's
 // laws): Q rows a threadgroup, keys a K-tile, warps along the Q rows and along the head dims. The
@@ -362,14 +365,15 @@ void attention_paged(
   // matmul (see the `kPipeline` loop below). That needs the K smem tile
   // DOUBLE-BUFFERED (Ks[2]) plus a SEPARATE V buffer (the serialized
   // path aliases Ks/Vs in one KV_smem). We pick the pipeline only when
-  // the double-buffered footprint fits the 32 KiB threadgroup budget —
+  // the double-buffered footprint fits the threadgroup budget
+  // (ATTN_PAGED_TG_BYTES) —
   // a compile-time (template-param) decision, so the choice is baked per
   // (T, BD, BK) instantiation. Head dims that don't fit (bd128/bd256 at
   // f16) keep the byte-identical serialized layout below; rope-OFF
   // pipelines are unaffected either way (the rope folds out).
   constexpr int dbl_bytes =
       int(sizeof(T)) * (int(tgp_mem_q) + 2 * int(tgp_mem_0) + int(tgp_mem_1));
-  constexpr bool kPipeline = dbl_bytes <= 32768;
+  constexpr bool kPipeline = dbl_bytes <= int(ATTN_PAGED_TG_BYTES);
 
   // One pool, aliased per layout, so the declared threadgroup footprint
   // is exactly the chosen path's footprint (no double-counting).

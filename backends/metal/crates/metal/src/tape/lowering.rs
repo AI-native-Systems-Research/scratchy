@@ -51,13 +51,14 @@ use crate::op_abi::GuardRun;
 use crate::quantized::{
     DequantDtype, NaxDequant, QmmNNax, QmmTKernel, QmvKernel, SMALL_M_TILE_COLS, ScaleDtype,
     SmallMTile, W4A8_GROUPED_TILE, W4A8_SMALL_M_ROWS, W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows,
-    W4a8Tile, get_qmv_batch_limit, narrow_matvec, pick_qmm_t_batch_kernel, pick_qmm_t_kernel,
-    pick_qmv_kernel, pick_qmv_kernel_wide, qmm_t_dispatch_shape,
-    qmm_t_kernel_static_name_with_compute, qmm_w4a8_static_name, qmv_dispatch_shape,
-    qmv_kernel_static_name, small_m_kernel_static_name, splitk_reduce_kernel_static_name,
-    w4a8_act_quant_static_name, w4a8_quant_static_name, w4a8_scratch_bytes,
+    W4a8Tile, narrow_matvec, pick_qmm_t_batch_kernel, pick_qmm_t_kernel, pick_qmv_kernel,
+    pick_qmv_kernel_wide, qmm_t_dispatch_shape, qmm_t_kernel_static_name_with_compute,
+    qmm_w4a8_static_name, qmv_dispatch_shape, qmv_kernel_static_name, small_m_kernel_static_name,
+    splitk_reduce_kernel_static_name, w4a8_act_quant_static_name, w4a8_quant_static_name,
+    w4a8_scratch_bytes,
 };
 use crate::specialized_pipeline_cache::ConstantValue;
+use crate::tape::targets::{AppleSilicon, MetalTarget};
 
 use crate::tape::lowered::{
     Activation, ActivationWidth, Binding, DecodePartials, DispatchShape, Fence, GatedCommand, Gemm,
@@ -2141,7 +2142,7 @@ fn quantizing_norm(norm: &GatedCommand, quant: &GatedCommand) -> Option<GatedCom
     let (hidden, threads) = (constant(n, 1)?, n.dispatch.threads_per_threadgroup.0);
     let scaling = |c: &LoweredCommand| c.dispatch.m_scaling.map(|s| (s.bucket_m, s.set_axis));
     // The row (2-byte activations) and the row sum's partials in threadgroup memory.
-    let fits = 2 * hidden + 4 * threads <= 32768;
+    let fits = 2 * hidden + 4 * threads <= crate::tape::targets::THREADGROUP_MEMORY_BYTES;
     // The 8-row bucket's small-M pre-pass runs on its small-M steps alone (`OnlyIfSmallMTokens`)
     // and its norm on every step: the quantizing norm runs on every step too, the scratch it
     // writes read only on the small-M steps (its other steps' matvecs read the normed rows).
@@ -3726,7 +3727,7 @@ fn lower_one(
         //     C3 alongside its downstream sum-reduce.
         //
         // `vector_limit` (`QmvBatchLimit`) rides on the step, baked from
-        // `get_qmv_batch_limit(K, N, arch_gen)`.
+        // `MetalTarget::qmv_batch_limit(K, N, arch_gen)`.
         //
         // Bindings match the kernel signatures in `quantized_qmv.metal`
         // and `quantized_qmm.metal`:
@@ -6508,7 +6509,7 @@ fn lower_one(
                 && seq_rows + kernel_drafts(p) < 32
                 && seq_rows * (2 * hk + 2 * hv) * 4
                     + (2 * seq_rows + kernel_drafts(p) + 1 + 3 * seq_rows) * 4
-                    <= 32768)
+                    <= crate::tape::targets::THREADGROUP_MEMORY_BYTES)
                 .then(|| {
                     let rows = [
                         ConstantValue::uint(7, seq_rows),
@@ -7480,23 +7481,20 @@ const MLA_MERGE_THREADS: u32 = 256;
 const MLA_HEADS_PER_TG: u32 = 1;
 
 /// The threadgroup memory an MLA attention's merge holds its simdgroups' latent partials in: half
-/// a threadgroup's 32 KiB, a hand-picked budget.
-const MLA_MERGE_BYTES: u32 = 16 * 1024;
+/// a threadgroup's memory, a hand-picked budget.
+const MLA_MERGE_BYTES: u32 = crate::tape::targets::THREADGROUP_MEMORY_BYTES / 2;
 
-/// The most simdgroups a threadgroup runs: a pipeline's default `maxTotalThreadsPerThreadgroup`
-/// (1024 threads) over a simdgroup's 32 lanes.
-pub(crate) const MAX_SIMDGROUPS_PER_THREADGROUP: u32 = 1024 / 32;
-
-/// The threadgroup memory every Metal target holds (`threadgroup_memory_bytes` in
-/// [`crate::tape::targets`]).
-pub(crate) const METAL_THREADGROUP_BYTES: u32 = 32768;
+/// The most simdgroups a threadgroup runs: a threadgroup's most threads
+/// ([`crate::tape::targets::MAX_THREADS_PER_THREADGROUP`]) over a simdgroup's 32 lanes.
+pub(crate) const MAX_SIMDGROUPS_PER_THREADGROUP: u32 =
+    crate::tape::targets::MAX_THREADS_PER_THREADGROUP / 32;
 
 // The attention's threadgroup memory: its simdgroups' latent partials (`tg_o`, within
 // MLA_MERGE_BYTES by the tiling) and each served head's softmax max and sum per simdgroup (`tg_m`,
 // `tg_l`, f32). At the most heads and simdgroups the tiling picks, they fit a threadgroup.
 const _: () = assert!(
     MLA_MERGE_BYTES + 2 * 4 * MLA_HEADS_PER_TG * MAX_SIMDGROUPS_PER_THREADGROUP
-        <= METAL_THREADGROUP_BYTES,
+        <= crate::tape::targets::THREADGROUP_MEMORY_BYTES,
     "MLA attention: the merge budget and the softmax partials overflow a threadgroup"
 );
 
@@ -7546,9 +7544,9 @@ fn qmm_t_symbol(
 }
 
 /// A per-head matmul's command: the affine kernel over packed blocks, or the dense one. From an
-/// affine weight's matvec/matmul boundary on (the device's `get_qmv_batch_limit` at a head's
-/// shape), the matmul: `qmm_t`'s tile a head (grid z) — the matrix unit's where the chip has one —,
-/// its weight block read once a row tile rather than once a row.
+/// affine weight's matvec/matmul boundary on (the device's `MetalTarget::qmv_batch_limit` at a
+/// head's shape), the matmul: `qmm_t`'s tile a head (grid z) — the matrix unit's where the chip
+/// has one —, its weight block read once a row tile rather than once a row.
 fn lower_head_matmul(
     p: &ModelFacts,
     profile: Option<&crate::targets::MetalTargetProfile>,
@@ -7567,7 +7565,7 @@ fn lower_head_matmul(
     let k = hm.lanes.k().get();
     if let HeadWeight::Affine { group_size, bits } = hm.weight
         && let Some(profile) = profile
-        && bucket_m >= get_qmv_batch_limit(k, n_head, profile.generation)
+        && bucket_m >= AppleSilicon::qmv_batch_limit(k, n_head, profile.generation)
         // The standard tile's K loop takes whole 32-lane steps.
         && k.is_multiple_of(32)
     {
@@ -10721,8 +10719,7 @@ mod tests {
             assert!(bound(i), "binding {i}");
         }
         assert!(!bound(20) && !bound(22));
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(split.dispatch.threadgroups.2, splits + 1);
         assert!(matches!(
             lower_subtile_tape_to_metal(&tape, &p, bake_point(2, None)),
@@ -11321,8 +11318,7 @@ mod tests {
         // A threadgroup a (query-head group, split) of head_dim threads — the fixture's group of
         // 8 a KV head's — its combine one a query head of two simdgroups — head_dim 64's share
         // of every lane's elements.
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(
             (
                 split.dispatch.threadgroups,
@@ -11635,8 +11631,7 @@ mod tests {
         );
         let dense = &tape.commands.get(1).lowered();
         // 128 blocks of 16 keys: eight threadgroups of `ATTN_SPLIT_KEYS`.
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(splits, 8);
         assert_eq!(
             (
@@ -11840,8 +11835,7 @@ mod tests {
             &tape.commands.get(2).lowered(),
             &tape.commands.get(3).lowered(),
         );
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(splits, 8);
         assert_eq!(gqa.dispatch.threadgroups, (1, 4, splits));
         assert_eq!(gqa.dispatch.threads_per_threadgroup, (128, 1, 1));
@@ -11947,8 +11941,9 @@ mod tests {
     }
 
     /// The NAX paged attention's tile law: four warps along a 64-row Q block, two 16-key
-    /// fragments a step, the head dims in slices of `NAX_WARP_HEAD_DIMS` a warp — one slice the
-    /// narrow kernel, which takes one fragment a page (16-token pages), several the wide one.
+    /// fragments a step, the head dims in slices of `MetalTarget::NAX_WARP_HEAD_DIMS` a warp — one
+    /// slice the narrow kernel, which takes one fragment a page (16-token pages), several the wide
+    /// one.
     #[test]
     fn the_nax_tile_follows_the_head_dim_and_page() {
         use crate::steel_paged::NaxTile;
@@ -12161,8 +12156,8 @@ mod tests {
         assert_eq!(constant(2), Some(ConstantValue::uint(2, 4)));
         assert_eq!(constant(7), Some(ConstantValue::int(7, 1024)));
         let window_splits = 1024u32
-            .div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS)
-            .clamp(1, crate::kv_int8::DECODE_MAX_SPLITS);
+            .div_ceil(AppleSilicon::DECODE_SPLIT_KEYS)
+            .clamp(1, AppleSilicon::DECODE_MAX_SPLITS);
         assert_eq!(sliding_split.dispatch.threadgroups.2, window_splits);
 
         let global_attention = attention(MetalStep::AttentionPrefillPaged, 0, NeoX);

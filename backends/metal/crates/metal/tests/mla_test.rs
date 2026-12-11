@@ -1439,6 +1439,7 @@ fn dense_attention_constants(heads: usize, hd: usize, block_size: usize) -> Vec<
         ConstantValue::int(7, 0),
         uint(13, 1),
         uint(22, 1),
+        scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes(),
         uint(99, 0),
     ]
 }
