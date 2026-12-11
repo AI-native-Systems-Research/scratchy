@@ -43,6 +43,9 @@ SCRATCHY_CONSTANT(uint, DRAFT_CONV_FINISH, 8);
 // The epsilon of every RMS norm (SPLASH_RMS_EPSILON), and the attention's softmax scale.
 SCRATCHY_CONSTANT(float, DRAFT_RMS_EPS, 9);
 SCRATCHY_CONSTANT(float, DRAFT_SCALE, 10);
+// The values a context window's 4-bit codes share a scale and minimum over
+// (`dflash2::CONTEXT_GROUP`).
+SCRATCHY_CONSTANT(uint, DRAFT_CONTEXT_GROUP, 11);
 
 constant constexpr uint DRAFT_ATTENTION_WIDTH = DRAFT_QUERY_HEADS * DRAFT_HEAD_DIM;
 constant constexpr uint DRAFT_KV_WIDTH = DRAFT_KV_HEADS * DRAFT_HEAD_DIM;
@@ -661,7 +664,6 @@ template <typename T, typename R>
 // per row and group, lane l holding the group's values 2l and 2l + 1, which share a byte of codes;
 // the code of x is round((x - minimum) / scale) with the scale and minimum as stored, so a load
 // reads back minimum + code * scale.
-#define DRAFT_CONTEXT_GROUP 64u
 #define DRAFT_CONTEXT_SIMDGROUPS 8u
 #define DRAFT_WINDOW_CODES (ulong(DRAFT_WINDOW) * (DRAFT_HIDDEN / 2))
 #define DRAFT_WINDOW_BYTES (DRAFT_WINDOW_CODES + ulong(DRAFT_WINDOW) * (DRAFT_HIDDEN / DRAFT_CONTEXT_GROUP) * 4)

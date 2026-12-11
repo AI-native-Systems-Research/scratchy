@@ -9783,19 +9783,18 @@ fn lower_moe_step(
             let mpad = s.l.mpad_max as i32;
             let pad = s.grouping.pad().expect("a sorted bake pads");
             let sentinel = s.grouping.sentinel(e) as i32;
+            // Each command's threads reach its kernel compiled in (`MG_THREADS`, slot 5).
+            let offsets_threads = super::kernel_constants::MOE_GROUP_OFFSETS_THREADS;
             // One command groups the routes and fills the padding (Splash's `group_routes`).
             let offsets = vec![
                 C::int(0, pairs as i32),
                 C::int(1, e as i32),
                 C::int(2, mpad),
                 C::int(3, k as i32),
+                C::uint(5, offsets_threads),
                 C::int(6, pad as i32),
                 C::int(7, sentinel),
             ];
-            let scatter = [0, 1, 2, 3, 4]
-                .into_iter()
-                .zip([pairs, e, s.l.mpad_max, k, hidden]);
-            let scatter = scatter.map(|(i, v)| C::int(i, v as i32)).collect();
             let (l, lib) = (&s.l, "moe_group");
             // W4A8: the bucket's token rows are quantized once, into the `down_out` region
             // (unused until the unsort), and scattered as int8 rows + scales into `x_pad` — not
@@ -9830,6 +9829,12 @@ fn lower_moe_step(
                     hidden.min(256),
                 )
             };
+            let scatter = [0, 1, 2, 3, 4]
+                .into_iter()
+                .zip([pairs, e, s.l.mpad_max, k, hidden]);
+            let scatter = (scatter.map(|(i, v)| C::int(i, v as i32)))
+                .chain([C::uint(5, scatter_threads)])
+                .collect();
             let at = |i, off| scratch_at(i, off);
             quant
                 .into_iter()
@@ -9839,7 +9844,11 @@ fn lower_moe_step(
                         lib,
                         "moe_group_offsets",
                         offsets,
-                        grid((l.mpad_max.max(e).div_ceil(256), 1, 1), (256, 1, 1), None),
+                        grid(
+                            (l.mpad_max.max(e).div_ceil(offsets_threads), 1, 1),
+                            (offsets_threads, 1, 1),
+                            None,
+                        ),
                         vec![
                             s.at(0, R::TopKIndices),
                             at(1, l.grp_count),
