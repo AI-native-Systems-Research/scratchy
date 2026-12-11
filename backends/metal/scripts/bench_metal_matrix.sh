@@ -80,7 +80,8 @@
 #               setting away (omlx_settings): omlx_tq (4-bit TurboQuant KV),
 #               omlx_kv8 (8-bit affine KV, against scratchy's int8 KV codec) and
 #               omlx_spec (its DFlash2 speculative decoding, on the models it has a
-#               draft for, as scratchy drafts with its own). From jundot/omlx 0.7.3 on,
+#               draft for, as scratchy drafts with its own), and a KV variant with
+#               drafting on too: omlx_kv8_spec, omlx_tq_spec. From jundot/omlx 0.7.3 on,
 #               its HTTP API takes ignore_eos and answers to length
 #               (jundot/omlx#4978); earlier releases drop it and stop at EOS
 #               (§ on the page, #479)
@@ -319,7 +320,7 @@ ENGINES=""               # --engines: unset for DEFAULT_ENGINES, all for every i
 ENGINES_GIVEN=0          # --engines was passed (even as "": scratchy alone)
 LEGACY_NO=0              # --no-mlx / --no-ollama was passed
 DEFAULT_ENGINES=""       # scratchy alone, a --full run too: the rivals run on their own (--rivals-only)
-# --engines all runs every installed one, as does naming them (--engines omlx,omlx_tq,omlx_kv8,omlx_spec,splash).
+# --engines all runs every installed one, as does naming them (--engines omlx,omlx_tq,omlx_kv8,omlx_spec,omlx_kv8_spec,splash).
 PINS=()
 UNPINNED=0
 SCALING=1
@@ -557,6 +558,8 @@ ENGINE_ROWS=(
     "omlx_tq|oMLX TurboQuant|OMLX_BIN"
     "omlx_kv8|oMLX 8-bit KV|OMLX_BIN"
     "omlx_spec|oMLX speculative|OMLX_BIN"
+    "omlx_kv8_spec|oMLX 8-bit KV + speculative|OMLX_BIN"
+    "omlx_tq_spec|oMLX TurboQuant + speculative|OMLX_BIN"
     "mistralrs|mistral.rs|MISTRALRS_BIN"
     "splash|Splash|SPLASH_BIN"
 )
@@ -1098,6 +1101,8 @@ omlx_model()    { echo "$2"; }
 omlx_tq_model() { echo "$2"; }
 omlx_kv8_model() { echo "$2"; }
 omlx_spec_model() { if [[ -n "$(omlx_draft "$1")" ]]; then echo "$2"; fi; }
+omlx_kv8_spec_model() { omlx_spec_model "$@"; }
+omlx_tq_spec_model() { omlx_spec_model "$@"; }
 omlx_serve() { # base-dir PAR
     local x=""; (( $2 )) && x=" --max-concurrent-requests $2"
     # Prefill keepalives as SSE comments: since 0.7.3 (jundot/omlx#4797) its default keepalive
@@ -1112,10 +1117,14 @@ omlx_cmd()    { omlx_serve "$(omlx_home omlx)" "$2"; }
 omlx_tq_cmd() { omlx_serve "$(omlx_home omlx_tq)" "$2"; }
 omlx_kv8_cmd() { omlx_serve "$(omlx_home omlx_kv8)" "$2"; }
 omlx_spec_cmd() { omlx_serve "$(omlx_home omlx_spec)" "$2"; }
+omlx_kv8_spec_cmd() { omlx_serve "$(omlx_home omlx_kv8_spec)" "$2"; }
+omlx_tq_spec_cmd() { omlx_serve "$(omlx_home omlx_tq_spec)" "$2"; }
 omlx_ready()    { echo /v1/models; }
 omlx_tq_ready() { echo /v1/models; }
 omlx_kv8_ready() { echo /v1/models; }
 omlx_spec_ready() { echo /v1/models; }
+omlx_kv8_spec_ready() { echo /v1/models; }
+omlx_tq_spec_ready() { echo /v1/models; }
 # The DFlash2 draft oMLX drafts a model with, as <repo>@<revision> in the local Hugging Face cache
 # (omlx_write_settings gives oMLX its snapshot path), or nothing where it has none. scratchy
 # drafts qwen3.6 with mlx-community's 4-bit conversion, whose config oMLX's DFlash2 loader (mlx-vlm)
@@ -1136,6 +1145,10 @@ omlx_settings() { # key stem
         omlx_spec)
             local d; d="$(omlx_draft "$2")"; [[ -n "${d}" ]] || return 0
             printf '{"dflash_enabled": true, "dflash_draft_model": "%s", "dflash_draft_quant_enabled": true, "dflash_draft_quant_weight_bits": 4, "dflash_draft_quant_group_size": 64}\n' "${d}" ;;
+        omlx_kv8_spec | omlx_tq_spec) # the KV variant's settings and omlx_spec's, in one object
+            local kv sp; kv="$(omlx_settings "${1%_spec}" "$2")"; sp="$(omlx_settings omlx_spec "$2")"
+            [[ -n "${sp}" ]] || return 0
+            echo "${kv%\}}, ${sp#\{}" ;;
     esac
 }
 omlx_write_settings() { # key name-as-oMLX-lists-it
