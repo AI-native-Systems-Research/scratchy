@@ -9,6 +9,11 @@
 //! - Result verification
 
 use scratchy_target_metal::{PooledBufferAllocator, detect_device};
+use std::num::NonZeroUsize;
+
+fn bytes(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).expect("a test size is nonzero")
+}
 
 /// Test basic Metal device initialization and buffer allocation
 #[test]
@@ -21,7 +26,7 @@ fn test_device_and_buffer_allocation() {
 
     // Allocate a buffer
     let buffer = allocator
-        .allocate(1024 * 1024)
+        .allocate(bytes(1024 * 1024))
         .expect("Should allocate 1MB buffer");
     assert!(buffer.size() >= 1024 * 1024);
     assert!(!buffer.contents().is_null());
@@ -51,7 +56,7 @@ fn test_buffer_pooling_integration() {
 
     // Allocate and drop multiple buffers
     for _ in 0..10 {
-        let buffer = allocator.allocate(4096).expect("Should allocate");
+        let buffer = allocator.allocate(bytes(4096)).expect("Should allocate");
         // Buffer is automatically returned to pool on drop
         drop(buffer);
     }
@@ -63,20 +68,8 @@ fn test_buffer_pooling_integration() {
     }
 
     // Allocate again - should reuse from pool
-    let buffer = allocator.allocate(4096).expect("Should allocate from pool");
+    let buffer = allocator
+        .allocate(bytes(4096))
+        .expect("Should allocate from pool");
     assert!(buffer.size() >= 4096);
-}
-
-/// Test error handling for invalid operations
-#[test]
-fn test_error_handling() {
-    let Some(device) = detect_device() else {
-        eprintln!("skipping: no Metal 4 GPU");
-        return;
-    };
-    let allocator = PooledBufferAllocator::new(&device.device);
-
-    // Test invalid allocation size
-    let result = allocator.allocate(0);
-    assert!(result.is_err(), "Should fail to allocate zero bytes");
 }

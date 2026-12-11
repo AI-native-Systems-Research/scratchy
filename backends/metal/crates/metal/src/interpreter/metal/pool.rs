@@ -209,8 +209,6 @@ pub enum PoolBuildError {
     },
     /// The device's name names no chip generation a tape is baked for.
     UnknownDevice(String),
-    /// `ScratchyWeights::metal_rungs` handed out something other than [`MetalRungs`].
-    NotMetalRungs,
     /// The eager-spawn first worker (or any structural pool prereq)
     /// reported a [`WorkerError`].
     Worker(WorkerError),
@@ -238,9 +236,6 @@ impl std::fmt::Display for PoolBuildError {
                 "MetalWorkerPool::for_buckets: bucket M={bucket_m} has no baked tape rung for \
                  this device that holds {} KV blocks per sequence",
                 need.get()
-            ),
-            Self::NotMetalRungs => f.write_str(
-                "MetalWorkerPool: the model's `metal_rungs` is not a `MetalRungs` (stale build)",
             ),
             Self::UnknownDevice(name) => write!(
                 f,
@@ -726,14 +721,6 @@ pub fn host_guest<W: CanonicalParams>(
 }
 
 impl MetalRungs {
-    /// The rungs `ScratchyWeights::metal_rungs` hands out (typed there as `Any`: the trait cannot
-    /// name this crate).
-    pub fn of(
-        baked: &'static (dyn std::any::Any + Send + Sync),
-    ) -> Result<&'static Self, PoolBuildError> {
-        baked.downcast_ref().ok_or(PoolBuildError::NotMetalRungs)
-    }
-
     /// The row of the bucket a request of `num_tokens` runs among every row of this model, either
     /// band's ([`Self::door`]).
     pub fn bucket_row(&self, num_tokens: u32) -> Result<&'static MetalBucketSpec, ForwardError> {

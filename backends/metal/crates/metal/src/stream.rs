@@ -20,9 +20,6 @@ pub enum MetalStreamError {
     /// The device's IO-registry entry has no GPU core count
     /// ([`crate::device::gpu_cores`]).
     UnknownGpuCores,
-    /// `ScratchyWeights::metal_off_tape` handed out something other than
-    /// [`crate::off_tape::OffTapeKernels`].
-    NotOffTapeKernels,
 }
 
 impl std::fmt::Display for MetalStreamError {
@@ -32,9 +29,6 @@ impl std::fmt::Display for MetalStreamError {
             Self::ShaderCompilationFailed(msg) => write!(f, "Shader compilation failed: {}", msg),
             Self::UnknownGpuCores => {
                 write!(f, "the device's IO-registry entry has no gpu-core-count")
-            }
-            Self::NotOffTapeKernels => {
-                write!(f, "the model's off-tape kernels are not OffTapeKernels")
             }
         }
     }
