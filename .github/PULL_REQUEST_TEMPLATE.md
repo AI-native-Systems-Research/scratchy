@@ -46,7 +46,7 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
 
 - [ ] `cargo fmt --all -- --check`
 - [ ] macOS/metal clippy, in `backends/metal` — `cargo clippy -p scratchy-target-metal-models --features scratchy-models/all,scratchy-models/mtp,vision -- -D warnings`
-- [ ] linux/cuda clippy — see docs/CONTRIBUTING.md step 5
+- [ ] linux/workspace and spyre clippy — see CONTRIBUTING.md step 5
 - [ ] e2e smoke (if serving/runtime touched)
 - [ ] N/A — docs only
 

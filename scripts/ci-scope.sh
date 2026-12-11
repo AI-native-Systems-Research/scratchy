@@ -20,8 +20,8 @@
 # adding it runs the jobs. A directory's crates are the ones under it.
 set -euo pipefail
 
-# Every crate directory: a Cargo.toml with a [package]. A workspace's own manifest (backends/cuda,
-# backends/spyre) declares none, so the files beside it, the kernels and scripts, sit in no crate.
+# Every crate directory: a Cargo.toml with a [package]. A workspace's own manifest (backends/spyre)
+# declares none, so the files beside it, the kernels and scripts, sit in no crate.
 crate_dirs() {
     local manifest
     while IFS= read -r manifest; do
