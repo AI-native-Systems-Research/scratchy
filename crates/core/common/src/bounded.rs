@@ -3,7 +3,9 @@
 
 //! ⭐ STORES THAT HOLD AT MOST THEIR BOUND. A [`Bounded`] takes all its room once, when it is made,
 //! from the [`Bound`] of the fact that limits its writes, and has no way to grow. A write past its
-//! bound is a slice-index panic, the same as any write past a slice's end.
+//! bound is a slice-index panic, the same as any write past a slice's end. Its room is taken, not
+//! written: a page of it is touched only when an element is written there, so a bound that covers a
+//! whole window costs memory only for what its store holds.
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
@@ -25,77 +27,61 @@ impl Bound {
     }
 }
 
-/// A list of at most [`Bound`] elements, in one allocation made with the list. `push`,
-/// `extend_from_slice` and `retain` write within that allocation, and nothing reallocates it. It
-/// reads as the slice of the elements it holds.
+/// A list of at most [`Bound`] elements, in one allocation made with the list: a `Vec` whose
+/// capacity is exactly the bound (`Vec::with_capacity` makes it so). `push`, `extend_from_slice`
+/// and `retain` write within that allocation, and nothing reallocates it: a write first takes its
+/// slots from the room's unwritten slice, which panics past the room's end. It reads as the slice
+/// of the elements it holds.
 pub struct Bounded<T> {
-    slots: Box<[T]>,
-    len: usize,
-}
-
-impl<T: Copy + Default> Bounded<T> {
-    /// An empty list with room for `bound` elements.
-    pub fn new(bound: Bound) -> Self {
-        Self::filled(bound, T::default())
-    }
+    slots: Vec<T>,
 }
 
 impl<T: Copy> Bounded<T> {
-    /// An empty list with room for `bound` elements, its room holding `fill` until written. The
-    /// list never reads its room past what it holds, so `fill` is never seen.
-    pub fn filled(bound: Bound, fill: T) -> Self {
+    /// An empty list with room for `bound` elements.
+    pub fn new(bound: Bound) -> Self {
         Self {
-            slots: vec![fill; bound.0].into_boxed_slice(),
-            len: 0,
+            slots: Vec::with_capacity(bound.0),
         }
     }
 
     /// Appends `value`.
     pub fn push(&mut self, value: T) {
-        self.slots[self.len] = value;
-        self.len += 1;
+        self.extend_from_slice(&[value]);
     }
 
     /// Appends `values`, in order.
     pub fn extend_from_slice(&mut self, values: &[T]) {
-        let end = self.len + values.len();
-        self.slots[self.len..end].copy_from_slice(values);
-        self.len = end;
+        // The slots they land in, from the room not yet written: past the room's end, a slice-index
+        // panic, so the `Vec` below always has the capacity and never reallocates.
+        let _ = &self.slots.spare_capacity_mut()[..values.len()];
+        self.slots.extend_from_slice(values);
     }
 
     /// Keeps, in order, only the elements `keep` accepts.
-    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let mut kept = 0;
-        for at in 0..self.len {
-            let value = self.slots[at];
-            if keep(&value) {
-                self.slots[kept] = value;
-                kept += 1;
-            }
-        }
-        self.len = kept;
+    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        self.slots.retain(keep);
     }
 }
 
 impl<T> Bounded<T> {
     /// The room this list was made with.
     pub fn bound(&self) -> Bound {
-        Bound(self.slots.len())
+        Bound(self.slots.capacity())
     }
 
     /// Removes every element. The room stays.
     pub fn clear(&mut self) {
-        self.len = 0;
+        self.slots.clear();
     }
 
     /// Keeps the first `len` elements. The room stays.
     pub fn truncate(&mut self, len: usize) {
-        self.len = self.len.min(len);
+        self.slots.truncate(len);
     }
 
     /// The elements this list holds.
     pub fn as_slice(&self) -> &[T] {
-        &self.slots[..self.len]
+        &self.slots
     }
 }
 
@@ -109,17 +95,16 @@ impl<T> Deref for Bounded<T> {
 
 impl<T> DerefMut for Bounded<T> {
     fn deref_mut(&mut self) -> &mut [T] {
-        &mut self.slots[..self.len]
+        &mut self.slots
     }
 }
 
-/// A clone has the same room as the original.
+/// A clone has the same room as the original, and writes only the elements it holds.
 impl<T: Copy> Clone for Bounded<T> {
     fn clone(&self) -> Self {
-        Self {
-            slots: self.slots.clone(),
-            len: self.len,
-        }
+        let mut clone = Self::new(self.bound());
+        clone.extend_from_slice(self);
+        clone
     }
 }
 
@@ -185,13 +170,13 @@ mod tests {
         assert_eq!(list.clone().bound(), Bound::new(4));
     }
 
-    /// A list of a type with no default holds only what it was given: its fill is never read,
-    /// even after the list shrinks past written slots.
+    /// A list of a type with no default holds only what it was given, even after it shrinks past
+    /// written slots.
     #[test]
-    fn a_filled_list_reads_only_what_it_holds() {
+    fn a_list_reads_only_what_it_holds() {
         #[derive(Clone, Copy, Debug, PartialEq)]
         struct Page(u32);
-        let mut list = Bounded::filled(Bound::new(3), Page(0));
+        let mut list = Bounded::new(Bound::new(3));
         assert!(list.is_empty());
         list.extend_from_slice(&[Page(7), Page(8)]);
         assert_eq!(list, vec![Page(7), Page(8)]);

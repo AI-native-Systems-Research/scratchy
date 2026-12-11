@@ -763,10 +763,8 @@ impl Worker for SpyreWorker {
                 // (`InputBatch::block_table_room`, one page a block), made the first step a
                 // request whose table has more room sits in it.
                 use scratchy_core_common::{Bound, Bounded};
-                use scratchy_target_spyre::paged_step::{PoolPage, request_pages};
-                blocks.resize_with(decode_ids.len(), || {
-                    Bounded::filled(Bound::new(0), PoolPage::NULL)
-                });
+                use scratchy_target_spyre::paged_step::request_pages;
+                blocks.resize_with(decode_ids.len(), || Bounded::new(Bound::new(0)));
                 for (pages, &(id, _)) in blocks.iter_mut().zip(decode_ids.iter()) {
                     pages.clear();
                     if let (Some(table), Some(room)) = (
@@ -774,7 +772,7 @@ impl Worker for SpyreWorker {
                         input_batch.block_table_room(id),
                     ) {
                         if pages.bound() < room {
-                            *pages = Bounded::filled(room, PoolPage::NULL);
+                            *pages = Bounded::new(room);
                         }
                         for page in request_pages(table) {
                             pages.push(page);
