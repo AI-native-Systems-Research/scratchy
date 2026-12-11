@@ -65,10 +65,9 @@ target by its CLI: `scr` (Apple Silicon) builds from its own workspace, `backend
 requires macOS 26.2 or newer (and its Xcode SDK); `spyre`
 builds from its own workspace, `backends/spyre-hw` (`-Fspyre-hw` there
 requires the Spyre build toolkit and a senlib-rs checkout beside the tree; see
-[Building spyre for a card](docs/BUILD.md#building-spyre-for-a-card)); `cuda` (NVIDIA H100, FP8 models only)
-builds from its own workspace, `backends/cuda` (`-Fnvcc` there requires
-CUDA 12.8+; see [its README](backends/cuda/README.md)). All three run the
-same commands. For
+[Building spyre for a card](docs/BUILD.md#building-spyre-for-a-card)). Both run the
+same commands, as does `cuda` (NVIDIA H100, FP8 models only), which lives in its own
+repository, [AI-native-Systems-Research/tk-rs](https://github.com/AI-native-Systems-Research/tk-rs), built on this one's shared crates. For
 example, you can compile `scr` with the Llama 3.2 3B models and the
 MLX 4-bit quant
 ([feature flags](https://doc.rust-lang.org/cargo/reference/features.html)):

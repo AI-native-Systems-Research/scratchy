@@ -108,15 +108,11 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
     Before trusting or chasing any card number, read
     [`backends/spyre-hw/CLAUDE.md`](backends/spyre-hw/CLAUDE.md): decode moves with
     where the weights land, and most A/B mistakes there have already been made.
-- CUDA is one workspace of its own, `backends/cuda` (its crates under `crates/`,
-  its kernels under `kernels/` with ThunderKittens vendored at
-  `kernels/thunderkittens/`), building the `cuda` CLI. It builds FP8 models only:
-  name `quant/fp8-dynamic-per-channel` with one of `model/qwen3.8-27b-text-only`,
-  `model/qwen3.6-35b-a3b` or `model/gemma-4-26b-a4b-it`; any other scope panics at
-  build time. Its `nvcc` feature compiles the kernels for `sm_90a` and links them:
-  it needs CUDA 12.8+ `nvcc` on `PATH`, and its tests an H100. CI never builds
-  that feature, so the H100 run (`backends/cuda/scripts`) is its only gate.
-  Without `nvcc` the workspace builds anywhere. See [`backends/cuda/README.md`](backends/cuda/README.md).
+- CUDA (the `cuda` CLI on an NVIDIA H100, ThunderKittens kernels) lives in its own
+  repository, [AI-native-Systems-Research/tk-rs](https://github.com/AI-native-Systems-Research/tk-rs). It builds this tree's shared
+  crates as git dependencies at one pinned commit; nothing here depends on it. A change
+  to a shared crate can break it: tk-rs's daily canary builds against this `main` and
+  names the commit that does, and tk-rs then moves its pin.
 - The Spyre device compiler, **deeptools-rs** (dxp's scheduling half and codegen in Rust, run
   in-process by the bake), is IBM-derived, so it lives in the senlib-rs repository (IBM-internal
   git) as a workspace of its own, `deeptools-rs/`, inside the senlib-rs checkout BESIDE the
@@ -154,12 +150,7 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
 (excluding only the bake, `scratchy-target-spyre-bake`, which links the device compiler), and in `backends/spyre-hw` the resolvable surface (the `spyre`
 binary's targets, the worker's emu clippy and unit tests) against the senlib-rs
 stub; the card workspace's flex-rs-compiling checks
-(`backends/spyre-hw/scripts/spyre-hw-card-gate.sh`) gate on a card host. The **linux-cuda** job lints
-`backends/cuda` (`--workspace --all-targets` at the 27B FP8 scope, no nvcc) and runs
-its host tests, its ThunderKittens source check and the three FP8 models' tape tests;
-a PR skips them only when every changed file is in a crate outside the CUDA workspace's
-graph (`scripts/ci-scope.sh`, read from `backends/cuda/Cargo.lock`), and a push to
-main always runs them. The **macOS** job, in `backends/metal` (the Metal workspace, whose
+(`backends/spyre-hw/scripts/spyre-hw-card-gate.sh`) gate on a card host. The **macOS** job, in `backends/metal` (the Metal workspace, whose
 crates depend on Apple-only `objc2`),
 runs `cargo clippy -p scratchy-target-metal-models --features scratchy-models/all,scratchy-models/mtp,vision -- -D warnings`
 + kernel tests (`mtp` adds the multi-token-prediction head of every model whose

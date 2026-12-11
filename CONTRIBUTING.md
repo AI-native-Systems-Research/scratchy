@@ -152,8 +152,8 @@ sent back regardless of how well it works:
 Pick your target's CLI (`scr` on metal: built in its own workspace, `cd backends/metal && cargo
 build -p scratchy-target-metal-cli`; `spyre`: built in
 its own workspace, `cd backends/spyre-hw && cargo build`, a card build with senlib-rs checked
-out inside the tree — "Building spyre for a card" in [docs/BUILD.md](docs/BUILD.md); `cuda`: built in its own workspace,
-`cd backends/cuda && cargo build`, FP8 models only) and
+out inside the tree — "Building spyre for a card" in [docs/BUILD.md](docs/BUILD.md); `cuda` lives in
+[tk-rs](https://github.com/AI-native-Systems-Research/tk-rs)) and
 name at least one model. Naming zero models is a **build-time panic**, not a
 silent empty binary.
 
@@ -203,7 +203,6 @@ cargo fmt --all -- --check
 # spyre's two: no `--all`, which would also format senlib-rs (in-tree, not this repo's code)
 cargo fmt --manifest-path backends/spyre/Cargo.toml -- --check
 rustfmt --check --edition 2024 $(git ls-files 'backends/spyre-hw/*.rs')
-cargo fmt --manifest-path backends/cuda/Cargo.toml --all -- --check
 cargo fmt --manifest-path backends/metal/Cargo.toml --all -- --check
 
 # macOS / metal job, in the metal workspace (backends/metal)
@@ -226,10 +225,6 @@ cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct -- -
 # it is backends/spyre-hw/scripts/spyre-hw-card-gate.sh, on a card host. Against the stub, CI lints the binary:
 (cd backends/spyre-hw && cargo clippy -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli \
   --all-targets --features spyre-emu,model/granite-3.1-8b-instruct,snt1p0 -- -D warnings)
-# ... and the CUDA workspace (backends/cuda), no nvcc: CI's linux-cuda job lints it and runs its host and tape tests
-(cd backends/cuda && cargo clippy --workspace --all-targets \
-  --features scratchy-models/qwen3.8-27b-text-only,scratchy-quantizations/fp8-dynamic-per-channel \
-  -- -D warnings)
 
 # e2e smoke, as CI runs it
 (cd backends/metal && cargo test -p scratchy-e2e -p scratchy-target-metal-models \

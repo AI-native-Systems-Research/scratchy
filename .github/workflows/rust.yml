@@ -26,9 +26,8 @@ env:
 jobs:
   # ---------------------------------------------------------------------------
   # Linux / amd64 — whole-workspace lint, of the root one's Linux-buildable
-  # members and the Spyre target's own (backends/spyre). The CUDA target's own
-  # (backends/cuda) is linted in linux-cuda, whose steps a PR skips only when it
-  # changes nothing in the CUDA workspace's graph.
+  # members and the Spyre target's own (backends/spyre). The CUDA target lives in
+  # its own repository, AI-native-Systems-Research/tk-rs, with its own CI.
   #
   # Metal is Apple-only, so the root workspace is linted here without it; the
   # spyre workspace is linted at one model. The runner has no Spyre card, so
@@ -302,7 +301,6 @@ jobs:
     outputs:
       macos: ${{ steps.scope.outputs.macos }}
       sampler: ${{ steps.scope.outputs.sampler }}
-      cuda: ${{ steps.scope.outputs.cuda }}
       spyre: ${{ steps.scope.outputs.spyre }}
     steps:
       # A PR checks out its merge commit, whose first parent is main: two
@@ -313,7 +311,7 @@ jobs:
       - id: scope
         run: |
           if [ "${{ github.event_name }}" != pull_request ]; then
-            printf 'macos=true\nsampler=true\ncuda=true\nspyre=true\n' >> "$GITHUB_OUTPUT"
+            printf 'macos=true\nsampler=true\nspyre=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "${{ github.event.pull_request.draft }}" = true ]; then
@@ -327,7 +325,6 @@ jobs:
           else
             echo sampler=false >> "$GITHUB_OUTPUT"
           fi
-          scripts/ci-scope.sh cuda changed HEAD^1 HEAD backends/cuda/Cargo.lock >> "$GITHUB_OUTPUT"
           scripts/ci-scope.sh spyre changed HEAD^1 HEAD backends/spyre/Cargo.lock backends/spyre-hw/Cargo.lock >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
@@ -591,61 +588,6 @@ jobs:
         run: cargo clippy -p ktir-emulator --no-default-features --features optimizer,openblas-system,ktir-core/snt1p0 -- -D warnings
       - name: Test (openblas-system)
         run: cargo test -p ktir-emulator --no-default-features --features optimizer,openblas-system,ktir-core/snt1p0 --lib --tests
-
-  # ---------------------------------------------------------------------------
-  # Linux / amd64 — the CUDA workspace's lint and host tests, with no CUDA toolchain and no
-  # GPU: the workspace clippy, the lowering and the tape and weight-table checks, the ThunderKittens
-  # source check over every kernel, and the three FP8 models expanded to their
-  # static tapes, checked against what CUDA's compiler lowers from the same
-  # canonicals. The kernels themselves build and run only on an H100
-  # (`nvcc`; backends/cuda/scripts), never here.
-  # ---------------------------------------------------------------------------
-  linux-cuda:
-    name: linux-amd64 (cuda, no toolchain)
-    needs: scope
-    if: ${{ !cancelled() && !(needs.scope.result == 'success' && needs.scope.outputs.cuda == 'false') }}
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backends/cuda
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: linux-cuda
-          workspaces: backends/cuda -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Every member and target, with no CUDA toolchain: the kernels compile only under the
-      # `nvcc` feature, which is off. One model, the 27B under the one preset CUDA builds; the
-      # other two FP8 models expand in the tape steps below.
-      - name: Clippy (cuda workspace)
-        run: cargo clippy --workspace --all-targets
-          --features scratchy-models/qwen3.8-27b-text-only,scratchy-quantizations/fp8-dynamic-per-channel
-          -- -D warnings
-      - name: Host tests
-        run: cargo test -p scratchy-target-cuda -p scratchy-target-cuda-compiler
-      - name: ThunderKittens source check
-        run: cargo test -p scratchy-target-cuda --test kernels_use_thunderkittens
-      # The worker links the models crate, so its tests name a model, through the CLI's aliases.
-      - name: Worker and CLI tests
-        run: cargo test -p scratchy-target-cuda-worker -p scratchy-target-cuda-cli
-          --features model/qwen3.8-27b-text-only,quant/fp8-dynamic-per-channel
-      # `--test tape_dump`: each model's canonical tape dump (every bucket, the weight table, the
-      # registry entry) held to its pinned hash (backends/cuda/crates/models/tape_dump_hashes.txt),
-      # at each FP8 model's scope.
-      - name: Tapes (Qwen3.8-27B)
-        run: cargo test -p scratchy-target-cuda-models
-          --features scratchy-models/qwen3.8-27b-text-only,scratchy-quantizations/fp8-dynamic-per-channel
-          --test cuda_tapes_27b_fp8 --test kernel_choices --test tape_dump
-      - name: Tapes (Qwen3.6-35B-A3B)
-        run: cargo test -p scratchy-target-cuda-models
-          --features scratchy-models/qwen3.6-35b-a3b,scratchy-quantizations/fp8-dynamic-per-channel
-          --test cuda_tapes_35b_fp8 --test kernel_choices --test tape_dump
-      - name: Tapes (Gemma 4 26B-A4B)
-        run: cargo test -p scratchy-target-cuda-models
-          --features scratchy-models/gemma-4-26b-a4b-it,scratchy-quantizations/fp8-dynamic-per-channel
-          --test cuda_tapes_gemma4_fp8 --test kernel_choices --test tape_dump
 
   # ⭐ THE TRITON SPLICE'S OWN GATE. The splice is now the ONLY producer for the
   # spliced op kinds (unconditional in `lower_one_node`), so every job that builds
@@ -919,7 +861,7 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
-      # backends/spyre, backends/spyre-hw, backends/cuda and backends/metal are their own workspaces, so the root
+      # backends/spyre, backends/spyre-hw and backends/metal are their own workspaces, so the root
       # --all above never reaches them. `cargo fmt` resolves backends/spyre's manifests, whose
       # device compiler sits in the in-tree senlib-rs checkout: the stub satisfies that resolution.
       # No `--all` here: it would also format the workspace's path dependencies outside it, and
@@ -927,7 +869,6 @@ jobs:
       # workspace's members are every crate under backends/spyre.
       - run: backends/spyre/scripts/ci-senlib-stub.sh
       - run: cargo fmt --manifest-path backends/spyre/Cargo.toml -- --check
-      - run: cargo fmt --manifest-path backends/cuda/Cargo.toml --all -- --check
       - run: cargo fmt --manifest-path backends/metal/Cargo.toml --all -- --check
       # backends/spyre-hw is its own workspace too, but `cargo fmt` there resolves the
       # workspace's manifests and its flex-rs path dep reaches for the in-tree senlib-rs
