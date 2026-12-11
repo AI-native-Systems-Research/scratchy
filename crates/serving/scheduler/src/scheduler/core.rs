@@ -515,25 +515,7 @@ struct GroupHashes {
     registered: usize,
 }
 
-/// ⭐ HOW MANY STEPS THE ENGINE KEEPS SCHEDULED AND NOT YET COME BACK: the step being scheduled
-/// and those still running behind it. The engine's step loops fix it, and the tracker is given it
-/// ([`SimpleBlockTracker::with_caching`]). It is at least one, the step being scheduled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StepsInFlight {
-    behind: usize,
-}
-
-impl StepsInFlight {
-    /// The step being scheduled, with up to `behind` earlier steps still running.
-    pub const fn behind(behind: usize) -> Self {
-        Self { behind }
-    }
-
-    /// The steps in flight at once, the one being scheduled included.
-    pub const fn get(self) -> usize {
-        self.behind + 1
-    }
-}
+pub use scratchy_core_common::StepsInFlight;
 
 /// One block a request registered in the prefix cache, under the step it was
 /// scheduled in (`SimpleBlockTracker::journal`).
@@ -6769,6 +6751,57 @@ mod tests {
                 "output {output}"
             );
             sched.rewind_num_computed_tokens(rid("r1"), LOOKAHEAD);
+        }
+    }
+
+    /// A lone request drafting every step while its last step still runs (async scheduling, the
+    /// pipelined path), every draft rejected, runs to its last output within its table: the step
+    /// scheduled behind the one that samples output 3 asks for 14 slots, its feeds and two slots
+    /// past them, a block past the 12 its 9 tokens, one step's drafts and its lookahead cover.
+    #[test]
+    fn the_step_behind_the_last_verify_step_fits_its_requests_table() {
+        const LOOKAHEAD: usize = 2;
+        const PROMPT: usize = 5;
+        const MAX_TOKENS: u32 = 4;
+        let cfg = SchedulerConfig {
+            max_num_batched_tokens: 256,
+            max_num_seqs: 4,
+            enable_chunked_prefill: true,
+            num_lookahead_tokens: LOOKAHEAD,
+            async_scheduling: Some(true),
+            ..Default::default()
+        };
+        let mut sched = Scheduler::with_simple_blocks(&cfg, TEST_WINDOW, 64, kbt(4));
+        let request = Request::new(
+            rid("r1"),
+            (0..PROMPT as u32).collect(),
+            SamplingParams {
+                max_tokens: Some(MAX_TOKENS),
+                ..Default::default()
+            },
+            1.0,
+            0,
+            0,
+            None,
+            sched.token_window().bound(PROMPT, Some(MAX_TOKENS), false),
+        );
+        sched.add_request(request);
+        // The steps still running, oldest first: whether each fed drafts.
+        let mut in_flight = std::collections::VecDeque::from([false]);
+        sched.schedule();
+        let mut landed = 0;
+        while landed < MAX_TOKENS {
+            sched.set_spec_token_ids(rid("r1"), vec![0; LOOKAHEAD]);
+            let step = sched.schedule();
+            if let Some(&n) = step.num_scheduled_tokens.get(&rid("r1")) {
+                in_flight.push_back(n > 1);
+            }
+            let drafted = in_flight.pop_front().expect("a step in flight lands");
+            sched.append_output_tokens(rid("r1"), &[99]);
+            if drafted {
+                sched.rewind_num_computed_tokens(rid("r1"), LOOKAHEAD);
+            }
+            landed += 1;
         }
     }
 

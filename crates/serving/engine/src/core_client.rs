@@ -8,8 +8,8 @@
 //!
 //! Port of: `vllm/v1/engine/core_client.py`
 
+pub use scratchy_core_common::STEPS_IN_FLIGHT;
 use scratchy_core_common::{EngineCoreOutputs, EngineCoreRequest, Request, RequestId};
-use scratchy_serving_scheduler::scheduler::core::StepsInFlight;
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 use scratchy_serving_transport::messages::PauseMode;
 use tracing::info;
@@ -17,11 +17,6 @@ use tracing::info;
 use crate::engine_core::{EngineCore, EngineCoreConfig, StepOutcome, StepOutputs};
 use crate::error::{EngineError, EngineResult};
 use crate::executor::{Executor, ModelRunnerOutput, Pumped, StepCarrier, drain_knock};
-
-/// ⭐ THE ENGINE'S PIPELINE DEPTH: a step is scheduled while at most one step before it still
-/// runs. Both step loops fill to it (here and the API server's), and the block tracker is given
-/// it ([`EngineCore::new`]).
-pub const STEPS_IN_FLIGHT: StepsInFlight = StepsInFlight::behind(1);
 
 // ---------------------------------------------------------------------------
 // EngineCoreClient trait

@@ -379,6 +379,32 @@ impl std::fmt::Display for RequestStatus {
 // Request
 // ---------------------------------------------------------------------------
 
+/// ⭐ HOW MANY STEPS THE ENGINE KEEPS SCHEDULED AND NOT YET COME BACK: the step being scheduled
+/// and those still running behind it. The engine's step loops fix it ([`STEPS_IN_FLIGHT`]). It is
+/// at least one, the step being scheduled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepsInFlight {
+    behind: usize,
+}
+
+impl StepsInFlight {
+    /// The step being scheduled, with up to `behind` earlier steps still running.
+    pub const fn behind(behind: usize) -> Self {
+        Self { behind }
+    }
+
+    /// The steps in flight at once, the one being scheduled included.
+    pub const fn get(self) -> usize {
+        self.behind + 1
+    }
+}
+
+/// ⭐ THE ENGINE'S PIPELINE DEPTH: a step is scheduled while at most one step before it still
+/// runs. Both step loops fill to it (the engine core client's and the API server's), the block
+/// tracker is given it, and every request's [`TokenBound`] covers the drafts its steps in flight
+/// feed ([`TokenWindow::bound`]).
+pub const STEPS_IN_FLIGHT: StepsInFlight = StepsInFlight::behind(1);
+
 /// ⭐ THE WINDOW AN ENGINE SERVES EVERY REQUEST IN: `max_model_len` tokens, by steps that allocate
 /// `num_lookahead_tokens` slots past their tokens over KV blocks of `block` tokens, the block a
 /// sealed request pads to, addressed as its backend addresses KV ([`KvAddressing`]). The scheduler
@@ -441,8 +467,10 @@ impl TokenWindow {
             .min(self.completion(num_prompt_tokens))
             .max(1);
         let tokens = num_prompt_tokens + outputs;
-        // The step that samples the last output feeds that output's input and its drafts.
-        let drafted = tokens + self.num_lookahead_tokens.saturating_sub(1);
+        // Each step in flight feeds its drafts past the history's last input: the step that
+        // samples the last output, and the one scheduled behind it before it comes back.
+        let drafted =
+            tokens + (self.num_lookahead_tokens * STEPS_IN_FLIGHT.get()).saturating_sub(1);
         let reach = if self.addressing.shares_one_write_slot() {
             drafted.max(self.max_model_len.saturating_sub(1))
         } else {
@@ -474,7 +502,9 @@ impl TokenWindow {
 ///   batch shares one write slot a running request's step covers the batch's reach, at most
 ///   `max_model_len - 1` positions; either one allocates `num_lookahead_tokens` slots past them;
 /// * a step feeds up to `num_lookahead_tokens` drafts past its last sampled token, the step that
-///   samples the last output too, so its positions end `num_lookahead_tokens - 1` past the history.
+///   samples the last output too, and each step scheduled behind one still running ([`STEPS_IN_FLIGHT`])
+///   feeds as many again: their positions end `num_lookahead_tokens * STEPS_IN_FLIGHT - 1` past
+///   the history.
 ///
 /// It travels with its request: to the engine ([`crate::EngineCoreRequest::token_bound`]), into
 /// the scheduler's [`Request`], and to the workers with the request's first step.
@@ -998,10 +1028,10 @@ mod tests {
         assert_eq!(sealed.tokens(), Bound::new(30));
         let open = TokenWindow::new(4096, 2, block).bound(10, None, false);
         assert_eq!(open.tokens(), Bound::new(4096));
-        assert_eq!(open.kv_blocks(block), Bound::new(4099_usize.div_ceil(16)));
-        // Two drafts: the last step feeds output 4's input and two drafts at positions up to 14,
-        // and allocates two slots past them, 17 slots in all.
-        let drafting = TokenWindow::new(4096, 2, block).bound(10, Some(4), false);
+        assert_eq!(open.kv_blocks(block), Bound::new(4101_usize.div_ceil(16)));
+        // Two drafts, two steps in flight: the step behind the one that samples output 2 feeds
+        // positions up to 14 and allocates two slots past them, 17 slots in all.
+        let drafting = TokenWindow::new(4096, 2, block).bound(10, Some(2), false);
         assert_eq!(drafting.kv_blocks(block), Bound::new(2));
         assert_eq!(open.sampled(), Bound::new(4086 + 2 + 1));
         assert_eq!(open.history_blocks(block), Bound::new(4096 / 16));
