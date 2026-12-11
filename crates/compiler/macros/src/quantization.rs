@@ -941,36 +941,10 @@ fn parse_compressed_tensors(
             Some(false) => Fp8ActivationScheme::Static,
             Some(true) | None => Fp8ActivationScheme::Dynamic,
         };
-        let block_size = match weights.get("block_structure") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(v) => {
-                let arr = v.as_array().ok_or(ParseError::BadField {
-                    field: "config_groups.*.weights.block_structure",
-                    reason: "must be a two-element array",
-                })?;
-                if arr.len() != 2 {
-                    return Err(ParseError::BadField {
-                        field: "config_groups.*.weights.block_structure",
-                        reason: "must have exactly two elements",
-                    });
-                }
-                let bn = arr[0].as_u64().ok_or(ParseError::BadField {
-                    field: "config_groups.*.weights.block_structure[0]",
-                    reason: "not a u64",
-                })? as u32;
-                let bk = arr[1].as_u64().ok_or(ParseError::BadField {
-                    field: "config_groups.*.weights.block_structure[1]",
-                    reason: "not a u64",
-                })? as u32;
-                if bn == 0 || bk == 0 {
-                    return Err(ParseError::BadField {
-                        field: "config_groups.*.weights.block_structure",
-                        reason: "block dimensions must be > 0",
-                    });
-                }
-                Some([bn, bk])
-            }
-        };
+        let block_size = parse_fp8_block_size(
+            weights.get("block_structure"),
+            Fp8BlockSizeField::COMPRESSED_TENSORS,
+        )?;
         return Ok(QuantMethod::Fp8 { scheme, block_size });
     }
 
@@ -1059,37 +1033,68 @@ fn parse_fp8(obj: &serde_json::Map<String, serde_json::Value>) -> Result<QuantMe
             });
         }
     };
-    let block_size = match obj.get("weight_block_size") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(v) => {
-            let arr = v.as_array().ok_or(ParseError::BadField {
-                field: "weight_block_size",
-                reason: "must be a two-element array",
-            })?;
-            if arr.len() != 2 {
-                return Err(ParseError::BadField {
-                    field: "weight_block_size",
-                    reason: "must have exactly two elements",
-                });
-            }
-            let bn = arr[0].as_u64().ok_or(ParseError::BadField {
-                field: "weight_block_size[0]",
-                reason: "not a u64",
-            })? as u32;
-            let bk = arr[1].as_u64().ok_or(ParseError::BadField {
-                field: "weight_block_size[1]",
-                reason: "not a u64",
-            })? as u32;
-            if bn == 0 || bk == 0 {
-                return Err(ParseError::BadField {
-                    field: "weight_block_size",
-                    reason: "block dimensions must be > 0",
-                });
-            }
-            Some([bn, bk])
-        }
-    };
+    let block_size = parse_fp8_block_size(obj.get("weight_block_size"), Fp8BlockSizeField::FP8)?;
     Ok(QuantMethod::Fp8 { scheme, block_size })
+}
+
+/// The config key an FP8 `[bn, bk]` block size is read from, with the
+/// names its two elements are reported under.
+struct Fp8BlockSizeField {
+    whole: &'static str,
+    bn: &'static str,
+    bk: &'static str,
+}
+
+impl Fp8BlockSizeField {
+    /// `quant_method: "fp8"`'s top-level `weight_block_size`.
+    const FP8: Self = Self {
+        whole: "weight_block_size",
+        bn: "weight_block_size[0]",
+        bk: "weight_block_size[1]",
+    };
+    /// compressed-tensors' `config_groups.*.weights.block_structure`.
+    const COMPRESSED_TENSORS: Self = Self {
+        whole: "config_groups.*.weights.block_structure",
+        bn: "config_groups.*.weights.block_structure[0]",
+        bk: "config_groups.*.weights.block_structure[1]",
+    };
+}
+
+/// Parse an FP8 blockwise-scale `[bn, bk]` array: absent or `null` is
+/// per-tensor / per-channel (`None`); otherwise two positive u64s.
+fn parse_fp8_block_size(
+    value: Option<&serde_json::Value>,
+    field: Fp8BlockSizeField,
+) -> Result<Option<[u32; 2]>, ParseError> {
+    let v = match value {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let arr = v.as_array().ok_or(ParseError::BadField {
+        field: field.whole,
+        reason: "must be a two-element array",
+    })?;
+    if arr.len() != 2 {
+        return Err(ParseError::BadField {
+            field: field.whole,
+            reason: "must have exactly two elements",
+        });
+    }
+    let bn = arr[0].as_u64().ok_or(ParseError::BadField {
+        field: field.bn,
+        reason: "not a u64",
+    })? as u32;
+    let bk = arr[1].as_u64().ok_or(ParseError::BadField {
+        field: field.bk,
+        reason: "not a u64",
+    })? as u32;
+    if bn == 0 || bk == 0 {
+        return Err(ParseError::BadField {
+            field: field.whole,
+            reason: "block dimensions must be > 0",
+        });
+    }
+    Ok(Some([bn, bk]))
 }
 
 /// Resolve the storage format of a single weight by matching its

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Standalone verification for `ir::bridge::span_overflow` — bypasses the bit-rotted
+//! Standalone verification for `ktir_superdsc::ir::bridge::span_overflow` — bypasses the bit-rotted
 //! `#[cfg(test)]` module in `lower_subtile_tape_to_superdsc.rs` (pre-existing, unrelated
 //! signature drift; `cargo test -p scratchy-subtile` fails to even compile independent of this
 //! file — confirmed via `git stash` earlier this session).
 //!
 //!   cargo run -p scratchy-subtile --features superdsc --example verify_span_overflow
 
-use ktir_superdsc::superdsc_opspec::{Df, ItDim};
-use scratchy_target_spyre::ir::bridge::span_overflow::{
+use ktir_superdsc::ir::bridge::span_overflow::{
     MAX_SPAN_BYTES, cheapest_split_clearing_span, physical_span_bytes, split_candidates_for_dim,
 };
+use ktir_superdsc::superdsc_opspec::{Df, ItDim};
 
 fn main() {
     // A realistic decode/prefill KV-cache-sized tensor (cap=4096, hd=64, fp16) is nowhere near

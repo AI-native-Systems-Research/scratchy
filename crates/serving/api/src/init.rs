@@ -21,8 +21,8 @@ use scratchy_serving_engine::gpu_budget::{MaxNumSeqsFacts, resolve_default_max_n
 use scratchy_serving_engine::spec_decode::{
     DraftBudget, DraftModelProposerConfig, MtpProposerConfig, NgramProposerConfig, ProposerConfig,
 };
+use scratchy_serving_engine::worker::{SequenceState, Worker};
 use scratchy_serving_worker::uniproc::UniProcExecutor;
-use scratchy_serving_worker::worker::{SequenceState, Worker};
 use tracing::info;
 
 use crate::chat_template::ChatTemplate;
@@ -392,7 +392,7 @@ const TEMPLATE_TURN_TERMINATORS: &[&str] = &[
 
 // Worker creation result now lives in `scratchy-serving-worker` alongside
 // the `WorkerFactory` trait and `Box<dyn Worker>`/`HfModelConfig` it names.
-use scratchy_serving_worker::worker_factory::{
+use scratchy_serving_engine::worker_factory::{
     Draft, VerifySeqs, WorkerCreationResult, linked_factory,
 };
 
@@ -410,7 +410,7 @@ fn create_worker(
     model_path: String,
     block_size: KvBlockTokens,
 ) -> Result<WorkerCreationResult> {
-    use scratchy_serving_worker::worker_factory::WorkerCreateConfig;
+    use scratchy_serving_engine::worker_factory::WorkerCreateConfig;
 
     let is_pooling = config.runner == "pooling";
 
@@ -692,7 +692,7 @@ fn draft_head(
     spec: &str,
 ) -> Result<Option<scratchy_forward_compiler::HeadRegistration>> {
     let draft_dir =
-        scratchy_serving_worker::worker_factory::resolve_model_path(spec, None, &config.hub)
+        scratchy_serving_engine::worker_factory::resolve_model_path(spec, None, &config.hub)
             .with_context(|| format!("resolving draft model path {spec:?}"))?;
     let draft_cfg = HfModelConfig::from_dir(&draft_dir)
         .with_context(|| format!("reading draft config.json at {draft_dir:?}"))?;
@@ -767,7 +767,7 @@ fn resolve_speculative_decoding(config: &VllmConfig) -> Result<Speculation> {
 fn target_head(
     config: &VllmConfig,
 ) -> Result<Option<(scratchy_forward_compiler::HeadRegistration, Draft)>> {
-    let target_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
+    let target_dir = scratchy_serving_engine::worker_factory::resolve_model_path(
         &config.model,
         None,
         &config.hub,
@@ -835,7 +835,7 @@ fn published_head(
     repo: String,
 ) -> Option<(scratchy_forward_compiler::HeadRegistration, Draft)> {
     let published =
-        scratchy_serving_worker::worker_factory::resolve_model_path(&repo, None, &config.hub);
+        scratchy_serving_engine::worker_factory::resolve_model_path(&repo, None, &config.hub);
     match published {
         Ok(_) => Some((head, Draft::Checkpoint(repo))),
         Err(e) => {
@@ -866,13 +866,13 @@ fn published_head(
 /// HF download path — so a misconfigured draft URL surfaces here, not
 /// halfway through model load.
 fn validate_target_draft_pair(config: &VllmConfig, draft_spec: &str) -> Result<()> {
-    let target_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
+    let target_dir = scratchy_serving_engine::worker_factory::resolve_model_path(
         &config.model,
         config.gguf_file.as_deref(),
         &config.hub,
     )
     .with_context(|| format!("resolving target model path {:?}", config.model))?;
-    let draft_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
+    let draft_dir = scratchy_serving_engine::worker_factory::resolve_model_path(
         draft_spec,
         None, // draft never uses target's --gguf-file
         &config.hub,
@@ -1321,7 +1321,7 @@ fn initialize_core(
     // the same cached path (cheap). Returns `None` for `.gguf` sources
     // (no sibling tokenizer.json) — that path falls through to the
     // worker's `take_preloaded_tokenizer`.
-    let prefetched_model_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
+    let prefetched_model_dir = scratchy_serving_engine::worker_factory::resolve_model_path(
         &model_path,
         config.gguf_file.as_deref(),
         &config.hub,

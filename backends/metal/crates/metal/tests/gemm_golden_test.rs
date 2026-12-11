@@ -18,7 +18,7 @@ use scratchy_target_metal::interpreter::metal::__re::ComputePipelineState;
 use scratchy_target_metal::interpreter::metal::pipelines::{GemmBody, gemm_pipeline};
 use scratchy_target_metal::interpreter::metal::{GemmDims, MetalDtype, SpecializedPipelines};
 use scratchy_target_metal::specialized_pipeline_cache::{PipelineKey, SpecializedPipelineCache};
-use scratchy_target_metal::targets::is_nax_capable;
+use scratchy_target_metal::tape::targets::is_nax_capable;
 
 const SHAPES: &[(usize, usize, usize)] = &[
     (64, 2048, 2048),  // TinyLlama Q/K/V/O K-side

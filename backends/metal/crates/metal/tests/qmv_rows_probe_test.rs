@@ -206,7 +206,7 @@ fn qmv_wide_against_small_m_twin_by_bucket() {
         eprintln!("skipping: no Metal device");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
         eprintln!("skipping: no NAX matrix unit");
         return;
     }
@@ -336,7 +336,7 @@ fn norm_folded_into_its_readers_on_a_chip_emulated_by_width() {
         eprintln!("skipping: no Metal device");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
         eprintln!("skipping: no NAX matrix unit");
         return;
     }
@@ -528,7 +528,7 @@ fn narrow_projection_at_verify_buckets() {
         eprintln!("skipping: no Metal device");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
         eprintln!("skipping: no NAX matrix unit");
         return;
     }

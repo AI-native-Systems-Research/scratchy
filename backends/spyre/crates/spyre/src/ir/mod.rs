@@ -3,17 +3,20 @@
 //! module (a function from one island's type to the next's). The naming is the invariant:
 //!
 //! ```text
-//!   island::subtile_tape   (SubtileTape  — pre-existing, shared with the cuda megakernel pipeline)
+//!   scratchy_subtile::subtile_tape      (SubtileTape — shared with the cuda megakernel pipeline)
 //!         │
-//!         ▼  bridge::subtile_tape_tile_op   (node_to_tile_ops — PURE SYNTAX, see its doc)
-//!   island::tile_op         (TileOp — "what to compute, at what shape")
+//!         ▼  bridge::subtile_tape_tile_op                (node_to_tile_ops — PURE SYNTAX)
+//!   ktir_superdsc::ir::island::tile_op   (TileOp — "what to compute, at what shape")
 //!         │
-//!         ▼  bridge::tile_op_tiled_op        (the tiler — core-split + LX-fit time-tiling)
-//!   island::tiled_op        (TiledOp — a concrete schedule: WorkPlan + optional TimeTile)
+//!         ▼  ktir_superdsc::ir::bridge::tile_op_tiled_op (the tiler — core-split + time-tiling)
+//!   ktir_superdsc::ir::island::tiled_op  (TiledOp — WorkPlan + optional TimeTile)
 //!         │
-//!         ▼  bridge::tiled_op_sdsc_op        (decomposition INTO concrete device ops)
-//!   island::sdsc_op         (OpSpec/EmittedOp — pre-existing, the wire format)
+//!         ▼  ktir_superdsc::ir::bridge::tiled_op_sdsc_op (decomposition INTO concrete ops)
+//!   ktir_superdsc::superdsc_opspec       (OpSpec/EmittedOp — the wire format)
 //! ```
+//!
+//! Only `bridge::subtile_tape_tile_op` lives in this crate, because its input is a `SubtileTape`
+//! node; every other island and bridge is named at its own home.
 //!
 //! Two rules this structure exists to enforce (both learned the hard way this session):
 //!
@@ -32,12 +35,5 @@
 //!    composite `TileOp`), and decomposition into concrete ops happens AFTER, informed by that
 //!    schedule. Decomposing before tiling would make each piece guess at a schedule the whole
 //!    computation hasn't settled on yet.
-//!
-//! `island::subtile_tape` and `island::sdsc_op` are THIN RE-EXPORT SHIMS pointing at their real,
-//! pre-existing definitions (`scratchy_subtile::subtile_tape`, `ktir_superdsc::superdsc_opspec`/
-//! `crate::lower_subtile_tape_to_superdsc::EmittedOp`) — those types are NOT owned by this tree and are
-//! shared with code outside it (the cuda megakernel pipeline reads `SubtileTape` directly). Only
-//! `island::tile_op` and `island::tiled_op` are new types that live here for real.
 
 pub mod bridge;
-pub mod island;

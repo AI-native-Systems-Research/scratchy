@@ -16,7 +16,7 @@
 //! 31-entry argument-table bind cap.
 
 #[cfg(test)]
-use crate::interpreter::metal::lowered::IntoBaked;
+use crate::tape::lowered::IntoBaked;
 use std::sync::Arc;
 
 use crate::interpreter::metal::__re::{
@@ -26,17 +26,17 @@ use ::objc2::rc::Retained;
 use ::objc2::runtime::ProtocolObject;
 
 use super::bucket::{BakedBuckets, Buckets, Picked};
-use super::ids::LayerId;
-use super::lowered::{
-    Binding, Fence, KernelId, LoweredCommand, LoweredMetalTape, StepKernel, TapeCommand,
-    WeightTensor,
-};
 use super::pipelines::{PipelineLookupError, SpecializedPipelines};
 use super::runtime::RuntimeBindings;
 use crate::MetalAllocator;
 use crate::sparse_arena::SparseBuffer;
+use crate::tape::ids::LayerId;
 use crate::tape::ids::SourceIx;
 use crate::tape::lowered::ModelSources;
+use crate::tape::lowered::{
+    Binding, Fence, KernelId, LoweredCommand, LoweredMetalTape, StepKernel, TapeCommand,
+    WeightTensor,
+};
 use crate::tape::lowered::{PerScratch, ScratchKind};
 #[cfg(feature = "forward-telemetry")]
 use scratchy_core_common::forward_telemetry::{
@@ -416,10 +416,10 @@ pub enum BucketStep {
         /// `direct_dispatch`. When `Some`, the runtime rewrites
         /// `threadgroups.{axis}` proportionally with actual
         /// `num_tokens` (see
-        /// [`crate::interpreter::metal::lowered::MScaling`]),
+        /// [`crate::tape::lowered::MScaling`]),
         /// shrinking the grid to the actual M instead of paying
         /// the `bucket_m`-shaped over-dispatch cost.
-        direct_m_scaling: Vec<Option<super::lowered::MScaling>>,
+        direct_m_scaling: Vec<Option<crate::tape::lowered::MScaling>>,
         /// Per-sub-dispatch fence (hazard class), sourced from the
         /// compile-time DAG hazard analysis in `LoweredMetalTape`.
         /// Consumed by the MTL4 path via `Mtl4Step.barrier_before`.
@@ -432,7 +432,7 @@ pub enum BucketStep {
         /// fallback pair so the cheap M=1 slice fires for
         /// single-seq forwards and the full M=bucket_m fallback
         /// fires for multi-seq batched/mixed forwards.
-        runtime_gate: Vec<Option<super::lowered::RuntimeGate>>,
+        runtime_gate: Vec<Option<crate::tape::lowered::RuntimeGate>>,
     },
 }
 
@@ -1666,9 +1666,9 @@ fn bake_bucket<W: CanonicalParams>(
                 // step's live rows, so a step of fewer rows than the bucket runs only its chunks.
                 // A tiled GEMM's grid stays the bucket's.
                 let gemv_scaling = (shape.threadgroups.1 > 1 && pipeline_is_gemv(&shape, dims))
-                    .then_some(super::lowered::MScaling {
-                        axis: super::lowered::MScaleAxis::Y,
-                        bucket_m: super::ids::BucketM(dims.m),
+                    .then_some(crate::tape::lowered::MScaling {
+                        axis: crate::tape::lowered::MScaleAxis::Y,
+                        bucket_m: crate::tape::ids::BucketM(dims.m),
                         set_axis: None,
                     });
                 (pipeline, bindings_for_cmd, dispatch_for_cmd, gemv_scaling)
@@ -1934,7 +1934,7 @@ fn resolve_bindings(
 /// the compaction. The pair is exhaustive by construction: a decode step that ran neither left
 /// the logits slot's stale contents for the argmax, and every row froze on its first token
 /// (issue #361).
-pub fn gate_matches(gate: Option<super::lowered::RuntimeGate>, step: StepFacts) -> bool {
+pub fn gate_matches(gate: Option<crate::tape::lowered::RuntimeGate>, step: StepFacts) -> bool {
     let StepFacts {
         num_tokens,
         num_seqs,
@@ -1948,33 +1948,35 @@ pub fn gate_matches(gate: Option<super::lowered::RuntimeGate>, step: StepFacts) 
     let decode_step = num_tokens == num_seqs;
     match gate {
         None => true,
-        Some(super::lowered::RuntimeGate::UnlessEveryRowSampled) => sampled_rows.get() < num_tokens,
-        Some(super::lowered::RuntimeGate::OnlyIfEveryRowSampled) => {
+        Some(crate::tape::lowered::RuntimeGate::UnlessEveryRowSampled) => {
+            sampled_rows.get() < num_tokens
+        }
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfEveryRowSampled) => {
             sampled_rows.get() >= num_tokens
         }
-        Some(super::lowered::RuntimeGate::OnlyIfDecodeStep) => decode_step,
-        Some(super::lowered::RuntimeGate::UnlessDecodeStep) => !decode_step,
-        Some(super::lowered::RuntimeGate::OnlyIfSmallMTokens) => {
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfDecodeStep) => decode_step,
+        Some(crate::tape::lowered::RuntimeGate::UnlessDecodeStep) => !decode_step,
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfSmallMTokens) => {
             crate::quantized::SMALL_M_TOKENS.contains(&num_tokens)
         }
-        Some(super::lowered::RuntimeGate::UnlessSmallMTokens) => {
+        Some(crate::tape::lowered::RuntimeGate::UnlessSmallMTokens) => {
             !crate::quantized::SMALL_M_TOKENS.contains(&num_tokens)
         }
-        Some(super::lowered::RuntimeGate::OnlyIfOneSequence) => num_seqs == 1,
-        Some(super::lowered::RuntimeGate::UnlessOneSequence) => num_seqs > 1,
-        Some(super::lowered::RuntimeGate::OnlyIfUnrotatedBlocks) => unrotated_blocks,
-        Some(super::lowered::RuntimeGate::UnlessUnrotatedBlocks) => !unrotated_blocks,
-        Some(super::lowered::RuntimeGate::OnlyIfPlainGdn) => gdn_plain,
-        Some(super::lowered::RuntimeGate::UnlessPlainGdn) => !gdn_plain,
-        Some(super::lowered::RuntimeGate::OnlyIfPlainGdnRows) => gdn_plain_rows,
-        Some(super::lowered::RuntimeGate::OnlyIfLaneRows) => lane_rows,
-        Some(super::lowered::RuntimeGate::UnlessLaneRows) => !lane_rows,
-        Some(super::lowered::RuntimeGate::OnlyIfDraftCycle) => draft_cycle,
-        Some(super::lowered::RuntimeGate::UnlessDraftCycle) => !draft_cycle,
-        Some(super::lowered::RuntimeGate::All(gates)) => {
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfOneSequence) => num_seqs == 1,
+        Some(crate::tape::lowered::RuntimeGate::UnlessOneSequence) => num_seqs > 1,
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfUnrotatedBlocks) => unrotated_blocks,
+        Some(crate::tape::lowered::RuntimeGate::UnlessUnrotatedBlocks) => !unrotated_blocks,
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfPlainGdn) => gdn_plain,
+        Some(crate::tape::lowered::RuntimeGate::UnlessPlainGdn) => !gdn_plain,
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfPlainGdnRows) => gdn_plain_rows,
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfLaneRows) => lane_rows,
+        Some(crate::tape::lowered::RuntimeGate::UnlessLaneRows) => !lane_rows,
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfDraftCycle) => draft_cycle,
+        Some(crate::tape::lowered::RuntimeGate::UnlessDraftCycle) => !draft_cycle,
+        Some(crate::tape::lowered::RuntimeGate::All(gates)) => {
             gates.iter().all(|g| gate_matches(Some(*g), step))
         }
-        Some(super::lowered::RuntimeGate::Any(gates)) => {
+        Some(crate::tape::lowered::RuntimeGate::Any(gates)) => {
             gates.iter().any(|g| gate_matches(Some(*g), step))
         }
     }
@@ -2016,33 +2018,36 @@ pub struct StepFacts {
 /// `set_axis`, if any, is then SET to the live count it names.
 fn scale_tg_for_num_tokens(
     mut tg: MTLSize,
-    scaling: Option<super::lowered::MScaling>,
+    scaling: Option<crate::tape::lowered::MScaling>,
     step: StepFacts,
 ) -> MTLSize {
     let Some(s) = scaling else {
         return tg;
     };
     let slot = match s.axis {
-        super::lowered::MScaleAxis::X => &mut tg.width,
-        super::lowered::MScaleAxis::Y => &mut tg.height,
-        super::lowered::MScaleAxis::Z => &mut tg.depth,
+        crate::tape::lowered::MScaleAxis::X => &mut tg.width,
+        crate::tape::lowered::MScaleAxis::Y => &mut tg.height,
+        crate::tape::lowered::MScaleAxis::Z => &mut tg.depth,
     };
     // new = ceil(baseline * n / bucket_m), n capped at the bucket so an
     // accidental num_tokens > bucket_m can't grow the grid past what was
     // baked — the count the logits buffer's rows are sized by too.
     let live = u64::from(step.num_tokens.max(1));
-    *slot = super::lowered::scaled_groups(*slot as u64, live, u64::from(s.bucket_m.get())) as usize;
+    *slot = crate::tape::lowered::scaled_groups(*slot as u64, live, u64::from(s.bucket_m.get()))
+        as usize;
     // `set_axis`: SET (not scale) the chosen axis to the live count (`SetAxis`).
     let set = match s.set_axis {
-        Some(super::lowered::SetAxis::Seqs(axis)) => Some((axis, step.num_seqs)),
-        Some(super::lowered::SetAxis::SampledRows(axis)) => Some((axis, step.sampled_rows.get())),
+        Some(crate::tape::lowered::SetAxis::Seqs(axis)) => Some((axis, step.num_seqs)),
+        Some(crate::tape::lowered::SetAxis::SampledRows(axis)) => {
+            Some((axis, step.sampled_rows.get()))
+        }
         None => None,
     };
     if let Some((axis, count)) = set {
         let slot = match axis {
-            super::lowered::MScaleAxis::X => &mut tg.width,
-            super::lowered::MScaleAxis::Y => &mut tg.height,
-            super::lowered::MScaleAxis::Z => &mut tg.depth,
+            crate::tape::lowered::MScaleAxis::X => &mut tg.width,
+            crate::tape::lowered::MScaleAxis::Y => &mut tg.height,
+            crate::tape::lowered::MScaleAxis::Z => &mut tg.depth,
         };
         *slot = count.max(1) as usize;
     }
@@ -2051,7 +2056,10 @@ fn scale_tg_for_num_tokens(
 
 /// Whether a dense GEMM of `dims` played at `shape` is the chunked GEMV (`gemm_pipeline`): its
 /// threadgroups of 256 threads, its grid's height its chunks of rows.
-fn pipeline_is_gemv(shape: &super::lowered::DispatchShape, dims: super::lowered::GemmDims) -> bool {
+fn pipeline_is_gemv(
+    shape: &crate::tape::lowered::DispatchShape,
+    dims: crate::tape::lowered::GemmDims,
+) -> bool {
     dims.m <= super::pipelines::GEMV_MAX_ROWS && shape.threads_per_threadgroup == (256, 1, 1)
 }
 
@@ -2082,15 +2090,15 @@ fn same_pipeline(a: &ComputePipelineState, b: &ComputePipelineState) -> bool {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::interpreter::metal::lowered::{
+    use crate::interpreter::metal::test_support::{empty_runtime, zeroed_f16};
+    use crate::specialized_pipeline_cache::{ConstantValue, SpecializedPipelineCache};
+    use crate::tape::constants::TapeVariant;
+    use crate::tape::lowered::{
         Binding, DispatchShape, GatedCommand, LoweredCommand, RuntimeBindingKind, RuntimeGate,
         SourceRef, WeightTensor,
     };
-    use crate::specialized_pipeline_cache::{ConstantValue, SpecializedPipelineCache};
-    use crate::tape::constants::TapeVariant;
     use scratchy_ir::CanonicalParams;
     use scratchy_layers::{Linear, LinearLayer, RmsNorm};
-    use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
     use std::sync::Arc;
 
     /// The test tapes' variant: `TestWeights`' block capacity.
@@ -2107,7 +2115,7 @@ mod tests {
     /// conv, which a plain one leaves to the one-command decode.
     #[test]
     fn step_gates_follow_the_step() {
-        use super::super::lowered::RuntimeGate::{
+        use crate::tape::lowered::RuntimeGate::{
             All, Any, OnlyIfDecodeStep, OnlyIfOneSequence, OnlyIfPlainGdn, OnlyIfUnrotatedBlocks,
             UnlessDecodeStep, UnlessOneSequence, UnlessPlainGdn, UnlessUnrotatedBlocks,
         };
@@ -2173,7 +2181,7 @@ mod tests {
             };
             assert_eq!(
                 gate_matches(
-                    Some(super::super::lowered::RuntimeGate::OnlyIfPlainGdnRows),
+                    Some(crate::tape::lowered::RuntimeGate::OnlyIfPlainGdnRows),
                     s
                 ),
                 gdn_plain_rows
@@ -2197,7 +2205,7 @@ mod tests {
         // `bucket_m ≥ vector_limit`) ran no lm_head at all — the argmax re-read
         // the logits slot's stale contents and every row froze on its first
         // token.
-        use super::super::lowered::RuntimeGate::{OnlyIfEveryRowSampled, UnlessEveryRowSampled};
+        use crate::tape::lowered::RuntimeGate::{OnlyIfEveryRowSampled, UnlessEveryRowSampled};
         let lm_head = |tokens, seqs, sampled| {
             let s = StepFacts {
                 sampled_rows: crate::tape::ids::SampledRowCount(sampled),
@@ -2410,87 +2418,18 @@ mod tests {
         let mut allocator = MetalAllocator::new(device);
 
         // RmsNorm weight: [Q_SIZE] f16 = 4 KB.
-        let rmsnorm_bytes = vec![0u8; TestWeights::Q_SIZE * 2];
-        let rmsnorm_ptr = unsafe {
-            allocator
-                .alloc_and_copy_host(rmsnorm_bytes.as_ptr(), rmsnorm_bytes.len())
-                .expect("rmsnorm tensor")
-        };
-        let rmsnorm_tensor =
-            unsafe { GpuTensor::new(rmsnorm_ptr, &[TestWeights::Q_SIZE], DType::F16) };
+        let rmsnorm_tensor = zeroed_f16(&mut allocator, &[TestWeights::Q_SIZE]);
 
         // LinearLayer weight: [Q_SIZE, Q_SIZE] f16 = ~8 MB. Sized to
         // the largest TinyLlama-class projection so the dense-GEMM dim
         // checks pass.
-        let linear_bytes = vec![0u8; TestWeights::Q_SIZE * TestWeights::Q_SIZE * 2];
-        let linear_ptr = unsafe {
-            allocator
-                .alloc_and_copy_host(linear_bytes.as_ptr(), linear_bytes.len())
-                .expect("linear tensor")
-        };
-        let linear_tensor = unsafe {
-            GpuTensor::new(
-                linear_ptr,
-                &[TestWeights::Q_SIZE, TestWeights::Q_SIZE],
-                DType::F16,
-            )
-        };
+        let linear_tensor = zeroed_f16(&mut allocator, &[TestWeights::Q_SIZE, TestWeights::Q_SIZE]);
 
         let weights = Arc::new(TestWeights {
             rmsnorm_layer: RmsNorm::new(rmsnorm_tensor, 1e-5),
             linear_layer: LinearLayer::Dense(Linear::new(linear_tensor, None)),
         });
         (weights, Arc::new(allocator))
-    }
-
-    fn alloc_buffer(device: &Device, bytes: u64) -> Buffer {
-        device
-            .newBufferWithLength_options(
-                bytes.max(1) as usize,
-                MTLResourceOptions::StorageModeShared,
-            )
-            .expect("newBufferWithLength_options returned nil")
-    }
-
-    fn empty_runtime(device: &Device, num_layers: usize) -> RuntimeBindings {
-        RuntimeBindings {
-            input_ids: alloc_buffer(device, 16),
-            positions: alloc_buffer(device, 16),
-            slot_mappings: vec![alloc_buffer(device, 16)],
-            cu_seqlens_q: alloc_buffer(device, 16),
-            seq_used_k: alloc_buffer(device, 16),
-            span_ids: alloc_buffer(device, 16),
-            block_tables: vec![alloc_buffer(device, 16)],
-            layer_to_group: Vec::new(),
-            kv_cache_k: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            kv_cache_v: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            block_unrotated_flags: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            int8: None,
-            num_tokens_u32: alloc_buffer(device, 4),
-            num_sample_rows_u32: alloc_buffer(device, 4),
-            sample_indices: alloc_buffer(device, 16),
-            gdn_state_conv: ::std::vec::Vec::new(),
-            gdn_state_ssm: ::std::vec::Vec::new(),
-            gdn_lanes_conv: ::std::vec::Vec::new(),
-            gdn_lanes_ssm: ::std::vec::Vec::new(),
-            gdn_state_indices: alloc_buffer(device, 16),
-            gdn_is_fresh: alloc_buffer(device, 16),
-            vision_rope_freqs: alloc_buffer(device, 16),
-            pixels: alloc_buffer(device, 16),
-            vision_pos_embeds: alloc_buffer(device, 16),
-            target_hidden: alloc_buffer(device, 16),
-            mm_embeds: alloc_buffer(device, 16),
-            mm_dst_rows: alloc_buffer(device, 16),
-            mrope_cos_sin: alloc_buffer(device, 16),
-            vision_cu_seqlens_full: alloc_buffer(device, 16),
-            vision_cu_seqlens_window: alloc_buffer(device, 16),
-            vision_window_index: alloc_buffer(device, 16),
-            vision_reverse_indices: alloc_buffer(device, 16),
-            vision_position_ids: alloc_buffer(device, 16),
-            draft_capture: alloc_buffer(device, 16),
-            draft: None,
-            written: Default::default(),
-        }
     }
 
     /// The test weights' RMSNorm constants at `bucket_m` rows.
@@ -2520,7 +2459,7 @@ mod tests {
                 threads_per_threadgroup: (crate::tape::kernel_constants::NORM_THREADS, 1, 1),
                 m_scaling: None,
             },
-            bindings: crate::interpreter::metal::lowered::baked(vec![
+            bindings: crate::tape::lowered::baked(vec![
                 Binding::ArenaSlot {
                     slot: 0,
                     binding_index: 0,
@@ -2547,7 +2486,7 @@ mod tests {
                 threads_per_threadgroup: (crate::tape::kernel_constants::NORM_THREADS, 1, 1),
                 m_scaling: None,
             },
-            bindings: crate::interpreter::metal::lowered::baked(vec![
+            bindings: crate::tape::lowered::baked(vec![
                 Binding::ArenaSlot {
                     slot: 0,
                     binding_index: 0,
@@ -2571,7 +2510,7 @@ mod tests {
         LoweredMetalTape {
             bucket_m,
             num_arena_slots: 2,
-            commands: crate::interpreter::metal::lowered::baked_commands(vec![
+            commands: crate::tape::lowered::baked_commands(vec![
                 rmsnorm.into(),
                 rmsnorm.into(),
                 fused_add_rmsnorm.into(),
@@ -2935,7 +2874,7 @@ mod tests {
             kernel: KernelId::AttentionViaCache,
             library: "attention",
             function: "attention_via_cache_v2_f16_specialized",
-            constants: crate::interpreter::metal::lowered::baked(vec![
+            constants: crate::tape::lowered::baked(vec![
                 ConstantValue::uint(0, TestWeights::HEAD_DIM),
                 ConstantValue::uint(1, TestWeights::NUM_Q_HEADS),
                 ConstantValue::uint(2, TestWeights::NUM_KV_HEADS),
@@ -2948,7 +2887,7 @@ mod tests {
                 threads_per_threadgroup: (TestWeights::HEAD_DIM, 1, 1),
                 m_scaling: None,
             },
-            bindings: crate::interpreter::metal::lowered::baked(vec![
+            bindings: crate::tape::lowered::baked(vec![
                 Binding::ArenaSlot {
                     slot: 0,
                     binding_index: 0,
@@ -2963,19 +2902,19 @@ mod tests {
                 },
                 Binding::Runtime {
                     kind: RuntimeBindingKind::BlockTable {
-                        layer: crate::interpreter::metal::ids::LayerId(0),
+                        layer: crate::tape::ids::LayerId(0),
                     },
                     binding_index: 3,
                 },
                 Binding::Runtime {
                     kind: RuntimeBindingKind::KvCacheK {
-                        layer: crate::interpreter::metal::ids::LayerId(0),
+                        layer: crate::tape::ids::LayerId(0),
                     },
                     binding_index: 4,
                 },
                 Binding::Runtime {
                     kind: RuntimeBindingKind::KvCacheV {
-                        layer: crate::interpreter::metal::ids::LayerId(0),
+                        layer: crate::tape::ids::LayerId(0),
                     },
                     binding_index: 5,
                 },
@@ -2984,8 +2923,7 @@ mod tests {
         let tape = LoweredMetalTape {
             bucket_m: 1,
             num_arena_slots: 2,
-            commands: crate::interpreter::metal::lowered::baked_commands(vec![attn.into()])
-                .expect("commands"),
+            commands: crate::tape::lowered::baked_commands(vec![attn.into()]).expect("commands"),
             splitk_scratch_bytes: 0,
             moe_scratch_bytes: 0,
             decode_partials: crate::tape::lowered::DecodePartials::default(),
@@ -3028,7 +2966,7 @@ mod tests {
     /// over arena slots `(0, 1)` for (out, in) and a `LinearLayer` weight, as the lowering pass
     /// builds one.
     fn build_gemm_command(bucket_m: u32, n: u32, k: u32) -> TapeCommand {
-        use crate::interpreter::metal::lowered::{Activation, Gemm, GemmDims, GemmWeight};
+        use crate::tape::lowered::{Activation, Gemm, GemmDims, GemmWeight};
         TapeCommand::Gemm(Gemm {
             dims: GemmDims { m: bucket_m, n, k },
             weight: GemmWeight {
@@ -3054,8 +2992,7 @@ mod tests {
         let tape = LoweredMetalTape {
             bucket_m: 1,
             num_arena_slots: 2,
-            commands: crate::interpreter::metal::lowered::baked_commands(commands)
-                .expect("commands"),
+            commands: crate::tape::lowered::baked_commands(commands).expect("commands"),
             splitk_scratch_bytes: 0,
             moe_scratch_bytes: 0,
             decode_partials: crate::tape::lowered::DecodePartials::default(),
@@ -3166,7 +3103,7 @@ mod tests {
                 threads_per_threadgroup: (crate::tape::kernel_constants::NORM_THREADS, 1, 1),
                 m_scaling: None,
             },
-            bindings: crate::interpreter::metal::lowered::baked(vec![
+            bindings: crate::tape::lowered::baked(vec![
                 Binding::ArenaSlot {
                     slot: 0,
                     binding_index: 0,
@@ -3220,7 +3157,7 @@ mod tests {
         let tape = LoweredMetalTape {
             bucket_m: 1,
             num_arena_slots: 2,
-            commands: crate::interpreter::metal::lowered::baked_commands(vec![
+            commands: crate::tape::lowered::baked_commands(vec![
                 rmsnorm_pre.into(),
                 build_gemm_command(1, 2048, 2048).into(),
                 rmsnorm_post.into(),

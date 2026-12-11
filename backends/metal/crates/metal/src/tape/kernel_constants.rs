@@ -661,7 +661,7 @@ pub const AFFINE_PLANE_ROW_BYTES: usize = 32;
 pub const AFFINE_CODES_PLANES_SLOT: ConstSlot = ConstSlot(24);
 
 impl AffineCodes {
-    pub fn of(profile: Option<&crate::targets::MetalTargetProfile>, bits: u32) -> Self {
+    pub fn of(profile: Option<&crate::tape::targets::MetalTargetProfile>, bits: u32) -> Self {
         AffineCodesTarget::of(profile).for_bits(bits)
     }
 
@@ -724,7 +724,7 @@ pub struct AffineCodesTarget {
 }
 
 impl AffineCodesTarget {
-    pub fn of(profile: Option<&crate::targets::MetalTargetProfile>) -> Self {
+    pub fn of(profile: Option<&crate::tape::targets::MetalTargetProfile>) -> Self {
         Self {
             offset8_b4: profile.is_some_and(|t| {
                 crate::tape::lowered::GenClass::of(t.generation).stores_affine_b4_offset8()
