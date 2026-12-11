@@ -137,7 +137,7 @@ const BUNDLE: CudaWeight = CudaWeight::GdnBundle {
 /// A tape that declares `weight_bytes` and nothing else the table checks read.
 fn tape(weight_bytes: &'static [u64]) -> CudaTape {
     let span = ArenaSpan {
-        offset: ArenaOffset(0),
+        offset: ArenaOffset::new(0),
         bytes: 0,
     };
     CudaTape {

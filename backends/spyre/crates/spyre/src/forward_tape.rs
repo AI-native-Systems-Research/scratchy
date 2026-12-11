@@ -487,7 +487,7 @@ pub fn fill_card(table: &dyn CardTable, dst: &mut [u8], row: &mut Vec<crate::sen
         table.sen_row(r, row);
         for (c0, n, e0) in stick_runs(layout, r) {
             for (d, s) in words[e0..e0 + n].iter_mut().zip(&row[c0..c0 + n]) {
-                *d = s.0.to_le_bytes();
+                *d = s.get().to_le_bytes();
             }
         }
     }
@@ -783,12 +783,12 @@ impl ForwardShape {
 /// [`host_tape`]: scratchy_subtile::host_tape
 pub fn operands(steps: &[ForwardStep]) -> impl Iterator<Item = Operand> + '_ {
     steps.iter().map(|s| match s.kernel {
-        ForwardKernel::Decode => Operand::resident(TensorId(0)),
+        ForwardKernel::Decode => Operand::resident(TensorId::new(0)),
         _ => Operand {
             // Every forward operand is an `Act`, so the neutral `TensorId` handle is exactly
             // its tid — no synthetic (which would not be distinguishable by tid alone) ever
             // reaches the host.
-            tensor: TensorId(s.tensor.tid()),
+            tensor: TensorId::new(s.tensor.tid()),
             transfer: Transfer::ToDevice,
         },
     })
@@ -801,13 +801,13 @@ pub fn tape_steps<'a>(
 ) -> impl Iterator<Item = Step<'a>> + 'a {
     steps.iter().enumerate().map(move |(i, s)| match s.kernel {
         ForwardKernel::Decode => Step {
-            kernel: KernelId(i as u32),
+            kernel: KernelId::new(i as u32),
             site: Site::Device,
             inputs: &[],
             outputs: &[],
         },
         _ => Step {
-            kernel: KernelId(i as u32),
+            kernel: KernelId::new(i as u32),
             site: Site::Host,
             inputs: &[],
             outputs: &ops[i..i + 1],
@@ -823,7 +823,7 @@ mod tests {
     /// borrow it (a literal in place is a dropped temporary).
     const KIND: crate::wiring::RotaryKind = crate::wiring::RotaryKind::Default {
         head_dim: 64,
-        theta_bits: 1_232_348_160, // f32::to_bits(1e6), spelled as bits: const-evaluable.
+        theta: crate::wiring::RopeTheta::try_new(1e6).expect("1e6 is a rope base"),
     };
 
     /// A granite-shaped step: 4 pages of 4 slots, 2 kv heads, a 3-row bundle walking every block.
@@ -1050,11 +1050,11 @@ mod tests {
         // proportional head whose pairs past its rotated dims pass through.
         const WIDE: crate::wiring::RotaryKind = crate::wiring::RotaryKind::Default {
             head_dim: 384,
-            theta_bits: 1_232_348_160,
+            theta: crate::wiring::RopeTheta::try_new(1e6).expect("1e6 is a rope base"),
         };
         const PROPORTIONAL: crate::wiring::RotaryKind = crate::wiring::RotaryKind::Proportional {
             head_dim: 512,
-            theta_bits: 1_232_348_160,
+            theta: crate::wiring::RopeTheta::try_new(1e6).expect("1e6 is a rope base"),
             rotated: 128,
         };
         for (rows, stick_major) in [(1usize, true), (3, true), (4, true), (3, false)] {

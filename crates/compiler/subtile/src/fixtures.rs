@@ -428,7 +428,7 @@ pub fn routed_block(hidden: u32, inter: u32, experts: u32, k: u32) -> LoweringIn
             op(
                 SubOp::ExpertCombine {
                     hidden,
-                    shared: SharedExpertBound(None),
+                    shared: SharedExpertBound::new(None),
                 },
                 vec![Op(10), Op(4)],
             ),

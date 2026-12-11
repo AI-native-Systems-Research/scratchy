@@ -1992,7 +1992,7 @@ mod tests {
         let (_, _, per_module) = optiq_per_module();
         let program = Program::default();
         let look = |role: &str, idx: Option<u64>| {
-            lookup_widths(&program, &per_module, role, idx.map(UnrollIndex))
+            lookup_widths(&program, &per_module, role, idx.map(UnrollIndex::new))
         };
         // Same weight-role, different numbered layers → different bits.
         assert_eq!(look("self_attn.q_proj", Some(0)), Some((8, 64)));
@@ -2043,7 +2043,7 @@ mod tests {
                 &program,
                 &per_module,
                 "self_attn.q_proj_global",
-                Some(UnrollIndex(0))
+                Some(UnrollIndex::new(0))
             ),
             Some((8, 64)),
             "renamed DSL role must match the on-disk per-module key"
@@ -2106,7 +2106,13 @@ mod tests {
         let (method, program) = (method_of(NEMOTRON_SUPER_OPTIQ_SLICE), nemotron_program());
         let relu2 = ExpertBody::Ungated(UngatedAct::Relu2);
         let at = |prefix: &str, layer: u64| {
-            affine_moe_expert_bits(&program, &method, prefix, Some(UnrollIndex(layer)), relu2)
+            affine_moe_expert_bits(
+                &program,
+                &method,
+                prefix,
+                Some(UnrollIndex::new(layer)),
+                relu2,
+            )
         };
         for prefix in ["moe", "backbone.layers.0.mixer"] {
             assert_eq!(at(prefix, 8), Some(ExpertBits::Ungated { fc1: 4, fc2: 2 }));
@@ -2131,7 +2137,7 @@ mod tests {
     fn a_router_gate_the_per_module_map_leaves_dense_has_no_affine_width() {
         let (method, program) = (method_of(NEMOTRON_SUPER_OPTIQ_SLICE), nemotron_program());
         let gate =
-            |layer| affine_role_bits(&program, &method, "moe.gate", Some(UnrollIndex(layer)));
+            |layer| affine_role_bits(&program, &method, "moe.gate", Some(UnrollIndex::new(layer)));
         assert_eq!(gate(8), None);
         assert_eq!(gate(1), None);
         assert_eq!(
@@ -2139,7 +2145,7 @@ mod tests {
                 &program,
                 &method,
                 "moe.shared_experts.up_proj",
-                Some(UnrollIndex(8))
+                Some(UnrollIndex::new(8))
             ),
             Some(4)
         );
@@ -2155,7 +2161,7 @@ mod tests {
         let silu = ExpertBody::Gated(GatedAct::Silu);
         let uniform = method_of(r#"{"quantization": {"group_size": 64, "bits": 4}}"#);
         assert_eq!(
-            affine_moe_expert_bits(&program, &uniform, "mlp", Some(UnrollIndex(3)), silu),
+            affine_moe_expert_bits(&program, &uniform, "mlp", Some(UnrollIndex::new(3)), silu),
             Some(ExpertBits::Gated {
                 gate: 4,
                 up: 4,
@@ -2198,7 +2204,7 @@ mod tests {
         let program = Program::default();
         let lookup = |role, index| lookup_widths(&program, &per_module, role, index);
         assert_eq!(lookup("pre_projection", None), Some((4, 32)));
-        assert_eq!(lookup("pre_projection", Some(UnrollIndex(0))), None);
+        assert_eq!(lookup("pre_projection", Some(UnrollIndex::new(0))), None);
         assert_eq!(lookup("post_projection", None), None);
         assert_eq!(lookup("target_embed_tokens", None), Some((4, 64)));
         assert_eq!(
@@ -2319,7 +2325,7 @@ mod tests {
                         &program,
                         &method,
                         prefix,
-                        Some(UnrollIndex(layer)),
+                        Some(UnrollIndex::new(layer)),
                         relu2
                     ),
                     Some(want),
@@ -2327,7 +2333,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                affine_role_bits(&program, &method, "moe.gate", Some(UnrollIndex(layer))),
+                affine_role_bits(&program, &method, "moe.gate", Some(UnrollIndex::new(layer))),
                 None,
                 "layer {layer}: the router gate is dense"
             );
@@ -2338,7 +2344,7 @@ mod tests {
                 "moe.fc2_latent_proj",
             ] {
                 assert_eq!(
-                    affine_role_bits(&program, &method, role, Some(UnrollIndex(layer))),
+                    affine_role_bits(&program, &method, role, Some(UnrollIndex::new(layer))),
                     Some(4),
                     "layer {layer} {role}"
                 );
@@ -2459,7 +2465,7 @@ mod tests {
                         &program,
                         &method,
                         prefix,
-                        Some(UnrollIndex(layer)),
+                        Some(UnrollIndex::new(layer)),
                         silu
                     ),
                     Some(want),
@@ -2476,7 +2482,7 @@ mod tests {
                 "mlp.shared_expert_gate",
             ] {
                 assert_eq!(
-                    affine_role_bits(&program, &method, role, Some(UnrollIndex(layer))),
+                    affine_role_bits(&program, &method, role, Some(UnrollIndex::new(layer))),
                     Some(4),
                     "layer {layer} {role}"
                 );
@@ -2500,7 +2506,7 @@ mod tests {
             };
             for role in attn_roles {
                 assert_eq!(
-                    affine_role_bits(&program, &method, role, Some(UnrollIndex(layer))),
+                    affine_role_bits(&program, &method, role, Some(UnrollIndex::new(layer))),
                     Some(4),
                     "layer {layer} {role}"
                 );

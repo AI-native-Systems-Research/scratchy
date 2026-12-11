@@ -179,7 +179,7 @@ fn arena_value_shape(
             };
             let mut embeds = fuf.nodes.iter().filter(embed);
             match (embeds.next(), embeds.next()) {
-                (Some(embed), None) => output(embed.id.0, 0),
+                (Some(embed), None) => output(embed.id.get(), 0),
                 _ => Err("the embedded hidden is not one `Embed` tile's output".to_string()),
             }
         }
@@ -208,22 +208,22 @@ fn metal_off_tape_tokens(
     let page = mc
         .attention()
         .map_or(DEFAULT_KV_PAGE, |a| a.global().page());
-    let block_size = BlockSize(page.get());
+    let block_size = BlockSize::new(page.get());
     // A draft block: its anchor row and its drafts.
     let block_rows = 1 + mc.spec_drafts().map_or(0, |d| d.get());
     let head = head.map(|(drafts, hidden)| MtpChainConstants {
-        hidden: HiddenSize(hidden),
-        drafts: NumDrafts(drafts),
+        hidden: HiddenSize::new(hidden),
+        drafts: NumDrafts::new(drafts),
         // An MRoPE head reads a cos/sin row a token in place of its position, its rot window
         // wide. The kernel's ABI spells the 1-D positions' path as 0.
-        rope: RotDim(
+        rope: RotDim::new(
             (mc.attention())
                 .filter(|a| a.mrope().is_some())
                 .map_or(0, |a| a.base().rot_dim().get()),
         ),
     });
     let keys = OffTape::keys(
-        LogitsWidth(width),
+        LogitsWidth::new(width),
         mc.act_dtype(),
         block_size,
         head,
@@ -334,7 +334,7 @@ fn metal_off_tape_tokens(
         #[cfg(scratchy_target = "metal")]
         pub static METAL_OFF_TAPE: ::scratchy_target_metal::off_tape::OffTapeKernels = {
             ::scratchy_target_metal::off_tape::OffTape {
-                vocab: ::scratchy_target_metal::tape::ids::LogitsWidth(#vocab),
+                vocab: ::scratchy_target_metal::tape::ids::LogitsWidth::new(#vocab),
                 argmax: #argmax,
                 argmax_dual_write: #argmax_dual_write,
                 logprobs: #logprobs,
@@ -796,7 +796,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         // and the weights struct below both read.
         let families = scratchy_forward_compiler_macro::weight_bindings::Families::of(&l, program);
         let embed_base = (program.weights.ids())
-            .map(|id| families.base(id.0, None))
+            .map(|id| families.base(id.get(), None))
             .find(|p| p.contains("embed"));
         let embed_base = embed_base.unwrap_or_else(|| "embed_tokens".into());
         // Each DSL weight whose own subtree declares a `shared_expert`, by id: the bank a MoE op
@@ -809,14 +809,14 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     .collect();
                 program.weights.has_subtree(&prefix)
             })
-            .map(|id| id.0)
+            .map(|id| id.get())
             .collect();
         let quant = model.quantization.as_ref();
         // A bank's widths, by the weight its op reads: its DSL path is the resolver's prefix.
         let widths = |bank: u32, layer: st::LayerId, body| {
             let qc = quant.expect("MoE widths are read for a quantized model only");
-            let at = Some(UnrollIndex(layer.0 as u64));
-            let prefix = program.weights.path(WeightId(bank)).join(".");
+            let at = Some(UnrollIndex::new(layer.get() as u64));
+            let prefix = program.weights.path(WeightId::new(bank)).join(".");
             let bits = scratchy_forward_compiler_macro::quantization::affine_moe_expert_bits(
                 program, &qc.method, &prefix, at, body,
             );
@@ -854,7 +854,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         // The narrow band's shared bucket facts — the classed lowering proved the wide band
         // keeps every one of them (only the step tapes may differ).
         *ns_field = lowered.narrow.colours.get();
-        *bb_slot_field = lowered.narrow.hidden.0;
+        *bb_slot_field = lowered.narrow.hidden.get();
         *term_field = lowered.narrow.result.index();
         // Arena sizing evaluates a FUF shape per colour, so colour 0 (the embedded hidden) is
         // keyed by the FUF Embed tile.
@@ -1047,7 +1047,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             let max_pos = model.bounds.get("max_position_embeddings").copied();
             max_pos
                 .and_then(|p| u32::try_from(p).ok())
-                .map(MaxPositions)
+                .map(MaxPositions::new)
                 .unwrap_or_else(|| {
                     panic!(
                         "model `{}`: no u32 max_position_embeddings to top the KV cap ladder",
@@ -1062,7 +1062,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             .map_or(scratchy_ir::model_facts::DEFAULT_KV_PAGE, |a| {
                 a.base().page()
             });
-        let ladder = crate::static_tape::kv_cap_ladder(max_pos, BlockSize(page.get()));
+        let ladder = crate::static_tape::kv_cap_ladder(max_pos, BlockSize::new(page.get()));
         eprintln!(
             "[metal bake] {}: KV cap rungs {ladder:?}",
             model.source_stem
@@ -1197,7 +1197,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 let shape = &node.outputs[out_slot as usize];
                 let e = extent(shape);
                 let value = scratchy_subtile::handoff::ArenaValue::Tile {
-                    tile: tile_id.0,
+                    tile: tile_id.get(),
                     out: out_slot,
                 };
                 metal_arena_types.value(value, &e);
@@ -1261,7 +1261,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             band_facts(
                 wide.colours.get(),
                 wide.result.index(),
-                wide.hidden.0,
+                wide.hidden.get(),
                 &wide.arena,
             )
         });
@@ -2627,7 +2627,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             // KV not mapped), which still stops the server.
             .map_err(|e| match e {
                 ::scratchy_target_metal::interpreter::metal::ForwardError::ExecutionFailed(_) => {
-                    ::scratchy_target_metal::model::GpuExecutionFailed(e.to_string())
+                    ::scratchy_target_metal::model::GpuExecutionFailed::new(e.to_string())
                 }
                 // Its `Display` names `MetalWorkerPool::forward` already.
                 other => ::core::panic!("{other}"),

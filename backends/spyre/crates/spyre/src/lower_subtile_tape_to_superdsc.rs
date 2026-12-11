@@ -619,7 +619,7 @@ pub fn bundle_registry<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         };
         for k in ops.iter().filter_map(|e| e.ktir.as_ref()) {
             let values = triton_ktir_superdsc::layout::registry_constants(k)
-                .map_err(|e| SuperDscError(format!("{}: {}", k.func.name, e.message)))?;
+                .map_err(|e| SuperDscError::new(format!("{}: {}", k.func.name, e.message)))?;
             for v in values {
                 if !registry.iter().any(|x| x.to_bits() == v.to_bits()) {
                     registry.push(v);
@@ -727,7 +727,7 @@ pub fn kv_pools<F: RopeForm>(
     ir: &SubtileIR<F>,
 ) -> Result<Vec<crate::wiring::KvPool>, SuperDscError> {
     Ok(scratchy_triton_splice::kv_pool_formats(ir)
-        .map_err(SuperDscError)?
+        .map_err(SuperDscError::new)?
         .into_iter()
         .map(|(tid, format)| crate::wiring::KvPool {
             tid,
@@ -791,7 +791,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // beside the reserved regions, so the partition `reserved_tids::RESERVED_ID_HALF` states is
     // proven here for the graph being baked.
     if !ktir_superdsc::reserved_tids::real_tids_fit(ir.tensors.len()) {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "the graph states {} tensors — its ids reach the reserved half of the tid space \
              (RESERVED_ID_HALF = {}), where every reserved region lives",
             ir.tensors.len(),
@@ -845,7 +845,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ⭐ THE KV POOLS AT THEIR FORMAT — the tape's own statement
     // ([`scratchy_triton_splice::kv_pool_formats`]), the one every paged kernel's pool pointers are
     // stated from: the pools keep fp16's geometry and take the format's bytes.
-    let kv_pools = scratchy_triton_splice::kv_pool_formats(ir).map_err(SuperDscError)?;
+    let kv_pools = scratchy_triton_splice::kv_pool_formats(ir).map_err(SuperDscError::new)?;
     // ⭐⭐⭐ THE SEAT'S GATE TABLE (the quadruple's fourth word, the `SubOp::Sample` node's
     // `inputs[4]`) IS RESERVED AT THE CONVERT'S OWN DEVICE WIDTH — the β ruling
     // (front-b-noise, auditor 2026-10-27). The gate's chain crosses the i32→f32 convert
@@ -876,7 +876,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // so the streamed-width occupancy pad of [`row_footprint_bytes`] would only make the buffer a
     // count of elements no whole number of its blocks fills. The rows are the STAGED ones
     // ([`scratchy_triton_splice::BankRows`]): the blocks its kernel binds, every expert's.
-    let banks = blocks.banks(ir).map_err(SuperDscError)?;
+    let banks = blocks.banks(ir).map_err(SuperDscError::new)?;
     let nbytes = |tid: u32| -> u64 {
         let s = ir.tensors[tid as usize];
         // Reserve the DEVICE footprint: a stick-last tensor pads its innermost stick dim up to a whole
@@ -1162,7 +1162,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         .map(|n| crate::tp_plan::collective_operand(n, ir));
     let block =
         ktir_superdsc::collective::RecvWindow::<T>::block_for(operands).map_err(|widest| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "a collective's operand ({:?} rows, {} columns) is {} bytes a block — no receive \
              window of a {}-rank world holds it",
                 widest.rows(),
@@ -1174,9 +1174,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     if let Some(block) = block {
         let w = SegRole::Weight.segment();
         let window = ktir_superdsc::collective::RecvWindow::<T>::new(align128(seg_bytes[w]), block)
-            .ok_or_else(|| SuperDscError("an align128 offset is flit-aligned".to_string()))?;
+            .ok_or_else(|| SuperDscError::new("an align128 offset is flit-aligned".to_string()))?;
         if window.end() > bundle::MAX_SEGMENT_BYTES {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "the tensor-parallel receive window [{}, {}) does not fit the weight segment's \
                  {}-byte base region above the packed weights",
                 window.offset(),
@@ -1537,12 +1537,12 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             continue;
         }
         let p = placements.get(&rep).copied().ok_or_else(|| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "t{twin}: a per-layer twin of t{rep}, which this layout never placed"
             ))
         })?;
         if nbytes(twin) != p.size {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "t{twin}: a per-layer twin of t{rep} holds {} B, its representative {} B — a twin \
                  is the same op in another layer, so the two must be one size",
                 nbytes(twin),
@@ -1799,7 +1799,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     };
     // ⭐ EVERY FOLDED BLOCK'S BANKS ARE ALLOCATED ROW-OUTERMOST — its kernel reads each by whole-row
     // gathers — before any op addresses them.
-    blocks.allocate_banks(ir, &layout).map_err(SuperDscError)?;
+    blocks
+        .allocate_banks(ir, &layout)
+        .map_err(SuperDscError::new)?;
     // ⭐ THE CACHE IS ALLOCATED ROW-OUTERMOST, as spyre-inference's `allocate_pages` allocates it
     // (`head_major_kv_layout`) — before any op addresses it.
     for &(tid, format) in kv_pools.iter().filter(|(p, _)| pools.contains(p)) {
@@ -1910,7 +1912,7 @@ fn spill_weight_tail(
         // on "is in a spill segment" instead of "is a per-layer WEIGHT" is what broke an earlier
         // attempt at this guard.
         if per_layer_tids.contains(&tid) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "seg{w_seg} packs {} B, {} B past the {} B one device region can hold, and the next \
                  tensor the tail spill would move (t{tid}) is a PER-LAYER weight. Moving it out of \
                  the strided weight segment would leave every layer reading layer 0's copy — fluent \
@@ -1937,7 +1939,7 @@ fn spill_weight_tail(
         // too — it is a device region like any other — so this cannot trade one over-size segment
         // for another.
         if off + sz > bundle::MAX_SEGMENT_BYTES {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "seg{w_seg} packs {} B, {} B past the {} B one device region can hold, and the \
                  spill slot seg{spill} is too full to take t{tid} ({sz} B). The tail that CAN move \
                  is already moved: what is left is the per-layer block, and the rolled body \
@@ -2326,7 +2328,7 @@ pub fn place_kv_pools_at<T: ktir_superdsc::collective::Tp>(
         if let Some(chunking) = step.batch()
             && !scratchy_triton_splice::chunk_fits_pool(&chunking, pages.get())
         {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "a {}-sequence decode batch gathers {} page(s) a chunk, and the bake's KV pool \
                  holds {} — a gather of the whole pool faults the card (torch-spyre#4033)",
                 step.rows(),
@@ -2361,7 +2363,7 @@ pub fn place_kv_pools_at<T: ktir_superdsc::collective::Tp>(
                 .find(|p| p.tid == tid)
                 .map(|p| u64::from(pages.get()) * p.page_bytes())
                 .ok_or_else(|| {
-                    SuperDscError(format!(
+                    SuperDscError::new(format!(
                         "t{tid}: a KV pool table names it at a layer, but the tape states no pool of it"
                     ))
                 })
@@ -2380,7 +2382,7 @@ pub fn place_kv_pools_at<T: ktir_superdsc::collective::Tp>(
             continue;
         };
         if align128(p.offset.get() + p.size) != layout.segment_bytes[p.segment] {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "t{}: the row pool ends at {} of seg{}, which runs to {} — it grows in place only as \
                  its segment's last placement",
                 p.tid,
@@ -2588,7 +2590,7 @@ fn bank_weight_segment(
         })
         .collect();
     if classes.iter().all(|c| c.is_empty()) {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "seg{w_seg} packs {} B, {} B past the {} B one device region can hold, and the tape has \
              NO per-layer weight classes — so there is no layer boundary to split the segment on. \
              Banking a weight segment needs the re-rolled layer loop; an unrolled bundle this large \
@@ -2616,7 +2618,7 @@ fn bank_weight_segment(
     for class in &classes {
         let iters = class.iter().map(|c| c.len()).max().unwrap_or(0);
         if class.iter().any(|c| c.len() != iters) {
-            return Err(SuperDscError(
+            return Err(SuperDscError::new(
                 "bank_weight_segment: one class's per-layer weights disagree on that class's \
                  layer count — the class's own layer boundary is not well defined"
                     .into(),
@@ -2645,26 +2647,28 @@ fn bank_weight_segment(
             .map(|t| off_of(placements, t))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| {
-                SuperDscError("bank_weight_segment: a per-layer weight has no placement".into())
+                SuperDscError::new(
+                    "bank_weight_segment: a per-layer weight has no placement".into(),
+                )
             })?;
         // `shifts[i] − shifts[0]` is iteration i's shift as the FIRST table lives it; every other
         // table must move its OWN layer-0 offset by exactly that same shift.
         for c in class {
             let Some(base) = off_of(placements, &c[0]) else {
-                return Err(SuperDscError(
+                return Err(SuperDscError::new(
                     "bank_weight_segment: a per-layer weight has no placement".into(),
                 ));
             };
             for (i, t) in c.iter().enumerate() {
                 let Some(o) = off_of(placements, t) else {
-                    return Err(SuperDscError(
+                    return Err(SuperDscError::new(
                         "bank_weight_segment: a per-layer weight has no placement".into(),
                     ));
                 };
                 let want = shifts[i].wrapping_sub(shifts[0]);
                 let got = o.wrapping_sub(base);
                 if got != want {
-                    return Err(SuperDscError(format!(
+                    return Err(SuperDscError::new(format!(
                         "bank_weight_segment: two tables of one weight class disagree on layer \
                          {i}'s shift ({want} vs {got} B). The baked body carries iteration-0 \
                          addresses and the launch table carries ONE shift per launch, so a class \
@@ -2758,7 +2762,7 @@ fn bank_weight_segment(
     // ── Prove every bank is allocatable BEFORE anything is baked ──
     for (b, &bytes) in bank_bytes.iter().enumerate() {
         if bytes > bundle::MAX_SEGMENT_BYTES {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "bank_weight_segment: weight bank {b} packs {bytes} B, {} B past the {} B one \
                  device region can hold ({} launch(es), {} bank(s)).",
                 bytes - bundle::MAX_SEGMENT_BYTES,
@@ -2800,7 +2804,7 @@ impl LaunchSeats {
             .unwrap_or(0);
         let span = align128(hi.saturating_sub(lo));
         if span > bundle::MAX_SEGMENT_BYTES {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "bank_weight_segment: ONE layer's weights span {span} B, past the {} B a single \
                  device region can hold. A bank boundary can only fall on a layer boundary, so \
                  this model cannot be addressed by advancing a per-layer base — it needs the layer \
@@ -4610,10 +4614,10 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // it), so the bytes this gate stages into the emulator are the worker's bytes: a table the
     // propagation marked is staged ALREADY PERMUTED by the same builder both legs call.
     let staggered = crate::lower_subtile_tape_to_ktir::staggered_of_ir::<T, F>(ir, rung.query_rows)
-        .map_err(|e| e.0)?;
+        .map_err(|e| e.get().to_owned())?;
     let load_consts =
         crate::lower_subtile_tape_to_ktir::load_consts_of_ir(ir, &staggered, rung.blocks)
-            .map_err(|e| e.0)?;
+            .map_err(|e| e.get().to_owned())?;
     let load_const_tids: std::collections::HashSet<u32> =
         load_consts.iter().map(|&(tid, _)| tid).collect();
     let weights_ref = emu_weights.clone();
@@ -4636,7 +4640,8 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // The emulator is memref-faithful, so each word table stages PACKED at
     // [rows, 1] — not at the card seat's reservation stride (the worker's
     // own law, `seed_row_words`).
-    let sample_seat = crate::lower_subtile_tape_to_ktir::sample_seat_of_ir(ir).map_err(|e| e.0)?;
+    let sample_seat =
+        crate::lower_subtile_tape_to_ktir::sample_seat_of_ir(ir).map_err(|e| e.get().to_owned())?;
     if let Some(seat) = &sample_seat {
         // The greedy law's quadruple `(0, 0, 7, 0)` — one word per table,
         // in the quadruple's own order (the GATE table's 0 IS the law); the
@@ -4698,7 +4703,7 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         scratchy_triton_splice::PagedRows::of_requests(prefill.is_none()),
         rung.query_rows,
     )
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     // Each pool lays its stimulus by its own class's step and head dim (gemma-4: 256 sliding, 512
     // global), matched by pool tid to the attention that reads it. The classes share one pool
     // extent, so `blocks` and `step_rows` are any step's.
@@ -8276,14 +8281,14 @@ fn loop_bounds(body: &[ktir_core::ir::Operation<'_>]) -> Vec<(String, i64, i64, 
                 && let Some((_, Attr::Int(v))) =
                     op.attributes.iter().find(|(k, _)| *k == AttrKey::Value)
             {
-                consts.insert(r.0, *v);
+                consts.insert(r.get(), *v);
             }
             if op.op_type == OpKind::ScfFor && op.operands.len() >= 3 {
-                let g = |i: usize| consts.get(&op.operands[i].0).copied();
+                let g = |i: usize| consts.get(&op.operands[i].get()).copied();
                 if let (Some(lo), Some(hi), Some(st)) = (g(0), g(1), g(2)) {
                     let which = op.result.map_or_else(
                         || "an scf.for".to_string(),
-                        |r| format!("the scf.for defining %{}", r.0),
+                        |r| format!("the scf.for defining %{}", r.get()),
                     );
                     out.push((which, lo, hi, st));
                 }
@@ -8767,12 +8772,12 @@ fn emit_bundle_inner<T: ktir_superdsc::collective::Tp>(
     let groups = if cfg!(feature = "spyre-lower") {
         PendingGroups::Staged(
             ktir_groups_via_superdsc(ops, &fp, fold, layout, dump)
-                .map_err(|e| std::io::Error::other(e.0))?,
+                .map_err(|e| std::io::Error::other(e.get()))?,
         )
     } else {
         PendingGroups::Ready(
             ktir_groups(ops, fold, layout.map(|l| l.lx_window_bytes()))
-                .map_err(|e| std::io::Error::other(e.0))?,
+                .map_err(|e| std::io::Error::other(e.get()))?,
         )
     };
 
@@ -9322,7 +9327,7 @@ pub fn ktir_groups<T: ktir_superdsc::collective::Tp>(
     let mut out: Vec<bundle::LaunchGroup<'static, T>> = Vec::with_capacity(ops.len());
     for e in ops {
         let k = e.ktir.as_ref().ok_or_else(|| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "{}: no KTIR program — the node lowering declined this op, and a bundle short a \
                  program computes something else",
                 e.op_name
@@ -9333,7 +9338,7 @@ pub fn ktir_groups<T: ktir_superdsc::collective::Tp>(
         // pairing it with the func's own argument list is the whole binding. On THIS side of the door
         // a buffer number is a SubtileIR tensor index, which is exactly what `PlaceId::Act` names.
         if k.func.arguments.len() != k.bindings.len() {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "{}: {} parameters against {} bound buffers — a launch binds one address per \
                  parameter, so the two must be the same length and in the same order",
                 e.op_name,
@@ -9449,7 +9454,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
         // side-path class, and this refuses it: the only way to SuperDSC is through a KTIR
         // program.
         if e.op.is_some() {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "{}: arrived carrying a SuperDSC descriptor built by the PRODUCER. The only path to \
                  SuperDSC is `SubtileIR → KTIR → SuperDSC`; a node lowered straight to a descriptor \
                  is a second path to the same format. Build its KTIR in \
@@ -9458,7 +9463,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
             )));
         }
         if e.ktir.is_none() {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "{}: no KTIR program — the node lowering declined this op, and a bundle short a \
                  program computes something else",
                 e.op_name
@@ -9469,7 +9474,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
         let lowered =
             crate::ktir_superdsc_door::lower_op(e, &mut sym_id_base, layout, &mut fp8_quantized)
                 .map_err(|err| {
-                    SuperDscError(format!("{}: KTIR -> SuperDSC: {}", e.op_name, err.message))
+                    SuperDscError::new(format!("{}: KTIR -> SuperDSC: {}", e.op_name, err.get()))
                 })?;
         // A walk's trips, as many as one launch group holds, in each launch (as dxp unrolls
         // torch-spyre's walk into its one).
@@ -9521,7 +9526,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
                 // a packed rung) or a decode batch's chunk tables
                 // (`PagedStepTids::walked_sources`), the class decoded from the tid.
                 if in_act && !scratchy_triton_splice::PagedStepTids::is_walked_source(tid) {
-                    return Err(SuperDscError(format!(
+                    return Err(SuperDscError::new(format!(
                         "[spyre-superdsc] walk body op '{}' reads t{tid} from the activation \
                          segment, which its relaunch shifts one step per trip — only the step's \
                          page ids and masks (a sequence's page table and mask stack, a decode \
@@ -9542,7 +9547,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
     {
         let _pc = crate::pc::Pc::start("guards");
         if let Some(e) = sdsc_ops.iter().find(|e| e.time > 1 && tiled_trips_alias(e)) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "[spyre-superdsc] time-tiled op '{}' (time={}) emits ALIASING per-trip OUTPUT addresses \
              — two trips would write the same HBM byte (silently-wrong). The #50 per-core stride must \
              advance each trip past the previous; this is an internal stride/segment bug. Refusing to \
@@ -9576,7 +9581,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
     {
         let trips: u64 = sdsc_ops.iter().map(|o| o.time.max(1) as u64).sum();
         crate::superdsc_bake::BakeBudget::bundle_verdict(fp, sdsc_ops.len(), trips)
-            .map_err(SuperDscError)?;
+            .map_err(SuperDscError::new)?;
     }
 
     // ⭐ ONE RENDER, TWO CONSUMERS: the bake queue and the artifact dump take this one pass over
@@ -9598,7 +9603,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
     for g in &rendered {
         let descriptors = g.trips.len();
         crate::superdsc_bake::BakeBudget::group_verdict(fp, g.group, descriptors)
-            .map_err(SuperDscError)?;
+            .map_err(SuperDscError::new)?;
     }
 
     // ⭐ WHICH BUNDLE THE NEXT `GROUPS` LINE BELONGS TO. `launch_index` prints the group/trip totals
@@ -9750,7 +9755,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
     if let Some(tape) = crate::superdsc_bake::tape() {
         for g in rendered {
             let kv = *shifts.get(g.group as usize).ok_or_else(|| {
-                SuperDscError(format!(
+                SuperDscError::new(format!(
                     "{fp}: group {} has dxp input but no entry in the launch index ({} entries) — \
                      `render_dxp_input` and `launch_index` disagree about the group partition",
                     g.group,
@@ -10690,11 +10695,14 @@ mod tests {
         assert_eq!(
             ops[0].inputLabeledDs[..],
             [
-                ktir_superdsc::wire::LdsRef(0),
-                ktir_superdsc::wire::LdsRef(1)
+                ktir_superdsc::wire::LdsRef::new(0),
+                ktir_superdsc::wire::LdsRef::new(1)
             ]
         );
-        assert_eq!(ops[0].outputLabeledDs[..], [ktir_superdsc::wire::LdsRef(3)]);
+        assert_eq!(
+            ops[0].outputLabeledDs[..],
+            [ktir_superdsc::wire::LdsRef::new(3)]
+        );
 
         // computeOp_[1]: the epilogue, reading+writing the MATMUL'S OWN output in place, plus the
         // mask as its second input — exactly the golden's `biasadd` shape.
@@ -10703,11 +10711,14 @@ mod tests {
         assert_eq!(
             ops[1].inputLabeledDs[..],
             [
-                ktir_superdsc::wire::LdsRef(3),
-                ktir_superdsc::wire::LdsRef(2)
+                ktir_superdsc::wire::LdsRef::new(3),
+                ktir_superdsc::wire::LdsRef::new(2)
             ]
         );
-        assert_eq!(ops[1].outputLabeledDs[..], [ktir_superdsc::wire::LdsRef(3)]);
+        assert_eq!(
+            ops[1].outputLabeledDs[..],
+            [ktir_superdsc::wire::LdsRef::new(3)]
+        );
 
         // The mask tensor still gets its OWN labeledDs_ entry (the on-card walk must address it), typed
         // OUTPUT to match `bmm.ddl`'s bias/resadd convention (same layout bucket as the real
@@ -10786,14 +10797,14 @@ mod tests {
             // t1 is the lm_head weight; t0 is the activation source.
             let weight_ids: std::collections::HashSet<u32> = [1u32].into_iter().collect();
             let graph = scratchy_triton_splice::GraphExtent::of(&ir, extent, false)
-                .map_err(SuperDscError)?;
+                .map_err(SuperDscError::new)?;
             lower_graph_to_superdsc::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,
                 &weight_ids,
                 ActiveCap::FULL,
                 false,
                 graph,
-                crate::superdsc_bake::ModelName("fixture"),
+                crate::superdsc_bake::ModelName::new("fixture"),
             )
             .map(|(ops, _)| ops.into_iter().map(|e| e.op_name).collect::<Vec<_>>())
         };
@@ -10902,7 +10913,7 @@ mod tests {
             &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
         );
         let why = match stripped {
-            Err(e) => e.message,
+            Err(e) => e.get().to_owned(),
             Ok(_) => panic!("a nameless extraction must refuse"),
         };
         assert!(
@@ -10932,7 +10943,7 @@ mod tests {
             &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
         );
         let why = match stripped {
-            Err(e) => e.message,
+            Err(e) => e.get().to_owned(),
             Ok(_) => panic!("a rowless extraction must refuse"),
         };
         assert!(
@@ -11102,7 +11113,7 @@ mod tests {
             ActiveCap::FULL,
             false,
             one_request_of(&ir, 1),
-            crate::superdsc_bake::ModelName("fixture"),
+            crate::superdsc_bake::ModelName::new("fixture"),
         )
         .expect("two-fp8-matmul lowering");
         let quantizes = ops
@@ -11192,7 +11203,7 @@ mod tests {
             ActiveCap::FULL,
             false,
             one_request_of(&ir, 1),
-            crate::superdsc_bake::ModelName("fixture"),
+            crate::superdsc_bake::ModelName::new("fixture"),
         )
         .expect("the folded residual shape lowers");
 
@@ -11269,7 +11280,7 @@ mod tests {
             ActiveCap::FULL,
             false,
             one_request_of(&ir, 1),
-            crate::superdsc_bake::ModelName("fixture"),
+            crate::superdsc_bake::ModelName::new("fixture"),
         )
         .expect("the refused residual shape still lowers");
 
@@ -11478,7 +11489,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_request_of(&ir, 2),
-                crate::superdsc_bake::ModelName("fixture"),
+                crate::superdsc_bake::ModelName::new("fixture"),
             )
             .expect("a per-head view lowers")
         };
@@ -11898,9 +11909,10 @@ mod tests {
             one_request_of(&ir, 1),
         )
         .expect_err("the placement pass is the budget law and must refuse 32 GiB in seg1");
+        let shown = format!("{err:?}");
         assert!(
-            err.0.contains("one device region can hold"),
-            "the refusal is the region-cap law, not some other defect: {err:?}"
+            err.get().contains("one device region can hold"),
+            "the refusal is the region-cap law, not some other defect: {shown}"
         );
         // The wiring builds NO placement — it reads only the registries — so the same fixture
         // wires, and the scalar registry it carries is the pure walk's content.
@@ -11964,11 +11976,11 @@ mod tests {
         };
         // Parameters: a, b, out — the node's operand prefix, output LAST (the splice's own
         // `default_bindings` law, so the fixture states the real binding order).
-        let (p_a, p_b, p_out) = (Ssa(0), Ssa(1), Ssa(2));
-        let zero = Ssa(3);
-        let (v_a, t_a, val_a) = (Ssa(4), Ssa(5), Ssa(6));
-        let (v_b, t_b, val_b) = (Ssa(7), Ssa(8), Ssa(9));
-        let (sum, prod, v_o, t_o) = (Ssa(10), Ssa(11), Ssa(12), Ssa(13));
+        let (p_a, p_b, p_out) = (Ssa::new(0), Ssa::new(1), Ssa::new(2));
+        let zero = Ssa::new(3);
+        let (v_a, t_a, val_a) = (Ssa::new(4), Ssa::new(5), Ssa::new(6));
+        let (v_b, t_b, val_b) = (Ssa::new(7), Ssa::new(8), Ssa::new(9));
+        let (sum, prod, v_o, t_o) = (Ssa::new(10), Ssa::new(11), Ssa::new(12), Ssa::new(13));
         let ops = vec![
             Operation::new(arena, Some(zero), OpKind::ArithConstant, &[]).with_attr(
                 arena,
@@ -12218,7 +12230,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_request_of(&ir, 1),
-                crate::superdsc_bake::ModelName("fixture"),
+                crate::superdsc_bake::ModelName::new("fixture"),
             )
             .unwrap();
             // The card path's groups: one per `launch_index` entry, as `into_code` assembles them.

@@ -751,14 +751,14 @@ fn run_loaded(
         // is rejected (`sync rc=-1`) with the image verified and every segment writable. Minimal
         // nonzero values: the vocab is the read-back tensor's element count, which is what the logits
         // shadow is sized from, and one page of one slot is the smallest pool that exists.
-        crate::superdsc_exec::Vocab(
+        crate::superdsc_exec::Vocab::new(
             pf.places
                 .iter()
                 .find(|p| p.role == "Logits")
                 .map_or(1, |p| (p.size / 2) as usize),
         ),
-        crate::superdsc_exec::KvDim(1),
-        crate::superdsc_exec::PoolPages(1),
+        crate::superdsc_exec::KvDim::new(1),
+        crate::superdsc_exec::PoolPages::new(1),
     )?;
 
     // ⛔ THE COUNT IS THE BOUND TENSORS, and a mismatch refuses EVERY launch rather than running a

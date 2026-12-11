@@ -471,7 +471,7 @@ fn bake_tokenizers(out_dir: &Path) {
             write_if_changed_bytes(&out_dir.join(format!("tokenizer-{digest}.bin")), &bake.tables);
             code += &format!(
                 "static {owner}: ::scratchy_core_model::baked_tokenizer::Aligned<[u8; {len}]> = \
-                 ::scratchy_core_model::baked_tokenizer::Aligned(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/tokenizer-{digest}.bin\")));\n",
+                 ::scratchy_core_model::baked_tokenizer::Aligned::new(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/tokenizer-{digest}.bin\")));\n",
                 len = bake.tables.len(),
             );
             owner

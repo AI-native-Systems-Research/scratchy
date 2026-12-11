@@ -18,26 +18,36 @@ use std::collections::HashMap;
 /// every FLAT index after it but only the paths that share its prefix -- and the
 /// erase order (descending) then makes even those safe.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OpPath(pub Vec<(usize, usize)>);
+pub struct OpPath(Vec<(usize, usize)>);
 
 impl OpPath {
+    /// The op path `v`.
+    pub fn new(v: Vec<(usize, usize)>) -> Self {
+        Self(v)
+    }
+
+    /// Its steps.
+    pub fn get(&self) -> &Vec<(usize, usize)> {
+        &self.0
+    }
+
     /// `(region index, op index)` pairs. The first pair's region index is always
     /// 0 (the module's implicit region).
     pub fn root(idx: usize) -> OpPath {
-        OpPath(vec![(0, idx)])
+        OpPath::new(vec![(0, idx)])
     }
 
     pub fn child(&self, region: usize, idx: usize) -> OpPath {
         let mut v = self.0.clone();
         v.push((region, idx));
-        OpPath(v)
+        OpPath::new(v)
     }
 
     pub fn parent(&self) -> Option<OpPath> {
         if self.0.len() <= 1 {
             return None;
         }
-        Some(OpPath(self.0[..self.0.len() - 1].to_vec()))
+        Some(OpPath::new(self.0[..self.0.len() - 1].to_vec()))
     }
 
     /// This op's index within its own block.
@@ -180,7 +190,7 @@ pub fn splice_many(module: &mut Module, edits: Vec<(OpPath, Vec<Op>)>) {
             continue;
         };
         edits.sort_by_key(|(i, _)| *i);
-        let block = match block_mut(module, &OpPath(probe)) {
+        let block = match block_mut(module, &OpPath::new(probe)) {
             Some(b) => b,
             None => continue,
         };

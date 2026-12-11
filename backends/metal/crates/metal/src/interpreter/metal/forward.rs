@@ -154,7 +154,7 @@ pub struct ForwardInputs<'a> {
 impl ForwardInputs<'_> {
     /// How many rows the forward samples ([`Self::sampled_rows`]).
     pub fn sampled_row_count(&self) -> crate::tape::ids::SampledRowCount {
-        crate::tape::ids::SampledRowCount(self.sampled_rows.len() as u32)
+        crate::tape::ids::SampledRowCount::new(self.sampled_rows.len() as u32)
     }
 
     /// The rows a forward samples when its caller names none: each sequence `cu_seqlens_q` bounds'
@@ -336,7 +336,19 @@ pub enum Delivered {
 /// A command buffer's span on the GPU: its commit feedback's `GPUEndTime - GPUStartTime`, the time
 /// the GPU spent on it, apart from the host's encoding and waiting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct GpuSpan(pub std::time::Duration);
+pub struct GpuSpan(std::time::Duration);
+
+impl GpuSpan {
+    /// A GPU span of `v`.
+    pub const fn new(v: std::time::Duration) -> Self {
+        Self(v)
+    }
+
+    /// Its length.
+    pub const fn get(self) -> std::time::Duration {
+        self.0
+    }
+}
 
 /// The GPU span of the command buffer last waited for (f64 seconds' bits), for the worker's forward
 /// clock: a forward waits for its command buffer before it returns.
@@ -345,7 +357,7 @@ static LAST_GPU_SPAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// The GPU span of the command buffer last waited for in this process.
 pub fn last_gpu_span() -> GpuSpan {
     let seconds = f64::from_bits(LAST_GPU_SPAN.load(std::sync::atomic::Ordering::Relaxed));
-    GpuSpan(std::time::Duration::from_secs_f64(seconds.max(0.0)))
+    GpuSpan::new(std::time::Duration::from_secs_f64(seconds.max(0.0)))
 }
 
 /// One command buffer's commit feedback, which its handler delivers on a thread of Metal's own,

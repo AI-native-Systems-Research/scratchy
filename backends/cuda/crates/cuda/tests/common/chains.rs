@@ -303,9 +303,9 @@ pub fn three_gemm() -> LoweredDecode {
 
 const fn gemm(a: u64, b: u32, c: u64, m: u32, n: u32, k: u32) -> CudaStep {
     CudaStep::Gemm(GemmBf16 {
-        a: ArenaOffset(a),
-        b: WeightIx(b),
-        c: ArenaOffset(c),
+        a: ArenaOffset::new(a),
+        b: WeightIx::new(b),
+        c: ArenaOffset::new(c),
         m,
         n,
         k,
@@ -315,7 +315,7 @@ const fn gemm(a: u64, b: u32, c: u64, m: u32, n: u32, k: u32) -> CudaStep {
 
 const fn span(offset: u64, bytes: u64) -> ArenaSpan {
     ArenaSpan {
-        offset: ArenaOffset(offset),
+        offset: ArenaOffset::new(offset),
         bytes,
     }
 }

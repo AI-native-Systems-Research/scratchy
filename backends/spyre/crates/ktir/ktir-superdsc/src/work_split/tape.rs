@@ -165,7 +165,7 @@ pub fn work_of(plan: &WorkPlan) -> Result<WorkSplit, SuperDscError> {
             .binary_search_by(|w| w.op.cmp(&op))
             .map(|at| work[at].work)
             .map_err(|_| {
-                SuperDscError(format!(
+                SuperDscError::new(format!(
                     "an op the tape does not carry ({op:?}): the tape crate and this build lowered \
                      different programs"
                 ))

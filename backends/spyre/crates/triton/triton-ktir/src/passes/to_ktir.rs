@@ -393,7 +393,7 @@ fn convert_splat_of_argument(module: &mut Module, _index: &DefIndex, path: &OpPa
              interior value has no contract on this path -- the scheduler does not \
              register `tt.splat`, and rewriting it as `tensor.splat` would silently \
              claim the value is a launch binding",
-            operand.0
+            operand.get()
         )));
     }
     let mut rewritten = Op::new(OpKind::TensorSplat).with_operands([operand]);
@@ -480,7 +480,7 @@ fn expand_splat_of_scalar_argument(module: &mut Module) -> Result<()> {
                         refuse(format!(
                             "a `tensor.splat` of argument {} states no element type, so the \
                                      width of the buffer the launch must bind is unknown",
-                            operand.0
+                            operand.get()
                         ))
                     })?;
                 match out.iter_mut().find(|(s, _)| s == &operand) {
@@ -490,7 +490,9 @@ fn expand_splat_of_scalar_argument(module: &mut Module) -> Result<()> {
                                 "argument {} is splatted at two different element types ({:?} \
                                          and {:?}); one parameter is one buffer, so its width cannot be \
                                          stated twice",
-                                operand.0, *d, elem
+                                operand.get(),
+                                *d,
+                                elem
                             )));
                         }
                     }
@@ -615,7 +617,7 @@ fn expand_splat_of_scalar_argument(module: &mut Module) -> Result<()> {
             return Err(refuse(format!(
                 "argument {} was collected as splatted but no `tensor.splat` names it — an \
                  internal inconsistency between the collection walk and this splice",
-                arg.0
+                arg.get()
             )));
         }
         let chain = [zero_r, zero_c, view_op, tile_op, load_op];
@@ -2714,7 +2716,7 @@ fn fold_splat_seeds(module: &mut Module) {
             // foldable op is skipped by the collect below returning empty.
             let mut seen: HashSet<Vec<(usize, usize)>> = HashSet::new();
             for path in &paths {
-                let key = path.0[..path.0.len() - 1].to_vec();
+                let key = path.get()[..path.get().len() - 1].to_vec();
                 if !seen.insert(key.clone()) {
                     continue;
                 }
@@ -2938,8 +2940,8 @@ fn apply_splat_folds(module: &mut Module, path: &OpPath, folds: Vec<(usize, Fold
         // batch -- but the batch was collected in one snapshot and applied in reverse,
         // so index `i` is the index the collect saw for every op still ahead of it in
         // the block. Re-resolve the op by its RESULT rather than trusting the index.
-        let target = OpPath({
-            let mut full = path.0.clone();
+        let target = OpPath::new({
+            let mut full = path.get().clone();
             full.last_mut().expect("nonempty").1 = i;
             full
         });
@@ -3036,9 +3038,9 @@ fn apply_splat_folds(module: &mut Module, path: &OpPath, folds: Vec<(usize, Fold
 
 /// The first result of the op at `path`'s block index `i`, for Forward-chain resolution.
 fn res_at(module: &Module, path: &OpPath, i: usize) -> Ssa {
-    let mut full = path.0.clone();
+    let mut full = path.get().clone();
     full.last_mut().expect("nonempty").1 = i;
-    walk::at(module, &OpPath(full))
+    walk::at(module, &OpPath::new(full))
         .and_then(|o| o.results.first().copied())
         .expect("collected against this index")
 }

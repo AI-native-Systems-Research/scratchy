@@ -86,8 +86,8 @@ impl Experts {
     fn constants(&self, rows: GatherRows) -> Vec<ConstantValue> {
         AffineGatherQmvConstants {
             qmv: AffineQmvConstants {
-                k: KDimI32(self.k_in as i32),
-                n: NDimI32(self.n_out as i32),
+                k: KDimI32::new(self.k_in as i32),
+                n: NDimI32::new(self.n_out as i32),
                 codes: AffineCodes::AsWritten,
             },
             rows,
@@ -199,8 +199,8 @@ impl Block {
                 common::shared_slice(device, &set)
             })
             .collect();
-        let rows = GatherRows::Tokens(TopK(TOP_K as u32));
-        let act_code = ConstantValue::int(ConstSlot(3), i32::from(gelu));
+        let rows = GatherRows::Tokens(TopK::new(TOP_K as u32));
+        let act_code = ConstantValue::int(ConstSlot::new(3), i32::from(gelu));
         let mut gated_constants = gate.constants(rows);
         gated_constants.extend([act_code, shared.constant()]);
         let act_symbol = if gelu {
@@ -208,10 +208,13 @@ impl Block {
         } else {
             "silu_mul_bf16"
         };
-        let act_n = vec![ConstantValue::uint(ConstSlot(0), (pairs * INTER) as u32)];
+        let act_n = vec![ConstantValue::uint(
+            ConstSlot::new(0),
+            (pairs * INTER) as u32,
+        )];
         let wsum_constants = vec![
-            ConstantValue::int(ConstSlot(0), TOP_K as i32),
-            ConstantValue::int(ConstSlot(1), HIDDEN as i32),
+            ConstantValue::int(ConstSlot::new(0), TOP_K as i32),
+            ConstantValue::int(ConstSlot::new(1), HIDDEN as i32),
         ];
         let zeroed = |n: usize| common::shared_zeroed(device, n * 2);
         Self {
@@ -398,7 +401,7 @@ fn sorted_gathered_moe_matches_the_token_order_chain() {
         let x_pad = e_buf(pairs * HIDDEN);
         let sorted_down_y = e_buf(pairs * HIDDEN);
 
-        let int = |slot: u16, v: i32| ConstantValue::int(ConstSlot(slot), v);
+        let int = |slot: u16, v: i32| ConstantValue::int(ConstSlot::new(slot), v);
         let offsets_pso = baked_pipeline(
             &device,
             "moe_group",
@@ -434,7 +437,7 @@ fn sorted_gathered_moe_matches_the_token_order_chain() {
             vec![
                 int(0, TOP_K as i32),
                 int(1, HIDDEN as i32),
-                ConstantValue::boolean(ConstSlot(2), true),
+                ConstantValue::boolean(ConstSlot::new(2), true),
             ],
         )
         .expect("sorted weighted sum");
@@ -458,8 +461,10 @@ fn sorted_gathered_moe_matches_the_token_order_chain() {
         let sorted_out = e_buf(tokens * HIDDEN);
         let num_tokens = common::shared_slice(&device, &[live as u32]);
         // The fused down+combine over the sorted act rows, through `pos`.
-        let mut combine_constants = block.down.constants(GatherRows::Tokens(TopK(TOP_K as u32)));
-        combine_constants.push(ConstantValue::boolean(ConstSlot(22), true));
+        let mut combine_constants = block
+            .down
+            .constants(GatherRows::Tokens(TopK::new(TOP_K as u32)));
+        combine_constants.push(ConstantValue::boolean(ConstSlot::new(22), true));
         let combine_pso =
             block
                 .down
@@ -600,8 +605,8 @@ fn routed_matches_the_routing_command(
     let mut rng = Lcg(0xfeed);
     let logits = rng.bf16s(tokens * EXPERTS, -3.0, 3.0);
     let expert_scale = common::shared_slice(device, &rng.bf16s(EXPERTS, 0.5, 1.5));
-    let experts = NumExperts(EXPERTS as u32);
-    let top_k = TopK(TOP_K as u32);
+    let experts = NumExperts::new(EXPERTS as u32);
+    let top_k = TopK::new(TOP_K as u32);
     let route = MoeRouteConstants {
         experts,
         top_k,
@@ -626,7 +631,7 @@ fn routed_matches_the_routing_command(
     let mut gated_c = block.gate.constants(rows);
     // A routed command's pairs run apart: each knows its own token's picks only.
     gated_c.extend([
-        ConstantValue::int(ConstSlot(3), 1),
+        ConstantValue::int(ConstSlot::new(3), 1),
         SharedExperts::Apart.constant(),
     ]);
     gated_c.extend(Vec::<ConstantValue>::from(RoutedConstants {
@@ -735,9 +740,9 @@ fn routed_moe_kernels_match_the_routing_command_then_the_fused_kernels() {
     // Gemma-4's program, and the shared-expert router's (a softmax over every expert first).
     let gemma = RouteProgram {
         pre: RoutePre::None,
-        scale: Some(Scale(0.018_844_6)),
+        scale: Some(Scale::new(0.018_844_6)),
         post: RoutePost::Softmax,
-        expert_scale: Some(LayerId(0)),
+        expert_scale: Some(LayerId::new(0)),
         post_scale: None,
     };
     let shared = RouteProgram {
@@ -780,7 +785,7 @@ fn moe_group_offsets_count_every_expert_at_256() {
         .collect();
     let u32_buf = |n: usize| common::shared_zeroed(&device, n * 4);
     let topk_inds = common::shared_slice(&device, &inds);
-    let int = |slot: u16, v: i32| ConstantValue::int(ConstSlot(slot), v);
+    let int = |slot: u16, v: i32| ConstantValue::int(ConstSlot::new(slot), v);
     let offsets_pso = baked_pipeline(
         &device,
         "moe_group",
@@ -883,10 +888,10 @@ fn grouped_act_skips_the_sentinel_rows_and_keeps_the_bits() {
         let up = common::shared_slice(&device, &(0..n).map(|i| ups[i >> 16]).collect::<Vec<_>>());
         for act in ["silu", "gelu"] {
             let run_act = |grouped: bool| {
-                let mut consts = vec![ConstantValue::uint(ConstSlot(0), n as u32)];
+                let mut consts = vec![ConstantValue::uint(ConstSlot::new(0), n as u32)];
                 if grouped {
-                    consts.push(ConstantValue::uint(ConstSlot(1), ROW as u32));
-                    consts.push(ConstantValue::uint(ConstSlot(2), experts));
+                    consts.push(ConstantValue::uint(ConstSlot::new(1), ROW as u32));
+                    consts.push(ConstantValue::uint(ConstSlot::new(2), experts));
                 }
                 let pso =
                     baked_pipeline(&device, "silu_mul", &format!("{act}_mul_{dtype}"), consts)
@@ -952,8 +957,8 @@ fn plain_qmv_us(device: &common::Device, n_out: usize, k_in: usize) -> f64 {
     let fast = if fast { "_fast" } else { "" };
     let name = format!("affine_qmv{fast}_bf16_s_bf16_gs_64_b_4_batch_0");
     let constants = AffineQmvConstants {
-        k: KDimI32(k_in as i32),
-        n: NDimI32(n_out as i32),
+        k: KDimI32::new(k_in as i32),
+        n: NDimI32::new(n_out as i32),
         codes: AffineCodes::AsWritten,
     };
     let pso = baked_pipeline(device, "quantized_qmv", &name, constants.into()).expect("qmv");
@@ -1011,9 +1016,9 @@ fn bench_moe_fused() {
     // The routing as its own command, then the fused kernels; the gated kernel routing itself.
     let gemma = RouteProgram {
         pre: RoutePre::None,
-        scale: Some(Scale(0.018_844_6)),
+        scale: Some(Scale::new(0.018_844_6)),
         post: RoutePost::Softmax,
-        expert_scale: Some(LayerId(0)),
+        expert_scale: Some(LayerId::new(0)),
         post_scale: None,
     };
     for round in 0..3 {
@@ -1080,8 +1085,8 @@ fn combine_ends_match_gate_scale_then_the_residual_add() {
             &device,
             ("gate_scale", "gate_scale_bf16"),
             vec![
-                ConstantValue::uint(ConstSlot(0), n as u32),
-                ConstantValue::uint(ConstSlot(1), HIDDEN as u32),
+                ConstantValue::uint(ConstSlot::new(0), n as u32),
+                ConstantValue::uint(ConstSlot::new(1), HIDDEN as u32),
             ],
         );
         let add = elementwise(
@@ -1119,11 +1124,11 @@ fn combine_ends_match_gate_scale_then_the_residual_add() {
             "tokens={tokens}: no add"
         );
         // The combine with its ends (and with the residual add alone), into copies of `h`.
-        let rows = GatherRows::Tokens(TopK(TOP_K as u32));
+        let rows = GatherRows::Tokens(TopK::new(TOP_K as u32));
         for gate_scaled in [true, false] {
             let mut c = block.down.constants(rows);
-            c.extend(gate_scaled.then(|| ConstantValue::boolean(ConstSlot(18), true)));
-            c.push(ConstantValue::boolean(ConstSlot(19), true));
+            c.extend(gate_scaled.then(|| ConstantValue::boolean(ConstSlot::new(18), true)));
+            c.push(ConstantValue::boolean(ConstSlot::new(19), true));
             let ends = block.down.pipeline(&device, "affine_gather_qmv_combine", c);
             let into = common::shared_slice(&device, &h);
             run(&device, 1, 1, |_| {
@@ -1168,23 +1173,23 @@ fn a_normed_gated_kernel_is_as_close_to_the_exact_normed_rows_as_the_norm_then_t
     let block = Block::new(&device, 1, false, EXPERTS, SharedExperts::Apart);
     let gain = Lcg(0x6a1).bf16s(HIDDEN, 0.5, 1.5);
     let gain_buf = common::shared_slice(&device, &gain);
-    let rows = GatherRows::Tokens(TopK(TOP_K as u32));
+    let rows = GatherRows::Tokens(TopK::new(TOP_K as u32));
     let mut c = block.gate.constants(rows);
     c.extend([
-        ConstantValue::int(ConstSlot(3), 0),
+        ConstantValue::int(ConstSlot::new(3), 0),
         SharedExperts::Apart.constant(),
     ]);
     let norm = RowNorm {
-        layer: LayerId(0),
-        eps: Eps(EPS),
-        offset: GainOffset(0.0),
+        layer: LayerId::new(0),
+        eps: Eps::new(EPS),
+        offset: GainOffset::new(0.0),
     };
     c.extend(Vec::<ConstantValue>::from(norm));
     let normed = block.gate.pipeline(&device, "affine_gather_qmv_gated", c);
     let rmsnorm = RmsNormConstants {
-        bucket_m: BucketM(1),
-        q_size: QSize(HIDDEN as u32),
-        rms_norm_eps: RmsNormEps(EPS),
+        bucket_m: BucketM::new(1),
+        q_size: QSize::new(HIDDEN as u32),
+        rms_norm_eps: RmsNormEps::new(EPS),
         weight_offset: 0.0,
     };
     let rmsnorm = baked_pipeline(

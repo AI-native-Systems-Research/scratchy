@@ -64,7 +64,7 @@ const LN2: f64 = std::f64::consts::LN_2;
 //===----------------------------------------------------------------------===//
 
 fn ssa(v: Ssa) -> KSsa {
-    KSsa(v.0)
+    KSsa::new(v.get())
 }
 
 /// Our element type as theirs.
@@ -671,7 +671,7 @@ struct Fresh(u32);
 
 impl Fresh {
     fn next(&mut self) -> KSsa {
-        let v = KSsa(self.0);
+        let v = KSsa::new(self.0);
         self.0 += 1;
         v
     }

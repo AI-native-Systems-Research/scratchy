@@ -31,7 +31,19 @@ use scratchy_subtile::subtile_tape::{
 /// ⛔ A REFUSAL, NEVER A FALLBACK. Dropping back to the `LoweredDecode` bridge on error would
 /// mean two live lowerings again, disagreeing invisibly — the state this module exists to end.
 #[derive(Debug)]
-pub struct TapeLoweringError(pub String);
+pub struct TapeLoweringError(String);
+
+impl TapeLoweringError {
+    /// The error that says `v`.
+    pub fn new(v: String) -> Self {
+        Self(v)
+    }
+
+    /// What it says.
+    pub fn get(&self) -> &String {
+        &self.0
+    }
+}
 
 impl std::fmt::Display for TapeLoweringError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -77,7 +89,19 @@ pub struct TapeStep {
 /// An index into `LoweringInput::ops` — NOT a `SubtileId` and not a slot, though all three erase
 /// to a machine word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SourceOp(pub usize);
+pub struct SourceOp(usize);
+
+impl SourceOp {
+    /// The source op at position `v`.
+    pub const fn new(v: usize) -> Self {
+        Self(v)
+    }
+
+    /// Its position.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
 
 /// One entry of the ROLLED program: a step, or a loop boundary.
 ///
@@ -119,7 +143,7 @@ pub fn graph_for_metal(input: &scratchy_subtile::lower::LoweringInput) -> Subtil
 /// Build the tape metal plays.
 pub fn tape_for_metal(graph: &SubtileIR) -> Result<SubtileTape, TapeLoweringError> {
     let valid = scratchy_subtile::subtile_ir::ValidatedGraph::new(graph)
-        .map_err(|e| TapeLoweringError(format!("graph is not a valid DAG: {e:?}")))?;
+        .map_err(|e| TapeLoweringError::new(format!("graph is not a valid DAG: {e:?}")))?;
     Ok(scratchy_subtile::subtile_tape::lower_dag_to_tape(&valid))
 }
 
@@ -133,7 +157,7 @@ fn resolve_inputs(inputs: &ComputeInputs) -> Result<Vec<StepInput>, TapeLowering
             // silently taking the first would emit a kernel reading a fraction of its input.
             ComputeInput::Computed(slots) => match slots.as_slice() {
                 [one] => Ok(StepInput::Slot(*one)),
-                many => Err(TapeLoweringError(format!(
+                many => Err(TapeLoweringError::new(format!(
                     "input has {} writers; metal binds one buffer per operand and cannot read a \
                      column-split producer",
                     many.len()
@@ -167,7 +191,7 @@ pub fn items_of(graph: &SubtileIR, tape: &SubtileTape) -> Result<Vec<TapeItem>, 
         .op_output
         .iter()
         .enumerate()
-        .map(|(j, t)| (*t, SourceOp(j)))
+        .map(|(j, t)| (*t, SourceOp::new(j)))
         .collect();
     let cell_layers = cell_layers(graph, tape);
     let mut items = Vec::new();
@@ -181,7 +205,7 @@ pub fn items_of(graph: &SubtileIR, tape: &SubtileTape) -> Result<Vec<TapeItem>, 
                     iters: *iters,
                 }),
                 LoopBound::Runtime(_) => {
-                    return Err(TapeLoweringError(
+                    return Err(TapeLoweringError::new(
                         "tape opens a RUNTIME-bound loop; that is the AttnDecode KV sweep, which \
                          metal performs inside AttentionViaCache and has no instruction for"
                             .into(),
@@ -201,7 +225,7 @@ pub fn items_of(graph: &SubtileIR, tape: &SubtileTape) -> Result<Vec<TapeItem>, 
                 // weights to bind for one, and inventing a source op here would bind the
                 // WRONG weights silently.
                 let source_op = *source_of.get(&out).ok_or_else(|| {
-                    TapeLoweringError(format!(
+                    TapeLoweringError::new(format!(
                         "node {} ({:?}) writes tensor {} which no source op produces — it is a \
                          lowering intermediate, and metal binds weights off the source op",
                         node.index(),

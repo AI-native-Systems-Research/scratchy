@@ -145,7 +145,7 @@ fn walk_rows(host: &[u8], out: &mut [u8], walk: RetileWalk<'_>, first: usize, el
                 for (j, d) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let at = (h + j * hstep) * 2;
                     let x = u16::from_le_bytes([host[at], host[at + 1]]);
-                    *d = ieee_to_sen(IeeeF16(x)).0.to_le_bytes();
+                    *d = ieee_to_sen(IeeeF16::new(x)).get().to_le_bytes();
                 }
             }
         }
@@ -301,7 +301,7 @@ mod tests {
                 Element::Fp8 => dev[lin] = host[hoff],
                 Element::F16 => {
                     let x = u16::from_le_bytes([host[hoff * 2], host[hoff * 2 + 1]]);
-                    let v = ieee_to_sen(IeeeF16(x)).0;
+                    let v = ieee_to_sen(IeeeF16::new(x)).get();
                     dev[lin * 2..lin * 2 + 2].copy_from_slice(&v.to_le_bytes());
                 }
             }
@@ -335,7 +335,7 @@ mod tests {
         // spot-check the permutation itself: device(t=1, i=2, s=3) = host(i=2, o=1·4+3=7)
         let lin = ((inn + 2) * stick + 3) as usize;
         let hoff = (2 * out + 7) as usize;
-        let want = ieee_to_sen(IeeeF16(0x3C00 + hoff as u16)).0;
+        let want = ieee_to_sen(IeeeF16::new(0x3C00 + hoff as u16)).get();
         assert_eq!(u16::from_le_bytes([dev[lin * 2], dev[lin * 2 + 1]]), want);
     }
 
@@ -437,7 +437,7 @@ mod tests {
         let host = 0x3C00u16.to_le_bytes();
         let mut dev = [0u8; 2];
         stage_weight(&host, &mut dev, walk, Element::F16);
-        assert_eq!(dev, ieee_to_sen(IeeeF16(0x3C00)).0.to_le_bytes());
+        assert_eq!(dev, ieee_to_sen(IeeeF16::new(0x3C00)).get().to_le_bytes());
     }
 
     /// fp8 is a VERBATIM byte gather — no conversion.
@@ -800,7 +800,7 @@ mod tests {
                 let dev_base = (g * e as usize + exp) * 64;
                 let host_base = exp * n as usize + g * 64;
                 for lane in 0..64usize {
-                    let want = ieee_to_sen(IeeeF16(0x3C00 + (host_base + lane) as u16)).0;
+                    let want = ieee_to_sen(IeeeF16::new(0x3C00 + (host_base + lane) as u16)).get();
                     let got = u16::from_le_bytes([
                         dev[(dev_base + lane) * 2],
                         dev[(dev_base + lane) * 2 + 1],

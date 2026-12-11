@@ -267,7 +267,7 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
             let linked: Vec<&str> = scratchy_forward_compiler::inventory::iter::<
                 scratchy_target_metal::MetalArchRegistration,
             >()
-            .map(|r| r.0.arch_name)
+            .map(|r| r.get().arch_name)
             .collect();
             let why = match miss {
                 ArchLoad::ArchNotCompiled => "this build compiles no variant of that arch",

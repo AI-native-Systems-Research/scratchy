@@ -17,7 +17,7 @@ impl NameGen {
             .iter()
             .filter_map(|op| op.result)
             .chain(func.arguments.iter().map(|(v, _)| *v))
-            .map(|v| v.0)
+            .map(|v| v.get())
             .max()
             .map(|m| m + 1)
             .unwrap_or(0);
@@ -26,7 +26,7 @@ impl NameGen {
 
     /// A fresh identity, guaranteed distinct from every value already seeded past.
     pub fn mint(&mut self) -> Ssa {
-        let v = Ssa(self.next);
+        let v = Ssa::new(self.next);
         self.next += 1;
         v
     }

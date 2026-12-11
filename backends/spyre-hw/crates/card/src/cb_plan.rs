@@ -129,9 +129,9 @@ pub(crate) fn launch_site<T: ktir_superdsc::collective::Tp>(
     let op = &ops[oi];
     let mut off = where_.byte_off;
     let delta = fold_plan::seg_deltas(&op.kv, request, rep, where_.requests.pitch);
-    off[SEG_KV.get()] += delta.kv.0;
-    off[SEG_MASK.get()] += delta.mask.0;
-    off[SEG_INTERMEDIATE.get()] += delta.intermediate.0;
+    off[SEG_KV.get()] += delta.kv.get();
+    off[SEG_MASK.get()] += delta.mask.get();
+    off[SEG_INTERMEDIATE.get()] += delta.intermediate.get();
 
     // PER-LAYER ADDRESS ADVANCE (re-roll weight/KV threading). dxp does NOT apply
     // `ComputeParams::tensor_byte_offsets` to per-op compute addresses (MEASURED: every

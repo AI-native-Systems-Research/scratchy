@@ -150,7 +150,10 @@ pub fn gpu_cores(device: &ProtocolObject<dyn MTLDevice>) -> Option<GpuCores> {
         CFRetained::from_raw(property?)
     };
     let cores = property.downcast_ref::<CFNumber>()?.as_i32()?;
-    u32::try_from(cores).ok().filter(|&n| n > 0).map(GpuCores)
+    u32::try_from(cores)
+        .ok()
+        .filter(|&n| n > 0)
+        .map(GpuCores::new)
 }
 
 /// Whether the default Metal device can create an `MTL4Compiler` (a real

@@ -580,7 +580,7 @@ impl Geom {
 /// `c`'s slots, its block table's stride `max_blocks`.
 fn constants(c: MlaConstants, max_blocks: usize) -> Vec<ConstantValue> {
     let variant = scratchy_target_metal::tape::constants::TapeVariant {
-        cap: ids::MaxBlocksPerSeq(max_blocks as u32),
+        cap: ids::MaxBlocksPerSeq::new(max_blocks as u32),
     };
     let slots: Vec<ConstantValue> = c.into();
     slots.into_iter().map(|c| c.resolve(variant)).collect()
@@ -646,9 +646,9 @@ impl Pool {
 
     fn cache(&self, g: Geom) -> MlaCacheConstants {
         MlaCacheConstants {
-            block_size: ids::BlockSize(self.block_size as u32),
-            blocks_per_chunk: ids::BlocksPerChunk(self.blocks_per_chunk as u32),
-            half_row: ids::HalfRow(g.half() as u32),
+            block_size: ids::BlockSize::new(self.block_size as u32),
+            blocks_per_chunk: ids::BlocksPerChunk::new(self.blocks_per_chunk as u32),
+            half_row: ids::HalfRow::new(g.half() as u32),
         }
     }
 }
@@ -708,7 +708,7 @@ fn mla_rope_q_rotates_each_heads_rope_part() {
     let table = rotary(512, g.rope);
     for pairing in PAIRINGS {
         let row = MlaRowConstants {
-            threads: ids::ThreadCount(32),
+            threads: ids::ThreadCount::new(32),
             pairing,
         };
         let constants = constants(
@@ -797,7 +797,7 @@ fn mla_append_writes_each_tokens_latent_row() {
         // Fewer threads than lanes: each thread takes several.
         let threads = 256usize;
         let row = MlaRowConstants {
-            threads: ids::ThreadCount(threads as u32),
+            threads: ids::ThreadCount::new(threads as u32),
             pairing,
         };
         let constants = constants(
@@ -933,11 +933,11 @@ fn mla_attend_matches_reference() {
             );
             let (rows, max_blocks) = (case.rows, case.max_blocks);
             let tiling = MlaAttendTiling {
-                heads_per_tg: ids::NumQHeads(heads_per_tg as u32),
-                simdgroups: ids::SimdgroupCount(simdgroups as u32),
-                parts: ids::KvPartitions(parts as u32),
-                partial: ids::PartialStride(g.latent as u32 + 2),
-                merge_threads: ids::ThreadCount(256),
+                heads_per_tg: ids::NumQHeads::new(heads_per_tg as u32),
+                simdgroups: ids::SimdgroupCount::new(simdgroups as u32),
+                parts: ids::KvPartitions::new(parts as u32),
+                partial: ids::PartialStride::new(g.latent as u32 + 2),
+                merge_threads: ids::ThreadCount::new(256),
             };
             let constants = constants(
                 MlaConstants {
@@ -1181,9 +1181,9 @@ fn mla_attend_tiles_matches_reference() {
         // Two blocks a chunk: a sequence's pages straddle chunks.
         let blocks_per_chunk = 2;
         let pool = MlaCacheConstants {
-            block_size: ids::BlockSize(block_size as u32),
-            blocks_per_chunk: ids::BlocksPerChunk(blocks_per_chunk as u32),
-            half_row: ids::HalfRow(g.half() as u32),
+            block_size: ids::BlockSize::new(block_size as u32),
+            blocks_per_chunk: ids::BlocksPerChunk::new(blocks_per_chunk as u32),
+            half_row: ids::HalfRow::new(g.half() as u32),
         };
         let Some(tile) = MlaAttendTiles::new(unit, &mla, &pool) else {
             // The matrix unit's 32-lane slices: the small row's 40-lane halves are none.

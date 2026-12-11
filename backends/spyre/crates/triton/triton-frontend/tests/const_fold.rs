@@ -73,10 +73,10 @@ fn returned(m: &Module) -> Returned {
     let def = find_def(&block.ops, v).expect("the result has a definition");
     if def.name == "arith.constant" {
         match def.attrs.get("value") {
-            Some(Attr::Float(b, _)) => return Returned::Const(b.0),
+            Some(Attr::Float(b, _)) => return Returned::Const(b.bits()),
             Some(Attr::DenseSplat(inner, _)) => {
                 if let Attr::Float(b, _) = &**inner {
-                    return Returned::Const(b.0);
+                    return Returned::Const(b.bits());
                 }
             }
             _ => {}
@@ -466,7 +466,7 @@ fn computing(m: &Module, var: &str) -> Vec<String> {
         .filter(|o| {
             o.results
                 .iter()
-                .any(|r| m.values[r.0 as usize].loc.name() == Some(var))
+                .any(|r| m.values[r.get() as usize].loc.name() == Some(var))
         })
         .map(|o| o.name.clone())
         .collect()

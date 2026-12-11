@@ -176,15 +176,14 @@ fn superdsc_model_head_dim(model: &ModelParams) -> u64 {
 fn superdsc_rotary_kind(
     model: &ModelParams,
     hd: u64,
-    theta: f64,
     local: bool,
 ) -> scratchy_target_spyre::wiring::RotaryKind {
-    let theta_bits = (theta as f32).to_bits();
+    // θ is the config's, typed at load (stated, or its arch's own default).
+    let theta = model.text.rope_theta;
     if local {
-        let local_theta = model.text.rope_local_for(&model.source_stem).get();
         scratchy_target_spyre::wiring::RotaryKind::Default {
             head_dim: hd as u32,
-            theta_bits: (local_theta as f32).to_bits(),
+            theta: model.text.rope_local_for(&model.source_stem),
         }
     } else {
         let g_hd = model
@@ -196,7 +195,7 @@ fn superdsc_rotary_kind(
             Some(f) if g_hd != hd as u32 && (f - 1.0).abs() > 1e-9 => {
                 scratchy_target_spyre::wiring::RotaryKind::Proportional {
                     head_dim: g_hd,
-                    theta_bits,
+                    theta,
                     rotated: (f * g_hd as f64).round() as u32,
                 }
             }
@@ -204,7 +203,7 @@ fn superdsc_rotary_kind(
                 // Uniform: the class is the base head dim and θ (g_hd == hd
                 // here whenever the factor is absent).
                 head_dim: g_hd,
-                theta_bits,
+                theta,
             },
         }
     }
@@ -645,9 +644,16 @@ fn emit_superdsc_wiring(
     let nqh = u32l(heads as u32);
     let kv_dim = u32l((b("num_key_value_heads").max(1) * hd) as u32);
     // θ is the config's, typed at load (stated, or its arch's own default), the same value the
-    // numeric gate's prefill probe stages its rows by.
-    let theta = model.text.rope_theta.get() as f32;
-    let theta_bits = u32l(theta.to_bits());
+    // numeric gate's prefill probe stages its rows by. Spelled as the float it is — `f64`'s
+    // shortest round-trip literal through its checked constructor, so the baked value is the
+    // bake's own, bit for bit, and a baked θ that breaks the law fails the build.
+    let theta_toks = |theta: scratchy_target_spyre::wiring::RopeTheta| {
+        let lit = proc_macro2::Literal::f64_suffixed(theta.get());
+        quote! {
+            ::scratchy_target_spyre::wiring::RopeTheta::try_new(#lit).expect("a rope base θ")
+        }
+    };
+    let rope_theta = theta_toks(model.text.rope_theta);
 
     // cos/sin carry their FULL column width: GQA gives more than one (Q vs K),
     // each filled by tiling the per-position rotary row across heads.
@@ -665,30 +671,27 @@ fn emit_superdsc_wiring(
     // spelling — derived, never re-derived, so the wiring's baked tables and
     // the gate's staged rows cannot disagree.
     let rot_kind = |local: bool| -> proc_macro2::TokenStream {
-        match superdsc_rotary_kind(model, hd, f64::from(theta), local) {
-            scratchy_target_spyre::wiring::RotaryKind::Default {
-                head_dim,
-                theta_bits,
-            } => {
+        match superdsc_rotary_kind(model, hd, local) {
+            scratchy_target_spyre::wiring::RotaryKind::Default { head_dim, theta } => {
                 let hd_lit = u32l(head_dim);
-                let tb = u32l(theta_bits);
+                let th = theta_toks(theta);
                 quote! {
                     ::scratchy_target_spyre::wiring::RotaryKind::Default {
-                        head_dim: #hd_lit, theta_bits: #tb,
+                        head_dim: #hd_lit, theta: #th,
                     }
                 }
             }
             scratchy_target_spyre::wiring::RotaryKind::Proportional {
                 head_dim,
-                theta_bits,
+                theta,
                 rotated,
             } => {
                 let hd_lit = u32l(head_dim);
-                let tb = u32l(theta_bits);
+                let th = theta_toks(theta);
                 let r = u32l(rotated);
                 quote! {
                     ::scratchy_target_spyre::wiring::RotaryKind::Proportional {
-                        head_dim: #hd_lit, theta_bits: #tb, rotated: #r,
+                        head_dim: #hd_lit, theta: #th, rotated: #r,
                     }
                 }
             }
@@ -724,7 +727,7 @@ fn emit_superdsc_wiring(
     // source so every stager reads it and none derives it. A signed table is spelled through
     // `SignedSin::baked`, whose one-sign-per-stick law is const-evaluated in the wiring static.
     let sin_table = |local: bool| -> proc_macro2::TokenStream {
-        let kind = superdsc_rotary_kind(model, hd, f64::from(theta), local);
+        let kind = superdsc_rotary_kind(model, hd, local);
         match scratchy_target_spyre::wiring::sin_table_of(kind, &model.source_stem) {
             scratchy_target_spyre::wiring::SinTable::Plain => {
                 quote! { ::scratchy_target_spyre::wiring::SinTable::Plain }
@@ -1523,7 +1526,7 @@ fn emit_superdsc_wiring(
                 layers: #n_layers,
                 head_dim: #head_dim,
                 nqh: #nqh,
-                rope_theta_bits: #theta_bits,
+                rope_theta: #rope_theta,
             },
             rope_class_hds: &[#(#rope_class_hds),*],
             attn_class_hds: &[#(#attn_class_hds),*],
@@ -2605,7 +2608,7 @@ impl<'b> PlacesInterner<'b> {
                     .map(|r| proc_macro2::Literal::u32_unsuffixed(*r));
                 items.push(quote! {
                     static #id: __KPlaceTable<'static> =
-                        __KPlaceTable::baked(&#rows_id, &[#(__KRow(#rows)),*]);
+                        __KPlaceTable::baked(&#rows_id, &[#(__KRow::new(#rows)),*]);
                 });
                 id
             })
@@ -3304,7 +3307,7 @@ fn reroll_tokens(
     let fallback_rung = proc_macro2::Literal::u32_unsuffixed(ladder.fallback());
     let sib = |s: &scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::SiblingFp<'_>| {
         let inner = cow_str(s.as_str());
-        quote! { ::scratchy_target_spyre::bundle_code::SiblingFp(#inner) }
+        quote! { ::scratchy_target_spyre::bundle_code::SiblingFp::new(#inner) }
     };
     let (prefix, suffix) = (sib(prefix), sib(suffix));
     let bodies = bodies.iter().map(sib);
@@ -3602,14 +3605,14 @@ fn emu_prefill_lx_width(fuf: &Fuf, model: &ModelParams, prefix_len: u32) -> u32 
     for n in &fuf.nodes {
         for inp in &n.inputs {
             if let FufInput::Tile { id, .. } = inp {
-                has_consumer[id.0 as usize] = true;
+                has_consumer[id.get() as usize] = true;
             }
         }
     }
     let result = fuf
         .nodes
         .iter()
-        .rposition(|n| !has_consumer[n.id.0 as usize])
+        .rposition(|n| !has_consumer[n.id.get() as usize])
         .expect("the FUF has a result tail");
     let result_width = fuf.nodes[result]
         .outputs
@@ -3636,7 +3639,9 @@ fn emu_prefill_lx_width(fuf: &Fuf, model: &ModelParams, prefix_len: u32) -> u32 
                 "[wavefront] {}: the emu prefill-width derivation needs every \
                  seq-scaled gemm's width closed under the model's bounds; gemm tile {} \
                  states N = {:?} — a symbolic output width cannot be LX-planned",
-                model.source_stem, node.id.0, out[1]
+                model.source_stem,
+                node.id.get(),
+                out[1]
             );
         };
         let is_lm_head_tail = result_width == Some(n)
@@ -4806,7 +4811,7 @@ pub(crate) fn dump_wavefront_mega(
                     query_rows,
                 ) {
                     Ok(w) => w,
-                    Err(e) => panic!("[spyre] {base}: wiring not lowerable — {}", e.0),
+                    Err(e) => panic!("[spyre] {base}: wiring not lowerable — {}", e.get()),
                 };
                 use scratchy_target_spyre::lower_subtile_tape_to_superdsc as superdsc;
                 // RE-ROLL the layer loop (the 40-min-compile fix): instead of lowering
@@ -4855,7 +4860,7 @@ pub(crate) fn dump_wavefront_mega(
                     // start==0 chunk, FULL for the continuation bundle.
                     rows_are_requests,
                     query_rows,
-                    scratchy_target_spyre::superdsc_bake::ModelName(&model.name),
+                    scratchy_target_spyre::superdsc_bake::ModelName::new(&model.name),
                 )
                 .map(|rolled| {
                     // The walk rungs: every bucket below a whole-pool walk — a
@@ -4909,7 +4914,7 @@ pub(crate) fn dump_wavefront_mega(
                         ladder.into_par_iter().map(|(rung, rung_swept)| {
                             match superdsc::lower_subtile_tape_to_superdsc::<$W, _>(
                                 &tape_rolled, folded, &weight_ids, rung, rows_are_requests, query_rows,
-                                scratchy_target_spyre::superdsc_bake::ModelName(&model.name),
+                                scratchy_target_spyre::superdsc_bake::ModelName::new(&model.name),
                             ) {
                                 Ok(rr) => (rung, rung_swept, rr),
                                 // ⛔ A RUNG THE LADDER ASKED FOR MUST LOWER (#1023). Dropping it
@@ -5605,7 +5610,6 @@ pub(crate) fn dump_wavefront_mega(
                                         let prefill_classes: Option<PrefillRotaryClasses> =
                                             prefill_mq.map(|mq| {
                                             let hd = superdsc_model_head_dim(model);
-                                            let theta = model.text.rope_theta.get();
                                             let mut rotary_cos = Vec::new();
                                             let mut rotary_sin = Vec::new();
                                             for (i, b) in lwd.bindings().iter().enumerate() {
@@ -5618,8 +5622,7 @@ pub(crate) fn dump_wavefront_mega(
                                                     }
                                                     _ => continue,
                                                 };
-                                                let kind =
-                                                    superdsc_rotary_kind(model, hd, theta, local);
+                                                let kind = superdsc_rotary_kind(model, hd, local);
                                                 let pair = (i as u32, kind);
                                                 if want_cos {
                                                     rotary_cos.push(pair)
@@ -6282,7 +6285,7 @@ pub(crate) fn dump_wavefront_mega(
                     })
                     .filter_map(|b| match b {
                         scratchy_subtile::handoff::SourceBinding::Weight { id, index } => {
-                            Some(families.field_stem(WeightId(*id), *index))
+                            Some(families.field_stem(WeightId::new(*id), *index))
                         }
                         _ => None,
                     })
@@ -7140,7 +7143,7 @@ pub(crate) fn dump_wavefront_mega(
             let fp = fp.borrow().clone().unwrap_or_default();
             let l = proc_macro2::Literal::string(&fp);
             quote! {
-                ::scratchy_target_spyre::manifest::KtirBundleData { fp: #l }
+                ::scratchy_target_spyre::manifest::KtirBundleData::new(#l)
             }
         };
         let decode_lits: Vec<proc_macro2::TokenStream> = vec![fp_lit(&superdsc_fp)];
@@ -7384,24 +7387,22 @@ pub(crate) fn dump_wavefront_mega(
                     let fp = proc_macro2::Literal::string(&fp);
                     // The prefill bundle and its wiring ship together or not at all, as the
                     // one-rank world's do.
-                    let (prefill, prefill_wiring) = match (
-                        tp_prefill_fp.borrow().clone(),
-                        prefill_wiring,
-                    ) {
-                        (Some(pfp), Some(pw)) => {
-                            let pfp = proc_macro2::Literal::string(&pfp);
-                            (
-                                quote! { ::core::option::Option::Some(
-                                    ::scratchy_target_spyre::manifest::KtirBundleData { fp: #pfp }
-                                ) },
-                                quote! { ::core::option::Option::Some(#pw) },
-                            )
-                        }
-                        _ => (
-                            quote! { ::core::option::Option::None },
-                            quote! { ::core::option::Option::None },
-                        ),
-                    };
+                    let (prefill, prefill_wiring) =
+                        match (tp_prefill_fp.borrow().clone(), prefill_wiring) {
+                            (Some(pfp), Some(pw)) => {
+                                let pfp = proc_macro2::Literal::string(&pfp);
+                                (
+                                    quote! { ::core::option::Option::Some(
+                                        ::scratchy_target_spyre::manifest::KtirBundleData::new(#pfp)
+                                    ) },
+                                    quote! { ::core::option::Option::Some(#pw) },
+                                )
+                            }
+                            _ => (
+                                quote! { ::core::option::Option::None },
+                                quote! { ::core::option::Option::None },
+                            ),
+                        };
                     let (tp_prompt_field, tp_decode_rung_lits) = ladder_lits(
                         &tp_prefill_rungs.borrow(),
                         &tp_decode_rungs.borrow(),
@@ -7417,7 +7418,7 @@ pub(crate) fn dump_wavefront_mega(
                         ::scratchy_target_spyre::wiring::TpForward::<
                             ::scratchy_target_spyre::bundle_code::collective::Build,
                         > {
-                            decode: ::scratchy_target_spyre::manifest::KtirBundleData { fp: #fp },
+                            decode: ::scratchy_target_spyre::manifest::KtirBundleData::new(#fp),
                             prefill: #prefill,
                             decode_rungs: &[#(#tp_decode_rung_lits),*],
                             #tp_prompt_field
@@ -7592,8 +7593,12 @@ mod tests {
             assert_eq!(rows.matches(tid).count(), 1, "{tid} is one row");
         }
         assert_eq!(rows.matches("__KPlacement {").count(), 3);
-        assert_eq!(items[1].to_string().matches("__KRow (").count(), 2);
-        assert!(items[2].to_string().contains("[__KRow (1) , __KRow (2)]"));
+        assert_eq!(items[1].to_string().matches("__KRow :: new (").count(), 2);
+        assert!(
+            items[2]
+                .to_string()
+                .contains("[__KRow :: new (1) , __KRow :: new (2)]")
+        );
         assert_eq!(
             rendered[0], rendered[1],
             "one table, one static named by both"

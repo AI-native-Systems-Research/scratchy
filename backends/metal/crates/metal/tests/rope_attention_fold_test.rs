@@ -222,13 +222,13 @@ fn run(c: &Case, how: Run) -> Option<Left> {
     let out = shared(&device, &vec![0u16; nq * hd]);
 
     let writer_constants: Vec<ConstantValue> = RopeAppendConstants {
-        head_dim: HeadDim(hd as u32),
-        num_q_heads: NumQHeads(nq as u32),
-        num_kv_heads: NumKvHeads(nkv as u32),
-        rot_dim: RotDim(c.rot_dim as u32),
-        block_size: BlockSize(BLOCK_SIZE as u32),
-        blocks_per_chunk: BlocksPerChunk(c.blocks_per_chunk as u32),
-        pair_off: RopePairOff(c.pair_off as u32),
+        head_dim: HeadDim::new(hd as u32),
+        num_q_heads: NumQHeads::new(nq as u32),
+        num_kv_heads: NumKvHeads::new(nkv as u32),
+        rot_dim: RotDim::new(c.rot_dim as u32),
+        block_size: BlockSize::new(BLOCK_SIZE as u32),
+        blocks_per_chunk: BlocksPerChunk::new(c.blocks_per_chunk as u32),
+        pair_off: RopePairOff::new(c.pair_off as u32),
         rope_on_read: c.spans.then_some(1),
         int8: c.int8.map(|_| KvInt8Constants),
         query_only: false,

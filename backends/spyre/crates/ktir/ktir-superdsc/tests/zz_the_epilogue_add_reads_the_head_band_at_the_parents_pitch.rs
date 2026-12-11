@@ -148,7 +148,7 @@ fn the_epilogue_add_reads_its_head_band_at_the_parents_pitch() {
                 &mut sym,
                 Some(&l),
             )
-            .unwrap_or_else(|e| panic!("the door must lower the epilogue add: {}", e.message)),
+            .unwrap_or_else(|e| panic!("the door must lower the epilogue add: {}", e.get())),
         );
     }
     assert_eq!(

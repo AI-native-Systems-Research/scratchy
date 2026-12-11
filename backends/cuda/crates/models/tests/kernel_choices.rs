@@ -17,9 +17,7 @@ use scratchy_target_cuda::step::{
 
 /// The split an `n` × `k` GEMV over `pairs` slices takes.
 fn split(n: u32, k: u32, pairs: u32) -> GemvSplit {
-    GemvSplit {
-        splits: gemv_splits(n, k, pairs),
-    }
+    GemvSplit::new(gemv_splits(n, k, pairs))
 }
 
 /// The split of an expert GEMV at its `m · top_k` pairs.

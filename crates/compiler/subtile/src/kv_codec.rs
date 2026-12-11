@@ -202,7 +202,12 @@ pub fn expand_kv_codec(
     if !codes {
         return Ok(l.clone());
     }
-    let first_id = l.op_expansion.iter().flatten().map(|e| e.id.0 + 1).max();
+    let first_id = l
+        .op_expansion
+        .iter()
+        .flatten()
+        .map(|e| e.id.get() + 1)
+        .max();
     let mut x = Expander {
         l,
         ops: Vec::with_capacity(ops.len()),
@@ -364,7 +369,7 @@ impl Expander<'_> {
             return Err(KvCodecError::AlreadyExpanded { op: i, name });
         }
         self.next += 1;
-        Ok(ExpansionId(self.next - 1))
+        Ok(ExpansionId::new(self.next - 1))
     }
 
     /// A coded KV writer, then its encodes: each the cache half it filled, its rotary row (a
@@ -518,7 +523,7 @@ pub fn expand_kv_quantize<E: EmbedState>(
 ) -> Result<LoweredDecode<E>, KvCodecError> {
     let ops = &l.input.ops;
     let mut next = (l.op_expansion.iter().flatten())
-        .map(|e| e.id.0 + 1)
+        .map(|e| e.id.get() + 1)
         .max()
         .unwrap_or(0);
     let (mut out, mut tiles, mut expansion) = (Vec::new(), Vec::new(), Vec::new());
@@ -613,7 +618,7 @@ pub fn expand_kv_quantize<E: EmbedState>(
             return Err(KvCodecError::AlreadyExpanded { op: i, name });
         }
         let own = Some(Expansion {
-            id: ExpansionId(next),
+            id: ExpansionId::new(next),
             guard: None,
         });
         next += 1;

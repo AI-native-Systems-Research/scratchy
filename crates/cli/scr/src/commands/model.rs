@@ -121,18 +121,18 @@ pub(crate) fn cached_models(cache_dir: &Path) -> Vec<(String, PathBuf)> {
 pub async fn run_model_rm(args: RmArgs) -> anyhow::Result<()> {
     let cache_dir = hf_cache_dir();
     // "org/name" → "models--org--name"
-    let dir_name = format!("models--{}", args.model.replace('/', "--"));
+    let dir_name = format!("models--{}", args.get().replace('/', "--"));
     let model_dir = cache_dir.join(&dir_name);
 
     if !model_dir.is_dir() {
         anyhow::bail!(
             "Model '{}' not found in cache. Run `scr model ls` to see cached models.",
-            args.model
+            args.get()
         );
     }
 
     let size = dir_size(&model_dir);
-    println!("Removing {} ({})...", args.model, format_size(size));
+    println!("Removing {} ({})...", args.get(), format_size(size));
     std::fs::remove_dir_all(&model_dir)?;
     println!("Done.");
     Ok(())

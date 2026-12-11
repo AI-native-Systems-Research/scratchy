@@ -160,10 +160,12 @@ pub(crate) fn weight_sources<E: scratchy_subtile::handoff::EmbedState>(
         .enumerate()
         .map(|(i, b)| {
             let (id, index, is_scale, bundle_tensor) = match b {
-                SourceBinding::Weight { id, index } => (WeightId(*id), *index, false, None),
-                SourceBinding::WeightScale { id, index } => (WeightId(*id), *index, true, None),
+                SourceBinding::Weight { id, index } => (WeightId::new(*id), *index, false, None),
+                SourceBinding::WeightScale { id, index } => {
+                    (WeightId::new(*id), *index, true, None)
+                }
                 SourceBinding::BundleTensor { id, index, tensor } => {
-                    (WeightId(*id), *index, false, Some(*tensor))
+                    (WeightId::new(*id), *index, false, Some(*tensor))
                 }
                 _ => return None,
             };
@@ -232,7 +234,7 @@ fn emit_weight_bindings(
             scratchy_forward_compiler_macro::codegen::AccessorGroupKind::LayeredContiguous => {
                 for (idx, acc) in &g.entries {
                     let l = proc_macro2::Literal::usize_unsuffixed(
-                        idx.map(|u| u.0 as usize).unwrap_or(0),
+                        idx.map(|u| u.get() as usize).unwrap_or(0),
                     );
                     access.insert(acc.name.to_string(), quote! { w.#base[#l] });
                 }

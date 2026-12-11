@@ -24,9 +24,19 @@ pub use triton_frontend::ttir::Shape;
 /// passes read it invites a pass that behaves differently for `%acc` than for
 /// `%17`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Ssa(pub u32);
+pub struct Ssa(u32);
 
 impl Ssa {
+    /// The SSA value numbered `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
     pub fn slot(self) -> usize {
         self.0 as usize
     }
@@ -1519,7 +1529,7 @@ impl Module {
 
     /// Mint a fresh SSA name.
     pub fn fresh(&mut self) -> Ssa {
-        let v = Ssa(self.next_ssa);
+        let v = Ssa::new(self.next_ssa);
         self.next_ssa += 1;
         v
     }

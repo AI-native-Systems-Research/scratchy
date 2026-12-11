@@ -24,10 +24,20 @@ use serde::{Deserialize, Serialize};
 pub struct SpansConfig {
     /// Emit debug logging for span operations (hash resets, recomputation, etc.).
     /// Env: `VLLM_V1_SPANS_DEBUG` (default: `false`).
-    pub debug: bool,
+    debug: bool,
 }
 
 impl SpansConfig {
+    /// The configuration, with span debug logging on when `debug`.
+    pub const fn new(debug: bool) -> Self {
+        Self { debug }
+    }
+
+    /// Whether span operations emit debug logging.
+    pub const fn get(&self) -> bool {
+        self.debug
+    }
+
     /// Build a `SpansConfig` from environment variables.
     ///
     /// | Variable | Type | Default |
@@ -60,7 +70,7 @@ mod tests {
 
     #[test]
     fn test_spans_config_roundtrip() {
-        let cfg = SpansConfig { debug: true };
+        let cfg = SpansConfig::new(true);
         let json = serde_json::to_string(&cfg).unwrap();
         let cfg2: SpansConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(cfg.debug, cfg2.debug);

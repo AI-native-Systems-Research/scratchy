@@ -188,7 +188,7 @@ fn make_pipelines() -> Option<(common::Device, SpecializedPipelines)> {
     cache.register_baked(&baked_kernels(&keys));
     // A GEMM binds no variant-bound constant: any variant serves.
     let variant = scratchy_target_metal::tape::constants::TapeVariant {
-        cap: scratchy_target_metal::tape::ids::MaxBlocksPerSeq(128),
+        cap: scratchy_target_metal::tape::ids::MaxBlocksPerSeq::new(128),
     };
     Some((
         device,

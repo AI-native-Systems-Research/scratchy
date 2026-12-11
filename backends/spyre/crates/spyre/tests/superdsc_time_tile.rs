@@ -659,11 +659,10 @@ fn a_second_same_class_pin_in_one_program_refuses_at_the_pair() {
     let mut sym = 0i64;
     let mut scope = ktir_superdsc::placement::LxScope::for_test();
     norm_in(&l, "a", 7, &mut sym, &mut scope).expect("the program's first norm of the class");
-    let Err(ktir_superdsc::superdsc_error::SuperDscError(err)) =
-        norm_in(&l, "b", 17, &mut sym, &mut scope)
-    else {
+    let Err(err) = norm_in(&l, "b", 17, &mut sym, &mut scope) else {
         panic!("a second same-class pin in one program must refuse");
     };
+    let err = err.get();
     assert!(
         err.contains("both of the 8192-byte class in ONE program"),
         "{err}"
@@ -696,10 +695,10 @@ fn a_second_same_class_pin_refuses_without_a_layout_too() {
         )
     };
     norm_no_layout(7, &mut scope).expect("the program's first norm of the class");
-    let Err(ktir_superdsc::superdsc_error::SuperDscError(err)) = norm_no_layout(17, &mut scope)
-    else {
+    let Err(err) = norm_no_layout(17, &mut scope) else {
         panic!("a second same-class pin in one program, layout or not, must refuse");
     };
+    let err = err.get();
     assert!(
         err.contains("both of the 8192-byte class in ONE program"),
         "{err}"
@@ -951,7 +950,7 @@ fn an_unbatched_fp16_matmul_is_one_descriptor() {
             true,
             // The graph's own extent pair: 64 rows that are 64 requests — one row each.
             graph,
-            scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
+            scratchy_target_spyre::superdsc_bake::ModelName::new("fixture"),
         )
         .expect("KTIR for a 64x16384x2048 matmul");
     let (dscs, _) = superdsc::lower_graph_to_superdsc::<ktir_superdsc::collective::TpWorld<1>, _>(
@@ -961,7 +960,7 @@ fn an_unbatched_fp16_matmul_is_one_descriptor() {
         true,
         // Same pair as the KTIR half above: 64 requests of one row.
         graph,
-        scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
+        scratchy_target_spyre::superdsc_bake::ModelName::new("fixture"),
     )
     .expect("SuperDSC for a 64x16384x2048 matmul");
     let [e] = &dscs[..] else {

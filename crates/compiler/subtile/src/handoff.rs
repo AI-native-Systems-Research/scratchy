@@ -22,7 +22,19 @@ pub use scratchy_tensors::compiler_ids::{UnrollIndex, WeightId};
 
 /// Dense tile index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TileId(pub u32);
+pub struct TileId(u32);
+
+impl TileId {
+    /// The tile at index `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its index.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// Which tensor inside a multi-tensor MoE weight bundle a
 /// [`SourceBinding::BundleTensor`] names.
@@ -585,7 +597,19 @@ pub struct TargetBucket {
 
 /// One construct's expansion into ops (see [`LoweredDecode::op_expansion`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ExpansionId(pub u32);
+pub struct ExpansionId(u32);
+
+impl ExpansionId {
+    /// The expansion numbered `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// An op's place in an expansion: the construct, and the guard it runs under (`None`: always).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

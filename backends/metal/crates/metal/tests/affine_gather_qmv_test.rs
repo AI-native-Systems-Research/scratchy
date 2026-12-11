@@ -26,11 +26,11 @@ use scratchy_target_metal::tape::kernel_constants::{
 fn gather_constants(k: u32, n_out: u32, top_k: u32) -> AffineGatherQmvConstants {
     AffineGatherQmvConstants {
         qmv: AffineQmvConstants {
-            k: KDimI32(k as i32),
-            n: NDimI32(n_out as i32),
+            k: KDimI32::new(k as i32),
+            n: NDimI32::new(n_out as i32),
             codes: AffineCodes::AsWritten,
         },
-        rows: GatherRows::Tokens(TopK(top_k)),
+        rows: GatherRows::Tokens(TopK::new(top_k)),
     }
 }
 
@@ -1526,13 +1526,13 @@ fn routed_gated_b3_case(num_experts: usize, k: usize, n_out: usize, top_k: usize
     let mut constants: Vec<ConstantValue> =
         gather_constants(k as u32, n_out as u32, top_k as u32).into();
     constants.push(ConstantValue::int(
-        scratchy_target_metal::tape::constants::ConstSlot(3),
+        scratchy_target_metal::tape::constants::ConstSlot::new(3),
         0, // SiLU
     ));
     let routed: Vec<ConstantValue> = RoutedConstants {
-        experts: NumExperts(num_experts as u32),
+        experts: NumExperts::new(num_experts as u32),
         program: RouteProgram {
-            pre: RoutePre::SigmoidBias(LayerId(0)),
+            pre: RoutePre::SigmoidBias(LayerId::new(0)),
             scale: None,
             post: RoutePost::Renorm,
             expert_scale: None,

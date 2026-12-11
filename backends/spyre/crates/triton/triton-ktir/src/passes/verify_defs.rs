@@ -252,9 +252,9 @@ fn verify_module_region(
                 return Err(violation_of(
                     pass,
                     op.kind.spelling().to_string(),
-                    op.result().map(|r| r.0),
+                    op.result().map(|r| r.get()),
                     i,
-                    v.0,
+                    v.get(),
                     everywhere.contains(v),
                 ));
             }
@@ -287,9 +287,9 @@ fn verify_irfunction_region(
                 return Err(violation_of(
                     pass,
                     kind_of(o),
-                    o.result.map(|r| r.0),
+                    o.result.map(|r| r.get()),
                     i,
-                    v.0,
+                    v.get(),
                     everywhere.contains(v),
                 ));
             }
@@ -410,7 +410,7 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(pass, "test-pass");
-                assert_eq!(value, v.0);
+                assert_eq!(value, v.get());
                 assert_eq!(operand, 0);
                 assert_eq!(got_op, op);
             }
@@ -434,7 +434,7 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(pass, "test-pass");
-                assert_eq!(value, v.0);
+                assert_eq!(value, v.get());
                 assert_eq!(operand, 0);
                 assert_eq!(got_op, op);
             }
@@ -453,7 +453,7 @@ mod tests {
             Err(Violation::OutOfScope {
                 op: got_op, value, ..
             }) => {
-                assert_eq!(value, v.0);
+                assert_eq!(value, v.get());
                 assert_eq!(got_op, op);
             }
             other => panic!("expected OutOfScope, got {other:?}"),
@@ -480,18 +480,22 @@ mod tests {
         let a = Arena::new();
         // Defines %1 (in `result`) and %2 (in `result_names`); the use of %2
         // must resolve.
-        let multi = KOperation::new(&a, Some(KSsa(1)), KOpKind::ScfFor, &[KSsa(0)])
+        let multi = KOperation::new(&a, Some(KSsa::new(1)), KOpKind::ScfFor, &[KSsa::new(0)])
             .with_attr(
                 &a,
                 KAttrKey::ResultNames,
-                KAttr::Ssas(a.ssa(vec![KSsa(1), KSsa(2)])),
+                KAttr::Ssas(a.ssa(vec![KSsa::new(1), KSsa::new(2)])),
             )
             .with_attr(&a, KAttrKey::NumResults, KAttr::Int(2));
-        let use_second =
-            KOperation::new(&a, Some(KSsa(3)), KOpKind::ArithAddf, &[KSsa(2), KSsa(2)]);
+        let use_second = KOperation::new(
+            &a,
+            Some(KSsa::new(3)),
+            KOpKind::ArithAddf,
+            &[KSsa::new(2), KSsa::new(2)],
+        );
         let f = IRFunction {
             name: a.str("k".into()),
-            arguments: a.args(vec![(KSsa(0), KIrType::Index)]),
+            arguments: a.args(vec![(KSsa::new(0), KIrType::Index)]),
             operations: a.ops(vec![multi, use_second]),
             grid: (1, 1, 1),
             return_type: None,
@@ -508,12 +512,30 @@ mod tests {
         let a = Arena::new();
         let body = a.ops(vec![
             // Uses the induction variable %4 and the carry %5.
-            KOperation::new(&a, Some(KSsa(6)), KOpKind::ArithAddf, &[KSsa(4), KSsa(5)]),
-            KOperation::new(&a, None, KOpKind::ScfYield, &[KSsa(6)]),
+            KOperation::new(
+                &a,
+                Some(KSsa::new(6)),
+                KOpKind::ArithAddf,
+                &[KSsa::new(4), KSsa::new(5)],
+            ),
+            KOperation::new(&a, None, KOpKind::ScfYield, &[KSsa::new(6)]),
         ]);
-        let for_op = KOperation::new(&a, Some(KSsa(7)), KOpKind::ScfFor, &[KSsa(1), KSsa(1)])
-            .with_attr(&a, KAttrKey::IterVar, KAttr::Ssas(a.ssa(vec![KSsa(4)])))
-            .with_attr(&a, KAttrKey::IterArgs, KAttr::Ssas(a.ssa(vec![KSsa(5)])));
+        let for_op = KOperation::new(
+            &a,
+            Some(KSsa::new(7)),
+            KOpKind::ScfFor,
+            &[KSsa::new(1), KSsa::new(1)],
+        )
+        .with_attr(
+            &a,
+            KAttrKey::IterVar,
+            KAttr::Ssas(a.ssa(vec![KSsa::new(4)])),
+        )
+        .with_attr(
+            &a,
+            KAttrKey::IterArgs,
+            KAttr::Ssas(a.ssa(vec![KSsa::new(5)])),
+        );
         let for_op = KOperation {
             regions: a.regions(vec![body]),
             ..for_op
@@ -522,12 +544,17 @@ mod tests {
         let marker = KOperation::new(&a, None, KOpKind::RegionBb0Args, &[]).with_attr(
             &a,
             KAttrKey::Names,
-            KAttr::Ssas(a.ssa(vec![KSsa(8)])),
+            KAttr::Ssas(a.ssa(vec![KSsa::new(8)])),
         );
-        let use_bb0 = KOperation::new(&a, Some(KSsa(9)), KOpKind::ArithAddf, &[KSsa(8), KSsa(7)]);
+        let use_bb0 = KOperation::new(
+            &a,
+            Some(KSsa::new(9)),
+            KOpKind::ArithAddf,
+            &[KSsa::new(8), KSsa::new(7)],
+        );
         let f = IRFunction {
             name: a.str("k".into()),
-            arguments: a.args(vec![(KSsa(1), KIrType::Index)]),
+            arguments: a.args(vec![(KSsa::new(1), KIrType::Index)]),
             operations: a.ops(vec![marker, for_op, use_bb0]),
             grid: (1, 1, 1),
             return_type: None,
@@ -544,20 +571,39 @@ mod tests {
     fn an_irfunction_use_of_a_region_def_outside_the_region_is_refused() {
         let a = Arena::new();
         let body = a.ops(vec![
-            KOperation::new(&a, Some(KSsa(5)), KOpKind::ArithAddf, &[KSsa(4), KSsa(4)]),
-            KOperation::new(&a, None, KOpKind::ScfYield, &[KSsa(5)]),
+            KOperation::new(
+                &a,
+                Some(KSsa::new(5)),
+                KOpKind::ArithAddf,
+                &[KSsa::new(4), KSsa::new(4)],
+            ),
+            KOperation::new(&a, None, KOpKind::ScfYield, &[KSsa::new(5)]),
         ]);
-        let for_op = KOperation::new(&a, Some(KSsa(6)), KOpKind::ScfFor, &[KSsa(1), KSsa(1)])
-            .with_attr(&a, KAttrKey::IterVar, KAttr::Ssas(a.ssa(vec![KSsa(4)])));
+        let for_op = KOperation::new(
+            &a,
+            Some(KSsa::new(6)),
+            KOpKind::ScfFor,
+            &[KSsa::new(1), KSsa::new(1)],
+        )
+        .with_attr(
+            &a,
+            KAttrKey::IterVar,
+            KAttr::Ssas(a.ssa(vec![KSsa::new(4)])),
+        );
         let for_op = KOperation {
             regions: a.regions(vec![body]),
             ..for_op
         };
         // %5 is defined inside the for's region; this use sits after the for.
-        let escape = KOperation::new(&a, Some(KSsa(7)), KOpKind::ArithAddf, &[KSsa(5), KSsa(6)]);
+        let escape = KOperation::new(
+            &a,
+            Some(KSsa::new(7)),
+            KOpKind::ArithAddf,
+            &[KSsa::new(5), KSsa::new(6)],
+        );
         let f = IRFunction {
             name: a.str("k".into()),
-            arguments: a.args(vec![(KSsa(1), KIrType::Index)]),
+            arguments: a.args(vec![(KSsa::new(1), KIrType::Index)]),
             operations: a.ops(vec![for_op, escape]),
             grid: (1, 1, 1),
             return_type: None,
@@ -584,11 +630,21 @@ mod tests {
     #[test]
     fn an_irfunction_use_before_its_definition_is_refused() {
         let a = Arena::new();
-        let use_first = KOperation::new(&a, Some(KSsa(3)), KOpKind::ArithAddf, &[KSsa(1), KSsa(2)]);
-        let def = KOperation::new(&a, Some(KSsa(2)), KOpKind::ArithAddf, &[KSsa(1), KSsa(1)]);
+        let use_first = KOperation::new(
+            &a,
+            Some(KSsa::new(3)),
+            KOpKind::ArithAddf,
+            &[KSsa::new(1), KSsa::new(2)],
+        );
+        let def = KOperation::new(
+            &a,
+            Some(KSsa::new(2)),
+            KOpKind::ArithAddf,
+            &[KSsa::new(1), KSsa::new(1)],
+        );
         let f = IRFunction {
             name: a.str("k".into()),
-            arguments: a.args(vec![(KSsa(1), KIrType::Index)]),
+            arguments: a.args(vec![(KSsa::new(1), KIrType::Index)]),
             operations: a.ops(vec![use_first, def]),
             grid: (1, 1, 1),
             return_type: None,
@@ -607,10 +663,15 @@ mod tests {
     #[test]
     fn an_irfunction_undefined_operand_is_refused() {
         let a = Arena::new();
-        let stray = KOperation::new(&a, Some(KSsa(3)), KOpKind::ArithAddf, &[KSsa(0), KSsa(9)]);
+        let stray = KOperation::new(
+            &a,
+            Some(KSsa::new(3)),
+            KOpKind::ArithAddf,
+            &[KSsa::new(0), KSsa::new(9)],
+        );
         let f = IRFunction {
             name: a.str("k".into()),
-            arguments: a.args(vec![(KSsa(0), KIrType::Index)]),
+            arguments: a.args(vec![(KSsa::new(0), KIrType::Index)]),
             operations: a.ops(vec![stray]),
             grid: (1, 1, 1),
             return_type: None,
@@ -648,7 +709,7 @@ mod tests {
     /// defines, and report which op was broken so the refusal can be checked
     /// against it.
     fn break_one_operand(m: &mut Module) -> (String, Ssa) {
-        let stray = Ssa(4000);
+        let stray = Ssa::new(4000);
         let f = m.kernel_mut().unwrap();
         let mut broken = None;
         for op in f.regions[0].ops.iter_mut() {

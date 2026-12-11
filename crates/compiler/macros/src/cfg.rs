@@ -24,7 +24,19 @@ use crate::config::{LayerSet, ModelParams};
 
 /// Dense block identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct BlockId(pub u32);
+pub struct BlockId(u32);
+
+impl BlockId {
+    /// The block numbered `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// A basic block: straight-line instrs + a terminator.
 #[derive(Clone, Debug)]
@@ -211,7 +223,7 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn alloc_block(&mut self) -> BlockId {
-        let id = BlockId(self.blocks.len() as u32);
+        let id = BlockId::new(self.blocks.len() as u32);
         // Placeholder; lower_stmts will rewrite instrs and term
         // before finalize.
         self.blocks.push(Block {
@@ -523,7 +535,7 @@ mod tests {
             .iter()
             .position(|b| matches!(b.term, Terminator::LoopHeader { .. }))
             .expect("loop header block");
-        let header_id = BlockId(header_idx as u32);
+        let header_id = BlockId::new(header_idx as u32);
         let header = &cfg.blocks[header_idx];
         match &header.term {
             Terminator::LoopHeader {

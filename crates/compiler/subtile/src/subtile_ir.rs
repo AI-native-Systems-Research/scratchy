@@ -48,11 +48,22 @@ use std::marker::PhantomData;
 /// topologically ordered: every overlap-predecessor of a node has a
 /// smaller id (so a single pass over `nodes` is a valid evaluation
 /// order).
-/// Sealed per §2: the inner field is `pub(crate)`, so external code
-/// cannot construct or read this id outside the crate. Internal
-/// construction stays the cheap `SubtileId(N)` tuple form.
+/// Sealed per §2: the inner field is private and `new` is `pub(crate)`, so external code
+/// cannot construct this id outside the crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SubtileId(pub(crate) u32);
+pub struct SubtileId(u32);
+
+impl SubtileId {
+    /// The subtile at dense index `v`; construction stays sealed in-crate.
+    pub(crate) const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its dense index.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 impl SubtileId {
     /// The dense subtile index (read-only). Public for the same reason
@@ -163,14 +174,26 @@ pub enum EwKind {
 /// Dense index into [`SubtileIR::tensors`]. Tensors `[0, num_sources)`
 /// are leaf sources bound at eval time; the rest are op outputs written
 /// by subtile nodes.
-/// Sealed per §2: inner field is `pub(crate)`.
+/// Sealed per §2: the inner field is private and `new` is `pub(crate)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TensorId(pub(crate) u32);
+pub struct TensorId(u32);
+
+impl TensorId {
+    /// The tensor at dense index `v`; construction stays sealed in-crate.
+    pub(crate) const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its dense index.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 impl TensorId {
     /// The dense tensor index (read-only). Public so out-of-crate consumers — e.g. the staged SDSC
     /// lowering in `scratchy-sdsc`, which reads SubtileIR's node structure to lower it — can address
-    /// `tensors[id.index()]` without the `pub(crate)` field. Construction stays sealed in-crate.
+    /// `tensors[id.index()]` without the private field. Construction stays sealed in-crate.
     pub fn index(&self) -> usize {
         self.0 as usize
     }
@@ -230,11 +253,18 @@ pub struct TensorRegion {
 
 #[doc(hidden)]
 pub mod sealed {
-    /// Sealing token — inner `()` is `pub(super)` so external code
-    /// cannot construct a `Seal` value. Carried by every type that
+    /// Sealing token — inner `()` is private and only its parent module calls
+    /// `new`, so external code cannot construct a `Seal` value. Carried by every type that
     /// must be constructable only inside `subtile_ir`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-    pub struct Seal(pub(super) ());
+    pub struct Seal(());
+
+    impl Seal {
+        /// The token, minted only by its parent module.
+        pub(super) const fn new() -> Self {
+            Self(())
+        }
+    }
 }
 
 /// **`RopeForm`** — sealed marker trait selecting the rotary pairing
@@ -374,7 +404,7 @@ impl KvCacheLayout {
         Self {
             cache_tensor: k_cache_tensor,
             v_cache_tensor,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         }
     }
 
@@ -438,13 +468,13 @@ impl KvCacheProducer {
     pub const fn from_rope_append(producer_node_idx: u32) -> Self {
         Self::SameForwardRopeAppend {
             producer_node_idx,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         }
     }
 
     pub const fn pre_populated_ext() -> Self {
         Self::PrePopulatedExt {
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         }
     }
 }
@@ -464,7 +494,7 @@ impl SoftmaxStateId {
     pub(crate) const fn new(id: u32) -> Self {
         Self {
             id,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         }
     }
     pub const fn index(&self) -> u32 {
@@ -513,7 +543,7 @@ pub struct Unbound;
 pub struct Minted(sealed::Seal);
 
 impl Minted {
-    const BY_LOWERING: Self = Self(sealed::Seal(()));
+    const BY_LOWERING: Self = Self(sealed::Seal::new());
 }
 
 #[doc(hidden)]
@@ -839,7 +869,19 @@ impl ExpertBundle {
 /// expert). A DSL that states its shared expert as ops owns it; a target decides what an
 /// undeclared one means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SharedExpertBound(pub Option<std::num::NonZeroU32>);
+pub struct SharedExpertBound(Option<std::num::NonZeroU32>);
+
+impl SharedExpertBound {
+    /// The declared shared-expert width (`None`: no shared expert).
+    pub const fn new(v: Option<std::num::NonZeroU32>) -> Self {
+        Self(v)
+    }
+
+    /// The declared width.
+    pub const fn get(self) -> Option<std::num::NonZeroU32> {
+        self.0
+    }
+}
 
 // ── The KV codec vocabulary ────────────────────────────────────────
 //
@@ -2413,8 +2455,8 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
     // rung keeps its own row count.
     insert_sources(graph, per_step.chain(tables));
     let seed_words: [TensorId; SAMPLE_SEED_WORDS as usize] =
-        core::array::from_fn(|k| TensorId(n_src + k as u32));
-    let invt = TensorId(n_src + SAMPLE_SEED_WORDS);
+        core::array::from_fn(|k| TensorId::new(n_src + k as u32));
+    let invt = TensorId::new(n_src + SAMPLE_SEED_WORDS);
     let mut t = graph.result;
     // Widen the RESULT TAIL CHAIN to the padded width — the whole chain, per
     // the mint's own law above. The ROWS are untouched: the rung keeps its own
@@ -2481,7 +2523,7 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
         },
     });
     for s in n_src..graph.num_sources {
-        inputs.push(whole(TensorId(s)));
+        inputs.push(whole(TensorId::new(s)));
     }
     graph.nodes.push(SubtileNode {
         id: SubtileId(graph.nodes.len() as u32),
@@ -3339,7 +3381,7 @@ pub fn mint_embed_chain<F: RopeForm>(
     let s_tab = TensorId(n_src + 2);
     let l_tab = TensorId(n_src + 3);
     // The pick stick is an op output (asserted above), so the bump moved it.
-    let pick_stick = TensorId(pick_stick.0 + 4);
+    let pick_stick = TensorId::new(pick_stick.0 + 4);
 
     // 4) THE GATHER — a fresh `[width, hidden]` output at the tensor table's
     //    end; the node is INSERTED at position 0 (topologically safe: it
@@ -3351,7 +3393,7 @@ pub fn mint_embed_chain<F: RopeForm>(
             cols: Range::new(0, g.tensors[t.index()].cols),
         },
     };
-    let gather_out = TensorId(graph.tensors.len() as u32);
+    let gather_out = TensorId::new(graph.tensors.len() as u32);
     graph.tensors.push(TensorShape {
         rows: width,
         cols: hidden,
@@ -3359,7 +3401,7 @@ pub fn mint_embed_chain<F: RopeForm>(
     graph.nodes.insert(
         0,
         SubtileNode {
-            id: SubtileId(0),
+            id: SubtileId::new(0),
             op: SubOp::EmbedRowGather {
                 hidden: hidden.len(),
                 replaces: embed_row,
@@ -3373,7 +3415,7 @@ pub fn mint_embed_chain<F: RopeForm>(
         },
     );
     for (i, node) in graph.nodes.iter_mut().enumerate().skip(1) {
-        node.id = SubtileId(i as u32);
+        node.id = SubtileId::new(i as u32);
         if let SubOp::AttnDecode {
             producer:
                 KvCacheProducer::SameForwardRopeAppend {
@@ -3458,13 +3500,13 @@ pub fn mint_embed_chain<F: RopeForm>(
          index stick (CHAIN_IDX_BLOCK)",
         hidden.len()
     );
-    let stage_out = TensorId(graph.tensors.len() as u32);
+    let stage_out = TensorId::new(graph.tensors.len() as u32);
     graph.tensors.push(TensorShape {
         rows: width,
         cols: idx_block,
     });
     graph.nodes.push(SubtileNode {
-        id: SubtileId(graph.nodes.len() as u32),
+        id: SubtileId::new(graph.nodes.len() as u32),
         op: SubOp::ChainStage {
             pad_vocab,
             table_rows,
@@ -4509,8 +4551,8 @@ pub fn predecessors<F: RopeForm>(graph: &SubtileIR<F>) -> Vec<Vec<SubtileId>> {
                 continue;
             }
             for (wid, wreg) in &writers[inp.tensor.0 as usize] {
-                if regions_overlap(*wreg, inp.region) && !p.contains(&SubtileId(*wid)) {
-                    p.push(SubtileId(*wid));
+                if regions_overlap(*wreg, inp.region) && !p.contains(&SubtileId::new(*wid)) {
+                    p.push(SubtileId::new(*wid));
                 }
             }
         }
@@ -4543,7 +4585,7 @@ impl<'g, F: RopeForm> ValidatedGraph<'g, F> {
         validate(graph)?;
         Ok(Self {
             inner: graph,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         })
     }
 
@@ -4748,7 +4790,7 @@ pub fn lower_region(
             }
             InputRef::Ext(e) => {
                 let s = tensors[e];
-                (TensorId(e as u32), s.rows, s.cols)
+                (TensorId::new(e as u32), s.rows, s.cols)
             }
         }
     };
@@ -5192,7 +5234,7 @@ pub fn lower_region(
                         }
                     }
                 }
-                let id = SubtileId(nodes.len() as u32);
+                let id = SubtileId::new(nodes.len() as u32);
                 nodes.push(SubtileNode {
                     id,
                     op: subop,
@@ -5283,7 +5325,7 @@ pub fn decompose_rmsnorm<F: RopeForm>(
 
                 // 1 RmsNormReduce: reads x (whole), writes inv_rms (whole).
                 nodes.push(SubtileNode {
-                    id: SubtileId(nodes.len() as u32),
+                    id: SubtileId::new(nodes.len() as u32),
                     op: SubOp::RmsNormReduce {
                         eps,
                         minted: Minted::BY_LOWERING,
@@ -5304,7 +5346,7 @@ pub fn decompose_rmsnorm<F: RopeForm>(
                 let y_col_start = y_out.region.cols.start;
                 for blk in n_blocks(hidden, nb) {
                     nodes.push(SubtileNode {
-                        id: SubtileId(nodes.len() as u32),
+                        id: SubtileId::new(nodes.len() as u32),
                         // The convention rides the decomposition: the apply phase is
                         // where the gain multiplies, so it is the phase that has to know.
                         op: SubOp::RmsNormApply {
@@ -5364,7 +5406,7 @@ pub fn decompose_rmsnorm<F: RopeForm>(
                     KvCacheProducer::PrePopulatedExt { .. } => producer,
                 };
                 nodes.push(SubtileNode {
-                    id: SubtileId(nodes.len() as u32),
+                    id: SubtileId::new(nodes.len() as u32),
                     op: SubOp::AttnDecode {
                         valid_len,
                         layout,
@@ -5379,7 +5421,7 @@ pub fn decompose_rmsnorm<F: RopeForm>(
             }
             _ => {
                 nodes.push(SubtileNode {
-                    id: SubtileId(nodes.len() as u32),
+                    id: SubtileId::new(nodes.len() as u32),
                     op: node.op,
                     inputs: node.inputs.clone(),
                     output: node.output,
@@ -5461,7 +5503,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
                 let out_col_start = node.output.region.cols.start;
                 for blk in head_blocks(total_cols, nb, head_dim_nz) {
                     nodes.push(SubtileNode {
-                        id: SubtileId(nodes.len() as u32),
+                        id: SubtileId::new(nodes.len() as u32),
                         op: SubOp::RopeRotate {
                             head_dim,
                             _form: PhantomData,
@@ -5512,7 +5554,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
                 let out_col_start = node.output.region.cols.start;
                 for blk in head_blocks(total_cols, nb, head_dim_nz) {
                     nodes.push(SubtileNode {
-                        id: SubtileId(nodes.len() as u32),
+                        id: SubtileId::new(nodes.len() as u32),
                         op: SubOp::RopeAppend {
                             attention,
                             rope,
@@ -5574,7 +5616,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
                     KvCacheProducer::PrePopulatedExt { .. } => producer,
                 };
                 nodes.push(SubtileNode {
-                    id: SubtileId(nodes.len() as u32),
+                    id: SubtileId::new(nodes.len() as u32),
                     op: SubOp::AttnDecode {
                         valid_len,
                         layout,
@@ -5589,7 +5631,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
             }
             _ => {
                 nodes.push(SubtileNode {
-                    id: SubtileId(nodes.len() as u32),
+                    id: SubtileId::new(nodes.len() as u32),
                     op: node.op,
                     inputs: node.inputs.clone(),
                     output: node.output,
@@ -5852,9 +5894,21 @@ mod tests {
         // output → all depend on the one matmul node.
         assert_eq!(g.nodes.len(), 4);
         assert!(preds[0].is_empty(), "matmul reads only sources");
-        assert_eq!(preds[1], vec![SubtileId(0)], "silu tile 0 ← whole gemm");
-        assert_eq!(preds[2], vec![SubtileId(0)], "silu tile 1 ← whole gemm");
-        assert_eq!(preds[3], vec![SubtileId(0)], "silu tile 2 ← whole gemm");
+        assert_eq!(
+            preds[1],
+            vec![SubtileId::new(0)],
+            "silu tile 0 ← whole gemm"
+        );
+        assert_eq!(
+            preds[2],
+            vec![SubtileId::new(0)],
+            "silu tile 1 ← whole gemm"
+        );
+        assert_eq!(
+            preds[3],
+            vec![SubtileId::new(0)],
+            "silu tile 2 ← whole gemm"
+        );
     }
 
     /// SiluMul (binary input) with both inputs N-tiled at the same `nb`:
@@ -5904,7 +5958,7 @@ mod tests {
         assert_eq!(g.nodes.len(), 5, "expected 1+1+3 nodes");
         for k in 0..3u32 {
             let silu_id = 2 + k as usize;
-            let want = vec![SubtileId(0), SubtileId(1)];
+            let want = vec![SubtileId::new(0), SubtileId::new(1)];
             assert_eq!(
                 preds[silu_id], want,
                 "silu_mul tile {} must depend on the whole gate (0) + whole up (1)",
@@ -5977,7 +6031,7 @@ mod tests {
         for (apply, p) in preds.iter().enumerate().take(4).skip(1) {
             assert_eq!(
                 *p,
-                vec![SubtileId(0)],
+                vec![SubtileId::new(0)],
                 "RmsNormApply {apply} reads inv_rms from the sole reduce writer",
             );
         }
@@ -5986,7 +6040,7 @@ mod tests {
         for tile in 0..3 {
             assert_eq!(
                 preds[4 + tile],
-                vec![SubtileId(1 + tile as u32)],
+                vec![SubtileId::new(1 + tile as u32)],
                 "Mul tile {} depends on RmsNormApply tile {}",
                 tile,
                 tile,
@@ -6060,8 +6114,16 @@ mod tests {
         // Each rope chunk reads its head-aligned cols from the single
         // whole Gemm output (gemms emit whole now).
         let preds = predecessors(&g);
-        assert_eq!(preds[1], vec![SubtileId(0)], "rope chunk 0 ← whole gemm");
-        assert_eq!(preds[2], vec![SubtileId(0)], "rope chunk 1 ← whole gemm");
+        assert_eq!(
+            preds[1],
+            vec![SubtileId::new(0)],
+            "rope chunk 0 ← whole gemm"
+        );
+        assert_eq!(
+            preds[2],
+            vec![SubtileId::new(0)],
+            "rope chunk 1 ← whole gemm"
+        );
     }
 
     /// AttnDecode stays whole through `head_tile_rope`, but its
@@ -6250,24 +6312,24 @@ mod tests {
             tensors,
             num_sources: 1,
             nodes: vec![SubtileNode {
-                id: SubtileId(0),
+                id: SubtileId::new(0),
                 op: SubOp::Elementwise(EwKind::Silu),
                 inputs: vec![TensorRegion {
-                    tensor: TensorId(1), // reads op-output 1, which no prior node wrote
+                    tensor: TensorId::new(1), // reads op-output 1, which no prior node wrote
                     region: Region {
                         rows: Range::new(0, Extent::lit(1)),
                         cols: Range::new(0, Extent::lit(4)),
                     },
                 }],
                 output: TensorRegion {
-                    tensor: TensorId(1),
+                    tensor: TensorId::new(1),
                     region: Region {
                         rows: Range::new(0, Extent::lit(1)),
                         cols: Range::new(0, Extent::lit(4)),
                     },
                 },
             }],
-            result: TensorId(1),
+            result: TensorId::new(1),
             // Hand-authored fixture: there is no source op list to be the
             // provenance of, so the map is empty.
             op_output: Vec::new(),
@@ -6491,7 +6553,7 @@ mod tests {
                 "the pad is the next power of two"
             );
 
-            let mint = mint_embed_chain(&mut g, TensorId(0), TensorId(3), FIXTURE_VOCAB);
+            let mint = mint_embed_chain(&mut g, TensorId::new(0), TensorId::new(3), FIXTURE_VOCAB);
             assert_eq!(
                 (mint.hidden, mint.vocab, mint.width),
                 (2, FIXTURE_VOCAB, width),
@@ -6544,8 +6606,8 @@ mod tests {
                 gather.op,
                 SubOp::EmbedRowGather {
                     hidden: 2,
-                    replaces: TensorId(0)
-                }
+                    replaces
+                } if replaces == TensorId::new(0)
             ));
             let tids = gather
                 .inputs
@@ -6614,7 +6676,7 @@ mod tests {
         // index TWO sticks wide, the l table two sticks per row.
         let mut g = lower_region(&chained_head_fixture(2, 4096), nz(64));
         widen_tied_embed_weight(&mut g).expect("the toy's tail admits the widening");
-        let mint = mint_embed_chain(&mut g, TensorId(0), TensorId(3), FIXTURE_VOCAB);
+        let mint = mint_embed_chain(&mut g, TensorId::new(0), TensorId::new(3), FIXTURE_VOCAB);
         assert_eq!(
             (
                 g.tensors[mint.l_stick.index()].rows.len(),
@@ -6624,7 +6686,7 @@ mod tests {
             "the l stick is ONE STICK WIDE — [width·l_sticks, 32]: row r's l_sticks sticks \
              contiguous (stick r·l_sticks + b), never a stick-scattered [width, 64]"
         );
-        let l_tab = TensorId(mint.s_stick.0 + 3);
+        let l_tab = TensorId::new(mint.s_stick.0 + 3);
         assert_eq!(
             (
                 g.tensors[l_tab.index()].rows.len(),
@@ -6697,7 +6759,12 @@ mod tests {
 
             let mut chained = lower_region(&chained_head_fixture(width, hidden), nz(64));
             widen_tied_embed_weight(&mut chained).expect("the toy's tail admits the widening");
-            mint_embed_chain(&mut chained, TensorId(0), TensorId(3), FIXTURE_VOCAB);
+            mint_embed_chain(
+                &mut chained,
+                TensorId::new(0),
+                TensorId::new(3),
+                FIXTURE_VOCAB,
+            );
             // The host no longer seeds the rows (zeros — nothing reads them);
             // each stick row carries its request's decompose — the SEED laws
             // the device's own ChainStage writes (idempotent with them).
@@ -6802,7 +6869,7 @@ mod tests {
         let width = 3u32;
         let mut g = lower_region(&chained_head_fixture(width, hidden), nz(64));
         widen_tied_embed_weight(&mut g).expect("the toy's tail admits the widening");
-        mint_embed_chain(&mut g, TensorId(0), TensorId(3), FIXTURE_VOCAB);
+        mint_embed_chain(&mut g, TensorId::new(0), TensorId::new(3), FIXTURE_VOCAB);
         // Row 0 carries a real pick; row 1 the sentinel ramp (the mark);
         // row 2 a pick inside [vocab, pad) — the pad columns' own zeros.
         let s_seed: Vec<f32> = [0u32, 0, 3000 >> 6]
@@ -6882,7 +6949,7 @@ mod tests {
         let picks = [(5u32, 33u32), (7, 60)];
         let mut g = lower_region(&chained_head_fixture(width, hidden), nz(64));
         widen_tied_embed_weight(&mut g).expect("the toy's tail admits the widening");
-        mint_embed_chain(&mut g, TensorId(0), TensorId(3), FIXTURE_VOCAB);
+        mint_embed_chain(&mut g, TensorId::new(0), TensorId::new(3), FIXTURE_VOCAB);
         let s_seed: Vec<f32> = picks
             .iter()
             .flat_map(|&(s, _)| {
@@ -6997,7 +7064,7 @@ mod tests {
         let gather_rows = |w: &[f32], cols: u32, toks: &[u32], block: ChainBlock| -> Vec<f32> {
             let width = toks.len() as u32;
             let whole = |t: u32, rows: u32, cols: u32| TensorRegion {
-                tensor: TensorId(t),
+                tensor: TensorId::new(t),
                 region: Region {
                     rows: Range::new(0, Extent::lit(rows)),
                     cols: Range::new(0, Extent::lit(cols)),
@@ -7014,10 +7081,10 @@ mod tests {
                 ],
                 num_sources: 3,
                 nodes: vec![SubtileNode {
-                    id: SubtileId(0),
+                    id: SubtileId::new(0),
                     op: SubOp::EmbedRowGather {
                         hidden,
-                        replaces: TensorId(3),
+                        replaces: TensorId::new(3),
                     },
                     inputs: vec![
                         whole(0, width, CHAIN_IDX_BLOCK),
@@ -7026,7 +7093,7 @@ mod tests {
                     ],
                     output: whole(3, width, hidden),
                 }],
-                result: TensorId(3),
+                result: TensorId::new(3),
                 op_output: vec![],
             };
             let words = |v: Vec<u32>| -> Vec<f32> { v.into_iter().map(|x| x as f32).collect() };
@@ -7168,7 +7235,7 @@ mod tests {
                 shape(t, 512), // 3: out
             ];
             let whole = |i: u32, ts: &[TensorShape]| TensorRegion {
-                tensor: TensorId(i),
+                tensor: TensorId::new(i),
                 region: ts[i as usize].whole(),
             };
             let regions = vec![whole(0, &tensors), whole(1, &tensors), whole(2, &tensors)];
@@ -7178,12 +7245,12 @@ mod tests {
                 tensors,
                 num_sources: 3,
                 nodes: vec![SubtileNode::<NeoX> {
-                    id: SubtileId(0),
+                    id: SubtileId::new(0),
                     op: SubOp::EncoderAttn { attention },
                     inputs: regions,
                     output: out,
                 }],
-                result: TensorId(3),
+                result: TensorId::new(3),
                 op_output: Vec::new(),
             }
         };

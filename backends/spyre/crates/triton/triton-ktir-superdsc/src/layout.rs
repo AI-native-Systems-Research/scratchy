@@ -176,7 +176,7 @@ pub fn allocate_param_row_outermost(
             ));
         }
     };
-    allocated.map_err(|e| format!("{}: {}", node.func.name, e.0))
+    allocated.map_err(|e| format!("{}: {}", node.func.name, e.get()))
 }
 
 pub fn for_node(node: &KtirNode) -> Result<BundleLayout, Error> {
@@ -896,7 +896,7 @@ fn convert_swept_tids(node: &KtirNode) -> Result<std::collections::BTreeSet<u32>
         let written = ktir_superdsc::emit::whole_function::store_of_result(f, op)
             .map_err(|e| crate::Error {
                 stage: "layout",
-                message: e.message,
+                message: e.get().to_owned(),
             })?
             .and_then(|s| param_of_tile(s.store.operands.get(1).copied()));
         out.extend(read.into_iter().chain(written));
@@ -1131,7 +1131,7 @@ fn scales_for_program_shape(p: Program, f: &IRFunction<'static>) -> Result<Vec<f
     // dispatches on is the one-statement answer for both.
     let chains = W::program_rmsnorm_chains(f).map_err(|e| crate::Error {
         stage: "layout",
-        message: e.message,
+        message: e.get().to_owned(),
     })?;
     if is_per_program_node(f) {
         return Ok(scales_for(p, f, &chains));
@@ -1160,7 +1160,7 @@ fn scales_for_program_shape(p: Program, f: &IRFunction<'static>) -> Result<Vec<f
     // resolution applies (`splat_fill_values`).
     for v in W::splat_fill_values(f).map_err(|e| crate::Error {
         stage: "layout",
-        message: e.message,
+        message: e.get().to_owned(),
     })? {
         push(v, &mut out);
     }
@@ -1317,10 +1317,10 @@ mod tests {
     fn both_index_buffers_of_a_two_ids_program_are_sized_uint32() {
         let a: &'static Arena = Arena::global();
         // Parameters: %0 = table A, %1 = table B, %2 = ids A, %3 = ids B.
-        let (p_t0, p_t1, p_i0, p_i1) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
-        let (v_t0, v_t1, v_i0, v_i1) = (Ssa(4), Ssa(5), Ssa(6), Ssa(7));
-        let (ind0, load0, ind1, load1) = (Ssa(8), Ssa(9), Ssa(10), Ssa(11));
-        let zero = Ssa(12);
+        let (p_t0, p_t1, p_i0, p_i1) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
+        let (v_t0, v_t1, v_i0, v_i1) = (Ssa::new(4), Ssa::new(5), Ssa::new(6), Ssa::new(7));
+        let (ind0, load0, ind1, load1) = (Ssa::new(8), Ssa::new(9), Ssa::new(10), Ssa::new(11));
+        let zero = Ssa::new(12);
 
         let shape = |op: Operation<'static>, r: i64, c: i64| {
             op.with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(vec![r, c])))

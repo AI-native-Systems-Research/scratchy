@@ -12,7 +12,7 @@
 use std::num::NonZeroU32;
 
 use scratchy_ir::model_facts::{AttnClass, HeadGeometry};
-use scratchy_subtile::handoff::{SourceBinding, UnrollIndex};
+use scratchy_subtile::handoff::SourceBinding;
 use scratchy_subtile::lower::{ExpertWeight, GemmWeight};
 use scratchy_subtile::subtile_ir::{
     AttnMask, EwKind, ExpertBundle, ExpertProj, GainConvention, GatedAct, RopeFormTag,
@@ -26,9 +26,9 @@ use scratchy_target_cuda::op_abi::{CUDA_GROUPED_EXPERTS, CudaFusion, MOE_EXPERT_
 use scratchy_target_cuda::step::{
     ADD_BF16_COLS, ATTN_BF16_HEAD_DIMS, ATTN_DECODE_BF16_MAX_GROUP, ATTN_PREFILL_BF16_ROWS,
     ATTN_WINDOW_MULTIPLE, AddBf16, AddRmsNormBf16, AttnDecodeBf16, AttnPrefillBf16, CudaStep,
-    EMBED_BF16_COLS, EmbedBf16, ExpertCombineBf16, ExpertGateUpActBf16, ExpertGateUpGemvBf16,
-    ExpertGemmBf16, ExpertGemvBf16, ExpertGemvSplitBf16, ExpertProjection, ExpertSortBf16,
-    GATE_APPLY_BF16_COLS, GATE_SCALE_BF16_COLS, GATE_SPLIT_BF16_HEAD_DIM,
+    EMBED_BF16_COLS, EmbedBf16, ExactF32, ExpertCombineBf16, ExpertGateUpActBf16,
+    ExpertGateUpGemvBf16, ExpertGemmBf16, ExpertGemvBf16, ExpertGemvSplitBf16, ExpertProjection,
+    ExpertSortBf16, GATE_APPLY_BF16_COLS, GATE_SCALE_BF16_COLS, GATE_SPLIT_BF16_HEAD_DIM,
     GATE_SPLIT_BF16_HEAD_MULTIPLE, GATHER_LAST_ROW_BF16_COLS, GDN_CONV_KERNEL_RANGE,
     GDN_DECODE_HEAD_VS, GDN_DECODE_MAX_HEADS, GDN_GATING_NV_MULTIPLE, GDN_HEAD_K, GDN_HEAD_V_MAX,
     GDN_HEAD_V_MULTIPLE, GEMM_BF16_TILE, GEMM_COL64_TILE, GEMM_FP8_K_MULTIPLE,
@@ -163,7 +163,7 @@ pub fn lower_step(
         L::ExpertGatedAct { act } => expert_gated_act(cx, s, *act, computes),
         L::ExpertUnsort => return expert_unsort(cx, s, computes).map(|()| None),
         L::ExpertCombine { hidden, shared } => {
-            expert_combine(cx, s, *hidden, shared.0.is_some(), computes)
+            expert_combine(cx, s, *hidden, shared.get().is_some(), computes)
                 .map(CudaStep::ExpertCombine)
         }
         L::GateScale => gate_scale(cx, s).map(CudaStep::GateScale),
@@ -406,8 +406,8 @@ fn rope_append_folded(
                     && heads(vn.rows, r.cols)
                     && (qn.convention, kn.convention)
                         == (GainConvention::Scale, GainConvention::Scale)
-                    && qn.eps_bits == kn.eps_bits
-                    && qn.eps_bits == vn.eps_bits
+                    && qn.eps == kn.eps
+                    && qn.eps == vn.eps
                     && r.norms.is_none();
                 if !ok {
                     return Err(refused());
@@ -419,7 +419,7 @@ fn rope_append_folded(
                 r.norms = Some(HeadNorms {
                     q_gain: qn.gain,
                     k_gain: kn.gain,
-                    eps_bits: qn.eps_bits,
+                    eps: qn.eps,
                 });
             }
             _ => return Err(refused()),
@@ -889,7 +889,7 @@ fn rms_norm(
         y: at(colour_of(cx, s.writes)),
         rows,
         cols,
-        eps_bits: eps.to_bits(),
+        eps: ExactF32::new(eps),
         convention,
         kernel: NormKernel::of(rows, cols),
     })
@@ -1442,7 +1442,7 @@ fn attention_step(
         q_heads,
         kv_heads,
         head_dim,
-        scale_bits: scale.to_bits(),
+        scale: ExactF32::new(scale),
         window: cx.facts.window(class),
     };
     match rows {
@@ -1469,9 +1469,8 @@ pub fn gdn_bundle_layer(bindings: &[SourceBinding], s: &TapeStep<'_>) -> Option<
     match s.inputs.iter().nth(4) {
         Some(ComputeInput::External { tensor, .. }) => match bindings[tensor.index()] {
             SourceBinding::Weight {
-                index: Some(UnrollIndex(layer)),
-                ..
-            } => u32::try_from(layer).ok(),
+                index: Some(layer), ..
+            } => u32::try_from(layer.get()).ok(),
             _ => None,
         },
         _ => None,
@@ -1596,7 +1595,7 @@ fn gated_delta_net(
         head_k,
         head_v,
         conv_kernel,
-        eps_bits: cx.facts.facts.eps().get().to_bits(),
+        eps: ExactF32::new(cx.facts.facts.eps().get()),
     })
 }
 
@@ -1736,7 +1735,7 @@ fn scalar_mul(
         out: at(colour_of(cx, s.writes)),
         rows,
         cols,
-        scale_bits: scale.to_bits(),
+        scale: ExactF32::new(scale),
     })
 }
 
@@ -1764,7 +1763,7 @@ fn rms_norm_unit(
         y: at(colour_of(cx, s.writes)),
         rows,
         cols,
-        eps_bits: eps.to_bits(),
+        eps: ExactF32::new(eps),
     })
 }
 
@@ -1831,7 +1830,7 @@ fn soft_cap(
         out: at(colour_of(cx, s.writes)),
         rows,
         cols,
-        cap_bits: cap.to_bits(),
+        cap: ExactF32::new(cap),
     })
 }
 
@@ -2107,7 +2106,7 @@ fn moe_route(
             .ok_or_else(routing)?;
             finite_scalar(scale, by, true)?;
             let argsort = of(sort, |op| matches!(op, SubOp::RouteArgsort)).ok_or_else(routing)?;
-            (argsort, false, Some((by.to_bits(), per_expert)))
+            (argsort, false, Some((ExactF32::new(by), per_expert)))
         }
         _ => return Err(routing()),
     };
@@ -2120,14 +2119,14 @@ fn moe_route(
     let moe = moe_tape(cx, s)?;
     moe_counts(cx, s, &moe, (experts.get(), k.get()))?;
     let program = match scaled {
-        Some((scale_bits, per_expert)) => {
+        Some((scale, per_expert)) => {
             let [_, _, w] = per_expert.node.inputs.as_slice() else {
                 return Err(operand(per_expert, 2, OperandRefusal::Missing));
             };
             same_shape(cx, per_expert, 2, w, 1, moe.experts)?;
             let input = per_expert.inputs.iter().nth(2);
             RouteProgram::TopKScaledSoftmax {
-                scale_bits,
+                scale,
                 expert_scale: weight_operand(cx, per_expert, 2, input)?,
             }
         }
@@ -2190,7 +2189,7 @@ fn router_norm(
         y: region.offset,
         rows,
         cols,
-        eps_bits: eps.to_bits(),
+        eps: ExactF32::new(eps),
         convention: GainConvention::Scale,
         kernel: NormKernel::of(rows, cols),
     })
@@ -2864,7 +2863,7 @@ fn whole_tensors(
 /// Each colour's byte offset, or the arena's refusal.
 fn arena<'a>(cx: &StepCx<'a>) -> Result<impl Fn(Colour) -> ArenaOffset + 'a, CanonicalRefusal> {
     let offsets = cx.offsets.map_err(CanonicalRefusal::Arena)?;
-    Ok(move |c: Colour| ArenaOffset(offsets[c.index() as usize]))
+    Ok(move |c: Colour| ArenaOffset::new(offsets[c.index() as usize]))
 }
 
 /// An activation operand: operand `k` of `s`, a computed slot (its colour) or the embedded hidden
@@ -2919,7 +2918,7 @@ fn weight_operand(
             }
             match &cx.bindings[tensor.index()] {
                 SourceBinding::Weight { .. } | SourceBinding::BundleTensor { .. } => {
-                    Ok(WeightIx(tensor.index() as u32))
+                    Ok(WeightIx::new(tensor.index() as u32))
                 }
                 binding => Err(operand(
                     s,

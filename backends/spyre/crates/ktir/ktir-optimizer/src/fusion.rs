@@ -1043,7 +1043,7 @@ impl Renamer {
         if let Some(&m) = self.mapped.get(&(ni, v)) {
             return m;
         }
-        let fresh = Ssa(self.next);
+        let fresh = Ssa::new(self.next);
         self.next += 1;
         self.mapped.insert((ni, v), fresh);
         fresh
@@ -1057,7 +1057,7 @@ impl Renamer {
 
     /// A fresh identity belonging to no node — the fused function's own values.
     fn mint(&mut self) -> Ssa {
-        let fresh = Ssa(self.next);
+        let fresh = Ssa::new(self.next);
         self.next += 1;
         fresh
     }

@@ -83,7 +83,7 @@ fn run_softmax_mtl4(
 }
 
 fn experts(cols: usize) -> ScoresRow {
-    ScoresRow::Experts(NumExperts(cols as u32))
+    ScoresRow::Experts(NumExperts::new(cols as u32))
 }
 
 fn run_case_bf16(rows: usize, cols: usize, seed: u64) {
@@ -208,7 +208,7 @@ fn run_renorm(f16_scores: bool, rows: usize, top_k: usize, seed: u64) {
     };
     let buf = common::shared_slice(&device, &bits);
 
-    let row = ScoresRow::TopK(TopK(top_k as u32));
+    let row = ScoresRow::TopK(TopK::new(top_k as u32));
     if !run_softmax_mtl4(symbol, row, &buf, &buf, rows as u32) {
         return;
     }

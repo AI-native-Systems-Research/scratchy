@@ -495,10 +495,9 @@ impl Worker for CudaServingWorker {
         let tapes = model.entry.tapes;
         let num_blocks = u32::try_from(num_gpu_blocks)
             .map_err(|_| init(format!("{num_gpu_blocks} KV blocks do not fit u32")))?;
-        let kv_pool = (model.kv.is_some()).then_some(KvPoolConfig { num_blocks });
-        let gdn_pool = (tapes.iter().any(|t| t.gdn.is_some())).then_some(GdnPoolConfig {
-            num_slots: SEQUENCES as u32,
-        });
+        let kv_pool = (model.kv.is_some()).then_some(KvPoolConfig::new(num_blocks));
+        let gdn_pool =
+            (tapes.iter().any(|t| t.gdn.is_some())).then_some(GdnPoolConfig::new(SEQUENCES as u32));
         let before = device.allocations();
         let player = CudaWorker::owning(device, tapes, weights, kv_pool, gdn_pool).map_err(init)?;
         info!(

@@ -235,7 +235,19 @@ pub trait MetalWeights: ScratchyWeights {
 
 /// The row every metal-compiled arch registers its loaders under: the shared
 /// [`ArchRegistration`], over [`MetalWeights`].
-pub struct MetalArchRegistration(pub ArchRegistration<dyn MetalWeights>);
+pub struct MetalArchRegistration(ArchRegistration<dyn MetalWeights>);
+
+impl MetalArchRegistration {
+    /// The metal row of the registration `v`.
+    pub const fn new(v: ArchRegistration<dyn MetalWeights>) -> Self {
+        Self(v)
+    }
+
+    /// The shared registration.
+    pub const fn get(&self) -> &ArchRegistration<dyn MetalWeights> {
+        &self.0
+    }
+}
 
 inventory::collect!(MetalArchRegistration);
 
@@ -272,7 +284,19 @@ pub fn try_load<A: DeviceAllocator>(
 /// failure `forward_with_metal_followup` returns rather than panics on, so the executor can fail
 /// the step and go on. Its text is the pool's error.
 #[derive(Debug)]
-pub struct GpuExecutionFailed(pub String);
+pub struct GpuExecutionFailed(String);
+
+impl GpuExecutionFailed {
+    /// The failure the pool reported as `v`.
+    pub fn new(v: String) -> Self {
+        Self(v)
+    }
+
+    /// The pool error.
+    pub fn get(&self) -> &String {
+        &self.0
+    }
+}
 
 impl std::fmt::Display for GpuExecutionFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -364,10 +388,15 @@ pub struct DraftSelection<'a> {
 /// sequence verifying drafts — the logits it leaves at the front of its output, what a metal
 /// tape's runtime gates and sampled-rows grids read.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub struct SampledRowCount(pub u32);
+pub struct SampledRowCount(u32);
 
 impl SampledRowCount {
-    pub fn get(self) -> u32 {
+    /// A step that samples `v` rows.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    pub const fn get(self) -> u32 {
         self.0
     }
 }

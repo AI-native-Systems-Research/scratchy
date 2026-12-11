@@ -226,10 +226,10 @@ pub fn matmul_opspec_off_operands_phys_gathered<DF: DataFormat>(
                 stick,
                 Allocation::Hbm,
             )
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_offset(w_off)
             .with_df(operand_df)
-            .map_err(|e| e.0)?;
+            .map_err(|e| e.get().to_owned())?;
             *op.args_mut().get_mut(KERNEL_OPERAND).ok_or_else(|| {
                 format!("no operand at {KERNEL_OPERAND} to re-declare as the kernel")
             })? = AnyTensorArg::R3(kernel);
@@ -296,10 +296,10 @@ pub fn matmul_opspec_off_operands_phys_gathered<DF: DataFormat>(
                 stick,
                 Allocation::Hbm,
             )
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_offset(w_off)
             .with_df(operand_df)
-            .map_err(|e| e.0)?;
+            .map_err(|e| e.get().to_owned())?;
             *op.args_mut().get_mut(KERNEL_OPERAND).ok_or_else(|| {
                 format!("no operand at {KERNEL_OPERAND} to re-declare as the kernel")
             })? = AnyTensorArg::R3(kernel);
@@ -525,14 +525,14 @@ where
     let (plan, time_tile) = if batch_rows.is_batched() {
         let tiled = tile_op
             .tile(crate::device_gen::whole(), splitter, OutAxis::NAME)
-            .map_err(|e| e.0)?;
+            .map_err(|e| e.get().to_owned())?;
         (tiled.plan, tiled.time_tile)
     } else {
         let whole = WorkPlan::divide(&tile_op.dims, crate::device_gen::whole(), &splitter)?;
         if !KernelSpan::of_plan(&whole).fits_ear(operand_df) {
             let tiled = tile_op
                 .tile(crate::device_gen::whole(), splitter, OutAxis::NAME)
-                .map_err(|e| e.0)?;
+                .map_err(|e| e.get().to_owned())?;
             (tiled.plan, tiled.time_tile)
         } else {
             (whole, None)
@@ -565,7 +565,7 @@ where
         kernel_walk.stick(),
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_offset(w_off);
 
     // INPUT/OUTPUT rank tracks the op: a PLAIN 2-D matmul (batch==1) is [mb,in]/[mb,out] (opFuncName
@@ -584,7 +584,7 @@ where
                 input_walk.stick(),
                 Allocation::Hbm,
             )
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_offset(a_off);
             // The activation's own row count when the op sweeps a slice of it: addressed with the
             // tensor's rows as a pitch, not a window (`TensorArg::with_pitch`): the walk carries
@@ -593,7 +593,7 @@ where
             let input = match phys_mb {
                 Some(phys) => input
                     .with_pitch::<MbAxis>(&plan, phys.activation)
-                    .map_err(|e| e.0)?,
+                    .map_err(|e| e.get().to_owned())?,
                 None => input,
             };
             let output_walk = Walk2::output_rows_by_n();
@@ -607,7 +607,7 @@ where
                 output_walk.stick(),
                 Allocation::Hbm,
             )
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_offset(o_off);
             // The output's own row count when it is a slice of a taller buffer, which lets one op
             // write a head's whole `[mq, hd]` block: a stick-blocked view's stick-group stride
@@ -618,7 +618,7 @@ where
             let output = match phys_mb {
                 Some(phys) => output
                     .with_pitch::<MbAxis>(&plan, phys.output)
-                    .map_err(|e| e.0)?,
+                    .map_err(|e| e.get().to_owned())?,
                 None => output,
             };
             [
@@ -739,13 +739,13 @@ where
     let mut args = args;
     for arg in &mut args {
         if !matches!(arg.view().role, Role::Output) {
-            arg.set_df(DF::DF).map_err(|e| e.0)?;
+            arg.set_df(DF::DF).map_err(|e| e.get().to_owned())?;
         }
     }
     let [input, kernel, output]: [AnyTensorArg; 3] = args;
     Ok(
         OpSpec::new(OpFunc::matmul(batch), plan, vec![input, kernel], output)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_time_tile(time_tile),
     )
 }
@@ -784,7 +784,7 @@ fn batched_walk_args<R: RungRegime>(
             }
             input
                 .with_device_extent(MbAxis::NAME, phys)
-                .map_err(|e| e.0)?
+                .map_err(|e| e.get().to_owned())?
         }
         None => input,
     };
@@ -792,7 +792,7 @@ fn batched_walk_args<R: RungRegime>(
     let input = match pitches.map(|(a, _)| a) {
         Some(a_pitch) if a_pitch > plan.extent(MbAxis::DIM) => input
             .with_device_extent(MbAxis::NAME, a_pitch)
-            .map_err(|e| e.0)?,
+            .map_err(|e| e.get().to_owned())?,
         _ => input,
     };
     let output = batched_output_arg(o_name, regime.output_walk(), plan)?.with_offset(o_off);
@@ -802,7 +802,7 @@ fn batched_walk_args<R: RungRegime>(
     let output = match pitches.map(|(_, o)| o) {
         Some(o_pitch) if o_pitch > plan.extent(MbAxis::DIM) => output
             .with_device_extent(MbAxis::NAME, o_pitch)
-            .map_err(|e| e.0)?,
+            .map_err(|e| e.get().to_owned())?,
         _ => output,
     };
     Ok((input, output))
@@ -865,7 +865,7 @@ fn batched_input_arg<A: WalkAxis, B: WalkAxis>(
         walk.stick(),
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// The batched OUTPUT descriptor write. Its walk slot is `Walk3<_, _, OutAxis>` — only an
@@ -885,7 +885,7 @@ fn batched_output_arg<A: WalkAxis, B: WalkAxis>(
         walk.stick(),
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// Build the typed [`OpSpec`] for a TRUE PER-BATCH (3-D-kernel) batchmatmul —
@@ -970,7 +970,7 @@ pub fn matmul_opspec_batched_off(
     );
     let tiled = tile_op
         .tile(crate::device_gen::whole(), matmul_split_map, OutAxis::NAME)
-        .map_err(|e| e.0)?;
+        .map_err(|e| e.get().to_owned())?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
     // INPUT [y,mb,in] stick=in (batch-outermost; reduction = OMIT `in` from OUTPUT).
     let input_walk = Walk3::input_head_outermost();
@@ -984,7 +984,7 @@ pub fn matmul_opspec_batched_off(
         input_walk.stick(),
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_offset(a_off);
     // KERNEL [y,in,out] stick=out — the 3-D PER-BATCH weight (`y` carries the head),
     // NOT the 2-D shared kernel. This is the entire difference from `matmul_opspec`.
@@ -999,7 +999,7 @@ pub fn matmul_opspec_batched_off(
         kernel_walk.stick(),
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_offset(w_off);
     let output_walk = Walk3::output_head_outermost();
     let output = TensorArg::<3>::new(
@@ -1012,7 +1012,7 @@ pub fn matmul_opspec_batched_off(
         output_walk.stick(),
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_offset(o_off);
     Ok(OpSpec::new(
         OpFunc::matmul(batch),
@@ -1020,7 +1020,7 @@ pub fn matmul_opspec_batched_off(
         vec![AnyTensorArg::R3(input), AnyTensorArg::R3(kernel)],
         AnyTensorArg::R3(output),
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_time_tile(time_tile))
 }
 
@@ -1122,10 +1122,10 @@ pub fn matmul_opspec_x_batched(
         InAxis::NAME,
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_frame(ViewFrame::FoldedRows)
     .with_device_order([MbAxis::NAME, "x", InAxis::NAME])
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     let kernel = TensorArg::<3>::new(
         true,
         w_name.to_string(),
@@ -1136,9 +1136,9 @@ pub fn matmul_opspec_x_batched(
         OutAxis::NAME,
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_device_order([InAxis::NAME, OutAxis::NAME, "x"])
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_offset(first * k * n);
     let output = TensorArg::<3>::new(
         false,
@@ -1150,17 +1150,17 @@ pub fn matmul_opspec_x_batched(
         OutAxis::NAME,
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_frame(ViewFrame::FoldedRows)
     .with_device_order([MbAxis::NAME, "x", OutAxis::NAME])
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     OpSpec::new(
         OpFunc::matmul(batch),
         plan,
         vec![AnyTensorArg::R3(input), AnyTensorArg::R3(kernel)],
         AnyTensorArg::R3(output),
     )
-    .map_err(|e| e.0)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// Where a batched operand's batch sits among its rows in the flat frame `[b·m, ·]` it lives in.
@@ -1229,10 +1229,10 @@ pub fn matmul_opspec_rows_split(
             stick,
             Allocation::Hbm,
         )
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_frame(ViewFrame::FoldedRows)
         .with_device_order(order.device(stick))
-        .map_err(|e| e.0)
+        .map_err(|e| e.get().to_owned())
     };
     let input = rows(true, a_name, Role::Input, a_rows, InAxis::NAME)?;
     let kernel = rows_split_kernel(&plan, w_name)?;
@@ -1243,7 +1243,7 @@ pub fn matmul_opspec_rows_split(
         vec![AnyTensorArg::R3(input), AnyTensorArg::R3(kernel)],
         AnyTensorArg::R3(output),
     )
-    .map_err(|e| e.0)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// ⭐ GQA's FOLD — `kv_heads` kv heads, each serving a whole `group` of query heads, so
@@ -1350,10 +1350,10 @@ pub fn matmul_opspec_rows_split_grouped(
             stick,
             Allocation::Hbm,
         )
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_frame(ViewFrame::FoldedRows)
         .with_device_order([YAxis::NAME, "x", MbAxis::NAME, stick])
-        .map_err(|e| e.0)
+        .map_err(|e| e.get().to_owned())
     };
     let input = rows(true, a_name, Role::Input, InAxis::NAME)?;
     let kernel = rows_split_kernel(&plan, w_name)?;
@@ -1364,7 +1364,7 @@ pub fn matmul_opspec_rows_split_grouped(
         vec![AnyTensorArg::R4(input), AnyTensorArg::R3(kernel)],
         AnyTensorArg::R4(output),
     )
-    .map_err(|e| e.0)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// The row-split contraction's iteration space, `{x: batch, [y: group,] mb: m, out: n, in: k}`,
@@ -1427,9 +1427,9 @@ fn rows_split_kernel(plan: &WorkPlan, w_name: &str) -> Result<TensorArg<3>, Stri
         OutAxis::NAME,
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_device_order([InAxis::NAME, OutAxis::NAME, "x"])
-    .map_err(|e| e.0)
+    .map_err(|e| e.get().to_owned())
 }
 
 #[cfg(test)]

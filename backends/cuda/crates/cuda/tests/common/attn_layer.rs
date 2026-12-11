@@ -43,9 +43,9 @@ use scratchy_subtile::subtile_ir::{
     AttnMask, EwKind, GainConvention, RopeFormTag, RowScale, SourceShape, SubOp,
 };
 use scratchy_target_cuda::step::{
-    AddBf16, AttnPrefillBf16, CUDA_KV_BLOCK_SIZE, CUDA_MAX_BLOCKS_PER_SEQ, CudaStep, GateApplyBf16,
-    GateSplitBf16, GemmBf16, GemmGroupBf16, GroupMember, NormKernel, RmsNormBf16, RopeAppendBf16,
-    RopeBf16, RopeLanes,
+    AddBf16, AttnPrefillBf16, CUDA_KV_BLOCK_SIZE, CUDA_MAX_BLOCKS_PER_SEQ, CudaStep, ExactF32,
+    GateApplyBf16, GateSplitBf16, GemmBf16, GemmGroupBf16, GroupMember, NormKernel, RmsNormBf16,
+    RopeAppendBf16, RopeBf16, RopeLanes,
 };
 use scratchy_target_cuda::tape::{
     ArenaLayout, ArenaOffset, ArenaSpan, CudaTape, KvClass, KvTape, RotaryTable, TapeInput,
@@ -202,16 +202,16 @@ pub fn attn_layer(m: u32) -> LoweredDecode {
 
 const fn span(offset: u64, bytes: u64) -> ArenaSpan {
     ArenaSpan {
-        offset: ArenaOffset(offset),
+        offset: ArenaOffset::new(offset),
         bytes,
     }
 }
 
 const fn gemm(a: u64, b: u32, c: u64, m: u32, n: u32, k: u32) -> CudaStep {
     CudaStep::Gemm(GemmBf16 {
-        a: ArenaOffset(a),
-        b: WeightIx(b),
-        c: ArenaOffset(c),
+        a: ArenaOffset::new(a),
+        b: WeightIx::new(b),
+        c: ArenaOffset::new(c),
         m,
         n,
         k,
@@ -222,8 +222,8 @@ const fn gemm(a: u64, b: u32, c: u64, m: u32, n: u32, k: u32) -> CudaStep {
 /// A grouped GEMM's member: weight `b`, output `c`, `n` columns.
 const fn member((b, c, n): (u32, u64, u32)) -> GroupMember {
     GroupMember {
-        b: WeightIx(b),
-        c: ArenaOffset(c),
+        b: WeightIx::new(b),
+        c: ArenaOffset::new(c),
         n,
     }
 }
@@ -232,7 +232,7 @@ const fn member((b, c, n): (u32, u64, u32)) -> GroupMember {
 /// into `v`.
 const fn qkv(n: u64, (qg, k, v): (u64, u64, u64), m: u32) -> CudaStep {
     CudaStep::GemmGroup(GemmGroupBf16 {
-        a: ArenaOffset(n),
+        a: ArenaOffset::new(n),
         m,
         k: H,
         first: member((2, qg, 2 * Q)),
@@ -243,12 +243,12 @@ const fn qkv(n: u64, (qg, k, v): (u64, u64, u64), m: u32) -> CudaStep {
 
 const fn norm(x: u64, gain: u32, y: u64, rows: u32, cols: u32) -> CudaStep {
     CudaStep::RmsNorm(RmsNormBf16 {
-        x: ArenaOffset(x),
-        gain: WeightIx(gain),
-        y: ArenaOffset(y),
+        x: ArenaOffset::new(x),
+        gain: WeightIx::new(gain),
+        y: ArenaOffset::new(y),
         rows,
         cols,
-        eps_bits: EPS.to_bits(),
+        eps: ExactF32::new(EPS),
         convention: GainConvention::OnePlusScale,
         kernel: NormKernel::of(rows, cols),
     })
@@ -256,9 +256,9 @@ const fn norm(x: u64, gain: u32, y: u64, rows: u32, cols: u32) -> CudaStep {
 
 const fn gate_split(qg: u64, q: u64, gate: u64, rows: u32) -> CudaStep {
     CudaStep::GateSplit(GateSplitBf16 {
-        qg: ArenaOffset(qg),
-        q: ArenaOffset(q),
-        gate: ArenaOffset(gate),
+        qg: ArenaOffset::new(qg),
+        q: ArenaOffset::new(q),
+        gate: ArenaOffset::new(gate),
         rows,
         half_cols: Q,
         head_dim: HD,
@@ -267,9 +267,9 @@ const fn gate_split(qg: u64, q: u64, gate: u64, rows: u32) -> CudaStep {
 
 const fn rope(x: u64, table: u64, out: u64, rows: u32) -> CudaStep {
     CudaStep::Rope(RopeBf16 {
-        x: ArenaOffset(x),
-        table: ArenaOffset(table),
-        out: ArenaOffset(out),
+        x: ArenaOffset::new(x),
+        table: ArenaOffset::new(table),
+        out: ArenaOffset::new(out),
         rows,
         cols: Q,
         head_dim: HD,
@@ -286,11 +286,11 @@ const fn rope_append(
     rows: u32,
 ) -> CudaStep {
     CudaStep::RopeAppend(RopeAppendBf16 {
-        k: ArenaOffset(k),
-        v: ArenaOffset(v),
-        table: ArenaOffset(table),
-        slot_mapping: ArenaOffset(slot_mapping),
-        k_out: ArenaOffset(k_out),
+        k: ArenaOffset::new(k),
+        v: ArenaOffset::new(v),
+        table: ArenaOffset::new(table),
+        slot_mapping: ArenaOffset::new(slot_mapping),
+        k_out: ArenaOffset::new(k_out),
         layer: 0,
         rows,
         cols: KV,
@@ -304,25 +304,25 @@ const fn rope_append(
 
 const fn attn(q: u64, block_table: u64, sequence: u64, out: u64, rows: u32) -> CudaStep {
     CudaStep::AttnPrefill(AttnPrefillBf16 {
-        q: ArenaOffset(q),
-        block_table: ArenaOffset(block_table),
-        sequence: ArenaOffset(sequence),
-        out: ArenaOffset(out),
+        q: ArenaOffset::new(q),
+        block_table: ArenaOffset::new(block_table),
+        sequence: ArenaOffset::new(sequence),
+        out: ArenaOffset::new(out),
         layer: 0,
         rows,
         q_heads: HEADS,
         kv_heads: KV_HEADS,
         head_dim: HD,
-        scale_bits: SCALE.to_bits(),
+        scale: ExactF32::new(SCALE),
         window: None,
     })
 }
 
 const fn gate_apply(attn: u64, gate: u64, out: u64, rows: u32) -> CudaStep {
     CudaStep::GateApply(GateApplyBf16 {
-        attn: ArenaOffset(attn),
-        gate: ArenaOffset(gate),
-        out: ArenaOffset(out),
+        attn: ArenaOffset::new(attn),
+        gate: ArenaOffset::new(gate),
+        out: ArenaOffset::new(out),
         rows,
         cols: Q,
     })
@@ -330,9 +330,9 @@ const fn gate_apply(attn: u64, gate: u64, out: u64, rows: u32) -> CudaStep {
 
 const fn add(a: u64, b: u64, out: u64, rows: u32) -> CudaStep {
     CudaStep::Add(AddBf16 {
-        a: ArenaOffset(a),
-        b: ArenaOffset(b),
-        out: ArenaOffset(out),
+        a: ArenaOffset::new(a),
+        b: ArenaOffset::new(b),
+        out: ArenaOffset::new(out),
         rows,
         cols: H,
     })

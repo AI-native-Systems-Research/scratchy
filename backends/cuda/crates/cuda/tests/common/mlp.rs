@@ -17,7 +17,8 @@ use scratchy_subtile::handoff::LoweredDecode;
 use scratchy_subtile::lower::{GemmWeight, InputRef, LoweringInput, OpDesc};
 use scratchy_subtile::subtile_ir::{EwKind, GainConvention, SourceShape, SubOp};
 use scratchy_target_cuda::step::{
-    AddBf16, CudaStep, GateUpActBf16, GateUpKernel, GatedOp, GemmBf16, NormKernel, RmsNormBf16,
+    AddBf16, CudaStep, ExactF32, GateUpActBf16, GateUpKernel, GatedOp, GemmBf16, NormKernel,
+    RmsNormBf16,
 };
 use scratchy_target_cuda::tape::{
     ArenaLayout, ArenaOffset, ArenaSpan, CudaTape, TapeInput, WeightIx,
@@ -91,16 +92,16 @@ pub fn mlp(m: u32) -> LoweredDecode {
 
 const fn span(offset: u64, bytes: u64) -> ArenaSpan {
     ArenaSpan {
-        offset: ArenaOffset(offset),
+        offset: ArenaOffset::new(offset),
         bytes,
     }
 }
 
 const fn gemm(a: u64, b: u32, c: u64, m: u32, n: u32, k: u32) -> CudaStep {
     CudaStep::Gemm(GemmBf16 {
-        a: ArenaOffset(a),
-        b: WeightIx(b),
-        c: ArenaOffset(c),
+        a: ArenaOffset::new(a),
+        b: WeightIx::new(b),
+        c: ArenaOffset::new(c),
         m,
         n,
         k,
@@ -110,12 +111,12 @@ const fn gemm(a: u64, b: u32, c: u64, m: u32, n: u32, k: u32) -> CudaStep {
 
 const fn norm(x: u64, y: u64, rows: u32) -> CudaStep {
     CudaStep::RmsNorm(RmsNormBf16 {
-        x: ArenaOffset(x),
-        gain: WeightIx(1),
-        y: ArenaOffset(y),
+        x: ArenaOffset::new(x),
+        gain: WeightIx::new(1),
+        y: ArenaOffset::new(y),
         rows,
         cols: H,
-        eps_bits: EPS.to_bits(),
+        eps: ExactF32::new(EPS),
         convention: GainConvention::OnePlusScale,
         kernel: NormKernel::of(rows, H),
     })
@@ -126,24 +127,24 @@ const fn norm(x: u64, y: u64, rows: u32) -> CudaStep {
 const fn gate_up(n: u64, (gate, up): (u64, u64), out: u64, rows: u32) -> CudaStep {
     CudaStep::GateUpAct(GateUpActBf16 {
         gate: GemmBf16 {
-            a: ArenaOffset(n),
-            b: WeightIx(2),
-            c: ArenaOffset(gate),
+            a: ArenaOffset::new(n),
+            b: WeightIx::new(2),
+            c: ArenaOffset::new(gate),
             m: rows,
             n: I,
             k: H,
             residual: None,
         },
         up: GemmBf16 {
-            a: ArenaOffset(n),
-            b: WeightIx(3),
-            c: ArenaOffset(up),
+            a: ArenaOffset::new(n),
+            b: WeightIx::new(3),
+            c: ArenaOffset::new(up),
             m: rows,
             n: I,
             k: H,
             residual: None,
         },
-        out: ArenaOffset(out),
+        out: ArenaOffset::new(out),
         kernel: GateUpKernel::Gemm,
         act: GatedOp::Silu,
     })
@@ -151,9 +152,9 @@ const fn gate_up(n: u64, (gate, up): (u64, u64), out: u64, rows: u32) -> CudaSte
 
 const fn add(a: u64, b: u64, out: u64, rows: u32) -> CudaStep {
     CudaStep::Add(AddBf16 {
-        a: ArenaOffset(a),
-        b: ArenaOffset(b),
-        out: ArenaOffset(out),
+        a: ArenaOffset::new(a),
+        b: ArenaOffset::new(b),
+        out: ArenaOffset::new(out),
         rows,
         cols: H,
     })

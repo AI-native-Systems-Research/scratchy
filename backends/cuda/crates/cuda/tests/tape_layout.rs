@@ -42,8 +42,8 @@ use scratchy_subtile::subtile_ir::{
 };
 use scratchy_subtile::subtile_tape::Instr;
 use scratchy_target_cuda::step::{
-    AttnDecodeBf16, CudaStep, ExpertGateUpGemvBf16, ExpertGemvSplitBf16, GemmBf16, GemmGroupBf16,
-    GemvBf16, GemvGroupBf16, RopeAppendBf16,
+    AttnDecodeBf16, CudaStep, ExactF32, ExpertGateUpGemvBf16, ExpertGemvSplitBf16, GemmBf16,
+    GemmGroupBf16, GemvBf16, GemvGroupBf16, RopeAppendBf16,
 };
 use scratchy_target_cuda::tape::{
     ArenaOffset, ArenaSpan, CUDA_ARENA_ALIGN, CudaTape, TapeInput, WeightIx,
@@ -60,7 +60,7 @@ use scratchy_tensors::RopeTheta;
 
 const fn span(offset: u64, bytes: u64) -> ArenaSpan {
     ArenaSpan {
-        offset: ArenaOffset(offset),
+        offset: ArenaOffset::new(offset),
         bytes,
     }
 }
@@ -126,7 +126,7 @@ fn the_two_gemm_numbers() {
         assert_eq!(tape.arena.total_bytes, bytes.iter().sum::<u64>());
         assert_eq!(tape.input, TapeInput::Hidden(span(0, bytes[0])));
         assert_eq!(
-            (tape.result.offset.0, tape.result.bytes),
+            (tape.result.offset.get(), tape.result.bytes),
             (bytes[0] + bytes[1], bytes[2])
         );
         assert_eq!(tape.weight_bytes, [0, 1048576, 1048576]);
@@ -139,8 +139,8 @@ fn the_two_gemm_numbers() {
     let s = gemm_steps(&TWO_GEMM_M256);
     assert_eq!(
         [
-            (s[0].a.0, s[0].b.0, s[0].c.0),
-            (s[1].a.0, s[1].b.0, s[1].c.0)
+            (s[0].a.get(), s[0].b.get(), s[0].c.get()),
+            (s[1].a.get(), s[1].b.get(), s[1].c.get())
         ],
         [(0, 1, 262144), (262144, 2, 786432)]
     );
@@ -156,7 +156,14 @@ fn the_three_gemm_chain_reuses_y1s_colour_for_y3() {
     let s = gemm_steps(t);
     assert_eq!(s[2].c, s[0].c, "y3 is written over y1's colour");
     assert_eq!(
-        (s[2].a.0, s[2].b.0, s[2].c.0, s[2].m, s[2].n, s[2].k),
+        (
+            s[2].a.get(),
+            s[2].b.get(),
+            s[2].c.get(),
+            s[2].m,
+            s[2].n,
+            s[2].k
+        ),
         (786432, 3, 262144, 256, 1024, 512)
     );
     assert_eq!(t.arena.colour_bytes, [262144, 524288, 262144]);
@@ -178,15 +185,15 @@ fn a_decode_gemm_lowers_to_the_gemv() {
         c.steps.as_slice(),
         [CudaStep::Gemv(GemvBf16 {
             gemm: GemmBf16 {
-                a: ArenaOffset(0),
-                b: WeightIx(1),
+                a,
+                b,
                 m: 1,
                 n: 2048,
                 k: 2048,
                 ..
             },
             ..
-        })]
+        })] if *a == ArenaOffset::new(0) && *b == WeightIx::new(1)
     ));
     let e = refused(
         &with_hidden(chain_input(1, 100, &[1024])),
@@ -384,7 +391,7 @@ fn the_mlp_numbers() {
         assert_eq!(tape.arena.total_bytes, 3 * h + 4 * i);
         assert_eq!(tape.input, TapeInput::Hidden(span(0, h)));
         assert_eq!(
-            (tape.result.offset.0, tape.result.bytes),
+            (tape.result.offset.get(), tape.result.bytes),
             (tape.arena.colour_offsets[6], h)
         );
         for &o in tape.arena.colour_offsets {
@@ -409,7 +416,7 @@ fn the_mlp_numbers() {
     assert_eq!((sm.rows, sm.cols), (256, I));
     assert_eq!(down.a, sm.out);
     assert_eq!(down.c, n.y, "d is written over n's colour");
-    assert_eq!((y.a, y.b), (down.c, ArenaOffset(0)), "y = d + x");
+    assert_eq!((y.a, y.b), (down.c, ArenaOffset::new(0)), "y = d + x");
 }
 
 /// The absorbed `Silu`'s colour (4) is minted where its driver runs, and no launch writes or reads
@@ -421,7 +428,7 @@ fn no_mlp_step_touches_the_absorbed_silus_colour() {
         for (k, step) in tape.steps.iter().enumerate() {
             let e = step.extents().expect("an MLP step's bytes fit u64");
             for span in e.reads.iter().flatten().chain([&e.writes]) {
-                assert_ne!(span.offset.0, s, "step {k} touches colour 4: {step:?}");
+                assert_ne!(span.offset.get(), s, "step {k} touches colour 4: {step:?}");
             }
         }
     }
@@ -660,7 +667,7 @@ fn the_attention_gate_numbers() {
         let colours_end = 3 * h + 7 * q;
         let rotary = tape.rotary.expect("the tape has a rope");
         assert_eq!(
-            (rotary.span.offset.0, rotary.span.bytes),
+            (rotary.span.offset.get(), rotary.span.bytes),
             (colours_end, m * 64 * 2)
         );
         assert_eq!((rotary.rot_dim, rotary.theta.get()), (64, 1e7));
@@ -684,7 +691,7 @@ fn the_attention_gate_numbers() {
     else {
         panic!("the steps are norm, gemm, gate split, norm, rope, gate apply, gemm, add");
     };
-    let colour = |c: usize| ArenaOffset(ATTN_GATE_M256.arena.colour_offsets[c]);
+    let colour = |c: usize| ArenaOffset::new(ATTN_GATE_M256.arena.colour_offsets[c]);
     assert_eq!((qg.a, split.qg), (n.y, qg.c));
     assert_eq!((split.q, split.gate), (colour(3), colour(8)));
     assert_eq!(
@@ -700,7 +707,7 @@ fn the_attention_gate_numbers() {
         "gated by the second output"
     );
     assert_eq!((o.a, o.c), (ga.out, n.y), "o is written over n's colour");
-    assert_eq!((y.a, y.b), (o.c, ArenaOffset(0)), "y = o + x");
+    assert_eq!((y.a, y.b), (o.c, ArenaOffset::new(0)), "y = o + x");
 }
 
 /// A view whose element count changes is refused (a `Reshape` to `[2m, 1024]` of `[m, 2048]`
@@ -1017,22 +1024,25 @@ fn the_attention_layer_numbers() {
         let colours_end = 3 * h + 7 * q + 3 * kv;
         let rotary = tape.rotary.expect("the tape has a rope");
         assert_eq!(
-            (rotary.span.offset.0, rotary.span.bytes),
+            (rotary.span.offset.get(), rotary.span.bytes),
             (colours_end, m * 64 * 2)
         );
         let kv_tape = tape.kv.expect("the tape has a KV cache");
         let table_at = colours_end + m * 128;
         assert_eq!(
-            (kv_tape.block_table.offset.0, kv_tape.block_table.bytes),
+            (kv_tape.block_table.offset.get(), kv_tape.block_table.bytes),
             (table_at, 512)
         );
         assert_eq!(
-            (kv_tape.slot_mapping.offset.0, kv_tape.slot_mapping.bytes),
+            (
+                kv_tape.slot_mapping.offset.get(),
+                kv_tape.slot_mapping.bytes
+            ),
             (table_at + 512, m * 4)
         );
         let seq_at = table_at + 512 + (m * 4).next_multiple_of(256);
         assert_eq!(
-            (kv_tape.sequence.offset.0, kv_tape.sequence.bytes),
+            (kv_tape.sequence.offset.get(), kv_tape.sequence.bytes),
             (seq_at, 8)
         );
         assert_eq!(tape.arena.total_bytes, seq_at + 256);
@@ -1065,7 +1075,7 @@ fn the_attention_layer_numbers() {
     };
     let (qg, k) = (group.first, group.second);
     let v = group.third.expect("the grouped GEMM is q, k and v");
-    let colour = |c: usize| ArenaOffset(t.arena.colour_offsets[c]);
+    let colour = |c: usize| ArenaOffset::new(t.arena.colour_offsets[c]);
     let kv_tape = t.kv.expect("the tape has a KV cache");
     let table = t.rotary.expect("a rotary table").span.offset;
     assert_eq!(group.a, n.y, "q, k and v project n");
@@ -1107,12 +1117,12 @@ fn the_attention_layer_numbers() {
         ),
         (0, 256, 8, 2, 256)
     );
-    assert_eq!(attn.scale_bits, 0.0625f32.to_bits());
+    assert_eq!(attn.scale, ExactF32::new(0.0625f32));
     assert_eq!(attn.scale(), 0.0625);
     assert_eq!((ga.attn, ga.gate), (attn.out, split.gate));
     assert_eq!(ga.out, rope.out, "ga is written over qr's colour");
     assert_eq!((o.a, o.c), (ga.out, n.y), "o is written over n's colour");
-    assert_eq!((y.a, y.b), (o.c, ArenaOffset(0)), "y = o + x");
+    assert_eq!((y.a, y.b), (o.c, ArenaOffset::new(0)), "y = o + x");
 }
 
 /// [`attn_layer`]`(256)` with op `ix` replaced by `op`.
@@ -1512,7 +1522,7 @@ fn a_one_row_attention_lowers_to_the_decode_attention() {
     let CudaStep::RopeAppend(append @ RopeAppendBf16 { q: Some(rope), .. }) = c.steps[5] else {
         unreachable!("matched above");
     };
-    let row = |at: ArenaOffset, cols: u32| span(at.0, 2 * u64::from(cols));
+    let row = |at: ArenaOffset, cols: u32| span(at.get(), 2 * u64::from(cols));
     for (what, read, from) in [
         ("qn", row(rope.x, rope.cols), 5),
         ("kr", row(append.k_out, append.cols), 5),
@@ -1522,7 +1532,7 @@ fn a_one_row_attention_lowers_to_the_decode_attention() {
         for (i, s) in c.steps.iter().enumerate().skip(from + 1) {
             let e = s.extents().expect("extents fit");
             for w in [Some(e.writes), e.second_write].into_iter().flatten() {
-                let (r0, w0) = (read.offset.0, w.offset.0);
+                let (r0, w0) = (read.offset.get(), w.offset.get());
                 assert!(
                     w0 + w.bytes <= r0 || r0 + read.bytes <= w0,
                     "step {i} overwrites {what}, which the decode player test reads"
@@ -1779,8 +1789,8 @@ fn the_gdn_layer_numbers() {
             "m = {m}"
         );
         let gdn = tape.gdn.expect("the GDN layer has GDN state");
-        assert_eq!((gdn.sequence.offset.0, gdn.sequence.bytes), (seq, 16));
-        assert_eq!(gdn.scratch.offset.0, scratch);
+        assert_eq!((gdn.sequence.offset.get(), gdn.sequence.bytes), (seq, 16));
+        assert_eq!(gdn.scratch.offset.get(), scratch);
         let m64 = u64::from(m);
         let s = gdn_scratch(m, 6144, 16, 2048).expect("the scratch fits u64");
         assert_eq!(
@@ -2104,7 +2114,7 @@ fn a_gdn_op_whose_rows_disagree_is_refused() {
     rebind(&mut l, |b| {
         b[4] = SourceBinding::Weight {
             id: 4,
-            index: Some(UnrollIndex(0)),
+            index: Some(UnrollIndex::new(0)),
         }
     });
     let e = gdn_refused(&l, &["GatedDeltaNet", "rows"]);
@@ -2174,7 +2184,7 @@ fn two_gdn_layers_of_two_geometries_are_refused() {
         rebind(&mut l, |b| {
             b[ix] = SourceBinding::Weight {
                 id: ix as u32,
-                index: Some(UnrollIndex(layer)),
+                index: Some(UnrollIndex::new(layer)),
             }
         });
     }
@@ -2385,20 +2395,20 @@ fn a_gemma_moe_block_lowers_in_both_modes() {
                 CudaStep::RouterNorm(n) => {
                     norms += 1;
                     assert_eq!(n.y, rows.offset, "m={m}: the norm writes its rows");
-                    assert_eq!(n.gain, WeightIx(1), "the router scale");
+                    assert_eq!(n.gain, WeightIx::new(1), "the router scale");
                 }
                 CudaStep::RouterLogits(r) => {
                     assert_eq!(r.x, rows.offset, "m={m}: the router reads the norm's rows");
-                    assert_eq!((r.weight, r.bundle), (MoeWeight::Own, WeightIx(2)));
+                    assert_eq!((r.weight, r.bundle), (MoeWeight::Own, WeightIx::new(2)));
                 }
                 CudaStep::MoeRoute(r) => {
                     routes += 1;
-                    let scale = (256f32).powf(-0.5).to_bits();
+                    let scale = ExactF32::new((256f32).powf(-0.5));
                     assert_eq!(
                         r.program,
                         RouteProgram::TopKScaledSoftmax {
-                            scale_bits: scale,
-                            expert_scale: WeightIx(3)
+                            scale,
+                            expert_scale: WeightIx::new(3)
                         }
                     );
                 }
@@ -2711,7 +2721,7 @@ fn gemma_moe_model(
         BundleTensor as T, TargetBucket, TargetModelInput, TargetPoint,
     };
     let mut lowered = gemma_moe(512);
-    let index = Some(UnrollIndex(LAYER));
+    let index = Some(UnrollIndex::new(LAYER));
     rebind(&mut lowered, |b| {
         b[6] = SourceBinding::BundleTensor {
             id: down_bank,
@@ -2832,7 +2842,7 @@ fn an_affine_expert_bank_is_refused() {
     rebind(&mut l, |b| {
         b.push(SourceBinding::BundleTensor {
             id: common::gemma_moe::BANK,
-            index: Some(UnrollIndex(common::gemma_moe::LAYER)),
+            index: Some(UnrollIndex::new(common::gemma_moe::LAYER)),
             tensor: BundleTensor::ExpertGateS,
         })
     });

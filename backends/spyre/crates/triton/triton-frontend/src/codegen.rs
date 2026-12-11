@@ -318,7 +318,7 @@ impl<'a> CodeGen<'a> {
                     let v = match v {
                         Val::Int(n) => i64::try_from(*n).map_or_else(
                             |_| v.clone(),
-                            |n| Val::Ext(Ext::param(n, ParamIx(ix as u32))),
+                            |n| Val::Ext(Ext::param(n, ParamIx::new(ix as u32))),
                         ),
                         other => other.clone(),
                     };

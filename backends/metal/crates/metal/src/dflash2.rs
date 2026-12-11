@@ -78,9 +78,19 @@ pub const BUDGET_LANES: usize = 4;
 /// runtime/model/VerifyBudget.cpp:14-21, 82-94): for one to [`BUDGET_LANES`] lanes, its cost at 1,
 /// 2, 4 and 8 rows a lane, every row costing 1, linear between them.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct VerifyCost(pub [[f32; 4]; BUDGET_LANES]);
+pub struct VerifyCost([[f32; 4]; BUDGET_LANES]);
 
 impl VerifyCost {
+    /// The costs `v`, one row per lane count.
+    pub const fn new(v: [[f32; 4]; BUDGET_LANES]) -> Self {
+        Self(v)
+    }
+
+    /// The costs, one row per lane count.
+    pub const fn get(self) -> [[f32; 4]; BUDGET_LANES] {
+        self.0
+    }
+
     /// The rows a lane at which each lane count's costs are given.
     pub const KNOTS: [f32; 4] = [1.0, 2.0, 4.0, 8.0];
 
@@ -98,7 +108,7 @@ impl VerifyCost {
 /// Splash's seed costs (`VerifyBudget.cpp` `kSeed`: the mean shape of its measured targets'
 /// cycles), what its budget prices rows by before it has timed a cycle — and a compiler's, which
 /// times none, always.
-pub const VERIFY_COST_SEED: VerifyCost = VerifyCost([
+pub const VERIFY_COST_SEED: VerifyCost = VerifyCost::new([
     [0.60, 0.69, 0.85, 1.0],
     [0.50, 0.58, 0.74, 1.0],
     [0.45, 0.52, 0.70, 1.0],
@@ -450,7 +460,7 @@ impl DraftGeometry {
     }
     /// The lanes of a bucket of `m` rows.
     pub fn lanes(self, m: BucketM) -> u64 {
-        u64::from(m.0 / self.rows)
+        u64::from(m.get() / self.rows)
     }
 }
 
