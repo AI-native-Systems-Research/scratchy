@@ -3,14 +3,13 @@
 //! [`SdscOp`], plus every `assemble_*` entry point the assemblers and the lowering call.
 //!
 //! ⭐ THE CONSUMER HALF OF THE PROVEN EMITTER, WITHOUT ITS PRODUCER HALF. Two contiguous ranges of
-//! the on-card-proven `lower_subtile_tape_to_superdsc` moved here verbatim: the pointwise assemblers
+//! the on-card-proven `lower_subtile_tape_to_superdsc` live here verbatim: the pointwise assemblers
 //! through `op_func_from_str` (the pointwise/restickify/transpose assemblers, [`ArgBinding`],
 //! [`EmittedOp`], [`emit_sdsc`]/[`emit_sdsc_tiled`], `resolve_seg_base`, [`pw1`]/[`pw2`]) and
 //! [`bmm_site`] through [`check_pointwise_cols`] (the SFP constant table and the SEN169 encoder).
-//! What stayed with the producer is what BUILDS a plan from a graph — `compute_bundle_layout`,
-//! `audit_layout_addresses`, `bake_layout`, the tape walk and the bake queue — which is the seam the
-//! whole extraction turns on. Line citations to `ibm/main` throughout are the port's provenance and
-//! stay.
+//! What the producer keeps is what BUILDS a plan from a graph — `compute_bundle_layout`,
+//! `audit_layout_addresses`, `bake_layout`, the tape walk and the bake queue — which is the seam
+//! between the two halves. Line citations to `ibm/main` throughout are the port's provenance.
 //!
 //! ⛔ [`bmm_site::TapeLoweringSite::witness`] IS `pub(in crate::emit)`, AND THAT IS WHY THIS IS A
 //! DIRECTORY MODULE. Its doc has always claimed "the attention emitter cannot mint one"; while the
@@ -20,6 +19,7 @@
 //! seal is finally the visibility it always claimed to be. Checked by negative control: a probe that
 //! calls `witness()` from `attn.rs` fails with `E0624`, and compiled under the old `pub(crate)`.
 
+use crate::ir::bridge::tiled_op_sdsc_op::{EwOutput, OpDecl, RowsCols, TiledRows};
 use crate::ir::bridge::tiled_op_sdsc_op::{
     pointwise_broadcast_opspec_from_tile, pointwise_opspec_from_tile,
 };
@@ -30,7 +30,7 @@ use crate::superdsc_error::SuperDscError;
 use crate::superdsc_opspec::{
     Allocation, AnyTensorArg, ArgView, Component, DataFormat, DeviceTileLayout, Df, ExUnit, Fp8,
     Fp16, Fp32, IndirectRole, ItDim, MbAxis, OpFunc, OpInfo, OpSpec, Role, Scale, SdscFoldSet,
-    StickExtent, TensorArg, USABLE_LX_BYTES, WorkPlan, assert_df_stick_multiple,
+    StickExtent, TensorArg, TensorArgDecl, USABLE_LX_BYTES, WorkPlan, assert_df_stick_multiple,
 };
 use crate::wire::{
     AllocName, AllocNode, ComputeAttrs, ComputeOp, ConcreteStart, ConstantInfo, Dim, Dsc,
@@ -481,7 +481,7 @@ fn index_stick(
 // scales, divide once, emit once.
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Thin wrapper — the ONE implementation now lives in
+/// Thin wrapper — the ONE implementation lives in
 /// [`crate::ir::island::tile_op::pointwise_lx_resident_generic`] (`TileOp`'s dispatch target for
 /// `TileOpKind::PointwiseOrReduce`), Kani-proven equal to this formula at every symbolic extent. Kept
 /// as a free function so the 6 existing `time_tile_for_lx(|p,opt| pointwise_lx_resident(…), …)` call
@@ -1045,16 +1045,22 @@ pub fn pointwise_untiled_slice_bytes_divided(
 /// `df` is `Df::Fp16` (the 64-stick default) for every caller but the torch-spyre fp32 RMSNorm.
 /// `layout` is the bundle's, so the division can see which operands are core-local LX pins, and
 /// `division` is [`crate::work::EwDivision::Law`] for every shipped op (see there).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn pointwise_broadcast_opspec_df(
     op: OpFunc,
     // The op's rows and columns, each with the dim it is the value of.
-    rows_e: crate::extent::Extent,
-    cols_e: crate::extent::Extent,
+    crate::ir::bridge::tiled_op_sdsc_op::RowsCols {
+        rows: rows_e,
+        cols: cols_e,
+    }: crate::ir::bridge::tiled_op_sdsc_op::RowsCols<
+        crate::extent::Extent,
+        crate::extent::Extent,
+    >,
     inputs: &[EwOperand<'_>],
-    o_name: &str,
-    out_offset: crate::addr::OutCorner,
-    head_major: bool,
+    EwOutput {
+        o_name,
+        out_offset,
+        head_major,
+    }: EwOutput<'_>,
     df: Df,
     layout: Option<&BundleLayout>,
     division: crate::work::EwDivision,
@@ -1104,14 +1110,18 @@ pub(crate) fn pointwise_broadcast_opspec_df(
         df,
     );
     pointwise_broadcast_opspec_from_tile(
-        &tile_op,
-        rows,
-        cols,
+        TiledRows {
+            tile_op: &tile_op,
+            rows,
+            cols,
+        },
         op,
         inputs,
-        o_name,
-        out_offset,
-        head_major,
+        EwOutput {
+            o_name,
+            out_offset,
+            head_major,
+        },
         layout,
         // This door is the ungathered family's: the elementwise law, wrapped for the shared
         // builder's `CoreDivision` (a gathered op's own split is a `GatherSplit`, minted by its
@@ -1153,16 +1163,16 @@ fn sfp_rank1_opspec(
     let plan = WorkPlan::divide(&dims, crate::device_gen::whole(), distribute_cores)?;
     let device_dims = plan.iter_syms(["out"]);
     let mk = |is_input: bool, name: &str| {
-        TensorArg::<1>::new(
+        TensorArg::<1>::new(TensorArgDecl {
             is_input,
-            name.to_string(),
-            Role::Output,
-            [Scale::Active],
+            name: name.to_string(),
+            role: Role::Output,
+            scale: [Scale::Active],
             device_dims,
-            ["out"],
-            "out",
-            Allocation::Hbm,
-        )
+            layout: ["out"],
+            stick: "out",
+            allocation: Allocation::Hbm,
+        })
         .map_err(|e| e.0)
     };
     let (input, output) = (mk(true, in_name)?, mk(false, out_name)?);
@@ -1194,14 +1204,19 @@ pub fn assemble_sfp_rank1<T: crate::collective::Tp>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_pointwise_broadcast<T: crate::collective::Tp>(
-    op_name: &str,
-    op_func: &'static str,
     // TYPED row/width slots, same contract as `assemble_pointwise_broadcast_off`: every caller
     // states WHICH row quantity and WHICH width fills the slot through the types' named doors.
-    rows: crate::sdsc_abstract::RowCount,
-    cols: crate::sdsc_abstract::BlockCols,
+    crate::ir::bridge::tiled_op_sdsc_op::OpDecl {
+        op_name,
+        op_func,
+        rows,
+        cols,
+    }: crate::ir::bridge::tiled_op_sdsc_op::OpDecl<
+        '_,
+        crate::sdsc_abstract::RowCount,
+        crate::sdsc_abstract::BlockCols,
+    >,
     inputs: &[EwOperand<'_>],
     o: &Stk<RowBlockedTag>,
     sym_id_base: &mut i64,
@@ -1209,10 +1224,12 @@ pub fn assemble_pointwise_broadcast<T: crate::collective::Tp>(
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     // RowBlocked output ⇒ residual token stream (not head-major). head_major is derived from the type.
     assemble_pointwise_broadcast_off(
-        op_name,
-        op_func,
-        rows,
-        cols,
+        OpDecl {
+            op_name,
+            op_func,
+            rows,
+            cols,
+        },
         inputs,
         o,
         crate::addr::DevOff::ZERO,
@@ -1226,14 +1243,19 @@ pub fn assemble_pointwise_broadcast<T: crate::collective::Tp>(
 /// stick-major residual seam fix NEVER rewrites an attention per-head pointwise (its `mb` axis is
 /// heads/head·rows, NOT the residual token count). Byte-identical to the plain assembler on the
 /// OFF path; on the ON path it keeps the attention path rank-3 (the fix targets residual ops only).
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_pointwise_broadcast_hm<T: crate::collective::Tp>(
-    op_name: &str,
-    op_func: &'static str,
     // TYPED row/width slots — the head-major caller states its own row structure through the doors
     // (head-major rows, mask rows) exactly as the plain assembler's callers do.
-    rows: crate::sdsc_abstract::RowCount,
-    cols: crate::sdsc_abstract::BlockCols,
+    crate::ir::bridge::tiled_op_sdsc_op::OpDecl {
+        op_name,
+        op_func,
+        rows,
+        cols,
+    }: crate::ir::bridge::tiled_op_sdsc_op::OpDecl<
+        '_,
+        crate::sdsc_abstract::RowCount,
+        crate::sdsc_abstract::BlockCols,
+    >,
     inputs: &[EwOperand<'_>],
     o: &Stk<FlatTag>,
     sym_id_base: &mut i64,
@@ -1241,10 +1263,12 @@ pub fn assemble_pointwise_broadcast_hm<T: crate::collective::Tp>(
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     // Flat output ⇒ head-major (per-head attention) op; the builder derives head_major from the type.
     assemble_pointwise_broadcast_off(
-        op_name,
-        op_func,
-        rows,
-        cols,
+        OpDecl {
+            op_name,
+            op_func,
+            rows,
+            cols,
+        },
         inputs,
         o,
         crate::addr::DevOff::ZERO,
@@ -1256,10 +1280,9 @@ pub fn assemble_pointwise_broadcast_hm<T: crate::collective::Tp>(
 /// The operands and geometry of a GATHERED pointwise op — the parameter list of
 /// [`assemble_pointwise_broadcast_gather`], carried as a struct.
 ///
-/// A struct rather than nine positional parameters because the sibling assemblers below predate that
-/// convention and each carries an `#[allow(clippy::too_many_arguments)]`; this follows
-/// [`lower_ktir_to_superdsc::rope_at`]'s `RopeAt` instead, which is the newer shape in this crate and
-/// adds no sixteenth `allow`.
+/// A struct rather than nine positional parameters, the shape of
+/// [`lower_ktir_to_superdsc::rope_at`]'s `RopeAt`: each assembler takes its operands as named
+/// fields once they pass clippy's argument budget.
 pub struct PointwiseGather<'a, O: KindTag> {
     /// The descriptor's name.
     pub op_name: &'a str,
@@ -1562,8 +1585,7 @@ pub fn assemble_pointwise_broadcast_gather<T: crate::collective::Tp, O: KindTag>
 
 /// ONE LEG of a gathered pointwise op — the whole node when the index fits one stick, and one index
 /// stick's worth of rows when it does not. See [`assemble_pointwise_broadcast_gather`], whose body this
-/// is; it takes a struct because the leg carries fourteen quantities and the sibling assemblers'
-/// `#[allow(clippy::too_many_arguments)]` is not a convention worth extending.
+/// is; it takes a struct because the leg carries fourteen quantities.
 struct GatherLeg<'a> {
     /// The NODE's descriptor name — used in refusals, so a leg's diagnostic names the op the program
     /// stated and not only the synthetic leg spelling.
@@ -1642,18 +1664,22 @@ fn one_gathered_leg<T: crate::collective::Tp>(
     )
     .map_err(|e| SuperDscError(format!("{op_name}: leg `{leg_name}`: {e}")))?;
     let mut op = pointwise_broadcast_opspec_from_tile(
-        &leg_tile,
-        leg_rows,
-        cols,
+        TiledRows {
+            tile_op: &leg_tile,
+            rows: leg_rows,
+            cols,
+        },
         op_func_from_str(op_func),
         inputs,
-        o_name,
-        // ⛔ ZERO, ALWAYS — the row-window base is applied BELOW and not here. See
-        // `AnyTensorArg::set_offset_elems`: this builder reads `out_offset` to decide the operand
-        // RANK, and a row window is not the whole-block shift its stick-major (rank-2) form requires,
-        // so passing it here would drop the leg to the rank-3 flat presentation.
-        crate::addr::OutCorner::ZERO,
-        head_major,
+        EwOutput {
+            o_name,
+            // ⛔ ZERO, ALWAYS — the row-window base is applied BELOW and not here. See
+            // `AnyTensorArg::set_offset_elems`: this builder reads `out_offset` to decide the operand
+            // RANK, and a row window is not the whole-block shift its stick-major (rank-2) form requires,
+            // so passing it here would drop the leg to the rank-3 flat presentation.
+            out_offset: crate::addr::OutCorner::ZERO,
+            head_major,
+        },
         layout,
         crate::work::CoreDivision::Gathered(split),
     )
@@ -2050,17 +2076,22 @@ fn note_lx_touches(
 
 /// [`assemble_pointwise_broadcast`] that writes the output to a COLUMN-BLOCK OFFSET
 /// (`out_offset` elements into the output tensor) — see [`pointwise_chunk_out_offset`].
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_pointwise_broadcast_off<T: crate::collective::Tp, O: KindTag>(
-    op_name: &str,
-    op_func: &'static str,
     // TYPED row/width slots. Every caller states WHICH row quantity (`RowCount`'s doors: mask rows,
     // chunk rows, padded rows, pad remainder, token rows) and WHICH width (`BlockCols`'s doors: one
     // stick, the new block's `mq_pad`, the head dim, feature cols) fills the slot — the quantities
     // are numerically equal across whole rung families (64 == 64 at mq<=2, hd == stick at hd=64),
     // so a bare `u32` could carry any of them without anything noticing.
-    rows: crate::sdsc_abstract::RowCount,
-    cols: crate::sdsc_abstract::BlockCols,
+    crate::ir::bridge::tiled_op_sdsc_op::OpDecl {
+        op_name,
+        op_func,
+        rows,
+        cols,
+    }: crate::ir::bridge::tiled_op_sdsc_op::OpDecl<
+        '_,
+        crate::sdsc_abstract::RowCount,
+        crate::sdsc_abstract::BlockCols,
+    >,
     inputs: &[EwOperand<'_>],
     o: &Stk<O>,
     // TYPED, like the inputs' `In::sliced`. A write offset is a DEVICE address, so it must come from
@@ -2091,7 +2122,7 @@ pub fn assemble_pointwise_broadcast_off<T: crate::collective::Tp, O: KindTag>(
 }
 
 /// The parameter list of [`assemble_pointwise_broadcast_divided`], carried as a struct — the
-/// [`PointwiseGather`] / `RopeAt` shape, which adds no `#[allow(clippy::too_many_arguments)]`. Every field
+/// [`PointwiseGather`] / `RopeAt` shape. Every field
 /// but `division` is [`assemble_pointwise_broadcast_off`]'s, with the same contract.
 pub struct PointwiseDivided<'a, O: KindTag> {
     pub op_name: &'a str,
@@ -2233,12 +2264,16 @@ fn assemble_pointwise_stated<T: crate::collective::Tp, O: KindTag>(
     }
     let mut op = pointwise_broadcast_opspec_df(
         func,
-        rows_e,
-        cols_e,
+        RowsCols {
+            rows: rows_e,
+            cols: cols_e,
+        },
         inputs,
-        o_name,
-        out_offset,
-        head_major,
+        EwOutput {
+            o_name,
+            out_offset,
+            head_major,
+        },
         Df::Fp16,
         layout,
         division,
@@ -2258,12 +2293,13 @@ fn assemble_pointwise_stated<T: crate::collective::Tp, O: KindTag>(
 
 /// fp32 elementwise (the torch-spyre RMSNorm island): every operand IEEE_FP32 (`df`), whole-tensor,
 /// non-head-major. Callers must upcast ALL operands via `dl16tofp32` first (no mixed [fp16,fp32] op).
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_pointwise_broadcast_df<T: crate::collective::Tp>(
-    op_name: &str,
-    op_func: &'static str,
-    rows: u32,
-    cols: u32,
+    crate::ir::bridge::tiled_op_sdsc_op::OpDecl {
+        op_name,
+        op_func,
+        rows,
+        cols,
+    }: crate::ir::bridge::tiled_op_sdsc_op::OpDecl<'_>,
     inputs: &[EwOperand<'_>],
     o_name: &str,
     df: Df,
@@ -2275,12 +2311,16 @@ pub fn assemble_pointwise_broadcast_df<T: crate::collective::Tp>(
     // rank-2). Consistent flat inside the island; only the x-read / out-write boundaries touch RowBlocked.
     let op = pointwise_broadcast_opspec_df(
         op_func_from_str(op_func),
-        crate::extent::Extent::lit(rows),
-        crate::extent::Extent::lit(cols),
+        RowsCols {
+            rows: crate::extent::Extent::lit(rows),
+            cols: crate::extent::Extent::lit(cols),
+        },
         inputs,
-        o_name,
-        crate::addr::OutCorner::ZERO,
-        true,
+        EwOutput {
+            o_name,
+            out_offset: crate::addr::OutCorner::ZERO,
+            head_major: true,
+        },
         df,
         layout,
         crate::work::EwDivision::Law,
@@ -2320,10 +2360,12 @@ pub fn assemble_broadcast_mul_gate<T: crate::collective::Tp>(
     // "multiply" is the INTERNAL op_func_from_str key (→ OpFunc::Multiply, whose
     // wire name() is "mul"); passing "mul" would miss the match and default to Add.
     assemble_pointwise_broadcast(
-        op_name,
-        "multiply",
-        rows,
-        cols,
+        OpDecl {
+            op_name,
+            op_func: "multiply",
+            rows,
+            cols,
+        },
         &[
             In::full(&rb(x_name, r, c)).ew(),
             EwOperand {
@@ -2388,16 +2430,16 @@ fn slice_add_gate_opspec(rows: u32, half: u32, x: &str, o: &str) -> Result<OpSpe
     let plan = WorkPlan::divide(&dims, crate::device_gen::whole(), distribute_cores)?;
     let dd = plan.iter_syms(["mb", "out", "y"]);
     let mk = |is_input: bool, name: &str| {
-        TensorArg::<3>::new(
+        TensorArg::<3>::new(TensorArgDecl {
             is_input,
-            name.to_string(),
-            Role::Output,
-            [Scale::Active, Scale::Active, Scale::Active],
-            dd,
-            ["mb", "out", "y"],
-            "out",
-            Allocation::Hbm,
-        )
+            name: name.to_string(),
+            role: Role::Output,
+            scale: [Scale::Active, Scale::Active, Scale::Active],
+            device_dims: dd,
+            layout: ["mb", "out", "y"],
+            stick: "out",
+            allocation: Allocation::Hbm,
+        })
         .map_err(|e| e.0)
     };
     let x_lo = mk(true, x)?; // offset 0
@@ -2845,7 +2887,7 @@ impl<T: crate::collective::Tp> EmittedOp<T> {
                     continue; // non-tiled / LX / INPUT tensor — OK.
                 }
                 assert!(
-                    dsc.scheduleTree_.iter().any(|n| n.ldsIdx_ as usize == ti),
+                    dsc.schedule_tree.iter().any(|n| n.lds_idx as usize == ti),
                     "EmittedOp {op_name}: tiled tensor {ti} has a non-empty stride but no \
                      allocate node to bump per trip (TiledHasStrideAndNode witness)"
                 );
@@ -3241,7 +3283,7 @@ fn rewrite_op_for_time_tile<T: crate::collective::Tp>(
         if let Some(mut node) = inner
             .dscs_
             .dsc_mut()
-            .scheduleTree_
+            .schedule_tree
             .edit_shapes()
             .find(|n| n.operand() == ti)
         {
@@ -3577,7 +3619,7 @@ pub fn emit_sdsc(
     let mut output_refs: Vec<crate::wire::LdsRef> = Vec::new();
     for v in views.iter() {
         labeled.push(LabeledDs {
-            dsType_: v.role,
+            ds_type: v.role,
             // In the order this tensor's dims go to dxp (its proven `DeviceOrder`).
             scale_: match v.device_order {
                 Some(o) => o
@@ -3618,7 +3660,7 @@ pub fn emit_sdsc(
             // `MemOrg::hbm_only()` has existed in `wire.rs` since the gather's first port with ZERO
             // call sites and the doc comment "index tensors must reside in HBM — no LX indirect
             // addressing". This is that call site.
-            memOrg_: match (v.allocation.is_lx(), &v.role) {
+            mem_org: match (v.allocation.is_lx(), &v.role) {
                 (true, _) => MemOrg::lx_only(),
                 (false, Role::Index) => MemOrg::hbm_only(),
                 (false, _) => MemOrg::hbm_lx(),
@@ -3646,7 +3688,7 @@ pub fn emit_sdsc(
             primary.insert_first(
                 v.role,
                 LayoutInfo {
-                    layoutDimOrder_: Dim::of_names(v.device_dims_order())?.into(),
+                    layout_dim_order: Dim::of_names(v.device_dims_order())?.into(),
                     stick,
                 },
             );
@@ -3675,7 +3717,7 @@ pub fn emit_sdsc(
     // PROBE PROVED SCHEDULABLE: the TOKEN-PLANE form (entries on `mb`, one position each, no second
     // pin — the prefill-m>1 per-expert batched matmul).
     //
-    // ## The original refusal, and what superseded it
+    // ## The refusal the card reports, and how the token-plane form escapes it
     // MEASURED ON THE CARD (pod nickm-7db9667cdd-z2jc6, granite-3.1-2b fp8), with the gather on the
     // prefix score leg's Kᵗ operand. Two bakes, two refusals, bracketing the cause:
     //   index memOrg_ = hbm + lx  ->  sbf-ddc: DtException: Expect a valid allocate node.
@@ -3687,7 +3729,7 @@ pub fn emit_sdsc(
     // to each STAGED operand and never to an index — an index is read into the IBR, not staged — so
     // no `memOrg_` satisfies both. That measurement is real, and it is also NOT the whole story.
     //
-    // ⭐ THE 2026-10-09 PROBE (`/tmp/prefill-m1-probe-report.md`) ROOT-CAUSED AND ESCAPED IT:
+    // ⭐ THE 2026-10-09 PROBE ROOT-CAUSED AND ESCAPED IT:
     // `calculateFlopPerByte` runs only inside CHUNK-PARAM EXPLORATION (`addChunkDataStage → … →
     // findBestParamsForArithmeticIntensity`, gated on `isReuse` at `:1550`), and demands — via
     // `getLdsL3TransferNodes` (`:1779`) — TRANSFER USERS on the index's HBM alloc. Those users are
@@ -4041,8 +4083,8 @@ pub fn emit_sdsc(
         let device_from = v.device_order;
         Ok((
             AllocNode {
-                nodeType_: "allocate",
-                ldsIdx_: i as u32,
+                node_type: "allocate",
+                lds_idx: i as u32,
                 component_: comp,
                 // ⛔⛔⛔⛔⛔ A GATHERED VALUE TENSOR IS **NOT** SYMBOLIC — `Some(0)`, IBM's paged fixture's
                 // own value, and this was `Some(1)`.
@@ -4069,7 +4111,7 @@ pub fn emit_sdsc(
                 // so the plane / kv-head / slot / feature terms the score leg bakes into its offset SURVIVE
                 // and the index supplies only the PAGE term. That is exactly the arithmetic
                 // `gather_entries_per_page` assumes.
-                isStartAddrSymbolic_: match &indirect_role {
+                is_start_addr_symbolic: match &indirect_role {
                     Some(IndirectRole::Value { .. }) => Some(ConcreteStart),
                     None | Some(IndirectRole::Index { .. }) => None,
                 },
@@ -4079,7 +4121,7 @@ pub fn emit_sdsc(
                 // stick-major walk (`element_torchspyre_parity`). Reordering here DIVERGES from the golden.
                 // A view that states its own device order (two row dims, read innermost-first by dxp) is
                 // the one exception, and states it on the view.
-                layoutDimOrder_: Dim::of_names(v.device_dims_order())?.into(),
+                layout_dim_order: Dim::of_names(v.device_dims_order())?.into(),
                 // ── The ON-CARD WALK, DERIVED from the SAME `sl` the per-core START uses (`StickLayout::
                 // max_dim_sizes`) so the two cannot disagree. Stick-blocked (`RowBlocked`/`Kernel`) ⇒ `-1` per
                 // dim (dxp reconstructs the RowBlocked device_size from N_/layoutDimOrder_/stickSize_ and
@@ -4115,7 +4157,7 @@ pub fn emit_sdsc(
                 // `init_binary`). So an operand that strides past its sweep states a pitch, or carries
                 // the stride in `N_` (the windowed matmul's kernel `in`, `assemble_matmul_windowed`,
                 // whose gap form awaits a card proof).
-                maxDimSizes_: {
+                max_dim_sizes: {
                     let swept: Vec<usize> = v
                         .layout
                         .iter()
@@ -4210,12 +4252,12 @@ pub fn emit_sdsc(
                         },
                     }
                 },
-                startAddressCoreCorelet_: addr,
+                start_address_core_corelet: addr,
                 // ⭐ A PITCHED AXIS's walk — the gap past the WHOLE swept extent, built once where the
                 // pitch was stated (`Pitch::past`) and READ here, never re-derived
                 // (`crate::wire::BackGap::of_hbm_view`). `None` on every view that states no pitch, so
                 // every such descriptor is byte-identical.
-                backGapCore_: crate::wire::BackGap::of_hbm_view(v),
+                back_gap_core: crate::wire::BackGap::of_hbm_view(v),
                 coordinates_: coordinates,
             },
             base,
@@ -4305,8 +4347,8 @@ pub fn emit_sdsc(
             let out_ref = crate::wire::LdsRef(out_idx as u32);
             let epi_ref = crate::wire::LdsRef(arg_idx as u32);
             vec![ComputeOp {
-                exUnit: ExUnit::FUSED_EPILOGUE,
-                opFuncName: OpFuncName::of_epilogue(op_func),
+                ex_unit: ExUnit::FUSED_EPILOGUE,
+                op_func_name: OpFuncName::of_epilogue(op_func),
                 // Matches the golden's biasadd entry exactly: plain fp16, regular fidelity — the
                 // epilogue's own operand is always fp16 (mask/bias/residual), independent of whatever
                 // dtype the matmul itself ran in.
@@ -4321,31 +4363,31 @@ pub fn emit_sdsc(
                 // runs in the same loop nest as its matmul, so "Inner" — the same location every
                 // other computeOp in a bundle carries — is also the semantically right value.
                 location: "Inner",
-                inputLabeledDs: vec![out_ref, epi_ref].into(),
-                interimLabeledDs: Cow::Borrowed(&[]),
-                outputLabeledDs: vec![out_ref].into(),
-                indirectAccessIndexLabeledDs: Cow::Borrowed(&[]),
+                input_labeled_ds: vec![out_ref, epi_ref].into(),
+                interim_labeled_ds: Cow::Borrowed(&[]),
+                output_labeled_ds: vec![out_ref].into(),
+                indirect_access_index_labeled_ds: Cow::Borrowed(&[]),
             }]
         }
         _ => Vec::new(),
     };
 
     let dsc = Dsc {
-        numCoreletsUsed_: folds.corelet_fold(),
+        num_corelets_used: folds.corelet_fold(),
         space,
         masking,
-        primaryDsInfo_: primary,
-        scheduleTree_: tree,
-        labeledDs_: labeled.into(),
-        constantInfo_: constant_info,
-        computeOp_: {
+        primary_ds_info: primary,
+        schedule_tree: tree,
+        labeled_ds: labeled.into(),
+        constant_info,
+        compute_op: {
             let mut ops = vec![ComputeOp {
-                exUnit: op.ex_unit(),
+                ex_unit: op.ex_unit(),
                 // Dtype-suffixed matmul opFuncName per DDL bmm.ddl (batchmatmulfp8/int8, matmulfp8/int8): a
                 // quantized matmul's OPERANDS carry the dtype (fp8/int8 via each arg's typed `Df`; its OUTPUT is
                 // fp16, so read an operand, not the output). Same-dtype kernels only (the DDL pairs operands
                 // same-dtype). fp16 matmul + every non-matmul op keep the bare `OpFunc::name`.
-                opFuncName: OpFuncName::of_op(
+                op_func_name: OpFuncName::of_op(
                     op.op(),
                     views
                         .iter()
@@ -4419,9 +4461,9 @@ pub fn emit_sdsc(
                 // predate the validator). The pair's ONE surviving divergence is
                 // `constantInfo_` ([`OpFunc::is_topk_pair`]) — and it has no NR refine for
                 // an explicit `auxLoopName` to suppress.
-                inputLabeledDs: input_refs.into(),
-                interimLabeledDs: Cow::Borrowed(&[]),
-                outputLabeledDs: output_refs.into(),
+                input_labeled_ds: input_refs.into(),
+                interim_labeled_ds: Cow::Borrowed(&[]),
+                output_labeled_ds: output_refs.into(),
                 // ── THE THIRD FIELD OF THE GATHER: the op names the INDEX side ──
                 // Same `Tensor{i}-idx{i}` spelling the labeled-DS refs above are built with, and the
                 // same operand position the two allocate nodes cross-link through, so all three
@@ -4430,7 +4472,7 @@ pub fn emit_sdsc(
                 //
                 // Empty for every op that declares no gather, which is all of them today — so this
                 // is byte-identical for every shipped bundle.
-                indirectAccessIndexLabeledDs: op.indirect().map_or(Cow::Borrowed(&[]), |ia| {
+                indirect_access_index_labeled_ds: op.indirect().map_or(Cow::Borrowed(&[]), |ia| {
                     vec![crate::wire::LdsRef(ia.index as u32)].into()
                 }),
             }];
@@ -4498,7 +4540,6 @@ pub struct In<'a, K: KindTag> {
     col_window: Option<crate::addr::ColWindow>,
     row_window: Option<crate::addr::RowWindow>,
 }
-#[allow(dead_code)] // ctors are used as the pointwise builders migrate to handle-flow (rmsnorm first)
 impl<'a, K: KindTag> In<'a, K> {
     pub fn full(h: &'a Stk<K>) -> Self {
         In {
@@ -4683,24 +4724,31 @@ impl<'a, K: KindTag> In<'a, K> {
 /// One-input pointwise `o = f(a)` with TYPED handles — the handle-flow entry point. The input kind `A`
 /// flows from whatever produced `a`; the output `o`'s kind drives head_major (see
 /// [`assemble_pointwise_broadcast_off`]). Byte-identical to the slice builder (it IS the slice builder).
-#[allow(clippy::too_many_arguments)]
 pub fn pw1<T: crate::collective::Tp, A: KindTag, O: KindTag>(
-    op_name: &str,
-    op_func: &'static str,
     // TYPED row/width slots — the handle-flow entry point demands the same named-door quantities
     // as `assemble_pointwise_broadcast_off`, so a caller states its extent's meaning here too.
-    rows: crate::sdsc_abstract::RowCount,
-    cols: crate::sdsc_abstract::BlockCols,
+    crate::ir::bridge::tiled_op_sdsc_op::OpDecl {
+        op_name,
+        op_func,
+        rows,
+        cols,
+    }: crate::ir::bridge::tiled_op_sdsc_op::OpDecl<
+        '_,
+        crate::sdsc_abstract::RowCount,
+        crate::sdsc_abstract::BlockCols,
+    >,
     a: In<A>,
     o: &Stk<O>,
     sym: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     assemble_pointwise_broadcast_off(
-        op_name,
-        op_func,
-        rows,
-        cols,
+        OpDecl {
+            op_name,
+            op_func,
+            rows,
+            cols,
+        },
         &[a.ew()],
         o,
         crate::addr::DevOff::ZERO,
@@ -4710,13 +4758,18 @@ pub fn pw1<T: crate::collective::Tp, A: KindTag, O: KindTag>(
 }
 
 /// Two-input pointwise `o = f(a, b)` with TYPED handles — each input carries its own kind.
-#[allow(clippy::too_many_arguments)]
 pub fn pw2<T: crate::collective::Tp, A: KindTag, B: KindTag, O: KindTag>(
-    op_name: &str,
-    op_func: &'static str,
     // TYPED row/width slots — same contract as `pw1`.
-    rows: crate::sdsc_abstract::RowCount,
-    cols: crate::sdsc_abstract::BlockCols,
+    crate::ir::bridge::tiled_op_sdsc_op::OpDecl {
+        op_name,
+        op_func,
+        rows,
+        cols,
+    }: crate::ir::bridge::tiled_op_sdsc_op::OpDecl<
+        '_,
+        crate::sdsc_abstract::RowCount,
+        crate::sdsc_abstract::BlockCols,
+    >,
     a: In<A>,
     b: In<B>,
     o: &Stk<O>,
@@ -4724,10 +4777,12 @@ pub fn pw2<T: crate::collective::Tp, A: KindTag, B: KindTag, O: KindTag>(
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     assemble_pointwise_broadcast_off(
-        op_name,
-        op_func,
-        rows,
-        cols,
+        OpDecl {
+            op_name,
+            op_func,
+            rows,
+            cols,
+        },
         &[a.ew(), b.ew()],
         o,
         crate::addr::DevOff::ZERO,
@@ -4832,10 +4887,12 @@ pub fn lx_op_local_pair<T: crate::collective::Tp, O: KindTag>(
     let pin = rb(&name, shape.rows(), shape.cols());
     let rows = shape.row_count();
     let written = assemble_pointwise_broadcast_off(
-        &writer.op_name,
-        writer.op_func,
-        rows,
-        crate::sdsc_abstract::BlockCols::of_one_stick(crate::sdsc_abstract::Lanes::FP16),
+        OpDecl {
+            op_name: &writer.op_name,
+            op_func: writer.op_func,
+            rows,
+            cols: crate::sdsc_abstract::BlockCols::of_one_stick(crate::sdsc_abstract::Lanes::FP16),
+        },
         &writer.inputs,
         &pin,
         crate::addr::DevOff::ZERO,
@@ -4852,10 +4909,12 @@ pub fn lx_op_local_pair<T: crate::collective::Tp, O: KindTag>(
         .chain(reader.after)
         .collect();
     let read = assemble_pointwise_broadcast_off(
-        &reader.op_name,
-        reader.op_func,
-        rows,
-        reader.cols,
+        OpDecl {
+            op_name: &reader.op_name,
+            op_func: reader.op_func,
+            rows,
+            cols: reader.cols,
+        },
         &inputs,
         reader.out,
         crate::addr::DevOff::ZERO,
@@ -5021,16 +5080,16 @@ fn convert_opspec(
         let rb_arg = rb;
         if stickmajor {
             Ok(AnyTensorArg::R2(
-                TensorArg::<2>::new(
+                TensorArg::<2>::new(TensorArgDecl {
                     is_input,
-                    name.to_string(),
+                    name: name.to_string(),
                     role,
-                    [Scale::Active, Scale::Active],
-                    device_dims_r2,
-                    ["mb", "out"],
+                    scale: [Scale::Active, Scale::Active],
+                    device_dims: device_dims_r2,
+                    layout: ["mb", "out"],
                     stick,
-                    Allocation::Hbm,
-                )
+                    allocation: Allocation::Hbm,
+                })
                 .map_err(|e| e.0)?
                 .with_df(df)
                 .map_err(|e| e.0)?
@@ -5038,16 +5097,16 @@ fn convert_opspec(
             ))
         } else {
             Ok(AnyTensorArg::R3(
-                TensorArg::<3>::new(
+                TensorArg::<3>::new(TensorArgDecl {
                     is_input,
-                    name.to_string(),
+                    name: name.to_string(),
                     role,
-                    [Scale::Active, Scale::Active, Scale::Active],
+                    scale: [Scale::Active, Scale::Active, Scale::Active],
                     device_dims,
-                    ["mb", "out", "y"],
+                    layout: ["mb", "out", "y"],
                     stick,
-                    Allocation::Hbm,
-                )
+                    allocation: Allocation::Hbm,
+                })
                 .map_err(|e| e.0)?
                 .with_df(df)
                 .map_err(|e| e.0)?
@@ -5064,13 +5123,18 @@ fn convert_opspec(
 
 /// Assemble a dtype-convert op (see [`convert_opspec`]). Emit-time panic on a malformed spec = a `cargo build`
 /// error (guard-every-crash), same as the other `assemble_*`.
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_convert<T: crate::collective::Tp>(
-    op_name: &str,
-    op_func: &str,
     // The convert's rows and columns, each with the dim it is the value of.
-    rows_e: crate::extent::Extent,
-    cols_e: crate::extent::Extent,
+    crate::ir::bridge::tiled_op_sdsc_op::OpDecl {
+        op_name,
+        op_func,
+        rows: rows_e,
+        cols: cols_e,
+    }: crate::ir::bridge::tiled_op_sdsc_op::OpDecl<
+        '_,
+        crate::extent::Extent,
+        crate::extent::Extent,
+    >,
     in_: &Stk<RowBlockedTag>,
     o: &Stk<RowBlockedTag>,
     sym_id_base: &mut i64,
@@ -5132,12 +5196,13 @@ pub fn assemble_convert<T: crate::collective::Tp>(
 /// used to serve it (`assemble_convert_off`, flat offsets with no nest behind them) is deleted —
 /// there is no convert door left that takes an offset no nest minted. Emit-time panic on a
 /// malformed spec = a `cargo build` error (guard-every-crash), same as the other `assemble_*`.
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_convert_col<T: crate::collective::Tp>(
-    op_name: &str,
-    op_func: &str,
-    rows: u32,
-    cols: u32,
+    crate::ir::bridge::tiled_op_sdsc_op::OpDecl {
+        op_name,
+        op_func,
+        rows,
+        cols,
+    }: crate::ir::bridge::tiled_op_sdsc_op::OpDecl<'_>,
     in_: &Stk<RowBlockedTag>,
     in_off: crate::addr::DevOff,
     o: &Stk<RowBlockedTag>,
@@ -5319,10 +5384,12 @@ pub fn assemble_pointwise<T: crate::collective::Tp>(
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     let mut sym_id_base: i64 = 0;
     assemble_pointwise_seeded(
-        op_name,
-        op_func,
-        rows,
-        cols,
+        OpDecl {
+            op_name,
+            op_func,
+            rows,
+            cols,
+        },
         in_names,
         o_name,
         &mut sym_id_base,
@@ -5331,12 +5398,13 @@ pub fn assemble_pointwise<T: crate::collective::Tp>(
 }
 
 /// [`assemble_pointwise`] with an explicit running symbol-id counter (risk #1).
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_pointwise_seeded<T: crate::collective::Tp>(
-    op_name: &str,
-    op_func: &'static str,
-    rows: u32,
-    cols: u32,
+    crate::ir::bridge::tiled_op_sdsc_op::OpDecl {
+        op_name,
+        op_func,
+        rows,
+        cols,
+    }: crate::ir::bridge::tiled_op_sdsc_op::OpDecl<'_>,
     in_names: &[&str],
     o_name: &str,
     sym_id_base: &mut i64,
@@ -5372,14 +5440,14 @@ pub fn assemble_pointwise_seeded<T: crate::collective::Tp>(
 /// output override). Used to transpose the prefill chunk's new-K `[mq,hd]→[hd,mq]`
 /// for the new-token `Q·Kᵀ` score block (decode mq=1 skips it — a free reinterpret).
 ///
-/// ⛔⛔⛔ BOTH EXTENTS ARE STICK WITNESSES, AND `mb` USED TO BE UNCHECKED. `out` is the INPUT's stick,
-/// and it has always been routed through [`StickExtent`]. `mb` is the OTHER half of the OUTPUT's stick
+/// ⛔⛔⛔ BOTH EXTENTS ARE STICK WITNESSES, `mb` AS MUCH AS `out`. `out` is the INPUT's stick,
+/// routed through [`StickExtent`]. `mb` is the OTHER half of the OUTPUT's stick
 /// — `emit_sdsc` overrides that role to the 8×8 inter-slice block `["out","mb"]`/`[8,8]`, so `mb` is a
-/// stick extent of the output exactly as `out` is of the input, and it was the one extent this builder
-/// accepted at any value. That is the omission the deleted generic op walk fell through: a
+/// stick extent of the output exactly as `out` is of the input, and an unchecked `mb` is accepted at
+/// any value. A generic op walk falls through exactly that omission: a
 /// `linalg.transpose` of a per-step `[1, 64]` key is `mb = 1`, whose stick extent is 1, which the dxp
-/// scheduler refuses (`L3DlOpsScheduler:1040`) — and the on-card ReStickify that was asked for that
-/// shape anyway wrote the second Kᵀ stick wrong and garbled decode past 64 tokens. So `mb` is a
+/// scheduler refuses (`L3DlOpsScheduler:1040`) — and an on-card ReStickify asked for that
+/// shape anyway writes the second Kᵀ stick wrong and garbles decode past 64 tokens. So `mb` is a
 /// witness too, and a sub-stick transpose is a `cargo` `Err` rather than a shape the card sees.
 ///
 /// ⚖️ 64, THOUGH THE `[8,8]` BLOCK ALONE WOULD ADMIT ANY MULTIPLE OF 8 — RECORDED, NOT APPLIED. The
@@ -5558,27 +5626,27 @@ fn transpose_opspec(mb: u32, out: u32, in_name: &str, o_name: &str) -> Result<Op
         ));
     }
     let device_dims = plan.iter_syms(["mb", "out", "y"]);
-    let input = TensorArg::<3>::new(
-        true,
-        in_name.to_string(),
-        Role::Input,
-        [Scale::Active, Scale::Active, Scale::Active],
+    let input = TensorArg::<3>::new(TensorArgDecl {
+        is_input: true,
+        name: in_name.to_string(),
+        role: Role::Input,
+        scale: [Scale::Active, Scale::Active, Scale::Active],
         device_dims,
-        ["mb", "out", "y"],
-        "out",
-        Allocation::Hbm,
-    )
+        layout: ["mb", "out", "y"],
+        stick: "out",
+        allocation: Allocation::Hbm,
+    })
     .map_err(|e| e.0)?;
-    let output = TensorArg::<3>::new(
-        false,
-        o_name.to_string(),
-        Role::Output,
-        [Scale::Active, Scale::Active, Scale::Active],
+    let output = TensorArg::<3>::new(TensorArgDecl {
+        is_input: false,
+        name: o_name.to_string(),
+        role: Role::Output,
+        scale: [Scale::Active, Scale::Active, Scale::Active],
         device_dims,
-        ["mb", "out", "y"],
-        "out",
-        Allocation::Hbm,
-    )
+        layout: ["mb", "out", "y"],
+        stick: "out",
+        allocation: Allocation::Hbm,
+    })
     .map_err(|e| e.0)?;
     Ok(OpSpec::new(
         OpFunc::Transpose,
@@ -5617,7 +5685,6 @@ pub fn assemble_transpose<T: crate::collective::Tp>(
 /// core-division law is no longer among them: `transpose_core_split` builds only whole-block
 /// divisions, so its guard is a net and not a reachable refusal.) So the fallible form exists and the
 /// door uses it; `assemble_transpose` keeps its signature and its panic for every existing caller.
-#[allow(clippy::too_many_arguments)]
 pub fn try_assemble_transpose<T: crate::collective::Tp>(
     op_name: &str,
     mb: u32,
@@ -5697,15 +5764,15 @@ mod transpose_tests {
         let op = assemble_transpose("tr", MB, 128, "t1", "t2", &mut sid, None)
             .expect("the transpose builds");
         let d = dsc(&op, "tr");
-        let inp = &d.primaryDsInfo_[&Role::Input];
-        let out = &d.primaryDsInfo_[&Role::Output];
+        let inp = &d.primary_ds_info[&Role::Input];
+        let out = &d.primary_ds_info[&Role::Output];
         // Verbatim from the fixture's OUTPUT entry.
         assert_eq!(out.stick.dims()[..], [(Dim::Out, 8), (Dim::Mb, 8)]);
         // Verbatim from the fixture's INPUT entry.
         assert_eq!(inp.stick.dims()[..], [(Dim::Out, 64)]);
         // The fixture states `["mb","out","y"]` for BOTH roles.
-        assert_eq!(inp.layoutDimOrder_, vec![Dim::Mb, Dim::Out, Dim::Y]);
-        assert_eq!(out.layoutDimOrder_, vec![Dim::Mb, Dim::Out, Dim::Y]);
+        assert_eq!(inp.layout_dim_order, vec![Dim::Mb, Dim::Out, Dim::Y]);
+        assert_eq!(out.layout_dim_order, vec![Dim::Mb, Dim::Out, Dim::Y]);
     }
 
     /// `exUnit "pt"` + `opFuncName "interslicetranspose_fp16"` — verbatim from the fixture's
@@ -5717,9 +5784,9 @@ mod transpose_tests {
         let op = assemble_transpose("tr", MB, 128, "t1", "t2", &mut sid, None)
             .expect("the transpose builds");
         let d = dsc(&op, "tr");
-        let c = &d.computeOp_[0];
-        assert_eq!(c.opFuncName.to_string(), "interslicetranspose_fp16");
-        assert_eq!(c.exUnit.as_str(), "pt");
+        let c = &d.compute_op[0];
+        assert_eq!(c.op_func_name.to_string(), "interslicetranspose_fp16");
+        assert_eq!(c.ex_unit.as_str(), "pt");
         // NOT fixture-backed: the golden's computeOp carries no `attributes_` at all. This is our
         // emitter's own field, which `ComputeOp`'s doc ties to torch-spyre's real frontend; it is
         // asserted as a regression pin on the fp16 marker, not as parity with the golden.
@@ -5762,13 +5829,13 @@ mod transpose_tests {
             .expect("the transpose builds");
         let d = dsc(&op, "tr");
         assert_eq!(
-            d.primaryDsInfo_.keys().copied().collect::<Vec<_>>(),
+            d.primary_ds_info.keys().copied().collect::<Vec<_>>(),
             vec![Role::Input, Role::Output],
             "exactly two roles, so the OUTPUT override is reached"
         );
-        assert_eq!(d.labeledDs_.len(), 2, "one input tensor, one output tensor");
+        assert_eq!(d.labeled_ds.len(), 2, "one input tensor, one output tensor");
         assert_eq!(
-            d.labeledDs_.iter().map(|l| l.dsType_).collect::<Vec<_>>(),
+            d.labeled_ds.iter().map(|l| l.ds_type).collect::<Vec<_>>(),
             vec![Role::Input, Role::Output]
         );
     }
@@ -5911,8 +5978,8 @@ mod transpose_tests {
         );
     }
 
-    /// ⛔⛔⛔ THE ROW EXTENT IS A STICK EXTENT TOO, AND IT USED TO BE UNCHECKED — so the ONE shape
-    /// whose on-card failure is on this project's record, the per-step `[1, 64]` key, was accepted by
+    /// ⛔⛔⛔ THE ROW EXTENT IS A STICK EXTENT TOO, AND IT IS CHECKED — so the ONE shape
+    /// whose on-card failure is on this project's record, the per-step `[1, 64]` key, is refused by
     /// this builder. The control is the same transpose with its rows padded up.
     #[test]
     fn the_historically_fatal_1x64_shape_is_refused_and_a_padded_one_still_succeeds() {
@@ -6077,21 +6144,21 @@ mod transpose_tests {
         );
         let d = dsc(op, "transpose_o102");
         assert_eq!(
-            d.primaryDsInfo_[&Role::Output].stick.dims()[..],
+            d.primary_ds_info[&Role::Output].stick.dims()[..],
             [(Dim::Y, 64)],
             "the OUTPUT stick must be ONE dim — the only property the V3 translator's limit is a \
              function of",
         );
         assert_eq!(
             (
-                d.primaryDsInfo_[&Role::Input].layoutDimOrder_.to_vec(),
-                d.primaryDsInfo_[&Role::Output].layoutDimOrder_.to_vec(),
+                d.primary_ds_info[&Role::Input].layout_dim_order.to_vec(),
+                d.primary_ds_info[&Role::Output].layout_dim_order.to_vec(),
             ),
             (vec![Dim::Y, Dim::Out], vec![Dim::Out, Dim::Y]),
             "the two roles' dim orders must be SWAPPED — that swap IS the transposition, and equal \
              orders would be a re-stick that copies",
         );
-        assert_eq!(d.computeOp_[0].opFuncName.to_string(), "ReStickifyOpHBM");
+        assert_eq!(d.compute_op[0].op_func_name.to_string(), "ReStickifyOpHBM");
     }
 
     /// A column extent that is not a whole stick is refused at the entry point too, and the message
@@ -6123,8 +6190,8 @@ mod transpose_tests {
     /// trips a builder law would abort the build with a bare panic instead of a producer-reportable
     /// error; the door calls the fallible form for exactly that reason.
     ///
-    /// ⚖️ THE LAW BEING TRIPPED CHANGED WITH THE REROUTE, AND THAT IS WHY THIS SHAPE DID. It used to be
-    /// `transpose_opspec`'s 8×8 core-division guard, reached at `mb = 64` (per-core mb 2). The door now
+    /// ⚖️ THE LAW BEING TRIPPED IS NOT `transpose_opspec`'s 8×8 CORE-DIVISION GUARD (reached at
+    /// `mb = 64`, per-core mb 2), AND THAT IS WHY THIS IS THE SHAPE. The door
     /// emits a `ReStickifyOpHBM`, which has no block law — `[64, 128]` is one of the shapes the reroute
     /// exists to make lower — so the remaining builder law is the LX budget: a restickify carries
     /// `time_tile: None` (its output stick IS the whole `y` extent, so there is no stick dim left to
@@ -6144,10 +6211,10 @@ mod transpose_tests {
         );
     }
 
-    /// ⭐ THE CONTROL FOR THE SHAPE THE REROUTE EXISTS FOR. `[64, 128]` used to be refused by the 8×8
-    /// core-division guard (per-core mb 2) and is exactly the class `decoder_layer_one_flat` needs; it
-    /// now emits, with the one-dim stick. Without this the test above would read as "big shapes are
-    /// refused" and would not record that the small one was UNBLOCKED.
+    /// ⭐ THE CONTROL FOR THE SHAPE THE REROUTE EXISTS FOR. `[64, 128]` is what the 8×8
+    /// core-division guard refuses (per-core mb 2) and is exactly the class `decoder_layer_one_flat`
+    /// needs; the door emits it, with the one-dim stick. Without this the test above would read as "big
+    /// shapes are refused" and would not record that the small one LOWERS.
     #[test]
     fn the_shape_the_block_division_used_to_refuse_now_lowers() {
         let ops = lower_transpose(&transpose_program((64, 128), (128, 64)))
@@ -6157,10 +6224,10 @@ mod transpose_tests {
         };
         let d = dsc(op, "transpose_o102");
         assert_eq!(
-            d.primaryDsInfo_[&Role::Output].stick.dims()[..],
+            d.primary_ds_info[&Role::Output].stick.dims()[..],
             [(Dim::Y, 64)]
         );
-        assert_eq!(d.computeOp_[0].opFuncName.to_string(), "ReStickifyOpHBM");
+        assert_eq!(d.compute_op[0].op_func_name.to_string(), "ReStickifyOpHBM");
     }
 
     // ── (iii) the byte-identity control ──────────────────────────────────────────────────────────
@@ -6180,28 +6247,38 @@ mod transpose_tests {
     #[test]
     fn a_non_transpose_op_still_sticks_one_64_element_stick_on_its_only_role() {
         let mut sid = 0i64;
-        let op =
-            assemble_pointwise_seeded("pw", "add", 64, 128, &["t1", "t2"], "t3", &mut sid, None)
-                .expect("the add builds");
+        let op = assemble_pointwise_seeded(
+            OpDecl {
+                op_name: "pw",
+                op_func: "add",
+                rows: 64,
+                cols: 128,
+            },
+            &["t1", "t2"],
+            "t3",
+            &mut sid,
+            None,
+        )
+        .expect("the add builds");
         let d = dsc(&op, "pw");
         assert_eq!(
-            d.primaryDsInfo_.keys().copied().collect::<Vec<_>>(),
+            d.primary_ds_info.keys().copied().collect::<Vec<_>>(),
             vec![Role::Output],
             "a pointwise puts EVERY operand at Role::Output, so it shares the key the transpose \
              override is written under"
         );
-        let p = &d.primaryDsInfo_[&Role::Output];
+        let p = &d.primary_ds_info[&Role::Output];
         assert_eq!(
             p.stick.dims()[..],
             [(Dim::Out, 64)],
             "still the plain single-stick layout — the 8x8 override is Transpose-only"
         );
         assert_eq!(
-            d.computeOp_[0].opFuncName.to_string(),
+            d.compute_op[0].op_func_name.to_string(),
             "add",
             "and it is still an add on the sfp unit"
         );
-        assert_eq!(d.computeOp_[0].exUnit.as_str(), "sfp");
+        assert_eq!(d.compute_op[0].ex_unit.as_str(), "sfp");
     }
 }
 
@@ -6227,12 +6304,11 @@ mod transpose_stick_law {
     use super::*;
 
     /// NO `(mb, out)` in `0..=512²` that is not a pair of whole 64-element sticks is EVER accepted —
-    /// and (since the division became the fixture-measured law) EVERY whole-stick pair IS.
+    /// and (the division being the fixture-measured law) EVERY whole-stick pair IS.
     ///
-    /// ⭐ BOTH DIRECTIONS, NOW. The converse used to be FALSE — `distribute_cores` split `mb` alone,
-    /// so most whole-stick pairs were refused by the core-division guard (the history
-    /// [`transpose_opspec`] records) — and this sweep deliberately skipped them rather than assert
-    /// our own division as truth. [`transpose_core_split`] makes acceptance a property of the SHAPE
+    /// ⭐ BOTH DIRECTIONS. The converse is FALSE under a `distribute_cores` that splits `mb` alone —
+    /// most whole-stick pairs fail the core-division guard there (see [`transpose_opspec`]) — and a
+    /// sweep would have to skip them rather than assert that division as truth. [`transpose_core_split`] makes acceptance a property of the SHAPE
     /// (a whole-stick pair always has a whole-block division, `(1, 1)` at worst), so the sweep
     /// asserts it: acceptance is exactly the stick law, nothing narrower. The whole-block invariant
     /// on the accepted side is stated separately, over the builder's output, by
@@ -6424,27 +6500,27 @@ fn topk_opspec(
     }
     let tiled = topk_template_plan(geom, 2)?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
-    let input = TensorArg::<2>::new(
-        true,
-        in_name.to_string(),
-        Role::Input,
-        [Scale::Active, Scale::Active],
-        plan.iter_syms(["in", "y"]),
-        ["in", "y"],
-        "y",
-        Allocation::Hbm,
-    )
+    let input = TensorArg::<2>::new(TensorArgDecl {
+        is_input: true,
+        name: in_name.to_string(),
+        role: Role::Input,
+        scale: [Scale::Active, Scale::Active],
+        device_dims: plan.iter_syms(["in", "y"]),
+        layout: ["in", "y"],
+        stick: "y",
+        allocation: Allocation::Hbm,
+    })
     .map_err(|e| e.0)?;
-    let output = TensorArg::<2>::new(
-        false,
-        o_name.to_string(),
-        Role::Output,
-        [Scale::Active, Scale::Active],
-        plan.iter_syms(["out", "y"]),
-        ["out", "y"],
-        "y",
-        Allocation::Hbm,
-    )
+    let output = TensorArg::<2>::new(TensorArgDecl {
+        is_input: false,
+        name: o_name.to_string(),
+        role: Role::Output,
+        scale: [Scale::Active, Scale::Active],
+        device_dims: plan.iter_syms(["out", "y"]),
+        layout: ["out", "y"],
+        stick: "y",
+        allocation: Allocation::Hbm,
+    })
     .map_err(|e| e.0)?;
     Ok(OpSpec::new(
         member,
@@ -6575,16 +6651,16 @@ fn keepbyindex_opspec(
     let tiled = topk_template_plan(geom, 3)?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
     let arg = |input: bool, name: &str, role: Role, dims: [&'static str; 2]| {
-        TensorArg::<2>::new(
-            input,
-            name.to_string(),
+        TensorArg::<2>::new(TensorArgDecl {
+            is_input: input,
+            name: name.to_string(),
             role,
-            [Scale::Active, Scale::Active],
-            plan.iter_syms(dims),
-            dims,
-            "y",
-            Allocation::Hbm,
-        )
+            scale: [Scale::Active, Scale::Active],
+            device_dims: plan.iter_syms(dims),
+            layout: dims,
+            stick: "y",
+            allocation: Allocation::Hbm,
+        })
         .map_err(|e| e.0)
     };
     // THE ROLES ARE THE LAYOUTS', NOT THE DATA'S DIRECTION — the vendor's own descriptor
@@ -6722,30 +6798,30 @@ fn restickify_kt_opspec_2d(
     // device_size `[hd/64,cap,64]` = the SLAB-MAJOR store the cachewr writes (`dev_off([cap,hd],1,·)`) ⇒
     // reads K[slot][d] correctly at ANY head_dim (at hd==64 the single slab IS the flat `slot*hd+d`).
     // `dev_off` keys on stick POSITION + sizes (not names), so this is identical addressing to pre-rename.
-    let input = TensorArg::<2>::new(
-        true,
-        in_name.to_string(),
-        Role::Input,
-        [Scale::Active, Scale::Active],
-        plan.iter_syms(["y", "out"]),
-        ["y", "out"],
-        "out",
-        Allocation::Hbm,
-    )
+    let input = TensorArg::<2>::new(TensorArgDecl {
+        is_input: true,
+        name: in_name.to_string(),
+        role: Role::Input,
+        scale: [Scale::Active, Scale::Active],
+        device_dims: plan.iter_syms(["y", "out"]),
+        layout: ["y", "out"],
+        stick: "out",
+        allocation: Allocation::Hbm,
+    })
     .map_err(|e| e.0)?
     .with_offset(in_off);
     // OUTPUT: Kᵀ kernel view `[out=hd, y=cap]` sticked on `y` (=cap, dim 1 = LAST) ⇒ device_size
     // `[cap/64,hd,64]` = the exact cap-sticked layout the score matmul reads (`PagedKvPool::kt_write_off`).
-    let output = TensorArg::<2>::new(
-        false,
-        o_name.to_string(),
-        Role::Output,
-        [Scale::Active, Scale::Active],
-        plan.iter_syms(["out", "y"]),
-        ["out", "y"],
-        "y",
-        Allocation::Hbm,
-    )
+    let output = TensorArg::<2>::new(TensorArgDecl {
+        is_input: false,
+        name: o_name.to_string(),
+        role: Role::Output,
+        scale: [Scale::Active, Scale::Active],
+        device_dims: plan.iter_syms(["out", "y"]),
+        layout: ["out", "y"],
+        stick: "y",
+        allocation: Allocation::Hbm,
+    })
     .map_err(|e| e.0)?
     .with_offset(out_off);
     OpSpec::new(
@@ -6755,6 +6831,18 @@ fn restickify_kt_opspec_2d(
         AnyTensorArg::R2(output),
     )
     .map_err(|e| e.0)
+}
+
+/// A `[slots, feats]` K tile's restickify: the tile's extents, and the input and output each at the
+/// device offset the op takes it at.
+#[derive(Clone, Copy)]
+pub struct RestickifyKt2d<'a> {
+    pub slots: crate::sdsc_abstract::KtTileSlots,
+    pub feats: crate::sdsc_abstract::KtTileFeats,
+    pub in_: &'a Stk<RowBlockedTag>,
+    pub in_off: crate::addr::DevOff,
+    pub o: &'a Stk<RowBlockedTag>,
+    pub out_off: crate::addr::DevOff,
 }
 
 /// Assemble ONE per-head Kᵀ restickify (natural `[slots,feats]` → slot-sticked `[feats,slots]`).
@@ -6772,15 +6860,16 @@ fn restickify_kt_opspec_2d(
 /// run would cross the tensor's end — the Kᵀ restickify writing past the `[nkvh, hd, mq_pad]`
 /// scratch into the next intermediate's bytes, read back as keys with a clean bake — is a `cargo
 /// build` failure at this door instead.
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_restickify_kt_2d<T: crate::collective::Tp>(
     op_name: &str,
-    slots: crate::sdsc_abstract::KtTileSlots,
-    feats: crate::sdsc_abstract::KtTileFeats,
-    in_: &Stk<RowBlockedTag>,
-    in_off: crate::addr::DevOff,
-    o: &Stk<RowBlockedTag>,
-    out_off: crate::addr::DevOff,
+    RestickifyKt2d {
+        slots,
+        feats,
+        in_,
+        in_off,
+        o,
+        out_off,
+    }: RestickifyKt2d<'_>,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
@@ -6968,29 +7057,29 @@ pub(crate) fn restickify_transpose_opspec_batched(
         ));
     }
     let active = [Scale::Active, Scale::Active, Scale::Active];
-    let input = TensorArg::<3>::new(
-        true,
-        in_name.to_string(),
-        Role::Input,
-        active,
-        plan.iter_syms(["mb", "y", "out"]),
-        ["mb", "y", "out"],
-        "out",
-        Allocation::Hbm,
-    )
+    let input = TensorArg::<3>::new(TensorArgDecl {
+        is_input: true,
+        name: in_name.to_string(),
+        role: Role::Input,
+        scale: active,
+        device_dims: plan.iter_syms(["mb", "y", "out"]),
+        layout: ["mb", "y", "out"],
+        stick: "out",
+        allocation: Allocation::Hbm,
+    })
     .map_err(|e| e.0)?
     .with_device_order(["y", "out", "mb"])
     .map_err(|e| e.0)?;
-    let output = TensorArg::<3>::new(
-        false,
-        o_name.to_string(),
-        Role::Output,
-        active,
-        plan.iter_syms(["mb", "out", "y"]),
-        ["mb", "out", "y"],
-        "y",
-        Allocation::Hbm,
-    )
+    let output = TensorArg::<3>::new(TensorArgDecl {
+        is_input: false,
+        name: o_name.to_string(),
+        role: Role::Output,
+        scale: active,
+        device_dims: plan.iter_syms(["mb", "out", "y"]),
+        layout: ["mb", "out", "y"],
+        stick: "y",
+        allocation: Allocation::Hbm,
+    })
     .map_err(|e| e.0)?
     .with_device_order(["out", "y", "mb"])
     .map_err(|e| e.0)?;
@@ -7534,7 +7623,7 @@ mod indirect_access_baseline {
     #[test]
     fn every_alloc_node_declares_no_indirection() {
         let (sdsc, json) = non_gather_sdsc();
-        let nodes = &dsc_of(&sdsc).scheduleTree_;
+        let nodes = &dsc_of(&sdsc).schedule_tree;
 
         // ⛔ ANTI-VACUITY FIRST. A `for` over an empty vec asserts nothing, and every claim below
         // this line is quantified over these nodes. Three distinct operand names → three nodes.
@@ -7574,7 +7663,7 @@ mod indirect_access_baseline {
         let (sdsc, json) = non_gather_sdsc();
         let dsc = dsc_of(&sdsc);
 
-        for n in dsc.scheduleTree_.iter() {
+        for n in dsc.schedule_tree.iter() {
             assert_eq!(
                 n.indirection,
                 Indirection::None,
@@ -7583,19 +7672,19 @@ mod indirect_access_baseline {
             );
             // Not a gathered value tensor, so no `isStartAddrSymbolic_` either.
             assert_eq!(
-                n.isStartAddrSymbolic_,
+                n.is_start_addr_symbolic,
                 None,
                 "{}: start address flag absent",
                 n.name()
             );
         }
 
-        assert!(!dsc.computeOp_.is_empty(), "there is a compute op to check");
-        for c in dsc.computeOp_.iter() {
+        assert!(!dsc.compute_op.is_empty(), "there is a compute op to check");
+        for c in dsc.compute_op.iter() {
             assert!(
-                c.indirectAccessIndexLabeledDs.is_empty(),
+                c.indirect_access_index_labeled_ds.is_empty(),
                 "compute op '{}' names no index dataspace",
-                c.opFuncName
+                c.op_func_name
             );
         }
 
@@ -7624,7 +7713,7 @@ mod indirect_access_baseline {
     #[test]
     fn omission_is_the_serializer_not_the_spelling() {
         let (sdsc, _) = non_gather_sdsc();
-        let tree = &dsc_of(&sdsc).scheduleTree_;
+        let tree = &dsc_of(&sdsc).schedule_tree;
         let starts = sdsc.placed_at(0).starts;
         let mut node = tree[0].clone();
 
@@ -7635,7 +7724,7 @@ mod indirect_access_baseline {
             },
             holds: IndexHolds::Indices,
         };
-        node.isStartAddrSymbolic_ = Some(ConcreteStart);
+        node.is_start_addr_symbolic = Some(ConcreteStart);
         let set = serde_json::to_string(
             &crate::wire::PlacedNode {
                 node: &node,
@@ -7664,7 +7753,7 @@ mod indirect_access_baseline {
         // Same node, back to no indirection: the keys go away again. Present-vs-absent on ONE
         // node, which is the property the serializer provides.
         node.indirection = Indirection::None;
-        node.isStartAddrSymbolic_ = None;
+        node.is_start_addr_symbolic = None;
         let cleared = serde_json::to_string(
             &crate::wire::PlacedNode {
                 node: &node,
@@ -7702,7 +7791,7 @@ mod indirect_access_baseline {
         );
 
         let (sdsc, json) = non_gather_sdsc();
-        let n_ds = dsc_of(&sdsc).labeledDs_.len();
+        let n_ds = dsc_of(&sdsc).labeled_ds.len();
         assert_eq!(n_ds, 3, "one labeledDs per operand");
         // Every dataspace this op emits is hbm+lx, so the hbm-only form appears nowhere. Counted
         // against the dataspace total: a single one flipping would drop the count.
@@ -7815,7 +7904,7 @@ mod gather_cut {
         let node = op
             .dsc()
             .placed()
-            .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ == lds)
+            .find(|n| n.node_type == "allocate" && n.lds_idx == lds)
             .expect("an allocate node per operand");
         let mut v: Vec<u64> = node.per_core(op.dsc().work).collect();
         v.sort_unstable();
@@ -8213,10 +8302,12 @@ mod time_tiled_broadcast_operand_is_address_stable {
         let cap = rb("tsc_cap", 1, Fp16::ELEMS_PER_STICK);
         let out = rb("tsc_o", ROWS, COLS);
         assemble_pointwise_broadcast_off(
-            "tscdiv_t2326",
-            "realdiv",
-            RowCount::of_token_rows(crate::extent::Extent::lit(ROWS)),
-            BlockCols::of_feature_cols(crate::extent::Extent::lit(COLS)),
+            OpDecl {
+                op_name: "tscdiv_t2326",
+                op_func: "realdiv",
+                rows: RowCount::of_token_rows(crate::extent::Extent::lit(ROWS)),
+                cols: BlockCols::of_feature_cols(crate::extent::Extent::lit(COLS)),
+            },
             &[In::full(&x).ew(), In::scalar(&cap).ew()],
             &out,
             crate::addr::DevOff::ZERO,
@@ -8233,7 +8324,7 @@ mod time_tiled_broadcast_operand_is_address_stable {
             .get(t)
             .expect("a trip per time")
             .placed()
-            .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ == lds)
+            .find(|n| n.node_type == "allocate" && n.lds_idx == lds)
             .expect("an allocate node per operand");
         node.base()
     }
@@ -8387,10 +8478,12 @@ mod time_tiled_mb_operand_advances_per_trip {
         let gamma = rb("mb_gamma", 1, COLS);
         let out = rb("mb_o", ROWS, COLS);
         assemble_pointwise_broadcast_off(
-            "mbdiv_t2326",
-            "realdiv",
-            RowCount::of_token_rows(crate::extent::Extent::lit(ROWS)),
-            BlockCols::of_feature_cols(crate::extent::Extent::lit(COLS)),
+            OpDecl {
+                op_name: "mbdiv_t2326",
+                op_func: "realdiv",
+                rows: RowCount::of_token_rows(crate::extent::Extent::lit(ROWS)),
+                cols: BlockCols::of_feature_cols(crate::extent::Extent::lit(COLS)),
+            },
             &[In::full(&x).ew(), In::mb(&gamma).ew()],
             &out,
             crate::addr::DevOff::ZERO,
@@ -8407,7 +8500,7 @@ mod time_tiled_mb_operand_advances_per_trip {
             .get(t)
             .expect("a trip per time")
             .placed()
-            .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ == lds)
+            .find(|n| n.node_type == "allocate" && n.lds_idx == lds)
             .expect("an allocate node per operand");
         node.base()
     }
@@ -8584,16 +8677,16 @@ mod time_tiled_segment_law {
                  own geometry",
             );
         let mk = |is_input: bool, name: &str, scales: [Scale; 3]| {
-            TensorArg::<3>::new(
+            TensorArg::<3>::new(TensorArgDecl {
                 is_input,
-                name.to_string(),
-                if is_input { Role::Input } else { Role::Output },
-                scales,
-                dd,
-                ["mb", "out", "y"],
-                "out",
-                Allocation::Hbm,
-            )
+                name: name.to_string(),
+                role: if is_input { Role::Input } else { Role::Output },
+                scale: scales,
+                device_dims: dd,
+                layout: ["mb", "out", "y"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
             .expect("a well-formed tensor arg")
         };
         let mut gamma = mk(

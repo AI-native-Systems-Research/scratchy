@@ -9297,8 +9297,8 @@ mod kv_pool_formats {
             .map(|e| {
                 let op =
                     e.op.as_ref()
-                        .and_then(|o| o.dscs_.dsc().computeOp_.first())
-                        .map(|c| c.opFuncName.to_string());
+                        .and_then(|o| o.dscs_.dsc().compute_op.first())
+                        .map(|c| c.op_func_name.to_string());
                 let kind = e
                     .op_name
                     .trim_end_matches(|c: char| c.is_ascii_digit())

@@ -577,6 +577,17 @@ pub fn pick_qmm_t_split_k(m: u32, n: u32, k: u32, group_size: u32) -> u32 {
     split_k
 }
 
+/// A qmm_t's matmuls, as [`pick_qmm_t_kernel`] reads them: `b` matmuls of `m`×`n`×`k`, a request
+/// holding at least `fewest_rows` of the bucket's `m` rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QmmTDims {
+    pub m: u32,
+    pub fewest_rows: std::num::NonZeroU32,
+    pub n: u32,
+    pub k: u32,
+    pub b: u32,
+}
+
 /// Pick the right qmm_t variant per MLX's matmul-branch routing.
 /// Mirrors `quantized.cpp:1411-1424` plus the NAX gate at `:695`:
 ///
@@ -594,11 +605,13 @@ pub fn pick_qmm_t_split_k(m: u32, n: u32, k: u32, group_size: u32) -> u32 {
 /// semantics) which we haven't ported. gs=32 quants fall through to
 /// the Standard qmm_t kernel instead.
 pub fn pick_qmm_t_kernel(
-    m: u32,
-    fewest_rows: std::num::NonZeroU32,
-    n: u32,
-    k: u32,
-    b: u32,
+    QmmTDims {
+        m,
+        fewest_rows,
+        n,
+        k,
+        b,
+    }: QmmTDims,
     group: AffineGroupSize,
     bits: AffineBits,
     is_nax: bool,
@@ -1981,11 +1994,13 @@ mod tests {
         // B == 1, decent splitk → SplitK. is_nax=false: this test pins the
         // non-NAX SplitK/Standard routing.
         let k = pick_qmm_t_kernel(
-            64,
-            std::num::NonZeroU32::new(64).expect("rows"),
-            2048,
-            2048,
-            1,
+            QmmTDims {
+                m: 64,
+                fewest_rows: std::num::NonZeroU32::new(64).expect("rows"),
+                n: 2048,
+                k: 2048,
+                b: 1,
+            },
             AffineGroupSize::new(64).unwrap(),
             AffineBits::new(4).unwrap(),
             false,
@@ -1994,11 +2009,13 @@ mod tests {
 
         // B > 1 → always Standard
         let k = pick_qmm_t_kernel(
-            64,
-            std::num::NonZeroU32::new(64).expect("rows"),
-            2048,
-            2048,
-            2,
+            QmmTDims {
+                m: 64,
+                fewest_rows: std::num::NonZeroU32::new(64).expect("rows"),
+                n: 2048,
+                k: 2048,
+                b: 2,
+            },
             AffineGroupSize::new(64).unwrap(),
             AffineBits::new(4).unwrap(),
             false,
@@ -2007,11 +2024,13 @@ mod tests {
 
         // B == 1, splitk collapses to 1 → Standard
         let k = pick_qmm_t_kernel(
-            512,
-            std::num::NonZeroU32::new(512).expect("rows"),
-            2048,
-            2048,
-            1,
+            QmmTDims {
+                m: 512,
+                fewest_rows: std::num::NonZeroU32::new(512).expect("rows"),
+                n: 2048,
+                k: 2048,
+                b: 1,
+            },
             AffineGroupSize::new(64).unwrap(),
             AffineBits::new(4).unwrap(),
             false,
@@ -2126,11 +2145,13 @@ mod tests {
         // The 512-row bucket: the producer's where its smallest request is past two tiles.
         let pick = |fewest| {
             pick_qmm_t_kernel(
-                512,
-                rows(fewest),
-                n,
-                k,
-                1,
+                QmmTDims {
+                    m: 512,
+                    fewest_rows: rows(fewest),
+                    n,
+                    k,
+                    b: 1,
+                },
                 AffineGroupSize::new(64).unwrap(),
                 AffineBits::new(4).unwrap(),
                 true,
@@ -2141,14 +2162,16 @@ mod tests {
         // Gemma 4's router (128 outputs) stays on the loader at any length.
         assert_eq!(
             pick_qmm_t_kernel(
-                8192,
-                std::num::NonZeroU32::new(8192).expect("rows"),
-                128,
-                2816,
-                1,
+                QmmTDims {
+                    m: 8192,
+                    fewest_rows: std::num::NonZeroU32::new(8192).expect("rows"),
+                    n: 128,
+                    k: 2816,
+                    b: 1,
+                },
                 AffineGroupSize::new(64).unwrap(),
                 AffineBits::new(4).unwrap(),
-                true
+                true,
             ),
             QmmTKernel::Nax(NaxDequant::Loader)
         );

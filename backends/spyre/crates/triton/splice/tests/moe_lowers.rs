@@ -44,8 +44,8 @@ fn lowered(g: RoutedBlockGeometry) -> Result<Vec<Op>, String> {
 fn histogram(ops: &[Op]) -> std::collections::BTreeMap<String, usize> {
     let mut h = std::collections::BTreeMap::new();
     for o in ops {
-        for c in o.dsc().dscs_.dsc().computeOp_.iter() {
-            *h.entry(c.opFuncName.to_string()).or_insert(0) += 1;
+        for c in o.dsc().dscs_.dsc().compute_op.iter() {
+            *h.entry(c.op_func_name.to_string()).or_insert(0) += 1;
         }
     }
     h
@@ -115,10 +115,10 @@ fn the_gathered_form_reads_its_experts_where_they_lie() {
         let calls: Vec<(String, bool)> = ops
             .iter()
             .flat_map(|o| {
-                o.dsc().dscs_.dsc().computeOp_.iter().map(|c| {
+                o.dsc().dscs_.dsc().compute_op.iter().map(|c| {
                     (
-                        c.opFuncName.to_string(),
-                        !c.indirectAccessIndexLabeledDs.is_empty(),
+                        c.op_func_name.to_string(),
+                        !c.indirect_access_index_labeled_ds.is_empty(),
                     )
                 })
             })
@@ -164,9 +164,10 @@ fn a_tokens_spray_does_not_grow_with_the_hidden_width() {
         })
         .unwrap_or_else(|e| panic!("moe_gathered at hidden {hidden}: {e}"));
         ops.iter()
-            .flat_map(|o| o.dsc().dscs_.dsc().computeOp_.iter())
+            .flat_map(|o| o.dsc().dscs_.dsc().compute_op.iter())
             .filter(|c| {
-                c.opFuncName.to_string() == "identity" && c.indirectAccessIndexLabeledDs.is_empty()
+                c.op_func_name.to_string() == "identity"
+                    && c.indirect_access_index_labeled_ds.is_empty()
             })
             .count()
     };

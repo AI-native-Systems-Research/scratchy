@@ -55,8 +55,6 @@
 //! target-agnostic SubtileTape, mechanically grep-checkable, is the
 //! kill criterion this module enforces.
 
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
@@ -76,9 +74,9 @@ pub mod sealed {
 /// Sealed slot id. The dense index identifying one writer / multi-reader
 /// arena cell on the tape. Constructable only via [`TapeBuilder::alloc_slot`].
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// // Sealed; struct-literal construction is rejected.
-/// let _ = scratchy_subtile::subtile_tape::SlotId { id: 0 };
+/// let _ = scratchy_subtile::subtile_tape::SlotId { id: 0, _seal: todo!() };
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SlotId {
@@ -129,9 +127,9 @@ impl SlotWritten {
 /// [`Instr::CloseLoop`]. Constructable only as the return value of
 /// [`TapeBuilder::open_loop`].
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// // Sealed; struct-literal construction is rejected.
-/// let _ = scratchy_subtile::subtile_tape::LoopVarId { id: 0 };
+/// let _ = scratchy_subtile::subtile_tape::LoopVarId { id: 0, _seal: todo!() };
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LoopVarId {
@@ -367,7 +365,6 @@ impl ComputeInputs {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant)]
 pub enum Instr {
     /// Mint a fresh slot id for a producer's output. Pairs (eventually)
     /// with one [`Instr::Compute`] writing this slot, and one
@@ -381,7 +378,7 @@ pub enum Instr {
     Compute {
         node: SubtileId,
         writes: SlotId,
-        inputs: ComputeInputs,
+        inputs: Box<ComputeInputs>,
         /// Per-iteration node ids for a re-rolled layer-loop body — the
         /// store-side mirror of [`ComputeInput::External::per_layer`].
         /// `node` stays copy-0's id (the structural anchor); this holds
@@ -492,14 +489,14 @@ mod builder_state_seal {
 /// `close_loop` on `Outside`, `finish` on `InsideLoop`, `alloc_slot`
 /// inside a loop) = no matching impl, **compile error**.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use scratchy_subtile::subtile_tape::TapeBuilder;
 /// // close_loop is only impl'd on TapeBuilder<state::InsideLoop>.
 /// let b = TapeBuilder::new();
 /// let _ = b.close_loop();
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use scratchy_subtile::subtile_tape::{LoopBound, TapeBuilder};
 /// // finish is only impl'd on TapeBuilder<state::Outside>.
 /// let b = TapeBuilder::new();
@@ -525,38 +522,39 @@ mod builder_state_seal {
 /// so single-writer / read-before-write / read-after-free become
 /// use-after-move compile errors:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0382
 /// // double-write: SlotHandle is consumed by the first compute_to.
 /// use scratchy_subtile::subtile_ir::SubtileId;
 /// use scratchy_subtile::subtile_tape::TapeBuilder;
 /// let mut b = TapeBuilder::new();
 /// let h = b.alloc_slot();
-/// let _w = b.compute_to(SubtileId(0), h, &[]);
+/// let _w = b.compute_to(SubtileId::from_index(0), h, &[]);
 /// // h is moved; cannot use it again.
-/// let _w2 = b.compute_to(SubtileId(0), h, &[]);
+/// let _w2 = b.compute_to(SubtileId::from_index(0), h, &[]);
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// // read-before-write: only `&SlotWritten` is acceptable as a read.
 /// // `SlotHandle` cannot be borrowed where `&SlotWritten` is expected.
 /// use scratchy_subtile::subtile_ir::SubtileId;
-/// use scratchy_subtile::subtile_tape::TapeBuilder;
+/// use scratchy_subtile::subtile_tape::{ComputeInputBuild, TapeBuilder};
 /// let mut b = TapeBuilder::new();
 /// let h = b.alloc_slot();
-/// let _w = b.compute_to(SubtileId(0), b.alloc_slot(), &[&h]);
+/// let out = b.alloc_slot();
+/// let _w = b.compute_to(SubtileId::from_index(0), out, &[ComputeInputBuild::Computed(vec![&h])]);
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0382
 /// // read-after-free: free_slot consumes SlotWritten; further reads
 /// // of the same token are use-after-move.
 /// use scratchy_subtile::subtile_ir::SubtileId;
-/// use scratchy_subtile::subtile_tape::TapeBuilder;
+/// use scratchy_subtile::subtile_tape::{ComputeInputBuild, TapeBuilder};
 /// let mut b = TapeBuilder::new();
 /// let h0 = b.alloc_slot();
-/// let w0 = b.compute_to(SubtileId(0), h0, &[]);
+/// let w0 = b.compute_to(SubtileId::from_index(0), h0, &[]);
 /// b.free_slot(w0);
 /// let h1 = b.alloc_slot();
-/// let _w1 = b.compute_to(SubtileId(1), h1, &[&w0]);
+/// let _w1 = b.compute_to(SubtileId::from_index(1), h1, &[ComputeInputBuild::Computed(vec![&w0])]);
 /// ```
 pub struct TapeBuilder<S: BuilderState = state::Outside> {
     instrs: Vec<Instr>,
@@ -719,7 +717,7 @@ fn push_compute_inputs(
     instrs.push(Instr::Compute {
         node,
         writes: writes_id,
-        inputs,
+        inputs: Box::new(inputs),
         per_layer_out,
     });
     SlotWritten {
@@ -2655,13 +2653,12 @@ fn slot_id(idx: u32) -> SlotId {
 /// One step of the trivial host-tape player. The production player
 /// runs at the per-target lowering output, not at this layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant)]
 pub enum PlayStep {
     Allocated(SlotId),
     Computed {
         node: SubtileId,
         writes: SlotId,
-        inputs: ComputeInputs,
+        inputs: Box<ComputeInputs>,
     },
     Freed(SlotId),
     LoopOpened(u32),
@@ -2806,12 +2803,6 @@ pub(crate) mod tests {
             _seal: sealed::Seal(()),
         }
     }
-    fn mk_loop_var(id: u32) -> LoopVarId {
-        LoopVarId {
-            id,
-            _seal: sealed::Seal(()),
-        }
-    }
 
     // ── Builder shape ─────────────────────────────────────────────
 
@@ -2881,7 +2872,7 @@ pub(crate) mod tests {
                 Instr::Compute {
                     node: SubtileId(99),
                     writes: mk_slot(0),
-                    inputs: ComputeInputs::Variadic(vec![]),
+                    inputs: Box::new(ComputeInputs::Variadic(vec![])),
                     per_layer_out: vec![],
                 },
                 Instr::FreeSlot { slot: mk_slot(0) },
@@ -2922,13 +2913,13 @@ pub(crate) mod tests {
                 Instr::Compute {
                     node: SubtileId(0),
                     writes: mk_slot(0),
-                    inputs: ComputeInputs::Variadic(vec![]),
+                    inputs: Box::new(ComputeInputs::Variadic(vec![])),
                     per_layer_out: vec![],
                 },
                 Instr::Compute {
                     node: SubtileId(0),
                     writes: mk_slot(0),
-                    inputs: ComputeInputs::Variadic(vec![]),
+                    inputs: Box::new(ComputeInputs::Variadic(vec![])),
                     per_layer_out: vec![],
                 },
                 Instr::FreeSlot { slot: mk_slot(0) },
@@ -2954,13 +2945,13 @@ pub(crate) mod tests {
                 Instr::Compute {
                     node: SubtileId(1),
                     writes: mk_slot(1),
-                    inputs: ComputeInputs::Variadic(vec![]),
+                    inputs: Box::new(ComputeInputs::Variadic(vec![])),
                     per_layer_out: vec![],
                 },
                 Instr::Compute {
                     node: SubtileId(0),
                     writes: mk_slot(0),
-                    inputs: ComputeInputs::Variadic(vec![]),
+                    inputs: Box::new(ComputeInputs::Variadic(vec![])),
                     per_layer_out: vec![],
                 },
                 Instr::FreeSlot { slot: mk_slot(0) },
@@ -2997,7 +2988,9 @@ pub(crate) mod tests {
                 Instr::Compute {
                     node: SubtileId(0),
                     writes: mk_slot(0),
-                    inputs: ComputeInputs::A1([ComputeInput::Computed(vec![mk_slot(0)])]), // self-read names node 0 as a pred — bogus
+                    inputs: Box::new(ComputeInputs::A1([ComputeInput::Computed(vec![mk_slot(
+                        0,
+                    )])])), // self-read names node 0 as a pred — bogus
                     per_layer_out: vec![],
                 },
                 Instr::FreeSlot { slot: mk_slot(0) },
@@ -3475,14 +3468,6 @@ pub(crate) mod tests {
              [W_0, W_1, W_2] = [1, 2, 3]; a revert-to-layer-0 reroll would \
              carry [1] / [1,1,1]",
         );
-    }
-
-    /// Companion to the gather proof: build the test's distinct-weight
-    /// chain so the interp-side oracle (`interp::numeric`) can replay the
-    /// re-rolled tape and prove iteration v reads W_v. Exposed `pub(crate)`
-    /// so the numeric module shares ONE source of truth for the fixture.
-    pub(crate) fn per_layer_weight_chain_graph() -> SubtileIR<NeoX> {
-        per_layer_weight_chain()
     }
 
     /// Two MoE blocks whose experts differ only in width: the steps after the projection (the

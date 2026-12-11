@@ -216,9 +216,8 @@ pub struct ResidentExecutor {
     /// weight buffer keyed on such a tid can go stale, so it is dropped on every
     /// `set_sources` — only tids written by NEITHER the forward NOR the current
     /// `set_sources` (the immutable model weights) stay resident. Read only on the
-    /// Metal weight-cache path (`retain_resident_weights`); the off-Metal build has
-    /// no GPU weight cache, so the field is unused there.
-    #[cfg_attr(not(metal), allow(dead_code))]
+    /// Metal weight-cache path (`retain_resident_weights`), so the field exists only there.
+    #[cfg(metal)]
     forward_written: std::collections::HashSet<u64>,
     /// The model dtype the per-node oracle threads (F16). All sticks are sized and
     /// read back at this dtype.
@@ -406,6 +405,7 @@ impl ResidentExecutor {
         // across passes — notably the KV-cache prefixes the decode forward grows each
         // step. A GPU weight buffer cached against such a tid can go stale, so it is
         // never kept resident across a `set_sources` (see `set_sources`).
+        #[cfg(metal)]
         let mut forward_written: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut ids: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         let mut planned: Vec<PlannedProgram> = Vec::with_capacity(programs.len());
@@ -500,6 +500,7 @@ impl ResidentExecutor {
             for node in &spec.nodes {
                 for b in &node.bindings {
                     ids.insert(b.tensor);
+                    #[cfg(metal)]
                     if b.is_output {
                         forward_written.insert(b.tensor);
                     }
@@ -530,7 +531,7 @@ impl ResidentExecutor {
         let mut stick: HashMap<u64, i64> = HashMap::new();
         let mut numel: HashMap<u64, usize> = HashMap::new();
         {
-            let hbm = mem.hbm.borrow_mut();
+            let mut hbm = mem.hbm.borrow_mut();
             for &tid in &ids {
                 let shape = shapes
                     .get(&tid)
@@ -589,6 +590,7 @@ impl ResidentExecutor {
             numel,
             view_dtype: view_dtypes,
             sources,
+            #[cfg(metal)]
             forward_written,
             dtype,
             seg_keys: std::cell::RefCell::new(HashMap::new()),
@@ -1219,9 +1221,9 @@ impl ResidentExecutor {
     /// program does not reference) are skipped — the caller can hand the whole
     /// weight set.
     ///
-    /// The key used to be a SPELLING of the id (`t<id>` / `%t<id>` / `%t<id>_ptr` /
-    /// bare `<id>`) that `tensor_id_of_key` parsed straight back to the number the
-    /// caller had formatted a line earlier. Both sides hold the id; the seam
+    /// The key is the id, not a SPELLING of it (`t<id>` / `%t<id>` / `%t<id>_ptr` /
+    /// bare `<id>`) for a `tensor_id_of_key` to parse straight back to the number the
+    /// caller formatted a line earlier. Both sides hold the id; the seam
     /// carries it.
     ///
     /// [`Arg::TensorBytes`] takes the f32-free byte path ([`set_source_bytes`]) —
@@ -1421,7 +1423,7 @@ impl ResidentExecutor {
                     // Bind every pointer arg to its resident stick, and collect
                     // the boundary OUTPUTs to read back (so intermediates flow via
                     // HBM, not host). The arg -> tensor mapping travels with the
-                    // segment; it used to be parsed out of the argument's name.
+                    // segment; it is not parsed out of the argument's name.
                     let mut input_ptrs: Vec<(Ssa, Value)> = Vec::with_capacity(fs.args.len());
                     for &(arg, tid) in &fs.args {
                         let s = *self
@@ -2008,7 +2010,7 @@ impl ResidentExecutor {
     /// starts clean. Sources (weights / mask / input) keep their resident bytes.
     /// Cheap: these are activations (kB) not weights (GB).
     fn zero_non_sources(&mut self) {
-        let hbm = self.mem.hbm.borrow_mut();
+        let mut hbm = self.mem.hbm.borrow_mut();
         for (&tid, &s) in &self.stick {
             if self.sources.contains(&tid) {
                 continue;
@@ -2175,8 +2177,8 @@ fn rewrite_last_token_func<'a>(
         .map(|(&name, _)| name)
         .collect();
 
-    // ⭐ THE ROW CONSTANT IS MINTED, NOT SPELLED. It used to be the invented NAME
-    // `%lt_last_row_<m-1>`, unique only because nothing else happened to spell it.
+    // ⭐ THE ROW CONSTANT IS MINTED, NOT SPELLED. An invented NAME like
+    // `%lt_last_row_<m-1>` is unique only because nothing else happens to spell it.
     // A fresh id above every id the function already binds cannot collide.
     let row_const = Ssa(max_ssa(ops) + 1);
 

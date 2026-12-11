@@ -4141,7 +4141,7 @@ fn the_tall_wide_hidden_rmsnorm_mean_splits_through_the_door() {
                     .get(t)
                     .unwrap_or_else(|| panic!("a trip per time ({})", e.time))
                     .placed()
-                    .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ as usize == ti)
+                    .find(|n| n.node_type == "allocate" && n.lds_idx as usize == ti)
                     .unwrap_or_else(|| {
                         panic!("op '{}': an allocate node per operand {ti}", e.op_name)
                     })

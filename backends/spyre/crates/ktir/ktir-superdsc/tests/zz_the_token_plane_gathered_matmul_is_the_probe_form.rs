@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! ⭐⭐⭐⭐⭐ THE TOKEN-PLANE GATHERED MATMUL IS THE PROBE'S FORM — the prefill-m>1 per-expert batch
 //! matmul's descriptor, pinned field by field against the JSON the one-matmul card probe actually
-//! baked (2026-10-09, `/tmp/prefill-m1-probe-report.md`, artifacts `/tmp/gprobe-emit/fused/`).
+//! baked (2026-10-09).
 //!
 //! ## Why this file exists
 //! For a year the emitter refused EVERY gather on a KERNEL-bearing op, on two bracketing card
@@ -42,6 +42,8 @@
 //! ```
 
 use ktir_superdsc::emit as superdsc;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulDims;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::NamedOperands;
 use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::matmul::{
     SharedKernelBmmForm, matmul_opspec_off_operands_phys_gathered,
 };
@@ -58,17 +60,21 @@ use ktir_superdsc::superdsc_opspec::{
 /// first non-output operand's df).
 fn probe_matmul(gather: Option<GatherIndex>) -> ktir_superdsc::superdsc_opspec::OpSpec {
     let mut op = matmul_opspec_off_operands_phys_gathered::<Fp16>(
-        MatM::of_token_rows(32),
-        MatN::of_out_features(64),
-        MatK::of_in_features(2816),
+        MatmulDims {
+            m: MatM::of_token_rows(32),
+            n: MatN::of_out_features(64),
+            k: MatK::of_in_features(2816),
+        },
         MatY::unbatched(),
         SharedKernelBmmForm::of_attn_rows(false, QueryRowCount::of_mq(1)),
-        "Tensor0",
-        "Tensor1",
-        "Tensor3",
-        0,
-        0,
-        0,
+        NamedOperands {
+            a_name: "Tensor0",
+            w_name: "Tensor1",
+            o_name: "Tensor3",
+            a_off: 0,
+            w_off: 0,
+            o_off: 0,
+        },
         // The W8A8 law: fp16 stick geometry, 1-byte operands — the door's own spelling.
         <Fp8 as ktir_superdsc::superdsc_opspec::DataFormat>::DF,
         None,
@@ -411,17 +417,21 @@ fn the_index_plan_is_the_whole_table_per_core() {
 #[test]
 fn a_token_plane_past_the_cores_does_not_build() {
     let err = matmul_opspec_off_operands_phys_gathered::<Fp16>(
-        MatM::of_token_rows(33),
-        MatN::of_out_features(64),
-        MatK::of_in_features(2816),
+        MatmulDims {
+            m: MatM::of_token_rows(33),
+            n: MatN::of_out_features(64),
+            k: MatK::of_in_features(2816),
+        },
         MatY::unbatched(),
         SharedKernelBmmForm::of_attn_rows(false, QueryRowCount::of_mq(1)),
-        "Tensor0",
-        "Tensor1",
-        "Tensor3",
-        0,
-        0,
-        0,
+        NamedOperands {
+            a_name: "Tensor0",
+            w_name: "Tensor1",
+            o_name: "Tensor3",
+            a_off: 0,
+            w_off: 0,
+            o_off: 0,
+        },
         <Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::DF,
         None,
         Some(token_plane()),
@@ -445,17 +455,21 @@ fn a_token_plane_past_the_cores_does_not_build() {
 #[test]
 fn the_plan_under_a_token_plane_gather_splits_mb_only_at_a_multi_stick_out() {
     let mut op = matmul_opspec_off_operands_phys_gathered::<Fp16>(
-        MatM::of_token_rows(2),
-        MatN::of_out_features(704),
-        MatK::of_in_features(768),
+        MatmulDims {
+            m: MatM::of_token_rows(2),
+            n: MatN::of_out_features(704),
+            k: MatK::of_in_features(768),
+        },
         MatY::unbatched(),
         SharedKernelBmmForm::of_attn_rows(false, QueryRowCount::of_mq(1)),
-        "Tensor0",
-        "Tensor1",
-        "Tensor3",
-        0,
-        0,
-        0,
+        NamedOperands {
+            a_name: "Tensor0",
+            w_name: "Tensor1",
+            o_name: "Tensor3",
+            a_off: 0,
+            w_off: 0,
+            o_off: 0,
+        },
         <Fp8 as ktir_superdsc::superdsc_opspec::DataFormat>::DF,
         None,
         Some(token_plane()),

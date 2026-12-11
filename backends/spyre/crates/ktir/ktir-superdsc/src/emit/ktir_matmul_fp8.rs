@@ -19,9 +19,11 @@ use super::{
     emit_sdsc_tiled, op_func_from_str, pw1, pw2, rb, rb_df, rbo, whole_function::OpScratch,
 };
 use crate::extent::Extent;
+use crate::ir::bridge::tiled_op_sdsc_op::OpDecl;
 use crate::ir::bridge::tiled_op_sdsc_op::reduce::{
     assemble_reduce_off, assemble_reduce_seeded, reduce_opspec, win_reduce_accum, win_reduce_data,
 };
+use crate::ir::bridge::tiled_op_sdsc_op::{MatmulDims, NamedOperands};
 use crate::ktir_node::Scratch;
 use crate::place::{PlaceId, SynthRole};
 use crate::placement::{BundleLayout, syn};
@@ -330,10 +332,12 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                 // emission. (A reduction-core split is left to this path too: the partials+combine
                 // remedy below is derived for the pure time-tiling case.)
                 ops.push(assemble_reduce_seeded(
-                    &opn("fq_qspt_op"),
-                    "quantscalepertokenfp8",
-                    m_e,
-                    k_e,
+                    OpDecl {
+                        op_name: &opn("fq_qspt_op"),
+                        op_func: "quantscalepertokenfp8",
+                        rows: m_e,
+                        cols: k_e,
+                    },
                     &a_h,
                     &ascale_h,
                     sym_id_base,
@@ -382,12 +386,14 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                         opn(&format!("fq_qspt_p{j}_op"))
                     };
                     ops.push(assemble_reduce_off(
-                        &op_name,
-                        "quantscalepertokenfp8",
-                        m_rows,
-                        crate::sdsc_abstract::BlockCols::of_feature_cols(
-                            crate::extent::Extent::lit(k_part),
-                        ),
+                        OpDecl {
+                            op_name: &op_name,
+                            op_func: "quantscalepertokenfp8",
+                            rows: m_rows,
+                            cols: crate::sdsc_abstract::BlockCols::of_feature_cols(
+                                crate::extent::Extent::lit(k_part),
+                            ),
+                        },
                         // The data window is the j-th `[m, k/time]` slab — `col_of`'s whole-block
                         // shift (k/time is a whole 64-stick, the TimeTile invariant), minted
                         // against the activation's own `[m, k]` handle.
@@ -423,10 +429,12 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                 for (i, p) in partials.iter().enumerate() {
                     let p_h = rb(p, m, stk);
                     ops.push(pw2(
-                        &opn(&format!("fq_qspt_c{}_op", i + 1)),
-                        "maximum",
-                        m_rows,
-                        scale_cols,
+                        OpDecl {
+                            op_name: &opn(&format!("fq_qspt_c{}_op", i + 1)),
+                            op_func: "maximum",
+                            rows: m_rows,
+                            cols: scale_cols,
+                        },
                         In::full(&ascale_h),
                         In::full(&p_h),
                         &ascale_h,
@@ -453,10 +461,12 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
             // works (m=1 always takes this path); prefill (m>1) now takes it too.
             let invs_h = rb(&invs, m, stk);
             ops.push(pw1(
-                &opn("fq_invs_op"),
-                "reciprocal",
-                m_rows,
-                scale_cols,
+                OpDecl {
+                    op_name: &opn("fq_invs_op"),
+                    op_func: "reciprocal",
+                    rows: m_rows,
+                    cols: scale_cols,
+                },
                 In::full(&ascale_h),
                 &invs_h,
                 sym_id_base,
@@ -465,10 +475,12 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
             // scaled = act·invs; clamp to [-448,448] (torch-spyre's `quantize_fp8_with_scale` ALWAYS clamps).
             let sc_h = rb(&sc, m, k);
             ops.push(pw2(
-                &opn("fq_sc_op"),
-                "mul",
-                m_rows,
-                k_cols,
+                OpDecl {
+                    op_name: &opn("fq_sc_op"),
+                    op_func: "mul",
+                    rows: m_rows,
+                    cols: k_cols,
+                },
                 In::full(&rb(&a_name, m, k)),
                 In::col(&invs_h),
                 &sc_h,
@@ -525,16 +537,18 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
             if cl_reach != k {
                 let zf_h = rb(&cl, m, cl_reach);
                 ops.push(assemble_pointwise_broadcast_off(
-                    &opn("fq_zfpad_op"),
-                    "sub",
-                    m_rows,
-                    // ⭐ ONE STICK WIDE (the pad width, not `cl_reach`): the write is aimed at the
-                    // pad WINDOW via the output offset, so the op's own width is the window's
-                    // 64 elements — a `[m, cl_reach]` op would rewrite the logical window too
-                    // (reading `sc`'s unpad-ded bytes at the pad position).
-                    crate::sdsc_abstract::BlockCols::of_one_stick(
-                        crate::sdsc_abstract::Lanes::FP16,
-                    ),
+                    OpDecl {
+                        op_name: &opn("fq_zfpad_op"),
+                        op_func: "sub",
+                        rows: m_rows,
+                        // ⭐ ONE STICK WIDE (the pad width, not `cl_reach`): the write is aimed at the
+                        // pad WINDOW via the output offset, so the op's own width is the window's
+                        // 64 elements — a `[m, cl_reach]` op would rewrite the logical window too
+                        // (reading `sc`'s unpad-ded bytes at the pad position).
+                        cols: crate::sdsc_abstract::BlockCols::of_one_stick(
+                            crate::sdsc_abstract::Lanes::FP16,
+                        ),
+                    },
                     &[In::scalar(&pos448).ew(), In::scalar(&pos448).ew()],
                     &zf_h,
                     // The RowBlocked stick-group law aims the write at the pad window: stick-
@@ -555,11 +569,13 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                 // inn=2816) or the dense `pairs == 1` law (`cl_reach == k_pad`). Byte-identical
                 // to the pre-pair emission: same op, same name, same `[m, k_pad]` windows.
                 ops.push(assemble_convert(
-                    &opn("fq_afp8_op"),
-                    "qfp8ch",
-                    m_e,
-                    // The width padded to a whole fp8 stick is the target's number, not the dim's.
-                    if k_pad == k { k_e } else { Extent::lit(k_pad) },
+                    OpDecl {
+                        op_name: &opn("fq_afp8_op"),
+                        op_func: "qfp8ch",
+                        rows: m_e,
+                        // The width padded to a whole fp8 stick is the target's number, not the dim's.
+                        cols: if k_pad == k { k_e } else { Extent::lit(k_pad) },
+                    },
                     &rb(&cl, m, k_pad),
                     &rb_df(&afp8, m, k_pad, Df::Fp8),
                     sym_id_base,
@@ -601,10 +617,12 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                     // inn_pad` / `k_pad = pairs·inn_pad` BY CONSTRUCTION (the zero fill the last
                     // slot's overhang reads is the `[k, cl_reach)` fill the clamp stage wrote).
                     ops.push(assemble_convert_col(
-                        &name,
-                        "qfp8ch",
-                        m,
-                        inn_pad,
+                        OpDecl {
+                            op_name: &name,
+                            op_func: "qfp8ch",
+                            rows: m,
+                            cols: inn_pad,
+                        },
                         &rb(&cl, m, cl_reach),
                         crate::addr::col_of(m, cl_reach, s * inn, Df::Fp16),
                         &rb_df(&afp8, m, k_pad, Df::Fp8),
@@ -691,28 +709,32 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
         // available early enough to reach the work-division and time-tiling decision (both run
         // inside the opspec builder); the `set_df` loop below is what they ARE on the wire.
         let mut spec = crate::ir::bridge::tiled_op_sdsc_op::matmul_opspec_off_operands::<Fp16>(
-            crate::sdsc_abstract::MatM::of_declared_rows(m_e),
-            crate::sdsc_abstract::MatN::of_declared_features(n_e),
-            // ⭐ `k_pad`, NOT `k`: the packed fp8 weight is staged with `fp8_k_pad` K rows
-            // (the retile + the worker's staging both take it from the same rule), so the
-            // contraction's K must match the staged weight or the tile walks past the
-            // buffer. The activation operand is `[m, k_pad]` — the quantize chain's own
-            // widened tail. No-op at every 128-aligned k.
-            if k_pad == k {
-                crate::sdsc_abstract::MatK::of_declared_features(k_e)
-            } else {
-                crate::sdsc_abstract::MatK::of_in_features(k_pad)
+            MatmulDims {
+                m: crate::sdsc_abstract::MatM::of_declared_rows(m_e),
+                n: crate::sdsc_abstract::MatN::of_declared_features(n_e),
+                // ⭐ `k_pad`, NOT `k`: the packed fp8 weight is staged with `fp8_k_pad` K rows
+                // (the retile + the worker's staging both take it from the same rule), so the
+                // contraction's K must match the staged weight or the tile walks past the
+                // buffer. The activation operand is `[m, k_pad]` — the quantize chain's own
+                // widened tail. No-op at every 128-aligned k.
+                k: if k_pad == k {
+                    crate::sdsc_abstract::MatK::of_declared_features(k_e)
+                } else {
+                    crate::sdsc_abstract::MatK::of_in_features(k_pad)
+                },
             },
             crate::sdsc_abstract::MatY::unbatched(),
             crate::ir::bridge::tiled_op_sdsc_op::SharedKernelBmmForm::batch_inner_proven(
                 bmm_site::TapeLoweringSite::witness(),
             ),
-            &afp8,
-            &w_name,
-            &raw,
-            0,
-            0,
-            0,
+            NamedOperands {
+                a_name: &afp8,
+                w_name: &w_name,
+                o_name: &raw,
+                a_off: 0,
+                w_off: 0,
+                o_off: 0,
+            },
             Df::Fp8,
         )
         .map_err(SuperDscError)?;
@@ -1273,7 +1295,7 @@ mod tests {
         want_input: bool,
     ) -> u64 {
         for node in op.dsc().placed() {
-            let binding = &op.arg_bindings[node.ldsIdx_ as usize];
+            let binding = &op.arg_bindings[node.lds_idx as usize];
             if binding.is_input == want_input && binding.buffer.contains(needle) {
                 return node.base();
             }

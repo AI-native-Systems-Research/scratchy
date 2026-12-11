@@ -15,12 +15,6 @@
 //!
 //! ⛔ TRAILING UNDERSCORES ON KEYS ARE MANDATORY — DeepTools reads them verbatim.
 
-// ⛔ THIS TRAVELLED WITH THE STRUCTS; IT IS NOT A NEW SUPPRESSION. Every field name below IS the
-// JSON key DeepTools reads (`coreIdToWkSlice_`, `maxDimSizes_`, `dsType_`, …), so renaming one to
-// snake_case renames it on the wire. `lower_subtile_tape_to_superdsc.rs:31` carries exactly this
-// module-level attribute for exactly these structs; it moves where they moved.
-#![allow(non_snake_case)]
-
 use crate::coord::DimCoord;
 use crate::op_space::{Extents, OpSpace};
 use crate::sdsc_abstract::{DeviceWalk, StickLayout};
@@ -139,7 +133,8 @@ pub enum FoldFunc {
 /// DtException 1535 source). Just the presence flag here.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MemPresence {
-    pub isPresent: u8,
+    #[serde(rename = "isPresent")]
+    pub is_present: u8,
 }
 
 /// `memOrg_` = the components a tensor is resident in. SEALED to EXACTLY hbm/lx
@@ -163,14 +158,14 @@ impl MemOrg {
     /// Default residency: present in BOTH hbm and lx (the matmul/pointwise case).
     pub fn hbm_lx() -> Self {
         MemOrg {
-            hbm: Some(MemPresence { isPresent: 1 }),
-            lx: Some(MemPresence { isPresent: 1 }),
+            hbm: Some(MemPresence { is_present: 1 }),
+            lx: Some(MemPresence { is_present: 1 }),
         }
     }
     /// HBM-only (index tensors must reside in HBM — no LX indirect addressing).
     pub fn hbm_only() -> Self {
         MemOrg {
-            hbm: Some(MemPresence { isPresent: 1 }),
+            hbm: Some(MemPresence { is_present: 1 }),
             lx: None,
         }
     }
@@ -178,7 +173,7 @@ impl MemOrg {
     pub fn lx_only() -> Self {
         MemOrg {
             hbm: None,
-            lx: Some(MemPresence { isPresent: 1 }),
+            lx: Some(MemPresence { is_present: 1 }),
         }
     }
 }
@@ -337,12 +332,14 @@ impl Serialize for WireDf {
 /// to the `Scale` enum upstream — never a free integer).
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LabeledDs {
-    pub dsType_: Role,
+    #[serde(rename = "dsType_")]
+    pub ds_type: Role,
     pub scale_: Cow<'static, [Scale]>,
     /// `wordLength` and `dataFormat_`, both the tensor's [`Df`]'s.
     #[serde(flatten)]
     pub df: WireDf,
-    pub memOrg_: MemOrg,
+    #[serde(rename = "memOrg_")]
+    pub mem_org: MemOrg,
 }
 
 /// The allocations dxp's L3 schedule makes for a paged DSC's index tensor past its HBM residency
@@ -417,7 +414,7 @@ impl Serialize for LdsRef {
 /// A labeled dataspace under its `ldsIdx_`, its place in `labeledDs_`, resident in LX too if a
 /// later stage stages it there (`in_lx`), and allocated where `copies` says.
 struct IndexedLds<'a> {
-    ldsIdx_: u32,
+    lds_idx: u32,
     lds: &'a LabeledDs,
     in_lx: bool,
     copies: IndexCopies,
@@ -427,28 +424,28 @@ impl Serialize for IndexedLds<'_> {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let lds = self.lds;
-        const PRESENT: MemPresence = MemPresence { isPresent: 1 };
-        const ABSENT: MemPresence = MemPresence { isPresent: 0 };
+        const PRESENT: MemPresence = MemPresence { is_present: 1 };
+        const ABSENT: MemPresence = MemPresence { is_present: 0 };
         let copies = self.copies;
         let lx = if self.in_lx {
             Some(&PRESENT)
         } else {
-            lds.memOrg_.lx.as_ref()
+            lds.mem_org.lx.as_ref()
         };
         assert!(
             !(copies.lx && lx.is_some()),
             "an index's LX copy is its only LX entry"
         );
         let mem_org = MemOrgEntries {
-            hbm: lds.memOrg_.hbm.as_ref(),
+            hbm: lds.mem_org.hbm.as_ref(),
             lx: lx.or(copies.lx.then_some(&ABSENT)),
             load_ibr: copies.load_ibr.then_some(&ABSENT),
             store_ibr: copies.store_ibr.then_some(&ABSENT),
         };
         let mut m = ser.serialize_map(None)?;
-        m.serialize_entry("ldsIdx_", &self.ldsIdx_)?;
-        m.serialize_entry("dsName_", &TensorName(self.ldsIdx_))?;
-        m.serialize_entry("dsType_", &lds.dsType_)?;
+        m.serialize_entry("ldsIdx_", &self.lds_idx)?;
+        m.serialize_entry("dsName_", &TensorName(self.lds_idx))?;
+        m.serialize_entry("dsType_", &lds.ds_type)?;
         m.serialize_entry("scale_", &lds.scale_)?;
         m.serialize_entry("wordLength", &lds.df.0.word_length())?;
         m.serialize_entry("dataFormat_", lds.df.0.dataformat())?;
@@ -477,16 +474,22 @@ impl Serialize for IndexedLds<'_> {
 /// conditional lists — skip-if-empty, populated when a paged op names them.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ComputeOp {
-    pub exUnit: ExUnit,
-    pub opFuncName: OpFuncName,
+    #[serde(rename = "exUnit")]
+    pub ex_unit: ExUnit,
+    #[serde(rename = "opFuncName")]
+    pub op_func_name: OpFuncName,
     pub attributes_: ComputeAttrs,
-    pub location: &'static str,                 // "Inner"
-    pub inputLabeledDs: Cow<'static, [LdsRef]>, // ["Tensor0-idx0", …]
+    pub location: &'static str, // "Inner"
+    #[serde(rename = "inputLabeledDs")]
+    pub input_labeled_ds: Cow<'static, [LdsRef]>, // ["Tensor0-idx0", …]
     #[serde(skip_serializing_if = "<[LdsRef]>::is_empty")]
-    pub interimLabeledDs: Cow<'static, [LdsRef]>,
-    pub outputLabeledDs: Cow<'static, [LdsRef]>,
+    #[serde(rename = "interimLabeledDs")]
+    pub interim_labeled_ds: Cow<'static, [LdsRef]>,
+    #[serde(rename = "outputLabeledDs")]
+    pub output_labeled_ds: Cow<'static, [LdsRef]>,
     #[serde(skip_serializing_if = "<[LdsRef]>::is_empty")]
-    pub indirectAccessIndexLabeledDs: Cow<'static, [LdsRef]>,
+    #[serde(rename = "indirectAccessIndexLabeledDs")]
+    pub indirect_access_index_labeled_ds: Cow<'static, [LdsRef]>,
 }
 /// A compute op's `opFuncName`: its op function, a matmul's spelled with its quantized operands'
 /// format (`bmm.ddl`'s `matmulfp8`/`matmulint8`/`batchmatmulfp8`/`batchmatmulint8`), or a fused
@@ -597,7 +600,8 @@ fn dataformat<S: serde::Serializer>(df: &Df, ser: S) -> Result<S::Ok, S::Error> 
 /// (no `stickRepl_` — torch-spyre does not emit it).
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LayoutInfo {
-    pub layoutDimOrder_: Cow<'static, [Dim]>,
+    #[serde(rename = "layoutDimOrder_")]
+    pub layout_dim_order: Cow<'static, [Dim]>,
     /// `stickDimOrder_` and `stickSize_`.
     #[serde(flatten)]
     pub stick: Stick,
@@ -806,21 +810,21 @@ impl Serialize for Stick {
 /// [`build_coordinates`] over a real operand (so `coordInfo` holds one entry per dim of it).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AllocNode {
-    pub nodeType_: &'static str, // "allocate"
-    pub ldsIdx_: u32,
+    pub node_type: &'static str, // "allocate"
+    pub lds_idx: u32,
     pub component_: Component,
     /// Present (as `0`) on a gather's value tensor, as IBM's paged fixture writes it.
-    pub isStartAddrSymbolic_: Option<ConcreteStart>,
-    pub layoutDimOrder_: Cow<'static, [Dim]>,
+    pub is_start_addr_symbolic: Option<ConcreteStart>,
+    pub layout_dim_order: Cow<'static, [Dim]>,
     // Opaque: the ONLY way to build one is `StickLayout::device_walk` (from the same layout as the start),
     // so a walk that disagrees with the start — or has the wrong rank — is unconstructable. Serializes to
     // the `[-1; rank]` / pinned-extents array dxp reads.
-    pub maxDimSizes_: DeviceWalk,
+    pub max_dim_sizes: DeviceWalk,
     /// `indirectAllocType_`, `relatedIndirectAccessAlloc_` and `indexTensorType_`.
     pub indirection: Indirection,
-    pub startAddressCoreCorelet_: AddrFold,
+    pub start_address_core_corelet: AddrFold,
     /// ⭐ The walk's back gap — present exactly when the view states a pitch ([`BackGap`]).
-    pub backGapCore_: Option<BackGap>,
+    pub back_gap_core: Option<BackGap>,
     pub coordinates_: Coordinates, // {coordInfo:{…}, coreIdToWkSlice_:{}}
 }
 
@@ -1041,7 +1045,11 @@ impl Indirection {
 /// ```
 /// `coordinates_` is a [`Coordinates`], which only [`build_coordinates`] makes:
 /// ```compile_fail,E0451
-/// let c = ktir_superdsc::wire::Coordinates { coord_info: Default::default() }; // E0451: private
+/// let c = ktir_superdsc::wire::Coordinates {
+///     coord_info: Default::default(),
+///     core_id_to_wk_slice: Default::default(),
+///     stick: todo!(),
+/// }; // E0451: private fields
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ScheduleTree {
@@ -1117,7 +1125,7 @@ pub struct NodeEdit<'a> {
 impl NodeEdit<'_> {
     /// The node's operand index (`ldsIdx_`).
     pub fn operand(&self) -> usize {
-        self.node.ldsIdx_ as usize
+        self.node.lds_idx as usize
     }
 
     /// The node's memory component.
@@ -1138,7 +1146,7 @@ pub struct ShapeEdit<'a>(&'a mut AllocNode);
 impl ShapeEdit<'_> {
     /// The node's operand index (`ldsIdx_`).
     pub fn operand(&self) -> usize {
-        self.0.ldsIdx_ as usize
+        self.0.lds_idx as usize
     }
 
     /// Rewrite the stick coordinate at its per-time extent ([`Coordinates::divide_stick`]).
@@ -1150,7 +1158,7 @@ impl ShapeEdit<'_> {
     /// axes, whose pitch on the tiled axis was re-built by
     /// [`crate::superdsc_opspec::Pitch::per_trip`].
     pub fn restate_back_gap(&mut self, gap: Option<BackGap>) {
-        self.0.backGapCore_ = gap;
+        self.0.back_gap_core = gap;
     }
 }
 
@@ -1186,7 +1194,7 @@ impl<'a> PlacedNode<'a> {
         work: crate::work_split::WorkSplit,
     ) -> impl ExactSizeIterator<Item = u64> + use<'a> {
         let starts = self.starts;
-        (0..self.node.startAddressCoreCorelet_.cores()).map(move |c| starts.at(work, c))
+        (0..self.node.start_address_core_corelet.cores()).map(move |c| starts.at(work, c))
     }
 
     /// The node as its op writes it, unrewritten: each core's start its law's over the op's
@@ -1488,19 +1496,19 @@ impl Serialize for SdscFolds {
 /// Its `numCoresUsed_` and `coreIdsUsed_` are its op's split's ([`SdscOp::work`]), written from it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Dsc {
-    pub numCoreletsUsed_: u32, // 1 (ACTIVE_CORELETS) — frontend constant
+    pub num_corelets_used: u32, // 1 (ACTIVE_CORELETS) — frontend constant
     /// The op's iteration: `N_` and `dataStageParam_["0"]` (its `ss_` and `el_`, a core's last
     /// space being its every space) are written from it and the op's split ([`OpSpace::n`],
     /// [`OpSpace::per_core`]), never held.
     pub space: OpSpace,
     /// `coordinateMasking_` and `maskingConstId_`: the op's one masked dim, if it masks one.
     pub masking: Option<CoordinateMasking>,
-    pub primaryDsInfo_: RoleLayouts,
+    pub primary_ds_info: RoleLayouts,
     /// Never empty, every node's start fold from the op's own fold set ([`ScheduleTree`]).
-    pub scheduleTree_: ScheduleTree,
-    pub labeledDs_: Cow<'static, [LabeledDs]>,
-    pub constantInfo_: ConstantInfo,
-    pub computeOp_: Cow<'static, [ComputeOp]>,
+    pub schedule_tree: ScheduleTree,
+    pub labeled_ds: Cow<'static, [LabeledDs]>,
+    pub constant_info: ConstantInfo,
+    pub compute_op: Cow<'static, [ComputeOp]>,
 }
 
 /// A padded reduce's coordinate masking ([`crate::superdsc_opspec::SamvCoordinateMask`]): along
@@ -1533,7 +1541,7 @@ impl Serialize for WrittenMasking {
 impl Dsc {
     /// Each labeled dataspace with its `ldsIdx_`, its place in `labeledDs_`.
     pub fn labeled(&self) -> impl Iterator<Item = (u32, &LabeledDs)> {
-        (0u32..).zip(self.labeledDs_.iter())
+        (0u32..).zip(self.labeled_ds.iter())
     }
 }
 
@@ -1978,13 +1986,13 @@ impl<'a> EmittedTree<'a> {
         extra: E,
     ) -> impl Serialize + use<'a, R, E> {
         let node = &self.tree.nodes[at];
-        let starts = node.startAddressCoreCorelet_.starts(self.bases[at]);
+        let starts = node.start_address_core_corelet.starts(self.bases[at]);
         WrittenNode {
             node,
             starts,
             work: self.work,
             rewrite: rewrite.node(AllocName {
-                operand: node.ldsIdx_,
+                operand: node.lds_idx,
                 component: node.component_,
             }),
             corelets: self.corelets,
@@ -2230,10 +2238,10 @@ impl SdscOp {
 
     /// Node `at` of its schedule tree, placed at its base.
     pub fn placed_at(&self, at: usize) -> PlacedNode<'_> {
-        let node = &self.dscs_.dsc().scheduleTree_.nodes[at];
+        let node = &self.dscs_.dsc().schedule_tree.nodes[at];
         PlacedNode {
             node,
-            starts: node.startAddressCoreCorelet_.starts(self.bases[at]),
+            starts: node.start_address_core_corelet.starts(self.bases[at]),
         }
     }
 
@@ -2246,7 +2254,7 @@ impl SdscOp {
 
     /// Every node's base, open for its per-node edits ([`NodeEdit`]); the descriptor stays shared.
     pub fn edit(&mut self) -> impl Iterator<Item = NodeEdit<'_>> {
-        let nodes: &[AllocNode] = &self.dscs_.dsc.scheduleTree_.nodes;
+        let nodes: &[AllocNode] = &self.dscs_.dsc.schedule_tree.nodes;
         nodes
             .iter()
             .zip(self.bases.to_mut().iter_mut())
@@ -2255,17 +2263,17 @@ impl SdscOp {
 
     /// The fold set its schedule tree's nodes were minted from.
     pub fn folds(&self) -> SdscFoldSet {
-        self.dscs_.dsc().scheduleTree_.folds
+        self.dscs_.dsc().schedule_tree.folds
     }
 
     /// `coreFoldProp_`: the tree's core fold, the factor every allocate node's start fold carries.
     pub fn core_fold(&self) -> TreeFold {
-        self.dscs_.dsc().scheduleTree_.core_fold()
+        self.dscs_.dsc().schedule_tree.core_fold()
     }
 
     /// `coreletFoldProp_`, as emitted (before any corelet split).
     pub fn corelet_fold(&self) -> TreeFold {
-        self.dscs_.dsc().scheduleTree_.corelet_fold()
+        self.dscs_.dsc().schedule_tree.corelet_fold()
     }
 
     /// `sdscFoldProps_`: its one time fold.
@@ -2427,7 +2435,7 @@ impl<R: Rewrite> Serialize for WrittenDsc<'_, R> {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let dsc = self.dsc;
-        let tree = &dsc.scheduleTree_;
+        let tree = &dsc.schedule_tree;
         let corelets = self.split.map(|s| s.corelets);
         let folds = corelets.map_or(tree.folds, |c| tree.folds.over_corelets(c));
         let per_core = dsc.space.per_core(self.work);
@@ -2435,7 +2443,7 @@ impl<R: Rewrite> Serialize for WrittenDsc<'_, R> {
         m.serialize_field("numCoresUsed_", &self.work.cores())?;
         m.serialize_field(
             "numCoreletsUsed_",
-            &corelets.unwrap_or(dsc.numCoreletsUsed_),
+            &corelets.unwrap_or(dsc.num_corelets_used),
         )?;
         m.serialize_field("coreIdsUsed_", self.work.core_ids())?;
         m.serialize_field(
@@ -2459,20 +2467,20 @@ impl<R: Rewrite> Serialize for WrittenDsc<'_, R> {
                             name: "core",
                             extents: per_core,
                         },
-                        coreletSplit_: self.split,
+                        corelet_split: self.split,
                     },
                     el_: SplitSpace {
                         space: WrittenSpace {
                             name: "core",
                             extents: per_core,
                         },
-                        coreletSplit_: self.split,
+                        corelet_split: self.split,
                     },
                 },
                 rewrite: self.rewrite,
             },
         )?;
-        m.serialize_field("primaryDsInfo_", &dsc.primaryDsInfo_)?;
+        m.serialize_field("primaryDsInfo_", &dsc.primary_ds_info)?;
         m.serialize_field(
             "scheduleTree_",
             &WrittenTree {
@@ -2484,12 +2492,12 @@ impl<R: Rewrite> Serialize for WrittenDsc<'_, R> {
             },
         )?;
         m.serialize_field("labeledDs_", &WrittenLabeled(dsc, self.rewrite))?;
-        m.serialize_field("constantInfo_", &dsc.constantInfo_.written(folds))?;
-        m.serialize_field("computeOp_", &dsc.computeOp_)?;
+        m.serialize_field("constantInfo_", &dsc.constant_info.written(folds))?;
+        m.serialize_field("computeOp_", &dsc.compute_op)?;
         if let Some(gtr) = self.rewrite.l3_scheduled() {
             m.serialize_field(
                 "numCoreletsUsed_DSC2_",
-                &corelets.unwrap_or(dsc.numCoreletsUsed_),
+                &corelets.unwrap_or(dsc.num_corelets_used),
             )?;
             if !gtr.is_empty() {
                 m.serialize_field("gtrIdsUsed_", gtr)?;
@@ -2504,11 +2512,11 @@ struct WrittenLabeled<'a, R>(&'a Dsc, &'a R);
 
 impl<R: Rewrite> Serialize for WrittenLabeled<'_, R> {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-        ser.collect_seq(self.0.labeled().map(|(ldsIdx_, lds)| IndexedLds {
-            ldsIdx_,
+        ser.collect_seq(self.0.labeled().map(|(lds_idx, lds)| IndexedLds {
+            lds_idx,
             lds,
-            in_lx: self.1.in_lx(ldsIdx_),
-            copies: self.1.index_copies(ldsIdx_),
+            in_lx: self.1.in_lx(lds_idx),
+            copies: self.1.index_copies(lds_idx),
         }))
     }
 }
@@ -2542,7 +2550,8 @@ struct SplitSpace {
     #[serde(flatten)]
     space: WrittenSpace,
     #[serde(skip_serializing_if = "Option::is_none")]
-    coreletSplit_: Option<CoreletShares>,
+    #[serde(rename = "coreletSplit_")]
+    corelet_split: Option<CoreletShares>,
 }
 
 /// `scheduleTree_`: each node as the rewrite makes it.
@@ -2584,7 +2593,7 @@ impl AllocNode {
     /// `name_`: `allocate-Tensor<ldsIdx_>_<component_>` (its `prev_` is always empty).
     pub fn name(&self) -> AllocName {
         AllocName {
-            operand: self.ldsIdx_,
+            operand: self.lds_idx,
             component: self.component_,
         }
     }
@@ -2626,28 +2635,28 @@ impl<E: NodeEntries> Serialize for WrittenNode<'_, E> {
             (NodeRewrite::Kept | NodeRewrite::ReadThroughAddresses, i) => i,
         };
         let mut m = ser.serialize_map(None)?;
-        m.serialize_entry("nodeType_", n.nodeType_)?;
+        m.serialize_entry("nodeType_", n.node_type)?;
         m.serialize_entry("name_", &n.name())?;
         m.serialize_entry("prev_", "")?;
-        m.serialize_entry("ldsIdx_", &n.ldsIdx_)?;
+        m.serialize_entry("ldsIdx_", &n.lds_idx)?;
         m.serialize_entry("component_", &n.component_)?;
-        if let Some(symbolic) = &n.isStartAddrSymbolic_ {
+        if let Some(symbolic) = &n.is_start_addr_symbolic {
             m.serialize_entry("isStartAddrSymbolic_", symbolic)?;
         }
-        m.serialize_entry("layoutDimOrder_", &n.layoutDimOrder_)?;
-        m.serialize_entry("maxDimSizes_", &n.maxDimSizes_)?;
+        m.serialize_entry("layoutDimOrder_", &n.layout_dim_order)?;
+        m.serialize_entry("maxDimSizes_", &n.max_dim_sizes)?;
         indirection.write_entries(&mut m)?;
         m.serialize_entry(
             "startAddressCoreCorelet_",
             &WrittenStart {
-                fold: &n.startAddressCoreCorelet_,
+                fold: &n.start_address_core_corelet,
                 starts: self.starts,
                 work: self.work,
                 rewrite: self.rewrite,
                 corelets: self.corelets,
             },
         )?;
-        if let Some(gap) = &n.backGapCore_ {
+        if let Some(gap) = &n.back_gap_core {
             m.serialize_entry("backGapCore_", gap)?;
         }
         m.serialize_entry("coordinates_", &n.coordinates_)?;
@@ -2946,7 +2955,7 @@ mod the_schedule_tree_is_whole_by_construction {
             let sdsc = crate::emit::emit_sdsc("mm_o1", &op, &folds, None).expect("emits");
             let dsc = &sdsc.dscs_["mm_o1"];
             assert_eq!(
-                dsc.scheduleTree_.len(),
+                dsc.schedule_tree.len(),
                 op.args().len(),
                 "one node per operand"
             );
@@ -2954,7 +2963,7 @@ mod the_schedule_tree_is_whole_by_construction {
             let nodes = written["dscs_"][0]["mm_o1"]["scheduleTree_"]
                 .as_array()
                 .expect("a schedule tree");
-            for (node, j) in dsc.scheduleTree_.iter().zip(nodes) {
+            for (node, j) in dsc.schedule_tree.iter().zip(nodes) {
                 let factors: Vec<i64> = j["startAddressCoreCorelet_"]["dim_prop_attr"]
                     .as_array()
                     .expect("a fold")
@@ -2984,7 +2993,7 @@ mod the_schedule_tree_is_whole_by_construction {
             let op = matmul_opspec(m, n, k, 1, "a", "w", "o").expect("a legal matmul");
             let folds = SdscFoldSet::new(op.iter.cores_used());
             let sdsc = crate::emit::emit_sdsc("mm_o1", &op, &folds, None).expect("emits");
-            for node in &sdsc.dscs_["mm_o1"].scheduleTree_ {
+            for node in &sdsc.dscs_["mm_o1"].schedule_tree {
                 let factor = |c: &super::Coordinates| {
                     c.dims()
                         .find(|(d, _)| *d == c.stick.dim)
@@ -3064,7 +3073,7 @@ impl Coordinates {
 impl MemOrg {
     /// The residency a bake minted, re-stated as the constant it is.
     pub const fn baked(hbm: bool, lx: bool) -> MemOrg {
-        const PRESENT: MemPresence = MemPresence { isPresent: 1 };
+        const PRESENT: MemPresence = MemPresence { is_present: 1 };
         MemOrg {
             hbm: if hbm { Some(PRESENT) } else { None },
             lx: if lx { Some(PRESENT) } else { None },
@@ -3120,8 +3129,8 @@ impl Tokens for Stick {
 
 impl Tokens for LayoutInfo {
     fn tokens(&self, w: &mut TapeWriter, out: &mut String) {
-        out.push_str("LayoutInfo { layoutDimOrder_: ");
-        w.cow("Dim", &self.layoutDimOrder_, out);
+        out.push_str("LayoutInfo { layout_dim_order: ");
+        w.cow("Dim", &self.layout_dim_order, out);
         out.push_str(", stick: ");
         self.stick.tokens(w, out);
         out.push_str(" }");
@@ -3140,17 +3149,17 @@ impl Tokens for RoleLayouts {
 
 impl Tokens for LabeledDs {
     fn tokens(&self, w: &mut TapeWriter, out: &mut String) {
-        out.push_str("LabeledDs { dsType_: ");
-        self.dsType_.tokens(w, out);
+        out.push_str("LabeledDs { ds_type: ");
+        self.ds_type.tokens(w, out);
         out.push_str(", scale_: ");
         w.cow("Scale", &self.scale_, out);
         out.push_str(", df: WireDf(");
         self.df.0.tokens(w, out);
         put!(
             out,
-            "), memOrg_: MemOrg::baked({}, {}) }}",
-            self.memOrg_.hbm.is_some(),
-            self.memOrg_.lx.is_some()
+            "), mem_org: MemOrg::baked({}, {}) }}",
+            self.mem_org.hbm.is_some(),
+            self.mem_org.lx.is_some()
         );
     }
 }
@@ -3185,25 +3194,25 @@ impl Tokens for OpFuncName {
 
 impl Tokens for ComputeOp {
     fn tokens(&self, w: &mut TapeWriter, out: &mut String) {
-        out.push_str("ComputeOp { exUnit: ");
-        self.exUnit.tokens(w, out);
-        out.push_str(", opFuncName: ");
-        self.opFuncName.tokens(w, out);
+        out.push_str("ComputeOp { ex_unit: ");
+        self.ex_unit.tokens(w, out);
+        out.push_str(", op_func_name: ");
+        self.op_func_name.tokens(w, out);
         out.push_str(", attributes_: ComputeAttrs { df: ");
         self.attributes_.df.tokens(w, out);
         put!(
             out,
-            ", fidelity_: {:?} }}, location: {:?}, inputLabeledDs: ",
+            ", fidelity_: {:?} }}, location: {:?}, input_labeled_ds: ",
             self.attributes_.fidelity_,
             self.location
         );
-        w.cow("LdsRef", &self.inputLabeledDs, out);
-        out.push_str(", interimLabeledDs: ");
-        w.cow("LdsRef", &self.interimLabeledDs, out);
-        out.push_str(", outputLabeledDs: ");
-        w.cow("LdsRef", &self.outputLabeledDs, out);
-        out.push_str(", indirectAccessIndexLabeledDs: ");
-        w.cow("LdsRef", &self.indirectAccessIndexLabeledDs, out);
+        w.cow("LdsRef", &self.input_labeled_ds, out);
+        out.push_str(", interim_labeled_ds: ");
+        w.cow("LdsRef", &self.interim_labeled_ds, out);
+        out.push_str(", output_labeled_ds: ");
+        w.cow("LdsRef", &self.output_labeled_ds, out);
+        out.push_str(", indirect_access_index_labeled_ds: ");
+        w.cow("LdsRef", &self.indirect_access_index_labeled_ds, out);
         out.push_str(" }");
     }
 }
@@ -3295,31 +3304,31 @@ impl Tokens for BackGap {
 /// A node: its shape, every trip of its op sharing it (its base is its tree's).
 impl Tokens for AllocNode {
     fn tokens(&self, w: &mut TapeWriter, out: &mut String) {
-        let f = &self.startAddressCoreCorelet_;
+        let f = &self.start_address_core_corelet;
         put!(
             out,
-            "AllocNode {{ nodeType_: {:?}, ldsIdx_: {}, component_: ",
-            self.nodeType_,
-            self.ldsIdx_
+            "AllocNode {{ node_type: {:?}, lds_idx: {}, component_: ",
+            self.node_type,
+            self.lds_idx
         );
         self.component_.tokens(w, out);
-        out.push_str(", isStartAddrSymbolic_: ");
-        out.push_str(match self.isStartAddrSymbolic_ {
+        out.push_str(", is_start_addr_symbolic: ");
+        out.push_str(match self.is_start_addr_symbolic {
             Some(ConcreteStart) => "Some(ConcreteStart)",
             None => "None",
         });
-        out.push_str(", layoutDimOrder_: ");
-        w.cow("Dim", &self.layoutDimOrder_, out);
-        out.push_str(", maxDimSizes_: ");
-        self.maxDimSizes_.tokens(w, out);
+        out.push_str(", layout_dim_order: ");
+        w.cow("Dim", &self.layout_dim_order, out);
+        out.push_str(", max_dim_sizes: ");
+        self.max_dim_sizes.tokens(w, out);
         out.push_str(", indirection: ");
         self.indirection.tokens(w, out);
-        out.push_str(", startAddressCoreCorelet_: AddrFold::baked(");
+        out.push_str(", start_address_core_corelet: AddrFold::baked(");
         f.folds.tokens(w, out);
         out.push_str(", ");
         f.law.tokens(w, out);
-        out.push_str("), backGapCore_: ");
-        self.backGapCore_.tokens(w, out);
+        out.push_str("), back_gap_core: ");
+        self.back_gap_core.tokens(w, out);
         out.push_str(", coordinates_: ");
         self.coordinates_.tokens(w, out);
         out.push_str(" }");
@@ -3328,30 +3337,30 @@ impl Tokens for AllocNode {
 
 impl Tokens for Dsc {
     fn tokens(&self, w: &mut TapeWriter, out: &mut String) {
-        let tree = &self.scheduleTree_;
+        let tree = &self.schedule_tree;
         // A `static`, which every program of this descriptor refers to: one value, not a copy each.
         out.push('&');
         w.shared_static("Dsc", out, |w, e| {
             put!(
                 e,
-                "Dsc {{ numCoreletsUsed_: {}, space: ",
-                self.numCoreletsUsed_
+                "Dsc {{ num_corelets_used: {}, space: ",
+                self.num_corelets_used
             );
             self.space.tokens(w, e);
             e.push_str(", masking: ");
             self.masking.tokens(w, e);
-            e.push_str(", primaryDsInfo_: ");
-            self.primaryDsInfo_.tokens(w, e);
-            e.push_str(", scheduleTree_: ScheduleTree::baked(");
+            e.push_str(", primary_ds_info: ");
+            self.primary_ds_info.tokens(w, e);
+            e.push_str(", schedule_tree: ScheduleTree::baked(");
             tree.folds.tokens(w, e);
             e.push_str(", ");
             w.slice("AllocNode", &tree.nodes, e);
-            e.push_str("), labeledDs_: ");
-            w.cow("LabeledDs", &self.labeledDs_, e);
-            e.push_str(", constantInfo_: ");
-            self.constantInfo_.tokens(w, e);
-            e.push_str(", computeOp_: ");
-            w.cow("ComputeOp", &self.computeOp_, e);
+            e.push_str("), labeled_ds: ");
+            w.cow("LabeledDs", &self.labeled_ds, e);
+            e.push_str(", constant_info: ");
+            self.constant_info.tokens(w, e);
+            e.push_str(", compute_op: ");
+            w.cow("ComputeOp", &self.compute_op, e);
             e.push_str(" }");
         });
     }

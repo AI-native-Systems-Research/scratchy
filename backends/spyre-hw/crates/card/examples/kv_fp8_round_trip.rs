@@ -34,6 +34,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use ktir_superdsc::collective::TpWorld;
 use ktir_superdsc::emit::EmittedOp;
 use ktir_superdsc::extent::Extent;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::OpDecl;
 use ktir_superdsc::ktir_node::{KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
 use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
@@ -290,10 +291,12 @@ fn reference_pool(root: &Path, which: u32) -> Result<Vec<u8>> {
     l.segment_bytes[seg] = off;
     let mut sym = 0i64;
     let op = ktir_superdsc::emit::assemble_convert::<W1>(
-        "qfp8ch_ref",
-        "qfp8ch",
-        Extent::lit(POOL_ROWS),
-        Extent::lit(HD),
+        OpDecl {
+            op_name: "qfp8ch_ref",
+            op_func: "qfp8ch",
+            rows: Extent::lit(POOL_ROWS),
+            cols: Extent::lit(HD),
+        },
         &ktir_superdsc::emit::rb(&act_name(src), POOL_ROWS, HD),
         &ktir_superdsc::emit::rb_df(&act_name(dst), POOL_ROWS, HD, Df::Fp8),
         &mut sym,

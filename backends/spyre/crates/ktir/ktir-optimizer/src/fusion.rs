@@ -175,7 +175,6 @@ pub fn node_partition_dims(func: &IRFunction, node: &NodeSpec) -> PartitionDims 
     let mut reads: Vec<(u64, Option<usize>)> = Vec::new();
     let mut writes: Vec<(u64, Option<usize>)> = Vec::new();
 
-    #[allow(clippy::too_many_arguments)]
     fn walk(
         ops: &[Operation],
         arg_tensor: &HashMap<Ssa, u64>,
@@ -569,9 +568,9 @@ pub fn fuse_program<'a>(
     // Pointer args the fused function still needs (sources, results, and any
     // intermediate edge we could not forward), keyed by tensor id.
     let mut needed_args: Vec<(u64, Ssa)> = Vec::new();
-    // ⭐ ONE VALUE PER TENSOR. The fused function's pointer argument for a tensor used to be the
-    // NAME `%t{id}_ptr`, so every node had to spell the same identity the same way. It is minted
-    // once here and aliased into each node's space instead.
+    // ⭐ ONE VALUE PER TENSOR. The fused function's pointer argument for a tensor is not a
+    // NAME like `%t{id}_ptr`, which every node would have to spell the same way. It is minted
+    // once here and aliased into each node's space.
     let mut canon_arg: HashMap<u64, Ssa> = HashMap::new();
     let mut rename = Renamer::default();
     let mut have_arg: HashSet<u64> = HashSet::new();
@@ -820,9 +819,6 @@ impl SliceForward {
 struct LoadChain {
     arg: Ssa,
     loaded: Ssa,
-    /// The view the access tile is built on (dropped when the arg is forwarded).
-    #[allow(dead_code)]
-    view: Ssa,
     /// The access tile — identifies the tile op to drop and the load to rewrite.
     tile: Ssa,
     whole_tensor: bool,
@@ -959,7 +955,6 @@ fn collect_loads_stores(
                     loads.push(LoadChain {
                         arg: *arg,
                         loaded,
-                        view: ti.view,
                         tile: *tile_ssa,
                         whole_tensor: whole,
                         offsets: ti.offsets.clone(),
@@ -1028,8 +1023,8 @@ fn base_map_is_identity(tile_op: &Operation<'_>) -> bool {
 /// Mints the fused function's SSA values.
 ///
 /// Fusing N nodes into one body puts N independently-numbered value spaces in one scope, so each
-/// node's values need fresh identities. That used to be a NAME PREFIX (`%l` -> `%n0_l`), which is
-/// why an unrenamed declaration could still parse and then fail to resolve at run time. Minting an
+/// node's values need fresh identities. A NAME PREFIX (`%l` -> `%n0_l`) would let an unrenamed
+/// declaration still parse and then fail to resolve at run time. Minting an
 /// id per `(node, value)` pair makes the collision impossible instead of detectable.
 #[derive(Default)]
 struct Renamer {
@@ -1533,7 +1528,6 @@ mod tests {
     // --- partial fusion: segment plan keeps attention nodes native ----------
 
     /// Program: src(1) -[a]-> t(2) -[b]-> t(3) -[c]-> result(4).
-    #[allow(clippy::too_many_arguments)]
     fn three_node_spec(
         a_in: Ssa,
         a_out: Ssa,

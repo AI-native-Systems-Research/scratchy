@@ -365,11 +365,11 @@ fn alloc_address(
 ) -> Option<u64> {
     let dsc = op.dsc();
     let dsc = dsc.dscs_.dsc();
-    let (idx, _) = dsc.labeled().find(|(_, ds)| ds.dsType_.ds_type() == tag)?;
+    let (idx, _) = dsc.labeled().find(|(_, ds)| ds.ds_type.ds_type() == tag)?;
     let node = op
         .dsc()
         .placed()
-        .find(|n| n.ldsIdx_ == idx && n.nodeType_ == "allocate")?;
+        .find(|n| n.lds_idx == idx && n.node_type == "allocate")?;
     Some(node.base())
 }
 
@@ -378,7 +378,7 @@ fn value_tensor_address(
     op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
 ) -> Option<u64> {
     let node = op.dsc().placed().find(|n| {
-        n.nodeType_ == "allocate"
+        n.node_type == "allocate"
             && matches!(
                 n.indirection,
                 ktir_superdsc::wire::Indirection::Value { .. }
@@ -418,8 +418,9 @@ fn the_gathered_matmul_emits_the_copy_then_the_matmul() {
         let dsc = dsc.dscs_.dsc();
         // The copy is the vendor's own gathered fixture shape: an `identity` opFunc with the
         // indirect-access index attached, and the value/index alloc pair.
-        let identity = dsc.computeOp_.iter().any(|c| {
-            c.opFuncName.to_string() == "identity" && !c.indirectAccessIndexLabeledDs.is_empty()
+        let identity = dsc.compute_op.iter().any(|c| {
+            c.op_func_name.to_string() == "identity"
+                && !c.indirect_access_index_labeled_ds.is_empty()
         });
         assert!(
             identity,
@@ -427,12 +428,12 @@ fn the_gathered_matmul_emits_the_copy_then_the_matmul() {
              trap's whole point): {:?}",
             copy.op_name
         );
-        let has_pair = dsc.scheduleTree_.iter().any(|n| {
+        let has_pair = dsc.schedule_tree.iter().any(|n| {
             matches!(
                 n.indirection,
                 ktir_superdsc::wire::Indirection::Value { .. }
             )
-        }) && dsc.scheduleTree_.iter().any(|n| {
+        }) && dsc.schedule_tree.iter().any(|n| {
             matches!(
                 n.indirection,
                 ktir_superdsc::wire::Indirection::Index { .. }
@@ -455,9 +456,9 @@ fn the_gathered_matmul_emits_the_copy_then_the_matmul() {
     let mm_dsc = mm.dsc().dscs_.dsc();
     assert!(
         mm_dsc
-            .computeOp_
+            .compute_op
             .iter()
-            .any(|c| c.opFuncName.to_string() == "batchmatmul"),
+            .any(|c| c.op_func_name.to_string() == "batchmatmul"),
         "the last op is the contraction: {:?}",
         mm.op_name
     );

@@ -310,7 +310,7 @@ fn index_run_base(
     op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
 ) -> Option<u64> {
     let node = op.dsc().placed().find(|n| {
-        n.nodeType_ == "allocate"
+        n.node_type == "allocate"
             && matches!(
                 n.indirection,
                 ktir_superdsc::wire::Indirection::Index { .. }
@@ -325,7 +325,7 @@ fn value_tensor_address(
     op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
 ) -> Option<u64> {
     let node = op.dsc().placed().find(|n| {
-        n.nodeType_ == "allocate"
+        n.node_type == "allocate"
             && matches!(
                 n.indirection,
                 ktir_superdsc::wire::Indirection::Value { .. }
@@ -342,11 +342,11 @@ fn alloc_address(
 ) -> Option<u64> {
     let dsc = op.dsc();
     let dsc = dsc.dscs_.dsc();
-    let (idx, _) = dsc.labeled().find(|(_, ds)| ds.dsType_.ds_type() == tag)?;
+    let (idx, _) = dsc.labeled().find(|(_, ds)| ds.ds_type.ds_type() == tag)?;
     let node = op
         .dsc()
         .placed()
-        .find(|n| n.ldsIdx_ == idx && n.nodeType_ == "allocate")?;
+        .find(|n| n.lds_idx == idx && n.node_type == "allocate")?;
     Some(node.base())
 }
 
@@ -417,9 +417,9 @@ fn two_tables_through_one_ids_each_matmul_gathers_its_own() {
             o.dsc()
                 .dscs_
                 .dsc()
-                .computeOp_
+                .compute_op
                 .iter()
-                .any(|c| c.opFuncName.to_string() == "batchmatmul")
+                .any(|c| c.op_func_name.to_string() == "batchmatmul")
         })
         .collect();
     assert_eq!(
