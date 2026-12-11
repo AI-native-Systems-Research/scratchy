@@ -15,8 +15,8 @@ use scratchy_target_metal::device::detect_device;
 use scratchy_target_metal::tape::constants::{ConstSlot, ConstantValue};
 use scratchy_target_metal::tape::ids::{KDimI32, NDimI32, NumExperts, TopK};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineGatherQmvConstants, AffineQmvConstants, GatherRows, MoeRouteConstants,
-    RoutedConstants, SharedExperts,
+    AffineCodes, AffineGatherQmvConstants, AffineQmvConstants, GatherRows,
+    MOE_GROUP_OFFSETS_THREADS, MoeRouteConstants, RoutedConstants, SharedExperts,
 };
 use scratchy_target_metal::tape::step::{LayerId, RoutePost, RoutePre, RouteProgram, Scale};
 
@@ -408,11 +408,14 @@ fn sorted_gathered_moe_matches_the_token_order_chain() {
                 int(1, experts as i32),
                 int(2, pairs as i32), // MG_BM=1 ⇒ mpad_max = MG_M.
                 int(3, TOP_K as i32),
+                ConstantValue::uint(ConstSlot(5), MOE_GROUP_OFFSETS_THREADS),
                 int(6, 1), // MG_BM = 1: no padding — a sorted bake.
                 int(7, 0), // MG_SENTINEL = 0: the gather matvecs have no skip guard.
             ],
         )
         .expect("offsets");
+        let (offsets_threads, scatter_threads) =
+            (MOE_GROUP_OFFSETS_THREADS as usize, HIDDEN.min(256));
         let scatter_pso = baked_pipeline(
             &device,
             "moe_group",
@@ -423,6 +426,7 @@ fn sorted_gathered_moe_matches_the_token_order_chain() {
                 int(2, pairs as i32),
                 int(3, TOP_K as i32),
                 int(4, HIDDEN as i32),
+                ConstantValue::uint(ConstSlot(5), scatter_threads as u32),
             ],
         )
         .expect("scatter");
@@ -487,8 +491,8 @@ fn sorted_gathered_moe_matches_the_token_order_chain() {
                         (&indices_pad, 5),
                         (&fill, 6),
                     ],
-                    groups: size(pairs.max(experts).div_ceil(256), 1, 1),
-                    threads: size(256, 1, 1),
+                    groups: size(pairs.max(experts).div_ceil(offsets_threads), 1, 1),
+                    threads: size(offsets_threads, 1, 1),
                 },
                 Dispatch {
                     pso: &scatter_pso,
@@ -502,7 +506,7 @@ fn sorted_gathered_moe_matches_the_token_order_chain() {
                         (&x_pad, 6),
                     ],
                     groups: size(1, live_pairs, 1),
-                    threads: size(HIDDEN.min(256), 1, 1),
+                    threads: size(scatter_threads, 1, 1),
                 },
                 Dispatch {
                     pso: &gated_pso,
@@ -790,6 +794,7 @@ fn moe_group_offsets_count_every_expert_at_256() {
             int(1, QWEN_EXPERTS as i32),
             int(2, mpad as i32),
             int(3, TOP_K as i32),
+            ConstantValue::uint(ConstSlot(5), MOE_GROUP_OFFSETS_THREADS),
             int(6, BM as i32),
             int(7, QWEN_EXPERTS as i32),
         ],
@@ -825,8 +830,8 @@ fn moe_group_offsets_count_every_expert_at_256() {
                     (&indices_pad, 5),
                     (&fill, 6),
                 ],
-                groups: size(mpad.div_ceil(256), 1, 1),
-                threads: size(256, 1, 1),
+                groups: size(mpad.div_ceil(MOE_GROUP_OFFSETS_THREADS as usize), 1, 1),
+                threads: size(MOE_GROUP_OFFSETS_THREADS as usize, 1, 1),
             }]
         });
         let what = format!("{tokens} of {BUCKET} rows");

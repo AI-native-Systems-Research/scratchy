@@ -1183,33 +1183,6 @@ impl<W: CanonicalParams> MetalWorker<W> {
             .unwrap_or(0)
     }
 
-    /// True if this bucket's tape contains an `AvgPool2d` dispatch — the
-    /// gemma3-mm SigLIP projector's spatial pool. That op (and the
-    /// `soft_emb_norm -> mm_input_projection` tail after it) hits an
-    /// in-command-buffer write→read coherence failure at the 4096-patch
-    /// scale: the projector gemm reads the soft-emb-norm output as
-    /// all-zero (silent all-zero vision embeds → garbled text) UNLESS a
-    /// command-buffer boundary (commit + host-wait) separates the
-    /// writer from the reader. In-CB `Dispatch→Dispatch` barriers — even
-    /// `visibility=Device`, even forced on every dispatch — do NOT fix
-    /// it; only the CB boundary does. The pool serializes such buckets
-    /// via [`run_dump_segment`]-style chunked commits. Cheap to scan
-    /// (handful of steps) and the result gates a once-per-image path.
-    pub fn bucket_has_avg_pool_2d(&self, bucket: &W::Bucket) -> bool
-    where
-        W: BakedBuckets,
-    {
-        self.bucket_bakings
-            .get(bucket.picked().index())
-            .and_then(|b| b.mtl4_steps.as_ref())
-            .map(|steps| {
-                steps
-                    .iter()
-                    .any(|s| s.kernel == StepKernel::Kernel(KernelId::AvgPool2d))
-            })
-            .unwrap_or(false)
-    }
-
     /// Phase A.3 MTL4 execution path. Encodes the
     /// bucket's `mtl4_steps` onto a caller-provided MTL4 compute
     /// encoder using pre-baked `MTL4ArgumentTable`s. The caller owns
@@ -1579,7 +1552,7 @@ fn kernel_kind(id: StepKernel) -> KernelKind {
         K::GatherSampledRows | K::PutSampledRowsBack | K::Softmax | K::SliceTrailingColsU32 => {
             KernelKind::Sample
         }
-        K::VisionLayerNorm | K::VisionRope | K::VisionVarlenAttn | K::AvgPool2d | K::VisionGelu => {
+        K::VisionLayerNorm | K::VisionRope | K::VisionVarlenAttn | K::VisionGelu => {
             KernelKind::Vision
         }
         K::ScalarWeightMul
