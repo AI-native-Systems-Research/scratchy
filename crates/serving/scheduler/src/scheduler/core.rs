@@ -6728,6 +6728,50 @@ mod tests {
         }
     }
 
+    /// A request drafting every step, every draft rejected, runs to the step that samples its last
+    /// output within its table: that step feeds output 3's input and two drafts and allocates two
+    /// slots past them, 13 slots, a block past its 12 tokens and lookahead.
+    #[test]
+    fn the_last_verify_step_fits_its_requests_table() {
+        const LOOKAHEAD: usize = 2;
+        const PROMPT: usize = 6;
+        const MAX_TOKENS: u32 = 4;
+        let cfg = SchedulerConfig {
+            max_num_batched_tokens: 256,
+            max_num_seqs: 4,
+            enable_chunked_prefill: true,
+            num_lookahead_tokens: LOOKAHEAD,
+            ..Default::default()
+        };
+        let mut sched = Scheduler::with_simple_blocks(&cfg, TEST_WINDOW, 64, kbt(4));
+        let request = Request::new(
+            rid("r1"),
+            (0..PROMPT as u32).collect(),
+            SamplingParams {
+                max_tokens: Some(MAX_TOKENS),
+                ..Default::default()
+            },
+            1.0,
+            0,
+            0,
+            None,
+            sched.token_window().bound(PROMPT, Some(MAX_TOKENS), false),
+        );
+        sched.add_request(request);
+        sched.schedule();
+        for output in 1..MAX_TOKENS {
+            sched.append_output_tokens(rid("r1"), &[99]);
+            sched.set_spec_token_ids(rid("r1"), vec![100, 101]);
+            let step = sched.schedule();
+            assert_eq!(
+                step.num_scheduled_tokens.get(&rid("r1")),
+                Some(&(1 + LOOKAHEAD)),
+                "output {output}"
+            );
+            sched.rewind_num_computed_tokens(rid("r1"), LOOKAHEAD);
+        }
+    }
+
     #[test]
     fn test_spec_decode_lookahead_allocates_blocks() {
         // Verify that num_lookahead_tokens causes extra block allocation.

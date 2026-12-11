@@ -441,10 +441,12 @@ impl TokenWindow {
             .min(self.completion(num_prompt_tokens))
             .max(1);
         let tokens = num_prompt_tokens + outputs;
+        // The step that samples the last output feeds that output's input and its drafts.
+        let drafted = tokens + self.num_lookahead_tokens.saturating_sub(1);
         let reach = if self.addressing.shares_one_write_slot() {
-            tokens.max(self.max_model_len.saturating_sub(1))
+            drafted.max(self.max_model_len.saturating_sub(1))
         } else {
-            tokens
+            drafted
         };
         TokenBound {
             outputs,
@@ -470,7 +472,9 @@ impl TokenWindow {
 ///   `max_model_len` tokens, or one sampled token past a prompt that already fills the window;
 /// * a step covers its request's own positions where keys sit at their token positions; where a
 ///   batch shares one write slot a running request's step covers the batch's reach, at most
-///   `max_model_len - 1` positions; either one allocates `num_lookahead_tokens` slots past them.
+///   `max_model_len - 1` positions; either one allocates `num_lookahead_tokens` slots past them;
+/// * a step feeds up to `num_lookahead_tokens` drafts past its last sampled token, the step that
+///   samples the last output too, so its positions end `num_lookahead_tokens - 1` past the history.
 ///
 /// It travels with its request: to the engine ([`crate::EngineCoreRequest::token_bound`]), into
 /// the scheduler's [`Request`], and to the workers with the request's first step.
@@ -994,7 +998,11 @@ mod tests {
         assert_eq!(sealed.tokens(), Bound::new(30));
         let open = TokenWindow::new(4096, 2, block).bound(10, None, false);
         assert_eq!(open.tokens(), Bound::new(4096));
-        assert_eq!(open.kv_blocks(block), Bound::new(4098_usize.div_ceil(16)));
+        assert_eq!(open.kv_blocks(block), Bound::new(4099_usize.div_ceil(16)));
+        // Two drafts: the last step feeds output 4's input and two drafts at positions up to 14,
+        // and allocates two slots past them, 17 slots in all.
+        let drafting = TokenWindow::new(4096, 2, block).bound(10, Some(4), false);
+        assert_eq!(drafting.kv_blocks(block), Bound::new(2));
         assert_eq!(open.sampled(), Bound::new(4086 + 2 + 1));
         assert_eq!(open.history_blocks(block), Bound::new(4096 / 16));
         // A shared write slot's steps reach the window, its own history and samples do not.
