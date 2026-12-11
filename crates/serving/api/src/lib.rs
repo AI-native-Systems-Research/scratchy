@@ -47,3 +47,4 @@ pub mod spans;
 #[cfg(feature = "serve")]
 mod sse;
 pub mod tool_parser;
+pub mod wire_format;
