@@ -16,6 +16,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::Mutex;
 
@@ -45,8 +46,6 @@ const SIZE_BUCKETS: &[usize] = &[
 pub enum AllocatorError {
     /// Allocation failed (out of memory)
     AllocationFailed(usize),
-    /// Invalid size (zero or too large)
-    InvalidSize(usize),
     /// Memory pressure threshold exceeded
     MemoryPressure,
 }
@@ -55,7 +54,6 @@ impl std::fmt::Display for AllocatorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AllocationFailed(size) => write!(f, "Failed to allocate {} bytes", size),
-            Self::InvalidSize(size) => write!(f, "Invalid allocation size: {}", size),
             Self::MemoryPressure => write!(f, "Memory pressure threshold exceeded"),
         }
     }
@@ -155,14 +153,10 @@ impl BufferPool {
 
     fn allocate(
         &mut self,
-        size: usize,
+        size: NonZeroUsize,
         pool_ref: Rc<Mutex<BufferPool>>,
     ) -> Result<PooledBuffer, AllocatorError> {
-        if size == 0 {
-            return Err(AllocatorError::InvalidSize(size));
-        }
-
-        let aligned_size = (size + MIN_ALIGNMENT - 1) & !(MIN_ALIGNMENT - 1);
+        let aligned_size = (size.get() + MIN_ALIGNMENT - 1) & !(MIN_ALIGNMENT - 1);
 
         let bucket_size = SIZE_BUCKETS
             .iter()
@@ -258,11 +252,19 @@ impl PooledBufferAllocator {
         }
     }
 
-    pub fn allocate(&self, size: usize) -> Result<PooledBuffer, AllocatorError> {
+    /// A buffer of at least `size` bytes. A size is never zero, so there is no empty buffer to ask
+    /// for:
+    ///
+    /// ```compile_fail,E0308
+    /// fn zero(allocator: &scratchy_target_metal::PooledBufferAllocator) {
+    ///     let _ = allocator.allocate(0);
+    /// }
+    /// ```
+    pub fn allocate(&self, size: NonZeroUsize) -> Result<PooledBuffer, AllocatorError> {
         let pool_ref = Rc::clone(&self.pool);
         self.pool
             .lock()
-            .map_err(|_| AllocatorError::AllocationFailed(size))?
+            .map_err(|_| AllocatorError::AllocationFailed(size.get()))?
             .allocate(size, pool_ref)
     }
 
@@ -284,6 +286,10 @@ impl PooledBufferAllocator {
 mod tests {
     use super::*;
     use crate::device::detect_device;
+
+    fn bytes(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).expect("a test size is nonzero")
+    }
 
     #[test]
     fn test_allocator_creation() {
@@ -307,7 +313,7 @@ mod tests {
         };
         let allocator = PooledBufferAllocator::new(&device.device);
 
-        let buffer = allocator.allocate(1024).expect("Should allocate");
+        let buffer = allocator.allocate(bytes(1024)).expect("Should allocate");
         assert!(buffer.size() >= 1024);
         assert!(!buffer.contents().is_null());
     }
@@ -321,7 +327,7 @@ mod tests {
         let allocator = PooledBufferAllocator::new(&device.device);
 
         {
-            let _buffer = allocator.allocate(1024).expect("Should allocate");
+            let _buffer = allocator.allocate(bytes(1024)).expect("Should allocate");
         }
 
         if let Some((_, count)) = allocator.stats() {
@@ -337,9 +343,9 @@ mod tests {
         };
         let allocator = PooledBufferAllocator::new(&device.device);
 
-        let buffer1 = allocator.allocate(100).expect("Should allocate");
-        let buffer2 = allocator.allocate(1000).expect("Should allocate");
-        let buffer3 = allocator.allocate(10000).expect("Should allocate");
+        let buffer1 = allocator.allocate(bytes(100)).expect("Should allocate");
+        let buffer2 = allocator.allocate(bytes(1000)).expect("Should allocate");
+        let buffer3 = allocator.allocate(bytes(10000)).expect("Should allocate");
 
         assert!(buffer1.size() >= 100);
         assert!(buffer2.size() >= 1000);
@@ -359,7 +365,7 @@ mod tests {
         let allocator = PooledBufferAllocator::new(&device.device);
 
         for _ in 0..5 {
-            let _buffer = allocator.allocate(1024).expect("Should allocate");
+            let _buffer = allocator.allocate(bytes(1024)).expect("Should allocate");
         }
 
         allocator.clear();
@@ -367,19 +373,5 @@ mod tests {
         if let Some((_, count)) = allocator.stats() {
             assert_eq!(count, 0, "Pool should be empty after clear");
         }
-    }
-
-    #[test]
-    fn test_invalid_size() {
-        let Some(device) = detect_device() else {
-            eprintln!("skipping: no Metal device (or no Metal 4 support)");
-            return;
-        };
-        let allocator = PooledBufferAllocator::new(&device.device);
-
-        // Match on the Err directly — `unwrap_err()` would require the Ok type
-        // (`PooledBuffer`) to be `Debug`, which it isn't (holds an objc2 buffer).
-        let result = allocator.allocate(0);
-        assert!(matches!(result, Err(AllocatorError::InvalidSize(0))));
     }
 }
