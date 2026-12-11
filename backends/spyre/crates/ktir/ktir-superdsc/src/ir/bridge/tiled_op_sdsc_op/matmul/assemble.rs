@@ -50,7 +50,7 @@ pub fn assemble_matmul_seeded<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     try_assemble_matmul_seeded(op_name, m, n, k, batch, a, w, o, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_matmul {op_name}: {e}"))
     })
 }
 
@@ -111,7 +111,8 @@ pub fn try_assemble_matmul_seeded<T: crate::collective::Tp>(
         0,
     )?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
-    crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
+    crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout)
+        .map_err(|e| e.get().to_owned())
 }
 
 /// ⛔⛔⛔ THE `out` WIDTH THE LAYOUT ACTUALLY RESERVED FOR THIS MATMUL'S WEIGHT — because an
@@ -214,7 +215,7 @@ pub fn assemble_matmul_split<T: crate::collective::Tp>(
         None,
         splitter,
     )
-    .map_err(crate::superdsc_error::SuperDscError)?;
+    .map_err(crate::superdsc_error::SuperDscError::new)?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout)
 }
@@ -237,11 +238,11 @@ pub fn assemble_matmul_batched_seeded<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     let op = matmul_opspec_batched(m, n, k, batch, a_name, w_name, o_name).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_matmul_batched {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_matmul_batched {op_name}: {e}"))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_matmul_batched {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_matmul_batched {op_name}: {e}"))
     })
 }
 
@@ -280,7 +281,9 @@ pub fn assemble_matmul_off<T: crate::collective::Tp, O: crate::sdsc_abstract::Ki
     let op = matmul_opspec_off::<Fp16>(
         m, n, k, batch, form, a_name, w_name, o_name, a_off, w_off, o_off,
     )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    .map_err(|e| {
+        crate::superdsc_error::SuperDscError::new(format!("assemble_matmul {op_name}: {e}"))
+    })?;
     assemble_from_opspec(op_name, op, sym_id_base, layout)
 }
 
@@ -339,13 +342,15 @@ pub fn assemble_matmul_windowed<T: crate::collective::Tp>(
         w_off.into_raw_elems(),
         o_off.into_raw_elems(),
     )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    .map_err(|e| {
+        crate::superdsc_error::SuperDscError::new(format!("assemble_matmul {op_name}: {e}"))
+    })?;
     // ⛔ THE KERNEL'S OWN `in` EXTENT, and a phys SMALLER than the swept k is a mis-declaration
     // (the same rule `matmul_opspec_batched_off` states): a window never covers more than its
     // allocation. Refused here rather than emitting a descriptor whose declared span exceeds the
     // footprint the placement reserved.
     if w_in_phys < k.get() {
-        return Err(crate::superdsc_error::SuperDscError(format!(
+        return Err(crate::superdsc_error::SuperDscError::new(format!(
             "assemble_matmul {op_name}: kernel `in` physical extent {w_in_phys} is SMALLER than \
              the swept k {} — a window cannot cover more than its allocation",
             k.get()
@@ -360,13 +365,13 @@ pub fn assemble_matmul_windowed<T: crate::collective::Tp>(
         kernel
             .set_device_extent(super::walk::InAxis::NAME, w_in_phys)
             .map_err(|e| {
-                crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}"))
+                crate::superdsc_error::SuperDscError::new(format!("assemble_matmul {op_name}: {e}"))
             })?;
     }
     let folds = SdscFoldSet::new(op.iter.cores_used());
     let mut emitted = crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout)
         .map_err(|e| {
-            crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}"))
+            crate::superdsc_error::SuperDscError::new(format!("assemble_matmul {op_name}: {e}"))
         })?;
     // ⭐⭐⭐⭐⭐ `N_.in_` CARRIES THE **KERNEL WEIGHT'S PHYSICAL `in` EXTENT**, NOT THE SWEPT `k`
     // — THE ONE NUMBER THE WINDOW CHANGES ABOUT THE WIRE, AND THE CARD DECIDED IT.
@@ -457,7 +462,9 @@ pub fn assemble_matmul_off_phys_m<T: crate::collective::Tp, O: crate::sdsc_abstr
         <Fp16 as crate::superdsc_opspec::DataFormat>::DF,
         Some(a_place.head_pitch()),
     )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    .map_err(|e| {
+        crate::superdsc_error::SuperDscError::new(format!("assemble_matmul {op_name}: {e}"))
+    })?;
     assemble_from_opspec(op_name, op, sym_id_base, layout)
 }
 
@@ -561,7 +568,7 @@ pub fn assemble_matmul_rows<T: crate::collective::Tp>(
         None,
         super::dims::matmul_split_map_for(form),
     )
-    .map_err(crate::superdsc_error::SuperDscError)?;
+    .map_err(crate::superdsc_error::SuperDscError::new)?;
     assemble_from_opspec(op_name, op, sym_id_base, layout)
 }
 
@@ -580,7 +587,7 @@ fn assemble_from_opspec<T: crate::collective::Tp>(
     crate::emit::apply_lx_residency(&mut op, layout)?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_matmul {op_name}: {e}"))
     })
 }
 
@@ -611,7 +618,7 @@ fn assemble_from_opspec_with_epilogue<
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     if op.time() != 1 {
-        return Err(crate::superdsc_error::SuperDscError(format!(
+        return Err(crate::superdsc_error::SuperDscError::new(format!(
             "assemble_matmul {op_name}: a fused epilogue needs an untiled (time=1) matmul — got time={}",
             op.time()
         )));
@@ -703,7 +710,9 @@ pub fn assemble_matmul_off_maybe_epilogue<
     let op = matmul_opspec_off::<Fp16>(
         m, n, k, batch, form, a_name, w_name, o_name, a_off_raw, w_off_raw, o_off_raw,
     )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    .map_err(|e| {
+        crate::superdsc_error::SuperDscError::new(format!("assemble_matmul {op_name}: {e}"))
+    })?;
     assemble_from_opspec_maybe_epilogue(
         op_name,
         op,
@@ -764,7 +773,9 @@ pub fn assemble_matmul_off_phys_m_maybe_epilogue<
         <Fp16 as crate::superdsc_opspec::DataFormat>::DF,
         Some(a_place.head_pitch()),
     )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    .map_err(|e| {
+        crate::superdsc_error::SuperDscError::new(format!("assemble_matmul {op_name}: {e}"))
+    })?;
     assemble_from_opspec_maybe_epilogue(
         op_name,
         op,
@@ -813,7 +824,9 @@ pub fn assemble_matmul_off_with_epilogue<
     let op = matmul_opspec_off::<Fp16>(
         m, n, k, batch, form, a_name, w_name, o_name, a_off_raw, w_off_raw, o_off_raw,
     )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    .map_err(|e| {
+        crate::superdsc_error::SuperDscError::new(format!("assemble_matmul {op_name}: {e}"))
+    })?;
     assemble_from_opspec_with_epilogue(
         op_name,
         op,
@@ -876,7 +889,9 @@ pub fn assemble_matmul_off_phys_m_with_epilogue<
         <Fp16 as crate::superdsc_opspec::DataFormat>::DF,
         Some(a_place.head_pitch()),
     )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    .map_err(|e| {
+        crate::superdsc_error::SuperDscError::new(format!("assemble_matmul {op_name}: {e}"))
+    })?;
     assemble_from_opspec_with_epilogue(
         op_name,
         op,
@@ -968,7 +983,9 @@ pub fn assemble_matmul_off_phys_m_with_epilogue_gathered<
         Some(a_place.head_pitch()),
         gather,
     )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    .map_err(|e| {
+        crate::superdsc_error::SuperDscError::new(format!("assemble_matmul {op_name}: {e}"))
+    })?;
     assemble_from_opspec_with_epilogue(
         op_name,
         op,
@@ -1009,11 +1026,15 @@ pub fn assemble_matmul_batched_off<T: crate::collective::Tp, O: crate::sdsc_abst
         m, n, k, batch, a_name, w_name, o_name, a_off, w_off, o_off,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_matmul_batched_off {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_matmul_batched_off {op_name}: {e}"
+        ))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_matmul_batched_off {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_matmul_batched_off {op_name}: {e}"
+        ))
     })
 }
 

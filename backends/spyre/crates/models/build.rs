@@ -74,7 +74,7 @@ fn write_baked_scope(out_dir: &Path, metadata: &ScopeMetadata) {
         cfg!(feature = "kv-fp8"),
         cfg!(feature = "kv-dense"),
     )
-    .kv_fp8
+    .get()
     {
         "Fp8E4m3"
     } else {

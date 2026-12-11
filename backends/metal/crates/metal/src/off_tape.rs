@@ -100,12 +100,15 @@ impl VocabSuffix {
     fn qmv_key(self, dtype: DequantDtype, codes: AffineCodes, m: u32) -> PipelineKey {
         let kernel = self.qmv_kernel(m);
         let name = qmv_kernel_static_name(kernel, dtype, self.scale, self.bits, self.group);
-        let (k, n) = (KDimI32(self.hidden as i32), NDimI32(self.rows as i32));
+        let (k, n) = (
+            KDimI32::new(self.hidden as i32),
+            NDimI32::new(self.rows as i32),
+        );
         let constants: Vec<ConstantValue> = match kernel {
             QmvKernel::Wide { .. } => AffineQmvWideConstants {
                 k,
                 n,
-                m: MDimI32(m as i32),
+                m: MDimI32::new(m as i32),
                 codes,
             }
             .into(),
@@ -252,7 +255,7 @@ impl OffTape<PipelineKey, Vec<PipelineKey>> {
             suffix.kernel_keys(dtype)
         });
         let argmax_key = |f| PipelineKey::new("argmax", f, ArgmaxConstants { vocab }.into());
-        let words_per_row = BitsetWords(crate::grammar_mask::words_per_row(vocab.get()));
+        let words_per_row = BitsetWords::new(crate::grammar_mask::words_per_row(vocab.get()));
         let grammar = GrammarMaskConstants {
             vocab,
             words_per_row,

@@ -33,7 +33,7 @@ pub(crate) fn materialize_rows(fuf: &mut Fuf) {
             continue;
         }
 
-        let load_id = TileId(fuf.nodes.len() as u32);
+        let load_id = TileId::new(fuf.nodes.len() as u32);
         fuf.nodes.push(FufNode {
             id: load_id,
             op: OpKind::LoadRows(source),
@@ -77,7 +77,7 @@ mod tests {
         let pixels_shape = vec![bound("num_tokens"), bound("vision_in_features")];
         Fuf {
             nodes: vec![FufNode {
-                id: TileId(0),
+                id: TileId::new(0),
                 op: OpKind::QuickGelu,
                 inputs: vec![reads(ExternKind::Pixels)],
                 outputs: vec![pixels_shape],
@@ -138,7 +138,7 @@ mod tests {
         // would never have a runtime-populated value.
         let mut fuf = Fuf {
             nodes: vec![FufNode {
-                id: TileId(0),
+                id: TileId::new(0),
                 op: OpKind::Add,
                 inputs: vec![FufInput::Scalar(0.0), FufInput::Scalar(0.0)],
                 outputs: vec![vec![]],
@@ -164,13 +164,13 @@ mod tests {
         let mut fuf = Fuf {
             nodes: vec![
                 FufNode {
-                    id: TileId(0),
+                    id: TileId::new(0),
                     op: OpKind::QuickGelu,
                     inputs: vec![reads(ExternKind::Pixels)],
                     outputs: vec![pixels_shape.clone()],
                 },
                 FufNode {
-                    id: TileId(1),
+                    id: TileId::new(1),
                     op: OpKind::GeluErf,
                     inputs: vec![reads(ExternKind::Pixels)],
                     outputs: vec![pixels_shape],
@@ -212,7 +212,7 @@ mod tests {
         let q_shape = vec![bound("num_tokens"), bound("h_d")];
         let mut fuf = Fuf {
             nodes: vec![FufNode {
-                id: TileId(0),
+                id: TileId::new(0),
                 op: OpKind::VarlenAttention,
                 inputs: vec![
                     reads(ExternKind::Pixels),
@@ -264,7 +264,7 @@ mod tests {
     fn materialize_rows_gives_each_source_its_own_tile() {
         let mut fuf = Fuf {
             nodes: vec![FufNode {
-                id: TileId(0),
+                id: TileId::new(0),
                 op: OpKind::Add,
                 inputs: vec![
                     reads(ExternKind::TargetHidden),

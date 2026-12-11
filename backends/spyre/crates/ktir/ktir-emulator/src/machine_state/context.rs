@@ -235,7 +235,7 @@ impl CoreContext {
     /// this is a direct write; a write made inside a region records the previous
     /// slot on the undo `trail` for `pop_scope`.
     pub fn set_value(&mut self, v: Ssa, value: Value) {
-        self.ensure_slot(v.0);
+        self.ensure_slot(v.get());
         let i = v.slot();
         // Inside a region, save the pre-region value ONCE (first write this scope)
         // so `pop_scope` can restore it; later overwrites just replace the slot.
@@ -251,7 +251,7 @@ impl CoreContext {
     pub fn get_value(&self, v: Ssa) -> Result<&Value, String> {
         match self.slots.get(v.slot()).and_then(Option::as_ref) {
             Some(val) => Ok(val),
-            None => Err(format!("undefined SSA value: %{}", v.0)),
+            None => Err(format!("undefined SSA value: %{}", v.get())),
         }
     }
 
@@ -334,7 +334,7 @@ impl CoreContext {
                 used,
                 size_bytes,
                 capacity,
-                v.0,
+                v.get(),
                 self.lx_charge_listing()
             ));
         }
@@ -343,7 +343,7 @@ impl CoreContext {
             lx.used += size_bytes;
             lx.peak_used = lx.peak_used.max(lx.used);
         }
-        self.ensure_slot(v.0);
+        self.ensure_slot(v.get());
         // Release whatever this id was previously charged with (alias-aware) and
         // record this as a fresh, ptr-less charge so untrack frees it directly.
         self.untrack_lx_id(v);
@@ -375,7 +375,7 @@ impl CoreContext {
             }
             return r;
         }
-        self.ensure_slot(v.0);
+        self.ensure_slot(v.get());
         // Re-binding the same value: release its previous charge first.
         self.untrack_lx_id(v);
         let ptr = tile.data_ptr();
@@ -395,7 +395,7 @@ impl CoreContext {
                     used,
                     bytes,
                     capacity,
-                    v.0,
+                    v.get(),
                     tile.shape,
                     self.lx_charge_listing()
                 ));
@@ -710,7 +710,7 @@ mod tests {
     #[test]
     fn scopes_shadow_and_resolve_outward() {
         let mut c = ctx();
-        let (a, b) = (Ssa(0), Ssa(1));
+        let (a, b) = (Ssa::new(0), Ssa::new(1));
         c.set_value(a, Value::Index(1));
         c.push_scope();
         c.set_value(b, Value::Index(2));
@@ -724,7 +724,7 @@ mod tests {
     #[test]
     fn lx_tracking_and_watermark_rewind() {
         let mut c = ctx();
-        let (t, inner) = (Ssa(0), Ssa(1));
+        let (t, inner) = (Ssa::new(0), Ssa::new(1));
         c.track_lx(t, 256).unwrap();
         assert_eq!(c.lx.borrow().used, 256);
         c.push_scope();
@@ -739,7 +739,7 @@ mod tests {
     fn lx_overflow_is_an_error() {
         let mut c = ctx();
         let cap = c.lx.borrow().capacity;
-        assert!(c.track_lx(Ssa(0), cap + 1).is_err());
+        assert!(c.track_lx(Ssa::new(0), cap + 1).is_err());
     }
 
     // The capacity refusal carries the live-charge ledger: alias-deduped
@@ -765,9 +765,9 @@ mod tests {
         );
         // %0 and %1 alias the big allocation (charged once, refcount 2); %2
         // holds the small one. Live total: 3/4 of capacity.
-        c.track_lx_tile(Ssa(0), &big).unwrap();
-        c.track_lx_tile(Ssa(1), &big).unwrap();
-        c.track_lx_tile(Ssa(2), &small).unwrap();
+        c.track_lx_tile(Ssa::new(0), &big).unwrap();
+        c.track_lx_tile(Ssa::new(1), &big).unwrap();
+        c.track_lx_tile(Ssa::new(2), &small).unwrap();
         assert_eq!(c.lx.borrow().used, cap / 2 + cap / 4);
         // A fresh half-capacity allocation cannot fit — the refusal must name
         // the live charges, big before small, alias ids together.
@@ -777,7 +777,7 @@ mod tests {
             vec![cap as usize / 8],
         );
         let err = c
-            .track_lx_tile(Ssa(3), &next)
+            .track_lx_tile(Ssa::new(3), &next)
             .expect_err("3/4 + 1/2 of capacity overflows");
         let text = err.to_string();
         assert!(text.contains("LX capacity exceeded"), "{text}");
@@ -817,7 +817,7 @@ mod tests {
     #[test]
     fn loop_rebind_within_one_scope_is_bounded_and_pops_clean() {
         let mut c = ctx();
-        let acc = Ssa(0);
+        let acc = Ssa::new(0);
         c.set_value(acc, Value::Index(0)); // outer (function-scope) binding
         c.push_scope();
         for i in 1..=100 {
@@ -834,7 +834,7 @@ mod tests {
     #[test]
     fn region_local_vanishes_and_nesting_unwinds() {
         let mut c = ctx();
-        let (x, y) = (Ssa(0), Ssa(1));
+        let (x, y) = (Ssa::new(0), Ssa::new(1));
         c.push_scope();
         c.set_value(x, Value::Index(1));
         c.push_scope();
@@ -852,7 +852,7 @@ mod tests {
     fn forget_evicts_tiles_keeps_pointers() {
         use crate::tile::Tile;
         let mut c = ctx();
-        let (t, p) = (Ssa(0), Ssa(1));
+        let (t, p) = (Ssa::new(0), Ssa::new(1));
         c.set_value(
             t,
             Value::Tile(Tile::compute(vec![1.0], DType::F32, vec![1])),

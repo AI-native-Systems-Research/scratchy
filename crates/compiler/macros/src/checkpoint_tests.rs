@@ -268,7 +268,7 @@ fn names_of(c: &Checked, id: WeightId) -> Vec<String> {
     std::iter::once(None)
         .chain(indices(&c.header).into_iter().map(Some))
         .flat_map(|ix| {
-            let index = ix.map(scratchy_tensors::compiler_ids::UnrollIndex);
+            let index = ix.map(scratchy_tensors::compiler_ids::UnrollIndex::new);
             let prefix = crate::codegen::safetensors_prefix(naming, &c.model.arch, id, index);
             match raw || path.ends_with("bias") {
                 true => vec![respell(prefix)],

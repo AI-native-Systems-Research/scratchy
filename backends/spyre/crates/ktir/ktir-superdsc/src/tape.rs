@@ -40,13 +40,37 @@ pub const PROGRAMS_PER_CHUNK: usize = 256;
 
 /// A program's place on the tape: its index among every distinct program, in first-met order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ProgramIx(pub u32);
+pub struct ProgramIx(u32);
+
+impl ProgramIx {
+    /// The program at index `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its index.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// A program's descriptor on the tape: the place of its [`Dsc`](crate::wire::Dsc) among the
 /// distinct descriptors the tape's programs hold, in first-met order. Programs that differ only in
 /// their descriptor's name, its bases or their chunk explorer setting share one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DscIx(pub u32);
+pub struct DscIx(u32);
+
+impl DscIx {
+    /// The descriptor at index `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its index.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// One shard of the tape: its programs, in arrays of [`PROGRAMS_PER_CHUNK`], with each program's
 /// [`DscIx`] in the programs' order, and its launch groups.

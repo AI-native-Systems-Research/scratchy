@@ -299,7 +299,7 @@ impl Repo<'_> {
             // One budget per file, spanning its probe and all its ranges.
             budget: fetch::RetryBudget::new(self.client.retries),
             permits: &self.client.permits,
-            flow: limit::Flow(self.client.flows.fetch_add(1, Ordering::Relaxed)),
+            flow: limit::Flow::new(self.client.flows.fetch_add(1, Ordering::Relaxed)),
         };
 
         let dir = cache::repo_dir(&self.client.root, &self.repo_id);

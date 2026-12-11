@@ -66,7 +66,7 @@ pub struct GdnRuntimeConfig {
 impl GdnRuntimeConfig {
     /// A slot's checkpoints: the model's drafts.
     pub fn checkpoint_rows(&self) -> crate::pool::CheckpointRows {
-        crate::pool::CheckpointRows(self.spec_drafts)
+        crate::pool::CheckpointRows::new(self.spec_drafts)
     }
 
     /// Number of GDN (linear-attention) layers.

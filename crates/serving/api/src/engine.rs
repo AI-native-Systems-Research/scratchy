@@ -273,7 +273,19 @@ struct Choice {
 /// Which of a request's prompts a choice answers: its position in a completion request's prompt
 /// list (0 for chat, which has one). Its own type, so it cannot be swapped for a choice index.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct PromptIndex(pub u32);
+pub struct PromptIndex(u32);
+
+impl PromptIndex {
+    /// The prompt at position `v` of the request.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its position in the request.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// Token counts for one request, carried on every [`StreamDelta`].
 ///
@@ -993,7 +1005,7 @@ impl AsyncEngine {
                 detokenizer,
                 Choice {
                     index: i as u32,
-                    prompt: PromptIndex(0),
+                    prompt: PromptIndex::new(0),
                 },
                 None, // no streaming tool parser for non-streaming requests
                 ToolCallStream::default(),
@@ -1316,7 +1328,7 @@ impl AsyncEngine {
                 detokenizer,
                 Choice {
                     index: i as u32,
-                    prompt: PromptIndex(0),
+                    prompt: PromptIndex::new(0),
                 },
                 tool_state,
                 ToolCallStream::new(forced_tool.clone(), limit),
@@ -1425,7 +1437,7 @@ impl AsyncEngine {
                     detokenizer,
                     Choice {
                         index: choice_index,
-                        prompt: PromptIndex(p_idx as u32),
+                        prompt: PromptIndex::new(p_idx as u32),
                     },
                     None, // no tool parsing for completions
                     ToolCallStream::default(),
@@ -1615,7 +1627,7 @@ impl AsyncEngine {
                     detokenizer,
                     Choice {
                         index: choice_index,
-                        prompt: PromptIndex(p_idx as u32),
+                        prompt: PromptIndex::new(p_idx as u32),
                     },
                     None, // no tool parsing for completions
                     ToolCallStream::default(),
@@ -6171,7 +6183,7 @@ mod tests {
             let prompt = delta.index / 2;
             assert_eq!(
                 delta.usage.prompt,
-                PromptIndex(prompt),
+                PromptIndex::new(prompt),
                 "choice {}",
                 delta.index
             );

@@ -36,17 +36,17 @@
 //! fourteen `Linalg*` variants and zero `Tt*`. Triton cannot leak downstream even by
 //! accident. See [`crate::consumer`].
 //!
-//! # THE BROADCAST SHAPE IS A V1 CONSTRAINT, AND V1 IS NOT OUR PATH ANY MORE
+//! # THE BROADCAST SHAPE IS A V1 CONSTRAINT, AND V1 IS NOT OUR PATH
 //!
 //! `tt.broadcast` becomes a `linalg.generic` with a **yield-only body**, not the named
 //! `linalg.broadcast`, even though `ktir_core`'s enum has a `LinalgBroadcast` variant and
-//! the named form is obviously tidier. This used to be recorded here as "not a choice --
-//! do not improve it", on the strength of V1's legality check
-//! (`KTIRLegalityCheckPass::isLegalGenericBodyOp`), which ACCEPTS the generic and REJECTS
-//! the named op as an unsupported compute op. Probe p07.
+//! the named form is obviously tidier. V1's legality check
+//! (`KTIRLegalityCheckPass::isLegalGenericBodyOp`) ACCEPTS the generic and REJECTS
+//! the named op as an unsupported compute op (probe p07), which would make the shape
+//! "not a choice -- do not improve it".
 //!
-//! **That reason no longer applies to this pass.** V1's scheduler is routed around, so its
-//! legality check is not a gate we pass through. Two facts now point the other way: their
+//! **That reason does not apply to this pass.** V1's scheduler is routed around, so its
+//! legality check is not a gate we pass through. Two facts point the other way: their
 //! type names `LinalgBroadcast`, and their own producer uses it at exactly the place a
 //! reduction result has to reach the lanes again.
 //!
@@ -393,7 +393,7 @@ fn convert_splat_of_argument(module: &mut Module, _index: &DefIndex, path: &OpPa
              interior value has no contract on this path -- the scheduler does not \
              register `tt.splat`, and rewriting it as `tensor.splat` would silently \
              claim the value is a launch binding",
-            operand.0
+            operand.get()
         )));
     }
     let mut rewritten = Op::new(OpKind::TensorSplat).with_operands([operand]);
@@ -480,7 +480,7 @@ fn expand_splat_of_scalar_argument(module: &mut Module) -> Result<()> {
                         refuse(format!(
                             "a `tensor.splat` of argument {} states no element type, so the \
                                      width of the buffer the launch must bind is unknown",
-                            operand.0
+                            operand.get()
                         ))
                     })?;
                 match out.iter_mut().find(|(s, _)| s == &operand) {
@@ -490,7 +490,9 @@ fn expand_splat_of_scalar_argument(module: &mut Module) -> Result<()> {
                                 "argument {} is splatted at two different element types ({:?} \
                                          and {:?}); one parameter is one buffer, so its width cannot be \
                                          stated twice",
-                                operand.0, *d, elem
+                                operand.get(),
+                                *d,
+                                elem
                             )));
                         }
                     }
@@ -615,7 +617,7 @@ fn expand_splat_of_scalar_argument(module: &mut Module) -> Result<()> {
             return Err(refuse(format!(
                 "argument {} was collected as splatted but no `tensor.splat` names it — an \
                  internal inconsistency between the collection walk and this splice",
-                arg.0
+                arg.get()
             )));
         }
         let chain = [zero_r, zero_c, view_op, tile_op, load_op];
@@ -2714,7 +2716,7 @@ fn fold_splat_seeds(module: &mut Module) {
             // foldable op is skipped by the collect below returning empty.
             let mut seen: HashSet<Vec<(usize, usize)>> = HashSet::new();
             for path in &paths {
-                let key = path.0[..path.0.len() - 1].to_vec();
+                let key = path.get()[..path.get().len() - 1].to_vec();
                 if !seen.insert(key.clone()) {
                     continue;
                 }
@@ -2938,8 +2940,8 @@ fn apply_splat_folds(module: &mut Module, path: &OpPath, folds: Vec<(usize, Fold
         // batch -- but the batch was collected in one snapshot and applied in reverse,
         // so index `i` is the index the collect saw for every op still ahead of it in
         // the block. Re-resolve the op by its RESULT rather than trusting the index.
-        let target = OpPath({
-            let mut full = path.0.clone();
+        let target = OpPath::new({
+            let mut full = path.get().clone();
             full.last_mut().expect("nonempty").1 = i;
             full
         });
@@ -3036,9 +3038,9 @@ fn apply_splat_folds(module: &mut Module, path: &OpPath, folds: Vec<(usize, Fold
 
 /// The first result of the op at `path`'s block index `i`, for Forward-chain resolution.
 fn res_at(module: &Module, path: &OpPath, i: usize) -> Ssa {
-    let mut full = path.0.clone();
+    let mut full = path.get().clone();
     full.last_mut().expect("nonempty").1 = i;
-    walk::at(module, &OpPath(full))
+    walk::at(module, &OpPath::new(full))
         .and_then(|o| o.results.first().copied())
         .expect("collected against this index")
 }
@@ -3358,10 +3360,9 @@ fn verify_only_scheduler_dialects(module: &Module) -> Result<()> {
 /// The pipeline is `triton -> ttir -> KTDP -> KTIR -> SuperDSC`, five stages each of which is its
 /// own thing, all named by IBM (`lib/Dialect/KTDP`, `lib/Dialect/KTDF`). This is the third arrow.
 ///
-/// It used to be two calls: [`run`], which rewrote the KTDP module in place, and a top-level
-/// `handoff` module that then mapped that module into `ktir_core`. That made the tree look like it
-/// held TWO FORMS OF KTIR with a converter between them, and I described it that way for a long
-/// time. It never did: the in-place form is the KTDP IR (`ktdp.*` ops mid-conversion, exactly what
+/// Not two calls — [`run`] rewriting the KTDP module in place, then a separate converter mapping
+/// that module into `ktir_core` — because that makes the tree look like it holds TWO FORMS OF KTIR
+/// with a converter between them. It does not: the in-place form is the KTDP IR (`ktdp.*` ops mid-conversion, exactly what
 /// the C++'s own `make_ktir` goldens contain at this point) and the emitted form is KTIR. One
 /// stage, one output type.
 ///

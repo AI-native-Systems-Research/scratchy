@@ -97,14 +97,38 @@ impl Input<'_> {
 /// buffers hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvPoolConfig {
-    pub num_blocks: u32,
+    num_blocks: u32,
+}
+
+impl KvPoolConfig {
+    /// The pool of `num_blocks` blocks a layer.
+    pub const fn new(num_blocks: u32) -> Self {
+        Self { num_blocks }
+    }
+
+    /// Its blocks a layer.
+    pub const fn get(self) -> u32 {
+        self.num_blocks
+    }
 }
 
 /// The GDN state pool a worker allocates when its tapes have Gated-DeltaNet layers: how many
 /// sequences' state each layer holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdnPoolConfig {
-    pub num_slots: u32,
+    num_slots: u32,
+}
+
+impl GdnPoolConfig {
+    /// The pool of `num_slots` sequences a layer.
+    pub const fn new(num_slots: u32) -> Self {
+        Self { num_slots }
+    }
+
+    /// Its sequences a layer.
+    pub const fn get(self) -> u32 {
+        self.num_slots
+    }
 }
 
 /// One forward's GDN sequence: its state's `slot` in the pool, its `q_len` real rows, and whether
@@ -469,7 +493,8 @@ impl fmt::Display for ForwardError {
             Self::SpanOutsideArena { span, arena_bytes } => write!(
                 f,
                 "the span of {} bytes at {} reaches past the {arena_bytes}-byte arena",
-                span.bytes, span.offset.0
+                span.bytes,
+                span.offset.get()
             ),
             Self::Launch { step, error } => write!(f, "step {step} did not launch: {error}"),
             Self::NotLaunched { step, op } => {
@@ -1382,7 +1407,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         }
         if span
             .offset
-            .0
+            .get()
             .checked_add(span.bytes)
             .is_none_or(|end| end > self.arena.bytes())
         {
@@ -1525,7 +1550,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         greedy: Option<&Greedy>,
     ) -> Result<(), (usize, KernelError)> {
         Self::play(stream, arena, weights, pools, tape)?;
-        let (Some(GreedyArgmax { width: vocab }), Some(g)) = (tape.greedy, greedy) else {
+        let (Some(vocab), Some(g)) = (tape.greedy.map(GreedyArgmax::get), greedy) else {
             return Ok(());
         };
         // SAFETY: the result span lies inside the tape's arena (`new` validated it) and holds
@@ -1594,7 +1619,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                             kernels::gemv_fp8_residual(
                                 (slot(a).cast_const(), b, slot(c)),
                                 partials,
-                                (n, k, split.splits),
+                                (n, k, split.get()),
                                 residual.map_or(std::ptr::null(), |r| slot(r).cast_const()),
                                 stream.0,
                             )
@@ -1756,7 +1781,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     CudaStep::GemmCol64(GemmBf16 {
                         a, b, c, m, n, k, ..
                     }) => {
-                        let b = weights[b.0 as usize].ptr();
+                        let b = weights[b.get() as usize].ptr();
                         // SAFETY: as above, for `a` (`m*k`), `b` (`n*k`) and `c` (`m*n`).
                         unsafe {
                             kernels::gemm_col64_bf16_abt(slot(a), b, slot(c), (m, n, k), stream.0)
@@ -1767,7 +1792,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                         out,
                         rows,
                         cols,
-                        scale_bits,
+                        scale,
                     }) => {
                         // SAFETY: as above, for `x` and `out` (`rows*cols` each).
                         unsafe {
@@ -1775,7 +1800,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                                 slot(x),
                                 slot(out),
                                 (rows, cols),
-                                f32::from_bits(scale_bits),
+                                scale.get(),
                                 stream.0,
                             )
                         }
@@ -1787,7 +1812,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                         rows,
                         cols,
                     }) => {
-                        let w = weights[scale.0 as usize].ptr();
+                        let w = weights[scale.get() as usize].ptr();
                         // SAFETY: as above, for `x` and `out` (`rows*cols` each) and `scale` (one
                         // bf16).
                         unsafe {
@@ -1799,7 +1824,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                         out,
                         rows,
                         cols,
-                        cap_bits,
+                        cap,
                     }) => {
                         // SAFETY: as above, for `x` and `out` (`rows*cols` each).
                         unsafe {
@@ -1807,7 +1832,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                                 slot(x),
                                 slot(out),
                                 (rows, cols),
-                                f32::from_bits(cap_bits),
+                                cap.get(),
                                 stream.0,
                             )
                         }
@@ -1833,7 +1858,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                         y,
                         rows,
                         cols,
-                        eps_bits,
+                        eps,
                     }) => {
                         // SAFETY: as above, for `x` and `y` (`rows*cols` each).
                         unsafe {
@@ -1841,7 +1866,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                                 slot(x),
                                 slot(y),
                                 (rows, cols),
-                                f32::from_bits(eps_bits),
+                                eps.get(),
                                 stream.0,
                             )
                         }
@@ -1872,7 +1897,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                         hidden,
                         vocab,
                     }) => {
-                        let table = weights[table.0 as usize].ptr();
+                        let table = weights[table.get() as usize].ptr();
                         // SAFETY: as above, for `tokens` (`rows` u32, the token ids uploaded above,
                         // every one below `vocab`), `table` (`vocab*hidden`) and `out`
                         // (`rows*hidden`).
@@ -1889,14 +1914,14 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     CudaStep::Gemm(GemmBf16 {
                         a, b, c, m, n, k, ..
                     }) => {
-                        let b = weights[b.0 as usize].ptr();
+                        let b = weights[b.get() as usize].ptr();
                         // SAFETY: as above, for `a` (`m*k`), `b` (`n*k`) and `c` (`m*n`).
                         unsafe { kernels::gemm_bf16_abt(slot(a), b, slot(c), m, n, k, stream.0) }
                     }
                     CudaStep::GemmNarrow(GemmBf16 {
                         a, b, c, m, n, k, ..
                     }) => {
-                        let b = weights[b.0 as usize].ptr();
+                        let b = weights[b.get() as usize].ptr();
                         // SAFETY: as above, for `a` (`m*k`), `b` (`n*k`) and `c` (`m*n`).
                         unsafe {
                             kernels::gemm_narrow_bf16_abt(slot(a), b, slot(c), (m, n, k), stream.0)
@@ -1915,8 +1940,8 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                             },
                         split,
                     }) => {
-                        let b = weights[b.0 as usize].ptr();
-                        let splits = split.splits;
+                        let b = weights[b.get() as usize].ptr();
+                        let splits = split.get();
                         // SAFETY: as above, for `a` (`k`, its `m` is 1: `validate`), `b` (`n*k`) and
                         // `c` (`n`); the scratch is the tape's GEMV scratch, at least this step's
                         // partials' bytes, which no other step touches (`validate`).
@@ -1947,7 +1972,13 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     CudaStep::GemmGroup(g) => {
                         let members: Vec<(*const c_void, *mut c_void, u32)> = (g.members().iter())
                             .flatten()
-                            .map(|m| (weights[m.b.0 as usize].ptr().cast_const(), slot(m.c), m.n))
+                            .map(|m| {
+                                (
+                                    weights[m.b.get() as usize].ptr().cast_const(),
+                                    slot(m.c),
+                                    m.n,
+                                )
+                            })
                             .collect();
                         // SAFETY: as above, for `a` (`m*k`) and each member's `b` (`n*k`) and `c`
                         // (`m*n`), which overlap neither `a` nor each other (`validate`).
@@ -1958,7 +1989,13 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     CudaStep::GemmNarrowGroup(g) => {
                         let members: Vec<(*const c_void, *mut c_void, u32)> = (g.members().iter())
                             .flatten()
-                            .map(|m| (weights[m.b.0 as usize].ptr().cast_const(), slot(m.c), m.n))
+                            .map(|m| {
+                                (
+                                    weights[m.b.get() as usize].ptr().cast_const(),
+                                    slot(m.c),
+                                    m.n,
+                                )
+                            })
                             .collect();
                         // SAFETY: as the `GemmGroup` arm's.
                         unsafe {
@@ -1976,7 +2013,11 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                             .collect();
                         let members: Vec<(*const c_void, *mut c_void, u32)> = (present.iter())
                             .map(|(_, m)| {
-                                (weights[m.b.0 as usize].ptr().cast_const(), slot(m.c), m.n)
+                                (
+                                    weights[m.b.get() as usize].ptr().cast_const(),
+                                    slot(m.c),
+                                    m.n,
+                                )
                             })
                             .collect();
                         let splits = Self::member_splits(&gw, &present);
@@ -2017,7 +2058,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     }) => {
                         // The router is the bundle's first tensor, at byte 0 (`moe_bundle`), or Gemma's
                         // own projection, whole (`MoeWeight::router_bytes`).
-                        let b = weights[bundle.0 as usize].ptr();
+                        let b = weights[bundle.get() as usize].ptr();
                         // SAFETY: as above, for `x` (`m*hidden`), the router (`experts*hidden`, the
                         // weight's first bytes) and `logits` (`m*experts`).
                         unsafe {
@@ -2034,7 +2075,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                                 MatmulKernel::Gemv(split) => kernels::gemv_split_bf16_abt(
                                     (slot(x), b, slot(logits)),
                                     partials,
-                                    (experts, hidden, split.splits),
+                                    (experts, hidden, split.get()),
                                     stream.0,
                                 ),
                                 // Gemma's 128-expert router at m ≥ 2, its own projection.
@@ -2069,17 +2110,17 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                             )
                         },
                         RouteProgram::TopKScaledSoftmax {
-                            scale_bits,
+                            scale,
                             expert_scale,
                         } => {
-                            let pes = weights[expert_scale.0 as usize].ptr();
+                            let pes = weights[expert_scale.get() as usize].ptr();
                             // SAFETY: as above, and `expert_scale` (`experts`).
                             unsafe {
                                 kernels::moe_route_topk_scaled_softmax_bf16(
                                     (slot(logits), pes),
                                     (slot(topk_idx), slot(scores)),
                                     (m, experts, top_k),
-                                    f32::from_bits(scale_bits),
+                                    scale.get(),
                                     stream.0,
                                 )
                             }
@@ -2116,8 +2157,8 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     }
                     CudaStep::GateUpAct(g) => {
                         let (gate, up) = (
-                            weights[g.gate.b.0 as usize].ptr(),
-                            weights[g.up.b.0 as usize].ptr(),
+                            weights[g.gate.b.get() as usize].ptr(),
+                            weights[g.up.b.get() as usize].ptr(),
                         );
                         let (GemmBf16 { a, m, n, k, .. }, act) = (g.gate, g.act.code());
                         // SAFETY: as above, for `a` (`m*k`), `gate` and `up` (`n*k` each) and `out`
@@ -2128,7 +2169,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                                 GateUpKernel::Gemv(split) => kernels::gate_up_gemv_bf16(
                                     (slot(a), gate, up),
                                     (slot(g.out), partials),
-                                    (n, k, split.splits),
+                                    (n, k, split.get()),
                                     act,
                                     stream.0,
                                 ),
@@ -2139,7 +2180,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                                         Self::fp8_weight(weights, g.up.b, n, k),
                                     ),
                                     (slot(g.out), partials),
-                                    (n, k, split.splits),
+                                    (n, k, split.get()),
                                     act,
                                     stream.0,
                                 ),
@@ -2253,7 +2294,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                             ..
                         },
                     ) => {
-                        let gain = weights[gain.0 as usize].ptr();
+                        let gain = weights[gain.get() as usize].ptr();
                         // SAFETY: as above, for `x` and `y` (`rows*cols`) and `gain` (`cols`).
                         unsafe {
                             kernels::rms_norm_bf16(
@@ -2273,7 +2314,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     }
                     CudaStep::AddRmsNorm(f) => {
                         let n = f.norm;
-                        let gain = weights[n.gain.0 as usize].ptr();
+                        let gain = weights[n.gain.get() as usize].ptr();
                         // SAFETY: as above, for `a`, `b`, `sum` and `y` (`rows*cols` each) and `gain`
                         // (`cols`); `sum` and `y` overlap neither each other nor an input (`validate`).
                         unsafe {
@@ -2300,7 +2341,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                         )
                     }
                     CudaStep::NormAdd(NormAddBf16 { norm: n, residual }) => {
-                        let gain = weights[n.gain.0 as usize].ptr();
+                        let gain = weights[n.gain.get() as usize].ptr();
                         // SAFETY: as above, for `x`, `residual` and `y` (`rows*cols` each) and `gain`
                         // (`cols`).
                         unsafe {
@@ -2452,8 +2493,8 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                         if let Some(q) = q {
                             let norms = norms.map(|n| {
                                 (
-                                    weights[n.q_gain.0 as usize].ptr().cast_const(),
-                                    weights[n.k_gain.0 as usize].ptr().cast_const(),
+                                    weights[n.q_gain.get() as usize].ptr().cast_const(),
+                                    weights[n.k_gain.get() as usize].ptr().cast_const(),
                                     n.eps(),
                                 )
                             });
@@ -2830,7 +2871,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             convention,
             ..
         } = norm;
-        let gain = weights[gain.0 as usize].ptr().cast_const();
+        let gain = weights[gain.get() as usize].ptr().cast_const();
         let other = other.map_or(std::ptr::null(), |o| slot(o).cast_const());
         let sum = sum.map_or(std::ptr::null_mut(), &slot);
         let quant = quant.map(|q| {
@@ -2871,7 +2912,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 kernel: g.conv_kernel,
             });
         };
-        let w = weights[g.bundle.0 as usize].ptr();
+        let w = weights[g.bundle.get() as usize].ptr();
         let wat = |off: u64| {
             let off = usize::try_from(off).expect("a bundle offset fits the host's usize");
             w.wrapping_byte_add(off).cast_const()
@@ -2913,7 +2954,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     /// The stored K split of each of a GEMV group's present members (`present`, in member order).
     fn member_splits(g: &GemvGroupBf16, present: &[(usize, GroupMember)]) -> Vec<u32> {
         (present.iter())
-            .map(|&(i, _)| g.splits()[i].map_or(1, |s| s.splits))
+            .map(|&(i, _)| g.splits()[i].map_or(1, |s| s.get()))
             .collect()
     }
 
@@ -2937,8 +2978,8 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 kernel: g.conv_kernel,
             });
         };
-        let at = |base: ArenaOffset, off: u64| slot(ArenaOffset(base.0 + off));
-        let w = weights[g.bundle.0 as usize].ptr();
+        let at = |base: ArenaOffset, off: u64| slot(ArenaOffset::new(base.get() + off));
+        let w = weights[g.bundle.get() as usize].ptr();
         let wat = |off: u64| {
             let off = usize::try_from(off).expect("a bundle offset fits the host's usize");
             w.wrapping_byte_add(off).cast_const()
@@ -3096,7 +3137,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         let row_bytes = u64::from(k).checked_mul(CUDA_ACT_BYTES)?;
         let rows = u32::try_from(stride.checked_div(row_bytes)?).ok()?;
         let part = usize::try_from(part).ok()?;
-        let b = weights[bundle.0 as usize].ptr().wrapping_byte_add(part);
+        let b = weights[bundle.get() as usize].ptr().wrapping_byte_add(part);
         Some((b.cast_const(), rows))
     }
 
@@ -3125,7 +3166,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             ),
             ExpertProjection::Down => (l.experts.down, l.down_scale, hidden),
         };
-        let w = weights[bundle.0 as usize].ptr();
+        let w = weights[bundle.get() as usize].ptr();
         let at = |o: u64| Some(w.wrapping_byte_add(usize::try_from(o).ok()?).cast_const());
         Some(((at(part)?, at(scale)?), rows))
     }
@@ -3410,7 +3451,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         stream: &Stream,
     ) -> Result<(), KernelError> {
         let (n, k) = g.n_k();
-        let splits = split.splits;
+        let splits = split.get();
         if matches!(g.weight, MoeWeight::Fp8Bundle | MoeWeight::Fp8Own) {
             let Some((b, expert_rows)) = Self::fp8_expert_slab(
                 weights,
@@ -3479,7 +3520,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             kernel: "expert_gate_up_gemv_bf16",
             dims: [pairs, n, k, 0],
         };
-        let splits = split.splits;
+        let splits = split.get();
         if matches!(g.gate.weight, MoeWeight::Fp8Bundle | MoeWeight::Fp8Own) {
             let slab = |e: &ExpertGemvBf16| {
                 Self::fp8_expert_slab(
@@ -3572,14 +3613,14 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         .expect("`validate` checked the quant scratch's extent");
         (
             slot(q).cast_const(),
-            slot(ArenaOffset(q.0 + at)).cast_const(),
+            slot(ArenaOffset::new(q.get() + at)).cast_const(),
         )
     }
 
     /// Weight `b`'s fp8 buffer as an operand: its `[n, k]` e4m3 bytes, then its `[n]` f32 scales
     /// (`step::fp8_weight`).
     fn fp8_weight(weights: &[DeviceBuffer], b: WeightIx, n: u32, k: u32) -> kernels::Fp8Operand {
-        let w = weights[b.0 as usize].ptr();
+        let w = weights[b.get() as usize].ptr();
         let at = fp8_weight(n, k).expect("`validate` checked the weight's extent");
         (
             w.cast_const(),
@@ -3588,7 +3629,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     }
 
     fn slot_of(arena: &DeviceBuffer, offset: ArenaOffset) -> *mut c_void {
-        let offset = usize::try_from(offset.0).expect("an arena offset fits the host's usize");
+        let offset = usize::try_from(offset.get()).expect("an arena offset fits the host's usize");
         arena.ptr().wrapping_byte_add(offset)
     }
 }

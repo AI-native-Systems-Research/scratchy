@@ -57,7 +57,7 @@ fn lower(
     reduce("attn_bmax_g0", kind, Df::Fp16, &[data, out], &mut sym, None).unwrap_or_else(|e| {
         panic!(
             "{kind:?} [{rows}, {cols}]: the door must lower it: {}",
-            e.message
+            e.get()
         )
     })
 }

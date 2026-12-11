@@ -3985,7 +3985,7 @@ mod tests {
             storage_format_for_weight(&program, &fuf, id, layer, &head)
         };
         let affine = |bits| StorageFormat::Mlx(scratchy_tensors::Codes::affine(bits, 64).unwrap());
-        let layer = Some(crate::classified::UnrollIndex(0));
+        let layer = Some(crate::classified::UnrollIndex::new(0));
         assert_eq!(stored(&["self_attn", "q_a_proj"], layer), affine(4));
         assert_eq!(stored(&["self_attn", "embed_q"], layer), affine(4));
         assert_eq!(stored(&["eh_proj"], None), affine(4));

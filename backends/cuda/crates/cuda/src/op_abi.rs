@@ -59,13 +59,13 @@ pub fn cuda_colour_rule<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> ColourRule
     const FRESH: ColourRule = ColourRule::FRESH;
     match op {
         // Metadata-only view over operand 0 — no kernel runs.
-        L::Reshape { .. } => FRESH.output(A::Operand(OperandIx(0))),
+        L::Reshape { .. } => FRESH.output(A::Operand(OperandIx::new(0))),
         // Two-output ops bind a SECOND buffer (VisionRope's k', GateSplit's gate). A fact about the
         // op, not the kernel: without it the second buffer gets no colour.
         L::GateSplit { .. } | L::VisionRope => FRESH.reads_across().two_outputs(),
         // The soft-cap writes over operand 0: `pointwise_bf16.cu` allows `out == x` exactly (each
         // element is read and written by the same thread). Metal's row, with pointwise reads.
-        L::TanhSoftCap { .. } => FRESH.output(A::Operand(OperandIx(0))),
+        L::TanhSoftCap { .. } => FRESH.output(A::Operand(OperandIx::new(0))),
         // A fresh buffer, its inputs live through the step: an output never shares a colour with
         // one of its own inputs, whatever the kernel does.
         L::MatmulTile { .. }
@@ -119,9 +119,9 @@ pub fn cuda_colour_rule<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> ColourRule
         // The sampled rows move in place (FP8 S8 F2), Metal's rows: the gather over the result
         // matmul's input, the scatter over its output, and the all-rows matmul writes the output
         // it takes over.
-        L::SampleRowsGather => FRESH.output(A::Operand(OperandIx(0))).pinned_on(0),
-        L::SampleRowsScatter => FRESH.output(A::Operand(OperandIx(0))),
-        L::AllRowsMatmul => FRESH.output(A::Operand(OperandIx(1))),
+        L::SampleRowsGather => FRESH.output(A::Operand(OperandIx::new(0))).pinned_on(0),
+        L::SampleRowsScatter => FRESH.output(A::Operand(OperandIx::new(0))),
+        L::AllRowsMatmul => FRESH.output(A::Operand(OperandIx::new(1))),
         // Spyre's token draw, chained head and float8 KV quantize (the spyre bake's mints; CUDA
         // never lowers them): each writes its own fresh buffer, metal's row.
         L::Sample { .. }
@@ -139,7 +139,7 @@ pub fn cuda_colour_rule<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> ColourRule
         | L::DraftContextKv { .. }
         | L::DraftWindowStore
         | L::DraftWindowLoad
-        | L::DraftSelect => FRESH.output(A::Operand(OperandIx(0))),
+        | L::DraftSelect => FRESH.output(A::Operand(OperandIx::new(0))),
         // The routed half of a MoE block: in the MoE scratch ([`cuda_moe_write`]), not a colour.
         // Gemma's router norm is `[m, hidden]` bf16 like a colour, but only its router reads it,
         // so it lives in the scratch's router-norm region with the rest of the routing.
@@ -294,7 +294,7 @@ pub const CUDA_FUSIONS_ONE_ROW: FusionTable<CudaFusion> = FusionTable {
     // unit norm has one consumer, the append, and `NormedRope` can take it.
     counted: &[CountedOperands {
         kind: SubOpKind::AttnDecode,
-        before: OperandIx(1),
+        before: OperandIx::new(1),
     }],
     sweeps: &[
         CUDA_SWEEP_ONE_ROW_GROUPS,
@@ -479,7 +479,7 @@ pub fn cuda_moe_write<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> Option<CudaM
         L::RouteSoftmax | L::RouteArgsort => W::InFold,
         L::RouteTopK { .. } => W::Region(R::TopKIdx),
         L::RouteGatherScores => W::Region(R::Scores),
-        L::RouteRenorm | L::ExpertUnsort => W::OverOperand(OperandIx(0)),
+        L::RouteRenorm | L::ExpertUnsort => W::OverOperand(OperandIx::new(0)),
         L::ExpertSort { .. } => W::Region(R::SortedRows),
         L::ExpertMatmul { proj, .. } => W::Region(match proj {
             ExpertProj::Gate => R::Gate,
@@ -556,12 +556,13 @@ mod tests {
         let [
             CountedOperands {
                 kind: SubOpKind::AttnDecode,
-                before: OperandIx(1),
+                before,
             },
         ] = CUDA_FUSIONS_ONE_ROW.counted
         else {
             panic!("the one-row table's counted operands");
         };
+        assert_eq!(*before, OperandIx::new(1));
         assert_eq!(CUDA_SAMPLE_ROWS.weights, [GemmWeightKind::Dense]);
         // The one-row table has the residual epilogues' sweep, the rope sweep (FP8 S8 W4a, W4c) and
         // the experts' sweep; every other bucket's has the one sweep.
@@ -788,7 +789,7 @@ mod tests {
             (SubOp::RouteArgsort, Some(W::InFold)),
             (SubOp::RouteTopK { k }, Some(W::Region(R::TopKIdx))),
             (SubOp::RouteGatherScores, Some(W::Region(R::Scores))),
-            (SubOp::RouteRenorm, Some(W::OverOperand(OperandIx(0)))),
+            (SubOp::RouteRenorm, Some(W::OverOperand(OperandIx::new(0)))),
             (
                 SubOp::ExpertSort { experts, k, bundle },
                 Some(W::Region(R::SortedRows)),
@@ -802,11 +803,11 @@ mod tests {
                 },
                 Some(W::Region(R::Act)),
             ),
-            (SubOp::ExpertUnsort, Some(W::OverOperand(OperandIx(0)))),
+            (SubOp::ExpertUnsort, Some(W::OverOperand(OperandIx::new(0)))),
             (
                 SubOp::ExpertCombine {
                     hidden: 2048,
-                    shared: SharedExpertBound(None),
+                    shared: SharedExpertBound::new(None),
                 },
                 Some(W::Arena),
             ),
@@ -894,7 +895,7 @@ mod tests {
             (
                 SubOp::ExpertCombine {
                     hidden: 2048,
-                    shared: scratchy_subtile::subtile_ir::SharedExpertBound(None),
+                    shared: scratchy_subtile::subtile_ir::SharedExpertBound::new(None),
                 },
                 fresh_across(Outputs::One),
             ),
@@ -912,7 +913,7 @@ mod tests {
                     cols: 1024,
                 },
                 ColourRule {
-                    output: OutputAlias::Operand(OperandIx(0)),
+                    output: OutputAlias::Operand(OperandIx::new(0)),
                     reads: Reads::Pointwise,
                     outputs: Outputs::One,
                     residency: Residency::Arena,
@@ -958,7 +959,7 @@ mod tests {
             (
                 SubOp::TanhSoftCap { cap: 30.0 },
                 ColourRule {
-                    output: OutputAlias::Operand(OperandIx(0)),
+                    output: OutputAlias::Operand(OperandIx::new(0)),
                     ..ColourRule::FRESH
                 },
             ),

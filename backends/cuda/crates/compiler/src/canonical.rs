@@ -1574,8 +1574,8 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
             let (e, hidden) = embedded_hidden_source(&plan).map_err(CanonicalRefusal::Arena)?;
             let step = embed(
                 tokens.offset,
-                WeightIx(e as u32),
-                ArenaOffset(arena.offsets[0]),
+                WeightIx::new(e as u32),
+                ArenaOffset::new(arena.offsets[0]),
                 (hidden.rows.len(), hidden.cols.len(), vocab),
             )?;
             steps.insert(0, step);
@@ -1585,7 +1585,7 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
     };
     let kv = kv.map_err(CanonicalRefusal::KvCache)?;
     let span = |c: Colour| ArenaSpan {
-        offset: ArenaOffset(arena.offsets[c.index() as usize]),
+        offset: ArenaOffset::new(arena.offsets[c.index() as usize]),
         bytes: arena.bytes[c.index() as usize],
     };
     let result = span(plan.colouring.result());
@@ -1600,7 +1600,7 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
         .flat_map(|s| s.parts().into_iter().flatten())
         .filter_map(|s| match s {
             CudaStep::GatedDeltaNet(GdnPrefillBf16 { gdn: g, .. }) | CudaStep::GdnDecode(g) => {
-                Some((g.bundle.0, g.bundle_layout()?.bytes))
+                Some((g.bundle.get(), g.bundle_layout()?.bytes))
             }
             // An fp8 weight's buffer is its e4m3 bytes and f32 scales (`step::fp8_weight`).
             CudaStep::RouterLogits(_)
@@ -1615,7 +1615,7 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
             | CudaStep::ExpertGemvTcFp8(_)
             | CudaStep::ExpertGateUpTcFp8(_) => {
                 let w = s.extents()?.weight?;
-                Some((w.ix.0, w.bytes))
+                Some((w.ix.get(), w.bytes))
             }
             _ => None,
         })
@@ -1685,7 +1685,7 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
                 .and_then(|b| arena.total.checked_add(b))
                 .ok_or(CanonicalRefusal::Arena(ArenaRefusal::TooLarge))?;
             let span = ArenaSpan {
-                offset: ArenaOffset(arena.total),
+                offset: ArenaOffset::new(arena.total),
                 bytes,
             };
             (Some(span), end)
@@ -1820,8 +1820,8 @@ fn quantize_fp8_inputs(
         }
     }
     let slots = [
-        ArenaOffset(total),
-        ArenaOffset(total.checked_add(align(most[0])?).ok_or_else(too_large)?),
+        ArenaOffset::new(total),
+        ArenaOffset::new(total.checked_add(align(most[0])?).ok_or_else(too_large)?),
     ];
     // Per slot, the input rows it holds the quantization of.
     let mut live: [Option<QuantRowsFp8>; 2] = [None, None];
@@ -1899,7 +1899,7 @@ fn quantize_fp8_inputs(
     quant_chain(&out).map_err(CanonicalRefusal::QuantChain)?;
     let end = match most {
         [0, 0] => total,
-        [_, b] => (slots[1].0.checked_add(align(b)?)).ok_or_else(too_large)?,
+        [_, b] => (slots[1].get().checked_add(align(b)?)).ok_or_else(too_large)?,
     };
     Ok((out, end))
 }
@@ -1946,7 +1946,7 @@ fn fp8_moe_prefill(mut steps: Vec<CudaStep>) -> Vec<CudaStep> {
                         op,
                         offsets: d.offsets,
                         experts: d.experts,
-                        q_act: ArenaOffset(0),
+                        q_act: ArenaOffset::new(0),
                     });
                 }
             }
@@ -2348,7 +2348,7 @@ fn moe_scratch(
     let mut spans = Vec::with_capacity(bytes.len());
     for b in bytes {
         spans.push(ArenaSpan {
-            offset: ArenaOffset(place(b)?),
+            offset: ArenaOffset::new(place(b)?),
             bytes: b,
         });
     }
@@ -2356,7 +2356,7 @@ fn moe_scratch(
         true => {
             let b = elements_bytes(bucket_m, g.hidden).ok_or(ArenaRefusal::TooLarge)?;
             Some(ArenaSpan {
-                offset: ArenaOffset(place(b)?),
+                offset: ArenaOffset::new(place(b)?),
                 bytes: b,
             })
         }
@@ -2526,7 +2526,7 @@ fn arena_layout(plan: &CudaPlan) -> Result<Arena, ArenaRefusal> {
                 let bytes = elements_bytes(hidden.rows.len(), g.rot_dim().get())
                     .ok_or(ArenaRefusal::TooLarge)?;
                 Ok(ArenaSpan {
-                    offset: ArenaOffset(place(bytes)?),
+                    offset: ArenaOffset::new(place(bytes)?),
                     bytes,
                 })
             })
@@ -2541,7 +2541,7 @@ fn arena_layout(plan: &CudaPlan) -> Result<Arena, ArenaRefusal> {
             let mut region = |entries: u64| -> Result<ArenaSpan, ArenaRefusal> {
                 let bytes = entries * KV_ENTRY_BYTES;
                 Ok(ArenaSpan {
-                    offset: ArenaOffset(place(bytes)?),
+                    offset: ArenaOffset::new(place(bytes)?),
                     bytes,
                 })
             };
@@ -2557,11 +2557,11 @@ fn arena_layout(plan: &CudaPlan) -> Result<Arena, ArenaRefusal> {
             let (scratch, geometry) = sized?;
             Ok(GdnRegions {
                 sequence: ArenaSpan {
-                    offset: ArenaOffset(place(GDN_SEQUENCE_BYTES)?),
+                    offset: ArenaOffset::new(place(GDN_SEQUENCE_BYTES)?),
                     bytes: GDN_SEQUENCE_BYTES,
                 },
                 scratch: ArenaSpan {
-                    offset: ArenaOffset(place(scratch)?),
+                    offset: ArenaOffset::new(place(scratch)?),
                     bytes: scratch,
                 },
                 geometry,
@@ -2575,7 +2575,7 @@ fn arena_layout(plan: &CudaPlan) -> Result<Arena, ArenaRefusal> {
         .map(|_| {
             let bytes = u64::from(hidden.rows.len()) * TOKEN_ID_BYTES;
             Ok(ArenaSpan {
-                offset: ArenaOffset(place(bytes)?),
+                offset: ArenaOffset::new(place(bytes)?),
                 bytes,
             })
         })

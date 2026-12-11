@@ -84,7 +84,7 @@ struct Render {
 impl Render {
     fn ssa(&mut self, s: Ssa) -> String {
         self.used.insert("Ssa");
-        format!("Ssa({})", s.0)
+        format!("Ssa::new({})", s.get())
     }
 
     fn dtype(&mut self, d: ktir_core::dtypes::DType) -> String {

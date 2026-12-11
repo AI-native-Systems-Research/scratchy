@@ -150,9 +150,19 @@ impl std::hash::Hash for Attr<'_> {
 /// the spelling was a lookup key thrown away on first use. The IR carries the id itself: a value is
 /// named by identity, and the intern table is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Ssa(pub u32);
+pub struct Ssa(u32);
 
 impl Ssa {
+    /// The SSA value numbered `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
     /// The slot this value occupies.
     pub fn slot(self) -> usize {
         self.0 as usize

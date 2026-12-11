@@ -47,7 +47,7 @@ impl Ops {
     pub(crate) fn ssa(&mut self, name: &'static str) -> Ssa {
         let next = &mut self.next;
         *self.names.entry(name).or_insert_with(|| {
-            let s = Ssa(*next);
+            let s = Ssa::new(*next);
             *next += 1;
             s
         })

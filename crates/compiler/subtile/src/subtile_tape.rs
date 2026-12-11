@@ -66,19 +66,26 @@ use crate::subtile_ir::SubtileId;
 
 #[doc(hidden)]
 pub mod sealed {
-    /// Sealing token. The inner `()` is `pub(super)`, so external code
-    /// cannot construct a `Seal` value — making every type that carries
+    /// Sealing token. The inner `()` is private and only its parent module calls
+    /// `new`, so external code cannot construct a `Seal` value — making every type that carries
     /// a `Seal` field constructable only by code in `subtile_tape`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-    pub struct Seal(pub(super) ());
+    pub struct Seal(());
+
+    impl Seal {
+        /// The token, minted only by its parent module.
+        pub(super) const fn new() -> Self {
+            Self(())
+        }
+    }
 }
 
 /// Sealed slot id. The dense index identifying one writer / multi-reader
 /// arena cell on the tape. Constructable only via [`TapeBuilder::alloc_slot`].
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// // Sealed; struct-literal construction is rejected.
-/// let _ = scratchy_subtile::subtile_tape::SlotId { id: 0 };
+/// let _ = scratchy_subtile::subtile_tape::SlotId { id: 0, _seal: todo!() };
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SlotId {
@@ -129,9 +136,9 @@ impl SlotWritten {
 /// [`Instr::CloseLoop`]. Constructable only as the return value of
 /// [`TapeBuilder::open_loop`].
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// // Sealed; struct-literal construction is rejected.
-/// let _ = scratchy_subtile::subtile_tape::LoopVarId { id: 0 };
+/// let _ = scratchy_subtile::subtile_tape::LoopVarId { id: 0, _seal: todo!() };
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LoopVarId {
@@ -492,14 +499,14 @@ mod builder_state_seal {
 /// `close_loop` on `Outside`, `finish` on `InsideLoop`, `alloc_slot`
 /// inside a loop) = no matching impl, **compile error**.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use scratchy_subtile::subtile_tape::TapeBuilder;
 /// // close_loop is only impl'd on TapeBuilder<state::InsideLoop>.
 /// let b = TapeBuilder::new();
 /// let _ = b.close_loop();
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use scratchy_subtile::subtile_tape::{LoopBound, TapeBuilder};
 /// // finish is only impl'd on TapeBuilder<state::Outside>.
 /// let b = TapeBuilder::new();
@@ -525,38 +532,39 @@ mod builder_state_seal {
 /// so single-writer / read-before-write / read-after-free become
 /// use-after-move compile errors:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0382
 /// // double-write: SlotHandle is consumed by the first compute_to.
 /// use scratchy_subtile::subtile_ir::SubtileId;
 /// use scratchy_subtile::subtile_tape::TapeBuilder;
 /// let mut b = TapeBuilder::new();
 /// let h = b.alloc_slot();
-/// let _w = b.compute_to(SubtileId(0), h, &[]);
+/// let _w = b.compute_to(SubtileId::from_index(0), h, &[]);
 /// // h is moved; cannot use it again.
-/// let _w2 = b.compute_to(SubtileId(0), h, &[]);
+/// let _w2 = b.compute_to(SubtileId::from_index(0), h, &[]);
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// // read-before-write: only `&SlotWritten` is acceptable as a read.
 /// // `SlotHandle` cannot be borrowed where `&SlotWritten` is expected.
 /// use scratchy_subtile::subtile_ir::SubtileId;
-/// use scratchy_subtile::subtile_tape::TapeBuilder;
+/// use scratchy_subtile::subtile_tape::{ComputeInputBuild, TapeBuilder};
 /// let mut b = TapeBuilder::new();
 /// let h = b.alloc_slot();
-/// let _w = b.compute_to(SubtileId(0), b.alloc_slot(), &[&h]);
+/// let out = b.alloc_slot();
+/// let _w = b.compute_to(SubtileId::from_index(0), out, &[ComputeInputBuild::Computed(vec![&h])]);
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0382
 /// // read-after-free: free_slot consumes SlotWritten; further reads
 /// // of the same token are use-after-move.
 /// use scratchy_subtile::subtile_ir::SubtileId;
-/// use scratchy_subtile::subtile_tape::TapeBuilder;
+/// use scratchy_subtile::subtile_tape::{ComputeInputBuild, TapeBuilder};
 /// let mut b = TapeBuilder::new();
 /// let h0 = b.alloc_slot();
-/// let w0 = b.compute_to(SubtileId(0), h0, &[]);
+/// let w0 = b.compute_to(SubtileId::from_index(0), h0, &[]);
 /// b.free_slot(w0);
 /// let h1 = b.alloc_slot();
-/// let _w1 = b.compute_to(SubtileId(1), h1, &[&w0]);
+/// let _w1 = b.compute_to(SubtileId::from_index(1), h1, &[ComputeInputBuild::Computed(vec![&w0])]);
 /// ```
 pub struct TapeBuilder<S: BuilderState = state::Outside> {
     instrs: Vec<Instr>,
@@ -594,7 +602,7 @@ impl TapeBuilder<state::Outside> {
     pub fn alloc_runtime_bound(&mut self) -> RuntimeBoundId {
         let r = RuntimeBoundId {
             id: self.next_runtime_bound,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         };
         self.next_runtime_bound += 1;
         r
@@ -607,13 +615,13 @@ impl TapeBuilder<state::Outside> {
     pub fn alloc_slot(&mut self) -> SlotHandle {
         let slot = SlotId {
             id: self.next_slot,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         };
         self.next_slot += 1;
         self.instrs.push(Instr::AllocSlot { slot });
         SlotHandle {
             slot,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         }
     }
 
@@ -628,7 +636,7 @@ impl TapeBuilder<state::Outside> {
     pub fn open_loop(mut self, bound: LoopBound) -> (TapeBuilder<state::InsideLoop>, LoopVarId) {
         let var = LoopVarId {
             id: self.next_loop_var,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         };
         self.next_loop_var += 1;
         self.instrs.push(Instr::OpenLoop { var, bound });
@@ -724,7 +732,7 @@ fn push_compute_inputs(
     });
     SlotWritten {
         slot: writes_id,
-        _seal: sealed::Seal(()),
+        _seal: sealed::Seal::new(),
     }
 }
 
@@ -831,7 +839,7 @@ impl TapeBuilder<state::InsideLoop> {
     pub fn carried_in(&self, slot: SlotId) -> SlotWritten {
         SlotWritten {
             slot,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         }
     }
 
@@ -843,7 +851,7 @@ impl TapeBuilder<state::InsideLoop> {
     pub fn carried_handle(&self, slot: SlotId) -> SlotHandle {
         SlotHandle {
             slot,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         }
     }
 
@@ -855,13 +863,13 @@ impl TapeBuilder<state::InsideLoop> {
     pub fn alloc_slot(&mut self) -> SlotHandle {
         let slot = SlotId {
             id: self.next_slot,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         };
         self.next_slot += 1;
         self.instrs.push(Instr::AllocSlot { slot });
         SlotHandle {
             slot,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         }
     }
 
@@ -967,7 +975,7 @@ fn check_node_refs<F: crate::subtile_ir::RopeForm>(
     let n_nodes = graph.nodes.len() as u32;
     for instr in &tape.instrs {
         if let Instr::Compute { node, .. } = instr
-            && node.0 >= n_nodes
+            && node.get() >= n_nodes
         {
             errors.push(ValidationError::UnknownNode { node: *node });
         }
@@ -1011,10 +1019,10 @@ fn check_compute_wellformed<F: crate::subtile_ir::RopeForm>(
                 }
                 loop_body_nodes.clear();
             }
-            Instr::Compute { node, .. } if (node.0 as usize) < n => {
+            Instr::Compute { node, .. } if (node.get() as usize) < n => {
                 if loop_iters.is_none()
                     && let Some(prev) = last_id
-                    && node.0 <= prev.0
+                    && node.get() <= prev.get()
                 {
                     errors.push(ValidationError::TopoOrderViolation {
                         prev_node: prev,
@@ -1023,16 +1031,16 @@ fn check_compute_wellformed<F: crate::subtile_ir::RopeForm>(
                 }
                 last_id = Some(*node);
                 if loop_iters.is_some() {
-                    loop_body_nodes.push(node.0);
+                    loop_body_nodes.push(node.get());
                 } else {
-                    emit_count[node.0 as usize] += 1;
+                    emit_count[node.get() as usize] += 1;
                 }
             }
             _ => {}
         }
     }
     for (i, &c) in emit_count.iter().enumerate() {
-        let nid = SubtileId(i as u32);
+        let nid = SubtileId::new(i as u32);
         if c == 0 {
             errors.push(ValidationError::MissingCompute { node: nid });
         } else if c > 1 {
@@ -1077,8 +1085,8 @@ fn check_edge_coverage<F: crate::subtile_ir::RopeForm>(
             Instr::CloseLoop { .. } => {
                 if let Some(iters) = loop_iters.take() {
                     for (slot, node) in &loop_writes {
-                        let last = node.0 + iters.saturating_sub(1) * loop_stride;
-                        writer_of.insert(*slot, SubtileId(last));
+                        let last = node.get() + iters.saturating_sub(1) * loop_stride;
+                        writer_of.insert(*slot, SubtileId::new(last));
                     }
                 }
                 loop_writes.clear();
@@ -1110,7 +1118,7 @@ fn check_edge_coverage<F: crate::subtile_ir::RopeForm>(
                         }
                     }
                 }
-                let n_idx = node.0 as usize;
+                let n_idx = node.get() as usize;
                 if n_idx < preds.len() {
                     let mut expected = preds[n_idx].clone();
                     expected.sort();
@@ -1172,7 +1180,7 @@ pub fn lower_dag_to_tape<F: crate::subtile_ir::RopeForm>(
     let mut consumer_remaining: Vec<u32> = vec![0; graph.nodes.len()];
     for ps in &preds {
         for p in ps {
-            consumer_remaining[p.0 as usize] += 1;
+            consumer_remaining[p.get() as usize] += 1;
         }
     }
 
@@ -1195,7 +1203,7 @@ pub fn lower_dag_to_tape<F: crate::subtile_ir::RopeForm>(
     use crate::subtile_ir::Region;
     let mut writers: Vec<Vec<(u32, Region)>> = vec![Vec::new(); graph.tensors.len()];
     for node in &graph.nodes {
-        let nid = node.id.0;
+        let nid = node.id.get();
         // Collect ALL overlapping writers per consumer-input (not just the
         // first one). With single-writer producers each list has
         // length 1; once N-tiled producers emit one node per
@@ -1209,7 +1217,7 @@ pub fn lower_dag_to_tape<F: crate::subtile_ir::RopeForm>(
                 input_producer.push(Vec::new());
             } else {
                 let mut producers: Vec<u32> = Vec::new();
-                for (wid, wreg) in &writers[inp.tensor.0 as usize] {
+                for (wid, wreg) in &writers[inp.tensor.get() as usize] {
                     if regions_overlap_helper(*wreg, inp.region) {
                         producers.push(*wid);
                         // No `break;` — collect every overlapping writer.
@@ -1275,7 +1283,7 @@ pub fn lower_dag_to_tape<F: crate::subtile_ir::RopeForm>(
         written[nid as usize] = Some(w);
         // Record this node as the writer of its output tensor (mirrors
         // predecessors() so subsequent nodes can find their producers).
-        writers[node.output.tensor.0 as usize].push((nid, node.output.region));
+        writers[node.output.tensor.get() as usize].push((nid, node.output.region));
 
         // Decrement each predecessor's consumer count; when zero, free.
         // (Iterates the taken_tokens map populated above for unique
@@ -2646,7 +2654,7 @@ pub fn reroll_layer_classes<F: crate::subtile_ir::RopeForm>(
 fn slot_id(idx: u32) -> SlotId {
     SlotId {
         id: idx,
-        _seal: sealed::Seal(()),
+        _seal: sealed::Seal::new(),
     }
 }
 
@@ -2710,17 +2718,17 @@ pub(crate) mod tests {
     fn tiny_graph() -> SubtileIR<NeoX> {
         let tensors = vec![TensorShape::lit(1, 4), TensorShape::lit(1, 4)];
         let nodes = vec![SubtileNode {
-            id: SubtileId(0),
+            id: SubtileId::new(0),
             op: SubOp::Elementwise(EwKind::Silu),
             inputs: vec![TensorRegion {
-                tensor: TensorId(0),
+                tensor: TensorId::new(0),
                 region: Region {
                     rows: Range::new(0, Extent::lit(1)),
                     cols: Range::new(0, Extent::lit(4)),
                 },
             }],
             output: TensorRegion {
-                tensor: TensorId(1),
+                tensor: TensorId::new(1),
                 region: Region {
                     rows: Range::new(0, Extent::lit(1)),
                     cols: Range::new(0, Extent::lit(4)),
@@ -2732,7 +2740,7 @@ pub(crate) mod tests {
             tensors,
             num_sources: 1,
             nodes,
-            result: TensorId(1),
+            result: TensorId::new(1),
             // Hand-authored fixture: there is no source op list to be the
             // provenance of, so the map is empty.
             op_output: Vec::new(),
@@ -2747,7 +2755,7 @@ pub(crate) mod tests {
         out_cols: Range,
     ) -> SubtileNode<NeoX> {
         SubtileNode {
-            id: SubtileId(id),
+            id: SubtileId::new(id),
             op: SubOp::Elementwise(EwKind::Silu),
             inputs: vec![TensorRegion {
                 tensor: in_t,
@@ -2780,20 +2788,20 @@ pub(crate) mod tests {
             nodes: vec![
                 silu_node(
                     0,
-                    TensorId(0),
+                    TensorId::new(0),
                     Range::new(0, Extent::lit(4)),
-                    TensorId(1),
+                    TensorId::new(1),
                     Range::new(0, Extent::lit(4)),
                 ),
                 silu_node(
                     1,
-                    TensorId(1),
+                    TensorId::new(1),
                     Range::new(0, Extent::lit(4)),
-                    TensorId(2),
+                    TensorId::new(2),
                     Range::new(0, Extent::lit(4)),
                 ),
             ],
-            result: TensorId(2),
+            result: TensorId::new(2),
             // Hand-authored fixture: there is no source op list to be the
             // provenance of, so the map is empty.
             op_output: Vec::new(),
@@ -2803,13 +2811,13 @@ pub(crate) mod tests {
     fn mk_slot(id: u32) -> SlotId {
         SlotId {
             id,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         }
     }
     fn mk_loop_var(id: u32) -> LoopVarId {
         LoopVarId {
             id,
-            _seal: sealed::Seal(()),
+            _seal: sealed::Seal::new(),
         }
     }
 
@@ -2819,17 +2827,14 @@ pub(crate) mod tests {
     fn build_finish_round_trips() {
         let mut b = TapeBuilder::new();
         let h = b.alloc_slot();
-        let w = b.compute_to(SubtileId(0), h, &[]);
+        let w = b.compute_to(SubtileId::new(0), h, &[]);
         b.free_slot(w);
         let tape = b.finish();
         assert_eq!(tape.num_slots, 1);
         assert!(matches!(tape.instrs[0], Instr::AllocSlot { .. }));
         assert!(matches!(
             tape.instrs[1],
-            Instr::Compute {
-                node: SubtileId(0),
-                ..
-            }
+            Instr::Compute { node, .. } if node == SubtileId::new(0)
         ));
         assert!(matches!(tape.instrs[2], Instr::FreeSlot { .. }));
     }
@@ -2839,7 +2844,7 @@ pub(crate) mod tests {
         let mut b = TapeBuilder::new();
         let h = b.alloc_slot();
         let (mut inside, _var) = b.open_loop(LoopBound::Const(8));
-        let w = inside.compute_to(SubtileId(0), h, &[]);
+        let w = inside.compute_to(SubtileId::new(0), h, &[]);
         let mut outer = inside.close_loop();
         outer.free_slot(w);
         let tape = outer.finish();
@@ -2866,7 +2871,7 @@ pub(crate) mod tests {
         let g = tiny_graph();
         let mut b = TapeBuilder::new();
         let h = b.alloc_slot();
-        let w = b.compute_to(SubtileId(0), h, &[]);
+        let w = b.compute_to(SubtileId::new(0), h, &[]);
         b.free_slot(w);
         let tape = b.finish();
         assert_eq!(validate_subtile_tape(&tape, &g), Ok(()));
@@ -2879,7 +2884,7 @@ pub(crate) mod tests {
             instrs: vec![
                 Instr::AllocSlot { slot: mk_slot(0) },
                 Instr::Compute {
-                    node: SubtileId(99),
+                    node: SubtileId::new(99),
                     writes: mk_slot(0),
                     inputs: ComputeInputs::Variadic(vec![]),
                     per_layer_out: vec![],
@@ -2893,7 +2898,7 @@ pub(crate) mod tests {
         let err = validate_subtile_tape(&tape, &g).unwrap_err();
         assert!(
             err.iter()
-                .any(|e| matches!(e, ValidationError::UnknownNode { node } if node.0 == 99)),
+                .any(|e| matches!(e, ValidationError::UnknownNode { node } if node.get() == 99)),
             "want UnknownNode(99), got {err:?}"
         );
     }
@@ -2903,12 +2908,14 @@ pub(crate) mod tests {
         let g = chain_graph();
         let mut b = TapeBuilder::new();
         let h = b.alloc_slot();
-        let w = b.compute_to(SubtileId(0), h, &[]); // node 1 never Compute'd
+        let w = b.compute_to(SubtileId::new(0), h, &[]); // node 1 never Compute'd
         b.free_slot(w);
         let tape = b.finish();
         let err = validate_subtile_tape(&tape, &g).unwrap_err();
         assert!(
-            err.contains(&ValidationError::MissingCompute { node: SubtileId(1) }),
+            err.contains(&ValidationError::MissingCompute {
+                node: SubtileId::new(1)
+            }),
             "want MissingCompute(1), got {err:?}"
         );
     }
@@ -2920,13 +2927,13 @@ pub(crate) mod tests {
             instrs: vec![
                 Instr::AllocSlot { slot: mk_slot(0) },
                 Instr::Compute {
-                    node: SubtileId(0),
+                    node: SubtileId::new(0),
                     writes: mk_slot(0),
                     inputs: ComputeInputs::Variadic(vec![]),
                     per_layer_out: vec![],
                 },
                 Instr::Compute {
-                    node: SubtileId(0),
+                    node: SubtileId::new(0),
                     writes: mk_slot(0),
                     inputs: ComputeInputs::Variadic(vec![]),
                     per_layer_out: vec![],
@@ -2939,7 +2946,9 @@ pub(crate) mod tests {
         };
         let err = validate_subtile_tape(&tape, &g).unwrap_err();
         assert!(
-            err.contains(&ValidationError::DuplicateCompute { node: SubtileId(0) }),
+            err.contains(&ValidationError::DuplicateCompute {
+                node: SubtileId::new(0)
+            }),
             "want DuplicateCompute(0), got {err:?}"
         );
     }
@@ -2952,13 +2961,13 @@ pub(crate) mod tests {
                 Instr::AllocSlot { slot: mk_slot(0) },
                 Instr::AllocSlot { slot: mk_slot(1) },
                 Instr::Compute {
-                    node: SubtileId(1),
+                    node: SubtileId::new(1),
                     writes: mk_slot(1),
                     inputs: ComputeInputs::Variadic(vec![]),
                     per_layer_out: vec![],
                 },
                 Instr::Compute {
-                    node: SubtileId(0),
+                    node: SubtileId::new(0),
                     writes: mk_slot(0),
                     inputs: ComputeInputs::Variadic(vec![]),
                     per_layer_out: vec![],
@@ -2995,7 +3004,7 @@ pub(crate) mod tests {
             instrs: vec![
                 Instr::AllocSlot { slot: mk_slot(0) },
                 Instr::Compute {
-                    node: SubtileId(0),
+                    node: SubtileId::new(0),
                     writes: mk_slot(0),
                     inputs: ComputeInputs::A1([ComputeInput::Computed(vec![mk_slot(0)])]), // self-read names node 0 as a pred — bogus
                     per_layer_out: vec![],
@@ -3027,23 +3036,23 @@ pub(crate) mod tests {
         let nodes = vec![
             silu_node(
                 0,
-                TensorId(0),
+                TensorId::new(0),
                 Range::new(0, Extent::lit(4)),
-                TensorId(1),
+                TensorId::new(1),
                 Range::new(0, Extent::lit(4)),
             ),
             silu_node(
                 1,
-                TensorId(1),
+                TensorId::new(1),
                 Range::new(0, Extent::lit(4)),
-                TensorId(2),
+                TensorId::new(2),
                 Range::new(0, Extent::lit(4)),
             ),
             silu_node(
                 2,
-                TensorId(2),
+                TensorId::new(2),
                 Range::new(0, Extent::lit(4)),
-                TensorId(3),
+                TensorId::new(3),
                 Range::new(0, Extent::lit(4)),
             ),
         ];
@@ -3052,7 +3061,7 @@ pub(crate) mod tests {
             tensors,
             num_sources: 1,
             nodes,
-            result: TensorId(3),
+            result: TensorId::new(3),
             // Hand-authored fixture: there is no source op list to be the
             // provenance of, so the map is empty.
             op_output: Vec::new(),
@@ -3093,10 +3102,10 @@ pub(crate) mod tests {
             TensorShape::lit(1, 4),
         ];
         let attn: SubtileNode<NeoX> = SubtileNode {
-            id: SubtileId(0),
+            id: SubtileId::new(0),
             op: SubOp::AttnDecode {
                 valid_len: 4,
-                layout: KvCacheLayout::for_cache_tensors(TensorId(1), TensorId(1)),
+                layout: KvCacheLayout::for_cache_tensors(TensorId::new(1), TensorId::new(1)),
                 producer: KvCacheProducer::pre_populated_ext(),
                 softmax_state: SoftmaxStateId::new(0),
                 mask: crate::subtile_ir::AttnMask::Causal,
@@ -3104,21 +3113,21 @@ pub(crate) mod tests {
             },
             inputs: vec![
                 TensorRegion {
-                    tensor: TensorId(0),
+                    tensor: TensorId::new(0),
                     region: Region {
                         rows: Range::new(0, Extent::lit(1)),
                         cols: Range::new(0, Extent::lit(4)),
                     },
                 },
                 TensorRegion {
-                    tensor: TensorId(1),
+                    tensor: TensorId::new(1),
                     region: Region {
                         rows: Range::new(0, Extent::lit(4)),
                         cols: Range::new(0, Extent::lit(4)),
                     },
                 },
                 TensorRegion {
-                    tensor: TensorId(2),
+                    tensor: TensorId::new(2),
                     region: Region {
                         rows: Range::new(0, Extent::lit(4)),
                         cols: Range::new(0, Extent::lit(4)),
@@ -3126,7 +3135,7 @@ pub(crate) mod tests {
                 },
             ],
             output: TensorRegion {
-                tensor: TensorId(3),
+                tensor: TensorId::new(3),
                 region: Region {
                     rows: Range::new(0, Extent::lit(1)),
                     cols: Range::new(0, Extent::lit(4)),
@@ -3138,7 +3147,7 @@ pub(crate) mod tests {
             tensors,
             num_sources: 3,
             nodes: vec![attn],
-            result: TensorId(3),
+            result: TensorId::new(3),
             // Hand-authored fixture: there is no source op list to be the
             // provenance of, so the map is empty.
             op_output: Vec::new(),
@@ -3168,18 +3177,18 @@ pub(crate) mod tests {
             TensorShape::lit(1, 4), // mul(3) out
         ];
         let mul_3 = SubtileNode::<NeoX> {
-            id: SubtileId(3),
+            id: SubtileId::new(3),
             op: SubOp::Elementwise(EwKind::Mul),
             inputs: vec![
                 TensorRegion {
-                    tensor: TensorId(2),
+                    tensor: TensorId::new(2),
                     region: Region {
                         rows: Range::new(0, Extent::lit(1)),
                         cols: Range::new(0, Extent::lit(4)),
                     },
                 },
                 TensorRegion {
-                    tensor: TensorId(3),
+                    tensor: TensorId::new(3),
                     region: Region {
                         rows: Range::new(0, Extent::lit(1)),
                         cols: Range::new(0, Extent::lit(4)),
@@ -3187,7 +3196,7 @@ pub(crate) mod tests {
                 },
             ],
             output: TensorRegion {
-                tensor: TensorId(4),
+                tensor: TensorId::new(4),
                 region: Region {
                     rows: Range::new(0, Extent::lit(1)),
                     cols: Range::new(0, Extent::lit(4)),
@@ -3201,28 +3210,28 @@ pub(crate) mod tests {
             nodes: vec![
                 silu_node(
                     0,
-                    TensorId(0),
+                    TensorId::new(0),
                     Range::new(0, Extent::lit(4)),
-                    TensorId(1),
+                    TensorId::new(1),
                     Range::new(0, Extent::lit(4)),
                 ),
                 silu_node(
                     1,
-                    TensorId(1),
+                    TensorId::new(1),
                     Range::new(0, Extent::lit(4)),
-                    TensorId(2),
+                    TensorId::new(2),
                     Range::new(0, Extent::lit(4)),
                 ),
                 silu_node(
                     2,
-                    TensorId(1),
+                    TensorId::new(1),
                     Range::new(0, Extent::lit(4)),
-                    TensorId(3),
+                    TensorId::new(3),
                     Range::new(0, Extent::lit(4)),
                 ),
                 mul_3,
             ],
-            result: TensorId(4),
+            result: TensorId::new(4),
             // Hand-authored fixture: there is no source op list to be the
             // provenance of, so the map is empty.
             op_output: Vec::new(),
@@ -3256,10 +3265,7 @@ pub(crate) mod tests {
             .position(|instr| {
                 matches!(
                     instr,
-                    Instr::Compute {
-                        node: SubtileId(2),
-                        ..
-                    }
+                    Instr::Compute { node, .. } if *node == SubtileId::new(2)
                 )
             })
             .expect("silu(2) compute should exist");
@@ -3277,7 +3283,7 @@ pub(crate) mod tests {
     fn play_skeleton_round_trips_every_instr() {
         let mut b = TapeBuilder::new();
         let h = b.alloc_slot();
-        let w = b.compute_to(SubtileId(0), h, &[]);
+        let w = b.compute_to(SubtileId::new(0), h, &[]);
         b.free_slot(w);
         let tape = b.finish();
         let steps = play_skeleton(&tape);
@@ -3285,10 +3291,7 @@ pub(crate) mod tests {
         assert!(matches!(steps[0], PlayStep::Allocated(_)));
         assert!(matches!(
             steps[1],
-            PlayStep::Computed {
-                node: SubtileId(0),
-                ..
-            }
+            PlayStep::Computed { node, .. } if node == SubtileId::new(0)
         ));
         assert!(matches!(steps[2], PlayStep::Freed(_)));
     }
@@ -3319,18 +3322,18 @@ pub(crate) mod tests {
             TensorShape::lit(1, 4), // 7 r_3
         ];
         let mul = |id: u32, res: u32, w: u32, out: u32| SubtileNode::<NeoX> {
-            id: SubtileId(id),
+            id: SubtileId::new(id),
             op: SubOp::Elementwise(EwKind::Mul),
             inputs: vec![
                 TensorRegion {
-                    tensor: TensorId(res),
+                    tensor: TensorId::new(res),
                     region: Region {
                         rows: Range::new(0, Extent::lit(1)),
                         cols: Range::new(0, Extent::lit(4)),
                     },
                 },
                 TensorRegion {
-                    tensor: TensorId(w),
+                    tensor: TensorId::new(w),
                     region: Region {
                         rows: Range::new(0, Extent::lit(1)),
                         cols: Range::new(0, Extent::lit(4)),
@@ -3338,7 +3341,7 @@ pub(crate) mod tests {
                 },
             ],
             output: TensorRegion {
-                tensor: TensorId(out),
+                tensor: TensorId::new(out),
                 region: Region {
                     rows: Range::new(0, Extent::lit(1)),
                     cols: Range::new(0, Extent::lit(4)),
@@ -3352,16 +3355,16 @@ pub(crate) mod tests {
             nodes: vec![
                 silu_node(
                     0,
-                    TensorId(0),
+                    TensorId::new(0),
                     Range::new(0, Extent::lit(4)),
-                    TensorId(4),
+                    TensorId::new(4),
                     Range::new(0, Extent::lit(4)),
                 ), // r_0 = silu(x)
                 mul(1, 4, 1, 5), // r_1 = r_0 * W_0
                 mul(2, 5, 2, 6), // r_2 = r_1 * W_1
                 mul(3, 6, 3, 7), // r_3 = r_2 * W_2
             ],
-            result: TensorId(7),
+            result: TensorId::new(7),
             // Hand-authored fixture: there is no source op list to be the
             // provenance of, so the map is empty.
             op_output: Vec::new(),
@@ -3455,9 +3458,10 @@ pub(crate) mod tests {
                             // Only the weight read varies; r_k chains as a
                             // carried slot (Computed), so the only in-loop
                             // External is the weight.
-                            let ids: Vec<u32> = per_layer.iter().map(|t| t.0).collect();
+                            let ids: Vec<u32> = per_layer.iter().map(|t| t.get()).collect();
                             assert_eq!(
-                                tensor.0, ids[0],
+                                tensor.get(),
+                                ids[0],
                                 "per_layer[0] must be the copy-0 (layer-0) anchor",
                             );
                             found = Some(ids);
@@ -3513,7 +3517,7 @@ pub(crate) mod tests {
                 scratchy_tensors::Codes::affine(bits, 64).unwrap(),
             ));
             let proj = ExpertProj::Gate;
-            let shared = SharedExpertBound(None);
+            let shared = SharedExpertBound::new(None);
             ops.extend([
                 op(SubOp::RouterLogits { experts, router }, vec![Op(x), Ext(2)]),
                 op(SubOp::RouteArgsort, vec![Op(x + 1)]),
@@ -3587,18 +3591,18 @@ pub(crate) mod tests {
         for _ in 0..21 {
             tensors.push(TensorShape::lit(1, 4));
         }
-        let cos = TensorId(7);
-        let sin = TensorId(8);
+        let cos = TensorId::new(7);
+        let sin = TensorId::new(8);
         // op outputs: 21 = r_0; 22..28 = r_1..r_6; 29 = y; 30..36 = rope intermediates.
         for _ in 0..16 {
             tensors.push(TensorShape::lit(1, 4));
         }
-        let r0 = TensorId(21);
-        let r_out = |layer: u32| TensorId(22 + layer);
-        let y = TensorId(29);
-        let rope_out = |layer: u32| TensorId(30 + layer);
+        let r0 = TensorId::new(21);
+        let r_out = |layer: u32| TensorId::new(22 + layer);
+        let y = TensorId::new(29);
+        let rope_out = |layer: u32| TensorId::new(30 + layer);
         let tr = |t: u32| TensorRegion {
-            tensor: TensorId(t),
+            tensor: TensorId::new(t),
             region: Region {
                 rows: Range::new(0, Extent::lit(1)),
                 cols: Range::new(0, Extent::lit(4)),
@@ -3608,7 +3612,7 @@ pub(crate) mod tests {
             // prefix: r_0 = silu(x)
             silu_node(
                 0,
-                TensorId(0),
+                TensorId::new(0),
                 Range::new(0, Extent::lit(4)),
                 r0,
                 Range::new(0, Extent::lit(4)),
@@ -3616,9 +3620,9 @@ pub(crate) mod tests {
         ];
         for layer in 0..6u32 {
             let r_in = if layer == 0 { r0 } else { r_out(layer - 1) };
-            let w = TensorId(1 + layer);
+            let w = TensorId::new(1 + layer);
             nodes.push(SubtileNode {
-                id: SubtileId(1 + 2 * layer),
+                id: SubtileId::new(1 + 2 * layer),
                 op: SubOp::RopeAppend {
                     attention,
                     rope: rope_of(layer),
@@ -3626,26 +3630,26 @@ pub(crate) mod tests {
                     attn: crate::subtile_ir::AttnMask::Causal,
                     pairing: crate::subtile_ir::RopeFormTag::NeoX,
                     layout: KvCacheLayout::for_cache_tensors(
-                        TensorId(9 + layer),
-                        TensorId(15 + layer),
+                        TensorId::new(9 + layer),
+                        TensorId::new(15 + layer),
                     ),
                     _form: std::marker::PhantomData,
                 },
                 inputs: vec![
-                    tr(r_in.0),
-                    tr(cos.0),
-                    tr(sin.0),
-                    tr(r_in.0),
+                    tr(r_in.get()),
+                    tr(cos.get()),
+                    tr(sin.get()),
+                    tr(r_in.get()),
                     tr(9 + layer),
                     tr(15 + layer),
                 ],
-                output: tr(rope_out(layer).0),
+                output: tr(rope_out(layer).get()),
             });
             nodes.push(SubtileNode {
-                id: SubtileId(2 + 2 * layer),
+                id: SubtileId::new(2 + 2 * layer),
                 op: SubOp::Elementwise(EwKind::Mul),
-                inputs: vec![tr(rope_out(layer).0), tr(w.0)],
-                output: tr(r_out(layer).0),
+                inputs: vec![tr(rope_out(layer).get()), tr(w.get())],
+                output: tr(r_out(layer).get()),
             });
         }
         // suffix: y = silu(r_6).
@@ -3745,9 +3749,9 @@ pub(crate) mod tests {
                         node,
                         per_layer_out,
                         ..
-                    } => match &g.nodes[node.0 as usize].op {
+                    } => match &g.nodes[node.get() as usize].op {
                         SubOp::RopeAppend { .. } => {
-                            Some(per_layer_out.iter().map(|n| n.0).collect::<Vec<u32>>())
+                            Some(per_layer_out.iter().map(|n| n.get()).collect::<Vec<u32>>())
                         }
                         _ => None,
                     },
@@ -3787,12 +3791,12 @@ pub(crate) mod tests {
                 .find_map(|instr| match instr {
                     Instr::Compute { node, inputs, .. } => {
                         if matches!(
-                            &g.nodes[node.0 as usize].op,
+                            &g.nodes[node.get() as usize].op,
                             SubOp::Elementwise(EwKind::Mul)
                         ) {
                             inputs.iter().find_map(|ci| match ci {
                                 ComputeInput::External { per_layer, .. } => {
-                                    Some(per_layer.iter().map(|t| t.0).collect::<Vec<u32>>())
+                                    Some(per_layer.iter().map(|t| t.get()).collect::<Vec<u32>>())
                                 }
                                 _ => None,
                             })

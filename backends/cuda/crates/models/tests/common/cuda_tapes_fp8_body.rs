@@ -263,12 +263,12 @@ fn every_quant_write_sits_before_its_fp8_gemm() {
                 Some(CudaStep::ExpertGemm(g)) => g.max_tiles * 64,
                 _ => m,
             };
-            assert_eq!((q.q.0, q.rows), (at, rows), "m={m} step {i}: its region, rows");
+            assert_eq!((q.q.get(), q.rows), (at, rows), "m={m} step {i}: its region, rows");
             assert!(
-                q.x.0 < at && q.x.0.is_multiple_of(CUDA_ARENA_ALIGN),
+                q.x.get() < at && q.x.get().is_multiple_of(CUDA_ARENA_ALIGN),
                 "m={m} step {i}: x {} is an aligned colour or the MoE scratch's rows before the \
                  scratch",
-                q.x.0
+                q.x.get()
             );
             cols.insert(q.cols);
             most = most.max(q.bytes().expect("fits"));
@@ -306,7 +306,7 @@ fn every_quant_write_sits_before_its_fp8_gemm() {
         // The quant scratch ends the arena: its last slot's end (the act + quantize's, after the
         // quant writes' slot, when the tape has one).
         let end = (tape.steps.iter().filter_map(CudaStep::quant_write))
-            .map(|q| q.q.0 + q.bytes().expect("fits").next_multiple_of(CUDA_ARENA_ALIGN))
+            .map(|q| q.q.get() + q.bytes().expect("fits").next_multiple_of(CUDA_ARENA_ALIGN))
             .max()
             .unwrap_or(at + bytes.next_multiple_of(CUDA_ARENA_ALIGN));
         assert_eq!(end, tape.arena.total_bytes, "m={m}: the arena's last region");
@@ -523,7 +523,7 @@ fn the_model_is_registered_under_its_fp8_stem() {
 #[test]
 fn only_the_decode_tape_runs_the_greedy_argmax() {
     let got: Vec<(u32, Option<u32>)> = (CUDA_TAPES.iter())
-        .map(|t| (t.bucket_m, t.greedy.map(|g| g.width)))
+        .map(|t| (t.bucket_m, t.greedy.map(|g| g.get())))
         .collect();
     let want: Vec<(u32, Option<u32>)> = (TAPE_BUCKETS.iter())
         .map(|&m| (m, (m == 1).then_some(GREEDY_WIDTH)))

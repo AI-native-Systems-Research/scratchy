@@ -138,7 +138,7 @@ pub fn moe_input(m: u32) -> LoweringInput {
             op(
                 SubOp::ExpertCombine {
                     hidden: H,
-                    shared: SharedExpertBound(Some(nz(I))),
+                    shared: SharedExpertBound::new(Some(nz(I))),
                 },
                 vec![Op(12), Op(6)],
             ),
@@ -162,7 +162,7 @@ pub fn moe_block(m: u32) -> LoweredDecode {
     for (i, e) in l.op_expansion.iter_mut().enumerate() {
         if (1..=13).contains(&i) {
             *e = Some(Expansion {
-                id: ExpansionId(0),
+                id: ExpansionId::new(0),
                 guard: None,
             });
         }

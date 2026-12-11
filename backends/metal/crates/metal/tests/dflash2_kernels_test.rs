@@ -1310,8 +1310,8 @@ fn draft_verify_rows_choose_the_best_assignment() {
         (VerifyRows::EveryRow, seedless),
         (VerifyRows::of_target(true), seedless),
     ];
-    let flat = VerifyCost([[1.0; 4]; BUDGET_LANES]);
-    let steep = VerifyCost([[0.1, 0.2, 0.4, 0.8]; BUDGET_LANES]);
+    let flat = VerifyCost::new([[1.0; 4]; BUDGET_LANES]);
+    let steep = VerifyCost::new([[0.1, 0.2, 0.4, 0.8]; BUDGET_LANES]);
     for cost in [flat, steep, VERIFY_COST_SEED] {
         let model = VerifyRows::Budget {
             slope: 0.3 + 0.5 * (random.unit() + 1.0),
@@ -2210,7 +2210,7 @@ impl Targets {
     fn run(&self, gpu: &Gpu) -> Drawn {
         let rows = self.rows();
         let constants = || TargetSamplingConstants {
-            vocab: scratchy_target_metal::tape::ids::LogitsWidth(self.vocabulary as u32),
+            vocab: scratchy_target_metal::tape::ids::LogitsWidth::new(self.vocabulary as u32),
             rows: ROWS,
         };
         let pso = |symbol| gpu.pipeline("dflash2_target_sampling", symbol, constants());

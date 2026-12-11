@@ -36,8 +36,8 @@ use scratchy_subtile::handoff::{LoweredDecode, SourceBinding, UnrollIndex};
 use scratchy_subtile::lower::{GemmWeight, InputRef, LoweringInput, OpDesc};
 use scratchy_subtile::subtile_ir::{EwKind, GainConvention, SourceShape, SubOp};
 use scratchy_target_cuda::step::{
-    AddBf16, CudaStep, GatedDeltaNetBf16, GdnPrefillBf16, GemmBf16, GemmGroupBf16, GroupMember,
-    NormKernel, RmsNormBf16, gdn_bundle,
+    AddBf16, CudaStep, ExactF32, GatedDeltaNetBf16, GdnPrefillBf16, GemmBf16, GemmGroupBf16,
+    GroupMember, NormKernel, RmsNormBf16, gdn_bundle,
 };
 use scratchy_target_cuda::tape::{
     ArenaLayout, ArenaOffset, ArenaSpan, CudaTape, GdnTape, TapeInput, WeightIx,
@@ -126,7 +126,7 @@ pub fn gdn_layer(m: u32) -> LoweredDecode {
     rebind(&mut l, |b| {
         b[BUNDLE as usize] = SourceBinding::Weight {
             id: BUNDLE,
-            index: Some(UnrollIndex(u64::from(LAYER))),
+            index: Some(UnrollIndex::new(u64::from(LAYER))),
         }
     });
     l
@@ -134,16 +134,16 @@ pub fn gdn_layer(m: u32) -> LoweredDecode {
 
 const fn span(offset: u64, bytes: u64) -> ArenaSpan {
     ArenaSpan {
-        offset: ArenaOffset(offset),
+        offset: ArenaOffset::new(offset),
         bytes,
     }
 }
 
 const fn gemm(a: u64, b: u32, c: u64, (m, n, k): (u32, u32, u32)) -> GemmBf16 {
     GemmBf16 {
-        a: ArenaOffset(a),
-        b: WeightIx(b),
-        c: ArenaOffset(c),
+        a: ArenaOffset::new(a),
+        b: WeightIx::new(b),
+        c: ArenaOffset::new(c),
         m,
         n,
         k,
@@ -154,8 +154,8 @@ const fn gemm(a: u64, b: u32, c: u64, (m, n, k): (u32, u32, u32)) -> GemmBf16 {
 /// A grouped GEMM's member: weight `b`, output `c`, `n` columns.
 const fn member((b, c, n): (u32, u64, u32)) -> GroupMember {
     GroupMember {
-        b: WeightIx(b),
-        c: ArenaOffset(c),
+        b: WeightIx::new(b),
+        c: ArenaOffset::new(c),
         n,
     }
 }
@@ -163,7 +163,7 @@ const fn member((b, c, n): (u32, u64, u32)) -> GroupMember {
 /// The sibling projections of `a` (#1049's grouped GEMM): two members, `(b, c, n)` each.
 const fn group(a: u64, m: u32, members: [(u32, u64, u32); 2]) -> GemmGroupBf16 {
     GemmGroupBf16 {
-        a: ArenaOffset(a),
+        a: ArenaOffset::new(a),
         m,
         k: H,
         first: member(members[0]),
@@ -174,12 +174,12 @@ const fn group(a: u64, m: u32, members: [(u32, u64, u32); 2]) -> GemmGroupBf16 {
 
 const fn norm(x: u64, y: u64, rows: u32) -> CudaStep {
     CudaStep::RmsNorm(RmsNormBf16 {
-        x: ArenaOffset(x),
-        gain: WeightIx(1),
-        y: ArenaOffset(y),
+        x: ArenaOffset::new(x),
+        gain: WeightIx::new(1),
+        y: ArenaOffset::new(y),
         rows,
         cols: H,
-        eps_bits: EPS.to_bits(),
+        eps: ExactF32::new(EPS),
         convention: GainConvention::OnePlusScale,
         kernel: NormKernel::of(rows, H),
     })
@@ -187,9 +187,9 @@ const fn norm(x: u64, y: u64, rows: u32) -> CudaStep {
 
 const fn add(a: u64, b: u64, out: u64, rows: u32) -> CudaStep {
     CudaStep::Add(AddBf16 {
-        a: ArenaOffset(a),
-        b: ArenaOffset(b),
-        out: ArenaOffset(out),
+        a: ArenaOffset::new(a),
+        b: ArenaOffset::new(b),
+        out: ArenaOffset::new(out),
         rows,
         cols: H,
     })
@@ -203,14 +203,14 @@ pub const fn gdn_step(
     rows: u32,
 ) -> GatedDeltaNetBf16 {
     GatedDeltaNetBf16 {
-        qkv: ArenaOffset(qkv),
-        z: ArenaOffset(z),
-        a: ArenaOffset(a),
-        b: ArenaOffset(b),
-        bundle: WeightIx(BUNDLE),
-        out: ArenaOffset(out),
-        scratch: ArenaOffset(scratch),
-        sequence: ArenaOffset(sequence),
+        qkv: ArenaOffset::new(qkv),
+        z: ArenaOffset::new(z),
+        a: ArenaOffset::new(a),
+        b: ArenaOffset::new(b),
+        bundle: WeightIx::new(BUNDLE),
+        out: ArenaOffset::new(out),
+        scratch: ArenaOffset::new(scratch),
+        sequence: ArenaOffset::new(sequence),
         layer: 0,
         rows,
         num_k_heads: NK,
@@ -218,7 +218,7 @@ pub const fn gdn_step(
         head_k: HEAD_K,
         head_v: HEAD_V,
         conv_kernel: CONV_KERNEL,
-        eps_bits: EPS.to_bits(),
+        eps: ExactF32::new(EPS),
     }
 }
 

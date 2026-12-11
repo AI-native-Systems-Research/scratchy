@@ -18,7 +18,19 @@ use std::sync::Arc;
 
 /// A kernel parameter's position in the `@triton.jit` signature, counting every parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ParamIx(pub u32);
+pub struct ParamIx(u32);
+
+impl ParamIx {
+    /// The parameter at position `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its position.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// What an extent's number was computed by.
 #[derive(Clone, Debug)]

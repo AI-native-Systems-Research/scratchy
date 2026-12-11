@@ -292,7 +292,7 @@ impl Emitter<'_> {
             Expr::Constant {
                 value: Literal::Float(x),
                 ..
-            } => format!("tl::Float({x:?})"),
+            } => format!("tl::Float::new({x:?})"),
             Expr::Compare {
                 left,
                 op: CmpKind::Gt,

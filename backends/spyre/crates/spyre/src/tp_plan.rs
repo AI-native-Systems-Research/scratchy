@@ -609,7 +609,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
-                crate::superdsc_bake::ModelName("fixture"),
+                crate::superdsc_bake::ModelName::new("fixture"),
             )
             .unwrap();
             let shifts = launch_index(&ops, FoldGrouping::Split);
@@ -659,7 +659,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
-                crate::superdsc_bake::ModelName("fixture"),
+                crate::superdsc_bake::ModelName::new("fixture"),
             )
             .unwrap();
             let shifts = launch_index(&ops, FoldGrouping::Split);
@@ -805,7 +805,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
-                crate::superdsc_bake::ModelName("fixture"),
+                crate::superdsc_bake::ModelName::new("fixture"),
             )
             .unwrap();
             let cut = ops.iter().find_map(|e| e.tp_consume).unwrap().cut;
@@ -896,7 +896,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
-                crate::superdsc_bake::ModelName("fixture"),
+                crate::superdsc_bake::ModelName::new("fixture"),
             )
             .unwrap();
             let cut = ops
@@ -966,7 +966,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
-                crate::superdsc_bake::ModelName("fixture"),
+                crate::superdsc_bake::ModelName::new("fixture"),
             )
             .unwrap();
             let at = |tid: u32| {
@@ -1035,7 +1035,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
-                crate::superdsc_bake::ModelName("fixture"),
+                crate::superdsc_bake::ModelName::new("fixture"),
             )
             .unwrap();
             let partial = ir
@@ -1101,7 +1101,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
-                crate::superdsc_bake::ModelName("fixture"),
+                crate::superdsc_bake::ModelName::new("fixture"),
             )
             .unwrap();
             let partial = ir
@@ -1187,7 +1187,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
-                crate::superdsc_bake::ModelName("fixture"),
+                crate::superdsc_bake::ModelName::new("fixture"),
             )
             .unwrap();
             let groups = ktir_groups(&ops, FoldGrouping::Split, None).unwrap();
@@ -1244,7 +1244,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
-                crate::superdsc_bake::ModelName("fixture"),
+                crate::superdsc_bake::ModelName::new("fixture"),
             )
             .unwrap();
             ktir_groups(&ops, FoldGrouping::Split, None).unwrap()

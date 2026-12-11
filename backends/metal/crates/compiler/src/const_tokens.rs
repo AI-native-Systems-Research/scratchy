@@ -170,9 +170,9 @@ mod tests {
                         binding_index: 0,
                     },
                     Binding::Source {
-                        ix: SourceIx(7),
+                        ix: SourceIx::new(7),
                         which: WeightTensor::AffineScales,
-                        layer: LayerId(3),
+                        layer: LayerId::new(3),
                         binding_index: 1,
                     },
                 ]),
@@ -192,8 +192,8 @@ mod tests {
         for needle in [
             "kernel : __tl :: KernelId :: Embed",
             "Binding :: ArenaSlot { slot : 2u32 , binding_index : 0u8 }",
-            "Binding :: Source { ix : __ti :: SourceIx (7u32) , which : __tl :: WeightTensor :: \
-             AffineScales , layer : __ti :: LayerId (3u32) , binding_index : 1u8 }",
+            "Binding :: Source { ix : __ti :: SourceIx :: new (7u32) , which : __tl :: WeightTensor :: \
+             AffineScales , layer : __ti :: LayerId :: new (3u32) , binding_index : 1u8 }",
             "index : 3u16",
             "RuntimeGate :: OnlyIfDecodeStep",
             "\"metal_embed_f16\"",

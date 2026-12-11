@@ -436,9 +436,7 @@ pub fn topk_pair<T: crate::collective::Tp, A: RowsWritten>(
         sym_id_base,
         layout,
     )
-    .map_err(|message| Error {
-        message: format!("{name}: {message}"),
-    })?;
+    .map_err(|message| Error::new(format!("{name}: {message}")))?;
     Ok((op, Padded::written(slots, geom.slots, scan.lanes)))
 }
 
@@ -472,9 +470,7 @@ pub fn keep_by_index<T: crate::collective::Tp>(
         sym_id_base,
         layout,
     )
-    .map_err(|message| Error {
-        message: format!("{name}: {message}"),
-    })?;
+    .map_err(|message| Error::new(format!("{name}: {message}")))?;
     Ok((op, Padded::written(kept, geom.candidates, values.lanes)))
 }
 
@@ -490,7 +486,7 @@ impl<A: PadAxes, K: KindTag> Padded<A, Stk<K>> {
     /// refused by name.
     pub(crate) fn col_at(&self, name: &str, lane: u32) -> Result<PinRead, SuperDscError> {
         if lane >= self.lanes {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "{name}: lane {lane} of `{}` is past the {} lanes its writers wrote",
                 self.at.name(),
                 self.lanes
@@ -533,12 +529,12 @@ pub(crate) fn moments_into<T: crate::collective::Tp, D: KindTag>(
                 crate::superdsc_opspec::Df::Fp16,
                 layout.map_or(ReduceDivision::Rows, BundleLayout::reduce_rows),
             )
-            .map_err(SuperDscError)?,
+            .map_err(SuperDscError::new)?,
             ReduceDataLeg::whole(x),
             ReduceAccumLeg::new(&accum, crate::addr::DevOff::ZERO),
             parent,
         )
-        .map_err(SuperDscError)?,
+        .map_err(SuperDscError::new)?,
         sym_id_base,
         layout,
     )?;

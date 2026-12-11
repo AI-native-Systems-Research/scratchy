@@ -165,7 +165,7 @@ fn the_sampled_row_is_the_last_real_one() {
 #[test]
 fn a_kv_block_costs_k_and_v_per_layer() {
     let span = ArenaSpan {
-        offset: ArenaOffset(0),
+        offset: ArenaOffset::new(0),
         bytes: 0,
     };
     let kv = KvTape {
@@ -194,7 +194,7 @@ fn a_kv_block_costs_k_and_v_per_layer() {
 #[test]
 fn a_kv_block_costs_each_layer_at_its_own_class() {
     let span = ArenaSpan {
-        offset: ArenaOffset(0),
+        offset: ArenaOffset::new(0),
         bytes: 0,
     };
     const LAYERS: [u32; 30] = [

@@ -44,7 +44,17 @@ macro_rules! f32_bits {
     ($($(#[$m:meta])* $name:ident),* $(,)?) => {$(
         $(#[$m])*
         #[derive(Clone, Copy, Debug)]
-        pub struct $name(pub f32);
+        pub struct $name(f32);
+        impl $name {
+            #[doc = concat!("The [`", stringify!($name), "`] `v`.")]
+            pub const fn new(v: f32) -> Self {
+                Self(v)
+            }
+            /// The value it holds.
+            pub const fn get(self) -> f32 {
+                self.0
+            }
+        }
         impl PartialEq for $name {
             fn eq(&self, other: &Self) -> bool {
                 self.0.to_bits() == other.0.to_bits()
@@ -388,7 +398,19 @@ pub use scratchy_ir::model_facts::Mla;
 
 /// A column window's first column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ColOffset(pub u32);
+pub struct ColOffset(u32);
+
+impl ColOffset {
+    /// The window starting at column `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its first column.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// How a per-head matmul's weight blocks are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,8 +452,8 @@ impl HeadLanes {
     pub const fn of(k: u32, cols: u32, heads: u32) -> Option<Self> {
         match heads > 0 && cols.is_multiple_of(heads) && 0 < k && k <= cols / heads {
             true => Some(Self {
-                k: KDim(k),
-                stride: super::ids::RowStride(cols / heads),
+                k: KDim::new(k),
+                stride: super::ids::RowStride::new(cols / heads),
             }),
             false => None,
         }
@@ -810,17 +832,17 @@ impl MetalStep {
     /// This step `by` layers on — its row in a later iteration of the loop it is rolled into.
     pub fn advanced(mut self, by: u32) -> Self {
         if let Some(layer) = self.layer_mut() {
-            layer.0 += by;
+            *layer = layer.advance(by);
         }
         // A matvec's folded norm reads its own layer's gain, a row program each weight its own.
         if let MetalStep::AffineQmm(g) | MetalStep::AffineGatedQmv(g, _) = &mut self
             && let Some(norm) = &mut g.ends.norm
         {
-            norm.layer.0 += by;
+            norm.layer = norm.layer.advance(by);
         }
         if let MetalStep::RowProgram(r) = &mut self {
             for l in r.gains.iter_mut().chain(r.scalars.iter_mut()).flatten() {
-                l.0 += by;
+                *l = l.advance(by);
             }
         }
         // The attention's layer is the step's; its writer's moves with it.
@@ -829,8 +851,8 @@ impl MetalStep {
         }
         // So do an un-absorbed MLA's weights' layers.
         if let MetalStep::MlaUnabsorbed(f) = &mut self {
-            f.unembed.layer.0 += by;
-            f.embed.0 += by;
+            f.unembed.layer = LayerId::new(f.unembed.layer.get() + by);
+            f.embed = LayerId::new(f.embed.get() + by);
         }
         // Rows a MoE step normalizes read its norm's own layer's gain.
         if let MetalStep::Moe(
@@ -856,7 +878,7 @@ impl MetalStep {
             ),
         ) = &mut self
         {
-            norm.layer.0 += by;
+            norm.layer = norm.layer.advance(by);
         }
         self
     }

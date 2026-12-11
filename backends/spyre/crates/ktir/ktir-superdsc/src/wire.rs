@@ -139,7 +139,19 @@ pub enum FoldFunc {
 /// DtException 1535 source). Just the presence flag here.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MemPresence {
-    pub isPresent: u8,
+    isPresent: u8,
+}
+
+impl MemPresence {
+    /// The presence flag `isPresent`.
+    pub const fn new(isPresent: u8) -> Self {
+        Self { isPresent }
+    }
+
+    /// The presence flag.
+    pub const fn get(self) -> u8 {
+        self.isPresent
+    }
 }
 
 /// `memOrg_` = the components a tensor is resident in. SEALED to EXACTLY hbm/lx
@@ -163,14 +175,14 @@ impl MemOrg {
     /// Default residency: present in BOTH hbm and lx (the matmul/pointwise case).
     pub fn hbm_lx() -> Self {
         MemOrg {
-            hbm: Some(MemPresence { isPresent: 1 }),
-            lx: Some(MemPresence { isPresent: 1 }),
+            hbm: Some(MemPresence::new(1)),
+            lx: Some(MemPresence::new(1)),
         }
     }
     /// HBM-only (index tensors must reside in HBM — no LX indirect addressing).
     pub fn hbm_only() -> Self {
         MemOrg {
-            hbm: Some(MemPresence { isPresent: 1 }),
+            hbm: Some(MemPresence::new(1)),
             lx: None,
         }
     }
@@ -178,7 +190,7 @@ impl MemOrg {
     pub fn lx_only() -> Self {
         MemOrg {
             hbm: None,
-            lx: Some(MemPresence { isPresent: 1 }),
+            lx: Some(MemPresence::new(1)),
         }
     }
 }
@@ -268,7 +280,9 @@ impl Dim {
         Dim::ALL
             .into_iter()
             .find(|d| d.name() == name)
-            .ok_or_else(|| SuperDscError(format!("a dim scratchy does not lay out over: {name}")))
+            .ok_or_else(|| {
+                SuperDscError::new(format!("a dim scratchy does not lay out over: {name}"))
+            })
     }
 
     /// [`Dim::of_name`] over a layout.
@@ -316,7 +330,19 @@ impl Serialize for Component {
 /// A dataspace's element format as `labeledDs_` writes it: its `wordLength`, then its
 /// `dataFormat_`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WireDf(pub Df);
+pub struct WireDf(Df);
+
+impl WireDf {
+    /// The dataspace format `v`.
+    pub const fn new(v: Df) -> Self {
+        Self(v)
+    }
+
+    /// The format.
+    pub const fn get(self) -> Df {
+        self.0
+    }
+}
 
 impl Serialize for WireDf {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
@@ -360,9 +386,19 @@ pub struct IndexCopies {
 
 /// A labeled dataspace's name, `Tensor<place>`: its place in `labeledDs_` (`dsName_`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TensorName(pub u32);
+pub struct TensorName(u32);
 
 impl TensorName {
+    /// The name of place `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its place.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
     /// The most dataspaces an op labels: its operands.
     pub const MAX: usize = 16;
 
@@ -393,9 +429,14 @@ impl Serialize for TensorName {
 
 /// A compute op's reference to a labeled dataspace, `Tensor<i>-idx<i>`: its name at its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LdsRef(pub u32);
+pub struct LdsRef(u32);
 
 impl LdsRef {
+    /// The reference to place `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
     /// The dataspace it names, its place in `labeledDs_`.
     pub const fn place(self) -> u32 {
         self.0
@@ -1041,7 +1082,11 @@ impl Indirection {
 /// ```
 /// `coordinates_` is a [`Coordinates`], which only [`build_coordinates`] makes:
 /// ```compile_fail,E0451
-/// let c = ktir_superdsc::wire::Coordinates { coord_info: Default::default() }; // E0451: private
+/// let c = ktir_superdsc::wire::Coordinates {
+///     coord_info: Default::default(),
+///     core_id_to_wk_slice: Default::default(),
+///     stick: todo!(),
+/// }; // E0451: private fields
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ScheduleTree {
@@ -2918,7 +2963,7 @@ pub fn hbm_seg_off(addr: u64) -> (u64, u64) {
 /// must be a `cargo build` failure, never a silently-wrong on-card address.
 pub fn segment_base(arg_index: usize) -> Result<u64, SuperDscError> {
     SEGMENT_OFFSETS.get(arg_index).copied().ok_or_else(|| {
-        SuperDscError(format!(
+        SuperDscError::new(format!(
             "per-core HBM addressing: arg_index {arg_index} exceeds the {} available 16 GiB \
              HBM segments (SEGMENT_OFFSETS, torch-spyre constants.py:44). An op with >{} \
              distinct dataspaces cannot give each its own non-aliasing segment — refusing to \

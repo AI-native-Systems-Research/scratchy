@@ -104,8 +104,8 @@ impl Experts {
 
     fn qmv(&self) -> AffineQmvConstants {
         AffineQmvConstants {
-            k: KDimI32(self.k_in as i32),
-            n: NDimI32(self.n_out as i32),
+            k: KDimI32::new(self.k_in as i32),
+            n: NDimI32::new(self.n_out as i32),
             codes: AffineCodes::AsWritten,
         }
     }
@@ -165,11 +165,11 @@ fn f32s(buf: &common::Buffer, n: usize) -> Vec<f32> {
 /// renormalized and scaled by the routed scaling factor last.
 fn nemotron_route(scale: f32) -> RouteProgram {
     RouteProgram {
-        pre: RoutePre::SigmoidBias(LayerId(0)),
+        pre: RoutePre::SigmoidBias(LayerId::new(0)),
         scale: None,
         post: RoutePost::Renorm,
         expert_scale: None,
-        post_scale: Some(Scale(scale)),
+        post_scale: Some(Scale::new(scale)),
     }
 }
 
@@ -246,8 +246,8 @@ impl Block {
 
     fn route_pipeline(&self, d: &common::Device) -> BakedPipeline {
         let c = MoeRouteConstants {
-            experts: NumExperts(self.experts as u32),
-            top_k: TopK(self.k as u32),
+            experts: NumExperts::new(self.experts as u32),
+            top_k: TopK::new(self.k as u32),
             program: self.program,
         };
         let bn = if self.experts > 128 { 64 } else { 32 };
@@ -261,7 +261,7 @@ impl Block {
     }
 
     fn rows(&self) -> GatherRows {
-        GatherRows::Tokens(TopK(self.k as u32))
+        GatherRows::Tokens(TopK::new(self.k as u32))
     }
 
     /// The fused ungated command's constants; `routed`: it routes the token itself.
@@ -277,7 +277,7 @@ impl Block {
         .into();
         if routed {
             c.extend(Vec::<ConstantValue>::from(RoutedConstants {
-                experts: NumExperts(self.experts as u32),
+                experts: NumExperts::new(self.experts as u32),
                 program: self.program,
             }));
         }
@@ -287,7 +287,7 @@ impl Block {
     fn combine_pipeline(&self, d: &common::Device) -> BakedPipeline {
         let c = AffineCombineQmvConstants {
             qmv: self.fc2.qmv(),
-            top_k: TopK(self.k as u32),
+            top_k: TopK::new(self.k as u32),
             gate_scale: false,
             residual: false,
             sorted_rows: false,
@@ -334,7 +334,7 @@ impl Block {
     fn reference_route(&self) -> (Vec<u32>, Vec<f32>) {
         let logits = f32s(&self.logits, self.tokens * self.experts);
         let bias: Vec<f32> = common::read_slice(&self.bias, self.experts);
-        let Some(Scale(scale)) = self.program.post_scale else {
+        let Some(scale) = self.program.post_scale.map(|s| s.get()) else {
             unreachable!("nemotron's program scales last")
         };
         let sigmoid = |x: f32| 1.0f32 / (1.0 + (-x).exp());
@@ -543,7 +543,7 @@ fn fused_ungated_command_matches_the_split_chain_and_the_routing_command() {
             "activation",
             "relu2_bf16",
             GeluConstants {
-                elements: ElementCount(n_act as u32),
+                elements: ElementCount::new(n_act as u32),
             }
             .into(),
         )

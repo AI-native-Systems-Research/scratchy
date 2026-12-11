@@ -30,6 +30,31 @@ pub use crate::kernel_consts::{
 };
 use crate::tape::{ArenaOffset, ArenaSpan, CUDA_ACT_BYTES, WeightIx};
 
+/// A step's `f32` constant (an `eps`, a `scale`, a `cap`), equal to another when their bits are:
+/// the float a kernel takes, with the `Eq` a step derives.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ExactF32(f32);
+
+impl ExactF32 {
+    /// The constant `v`.
+    pub const fn new(v: f32) -> Self {
+        Self(v)
+    }
+
+    /// The float it holds.
+    pub const fn get(self) -> f32 {
+        self.0
+    }
+}
+
+impl PartialEq for ExactF32 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for ExactF32 {}
+
 /// One launch-emitting step of a lowered tape, its operands already resolved: one kernel launch,
 /// or two stream-ordered launches (a `RopeAppend` rotates K, then writes the cache).
 ///
@@ -638,7 +663,7 @@ impl GateUpActBf16 {
         let Some(split) = self.kernel.gemv_split() else {
             return Some(0);
         };
-        let Some(one) = gemv_scratch_bytes(self.gate.n, 1, split.splits) else {
+        let Some(one) = gemv_scratch_bytes(self.gate.n, 1, split.get()) else {
             return None;
         };
         one.checked_mul(2)
@@ -693,7 +718,7 @@ impl ExpertGateUpGemvBf16 {
         let Some(pairs) = self.fold.gate.m.checked_mul(self.fold.gate.top_k) else {
             return None;
         };
-        let Some(one) = gemv_scratch_bytes(n, pairs, self.split.splits) else {
+        let Some(one) = gemv_scratch_bytes(n, pairs, self.split.get()) else {
             return None;
         };
         one.checked_mul(2)
@@ -840,8 +865,8 @@ pub struct ScaleBf16 {
     pub out: ArenaOffset,
     pub rows: u32,
     pub cols: u32,
-    /// `scale` as its bits (`f32::to_bits`), so the step is `Eq`.
-    pub scale_bits: u32,
+    /// `scale`.
+    pub scale: ExactF32,
 }
 
 /// `y[r, c] = x[r, c] / rms(x[r, :])`, `rms(x) = sqrt(mean(x²) + eps)`, bf16 in and out, computed
@@ -852,8 +877,8 @@ pub struct RmsNormUnitBf16 {
     pub y: ArenaOffset,
     pub rows: u32,
     pub cols: u32,
-    /// `eps` as its bits (`f32::to_bits`).
-    pub eps_bits: u32,
+    /// `eps`.
+    pub eps: ExactF32,
 }
 
 /// `out = x · scale[0]` over `[rows, cols]`, `scale` a `[1]` bf16 weight, computed in f32 and
@@ -875,8 +900,8 @@ pub struct SoftCapBf16 {
     pub out: ArenaOffset,
     pub rows: u32,
     pub cols: u32,
-    /// `cap` as its bits (`f32::to_bits`).
-    pub cap_bits: u32,
+    /// `cap`.
+    pub cap: ExactF32,
 }
 
 /// Which lane a CUDA rope kernel rotates each rotated lane with: exactly the pairings its
@@ -1000,16 +1025,22 @@ pub const fn gemv_split_chunks(chunks: u32, splits: u32) -> u32 {
 /// A decode GEMV's K split, written into its step when the step is emitted ([`gemv_splits`] of the
 /// step's shape and pairs). The player launches it as stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct GemvSplit {
-    pub splits: u32,
-}
+pub struct GemvSplit(u32);
 
 impl GemvSplit {
+    /// The split into `splits` slices, as a baked tape names it: [`Self::of`] is the rule.
+    pub const fn new(splits: u32) -> Self {
+        Self(splits)
+    }
+
+    /// Its slices.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
     /// The split of an `n` × `k` GEMV over `pairs` slices ([`gemv_splits`]).
     pub const fn of(n: u32, k: u32, pairs: u32) -> Self {
-        Self {
-            splits: gemv_splits(n, k, pairs),
-        }
+        Self(gemv_splits(n, k, pairs))
     }
 }
 
@@ -1070,7 +1101,7 @@ impl GemvGroupBf16 {
         let mut i = 0;
         while i < upto && i < 3 {
             if let (Some(g), Some(split)) = (members[i], splits[i]) {
-                let Some(bytes) = gemv_scratch_bytes(g.n, 1, split.splits) else {
+                let Some(bytes) = gemv_scratch_bytes(g.n, 1, split.get()) else {
                     return None;
                 };
                 let Some(sum) = total.checked_add(bytes) else {
@@ -1113,8 +1144,8 @@ pub struct RmsNormBf16 {
     pub y: ArenaOffset,
     pub rows: u32,
     pub cols: u32,
-    /// `eps` as its bits (`f32::to_bits`), so the step is `Eq`; [`Self::eps`] reads it back.
-    pub eps_bits: u32,
+    /// `eps`, which [`Self::eps`] reads.
+    pub eps: ExactF32,
     #[serde(serialize_with = "serialize_gain_convention")]
     pub convention: GainConvention,
     /// The kernel the player launches: chosen when the step is emitted ([`NormKernel::of`]).
@@ -1157,7 +1188,7 @@ fn serialize_gain_convention<S: serde::Serializer>(
 impl RmsNormBf16 {
     /// The norm's `eps`.
     pub const fn eps(&self) -> f32 {
-        f32::from_bits(self.eps_bits)
+        self.eps.get()
     }
 }
 
@@ -1401,14 +1432,14 @@ pub struct RopeQ {
 pub struct HeadNorms {
     pub q_gain: WeightIx,
     pub k_gain: WeightIx,
-    /// `eps` as its bits (`f32::to_bits`), so the step is `Eq`.
-    pub eps_bits: u32,
+    /// `eps`.
+    pub eps: ExactF32,
 }
 
 impl HeadNorms {
     /// The norms' `eps`.
     pub const fn eps(&self) -> f32 {
-        f32::from_bits(self.eps_bits)
+        self.eps.get()
     }
 }
 
@@ -1431,9 +1462,9 @@ pub struct AttnPrefillBf16 {
     pub q_heads: u32,
     pub kv_heads: u32,
     pub head_dim: u32,
-    /// `scale` as its bits (`f32::to_bits`), so the step is `Eq`; [`Self::scale`] reads it back.
+    /// `scale`, which [`Self::scale`] reads.
     /// The kernel folds it into `log2(e)`.
-    pub scale_bits: u32,
+    pub scale: ExactF32,
     /// The keys a query row sees, its last `window` positions (a non-zero multiple of
     /// [`ATTN_WINDOW_MULTIPLE`]); `None` for full causal attention. The head-dim-256 kernels take
     /// it as a launch argument (0 for `None`); the head-dim-512 kernels are #885's 13b-3.
@@ -1443,7 +1474,7 @@ pub struct AttnPrefillBf16 {
 impl AttnPrefillBf16 {
     /// The softmax scale: `head_dim^-0.5` for qwen3.5.
     pub const fn scale(&self) -> f32 {
-        f32::from_bits(self.scale_bits)
+        self.scale.get()
     }
 }
 
@@ -1620,15 +1651,14 @@ pub struct GatedDeltaNetBf16 {
     pub head_k: u32,
     pub head_v: u32,
     pub conv_kernel: u32,
-    /// The gated norm's `eps` (`rms_norm_eps`) as its bits (`f32::to_bits`), so the step is `Eq`;
-    /// [`Self::eps`] reads it back.
-    pub eps_bits: u32,
+    /// The gated norm's `eps` (`rms_norm_eps`), which [`Self::eps`] reads.
+    pub eps: ExactF32,
 }
 
 impl GatedDeltaNetBf16 {
     /// The gated norm's `eps`.
     pub const fn eps(&self) -> f32 {
-        f32::from_bits(self.eps_bits)
+        self.eps.get()
     }
 
     /// The query scale, `head_k^-½`.
@@ -1758,8 +1788,8 @@ pub enum RouteProgram {
     /// the picks, then each times its expert's `expert_scale` entry (Gemma 4;
     /// `kernels/moe_route_bf16.cu`'s scaled program).
     TopKScaledSoftmax {
-        /// `scale` as its bits (`f32::to_bits`).
-        scale_bits: u32,
+        /// `scale`.
+        scale: ExactF32,
         /// `router.per_expert_scale`, `[experts]` bf16.
         expert_scale: WeightIx,
     },
@@ -2144,19 +2174,19 @@ impl CudaStep {
     pub const fn gemv_split(&self) -> Option<(u32, u32, u32)> {
         match *self {
             Self::Gemv(GemvBf16 { gemm, split }) | Self::GemvFp8(GemvBf16 { gemm, split }) => {
-                Some((gemm.n, 1, split.splits))
+                Some((gemm.n, 1, split.get()))
             }
             Self::RouterLogits(RouterLogitsBf16 {
                 experts,
                 kernel: MatmulKernel::Gemv(split),
                 ..
-            }) => Some((experts, 1, split.splits)),
+            }) => Some((experts, 1, split.get())),
             Self::ExpertGemv(ExpertGemvSplitBf16 { gemv: g, split }) => {
                 let (n, _) = g.n_k();
                 let Some(pairs) = g.m.checked_mul(g.top_k) else {
                     return None;
                 };
-                Some((n, pairs, split.splits))
+                Some((n, pairs, split.get()))
             }
             Self::RouterLogits(_)
             | Self::Embed(_)

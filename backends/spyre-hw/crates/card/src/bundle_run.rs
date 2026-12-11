@@ -190,7 +190,7 @@ fn split_raw(s: &str) -> Result<u32> {
 /// A producer's reserved device constants (see [`RESERVED_TID_FLOOR`]) are single values: an
 /// rmsnorm's `1/cols`, a `Program::ScalarMul`'s multiplier. They bind exactly like any other fp16
 /// tensor, so all this spelling saves is a two-byte file — but a two-byte file is precisely where a
-/// launch goes wrong in silence, because nothing about `t4294967275=/tmp/x.bin` says WHICH number is
+/// launch goes wrong in silence, because nothing about `t4294967275=<dir>/x.bin` says WHICH number is
 /// in it, and a scale is the one operand whose wrongness is a clean rescaling of an otherwise
 /// correct-looking answer. `const:t4294967275=12.0` puts the value in the command, where the run's
 /// own log records it.
@@ -751,14 +751,14 @@ fn run_loaded(
         // is rejected (`sync rc=-1`) with the image verified and every segment writable. Minimal
         // nonzero values: the vocab is the read-back tensor's element count, which is what the logits
         // shadow is sized from, and one page of one slot is the smallest pool that exists.
-        crate::superdsc_exec::Vocab(
+        crate::superdsc_exec::Vocab::new(
             pf.places
                 .iter()
                 .find(|p| p.role == "Logits")
                 .map_or(1, |p| (p.size / 2) as usize),
         ),
-        crate::superdsc_exec::KvDim(1),
-        crate::superdsc_exec::PoolPages(1),
+        crate::superdsc_exec::KvDim::new(1),
+        crate::superdsc_exec::PoolPages::new(1),
     )?;
 
     // ⛔ THE COUNT IS THE BOUND TENSORS, and a mismatch refuses EVERY launch rather than running a

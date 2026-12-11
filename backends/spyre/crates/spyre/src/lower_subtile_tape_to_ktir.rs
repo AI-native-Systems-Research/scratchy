@@ -414,7 +414,7 @@ fn chain_skeleton<F: RopeForm>(
     let mut fresh = 0u32;
     let mut ssa = || {
         fresh += 1;
-        Ssa(fresh + n as u32)
+        Ssa::new(fresh + n as u32)
     };
     let shape_of = |op: Operation<'static>, rows: i64, cols: i64| {
         op.with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(vec![rows, cols])))
@@ -425,7 +425,7 @@ fn chain_skeleton<F: RopeForm>(
     // mint's arity — three inputs plus the output — before minting).
     let mut tiles = Vec::with_capacity(n);
     for (i, tr) in operands.iter().enumerate() {
-        let p = Ssa(i as u32);
+        let p = Ssa::new(i as u32);
         let ((rows, cols), (r0, c0, rlen, clen)) = extent(tr);
         let v = ssa();
         ops.push(shape_of(
@@ -484,7 +484,7 @@ fn chain_skeleton<F: RopeForm>(
             name: a.str(format!("{stem}_s{}", node.id.index())),
             arguments: a.args(
                 (0..n)
-                    .map(|i| (Ssa(i as u32), IrType::Index))
+                    .map(|i| (Ssa::new(i as u32), IrType::Index))
                     .collect::<Vec<_>>(),
             ),
             operations: a.ops(ops),
@@ -1603,13 +1603,13 @@ fn declare_dims<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 /// The PRODUCER half over a whole UNROLLED graph: one KTIR program per node, plus the bundle layout
 /// every one of them resolves its addresses through.
 ///
-/// ⛔⛔⛔ THIS USED TO BE CALLED `lower_graph_to_superdsc`, AND KEEPING THAT NAME THROUGH THE SPLIT IS
-/// WHAT WENT WRONG. It is `ibm/main`'s function, text unchanged — but main's `lower_one_node` returned
-/// SuperDSC descriptors and this one returns KTIR programs, so the body silently stopped producing what
-/// its name, its doc and its own worklist error (`"{} SuperDSC op(s) emitted ok"`) all still claim. A
-/// caller that asked it for descriptors got `EmittedOp::bare` — `op: None`, `time: 1` — and every
-/// question it then asked of them ("how many descriptors?", "is this op tiled?") was answered about a
-/// program instead. The WHOLE lowering is [`lower_graph_to_superdsc`] below; this is its first half.
+/// ⛔⛔⛔ THIS IS NOT `lower_graph_to_superdsc`, AND THE NAME IS WHAT KEEPS THE TWO APART. It is
+/// `ibm/main`'s function, text unchanged — but main's `lower_one_node` returns SuperDSC descriptors
+/// and this one returns KTIR programs, so under main's name the body would silently not produce what
+/// its name, its doc and its own worklist error (`"{} SuperDSC op(s) emitted ok"`) all claim. A
+/// caller asking it for descriptors would get `EmittedOp::bare` — `op: None`, `time: 1` — and every
+/// question it then asked of them ("how many descriptors?", "is this op tiled?") would be answered
+/// about a program instead. The WHOLE lowering is [`lower_graph_to_superdsc`] below; this is its first half.
 pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
     weight_ids: &std::collections::HashSet<u32>,
@@ -1662,7 +1662,7 @@ pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 // A MALFORMED matmul is an immediate hard stop (it must never bake);
                 // every other op kind accumulates into the worklist for one combined Err.
                 if matches!(node.op, SubOp::MatmulTile { .. }) {
-                    return Err(SuperDscError(s));
+                    return Err(SuperDscError::new(s));
                 }
                 unhandled.insert(s);
             }
@@ -1672,7 +1672,7 @@ pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         }
     }
     if !unhandled.is_empty() {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "{} SubtileIR op kind(s) have no KTIR construction ({} program(s) built ok, \
              {} host-routed). WORKLIST: [{}]",
             unhandled.len(),
@@ -1716,7 +1716,7 @@ pub fn lower_graph_to_superdsc<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     let mut ops: Vec<EmittedOp<T>> = Vec::with_capacity(programs.len());
     for e in &programs {
         if e.ktir.is_none() {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "{}: no KTIR program — the node lowering declined this op, and a bundle short a \
                  program computes something else",
                 e.op_name
@@ -1732,7 +1732,7 @@ pub fn lower_graph_to_superdsc<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 &mut fp8_quantized,
             )
             .map_err(|err| {
-                SuperDscError(format!("{}: KTIR -> SuperDSC: {}", e.op_name, err.message))
+                SuperDscError::new(format!("{}: KTIR -> SuperDSC: {}", e.op_name, err.get()))
             })?,
         );
     }
@@ -1948,7 +1948,7 @@ pub(crate) fn gemm_weight_host_pairs<F: RopeForm>(
          -> Result<u32, SuperDscError> {
             spans.sort_unstable();
             if spans[0].0 != 0 {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "gemm weight t{w}: its matmul consumers' {axis} views start at {}, not 0 — \
                      a B operand is read whole from zero, so the host pair would under-state \
                      the checkpoint and the failure would move to load",
@@ -1958,7 +1958,7 @@ pub(crate) fn gemm_weight_host_pairs<F: RopeForm>(
             let mut end = 0;
             for &(start, span_end) in &spans {
                 if start > end {
-                    return Err(SuperDscError(format!(
+                    return Err(SuperDscError::new(format!(
                         "gemm weight t{w}: its matmul consumers' {axis} views leave a gap \
                          {end}..{start} — an NK or K split tiles exactly, so this is a \
                          lowering defect, not a staging fact"
@@ -1967,7 +1967,7 @@ pub(crate) fn gemm_weight_host_pairs<F: RopeForm>(
                 end = end.max(span_end);
             }
             if end > stated_len {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "gemm weight t{w}: its matmul consumers' {axis} views reach {end} past the \
                      tensor's stated extent {stated_len} — a view OVERRUNNING its own tensor, \
                      which no downstream law can catch"
@@ -2039,7 +2039,7 @@ pub fn paged_step_of_ir<F: RopeForm>(
             }
             // The K cache is the resident prefix's K — input 1.
             let cache = n.inputs.get(1).ok_or_else(|| {
-                SuperDscError(format!(
+                SuperDscError::new(format!(
                     "AttnDecode t{} states no K cache input",
                     n.output.tensor.index()
                 ))
@@ -2048,7 +2048,7 @@ pub fn paged_step_of_ir<F: RopeForm>(
             let Some(cache_slots) =
                 std::num::NonZeroU32::new(rows).filter(|r| r.get().is_multiple_of(slots))
             else {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "AttnDecode t{}: its K cache holds {rows} slots, not a whole number of \
                      {slots}-slot pages",
                     n.output.tensor.index()
@@ -2063,7 +2063,7 @@ pub fn paged_step_of_ir<F: RopeForm>(
             if let Some(prev) = &out.first()
                 && (prev.pages, prev.page_slots) != (pages, slots)
             {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "the graph's attention classes disagree about the pool (class 0 holds {} \
                      page(s) of {} slot(s), this class {} of {}) — one block table serves every \
                      layer",
@@ -2082,7 +2082,7 @@ pub fn paged_step_of_ir<F: RopeForm>(
             ))
             .map(scratchy_triton_splice::WalkBlocks::new)
             .ok_or_else(|| {
-                SuperDscError(format!(
+                SuperDscError::new(format!(
                     "AttnDecode t{}: its rung walks no page of its {}-page view",
                     n.output.tensor.index(),
                     view.get()
@@ -2102,7 +2102,7 @@ pub fn paged_step_of_ir<F: RopeForm>(
             };
             match &step_of_class {
                 Some(prev) if prev != &step => {
-                    return Err(SuperDscError(format!(
+                    return Err(SuperDscError::new(format!(
                         "the class's attentions disagree about its paged step ({prev:?} vs \
                          {step:?}) — one page table, one mask stack and one write-row table serve \
                          every layer of a geometry"
@@ -2215,7 +2215,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                     // A host-routed op runs off the device, so it has no program and binds nothing. It
                     // still occupies a position in the node order, so it contributes an empty entry.
                     NodeLowering::HostRouted(_) => Vec::new(),
-                    NodeLowering::Unhandled(why) => return Err(SuperDscError(why)),
+                    NodeLowering::Unhandled(why) => return Err(SuperDscError::new(why)),
                 };
                 let mut out = Vec::with_capacity(ops.len());
                 for e in ops {
@@ -2228,7 +2228,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                     let staggered = ktir_superdsc::emit::whole_function::staggered_sources::<
                         ktir_core::ddl_binds::Baked,
                     >(&k)
-                    .map_err(|e| SuperDscError(e.message))?
+                    .map_err(|e| SuperDscError::new(e.get().to_owned()))?
                     .into_iter()
                     .collect::<Vec<_>>();
                     let mask = match k.mask {
@@ -2237,7 +2237,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                         // tensor, whose rows are the pool's token slots.
                         Some(mid) => {
                             if !k.bindings.contains(&mid) {
-                                return Err(SuperDscError(format!(
+                                return Err(SuperDscError::new(format!(
                                     "the mask buffer t{mid} is not among this program's parameters \
                                      — the attention bound a mask its own program never declares"
                                 )));
@@ -2248,7 +2248,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                                 .map(|b| b.get() as usize)
                                 .filter(|&t| t < ir.tensors.len())
                                 .ok_or_else(|| {
-                                    SuperDscError(format!(
+                                    SuperDscError::new(format!(
                                         "the attention binding mask t{mid} binds no K pool at \
                                          position 2 — the paged walk's order is q, out, k pool, \
                                          v pool, page table, mask"
@@ -2288,7 +2288,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         for (args, m, marks) in lowered? {
             if let Some(m) = m {
                 if let Some(&(_, prev_cap)) = masks.iter().find(|&&(_, c)| c != m.1) {
-                    return Err(SuperDscError(format!(
+                    return Err(SuperDscError::new(format!(
                         "the attention masks must share one prefix capacity (one K pool), but \
                          {prev_cap} and {} were both emitted",
                         m.1
@@ -2343,7 +2343,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "the attention binds its masks at [{}] but the paged step's {} class(es) at {} \
                      window(s) name [{}] — the step's sources have one family of ids",
                     show(&bound),
@@ -2355,7 +2355,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             // The classes share one pool (refused at the mint), so one capacity comparison
             // serves every class's step.
             if cap as usize != p.capacity() {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "the attention's K pool holds {cap} slots but the paged step states {} — one \
                      pool, two capacities",
                     p.capacity()
@@ -2367,7 +2367,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         }
         (None, []) => None,
         (masks, paged) => {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "the attention programs bind masks {masks:?} while the graph's paged step is \
                  {paged:?} — the two are one statement of one attention"
             )));
@@ -2393,7 +2393,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             load_consts.iter().map(|&(tid, _)| tid).collect();
         for &tid in staggered.keys() {
             if !staged.contains(&tid) {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "the arrangement propagation marked t{tid} — a parameter outside the \
                      sampler's own staged set (the load-const tables; the seat's per-step \
                      staging carries no arrangement). No stager carries an arrangement for \
@@ -2430,7 +2430,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // ⭐ THE BANK PADS, off the same reading the placement reserves the banks by.
         bank_pads: blocks
             .banks(ir)
-            .map_err(SuperDscError)?
+            .map_err(SuperDscError::new)?
             .into_iter()
             .filter(|(_, rows)| rows.stated() != rows.staged())
             .collect(),
@@ -2481,7 +2481,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
     let sample: Vec<_> = match (mints.next(), mints.next()) {
         (None, _) => Vec::new(),
         (Some(_), Some(_)) => {
-            return Err(SuperDscError(
+            return Err(SuperDscError::new(
                 "two Sample nodes in one graph — the mint appends exactly one to a rung; a second \
                  means two mints ran over one graph"
                     .to_string(),
@@ -2538,7 +2538,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
     let chain: Vec<(u32, crate::wiring::LoadConst)> = match (stages.next(), stages.next()) {
         (None, _) => Vec::new(),
         (Some(_), Some(_)) => {
-            return Err(SuperDscError(
+            return Err(SuperDscError::new(
                 "two ChainStage nodes in one graph — the mint splices exactly one pair into a \
                  rung; a second means two mints ran over one graph"
                     .to_string(),
@@ -2688,13 +2688,13 @@ pub fn staggered_of_ir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         {
             NodeLowering::Ops(v) => v,
             NodeLowering::HostRouted(_) => continue,
-            NodeLowering::Unhandled(why) => return Err(SuperDscError(why)),
+            NodeLowering::Unhandled(why) => return Err(SuperDscError::new(why)),
         };
         for e in ops {
             let Some(k) = e.ktir else { continue };
             out.extend(
                 ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(&k)
-                    .map_err(|e| SuperDscError(e.message))?,
+                    .map_err(|e| SuperDscError::new(e.get().to_owned()))?,
             );
         }
     }
@@ -2745,7 +2745,7 @@ pub fn sample_seat_of_ir<F: RopeForm>(
         .filter(|n| matches!(n.op, SubOp::Sample { .. }));
     match (mints.next(), mints.next()) {
         (None, _) => Ok(None),
-        (Some(_), Some(_)) => Err(SuperDscError(
+        (Some(_), Some(_)) => Err(SuperDscError::new(
             "two Sample nodes in one graph — the mint appends exactly one to a rung; a second \
              means two mints ran over one graph"
                 .to_string(),
@@ -2845,14 +2845,14 @@ pub fn result_dtype_of_ir<F: RopeForm>(
         .find(|n| n.output.tensor == ir.result)
         .expect("validate demands the result is an op output, so it has a writer");
     let dfs = scratchy_triton_splice::operand_dfs(node, ir)
-        .map_err(|e| SuperDscError(format!("the result's dtype: {e}")))?;
+        .map_err(|e| SuperDscError::new(format!("the result's dtype: {e}")))?;
     let Some(dfs) = dfs else {
         return Ok(scratchy_tensors::DType::F16);
     };
     dfs.iter()
         .find(|(tid, _)| *tid == ir.result.index() as u32)
         .ok_or_else(|| {
-            SuperDscError(
+            SuperDscError::new(
                 "the result's producer binds no parameter for the result tensor — the \
                  registry's operand-order contract (output LAST) is violated"
                     .to_string(),
@@ -2866,7 +2866,7 @@ pub fn result_dtype_of_ir<F: RopeForm>(
             // The door's own mapping law states an i32 buffer as SenUint32; the
             // consumer reads raw LE int32 words either way.
             ktir_superdsc::superdsc_opspec::Df::SenUint32 => Ok(scratchy_tensors::DType::I32),
-            ktir_superdsc::superdsc_opspec::Df::SenInt8 => Err(SuperDscError(
+            ktir_superdsc::superdsc_opspec::Df::SenInt8 => Err(SuperDscError::new(
                 "the result's kernel states an int8 output, which no consumer reads back \
                  today — state a dtype the readback knows (f16, bf16, f32, fp8, i32)"
                     .to_string(),
@@ -2945,7 +2945,7 @@ fn kernel_retile(
             let k = fp8_k_pad(in_k) as u64;
             let n = out_n as u64;
             if !k.is_multiple_of(2) || !n.is_multiple_of(64) {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "fp8 W8A8 weight t{w_tid}: packed tile needs K({k})%2==0 and N({n})%64==0"
                 )));
             }
@@ -2979,7 +2979,7 @@ fn kernel_retile(
                 word_length: Fp16::WORD_LENGTH,
             })
         }
-        other => Err(SuperDscError(format!(
+        other => Err(SuperDscError::new(format!(
             "kernel weight t{w_tid}: a matmul kernel is staged at fp16 or fp8, not {other:?}"
         ))),
     }
@@ -3084,7 +3084,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             match instr {
                 Instr::OpenLoop { bound, .. } => {
                     if open.is_some() {
-                        return Err(SuperDscError(
+                        return Err(SuperDscError::new(
                             "reroll-superdsc: a nested layer loop — the TapeBuilder typestate \
                              forbids nesting, so the tape is not one this walk built"
                                 .into(),
@@ -3093,7 +3093,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                     let it = match bound {
                         LoopBound::Const(it) => *it,
                         LoopBound::Runtime(_) => {
-                            return Err(SuperDscError(
+                            return Err(SuperDscError::new(
                                 "reroll-superdsc: a runtime-bounded layer loop is unsupported \
                                  (the decode layer count is a compile-time Const)"
                                     .into(),
@@ -3101,7 +3101,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                         }
                     };
                     if it == 0 {
-                        return Err(SuperDscError(
+                        return Err(SuperDscError::new(
                             "reroll-superdsc: a zero-iteration layer loop — reroll found a \
                              repeating body of no layers"
                                 .into(),
@@ -3111,7 +3111,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 }
                 Instr::CloseLoop { .. } => {
                     let Some((o, it)) = open.take() else {
-                        return Err(SuperDscError(
+                        return Err(SuperDscError::new(
                             "reroll-superdsc: a CloseLoop with no OpenLoop — unbalanced brackets"
                                 .into(),
                         ));
@@ -3122,13 +3122,13 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             }
         }
         if open.is_some() {
-            return Err(SuperDscError(
+            return Err(SuperDscError::new(
                 "reroll-superdsc: an OpenLoop with no CloseLoop — unbalanced brackets".into(),
             ));
         }
     }
     if loops.is_empty() {
-        return Err(SuperDscError(
+        return Err(SuperDscError::new(
             "reroll-superdsc: no layer loop in the rerolled tape (no OpenLoop/CloseLoop) — \
              reroll_subtile_tape found no repeating body"
                 .into(),
@@ -3250,7 +3250,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                     // Unreachable in practice — the loop scan above refused runtime bounds
                     // before the walk started — but the match must be exhaustive.
                     LoopBound::Runtime(_) => {
-                        return Err(SuperDscError(
+                        return Err(SuperDscError::new(
                             "reroll-superdsc: a runtime-bounded layer loop is unsupported (the \
                              decode layer count is a compile-time Const)"
                                 .into(),
@@ -3378,7 +3378,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                             n.output.tensor.index()
                         );
                         eprintln!("[spyre-gemm-weights] REFUSING TO BAKE: {msg}");
-                        return Err(SuperDscError(msg));
+                        return Err(SuperDscError::new(msg));
                     }
                     None => {}
                 }
@@ -3496,7 +3496,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                     }
                     NodeLowering::Unhandled(s) => {
                         if matches!(n.op, SubOp::MatmulTile { .. }) {
-                            return Err(SuperDscError(s));
+                            return Err(SuperDscError::new(s));
                         }
                         unhandled.insert(s);
                     }
@@ -3507,7 +3507,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         }
     }
     if !unhandled.is_empty() {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "reroll-superdsc: {} unhandled op kind(s): [{}]",
             unhandled.len(),
             unhandled.into_iter().collect::<Vec<_>>().join(", "),
@@ -3520,7 +3520,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     declare_dims(&mut suffix, ir, model);
     for (bi, b) in bodies.iter().enumerate() {
         if b.layer_ids.len() != b.iters as usize {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "reroll-superdsc: body {bi} has {} KV-writer layer ids but its loop runs {} \
                  iterations — the layer cannot be named for every launch, so the true layer order \
                  is unknown and the launch table cannot be built",
@@ -3546,7 +3546,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     let total_layers = order.len();
     order.sort_by_key(|&(_, _, id)| id);
     if let Some(w) = order.windows(2).find(|w| w[0].2 == w[1].2) {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "reroll-superdsc: two launches name layer {} (bodies {} and {}) — a layer id appears \
              in two classes' rope tables, so neither owns it",
             w[0].2, w[0].0, w[1].0
@@ -3622,9 +3622,10 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 &mut declare_fp8,
             )
             .map_err(|err| {
-                SuperDscError(format!(
+                SuperDscError::new(format!(
                     "{}: declaring the shared plan's synthetics: {}",
-                    e.op_name, err.message
+                    e.op_name,
+                    err.get()
                 ))
             })?;
         }
@@ -3672,9 +3673,10 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                         &mut probe_fp8,
                     )
                     .map_err(|err| {
-                        SuperDscError(format!(
+                        SuperDscError::new(format!(
                             "{}: probing the bundle's scratchpad plan: {}",
-                            e.op_name, err.message
+                            e.op_name,
+                            err.get()
                         ))
                     })?;
                     // Each operand by the identity its spelling was minted for.
@@ -3810,7 +3812,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             // they enter through the `tids` chain below and are never at any node's
             // inputs, so no copy tid can be in the map.
             if !host_pairs.contains_key(w_tid) {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "reroll-superdsc: gemm weight t{w_tid} was collected from a MatmulTile \
                      but the host-pair walk finds no consumer for it — the collection and \
                      the walk disagree, and the host pair law has no region to read"
@@ -3862,7 +3864,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                          reservation must hold at least prod(device_size)·word_length bytes"
                     );
                     eprintln!("[spyre-gemm-weights] REFUSING TO BAKE: {msg}");
-                    SuperDscError(msg)
+                    SuperDscError::new(msg)
                 };
                 if worker_w != *out_n {
                     return Err(refuse(
@@ -3888,7 +3890,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         let (k, n) = (block.rows as u32, rows * block.cols as u32);
         let desc = kernel_retile(tid, k, n, block.df)?;
         slot_holds(bundle_layout.placements.get(&tid), &desc).map_err(|what| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "reroll-superdsc: bank t{tid} of `[{k}, {}]` kernel blocks re-tiles as a `[{k}, \
                  {n}]` kernel of {} bytes — {what}",
                 block.cols,
@@ -3947,7 +3949,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             continue;
         };
         if p0.segment != w_seg && p0.segment != kv_seg && matches!(p0.role, SegRole::Weight) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "reroll-superdsc: per-layer WEIGHT t{t0} is placed in seg{}, which no launch \
                  shifts — every one of the {} layers would read layer 0's copy. Only NON-per-layer \
                  weights (the final norm, the lm_head / tied embedding) may spill; see \
@@ -3968,7 +3970,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 if let Some(p) = bundle_layout.placements.get(t)
                     && p.segment != p0.segment
                 {
-                    return Err(SuperDscError(format!(
+                    return Err(SuperDscError::new(format!(
                         "reroll-superdsc: per-layer tensor t{t0} changes segment ({} → {}) across \
                          its class's layers — the launch shift is one segment-wide offset, so one \
                          side of the move would be read at a wrong address",
@@ -4005,7 +4007,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 return Ok(BodyKv::OwnsNone);
             };
             match owned.find(|(_, banks)| *banks != first) {
-                Some((t1, _)) => Err(SuperDscError(format!(
+                Some((t1, _)) => Err(SuperDscError::new(format!(
                     "reroll-superdsc: body {b} owns pool tables t{t0} and t{t1}, which the layout \
                      placed in different layers' regions — one launch hands the KV slot one \
                      region, so no launch addresses both"
@@ -4018,7 +4020,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         .iter()
         .map(|&(body, iter)| match body_kv[body as usize] {
             BodyKv::Owns(banks) => banks.get(iter as usize).copied().ok_or_else(|| {
-                SuperDscError(format!(
+                SuperDscError::new(format!(
                     "reroll-superdsc: body {body} launches layer {iter}, but its pool tables \
                      hold {} layer(s)",
                     banks.len()
@@ -4045,7 +4047,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 // it, a window that must begin inside the bank's region — a layer seated below its
                 // class's layer 0 has no shift (`bank_weight_segment`'s seating law).
                 let shift = pj.offset.get().checked_sub(p0.offset.get()).ok_or_else(|| {
-                    SuperDscError(format!(
+                    SuperDscError::new(format!(
                         "reroll-superdsc: body {body}'s layer {iter} weight t{} sits at bank {} \
                          offset {}, below its class's layer-0 t{t0} at offset {} — a launch \
                          window begins inside its bank, so no non-negative shift addresses it",
@@ -4059,7 +4061,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 if let Some(prev) = w_entry
                     && prev != entry
                 {
-                    return Err(SuperDscError(format!(
+                    return Err(SuperDscError::new(format!(
                         "reroll-superdsc: body {body}'s per-layer weights DISAGREE about layer \
                          {iter}'s launch shift ({prev:?} vs {entry:?}, generated from t{t0}) — the \
                          packing did not advance the class's weights together, so no one shift \
@@ -4091,7 +4093,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 && matches!(p0.role, SegRole::Weight)
                 && (pj.bank as u8 != wb || pj.offset.get() != wo.wrapping_add(p0.offset.get()))
             {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "reroll-superdsc: per-layer weight t{tid} (layer {layer} of body {body}, \
                          class-relative {iter}) is placed at bank {bank} offset {off}, but the \
                          launch table addresses it at bank {wb} offset {want} (shift {wo} + \
@@ -4128,7 +4130,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 && !per_layer_tids.contains(&p.tid)
                 && body_reads.contains(ktir_superdsc::place::act_name(p.tid).as_str())
         }) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "reroll-superdsc: a layer's body reads t{}, which is placed in the KV segment \
                  (seg{kv_seg}) but is no layer's own tensor — each of the {} layer launches hands \
                  that segment its own layer's region, so every layer in another bank would read it \
@@ -4147,7 +4149,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         match banks.len() {
             0 => Ok(0), // reads no weights at all: any bank will do, so bind bank 0
             1 => Ok(*banks.iter().next().expect("len 1")),
-            _ => Err(SuperDscError(format!(
+            _ => Err(SuperDscError::new(format!(
                 "reroll-superdsc: the {what} program's weights span weight banks {banks:?}, and a \
                  launch has ONE base per segment — no offset reaches both. The non-per-layer weights \
                  (final norm, lm_head / tied embedding) are placed in ONE bank together for exactly \
@@ -4170,7 +4172,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             .map(|(_, w)| w.0 as u32)
             .unwrap_or(0);
         if group_bank(1 + bi, "body")? != launch_bank {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "reroll-superdsc: body {bi}'s program addresses weight bank(s) {:?}, but its \
                  launches bind bank {launch_bank} — a NON-per-layer weight read inside the layer \
                  loop would need replicating into every bank.",

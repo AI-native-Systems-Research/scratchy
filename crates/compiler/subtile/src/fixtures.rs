@@ -428,7 +428,7 @@ pub fn routed_block(hidden: u32, inter: u32, experts: u32, k: u32) -> LoweringIn
             op(
                 SubOp::ExpertCombine {
                     hidden,
-                    shared: SharedExpertBound(None),
+                    shared: SharedExpertBound::new(None),
                 },
                 vec![Op(10), Op(4)],
             ),
@@ -945,7 +945,6 @@ pub fn buf_byte_sizes(input: &LoweringInput) -> Vec<usize> {
     out
 }
 
-// `orchestrator_kernel_args` was removed alongside the OLD
-// substrate; the new tape-build path constructs kernel args directly
-// via `tk_tape::KernelArg` / `KernelArgRef` / `KernelArgTy` /
-// `U32Source`. The walker rewrite owns this surface now.
+// No kernel-arg fixture here: the tape-build path constructs kernel
+// args directly via `tk_tape::KernelArg` / `KernelArgRef` /
+// `KernelArgTy` / `U32Source`, and the walker owns that surface.

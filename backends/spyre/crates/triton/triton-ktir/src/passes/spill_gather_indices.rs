@@ -76,11 +76,11 @@ pub fn run(module: &mut Module) -> Result<()> {
         if let Some((first, ids)) = homes.get(&x) {
             // The first placement's load must dominate this gather: an op later in the first's own
             // block, or nested under a later op of it.
-            let d = first.0.len() - 1;
-            let dominated = path.0.len() > d
-                && path.0[..d] == first.0[..d]
-                && path.0[d].0 == first.0[d].0
-                && path.0[d].1 > first.0[d].1;
+            let d = first.get().len() - 1;
+            let dominated = path.get().len() > d
+                && path.get()[..d] == first.get()[..d]
+                && path.get()[d].0 == first.get()[d].0
+                && path.get()[d].1 > first.get()[d].1;
             if !dominated {
                 return Err(Refusal::new(
                     PASS,
@@ -89,7 +89,7 @@ pub fn run(module: &mut Module) -> Result<()> {
                          dominate the second — the one buffer the value is written to must be \
                          written before every read of it",
                         op.kind.spelling(),
-                        x.0
+                        x.get()
                     ),
                 ));
             }

@@ -434,7 +434,7 @@ mod tests {
 
     /// The probes' tape variant: their `MAX_BLOCKS_PER_SEQ`.
     const PROBE_VARIANT: TapeVariant = TapeVariant {
-        cap: crate::tape::ids::MaxBlocksPerSeq(128),
+        cap: crate::tape::ids::MaxBlocksPerSeq::new(128),
     };
 
     // ── Test-only kernel→symbol/constants mapping ─────────────────
@@ -676,9 +676,9 @@ mod tests {
         let cv = match kernel {
             KernelId::RmsNorm | KernelId::FusedAddRmsNorm => {
                 crate::tape::kernel_constants::RmsNormConstants {
-                    bucket_m: crate::tape::ids::BucketM(bucket_m),
-                    q_size: crate::tape::ids::QSize(base().q_width()),
-                    rms_norm_eps: crate::tape::ids::RmsNormEps(facts.eps().get()),
+                    bucket_m: crate::tape::ids::BucketM::new(bucket_m),
+                    q_size: crate::tape::ids::QSize::new(base().q_width()),
+                    rms_norm_eps: crate::tape::ids::RmsNormEps::new(facts.eps().get()),
                     weight_offset: facts.norm_offset().get(),
                 }
                 .into()
@@ -742,9 +742,9 @@ mod tests {
                     v.push(ConstantValue::uint(
                         16,
                         crate::tape::ids::DecodeHeads::largest_group(
-                            crate::tape::ids::HeadDim(base().head_dim().get()),
-                            crate::tape::ids::NumQHeads(base().q_heads().get()),
-                            crate::tape::ids::NumKvHeads(base().kv_heads().get()),
+                            crate::tape::ids::HeadDim::new(base().head_dim().get()),
+                            crate::tape::ids::NumQHeads::new(base().q_heads().get()),
+                            crate::tape::ids::NumKvHeads::new(base().kv_heads().get()),
                         )
                         .get(),
                     ));
@@ -909,9 +909,9 @@ mod tests {
     fn via_cache_groups(num_q: usize, head_dim: usize, num_kv: usize) -> usize {
         num_q
             / crate::tape::ids::DecodeHeads::largest_group(
-                crate::tape::ids::HeadDim(head_dim as u32),
-                crate::tape::ids::NumQHeads(num_q as u32),
-                crate::tape::ids::NumKvHeads(num_kv as u32),
+                crate::tape::ids::HeadDim::new(head_dim as u32),
+                crate::tape::ids::NumQHeads::new(num_q as u32),
+                crate::tape::ids::NumKvHeads::new(num_kv as u32),
             )
             .get() as usize
     }

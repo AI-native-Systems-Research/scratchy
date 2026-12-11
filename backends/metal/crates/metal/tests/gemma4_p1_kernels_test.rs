@@ -1792,9 +1792,9 @@ fn rmsnorm_unit_f16_matches_cpu() {
     let x = pseudo(31, rows * width, 2.0);
 
     let constants = RmsNormConstants {
-        bucket_m: BucketM(rows as u32),
-        q_size: QSize(width as u32),
-        rms_norm_eps: RmsNormEps(eps),
+        bucket_m: BucketM::new(rows as u32),
+        q_size: QSize::new(width as u32),
+        rms_norm_eps: RmsNormEps::new(eps),
         weight_offset: 0.0,
     };
     let pipeline = baked_pipeline(
@@ -1817,8 +1817,9 @@ fn rmsnorm_unit_f16_matches_cpu() {
             depth: 1,
         },
         MTLSize {
-            width: scratchy_target_metal::tape::kernel_constants::norm_threads(QSize(width as u32))
-                as usize,
+            width: scratchy_target_metal::tape::kernel_constants::norm_threads(QSize::new(
+                width as u32,
+            )) as usize,
             height: 1,
             depth: 1,
         },
@@ -1896,9 +1897,9 @@ fn rmsnorm_narrow_rows_sum_alike_at_every_covering_threadgroup() {
             let (in_buf, gain_buf) = (raw(&x), raw(&gain));
             let run = |symbol: &str, threads: u32| {
                 let constants = RmsNormConstants {
-                    bucket_m: BucketM(rows as u32),
-                    q_size: QSize(width as u32),
-                    rms_norm_eps: RmsNormEps(1e-6),
+                    bucket_m: BucketM::new(rows as u32),
+                    q_size: QSize::new(width as u32),
+                    rms_norm_eps: RmsNormEps::new(1e-6),
                     weight_offset: 1.0,
                 };
                 let mut constants: Vec<ConstantValue> = constants.into();
@@ -1926,7 +1927,7 @@ fn rmsnorm_narrow_rows_sum_alike_at_every_covering_threadgroup() {
                 let Some(want) = run(symbol, NORM_THREADS) else {
                     return;
                 };
-                let covering = norm_threads(QSize(width as u32));
+                let covering = norm_threads(QSize::new(width as u32));
                 for threads in [covering, 2 * covering, 512] {
                     let got = run(symbol, threads).expect("ran");
                     assert_eq!(got, want, "{symbol} width {width} at {threads} threads");
@@ -2041,7 +2042,7 @@ fn elementwise_f16_kernels_match_cpu() {
     let (elements, scale) = (1000usize, 0.0625f32);
     let constants = ScalarMulConstants {
         scale,
-        elements: ElementCount(elements as u32),
+        elements: ElementCount::new(elements as u32),
     };
     let scalar_mul = baked_pipeline(
         &device,

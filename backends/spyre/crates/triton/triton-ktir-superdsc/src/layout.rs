@@ -176,7 +176,7 @@ pub fn allocate_param_row_outermost(
             ));
         }
     };
-    allocated.map_err(|e| format!("{}: {}", node.func.name, e.0))
+    allocated.map_err(|e| format!("{}: {}", node.func.name, e.get()))
 }
 
 pub fn for_node(node: &KtirNode) -> Result<BundleLayout, Error> {
@@ -321,9 +321,9 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     // PACKED BY ROLE, AT DISJOINT INTRA-SEGMENT OFFSETS — one segment for every parameter the
     // program READS, one for every parameter it STORES THROUGH, and the synthetics alone in a third.
     //
-    // ⛔⛔⛔ IT USED TO BE ONE SEGMENT PER PARAMETER (`segment_base(arg_index)`, offset 0), AND THAT
-    // WAS A CEILING THE DEVICE DOES NOT HAVE. MEASURED: `decoder_layer_one_flat` is 14 parameters and
-    // `decoder_two_layers_flat` is 23, so both were refused for wanting 14/23 of 7 segments — the
+    // ⛔⛔⛔ NOT ONE SEGMENT PER PARAMETER (`segment_base(arg_index)`, offset 0): THAT IS A
+    // CEILING THE DEVICE DOES NOT HAVE. MEASURED: `decoder_layer_one_flat` is 14 parameters and
+    // `decoder_two_layers_flat` is 23, so one segment each refuses both for wanting 14/23 of 7 segments — the
     // whole decoder block, unreachable on an arithmetic of ours. The 7-segment doctrine is stated PER
     // OP: `wire::SEGMENT_OFFSETS`'s own doc says "each I/O arg lives in its OWN 16 GiB segment keyed
     // by its `arg_index` (== `ldsIdx_` == the tensor's position in `op.args`)" and `segment_base`'s
@@ -338,7 +338,7 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     // every pair of placements over their 128-B GRANULE spans — the same granule
     // `resolve_seg_base`'s footprint guard measures an access against (`align128(p.size).max(128)`)
     // — so a pair this module proves disjoint cannot be brought back together by a rounding
-    // disagreement. That is the justification the old refusal said it did not have.
+    // disagreement. That is the justification packing needs.
     //
     // ⭐ AND IT IS THE PRODUCER'S OWN CONSTRUCTION, NOT A SCHEME INVENTED HERE. scratchy's
     // `compute_bundle_layout` (`lower_subtile_tape_to_superdsc.rs`, the `pack` closure) places every
@@ -357,8 +357,8 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     // of which parameters those are — a `ktdp.store` writes through the view — and NOT "the last
     // parameter", which its own doc explains is false when a constant is first used after the output.
     //
-    // ⭐ SO `role` AND `segment` NOW AGREE, and the warning that used to stand here is gone: the role
-    // CHOOSES the segment again ([`pack`] takes only the role), so a downstream worker deriving a
+    // ⭐ SO `role` AND `segment` AGREE: the role
+    // CHOOSES the segment ([`pack`] takes only the role), so a downstream worker deriving a
     // binding region from `role.segment()` reads the same segment the placement states.
     for reg in r.iter() {
         // SIZE IS THE TENSOR'S TRUE FOOTPRINT, VIA THEIR OWN FUNCTION. `synth_footprint_bytes`
@@ -896,7 +896,7 @@ fn convert_swept_tids(node: &KtirNode) -> Result<std::collections::BTreeSet<u32>
         let written = ktir_superdsc::emit::whole_function::store_of_result(f, op)
             .map_err(|e| crate::Error {
                 stage: "layout",
-                message: e.message,
+                message: e.get().to_owned(),
             })?
             .and_then(|s| param_of_tile(s.store.operands.get(1).copied()));
         out.extend(read.into_iter().chain(written));
@@ -1131,7 +1131,7 @@ fn scales_for_program_shape(p: Program, f: &IRFunction<'static>) -> Result<Vec<f
     // dispatches on is the one-statement answer for both.
     let chains = W::program_rmsnorm_chains(f).map_err(|e| crate::Error {
         stage: "layout",
-        message: e.message,
+        message: e.get().to_owned(),
     })?;
     if is_per_program_node(f) {
         return Ok(scales_for(p, f, &chains));
@@ -1160,7 +1160,7 @@ fn scales_for_program_shape(p: Program, f: &IRFunction<'static>) -> Result<Vec<f
     // resolution applies (`splat_fill_values`).
     for v in W::splat_fill_values(f).map_err(|e| crate::Error {
         stage: "layout",
-        message: e.message,
+        message: e.get().to_owned(),
     })? {
         push(v, &mut out);
     }
@@ -1191,9 +1191,9 @@ fn scales_for_program_shape(p: Program, f: &IRFunction<'static>) -> Result<Vec<f
 
 /// THE VALUES THE CHOSEN ENTRY POINT WILL LOOK UP — exactly those, in a fixed order, per `Program`.
 ///
-/// ⛔⛔⛔ THIS USED TO BE "EVERY FLOAT THE PROGRAM SPLATS", AND THAT WAS A REGISTRY DIVERGENCE.
+/// ⛔⛔⛔ THIS IS NOT "EVERY FLOAT THE PROGRAM SPLATS": THAT IS A REGISTRY DIVERGENCE.
 /// `rmsnorm_granite` splats three: the epsilon, `1/D_MODEL` and the reduce seed `0.0`. Registering
-/// the first two put `1/4096` in slot 1, and `compute_bundle_layout`'s scale walk refuses exactly
+/// the first two puts `1/4096` in slot 1, and `compute_bundle_layout`'s scale walk refuses exactly
 /// that, in terms:
 ///
 /// > ⛔ THE EPSILON ONLY — the mean-of-squares divisor is NOT a registry scale. `1/cols` is bound at
@@ -1202,18 +1202,17 @@ fn scales_for_program_shape(p: Program, f: &IRFunction<'static>) -> Result<Vec<f
 /// > node, shifting the tid of every constant registered after it.
 ///
 /// The index IS the device tid (`SCALARMUL_SCALE_BASE - i`), so a spurious slot moves the ADDRESS
-/// every later constant reaches the card at. It happened to be harmless for a one-node rmsnorm — the
-/// epsilon landed on slot 0 and nothing reads a later slot — but only by accident of the order the
-/// ttir emitted its constants in, which is not a property anything should depend on.
+/// every later constant reaches the card at. It is harmless for a one-node rmsnorm — the
+/// epsilon lands on slot 0 and nothing reads a later slot — but only by accident of the order the
+/// ttir emits its constants in, which is not a property anything should depend on.
 ///
 /// ⭐⭐⭐ AND IT CALLS THEIR READERS RATHER THAN RESTATING THEM. `program_rmsnorm_eps`,
-/// `program_scalarmul_scale` and `program_score_scale` were private, so the first version of this
-/// function reproduced all three structurally — two matchers for one fact, and the copy on this side
-/// is the one that would go stale unnoticed. They are `pub` now, so the registry is populated by the
-/// SAME function the body looks its value up with: agreement is not something to maintain, it is the
-/// same call. Nothing else here can drift either — the walk (`f.operations`, not `ops_deep()`), the
-/// `arith.constant`-behind-`tensor.splat` shape, the one-root rule and the all-`mulf`-agree rule are
-/// all theirs by construction now.
+/// `program_scalarmul_scale` and `program_score_scale` are `pub`, so the registry is populated by the
+/// SAME function the body looks its value up with, not by a structural copy of all three — two
+/// matchers for one fact, where the copy on this side is the one that would go stale unnoticed:
+/// agreement is not something to maintain, it is the same call. Nothing else here can drift
+/// either — the walk (`f.operations`, not `ops_deep()`), the `arith.constant`-behind-`tensor.splat`
+/// shape, the one-root rule and the all-`mulf`-agree rule are all theirs by construction.
 fn scales_for(
     p: Program,
     f: &IRFunction<'static>,
@@ -1318,10 +1317,10 @@ mod tests {
     fn both_index_buffers_of_a_two_ids_program_are_sized_uint32() {
         let a: &'static Arena = Arena::global();
         // Parameters: %0 = table A, %1 = table B, %2 = ids A, %3 = ids B.
-        let (p_t0, p_t1, p_i0, p_i1) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
-        let (v_t0, v_t1, v_i0, v_i1) = (Ssa(4), Ssa(5), Ssa(6), Ssa(7));
-        let (ind0, load0, ind1, load1) = (Ssa(8), Ssa(9), Ssa(10), Ssa(11));
-        let zero = Ssa(12);
+        let (p_t0, p_t1, p_i0, p_i1) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
+        let (v_t0, v_t1, v_i0, v_i1) = (Ssa::new(4), Ssa::new(5), Ssa::new(6), Ssa::new(7));
+        let (ind0, load0, ind1, load1) = (Ssa::new(8), Ssa::new(9), Ssa::new(10), Ssa::new(11));
+        let zero = Ssa::new(12);
 
         let shape = |op: Operation<'static>, r: i64, c: i64| {
             op.with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(vec![r, c])))

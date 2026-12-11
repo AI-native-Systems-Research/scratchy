@@ -124,7 +124,7 @@ pub enum WeightTail {
     /// Every weight sits in the weight segment: it fits one device region.
     #[default]
     InPlace,
-    /// The tail was moved to `segment` (one of [`WEIGHT_SPILL_SEGS`]) at `[0, bytes)`, which every
+    /// The tail sits in `segment` (one of [`WEIGHT_SPILL_SEGS`]) at `[0, bytes)`, which every
     /// borrowing session has to be handed its own copy of.
     Spilled { segment: u32, bytes: u64 },
 }
@@ -189,7 +189,7 @@ impl WeightTail {
 //
 // Both constants were hand-picked page ceilings on the prefix mask — 32 was chosen to keep the
 // reservation byte-identical to a pre-paged mask that no longer exists, and 64 was the pass budget
-// of an uncollapsed fold the gathered form superseded — and together they bound a row's context
+// of an uncollapsed fold, which the gathered form replaces — and together they bound a row's context
 // before the pool's memory ever got a vote. The mask's block count is now DERIVED at bake from the
 // device (`compute_bundle_layout`: `MAX_SEGMENT_BYTES / page_bytes`, the most pages one region of
 // KV can hold), one expression feeding the `rows_are_requests` and broadcast arms alike, so there
@@ -316,8 +316,8 @@ pub struct BundleLayout {
     pub ids: std::cell::RefCell<std::collections::BTreeMap<String, PlaceId>>,
     /// ⭐ THE INTERMEDIATE-TID CURSOR — the ONE source of fresh intermediate tids, bundle-unique.
     ///
-    /// ⛔ MEASURED on the card (2026-10-20, granite-2b fp16 at `load_model`): the mint used to
-    /// be seeded per NODE from that node's own bindings' max, so node B's mint landed on node
+    /// ⛔ MEASURED on the card (2026-10-20, granite-2b fp16 at `load_model`): a mint seeded
+    /// per NODE from that node's own bindings' max lands node B's mint on node
     /// A's placement — `1310 placements collapse to 1214 distinct ids` (96 duplicates = the
     /// number of intermediates one rope mints per node), the runtime refused to load, and the
     /// load-time aliasing is worse than the refusal: a `BTreeMap` keeps ONE entry per id, so
@@ -2034,7 +2034,7 @@ impl BundleLayout {
     ) -> Result<StickLayout, SuperDscError> {
         let mut m = self.arrangements.borrow_mut();
         match m.get(name) {
-            Some(existing) if !existing.addr_eq(&want) => Err(SuperDscError(format!(
+            Some(existing) if !existing.addr_eq(&want) => Err(SuperDscError::new(format!(
                 "tensor '{name}': device arrangement {want:?} conflicts with the earlier {existing:?} — a \
                  tensor has ONE physical layout, but a producer and consumer address it differently (a \
                  same-shape Dense-vs-stick scramble, OR a different-TOTAL size mismatch where the consumer \
@@ -2064,14 +2064,14 @@ impl BundleLayout {
     /// size that is not whole sticks. The ONE statement of what a row-outermost allocation is.
     fn row_outermost_layout(&self, tid: u32, df: Df) -> Result<StickLayout, SuperDscError> {
         let Some(p) = self.placements.get(&tid) else {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "t{tid} is allocated row-outermost but this bundle never placed it"
             )));
         };
         let stick = u64::from(df.elems_per_stick());
         let elems = p.size / u64::from(df.word_length());
         if !elems.is_multiple_of(stick) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "t{tid}: a row-outermost allocation of {elems} {} elements is not whole \
                  {stick}-element sticks",
                 df.dataformat()
@@ -2114,7 +2114,7 @@ impl BundleLayout {
         let elems = (held.rows * held.cols) as u64;
         let block_elems = u64::from(k.get()) * u64::from(n.get());
         if !n.get().is_multiple_of(DF::ELEMS_PER_STICK) || !elems.is_multiple_of(block_elems) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "t{tid}: {elems} {} elements as rows of `[{k}, {n}]` kernel blocks — a block's `n` \
                  must be whole {}-element sticks and the buffer whole blocks",
                 DF::DF.dataformat(),
@@ -2134,7 +2134,7 @@ impl BundleLayout {
         self.declare_arrangement(&crate::place::act_name(tid), want)?;
         let mut orders = self.row_orders.0.borrow_mut();
         match orders.get(&tid) {
-            Some(held) if *held != order => Err(SuperDscError(format!(
+            Some(held) if *held != order => Err(SuperDscError::new(format!(
                 "t{tid}: its rows are allocated {held:?} and then {order:?} — a buffer's rows have \
                  ONE order"
             ))),
@@ -2156,7 +2156,7 @@ impl BundleLayout {
             };
             let held = self.row_outermost_layout(tid, block.df)?;
             let rows = u32::try_from((held.rows * held.cols) / (block.rows * block.cols)).map_err(
-                |_| SuperDscError(format!("t{tid}: more `{block:?}` rows than a u32 counts")),
+                |_| SuperDscError::new(format!("t{tid}: more `{block:?}` rows than a u32 counts")),
             )?;
             banks.push((tid, *block, rows));
         }
@@ -2180,7 +2180,7 @@ impl BundleLayout {
     /// A row-outermost arrangement is its allocation's ([`Self::row_outermost_layout`]), so a buffer its allocator re-places at a new size (the KV pools at the bake's pages) states the new size here. This is the one re-statement the arrangement authority admits, and only for a buffer whose arrangement is row-major ([`Self::is_row_outermost`]). Any other arrangement, a buffer never arranged, or a size that is not whole sticks is refused, so a stick-major buffer can never be re-stated row-major.
     pub fn resize_row_outermost(&self, tid: u32) -> Result<(), SuperDscError> {
         let Some(held) = self.row_outermost(tid) else {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "t{tid} is re-sized row-outermost, but its arrangement is not row-outermost"
             )));
         };

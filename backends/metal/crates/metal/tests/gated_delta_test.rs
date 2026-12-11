@@ -1392,7 +1392,7 @@ fn gdn_scan_pipelined_keeps_a_drafting_models_slots() {
     let (key_dim, value_dim) = (nk * hk, nv * hv);
     let conv_dim = 2 * key_dim + value_dim;
     let scale = (hk as f32).powf(-0.5);
-    let rows = CheckpointRows(2);
+    let rows = CheckpointRows::new(2);
     let entry_len = nv * hv * hk;
     let lane_len = 2 * rows.rows() * (conv_dim + 2 * nv);
     let shifted = |n: usize, by: usize| fill(n + by)[by..].to_vec();
@@ -1406,7 +1406,7 @@ fn gdn_scan_pipelined_keeps_a_drafting_models_slots() {
         ConstantValue::uint(2, hk as u32),
         ConstantValue::uint(3, hv as u32),
         ConstantValue::float(4, scale),
-        ConstantValue::uint(8, u32::from(rows.0)),
+        ConstantValue::uint(8, u32::from(rows.get())),
     ];
     // A plain step's scan takes the geometry, not the drafts (the lowering's twin).
     let pipe_consts = [scan_consts[..5].to_vec(), vec![ConstantValue::uint(10, 12)]].concat();
@@ -1552,7 +1552,7 @@ fn gdn_decode_is_the_conv_scan_norm() {
         let (key_dim, value_dim) = (nk * hk, nv * hv);
         let conv_dim = 2 * key_dim + value_dim;
         let (t, slots) = (2usize, 2usize);
-        let rows = CheckpointRows(drafts);
+        let rows = CheckpointRows::new(drafts);
         let (conv_slot, ssm_slot) = (conv_dim * (kernel - 1), nv * hv * hk);
         // Two lanes of the drafts' conv checkpoints and ssm records.
         let conv_lanes0 = shifted(2 * rows.rows() * conv_slot, 29);
@@ -1810,7 +1810,7 @@ fn gdn_verify_is_the_conv_scan_norm() {
     for ((nk, nv), drafts, start, records, plain_start) in cases {
         let (key_dim, value_dim) = (nk * hk, nv * hv);
         let conv_dim = 2 * key_dim + value_dim;
-        let rows = CheckpointRows(drafts);
+        let rows = CheckpointRows::new(drafts);
         let verify_rows = rows.rows();
         // The verify sequence's rows, then the plain one's token; two slots, two lanes.
         let t = verify_rows + 1;
@@ -2114,7 +2114,7 @@ fn gdn_conv1d_varlen_resumes_from_checkpoint() {
 
     let (conv_dim, kernel) = (32usize, 4usize);
     let entry_len = conv_dim * (kernel - 1);
-    let rows = CheckpointRows(3);
+    let rows = CheckpointRows::new(3);
     let lane = DraftLanes::new(rows, 2).and_then(|l| l.lanes().nth(1));
     let lane_entries = rows.rows();
     let t_full = 10usize;
@@ -2133,7 +2133,7 @@ fn gdn_conv1d_varlen_resumes_from_checkpoint() {
         vec![
             ConstantValue::uint(0, conv_dim as u32),
             ConstantValue::uint(1, kernel as u32),
-            ConstantValue::uint(5, u32::from(rows.0)),
+            ConstantValue::uint(5, u32::from(rows.get())),
             // A 4-token block — the lock's minimum for 3 drafts (a verify step's 4 rows sit in
             // block 0 alone): the 7-token run walks two blocks, the second seeding its window
             // from x, and block 0 alone reads the seed and writes the new ring.
@@ -2236,7 +2236,7 @@ fn gdn_conv1d_varlen_ring_survives_a_short_replayed_verify() {
 
     let (conv_dim, kernel) = (32usize, 4usize);
     let entry_len = conv_dim * (kernel - 1);
-    let rows = CheckpointRows(1);
+    let rows = CheckpointRows::new(1);
     let lane = DraftLanes::new(rows, 2).and_then(|l| l.lanes().nth(1));
     let lane_entries = rows.rows();
     // Rows 0..4 the prompt, 4 the verify step's token (its draft rejected), 5..6 the replayed
@@ -2253,7 +2253,7 @@ fn gdn_conv1d_varlen_ring_survives_a_short_replayed_verify() {
         vec![
             ConstantValue::uint(0, conv_dim as u32),
             ConstantValue::uint(1, kernel as u32),
-            ConstantValue::uint(5, u32::from(rows.0)),
+            ConstantValue::uint(5, u32::from(rows.get())),
             // The lock's minimum (the seed window is 3 entries): the 4-token prompt walks two
             // blocks, the 2-row verify steps one — the replay's seed branch of the ring write.
             ConstantValue::uint(6, 3),
@@ -2379,7 +2379,7 @@ fn gdn_scan_varlen_replays_a_fully_kept_verify_step() {
     let (nk, nv, hk, hv) = (2usize, 4usize, 16usize, 16usize);
     let conv_dim = 2 * nk * hk + nv * hv;
     let entry_len = nv * hv * hk;
-    let rows = CheckpointRows(3);
+    let rows = CheckpointRows::new(3);
     let lane_len = 2 * rows.rows() * (conv_dim + 2 * nv);
     let lane = DraftLanes::new(rows, 2).and_then(|l| l.lanes().nth(1));
     // Rows 0..3 the prompt, 3..7 the verify step (its token and three kept drafts), 7 the next.
@@ -2409,7 +2409,7 @@ fn gdn_scan_varlen_replays_a_fully_kept_verify_step() {
             hk,
             hv,
             n,
-            Some((rows.0, lanes)),
+            Some((rows.get(), lanes)),
         )
     };
     let none = CheckpointRows::NONE;
@@ -2476,7 +2476,7 @@ fn gdn_scan_varlen_resumes_from_checkpoint() {
     let conv_dim = 2 * key_dim + value_dim;
     let scale = (hk as f32).powf(-0.5);
     let entry_len = nv * hv * hk;
-    let rows = CheckpointRows(3);
+    let rows = CheckpointRows::new(3);
     let lane_len = 2 * rows.rows() * (conv_dim + 2 * nv);
     let lane = DraftLanes::new(rows, 2).and_then(|l| l.lanes().nth(1));
     let t_full = 6usize;
@@ -2551,7 +2551,7 @@ fn gdn_scan_varlen_resumes_from_checkpoint() {
             hk,
             hv,
             num_tokens,
-            Some((rows.0, lanes)),
+            Some((rows.get(), lanes)),
         )
     };
 
@@ -2672,7 +2672,7 @@ fn gdn_scan_simd_resumes_from_checkpoint() {
     let value_dim = nv * hv;
     let entry_len = nv * hv * hk;
     let scale = (hk as f32).powf(-0.5);
-    let rows = CheckpointRows(3);
+    let rows = CheckpointRows::new(3);
     let lane_len = 2 * rows.rows() * (conv_dim + 2 * nv);
     let lane = DraftLanes::new(rows, 2).and_then(|l| l.lanes().nth(1));
     let shifted = |n: usize, by: usize| fill(n + by)[by..].to_vec();
@@ -2696,7 +2696,7 @@ fn gdn_scan_simd_resumes_from_checkpoint() {
                 ConstantValue::uint(2, hk as u32),
                 ConstantValue::uint(3, hv as u32),
                 ConstantValue::float(4, scale),
-                ConstantValue::uint(8, u32::from(rows.0)),
+                ConstantValue::uint(8, u32::from(rows.get())),
             ],
         ),
     )
@@ -2742,7 +2742,7 @@ fn gdn_scan_simd_resumes_from_checkpoint() {
                         hk,
                         hv,
                         t,
-                        Some((rows.0, lanes)),
+                        Some((rows.get(), lanes)),
                     )
                 }
                 Scan::Simd => {
@@ -3340,9 +3340,9 @@ fn second_of_two_coded(device: &Device, n: usize, seq: GdnSeqSlots, code: u32) -
 fn verify_code(drafts: u8) -> u32 {
     GdnStep {
         start: GdnStart::Slot,
-        checkpoint_rows: CheckpointRows(drafts),
+        checkpoint_rows: CheckpointRows::new(drafts),
         records: RecordArea::First,
-        lane: DraftLanes::new(CheckpointRows(drafts), 1).and_then(|l| l.lanes().next()),
+        lane: DraftLanes::new(CheckpointRows::new(drafts), 1).and_then(|l| l.lanes().next()),
     }
     .encode()
 }

@@ -119,7 +119,7 @@ pub fn gemma_moe_input(m: u32) -> LoweringInput {
             op(
                 SubOp::ExpertCombine {
                     hidden: H,
-                    shared: SharedExpertBound(None),
+                    shared: SharedExpertBound::new(None),
                 },
                 vec![Op(13), Op(7)],
             ),
@@ -146,14 +146,14 @@ pub fn gemma_moe(m: u32) -> LoweredDecode {
         rebind(&mut l, |b| {
             b[ix] = SourceBinding::BundleTensor {
                 id,
-                index: Some(UnrollIndex(LAYER)),
+                index: Some(UnrollIndex::new(LAYER)),
                 tensor,
             }
         });
     }
     for e in l.op_expansion.iter_mut() {
         *e = Some(Expansion {
-            id: ExpansionId(0),
+            id: ExpansionId::new(0),
             guard: None,
         });
     }

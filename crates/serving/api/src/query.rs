@@ -69,8 +69,9 @@ pub(crate) async fn execute_query(
     // Read and typed by `ApiJson`, like every other JSON endpoint: the body is buffered under
     // the router's limit (413 past it), must be `application/json`, and is deserialized by the
     // extractor into the query's concrete types before the handler runs.
-    ApiJson(body): ApiJson<QueryBody>,
+    body: ApiJson<QueryBody>,
 ) -> Response {
+    let body = body.get();
     let stream = params.stream.unwrap_or(false);
     info!("POST /v1/query/execute (stream={})", stream);
 

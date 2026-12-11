@@ -61,7 +61,7 @@ use scratchy_target_cuda::runtime::{
 };
 use scratchy_target_cuda::step::MatmulKernel;
 use scratchy_target_cuda::step::{
-    AttnDecodeBf16, CudaStep, GemvBf16, RopeAppendBf16, gdn_bundle, gdn_scratch,
+    AttnDecodeBf16, CudaStep, ExactF32, GemvBf16, RopeAppendBf16, gdn_bundle, gdn_scratch,
 };
 use scratchy_target_cuda::tape::{
     ArenaLayout, ArenaOffset, ArenaSpan, CudaTape, GdnTape, KvTape, RotaryTable, TapeError,
@@ -124,7 +124,7 @@ fn input(m: usize) -> Vec<u16> {
 /// Colour `c` of `tape`'s arena.
 fn colour(tape: &CudaTape, c: usize) -> ArenaSpan {
     ArenaSpan {
-        offset: ArenaOffset(tape.arena.colour_offsets[c]),
+        offset: ArenaOffset::new(tape.arena.colour_offsets[c]),
         bytes: tape.arena.colour_bytes[c],
     }
 }
@@ -560,7 +560,7 @@ static BAD_WEIGHT_STEPS: [CudaStep; 4] = {
     let s = MLP_M256.steps;
     let down = match s[2] {
         CudaStep::Gemm(mut down) => {
-            down.b = WeightIx(9);
+            down.b = WeightIx::new(9);
             CudaStep::Gemm(down)
         }
         _ => panic!("MLP_M256's step 2 is its down GEMM"),
@@ -850,7 +850,7 @@ fn a_forward_with_the_wrong_positions_is_refused() {
 static BAD_ROTARY: [CudaTape; 1] = [CudaTape {
     rotary: Some(RotaryTable {
         span: ArenaSpan {
-            offset: ArenaOffset(8912896 + 256),
+            offset: ArenaOffset::new(8912896 + 256),
             bytes: 32768,
         },
         rot_dim: 64,
@@ -875,7 +875,7 @@ fn a_tape_whose_rotary_table_reaches_past_the_arena_is_refused() {
         bucket: 0,
         error: TapeError::RotaryOutside {
             span: ArenaSpan {
-                offset: ArenaOffset(8913152),
+                offset: ArenaOffset::new(8913152),
                 bytes: 32768,
             },
             total: 8945664,
@@ -946,9 +946,7 @@ fn layer_table(device: &CudaDevice, w: &LayerWeights) -> Vec<DeviceBuffer> {
     t
 }
 
-const POOL: Option<KvPoolConfig> = Some(KvPoolConfig {
-    num_blocks: POOL_BLOCKS,
-});
+const POOL: Option<KvPoolConfig> = Some(KvPoolConfig::new(POOL_BLOCKS));
 
 /// The embedded hidden of an `m`-row attention-layer bucket, under `seed`.
 fn layer_input(m: usize, seed: u64) -> Vec<u16> {
@@ -1141,7 +1139,7 @@ fn the_attention_layer_matches_the_cpu_reference_in_each_bucket() {
         let CudaStep::AttnPrefill(step) = tape.steps[7] else {
             panic!("step 7 is the attention");
         };
-        pass &= step.scale_bits == 0.0625f32.to_bits();
+        pass &= step.scale == ExactF32::new(0.0625f32);
     }
     assert!(pass, "a stage of the attention layer is out of bound");
 }
@@ -1760,7 +1758,7 @@ fn the_kv_pool_is_given_exactly_when_a_tape_needs_it() {
     let cases: [(PoolCase<'_>, WorkerError); 4] = [
         ((&LAYER_BUCKETS, &table, None), WorkerError::KvPoolMissing),
         (
-            (&LAYER_BUCKETS, &table, Some(KvPoolConfig { num_blocks: 0 })),
+            (&LAYER_BUCKETS, &table, Some(KvPoolConfig::new(0))),
             WorkerError::KvPoolMissing,
         ),
         ((&ATTN_BUCKETS, &gt, POOL), WorkerError::KvPoolUnused),
@@ -1811,9 +1809,7 @@ const GL_VALUE: usize = common::gdn_layer::VALUE_DIM as usize;
 const GL_CONV: usize = common::gdn_layer::CONV_DIM as usize;
 /// The GDN pool's slots in every GDN-layer test.
 const GDN_SLOTS: u32 = 4;
-const GDN_POOL: Option<GdnPoolConfig> = Some(GdnPoolConfig {
-    num_slots: GDN_SLOTS,
-});
+const GDN_POOL: Option<GdnPoolConfig> = Some(GdnPoolConfig::new(GDN_SLOTS));
 const G08: GdnDims = GdnDims {
     nk: 16,
     nv: 16,
@@ -1925,10 +1921,10 @@ fn read_scratch(worker: &mut CudaWorker<'_>, tape: &CudaTape) -> Scratch {
     let gdn = tape.gdn.expect("a GDN tape");
     let m = tape.bucket_m;
     let s = gdn_scratch(m, GL_CONV as u32, GL_NV as u32, GL_VALUE as u32).expect("fits");
-    let base = gdn.scratch.offset.0;
+    let base = gdn.scratch.offset.get();
     let mut part = |at: u64, elems: usize| {
         let span = ArenaSpan {
-            offset: ArenaOffset(base + at),
+            offset: ArenaOffset::new(base + at),
             bytes: (elems * 4) as u64,
         };
         f32_from_halves(&read(worker, span))
@@ -2454,7 +2450,7 @@ fn a_bad_gdn_sequence_is_refused_before_any_copy() {
     let arena_before = read(
         &mut worker,
         ArenaSpan {
-            offset: ArenaOffset(0),
+            offset: ArenaOffset::new(0),
             bytes: GDN_LAYER_M128.arena.total_bytes,
         },
     );
@@ -2496,7 +2492,7 @@ fn a_bad_gdn_sequence_is_refused_before_any_copy() {
         let arena_same = read(
             &mut worker,
             ArenaSpan {
-                offset: ArenaOffset(0),
+                offset: ArenaOffset::new(0),
                 bytes: GDN_LAYER_M128.arena.total_bytes,
             },
         ) == arena_before;
@@ -2580,7 +2576,7 @@ fn the_gdn_pool_is_given_exactly_when_a_tape_needs_it() {
     let cases: [(WorkerCase<'_>, WorkerError); 4] = [
         ((&GDN_BUCKETS, &table, None), WorkerError::GdnPoolMissing),
         (
-            (&GDN_BUCKETS, &table, Some(GdnPoolConfig { num_slots: 0 })),
+            (&GDN_BUCKETS, &table, Some(GdnPoolConfig::new(0))),
             WorkerError::GdnPoolMissing,
         ),
         ((&MLP_BUCKETS, &mt, GDN_POOL), WorkerError::GdnPoolUnused),
@@ -2823,7 +2819,7 @@ fn a_decode_step_attends_over_the_prefilled_cache() {
         );
         pass &= ok && below == 0 && appended == 0 && finite;
     }
-    pass &= decode.rows == 1 && decode.scale_bits == 0.0625f32.to_bits();
+    pass &= decode.rows == 1 && decode.scale == ExactF32::new(0.0625f32);
     assert!(
         pass,
         "a decode step of the attention layer failed: see the lines above"
@@ -2904,7 +2900,7 @@ fn moe_block_tapes_lower_to_the_predicted_scratch() {
     for ((tape, &m), &want) in moe_buckets().iter().zip(&MOE_MS).zip(&MOE_SCRATCH) {
         let valid = tape.validate();
         let moe = tape.moe.expect("a MoE scratch");
-        let bytes = moe.down.offset.0 + moe.down.bytes - moe.logits.offset.0;
+        let bytes = moe.down.offset.get() + moe.down.bytes - moe.logits.offset.get();
         let ok = valid.is_ok() && bytes == want;
         eprintln!(
             "moe_block m={m}: arena_bytes={} colour_bytes={:?} moe_scratch_bytes={bytes} \
@@ -2979,7 +2975,7 @@ fn moe_block_matches_the_f64_block_in_each_bucket() {
 /// byte, the MoE scratch included, with the input's bits.
 fn whole_arena_tape(bytes: u64) -> CudaTape {
     let whole = ArenaSpan {
-        offset: ArenaOffset(0),
+        offset: ArenaOffset::new(0),
         bytes,
     };
     CudaTape {
@@ -2991,7 +2987,7 @@ fn whole_arena_tape(bytes: u64) -> CudaTape {
         },
         input: TapeInput::Hidden(whole),
         result: ArenaSpan {
-            offset: ArenaOffset(0),
+            offset: ArenaOffset::new(0),
             bytes: 2,
         },
         weight_bytes: &[],
@@ -3420,7 +3416,7 @@ fn gemma_rows_buckets() -> &'static [CudaTape] {
 /// scale's weight.
 fn play_row_step(device: &CudaDevice, s: &CudaStep, arena: &mut [u16], w: &DeviceBuffer) {
     let region = |at: ArenaOffset, rows: u32, cols: u32| {
-        let at = at.0 as usize / 2;
+        let at = at.get() as usize / 2;
         at..at + rows as usize * cols as usize
     };
     let (x, out, rows, cols) = match *s {
@@ -3437,20 +3433,12 @@ fn play_row_step(device: &CudaDevice, s: &CudaStep, arena: &mut [u16], w: &Devic
     // one; `out` is its own allocation; null is the default stream, which the download waits for.
     unsafe {
         match *s {
-            CudaStep::Scale(st) => scale_bf16(
-                xb.ptr(),
-                ob.ptr(),
-                dims,
-                f32::from_bits(st.scale_bits),
-                null,
-            ),
+            CudaStep::Scale(st) => scale_bf16(xb.ptr(), ob.ptr(), dims, st.scale.get(), null),
             CudaStep::RmsNormUnit(st) => {
-                rms_norm_unit_bf16(xb.ptr(), ob.ptr(), dims, f32::from_bits(st.eps_bits), null)
+                rms_norm_unit_bf16(xb.ptr(), ob.ptr(), dims, st.eps.get(), null)
             }
             CudaStep::LayerScale(_) => layer_scale_bf16(xb.ptr(), w.ptr(), ob.ptr(), dims, null),
-            CudaStep::SoftCap(st) => {
-                soft_cap_bf16(xb.ptr(), ob.ptr(), dims, f32::from_bits(st.cap_bits), null)
-            }
+            CudaStep::SoftCap(st) => soft_cap_bf16(xb.ptr(), ob.ptr(), dims, st.cap.get(), null),
             _ => unreachable!("matched above"),
         }
     }
@@ -3772,9 +3760,7 @@ const GA_KV: usize = common::gemma_attn::KV as usize;
 const GA_W: usize = common::gemma_attn::WINDOW as usize;
 /// The pool's blocks: room for the 2012-token sequences and blocks to poison beside them.
 const GA_BLOCKS: u32 = 48;
-const GA_POOL: Option<KvPoolConfig> = Some(KvPoolConfig {
-    num_blocks: GA_BLOCKS,
-});
+const GA_POOL: Option<KvPoolConfig> = Some(KvPoolConfig::new(GA_BLOCKS));
 /// The sequence's block table: a permutation of the pool (7 is coprime with 48).
 fn ga_table() -> Vec<u32> {
     (0..GA_BLOCKS).map(|b| (b * 7 + 5) % GA_BLOCKS).collect()
@@ -4920,9 +4906,9 @@ fn a_launcher_refusal_is_a_worker_error_at_construction() {
         let mut t = whole_arena_tape(4096);
         t.steps = Box::leak(Box::new([CudaStep::Gemv(GemvBf16::of(
             scratchy_target_cuda::step::GemmBf16 {
-                a: ArenaOffset(0),
-                b: WeightIx(0),
-                c: ArenaOffset(1024),
+                a: ArenaOffset::new(0),
+                b: WeightIx::new(0),
+                c: ArenaOffset::new(1024),
                 m: 1,
                 n: 8,
                 k: 4,

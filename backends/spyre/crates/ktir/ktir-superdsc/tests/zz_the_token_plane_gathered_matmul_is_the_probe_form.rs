@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! ⭐⭐⭐⭐⭐ THE TOKEN-PLANE GATHERED MATMUL IS THE PROBE'S FORM — the prefill-m>1 per-expert batch
 //! matmul's descriptor, pinned field by field against the JSON the one-matmul card probe actually
-//! baked (2026-10-09, `/tmp/prefill-m1-probe-report.md`, artifacts `/tmp/gprobe-emit/fused/`).
+//! baked (2026-10-09).
 //!
 //! ## Why this file exists
 //! For a year the emitter refused EVERY gather on a KERNEL-bearing op, on two bracketing card
@@ -299,7 +299,7 @@ fn a_token_plane_pin_above_one_position_stays_refused() {
     let op = probe_matmul(Some(gather));
     let folds = SdscFoldSet::new(op.iter.cores_used());
     let err = match superdsc::emit_sdsc("MatMul_0", &op, &folds, None) {
-        Err(e) => e.0,
+        Err(e) => e.get().to_owned(),
         Ok(_) => panic!(
             "a pin of TWO positions on the entry axis EMITTED. The probe validated exactly one \
              position per entry (mds [1,-1,-1]); anything else is an unprobed shape and must be a \
@@ -334,7 +334,7 @@ fn a_split_unpinned_axis_of_the_kernel_is_refused() {
     .expect("a plan that splits the K axis builds");
     let folds = SdscFoldSet::new(op.iter.cores_used());
     let err = match superdsc::emit_sdsc("MatMul_0", &op, &folds, None) {
-        Err(e) => e.0,
+        Err(e) => e.get().to_owned(),
         Ok(_) => panic!(
             "a gathered kernel whose op splits the UNPINNED `in` axis EMITTED. skip_addr is the \
              pin × the per-core extents of the unpinned dims, so every index entry would step \

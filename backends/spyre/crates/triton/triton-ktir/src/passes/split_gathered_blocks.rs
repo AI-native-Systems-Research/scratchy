@@ -218,7 +218,7 @@ fn widened_index(
 pub fn run(module: &mut Module) -> Result<()> {
     let paths: Vec<walk::OpPath> = walk::paths(module)
         .into_iter()
-        .filter(|p| p.0.len() == 2)
+        .filter(|p| p.get().len() == 2)
         .collect();
     let mut def: HashMap<Ssa, Op> = HashMap::new();
     let mut ty: HashMap<Ssa, IrType> = HashMap::new();
@@ -388,7 +388,7 @@ pub fn run(module: &mut Module) -> Result<()> {
         // ⭐ ONE WIDENED INDEX A BLOCK. Every contraction of a block that gathers by the same index
         // at the same `s` reads the same rows `idx[e]·s + q`: the first one's run states them, and
         // every later one reads that value — it precedes them in the block, so it dominates them.
-        let key = ((path.0[0], path.0[1].0), idx, s);
+        let key = ((path.get()[0], path.get()[1].0), idx, s);
         let idx2 = match stated.get(&key) {
             Some(&v) => v,
             None => widened_index(module, red, fpto, f32_, [b, s, stick], &mut run),

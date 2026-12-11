@@ -331,11 +331,11 @@ fn a_rope_on_the_hidden_with_the_global_table_lowers_to_one_rope() {
         (rope.rows, rope.cols, rope.head_dim, rope.rot_dim),
         (1, 2048, 64, 32)
     );
-    assert_eq!(rope.x.0, 0, "x is the embedded hidden, colour 0");
+    assert_eq!(rope.x.get(), 0, "x is the embedded hidden, colour 0");
     assert_eq!(rope.table, table.span.offset);
     assert_eq!(table.span.bytes, 64, "one row of 32 bf16");
     assert_eq!((table.rot_dim, table.theta.get()), (32, 1e4));
-    assert_eq!(c.total_bytes, table.span.offset.0 + 256);
+    assert_eq!(c.total_bytes, table.span.offset.get() + 256);
     assert_eq!(
         c.weight_bytes,
         [0, 0, 0],
@@ -549,9 +549,9 @@ fn a_decode_gemm_lowers_to_the_gemv() {
     assert_eq!(
         c.steps,
         [CudaStep::Gemv(GemvBf16::of(GemmBf16 {
-            a: ArenaOffset(0),
-            b: WeightIx(1),
-            c: ArenaOffset(c.colour_offsets[1]),
+            a: ArenaOffset::new(0),
+            b: WeightIx::new(1),
+            c: ArenaOffset::new(c.colour_offsets[1]),
             m: 1,
             n: 1024,
             k: 1024,
@@ -593,13 +593,13 @@ fn a_decode_gemm_of_a_narrow_n_stays_on_the_narrow_gemm() {
     assert!(matches!(
         c.steps.as_slice(),
         [CudaStep::GemmNarrow(GemmBf16 {
-            a: ArenaOffset(0),
-            b: WeightIx(1),
+            a,
+            b,
             m: 1,
             n: 16,
             k: 1024,
             ..
-        })]
+        })] if *a == ArenaOffset::new(0) && *b == WeightIx::new(1)
     ));
 }
 
@@ -1192,15 +1192,15 @@ fn a_model_with_a_table_embeds_its_token_ids_first() {
         "then the same steps"
     );
     let tokens = ArenaSpan {
-        offset: ArenaOffset(hidden.total_bytes),
+        offset: ArenaOffset::new(hidden.total_bytes),
         bytes: 128 * 4,
     };
     assert_eq!(
         c.steps[0],
         CudaStep::Embed(EmbedBf16 {
             tokens: tokens.offset,
-            table: WeightIx(0),
-            out: ArenaOffset(0),
+            table: WeightIx::new(0),
+            out: ArenaOffset::new(0),
             rows: 128,
             hidden: 512,
             vocab: 256,
@@ -1214,7 +1214,7 @@ fn a_model_with_a_table_embeds_its_token_ids_first() {
         }
     );
     let colour_0 = ArenaSpan {
-        offset: ArenaOffset(0),
+        offset: ArenaOffset::new(0),
         bytes: 128 * 512 * 2,
     };
     assert_eq!(hidden.input, TapeInput::Hidden(colour_0));
@@ -1266,7 +1266,11 @@ fn a_tied_head_reads_the_tables_buffer() {
         let Some(CudaStep::Gemm(head)) = c.steps.last() else {
             panic!("m={m}: the tape ends with the lm_head");
         };
-        assert_eq!(head.b, WeightIx(0), "m={m}: the lm_head reads the table");
+        assert_eq!(
+            head.b,
+            WeightIx::new(0),
+            "m={m}: the lm_head reads the table"
+        );
         static_tape(c)
             .validate()
             .unwrap_or_else(|e| panic!("m={m}: {e}"));
@@ -1391,7 +1395,7 @@ fn bundle_gain_model(named: bool) -> TargetModelInput {
     let mut input = tied_model(&[128], "lm_head", 256);
     let binding = SourceBinding::BundleTensor {
         id: 7,
-        index: Some(UnrollIndex(0)),
+        index: Some(UnrollIndex::new(0)),
         tensor: BundleTensor::RouterScale,
     };
     for b in &mut input.buckets {
@@ -1400,7 +1404,7 @@ fn bundle_gain_model(named: bool) -> TargetModelInput {
     if named {
         input.bundle_tensor_names.push((
             7,
-            Some(UnrollIndex(0)),
+            Some(UnrollIndex::new(0)),
             BundleTensor::RouterScale,
             "model.layers.0.router.scale".to_string(),
         ));

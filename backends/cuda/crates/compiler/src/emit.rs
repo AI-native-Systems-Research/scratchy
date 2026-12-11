@@ -88,6 +88,7 @@ pub const CUDA_MODULES: ModuleTable = ModuleTable {
             path: "::scratchy_target_cuda::step",
             types: &[
                 "CudaStep",
+                "ExactF32",
                 "EmbedBf16",
                 "GemmBf16",
                 "GemvBf16",
@@ -758,10 +759,10 @@ pub fn weight_table(
             .iter()
             .flat_map(|s| s.parts().into_iter().flatten())
         {
-            let Some((WeightIx(ix), role)) = role(&step) else {
+            let Some((ix, role)) = role(&step) else {
                 continue;
             };
-            let ix = ix as usize;
+            let ix = ix.get() as usize;
             match roles[ix] {
                 Some(first) if first != role => {
                     return Err(ModelRefusal::WeightRole {
@@ -915,7 +916,7 @@ pub fn weight_table(
     for tape in tapes.iter_mut() {
         for step in &mut tape.steps {
             for w in step.weights_mut() {
-                w.0 = remap[w.0 as usize] as u32;
+                *w = WeightIx::new(remap[w.get() as usize] as u32);
             }
         }
         for (ix, bytes) in tape.weight_bytes.iter_mut().enumerate() {
@@ -1095,7 +1096,9 @@ pub fn emit_model(input: &TargetModelInput) -> TokenStream {
             let span = moe.span();
             eprintln!(
                 "[cuda emit] {stem}: m={}: MoE scratch {} bytes at {}",
-                c.bucket_m, span.bytes, span.offset.0
+                c.bucket_m,
+                span.bytes,
+                span.offset.get()
             );
         }
     }

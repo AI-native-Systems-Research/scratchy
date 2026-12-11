@@ -34,11 +34,35 @@ pub const CUDA_ARENA_ALIGN: u64 = 256;
 
 /// A byte offset into the worker's arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct ArenaOffset(pub u64);
+pub struct ArenaOffset(u64);
+
+impl ArenaOffset {
+    /// The offset of `v` bytes.
+    pub const fn new(v: u64) -> Self {
+        Self(v)
+    }
+
+    /// Its bytes.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 /// A weight, by its source's index in the canonical: the index into the worker's weight buffers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct WeightIx(pub u32);
+pub struct WeightIx(u32);
+
+impl WeightIx {
+    /// The weight at index `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its index.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// One colour's bytes in the arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -447,11 +471,19 @@ const TOKEN_ID_BYTES: u64 = 4;
 /// the row (`runtime::CudaWorker::forward_greedy`). A compile-time fact of the tape, set at
 /// expansion by [`GreedyArgmax::of`]; the worker only plays it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct GreedyArgmax {
-    pub width: u32,
-}
+pub struct GreedyArgmax(u32);
 
 impl GreedyArgmax {
+    /// The argmax over `width` logits, as a baked tape names it: [`Self::of`] is the rule.
+    pub const fn new(width: u32) -> Self {
+        Self(width)
+    }
+
+    /// The logits it reads.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
     /// The argmax kernel's rule: a one-row bucket whose result is a bf16 row of a non-zero
     /// multiple of [`ARGMAX_CHUNK`] logits, at most 2^24 (its ids exact f32s); `None` for every
     /// other tape.
@@ -463,9 +495,7 @@ impl GreedyArgmax {
             && width.is_multiple_of(ARGMAX_CHUNK as u64)
             && width <= ARGMAX_MAX_VOCAB as u64;
         match takes {
-            true => Some(Self {
-                width: width as u32,
-            }),
+            true => Some(Self(width as u32)),
             false => None,
         }
     }
@@ -2460,9 +2490,9 @@ mod tests {
 
     use super::*;
     use crate::step::{
-        AddBf16, AttnPrefillBf16, CUDA_MAX_BLOCKS_PER_SEQ, GateSplitBf16, GatedDeltaNetBf16,
-        GemmBf16, KvUse, MoeRouteBf16, NormKernel, RmsNormBf16, RopeAppendBf16, RopeBf16,
-        RopeLanes, RouteProgram, WeightRead,
+        AddBf16, AttnPrefillBf16, CUDA_MAX_BLOCKS_PER_SEQ, ExactF32, GateSplitBf16,
+        GatedDeltaNetBf16, GemmBf16, KvUse, MoeRouteBf16, NormKernel, RmsNormBf16, RopeAppendBf16,
+        RopeBf16, RopeLanes, RouteProgram, WeightRead,
     };
 
     const fn span(offset: u64, bytes: u64) -> ArenaSpan {
@@ -2492,7 +2522,7 @@ mod tests {
             y: ArenaOffset(786432),
             rows: 256,
             cols: 1024,
-            eps_bits: 1e-6f32.to_bits(),
+            eps: ExactF32::new(1e-6f32),
             convention: GainConvention::OnePlusScale,
             kernel: NormKernel::of(256, 1024),
         }),
@@ -2869,7 +2899,7 @@ mod tests {
             out: ArenaOffset(out),
             rows: 256,
             cols: 1024,
-            cap_bits: 30.0f32.to_bits(),
+            cap: ExactF32::new(30.0),
         })
     }
 
@@ -2902,14 +2932,14 @@ mod tests {
             out: ArenaOffset(262144),
             rows: 256,
             cols: 1024,
-            scale_bits: 2.0f32.to_bits(),
+            scale: ExactF32::new(2.0f32),
         });
         let unit = CudaStep::RmsNormUnit(crate::step::RmsNormUnitBf16 {
             x: ArenaOffset(262144),
             y: ArenaOffset(262144),
             rows: 256,
             cols: 1024,
-            eps_bits: 1e-6f32.to_bits(),
+            eps: ExactF32::new(1e-6f32),
         });
         let add = CudaStep::Add(AddBf16 {
             a: ArenaOffset(262144),
@@ -3145,7 +3175,7 @@ mod tests {
             q_heads: 2,
             kv_heads,
             head_dim: 256,
-            scale_bits: 0.0625f32.to_bits(),
+            scale: ExactF32::new(0.0625f32),
             window: None,
         })
     }
@@ -3469,7 +3499,7 @@ mod tests {
             head_k: 128,
             head_v: 32,
             conv_kernel: 4,
-            eps_bits: 1e-6f32.to_bits(),
+            eps: ExactF32::new(1e-6f32),
         }
     }
 
@@ -3836,7 +3866,7 @@ mod tests {
             TapeError::ResultOutside { span: s, total: 8 },
             TapeError::Greedy {
                 got: None,
-                want: Some(GreedyArgmax { width: 1024 }),
+                want: Some(GreedyArgmax::new(1024)),
             },
             TapeError::StepOverflow { step: 1 },
             TapeError::StepMisaligned { step: 1, offset: 4 },
@@ -4126,7 +4156,7 @@ mod tests {
         moe: None,
         rotary_local: None,
         gemv_scratch: None,
-        greedy: Some(GreedyArgmax { width: 1024 }),
+        greedy: Some(GreedyArgmax::new(1024)),
     };
 
     /// A GEMV whose `k` is off the launcher's 8-wide vector (`k` = 4) validates: `validate` checks
@@ -4666,7 +4696,7 @@ mod tests {
                 y: ArenaOffset(y),
                 rows: 1,
                 cols: 64,
-                eps_bits: 1e-6f32.to_bits(),
+                eps: ExactF32::new(1e-6f32),
                 convention: GainConvention::Scale,
                 kernel: NormKernel::of(1, 64),
             })

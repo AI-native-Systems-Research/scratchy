@@ -55,10 +55,10 @@ use std::path::PathBuf;
 
 use scratchy_target_cuda::registry::{self, CudaModelEntry};
 use scratchy_target_cuda::step::{
-    AddRmsNormBf16, AttnPrefillBf16, CudaStep, ExpertGemmBf16, ExpertGemvBf16, ExpertProjection,
-    GainConvention, GateUpActBf16, GateUpKernel, GatedDeltaNetBf16, GatedOp, GdnScan, GemmBf16,
-    GemmGroupBf16, GemvSplit, MatmulKernel, MoeWeight, NormKernel, PairRows, RmsNormBf16,
-    RopeLanes, RouteProgram, SiluMulBf16,
+    AddRmsNormBf16, AttnPrefillBf16, CudaStep, ExactF32, ExpertGemmBf16, ExpertGemvBf16,
+    ExpertProjection, GainConvention, GateUpActBf16, GateUpKernel, GatedDeltaNetBf16, GatedOp,
+    GdnScan, GemmBf16, GemmGroupBf16, GemvSplit, MatmulKernel, MoeWeight, NormKernel, PairRows,
+    RmsNormBf16, RopeLanes, RouteProgram, SiluMulBf16,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, CudaTape, RotaryTable, WeightIx};
 use serde_json::{Map, Value, json};
@@ -66,7 +66,7 @@ use sha2::{Digest, Sha256};
 
 /// An arena offset, in bytes.
 fn off(o: ArenaOffset) -> Value {
-    json!(o.0)
+    json!(o.get())
 }
 
 fn opt_off(o: Option<ArenaOffset>) -> Value {
@@ -75,12 +75,12 @@ fn opt_off(o: Option<ArenaOffset>) -> Value {
 
 /// A weight, by its index.
 fn wix(w: WeightIx) -> Value {
-    json!(w.0)
+    json!(w.get())
 }
 
 /// An f32 stored as its bits: the value and the bits.
-fn f32_bits(bits: u32) -> Value {
-    json!({"f32": f64::from(f32::from_bits(bits)), "bits": bits})
+fn f32_bits(v: ExactF32) -> Value {
+    json!({"f32": f64::from(v.get()), "bits": v.get().to_bits()})
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -187,11 +187,11 @@ fn route(p: RouteProgram) -> Value {
             "program": "softmax over every expert, then the top-k picks",
             "renormalise_over_picks": renorm,
         }),
-        RouteProgram::TopKScaledSoftmax { scale_bits, .. } => json!({
+        RouteProgram::TopKScaledSoftmax { scale, .. } => json!({
             "program": "top-k of the raw logits, each times scale, softmax over the picks, then \
                         times the per-expert scale",
             "renormalise_over_picks": false,
-            "scale": f32_bits(scale_bits),
+            "scale": f32_bits(scale),
         }),
     }
 }
@@ -238,7 +238,7 @@ fn group(g: &GemmGroupBf16) -> Value {
 
 fn norm(n: &RmsNormBf16) -> Value {
     json!({"x": off(n.x), "gain_w": wix(n.gain), "y": off(n.y), "rows": n.rows, "cols": n.cols,
-           "eps": f32_bits(n.eps_bits), "convention": gain(n.convention)})
+           "eps": f32_bits(n.eps), "convention": gain(n.convention)})
 }
 
 fn add_norm(f: &AddRmsNormBf16) -> Value {
@@ -272,7 +272,7 @@ fn expert_gemm(g: &ExpertGemmBf16) -> Value {
 fn attn(a: &AttnPrefillBf16) -> Value {
     json!({"q": off(a.q), "block_table": off(a.block_table), "sequence": off(a.sequence),
            "out": off(a.out), "layer": a.layer, "rows": a.rows, "q_heads": a.q_heads,
-           "kv_heads": a.kv_heads, "head_dim": a.head_dim, "scale": f32_bits(a.scale_bits),
+           "kv_heads": a.kv_heads, "head_dim": a.head_dim, "scale": f32_bits(a.scale),
            "window": a.window})
 }
 
@@ -281,12 +281,12 @@ fn gdn(g: &GatedDeltaNetBf16) -> Value {
            "bundle": wix(g.bundle), "out": off(g.out), "scratch": off(g.scratch),
            "sequence": off(g.sequence), "layer": g.layer, "rows": g.rows,
            "num_k_heads": g.num_k_heads, "num_v_heads": g.num_v_heads, "head_k": g.head_k,
-           "head_v": g.head_v, "conv_kernel": g.conv_kernel, "eps": f32_bits(g.eps_bits)})
+           "head_v": g.head_v, "conv_kernel": g.conv_kernel, "eps": f32_bits(g.eps)})
 }
 
 /// A GEMV's stored K split, the player's choice.
 fn splits(s: GemvSplit) -> Value {
-    json!({"gemv_splits": s.splits})
+    json!({"gemv_splits": s.get()})
 }
 
 /// The norm's stored row-or-tiled kernel, the player's choice.
@@ -322,7 +322,7 @@ fn step_record(s: &CudaStep) -> Value {
         CudaStep::GemmNarrowGroupFp8(g) => ("gemm_narrow_group_fp8_abt", group(g), Value::Null),
         CudaStep::GemvGroup(g) | CudaStep::GemvGroupFp8(g) => {
             let member_splits: Vec<Value> = (g.splits().iter())
-                .map(|m| m.map_or(Value::Null, |m| json!(m.splits)))
+                .map(|m| m.map_or(Value::Null, |m| json!(m.get())))
                 .collect();
             let kernel = match s {
                 CudaStep::GemvGroup(_) => "gemv_group_bf16_abt",
@@ -368,7 +368,7 @@ fn step_record(s: &CudaStep) -> Value {
         CudaStep::RmsNormUnit(n) => (
             "rms_norm_unit_bf16",
             json!({"x": off(n.x), "y": off(n.y), "rows": n.rows, "cols": n.cols,
-                   "eps": f32_bits(n.eps_bits)}),
+                   "eps": f32_bits(n.eps)}),
             Value::Null,
         ),
         CudaStep::Add(a) => (
@@ -396,7 +396,7 @@ fn step_record(s: &CudaStep) -> Value {
                                                            "cols": q.cols})),
                    "norms": r.norms.map_or(Value::Null, |n| json!({"q_gain": wix(n.q_gain),
                                                                    "k_gain": wix(n.k_gain),
-                                                                   "eps": f32_bits(n.eps_bits)}))}),
+                                                                   "eps": f32_bits(n.eps)}))}),
             Value::Null,
         ),
         CudaStep::GateSplit(g) => (
@@ -518,7 +518,7 @@ fn step_record(s: &CudaStep) -> Value {
         CudaStep::Scale(x) => (
             "scale_bf16",
             json!({"x": off(x.x), "out": off(x.out), "rows": x.rows, "cols": x.cols,
-                   "scale": f32_bits(x.scale_bits)}),
+                   "scale": f32_bits(x.scale)}),
             Value::Null,
         ),
         CudaStep::LayerScale(x) => (
@@ -530,7 +530,7 @@ fn step_record(s: &CudaStep) -> Value {
         CudaStep::SoftCap(x) => (
             "soft_cap_bf16",
             json!({"x": off(x.x), "out": off(x.out), "rows": x.rows, "cols": x.cols,
-                   "cap": f32_bits(x.cap_bits)}),
+                   "cap": f32_bits(x.cap)}),
             Value::Null,
         ),
         CudaStep::GatherLastRow(g) => (
@@ -565,13 +565,16 @@ fn tape_header(stem: &str, t: &CudaTape) -> Value {
     // The rope tables by hand, the theta decoded: what the forward fills them with.
     let rotary = |r: Option<RotaryTable>| {
         r.map_or(Value::Null, |r| {
-            json!({"span": {"offset": r.span.offset.0, "bytes": r.span.bytes},
+            json!({"span": {"offset": r.span.offset.get(), "bytes": r.span.bytes},
                    "rot_dim": r.rot_dim, "freq_dim": r.freq_dim,
                    "theta": {"f64": r.theta.get(), "bits": r.theta.get().to_bits()}})
         })
     };
     m.insert("rotary".into(), rotary(t.rotary));
     m.insert("rotary_local".into(), rotary(t.rotary_local));
+    // The greedy argmax by hand too, its width named: its `Serialize` is its const constructor's.
+    let greedy = t.greedy.map_or(Value::Null, |g| json!({"width": g.get()}));
+    m.insert("greedy".into(), greedy);
     m.insert("stem".into(), json!(stem));
     m.insert("steps_count".into(), json!(t.steps.len()));
     v

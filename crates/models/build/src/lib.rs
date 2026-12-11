@@ -141,8 +141,8 @@ pub fn declare_cfgs() {
     println!("cargo::rustc-check-cfg=cfg(selected_model, values(any()))");
 }
 
-/// The emitted code roots its own items at `crate::` (each arch used to be its
-/// own crate, so `crate::__gpu` / `crate::<Model>` meant "this arch's root").
+/// The emitted code roots its own items at `crate::` (it is written as if each
+/// arch were its own crate, so `crate::__gpu` / `crate::<Model>` means "this arch's root").
 /// In the consolidated crate every arch lives under `pub mod <mod>`, so rewrite
 /// every path-root `crate ::` → `crate :: <mod> ::`. Leaves `pub(crate)` (a
 /// `crate` not followed by `::`), absolute `::foo` paths and the crate-root modules every arch
@@ -471,7 +471,7 @@ fn bake_tokenizers(out_dir: &Path) {
             write_if_changed_bytes(&out_dir.join(format!("tokenizer-{digest}.bin")), &bake.tables);
             code += &format!(
                 "static {owner}: ::scratchy_core_model::baked_tokenizer::Aligned<[u8; {len}]> = \
-                 ::scratchy_core_model::baked_tokenizer::Aligned(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/tokenizer-{digest}.bin\")));\n",
+                 ::scratchy_core_model::baked_tokenizer::Aligned::new(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/tokenizer-{digest}.bin\")));\n",
                 len = bake.tables.len(),
             );
             owner

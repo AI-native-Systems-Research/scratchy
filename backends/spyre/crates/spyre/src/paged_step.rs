@@ -173,7 +173,19 @@ impl StepRows {
 
 /// Why a step cannot be staged against a pool.
 #[derive(Debug)]
-pub struct PagedStepError(pub String);
+pub struct PagedStepError(String);
+
+impl PagedStepError {
+    /// The error that says `v`.
+    pub fn new(v: String) -> Self {
+        Self(v)
+    }
+
+    /// What it says.
+    pub fn get(&self) -> &str {
+        &self.0
+    }
+}
 
 impl std::fmt::Display for PagedStepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -188,7 +200,7 @@ fn check(step: &PagedStep, blocks: &[PoolPage], rows: &StepRows) -> Result<(), P
     let slots = step.page_slots as usize;
     let need = rows.end().div_ceil(slots);
     if blocks.len() < need {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "positions up to {} need {need} block(s) of {slots} slots; the request holds {}",
             rows.end(),
             blocks.len()
@@ -1210,7 +1222,7 @@ pub fn card_statics(step: &PagedStep) -> Result<Vec<(u32, Vec<u8>)>, PagedStepEr
     let run = ktir_superdsc::emit::lower_ktir_to_superdsc::INDEX_RUN_WORDS as usize;
     let nkvh = step.nkvh().get() as usize;
     if nkvh > run {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "a page's {nkvh} kv-head rows do not fit its {run}-word index run"
         )));
     }
@@ -1239,7 +1251,7 @@ pub fn pool_of_rows(
     let (slots, nkvh) = (step.page_slots as usize, step.nkvh().get() as usize);
     let width = nkvh * hd;
     if cache.len() < valid * width {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "{valid} cached row(s) of {width} need {} values; the cache holds {}",
             valid * width,
             cache.len()
@@ -1247,7 +1259,7 @@ pub fn pool_of_rows(
     }
     let need = valid.div_ceil(slots);
     if valid > step.capacity() || blocks.len() < need {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "{valid} cached row(s) need {need} block(s) of a {}-slot pool; {} given",
             step.capacity(),
             blocks.len()
