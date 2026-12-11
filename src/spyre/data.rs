@@ -2,7 +2,7 @@
 //!
 //! One file per sweep, named `<date>-<sha8>.json.gz`: the day of the sweep and
 //! the commit scratchy's side ran. A sweep holds both stacks' measurements:
-//! torch-spyre and triton-scratchy are measured by their own harnesses (the
+//! torch-spyre and scratchy are measured by their own harnesses (the
 //! file says which), so a cell is a bucket, not a matched prompt — compare
 //! ratios, not absolutes. It also holds everything the page says about that
 //! sweep alone (what moved since the last one, the levers left, the notes
@@ -34,6 +34,16 @@ pub struct Sweep {
     pub torch_spyre: Provenance,
     pub triton_scratchy: Provenance,
     pub cells: Vec<Cell>,
+    /// Why torch-spyre has no value at a stem scratchy served, by the
+    /// stem's name ([`stem_name`]): "torch-spyre does not boot it: …". Each
+    /// reason is stated here once, for every cell of its stem in [`Sweep::solo`].
+    #[serde(default)]
+    pub torch_absent: BTreeMap<String, String>,
+    /// The cells only scratchy measured, at stems [`Sweep::torch_absent`]
+    /// gives a reason for. They have no ratio: the heat map draws them hatched,
+    /// with scratchy's value and torch-spyre's reason.
+    #[serde(default)]
+    pub solo: Vec<Solo>,
     /// The PRs merged on scratchy's side since the previous sweep,
     /// "#563–#583"; None for a first sweep.
     #[serde(default)]
@@ -222,7 +232,7 @@ pub struct Cell {
     pub context: Option<String>,
     /// torch-spyre's value: as the file states it, or the median of its samples.
     pub torch: f64,
-    /// triton-scratchy's value: as the file states it, or the median of its samples.
+    /// scratchy's value: as the file states it, or the median of its samples.
     pub scratchy: f64,
     /// The 95% interval of [`Cell::ratio`], from the samples: present when both
     /// stacks were measured over at least two boots.
@@ -332,10 +342,96 @@ impl TryFrom<RawCell> for Cell {
     }
 }
 
+/// A stem's name, `<model>-<fp16|fp8>-tp<W>`: a results folder's name, and the
+/// key [`Sweep::torch_absent`] states a stem's reason under.
+pub fn stem_name(model: &str, dtype: Dtype, tp: u32) -> String {
+    format!("{model}-{}-tp{tp}", dtype.label())
+}
+
+/// A cell only scratchy measured: torch-spyre could not run its stem,
+/// and [`Sweep::torch_absent`] says why. The file states scratchy's
+/// samples, boot by boot; the page reads their median.
+#[derive(Clone, Deserialize)]
+#[serde(try_from = "RawSolo")]
+pub struct Solo {
+    pub model: String,
+    pub dtype: Dtype,
+    pub metric: Metric,
+    /// The batch: requests decoded at once (1 when the file leaves it out).
+    pub conc: u32,
+    /// The tensor-parallel degree the cell ran at ([`Cell::tp`]).
+    pub tp: u32,
+    /// The context bucket the cell sits in ("~1k").
+    pub context: String,
+    /// scratchy's value: the median of its samples.
+    pub scratchy: f64,
+}
+
+/// A scratchy-only cell as the file writes it; [`Solo`] is what the page reads.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSolo {
+    model: String,
+    dtype: Dtype,
+    metric: Metric,
+    #[serde(default = "one")]
+    conc: u32,
+    #[serde(default = "one")]
+    tp: u32,
+    context: String,
+    /// scratchy's samples, boot by boot, as [`Samples::scratchy`].
+    scratchy: Vec<Vec<f64>>,
+}
+
+impl TryFrom<RawSolo> for Solo {
+    type Error = String;
+
+    fn try_from(raw: RawSolo) -> Result<Solo, String> {
+        let RawSolo {
+            model,
+            dtype,
+            metric,
+            conc,
+            tp,
+            context,
+            scratchy,
+        } = raw;
+        let at = format!("{model} {} (scratchy only)", metric.short());
+        if scratchy.is_empty() || scratchy.iter().any(Vec::is_empty) {
+            return Err(format!(
+                "{at}: its samples need at least one boot, and every boot at least one value"
+            ));
+        }
+        if scratchy
+            .iter()
+            .flatten()
+            .any(|v| !(v.is_finite() && *v > 0.0))
+        {
+            return Err(format!("{at}: every sample must be measured and above 0"));
+        }
+        Ok(Solo {
+            scratchy: median(scratchy.into_iter().flatten().collect()),
+            model,
+            dtype,
+            metric,
+            conc,
+            tp,
+            context,
+        })
+    }
+}
+
+impl Solo {
+    /// The stem the cell belongs to, as [`Sweep::torch_absent`] names it.
+    pub fn stem(&self) -> String {
+        stem_name(&self.model, self.dtype, self.tp)
+    }
+}
+
 /// Where a cell leaves the two stacks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verdict {
-    /// triton-scratchy is faster.
+    /// scratchy is faster.
     Ahead,
     /// torch-spyre is faster.
     Behind,

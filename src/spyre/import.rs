@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::data::{Dtype, Metric, Sweep};
+use super::data::{Dtype, Metric, Sweep, stem_name};
 use super::{contexts, problems};
 use crate::datafile;
 
@@ -259,7 +259,7 @@ struct Boots {
 }
 
 /// The cells the results hold, with the lines of what they leave out.
-fn cells(spec: &Sweep, results: &Path) -> Result<(Vec<Value>, Vec<String>), String> {
+fn cells(spec: &Sweep, results: &Path) -> Result<Measured, String> {
     let buckets = contexts(spec);
     // Every file, read once, before the ranked buckets are known.
     let mut files: Vec<ReadFile> = Vec::new();
@@ -384,6 +384,7 @@ fn cells(spec: &Sweep, results: &Path) -> Result<(Vec<Value>, Vec<String>), Stri
     }
 
     let mut out = Vec::new();
+    let mut alone = Vec::new();
     let mut left = Vec::new();
     for ((model, dtype, tp, metric, conc, bucket), boots) in at {
         let place = format!(
@@ -404,11 +405,40 @@ fn cells(spec: &Sweep, results: &Path) -> Result<(Vec<Value>, Vec<String>), Stri
                     "scratchy": boots.scratchy.into_values().collect::<Vec<_>>(),
                 },
             })),
-            (true, _) => left.push(format!("{place}: only triton-scratchy measured it")),
+            // A stem the spec says torch-spyre could not run: scratchy's
+            // cell goes on the page by itself, with that reason.
+            (true, _)
+                if spec
+                    .torch_absent
+                    .contains_key(&stem_name(&model, dtype, tp)) =>
+            {
+                alone.push(json!({
+                    "model": model,
+                    "dtype": dtype,
+                    "metric": metric,
+                    "conc": conc,
+                    "tp": tp,
+                    "context": bucket,
+                    "scratchy": boots.scratchy.into_values().collect::<Vec<_>>(),
+                }));
+            }
+            (true, _) => left.push(format!(
+                "{place}: only scratchy measured it, and torch_absent gives no reason for {}",
+                stem_name(&model, dtype, tp)
+            )),
             (_, true) => left.push(format!("{place}: only torch-spyre measured it")),
         }
     }
-    Ok((out, left))
+    Ok(Measured { out, alone, left })
+}
+
+/// The cells the results hold: those both stacks measured, those only
+/// scratchy did at a stem the spec gives torch-spyre's reason for, and
+/// the lines of what they leave out.
+struct Measured {
+    out: Vec<Value>,
+    alone: Vec<Value>,
+    left: Vec<String>,
 }
 
 /// The sweep the spec and the results make, checked as the page checks it.
@@ -424,6 +454,7 @@ fn sweep(import: &Import) -> Result<(Value, Vec<String>), String> {
     let spec: Sweep = serde_json::from_value({
         let mut bare = doc.clone();
         bare["cells"] = json!([]);
+        bare["solo"] = json!([]);
         // The spec's target names a cell only the results hold.
         if let Some(o) = bare.as_object_mut() {
             o.remove("target");
@@ -431,8 +462,9 @@ fn sweep(import: &Import) -> Result<(Value, Vec<String>), String> {
         bare
     })
     .map_err(|e| format!("{}: {e}", import.spec.display()))?;
-    let (cells, left) = cells(&spec, &import.results)?;
-    doc["cells"] = Value::Array(cells);
+    let Measured { out, alone, left } = cells(&spec, &import.results)?;
+    doc["cells"] = Value::Array(out);
+    doc["solo"] = Value::Array(alone);
     let checked: Sweep =
         serde_json::from_value(doc.clone()).map_err(|e| format!("the imported sweep: {e}"))?;
     let wrong = problems(&checked);
@@ -623,6 +655,77 @@ mod tests {
         assert!(
             e2el.interval.is_some(),
             "four requests a boot give an interval"
+        );
+    }
+
+    /// The `ok` results plus a stem only scratchy ran (fp8 tp/8), under a
+    /// spec whose `torch_absent` is `absent`.
+    fn import_alone(tag: &str, absent: &str) -> Result<crate::spyre::data::Sweep, String> {
+        let root = results(tag, 0);
+        let b = root.join("res").join("granite-3.1-8b-fp8-tp8").join("b1");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(
+            b.join("scr-rung1-p1061.json"),
+            r#"{"ttft_ms": 20.0, "itl_ms": 11.0, "reps": [{"ttft_ms": 20.0, "itl_p50_ms": 11.0}, {"ttft_ms": 22.0, "itl_p50_ms": 12.0}]}"#,
+        )
+        .unwrap();
+        let p = root.join("spec.json");
+        std::fs::write(
+            &p,
+            format!(
+                r#"{{ "schema": 1, "date": "2026-12-09", "contexts": {{ "~1k": 1061 }},
+                     "torch_spyre": {{ "measured": "2026-12-08", "harness": "h" }},
+                     "triton_scratchy": {{ "measured": "2026-12-08", "commit": "4672650a9953fba28bc5d8d205897c0b7cc72d72", "harness": "h" }},
+                     "torch_absent": {absent}, "cells": [] }}"#
+            ),
+        )
+        .unwrap();
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let path = write(&Import {
+            spec: p,
+            out,
+            results: root.join("res"),
+        })?;
+        let text = crate::datafile::read_json_gz(&path).unwrap();
+        Ok(serde_json::from_str(&text).unwrap())
+    }
+
+    #[test]
+    fn a_stem_torch_could_not_run_goes_on_the_page_as_scratchy_only_cells() {
+        let sweep = import_alone(
+            "alone",
+            r#"{ "granite-3.1-8b-fp8-tp8": "torch-spyre does not boot it" }"#,
+        )
+        .unwrap();
+        assert_eq!(sweep.cells.len(), 6, "the compared stem is untouched");
+        assert_eq!(sweep.solo.len(), 2, "rung 1's TTFT and ITL, scratchy only");
+        let ttft = sweep
+            .solo
+            .iter()
+            .find(|s| s.metric == Metric::Ttft)
+            .unwrap();
+        assert_eq!((ttft.tp, ttft.context.as_str()), (8, "~1k"));
+        assert!(
+            (ttft.scratchy - 21.0).abs() < 1e-9,
+            "the median of its reps"
+        );
+        // With no reason for the stem, its cells stay off the page, as before.
+        let unreasoned = import_alone("unreasoned", "{}").unwrap();
+        assert!(unreasoned.solo.is_empty());
+    }
+
+    #[test]
+    fn a_reason_with_no_scratchy_only_cell_refuses_the_import() {
+        let err = import_alone(
+            "dangling",
+            r#"{ "granite-3.1-8b-fp8-tp8": "r", "granite-3.1-8b-fp16-tp4": "r" }"#,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.contains("torch_absent granite-3.1-8b-fp16-tp4"),
+            "{err}"
         );
     }
 

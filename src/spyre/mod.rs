@@ -1,7 +1,7 @@
 //! spyre.html, from data/spyre/*.json.gz.
 //!
 //! Each data file is one A/B sweep of the two Spyre stacks — torch-spyre and
-//! triton-scratchy, scratchy's Spyre path — named <date>-<sha8>.json.gz for the
+//! scratchy (its Spyre path) — named <date>-<sha8>.json.gz for the
 //! day of the sweep and the commit scratchy's side ran. The page charts the
 //! latest sweep and lists every one in its about table, the way metal.html
 //! charts every run of its bench script.
@@ -25,7 +25,7 @@ use crate::charts::{
 use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
 use crate::summary_map::{MapRow, MapSquare, SummaryMap};
 use crate::{DASH, Site, datafile, thousands_f};
-use data::{Cell, Dtype, Metric, Notes, Progress, Provenance, Sweep, Verdict};
+use data::{Cell, Dtype, Metric, Notes, Progress, Provenance, Solo, Sweep, Verdict};
 
 /// The sweep files, relative to the site's root; copied to the same place under
 /// _site/, where the about table links to each.
@@ -37,11 +37,11 @@ pub const DATA: &str = "data/spyre";
 /// no Progress section, which is not an error.
 pub const PROGRESS: &str = "data/spyre/progress";
 
-/// The two stacks, as every chart's sides: triton-scratchy is scratchy's
+/// The two stacks, as every chart's sides: scratchy is scratchy's
 /// Spyre path, torch-spyre the torch backend it is measured against.
 const SCRATCHY: Side = Side {
-    line: "triton-scratchy",
-    fill: "triton-scratchy ahead",
+    line: "scratchy",
+    fill: "scratchy ahead",
 };
 const TORCH: Side = Side {
     line: "torch-spyre",
@@ -134,8 +134,52 @@ fn problems(sweep: &Sweep) -> Vec<String> {
         if !(c.torch.is_finite() && c.torch > 0.0 && c.scratchy.is_finite() && c.scratchy > 0.0) {
             out.push(format!("{at}: both values must be measured and above 0"));
         }
-        if !seen.insert((Row::of(c), c.dtype, c.metric, c.conc, &c.context)) {
+        if !seen.insert((Row::of(c), c.dtype, c.metric, c.conc, c.context.clone())) {
             out.push(format!("{at} is in the sweep twice"));
+        }
+    }
+    let mut reasoned = BTreeSet::new();
+    for s in &sweep.solo {
+        let row = Row {
+            model: s.model.clone(),
+            tp: s.tp,
+        };
+        let at = format!(
+            "{} {} {} conc {} at {} (scratchy only)",
+            row.label(),
+            s.dtype.label(),
+            s.metric.short(),
+            s.conc,
+            s.context
+        );
+        if !sweep.contexts.contains_key(&s.context) {
+            out.push(format!(
+                "{at}: context {} is not one of the sweep's",
+                s.context
+            ));
+        }
+        let stem = s.stem();
+        if sweep.torch_absent.contains_key(&stem) {
+            reasoned.insert(stem);
+        } else {
+            out.push(format!(
+                "{at}: torch_absent has no reason for {stem}, so the page cannot say why torch-spyre has no value"
+            ));
+        }
+        if !seen.insert((row, s.dtype, s.metric, s.conc, Some(s.context.clone()))) {
+            out.push(format!(
+                "{at} is in the sweep twice, or also as a compared cell"
+            ));
+        }
+    }
+    for (stem, why) in &sweep.torch_absent {
+        if why.trim().is_empty() {
+            out.push(format!("torch_absent {stem}: the reason is empty"));
+        }
+        if !reasoned.contains(stem) {
+            out.push(format!(
+                "torch_absent {stem}: no scratchy-only cell of that stem is in solo"
+            ));
         }
     }
     if let Some(t) = &sweep.target
@@ -498,10 +542,10 @@ fn lead_text(cells: &[&Cell]) -> String {
     let ties = cells.len() - ahead.len() - behind.len();
     match (ahead.len(), behind.len()) {
         (0, 0) => "the two stacks are within noise at every context".to_string(),
-        (n, 0) if n == cells.len() => "triton-scratchy leads at every context".to_string(),
+        (n, 0) if n == cells.len() => "scratchy leads at every context".to_string(),
         (0, n) if n == cells.len() => "torch-spyre leads at every context".to_string(),
         (a, 0) => format!(
-            "triton-scratchy leads at {a} of {} contexts, {ties} a tie",
+            "scratchy leads at {a} of {} contexts, {ties} a tie",
             cells.len()
         ),
         (0, b) => format!(
@@ -509,7 +553,7 @@ fn lead_text(cells: &[&Cell]) -> String {
             cells.len()
         ),
         (a, b) => format!(
-            "mixed: triton-scratchy ahead at {a}, torch-spyre at {b}, {ties} a tie of {} \
+            "mixed: scratchy ahead at {a}, torch-spyre at {b}, {ties} a tie of {} \
              contexts",
             cells.len()
         ),
@@ -619,6 +663,41 @@ fn series(sweep: &Sweep) -> Vec<Series> {
 fn degrees(sweep: &Sweep) -> Vec<u32> {
     let ds: BTreeSet<u32> = sweep.cells.iter().map(|c| c.tp).collect();
     ds.into_iter().collect()
+}
+
+/// The heat maps' row groups and columns: [`series`] and [`degrees`], and with
+/// them every series and degree only scratchy measured ([`Sweep::solo`]),
+/// so a stem torch-spyre could not run still has its squares.
+fn glance_axes(sweep: &Sweep) -> (Vec<Series>, Vec<u32>) {
+    let mut ss: BTreeSet<Series> = series(sweep).into_iter().collect();
+    ss.extend(sweep.solo.iter().map(|s| Series {
+        model: s.model.clone(),
+        dtype: s.dtype,
+    }));
+    let mut ds: BTreeSet<u32> = degrees(sweep).into_iter().collect();
+    ds.extend(sweep.solo.iter().map(|s| s.tp));
+    (ss.into_iter().collect(), ds.into_iter().collect())
+}
+
+/// The scratchy-only cell at one row, dtype, metric, batch and bucket,
+/// with torch-spyre's reason for having no value there.
+fn solo<'a>(
+    sweep: &'a Sweep,
+    row: &Row,
+    dtype: Dtype,
+    metric: Metric,
+    conc: u32,
+    context: &str,
+) -> Option<(&'a Solo, &'a str)> {
+    let s = sweep.solo.iter().find(|s| {
+        s.model == row.model
+            && s.tp == row.tp
+            && s.dtype == dtype
+            && s.metric == metric
+            && s.conc == conc
+            && s.context == context
+    })?;
+    Some((s, sweep.torch_absent.get(&s.stem())?.as_str()))
 }
 
 /// The context a scaling view that holds context still holds it at: the
@@ -806,7 +885,7 @@ fn scaling_panel(sweep: &Sweep, metric: Metric, along: Along) -> Element {
                                 Some(line.cells.iter().map(|c| along.tick(c)).collect()),
                                 "5rem",
                                 &format!(
-                                    "{}, {} by {} at {}, {held}, triton-scratchy against torch-spyre",
+                                    "{}, {} by {} at {}, {held}, scratchy against torch-spyre",
                                     s.label(),
                                     metric.label(),
                                     along.axis(),
@@ -842,7 +921,7 @@ fn scaling_section(sweep: &Sweep, id: &str, heading: &str, along: Along, intro: 
                     Stack { gap: 4,
                         p { style: "contain: inline-size",
                             "{intro} Everything else held still, {held}. Blue fill where \
-                             triton-scratchy is ahead, red where it is behind; each fill carries \
+                             scratchy is ahead, red where it is behind; each fill carries \
                              its × factor."
                         }
                         for &(metric, title) in along.panels() {
@@ -860,7 +939,7 @@ fn scaling_section(sweep: &Sweep, id: &str, heading: &str, along: Along, intro: 
 /// samples, by the noise band where it has one value a side.
 fn verdict_label(c: &Cell) -> &'static str {
     match (c.verdict(), c.interval.is_some()) {
-        (Verdict::Ahead, _) => "triton-scratchy faster",
+        (Verdict::Ahead, _) => "scratchy faster",
         (Verdict::Behind, _) => "torch-spyre faster",
         (Verdict::Even, _) => even_word(c),
     }
@@ -890,7 +969,7 @@ fn lead(c: &Cell) -> Lead {
 /// ratio, and scratchy's own ÷ perfect scaling.
 fn metric_table(sweep: &Sweep, cs: &[&Cell], first_header: &str) -> Element {
     rsx! {
-        Table { headers: headers([first_header, "torch-spyre", "triton-scratchy", "÷ perfect", "× vs torch-spyre", "95% interval", "verdict"]),
+        Table { headers: headers([first_header, "torch-spyre", "scratchy", "÷ perfect", "× vs torch-spyre", "95% interval", "verdict"]),
             for c in cs {
                 TableRow {
                     TableCell { "{c.context.as_deref().unwrap_or(DASH)}" }
@@ -953,8 +1032,7 @@ fn load_about(load: LoadRow) -> String {
 /// is on one screen, every dimension of it along one axis.
 fn glance(sweep: &Sweep) -> Element {
     let contexts = contexts(sweep);
-    let all = series(sweep);
-    let degrees = degrees(sweep);
+    let (all, degrees) = glance_axes(sweep);
     let loads = LoadRow::rows(BATCHES);
     let labels: Vec<String> = all.iter().map(Series::label).collect();
     let tp_labels: Vec<String> = degrees.iter().map(|d| format!("tp/{d}")).collect();
@@ -970,9 +1048,19 @@ fn glance(sweep: &Sweep) -> Element {
                 for (c, context) in contexts.iter().enumerate() {
                     let found = cell(sweep, &row, s.dtype, metric, b, context)
                         .filter(|hit| hit.ratio().is_finite());
+                    // Where only scratchy measured the cell: its value, and why
+                    // torch-spyre has none.
+                    let alone = found
+                        .is_none()
+                        .then(|| solo(sweep, &row, s.dtype, metric, b, context))
+                        .flatten();
                     let side = |v: fn(&Cell) -> f64| {
                         found.map_or_else(|| DASH.to_string(), |hit| fmt_unit(metric, v(hit)))
                     };
+                    let scratchy_side = alone.map_or_else(
+                        || side(|c| c.scratchy),
+                        |(only, _)| fmt_unit(metric, only.scratchy),
+                    );
                     let (ratio, head, tag) = match found {
                         Some(hit) => {
                             let v = verdict_for(
@@ -984,11 +1072,13 @@ fn glance(sweep: &Sweep) -> Element {
                             );
                             (Ok((hit.ratio(), TORCH.line.to_string())), v.text, v.tag)
                         }
-                        None => (
-                            Err("not measured".to_string()),
-                            "not measured".to_string(),
-                            None,
-                        ),
+                        None => {
+                            let why = alone.map_or_else(
+                                || "not measured".to_string(),
+                                |(_, why)| format!("scratchy only — {why}"),
+                            );
+                            (Err(why.clone()), why, None)
+                        }
                     };
                     squares.insert(
                         (m, r, k, c),
@@ -1002,11 +1092,12 @@ fn glance(sweep: &Sweep) -> Element {
                                     ("Model", row.label()),
                                     ("dtype", s.dtype.label().to_string()),
                                     ("Workload", format!("{context} context @ batch {b}")),
-                                    (SCRATCHY.line, side(|c| c.scratchy)),
+                                    (SCRATCHY.line, scratchy_side),
                                     (TORCH.line, side(|c| c.torch)),
                                 ],
                             },
-                            hatch: None,
+                            // Hatched as a side that could not run is on metal.html.
+                            hatch: alone.map(|_| "hatch-theirs"),
                         },
                     );
                 }
@@ -1047,8 +1138,10 @@ fn glance(sweep: &Sweep) -> Element {
                             "P and D: time to first token and inter-token latency, one \
                              request at a time. 4u and 8u: each request's end-to-end \
                              latency, 4 and 8 at once. Columns: context, short to long, \
-                             per tp degree. Blue: triton-scratchy faster; red: slower; \
-                             middle: within noise. Striped: not measured."
+                             per tp degree. Blue: scratchy faster; red: slower; \
+                             middle: within noise. Hatched: scratchy only, \
+                             torch-spyre could not run it (its tooltip says why and gives \
+                             scratchy's value). Striped: not measured."
                         }
                         {summary}
                     }
@@ -1110,7 +1203,7 @@ fn metric_section(
                             (&(spec.title)(&m.size()), spec.xlabel, spec.ylabel),
                             "220px",
                             &format!(
-                                "{}, {} by context, triton-scratchy against torch-spyre",
+                                "{}, {} by context, scratchy against torch-spyre",
                                 m.label(),
                                 metric.label()
                             ),
@@ -1171,7 +1264,7 @@ fn decode_section(sweep: &Sweep) -> Element {
         &DECODE,
         rsx! {
             "Inter-token latency, fp16, one request at a time. " strong { "÷ perfect" } " is \
-             triton-scratchy's own scaling: how many times slower than holding its \
+             scratchy's own scaling: how many times slower than holding its \
              short-context latency flat."
         },
         Dtype::Fp16,
@@ -1246,10 +1339,10 @@ fn conc_section(sweep: &Sweep) -> Element {
                                 Metric::E2el.axis_title(),
                             ),
                             "220px",
-                            &format!("end-to-end latency at conc {conc}, triton-scratchy against torch-spyre"),
+                            &format!("end-to-end latency at conc {conc}, scratchy against torch-spyre"),
                         )}
                         Fold { title: "Table view",
-                            Table { headers: headers(["model", "torch-spyre", "triton-scratchy", "× vs torch-spyre", "95% interval", "verdict"]),
+                            Table { headers: headers(["model", "torch-spyre", "scratchy", "× vs torch-spyre", "95% interval", "verdict"]),
                                 for (name, _, _, c) in &rows {
                                     TableRow {
                                         TableCell { "{name}" }
@@ -1336,11 +1429,11 @@ fn fp8_section(sweep: &Sweep) -> Element {
                                 &groups,
                                 ("fp8 decode ITL, shortest context (ms, lower is better)", "model", "ITL ms"),
                                 "220px",
-                                "fp8 decode ITL at short context, triton-scratchy against torch-spyre",
+                                "fp8 decode ITL at short context, scratchy against torch-spyre",
                             )}
                         }
                         Fold { title: "Table view",
-                            Table { headers: headers(["cell", "torch-spyre", "triton-scratchy", "× vs torch-spyre"]),
+                            Table { headers: headers(["cell", "torch-spyre", "scratchy", "× vs torch-spyre"]),
                                 for c in &all {
                                     TableRow {
                                         TableCell {
@@ -1374,7 +1467,7 @@ fn says_what_moved(sweep: &Sweep) -> bool {
 /// PRs are moving, whichever side measured it, and torch's newest sweep
 /// value at that cell.
 struct ProgressRow {
-    /// triton-scratchy's newest value at the cell.
+    /// scratchy's newest value at the cell.
     latest: f64,
     /// Where it came from: "PR #682, 2026-10-21" or "sweep 2026-10-19".
     source: String,
@@ -1673,7 +1766,7 @@ fn timeline_chart(key: &CellKey, steps: &[Step], names: &[String]) -> Element {
         Some(names.to_vec()),
         "5rem",
         &format!(
-            "{}, over time, triton-scratchy against torch-spyre",
+            "{}, over time, scratchy against torch-spyre",
             cell_name(key)
         ),
     )
@@ -1706,7 +1799,7 @@ fn progress_section(progress: &[(PathBuf, Progress)], sweeps: &[(PathBuf, Sweep)
                 }
                 Tile {
                     Table { headers: headers([
-                            "cell", "latest triton-scratchy", "source", "torch-spyre", "× vs torch-spyre",
+                            "cell", "latest scratchy", "source", "torch-spyre", "× vs torch-spyre",
                         ]),
                         for (key, row) in &rows {
                             TableRow {
@@ -1822,7 +1915,7 @@ fn moved_section(sweep: &Sweep) -> Element {
             Stack { gap: 4,
                 Heading { "What moved" }
                 p {
-                    "triton-scratchy at " code { "{commit}" }
+                    "scratchy at " code { "{commit}" }
                     if let Some(since) = &sweep.since { ", {since} merged since the previous sweep" }
                     "."
                 }
@@ -2031,7 +2124,7 @@ fn about(sweeps: &[(PathBuf, Sweep)]) -> Element {
         Fold { title: "About these numbers",
             Stack { gap: 4,
                 p {
-                    "torch-spyre and triton-scratchy are measured by their own harnesses (each \
+                    "torch-spyre and scratchy are measured by their own harnesses (each \
                      sweep's are in the table below) at slightly different prompt lengths, so \
                      cells sit in context buckets and the page compares ratios, not absolutes. \
                      Each sweep's gzipped JSON, with both sides' provenance, is linked below. Perf PRs \
@@ -2043,10 +2136,10 @@ fn about(sweeps: &[(PathBuf, Sweep)]) -> Element {
                     code { "ITL" } " inter-token latency · " code { "TTFT" } " time to first \
                      token · " code { "conc" } " concurrent requests, the batch the heat maps \
                      row by · " code { "tok/s" } " decoded tokens per second · " code { "÷ perfect" } " \
-                     triton-scratchy's ratio to its own ideal: short-context ITL held flat (decode), the \
+                     scratchy's ratio to its own ideal: short-context ITL held flat (decode), the \
                      second-shortest cell's TTFT scaled by prompt length (prefill)."
                 }
-                Table { headers: headers(["sweep", "triton-scratchy", "torch-spyre", "harnesses", "data"]),
+                Table { headers: headers(["sweep", "scratchy", "torch-spyre", "harnesses", "data"]),
                     for (file, s) in sweeps.iter().rev() {
                         TableRow {
                             TableCell { "{s.date}" }
@@ -2181,7 +2274,7 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
             (
                 rsx! {
                     p {
-                        "triton-scratchy at " code { "{ours.sha8()}" }
+                        "scratchy at " code { "{ours.sha8()}" }
                         if let Some(since) = &sweep.since { " ({since})" }
                         " against torch-spyre ({torch.measured}): {names} at {degrees}, \
                          sweep of {sweep.date}. Compare ratios, not absolutes."
