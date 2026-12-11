@@ -82,6 +82,7 @@ fn steel_key_tile_timings() {
                     ConstantValue::uint(6, 4096),
                     ConstantValue::int(7, 0),
                     ConstantValue::uint(99, 0),
+                    scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes(),
                     ConstantValue::uint(30, 32),
                     ConstantValue::uint(31, bk),
                     ConstantValue::uint(32, 4),
