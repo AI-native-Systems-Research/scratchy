@@ -8,7 +8,7 @@ use crate::spyre_forward::*;
 use crate::spyre_types::SuperDscSession;
 use crate::spyre_types::*;
 use crate::spyre_worker::*;
-use scratchy_serving_worker::error::ExecutorResult;
+use scratchy_serving_engine::error::ExecutorResult;
 #[cfg(feature = "spyre-hw")]
 use scratchy_target_spyre::paged_step::{BatchSeq, StepRows};
 #[cfg(not(feature = "spyre-hw"))]

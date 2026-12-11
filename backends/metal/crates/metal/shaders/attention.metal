@@ -2077,13 +2077,13 @@ SCRATCHY_KERNEL(attention_decode_gqa_int8_bf16_specialized, attention_decode_gqa
 //   buffer(3) seq_used_k    [batch]
 //   buffer(4) cos_sin       [max_pos, rot_dim]
 template <typename T>
-inline void rope_once_gqa_shared_body(
-    device T*          k_scratch,
-    const device uint* block_table,
-    const device uint64_t* k_cache,
-    const device uint* seq_used_k,
-    const device T*    cos_sin,
-    uint2 gid)
+[[kernel]] void rope_once_gqa_shared(
+    device       T*        k_scratch   [[buffer(0)]],
+    const device uint*     block_table [[buffer(1)]],
+    const device uint64_t* k_cache     [[buffer(2)]],
+    const device uint*     seq_used_k  [[buffer(3)]],
+    const device T*        cos_sin     [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
 {
     const uint logical_block = gid.y;
     // The scratch has no batch dimension: this stages batch row 0 only, and the
@@ -2172,33 +2172,8 @@ inline void rope_once_gqa_shared_body(
     dst_row[pair_off + d] = T(x1 * c + x0 * s);
 }
 
-#if SCRATCHY_COMPILES(rope_once_gqa_shared_f16_specialized)
-kernel void rope_once_gqa_shared_f16_specialized(
-    device       half*     k_scratch   [[buffer(0)]],
-    const device uint*     block_table [[buffer(1)]],
-    const device uint64_t* k_cache     [[buffer(2)]],
-    const device uint*     seq_used_k  [[buffer(3)]],
-    const device half*     cos_sin     [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    rope_once_gqa_shared_body<half>(
-        k_scratch, block_table, k_cache, seq_used_k, cos_sin, gid);
-}
-#endif
-
-#if SCRATCHY_COMPILES(rope_once_gqa_shared_bf16_specialized)
-kernel void rope_once_gqa_shared_bf16_specialized(
-    device       bfloat*   k_scratch   [[buffer(0)]],
-    const device uint*     block_table [[buffer(1)]],
-    const device uint64_t* k_cache     [[buffer(2)]],
-    const device uint*     seq_used_k  [[buffer(3)]],
-    const device bfloat*   cos_sin     [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    rope_once_gqa_shared_body<bfloat>(
-        k_scratch, block_table, k_cache, seq_used_k, cos_sin, gid);
-}
-#endif
+SCRATCHY_KERNEL(rope_once_gqa_shared_f16_specialized, rope_once_gqa_shared<half>)
+SCRATCHY_KERNEL(rope_once_gqa_shared_bf16_specialized, rope_once_gqa_shared<bfloat>)
 
 /// GQA-cooperative paged SDPA prefill (f16): one threadgroup per
 /// (kv_head, query); each simdgroup owns ONE q-head of the GQA group

@@ -25,7 +25,7 @@ use scratchy_target_metal::quantized::{
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
-use scratchy_target_metal::targets::is_nax_capable;
+use scratchy_target_metal::tape::targets::is_nax_capable;
 use scratchy_tensors::CodesFormat;
 
 type Device = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn MTLDevice>>;

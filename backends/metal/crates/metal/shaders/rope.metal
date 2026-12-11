@@ -19,7 +19,7 @@
 using namespace metal;
 
 // ---------------------------------------------------------------------------
-// Phase 5.G.3: rope_append_f16_specialized — paged-cache RoPE writer
+// Phase 5.G.3: rope_append_{f16,bf16}_specialized — paged-cache RoPE writer
 //
 // In-place NeoX-style RoPE on Q and K, plus paged write of (rotated K,
 // un-rotated V) into the per-layer KV cache. Mirrors
@@ -109,12 +109,12 @@ SCRATCHY_CONSTANT_OPTIONAL(uint, ROPE_Q_ONLY, 15);
 constant bool ROPE_QUERY_ONLY = ROPE_Q_ONLY_SET && ROPE_Q_ONLY != 0u;
 constant constexpr uint ROPE_KV_FLOATS = ROPE_KV_INT8_SET ? kv_encode_floats(2, ROPE_HEAD_DIM) : 1u;
 
-#if SCRATCHY_COMPILES(rope_append_f16_specialized)
-kernel void rope_append_f16_specialized(
-    device       half* q_inout      [[buffer(0)]],
-    device       half* k_inout      [[buffer(1)]],
-    device       half* v_inout      [[buffer(2)]],
-    device const half* cos_sin      [[buffer(3)]],
+template <typename T>
+[[kernel]] void rope_append_impl(
+    device       T*    q_inout      [[buffer(0)]],
+    device       T*    k_inout      [[buffer(1)]],
+    device       T*    v_inout      [[buffer(2)]],
+    device const T*    cos_sin      [[buffer(3)]],
     device const uint* positions    [[buffer(4)]],
     device const uint* slot_mapping [[buffer(5)]],
     device const uint64_t* kv_cache_k [[buffer(6)]],
@@ -147,29 +147,29 @@ kernel void rope_append_f16_specialized(
     const bool skip_k_rot = (ROPE_ROR != 0u) && ((slot_mapping[t] & 0x80000000u) != 0u);
 
     const uint pos = positions[t];
-    device const half* cos_row = cos_sin + pos * rot_dim;
-    device const half* sin_row = cos_sin + pos * rot_dim + half_dim;
+    device const T* cos_row = cos_sin + pos * rot_dim;
+    device const T* sin_row = cos_sin + pos * rot_dim + half_dim;
 
     // ── Q rotation (in-place) ────────────────────────────────────────
     const uint q_dim = num_q * head_dim;
     const uint pair_off = ROPE_PAIR_OFF;
-    device half* q_row = q_inout + t * q_dim + q_head * head_dim;
+    device T* q_row = q_inout + t * q_dim + q_head * head_dim;
     if (d < half_dim) {
         const float c  = float(cos_row[d]);
         const float s  = float(sin_row[d]);
         const float x0 = float(q_row[d]);
         const float x1 = float(q_row[pair_off + d]);
         const float2 r = rope_rotate(x0, x1, c, s);
-        q_row[d]            = half(r.x);
-        q_row[pair_off + d] = half(r.y);
+        q_row[d]            = T(r.x);
+        q_row[pair_off + d] = T(r.y);
     }
 
     // ── K/V rotation + paged write (only owning q_head per kv_head) ─
     if (ROPE_QUERY_ONLY || q_head % group_r != 0) return;
     const uint kv_head = q_head / group_r;
     const uint kv_dim  = num_kv * head_dim;
-    device half* k_row = k_inout + t * kv_dim + kv_head * head_dim;
-    device half* v_row = v_inout + t * kv_dim + kv_head * head_dim;
+    device T* k_row = k_inout + t * kv_dim + kv_head * head_dim;
+    device T* v_row = v_inout + t * kv_dim + kv_head * head_dim;
 
     // K rotation (in-place), unless this block is stored unrotated (spans).
     if (d < half_dim && !skip_k_rot) {
@@ -178,8 +178,8 @@ kernel void rope_append_f16_specialized(
         const float x0 = float(k_row[d]);
         const float x1 = float(k_row[pair_off + d]);
         const float2 r = rope_rotate(x0, x1, c, s);
-        k_row[d]            = half(r.x);
-        k_row[pair_off + d] = half(r.y);
+        k_row[d]            = T(r.x);
+        k_row[pair_off + d] = T(r.y);
     }
     // Fence the K writes — the paged write below has thread `d` read
     // `k_row[d]`, which (for d ≥ half_dim) was written by thread
@@ -205,11 +205,11 @@ kernel void rope_append_f16_specialized(
     // address with the block index WITHIN that chunk.
     const uint chunk        = block_id / ROPE_BLOCKS_PER_CHUNK;
     const uint blk_in_chunk = block_id % ROPE_BLOCKS_PER_CHUNK;
-    device half* k_dst = (device half*)kv_cache_k[chunk]
+    device T* k_dst = (device T*)kv_cache_k[chunk]
         + blk_in_chunk * kv_blk_stride
         + kv_head      * kv_head_stride
         + block_offset * kv_tok_stride;
-    device half* v_dst = (device half*)kv_cache_v[chunk]
+    device T* v_dst = (device T*)kv_cache_v[chunk]
         + blk_in_chunk * kv_blk_stride
         + kv_head      * kv_head_stride
         + block_offset * kv_tok_stride;
@@ -225,116 +225,11 @@ kernel void rope_append_f16_specialized(
                       slot, kv_codes_k, kv_scales_k, kv_codes_v, kv_scales_v, kv_scratch);
     }
 }
-#endif
 
-/// BF16 specialized variant — same dispatch shape, baked constants,
-/// rotation math, and paged-cache layout as the f16 variant. Bindings
-/// switch to `device bfloat*`; the cos_sin cache must be uploaded as
-/// bf16 too (`upload_via_gpuweights` honors the dtype passed in).
-#if SCRATCHY_COMPILES(rope_append_bf16_specialized)
-kernel void rope_append_bf16_specialized(
-    device       bfloat* q_inout      [[buffer(0)]],
-    device       bfloat* k_inout      [[buffer(1)]],
-    device       bfloat* v_inout      [[buffer(2)]],
-    device const bfloat* cos_sin      [[buffer(3)]],
-    device const uint*   positions    [[buffer(4)]],
-    device const uint*   slot_mapping [[buffer(5)]],
-    device const uint64_t* kv_cache_k [[buffer(6)]],
-    device const uint64_t* kv_cache_v [[buffer(7)]],
-    KV_WRITER_INT8_BUFFERS
-    uint3 tg_pos [[threadgroup_position_in_grid]],
-    uint3 tid    [[thread_position_in_threadgroup]])
-{
-    const uint t        = tg_pos.x;
-    const uint q_head   = tg_pos.y;
-    const uint d        = tid.x;
-    const uint head_dim = ROPE_HEAD_DIM;
-    const uint rot_dim  = ROPE_ROT_DIM;
-    const uint half_dim = rot_dim / 2;
-    const uint num_q    = ROPE_NUM_Q_HEADS;
-    const uint num_kv   = ROPE_NUM_KV_HEADS;
-    const uint block_sz = ROPE_BLOCK_SIZE;
-    const uint group_r  = num_q / num_kv;
-
-    if (q_head >= num_q || d >= head_dim) return;
-    threadgroup float kv_scratch[ROPE_KV_FLOATS];
-
-    // Spans: store this block's K UNROTATED (see the f16 sibling).
-    // Spans: slot_mapping bit 31 = this slot's block is stored unrotated
-    // (set by the worker). Free — slot_mapping[t] is loaded for the write
-    // anyway. (Padding slots are 0xFFFFFFFF → bit 31 set → skip is a
-    // harmless no-op, the cache write is skipped on the sentinel below.)
-    const bool skip_k_rot = (ROPE_ROR != 0u) && ((slot_mapping[t] & 0x80000000u) != 0u);
-
-    const uint pos = positions[t];
-    device const bfloat* cos_row = cos_sin + pos * rot_dim;
-    device const bfloat* sin_row = cos_sin + pos * rot_dim + half_dim;
-
-    const uint q_dim = num_q * head_dim;
-    const uint pair_off = ROPE_PAIR_OFF;
-    device bfloat* q_row = q_inout + t * q_dim + q_head * head_dim;
-    if (d < half_dim) {
-        const float c  = float(cos_row[d]);
-        const float s  = float(sin_row[d]);
-        const float x0 = float(q_row[d]);
-        const float x1 = float(q_row[pair_off + d]);
-        const float2 r = rope_rotate(x0, x1, c, s);
-        q_row[d]            = bfloat(r.x);
-        q_row[pair_off + d] = bfloat(r.y);
-    }
-
-    if (ROPE_QUERY_ONLY || q_head % group_r != 0) return;
-    const uint kv_head = q_head / group_r;
-    const uint kv_dim  = num_kv * head_dim;
-    device bfloat* k_row = k_inout + t * kv_dim + kv_head * head_dim;
-    device bfloat* v_row = v_inout + t * kv_dim + kv_head * head_dim;
-
-    // K rotation (in-place), unless this block is stored unrotated (spans).
-    if (d < half_dim && !skip_k_rot) {
-        const float c  = float(cos_row[d]);
-        const float s  = float(sin_row[d]);
-        const float x0 = float(k_row[d]);
-        const float x1 = float(k_row[pair_off + d]);
-        const float2 r = rope_rotate(x0, x1, c, s);
-        k_row[d]            = bfloat(r.x);
-        k_row[pair_off + d] = bfloat(r.y);
-    }
-    threadgroup_barrier(mem_flags::mem_device);
-
-    // Sentinel `0xFFFFFFFF` marks padding lanes (write_slot_mapping in
-    // pool.rs fills padding with u32::MAX) — skip the cache write so
-    // padding's K_proj(token 0) does not corrupt slot 0.
-    const uint slot         = slot_mapping[t];
-    if (slot == 0xFFFFFFFFu) return;
-    // Spans: strip the bit-31 unrotated flag before addressing (identity
-    // when ROPE_ROR is off — the worker only sets bit 31 then).
-    const uint phys_slot    = (ROPE_ROR != 0u) ? (slot & 0x7FFFFFFFu) : slot;
-    const uint block_id     = phys_slot / block_sz;
-    const uint block_offset = phys_slot % block_sz;
-    const uint kv_blk_stride  = num_kv * block_sz * head_dim;
-    const uint kv_head_stride = block_sz * head_dim;
-    const uint kv_tok_stride  = head_dim;
-    // Chunked KV: deref the chunk that backs this physical block, then
-    // address with the block index WITHIN that chunk.
-    const uint chunk        = block_id / ROPE_BLOCKS_PER_CHUNK;
-    const uint blk_in_chunk = block_id % ROPE_BLOCKS_PER_CHUNK;
-    device bfloat* k_dst = (device bfloat*)kv_cache_k[chunk]
-        + blk_in_chunk * kv_blk_stride
-        + kv_head      * kv_head_stride
-        + block_offset * kv_tok_stride;
-    device bfloat* v_dst = (device bfloat*)kv_cache_v[chunk]
-        + blk_in_chunk * kv_blk_stride
-        + kv_head      * kv_head_stride
-        + block_offset * kv_tok_stride;
-
-    k_dst[d] = k_row[d];
-    v_dst[d] = v_row[d];
-    if (ROPE_KV_INT8_SET) {
-        kv_row_encode(float(k_row[d]), float(v_row[d]), d, ROPE_HEAD_DIM, ROPE_NUM_KV_HEADS, kv_head,
-                      slot, kv_codes_k, kv_scales_k, kv_codes_v, kv_scales_v, kv_scratch);
-    }
-}
-#endif
+// The cos_sin cache is uploaded in the kernel's dtype (`upload_via_gpuweights` honors the dtype
+// passed in).
+SCRATCHY_KERNEL(rope_append_f16_specialized, rope_append_impl<half>)
+SCRATCHY_KERNEL(rope_append_bf16_specialized, rope_append_impl<bfloat>)
 
 // ---------------------------------------------------------------------------
 // rope_append_normed_* — Gemma4 per-head norm prologue + RoPE + paged write

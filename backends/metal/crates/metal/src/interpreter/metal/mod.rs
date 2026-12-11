@@ -7,18 +7,14 @@
 //! land in subsequent sub-phases.
 
 pub mod bucket;
-pub mod continuation_witness;
-pub mod ids;
-pub mod kernel_bindings;
-pub mod kernel_constants;
-pub mod kernel_identity;
-pub mod lowered;
 pub mod pipelines;
 
 pub mod forward;
 pub mod mtl4;
 pub mod pool;
 pub mod runtime;
+#[cfg(test)]
+mod test_support;
 pub mod worker;
 
 /// Re-export of `crate::quantized::ScaleDtype` so the
@@ -26,11 +22,11 @@ pub mod worker;
 /// without per-arch crates pulling `scratchy-target-metal` directly.
 /// Mirrors the [`MetalDtype`] re-export above.
 pub use crate::quantized::ScaleDtype;
-pub use ids::{
+pub use crate::tape::ids::{
     ArenaSlotIdx, BindingIdx, BucketM, ConstSlot, LayerId, LogicalBlockIdx, NumTokens,
     PhysicalBlockIdx, QTokenIdx, SeqIdx, SlotInBlock,
 };
-pub use lowered::{
+pub use crate::tape::lowered::{
     Binding, DispatchShape, GemmDims, KernelId, LoweredCommand, LoweredMetalTape, LoweringError,
     MetalDtype, ModelSources, RuntimeBindingKind, SourceRef, WeightTensor,
 };

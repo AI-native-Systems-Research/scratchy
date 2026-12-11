@@ -61,7 +61,7 @@ fn split_verify_attention_matches_the_plain_tile() {
         eprintln!("skipping: no Metal device");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
         eprintln!("skipping: no NAX");
         return;
     }
