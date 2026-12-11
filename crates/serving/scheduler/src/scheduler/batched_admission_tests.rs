@@ -20,10 +20,10 @@
 //! request's report instead of from scratch.
 
 use scratchy_core_common::kv::{CacheableTokens, KvExtent, KvSlotSpan};
-use scratchy_core_common::{Request, RequestId, RequestStatus, SamplingParams};
+use scratchy_core_common::{Request, RequestId, RequestStatus, SamplingParams, TokenWindow};
 use scratchy_core_config::SchedulerConfig;
 
-use super::core::{KVCacheManagerOps, Scheduler, SimpleBlockTracker, kbt};
+use super::core::{IN_FLIGHT, KVCacheManagerOps, Scheduler, SimpleBlockTracker, kbt};
 use super::interface::SchedulerInterface;
 
 const BLOCK: usize = 256;
@@ -49,7 +49,7 @@ enum WorkerReport {
     SharedWriteSlot,
 }
 
-fn wave_request(id: RequestId, i: usize) -> Request {
+fn wave_request(window: TokenWindow, id: RequestId, i: usize) -> Request {
     // Distinct prompts, so no request is served from another's cached prefix and every one prefills in
     // full — the shape that needs the most blocks, and the shape that starved.
     let base = (i as u32 + 1) * 1_000_000;
@@ -64,6 +64,7 @@ fn wave_request(id: RequestId, i: usize) -> Request {
         0,
         0,
         None,
+        window.bound(PROMPT, Some(OUT), false),
     )
 }
 
@@ -94,15 +95,16 @@ fn run_wave(report: WorkerReport) -> Wave {
         long_prefill_token_threshold: 0,
         ..Default::default()
     };
-    let tracker = SimpleBlockTracker::with_caching(POOL_BLOCKS, kbt(BLOCK));
+    let tracker = SimpleBlockTracker::with_caching(IN_FLIGHT, POOL_BLOCKS, kbt(BLOCK));
     let tracker: Box<dyn KVCacheManagerOps> = match report {
         WorkerReport::TokenAddressed => Box::new(tracker),
         WorkerReport::SharedWriteSlot => Box::new(tracker.sharing_one_write_slot()),
     };
     let mut sched = Scheduler::new(&cfg, MAX_MODEL_LEN, tracker);
     let ids: [RequestId; ROWS] = std::array::from_fn(|_| RequestId::mint());
+    let window = sched.token_window();
     for (i, &id) in ids.iter().enumerate() {
-        sched.add_request(wave_request(id, i));
+        sched.add_request(wave_request(window, id, i));
     }
 
     // Every request the worker has been sent and not yet told is finished — what it reports over.
@@ -240,20 +242,24 @@ fn a_preempted_request_is_readmitted_as_a_request_that_holds_nothing() {
     let mut sched = Scheduler::new(
         &cfg,
         8192,
-        Box::new(SimpleBlockTracker::with_caching(3, kbt(16))),
+        Box::new(SimpleBlockTracker::with_caching(IN_FLIGHT, 3, kbt(16))),
     );
+    let window = sched.token_window();
+    // Each request may reach the 40 slots the worker reports below: 16 prompt + 24 output tokens.
+    const SPAN_OUT: u32 = 24;
     let req = |id: &str, base: u32| {
         Request::new(
             id.into(),
             (base..base + 16).collect(),
             SamplingParams {
-                max_tokens: Some(8),
+                max_tokens: Some(SPAN_OUT),
                 ..Default::default()
             },
             0.0,
             0,
             0,
             None,
+            window.bound(16, Some(SPAN_OUT), false),
         )
     };
     sched.add_request(req("a", 0));

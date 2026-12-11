@@ -46,4 +46,5 @@ pub mod signal;
 pub mod spans;
 #[cfg(feature = "serve")]
 mod sse;
+pub mod text_lender;
 pub mod tool_parser;

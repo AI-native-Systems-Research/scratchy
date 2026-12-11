@@ -15,11 +15,12 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use scratchy_core_common::multimodal::MultimodalData;
 use scratchy_core_common::{
-    BlockKind, HybridKvStores, KvBackedBlocks, KvBacking, KvBlockTokens, Request, RequestId,
-    RequestStatus,
+    BlockKind, Bound, Bounded, HybridKvStores, KvBackedBlocks, KvBacking, KvBlockTokens, Request,
+    RequestId, RequestStatus, TokenBound, TokenWindow,
 };
 use scratchy_core_config::{SchedulerConfig, SchedulerPolicy, SpansConfig};
 use tracing::warn;
@@ -38,6 +39,10 @@ use super::request_queue::{RequestQueue, SchedulingPolicy, create_request_queue}
 pub(crate) fn kbt(n: usize) -> KvBlockTokens {
     KvBlockTokens::new(n).expect("a test block size is nonzero")
 }
+
+/// Test-only steps in flight: the engine's two, stated by the tests that build a tracker alone.
+#[cfg(test)]
+pub(crate) const IN_FLIGHT: StepsInFlight = StepsInFlight::behind(1);
 
 /// ⭐ HOW FAR BEFORE A PROMPT'S END ITS RECURRENT-STATE SNAPSHOT SITS.
 ///
@@ -127,7 +132,7 @@ impl RecurrentPrefixPlan<SnapshotAt> {
 pub trait KVCacheManagerOps: Send {
     /// Try to allocate blocks for a request.
     ///
-    /// Lends the request's block table (one `Vec<usize>` per KV cache group, the one
+    /// Lends the request's block table (one list per KV cache group, the one
     /// [`Self::get_blocks`] lends) if allocation succeeded, or `None` if there are insufficient
     /// free blocks.
     fn allocate_slots(
@@ -142,7 +147,7 @@ pub trait KVCacheManagerOps: Send {
         // (currently_held > 0). `matched_block_ids[g][i]` = cached block id for
         // group `g`, logical block `i` (or `usize::MAX` = miss → alloc fresh).
         matched_block_ids: &[Vec<usize>],
-    ) -> Option<&[Vec<usize>]>;
+    ) -> Option<&[Bounded<usize>]>;
 
     /// Free all blocks held by a request.
     fn free(&mut self, request_id: RequestId);
@@ -158,7 +163,11 @@ pub trait KVCacheManagerOps: Send {
 
     /// The block IDs currently assigned to a request, one table per KV cache group, lent; a
     /// request holding none lends one empty group.
-    fn get_blocks(&self, request_id: RequestId) -> &[Vec<usize>];
+    fn get_blocks(&self, request_id: RequestId) -> &[Bounded<usize>];
+
+    /// ⭐ THE ROOM OF A REQUEST'S BLOCK TABLES, one per KV cache group, for a request bounded by
+    /// `bound`: no table of its holds more blocks.
+    fn table_rooms(&self, bound: TokenBound) -> Vec<Bound>;
 
     /// Get the number of computed tokens from prefix cache for a new
     /// request.
@@ -197,6 +206,9 @@ pub trait KVCacheManagerOps: Send {
 
     /// Block size (tokens per block) — the one typed value from the engine's door.
     fn block_size(&self) -> KvBlockTokens;
+
+    /// How the backend addresses its KV, as the tracker was built for it.
+    fn addressing(&self) -> scratchy_core_common::KvAddressing;
 
     /// KV cache usage as a fraction in `[0.0, 1.0]`.
     fn usage(&self) -> f64;
@@ -344,38 +356,50 @@ pub struct SimpleBlockTracker {
     /// these are skipped during `allocate_fresh_blocks`.
     free_queue: VecDeque<usize>,
 
-    /// request_id -> (block_ids, num_blocks_held)
-    allocations: HashMap<RequestId, (Vec<Vec<usize>>, usize)>,
+    /// request_id -> (block_ids, num_blocks_held). Each block table has room for every block its
+    /// request can hold ([`KVCacheManagerOps::table_rooms`]), taken when the request's first
+    /// allocation makes the table.
+    allocations: HashMap<RequestId, (Vec<Bounded<usize>>, usize)>,
+
+    /// The table a request that holds no blocks lends: one empty group.
+    no_blocks: Vec<Bounded<usize>>,
 
     // --- Prefix caching fields ---
-    /// Whether prefix caching is enabled.
-    enable_caching: bool,
+    /// The steps the engine keeps in flight when prefix caching is enabled, `None` when it is not:
+    /// what a request's journal holds lives for ([`Self::journal_room`]).
+    caching: Option<StepsInFlight>,
 
     /// Hash of a full block's token content → block ID.
     /// Persists after free(). Only removed when the block is popped
     /// from the free queue and given to a new allocation
     /// (lazy eviction, matching Python's `_maybe_evict_cached_block`).
+    /// It holds at most one entry per block, since every entry `h → b` has its `b → h` in
+    /// `block_id_to_hash`. [`Self::with_caching`] reserves room for twice that: a map that removes
+    /// and inserts reuses its removed slots in place only while it is at most half full.
     block_hash_to_id: HashMap<u64, usize>,
 
-    /// Reverse mapping: block ID → hash. For O(1) hash cleanup when
-    /// a block is evicted during allocation.
-    block_id_to_hash: HashMap<usize, u64>,
+    /// Reverse mapping, indexed by block ID: the hash the block is cached under. For O(1) hash
+    /// cleanup when a block is evicted during allocation.
+    block_id_to_hash: Box<[Option<u64>]>,
 
-    /// Request ID → ordered list of block hashes.
-    req_to_hashes: HashMap<RequestId, Vec<u64>>,
+    /// Request ID → ordered list of block hashes, with room for every full block its request's
+    /// history fills ([`TokenBound::history_blocks`]).
+    req_to_hashes: HashMap<RequestId, Bounded<u64>>,
 
     /// The step being scheduled, or the last one if none is: what a block
     /// registered now is journaled under.
     step: StepId,
 
     /// ⭐ THE PREFIX-CACHE REGISTRATIONS NO STEP THAT CAME BACK HAS PROVEN
-    /// WRITTEN, per step, oldest first: per request, each block it registered
-    /// while the step was scheduled. Kept apart from the per-request maps,
-    /// which a request's `free` erases while its blocks stay mapped, so a
-    /// request preempted or aborted with a step in flight is still found here
-    /// ([`KVCacheManagerOps::forget_unwritten`]). A step's entries go when it
-    /// or a later step comes back ([`KVCacheManagerOps::commit_written`]).
-    journal: VecDeque<StepJournal>,
+    /// WRITTEN, per request, in the order they were made, each under the step
+    /// it was made in. A request's list is opened with its block table
+    /// ([`Self::open_journal`]), with room for every registration that life
+    /// makes ([`Self::journal_room`]). `free` leaves it, so a request preempted
+    /// or aborted with a step in flight is still found here
+    /// ([`KVCacheManagerOps::forget_unwritten`]). An entry goes when its step
+    /// or a later one comes back ([`KVCacheManagerOps::commit_written`]), and a
+    /// freed request's list goes with its last entry.
+    journal: HashMap<RequestId, Bounded<Journaled>>,
 
     /// The last step that came back: steps come back in the order they were
     /// scheduled, which `journal` is dropped by.
@@ -389,8 +413,14 @@ pub struct SimpleBlockTracker {
     /// table per group** over the ONE shared pool, where full groups never
     /// free and sliding groups free out-of-window blocks each step
     /// (`remove_skipped_blocks`). `None` = single uniform full-attention group
-    /// (every non-SWA model — byte-identical to the pre-SWA behavior).
-    swa_groups: Option<Vec<SwaGroup>>,
+    /// (every non-SWA model — byte-identical to the pre-SWA behavior). Shared, so a step that
+    /// walks them while it changes the tracker copies nothing.
+    swa_groups: Option<Arc<[SwaGroup]>>,
+
+    /// The blocks the hybrid allocation in hand needs, per group and per block space, written over
+    /// in place by each one ([`Self::allocate_slots_hybrid`]): one entry per group and per space,
+    /// sized when the groups are ([`Self::enable_hybrid`]).
+    hybrid_demand: HybridDemand,
 
     /// Lowest-free-first allocation order for the hybrid path (a min-heap of
     /// free block IDs). Full groups take the lowest IDs and hold them; sliding
@@ -429,13 +459,17 @@ pub struct SimpleBlockTracker {
     /// block_id`. A full group and a sliding group with identical token content
     /// MUST NOT collide (different KV semantics: full keeps everything, sliding
     /// stores unrotated relocatable spans), so the group id is part of the key.
-    /// Only used on the hybrid path; empty otherwise.
+    /// Only used on the hybrid path; empty otherwise. It holds at most one entry
+    /// per `space_slot`, since every entry has its reverse in `hybrid_id_to_key`.
+    /// `enable_hybrid` reserves room for twice that, for the reason
+    /// `block_hash_to_id` states.
     hybrid_hash_to_id: HashMap<(u32, u64), usize>,
 
-    /// Reverse map for lazy eviction on the hybrid path: `space_slot ->
-    /// (group_id, block_hash)`. A block belongs to exactly one group's table at
-    /// a time, so a single reverse entry suffices.
-    hybrid_id_to_key: HashMap<usize, (u32, u64)>,
+    /// Reverse map for lazy eviction on the hybrid path, indexed by `space_slot`:
+    /// the `(group_id, block_hash)` the block is cached under. A block belongs to
+    /// exactly one group's table at a time, so a single reverse entry suffices.
+    /// One per `space_slot` from `enable_hybrid`; empty otherwise.
+    hybrid_id_to_key: Box<[Option<(u32, u64)>]>,
 
     /// Hybrid per-request block hashes, per group: `request_id ->
     /// Vec_by_group<GroupHashes>`. Extended as the request's tokens fill
@@ -449,8 +483,10 @@ pub struct SimpleBlockTracker {
     /// them to the reply's next blocks and evict their hashes. Like any cached
     /// block they may grow the store; they are freed with the request, or all
     /// at once by `release_kept_windows` when an allocation would otherwise
-    /// fail: keeping a cache entry must never cost a preemption.
-    hybrid_kept: HashMap<RequestId, Vec<usize>>,
+    /// fail: keeping a cache entry must never cost a preemption. A request's
+    /// list is made with its tables, with room for each sliding group's
+    /// [`SwaGroup::kept_window`] ([`Self::open_kept_window`]).
+    hybrid_kept: HashMap<RequestId, Bounded<usize>>,
 
     /// Per `space_slot`: how many `hybrid_kept` entries name the block. Each is
     /// also one of its `ref_cnt`.
@@ -472,25 +508,29 @@ struct RecurrentTracking {
 
 /// One request's full-block hashes in one hybrid group, and how many of its
 /// blocks have been registered in `hybrid_hash_to_id`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct GroupHashes {
-    hashes: Vec<u64>,
+    /// Room for every full block of the group its request's history fills.
+    hashes: Bounded<u64>,
     registered: usize,
 }
 
-/// One step's journal entry (`SimpleBlockTracker::journal`).
-#[derive(Debug)]
-struct StepJournal {
+pub use scratchy_core_common::StepsInFlight;
+
+/// One block a request registered in the prefix cache, under the step it was
+/// scheduled in (`SimpleBlockTracker::journal`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Journaled {
     step: StepId,
-    /// Per request, each block it registered in the prefix cache while the
-    /// step was scheduled.
-    registered: HashMap<RequestId, Vec<(Origin, Registered)>>,
+    origin: Origin,
+    block: Registered,
 }
 
 /// How a request came by a block it registered in the prefix cache.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Origin {
     /// Its own step writes the block's KV.
+    #[default]
     Wrote,
     /// It took the block from the cache: the block's hash already mapped to
     /// it, and its KV is its writer's — the hit block a fully cached prompt
@@ -500,7 +540,7 @@ enum Origin {
 
 /// A block as a request registered it in the prefix cache: its KV-cache
 /// group, its `space_slot`, and the hash it is cached under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct Registered {
     group: u32,
     slot: usize,
@@ -536,6 +576,14 @@ enum Freed {
     /// recycled block is left (`pop_free`), least recently freed first, so it
     /// outlives other requests' traffic while the store has room for it (#330).
     Cached,
+}
+
+/// The fresh blocks one hybrid allocation needs: per group, and summed per block space for the
+/// capacity check (`SimpleBlockTracker::make_hybrid_room`).
+#[derive(Debug, Default)]
+struct HybridDemand {
+    per_group: Box<[usize]>,
+    per_space: Box<[usize]>,
 }
 
 /// One block space of the hybrid path: the block IDs one KV store is addressed
@@ -575,6 +623,20 @@ impl SwaGroup {
         lo..p.div_ceil(self.block_size.get())
     }
 
+    /// The blocks of this group a re-sent `num_prompt_tokens`-token prompt reuses: those a
+    /// sliding group keeps once they slide out of its window (`hybrid_kept`). None for a full
+    /// group, which frees nothing.
+    fn kept_window(
+        &self,
+        num_prompt_tokens: usize,
+        global_bs: KvBlockTokens,
+    ) -> std::ops::Range<usize> {
+        if !self.is_sliding {
+            return 0..0;
+        }
+        self.prefix_blocks(Self::max_reusable_prefix(num_prompt_tokens, global_bs))
+    }
+
     /// The global group — the (first) full group, else group 0. Its block size
     /// aligns every reusable prefix.
     fn global_index(groups: &[SwaGroup]) -> usize {
@@ -606,22 +668,24 @@ impl SimpleBlockTracker {
             num_free_blocks: num_gpu_blocks,
             free_queue: (0..num_gpu_blocks).collect(),
             allocations: HashMap::new(),
-            enable_caching: false,
+            no_blocks: vec![Bounded::new(Bound::new(0))],
+            caching: None,
             block_hash_to_id: HashMap::new(),
-            block_id_to_hash: HashMap::new(),
+            block_id_to_hash: vec![None; num_gpu_blocks].into_boxed_slice(),
             req_to_hashes: HashMap::new(),
             step: StepId::default(),
-            journal: VecDeque::new(),
+            journal: HashMap::new(),
             committed: StepId::default(),
             spans_config: SpansConfig::from_env(),
             swa_groups: None,
+            hybrid_demand: HybridDemand::default(),
             hybrid_spaces: Vec::new(),
             free_seq: Vec::new(),
             next_free_seq: 1,
             kv_backing: KvBacking::Allocated,
             backed_free: VecDeque::new(),
             hybrid_hash_to_id: HashMap::new(),
-            hybrid_id_to_key: HashMap::new(),
+            hybrid_id_to_key: Box::default(),
             hybrid_req_hashes: HashMap::new(),
             hybrid_kept: HashMap::new(),
             kept_refs: Vec::new(),
@@ -692,19 +756,34 @@ impl SimpleBlockTracker {
         self.kept_refs = vec![0; num_spaces * num_blocks];
         // Every block starts free under `free_seq` 0.
         self.free_seq = vec![0; num_spaces * num_blocks];
+        self.hybrid_id_to_key = vec![None; num_spaces * num_blocks].into_boxed_slice();
+        if self.caches() {
+            self.hybrid_hash_to_id.reserve(2 * num_spaces * num_blocks);
+        }
         // Block 0 of each space = null (held out of the free set); data blocks
-        // are 1..num_blocks.
+        // are 1..num_blocks. Each free list has room for what it can hold
+        // (`FREE_LIST_ROOM`), so a free never grows it.
+        let room = Self::FREE_LIST_ROOM * num_blocks;
         self.hybrid_spaces = (0..num_spaces)
-            .map(|_| BlockSpace {
-                free_min: (1..num_blocks).map(|id| Reverse((id, 0))).collect(),
-                ..Default::default()
+            .map(|_| {
+                let mut free_min = BinaryHeap::with_capacity(room);
+                free_min.extend((1..num_blocks).map(|id| Reverse((id, 0))));
+                BlockSpace {
+                    free_min,
+                    cached_lru: VecDeque::with_capacity(room),
+                    ..Default::default()
+                }
             })
             .collect();
         self.num_free_blocks = num_blocks - 1;
         self.free_queue.clear();
-        self.swa_groups = Some(groups);
+        self.hybrid_demand = HybridDemand {
+            per_group: vec![0; groups.len()].into_boxed_slice(),
+            per_space: vec![0; num_spaces].into_boxed_slice(),
+        };
+        self.swa_groups = Some(groups.into());
         // NB: prefix caching is HONORED on the hybrid path (do NOT force off).
-        // `with_caching` sets `enable_caching`; the hybrid get_computed_blocks /
+        // `with_caching` sets `caching`; the hybrid get_computed_blocks /
         // allocate_slots compute a per-group, joint-P-correct cached prefix
         // (full group fully cached + each sliding group's in-window suffix
         // cached). When caching is off this is a no-op (the alloc tail is all
@@ -758,10 +837,21 @@ impl SimpleBlockTracker {
         (slot / self.total_blocks, slot % self.total_blocks)
     }
 
-    /// Create a new block tracker with prefix caching enabled.
-    pub fn with_caching(num_gpu_blocks: usize, block_size: KvBlockTokens) -> Self {
+    /// Whether prefix caching is enabled.
+    fn caches(&self) -> bool {
+        self.caching.is_some()
+    }
+
+    /// Create a new block tracker with prefix caching enabled, for an engine that keeps `steps`
+    /// in flight.
+    pub fn with_caching(
+        steps: StepsInFlight,
+        num_gpu_blocks: usize,
+        block_size: KvBlockTokens,
+    ) -> Self {
         let mut tracker = Self::new(num_gpu_blocks, block_size);
-        tracker.enable_caching = true;
+        tracker.caching = Some(steps);
+        tracker.block_hash_to_id.reserve(2 * num_gpu_blocks);
         tracker
     }
 
@@ -806,7 +896,7 @@ impl SimpleBlockTracker {
     /// nothing to resume; the SWA path has its own hit logic, and no arch mixes the two yet.
     pub fn with_state_snapshots(mut self, budget: SnapshotBudget) -> Self {
         assert!(
-            self.enable_caching && self.swa_groups.is_none(),
+            self.caches() && self.swa_groups.is_none(),
             "recurrent-state snapshots need prefix caching on the uniform KV path"
         );
         assert!(
@@ -831,12 +921,12 @@ impl SimpleBlockTracker {
     /// Create a new block tracker with a specific spans configuration.
     #[cfg(test)]
     pub fn with_spans_config(
+        steps: StepsInFlight,
         num_gpu_blocks: usize,
         block_size: KvBlockTokens,
         spans_config: SpansConfig,
     ) -> Self {
-        let mut tracker = Self::new(num_gpu_blocks, block_size);
-        tracker.enable_caching = true;
+        let mut tracker = Self::with_caching(steps, num_gpu_blocks, block_size);
         tracker.spans_config = spans_config;
         tracker
     }
@@ -990,21 +1080,22 @@ impl SimpleBlockTracker {
         all_tokens: &[u32],
         annotations: Option<&scratchy_core_common::BlockAnnotations>,
         mm: Option<&MultimodalData>,
-    ) -> Vec<u64> {
+    ) -> Bounded<u64> {
         self.hash_all_blocks_bs(all_tokens, annotations, mm, self.block_size)
     }
 
     /// Like [`hash_all_blocks`] but with an explicit `block_size` — needed on
     /// the hybrid path where each group has its own block size (gemma4: full
-    /// group 32, sliding groups 16).
+    /// group 32, sliding groups 16). The hashes have room for exactly the full
+    /// blocks of `all_tokens`.
     fn hash_all_blocks_bs(
         &self,
         all_tokens: &[u32],
         annotations: Option<&scratchy_core_common::BlockAnnotations>,
         mm: Option<&MultimodalData>,
         block_size: KvBlockTokens,
-    ) -> Vec<u64> {
-        let mut hashes = Vec::new();
+    ) -> Bounded<u64> {
+        let mut hashes = Bounded::new(Bound::new(all_tokens.len() / block_size.get()));
         self.extend_block_hashes(&mut hashes, all_tokens, annotations, mm, block_size);
         hashes
     }
@@ -1015,7 +1106,7 @@ impl SimpleBlockTracker {
     /// block once.
     fn extend_block_hashes(
         &self,
-        hashes: &mut Vec<u64>,
+        hashes: &mut Bounded<u64>,
         all_tokens: &[u32],
         annotations: Option<&scratchy_core_common::BlockAnnotations>,
         mm: Option<&MultimodalData>,
@@ -1027,7 +1118,6 @@ impl SimpleBlockTracker {
             return;
         }
         let mm_extras = Self::build_mm_extras(mm, first..num_full_blocks, block_size);
-        hashes.reserve(num_full_blocks - first);
         let mut parent_hash = hashes.last().copied().unwrap_or(Self::NONE_HASH);
         for i in first..num_full_blocks {
             let start = i * block_size.get();
@@ -1068,30 +1158,157 @@ impl SimpleBlockTracker {
     /// path's `pop_free` does. Without it, distinct prompts one at a time each took fresh IDs, and
     /// a 36 GB M3 Pro mapped gpt-oss-20b's KV through block 16415, about 262k tokens, and ran out
     /// of GPU memory.
-    fn allocate_fresh_blocks(&mut self, count: usize) -> Option<Vec<usize>> {
+    ///
+    /// The blocks are appended to `request`'s table, which holds `needed` blocks afterwards. The
+    /// request's first allocation makes the table, with room for every block the request can hold
+    /// ([`Self::uniform_table_room`]), and opens its journal. `None`, changing nothing, when fewer
+    /// than `count` blocks are free.
+    fn allocate_fresh_blocks(
+        &mut self,
+        request: &Request,
+        count: usize,
+        needed: usize,
+    ) -> Option<()> {
         if self.available_blocks() < count {
             return None;
         }
+        let id = request.request_id;
+        // The table is taken out while it grows, an empty one with no room standing in.
+        let mut table = match self.allocations.get_mut(&id) {
+            Some((tables, _)) => std::mem::replace(&mut tables[0], Bounded::new(Bound::new(0))),
+            None => Bounded::new(self.uniform_table_room(request.token_bound)),
+        };
+        let popped = (0..count).try_for_each(|_| self.pop_fresh_block().map(|b| table.push(b)));
+        match self.allocations.get_mut(&id) {
+            Some((tables, held)) => {
+                tables[0] = table;
+                *held = needed;
+            }
+            None => {
+                self.allocations.insert(id, (vec![table], needed));
+                if self.caches() {
+                    self.open_journal(request);
+                }
+            }
+        }
+        popped
+    }
 
-        let mut ids = Vec::with_capacity(count);
-        while ids.len() < count {
+    /// The next free block, taken, in the order [`Self::allocate_fresh_blocks`] states.
+    ///
+    /// Pops blocks from the front of the queues, skipping stale entries (blocks with ref_cnt > 0,
+    /// already reclaimed via `touch()`).
+    fn pop_fresh_block(&mut self) -> Option<usize> {
+        loop {
             let block_id = match self.backed_free.pop_front() {
                 Some(b) => b,
                 None => self.free_queue.pop_front()?,
             };
-
-            // Skip stale entries: blocks reclaimed via touch() have ref_cnt > 0.
             if self.ref_cnt[block_id] > 0 {
                 continue;
             }
-
-            // Set ref_cnt to 1 (allocated).
             self.ref_cnt[block_id] = 1;
             self.num_free_blocks -= 1;
             self.evict_cached(block_id);
-            ids.push(block_id);
+            return Some(block_id);
         }
-        Some(ids)
+    }
+
+    /// ⭐ THE ROOM OF A UNIFORM BLOCK TABLE, for a request bounded by `bound`: the blocks of every KV
+    /// position its allocations reach ([`TokenBound::kv_blocks`]), on either addressing — a shared
+    /// write slot's reach is a step's, which covers at most `max_model_len - 1` positions. The
+    /// workers size their copy of the table by the same bound, so neither side states it again.
+    fn uniform_table_room(&self, bound: TokenBound) -> Bound {
+        bound.kv_blocks(self.block_size)
+    }
+
+    /// The tables of a request bounded by `bound`, one per KV cache group, each with its room
+    /// ([`KVCacheManagerOps::table_rooms`]).
+    fn new_tables(&self, bound: TokenBound) -> Vec<Bounded<usize>> {
+        (self.table_rooms(bound).into_iter())
+            .map(Bounded::new)
+            .collect()
+    }
+
+    /// ⭐ THE ROOM OF A REQUEST'S JOURNAL, for a request bounded by `bound`. A life of the request
+    /// registers each full block of each group at most once as taken from the cache and once as
+    /// written, and the full blocks it fills are [`TokenBound::history_blocks`] of the group's
+    /// block size. A life lasts at least one step and the next starts a step later, so of the
+    /// lives with a step not yet come back there are at most as many as the engine keeps steps in
+    /// flight ([`StepsInFlight`]). A tracker that caches nothing registers nothing.
+    fn journal_room(&self, bound: TokenBound) -> Bound {
+        let blocks: usize = match &self.swa_groups {
+            Some(groups) => (groups.iter())
+                .map(|g| bound.history_blocks(g.block_size).get())
+                .sum(),
+            None => bound.history_blocks(self.block_size).get(),
+        };
+        let lives = self.caching.map_or(0, StepsInFlight::get);
+        Bound::new(lives * 2 * blocks)
+    }
+
+    /// `request`'s journal, opened with the room [`Self::journal_room`] states when the request has
+    /// none. Its tables are made with it, so a step that registers a block only writes into it.
+    fn open_journal(&mut self, request: &Request) -> &mut Bounded<Journaled> {
+        let room = self.journal_room(request.token_bound);
+        (self.journal.entry(request.request_id)).or_insert_with(|| Bounded::new(room))
+    }
+
+    /// ⭐ REGISTER `request`'S NEWLY FULL BLOCKS IN THE PREFIX CACHE: each block of its table, up to
+    /// `hashable` and the full blocks its history holds, that its hashes do not cover yet. Only
+    /// those blocks are hashed, into the hashes the request holds ([`Self::req_to_hashes`]). The
+    /// indices registered are returned.
+    fn register_full_blocks(
+        &mut self,
+        request: &Request,
+        hashable: usize,
+    ) -> std::ops::Range<usize> {
+        let id = request.request_id;
+        let Some((tables, _)) = self.allocations.get(&id) else {
+            return 0..0;
+        };
+        let table = &tables[0];
+        let bs = self.block_size.get();
+        let full = (hashable.min(request.all_token_ids.len() / bs)).min(table.len());
+        // The hashes are taken out while they grow, an empty list with no room standing in.
+        let mut hashes = match self.req_to_hashes.get_mut(&id) {
+            Some(hashes) => std::mem::replace(hashes, Bounded::new(Bound::new(0))),
+            None => Bounded::new(request.token_bound.history_blocks(self.block_size)),
+        };
+        let first = hashes.len();
+        self.extend_block_hashes(
+            &mut hashes,
+            &request.all_token_ids[..full * bs],
+            request.block_annotations.as_ref(),
+            request.mm_data.as_ref(),
+            self.block_size,
+        );
+        let registered = first..hashes.len();
+        let room = self.journal_room(request.token_bound);
+        let step = self.step;
+        let journal = (self.journal.entry(id)).or_insert_with(|| Bounded::new(room));
+        for i in registered.clone() {
+            let (hash, slot) = (hashes[i], table[i]);
+            self.block_hash_to_id.insert(hash, slot);
+            self.block_id_to_hash[slot] = Some(hash);
+            let block = Registered {
+                group: 0,
+                slot,
+                hash,
+            };
+            journal.push(Journaled {
+                step,
+                origin: Origin::Wrote,
+                block,
+            });
+        }
+        match self.req_to_hashes.get_mut(&id) {
+            Some(kept) => *kept = hashes,
+            None => {
+                self.req_to_hashes.insert(id, hashes);
+            }
+        }
+        registered
     }
 
     /// Lazy eviction: remove the hash mapping of `block_id` if it was cached. Matches Python's
@@ -1103,7 +1320,7 @@ impl SimpleBlockTracker {
     /// reaches it only through the cached KV of its whole prefix: with the block gone it can never
     /// be hit again, and its slot — and in the end its unit's memory — is free for what can.
     fn evict_cached(&mut self, block_id: usize) {
-        if let Some(hash) = self.block_id_to_hash.remove(&block_id)
+        if let Some(hash) = self.block_id_to_hash[block_id].take()
             && self.block_hash_to_id.get(&hash) == Some(&block_id)
         {
             self.block_hash_to_id.remove(&hash);
@@ -1113,26 +1330,25 @@ impl SimpleBlockTracker {
         }
     }
 
-    /// Journal that request `id` registered `blocks` in the prefix cache, under the step being
+    /// Journal that `request` registered `blocks` in the prefix cache, under the step being
     /// scheduled (`journal`).
-    fn record(&mut self, id: RequestId, blocks: impl IntoIterator<Item = (Origin, Registered)>) {
+    fn record(
+        &mut self,
+        request: &Request,
+        blocks: impl IntoIterator<Item = (Origin, Registered)>,
+    ) {
         let mut blocks = blocks.into_iter().peekable();
         if blocks.peek().is_none() {
             return;
         }
-        if self.journal.back().is_none_or(|j| j.step != self.step) {
-            let step = self.step;
-            (self.journal).push_back(StepJournal {
+        let step = self.step;
+        let journal = self.open_journal(request);
+        for (origin, block) in blocks {
+            journal.push(Journaled {
                 step,
-                registered: HashMap::new(),
+                origin,
+                block,
             });
-        }
-        let journal = self.journal.back_mut().expect("pushed above");
-        match journal.registered.get_mut(&id) {
-            Some(registered) => registered.extend(blocks),
-            None => {
-                journal.registered.insert(id, blocks.collect());
-            }
         }
     }
 
@@ -1140,10 +1356,10 @@ impl SimpleBlockTracker {
     /// block recycled since is another request's now, and so is a mapping another moved.
     fn uncache(&mut self, block: Registered) {
         if self.swa_groups.is_some() {
-            if self.hybrid_id_to_key.get(&block.slot) == Some(&(block.group, block.hash)) {
+            if self.hybrid_id_to_key[block.slot] == Some((block.group, block.hash)) {
                 self.evict_hybrid_cached(block.slot);
             }
-        } else if self.block_id_to_hash.get(&block.slot) == Some(&block.hash) {
+        } else if self.block_id_to_hash[block.slot] == Some(block.hash) {
             self.evict_cached(block.slot);
         }
     }
@@ -1210,23 +1426,27 @@ impl SimpleBlockTracker {
         }
     }
 
-    /// Pop `count` free block IDs of block space `space` (hybrid path), in
-    /// `pop_free` order. Returns `None` if the space can't satisfy the request
-    /// (callers capacity-check first; this is the defensive guard).
-    fn alloc_hybrid_fresh(&mut self, space: usize, count: usize) -> Option<Vec<usize>> {
+    /// Append `count` free block IDs of block space `space` to `table` (hybrid
+    /// path), in `pop_free` order. Returns `None` if the space can't satisfy the
+    /// request (callers capacity-check first; this is the defensive guard).
+    fn alloc_hybrid_fresh(
+        &mut self,
+        space: usize,
+        count: usize,
+        table: &mut Bounded<usize>,
+    ) -> Option<()> {
         if self.space_free(space) < count {
             return None;
         }
-        let mut ids = Vec::with_capacity(count);
-        while ids.len() < count {
+        for _ in 0..count {
             let id = self.pop_free(space)?;
             let slot = self.space_slot(space, id);
             self.ref_cnt[slot] = 1;
             self.hybrid_spaces[space].used += 1;
             self.evict_hybrid_cached(slot);
-            ids.push(id);
+            table.push(id);
         }
-        Some(ids)
+        Some(())
     }
 
     /// Lazy eviction on the hybrid path: if block `slot` is still hash-mapped,
@@ -1236,7 +1456,7 @@ impl SimpleBlockTracker {
     /// request that computed the same key into a block of its own moved it.
     fn evict_hybrid_cached(&mut self, slot: usize) {
         let (_, id) = self.slot_block(slot);
-        if let Some(key) = self.hybrid_id_to_key.remove(&slot)
+        if let Some(key) = self.hybrid_id_to_key[slot].take()
             && self.hybrid_hash_to_id.get(&key) == Some(&id)
         {
             self.hybrid_hash_to_id.remove(&key);
@@ -1263,7 +1483,7 @@ impl SimpleBlockTracker {
                     let seq = t.next_free_seq;
                     t.next_free_seq += 1;
                     t.free_seq[slot] = seq;
-                    let cached = freed == Freed::Cached && t.hybrid_id_to_key.contains_key(&slot);
+                    let cached = freed == Freed::Cached && t.hybrid_id_to_key[slot].is_some();
                     let space_state = &mut t.hybrid_spaces[space];
                     space_state.used -= 1;
                     if cached {
@@ -1276,6 +1496,13 @@ impl SimpleBlockTracker {
         }
         self.drop_stale_free_entries(space);
     }
+
+    /// ⭐ THE ROOM OF A BLOCK SPACE'S FREE LISTS, in blocks of the space. Every free ends by
+    /// dropping the stale entries of a list past twice the blocks ([`Self::drop_stale_free_entries`]),
+    /// which leaves only the live ones, at most one per free block. So a list holds at most twice
+    /// the blocks, plus what one free pushes before it drops them: at most the blocks again. A
+    /// reset moves the cached list into the heap, two such lists, and drops after it.
+    const FREE_LIST_ROOM: usize = 4;
 
     /// Drop block space `space`'s stale free-list entries once either list
     /// holds more than twice the space's blocks, so blocks touched and freed
@@ -1304,22 +1531,22 @@ impl SimpleBlockTracker {
     /// vLLM `SlidingWindowManager.remove_skipped_blocks`: free the blocks that
     /// have fallen out of group `g`'s window, overwriting their table slots with
     /// the null block. `total_computed` = `request.num_computed_tokens` (tokens
-    /// already cached BEFORE this step's new tokens). Idempotent — the reverse
-    /// scan stops at the first null, so re-calling with a larger skip only frees
-    /// the newly-exposed lower-index blocks. No-op for full groups.
+    /// already cached BEFORE this step's new tokens). Idempotent — a nulled
+    /// block is skipped, so re-calling with a larger skip only frees the
+    /// newly-exposed lower-index blocks. No-op for full groups.
     ///
     /// With prefix caching on, the skipped blocks a re-sent prompt needs
-    /// (`prefix_blocks` at the prompt's `max_reusable_prefix`) move to
-    /// `hybrid_kept` instead of the free heap, where the lowest-free-first
-    /// order would hand them to the reply's own next blocks and evict their
-    /// hashes (#328).
+    /// ([`SwaGroup::kept_window`]) move to `hybrid_kept` instead of the free
+    /// heap, where the lowest-free-first order would hand them to the reply's
+    /// own next blocks and evict their hashes (#328).
     fn remove_skipped_blocks(
         &mut self,
         request: &Request,
+        groups: &[SwaGroup],
         g: usize,
-        grp: SwaGroup,
         global_bs: KvBlockTokens,
     ) {
+        let grp = groups[g];
         if !grp.is_sliding {
             return; // full attention never frees
         }
@@ -1329,64 +1556,81 @@ impl SimpleBlockTracker {
         if num_skipped_tokens == 0 {
             return;
         }
-        let keep = if self.enable_caching {
-            grp.prefix_blocks(SwaGroup::max_reusable_prefix(
-                request.num_prompt_tokens as usize,
-                global_bs,
-            ))
+        let keep = if self.caches() {
+            grp.kept_window(request.num_prompt_tokens as usize, global_bs)
         } else {
             0..0
         };
-        let mut removed: Vec<usize> = Vec::new();
-        let mut kept: Vec<usize> = Vec::new();
-        if let Some((tables, _)) = self.allocations.get_mut(&request.request_id)
-            && let Some(blocks) = tables.get_mut(g)
-        {
-            // Only WHOLE skipped blocks are freed (// block_size floor); the
-            // partial block straddling the window edge is retained.
-            let num_skipped_blocks = (num_skipped_tokens / grp.block_size.get()).min(blocks.len());
-            for i in (0..num_skipped_blocks).rev() {
-                if blocks[i] == Self::NULL_BLOCK {
-                    // Already nulled — usually by a prior call (contiguous
-                    // nulled head, could `break`), but spans credits also NULL
-                    // interior sliding ranges, so keep scanning or the fresh
-                    // blocks BELOW a credited run would be stranded until
-                    // request free.
-                    continue;
-                }
-                if keep.contains(&i) {
-                    kept.push(blocks[i]);
-                } else {
-                    removed.push(blocks[i]);
-                }
-                blocks[i] = Self::NULL_BLOCK;
+        let id = request.request_id;
+        let Some((tables, _)) = self.allocations.get_mut(&id) else {
+            return;
+        };
+        let Some(table) = tables.get_mut(g) else {
+            return;
+        };
+        // The table is out of the request while its blocks are freed into the space.
+        let mut blocks = std::mem::replace(table, Bounded::new(Bound::new(0)));
+        // Only WHOLE skipped blocks are freed (// block_size floor); the
+        // partial block straddling the window edge is retained. A block
+        // already nulled is skipped — usually by a prior call (contiguous
+        // nulled head), but spans credits also NULL interior sliding ranges,
+        // so every index is scanned or the fresh blocks BELOW a credited run
+        // would be stranded until request free.
+        let num_skipped_blocks = (num_skipped_tokens / grp.block_size.get()).min(blocks.len());
+        // The blocks out of the window go back lowest index first, each as
+        // the one freed after the block below it.
+        let skipped = &mut blocks[..num_skipped_blocks];
+        for (i, block) in skipped.iter_mut().enumerate() {
+            if *block != Self::NULL_BLOCK && !keep.contains(&i) {
+                self.free_hybrid_blocks(grp.space, &[*block], Freed::Recycled);
+                *block = Self::NULL_BLOCK;
             }
         }
-        self.free_hybrid_blocks(grp.space, &removed, Freed::Recycled);
-        if !kept.is_empty() {
-            let slots: Vec<usize> = (kept.into_iter())
-                .map(|b| self.space_slot(grp.space, b))
-                .collect();
-            for &slot in &slots {
+        // The kept ones join the request's kept window highest index first.
+        for block in skipped.iter_mut().rev() {
+            if *block != Self::NULL_BLOCK {
+                let slot = self.space_slot(grp.space, *block);
                 self.tallied(grp.space, slot, |t| t.kept_refs[slot] += 1);
+                self.open_kept_window(request, groups, global_bs).push(slot);
+                *block = Self::NULL_BLOCK;
             }
-            self.hybrid_kept
-                .entry(request.request_id)
-                .or_default()
-                .extend(slots);
         }
+        if let Some((tables, _)) = self.allocations.get_mut(&id) {
+            tables[g] = blocks;
+        }
+    }
+
+    /// `request`'s kept window, opened with its tables when the request has none: room for every
+    /// block each sliding group keeps ([`SwaGroup::kept_window`]), each kept once per table.
+    fn open_kept_window(
+        &mut self,
+        request: &Request,
+        groups: &[SwaGroup],
+        global_bs: KvBlockTokens,
+    ) -> &mut Bounded<usize> {
+        (self.hybrid_kept.entry(request.request_id)).or_insert_with(|| {
+            let prompt = request.num_prompt_tokens as usize;
+            let room = (groups.iter())
+                .map(|g| g.kept_window(prompt, global_bs).len())
+                .sum();
+            Bounded::new(Bound::new(room))
+        })
     }
 
     /// Free every request's `hybrid_kept` blocks. Their hashes stay mapped
-    /// until the heap hands them out again.
+    /// until the heap hands them out again. Each list keeps its room.
     fn release_kept_windows(&mut self) {
-        let kept: Vec<usize> = self.hybrid_kept.drain().flat_map(|(_, b)| b).collect();
-        self.free_kept(kept);
+        let mut kept = std::mem::take(&mut self.hybrid_kept);
+        for slots in kept.values_mut() {
+            self.free_kept(slots);
+            slots.clear();
+        }
+        self.hybrid_kept = kept;
     }
 
     /// Free kept blocks, given as `space_slot`s, as the cache they are.
-    fn free_kept(&mut self, slots: Vec<usize>) {
-        for slot in slots {
+    fn free_kept(&mut self, slots: &[usize]) {
+        for &slot in slots {
             let (space, id) = self.slot_block(slot);
             self.tallied(space, slot, |t| t.kept_refs[slot] -= 1);
             self.free_hybrid_blocks(space, &[id], Freed::Cached);
@@ -1434,9 +1678,8 @@ impl SimpleBlockTracker {
         num_new_tokens: usize,
         num_lookahead_tokens: usize,
         matched_block_ids: &[Vec<usize>],
-    ) -> Option<&[Vec<usize>]> {
+    ) -> Option<&[Bounded<usize>]> {
         let groups = self.swa_groups.clone().expect("hybrid path without groups");
-        let num_groups = groups.len();
         let total_tokens =
             request.num_computed_tokens as usize + num_new_tokens + num_lookahead_tokens;
         // Fresh request with cache hits: seed each group's table from the
@@ -1449,7 +1692,7 @@ impl SimpleBlockTracker {
             .get(&request.request_id)
             .map(|(t, _)| t.iter().any(|g| !g.is_empty()))
             .unwrap_or(false);
-        if !currently_held && self.enable_caching && !matched_block_ids.is_empty() {
+        if !currently_held && self.caches() && !matched_block_ids.is_empty() {
             return self.allocate_slots_hybrid_with_reuse(
                 request,
                 total_tokens,
@@ -1458,21 +1701,28 @@ impl SimpleBlockTracker {
             );
         }
 
-        // Ensure a per-request entry with one (null-padded) table per group.
-        self.allocations
-            .entry(request.request_id)
-            .or_insert_with(|| (vec![Vec::new(); num_groups], 0));
+        // Ensure a per-request entry with one (null-padded) table per group,
+        // each with room for every block of its group the request can hold.
+        let global_bs = groups[SwaGroup::global_index(&groups)].block_size;
+        if !self.allocations.contains_key(&request.request_id) {
+            let tables = self.new_tables(request.token_bound);
+            self.allocations.insert(request.request_id, (tables, 0));
+            if self.caches() {
+                self.open_journal(request);
+                self.open_kept_window(request, &groups, global_bs);
+            }
+        }
 
         // 1. Free out-of-window blocks per sliding group BEFORE the capacity
         //    check (vLLM: "call before allocating to reduce evicted blocks").
-        let global_bs = groups[SwaGroup::global_index(&groups)].block_size;
-        for (g, grp) in groups.iter().enumerate() {
-            self.remove_skipped_blocks(request, g, *grp, global_bs);
+        for g in 0..groups.len() {
+            self.remove_skipped_blocks(request, &groups, g, global_bs);
         }
 
         // 2. New tail blocks needed per group + ONE atomic cross-group check.
-        let mut new_per_group = vec![0usize; num_groups];
-        let mut new_per_space = vec![0usize; self.hybrid_spaces.len()];
+        let mut demand = std::mem::take(&mut self.hybrid_demand);
+        demand.per_group.fill(0);
+        demand.per_space.fill(0);
         {
             let (tables, _) = self
                 .allocations
@@ -1484,33 +1734,33 @@ impl SimpleBlockTracker {
                 } else {
                     total_tokens.div_ceil(grp.block_size.get())
                 };
-                new_per_group[g] = needed.saturating_sub(tables[g].len());
-                new_per_space[grp.space] += new_per_group[g];
+                demand.per_group[g] = needed.saturating_sub(tables[g].len());
+                demand.per_space[grp.space] += demand.per_group[g];
             }
         }
-        if !self.make_hybrid_room(&new_per_space, &[]) {
+        if !self.make_hybrid_room(&demand.per_space, &[]) {
+            self.hybrid_demand = demand;
             return None; // single atomic capacity check (vLLM)
         }
 
-        // 3. Allocate + append at the tail (lowest-free-first).
-        for (g, &n) in new_per_group.iter().enumerate() {
-            if n > 0 {
-                let fresh = self.alloc_hybrid_fresh(groups[g].space, n)?;
-                self.allocations
-                    .get_mut(&request.request_id)
-                    .expect("entry just inserted")
-                    .0[g]
-                    .extend(fresh);
-            }
-        }
-
-        {
-            let (_, held) = self
-                .allocations
-                .get_mut(&request.request_id)
-                .expect("entry just inserted");
-            *held = total_tokens.div_ceil(groups[0].block_size.get());
-        }
+        // 3. Allocate + append at the tail (lowest-free-first), into the tables
+        //    in place.
+        let held = total_tokens.div_ceil(groups[0].block_size.get());
+        let (tables, _) = self
+            .allocations
+            .get_mut(&request.request_id)
+            .expect("entry just inserted");
+        let mut tables = std::mem::take(tables);
+        let grown = (demand.per_group.iter().enumerate())
+            .try_for_each(|(g, &n)| self.alloc_hybrid_fresh(groups[g].space, n, &mut tables[g]));
+        self.hybrid_demand = demand;
+        let entry = self
+            .allocations
+            .get_mut(&request.request_id)
+            .expect("entry just inserted");
+        entry.0 = tables;
+        grown?;
+        entry.1 = held;
         // Register full-block hashes (group-namespaced) for any NEWLY full,
         // in-window blocks so subsequent requests can hit them. Sliding NULL
         // slots are skipped, so an out-of-window block is never registered.
@@ -1530,9 +1780,7 @@ impl SimpleBlockTracker {
         total_tokens: usize,
         groups: &[SwaGroup],
         matched: &[Vec<usize>],
-    ) -> Option<&[Vec<usize>]> {
-        let num_groups = groups.len();
-
+    ) -> Option<&[Bounded<usize>]> {
         // Per-group target block count for total_tokens (group-local bs).
         let needed_per_group: Vec<usize> = groups
             .iter()
@@ -1570,26 +1818,27 @@ impl SimpleBlockTracker {
             self.touch_hybrid_block(space, id);
         }
 
-        // Build each group's table: reuse / null / fresh per slot.
-        let mut tables: Vec<Vec<usize>> = vec![Vec::new(); num_groups];
+        // Build each group's table: reuse / null / fresh per slot, each with
+        // room for every block of its group the request can hold.
+        let mut tables = self.new_tables(request.token_bound);
         for (g, need) in needed_per_group.iter().enumerate() {
-            let plan = matched.get(g).map(|v| v.as_slice()).unwrap_or(&[]).to_vec();
-            let mut table = Vec::with_capacity(*need);
+            let plan = matched.get(g).map(|v| v.as_slice()).unwrap_or(&[]);
             for i in 0..*need {
                 match plan.get(i).copied() {
-                    Some(b) if b == Self::NULL_BLOCK => table.push(Self::NULL_BLOCK),
-                    Some(b) if b != usize::MAX => table.push(b), // already touched
-                    _ => {
-                        let fresh = self.alloc_hybrid_fresh(groups[g].space, 1)?;
-                        table.push(fresh[0]);
-                    }
+                    Some(b) if b == Self::NULL_BLOCK => tables[g].push(Self::NULL_BLOCK),
+                    Some(b) if b != usize::MAX => tables[g].push(b), // already touched
+                    _ => self.alloc_hybrid_fresh(groups[g].space, 1, &mut tables[g])?,
                 }
             }
-            tables[g] = table;
         }
 
         let held = total_tokens.div_ceil(groups[0].block_size.get());
         self.allocations.insert(request.request_id, (tables, held));
+        if self.caches() {
+            self.open_journal(request);
+            let global_bs = groups[SwaGroup::global_index(groups)].block_size;
+            self.open_kept_window(request, groups, global_bs);
+        }
 
         // Register fresh FULL-block hashes (group-namespaced) so later requests
         // can hit them. Sliding groups register only in-window blocks: a NULL
@@ -1647,7 +1896,7 @@ impl SimpleBlockTracker {
     /// blocks still in-window (NULL slots skipped). The tables are read in
     /// place, so a step that fills no block costs a few lookups.
     fn register_hybrid_hashes(&mut self, request: &Request) {
-        if !self.enable_caching {
+        if !self.caches() {
             return;
         }
         let id = request.request_id;
@@ -1659,13 +1908,21 @@ impl SimpleBlockTracker {
         let all_tokens = &request.all_token_ids;
         let annotations = request.block_annotations.as_ref();
         let mm = request.mm_data.as_ref();
-        let mut req_hashes = (self.hybrid_req_hashes.get_mut(&id))
-            .map(std::mem::take)
-            .unwrap_or_default();
-        req_hashes.resize_with(groups.len(), GroupHashes::default);
-        // `(key, block, space_slot, origin)` of each block to register: one the key already maps
-        // to was taken from the cache.
-        let mut new_keys = Vec::new();
+        // Each group's hashes have room for every full block of the group its history fills.
+        let mut req_hashes = match self.hybrid_req_hashes.get_mut(&id) {
+            Some(kept) => std::mem::take(kept),
+            None => Vec::new(),
+        };
+        if req_hashes.is_empty() {
+            req_hashes = (groups.iter())
+                .map(|g| GroupHashes {
+                    hashes: Bounded::new(request.token_bound.history_blocks(g.block_size)),
+                    registered: 0,
+                })
+                .collect();
+        }
+        let room = self.journal_room(request.token_bound);
+        let step = self.step;
         for (g, grp) in groups.iter().enumerate() {
             let group = &mut req_hashes[g];
             self.extend_block_hashes(
@@ -1682,23 +1939,30 @@ impl SimpleBlockTracker {
                 if bid == Self::NULL_BLOCK {
                     continue; // out-of-window: never register (KV is gone)
                 }
+                // A block the key already maps to was taken from the cache.
                 let key = (g as u32, hash);
                 let origin = match self.hybrid_hash_to_id.get(&key) == Some(&bid) {
                     true => Origin::Took,
                     false => Origin::Wrote,
                 };
-                new_keys.push((key, bid, self.space_slot(grp.space, bid), origin));
+                let slot = self.space_slot(grp.space, bid);
+                self.hybrid_hash_to_id.insert(key, bid);
+                self.hybrid_id_to_key[slot] = Some(key);
+                let block = Registered {
+                    group: key.0,
+                    slot,
+                    hash,
+                };
+                (self.journal.entry(id))
+                    .or_insert_with(|| Bounded::new(room))
+                    .push(Journaled {
+                        step,
+                        origin,
+                        block,
+                    });
             }
             group.registered = group.registered.max(ready);
         }
-        let mut journaled = Vec::with_capacity(new_keys.len());
-        for (key, bid, slot, origin) in new_keys {
-            self.hybrid_hash_to_id.insert(key, bid);
-            self.hybrid_id_to_key.insert(slot, key);
-            let (group, hash) = key;
-            journaled.push((origin, Registered { group, slot, hash }));
-        }
-        self.record(id, journaled);
         match self.hybrid_req_hashes.get_mut(&id) {
             Some(kept) => *kept = req_hashes,
             None => {
@@ -1872,7 +2136,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
         num_new_tokens: usize,
         num_lookahead_tokens: usize,
         matched_block_ids: &[Vec<usize>],
-    ) -> Option<&[Vec<usize>]> {
+    ) -> Option<&[Bounded<usize>]> {
         let total_tokens =
             request.num_computed_tokens as usize + num_new_tokens + num_lookahead_tokens;
         // ⭐ BLOCKS ARE SIZED BY SLOTS, HASHES BY FULL TOKEN-ADDRESSED BLOCKS, AND ON SOME BACKENDS THOSE
@@ -2000,7 +2264,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
         // contiguous prefix and discarded post-gap hits. Works for the
         // non-span path too (its `matched` is a compacted contiguous prefix,
         // so slots `>= matched.len()` are simply fresh).
-        if currently_held == 0 && self.enable_caching {
+        if currently_held == 0 && self.caches() {
             let matched = matched_block_ids;
             let reuse_at = |i: usize| -> Option<usize> {
                 matched.get(i).copied().filter(|&bid| bid != usize::MAX)
@@ -2045,7 +2309,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
                 // 3. Build the dense, ordinal block list (exactly one bid per
                 //    slot) + register fresh FULL blocks so later (reordered)
                 //    requests can hit them.
-                let mut all_ids = Vec::with_capacity(needed);
+                let mut all_ids = Bounded::new(self.uniform_table_room(request.token_bound));
                 let mut journaled = Vec::new();
                 for i in 0..needed {
                     if let Some(bid) = reuse_at(i) {
@@ -2059,12 +2323,12 @@ impl KVCacheManagerOps for SimpleBlockTracker {
                             journaled.push((Origin::Took, block));
                         }
                     } else {
-                        let bid = self.allocate_fresh_blocks(1)?[0];
+                        let bid = self.pop_fresh_block()?;
                         all_ids.push(bid);
                         if i < num_full_blocks && i < all_hashes.len() {
                             let h = all_hashes[i];
                             self.block_hash_to_id.insert(h, bid);
-                            self.block_id_to_hash.insert(bid, h);
+                            self.block_id_to_hash[bid] = Some(h);
                             let block = Registered {
                                 group: 0,
                                 slot: bid,
@@ -2075,15 +2339,17 @@ impl KVCacheManagerOps for SimpleBlockTracker {
                     }
                 }
                 debug_assert_eq!(all_ids.len(), needed, "block table must be dense+ordinal");
-                self.record(request.request_id, journaled);
+                self.record(request, journaled);
 
                 // 4. req_to_hashes = positional full-block hashes (hit + miss
                 //    alike), so free/seal/re-admit accounting stays consistent.
-                let full_hashes: Vec<u64> =
-                    all_hashes.iter().take(num_full_blocks).copied().collect();
+                let mut full_hashes = Bounded::new(request.token_bound.history_blocks(block));
+                let positional = num_full_blocks.min(all_hashes.len());
+                full_hashes.extend_from_slice(&all_hashes[..positional]);
                 self.req_to_hashes.insert(request.request_id, full_hashes);
                 self.allocations
                     .insert(request.request_id, (vec![all_ids], needed));
+                self.open_journal(request);
                 return Some(self.get_blocks(request.request_id));
             }
         }
@@ -2094,59 +2360,11 @@ impl KVCacheManagerOps for SimpleBlockTracker {
             return Some(self.get_blocks(request.request_id));
         }
 
-        // Pre-compute block hashes before mutably borrowing allocations.
-        let all_hashes = if self.enable_caching {
-            Some(self.hash_all_blocks(
-                &request.all_token_ids,
-                request.block_annotations.as_ref(),
-                request.mm_data.as_ref(),
-            ))
-        } else {
-            None
-        };
-
-        let new_block_ids = self.allocate_fresh_blocks(additional)?;
-
-        // Merge with existing allocation.
-        let entry = self
-            .allocations
-            .entry(request.request_id)
-            .or_insert_with(|| (vec![Vec::new()], 0));
-        entry.0[0].extend(new_block_ids.iter().copied());
-        entry.1 = needed;
-
-        // When caching is enabled, record block hashes for full blocks.
-        let mut journaled = Vec::new();
-        if let Some(all_hashes) = all_hashes {
-            let all_block_ids = &entry.0[0];
-            let mut hashes = self
-                .req_to_hashes
-                .remove(&request.request_id)
-                .unwrap_or_default();
-
-            let num_full_blocks = num_hashable_full_blocks;
-            for i in hashes.len()..num_full_blocks {
-                if i < all_hashes.len() && i < all_block_ids.len() {
-                    let hash = all_hashes[i];
-                    let bid = all_block_ids[i];
-                    self.block_hash_to_id.insert(hash, bid);
-                    self.block_id_to_hash.insert(bid, hash);
-                    hashes.push(hash);
-                    let block = Registered {
-                        group: 0,
-                        slot: bid,
-                        hash,
-                    };
-                    journaled.push((Origin::Wrote, block));
-                }
-            }
-
-            if !hashes.is_empty() {
-                self.req_to_hashes.insert(request.request_id, hashes);
-            }
+        // Grow the table in place, then register its newly full blocks.
+        self.allocate_fresh_blocks(request, additional, needed)?;
+        if self.caches() {
+            self.register_full_blocks(request, num_hashable_full_blocks);
         }
-
-        self.record(request.request_id, journaled);
         // Lend all block IDs for this request (single KV cache group).
         Some(self.get_blocks(request.request_id))
     }
@@ -2166,8 +2384,9 @@ impl KVCacheManagerOps for SimpleBlockTracker {
                 for (space, group) in spaces.into_iter().zip(&block_ids_groups) {
                     self.free_hybrid_blocks(space, group, Freed::Cached);
                 }
-                let kept = self.hybrid_kept.remove(&request_id).unwrap_or_default();
-                self.free_kept(kept);
+                if let Some(kept) = self.hybrid_kept.remove(&request_id) {
+                    self.free_kept(&kept);
+                }
                 return;
             }
 
@@ -2191,7 +2410,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
     }
 
     fn seal(&mut self, request: &Request) {
-        if !self.enable_caching {
+        if !self.caches() {
             return;
         }
 
@@ -2208,8 +2427,6 @@ impl KVCacheManagerOps for SimpleBlockTracker {
         // block-aligned by the time we get here. Just catch any hashes
         // that allocate_slots missed (additional==0 early return).
         let all_tokens = &request.all_token_ids;
-        let annotations = request.block_annotations.as_ref();
-        let all_hashes = self.hash_all_blocks(all_tokens, annotations, request.mm_data.as_ref());
         // ⛔ THE SAME RULE `allocate_slots` USES, THROUGH THE SAME METHOD, because this is a SECOND place
         // that registers hashes. Sealing a request whose keys spread past its token count would promise a
         // later request blocks covering a masked hole.
@@ -2218,43 +2435,19 @@ impl KVCacheManagerOps for SimpleBlockTracker {
             None => all_tokens.len() / self.block_size.get(),
         };
 
-        let (block_ids_groups, _) = match self.allocations.get(&request.request_id) {
-            Some(entry) => entry,
-            None => return,
-        };
-        let block_ids = match block_ids_groups.first() {
-            Some(ids) if !ids.is_empty() => ids,
-            _ => return,
-        };
-
-        let hashes = self.req_to_hashes.entry(request.request_id).or_default();
         // An aborted request's last chunk may still be in flight: sealed blocks are journaled too.
-        let mut journaled = Vec::new();
-        for i in hashes.len()..num_full_blocks {
-            if i < all_hashes.len() && i < block_ids.len() {
-                let hash = all_hashes[i];
-                let bid = block_ids[i];
-                self.block_hash_to_id.insert(hash, bid);
-                self.block_id_to_hash.insert(bid, hash);
-                hashes.push(hash);
-                let block = Registered {
-                    group: 0,
-                    slot: bid,
-                    hash,
-                };
-                journaled.push((Origin::Wrote, block));
-
-                if self.spans_config.debug {
-                    tracing::debug!(
-                        "[SPANS] Sealed block {} (bid={}) for request {}",
-                        i,
-                        bid,
-                        request.request_id,
-                    );
-                }
+        let sealed = self.register_full_blocks(request, num_full_blocks);
+        if self.spans_config.debug {
+            let block_ids = &self.get_blocks(request.request_id)[0];
+            for i in sealed {
+                tracing::debug!(
+                    "[SPANS] Sealed block {} (bid={}) for request {}",
+                    i,
+                    block_ids[i],
+                    request.request_id,
+                );
             }
         }
-        self.record(request.request_id, journaled);
     }
 
     fn free_volatile(&mut self, request_id: RequestId) {
@@ -2282,15 +2475,23 @@ impl KVCacheManagerOps for SimpleBlockTracker {
         }
     }
 
-    fn get_blocks(&self, request_id: RequestId) -> &[Vec<usize>] {
-        const NO_BLOCKS: &[Vec<usize>] = &[Vec::new()];
+    fn get_blocks(&self, request_id: RequestId) -> &[Bounded<usize>] {
         self.allocations
             .get(&request_id)
-            .map_or(NO_BLOCKS, |(blocks, _)| blocks)
+            .map_or(&self.no_blocks, |(blocks, _)| blocks)
+    }
+
+    fn table_rooms(&self, bound: TokenBound) -> Vec<Bound> {
+        match &self.swa_groups {
+            Some(groups) => (groups.iter())
+                .map(|g| bound.kv_blocks(g.block_size))
+                .collect(),
+            None => vec![self.uniform_table_room(bound)],
+        }
     }
 
     fn get_computed_blocks(&self, request: &Request) -> (u32, Vec<Vec<usize>>) {
-        if !self.enable_caching {
+        if !self.caches() {
             return (0, vec![Vec::new()]);
         }
 
@@ -2375,7 +2576,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
     }
 
     fn reset_prefix_cache(&mut self) -> bool {
-        if !self.enable_caching {
+        if !self.caches() {
             return true;
         }
         if let Some(rec) = self.recurrent.as_mut() {
@@ -2383,16 +2584,20 @@ impl KVCacheManagerOps for SimpleBlockTracker {
             rec.save_points.clear();
         }
         self.block_hash_to_id.clear();
-        self.block_id_to_hash.clear();
+        self.block_id_to_hash.fill(None);
         self.req_to_hashes.clear();
-        self.journal.clear();
+        // A live request keeps its journal's room, emptied; a freed one's list goes.
+        let allocations = &self.allocations;
+        self.journal.retain(|id, _| allocations.contains_key(id));
+        self.journal.values_mut().for_each(Bounded::clear);
         self.hybrid_hash_to_id.clear();
-        self.hybrid_id_to_key.clear();
+        self.hybrid_id_to_key.fill(None);
         self.hybrid_req_hashes.clear();
         // With no cache entry left, every cached free block is a recycled one.
-        for st in &mut self.hybrid_spaces {
-            let cached = std::mem::take(&mut st.cached_lru);
-            st.free_min.extend(cached.into_iter().map(Reverse));
+        for space in 0..self.hybrid_spaces.len() {
+            let st = &mut self.hybrid_spaces[space];
+            st.free_min.extend(st.cached_lru.drain(..).map(Reverse));
+            self.drop_stale_free_entries(space);
         }
         true
     }
@@ -2418,6 +2623,10 @@ impl KVCacheManagerOps for SimpleBlockTracker {
         self.block_size
     }
 
+    fn addressing(&self) -> scratchy_core_common::KvAddressing {
+        self.addressing
+    }
+
     fn usage(&self) -> f64 {
         if self.total_blocks == 0 {
             return 0.0;
@@ -2428,15 +2637,14 @@ impl KVCacheManagerOps for SimpleBlockTracker {
     fn num_cached_blocks(&self) -> usize {
         // Cached blocks = free blocks that have a hash mapping.
         if self.swa_groups.is_some() {
-            return self
-                .hybrid_id_to_key
-                .keys()
-                .filter(|&&slot| self.ref_cnt[slot] == 0 || self.kept_only(slot))
+            return (self.hybrid_id_to_key.iter().enumerate())
+                .filter(|&(slot, key)| {
+                    key.is_some() && (self.ref_cnt[slot] == 0 || self.kept_only(slot))
+                })
                 .count();
         }
-        self.block_id_to_hash
-            .keys()
-            .filter(|&&bid| self.ref_cnt[bid] == 0)
+        (self.block_id_to_hash.iter().enumerate())
+            .filter(|&(bid, hash)| hash.is_some() && self.ref_cnt[bid] == 0)
             .count()
     }
 
@@ -2633,9 +2841,11 @@ impl KVCacheManagerOps for SimpleBlockTracker {
             self.committed
         );
         self.committed = step;
-        while self.journal.front().is_some_and(|j| j.step <= step) {
-            self.journal.pop_front();
-        }
+        let allocations = &self.allocations;
+        self.journal.retain(|id, journal| {
+            journal.retain(|j| j.step > step);
+            !journal.is_empty() || allocations.contains_key(id)
+        });
     }
 
     fn forget_unwritten(&mut self, failed: StepId, requests: &[RequestId]) -> Vec<RequestId> {
@@ -2645,22 +2855,23 @@ impl KVCacheManagerOps for SimpleBlockTracker {
         while !newly.is_empty() {
             // Their own writes since `failed` was scheduled: no step that came back proves one.
             let mut wrote = Vec::new();
-            for journal in (self.journal.iter_mut()).filter(|j| j.step >= failed) {
-                for id in &newly {
-                    let blocks = journal.registered.remove(id).unwrap_or_default();
-                    wrote.extend(blocks.into_iter().filter(|(o, _)| *o == Origin::Wrote));
+            for id in &newly {
+                if let Some(journal) = self.journal.get_mut(id) {
+                    let since = journal.iter().filter(|j| j.step >= failed);
+                    wrote.extend(since.filter(|j| j.origin == Origin::Wrote).map(|j| j.block));
+                    journal.retain(|j| j.step < failed);
                 }
             }
-            for (_, block) in wrote {
+            for block in wrote {
                 self.uncache(block);
                 gone.insert(block);
             }
             // A request that took one of them from the cache: every key it computed attended it.
             let took: HashSet<RequestId> = (self.journal.iter())
-                .filter(|j| j.step >= failed)
-                .flat_map(|j| j.registered.iter())
-                .filter(|(_, blocks)| {
-                    (blocks.iter()).any(|(o, b)| *o == Origin::Took && gone.contains(b))
+                .filter(|(_, journal)| {
+                    (journal.iter()).any(|j| {
+                        j.step >= failed && j.origin == Origin::Took && gone.contains(&j.block)
+                    })
                 })
                 .map(|(&id, _)| id)
                 .collect();
@@ -2750,14 +2961,10 @@ pub struct Scheduler {
     max_num_running_reqs: usize,
     /// Maximum number of tokens to schedule in a single step.
     max_num_scheduled_tokens: usize,
-    /// Maximum context length supported by the model.
-    max_model_len: usize,
     /// Whether chunked prefill is enabled.
     enable_chunked_prefill: bool,
     /// Prefills longer than this threshold are split across steps.
     long_prefill_token_threshold: usize,
-    /// Number of speculative lookahead tokens (0 = no speculation).
-    num_lookahead_tokens: usize,
     /// Whether async scheduling is enabled (pre-scheduling overlap).
     /// When true, `update_after_schedule` increments `num_output_placeholders`
     /// for non-prefill requests so the next `schedule()` call accounts for
@@ -2793,6 +3000,11 @@ pub struct Scheduler {
     // -- KV cache --
     /// The KV cache manager (abstracted via trait).
     kv_cache: Box<dyn KVCacheManagerOps>,
+    /// ⭐ THE WINDOW THIS ENGINE SERVES ([`TokenWindow`]), stated once from its config: every
+    /// request's bound is minted from it ([`Self::token_window`]). A step output's block-table row
+    /// takes the room of the tables of a request that fills it when the row is made, so any
+    /// request's table fits it.
+    window: TokenWindow,
 }
 
 impl Scheduler {
@@ -2814,14 +3026,18 @@ impl Scheduler {
 
         let async_scheduling = scheduler_config.async_scheduling.unwrap_or(false);
         let use_pp = scheduler_config.use_pp;
+        let window = TokenWindow::new(
+            max_model_len,
+            scheduler_config.num_lookahead_tokens,
+            kv_cache.block_size(),
+        )
+        .addressed(kv_cache.addressing());
 
         Self {
             max_num_running_reqs: scheduler_config.max_num_seqs,
             max_num_scheduled_tokens,
-            max_model_len,
             enable_chunked_prefill: scheduler_config.enable_chunked_prefill,
             long_prefill_token_threshold: scheduler_config.long_prefill_token_threshold,
-            num_lookahead_tokens: scheduler_config.num_lookahead_tokens,
             async_scheduling,
             use_pp,
             scores_prompts: scheduler_config.scores_prompts,
@@ -2836,7 +3052,14 @@ impl Scheduler {
             step_resumed: Vec::new(),
 
             kv_cache,
+            window,
         }
+    }
+
+    /// The window this engine serves every request in: what every request's [`TokenBound`] is
+    /// minted from ([`TokenWindow::bound`]).
+    pub fn token_window(&self) -> TokenWindow {
+        self.window
     }
 
     /// Convenience constructor using a [`SimpleBlockTracker`].
@@ -2959,6 +3182,7 @@ impl Scheduler {
             resumed_req_ids,
             new_token_ids,
             new_block_ids,
+            spare_block_ids,
             num_computed_tokens: num_computed_tokens_vec,
             num_output_tokens: num_output_tokens_vec,
         } = out;
@@ -2994,11 +3218,27 @@ impl Scheduler {
                 }
             }
 
-            // Block IDs: the request's whole table, as the tracker holds it.
+            // Block IDs: the request's whole table, as the tracker holds it, written over a row
+            // that took room for any request's tables when it was made.
             let blocks = self.kv_cache.get_blocks(req_id);
-            match new_block_ids.get_mut(idx) {
-                Some(row) => blocks.clone_into(row.get_or_insert_with(Vec::new)),
-                None => new_block_ids.push(Some(blocks.to_vec())),
+            if new_block_ids.len() == idx {
+                let row = spare_block_ids.pop().unwrap_or_else(|| {
+                    (self.kv_cache.table_rooms(self.window.rows()).into_iter())
+                        .map(|room| Vec::with_capacity(room.get()))
+                        .collect()
+                });
+                new_block_ids.push(Some(row));
+            }
+            let row = new_block_ids[idx].get_or_insert_with(Vec::new);
+            row.truncate(blocks.len());
+            for (g, group) in blocks.iter().enumerate() {
+                match row.get_mut(g) {
+                    Some(kept) => {
+                        kept.clear();
+                        kept.extend_from_slice(group);
+                    }
+                    None => row.push(group.to_vec()),
+                }
             }
 
             req_ids.push(req_id);
@@ -3008,7 +3248,7 @@ impl Scheduler {
                 .push(req.num_output_tokens() as u32 + req.num_output_placeholders);
         }
         new_token_ids.truncate(if send_pp_tokens { rows } else { 0 });
-        new_block_ids.truncate(rows);
+        spare_block_ids.extend(new_block_ids.drain(rows..).flatten());
     }
 
     /// Update computed token counts after scheduling and clear finished IDs.
@@ -3312,8 +3552,7 @@ impl SchedulerInterface for Scheduler {
                 raw
             };
             capped.min(self.max_num_scheduled_tokens).min(
-                self.max_model_len
-                    .saturating_sub(1 + r.num_computed_tokens as usize),
+                (self.window.max_model_len()).saturating_sub(1 + r.num_computed_tokens as usize),
             )
         };
         let step_reach = scratchy_core_common::KvSlotSpan::new(
@@ -3478,8 +3717,7 @@ impl SchedulerInterface for Scheduler {
             num_new_tokens = num_new_tokens.min(token_budget);
 
             // Ensure we don't exceed max model length.
-            let max_remaining = self
-                .max_model_len
+            let max_remaining = (self.window.max_model_len())
                 .saturating_sub(1 + request.num_computed_tokens as usize);
             num_new_tokens = num_new_tokens.min(max_remaining);
 
@@ -3497,7 +3735,7 @@ impl SchedulerInterface for Scheduler {
                 .allocate_slots(
                     &self.running[req_index],
                     num_new_tokens,
-                    self.num_lookahead_tokens,
+                    self.window.num_lookahead_tokens(),
                     &[], // running/decode: blocks already held, no new cache reuse
                 )
                 .is_some();
@@ -3746,7 +3984,7 @@ impl SchedulerInterface for Scheduler {
                 let effective_lookahead = if request.num_computed_tokens == 0 {
                     0
                 } else {
-                    self.num_lookahead_tokens
+                    self.window.num_lookahead_tokens()
                 };
 
                 // Set num_computed_tokens for proper block allocation.
@@ -3876,7 +4114,9 @@ impl SchedulerInterface for Scheduler {
         // Build NewRequestData for newly scheduled requests.
         // Use into_iter() to move fields out instead of cloning.
         new_reqs_data.extend(scheduled_new_reqs.into_iter().map(|req| {
-            let blocks = self.kv_cache.get_blocks(req.request_id).to_vec();
+            let blocks = (self.kv_cache.get_blocks(req.request_id).iter())
+                .map(|group| group.to_vec())
+                .collect();
             let reused = req_to_reused_blocks.get(&req.request_id).cloned();
             let mut nrd = NewRequestData::new(
                 req.request_id,
@@ -3886,6 +4126,7 @@ impl SchedulerInterface for Scheduler {
                 Some(req.sampling_params),
                 req.mm_data,
                 req.block_annotations,
+                req.token_bound,
             );
             nrd.reused_block_idxs = reused;
             nrd
@@ -4022,10 +4263,38 @@ mod tests {
         }
     }
 
+    /// The window the tests' requests are bounded by.
+    const TEST_WINDOW: usize = 1 << 15;
+
+    /// [`Request::new`], bounded as the tracker tests drive it: a test appends its tokens itself,
+    /// past any `max_tokens` the engine would stop it at, so it holds up to the window.
+    fn admitted_new(
+        request_id: RequestId,
+        prompt_token_ids: Vec<u32>,
+        sampling_params: SamplingParams,
+        arrival_time: f64,
+        client_index: u32,
+        priority: i32,
+        cache_salt: Option<String>,
+    ) -> Request {
+        let window = TokenWindow::new(TEST_WINDOW, 0, kbt(16));
+        let token_bound = window.bound(prompt_token_ids.len(), None, false);
+        Request::new(
+            request_id,
+            prompt_token_ids,
+            sampling_params,
+            arrival_time,
+            client_index,
+            priority,
+            cache_salt,
+            token_bound,
+        )
+    }
+
     // Helper: create a test request.
     fn make_request(id: &str, num_prompt_tokens: usize) -> Request {
         let prompt: Vec<u32> = (0..num_prompt_tokens as u32).collect();
-        Request::new(
+        admitted_new(
             id.into(),
             prompt,
             SamplingParams {
@@ -4041,7 +4310,7 @@ mod tests {
 
     // Helper: a test request over `prompt`, asking for `prompt_logprobs` or not.
     fn request_over(id: &str, prompt: Vec<u32>, prompt_logprobs: Option<i32>) -> Request {
-        Request::new(
+        admitted_new(
             id.into(),
             prompt,
             SamplingParams {
@@ -4063,7 +4332,7 @@ mod tests {
         arrival: f64,
     ) -> Request {
         let prompt: Vec<u32> = (0..num_prompt_tokens as u32).collect();
-        Request::new(
+        admitted_new(
             id.into(),
             prompt,
             SamplingParams {
@@ -4707,12 +4976,12 @@ mod tests {
     /// backed goes before one it would have to map, not 4 fresh blocks per request across the pool.
     #[test]
     fn requests_one_at_a_time_reach_only_the_blocks_they_need() {
-        let mut tracker =
-            SimpleBlockTracker::with_caching(1000, kbt(16)).with_kv_backing(KvBacking::OnFirstUse);
+        let mut tracker = SimpleBlockTracker::with_caching(IN_FLIGHT, 1000, kbt(16))
+            .with_kv_backing(KvBacking::OnFirstUse);
         let mut highest = 0;
         for r in 0..40u32 {
             let prompt: Vec<u32> = (0..64).map(|t| r * 1000 + t).collect();
-            let req = Request::new(
+            let req = admitted_new(
                 rid(&format!("r{r}")),
                 prompt,
                 SamplingParams {
@@ -4733,7 +5002,7 @@ mod tests {
         assert!(highest < 8, "reached block {highest}");
         // The cache keeps what fits in what is mapped: the last request's prompt is still a hit.
         let last: Vec<u32> = (0..64).map(|t| 39 * 1000 + t).collect();
-        let again = Request::new(
+        let again = admitted_new(
             "again".into(),
             last,
             SamplingParams {
@@ -4752,11 +5021,11 @@ mod tests {
     /// uniform path keeps vLLM's order: a fresh block before a cached one, so the cache lasts.
     #[test]
     fn allocated_kv_keeps_the_cache_ahead_of_fresh_blocks() {
-        let mut tracker = SimpleBlockTracker::with_caching(1000, kbt(16));
+        let mut tracker = SimpleBlockTracker::with_caching(IN_FLIGHT, 1000, kbt(16));
         let mut ids = Vec::new();
         for r in 0..3u32 {
             let prompt: Vec<u32> = (0..64).map(|t| r * 1000 + t).collect();
-            let req = Request::new(
+            let req = admitted_new(
                 rid(&format!("r{r}")),
                 prompt,
                 SamplingParams {
@@ -4768,7 +5037,7 @@ mod tests {
                 0,
                 None,
             );
-            ids.extend(tracker.allocate_slots(&req, 64, 0, &[]).unwrap()[0].clone());
+            ids.extend(tracker.allocate_slots(&req, 64, 0, &[]).unwrap()[0].to_vec());
             tracker.seal(&req);
             tracker.free(req.request_id);
         }
@@ -4783,7 +5052,7 @@ mod tests {
             scores_prompts: true,
             ..test_scheduler_config()
         };
-        let kv = Box::new(SimpleBlockTracker::with_caching(100, kbt(16)));
+        let kv = Box::new(SimpleBlockTracker::with_caching(IN_FLIGHT, 100, kbt(16)));
         let mut sched = Scheduler::new(&cfg, 8192, kv);
         let prompt: Vec<u32> = (100..164).collect();
         sched.add_request(request_over("first", prompt.clone(), None));
@@ -4837,7 +5106,7 @@ mod tests {
     /// Helper: create a request with a specific max_tokens.
     fn make_request_with_max(id: &str, num_prompt_tokens: usize, max_tokens: u32) -> Request {
         let prompt: Vec<u32> = (0..num_prompt_tokens as u32).collect();
-        Request::new(
+        admitted_new(
             id.into(),
             prompt,
             SamplingParams {
@@ -5134,11 +5403,11 @@ mod tests {
     fn test_prefix_cache_basic() {
         // Two requests with the same 32-token prompt should share cached blocks.
         let block_size = 16;
-        let mut tracker = SimpleBlockTracker::with_caching(100, kbt(block_size));
+        let mut tracker = SimpleBlockTracker::with_caching(IN_FLIGHT, 100, kbt(block_size));
 
         // Make a 32-token prompt (2 full blocks).
         let prompt: Vec<u32> = (0..32).collect();
-        let mut r1 = Request::new(
+        let mut r1 = admitted_new(
             "r1".into(),
             prompt.clone(),
             SamplingParams {
@@ -5169,7 +5438,7 @@ mod tests {
         assert_eq!(tracker.num_cached_blocks(), 2);
 
         // Second request with the same prompt.
-        let r2 = Request::new(
+        let r2 = admitted_new(
             "r2".into(),
             prompt.clone(),
             SamplingParams {
@@ -5194,11 +5463,11 @@ mod tests {
     fn test_prefix_cache_partial_match() {
         // Request with longer prompt should match the shared prefix.
         let block_size = 16;
-        let mut tracker = SimpleBlockTracker::with_caching(100, kbt(block_size));
+        let mut tracker = SimpleBlockTracker::with_caching(IN_FLIGHT, 100, kbt(block_size));
 
         // First request: 32 tokens.
         let prompt32: Vec<u32> = (0..32).collect();
-        let mut r1 = Request::new(
+        let mut r1 = admitted_new(
             "r1".into(),
             prompt32.clone(),
             SamplingParams {
@@ -5216,7 +5485,7 @@ mod tests {
 
         // Second request: 48 tokens, first 32 overlap.
         let prompt48: Vec<u32> = (0..48).collect();
-        let r2 = Request::new(
+        let r2 = admitted_new(
             "r2".into(),
             prompt48,
             SamplingParams {
@@ -5235,10 +5504,10 @@ mod tests {
     #[test]
     fn test_prefix_cache_no_match_different_prompt() {
         let block_size = 16;
-        let mut tracker = SimpleBlockTracker::with_caching(100, kbt(block_size));
+        let mut tracker = SimpleBlockTracker::with_caching(IN_FLIGHT, 100, kbt(block_size));
 
         let prompt_a: Vec<u32> = (0..32).collect();
-        let mut r1 = Request::new(
+        let mut r1 = admitted_new(
             "r1".into(),
             prompt_a,
             SamplingParams {
@@ -5256,7 +5525,7 @@ mod tests {
 
         // Different prompt — no match.
         let prompt_b: Vec<u32> = (100..132).collect();
-        let r2 = Request::new(
+        let r2 = admitted_new(
             "r2".into(),
             prompt_b,
             SamplingParams {
@@ -5276,11 +5545,11 @@ mod tests {
     fn test_prefix_cache_eviction_under_pressure() {
         // With limited blocks, cached blocks get evicted FIFO.
         let block_size = 16;
-        let mut tracker = SimpleBlockTracker::with_caching(4, kbt(block_size));
+        let mut tracker = SimpleBlockTracker::with_caching(IN_FLIGHT, 4, kbt(block_size));
 
         // Fill all 4 blocks with r1 (64 tokens).
         let prompt64: Vec<u32> = (0..64).collect();
-        let mut r1 = Request::new(
+        let mut r1 = admitted_new(
             "r1".into(),
             prompt64,
             SamplingParams {
@@ -5299,7 +5568,7 @@ mod tests {
 
         // New request needs 2 blocks — must evict 2 cached blocks.
         let prompt_new: Vec<u32> = (200..232).collect();
-        let r2 = Request::new(
+        let r2 = admitted_new(
             "r2".into(),
             prompt_new,
             SamplingParams {
@@ -5323,10 +5592,10 @@ mod tests {
     #[test]
     fn test_prefix_cache_reset() {
         let block_size = 16;
-        let mut tracker = SimpleBlockTracker::with_caching(100, kbt(block_size));
+        let mut tracker = SimpleBlockTracker::with_caching(IN_FLIGHT, 100, kbt(block_size));
 
         let prompt: Vec<u32> = (0..32).collect();
-        let mut r1 = Request::new(
+        let mut r1 = admitted_new(
             "r1".into(),
             prompt.clone(),
             SamplingParams {
@@ -5347,7 +5616,7 @@ mod tests {
         assert_eq!(tracker.num_cached_blocks(), 0);
 
         // After reset, no cache hits.
-        let r2 = Request::new(
+        let r2 = admitted_new(
             "r2".into(),
             prompt,
             SamplingParams {
@@ -5368,10 +5637,10 @@ mod tests {
         // When allocating for a request with cached prefix, the cached block IDs
         // should appear in the allocation.
         let block_size = 16;
-        let mut tracker = SimpleBlockTracker::with_caching(100, kbt(block_size));
+        let mut tracker = SimpleBlockTracker::with_caching(IN_FLIGHT, 100, kbt(block_size));
 
         let prompt: Vec<u32> = (0..32).collect();
-        let mut r1 = Request::new(
+        let mut r1 = admitted_new(
             "r1".into(),
             prompt.clone(),
             SamplingParams {
@@ -5391,7 +5660,7 @@ mod tests {
 
         // r2 has same prompt + 8 extra tokens = 40 tokens total.
         let prompt40: Vec<u32> = (0..40).collect();
-        let mut r2 = Request::new(
+        let mut r2 = admitted_new(
             "r2".into(),
             prompt40,
             SamplingParams {
@@ -5426,7 +5695,7 @@ mod tests {
         for round in 0..20 {
             let prompt: Vec<u32> = (0..16).collect();
             let id = rid(&format!("r{round}"));
-            let r = Request::new(
+            let r = admitted_new(
                 id,
                 prompt,
                 SamplingParams {
@@ -5451,7 +5720,7 @@ mod tests {
 
     // Build a minimal request for the SWA allocator tests.
     fn swa_test_request(id: &str, block_size: usize) -> Request {
-        Request::new(
+        admitted_new(
             id.into(),
             (0..block_size as u32).collect(),
             SamplingParams {
@@ -5467,9 +5736,14 @@ mod tests {
 
     // Build a hybrid request with a fresh prompt of `n` tokens.
     fn hybrid_req(id: &str, n: usize) -> Request {
-        Request::new(
+        hybrid_req_at(id, n, 0)
+    }
+
+    /// A `hybrid_req` whose `n` tokens start at `first`.
+    fn hybrid_req_at(id: &str, n: usize, first: u32) -> Request {
+        admitted_new(
             id.into(),
-            (0..n as u32).collect(),
+            (first..first + n as u32).collect(),
             SamplingParams {
                 max_tokens: Some(4),
                 ..Default::default()
@@ -5483,7 +5757,7 @@ mod tests {
 
     // gemma4-shaped tracker WITH caching: 1 full (bs 32) + 1 sliding (W=64, bs 16).
     fn caching_hybrid(pool: usize, window: usize) -> SimpleBlockTracker {
-        let mut t = SimpleBlockTracker::with_caching(pool, kbt(16));
+        let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, pool, kbt(16));
         t.enable_hybrid(
             pool,
             vec![(false, 0, kbt(32)), (true, window, kbt(16))],
@@ -5523,7 +5797,7 @@ mod tests {
 
     // `caching_hybrid`, the global group's KV in a store of its own.
     fn caching_hybrid_apart(pool: usize, window: usize) -> SimpleBlockTracker {
-        let mut t = SimpleBlockTracker::with_caching(pool, kbt(16));
+        let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, pool, kbt(16));
         t.enable_hybrid(
             pool,
             vec![(false, 0, kbt(32)), (true, window, kbt(16))],
@@ -5615,8 +5889,8 @@ mod tests {
         t.ref_cnt[6] = 0;
         t.hybrid_hash_to_id.insert((0, full_hashes[0]), 5);
         t.hybrid_hash_to_id.insert((0, full_hashes[1]), 6);
-        t.hybrid_id_to_key.insert(5, (0, full_hashes[0]));
-        t.hybrid_id_to_key.insert(6, (0, full_hashes[1]));
+        t.hybrid_id_to_key[5] = Some((0, full_hashes[0]));
+        t.hybrid_id_to_key[6] = Some((0, full_hashes[1]));
 
         let r2 = hybrid_req("r2", 128);
         let (p, _tables) = t.get_computed_blocks(&r2);
@@ -5673,7 +5947,7 @@ mod tests {
         // partial block.
         for stores in [HybridKvStores::Shared, HybridKvStores::GlobalApart] {
             let reuse = |reply_len| {
-                let mut t = SimpleBlockTracker::with_caching(512, kbt(16));
+                let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, 512, kbt(16));
                 t.enable_hybrid(512, vec![(false, 0, kbt(32)), (true, 64, kbt(16))], stores);
                 hybrid_reuse_after_reply(t, 200, reply_len)
             };
@@ -5692,7 +5966,7 @@ mod tests {
         for stores in [HybridKvStores::Shared, HybridKvStores::GlobalApart] {
             let run = |caching: bool| {
                 let mut t = if caching {
-                    SimpleBlockTracker::with_caching(512, kbt(16))
+                    SimpleBlockTracker::with_caching(IN_FLIGHT, 512, kbt(16))
                 } else {
                     SimpleBlockTracker::new(512, kbt(16))
                 };
@@ -5813,7 +6087,7 @@ mod tests {
         let window = 64usize;
         let win_blocks = window.div_ceil(bs);
         let pool = 4096usize;
-        let mut tracker = SimpleBlockTracker::with_caching(pool, kbt(bs));
+        let mut tracker = SimpleBlockTracker::with_caching(IN_FLIGHT, pool, kbt(bs));
         tracker.enable_hybrid(pool, vec![(true, window, kbt(bs))], HybridKvStores::Shared);
 
         let mut r = hybrid_req("r1", 200);
@@ -5855,7 +6129,7 @@ mod tests {
             t.allocate_slots(&r1, 1, 0, &[]).unwrap();
             r1.num_computed_tokens += 1;
         }
-        let kept = t.hybrid_kept.get(&rid("r1")).map_or(0, Vec::len);
+        let kept = t.hybrid_kept.get(&rid("r1")).map_or(0, |k| k.len());
         assert!(kept > 0, "a 300-token reply slides the prompt's window out");
 
         let free = t.space_free(0);
@@ -5881,7 +6155,10 @@ mod tests {
             t.allocate_slots(&r2, n, 0, &[]).is_some(),
             "kept blocks must be released before an allocation fails"
         );
-        assert!(t.hybrid_kept.is_empty(), "every kept window released");
+        assert!(
+            t.hybrid_kept.values().all(|k| k.is_empty()),
+            "every kept window released"
+        );
 
         t.free(rid("r1"));
         t.free(rid("r2"));
@@ -5920,7 +6197,7 @@ mod tests {
             }
         }
         assert!(
-            t.hybrid_kept.contains_key(&rid("r1")),
+            t.hybrid_kept.get(&rid("r1")).is_some_and(|k| !k.is_empty()),
             "test setup: the fill must not release r1's window"
         );
         (t, fillers)
@@ -5941,7 +6218,7 @@ mod tests {
                 .is_none()
         );
         assert!(
-            t.hybrid_kept.contains_key(&rid("r1")),
+            t.hybrid_kept.get(&rid("r1")).is_some_and(|k| !k.is_empty()),
             "releasing r1's window can't make room, so it stays kept"
         );
         assert_eq!(t.space_free(0), 1, "the failed allocation took nothing");
@@ -5994,14 +6271,6 @@ mod tests {
                 assert_eq!(t.num_free_blocks(), 63, "no leak/double-free");
             }
         }
-    }
-
-    /// A `hybrid_req` whose `n` tokens start at `first`.
-    fn hybrid_req_at(id: &str, n: usize, first: u32) -> Request {
-        let mut r = hybrid_req(id, n);
-        r.prompt_token_ids = (first..first + n as u32).collect();
-        r.all_token_ids = r.prompt_token_ids.clone().into();
-        r
     }
 
     /// Look `r` up, allocate the rest of its prompt and seal it, as one prefill step does.
@@ -6225,15 +6494,18 @@ mod tests {
             enable_chunked_prefill: true,
             ..Default::default()
         };
-        let kv: Box<dyn KVCacheManagerOps> =
-            Box::new(SimpleBlockTracker::with_caching(100, kbt(block_size)));
+        let kv: Box<dyn KVCacheManagerOps> = Box::new(SimpleBlockTracker::with_caching(
+            IN_FLIGHT,
+            100,
+            kbt(block_size),
+        ));
         let mut sched = Scheduler::new(&cfg, 8192, kv);
 
         // 32-token prompt = 2 full blocks with block_size=16.
         let prompt: Vec<u32> = (0..32).collect();
 
         // --- Iteration 1: no cache, should schedule 32 tokens ---
-        let r1 = Request::new(
+        let r1 = admitted_new(
             "r1".into(),
             prompt.clone(),
             SamplingParams {
@@ -6259,7 +6531,7 @@ mod tests {
         let _ = sched.schedule();
 
         // --- Iteration 2: same prompt, fully cached ---
-        let r2 = Request::new(
+        let r2 = admitted_new(
             "r2".into(),
             prompt.clone(),
             SamplingParams {
@@ -6305,14 +6577,14 @@ mod tests {
         // Same as above but with caching — evicted cached blocks must also
         // produce IDs within bounds.
         let block_size = 16;
-        let mut tracker = SimpleBlockTracker::with_caching(4, kbt(block_size));
+        let mut tracker = SimpleBlockTracker::with_caching(IN_FLIGHT, 4, kbt(block_size));
 
         for round in 0..20 {
             // Each request uses a different prompt so no cache hits.
             let base = (round * 16) as u32 + 1000;
             let prompt: Vec<u32> = (base..base + 16).collect();
             let id = rid(&format!("r{round}"));
-            let mut r = Request::new(
+            let mut r = admitted_new(
                 id,
                 prompt,
                 SamplingParams {
@@ -6435,6 +6707,101 @@ mod tests {
                 spec_tokens.len() < 5,
                 "Spec tokens should be truncated when budget is tight"
             );
+        }
+    }
+
+    /// A request drafting every step, every draft rejected, runs to the step that samples its last
+    /// output within its table: that step feeds output 3's input and two drafts and allocates two
+    /// slots past them, 13 slots, a block past its 12 tokens and lookahead.
+    #[test]
+    fn the_last_verify_step_fits_its_requests_table() {
+        const LOOKAHEAD: usize = 2;
+        const PROMPT: usize = 6;
+        const MAX_TOKENS: u32 = 4;
+        let cfg = SchedulerConfig {
+            max_num_batched_tokens: 256,
+            max_num_seqs: 4,
+            enable_chunked_prefill: true,
+            num_lookahead_tokens: LOOKAHEAD,
+            ..Default::default()
+        };
+        let mut sched = Scheduler::with_simple_blocks(&cfg, TEST_WINDOW, 64, kbt(4));
+        let request = Request::new(
+            rid("r1"),
+            (0..PROMPT as u32).collect(),
+            SamplingParams {
+                max_tokens: Some(MAX_TOKENS),
+                ..Default::default()
+            },
+            1.0,
+            0,
+            0,
+            None,
+            sched.token_window().bound(PROMPT, Some(MAX_TOKENS), false),
+        );
+        sched.add_request(request);
+        sched.schedule();
+        for output in 1..MAX_TOKENS {
+            sched.append_output_tokens(rid("r1"), &[99]);
+            sched.set_spec_token_ids(rid("r1"), vec![100, 101]);
+            let step = sched.schedule();
+            assert_eq!(
+                step.num_scheduled_tokens.get(&rid("r1")),
+                Some(&(1 + LOOKAHEAD)),
+                "output {output}"
+            );
+            sched.rewind_num_computed_tokens(rid("r1"), LOOKAHEAD);
+        }
+    }
+
+    /// A lone request drafting every step while its last step still runs (async scheduling, the
+    /// pipelined path), every draft rejected, runs to its last output within its table: the step
+    /// scheduled behind the one that samples output 3 asks for 14 slots, its feeds and two slots
+    /// past them, a block past the 12 its 9 tokens, one step's drafts and its lookahead cover.
+    #[test]
+    fn the_step_behind_the_last_verify_step_fits_its_requests_table() {
+        const LOOKAHEAD: usize = 2;
+        const PROMPT: usize = 5;
+        const MAX_TOKENS: u32 = 4;
+        let cfg = SchedulerConfig {
+            max_num_batched_tokens: 256,
+            max_num_seqs: 4,
+            enable_chunked_prefill: true,
+            num_lookahead_tokens: LOOKAHEAD,
+            async_scheduling: Some(true),
+            ..Default::default()
+        };
+        let mut sched = Scheduler::with_simple_blocks(&cfg, TEST_WINDOW, 64, kbt(4));
+        let request = Request::new(
+            rid("r1"),
+            (0..PROMPT as u32).collect(),
+            SamplingParams {
+                max_tokens: Some(MAX_TOKENS),
+                ..Default::default()
+            },
+            1.0,
+            0,
+            0,
+            None,
+            sched.token_window().bound(PROMPT, Some(MAX_TOKENS), false),
+        );
+        sched.add_request(request);
+        // The steps still running, oldest first: whether each fed drafts.
+        let mut in_flight = std::collections::VecDeque::from([false]);
+        sched.schedule();
+        let mut landed = 0;
+        while landed < MAX_TOKENS {
+            sched.set_spec_token_ids(rid("r1"), vec![0; LOOKAHEAD]);
+            let step = sched.schedule();
+            if let Some(&n) = step.num_scheduled_tokens.get(&rid("r1")) {
+                in_flight.push_back(n > 1);
+            }
+            let drafted = in_flight.pop_front().expect("a step in flight lands");
+            sched.append_output_tokens(rid("r1"), &[99]);
+            if drafted {
+                sched.rewind_num_computed_tokens(rid("r1"), LOOKAHEAD);
+            }
+            landed += 1;
         }
     }
 
@@ -6785,11 +7152,11 @@ mod tests {
     fn test_decode_blocks_cached_after_preemption() {
         // After preemption, decode blocks should be recoverable from the cache.
         let block_size = 16;
-        let mut tracker = SimpleBlockTracker::with_caching(20, kbt(block_size));
+        let mut tracker = SimpleBlockTracker::with_caching(IN_FLIGHT, 20, kbt(block_size));
 
         // 32-token prompt + 32 decode tokens = 64 tokens = 4 full blocks.
         let prompt: Vec<u32> = (0..32).collect();
-        let mut r1 = Request::new(
+        let mut r1 = admitted_new(
             "r1".into(),
             prompt,
             SamplingParams {
@@ -6936,7 +7303,9 @@ mod tests {
 
         // Allocate all 4 back: they should come out tail-first (block_ids[3]
         // first) because free() pushes in reverse order.
-        let fresh = tracker.allocate_fresh_blocks(4).expect("allocate 4");
+        let fresh: Vec<usize> = (0..4)
+            .map(|_| tracker.pop_fresh_block().expect("allocate 4"))
+            .collect();
         assert_eq!(
             fresh[0], block_ids[3],
             "tail block (index 3) should be evicted first, got block {}",
@@ -7040,7 +7409,7 @@ mod tests {
     #[test]
     fn test_span_relocatable_resets_parent_hash() {
         let cfg = spans_config_enabled();
-        let tracker = SimpleBlockTracker::with_spans_config(16, kbt(4), cfg);
+        let tracker = SimpleBlockTracker::with_spans_config(IN_FLIGHT, 16, kbt(4), cfg);
 
         // Block 1 is its OWN single-block relocatable span (first_token = 4, the
         // block's own first token, so it is the span's FIRST block). Under
@@ -7066,7 +7435,7 @@ mod tests {
     #[test]
     fn test_span_prefixed_includes_context() {
         let cfg = spans_config_enabled();
-        let tracker = SimpleBlockTracker::with_spans_config(16, kbt(4), cfg);
+        let tracker = SimpleBlockTracker::with_spans_config(IN_FLIGHT, 16, kbt(4), cfg);
 
         // Block 1 annotated as Prefixed should differ when preceded
         // by different tokens.
@@ -7090,7 +7459,7 @@ mod tests {
         // Simulate: preload doc_a, then query [doc_a, doc_b, query].
         // doc_a's block should be a cache hit for the second request.
         let cfg = spans_config_enabled();
-        let mut tracker = SimpleBlockTracker::with_spans_config(64, kbt(4), cfg);
+        let mut tracker = SimpleBlockTracker::with_spans_config(IN_FLIGHT, 64, kbt(4), cfg);
 
         let doc_a: Vec<u32> = vec![100, 101, 102, 103]; // relocatable block
         let doc_b: Vec<u32> = vec![200, 201, 202, 203]; // relocatable block
@@ -7100,7 +7469,7 @@ mod tests {
         let mut seq1 = Vec::new();
         seq1.extend_from_slice(&doc_a);
         seq1.extend_from_slice(&query);
-        let mut req1 = Request::new(
+        let mut req1 = admitted_new(
             "r1".into(),
             seq1,
             SamplingParams {
@@ -7129,7 +7498,7 @@ mod tests {
         seq2.extend_from_slice(&doc_a);
         seq2.extend_from_slice(&doc_b);
         seq2.extend_from_slice(&query);
-        let mut req2 = Request::new(
+        let mut req2 = admitted_new(
             "r2".into(),
             seq2,
             SamplingParams {
@@ -7165,7 +7534,7 @@ mod tests {
         // so contiguous-only is exactly the safe subset it needs. (Re-enabling
         // post-gap relocation is gated behind the non-aligned rope-on-read fix.)
         let cfg = spans_config_enabled();
-        let mut tracker = SimpleBlockTracker::with_spans_config(64, kbt(4), cfg);
+        let mut tracker = SimpleBlockTracker::with_spans_config(IN_FLIGHT, 64, kbt(4), cfg);
 
         let doc_a: Vec<u32> = vec![100, 101, 102, 103];
         let doc_b: Vec<u32> = vec![200, 201, 202, 203];
@@ -7175,7 +7544,7 @@ mod tests {
         // (blocks stay hittable at ref_cnt 0 until evicted).
         let mut seq1 = doc_a.clone();
         seq1.extend_from_slice(&doc_b);
-        let mut req1 = Request::new(
+        let mut req1 = admitted_new(
             "r1".into(),
             seq1,
             SamplingParams {
@@ -7205,7 +7574,7 @@ mod tests {
         let mut seq2 = doc_new.clone();
         seq2.extend_from_slice(&doc_a);
         seq2.extend_from_slice(&doc_b);
-        let mut req2 = Request::new(
+        let mut req2 = admitted_new(
             "r2".into(),
             seq2,
             SamplingParams {
@@ -7251,6 +7620,7 @@ mod tests {
         // Without annotations, parent hashing is used (matching Python vLLM).
         // Same block content at different positions should produce different hashes.
         let tracker = SimpleBlockTracker::with_spans_config(
+            IN_FLIGHT,
             16,
             kbt(4),
             SpansConfig::default(), // disabled
@@ -7280,10 +7650,10 @@ mod tests {
         // 5. Outer request with same 8 tokens → full cache hit on both blocks
 
         let cfg = spans_config_enabled();
-        let mut tracker = SimpleBlockTracker::with_spans_config(64, kbt(4), cfg);
+        let mut tracker = SimpleBlockTracker::with_spans_config(IN_FLIGHT, 64, kbt(4), cfg);
 
         let prompt: Vec<u32> = vec![10, 20, 30, 40, 50, 60]; // 6 tokens
-        let mut req = Request::new(
+        let mut req = admitted_new(
             "inner".into(),
             prompt,
             SamplingParams {
@@ -7349,7 +7719,7 @@ mod tests {
 
         // Step 5: Outer request with same 8 tokens → should hit both blocks.
         let outer_tokens: Vec<u32> = vec![10, 20, 30, 40, 50, 60, 100, 2];
-        let outer = Request::new(
+        let outer = admitted_new(
             "outer".into(),
             outer_tokens,
             SamplingParams {
@@ -7376,10 +7746,10 @@ mod tests {
         // Volatile blocks go to the front of the free queue (evicted first).
         // Normal blocks go to the back.
         let cfg = spans_config_enabled();
-        let mut tracker = SimpleBlockTracker::with_spans_config(4, kbt(4), cfg);
+        let mut tracker = SimpleBlockTracker::with_spans_config(IN_FLIGHT, 4, kbt(4), cfg);
 
         // Fill all 4 blocks with 2 requests.
-        let req_normal = Request::new(
+        let req_normal = admitted_new(
             "normal".into(),
             vec![1, 2, 3, 4],
             SamplingParams {
@@ -7391,7 +7761,7 @@ mod tests {
             0,
             None,
         );
-        let req_volatile = Request::new(
+        let req_volatile = admitted_new(
             "volatile".into(),
             vec![5, 6, 7, 8],
             SamplingParams {
@@ -7414,7 +7784,7 @@ mod tests {
 
         // The next allocation should reuse the volatile block first
         // (it's at the front of the free queue).
-        let req3 = Request::new(
+        let req3 = admitted_new(
             "r3".into(),
             vec![9, 10, 11, 12],
             SamplingParams {
@@ -7436,10 +7806,10 @@ mod tests {
         // After free_volatile, the cache mapping (hash→block_id) still exists.
         // A request arriving before eviction should get a cache hit.
         let cfg = spans_config_enabled();
-        let mut tracker = SimpleBlockTracker::with_spans_config(64, kbt(4), cfg);
+        let mut tracker = SimpleBlockTracker::with_spans_config(IN_FLIGHT, 64, kbt(4), cfg);
 
         let tokens: Vec<u32> = vec![10, 20, 30, 40];
-        let req1 = Request::new(
+        let req1 = admitted_new(
             "r1".into(),
             tokens.clone(),
             SamplingParams {
@@ -7455,7 +7825,7 @@ mod tests {
         tracker.free_volatile(rid("r1"));
 
         // Same tokens — should still hit the cached block.
-        let req2 = Request::new(
+        let req2 = admitted_new(
             "r2".into(),
             tokens,
             SamplingParams {
@@ -7481,11 +7851,11 @@ mod tests {
         // Outer: same 16 tokens as prefix, then more → all 4 inner blocks cached
 
         let cfg = spans_config_enabled();
-        let mut tracker = SimpleBlockTracker::with_spans_config(64, kbt(4), cfg);
+        let mut tracker = SimpleBlockTracker::with_spans_config(IN_FLIGHT, 64, kbt(4), cfg);
 
         // Inner: 8-token prompt = 2 full blocks.
         let prompt: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8];
-        let mut inner = Request::new(
+        let mut inner = admitted_new(
             "inner".into(),
             prompt,
             SamplingParams {
@@ -7553,7 +7923,7 @@ mod tests {
         // Outer request with same 12 tokens as prefix (+ more for its own query).
         let mut outer_tokens: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 100, 101, 102, 2];
         outer_tokens.extend_from_slice(&[200, 201, 202, 203]); // outer's own content
-        let outer = Request::new(
+        let outer = admitted_new(
             "outer".into(),
             outer_tokens,
             SamplingParams {
@@ -7580,11 +7950,11 @@ mod tests {
         // If SealPadProcessor didn't pad (e.g. request stopped before EOS),
         // seal() only registers full blocks. The partial last block is lost.
         let cfg = spans_config_enabled();
-        let mut tracker = SimpleBlockTracker::with_spans_config(64, kbt(4), cfg);
+        let mut tracker = SimpleBlockTracker::with_spans_config(IN_FLIGHT, 64, kbt(4), cfg);
 
         // 6 tokens = 1 full block + 2 partial.
         let prompt: Vec<u32> = vec![10, 20, 30, 40, 50, 60];
-        let mut req = Request::new(
+        let mut req = admitted_new(
             "r1".into(),
             prompt,
             SamplingParams {
@@ -7607,7 +7977,7 @@ mod tests {
         tracker.free(rid("r1"));
 
         // Outer request starting with same 4 tokens → hits block 0.
-        let req2 = Request::new(
+        let req2 = admitted_new(
             "r2".into(),
             vec![10, 20, 30, 40, 50, 60, 70, 80],
             SamplingParams {
@@ -7629,7 +7999,7 @@ mod tests {
         // token sequences, regardless of how those tokens arrived (prompt vs
         // prompt+output). This is the fundamental invariant for cache hits.
         let cfg = spans_config_enabled();
-        let tracker = SimpleBlockTracker::with_spans_config(64, kbt(4), cfg);
+        let tracker = SimpleBlockTracker::with_spans_config(IN_FLIGHT, 64, kbt(4), cfg);
 
         // Inner's all_token_ids: prompt [1,2,3,4,5,6,7,8] + output [100,2,0,0]
         let inner_tokens: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 100, 2, 0, 0];
@@ -7689,7 +8059,7 @@ mod tests {
         let mut sched = Scheduler::new(&cfg, 32768, Box::new(tracker));
         let (num_reqs, prompt_len, max_tokens) = (12usize, 512u32, 128u32);
         for i in 0..num_reqs {
-            sched.add_request(Request::new(
+            sched.add_request(admitted_new(
                 rid(&format!("r{i}")),
                 (0..prompt_len).collect(),
                 SamplingParams {
@@ -7781,7 +8151,7 @@ mod tests {
     fn evicting_an_older_copy_of_a_block_keeps_the_newer_ones_mapping() {
         // Two requests compute the same prefix into blocks of their own; the second's
         // registration moves the mapping. Recycling the FIRST copy must not delete it.
-        let mut t = SimpleBlockTracker::with_caching(4, kbt(16));
+        let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, 4, kbt(16));
         let b1 = t
             .allocate_slots(&make_request("r1", 32), 32, 0, &[])
             .unwrap()[0]
@@ -7801,7 +8171,7 @@ mod tests {
             max_tokens: Some(100),
             ..Default::default()
         };
-        let other = Request::new("r3".into(), (900..932).collect(), params, 1.0, 0, 0, None);
+        let other = admitted_new("r3".into(), (900..932).collect(), params, 1.0, 0, 0, None);
         let b3 = t.allocate_slots(&other, 32, 0, &[]).unwrap()[0].clone();
         assert_eq!(b3, b1.iter().rev().copied().collect::<Vec<_>>());
         assert_eq!(hit(&t), b2);
@@ -7831,7 +8201,7 @@ mod tests {
             max_tokens: Some(100),
             ..Default::default()
         };
-        let other = Request::new("r3".into(), (900..932).collect(), params, 1.0, 0, 0, None);
+        let other = admitted_new("r3".into(), (900..932).collect(), params, 1.0, 0, 0, None);
         t.allocate_slots(&other, 32, 0, &[]).unwrap();
         let (p1, t1) = hit(&t);
         assert!(
@@ -7861,7 +8231,7 @@ mod tests {
     /// it fails they are no hits, and those of the step before it, which came back, still are.
     #[test]
     fn a_failed_steps_blocks_are_no_prefix_cache_hits() {
-        let mut t = SimpleBlockTracker::with_caching(16, kbt(16));
+        let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, 16, kbt(16));
         let mut r = make_request("r1", 64);
         let ran = t.new_step_starts();
         t.allocate_slots(&r, 32, 0, &[]).unwrap();
@@ -7880,7 +8250,7 @@ mod tests {
         let next = t.new_step_starts();
         t.commit_written(next);
         assert!(
-            t.journal.is_empty(),
+            t.journal.values().all(|journal| journal.is_empty()),
             "a step that comes back drops what it proved"
         );
     }
@@ -7889,7 +8259,7 @@ mod tests {
     /// it fails with it, and the blocks it wrote are no hits either. A bystander's still are.
     #[test]
     fn a_request_admitted_onto_a_failed_steps_blocks_fails_with_it() {
-        let mut t = SimpleBlockTracker::with_caching(32, kbt(16));
+        let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, 32, kbt(16));
         let failed = t.new_step_starts();
         t.allocate_slots(&make_request("r1", 64), 64, 0, &[])
             .unwrap();
@@ -7903,17 +8273,14 @@ mod tests {
             max_tokens: Some(100),
             ..Default::default()
         };
-        let other = Request::new("b".into(), (900..932).collect(), params, 1.0, 0, 0, None);
+        let other = admitted_new("b".into(), (900..932).collect(), params, 1.0, 0, 0, None);
         t.allocate_slots(&other, 32, 0, &[]).unwrap();
-        assert!(t.block_id_to_hash.contains_key(&q_blocks[4]));
+        assert!(t.block_id_to_hash[q_blocks[4]].is_some());
 
         let failed = sorted(t.forget_unwritten(failed, &ids(&["r1"])));
         assert_eq!(failed, sorted(ids(&["q", "r1"])));
         assert_eq!(hit_of(&t, 64), 0);
-        assert!(
-            !t.block_id_to_hash.contains_key(&q_blocks[4]),
-            "q's own block"
-        );
+        assert!(t.block_id_to_hash[q_blocks[4]].is_none(), "q's own block");
         assert_eq!(t.get_computed_blocks(&other).0, 32, "the bystander's");
     }
 
@@ -7921,7 +8288,7 @@ mod tests {
     /// its step failing finds them all the same, and the request admitted onto them.
     #[test]
     fn a_request_freed_before_its_step_failed_is_forgotten_all_the_same() {
-        let mut t = SimpleBlockTracker::with_caching(32, kbt(16));
+        let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, 32, kbt(16));
         let failed = t.new_step_starts();
         t.allocate_slots(&make_request("r1", 64), 64, 0, &[])
             .unwrap();
@@ -7942,7 +8309,7 @@ mod tests {
     /// the failed step's to write.
     #[test]
     fn a_failed_requests_blocks_registered_behind_its_step_go_too() {
-        let mut t = SimpleBlockTracker::with_caching(16, kbt(16));
+        let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, 16, kbt(16));
         let mut r = make_request("r1", 63);
         let ran = t.new_step_starts();
         t.allocate_slots(&r, 63, 0, &[]).unwrap();
@@ -7961,7 +8328,7 @@ mod tests {
             ..Default::default()
         };
         let tokens = r.all_token_ids.to_vec();
-        let probe = Request::new("p".into(), tokens, params, 1.0, 0, 0, None);
+        let probe = admitted_new("p".into(), tokens, params, 1.0, 0, 0, None);
         assert_eq!(t.get_computed_blocks(&probe).0, 64);
 
         assert_eq!(t.forget_unwritten(failed, &ids(&["r1"])), ["r1"]);
@@ -7972,7 +8339,7 @@ mod tests {
     /// place. The block is its writer's: the step failing leaves it cached, and its writer runs on.
     #[test]
     fn a_failed_step_leaves_the_cached_block_it_recomputes() {
-        let mut t = SimpleBlockTracker::with_caching(16, kbt(16));
+        let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, 16, kbt(16));
         let ran = t.new_step_starts();
         t.allocate_slots(&make_request("p", 64), 64, 0, &[])
             .unwrap();
@@ -7999,7 +8366,7 @@ mod tests {
     #[test]
     fn a_failed_steps_blocks_are_no_hybrid_prefix_cache_hits() {
         for stores in BOTH_STORES {
-            let mut t = SimpleBlockTracker::with_caching(64, kbt(16));
+            let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, 64, kbt(16));
             t.enable_hybrid(64, vec![(false, 0, kbt(32)), (true, 1024, kbt(16))], stores);
             let mut r = hybrid_req("r1", 128);
             let ran = t.new_step_starts();
@@ -8018,7 +8385,7 @@ mod tests {
     /// A gemma-4-shaped tracker with a window no prompt here leaves: one full group (bs 32) and
     /// one sliding group (bs 16).
     fn wide_window_hybrid(stores: HybridKvStores) -> SimpleBlockTracker {
-        let mut t = SimpleBlockTracker::with_caching(64, kbt(16));
+        let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, 64, kbt(16));
         t.enable_hybrid(64, vec![(false, 0, kbt(32)), (true, 1024, kbt(16))], stores);
         t
     }
@@ -8027,7 +8394,7 @@ mod tests {
     fn hybrid_mapped(t: &SimpleBlockTracker, id: &str, g: usize, i: usize) -> bool {
         let space = t.swa_groups.as_ref().unwrap()[g].space;
         let slot = t.space_slot(space, t.get_blocks(rid(id))[g][i]);
-        t.hybrid_id_to_key.contains_key(&slot)
+        t.hybrid_id_to_key[slot].is_some()
     }
 
     /// The hybrid path's blocks taken from the cache: a request admitted onto a failed step's
@@ -8129,7 +8496,7 @@ mod tests {
     #[test]
     fn a_failed_step_takes_the_requests_admitted_onto_its_blocks() {
         let kv: Box<dyn KVCacheManagerOps> =
-            Box::new(SimpleBlockTracker::with_caching(100, kbt(16)));
+            Box::new(SimpleBlockTracker::with_caching(IN_FLIGHT, 100, kbt(16)));
         let mut sched = Scheduler::new(&test_scheduler_config(), 8192, kv);
         sched.add_request(make_request("r1", 64));
         let failed = sched.schedule();
@@ -8151,7 +8518,7 @@ mod tests {
     #[test]
     fn a_request_aborted_while_its_step_was_in_flight_is_forgotten_when_it_fails() {
         let kv: Box<dyn KVCacheManagerOps> =
-            Box::new(SimpleBlockTracker::with_caching(100, kbt(16)));
+            Box::new(SimpleBlockTracker::with_caching(IN_FLIGHT, 100, kbt(16)));
         let mut sched = Scheduler::new(&test_scheduler_config(), 8192, kv);
         sched.add_request(make_request("r1", 64));
         let failed = sched.schedule();
@@ -8189,7 +8556,7 @@ mod tests {
             ..Default::default()
         };
         let mut tracker = match caching {
-            true => SimpleBlockTracker::with_caching(pool, kbt(16)),
+            true => SimpleBlockTracker::with_caching(IN_FLIGHT, pool, kbt(16)),
             false => SimpleBlockTracker::new(pool, kbt(16)),
         };
         let mut groups = vec![(false, 0usize, kbt(32))];
@@ -8199,7 +8566,7 @@ mod tests {
     }
 
     fn request_from(id: &str, first_token: u32, prompt_len: u32, max_tokens: u32) -> Request {
-        Request::new(
+        admitted_new(
             id.into(),
             (first_token..first_token + prompt_len).collect(),
             SamplingParams {
@@ -8225,7 +8592,7 @@ mod tests {
 
     /// A tracker of 8 KV blocks and 4 snapshot slots.
     fn shared() -> SimpleBlockTracker {
-        SimpleBlockTracker::with_caching(8, kbt(16)).with_state_snapshots(apart(4))
+        SimpleBlockTracker::with_caching(IN_FLIGHT, 8, kbt(16)).with_state_snapshots(apart(4))
     }
 
     /// `n` blocks of prompt unlike any other `seed`'s.
@@ -8237,7 +8604,7 @@ mod tests {
     }
 
     fn alloc(t: &mut SimpleBlockTracker, r: &Request) -> Option<Vec<usize>> {
-        (t.allocate_slots(r, r.num_tokens(), 0, &[])).map(|groups| groups[0].clone())
+        (t.allocate_slots(r, r.num_tokens(), 0, &[])).map(|groups| groups[0].to_vec())
     }
 
     fn holds_snapshot(t: &SimpleBlockTracker, key: u64) -> bool {
@@ -8266,11 +8633,12 @@ mod tests {
     /// A save past the pool takes the victim's slot and spills it to the disk tier.
     #[test]
     fn a_save_past_the_pool_spills_the_victim_to_disk() {
-        let mut t =
-            SimpleBlockTracker::with_caching(8, kbt(16)).with_state_snapshots(SnapshotBudget {
+        let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, 8, kbt(16)).with_state_snapshots(
+            SnapshotBudget {
                 disk_slots: 2,
                 ..apart(1)
-            });
+            },
+        );
         assert_eq!(t.reserve_snapshot(1, 16, rid("a")), Some(0));
         t.commit_state_saves(&[StateSnapshotOp {
             req_id: "a".into(),
@@ -8298,9 +8666,10 @@ mod tests {
 
     #[test]
     fn a_snapshot_goes_with_the_block_it_ends_at() {
-        let mut t = SimpleBlockTracker::with_caching(4, kbt(16)).with_state_snapshots(apart(2));
+        let mut t =
+            SimpleBlockTracker::with_caching(IN_FLIGHT, 4, kbt(16)).with_state_snapshots(apart(2));
         let a = alloc(&mut t, &prompt_blocks("a", 4, 1)).unwrap();
-        let key = t.block_id_to_hash[&a[2]];
+        let key = t.block_id_to_hash[a[2]].expect("a's full block is cached");
         assert_eq!(t.reserve_snapshot(key, 48, rid("a")), Some(0));
         t.commit_state_saves(&[StateSnapshotOp {
             req_id: "a".into(),
@@ -8378,13 +8747,14 @@ mod tests {
             ..Default::default()
         };
         let kv: Box<dyn KVCacheManagerOps> = Box::new(
-            SimpleBlockTracker::with_caching(1000, kbt(16)).with_state_snapshots(snapshots),
+            SimpleBlockTracker::with_caching(IN_FLIGHT, 1000, kbt(16))
+                .with_state_snapshots(snapshots),
         );
         Scheduler::new(&cfg, 8192, kv)
     }
 
     fn request_with(id: &str, prompt: Vec<u32>) -> Request {
-        Request::new(
+        admitted_new(
             id.into(),
             prompt,
             SamplingParams {
@@ -8712,7 +9082,7 @@ mod tests {
         // hashing all its tokens gives: across relocatable and prefixed span blocks (annotated by
         // token offset at the config block size) and image placeholders, at both block sizes.
         use scratchy_core_common::multimodal::{ImageData, PlaceholderRange};
-        let t = SimpleBlockTracker::with_caching(64, kbt(16));
+        let t = SimpleBlockTracker::with_caching(IN_FLIGHT, 64, kbt(16));
         let tokens: Vec<u32> = (0..400u32).map(|i| i * 7 % 251).collect();
         let mut ann = std::collections::BTreeMap::new();
         ann.insert(3, BlockKind::Relocatable { first_token: 48 });
@@ -8737,7 +9107,7 @@ mod tests {
             ],
         };
         for block_size in [16usize, 32] {
-            let mut hashes = Vec::new();
+            let mut hashes = Bounded::new(Bound::new(tokens.len() / block_size));
             let mut len = 0;
             for step in [1usize, 7, 37, 5, 64, 13, 100, 3, 170] {
                 len = (len + step).min(tokens.len());
@@ -8756,7 +9126,7 @@ mod tests {
         // ends holding exactly the hashes a full rehash of its tokens gives, each in-window block
         // registered under its own.
         for stores in BOTH_STORES {
-            let mut t = SimpleBlockTracker::with_caching(512, kbt(16));
+            let mut t = SimpleBlockTracker::with_caching(IN_FLIGHT, 512, kbt(16));
             t.enable_hybrid(512, vec![(false, 0, kbt(32)), (true, 64, kbt(16))], stores);
             let mut r = hybrid_req("r1", 200);
             t.allocate_slots(&r, 200, 0, &[]).unwrap();
@@ -9395,8 +9765,9 @@ mod tests {
             ..Default::default()
         };
         // r0 (1 block) + r1 (600 tokens, 38 blocks) fill the pool exactly.
-        let kv: Box<dyn KVCacheManagerOps> =
-            Box::new(SimpleBlockTracker::with_caching(39, kbt(16)).with_state_snapshots(apart(4)));
+        let kv: Box<dyn KVCacheManagerOps> = Box::new(
+            SimpleBlockTracker::with_caching(IN_FLIGHT, 39, kbt(16)).with_state_snapshots(apart(4)),
+        );
         let mut sched = Scheduler::new(&cfg, 8192, kv);
         let long = |id: &str, n: usize| {
             let mut r = make_request(id, n);
@@ -9466,8 +9837,9 @@ mod tests {
             long_prefill_token_threshold: 0,
             ..Default::default()
         };
-        let kv: Box<dyn KVCacheManagerOps> =
-            Box::new(SimpleBlockTracker::with_caching(79, kbt(16)).with_state_snapshots(apart(4)));
+        let kv: Box<dyn KVCacheManagerOps> = Box::new(
+            SimpleBlockTracker::with_caching(IN_FLIGHT, 79, kbt(16)).with_state_snapshots(apart(4)),
+        );
         let mut sched = Scheduler::new(&cfg, 8192, kv);
         sched.add_request(make_request("r1", 600));
         prefill_and_finish(&mut sched, "r1");

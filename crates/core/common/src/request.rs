@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bounded::{Bound, Bounded};
 use crate::engine_io::FinishReason;
+use crate::kv::KvBlockTokens;
 use crate::multimodal::MultimodalData;
 use crate::sampling::SamplingParams;
 
@@ -377,19 +379,186 @@ impl std::fmt::Display for RequestStatus {
 // Request
 // ---------------------------------------------------------------------------
 
-/// ⭐ A REQUEST'S TOKEN HISTORY, WITH THE ROOM IT TOOK AT ADMISSION ([`Request::new`]): every
-/// token its request can generate fits without the history growing. A clone takes the same room,
-/// so a copy of the request (the scheduler keeps one per running request) grows no more than the
-/// request does. It reads as the tokens it holds; [`Request::append_output_token_ids`] is the one
-/// writer. A deserialized history holds its tokens and no more room.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TokenHistory(Vec<u32>);
+/// ⭐ HOW MANY STEPS THE ENGINE KEEPS SCHEDULED AND NOT YET COME BACK: the step being scheduled
+/// and those still running behind it. The engine's step loops fix it ([`STEPS_IN_FLIGHT`]). It is
+/// at least one, the step being scheduled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepsInFlight {
+    behind: usize,
+}
+
+impl StepsInFlight {
+    /// The step being scheduled, with up to `behind` earlier steps still running.
+    pub const fn behind(behind: usize) -> Self {
+        Self { behind }
+    }
+
+    /// The steps in flight at once, the one being scheduled included.
+    pub const fn get(self) -> usize {
+        self.behind + 1
+    }
+}
+
+/// ⭐ THE ENGINE'S PIPELINE DEPTH: a step is scheduled while at most one step before it still
+/// runs. Both step loops fill to it (the engine core client's and the API server's), the block
+/// tracker is given it, and every request's [`TokenBound`] covers the drafts its steps in flight
+/// feed ([`TokenWindow::bound`]).
+pub const STEPS_IN_FLIGHT: StepsInFlight = StepsInFlight::behind(1);
+
+/// ⭐ THE WINDOW AN ENGINE SERVES EVERY REQUEST IN: `max_model_len` tokens, by steps that allocate
+/// `num_lookahead_tokens` slots past their tokens over KV blocks of `block` tokens, the block a
+/// sealed request pads to, addressed as its backend addresses KV ([`KvAddressing`]). The scheduler
+/// states it once, from its engine's config and its tracker ([`Self::new`],
+/// [`Self::addressed`]); every request's [`TokenBound`] is minted from it ([`Self::bound`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenWindow {
+    max_model_len: usize,
+    num_lookahead_tokens: usize,
+    block: KvBlockTokens,
+    addressing: crate::KvAddressing,
+}
+
+impl TokenWindow {
+    /// The window of an engine serving `max_model_len` tokens by steps that allocate
+    /// `num_lookahead_tokens` slots past their tokens over KV blocks of `block` tokens, its keys at
+    /// their token positions.
+    pub fn new(max_model_len: usize, num_lookahead_tokens: usize, block: KvBlockTokens) -> Self {
+        Self {
+            max_model_len,
+            num_lookahead_tokens,
+            block,
+            addressing: crate::KvAddressing::ByToken,
+        }
+    }
+
+    /// This window, its KV addressed as `addressing`.
+    pub fn addressed(self, addressing: crate::KvAddressing) -> Self {
+        Self { addressing, ..self }
+    }
+
+    /// The most tokens the engine serves a request, prompt and outputs.
+    pub fn max_model_len(self) -> usize {
+        self.max_model_len
+    }
+
+    /// The slots a running request's step allocates past its tokens.
+    pub fn num_lookahead_tokens(self) -> usize {
+        self.num_lookahead_tokens
+    }
+
+    /// The most outputs the window leaves a prompt of `num_prompt_tokens`: the scheduler computes
+    /// no position past it.
+    pub fn completion(self, num_prompt_tokens: usize) -> usize {
+        self.max_model_len.saturating_sub(num_prompt_tokens)
+    }
+
+    /// ⭐ THE ONE MINT OF A REQUEST'S [`TokenBound`]: a prompt of `num_prompt_tokens` that stops at
+    /// `max_tokens` outputs (none: the window's), padding on to the end of its block when sealed.
+    pub fn bound(
+        self,
+        num_prompt_tokens: usize,
+        max_tokens: Option<u32>,
+        seal: bool,
+    ) -> TokenBound {
+        let pad = if seal { self.block.get() - 1 } else { 0 };
+        let outputs = (max_tokens.map_or(usize::MAX, |n| n as usize))
+            .max(1)
+            .saturating_add(pad)
+            .min(self.completion(num_prompt_tokens))
+            .max(1);
+        let tokens = num_prompt_tokens + outputs;
+        // Each step in flight feeds its drafts past the history's last input: the step that
+        // samples the last output, and the one scheduled behind it before it comes back.
+        let drafted =
+            tokens + (self.num_lookahead_tokens * STEPS_IN_FLIGHT.get()).saturating_sub(1);
+        let reach = if self.addressing.shares_one_write_slot() {
+            drafted.max(self.max_model_len.saturating_sub(1))
+        } else {
+            drafted
+        };
+        TokenBound {
+            outputs,
+            tokens,
+            lookahead: self.num_lookahead_tokens,
+            kv_positions: reach + self.num_lookahead_tokens,
+        }
+    }
+
+    /// The bound of a request that may fill the whole window. No request whose prompt fits the
+    /// window holds more.
+    pub fn rows(self) -> TokenBound {
+        self.bound(0, None, false)
+    }
+}
+
+/// ⭐ THE MOST TOKENS ONE REQUEST EVER HOLDS, AND THE MOST KV POSITIONS ITS ALLOCATIONS COVER. It is
+/// minted once, where its request is made ([`TokenWindow::bound`]), from the facts that stop them:
+///
+/// * the engine finishes a request at its `max_tokens`-th output and drops a verify step's tokens
+///   past it; a sealed request pads on to the end of its block, `block - 1` tokens at most;
+/// * the scheduler computes no position past `max_model_len - 1`, so a history ends at
+///   `max_model_len` tokens, or one sampled token past a prompt that already fills the window;
+/// * a step covers its request's own positions where keys sit at their token positions; where a
+///   batch shares one write slot a running request's step covers the batch's reach, at most
+///   `max_model_len - 1` positions; either one allocates `num_lookahead_tokens` slots past them;
+/// * a step feeds up to `num_lookahead_tokens` drafts past its last sampled token, the step that
+///   samples the last output too, and each step scheduled behind one still running ([`STEPS_IN_FLIGHT`])
+///   feeds as many again: their positions end `num_lookahead_tokens * STEPS_IN_FLIGHT - 1` past
+///   the history.
+///
+/// It travels with its request: to the engine ([`crate::EngineCoreRequest::token_bound`]), into
+/// the scheduler's [`Request`], and to the workers with the request's first step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenBound {
+    outputs: usize,
+    tokens: usize,
+    /// The slots a step allocates past its request's tokens.
+    lookahead: usize,
+    kv_positions: usize,
+}
+
+impl TokenBound {
+    /// The most tokens its history holds, prompt and outputs.
+    pub fn tokens(self) -> Bound {
+        Bound::new(self.tokens)
+    }
+
+    /// The most outputs it generates.
+    pub fn outputs(self) -> Bound {
+        Bound::new(self.outputs)
+    }
+
+    /// The most tokens a worker samples for it: its own, whatever slots a shared write slot gives
+    /// its steps. A worker keeps every token a verify step accepts, past `max_tokens` too, so a
+    /// step that reaches it samples up to its lookahead past it, and one more.
+    pub fn sampled(self) -> Bound {
+        Bound::new(self.outputs + self.lookahead + 1)
+    }
+
+    /// Blocks of `block` tokens covering every KV position its allocations reach.
+    pub fn kv_blocks(self, block: KvBlockTokens) -> Bound {
+        Bound::new(self.kv_positions.div_ceil(block.get()))
+    }
+
+    /// The most full blocks of `block` tokens its history fills: those the prefix cache hashes and
+    /// registers.
+    pub fn history_blocks(self, block: KvBlockTokens) -> Bound {
+        Bound::new(self.tokens / block.get())
+    }
+}
+
+/// ⭐ A REQUEST'S TOKEN HISTORY, HOLDING AT MOST ITS [`TokenBound`]. Room for every token its request
+/// can hold is taken once, when the request is made ([`Request::new`]), and nothing grows it. A clone
+/// takes the same room, so the scheduler's copy of a running request holds what the request does.
+/// After deserialization it holds its tokens and no more room. It reads as the tokens it holds;
+/// [`Request::append_output_token_ids`] is the one writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenHistory(Bounded<u32>);
 
 impl TokenHistory {
-    /// `tokens`, with room for `room` more.
-    pub fn with_room(tokens: &[u32], room: usize) -> Self {
-        let mut history = Vec::with_capacity(tokens.len() + room);
+    /// `tokens`, in a history with room for `bound` tokens in all.
+    fn within(tokens: &[u32], bound: Bound) -> Self {
+        let mut history = Bounded::new(bound);
         history.extend_from_slice(tokens);
         Self(history)
     }
@@ -400,16 +569,10 @@ impl TokenHistory {
     }
 }
 
-impl Clone for TokenHistory {
-    fn clone(&self) -> Self {
-        Self::with_room(&self.0, self.0.capacity() - self.0.len())
-    }
-}
-
 impl From<Vec<u32>> for TokenHistory {
     /// `tokens`, with no room beyond them.
     fn from(tokens: Vec<u32>) -> Self {
-        Self(tokens)
+        Self::within(&tokens, Bound::new(tokens.len()))
     }
 }
 
@@ -424,6 +587,19 @@ impl std::ops::Deref for TokenHistory {
 impl PartialEq<Vec<u32>> for TokenHistory {
     fn eq(&self, other: &Vec<u32>) -> bool {
         self.0 == *other
+    }
+}
+
+/// Serialized as the sequence of its tokens.
+impl Serialize for TokenHistory {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TokenHistory {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<u32>::deserialize(deserializer).map(Self::from)
     }
 }
 
@@ -544,10 +720,16 @@ pub struct Request {
     /// does, and that is exactly the two-sources-for-one-quantity shape this path's defects have all had.
     #[serde(default)]
     pub kv_extent: Option<crate::kv::KvExtent>,
+
+    /// ⭐ THE MOST THIS REQUEST EVER HOLDS ([`TokenBound`]), minted with it
+    /// ([`TokenWindow::bound`]). Its histories take their room from it when it is made, and every
+    /// store sized per request reads it.
+    pub token_bound: TokenBound,
 }
 
 impl Request {
-    /// Create a new `Request` with the given core fields.
+    /// Create a new `Request` with the given core fields, bounded by `token_bound`: its
+    /// histories take their room here, once.
     ///
     /// Initializes all mutable counters to their default state.
     #[allow(clippy::too_many_arguments)]
@@ -559,13 +741,11 @@ impl Request {
         client_index: u32,
         priority: i32,
         cache_salt: Option<String>,
+        token_bound: TokenBound,
     ) -> Self {
         let num_prompt_tokens = prompt_token_ids.len() as u32;
         let max_tokens = sampling_params.max_tokens.unwrap_or(u32::MAX);
-        // Room for every token it can generate, taken now rather than one step at a time: the
-        // bound its sampling states (none when it states none).
-        let room = sampling_params.max_tokens.map_or(0, |max| max as usize);
-        let all_token_ids = TokenHistory::with_room(&prompt_token_ids, room);
+        let all_token_ids = TokenHistory::within(&prompt_token_ids, token_bound.tokens());
 
         Self {
             request_id,
@@ -577,7 +757,7 @@ impl Request {
             max_tokens,
             all_token_ids,
             prompt_token_ids,
-            output_token_ids: TokenHistory::with_room(&[], room),
+            output_token_ids: TokenHistory::within(&[], token_bound.outputs()),
             spec_token_ids: Vec::new(),
             num_computed_tokens: 0,
             num_prompt_tokens,
@@ -594,6 +774,7 @@ impl Request {
             volatile: false,
             cache_breakpoints: Vec::new(),
             kv_extent: None,
+            token_bound,
         }
     }
 
@@ -697,7 +878,17 @@ mod tests {
             0,
             priority,
             None,
+            window().bound(3, None, false),
         )
+    }
+
+    fn block16() -> KvBlockTokens {
+        KvBlockTokens::new(16).expect("a test block size is nonzero")
+    }
+
+    /// A 4096-token window at 16 tokens a block, with no lookahead.
+    fn window() -> TokenWindow {
+        TokenWindow::new(4096, 0, block16())
     }
 
     // -- RequestStatus tests --
@@ -795,7 +986,7 @@ mod tests {
     }
 
     /// A copy of a request (the scheduler's running copy) holds the room its request took: every
-    /// token it can generate lands without the copy's history growing.
+    /// token it can generate lands in the copy's history where it lies.
     #[test]
     fn a_cloned_request_keeps_its_room() {
         let params = SamplingParams {
@@ -810,6 +1001,7 @@ mod tests {
             0,
             0,
             None,
+            window().bound(3, Some(64), false),
         );
         let mut copy = req.clone();
         let all = copy.all_token_ids.0.as_ptr();
@@ -820,6 +1012,42 @@ mod tests {
         assert_eq!(copy.all_token_ids.0.as_ptr(), all);
         assert_eq!(copy.output_token_ids.0.as_ptr(), out);
         assert_eq!(copy.num_tokens(), 67);
+    }
+
+    /// A request's bound stops at the window: a request that states no `max_tokens` holds up to
+    /// `max_model_len` tokens, and a sealed one pads to its block within that.
+    #[test]
+    fn a_request_is_bounded_by_its_max_tokens_its_seal_and_the_window() {
+        let block = block16();
+        let capped = window().bound(10, Some(5), false);
+        assert_eq!(
+            (capped.tokens(), capped.outputs()),
+            (Bound::new(15), Bound::new(5))
+        );
+        let sealed = window().bound(10, Some(5), true);
+        assert_eq!(sealed.tokens(), Bound::new(30));
+        let open = TokenWindow::new(4096, 2, block).bound(10, None, false);
+        assert_eq!(open.tokens(), Bound::new(4096));
+        assert_eq!(open.kv_blocks(block), Bound::new(4101_usize.div_ceil(16)));
+        // Two drafts, two steps in flight: the step behind the one that samples output 2 feeds
+        // positions up to 14 and allocates two slots past them, 17 slots in all.
+        let drafting = TokenWindow::new(4096, 2, block).bound(10, Some(2), false);
+        assert_eq!(drafting.kv_blocks(block), Bound::new(2));
+        assert_eq!(open.sampled(), Bound::new(4086 + 2 + 1));
+        assert_eq!(open.history_blocks(block), Bound::new(4096 / 16));
+        // A shared write slot's steps reach the window, its own history and samples do not.
+        let shared = window()
+            .addressed(crate::KvAddressing::OneSharedWriteSlot)
+            .bound(10, Some(5), false);
+        assert_eq!(shared.kv_blocks(block), Bound::new(4095_usize.div_ceil(16)));
+        assert_eq!(
+            (shared.sampled(), shared.history_blocks(block)),
+            (Bound::new(6), Bound::new(0))
+        );
+        let overlong = window().bound(5000, None, false);
+        assert_eq!(overlong.tokens(), Bound::new(5001));
+        assert_eq!(window().completion(10), 4086);
+        assert_eq!(window().rows().tokens(), Bound::new(4096));
     }
 
     #[test]

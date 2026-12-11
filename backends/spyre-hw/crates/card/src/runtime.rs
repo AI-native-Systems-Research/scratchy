@@ -1954,10 +1954,11 @@ impl ChunkWindow {
 }
 
 /// ⭐ A REGION'S CLIPPED WINDOWS, CUT ONCE PER SPAN — [`DevAddr::clip`]'s pieces, kept by the
-/// allocation and the span they were cut for. A step's sends and its readback name the same
-/// spans step after step (a bind's placement and a read's row are fixed for the session), and a
-/// DMA names its window by an owned descriptor, so the descriptors are cut the first time a span
-/// is sent and lent (a refcount) on every transfer after it. Keyed by the allocation itself
+/// allocation and the span they were cut for. A span starts at a baked placement's offset and
+/// runs the bind's length, which the step's baked shape states (its rung's walk and its width),
+/// so the spans are a finite set the steps of one shape repeat; a DMA names its window by an
+/// owned descriptor, so the descriptors are cut the first time a span is sent and lent (a
+/// refcount) on every transfer after it. Keyed by the allocation itself
 /// ([`DevAddr::identity`]), so a segment re-pointed at another region can never be handed the
 /// old region's windows.
 #[derive(Default)]

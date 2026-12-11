@@ -252,7 +252,7 @@ pub fn create_request_queue(policy: SchedulingPolicy) -> Box<dyn RequestQueue> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scratchy_core_common::SamplingParams;
+    use scratchy_core_common::{KvBlockTokens, SamplingParams, TokenWindow};
 
     fn make_request(id: RequestId, priority: i32, arrival: f64) -> Request {
         Request::new(
@@ -263,6 +263,7 @@ mod tests {
             0,
             priority,
             None,
+            TokenWindow::new(64, 0, KvBlockTokens::new(16).expect("16 > 0")).bound(3, None, false),
         )
     }
 

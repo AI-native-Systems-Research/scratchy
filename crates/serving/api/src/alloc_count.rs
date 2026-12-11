@@ -62,13 +62,27 @@ mod tests {
         EngineCoreOutputs, KvBlockTokens, Request, RequestId, SamplingParams,
     };
     use scratchy_core_config::{SchedulerConfig, SchedulerPolicy};
-    use scratchy_serving_engine::engine_core::{EngineCore, EngineCoreConfig};
+    use scratchy_serving_engine::engine_core::{EngineCore, EngineCoreConfig, HybridKvConfig};
     use scratchy_serving_engine::executor::NoopExecutor;
+    use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 
     /// The requests decoding side by side.
     const BATCH: usize = 8;
 
-    fn engine() -> EngineCore {
+    /// The steps that run the batch's prompts and fill the step's reused buffers once.
+    const WARMUP: usize = 4;
+
+    /// The prompt every request of the batch sends.
+    const PROMPT: u32 = 40;
+
+    /// A hybrid KV layout over the pool: a full group at 32 tokens a block and a sliding one of
+    /// a 32-token window at 16, so a request's blocks slide out of the window as it decodes.
+    fn hybrid() -> HybridKvConfig {
+        let block = |n| KvBlockTokens::new(n).expect("a block size > 0");
+        (1024, vec![(false, 0, block(32)), (true, 32, block(16))])
+    }
+
+    fn engine(enable_prefix_caching: bool, hybrid_kv: Option<HybridKvConfig>) -> EngineCore {
         let config = EngineCoreConfig {
             scheduler_config: SchedulerConfig {
                 max_num_batched_tokens: 8192,
@@ -89,8 +103,8 @@ mod tests {
             eos_token_ids: vec![],
             grammar_tokens: None,
             is_pooling: false,
-            enable_prefix_caching: false,
-            hybrid_kv: None,
+            enable_prefix_caching,
+            hybrid_kv,
         };
         let mut engine = EngineCore::new(config, Box::new(NoopExecutor::new(1024)));
         for _ in 0..BATCH {
@@ -98,7 +112,11 @@ mod tests {
                 max_tokens: Some(1000),
                 ..Default::default()
             };
-            let prompt = (0..10).collect();
+            let prompt = (0..PROMPT).collect();
+            let token_bound =
+                engine
+                    .token_window()
+                    .bound(PROMPT as usize, params.max_tokens, false);
             engine.add_request(Request::new(
                 RequestId::mint(),
                 prompt,
@@ -107,6 +125,7 @@ mod tests {
                 0,
                 0,
                 None,
+                token_bound,
             ));
         }
         engine
@@ -114,12 +133,11 @@ mod tests {
 
     /// A steady decode step's `finalize_step_into` writes its outputs over the ones the step
     /// before it handed out and got back — their list, and each request's token list (a request's
-    /// id is a `Copy` value, never a heap string) — and allocates nothing but its requests' own
-    /// growing histories, which double: on the steps where they do, every request of the batch
-    /// grows at once (#1269).
+    /// id is a `Copy` value, never a heap string) — and its requests' histories took their room at
+    /// admission, so it allocates nothing, on every step (#1269).
     #[test]
     fn a_decode_step_finalizes_into_the_outputs_handed_back() {
-        let mut engine = engine();
+        let mut engine = engine(false, None);
         let mut executor = engine.take_executor().expect("an executor");
         let mut outputs = EngineCoreOutputs::default();
         let mut step = |engine: &mut EngineCore, outputs: &mut EngineCoreOutputs| {
@@ -131,7 +149,7 @@ mod tests {
             })
         };
         // Through the prefill, into steady decode.
-        for _ in 0..4 {
+        for _ in 0..WARMUP {
             step(&mut engine, &mut outputs);
         }
         let steps: Vec<u64> = (0..64)
@@ -141,9 +159,55 @@ mod tests {
                 n
             })
             .collect();
-        assert_eq!(steps.iter().min(), Some(&0), "per step: {steps:?}");
-        for n in &steps {
-            assert_eq!(n % BATCH as u64, 0, "per step: {steps:?}");
+        assert!(steps.iter().all(|&n| n == 0), "per step: {steps:?}");
+    }
+
+    /// ⭐ A STEADY DECODE STEP ALLOCATES NOTHING, scheduled into the output the step before it
+    /// used and finalized into the outputs it handed back, on every step: the steps where the
+    /// batch's requests cross into a new KV block too, with prefix caching off and on, on one
+    /// full-attention group and on a hybrid layout whose sliding group frees the blocks that
+    /// leave its window and keeps the prompt's last window. Each store a step writes took its
+    /// room when the tracker was built or its request was admitted (#1269).
+    #[test]
+    fn a_decode_step_allocates_nothing_as_its_requests_cross_kv_blocks() {
+        // 40-token prompts: 80 steps past the warmup take each request's history from 44 tokens
+        // to 124, across blocks of 16 and of 32. On the hybrid layout the sliding group's blocks
+        // leave its window from the step its requests have computed 47 tokens on; the two below
+        // the prompt's reusable 32 are kept, the rest go back to the pool.
+        const STEPS: usize = 80;
+        let layouts = [("uniform", None), ("hybrid", Some(hybrid()))];
+        for (caching, (layout, hybrid_kv)) in [false, true]
+            .into_iter()
+            .flat_map(|caching| layouts.clone().map(|layout| (caching, layout)))
+        {
+            let mut engine = engine(caching, hybrid_kv);
+            let mut executor = engine.take_executor().expect("an executor");
+            let mut sched = SchedulerOutput::make_empty();
+            let mut outputs = EngineCoreOutputs::default();
+            let mut step = |engine: &mut EngineCore| {
+                let (scheduled, scheduling) = allocations(|| engine.schedule_next_into(&mut sched));
+                assert!(scheduled, "decoding");
+                let out = executor.execute_model(&sched).expect("the noop executes");
+                let (decoded, finalizing) = allocations(|| {
+                    (engine.finalize_step_into(&sched, &out, &mut outputs))
+                        .map(|outputs| outputs.outputs.len())
+                });
+                (decoded, scheduling + finalizing)
+            };
+            for _ in 0..WARMUP {
+                step(&mut engine);
+            }
+            let steps: Vec<u64> = (0..STEPS)
+                .map(|_| {
+                    let (decoded, n) = step(&mut engine);
+                    assert_eq!(decoded, Some(BATCH), "every request decodes a token");
+                    n
+                })
+                .collect();
+            assert!(
+                steps.iter().all(|&n| n == 0),
+                "{layout}, caching {caching}, per step: {steps:?}"
+            );
         }
     }
 }

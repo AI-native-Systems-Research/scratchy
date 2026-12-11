@@ -253,7 +253,11 @@ impl EngineCore {
         let kv_cache: Box<dyn scratchy_serving_scheduler::scheduler::core::KVCacheManagerOps> = {
             let mut tracker = if config.enable_prefix_caching {
                 info!("Prefix caching enabled");
-                SimpleBlockTracker::with_caching(config.num_gpu_blocks, config.block_size)
+                SimpleBlockTracker::with_caching(
+                    crate::core_client::STEPS_IN_FLIGHT,
+                    config.num_gpu_blocks,
+                    config.block_size,
+                )
             } else {
                 SimpleBlockTracker::new(config.num_gpu_blocks, config.block_size)
             };
@@ -498,6 +502,12 @@ impl EngineCore {
     /// The most sequences the scheduler runs in one step.
     pub fn max_num_seqs(&self) -> usize {
         self.scheduler.max_num_running_reqs()
+    }
+
+    /// The window the scheduler serves every request in: what each request's bound is minted
+    /// from before it is added ([`scratchy_core_common::TokenWindow::bound`]).
+    pub fn token_window(&self) -> scratchy_core_common::TokenWindow {
+        self.scheduler.token_window()
     }
 
     /// Finish all requests with the given status.
@@ -1438,13 +1448,29 @@ mod tests {
         }
     }
 
+    /// The bound of any request the tests' engines serve: a window past each of theirs, filled,
+    /// with lookahead for any of their drafts.
+    fn any_request() -> scratchy_core_common::TokenBound {
+        let block = KvBlockTokens::new(16).expect("a test block size is nonzero");
+        scratchy_core_common::TokenWindow::new(1 << 15, 8, block).rows()
+    }
+
+    /// A request over `prompt_token_ids` under `params`, bounded by [`any_request`].
+    fn test_request(id: RequestId, prompt_token_ids: Vec<u32>, params: SamplingParams) -> Request {
+        Request::new(id, prompt_token_ids, params, 0.0, 0, 0, None, any_request())
+    }
+
     fn make_request(id: &str, num_tokens: usize) -> Request {
-        let prompt_token_ids: Vec<u32> = (0..num_tokens as u32).collect();
+        make_request_over(id, (0..num_tokens as u32).collect())
+    }
+
+    /// A request over `prompt_token_ids` that stops at 16 outputs.
+    fn make_request_over(id: &str, prompt_token_ids: Vec<u32>) -> Request {
         let params = SamplingParams {
             max_tokens: Some(16),
             ..Default::default()
         };
-        Request::new(rid(id), prompt_token_ids, params, 0.0, 0, 0, None)
+        test_request(rid(id), prompt_token_ids, params)
     }
 
     #[test]
@@ -1667,7 +1693,7 @@ mod tests {
             max_tokens: Some(3),
             ..Default::default()
         };
-        let req = Request::new(rid("req-1"), vec![1, 2, 3], params, 0.0, 0, 0, None);
+        let req = test_request(rid("req-1"), vec![1, 2, 3], params);
         engine.add_request(req);
         assert_eq!(engine.num_unfinished_requests(), 1);
 
@@ -1703,7 +1729,7 @@ mod tests {
             max_tokens: Some(100),
             ..Default::default()
         };
-        let req = Request::new(rid("req-1"), vec![10, 20], params, 0.0, 0, 0, None);
+        let req = test_request(rid("req-1"), vec![10, 20], params);
         engine.add_request(req);
 
         // Step — the first generated token should be 1000 (EOS).
@@ -1736,7 +1762,7 @@ mod tests {
                 max_tokens: Some(max_tokens),
                 ..Default::default()
             };
-            let req = Request::new(rid("req-1"), vec![10, 20], params, 0.0, 0, 0, None);
+            let req = test_request(rid("req-1"), vec![10, 20], params);
             engine.add_request(req);
             let scheduler_output = engine.scheduler.schedule();
             let model_output = ModelRunnerOutput {
@@ -1775,7 +1801,7 @@ mod tests {
             stop_token_ids: vec![1000],
             ..Default::default()
         };
-        let req = Request::new(rid("req-1"), vec![10, 20], params, 0.0, 0, 0, None);
+        let req = test_request(rid("req-1"), vec![10, 20], params);
         engine.add_request(req);
 
         let (outputs, _) = engine.step().unwrap().into_tuple();
@@ -1804,7 +1830,7 @@ mod tests {
             ignore_eos: true,
             ..Default::default()
         };
-        let req = Request::new(rid("req-1"), vec![10, 20], params, 0.0, 0, 0, None);
+        let req = test_request(rid("req-1"), vec![10, 20], params);
         engine.add_request(req);
 
         // Step — even though token 1000 (EOS) is generated, it shouldn't stop.
@@ -1840,7 +1866,7 @@ mod tests {
             max_tokens: Some(100),
             ..Default::default()
         };
-        let req = Request::new(rid("req-1"), vec![100, 200], params, 0.0, 0, 0, None);
+        let req = test_request(rid("req-1"), vec![100, 200], params);
         engine.add_request(req);
 
         // Step until the request finishes. NoopExecutor generates 1000, 1001,
@@ -2005,7 +2031,7 @@ mod tests {
             ..Default::default()
         };
         let prompt: Vec<u32> = (1..=40).collect();
-        engine.add_request(Request::new("a".into(), prompt, greedy, 0.0, 0, 0, None));
+        engine.add_request(test_request("a".into(), prompt, greedy));
         let steps: Vec<(usize, bool, bool, bool)> = (0..3)
             .map(|_| {
                 let step = engine.schedule_next().expect("a chunk");
@@ -2059,7 +2085,7 @@ mod tests {
             ..Default::default()
         };
         let request = |id: &str, params: &SamplingParams| {
-            Request::new(rid(id), vec![1, 2, 3, 4], params.clone(), 0.0, 0, 0, None)
+            test_request(rid(id), vec![1, 2, 3, 4], params.clone())
         };
         // The prompt step of request "a", finalized with the drafts its head made.
         let prompt = |engine: &mut EngineCore, executor: &mut Box<dyn Executor>, a: Request| {
@@ -2172,7 +2198,7 @@ mod tests {
             max_tokens: Some(50),
             ..Default::default()
         };
-        let req = Request::new(rid("spec-1"), prompt, params, 0.0, 0, 0, None);
+        let req = test_request(rid("spec-1"), prompt, params);
         engine.add_request(req);
 
         // First step: prefill + generate first token.
@@ -2203,7 +2229,7 @@ mod tests {
             max_tokens: Some(50),
             ..Default::default()
         };
-        let req = Request::new(rid("spec-2"), prompt, params, 0.0, 0, 0, None);
+        let req = test_request(rid("spec-2"), prompt, params);
         engine.add_request(req);
 
         // Step 1: prefill.
@@ -2332,7 +2358,7 @@ mod tests {
             max_tokens: Some(1),
             ..Default::default()
         };
-        let mut req = Request::new(rid("pool-1"), vec![1, 2, 3], params, 0.0, 0, 0, None);
+        let mut req = test_request(rid("pool-1"), vec![1, 2, 3], params);
         req.is_pooling = true;
         engine.add_request(req);
 
@@ -2394,7 +2420,7 @@ mod tests {
             max_tokens: Some(1),
             ..Default::default()
         };
-        let mut req = Request::new(rid("mv-1"), vec![1, 2, 3], params, 0.0, 0, 0, None);
+        let mut req = test_request(rid("mv-1"), vec![1, 2, 3], params);
         req.is_pooling = true;
         engine.add_request(req);
 
@@ -2453,7 +2479,7 @@ mod tests {
             max_tokens: Some(1),
             ..Default::default()
         };
-        let mut req = Request::new(rid("pool-2"), vec![1, 2], params, 0.0, 0, 0, None);
+        let mut req = test_request(rid("pool-2"), vec![1, 2], params);
         req.is_pooling = true;
         engine.add_request(req);
 
@@ -2544,7 +2570,7 @@ mod tests {
             ..Default::default()
         };
         // 2-token prompt → after first decode step, total = 3 tokens (not block-aligned).
-        let mut req = Request::new(rid("sealed-1"), vec![10, 20], params, 0.0, 0, 0, None);
+        let mut req = test_request(rid("sealed-1"), vec![10, 20], params);
         req.seal = true;
         engine.add_request(req);
 
@@ -2585,7 +2611,7 @@ mod tests {
         };
         // 3-token prompt → first decode = 4 tokens (block-aligned!).
         // EOS at position 4 means it finishes immediately after padding.
-        let mut req = Request::new(rid("sealed-2"), vec![10, 20, 30], params, 0.0, 0, 0, None);
+        let mut req = test_request(rid("sealed-2"), vec![10, 20, 30], params);
         req.seal = true;
         engine.add_request(req);
 
@@ -2648,7 +2674,7 @@ mod tests {
             seal: true,
             ..Default::default()
         };
-        let mut req = Request::new(rid("sealed-3"), vec![10, 20], params, 0.0, 0, 0, None);
+        let mut req = test_request(rid("sealed-3"), vec![10, 20], params);
         req.seal = true;
         engine.add_request(req);
 
@@ -2691,7 +2717,7 @@ mod tests {
             seal: true,
             ..Default::default()
         };
-        let mut req = Request::new(rid("s1"), vec![10], params, 0.0, 0, 0, None);
+        let mut req = test_request(rid("s1"), vec![10], params);
         req.seal = true;
         engine.add_request(req);
 
@@ -2730,7 +2756,7 @@ mod tests {
             max_tokens: Some(100),
             ..Default::default()
         };
-        let req = Request::new(rid("normal-1"), vec![10, 20], params, 0.0, 0, 0, None);
+        let req = test_request(rid("normal-1"), vec![10, 20], params);
         engine.add_request(req);
 
         let (outputs, _) = engine.step().unwrap().into_tuple();
@@ -2938,10 +2964,7 @@ mod tests {
             Box::new(FailingFillsExecutor(NoopExecutor::new(1024), seen.clone())),
         );
         let prompt = |id: &str, seed: u32| {
-            let mut r = make_request(id, 600);
-            r.prompt_token_ids = (0..600).map(|t| seed * 10_000 + t).collect();
-            r.all_token_ids = r.prompt_token_ids.clone().into();
-            r
+            make_request_over(id, (0..600).map(|t| seed * 10_000 + t).collect())
         };
         let running = |engine: &EngineCore, id: &str| {
             (engine.scheduler.get_request(rid(id))).is_some_and(|r| !r.status.is_finished())

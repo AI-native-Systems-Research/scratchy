@@ -138,7 +138,7 @@ impl SpyreWorker {
             #[cfg(feature = "spyre-hw")]
             decode_scratch: Default::default(),
             exit: Default::default(),
-            input_batch: scratchy_serving_engine::input_batch::InputBatch::new(),
+            input_batch: scratchy_serving_engine::input_batch::InputBatch::new(block_tokens()),
             declared_context: None,
             // Matches the CLI's own `--gpu-memory-utilization` default; `declare_workload` overwrites
             // it with what the run actually asked for.
@@ -169,6 +169,17 @@ impl SpyreWorker {
     pub fn resolved_dtype_elem_bytes(&self) -> usize {
         4
     }
+}
+
+/// The tokens one KV block holds: the page the forward's attention walks
+/// (`paged_step::SchedulerBlockTokens::REFERENCE`, its kernels' `BLOCK_SIZE`), the one constant the
+/// bake sized the pools by. The typed conversion of that constant — NOT a mint: `REFERENCE` is
+/// nonzero by its own `const` construction, and widening a `NonZeroU32` to the engine's block-size
+/// type is lossless and total, so no `usize` is ever classified here.
+const fn block_tokens() -> scratchy_core_common::KvBlockTokens {
+    scratchy_core_common::KvBlockTokens::from_nonzero_u32(
+        scratchy_target_spyre::paged_step::SchedulerBlockTokens::REFERENCE.nz(),
+    )
 }
 
 /// Spyre / KTIR backend factory. Registered with `inventory::submit!` so the
@@ -202,12 +213,7 @@ impl scratchy_serving_engine::worker_factory::WorkerFactory for SpyreWorkerFacto
     /// walks (`paged_step::SchedulerBlockTokens::REFERENCE.get()`, its kernels' `BLOCK_SIZE`), the one constant the bake sized
     /// the pools by.
     fn required_block_size(&self) -> Option<scratchy_core_common::KvBlockTokens> {
-        // The typed conversion of the bake's own block constant — NOT a mint: `REFERENCE` is
-        // nonzero by its own `const` construction, and widening a `NonZeroU32` to the engine's
-        // block-size type is lossless and total, so no `usize` is ever classified here.
-        Some(scratchy_core_common::KvBlockTokens::from_nonzero_u32(
-            scratchy_target_spyre::paged_step::SchedulerBlockTokens::REFERENCE.nz(),
-        ))
+        Some(block_tokens())
     }
 
     fn create(

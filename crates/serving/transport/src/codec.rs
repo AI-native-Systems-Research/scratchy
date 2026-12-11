@@ -141,8 +141,14 @@ mod tests {
     use super::*;
     use scratchy_core_common::{
         EngineCoreEvent, EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs,
-        EngineCoreRequest, FinishReason, SamplingParams, StopReason,
+        EngineCoreRequest, FinishReason, KvBlockTokens, SamplingParams, StopReason, TokenBound,
+        TokenWindow,
     };
+
+    /// A request's bound in a 4096-token window: what the codec carries, whatever its value.
+    fn bound() -> TokenBound {
+        TokenWindow::new(4096, 0, KvBlockTokens::new(16).expect("16 > 0")).bound(8, None, false)
+    }
 
     #[test]
     fn test_roundtrip_engine_core_request() {
@@ -166,6 +172,7 @@ mod tests {
             seal: false,
             volatile: false,
             cache_breakpoints: Vec::new(),
+            token_bound: bound(),
         };
 
         let encoded = encode(&req).unwrap();
@@ -300,6 +307,7 @@ mod tests {
             seal: false,
             volatile: false,
             cache_breakpoints: Vec::new(),
+            token_bound: bound(),
         };
 
         let encoded = encode(&req).unwrap();
@@ -332,6 +340,7 @@ mod tests {
             seal: false,
             volatile: false,
             cache_breakpoints: Vec::new(),
+            token_bound: bound(),
         };
 
         let encoded = encode(&req).unwrap();

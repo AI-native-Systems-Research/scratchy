@@ -185,7 +185,7 @@ pub enum KvBackedBlocks {
 ///
 /// 🛑 **A REPORT IS A MEASUREMENT OF A PAST STEP, AND UNDER ASYNC SCHEDULING THE STEP BEING SCHEDULED IS
 /// NOT THE NEXT ONE.** The engine's async loop finalizes step `n-1`, then schedules step `n+1`, then waits
-/// for step `n`'s result (`gpu_in_flight < 2`, `crates/serving/api/src/engine.rs`). So the extent the
+/// for step `n`'s result (two `STEPS_IN_FLIGHT`, `crates/serving/engine/src/core_client.rs`). So the extent the
 /// allocator reads is one *finalized* step behind the step it is allocating for, and on a backend that
 /// appends every row at ONE shared slot each step, "one step behind" is "one slot short".
 ///

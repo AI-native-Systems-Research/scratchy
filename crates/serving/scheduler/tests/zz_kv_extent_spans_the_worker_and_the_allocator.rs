@@ -19,21 +19,31 @@
 //! slots (`52551252`). At a 256-token block that is 2 pages of tokens and 3 pages of slots.
 
 use scratchy_core_common::kv::{CacheableTokens, KvExtent, KvSlotSpan};
-use scratchy_core_common::{KvBlockTokens, Request, SamplingParams};
-use scratchy_serving_scheduler::scheduler::core::{KVCacheManagerOps, SimpleBlockTracker};
+use scratchy_core_common::{KvAddressing, KvBlockTokens, Request, SamplingParams, TokenWindow};
+use scratchy_serving_scheduler::scheduler::core::{
+    KVCacheManagerOps, SimpleBlockTracker, StepsInFlight,
+};
 
 const BLOCK: usize = 256;
+
+/// The engine's two steps in flight, stated by a test that builds the tracker alone.
+const IN_FLIGHT: StepsInFlight = StepsInFlight::behind(1);
+
+/// A caching tracker of 64 blocks of `BLOCK` tokens.
+fn caching_tracker() -> SimpleBlockTracker {
+    SimpleBlockTracker::with_caching(IN_FLIGHT, 64, KvBlockTokens::new(BLOCK).expect("BLOCK > 0"))
+}
 
 /// The tracker as a shared-write-slot pool declares it, with a step reach already set — the state every batched
 /// decode step allocates in.
 fn batched_tracker(step_reach: u32) -> SimpleBlockTracker {
-    let mut t = SimpleBlockTracker::with_caching(64, KvBlockTokens::new(BLOCK).expect("BLOCK > 0"))
-        .sharing_one_write_slot();
+    let mut t = caching_tracker().sharing_one_write_slot();
     t.set_step_reach(KvSlotSpan::new(step_reach));
     t
 }
 
 fn request_of(id: &str, tokens: usize, extent: Option<KvExtent>) -> Request {
+    let block = KvBlockTokens::new(BLOCK).expect("BLOCK > 0");
     let mut r = Request::new(
         id.into(),
         (0..tokens as u32).collect(),
@@ -45,16 +55,25 @@ fn request_of(id: &str, tokens: usize, extent: Option<KvExtent>) -> Request {
         0,
         0,
         None,
+        // An extent past a request's tokens is what a shared write slot reports, so these
+        // requests' bounds are a shared slot's.
+        TokenWindow::new(WINDOW, 0, block)
+            .addressed(KvAddressing::OneSharedWriteSlot)
+            .bound(tokens, Some(8), false),
     );
     r.kv_extent = extent;
     r
 }
 
+/// The window the requests are admitted to: a scheduler serving it bounds a request's tables by
+/// the whole pool of 64 blocks.
+const WINDOW: usize = 64 * BLOCK;
+
 /// A request whose keys span MORE slots than it has tokens gets blocks for the SLOTS, and hashes for
 /// the TOKEN-ADDRESSED PREFIX ONLY. Both from one `KvExtent`.
 #[test]
 fn a_hole_bearing_request_is_allocated_by_slots_and_cached_by_its_contiguous_prefix() {
-    let mut t = SimpleBlockTracker::with_caching(64, KvBlockTokens::new(BLOCK).expect("BLOCK > 0"));
+    let mut t = caching_tracker();
 
     // 450 tokens, but the batch's shared write slot pushed its history to 514 slots. Its first
     // contiguous run — the part where token `n` is at slot `n` — is the 450-token prompt.
@@ -91,7 +110,7 @@ fn a_hole_bearing_request_is_allocated_by_slots_and_cached_by_its_contiguous_pre
 /// exactly the arithmetic they always were. A regression here is a change to their behaviour.
 #[test]
 fn a_backend_that_reports_nothing_is_allocated_and_cached_by_its_token_count() {
-    let mut t = SimpleBlockTracker::with_caching(64, KvBlockTokens::new(BLOCK).expect("BLOCK > 0"));
+    let mut t = caching_tracker();
     let req = request_of("plain", 450, None);
 
     let blocks = t.allocate_slots(&req, 450, 0, &[]).expect("plenty");
@@ -110,7 +129,7 @@ fn a_backend_that_reports_nothing_is_allocated_and_cached_by_its_token_count() {
 /// prefix may ever become a cache hit, however many slots the request occupies.
 #[test]
 fn no_block_past_the_cacheable_prefix_can_ever_be_hit() {
-    let mut t = SimpleBlockTracker::with_caching(64, KvBlockTokens::new(BLOCK).expect("BLOCK > 0"));
+    let mut t = caching_tracker();
 
     // 600 tokens; the hole starts at 300, so only ONE full block (0..256) is token-addressed even
     // though the request holds 3 pages of keys.
@@ -149,8 +168,7 @@ fn a_shallow_request_under_a_deep_step_reach_holds_blocks_for_the_reach() {
     // ⛔ `sharing_one_write_slot()` IS THE POINT: the tracker used to infer this from `set_kv_pool_reach`
     // having been called, and this very test reproduced the card's failure on the host when that inference
     // was removed — `[step-reach] asked=798 applied=0`. The capability is DECLARED now.
-    let mut t = SimpleBlockTracker::with_caching(64, KvBlockTokens::new(BLOCK).expect("BLOCK > 0"))
-        .sharing_one_write_slot();
+    let mut t = caching_tracker().sharing_one_write_slot();
     t.set_kv_pool_reach(KvSlotSpan::new(697));
     t.set_step_reach(KvSlotSpan::new(798));
 
@@ -183,8 +201,7 @@ fn a_shallow_request_under_a_deep_step_reach_holds_blocks_for_the_reach() {
     // ⛔ THE CONTROL, IN THE SAME TEST: a tracker that did NOT declare the capability must be untouched by
     // any reach. This is every token-addressed backend, and a regression here is a change to their
     // allocation.
-    let mut plain =
-        SimpleBlockTracker::with_caching(64, KvBlockTokens::new(BLOCK).expect("BLOCK > 0"));
+    let mut plain = caching_tracker();
     plain.set_kv_pool_reach(KvSlotSpan::new(697));
     plain.set_step_reach(KvSlotSpan::new(798));
     let same = request_of("shallow", 441, Some(extent));
@@ -205,7 +222,7 @@ fn a_shallow_request_under_a_deep_step_reach_holds_blocks_for_the_reach() {
 /// cannot map 769 slot(s) = 4 page(s): the host granted 3 block(s)
 /// ```
 /// Both are `k*256 + 1` slots against exactly `k` blocks. The engine's async loop finalizes step `n-1`,
-/// schedules step `n+1`, then waits for step `n` (`gpu_in_flight < 2`), so the extent the allocator reads
+/// schedules step `n+1`, then waits for step `n` (`STEPS_IN_FLIGHT`), so the extent the allocator reads
 /// describes the step BEFORE the one about to run — and a batched step advances the shared write slot by
 /// exactly one slot, which is one PAGE whenever it lands on a boundary.
 ///
@@ -283,8 +300,7 @@ fn an_extent_one_step_in_flight_is_allocated_for_the_slot_the_launch_will_write(
 
     // ⛔ AND THE TOKEN-ADDRESSED CONTROL: a token-addressed backend reports no extent at all, so
     // nothing here can reach them. A regression on this line is a change to their allocation.
-    let mut plain =
-        SimpleBlockTracker::with_caching(64, KvBlockTokens::new(BLOCK).expect("BLOCK > 0"));
+    let mut plain = caching_tracker();
     plain.set_step_reach(KvSlotSpan::new((current_end + 1) as u32));
     let mut fresh = request_of("plain-async", 300, None);
     fresh.num_output_placeholders = 1;
@@ -310,8 +326,7 @@ fn an_extent_one_step_in_flight_is_allocated_for_the_slot_the_launch_will_write(
 /// `2 == ceil(441/256)` — the token-count answer, from the arm that had no reach in it.
 #[test]
 fn a_new_request_is_allocated_for_the_step_reach_before_any_pool_reach_exists() {
-    let mut t = SimpleBlockTracker::with_caching(64, KvBlockTokens::new(BLOCK).expect("BLOCK > 0"))
-        .sharing_one_write_slot();
+    let mut t = caching_tracker().sharing_one_write_slot();
     // NO `set_kv_pool_reach` — this is the state on every step up to the worker's first report.
     t.set_step_reach(KvSlotSpan::new(698));
 
@@ -328,8 +343,7 @@ fn a_new_request_is_allocated_for_the_step_reach_before_any_pool_reach_exists() 
     );
 
     // The control again: undeclared, so the reach is inert and this is the token-addressed answer.
-    let mut plain =
-        SimpleBlockTracker::with_caching(64, KvBlockTokens::new(BLOCK).expect("BLOCK > 0"));
+    let mut plain = caching_tracker();
     plain.set_step_reach(KvSlotSpan::new(698));
     let same = request_of("fresh", 441, None);
     assert_eq!(
