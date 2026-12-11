@@ -24,12 +24,6 @@
 //! span limit 256 MiB. fp16 everywhere → dataFormat_ "SEN169_FP16", wordLength 2,
 //! stickSize_ 64.
 
-// The SuperDSC struct fields mirror the DeepTools fixture JSON keys VERBATIM
-// (trailing-underscore / camelCase, e.g. `coreFoldProp_`, `numWkSlicesPerDim_`),
-// so the serde field name IS the JSON key. snake_case renaming would break the
-// wire format — silence the lint for the whole module.
-#![allow(non_snake_case)]
-
 pub use crate::ir::bridge::tiled_op_sdsc_op::matmul_opspec_off;
 // Re-exports: external crates reference these matmul-family functions directly through this
 // module's path (`scratchy-forward-compiler-macro`'s codegen: `superdsc::assemble_matmul`;
@@ -7478,7 +7472,7 @@ fn primary_compute_op<T: ktir_superdsc::collective::Tp>(
     e: &EmittedOp<T>,
 ) -> Option<(&Dsc, &ComputeOp)> {
     let dsc = e.dsc().dscs_.dsc();
-    let cop = dsc.computeOp_.first()?;
+    let cop = dsc.compute_op.first()?;
     Some((dsc, cop))
 }
 
@@ -7499,7 +7493,7 @@ fn print_fusion_candidates<T: ktir_superdsc::collective::Tp>(ops: &[EmittedOp<T>
             continue;
         };
         if !matches!(
-            a_cop.opFuncName.op(),
+            a_cop.op_func_name.op(),
             Some(
                 ktir_superdsc::superdsc_opspec::OpFunc::Matmul
                     | ktir_superdsc::superdsc_opspec::OpFunc::BatchMatmul
@@ -7537,10 +7531,10 @@ fn print_fusion_candidates<T: ktir_superdsc::collective::Tp>(ops: &[EmittedOp<T>
             "[fusion-scan] {:>3}. {} (matmul:{}) -> {} ({}:{}) shares '{shared}', in_place={in_place}",
             n,
             a.op_name,
-            a_cop.opFuncName,
+            a_cop.op_func_name,
             b.op_name,
-            b_cop.exUnit.as_str(),
-            b_cop.opFuncName,
+            b_cop.ex_unit.as_str(),
+            b_cop.op_func_name,
         );
         for extra in b_inputs.iter().filter(|&&x| x != shared) {
             // `labeledDs_`/`arg_bindings` are BOTH parallel to `op.args` (ldsIdx_ == position ==
@@ -7550,7 +7544,7 @@ fn print_fusion_candidates<T: ktir_superdsc::collective::Tp>(ops: &[EmittedOp<T>
             // matching by NAME (as opposed to by shared position) would silently find nothing.
             let idx = b.arg_bindings.iter().position(|ab| ab.buffer == *extra);
             let scale = idx
-                .and_then(|i| b_dsc.labeledDs_.get(i))
+                .and_then(|i| b_dsc.labeled_ds.get(i))
                 .map(|l| l.scale_.clone());
             eprintln!("[fusion-scan]      extra operand '{extra}' scale_={scale:?}");
         }
@@ -8940,13 +8934,13 @@ fn tiled_trips_alias<T: ktir_superdsc::collective::Tp>(e: &EmittedOp<T>) -> bool
         for node in trip.placed() {
             if node.component_ != Component::Hbm
                 || e.arg_bindings
-                    .get(node.ldsIdx_ as usize)
+                    .get(node.lds_idx as usize)
                     .is_some_and(|b| b.is_input)
             {
                 continue;
             }
             for a in node.per_core(trip.work) {
-                this_trip.insert((node.ldsIdx_, a));
+                this_trip.insert((node.lds_idx, a));
             }
         }
         seen_by_trip.push(this_trip);
@@ -9815,6 +9809,7 @@ pub fn lower_subtile_tape_to_superdsc<T: ktir_superdsc::collective::Tp, F: RopeF
 
 #[cfg(test)]
 mod tests {
+    use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulCounts;
     use scratchy_subtile::extent::Dims;
     // `KernelTag` names a WEIGHT-tile stick layout, which only the SuperDSC assemblers take — and
     // after the retarget those assemblers are reached from tests alone, so the import belongs here
@@ -10542,7 +10537,7 @@ mod tests {
         assert!(!j.contains("hbmStartAddress_") && !j.contains("lxBufferSize_"));
         assert!(!j.contains("stickRepl_") && !j.contains("unpadN_"));
         // exUnit is pt (sealed from OpFunc), and the fold factors agree.
-        assert_eq!(sdsc.dscs_["MatMul_0"].computeOp_[0].exUnit.as_str(), "pt");
+        assert_eq!(sdsc.dscs_["MatMul_0"].compute_op[0].ex_unit.as_str(), "pt");
         assert_eq!(sdsc.core_fold().factor_, 32);
         assert_eq!(sdsc.corelet_fold().factor_, 1);
     }
@@ -10602,7 +10597,7 @@ mod tests {
         // shape's layout, or produced a silently-wrong scale_ if the marker were dropped).
         let folds = SdscFoldSet::new(op.iter.cores_used());
         let sdsc = emit_sdsc("MatMul_0", &op, &folds, None).unwrap();
-        let labeled = &sdsc.dscs_["MatMul_0"].labeledDs_;
+        let labeled = &sdsc.dscs_["MatMul_0"].labeled_ds;
         let mask_lds = labeled
             .get(epi_idx)
             .expect("mask labeledDs_ entry (`Tensor<epi_idx>`)");
@@ -10678,7 +10673,7 @@ mod tests {
         });
         let folds = SdscFoldSet::new(op.iter.cores_used());
         let sdsc = emit_sdsc("MatMul_0", &op, &folds, None).unwrap();
-        let ops = &sdsc.dscs_["MatMul_0"].computeOp_;
+        let ops = &sdsc.dscs_["MatMul_0"].compute_op;
         assert_eq!(
             ops.len(),
             2,
@@ -10686,40 +10681,46 @@ mod tests {
         );
 
         // computeOp_[0]: the matmul itself, UNCHANGED — no trace of the mask operand.
-        assert_eq!(ops[0].opFuncName.to_string(), "batchmatmul");
+        assert_eq!(ops[0].op_func_name.to_string(), "batchmatmul");
         assert_eq!(
-            ops[0].inputLabeledDs[..],
+            ops[0].input_labeled_ds[..],
             [
                 ktir_superdsc::wire::LdsRef(0),
                 ktir_superdsc::wire::LdsRef(1)
             ]
         );
-        assert_eq!(ops[0].outputLabeledDs[..], [ktir_superdsc::wire::LdsRef(3)]);
+        assert_eq!(
+            ops[0].output_labeled_ds[..],
+            [ktir_superdsc::wire::LdsRef(3)]
+        );
 
         // computeOp_[1]: the epilogue, reading+writing the MATMUL'S OWN output in place, plus the
         // mask as its second input — exactly the golden's `biasadd` shape.
-        assert_eq!(ops[1].exUnit.as_str(), "sfp");
-        assert_eq!(ops[1].opFuncName.to_string(), "stridedadd");
+        assert_eq!(ops[1].ex_unit.as_str(), "sfp");
+        assert_eq!(ops[1].op_func_name.to_string(), "stridedadd");
         assert_eq!(
-            ops[1].inputLabeledDs[..],
+            ops[1].input_labeled_ds[..],
             [
                 ktir_superdsc::wire::LdsRef(3),
                 ktir_superdsc::wire::LdsRef(2)
             ]
         );
-        assert_eq!(ops[1].outputLabeledDs[..], [ktir_superdsc::wire::LdsRef(3)]);
+        assert_eq!(
+            ops[1].output_labeled_ds[..],
+            [ktir_superdsc::wire::LdsRef(3)]
+        );
 
         // The mask tensor still gets its OWN labeledDs_ entry (the on-card walk must address it), typed
         // OUTPUT to match `bmm.ddl`'s bias/resadd convention (same layout bucket as the real
         // output, not INPUT).
-        let labeled = &sdsc.dscs_["MatMul_0"].labeledDs_;
+        let labeled = &sdsc.dscs_["MatMul_0"].labeled_ds;
         assert_eq!(
             labeled.len(),
             4,
             "activation, kernel, mask, output: {labeled:?}"
         );
         let mask_lds = labeled.get(2).expect("mask labeledDs_ entry (`Tensor2`)");
-        assert_eq!(mask_lds.dsType_, Role::Output);
+        assert_eq!(mask_lds.ds_type, Role::Output);
     }
 
     #[test]
@@ -11528,10 +11529,12 @@ mod tests {
         // bmm 384×384×64 batch16 fits LX (576 KiB < 1.6 MiB) → time=1 EmittedOp.
         let emitted = assemble_matmul::<ktir_superdsc::collective::TpWorld<1>>(
             "MatMul_0",
-            384,
-            384,
-            64,
-            16,
+            MatmulCounts {
+                m: 384,
+                n: 384,
+                k: 64,
+                batch: 16,
+            },
             &rb("act", 384, 64),
             &Stk::<KernelTag>::kernel(64, 384, "wt"),
             &rb("out", 384, 384),
@@ -11557,7 +11560,7 @@ mod tests {
         // per-core stage dims = full / split.
         let dsc = &op.dscs_["MatMul_0"];
         assert_eq!(op.work.cores(), 32);
-        assert_eq!(dsc.computeOp_[0].exUnit.as_str(), "pt");
+        assert_eq!(dsc.compute_op[0].ex_unit.as_str(), "pt");
     }
 
     // dxp's bundle renderer: the dump's (`superdsc-dump`), which links deeptools-rs.
@@ -11571,10 +11574,12 @@ mod tests {
         // A time=1 EmittedOp routes through emit_bundle_mlir → the SAME flat body.
         let emitted = assemble_matmul::<ktir_superdsc::collective::TpWorld<1>>(
             "MatMul_0",
-            384,
-            384,
-            64,
-            16,
+            MatmulCounts {
+                m: 384,
+                n: 384,
+                k: 64,
+                batch: 16,
+            },
             &rb("act", 384, 64),
             &Stk::<KernelTag>::kernel(64, 384, "wt"),
             &rb("out", 384, 384),
@@ -11603,10 +11608,7 @@ mod tests {
         let (m, n, k, batch) = (64, 32768, 64, 16);
         let whole = assemble_matmul::<ktir_superdsc::collective::TpWorld<1>>(
             "matmul_o7",
-            m,
-            n,
-            k,
-            1,
+            MatmulCounts { m, n, k, batch: 1 },
             &rb("a", m, k),
             &Stk::<KernelTag>::kernel(k as usize, n as usize, "w"),
             &rb("o", m, n),
@@ -11621,13 +11623,17 @@ mod tests {
             ktir_superdsc::collective::TpWorld<1>,
         >(
             "matmul_o7",
-            ktir_superdsc::sdsc_abstract::MatM::of_token_rows(64),
-            ktir_superdsc::sdsc_abstract::MatN::of_out_features(16384),
-            ktir_superdsc::sdsc_abstract::MatK::of_in_features(2048),
+            MatmulDims {
+                m: ktir_superdsc::sdsc_abstract::MatM::of_token_rows(64),
+                n: ktir_superdsc::sdsc_abstract::MatN::of_out_features(16384),
+                k: ktir_superdsc::sdsc_abstract::MatK::of_in_features(2048),
+            },
             2,
-            &rb("a", 64, 2048),
-            &Stk::<KernelTag>::kernel(2048, 16384, "w"),
-            &rb("o", 64, 16384),
+            MatmulHandles {
+                a: &rb("a", 64, 2048),
+                w: &Stk::<KernelTag>::kernel(2048, 16384, "w"),
+                o: &rb("o", 64, 16384),
+            },
             &mut 0,
             None,
         )
@@ -11641,10 +11647,7 @@ mod tests {
         );
         let emitted = assemble_matmul::<ktir_superdsc::collective::TpWorld<1>>(
             "matmul_o7",
-            m,
-            n,
-            k,
-            batch,
+            MatmulCounts { m, n, k, batch },
             &rb("a", m, k),
             &Stk::<KernelTag>::kernel(k as usize, n as usize, "w"),
             &rb("o", m, n),
@@ -12416,6 +12419,7 @@ mod tests {
 mod fingerprint_tests {
     use super::*;
     use ktir_superdsc::emit::rb;
+    use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulCounts;
     use ktir_superdsc::sdsc_abstract::{KernelTag, Stk};
 
     /// ⭐ A BUNDLE IS ITS DESCRIPTORS. Two ops alike in every field the fingerprint hashed before —
@@ -12426,10 +12430,12 @@ mod fingerprint_tests {
         let at = |m: u32| {
             assemble_matmul::<ktir_superdsc::collective::TpWorld<1>>(
                 "MatMul_0",
-                m,
-                384,
-                64,
-                16,
+                MatmulCounts {
+                    m,
+                    n: 384,
+                    k: 64,
+                    batch: 16,
+                },
                 &rb("act", m, 64),
                 &Stk::<KernelTag>::kernel(64, 384, "wt"),
                 &rb("out", m, 384),

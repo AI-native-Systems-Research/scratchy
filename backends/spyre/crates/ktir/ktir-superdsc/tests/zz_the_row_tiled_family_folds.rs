@@ -481,7 +481,7 @@ fn a_column_chunked_pair_is_not_a_row_family() {
     ) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>> {
         let mut out = std::collections::BTreeMap::new();
         for n in op.dsc().placed() {
-            if n.nodeType_ != "allocate" {
+            if n.node_type != "allocate" {
                 continue;
             }
             let cores = n

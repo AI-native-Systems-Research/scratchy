@@ -328,7 +328,7 @@ fn index_run_base(
     op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
 ) -> Option<u64> {
     let node = op.dsc().placed().find(|n| {
-        n.nodeType_ == "allocate"
+        n.node_type == "allocate"
             && matches!(
                 n.indirection,
                 ktir_superdsc::wire::Indirection::Index { .. }

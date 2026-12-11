@@ -113,6 +113,7 @@
 //! INSTALL rather than a source checkout dies earlier, on a missing template.
 
 use ktir_superdsc::emit::EmittedOp;
+use ktir_superdsc::emit::RestickifyKt2d;
 use ktir_superdsc::emit::{assemble_restickify_kt_2d, try_assemble_transpose};
 use ktir_superdsc::superdsc_opspec::Role;
 use ktir_superdsc::wire::Dim;
@@ -145,7 +146,7 @@ fn output_stick(
         .expect("a relayout carries a SuperDSC descriptor");
     let body = dsc.dscs_.dsc();
     let out = body
-        .primaryDsInfo_
+        .primary_ds_info
         .get(&Role::Output)
         .expect("an OUTPUT layout");
     out.stick.dims().iter().map(|&(d, n)| (d.name(), n)).unzip()
@@ -255,14 +256,16 @@ fn the_restickify_door_carries_a_one_dim_output_stick_for_the_same_relayout() {
     let mut sid = -1i64;
     let op = assemble_restickify_kt_2d(
         "rk",
-        slots,
-        feats,
-        // TRUE handles for the whole buffers the mint bounds each tile's flat run against — here a
-        // `[64, 64]` pair, the exact tile.
-        &ktir_superdsc::emit::rb("k_nat", 64, 64),
-        DevOff::ZERO,
-        &ktir_superdsc::emit::rb("k_t", 64, 64),
-        DevOff::ZERO,
+        RestickifyKt2d {
+            slots,
+            feats,
+            // TRUE handles for the whole buffers the mint bounds each tile's flat run against — here a
+            // `[64, 64]` pair, the exact tile.
+            in_: &ktir_superdsc::emit::rb("k_nat", 64, 64),
+            in_off: DevOff::ZERO,
+            o: &ktir_superdsc::emit::rb("k_t", 64, 64),
+            out_off: DevOff::ZERO,
+        },
         &mut sid,
         None,
     )
@@ -332,17 +335,17 @@ fn the_rerouted_ktir_door_transposes_with_a_one_dim_output_stick_at_every_shape(
             .expect("a relayout carries a SuperDSC descriptor");
         let body = dsc.dscs_.dsc();
         let (inp, outp) = (
-            &body.primaryDsInfo_[&Role::Input],
-            &body.primaryDsInfo_[&Role::Output],
+            &body.primary_ds_info[&Role::Input],
+            &body.primary_ds_info[&Role::Output],
         );
         let (order, sizes) = output_stick(&op);
         println!(
             "REROUTED {label:16} [mb {mb}, out {out}]  work={:?}  \
              INPUT {:?} stick {:?}  OUTPUT {:?} stick {order:?} {sizes:?}",
             dsc.work,
-            inp.layoutDimOrder_,
+            inp.layout_dim_order,
             inp.stick.dims(),
-            outp.layoutDimOrder_,
+            outp.layout_dim_order,
         );
         assert_eq!(
             order.len(),
@@ -352,7 +355,7 @@ fn the_rerouted_ktir_door_transposes_with_a_one_dim_output_stick_at_every_shape(
              transpose door could not be translated at the default RCUDD1A arch",
         );
         assert_eq!(
-            (&inp.layoutDimOrder_[..], &outp.layoutDimOrder_[..]),
+            (&inp.layout_dim_order[..], &outp.layout_dim_order[..]),
             ([Dim::Y, Dim::Out].as_slice(), [Dim::Out, Dim::Y].as_slice()),
             "{label} [mb {mb}, out {out}]: the two roles' dim orders must be SWAPPED — that swap IS \
              the transposition",

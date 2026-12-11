@@ -5,6 +5,7 @@
 //! one tape group no matter where in their bundle they start.
 
 use ktir_superdsc::emit;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulCounts;
 use ktir_superdsc::sdsc_abstract::{KernelTag, Stk};
 use scratchy_target_spyre::lower_subtile_tape_to_superdsc as superdsc;
 use scratchy_target_spyre::superdsc_bake::Tape;
@@ -25,10 +26,12 @@ fn identical_matmuls_named(
         .map(|_| {
             superdsc::assemble_matmul(
                 name,
-                64,
-                64,
-                64,
-                1,
+                MatmulCounts {
+                    m: 64,
+                    n: 64,
+                    k: 64,
+                    batch: 1,
+                },
                 &emit::rb("rep_a", 64, 64),
                 &Stk::<KernelTag>::kernel(64_usize, 64_usize, "rep_w"),
                 &emit::rb("rep_o", 64, 64),

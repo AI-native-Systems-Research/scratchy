@@ -33,8 +33,6 @@
 //! The typed core does NOT derive `Serialize`. The wire structs in [`crate::wire`] do;
 //! [`emit_sdsc`](crate::emit::emit_sdsc) is the sole bridge.
 
-#![allow(non_snake_case)]
-
 use crate::superdsc_error::SuperDscError;
 use crate::wire::Dim;
 use crate::work_split::Splits;
@@ -2991,6 +2989,20 @@ pub struct TensorArg<const D: usize> {
     device_order: Option<DeviceOrder<D>>,
 }
 
+/// What a [`TensorArg`] is declared with — the fields [`TensorArg::new`] checks and stores: whether
+/// it is an input, its name and role, each dim's scale and iteration symbol, its layout and stick
+/// dim, and where it is allocated.
+pub struct TensorArgDecl<const D: usize> {
+    pub is_input: bool,
+    pub name: String,
+    pub role: Role,
+    pub scale: [Scale; D],
+    pub device_dims: [IterSym; D],
+    pub layout: [&'static str; D],
+    pub stick: &'static str,
+    pub allocation: Allocation,
+}
+
 impl<const D: usize> TensorArg<D> {
     /// The SOLE constructor (fields are private). Enforces the **MaterializedStick**
     /// invariant: `stick` MUST be one of `layout`, and its `scale` MUST be
@@ -2999,16 +3011,17 @@ impl<const D: usize> TensorArg<D> {
     /// "Incorrect chunk size in bytes"). Returns `Err` (a `cargo build` failure)
     /// otherwise — so a non-128-multiple LX chunk is unrepresentable, not a
     /// runtime crash.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        is_input: bool,
-        name: String,
-        role: Role,
-        scale: [Scale; D],
-        device_dims: [IterSym; D],
-        layout: [&'static str; D],
-        stick: &'static str,
-        allocation: Allocation,
+        TensorArgDecl {
+            is_input,
+            name,
+            role,
+            scale,
+            device_dims,
+            layout,
+            stick,
+            allocation,
+        }: TensorArgDecl<D>,
     ) -> Result<TensorArg<D>, SuperDscError> {
         let stick_idx = layout.iter().position(|&d| d == stick).ok_or_else(|| {
             SuperDscError(format!(
@@ -3053,16 +3066,16 @@ impl<const D: usize> TensorArg<D> {
         stick: &'static str,
         df: Df,
     ) -> Result<TensorArg<D>, SuperDscError> {
-        let index = TensorArg::new(
-            true,
+        let index = TensorArg::new(TensorArgDecl {
+            is_input: true,
             name,
-            Role::Index,
-            [Scale::Active; D],
+            role: Role::Index,
+            scale: [Scale::Active; D],
             device_dims,
             layout,
             stick,
-            Allocation::Hbm,
-        )?;
+            allocation: Allocation::Hbm,
+        })?;
         Ok(TensorArg { df, ..index })
     }
 
@@ -5804,16 +5817,16 @@ mod tests {
         .expect("a rank-3 plan");
         let row = |name: &str, scale: [Scale; 3], layout: [&'static str; 3]| {
             AnyTensorArg::R3(
-                TensorArg::<3>::new(
-                    true,
-                    name.to_string(),
-                    Role::Input,
+                TensorArg::<3>::new(TensorArgDecl {
+                    is_input: true,
+                    name: name.to_string(),
+                    role: Role::Input,
                     scale,
-                    plan3.iter_syms(layout),
+                    device_dims: plan3.iter_syms(layout),
                     layout,
-                    "out",
-                    Allocation::Hbm,
-                )
+                    stick: "out",
+                    allocation: Allocation::Hbm,
+                })
                 .expect("a legitimate broadcast row"),
             )
         };
@@ -5864,16 +5877,16 @@ mod tests {
         // prompt-mask-add form (`a_y_major_op_takes_one_spray_per_core`).
         let spray_layout = ["y", "mb", "out"];
         let spray = AnyTensorArg::R3(
-            TensorArg::<3>::new(
-                true,
-                "mask".to_string(),
-                Role::Input,
-                [Scale::RedNonStick, Scale::Active, Scale::Active],
-                plan3.iter_syms(spray_layout),
-                spray_layout,
-                "out",
-                Allocation::Hbm,
-            )
+            TensorArg::<3>::new(TensorArgDecl {
+                is_input: true,
+                name: "mask".to_string(),
+                role: Role::Input,
+                scale: [Scale::RedNonStick, Scale::Active, Scale::Active],
+                device_dims: plan3.iter_syms(spray_layout),
+                layout: spray_layout,
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
             .expect("the spray row builds")
             .with_device_order(["mb", "y", "out"])
             .expect("the canonical respelling is a permutation"),
@@ -5897,21 +5910,21 @@ mod tests {
         )
         .expect("a rank-4 plan");
         let layout4 = ["mb", "x", "y", "out"];
-        let phantom = TensorArg::<4>::new(
-            true,
-            "w".to_string(),
-            Role::Output,
-            [
+        let phantom = TensorArg::<4>::new(TensorArgDecl {
+            is_input: true,
+            name: "w".to_string(),
+            role: Role::Output,
+            scale: [
                 Scale::Active,
                 Scale::RedNonStick,
                 Scale::Active,
                 Scale::Active,
             ],
-            plan4.iter_syms(layout4),
-            layout4,
-            "out",
-            Allocation::Hbm,
-        )
+            device_dims: plan4.iter_syms(layout4),
+            layout: layout4,
+            stick: "out",
+            allocation: Allocation::Hbm,
+        })
         .expect("the arg builds — the gate is at the law, not the constructor")
         .with_device_order(["y", "out", "x", "mb"])
         .expect("the order is a permutation — the law refuses the COMBINATION");
@@ -5928,21 +5941,21 @@ mod tests {
         // The RANK-4 ROW REVERSAL, stick last — admitted by its card proof (#1439: granite-3.1-8b
         // 142/142 and gemma-4-12b 131/131, byte-identical to the per-slot copies).
         let reversal = AnyTensorArg::R4(
-            TensorArg::<4>::new(
-                true,
-                "reversal".to_string(),
-                Role::Input,
-                [
+            TensorArg::<4>::new(TensorArgDecl {
+                is_input: true,
+                name: "reversal".to_string(),
+                role: Role::Input,
+                scale: [
                     Scale::Active,
                     Scale::RedNonStick,
                     Scale::Active,
                     Scale::Active,
                 ],
-                plan4.iter_syms(layout4),
-                layout4,
-                "out",
-                Allocation::Hbm,
-            )
+                device_dims: plan4.iter_syms(layout4),
+                layout: layout4,
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
             .expect("the reversal row builds")
             .with_device_order(["y", "x", "mb", "out"])
             .expect("a permutation with the stick last"),
@@ -5956,21 +5969,21 @@ mod tests {
         // not assumption. It refuses until it arrives with its own card proof.
         let middle_layout = ["mb", "x", "y", "out"];
         let middle = AnyTensorArg::R4(
-            TensorArg::<4>::new(
-                true,
-                "middle".to_string(),
-                Role::Input,
-                [
+            TensorArg::<4>::new(TensorArgDecl {
+                is_input: true,
+                name: "middle".to_string(),
+                role: Role::Input,
+                scale: [
                     Scale::Active,
                     Scale::RedNonStick,
                     Scale::Active,
                     Scale::Active,
                 ],
-                plan4.iter_syms(middle_layout),
-                middle_layout,
-                "out",
-                Allocation::Hbm,
-            )
+                device_dims: plan4.iter_syms(middle_layout),
+                layout: middle_layout,
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
             .expect("the middle row builds")
             .with_device_order(["x", "y", "mb", "out"])
             .expect("a permutation with the stick unmoved"),
@@ -5986,16 +5999,16 @@ mod tests {
         );
         // And at the one choke point: the emission refuses the op that carries it, whatever
         // route built the arg.
-        let output = TensorArg::<4>::new(
-            false,
-            "expanded".to_string(),
-            Role::Output,
-            [Scale::Active; 4],
-            plan4.iter_syms(layout4),
-            layout4,
-            "out",
-            Allocation::Hbm,
-        )
+        let output = TensorArg::<4>::new(TensorArgDecl {
+            is_input: false,
+            name: "expanded".to_string(),
+            role: Role::Output,
+            scale: [Scale::Active; 4],
+            device_dims: plan4.iter_syms(layout4),
+            layout: layout4,
+            stick: "out",
+            allocation: Allocation::Hbm,
+        })
         .expect("the output builds");
         let op = OpSpec::new(
             OpFunc::Identity,

@@ -29,6 +29,7 @@
 use super::lower_ktir_to_superdsc::{Error, Region, elementwise, err, transpose};
 use super::{EmittedOp, In, PinRead};
 use crate::extent::Extent;
+use crate::ir::bridge::tiled_op_sdsc_op::OpDecl;
 use crate::ktir_node::Elementwise;
 use crate::placement::BundleLayout;
 use crate::sdsc_abstract::{BlockCols, KindTag, RowBlockedTag, RowCount, Stk};
@@ -545,10 +546,12 @@ pub(crate) fn moments_into<T: crate::collective::Tp, D: KindTag>(
     let ops = match split {
         Some(split) => split,
         None => vec![assemble_reduce_seeded(
-            name,
-            "exx2",
-            rows_e,
-            cols_e,
+            OpDecl {
+                op_name: name,
+                op_func: "exx2",
+                rows: rows_e,
+                cols: cols_e,
+            },
             x,
             &accum,
             sym_id_base,
@@ -578,10 +581,12 @@ pub(crate) fn pointwise_onto<
     layout: Option<&BundleLayout>,
 ) -> Written<T, Padded<A, Stk<O>>, SuperDscError> {
     let op = super::pw2(
-        name,
-        op_func,
-        rows,
-        cols,
+        OpDecl {
+            op_name: name,
+            op_func,
+            rows,
+            cols,
+        },
         src.swept(),
         other,
         &out,

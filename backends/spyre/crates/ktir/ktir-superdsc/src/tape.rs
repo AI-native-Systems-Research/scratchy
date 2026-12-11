@@ -132,7 +132,7 @@ impl TapeGroup {
     /// orders the longest group first.
     pub fn weight(&self, programs: &TapeShards) -> usize {
         self.trips(programs)
-            .map(|(_, op)| op.dscs_.dsc().scheduleTree_.len())
+            .map(|(_, op)| op.dscs_.dsc().schedule_tree.len())
             .sum()
     }
 }

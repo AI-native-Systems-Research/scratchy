@@ -398,17 +398,6 @@ impl Walk3<YAxis, MbAxis, InAxis> {
     }
 }
 
-impl Walk3<YAxis, InAxis, OutAxis> {
-    /// The per-batch 3-D KERNEL walk `[y, in, out]`, stick `out` — `y` carries the head,
-    /// striding one `in·out` block per batch (each head its OWN K/V; the whole difference
-    /// from [`Walk2::kernel_shared`]).
-    pub(crate) fn kernel_per_head() -> Self {
-        Walk3 {
-            _order: PhantomData,
-        }
-    }
-}
-
 impl Walk3<YAxis, MbAxis, OutAxis> {
     /// The batched bmm OUTPUT walk `[y, mb, out]` — batch outermost, same provenance as
     /// [`Walk3::input_head_outermost`] on the N stick: `y` one head plane (`mb·out`),

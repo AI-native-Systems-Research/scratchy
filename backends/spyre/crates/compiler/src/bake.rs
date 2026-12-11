@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use quote::quote;
-use scratchy_forward_compiler_frontend::classified::{OpKind, Program, WeightId};
+use scratchy_forward_compiler_frontend::classified::{OpKind, WeightId};
 use scratchy_forward_compiler_macro::config::ModelParams;
 use scratchy_forward_compiler_macro::fuf::{Fuf, FufInput, TileId};
 use scratchy_target_spyre::pool_pages::{
@@ -1172,6 +1172,7 @@ fn emit_superdsc_wiring(
         ),
     };
     let num_sources = u32l(gk.num_sources);
+    let num_source_count = proc_macro2::Literal::usize_unsuffixed(gk.num_sources as usize);
     let dp = u32l(decode_position);
     let mask = match gk.attn_mask {
         Some(m) => {
@@ -1533,7 +1534,7 @@ fn emit_superdsc_wiring(
             row_pads: const {
                 const PADS: &[::scratchy_target_spyre::wiring::RowPad] = &[#(#row_pad_toks),*];
                 ::core::assert!(
-                    PADS.len() == #num_sources as usize,
+                    PADS.len() == #num_source_count,
                     "the wiring's row pads are one per source: the emitted pad list is \
                      not the bake's source count"
                 );
@@ -2086,7 +2087,6 @@ struct Drained {
 /// 156 MB of distinct device code packs to single-digit MB. A launch group's token names its frame's
 /// ROW in the one `BakedImages` static; the card crate decompresses at the door that uploads it, so
 /// the card receives byte-identical bytes and nothing between here and there parses anything.
-#[cfg_attr(not(feature = "spyre-lower"), allow(unused_variables))]
 fn superdsc_bundle_tokens(model: &ModelParams) -> (proc_macro2::TokenStream, Drained) {
     // ⭐⭐⭐ WHAT IS INVENTORIED DEPENDS ON THE DEVICE, AND ONLY ON THE DEVICE.
     //
@@ -2167,30 +2167,7 @@ fn superdsc_bundle_tokens(model: &ModelParams) -> (proc_macro2::TokenStream, Dra
         &mut n_bytes,
     );
     let n_groups = alone_groups.total() + sharded_groups.total();
-    // ── THE BAKE BUDGET, PER MODEL AND PER WORLD (see `scratchy_target_spyre::superdsc_bake::
-    //    BakeBudget::world_verdict`) ──
-    //    Launch-group COUNT is the dxp floor's multiplication lever: the floor is total compile
-    //    cost ÷ the queue's width, so a ladder that doubles its rungs doubles the floor no
-    //    parallelism recovers. Checked at the drain — one `#[forward]` expansion, i.e. one
-    //    model's whole ladder — for each world on its own: its compute groups scaled per LAYER,
-    //    because the models in scope span the measured 25 groups/layer (granite-2b, 40 layers) to
-    //    73 (gemma-4-12b, 48), and its collectives' consume groups held to the world's own law,
-    //    which a wider world widens by construction. Card-only: on the emulator the drained
-    //    groups are one-per-op KTIR programs, a different unit this budget never sees.
-    #[cfg(feature = "spyre-lower")]
-    {
-        use scratchy_target_spyre::superdsc_bake::BakeBudget;
-        let layers = model.text.layers.get();
-        let verdicts = [
-            BakeBudget::world_verdict(&model.source_stem, layers, &alone_groups),
-            BakeBudget::world_verdict(&model.source_stem, layers, &sharded_groups),
-        ];
-        for verdict in verdicts {
-            if let Err(e) = verdict {
-                panic!("[spyre-superdsc] {e}");
-            }
-        }
-    }
+    bake_budget(model, &alone_groups, &sharded_groups);
     // The programs are `const` items and the placement tables `static`s; both precede the
     // `inventory::submit!`s that name them. The packed images are one more `static` of the same
     // kind: `__SDSC_IMAGES`, the one table every launch group's `BakedImage::Baked` names.
@@ -2212,8 +2189,9 @@ fn superdsc_bundle_tokens(model: &ModelParams) -> (proc_macro2::TokenStream, Dra
         ),
         None => pack_images(&[], &images),
     };
-    let preamble = crate::ktir_tokens::preamble();
-    out = quote! { #preamble #(#programs)* #(#tables)* #(#weights)* #images_static #out };
+    let body = quote! { #(#programs)* #(#tables)* #(#weights)* #images_static #out };
+    let preamble = crate::ktir_tokens::preamble(&body);
+    out = quote! { #preamble #body };
     let packed_note = if packed.frames > 0 {
         format!(
             " packed to {:.1} MB in {} zstd frame(s) against a {:.0} KB dictionary",
@@ -2238,6 +2216,49 @@ fn superdsc_bundle_tokens(model: &ModelParams) -> (proc_macro2::TokenStream, Dra
         n_bytes as f64 / 1048576.0,
     );
     (out, Drained { alone, sharded })
+}
+
+/// THE BAKE BUDGET, PER MODEL AND PER WORLD (see `scratchy_target_spyre::superdsc_bake::
+/// BakeBudget::world_verdict`). Launch-group COUNT is the dxp floor's multiplication lever: the
+/// floor is total compile cost ÷ the queue's width, so a ladder that doubles its rungs doubles the
+/// floor no parallelism recovers. Checked at the drain — one `#[forward]` expansion, i.e. one
+/// model's whole ladder — for each world on its own: its compute groups scaled per LAYER, because
+/// the models in scope span the measured 25 groups/layer (granite-2b, 40 layers) to 73
+/// (gemma-4-12b, 48), and its collectives' consume groups held to the world's own law, which a
+/// wider world widens by construction. Card-only: on the emulator the drained groups are
+/// one-per-op KTIR programs, a different unit this budget never sees.
+#[cfg(feature = "spyre-lower")]
+fn bake_budget<A, S>(
+    model: &ModelParams,
+    alone: &scratchy_target_spyre::superdsc_bake::WorldGroups<A>,
+    sharded: &scratchy_target_spyre::superdsc_bake::WorldGroups<S>,
+) where
+    A: scratchy_target_spyre::bundle_code::collective::Tp,
+    S: scratchy_target_spyre::bundle_code::collective::Tp,
+{
+    use scratchy_target_spyre::superdsc_bake::BakeBudget;
+    let layers = model.text.layers.get();
+    let verdicts = [
+        BakeBudget::world_verdict(&model.source_stem, layers, alone),
+        BakeBudget::world_verdict(&model.source_stem, layers, sharded),
+    ];
+    for verdict in verdicts {
+        if let Err(e) = verdict {
+            panic!("[spyre-superdsc] {e}");
+        }
+    }
+}
+
+/// A build that lowers no card rung holds no bake budget.
+#[cfg(not(feature = "spyre-lower"))]
+fn bake_budget<A, S>(
+    _: &ModelParams,
+    _: &scratchy_target_spyre::superdsc_bake::WorldGroups<A>,
+    _: &scratchy_target_spyre::superdsc_bake::WorldGroups<S>,
+) where
+    A: scratchy_target_spyre::bundle_code::collective::Tp,
+    S: scratchy_target_spyre::bundle_code::collective::Tp,
+{
 }
 
 /// Render one world's drained bundles as `inventory` registrations — each `BundleCode::<'static, W>`
@@ -4073,27 +4094,26 @@ fn baked_pool_tokens(pool: BakedPool) -> proc_macro2::TokenStream {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-// `program` and `ktir_bundle_out` are only
-// read inside the spyre cfg block below; without that feature the
-// function still lowers + reports stats but consumes none of them.
+/// The model's bake at its decode point's `decode_bounds`: `cx.facts` is the one source of the
+/// attention geometry and scale it lowers by, resolved once below, never re-read from a config or
+/// a bound. `ktir_bundle_out` receives the embedded `pub const KTIR_BUNDLE` token stream
+/// (spliced into the per-model module). `cx.dump_dir` is where the bake writes each bundle's dxp
+/// input, when the build asked (`superdsc-dump`).
 pub(crate) fn dump_wavefront_mega(
-    program: &Program,
-    model: &ModelParams,
-    // The model's facts (#1083): the one source of the attention geometry and scale this
-    // bake lowers by — resolved once below, never re-read from a config or a bound.
-    facts: &scratchy_ir::model_facts::ModelFacts,
-    fuf: &Fuf,
-    inferred: &scratchy_forward_compiler_macro::shape::Inferred,
+    cx: &scratchy_forward_compiler_macro::target::BakeCx<'_>,
     decode_bounds: &BTreeMap<String, u64>,
-    // Out: under `-Fspyre` the embedded `pub const KTIR_BUNDLE` token stream
-    // (spliced into the per-model module); empty under every other target.
     ktir_bundle_out: &mut proc_macro2::TokenStream,
-    // Where the bake writes each bundle's dxp input, when the build asked (`superdsc-dump`): the
-    // build script's own output directory, passed down from `compile_carrier`'s caller.
-    dump_dir: Option<&std::path::Path>,
 ) {
     use scratchy_forward_compiler_macro::to_wavefront;
+    let scratchy_forward_compiler_macro::target::BakeCx {
+        program,
+        model,
+        facts,
+        fuf,
+        inferred,
+        dump_dir,
+        ..
+    } = *cx;
     let stem = model.source_stem.as_str();
     let dump = match dump_dir {
         Some(d) => scratchy_target_spyre::lower_subtile_tape_to_superdsc::DumpRoot::under(d),
@@ -4243,7 +4263,6 @@ pub(crate) fn dump_wavefront_mega(
         // `Fn` and runs twice (decode, prefill), and only the decode walk's
         // wiring is kept (both agree on every field below — the prefill bundle
         // differs only in row count, which is not a term here).
-        #[allow(clippy::type_complexity)]
         let wiring_tokens: std::cell::RefCell<WiringCells> = std::cell::RefCell::new(WiringCells {
             decode: None,
             prefill: None,

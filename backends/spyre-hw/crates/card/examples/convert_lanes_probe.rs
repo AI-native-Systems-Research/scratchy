@@ -26,6 +26,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use ktir_superdsc::collective::TpWorld;
 use ktir_superdsc::emit::EmittedOp;
 use ktir_superdsc::extent::Extent;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::OpDecl;
 use ktir_superdsc::place::{PlaceId, act_name};
 use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 use ktir_superdsc::superdsc_opspec::Df;
@@ -78,17 +79,19 @@ fn layout(tensors: &[Tensor]) -> BundleLayout {
 
 /// One convert `op_func` from `src` to `dst`, at the pattern's extents.
 fn convert(
-    op_func: &str,
+    op_func: &'static str,
     src: &Tensor,
     dst: &Tensor,
     sym: &mut i64,
     l: &BundleLayout,
 ) -> Result<EmittedOp<W1>> {
     ktir_superdsc::emit::assemble_convert::<W1>(
-        &format!("{op_func}_t{}", dst.tid),
-        op_func,
-        Extent::lit(ROWS),
-        Extent::lit(COLS),
+        OpDecl {
+            op_name: &format!("{op_func}_t{}", dst.tid),
+            op_func,
+            rows: Extent::lit(ROWS),
+            cols: Extent::lit(COLS),
+        },
         &ktir_superdsc::emit::rb_df(&act_name(src.tid), ROWS, COLS, src.df),
         &ktir_superdsc::emit::rb_df(&act_name(dst.tid), ROWS, COLS, dst.df),
         sym,
