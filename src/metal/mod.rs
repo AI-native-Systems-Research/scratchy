@@ -71,7 +71,12 @@ fn load(site: &Site) -> Result<Loaded, String> {
 
 /// The oMLX setups the summary maps can be redrawn against, besides the first rival: those any of
 /// `runs` measured.
-const AGAINST: [Engine; 2] = [Engine::OmlxKv8, Engine::OmlxSpec];
+const AGAINST: [Engine; 4] = [
+    Engine::OmlxKv8,
+    Engine::OmlxSpec,
+    Engine::OmlxKv8Spec,
+    Engine::OmlxTqSpec,
+];
 
 /// `runs` as compared against `setup`: wherever a model measured it, the rivals ahead of it in
 /// [`Engine::RIVALS`] are left out of what it measured, its grid or its dataset workloads, so it is
@@ -2241,7 +2246,11 @@ fn rivals_named(machines: &BTreeMap<&str, MachineRuns>) -> Option<String> {
     let mut names: Vec<&str> = Vec::new();
     for e in Engine::RIVALS {
         let name = match e {
-            Engine::OmlxTq | Engine::OmlxKv8 | Engine::OmlxSpec => Engine::Omlx.label(),
+            Engine::OmlxTq
+            | Engine::OmlxKv8
+            | Engine::OmlxSpec
+            | Engine::OmlxKv8Spec
+            | Engine::OmlxTqSpec => Engine::Omlx.label(),
             _ => e.label(),
         };
         if shown.iter().any(|m| e.ran(m)) && !names.contains(&name) {
