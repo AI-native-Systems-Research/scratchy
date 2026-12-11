@@ -126,6 +126,10 @@ constant uint  NAXP_ROR = NAXP_ROR_DEFINED ? NAXP_ROPE_ON_READ : 0u;
 //     carries log2(e)), so the sink enters as sink·log2(e). Unset: the
 //     column folds away, non-sink pipelines byte-identical.
 SCRATCHY_CONSTANT_OPTIONAL(uint, NAXP_SINKS, 21);
+
+// 23  NAXP_TG_BYTES — the threadgroup memory the chip holds, in bytes
+//     (`THREADGROUP_MEMORY_BYTES`): the budget a double-buffered layout fits.
+SCRATCHY_CONSTANT_OPTIONAL(uint, NAXP_TG_BYTES, 23);
 constant bool  NAXP_SINKS_ON = NAXP_SINKS_SET;
 
 // 22  NAXP_DENSE — MLA's un-absorbed form, as ATTN_PAGED_DENSE in the simdgroup steel kernel: each
@@ -960,7 +964,8 @@ void attention_nax_paged_wide(
   // step s + 2's has met its block at step s + 1, after everyone read step s's), else one buffer
   // and a second barrier.
   constexpr int kPart = 32 * KQ / 2;
-  constexpr int kBufs = 2 * WM * WN * kPart * int(sizeof(AccumType)) <= 32768 ? 2 : 1;
+  constexpr int kBufs =
+      2 * WM * WN * kPart * int(sizeof(AccumType)) <= int(NAXP_TG_BYTES) ? 2 : 1;
   threadgroup AccumType sx[kBufs * WM * WN * kPart];
   constexpr auto neg_inf = NaxLimits<AccumType>::finite_min;
 
