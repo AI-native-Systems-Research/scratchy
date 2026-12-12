@@ -217,7 +217,7 @@ impl Ctx {
                     }
                 }
                 // Stable ordering for determinism.
-                loop_carry.sort_by_key(|(o, _)| o.0);
+                loop_carry.sort_by_key(|(o, _)| o.get());
 
                 Ok(Stmt::For {
                     ivar: iv_id,

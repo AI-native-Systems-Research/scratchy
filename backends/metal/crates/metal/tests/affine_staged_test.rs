@@ -456,9 +456,9 @@ fn staged_tiles_on_a_chip_emulated_by_width() {
             AffineGroupSize::new(GROUP as u32).unwrap(),
         );
         let constants: Vec<ConstantValue> = AffineQmvWideConstants {
-            k: KDimI32(k as i32),
-            n: NDimI32(n as i32),
-            m: MDimI32(bucket as i32),
+            k: KDimI32::new(k as i32),
+            n: NDimI32::new(n as i32),
+            m: MDimI32::new(bucket as i32),
             codes,
         }
         .into();
@@ -472,9 +472,9 @@ fn staged_tiles_on_a_chip_emulated_by_width() {
         let name =
             small_m_kernel_static_name(DequantDtype::Bf16, ScaleDtype::Bf16, GROUP as u32, tile);
         let constants: Vec<ConstantValue> = AffineQmmTConstants {
-            k: KDimI32(k as i32),
-            n: NDimI32(n as i32),
-            m: MDimI32(bucket as i32),
+            k: KDimI32::new(k as i32),
+            n: NDimI32::new(n as i32),
+            m: MDimI32::new(bucket as i32),
             codes,
         }
         .into();
@@ -1082,7 +1082,11 @@ fn register_tile_on_a_chip_emulated_by_width() {
             AffineBits::new(4).unwrap(),
             AffineGroupSize::new(GROUP as u32).unwrap(),
         );
-        let mn = (KDimI32(k as i32), NDimI32(n as i32), MDimI32(bucket as i32));
+        let mn = (
+            KDimI32::new(k as i32),
+            NDimI32::new(n as i32),
+            MDimI32::new(bucket as i32),
+        );
         let wide_constants: Vec<ConstantValue> = AffineQmvWideConstants {
             k: mn.0,
             n: mn.1,

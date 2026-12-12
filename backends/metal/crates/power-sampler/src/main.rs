@@ -200,7 +200,19 @@ mod ffi {
     }
 
     /// A CF object we own, released on drop.
-    pub struct Owned(pub CFTypeRef);
+    pub struct Owned(CFTypeRef);
+
+    impl Owned {
+        /// Takes ownership of `v`, released on drop.
+        pub fn new(v: CFTypeRef) -> Self {
+            Self(v)
+        }
+
+        /// The object, still owned.
+        pub fn get(&self) -> CFTypeRef {
+            self.0
+        }
+    }
     impl Drop for Owned {
         fn drop(&mut self) {
             unsafe { CFRelease(self.0) }
@@ -208,7 +220,19 @@ mod ffi {
     }
 
     /// A mutable CF container we own, released on drop.
-    pub struct OwnedMut(pub *mut u8);
+    pub struct OwnedMut(*mut u8);
+
+    impl OwnedMut {
+        /// Takes ownership of `v`, released on drop.
+        pub fn new(v: *mut u8) -> Self {
+            Self(v)
+        }
+
+        /// The container, still owned.
+        pub fn get(&self) -> *mut u8 {
+            self.0
+        }
+    }
     impl Drop for OwnedMut {
         fn drop(&mut self) {
             unsafe { CFRelease(self.0 as CFTypeRef) }
@@ -217,13 +241,13 @@ mod ffi {
 
     pub fn cfstr(s: &str) -> Owned {
         let c = CString::new(s).expect("no interior NUL");
-        Owned(unsafe {
+        Owned::new(unsafe {
             CFStringCreateWithCString(ptr::null(), c.as_ptr(), K_CF_STRING_ENCODING_UTF8)
         })
     }
 
     pub fn cfnum(v: i64) -> Owned {
-        Owned(unsafe {
+        Owned::new(unsafe {
             CFNumberCreate(
                 ptr::null(),
                 K_CF_NUMBER_S_INT_64,
@@ -233,7 +257,7 @@ mod ffi {
     }
 
     pub fn dict_new() -> OwnedMut {
-        OwnedMut(unsafe {
+        OwnedMut::new(unsafe {
             CFDictionaryCreateMutable(
                 ptr::null(),
                 0,
@@ -244,7 +268,7 @@ mod ffi {
     }
 
     pub fn array_new() -> OwnedMut {
-        OwnedMut(unsafe {
+        OwnedMut::new(unsafe {
             CFArrayCreateMutable(
                 ptr::null(),
                 0,
@@ -463,9 +487,9 @@ mod clpc {
             if !ok {
                 continue;
             }
-            let props = ffi::OwnedMut(props);
+            let props = ffi::OwnedMut::new(props);
             let key = ffi::cfstr("CFBundleIdentifier");
-            let bundle = unsafe { ffi::CFDictionaryGetValue(props.0, key.0) };
+            let bundle = unsafe { ffi::CFDictionaryGetValue(props.get(), key.get()) };
             let bundle = if bundle.is_null() {
                 String::new()
             } else {
@@ -504,15 +528,15 @@ mod clpc {
         let ty = ffi::cfnum(channel_type);
         let nm = ffi::cfstr(name);
         unsafe {
-            ffi::CFArrayAppendValue(legend.0, id.0);
-            ffi::CFArrayAppendValue(legend.0, ty.0);
-            ffi::CFArrayAppendValue(legend.0, nm.0);
+            ffi::CFArrayAppendValue(legend.get(), id.get());
+            ffi::CFArrayAppendValue(legend.get(), ty.get());
+            ffi::CFArrayAppendValue(legend.get(), nm.get());
         }
 
         let info = ffi::dict_new();
         let uk = ffi::cfstr("IOReportChannelUnit");
         let uv = ffi::cfnum(unit);
-        unsafe { ffi::CFDictionarySetValue(info.0, uk.0, uv.0) };
+        unsafe { ffi::CFDictionarySetValue(info.get(), uk.get(), uv.get()) };
 
         let dict = ffi::dict_new();
         // Every value is a named local: with .0 copied out of an unnamed
@@ -523,15 +547,18 @@ mod clpc {
         let n_group = ffi::cfstr("CLPC");
         let n_sub = ffi::cfstr("Energy Counters");
         let fields = [
-            (ffi::cfstr("DriverID"), v_driver.0),
-            (ffi::cfstr("DriverName"), n_apple.0),
-            (ffi::cfstr("IOReportGroupName"), n_group.0),
-            (ffi::cfstr("IOReportSubGroupName"), n_sub.0),
-            (ffi::cfstr("IOReportChannelInfo"), info.0 as ffi::CFTypeRef),
-            (ffi::cfstr("LegendChannel"), legend.0 as ffi::CFTypeRef),
+            (ffi::cfstr("DriverID"), v_driver.get()),
+            (ffi::cfstr("DriverName"), n_apple.get()),
+            (ffi::cfstr("IOReportGroupName"), n_group.get()),
+            (ffi::cfstr("IOReportSubGroupName"), n_sub.get()),
+            (
+                ffi::cfstr("IOReportChannelInfo"),
+                info.get() as ffi::CFTypeRef,
+            ),
+            (ffi::cfstr("LegendChannel"), legend.get() as ffi::CFTypeRef),
         ];
         for (k, v) in fields {
-            unsafe { ffi::CFDictionarySetValue(dict.0, k.0, v) };
+            unsafe { ffi::CFDictionarySetValue(dict.get(), k.get(), v) };
         }
         dict
     }
@@ -616,7 +643,7 @@ fn main() {
         std::process::exit(1);
     }
     let channels_key = ffi::cfstr("IOReportChannels");
-    let all_arr = unsafe { ffi::CFDictionaryGetValue(all, channels_key.0) } as ffi::CFArrayRef;
+    let all_arr = unsafe { ffi::CFDictionaryGetValue(all, channels_key.get()) } as ffi::CFArrayRef;
 
     if mode == Mode::Dump {
         let n = unsafe { ffi::CFArrayGetCount(all_arr) };
@@ -661,13 +688,15 @@ fn sample_csv(
     let selected = ffi::array_new();
     if !clpc_release {
         let group = ffi::cfstr(ENERGY_MODEL);
-        let em = unsafe { ffi::IOReportCopyChannelsInGroup(group.0, std::ptr::null(), 0, 0, 0) };
+        let em =
+            unsafe { ffi::IOReportCopyChannelsInGroup(group.get(), std::ptr::null(), 0, 0, 0) };
         if em.is_null() {
             eprintln!("error: IOReport has no {ENERGY_MODEL:?} group on this machine");
             std::process::exit(1);
         }
-        let em = ffi::Owned(em);
-        let arr = unsafe { ffi::CFDictionaryGetValue(em.0, channels_key.0) } as ffi::CFArrayRef;
+        let em = ffi::Owned::new(em);
+        let arr =
+            unsafe { ffi::CFDictionaryGetValue(em.get(), channels_key.get()) } as ffi::CFArrayRef;
         let n = if arr.is_null() {
             0
         } else {
@@ -675,7 +704,7 @@ fn sample_csv(
         };
         for i in 0..n {
             let ch = unsafe { ffi::CFArrayGetValueAtIndex(arr, i) };
-            unsafe { ffi::CFArrayAppendValue(selected.0, ch) };
+            unsafe { ffi::CFArrayAppendValue(selected.get(), ch) };
         }
     }
     let clpc_wanted: Vec<&'static str> = services
@@ -685,10 +714,10 @@ fn sample_csv(
     for s in services {
         for &(id, rail) in &s.channels {
             let desc = clpc::channel_description(s.driver_id, id, rail);
-            unsafe { ffi::CFArrayAppendValue(selected.0, desc.0 as ffi::CFTypeRef) };
+            unsafe { ffi::CFArrayAppendValue(selected.get(), desc.get() as ffi::CFTypeRef) };
         }
     }
-    let selected_n = unsafe { ffi::CFArrayGetCount(selected.0) };
+    let selected_n = unsafe { ffi::CFArrayGetCount(selected.get()) };
     eprintln!(
         "{selected_n} energy channels selected ({} CLPC counters)",
         clpc_wanted.len()
@@ -703,7 +732,9 @@ fn sample_csv(
     // to sample.
     let cap = unsafe { ffi::CFDictionaryGetCount(all) };
     let chan = unsafe { ffi::CFDictionaryCreateMutableCopy(std::ptr::null(), cap, all) };
-    unsafe { ffi::CFDictionarySetValue(chan, channels_key.0, selected.0 as ffi::CFTypeRef) };
+    unsafe {
+        ffi::CFDictionarySetValue(chan, channels_key.get(), selected.get() as ffi::CFTypeRef)
+    };
     let mut subscribed: ffi::CFMutableDictionaryRef = std::ptr::null_mut();
     let subs = unsafe {
         ffi::IOReportCreateSubscription(
@@ -743,7 +774,8 @@ fn sample_csv(
         let mut global = [0.0f64; 3];
         let mut saw = [false; 3];
         let mut saw_global = [false; 3];
-        let arr = unsafe { ffi::CFDictionaryGetValue(delta, channels_key.0) } as ffi::CFArrayRef;
+        let arr =
+            unsafe { ffi::CFDictionaryGetValue(delta, channels_key.get()) } as ffi::CFArrayRef;
         if arr.is_null() {
             continue; // a delta with no channel array: nothing to read
         }

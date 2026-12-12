@@ -410,6 +410,13 @@ pub struct MetalWorker {
     draft_kv_stores: Option<scratchy_target_metal::sparse_kv::SparseStores>,
 }
 
+/// The handle this backend gives its draft model, the one model it loads past the target.
+const DRAFT_MODEL: ::scratchy_serving_engine::spec_decode::ModelHandle =
+    ::scratchy_serving_engine::spec_decode::ModelHandle::new(1);
+/// The handle this backend gives its draft model's KV pool.
+const DRAFT_KV_POOL: ::scratchy_serving_engine::spec_decode::KvPoolHandle =
+    ::scratchy_serving_engine::spec_decode::KvPoolHandle::new(1);
+
 // Safety: MetalWorker contains raw GPU pointers (via GpuDevice, model weights,
 // KV cache) and raw pointer fields in OwnedTensor. All GPU resources are
 // allocated on a single device and accessed exclusively from the worker
@@ -619,7 +626,7 @@ fn decode_rows(
         VerifySeqs::Head(budget) => max_num_seqs + budget.draft_rows(max_num_seqs),
         VerifySeqs::Every { drafts } => max_num_seqs.saturating_mul(1 + drafts),
     };
-    scratchy_target_metal::tape::ids::DecodeRows(u32::try_from(rows).unwrap_or(u32::MAX))
+    scratchy_target_metal::tape::ids::DecodeRows::new(u32::try_from(rows).unwrap_or(u32::MAX))
 }
 
 // A block drafter's step drafts the lanes the device's verify budget prices: the engine's lane cap
@@ -3529,7 +3536,7 @@ fn metal_chain_dispatch(
 
             for iter in 0..k_usize {
                 // A K-step decode samples each sequence's one row.
-                let sampled = ::scratchy_target_metal::model::SampledRowCount(num_reqs_u32);
+                let sampled = ::scratchy_target_metal::model::SampledRowCount::new(num_reqs_u32);
                 handle.run_forward_step(enc, num_reqs_u32, sampled)?;
 
                 let table = &argmax_arg_tables_for_closure[iter];
@@ -3596,7 +3603,7 @@ fn model_by_handle<'a>(
         ModelHandle::TARGET => target
             .as_deref()
             .ok_or_else(|| BackendError::Backend("target model not loaded".into())),
-        ModelHandle(1) => draft
+        DRAFT_MODEL => draft
             .as_deref()
             .ok_or_else(|| BackendError::Backend("draft model not loaded".into())),
         _ => Err(BackendError::UnknownHandle("ModelHandle")),
@@ -3614,7 +3621,7 @@ fn kv_pool_by_handle<'a>(
         KvPoolHandle::TARGET => target
             .as_ref()
             .ok_or_else(|| BackendError::Backend("target kv_cache not initialized".into())),
-        KvPoolHandle(1) => draft
+        DRAFT_KV_POOL => draft
             .as_ref()
             .ok_or_else(|| BackendError::Backend("draft kv_cache not initialized".into())),
         _ => Err(BackendError::UnknownHandle("KvPoolHandle")),
@@ -3690,7 +3697,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         // device (`draft_device`), so target verify and draft chain stay
         // disjoint when there is a draft queue.
         let mut shadow_draft_device: Option<GpuDevice> = match model {
-            ModelHandle(1) => Some(self.draft_device()?),
+            DRAFT_MODEL => Some(self.draft_device()?),
             _ => None,
         };
         let device_mut: &mut GpuDevice = if let Some(ref mut shadow) = shadow_draft_device {
@@ -3742,7 +3749,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         let store = (self.draft_store(arch, target_config, (*gpu_device.allocator).clone()))
             .map_err(backend)?;
         self.load_draft_model_metal(store).map_err(backend)?;
-        Ok(::scratchy_serving_engine::spec_decode::ModelHandle(1))
+        Ok(DRAFT_MODEL)
     }
 
     fn allocate_kv_pool(
@@ -3753,7 +3760,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         ::scratchy_serving_engine::spec_decode::KvPoolHandle,
         ::scratchy_serving_engine::spec_decode::BackendError,
     > {
-        if model != ::scratchy_serving_engine::spec_decode::ModelHandle(1) {
+        if model != DRAFT_MODEL {
             return Err(
                 ::scratchy_serving_engine::spec_decode::BackendError::UnknownHandle(
                     "ModelHandle (only the draft handle 1 supports allocate_kv_pool today)",
@@ -3763,7 +3770,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         self.initialize_draft_cache_metal(num_blocks).map_err(|e| {
             ::scratchy_serving_engine::spec_decode::BackendError::Backend(e.to_string())
         })?;
-        Ok(::scratchy_serving_engine::spec_decode::KvPoolHandle(1))
+        Ok(DRAFT_KV_POOL)
     }
 
     fn kv_per_block_bytes(
@@ -3920,7 +3927,7 @@ impl MetalWorker {
         // are immutable references into `self`; `device_mut` is a
         // mutable borrow of `self.gpu_device`. NLL accepts the split.
         //
-        // Phase 8 routing: a draft forward (ModelHandle(1)) runs on a
+        // Phase 8 routing: a draft forward (DRAFT_MODEL) runs on a
         // shadow `GpuDevice` (`draft_device`): the same `MTLDevice` +
         // allocator, on the draft queue when one exists — so a draft
         // model's pool attaches its residency set to that queue and its
@@ -3929,7 +3936,7 @@ impl MetalWorker {
         // device is local to this call; the worker's `gpu_device` is
         // untouched.
         let mut shadow_draft_device: Option<GpuDevice> = match model {
-            ModelHandle(1) => Some(self.draft_device()?),
+            DRAFT_MODEL => Some(self.draft_device()?),
             _ => None,
         };
         // An MTP head's passes, on a device of their own like any head forward — taken while the
@@ -4433,7 +4440,7 @@ impl MetalWorker {
                 Some(followup),
             )
         }
-        .map_err(|e| BackendError::Backend(e.0))?;
+        .map_err(|e| BackendError::Backend(e.get().clone()))?;
         let _ = logits; // argmax_out is what we read
         // A blocking forward's time (its encoding and the GPU's run), and the host's since the last
         // one returned, which the GPU spent waiting.
@@ -4449,7 +4456,7 @@ impl MetalWorker {
                 "forward of {} rows: {:.2} ms, gpu {:.3} ms, host {:.2} ms since the last",
                 req.num_tokens,
                 ms(end - forward_start),
-                ms(gpu.0),
+                ms(gpu.get()),
                 host.unwrap_or(f64::NAN),
             );
         }
@@ -6601,7 +6608,7 @@ impl Worker for MetalWorker {
         let sampler_arena = scratchy_target_metal::sampling::SamplerArena::new(
             &gpu_device.device,
             gpu_device.allocator.residency(),
-            decode_rows(self.config.verify_seqs, self.max_num_seqs_resolved()).0,
+            decode_rows(self.config.verify_seqs, self.max_num_seqs_resolved()).get(),
             &sampler,
             max_model_len.max(1) as u32,
         )
@@ -8795,7 +8802,7 @@ impl Worker for MetalWorker {
                                 None,
                             )
                         }
-                        .map_err(|e| e.0)?;
+                        .map_err(|e| e.get().clone())?;
 
                         // Phase-9: argmax of the last verify position
                         // per req IS draft's prediction of what target

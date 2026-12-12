@@ -42,7 +42,7 @@ fn run(rows: usize, width: usize, symbol: &str) {
     );
 
     let constants = ConcatRowsConstants {
-        elements: ElementCount(n as u32),
+        elements: ElementCount::new(n as u32),
         width: ActivationWidth::of_cols(width as u32),
     };
     let pipeline = baked_pipeline(&device, "elementwise", symbol, constants.into())

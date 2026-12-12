@@ -149,11 +149,11 @@ fn the_gather_matvec_dequantizes_as_mlx() {
         let picks: Vec<u32> = vec![3, 0, 1, 3];
         let constants = AffineGatherQmvConstants {
             qmv: AffineQmvConstants {
-                k: KDimI32(k as i32),
-                n: NDimI32(n as i32),
+                k: KDimI32::new(k as i32),
+                n: NDimI32::new(n as i32),
                 codes: AffineCodes::AsWritten,
             },
-            rows: GatherRows::Tokens(TopK(top_k as u32)),
+            rows: GatherRows::Tokens(TopK::new(top_k as u32)),
         };
         let stem = if fast {
             "gather_qmv_fast"

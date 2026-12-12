@@ -1179,12 +1179,12 @@ impl SpyreWorker {
             };
             let prefill_rungs: Vec<EmuRung> = match (pparsed.as_ref(), bundle.prefill.as_ref()) {
                 (Some(_), Some(pb)) => {
-                    let (first, wider) = rungs(pb.fp)?;
+                    let (first, wider) = rungs(pb.get())?;
                     std::iter::once(first).chain(wider).collect()
                 }
                 _ => Vec::new(),
             };
-            let (decode_first, decode_wider) = rungs(bundle.decode[0].fp)?;
+            let (decode_first, decode_wider) = rungs(bundle.decode[0].get())?;
             let mut programs: Vec<(
                 &[scratchy_target_spyre::bundle_code::LaunchGroup<
                     'static,

@@ -68,7 +68,7 @@ fn lower_s690(
     .unwrap_or_else(|e| {
         panic!(
             "Mul [dense, Col] at {df:?}: the door must lower it: {}",
-            e.message
+            e.get()
         )
     })
 }
@@ -197,9 +197,9 @@ fn the_fp32_per_row_output_is_still_refused() {
         ),
     };
     assert!(
-        e.message.contains("per-row one-stick fp32 output"),
+        e.get().contains("per-row one-stick fp32 output"),
         "the refusal names the unproven form: {}",
-        e.message
+        e.get()
     );
 }
 
@@ -231,9 +231,9 @@ fn a_corner_on_a_broadcast_operand_is_refused_at_any_df() {
             ),
         };
         assert!(
-            e.message.contains("states column corner"),
+            e.get().contains("states column corner"),
             "the refusal names the corner: {}",
-            e.message
+            e.get()
         );
     }
 }
@@ -261,8 +261,8 @@ fn a_format_that_is_neither_fp16_nor_fp32_is_refused() {
         ),
     };
     assert!(
-        e.message.contains("Fp16 and Fp32 only"),
+        e.get().contains("Fp16 and Fp32 only"),
         "the refusal names the two admitted formats: {}",
-        e.message
+        e.get()
     );
 }

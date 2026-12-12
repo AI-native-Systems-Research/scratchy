@@ -1,6 +1,6 @@
 //! P7, a real compiler ladder: no model, arch or stem name decides behavior.
 
-use crate::{comments, exceptions, names, p11};
+use crate::{comments, exceptions, names, owner};
 use clippy_utils::diagnostics::span_lint_and_help;
 use rustc_ast::token::{self, LitKind};
 use rustc_ast::tokenstream::{TokenStream, TokenTree};
@@ -64,15 +64,15 @@ type Checked = (PathBuf, Arc<SourceFile>, Vec<String>);
 
 /// The files this crate checks: the owner target reads every file of its package, a loose
 /// single-file crate the files it compiles, and every other target none (see
-/// `p11::checked_tokens`).
+/// `owner::checked_files`).
 fn checked_files(cx: &EarlyContext<'_>, manifest_dir: &Path) -> Vec<Checked> {
     let sess = cx.sess();
-    let Some(root) = p11::crate_root(sess, manifest_dir) else {
+    let Some(root) = owner::crate_root(sess, manifest_dir) else {
         return Vec::new();
     };
     let manifest = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap_or_default();
     let owner = comments::owner_target(&manifest, |p| manifest_dir.join(p).exists());
-    if p11::owns_package(sess, &owner, &root) {
+    if owner::owns_package(sess, &owner, &root) {
         let krate = lib_name(&manifest).unwrap_or_else(|| crate_name(cx));
         let src = manifest_dir.join(root.parent().unwrap_or(Path::new("")));
         comments::package_files(manifest_dir)
@@ -790,8 +790,8 @@ impl EarlyLintPass for P7Track {
         let sess = cx.sess();
         let manifest = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap_or_default();
         let owner = comments::owner_target(&manifest, |p| manifest_dir.join(p).exists());
-        if !p11::crate_root(sess, manifest_dir)
-            .is_some_and(|root| p11::owns_package(sess, &owner, &root))
+        if !owner::crate_root(sess, manifest_dir)
+            .is_some_and(|root| owner::owns_package(sess, &owner, &root))
         {
             return;
         }

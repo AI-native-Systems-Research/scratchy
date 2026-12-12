@@ -87,9 +87,9 @@ fn qmv_rows_plain_and_normalizing_on_load() {
     let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("pipeline cache");
     let normed = QmvEnds {
         norm: Some(RowNorm {
-            layer: LayerId(0),
-            eps: Eps(1e-6),
-            offset: GainOffset(1.0),
+            layer: LayerId::new(0),
+            eps: Eps::new(1e-6),
+            offset: GainOffset::new(1.0),
         }),
         ..QmvEnds::default()
     };
@@ -128,13 +128,13 @@ fn qmv_rows_plain_and_normalizing_on_load() {
                     AffineBits::new(s.bits).unwrap(),
                     AffineGroupSize::new(GROUP).unwrap(),
                 );
-                let (k_dim, n_dim) = (KDimI32(s.k as i32), NDimI32(s.n as i32));
+                let (k_dim, n_dim) = (KDimI32::new(s.k as i32), NDimI32::new(s.n as i32));
                 let codes = AffineCodes::AsWritten;
                 let mut constants: Vec<ConstantValue> = match kernel {
                     QmvKernel::Wide { .. } => AffineQmvWideConstants {
                         k: k_dim,
                         n: n_dim,
-                        m: MDimI32(m as i32),
+                        m: MDimI32::new(m as i32),
                         codes,
                     }
                     .into(),
@@ -236,10 +236,10 @@ fn qmv_wide_against_small_m_twin_by_bucket() {
         // Both kernels read the codes as the tape's do on this device (offset-8 wherever the twin
         // exists).
         let codes = AffineCodes::of(Some(&di.profile), s.bits);
-        let (k_dim, n_dim) = (KDimI32(s.k as i32), NDimI32(s.n as i32));
+        let (k_dim, n_dim) = (KDimI32::new(s.k as i32), NDimI32::new(s.n as i32));
         let mut cells = Vec::new();
         for bucket in [4u32, 8] {
-            let m = MDimI32(bucket as i32);
+            let m = MDimI32::new(bucket as i32);
             let kernel = pick_qmv_kernel_wide(s.n, s.k, s.bits, bucket, true);
             let wide_name = qmv_kernel_static_name(
                 kernel,
@@ -350,9 +350,9 @@ fn norm_folded_into_its_readers_on_a_chip_emulated_by_width() {
     let hidden = 2048u32;
     let normed = QmvEnds {
         norm: Some(RowNorm {
-            layer: LayerId(0),
-            eps: Eps(1e-6),
-            offset: GainOffset(0.0),
+            layer: LayerId::new(0),
+            eps: Eps::new(1e-6),
+            offset: GainOffset::new(0.0),
         }),
         ..QmvEnds::default()
     };
@@ -415,9 +415,9 @@ fn norm_folded_into_its_readers_on_a_chip_emulated_by_width() {
                     AffineGroupSize::new(GROUP).unwrap(),
                 );
                 let mut constants: Vec<ConstantValue> = AffineQmvWideConstants {
-                    k: KDimI32(hidden as i32),
-                    n: NDimI32(n as i32),
-                    m: MDimI32(rows as i32),
+                    k: KDimI32::new(hidden as i32),
+                    n: NDimI32::new(n as i32),
+                    m: MDimI32::new(rows as i32),
                     codes,
                 }
                 .into();
@@ -429,9 +429,9 @@ fn norm_folded_into_its_readers_on_a_chip_emulated_by_width() {
             let plain: Vec<_> = ns.iter().map(|&n| matvec(n, QmvEnds::default())).collect();
             let folded: Vec<_> = ns.iter().map(|&n| matvec(n, normed)).collect();
             let norm_constants: Vec<ConstantValue> = RmsNormConstants {
-                bucket_m: BucketM(rows),
-                q_size: QSize(hidden),
-                rms_norm_eps: RmsNormEps(1e-6),
+                bucket_m: BucketM::new(rows),
+                q_size: QSize::new(hidden),
+                rms_norm_eps: RmsNormEps::new(1e-6),
                 weight_offset: 0.0,
             }
             .into();
@@ -555,7 +555,7 @@ fn narrow_projection_at_verify_buckets() {
         let ys: Vec<_> = (0..4)
             .map(|_| shared_zeroed(&device, 2048 * n as usize * 2))
             .collect();
-        let (k_dim, n_dim) = (KDimI32(k as i32), NDimI32(n as i32));
+        let (k_dim, n_dim) = (KDimI32::new(k as i32), NDimI32::new(n as i32));
         for (width, m) in [1usize, 4]
             .into_iter()
             .flat_map(|w| [2u32, 8, 16, 32, 64, 128, 512, 2048].map(|m| (w, m)))
@@ -573,7 +573,7 @@ fn narrow_projection_at_verify_buckets() {
             let c: Vec<ConstantValue> = AffineQmmTConstants {
                 k: k_dim,
                 n: n_dim,
-                m: MDimI32(m as i32),
+                m: MDimI32::new(m as i32),
                 codes,
             }
             .into();
@@ -588,7 +588,7 @@ fn narrow_projection_at_verify_buckets() {
                 let c: Vec<ConstantValue> = AffineQmmTConstants {
                     k: k_dim,
                     n: n_dim,
-                    m: MDimI32(m as i32),
+                    m: MDimI32::new(m as i32),
                     codes,
                 }
                 .into();
@@ -615,7 +615,7 @@ fn narrow_projection_at_verify_buckets() {
                     QmvKernel::Wide { .. } => AffineQmvWideConstants {
                         k: k_dim,
                         n: n_dim,
-                        m: MDimI32(m as i32),
+                        m: MDimI32::new(m as i32),
                         codes,
                     }
                     .into(),

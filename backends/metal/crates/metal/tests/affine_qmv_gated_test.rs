@@ -144,8 +144,8 @@ fn run(c: Case) -> Option<(Vec<u16>, Vec<u16>)> {
     let device = detect_device()?.device.clone();
     let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("shaders");
     let qmv = || AffineQmvConstants {
-        k: KDimI32(c.k as i32),
-        n: NDimI32(c.n as i32),
+        k: KDimI32::new(c.k as i32),
+        n: NDimI32::new(c.n as i32),
         codes: AffineCodes::AsWritten,
     };
     let (a, s, gs, b) = (c.act.tag(), c.scale.tag(), c.group_size, c.bits);
@@ -173,7 +173,7 @@ fn run(c: Case) -> Option<(Vec<u16>, Vec<u16>)> {
         GatedAct::Gelu => "gelu_mul",
         GatedAct::SwigluOai => "swiglu_oai_mul",
     };
-    let n = HiddenSize(c.n as u32);
+    let n = HiddenSize::new(c.n as u32);
     let act = pso(
         "silu_mul",
         format!("{act_name}_{a}"),

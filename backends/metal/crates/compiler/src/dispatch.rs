@@ -231,7 +231,7 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 quote! {
                     #[cfg(scratchy_target = "metal")]
                     ::scratchy_forward_compiler::inventory::submit! {
-                        ::scratchy_target_metal::MetalArchRegistration(#metal_row)
+                        ::scratchy_target_metal::MetalArchRegistration::new(#metal_row)
                     }
                 }
             })

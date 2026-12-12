@@ -371,7 +371,7 @@ fn control_planted_result_type_is_caught() {
         .find(|o| o.name == "tt.descriptor_load")
         .and_then(|o| o.results.first().copied())
         .expect("control could not find a tt.descriptor_load result");
-    ours.values[target.0 as usize].ty = Type::tensor(&[64], Type::f32());
+    ours.values[target.get() as usize].ty = Type::tensor(&[64], Type::f32());
     let r = diff::compare(&expected, &ours);
     let found = findings_mentioning(&r, ".result_types:");
     assert!(
@@ -390,7 +390,7 @@ fn control_planted_shape_is_caught() {
         .find(|o| o.name == "tt.descriptor_load")
         .and_then(|o| o.results.first().copied())
         .expect("control could not find a tt.descriptor_load result");
-    ours.values[target.0 as usize].ty = Type::tensor(&[128], Type::f16());
+    ours.values[target.get() as usize].ty = Type::tensor(&[128], Type::f16());
     let r = diff::compare(&expected, &ours);
     let found = findings_mentioning(&r, ".result_types:");
     assert!(
@@ -510,8 +510,8 @@ fn control_planted_loc_name_is_caught() {
         .find(|o| o.name == "tt.get_program_id")
         .and_then(|o| o.results.first().copied())
         .expect("control could not find tt.get_program_id");
-    let l = ours.values[target.0 as usize].loc.clone();
-    ours.values[target.0 as usize].loc = l.named("NOT_pid");
+    let l = ours.values[target.get() as usize].loc.clone();
+    ours.values[target.get() as usize].loc = l.named("NOT_pid");
     let r = diff::compare(&expected, &ours);
     let found = findings_mentioning(&r, ".result_loc_names:");
     assert!(

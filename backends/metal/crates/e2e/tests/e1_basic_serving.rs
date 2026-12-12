@@ -157,11 +157,11 @@ async fn test_t1_smollm_version() {
 
     let client = Client::new(server.base_url());
     let version = client.version().await.unwrap();
-    assert!(!version.version.is_empty(), "version should not be empty");
+    assert!(!version.get().is_empty(), "version should not be empty");
     assert!(
-        version.version.contains("rust"),
+        version.get().contains("rust"),
         "version should contain 'rust', got: {}",
-        version.version
+        version.get()
     );
 }
 

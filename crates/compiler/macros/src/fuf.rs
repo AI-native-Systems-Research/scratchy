@@ -84,7 +84,7 @@ pub struct Fuf {
 
 impl Fuf {
     pub fn get(&self, id: TileId) -> &FufNode {
-        &self.nodes[id.0 as usize]
+        &self.nodes[id.get() as usize]
     }
 
     pub fn len(&self) -> usize {
@@ -167,14 +167,14 @@ impl std::fmt::Display for UnrollError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingLocal { id } => {
-                write!(f, "read of local {:?} with no prior definition", id.0)
+                write!(f, "read of local {:?} with no prior definition", id.get())
             }
             Self::UnsupportedCfgShape(s) => write!(f, "unsupported CFG shape: {s}"),
-            Self::MissingShape { id } => write!(f, "no inferred shape for local {:?}", id.0),
+            Self::MissingShape { id } => write!(f, "no inferred shape for local {:?}", id.get()),
             Self::MissingNestedShape { target, n } => write!(
                 f,
                 "no traced shape for nested value {n} of the statement binding local {:?}",
-                target.0
+                target.get()
             ),
         }
     }
@@ -226,7 +226,7 @@ impl Fuf {
                     index,
                 } = input
                 {
-                    *index = Some(UnrollIndex(layer));
+                    *index = Some(UnrollIndex::new(layer));
                 }
             }
         }
@@ -241,7 +241,7 @@ pub fn unroll(cfg: &Cfg, inferred: &Inferred) -> Result<Fuf, UnrollError> {
         nodes: Vec::new(),
         local_to_tile: HashMap::new(),
         loop_vars: HashMap::new(),
-        nest: (LocalId(0), 0),
+        nest: (LocalId::new(0), 0),
     };
     u.walk(cfg.entry)?;
     Ok(Fuf { nodes: u.nodes })
@@ -517,14 +517,14 @@ impl<'a> Unroller<'a> {
                 let index = index
                     .map(|lid| self.loop_var_value(lid))
                     .transpose()?
-                    .map(UnrollIndex);
+                    .map(UnrollIndex::new);
                 Ok(FufInput::Extern { kind: *kind, index })
             }
             Expr::Weight { id, index } => {
                 let index = index
                     .map(|lid| self.loop_var_value(lid))
                     .transpose()?
-                    .map(UnrollIndex);
+                    .map(UnrollIndex::new);
                 Ok(FufInput::Weight {
                     id: *id,
                     index,
@@ -577,7 +577,7 @@ impl<'a> Unroller<'a> {
     }
 
     fn push_tile(&mut self, op: OpKind, inputs: Vec<FufInput>, outputs: Vec<Shape>) -> TileId {
-        let id = TileId(self.nodes.len() as u32);
+        let id = TileId::new(self.nodes.len() as u32);
         self.nodes.push(FufNode {
             id,
             op,
@@ -644,7 +644,12 @@ mod tests {
             assert_eq!(node.op, OpKind::Add);
             match &node.inputs[0] {
                 FufInput::Tile { id, .. } => {
-                    assert_eq!(id.0, (i as u32) - 1, "add #{i} should read tile {}", i - 1);
+                    assert_eq!(
+                        id.get(),
+                        (i as u32) - 1,
+                        "add #{i} should read tile {}",
+                        i - 1
+                    );
                 }
                 other => panic!("expected tile input, got {other:?}"),
             }
@@ -669,7 +674,7 @@ mod tests {
         for node in &fuf.nodes {
             if node.op == OpKind::RmsNorm {
                 match &node.inputs[1] {
-                    FufInput::Weight { index: Some(i), .. } => rmsnorm_indices.push(i.0),
+                    FufInput::Weight { index: Some(i), .. } => rmsnorm_indices.push(i.get()),
                     other => panic!("expected indexed weight, got {other:?}"),
                 }
             }

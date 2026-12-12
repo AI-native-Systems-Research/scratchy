@@ -24,7 +24,7 @@ use crate::tokenizer::Tokenizer;
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SpanConfig {
-    pub(crate) block_size: usize,
+    block_size: usize,
 }
 
 impl SpanConfig {

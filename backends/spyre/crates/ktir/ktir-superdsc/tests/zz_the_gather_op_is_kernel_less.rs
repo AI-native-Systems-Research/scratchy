@@ -158,7 +158,7 @@ fn a_gather_on_a_matmul_is_refused_at_build_time() {
         .expect("the declaration itself is well formed");
     let folds = SdscFoldSet::new(mm.iter.cores_used());
     let err = match superdsc::emit_sdsc("MatMul_0", &mm, &folds, None) {
-        Err(e) => e.0,
+        Err(e) => e.get().to_owned(),
         Ok(_) => panic!(
             "a gather on a matmul EMITTED. deeptools refuses to schedule it \
              (L3DlOpsScheduler.cpp:2334/2337 via hasDimensionReuse:303 + :1550), measured as a bake \

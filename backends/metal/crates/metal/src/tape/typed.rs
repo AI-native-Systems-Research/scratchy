@@ -29,7 +29,7 @@
 //! #     type Model = Weights;
 //! #     type Handle = W1<Hidden, Layer>;
 //! #     type Weights = ();
-//! #     const IX: SourceIx = SourceIx(1);
+//! #     const IX: SourceIx = SourceIx::new(1);
 //! #     fn at(w: &Weights, _: LayerId) -> &Self::Handle { &w.norm }
 //! # }
 //! # enum LmHead {}
@@ -37,11 +37,11 @@
 //! #     type Model = Weights;
 //! #     type Handle = W2<Hidden, Vocab, Layer>;
 //! #     type Weights = ();
-//! #     const IX: SourceIx = SourceIx(0);
+//! #     const IX: SourceIx = SourceIx::new(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Self::Handle { &w.lm_head }
 //! # }
 //! let w = <LmHead as GemmSlot>::WEIGHT;
-//! assert_eq!((w.ix, w.n, w.k), (SourceIx(0), 128256, 2048));
+//! assert_eq!((w.ix, w.n, w.k), (SourceIx::new(0), 128256, 2048));
 //! ```
 //!
 //! ```compile_fail,E0277
@@ -59,7 +59,7 @@
 //! #     type Model = Weights;
 //! #     type Handle = W1<Hidden, Layer>;
 //! #     type Weights = ();
-//! #     const IX: SourceIx = SourceIx(1);
+//! #     const IX: SourceIx = SourceIx::new(1);
 //! #     fn at(w: &Weights, _: LayerId) -> &Self::Handle { &w.norm }
 //! # }
 //! let w = <Norm as GemmSlot>::WEIGHT;
@@ -83,7 +83,7 @@
 //! #     type Model = Weights;
 //! #     type Handle = W1<Hidden, Layer>;
 //! #     type Weights = ();
-//! #     const IX: SourceIx = SourceIx(1);
+//! #     const IX: SourceIx = SourceIx::new(1);
 //! #     fn at(w: &Weights, _: LayerId) -> &Self::Handle { &w.norm }
 //! # }
 //! # enum LmHead {}
@@ -91,7 +91,7 @@
 //!     type Model = Weights;
 //!     type Handle = W2<Hidden, Vocab, Layer>;
 //!     type Weights = ();
-//!     const IX: SourceIx = SourceIx(0);
+//!     const IX: SourceIx = SourceIx::new(0);
 //!     fn at(w: &Weights, _: LayerId) -> &Self::Handle { &w.lm_head }
 //! }
 //! ```
@@ -111,7 +111,7 @@
 //! #     type Model = Weights;
 //! #     type Handle = W1<Hidden, Layer>;
 //! #     type Weights = ();
-//! #     const IX: SourceIx = SourceIx(1);
+//! #     const IX: SourceIx = SourceIx::new(1);
 //! #     fn at(w: &Weights, _: LayerId) -> &Self::Handle { &w.norm }
 //! # }
 //! # enum LmHead {}
@@ -119,7 +119,7 @@
 //!     type Model = Weights;
 //!     type Handle = W2<Vocab, Hidden, Layer>;
 //!     type Weights = ();
-//!     const IX: SourceIx = SourceIx(0);
+//!     const IX: SourceIx = SourceIx::new(0);
 //!     fn at(w: &Weights, _: LayerId) -> &Self::Handle { &w.lm_head }
 //! }
 //! ```
@@ -143,7 +143,7 @@
 //! #     type Model = Weights;
 //! #     type Handle = Head;
 //! #     type Weights = ();
-//! #     const IX: SourceIx = SourceIx(0);
+//! #     const IX: SourceIx = SourceIx::new(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Head { &w.lm_head }
 //! # }
 //! let w = <LmHead as AffineSlot>::WEIGHT;
@@ -168,7 +168,7 @@
 //! #     type Model = Weights;
 //! #     type Handle = Head;
 //! #     type Weights = ();
-//! #     const IX: SourceIx = SourceIx(0);
+//! #     const IX: SourceIx = SourceIx::new(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Head { &w.lm_head }
 //! # }
 //! let w = <LmHead as GemmSlot>::WEIGHT;
@@ -193,7 +193,7 @@
 //! #     type Model = Weights;
 //! #     type Handle = Head;
 //! #     type Weights = ();
-//! #     const IX: SourceIx = SourceIx(0);
+//! #     const IX: SourceIx = SourceIx::new(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Head { &w.lm_head }
 //! # }
 //! let w = <LmHead as AffineSlot>::WEIGHT;
@@ -219,7 +219,7 @@
 //! #     type Model = Weights;
 //! #     type Handle = Head;
 //! #     type Weights = ();
-//! #     const IX: SourceIx = SourceIx(0);
+//! #     const IX: SourceIx = SourceIx::new(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Head { &w.lm_head }
 //! # }
 //! const _: () = affine_codes_agree::<LmHead, scratchy_tensors::typed::B4, G64>();
@@ -243,7 +243,7 @@
 //! #     type Model = Weights;
 //! #     type Handle = Head;
 //! #     type Weights = ();
-//! #     const IX: SourceIx = SourceIx(0);
+//! #     const IX: SourceIx = SourceIx::new(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Head { &w.lm_head }
 //! # }
 //! const _: () = affine_codes_agree::<LmHead, scratchy_tensors::typed::B8, G64>();
@@ -269,7 +269,7 @@
 //! #     type Model = Weights;
 //! #     type Handle = Head;
 //! #     type Weights = ();
-//! #     const IX: SourceIx = SourceIx(0);
+//! #     const IX: SourceIx = SourceIx::new(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Head { &w.lm_head }
 //! # }
 //! const _: () = affine_dims_agree::<LmHead, Prod<U1000, U128>, U2048>();
@@ -293,7 +293,7 @@
 //! #     type Model = Weights;
 //! #     type Handle = Head;
 //! #     type Weights = ();
-//! #     const IX: SourceIx = SourceIx(0);
+//! #     const IX: SourceIx = SourceIx::new(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Head { &w.lm_head }
 //! # }
 //! const _: () = nax_group::<LmHead>();
@@ -390,10 +390,10 @@ pub trait Source {
 ///     type Model = Weights;
 ///     type Handle = W2<U2048, U256, Layer>;
 ///     type Weights = VProj;
-///     const IX: SourceIx = SourceIx(1);
+///     const IX: SourceIx = SourceIx::new(1);
 ///     fn at(w: &Weights, _: LayerId) -> &Self::Handle { &w.v_proj }
 /// }
-/// assert_eq!(gemm_slot::<VSlot, VProj>().ix, SourceIx(1));
+/// assert_eq!(gemm_slot::<VSlot, VProj>().ix, SourceIx::new(1));
 /// ```
 ///
 /// The same slot read by a GEMM of the K projection, of the very same shape, is refused:
@@ -414,7 +414,7 @@ pub trait Source {
 ///     type Model = Weights;
 ///     type Handle = W2<U2048, U256, Layer>;
 ///     type Weights = VProj;
-///     const IX: SourceIx = SourceIx(1);
+///     const IX: SourceIx = SourceIx::new(1);
 ///     fn at(w: &Weights, _: LayerId) -> &Self::Handle { &w.v_proj }
 /// }
 /// let _ = gemm_slot::<VSlot, KProj>();
@@ -454,10 +454,10 @@ where
 ///     type Model = Weights;
 ///     type Handle = Proj;
 ///     type Weights = VProj;
-///     const IX: SourceIx = SourceIx(1);
+///     const IX: SourceIx = SourceIx::new(1);
 ///     fn at(w: &Weights, _: LayerId) -> &Proj { &w.v_proj }
 /// }
-/// assert_eq!(affine_slot::<VSlot, VProj>().ix, SourceIx(1));
+/// assert_eq!(affine_slot::<VSlot, VProj>().ix, SourceIx::new(1));
 /// ```
 ///
 /// The same slot read by a matmul of the K projection, of the very same shape and codes:
@@ -479,7 +479,7 @@ where
 ///     type Model = Weights;
 ///     type Handle = Proj;
 ///     type Weights = VProj;
-///     const IX: SourceIx = SourceIx(1);
+///     const IX: SourceIx = SourceIx::new(1);
 ///     fn at(w: &Weights, _: LayerId) -> &Proj { &w.v_proj }
 /// }
 /// let _ = affine_slot::<VSlot, KProj>();
@@ -513,10 +513,10 @@ where
 ///     type Model = Weights;
 ///     type Handle = Router;
 ///     type Weights = Mlp;
-///     const IX: SourceIx = SourceIx(4);
+///     const IX: SourceIx = SourceIx::new(4);
 ///     fn at(w: &Weights, _: LayerId) -> &Router { &w.mlp }
 /// }
-/// assert_eq!(source_slot::<MlpSlot, Mlp>(), SourceIx(4));
+/// assert_eq!(source_slot::<MlpSlot, Mlp>(), SourceIx::new(4));
 /// ```
 ///
 /// The same slot bound by a command whose op reads another bundle, of the very same shape:
@@ -538,7 +538,7 @@ where
 ///     type Model = Weights;
 ///     type Handle = Router;
 ///     type Weights = Mlp;
-///     const IX: SourceIx = SourceIx(4);
+///     const IX: SourceIx = SourceIx::new(4);
 ///     fn at(w: &Weights, _: LayerId) -> &Router { &w.mlp }
 /// }
 /// let _ = source_slot::<MlpSlot, SharedMlp>();
@@ -568,7 +568,7 @@ where
 ///     type Model = Weights;
 ///     type Handle = W2<U2048, U256, Layer>;
 ///     type Weights = KProj;
-///     const IX: SourceIx = SourceIx(1);
+///     const IX: SourceIx = SourceIx::new(1);
 ///     fn at(w: &Weights, _: LayerId) -> &Self::Handle { &w.k_proj }
 /// }
 /// let _ = affine_part::<KSlot, KProj>();
@@ -591,10 +591,10 @@ where
 ///     type Model = Weights;
 ///     type Handle = Proj;
 ///     type Weights = KProj;
-///     const IX: SourceIx = SourceIx(1);
+///     const IX: SourceIx = SourceIx::new(1);
 ///     fn at(w: &Weights, _: LayerId) -> &Proj { &w.k_proj }
 /// }
-/// assert_eq!(affine_part::<KSlot, KProj>(), SourceIx(1));
+/// assert_eq!(affine_part::<KSlot, KProj>(), SourceIx::new(1));
 /// ```
 pub const fn affine_part<S, W>() -> SourceIx
 where

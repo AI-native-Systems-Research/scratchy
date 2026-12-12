@@ -193,9 +193,14 @@ pub fn expand_sample_rows(
     };
     let tile = l.op_tiles[r];
     x.op_tiles.splice(r..=r, [rows_tile, tile, tile, tile]);
-    let id = l.op_expansion.iter().flatten().map(|e| e.id.0 + 1).max();
+    let id = l
+        .op_expansion
+        .iter()
+        .flatten()
+        .map(|e| e.id.get() + 1)
+        .max();
     let own = Some(Expansion {
-        id: ExpansionId(id.unwrap_or(0)),
+        id: ExpansionId::new(id.unwrap_or(0)),
         guard: None,
     });
     x.op_expansion.splice(r..=r, [own; 4]);
@@ -415,7 +420,7 @@ mod tests {
     fn an_expanded_result_matmul_is_refused() {
         let mut l = head(2, affine(256));
         l.op_expansion[1] = Some(Expansion {
-            id: ExpansionId(0),
+            id: ExpansionId::new(0),
             guard: None,
         });
         match expand_sample_rows(&l, &AFFINE, ResultRows::Sampled) {
@@ -429,11 +434,11 @@ mod tests {
     fn the_construct_takes_a_fresh_expansion_id() {
         let mut l = head(2, affine(256));
         l.op_expansion[0] = Some(Expansion {
-            id: ExpansionId(6),
+            id: ExpansionId::new(6),
             guard: None,
         });
         let x = expand_sample_rows(&l, &AFFINE, ResultRows::Sampled).expect("expands");
-        assert_eq!(x.op_expansion[2].map(|e| e.id), Some(ExpansionId(7)));
+        assert_eq!(x.op_expansion[2].map(|e| e.id), Some(ExpansionId::new(7)));
     }
 
     /// Under a target's in-place facts for the construct, the sampled canonical colours as the
@@ -443,7 +448,7 @@ mod tests {
     fn the_construct_colours_as_the_plain_matmul() {
         fn rule(op: &SubOp) -> ColourRule {
             let fresh = ColourRule::FRESH;
-            let over = |k| fresh.output(OutputAlias::Operand(OperandIx(k)));
+            let over = |k| fresh.output(OutputAlias::Operand(OperandIx::new(k)));
             match op {
                 SubOp::SampleRowsGather | SubOp::SampleRowsScatter => over(0),
                 SubOp::AllRowsMatmul => over(1),

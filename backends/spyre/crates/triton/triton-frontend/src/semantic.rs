@@ -297,7 +297,7 @@ impl Semantic {
         op.loc = next.clone();
         let results = op.results.clone();
         for r in results {
-            self.module.values[r.0 as usize].loc = next.clone();
+            self.module.values[r.get() as usize].loc = next.clone();
         }
     }
 
@@ -326,7 +326,7 @@ impl Semantic {
     // -- value creation ------------------------------------------------------
 
     fn new_value(&mut self, ty: Type, loc: Loc) -> ValueId {
-        let id = ValueId(self.module.values.len() as u32);
+        let id = ValueId::new(self.module.values.len() as u32);
         self.module.values.push(ValueInfo {
             ty,
             loc,
@@ -1457,7 +1457,7 @@ impl Semantic {
         operands.extend_from_slice(strides);
         let ty = Type::TensorDesc(block_shape.clone(), std::rc::Rc::new(elem));
         let handle = self.emit1("tt.make_tensor_descriptor", &operands, ty, &[]);
-        self.module.values[handle.0 as usize].described = described;
+        self.module.values[handle.get() as usize].described = described;
         Ok(Val::Desc {
             handle,
             shape: shape.to_vec(),

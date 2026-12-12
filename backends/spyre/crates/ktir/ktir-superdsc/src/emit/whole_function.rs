@@ -1603,9 +1603,7 @@ impl<'a> HeadMajorCopies<'a> {
                         sym_id_base,
                         Some(layout),
                     )
-                    .map_err(|message| Error {
-                        message: format!("{name}: {message}"),
-                    })?,
+                    .map_err(|message| Error::new(format!("{name}: {message}")))?,
                 );
             }
         }
@@ -1703,9 +1701,9 @@ mod head_major_copies_tests {
             Err(e) => e,
         };
         assert!(
-            err.message.contains("disagrees with the typed geometry"),
+            err.get().contains("disagrees with the typed geometry"),
             "the refusal names the law: {}",
-            err.message
+            err.get()
         );
     }
 }
@@ -3564,11 +3562,11 @@ fn program_broadcast_chains(
             });
             if !source_proves_vector {
                 let source = def_of(cursor).map_or_else(
-                    || format!("t{} (a parameter or region argument)", cursor.0),
+                    || format!("t{} (a parameter or region argument)", cursor.get()),
                     |d| {
                         format!(
                             "t{} = `{:?}` of shape {:?}",
-                            cursor.0,
+                            cursor.get(),
                             d.op_type,
                             super::lower_ktir_to_superdsc::shape_2d(d)
                         )
@@ -3582,7 +3580,7 @@ fn program_broadcast_chains(
                      vector, so without one the operand's extent is unproven and addressing it as a \
                      broadcast would read past its end.",
                     f.name,
-                    bc.result.map_or(u32::MAX, |r| r.0),
+                    bc.result.map_or(u32::MAX, |r| r.get()),
                     if flat {
                         " (for the rank > 2 flat form: nor does its own proof hold — `Col` needs \
                          one source element per result row, `Mb` needs a one-flat-row source)"
@@ -4873,7 +4871,7 @@ impl<'a> OpScratch<'a> {
                 mint_scratch(m.node, m.layout, m.floor, result, which),
                 m.layout,
             )),
-            None => Err(crate::superdsc_error::SuperDscError(format!(
+            None => Err(crate::superdsc_error::SuperDscError::new(format!(
                 "{}: an op mints its own {which:?} on its result value, and this one states none",
                 m.node.func.name
             ))),
@@ -5606,7 +5604,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
             }) else {
                 return err(format!(
                     "{}: the walk's carried value %{} states no shaped init",
-                    f.name, c.arg.0
+                    f.name,
+                    c.arg.get()
                 ));
             };
             // The carried buffer is its init's format, reserved and seeded at it.
@@ -5871,9 +5870,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             sym_id_base,
                             Some(layout),
                         )
-                        .map_err(|message| Error {
-                            message: format!("{}: {message}", f.name),
-                        })?,
+                        .map_err(|message| Error::new(format!("{}: {message}", f.name)))?,
                     );
                 }
                 if let Some(w) = block_landing_cols(c, i64::from(stick)) {
@@ -6388,9 +6385,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                 let base = crate::superdsc_opspec::EntryBase::of_entries(
                                     g.first_entry.entries() + first,
                                 )
-                                .map_err(|message| Error {
-                                    message: format!("{}: {message}", f.name),
-                                })?;
+                                .map_err(|message| Error::new(format!("{}: {message}", f.name)))?;
                                 out.push(
                                     crate::ir::bridge::tiled_op_sdsc_op::assemble_page_gather_copy(
                                         &format!("gather{i}_o{}", gathered.tid),
@@ -6413,9 +6408,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                         sym_id_base,
                                         Some(layout),
                                     )
-                                    .map_err(|message| Error {
-                                        message: format!("{}: {message}", f.name),
-                                    })?,
+                                    .map_err(|message| Error::new(format!("{}: {message}", f.name)))?,
                                 );
                             }
                             Some(Region {
@@ -6466,11 +6459,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         // Every frame but the prompt trip's query-row-major one reads the rows
                         // stick-major.
                         let stick_rows = || {
-                            r.ok_or_else(|| Error {
-                                message: format!(
+                            r.ok_or_else(|| {
+                                Error::new(format!(
                                     "{}: the gathered rows were laid only query-row-major",
                                     f.name
-                                ),
+                                ))
                             })
                         };
                         if let Some((t_res, frame, sticks, geom)) = pair {
@@ -6781,9 +6774,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             plane,
                             entries,
                         )
-                        .map_err(|e| Error {
-                            message: format!("{}: `{:?}` {}", f.name, op.op_type, e),
-                        })?;
+                        .map_err(|e| Error::new(format!("{}: `{:?}` {}", f.name, op.op_type, e)))?;
                         land_page::<crate::superdsc_opspec::Fp16, T>(
                             PageCx {
                                 k,
@@ -6816,9 +6807,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         continue;
                     }
                     let frame = crate::superdsc_opspec::LandingFrame::of(&to, plane, entries)
-                        .map_err(|e| Error {
-                            message: format!("{}: `{:?}` {}", f.name, op.op_type, e),
-                        })?;
+                        .map_err(|e| Error::new(format!("{}: `{:?}` {}", f.name, op.op_type, e)))?;
                     // ⭐ THE PAGE'S FORMAT — THE DATA→TYPE DOOR: the gathered view's own element
                     // type, read ONCE, here, each format by name. A 16-bit page lands as it is; a
                     // float8 page lands widened by its own gather, one `fp8todl16` a leg
@@ -7030,9 +7019,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         let base = crate::superdsc_opspec::EntryBase::of_entries(
                             sc.first_entry.entries() + first,
                         )
-                        .map_err(|message| Error {
-                            message: format!("{}: {message}", f.name),
-                        })?;
+                        .map_err(|message| Error::new(format!("{}: {message}", f.name)))?;
                         out.push(
                             crate::ir::bridge::tiled_op_sdsc_op::assemble_scatter_copy(
                                 &format!("scatter{i}_o{}", sc.value_tid),
@@ -7053,9 +7040,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                 sym_id_base,
                                 Some(layout),
                             )
-                            .map_err(|message| Error {
-                                message: format!("{}: {message}", f.name),
-                            })?,
+                            .map_err(|message| Error::new(format!("{}: {message}", f.name)))?,
                         );
                     }
                     out.push(permute(
@@ -7631,8 +7616,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
                  needs a `Program` variant",
                 f.name,
                 op.op_type,
-                op.result.map_or(-1, |r| i64::from(r.0)),
-                op.operands.iter().map(|v| v.0).collect::<Vec<_>>()
+                op.result.map_or(-1, |r| i64::from(r.get())),
+                op.operands.iter().map(|v| v.get()).collect::<Vec<_>>()
             ));
         };
 
@@ -7860,9 +7845,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         &r,
                         bcast_axes[i].expect("bcast_flat is set only where an axis is"),
                     )
-                    .map_err(|e| Error {
-                        message: format!("{}: {e}", f.name),
-                    })?;
+                    .map_err(|e| Error::new(format!("{}: {e}", f.name)))?;
                 }
                 r.is_out = false;
                 Ok(r)
@@ -7917,7 +7900,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                  value to fill)",
                                 f.name,
                                 op.op_type,
-                                v.0,
+                                v.get(),
                                 f.ops_deep()
                                     .iter()
                                     .find(|o| o.result == Some(*v))
@@ -8205,7 +8188,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
             out.extend(super::lower_ktir_to_superdsc::elementwise_df(
                 &format!(
                     "{}: the per-row scalars `%{}` repeated",
-                    f.name, named_values[i].0
+                    f.name,
+                    named_values[i].get()
                 ),
                 Elementwise::Identity,
                 &[values, column],
@@ -8251,7 +8235,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 let tid = mint_scratch(k, layout, floor, named_values[0], Scratch::TransposeRowPad);
                 let buf = super::padded::Buf::declare(layout, tid, [padded, cols], [padded, cols]);
                 let (copy, rows) = super::padded::rows_into(
-                    &format!("{}: `%{}` stick-padded", f.name, named_values[0].0),
+                    &format!("{}: `%{}` stick-padded", f.name, named_values[0].get()),
                     src,
                     mb,
                     buf,
@@ -8580,7 +8564,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                              buffer can be sized for it",
                             f.name,
                             op.op_type,
-                            res.0,
+                            res.get(),
                             dims,
                             dims.len()
                         ));
@@ -8701,7 +8685,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         "{}: the walk's carried %{} is read after the op that writes its next \
                          value — the card holds ONE buffer per carried value, so the program must \
                          read the old value before it computes the new one",
-                        f.name, arg.0
+                        f.name,
+                        arg.get()
                     ));
                 }
             }
@@ -9361,7 +9346,8 @@ impl Frames {
                  it is held in no world of its own; the consumer reads its source through the \
                  spray's operand mode. A world asked of the sprayed result is a reader pointing \
                  at the wrong value",
-                f.name, v.0
+                f.name,
+                v.get()
             ));
         }
         match self.world.get(&v) {
@@ -9370,7 +9356,8 @@ impl Frames {
                 "{}: `%{}` carries no frame fact — the solve indexed no class for it. A value \
                  the pass never indexed is stated through other means (plumbing, a view, a \
                  store), and a world asked of it is a reader pointing at the wrong value",
-                f.name, v.0
+                f.name,
+                v.get()
             )),
         }
     }
@@ -9407,7 +9394,8 @@ fn folds_its_stick(f: &IRFunction<'static>, res: Ssa, o: &Operation<'_>) -> Resu
             return err(format!(
                 "{}: the reduce `%{}` states no shaped result, so which axis it folds — its \
                  input's own stick axis or a leading one — cannot be decided",
-                f.name, res.0
+                f.name,
+                res.get()
             ));
         }
     };
@@ -9807,7 +9795,8 @@ fn assign_frames(
                  solve holds in NO world, so no join or anchor may be stated through it. The site \
                  that read it must skip it as the reduction, the shape ops, and the elementwise \
                  lanes do, or address it through its spray's own operand mode",
-                f.name, v.0
+                f.name,
+                v.get()
             ))
         } else {
             Ok(index[&v])
@@ -9815,9 +9804,7 @@ fn assign_frames(
     };
     // The union-find's own refusals are typed facts, worded once by their Display —
     // one adapter renders that wording into the bake error, no re-wording.
-    let as_err = |e: crate::union_find::Refusal<World>| Error {
-        message: e.to_string(),
-    };
+    let as_err = |e: crate::union_find::Refusal<World>| Error::new(e.to_string());
     // ── THE WALK'S CARRIES, when the function still states its loop: the for's own
     // correspondence — arg, init, yield and result, stated once by [`Defs::carries`]
     // (the same law [`loop_fold::flatten`] proves and drops). ──
@@ -9828,7 +9815,9 @@ fn assign_frames(
         for (i, c) in Defs::carries(f, o)?.into_iter().enumerate() {
             let why = format!(
                 "{}: the walk carries %{}/{} — its arg, init, yield and result are one buffer",
-                f.name, c.arg.0, i
+                f.name,
+                c.arg.get(),
+                i
             );
             if let Some(init) = c.init {
                 uf.join(idx(c.arg)?, idx(init)?, &why).map_err(as_err)?;
@@ -9846,7 +9835,8 @@ fn assign_frames(
         for c in &fold.carried {
             let why = format!(
                 "{}: the walk carries %{} — its arg, init, yield and result are one buffer",
-                f.name, c.arg.0
+                f.name,
+                c.arg.get()
             );
             uf.join(idx(c.arg)?, idx(c.init)?, &why).map_err(as_err)?;
             uf.join(idx(c.arg)?, idx(c.yielded)?, &why)
@@ -9878,7 +9868,8 @@ fn assign_frames(
                             &format!(
                                 "{}: the trailing-axis spray of `%{}` states one value per output \
                                  row",
-                                f.name, res.0
+                                f.name,
+                                res.get()
                             ),
                         )
                         .map_err(as_err)?,
@@ -9891,7 +9882,8 @@ fn assign_frames(
                             World::Column,
                             &format!(
                                 "{}: the per-row scalars' spray of `%{}` states one value per row",
-                                f.name, res.0
+                                f.name,
+                                res.get()
                             ),
                         )
                         .map_err(as_err)?,
@@ -9909,7 +9901,8 @@ fn assign_frames(
                         World::Column,
                         &format!(
                             "{}: the stick fold `%{}` writes one value per row",
-                            f.name, res.0
+                            f.name,
+                            res.get()
                         ),
                     )
                     .map_err(as_err)?;
@@ -9922,7 +9915,8 @@ fn assign_frames(
                             idx(x)?,
                             &format!(
                                 "{}: the leading fold `%{}` writes a tile of its operand's rows",
-                                f.name, res.0
+                                f.name,
+                                res.get()
                             ),
                         )
                         .map_err(as_err)?;
@@ -9938,7 +9932,7 @@ fn assign_frames(
                         uf.join(
                             idx(res)?,
                             idx(x)?,
-                            &format!("{}: the shape op `%{}` moves no element", f.name, res.0),
+                            &format!("{}: the shape op `%{}` moves no element", f.name, res.get()),
                         )
                         .map_err(as_err)?;
                     }
@@ -9952,7 +9946,8 @@ fn assign_frames(
                         World::Row,
                         &format!(
                             "{}: the contraction `%{}` writes a dense tile",
-                            f.name, res.0
+                            f.name,
+                            res.get()
                         ),
                     )
                     .map_err(as_err)?;
@@ -9966,7 +9961,8 @@ fn assign_frames(
                         load_world(o, &defs, &column_fed),
                         &format!(
                             "{}: the load `%{}` reads the frame its tile states",
-                            f.name, res.0
+                            f.name,
+                            res.get()
                         ),
                     )
                     .map_err(as_err)?;
@@ -10008,7 +10004,9 @@ fn assign_frames(
                             idx(v)?,
                             &format!(
                                 "{}: `{:?}` reads `%{}` lane for lane — one frame",
-                                f.name, o.op_type, v.0
+                                f.name,
+                                o.op_type,
+                                v.get()
                             ),
                         )
                         .map_err(as_err)?;
@@ -10032,7 +10030,11 @@ fn assign_frames(
                              pointwise modes address a lane-for-lane tile, one scalar per row, \
                              and a stated spray; this operand is none of them, so its frame is \
                              named rather than guessed",
-                            f.name, o.op_type, v.0, n, res_rows
+                            f.name,
+                            o.op_type,
+                            v.get(),
+                            n,
+                            res_rows
                         ));
                     }
                 }
@@ -10061,7 +10063,12 @@ fn assign_frames(
                  is the `In::col` reading, and only the column frame supplies it. The device's \
                  pointwise modes address a lane-for-lane tile, one scalar per row, and a stated \
                  spray; this operand is none of them, so its frame is named rather than guessed",
-                f.name, c.op.op_type, c.operand.0, c.operand_numel, c.res_numel, c.res_rows
+                f.name,
+                c.op.op_type,
+                c.operand.get(),
+                c.operand_numel,
+                c.res_numel,
+                c.res_rows
             ));
         }
     }
@@ -10282,9 +10289,10 @@ trait PageFormat: crate::superdsc_opspec::DataFormat {
         sym_id_base: &mut i64,
     ) -> Result<Vec<super::EmittedOp<T>>, Error> {
         let name = p.k.func.name;
-        let frame = p.frame.in_format::<Self>().map_err(|e| Error {
-            message: format!("{name}: the page {e}"),
-        })?;
+        let frame = p
+            .frame
+            .in_format::<Self>()
+            .map_err(|e| Error::new(format!("{name}: the page {e}")))?;
         page_legs::<Self::Leg, T>(
             name,
             p.g,
@@ -10321,8 +10329,11 @@ impl PageFormat for crate::superdsc_opspec::Fp8 {
             [w] if w.op_type == OpKind::ArithExtf
                 && w.result_type.and_then(|t| t.elem()) == Some(DType::F16) =>
             {
-                w.result.ok_or_else(|| Error {
-                    message: format!("{}: the float8 page's widen states no result", f.name),
+                w.result.ok_or_else(|| {
+                    Error::new(format!(
+                        "{}: the float8 page's widen states no result",
+                        f.name
+                    ))
                 })
             }
             _ => err(format!(
@@ -10357,9 +10368,7 @@ fn page_legs<L: crate::ir::bridge::tiled_op_sdsc_op::LandingOp, T: crate::collec
         let base = g
             .first_entry
             .plus_entries(run_start.entries())
-            .map_err(|message| Error {
-                message: format!("{name}: {message}"),
-            })?;
+            .map_err(|message| Error::new(format!("{name}: {message}")))?;
         ops.push(
             crate::ir::bridge::tiled_op_sdsc_op::assemble_index_select::<L, T>(
                 &format!(
@@ -10380,9 +10389,7 @@ fn page_legs<L: crate::ir::bridge::tiled_op_sdsc_op::LandingOp, T: crate::collec
                 sym_id_base,
                 Some(layout),
             )
-            .map_err(|message| Error {
-                message: format!("{name}: {message}"),
-            })?,
+            .map_err(|message| Error::new(format!("{name}: {message}")))?,
         );
         emitted += run.get();
     }
@@ -10693,9 +10700,7 @@ fn permute<T: crate::collective::Tp>(
         sym_id_base,
         layout,
     )
-    .map_err(|message| Error {
-        message: format!("{name}: {message}"),
-    })
+    .map_err(|message| Error::new(format!("{name}: {message}")))
 }
 
 /// A block of `rows` rows of `heads` heads, each head `sticks` sticks wide.
@@ -10894,7 +10899,8 @@ fn stated_dims(f: &IRFunction<'static>, v: Ssa) -> Result<Vec<i64>, Error> {
         return err(format!(
             "{}: %{} states no tensor type, so whether a shape op re-frames it or moves its \
              bytes cannot be decided",
-            f.name, v.0
+            f.name,
+            v.get()
         ));
     };
     Ok(dims.to_vec())
@@ -11006,12 +11012,12 @@ fn page_gather_of(
     let entries = u32::try_from(dims[d])
         .ok()
         .and_then(std::num::NonZeroU32::new)
-        .ok_or_else(|| Error {
-            message: format!(
+        .ok_or_else(|| {
+            Error::new(format!(
                 "{}: the gather's tile states {} entries — a gather of no entries has no \
                      plane to re-frame",
                 f.name, dims[d]
-            ),
+            ))
         })?;
     let slab: i64 = dims
         .iter()
@@ -11030,13 +11036,11 @@ fn page_gather_of(
     let sticks = u32::try_from(slab / stick)
         .ok()
         .and_then(std::num::NonZeroU32::new)
-        .ok_or_else(|| Error {
-            message: format!(
+        .ok_or_else(|| Error::new(format!(
                 "{}: the gather's tile states a plane of {} sticks — no non-zero u32 plane holds it",
                 f.name,
                 slab / stick
-            ),
-        })?;
+            )))?;
     Ok((
         Gather {
             entries: entries.get(),
@@ -11132,9 +11136,7 @@ fn token_stick_extents(name: &str, rows: u32, n: u32, k: u32) -> Result<(u32, u3
         ));
     };
     let padded = crate::superdsc_opspec::StickExtent::<crate::superdsc_opspec::Fp16>::padding(rows)
-        .map_err(|message| Error {
-            message: format!("{name}: {message}"),
-        })?
+        .map_err(|message| Error::new(format!("{name}: {message}")))?
         .elems();
     Ok((padded, slots))
 }
@@ -11539,7 +11541,8 @@ fn gathered_value_materializes<T: crate::collective::Tp>(
         return err(format!(
             "{}: the walk proved an op reads a gather whose tile is t{}, but no operation in this \
              function states that result — the walk and the program disagree",
-            f.name, g.tile.0,
+            f.name,
+            g.tile.get(),
         ));
     };
     let gathered_result = g.load;
@@ -11591,11 +11594,8 @@ fn gathered_value_materializes<T: crate::collective::Tp>(
     // ⭐ THE RUN — the program's stick-checked anchor plus the whole sticks these rows span
     // ([`StickRun::covering`]). The constructor's start half re-states `gathers_of`'s anchor
     // check at the door that builds the legs, so a mid-stick anchor has no path around it.
-    let run = crate::superdsc_opspec::StickRun::covering(g.first_entry.entries(), rows).map_err(
-        |msg| Error {
-            message: format!("{}: {msg}", f.name),
-        },
-    )?;
+    let run = crate::superdsc_opspec::StickRun::covering(g.first_entry.entries(), rows)
+        .map_err(|msg| Error::new(format!("{}: {msg}", f.name)))?;
     let copied = super::assemble_pointwise_broadcast_gather(
         super::PointwiseGather {
             op_name: &inter_name,
@@ -11644,7 +11644,8 @@ fn sprayed_value_materializes<T: crate::collective::Tp>(
         return err(format!(
             "{}: the spray `%{}` a contraction reads needs a `BundleLayout` to hold its \
              materialized tile -- `layout: None` is the unit-test arm and cannot place one",
-            f.name, value.0
+            f.name,
+            value.get()
         ));
     };
     let dims = stated_dims(f, value)?;
@@ -11676,7 +11677,7 @@ fn sprayed_value_materializes<T: crate::collective::Tp>(
         layout.synth_df(crate::place::SynthId::Act(tid), &[1, width], df);
         let row = Region::whole(tid, [lit(1), lit(width)], true);
         out.extend(super::lower_ktir_to_superdsc::elementwise_df(
-            &format!("{}: the spray `%{}`'s row copied out", f.name, value.0),
+            &format!("{}: the spray `%{}`'s row copied out", f.name, value.get()),
             Elementwise::Identity,
             &[
                 Region {
@@ -11698,7 +11699,7 @@ fn sprayed_value_materializes<T: crate::collective::Tp>(
         src
     };
     out.extend(super::lower_ktir_to_superdsc::elementwise_df(
-        &format!("{}: the spray `%{}` materialized", f.name, value.0),
+        &format!("{}: the spray `%{}` materialized", f.name, value.get()),
         Elementwise::Identity,
         &[
             Region {
@@ -11759,7 +11760,13 @@ mod broadcast_chain_tests {
         res: &'static [i64],
     ) -> IRFunction<'static> {
         let a: &'static Arena = Arena::global();
-        let (src, exp, col, emp, bc) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4));
+        let (src, exp, col, emp, bc) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+        );
         let mut ops = vec![];
         if via_expand {
             ops.push(
@@ -11829,7 +11836,13 @@ mod broadcast_chain_tests {
         bdims: &'static [i64],
     ) -> IRFunction<'static> {
         let a: &'static Arena = Arena::global();
-        let (src, mid, col, emp, bc) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4));
+        let (src, mid, col, emp, bc) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+        );
         let sh = |op: Operation<'static>, s: &'static [i64]| {
             op.with_attr(a, AttrKey::Shape, Attr::IntList(s))
         };
@@ -11880,7 +11893,7 @@ mod broadcast_chain_tests {
     ) -> String {
         program_broadcast_chains(&chain(target, bdims, via, res))
             .err()
-            .map(|e| e.message)
+            .map(|e| e.get().to_owned())
             .unwrap_or_else(|| panic!("expected a refusal for target={target:?} bdims={bdims:?}"))
     }
 
@@ -11893,7 +11906,7 @@ mod broadcast_chain_tests {
     ) -> String {
         program_broadcast_chains(&chain3(src_shape, relay, collapse, res, bdims))
             .err()
-            .map(|e| e.message)
+            .map(|e| e.get().to_owned())
             .unwrap_or_else(|| {
                 panic!("expected a rank-3 refusal for src={src_shape:?} bdims={bdims:?}")
             })
@@ -11907,7 +11920,7 @@ mod broadcast_chain_tests {
         let f = chain(&[64, 1], Some(&[1]), true, &[64, 64]);
         let (map, consumed) = program_broadcast_chains(&f).expect("the softmax's own chain");
         let b = map
-            .get(&Ssa(4))
+            .get(&Ssa::new(4))
             .expect("the broadcast's result is what a consumer names");
         assert_eq!(
             b.axis,
@@ -11916,10 +11929,10 @@ mod broadcast_chain_tests {
         );
         assert_eq!(
             b.src,
-            Ssa(0),
+            Ssa::new(0),
             "the consumer must read the rank-2 SOURCE, not the chain"
         );
-        for v in [Ssa(1), Ssa(2), Ssa(4)] {
+        for v in [Ssa::new(1), Ssa::new(2), Ssa::new(4)] {
             assert!(
                 consumed.contains(&v),
                 "{v:?} is plumbing and must be lowered by nothing"
@@ -11935,7 +11948,7 @@ mod broadcast_chain_tests {
         let f = chain(&[1, 128], Some(&[0]), true, &[64, 128]);
         let (map, _) = program_broadcast_chains(&f).expect("the rmsnorm gain's own chain");
         assert_eq!(
-            map[&Ssa(4)].axis,
+            map[&Ssa::new(4)].axis,
             BcastAxis::Mb,
             "`Dimensions=[0]` sprays down the rows"
         );
@@ -12023,7 +12036,7 @@ mod broadcast_chain_tests {
         );
         let (map, consumed) = program_broadcast_chains(&f).expect("the running max's own chain");
         let b = map
-            .get(&Ssa(4))
+            .get(&Ssa::new(4))
             .expect("the broadcast's result is what a consumer names");
         assert_eq!(
             b.axis,
@@ -12036,10 +12049,10 @@ mod broadcast_chain_tests {
         );
         assert_eq!(
             b.src,
-            Ssa(0),
+            Ssa::new(0),
             "the consumer must read the rank-2 SOURCE (the running max), not the plumbing"
         );
-        for v in [Ssa(1), Ssa(2), Ssa(4)] {
+        for v in [Ssa::new(1), Ssa::new(2), Ssa::new(4)] {
             assert!(
                 consumed.contains(&v),
                 "{v:?} is plumbing and must be lowered by nothing"
@@ -12065,7 +12078,7 @@ mod broadcast_chain_tests {
         );
         let (map, _) = program_broadcast_chains(&f).expect("the one-row vector's own chain");
         let b = map
-            .get(&Ssa(4))
+            .get(&Ssa::new(4))
             .expect("the broadcast's result is what a consumer names");
         assert_eq!(
             b.axis,
@@ -12077,7 +12090,7 @@ mod broadcast_chain_tests {
             "the fold restates `[8, 1, 64]` as the rank-2 `[8, 64]`: the rank-2 `Mb`, not the \
              flat presentation"
         );
-        assert_eq!(b.src, Ssa(0), "the consumer reads the rank-2 SOURCE");
+        assert_eq!(b.src, Ssa::new(0), "the consumer reads the rank-2 SOURCE");
     }
 
     /// ⭐⭐⭐ THE (4, 1) GQA FORM, FOLDED — the prefill keys spray at ONE KV head per card:
@@ -12098,7 +12111,7 @@ mod broadcast_chain_tests {
         );
         let (map, _) = program_broadcast_chains(&f).expect("the (4,1) GQA keys chain");
         let b = map
-            .get(&Ssa(4))
+            .get(&Ssa::new(4))
             .expect("the broadcast's result is what a consumer names");
         assert_eq!(
             b.axis,
@@ -12112,7 +12125,7 @@ mod broadcast_chain_tests {
         );
         assert_eq!(
             b.src,
-            Ssa(0),
+            Ssa::new(0),
             "the walk-back reaches the rank-2 SOURCE (the keys load), not the plumbing"
         );
         // CONTROL — the (8, 2) form: the same chain with the kv axis a real spray, the class
@@ -12126,7 +12139,7 @@ mod broadcast_chain_tests {
         );
         let (map, _) = program_broadcast_chains(&f).expect("the (8,2) GQA keys chain");
         assert_eq!(
-            map[&Ssa(4)].axis,
+            map[&Ssa::new(4)].axis,
             BcastAxis::Y(super::super::lower_ktir_to_superdsc::Spray::outer(8)),
             "two KV heads spray kv and group together — the admitted leading run"
         );
@@ -12161,7 +12174,7 @@ mod broadcast_chain_tests {
         let f = chain3(&[8], Relay::Expand(&[8, 1]), &[8], &[8, 1], &[1]);
         let (map, _) = program_broadcast_chains(&f).expect("the rank-2 stick spray's own chain");
         let b = map
-            .get(&Ssa(4))
+            .get(&Ssa::new(4))
             .expect("the broadcast's result is what a consumer names");
         assert_eq!(
             b.axis,
@@ -12188,7 +12201,7 @@ mod broadcast_chain_tests {
         );
         let (map, _) = program_broadcast_chains(&f).expect("the mask add's own chain");
         let b = map
-            .get(&Ssa(4))
+            .get(&Ssa::new(4))
             .expect("the broadcast's result is what a consumer names");
         assert_eq!(
             b.axis,
@@ -12196,7 +12209,11 @@ mod broadcast_chain_tests {
             "each source row repeated 4 times in a row is the inner row spray"
         );
         assert!(!b.flat, "the spray's source is the `[mb, out]` tile itself");
-        assert_eq!(b.src, Ssa(0), "the walk-back reaches the rank-2 SOURCE");
+        assert_eq!(
+            b.src,
+            Ssa::new(0),
+            "the walk-back reaches the rank-2 SOURCE"
+        );
     }
 
     /// ⛔ AN INNER SPRAY WHOSE SOURCE IS NOT THE RESULT'S LEADING ROWS — a 128-row source under a
@@ -12259,7 +12276,7 @@ mod broadcast_chain_tests {
         );
         let (map, consumed) = program_broadcast_chains(&f).expect("the J-slot merge's own chain");
         let b = map
-            .get(&Ssa(4))
+            .get(&Ssa::new(4))
             .expect("the broadcast's result is what a consumer names");
         assert_eq!(
             b.axis,
@@ -12273,10 +12290,10 @@ mod broadcast_chain_tests {
         );
         assert_eq!(
             b.src,
-            Ssa(0),
+            Ssa::new(0),
             "the walk-back crossed the numel-preserving reshape to the rank-2 SOURCE (merged)"
         );
-        for v in [Ssa(1), Ssa(2), Ssa(4)] {
+        for v in [Ssa::new(1), Ssa::new(2), Ssa::new(4)] {
             assert!(
                 consumed.contains(&v),
                 "{v:?} is plumbing and must be lowered by nothing"
@@ -12370,7 +12387,13 @@ mod broadcast_chain_tests {
         res: &'static [i64],
     ) -> IRFunction<'static> {
         let a: &'static Arena = Arena::global();
-        let (src, conv, col, emp, bc) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4));
+        let (src, conv, col, emp, bc) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+        );
         let sh = |op: Operation<'static>, s: &'static [i64]| {
             op.with_attr(a, AttrKey::Shape, Attr::IntList(s))
         };
@@ -12423,7 +12446,7 @@ mod broadcast_chain_tests {
     ) -> String {
         program_broadcast_chains(&chain_conv(load_shape, conv_shape, arg_source, res))
             .err()
-            .map(|e| e.message)
+            .map(|e| e.get().to_owned())
             .unwrap_or_else(|| {
                 panic!(
                     "expected a convert-chain refusal for load={load_shape:?} conv={conv_shape:?}"
@@ -12450,7 +12473,7 @@ mod broadcast_chain_tests {
         let f = chain_conv(&[1, 1], &[1, 1], false, &[1, 64]);
         let (map, consumed) = program_broadcast_chains(&f).expect("the gate's own chain");
         let b = map
-            .get(&Ssa(4))
+            .get(&Ssa::new(4))
             .expect("the broadcast's result is what a consumer names");
         assert_eq!(
             b.axis,
@@ -12459,17 +12482,17 @@ mod broadcast_chain_tests {
         );
         assert_eq!(
             b.src,
-            Ssa(1),
+            Ssa::new(1),
             "the consumer binds the CONVERT'S result — the minted intermediate it emits into"
         );
-        for v in [Ssa(2), Ssa(4)] {
+        for v in [Ssa::new(2), Ssa::new(4)] {
             assert!(
                 consumed.contains(&v),
                 "{v:?} is plumbing and must be lowered by nothing"
             );
         }
         assert!(
-            !consumed.contains(&Ssa(1)),
+            !consumed.contains(&Ssa::new(1)),
             "the sitofp EMITS (`Lowering::Convert`) — a convert is never plumbing"
         );
     }
@@ -12664,10 +12687,10 @@ mod swept_window_law_tests {
             panic!("a 42-row result type over a 64-row sweep is the leak the law exists for");
         };
         assert!(
-            m.message
+            m.get()
                 .contains("result type states 42 row(s) while its operands sweep 64"),
             "names the arithmetic: {:?}",
-            m.message
+            m.get()
         );
     }
 
@@ -12700,9 +12723,9 @@ mod swept_window_law_tests {
             panic!("one value behind two views names two different tensors");
         };
         assert!(
-            m.message.contains("DIFFERENT views (64 and 32 rows)"),
+            m.get().contains("DIFFERENT views (64 and 32 rows)"),
             "names the two views: {:?}",
-            m.message
+            m.get()
         );
     }
 
@@ -12776,11 +12799,16 @@ mod card_bytes_tests {
         let a: &'static Arena = Arena::global();
         let op = Operation {
             result_type: op_type,
-            ..Operation::new(a, Some(Ssa(5)), OpKind::ArithMulf, &[Ssa(0), Ssa(1)])
+            ..Operation::new(
+                a,
+                Some(Ssa::new(5)),
+                OpKind::ArithMulf,
+                &[Ssa::new(0), Ssa::new(1)],
+            )
         };
         let reshape = Operation {
             result_type: shape_type,
-            ..Operation::new(a, Some(Ssa(6)), OpKind::TensorReshape, &[Ssa(5)])
+            ..Operation::new(a, Some(Ssa::new(6)), OpKind::TensorReshape, &[Ssa::new(5)])
         };
         let mut ops = vec![op, reshape];
         if with_store {
@@ -12788,7 +12816,7 @@ mod card_bytes_tests {
                 a,
                 None,
                 OpKind::KtdpStore,
-                &[Ssa(6), Ssa(7)],
+                &[Ssa::new(6), Ssa::new(7)],
             ));
         }
         let f = IRFunction {
@@ -12811,14 +12839,14 @@ mod card_bytes_tests {
         let e = stored_through_shape(f, op)
             .expect_err("a live through-path with unstated shapes is refused, not defaulted");
         assert!(
-            e.message.contains("states no tensor type"),
+            e.get().contains("states no tensor type"),
             "names the missing fact: {}",
-            e.message
+            e.get()
         );
         assert!(
-            e.message.contains("%5"),
+            e.get().contains("%5"),
             "names the value that states it: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -12882,13 +12910,13 @@ mod card_bytes_tests {
         let a: &'static Arena = Arena::global();
         let f: &'static IRFunction<'static> = Box::leak(Box::new(IRFunction {
             name: "arg_probe",
-            arguments: a.args(vec![(Ssa(0), tensor(&[3, 5]))]),
+            arguments: a.args(vec![(Ssa::new(0), tensor(&[3, 5]))]),
             operations: a.ops(vec![]),
             grid: (1, 1, 1),
             return_type: None,
         }));
         assert_eq!(
-            stated_dims(f, Ssa(0)).expect("the signature states the shape"),
+            stated_dims(f, Ssa::new(0)).expect("the signature states the shape"),
             vec![3, 5]
         );
     }
@@ -12909,9 +12937,9 @@ mod matmul_orientation_tests {
         let a: &'static Arena = Arena::global();
         let mut op = Operation::new(
             a,
-            Some(Ssa(9)),
+            Some(Ssa::new(9)),
             OpKind::LinalgMatmul,
-            &[Ssa(0), Ssa(1), Ssa(2)],
+            &[Ssa::new(0), Ssa::new(1), Ssa::new(2)],
         );
         if let Some(m) = maps {
             let list: Vec<AffineMap<'static>> = m
@@ -12987,19 +13015,19 @@ mod matmul_orientation_tests {
         let e = transposed_b_is_placeable("probe", BOrient::TransposeB, false)
             .expect_err("an in-register value has no host stage and no cache write");
         assert!(
-            e.message.contains("COMPUTED value"),
+            e.get().contains("COMPUTED value"),
             "names WHAT is wrong with the operand, not merely that it was rejected: {}",
-            e.message
+            e.get()
         );
         assert!(
-            e.message.contains("k == n"),
+            e.get().contains("k == n"),
             "and says why no extent guard downstream can catch it: {}",
-            e.message
+            e.get()
         );
         assert!(
-            e.message.contains("Program::Transpose"),
+            e.get().contains("Program::Transpose"),
             "and names what the producer must emit instead, so the refusal is actionable: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -13024,9 +13052,9 @@ mod matmul_orientation_tests {
         let (f, op) = mm(Some([[0, 2], [1, 2], [1, 0]]));
         let e = matmul_b_orientation(f, op).expect_err("a permuted C is not either form");
         assert!(
-            e.message.contains("NEITHER") && e.message.contains("k == n"),
+            e.get().contains("NEITHER") && e.get().contains("k == n"),
             "names that it is neither, and why an extent guard cannot catch it: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -13039,9 +13067,9 @@ mod matmul_orientation_tests {
         let a: &'static Arena = Arena::global();
         let op = Operation::new(
             a,
-            Some(Ssa(9)),
+            Some(Ssa::new(9)),
             OpKind::LinalgMatmul,
-            &[Ssa(0), Ssa(1), Ssa(2)],
+            &[Ssa::new(0), Ssa::new(1), Ssa::new(2)],
         )
         .with_attr(a, AttrKey::IndexingMaps, Attr::Int(0));
         let f = IRFunction {
@@ -13055,9 +13083,9 @@ mod matmul_orientation_tests {
         let op = &f.operations[0];
         let e = matmul_b_orientation(f, op).expect_err("an unreadable form is not the default");
         assert!(
-            e.message.contains("unreadable") && e.message.contains("indexing_maps"),
+            e.get().contains("unreadable") && e.get().contains("indexing_maps"),
             "names the attribute and that its form, not its absence, is the problem: {}",
-            e.message
+            e.get()
         );
     }
 }
@@ -13085,8 +13113,14 @@ mod silu_chain_tests {
 
     fn chain(add_const: f64, div_num: Num, terminal_mul: bool) -> IRFunction<'static> {
         let a: &'static Arena = Arena::global();
-        let (g, u, c1, sp) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
-        let (neg, exp, add, div, mul) = (Ssa(4), Ssa(5), Ssa(6), Ssa(7), Ssa(8));
+        let (g, u, c1, sp) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
+        let (neg, exp, add, div, mul) = (
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+            Ssa::new(8),
+        );
         let mut ops = vec![
             Operation::new(a, Some(c1), OpKind::ArithConstant, &[]).with_attr(
                 a,
@@ -13124,8 +13158,8 @@ mod silu_chain_tests {
     /// `KtdpStore` states the form.
     fn stored_chain() -> IRFunction<'static> {
         let a: &'static Arena = Arena::global();
-        let (g, c1, sp) = (Ssa(0), Ssa(1), Ssa(2));
-        let (neg, exp, add, div) = (Ssa(3), Ssa(4), Ssa(5), Ssa(6));
+        let (g, c1, sp) = (Ssa::new(0), Ssa::new(1), Ssa::new(2));
+        let (neg, exp, add, div) = (Ssa::new(3), Ssa::new(4), Ssa::new(5), Ssa::new(6));
         let ops = vec![
             Operation::new(a, Some(c1), OpKind::ArithConstant, &[]).with_attr(
                 a,
@@ -13156,16 +13190,24 @@ mod silu_chain_tests {
         let cs = program_silu_mul_chains(&f).expect("the matching chain must be recognised");
         assert_eq!(cs.len(), 1, "one `arith.negf` heads one chain");
         let c = &cs[0];
-        assert_eq!(c.gate, Ssa(0), "the gate is the value the negate consumed");
-        assert_eq!(c.up, Some(Ssa(1)), "`up` is the multiply's other operand");
+        assert_eq!(
+            c.gate,
+            Ssa::new(0),
+            "the gate is the value the negate consumed"
+        );
+        assert_eq!(
+            c.up,
+            Some(Ssa::new(1)),
+            "`up` is the multiply's other operand"
+        );
         assert_eq!(
             c.mul,
-            Ssa(8),
+            Ssa::new(8),
             "the terminal multiply's result is what the program produces"
         );
         assert_eq!(
             c.consumed,
-            vec![Ssa(4), Ssa(5), Ssa(6), Ssa(7)],
+            vec![Ssa::new(4), Ssa::new(5), Ssa::new(6), Ssa::new(7)],
             "negate/exp/add/divide are consumed by the fusion and must be lowered by nothing"
         );
     }
@@ -13177,9 +13219,9 @@ mod silu_chain_tests {
         let e = program_silu_mul_chains(&chain(2.0, Num::Gate, true))
             .expect_err("1 + e^-x with a 2 in place of the 1 is not a sigmoid");
         assert!(
-            e.message.contains("adds 2") && e.message.contains("1/(1+e^-x)"),
+            e.get().contains("adds 2") && e.get().contains("1/(1+e^-x)"),
             "the refusal must name the constant it found and the identity it broke; got: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -13191,9 +13233,9 @@ mod silu_chain_tests {
         let e = program_silu_mul_chains(&chain(1.0, Num::Up, true))
             .expect_err("dividing something other than the gate by 1+e^-g is not a silu");
         assert!(
-            e.message.contains("NUMERATOR"),
+            e.get().contains("NUMERATOR"),
             "the refusal must name the numerator as the thing that failed; got: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -13210,19 +13252,23 @@ mod silu_chain_tests {
         let cs = program_silu_mul_chains(&f).expect("the stored longhand is the same five ops");
         assert_eq!(cs.len(), 1, "one `arith.negf` heads one chain");
         let c = &cs[0];
-        assert_eq!(c.gate, Ssa(0), "the gate is the value the negate consumed");
+        assert_eq!(
+            c.gate,
+            Ssa::new(0),
+            "the gate is the value the negate consumed"
+        );
         assert!(
             c.up.is_none(),
             "no `up`: the longhand ends at the stored `silu(x)`"
         );
         assert_eq!(
             c.mul,
-            Ssa(6),
+            Ssa::new(6),
             "the terminal is the divide's own result — the value the store writes"
         );
         assert_eq!(
             c.consumed,
-            vec![Ssa(3), Ssa(4), Ssa(5)],
+            vec![Ssa::new(3), Ssa::new(4), Ssa::new(5)],
             "negate/exp/add are consumed by the fusion; the divide is the terminal, exactly as \
              the multiply is for the fused form"
         );
@@ -13236,9 +13282,9 @@ mod silu_chain_tests {
         let e = program_silu_mul_chains(&chain(1.0, Num::Gate, false))
             .expect_err("a longhand nothing reads is not a program this door lowers");
         assert!(
-            e.message.contains("nothing reads `silu(x)`"),
+            e.get().contains("nothing reads `silu(x)`"),
             "the refusal must say the terminal is what is missing; got: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -13252,10 +13298,10 @@ mod silu_chain_tests {
         let e = program_silu_mul_chains(&chain(1.0, Num::Exp, true))
             .expect_err("a chain intermediate read twice cannot be fused away");
         assert!(
-            e.message.contains("read by 2 ops") && e.message.contains("DESTROYS"),
+            e.get().contains("read by 2 ops") && e.get().contains("DESTROYS"),
             "the refusal must say how many readers there are and that the fusion destroys the \
              value; got: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -13265,12 +13311,12 @@ mod silu_chain_tests {
         let a: &'static Arena = Arena::global();
         let f = IRFunction {
             name: "no_silu",
-            arguments: a.args(vec![(Ssa(0), IrType::Index)]),
+            arguments: a.args(vec![(Ssa::new(0), IrType::Index)]),
             operations: a.ops(vec![Operation::new(
                 a,
-                Some(Ssa(1)),
+                Some(Ssa::new(1)),
                 OpKind::MathExp,
-                &[Ssa(0)],
+                &[Ssa::new(0)],
             )]),
             grid: (1, 1, 1),
             return_type: None,
@@ -13291,9 +13337,19 @@ mod silu_chain_tests {
         let mut ops = Vec::new();
         for i in 0..2u32 {
             let b = 100 * i;
-            let (g, u, c1, sp) = (Ssa(b), Ssa(b + 1), Ssa(b + 2), Ssa(b + 3));
-            let (neg, exp, add, div, mul) =
-                (Ssa(b + 4), Ssa(b + 5), Ssa(b + 6), Ssa(b + 7), Ssa(b + 8));
+            let (g, u, c1, sp) = (
+                Ssa::new(b),
+                Ssa::new(b + 1),
+                Ssa::new(b + 2),
+                Ssa::new(b + 3),
+            );
+            let (neg, exp, add, div, mul) = (
+                Ssa::new(b + 4),
+                Ssa::new(b + 5),
+                Ssa::new(b + 6),
+                Ssa::new(b + 7),
+                Ssa::new(b + 8),
+            );
             ops.extend([
                 Operation::new(a, Some(c1), OpKind::ArithConstant, &[]).with_attr(
                     a,
@@ -13310,7 +13366,10 @@ mod silu_chain_tests {
         }
         let f = IRFunction {
             name: "two_silus",
-            arguments: a.args(vec![(Ssa(0), IrType::Index), (Ssa(100), IrType::Index)]),
+            arguments: a.args(vec![
+                (Ssa::new(0), IrType::Index),
+                (Ssa::new(100), IrType::Index),
+            ]),
             operations: a.ops(ops),
             grid: (1, 1, 1),
             return_type: None,
@@ -13319,7 +13378,7 @@ mod silu_chain_tests {
         assert_eq!(cs.len(), 2, "one chain per `arith.negf`");
         assert_eq!(
             (cs[0].gate, cs[1].gate),
-            (Ssa(0), Ssa(100)),
+            (Ssa::new(0), Ssa::new(100)),
             "each chain's gate is its own negate's operand"
         );
     }
@@ -13346,7 +13405,7 @@ mod equal_mask_tests {
     /// `second_reader` adds a second consumer of the i1, breaking the fold's one-reader seal.
     fn mask_fn(pred: &'static str, elem: DType, second_reader: bool) -> IRFunction<'static> {
         let a: &'static Arena = Arena::global();
-        let (x, y, i1, m) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
+        let (x, y, i1, m) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
         let mut ops = vec![
             Operation::new(a, Some(i1), OpKind::ArithCmpf, &[x, y]).with_attr(
                 a,
@@ -13362,7 +13421,12 @@ mod equal_mask_tests {
             },
         ];
         if second_reader {
-            ops.push(Operation::new(a, Some(Ssa(4)), OpKind::ArithUitofp, &[i1]));
+            ops.push(Operation::new(
+                a,
+                Some(Ssa::new(4)),
+                OpKind::ArithUitofp,
+                &[i1],
+            ));
         }
         IRFunction {
             name: "equal_mask_probe",
@@ -13379,12 +13443,12 @@ mod equal_mask_tests {
         let masks =
             program_equal_masks(&mask_fn("oeq", DType::F32, false)).expect("the fold never errs");
         assert_eq!(
-            masks.by_retype.get(&Ssa(3)).copied(),
-            Some((Ssa(0), Ssa(1))),
+            masks.by_retype.get(&Ssa::new(3)).copied(),
+            Some((Ssa::new(0), Ssa::new(1))),
             "the fp32 mask folds to the comparison's own operands"
         );
         assert!(
-            masks.consumed.contains(&Ssa(2)),
+            masks.consumed.contains(&Ssa::new(2)),
             "the fold consumed the i1 the device op never materialises"
         );
     }
@@ -13395,8 +13459,8 @@ mod equal_mask_tests {
         let masks =
             program_equal_masks(&mask_fn("oeq", DType::F16, false)).expect("the fold never errs");
         assert_eq!(
-            masks.by_retype.get(&Ssa(3)).copied(),
-            Some((Ssa(0), Ssa(1))),
+            masks.by_retype.get(&Ssa::new(3)).copied(),
+            Some((Ssa::new(0), Ssa::new(1))),
             "the fp16 mask folds exactly as before the gate widened"
         );
     }
@@ -13514,9 +13578,16 @@ mod rmsnorm_gain_leg_tests {
     /// are assigned in emission order.
     fn norm(gain: Gain) -> IRFunction<'static> {
         let a: &'static Arena = Arena::global();
-        let x = Ssa(0);
-        let (c_eps, sp_eps, c_inv, sp_inv) = (Ssa(1), Ssa(2), Ssa(3), Ssa(4));
-        let (sq, red, ms, add, root, scaled) = (Ssa(5), Ssa(6), Ssa(7), Ssa(8), Ssa(9), Ssa(10));
+        let x = Ssa::new(0);
+        let (c_eps, sp_eps, c_inv, sp_inv) = (Ssa::new(1), Ssa::new(2), Ssa::new(3), Ssa::new(4));
+        let (sq, red, ms, add, root, scaled) = (
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+            Ssa::new(8),
+            Ssa::new(9),
+            Ssa::new(10),
+        );
         let mut ops = vec![
             Operation::new(a, Some(c_eps), OpKind::ArithConstant, &[]).with_attr(
                 a,
@@ -13556,19 +13627,19 @@ mod rmsnorm_gain_leg_tests {
             }
             Gain::Activation => {
                 // `x̂ · (x·x)` — the other operand is computed, never broadcast: not a gain.
-                let act = Ssa(11);
+                let act = Ssa::new(11);
                 ops.push(Operation::new(a, Some(act), OpKind::ArithMulf, &[x, x]));
                 ops.push(Operation::new(
                     a,
-                    Some(Ssa(12)),
+                    Some(Ssa::new(12)),
                     OpKind::ArithMulf,
                     &[scaled, act],
                 ));
-                ops.push(Operation::new(a, None, OpKind::KtdpStore, &[Ssa(12)]));
+                ops.push(Operation::new(a, None, OpKind::KtdpStore, &[Ssa::new(12)]));
             }
             Gain::Scalar => {
                 // `x̂ · 2.0` — a splatted constant, the ScalarMul neighbour's own shape.
-                let (c, sp) = (Ssa(11), Ssa(12));
+                let (c, sp) = (Ssa::new(11), Ssa::new(12));
                 ops.push(
                     Operation::new(a, Some(c), OpKind::ArithConstant, &[]).with_attr(
                         a,
@@ -13579,33 +13650,33 @@ mod rmsnorm_gain_leg_tests {
                 ops.push(Operation::new(a, Some(sp), OpKind::TensorSplat, &[c]));
                 ops.push(Operation::new(
                     a,
-                    Some(Ssa(13)),
+                    Some(Ssa::new(13)),
                     OpKind::ArithMulf,
                     &[scaled, sp],
                 ));
-                ops.push(Operation::new(a, None, OpKind::KtdpStore, &[Ssa(13)]));
+                ops.push(Operation::new(a, None, OpKind::KtdpStore, &[Ssa::new(13)]));
             }
             Gain::Dense => {
                 // `x̂ · %d` — a dense [rows, cols] argument, read lane for lane: not a gain.
-                let d = Ssa(11);
+                let d = Ssa::new(11);
                 extra_args.push((d, IrType::Index));
                 ops.push(Operation::new(
                     a,
-                    Some(Ssa(12)),
+                    Some(Ssa::new(12)),
                     OpKind::ArithMulf,
                     &[scaled, d],
                 ));
-                ops.push(Operation::new(a, None, OpKind::KtdpStore, &[Ssa(12)]));
+                ops.push(Operation::new(a, None, OpKind::KtdpStore, &[Ssa::new(12)]));
             }
             Gain::Row | Gain::OnePlusRow => {
                 // `n1[None, :]` spelled the way the producer does: (the OnePlusScale addf over
                 // the loaded row, when the convention states one,) then expand to `[1, 128]`,
                 // collapse, and broadcast `Dimensions=[0]` down the rows.
-                extra_args.push((Ssa(15), IrType::Index));
-                let mut row = Ssa(15);
+                extra_args.push((Ssa::new(15), IrType::Index));
+                let mut row = Ssa::new(15);
                 if let Gain::OnePlusRow = gain {
                     // `w = load + 1.0` — the OnePlusScale addf over the row, BEFORE the spray.
-                    let (c1, sp1, w) = (Ssa(16), Ssa(17), Ssa(18));
+                    let (c1, sp1, w) = (Ssa::new(16), Ssa::new(17), Ssa::new(18));
                     ops.push(
                         Operation::new(a, Some(c1), OpKind::ArithConstant, &[]).with_attr(
                             a,
@@ -13617,7 +13688,7 @@ mod rmsnorm_gain_leg_tests {
                     ops.push(Operation::new(a, Some(w), OpKind::ArithAddf, &[row, sp1]));
                     row = w;
                 }
-                let (exp, col, emp, bc) = (Ssa(11), Ssa(12), Ssa(13), Ssa(14));
+                let (exp, col, emp, bc) = (Ssa::new(11), Ssa::new(12), Ssa::new(13), Ssa::new(14));
                 ops.push(
                     Operation::new(a, Some(exp), OpKind::TensorExpandShape, &[row]).with_attr(
                         a,
@@ -13640,11 +13711,11 @@ mod rmsnorm_gain_leg_tests {
                 );
                 ops.push(Operation::new(
                     a,
-                    Some(Ssa(19)),
+                    Some(Ssa::new(19)),
                     OpKind::ArithMulf,
                     &[scaled, bc],
                 ));
-                ops.push(Operation::new(a, None, OpKind::KtdpStore, &[Ssa(19)]));
+                ops.push(Operation::new(a, None, OpKind::KtdpStore, &[Ssa::new(19)]));
             }
         }
         let mut args = vec![(x, IrType::Index)];
@@ -13660,10 +13731,7 @@ mod rmsnorm_gain_leg_tests {
 
     fn chains(gain: Gain) -> Vec<RmsNormChain> {
         program_rmsnorm_chains(&norm(gain)).unwrap_or_else(|e| {
-            panic!(
-                "the {gain:?} chain must recognise, not refuse: {}",
-                e.message
-            )
+            panic!("the {gain:?} chain must recognise, not refuse: {}", e.get())
         })
     }
 
@@ -13677,9 +13745,13 @@ mod rmsnorm_gain_leg_tests {
             matches!(c.gain, GainLeg::Scale(_)),
             "the row broadcast claims the leg, Scale convention"
         );
-        assert_eq!(c.out, Ssa(19), "the gain multiply's result is the output");
+        assert_eq!(
+            c.out,
+            Ssa::new(19),
+            "the gain multiply's result is the output"
+        );
         assert!(
-            c.consumed.contains(&Ssa(10)),
+            c.consumed.contains(&Ssa::new(10)),
             "the normalised value is interior when a gain is claimed"
         );
     }
@@ -13694,7 +13766,11 @@ mod rmsnorm_gain_leg_tests {
             matches!(c.gain, GainLeg::OnePlusScale(_)),
             "the oneplus row claims the leg as OnePlusScale — the offset is the variant's meaning"
         );
-        assert_eq!(c.out, Ssa(19), "the gain multiply's result is the output");
+        assert_eq!(
+            c.out,
+            Ssa::new(19),
+            "the gain multiply's result is the output"
+        );
     }
 
     /// THE MATCH (gainless): no gain multiply, the normalised value stored direct — the chain
@@ -13710,11 +13786,11 @@ mod rmsnorm_gain_leg_tests {
         );
         assert_eq!(
             c.out,
-            Ssa(10),
+            Ssa::new(10),
             "the normalising multiply is the terminal; its result is the output"
         );
         assert!(
-            !c.consumed.contains(&Ssa(10)),
+            !c.consumed.contains(&Ssa::new(10)),
             "the output is not interior — the fused program produces it"
         );
     }
@@ -13731,7 +13807,7 @@ mod rmsnorm_gain_leg_tests {
         );
         assert_eq!(
             cs[0].out,
-            Ssa(10),
+            Ssa::new(10),
             "the chain's terminal is the normalising multiply"
         );
     }
@@ -13765,7 +13841,7 @@ mod rmsnorm_gain_leg_tests {
     #[test]
     fn a_scalar_mul_with_no_norm_is_not_a_chain() {
         let a: &'static Arena = Arena::global();
-        let (x, c, sp, m) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
+        let (x, c, sp, m) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
         let ops = vec![
             Operation::new(a, Some(c), OpKind::ArithConstant, &[]).with_attr(
                 a,
@@ -13797,10 +13873,17 @@ mod rmsnorm_gain_leg_tests {
     #[test]
     fn a_one_row_tile_gain_without_a_broadcast_is_claimed() {
         let a: &'static Arena = Arena::global();
-        let x = Ssa(0);
-        let (c_eps, sp_eps, c_inv, sp_inv) = (Ssa(1), Ssa(2), Ssa(3), Ssa(4));
-        let (sq, red, ms, add, root, scaled) = (Ssa(5), Ssa(6), Ssa(7), Ssa(8), Ssa(9), Ssa(10));
-        let (row, exp, out) = (Ssa(15), Ssa(16), Ssa(17));
+        let x = Ssa::new(0);
+        let (c_eps, sp_eps, c_inv, sp_inv) = (Ssa::new(1), Ssa::new(2), Ssa::new(3), Ssa::new(4));
+        let (sq, red, ms, add, root, scaled) = (
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+            Ssa::new(8),
+            Ssa::new(9),
+            Ssa::new(10),
+        );
+        let (row, exp, out) = (Ssa::new(15), Ssa::new(16), Ssa::new(17));
         let ops = vec![
             Operation::new(a, Some(c_eps), OpKind::ArithConstant, &[]).with_attr(
                 a,
@@ -13848,7 +13931,7 @@ mod rmsnorm_gain_leg_tests {
             return_type: None,
         };
         let cs = program_rmsnorm_chains(&f)
-            .unwrap_or_else(|e| panic!("the one-row chain must recognise: {}", e.message));
+            .unwrap_or_else(|e| panic!("the one-row chain must recognise: {}", e.get()));
         assert_eq!(cs.len(), 1, "one rsqrt heads one chain");
         assert!(
             matches!(cs[0].gain, GainLeg::Scale(_)),
@@ -13863,10 +13946,17 @@ mod rmsnorm_gain_leg_tests {
     #[test]
     fn a_one_row_tile_splat_closes_gainless() {
         let a: &'static Arena = Arena::global();
-        let x = Ssa(0);
-        let (c_eps, sp_eps, c_inv, sp_inv) = (Ssa(1), Ssa(2), Ssa(3), Ssa(4));
-        let (sq, red, ms, add, root, scaled) = (Ssa(5), Ssa(6), Ssa(7), Ssa(8), Ssa(9), Ssa(10));
-        let (c2, sp2, out) = (Ssa(11), Ssa(12), Ssa(13));
+        let x = Ssa::new(0);
+        let (c_eps, sp_eps, c_inv, sp_inv) = (Ssa::new(1), Ssa::new(2), Ssa::new(3), Ssa::new(4));
+        let (sq, red, ms, add, root, scaled) = (
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+            Ssa::new(8),
+            Ssa::new(9),
+            Ssa::new(10),
+        );
+        let (c2, sp2, out) = (Ssa::new(11), Ssa::new(12), Ssa::new(13));
         let ops = vec![
             Operation::new(a, Some(c_eps), OpKind::ArithConstant, &[]).with_attr(
                 a,
@@ -13919,7 +14009,7 @@ mod rmsnorm_gain_leg_tests {
             return_type: None,
         };
         let cs = program_rmsnorm_chains(&f)
-            .unwrap_or_else(|e| panic!("the one-row splat chain must recognise: {}", e.message));
+            .unwrap_or_else(|e| panic!("the one-row splat chain must recognise: {}", e.get()));
         assert_eq!(cs.len(), 1);
         assert!(
             matches!(cs[0].gain, GainLeg::Identity),
@@ -13968,12 +14058,19 @@ mod gelu_chain_tests {
         second_reader: bool,
     ) -> IRFunction<'static> {
         let a: &'static Arena = Arena::global();
-        let (x, y) = (Ssa(0), Ssa(1));
-        let (c1, sp1) = (Ssa(2), Ssa(3));
-        let (ck, spk) = (Ssa(4), Ssa(5));
-        let (cc, spc) = (Ssa(6), Ssa(7));
-        let (m0, m1, m2) = (Ssa(8), Ssa(9), Ssa(10));
-        let (s, v, n, e, d, g) = (Ssa(11), Ssa(12), Ssa(13), Ssa(14), Ssa(15), Ssa(16));
+        let (x, y) = (Ssa::new(0), Ssa::new(1));
+        let (c1, sp1) = (Ssa::new(2), Ssa::new(3));
+        let (ck, spk) = (Ssa::new(4), Ssa::new(5));
+        let (cc, spc) = (Ssa::new(6), Ssa::new(7));
+        let (m0, m1, m2) = (Ssa::new(8), Ssa::new(9), Ssa::new(10));
+        let (s, v, n, e, d, g) = (
+            Ssa::new(11),
+            Ssa::new(12),
+            Ssa::new(13),
+            Ssa::new(14),
+            Ssa::new(15),
+            Ssa::new(16),
+        );
         let splat = |res: Ssa, val: Ssa| Operation::new(a, Some(res), OpKind::TensorSplat, &[val]);
         let konst = |res: Ssa, val: f64| {
             Operation::new(a, Some(res), OpKind::ArithConstant, &[]).with_attr(
@@ -14025,7 +14122,7 @@ mod gelu_chain_tests {
             let top_res = top;
             ops.push(Operation::new(
                 a,
-                Some(Ssa(17)),
+                Some(Ssa::new(17)),
                 OpKind::ArithMulf,
                 &[top_res, y],
             ));
@@ -14061,12 +14158,12 @@ mod gelu_chain_tests {
         let c = &cs[0];
         assert_eq!(
             c.x,
-            Ssa(0),
+            Ssa::new(0),
             "the input is the cubic's base — the divide's numerator"
         );
         assert_eq!(
             c.out,
-            Ssa(16),
+            Ssa::new(16),
             "the terminal divide's result is what the program produces"
         );
         assert_eq!(
@@ -14076,14 +14173,14 @@ mod gelu_chain_tests {
              are consumed by the fold and must be lowered by nothing"
         );
         for interior in [
-            Ssa(8),
-            Ssa(9),
-            Ssa(10),
-            Ssa(11),
-            Ssa(12),
-            Ssa(13),
-            Ssa(14),
-            Ssa(15),
+            Ssa::new(8),
+            Ssa::new(9),
+            Ssa::new(10),
+            Ssa::new(11),
+            Ssa::new(12),
+            Ssa::new(13),
+            Ssa::new(14),
+            Ssa::new(15),
         ] {
             assert!(
                 c.consumed.contains(&interior),
@@ -14104,14 +14201,14 @@ mod gelu_chain_tests {
         let e = program_gelu_chains(&chain(0.045, 1.595_703_125, 1.0, Num::X, Deg::Cubic, false))
             .expect_err("a closed chain with an off cubic constant must refuse");
         assert!(
-            e.message.contains("cubic coefficient"),
+            e.get().contains("cubic coefficient"),
             "the refusal names the link: {}",
-            e.message
+            e.get()
         );
         assert!(
-            e.message.contains("0.045") && e.message.contains("0.044"),
+            e.get().contains("0.045") && e.get().contains("0.044"),
             "the refusal names both values: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -14129,9 +14226,9 @@ mod gelu_chain_tests {
         ))
         .expect_err("a closed chain with an off scale must refuse");
         assert!(
-            e.message.contains("scale"),
+            e.get().contains("scale"),
             "the refusal names the link: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -14204,8 +14301,8 @@ mod gelu_chain_tests {
     #[test]
     fn the_gelu_recogniser_leaves_a_silu_chain_alone() {
         let a: &'static Arena = Arena::global();
-        let (x, c1, sp) = (Ssa(0), Ssa(1), Ssa(2));
-        let (neg, exp, add, div) = (Ssa(3), Ssa(4), Ssa(5), Ssa(6));
+        let (x, c1, sp) = (Ssa::new(0), Ssa::new(1), Ssa::new(2));
+        let (neg, exp, add, div) = (Ssa::new(3), Ssa::new(4), Ssa::new(5), Ssa::new(6));
         let ops = vec![
             Operation::new(a, Some(c1), OpKind::ArithConstant, &[]).with_attr(
                 a,
@@ -14369,8 +14466,14 @@ mod frame_pass_tests {
     #[test]
     fn a_stick_fold_writes_a_column_a_leading_fold_keeps_the_operands_world() {
         let a: &'static Arena = Arena::global();
-        let (scalar, dense, red, lead, seed64, seed128) =
-            (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4), Ssa(5));
+        let (scalar, dense, red, lead, seed64, seed128) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+        );
         let f = func(
             a,
             "reduce_worlds",
@@ -14416,7 +14519,7 @@ mod frame_pass_tests {
     #[test]
     fn a_reduce_stating_no_shaped_result_is_refused_by_name() {
         let a: &'static Arena = Arena::global();
-        let (scalar, dense, seed, red) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
+        let (scalar, dense, seed, red) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
         let unstated = Operation::new(a, Some(red), OpKind::LinalgReduce, &[dense, seed])
             .with_attr(a, AttrKey::ReduceFn, Attr::Op(OpKind::ArithAddf))
             .with_attr(a, AttrKey::Dimensions, Attr::IntList(&[0]));
@@ -14435,11 +14538,11 @@ mod frame_pass_tests {
             Err(e) => e,
         };
         assert!(
-            e.message.contains("states no shaped result"),
+            e.get().contains("states no shaped result"),
             "names the missing fact: {}",
-            e.message
+            e.get()
         );
-        assert!(e.message.contains("%3"), "names the reduce: {}", e.message);
+        assert!(e.get().contains("%3"), "names the reduce: {}", e.get());
     }
 
     /// ⭐ THE CARRY'S INIT IS THE COLUMN IT SEEDS — the walk's carried init is a splat whose dims
@@ -14450,8 +14553,8 @@ mod frame_pass_tests {
     #[test]
     fn a_carried_seed_is_the_column_it_seeds() {
         let a: &'static Arena = Arena::global();
-        let (scalar, dense, seed, red) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
-        let (arg, res) = (Ssa(4), Ssa(5));
+        let (scalar, dense, seed, red) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
+        let (arg, res) = (Ssa::new(4), Ssa::new(5));
         let f = func(
             a,
             "walk_carried_seed",
@@ -14496,8 +14599,8 @@ mod frame_pass_tests {
     #[test]
     fn a_broadcast_result_is_dense_however_its_source_is_held() {
         let a: &'static Arena = Arena::global();
-        let (scalar, dense, seed, red) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
-        let (exp, col, empty, bc) = (Ssa(4), Ssa(5), Ssa(6), Ssa(7));
+        let (scalar, dense, seed, red) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
+        let (exp, col, empty, bc) = (Ssa::new(4), Ssa::new(5), Ssa::new(6), Ssa::new(7));
         let f = func(
             a,
             "column_spray",
@@ -14535,17 +14638,17 @@ mod frame_pass_tests {
             panic!("a broadcast result is held in no world of its own");
         };
         assert!(
-            e.message.contains("`linalg.broadcast` result"),
+            e.get().contains("`linalg.broadcast` result"),
             "the refusal names the sprayed result: {}",
-            e.message
+            e.get()
         );
         let Err(e) = frames.frame_of_exts(&f, bc, &lits(&[64, 128])) else {
             panic!("a broadcast result is held in no world of its own");
         };
         assert!(
-            e.message.contains("`linalg.broadcast` result"),
+            e.get().contains("`linalg.broadcast` result"),
             "the frame refusal is the world refusal, inherited: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -14559,8 +14662,14 @@ mod frame_pass_tests {
     #[test]
     fn a_broadcast_of_a_broadcast_is_refused_by_name() {
         let a: &'static Arena = Arena::global();
-        let (scalar, dense, seed, red) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
-        let (exp, col, empty, bc, outer) = (Ssa(4), Ssa(5), Ssa(6), Ssa(7), Ssa(8));
+        let (scalar, dense, seed, red) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
+        let (exp, col, empty, bc, outer) = (
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+            Ssa::new(8),
+        );
         let f = func(
             a,
             "spray_of_spray",
@@ -14603,15 +14712,11 @@ mod frame_pass_tests {
             Err(e) => e,
         };
         assert!(
-            e.message.contains("result of a `linalg.broadcast`"),
+            e.get().contains("result of a `linalg.broadcast`"),
             "names the sprayed source: {}",
-            e.message
+            e.get()
         );
-        assert!(
-            e.message.contains("%7"),
-            "names the inner spray: {}",
-            e.message
-        );
+        assert!(e.get().contains("%7"), "names the inner spray: {}", e.get());
     }
 
     /// ⛔ A CARRY SEEDED BY A SPRAY IS REFUSED BY NAME, NEVER A MAP PANIC. The folded carry's
@@ -14621,9 +14726,9 @@ mod frame_pass_tests {
     #[test]
     fn a_carry_seeded_by_a_broadcast_is_refused_by_name() {
         let a: &'static Arena = Arena::global();
-        let (scalar, dense, red) = (Ssa(0), Ssa(1), Ssa(2));
-        let (exp, col, empty, bc) = (Ssa(3), Ssa(4), Ssa(5), Ssa(6));
-        let (arg, res) = (Ssa(7), Ssa(8));
+        let (scalar, dense, red) = (Ssa::new(0), Ssa::new(1), Ssa::new(2));
+        let (exp, col, empty, bc) = (Ssa::new(3), Ssa::new(4), Ssa::new(5), Ssa::new(6));
+        let (arg, res) = (Ssa::new(7), Ssa::new(8));
         let f = func(
             a,
             "walk_seeded_by_spray",
@@ -14663,11 +14768,11 @@ mod frame_pass_tests {
             Err(e) => e,
         };
         assert!(
-            e.message.contains("result of a `linalg.broadcast`"),
+            e.get().contains("result of a `linalg.broadcast`"),
             "names the sprayed seed: {}",
-            e.message
+            e.get()
         );
-        assert!(e.message.contains("%6"), "names the spray: {}", e.message);
+        assert!(e.get().contains("%6"), "names the spray: {}", e.get());
     }
 
     /// ⭐ A COLUMN READ BESIDE ITS LANES IS CONSUMED — the softmax walk body's `max(m, x)`: the
@@ -14677,8 +14782,8 @@ mod frame_pass_tests {
     #[test]
     fn a_column_read_beside_its_lanes_is_consumed() {
         let a: &'static Arena = Arena::global();
-        let (scalar, dense, seed, red) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
-        let (m, res) = (Ssa(4), Ssa(5));
+        let (scalar, dense, seed, red) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
+        let (m, res) = (Ssa::new(4), Ssa::new(5));
         let f = func(
             a,
             "softmax_max",
@@ -14696,7 +14801,7 @@ mod frame_pass_tests {
             arg: m,
             init: seed,
             yielded: red,
-            result: Ssa(6),
+            result: Ssa::new(6),
             seed: 0.0,
         }]);
         let frames = assign_frames(&f, Some(&fold))
@@ -14717,7 +14822,7 @@ mod frame_pass_tests {
     #[test]
     fn an_unexplained_mixed_world_is_refused_by_name() {
         let a: &'static Arena = Arena::global();
-        let (scalar, dense, odd, res) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
+        let (scalar, dense, odd, res) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
         let f = func(
             a,
             "mixed_world",
@@ -14732,9 +14837,9 @@ mod frame_pass_tests {
             panic!("a 32-element operand beside an 8192-element result is not a reading");
         };
         assert!(
-            e.message.contains("ArithAddf") && e.message.contains("%2"),
+            e.get().contains("ArithAddf") && e.get().contains("%2"),
             "the refusal names the op and the operand: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -14746,7 +14851,7 @@ mod frame_pass_tests {
     #[test]
     fn a_load_takes_its_tiles_column_extent() {
         let a: &'static Arena = Arena::global();
-        let (p, view, tile, load) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
+        let (p, view, tile, load) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
         let f = IRFunction {
             name: "column_window_load",
             arguments: a.args(vec![(p, IrType::Index)]),
@@ -14777,8 +14882,15 @@ mod frame_pass_tests {
     #[test]
     fn a_store_fed_column_load_reads_the_parameter_as_one() {
         let a: &'static Arena = Arena::global();
-        let (p, view, tile, val, store, load, scalar) =
-            (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4), Ssa(5), Ssa(6));
+        let (p, view, tile, val, store, load, scalar) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+        );
         let f = IRFunction {
             name: "store_fed_column",
             arguments: a.args(vec![(p, IrType::Index)]),
@@ -14814,10 +14926,23 @@ mod frame_pass_tests {
     #[test]
     fn a_carried_value_takes_its_inits_world_not_its_shapes() {
         let a: &'static Arena = Arena::global();
-        let (scalar, dense, seed) = (Ssa(0), Ssa(1), Ssa(2));
-        let (p, view, tile, load, row) = (Ssa(3), Ssa(4), Ssa(5), Ssa(6), Ssa(7));
-        let (lb, ub, step, iv, carry, red, lres) =
-            (Ssa(8), Ssa(9), Ssa(10), Ssa(11), Ssa(12), Ssa(13), Ssa(14));
+        let (scalar, dense, seed) = (Ssa::new(0), Ssa::new(1), Ssa::new(2));
+        let (p, view, tile, load, row) = (
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+        );
+        let (lb, ub, step, iv, carry, red, lres) = (
+            Ssa::new(8),
+            Ssa::new(9),
+            Ssa::new(10),
+            Ssa::new(11),
+            Ssa::new(12),
+            Ssa::new(13),
+            Ssa::new(14),
+        );
         // The body's own ops: the stick fold seeded by the CARRIED ARG (the buffer the loop
         // holds), yielded back as the carry — the walk's own spelling (the rmsnorm's reduce
         // reads its accumulator, not the init splat outside the loop).
@@ -14918,9 +15043,16 @@ mod frame_pass_tests {
     #[test]
     fn a_for_stating_unreadable_result_names_is_refused_by_name() {
         let a: &'static Arena = Arena::global();
-        let (scalar, seed) = (Ssa(0), Ssa(1));
-        let (lb, ub, step, iv, carry, red, lres) =
-            (Ssa(2), Ssa(3), Ssa(4), Ssa(5), Ssa(6), Ssa(7), Ssa(8));
+        let (scalar, seed) = (Ssa::new(0), Ssa::new(1));
+        let (lb, ub, step, iv, carry, red, lres) = (
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+            Ssa::new(8),
+        );
         let body_ops = a.ops(vec![
             fold_reduce(a, red, seed, carry, &[64], &[1]),
             Operation::new(a, None, OpKind::ScfYield, &[red]),
@@ -14958,9 +15090,9 @@ mod frame_pass_tests {
             panic!("a scf.for stating its ResultNames as an Int is not a name list");
         };
         assert!(
-            e.message.contains("unreadable_result_names") && e.message.contains("ResultNames"),
+            e.get().contains("unreadable_result_names") && e.get().contains("ResultNames"),
             "the refusal names the function and the attr it found: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -14971,8 +15103,15 @@ mod frame_pass_tests {
     #[test]
     fn a_for_stating_no_body_region_is_refused_by_name() {
         let a: &'static Arena = Arena::global();
-        let (scalar, seed) = (Ssa(0), Ssa(1));
-        let (lb, ub, step, iv, carry, lres) = (Ssa(2), Ssa(3), Ssa(4), Ssa(5), Ssa(6), Ssa(7));
+        let (scalar, seed) = (Ssa::new(0), Ssa::new(1));
+        let (lb, ub, step, iv, carry, lres) = (
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+        );
         let constant = |res: Ssa, value: i64| {
             Operation::new(a, Some(res), OpKind::ArithConstant, &[]).with_attr(
                 a,
@@ -15006,9 +15145,9 @@ mod frame_pass_tests {
             panic!("a scf.for stating no body region states no yield to pair with its carries");
         };
         assert!(
-            e.message.contains("no_body_region") && e.message.contains("no body region"),
+            e.get().contains("no_body_region") && e.get().contains("no body region"),
             "the refusal names the function and the missing body: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -15020,8 +15159,14 @@ mod frame_pass_tests {
     #[test]
     fn a_for_stating_unreadable_iter_args_is_refused_by_name() {
         let a: &'static Arena = Arena::global();
-        let (scalar, seed) = (Ssa(0), Ssa(1));
-        let (lb, ub, step, iv, lres) = (Ssa(2), Ssa(3), Ssa(4), Ssa(5), Ssa(6));
+        let (scalar, seed) = (Ssa::new(0), Ssa::new(1));
+        let (lb, ub, step, iv, lres) = (
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+        );
         let constant = |res: Ssa, value: i64| {
             Operation::new(a, Some(res), OpKind::ArithConstant, &[]).with_attr(
                 a,
@@ -15055,9 +15200,9 @@ mod frame_pass_tests {
             panic!("a scf.for stating its IterArgs as an Int is not a carry-arg name list");
         };
         assert!(
-            e.message.contains("unreadable_iter_args") && e.message.contains("IterArgs"),
+            e.get().contains("unreadable_iter_args") && e.get().contains("IterArgs"),
             "the refusal names the function and the attr it found: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -15073,9 +15218,21 @@ mod frame_pass_tests {
     #[test]
     fn a_normalizer_chain_at_count_one_keeps_the_folds_column() {
         let a: &'static Arena = Arena::global();
-        let (scalar, x, sq, seed, red) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4));
-        let (eps1, eps2, mul, add, inv) = (Ssa(5), Ssa(6), Ssa(7), Ssa(8), Ssa(9));
-        let (exp, col, empty, bc) = (Ssa(10), Ssa(11), Ssa(12), Ssa(13));
+        let (scalar, x, sq, seed, red) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+        );
+        let (eps1, eps2, mul, add, inv) = (
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+            Ssa::new(8),
+            Ssa::new(9),
+        );
+        let (exp, col, empty, bc) = (Ssa::new(10), Ssa::new(11), Ssa::new(12), Ssa::new(13));
         let f = func(
             a,
             "m1_normalizer",
@@ -15132,10 +15289,10 @@ mod frame_pass_tests {
             panic!("a broadcast result is held in no world of its own");
         };
         assert!(
-            e.message.contains("`linalg.broadcast` result"),
+            e.get().contains("`linalg.broadcast` result"),
             "the sprayed result is dense, however its source is held — held in no world, \
              refused by name: {}",
-            e.message
+            e.get()
         );
         // The chase's Col axis and the solved column world are ONE fact now — the Col spray's
         // ANCHOR is the chase's own statement — so there is no second check to run: the anchor
@@ -15156,12 +15313,32 @@ mod frame_pass_tests {
     #[test]
     fn the_colsprayed_softmax_tail_is_one_per_row_class() {
         let a: &'static Arena = Arena::global();
-        let (zero_, seed291, seed296, carry_m, carry_s) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4));
-        let (red296, exp257, col393, empty394, mb259) = (Ssa(5), Ssa(6), Ssa(7), Ssa(8), Ssa(9));
-        let (sub260, exp261, mul263, red291) = (Ssa(10), Ssa(11), Ssa(12), Ssa(13));
-        let (exp281, col385, empty386, bc282) = (Ssa(14), Ssa(15), Ssa(16), Ssa(17));
-        let (m_init, s_init, m_arg, m_yld, s_arg, s_yld) =
-            (Ssa(18), Ssa(19), Ssa(20), Ssa(21), Ssa(22), Ssa(23));
+        let (zero_, seed291, seed296, carry_m, carry_s) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+        );
+        let (red296, exp257, col393, empty394, mb259) = (
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+            Ssa::new(8),
+            Ssa::new(9),
+        );
+        let (sub260, exp261, mul263, red291) =
+            (Ssa::new(10), Ssa::new(11), Ssa::new(12), Ssa::new(13));
+        let (exp281, col385, empty386, bc282) =
+            (Ssa::new(14), Ssa::new(15), Ssa::new(16), Ssa::new(17));
+        let (m_init, s_init, m_arg, m_yld, s_arg, s_yld) = (
+            Ssa::new(18),
+            Ssa::new(19),
+            Ssa::new(20),
+            Ssa::new(21),
+            Ssa::new(22),
+            Ssa::new(23),
+        );
         let f = func(
             a,
             "softmax_tail",
@@ -15313,8 +15490,14 @@ mod frame_pass_tests {
     #[test]
     fn an_mbsprayed_row_fold_stays_a_row() {
         let a: &'static Arena = Arena::global();
-        let (zero_, seed, scores) = (Ssa(0), Ssa(1), Ssa(2));
-        let (red, exp, col, empty, mb) = (Ssa(3), Ssa(4), Ssa(5), Ssa(6), Ssa(7));
+        let (zero_, seed, scores) = (Ssa::new(0), Ssa::new(1), Ssa::new(2));
+        let (red, exp, col, empty, mb) = (
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+        );
         let f = func_args(
             a,
             "batch_max_twin",
@@ -15373,10 +15556,10 @@ mod frame_pass_tests {
     #[test]
     fn a_reshape_of_a_spray_gets_no_world_through_it() {
         let a: &'static Arena = Arena::global();
-        let (zero_, seed, src) = (Ssa(0), Ssa(1), Ssa(2));
-        let (exp, col, empty, spray) = (Ssa(3), Ssa(4), Ssa(5), Ssa(6));
-        let (rs, red) = (Ssa(7), Ssa(8));
-        let (exp2, col2, empty2, spray2) = (Ssa(9), Ssa(10), Ssa(11), Ssa(12));
+        let (zero_, seed, src) = (Ssa::new(0), Ssa::new(1), Ssa::new(2));
+        let (exp, col, empty, spray) = (Ssa::new(3), Ssa::new(4), Ssa::new(5), Ssa::new(6));
+        let (rs, red) = (Ssa::new(7), Ssa::new(8));
+        let (exp2, col2, empty2, spray2) = (Ssa::new(9), Ssa::new(10), Ssa::new(11), Ssa::new(12));
         let f = func_args(
             a,
             "reshape_of_spray",
@@ -15460,16 +15643,16 @@ mod frame_pass_tests {
     #[test]
     fn a_lane_join_of_two_anchored_worlds_is_refused_by_name() {
         let a: &'static Arena = Arena::global();
-        let (p, view, tile, load) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
+        let (p, view, tile, load) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
         let (zero_, s, exp, co, empty, bc, e, res) = (
-            Ssa(4),
-            Ssa(5),
-            Ssa(6),
-            Ssa(7),
-            Ssa(8),
-            Ssa(9),
-            Ssa(10),
-            Ssa(11),
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+            Ssa::new(8),
+            Ssa::new(9),
+            Ssa::new(10),
+            Ssa::new(11),
         );
         let f = IRFunction {
             name: "anchor_clash",
@@ -15512,9 +15695,9 @@ mod frame_pass_tests {
             );
         };
         assert!(
-            e.message.contains("Column") && e.message.contains("Row"),
+            e.get().contains("Column") && e.get().contains("Row"),
             "the refusal names both anchors: {}",
-            e.message
+            e.get()
         );
     }
 
@@ -15529,7 +15712,14 @@ mod frame_pass_tests {
     #[test]
     fn a_one_row_rowworld_source_keeps_its_leading_spray_mb() {
         let a: &'static Arena = Arena::global();
-        let (p, view, tile, load, empty, mb) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4), Ssa(5));
+        let (p, view, tile, load, empty, mb) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+        );
         let f = IRFunction {
             name: "one_row_mb",
             arguments: a.args(vec![(p, IrType::Index)]),
@@ -15590,35 +15780,38 @@ mod frame_pass_tests {
         let a: &'static Arena = Arena::global();
         let f = func(a, "the mode choice", vec![]);
         let mut world = std::collections::HashMap::new();
-        world.insert(Ssa(0), World::Column);
-        world.insert(Ssa(1), World::Row);
+        world.insert(Ssa::new(0), World::Column);
+        world.insert(Ssa::new(1), World::Row);
         let frames = Frames {
             world,
             sprayed: std::collections::HashSet::new(),
         };
         // Mb over the COLUMN world — the probe's `%296` reading, at every bucket count:
         assert_eq!(
-            spray_operand_axis(&f, &frames, Ssa(0), BcastAxis::Mb, 32).expect("the law states it"),
+            spray_operand_axis(&f, &frames, Ssa::new(0), BcastAxis::Mb, 32)
+                .expect("the law states it"),
             BcastAxis::Y(crate::emit::lower_ktir_to_superdsc::Spray::outer(32)),
             "a leading spray over the column is the outer row-split at the stated count"
         );
         // Mb over the ROW world — the probe's one surviving site, the one-row [1, 128] source:
         assert_eq!(
-            spray_operand_axis(&f, &frames, Ssa(1), BcastAxis::Mb, 32).expect("the law states it"),
+            spray_operand_axis(&f, &frames, Ssa::new(1), BcastAxis::Mb, 32)
+                .expect("the law states it"),
             BcastAxis::Mb,
             "a leading spray over the row is In::mb — the solved world, not a guard"
         );
         // Col and the row-splits pass through verbatim — the solve anchored their sources,
         // so a clash was already refused at anchor time, naming the op that stated each.
         assert_eq!(
-            spray_operand_axis(&f, &frames, Ssa(1), BcastAxis::Col, 32).expect("the law states it"),
+            spray_operand_axis(&f, &frames, Ssa::new(1), BcastAxis::Col, 32)
+                .expect("the law states it"),
             BcastAxis::Col
         );
         assert_eq!(
             spray_operand_axis(
                 &f,
                 &frames,
-                Ssa(1),
+                Ssa::new(1),
                 BcastAxis::Y(crate::emit::lower_ktir_to_superdsc::Spray::outer(8)),
                 32
             )

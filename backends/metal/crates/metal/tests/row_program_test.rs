@@ -133,8 +133,8 @@ fn program(c: &Case) -> RowProgram {
         dst,
         a,
         gain,
-        eps: Eps(EPS),
-        offset: GainOffset(c.offset),
+        eps: Eps::new(EPS),
+        offset: GainOffset::new(c.offset),
     };
     let steps = [
         RowInstr::Load { dst: 0, input: 0 },
@@ -153,7 +153,7 @@ fn program(c: &Case) -> RowProgram {
         RowInstr::Scale {
             dst: 9,
             a: 8,
-            scale: Scale(SCALE),
+            scale: Scale::new(SCALE),
         },
         RowInstr::Store { output: 0, a: 9 },
         RowInstr::Store { output: 1, a: 7 },
@@ -163,23 +163,23 @@ fn program(c: &Case) -> RowProgram {
     for (i, s) in instrs.iter_mut().zip(steps) {
         *i = Some(s);
     }
-    let slot = |s| Some(scratchy_target_metal::tape::step::ArenaSlotIdx(s));
+    let slot = |s| Some(scratchy_target_metal::tape::step::ArenaSlotIdx::new(s));
     RowProgram {
         instrs,
         inputs: [slot(0), slot(1), slot(2), None],
         outputs: [slot(3), slot(4), slot(5)],
         gains: [
-            Some(LayerId(0)),
-            Some(LayerId(0)),
-            Some(LayerId(0)),
+            Some(LayerId::new(0)),
+            Some(LayerId::new(0)),
+            Some(LayerId::new(0)),
             None,
             None,
             None,
             None,
             None,
         ],
-        scalars: [Some(LayerId(0)), None],
-        width: HiddenSize(c.width as u32),
+        scalars: [Some(LayerId::new(0)), None],
+        width: HiddenSize::new(c.width as u32),
     }
 }
 
@@ -206,9 +206,9 @@ fn rig(c: &Case) -> Option<Rig> {
         (&program(c)).into(),
     );
     let norm = RmsNormConstants {
-        bucket_m: BucketM(c.rows as u32),
-        q_size: QSize(c.width as u32),
-        rms_norm_eps: RmsNormEps(EPS),
+        bucket_m: BucketM::new(c.rows as u32),
+        q_size: QSize::new(c.width as u32),
+        rms_norm_eps: RmsNormEps::new(EPS),
         weight_offset: c.offset,
     };
     let norm = build(
@@ -228,7 +228,7 @@ fn rig(c: &Case) -> Option<Rig> {
     );
     let scale = ScalarMulConstants {
         scale: SCALE,
-        elements: ElementCount((c.rows * c.width) as u32),
+        elements: ElementCount::new((c.rows * c.width) as u32),
     };
     let scale = build(
         "elementwise",
