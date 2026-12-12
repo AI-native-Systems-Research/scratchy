@@ -6125,24 +6125,24 @@ mod tests {
         let g = head_tile_rope(&g_whole, nb);
         // Find the AttnDecode node and verify producer points to the
         // RopeAppend's new id (which equals new_id_for_old[0] = 0).
-        let attn = g
+        let producer = g
             .nodes
             .iter()
-            .find(|n| matches!(n.op, SubOp::AttnDecode { .. }))
+            .find_map(|n| match n.op {
+                SubOp::AttnDecode { producer, .. } => Some(producer),
+                _ => None,
+            })
             .expect("AttnDecode node");
-        match attn.op {
-            SubOp::AttnDecode { producer, .. } => match producer {
-                KvCacheProducer::SameForwardRopeAppend {
-                    producer_node_idx, ..
-                } => assert_eq!(
-                    producer_node_idx, 0,
-                    "AttnDecode producer must point to remapped RopeAppend id 0"
-                ),
-                KvCacheProducer::PrePopulatedExt { .. } => {
-                    panic!("expected SameForwardRopeAppend producer")
-                }
-            },
-            _ => unreachable!(),
+        match producer {
+            KvCacheProducer::SameForwardRopeAppend {
+                producer_node_idx, ..
+            } => assert_eq!(
+                producer_node_idx, 0,
+                "AttnDecode producer must point to remapped RopeAppend id 0"
+            ),
+            KvCacheProducer::PrePopulatedExt { .. } => {
+                panic!("expected SameForwardRopeAppend producer")
+            }
         }
     }
 
@@ -7296,14 +7296,14 @@ mod sample_rows_tests {
             let cap = std::num::NonZeroU32::new(k).expect("a nonzero request count");
             let mint = mint_sample(&mut g, SampleRows::Folded { requests: cap });
             assert_eq!(mint.rows, k, "the draw serves k = {k} rows");
-            let sample = g
+            let (sample, rows) = g
                 .nodes
                 .iter()
-                .find(|n| matches!(n.op, SubOp::Sample { .. }))
+                .find_map(|n| match n.op {
+                    SubOp::Sample { rows, .. } => Some((n, rows)),
+                    _ => None,
+                })
                 .expect("the mint appended the draw");
-            let SubOp::Sample { rows, .. } = sample.op else {
-                unreachable!("the filter matched a Sample")
-            };
             assert_eq!(rows, k, "the node's own row count is k = {k}");
             let logits = &sample.inputs[0];
             assert_eq!(

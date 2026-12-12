@@ -2241,9 +2241,12 @@ impl Recording<'_> {
                 e
             }
             // A query's rotation alone — a model appending no K/V of its own: the rope step with no
-            // write, at the layer and class of the attention that reads it.
-            L::RopeRotate { .. } if self.query_only_rotate(i).is_some() => {
-                let (layer, class) = self.query_only_rotate(i).expect("checked by the guard");
+            // write, at the layer and class of the attention that reads it. Any other rotation
+            // escaped its fusion.
+            L::RopeRotate { .. } => {
+                let Some((layer, class)) = self.query_only_rotate(i) else {
+                    return Err(self.no(i, Refused::Escaped));
+                };
                 let q = self.colour(self.step_arg(i, 0)?)?;
                 let step = S::RopeAppend(
                     q,
@@ -2769,10 +2772,7 @@ impl Recording<'_> {
                     Vec::new(),
                 )
             }
-            L::Mean
-            | L::Elementwise(E::Sub | E::Silu)
-            | L::RopeRotate { .. }
-            | L::KvEncode { .. } => {
+            L::Mean | L::Elementwise(E::Sub | E::Silu) | L::KvEncode { .. } => {
                 return Err(self.no(i, Refused::Escaped));
             }
             L::SumReduce { .. } | L::RmsNormReduce { .. } | L::RmsNormApply { .. } => {

@@ -477,19 +477,13 @@ pub fn build_mrope_cos_sin_override(
         .collect();
     let sec0 = mrope_section[0] as usize;
     let sec01 = (mrope_section[0] + mrope_section[1]) as usize;
-    let elem_bytes: usize = match dtype {
-        MetalDtype::F16 | MetalDtype::Bf16 => 2,
-        MetalDtype::Int4 => panic!(
-            "build_mrope_cos_sin_override: int4 cos/sin cache is not a thing — \
-             the rope kernel reads f16/bf16"
-        ),
-    };
+    // f16 and bf16 alike: one 16-bit element (`write` below).
+    let elem_bytes = size_of::<half::f16>();
     let mut out = vec![0u8; n_tokens * rot_dim * elem_bytes];
     let write = |out: &mut [u8], idx: usize, v: f32| {
         let bytes: [u8; 2] = match dtype {
             MetalDtype::F16 => half::f16::from_f32(v).to_bits().to_ne_bytes(),
             MetalDtype::Bf16 => half::bf16::from_f32(v).to_bits().to_ne_bytes(),
-            MetalDtype::Int4 => unreachable!(),
         };
         out[idx * 2..idx * 2 + 2].copy_from_slice(&bytes);
     };

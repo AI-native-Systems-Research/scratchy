@@ -72,7 +72,6 @@ impl VocabSuffix {
         let (dequant, argmax_split) = match dtype {
             MetalDtype::F16 => (DequantDtype::F16, "argmax_split_f16"),
             MetalDtype::Bf16 => (DequantDtype::Bf16, "argmax_split_bf16"),
-            MetalDtype::Int4 => panic!("a vocabulary suffix: int4 logits have no kernel"),
         };
         let rows = |codes| {
             (1..=self.verify_rows)
@@ -241,7 +240,6 @@ impl OffTape<PipelineKey, Vec<PipelineKey>> {
                 "grammar_mask_bf16",
                 CastDtype::Bf16,
             ),
-            MetalDtype::Int4 => panic!("off-tape kernels: int4 logits have no kernel"),
         };
         let vocab_suffix = vocab_suffix.map(|suffix| {
             assert_eq!(

@@ -782,13 +782,10 @@ fn parse_awq(obj: &serde_json::Map<String, serde_json::Value>) -> Result<QuantMe
         "gemm" => AwqVersion::Gemm,
         "gemv" => AwqVersion::Gemv,
         "marlin" => AwqVersion::Marlin,
-        other => {
+        _ => {
             return Err(ParseError::BadField {
                 field: "version",
-                reason: match other {
-                    "gemm" | "gemv" | "marlin" => unreachable!(),
-                    _ => "unrecognized AWQ version (want gemm / gemv / marlin)",
-                },
+                reason: "unrecognized AWQ version (want gemm / gemv / marlin)",
             });
         }
     };
@@ -1007,13 +1004,10 @@ fn parse_bitsandbytes(
     let quant_type = match qt {
         "fp4" => BnbQuantType::FP4,
         "nf4" => BnbQuantType::NF4,
-        other => {
+        _ => {
             return Err(ParseError::BadField {
                 field: "bnb_4bit_quant_type",
-                reason: match other {
-                    "nf4" | "fp4" => unreachable!(),
-                    _ => "unrecognized bnb quant_type (want nf4 / fp4)",
-                },
+                reason: "unrecognized bnb quant_type (want nf4 / fp4)",
             });
         }
     };
@@ -1049,13 +1043,10 @@ fn parse_fp8(obj: &serde_json::Map<String, serde_json::Value>) -> Result<QuantMe
     {
         "dynamic" => Fp8ActivationScheme::Dynamic,
         "static" => Fp8ActivationScheme::Static,
-        other => {
+        _ => {
             return Err(ParseError::BadField {
                 field: "activation_scheme",
-                reason: match other {
-                    "dynamic" | "static" => unreachable!(),
-                    _ => "unrecognized FP8 activation_scheme (want dynamic / static)",
-                },
+                reason: "unrecognized FP8 activation_scheme (want dynamic / static)",
             });
         }
     };

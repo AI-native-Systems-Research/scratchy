@@ -3114,11 +3114,6 @@ impl MetalWorker {
         let cache_dtype = match model.metal_dtype() {
             scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 => GpuDType::BF16,
             scratchy_target_metal::interpreter::metal::MetalDtype::F16 => GpuDType::F16,
-            scratchy_target_metal::interpreter::metal::MetalDtype::Int4 => {
-                return Err(ExecutorError::WorkerInit(
-                    "draft KV cache cannot be int4-quantized".into(),
-                ));
-            }
         };
 
         let mtl_device = draft_dev.device.clone();
@@ -6803,11 +6798,6 @@ impl Worker for MetalWorker {
         let cache_dtype = match model.metal_dtype() {
             scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 => GpuDType::BF16,
             scratchy_target_metal::interpreter::metal::MetalDtype::F16 => GpuDType::F16,
-            scratchy_target_metal::interpreter::metal::MetalDtype::Int4 => {
-                return Err(ExecutorError::WorkerInit(
-                    "KV cache cannot be int4-quantized — must be bf16/f16".into(),
-                ));
-            }
         };
 
         // Per-sequence block-table width for this pool: the model's KV cap rung for the
@@ -8573,11 +8563,7 @@ impl Worker for MetalWorker {
                 }
             }
         }
-        if !fused_sample_jobs.is_empty()
-            && self.sampler_kernels.is_some()
-            && self.model.as_deref().map(|m| m.metal_dtype())
-                != Some(scratchy_target_metal::interpreter::metal::MetalDtype::Int4)
-        {
+        if !fused_sample_jobs.is_empty() && self.sampler_kernels.is_some() {
             match self.prepare_gpu_sampler(&fused_sample_jobs, &req_ids_in_order) {
                 Ok(ps) => self.pending_sampler = Some(ps),
                 Err(e) => tracing::warn!("fused sampler prep failed ({e}); using argmax fallback"),
