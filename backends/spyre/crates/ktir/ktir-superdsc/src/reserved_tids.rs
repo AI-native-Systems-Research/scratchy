@@ -650,10 +650,9 @@ pub const TP_RECV_TID: u32 = PAGED_STEP_BASE - 9;
 /// still reads the one before.
 pub const TP_WINDOW_CUTS: u32 = 4;
 
-/// The widest world the window's tids are reserved for — the card's 64 write-done sids over the
-/// cuts, one landing slot per (sender, cut) at the least (`collective::MAX_WORLD`, which pins
-/// itself equal).
-pub const TP_MAX_WORLD: u32 = 64 / TP_WINDOW_CUTS;
+/// The widest world the window's tids are reserved for — the card's write-done sids over the
+/// cuts, one landing slot per (sender, cut) at the least: [`crate::collective::MAX_WORLD`].
+pub const TP_MAX_WORLD: u32 = crate::collective::MAX_WORLD;
 
 /// ⭐ THE RECEIVE WINDOW'S BLOCKS — one tid per (cut, sending rank) of the ONE window: rank `s`'s
 /// block of cut `c`, placed at the cut's base plus `s` block-widths (`compute_bundle_layout`). A

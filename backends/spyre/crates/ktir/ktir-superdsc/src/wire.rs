@@ -2896,8 +2896,12 @@ pub const SEGMENT_OFFSETS: [u64; 7] = [
     0x14_0000_0000,
     0x18_0000_0000,
 ];
-/// 16 GiB segment stride (torch-spyre `constants.py:55` `SEGMENT_SIZE`).
-pub const SEGMENT_SIZE: u64 = 0x4_0000_0000;
+/// 16 GiB segment stride (torch-spyre `constants.py:55` `SEGMENT_SIZE`): the bytes one segment may
+/// hold, READ from the baked generation's table (`<Baked as DeviceGen>::MAX_SEGMENT_BYTES`, the same
+/// number `scratchy_spyre_bundle::MAX_SEGMENT_BYTES` reads), so the addressing stride and the
+/// allocation ceiling are one number.
+pub const SEGMENT_SIZE: u64 =
+    <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::MAX_SEGMENT_BYTES;
 
 /// Decompose an HBM byte address into its `(segment_index, intra_segment_offset)`.
 /// Every HBM address our emitter produces is `SEGMENT_OFFSETS[seg] + intra` with

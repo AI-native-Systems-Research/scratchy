@@ -58,7 +58,8 @@
 //! table is `[DeviceOpRow; DEVICE_OP_COUNT]`, indexed by `op as usize` over
 //! the SAME macro token list the enum and [`DeviceOp::ALL`] are generated
 //! from, and the TRAIT'S OWN consts pin the table's laws for EVERY
-//! generation: key order (entry `i` names `ALL[i]`) and `admitted ⊆ dfs`.
+//! generation: key order (entry `i` names `ALL[i]`). Admission is a mark on a bound format
+//! ([`Bind`]), so the ladder admits nothing the card does not bind by construction.
 //! A missing row (short array), a duplicate (two entries naming one op), or
 //! an op added to the enum without its row is a BUILD ERROR, so the lookups
 //! below answer by indexing, never by searching an `Option` out of a slice.
@@ -300,6 +301,42 @@ impl DeviceOp {
     }
 }
 
+/// Whether the LADDER ADMITS an op at a format its bind lists — the policy half of a row, beside
+/// the vendor fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// The ladder lets the op through at this format.
+    Admitted,
+    /// Bound, not admitted: a measured owner decision (the fp32 log: bound at
+    /// unary_parallel.ddl:40, not admitted pending a card cell).
+    Withheld,
+}
+
+/// One format a DDL bind lists, and whether the ladder admits the op at it. Admission is a mark on
+/// a bound format, so an admission without a bind is not a value of the row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bind {
+    pub df: DdlDf,
+    pub admission: Admission,
+}
+
+impl Bind {
+    /// `df`, bound and admitted.
+    pub const fn admitted(df: DdlDf) -> Self {
+        Self {
+            df,
+            admission: Admission::Admitted,
+        }
+    }
+    /// `df`, bound and not admitted.
+    pub const fn withheld(df: DdlDf) -> Self {
+        Self {
+            df,
+            admission: Admission::Withheld,
+        }
+    }
+}
+
 /// One device fact: the op, the data formats the vendor DDL binds it at,
 /// the arrangement its output carries when both operands are standard, and
 /// the template line the fact was read from.
@@ -307,18 +344,12 @@ impl DeviceOp {
 pub struct DeviceOpRow {
     /// The typed device op — the key.
     pub op: DeviceOp,
-    /// The formats the bind lists. An op asked at a format not here is
-    /// refused by the reader, never silently degraded.
-    pub dfs: &'static [DdlDf],
-    /// The formats the LADDER ADMITS the op at — the policy half of the row,
-    /// beside the vendor fact. `admitted ⊆ dfs` always: a bind that is not
-    /// admitted is a measured owner decision (the fp32 log: bound at
-    /// unary_parallel.ddl:40, not admitted pending a card cell), and an
-    /// admission without a bind is impossible by construction. The
-    /// RED-stop (`legalize_types`) reads THIS field, never `dfs`, so "what
+    /// The formats the bind lists, each with the ladder's admission. An op
+    /// asked at a format not here is refused by the reader, never silently
+    /// degraded. The RED-stop (`legalize_types`) reads the admission, so "what
     /// the card binds" and "what the ladder lets through" are both table
     /// reads, never a match arm at a reader.
-    pub admitted: &'static [DdlDf],
+    pub dfs: &'static [Bind],
     /// The output arrangement the op carries at standard addressing.
     pub arrangement: ElementArrangement,
     /// The vendor template and line(s) the fact was read from.
@@ -485,36 +516,6 @@ pub trait DeviceGen {
                 Self::DEVICE_OPS[i].op as usize == i,
                 "a device-facts table entry does not name its own ALL-order op — rows are indexed by op, never searched"
             );
-            i += 1;
-        }
-    };
-    /// ⛔ `admitted ⊆ dfs`, EVERY GENERATION'S ROWS — admission is policy
-    /// and may only NARROW a bind (the fp32 log: bound, not admitted,
-    /// pending a card cell); an admission without a bind would let the
-    /// ladder ask the card for an op at a format it was never asked to
-    /// compute. Stated once here, over [`Self::DEVICE_OPS`], and read by
-    /// the readers beside the key-order pin — a compile error on any impl,
-    /// never a runtime test.
-    const ADMISSION_NARROWS_ONLY: () = {
-        let mut i = 0;
-        while i < DEVICE_OP_COUNT {
-            let mut a = 0;
-            while a < Self::DEVICE_OPS[i].admitted.len() {
-                let admitted = Self::DEVICE_OPS[i].admitted[a];
-                let mut d = 0;
-                let mut bound = false;
-                while d < Self::DEVICE_OPS[i].dfs.len() {
-                    if Self::DEVICE_OPS[i].dfs[d] as u8 == admitted as u8 {
-                        bound = true;
-                    }
-                    d += 1;
-                }
-                assert!(
-                    bound,
-                    "an admitted format is not bound — admission may never widen a bind"
-                );
-                a += 1;
-            }
             i += 1;
         }
     };
@@ -811,57 +812,49 @@ impl DeviceGen for Gen1 {
         //    bound at BOTH fp16 and fp32.
         DeviceOpRow {
             op: DeviceOp::Add,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:25 add [%type_fp16, %type_fp32]",
         },
         DeviceOpRow {
             op: DeviceOp::Sub,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:26 sub [%type_fp16, %type_fp32]",
         },
         DeviceOpRow {
             op: DeviceOp::Multiply,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:27 mul [%type_fp16, %type_fp32]",
         },
         DeviceOpRow {
             op: DeviceOp::RealDiv,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:44 realdiv [%type_fp16, %type_fp32]",
         },
         DeviceOpRow {
             op: DeviceOp::Maximum,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:45 maximum [%type_fp16, %type_fp32]",
         },
         DeviceOpRow {
             op: DeviceOp::Minimum,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:46 minimum [%type_fp16, %type_fp32]",
         },
         DeviceOpRow {
             op: DeviceOp::Equal,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:41 equal [%type_fp16, %type_fp32]",
         },
         DeviceOpRow {
             op: DeviceOp::Where3,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:36 where3 [%type_fp16, %type_fp32], 3 inputs; :291-296 \
                    NOTEQUAL(inp1, 0) into the state reg, then SELECT(state, inp2, inp3)",
@@ -870,23 +863,20 @@ impl DeviceGen for Gen1 {
         //    formats (the fp32 rows ride an internal tensor).
         DeviceOpRow {
             op: DeviceOp::Gelu,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:26 gelufwd [%type_fp16] (FEST) / :27 \
                    gelufp32 [%type_fp32] with an interim tensor — TWO recipes",
         },
         DeviceOpRow {
             op: DeviceOp::Reciprocal,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:30 reciprocal [%type_fp16, %type_fp32]",
         },
         DeviceOpRow {
             op: DeviceOp::Tanh,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:34 tanh [%type_fp16] (FEST, two \
                    interims) / :35 tanhfp32 [%type_fp32] with an interim \
@@ -894,22 +884,19 @@ impl DeviceGen for Gen1 {
         },
         DeviceOpRow {
             op: DeviceOp::Abs,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:36 abs [%type_fp16, %type_fp32]",
         },
         DeviceOpRow {
             op: DeviceOp::Neg,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:37 neg [%type_fp16, %type_fp32]",
         },
         DeviceOpRow {
             op: DeviceOp::Silu,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:38 silu [%type_fp16, %type_fp32]",
         },
@@ -925,8 +912,7 @@ impl DeviceGen for Gen1 {
         // row states the parallel family's alone.
         DeviceOpRow {
             op: DeviceOp::Exp,
-            dfs: &[DdlDf::Fp32],
-            admitted: &[DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:39 exp [%type_fp32] — fp32 ONLY; the \
                    unary_pipeline.ddl:19 fp16 exp is a FEST form this door \
@@ -934,22 +920,19 @@ impl DeviceGen for Gen1 {
         },
         DeviceOpRow {
             op: DeviceOp::Sigmoid,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:42 sigmoid [%type_fp16, %type_fp32]",
         },
         DeviceOpRow {
             op: DeviceOp::Sqrt,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:43 sqrt [%type_fp16, %type_fp32]",
         },
         DeviceOpRow {
             op: DeviceOp::Rsqrt,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:44 rsqrt [%type_fp16, %type_fp32]",
         },
@@ -963,21 +946,19 @@ impl DeviceGen for Gen1 {
         //    legalize_types names it), never as a falsified bind here.
         DeviceOpRow {
             op: DeviceOp::Mish,
-            dfs: &[DdlDf::Fp16],
-            admitted: &[DdlDf::Fp16],
+            dfs: &[Bind::admitted(DdlDf::Fp16)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_pipeline.ddl:21 mish [%type_fp16] — not possible in \
                    fp32 (FEST hardware limitation)",
         },
         DeviceOpRow {
             op: DeviceOp::Log,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
             // ⭐ THE ONE ROW WHERE ADMISSION NARROWS THE BIND — the policy,
             // stated as the row's own data: the
             // fp32 PARALLEL bind exists (unary_parallel.ddl:40) but no card
             // cell has admitted it, and main refused f32 log. A card cell
-            // that measures the parallel form widens THIS field, never dfs.
-            admitted: &[DdlDf::Fp16],
+            // that measures the parallel form admits that bind, never adds one.
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::withheld(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_pipeline.ddl:22 log [%type_fp16] (PE+SFP \
                    pipeline) / unary_parallel.ddl:40 log [%type_fp32] \
@@ -988,8 +969,7 @@ impl DeviceGen for Gen1 {
         // move computes nothing a format could get wrong.
         DeviceOpRow {
             op: DeviceOp::Identity,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:45 identity [] over %inptensor_shuf -> %outtensor_shuf \
                    (a byte move at any format; :46 shuffle is its alias)",
@@ -1000,16 +980,14 @@ impl DeviceGen for Gen1 {
         //    carry the integer data.
         DeviceOpRow {
             op: DeviceOp::AddI32ToI32,
-            dfs: &[DdlDf::Fp32],
-            admitted: &[DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:28 addi32toi32 [%type_fp32] \
                    (uint32 tensors in and out)",
         },
         DeviceOpRow {
             op: DeviceOp::MulI32ToI32,
-            dfs: &[DdlDf::Fp32],
-            admitted: &[DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:30 muli32toi32 [%type_fp32] \
                    (uint32 tensors in and out)",
@@ -1019,15 +997,13 @@ impl DeviceGen for Gen1 {
         //    lowering. Bound fp32 alone, keyed on the DDL's own opFuncName.
         DeviceOpRow {
             op: DeviceOp::Int32ToFp32,
-            dfs: &[DdlDf::Fp32],
-            admitted: &[DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:50 int32tofp32 [%type_fp32] (IEEE_INT32 in)",
         },
         DeviceOpRow {
             op: DeviceOp::Fp32ToInt32,
-            dfs: &[DdlDf::Fp32],
-            admitted: &[DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "unary_parallel.ddl:51 fp32toint32 [%type_fp32] (IEEE_INT32 out)",
         },
@@ -1045,8 +1021,7 @@ impl DeviceGen for Gen1 {
         //    staging over it lands with it.
         DeviceOpRow {
             op: DeviceOp::Dl16ToFp32,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Dl16ToFp32,
             citation: "quantization_double_pad.ddl:58 dl16tofp32 — a \
                    TYPELESS bind ([]) states no type list; the dtypes are \
@@ -1055,8 +1030,7 @@ impl DeviceGen for Gen1 {
         },
         DeviceOpRow {
             op: DeviceOp::Fp32ToDl16,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "quantization_double_pad.ddl:59 fp32todl16 — a \
                    TYPELESS bind ([]) states no type list; the dtypes are \
@@ -1069,8 +1043,7 @@ impl DeviceGen for Gen1 {
         },
         DeviceOpRow {
             op: DeviceOp::Fp8ToDl16,
-            dfs: &[DdlDf::Fp8, DdlDf::Fp16],
-            admitted: &[DdlDf::Fp8, DdlDf::Fp16],
+            dfs: &[Bind::admitted(DdlDf::Fp8), Bind::admitted(DdlDf::Fp16)],
             arrangement: ElementArrangement::Standard,
             citation: "quantization_double_pad.ddl:60 fp8todl16 — a TYPELESS bind ([]); \
                    %inp_tensor is [%type_fp16, %type_fp32, %type_fp8] (:42-43) and the output \
@@ -1081,8 +1054,7 @@ impl DeviceGen for Gen1 {
         },
         DeviceOpRow {
             op: DeviceOp::Qfp8ch,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp8],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp8],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp8)],
             arrangement: ElementArrangement::Standard,
             citation: "qfp8ch — f16 in, SEN143_FP8 out: the W8A8 activation quantizer's convert \
                    (`emit::convert_dtypes`' own row, `fq_afp8_op`). Its output is the QFP8CH \
@@ -1098,40 +1070,35 @@ impl DeviceGen for Gen1 {
         //    `Max` row, not a hand-written arm.
         DeviceOpRow {
             op: DeviceOp::Sum,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "summeanmaxexx2.ddl:38 sum (stick) / :39 sumnonstick; \
                    summeanmaxexx2_fp32.ddl:39 / :40",
         },
         DeviceOpRow {
             op: DeviceOp::Mean,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "summeanmaxexx2.ddl:41 mean (stick) / :42 meannonstick; \
                    summeanmaxexx2_fp32.ddl:42 / :43",
         },
         DeviceOpRow {
             op: DeviceOp::Max,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "summeanmaxexx2.ddl:44 max (stick) / :45 maxnonstick; \
                    summeanmaxexx2_fp32.ddl:45 / :46",
         },
         DeviceOpRow {
             op: DeviceOp::Min,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "summeanmaxexx2.ddl:47 min (stick) / :48 minnonstick; \
                    summeanmaxexx2_fp32.ddl:48 / :49",
         },
         DeviceOpRow {
             op: DeviceOp::AbsMax,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::admitted(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "summeanmaxexx2.ddl:53 absmax (stick) / :54 absmaxnonstick; \
                    summeanmaxexx2_fp32.ddl:54 / :55",
@@ -1144,30 +1111,26 @@ impl DeviceGen for Gen1 {
         //    (the fp32 `log` precedent).
         DeviceOpRow {
             op: DeviceOp::TopkIndex,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::withheld(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "topk.ddl:35 topkindex [%type_fp16, %type_fp32]; card: topk_probe 2026-12-03",
         },
         DeviceOpRow {
             op: DeviceOp::TopkValue,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::withheld(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "topk.ddl:36 topkvalue [%type_fp16, %type_fp32]; card: topk_probe 2026-12-03",
         },
         DeviceOpRow {
             op: DeviceOp::KeepByIndex,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[DdlDf::Fp16],
+            dfs: &[Bind::admitted(DdlDf::Fp16), Bind::withheld(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "topk.ddl:38 keepbyindex [%type_fp16, %type_fp32]; card: keep_probe \
                        2026-12-03, fills 0 and -inf element-exact",
         },
         DeviceOpRow {
             op: DeviceOp::MaskByIndex,
-            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
-            admitted: &[],
+            dfs: &[Bind::withheld(DdlDf::Fp16), Bind::withheld(DdlDf::Fp32)],
             arrangement: ElementArrangement::Standard,
             citation: "topk.ddl:37 maskbyindex [%type_fp16, %type_fp32]",
         },
@@ -1398,35 +1361,36 @@ const fn dl16tofp32_permutation() -> [u8; 64] {
 /// The row stating `op`'s facts on generation `G` — BY INDEX, never by
 /// search: the array is one entry per variant in [`DeviceOp::ALL`] order
 /// (pinned by the trait's key-order const), so every op the enum names has
-/// exactly one row by construction and this cannot miss. The two table
-/// laws — key order and `admitted ⊆ dfs` — are read HERE, at the one door
-/// every reader goes through, so a generation is pinned the moment
-/// anything asks it.
+/// exactly one row by construction and this cannot miss. The table's
+/// key-order law is read HERE, at the one door every reader goes through,
+/// so a generation is pinned the moment anything asks it.
 pub fn row<G: DeviceGen>(op: DeviceOp) -> &'static DeviceOpRow {
     let () = G::KEY_ORDER_PINNED;
-    let () = G::ADMISSION_NARROWS_ONLY;
     &G::DEVICE_OPS[op as usize]
 }
 
 /// The formats `op` is bound at on `G`. An op the generation does not bind
 /// answers `&[]` — EMPTY, stated by its row, never absent: the caller
 /// refuses by name, never degrades.
-pub fn bound_dfs<G: DeviceGen>(op: DeviceOp) -> &'static [DdlDf] {
-    row::<G>(op).dfs
+pub fn bound_dfs<G: DeviceGen>(op: DeviceOp) -> impl Iterator<Item = DdlDf> {
+    row::<G>(op).dfs.iter().map(|b| b.df)
 }
 
 /// Whether `op` is bound at `df` on `G`. An unbound op is `false` at every
 /// format, and the caller refuses by name.
 pub fn binds<G: DeviceGen>(op: DeviceOp, df: DdlDf) -> bool {
-    bound_dfs::<G>(op).contains(&df)
+    bound_dfs::<G>(op).any(|d| d == df)
 }
 
 /// Whether the LADDER ADMITS `op` at `df` on `G` — the policy read, the
-/// twin of [`binds`]' vendor read. Admission never widens a bind (each row's
-/// `admitted ⊆ dfs`), so an admitted op is bound; the gap is the measured
-/// owner decision the row states (the fp32 log today).
+/// twin of [`binds`]' vendor read. Admission is a mark on a bound format
+/// ([`Bind`]), so an admitted op is bound; the gap is the measured owner
+/// decision the row states (the fp32 log today).
 pub fn admits<G: DeviceGen>(op: DeviceOp, df: DdlDf) -> bool {
-    row::<G>(op).admitted.contains(&df)
+    row::<G>(op)
+        .dfs
+        .iter()
+        .any(|b| b.df == df && b.admission == Admission::Admitted)
 }
 
 /// The arrangement `op`'s output carries on `G` when both operands are
@@ -1498,7 +1462,7 @@ mod tests {
     /// The pipeline family, asserted as the TEMPLATES state it. Mish is
     /// fp16 alone (the template's own words); log binds BOTH — the pipeline
     /// fp16 and the parallel fp32. The fp32 log's ADMISSION is the row's own
-    /// policy data (`admitted` narrows `dfs`): bound, not admitted, pending
+    /// policy data (a [`Bind::withheld`] format): bound, not admitted, pending
     /// a card cell — the vendor fact is never falsified to carry the policy.
     #[test]
     fn mish_is_fp16_alone_by_template_and_log_binds_but_does_not_admit_fp32() {
@@ -1513,11 +1477,10 @@ mod tests {
         );
     }
 
-    /// The (op, format) pairs where admission NARROWS the bind, each pending a
-    /// card cell: the fp32 log, the top-k pair and the by-index keep at fp32 (the
-    /// card measured both at fp16), and the by-index mask at both formats. The inclusion law
-    /// itself (`admitted ⊆ dfs`, every row, every generation) is the trait's own
-    /// const — a build error — so this test states Gen1's POLICY datum alone.
+    /// The (op, format) pairs where admission NARROWS the bind, each pending a card cell: the fp32
+    /// log, the top-k pair and the by-index keep at fp32 (the card measured both at fp16), and the
+    /// by-index mask at both formats. An admission is a mark on a bound format ([`Bind`]), so it
+    /// cannot widen one; this test states Gen1's POLICY datum alone.
     #[test]
     fn the_narrowed_admissions_are_the_ones_pending_a_card_cell() {
         let narrowed: Vec<(DeviceOp, DdlDf)> = Gen1::DEVICE_OPS
@@ -1525,8 +1488,8 @@ mod tests {
             .flat_map(|r| {
                 r.dfs
                     .iter()
-                    .filter(|df| !r.admitted.contains(df))
-                    .map(move |&df| (r.op, df))
+                    .filter(|b| b.admission == Admission::Withheld)
+                    .map(move |b| (r.op, b.df))
             })
             .collect();
         assert_eq!(
