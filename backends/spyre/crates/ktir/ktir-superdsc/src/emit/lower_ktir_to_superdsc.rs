@@ -11770,8 +11770,9 @@ pub fn rmsnorm_unit_at<T: crate::collective::Tp>(
 /// The per-`Program` door for [`crate::ktir_node::Program::WindowedRmsNorm`] — the
 /// FUSED per-head norm sandwich (`Reshape{Times(H)} → norm → Reshape{Times(1)}`).
 ///
-/// `assemble_rmsnorm`'s chain applied per head: for each head `h`, the SAME six ops
-/// over the `[m, D]` window at base offset `h·D·m` of the original `[m, H·D]` tensor —
+/// `assemble_rmsnorm`'s chain applied per head: the square once over the whole `[m, H·D]`
+/// tensor, then for each head `h` the rest of the chain over the `[m, D]` window at base
+/// offset `h·D·m` of it —
 /// which the head-window/block-alignment law (see the `Program` variant's docs) places
 /// at exactly the elements the deleted split+flatten computed. The door derives every
 /// extent from the program's own views, the way the attention door derives its geometry:
@@ -11889,9 +11890,10 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
     // ── THE SYNTHETICS ──
     //
     // `Sq16` (and `Xn` in the gained form) are ONE `[m, H·D]` buffer each — the same
-    // footprint the un-fused form's `[H·m, D]` re-laid intermediate had — addressed per
-    // head at the window offset, which the block-alignment law keeps on the stick-major
-    // rank-2 path at prefill (writer and reader of each use the SAME offset).
+    // footprint the un-fused form's `[H·m, D]` re-laid intermediate had. `Sq16` is written
+    // whole by one square and read per head at the window offset; `Xn` is written and read
+    // per head there. The block-alignment law keeps each window on the stick-major rank-2
+    // path at prefill.
     //
     // ⭐ THE REDUCED SCALARS ARE PER-HEAD BUFFERS AT OFFSET ZERO (`HeadMean`/`HeadMeps`/
     // `HeadRinv`, the fp8 amax-partial precedent): a reduce's accum must sit at a
@@ -11951,6 +11953,20 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
             layout,
         )?); // gw = γ + 1, shared by every head
     }
+    // 1. sq16 = x², ONCE over the whole `[m, H·D]` tensor. A pointwise op decides each lane from
+    //    that lane alone, and the H head windows tile the tensor, so the per-head squares ARE this
+    //    one op's lanes: the same op at the view's own width, as every norm's square runs.
+    ops.push(pw2(
+        &format!("rmsq_o{t}"),
+        "mul",
+        t_rows,
+        crate::sdsc_abstract::BlockCols::of_feature_cols(crate::extent::Extent::lit(full)),
+        In::full(&x_h),
+        In::full(&x_h),
+        &sq16_h,
+        sym_id_base,
+        layout,
+    )?);
     for h in 0..heads {
         // The head window's base offset in the `[m, H·D]` buffers — a whole-block shift of
         // this op's own `[m, D]` block (the block-alignment law).
@@ -11960,19 +11976,6 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
         let meps_h = rb(&syn(R::HeadMeps(h)), m, stk);
         let rinv_h = rb(&syn(R::HeadRinv(h)), m, stk);
         let prefix = format!("wh{h}_o{t}");
-        // 1. sq16 = x² over the head window (out at the window — `pw2`'s ZERO would
-        //    make every head overwrite head 0's block).
-        ops.push(assemble_pointwise_broadcast_off(
-            &format!("rmsq_{prefix}"),
-            "mul",
-            t_rows,
-            f_cols,
-            &[In::sliced(&x_h, win).ew(), In::sliced(&x_h, win).ew()],
-            &sq16_h,
-            win,
-            sym_id_base,
-            layout,
-        )?);
         // 2. mean(x²) — the per-head reduce: data at the window (block-aligned), accum at
         //    its own head's buffer at ZERO (the fp8 amax-partial shape). THE ONE PROBE-AND-SPLIT
         //    BODY owns the long form: a head window too wide for one LX pass splits into
