@@ -43,10 +43,9 @@ pub fn register(d: &mut Dispatch) {
 }
 
 /// `ktdp.yield_partial %v` / `ktdp.yield_reduced %v` — hand `%v` back to the
-/// enclosing region driver, exactly as `scf.yield` / `tensor.yield` do. It used
-/// to be parked under a reserved SCOPE KEY (`"__ktdp_comm_yield__"`), a name no
-/// producer could ever mint; a terminator's value is a return value, not a
-/// binding. Mirrors `ktdp__yield_partial` / `ktdp__yield_reduced`.
+/// enclosing region driver, exactly as `scf.yield` / `tensor.yield` do, never
+/// parked under a reserved scope key: a terminator's value is a return value, not
+/// a binding. Mirrors `ktdp__yield_partial` / `ktdp__yield_reduced`.
 fn yield_partial(
     op: &Operation,
     ctx: &mut CoreContext,
