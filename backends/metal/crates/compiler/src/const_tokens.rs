@@ -8,6 +8,7 @@
 //! there; a missing one is a macro-time error naming it.
 
 use proc_macro2::TokenStream;
+pub(crate) use scratchy_const_tokens::uses_named;
 use scratchy_const_tokens::{ModuleRow, ModuleTable};
 use serde::ser::Serialize;
 
@@ -125,9 +126,10 @@ pub const METAL_MODULES: ModuleTable = ModuleTable {
     held_by_reference: &["CommandTable"],
 };
 
-/// The `use … as __tl;` lines the emitted metal tape names its types through.
-pub(crate) fn alias_preamble() -> TokenStream {
-    METAL_MODULES.preamble()
+/// The `use … as __tl;` lines the emitted metal tape names its types through: only the aliases
+/// `body` (the block's other items) names.
+pub(crate) fn alias_preamble(body: &TokenStream) -> TokenStream {
+    METAL_MODULES.preamble_named(body)
 }
 
 /// Emit the const-constructor tokens for a metal tape `value`.

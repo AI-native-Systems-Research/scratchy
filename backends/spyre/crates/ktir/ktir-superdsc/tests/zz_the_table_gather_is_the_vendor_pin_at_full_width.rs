@@ -32,6 +32,8 @@
 
 use ktir_superdsc::emit as superdsc;
 use ktir_superdsc::emit::{In, PointwiseGather, assemble_pointwise_broadcast_gather};
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::EwOutput;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::TiledRows;
 use ktir_superdsc::ir::island::tile_op::{TileOp, TileOpKind};
 use ktir_superdsc::sdsc_abstract::{CopyDims, RowBlockedTag, StickLayout, Stk};
 use ktir_superdsc::superdsc_opspec::{Df, ItDim};
@@ -375,14 +377,18 @@ fn the_same_op_without_a_gather_declares_none() {
     let t = tile(ROWS, COLS);
     let inputs = [In::full(&table).ew(), In::scalar(&scale).ew()];
     let op = ktir_superdsc::ir::bridge::tiled_op_sdsc_op::pointwise_broadcast_opspec_from_tile(
-        &t,
-        ROWS,
-        COLS,
+        TiledRows {
+            tile_op: &t,
+            rows: ROWS,
+            cols: COLS,
+        },
         superdsc::op_func_from_str("multiply"),
         &inputs,
-        out.name(),
-        ktir_superdsc::addr::OutCorner::ZERO,
-        false,
+        EwOutput {
+            o_name: out.name(),
+            out_offset: ktir_superdsc::addr::OutCorner::ZERO,
+            head_major: false,
+        },
         None,
         ktir_superdsc::work::CoreDivision::Ew(ktir_superdsc::work::EwDivision::Law),
     )

@@ -14,7 +14,7 @@ use half::{bf16, f16};
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions, MTLSize};
 use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
-use scratchy_target_metal::mtl4_dispatch::Mtl4DispatchBatch;
+use scratchy_target_metal::mtl4_dispatch::{Mtl4DispatchBatch, ThreadgroupGrid};
 use scratchy_target_metal::quantized::{
     DequantDtype, MXFP4_SPLITK_COLS, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile, W4A8_GROUPED_TILE,
     W4A8_SPLIT_K_COLS, W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows, W4a8SplitK, W4a8Tile,
@@ -175,15 +175,17 @@ fn w4a8_prepass(
         &[],
         &[],
         &[],
-        MTLSize {
-            width: (k / 64).div_ceil(16),
-            height: g.m,
-            depth: 1,
-        },
-        MTLSize {
-            width: 128,
-            height: 1,
-            depth: 1,
+        ThreadgroupGrid {
+            threadgroups: MTLSize {
+                width: (k / 64).div_ceil(16),
+                height: g.m,
+                depth: 1,
+            },
+            threads_per_threadgroup: MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
         },
     );
     batch.barrier();
@@ -293,14 +295,16 @@ fn run(device: &Device, cache: &SpecializedPipelineCache, g: &Gemm) -> Vec<f32> 
                 &[],
                 &[],
                 &[],
-                size(
-                    n / SMALL_M_TILE_COLS as usize,
-                    m.div_ceil(tile.rows() as usize),
-                ),
-                size(
-                    32 * scratchy_target_metal::quantized::SMALL_M_SIMDGROUPS as usize,
-                    1,
-                ),
+                ThreadgroupGrid {
+                    threadgroups: size(
+                        n / SMALL_M_TILE_COLS as usize,
+                        m.div_ceil(tile.rows() as usize),
+                    ),
+                    threads_per_threadgroup: size(
+                        32 * scratchy_target_metal::quantized::SMALL_M_SIMDGROUPS as usize,
+                        1,
+                    ),
+                },
             );
             name
         }
@@ -319,11 +323,13 @@ fn run(device: &Device, cache: &SpecializedPipelineCache, g: &Gemm) -> Vec<f32> 
                 &[],
                 &[],
                 &[],
-                size(
-                    n / kernel.cols() as usize,
-                    m.div_ceil(kernel.rows() as usize),
-                ),
-                size(32 * kernel.simdgroups() as usize, 1),
+                ThreadgroupGrid {
+                    threadgroups: size(
+                        n / kernel.cols() as usize,
+                        m.div_ceil(kernel.rows() as usize),
+                    ),
+                    threads_per_threadgroup: size(32 * kernel.simdgroups() as usize, 1),
+                },
             );
             name
         }
@@ -342,8 +348,10 @@ fn run(device: &Device, cache: &SpecializedPipelineCache, g: &Gemm) -> Vec<f32> 
                 &[],
                 &[],
                 &[],
-                size(n / W4A8_SPLIT_K_COLS as usize, m / W4A8_TILE_ROWS as usize),
-                size(32 * split.ways() as usize, 1),
+                ThreadgroupGrid {
+                    threadgroups: size(n / W4A8_SPLIT_K_COLS as usize, m / W4A8_TILE_ROWS as usize),
+                    threads_per_threadgroup: size(32 * split.ways() as usize, 1),
+                },
             );
             name
         }
@@ -803,8 +811,10 @@ fn w4a8_act_quant_matches_the_separated_pair() {
                     &[],
                     &[],
                     &[],
-                    size(n.div_ceil(256), 1),
-                    size(256, 1),
+                    ThreadgroupGrid {
+                        threadgroups: size(n.div_ceil(256), 1),
+                        threads_per_threadgroup: size(256, 1),
+                    },
                 );
                 batch.barrier();
                 let pair = shared(device, &vec![0xffu8; scratch_bytes]);
@@ -820,8 +830,10 @@ fn w4a8_act_quant_matches_the_separated_pair() {
                     &[],
                     &[],
                     &[],
-                    size((k / 64).div_ceil(16), m),
-                    size(128, 1),
+                    ThreadgroupGrid {
+                        threadgroups: size((k / 64).div_ceil(16), m),
+                        threads_per_threadgroup: size(128, 1),
+                    },
                 );
                 batch.commit(true);
                 let want = read(&pair, scratch_bytes);
@@ -853,8 +865,10 @@ fn w4a8_act_quant_matches_the_separated_pair() {
                     &[],
                     &[],
                     &[],
-                    size((k / 64).div_ceil(16), m),
-                    size(128, 1),
+                    ThreadgroupGrid {
+                        threadgroups: size((k / 64).div_ceil(16), m),
+                        threads_per_threadgroup: size(128, 1),
+                    },
                 );
                 batch.commit(true);
                 let got = read(&fused_buf, scratch_bytes);
@@ -988,8 +1002,10 @@ fn run_grouped_at(
         &[],
         &[],
         &[],
-        size((k / 64).div_ceil(16), m),
-        size(128, 1),
+        ThreadgroupGrid {
+            threadgroups: size((k / 64).div_ceil(16), m),
+            threads_per_threadgroup: size(128, 1),
+        },
     );
     batch.barrier();
     // A format without biases binds none, as the lowering binds it.
@@ -1005,8 +1021,10 @@ fn run_grouped_at(
         &[],
         &[],
         &[],
-        size(n / cols as usize, m / W4A8_TILE_ROWS as usize),
-        size(threads as usize, 1),
+        ThreadgroupGrid {
+            threadgroups: size(n / cols as usize, m / W4A8_TILE_ROWS as usize),
+            threads_per_threadgroup: size(threads as usize, 1),
+        },
     );
     batch.commit(true);
     let got: Vec<u16> =

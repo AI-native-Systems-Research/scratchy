@@ -259,9 +259,11 @@ mod tests {
             id,
             vec![1, 2, 3],
             SamplingParams::default(),
-            arrival,
-            0,
-            priority,
+            scratchy_core_common::Arrival {
+                arrival_time: arrival,
+                client_index: 0,
+                priority,
+            },
             None,
             TokenWindow::new(64, 0, KvBlockTokens::new(16).expect("16 > 0")).bound(3, None, false),
         )

@@ -1457,7 +1457,18 @@ mod tests {
 
     /// A request over `prompt_token_ids` under `params`, bounded by [`any_request`].
     fn test_request(id: RequestId, prompt_token_ids: Vec<u32>, params: SamplingParams) -> Request {
-        Request::new(id, prompt_token_ids, params, 0.0, 0, 0, None, any_request())
+        Request::new(
+            id,
+            prompt_token_ids,
+            params,
+            scratchy_core_common::Arrival {
+                arrival_time: 0.0,
+                client_index: 0,
+                priority: 0,
+            },
+            None,
+            any_request(),
+        )
     }
 
     fn make_request(id: &str, num_tokens: usize) -> Request {

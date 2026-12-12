@@ -442,9 +442,11 @@ mod tests {
                 max_tokens: Some(16),
                 ..Default::default()
             },
-            0.0,
-            0,
-            0,
+            scratchy_core_common::Arrival {
+                arrival_time: 0.0,
+                client_index: 0,
+                priority: 0,
+            },
             None,
             engine.token_window().bound(10, Some(16), false),
         );

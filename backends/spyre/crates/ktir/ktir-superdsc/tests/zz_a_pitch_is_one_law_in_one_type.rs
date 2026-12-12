@@ -22,7 +22,7 @@
 
 use ktir_superdsc::superdsc_opspec::{
     Allocation, AnyTensorArg, CoreBudget, DeviceAxis, Df, DimName, InAxis, ItDim, MbAxis, OutAxis,
-    Pitch, PitchAxis, Role, Scale, TensorArg, WorkPlan, YAxis,
+    Pitch, PitchAxis, Role, Scale, TensorArg, TensorArgDecl, WorkPlan, YAxis,
 };
 use ktir_superdsc::wire::{BackGap, Dim};
 use std::num::NonZeroU32;
@@ -52,16 +52,16 @@ fn plan() -> WorkPlan {
 }
 
 fn view(plan: &WorkPlan, allocation: Allocation) -> TensorArg<3> {
-    TensorArg::<3>::new(
-        true,
-        "t".to_string(),
-        Role::Output,
-        [Scale::Active; 3],
-        plan.iter_syms(["y", "mb", "out"]),
-        ["y", "mb", "out"],
-        "out",
+    TensorArg::<3>::new(TensorArgDecl {
+        is_input: true,
+        name: "t".to_string(),
+        role: Role::Output,
+        scale: [Scale::Active; 3],
+        device_dims: plan.iter_syms(["y", "mb", "out"]),
+        layout: ["y", "mb", "out"],
+        stick: "out",
         allocation,
-    )
+    })
     .expect("a whole-stick view")
 }
 
