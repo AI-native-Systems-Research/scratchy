@@ -1799,7 +1799,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             weights: &Weights,
             allocator: ::std::sync::Arc<crate::__gpu::MetalAllocator>,
             runtime_factory: ::scratchy_target_metal::interpreter::metal::RuntimeFactory,
-            max_workers: usize,
+            max_workers: ::core::num::NonZeroUsize,
             // Runtime per-sequence block-table capacity
             // (`KvCachePool::max_blocks_per_seq`); picks the KV cap rung.
             block_cap: usize,
@@ -2182,7 +2182,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     device.allocator.clone(),
                     &METAL_RUNGS,
                     factory,
-                    1,
+                    ::core::num::NonZeroUsize::MIN,
                     // Target-reactive cap stashed on the device by the worker
                     // after `determine_available_memory`. Prunes the compiled
                     // ladder so the colored arena fits the KV budget.

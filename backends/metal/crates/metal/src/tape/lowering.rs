@@ -10509,7 +10509,7 @@ mod tests {
     /// where they drop it: the writer encoding its rows (its encodes folded in), then the
     /// attention's decode or prefill form around it.
     fn coded_with(
-        guards: &scratchy_subtile::kv_codec::GuardGates<GuardRun>,
+        guards: &scratchy_subtile::kv_codec::GuardGates<GuardRun, crate::op_abi::Ungated>,
         writer: MetalStep,
         attention: MetalStep,
     ) -> Vec<StepRow> {
