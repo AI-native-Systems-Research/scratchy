@@ -7802,7 +7802,6 @@ fn model_facts_tokens(f: scratchy_ir::model_facts::ModelFacts) -> TokenStream {
     let act_dtype = match f.act_dtype() {
         scratchy_ir::model_facts::ActDtype::Bf16 => quote! { #m::ActDtype::Bf16 },
         scratchy_ir::model_facts::ActDtype::F16 => quote! { #m::ActDtype::F16 },
-        scratchy_ir::model_facts::ActDtype::Int4 => quote! { #m::ActDtype::Int4 },
     };
     let scale_dtype = match f.scale_dtype() {
         scratchy_ir::model_facts::ScaleDtype::Bf16 => quote! { #m::ScaleDtype::Bf16 },
