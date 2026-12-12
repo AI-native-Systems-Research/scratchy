@@ -267,11 +267,12 @@ fn ran<'a>(
         .collect()
 }
 
-/// Shows the panel the select before it names, of the panels after it, and hides the rest.
+/// Shows the panel the select before it names, of the panels after it, and hides the rest. The
+/// panels are found on each change: the script runs before the page below it is parsed.
 const SELECT_PANELS_JS: &str = "(function (me) {\
-  var select = me.previousElementSibling.firstElementChild, panels = me.nextElementSibling;\
+  var select = me.previousElementSibling.firstElementChild;\
   select.addEventListener('cds-select-selected', function (e) {\
-    panels.querySelectorAll(':scope > [data-panel]').forEach(function (p) { p.hidden = p.id !== e.detail.value; });\
+    me.nextElementSibling.querySelectorAll(':scope > [data-panel]').forEach(function (p) { p.hidden = p.id !== e.detail.value; });\
   });\
 })(document.currentScript);";
 
@@ -355,7 +356,7 @@ pub(super) fn section(
             div {
                 div { style: "max-inline-size: 20rem",
                     cds-select { "id": "{id}-against", "label-text": "Compare against", "value": tab("first"),
-                        cds-select-item { "value": tab("first"), "selected": true, "First rival" }
+                        cds-select-item { "value": tab("first"), "selected": true, "oMLX as shipped" }
                         for (e, _) in &others {
                             cds-select-item { "value": tab(e.key()), "{e.label()}" }
                         }
@@ -367,7 +368,7 @@ pub(super) fn section(
                     for (e, map) in others {
                         ContentPanel { id: tab(e.key()), shown: false,
                             Stack { gap: 4,
-                                p { "Against {e.label()} wherever a model ran it; a model that did not is against its first rival, as the hover says." }
+                                p { "Against {e.label()} wherever a model ran it; a model that did not stays against oMLX as shipped, or its rival where oMLX did not run, as the hover says." }
                                 {map}
                             }
                         }
