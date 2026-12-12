@@ -8718,9 +8718,6 @@ pub fn emit_model(
     // delegated load reads the canonical's widths, so its fingerprint
     // gate must too. `None` for canonicals themselves.
     canonical_affine_rows: Option<&[(String, u32, u32)]>,
-    // The build's own output directory for a `superdsc-dump` build (`compile_carrier`'s caller passes
-    // it); `None` writes no dump.
-    dump_dir: Option<&std::path::Path>,
     // The target this build compiles for: what it bakes per model is its own.
     emitter: &dyn crate::target::TargetEmitter,
 ) -> (TokenStream, Vec<(String, u32, u32)>) {
@@ -8811,7 +8808,6 @@ pub fn emit_model(
         workloads,
         inferred,
         tp_world_size,
-        dump_dir,
         canonical_params_impl: &canonical_params_impl,
         struct_with: &emit_struct,
         dims_of: &model_dims,

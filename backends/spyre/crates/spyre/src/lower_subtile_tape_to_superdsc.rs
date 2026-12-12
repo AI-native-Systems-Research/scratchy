@@ -9385,9 +9385,9 @@ pub fn ktir_groups<T: ktir_superdsc::collective::Tp>(
 }
 
 /// Where a bake writes each bundle's dxp input, when the build asks it to — the directory the BUILD
-/// passes in (the build script's own `OUT_DIR`, the one place that knows it: `compile_carrier`'s
-/// caller), never a path this crate reads from the environment. `None`: write nothing (every caller
-/// outside a build script, and every build without the `superdsc-dump` feature).
+/// passes in (the tape build script's own `OUT_DIR`, the one place that knows it, set on spyre's
+/// emitter), never a path this crate reads from the environment. `None`: write nothing (every
+/// caller outside a build script, and every build without the `superdsc-dump` feature).
 #[derive(Clone, Copy, Debug)]
 pub struct DumpRoot<'a>(Option<&'a std::path::Path>);
 

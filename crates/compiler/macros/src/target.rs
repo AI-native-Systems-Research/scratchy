@@ -5,7 +5,6 @@
 //! at each point a model's emission is the target's own.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use proc_macro2::TokenStream;
 
@@ -26,9 +25,6 @@ pub struct BakeCx<'a> {
     pub inferred: &'a Inferred,
     /// The decode point's bounds; `None` when the model compiles no num_tokens = 1 point.
     pub decode_bounds: Option<&'a BTreeMap<String, u64>>,
-    /// Where a bake writes its device inputs when the build asked (`superdsc-dump`); `None`
-    /// writes nothing.
-    pub dump_dir: Option<&'a Path>,
 }
 
 /// What a target's loaded-model surface for one arch reads: the arch's compiled models, and its
@@ -106,9 +102,6 @@ pub struct ModelCx<'a> {
     pub workloads: &'a crate::workload::WorkloadPoints,
     pub inferred: &'a Inferred,
     pub tp_world_size: u8,
-    /// Where a bake writes its device inputs when the build asked (`superdsc-dump`); `None`
-    /// writes nothing.
-    pub dump_dir: Option<&'a Path>,
     /// The model's `CanonicalParams` impl (its `FACTS`), for a target whose emitted code reads it.
     pub canonical_params_impl: &'a TokenStream,
     /// The shared struct emission over an accessor set (`None`: no accessors) and the dims its
@@ -250,7 +243,6 @@ pub trait TargetEmitter: Sync {
             fuf: cx.fuf,
             inferred: cx.inferred,
             decode_bounds,
-            dump_dir: cx.dump_dir,
         });
         ModelEmission { weights, items }
     }
