@@ -293,7 +293,6 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
     let cache_dtype = match model.metal_dtype() {
         MetalDtype::Bf16 => DType::BF16,
         MetalDtype::F16 => DType::F16,
-        MetalDtype::Int4 => panic!("{repo}: an int4 KV cache does not exist"),
     };
     let elem_bytes = cache_dtype.size_bytes();
     let blocks_per_chunk = BLOCKS_PER_CHUNK as usize;
@@ -581,7 +580,6 @@ fn to_f32(bits: u16, dtype: MetalDtype) -> f32 {
     match dtype {
         MetalDtype::Bf16 => f32::from_bits(u32::from(bits) << 16),
         MetalDtype::F16 => half_to_f32(bits),
-        MetalDtype::Int4 => unreachable!("int4 logits"),
     }
 }
 

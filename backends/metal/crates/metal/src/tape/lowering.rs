@@ -2202,6 +2202,18 @@ fn quantizing_symbol(plain: &str) -> Option<&'static str> {
     })
 }
 
+/// One command of the lowered stream, with what the tape carries beside it.
+struct PlacedCommand {
+    gated: GatedCommand,
+    /// The fence before it.
+    fence: Fence,
+    /// The plays short of the whole forward that run it: its row's (a row past the walk's runs
+    /// in every play), and a pre-pass runs in every play a row reusing it runs in.
+    live: PlayLive,
+    /// The rows it was lowered from: its own, and each whose command folded into it.
+    rows: Vec<u32>,
+}
+
 /// A loop span the walk has entered but not yet left.
 struct OpenSpan {
     /// First command of the body, in the emitted command stream.
@@ -2222,12 +2234,11 @@ fn close_spans(
     open: &mut Vec<OpenSpan>,
     at: usize,
     loops: &mut Vec<super::lowered::TapeLoop>,
-    commands: &[GatedCommand],
+    commands: &[PlacedCommand],
     rows: &[StepRow],
     m_divisor: &mut u32,
 ) {
-    while open.last().is_some_and(|s| s.body.end == at) {
-        let s = open.pop().expect("checked by the guard");
+    while let Some(s) = open.pop_if(|s| s.body.end == at) {
         loops.push(super::lowered::TapeLoop {
             start: s.cmd_start as u32,
             period: (commands.len() - s.cmd_start) as u32,
@@ -2290,13 +2301,7 @@ fn lower(
         class,
         ..
     } = *at;
-    let mut commands: Vec<GatedCommand> = Vec::with_capacity(rows.len());
-    let mut barrier_before: Vec<Fence> = Vec::with_capacity(rows.len());
-    // Per command, the plays short of the whole forward that run it: its row's (a row past the
-    // walk's runs in every play), and a pre-pass runs in every play a row reusing it runs in.
-    let mut live_cmds: Vec<PlayLive> = Vec::with_capacity(rows.len());
-    // Per command, the rows it was lowered from: its own, and each whose command folded into it.
-    let mut rows_cmds: Vec<Vec<u32>> = Vec::with_capacity(rows.len());
+    let mut commands: Vec<PlacedCommand> = Vec::with_capacity(rows.len());
     let mut quantized_at: Option<usize> = None;
     // The layer loop, if this tape has one. Set by the `StepRow::Loop` arm below,
     // which records the body instead of unrolling it.
@@ -2357,8 +2362,8 @@ fn lower(
         // iteration's first command too.
         if carried != Fence::None {
             for l in &loops[closed..] {
-                if let Some(b) = barrier_before.get_mut(l.start as usize) {
-                    *b = carried.max(*b);
+                if let Some(c) = commands.get_mut(l.start as usize) {
+                    c.fence = carried.max(c.fence);
                 }
             }
         }
@@ -2464,8 +2469,8 @@ fn lower(
                 if reuses {
                     cmds.remove(0);
                     if let Some(at) = quantized_at {
-                        live_cmds[at] = live_cmds[at].or(live);
-                        rows_cmds[at].push(i as u32);
+                        commands[at].live = commands[at].live.or(live);
+                        commands[at].rows.push(i as u32);
                     }
                 } else if !cmds.is_empty() {
                     // The 8-row bucket's own wide matvec, and the 16-row bucket's simdgroup GEMM
@@ -2492,22 +2497,21 @@ fn lower(
                     // The pre-pass over the rows the norm just before it wrote: the norm writes
                     // the scratch itself, and the pre-pass goes.
                     let folded = quantized.zip(norm_at).and_then(|(quant, at)| {
-                        quantizing_norm(&commands[at], &quant).map(|norm| (at, norm))
+                        quantizing_norm(&commands[at].gated, &quant).map(|norm| (at, norm))
                     });
                     if let Some((at, norm)) = folded {
-                        commands[at] = norm;
-                        live_cmds[at] = live_cmds[at].or(live);
-                        rows_cmds[at].push(i as u32);
-                        // The norm now writes the scratch: it waits for the previous reader.
-                        barrier_before[at] = barrier_before[at].max(Fence::Ordered);
+                        let c = &mut commands[at];
+                        c.gated = norm;
+                        c.live = c.live.or(live);
+                        c.rows.push(i as u32);
+                        // The norm writes the scratch: it waits for the previous reader.
+                        c.fence = c.fence.max(Fence::Ordered);
                         quantized_at = Some(at);
                         cmds.remove(0);
                         fused_norm = true;
                     }
                 }
                 let n_cmds = cmds.len();
-                live_cmds.extend(std::iter::repeat_n(live, n_cmds));
-                rows_cmds.extend(std::iter::repeat_n(vec![i as u32], n_cmds));
                 // The hazard fences track arena slots, not the shared scratch: a command that
                 // writes it (a W4A8 pre-pass, a split-K partial) must wait for the previous reader.
                 let writes_scratch = if !reuses
@@ -2518,7 +2522,6 @@ fn lower(
                 } else {
                     Fence::None
                 };
-                commands.extend(cmds);
                 if n_cmds >= 1 {
                     let flag = flag_for(i).max(writes_scratch).max(carried);
                     // A GEMM whose pre-pass folded into the norm reads the scratch the norm wrote.
@@ -2531,13 +2534,17 @@ fn lower(
                     // an earlier one wrote: RAW, Coherent. One no step runs with any before it (a
                     // small-M twin and the GEMM it replaces) is the step's first wherever it runs,
                     // and fences as the step does: its siblings run between the same barriers.
-                    let step = &commands[commands.len() - n_cmds..];
-                    barrier_before.extend(step.iter().enumerate().map(|(j, c)| {
-                        let alone = step[..j].iter().all(|e| match (e.gate, c.gate) {
+                    commands.extend(cmds.iter().enumerate().map(|(j, &gated)| {
+                        let alone = cmds[..j].iter().all(|e| match (e.gate, gated.gate) {
                             (Some(e), Some(c)) => e.excludes(c),
                             _ => false,
                         });
-                        if alone { flag } else { Fence::Coherent }
+                        PlacedCommand {
+                            gated,
+                            fence: if alone { flag } else { Fence::Coherent },
+                            live,
+                            rows: vec![i as u32],
+                        }
                     }));
                     carried = Fence::None;
                     let norm = |c: &GatedCommand| {
@@ -2546,7 +2553,7 @@ fn lower(
                             Some(KernelId::RmsNorm | KernelId::FusedAddRmsNorm)
                         )
                     };
-                    norm_at = (n_cmds == 1 && norm(&commands[commands.len() - 1]))
+                    norm_at = (n_cmds == 1 && norm(&commands[commands.len() - 1].gated))
                         .then(|| commands.len() - 1);
                 } else {
                     carried = carried.max(flag_for(i));
@@ -2564,26 +2571,32 @@ fn lower(
         rows,
         &mut m_divisor,
     );
-    pair_w4a8_gemms(
-        &mut commands,
-        &mut barrier_before,
-        &mut live_cmds,
-        &mut rows_cmds,
-        &mut loops,
-        class,
-    );
+    pair_w4a8_gemms(&mut commands, &mut loops, class);
     // ⛔ OUTERMOST FIRST. Spans close innermost-first, but the expander resolves a nest by
     // taking the first loop that starts at a position and recursing into the REST of the list —
     // so an inner loop ahead of its parent would be read as the parent.
     loops.sort_by_key(|l| (l.start, std::cmp::Reverse(l.period)));
-    debug_assert_eq!(commands.len(), barrier_before.len());
-    debug_assert_eq!(commands.len(), live_cmds.len());
-    debug_assert_eq!(commands.len(), rows_cmds.len());
+    let mut gated = Vec::with_capacity(commands.len());
+    let mut barrier_before = Vec::with_capacity(commands.len());
+    let mut live_cmds = Vec::with_capacity(commands.len());
+    let mut rows_cmds = Vec::with_capacity(commands.len());
+    for PlacedCommand {
+        gated: command,
+        fence,
+        live,
+        rows,
+    } in commands
+    {
+        gated.push(command);
+        barrier_before.push(fence);
+        live_cmds.push(live);
+        rows_cmds.push(rows);
+    }
     let tape = LoweredMetalTape {
         bucket_m,
         num_arena_slots,
         live: baked(live_cmds),
-        commands: baked_commands(commands).map_err(LoweringError::TooManyCommands)?,
+        commands: baked_commands(gated).map_err(LoweringError::TooManyCommands)?,
         barrier_before: baked(barrier_before),
         loops: baked(loops),
         splitk_scratch_bytes,
@@ -2602,10 +2615,7 @@ fn lower(
 /// output is the bits of its own GEMM. Run on the finished command list, the loops' spans and
 /// periods shrink with it.
 fn pair_w4a8_gemms(
-    commands: &mut Vec<GatedCommand>,
-    barrier_before: &mut Vec<Fence>,
-    live_cmds: &mut Vec<PlayLive>,
-    rows_cmds: &mut Vec<Vec<u32>>,
+    commands: &mut Vec<PlacedCommand>,
     loops: &mut [super::lowered::TapeLoop],
     class: crate::tape::lowered::GenClass,
 ) {
@@ -2696,24 +2706,26 @@ fn pair_w4a8_gemms(
     let mut keep = vec![true; commands.len()];
     let mut run_start = 0;
     // A run ends before every command a barrier or a loop edge precedes, and at the tape's end.
-    let ends = (barrier_before.iter().enumerate().skip(1))
-        .filter(|&(at, fence)| *fence != Fence::None || edges.contains(&at))
+    let ends = (commands.iter().enumerate().skip(1))
+        .filter(|&(at, c)| c.fence != Fence::None || edges.contains(&at))
         .map(|(at, _)| at)
         .chain([commands.len()]);
     for end in ends.collect::<Vec<_>>() {
         for i in run_start..end {
-            if !keep[i] || commands[i].command.kernel() != Some(KernelId::AffineQmmW4a8) {
+            if !keep[i] || commands[i].gated.command.kernel() != Some(KernelId::AffineQmmW4a8) {
                 continue;
             }
             for j in i + 1..end {
                 if !keep[j] {
                     continue;
                 }
-                if let Some(fused) = pairs(&commands[i], &commands[j]) {
-                    commands[i] = fused;
-                    live_cmds[i] = live_cmds[i].or(live_cmds[j]);
-                    let paired = std::mem::take(&mut rows_cmds[j]);
-                    rows_cmds[i].extend(paired);
+                if let Some(fused) = pairs(&commands[i].gated, &commands[j].gated) {
+                    let live = commands[j].live;
+                    let paired = std::mem::take(&mut commands[j].rows);
+                    let c = &mut commands[i];
+                    c.gated = fused;
+                    c.live = c.live.or(live);
+                    c.rows.extend(paired);
                     keep[j] = false;
                     break;
                 }
@@ -2737,14 +2749,8 @@ fn pair_w4a8_gemms(
         l.start = new_at[s];
         l.period = new_at[e] - new_at[s];
     }
-    let mut k = keep.iter();
-    commands.retain(|_| *k.next().expect("one keep a command"));
-    let mut k = keep.iter();
-    barrier_before.retain(|_| *k.next().expect("one keep a fence"));
-    let mut k = keep.iter();
-    live_cmds.retain(|_| *k.next().expect("one keep a live set"));
-    *rows_cmds = (std::mem::take(rows_cmds).into_iter().zip(&keep))
-        .filter_map(|(rows, &kept)| kept.then_some(rows))
+    *commands = (std::mem::take(commands).into_iter().zip(&keep))
+        .filter_map(|(c, &kept)| kept.then_some(c))
         .collect();
 }
 
@@ -2833,7 +2839,9 @@ fn sdpa_paged_command(
         crate::tape::lowered::MetalDtype::Bf16 => {
             LoweredCommand::for_kernel::<AttentionSdpaPagedBf16>(constants, bindings, dispatch)
         }
-        _ => LoweredCommand::for_kernel::<AttentionSdpaPagedF16>(constants, bindings, dispatch),
+        crate::tape::lowered::MetalDtype::F16 => {
+            LoweredCommand::for_kernel::<AttentionSdpaPagedF16>(constants, bindings, dispatch)
+        }
     }
 }
 
@@ -5383,7 +5391,7 @@ fn lower_one(
             };
             let steel_dtype_tag: &str = match p.act_dtype() {
                 crate::tape::lowered::MetalDtype::Bf16 => "bf16",
-                _ => "f16",
+                crate::tape::lowered::MetalDtype::F16 => "f16",
             };
             let is_nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
             let nax_kernel = is_nax
@@ -5704,7 +5712,7 @@ fn lower_one(
                     };
                     let elem_bytes = match p.act_dtype() {
                         crate::tape::lowered::MetalDtype::Bf16 => 2u32,
-                        _ => 2u32,
+                        crate::tape::lowered::MetalDtype::F16 => 2u32,
                     };
                     // Size the rope-once scratch to the PER-SEQUENCE block capacity
                     // (the rung's cap), not one prefill bucket: a chunked-prefill
@@ -7673,16 +7681,12 @@ fn head_qmv_static_name(act: MetalDtype, scale: ScaleDtype) -> &'static str {
         (MetalDtype::F16, ScaleDtype::Bf16) => "head_qmv_f16_s_bf16",
         (MetalDtype::Bf16, ScaleDtype::F16) => "head_qmv_bf16_s_f16",
         (MetalDtype::Bf16, ScaleDtype::Bf16) => "head_qmv_bf16_s_bf16",
-        (MetalDtype::Int4, _) => {
-            panic!("metal lowering: Int4 dtype not yet wired through kernel symbol picker")
-        }
     }
 }
 
 /// Pick the f16-or-bf16 specialization for a kernel that follows the
-/// `<base>_<dtype>_specialized` naming convention. Centralizes the
-/// `Int4`-not-yet-wired panic so each lowering arm spells out only
-/// the two symbol names it owns.
+/// `<base>_<dtype>_specialized` naming convention, so each lowering arm
+/// spells out only the two symbol names it owns.
 fn pick_specialized_symbol(
     f16_symbol: &'static str,
     bf16_symbol: &'static str,
@@ -7691,13 +7695,6 @@ fn pick_specialized_symbol(
     match dtype {
         MetalDtype::F16 => f16_symbol,
         MetalDtype::Bf16 => bf16_symbol,
-        // AWQ/GPTQ dequant kernels have a different binding contract
-        // (packed u32 weights + group scales) so a single dtype
-        // substitution can't model them — surfaced as a panic for
-        // clarity since a metal dtype of Int4 is unreachable today.
-        MetalDtype::Int4 => {
-            panic!("metal lowering: Int4 dtype not yet wired through kernel symbol picker")
-        }
     }
 }
 
@@ -7852,28 +7849,20 @@ fn norm_gain_dtype(p: &ModelFacts, bundle: WeightKind) -> ScaleDtype {
         WeightKind::LayerNorm => match p.act_dtype() {
             MetalDtype::F16 => ScaleDtype::F16,
             MetalDtype::Bf16 => ScaleDtype::Bf16,
-            MetalDtype::Int4 => {
-                panic!("layer_norm gains: Int4 activations unsupported")
-            }
         },
         other => panic!("norm_gain_dtype: {other:?} is not a norm bundle"),
     }
 }
 
 /// `vision_layernorm.metal` host-name picker,
-/// `vision_layernorm_<T_act>_s_<T_scale>`. Activations are unquantized
-/// (Int4 is unreachable — there is no quantized vision tower, and the
-/// text encoders that share this kernel are unquantized too); the gain
-/// dtype comes from [`norm_gain_dtype`], NOT from the activation.
+/// `vision_layernorm_<T_act>_s_<T_scale>`. The gain dtype comes from
+/// [`norm_gain_dtype`], NOT from the activation.
 fn vision_layernorm_static_name(dtype: MetalDtype, scale: ScaleDtype) -> &'static str {
     match (dtype, scale) {
         (MetalDtype::F16, ScaleDtype::F16) => "vision_layernorm_f16_s_f16",
         (MetalDtype::F16, ScaleDtype::Bf16) => "vision_layernorm_f16_s_bf16",
         (MetalDtype::Bf16, ScaleDtype::F16) => "vision_layernorm_bf16_s_f16",
         (MetalDtype::Bf16, ScaleDtype::Bf16) => "vision_layernorm_bf16_s_bf16",
-        (MetalDtype::Int4, _) => {
-            panic!("vision_layernorm: Int4 unsupported (vision tower is unquantized bf16/f16)")
-        }
     }
 }
 
@@ -7990,9 +7979,6 @@ fn embedding_gather_static_name(dtype: MetalDtype) -> &'static str {
     match dtype {
         MetalDtype::F16 => "embedding_gather_rows_f16",
         MetalDtype::Bf16 => "embedding_gather_rows_bf16",
-        MetalDtype::Int4 => {
-            panic!("embedding_gather: Int4 unsupported (activations are bf16/f16)")
-        }
     }
 }
 
@@ -8006,9 +7992,6 @@ fn vision_rope_2d_static_name(dtype: MetalDtype, interleaved: bool) -> &'static 
         (MetalDtype::Bf16, false) => "vision_rope_2d_bf16",
         (MetalDtype::F16, true) => "vision_rope_2d_interleaved_f16",
         (MetalDtype::Bf16, true) => "vision_rope_2d_interleaved_bf16",
-        (MetalDtype::Int4, _) => {
-            panic!("vision_rope_2d: Int4 unsupported (vision tower is bf16/f16)")
-        }
     }
 }
 
@@ -8017,9 +8000,6 @@ fn vision_varlen_attn_static_name(dtype: MetalDtype) -> &'static str {
     match dtype {
         MetalDtype::F16 => "vision_varlen_attn_f16",
         MetalDtype::Bf16 => "vision_varlen_attn_bf16",
-        MetalDtype::Int4 => {
-            panic!("vision_varlen_attn: Int4 unsupported (vision tower is bf16/f16)")
-        }
     }
 }
 
@@ -8028,7 +8008,6 @@ fn copy_rows_static_name(dtype: MetalDtype) -> &'static str {
     match dtype {
         MetalDtype::F16 => "copy_rows_f16",
         MetalDtype::Bf16 => "copy_rows_bf16",
-        MetalDtype::Int4 => panic!("copy_rows: Int4 unsupported (pixels are bf16/f16)"),
     }
 }
 
@@ -8037,7 +8016,6 @@ fn concat_rows_static_name(dtype: MetalDtype) -> &'static str {
     match dtype {
         MetalDtype::F16 => "concat_rows_f16",
         MetalDtype::Bf16 => "concat_rows_bf16",
-        MetalDtype::Int4 => panic!("concat_rows: Int4 unsupported (activations are bf16/f16)"),
     }
 }
 
@@ -8046,7 +8024,6 @@ fn mm_embed_splice_static_name(dtype: MetalDtype) -> &'static str {
     match dtype {
         MetalDtype::F16 => "mm_embed_splice_f16",
         MetalDtype::Bf16 => "mm_embed_splice_bf16",
-        MetalDtype::Int4 => panic!("mm_embed_splice: Int4 unsupported (embeds are bf16/f16)"),
     }
 }
 
@@ -8060,10 +8037,6 @@ fn dequant_dtype_for(p: &ModelFacts) -> DequantDtype {
     match p.act_dtype() {
         MetalDtype::F16 => DequantDtype::F16,
         MetalDtype::Bf16 => DequantDtype::Bf16,
-        MetalDtype::Int4 => panic!(
-            "metal lowering: MetalStep::AffineQmm requires p.act_dtype() \
-             ∈ {{F16, Bf16}} (the activation dtype); got Int4"
-        ),
     }
 }
 
@@ -8155,10 +8128,6 @@ fn rmsnorm_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'stat
         (MetalDtype::Bf16, S::F16) => "rmsnorm_bf16_s_f16_specialized",
         (MetalDtype::F16, S::Bf16) => "rmsnorm_f16_s_bf16_specialized",
         (MetalDtype::Bf16, S::Bf16) => "rmsnorm_bf16_s_bf16_specialized",
-        (dt, sdt) => unreachable!(
-            "rmsnorm_kernel_static_name: (dtype={dt:?}, scale_dtype={sdt:?}) \
-             not instantiated"
-        ),
     }
 }
 
@@ -8173,10 +8142,6 @@ fn fused_add_rmsnorm_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype)
         (MetalDtype::Bf16, S::F16) => "fused_add_rmsnorm_bf16_s_f16_specialized",
         (MetalDtype::F16, S::Bf16) => "fused_add_rmsnorm_f16_s_bf16_specialized",
         (MetalDtype::Bf16, S::Bf16) => "fused_add_rmsnorm_bf16_s_bf16_specialized",
-        (dt, sdt) => unreachable!(
-            "fused_add_rmsnorm_kernel_static_name: (dtype={dt:?}, \
-             scale_dtype={sdt:?}) not instantiated"
-        ),
     }
 }
 
@@ -8198,9 +8163,6 @@ fn normed_gemv_kernel_static_name(
         (MetalDtype::Bf16, S::F16, false) => "gemv_normed_rows_bf16_s_f16",
         (MetalDtype::F16, S::Bf16, false) => "gemv_normed_rows_f16_s_bf16",
         (MetalDtype::Bf16, S::Bf16, false) => "gemv_normed_rows_bf16_s_bf16",
-        (dt, sdt, _) => {
-            unreachable!("gemv_normed: (dtype={dt:?}, scale_dtype={sdt:?}) not instantiated")
-        }
     }
 }
 
@@ -8211,9 +8173,6 @@ fn row_program_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'
         (MetalDtype::Bf16, S::F16) => "row_program_bf16_s_f16",
         (MetalDtype::F16, S::Bf16) => "row_program_f16_s_bf16",
         (MetalDtype::Bf16, S::Bf16) => "row_program_bf16_s_bf16",
-        (dt, sdt) => {
-            unreachable!("row_program: (dtype={dt:?}, scale_dtype={sdt:?}) not instantiated")
-        }
     }
 }
 
@@ -8227,9 +8186,6 @@ fn norm_add_scalar_mul_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtyp
         (MetalDtype::Bf16, S::F16) => "norm_add_scalar_mul_bf16_s_f16_specialized",
         (MetalDtype::F16, S::Bf16) => "norm_add_scalar_mul_f16_s_bf16_specialized",
         (MetalDtype::Bf16, S::Bf16) => "norm_add_scalar_mul_bf16_s_bf16_specialized",
-        (dt, sdt) => unreachable!(
-            "norm_add_scalar_mul_kernel_static_name: (dtype={dt:?},              scale_dtype={sdt:?}) not instantiated"
-        ),
     }
 }
 
@@ -8243,10 +8199,6 @@ fn rope_append_normed_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype
         (MetalDtype::Bf16, S::F16) => "rope_append_normed_bf16_s_f16_specialized",
         (MetalDtype::F16, S::Bf16) => "rope_append_normed_f16_s_bf16_specialized",
         (MetalDtype::Bf16, S::Bf16) => "rope_append_normed_bf16_s_bf16_specialized",
-        (dt, sdt) => unreachable!(
-            "rope_append_normed_kernel_static_name: (dtype={dt:?}, \
-             scale_dtype={sdt:?}) not instantiated"
-        ),
     }
 }
 
@@ -8786,7 +8738,6 @@ fn softmax_precise_symbol(p: &ModelFacts) -> &'static str {
     match p.act_dtype() {
         MetalDtype::F16 => "block_softmax_precise_float16",
         MetalDtype::Bf16 => "block_softmax_precise_bfloat16",
-        MetalDtype::Int4 => panic!(),
     }
 }
 
@@ -8794,7 +8745,6 @@ fn take_along_axis_symbol(p: &ModelFacts) -> &'static str {
     match p.act_dtype() {
         MetalDtype::F16 => "take_along_axis_2d_contig_float16",
         MetalDtype::Bf16 => "take_along_axis_2d_contig_bfloat16",
-        MetalDtype::Int4 => panic!(),
     }
 }
 
@@ -8802,7 +8752,6 @@ fn moe_weighted_sum_symbol(p: &ModelFacts) -> &'static str {
     match p.act_dtype() {
         MetalDtype::F16 => "moe_weighted_sum_float16",
         MetalDtype::Bf16 => "moe_weighted_sum_bfloat16",
-        MetalDtype::Int4 => panic!(),
     }
 }
 
@@ -8818,9 +8767,6 @@ fn argpartition_symbol(p: &ModelFacts, num_experts: u32) -> &'static str {
         (MetalDtype::Bf16, false) => "c_arg_block_sort_bfloat16_uint32_bn32_tn4",
         (MetalDtype::F16, true) => "c_arg_block_sort_float16_uint32_bn64_tn4",
         (MetalDtype::Bf16, true) => "c_arg_block_sort_bfloat16_uint32_bn64_tn4",
-        (MetalDtype::Int4, _) => {
-            panic!("argpartition_symbol: MoE router argsort over int4 dtype is nonsensical")
-        }
     }
 }
 
@@ -8831,7 +8777,6 @@ fn moe_route_symbol(p: &ModelFacts, num_experts: u32) -> &'static str {
         (MetalDtype::Bf16, false) => "moe_route_bfloat16_bn32",
         (MetalDtype::F16, true) => "moe_route_float16_bn64",
         (MetalDtype::Bf16, true) => "moe_route_bfloat16_bn64",
-        (MetalDtype::Int4, _) => panic!("moe_route_symbol: MoE routing over int4 is nonsensical"),
     }
 }
 
@@ -8978,7 +8923,6 @@ fn moe_group_scatter_symbol(dtype: MetalDtype) -> &'static str {
     match dtype {
         MetalDtype::F16 => "moe_group_scatter_float16",
         MetalDtype::Bf16 => "moe_group_scatter_bfloat16",
-        _ => "moe_group_scatter_float32",
     }
 }
 
@@ -9710,7 +9654,6 @@ fn lower_moe_step(
             let symbol = match p.act_dtype() {
                 MetalDtype::F16 => "topk_renorm_float16",
                 MetalDtype::Bf16 => "topk_renorm_bfloat16",
-                MetalDtype::Int4 => panic!("topk_renorm: int4 unreachable"),
             };
             let bindings = vec![s.at(0, R::TopKScores), s.at(1, R::TopKScores)];
             let shape = grid((bucket_m, 1, 1), (256, 1, 1), ms(A::X));
@@ -10200,7 +10143,6 @@ fn moe_per_expert_scale_symbol(p: &ModelFacts) -> &'static str {
     match p.act_dtype() {
         MetalDtype::F16 => "moe_per_expert_scale_float16",
         MetalDtype::Bf16 => "moe_per_expert_scale_bfloat16",
-        MetalDtype::Int4 => panic!("moe_per_expert_scale: int4 unreachable"),
     }
 }
 

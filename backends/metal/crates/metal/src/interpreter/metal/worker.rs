@@ -408,32 +408,42 @@ pub enum BucketStep {
         kernel: StepKernel,
         /// Pipeline state for this step's kernel(s).
         pipeline: ComputePipelineState,
-        /// Per-command explicit bindings: (buffer, offset, index).
-        direct_bindings: Vec<Vec<(Buffer, u64, u64)>>,
-        /// Per-command dispatch shape: (threadgroups, threads_per_tg).
-        direct_dispatch: Vec<(MTLSize, MTLSize)>,
-        /// Per-sub-dispatch m-axis scaling hint, parallel to
-        /// `direct_dispatch`. When `Some`, the runtime rewrites
-        /// `threadgroups.{axis}` proportionally with actual
-        /// `num_tokens` (see
-        /// [`crate::interpreter::metal::lowered::MScaling`]),
-        /// shrinking the grid to the actual M instead of paying
-        /// the `bucket_m`-shaped over-dispatch cost.
-        direct_m_scaling: Vec<Option<super::lowered::MScaling>>,
-        /// Per-sub-dispatch fence (hazard class), sourced from the
-        /// compile-time DAG hazard analysis in `LoweredMetalTape`.
-        /// Consumed by the MTL4 path via `Mtl4Step.barrier_before`.
-        barrier_before: Vec<Fence>,
-        /// Per-sub-dispatch runtime gate, mirroring
-        /// [`LoweredMetalTape::runtime_gate`]. `None` (the common
-        /// case) means always dispatch; `Some(OnlyIfSingleSeq)` /
-        /// `Some(OnlyIfMultiSeq)` skips the dispatch unless the
-        /// live `num_seqs` matches. Used by the lm_head slice +
-        /// fallback pair so the cheap M=1 slice fires for
-        /// single-seq forwards and the full M=bucket_m fallback
-        /// fires for multi-seq batched/mixed forwards.
-        runtime_gate: Vec<Option<super::lowered::RuntimeGate>>,
+        /// The step's commands, in tape order.
+        commands: Vec<BucketCommand>,
     },
+}
+
+/// One command of a [`BucketStep::Dispatch`]: the buffers it binds and how it launches.
+pub struct BucketCommand {
+    /// Explicit bindings: (buffer, offset, index).
+    pub bindings: Vec<(Buffer, u64, u64)>,
+    pub launch: Launch,
+}
+
+/// How one sub-dispatch launches: its grid, and when and after which fence it plays.
+#[derive(Clone, Copy)]
+pub struct Launch {
+    /// Dispatch shape: (threadgroups, threads_per_tg).
+    pub dispatch: (MTLSize, MTLSize),
+    /// M-axis scaling hint. When `Some`, the runtime rewrites
+    /// `threadgroups.{axis}` proportionally with actual
+    /// `num_tokens` (see
+    /// [`crate::interpreter::metal::lowered::MScaling`]),
+    /// shrinking the grid to the actual M instead of paying
+    /// the `bucket_m`-shaped over-dispatch cost.
+    pub m_scaling: Option<super::lowered::MScaling>,
+    /// The fence (hazard class) before it, sourced from the
+    /// compile-time DAG hazard analysis in `LoweredMetalTape`. The
+    /// hazard class picks the MTL4 barrier's visibility: `Coherent`
+    /// (RAW) → `Device`, `Ordered` (WAR/WAW) → `None`.
+    pub barrier_before: Fence,
+    /// Runtime gate. `None` (the common case) means always
+    /// dispatch; `Some(OnlyIfSingleSeq)` / `Some(OnlyIfMultiSeq)`
+    /// skips the dispatch unless the live `num_seqs` matches. Used
+    /// by the lm_head slice + fallback pair so the cheap M=1 slice
+    /// fires for single-seq forwards and the full M=bucket_m
+    /// fallback fires for multi-seq batched/mixed forwards.
+    pub gate: Option<super::lowered::RuntimeGate>,
 }
 
 /// A `(buffer, offset)` pair for a resolved dense-GEMM operand. The
@@ -1179,7 +1189,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         self.bucket_bakings
             .get(bucket.picked().index())
             .and_then(|b| b.mtl4_steps.as_ref())
-            .map(|steps| steps.iter().map(|s| s.dispatches.len()).sum())
+            .map(|steps| steps.iter().map(|s| s.commands.len()).sum())
             .unwrap_or(0)
     }
 
@@ -1306,7 +1316,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         let tape_enabled = range.is_none() && ForwardTelemetry::global().is_enabled();
         #[cfg(feature = "forward-telemetry")]
         let mut tape: Vec<TapeEntry> = if tape_enabled {
-            Vec::with_capacity(mtl4_steps.iter().map(|s| s.dispatches.len()).sum())
+            Vec::with_capacity(mtl4_steps.iter().map(|s| s.commands.len()).sum())
         } else {
             Vec::new()
         };
@@ -1326,13 +1336,16 @@ impl<W: CanonicalParams> MetalWorker<W> {
         let mut carried = Fence::None;
         for step in mtl4_steps {
             enc.setComputePipelineState(&step.pipeline);
-            for ((((table, (tg, tpt)), need_barrier), scaling), gate) in step
-                .tables
-                .iter()
-                .zip(step.dispatches.iter())
-                .zip(step.barrier_before.iter())
-                .zip(step.m_scaling.iter())
-                .zip(step.runtime_gate.iter())
+            for super::mtl4::Mtl4Command {
+                table,
+                launch:
+                    Launch {
+                        dispatch: (tg, tpt),
+                        m_scaling: scaling,
+                        barrier_before: need_barrier,
+                        gate,
+                    },
+            } in &step.commands
             {
                 let this_idx = flat_idx;
                 flat_idx += 1;
@@ -1372,29 +1385,29 @@ impl<W: CanonicalParams> MetalWorker<W> {
                     continue;
                 }
                 let need_barrier = std::mem::replace(&mut carried, Fence::None).max(need_barrier);
-                if need_barrier != Fence::None {
-                    // Visibility from the hazard class: RAW fences are
-                    // `Device` (memory-coherent — the reader must observe
-                    // the prior write; ordering alone left the m≥2 router
-                    // NormedGemv reading stale bytes ~50% of runs, issue
-                    // #295), WAR/WAW fences are `None` (ordering only —
-                    // `Device`'s flush costs real time where nothing reads
-                    // through the caches: measured -30 ms TTFT @ 2048-tok
-                    // on M4 Llama-3.2-3B-4bit, gemma-4-26b conc decode
-                    // ~5-10%).
-                    //
-                    // ⛔ NOT a fence pair: `updateFence`/`waitForFence`
-                    // between two dispatches of ONE MTL4 compute encoder
-                    // does NOT order them (measured, M5 Max: all-zero
-                    // logits, deterministic). MTL4 fences order work
-                    // across encoder boundaries, not within one —
-                    // the stage barrier is the only in-encoder
-                    // producer→consumer mechanism.
-                    let visibility = match need_barrier {
-                        Fence::Coherent => MTL4VisibilityOptions::Device,
-                        Fence::Ordered => MTL4VisibilityOptions::None,
-                        Fence::None => unreachable!("guarded above"),
-                    };
+                // Visibility from the hazard class: RAW fences are
+                // `Device` (memory-coherent — the reader must observe
+                // the prior write; ordering alone left the m≥2 router
+                // NormedGemv reading stale bytes ~50% of runs, issue
+                // #295), WAR/WAW fences are `None` (ordering only —
+                // `Device`'s flush costs real time where nothing reads
+                // through the caches: measured -30 ms TTFT @ 2048-tok
+                // on M4 Llama-3.2-3B-4bit, gemma-4-26b conc decode
+                // ~5-10%).
+                //
+                // ⛔ NOT a fence pair: `updateFence`/`waitForFence`
+                // between two dispatches of ONE MTL4 compute encoder
+                // does NOT order them (measured, M5 Max: all-zero
+                // logits, deterministic). MTL4 fences order work
+                // across encoder boundaries, not within one —
+                // the stage barrier is the only in-encoder
+                // producer→consumer mechanism.
+                let visibility = match need_barrier {
+                    Fence::None => None,
+                    Fence::Ordered => Some(MTL4VisibilityOptions::None),
+                    Fence::Coherent => Some(MTL4VisibilityOptions::Device),
+                };
+                if let Some(visibility) = visibility {
                     enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
                         MTLStages::Dispatch,
                         MTLStages::Dispatch,
@@ -1713,36 +1726,31 @@ fn bake_bucket<W: CanonicalParams>(
         // ungated one since they fire under different runtime conditions. A GEMM's and a
         // dispatch's alike.
         let same_gate = match steps.last() {
-            Some(BucketStep::Dispatch { runtime_gate, .. }) => {
-                runtime_gate.last().copied().unwrap_or(None) == cmd_gate
+            Some(BucketStep::Dispatch { commands, .. }) => {
+                commands.last().and_then(|c| c.launch.gate) == cmd_gate
             }
             _ => false,
+        };
+        let command = BucketCommand {
+            bindings: bindings_for_cmd,
+            launch: Launch {
+                dispatch: dispatch_for_cmd,
+                m_scaling: cmd_m_scaling,
+                barrier_before: cmd_barrier,
+                gate: cmd_gate,
+            },
         };
         match steps.last_mut() {
             Some(BucketStep::Dispatch {
                 pipeline: prev,
-                direct_bindings,
-                direct_dispatch,
-                direct_m_scaling,
-                barrier_before,
-                runtime_gate,
+                commands,
                 ..
-            }) if same_pipeline(prev, &pipeline) && same_gate => {
-                direct_bindings.push(bindings_for_cmd);
-                direct_dispatch.push(dispatch_for_cmd);
-                direct_m_scaling.push(cmd_m_scaling);
-                barrier_before.push(cmd_barrier);
-                runtime_gate.push(cmd_gate);
-            }
+            }) if same_pipeline(prev, &pipeline) && same_gate => commands.push(command),
             _ => {
                 steps.push(BucketStep::Dispatch {
                     kernel: gated.command.step_kernel(),
                     pipeline,
-                    direct_bindings: vec![bindings_for_cmd],
-                    direct_dispatch: vec![dispatch_for_cmd],
-                    direct_m_scaling: vec![cmd_m_scaling],
-                    barrier_before: vec![cmd_barrier],
-                    runtime_gate: vec![cmd_gate],
+                    commands: vec![command],
                 });
             }
         }
@@ -2600,7 +2608,7 @@ mod tests {
             .mtl4_steps
             .as_ref()
             .expect("dispatch-only bucket bakes MTL4 steps")[step]
-            .dispatches
+            .commands
             .len()
     }
 
@@ -3086,7 +3094,7 @@ mod tests {
         assert_eq!(worker.bucket_bakings.len(), 1);
         let steps = worker.bucket_bakings[0].mtl4_steps.as_ref();
         let gates = (steps.into_iter().flatten())
-            .map(|s| s.runtime_gate.clone())
+            .map(|s| s.commands.iter().map(|c| c.launch.gate).collect())
             .collect();
         Some((steps.is_some(), gates))
     }

@@ -3,7 +3,7 @@
 //!
 //! One `Mtl4Step` is produced per `BucketStep::Dispatch` from a bucket's
 //! plan, holding the pipeline state and a pre-built `MTL4ArgumentTable`
-//! per coalesced sub-command (one per entry in `direct_bindings`).
+//! per coalesced sub-command (one per entry in its `commands`).
 //!
 //! Every bucket step is a `BucketStep::Dispatch`; `bake_mtl4_steps`
 //! returns `None` only when a kernel exceeds the 31-entry
@@ -17,8 +17,7 @@ use ::objc2::runtime::ProtocolObject;
 use ::objc2_metal::{MTL4ArgumentTable, MTLBuffer};
 
 use super::__re::{ComputePipelineState, Device, MTL4ArgumentTableDescriptor, MTLDevice, MTLSize};
-use super::lowered::Fence;
-use super::worker::BucketStep;
+use super::worker::{BucketCommand, BucketStep, Launch};
 
 /// MTL4 argument-table buffer-binding slot cap. The Metal runtime
 /// enforces 31; we exit baking with `None` if any kernel asks for
@@ -28,40 +27,24 @@ pub const MTL4_MAX_BUFFER_BINDS: usize = 31;
 /// One MTL4 dispatch segment, mirroring a `BucketStep::Dispatch`.
 ///
 /// `pipeline` is a `dyn MTLComputePipelineState`; MTL4's
-/// `setComputePipelineState` accepts it unchanged. `tables[i]` +
-/// `dispatches[i]` together encode one
-/// dispatch — `tables.len() == dispatches.len()` and matches the
-/// inner length of the corresponding `direct_bindings` /
-/// `direct_dispatch` in the source `BucketStep::Dispatch`.
+/// `setComputePipelineState` accepts it unchanged. Each of `commands`
+/// encodes one dispatch, one per command of the source
+/// `BucketStep::Dispatch`, in its order.
 pub struct Mtl4Step {
     /// Kernel id of this step's dispatches (one kernel per Dispatch step;
     /// coalescing requires same pipeline = same kernel). Used for
     /// the per-dispatch timing print label.
     pub kernel: super::lowered::StepKernel,
     pub pipeline: ComputePipelineState,
-    pub tables: Vec<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>,
-    pub dispatches: Vec<(MTLSize, MTLSize)>,
-    /// Parallel to `dispatches`: optional per-dispatch m-axis scaling
-    /// hint. When `Some`, the runtime patches the named axis of
-    /// `dispatches[i].0` proportionally with actual `num_tokens`
-    /// (see [`super::lowered::MScaling`]), shrinking the grid from
-    /// the `bucket_m`-baked baseline down to the actual M of this
-    /// forward.
-    pub m_scaling: Vec<Option<super::lowered::MScaling>>,
-    /// The fence before each sub-dispatch (parallel to `tables` /
-    /// `dispatches`). Sourced from the macro-emitted
-    /// `LoweredMetalTape::barrier_before` — no runtime analysis. The
-    /// hazard class picks the MTL4 barrier's visibility: `Coherent`
-    /// (RAW) → `Device`, `Ordered` (WAR/WAW) → `None`.
-    pub barrier_before: Vec<Fence>,
-    /// One runtime-gate flag per sub-dispatch (parallel to
-    /// `tables` / `dispatches`). `None` (the common case) =
-    /// always dispatch. `Some(OnlyIfSingleSeq)` /
-    /// `Some(OnlyIfMultiSeq)` = the worker skips this dispatch
-    /// when the live `num_seqs` doesn't match — used by the
-    /// lm_head slice + fallback pair so the right path fires
-    /// based on whether the bucket holds one sequence or many.
-    pub runtime_gate: Vec<Option<super::lowered::RuntimeGate>>,
+    pub commands: Vec<Mtl4Command>,
+}
+
+/// One MTL4 dispatch: its pre-built argument table and how it launches
+/// (the source [`BucketCommand`]'s [`Launch`], sourced from the
+/// macro-emitted `LoweredMetalTape` — no runtime analysis).
+pub struct Mtl4Command {
+    pub table: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
+    pub launch: Launch,
 }
 
 // Mtl4Step holds `Retained<ProtocolObject<dyn MTL4ArgumentTable>>`s,
@@ -363,17 +346,8 @@ pub fn bake_mtl4_steps(steps: &[BucketStep], device: &Device) -> Option<Vec<Mtl4
             BucketStep::Dispatch {
                 kernel,
                 pipeline,
-                direct_bindings,
-                direct_dispatch,
-                direct_m_scaling,
-                barrier_before,
-                runtime_gate,
-                ..
+                commands,
             } => {
-                debug_assert_eq!(direct_bindings.len(), direct_dispatch.len());
-                debug_assert_eq!(direct_bindings.len(), direct_m_scaling.len());
-                debug_assert_eq!(direct_bindings.len(), barrier_before.len());
-                debug_assert_eq!(direct_bindings.len(), runtime_gate.len());
                 // Fail-fast occupancy guard (model-load time). A dispatch that
                 // requests more threads/threadgroup than the pipeline's
                 // maxTotalThreadsPerThreadgroup is illegal: the driver silently
@@ -393,7 +367,14 @@ pub fn bake_mtl4_steps(steps: &[BucketStep], device: &Device) -> Option<Vec<Mtl4
                 {
                     use objc2_metal::MTLComputePipelineState as _;
                     let cap = pipeline.maxTotalThreadsPerThreadgroup();
-                    for (_, tpt) in direct_dispatch {
+                    for BucketCommand {
+                        launch:
+                            Launch {
+                                dispatch: (_, tpt), ..
+                            },
+                        ..
+                    } in commands
+                    {
                         let req = tpt.width * tpt.height * tpt.depth;
                         assert!(
                             req <= cap,
@@ -408,8 +389,12 @@ pub fn bake_mtl4_steps(steps: &[BucketStep], device: &Device) -> Option<Vec<Mtl4
                         );
                     }
                 }
-                let mut tables = Vec::with_capacity(direct_bindings.len());
-                for cmd_bindings in direct_bindings {
+                let mut mtl4_commands = Vec::with_capacity(commands.len());
+                for BucketCommand {
+                    bindings: cmd_bindings,
+                    launch,
+                } in commands
+                {
                     let max_idx = cmd_bindings
                         .iter()
                         .map(|(_, _, idx)| *idx as usize)
@@ -430,16 +415,15 @@ pub fn bake_mtl4_steps(steps: &[BucketStep], device: &Device) -> Option<Vec<Mtl4
                             table.setAddress_atIndex(addr, *idx as usize);
                         }
                     }
-                    tables.push(table);
+                    mtl4_commands.push(Mtl4Command {
+                        table,
+                        launch: *launch,
+                    });
                 }
                 out.push(Mtl4Step {
                     kernel: *kernel,
                     pipeline: pipeline.clone(),
-                    tables,
-                    dispatches: direct_dispatch.clone(),
-                    m_scaling: direct_m_scaling.clone(),
-                    barrier_before: barrier_before.clone(),
-                    runtime_gate: runtime_gate.clone(),
+                    commands: mtl4_commands,
                 });
             }
         }
