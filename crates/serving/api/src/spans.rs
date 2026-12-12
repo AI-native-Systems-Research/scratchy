@@ -29,39 +29,14 @@ pub(crate) struct SpanConfig {
 }
 
 impl SpanConfig {
-    #[allow(dead_code)]
-    pub(crate) fn with_pad_token(block_size: usize, pad_token: u32) -> Self {
+    /// The serving span config: no padding. Padding between Plus children
+    /// injects tokens that corrupt text content and destroy model accuracy
+    /// (verified by the NIAH bench), so a partial-block tail is truncated
+    /// instead (`TokenizeState::align_to_block`).
+    pub(crate) fn unpadded(block_size: usize) -> Self {
+        tracing::info!("[SPANS] pad_token=None, block_size={block_size}");
         Self {
-            pad_token: Some(pad_token),
-            block_size,
-        }
-    }
-
-    /// Resolve pad token from `VLLM_V1_SPANS_PAD_TOKEN` env var, falling back
-    /// to the tokenizer's encoding of `" "` (whitespace), then 0.
-    ///
-    /// Set `VLLM_V1_SPANS_PAD_TOKEN=-1` to disable padding entirely.
-    pub(crate) fn from_tokenizer(
-        block_size: usize,
-        _tokenizer: &crate::tokenizer::Tokenizer,
-    ) -> Self {
-        // Default: no padding. Padding between Plus children injects tokens
-        // that corrupt text content and destroy model accuracy (verified by
-        // NIAH bench). Set VLLM_V1_SPANS_PAD_TOKEN to a token ID to enable
-        // padding (e.g. for synthetic benchmarks like `bench spans` that use
-        // pre-aligned token sequences).
-        let pad_token =
-            std::env::var("VLLM_V1_SPANS_PAD_TOKEN")
-                .ok()
-                .and_then(|v| match v.parse::<i64>() {
-                    Ok(-1) => None,
-                    Ok(id) if id >= 0 => Some(id as u32),
-                    _ => None,
-                });
-
-        tracing::info!("[SPANS] pad_token={pad_token:?}, block_size={block_size}");
-        Self {
-            pad_token,
+            pad_token: None,
             block_size,
         }
     }
