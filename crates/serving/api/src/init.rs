@@ -1493,14 +1493,10 @@ fn initialize_core(
     // are correct but force one forward per `cap` tokens → slow prefill);
     // measured ~234 MiB at 18k / chunk 512, scaling ~linearly in the chunk, so
     // 4096 keeps 32k well under 1 GiB while cutting the forward count ~8×.
-    let swa_chunk_cap = std::env::var("SWA_CHUNK_CAP")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(SWA_PREFILL_CHUNK_CAP);
     // The pool's sliding groups, not the config: the cap holds wherever the scheduler runs the
     // hybrid layout (`swa_hybrid_kv`, laid out from the worker's compiled per-layer geometry).
     let max_num_batched_tokens = match swa_hybrid_kv {
-        Some(_) => max_num_batched_tokens.min(swa_chunk_cap),
+        Some(_) => max_num_batched_tokens.min(SWA_PREFILL_CHUNK_CAP),
         None => max_num_batched_tokens,
     };
     // The concurrency the scheduler will actually admit under. A backend whose decode-width ladder is
