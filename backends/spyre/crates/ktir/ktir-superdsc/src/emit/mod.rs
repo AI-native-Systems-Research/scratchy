@@ -2710,6 +2710,12 @@ impl<T: crate::collective::Tp> EmittedOp<T> {
             .unwrap_or_else(|| panic!("{}: a KTIR op has no SuperDSC descriptor", self.op_name))
     }
 
+    /// The trips this op launches — its `time`, and an op of no time launched once: the count
+    /// [`Self::concrete_trips`] yields, and the one the bake's launch groups are cut from.
+    pub fn trips(&self) -> u32 {
+        self.time.max(1)
+    }
+
     /// Expand this op into its CONCRETE per-trip [`SdscOp`]s — the ONE implementation, living with
     /// the `time`/`affine_strides` fields it reads. A time=1 op yields `[dsc().clone()]`. A time=N
     /// op yields N copies: in trip `t`, every tensor with an `affine_strides[ti]["out"]` entry has
@@ -2719,7 +2725,7 @@ impl<T: crate::collective::Tp> EmittedOp<T> {
     /// [`rewrite_op_for_time_tile`]'s tiled predicate). The spyre crate's free `concrete_trips` is
     /// a thin delegate to this, so the bundle writer and this crate's tests cannot drift apart.
     pub fn concrete_trips(&self) -> Vec<SdscOp> {
-        if self.time <= 1 {
+        if self.trips() == 1 {
             return vec![self.dsc().clone()];
         }
         (0..self.time)

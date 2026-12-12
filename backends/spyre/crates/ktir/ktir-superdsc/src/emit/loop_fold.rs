@@ -155,10 +155,7 @@ pub fn unroll_walk<T: crate::collective::Tp>(
     let Some(walk) = ops[first].walk else {
         return ops;
     };
-    let body_descriptors: usize = ops[first..=last]
-        .iter()
-        .map(|e| e.time.max(1) as usize)
-        .sum();
+    let body_descriptors: usize = ops[first..=last].iter().map(|e| e.trips() as usize).sum();
     let mut u = 1u32;
     while walk.trips.is_multiple_of(2 * u) && body_descriptors * 2 * u as usize <= max_descriptors {
         u *= 2;

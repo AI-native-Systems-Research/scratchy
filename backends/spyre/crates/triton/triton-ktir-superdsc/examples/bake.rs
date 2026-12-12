@@ -132,7 +132,7 @@ fn main() {
     // `time` consecutive files (see `bake::trips`), so the index advances by that, not by one.
     let mut i = 0usize;
     for e in &ops {
-        let n = e.time.max(1);
+        let n = e.trips();
         for t in 0..n {
             println!(
                 "sdsc_{i}.json  {}{}",

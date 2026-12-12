@@ -7390,7 +7390,7 @@ fn trip_kinds_and_owner<T: ktir_superdsc::collective::Tp>(
     let mut kinds = Vec::new();
     let mut owner = Vec::new();
     for (oi, e) in ops.iter().enumerate() {
-        let nt = (e.time.max(1)) as usize; // == concrete_trips(e).len()
+        let nt = e.trips() as usize;
         for _ in 0..nt {
             let k = if let Some(consume) = e.tp_consume {
                 GroupKind::TpConsume(consume)
