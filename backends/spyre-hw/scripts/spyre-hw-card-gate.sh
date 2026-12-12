@@ -90,3 +90,5 @@ cargo --config patches/oco.toml test -p scratchy-target-spyre-cli \
 SCRATCHY_SKIP_SENDNN_CXX=1 cargo --config patches/oco.toml build --release \
     --example cards_all_gather -p scratchy-target-spyre-card --features snt1p0
 target/release/examples/cards_all_gather alone2
+# The purity lints over the card workspace (scripts/purity.sh; needs cargo-dylint 6.4.0).
+"$root/scripts/purity.sh" --scope spyre-hw
