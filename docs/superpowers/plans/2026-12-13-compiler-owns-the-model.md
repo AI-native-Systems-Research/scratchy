@@ -131,6 +131,42 @@ Equal weight hashes can't see where the weights land, and placement moves decode
 - The macro crate keeps only the `#[forward]` entry points.
 - `OUT_DIR` identical, plus the crate-split row.
 
+**1.4 Generated model dispatch, no registry, no `dyn` model.** Kind: runtime change, plus the
+crate-split row's instruction counts (the worker becomes generic). Runs right after 1.1, before
+0.2.
+- **Why.** The set of models a build compiles is fixed at build time, so choosing one at load
+  is a `match` the compiler generates, not a registry walked at startup.
+- **What's there today:**
+  - every compiled variant `inventory::submit!`s a row (`crates/compiler/macros/src/lib.rs:1886`,
+    `vision_glue.rs:410`, `backends/metal/crates/compiler/src/dispatch.rs:233,472`,
+    `backends/spyre/crates/compiler/src/lib.rs:259`);
+  - `scratchy_forward_compiler::try_load` walks the rows, through `TargetRegistration`,
+    `ArchRegistration`, `ArchFacts` and `ScratchyMmRegistration` in `crates/compiler/src/arch_registry.rs`;
+  - it returns `Box<dyn MetalWeights>` or `Box<dyn ScratchyWeights>` (`dyn MultimodalForward`
+    for vision), which the worker drives.
+- **What replaces it:**
+  - the generator that already writes each target's models crate (`crates/models/build`) emits
+    one closed `enum` with one arm per compiled variant, its `load` (the arch name and
+    fingerprint `match`), and its forward and info methods, each a `match` over concrete
+    `Weights`;
+  - the worker is generic over the target's compiled-model type, and the CLI names the
+    models crate's enum;
+  - the registry types, the model `inventory` rows and the model trait objects are deleted, on
+    Metal and, because the walk is shared, on Spyre in the same PR.
+- **Gates:**
+  - **same behavior** rows, with the emitted lines that change listed: the `submit!` rows go and
+    the enum comes in;
+  - `tape_hashes` unchanged;
+  - **speed vs main**, including `startup`;
+  - rustc instruction counts for the models, worker and CLI crates vs main;
+  - CI green, with Spyre at CI's build and emulator tests;
+  - tk-rs's readers of anything deleted, listed.
+- **Outside this step, recorded:** the serving stack's trait objects (`Worker`, `Executor`,
+  `EngineCoreClient`, the tool and reasoning parsers, `SpecDecodeBackend`, `Proposer`,
+  `WorkerFactory`), `KVCacheManagerOps` (the state axis, 2.3 and 2.4), objc2's protocol objects
+  (`ProtocolObject<dyn MTLDevice>` is how objc2 types Apple's API), and the other `inventory`
+  registries (baked tokenizers, GGUF specs, Spyre bundles, backbone dumps).
+
 ## Phase 2: the StatePlan
 
 **2.1 One state pass.** Kind: same behavior; `OUT_DIR` identical.
@@ -282,10 +318,12 @@ opened for this work unless the user asks.
 - **Stacked branches.** The plan runs end to end in one unattended run, and the user merges
   afterwards. So a step that depends on an unmerged step is coded on a branch stacked on that
   step's branch, and is gated and audited against that base alone. The PRs open and merge in
-  order. Steps that depend on nothing unmerged stay off main: 0.2 is one of them.
+  order. Steps that depend on nothing unmerged stay off main.
+- **1.4 added; 0.2 follows it.** 1.4 (generated model dispatch) was added and runs after 1.1.
+  0.2 stacks on it.
 - **0.2 is test-only.** It enumerates the loaded weights through the `ModelSources` walk every
-  model already emits. Its only product addition is a hook that lets a test reach that walk
-  through `dyn MetalWeights`. A gate stem main's loader refuses is reported as refused. Making it
+  model already emits. It reaches that walk through 1.4's generated model enum, so it needs no
+  trait-object hook. A gate stem main's loader refuses is reported as refused. Making it
   load would change behavior, so it isn't part of 0.2. A first attempt grew to 29 files: it
   changed the fingerprint gate, the RoPE-table construction and the KV cache. That attempt was
   reset.
