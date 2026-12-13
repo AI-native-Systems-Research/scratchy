@@ -924,4 +924,7 @@ mod tile_round_tests {
 /// The tree's ONE `float8_e4m3fn` codec — the decode, the card's `qfp8ch` encode (no saturation:
 /// past 464 it is NaN) and the finite max — stated once on the dtype's own crate
 /// ([`scratchy_tensors::fp8`]) and read here under the names every KTIR caller uses.
-pub use scratchy_tensors::fp8::{E4M3_FMAX, e4m3_to_f32, f32_to_e4m3, round_e4m3_in_place};
+pub use scratchy_tensors::fp8::{
+    E4M3_FMAX, E4M3_INV_FMAX, E4M3_ROW_AMAX_FLOOR, E4M3_ROW_SCALE_FLOOR, e4m3_row_scale,
+    e4m3_to_f32, f32_to_e4m3, round_e4m3_in_place,
+};

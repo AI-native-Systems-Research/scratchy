@@ -553,6 +553,25 @@ pub struct GroupScaled {
     pub value: FloatKind,
     /// The consecutive row elements one scale covers.
     pub group: std::num::NonZeroU32,
+    /// How a contraction against the parameter takes its other operand ([`Activations`]).
+    pub activations: Activations,
+}
+
+/// ⭐ HOW A CONTRACTION AGAINST A [`GroupScaled`] PARAMETER TAKES ITS ACTIVATION — the quantized
+/// layer's own statement of its input, a fact of the weight as the checkpoint stores it (its
+/// `input_activations`), so every kernel that contracts against the parameter computes the same
+/// thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Activations {
+    /// At its own value: the contraction is against the parameter's values, the codes widened and
+    /// scaled (weight-only quantization).
+    AtValue,
+    /// Quantized per row, at the codes' own float: each row of the activation over the contraction
+    /// axis is divided by its own scale — its largest magnitude over the codes' largest finite
+    /// value — and rounded to the codes' float; the contraction is of those codes against the
+    /// parameter's codes, its result times the row's scale and the parameter's scale (dynamic
+    /// per-token quantization, W8A8).
+    DynamicPerRow,
 }
 
 /// ⭐ ONE ARGUMENT OF THE KERNEL FUNCTION — what it binds, in argument order ([`Module::args`]):

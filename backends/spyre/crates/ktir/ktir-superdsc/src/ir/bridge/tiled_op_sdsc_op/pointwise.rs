@@ -1759,21 +1759,20 @@ pub fn pointwise_broadcast_opspec_from_tile(
         .filter(|i| i.y_broadcast() > 1)
         .map(|i| (i.y_broadcast(), i.y_order()))
         .collect();
-    // ⭐ AN OUTER SPRAY OVER ROWS THE TILE STATES FLAT IS A TRIP'S BATCHES — the source's rows sprayed
-    // down `y · mb` rows the tile states as one `mb` (no `y` past one): the batched contraction's own
-    // frame, the source read at its base for every batch ([`EwOperand::scale_batched`]), its rows
-    // folded into the batches by the trip's division ([`FramedTile::of`]). It is not the row-split
-    // mode.
+    // ⭐ A SPRAY OVER ROWS THE TILE STATES FLAT IS A TRIP'S BATCHES — the source's rows sprayed down
+    // rows the tile states as one `mb` (no `y` past one): the batched contraction's own frame
+    // ([`EwOperand::scale_batched`]), its rows folded into the batches by the trip's division
+    // ([`FramedTile::of`]). An OUTER spray's copies are the batches, the source read at its base for
+    // every batch; an INNER spray's source rows are, each read once for its batch's rows. It is not
+    // the row-split mode.
     let tile_states_y = tile_op
         .dims
         .iter()
         .any(|d| d.dim == crate::wire::Dim::Y && d.size.get() > 1);
     let batched_spray = (!stated_ys.is_empty()
         && !tile_states_y
-        && stated_ys
-            .iter()
-            .all(|&(_, order)| order == crate::emit::SprayOrder::Outer))
-    .then(|| stated_ys[0].0);
+        && stated_ys.iter().all(|&(_, order)| order == stated_ys[0].1))
+    .then(|| stated_ys[0]);
     // The row-split mode's order — `Some` exactly when an operand is a y-broadcast the tile states.
     let spray = match batched_spray {
         Some(_) => None,
@@ -1889,22 +1888,29 @@ pub fn pointwise_broadcast_opspec_from_tile(
             };
             let tile = FramedTile::of(d, whole, tile_op);
             frame = tile.frame();
-            // The tile must state the same batches the operands spray, as a row-split op's tile
-            // states its spray on `y` (above).
-            let tile_x = tile
-                .op()
-                .dims
-                .iter()
-                .find(|d| d.dim == crate::wire::Dim::X)
-                .map(|d| d.size.get());
-            if let Some(y) = batched_spray
-                && tile_x != Some(y)
-            {
-                return Err(format!(
-                    "{o_name}: the y-broadcast operands spray {y} over rows the tile states flat, \
-                     and the tile states {tile_x:?} batches — the tile and the operands disagree \
-                     on the op's batches"
-                ));
+            // The tile must state the batches the operands spray, as a row-split op's tile states
+            // its spray on `y` (above): an outer spray's copies on its `x`, an inner spray's rows
+            // per source row on its `mb`, in the trip's own frame.
+            let tile_dim = |dim| {
+                tile.op()
+                    .dims
+                    .iter()
+                    .find(|d| d.dim == dim)
+                    .map(|d| d.size.get())
+            };
+            if let Some((y, order)) = batched_spray {
+                let (dim, what) = match order {
+                    crate::emit::SprayOrder::Outer => (crate::wire::Dim::X, "batches"),
+                    crate::emit::SprayOrder::Inner => (crate::wire::Dim::Mb, "rows a batch"),
+                };
+                let stated = tile_dim(dim);
+                if frame != RowsFrame::TripBatches || stated != Some(y) {
+                    return Err(format!(
+                        "{o_name}: the y-broadcast operands spray {y} {order:?} over rows the tile \
+                         states flat, and the tile states {stated:?} {what} in the {frame:?} frame — \
+                         a spray over flat rows is a trip's batches, at the batches it sprays"
+                    ));
+                }
             }
             tile.op()
                 .tile(d.budget(tile.op()), d.splitter(), "out")

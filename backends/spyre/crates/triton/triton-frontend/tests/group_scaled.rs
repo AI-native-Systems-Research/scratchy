@@ -8,7 +8,7 @@ use std::num::NonZeroU32;
 
 use triton_frontend::codegen::{self, ArgSpec};
 use triton_frontend::target::Target;
-use triton_frontend::ttir::{FloatKind, GroupScaled, Module, Type};
+use triton_frontend::ttir::{Activations, FloatKind, GroupScaled, Module, Type};
 
 /// A bank of `E` rows of `I·H` values, each row's runs of `H` one scale: rows gathered by
 /// `read == "gather"`, the first `BLOCK` rows loaded otherwise; the values contracted against `x`.
@@ -47,6 +47,7 @@ fn storage() -> GroupScaled {
         codes: FloatKind::F8E4M3FN,
         value: FloatKind::F16,
         group: NonZeroU32::new(64).expect("64 is not zero"),
+        activations: Activations::AtValue,
     }
 }
 

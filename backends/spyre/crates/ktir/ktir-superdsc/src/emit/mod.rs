@@ -658,12 +658,17 @@ impl<'a> EwOperand<'a> {
         }
     }
 
-    /// The SAME scales in a trip-batched op's `[x, mb, out]` frame (the batched contraction's): over
-    /// the batches (`x`) a sprayed operand is its source read at its base for every batch, and any
-    /// other operand repeats over the batches as it does over its rows.
+    /// The SAME scales in a trip-batched op's `[x, mb, out]` frame (the batched contraction's): an
+    /// OUTER spray is its source read at its base for every batch (`x` the spray), an INNER spray
+    /// its source's row per batch read down the batch's rows (`mb` the spray), and any other operand
+    /// repeats over the batches as it does over its rows.
     pub(crate) fn scale_batched(&self) -> [Scale; 3] {
         let s = self.scale();
-        [if self.y_broadcast > 0 { s[2] } else { s[0] }, s[0], s[1]]
+        match (self.y_broadcast > 0, self.y_order) {
+            (true, SprayOrder::Outer) => [s[2], s[0], s[1]],
+            (true, SprayOrder::Inner) => [s[0], s[2], s[1]],
+            (false, _) => [s[0], s[0], s[1]],
+        }
     }
 
     // Read-only accessors, `pub(crate)` so the TileIR→SdscOp bridge functions that read these
@@ -4481,6 +4486,13 @@ pub fn rb_df(name: &str, rows: u32, cols: u32, df: Df) -> Stk<RowBlockedTag> {
     .expect("token-stream matmul operand is RowBlocked by construction")
 }
 
+/// A handle over a buffer allocated as ROWS OF ITS ELEMENTS ([`crate::placement::RowOrder::Elements`]):
+/// `[rows, cols]` row-major, each row the contiguous run of its `cols` elements — the flat
+/// arrangement, so its kind is [`StickKind::Flat`] by construction.
+pub(crate) fn flat_rows(name: &str, rows: u32, cols: u32, df: Df) -> Stk<FlatTag> {
+    Stk::flat_rows(rows as usize, cols as usize, df, name)
+}
+
 /// Output-handle helpers for the pointwise/reduce builders, where the `Stk` layout is ANNOTATION-ONLY —
 /// the builder reads only `o.name()` and `O::kind()`, never the dims — so the output is minted by NAME.
 /// `rbo` = RowBlocked (residual token stream), `flo` = Flat (head-major / per-head attention). The KIND
@@ -7050,6 +7062,119 @@ pub fn try_assemble_restickify_transpose_batched<T: crate::collective::Tp>(
     )?;
     let op =
         restickify_transpose_opspec_batched(batch_e, (rows_e, cols_e), (in_.name(), o.name()))?;
+    let folds = SdscFoldSet::new(op.iter.cores_used());
+    emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
+}
+
+/// ⭐ ROWS OF ELEMENTS RESTAGED STICK-MAJOR — `rows` rows of `cols` elements, row `x` the contiguous
+/// run at `first + x · cols` of a buffer allocated as rows of its elements, relaid as the stick-major
+/// `[rows, cols]` a trip-batched op reads one row a batch from (a marked axis reads a frame only in
+/// the order its layout states, which a row of elements is not). ONE `identity` over
+/// `[x: rows, mb: 1, out: cols]`, no axis marked:
+/// * the input is the row-major `[x, 1, out]` of its bytes ([`StickLayout::for_view_df`]'s flat
+///   arrangement), to dxp innermost first `[mb, out, x]` — the order the batched contraction states
+///   its kernel bank in, a block of each batch's after the last;
+/// * the output is the folded rows of a stick-major `[rows, cols]` ([`ViewFrame::FoldedRows`]), the
+///   frame a trip-batched op's operands present.
+///
+/// The cores divide the sticks, a whole stick column a core.
+pub(crate) fn rows_restage_opspec(
+    (rows_e, cols_e): (crate::extent::Extent, crate::extent::Extent),
+    (in_name, first): (&str, crate::addr::DevOff),
+    o_name: &str,
+    df: Df,
+) -> Result<OpSpec, String> {
+    crate::superdsc_opspec::assert_df_stick_multiple(cols_e.get(), df)
+        .map_err(|e| format!("rows restage '{o_name}': {e}"))?;
+    let sticks = cols_e.get() / df.elems_per_stick();
+    let cores = crate::work::core_split(sticks, crate::device_gen::BUILD_CORES);
+    let dim = |dim: crate::wire::Dim, size: crate::extent::Extent, is_stick: bool| ItDim {
+        dim,
+        size,
+        is_reduction: false,
+        is_stick,
+        df,
+    };
+    let dims = [
+        dim(crate::wire::Dim::X, rows_e, false),
+        dim(crate::wire::Dim::Mb, crate::extent::Extent::lit(1), false),
+        dim(crate::wire::Dim::Out, cols_e, true),
+    ];
+    let plan = WorkPlan::divide(&dims, crate::device_gen::whole(), |_, _| {
+        crate::work_split::Splits::NONE.with(crate::wire::Dim::Out, cores)
+    })?;
+    let active = [Scale::Active, Scale::Active, Scale::Active];
+    let layout = ["x", "mb", "out"];
+    let input = TensorArg::<3>::new(
+        true,
+        in_name.to_string(),
+        Role::Output,
+        active,
+        plan.iter_syms(layout),
+        layout,
+        "out",
+        Allocation::Hbm,
+    )
+    .map_err(|e| e.0)?
+    .with_offset(first.into_raw_elems())
+    .with_df(df)
+    .map_err(|e| e.0)?
+    .with_device_order(["mb", "out", "x"])
+    .map_err(|e| e.0)?;
+    let output = TensorArg::<3>::new(
+        false,
+        o_name.to_string(),
+        Role::Output,
+        active,
+        plan.iter_syms(layout),
+        layout,
+        "out",
+        Allocation::Hbm,
+    )
+    .map_err(|e| e.0)?
+    .with_df(df)
+    .map_err(|e| e.0)?
+    .with_frame(crate::superdsc_opspec::ViewFrame::FoldedRows)
+    .with_device_order(["mb", "x", "out"])
+    .map_err(|e| e.0)?;
+    OpSpec::new(
+        OpFunc::Identity,
+        plan,
+        vec![AnyTensorArg::R3(input)],
+        AnyTensorArg::R3(output),
+    )
+    .map_err(|e| e.0)
+}
+
+/// [`rows_restage_opspec`] assembled, each side minted at the run it moves: the source's `rows`
+/// rows from its first, the output whole.
+pub fn try_assemble_rows_restage<T: crate::collective::Tp>(
+    op_name: &str,
+    (rows_e, cols_e): (crate::extent::Extent, crate::extent::Extent),
+    (in_, first): (&Stk<FlatTag>, crate::addr::DevOff),
+    o: &Stk<RowBlockedTag>,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<EmittedOp<T>, String> {
+    let df = in_.layout().df;
+    let run = rows_e.get() * cols_e.get();
+    mint_full_window(
+        &format!("{op_name}: operand '{}'", in_.name()),
+        in_,
+        u64::from(first.into_raw_elems()),
+        1,
+        run,
+        layout,
+    )?;
+    mint_full_window(
+        &format!("{op_name}: output '{}'", o.name()),
+        o,
+        0,
+        1,
+        run,
+        layout,
+    )?;
+    let op = rows_restage_opspec((rows_e, cols_e), (in_.name(), first), o.name(), df)?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
 }

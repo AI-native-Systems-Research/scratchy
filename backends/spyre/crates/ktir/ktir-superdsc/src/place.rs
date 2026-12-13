@@ -90,6 +90,11 @@ ktir_core::with_variant_names! {
         /// `tanh(x/cap)` — the divided half of `cap·tanh(x/cap)`, one `[rows, cols]`
         /// buffer reused as its own tanh's destination.
         Tanhc,
+        // ── a source of rows of elements, restaged ──
+        /// The rows a trip's batches read one a batch, of a buffer allocated as rows of its
+        /// elements, relaid stick-major (`emit::try_assemble_rows_restage`), under the source's own
+        /// place.
+        RowsStaged,
         // ⛔ THE MoE ROLES ARE GONE — the row-softmax, expert-combine, route-argsort and
         // expert-matmul scratches (RMax..XDqA) existed only for the hand-written per-op
         // MoE card lowering, which is deleted: the MoE lowers only from `kernels/moe.py`
@@ -217,6 +222,7 @@ impl fmt::Display for SynthRole {
             Self::HeadMeps(h) => write!(f, "hmeps{h}"),
             Self::HeadRinv(h) => write!(f, "hrinv{h}"),
             Self::Tanhc => f.write_str("tanhc"),
+            Self::RowsStaged => f.write_str("rstg"),
             Self::GatherKt => f.write_str("gkt"),
             Self::GatherV => f.write_str("gv"),
             Self::ChunkSc => f.write_str("csc"),

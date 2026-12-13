@@ -113,6 +113,7 @@ fn an_fp8_bank_is_taken_as_codes_with_a_scale_per_output_channel() {
             codes: FloatKind::F8E4M3FN,
             value: FloatKind::F16,
             group: std::num::NonZeroU32::new(group).expect("a width is not zero"),
+            activations: triton_frontend::ttir::Activations::DynamicPerRow,
         })
     };
     for (p, want) in [
@@ -128,13 +129,25 @@ fn an_fp8_bank_is_taken_as_codes_with_a_scale_per_output_channel() {
     }
 }
 
-/// Both entry points lower to SuperDSC with fp8 banks.
+/// The experts of an fp8 block contract codes: every contraction is the device's fp8 batched
+/// contraction, and no bank is widened.
+fn contracts_codes(what: &str, ops: &[Op]) {
+    let h = histogram(ops);
+    assert!(
+        h.contains_key("batchmatmulfp8")
+            && !h.contains_key("batchmatmul")
+            && !h.contains_key("fp8todl16"),
+        "{what}: the experts contract e4m3 codes, unwidened: {h:?}"
+    );
+}
+
+/// Both entry points lower to SuperDSC with fp8 banks, contracting codes.
 #[test]
 fn both_entry_points_lower_with_fp8_banks() {
     for tokens in [1, 64] {
         let ops = lowered(small_fp8(tokens))
             .unwrap_or_else(|e| panic!("moe.py at {tokens} rows, fp8 banks: {e}"));
-        assert!(!ops.is_empty());
+        contracts_codes(&format!("moe.py at {tokens} rows"), &ops);
     }
 }
 
@@ -159,9 +172,85 @@ fn the_persistent_form_lowers_fp8_banks_at_every_group() {
         .filter_map(|group| {
             let g = RoutedBlockGeometry { group, ..at };
             match lowered(g) {
-                Ok(ops) if !ops.is_empty() => None,
+                Ok(ops) if !ops.is_empty() => {
+                    contracts_codes(&format!("{} a trip", group.get()), &ops);
+                    None
+                }
                 Ok(_) => Some(format!("{} a trip: no ops", group.get())),
                 Err(e) => Some(format!("{} a trip: {e}", group.get())),
+            }
+        })
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "fp8 routed block:\n{}",
+        failed.join("\n")
+    );
+}
+
+/// ⭐ A BLOCK OF CODES GROUPS AT LEAST AS WIDE AS ITS bf16 TWIN, AND RUNS SOONER — at every
+/// persistent row count gemma-4-26b's prefill rungs bake, the fp8 block's expert group is no
+/// narrower than the bf16 block's, and its device time below it: its contractions move half the
+/// expert bytes (so a wider group can pay), and its dequantization (a row's
+/// scale and each expert's channel scales, the latter restaged stick-major once a trip) stays where
+/// the scratchpad plan holds its trip. MEASURED before the restage: a per-expert channel-scale op
+/// over row bands the plan cannot hold spilled each scaled projection to HBM, 1 GB a block at 512
+/// rows, and the fp8 block took one expert a trip there — 3342 ops a block against 1202.
+#[test]
+fn an_fp8_block_groups_at_least_as_wide_as_its_bf16_twin_and_runs_sooner() {
+    use scratchy_subtile::lower::ExpertWeight::Fp8Dynamic;
+    for tokens in [64u32, 128, 256, 512] {
+        let bf16 = gemma_4_26b(tokens);
+        let fp8 = RoutedBlockGeometry {
+            banks: RoutedBanks {
+                gate: Fp8Dynamic,
+                up: Fp8Dynamic,
+                down: Fp8Dynamic,
+            },
+            ..bf16
+        };
+        let at = |g: RoutedBlockGeometry| {
+            let g = g
+                .grouped()
+                .unwrap_or_else(|e| panic!("gemma-4-26b at {tokens} rows: {e}"));
+            let t = g
+                .device_time()
+                .unwrap_or_else(|e| panic!("gemma-4-26b at {tokens} rows: {e}"));
+            (g.group.get(), t)
+        };
+        let ((wb, tb), (wf, tf)) = (at(bf16), at(fp8));
+        assert!(
+            wf >= wb,
+            "{tokens} rows: the fp8 block's {wf} experts a trip against its bf16 twin's {wb}"
+        );
+        assert!(
+            tf < tb,
+            "{tokens} rows: the fp8 block at {tf:?} against its bf16 twin at {tb:?}"
+        );
+    }
+}
+
+/// The fp8 block at gemma-4-26b's geometry at every row count a decode or a prefill chunk bakes
+/// below the persistent form's: several tokens' rows, each quantized on its own.
+#[test]
+fn the_fp8_block_lowers_at_several_rows() {
+    use scratchy_subtile::lower::ExpertWeight::Fp8Dynamic;
+    let failed: Vec<String> = (2..=16)
+        .filter_map(|tokens| {
+            let g = RoutedBlockGeometry {
+                banks: RoutedBanks {
+                    gate: Fp8Dynamic,
+                    up: Fp8Dynamic,
+                    down: Fp8Dynamic,
+                },
+                ..gemma_4_26b(tokens)
+            };
+            match lowered(g) {
+                Ok(ops) => {
+                    contracts_codes(&format!("{tokens} rows"), &ops);
+                    None
+                }
+                Err(e) => Some(format!("{tokens} rows: {e}")),
             }
         })
         .collect();

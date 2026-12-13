@@ -436,13 +436,14 @@ fn batch_matmul(
         let c = gemm(m, k, n, a_slice, b_slice);
         data[bi * m * n..(bi + 1) * m * n].copy_from_slice(&c);
     }
-    let result = Tile::compute(data, a.dtype, vec![batch, m, n]);
+    let result = Tile::compute(data, product_dtype(&a, &b), vec![batch, m, n]);
 
     let result = accumulate_outs(op, ctx, result, "linalg.batch_matmul")?;
     Ok(Some(Value::Tile(result)))
 }
 
-/// 2-D matmul `A @ B` keeping A's dtype, EXCEPT over an fp8 weight tile: the
+/// ⭐ THE FORMAT A CONTRACTION'S PRODUCT IS HELD AT — `a`'s, EXCEPT over e4m3 codes on either
+/// side (a weight's, or an activation quantized per row as well): the
 /// result of a contraction against RAW e4m3 codes is the UN-scaled code-dot
 /// (the scale `mulf` follows the matmul in the dequant form), and a
 /// checkpoint's codes are large precisely because its scales are small — the
@@ -458,6 +459,15 @@ fn batch_matmul(
 /// therefore FINER than card-true; flipping it to the DLF16 grid couples to
 /// the numeric-gate shape decision (a card-faithful matmul is noisier vs the
 /// f32 golden), so the two move together or not at all.
+fn product_dtype(a: &Tile, b: &Tile) -> DType {
+    if a.dtype == DType::Fp8E4m3 || b.dtype == DType::Fp8E4m3 {
+        DType::F32
+    } else {
+        a.dtype
+    }
+}
+
+/// 2-D matmul `A @ B`, its product held at [`product_dtype`].
 fn matmul2d(a: &Tile, b: &Tile) -> Result<Tile, String> {
     if a.shape.len() != 2 || b.shape.len() != 2 {
         return Err(format!(
@@ -474,16 +484,13 @@ fn matmul2d(a: &Tile, b: &Tile) -> Result<Tile, String> {
     }
     let n = b.shape[1];
     let data = gemm(m, k, n, &a.as_f32(), &b.as_f32());
-    let out_dtype = if b.dtype == DType::Fp8E4m3 {
-        DType::F32
-    } else {
-        a.dtype
-    };
-    Ok(Tile::compute(data, out_dtype, vec![m, n]))
+    Ok(Tile::compute(data, product_dtype(a, b), vec![m, n]))
 }
 
 /// Apply the optional `outs` accumulator (operands[2]) of a matmul-family op:
-/// `result = C + A·B`, written in the accumulator's dtype. This is the single
+/// `result = C + A·B`, written in the accumulator's dtype, or the product's where that is wider (a
+/// contraction of e4m3 codes, [`product_dtype`]: its range is the card's accumulator's, never the
+/// accumulator tile's f16). This is the single
 /// place the matmul accumulate lives. Reads C through [`Tile::as_f32`] and rounds
 /// the sum once via [`Tile::compute`] (matching the Python reference, which builds
 /// `Tile(acc.data + result.data, acc.dtype)`).
@@ -502,7 +509,11 @@ fn accumulate_outs(
                 c.shape, result.shape
             ));
         }
-        let dtype = c.dtype;
+        let dtype = if result.dtype.bytes_per_elem() > c.dtype.bytes_per_elem() {
+            result.dtype
+        } else {
+            c.dtype
+        };
         let shape = result.shape.clone();
         let sum: Vec<f32> = result
             .as_f32()
@@ -541,11 +552,7 @@ fn matmul2d_bt(a: &Tile, b: &Tile, op_name: &str) -> Result<Tile, String> {
         crate::blas::sgemm_rowmajor_bt(m, k, n, &a.as_f32(), &b.as_f32())
     };
     // fp8 weight tile ⇒ F32 result (the un-scaled code-dot): see `matmul2d`.
-    let out_dtype = if b.dtype == DType::Fp8E4m3 {
-        DType::F32
-    } else {
-        a.dtype
-    };
+    let out_dtype = product_dtype(a, b);
     Ok(Tile::compute(data, out_dtype, vec![m, n]))
 }
 

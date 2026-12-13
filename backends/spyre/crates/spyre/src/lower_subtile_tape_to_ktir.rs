@@ -2997,8 +2997,11 @@ fn kernel_retile(
 /// order. A float8 row is read only through `fp8todl16`, so each of its sticks is staged in the
 /// order that undoes the widen ([`ktir_superdsc::element_arrangement::FP8TODL16_STAGING`]): the
 /// tile's lanes are staged over the staging's axes
-/// ([`DeviceTileLayout::disk_order_widen_staged`]).
+/// ([`DeviceTileLayout::disk_order_widen_staged`]). A row of e4m3 codes is the packed kernel a
+/// contraction of codes reads, the dense W8A8 weight's own re-tile ([`kernel_retile`]) over the
+/// bank: each block's out-columns are whole sticks of the packed tile, so block `i` is its run.
 fn bank_retile(
+    tid: u32,
     row: ktir_superdsc::placement::KernelRow,
     in_k: u32,
     out_n: u32,
@@ -3026,6 +3029,7 @@ fn bank_retile(
                 word_length: Fp8::WORD_LENGTH,
             })
         }
+        ktir_superdsc::placement::RowFormat::Codes => kernel_retile(tid, in_k, out_n, Df::Fp8),
     }
 }
 
@@ -3931,7 +3935,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     for (tid, row, rows) in bundle_layout.kernel_row_banks()? {
         let block = row.block();
         let (k, n) = (block.rows as u32, rows * block.cols as u32);
-        let desc = bank_retile(row, k, n)?;
+        let desc = bank_retile(tid, row, k, n)?;
         slot_holds(bundle_layout.placements.get(&tid), &desc).map_err(|what| {
             SuperDscError(format!(
                 "reroll-superdsc: bank t{tid} of `[{k}, {}]` kernel blocks re-tiles as a `[{k}, \

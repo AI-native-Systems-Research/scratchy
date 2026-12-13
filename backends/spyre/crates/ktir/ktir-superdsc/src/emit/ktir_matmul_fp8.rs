@@ -27,7 +27,7 @@ use crate::place::{PlaceId, SynthRole};
 use crate::placement::{BundleLayout, syn};
 use crate::reserved_tids::{FP8_INV448_TID, FP8_NEG448_TID, FP8_POS448_TID};
 use crate::superdsc_error::SuperDscError;
-use crate::superdsc_opspec::{DataFormat, Df, Fp16, Role, SdscFoldSet};
+use crate::superdsc_opspec::{DataFormat, Df, Fp16, SdscFoldSet};
 
 /// What the KTIR states about one fp8 W8A8 contraction, recovered from its shapes and parameters.
 ///
@@ -716,11 +716,7 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
             Df::Fp8,
         )
         .map_err(SuperDscError)?;
-        for arg in spec.args_mut() {
-            if !matches!(arg.view().role, Role::Output) {
-                arg.set_df(Df::Fp8)?;
-            }
-        }
+        spec.contract_codes()?;
         let folds = SdscFoldSet::new(spec.iter.cores_used());
         // The dequant reads `raw` as the matmul wrote it: it offers the matmul's split, which the
         // scratchpad plan may take to keep `raw` in LX ([`crate::work::EwDivision::Writer`]).

@@ -184,9 +184,26 @@ pub fn run(module: &mut Module) -> Result<()> {
         // `tl.dot`, "Both operands must be same dtype"), so the dot's operands are all f16
         // here and the fp8-ness is carried by the WEIGHT LOAD's descriptor elem -- read below,
         // not assumed. An f32 operand is still refused: nothing widens that away.
-        if a_ty.elem() != Some(DType::F16)
-            || b_ty.elem() != Some(DType::F16)
-            || d_ty.elem() != Some(DType::F16)
+        //
+        // ⭐ AND A BATCHED CONTRACTION OF CODES: both operands e4m3, the output f16 — the device's
+        // own fp8 batched contraction (`batchmatmulfp8`, fp8 × fp8 accumulated in DL16-f16), which
+        // [`crate::passes::quantize_activations`] states for a parameter whose activations are
+        // quantized per row.
+        let codes = a_ty.elem() == Some(DType::Fp8E4m3)
+            && b_ty.elem() == Some(DType::Fp8E4m3)
+            && d_ty.elem() == Some(DType::F16);
+        if codes && !batched {
+            return Err(Refusal::new(
+                PASS,
+                "a rank-2 tt.dot of e4m3 codes: the device's rank-2 W8A8 contraction is the \
+                 widened weight's presented-weight law, and a contraction of codes is stated \
+                 batched",
+            ));
+        }
+        if !codes
+            && (a_ty.elem() != Some(DType::F16)
+                || b_ty.elem() != Some(DType::F16)
+                || d_ty.elem() != Some(DType::F16))
         {
             return Err(Refusal::new(
                 PASS,

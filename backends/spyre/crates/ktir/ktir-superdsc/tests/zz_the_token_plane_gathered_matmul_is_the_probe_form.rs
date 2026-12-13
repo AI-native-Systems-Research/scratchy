@@ -79,16 +79,8 @@ fn probe_matmul(gather: Option<GatherIndex>) -> ktir_superdsc::superdsc_opspec::
     // forces SENUINT32 on the index whatever the value operands are (the DT_CHECK pair
     // GatherIndexConversion.cpp:133 + L3DlOpsScheduler.cpp:5928), so a W8A8 paint that touches it
     // is a stick-extent refusal at best and a wrong-dtype index at worst.
-    for arg in op.args_mut() {
-        if !matches!(
-            arg.view().role,
-            ktir_superdsc::superdsc_opspec::Role::Output
-                | ktir_superdsc::superdsc_opspec::Role::Index
-        ) {
-            arg.set_df(<Fp8 as ktir_superdsc::superdsc_opspec::DataFormat>::DF)
-                .expect("an operand with no stick pitch takes its df");
-        }
-    }
+    op.contract_codes()
+        .expect("an operand with no stick pitch takes its df");
     op
 }
 
@@ -461,17 +453,9 @@ fn the_plan_under_a_token_plane_gather_splits_mb_only_at_a_multi_stick_out() {
         Some(token_plane()),
     )
     .expect("the DOWN chunk's gathered matmul builds");
-    // The W8A8 paint, the door's own loop verbatim (skipping OUTPUT and the INDEX).
-    for arg in op.args_mut() {
-        if !matches!(
-            arg.view().role,
-            ktir_superdsc::superdsc_opspec::Role::Output
-                | ktir_superdsc::superdsc_opspec::Role::Index
-        ) {
-            arg.set_df(<Fp8 as ktir_superdsc::superdsc_opspec::DataFormat>::DF)
-                .expect("an operand with no stick pitch takes its df");
-        }
-    }
+    // The W8A8 paint (every operand but the OUTPUT and the INDEX).
+    op.contract_codes()
+        .expect("an operand with no stick pitch takes its df");
     // THE PLAN IS THE PROBE'S LAW: the entry axis at its own core_split, nothing else.
     let expect = ktir_superdsc::work_split::Splits::NONE.with(ktir_superdsc::wire::Dim::Mb, 2);
     assert_eq!(

@@ -2419,6 +2419,7 @@ fn synth_role_tokens(
         // door fills ahead of the gain multiply (the stored gamma row rides untouched).
         R::Gw => quote! { #b::Gw },
         R::Tanhc => quote! { #b::Tanhc },
+        R::RowsStaged => quote! { #b::RowsStaged },
         R::GatherKt => quote! { #b::GatherKt },
         R::GatherV => quote! { #b::GatherV },
         R::ChunkSc => quote! { #b::ChunkSc },

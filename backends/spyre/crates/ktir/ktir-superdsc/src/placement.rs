@@ -310,8 +310,13 @@ pub struct KernelRow {
 pub enum RowFormat {
     /// The block's own 16-bit elements.
     Fp16,
-    /// The block's elements as float8, one byte each.
+    /// The block's elements as float8, one byte each, read only through their widen to f16.
     Fp8,
+    /// The block's e4m3 CODES, one byte each, in the device's packed contraction-kernel layout
+    /// (`batchmatmulfp8`'s operand, the dense W8A8 weight's own staging): each stick holds 64 of
+    /// the block's out-columns by two of its in-rows. A contraction of codes reads them where they
+    /// lie ([`KernelRow::codes`]).
+    Codes,
 }
 
 impl RowFormat {
@@ -319,7 +324,7 @@ impl RowFormat {
     pub const fn df(self) -> Df {
         match self {
             RowFormat::Fp16 => Df::Fp16,
-            RowFormat::Fp8 => Df::Fp8,
+            RowFormat::Fp8 | RowFormat::Codes => Df::Fp8,
         }
     }
 }
@@ -358,6 +363,22 @@ impl KernelRow {
         })
     }
 
+    /// The row of a `[k, n]` kernel block held as e4m3 codes ([`RowFormat::Codes`]): `k` whole
+    /// sticks of the codes the contraction reads it against, `n` whole sticks of the f16 output it
+    /// contracts into (the packed stick's 64 out-columns).
+    pub fn codes(k: std::num::NonZeroU32, n: std::num::NonZeroU32) -> Result<Self, SuperDscError> {
+        let block = format!("a `[{k}, {n}]` kernel block held as e4m3 codes");
+        crate::superdsc_opspec::Contracted::Codes
+            .whole_k(crate::extent::Extent::lit(k.get()))
+            .map_err(|e| SuperDscError(format!("{block}: its `k`: {e}")))?;
+        crate::superdsc_opspec::StickExtent::<crate::superdsc_opspec::Fp16>::new(n.get())
+            .map_err(|e| SuperDscError(format!("{block}: its `n`: {e}")))?;
+        Ok(KernelRow {
+            block: StickLayout::kernel_df(k.get() as usize, n.get() as usize, Df::Fp8),
+            held: RowFormat::Codes,
+        })
+    }
+
     /// The kernel block the row is, at the format it is held at.
     pub fn block(self) -> StickLayout {
         self.block
@@ -381,7 +402,7 @@ impl KernelRow {
     pub fn in_place(self) -> Option<StickLayout> {
         match self.held {
             RowFormat::Fp16 => Some(self.block),
-            RowFormat::Fp8 => None,
+            RowFormat::Fp8 | RowFormat::Codes => None,
         }
     }
 }
@@ -2205,14 +2226,39 @@ impl BundleLayout {
         n: std::num::NonZeroU32,
     ) -> Result<(), SuperDscError> {
         let row = KernelRow::of::<DF>(k, n).map_err(|e| SuperDscError(format!("t{tid}: {e}")))?;
+        self.allocate_block_rows::<DF>(tid, row)
+    }
+
+    /// ⭐ A BUFFER ALLOCATED AS ROWS OF E4M3-CODE KERNEL BLOCKS — [`Self::allocate_kernel_rows`]
+    /// with each row one `[k, n]` block of codes in the packed contraction-kernel layout
+    /// ([`KernelRow::codes`]): a contraction of codes reads a row where it lies, as its kernel.
+    pub fn allocate_code_rows(
+        &self,
+        tid: u32,
+        k: std::num::NonZeroU32,
+        n: std::num::NonZeroU32,
+    ) -> Result<(), SuperDscError> {
+        let row = KernelRow::codes(k, n).map_err(|e| SuperDscError(format!("t{tid}: {e}")))?;
+        self.allocate_block_rows::<crate::superdsc_opspec::Fp8>(tid, row)
+    }
+
+    /// Rows of `row`, the buffer's `DF` elements whole blocks of it.
+    fn allocate_block_rows<DF: DataFormat>(
+        &self,
+        tid: u32,
+        row: KernelRow,
+    ) -> Result<(), SuperDscError> {
         let held = self.row_outermost_layout(tid, DF::DF)?;
         let elems = (held.rows * held.cols) as u64;
-        let block_elems = u64::from(k.get()) * u64::from(n.get());
+        let block = row.block();
+        let block_elems = (block.rows * block.cols) as u64;
         if !elems.is_multiple_of(block_elems) {
             return Err(SuperDscError(format!(
-                "t{tid}: {elems} {} elements as rows of `[{k}, {n}]` kernel blocks — the buffer \
+                "t{tid}: {elems} {} elements as rows of `[{}, {}]` kernel blocks — the buffer \
                  is whole blocks",
                 DF::DF.dataformat(),
+                block.rows,
+                block.cols,
             )));
         }
         self.allocate_rows::<DF>(tid, RowOrder::KernelBlock(row))

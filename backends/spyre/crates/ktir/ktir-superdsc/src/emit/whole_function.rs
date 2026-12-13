@@ -1350,11 +1350,17 @@ fn kernel_block_pair(
 struct RowRead<T: crate::collective::Tp> {
     /// The value the gathered rows are read as ([`PageFormat::held`]).
     held: fn(&IRFunction<'static>, Ssa) -> Result<Ssa, Error>,
+    /// A run of whole rows, read as the blocks the contraction reads ([`PageFormat::kernel_run`]).
+    run: fn(RunCx<'_, T>, Region, crate::sdsc_abstract::StickLayout) -> Result<Region, Error>,
+    /// How gathered rows land in a buffer of the 16-bit walk, where they land at all.
+    landing: Option<RowLanding<T>>,
+}
+
+/// The landing of gathered kernel rows into f16 blocks ([`land_page`]).
+struct RowLanding<T: crate::collective::Tp> {
     /// The frame the gathered rows land in ([`PageFormat::kernel_frame`]).
     frame: fn(i64, i64, i64) -> Vec<i64>,
-    /// A run of whole rows, read as f16 blocks ([`PageFormat::kernel_run`]).
-    run: fn(RunCx<'_, T>, Region, crate::sdsc_abstract::StickLayout) -> Result<Region, Error>,
-    /// The landing of the gathered rows ([`land_page`]).
+    /// The landing itself.
     land:
         fn(PageCx<'_, T>, &Gather, crate::superdsc_opspec::LandingFrame, Ssa) -> Result<(), Error>,
 }
@@ -1365,15 +1371,31 @@ impl<T: crate::collective::Tp> RowRead<T> {
         match held {
             crate::placement::RowFormat::Fp16 => Self::at::<crate::superdsc_opspec::Fp16>(),
             crate::placement::RowFormat::Fp8 => Self::at::<crate::superdsc_opspec::Fp8>(),
+            crate::placement::RowFormat::Codes => Self::codes(),
         }
     }
 
     fn at<P: PageFormat>() -> Self {
         RowRead {
             held: P::held,
-            frame: P::kernel_frame,
             run: P::kernel_run::<T>,
-            land: land_page::<P, T>,
+            landing: Some(RowLanding {
+                frame: P::kernel_frame,
+                land: land_page::<P, T>,
+            }),
+        }
+    }
+
+    /// ⭐ ROWS OF E4M3 CODES ARE READ AS THEY LIE ([`crate::placement::RowFormat::Codes`]): the
+    /// reshape itself is the codes the `[0, 2, 1]` transpose reads, and a run of whole rows IS the
+    /// packed kernel of a contraction of codes, so neither widens nor moves a byte. Codes land in no
+    /// f16 buffer: the contraction reads them in the bank, or through the index where they lie
+    /// ([`one_row_an_entry`]).
+    fn codes() -> Self {
+        RowRead {
+            held: |_, reshape| Ok(reshape),
+            run: |_, run, _| Ok(run),
+            landing: None,
         }
     }
 }
@@ -1538,6 +1560,8 @@ struct HeadMajorCopies<'a> {
     a: crate::extent::Extent,
     b: crate::extent::Extent,
     sticks: crate::extent::Extent,
+    /// The format both regions hold, whose sticks the copies move.
+    df: crate::superdsc_opspec::Df,
 }
 
 impl<'a> HeadMajorCopies<'a> {
@@ -1550,9 +1574,9 @@ impl<'a> HeadMajorCopies<'a> {
         block: &'a Region,
         heads: &'a Region,
         geom: HeadGeometry,
-        sticks: crate::extent::Extent,
+        (sticks, df): (crate::extent::Extent, crate::superdsc_opspec::Df),
     ) -> Result<Self, Error> {
-        let stick = crate::work::FP16_ELEMS_PER_STICK;
+        let stick = df.elems_per_stick();
         let HeadGeometry { heads: a, rows: b } = geom;
         let (a_n, b_n, s) = (a.get(), b.get(), sticks.get());
         if b_n == 0
@@ -1579,6 +1603,7 @@ impl<'a> HeadMajorCopies<'a> {
             a,
             b,
             sticks,
+            df,
         })
     }
 
@@ -1612,7 +1637,7 @@ impl<'a> HeadMajorCopies<'a> {
         use crate::ir::bridge::tiled_op_sdsc_op::{
             StickRuns, assemble_stick_runs_copy, stick_runs_chunks,
         };
-        let stick = crate::work::FP16_ELEMS_PER_STICK;
+        let stick = self.df.elems_per_stick();
         let (a, b, n) = (self.a.get(), self.b.get(), self.sticks.get());
         // ⛔ AT MOST ONE RUN A CORE — [`stick_runs_chunks`]'s own law, consumed here: past the
         // cores, the runs go out a core's worth an op, each op's runs one a core.
@@ -1639,7 +1664,7 @@ impl<'a> HeadMajorCopies<'a> {
                             dst_pitch: heads_pitch,
                             src_elems: block_elems,
                             dst_elems: heads_elems,
-                            df: crate::superdsc_opspec::Df::Fp16,
+                            df: self.df,
                         },
                     )
                 } else {
@@ -1653,7 +1678,7 @@ impl<'a> HeadMajorCopies<'a> {
                             dst_pitch: block_pitch,
                             src_elems: heads_elems,
                             dst_elems: block_elems,
-                            df: crate::superdsc_opspec::Df::Fp16,
+                            df: self.df,
                         },
                     )
                 };
@@ -1750,8 +1775,16 @@ mod head_major_copies_tests {
     #[test]
     fn the_block_frame_against_the_head_major_frame_is_the_true_relayout() {
         let (block, hm) = (region(1, 7, 16 * 4 * 64), region(2, 112, 256));
-        let copies = HeadMajorCopies::of(&block, &hm, geom(), crate::extent::Extent::lit(4))
-            .expect("the block frame against the head-major frame");
+        let copies = HeadMajorCopies::of(
+            &block,
+            &hm,
+            geom(),
+            (
+                crate::extent::Extent::lit(4),
+                crate::superdsc_opspec::Df::Fp16,
+            ),
+        )
+        .expect("the block frame against the head-major frame");
         assert_eq!(
             (copies.a.get(), copies.b.get()),
             (16, 7),
@@ -1765,7 +1798,15 @@ mod head_major_copies_tests {
     #[test]
     fn a_source_in_neither_frame_refuses() {
         let (bad, hm) = (region(1, 841, 256), region(2, 112, 256));
-        let err = match HeadMajorCopies::of(&bad, &hm, geom(), crate::extent::Extent::lit(4)) {
+        let err = match HeadMajorCopies::of(
+            &bad,
+            &hm,
+            geom(),
+            (
+                crate::extent::Extent::lit(4),
+                crate::superdsc_opspec::Df::Fp16,
+            ),
+        ) {
             Ok(_) => panic!("841 rows is neither 7 block rows nor the 112 head-major rows"),
             Err(e) => e,
         };
@@ -2216,11 +2257,17 @@ enum Lowering {
         /// The batch, with the dim the producer knows of it.
         batch: crate::extent::Extent,
         activation: super::lower_ktir_to_superdsc::BatchFrame,
+        /// What it contracts: f16 values, or e4m3 codes — its operands' element types.
+        contracted: crate::superdsc_opspec::Contracted,
     },
     /// `linalg.batch_matmul` `[b, 1, k] × gather(bank, idx) → [b, 1, n]` — one row an entry against
     /// the kernel block the entry names, read where it lies ([`one_row_an_entry`]). See
     /// [`super::lower_ktir_to_superdsc::gathered_matmul`].
-    GatheredMatmul(super::lower_ktir_to_superdsc::GatheredKernel),
+    GatheredMatmul {
+        kernel: super::lower_ktir_to_superdsc::GatheredKernel,
+        /// What it contracts, as [`Lowering::BatchMatmul`]'s.
+        contracted: crate::superdsc_opspec::Contracted,
+    },
     /// A rank-3 `linalg.transpose` `[b, r, c] → [b, c, r]` — one 2-D transpose per batch, whose
     /// output blocks are the `[k, n]` kernels a batched contraction reads, its input in `input`.
     /// See [`super::lower_ktir_to_superdsc::batch_transpose`].
@@ -2249,7 +2296,7 @@ impl Lowering {
     const fn kernel_operand(&self) -> Option<usize> {
         match self {
             Lowering::BatchMatmul { .. }
-            | Lowering::GatheredMatmul(_)
+            | Lowering::GatheredMatmul { .. }
             | Lowering::Node(Program::Matmul) => Some(1),
             _ => None,
         }
@@ -3066,8 +3113,15 @@ fn program_broadcast_chains(
         // counts — rows, numel — which a unit axis cannot change), and every read below — the
         // rank, the leading run, the sprayed extents, the admission's split frame, both covers
         // — is the FOLDED frame, one statement of the shape for the whole classification.
+        // The fold keeps the flat frame's own two axes: the last (its stick) always, and a rows
+        // axis before it — so `[1, 1, block]` spraying its stick (one row's scalar over the row)
+        // is the rank-2 `[1, block]` column spray, never a lone `[block]` read as rows.
         let (res_dims, dims, rank): (Vec<i64>, Vec<i64>, usize) = if rank > 2 {
-            let keeps = |i: usize| res_dims[i] != 1 || dims.contains(&(i as i64));
+            let sprayed_or_wide = |i: usize| res_dims[i] != 1 || dims.contains(&(i as i64));
+            let before_stick = (0..rank - 1).filter(|&i| sprayed_or_wide(i)).count();
+            let keeps = |i: usize| {
+                sprayed_or_wide(i) || i == rank - 1 || (i == rank - 2 && before_stick == 0)
+            };
             let folded: Vec<i64> = res_dims
                 .iter()
                 .enumerate()
@@ -3097,6 +3151,13 @@ fn program_broadcast_chains(
         // `[kv_head, group]`, `mask_tile[0]` broadcast against `[kv, group, query, block]`) is the
         // leading spray `[0]` is, its count the product of the k sprayed extents (the Y admission
         // below).
+        // At rank 2 the leading run plus the stick is every axis, so its source is one value.
+        let one_value_source = || {
+            bc.operands
+                .first()
+                .and_then(|&v| stated_dims(f, v).ok())
+                .is_some_and(|d| d.iter().product::<i64>() == 1)
+        };
         let leading = rank > 2
             && !dims.is_empty()
             && dims.len() < rank
@@ -3110,9 +3171,11 @@ fn program_broadcast_chains(
             // AXES: `[B, KV, G] -> [J, B, KV, G, block]` (`Dimensions=[0, 4]`, a decode batch's
             // one-chunk running max against its scores) — the `Col` read and the outer row spray at
             // once. The count is the leading run's extent; the cover (the source's values ARE the
-            // result's rows after the run) is proved after the walk-back.
+            // result's rows after the run) is proved after the walk-back. At rank 2 the run is the
+            // one row axis and the source one value (`[1] -> [J, block]`, a lone row's scale over a
+            // batch of its products): the same spray of one per-row scalar.
             (r, ds)
-                if r > 2
+                if (r > 2 || one_value_source())
                     && ds.len() >= 2
                     && ds.last() == Some(&(r as i64 - 1))
                     && ds[..ds.len() - 1]
@@ -4218,7 +4281,7 @@ impl FrameLaw {
             Lowering::TransposeRowPad(_) => FrameLaw::OwnLaw,
             // a contraction — the output frame is the `[b·m, n]` product, not either
             // operand's sweep.
-            Lowering::BatchMatmul { .. } | Lowering::GatheredMatmul(_) => FrameLaw::OwnLaw,
+            Lowering::BatchMatmul { .. } | Lowering::GatheredMatmul { .. } => FrameLaw::OwnLaw,
             // rows collapse — a reduction writes one value per row.
             Lowering::Reduce(_) => FrameLaw::OwnLaw,
             // each row's candidates become its `k` slots — the output frame is `[rows, k]`; and
@@ -5193,7 +5256,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
             Lowering::Node(Program::Transpose) => 1,
             Lowering::IntBinary(_) => 2,
             Lowering::ScalarBinary(..) => 1,
-            Lowering::BatchMatmul { .. } | Lowering::GatheredMatmul(_) => 2,
+            Lowering::BatchMatmul { .. } | Lowering::GatheredMatmul { .. } => 2,
             Lowering::BatchTranspose { .. } => 1,
             Lowering::TransposeRowPad(_) => 1,
             Lowering::TopK(_) => 1,
@@ -6150,11 +6213,15 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         let tid = mint_inter(k, layout, floor, res);
                         let dst =
                             stick_major_region(tid, geom.heads.times(geom.rows), sticks, layout);
-                        out.extend(HeadMajorCopies::of(&source, &dst, geom, sticks)?.to_heads(
-                            f.name,
-                            sym_id_base,
-                            layout,
-                        )?);
+                        out.extend(
+                            HeadMajorCopies::of(
+                                &source,
+                                &dst,
+                                geom,
+                                (sticks, crate::superdsc_opspec::Df::Fp16),
+                            )?
+                            .to_heads(f.name, sym_id_base, layout)?,
+                        );
                         Region {
                             is_out: false,
                             ..dst
@@ -6658,8 +6725,17 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                     layout,
                                 );
                                 out.extend(
-                                    HeadMajorCopies::of(&stick_rows()?, &dst, geom, sticks)?
-                                        .to_heads(f.name, sym_id_base, layout)?,
+                                    HeadMajorCopies::of(
+                                        &stick_rows()?,
+                                        &dst,
+                                        geom,
+                                        (sticks, crate::superdsc_opspec::Df::Fp16),
+                                    )?
+                                    .to_heads(
+                                        f.name,
+                                        sym_id_base,
+                                        layout,
+                                    )?,
                                 );
                                 Region {
                                     is_out: false,
@@ -6908,15 +6984,25 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             gather_carried[gi] = true;
                             continue;
                         }
+                        let Some(landing) = read.landing else {
+                            return err(format!(
+                                "{}: a gather of t{}'s rows of `[{bk}, {bn}]` kernel blocks held \
+                                 at {:?} lands nowhere: its contraction reads it one row an entry, \
+                                 through the index where it lies",
+                                f.name,
+                                gathers[gi].value_tid,
+                                row.held()
+                            ));
+                        };
                         let frame = crate::superdsc_opspec::LandingFrame::of(
-                            &(read.frame)(b, bk, bn),
+                            &(landing.frame)(b, bk, bn),
                             plane,
                             entries,
                         )
                         .map_err(|e| Error {
                             message: format!("{}: `{:?}` {}", f.name, op.op_type, e),
                         })?;
-                        (read.land)(
+                        (landing.land)(
                             PageCx {
                                 k,
                                 layout,
@@ -7249,11 +7335,15 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         // are each the frame their OWN op's result is read in).
                         let dst =
                             stick_major_region(tid, geom.rows, geom.heads.times(sticks), layout);
-                        out.extend(HeadMajorCopies::of(&dst, &source, geom, sticks)?.to_block(
-                            f.name,
-                            sym_id_base,
-                            layout,
-                        )?);
+                        out.extend(
+                            HeadMajorCopies::of(
+                                &dst,
+                                &source,
+                                geom,
+                                (sticks, crate::superdsc_opspec::Df::Fp16),
+                            )?
+                            .to_block(f.name, sym_id_base, layout)?,
+                        );
                         Region {
                             is_out: false,
                             ..dst
@@ -7683,15 +7773,29 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         f.name
                     ));
                 };
-                Some(
-                    match op.operands.get(1).and_then(|w| gathered_kernels.get(w)) {
-                        Some(&kernel) => Lowering::GatheredMatmul(kernel),
-                        None => Lowering::BatchMatmul {
-                            batch: rank3_batch_extent(k, op, batch),
-                            activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
-                        },
+                let (Some(&a), Some(&w)) = (op.operands.first(), op.operands.get(1)) else {
+                    return err(format!(
+                        "{}: a `linalg.batch_matmul` without its activation and kernel",
+                        f.name
+                    ));
+                };
+                let (a_elem, w_elem) = (stated_elem(f, a)?, stated_elem(f, w)?);
+                let Some(contracted) = crate::superdsc_opspec::Contracted::of(a_elem, w_elem)
+                else {
+                    return err(format!(
+                        "{}: a `linalg.batch_matmul` of a {a_elem:?} activation and a {w_elem:?} \
+                         kernel — the device contracts f16 values or e4m3 codes",
+                        f.name
+                    ));
+                };
+                Some(match gathered_kernels.get(&w) {
+                    Some(&kernel) => Lowering::GatheredMatmul { kernel, contracted },
+                    None => Lowering::BatchMatmul {
+                        batch: rank3_batch_extent(k, op, batch),
+                        activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                        contracted,
                     },
-                )
+                })
             }
             OpKind::LinalgTranspose if rank3_batch().is_some() => {
                 let perm = op.attributes.iter().find_map(|(k, v)| match (k, v) {
@@ -7823,7 +7927,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // The constant side rides the op as a bound `[1,1]` const, like a scalar multiplier's.
             Lowering::ScalarBinary(..) => 1,
             // A batched contraction's `outs` init is no input, exactly as the 2-D one's.
-            Lowering::BatchMatmul { .. } | Lowering::GatheredMatmul(_) => 2,
+            Lowering::BatchMatmul { .. } | Lowering::GatheredMatmul { .. } => 2,
             Lowering::BatchTranspose { .. } => 1,
             // The transpose's one input, read from its padded copy.
             Lowering::TransposeRowPad(_) => 1,
@@ -8249,6 +8353,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             Lowering::BatchMatmul {
                 batch,
                 activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                contracted,
             } if bcast_axes.first().copied().flatten()
                 == Some(BcastAxis::Y(super::lower_ktir_to_superdsc::Spray::outer(
                     batch.get(),
@@ -8259,6 +8364,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 Lowering::BatchMatmul {
                     batch,
                     activation: super::lower_ktir_to_superdsc::BatchFrame::Shared,
+                    contracted,
                 }
             }
             other => other,
@@ -8272,7 +8378,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             program,
             Lowering::Node(Program::Matmul)
                 | Lowering::BatchMatmul { .. }
-                | Lowering::GatheredMatmul(_)
+                | Lowering::GatheredMatmul { .. }
         ) {
             for i in 0..per_op.len().min(named_values.len()) {
                 let Some(axis) = bcast_axes.get(i).copied().flatten() else {
@@ -8990,6 +9096,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 Lowering::BatchMatmul {
                     batch,
                     activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                    contracted,
                 } if heads_inner => {
                     let (a, w) = (per_op[0], per_op[1]);
                     let Some(geom) = head_geom else {
@@ -9037,11 +9144,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     Lowering::BatchMatmul {
                         batch: heads_e,
                         activation: super::lower_ktir_to_superdsc::BatchFrame::HeadsInner { fold },
+                        contracted,
                     }
                 }
                 Lowering::BatchMatmul {
                     batch: batch_e,
                     activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                    contracted,
                 } if batch_e.get() > 1
                     && !layout
                         .lx_division
@@ -9049,11 +9158,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         .is_some_and(|d| d.one_op_over(batch_e.get()))
                     && per_op
                         .first()
-                        .is_some_and(|a| a.v_cols.get() > crate::work::FP16_ELEMS_PER_STICK) =>
+                        .is_some_and(|a| a.v_cols.get() > contracted.k_stick()) =>
                 {
                     let a = per_op[0];
                     let batch = batch_e.get();
-                    let stick = crate::work::FP16_ELEMS_PER_STICK;
+                    // The activation's own sticks, at the format the contraction reads it.
+                    let (stick, df) = (contracted.k_stick(), contracted.operand_df());
                     if !a.v_rows.get().is_multiple_of(batch)
                         || !a.v_cols.get().is_multiple_of(stick)
                     {
@@ -9069,7 +9179,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     let lit = crate::extent::Extent::lit;
                     let (m, sticks) = (a.v_rows.per(batch_e), a.v_cols.per(lit(stick)));
                     let tid = mint_scratch(k, layout, floor, res, Scratch::BatchActivationBlocks);
-                    let blocks = stick_major_region(tid, m, batch_e.times(sticks), layout);
+                    let blocks = stick_major_region_df(tid, m, batch_e.times(sticks), df, layout);
                     // The relayout's geometry is the contraction's OWN frame — `batch` heads of
                     // `m` rows, both stated here (the program's batch, the activation's rows
                     // over it) — so the copies VALIDATE the regions against it instead of
@@ -9081,7 +9191,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             heads: batch_e,
                             rows: m,
                         },
-                        sticks,
+                        (sticks, df),
                     )?
                     .to_block(f.name, sym_id_base, layout)?;
                     // ⭐ AN ACTIVATION THE WALK'S BODY DOES NOT DEFINE IS LAID OUT ONCE, BEFORE THE
@@ -9111,6 +9221,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     Lowering::BatchMatmul {
                         batch: batch_e,
                         activation: super::lower_ktir_to_superdsc::BatchFrame::Blocks,
+                        contracted,
                     }
                 }
                 other => other,
@@ -10891,10 +11002,23 @@ fn stick_major_region(
     sticks: crate::extent::Extent,
     layout: &BundleLayout,
 ) -> Region {
-    let cols = sticks.times(crate::extent::Extent::lit(
-        crate::work::FP16_ELEMS_PER_STICK,
-    ));
-    layout.synth(crate::place::SynthId::Act(tid), &[rows.get(), cols.get()]);
+    stick_major_region_df(tid, rows, sticks, crate::superdsc_opspec::Df::Fp16, layout)
+}
+
+/// [`stick_major_region`] at `df`'s sticks.
+fn stick_major_region_df(
+    tid: u32,
+    rows: crate::extent::Extent,
+    sticks: crate::extent::Extent,
+    df: crate::superdsc_opspec::Df,
+    layout: &BundleLayout,
+) -> Region {
+    let cols = sticks.times(crate::extent::Extent::lit(df.elems_per_stick()));
+    layout.synth_df(
+        crate::place::SynthId::Act(tid),
+        &[rows.get(), cols.get()],
+        df,
+    );
     Region::whole(tid, [rows, cols], true)
 }
 
@@ -11143,14 +11267,28 @@ fn rank3_batch_extent(k: &KtirNode, op: &Operation<'_>, batch: u32) -> crate::ex
 /// them as "the same bytes" — a scatter reading through a reshape, a store claimed through a
 /// shape op, a reframe of a relayout — from a clean bake. A STATED rank-0 tensor is `[]` and
 /// compares honestly; it is the UNSTATED shape that must not default.
-fn stated_dims(f: &IRFunction<'static>, v: Ssa) -> Result<Vec<i64>, Error> {
-    let stated = f
-        .ops_deep()
+fn stated_type(f: &IRFunction<'static>, v: Ssa) -> Option<ktir_core::irtype::IrType<'static>> {
+    f.ops_deep()
         .into_iter()
         .find(|o| o.result == Some(v))
         .and_then(|o| o.result_type)
-        .or_else(|| f.arguments.iter().find(|(s, _)| *s == v).map(|(_, t)| *t));
-    let Some(dims) = stated.and_then(|t| t.dims()) else {
+        .or_else(|| f.arguments.iter().find(|(s, _)| *s == v).map(|(_, t)| *t))
+}
+
+/// The element type `v`'s producer (or the function's argument list) states it at.
+fn stated_elem(f: &IRFunction<'static>, v: Ssa) -> Result<ktir_core::dtypes::DType, Error> {
+    let Some(elem) = stated_type(f, v).and_then(|t| t.elem()) else {
+        return err(format!(
+            "{}: %{} states no element type, so what an op that reads it computes cannot be \
+             decided",
+            f.name, v.0
+        ));
+    };
+    Ok(elem)
+}
+
+fn stated_dims(f: &IRFunction<'static>, v: Ssa) -> Result<Vec<i64>, Error> {
+    let Some(dims) = stated_type(f, v).and_then(|t| t.dims()) else {
         return err(format!(
             "{}: %{} states no tensor type, so whether a shape op re-frames it or moves its \
              bytes cannot be decided",
@@ -11629,20 +11767,26 @@ fn emit_one<T: crate::collective::Tp>(
                 layout,
             );
         }
-        Lowering::BatchMatmul { batch, activation } => {
+        Lowering::BatchMatmul {
+            batch,
+            activation,
+            contracted,
+        } => {
             return super::lower_ktir_to_superdsc::batch_matmul(
                 name,
                 batch,
                 activation,
+                contracted,
                 per_op,
                 sym_id_base,
                 layout,
             );
         }
-        Lowering::GatheredMatmul(kernel) => {
+        Lowering::GatheredMatmul { kernel, contracted } => {
             return super::lower_ktir_to_superdsc::gathered_matmul(
                 name,
                 kernel,
+                contracted,
                 per_op,
                 sym_id_base,
                 layout,

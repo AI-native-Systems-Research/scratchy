@@ -17,6 +17,9 @@ pub mod fold_ramp_selects;
 pub mod lane_ramp;
 pub mod legalize_types;
 pub mod plan_corelets;
+/// A contraction against a parameter whose activations are quantized per row, as a contraction of
+/// codes (after the output-axis scale moves onto the contraction's output).
+pub mod quantize_activations;
 /// Each gather of a kernel parameter's rows, recorded for whoever binds the kernel.
 pub mod record_gathered_tables;
 /// A row vector reshaped into a column, lowered to the identity contraction (early in `make_ktir`).

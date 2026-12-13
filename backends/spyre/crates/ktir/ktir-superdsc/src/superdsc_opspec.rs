@@ -392,6 +392,53 @@ impl FloatFormat for Fp8 {
     const FMAX: f32 = ktir_core::codec::E4M3_FMAX;
 }
 
+/// ⭐ WHAT A CONTRACTION CONTRACTS — read once, off its operands' element types: f16 values, or
+/// the e4m3 codes of a contraction whose activations are quantized per row (W8A8, the device's
+/// `matmulfp8` / `batchmatmulfp8`, [`OpSpec::contract_codes`]). Its output is f16 either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Contracted {
+    /// f16 × f16.
+    Values,
+    /// e4m3 × e4m3, accumulated in DL16-f16.
+    Codes,
+}
+
+impl Contracted {
+    /// The contraction of an activation `a` and a kernel `w` of these element types; `None` for a
+    /// pair the device contracts in neither form.
+    pub fn of(a: ktir_core::dtypes::DType, w: ktir_core::dtypes::DType) -> Option<Self> {
+        use ktir_core::dtypes::DType;
+        match (a, w) {
+            (DType::F16, DType::F16) => Some(Contracted::Values),
+            (DType::Fp8E4m3, DType::Fp8E4m3) => Some(Contracted::Codes),
+            _ => None,
+        }
+    }
+
+    /// The format the operands are read at — what they cost where they are held.
+    pub const fn operand_df(self) -> Df {
+        match self {
+            Contracted::Values => Df::Fp16,
+            Contracted::Codes => Df::Fp8,
+        }
+    }
+
+    /// The elements one stick of the activation holds along the contraction axis: the axis is
+    /// whole sticks of the operands' own format.
+    pub const fn k_stick(self) -> u32 {
+        self.operand_df().elems_per_stick()
+    }
+
+    /// The contraction axis `k` as whole sticks of the operands' format, by that format's own stick
+    /// law ([`StickExtent`]).
+    pub fn whole_k(self, k: crate::extent::Extent) -> Result<(), String> {
+        match self {
+            Contracted::Values => StickExtent::<Fp16>::of(k).map(drop),
+            Contracted::Codes => StickExtent::<Fp8>::of(k).map(drop),
+        }
+    }
+}
+
 mod private {
     /// Seals [`DataFormat`](super::DataFormat) so only the formats defined in this
     /// module (`Fp16`, `Fp32`, `SenInt8`) can implement it. `Scale`/`OpFunc` are
@@ -2419,15 +2466,18 @@ impl OpFunc {
             //   for every finite activation; `fq_amaxfl`/`fq_ascale` had no upper clamp and this one
             //   cannot fire.
             OpFunc::QuantScalePerTokenFp8 => &[
-                ("clipMin", 1.0 / 448.0 / 448.0),
-                ("clipMax", 448.0),
-                ("mulConst", 1.0 / 448.0),
+                ("clipMin", ktir_core::codec::E4M3_ROW_SCALE_FLOOR),
+                ("clipMax", ktir_core::codec::E4M3_FMAX),
+                ("mulConst", ktir_core::codec::E4M3_INV_FMAX),
             ],
             // ⭐ THE W8A8 ACTIVATION QUANTIZE'S SATURATION CLAMP — the fold's `min(max(x, -448), 448)`
             // the min/max pair encoded, in the same order-independent clamp form. The bounds are the
             // E4M3 finite range, so they are quant-format constants, not model constants: they belong
             // to the op, which is why they live in this table.
-            OpFunc::Clip => &[("clipMin", -448.0), ("clipMax", 448.0)],
+            OpFunc::Clip => &[
+                ("clipMin", -ktir_core::codec::E4M3_FMAX),
+                ("clipMax", ktir_core::codec::E4M3_FMAX),
+            ],
             // ⭐ THE TOP-K PAIR NEEDS NONE — the running `(max, idx)` state, the `-inf`/`-1`/`1`
             // SFP constants and the ring are ALL `ddl.internal_tensor`s or template-internal
             // constant units (`topk.ddl:87-115`), reached by no `ddl.get_external_constant` in
@@ -5323,6 +5373,29 @@ impl OpSpec {
     /// its residency, a device extent) but cannot add, drop or reorder one.
     pub fn args_mut(&mut self) -> &mut [AnyTensorArg] {
         &mut self.args
+    }
+
+    /// ⭐ A CONTRACTION OF CODES — the W8A8 contraction's operands are float8: every operand but
+    /// the output and a gather's index (which the device reads as SENUINT32 whatever the values
+    /// are) is stated `Df::Fp8`, and the first non-output operand's format selects the device's
+    /// fp8 contraction (`matmulfp8`, `batchmatmulfp8`). Its geometry is the f16 contraction's: the
+    /// packed fp8 kernel's stick is an f16 stick's columns, each holding two rows.
+    pub fn contract_codes(&mut self) -> Result<(), SuperDscError> {
+        for arg in self.args.iter_mut() {
+            if !matches!(arg.view().role, Role::Output | Role::Index) {
+                arg.set_df(Df::Fp8)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The contraction `contracted` states, on this contraction's operands: values as they are,
+    /// codes stated [`Self::contract_codes`].
+    pub fn contract(&mut self, contracted: Contracted) -> Result<(), SuperDscError> {
+        match contracted {
+            Contracted::Values => Ok(()),
+            Contracted::Codes => self.contract_codes(),
+        }
     }
 
     /// The inputs the op's DDL template binds — the list [`Self::new`] checked, in `Tensor{i}` order.

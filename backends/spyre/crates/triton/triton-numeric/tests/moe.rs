@@ -17,6 +17,7 @@ use triton_frontend::codegen::{self, ArgSpec, KernelSpec};
 use triton_frontend::opt;
 use triton_frontend::semantic::Val;
 use triton_frontend::target::Target;
+use triton_frontend::ttir::Activations;
 
 const SRC: &str = include_str!("../../../../kernels/moe.py");
 
@@ -196,9 +197,10 @@ fn gelu_tanh(x: f64) -> f64 {
 /// kernel is handed (the f16 ones), in `torch.topk`'s order (descending, ties to the lower index
 /// — the tape states no tie rule, and this is the reference kernel's); their logits times
 /// `ROUTE_SCALE`, a softmax over the `k`, each weight times its expert's `per_expert_scale`; then
-/// Σ_slot w · down_e(gelu(x·gate_e) ⊙ (x·up_e)) in slot order. `shift` moves every selected expert
-/// to its neighbour: the control.
-fn reference(c: &Checkpoint, shift: usize) -> Vec<f64> {
+/// Σ_slot w · down_e(gelu(x·gate_e) ⊙ (x·up_e)) in slot order, each contraction's activation taken
+/// as the banks state it (`activations`, [`taken`]). `shift` moves every selected expert to its
+/// neighbour: the control.
+fn reference(c: &Checkpoint, activations: Activations, shift: usize) -> Vec<f64> {
     let Geometry { tokens, h, i, e, k } = c.g;
     let mut out = vec![0.0; tokens * h];
     for t in 0..tokens {
@@ -218,7 +220,7 @@ fn reference(c: &Checkpoint, shift: usize) -> Vec<f64> {
         let m = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let ex: Vec<f64> = s.iter().map(|v| (v - m).exp()).collect();
         let total: f64 = ex.iter().sum();
-        let xr = &c.x[t * h..(t + 1) * h];
+        let xr = &taken(activations, &c.x[t * h..(t + 1) * h]);
         for (slot, &sel) in chosen.iter().enumerate() {
             let w = ex[slot] / total * c.per_expert_scale[sel];
             let ex = (sel + shift) % e;
@@ -231,6 +233,7 @@ fn reference(c: &Checkpoint, shift: usize) -> Vec<f64> {
                 }
                 *a = gelu_tanh(gs) * us;
             }
+            let act = taken(activations, &act);
             for hh in 0..h {
                 let d: f64 = act
                     .iter()
@@ -242,6 +245,24 @@ fn reference(c: &Checkpoint, shift: usize) -> Vec<f64> {
         }
     }
     out
+}
+
+/// A contraction's activation row as its banks take it ([`Activations`]): at its value, or
+/// quantized per row — the row over its scale (the checkpoint's per-token law,
+/// [`ktir_core::codec::e4m3_row_scale`]) rounded to e4m3, the contraction of those codes times the
+/// scale, so the row it contracts is the codes times the scale.
+fn taken(activations: Activations, row: &[f64]) -> Vec<f64> {
+    match activations {
+        Activations::AtValue => row.to_vec(),
+        Activations::DynamicPerRow => {
+            let amax = row.iter().fold(0.0f64, |a, x| a.max(x.abs()));
+            let s = f64::from(ktir_core::codec::e4m3_row_scale(amax as f32));
+            let fmax = f64::from(ktir_core::codec::E4M3_FMAX);
+            row.iter()
+                .map(|x| e4m3((x / s).clamp(-fmax, fmax)) * s)
+                .collect()
+        }
+    }
 }
 
 /// Each of `groups` groups of `[rows, cols]` row-major elements at the head of a `[rows_to,
@@ -320,7 +341,12 @@ fn executed_at(entry: Entry, c: &Checkpoint, inter: usize) -> Vec<f64> {
         .collect()
 }
 
+/// The worst difference over the output scale. A value that is not finite on either side is the
+/// worst there is: `f64::max` drops a NaN, which would read a NaN output as a perfect match.
 fn worst(got: &[f64], want: &[f64]) -> f64 {
+    if got.iter().chain(want).any(|v| !v.is_finite()) {
+        return f64::INFINITY;
+    }
     let scale = want.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-3);
     got.iter()
         .zip(want)
@@ -343,8 +369,8 @@ fn check(entry: Entry, g: Geometry, seed: u64) {
 fn check_at(entry: Entry, g: Geometry, inter: usize, seed: u64) {
     let c = Checkpoint::draw(g, seed);
     let got = executed_at(entry, &c, inter);
-    let err = worst(&got, &reference(&c, 0));
-    let control = worst(&got, &reference(&c, 1));
+    let err = worst(&got, &reference(&c, Activations::AtValue, 0));
+    let control = worst(&got, &reference(&c, Activations::AtValue, 1));
     let group = match entry {
         Entry::Gathered => String::new(),
         Entry::Persistent { group } => format!(" GROUP={group}"),
@@ -513,9 +539,18 @@ fn bank_rows(v: &[f64], e: usize, rows: usize, width: usize, first: usize) -> Ve
 /// THE BLOCK WITH EVERY BANK fp8 (`ExpertWeight::Fp8Dynamic`), compiled at the splice's OWN spec
 /// ([`scratchy_triton_splice::routed_block_kernel`]) and executed on the emulator: each bank bound
 /// as its e4m3 codes and its f16 scale per output channel, against the f64 model over the weights
-/// those codes and scales state (codes · scale), so the comparison is the kernel's arithmetic and
-/// never the quantization's. The arguments are bound in the module's own parameter order
+/// those codes and scales state (codes · scale), each contraction's activation quantized per row as
+/// the checkpoint states it ([`taken`]), so the comparison is the kernel's arithmetic and never the
+/// weights' quantization — and `x` is drawn on its own codes for the same reason (below). The
+/// arguments are bound in the module's own parameter order
 /// ([`triton_ktir::ir::Module::parameters`]).
+///
+/// ⭐ WHAT IS LEFT THAT THE f16 [`TOLERANCE`] DOES NOT COUNT: the down's activation is the
+/// kernel's own f16 arithmetic, quantized, and the reference quantizes its f64 one. Where the two
+/// straddle an e4m3 rounding boundary they take neighbouring codes, a whole e4m3 step (2⁻³ of the
+/// element's binade) apart, a step no count of f16 rounds reaches. At these draws that term is
+/// what separates the persistent form's worst (7.8e-3) from the gathered forms' (2.1e-3, 2.4e-3) —
+/// eight tokens' rows, eight times the elements to straddle.
 fn check_fp8(g: Geometry, seed: u64) {
     use ktir_emulator::interpreter::Arg;
     use ktir_emulator::latency::HardwareConfig;
@@ -562,6 +597,22 @@ fn check_fp8(g: Geometry, seed: u64) {
     };
     c.gate_up_proj = dequantized(&gu_codes, &gu_scales, h);
     c.down_proj = dequantized(&d_codes, &d_scales, i);
+    // The activation on its own codes as well: each row its e4m3 codes at the scale 2⁻⁹, its largest
+    // magnitude the codes' largest, so the row's codes are the same at every precision its scale is
+    // taken at — the kernel's (the law through f16 rounds) and the reference's (`e4m3_row_scale` at
+    // f32) a few rounds apart move each quotient a few rounds of itself, and every quotient is
+    // already a code. A row drawn off the grid takes neighbouring codes wherever its quotient sits
+    // within those rounds of a boundary, and each such code moves every gate and up it reaches by a
+    // whole e4m3 step: the input's quantization, not the kernel's arithmetic.
+    let fmax = f64::from(ktir_core::codec::E4M3_FMAX);
+    c.x =
+        c.x.chunks_exact(h)
+            .flat_map(|row| {
+                let amax = row.iter().fold(0.0f64, |a, x| a.max(x.abs()));
+                row.iter()
+                    .map(move |x| e4m3(x / amax * fmax) * 2f64.powi(-9))
+            })
+            .collect();
 
     let f16b = |v: &[f64]| {
         ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
@@ -653,8 +704,10 @@ fn check_fp8(g: Geometry, seed: u64) {
         .iter()
         .map(|&v| v as f64)
         .collect();
-    let err = worst(&got, &reference(&c, 0));
-    let control = worst(&got, &reference(&c, 1));
+    // The splice states every fp8 bank's activations as the checkpoint does (`input_activations:
+    // dynamic, token`), and the reference takes them so.
+    let err = worst(&got, &reference(&c, Activations::DynamicPerRow, 0));
+    let control = worst(&got, &reference(&c, Activations::DynamicPerRow, 1));
     println!(
         "{} fp8 T={t} H={h} I={i} (bound {inter}) E={e} K={}: worst {err:.3e}, control {control:.3e}",
         k.spec.kernel, g.k

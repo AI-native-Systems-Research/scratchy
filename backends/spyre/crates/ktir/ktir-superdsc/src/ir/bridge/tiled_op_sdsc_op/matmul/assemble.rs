@@ -511,10 +511,10 @@ pub struct RowsOperand<'a, T: crate::sdsc_abstract::KindTag> {
     pub off: u32,
 }
 
-/// The extents of a row-sliced contraction: the `[m, k] · [k, n]` it computes, the row count of the
-/// `[rows, n]` tensor its output is a slice of, and the row count of the stick-major tensor its
-/// activation is read from (`rows` for a slice of the flat frame, `m` for a batch block standing
-/// alone).
+/// What a row-sliced contraction computes: the `[m, k] · [k, n]`, the row count of the `[rows, n]`
+/// tensor its output is a slice of, the row count of the stick-major tensor its activation is read
+/// from (`rows` for a slice of the flat frame, `m` for a batch block standing alone), and the
+/// contraction its operands' formats state.
 #[derive(Clone, Copy, Debug)]
 pub struct RowsShape {
     pub m: MatM,
@@ -522,6 +522,7 @@ pub struct RowsShape {
     pub k: MatK,
     pub rows: u32,
     pub a_rows: u32,
+    pub contracted: crate::superdsc_opspec::Contracted,
 }
 
 /// ⭐ ONE BATCH OF A BATCHED CONTRACTION over flat-frame operands — `linalg.batch_matmul`'s per-batch
@@ -542,7 +543,7 @@ pub fn assemble_matmul_rows<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     let form = SharedKernelBmmForm::batch_inner_proven(super::walk::MatmulWrapperSite::witness());
-    let op = matmul_opspec_split::<Fp16, _>(
+    let mut op = matmul_opspec_split::<Fp16, _>(
         shape.m.extent(),
         shape.n.extent(),
         shape.k.extent(),
@@ -556,12 +557,13 @@ pub fn assemble_matmul_rows<T: crate::collective::Tp>(
         a.off,
         w.off,
         o.off,
-        <Fp16 as DataFormat>::DF,
+        shape.contracted.operand_df(),
         form,
         None,
         super::dims::matmul_split_map_for(form),
     )
     .map_err(crate::superdsc_error::SuperDscError)?;
+    op.contract(shape.contracted)?;
     assemble_from_opspec(op_name, op, sym_id_base, layout)
 }
 

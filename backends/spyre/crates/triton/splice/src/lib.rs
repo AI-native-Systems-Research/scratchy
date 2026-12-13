@@ -3489,10 +3489,13 @@ fn routed_operand_spec(
             let (k, _) = g.block_of(b, inter).ok_or_else(|| {
                 format!("the block at {g:?}: `{}` binds an empty block", op.name())
             })?;
+            // The checkpoint's own statement of the layer: per-channel e4m3 weights, its input
+            // quantized per token at e4m3 (`input_activations: dynamic, token`).
             Ok(ArgSpec::Scaled(triton_frontend::ttir::GroupScaled {
                 codes: FloatKind::F8E4M3FN,
                 value: FloatKind::F16,
                 group: k,
+                activations: triton_frontend::ttir::Activations::DynamicPerRow,
             }))
         }
         w @ ExpertWeight::Affine(_) => Err(format!(
@@ -3603,7 +3606,15 @@ fn allocate_routed_block_banks_at(
                         op.name()
                     ));
                 };
-                ParamRows::KernelBlocks { k, n }
+                // A bank whose contraction quantizes its activations per row is contracted as
+                // codes, so its rows are held as the codes it reads in place.
+                match routed_operand_spec(g, inter, op)? {
+                    ArgSpec::Scaled(triton_frontend::ttir::GroupScaled {
+                        activations: triton_frontend::ttir::Activations::DynamicPerRow,
+                        ..
+                    }) => ParamRows::CodeBlocks { k, n },
+                    _ => ParamRows::KernelBlocks { k, n },
+                }
             }
             RoutedParameter::Scale(_) => ParamRows::Elements,
             RoutedParameter::Operand(_) | RoutedParameter::Compiler(_) => continue,

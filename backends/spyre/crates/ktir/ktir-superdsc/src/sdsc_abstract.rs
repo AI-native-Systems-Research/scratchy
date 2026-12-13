@@ -2449,6 +2449,18 @@ impl Stk<KernelTag> {
     }
 }
 
+impl Stk<FlatTag> {
+    /// A `Flat` handle `[rows, cols]` row-major at `df` — INFALLIBLE, the kind `Flat` by
+    /// construction ([`StickLayout::flat_df`]): a buffer allocated as rows of its elements.
+    pub(crate) fn flat_rows(rows: usize, cols: usize, df: Df, name: impl Into<String>) -> Self {
+        Stk {
+            name: name.into(),
+            layout: StickLayout::flat_df(rows, cols, df),
+            _p: std::marker::PhantomData,
+        }
+    }
+}
+
 /// (The Kᵀ/V producer-offset free fns that used to live here — `kcache_kt_write_offset` /
 /// `vcache_write_offset` — were the last raw-`hd: usize` doors in the pool's orbit. They were
 /// thin wrappers over [`StickLayout::kernel`]`..dev_off(..)`; the pool's own

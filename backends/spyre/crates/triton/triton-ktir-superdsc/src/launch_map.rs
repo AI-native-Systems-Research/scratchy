@@ -129,10 +129,11 @@ pub fn write_placements(
         // Rewrite the closing brace to append the block, keeping the JSON valid.
         s.truncate(s.len() - "  ]\n}\n".len());
         s.push_str("  ],\n  \"fp8_consts\": [\n");
+        use ktir_core::codec::{E4M3_FMAX, E4M3_INV_FMAX};
         let rows = [
-            (FP8_POS448_TID, 448.0),
-            (FP8_NEG448_TID, -448.0),
-            (FP8_INV448_TID, 1.0 / 448.0),
+            (FP8_POS448_TID, E4M3_FMAX),
+            (FP8_NEG448_TID, -E4M3_FMAX),
+            (FP8_INV448_TID, E4M3_INV_FMAX),
         ];
         for (i, (tid, v)) in rows.iter().enumerate() {
             let _ = writeln!(

@@ -134,6 +134,12 @@ pub enum ParamRows {
         k: std::num::NonZeroU32,
         n: std::num::NonZeroU32,
     },
+    /// One `[k, n]` kernel block of e4m3 codes a contraction of codes reads where it lies (a bank
+    /// whose activations are quantized per row, [`ktir_superdsc::placement::KernelRow::codes`]).
+    CodeBlocks {
+        k: std::num::NonZeroU32,
+        n: std::num::NonZeroU32,
+    },
 }
 
 /// ⭐ A KERNEL PARAMETER'S BUFFER ALLOCATED ROW-OUTERMOST — `tid`, the buffer bound at parameter
@@ -156,19 +162,28 @@ pub fn allocate_param_row_outermost(
         match rows {
             ParamRows::Elements => layout.allocate_row_outermost::<DF>(tid),
             ParamRows::KernelBlocks { k, n } => layout.allocate_kernel_rows::<DF>(tid, k, n),
+            ParamRows::CodeBlocks { .. } => {
+                Err(ktir_superdsc::superdsc_error::SuperDscError(format!(
+                    "t{tid}: rows of e4m3 codes in a buffer of {} elements",
+                    DF::NAME
+                )))
+            }
         }
     }
     let ptr = node.func.arguments.get(param).map(|(p, _)| *p);
-    let allocated = match ptr
-        .and_then(|p| ktir_superdsc::emit::lower_ktir_to_superdsc::param_elem(&node.func, p))
-    {
-        Some(ktir_core::dtypes::DType::F16) => {
+    let elem =
+        ptr.and_then(|p| ktir_superdsc::emit::lower_ktir_to_superdsc::param_elem(&node.func, p));
+    let allocated = match (elem, rows) {
+        (Some(ktir_core::dtypes::DType::Fp8E4m3), ParamRows::CodeBlocks { k, n }) => {
+            layout.allocate_code_rows(tid, k, n)
+        }
+        (Some(ktir_core::dtypes::DType::F16), _) => {
             at::<ktir_superdsc::superdsc_opspec::Fp16>(layout, tid, rows)
         }
-        Some(ktir_core::dtypes::DType::Fp8E4m3) => {
+        (Some(ktir_core::dtypes::DType::Fp8E4m3), _) => {
             at::<ktir_superdsc::superdsc_opspec::Fp8>(layout, tid, rows)
         }
-        other => {
+        (other, _) => {
             return Err(format!(
                 "{}: parameter {param} states element type {other:?} — a row-outermost buffer is \
                  allocated at f16 or f8E4M3FN",

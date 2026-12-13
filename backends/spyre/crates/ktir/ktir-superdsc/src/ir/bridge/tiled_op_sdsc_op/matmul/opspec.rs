@@ -1075,6 +1075,7 @@ impl BatchDims {
 /// kernel order), `first` the run's first block.
 pub fn matmul_opspec_x_batched(
     dims: BatchDims,
+    contracted: crate::superdsc_opspec::Contracted,
     chunks: std::num::NonZeroU32,
     first: u32,
     (a_name, w_name, o_name): (&str, &str, &str),
@@ -1082,7 +1083,7 @@ pub fn matmul_opspec_x_batched(
     use crate::superdsc_opspec::{ItDim, ViewFrame};
     let (batch, m, n, k) = dims.numbers();
     StickExtent::<Fp16>::new(n)?;
-    StickExtent::<Fp16>::new(k)?;
+    contracted.whole_k(dims.k)?;
     // One batch a core group, or past the cores, as many consecutive batches a group as divide
     // evenly (a decode batch's `J · B · KV` blocks): the trip's one split law.
     let splits = crate::work::batch_splits(batch, chunks, crate::device_gen::BUILD_CORES);
@@ -1108,7 +1109,11 @@ pub fn matmul_opspec_x_batched(
         dim(crate::wire::Dim::X, dims.batch, false, false),
         dim(MbAxis::DIM, dims.m, false, false),
         dim(OutAxis::DIM, dims.n, false, true),
-        dim(InAxis::DIM, dims.k, true, true),
+        // The reduction axis steps the operands' sticks.
+        ItDim {
+            df: contracted.operand_df(),
+            ..dim(InAxis::DIM, dims.k, true, true)
+        },
     ];
     let plan = WorkPlan::divide(&dims, crate::device_gen::whole(), |_, _| splits)?;
     let active = [Scale::Active, Scale::Active, Scale::Active];
@@ -1154,13 +1159,15 @@ pub fn matmul_opspec_x_batched(
     .with_frame(ViewFrame::FoldedRows)
     .with_device_order([MbAxis::NAME, "x", OutAxis::NAME])
     .map_err(|e| e.0)?;
-    OpSpec::new(
+    let mut op = OpSpec::new(
         OpFunc::matmul(batch),
         plan,
         vec![AnyTensorArg::R3(input), AnyTensorArg::R3(kernel)],
         AnyTensorArg::R3(output),
     )
-    .map_err(|e| e.0)
+    .map_err(|e| e.0)?;
+    op.contract(contracted).map_err(|e| e.0)?;
+    Ok(op)
 }
 
 /// Where a batched operand's batch sits among its rows in the flat frame `[b·m, ·]` it lives in.
@@ -1477,6 +1484,7 @@ mod x_batched_tests {
     fn the_grouped_trip_hands_each_core_its_experts_row_run() {
         let op = matmul_opspec_x_batched(
             BatchDims::lit(8, (256, 768, 2816)),
+            crate::superdsc_opspec::Contracted::Values,
             runs(4),
             16,
             ("x", "g", "o"),
@@ -1504,6 +1512,7 @@ mod x_batched_tests {
     fn at_four_experts_a_trip_the_row_runs_are_the_high_digit() {
         let op = matmul_opspec_x_batched(
             BatchDims::lit(4, (256, 768, 2816)),
+            crate::superdsc_opspec::Contracted::Values,
             runs(8),
             0,
             ("x", "g", "o"),
@@ -1527,6 +1536,7 @@ mod x_batched_tests {
     fn a_trips_elementwise_op_holds_its_contractions_rows() {
         let down = matmul_opspec_x_batched(
             BatchDims::lit(4, (512, 2816, 768)),
+            crate::superdsc_opspec::Contracted::Values,
             runs(8),
             0,
             ("a", "d", "o"),
@@ -1572,6 +1582,7 @@ mod x_batched_tests {
     fn the_all_heads_contraction_hands_each_core_its_kv_head() {
         let op = matmul_opspec_x_batched(
             BatchDims::lit(8, (4, 128, 64)),
+            crate::superdsc_opspec::Contracted::Values,
             runs(1),
             0,
             ("q", "kt", "sc"),
@@ -1611,6 +1622,7 @@ mod x_batched_tests {
     fn the_value_contraction_reads_the_flat_probabilities() {
         let op = matmul_opspec_x_batched(
             BatchDims::lit(8, (4, 64, 128)),
+            crate::superdsc_opspec::Contracted::Values,
             runs(1),
             0,
             ("p", "v", "pv"),

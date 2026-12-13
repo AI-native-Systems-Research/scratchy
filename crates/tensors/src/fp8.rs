@@ -7,6 +7,26 @@
 /// e4m3fn has no infinity and `0x7F` is its NaN, so this is `torch.finfo(torch.float8_e4m3fn).max`.
 pub const E4M3_FMAX: f32 = 448.0;
 
+/// ⭐ THE PER-ROW DYNAMIC QUANTIZATION LAW — W8A8's activation side, stated once: a row's scale is
+/// its largest magnitude over [`E4M3_FMAX`], that magnitude first floored at
+/// [`E4M3_ROW_AMAX_FLOOR`]; the row is divided by its scale, saturated at `±E4M3_FMAX` and cast.
+///
+/// The floor keeps an all-zero (padded) row's scale finite: an unfloored `0` scale makes the
+/// division `0/0 = NaN` for the whole row. At `1/E4M3_FMAX` it moves no real row (`amax ≫ 1/448`),
+/// and the floored scale is [`E4M3_ROW_SCALE_FLOOR`].
+pub fn e4m3_row_scale(amax: f32) -> f32 {
+    amax.max(E4M3_ROW_AMAX_FLOOR) * E4M3_INV_FMAX
+}
+
+/// `1/E4M3_FMAX` — the multiplier of [`e4m3_row_scale`].
+pub const E4M3_INV_FMAX: f32 = 1.0 / E4M3_FMAX;
+
+/// The floor under a row's largest magnitude in [`e4m3_row_scale`].
+pub const E4M3_ROW_AMAX_FLOOR: f32 = E4M3_INV_FMAX;
+
+/// The smallest scale [`e4m3_row_scale`] yields — the floor, scaled.
+pub const E4M3_ROW_SCALE_FLOOR: f32 = E4M3_ROW_AMAX_FLOOR * E4M3_INV_FMAX;
+
 /// Decode one `float8_e4m3fn` byte to `f32`. 1 sign / 4 exponent (bias 7) / 3 mantissa.
 ///
 /// e4m3fn has NO infinities: the only NaN is `S.1111.111`, and the other `1111` exponents are

@@ -2733,11 +2733,13 @@ pub struct ConstantEnv<'l> {
 
 /// RMSNorm Newton-rsqrt bound: 0.5, exact in fp16.
 static RMS_HALF: [f32; FP16_ELEMS_PER_STICK as usize] = [0.5; FP16_ELEMS_PER_STICK as usize];
-/// fp8 E4M3 clamp bounds and the `qfp8ch` amax reciprocal.
-static FP8_POS448: [f32; FP16_ELEMS_PER_STICK as usize] = [448.0; FP16_ELEMS_PER_STICK as usize];
-static FP8_NEG448: [f32; FP16_ELEMS_PER_STICK as usize] = [-448.0; FP16_ELEMS_PER_STICK as usize];
+/// fp8 E4M3 clamp bounds and the `qfp8ch` amax reciprocal ([`scratchy_tensors::fp8`]'s per-row law).
+static FP8_POS448: [f32; FP16_ELEMS_PER_STICK as usize] =
+    [scratchy_tensors::fp8::E4M3_FMAX; FP16_ELEMS_PER_STICK as usize];
+static FP8_NEG448: [f32; FP16_ELEMS_PER_STICK as usize] =
+    [-scratchy_tensors::fp8::E4M3_FMAX; FP16_ELEMS_PER_STICK as usize];
 static FP8_INV448: [f32; FP16_ELEMS_PER_STICK as usize] =
-    [1.0 / 448.0; FP16_ELEMS_PER_STICK as usize];
+    [scratchy_tensors::fp8::E4M3_INV_FMAX; FP16_ELEMS_PER_STICK as usize];
 
 /// A constant's values: BORROWED from the binary when the value is known ahead
 /// of the run, OWNED while it is still computed at load.
