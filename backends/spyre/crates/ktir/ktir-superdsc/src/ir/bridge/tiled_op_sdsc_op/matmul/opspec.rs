@@ -1529,7 +1529,7 @@ mod x_batched_tests {
 
     /// ⭐ ONE NUMBERING FOR THE TRIP — at 4 experts a trip of 512 rows, the down contraction's
     /// `[4·512, 2816]` output and the elementwise op over it (the route weighting's add) hand core `c`
-    /// the same flat rows: the op states the trip's batches ([`crate::work::batch_fold`]) and both
+    /// the same flat rows: the op states the trip's batches ([`crate::work::TripBatches::fold`]) and both
     /// number their cores by one `slice_of` over `{x: 4, mb: 8}`, so its rows are `512·(c mod 4) +
     /// 64·(c / 4)` for both, not the `64·c` rows first would hand the op.
     #[test]
@@ -1557,19 +1557,71 @@ mod x_batched_tests {
             false,
             Df::Fp16,
             None,
-            crate::work::EwDivision::Batches {
-                batches: 4,
-                rows: 512,
-                chunks: runs(8),
-            },
+            crate::work::EwDivision::Batches(four_experts_a_trip()),
         )
         .expect("the trip's add builds");
-        let rows: Vec<u64> = (0..32)
-            .map(|c| (512 * (c % 4) + 64 * (c / 4)) * 128)
-            .collect();
+        let rows = four_experts_a_trips_rows();
         assert_eq!(operands(&down)[2].1, rows, "the contraction's output rows");
         for (i, (_, at)) in operands(&add).iter().enumerate() {
             assert_eq!(*at, rows, "the add's operand {i} rows");
+        }
+    }
+
+    /// The grouped trip of [`a_trips_elementwise_op_holds_its_contractions_rows`]: 4 experts of 512
+    /// rows, each expert's rows in 8 runs.
+    fn four_experts_a_trip() -> crate::work::TripBatches {
+        crate::work::TripBatches::of(crate::placement::WalkDivision::Batches {
+            batches: 4,
+            rows: 512,
+            chunks: runs(8),
+        })
+        .expect("eight runs a batch are a trip's batches")
+    }
+
+    /// Core `c`'s first row of [`four_experts_a_trip`], in bytes into a 128-byte-a-row stick-major
+    /// frame: `512·(c mod 4) + 64·(c / 4)`.
+    fn four_experts_a_trips_rows() -> Vec<u64> {
+        (0..32)
+            .map(|c| (512 * (c % 4) + 64 * (c / 4)) * 128)
+            .collect()
+    }
+
+    /// ⭐ THE TRIP'S ROW-WISE OPS HOLD ITS CONTRACTIONS' ROWS — the activation quantizer over the
+    /// trip's `[4·512, 2816]` rows: its row max
+    /// ([`crate::ir::bridge::tiled_op_sdsc_op::reduce::ReduceDivision::Batches`])
+    /// and its fp8 convert ([`crate::emit::ConvertFrame::Trip`]) hand core `c` the rows the trip's
+    /// contractions and elementwise ops hand it, so the scratchpad plan can keep every value of the
+    /// chain in that core's LX. Each operand is 128 bytes a row into its own stick-major frame: the
+    /// fp16 data a 64-lane stick, the row max one fp16 stick a row, the fp8 codes a 128-lane stick.
+    #[test]
+    fn a_trips_row_reduce_and_convert_hold_its_contractions_rows() {
+        let (r, c) = (4 * 512, 2816);
+        use crate::ir::bridge::tiled_op_sdsc_op::reduce;
+        let max = reduce::reduce_opspec_df_divided(
+            crate::superdsc_opspec::OpFunc::Max,
+            crate::extent::Extent::lit(r),
+            crate::extent::Extent::lit(c),
+            ("x", "amax"),
+            false,
+            Df::Fp16,
+            reduce::ReduceDivision::Batches(four_experts_a_trip()),
+        )
+        .expect("the trip's row max builds");
+        let quantize = crate::emit::convert_opspec(
+            crate::superdsc_opspec::OpFunc::Qfp8ch,
+            crate::extent::Extent::lit(r),
+            crate::extent::Extent::lit(c),
+            "x",
+            "codes",
+            crate::emit::ConvertFrame::Trip(four_experts_a_trip()),
+        )
+        .expect("the trip's fp8 convert builds");
+        let rows = four_experts_a_trips_rows();
+        for (name, op) in [("row max", &max), ("fp8 convert", &quantize)] {
+            assert_eq!(op.iter.cores_used().get(), 32, "the {name}'s cores");
+            for (i, (_, at)) in operands(op).iter().enumerate() {
+                assert_eq!(*at, rows, "the {name}'s operand {i} rows");
+            }
         }
     }
 

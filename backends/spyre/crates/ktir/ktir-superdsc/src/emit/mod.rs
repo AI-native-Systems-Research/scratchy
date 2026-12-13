@@ -4933,26 +4933,40 @@ pub(crate) fn convert_stick_df(op: OpFunc) -> Df {
     }
 }
 
+/// The frame a convert's operands are stated in ([`convert_opspec`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConvertFrame {
+    /// Its own `[rows, cols]` tensors, rows first.
+    Own,
+    /// At least one side is a row band of a taller parent ([`assemble_convert_band`]): a
+    /// non-narrowing convert presents rank-2 stick-major even at `rows == 1`, a narrowing one
+    /// extends its RowBlocked arrangement to the band, and every banded side states its `mb` pitch
+    /// (the parent's rows) so the walk strides at the parent's pitch.
+    Banded,
+    /// ⭐ A grouped trip's batches ([`crate::work::TripBatches`]): a stick-major convert over the
+    /// trip's batches states them ([`crate::work::TripBatches::fold_dims`]) and splits as the
+    /// trip's contractions and elementwise ops do, each side in the trip's `[x, mb, out]` frame at
+    /// its own format — so a core converts the rows it holds of the trip's every other value.
+    Trip(crate::work::TripBatches),
+}
+
 /// A dtype-convert's opspec: both operands keep their stick on `out`, addressed RowBlocked
-/// at rows>1 — the rank-3 `[mb,out,1]` staging every residual-style consumer reads.
-///
-/// `banded` says at least one side is a row band of a taller parent ([`assemble_convert_band`]): a
-/// non-narrowing convert presents rank-2 stick-major even at `rows == 1`, a narrowing one extends
-/// its RowBlocked arrangement to the band, and every banded side states its `mb` pitch (the
-/// parent's rows) so the walk strides at the parent's pitch.
+/// at rows>1 — the rank-3 `[mb,out,1]` staging every residual-style consumer reads — in the frame
+/// its door states ([`ConvertFrame`]).
 ///
 /// (The FLAT per-operand arrangement — BOTH operands stick `mb`, the DDL-equality form the
 /// deleted per-expert index-table chain needed — is gone with that chain; the probe record
 /// for its two DDL laws survives in this file's history.)
-fn convert_opspec(
+pub(crate) fn convert_opspec(
     op: OpFunc,
     // The convert's rows and columns, each with the dim it is the value of.
     rows_e: crate::extent::Extent,
     cols_e: crate::extent::Extent,
     in_name: &str,
     o_name: &str,
-    banded: bool,
+    frame: ConvertFrame,
 ) -> Result<OpSpec, String> {
+    let banded = frame == ConvertFrame::Banded;
     let (in_df, out_df) = convert_dtypes(op);
     // A dtype-CONVERT touches BOTH its input and output dataspaces per core, so the stick-axis split
     // must keep each core's slab a whole stick of the WIDER of the two formats (max elems/stick):
@@ -4994,9 +5008,6 @@ fn convert_opspec(
             df: Df::Fp16,
         },
     ];
-    let plan = WorkPlan::divide(&dims, crate::device_gen::whole(), distribute_cores)?;
-    let device_dims = plan.iter_syms(["mb", "out", "y"]);
-    let device_dims_r2 = plan.iter_syms(["mb", "out"]);
     // ── STICK-MAJOR (SCRATCHY_SUPERDSC_STICKMAJOR) ── the SAME m>1 seam as the residual pointwise/matmul:
     // at rows>1 the qfp8ch INPUT (the clamp `cl`) is written STICK-MAJOR (residual pointwise, rank-2) and
     // the OUTPUT `afp8` is read STICK-MAJOR by matmulfp8 (rank-2 fp8 activation), so present the convert
@@ -5018,9 +5029,23 @@ fn convert_opspec(
     // residual's.
     let is_narrowing_convert = is_fp32_convert || matches!(op, OpFunc::Fp32ToInt32);
     let stickmajor = (rows > 1 || banded) && !is_narrowing_convert;
+    let trip = match frame {
+        ConvertFrame::Trip(t) if stickmajor => t.fold_dims(&dims).map(|folded| (t, folded)),
+        ConvertFrame::Trip(_) | ConvertFrame::Own | ConvertFrame::Banded => None,
+    };
+    let plan = match &trip {
+        Some((t, folded)) => {
+            WorkPlan::divide(folded, crate::device_gen::whole(), |d, max_cores| {
+                t.split(d, max_cores)
+            })?
+        }
+        None => WorkPlan::divide(&dims, crate::device_gen::whole(), distribute_cores)?,
+    };
     let time_tile = plan
         .time_tile_for_lx(|p, opt| pointwise_lx_resident(p, 2, opt, Df::Fp16), "out")
         .map_err(|e| e.0)?;
+    let device_dims = plan.iter_syms(["mb", "out", "y"]);
+    let device_dims_r2 = plan.iter_syms(["mb", "out"]);
     // The fp32 convert (rank-3) must ADDRESS RowBlocked so it reads/writes the RowBlocked residual byte-for-
     // byte (a rank-3 flat read row-mixes). Force the per-tensor ElementArrangement on BOTH operands (the fp16
     // side reads RowBlocked x; the fp32 side writes RowBlocked x32). Only for multi-row fp32 converts.
@@ -5030,6 +5055,18 @@ fn convert_opspec(
         // for the fp32 residual seam (`rb` below).
         let stick = "out";
         let rb_arg = rb;
+        // The trip's frame: each side `[x, mb, out]` over the flat rows, at its own format.
+        if trip.is_some() {
+            return crate::ir::bridge::tiled_op_sdsc_op::pointwise::trip_batches_arg(
+                is_input,
+                name,
+                role,
+                [Scale::Active; 3],
+                &plan,
+                df,
+            )
+            .map(AnyTensorArg::R3);
+        }
         if stickmajor {
             Ok(AnyTensorArg::R2(
                 TensorArg::<2>::new(
@@ -5123,7 +5160,9 @@ pub fn assemble_convert<T: crate::collective::Tp>(
         cols_e,
         in_.name(),
         o.name(),
-        false,
+        layout
+            .and_then(BundleLayout::trip_batches)
+            .map_or(ConvertFrame::Own, ConvertFrame::Trip),
     )
     .map_err(|e| {
         crate::superdsc_error::SuperDscError(format!("assemble_convert {op_name}: {e}"))
@@ -5192,7 +5231,7 @@ pub fn assemble_convert_col<T: crate::collective::Tp>(
         crate::extent::Extent::lit(cols),
         in_.name(),
         o.name(),
-        false,
+        ConvertFrame::Own,
     )
     .map_err(|e| {
         crate::superdsc_error::SuperDscError(format!("assemble_convert_col {op_name}: {e}"))
@@ -5289,7 +5328,11 @@ pub fn assemble_convert_band<T: crate::collective::Tp>(
         crate::extent::Extent::lit(cols),
         in_.name(),
         o.name(),
-        banded,
+        if banded {
+            ConvertFrame::Banded
+        } else {
+            ConvertFrame::Own
+        },
     )
     .map_err(|e| {
         crate::superdsc_error::SuperDscError(format!("assemble_convert_band {op_name}: {e}"))
@@ -8344,7 +8387,7 @@ mod fp32toint32_convert_law {
             crate::extent::Extent::lit(64),
             "rt_topk",
             "moe_idx",
-            false,
+            ConvertFrame::Own,
         )
         .expect("the convert emits")
     }
@@ -8444,7 +8487,7 @@ mod fp32toint32_convert_law {
             crate::extent::Extent::lit(128),
             "a",
             "b",
-            false,
+            ConvertFrame::Own,
         )
         .expect("emits");
         let out = out_arg(&o);

@@ -4040,7 +4040,7 @@ fn elementwise_by_source_row<T: crate::collective::Tp>(
     let trip_batches = layout.is_some_and(|l| {
         matches!(
             l.ew_law(true, false),
-            crate::work::EwDivision::Batches { batches, rows: r, .. } if batches == mb && r == y
+            crate::work::EwDivision::Batches(t) if t.batches() == mb && t.rows() == y
         )
     });
     if trip_batches
@@ -4495,7 +4495,7 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     let trip_batches = layout.is_some_and(|l| {
         matches!(
             l.ew_law(true, false),
-            crate::work::EwDivision::Batches { batches, rows, .. } if batches == y && rows == mb
+            crate::work::EwDivision::Batches(t) if t.batches() == y && t.rows() == mb
         )
     });
     // Each operand's spray, `None` for a dense one, when every operand takes the batched frame.

@@ -637,32 +637,92 @@ pub enum EwDivision {
     /// statement: the op takes it only while its program is lowered under a plan that takes the
     /// offers ([`crate::placement::BundleLayout::ew_writer`]), and the law's division otherwise.
     Writer(WriterSplit),
-    /// ⭐ A GROUPED TRIP'S DIVISION — the scratchpad plan's [`crate::placement::WalkDivision::Batches`]
-    /// past one run a batch: an op over the trip's `batches` batches of `rows` rows states them
-    /// ([`batch_fold`]), split by batch and each batch's rows into `chunks` runs ([`batch_rows`]),
-    /// numbered as the walk's batched contractions number them
-    /// ([`crate::work_split::WorkSplit::slice_of`] over the same `{x, mb}`), so a core holds the same
-    /// rows of every value of the trip.
-    Batches {
-        batches: u32,
-        rows: u32,
-        chunks: NonZeroU32,
-    },
+    /// ⭐ A GROUPED TRIP'S DIVISION ([`TripBatches`]): an op over the trip's batches states them
+    /// ([`TripBatches::fold`]) and splits as the trip's batched contractions do
+    /// ([`TripBatches::split`]).
+    Batches(TripBatches),
 }
 
-/// ⭐ AN OP'S ROWS STATED AS A TRIP'S BATCHES — `tile_op`'s `mb` rows restated as `batches` batches
+/// ⭐ A GROUPED TRIP'S BATCHES — the scratchpad plan's [`crate::placement::WalkDivision::Batches`]
+/// past one run a batch ([`TripBatches::of`], its one mint): `batches`
+/// batches of `rows` rows, each batch's rows in `chunks` runs. Every row-wise op of the trip — an
+/// elementwise op ([`EwDivision::Batches`]), a row reduce
+/// ([`crate::ir::bridge::tiled_op_sdsc_op::reduce::ReduceDivision::Batches`]), a convert — over the
+/// trip's batches states them ([`Self::fold`]) and splits by [`Self::split`], numbered as the walk's
+/// batched contractions number their cores ([`crate::work_split::WorkSplit::slice_of`] over the same
+/// `{x, mb}`), so a core holds the same rows of every value of the trip and the scratchpad plan can
+/// keep each in that core's LX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TripBatches {
+    batches: u32,
+    rows: u32,
+    chunks: NonZeroU32,
+}
+
+impl TripBatches {
+    /// The trip's batches of a scratchpad plan's division: a [`crate::placement::WalkDivision::Batches`]
+    /// whose batches split into more than one run; `None` for any other division.
+    pub const fn of(d: crate::placement::WalkDivision) -> Option<Self> {
+        match d {
+            crate::placement::WalkDivision::Batches {
+                batches,
+                rows,
+                chunks,
+            } if chunks.get() > 1 => Some(Self {
+                batches,
+                rows,
+                chunks,
+            }),
+            crate::placement::WalkDivision::Batches { .. }
+            | crate::placement::WalkDivision::HeadsInner { .. } => None,
+        }
+    }
+
+    /// The trip's batches.
+    pub const fn batches(self) -> u32 {
+        self.batches
+    }
+
+    /// Each batch's rows.
+    pub const fn rows(self) -> u32 {
+        self.rows
+    }
+
+    /// The op's rows restated as the trip's batches ([`batch_fold`]); `None` where its rows are not
+    /// the trip's batches.
+    pub fn fold(
+        self,
+        tile_op: &crate::ir::island::tile_op::TileOp,
+    ) -> Option<crate::ir::island::tile_op::TileOp> {
+        self.fold_dims(tile_op.dims.as_slice())
+            .map(|dims| crate::ir::island::tile_op::TileOp {
+                dims: crate::superdsc_opspec::OpDims::of(&dims),
+                ..*tile_op
+            })
+    }
+
+    /// An op's iteration dims restated as the trip's batches ([`batch_fold`]) — [`Self::fold`] for
+    /// an op that divides its own dims (a convert); `None` where its rows are not the trip's
+    /// batches.
+    pub fn fold_dims(self, dims: &[ItDim]) -> Option<Vec<ItDim>> {
+        batch_fold(self.batches, self.rows, dims)
+    }
+
+    /// The split an op of the trip takes ([`batch_rows`]): the trip's batch split over an op stating
+    /// the batches, the same count of row groups over any other.
+    pub const fn split(self, dims: &[ItDim], max_cores: u32) -> Splits {
+        batch_rows(dims, max_cores, self.batches, self.rows, self.chunks)
+    }
+}
+
+/// ⭐ AN OP'S ROWS STATED AS A TRIP'S BATCHES — the op's `mb` rows restated as `batches` batches
 /// of `rows` rows, `x` ahead of `mb`: the `[x, mb]` frame a batched contraction iterates over the
 /// flat `[b·m, stick]` value a walk's rank-3 values live in
 /// ([`crate::superdsc_opspec::ViewFrame::FoldedRows`]), stated by an elementwise op over the same
 /// bytes so that one [`crate::work_split::WorkSplit::slice_of`] numbers both ops' cores. `None` where
 /// its rows are not the trip's batches: `mb` other than `batches · rows`, or an op that already states
 /// an `x` or a `y` past one (its rows are not one flat run of rows).
-pub fn batch_fold(
-    batches: u32,
-    rows: u32,
-    tile_op: &crate::ir::island::tile_op::TileOp,
-) -> Option<crate::ir::island::tile_op::TileOp> {
-    let dims = tile_op.dims.as_slice();
+fn batch_fold(batches: u32, rows: u32, dims: &[ItDim]) -> Option<Vec<ItDim>> {
     if dims
         .iter()
         .any(|d| d.dim == Dim::X || (d.dim == Dim::Y && d.size.get() > 1))
@@ -691,10 +751,7 @@ pub fn batch_fold(
             folded.push(*d);
         }
     }
-    Some(crate::ir::island::tile_op::TileOp {
-        dims: crate::superdsc_opspec::OpDims::of(&folded),
-        ..*tile_op
-    })
+    Some(folded)
 }
 
 /// ⭐ A GROUPED TRIP'S SPLIT — the one law every op of the trip divides by: `x` by batch, as many
@@ -714,10 +771,10 @@ pub const fn batch_row_runs(batches: u32, max_cores: u32) -> Option<NonZeroU32> 
     NonZeroU32::new(max_cores / core_split(batches, max_cores))
 }
 
-/// [`EwDivision::Batches`]: an op stating the trip's batches ([`batch_fold`]) splits by
+/// [`EwDivision::Batches`]: an op stating the trip's batches ([`TripBatches::fold`]) splits by
 /// [`batch_splits`]; an op whose rows are not the trip's batches divides into the same count of row
 /// groups ([`row_groups`]).
-pub const fn batch_rows(
+const fn batch_rows(
     dims: &[ItDim],
     max_cores: u32,
     batches: u32,
@@ -823,7 +880,7 @@ impl EwDivision {
             | EwDivision::RowsFirst
             | EwDivision::SticksFirst
             | EwDivision::Writer(_) => CoreBudget::for_bytes(op.operand_bytes()),
-            EwDivision::Groups(_) | EwDivision::Batches { .. } => CoreBudget::whole(),
+            EwDivision::Groups(_) | EwDivision::Batches(_) => CoreBudget::whole(),
         }
     }
 
@@ -860,11 +917,7 @@ impl EwDivision {
             EwDivision::SticksFirst => distribute_cores_sticks_first(dims, max_cores),
             EwDivision::Groups(n) => row_groups(dims, max_cores, n),
             EwDivision::Writer(w) => w.splits(),
-            EwDivision::Batches {
-                batches,
-                rows,
-                chunks,
-            } => batch_rows(dims, max_cores, batches, rows, chunks),
+            EwDivision::Batches(t) => t.split(dims, max_cores),
         }
     }
 }

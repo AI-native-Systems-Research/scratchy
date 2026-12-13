@@ -1479,7 +1479,7 @@ enum FramedTile<'a> {
 }
 
 impl<'a> FramedTile<'a> {
-    /// ⭐ AN OP OVER A GROUPED TRIP'S BATCHES STATES THEM ([`crate::work::batch_fold`]) — the one
+    /// ⭐ AN OP OVER A GROUPED TRIP'S BATCHES STATES THEM ([`crate::work::TripBatches::fold`]) — the one
     /// choice both pointwise builders make: a `whole` op (stick-major, every operand its whole
     /// tensor) under the trip's division ([`EwDivision::Batches`]) whose rows are the trip's batches
     /// iterates `[x, mb]` over the flat rows the trip's contractions write in their folded frame, so
@@ -1487,9 +1487,7 @@ impl<'a> FramedTile<'a> {
     /// trip. Any other op keeps its own tile.
     fn of(division: EwDivision, whole: bool, tile_op: &'a TileOp) -> Self {
         let folded = match division {
-            EwDivision::Batches { batches, rows, .. } if whole => {
-                crate::work::batch_fold(batches, rows, tile_op)
-            }
+            EwDivision::Batches(t) if whole => t.fold(tile_op),
             _ => None,
         };
         folded.map_or(FramedTile::Own(tile_op), FramedTile::TripBatches)
@@ -1517,32 +1515,34 @@ impl<'a> FramedTile<'a> {
 
 /// A trip-batched op's operand ([`RowsFrame::TripBatches`]), as the batched contraction states its
 /// activation and output: `[x, mb, out]` over the flat rows, to dxp innermost-first, each at its
-/// scale over the batches, the rows and the stick (`EwOperand::scale_batched`).
-fn trip_batches_arg(
+/// scale over the batches, the rows and the stick (`EwOperand::scale_batched`). Every op over a
+/// grouped trip's batches — elementwise, reduce ([`super::reduce::ReduceDivision::Batches`]),
+/// convert — states its operands by this one frame, each in its op's role (a convert's two sides
+/// are two dataspaces).
+pub(crate) fn trip_batches_arg(
     is_input: bool,
     name: &str,
+    role: Role,
     scale: [Scale; 3],
     plan: &crate::superdsc_opspec::WorkPlan,
     df: Df,
-) -> Result<AnyTensorArg, String> {
-    Ok(AnyTensorArg::R3(
-        TensorArg::<3>::new(
-            is_input,
-            name.to_string(),
-            Role::Output,
-            scale,
-            plan.iter_syms(["x", "mb", "out"]),
-            ["x", "mb", "out"],
-            "out",
-            Allocation::Hbm,
-        )
-        .map_err(|e| e.0)?
-        .with_df(df)
-        .map_err(|e| e.0)?
-        .with_frame(crate::superdsc_opspec::ViewFrame::FoldedRows)
-        .with_device_order(["mb", "x", "out"])
-        .map_err(|e| e.0)?,
-    ))
+) -> Result<TensorArg<3>, String> {
+    TensorArg::<3>::new(
+        is_input,
+        name.to_string(),
+        role,
+        scale,
+        plan.iter_syms(["x", "mb", "out"]),
+        ["x", "mb", "out"],
+        "out",
+        Allocation::Hbm,
+    )
+    .map_err(|e| e.0)?
+    .with_df(df)
+    .map_err(|e| e.0)?
+    .with_frame(crate::superdsc_opspec::ViewFrame::FoldedRows)
+    .with_device_order(["mb", "x", "out"])
+    .map_err(|e| e.0)
 }
 
 /// The OUTPUT arg's own view — ONE value because it is one fact: where the output's window
@@ -1631,7 +1631,15 @@ where
     // `dst_off` for why the gathered source must not take one) and `out_offset` for the output.
     let mk = |is_input: bool, name: &str, off: u32| -> Result<AnyTensorArg, String> {
         if frame == RowsFrame::TripBatches {
-            return trip_batches_arg(is_input, name, [Scale::Active; 3], &plan, tile_op.df);
+            return trip_batches_arg(
+                is_input,
+                name,
+                Role::Output,
+                [Scale::Active; 3],
+                &plan,
+                tile_op.df,
+            )
+            .map(AnyTensorArg::R3);
         }
         if stickmajor {
             Ok(AnyTensorArg::R2(
@@ -1997,7 +2005,8 @@ pub fn pointwise_broadcast_opspec_from_tile(
               dev_rows: Option<u32>|
      -> Result<AnyTensorArg, String> {
         if frame == RowsFrame::TripBatches {
-            return trip_batches_arg(is_input, name, scale, &plan, df);
+            return trip_batches_arg(is_input, name, Role::Output, scale, &plan, df)
+                .map(AnyTensorArg::R3);
         }
         if stickmajor {
             let t = TensorArg::<2>::new(

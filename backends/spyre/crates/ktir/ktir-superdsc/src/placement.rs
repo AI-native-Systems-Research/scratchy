@@ -1729,16 +1729,10 @@ impl BundleLayout {
     /// contractions do — else the law's own resolution.
     pub fn ew_law(&self, stick_major: bool, core_local: bool) -> crate::work::EwDivision {
         match self.lx_division.get() {
-            Some(WalkDivision::Batches {
-                batches,
-                rows,
-                chunks,
-            }) if chunks.get() > 1 => crate::work::EwDivision::Batches {
-                batches,
-                rows,
-                chunks,
-            },
-            Some(d) => crate::work::EwDivision::Groups(d.row_groups()),
+            Some(d) => crate::work::TripBatches::of(d).map_or(
+                crate::work::EwDivision::Groups(d.row_groups()),
+                crate::work::EwDivision::Batches,
+            ),
             None => crate::work::EwDivision::Law.resolve(stick_major, core_local),
         }
     }
@@ -1759,13 +1753,25 @@ impl BundleLayout {
         }
     }
 
-    /// The division a row-wise reduce takes: the scratchpad plan's row groups while it is in force,
-    /// else rows first.
+    /// The division a row-wise reduce takes: the scratchpad plan's row groups while it is in force —
+    /// its batches, where the plan divides a grouped trip's batches into row runs, as an elementwise
+    /// op's ([`Self::ew_law`]) — else rows first.
     pub fn reduce_rows(&self) -> crate::ir::bridge::tiled_op_sdsc_op::reduce::ReduceDivision {
         use crate::ir::bridge::tiled_op_sdsc_op::reduce::ReduceDivision;
         self.lx_division.get().map_or(ReduceDivision::Rows, |d| {
-            ReduceDivision::Groups(d.row_groups())
+            crate::work::TripBatches::of(d).map_or(
+                ReduceDivision::Groups(d.row_groups()),
+                ReduceDivision::Batches,
+            )
         })
+    }
+
+    /// The grouped trip's batches while the scratchpad plan divides them into row runs
+    /// ([`crate::work::TripBatches::of`]) — the division a convert over them takes; `None` otherwise.
+    pub fn trip_batches(&self) -> Option<crate::work::TripBatches> {
+        self.lx_division
+            .get()
+            .and_then(crate::work::TripBatches::of)
     }
 
     /// Log one op's touch of one tensor while the planner's probe runs; a no-op otherwise.

@@ -316,7 +316,8 @@ pub fn reduce_opspec_df(
 }
 
 /// [`reduce_opspec_df`] under a STATED row division: [`ReduceDivision::Rows`] is it byte for byte, and
-/// [`ReduceDivision::Groups`] is the scratchpad plan's ([`assemble_reduce_seeded`]).
+/// [`ReduceDivision::Groups`] and [`ReduceDivision::Batches`] are the scratchpad plan's
+/// ([`assemble_reduce_seeded`]).
 pub fn reduce_opspec_df_divided(
     op: OpFunc,
     // The reduce's rows and its reduced width, each with the dim it is the value of.
@@ -338,10 +339,25 @@ pub fn reduce_opspec_df_divided(
     // build Err here, not a descriptor that silently folds its padding into the result.
     let coordinate_mask = reduce_coordinate_mask(op, cols, stick_elems, df, accum_name)?;
     let tile_op = TileOp::new(kind, &dims, df);
+    let stickmajor = !head_major && rows > 1 && cols > Fp16::ELEMS_PER_STICK;
+    // A stick-major reduce over a grouped trip's batches states them, as the trip's elementwise ops
+    // do (`FramedTile::of`); any other keeps its own tile.
+    let trip = match division {
+        ReduceDivision::Batches(t) if stickmajor => t.fold(&tile_op),
+        ReduceDivision::Batches(_)
+        | ReduceDivision::Rows
+        | ReduceDivision::ReducedAxis
+        | ReduceDivision::Groups(_) => None,
+    };
     let tiled = match division {
         ReduceDivision::Groups(n) => tile_op.tile(
             crate::device_gen::whole(),
             |dims, max_cores| crate::work::row_groups(dims, max_cores, n),
+            "out",
+        ),
+        ReduceDivision::Batches(t) => trip.as_ref().unwrap_or(&tile_op).tile(
+            crate::device_gen::whole(),
+            |dims, max_cores| t.split(dims, max_cores),
             "out",
         ),
         ReduceDivision::Rows => tile_op.tile(crate::device_gen::whole(), distribute_cores, "out"),
@@ -354,6 +370,12 @@ pub fn reduce_opspec_df_divided(
     }
     .map_err(|e| e.0)?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
+    // The trip's frame: data and accum `[x, mb, out]` over the flat rows, the accum its one reduced
+    // stick a row — one rank, so they share the op's one `primaryDsInfo`.
+    let trip_arg = |is_input: bool, name: &str, scale: [Scale; 3]| {
+        super::pointwise::trip_batches_arg(is_input, name, Role::Output, scale, &plan, df)
+            .map(|t| AnyTensorArg::R3(t.with_row_blocked(matches!(df, Df::Fp32))))
+    };
     let device_dims = plan.iter_syms(["mb", "out", "y"]);
     // ── STICK-MAJOR RESIDUAL ── flip ONLY the DATA input to rank-2
     // stick-major [mb,out] so it matches a stick-major pointwise producer (e.g. rmsnorm's x²); at
@@ -364,11 +386,12 @@ pub fn reduce_opspec_df_divided(
     // `layoutDimOrder_` entirely (not just size-1s it), which a real pod dxp_standalone crash
     // (`vector::_M_range_check`) confirmed breaks dxp's own dim-handling for a `cols<=64` op (the
     // attention softmax sum reduces, `attn_dp`/`attn_dn`, at prefill). Restricting to `cols > 64`
-    // keeps the real fix for wide reduces intact.
-    let stickmajor = !head_major && rows > 1 && cols > Fp16::ELEMS_PER_STICK;
+    // keeps the real fix for wide reduces intact (`stickmajor`, above).
     let device_dims_r2 = plan.iter_syms(["mb", "out"]);
 
-    let data = if stickmajor {
+    let data = if trip.is_some() {
+        trip_arg(true, data_name, [Scale::Active; 3])?
+    } else if stickmajor {
         AnyTensorArg::R2(
             TensorArg::<2>::new(
                 true,
@@ -409,7 +432,13 @@ pub fn reduce_opspec_df_divided(
     // (`vector::_M_range_check __n=18446744073709551615 >= size 3`, dxp out_of_range = a BUILD failure).
     // So in the stick-major path the accum is ALSO rank-2 `[mb,out]` (out = RedStick, the reduced single
     // stick); the rank-3 `[mb,out,y]` form stays only for the head-major (per-head attn) reduce.
-    let accum = if stickmajor {
+    let accum = if trip.is_some() {
+        trip_arg(
+            false,
+            accum_name,
+            [Scale::Active, Scale::Active, Scale::RedStick],
+        )?
+    } else if stickmajor {
         AnyTensorArg::R2(
             TensorArg::<2>::new(
                 false,
@@ -652,6 +681,11 @@ pub enum ReduceDivision {
     /// ⭐ `n` ROW GROUPS, one a core ([`crate::work::row_groups`]) — the scratchpad plan's division for
     /// a walk whose ops divide as its batched contractions do ([`crate::work::EwDivision::Groups`]).
     Groups(u32),
+    /// ⭐ A GROUPED TRIP'S BATCHES ([`crate::work::TripBatches`]): a reduce along the rows of the
+    /// trip's batches states them ([`crate::work::TripBatches::fold`]) and splits as the trip's
+    /// batched contractions and elementwise ops do ([`crate::work::EwDivision::Batches`]), so each
+    /// core reduces the rows it holds of the trip's every other value.
+    Batches(crate::work::TripBatches),
 }
 
 /// ⭐ THE EXTENT A SEEDED REDUCE'S SCALING CONST DIVIDES BY (mean/exx2's 1/N): the reduce's
@@ -774,6 +808,13 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
         ReduceDivision::Groups(n) => tile_op.tile(
             crate::device_gen::whole(),
             |dims, max_cores| crate::work::row_groups(dims, max_cores, n),
+            "out",
+        ),
+        // A windowed reduce states its rows in its own frame: the trip's row groups
+        // ([`crate::work::TripBatches::split`] over rows that are not the batches).
+        ReduceDivision::Batches(t) => tile_op.tile(
+            crate::device_gen::whole(),
+            |dims, max_cores| t.split(dims, max_cores),
             "out",
         ),
         ReduceDivision::ReducedAxis => {
