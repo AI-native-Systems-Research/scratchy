@@ -1238,9 +1238,12 @@ PY
 # Which of the kinds named (mla, sinks) the model has, one a line, as oMLX tells them: mla
 # when its config.json sets kv_lora_rank, sinks when a weight is named as oMLX's sink check
 # looks for. The config and weight index are fetched if not cached yet, and a model whose
-# config or weight names cannot be read fails the call, which stops the run.
+# config or weight names cannot be read fails the call, which stops the run. It runs under the
+# python oMLX's launcher names, which has huggingface_hub (an oMLX dependency) whatever venv is
+# active.
 model_kv_kinds() { # hf id, kind...
-    python3 - "$@" <<'PY'
+    local -a py; read -r -a py <<<"$(head -1 "${OMLX_BIN}" | sed 's/^#!//')"
+    "${py[@]}" - "$@" <<'PY'
 import json, os, struct, sys
 repo, kinds = sys.argv[1], sys.argv[2:]
 try:
