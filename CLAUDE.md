@@ -161,8 +161,8 @@ CI-scale cost, not a regression.
 
 The **purity** job runs the purity skill's rules as rustc lints (`lints/scratchy-purity`, by
 dylint): `scripts/purity.sh --scope all` runs every scope this host builds, and `--file <path>`
-the package that owns one file. The Claude Code hooks in `.claude/settings.json` run it at every
-edit. A finding is the verdict: fix the code, never opt the site out.
+the package that owns one file, for a check while iterating. A finding is the verdict: fix the
+code, never opt the site out.
 
 Reproduce the **x86_64** linux-workspace gate in a container (Apple Silicon
 runs it amd64-emulated — slow but faithful; a native aarch64 run is faster but

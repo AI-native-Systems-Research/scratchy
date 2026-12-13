@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The purity lints (lints/scratchy-purity, the purity skill's rules as rustc lints), run by dylint.
-# CI, the Claude Code hooks and hand runs all call this one runner.
+# CI and hand runs both call this one runner.
 #
 #     scripts/purity.sh                   every scope this host builds (--scope all)
 #     scripts/purity.sh --scope <scope>   root | metal | spyre | spyre-hw | all
@@ -25,7 +25,7 @@ SPYRE_FEATURES=scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-mod
 # The card workspace's own alias for the models crate; it panics at build time with zero models.
 SPYRE_HW_FEATURES=model/granite-3.1-8b-instruct,snt1p0
 METAL_FEATURES=scratchy-models/qwen3-0.6b,scratchy-models/mtp,scratchy-target-metal-models/vision
-# One file at a time (the edit hook) checks with the smallest model, as CLAUDE.md asks when iterating.
+# One file at a time checks with the smallest model, as CLAUDE.md asks when iterating.
 FILE_FEATURES=scratchy-models/smollm2-135m
 
 say() { echo "scratchy-purity: $*" >&2; }
