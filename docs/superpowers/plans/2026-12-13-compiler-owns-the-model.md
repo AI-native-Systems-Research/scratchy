@@ -1,0 +1,231 @@
+# The compiler owns the model: plan
+
+Spec: [`../specs/2026-12-13-compiler-owns-the-model.md`](../specs/2026-12-13-compiler-owns-the-model.md).
+Baseline: main `05d1a4e933`.
+
+Each step is one PR off current main. Nothing is stacked. A step starts only after the steps it
+depends on have merged.
+
+## How every step runs
+
+1. A worktree off current main. I write every line.
+2. Self-audit with `scratchy-purity-audit`; fix every finding before pushing.
+3. Push to `origin`. Post the step's gate commands on the pod issue (`🟦 TO POD`). The pod only
+   builds and runs; it pastes the output (`🟩 FROM POD`). It writes no code.
+4. Open the PR with every evidence row filled. A pending row means the PR isn't ready.
+5. An independent audit, by a fresh agent given the diff and this plan but not my conclusions. Each
+   finding is fixed or disproved; none is relabelled as a follow-up. The audit checks the code
+   against this plan and the purity rules, and adds no new scope.
+6. The user merges.
+
+While one PR is in audit, I code the next step that doesn't touch its files. A step that turns out
+wrong is corrected here, in a dated "Correction" section, and isn't silently changed.
+
+## Gates
+
+### The gate builds
+
+Gate stems, one per kind of weight or state:
+
+| Stem | Covers |
+|---|---|
+| `smollm2-135m` | dense KV |
+| `gemma-3-12b-it-parity-tiny` | sliding window |
+| `glm-4.7-flash-parity-tiny` | MLA + MoE |
+| `qwen3.5-0.8b-parity-tiny` | GDN hybrid |
+| `nemotron-3-nano-30b-a3b-mamba-parity-tiny` | Mamba hybrid |
+| `modernbert-base-1-layer-parity-tiny` | no KV read |
+| `qwen3.8-27b-dflash2` | draft rings |
+| `qwen2.5-vl-3b-instruct-parity-tiny` | vision |
+
+The builds over them:
+- **G1:** every gate stem, dense.
+- **G2:** `quant/mlx-affine-b4-g64-qembed` over `smollm2-135m`, `qwen3.5-0.8b-parity-tiny` and
+  `glm-4.7-flash-parity-tiny`.
+- **G3:** `quant/fp8-dynamic-per-tensor` over `smollm2-135m`.
+- **Phase 3 only:** each family step adds the builds of its own presets.
+
+### Which gate applies to which kind of step
+
+| Kind | Evidence rows |
+|---|---|
+| **Moves only** | `git diff --color-moved=dimmed-zebra main...` shows only moved lines; `OUT_DIR` identical (below) for G1–G3 on both targets; CI green |
+| **Same behavior** | `OUT_DIR` identical for G1–G3 on both targets, or the exact emitted lines that change, listed and explained (a facts constant changing form), and nothing else; Metal `tape_hashes` passes unchanged; CI green |
+| **Generated loading** (phase 3) | Every loaded weight buffer's hash equals main's (step 0.2's test) for the family's gate models; `scr chat --temperature 0` output identical to main's; `startup` no slower, ABBA (main, PR, PR, main); rustc instruction counts vs main for the models crate; CI green |
+| **Crate split** | Cold build of the models crate, instruction count per rustc vs main, each side in a fresh target dir; no regression without the user's acceptance of the number |
+
+### `OUT_DIR` identity
+
+One `CARGO_TARGET_DIR` per tree. Each tree is touched after its sync, because `oc rsync` keeps
+mtimes and a shared target dir can keep another tree's crate.
+
+1. Build main and the branch with the same features.
+2. For each crate named `scratchy-target-<t>-*` that has a build script, `diff -r` main's
+   `build/<crate>-*/out` against the branch's.
+   - Spyre: from `backends/spyre`, `cargo build -p scratchy-target-spyre-models --features
+     scratchy-models/<stems>,scratchy-target-spyre-models/snt1p0[,scratchy-quantizations/<preset>]`.
+     This compares the models crate and the tape and tape-shard crates.
+   - Metal: from `backends/metal`, `cargo build -p scratchy-target-metal-models --features
+     scratchy-models/<stems>[,scratchy-quantizations/<preset>]`.
+
+These are plain cargo and diff commands posted to the pod, not an out-of-tree script (P12).
+
+## Decisions only the user makes
+
+- **D1: where the Metal gates run.** Metal needs macOS, and there are no cargo runs on the laptop.
+  The options:
+  - this Mac, in windows the user schedules;
+  - another Mac build host;
+  - widening the CI scope of `backends/metal/crates/models/tape_hashes.txt`, which today pins
+    `smollm2-135m` only.
+
+  **This blocks every step's Metal rows, including phase 1.**
+- **D2: step 2.4 changes the shared scheduler.** It starts only on an explicit go-ahead.
+- **D3: step 1.3 extracts crates.** It shows its build-time number before merge.
+- **D4: phase 3 deletes the hand-written loaders on both backends.** The user OKs the family order
+  below before 3.1 starts.
+
+## Phase 0: groundwork
+
+**0.1 This spec and plan.** Merged as a docs PR. The map issue and the pod issue reference it.
+
+**0.2 The weight-hash test.**
+- An in-tree `#[ignore]` test in each target's models crate. It loads a cached checkpoint through
+  the normal loader and prints one `<weight>  <sha256 of its device bytes>` line per loaded weight,
+  sorted.
+- It lands on main first, so main can produce the baseline the phase-3 gate compares against.
+- It's a measuring instrument, not a golden. Nothing pins its output.
+- Kind: new test, no behavior change. Gate: CI green; its output on main for `smollm2-135m` pasted.
+
+**0.3 The pod's gate scope.** Build main at G1–G3 for Spyre. Any gate stem the Spyre models crate
+doesn't compile on main is listed here as Metal-only, with the reason the build gives. Kind:
+measurement only.
+
+## Phase 1: boundaries
+
+**1.1 Split `codegen.rs` into modules.** Kind: moves only.
+- Becomes `crates/compiler/macros/src/codegen/` with:
+  - `weights/`, from lines 50–7310:
+    - `prefix.rs` (50–205)
+    - `field_load.rs` (206–1990)
+    - `fingerprint.rs` (2061–3078)
+    - `weights_struct.rs` (3079–4211)
+    - `dims.rs` (4212–4747)
+    - `accessors.rs` (4750–7310)
+  - `graph.rs` (7311–7520)
+  - `facts.rs` (7521–8700, plus `rms_norm_eps` and `norm_weight_runtime_offset` from 1991–2060)
+  - `emit.rs` (8703–8907)
+  - Tests (8942–11273) move beside the modules they test.
+- `pub(crate)` stays as it is. Nothing is renamed.
+
+**1.2 Module dependency direction.** Kind: moves only.
+- `weights`, `graph` and `facts` don't depend on `emit`.
+- `facts` doesn't depend on `weights`.
+- Any cycle found is broken by moving the item to the module that owns it.
+- The step lists the module graph in the PR body.
+
+**1.3 Library crate for the passes (D3).** Kind: crate split.
+- The target-neutral passes the macro runs (`fuf`, the `codegen` modules, `typed_shapes`,
+  `tp_lowering`, `to_wavefront`, `rows_lowering`, …) move to a library crate under
+  `crates/compiler/`.
+- The macro crate keeps only the `#[forward]` entry points.
+- `OUT_DIR` identical, plus the crate-split row.
+
+## Phase 2: the StatePlan
+
+**2.1 One state pass.** Kind: same behavior; `OUT_DIR` identical.
+- `StatePlan::of(&Fuf, &ModelParams)` in `codegen/facts/state.rs` (or its crate after 1.3)
+  produces each layer's state kind and geometry.
+- It replaces:
+  - `KvCacheLayers::of`, `fuf_kv_rope`, `kv_cache_layers_of`, `mla_of`, `RecurrentDims::of`;
+  - the bodies of `emit_recurrent_state_arm_body` and `emit_kv_layer_geometry_arm_body`;
+  - all 14 call sites (spec, "The compiler").
+- Every consumer reads the plan. It still reads the same config keys.
+
+**2.2 The body names its state.** Kind: same behavior; tapes identical, facts constants change form.
+- **Classifier:** a new `ExternKind::RecurrentState`, written `recurrent[layer]` in the DSL. The
+  shape signatures of `gated_delta_net` and `mamba2` take it.
+- **DSL bodies:** `recurrent[layer]` is added to every body that calls those ops. That's every
+  `qwen3-5*.py` and `nemotron-h*.py` carrier, plus any other caller a grep finds. The torch
+  reference keeps running the same text.
+- **Geometry from shapes:**
+  - GDN and Mamba geometry is minted from the op's operand shapes, and the `RecurrentDims` config
+    lookup is deleted.
+  - MLA's latent row form and KV RoPE come from the state type the op fixes. Both whole-graph scans
+    are deleted.
+- **`ModelFacts`:** its `kv_layers`, `attention.latent` and `gdn` options become one typed
+  per-layer `StatePlan`. The step lists every facts-constant line that changes. Spyre's and
+  Metal's readers of those facts follow in the same PR.
+- **Locks:**
+  - A stateful op can't be classified without its state extern.
+  - State geometry has one constructor, and it reads operand shapes.
+
+**2.3 State crates.** Kind: moves, plus generated layouts.
+- `crates/state/kv` takes the neutral part of `KvCachePool` and `kv_int8` from `scratchy-layers`.
+- `crates/state/decoder/gdn` becomes `crates/state/recurrent`.
+- A shared `SequenceState` trait describes how a kind of state pages, snapshots and restores.
+- Pool layouts are emitted from the `StatePlan`. The `usize` geometry fields go, leaving the block
+  count and per-request bindings.
+- The step decides from the code which of Spyre's `KvPool`/`BakedPool` and Metal's `DraftRingPool`
+  layout is neutral, and moves only that part.
+- tk-rs readers of the moved paths are listed.
+- Gate: same behavior, plus `scr chat --temperature 0` identical to main on `smollm2-135m` and
+  `qwen3.5-0.8b` (Metal).
+
+**2.4 The scheduler drives state through the trait (D2).** Kind: same behavior.
+- `RecurrentStateOps` and `StateSnapshots` become trait-driven, and the scheduler names no kind of
+  state.
+- Every existing scheduler test is kept unchanged.
+- Gate: CI, plus `scr chat --temperature 0` identical to main on `qwen3.5-0.8b` with a prefix-cache
+  hit (the same request twice).
+
+## Phase 3: the LoadPlan (D4)
+
+**3.1 LoadPlan IR, emitter and the checkpoint door, for the dense family.** Kind: generated
+loading.
+- **The IR:** each weight's source tensor, dtype and shape as types, its transform, and its
+  destination field. It's derived from the accessors × the arch's safetensors layout × the preset
+  × tp.
+- **The door:** `emit_fingerprint_check` grows into the one generated check of the checkpoint
+  header against the compiled manifest.
+- **What the dense family replaces:**
+  - `Embedding::load*`, `RmsNorm::load`, `LayerNorm::load`, `LinearLayer::load_dense*`,
+    `load_raw`;
+  - `load_layered_{embedding,rms_norm,layer_norm,linear_dense}*`, including the vision and sharded
+    variants.
+
+  These become straight-line generated reads into the existing generated `Weights` fields. The
+  hand-written entries are deleted on Metal and Spyre in the same PR.
+- **What a target supplies:** a const ABI table of primitives (map, copy to slot).
+
+**3.2 to 3.7: one family per step**, each deleting its hand-written loaders on both targets. Gate
+models are the family's own gate stems with its presets.
+
+| Step | Family | What it replaces |
+|---|---|---|
+| 3.2 | MLX affine | `load_affine_quant*`, `*_affine_dequant*`, `AffineQuantEmbedding::load`, the `_mixed` and `rows_concat` forms |
+| 3.3 | fp8 and nvfp4 | `Fp8Linear`, `Fp8BlockLinear`, `load_nvfp4`, the fp8 layered loads |
+| 3.4 | Integer formats | GPTQ, AWQ, Marlin (`MarlinLinear::load*`, `alloc_marlin_workspace`), bnb nf4 (`upload_bnb_code`, `alloc_bnb_dequant_scratch`), ggml |
+| 3.5 | MoE banks | `FusedMoELayer`, `SharedFusedMoELayer`, `GemmaRouterLayer`, `GptOssMoELayer`, `SwitchGluExpertsLayer`, `DeepSeekV2*` |
+| 3.6 | Recurrent bundle | `GatedDeltaNetLayer::load` |
+| 3.7 | Rotary | the five `RotaryCache::new_*_from_gpuweights` constructors become generated tables, or a device op if the tables are too big to bake (the step measures which) |
+
+At the end of 3.7:
+- `GpuWeights`' name map, `take(&str)`, `take_cpu(&str)` and `contains(&str)` are deleted.
+- The spec's counts are zero.
+
+**3.8 The generated arena.**
+- The weights become one generated typed arena, and each tape step names its weight's slot.
+- The hand-written layer structs in `scratchy-layers` are deleted.
+- `scratchy-ir` drops its dependencies on `scratchy-layers` and `scratchy-quantizations`.
+- Kind: generated loading, plus the crate-split row.
+
+Every phase-3 PR lists the tk-rs readers it breaks (`crates/cuda/src/weights.rs` reads
+`GpuWeights`).
+
+## Tracking
+
+- A map issue (`wayfinder:map`) with one sub-issue per step, and `--blocked-by` edges as listed
+  above.
+- A pod issue for this work's gate traffic. It isn't #1429.
+- Every step's PR links its sub-issue and quotes its row of this plan.
