@@ -8,7 +8,7 @@
 //! | `[1, 64]` to `[1, 4, 64]` | `Cannot broadcast, rank mismatch: ['1', '64'], [1, 4, 64]` |
 //! | `[2, 64]` to `[4, 64]` | `Cannot broadcast, the expanded size of the tensor (4) must match the existing size (2) at non-singleton dimension 0: ['2', '64'], [4, 64]` |
 
-mod common;
+use crate::common;
 
 use triton_frontend::codegen;
 use triton_frontend::target::Target;
