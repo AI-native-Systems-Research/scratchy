@@ -940,7 +940,12 @@ mod tests {
             None,
             "the band holds 124 bytes"
         );
-        assert_eq!(free_block(&[], 128, 1024..512), None, "an empty band");
+        // A program whose held top (1024) sits above its slot floor (512) leaves no band.
+        let crossed = std::ops::Range {
+            start: 1024,
+            end: 512,
+        };
+        assert_eq!(free_block(&[], 128, crossed), None, "an empty band");
     }
 
     /// ⭐ torch-spyre's counted-loop widening: a tensor born before the walk and read inside it lives
