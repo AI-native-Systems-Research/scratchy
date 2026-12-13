@@ -276,3 +276,16 @@ runs on the baseline commit and on current main:
 
 Progress is tracked in this plan. Each step's PR links the plan and quotes its row. No issues are
 opened for this work unless the user asks.
+
+## Correction, 2026-12-13
+
+- **Stacked branches.** The plan runs end to end in one unattended run, and the user merges
+  afterwards. So a step that depends on an unmerged step is coded on a branch stacked on that
+  step's branch, and is gated and audited against that base alone. The PRs open and merge in
+  order. Steps that depend on nothing unmerged stay off main: 0.2 is one of them.
+- **0.2 is test-only.** It enumerates the loaded weights through the `ModelSources` walk every
+  model already emits. Its only product addition is a hook that lets a test reach that walk
+  through `dyn MetalWeights`. A gate stem main's loader refuses is reported as refused. Making it
+  load would change behavior, so it isn't part of 0.2. A first attempt grew to 29 files: it
+  changed the fingerprint gate, the RoPE-table construction and the KV cache. That attempt was
+  reset.
