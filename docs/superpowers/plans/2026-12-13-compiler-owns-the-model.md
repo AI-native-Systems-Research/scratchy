@@ -51,7 +51,8 @@ The builds over them:
 |---|---|
 | **Moves only** | `git diff --color-moved=dimmed-zebra main...` shows only moved lines; `OUT_DIR` identical (below) for G1–G3 on both targets; CI green |
 | **Same behavior** | `OUT_DIR` identical for G1–G3 on both targets, or the exact emitted lines that change, listed and explained (a facts constant changing form), and nothing else; Metal `tape_hashes` passes unchanged; CI green |
-| **Generated loading** (phase 3) | Every loaded weight buffer's hash equals main's (step 0.2's test) for the family's gate models; `scr chat --temperature 0` output identical to main's; `startup` no slower, ABBA (main, PR, PR, main); rustc instruction counts vs main for the models crate; CI green |
+| **Runtime change** (2.2, 2.3, 2.4) | the **same behavior** rows, plus the **card matrix** (below) and **speed vs main** (below) on Metal and on the card |
+| **Generated loading** (phase 3) | Every loaded weight buffer's hash equals main's (step 0.2's test) for the family's gate models; `scr chat --temperature 0` output identical to main's; the **card matrix**; **speed vs main** on Metal and on the card; `startup` no slower, ABBA (main, PR, PR, main); rustc instruction counts vs main for the models crate; CI green |
 | **Crate split** | Cold build of the models crate, instruction count per rustc vs main, each side in a fresh target dir; no regression without the user's acceptance of the number |
 
 ### `OUT_DIR` identity
@@ -69,6 +70,50 @@ mtimes and a shared target dir can keep another tree's crate.
      scratchy-models/<stems>[,scratchy-quantizations/<preset>]`.
 
 These are plain cargo and diff commands posted to the pod, not an out-of-tree script (P12).
+
+### The card matrix
+
+`OUT_DIR` identity and weight hashes are checked at build time; neither boots a card. Every
+**runtime change** and **generated loading** step therefore runs these cells:
+
+| Card model | Scope | tp widths |
+|---|---|---|
+| granite 8B | `model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel` | tp/1, tp/2, tp/4, tp/8 |
+| gemma 12B | `model/gemma-4-12b-it,quant/fp8-dynamic-per-channel` | tp/1, tp/2, tp/4, tp/8 |
+
+- **The cells are main's.** Step 0.4 records which of these cells boot and chat on main. That
+  record, not this table, is the matrix every later step runs. A cell main can't run is listed
+  there with the reason, and isn't run later.
+- **Hosts.** Each cell is built with `cargo card --features <scope>,tp/<n>` from
+  `backends/spyre-hw`. The pod has 4 cards, so the tp/8 cells run on an 8-card host.
+- **Order.** The cell the step is most likely to move runs first. For phase 3 and step 2.3 that's
+  granite tp/4.
+- **Checks before each run.** `spyre card info` runs before every run.
+- **What each cell must show.** A `spyre chat --temperature 0` that matches main.
+  - Greedy text varies run to run at tp/4, on main too (`backends/spyre-hw/CLAUDE.md` §2). So a
+    cell runs the same prompts several times a side and compares where each reply diverges with
+    main's own spread, never one md5.
+  - gemma is compared at `--temperature 0` only, because its top-k/top-p has no card leg.
+
+### Speed vs main
+
+Equal weight hashes can't see placement. Where the weights land moves card decode by 1.2–1.7%
+even when the decode bundles are byte-identical (`backends/spyre-hw/CLAUDE.md` §1), and #1497 lost
+0.5 ms a token to a 28 KiB shift of the anchor. So every **runtime change** and **generated
+loading** step compares decode tok/s and TTFT with main, on both targets:
+
+- **Metal.** `scr chat <model> -q "write about the history of france" --max-tokens 64 --bench` on
+  `smollm2-135m` and on the step's gate models, ABBA (main, PR, PR, main). Each new binary's first
+  launch is discarded, and no other `scr`, mlx or `cargo` job runs alongside. This is subject to
+  D1.
+- **Card.**
+  - granite tp/4 and gemma tp/4, interleaved ABAB for 4–8 pairs, every side under the same load.
+    The report is the paired mean.
+  - If decode moves while the decode bundles are byte-identical, both sides boot with
+    `SCRATCHY_SDSC_SEGADDR_DIAG=1`, and the PR reports seg1's address, its page parity and its
+    residue mod 64 KiB.
+- **Regressions.** A slower decode or TTFT that holds in every pair is a regression, and it blocks
+  the step however small it is.
 
 ## Decisions only the user makes
 
@@ -100,6 +145,13 @@ These are plain cargo and diff commands posted to the pod, not an out-of-tree sc
 **0.3 The pod's gate scope.** Build main at G1–G3 for Spyre. Any gate stem the Spyre models crate
 doesn't compile on main is listed here as Metal-only, with the reason the build gives. Kind:
 measurement only.
+
+**0.4 The card baseline.** Run every cell of the card matrix ("Gates") on main:
+- the `--temperature 0` chats, with each prompt's replies across several runs;
+- granite tp/4 and gemma tp/4 decode tok/s and TTFT.
+
+A cell main can't build, boot or chat is recorded here with the reason, and is dropped from the
+matrix. This record is what every later step's card rows compare against. Kind: measurement only.
 
 ## Phase 1: boundaries
 
@@ -142,7 +194,8 @@ measurement only.
   - all 14 call sites (spec, "The compiler").
 - Every consumer reads the plan. It still reads the same config keys.
 
-**2.2 The body names its state.** Kind: same behavior; tapes identical, facts constants change form.
+**2.2 The body names its state.** Kind: runtime change; tapes identical, facts constants change
+form, and Spyre's and Metal's readers of those facts change.
 - **Classifier:** a new `ExternKind::RecurrentState`, written `recurrent[layer]` in the DSL. The
   shape signatures of `gated_delta_net` and `mamba2` take it.
 - **DSL bodies:** `recurrent[layer]` is added to every body that calls those ops. That's every
@@ -160,7 +213,7 @@ measurement only.
   - A stateful op can't be classified without its state extern.
   - State geometry has one constructor, and it reads operand shapes.
 
-**2.3 State crates.** Kind: moves, plus generated layouts.
+**2.3 State crates.** Kind: runtime change (moves, plus generated pool layouts).
 - `crates/state/kv` takes the neutral part of `KvCachePool` and `kv_int8` from `scratchy-layers`.
 - `crates/state/decoder/gdn` becomes `crates/state/recurrent`.
 - A shared `SequenceState` trait describes how a kind of state pages, snapshots and restores.
@@ -169,15 +222,15 @@ measurement only.
 - The step decides from the code which of Spyre's `KvPool`/`BakedPool` and Metal's `DraftRingPool`
   layout is neutral, and moves only that part.
 - tk-rs readers of the moved paths are listed.
-- Gate: same behavior, plus `scr chat --temperature 0` identical to main on `smollm2-135m` and
-  `qwen3.5-0.8b` (Metal).
+- Gate: the runtime-change rows, plus `scr chat --temperature 0` identical to main on
+  `smollm2-135m` and `qwen3.5-0.8b` (Metal).
 
-**2.4 The scheduler drives state through the trait (D2).** Kind: same behavior.
+**2.4 The scheduler drives state through the trait (D2).** Kind: runtime change.
 - `RecurrentStateOps` and `StateSnapshots` become trait-driven, and the scheduler names no kind of
   state.
 - Every existing scheduler test is kept unchanged.
-- Gate: CI, plus `scr chat --temperature 0` identical to main on `qwen3.5-0.8b` with a prefix-cache
-  hit (the same request twice).
+- Gate: the runtime-change rows, plus `scr chat --temperature 0` identical to main on
+  `qwen3.5-0.8b` with a prefix-cache hit (the same request twice).
 
 ## Phase 3: the LoadPlan (D4)
 
