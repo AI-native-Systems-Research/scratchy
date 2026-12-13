@@ -3057,7 +3057,7 @@ fn rewrite_op_for_time_tile<T: crate::collective::Tp>(
         // deleted because NO PRODUCTION PATH EMITS A TIME-TILED SEEDED REDUCE ANY MORE —
         // every feeder now splits BEFORE the emitter, each with its own combine law:
         //   * the KTIR doors (`lower_ktir_to_superdsc::reduce` / `reduce_df`) and the
-        //     rmsnorm chain (`assemble_rmsnorm`/`_unit`, the windowed `rmsnorm_at`) go
+        //     rmsnorm chain (`assemble_rmsnorm`'s whole-stick form) go
         //     through `assemble_reduce_split` — `time` single-shot slice reduces plus
         //     `time − 1` running combines, each slice single-trip by construction;
         //   * the fp8 `quantscalepertokenfp8` site (emit/ktir_matmul_fp8.rs) asks the
@@ -3592,7 +3592,7 @@ pub fn emit_sdsc(
             // In the order this tensor's dims go to dxp (its proven `DeviceOrder`).
             scale_: match v.device_order {
                 Some(o) => o
-                    .positions
+                    .positions()
                     .iter()
                     .map(|&j| v.scale[j])
                     .collect::<Vec<_>>()
@@ -4160,7 +4160,7 @@ pub fn emit_sdsc(
                     // own extents, one per `layout` dim, so its rank is the order's.
                     match device_from {
                     None => walk,
-                    Some(from) => walk.reordered(from).ok_or_else(|| {
+                    Some(from) => walk.reordered(sl.read_in(v.name, from)?).ok_or_else(|| {
                         SuperDscError(format!(
                             "op {op_name}: tensor {i} ('{}'): its walk's rank is not its layout's",
                             v.name
@@ -4782,17 +4782,13 @@ pub struct PinReader<'a, O: KindTag> {
     pub out: &'a Stk<O>,
 }
 
-/// ONE op-local pin as its pair states it: the pin's identity and its one shape, and the op that
-/// writes it and the op that reads it. Built once by the caller and handed to
-/// [`lx_op_local_pair`] whole, beside the lowering's own context (the program's scope, the symbol
-/// counter, the layout).
+/// ONE op-local pin as its pair states it: the pin its program claimed, and the op that writes it
+/// and the op that reads it. Built once by the caller and handed to [`lx_op_local_pair`] whole,
+/// beside the lowering's own context (the symbol counter, the layout).
 pub struct OpLocalPair<'a, O: KindTag> {
-    /// The tensor the pin derives from.
-    pub of: crate::place::SynthId,
-    /// Which op-local pin it is — constructible only in this crate ([`crate::place::OpLocalRole`]).
-    pub role: crate::place::OpLocalRole,
-    /// The pin's one statement of its extents: non-zero one-stick rows.
-    pub shape: crate::placement::OpLocalShape,
+    /// The pin, claimed in its program's scope ([`BundleLayout::claim_op_local`]) — its spelling
+    /// and its one statement of its extents, non-zero one-stick rows.
+    pub pin: crate::placement::ClaimedPin,
     pub writer: PinWriter<'a>,
     pub reader: PinReader<'a, O>,
 }
@@ -4808,12 +4804,13 @@ pub struct OpLocalPair<'a, O: KindTag> {
 /// * **written AND read** — the pair builds both ops itself: the writer's output IS the pin, and
 ///   the reader's one pin operand IS the pin ([`PinReader`]'s shape), so the two returned ops'
 ///   bindings name it by construction;
-/// * **touched only inside the pair** — the pin's spelling is minted, used for those two ops, and
-///   dropped: no caller ever holds it;
-/// * **one pin per class per PROGRAM** — `scope` is the program's [`LxScope`], minted once per
-///   program by its lowering door; a second same-class pin in one program is refused here, BY
-///   NAME: the class set is keyed by footprint bytes, a bake-time value (31-33 classes on the
-///   shipped granites), so the refusal is a build error at the pair, never a card fault.
+/// * **touched only inside the pair** — the pin's spelling rides sealed in its
+///   [`crate::placement::ClaimedPin`], is opened here for those two ops, and dropped: no caller
+///   ever holds it;
+/// * **one pin per class per PROGRAM** — the pin was claimed in the program's [`LxScope`], minted
+///   once per program by its lowering door; a second same-class claim in one program is refused
+///   at the claim, BY NAME: the class set is keyed by footprint bytes, a bake-time value, so the
+///   refusal is a build error, never a card fault.
 ///
 /// There is no closure and no pin handle to hold: a pair cannot be nested inside another pair's
 /// construction, and the spelling cannot escape it. The writer is handed nothing it could name the
@@ -4827,26 +4824,22 @@ pub struct OpLocalPair<'a, O: KindTag> {
 /// };
 /// ```
 ///
-/// [`OpLocalPair::shape`] is the pin's one statement of its extents — `rows` non-zero one-stick
-/// rows. The writer sweeps exactly it, and the reader sweeps the same `rows` over its own `cols`.
+/// The claimed pin's shape is its one statement of its extents — `rows` non-zero one-stick rows.
+/// The writer sweeps exactly it, and the reader sweeps the same `rows` over its own `cols`.
 ///
 /// ⏳ `layout` is `Option<&BundleLayout>` only because every lowering still threads one; it becomes
 /// `&BundleLayout` when residency-v2 makes the layout non-optional at the door and the walk.
 pub fn lx_op_local_pair<T: crate::collective::Tp, O: KindTag>(
     pair: OpLocalPair<'_, O>,
-    scope: &mut crate::placement::LxScope,
     sym: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<(EmittedOp<T>, EmittedOp<T>), SuperDscError> {
     let OpLocalPair {
-        of,
-        role,
-        shape,
+        pin,
         writer,
         reader,
     } = pair;
-    let name =
-        BundleLayout::claim_op_local(layout, scope, of, role, shape).map_err(SuperDscError)?;
+    let (name, shape) = pin.into_parts();
     let pin = rb(&name, shape.rows(), shape.cols());
     let rows = shape.row_count();
     let written = assemble_pointwise_broadcast_off(
@@ -7175,6 +7168,156 @@ pub fn try_assemble_rows_restage<T: crate::collective::Tp>(
         layout,
     )?;
     let op = rows_restage_opspec((rows_e, cols_e), (in_.name(), first), o.name(), df)?;
+    let folds = SdscFoldSet::new(op.iter.cores_used());
+    emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
+}
+
+/// Which way a [`block_fold_opspec`] moves a stick-major tensor's blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockFold {
+    /// The column blocks of `[rows, blocks·width]` become the row blocks of `[blocks·rows, width]`.
+    ColsToRows,
+    /// The row blocks of `[blocks·rows, width]` become the column blocks of `[rows, blocks·width]`.
+    RowsToCols,
+}
+
+/// ⭐ A STICK-MAJOR TENSOR'S COLUMN BLOCKS RESTATED AS ITS ROW BLOCKS, OR BACK — block `b` of the
+/// `blocks` blocks of `width` columns of a stick-major `[rows, blocks·width]` is rows
+/// `b·rows .. (b+1)·rows` of the stick-major `[blocks·rows, width]`. Both tensors are runs of
+/// whole `[rows, stick]` stick columns, in two orders: stick `y` of block `x` is the column-block
+/// side's stick column `x·S + y` and the row-block side's `y·blocks + x` (`S = width / stick`).
+/// So the fold is ONE `identity` over `[x: blocks, y: S, mb: rows, out: one stick]`, no axis
+/// marked, each side the folded rows of its tensor's row expansion, the one-stick-wide stick-major
+/// tensor of the same bytes ([`crate::superdsc_opspec::ViewFrame::FoldedRows`],
+/// `StickLayout::is_row_expansion_of`): the column-block side folds `[x, y, mb]`, the row-block
+/// side `[y, x, mb]`, each to dxp innermost first with the stick last — the one order a stick-major
+/// tensor reads (`StickLayout::read_in`).
+///
+/// Each side declares the arrangement its tensor already has (a row expansion is the same
+/// arrangement), so the authority holds both tensors to the frames their other readers and writers
+/// use. The cores divide the rows, then the blocks, then each block's sticks; one stick has no
+/// time tile, so a fold whose per-core slice outgrows the scratchpad is the tiler's build `Err`.
+pub(crate) fn block_fold_opspec(
+    (blocks_e, rows_e, width_e): (
+        crate::extent::Extent,
+        crate::extent::Extent,
+        crate::extent::Extent,
+    ),
+    (in_name, o_name): (&str, &str),
+    df: Df,
+    fold: BlockFold,
+) -> Result<OpSpec, String> {
+    crate::superdsc_opspec::assert_df_stick_multiple(width_e.get(), df)
+        .map_err(|e| format!("block fold '{o_name}': {e}"))?;
+    let dim = |dim: crate::wire::Dim, size: crate::extent::Extent, is_stick: bool| ItDim {
+        dim,
+        size,
+        is_reduction: false,
+        is_stick,
+        df,
+    };
+    let stick = df.elems_per_stick();
+    let sticks = crate::extent::Extent::lit(width_e.get() / stick);
+    let dims = [
+        dim(crate::wire::Dim::X, blocks_e, false),
+        dim(crate::wire::Dim::Y, sticks, false),
+        dim(crate::wire::Dim::Mb, rows_e, false),
+        dim(
+            crate::wire::Dim::Out,
+            crate::extent::Extent::lit(stick),
+            true,
+        ),
+    ];
+    let tiled = crate::ir::island::tile_op::TileOp::new(
+        crate::ir::island::tile_op::TileOpKind::PointwiseOrReduce { n_operands: 2 },
+        &dims,
+        df,
+    )
+    .tile(
+        crate::device_gen::whole(),
+        |_, max_cores| {
+            let rows = crate::work::core_split(rows_e.get(), max_cores);
+            let blocks = crate::work::core_split(blocks_e.get(), max_cores / rows);
+            crate::work_split::Splits::NONE
+                .with(crate::wire::Dim::Mb, rows)
+                .with(crate::wire::Dim::X, blocks)
+                .with(
+                    crate::wire::Dim::Y,
+                    crate::work::core_split(sticks.get(), max_cores / (rows * blocks)),
+                )
+        },
+        "out",
+    )
+    .map_err(|e| e.0)?;
+    let plan = tiled.plan;
+    let active = [Scale::Active; 4];
+    // One side: its stick columns' order, outermost first, folded into the rows of its row
+    // expansion; to dxp the same order innermost first, the stick last.
+    let side = |is_input: bool,
+                name: &str,
+                layout: [&'static str; 4],
+                order: [&'static str; 4]|
+     -> Result<TensorArg<4>, String> {
+        TensorArg::<4>::new(
+            is_input,
+            name.to_string(),
+            Role::Output,
+            active,
+            plan.iter_syms(layout),
+            layout,
+            "out",
+            Allocation::Hbm,
+        )
+        .map_err(|e| e.0)?
+        .with_df(df)
+        .map_err(|e| e.0)?
+        .with_frame(crate::superdsc_opspec::ViewFrame::FoldedRows)
+        .with_device_order(order)
+        .map_err(|e| e.0)
+    };
+    let cols = (["x", "y", "mb", "out"], ["mb", "y", "x", "out"]);
+    let rows = (["y", "x", "mb", "out"], ["mb", "x", "y", "out"]);
+    let (from, to) = match fold {
+        BlockFold::ColsToRows => (cols, rows),
+        BlockFold::RowsToCols => (rows, cols),
+    };
+    let input = side(true, in_name, from.0, from.1)?;
+    let output = side(false, o_name, to.0, to.1)?;
+    Ok(OpSpec::new(
+        OpFunc::Identity,
+        plan,
+        vec![AnyTensorArg::R4(input)],
+        AnyTensorArg::R4(output),
+    )
+    .map_err(|e| e.0)?
+    .with_time_tile(tiled.time_tile))
+}
+
+/// [`block_fold_opspec`] assembled, each side minted whole: `blocks·rows·width` elements of each.
+pub fn try_assemble_block_fold<T: crate::collective::Tp>(
+    op_name: &str,
+    extents: (
+        crate::extent::Extent,
+        crate::extent::Extent,
+        crate::extent::Extent,
+    ),
+    (in_, o): (&Stk<RowBlockedTag>, &Stk<RowBlockedTag>),
+    fold: BlockFold,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<EmittedOp<T>, String> {
+    let run = extents.0.get() * extents.1.get() * extents.2.get();
+    for (side, h) in [("operand", in_), ("output", o)] {
+        mint_full_window(
+            &format!("{op_name}: {side} '{}'", h.name()),
+            h,
+            0,
+            1,
+            run,
+            layout,
+        )?;
+    }
+    let op = block_fold_opspec(extents, (in_.name(), o.name()), in_.layout().df, fold)?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
 }
@@ -9899,6 +10042,162 @@ mod chain_stage_tests {
             l.synth.borrow().is_empty(),
             "the tables are graph sources the placement pass places — the door must mint \
              no synth of its own for them"
+        );
+    }
+}
+
+/// ⭐ A stick-major tensor reads its stated device order stick last
+/// ([`crate::sdsc_abstract::StickLayout::read_in`]): the block fold's sides read, the stick-moving
+/// column side that decoded garbage on the card does not, and the arrangements that read a moved
+/// stick by a walk of their own still do.
+#[cfg(test)]
+mod stated_order_law {
+    use super::*;
+    use crate::extent::Extent;
+
+    /// Each operand's stated order, read in by its own arrangement.
+    fn reads(op: &OpSpec) -> Vec<Result<(), String>> {
+        op.args()
+            .iter()
+            .map(|a| {
+                let v = a.view();
+                v.device_order.map_or(Ok(()), |o| {
+                    view_stick_layout(&v, &op.iter)
+                        .read_in(v.name, o)
+                        .map(|_| ())
+                        .map_err(|e| e.0)
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_block_fold_reads_every_side_stick_last() {
+        for fold in [BlockFold::ColsToRows, BlockFold::RowsToCols] {
+            for (blocks, rows, width) in [(8, 1, 256), (2, 1, 512), (16, 4, 256)] {
+                let op = block_fold_opspec(
+                    (Extent::lit(blocks), Extent::lit(rows), Extent::lit(width)),
+                    ("a", "b"),
+                    Df::Fp16,
+                    fold,
+                )
+                .expect("the fold builds");
+                assert_eq!(
+                    reads(&op),
+                    vec![Ok(()), Ok(())],
+                    "{fold:?} over {blocks} blocks of [{rows}, {width}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stick_major_tensor_refuses_a_stick_moving_order() {
+        let dim = |dim: crate::wire::Dim, size: u32, is_stick: bool| ItDim {
+            dim,
+            size: Extent::lit(size),
+            is_reduction: false,
+            is_stick,
+            df: Df::Fp16,
+        };
+        let plan = WorkPlan::divide(
+            &[
+                dim(crate::wire::Dim::Mb, 1, false),
+                dim(crate::wire::Dim::X, 8, false),
+                dim(crate::wire::Dim::Out, 256, true),
+            ],
+            crate::device_gen::whole(),
+            |_, _| crate::work_split::Splits::NONE.with(crate::wire::Dim::X, 8),
+        )
+        .expect("a rank-3 plan");
+        // The column side of a stick-major `[1, 8·256]` read as 8 head windows: `[mb, x, out]`,
+        // stick-major, under the order with the stick before the head dim.
+        let column_side = |order: [&'static str; 3]| {
+            AnyTensorArg::R3(
+                TensorArg::<3>::new(
+                    true,
+                    "x".to_string(),
+                    Role::Output,
+                    [Scale::Active; 3],
+                    plan.iter_syms(["mb", "x", "out"]),
+                    ["mb", "x", "out"],
+                    "out",
+                    Allocation::Hbm,
+                )
+                .expect("the view builds")
+                .with_row_blocked(true)
+                .with_device_order(order)
+                .expect("a permutation of the layout"),
+            )
+        };
+        let read = |arg: &AnyTensorArg| {
+            let v = arg.view();
+            let order = v.device_order.expect("the view states an order");
+            view_stick_layout(&v, &plan)
+                .read_in(v.name, order)
+                .map(|_| ())
+                .map_err(|e| e.0)
+        };
+        let err = read(&column_side(["mb", "out", "x"])).expect_err("a moved stick refuses");
+        assert!(
+            err.contains("lists its stick before a row dim"),
+            "the refusal names the law: {err}"
+        );
+        assert_eq!(read(&column_side(["x", "mb", "out"])), Ok(()));
+        assert_eq!(read(&column_side(["mb", "x", "out"])), Ok(()));
+    }
+
+    #[test]
+    fn a_restickify_and_a_kernel_read_a_moved_stick() {
+        let restick = restickify_transpose_opspec_batched(
+            Extent::lit(8),
+            (Extent::lit(64), Extent::lit(128)),
+            ("a", "b"),
+        )
+        .expect("the batched restickify builds");
+        assert_eq!(reads(&restick), vec![Ok(()), Ok(())]);
+        // The batched contraction's kernel bank: `[x, in, out]`, to dxp `[in, out, x]`.
+        let dim = |dim: crate::wire::Dim, size: u32, is_stick: bool| ItDim {
+            dim,
+            size: Extent::lit(size),
+            is_reduction: false,
+            is_stick,
+            df: Df::Fp16,
+        };
+        let plan = WorkPlan::divide(
+            &[
+                dim(crate::wire::Dim::X, 4, false),
+                dim(crate::wire::Dim::In, 256, false),
+                dim(crate::wire::Dim::Out, 128, true),
+            ],
+            crate::device_gen::whole(),
+            |_, _| crate::work_split::Splits::NONE,
+        )
+        .expect("a rank-3 plan");
+        let bank = AnyTensorArg::R3(
+            TensorArg::<3>::new(
+                true,
+                "w".to_string(),
+                Role::Kernel,
+                [Scale::Active; 3],
+                plan.iter_syms(["x", "in", "out"]),
+                ["x", "in", "out"],
+                "out",
+                Allocation::Hbm,
+            )
+            .expect("the kernel view builds")
+            .with_device_order(["in", "out", "x"])
+            .expect("a permutation of the layout"),
+        );
+        let order = bank
+            .view()
+            .device_order
+            .expect("the kernel states its order");
+        assert_eq!(order.stick(), crate::superdsc_opspec::StickPlace::Moved);
+        assert!(
+            crate::sdsc_abstract::StickLayout::kernel_df(256, 128, Df::Fp16)
+                .read_in("w", order)
+                .is_ok()
         );
     }
 }

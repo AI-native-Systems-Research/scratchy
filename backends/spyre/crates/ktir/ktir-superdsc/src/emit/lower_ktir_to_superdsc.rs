@@ -37,8 +37,7 @@ use super::padded::{Buf, PadAxes, Padded};
 use super::{
     ConvertBand, ConvertBandSide, EmittedOp, In, assemble_convert, assemble_convert_band,
     assemble_pointwise_broadcast_off, bmm_site, check_pointwise_cols, check_pointwise_cols_df,
-    emit_sdsc_tiled, flat_rows, op_func_from_str, pointwise_chunk_out_offset, pw1, pw2, rb, rb_df,
-    rbo,
+    emit_sdsc_tiled, flat_rows, op_func_from_str, pointwise_chunk_out_offset, pw2, rb, rb_df, rbo,
 };
 use crate::extent::Extent;
 use crate::ir::bridge::tiled_op_sdsc_op::reduce::{
@@ -46,11 +45,11 @@ use crate::ir::bridge::tiled_op_sdsc_op::reduce::{
     assemble_reduce_split, partial_accum_handle, reduce_data_handle,
 };
 use crate::ir::bridge::tiled_op_sdsc_op::{
-    assemble_matmul_off, assemble_matmul_seeded, assemble_matmul_windowed,
+    Gain, GainConvention, NormForm, RmsNorm, assemble_pointwise_broadcast_off_from_tile,
+    assemble_pointwise_seeded_from_tile, assemble_rmsnorm, assemble_tanhsoftcap,
 };
 use crate::ir::bridge::tiled_op_sdsc_op::{
-    assemble_pointwise_broadcast_off_from_tile, assemble_pointwise_seeded_from_tile,
-    assemble_rmsnorm, assemble_rmsnorm_unit, assemble_tanhsoftcap,
+    assemble_matmul_off, assemble_matmul_seeded, assemble_matmul_windowed,
 };
 use crate::ir::island::tile_op::{TileOp, TileOpKind};
 use crate::ktir_node::{Elementwise, KtirNode};
@@ -5123,59 +5122,79 @@ pub fn rmsnorm<T: crate::collective::Tp>(
     })?;
     check_pointwise_cols(out.c_len.get(), "RmsNorm", out.tid)?;
     let rows_e = node_rows(name, &out)?;
-    // ⭐ THE GAIN OFFSET RIDES THE EPSILON'S LAW. `rmsnorm_oneplus_fwd` states the
-    // offset as ONE `arith.addf` over the loaded gain row with a constant splat;
-    // the door resolves the SAME value's `[1,1]` registry slot by bits (the census
-    // collected `GainConvention::OnePlusScale.offset()` for exactly this node) and
-    // `assemble_rmsnorm` emits ONE `add` ahead of the gain multiply — the same
-    // formula the program runs, op for op. `None` is the Scale program (no addf),
-    // and any value other than the convention's own 1.0 is refused by name: it is
-    // not a convention `GainConvention::from_offset` admits, so no program may
-    // state it.
-    let ones_const = match program_gain_offset(&k.func) {
-        None => None,
-        Some(1.0) => {
-            let ones_idx = scale_slot(layout, 1.0).ok_or_else(|| Error {
-                message: format!(
-                    "RmsNorm {name}: the program states gain offset 1.0 (the OnePlusScale \
-                     convention), which is absent from `BundleLayout::scalarmul_scales` — the \
-                     descriptor adds it as a bound `[1,1]` const ahead of the gain multiply, so \
-                     the value the program uses must have a registry slot (registry desync)"
-                ),
-            })?;
-            Some(crate::place::act_name(scalarmul_scale_tid(ones_idx)))
-        }
-        Some(other) => {
-            return Err(Error {
-                message: format!(
-                    "RmsNorm {name}: the program states gain offset {other}, which is not a \
-                     gain convention — `GainConvention::from_offset` admits 0.0 (Scale) and 1.0 \
-                     (OnePlusScale) only, so a program stating any other offset is a producer bug"
-                ),
-            });
-        }
-    };
+    let offset = GainOffset::of(name, program_gain_offset(&k.func), layout)?;
     // rms_norm_eps (config) flows via the scalarmul registry (compute_bundle_layout collected it) —
     // the same reserved `[1,1]` const `subtile→superdsc` adds to the mean-of-squares.
     let eps_const = crate::place::act_name(scalarmul_scale_tid(eps_idx));
     let x = tensors[0].name();
     let gamma = tensors[1].name();
     let t = out.tid;
-    let cols_e = out.c_len;
     assemble_rmsnorm(
-        &format!("o{t}"),
-        rows_e,
-        cols_e,
-        &x,
-        &gamma,
-        crate::place::SynthId::Act(t),
-        &eps_const,
-        ones_const.as_deref(),
+        RmsNorm {
+            prefix: &format!("o{t}"),
+            rows_e,
+            cols_e: out.c_len,
+            x: &x,
+            out_id: crate::place::SynthId::Act(t),
+            eps_const: &eps_const,
+            form: NormForm::Gained(Gain {
+                gamma: &gamma,
+                convention: offset.convention(),
+            }),
+        },
         sym_id_base,
         layout,
         &mut crate::placement::LxScope::program(),
     )
     .map_err(Error::from)
+}
+
+/// ⭐ A PROGRAM'S GAIN OFFSET, RESOLVED — the ONE statement of what an rmsnorm's gain offset is,
+/// for every door. A OnePlusScale program states the offset as ONE `arith.addf` over the loaded
+/// gain row with a constant splat (`rmsnorm_oneplus_fwd`'s `w = load + GAIN_OFFSET`); the door
+/// resolves the SAME value's `[1,1]` registry slot by bits, exactly as the epsilon's (the census
+/// collected `GainConvention::OnePlusScale.offset()` for exactly this node), and the norm emits
+/// ONE `add` ahead of the gain multiply — the formula the program runs, op for op. No offset is
+/// the Scale program (no addf). Any value other than the convention's own 1.0 is no convention
+/// `GainConvention::from_offset` admits, refused by name: no program may state it.
+enum GainOffset {
+    Scale,
+    /// The bound `[1,1]` constant holding 1.0.
+    OnePlus(String),
+}
+
+impl GainOffset {
+    fn of(name: &str, offset: Option<f32>, layout: Option<&BundleLayout>) -> Result<Self, Error> {
+        match offset {
+            None => Ok(GainOffset::Scale),
+            Some(1.0) => {
+                let ones_idx = scale_slot(layout, 1.0).ok_or_else(|| Error {
+                    message: format!(
+                        "{name}: the program states gain offset 1.0 (the OnePlusScale \
+                         convention), which is absent from `BundleLayout::scalarmul_scales` — \
+                         the descriptor adds it as a bound `[1,1]` const ahead of the gain \
+                         multiply, so the value the program uses must have a registry slot \
+                         (registry desync)"
+                    ),
+                })?;
+                Ok(GainOffset::OnePlus(crate::place::act_name(
+                    scalarmul_scale_tid(ones_idx),
+                )))
+            }
+            Some(other) => err(format!(
+                "{name}: the program states gain offset {other}, which is not a gain convention \
+                 — `GainConvention::from_offset` admits 0.0 (Scale) and 1.0 (OnePlusScale) only, \
+                 so a program stating any other offset is a producer bug"
+            )),
+        }
+    }
+
+    fn convention(&self) -> GainConvention<'_> {
+        match self {
+            GainOffset::Scale => GainConvention::Scale,
+            GainOffset::OnePlus(ones) => GainConvention::OnePlus { ones },
+        }
+    }
 }
 
 /// THE POINTWISE DEVICE-WIDTH PAD, CAPPED AT THE WIDTH THE OUTPUT'S PLACEMENT ACTUALLY HOLDS.
@@ -11889,49 +11908,26 @@ pub fn rmsnorm_at<T: crate::collective::Tp>(
     // rms_norm_eps (config) flows via the scalarmul registry (compute_bundle_layout collected it) —
     // the same reserved `[1,1]` const `subtile→superdsc` adds to the mean-of-squares.
     let eps_const = crate::place::act_name(scalarmul_scale_tid(eps_idx));
-    // ⭐ THE GAIN OFFSET, THREADED FROM THE CHAIN READER — the arm this door's own comment once
-    // demanded: `program_rmsnorm_chains` now reads each chain's gamma leg the way it reads its
-    // epsilon, so a whole kernel with a OnePlusScale rmsnorm hands this door the offset. The
-    // value is the chain reader's (already refused everything but the convention's own 1.0), the
-    // slot is resolved BY THAT VALUE exactly as the epsilon's is, and the emission is the SAME
-    // `assemble_rmsnorm` one-plus row the per-`Program` door emits — ONE `add` ahead of the gain
-    // multiply, the formula the program runs, op for op.
-    let ones_const = match ones {
-        None => None,
-        Some(1.0) => {
-            let ones_idx = scale_slot(layout, 1.0).ok_or_else(|| Error {
-                message: format!(
-                    "RmsNorm {name}: the program states gain offset 1.0 (the OnePlusScale \
-                     convention), which is absent from `BundleLayout::scalarmul_scales` — the \
-                     descriptor adds it as a bound `[1,1]` const ahead of the gain multiply, so \
-                     the value the program uses must have a registry slot (registry desync)"
-                ),
-            })?;
-            Some(crate::place::act_name(scalarmul_scale_tid(ones_idx)))
-        }
-        Some(other) => {
-            return Err(Error {
-                message: format!(
-                    "RmsNorm {name}: the program states gain offset {other}, which is not a \
-                     gain convention — `GainConvention::from_offset` admits 0.0 (Scale) and 1.0 \
-                     (OnePlusScale) only, so a program stating any other offset is a producer bug"
-                ),
-            });
-        }
-    };
+    // ⭐ THE GAIN OFFSET, THREADED FROM THE CHAIN READER: `program_rmsnorm_chains` reads each
+    // chain's gamma leg the way it reads its epsilon, so a whole kernel with a OnePlusScale rmsnorm
+    // hands this door the offset, resolved by the one law every rmsnorm door shares.
+    let offset = GainOffset::of(name, ones, layout)?;
     let x = tensors[0].name();
     let gamma = tensors[1].name();
     let t = out.tid;
-    let cols_e = out.c_len;
     assemble_rmsnorm(
-        &format!("o{t}"),
-        rows_e,
-        cols_e,
-        &x,
-        &gamma,
-        crate::place::SynthId::Act(t),
-        &eps_const,
-        ones_const.as_deref(),
+        RmsNorm {
+            prefix: &format!("o{t}"),
+            rows_e,
+            cols_e: out.c_len,
+            x: &x,
+            out_id: crate::place::SynthId::Act(t),
+            eps_const: &eps_const,
+            form: NormForm::Gained(Gain {
+                gamma: &gamma,
+                convention: offset.convention(),
+            }),
+        },
         sym_id_base,
         layout,
         lx_scope,
@@ -11944,9 +11940,9 @@ pub fn rmsnorm_at<T: crate::collective::Tp>(
 ///
 /// Same shape as [`rmsnorm`]: the epsilon is read off the program (the value the
 /// emulator adds), resolved to its registry slot by that value, and the body is
-/// [`assemble_rmsnorm_unit`] — the first five steps of the gained form with the
-/// normalising multiply writing `out` directly. ONE tensor parameter where
-/// `rmsnorm` splits two, which is the only structural difference.
+/// [`assemble_rmsnorm`] in its unit form — the normalising multiply writing `out`
+/// directly. ONE tensor parameter where `rmsnorm` splits two, which is the only
+/// structural difference.
 pub fn rmsnorm_unit<T: crate::collective::Tp>(
     name: &str,
     k: &KtirNode,
@@ -11961,21 +11957,28 @@ pub fn rmsnorm_unit<T: crate::collective::Tp>(
              const is resolved from that value, so a program without it cannot be lowered."
         ),
     })?;
-    rmsnorm_unit_at(name, eps, r, sym_id_base, layout)
+    rmsnorm_unit_at(
+        name,
+        eps,
+        r,
+        sym_id_base,
+        layout,
+        &mut crate::placement::LxScope::program(),
+    )
 }
 
 /// The whole-function walk's door for the GAINLESS rmsnorm chain — the chain whose gain leg
 /// closed as the identity (`GainLeg::Identity`, see [`crate::emit::whole_function`]'s chain
-/// reader). The
-/// SAME body the per-`Program` door above emits, so the two doors cannot state different
-/// formulas for one norm; the only difference is where the epsilon comes from — the chain's
-/// own `arith.addf`, threaded here, rather than the program's single root.
+/// reader). The SAME body the per-`Program` door above emits, so the two doors cannot state
+/// different formulas for one norm; the only difference is where the epsilon comes from — the
+/// chain's own `arith.addf`, threaded here, rather than the program's single root.
 pub fn rmsnorm_unit_at<T: crate::collective::Tp>(
     name: &str,
     eps: f32,
     r: &[Region],
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
+    lx_scope: &mut crate::placement::LxScope,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
     // x and the output — the parameters the chain's fused op mints.
     let (tensors, out) = split_out(name, r, layout, 1)?;
@@ -11991,16 +11994,19 @@ pub fn rmsnorm_unit_at<T: crate::collective::Tp>(
     let eps_const = crate::place::act_name(scalarmul_scale_tid(eps_idx));
     let x = tensors[0].name();
     let t = out.tid;
-    let cols_e = out.c_len;
-    assemble_rmsnorm_unit(
-        &format!("o{t}"),
-        rows_e,
-        cols_e,
-        &x,
-        crate::place::SynthId::Act(t),
-        &eps_const,
+    assemble_rmsnorm(
+        RmsNorm {
+            prefix: &format!("o{t}"),
+            rows_e,
+            cols_e: out.c_len,
+            x: &x,
+            out_id: crate::place::SynthId::Act(t),
+            eps_const: &eps_const,
+            form: NormForm::Unit,
+        },
         sym_id_base,
         layout,
+        lx_scope,
     )
     .map_err(Error::from)
 }
@@ -12008,35 +12014,21 @@ pub fn rmsnorm_unit_at<T: crate::collective::Tp>(
 /// The per-`Program` door for [`crate::ktir_node::Program::WindowedRmsNorm`] — the
 /// FUSED per-head norm sandwich (`Reshape{Times(H)} → norm → Reshape{Times(1)}`).
 ///
-/// `assemble_rmsnorm`'s chain applied per head: the square once over the whole `[m, H·D]`
-/// tensor, then for each head `h` the rest of the chain over the `[m, D]` window at base
-/// offset `h·D·m` of it —
-/// which the head-window/block-alignment law (see the `Program` variant's docs) places
-/// at exactly the elements the deleted split+flatten computed. The door derives every
-/// extent from the program's own views, the way the attention door derives its geometry:
-/// `m` and `H·D` off the output's view, `D` off the output's FIRST ACCESS TILE (one
-/// head's window — the tile `KtirFunc::windowed_rmsnorm` states), `H = (H·D)/D`.
-///
-/// ⭐ THE SYNTHETICS ARE DECLARED ONCE, AT THE FULL RE-LAID FOOTPRINTS — `Sq16`/`Xn` at
-/// `[H·m, D]`, `Mean`/`Meps`/`Rinv` at `[H·m, stick]` — and addressed per head at
-/// `h·m·D` / `h·m·stick` base offsets: the writer and the reader of each synthetic use
-/// the SAME per-head offset, so the layout they agree on is H consecutive per-head
-/// blocks (the same nesting the un-fused form's one `[H·m, D]` norm used, which is why
-/// the memory plan is comparable rather than larger).
+/// The whole-row norm over the `H·m` head windows as rows: ONE block fold of the `[m, H·D]`
+/// input's column windows into the row blocks of a stick-major `[H·m, D]`, the one norm
+/// ([`assemble_rmsnorm`], in the program's [`NormForm`]) over those `H·m` rows, then ONE fold back
+/// into the output's windows — a fixed count of ops at any head count. The door derives every extent from the
+/// program's own views, the way the attention door derives its geometry: `m` and `H·D` off the
+/// output's view, `D` off the output's FIRST ACCESS TILE (one head's window — the tile
+/// `KtirFunc::windowed_rmsnorm` states), `H = (H·D)/D`.
 ///
 /// ⭐ THE EPSILON comes from [`program_windowed_eps`] — the read-all-roots-agree form —
 /// because this program states one root per head; the whole-region reader would refuse
 /// it. Resolved to the registry slot by bits, exactly as every other norm constant.
 ///
-/// ⭐ THE GAIN OFFSET RIDES THE EPSILON'S LAW: the OnePlusScale program states it
-/// as ONE `arith.addf` over the loaded gamma row (`windowedrmsnorm_oneplus_fwd`'s
-/// `w = load + GAIN_OFFSET`), the door resolves the SAME value's `[1,1]` registry
-/// slot by bits, and ONE shared `add` ahead of the head loop fills the `[1, D]`
-/// `Gw` row every per-head gain multiply reads — the gamma row is shared by all
-/// heads, so the offset is applied once, not per head. Gemma-4's per-head q/k
-/// norms are the `Scale` convention (measured: the bake's `rmsnorm_s8` states no
-/// gain-offset addf), so they lower with no add at all — byte-identical to the
-/// form before this row existed.
+/// ⭐ THE GAIN OFFSET is the program's `arith.addf` over the loaded gamma row
+/// (`windowedrmsnorm_oneplus_fwd`'s `w = load + GAIN_OFFSET`), resolved by [`GainOffset::of`] —
+/// the one resolver every gained door shares.
 pub fn windowed_rmsnorm<T: crate::collective::Tp>(
     name: &str,
     k: &KtirNode,
@@ -12044,11 +12036,6 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
-    use crate::emit::op_func_from_str;
-    use crate::ir::bridge::tiled_op_sdsc_op::{
-        ReduceDivision, ReduceSplit, assemble_reduce_off, assemble_reduce_split, win_reduce_accum,
-        win_reduce_data,
-    };
     let unit = matches!(
         k.program,
         crate::ktir_node::Program::WindowedRmsNorm { unit: true }
@@ -12086,259 +12073,89 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
         ));
     }
     let heads = full / d;
-    // ⭐ THE GAIN OFFSET, OFF THE PROGRAM — the plain door's own match, stated here
-    // so the two doors cannot drift about what an offset IS. `None` is the Scale
-    // program (no addf), `Some(1.0)` is the OnePlusScale convention (the census
-    // collected that exact value for this node), and any other value is refused by
-    // name — not a convention `GainConvention::from_offset` admits.
-    let gw_ones = if unit {
+    // The gained form's gamma row and the gain offset its program states, resolved by the one law
+    // every rmsnorm door shares.
+    let gained = if unit {
         None
     } else {
-        match program_gain_offset(&k.func) {
-            None => None,
-            Some(1.0) => {
-                let ones_idx = scale_slot(layout, 1.0).ok_or_else(|| Error {
-                    message: format!(
-                        "WindowedRmsNorm {name}: the program states gain offset 1.0 (the \
-                         OnePlusScale convention), which is absent from \
-                         `BundleLayout::scalarmul_scales` — the descriptor adds it as a bound \
-                         `[1,1]` const ahead of the gain multiply, so the value the program \
-                         uses must have a registry slot (registry desync)"
-                    ),
-                })?;
-                Some(crate::place::act_name(scalarmul_scale_tid(ones_idx)))
-            }
-            Some(other) => {
-                return err(format!(
-                    "{name}: the program states gain offset {other}, which is not a gain \
-                     convention — `GainConvention::from_offset` admits 0.0 (Scale) and 1.0 \
-                     (OnePlusScale) only, so a program stating any other offset is a producer bug"
-                ));
-            }
-        }
+        Some((
+            tensors[1].name(),
+            GainOffset::of(name, program_gain_offset(&k.func), layout)?,
+        ))
+    };
+    let form = match &gained {
+        None => NormForm::Unit,
+        Some((gamma, offset)) => NormForm::Gained(Gain {
+            gamma,
+            convention: offset.convention(),
+        }),
     };
     check_pointwise_cols(d, "WindowedRmsNorm", out.tid)?;
-    let stk = crate::superdsc_opspec::Fp16::ELEMS_PER_STICK;
     let eps_const = crate::place::act_name(scalarmul_scale_tid(eps_idx));
     let x = tensors[0].name();
     let t = out.tid;
     let out_id = crate::place::SynthId::Act(t);
     use crate::place::SynthRole as R;
-    let syn = |role: R| crate::placement::syn(layout, out_id.synth(role));
-    // ── THE SYNTHETICS ──
+    // ── THE WINDOWS AS ROWS ──
     //
-    // `Sq16` (and `Xn` in the gained form) are ONE `[m, H·D]` buffer each — the same
-    // footprint the un-fused form's `[H·m, D]` re-laid intermediate had. `Sq16` is written
-    // whole by one square and read per head at the window offset; `Xn` is written and read
-    // per head there. The block-alignment law keeps each window on the stick-major rank-2
-    // path at prefill.
-    //
-    // ⭐ THE REDUCED SCALARS ARE PER-HEAD BUFFERS AT OFFSET ZERO (`HeadMean`/`HeadMeps`/
-    // `HeadRinv`, the fp8 amax-partial precedent): a reduce's accum must sit at a
-    // whole-block shift of its own slab for rank-2, and a shared `[H·m, stick]` buffer's
-    // `h·m·stick` offsets are not block-aligned at the reduce's `[m, D]` block — the flat
-    // rank-3 fallback would then read the stick-major `sq16` write scrambled. One buffer
-    // per head makes every scalar-chain op offset-free.
-    let sq16 = syn(R::Sq16);
-    let xn = syn(R::Xn);
-    let gw = syn(R::Gw); // γ+1   [1, d]  — OnePlusScale only
+    // The norm normalises each of its `H·m` (head, row) windows of `D` lanes: exactly the whole-row
+    // norm of the stick-major `[H·m, D]` whose row `h·m + r` is head `h`'s window of row `r`. So the
+    // door states it as that norm — one block fold of `x`'s column windows into those row blocks
+    // (`WindowRows`), the whole-row assemblers over them (the plain doors' own, so the windowed and
+    // the plain norm cannot state different formulas), and one fold of the normalised rows
+    // (`WindowRowsNormed`) back into the output's windows. Every extent is this door's geometry.
+    let rows_id = out_id.synth(R::WindowRows);
+    let normed_id = out_id.synth(R::WindowRowsNormed);
+    let window_rows = heads * m;
     if let Some(l) = layout {
-        l.synth(out_id.synth(R::Sq16), &[m, full]);
-        if !unit {
-            l.synth(out_id.synth(R::Xn), &[m, full]);
-        }
-        if gw_ones.is_some() {
-            l.synth(out_id.synth(R::Gw), &[1, d]);
-        }
-        for h in 0..heads {
-            l.synth(out_id.synth(R::HeadMean(h)), &[m, stk]);
-            l.synth(out_id.synth(R::HeadMeps(h)), &[m, stk]);
-            l.synth(out_id.synth(R::HeadRinv(h)), &[m, stk]);
-        }
+        l.synth(rows_id, &[window_rows, d]);
+        l.synth(normed_id, &[window_rows, d]);
     }
-    // Handle kinds: `x`/`out`/`sq16`/`xn` are the residual stream's RowBlocked; the
-    // reduced scalars are one-stick-wide. `assemble_rmsnorm`'s comment carries the law.
-    let x_h = rb(&x, m, full);
-    let out_h = rb(&out.name(), m, full);
-    let sq16_h = rb(&sq16, m, full);
-    let xn_h = rb(&xn, m, full);
-    let eps_h = rb(&eps_const, 1, stk);
-    let gamma_h = if unit {
-        None
-    } else {
-        Some(rb(&tensors[1].name(), 1, d))
-    };
-    // The OnePlusScale gain row: `gw = gamma + 1` filled ONCE, ahead of the head
-    // loop — the gamma row is shared by every head, and so is its offset sum. The
-    // add reads the `[1,1]`-broadcast offset (the eps operand mode) into the
-    // `[1, d]` `Gw` row the per-head gain multiplies read.
-    let gw_h = gw_ones.as_ref().map(|_| rb(&gw, 1, d));
-    let ones_h = gw_ones.as_ref().map(|c| rb(c, 1, stk));
-    let t_rows = crate::sdsc_abstract::RowCount::of_token_rows(crate::extent::Extent::lit(m));
-    let f_cols = crate::sdsc_abstract::BlockCols::of_feature_cols(crate::extent::Extent::lit(d));
-    let s_cols = crate::sdsc_abstract::BlockCols::of_one_stick(crate::sdsc_abstract::Lanes::FP16);
-    let mut ops: Vec<EmittedOp<T>> = Vec::new();
-    if let (Some(g), Some(ones), Some(gw)) = (&gamma_h, &ones_h, &gw_h) {
-        ops.push(pw2(
-            &format!("rmga_o{t}"),
-            "add",
-            crate::sdsc_abstract::RowCount::of_token_rows(crate::extent::Extent::lit(1)),
-            f_cols,
-            In::mb(g),
-            In::scalar(ones),
-            gw,
-            sym_id_base,
-            layout,
-        )?); // gw = γ + 1, shared by every head
-    }
-    // 1. sq16 = x², ONCE over the whole `[m, H·D]` tensor. A pointwise op decides each lane from
-    //    that lane alone, and the H head windows tile the tensor, so the per-head squares ARE this
-    //    one op's lanes: the same op at the view's own width, as every norm's square runs.
-    ops.push(pw2(
-        &format!("rmsq_o{t}"),
-        "mul",
-        t_rows,
-        crate::sdsc_abstract::BlockCols::of_feature_cols(crate::extent::Extent::lit(full)),
-        In::full(&x_h),
-        In::full(&x_h),
-        &sq16_h,
-        sym_id_base,
-        layout,
-    )?);
-    for h in 0..heads {
-        // The head window's base offset in the `[m, H·D]` buffers — a whole-block shift of
-        // this op's own `[m, D]` block (the block-alignment law).
-        let win = crate::addr::col_of(m, full, h * d, crate::superdsc_opspec::Df::Fp16);
-        // The per-head reduced scalars — their OWN buffers, addressed at ZERO.
-        let mean_h = rb(&syn(R::HeadMean(h)), m, stk);
-        let meps_h = rb(&syn(R::HeadMeps(h)), m, stk);
-        let rinv_h = rb(&syn(R::HeadRinv(h)), m, stk);
-        let prefix = format!("wh{h}_o{t}");
-        // 2. mean(x²) — the per-head reduce: data at the window (block-aligned), accum at
-        //    its own head's buffer at ZERO (the fp8 amax-partial shape). THE ONE PROBE-AND-SPLIT
-        //    BODY owns the long form: a head window too wide for one LX pass splits into
-        //    single-shot slices and their running combine, and a fitting one is this single
-        //    descriptor unchanged.
-        let rmmean_op = format!("rmmean_{prefix}");
-        let split = assemble_reduce_split(
-            ReduceSplit::new(
-                &rmmean_op,
-                ReduceGeometry::new(
-                    op_func_from_str("mean"),
-                    t_rows.get(),
-                    d,
-                    crate::superdsc_opspec::Df::Fp16,
-                    ReduceDivision::Rows,
-                )
-                .map_err(|e| Error { message: e })?,
-                ReduceDataLeg::at_column(&sq16_h, h * d),
-                ReduceAccumLeg::new(&mean_h, crate::addr::DevOff::ZERO),
-                out_id,
-            )
-            .map_err(|e| Error { message: e })?,
+    let wrows = syn(layout, rows_id);
+    let wnorm = syn(layout, normed_id);
+    let fold = (Extent::lit(heads), Extent::lit(m), Extent::lit(d));
+    let (rows_e, cols_e) = (Extent::lit(window_rows), Extent::lit(d));
+    let mut ops: Vec<EmittedOp<T>> = vec![
+        crate::emit::try_assemble_block_fold(
+            &format!("rmfold_o{t}"),
+            fold,
+            (&rb(&x, m, full), &rb(&wrows, window_rows, d)),
+            crate::emit::BlockFold::ColsToRows,
             sym_id_base,
             layout,
         )
-        .map_err(Error::from)?;
-        if let Some(split) = split {
-            ops.extend(split);
-        } else {
-            ops.push(assemble_reduce_off(
-                &rmmean_op,
-                "mean",
-                t_rows,
-                f_cols,
-                // The data window is head `h`'s `[m, d]` slab of the `[m, full]` square — `col_of`'s
-                // whole-block shift, minted against the buffer's own handle.
-                win_reduce_data(
-                    layout,
-                    &sq16_h,
-                    win,
-                    t_rows,
-                    f_cols,
-                    crate::superdsc_opspec::Df::Fp16,
-                    &format!("{rmmean_op}: squares"),
-                )
-                .map_err(|e| Error { message: e })?,
-                win_reduce_accum(
-                    layout,
-                    &mean_h,
-                    crate::addr::DevOff::ZERO,
-                    t_rows,
-                    crate::superdsc_opspec::Df::Fp16,
-                    &format!("{rmmean_op}: mean"),
-                )
-                .map_err(|e| Error { message: e })?,
-                crate::superdsc_opspec::Df::Fp16,
-                sym_id_base,
-                layout,
-            )?);
-        }
-        // 3. mean + eps.
-        ops.push(pw2(
-            &format!("rmeps_{prefix}"),
-            "add",
-            t_rows,
-            s_cols,
-            In::full(&mean_h),
-            In::scalar(&eps_h),
-            &meps_h,
+        .map_err(|e| Error { message: e })?,
+    ];
+    // The norm over those rows, into the normalised rows `WindowRowsNormed` — the ONE norm
+    // assembler every rmsnorm door emits, in the program's form.
+    ops.extend(
+        assemble_rmsnorm(
+            RmsNorm {
+                prefix: &format!("o{t}"),
+                rows_e,
+                cols_e,
+                x: &wrows,
+                out_id: normed_id,
+                eps_const: &eps_const,
+                form,
+            },
             sym_id_base,
             layout,
-        )?);
-        // 4. rinv = rsqrt(mean+eps).
-        ops.push(pw1(
-            &format!("rmrsqrt_{prefix}"),
-            "rsqrt",
-            t_rows,
-            s_cols,
-            In::full(&meps_h),
-            &rinv_h,
+            &mut crate::placement::LxScope::program(),
+        )
+        .map_err(Error::from)?,
+    );
+    ops.push(
+        crate::emit::try_assemble_block_fold(
+            &format!("rmunfold_o{t}"),
+            fold,
+            (&rb(&wnorm, window_rows, d), &rb(&out.name(), m, full)),
+            crate::emit::BlockFold::RowsToCols,
             sym_id_base,
             layout,
-        )?);
-        // 5. xn = x·rinv (r per-row of the head's block, out-broadcast over D) — the
-        //    unit form's TERMINAL multiply writes `out` directly here instead.
-        // 6. out = xn·gamma (the `[1, D]` row, mb-broadcast) — the Gw row (γ+1)
-        //    when the convention states an offset, the stored row when it does not.
-        if let Some(g) = &gamma_h {
-            ops.push(assemble_pointwise_broadcast_off(
-                &format!("rmxn_{prefix}"),
-                "multiply",
-                t_rows,
-                f_cols,
-                &[In::sliced(&x_h, win).ew(), In::col(&rinv_h).ew()],
-                &xn_h,
-                win,
-                sym_id_base,
-                layout,
-            )?);
-            let gain = gw_h.as_ref().unwrap_or(g);
-            ops.push(assemble_pointwise_broadcast_off(
-                &format!("rmg_{prefix}"),
-                "multiply",
-                t_rows,
-                f_cols,
-                &[In::sliced(&xn_h, win).ew(), In::mb(gain).ew()],
-                &out_h,
-                win,
-                sym_id_base,
-                layout,
-            )?);
-        } else {
-            ops.push(assemble_pointwise_broadcast_off(
-                &format!("rmxn_{prefix}"),
-                "multiply",
-                t_rows,
-                f_cols,
-                &[In::sliced(&x_h, win).ew(), In::col(&rinv_h).ew()],
-                &out_h,
-                win,
-                sym_id_base,
-                layout,
-            )?);
-        }
-    }
+        )
+        .map_err(|e| Error { message: e })?,
+    );
     Ok(ops)
 }
 

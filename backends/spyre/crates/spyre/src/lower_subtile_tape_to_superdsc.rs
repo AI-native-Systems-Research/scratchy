@@ -1737,6 +1737,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         lx_division: Default::default(),
         lx_writers: Default::default(),
         result_placement: Default::default(),
+        lx_floor: Default::default(),
         arrangements: std::cell::RefCell::new(std::collections::BTreeMap::new()),
         row_orders: Default::default(),
         kv_request_stride_bytes,
@@ -7770,8 +7771,8 @@ pub struct LxSlotRow {
 /// shape of the code now: [`ktir_superdsc::emit::lx_op_local_pair`] is the only door to an op-local pin, and
 /// it takes the pin's writer and reader as ONE construction (a pin with no reader cannot be built),
 /// keeps the pin's handle inside that construction (no touch after its scope), and takes the
-/// program's `&mut LxScope` (a nested pair is a borrow error; a second same-class pin in one program
-/// is refused at the pair, by name). So this walks the emitted order only to WRITE DOWN what those
+/// pin the program's `LxScope` claimed (a second same-class claim in one program holds no pin, and
+/// its norm reads whole sticks). So this walks the emitted order only to WRITE DOWN what those
 /// constructions produced.
 ///
 /// ⛔ ONE PREMISE NO TYPE CARRIES: that the device runs a launch group's programs complete-before-start
@@ -8084,6 +8085,7 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
         lx_division: _,
         lx_writers: _,
         result_placement: _,
+        lx_floor: _,
     } = l;
 
     let mut places: Vec<bundle::Placement> = placements

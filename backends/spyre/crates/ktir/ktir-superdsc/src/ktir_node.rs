@@ -455,19 +455,13 @@ pub enum Program {
     /// states `[m, H·D]` and its first access tile is one head's window
     /// `[m, D]`.
     ///
-    /// ⭐ THE HEAD-WINDOW / BLOCK-ALIGNMENT LAW (why the offsets are legal):
-    /// a stick-blocked `[m, H·D]` tensor places element `(r, h·D + c)` at
-    /// `h·D·m + (c/64)·(m·64) + r·64 + c%64` (D is a 64-multiple — every head
-    /// dim this crate serves is), and a `[m, D]` op at base offset `h·D·m`
-    /// places `(r, c)` at exactly the same address — the head window is a
-    /// WHOLE-BLOCK SHIFT of the op's own block, which is the one offset class
-    /// `pointwise.rs`/`reduce.rs` accept for their stick-major rank-2 form.
-    /// The synthetics ([`crate::place::SynthRole`] `Sq16`/`Mean`/`Meps`/`Rinv`,
-    /// plus `Xn` in the gained form) are declared ONCE at the full re-laid
-    /// footprints — `[H·m, D]` for the pointwise ones, `[H·m, stick]` for the
-    /// reduced ones — and addressed per head through the same law, so a
-    /// program's heads share one set of buffers the way the un-fused form's
-    /// one norm did.
+    /// ⭐ THE HEAD WINDOWS ARE ROWS: a stick-blocked `[m, H·D]` tensor's head
+    /// window `h` is a stick-major `[m, D]` block (D is a 64-multiple — every
+    /// head dim this crate serves is), so the windows ARE the row blocks of one
+    /// stick-major `[H·m, D]`, one block fold away (`emit::try_assemble_block_fold`).
+    /// The door folds them there ([`crate::place::SynthRole::WindowRows`]), runs
+    /// the whole-row norm over the `H·m` rows, and folds the result back — a
+    /// fixed op count at every head count.
     WindowedRmsNorm {
         unit: bool,
     },
@@ -772,12 +766,14 @@ impl KtirNode {
 /// the tensors it pinned. A card bake lowers each program twice into one layout — the pass that
 /// declares the bundle's synthetics, then the real one — and the second lowers under the first's
 /// plan, with the first's tensors, rather than planning again around the first's own pins.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalkPlan {
     pub division: Option<crate::placement::WalkDivision>,
     pub writers: crate::placement::WriterDivision,
     pub placement: crate::placement::ResultPlacement,
     pub pinned: Vec<crate::place::PlaceId>,
+    /// The lowest op-local slot the program holds, which its plan and core-local pins stay below.
+    pub floor: crate::placement::LiveSlotFloor,
 }
 
 /// What a node's lowering mints an intermediate for ([`KtirNode::minted`]): an SSA value's own

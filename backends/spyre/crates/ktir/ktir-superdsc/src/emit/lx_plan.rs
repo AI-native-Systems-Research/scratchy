@@ -29,8 +29,8 @@ use super::lower_ktir_to_superdsc::{Error, err};
 use crate::ktir_node::KtirNode;
 use crate::place::{PlaceId, SynthId};
 use crate::placement::{
-    BundleLayout, LxPin, LxPlanWindow, LxProbe, LxShare, LxTouch, PinDivision, ResultPlacement,
-    WalkDivision, WriterDivision, WriterOffers,
+    BundleLayout, LiveBand, LiveHeldTop, LiveSlotFloor, LxPin, LxPlanWindow, LxProbe, LxShare,
+    LxTouch, PinDivision, ResultPlacement, WalkDivision, WriterDivision, WriterOffers,
 };
 
 /// The 128-byte pin granularity [`BundleLayout::synth_lx_core_local`] reserves at.
@@ -137,6 +137,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
         layout.lx_division.set(done.division);
         layout.lx_writers.set(done.writers);
         layout.result_placement.set(done.placement);
+        layout.lx_floor.set(Some(done.floor));
         return Ok(None);
     }
     let minted = || -> BTreeSet<u32> {
@@ -147,7 +148,6 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .copied()
             .collect()
     };
-    let free = layout.lx_plan_room();
     let record = || {
         node.minted
             .lock()
@@ -155,6 +155,10 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .clone()
     };
     let mut best: Option<Scored> = None;
+    // The lowest op-local slot this program holds, folded over its probes (each claims the same
+    // pins, and the own division's always runs): its plan stays below it, as every core-local pin
+    // the program declares does.
+    let mut floor = LiveSlotFloor::OPEN;
     // The ops' own division first, so a tie keeps it; taking the writers' offers joins once the
     // ops' own probe has seen one, and the second placement right after a probe that crowded the
     // window. Each batch count is one batch a core group: its rows whole, and its rows over the
@@ -221,7 +225,13 @@ pub(crate) fn plan<T: crate::collective::Tp>(
                     .collect(),
             )
         }));
-        let residency = choose(&touches, &minted(), &life, free);
+        floor = floor.min(LiveSlotFloor::of_program(
+            &copy,
+            ops.iter()
+                .flat_map(|e| e.arg_bindings.iter())
+                .filter_map(|a| copy.id_of(&a.buffer)),
+        ));
+        let residency = choose(&touches, &minted(), &life, layout.lx_plan_room_below(floor));
         // A probe that left a value out for want of room is probed next with each lane-for-lane
         // result over the operand it reads for the last time.
         if residency.crowded && choice.placement == ResultPlacement::Minted {
@@ -267,6 +277,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
     layout.lx_division.set(choice.groups);
     layout.lx_writers.set(choice.writers);
     layout.result_placement.set(choice.placement);
+    layout.lx_floor.set(Some(floor));
     let pinned: Vec<PlaceId> = chosen.iter().map(|c| PlaceId::Act(c.tid)).collect();
     let reach = chosen
         .iter()
@@ -293,6 +304,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
         writers: choice.writers,
         placement: choice.placement,
         pinned,
+        floor,
     });
     Ok(Some(window))
 }
@@ -441,7 +453,7 @@ fn choose(
             Some((tid, per_core, lifetime))
         })
         .collect();
-    let kept = place(&candidates, free);
+    let kept = place(&candidates, |_| 0..free);
     Residency {
         crowded: kept.len() < candidates.len(),
         kept,
@@ -477,11 +489,13 @@ pub enum Access {
 }
 
 /// One program of a bundle, as the bundle's probes lowered it ([`plan_bundle`]): each op's tensors,
-/// with how the op touches each, and how each op hands each tensor out to its cores under each
-/// division a kept value can bind.
+/// with how the op touches each, how each op hands each tensor out to its cores under each
+/// division a kept value can bind, and the top of the LX bytes the program held as it lowered
+/// into the layout ([`BundleLayout::lx_held_over`]).
 pub struct ProgramProbe {
     pub ops: Vec<Vec<(PlaceId, Access)>>,
     pub shares: ProbeShares,
+    pub held: LiveHeldTop,
 }
 
 /// How a program's ops hand each tensor out to their cores, once per probe ([`LxProbe::binds`]): with
@@ -501,8 +515,8 @@ impl ProbeShares {
     }
 }
 
-/// What [`plan_bundle`] keeps in LX: each value with its pin at an offset into the bytes the plan
-/// holds, and how far those bytes reach.
+/// What [`plan_bundle`] keeps in LX: each value with its pin in its span's band ([`LiveBand`]), and
+/// how far the pins reach.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BundlePlan {
     pins: Vec<(SynthId, LxPin)>,
@@ -510,23 +524,15 @@ pub struct BundlePlan {
 }
 
 impl BundlePlan {
-    /// Reserve the plan's bytes above every byte a program has held
-    /// ([`BundleLayout::reserve_lx_above_peak`]) and declare each kept value core-local at its pin
-    /// there, so the real pass reads and writes it in LX.
+    /// Hold the plan's bytes ([`BundleLayout::hold_lx_bundle_plan`]) and declare each kept value
+    /// core-local at its pin, so the real pass reads and writes it in LX.
     pub fn declare(&self, layout: &BundleLayout) {
         if self.pins.is_empty() {
             return;
         }
-        let window = layout.reserve_lx_above_peak(self.reach);
+        layout.hold_lx_bundle_plan(self.reach);
         for &(id, pin) in &self.pins {
-            layout.synth_lx_planned(
-                id,
-                LxPin {
-                    per_core: pin.per_core,
-                    at: window.base() + pin.at,
-                    binds: pin.binds,
-                },
-            );
+            layout.synth_lx_planned(id, pin);
         }
     }
 }
@@ -548,8 +554,10 @@ impl BundlePlan {
 /// - every op touching it hands each core the same slice ([`one_slice`]) under the division it binds
 ///   ([`bindings`]): its ops' own when they agree there, else rows first.
 ///
-/// The kept values are placed by their lifetimes, in program steps, within the bytes no program held
-/// ([`BundleLayout::lx_unused_room`]).
+/// The kept values are placed by their lifetimes, in program steps, each in its span's band
+/// ([`LiveBand`]): above the bytes every program of its lifetime held as it lowered and below every
+/// op-local slot one of them holds. A program's plan and a slot hold their bytes only while their
+/// own program runs, so a value living over other programs may use them.
 pub fn plan_bundle(
     bundles: &[Vec<ProgramProbe>],
     keepable: impl Fn(PlaceId) -> Option<SynthId>,
@@ -563,9 +571,15 @@ pub fn plan_bundle(
         life: Lifetime,
     }
     let mut seen: BTreeMap<PlaceId, Seen> = BTreeMap::new();
+    // Each program step's band: above the bytes it held, below the lowest op-local slot it holds.
+    let mut bands: Vec<LiveBand> = Vec::new();
     let mut step = 0usize;
     for (b, programs) in bundles.iter().enumerate() {
         for program in programs {
+            bands.push(LiveBand::of_program(
+                program.held,
+                LiveSlotFloor::of_program(layout, program.ops.iter().flatten().map(|&(id, _)| id)),
+            ));
             for &(id, access) in program.ops.iter().flatten() {
                 let s = seen.entry(id).or_insert_with(|| Seen {
                     bundles: BTreeSet::new(),
@@ -624,7 +638,15 @@ pub fn plan_bundle(
         .zip(&candidates)
         .map(|(i, &(_, per_core, life, _))| (i, per_core, life))
         .collect();
-    let pins: Vec<(SynthId, LxPin)> = place(&indexed, layout.lx_unused_room())
+    // A value lives over its lifetime's programs, so it stays in the band they all leave it.
+    let room = |i: u32| {
+        let life = candidates[i as usize].2;
+        bands[life.start..life.end]
+            .iter()
+            .fold(LiveBand::OPEN, |band, &b| band.join(b))
+            .bytes()
+    };
+    let pins: Vec<(SynthId, LxPin)> = place(&indexed, room)
         .into_iter()
         .map(|c| {
             let (kept, _, _, binds) = candidates[c.tid as usize];
@@ -696,11 +718,14 @@ fn bindings<'a>(
 }
 
 /// torch-spyre's greedy placement (`GreedyLayoutSolver.plan_layout`, `greedy_solver.py`) of each
-/// candidate's slice in `limit` bytes. Time walks the candidates' starts and ends in order; at each
-/// tick the tensors whose lifetime ends there free their bytes first, then each one whose lifetime
-/// starts there takes the lowest address that holds it ([`free_block`]). One that finds none stays in
-/// HBM.
-fn place(candidates: &[(u32, u64, Lifetime)], limit: u64) -> Vec<Candidate> {
+/// candidate's slice in the bytes `room` gives it. Time walks the candidates' starts and ends in
+/// order; at each tick the tensors whose lifetime ends there free their bytes first, then each one
+/// whose lifetime starts there takes the lowest address in its room that holds it
+/// ([`free_block`]). One that finds none stays in HBM.
+fn place(
+    candidates: &[(u32, u64, Lifetime)],
+    room: impl Fn(u32) -> std::ops::Range<u64>,
+) -> Vec<Candidate> {
     let ticks: BTreeSet<usize> = candidates
         .iter()
         .flat_map(|&(_, _, l)| [l.start, l.end])
@@ -712,7 +737,7 @@ fn place(candidates: &[(u32, u64, Lifetime)], limit: u64) -> Vec<Candidate> {
         live.retain(|&(_, _, end)| end != t);
         for &(tid, per_core, _) in candidates.iter().filter(|&&(_, _, l)| l.start == t) {
             let size = pin_bytes(per_core);
-            if let Some(at) = free_block(&live, size, limit) {
+            if let Some(at) = free_block(&live, size, room(tid)) {
                 live.push((at, size, candidates_end(candidates, tid)));
                 placed.push(Candidate { tid, per_core, at });
             }
@@ -729,17 +754,20 @@ fn candidates_end(candidates: &[(u32, u64, Lifetime)], tid: u32) -> usize {
         .map_or(0, |&(_, _, l)| l.end)
 }
 
-/// torch-spyre's `_find_free_block`: the lowest address `size` bytes fit at among the `live`
-/// placements in `limit` bytes — address 0 when nothing is live or the lowest live tensor starts at
-/// least `size` in, else the 128-byte boundary above every live tensor, else the first gap between
-/// them that holds it.
-fn free_block(live: &[(u64, u64, usize)], size: u64, limit: u64) -> Option<u64> {
-    if limit < size {
+/// torch-spyre's `_find_free_block`, over the bytes `room` names: the address `size` bytes fit at
+/// among the `live` placements — `room`'s start when no live tensor reaches into the `size` bytes
+/// there, else the 128-byte boundary above every live tensor, else the first gap between them that
+/// holds it.
+fn free_block(live: &[(u64, u64, usize)], size: u64, room: std::ops::Range<u64>) -> Option<u64> {
+    let fits = |at: u64| at >= room.start && at + size <= room.end;
+    if !fits(room.start) {
         return None;
     }
-    let lowest = live.iter().map(|&(at, _, _)| at).min();
-    if lowest.is_none_or(|lo| lo >= size) {
-        return Some(0);
+    if live
+        .iter()
+        .all(|&(at, bytes, _)| at + bytes <= room.start || room.start + size <= at)
+    {
+        return Some(room.start);
     }
     let highest = live
         .iter()
@@ -747,7 +775,7 @@ fn free_block(live: &[(u64, u64, usize)], size: u64, limit: u64) -> Option<u64> 
         .max()
         .unwrap_or(0);
     let above = highest.div_ceil(PIN_ALIGN) * PIN_ALIGN;
-    if above + size <= limit {
+    if fits(above) {
         return Some(above);
     }
     let mut spans: Vec<(u64, u64)> = live
@@ -764,7 +792,7 @@ fn free_block(live: &[(u64, u64, usize)], size: u64, limit: u64) -> Option<u64> 
     }
     merged.windows(2).find_map(|w| {
         let from = w[0].1.div_ceil(PIN_ALIGN) * PIN_ALIGN;
-        (w[1].0 >= from + size).then_some(from)
+        (w[1].0 >= from + size && fits(from)).then_some(from)
     })
 }
 
@@ -869,7 +897,7 @@ mod tests {
                 (3, 512, at(2, 4)),
                 (4, 512, at(2, 3)),
             ],
-            1024,
+            |_| 0..1024,
         );
         assert_eq!(
             placed.iter().map(|c| (c.tid, c.at)).collect::<Vec<_>>(),
@@ -882,9 +910,37 @@ mod tests {
     #[test]
     fn a_tensor_takes_the_first_gap_that_holds_it() {
         let live = [(0, 256, 9), (512, 128, 9), (768, 256, 9)];
-        assert_eq!(free_block(&live, 256, 1024), Some(256), "the gap 256..512");
-        assert_eq!(free_block(&live, 384, 1024), None, "no gap holds 384");
-        assert_eq!(free_block(&[], 2048, 1024), None, "past the limit");
+        assert_eq!(
+            free_block(&live, 256, 0..1024),
+            Some(256),
+            "the gap 256..512"
+        );
+        assert_eq!(free_block(&live, 384, 0..1024), None, "no gap holds 384");
+        assert_eq!(free_block(&[], 2048, 0..1024), None, "past the limit");
+    }
+
+    /// A value's band starts where its span's programs stop holding bytes: it takes the band's start
+    /// when nothing live reaches there, the boundary above what does, and nothing when the band is
+    /// empty.
+    #[test]
+    fn a_tensor_takes_the_lowest_free_byte_of_its_band() {
+        assert_eq!(
+            free_block(&[], 256, 512..1024),
+            Some(512),
+            "the band's start"
+        );
+        let live = [(512, 128, 9)];
+        assert_eq!(
+            free_block(&live, 256, 512..1024),
+            Some(640),
+            "above the live tensor"
+        );
+        assert_eq!(
+            free_block(&live, 256, 900..1024),
+            None,
+            "the band holds 124 bytes"
+        );
+        assert_eq!(free_block(&[], 128, 1024..512), None, "an empty band");
     }
 
     /// ⭐ torch-spyre's counted-loop widening: a tensor born before the walk and read inside it lives
@@ -920,15 +976,20 @@ mod tests {
         assert_eq!(span("out"), (5, 6), "out: after the walk");
     }
 
-    /// One program as the bundle's probe sees it: each op's tensors with how it touches them, and the
-    /// slices its ops hand each tensor.
-    fn program(ops: &[&[(u32, Access)]], shares: &[(u32, LxShare)]) -> ProgramProbe {
-        probed(ops, shares, shares)
+    /// One program as the bundle's probe sees it: each op's tensors with how it touches them, the
+    /// slices its ops hand each tensor, and the bytes it holds in `layout` as it lowers there.
+    fn program(
+        layout: &BundleLayout,
+        ops: &[&[(u32, Access)]],
+        shares: &[(u32, LxShare)],
+    ) -> ProgramProbe {
+        probed(layout, ops, shares, shares)
     }
 
     /// [`program`] whose ops hand tensors out one way under the probe binding their own division and
     /// another under the probe binding rows first.
     fn probed(
+        layout: &BundleLayout,
         ops: &[&[(u32, Access)]],
         own: &[(u32, LxShare)],
         rows_first: &[(u32, LxShare)],
@@ -948,6 +1009,7 @@ mod tests {
                 own: ids(own),
                 rows_first: ids(rows_first),
             },
+            held: layout.lx_held_over(|| ()).1,
         }
     }
 
@@ -963,12 +1025,15 @@ mod tests {
         let sticks = slices(128, &[0, 64, 128, 192]);
         let rows = slices(128, &[0, 256, 512, 768]);
         let other = slices(128, &[0, 0, 0, 0]);
+        let layout = BundleLayout::default();
         let decode = probed(
+            &layout,
             &[&[(10, W)], &[(10, R)]],
             &[(10, sticks.clone()), (10, sticks.clone())],
             &[(10, rows.clone()), (10, rows.clone())],
         );
         let prefill = probed(
+            &layout,
             &[
                 &[(11, W), (12, W), (13, W)],
                 &[(11, R)],
@@ -996,7 +1061,7 @@ mod tests {
             PlaceId::Act(t) => Some(SynthId::Act(t)),
             _ => None,
         };
-        let plan = plan_bundle(&[vec![decode, prefill]], keepable, &BundleLayout::default());
+        let plan = plan_bundle(&[vec![decode, prefill]], keepable, &layout);
         assert_eq!(
             plan.pins
                 .iter()
@@ -1022,8 +1087,13 @@ mod tests {
     fn a_value_stays_in_lx_only_when_it_lives_and_dies_in_one_bundle() {
         use Access::{Reads as R, Writes as W};
         let even = slices(128, &[0, 64, 128, 192]);
+        // t9 is core-local already: its program's own form put it in LX, so every program after
+        // holds its bytes.
+        let layout = BundleLayout::default();
+        layout.synth_lx_core_local(9u32, 128);
         let body = vec![
             program(
+                &layout,
                 &[&[(1, R), (2, W)], &[(3, W), (4, W), (5, W), (6, W), (7, W)]],
                 &[
                     (2, even.clone()),
@@ -1035,6 +1105,7 @@ mod tests {
                 ],
             ),
             program(
+                &layout,
                 &[&[(2, R), (3, R), (4, R), (5, R), (6, R), (7, R), (1, W)]],
                 &[
                     (2, even.clone()),
@@ -1046,19 +1117,17 @@ mod tests {
                 ],
             ),
             program(
+                &layout,
                 &[&[(8, W), (9, W)], &[(8, R), (9, R)]],
                 &[(8, even.clone()), (9, even.clone())],
             ),
         ];
-        let suffix = vec![program(&[&[(4, R)]], &[(4, even.clone())])];
+        let suffix = vec![program(&layout, &[&[(4, R)]], &[(4, even.clone())])];
         // t3 is a collective's operand and t7 no intermediate: neither is keepable.
         let keepable = |id: PlaceId| match id {
             PlaceId::Act(t) if [1, 2, 4, 5, 6, 8, 9].contains(&t) => Some(SynthId::Act(t)),
             _ => None,
         };
-        // t9 is core-local already: its program's own form put it in LX.
-        let layout = BundleLayout::default();
-        layout.synth_lx_core_local(9u32, 128);
         let plan = plan_bundle(&[body, suffix], keepable, &layout);
         assert_eq!(
             plan.pins
@@ -1075,8 +1144,10 @@ mod tests {
              core-local already"
         );
         assert_eq!(
-            plan.reach, 256,
-            "t2 and t6 live together, one slot each; t8 is born after both die and takes t2's"
+            plan.reach,
+            crate::placement::LX_PIN_BASE + 128 + 256,
+            "above t9's 128 bytes, which every program holds, t2 and t6 live together, one slot \
+             each; t8 is born after both die and takes t2's"
         );
     }
 }

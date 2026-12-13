@@ -574,6 +574,12 @@ pub struct BundleLayout {
     /// is lowered under a plan ([`ResultPlacement`]); [`ResultPlacement::Minted`] otherwise.
     #[serde(skip)]
     pub result_placement: std::cell::Cell<ResultPlacement>,
+    /// ⭐ THE PLANNED PROGRAM'S LIVE SLOT FLOOR — the lowest op-local slot the program lowered under
+    /// a plan holds ([`LiveSlotFloor`]), set and cleared with [`Self::lx_division`]: its plan and its
+    /// core-local pins stay below it ([`Self::lx_floor_now`]). `None` outside a planned program,
+    /// where the floor is the layout's lowest slot.
+    #[serde(skip)]
+    pub lx_floor: std::cell::Cell<Option<LiveSlotFloor>>,
     /// THE arrangement authority: `tensor name → its ONE device [`StickLayout`]`. The FIRST op to
     /// address a tensor declares its layout; every later op must address it EQUIVALENTLY
     /// ([`StickLayout::addr_eq`]) or `declare_arrangement` returns a build `Err` naming the tensor. A
@@ -788,13 +794,15 @@ pub struct LxAlloc {
     /// only when a scratchpad plan's program has lowered and nothing was pinned above the plan's
     /// window ([`BundleLayout::release_lx_plan`]).
     pub next: u64,
-    /// The highest [`Self::next`] has reached: every byte a core-local pin has held. The op-local
-    /// slots stay above it, so a slot never lands on bytes a plan held, and the bundle's recorded
-    /// pin window ([`BundleLayout::lx_window_bytes`]) is measured to it.
+    /// The highest [`Self::next`] has reached: every byte a core-local pin or a plan has held, over
+    /// every program. The window's extent ([`BundleLayout::lx_window_bytes`]).
     pub peak: u64,
-    /// Next free byte for OP-LOCAL shared slots, bumping DOWN from [`LX_PIN_END`]. The two
-    /// cursors are independent by construction — only [`lx_window_fits`] asserts they never
-    /// meet — so a chunk pin landing later in walk order can never eat a slot reserved earlier.
+    /// The highest [`Self::next`] has reached since the program lowering now began
+    /// ([`BundleLayout::lx_held_over`]): the top of the bytes that program holds ([`LiveHeldTop`]).
+    held: u64,
+    /// Next free byte for OP-LOCAL shared slots, bumping DOWN from [`LX_PIN_END`]. While programs
+    /// lower, the two cursors never meet ([`lx_window_fits`]), so a chunk pin landing later in
+    /// walk order can never eat a slot reserved earlier.
     pub next_down: u64,
     /// Sum of the op-local slot footprints reserved so far — the [`lx_window_fits`] term the
     /// allocator guard and the `lx_form` witness both read (one number, two consults).
@@ -808,10 +816,12 @@ pub struct LxAlloc {
     /// The shared slot's start address per footprint class (bytes) — one slot per class,
     /// every op-local pin of that class resolving to the same address ([`LxAlloc::next_down`]).
     pub op_local_slots: std::collections::BTreeMap<u64, u64>,
-    /// The names declared OP-LOCAL ([`BundleLayout::synth_lx_op_local`]): short-lived scratch
-    /// whose def and use both live inside one assembly call, so same-class names share a slot
-    /// under [`crate::emit::lx_op_local_pair`]'s construction.
-    pub op_local: std::collections::BTreeSet<String>,
+    /// Every name an op-local claim has asked a slot for ([`BundleLayout::synth_lx_op_local`]), with
+    /// the ONE answer its first claim got ([`OpLocalSlot`]). A `Slotted` name is short-lived scratch
+    /// whose def and use both live inside one assembly call, so same-class names share a slot under
+    /// [`crate::emit::lx_op_local_pair`]'s construction. One map, so a name is never both, and never
+    /// asked twice.
+    pub op_local: std::collections::BTreeMap<String, OpLocalSlot>,
     /// Pinned byte address per synth name.
     pub map: std::collections::BTreeMap<String, u64>,
     /// Declared footprint (bytes) per name — the resolve-time window guard's bound. For a
@@ -829,16 +839,28 @@ pub struct LxAlloc {
     /// [`SynthAlloc::sizes`], so a tensor's residency never changes the width an op sweeps it at.
     pub full_sizes: std::collections::BTreeMap<String, u64>,
 }
+/// The one answer an op-local name's first claim got, which every later claim of the name reads —
+/// so the bake's declare pass and its real pass lower one norm in one form, however the window has
+/// filled between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpLocalSlot {
+    /// The name holds its class's shared slot.
+    Slotted,
+    /// The class's slot did not fit the window: the name holds none.
+    Declined,
+}
+
 impl Default for LxAlloc {
     fn default() -> Self {
         LxAlloc {
             next: LX_PIN_BASE,
             peak: LX_PIN_BASE,
+            held: LX_PIN_BASE,
             next_down: LX_PIN_END,
             op_local_bytes: 0,
             prob_pin_bytes: 0,
             op_local_slots: std::collections::BTreeMap::new(),
-            op_local: std::collections::BTreeSet::new(),
+            op_local: std::collections::BTreeMap::new(),
             map: std::collections::BTreeMap::new(),
             sizes: std::collections::BTreeMap::new(),
             core_local: std::collections::BTreeMap::new(),
@@ -849,23 +871,95 @@ impl Default for LxAlloc {
 }
 
 /// ⭐ ONE PROGRAM's op-local LX scope — created ONCE per program by the lowering door that lowers it,
-/// and handed `&mut` to every op-local pin ([`crate::emit::lx_op_local_pair`]) the program states. It
-/// records the footprint classes the program has already pinned, so a second same-class pin in one
-/// program is refused at the pair. Its one constructor is crate-private, called by the door that
+/// and handed `&mut` to every op-local claim ([`BundleLayout::claim_op_local`]) the program makes.
+/// It records the footprint classes the program has already pinned, so a second same-class claim in
+/// one program finds the slot taken. Its one constructor is crate-private, called by the door that
 /// lowers one program (`whole_function::lower_function_folded`, the per-op rmsnorm door), so a scope
 /// is never carried across two programs and no caller outside the crate can mint one:
 /// ```compile_fail,E0624
 /// let _ = ktir_superdsc::placement::LxScope::program(); // E0624: private associated function
 /// ```
 ///
-/// ⚖️ WHY THE SECOND-PIN REFUSAL IS A MAP AND NOT A MOVED VALUE. A class is a pin's 128-aligned
-/// footprint in bytes, derived from the pin's dims, so the class SET is known only when the bake
-/// lowers the program (31-33 classes on the shipped granites) — it cannot be one `ClassSlot` field
-/// per class for the compiler to move. The refusal is therefore a NAMED BUILD ERROR at the pair
-/// (`#[forward]` expansion), never a card fault.
+/// ⚖️ WHY THE TAKEN SLOT IS A MAP AND NOT A MOVED VALUE. A class is a pin's 128-aligned footprint
+/// in bytes, derived from the pin's dims, so the class SET is known only when the bake lowers the
+/// program — it cannot be one `ClassSlot` field per class for the compiler to move. The claim's answer is therefore read at `#[forward]` expansion, and a
+/// claim that finds its slot taken holds no pin.
 #[derive(Debug)]
 pub struct LxScope {
     classes: std::collections::BTreeMap<OpLocalClass, String>,
+}
+
+/// ⭐ THE LOWEST OP-LOCAL SLOT LIVE OVER A SPAN OF PROGRAMS — the LX byte a value living over that
+/// span must stay below. An op-local slot holds its pin only inside the programs that claim it
+/// ([`LxScope`]), so over a span whose programs touch no slot the floor is [`LX_PIN_END`], and a
+/// value kept there may use bytes a slot holds in other programs. Minted only from a program's own
+/// pins ([`Self::of_program`]) and narrowed only by [`Self::min`], so no caller names a raw address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveSlotFloor(u64);
+
+impl LiveSlotFloor {
+    /// The floor over no program: the window's end.
+    pub const OPEN: LiveSlotFloor = LiveSlotFloor(LX_PIN_END);
+
+    /// The floor one program sets: the lowest slot among the op-local pins it touches.
+    pub fn of_program(layout: &BundleLayout, touched: impl IntoIterator<Item = PlaceId>) -> Self {
+        touched
+            .into_iter()
+            .filter_map(|id| layout.lx_op_local_slot(id))
+            .fold(Self::OPEN, |f, slot| Self(f.0.min(slot)))
+    }
+
+    /// The floor over two spans together.
+    pub fn min(self, other: Self) -> Self {
+        Self(self.0.min(other.0))
+    }
+}
+
+/// ⭐ THE TOP OF THE LX BYTES ONE PROGRAM HOLDS from [`LX_PIN_BASE`] — every core-local pin
+/// declared before or while it lowers (they are never handed back) and its own scratchpad plan's
+/// window. Minted only by measuring the program as it lowers ([`BundleLayout::lx_held_over`]), so
+/// no caller names a raw address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveHeldTop(u64);
+
+/// ⭐ THE LX BYTES A VALUE LIVING OVER A SPAN OF PROGRAMS MAY HOLD — above every byte a program of
+/// the span holds ([`LiveHeldTop`]) and below every op-local slot one of them holds
+/// ([`LiveSlotFloor`]). A program's plan and a slot hold their bytes only while their own program
+/// runs, so a value over a span leaves alone only what that span's programs hold, never every byte
+/// some program of the layout once held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveBand {
+    low: u64,
+    high: u64,
+}
+
+impl LiveBand {
+    /// The band over no program: the whole pin window.
+    pub const OPEN: LiveBand = LiveBand {
+        low: LX_PIN_BASE,
+        high: LX_PIN_END,
+    };
+
+    /// The band one program leaves a value living over it.
+    pub fn of_program(held: LiveHeldTop, floor: LiveSlotFloor) -> Self {
+        Self {
+            low: held.0,
+            high: floor.0,
+        }
+    }
+
+    /// The band over two spans together.
+    pub fn join(self, other: Self) -> Self {
+        Self {
+            low: self.low.max(other.low),
+            high: self.high.min(other.high),
+        }
+    }
+
+    /// Its bytes, from a pin-aligned start; empty where the span's programs hold them all.
+    pub fn bytes(self) -> std::ops::Range<u64> {
+        align128(self.low)..self.high
+    }
 }
 
 /// An op-local pin's FOOTPRINT CLASS: its fp16 footprint, 128-aligned, in bytes. Every pin of one
@@ -874,6 +968,23 @@ pub struct LxScope {
 /// ([`LxScope`]) cannot key on different footprints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OpLocalClass(u64);
+
+/// ⭐ AN OP-LOCAL PIN ITS PROGRAM HOLDS — the pin's operand spelling and its one shape, minted only
+/// by [`BundleLayout::claim_op_local`] once the pin's class has its slot, and opened only by
+/// [`crate::emit::lx_op_local_pair`], which builds the pin's writer and reader from it. Its fields
+/// are private, so no other code reads the spelling or holds a pin it did not claim.
+#[derive(Debug)]
+pub struct ClaimedPin {
+    name: String,
+    shape: OpLocalShape,
+}
+
+impl ClaimedPin {
+    /// The pin's spelling and shape, for the pair that writes and reads it.
+    pub(crate) fn into_parts(self) -> (String, OpLocalShape) {
+        (self.name, self.shape)
+    }
+}
 
 /// An op-local pin's SHAPE: `rows` one-stick fp16 rows — the per-row scalar an op chain writes and
 /// reads back (the rmsnorm `rinv`). `rows` is non-zero by construction, so the footprint is at
@@ -1311,6 +1422,7 @@ impl std::hash::Hash for BundleLayout {
             lx_division: _,
             lx_writers: _,
             result_placement: _,
+            lx_floor: _,
             arrangements: _,
             row_orders: _,
             kv_request_stride_bytes,
@@ -1688,33 +1800,38 @@ impl BundleLayout {
     /// [`LX_PIN_BASE`]) can never eat a slot reserved earlier — the only place the two regions
     /// are compared is [`lx_window_fits`].
     ///
-    /// ⛔ PANICS when the two regions would meet — computed by [`lx_window_fits`], the same
-    /// one-function budget the `lx_form` admission witness reads — so this runs at
-    /// `#[forward]` expansion AS the cargo-build guard: a bundle whose pins do not fit the
-    /// frontend's LX window is unbuildable, not silently overlapping dxp's own LX allocations.
-    fn synth_lx_op_local(&self, id: PlaceId, class: OpLocalClass) {
+    /// ⭐ A CLASS SLOTS ONLY WHERE IT FITS. A slot holds its pin only inside the programs claiming
+    /// its class, so it fits when it clears the core-local bytes the claiming program holds now (its
+    /// plan and pins, [`LxAlloc::next`]); a later program's plan and pins keep below it by that
+    /// program's [`LiveSlotFloor`], and the bundle's plan by its values' floors. The answer is
+    /// returned: `false` slots nothing and pins no name. The claim ([`Self::claim_op_local`]) turns
+    /// that answer into its type.
+    ///
+    /// ⭐ THE ANSWER IS ONE FACT PER NAME ([`OpLocalSlot`]). The first claim of a name decides it,
+    /// and every later claim reads that decision — never a fresh fit against a window that has
+    /// filled since (a declined norm's whole-stick `Rinv`, which the scratchpad plan may make
+    /// core-local, would otherwise be claimed as the fused head's pin on the next pass).
+    fn synth_lx_op_local(&self, id: PlaceId, class: OpLocalClass) -> bool {
         let name = id.to_string();
         let mut a = self.lx.borrow_mut();
-        if a.map.contains_key(&name) {
-            return;
+        if let Some(&decided) = a.op_local.get(&name) {
+            return decided == OpLocalSlot::Slotted;
         }
         let fp = class.bytes();
+        // A new class's slot is the `fp` bytes below the lowest slot, where those bytes exist: a
+        // class wider than the room below `next_down` has no slot (a windowed norm's pin at a
+        // prefill rung's rows), rather than an address below the scratchpad's start.
         let (slot, added) = match a.op_local_slots.get(&fp) {
-            Some(&s) => (s, 0),
-            None => (a.next_down - fp, fp),
+            Some(&s) => (Some(s), 0),
+            None => (a.next_down.checked_sub(fp), fp),
         };
-        assert!(
-            lx_window_fits(a.peak - LX_PIN_BASE, a.op_local_bytes + added),
-            "op-local LX slots meet the core-local pins inside the frontend's LX window: the \
-             {fp}-byte class of '{name}' slots at {slot}, with core-local pins through {} and \
-             {} B of op-local slots against the {LX_PIN_END} boundary. The op-local classes are \
-             per-FOOTPRINT, so this is one class too many at this geometry — either the norm \
-             rows shrank a class away, or a chunk form this bundle also declares leaves no room \
-             for it. The `lx_form` witness reads the same budget (`lx_window_fits`), so it \
-             refusing a chunk form here is the designed alternative, not this panic.",
-            a.peak,
-            a.op_local_bytes + added
-        );
+        // The slot holds its pin only in the programs claiming its class: it must clear the bytes
+        // this program's own core-local pins and plan hold, and a later program's plan keeps below
+        // it by its floor ([`LiveSlotFloor`]).
+        let Some(slot) = slot.filter(|&s| s >= a.next) else {
+            a.op_local.insert(name, OpLocalSlot::Declined);
+            return false;
+        };
         if added > 0 {
             a.next_down = slot;
             a.op_local_bytes += added;
@@ -1722,55 +1839,64 @@ impl BundleLayout {
         }
         a.map.insert(name.clone(), slot);
         a.sizes.insert(name.clone(), fp);
-        a.op_local.insert(name);
+        a.op_local.insert(name, OpLocalSlot::Slotted);
+        true
     }
 
-    /// Claim one op-local pin for one program: its class is checked against the program's
-    /// [`LxScope`] (one pin per class per program, with or without a layout), and on a layout the
-    /// pin is slotted ([`Self::synth_lx_op_local`]). Returns the pin's operand spelling. Reached
-    /// only from [`crate::emit::lx_op_local_pair`], which builds the pin's writer and reader from it
-    /// and lets the spelling go no further.
+    /// ⭐ CLAIM ONE OP-LOCAL PIN FOR ONE PROGRAM — `Some` with the pin when its class's slot is
+    /// free to it, `None` when it is not. A slot is not free when:
+    ///
+    /// * this program already holds a pin of the class ([`LxScope`]): the class's one shared slot
+    ///   alternates only across programs, and within one program (one SDSC phase) dxp may order
+    ///   two chains' descriptors either way, so a second writer could land on the first pin
+    ///   before its reader runs;
+    /// * the class has no slot in the frontend's LX window ([`Self::synth_lx_op_local`]).
+    ///
+    /// With no layout there is no window to miss. The pin's operand spelling rides inside the
+    /// [`ClaimedPin`], which only [`crate::emit::lx_op_local_pair`] opens: it builds the pin's
+    /// writer and reader from it and lets the spelling go no further.
     pub(crate) fn claim_op_local(
         layout: Option<&BundleLayout>,
         scope: &mut LxScope,
         of: SynthId,
         role: crate::place::OpLocalRole,
         shape: OpLocalShape,
-    ) -> Result<String, String> {
+    ) -> Option<ClaimedPin> {
         let id = of.place().op_local(role);
         let name = id.to_string();
-        if let Some(l) = layout {
-            l.ids.borrow_mut().insert(name.clone(), id);
-        }
         // The pin's class, stated once: the slot it shares and the program's one-per-class rule
         // both key on it.
         let class = OpLocalClass::of(shape);
-        if let Some(first) = scope.classes.get(&class) {
-            return Err(format!(
-                "op-local LX pins '{first}' and '{name}' are both of the {}-byte class in ONE \
-                 program: the class's one shared slot alternates only across programs, and \
-                 within one program (one SDSC phase) dxp may order the two chains' descriptors \
-                 either way, so the second writer could land on the first pin before its \
-                 reader runs. Give one of them its own program, or its own class.",
-                class.bytes()
-            ));
+        if scope.classes.contains_key(&class) {
+            // The name's answer is decided here as surely as by the window: it holds no pin.
+            if let Some(l) = layout {
+                l.lx.borrow_mut()
+                    .op_local
+                    .entry(name)
+                    .or_insert(OpLocalSlot::Declined);
+            }
+            return None;
+        }
+        if let Some(l) = layout {
+            if !l.synth_lx_op_local(id, class) {
+                return None;
+            }
+            l.ids.borrow_mut().insert(name.clone(), id);
         }
         scope.classes.insert(class, name.clone());
-        if let Some(l) = layout {
-            l.synth_lx_op_local(id, class);
-        }
-        Ok(name)
+        Some(ClaimedPin { name, shape })
     }
 
     /// [`Self::claim_op_local`] for a fixture that reads an op-local pin's windows without a
-    /// writer or reader of its own (the window mint's bounds). Test builds only.
+    /// writer or reader of its own (the window mint's bounds): the pin's spelling, when its class
+    /// slots. Test builds only.
     #[cfg(feature = "test-support")]
     pub fn claim_op_local_for_test(
         &self,
         scope: &mut LxScope,
         of: SynthId,
         shape: OpLocalShape,
-    ) -> Result<String, String> {
+    ) -> Option<String> {
         Self::claim_op_local(
             Some(self),
             scope,
@@ -1778,6 +1904,7 @@ impl BundleLayout {
             crate::place::OpLocalRole::RINV,
             shape,
         )
+        .map(|p| p.name)
     }
 
     /// Declare a synthetic intermediate LX-resident CORE-LOCALLY: every core holds only ITS OWN work
@@ -1801,18 +1928,19 @@ impl BundleLayout {
         }
         let o = a.next;
         let fp = align128(per_core_bytes.max(1));
+        let floor = self.lx_floor_now(&a);
         assert!(
-            lx_window_fits(a.next + fp - LX_PIN_BASE, a.op_local_bytes),
+            a.next + fp <= floor,
             "a core-local LX intermediate overflows the frontend's LX window: '{name}' pins at {o} \
-             with a {fp}-byte per-core slice, meeting the {} B of op-local slots already reserved \
-             against the {LX_PIN_END} boundary. Cut the op into smaller parts so one core's slice \
-             fits, or keep the tensor in HBM (`BundleLayout::synth`). The `lx_form` witness reads \
-             the same budget (`lx_window_fits`), so this chunk form being refused there instead is \
-             the designed alternative, not this panic.",
-            a.op_local_bytes
+             with a {fp}-byte per-core slice, meeting the op-local slot at {floor} this program \
+             holds. Cut the op into smaller parts so one core's slice fits, or keep the tensor in \
+             HBM (`BundleLayout::synth`). The `lx_form` witness reads the window's budget \
+             (`lx_window_fits`), so this chunk form being refused there instead is the designed \
+             alternative, not this panic."
         );
         a.next = o + fp;
         a.peak = a.peak.max(a.next);
+        a.held = a.held.max(a.next);
         a.map.insert(name.clone(), o);
         a.sizes.insert(name.clone(), fp);
         a.core_local.insert(name, PinDivision::RowsFirst);
@@ -1826,15 +1954,16 @@ impl BundleLayout {
     pub fn reserve_lx_plan(&self, bytes: u64) -> LxPlanWindow {
         let mut a = self.lx.borrow_mut();
         let base = a.next;
+        let floor = self.lx_floor_now(&a);
         assert!(
-            lx_window_fits(base + bytes - LX_PIN_BASE, a.op_local_bytes),
+            base + bytes <= floor,
             "a scratchpad plan of {bytes} B per core overflows the frontend's LX window at {base}, \
-             meeting the {} B of op-local slots already reserved against the {LX_PIN_END} boundary — \
-             the plan sized itself against the window it was handed (`lx_plan::plan`)",
-            a.op_local_bytes
+             meeting the op-local slot at {floor} its program holds — the plan sized itself against \
+             the room it was handed (`lx_plan::plan`, `lx_plan_room_below`)"
         );
         a.next = base + bytes;
         a.peak = a.peak.max(a.next);
+        a.held = a.held.max(a.next);
         LxPlanWindow {
             base,
             end: base + bytes,
@@ -1857,44 +1986,44 @@ impl BundleLayout {
         }
     }
 
-    /// The bytes a scratchpad plan may take now: from the core-local cursor up to the op-local
-    /// slots.
-    pub fn lx_plan_room(&self) -> u64 {
-        let a = self.lx.borrow();
-        a.next_down - a.next
+    /// The bytes a scratchpad plan may take now: from the core-local cursor up to `floor`, the
+    /// lowest op-local slot its program holds.
+    pub fn lx_plan_room_below(&self, floor: LiveSlotFloor) -> u64 {
+        floor.0.saturating_sub(self.lx.borrow().next)
     }
 
-    /// The bytes no core-local pin and no op-local slot has ever held: from the highest the cursor
-    /// reached ([`LxAlloc::peak`]) up to the op-local slots. What the bundle's scratchpad plan
-    /// ([`crate::emit::lx_plan::plan_bundle`]) may take once every program has lowered into the
-    /// layout.
-    pub fn lx_unused_room(&self) -> u64 {
-        let a = self.lx.borrow();
-        a.next_down - a.peak
+    /// The LX byte the program now lowering keeps its core-local bytes below: its plan's
+    /// [`Self::lx_floor`], else the layout's lowest op-local slot.
+    fn lx_floor_now(&self, a: &LxAlloc) -> u64 {
+        self.lx_floor.get().map_or(a.next_down, |f| f.0)
     }
 
-    /// Reserve `bytes` above every byte a program's pin, plan or slot has held
-    /// ([`Self::lx_unused_room`]) for the bundle's scratchpad plan. No program lowered so far lands
-    /// there, so a value kept from one program to a later one is never overwritten while it lives;
-    /// every pin declared after it lands past it.
-    ///
-    /// ⛔ PANICS past the op-local slots, as [`Self::reserve_lx_plan`] does.
-    pub fn reserve_lx_above_peak(&self, bytes: u64) -> LxPlanWindow {
-        let mut a = self.lx.borrow_mut();
-        let base = a.peak;
-        assert!(
-            lx_window_fits(base + bytes - LX_PIN_BASE, a.op_local_bytes),
-            "the bundle's scratchpad plan of {bytes} B per core overflows the frontend's LX window at \
-             {base}, meeting the {} B of op-local slots reserved against the {LX_PIN_END} boundary — \
-             it sized itself against the room no program held (`lx_unused_room`)",
-            a.op_local_bytes
-        );
-        a.next = base + bytes;
-        a.peak = a.next;
-        LxPlanWindow {
-            base,
-            end: base + bytes,
+    /// Lower one program, and the top of the LX bytes it holds while it lowers ([`LiveHeldTop`]):
+    /// what a value the bundle's scratchpad plan keeps over that program must stay above
+    /// ([`LiveBand`]).
+    pub fn lx_held_over<R>(&self, lower: impl FnOnce() -> R) -> (R, LiveHeldTop) {
+        {
+            let mut a = self.lx.borrow_mut();
+            a.held = a.next;
         }
+        let lowered = lower();
+        (lowered, LiveHeldTop(self.lx.borrow().held))
+    }
+
+    /// Hold the bundle's scratchpad plan, its values pinned below `reach` in the bands of their
+    /// spans ([`LiveBand`]): the cursor moves past it and every byte a program held, so a pin the
+    /// real pass declares afresh lands on neither.
+    ///
+    /// ⛔ PANICS past [`LX_PIN_END`].
+    pub fn hold_lx_bundle_plan(&self, reach: u64) {
+        let mut a = self.lx.borrow_mut();
+        assert!(
+            reach <= LX_PIN_END,
+            "the bundle's scratchpad plan reaches {reach} B per core, past the frontend's LX window \
+             at {LX_PIN_END} — it placed each value inside its span's band (`LiveBand`)"
+        );
+        a.next = a.peak.max(reach);
+        a.peak = a.next;
     }
 
     /// Declare a PLANNED tensor core-local at its pin ([`Self::lx_planned`]), inside the window the
@@ -1930,18 +2059,26 @@ impl BundleLayout {
         self.lx.borrow().op_local_bytes
     }
 
-    /// ⭐ THE PIN WINDOW ITSELF, as one number — the exact budget the bake's own
-    /// [`lx_window_fits`] guard proved for this layout: the core-local pin bytes
-    /// ([`Self::lx_core_local_bytes`], the up-cursor's highest reach above
-    /// [`LX_PIN_BASE`]) plus the op-local slot bytes
-    /// ([`Self::lx_op_local_slot_bytes`]). This is the number the emulator's
-    /// resident fused path charges per segment (auditor ruling 2026-10-27): the
-    /// card holds exactly these pins for a fused segment's run and nothing else
-    /// (its intermediates are HBM synth regions), so the emulator's LX guard
-    /// proves the same window the bake accepted. Read from the layout — never
-    /// recomputed from shapes.
+    /// ⭐ THE PIN WINDOW ITSELF, as one number — every LX byte this layout pins: the bytes the
+    /// up-cursor has reached ([`LX_PIN_BASE`] to [`LxAlloc::peak`]) together with the op-local
+    /// slots ([`LxAlloc::next_down`] to [`LX_PIN_END`]), counted once where the bundle's plan
+    /// kept a value over a slot no program of its lifetime uses ([`LiveSlotFloor`]). This is the
+    /// number the emulator's resident fused path charges per segment (auditor ruling
+    /// 2026-10-27): the card holds exactly these pins for a fused segment's run and nothing else
+    /// (its intermediates are HBM synth regions), so the emulator's LX guard proves the same
+    /// window the bake accepted. Read from the layout — never recomputed from shapes.
     pub fn lx_window_bytes(&self) -> u64 {
-        self.lx_core_local_bytes() + self.lx_op_local_slot_bytes()
+        let a = self.lx.borrow();
+        let up = a.peak - LX_PIN_BASE;
+        let down = LX_PIN_END - a.next_down;
+        up + down - a.peak.saturating_sub(a.next_down)
+    }
+
+    /// The op-local slot `id` holds, when its claim slotted it ([`OpLocalSlot::Slotted`]).
+    fn lx_op_local_slot(&self, id: PlaceId) -> Option<u64> {
+        let name = id.to_string();
+        let a = self.lx.borrow();
+        (a.op_local.get(&name) == Some(&OpLocalSlot::Slotted)).then(|| a.map[&name])
     }
 
     /// Record the probability-part pins the chunk form mints beside its gathers
@@ -1971,7 +2108,7 @@ impl BundleLayout {
     /// Whether `name` was declared OP-LOCAL ([`Self::synth_lx_op_local`]) — a same-class
     /// shared-slot pin, as opposed to a core-local one.
     pub fn lx_op_local(&self, name: &str) -> bool {
-        self.lx.borrow().op_local.contains(name)
+        self.lx.borrow().op_local.get(name) == Some(&OpLocalSlot::Slotted)
     }
 
     /// Whether `name` is LX-resident CORE-LOCALLY ([`Self::synth_lx_core_local`]).
@@ -1988,7 +2125,8 @@ impl BundleLayout {
         let a = self.lx.borrow();
         a.op_local
             .iter()
-            .map(|name| {
+            .filter(|(_, decided)| **decided == OpLocalSlot::Slotted)
+            .map(|(name, _)| {
                 let fp = a.sizes[name];
                 let slot = a.map[name];
                 (name.clone(), fp, slot)

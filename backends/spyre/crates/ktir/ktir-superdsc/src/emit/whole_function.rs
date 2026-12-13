@@ -5504,6 +5504,7 @@ pub fn lower_planned<T: crate::collective::Tp>(
     layout
         .result_placement
         .set(crate::placement::ResultPlacement::Minted);
+    layout.lx_floor.set(None);
     let ops = ops?;
     if *node.minted.lock().unwrap_or_else(|p| p.into_inner()) != probed {
         return err(format!(
@@ -11722,8 +11723,8 @@ fn emit_one<T: crate::collective::Tp>(
             );
         }
         // THE FUSED GAINLESS RMSNORM — the chain whose gain leg closed as the identity. `per_op`
-        // is `[x, out]`, `rmsnorm_unit_at`'s own `split_out(.., 1)` order; the body is the SAME
-        // `assemble_rmsnorm_unit` the per-`Program` door emits, so the two doors cannot state
+        // is `[x, out]`, `rmsnorm_unit_at`'s own `split_out(.., 1)` order; the body is the ONE
+        // `assemble_rmsnorm` every norm door emits, in its unit form, so no two doors can state
         // different formulas for one norm.
         Lowering::RmsNormUnit(eps) => {
             return super::lower_ktir_to_superdsc::rmsnorm_unit_at(
@@ -11732,6 +11733,7 @@ fn emit_one<T: crate::collective::Tp>(
                 per_op,
                 sym_id_base,
                 layout,
+                lx_scope,
             );
         }
         // A DTYPE-CONVERT — one input, one output, both the RowBlocked token stream, the formats

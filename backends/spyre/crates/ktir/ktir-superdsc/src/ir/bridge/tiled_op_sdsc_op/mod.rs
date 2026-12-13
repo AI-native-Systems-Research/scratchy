@@ -54,4 +54,6 @@ pub use reduce::{
     assemble_reduce_split, reduce_opspec, reduce_opspec_df, reduce_opspec_off,
     reduce_opspec_off_divided, win_reduce_accum, win_reduce_data,
 };
-pub use rmsnorm::{assemble_rmsnorm, assemble_rmsnorm_unit, assemble_tanhsoftcap};
+pub use rmsnorm::{
+    Gain, GainConvention, NormForm, RmsNorm, assemble_rmsnorm, assemble_tanhsoftcap,
+};

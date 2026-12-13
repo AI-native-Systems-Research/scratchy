@@ -24,7 +24,32 @@
 //! which do not build on a plain `cargo test` here.
 
 use ktir_superdsc::emit;
-use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::{assemble_reduce, assemble_rmsnorm};
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::{
+    Gain, GainConvention, NormForm, RmsNorm, assemble_reduce, assemble_rmsnorm,
+};
+
+/// The fixtures' one norm: `x[rows, 576]` normalised into `t{out}` under the `[1, cols]` gamma
+/// row `gamma`, in the Scale convention — no `γ+1` row (the oneplus law has its own golden,
+/// triton-numeric's `rmsnorm_oneplus`).
+fn scale_norm<'a>(
+    prefix: &'a str,
+    rows: u32,
+    (x, gamma, eps_const): (&'a str, &'a str, &'a str),
+    out: u32,
+) -> RmsNorm<'a> {
+    RmsNorm {
+        prefix,
+        rows_e: ktir_superdsc::extent::Extent::lit(rows),
+        cols_e: ktir_superdsc::extent::Extent::lit(576),
+        x,
+        out_id: ktir_superdsc::place::SynthId::Act(out),
+        eps_const,
+        form: NormForm::Gained(Gain {
+            gamma,
+            convention: GainConvention::Scale,
+        }),
+    }
+}
 use ktir_superdsc::sdsc_abstract::{KernelTag, Stk};
 use ktir_superdsc::superdsc_opspec::{
     Allocation, DataFormat, Df, FP16_BYTES, Fp16, ItDim, OpFunc, Role, Scale, TensorArg,
@@ -239,14 +264,7 @@ fn reduce_and_multiop_invariants() {
     // rmsnorm.rs's module doc): the former `rmsq`+`rmmean` pair is ONE op, 6 → 5.
     let mut sym = 0i64;
     let ops = assemble_rmsnorm::<ktir_superdsc::collective::TpWorld<1>>(
-        "g",
-        ktir_superdsc::extent::Extent::lit(64),
-        ktir_superdsc::extent::Extent::lit(576),
-        "x",
-        "w",
-        ktir_superdsc::place::SynthId::Act(7),
-        "eps",
-        None,
+        scale_norm("g", 64, ("x", "w", "eps"), 7),
         &mut sym,
         None,
         &mut ktir_superdsc::placement::LxScope::for_test(),
@@ -385,17 +403,7 @@ fn rmsnorm_rinv_is_pinned_lx() {
         let l = layout_for(rows, 576);
         let mut sym = 0i64;
         assemble_rmsnorm(
-            "g",
-            ktir_superdsc::extent::Extent::lit(rows),
-            ktir_superdsc::extent::Extent::lit(576),
-            "t1",
-            "t2",
-            ktir_superdsc::place::SynthId::Act(7),
-            "t3",
-            // The Scale convention — no `γ+1` row, byte-identical to the emission before
-            // the OnePlusScale row existed. The oneplus law has its own golden
-            // (triton-numeric's `rmsnorm_oneplus`).
-            None,
+            scale_norm("g", rows, ("t1", "t2", "t3"), 7),
             &mut sym,
             Some(&l),
             &mut ktir_superdsc::placement::LxScope::for_test(),
@@ -516,7 +524,7 @@ fn rmsnorm_rinv_is_pinned_lx() {
 //    same-class rinv resolves to the same address below LX_PIN_END), so a name's bytes
 //    survive exactly until the next same-class name's program runs. That is sound by
 //    construction: each pin's writer and reader are built by its pair, inside one
-//    program's scope, which refuses a second same-class pin. The tests here drive real
+//    program's scope, which gives a second same-class claim no pin. The tests here drive real
 //    `assemble_rmsnorm` chains against one layout, and read the pin ledger over the
 //    programs with their own descriptors, the way `ktir_groups_via_superdsc` does.
 
@@ -587,14 +595,7 @@ fn norm_in(
     ktir_superdsc::superdsc_error::SuperDscError,
 > {
     assemble_rmsnorm(
-        prefix,
-        ktir_superdsc::extent::Extent::lit(64),
-        ktir_superdsc::extent::Extent::lit(576),
-        "t1",
-        "t2",
-        ktir_superdsc::place::SynthId::Act(out),
-        "t3",
-        None,
+        scale_norm(prefix, 64, ("t1", "t2", "t3"), out),
         sym,
         Some(l),
         scope,
@@ -648,64 +649,81 @@ fn two_norms_of_one_class_alternate_the_one_shared_slot() {
     assert!(superdsc::lx_slot_ledger(&programs, Some(&two_norm_layout())).is_empty());
 }
 
-/// ⭐ ONE NAME PER CLASS PER PROGRAM — two same-class norms in ONE program's scope: the second pair
-/// is refused AT THE PAIR, naming both pins. One program is one SDSC phase, and dxp may order two
-/// chains' descriptors within it either way, so the second writer could land on the first pin
-/// before its reader runs. The class set is keyed by footprint bytes (a bake-time value), so the
-/// refusal is a named build error, not a per-class field.
+/// The op names of one lowered chain, in emission order.
+fn op_names(ops: &[emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>]) -> Vec<&str> {
+    ops.iter().map(|o| o.op_name.as_str()).collect()
+}
+
+/// Whether a lowered chain is the whole-stick form: `x²` as its own op, `rinv` in HBM — and the
+/// fused `exx2` head's pin absent.
+fn reads_whole_sticks(
+    ops: &[emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>],
+    prefix: &str,
+) -> bool {
+    op_names(ops).contains(&format!("rmsq_{prefix}").as_str())
+}
+
+/// ⭐ ONE NAME PER CLASS PER PROGRAM — two same-class norms in ONE program's scope: the second finds
+/// the class's slot taken, holds no pin, and lowers as the whole-stick chain (`x²`, a `mean` reduce,
+/// `rinv` in HBM). One program is one SDSC phase, and dxp may order two chains' descriptors within it
+/// either way, so a second writer on the first pin could land before its reader runs; the second
+/// norm therefore never writes it.
 #[test]
-fn a_second_same_class_pin_in_one_program_refuses_at_the_pair() {
+fn a_second_same_class_norm_in_one_program_reads_whole_sticks() {
     let l = two_norm_layout();
     let mut sym = 0i64;
     let mut scope = ktir_superdsc::placement::LxScope::for_test();
-    norm_in(&l, "a", 7, &mut sym, &mut scope).expect("the program's first norm of the class");
-    let Err(ktir_superdsc::superdsc_error::SuperDscError(err)) =
-        norm_in(&l, "b", 17, &mut sym, &mut scope)
-    else {
-        panic!("a second same-class pin in one program must refuse");
-    };
+    let a =
+        norm_in(&l, "a", 7, &mut sym, &mut scope).expect("the program's first norm of the class");
+    let b = norm_in(&l, "b", 17, &mut sym, &mut scope)
+        .expect("the program's second norm of the class lowers — through whole sticks");
     assert!(
-        err.contains("both of the 8192-byte class in ONE program"),
-        "{err}"
+        !reads_whole_sticks(&a, "a"),
+        "the first norm holds the pin: {:?}",
+        op_names(&a)
     );
     assert!(
-        err.contains("t7_rinv") && err.contains("t17_rinv"),
-        "names both: {err}"
+        reads_whole_sticks(&b, "b"),
+        "the second reads whole sticks: {:?}",
+        op_names(&b)
+    );
+    assert_eq!(
+        &op_names(&b)[op_names(&b).len() - 4..],
+        ["rmeps_b", "rmrsqrt_b", "rmxn_b", "rmg_b"],
+        "the vendor's chain: + eps, rsqrt into HBM `rinv`, the normalising multiply, the gain"
+    );
+    let pins = l.lx_op_local_pins();
+    assert_eq!(
+        pins.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+        ["t7_rinv"],
+        "only the first norm's pin is declared"
     );
 }
 
-/// The rule is the PROGRAM's, not the layout's: with no layout to place them in, two same-class
-/// norms in one program still refuse at their pins, at the same class.
+/// The rule is the PROGRAM's, not the layout's: with no layout to place them in, the second
+/// same-class norm in one program still reads whole sticks, and in its own program holds the pin.
 #[test]
-fn a_second_same_class_pin_refuses_without_a_layout_too() {
+fn a_second_same_class_norm_reads_whole_sticks_without_a_layout_too() {
     let mut scope = ktir_superdsc::placement::LxScope::for_test();
     let norm_no_layout = |out: u32, scope: &mut ktir_superdsc::placement::LxScope| {
         let mut sym = 0i64;
         assemble_rmsnorm::<ktir_superdsc::collective::TpWorld<1>>(
-            &format!("n{out}"),
-            ktir_superdsc::extent::Extent::lit(64),
-            ktir_superdsc::extent::Extent::lit(576),
-            "t1",
-            "t2",
-            ktir_superdsc::place::SynthId::Act(out),
-            "t3",
-            None,
+            scale_norm(&format!("n{out}"), 64, ("t1", "t2", "t3"), out),
             &mut sym,
             None,
             scope,
         )
+        .expect("a norm lowers in either form")
     };
-    norm_no_layout(7, &mut scope).expect("the program's first norm of the class");
-    let Err(ktir_superdsc::superdsc_error::SuperDscError(err)) = norm_no_layout(17, &mut scope)
-    else {
-        panic!("a second same-class pin in one program, layout or not, must refuse");
-    };
+    assert!(!reads_whole_sticks(&norm_no_layout(7, &mut scope), "n7"));
+    assert!(reads_whole_sticks(&norm_no_layout(17, &mut scope), "n17"));
     assert!(
-        err.contains("both of the 8192-byte class in ONE program"),
-        "{err}"
+        !reads_whole_sticks(
+            &norm_no_layout(17, &mut ktir_superdsc::placement::LxScope::for_test()),
+            "n17"
+        ),
+        "the same norm in its own program holds the pin"
     );
-    norm_no_layout(17, &mut ktir_superdsc::placement::LxScope::for_test())
-        .expect("the same norm in its own program");
 }
 
 /// The neighbour: the same two norms as two PROGRAMS (two scopes) — the shared slot alternates.
@@ -1405,14 +1423,7 @@ fn dump_gate_bundles() {
     //     multi-op + broadcast chain (exx2-reduce→add(eps)→rsqrt→broadcast-mul) on-card.
     let mut sym = 0i64;
     let rms = assemble_rmsnorm::<ktir_superdsc::collective::TpWorld<1>>(
-        "gate",
-        ktir_superdsc::extent::Extent::lit(64),
-        ktir_superdsc::extent::Extent::lit(576),
-        "rms_x",
-        "rms_w",
-        ktir_superdsc::place::SynthId::Act(7),
-        "eps",
-        None,
+        scale_norm("gate", 64, ("rms_x", "rms_w", "eps"), 7),
         &mut sym,
         None,
         &mut ktir_superdsc::placement::LxScope::for_test(),

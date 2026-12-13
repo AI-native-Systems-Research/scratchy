@@ -63,8 +63,8 @@ ktir_core::with_variant_names! {
         Sq16,
         Mean,
         Meps,
-        /// The GAINLESS rmsnorm's `1/√(mean+eps)` — an HBM synthetic (`assemble_rmsnorm_unit`). The
-        /// gained form's reciprocal root is an op-local LX pin, [`OpLocalRole`], not this.
+        /// The rmsnorm's `1/√(mean+eps)` as an HBM synthetic — the whole-stick chain
+        /// `assemble_rmsnorm` emits when its op-local LX pin ([`OpLocalRole`]) finds no slot.
         Rinv,
         Xn,
         /// ⭐ THE `(1 + w)` GAIN ROW — `gamma + GAIN_OFFSET`, the OnePlusScale
@@ -74,18 +74,13 @@ ktir_core::with_variant_names! {
         /// untouched, the offset is applied on the fly, the same formula the program
         /// states.
         Gw,
-        /// ⭐ ONE HEAD'S reduced-scalar block of the FUSED per-head norm sandwich
-        /// (`WindowedRmsNorm`) — the `[m, stick]` mean / mean+eps / reciprocal of head `h`
-        /// alone, at offset ZERO of its own buffer. Indexed (like [`Self::FqAmaxP`]) because
-        /// the head count is the sandwich's own, known only at bake; and PER-HEAD rather
-        /// than one `[H·m, stick]` buffer with offsets because a reduce's accum must sit at
-        /// a whole-block shift of its own slab for the stick-major rank-2 path (the fp8
-        /// amax-partial precedent) — a shared buffer's `h·m·stick` offsets are not
-        /// block-aligned at the reduce's `[m, D]` block, and the flat rank-3 fallback would
-        /// then read the stick-major `sq16` write scrambled. Three roles, one law.
-        HeadMean(u32),
-        HeadMeps(u32),
-        HeadRinv(u32),
+        /// ⭐ THE WINDOWED NORM'S WINDOWS AS ROWS — the `H` column windows of its `[m, H·D]`
+        /// input restated as the row blocks of one stick-major `[H·m, D]`
+        /// (`emit::try_assemble_block_fold`), the tensor its one whole-row norm reads.
+        WindowRows,
+        /// The windowed norm's `[H·m, D]` normalised rows, before they are folded back into the
+        /// `[m, H·D]` output's windows.
+        WindowRowsNormed,
         // ── tanh softcap scratch ──
         /// `tanh(x/cap)` — the divided half of `cap·tanh(x/cap)`, one `[rows, cols]`
         /// buffer reused as its own tanh's destination.
@@ -218,9 +213,8 @@ impl fmt::Display for SynthRole {
             Self::Rinv => f.write_str("rinv"),
             Self::Xn => f.write_str("xn"),
             Self::Gw => f.write_str("gw"),
-            Self::HeadMean(h) => write!(f, "hmean{h}"),
-            Self::HeadMeps(h) => write!(f, "hmeps{h}"),
-            Self::HeadRinv(h) => write!(f, "hrinv{h}"),
+            Self::WindowRows => f.write_str("wrows"),
+            Self::WindowRowsNormed => f.write_str("wnorm"),
             Self::Tanhc => f.write_str("tanhc"),
             Self::RowsStaged => f.write_str("rstg"),
             Self::GatherKt => f.write_str("gkt"),

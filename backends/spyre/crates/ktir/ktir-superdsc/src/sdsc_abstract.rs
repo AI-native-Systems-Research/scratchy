@@ -1251,6 +1251,11 @@ enum Walk {
     },
 }
 
+/// A stated device order its tensor's arrangement reads — minted only by [`StickLayout::read_in`],
+/// the one input [`DeviceWalk::reordered`] takes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OrderRead<'a>(crate::superdsc_opspec::DeviceOrderView<'a>);
+
 impl DeviceWalk {
     /// A walk dxp rebuilds, over `rank` dims, re-stated as the constant it is.
     pub const fn baked_reconstruct(rank: usize) -> DeviceWalk {
@@ -1356,15 +1361,13 @@ impl DeviceWalk {
 
     /// The same walk with its dims in another order: entry `i` of the result is entry `from[i]` of
     /// this one (a paged pin follows its dim). `from` is a [`DeviceOrder`]'s positions — a permutation
-    /// of `0..n`, proven where the order was stated — so the one thing left to hold is that it orders
-    /// THIS walk's dims: `None` when the walk's rank is not `n`.
+    /// of `0..n`, proven where the order was stated — read in by the tensor's own arrangement
+    /// ([`StickLayout::read_in`]), so the one thing left to hold is that it orders THIS walk's dims:
+    /// `None` when the walk's rank is not `n`.
     ///
     /// [`DeviceOrder`]: crate::superdsc_opspec::DeviceOrder
-    pub(crate) fn reordered(
-        &self,
-        from: crate::superdsc_opspec::DeviceOrderView<'_>,
-    ) -> Option<Self> {
-        let from = from.positions;
+    pub(crate) fn reordered(&self, from: OrderRead<'_>) -> Option<Self> {
+        let from = from.0.positions();
         if from.len() != self.rank() {
             return None;
         }
@@ -1710,6 +1713,46 @@ impl StickLayout {
             _ => DeviceWalk(Walk::Reconstruct {
                 rank: extents.len(),
             }),
+        }
+    }
+
+    /// ⭐ A STATED DEVICE ORDER, READ IN BY THIS ARRANGEMENT — the one door to
+    /// [`DeviceWalk::reordered`], so no walk takes an order its tensor's arrangement does not read.
+    ///
+    /// A stick-major data tensor (`RowBlocked`, `RowScalar`) is a walk dxp rebuilds from `-1`, stick
+    /// last: a [`StickPlace::Moved`] order has dxp stride the dims listed after the stick by the
+    /// stick's sticks, bytes no stick-major tensor holds. MEASURED: a block fold whose column side
+    /// stated `["mb","out","x"]` over a stick-major `[m, H·D]` baked, served its first token, and
+    /// decoded "The de-thought." at every later step; the same fold stating every side stick last
+    /// replies "The capital of France is Paris.". So a stick-major tensor reads a
+    /// [`StickPlace::Last`] order only; its row dims may come in any order.
+    ///
+    /// A kernel (dxp's own `[in, out]` block convention) and a row-major `Flat` tensor (its walk
+    /// pinned to its extents) read a moved stick by their own walk.
+    ///
+    /// [`StickPlace::Moved`]: crate::superdsc_opspec::StickPlace::Moved
+    /// [`StickPlace::Last`]: crate::superdsc_opspec::StickPlace::Last
+    pub(crate) fn read_in<'a>(
+        &self,
+        tensor: &str,
+        order: crate::superdsc_opspec::DeviceOrderView<'a>,
+    ) -> Result<OrderRead<'a>, crate::superdsc_error::SuperDscError> {
+        use crate::superdsc_opspec::StickPlace;
+        match (self.kind, order.stick()) {
+            (StickKind::RowBlocked | StickKind::RowScalar, StickPlace::Moved) => {
+                Err(crate::superdsc_error::SuperDscError(format!(
+                    "tensor '{tensor}': device order {:?} lists its stick before a row dim, over a \
+                     stick-major {:?} [{}, {}] whose walk dxp rebuilds stick last — state the row \
+                     dims in any order and the stick last (a stick-major tensor's sticks are one \
+                     stick column after another, never interleaved with its rows)",
+                    order.dims(),
+                    self.kind,
+                    self.rows,
+                    self.cols
+                )))
+            }
+            (StickKind::RowBlocked | StickKind::RowScalar, StickPlace::Last)
+            | (StickKind::Kernel | StickKind::Flat, _) => Ok(OrderRead(order)),
         }
     }
 

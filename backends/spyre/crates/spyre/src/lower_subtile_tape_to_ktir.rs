@@ -3658,24 +3658,32 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                     .collect()
             })
             .collect();
+    // Each program's held LX top as it declares ([`BundleLayout::lx_held_over`]), in the walk's
+    // order: the bundles' plan keeps a value above the tops of the programs it lives over.
+    let mut held: Vec<Vec<ktir_superdsc::placement::LiveHeldTop>> = Vec::new();
     for programs in &declared {
         let mut declare_syms: i64 = 0;
         // The declaring pass mints what the real one will, so it threads the same per-bundle set.
         let mut declare_fp8 = ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default();
+        let mut bundle_held = Vec::new();
         for &(e, k) in programs {
-            crate::ktir_superdsc_door::lower::<T>(
-                k,
-                &mut declare_syms,
-                Some(&bundle_layout),
-                &mut declare_fp8,
-            )
-            .map_err(|err| {
+            let (lowered, top) = bundle_layout.lx_held_over(|| {
+                crate::ktir_superdsc_door::lower::<T>(
+                    k,
+                    &mut declare_syms,
+                    Some(&bundle_layout),
+                    &mut declare_fp8,
+                )
+            });
+            lowered.map_err(|err| {
                 SuperDscError(format!(
                     "{}: declaring the shared plan's synthetics: {}",
                     e.op_name, err.message
                 ))
             })?;
+            bundle_held.push(top);
         }
+        held.push(bundle_held);
     }
     // ⭐ THE BUNDLES' SCRATCHPAD PLAN — the values one program writes and a later program of the
     // same bundle reads, and the synthetics a lowering invents inside one program, which no
@@ -3683,9 +3691,10 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // so its own plans, pins and slots are fixed: the probe lowers each program again, over a copy
     // of the declared layout with the scratchpad probe on (every program replays the plan it
     // declared, so this is one more walk per division a kept value can bind, not a plan per
-    // program), and logs how every op slices every tensor under each. The values kept go in the
-    // bytes no program held ([`BundleLayout::lx_unused_room`]), so nothing any program lowers
-    // lands on one while it lives; the real pass then reads and writes them in LX.
+    // program), and logs how every op slices every tensor under each. Each value kept goes in the
+    // band its lifetime's programs leave it ([`ktir_superdsc::placement::LiveBand`]): above the
+    // bytes each held as it declared and below every op-local slot one holds, so nothing those
+    // programs lower lands on it while it lives; the real pass then reads and writes it in LX.
     {
         use ktir_superdsc::emit::lx_plan::{Access, ProbeShares, ProgramProbe};
         use ktir_superdsc::place::{PlaceId, SynthId};
@@ -3764,13 +3773,16 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         let bundles_probed: Vec<Vec<ProgramProbe>> = rows_first
             .into_iter()
             .zip(own)
-            .map(|(rows_first, own)| {
+            .zip(&held)
+            .map(|((rows_first, own), held)| {
                 rows_first
                     .into_iter()
                     .zip(own)
-                    .map(|((ops, rows_first), (_, own))| ProgramProbe {
+                    .zip(held)
+                    .map(|(((ops, rows_first), (_, own)), &held)| ProgramProbe {
                         ops,
                         shares: ProbeShares { own, rows_first },
+                        held,
                     })
                     .collect()
             })

@@ -2804,6 +2804,8 @@ pub struct DeviceOrder<const D: usize> {
     dims: [&'static str; D],
     /// `positions[i]` is the `layout` position of `dims[i]`.
     positions: [usize; D],
+    /// Where the order lists the tensor's stick dim.
+    stick: StickPlace,
 }
 
 impl<const D: usize> DeviceOrder<D> {
@@ -2817,13 +2819,60 @@ impl<const D: usize> DeviceOrder<D> {
     pub fn positions(&self) -> &[usize] {
         &self.positions
     }
+
+    /// Where the order lists the tensor's stick dim.
+    pub fn stick(&self) -> StickPlace {
+        self.stick
+    }
+
+    /// The same proven order, rank-erased — the one way to a [`DeviceOrderView`].
+    pub fn view(&self) -> DeviceOrderView<'_> {
+        DeviceOrderView {
+            dims: &self.dims,
+            positions: &self.positions,
+            stick: self.stick,
+        }
+    }
 }
 
-/// A rank-erased [`DeviceOrder`], as an [`ArgView`] carries it — the same proven permutation.
+/// Where a [`DeviceOrder`] lists its tensor's stick dim — read once, by the order's one constructor
+/// ([`TensorArg::with_device_order`]), from the order and the tensor's own stick.
+///
+/// A walk dxp rebuilds stick-blocked from `-1` reads a [`StickPlace::Moved`] order at strides no
+/// stick-major tensor has, so only an arrangement that is not a stick-major data tensor reads one
+/// (`StickLayout::read_in`, the law).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StickPlace {
+    /// The stick dim is the order's last entry: the row dims, in any order, under the stick.
+    Last,
+    /// The stick dim sits before a row dim.
+    Moved,
+}
+
+/// A rank-erased [`DeviceOrder`], as an [`ArgView`] carries it — the same proven permutation and
+/// stick place, minted only by [`DeviceOrder::view`].
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceOrderView<'a> {
-    pub dims: &'a [&'static str],
-    pub positions: &'a [usize],
+    dims: &'a [&'static str],
+    positions: &'a [usize],
+    stick: StickPlace,
+}
+
+impl<'a> DeviceOrderView<'a> {
+    /// The dims, innermost first — `layoutDimOrder_`.
+    pub fn dims(&self) -> &'a [&'static str] {
+        self.dims
+    }
+
+    /// Entry `i` is the `layout` position of the `i`-th dim dxp reads. A permutation of `0..D`.
+    pub fn positions(&self) -> &'a [usize] {
+        self.positions
+    }
+
+    /// Where the order lists the tensor's stick dim.
+    pub fn stick(&self) -> StickPlace {
+        self.stick
+    }
 }
 
 /// How one axis of a view sits in its allocation, one slot per axis:
@@ -3142,7 +3191,8 @@ impl<const D: usize> TensorArg<D> {
 
     /// State the order dxp reads this tensor's dims in — innermost first — when it is not `layout`'s
     /// (see the `device_order` field). `order` must be a permutation of `layout` (a `cargo build`
-    /// `Err` otherwise). Chains off [`TensorArg::new`].
+    /// `Err` otherwise); the order records where it lists the stick ([`StickPlace`]), which the
+    /// tensor's arrangement reads it by (`StickLayout::read_in`). Chains off [`TensorArg::new`].
     pub fn with_device_order(
         mut self,
         order: [&'static str; D],
@@ -3167,9 +3217,15 @@ impl<const D: usize> TensorArg<D> {
             }
             positions[i] = p;
         }
+        let stick = if order.last() == Some(&self.stick) {
+            StickPlace::Last
+        } else {
+            StickPlace::Moved
+        };
         self.device_order = Some(DeviceOrder {
             dims: order,
             positions,
+            stick,
         });
         Ok(self)
     }
@@ -3424,19 +3480,22 @@ impl ArgView<'_> {
     /// A broadcast in a refused form is stated as explicit strides
     /// ([`crate::ir::bridge::tiled_op_sdsc_op::StickRuns`]).
     pub fn broadcast_order_law(&self) -> Result<(), SuperDscError> {
-        if self.is_input && self.scale.contains(&Scale::RedNonStick) && self.device_order.is_some()
+        if let Some(order) = self
+            .device_order
+            .filter(|_| self.is_input && self.scale.contains(&Scale::RedNonStick))
         {
-            // The layout read innermost-first: the stick last in the layout and in the order, the
-            // row dims reversed under it — the one card-proven form at every rank.
+            // The layout read innermost-first: the stick last in the layout and in the order (the
+            // order's own `StickPlace`), the row dims reversed under it — the one card-proven form
+            // at every rank.
             let rank = self.layout.len();
             let innermost_first = self.stick_idx == rank - 1
+                && order.stick() == StickPlace::Last
                 && self
                     .layout
                     .iter()
                     .take(rank - 1)
                     .rev()
-                    .chain(std::iter::once(&self.stick))
-                    .eq(self.device_dims_order().iter());
+                    .eq(order.dims().iter().take(rank - 1));
             if !innermost_first {
                 return Err(SuperDscError(format!(
                     "operand '{}': an input axis the source's own frame lacks (scale \
@@ -3679,10 +3738,7 @@ impl AnyTensorArg {
                 row_blocked: t.row_blocked,
                 device_extent: &t.device_extent,
                 frame: t.frame,
-                device_order: t.device_order.as_ref().map(|o| DeviceOrderView {
-                    dims: o.dims(),
-                    positions: o.positions(),
-                }),
+                device_order: t.device_order.as_ref().map(DeviceOrder::view),
             },
             AnyTensorArg::R2(t) => ArgView {
                 is_input: t.is_input,
@@ -3699,10 +3755,7 @@ impl AnyTensorArg {
                 row_blocked: t.row_blocked,
                 device_extent: &t.device_extent,
                 frame: t.frame,
-                device_order: t.device_order.as_ref().map(|o| DeviceOrderView {
-                    dims: o.dims(),
-                    positions: o.positions(),
-                }),
+                device_order: t.device_order.as_ref().map(DeviceOrder::view),
             },
             AnyTensorArg::R3(t) => ArgView {
                 is_input: t.is_input,
@@ -3719,10 +3772,7 @@ impl AnyTensorArg {
                 row_blocked: t.row_blocked,
                 device_extent: &t.device_extent,
                 frame: t.frame,
-                device_order: t.device_order.as_ref().map(|o| DeviceOrderView {
-                    dims: o.dims(),
-                    positions: o.positions(),
-                }),
+                device_order: t.device_order.as_ref().map(DeviceOrder::view),
             },
             AnyTensorArg::R4(t) => ArgView {
                 is_input: t.is_input,
@@ -3739,10 +3789,7 @@ impl AnyTensorArg {
                 row_blocked: t.row_blocked,
                 device_extent: &t.device_extent,
                 frame: t.frame,
-                device_order: t.device_order.as_ref().map(|o| DeviceOrderView {
-                    dims: o.dims(),
-                    positions: o.positions(),
-                }),
+                device_order: t.device_order.as_ref().map(DeviceOrder::view),
             },
         }
     }
