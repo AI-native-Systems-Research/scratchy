@@ -8,10 +8,11 @@ use std::path::Path;
 
 declare_lint! {
     /// P11: no escape-hatch constructors. A checked type has one checking constructor, and it is
-    /// the only way in, so a `from_untyped` or `conflated_with_*` beside it is a second way in.
+    /// the only way in. This lint is a name ban: it refuses every `fn from_untyped` and
+    /// `fn conflated_with_*`, beside a checked type or not, and reads no type's structure.
     pub P11_ESCAPE_HATCH_CONSTRUCTOR,
     Forbid,
-    "an escape-hatch constructor beside a checked type's checking constructor"
+    "a fn named `from_untyped` or `conflated_with_*`, the escape-hatch constructor names"
 }
 
 declare_lint! {

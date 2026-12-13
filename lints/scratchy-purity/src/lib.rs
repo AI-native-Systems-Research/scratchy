@@ -1,5 +1,5 @@
 //! The scratchy purity rules (`.claude/skills/scratchy-purity-audit/SKILL.md`) as rustc lints.
-//! One module per rule. Every lint is `Deny`, and no site opts out.
+//! One module per rule. Every lint is `Forbid`, and no site opts out.
 #![feature(rustc_private)]
 #![warn(unused_extern_crates)]
 
