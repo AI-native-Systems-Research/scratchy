@@ -6,12 +6,15 @@ Baseline: main `05d1a4e933`.
 Each step is one PR off current main. Nothing is stacked. A step starts only after the steps it
 depends on have merged.
 
+**Metal first, Spyre later.** Phases 0–3 are built and verified on Metal. Spyre code that a shared
+change forces still changes in the same PR, because CI builds `backends/spyre`. Until phase 4, CI's
+Spyre build and emulator tests are the only Spyre checks. Phase 4 tests the result on Spyre.
+
 ## How every step runs
 
 1. A worktree off current main. I write every line.
 2. Self-audit with `scratchy-purity-audit`; fix every finding before pushing.
-3. Push to `origin`. Post the step's gate commands on the pod issue (`🟦 TO POD`). The pod only
-   builds and runs; it pastes the output (`🟩 FROM POD`). It writes no code.
+3. Push to `origin`. Run the step's gates on the Metal gate host (D1). CI covers the rest.
 4. Open the PR with every evidence row filled. A pending row means the PR isn't ready.
 5. An independent audit, by a fresh agent given the diff and this plan but not my conclusions. Each
    finding is fixed or disproved; none is relabelled as a follow-up. The audit checks the code
@@ -49,69 +52,32 @@ The builds over them:
 
 | Kind | Evidence rows |
 |---|---|
-| **Moves only** | `git diff --color-moved=dimmed-zebra main...` shows only moved lines; `OUT_DIR` identical (below) for G1–G3 on both targets; CI green |
-| **Same behavior** | `OUT_DIR` identical for G1–G3 on both targets, or the exact emitted lines that change, listed and explained (a facts constant changing form), and nothing else; Metal `tape_hashes` passes unchanged; CI green |
-| **Runtime change** (2.2, 2.3, 2.4) | the **same behavior** rows, plus the **card matrix** (below) and **speed vs main** (below) on Metal and on the card |
-| **Generated loading** (phase 3) | Every loaded weight buffer's hash equals main's (step 0.2's test) for the family's gate models; `scr chat --temperature 0` output identical to main's; the **card matrix**; **speed vs main** on Metal and on the card; `startup` no slower, ABBA (main, PR, PR, main); rustc instruction counts vs main for the models crate; CI green |
+| **Moves only** | `git diff --color-moved=dimmed-zebra main...` shows only moved lines; `OUT_DIR` identical (below) for G1–G3 on Metal; CI green |
+| **Same behavior** | `OUT_DIR` identical for G1–G3 on Metal, or the exact emitted lines that change, listed and explained (a facts constant changing form), and nothing else; Metal `tape_hashes` passes unchanged; CI green |
+| **Runtime change** (2.2, 2.3, 2.4) | the **same behavior** rows, plus **speed vs main** (below) |
+| **Generated loading** (phase 3) | Every loaded weight buffer's hash equals main's (step 0.2's test) for the family's gate models; `scr chat --temperature 0` output identical to main's; **speed vs main**; `startup` no slower, ABBA (main, PR, PR, main); rustc instruction counts vs main for the models crate; CI green |
 | **Crate split** | Cold build of the models crate, instruction count per rustc vs main, each side in a fresh target dir; no regression without the user's acceptance of the number |
 
 ### `OUT_DIR` identity
 
-One `CARGO_TARGET_DIR` per tree. Each tree is touched after its sync, because `oc rsync` keeps
-mtimes and a shared target dir can keep another tree's crate.
+One `CARGO_TARGET_DIR` per tree.
 
-1. Build main and the branch with the same features.
-2. For each crate named `scratchy-target-<t>-*` that has a build script, `diff -r` main's
+1. From `backends/metal`, build main and the branch with the same features: `cargo build -p
+   scratchy-target-metal-models --features scratchy-models/<stems>[,scratchy-quantizations/<preset>]`.
+2. For each crate named `scratchy-target-metal-*` that has a build script, `diff -r` main's
    `build/<crate>-*/out` against the branch's.
-   - Spyre: from `backends/spyre`, `cargo build -p scratchy-target-spyre-models --features
-     scratchy-models/<stems>,scratchy-target-spyre-models/snt1p0[,scratchy-quantizations/<preset>]`.
-     This compares the models crate and the tape and tape-shard crates.
-   - Metal: from `backends/metal`, `cargo build -p scratchy-target-metal-models --features
-     scratchy-models/<stems>[,scratchy-quantizations/<preset>]`.
 
-These are plain cargo and diff commands posted to the pod, not an out-of-tree script (P12).
-
-### The card matrix
-
-`OUT_DIR` identity and weight hashes are checked at build time; neither boots a card. Every
-**runtime change** and **generated loading** step therefore runs these cells:
-
-| Card model | Scope | tp widths |
-|---|---|---|
-| granite 8B | `model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel` | tp/1, tp/2, tp/4, tp/8 |
-| gemma 12B | `model/gemma-4-12b-it,quant/fp8-dynamic-per-channel` | tp/1, tp/2, tp/4, tp/8 |
-
-- **The cells are main's.** Step 0.4 records which of these cells boot and chat on main. That
-  record, not this table, is the matrix every later step runs. A cell main can't run is listed
-  there with the reason, and isn't run later.
-- **Hosts.** Each cell is built with `cargo card --features <scope>,tp/<n>` from
-  `backends/spyre-hw`. The pod has 4 cards, so the tp/8 cells run on an 8-card host.
-- **Order.** The cell the step is most likely to move runs first. For phase 3 and step 2.3 that's
-  granite tp/4.
-- **Checks before each run.** `spyre card info` runs before every run.
-- **What each cell must show.** A `spyre chat --temperature 0` that matches main.
-  - Greedy text varies run to run at tp/4, on main too (`backends/spyre-hw/CLAUDE.md` §2). So a
-    cell runs the same prompts several times a side and compares where each reply diverges with
-    main's own spread, never one md5.
-  - gemma is compared at `--temperature 0` only, because its top-k/top-p has no card leg.
+These are plain cargo and diff commands, not an out-of-tree script (P12).
 
 ### Speed vs main
 
-Equal weight hashes can't see placement. Where the weights land moves card decode by 1.2–1.7%
-even when the decode bundles are byte-identical (`backends/spyre-hw/CLAUDE.md` §1), and #1497 lost
-0.5 ms a token to a 28 KiB shift of the anchor. So every **runtime change** and **generated
-loading** step compares decode tok/s and TTFT with main, on both targets:
+Equal weight hashes can't see where the weights land, and placement moves decode. So every
+**runtime change** and **generated loading** step compares decode tok/s and TTFT with main:
 
-- **Metal.** `scr chat <model> -q "write about the history of france" --max-tokens 64 --bench` on
+- `scr chat <model> -q "write about the history of france" --max-tokens 64 --bench` on
   `smollm2-135m` and on the step's gate models, ABBA (main, PR, PR, main). Each new binary's first
   launch is discarded, and no other `scr`, mlx or `cargo` job runs alongside. This is subject to
   D1.
-- **Card.**
-  - granite tp/4 and gemma tp/4, interleaved ABAB for 4–8 pairs, every side under the same load.
-    The report is the paired mean.
-  - If decode moves while the decode bundles are byte-identical, both sides boot with
-    `SCRATCHY_SDSC_SEGADDR_DIAG=1`, and the PR reports seg1's address, its page parity and its
-    residue mod 64 KiB.
 - **Regressions.** A slower decode or TTFT that holds in every pair is a regression, and it blocks
   the step however small it is.
 
@@ -124,7 +90,7 @@ loading** step compares decode tok/s and TTFT with main, on both targets:
   - widening the CI scope of `backends/metal/crates/models/tape_hashes.txt`, which today pins
     `smollm2-135m` only.
 
-  **This blocks every step's Metal rows, including phase 1.**
+  **Every step's gates run on Metal, so this blocks phase 1.**
 - **D2: step 2.4 changes the shared scheduler.** It starts only on an explicit go-ahead.
 - **D3: step 1.3 extracts crates.** It shows its build-time number before merge.
 - **D4: phase 3 deletes the hand-written loaders on both backends.** The user OKs the family order
@@ -132,26 +98,15 @@ loading** step compares decode tok/s and TTFT with main, on both targets:
 
 ## Phase 0: groundwork
 
-**0.1 This spec and plan.** Merged as a docs PR. The map issue and the pod issue reference it.
+**0.1 This spec and plan.** Merged as a docs PR.
 
 **0.2 The weight-hash test.**
-- An in-tree `#[ignore]` test in each target's models crate. It loads a cached checkpoint through
+- An in-tree `#[ignore]` test in Metal's models crate (Spyre's is added in phase 4). It loads a cached checkpoint through
   the normal loader and prints one `<weight>  <sha256 of its device bytes>` line per loaded weight,
   sorted.
 - It lands on main first, so main can produce the baseline the phase-3 gate compares against.
 - It's a measuring instrument, not a golden. Nothing pins its output.
 - Kind: new test, no behavior change. Gate: CI green; its output on main for `smollm2-135m` pasted.
-
-**0.3 The pod's gate scope.** Build main at G1–G3 for Spyre. Any gate stem the Spyre models crate
-doesn't compile on main is listed here as Metal-only, with the reason the build gives. Kind:
-measurement only.
-
-**0.4 The card baseline.** Run every cell of the card matrix ("Gates") on main:
-- the `--temperature 0` chats, with each prompt's replies across several runs;
-- granite tp/4 and gemma tp/4 decode tok/s and TTFT.
-
-A cell main can't build, boot or chat is recorded here with the reason, and is dropped from the
-matrix. This record is what every later step's card rows compare against. Kind: measurement only.
 
 ## Phase 1: boundaries
 
@@ -276,9 +231,55 @@ At the end of 3.7:
 Every phase-3 PR lists the tk-rs readers it breaks (`crates/cuda/src/weights.rs` reads
 `GpuWeights`).
 
+## Phase 4: Spyre
+
+This phase starts once phases 0–3 are verified on Metal. Each Spyre check compares against the
+plan's baseline commit `05d1a4e933` and against current main.
+
+**4.1 Spyre's gate scope and `OUT_DIR` identity.**
+- Build G1–G3 for Spyre: from `backends/spyre`, `cargo build -p scratchy-target-spyre-models
+  --features scratchy-models/<stems>,scratchy-target-spyre-models/snt1p0[,scratchy-quantizations/<preset>]`.
+- Any gate stem Spyre doesn't compile at the baseline commit is listed with the reason the build
+  gives.
+- For the steps that were moves only or same behavior on Metal, Spyre's emitted code
+  (`scratchy-target-spyre-*` `out/` dirs) is diffed against the baseline commit's.
+
+**4.2 Spyre's weight-hash test**, the Spyre counterpart of 0.2, comparing every loaded weight's
+hash with the baseline commit's.
+
+**4.3 The card matrix.**
+
+`OUT_DIR` identity and weight hashes are checked at build time; neither boots a card. Each cell
+runs on the baseline commit and on current main:
+
+| Card model | Scope | tp widths |
+|---|---|---|
+| granite 8B | `model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel` | tp/1, tp/2, tp/4, tp/8 |
+| gemma 12B | `model/gemma-4-12b-it,quant/fp8-dynamic-per-channel` | tp/1, tp/2, tp/4, tp/8 |
+
+- **The cells are the baseline commit's.** A cell the baseline commit can't build, boot or chat
+  is recorded with the reason and dropped.
+- **Hosts.** Each cell is built with `cargo card --features <scope>,tp/<n>` from
+  `backends/spyre-hw`. The pod has 4 cards, so the tp/8 cells run on an 8-card host.
+- **Order.** granite tp/4 runs first.
+- **Checks before each run.** `spyre card info` runs before every run.
+- **What each cell must show.** A `spyre chat --temperature 0` on current main that matches the
+  baseline commit's.
+  - Greedy text varies run to run at tp/4, on main too (`backends/spyre-hw/CLAUDE.md` §2). So a
+    cell runs the same prompts several times a side and compares where each reply diverges with
+    main's own spread, never one md5.
+  - gemma is compared at `--temperature 0` only, because its top-k/top-p has no card leg.
+
+**4.4 Card speed vs the baseline commit.**
+- granite tp/4 and gemma tp/4, interleaved ABAB for 4–8 pairs, every side under the same load.
+  The report is the paired mean.
+- If decode moves while the decode bundles are byte-identical, both sides boot with
+  `SCRATCHY_SDSC_SEGADDR_DIAG=1`, and the report gives seg1's address, its page parity and its
+  residue mod 64 KiB (`backends/spyre-hw/CLAUDE.md` §1).
+- A slower decode or TTFT that holds in every pair is a regression, and it's fixed before
+  this plan is done.
+
 ## Tracking
 
-- A map issue (`wayfinder:map`) with one sub-issue per step, and `--blocked-by` edges as listed
-  above.
-- A pod issue for this work's gate traffic. It isn't #1429.
-- Every step's PR links its sub-issue and quotes its row of this plan.
+Progress is tracked in this plan. Each step's PR links the plan and quotes its row. No issues are
+opened for this work unless the user asks.
