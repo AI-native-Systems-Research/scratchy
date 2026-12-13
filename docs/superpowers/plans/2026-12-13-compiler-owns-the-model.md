@@ -14,7 +14,8 @@ Spyre build and emulator tests are the only Spyre checks. Phase 4 tests the resu
 
 1. A worktree off current main. I write every line.
 2. Self-audit with `scratchy-purity-audit`; fix every finding before pushing.
-3. Push to `origin`. Run the step's gates on the Metal gate host (D1). CI covers the rest.
+3. Push to `origin`. Run the step's gates on this Mac, the Metal machine, when no other `scr`, mlx
+   or bench job is running. CI covers the rest.
 4. Open the PR with every evidence row filled. A pending row means the PR isn't ready.
 5. An independent audit, by a fresh agent given the diff and this plan but not my conclusions. Each
    finding is fixed or disproved; none is relabelled as a follow-up. The audit checks the code
@@ -63,7 +64,8 @@ The builds over them:
 One `CARGO_TARGET_DIR` per tree.
 
 1. From `backends/metal`, build main and the branch with the same features: `cargo build -p
-   scratchy-target-metal-models --features scratchy-models/<stems>[,scratchy-quantizations/<preset>]`.
+   scratchy-target-metal-models --features scratchy-models/<stems>,vision[,scratchy-quantizations/<preset>]`
+   (`vision` for the vision gate stem, as CI's macOS job builds it).
 2. For each crate named `scratchy-target-metal-*` that has a build script, `diff -r` main's
    `build/<crate>-*/out` against the branch's.
 
@@ -76,21 +78,12 @@ Equal weight hashes can't see where the weights land, and placement moves decode
 
 - `scr chat <model> -q "write about the history of france" --max-tokens 64 --bench` on
   `smollm2-135m` and on the step's gate models, ABBA (main, PR, PR, main). Each new binary's first
-  launch is discarded, and no other `scr`, mlx or `cargo` job runs alongside. This is subject to
-  D1.
+  launch is discarded, and no other `scr`, mlx or `cargo` job runs alongside.
 - **Regressions.** A slower decode or TTFT that holds in every pair is a regression, and it blocks
   the step however small it is.
 
 ## Decisions only the user makes
 
-- **D1: where the Metal gates run.** Metal needs macOS, and there are no cargo runs on the laptop.
-  The options:
-  - this Mac, in windows the user schedules;
-  - another Mac build host;
-  - widening the CI scope of `backends/metal/crates/models/tape_hashes.txt`, which today pins
-    `smollm2-135m` only.
-
-  **Every step's gates run on Metal, so this blocks phase 1.**
 - **D2: step 2.4 changes the shared scheduler.** It starts only on an explicit go-ahead.
 - **D3: step 1.3 extracts crates.** It shows its build-time number before merge.
 - **D4: phase 3 deletes the hand-written loaders on both backends.** The user OKs the family order
