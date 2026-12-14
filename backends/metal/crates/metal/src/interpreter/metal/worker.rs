@@ -431,7 +431,7 @@ pub struct Launch {
     /// [`crate::tape::lowered::MScaling`]),
     /// shrinking the grid to the actual M instead of paying
     /// the `bucket_m`-shaped over-dispatch cost.
-    pub m_scaling: Option<super::lowered::MScaling>,
+    pub m_scaling: Option<crate::tape::lowered::MScaling>,
     /// The fence (hazard class) before it, sourced from the
     /// compile-time DAG hazard analysis in `LoweredMetalTape`. The
     /// hazard class picks the MTL4 barrier's visibility: `Coherent`
@@ -443,7 +443,7 @@ pub struct Launch {
     /// by the lm_head slice + fallback pair so the cheap M=1 slice
     /// fires for single-seq forwards and the full M=bucket_m
     /// fallback fires for multi-seq batched/mixed forwards.
-    pub gate: Option<super::lowered::RuntimeGate>,
+    pub gate: Option<crate::tape::lowered::RuntimeGate>,
 }
 
 /// A `(buffer, offset)` pair for a resolved dense-GEMM operand. The
