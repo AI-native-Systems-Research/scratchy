@@ -1097,12 +1097,15 @@ vllm_metal_ready() { echo /v1/models; }
 # exactly what the variant set. A variant is one of those per-model settings
 # (model_settings.json), not a flag, so each writes its own before it starts
 # (omlx_settings); a variant with nothing to set for a model does not serve it.
+# oMLX keeps an fp16 KV cache whatever scheme is set for a model with multi-head latent
+# attention, and TurboQuant's for one with attention sinks (affine8 takes sinks), so those
+# variants do not serve such a model: they would be oMLX as shipped under another name.
 omlx_model()    { echo "$2"; }
-omlx_tq_model() { echo "$2"; }
-omlx_kv8_model() { echo "$2"; }
+omlx_tq_model() { local k; k="$(model_kv_kinds "$2" mla sinks)" || return; if [[ -z "${k}" ]]; then echo "$2"; fi; }
+omlx_kv8_model() { local k; k="$(model_kv_kinds "$2" mla)" || return; if [[ -z "${k}" ]]; then echo "$2"; fi; }
 omlx_spec_model() { if [[ -n "$(omlx_draft "$1")" ]]; then echo "$2"; fi; }
-omlx_kv8_spec_model() { omlx_spec_model "$@"; }
-omlx_tq_spec_model() { omlx_spec_model "$@"; }
+omlx_kv8_spec_model() { local k; k="$(model_kv_kinds "$2" mla)" || return; if [[ -z "${k}" ]]; then omlx_spec_model "$@"; fi; }
+omlx_tq_spec_model() { local k; k="$(model_kv_kinds "$2" mla sinks)" || return; if [[ -z "${k}" ]]; then omlx_spec_model "$@"; fi; }
 omlx_serve() { # base-dir PAR
     local x=""; (( $2 )) && x=" --max-concurrent-requests $2"
     # Prefill keepalives as SSE comments: since 0.7.3 (jundot/omlx#4797) its default keepalive
@@ -1230,6 +1233,40 @@ for c in glob.glob(os.path.join(hub, "models--" + sys.argv[1].replace("/", "--")
     print(t.get("max_position_embeddings") or d.get("max_position_embeddings") or 0); break
 else:
     print(0)
+PY
+}
+# Which of the kinds named (mla, sinks) the model has, one a line, as oMLX tells them: mla
+# when its config.json sets kv_lora_rank, sinks when a weight is named as oMLX's sink check
+# looks for. The config and weight index are fetched if not cached yet, and a model whose
+# config or weight names cannot be read fails the call, which stops the run. It runs under the
+# python oMLX's launcher names, which has huggingface_hub (an oMLX dependency) whatever venv is
+# active.
+model_kv_kinds() { # hf id, kind...
+    local -a py; read -r -a py <<<"$(head -1 "${OMLX_BIN}" | sed 's/^#!//')"
+    "${py[@]}" - "$@" <<'PY'
+import json, os, struct, sys
+repo, kinds = sys.argv[1], sys.argv[2:]
+try:
+    from huggingface_hub import get_safetensors_metadata, snapshot_download
+    snap = snapshot_download(repo, allow_patterns=["config.json", "*.safetensors.index.json"])
+    d = json.load(open(os.path.join(snap, "config.json")))
+    if "mla" in kinds and isinstance(d.get("text_config", d).get("kv_lora_rank"), int):
+        print("mla")
+    if "sinks" in kinds:
+        files = os.listdir(snap)
+        index = [f for f in files if f.endswith(".safetensors.index.json")]
+        single = [f for f in files if f.endswith(".safetensors")]
+        if index:
+            names = json.load(open(os.path.join(snap, index[0])))["weight_map"]
+        elif single:
+            with open(os.path.join(snap, single[0]), "rb") as f:
+                names = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+        else:
+            names = [n for m in get_safetensors_metadata(repo).files_metadata.values() for n in m.tensors]
+        if any(n.rsplit(".", 1)[-1] in ("sinks", "attention_sink_bias", "attn_sink") for n in names):
+            print("sinks")
+except Exception as e:
+    sys.exit(f"error: cannot read {repo}'s config or weight names: {e}")
 PY
 }
 

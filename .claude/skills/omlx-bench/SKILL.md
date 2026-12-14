@@ -34,6 +34,16 @@ GLM-4.7-Flash has MTP weights, but oMLX's MTP path doesn't take
 `glm4_moe_lite`, and gpt-oss and nemotron have no draft: on those models
 `omlx_spec` and the two combined setups are not run, and the page shows no square for them.
 
+**Which models quantize KV.** oMLX keeps an fp16 KV cache for a model with
+multi-head latent attention (its config sets `kv_lora_rank`, as GLM-4.7-Flash's
+does) whatever scheme is set, and TurboQuant keeps one for a model with
+attention sinks (a weight named `sinks`, as gpt-oss's are; 8-bit KV takes
+sinks). So `omlx_kv8` and `omlx_kv8_spec` skip a latent-attention model, and
+`omlx_tq` and `omlx_tq_spec` skip that and a sink model (`model_kv_kinds`):
+they would be oMLX as shipped under another name. The check fetches the
+model's `config.json` and weight index if they are not cached, and a model it
+cannot read stops the run rather than being served.
+
 **Drafting is measured per cell.** oMLX logs each finished request's
 drafting (`MTP[i] ... accept=<accepted>/<drafted>`); the script sums the log
 before and after each cell and records it as the cell's `spec_decode`, as
