@@ -327,3 +327,16 @@ opened for this work unless the user asks.
   load would change behavior, so it isn't part of 0.2. A first attempt grew to 29 files: it
   changed the fingerprint gate, the RoPE-table construction and the KV cache. That attempt was
   reset.
+
+## Correction, 2026-12-14
+
+- **1.3 dropped.** Its premise was wrong. `scratchy-forward-compiler-macro` is not a proc-macro
+  crate: it is a plain library (`crates/compiler/macros/Cargo.toml`), every target's compiler
+  crate imports it (`scratchy_forward_compiler_macro::target`), and its tests run. No
+  `#[forward]` macro is left to be a shell, since each target's models build script calls
+  `compile_carrier` itself. So a split would only move the passes into a second crate beside a
+  shell holding `compile_carrier` and `parse_python_file`, and would add a crate boundary to the
+  build for nothing. The spec's crate direction already holds: the passes are a library. Phase
+  2 refers to "its crate after 1.3"; the StatePlan stays in `codegen/facts/state.rs`.
+- **The plan's other two 2.1 targets were already gone.** `emit_recurrent_state_arm_body` and
+  `emit_kv_layer_geometry_arm_body` left with the registry in 1.4, so 2.1 replaced the rest.
