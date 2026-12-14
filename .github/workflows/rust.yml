@@ -856,6 +856,11 @@ jobs:
   # Covers every crate with a `compile_fail,E` doctest
   # (`git grep -l 'compile_fail,E' -- crates backends`):
   #   scratchy-tensors       src/typed.rs
+  #   scratchy-tp-world      src/lib.rs
+  #   scratchy-subtile       src/subtile_ir.rs, src/subtile_tape.rs
+  #   scratchy-ir            src/model_facts.rs
+  #   scratchy-state-decoder-gdn  src/geometry.rs
+  #   ktir-superdsc          src/wire.rs, and every other module that pins a code
   #   scratchy-target-metal  src/tape/typed.rs  (objc2 ⇒ macOS: a step of macos-metal-tests)
   #   scratchy-target-spyre-card  src/runtime.rs
   # ktir-core's former E0080 wrong-copy fixture is deleted: it asserted a
@@ -887,10 +892,10 @@ jobs:
             backends/spyre -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Doctests (compile_fail error codes)
-        run: cargo +nightly test --doc -p scratchy-tensors
+        run: cargo +nightly test --doc -p scratchy-tensors -p scratchy-tp-world -p scratchy-subtile -p scratchy-ir -p scratchy-state-decoder-gdn
       - name: Doctests (compile_fail error codes, spyre workspace)
         working-directory: backends/spyre
-        run: cargo +nightly test --doc -p ktir-core --features snt1p0
+        run: cargo +nightly test --doc -p ktir-core -p ktir-superdsc --features ktir-core/snt1p0
       # The card crate's compile_fail doctests compile flex-rs (IBM-internal, beside
       # the tree on a card host only), so no runner can run them. They are
       # backends/spyre-hw/scripts/spyre-hw-card-gate.sh's last leg, on a card host.
