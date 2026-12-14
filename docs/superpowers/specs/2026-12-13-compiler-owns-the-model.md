@@ -119,7 +119,13 @@ tk-rs then moves its pin.
    - `crates/state/recurrent`, which GDN and Mamba already share and the VAE conv cache will.
 
    The scheduler drives state through that trait.
-4. **Crate direction:**
+4. **Model dispatch is generated.** The models a build compiles are a closed set, so each target's
+   models crate gets one generated enum with one arm per compiled variant. Its `load` is a `match`
+   on the arch name, tp width and fingerprint, and every model method is a `match` over concrete
+   `Weights`. The workers are generic over it. The `inventory` model registry, the shared
+   `try_load` walk and the model trait objects (`dyn MetalWeights`, `dyn ScratchyWeights`,
+   `dyn MultimodalForward`) are gone.
+5. **Crate direction:**
    1. `tensors`
    2. `ir` (facts only, with no runtime types)
    3. `state/*`
@@ -138,6 +144,7 @@ Each count above reaches zero by structure, not by a test or a ratchet:
 - A stateful `OpKind` can't be classified without its state extern.
 - State geometry has one constructor, which reads operand shapes.
 - `scratchy-ir` has no dependency through which a runtime type can reach it.
+- No model registry type exists, so a loaded model can only be the generated enum.
 
 ## Out of scope, listed as known debt
 
@@ -146,6 +153,11 @@ Each count above reaches zero by structure, not by a test or a ratchet:
 - CUDA names in the shared compiler (P8): `CUstream` and `driver::device_get_num_sm`, 2 each in
   `codegen.rs` and `vision_glue.rs`. tk-rs's readers must be checked before they're removed.
 - Metal's device profile as a runtime struct (P9).
+- The trait objects and registries outside model dispatch: the serving stack's (`Worker`,
+  `Executor`, `EngineCoreClient`, the tool and reasoning parsers, `SpecDecodeBackend`,
+  `Proposer`, `WorkerFactory`); `KVCacheManagerOps`, which the state crates replace; and the
+  `inventory` registries of baked tokenizers, GGUF specs, Spyre bundles and backbone dumps.
+  objc2's `ProtocolObject<dyn MTLDevice>` and its kin stay: they're how objc2 types Apple's API.
 - The diffusion **process** axis (solvers, schedules, noise) and world-model state kinds. They get
   a spec of their own once the StatePlan has landed. They land as more kinds on the state axis and
   as a carrier of their own.
