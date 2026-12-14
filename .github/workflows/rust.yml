@@ -306,7 +306,7 @@ jobs:
         run: backends/spyre/scripts/ci-senlib-stub.sh
 
       # The lint library builds on its own pinned nightly (lints/scratchy-purity/rust-toolchain.toml),
-      # which rustup installs on first use; cargo-dylint itself builds on stable.
+      # which rustup installs on first use; cargo-dylint and dylint-link are their release binaries.
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -315,7 +315,7 @@ jobs:
             lints/scratchy-purity -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-dylint
-        run: cargo install cargo-dylint dylint-link --version 6.4.0 --locked
+        run: scripts/install-dylint.sh
 
       # The lints' own ui and unit tests, then main's code under them. Every lint is Forbid.
       # The ui harness builds its driver and its tests under the temp dir, and rewrites that path
@@ -411,7 +411,7 @@ jobs:
       # The purity lints over the metal workspace at one model: they read source, and no metal
       # crate gates code on a model, so the catalog the clippy above builds adds nothing.
       - name: Install cargo-dylint
-        run: cargo install cargo-dylint dylint-link --version 6.4.0 --locked
+        run: scripts/install-dylint.sh
       - name: Purity lints (metal workspace)
         run: scripts/purity.sh --scope metal
 
