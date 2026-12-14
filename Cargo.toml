@@ -21,6 +21,7 @@ members = [
     "crates/state/decoder/gdn",
     "crates/compiler/ir",
     "crates/models/arch",
+    "crates/models/scope",
     "crates/models/build",
     "crates/models/vision",
     "crates/models/quantization",
@@ -234,8 +235,16 @@ scratchy-state-decoder-gdn = { version = "0.1.0", path = "crates/state/decoder/g
 scratchy-ir = { version = "0.1.0", path = "crates/compiler/ir" }
 scratchy-forward-compiler-frontend = { version = "0.1.0", path = "crates/compiler/frontend" }
 scratchy-subtile = { version = "0.1.0", path = "crates/compiler/subtile" }
-scratchy-bench = { path = "crates/benches" }
-scratchy-cli = { path = "crates/cli/scr", default-features = false }
+scratchy-models = { version = "0.1.0", path = "crates/models/scope", default-features = false }
+# The same crate under the alias the CLI names it by (`model/<stem>`).
+model = { package = "scratchy-models", version = "0.1.0", path = "crates/models/scope", default-features = false }
+scratchy-models-data = { version = "0.1.0", path = "crates/models/arch" }
+scratchy-models-build = { version = "0.1.0", path = "crates/models/build" }
+scratchy-forward-compiler-macro = { version = "0.1.0", path = "crates/compiler/macros" }
+scratchy-const-tokens = { version = "0.1.0", path = "crates/compiler/const-tokens" }
+scratchy-bench = { version = "0.1.0", path = "crates/benches" }
+scratchy-spec = { version = "0.1.0", path = "crates/models/spec" }
+scratchy-cli = { version = "0.1.0", path = "crates/cli/scr", default-features = false }
 
 [profile.release]
 

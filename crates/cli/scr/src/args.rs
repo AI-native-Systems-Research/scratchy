@@ -229,7 +229,7 @@ pub enum ModelSubcommand {
     /// Print compiled-in HuggingFace model ids for shell tab completion
     /// (one per line), optionally filtered by prefix. Sourced from
     /// `model::compiled_hf_registry()` — resolved against huggingface.co
-    /// at BUILD time (see `crates/models/arch/hf_registry_build.rs`), not
+    /// at BUILD time (see `crates/models/scope/hf_registry_build.rs`), not
     /// a runtime network call or the local hf-hub cache. Hidden — invoked
     /// by the completion scripts from `scr completions`, not meant to be
     /// typed directly.

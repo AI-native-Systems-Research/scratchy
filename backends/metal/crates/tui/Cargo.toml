@@ -52,7 +52,7 @@ scratchy-core-common = { path = "../../../../crates/core/common", features = [
 # `--features model/smollm2-135m` reaches straight into scratchy-models'
 # own arch-*/<stem>/<arch>/all features. No default scope: naming zero models
 # is a build-time panic there, not a silently empty binary.
-model = { package = "scratchy-models", path = "../../../../crates/models/arch", optional = true, default-features = false }
+model = { package = "scratchy-models", path = "../../../../crates/models/scope", optional = true, default-features = false }
 clap = { version = "4", features = ["derive"] }
 rmcp = "3"
 anyhow = "1"

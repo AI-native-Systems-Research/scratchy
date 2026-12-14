@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Shared quantization presets + GGUF (llama.cpp) format support.
 //!
-//! Presets: the `#[forward]` macro discovers `presets/*.json` by walking
-//! up from the consuming crate's manifest dir to the workspace root, then
-//! into `crates/quantization/presets/`.
+//! Presets: the `presets/*.json` files this crate ships. Its build script publishes their
+//! directory as `links` metadata, which the forward compiler and the model scope read them from.
 //!
 //! GGUF format-level code lives in the [`gguf`] module. The pure MLX-affine
 //! int4 dequant math lives in [`affine`].

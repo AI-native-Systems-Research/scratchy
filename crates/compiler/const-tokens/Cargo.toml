@@ -3,8 +3,7 @@ name = "scratchy-const-tokens"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-# Not on crates.io: a compile-time helper of the targets' compilers, which are not published either.
-publish = false
+repository.workspace = true
 description = "Any serde::Serialize value -> the tokens of a const expression constructing it, through a target's module table"
 
 # ⭐ ONE SERIALIZER FOR EVERY TARGET'S STATIC TAPES.

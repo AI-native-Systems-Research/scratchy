@@ -110,7 +110,8 @@ with projected patch embeddings spliced into the language token sequence and
 
 ## Adding a model architecture
 
-All arches share the one `scratchy-models` crate (`crates/models/arch/`):
+All arches share the one `scratchy-models-data` crate (`crates/models/arch/`), and
+the one `scratchy-models` scope crate (`crates/models/scope/`):
 
 1. Write the math as one `@forward` (or `@vision_forward(...)`) carrier
    in `crates/models/arch/dsl/<arch>.py`. The carrier is a bare
@@ -127,7 +128,7 @@ All arches share the one `scratchy-models` crate (`crates/models/arch/`):
    `<stem> = ["arch-<name>"]` feature per config (no `model-` text prefix —
    `crates/cli/scr/Cargo.toml` reaches it as `model/<stem>` via the `model`
    dependency alias; add it to a new bare-`<arch>` list and to `all` too) in
-   `crates/models/arch/Cargo.toml`, plus a gated `pub mod <arch>` in
-   `crates/models/arch/src/lib.rs`.
+   `crates/models/scope/Cargo.toml`, plus a gated `pub mod <arch>` in
+   `crates/models/scope/src/lib.rs`.
 
 See [`MODELS.md`](MODELS.md) for the full recipe.

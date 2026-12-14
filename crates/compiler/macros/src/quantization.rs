@@ -331,7 +331,7 @@ impl QuantMethod {
     /// the loader repacks rather than rejects.
     ///
     /// The caller is the build-time completion registry
-    /// (`crates/models/arch/hf_registry_build.rs`), which needs to split
+    /// (`crates/models/scope/hf_registry_build.rs`), which needs to split
     /// buckets the Hub's own tags cannot: a `filter=mlx` search returns 4-, 6-
     /// and 8-bit repos indiscriminately, and a compiled `mlx-affine-b4-g64`
     /// preset can load exactly one of those.

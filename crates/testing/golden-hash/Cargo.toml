@@ -3,6 +3,7 @@ name = "scratchy-golden-hash"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Test support: a build's per-model hashes held to a checked-in golden, which the test regenerates, never a hand"
 
 [lib]

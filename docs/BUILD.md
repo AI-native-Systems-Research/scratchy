@@ -120,7 +120,8 @@ want.
 
 ## Model, quant and drafter scope: three crates, three CLI aliases
 
-Model *scope* (`crates/models/arch/`, crate `scratchy-models`) and quant
+Model *scope* (`crates/models/scope/`, crate `scratchy-models`, over the carriers
+and configs in `crates/models/arch/`, crate `scratchy-models-data`) and quant
 *scope* (`crates/models/quantization/`, crate `scratchy-quantizations`) are
 Cargo features on two **different** crates — not because picking a model and
 picking a quantization are conceptually different (both are just "pick a

@@ -4,9 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# Not on crates.io yet: its build script reads the model configs under crates/models/arch, which a
-# packaged copy does not have.
-publish = false
 description = "The #[forward] pipeline: compiles a model's forward spec into specialized Rust tapes for every config and workload point, at build time"
 
 # A normal lib (not a proc-macro): the forward pipeline
@@ -21,6 +18,12 @@ default = []
 test-support = ["scratchy-forward-compiler-frontend/test-support"]
 
 [dependencies]
+# The carriers and configs: the build script reads them from this crate's root, which cargo hands
+# it as `links` metadata (`DEP_SCRATCHY_MODELS_DATA_ROOT`).
+scratchy-models-data = { workspace = true }
+# The quant preset files: the build script finds their directory in this crate's `links` metadata
+# (`DEP_SCRATCHY_QUANTIZATIONS_PRESETS_DIR`), which the config loader reads them from.
+scratchy-quantizations = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # The model facts (`scratchy_ir::model_facts`) the fill builds on every target.

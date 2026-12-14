@@ -121,7 +121,7 @@ fn no_feature_of_this_crate_only_forwards_to_scratchy_models() {
 #[test]
 fn scratchy_models_is_aliased_model_with_no_hand_forwarded_scope_features() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR unset");
-    let models_toml = Path::new(&manifest_dir).join("../../../../crates/models/arch/Cargo.toml");
+    let models_toml = Path::new(&manifest_dir).join("../../../../crates/models/scope/Cargo.toml");
     let cli_toml = Path::new(&manifest_dir).join("Cargo.toml");
 
     let models_src = std::fs::read_to_string(&models_toml)

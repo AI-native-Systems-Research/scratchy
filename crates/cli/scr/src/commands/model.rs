@@ -165,7 +165,7 @@ pub async fn run_model_names(args: crate::args::NamesArgs) -> anyhow::Result<()>
     use std::collections::BTreeSet;
 
     let names: Vec<String> = match args.source {
-        // Baked in at BUILD time by `crates/models/arch/hf_registry_build.rs`,
+        // Baked in at BUILD time by `crates/models/scope/hf_registry_build.rs`,
         // scoped to exactly what `-Fmodel/<stem>` / `-Fquant/<preset>` compiled.
         // Empty when this build resolved no registry. No runtime network. Kept
         // in the registry's order, the Hub's most downloaded first, so the

@@ -643,7 +643,7 @@ enum StemSelection {
 /// checkpoint, loadable via a vision arch or its non-vision base arch — e.g. `qwen2-vl-2b-mlx`
 /// under both `qwen2/` and `qwen2-vl/`); for those the vision arch keeps the bare stem and the
 /// base arch's copy is `<stem>-text-only` (this table, verified per pair against
-/// crates/models/arch/Cargo.toml — mirrors the Cargo.toml feature-name generator exactly,
+/// crates/models/scope/Cargo.toml — mirrors the Cargo.toml feature-name generator exactly,
 /// must stay in sync with it). The table matters for correctness, not just naming: the bare
 /// `<stem>` feature genuinely exists (scoped to the vision arch), so a naive "check bare OR
 /// arch-prefixed OR text-only-suffixed, any hit counts" probe would cross-contaminate —
@@ -840,7 +840,7 @@ fn load_dir_mode(
     }
 
     // Per-model scoping: every checked-in `configs/<arch>/<stem>.json` has
-    // its own Cargo feature (crates/models/arch/Cargo.toml) — bare `<stem>`
+    // its own Cargo feature (crates/models/scope/Cargo.toml) — bare `<stem>`
     // normally. No `model-` text prefix: `crates/cli/scr/Cargo.toml`
     // depends on this crate under the local rename `model = { package =
     // "scratchy-models", ... }`, so Cargo's `pkg/feature` CLI syntax already
@@ -1099,32 +1099,9 @@ fn load_dir_mode(
     // overlay loop below keeps unclaimable presets out while still
     // synthesizing the affine variant.
     if !declared.is_empty() {
-        // Presets live in the shared `quantization` crate.
-        // Walk up from `dir` (which is `<crate>/configs/`) to find
-        // the workspace root (first ancestor with a `Cargo.toml`
-        // containing `[workspace]`), then descend to
-        // `crates/models/quantization/presets/`.
-        let preset_root = {
-            let mut cur: Option<&Path> = Some(dir);
-            let mut found: Option<PathBuf> = None;
-            while let Some(d) = cur {
-                let cargo_toml = d.join("Cargo.toml");
-                if cargo_toml.exists()
-                    && let Ok(s) = fs::read_to_string(&cargo_toml)
-                    && s.contains("[workspace]")
-                {
-                    found = Some(
-                        d.join("crates")
-                            .join("models")
-                            .join("quantization")
-                            .join("presets"),
-                    );
-                    break;
-                }
-                cur = d.parent();
-            }
-            found.ok_or_else(|| ConfigError::NotADirectory(dir.to_path_buf()))?
-        };
+        // The preset files scratchy-quantizations ships, where this crate's build script found
+        // them (`DEP_SCRATCHY_QUANTIZATIONS_PRESETS_DIR`).
+        let preset_root = Path::new(env!("SCRATCHY_QUANT_PRESETS_DIR"));
 
         for preset in &declared {
             // Quant feature scoping (the scope's `quants`) + the target's lowering (`TargetEmitter::lowers_preset`

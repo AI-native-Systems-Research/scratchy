@@ -6,19 +6,21 @@ selection, the `-Fmodel/`/`-Fquant/` feature landscape, fast-iteration
 scoping), see [`BUILD.md`](BUILD.md) instead.
 
 Every architecture the `#[forward]` codegen compiles lives in ONE crate,
-`scratchy-models` (`crates/models/arch/`). Each arch is a DSL
+`scratchy-models-data` (`crates/models/arch/`), and its features in ONE scope
+crate, `scratchy-models` (`crates/models/scope/`). Each arch is a DSL
 carrier (`dsl/<arch>.py`) paired with a `configs/<arch>/` dir, gated by a
 per-arch cargo feature (`arch-llama`, `arch-qwen3`, ...), implied
 automatically by any of that arch's `<stem>` features. There are
-no per-arch crates — everything below lives under `crates/models/arch/`.
+no per-arch crates — everything below lives in those two.
 
 ## Layout
 
 ```
-crates/models/arch/
+crates/models/scope/       # scratchy-models
   Cargo.toml               # arch-<name> + <stem> features (quant presets live on scratchy-quantizations instead); default = []
   scratchy-forwards.rs     # build script — runs the #[forward] pipeline per arch
   src/lib.rs               # #[cfg(feature="arch-<name>")] pub mod <arch>;  (includes OUT_DIR emit)
+crates/models/arch/        # scratchy-models-data: files only, its root handed on as `links` metadata
   dsl/<arch>.py            # one @forward / @vision_forward(...) def — the math
   configs/<arch>/
     <size1>.json           # per-model hyperparameters (HF config.json verbatim)
@@ -304,8 +306,9 @@ Open work (each item, with its measurements, in the module docs of
 
 ## Recipe for a new model architecture
 
-All arches share the one `scratchy-models` crate (`crates/models/arch/`) —
-adding an arch means adding files and feature-gates inside it, not creating a
+All arches share the one `scratchy-models-data` crate (`crates/models/arch/`) and
+the one `scratchy-models` scope crate (`crates/models/scope/`) —
+adding an arch means adding files and feature-gates inside them, not creating a
 new crate. After these steps, work through
 [`crates/models/arch/dsl/CLAUDE.md`](https://github.com/AI-native-Systems-Research/scratchy/blob/main/crates/models/arch/dsl/CLAUDE.md):
 matching checkpoints to configs, quant presets, the baked tokenizer, and
@@ -313,10 +316,10 @@ measuring startup.
 
 ### 1. Add the `arch-<name>` feature
 
-In `crates/models/arch/Cargo.toml`, add `arch-<name> = []` (or with
+In `crates/models/scope/Cargo.toml`, add `arch-<name> = []` (or with
 dependency passthroughs, mirroring an existing vision arch if applicable)
 next to the other `arch-*` entries, and list it under `all-arches`. In
-`crates/models/arch/src/lib.rs`, add the matching
+`crates/models/scope/src/lib.rs`, add the matching
 `#[cfg(feature = "arch-<name>")] pub mod <name>;`.
 
 ### 2. Commit one config.json per supported size
@@ -332,7 +335,7 @@ The filename is free-form but should match the HF model ID (e.g.
 `qwen3-0.6b.json`). The compiler reads the `architectures` field of
 each config to sanity-check it matches the DSL body's arch name. Every
 checked-in config's file stem needs a matching bare `<stem>` Cargo feature
-declared in `crates/models/arch/Cargo.toml` (only if the same file is
+declared in `crates/models/scope/Cargo.toml` (only if the same file is
 checked in under two arch dirs — the vision-arch/base-arch checkpoint-reuse
 case — does it need disambiguating: `<stem>-text-only` for the base arch's
 copy, plain `<arch>-<stem>` for any other collision; added to that arch's

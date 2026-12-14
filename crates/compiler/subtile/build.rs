@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Build script for `scratchy-subtile`.
 //!
-//! Reads every model `config.json` in the workspace and writes the
+//! Reads every model `config.json` in scratchy-models-data and writes the
 //! head dims they declare into `$OUT_DIR/config_geometry.rs` — see
 //! [`emit_config_geometry`] and `src/model_geometry.rs`.
 
@@ -130,29 +130,13 @@ fn emit_config_geometry() {
         .unwrap_or_else(|e| panic!("scratchy-subtile: cannot write {}: {e}", dst.display()));
 }
 
-/// `crates/models/arch`, found by walking up from this crate. The emitter is compiled inside the
-/// workspace that owns the configs; if that directory is gone there is no geometry to read and no
-/// bundle this crate could correctly bake, so this is a hard build failure rather than an empty set
-/// that would surface much later as a bake refusal.
+/// The configs' root: scratchy-models-data's, which cargo hands this script, its direct dependent,
+/// as `links` metadata.
 fn arch_root() -> std::path::PathBuf {
-    let manifest = std::path::PathBuf::from(
-        std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
-    );
-    let mut dir = manifest.as_path();
-    loop {
-        let candidate = dir.join("crates/models/arch");
-        if candidate.is_dir() {
-            return candidate;
-        }
-        match dir.parent() {
-            Some(p) => dir = p,
-            None => panic!(
-                "scratchy-subtile: no `crates/models/arch` above {} — the emitter's const-generic \
-                 head dims are read from the model configs there",
-                manifest.display()
-            ),
-        }
-    }
+    std::path::PathBuf::from(
+        std::env::var_os("DEP_SCRATCHY_MODELS_DATA_ROOT")
+            .expect("scratchy-models-data publishes its root (`links` metadata)"),
+    )
 }
 
 /// The geometry bounds a config declares, after the same implicit derivations the macro's config

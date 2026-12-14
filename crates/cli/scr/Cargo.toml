@@ -3,7 +3,7 @@ name = "scratchy-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
 description = "The scratchy CLI's common core: every command, its arguments and `run`, shared by each target's binary (`scr` on Apple silicon, `spyre` on IBM Spyre)"
 
 # A library, no binary: each target's CLI crate (`backends/<target>/crates/cli`) parses its command
@@ -77,7 +77,7 @@ scratchy-core-hub = { workspace = true, optional = true }
 scratchy-forward-compiler = { workspace = true }
 # The model scope's compiled HF registry (`compiled_hf_registry()`), which `model names`
 # completes from. A target's binary turns it on (`features = ["model"]`).
-model = { package = "scratchy-models", path = "../../models/arch", optional = true, default-features = false }
+model = { workspace = true, optional = true }
 scratchy-bench = { workspace = true, optional = true }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

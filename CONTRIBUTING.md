@@ -67,7 +67,8 @@ If the issue is vague, comment on it to clarify scope before proceeding.
 
 **New model architecture:**
 - Read [`docs/MODELS.md`](docs/MODELS.md) first. A new arch should touch
-  `crates/models/arch/` plus its config, and touch a target crate *only* if it
+  `crates/models/arch/` (its carrier and configs) and `crates/models/scope/` (its
+  features), and touch a target crate *only* if it
   introduces a genuinely new opcode — then one emitter arm per target and one
   registry row, nothing more.
 - Every checked-in `configs/<arch>/<stem>.json` needs its own `<stem>` feature.

@@ -1588,6 +1588,8 @@ dependencies = [
  "scratchy-forward-compiler",
  "scratchy-forward-compiler-frontend",
  "scratchy-ir",
+ "scratchy-models-data",
+ "scratchy-quantizations",
  "scratchy-state-decoder-gdn",
  "scratchy-subtile",
  "scratchy-tensors",
@@ -1639,6 +1641,7 @@ version = "0.1.0"
 dependencies = [
  "rayon",
  "scratchy-models-build",
+ "scratchy-models-data",
  "scratchy-quantizations",
  "serde_json",
 ]
@@ -1654,6 +1657,10 @@ dependencies = [
  "scratchy-hf-hub-downloader",
  "serde_json",
 ]
+
+[[package]]
+name = "scratchy-models-data"
+version = "0.1.0"
 
 [[package]]
 name = "scratchy-quantizations"
@@ -1699,6 +1706,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "scratchy-ir",
+ "scratchy-models-data",
  "scratchy-tensors",
  "scratchy-tp-world",
  "serde_json",

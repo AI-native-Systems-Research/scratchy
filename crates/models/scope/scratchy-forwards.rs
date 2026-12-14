@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The model crate's build script. `scratchy-models` owns the models — every arch's DSL carrier
-//! (`dsl/<name>.py`), its configs (`configs/<name>/`) — and the model SCOPE: its `<stem>`,
+//! The model crate's build script. `scratchy-models` owns the model SCOPE: its `<stem>`,
 //! `<arch>`, `all`, `mtp`/`mtp-heads` features, with the `quant/<preset>` presets from
-//! scratchy-quantizations. This script:
+//! scratchy-quantizations, over the models scratchy-models-data holds (every arch's DSL carrier,
+//! `dsl/<name>.py`, and its configs, `configs/<name>/`). This script:
 //!
-//! - publishes that scope as build metadata (`links = "scratchy-models"`), which a target's own
-//!   models crate reads back to compile the same selection with its emitter
-//!   (`scratchy_models_build::ScopeMetadata`);
+//! - publishes that scope, rooted at scratchy-models-data's files, as build metadata
+//!   (`links = "scratchy-models"`), which a target's own models crate reads back to compile the
+//!   same selection with its emitter (`scratchy_models_build::ScopeMetadata`);
 //! - writes the shell-completion registry (`hf_registry.rs`), a fact of the scope alone.
 //!
 //! It compiles no model: every target's models crate does, for its target.
@@ -50,7 +50,12 @@ fn write_hf_registry_file(out_dir: &Path, ids: &[String]) {
 }
 
 fn main() {
-    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    // The models' root (`dsl/`, `configs/`): scratchy-models-data's, which cargo hands this
+    // script, its direct dependent, as `links` metadata.
+    let root = PathBuf::from(
+        std::env::var("DEP_SCRATCHY_MODELS_DATA_ROOT")
+            .expect("scratchy-models-data publishes its root (`links` metadata)"),
+    );
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     // Load-bearing for the registry: gated repos (`meta-llama/*`) 401 and get dropped when no
     // token is set, so the SAME model scope resolves to a different candidate list with and
@@ -67,7 +72,7 @@ fn main() {
     // scratchy-quantizations' build script publishes its `enabled_presets()`, and cargo hands
     // them to this script, its direct dependent, as `DEP_SCRATCHY_QUANTIZATIONS_PRESETS`.
     let metadata = ScopeMetadata {
-        root: manifest.clone(),
+        root: root.clone(),
         features: std::env::vars()
             .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_").map(str::to_string))
             .collect(),
@@ -89,14 +94,13 @@ fn main() {
     // not a missing one.
     #[cfg(feature = "hf-completions")]
     let hf_ids = {
-        // `crates/models/arch` -> repo root is 3 levels up.
-        let repo_root = manifest
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .expect("crates/models/arch has a repo root 3 levels up")
-            .to_path_buf();
-        let arches = scratchy_models_build::selected_arches(&manifest, &metadata.scope());
+        // The preset files scratchy-quantizations ships, from its `links` metadata.
+        let presets_dir = PathBuf::from(
+            std::env::var("DEP_SCRATCHY_QUANTIZATIONS_PRESETS_DIR").expect(
+                "scratchy-quantizations publishes its presets directory (`links` metadata)",
+            ),
+        );
+        let arches = scratchy_models_build::selected_arches(&root, &metadata.scope());
         let quant_union = scratchy_models_build::quant_union(&arches, &metadata.presets);
         // `mod_name` is `arch.replace('-', "_")`; every arch name in
         // `configs/` uses `-` exclusively (never `_`), so this reverses
@@ -106,7 +110,7 @@ fn main() {
             .iter()
             .map(|(_, mod_name, configs_dir)| (mod_name.replace('_', "-"), configs_dir.clone()))
             .collect();
-        hf_registry_build::resolve_hf_registry(&hf_registry_targets, &quant_union, &repo_root)
+        hf_registry_build::resolve_hf_registry(&hf_registry_targets, &quant_union, &presets_dir)
     };
     #[cfg(not(feature = "hf-completions"))]
     let hf_ids = Vec::<String>::new();

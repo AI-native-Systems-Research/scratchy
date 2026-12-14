@@ -108,13 +108,13 @@ type Shape = (i64, i64, Option<i64>);
 pub fn resolve_hf_registry(
     targets: &[(String, PathBuf)],
     enabled_quant_presets: &BTreeSet<String>,
-    repo_root: &Path,
+    presets_dir: &Path,
 ) -> Vec<String> {
     let quant_tags: BTreeSet<&str> = enabled_quant_presets
         .iter()
         .map(|p| preset_hub_tag(p))
         .collect();
-    let allowed_methods = compiled_quant_methods(enabled_quant_presets, repo_root);
+    let allowed_methods = compiled_quant_methods(enabled_quant_presets, presets_dir);
 
     let cache_dir = cache_dir();
     let _ = std::fs::create_dir_all(&cache_dir);
@@ -423,19 +423,14 @@ fn verify(
 }
 
 /// Loads each enabled quant preset's own declared `quantization_config`
-/// (`crates/models/quantization/presets/<preset>.json` — the SAME file
-/// `scratchy-quantizations` ships, parsed with the SAME parser the compiler
-/// uses to interpret a real checkpoint's config) into its `QuantMethod`.
+/// (`<presets_dir>/<preset>.json` — the SAME file `scratchy-quantizations`
+/// ships, parsed with the SAME parser the compiler uses to interpret a real
+/// checkpoint's config) into its `QuantMethod`.
 /// Empty for a dense/bf16 build (no quant preset enabled).
 fn compiled_quant_methods(
     enabled_quant_presets: &BTreeSet<String>,
-    repo_root: &Path,
+    presets_dir: &Path,
 ) -> Vec<QuantMethod> {
-    let presets_dir = repo_root
-        .join("crates")
-        .join("models")
-        .join("quantization")
-        .join("presets");
     enabled_quant_presets
         .iter()
         .filter_map(|preset| {

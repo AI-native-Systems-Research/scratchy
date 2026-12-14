@@ -57,7 +57,7 @@ scratchy-target-metal-worker = { workspace = true }
 # `quant` (Cargo forbids aliasing one crate under two names); drafters on scratchy-spec, aliased
 # `spec`. scratchy-models has no default model scope — naming zero is a build-time panic, not a
 # silently empty binary.
-model = { package = "scratchy-models", path = "../../../../crates/models/arch", default-features = false }
+model = { package = "scratchy-models", path = "../../../../crates/models/scope", default-features = false }
 quant = { package = "scratchy-quantizations", path = "../../../../crates/models/quantization", default-features = false }
 spec = { package = "scratchy-spec", path = "../../../../crates/models/spec" }
 clap = { workspace = true }

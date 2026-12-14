@@ -13,7 +13,18 @@ use scratchy_forward_compiler_frontend::{
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    emit_typed_carriers();
+    // The carriers' and configs' root: scratchy-models-data's, which cargo hands this script, its
+    // direct dependent, as `links` metadata.
+    let arch_root = std::path::PathBuf::from(
+        std::env::var_os("DEP_SCRATCHY_MODELS_DATA_ROOT")
+            .expect("scratchy-models-data publishes its root (`links` metadata)"),
+    );
+    emit_typed_carriers(&arch_root);
+    // The quant presets' directory, which scratchy-quantizations hands this script the same way;
+    // the config loader merges a declared preset's file from there.
+    let presets_dir = std::env::var("DEP_SCRATCHY_QUANTIZATIONS_PRESETS_DIR")
+        .expect("scratchy-quantizations publishes its presets' directory (`links` metadata)");
+    println!("cargo:rustc-env=SCRATCHY_QUANT_PRESETS_DIR={presets_dir}");
     // The compiler this crate builds with: its tests type a program of their own the way this
     // script's output is typed (`src/typed_bodies.rs`).
     println!(
@@ -22,14 +33,11 @@ fn main() {
     );
 }
 
-/// Write `$OUT_DIR/typed_carriers.rs`: every carrier under `crates/models/arch/dsl/` as typed
-/// Rust, the marker of every bound they and the op signatures name, and `typed_program`. A carrier
-/// the emit pass cannot type fails the build, every such carrier named at once.
-fn emit_typed_carriers() {
+/// Write `$OUT_DIR/typed_carriers.rs`: every carrier under `<arch_root>/dsl/` as typed Rust, the
+/// marker of every bound they and the op signatures name, and `typed_program`. A carrier the emit
+/// pass cannot type fails the build, every such carrier named at once.
+fn emit_typed_carriers(arch_root: &std::path::Path) {
     use std::path::PathBuf;
-    let manifest_dir =
-        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let arch_root = manifest_dir.join("../../models/arch");
     let dsl_dir = arch_root.join("dsl");
     println!("cargo:rerun-if-changed={}", dsl_dir.display());
     let mut stems: Vec<String> = (std::fs::read_dir(&dsl_dir))
@@ -46,7 +54,7 @@ fn emit_typed_carriers() {
     let mut dispatch = Vec::new();
     let mut refused = Vec::new();
     for stem in &stems {
-        match emit_carrier(&arch_root, stem, &mut bounds) {
+        match emit_carrier(arch_root, stem, &mut bounds) {
             Ok((emitted, arch, module)) => {
                 modules.push_str(&emitted);
                 dispatch.push((arch, module));

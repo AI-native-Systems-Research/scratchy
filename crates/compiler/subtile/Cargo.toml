@@ -4,9 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# Not on crates.io yet: its build script reads the model configs under crates/models/arch, which a
-# packaged copy does not have.
-publish = false
 description = "The subtile-wavefront scheduling layer of scratchy's forward compiler, unit-testable on any host"
 
 [lib]
@@ -16,6 +13,9 @@ default = []
 
 
 [dependencies]
+# The model configs: the build script reads their head geometries from this crate's root, which
+# cargo hands it as `links` metadata (`DEP_SCRATCHY_MODELS_DATA_ROOT`).
+scratchy-models-data = { workspace = true }
 # `RowsExtern` — which host-staged buffer a `LoadRows` reads — is one type across every IR: the
 # `Instruction`, this crate's `SubOp`, a target's step. scratchy-ir never reaches back here.
 scratchy-ir = { workspace = true }
@@ -29,7 +29,7 @@ scratchy-tensors = { workspace = true }
 half = { workspace = true }
 
 [build-dependencies]
-# The build script reads every model `config.json` in the workspace and writes the head geometries
+# The build script reads every model `config.json` in scratchy-models-data and writes the head geometries
 # they declare out as literal tokens (see `build.rs::emit_config_geometry`). Same parser the macro's
 # config loader uses, one compilation earlier — which is the only place a const generic for a
 # model's geometry can be monomorphised, since the lowering runs inside the macro's expansion.

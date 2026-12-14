@@ -83,7 +83,7 @@ serde_json = { workspace = true }
 # THE MODEL SCOPE, for CLI feature reachability: `--features model/<stem>` selects through
 # scratchy-models' own features, as `scr`'s `model` alias does (the same package, so the same
 # features). `quant` and `tp` likewise: `--features quant/<preset>`, `--features tp/<W>`.
-model = { package = "scratchy-models", path = "../../../../crates/models/arch", default-features = false }
+model = { package = "scratchy-models", path = "../../../../crates/models/scope", default-features = false }
 quant = { package = "scratchy-quantizations", path = "../../../../crates/models/quantization", default-features = false }
 # THE TP ALIAS: it exists solely so `--features tp/<W>` can name the sharded worlds
 # the bake emits (its features forward to scratchy-target-spyre-worker's `tp-<W>`).
@@ -110,5 +110,5 @@ libc = { workspace = true }
 # as a build-dependency as well is what carries it to the tape's host copy (no build script reads
 # them).
 [build-dependencies]
-model = { package = "scratchy-models", path = "../../../../crates/models/arch", default-features = false }
+model = { package = "scratchy-models", path = "../../../../crates/models/scope", default-features = false }
 quant = { package = "scratchy-quantizations", path = "../../../../crates/models/quantization", default-features = false }

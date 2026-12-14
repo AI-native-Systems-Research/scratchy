@@ -23,8 +23,10 @@
   ([`docs/TESTING.md`](docs/TESTING.md) says which tests stay tests, and what weakening one means).
 
 ## The model crate
-Every model architecture — its DSL carrier and configs — and the model scope
-a build selects live in ONE crate, **`scratchy-models`** (`crates/models/arch/`);
+Every model architecture — its DSL carrier and configs — lives in ONE crate,
+**`scratchy-models-data`** (`crates/models/arch/`), as the files the compiler's
+build scripts read. The model scope a build selects is the features of
+**`scratchy-models`** (`crates/models/scope/`), one per config, over that data;
 each target compiles that selection in its own models crate
 (`backends/<target>/crates/models`). Quant presets live on a separate crate,
 **`scratchy-quantizations`** (`crates/models/quantization/`) — two crates
