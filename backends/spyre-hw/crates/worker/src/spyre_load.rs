@@ -559,8 +559,8 @@ fn sharded_bundle(
         group: 0,
         input_tensor: g0.input_tensor,
         result_tensor: g0.result_tensor,
-        prefill: named(f.prefill.as_ref().map_or(f.decode.fp, |p| p.fp)),
-        decode: named(f.decode.fp),
+        prefill: named(f.prefill.as_ref().map_or(f.decode.get(), |p| p.get())),
+        decode: named(f.decode.get()),
         // The world's own ladders: every prompt length and live request count the one-rank world
         // serves, on this world's bundles.
         decode_rungs: f.decode_rungs,
