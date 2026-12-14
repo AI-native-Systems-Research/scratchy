@@ -240,6 +240,11 @@ impl Dim {
     pub const COUNT: usize = 5;
     pub const ALL: [Dim; Dim::COUNT] = [Dim::In, Dim::Mb, Dim::Out, Dim::X, Dim::Y];
 
+    /// Whether this is `other`: `==`, as a `const fn`.
+    pub const fn is(self, other: Dim) -> bool {
+        self as usize == other as usize
+    }
+
     /// dxp's name for the dim.
     pub const fn name(self) -> &'static str {
         match self {
@@ -822,6 +827,30 @@ pub struct AllocNode {
     /// ⭐ The walk's back gap — present exactly when the view states a pitch ([`BackGap`]).
     pub backGapCore_: Option<BackGap>,
     pub coordinates_: Coordinates, // {coordInfo:{…}, coreIdToWkSlice_:{}}
+    /// ⭐ The blocks an HBM operand states it is ([`Blocks`]), which the tape proves its start law
+    /// against. Not on the wire: dxp reads the start, and the start is what this proves.
+    pub blocks: Option<Blocks>,
+}
+
+/// ⭐ AN OPERAND LAID AS BLOCKS — one after another along `dim`, each `stride` elements: a bank's
+/// experts, a page gather's pages, a batched transpose's batches. Stated where the view is built
+/// ([`crate::superdsc_opspec::TensorArg::with_blocks`]) from the block's own extents, so `stride`
+/// carries the model's dims; the tape spells it as a type over the model's facts and proves the
+/// node's start law steps `dim` by exactly it ([`AllocNode::block_step`]). A start law that reads a
+/// block's dim as another axis is a failed `cargo build`, never a read of a neighbour's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Blocks {
+    dim: Dim,
+    stride: crate::extent::Extent,
+}
+
+impl Blocks {
+    /// Blocks along `dim` of `stride` elements: minted by
+    /// [`crate::superdsc_opspec::TensorArg::with_blocks`] over a view that has `dim`, and
+    /// re-stated by the tape as the constant a bake minted.
+    pub const fn baked(dim: Dim, stride: crate::extent::Extent) -> Blocks {
+        Blocks { dim, stride }
+    }
 }
 
 /// The core key HBM's back gap is stated under: dxp reads an HBM view's gap at core `-1`
@@ -1086,6 +1115,16 @@ impl ScheduleTree {
             factor_: self.folds.corelet_fold() as i64,
             label_: "corelet",
         })
+    }
+
+    /// Node `at`'s [`AllocNode::block_step`]: what the tape's `const` proof of a baked descriptor's
+    /// stated blocks reads.
+    pub const fn block_step(&self, at: usize) -> Option<u64> {
+        let nodes: &[AllocNode] = match &self.nodes {
+            Cow::Borrowed(nodes) => nodes,
+            Cow::Owned(nodes) => nodes.as_slice(),
+        };
+        nodes[at].block_step()
     }
 }
 
@@ -1535,6 +1574,34 @@ impl Dsc {
     pub fn labeled(&self) -> impl Iterator<Item = (u32, &LabeledDs)> {
         (0u32..).zip(self.labeledDs_.iter())
     }
+
+    /// ⭐ EVERY EXTENT THE DESCRIPTOR DECLARES, AND WHERE ITS NUMBER IS READ: each iteration dim's
+    /// size, then each node's stated block stride. The tape spells each as a type over the model's
+    /// facts and proves the number it is read at is that type's.
+    pub fn declared(&self) -> impl Iterator<Item = (Declared, crate::extent::Extent)> + '_ {
+        let dims = self
+            .space
+            .dims()
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (Declared::Dim(i), d.size));
+        let blocks = self
+            .scheduleTree_
+            .iter()
+            .enumerate()
+            .filter_map(|(at, n)| n.blocks.map(|b| (Declared::Blocks(at), b.stride)));
+        dims.chain(blocks)
+    }
+}
+
+/// Where a descriptor's declared extent is read ([`Dsc::declared`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Declared {
+    /// Iteration dim `i`'s size: `space.dims()[i].size`.
+    Dim(usize),
+    /// The block stride of schedule-tree node `at`, which its start law steps by
+    /// ([`ScheduleTree::block_step`]).
+    Blocks(usize),
 }
 
 /// One named external constant of an op: one word, in `df`, the same at every coordinate of the
@@ -2581,6 +2648,16 @@ impl<R: Rewrite> Serialize for WrittenTree<'_, R> {
 }
 
 impl AllocNode {
+    /// The element offset the node's start law moves a core by for one of its stated blocks: what
+    /// the tape proves equal to the blocks' stride. `None` where the node states no blocks, or no
+    /// core's slice moves along their dim.
+    pub const fn block_step(&self) -> Option<u64> {
+        match self.blocks {
+            Some(b) => self.startAddressCoreCorelet_.law.along(b.dim, 1),
+            None => None,
+        }
+    }
+
     /// `name_`: `allocate-Tensor<ldsIdx_>_<component_>` (its `prev_` is always empty).
     pub fn name(&self) -> AllocName {
         AllocName {
@@ -3322,7 +3399,21 @@ impl Tokens for AllocNode {
         self.backGapCore_.tokens(w, out);
         out.push_str(", coordinates_: ");
         self.coordinates_.tokens(w, out);
+        out.push_str(", blocks: ");
+        self.blocks.tokens(w, out);
         out.push_str(" }");
+    }
+}
+
+/// The blocks, their stride its number: the type the number is the value of is spelled, and
+/// proven, by the tape's dims module ([`AllocNode::block_step`]).
+impl Tokens for Blocks {
+    fn tokens(&self, w: &mut TapeWriter, out: &mut String) {
+        out.push_str("Blocks::baked(");
+        self.dim.tokens(w, out);
+        out.push_str(", ");
+        self.stride.tokens(w, out);
+        out.push(')');
     }
 }
 

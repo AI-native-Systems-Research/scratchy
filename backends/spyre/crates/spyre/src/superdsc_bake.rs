@@ -40,7 +40,7 @@ pub struct TapeFiles {
     pub tape: String,
     pub shards: [String; TAPE_SHARDS],
 }
-use ktir_superdsc::wire::{Dsc, SdscOp, Shared};
+use ktir_superdsc::wire::{Declared, Dsc, SdscOp, Shared};
 
 /// What the front has written down: each distinct program, op name and group once, in first-met
 /// order, and the glue's holes in the order they were minted.
@@ -279,7 +279,7 @@ impl Tape {
         let trips: Vec<(String, Hashed<SdscOp>, Vec<ktir_superdsc::extent::Extent>)> = trips
             .into_iter()
             .map(|(name, op)| {
-                let sizes = op.dscs_.dsc.space.dims().iter().map(|d| d.size).collect();
+                let sizes = op.dscs_.dsc.declared().map(|(_, e)| e).collect();
                 (name, Hashed::of(&self.hasher, op), sizes)
             })
             .collect();
@@ -489,10 +489,11 @@ impl Tape {
                 let dsc: &Dsc = &op.dscs_.dsc;
                 let held = &written.dsc_dims[*d];
                 let mut dims = DscDims::default();
-                for (i, (it, declared)) in dsc.space.dims().iter().zip(held).enumerate() {
+                let iterated = dsc.space.dims().as_slice();
+                for ((at, number), declared) in dsc.declared().zip(held) {
                     // Of the dims programs equal to this one declared here, the one whose type
                     // spells first: a choice by the dims themselves.
-                    let Some((spelled, model)) = declared
+                    let named = declared
                         .iter()
                         .filter_map(|&size| {
                             let (dim, Some(model), bounds) = table_rows.resolve(size) else {
@@ -504,14 +505,24 @@ impl Tape {
                                 .expect("a model that declares dims states its facts");
                             Some((speller(&dim, size.get(), &bounds), model))
                         })
-                        .min_by(|(a, _), (b, _)| a.ty.cmp(&b.ty))
-                    else {
-                        continue;
+                        .min_by(|(a, _), (b, _)| a.ty.cmp(&b.ty));
+                    let (name, ty) = match (at, named) {
+                        (_, Some((spelled, model))) => {
+                            if let Some(r) = spelled.rung {
+                                dims.rungs.push((model, r));
+                            }
+                            (declared_name(at, iterated), spelled.ty)
+                        }
+                        // A literal iteration dim is its own number: nothing to prove.
+                        (Declared::Dim(_), None) => continue,
+                        // A literal block stride is still the block's, not the start law's: its
+                        // number as a type, against which the law's step is proven.
+                        (Declared::Blocks(_), None) => (
+                            declared_name(at, iterated),
+                            scratchy_tensors::typed::unsigned_path(u64::from(number.get())),
+                        ),
                     };
-                    if let Some(r) = spelled.rung {
-                        dims.rungs.push((model, r));
-                    }
-                    dims.declared.push((i, format!("{:?}", it.dim), spelled.ty));
+                    dims.declared.push((at, name, ty));
                 }
                 dims
             })
@@ -524,24 +535,46 @@ impl Tape {
         for ((_, _, at), dims) in firsts.iter().zip(&spelled_dims) {
             let mut items: [String; TAPE_SHARDS] = Default::default();
             let mut laws: [String; TAPE_SHARDS] = Default::default();
-            for (i, name, ty) in &dims.declared {
+            let mut reads_dims = [false; TAPE_SHARDS];
+            for (declared, name, ty) in &dims.declared {
                 let next = shard_of.len() % TAPE_SHARDS;
                 let shard = *shard_of.entry(ty.as_str()).or_insert(next);
                 writeln!(items[shard], "pub type {name} = {ty};").expect("a string takes a write");
-                write!(
-                    laws[shard],
-                    "assert!(<{name} as ::scratchy_tensors::typed::DimN>::N == d[{i}].size.get());"
-                )
+                match declared {
+                    Declared::Dim(i) => {
+                        reads_dims[shard] = true;
+                        write!(
+                            laws[shard],
+                            "assert!(<{name} as ::scratchy_tensors::typed::DimN>::N == d[{i}].size.get());"
+                        )
+                    }
+                    // ⭐ A BLOCK'S STRIDE IS ITS NODE'S START LAW'S STEP: a law that steps the
+                    // blocks' dim by anything but the block (an axis read as another) fails the build.
+                    // A law no core's slice moves along the dim starts every core at one block.
+                    Declared::Blocks(node) => write!(
+                        laws[shard],
+                        "assert!(match crate::{at}.scheduleTree_.block_step({node}) {{ \
+                         Some(s) => s == <{name} as ::scratchy_tensors::typed::DimN>::N as u64, \
+                         None => true }});"
+                    ),
+                }
                 .expect("a string takes a write");
             }
             // ⭐ EACH DIM'S TYPE IS ITS DESCRIPTOR'S NUMBER: one law per descriptor and shard,
             // which reads the descriptor's dims once.
-            for ((file, items), laws) in dims_of.iter_mut().zip(items).zip(laws) {
+            for (((file, items), laws), reads_dims) in
+                dims_of.iter_mut().zip(items).zip(laws).zip(reads_dims)
+            {
                 if !laws.is_empty() {
+                    let d = if reads_dims {
+                        format!("let d = crate::{at}.space.dims().as_slice(); ")
+                    } else {
+                        String::new()
+                    };
                     writeln!(
                         file,
                         "/// `{at}`'s dims.\npub mod {} {{\n{items}\
-                         const _: () = {{ let d = crate::{at}.space.dims().as_slice(); {laws} }};\n}}",
+                         const _: () = {{ {d}{laws} }};\n}}",
                         at.to_lowercase()
                     )
                     .expect("a string takes a write");
@@ -697,12 +730,22 @@ impl Tape {
     }
 }
 
-/// One descriptor's declared dims, spelled: each as its position among the descriptor's dims, its
-/// name and its type, and the workload rungs the types name, by their model.
+/// One descriptor's declared extents, spelled: each as where its number is read
+/// ([`Dsc::declared`]), its name and its type, and the workload rungs the types name, by their
+/// model.
 #[derive(Default)]
 struct DscDims<'m> {
-    declared: Vec<(usize, String, String)>,
+    declared: Vec<(Declared, String, String)>,
     rungs: Vec<(&'m str, RungFacts)>,
+}
+
+/// A declared extent's type name in its descriptor's module: an iteration dim by its dim, a node's
+/// block stride by its node.
+fn declared_name(at: Declared, iterated: &[ktir_superdsc::superdsc_opspec::ItDim]) -> String {
+    match at {
+        Declared::Dim(i) => format!("{:?}", iterated[i].dim),
+        Declared::Blocks(node) => format!("Blocks{node}"),
+    }
 }
 
 /// One array of a shard's programs, spelled provisionally ([`ktir_superdsc::tape::Interner`]):

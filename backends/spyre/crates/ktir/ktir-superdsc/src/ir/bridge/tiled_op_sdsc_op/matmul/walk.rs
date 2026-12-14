@@ -437,66 +437,150 @@ impl<A: WalkAxis> Corner<A> {
     }
 }
 
-impl Corner<InAxis> {
-    /// The fp8 W8A8 KERNEL's `in` (K-row) corner: layout position 0 of the rank-2
-    /// [`Walk2::kernel_shared`] walk `[in, out]`. POSITIONAL — the corner slice itself
-    /// does not carry axis names, so this constructor is where "index 0 IS `in`" is
-    /// asserted (valid for every constructible fp8 matmul kernel, which is 2-D W8A8).
-    pub(crate) const fn fp8_kernel_in(corner: &[usize]) -> Corner<InAxis> {
-        Corner {
-            elems: corner[0] as u64,
-            _axis: PhantomData,
-        }
-    }
-}
+/// The most places a packed kernel has: its dims are distinct [`crate::wire::Dim`]s.
+const PACK_RANK: usize = crate::wire::Dim::COUNT;
 
-impl Corner<OutAxis> {
-    /// The fp8 W8A8 KERNEL's `out` (N-column) corner: layout position 1 of the rank-2
-    /// [`Walk2::kernel_shared`] walk `[in, out]`. POSITIONAL — see [`Corner::fp8_kernel_in`].
-    pub(crate) const fn fp8_kernel_out(corner: &[usize]) -> Corner<OutAxis> {
-        Corner {
-            elems: corner[1] as u64,
-            _axis: PhantomData,
-        }
-    }
-}
-
-/// The `in` (K) EXTENT of the fp8 W8A8 kernel's device shape — the row count of its
-/// staged `[N/64, K/2, 2, 64]` pack. Positional like the corners: device extent index 0
-/// of the rank-2 `[in, out]` kernel walk.
+/// ⭐ THE PACKED fp8 W8A8 KERNEL'S DEVICE FRAME — BLOCKS OF PACKS. Its `in` (K) and `out` (N)
+/// places, found by name, are one pack staged OUT-STICK-MAJOR (its RetileDescriptor), `K·N`
+/// codes; every other place indexes the packs a bank, a page gather or a batched transpose lays one
+/// after another, outermost first — the kernel a batched contraction reads batch `x`'s block of at
+/// `x·K·N`, which the tape proves against the view's stated blocks
+/// ([`crate::wire::Blocks`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub struct Fp8KernelKRows(u64);
+pub struct Fp8KernelPack {
+    rank: usize,
+    ext: [u64; PACK_RANK],
+    in_at: usize,
+    out_at: usize,
+}
 
-impl crate::tape::Tokens for Fp8KernelKRows {
-    fn tokens(&self, _: &mut crate::tape::TapeWriter, out: &mut String) {
-        crate::tape::put!(out, "Fp8KernelKRows::baked({})", self.0);
+impl crate::tape::Tokens for Fp8KernelPack {
+    fn tokens(&self, w: &mut crate::tape::TapeWriter, out: &mut String) {
+        crate::tape::put!(out, "Fp8KernelPack::baked({}, ", self.rank);
+        self.ext.tokens(w, out);
+        crate::tape::put!(out, ", {}, {})", self.in_at, self.out_at);
     }
 }
 
-impl Fp8KernelKRows {
-    /// The rows a bake minted, re-stated as the constant they are.
-    pub const fn baked(rows: u64) -> Fp8KernelKRows {
-        Fp8KernelKRows(rows)
+impl Fp8KernelPack {
+    /// The frame a bake minted, re-stated as the constant it is.
+    pub const fn baked(
+        rank: usize,
+        ext: [u64; PACK_RANK],
+        in_at: usize,
+        out_at: usize,
+    ) -> Fp8KernelPack {
+        assert!(
+            rank <= PACK_RANK && in_at < rank && out_at < rank && in_at != out_at,
+            "a packed kernel's in and out are two of its places"
+        );
+        Fp8KernelPack {
+            rank,
+            ext,
+            in_at,
+            out_at,
+        }
     }
 
-    /// Extent index 0 of the fp8 kernel's device-extent vector (`[in, out]` order).
-    pub(crate) const fn of_device_extents(host_size: &[u64]) -> Fp8KernelKRows {
-        Fp8KernelKRows(host_size[0])
+    /// The frame of a kernel view of `layout` over its device extents `host_size`, place for
+    /// place: its `in` and `out` places by name.
+    pub(crate) fn of(
+        name: &str,
+        layout: &[&str],
+        host_size: &[u64],
+    ) -> Result<Fp8KernelPack, crate::superdsc_error::SuperDscError> {
+        let at = |axis: &str| {
+            layout.iter().position(|&d| d == axis).ok_or_else(|| {
+                crate::superdsc_error::SuperDscError(format!(
+                    "packed fp8 kernel '{name}': its layout {layout:?} names no '{axis}' place"
+                ))
+            })
+        };
+        let (in_at, out_at) = (at(InAxis::NAME)?, at(OutAxis::NAME)?);
+        let mut ext = [0u64; PACK_RANK];
+        ext[..host_size.len()].copy_from_slice(host_size);
+        Ok(Fp8KernelPack {
+            rank: host_size.len(),
+            ext,
+            in_at,
+            out_at,
+        })
     }
-}
 
-/// Device element offset of an fp8 W8A8 KERNEL work-slice corner. The weight is staged
-/// OUT-STICK-MAJOR packed `[N/64, K/2, 2, 64]` (its RetileDescriptor), so the corner's
-/// device offset must use THAT layout, not the flat 128-stick `for_view_df` model:
-/// `(n/64)·(K·64) + (n%64) + (i/2)·128 + (i%2)·64`. For the decode out-split corner
-/// (`i = 0`, `n = c·perN`, `perN % 64 == 0`) this is `c·perN·K` — per-core-contiguous.
-/// Every stride here is NAMED by its parameter's axis type; the bare-`corner[_]`
-/// arithmetic this replaces carried the same numbers with no axis attached.
-pub(crate) const fn fp8_kernel_stage_off(
-    i: Corner<InAxis>,
-    n: Corner<OutAxis>,
-    k: Fp8KernelKRows,
-) -> u64 {
-    let (i, n, k) = (i.elems(), n.elems(), k.0);
-    (n / 64) * (k * 64) + (n % 64) + (i / 2) * 128 + (i % 2) * 64
+    /// The pack's K rows.
+    pub(crate) const fn k_rows(&self) -> u64 {
+        self.ext[self.in_at]
+    }
+
+    /// The pack's N columns.
+    pub(crate) const fn n_cols(&self) -> u64 {
+        self.ext[self.out_at]
+    }
+
+    /// The `in` (K-row) component of a corner over this frame's places.
+    const fn in_corner(&self, corner: &[usize]) -> Corner<InAxis> {
+        Corner {
+            elems: corner[self.in_at] as u64,
+            _axis: PhantomData,
+        }
+    }
+
+    /// The `out` (N-column) component of a corner over this frame's places.
+    const fn out_corner(&self, corner: &[usize]) -> Corner<OutAxis> {
+        Corner {
+            elems: corner[self.out_at] as u64,
+            _axis: PhantomData,
+        }
+    }
+
+    /// The pack a corner sits in: its block places, outermost first, folded over their extents.
+    const fn block(&self, corner: &[usize]) -> u64 {
+        let (mut block, mut p) = (0u64, 0);
+        while p < self.rank {
+            if p != self.in_at && p != self.out_at {
+                block = block * self.ext[p] + corner[p] as u64;
+            }
+            p += 1;
+        }
+        block
+    }
+
+    /// Device element offset of the stick a corner lies in: its pack's first code, `block·K·N`,
+    /// then inside the pack its `out` stick, `(n/64)·(K·64)`, and its `in` pair, `(i/2)·128`. A
+    /// stick's own order (the stager's) is no term of a start: every law over this frame steps
+    /// whole sticks ([`Self::steps_whole_sticks`]), so every core's corner is a stick's first code.
+    /// For the decode out-split corner (`i = 0`, `n = c·perN`) the term is `c·perN·K`,
+    /// per-core-contiguous.
+    pub(crate) const fn stage_off(&self, corner: &[usize]) -> u64 {
+        let k = self.k_rows();
+        let (i, n) = (
+            self.in_corner(corner).elems(),
+            self.out_corner(corner).elems(),
+        );
+        let (out_gran, in_gran) = (
+            crate::work::FP8_PACKED_KERNEL_OUT_GRAN as u64,
+            crate::work::FP8_PACKED_KERNEL_IN_GRAN as u64,
+        );
+        // A stick is `out_gran` columns of `in_gran` rows.
+        self.block(corner) * k * self.n_cols()
+            + (n / out_gran) * (k * out_gran)
+            + (i / in_gran) * (in_gran * out_gran)
+    }
+
+    /// Whether `steps` (a law's corner step at each of this frame's places) moves every corner by
+    /// whole sticks: the `out` place by whole [`crate::work::FP8_PACKED_KERNEL_OUT_GRAN`] columns,
+    /// the `in` place by whole [`crate::work::FP8_PACKED_KERNEL_IN_GRAN`] rows.
+    pub(crate) const fn steps_whole_sticks(
+        &self,
+        steps: &[Option<(crate::wire::Dim, u32)>],
+    ) -> bool {
+        const fn whole(step: Option<(crate::wire::Dim, u32)>, gran: u32) -> bool {
+            match step {
+                Some((_, step)) => step % gran == 0,
+                None => true,
+            }
+        }
+        whole(steps[self.out_at], crate::work::FP8_PACKED_KERNEL_OUT_GRAN)
+            && whole(steps[self.in_at], crate::work::FP8_PACKED_KERNEL_IN_GRAN)
+    }
 }

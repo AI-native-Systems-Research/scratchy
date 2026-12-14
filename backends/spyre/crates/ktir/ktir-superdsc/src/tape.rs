@@ -724,14 +724,14 @@ pub mod prelude {
         PageLanding, Role, Scale, SdscFoldSet,
     };
     pub use crate::wire::{
-        AddrFold, AllocName, AllocNode, BackGap, ChunkExplore, ComputeAttrs, ComputeOp,
+        AddrFold, AllocName, AllocNode, BackGap, Blocks, ChunkExplore, ComputeAttrs, ComputeOp,
         ConcreteStart, ConstantInfo, CoordinateMasking, Coordinates, Dim, Dsc, IndexHolds,
         Indirection, LabeledDs, LayoutInfo, LdsRef, MemOrg, NamedConstant, NamedDsc, OpFuncName,
         QuantizedOperands, RoleLayouts, ScheduleTree, SdscOp, Shared, Stick, WireDf,
     };
     pub use crate::work_split::WorkSplit;
     pub use crate::work_split::addr::{
-        CoreAddrLaw, CoreStarts, CornerFrame, Fp8KernelKRows, IndexStick,
+        CoreAddrLaw, CoreStarts, CornerFrame, Fp8KernelPack, IndexStick,
     };
     pub use std::borrow::Cow;
 }

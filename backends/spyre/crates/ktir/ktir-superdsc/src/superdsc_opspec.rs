@@ -3112,6 +3112,10 @@ pub struct TensorArg<const D: usize> {
     /// [`TensorArg::with_device_order`]; it reaches only the JSON (`layoutDimOrder_`, `maxDimSizes_`),
     /// never this emitter's start addresses.
     device_order: Option<DeviceOrder<D>>,
+    /// ⭐ THE BLOCKS THE VIEW IS ([`crate::wire::Blocks`]): stated where the view is built, from the
+    /// extents of the block, and proven against the view's start law by the tape. Set via
+    /// [`TensorArg::with_blocks`].
+    blocks: Option<crate::wire::Blocks>,
 }
 
 impl<const D: usize> TensorArg<D> {
@@ -3162,7 +3166,23 @@ impl<const D: usize> TensorArg<D> {
             device_extent: [DeviceAxis::Swept; D],
             frame: ViewFrame::Own,
             device_order: None,
+            blocks: None,
         })
+    }
+
+    /// State that this view is blocks laid one after another along its `dim`, each `stride`
+    /// elements: a bank's experts, a page gather's pages, a batched transpose's batches. `stride` is
+    /// the block's own extents' product, carrying their dims, so the tape spells it as a type over
+    /// the model's facts and proves the view's start law steps `dim` by exactly it. Chains off
+    /// [`TensorArg::new`]; `dim` must be in the layout.
+    pub fn with_blocks(
+        mut self,
+        dim: crate::wire::Dim,
+        stride: crate::extent::Extent,
+    ) -> Result<TensorArg<D>, SuperDscError> {
+        self.axis_at(dim.name(), "blocks")?;
+        self.blocks = Some(crate::wire::Blocks::baked(dim, stride));
+        Ok(self)
     }
 
     /// A gather's index operand: [`Role::Index`], every axis active, HBM-resident, in the index
@@ -3422,6 +3442,8 @@ pub struct ArgView<'a> {
     /// The order dxp reads the dims in, innermost first, when it is not `layout`'s (see
     /// [`TensorArg`]'s `device_order`) — a proven permutation of `layout` ([`DeviceOrder`]).
     pub device_order: Option<DeviceOrderView<'a>>,
+    /// The blocks the view states it is ([`TensorArg::with_blocks`]).
+    pub blocks: Option<crate::wire::Blocks>,
 }
 
 impl ArgView<'_> {
@@ -3739,6 +3761,7 @@ impl AnyTensorArg {
                 device_extent: &t.device_extent,
                 frame: t.frame,
                 device_order: t.device_order.as_ref().map(DeviceOrder::view),
+                blocks: t.blocks,
             },
             AnyTensorArg::R2(t) => ArgView {
                 is_input: t.is_input,
@@ -3756,6 +3779,7 @@ impl AnyTensorArg {
                 device_extent: &t.device_extent,
                 frame: t.frame,
                 device_order: t.device_order.as_ref().map(DeviceOrder::view),
+                blocks: t.blocks,
             },
             AnyTensorArg::R3(t) => ArgView {
                 is_input: t.is_input,
@@ -3773,6 +3797,7 @@ impl AnyTensorArg {
                 device_extent: &t.device_extent,
                 frame: t.frame,
                 device_order: t.device_order.as_ref().map(DeviceOrder::view),
+                blocks: t.blocks,
             },
             AnyTensorArg::R4(t) => ArgView {
                 is_input: t.is_input,
@@ -3790,6 +3815,7 @@ impl AnyTensorArg {
                 device_extent: &t.device_extent,
                 frame: t.frame,
                 device_order: t.device_order.as_ref().map(DeviceOrder::view),
+                blocks: t.blocks,
             },
         }
     }

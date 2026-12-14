@@ -15,7 +15,7 @@
 
 use super::WorkSplit;
 use crate::ir::bridge::tiled_op_sdsc_op::matmul::walk;
-pub use crate::ir::bridge::tiled_op_sdsc_op::matmul::walk::Fp8KernelKRows;
+pub use crate::ir::bridge::tiled_op_sdsc_op::matmul::walk::Fp8KernelPack;
 use crate::sdsc_abstract::StickLayout;
 use crate::superdsc_opspec::PageLanding;
 use crate::wire::Dim;
@@ -45,9 +45,25 @@ pub enum CornerFrame {
     /// A page landing's `[mb, y, x, out]`: block `mb·Y + y`, row `x`, column `out`
     /// ([`PageLanding::off`]).
     Landing { landing: PageLanding, y_ext: usize },
-    /// The packed fp8 W8A8 kernel `[N/64, K/2, 2, 64]` over its rank-2 `[in, out]`
-    /// ([`walk::fp8_kernel_stage_off`]).
-    Fp8Kernel { k_rows: walk::Fp8KernelKRows },
+    /// The packed fp8 W8A8 kernel: packs of whole sticks over its named `in` and `out` places,
+    /// one after another along every other place ([`walk::Fp8KernelPack::stage_off`]).
+    Fp8Kernel { pack: walk::Fp8KernelPack },
+}
+
+impl CornerFrame {
+    /// What a law whose steps [`Self::steps_whole`] refuses breaks.
+    const WHOLE_STICKS: &str = "a packed fp8 kernel's cores start at whole sticks: its `out` step a \
+                                whole packed stick of columns, its `in` step a whole pair of rows";
+
+    /// Whether a law of `steps` over this frame starts every core at a frame's whole unit: for the
+    /// packed fp8 kernel, a whole stick ([`walk::Fp8KernelPack::steps_whole_sticks`]); every
+    /// other frame addresses any corner.
+    const fn steps_whole(&self, steps: &[Option<(Dim, u32)>]) -> bool {
+        match self {
+            CornerFrame::Fp8Kernel { pack } => pack.steps_whole_sticks(steps),
+            _ => true,
+        }
+    }
 }
 
 /// A gather's index past one stick: each core starts at the stick holding its own entries — the
@@ -97,6 +113,7 @@ impl CoreAddrLaw {
         word: u64,
     ) -> CoreAddrLaw {
         assert!(rank <= MAX_RANK, "a layout of distinct dims");
+        assert!(frame.steps_whole(&steps), "{}", CornerFrame::WHOLE_STICKS);
         CoreAddrLaw {
             rank,
             steps,
@@ -124,8 +141,39 @@ impl CoreAddrLaw {
             }
             li += 1;
         }
-        let corner = corner.split_at(self.rank).0;
-        let elems = match self.frame {
+        let mut bytes = self.frame_off(corner.split_at(self.rank).0) * self.word;
+        if let Some(ix) = self.index {
+            let first = (slice(work, core, ix.dim) * ix.per_core / ix.page) as u64;
+            bytes += first / ix.stick * ix.stick_bytes;
+        }
+        bytes
+    }
+
+    /// The element offset the law moves a corner by `n` along `dim` alone: what a view's stated
+    /// blocks ([`crate::wire::Blocks`]) are proven against by the tape, one block being `n = 1`.
+    /// `None` where no place of the law steps `dim` (no core's slice moves along it).
+    pub const fn along(&self, dim: Dim, n: usize) -> Option<u64> {
+        let mut corner = [0usize; MAX_RANK];
+        let (mut li, mut stepped) = (0, false);
+        while li < self.rank {
+            if let Some((d, _)) = self.steps[li]
+                && d.is(dim)
+            {
+                corner[li] = n;
+                stepped = true;
+            }
+            li += 1;
+        }
+        if stepped {
+            Some(self.frame_off(corner.split_at(self.rank).0))
+        } else {
+            None
+        }
+    }
+
+    /// `corner`'s element offset, folded by the law's frame.
+    const fn frame_off(&self, corner: &[usize]) -> u64 {
+        match self.frame {
             CornerFrame::Pinned => 0,
             CornerFrame::Layout { layout, ext } => {
                 layout.off_dims(ext.split_at(self.rank).0, corner) as u64
@@ -136,18 +184,8 @@ impl CoreAddrLaw {
             CornerFrame::Landing { landing, y_ext } => {
                 landing.off(corner[0] * y_ext + corner[1], corner[2], corner[3]) as u64
             }
-            CornerFrame::Fp8Kernel { k_rows } => walk::fp8_kernel_stage_off(
-                walk::Corner::fp8_kernel_in(corner),
-                walk::Corner::fp8_kernel_out(corner),
-                k_rows,
-            ),
-        };
-        let mut bytes = elems * self.word;
-        if let Some(ix) = self.index {
-            let first = (slice(work, core, ix.dim) * ix.per_core / ix.page) as u64;
-            bytes += first / ix.stick * ix.stick_bytes;
+            CornerFrame::Fp8Kernel { pack } => pack.stage_off(corner),
         }
-        bytes
     }
 }
 
@@ -277,6 +315,37 @@ const _: () = assert!(CoreAddrLaw::PINNED.offset(SPLIT, 5) == 0);
 
 impl CoreAddrLaw {
     /// The law a bake minted, re-stated as the constant it is.
+    ///
+    /// A packed fp8 kernel's cores start at whole sticks, so a law stepping its `out` by half a
+    /// packed stick is no constant:
+    ///
+    /// ```compile_fail,E0080
+    /// use ktir_superdsc::wire::Dim;
+    /// use ktir_superdsc::work_split::addr::{CoreAddrLaw, CornerFrame, Fp8KernelPack, MAX_RANK};
+    /// const PACK: Fp8KernelPack = Fp8KernelPack::baked(2, { let mut e = [0; MAX_RANK]; e[0] = 2048; e[1] = 4096; e }, 0, 1);
+    /// const HALF: CoreAddrLaw = CoreAddrLaw::baked(
+    ///     2,
+    ///     { let mut s = [None; MAX_RANK]; s[1] = Some((Dim::Out, 32)); s },
+    ///     CornerFrame::Fp8Kernel { pack: PACK },
+    ///     1,
+    ///     None,
+    /// );
+    /// ```
+    ///
+    /// and the same law at a whole stick is:
+    ///
+    /// ```
+    /// use ktir_superdsc::wire::Dim;
+    /// use ktir_superdsc::work_split::addr::{CoreAddrLaw, CornerFrame, Fp8KernelPack, MAX_RANK};
+    /// const PACK: Fp8KernelPack = Fp8KernelPack::baked(2, { let mut e = [0; MAX_RANK]; e[0] = 2048; e[1] = 4096; e }, 0, 1);
+    /// const WHOLE: CoreAddrLaw = CoreAddrLaw::baked(
+    ///     2,
+    ///     { let mut s = [None; MAX_RANK]; s[1] = Some((Dim::Out, 64)); s },
+    ///     CornerFrame::Fp8Kernel { pack: PACK },
+    ///     1,
+    ///     None,
+    /// );
+    /// ```
     pub const fn baked(
         rank: usize,
         steps: [Option<(Dim, u32)>; MAX_RANK],
@@ -285,6 +354,7 @@ impl CoreAddrLaw {
         index: Option<IndexStick>,
     ) -> CoreAddrLaw {
         assert!(rank <= MAX_RANK, "at most one layout place per dim");
+        assert!(frame.steps_whole(&steps), "{}", CornerFrame::WHOLE_STICKS);
         CoreAddrLaw {
             rank,
             steps,
@@ -333,9 +403,9 @@ impl crate::tape::Tokens for CornerFrame {
                 landing.tokens(w, out);
                 crate::tape::put!(out, ", y_ext: {y_ext} }}");
             }
-            CornerFrame::Fp8Kernel { k_rows } => {
-                out.push_str("CornerFrame::Fp8Kernel { k_rows: ");
-                k_rows.tokens(w, out);
+            CornerFrame::Fp8Kernel { pack } => {
+                out.push_str("CornerFrame::Fp8Kernel { pack: ");
+                pack.tokens(w, out);
                 out.push_str(" }");
             }
         }
@@ -455,13 +525,28 @@ mod tests {
             2,
             steps(&[None, Some((Dim::Out, 128))]),
             CornerFrame::Fp8Kernel {
-                k_rows: walk::Fp8KernelKRows::of_device_extents(&[2048, 4096]),
+                pack: walk::Fp8KernelPack::of("w", &["in", "out"], &[2048, 4096]).unwrap(),
             },
             1,
         );
         let split = cuts(&[(Dim::Out, 32)]);
         // `(n/64)·(K·64)`: core c's 128 columns start 2·c stick columns in.
         assert_eq!(fp8.offset(split, 3), 3 * 2 * 2048 * 64);
+        // A batched contraction's `[x, in, out]` bank of 4 packs, one a core group of 8 cores (`x`
+        // the high digit): batch `x`'s cores start at its own pack, `x·K·N` — never at K row `x`.
+        let bank = CoreAddrLaw::of(
+            3,
+            steps(&[Some((Dim::X, 1)), None, None]),
+            CornerFrame::Fp8Kernel {
+                pack: walk::Fp8KernelPack::of("w", &["x", "in", "out"], &[4, 2816, 768]).unwrap(),
+            },
+            1,
+        );
+        let split = cuts(&[(Dim::X, 4), (Dim::Mb, 8)]);
+        for core in 0..32 {
+            let x = u64::from(split.slice_of(core, Dim::X).map_or(0, |s| s.get()));
+            assert_eq!(bank.offset(split, core), x * 2816 * 768);
+        }
         // An index of 512 entries split 16 ways, 32 a core, 32 entries in a 128-byte stick: core
         // c starts at stick c.
         let ix = CoreAddrLaw::PINNED.with_index(IndexStick {

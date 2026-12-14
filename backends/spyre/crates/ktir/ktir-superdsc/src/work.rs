@@ -409,8 +409,8 @@ pub fn fp8_k_pad(k: u32) -> u32 {
 /// ⭐ THE PACKED fp8 KERNEL'S OWN STICK GRANULARITY, PER AXIS. A packed W8A8 weight does NOT stage
 /// as a flat 128-elem-squared fp8 tensor: its RetileDescriptor is `[N/64, K/2, 64, 2]` — one
 /// 128-byte stick carries **64 N-columns × 2 K-bytes** (`gen_fp8_kernel_out_fold`'s 8×8 N-subtile,
-/// `gen_fp8_kernel_in_fold`'s 2-pack, `fp8_kernel_stage_off`'s `(n/64)·(K·64) + (n%64) + (i/2)·128
-/// + (i%2)·64` address law). So the kernel's OUT axis is legal at any 64-multiple and its K axis
+/// `gen_fp8_kernel_in_fold`'s 2-pack, `Fp8KernelPack::stage_off`'s whole-stick `(n/64)·(K·64) +
+/// (i/2)·128` start law). So the kernel's OUT axis is legal at any 64-multiple and its K axis
 /// at any even count — NOT the flat [`StickExtent::<Fp8>`] 128-law.
 ///
 /// ⛔ THIS IS THE LAW THE 26b N-WALL EXPOSED. gemma-4-26b's dense GeGLU GATE/UP projection has

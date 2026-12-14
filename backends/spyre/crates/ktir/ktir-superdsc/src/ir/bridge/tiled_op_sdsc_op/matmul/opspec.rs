@@ -1081,9 +1081,11 @@ pub fn matmul_opspec_x_batched(
     (a_name, w_name, o_name): (&str, &str, &str),
 ) -> Result<OpSpec, String> {
     use crate::superdsc_opspec::{ItDim, ViewFrame};
-    let (batch, m, n, k) = dims.numbers();
+    let (batch, m, n, _) = dims.numbers();
     StickExtent::<Fp16>::new(n)?;
     contracted.whole_k(dims.k)?;
+    // One batch's `[k, n]` kernel block, of the dims it is the product of.
+    let block = dims.k.times(dims.n);
     // One batch a core group, or past the cores, as many consecutive batches a group as divide
     // evenly (a decode batch's `J · B · KV` blocks): the trip's one split law.
     let splits = crate::work::batch_splits(batch, chunks, crate::device_gen::BUILD_CORES);
@@ -1144,7 +1146,9 @@ pub fn matmul_opspec_x_batched(
     .map_err(|e| e.0)?
     .with_device_order([InAxis::NAME, OutAxis::NAME, "x"])
     .map_err(|e| e.0)?
-    .with_offset(first * k * n);
+    .with_blocks(crate::wire::Dim::X, block)
+    .map_err(|e| e.0)?
+    .with_offset(first * block.get());
     let output = TensorArg::<3>::new(
         false,
         o_name.to_string(),

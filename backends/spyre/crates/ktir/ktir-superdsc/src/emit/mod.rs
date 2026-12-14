@@ -264,38 +264,38 @@ fn core_starts(
     let host_size: Vec<u64> = extents.dims().iter().map(|&e| e as u64).collect();
     // Stick guard at the OPERAND's device format: fp8/int8 = 128-elem stick (StickExtent<Fp8>
     // rejects a non-128-multiple at cargo build — the compile-time fp8 width guard), fp16/bf16 =
-    // 64, fp32 = 32. The ONE exception — the packed fp8 kernel — is the `(Df::Fp8, true)` arm
+    // 64, fp32 = 32. The ONE exception — the packed fp8 kernel — is the `(Df::Fp8, Some(pack))` arm
     // below; see its own comment for why its law is 64-granular, not 128.
-    let packed_fp8_kernel = matches!(view.role, Role::Kernel) && matches!(view.df, Df::Fp8);
-    match (view.df, packed_fp8_kernel) {
+    // The packed fp8 kernel's ONE frame, minted here from the view's own layout: the stick guard
+    // below and the per-core start read the same `in` and `out` places.
+    let fp8_pack = match (view.role, view.df) {
+        (Role::Kernel, Df::Fp8) => Some(
+            crate::ir::bridge::tiled_op_sdsc_op::matmul::walk::Fp8KernelPack::of(
+                view.name, layout, &host_size,
+            )?,
+        ),
+        _ => None,
+    };
+    match (view.df, fp8_pack) {
         // A NON-KERNEL fp8/int8 operand (an activation, a dequant scale) keeps the FULL 128-law:
         // it is not retiled into the packed kernel form, so a sub-128 stick extent is a real
-        // sub-stick tile dxp rejects (L3DlOpsScheduler:1040).
-        (Df::Fp8 | Df::SenInt8, false) => {
+        // sub-stick tile dxp rejects (L3DlOpsScheduler:1040). An int8 kernel is no packed kernel.
+        (Df::Fp8, None) | (Df::SenInt8, _) => {
             DeviceTileLayout::<Fp8>::new(layout, view.stick, &host_size)?;
         }
         // ⛔ THE PACKED fp8 KERNEL — the W8A8 matmul WEIGHT — stages as `[N/64, K/2, 64, 2]` (its
         // RetileDescriptor), so its STICK axis (`out`, N) is legal at any 64-multiple and its `in`
         // (K) at any even count, NOT the flat 128-law. This is not a weakening: every ADDRESSING
-        // consumer already states the 64-law (`fp8_kernel_stage_off`, `gen_fp8_kernel_out_fold`'s
+        // consumer already states the 64-law (`Fp8KernelPack::stage_off`, `gen_fp8_kernel_out_fold`'s
         // 8×8 N-subtile, the retile's own `N%64==0` guard — see
         // `work::FP8_PACKED_KERNEL_OUT_GRAN`), and the flat model here was the ONLY dissenting
         // reader. Inert on every fp8 model whose n was 128-aligned by luck (granite, g8b, g12b);
         // gemma-4-26b's GATE/UP projection (n=2112 = 33 packed out-sticks) is the first
         // 64-but-not-128-aligned N, and the flat model refused it.
-        (Df::Fp8, true) => {
+        (Df::Fp8, Some(pack)) => {
             // The packed kernel's own per-axis law: stick (out/N) at 64, in (K) at 2. Both axes
-            // are named — the granularities cannot be attached to the wrong one.
-            let stick_out =
-                host_size[layout
-                    .iter()
-                    .position(|&d| d == view.stick)
-                    .ok_or_else(|| {
-                        SuperDscError(format!(
-                            "packed fp8 kernel '{}': stick dim '{}' absent from layout {:?}",
-                            view.name, view.stick, layout
-                        ))
-                    })?];
+            // are the pack's named places — the granularities cannot be attached to the wrong one.
+            let stick_out = pack.n_cols();
             if !stick_out.is_multiple_of(crate::work::FP8_PACKED_KERNEL_OUT_GRAN as u64) {
                 return Err(SuperDscError(format!(
                     "packed fp8 kernel '{}': OUT extent {stick_out} is not a whole multiple of \
@@ -305,13 +305,8 @@ fn core_starts(
                     crate::work::FP8_PACKED_KERNEL_OUT_GRAN
                 )));
             }
-            if let Some(in_extent) = layout
-                .iter()
-                .zip(host_size.iter())
-                .find(|&(&d, _)| d != view.stick)
-                .map(|(_, &e)| e)
-                && !in_extent.is_multiple_of(crate::work::FP8_PACKED_KERNEL_IN_GRAN as u64)
-            {
+            let in_extent = pack.k_rows();
+            if !in_extent.is_multiple_of(crate::work::FP8_PACKED_KERNEL_IN_GRAN as u64) {
                 return Err(SuperDscError(format!(
                     "packed fp8 kernel '{}': IN (K) extent {in_extent} is not a whole \
                      multiple of the 2-packed fp8 K pair (the RetileDescriptor's \
@@ -319,11 +314,6 @@ fn core_starts(
                     view.name
                 )));
             }
-        }
-        // Unreachable in practice (`packed_fp8_kernel` requires `Df::Fp8`), but the tuple match
-        // cannot know that — an int8 KERNEL gets the same flat 128-law as every non-packed operand.
-        (Df::SenInt8, true) => {
-            DeviceTileLayout::<Fp8>::new(layout, view.stick, &host_size)?;
         }
         (Df::Fp32, _) => {
             DeviceTileLayout::<Fp32>::new(layout, view.stick, &host_size)?;
@@ -385,16 +375,14 @@ fn core_starts(
     }
     let mut ext = [0usize; crate::work_split::addr::MAX_RANK];
     ext[..rank].copy_from_slice(extents.dims());
-    // fp8 W8A8 KERNEL: the weight is staged OUT-STICK-MAJOR packed [N/64, K/2, 2, 64] (see the
+    // fp8 W8A8 KERNEL: the weight is staged OUT-STICK-MAJOR packed [N/64, K/2, 64, 2] (see the
     // RetileDescriptor), so the per-core corner's device offset must use THAT layout, not the flat
     // 128-stick `for_view_df` model — else the address diverges from the staged bytes → garbage.
-    // The corner components enter by AXIS NAME (`Corner<InAxis>`/`Corner<OutAxis>`, positional over
-    // the rank-2 `[in, out]` kernel walk), so the pack's strides are attached to named axes.
-    let frame = if matches!(view.role, Role::Kernel) && matches!(view.df, Df::Fp8) {
-        use crate::ir::bridge::tiled_op_sdsc_op::matmul::walk;
-        CornerFrame::Fp8Kernel {
-            k_rows: walk::Fp8KernelKRows::of_device_extents(&host_size),
-        }
+    // The pack's places are the view's `in` and `out` by name, and every other place a whole pack
+    // ([`Fp8KernelPack`](crate::ir::bridge::tiled_op_sdsc_op::matmul::walk::Fp8KernelPack)), so a
+    // batched kernel's batch steps its blocks.
+    let frame = if let Some(pack) = fp8_pack {
+        CornerFrame::Fp8Kernel { pack }
     } else if view.frame == crate::superdsc_opspec::ViewFrame::FoldedRows {
         CornerFrame::FoldedRows {
             ext,
@@ -1993,6 +1981,7 @@ fn core_slices(op: &OpSpec, v: &ArgView<'_>) -> Result<(u64, Vec<u64>), SuperDsc
         device_extent: v.device_extent,
         frame: v.frame,
         device_order: v.device_order,
+        blocks: v.blocks,
     };
     let starts = core_starts(0, &as_hbm, &view_stick_layout(&as_hbm, plan), plan, 0)?;
     let work = crate::work_split::tape::work_of(plan)?;
@@ -4228,6 +4217,9 @@ pub fn emit_sdsc(
                 // every such descriptor is byte-identical.
                 backGapCore_: crate::wire::BackGap::of_hbm_view(v),
                 coordinates_: coordinates,
+                // The blocks the view states it is, READ: the tape proves this node's start law
+                // steps their dim by their stride (`AllocNode::block_step`).
+                blocks: v.blocks,
             },
             base,
         ))
