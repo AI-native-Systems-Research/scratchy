@@ -10,8 +10,8 @@
 //! prints, per step, the greedy token and a SHA-256 of the full logits row the step produced (the
 //! terminal arena slot). Decoders hash the sampled row; encoders hash every row.
 //!
-//! The printed `O2` lines are the oracle: `/tmp/metal-unify/gate-o2.sh` records them once from a
-//! baseline tree and requires every later tree to print exactly the same lines.
+//! The printed `O2` lines are the oracle: record them once from a baseline tree, and every later
+//! tree must print exactly the same lines.
 //!
 //! `#[ignore]`d: a case needs a Metal 4 GPU and its checkpoint in the local Hub cache. Run one case
 //! per process — the wired KV pool and weights are never torn down between cases:
@@ -293,7 +293,6 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
     let cache_dtype = match model.metal_dtype() {
         MetalDtype::Bf16 => DType::BF16,
         MetalDtype::F16 => DType::F16,
-        MetalDtype::Int4 => panic!("{repo}: an int4 KV cache does not exist"),
     };
     let elem_bytes = cache_dtype.size_bytes();
     let blocks_per_chunk = BLOCKS_PER_CHUNK as usize;
@@ -388,7 +387,6 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
     let gdn = model.recurrent_state().map(|cfg| {
         unsafe {
             GdnStatePool::new(
-                layers,
                 &cfg.linear_layers,
                 1,
                 // A lane for a model that drafts: its tapes bind one, though this one never does.
@@ -581,7 +579,6 @@ fn to_f32(bits: u16, dtype: MetalDtype) -> f32 {
     match dtype {
         MetalDtype::Bf16 => f32::from_bits(u32::from(bits) << 16),
         MetalDtype::F16 => half_to_f32(bits),
-        MetalDtype::Int4 => unreachable!("int4 logits"),
     }
 }
 
@@ -740,8 +737,8 @@ macro_rules! o2_cases {
 }
 
 // The runtime gate. Each case needs the compiled variant that claims its checkpoint, so each runs
-// only under the gate build whose features (and quant preset) select it — see
-// `/tmp/metal-unify/gate-builds.sh`. The suffix names the variant family the checkpoint matches.
+// only under the gate build whose features (and quant preset) select it. The suffix names the
+// variant family the checkpoint matches.
 o2_cases! {
     // Dense (no quant preset).
     "llama/smollm2-135m" => o2_smollm2_135m("HuggingFaceTB/SmolLM2-135M-Instruct", Sampled);
