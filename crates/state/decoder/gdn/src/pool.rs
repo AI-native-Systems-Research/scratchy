@@ -67,9 +67,19 @@ pub const GDN_CONV_AND_RECORD_DTYPE: DType = DType::F32;
 /// The drafts a verify step carries: it checkpoints the conv state after, and records the ssm
 /// inputs of, each of its `drafts + 1` rows (module docs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct CheckpointRows(pub u8);
+pub struct CheckpointRows(u8);
 
 impl CheckpointRows {
+    /// A verify step of `v` drafts.
+    pub const fn new(v: u8) -> Self {
+        Self(v)
+    }
+
+    /// Its drafts.
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
     /// No checkpoints: a deployment without speculative decoding.
     pub const NONE: Self = Self(0);
 
@@ -203,7 +213,7 @@ impl GdnStep {
                 1 => GdnStart::Fresh,
                 s => GdnStart::Checkpoint(s - 2),
             },
-            checkpoint_rows: CheckpointRows(drafts),
+            checkpoint_rows: CheckpointRows::new(drafts),
             records: match records & 1 {
                 0 => RecordArea::First,
                 _ => RecordArea::Second,
@@ -476,16 +486,16 @@ unsafe impl<M: PoolMemory> Sync for GdnStatePool<M> {}
 impl<M: PoolMemory> GdnStatePool<M> {
     /// Allocate the GDN state pool.
     ///
-    /// `is_linear_layer[l]` selects which of the `num_layers` global layers are
-    /// GDN (linear-attention) layers — only those get `conv_state`/`ssm_state`
-    /// buffers; the rest store `None`. `num_slots = max_num_seqs`; `lanes` the draft state of the
+    /// `is_linear_layer` has one entry per global layer (its length is the pool's
+    /// `num_layers`); `is_linear_layer[l]` selects which are GDN (linear-attention)
+    /// layers — only those get `conv_state`/`ssm_state` buffers; the rest store
+    /// `None`. `num_slots = max_num_seqs`; `lanes` the draft state of the
     /// sequences that draft (module docs).
     ///
     /// # Safety
     /// Caller must ensure the backend context is current (the `alloc_buffer`
     /// closure performs GPU allocations).
     pub unsafe fn new(
-        num_layers: usize,
         is_linear_layer: &[bool],
         num_slots: usize,
         lanes: Option<DraftLanes>,
@@ -493,11 +503,7 @@ impl<M: PoolMemory> GdnStatePool<M> {
         ssm_dtype: DType,
         mut alloc_buffer: impl FnMut(usize) -> Result<M>,
     ) -> Result<Self> {
-        assert_eq!(
-            is_linear_layer.len(),
-            num_layers,
-            "GdnStatePool: is_linear_layer mask length must equal num_layers"
-        );
+        let num_layers = is_linear_layer.len();
         assert!(
             dims.conv_kernel >= 1,
             "GdnStatePool: conv_kernel must be >= 1"
@@ -702,7 +708,7 @@ mod tests {
             GdnStart::Checkpoint(2),
         ];
         for start in starts {
-            for rows in [CheckpointRows::NONE, CheckpointRows(2)] {
+            for rows in [CheckpointRows::NONE, CheckpointRows::new(2)] {
                 for records in [RecordArea::First, RecordArea::Second] {
                     let plain = matches!(start, GdnStart::Slot | GdnStart::Fresh)
                         && rows == CheckpointRows::NONE;
@@ -738,7 +744,7 @@ mod tests {
             head_v_dim: 128,
             head_k_dim: 128,
         };
-        let rows = CheckpointRows(2);
+        let rows = CheckpointRows::new(2);
         let pool =
             |slots, lanes| GdnStatePool::<NoMem>::reserve_bytes(30, slots, lanes, dims, DType::F16);
         let plain = pool(128, None);

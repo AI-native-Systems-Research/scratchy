@@ -103,7 +103,7 @@ fn relu2_matches_reference() {
     for dtype in Dtype::ALL {
         let symbol: &'static str = Box::leak(format!("relu2_{}", dtype.tag()).into_boxed_str());
         let constants = GeluConstants {
-            elements: ElementCount(n as u32),
+            elements: ElementCount::new(n as u32),
         };
         let key = PipelineKey::new("activation", symbol, constants.into());
         let pipeline = baked_build(&cache, &key).expect("relu2 pipeline");
@@ -184,10 +184,10 @@ fn check(c: &Case) {
     let (hd, nkv, n_tok) = (c.head_dim, c.num_kv_heads, c.slots.len());
     let symbol: &'static str = Box::leak(format!("kv_append_{}", c.dtype.tag()).into_boxed_str());
     let constants = KvAppendConstants {
-        head_dim: HeadDim(hd as u32),
-        num_kv_heads: NumKvHeads(nkv as u32),
-        block_size: BlockSize(c.block_size as u32),
-        blocks_per_chunk: BlocksPerChunk(c.blocks_per_chunk as u32),
+        head_dim: HeadDim::new(hd as u32),
+        num_kv_heads: NumKvHeads::new(nkv as u32),
+        block_size: BlockSize::new(c.block_size as u32),
+        blocks_per_chunk: BlocksPerChunk::new(c.blocks_per_chunk as u32),
         int8: None,
     };
     let key = PipelineKey::new("kv_append", symbol, constants.into());

@@ -70,7 +70,19 @@ use ktir_core::opkind::OpKind;
 
 #[derive(Debug)]
 pub struct Error {
-    pub message: String,
+    message: String,
+}
+
+impl Error {
+    /// The error that says `message`.
+    pub fn new(message: String) -> Self {
+        Self { message }
+    }
+
+    /// What it says.
+    pub fn get(&self) -> &str {
+        &self.message
+    }
 }
 
 pub fn err<T>(message: String) -> Result<T, Error> {
@@ -79,7 +91,9 @@ pub fn err<T>(message: String) -> Result<T, Error> {
 
 impl From<crate::superdsc_error::SuperDscError> for Error {
     fn from(e: crate::superdsc_error::SuperDscError) -> Self {
-        Error { message: e.0 }
+        Error {
+            message: e.get().to_owned(),
+        }
     }
 }
 
@@ -105,7 +119,7 @@ pub struct Region {
     /// ⭐ NOT ALWAYS THE TENSOR'S SHAPE, AND THAT IS THE POINT. The rope program views `x` as
     /// `[rows·heads, hd]`, so this states the HEAD DIM directly.
     ///
-    /// ⛔ `v_rows` USED TO BE DROPPED, AND THAT COST THE FIRST GENERATED TOKEN. The prefill lm-head
+    /// ⛔ DROPPING `v_rows` COSTS THE FIRST GENERATED TOKEN. The prefill lm-head
     /// tail's extraction addresses `hidden[mq, hidden]` as the tall-narrow `[(hidden/64)·mq, 64]` it
     /// physically is, and the row it copies is `j·mq + row` — so `mq` is a term of the ADDRESS, not
     /// decoration. Recovering it as `r_start + 1` from the SSOT identity `selector_lastrow_col(m) =
@@ -115,14 +129,14 @@ pub struct Region {
     /// The window the program takes of the buffer (the access tile's corner + `Shape`). Equal to the
     /// whole view when the program reads all of it.
     ///
-    /// ⛔⛔⛔ `r_start` USED TO BE DISCARDED INTO `_r_start`, AND THAT WAS THE DEFECT. The mq>1
+    /// ⛔⛔⛔ DISCARDING `r_start` INTO `_r_start` IS A DEFECT. The mq>1
     /// prefill lm-head tail states its row in the KTIR — the matmul puts
-    /// `selector_lastrow_col(mq)` on its activation access tile as an `arith.constant` — and this
-    /// walk threw it away, so `matmul` built `rb(&a.name(), m, k)` at the BUFFER BASE and the
-    /// vocab-wide tail read the wrong `hidden` bytes. MEASURED, granite-3.1-2b fp8, prompt `hi`
+    /// `selector_lastrow_col(mq)` on its activation access tile as an `arith.constant` — and a
+    /// walk that throws it away makes `matmul` build `rb(&a.name(), m, k)` at the BUFFER BASE, so the
+    /// vocab-wide tail reads the wrong `hidden` bytes. MEASURED, granite-3.1-2b fp8, prompt `hi`
     /// (14 tokens on the m=15 rung): first generated token `yun` where main gives `Hello`, then a
     /// perfectly fluent continuation — and still wrong on `hi there`, which fills the rung EXACTLY
-    /// (`m_used=15 prefill_m=15`), so it was never the zero-padded row it looked like.
+    /// (`m_used=15 prefill_m=15`), so it is not the zero-padded row it looks like.
     ///
     /// Every emitter here addresses the buffer BASE (`rb(name, rows, cols)` takes no offset — which
     /// is precisely why main MATERIALIZES the row, see [`lmlast`]). So a nonzero `r_start` reaching
@@ -5176,6 +5190,26 @@ fn param_tiles_deep(f: &IRFunction<'static>, ptr: &Ssa) -> usize {
         .count()
 }
 
+/// The value of the float constant `s` splats — `arith.constant` → `tensor.splat`, the one
+/// spelling a splatted constant has in a program — or `None` when `s` is not a splat of a float
+/// constant. Every structural reader of a pinned constant (the norms' epsilons, the scalarmul
+/// scale, the gain offset, the softcap cap, the longhand chains' constants) reads it here.
+pub(crate) fn splat_value(f: &IRFunction<'_>, s: Ssa) -> Option<f64> {
+    let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
+    let sp = def_of(s)?;
+    if sp.op_type != OpKind::TensorSplat {
+        return None;
+    }
+    let c = def_of(*sp.operands.first()?)?;
+    if c.op_type != OpKind::ArithConstant {
+        return None;
+    }
+    c.attributes.iter().find_map(|(k, v)| match (k, v) {
+        (AttrKey::Value, Attr::Float(x)) => Some(*x),
+        _ => None,
+    })
+}
+
 /// The attention multiplier the PROGRAM states, as an immediate: the `arith.constant` splatted into
 /// the `arith.mulf` that scales a `linalg.matmul`'s scores.
 ///
@@ -5227,20 +5261,6 @@ fn param_tiles_deep(f: &IRFunction<'static>, ptr: &Ssa) -> usize {
 /// are part of the door.
 pub fn program_rmsnorm_eps(f: &IRFunction<'static>) -> Option<f32> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     // ONE root op — `math.sqrt` or `math.rsqrt` — or this is not the shape this reading assumes. Two
     // roots means two rmsnorms in one program (or something that is not one at all), and picking
     // either one's epsilon would be a guess about which node is being lowered.
@@ -5259,7 +5279,7 @@ pub fn program_rmsnorm_eps(f: &IRFunction<'static>) -> Option<f32> {
     // The other operand is the mean — `arith.divf` here, `arith.mulf` by a splatted `1/cols` in a
     // producer that folds the divisor — and NEITHER is a splat, so exactly one of the two is. That is
     // the whole discriminator, and it holds for any spelling of the mean.
-    let mut splats = add.operands.iter().filter_map(|&s| splat_value(s));
+    let mut splats = add.operands.iter().filter_map(|&s| splat_value(f, s));
     let eps = splats.next()?;
     if splats.next().is_some() {
         return None;
@@ -5278,21 +5298,6 @@ pub fn program_rmsnorm_eps(f: &IRFunction<'static>) -> Option<f32> {
 /// value is looked up in, by bits, so it must be able to read the same value rather than restate the
 /// reading.
 pub fn program_scalarmul_scale(f: &IRFunction<'static>) -> Option<f32> {
-    let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     let mut found: Option<f64> = None;
     for m in f
         .operations
@@ -5300,7 +5305,7 @@ pub fn program_scalarmul_scale(f: &IRFunction<'static>) -> Option<f32> {
         .filter(|o| o.op_type == OpKind::ArithMulf)
     {
         // Exactly one operand of a scalarmul's multiply is the splat; the other is the loaded tile.
-        let mut splats = m.operands.iter().filter_map(|&s| splat_value(s));
+        let mut splats = m.operands.iter().filter_map(|&s| splat_value(f, s));
         let v = splats.next()?;
         if splats.next().is_some() {
             return None;
@@ -5357,20 +5362,6 @@ fn scale_slot(layout: Option<&BundleLayout>, value: f32) -> Option<usize> {
 /// a stated zero-offset addf is a producer bug worth seeing.
 fn program_gain_offset(f: &IRFunction<'static>) -> Option<f32> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     for add in f
         .operations
         .iter()
@@ -5384,7 +5375,7 @@ fn program_gain_offset(f: &IRFunction<'static>) -> Option<f32> {
         if !has_load {
             continue;
         }
-        let mut splats = add.operands.iter().filter_map(|&s| splat_value(s));
+        let mut splats = add.operands.iter().filter_map(|&s| splat_value(f, s));
         let v = splats.next()?;
         if splats.next().is_some() {
             return None;
@@ -5410,20 +5401,6 @@ fn program_gain_offset(f: &IRFunction<'static>) -> Option<f32> {
 /// the reading.
 pub fn program_windowed_eps(f: &IRFunction<'static>) -> Option<f32> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     let mut roots = f
         .operations
         .iter()
@@ -5444,7 +5421,7 @@ pub fn program_windowed_eps(f: &IRFunction<'static>) -> Option<f32> {
         if add.op_type != OpKind::ArithAddf {
             return None;
         }
-        let mut splats = add.operands.iter().filter_map(|&s| splat_value(s));
+        let mut splats = add.operands.iter().filter_map(|&s| splat_value(f, s));
         let eps = splats.next()?;
         if splats.next().is_some() {
             return None;
@@ -5538,20 +5515,6 @@ pub fn program_score_scale(f: &IRFunction<'static>) -> Option<f32> {
 /// wrong constant.
 pub fn program_tanhsoftcap_cap(f: &IRFunction<'static>) -> Option<f32> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     let mut cap: Option<f64> = None;
     for tanh in f
         .operations
@@ -5564,7 +5527,7 @@ pub fn program_tanhsoftcap_cap(f: &IRFunction<'static>) -> Option<f32> {
         }
         // Exactly one operand of the divide is the splatted cap; the other is
         // the tile being capped.
-        let mut splats = div.operands.iter().filter_map(|&s| splat_value(s));
+        let mut splats = div.operands.iter().filter_map(|&s| splat_value(f, s));
         let this = splats.next()?;
         if splats.next().is_some() {
             return None;
@@ -6157,7 +6120,19 @@ pub enum OperandOrigin {
 #[derive(Clone, Copy)]
 pub struct HeadmajorOproj {
     /// The o matmul's weight tid, as the bundle's canonical (layer-0) o_proj.
-    pub oproj_wtid: u32,
+    oproj_wtid: u32,
+}
+
+impl HeadmajorOproj {
+    /// The handoff of the o matmul with weight tid `oproj_wtid`.
+    pub const fn new(oproj_wtid: u32) -> Self {
+        Self { oproj_wtid }
+    }
+
+    /// The o matmul weight tid.
+    pub const fn get(self) -> u32 {
+        self.oproj_wtid
+    }
 }
 
 /// THE CALLER-PROVEN FACTS a matmul emission keys on — everything the door knows that the
@@ -6981,7 +6956,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| Error {
-                message: format!("{name}: {}", e.0),
+                message: format!("{name}: {}", e.get()),
             })?,
         );
     }
@@ -8656,8 +8631,8 @@ pub(crate) fn split_regions(
     Ok((ins, out))
 }
 
-/// The consumer door for `Program::Elementwise` — the op table, and the extent guard that used to be
-/// absent. Every operand shape below is a SHAPE THE PRODUCER ACTUALLY BUILDS, cited to it.
+/// The consumer door for `Program::Elementwise` — the op table, and its extent guard. Every operand
+/// shape below is a SHAPE THE PRODUCER ACTUALLY BUILDS, cited to it.
 #[cfg(test)]
 mod elementwise_tests {
     use super::*;
@@ -10937,8 +10912,15 @@ mod elementwise_tests {
             op.with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(dims)))
                 .with_attr(a, AttrKey::Dtype, Attr::Dtype(dt))
         };
-        let (p_t, p_i, zero, v_t, v_i, tile, load) =
-            (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4), Ssa(5), Ssa(6));
+        let (p_t, p_i, zero, v_t, v_i, tile, load) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+        );
         let sub = a.expr(AffineExpr::Add(
             a.expr(AffineExpr::Sym(1)),
             a.expr(AffineExpr::Dim(0)),
@@ -12033,9 +12015,9 @@ pub fn reshape<T: crate::collective::Tp>(
 /// descriptor.
 ///
 /// ⭐ AND THIS IS THE ONLY BODY. [`scalarmul`] DELEGATES here, so the two doors cannot drift about
-/// what a scalarmul emits — only about where its number came from. It used to be a COPY with that
-/// same sentence on it, and the copy drifted in the one arm nothing could reach; see the operand-order
-/// note below for what that cost.
+/// what a scalarmul emits — only about where its number came from. A COPY with that same sentence
+/// on it drifts in the one arm nothing can reach; see the operand-order note below for what that
+/// costs.
 pub fn scalarmul_at<T: crate::collective::Tp>(
     name: &str,
     scale: f32,
@@ -12410,11 +12392,11 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
 /// kind. A producer whose program states a bare `linalg.reduce` — every Triton `tl.sum(x, 1)` or
 /// `tl.max(x, 1)` that is not part of a recognised rmsnorm — had no entry point at all.
 ///
-/// # ⭐ THE WIDE MULTI-ROW MAX LOWERS — THE REFUSAL THAT USED TO LIVE HERE MISREAD ITS ONE DIAGNOSTIC
+/// # ⭐ THE WIDE MULTI-ROW MAX LOWERS — A REFUSAL HERE WOULD MISREAD ITS ONE DIAGNOSTIC
 ///
-/// This door used to REFUSE `Max` at `rows > 1 && cols > 64` by name, on the reading that the
-/// on-card reduce-MAX "mis-combines the per-stick partial maxima and hands back the seed" inside
-/// exactly that cell. The template's own DDL refutes both halves of that sentence:
+/// This door does NOT refuse `Max` at `rows > 1 && cols > 64`. The reading behind such a refusal —
+/// that the on-card reduce-MAX "mis-combines the per-stick partial maxima and hands back the seed"
+/// inside exactly that cell — is one the template's own DDL refutes in both halves:
 ///
 /// * `summeanmaxexx2.ddl` seeds the identity ITSELF — `negInf`/`posInf`/`zero`/`one`
 ///   `ddl.define_constant`s (`:69-72`) that the PE accumulator LRFs are initialized from (negInf
@@ -12554,7 +12536,7 @@ pub fn reduce<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| Error {
-                message: format!("{name}: {}", e.0),
+                message: format!("{name}: {}", e.get()),
             })?;
             if let Some(ops) = split {
                 return Ok(ops);
@@ -12621,7 +12603,7 @@ pub fn reduce<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| Error {
-                message: format!("{name}: {}", e.0),
+                message: format!("{name}: {}", e.get()),
             })?;
             if let Some(ops) = split {
                 return Ok(ops);
@@ -12738,7 +12720,7 @@ pub fn reduce_df<T: crate::collective::Tp>(
         layout,
     )
     .map_err(|e| Error {
-        message: format!("{name}: {}", e.0),
+        message: format!("{name}: {}", e.get()),
     })?;
     if let Some(ops) = split {
         return Ok(ops);

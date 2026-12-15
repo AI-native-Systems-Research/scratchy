@@ -64,7 +64,7 @@ impl GgmlDType {
 
     /// Convert from a vendored GgufDType tag.
     pub fn from_gguf(dt: crate::gguf::GgufDType) -> Option<Self> {
-        Self::from_u32(dt.0)
+        Self::from_u32(dt.get())
     }
 
     /// Size in bytes of one quantization block.

@@ -55,8 +55,8 @@ fn run_grammar_mask_mtl4(
         "grammar_mask_f16"
     };
     let constants = GrammarMaskConstants {
-        vocab: LogitsWidth(vocab),
-        words_per_row: BitsetWords(words_per_row),
+        vocab: LogitsWidth::new(vocab),
+        words_per_row: BitsetWords::new(words_per_row),
     };
     let key = PipelineKey::new("grammar_mask", function, constants.into());
     let baked = scratchy_target_metal::aot::baked_kernels(&[key]);

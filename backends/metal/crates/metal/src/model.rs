@@ -137,22 +137,21 @@ pub trait MetalWeights: ScratchyWeights {
 
     /// The kernels this model runs on its logits outside its tape (argmax,
     /// grammar mask, sampler), baked at expansion with its logits width and
-    /// dtype: an [`crate::off_tape::OffTapeKernels`], typed `Any`.
-    fn metal_off_tape(&self) -> &'static (dyn core::any::Any + Send + Sync);
+    /// dtype.
+    fn metal_off_tape(&self) -> &'static crate::off_tape::OffTapeKernels;
 
-    /// The model's baked tape rungs, an [`crate::interpreter::metal::MetalRungs`] typed `Any`
-    /// (as [`Self::metal_off_tape`]): the worker picks the rung its pool will run on from them
+    /// The model's baked tape rungs: the worker picks the rung its pool will run on from them
     /// before the pool exists — the KV pool's block-table width, the memory budget.
-    fn metal_rungs(&self) -> &'static (dyn core::any::Any + Send + Sync);
+    fn metal_rungs(&self) -> &'static crate::interpreter::metal::MetalRungs;
 
     /// What the model's resident pool shares with its guest, a
-    /// [`crate::interpreter::metal::HostArena`] typed `Any` (as [`Self::metal_rungs`]): the
+    /// [`crate::interpreter::metal::HostArena`] typed `Any`: the
     /// arena slots and scratch a model whose forwards never overlap this one's runs in, which the
     /// pool was sized to hold. `None` until this model's first forward builds the pool.
     fn metal_hosted(&self) -> Option<Box<dyn core::any::Any>>;
 
     /// Make this model's resident pool hold a guest's arena: `guest` a
-    /// [`crate::interpreter::metal::GuestArena`] typed `Any` (as [`Self::metal_rungs`]), what a
+    /// [`crate::interpreter::metal::GuestArena`] typed `Any`, what a
     /// model whose forwards follow this one's on its command buffer (an MTP head) needs of it.
     /// Set once, before the pool is built at this model's first forward; refused once the pool
     /// exists — it was sized without the guest.
@@ -235,7 +234,19 @@ pub trait MetalWeights: ScratchyWeights {
 
 /// The row every metal-compiled arch registers its loaders under: the shared
 /// [`ArchRegistration`], over [`MetalWeights`].
-pub struct MetalArchRegistration(pub ArchRegistration<dyn MetalWeights>);
+pub struct MetalArchRegistration(ArchRegistration<dyn MetalWeights>);
+
+impl MetalArchRegistration {
+    /// The metal row of the registration `v`.
+    pub const fn new(v: ArchRegistration<dyn MetalWeights>) -> Self {
+        Self(v)
+    }
+
+    /// The shared registration.
+    pub const fn get(&self) -> &ArchRegistration<dyn MetalWeights> {
+        &self.0
+    }
+}
 
 inventory::collect!(MetalArchRegistration);
 
@@ -272,7 +283,19 @@ pub fn try_load<A: DeviceAllocator>(
 /// failure `forward_with_metal_followup` returns rather than panics on, so the executor can fail
 /// the step and go on. Its text is the pool's error.
 #[derive(Debug)]
-pub struct GpuExecutionFailed(pub String);
+pub struct GpuExecutionFailed(String);
+
+impl GpuExecutionFailed {
+    /// The failure the pool reported as `v`.
+    pub fn new(v: String) -> Self {
+        Self(v)
+    }
+
+    /// The pool error.
+    pub fn get(&self) -> &String {
+        &self.0
+    }
+}
 
 impl std::fmt::Display for GpuExecutionFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -364,10 +387,15 @@ pub struct DraftSelection<'a> {
 /// sequence verifying drafts — the logits it leaves at the front of its output, what a metal
 /// tape's runtime gates and sampled-rows grids read.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub struct SampledRowCount(pub u32);
+pub struct SampledRowCount(u32);
 
 impl SampledRowCount {
-    pub fn get(self) -> u32 {
+    /// A step that samples `v` rows.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    pub const fn get(self) -> u32 {
         self.0
     }
 }

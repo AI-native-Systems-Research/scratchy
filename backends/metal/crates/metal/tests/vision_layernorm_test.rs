@@ -193,7 +193,7 @@ fn vision_gelu_flavours_match_reference() {
         for dtype in DTYPES {
             let symbol = format!("{flavour}_{dtype}");
             let constants = GeluConstants {
-                elements: ElementCount(n as u32),
+                elements: ElementCount::new(n as u32),
             };
             let pipeline = baked_pipeline(&device, "activation", &symbol, constants.into())
                 .expect("gelu pipeline");
@@ -233,7 +233,7 @@ fn vision_copy_rows_blits_n_elements() {
     for dtype in DTYPES {
         let symbol = format!("copy_rows_{dtype}");
         let constants = CopyRowsConstants {
-            elements: ElementCount(n as u32),
+            elements: ElementCount::new(n as u32),
         };
         let pipeline = baked_pipeline(&device, "elementwise", &symbol, constants.into())
             .expect("copy_rows pipeline");
@@ -270,7 +270,7 @@ fn vision_embedding_gather_permutes_rows() {
     for dtype in DTYPES {
         let symbol = format!("embedding_gather_rows_{dtype}");
         let constants = EmbeddingGatherConstants {
-            elements: ElementCount(n as u32),
+            elements: ElementCount::new(n as u32),
             width: ActivationWidth::of_cols(width as u32),
         };
         let pipeline = baked_pipeline(&device, "embedding_gather", &symbol, constants.into())
@@ -319,7 +319,7 @@ fn mm_embed_splice_at(hidden: usize) {
     for dtype in DTYPES {
         let symbol = format!("mm_embed_splice_{dtype}");
         let constants = MmEmbedSpliceConstants {
-            hidden: HiddenSize(hidden as u32),
+            hidden: HiddenSize::new(hidden as u32),
         };
         let pipeline = baked_pipeline(&device, "elementwise", &symbol, constants.into())
             .expect("mm_embed_splice pipeline");

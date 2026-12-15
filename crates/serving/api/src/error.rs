@@ -47,7 +47,15 @@ pub enum ServeError {
 /// - One past the body limit keeps axum's 413, as [`ServeError::PayloadTooLarge`]: a client must
 ///   still tell "too big" from "malformed".
 #[cfg(feature = "serve")]
-pub struct ApiJson<T>(pub T);
+pub struct ApiJson<T>(T);
+
+#[cfg(feature = "serve")]
+impl<T> ApiJson<T> {
+    /// The body, deserialized. The extractor is the only way in.
+    pub fn get(self) -> T {
+        self.0
+    }
+}
 
 #[cfg(feature = "serve")]
 impl<T, S> axum::extract::FromRequest<S> for ApiJson<T>

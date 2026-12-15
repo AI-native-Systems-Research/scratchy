@@ -513,17 +513,11 @@ impl std::fmt::Display for CarrierError {
 /// its arch's `configs/<arch>/` directory — in vision mode for a
 /// `@vision_forward` carrier, decoder mode for `@forward`.
 ///
-/// `dump_dir`: where a dumping bake writes each bundle's backend-compiler input — the build
-/// script's own output directory when its build asked for the dump, else `None` (no dump). The
-/// caller is the one place that knows the directory, so the bake never reads the environment for
-/// it.
-///
 /// `emitter`: the target this build compiles for ([`target::TargetEmitter`]) — what it emits for a
 /// model is its own.
 pub fn compile_carrier(
     carrier: PythonCarrier,
     models_dir: &std::path::Path,
-    dump_dir: Option<&std::path::Path>,
     scope: &Scope,
     emitter: &dyn target::TargetEmitter,
 ) -> Result<proc_macro2::TokenStream, CarrierError> {
@@ -1079,7 +1073,6 @@ pub fn compile_carrier(
             sm.tp_world_size,
             mode.emit_arch_dispatch,
             canonical_affine_rows,
-            dump_dir,
             emitter,
         );
         if is_canonical {

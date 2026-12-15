@@ -139,7 +139,19 @@ pub enum FoldFunc {
 /// DtException 1535 source). Just the presence flag here.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MemPresence {
-    pub isPresent: u8,
+    isPresent: u8,
+}
+
+impl MemPresence {
+    /// The presence flag `isPresent`.
+    pub const fn new(isPresent: u8) -> Self {
+        Self { isPresent }
+    }
+
+    /// The presence flag.
+    pub const fn get(self) -> u8 {
+        self.isPresent
+    }
 }
 
 /// `memOrg_` = the components a tensor is resident in. SEALED to EXACTLY hbm/lx
@@ -163,14 +175,14 @@ impl MemOrg {
     /// Default residency: present in BOTH hbm and lx (the matmul/pointwise case).
     pub fn hbm_lx() -> Self {
         MemOrg {
-            hbm: Some(MemPresence { isPresent: 1 }),
-            lx: Some(MemPresence { isPresent: 1 }),
+            hbm: Some(MemPresence::new(1)),
+            lx: Some(MemPresence::new(1)),
         }
     }
     /// HBM-only (index tensors must reside in HBM — no LX indirect addressing).
     pub fn hbm_only() -> Self {
         MemOrg {
-            hbm: Some(MemPresence { isPresent: 1 }),
+            hbm: Some(MemPresence::new(1)),
             lx: None,
         }
     }
@@ -178,7 +190,7 @@ impl MemOrg {
     pub fn lx_only() -> Self {
         MemOrg {
             hbm: None,
-            lx: Some(MemPresence { isPresent: 1 }),
+            lx: Some(MemPresence::new(1)),
         }
     }
 }
@@ -268,7 +280,9 @@ impl Dim {
         Dim::ALL
             .into_iter()
             .find(|d| d.name() == name)
-            .ok_or_else(|| SuperDscError(format!("a dim scratchy does not lay out over: {name}")))
+            .ok_or_else(|| {
+                SuperDscError::new(format!("a dim scratchy does not lay out over: {name}"))
+            })
     }
 
     /// [`Dim::of_name`] over a layout.
@@ -316,7 +330,19 @@ impl Serialize for Component {
 /// A dataspace's element format as `labeledDs_` writes it: its `wordLength`, then its
 /// `dataFormat_`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WireDf(pub Df);
+pub struct WireDf(Df);
+
+impl WireDf {
+    /// The dataspace format `v`.
+    pub const fn new(v: Df) -> Self {
+        Self(v)
+    }
+
+    /// The format.
+    pub const fn get(self) -> Df {
+        self.0
+    }
+}
 
 impl Serialize for WireDf {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
@@ -360,9 +386,19 @@ pub struct IndexCopies {
 
 /// A labeled dataspace's name, `Tensor<place>`: its place in `labeledDs_` (`dsName_`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TensorName(pub u32);
+pub struct TensorName(u32);
 
 impl TensorName {
+    /// The name of place `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its place.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
     /// The most dataspaces an op labels: its operands.
     pub const MAX: usize = 16;
 
@@ -393,9 +429,14 @@ impl Serialize for TensorName {
 
 /// A compute op's reference to a labeled dataspace, `Tensor<i>-idx<i>`: its name at its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LdsRef(pub u32);
+pub struct LdsRef(u32);
 
 impl LdsRef {
+    /// The reference to place `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
     /// The dataspace it names, its place in `labeledDs_`.
     pub const fn place(self) -> u32 {
         self.0
@@ -1014,7 +1055,7 @@ impl Indirection {
 /// An empty tree cannot be written — its fields are private, and the only door takes an op:
 /// ```compile_fail,E0451
 /// use ktir_superdsc::wire::ScheduleTree;
-/// let empty = ScheduleTree { folds: todo!(), nodes: Vec::new() }; // E0451: private fields
+/// let empty = ScheduleTree { folds: todo!(), nodes: Default::default() }; // E0451: private fields
 /// ```
 /// Nor can a node be pushed after the tree is built (the slice it derefs to has no `push`):
 /// ```compile_fail,E0599
@@ -1036,12 +1077,15 @@ impl Indirection {
 /// And a start fold's factors are private — the addresses are open, the factors are not:
 /// ```compile_fail,E0616
 /// fn retarget(a: &mut ktir_superdsc::wire::AddrFold) {
-///     a.dim_prop_attr.clear(); // E0616: private field
+///     let _ = &a.folds; // E0616: private field
 /// }
 /// ```
 /// `coordinates_` is a [`Coordinates`], which only [`build_coordinates`] makes:
 /// ```compile_fail,E0451
-/// let c = ktir_superdsc::wire::Coordinates { coord_info: Default::default() }; // E0451: private
+/// let c = ktir_superdsc::wire::Coordinates {
+///     dims: Default::default(),
+///     stick: todo!(),
+/// }; // E0451: private fields
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ScheduleTree {
@@ -2886,18 +2930,26 @@ pub fn build_coordinates(
 /// alias, and a tiled op's per-trip tiles of the SAME tensor only ever advance
 /// WITHIN one segment (task #50 — this is what lets GUARD #14 lift). There are 7
 /// segments; an op with >7 distinct dataspaces is a build-time `Err` (we cannot
-/// give every tensor a non-aliasing segment), surfaced by [`segment_base`].
-pub const SEGMENT_OFFSETS: [u64; 7] = [
-    0x0,
-    0x4_0000_0000,
-    0x8_0000_0000,
-    0xC_0000_0000,
-    0x10_0000_0000,
-    0x14_0000_0000,
-    0x18_0000_0000,
-];
-/// 16 GiB segment stride (torch-spyre `constants.py:55` `SEGMENT_SIZE`).
-pub const SEGMENT_SIZE: u64 = 0x4_0000_0000;
+/// give every tensor a non-aliasing segment), surfaced by [`segment_base`]. The baked
+/// generation's segments (`<Baked as DeviceGen>::NUM_SEGMENTS`), segment `i` at `i`
+/// [`SEGMENT_SIZE`]s.
+pub const SEGMENT_OFFSETS: [u64;
+    <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::NUM_SEGMENTS] = {
+    let mut offsets =
+        [0; <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::NUM_SEGMENTS];
+    let mut i = 0;
+    while i < offsets.len() {
+        offsets[i] = i as u64 * SEGMENT_SIZE;
+        i += 1;
+    }
+    offsets
+};
+/// 16 GiB segment stride (torch-spyre `constants.py:55` `SEGMENT_SIZE`): the bytes one segment may
+/// hold, READ from the baked generation's table (`<Baked as DeviceGen>::MAX_SEGMENT_BYTES`, the same
+/// number `scratchy_spyre_bundle::MAX_SEGMENT_BYTES` reads), so the addressing stride and the
+/// allocation ceiling are one number.
+pub const SEGMENT_SIZE: u64 =
+    <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::MAX_SEGMENT_BYTES;
 
 /// Decompose an HBM byte address into its `(segment_index, intra_segment_offset)`.
 /// Every HBM address our emitter produces is `SEGMENT_OFFSETS[seg] + intra` with
@@ -2918,7 +2970,7 @@ pub fn hbm_seg_off(addr: u64) -> (u64, u64) {
 /// must be a `cargo build` failure, never a silently-wrong on-card address.
 pub fn segment_base(arg_index: usize) -> Result<u64, SuperDscError> {
     SEGMENT_OFFSETS.get(arg_index).copied().ok_or_else(|| {
-        SuperDscError(format!(
+        SuperDscError::new(format!(
             "per-core HBM addressing: arg_index {arg_index} exceeds the {} available 16 GiB \
              HBM segments (SEGMENT_OFFSETS, torch-spyre constants.py:44). An op with >{} \
              distinct dataspaces cannot give each its own non-aliasing segment — refusing to \

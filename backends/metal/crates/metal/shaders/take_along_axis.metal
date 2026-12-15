@@ -31,11 +31,11 @@ template <typename T>
     const device T*    src        [[buffer(0)]],
     const device uint* indices    [[buffer(1)]],
     device T*          out        [[buffer(2)]],
-    uint2 gid [[thread_position_in_grid]],
-    uint2 grid [[threads_per_grid]]) {
+    uint2 gid [[thread_position_in_grid]]) {
   uint k = gid.x;
   uint n = gid.y;
-  if (k >= grid.x || n >= grid.y) return;
+  // The columns round up to whole threadgroups; every row of the grid is a token's.
+  if (k >= uint(IDX_AXIS_SIZE)) return;
   uint idx = indices[n * uint(IDX_AXIS_SIZE) + k];
   // No negative-index normalization: argpartition outputs u32 in
   // [0, SRC_AXIS_SIZE). MLX's `is_signed_v<IdxT>` branch is dead

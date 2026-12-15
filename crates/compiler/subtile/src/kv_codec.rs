@@ -62,19 +62,21 @@ impl CodecGuard {
 }
 
 /// A target's realization of each guard, one field per guard: a new guard is a missing field in
-/// every target's table, not a silent default.
+/// every target's table, not a silent default. The [`CodecGuard::Codec`] field has a type of its
+/// own, `C`, so a target whose codec guard has one realization states it as a type that holds only
+/// that one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GuardGates<G> {
-    pub codec: G,
+pub struct GuardGates<G, C = G> {
+    pub codec: C,
     pub codec_decode: G,
     pub codec_not_decode: G,
     pub unless_codec_decode: G,
 }
 
-impl<G: Copy> GuardGates<G> {
-    pub const fn gate(&self, guard: CodecGuard) -> G {
+impl<G: Copy, C: Copy + Into<G>> GuardGates<G, C> {
+    pub fn gate(&self, guard: CodecGuard) -> G {
         match guard {
-            CodecGuard::Codec => self.codec,
+            CodecGuard::Codec => self.codec.into(),
             CodecGuard::CodecDecode => self.codec_decode,
             CodecGuard::CodecNotDecode => self.codec_not_decode,
             CodecGuard::UnlessCodecDecode => self.unless_codec_decode,
@@ -202,7 +204,12 @@ pub fn expand_kv_codec(
     if !codes {
         return Ok(l.clone());
     }
-    let first_id = l.op_expansion.iter().flatten().map(|e| e.id.0 + 1).max();
+    let first_id = l
+        .op_expansion
+        .iter()
+        .flatten()
+        .map(|e| e.id.get() + 1)
+        .max();
     let mut x = Expander {
         l,
         ops: Vec::with_capacity(ops.len()),
@@ -364,7 +371,7 @@ impl Expander<'_> {
             return Err(KvCodecError::AlreadyExpanded { op: i, name });
         }
         self.next += 1;
-        Ok(ExpansionId(self.next - 1))
+        Ok(ExpansionId::new(self.next - 1))
     }
 
     /// A coded KV writer, then its encodes: each the cache half it filled, its rotary row (a
@@ -518,7 +525,7 @@ pub fn expand_kv_quantize<E: EmbedState>(
 ) -> Result<LoweredDecode<E>, KvCodecError> {
     let ops = &l.input.ops;
     let mut next = (l.op_expansion.iter().flatten())
-        .map(|e| e.id.0 + 1)
+        .map(|e| e.id.get() + 1)
         .max()
         .unwrap_or(0);
     let (mut out, mut tiles, mut expansion) = (Vec::new(), Vec::new(), Vec::new());
@@ -613,7 +620,7 @@ pub fn expand_kv_quantize<E: EmbedState>(
             return Err(KvCodecError::AlreadyExpanded { op: i, name });
         }
         let own = Some(Expansion {
-            id: ExpansionId(next),
+            id: ExpansionId::new(next),
             guard: None,
         });
         next += 1;

@@ -19,7 +19,19 @@ use syn::Ident;
 /// For-loop induction variables are LocalIds whose scope is the
 /// loop body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LocalId(pub u32);
+pub struct LocalId(u32);
+
+impl LocalId {
+    /// The local numbered `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// A weight reference, identified by its dotted path. Two DSL
 /// reads of `self_attn.q_proj[layer]` resolve to the same `WeightId`
@@ -962,7 +974,7 @@ impl LocalTable {
 
     /// [`Self::push`], for a local a DSL statement at `line` binds.
     pub fn push_at(&mut self, name: Ident, line: Option<u32>) -> LocalId {
-        let id = LocalId(self.entries.len() as u32);
+        let id = LocalId::new(self.entries.len() as u32);
         self.entries.push(name);
         self.lines.push(line);
         id
@@ -1009,16 +1021,16 @@ impl WeightTable {
     pub fn intern_str(&mut self, path: Vec<String>) -> WeightId {
         for (i, existing) in self.entries.iter().enumerate() {
             if existing == &path {
-                return WeightId(i as u32);
+                return WeightId::new(i as u32);
             }
         }
-        let id = WeightId(self.entries.len() as u32);
+        let id = WeightId::new(self.entries.len() as u32);
         self.entries.push(path);
         id
     }
 
     pub fn path(&self, id: WeightId) -> &[String] {
-        &self.entries[id.0 as usize]
+        &self.entries[id.get() as usize]
     }
 
     /// Whether any interned path lies strictly under the given segment
@@ -1048,14 +1060,14 @@ impl WeightTable {
 
     /// Every weight the program reads, in interning order.
     pub fn ids(&self) -> impl Iterator<Item = WeightId> + use<> {
-        (0..self.entries.len() as u32).map(WeightId)
+        (0..self.entries.len() as u32).map(WeightId::new)
     }
 
     /// The weight whose path is exactly `segments`, if the program has one.
     pub fn find(&self, segments: &[&str]) -> Option<WeightId> {
         self.entries.iter().enumerate().find_map(|(i, p)| {
             if p.len() == segments.len() && p.iter().zip(segments).all(|(s, t)| s == t) {
-                Some(WeightId(i as u32))
+                Some(WeightId::new(i as u32))
             } else {
                 None
             }

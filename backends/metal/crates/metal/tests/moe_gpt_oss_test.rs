@@ -38,7 +38,7 @@ const GS: usize = 64;
 /// gpt-oss's routing program: the F32 linear bias orders the top-4, the biased values are read
 /// back as the scores, softmaxed over the top-4.
 const PROGRAM: RouteProgram = RouteProgram {
-    pre: RoutePre::Bias(LayerId(0)),
+    pre: RoutePre::Bias(LayerId::new(0)),
     scale: None,
     post: RoutePost::Softmax,
     expert_scale: None,
@@ -143,8 +143,8 @@ impl Experts {
     fn constants(&self, rows: GatherRows) -> Vec<ConstantValue> {
         AffineGatherQmvConstants {
             qmv: AffineQmvConstants {
-                k: KDimI32(self.k_in as i32),
-                n: NDimI32(self.n_out as i32),
+                k: KDimI32::new(self.k_in as i32),
+                n: NDimI32::new(self.n_out as i32),
                 codes: AffineCodes::AsWritten,
             },
             rows,
@@ -171,8 +171,8 @@ impl Experts {
     /// linear-bias switch (slot 4).
     fn gated_constants(&self, rows: GatherRows) -> Vec<ConstantValue> {
         let mut c = self.constants(rows);
-        c.push(ConstantValue::int(ConstSlot(3), 2));
-        c.push(ConstantValue::boolean(ConstSlot(4), true));
+        c.push(ConstantValue::int(ConstSlot::new(3), 2));
+        c.push(ConstantValue::boolean(ConstSlot::new(4), true));
         c
     }
 
@@ -180,7 +180,7 @@ impl Experts {
     /// linear-bias switch (slot 6).
     fn combine_constants(&self, rows: GatherRows) -> Vec<ConstantValue> {
         let mut c = self.constants(rows);
-        c.push(ConstantValue::boolean(ConstSlot(6), true));
+        c.push(ConstantValue::boolean(ConstSlot::new(6), true));
         c
     }
 
@@ -315,12 +315,12 @@ impl Block {
             LinearBias::down(device, &mut rng, EXPERTS),
         );
         let (rows, experts) = (
-            GatherRows::Tokens(TopK(TOP_K as u32)),
-            NumExperts(EXPERTS as u32),
+            GatherRows::Tokens(TopK::new(TOP_K as u32)),
+            NumExperts::new(EXPERTS as u32),
         );
         let route = MoeRouteConstants {
             experts,
-            top_k: TopK(TOP_K as u32),
+            top_k: TopK::new(TOP_K as u32),
             program: PROGRAM,
         };
         let mut routed_gated_c = gate.gated_constants(rows);

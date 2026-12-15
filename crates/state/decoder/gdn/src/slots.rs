@@ -81,7 +81,7 @@ impl std::fmt::Display for GdnStepError {
             } => write!(
                 f,
                 "verify step carries {drafts} drafts but each GDN draft lane keeps {} checkpoints",
-                checkpoint_rows.0
+                checkpoint_rows.get()
             ),
             Self::Lanes { capacity } => write!(
                 f,
@@ -207,7 +207,7 @@ impl GdnSlotAllocator {
         for row in rows {
             let (request_id, drafts) = (row.request_id, row.drafts);
             let checkpoint_rows = u8::try_from(drafts)
-                .map(CheckpointRows)
+                .map(CheckpointRows::new)
                 .ok()
                 .filter(|&rows| rows <= lane_rows)
                 .ok_or(GdnStepError::Drafts {
@@ -568,7 +568,7 @@ mod tests {
 
     #[test]
     fn a_verify_step_takes_no_snapshot() {
-        let mut a = GdnSlotAllocator::new(2, DraftLanes::new(CheckpointRows(2), 2));
+        let mut a = GdnSlotAllocator::new(2, DraftLanes::new(CheckpointRows::new(2), 2));
         take_start(&mut a, 5, 0).unwrap();
         let row = GdnRow {
             saves: [save(1, 4), None],
@@ -584,7 +584,7 @@ mod tests {
     #[test]
     fn test_verify_resumes_from_the_kept_row() {
         use RecordArea::{First as R0, Second as R1};
-        let rows = CheckpointRows(3);
+        let rows = CheckpointRows::new(3);
         let lanes = DraftLanes::new(rows, 2);
         let lane = lanes.and_then(|l| l.lanes().next());
         let mut a = GdnSlotAllocator::new(2, lanes);
@@ -623,7 +623,7 @@ mod tests {
     /// that replay takes another lane, or none — the step then cannot be built.
     #[test]
     fn a_replayed_lane_is_free_after_its_step_not_in_it() {
-        let rows = CheckpointRows(2);
+        let rows = CheckpointRows::new(2);
         let lanes = DraftLanes::new(rows, 1);
         let lane = lanes.and_then(|l| l.lanes().next());
         let first = [GdnRow::new(id(1), 0, 0), GdnRow::new(id(2), 0, 0)];
@@ -666,7 +666,7 @@ mod tests {
     /// released request gives its lane back.
     #[test]
     fn a_drafting_sequence_holds_its_lane_until_a_step_without_drafts() {
-        let rows = CheckpointRows(2);
+        let rows = CheckpointRows::new(2);
         let lanes = DraftLanes::new(rows, 2);
         let mut a = GdnSlotAllocator::new(4, lanes);
         let first = [1, 2, 3].map(|n| GdnRow::new(id(n), 0, 0));

@@ -204,9 +204,9 @@ const SCALE: f32 = 0.375;
 
 fn normed(c: &Case) -> QmvEnds {
     let norm = Some(RowNorm {
-        layer: LayerId(0),
-        eps: Eps(EPS),
-        offset: GainOffset(c.offset),
+        layer: LayerId::new(0),
+        eps: Eps::new(EPS),
+        offset: GainOffset::new(c.offset),
     });
     QmvEnds {
         norm,
@@ -218,7 +218,7 @@ fn normed(c: &Case) -> QmvEnds {
 fn ending(all: bool) -> QmvEnds {
     QmvEnds {
         bias: Some(BiasStorage::Affine),
-        scale: all.then_some(Scale(SCALE)),
+        scale: all.then_some(Scale::new(SCALE)),
         residual: all,
         ..QmvEnds::default()
     }
@@ -236,8 +236,8 @@ fn rig(c: &Case) -> Option<Rig> {
     );
     let qmv = |e: QmvEnds| {
         let mut v: Vec<ConstantValue> = AffineQmvConstants {
-            k: KDimI32(c.k as i32),
-            n: NDimI32(c.n as i32),
+            k: KDimI32::new(c.k as i32),
+            n: NDimI32::new(c.n as i32),
             codes: AffineCodes::AsWritten,
         }
         .into();
@@ -254,9 +254,9 @@ fn rig(c: &Case) -> Option<Rig> {
     let norm_name: &'static str =
         Box::leak(format!("rmsnorm_{tag}_s_{tag}_specialized").into_boxed_str());
     let constants = RmsNormConstants {
-        bucket_m: BucketM(1),
-        q_size: QSize(c.k as u32),
-        rms_norm_eps: RmsNormEps(EPS),
+        bucket_m: BucketM::new(1),
+        q_size: QSize::new(c.k as u32),
+        rms_norm_eps: RmsNormEps::new(EPS),
         weight_offset: c.offset,
     };
     let norm = baked_build(
@@ -338,7 +338,7 @@ fn matvec(r: &Rig, c: &Case, w: &Weights, rows: &Rows<'_>, y0: &[u16], how: How)
                 &[],
                 &[],
                 size(one),
-                size((norm_threads(QSize(c.k as u32)), 1, 1)),
+                size((norm_threads(QSize::new(c.k as u32)), 1, 1)),
             );
             batch.barrier();
             qmv(&mut batch, &r.plain, &normed_row);
@@ -471,9 +471,9 @@ fn a_normalizing_wide_matvec_is_as_close_to_the_exact_normed_product_on_every_ro
             );
             let pso = |e: QmvEnds| {
                 let mut v: Vec<ConstantValue> = AffineQmvWideConstants {
-                    k: KDimI32(c.k as i32),
-                    n: NDimI32(c.n as i32),
-                    m: MDimI32(m as i32),
+                    k: KDimI32::new(c.k as i32),
+                    n: NDimI32::new(c.n as i32),
+                    m: MDimI32::new(m as i32),
                     codes: AffineCodes::AsWritten,
                 }
                 .into();
@@ -589,8 +589,8 @@ fn a_normalizing_gated_matvec_is_as_close_as_the_norm_then_gated_matvec() {
     let gated = |e: QmvEnds| {
         let mut v: Vec<ConstantValue> = AffineGatedQmvConstants {
             qmv: AffineQmvConstants {
-                k: KDimI32(c.k as i32),
-                n: NDimI32(c.n as i32),
+                k: KDimI32::new(c.k as i32),
+                n: NDimI32::new(c.n as i32),
                 codes: AffineCodes::AsWritten,
             },
             act: ExpertBody::Gated(GatedAct::Silu),
@@ -637,7 +637,7 @@ fn a_normalizing_gated_matvec_is_as_close_as_the_norm_then_gated_matvec() {
                 &[],
                 &[],
                 size((1, 1, 1)),
-                size((norm_threads(QSize(c.k as u32)), 1, 1)),
+                size((norm_threads(QSize::new(c.k as u32)), 1, 1)),
             );
             batch.barrier();
         }
@@ -711,8 +711,8 @@ fn a_b3_normed_biased_matvec_matches_the_reference_at_glm_decode_shapes() {
             "picked {name}"
         );
         let mut v: Vec<ConstantValue> = AffineQmvConstants {
-            k: KDimI32(c.k as i32),
-            n: NDimI32(c.n as i32),
+            k: KDimI32::new(c.k as i32),
+            n: NDimI32::new(c.n as i32),
             codes: AffineCodes::AsWritten,
         }
         .into();
@@ -840,8 +840,8 @@ fn a_b3_normed_residual_matvec_matches_the_reference_at_glm_o_proj_shape() {
     );
     // norm (8/9) + bias (11) + residual (10): the o-proj's M1 end.
     let mut v: Vec<ConstantValue> = AffineQmvConstants {
-        k: KDimI32(c.k as i32),
-        n: NDimI32(c.n as i32),
+        k: KDimI32::new(c.k as i32),
+        n: NDimI32::new(c.n as i32),
         codes: AffineCodes::AsWritten,
     }
     .into();
@@ -970,8 +970,8 @@ fn a_b3_gated_matvec_matches_the_reference_at_glm_shared_expert_shapes() {
         );
         let mut v: Vec<ConstantValue> = AffineGatedQmvConstants {
             qmv: AffineQmvConstants {
-                k: KDimI32(c.k as i32),
-                n: NDimI32(c.n as i32),
+                k: KDimI32::new(c.k as i32),
+                n: NDimI32::new(c.n as i32),
                 codes: AffineCodes::AsWritten,
             },
             act: ExpertBody::Gated(GatedAct::Silu),

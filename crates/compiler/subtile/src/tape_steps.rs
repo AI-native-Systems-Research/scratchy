@@ -15,7 +15,19 @@ use crate::subtile_tape::{ComputeInput, Instr, SlotId, SubtileTape};
 
 /// A step's position on the tape, counting `Compute`s only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct StepPos(pub(crate) u32);
+pub struct StepPos(u32);
+
+impl StepPos {
+    /// The `v`th `Compute` on the tape.
+    pub(crate) const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its position among the `Compute`s.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 impl std::fmt::Display for StepPos {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -25,7 +37,19 @@ impl std::fmt::Display for StepPos {
 
 /// A step's positional operand index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OperandIx(pub u8);
+pub struct OperandIx(u8);
+
+impl OperandIx {
+    /// The operand at position `v`.
+    pub const fn new(v: u8) -> Self {
+        Self(v)
+    }
+
+    /// Its position.
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
 
 impl OperandIx {
     pub const fn index(self) -> usize {
@@ -118,7 +142,7 @@ pub(crate) fn read_steps<'a>(
         let node = &graph.nodes[node.index()];
         let (output, op) = (node.output.tensor, &node.op);
         let j = *source_op.get(&output).ok_or(TapeReadError::NoSourceOp {
-            step: StepPos(p as u32),
+            step: StepPos::new(p as u32),
         })?;
         let operands = inputs
             .iter()
@@ -131,9 +155,9 @@ pub(crate) fn read_steps<'a>(
                             .expect("the tape writes every slot before reading it"),
                     )),
                     _ => Err(TapeReadError::SplitOperand {
-                        step: StepPos(p as u32),
+                        step: StepPos::new(p as u32),
                         op: op.name(),
-                        operand: OperandIx(k as u8),
+                        operand: OperandIx::new(k as u8),
                     }),
                 },
                 ComputeInput::External { tensor, .. } => Ok(Operand::Source(*tensor)),

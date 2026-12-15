@@ -122,7 +122,7 @@ fn run(rows: usize, cols: usize, seed: u64, dtype: GateScaleDType) {
     // guards `gid >= N`, so the threadgroup over-launch is safe.
     let n = (rows * cols) as u32;
     let constants = GateScaleConstants {
-        n: HiddenSize(n),
+        n: HiddenSize::new(n),
         cols: cols as u32,
     };
     let pipeline = baked_pipeline(&device, "gate_scale", dtype.symbol(), constants.into())
