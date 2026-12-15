@@ -15,8 +15,7 @@
 //! value-dependent) is declared here as a pattern KIND; the shared
 //! colourer evaluates it.
 
-use scratchy_ir::{BiasStorage, KvOffset, KvOffsets};
-use scratchy_subtile::handoff::{SourceBinding, WeightKind, accessor_slot};
+use scratchy_subtile::handoff::SourceBinding;
 use scratchy_subtile::kv_codec::{
     After, Before, CodecAround, CodecGuard, GuardGates, Guarded, KvCodecFacts,
 };
@@ -37,10 +36,9 @@ use scratchy_subtile::tape_steps::OperandIx;
 
 // ── The KV writer's weight site ─────────────────────────────────────
 //
-// Two declarations, adjacent: how the step records LAY OUT a `RopeAppend`'s
-// weight site, and where the lowering FINDS the biases on it.
-// Slot 0 is the rotary table; an operand carrying a projection bias
-// ([`KvOffset::LinearBias`]) puts that projection's `LinearLayer` on the
+// How the step records lay out a `RopeAppend`'s weight site. Slot 0 is the
+// rotary table; an operand carrying a projection bias
+// ([`scratchy_ir::KvOffset::LinearBias`]) puts that projection's linear on the
 // same site, K's first.
 
 /// A `RopeAppend`'s weight site: `cos_sin`, then each biased operand's
@@ -50,26 +48,6 @@ pub fn rope_append_weight_site<W>(cos_sin: W, k_bias: Option<W>, v_bias: Option<
         .chain(k_bias)
         .chain(v_bias)
         .collect()
-}
-
-/// Where [`rope_append_weight_site`] put the K and V bias projections — their
-/// ordinal among the site's `Linear` weights ([`accessor_slot`]), the rule the
-/// lowering finds a row's sources by — with the storage each bias is read from.
-pub fn rope_append_bias_slots(o: KvOffsets) -> [Option<(BiasStorage, u32)>; 2] {
-    let storage = |x: KvOffset| match x {
-        KvOffset::LinearBias(s) => Some(s),
-        KvOffset::Centered => None,
-    };
-    let (k, v) = (storage(o.k), storage(o.v));
-    let linear = |s: Option<BiasStorage>| s.map(|_| WeightKind::Linear);
-    let site = rope_append_weight_site(WeightKind::CosSin, linear(k), linear(v));
-    // The site is `[cos_sin, K?, V?]`: K sits right after the rotary table, V after K.
-    let k_at = 1;
-    let v_at = 1 + usize::from(k.is_some());
-    [
-        k.map(|s| (s, accessor_slot(&site, k_at))),
-        v.map(|s| (s, accessor_slot(&site, v_at))),
-    ]
 }
 
 /// Metal's colouring facts: the per-op rule table, and the embedded hidden as colour 0 (the

@@ -442,9 +442,10 @@ impl<H, K: Dim, N, B, G: Tiles<K>, L> std::ops::Deref for Q3<H, K, N, B, G, L> {
     }
 }
 
-/// A device layer's MLX-affine codes, `(bits, group)`; `None` for a layer of other storage.
+/// A packed device layer's MLX-affine codes, `(bits, group)`. Only a layer that holds codes
+/// implements it, so a handle that declares codes holds no layer of other storage.
 pub trait AffineCodes {
-    fn affine_codes(&self) -> Option<(u32, u32)>;
+    fn affine_codes(&self) -> (u32, u32);
 }
 
 /// A weight bundle's role at `[D]`, as a type.
@@ -601,32 +602,24 @@ impl std::fmt::Display for ShapeMismatch {
 
 impl std::error::Error for ShapeMismatch {}
 
-/// A loaded layer whose MLX-affine codes are not its type's: `loaded` `None` for a layer that
-/// holds no affine codes.
+/// A loaded layer whose MLX-affine codes are not its type's.
 #[derive(Debug)]
 pub struct CodesMismatch {
     pub tensor: String,
-    pub loaded: Option<(u32, u32)>,
+    pub loaded: (u32, u32),
     pub declared: (u32, u32),
 }
 
 impl std::fmt::Display for CodesMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (bits, group) = self.declared;
-        match self.loaded {
-            Some((b, g)) => write!(
-                f,
-                "weight `{}` loaded at {b} bits in groups of {g}, its type declares {bits} in \
-                 groups of {group}",
-                self.tensor
-            ),
-            None => write!(
-                f,
-                "weight `{}` loaded without affine codes, its type declares {bits} bits in groups \
-                 of {group}",
-                self.tensor
-            ),
-        }
+        let (b, g) = self.loaded;
+        write!(
+            f,
+            "weight `{}` loaded at {b} bits in groups of {g}, its type declares {bits} in groups \
+             of {group}",
+            self.tensor
+        )
     }
 }
 
@@ -763,7 +756,7 @@ fn check_codes<L: AffineCodes>(
     layered: bool,
 ) -> anyhow::Result<()> {
     let Some((at, loaded)) = (layers.iter().map(AffineCodes::affine_codes).enumerate())
-        .find(|(_, loaded)| *loaded != Some(declared))
+        .find(|(_, loaded)| *loaded != declared)
     else {
         return Ok(());
     };

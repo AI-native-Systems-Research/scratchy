@@ -927,10 +927,7 @@ impl ActivationWidth {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum Binding {
     /// `MetalWorker.arena[slot]` — the worker's private tile-arena
-    /// buffer for this slot. The arena is sized for the colored
-    /// `NUM_TILES` post-FUF coloring (linear-scan reg allocation
-    /// performed by `colored_slot_map()` in
-    /// `scratchy-forward-compiler-macro/src/interpreter_codegen.rs`).
+    /// buffer for this slot, sized by the shared slot colouring.
     ArenaSlot { slot: u32, binding_index: u8 },
     /// A model tensor: `which` tensor of source family `ix` at `layer`. The family is the
     /// model's source manifest entry (a weight bundle, every layer); the pool resolves each
@@ -1005,7 +1002,9 @@ pub enum SourceRef<'w> {
     RmsNorm(&'w scratchy_layers::RmsNorm),
     /// Torch-style LayerNorm with bias (vision towers).
     LayerNorm(&'w scratchy_layers::LayerNorm),
-    Linear(&'w scratchy_layers::LinearLayer),
+    Linear(&'w scratchy_layers::Linear),
+    /// An MLX-affine packed linear.
+    AffineLinear(&'w scratchy_quantizations::AffineQuantLinear),
     /// A RoPE table's packed cos/sin cache (layer-independent).
     CosSin(scratchy_tensors::tensor::GpuTensor),
     /// gpt-oss attention sinks: the per-layer `[num_attention_heads]`
@@ -1033,14 +1032,12 @@ pub enum SourceRef<'w> {
 /// The `which` tensors of a `kind` family that are MLX-affine packed codes — what a kernel
 /// reads as written or offset-8 ([`crate::tape::kernel_constants::AffineCodes`]). The one
 /// statement of which tensors of a family carry codes: [`SourceRef::is_affine_codes`] routes
-/// every arm through it, adding only the bundle's own affine-ness (a dense `Linear` holds no
-/// codes; the tape's coarse `WeightKind` cannot tell, its sites do — dense linears lower to
-/// GEMMs, which name no codes).
+/// every arm through it.
 pub fn codes_tensor(kind: &scratchy_subtile::handoff::WeightKind, which: WeightTensor) -> bool {
     use WeightTensor as T;
     use scratchy_subtile::handoff::WeightKind as K;
     match kind {
-        K::Linear | K::AffineQuantEmbedding => which == T::Weight,
+        K::AffineLinear | K::AffineQuantEmbedding => which == T::Weight,
         K::FusedMoe | K::SharedFusedMoe | K::GemmaSwitchGlu | K::GptOssMoe => matches!(
             which,
             T::MoeExpertGateW
@@ -1055,15 +1052,12 @@ pub fn codes_tensor(kind: &scratchy_subtile::handoff::WeightKind, which: WeightT
 
 impl SourceRef<'_> {
     /// Whether the `which` tensor of this bundle is MLX-affine packed codes — what a kernel reads
-    /// as written or offset-8 ([`crate::tape::kernel_constants::AffineCodes`]). The bundle holds
-    /// the layer, so it separates a dense from an affine `Linear`; which tensors are codes is
-    /// [`codes_tensor`]'s one statement.
+    /// as written or offset-8 ([`crate::tape::kernel_constants::AffineCodes`]); which tensors are
+    /// codes is [`codes_tensor`]'s one statement.
     pub fn is_affine_codes(self, which: WeightTensor) -> bool {
         use scratchy_subtile::handoff::WeightKind as K;
         match self {
-            Self::Linear(scratchy_layers::LinearLayer::AffineQuant(_)) => {
-                codes_tensor(&K::Linear, which)
-            }
+            Self::AffineLinear(_) => codes_tensor(&K::AffineLinear, which),
             Self::AffineQuantEmbedding(_) => codes_tensor(&K::AffineQuantEmbedding, which),
             Self::FusedMoe(_) => codes_tensor(&K::FusedMoe, which),
             Self::SharedFusedMoe(_) => codes_tensor(&K::SharedFusedMoe, which),
@@ -1077,7 +1071,6 @@ impl SourceRef<'_> {
     /// of another kind, an absent optional bias or shared expert, a Dense MoE on metal).
     pub fn tensor(self, which: WeightTensor) -> Option<scratchy_tensors::tensor::GpuTensor> {
         use WeightTensor as T;
-        use scratchy_layers::LinearLayer as L;
         use scratchy_layers::layers_moe::{FusedMoELayer as F, SharedFusedMoELayer as Sh};
         let routed = |r: &scratchy_layers::layers_moe::AffineFusedMoELayer| match which {
             T::MoeRouterGate => Some(r.router_gate),
@@ -1103,12 +1096,12 @@ impl SourceRef<'_> {
             (Self::CosSin(t), T::Weight) => Some(t),
             (Self::AttnSinks(t), T::Weight) => Some(t),
             (Self::Tensor(t), T::Weight) => Some(t),
-            (Self::Linear(l @ L::Dense(_)), T::Weight) => Some(l.dense_weight()),
-            (Self::Linear(l @ L::Dense(_)), T::Bias) => l.dense_bias(),
-            (Self::Linear(l @ L::AffineQuant(_)), T::Weight) => Some(l.affine_weight()),
-            (Self::Linear(l @ L::AffineQuant(_)), T::AffineScales) => Some(l.affine_scales()),
-            (Self::Linear(l @ L::AffineQuant(_)), T::AffineBiases) => Some(l.affine_biases()),
-            (Self::Linear(l @ L::AffineQuant(_)), T::AffineLinearBias) => l.affine_linear_bias(),
+            (Self::Linear(l), T::Weight) => Some(l.weight),
+            (Self::Linear(l), T::Bias) => l.bias,
+            (Self::AffineLinear(l), T::Weight) => Some(l.weight),
+            (Self::AffineLinear(l), T::AffineScales) => Some(l.scales),
+            (Self::AffineLinear(l), T::AffineBiases) => Some(l.affine_biases),
+            (Self::AffineLinear(l), T::AffineLinearBias) => l.linear_bias,
             (Self::GatedDeltaNet(g), T::GdnConv1d) => Some(g.conv1d),
             (Self::GatedDeltaNet(g), T::GdnALog) => Some(g.a_log),
             (Self::GatedDeltaNet(g), T::GdnDtBias) => Some(g.dt_bias),
@@ -1171,13 +1164,12 @@ pub trait ModelSources {
 
 /// Which tensor inside a multi-tensor weight bundle this binding
 /// references. Most bundles have a single weight tensor (`Weight`);
-/// MLX-affine `LinearLayer::AffineQuant` carries four (packed weight,
+/// an MLX-affine `AffineQuantLinear` carries four (packed weight,
 /// per-group scales, per-group affine offsets, optional fp linear bias).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum WeightTensor {
     /// The bundle's primary weight (`RmsNorm.weight`,
-    /// `LinearLayer::Dense(Linear { weight, .. })`,
-    /// `LinearLayer::AffineQuant(AffineQuantLinear { weight, .. })`
+    /// `Linear.weight`, `AffineQuantLinear.weight`
     /// — the U32 packed weights, in the affine case —
     /// `Embedding.weight`).
     Weight,
@@ -1185,19 +1177,19 @@ pub enum WeightTensor {
     /// `LayerNorm.bias`). The worker treats absent bias as
     /// `LoweringError::MissingBias` if a binding asks for it.
     Bias,
-    /// Per-group scales on an MLX-affine LinearLayer
+    /// Per-group scales on an MLX-affine linear
     /// (`AffineQuantLinear.scales`, `[N, K / group_size]` F16).
-    /// Only valid against `LinearLayer::AffineQuant`.
+    /// Only valid against `AffineQuantLinear`.
     AffineScales,
-    /// Per-group affine offsets on an MLX-affine LinearLayer
+    /// Per-group affine offsets on an MLX-affine linear
     /// (`AffineQuantLinear.affine_biases`, `[N, K / group_size]` F16).
     /// MLX terminology calls these "biases" — they are NOT the
-    /// linear-layer bias. Only valid against `LinearLayer::AffineQuant`.
+    /// linear-layer bias. Only valid against `AffineQuantLinear`.
     AffineBiases,
-    /// Optional fp linear-layer bias on an MLX-affine LinearLayer
+    /// Optional fp linear-layer bias on an MLX-affine linear
     /// (`AffineQuantLinear.linear_bias`, `[N]` in activation dtype).
     /// Worker reports `MissingBias` if the layer's `linear_bias` is
-    /// `None`. Only valid against `LinearLayer::AffineQuant`.
+    /// `None`. Only valid against `AffineQuantLinear`.
     AffineLinearBias,
     // ── MoE bundle tensors ──────────────────────────────────────────
     //
@@ -1242,7 +1234,7 @@ pub enum WeightTensor {
     /// Shared-expert `gate_up` packed weight (`[2*shared_intermediate,
     /// hidden / 8]` U32) — present only when
     /// `shared_expert_intermediate_size > 0`. Lowering arm reads this
-    /// through `LinearLayer::AffineQuant` semantics: one AffineQmm
+    /// through `AffineQuantLinear` semantics: one AffineQmm
     /// emits both halves stacked, then `SiluMul` splits.
     MoeSharedGateUpW,
     MoeSharedGateUpS,

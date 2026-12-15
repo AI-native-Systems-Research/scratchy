@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Backend-neutral neural-network layer types.
 //!
-//! Holds the layer *type definitions* and their *pure* accessors (the surface
-//! a target's interpreter and `WeightAccessors` match on) so every target
+//! Holds the layer *type definitions* and their *pure* accessors so every target
 //! crate can name them without a circular dependency. Runtime
 //! methods (kernel-calling `forward`, `GpuWeights`-bound `load`) stay in the
 //! target crates as extension traits — this crate names no backend.
@@ -28,6 +27,6 @@ pub use scratchy_tensors::{device_allocator, dtype, tensor};
 pub use kv_cache::KvCachePool;
 pub use layers::{
     CohereLayerNorm, Embedding, Fp8AnyLinear, Fp8BlockLinear, Fp8Linear, GatedDeltaNetLayer,
-    LayerNorm, LayerNormBias, Linear, LinearLayer, RmsNorm,
+    LayerNorm, LayerNormBias, Linear, RmsNorm,
 };
 pub use weights::{GpuWeights, TensorRefs, UploadSrc};

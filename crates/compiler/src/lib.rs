@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Runtime support types the `#[forward]`-emitted code depends on:
-//! most importantly [`ForwardCtx`], the ambient-args bundle the
-//! emitted forward fn takes, and the [`Instruction`] enum the
-//! generated tape rows construct.
+//! Runtime support types the `#[forward]`-emitted code depends on: most importantly
+//! [`ForwardCtx`], the ambient-args bundle the emitted forward fn takes.
 //!
 //! The `#[forward]` / `#[vision_forward]` attribute macros live in
 //! [`scratchy_forward_compiler_macro`] — consumer crates import them
@@ -12,139 +10,21 @@
 //! use scratchy_forward_compiler_macro::{forward, vision_forward};
 //! ```
 //!
-//! scratchy-forward-compiler intentionally does NOT re-export the proc-macro
-//! crate so it can serve as a build-time dependency of
-//! scratchy-forward-compiler-macro itself, so that
-//! `Implementation::fan_out` can return `Vec<Instruction>` typed at
-//! proc-macro time. Re-exporting the macro would re-introduce the
-//! macro→forward→macro cycle.
+//! scratchy-forward-compiler does NOT re-export the proc-macro crate: it is a build-time
+//! dependency of scratchy-forward-compiler-macro itself, and a re-export would make the cycle
+//! macro → forward → macro.
 
-// `info` is the non-generic, hashable backbone view used by
-// `scr model info`. The whole pipeline (BackboneDumpRegistration
-// inventory + Instruction::normalize) is backend-agnostic.
+// `info` is the per-variant bucket view `scr model info` prints.
 pub mod info;
-// A target's interpreter (lowering pass + worker pool) lives in
-// its target crate; this crate re-exports none. Consumers
-// (the worker, per-arch crates, macro emissions) name
-// the target's interpreter directly — they all depend on
-// the target. Severing the re-export
-// drops this crate's dependency on any target, which lets a
-// target depend UP on this compiler (for `MultimodalForward` / `EmbedPatch`).
+pub use info::{BackboneDumpRegistration, BucketDump, VariantDump};
 
-pub use info::{
-    BackboneDumpRegistration, BucketDump, NormalizedField, NormalizedStep, VariantDump,
-    normalize_slice,
-};
-
-// `Instruction` is unconditional so the proc-macro can use it at
-// codegen time without any backend feature. Moved to the cfg-free
-// `scratchy-ir` crate; re-exported here so the macro path
-// `::scratchy_forward_compiler::Instruction` keeps resolving.
-pub use scratchy_ir::{BiasStorage, Instruction, KvOffset, KvOffsets, RowsExtern};
-// Routed-expert per-projection bit packing for `AffineSharedFusedMoe`
-// (OptiQ mixed 4/8-bit). Re-exported so the macro codegen can pack and
-// the target's lowering can unpack via the same convention.
-pub use scratchy_ir::{pack_moe_expert_bits, unpack_moe_expert_bits};
-// `CanonicalParams` + `WeightAccessors` are cross-backend — the
-// target's interpreter
-// invokes both. Both live in the cfg-free `scratchy-ir` crate (`CanonicalParams`'s
-// `ACT_DTYPE` / `SCALE_DTYPE` consts name the relocated
-// `scratchy_tensors::{ActDtype, ScaleDtype}` enums), so the
-// re-exports are unconditional and the macro path
-// `::scratchy_forward_compiler::CanonicalParams` keeps resolving.
-pub use scratchy_ir::{CanonicalParams, KvCacheScales, KvCodec, WeightAccessors, model_facts};
+pub use scratchy_ir::{BiasStorage, KvOffset, KvOffsets, RowsExtern};
+pub use scratchy_ir::{CanonicalParams, KvCacheScales, KvCodec, model_facts};
 // A compiled model's per-layer KV geometry (`ScratchyWeights::kv_layer_geometry`), as the macro
 // path `::scratchy_forward_compiler::LayerKvGeometry` names it.
 pub use scratchy_core_config::LayerKvGeometry;
-// Device-runtime code that names the concrete `GpuWeights` / `GpuDevice`
-// lives in the target crates, never here: re-exporting it would make the
-// compiler depend UP on a target, the edge this crate's contract inverts.
-
-/// One row in a per-canonical forward dispatch table. Replaces the
-/// O(N×M) nested-match `pub fn forward()` + per-bucket
-/// `forward_m_<N>` / `forward_backbone_m_<N>` shim fns the
-/// generated code used to emit. Each canonical's
-/// `static FORWARD_TABLE: &[BucketEntry<Instruction<Weights>>]`
-/// describes the workload-bucket boundaries
-/// (`m_min` / `m_max_excl` / `sk_min` / `sk_max_excl`), the static
-/// `Instruction` slices (backbone + lm_head), and the slot-map
-/// metadata that varies per bucket because the solver picks
-/// different Impls per workload point (e.g. `CutlassGemmAdd` fuses
-/// the residual add into the GEMM at prefill, saving a slot vs the
-/// decode-bucket's separate-Add path; that shifts the terminal
-/// output's slot index).
-///
-/// Tuple-struct so each entry renders on one line of expanded
-/// source. Field order:
-///
-///   0 = m_min          (inclusive)
-///   1 = m_max_excl     (exclusive; `u64::MAX` for the final bucket)
-///   2 = sk_min         (inclusive; `0` when the model has no sk axis)
-///   3 = sk_max_excl    (exclusive; `u64::MAX` when no sk axis)
-///   4 = backbone       — static `Op` slice for this bucket's body
-///   5 = lm_head        — static `Op` slice for this bucket's tail
-///   6 = num_slots      — tile-table size for `run`/`run_backbone`
-///   7 = backbone_slot  — slot `forward_backbone` returns
-///   8 = terminal_slot  — slot `forward` returns (after lm_head)
-// `BucketEntry` is a plain tuple struct — no backend deps. The macro emits
-// `FORWARD_TABLE` and `scr model info`'s `dump()` walks it. Fields 6/7/8
-// (num_slots / backbone_slot / terminal_slot) stay populated; a target's pool
-// may size from its own bucket table instead and leave them untouched.
-pub struct BucketEntry<Op: 'static>(
-    pub u64,
-    pub u64,
-    pub u64,
-    pub u64,
-    pub &'static [Op],
-    pub &'static [Op],
-    pub u32,
-    pub u32,
-    pub u32,
-    /// Field 9: bucket id passed to `run_slice` for this row's
-    /// backbone slice. The proc-macro emits a unique id per
-    /// canonical lowered entry so the per-arch
-    /// [`crate::WeightAccessors`] match can disambiguate
-    /// "same op_idx, different canonical".
-    pub u32,
-    /// Field 10: bucket id for this row's lm_head slice. See field 9.
-    pub u32,
-);
-
-/// Linear-scan bucket lookup. Falls back to `table[0]` when no row
-/// matches — the smallest bucket comes first by convention, so out-
-/// of-range inputs route there (matches the old
-/// `_ => unsafe { forward_m_<smallest>(...) }` arm).
-pub fn find_bucket<Op: 'static>(
-    table: &'static [BucketEntry<Op>],
-    num_tokens: u64,
-    sk: u64,
-) -> &'static BucketEntry<Op> {
-    for e in table {
-        if e.0 <= num_tokens && num_tokens < e.1 && e.2 <= sk && sk < e.3 {
-            return e;
-        }
-    }
-    &table[0]
-}
-
-/// Runtime gate for the per-op trace `Instruction::eval` opens
-/// each match with. Reads `SCRATCHY_TRACE` from the environment on
-/// the first call and caches the result. Set `SCRATCHY_TRACE=1`
-/// (or any non-empty, non-"0" value) before launch to enable.
-///
-/// Unconditionally compiled in — the cost when disabled is one
-/// atomic-load + branch per dispatched op. `Instruction<W>` carries
-/// `#[derive(Debug)]` so the trace can pretty-print variants.
-#[inline]
-pub fn trace_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("SCRATCHY_TRACE")
-            .map(|v| !v.is_empty() && v != "0")
-            .unwrap_or(false)
-    })
-}
+// Device-runtime code that names the concrete `GpuWeights` / `GpuDevice` lives in the target
+// crates, never here: re-exporting it would make the compiler depend UP on a target.
 
 /// Build a `model.layers.<layer>.<suffix>` weight-name string. The
 /// emitted `Weights::load_with` body fires one of these per layered
@@ -155,7 +35,7 @@ pub fn trace_enabled() -> bool {
 /// of five (the post-expansion `format!` →
 /// `::alloc::__export::must_use({ ::alloc::fmt::format(...) })`
 /// pipeline). Returns a `String` because
-/// `LinearLayer::load`/`RmsNorm::load`/etc. take `&str` and the
+/// `Linear::load_dense`/`RmsNorm::load`/etc. take `&str` and the
 /// binding outlives the `&str` borrow.
 #[inline]
 pub fn layer_weight_path(layer: u32, suffix: &str) -> String {

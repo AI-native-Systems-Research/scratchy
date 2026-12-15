@@ -2,14 +2,12 @@
 //! Metal-only quantized linear / embedding LOADERS (MLX-affine).
 //!
 //! The payload TYPES (`AffineQuantLinear` / `AffineQuantEmbedding`) + their
-//! pure accessors live in the `scratchy-quantizations` crate (so
-//! `scratchy_layers::layers::LinearLayer` can hold them behind its
-//! `AffineQuant` variant). Their `load()` constructors stay here as
-//! metal-local extension traits — they `load()` against the neutral
+//! pure accessors live in the `scratchy-quantizations` crate. Their `load()`
+//! constructors stay here as metal-local extension traits — they `load()` against the neutral
 //! [`WeightSource`] seam so they need not name `GpuWeights`.
 
 use anyhow::Result;
-use scratchy_layers::{Embedding, Linear, LinearLayer};
+use scratchy_layers::Embedding;
 use scratchy_quantizations::{AffineQuantEmbedding, AffineQuantLinear, affine_dequant_b4_to_dtype};
 use scratchy_tensors::{DType, GpuTensor, WeightSource};
 
@@ -137,68 +135,6 @@ pub fn affine_dequant_b4<W: WeightSource + ?Sized>(
 ) -> Result<GpuTensor> {
     let (out_bytes, n, k) = affine_dequant_b4_bytes(weights, prefix, group_size, bits, dtype_out)?;
     weights.alloc_packed_from_host(&out_bytes, &[n, k], dtype_out)
-}
-
-/// Concat sibling of [`affine_dequant_b4`]: CPU-dequantizes each prefix's
-/// affine triple, byte-concats the `[N, K]` results along dim 0 into one
-/// packed buffer, then `alloc_packed_from_host`s the fused `[sum(N), K]`
-/// dense weight. All sources must share `K`, `group_size`, `bits`, `dtype_out`.
-fn affine_dequant_b4_concat<W: WeightSource + ?Sized>(
-    weights: &mut W,
-    prefixes: &[&str],
-    group_size: u32,
-    bits: u32,
-    dtype_out: DType,
-    expected_in_features: u32,
-) -> Result<GpuTensor> {
-    anyhow::ensure!(
-        !prefixes.is_empty(),
-        "affine_dequant_b4_concat: empty prefix list"
-    );
-    let elem_size = match dtype_out {
-        DType::F16 | DType::BF16 => 2,
-        _ => anyhow::bail!(
-            "affine_dequant_b4_concat: dtype_out must be F16 or BF16, got {dtype_out}"
-        ),
-    };
-
-    let mut packed: Vec<u8> = Vec::new();
-    let mut total_n: usize = 0;
-    let mut k_shared: Option<usize> = None;
-    for prefix in prefixes {
-        let (bytes, n, k) = affine_dequant_b4_bytes(weights, prefix, group_size, bits, dtype_out)?;
-        // Alignment check: reject a checkpoint whose packed `.weight` implies
-        // a K that disagrees with the compiled preset's declared in_features
-        // (i.e. it was quantized at different bits than this build expects).
-        anyhow::ensure!(
-            k == expected_in_features as usize,
-            "affine dequant checkpoint/preset mismatch at `{prefix}`: packed `.weight` implies \
-             in_features={k} at bits={bits} (pack_factor={}); this build expects \
-             in_features={expected_in_features}. The checkpoint is quantized at a different \
-             bit-width than this build's preset.",
-            32f64 / bits as f64,
-        );
-        if let Some(prev_k) = k_shared {
-            anyhow::ensure!(
-                prev_k == k,
-                "affine_dequant_b4_concat: in_features mismatch across prefixes \
-                 ({prev_k} vs {k} at `{prefix}`)"
-            );
-        } else {
-            k_shared = Some(k);
-        }
-        total_n += n;
-        // Sanity: byte length matches [N, K] dtype_out layout.
-        anyhow::ensure!(
-            bytes.len() == n * k * elem_size,
-            "affine_dequant_b4_concat: `{prefix}` produced {} bytes; expected {}",
-            bytes.len(),
-            n * k * elem_size,
-        );
-        packed.extend_from_slice(&bytes);
-    }
-    let k = k_shared.expect("affine_dequant_b4_concat: prefixes non-empty above");
-    weights.alloc_packed_from_host(&packed, &[total_n, k], dtype_out)
 }
 
 // ---------------------------------------------------------------------------
@@ -495,164 +431,6 @@ impl MetalAffineEmbedOps for AffineQuantEmbedding {
 }
 
 // ---------------------------------------------------------------------------
-// MetalLinearLayerOps — metal-only `LinearLayer` quant constructors
-// ---------------------------------------------------------------------------
-
-/// Metal-only forward-time quant constructors on the neutral [`LinearLayer`]
-/// enum. Defined + impl'd here (orphan rule) since `LinearLayer` lives in
-/// `scratchy-layers`; each wraps the corresponding metal payload loader above
-/// (`AffineQuantLinear::load`), which already
-/// `load()` against the neutral [`WeightSource`] seam — so these need not name
-/// `GpuWeights`.
-///
-/// Re-exported so the macro-emitted `crate::__gpu::…`
-/// `LinearLayer::load_affine_quant(...)` path-syntax
-/// calls resolve.
-pub trait MetalLinearLayerOps {
-    fn load_affine_quant(
-        weights: &mut GpuWeights,
-        prefix: &str,
-        group_size: u32,
-        bits: u32,
-        expected_in_features: u32,
-    ) -> Result<Self>
-    where
-        Self: Sized;
-
-    fn load_affine_quant_rows_concat(
-        weights: &mut GpuWeights,
-        prefixes: &[&str],
-        group_size: u32,
-        bits: u32,
-        expected_in_features: u32,
-    ) -> Result<Self>
-    where
-        Self: Sized;
-
-    fn load_affine_dequant_as_dense<W: WeightSource + ?Sized>(
-        weights: &mut W,
-        prefix: &str,
-        group_size: u32,
-        bits: u32,
-    ) -> Result<Self>
-    where
-        Self: Sized;
-
-    fn load_affine_dequant_concat_as_dense<W: WeightSource + ?Sized>(
-        weights: &mut W,
-        prefixes: &[&str],
-        group_size: u32,
-        bits: u32,
-        expected_in_features: u32,
-    ) -> Result<Self>
-    where
-        Self: Sized;
-}
-
-impl MetalLinearLayerOps for LinearLayer {
-    /// Load an MLX-affine int4 quantized linear layer (Metal-only).
-    /// Reads `<prefix>.weight` + `<prefix>.scales` + `<prefix>.biases`
-    /// (and optional `<prefix>.bias`) from the safetensors. Wraps
-    /// `AffineQuantLinear::load`. Forward-time qmv dispatch consumer
-    /// (P3+) — the macro currently emits `load_affine_dequant_as_dense`
-    /// instead, which dequantizes at load time and returns `Dense`.
-    fn load_affine_quant(
-        weights: &mut GpuWeights,
-        prefix: &str,
-        group_size: u32,
-        bits: u32,
-        expected_in_features: u32,
-    ) -> Result<Self> {
-        Ok(Self::AffineQuant(Box::new(AffineQuantLinear::load(
-            weights,
-            prefix,
-            group_size,
-            bits,
-            expected_in_features,
-        )?)))
-    }
-
-    /// Load a fused MLX-affine linear from several prefixes' rows, still packed
-    /// ([`MetalAffineQuantOps::load_rows_concat`]).
-    fn load_affine_quant_rows_concat(
-        weights: &mut GpuWeights,
-        prefixes: &[&str],
-        group_size: u32,
-        bits: u32,
-        expected_in_features: u32,
-    ) -> Result<Self> {
-        Ok(Self::AffineQuant(Box::new(
-            AffineQuantLinear::load_rows_concat(
-                weights,
-                prefixes,
-                group_size,
-                bits,
-                expected_in_features,
-            )?,
-        )))
-    }
-
-    /// MLX-affine int4 → BF16 dequantize-at-load (Metal-only).
-    ///
-    /// CPU-dequantizes `<prefix>.{weight,scales,biases}` via the neutral
-    /// [`affine_dequant_b4`] helper, producing a single `[N, K]` BF16 tensor
-    /// the rest of the forward path consumes as a normal `Dense` linear. This
-    /// is INT4 P2's slow-reference path — kernel-validated against the Metal
-    /// `affine_dequantize` shader in
-    /// `scratchy-target-metal/tests/quantized_dequantize_test.rs`. P3 will
-    /// introduce forward-time qmv dispatch and the macro will switch back to
-    /// [`Self::load_affine_quant`].
-    ///
-    /// The optional fp linear-layer bias (`<prefix>.bias`, absent on Llama-3.2
-    /// / Qwen3-bf16) is loaded as-is into the Dense layer's bias slot.
-    fn load_affine_dequant_as_dense<W: WeightSource + ?Sized>(
-        weights: &mut W,
-        prefix: &str,
-        group_size: u32,
-        bits: u32,
-    ) -> Result<Self> {
-        let weight = affine_dequant_b4(weights, prefix, group_size, bits, DType::BF16)?;
-        let bias_name = format!("{prefix}.bias");
-        let bias = if weights.contains(&bias_name) {
-            Some(weights.take(&bias_name)?)
-        } else {
-            None
-        };
-        Ok(Self::Dense(Linear::new(weight, bias)))
-    }
-
-    /// Fused-concat sibling of [`Self::load_affine_dequant_as_dense`] for
-    /// `gate_up_proj` / `qkv_proj` accessors whose source weights are
-    /// MLX-affine on disk (Metal-only).
-    ///
-    /// mlx-community 4bit repos ship gate_proj / up_proj (and q/k/v_proj) as
-    /// separate affine triples; the forward DSL fuses them into a single
-    /// linear so the metal `FusedGateUpSiluMul` impl can match. We CPU-dequant
-    /// each prefix, byte-concat the resulting `[N, K]` BF16 chunks along dim 0,
-    /// and wrap the fused `[sum(N), K]` weight as Dense. No per-prefix bias is
-    /// supported here — every affine accessor in the int4 P2 coverage matrix
-    /// has bias=false at the fused level (matches the dense
-    /// `load_dense_concat_packed` no-bias case for these same fuses).
-    fn load_affine_dequant_concat_as_dense<W: WeightSource + ?Sized>(
-        weights: &mut W,
-        prefixes: &[&str],
-        group_size: u32,
-        bits: u32,
-        expected_in_features: u32,
-    ) -> Result<Self> {
-        let weight = affine_dequant_b4_concat(
-            weights,
-            prefixes,
-            group_size,
-            bits,
-            DType::BF16,
-            expected_in_features,
-        )?;
-        Ok(Self::Dense(Linear::new(weight, None)))
-    }
-}
-
-// ---------------------------------------------------------------------------
 // MetalEmbeddingOps — metal-only `Embedding` dequant-at-load constructor
 // ---------------------------------------------------------------------------
 
@@ -674,8 +452,7 @@ pub trait MetalEmbeddingOps {
 impl MetalEmbeddingOps for Embedding {
     /// MLX-affine int4 → BF16 dequantize-at-load (Metal-only).
     ///
-    /// Sibling of [`MetalLinearLayerOps::load_affine_dequant_as_dense`] for
-    /// quantized token embeddings. CPU-dequantizes `<prefix>.{weight,scales,
+    /// For quantized token embeddings the model keeps dense. CPU-dequantizes `<prefix>.{weight,scales,
     /// biases}` via the neutral [`affine_dequant_b4`] helper and wraps the
     /// resulting `[vocab_size, hidden_size]` BF16 tensor in an `Embedding`.
     fn load_affine_dequant<W: WeightSource + ?Sized>(
@@ -686,101 +463,5 @@ impl MetalEmbeddingOps for Embedding {
     ) -> Result<Self> {
         let weight = affine_dequant_b4(weights, prefix, group_size, bits, DType::BF16)?;
         Ok(Self::new(weight))
-    }
-}
-
-#[cfg(test)]
-mod alignment_tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    /// CPU-only [`WeightSource`]: `take_cpu` returns pre-staged bytes; the
-    /// device methods are unreachable before the concat alignment check
-    /// fires. `alloc_packed_from_host` returns a sentinel error so the
-    /// matched-width case can prove it got past the check.
-    struct CpuMock {
-        tensors: HashMap<String, (Vec<u8>, Vec<usize>, DType)>,
-    }
-
-    impl WeightSource for CpuMock {
-        fn take(&mut self, name: &str) -> Result<GpuTensor> {
-            anyhow::bail!("mock: take({name}) unreachable in this test")
-        }
-        fn take_keep_dtype(&mut self, name: &str) -> Result<GpuTensor> {
-            anyhow::bail!("mock: take_keep_dtype({name}) unreachable in this test")
-        }
-        fn take_cpu(&mut self, name: &str) -> Result<(Vec<u8>, Vec<usize>, DType)> {
-            self.tensors
-                .get(name)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("mock: missing tensor `{name}`"))
-        }
-        fn take_to_cpu_f32(&mut self, name: &str) -> Result<Vec<f32>> {
-            anyhow::bail!("mock: take_to_cpu_f32({name}) unreachable in this test")
-        }
-        fn contains(&self, name: &str) -> bool {
-            self.tensors.contains_key(name)
-        }
-        fn alloc_packed_from_host(
-            &mut self,
-            _data: &[u8],
-            _shape: &[usize],
-            _dtype: DType,
-        ) -> Result<GpuTensor> {
-            anyhow::bail!("mock alloc reached")
-        }
-    }
-
-    /// A self-consistent bits=4 / group_size=32 affine triple with K=32
-    /// (n=2). Passes `affine_dequant_b4_bytes`' internal shape checks, so
-    /// only the concat alignment check can reject it.
-    fn staged_k32() -> CpuMock {
-        // bits=4 → pack_factor 8; w_shape=[n=2, k/8=4]; scales/biases [n, k/32=1].
-        let n = 2usize;
-        let w_cols = 4usize; // 4 u32 columns → k = 4 * 8 = 32
-        let g_cols = 1usize; // k / group_size = 32 / 32
-        let mut tensors = HashMap::new();
-        tensors.insert(
-            "blk.weight".to_string(),
-            (vec![0u8; n * w_cols * 4], vec![n, w_cols], DType::U32),
-        );
-        tensors.insert(
-            "blk.scales".to_string(),
-            (vec![0u8; n * g_cols * 2], vec![n, g_cols], DType::BF16),
-        );
-        tensors.insert(
-            "blk.biases".to_string(),
-            (vec![0u8; n * g_cols * 2], vec![n, g_cols], DType::BF16),
-        );
-        CpuMock { tensors }
-    }
-
-    #[test]
-    fn concat_rejects_in_features_mismatch() {
-        let mut w = staged_k32();
-        // On-disk K is 32, but the compiled preset expects 64 (e.g. a
-        // checkpoint re-quantized at a different bit-width) → reject.
-        let err = affine_dequant_b4_concat(&mut w, &["blk"], 32, 4, DType::BF16, 64)
-            .expect_err("expected a checkpoint/preset mismatch rejection");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("checkpoint/preset mismatch") && msg.contains("in_features=32"),
-            "unexpected error: {msg}"
-        );
-    }
-
-    #[test]
-    fn concat_accepts_matching_in_features() {
-        let mut w = staged_k32();
-        // On-disk K is 32 and the preset expects 32 → passes the alignment
-        // check and proceeds to the device alloc (the mock's sentinel),
-        // proving a well-matched checkpoint is not falsely rejected.
-        let err = affine_dequant_b4_concat(&mut w, &["blk"], 32, 4, DType::BF16, 32)
-            .expect_err("mock has no device; the alloc sentinel should surface");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("mock alloc reached"),
-            "matching in_features should pass the alignment check; got: {msg}"
-        );
     }
 }

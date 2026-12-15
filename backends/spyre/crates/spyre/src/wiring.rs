@@ -50,27 +50,6 @@ pub use scratchy_triton_splice::{BlockSize, HeadDim, HeadGeometry, KvHeads, Quer
 /// of every [`Wiring::sin_srcs`] entry. The stagers read it; nothing at run time derives it.
 pub type BakedSinTable = SinTable<&'static [RotSign]>;
 
-/// The staged tensor of a linear layer, whatever its quant variant.
-///
-/// ⛔ NOT `LinearLayer::dense_weight()`, WHICH PANICS ON EVERY QUANT VARIANT.
-/// That accessor exists for CUTLASS, which only takes dense bf16. Spyre stages
-/// BYTES and retiles them for the PT array, so a quantized weight is not a
-/// special case here — it is the point (fp8 W8A8 is the bandwidth win). A
-/// `Result` rather than a panic because a variant this stager does not stage
-/// (fp8-block, MLX-affine) is a real "this model cannot be staged" answer, not a
-/// bug to abort on.
-pub fn linear_weight(l: &scratchy_layers::layers::LinearLayer) -> anyhow::Result<GpuTensor> {
-    use scratchy_layers::layers::LinearLayer as L;
-    Ok(match l {
-        L::Dense(x) => x.weight,
-        L::Fp8(x) => x.weight,
-        other => anyhow::bail!(
-            "spyre: linear weight variant {} has no single staged tensor",
-            std::any::type_name_of_val(other)
-        ),
-    })
-}
-
 /// The fp8 code tensor — the 1-byte payload staged verbatim.
 pub fn fp8_weight(l: &scratchy_layers::layers::Fp8AnyLinear) -> GpuTensor {
     use scratchy_layers::layers::Fp8AnyLinear as F;

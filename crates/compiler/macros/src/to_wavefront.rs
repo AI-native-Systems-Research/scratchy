@@ -2531,22 +2531,6 @@ fn affine_gs_bits(fuf: &Fuf, id: u32, index: Option<UnrollIndex>) -> Option<(u32
     None
 }
 
-/// Outcome of resolving the wavefront weight sources to real runtime
-/// locators — the macro-time dump reports this to verify every weight keys
-/// a real `WeightAccessors` match arm (the whole point of macro-emission
-/// increment 2).
-#[derive(Debug, Default, Clone)]
-pub struct ResolutionReport {
-    /// Total `SourceBinding::Weight` sources.
-    pub weights_total: usize,
-    /// How many resolved to a real `WeightLoc` (base found in the decode
-    /// bucket's `weight_slots`).
-    pub weights_resolved: usize,
-    /// Accessor base names that did NOT resolve (sorted, deduped) — each
-    /// fell back to a placeholder locator. Empty ⇒ every weight resolved.
-    pub unresolved: Vec<String>,
-}
-
 /// Compute dump stats for a lowered forward (the drive logs these).
 pub fn stats<E: scratchy_subtile::handoff::EmbedState>(
     fuf: &Fuf,

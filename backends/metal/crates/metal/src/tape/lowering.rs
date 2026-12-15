@@ -114,7 +114,8 @@ impl<'a> RowSources<'a> {
         }
     }
 
-    /// The `slot`-th `kind` source of the row's site (`handoff::accessor_slot`'s rule).
+    /// The `slot`-th `kind` source of the row's site: its ordinal among the site's sources of
+    /// that kind.
     fn of(self, kind: WeightKind, slot: u32) -> Result<SourceIx, LoweringError> {
         let mut same = self.site.iter().filter(|s| s.kind == kind);
         let index = self.index;
@@ -182,7 +183,7 @@ pub fn affine_matmul_reads(
                 site,
                 rotary: None,
             };
-            reads.push((half, index as u32, w.of(WeightKind::Linear, 0)?, *g));
+            reads.push((half, index as u32, w.of(WeightKind::AffineLinear, 0)?, *g));
         }
     }
     Ok(reads)
@@ -372,7 +373,7 @@ fn sample_rows(
         ),
         (Some(a), R::Matmul) => {
             let x = Some(SetAxis::SampledRows(crate::tape::lowered::MScaleAxis::X));
-            let ix = w.of(WeightKind::Linear, 0)?;
+            let ix = w.of(WeightKind::AffineLinear, 0)?;
             let codes = codes_for(
                 p,
                 profile,
@@ -647,14 +648,24 @@ fn qmv_end_weights(
         v.push(source(ix, WeightTensor::Weight, layer, 15));
     }
     if let Some(storage) = g.ends.bias {
-        let which = match storage {
-            BiasStorage::Affine => WeightTensor::AffineLinearBias,
-            BiasStorage::Dense => WeightTensor::Bias,
-        };
+        let (ix, which) = linear_bias(storage, w)?;
         let layer = super::ids::LayerId(g.layer.get() + layer_offset);
-        v.push(source(w.of(WeightKind::Linear, 0)?, which, layer, 16));
+        v.push(source(ix, which, layer, 16));
     }
     Ok(v)
+}
+
+/// The bias a gemm's linear carries, by how it is stored: a dense layer's `.bias` or an
+/// MLX-affine layer's `linear_bias` — on the row's first linear of that kind.
+fn linear_bias(
+    storage: BiasStorage,
+    w: RowSources<'_>,
+) -> Result<(SourceIx, WeightTensor), LoweringError> {
+    let (kind, which) = match storage {
+        BiasStorage::Affine => (WeightKind::AffineLinear, WeightTensor::AffineLinearBias),
+        BiasStorage::Dense => (WeightKind::Linear, WeightTensor::Bias),
+    };
+    Ok((w.of(kind, 0)?, which))
 }
 
 /// The sampled rows' gather and put-back kernels, each with its f16 and bf16 symbols.
@@ -1472,7 +1483,7 @@ fn route_small_m(
     };
     let group_size = group.get();
     // The weight this row's matmul binds — its vote is every reader's (`codes_for`).
-    let ix = w.of(WeightKind::Linear, 0)?;
+    let ix = w.of(WeightKind::AffineLinear, 0)?;
     // The small-M kernels read the codes as stored, signed (offset-8). The bf16 twin
     // (`AffineQmmSmallM`) reads them row-major only: planes codes take the W4A8 tile below.
     let codes = codes_for(p, profile, class, as_stored, ix, 4, k, group);
@@ -1594,7 +1605,7 @@ fn route_small_m(
             ]),
         };
         let mut bindings =
-            affine_qmm_bindings(in_slot, out_slot, layer, w.of(WeightKind::Linear, 0)?);
+            affine_qmm_bindings(in_slot, out_slot, layer, w.of(WeightKind::AffineLinear, 0)?);
         for b in bindings.iter_mut() {
             if matches!(
                 b,
@@ -1668,7 +1679,7 @@ fn route_small_m(
             in_slot,
             out_slot,
             layer,
-            w.of(WeightKind::Linear, 0)?,
+            w.of(WeightKind::AffineLinear, 0)?,
         )),
     };
     Ok(cmds
@@ -3757,7 +3768,7 @@ fn lower_one(
             let (bits_v, gs) = (width_bits.get(), group.get());
             let vl = *vector_limit;
             // The weight this row's matmul binds — its vote is every reader's (`codes_for`).
-            let ix = w.of(WeightKind::Linear, 0)?;
+            let ix = w.of(WeightKind::AffineLinear, 0)?;
 
             // A narrow projection at a bucket of up to 64 rows on the matrix unit's chips runs the
             // row-parallel fast matvec (`narrow_matvec`): its few columns give the wide matvec a
@@ -3774,7 +3785,7 @@ fn lower_one(
                     bucket_m,
                     None,
                     layer,
-                    w.of(WeightKind::Linear, 0)?,
+                    w.of(WeightKind::AffineLinear, 0)?,
                     codes,
                     QmvKernel::Fast,
                     qmv_end_weights(g, w, layer_offset)?,
@@ -3815,7 +3826,7 @@ fn lower_one(
                     bucket_m,
                     None,
                     layer,
-                    w.of(WeightKind::Linear, 0)?,
+                    w.of(WeightKind::AffineLinear, 0)?,
                     codes,
                     pick_qmv_kernel_wide(n_v, k_v, bits_v, bucket_m, wide_ok),
                     qmv_end_weights(g, w, layer_offset)?,
@@ -3953,7 +3964,7 @@ fn lower_one(
                         *in_slot,
                         *out_slot,
                         super::ids::LayerId(*layer + layer_offset),
-                        w.of(WeightKind::Linear, 0)?,
+                        w.of(WeightKind::AffineLinear, 0)?,
                     );
                     for b in bindings.iter_mut() {
                         if matches!(
@@ -4016,7 +4027,7 @@ fn lower_one(
                                 *in_slot,
                                 *out_slot,
                                 super::ids::LayerId(*layer + layer_offset),
-                                w.of(WeightKind::Linear, 0)?,
+                                w.of(WeightKind::AffineLinear, 0)?,
                             )),
                         }
                     }
@@ -4049,7 +4060,7 @@ fn lower_one(
                                 *in_slot,
                                 *out_slot,
                                 super::ids::LayerId(*layer + layer_offset),
-                                w.of(WeightKind::Linear, 0)?,
+                                w.of(WeightKind::AffineLinear, 0)?,
                             )),
                         }
                     }
@@ -4109,7 +4120,7 @@ fn lower_one(
                             bindings: baked(affine_qmm_splitk_bindings(
                                 *in_slot,
                                 super::ids::LayerId(*layer + layer_offset),
-                                w.of(WeightKind::Linear, 0)?,
+                                w.of(WeightKind::AffineLinear, 0)?,
                             )),
                         };
 
@@ -4961,7 +4972,7 @@ fn lower_one(
                 profile,
                 gen_class,
                 as_stored,
-                w.of(WeightKind::Linear, 0)?,
+                w.of(WeightKind::AffineLinear, 0)?,
                 bits,
                 k,
                 g.group_size,
@@ -4988,10 +4999,10 @@ fn lower_one(
                 g.input.get(),
                 g.output.get(),
                 layer,
-                w.of(WeightKind::Linear, 0)?,
+                w.of(WeightKind::AffineLinear, 0)?,
             );
             bindings.extend(qmv_end_weights(g, w, layer_offset)?);
-            let up = affine_weight_bindings(w.of(WeightKind::Linear, 1)?, layer);
+            let up = affine_weight_bindings(w.of(WeightKind::AffineLinear, 1)?, layer);
             bindings.extend(up.map(|b| match b {
                 Binding::Source {
                     ix,
@@ -6106,6 +6117,7 @@ fn lower_one(
         // the step picks which arm — the macro knows the
         // weight's StorageFormat at FUF construction time.
         I::MetalBiasAdd(Slot(in_slot), Slot(out_slot), LayerId(layer), NDim(n), storage) => {
+            let (bias, which) = linear_bias(*storage, w)?;
             LoweredCommand {
                 kernel: KernelId::BiasAdd,
                 library: "elementwise",
@@ -6133,15 +6145,7 @@ fn lower_one(
                         slot: *in_slot,
                         binding_index: 0,
                     },
-                    source(
-                        w.of(WeightKind::Linear, 0)?,
-                        match storage {
-                            BiasStorage::Affine => WeightTensor::AffineLinearBias,
-                            BiasStorage::Dense => WeightTensor::Bias,
-                        },
-                        super::ids::LayerId(*layer + layer_offset),
-                        1,
-                    ),
+                    source(bias, which, super::ids::LayerId(*layer + layer_offset), 1),
                     Binding::ArenaSlot {
                         slot: *out_slot,
                         binding_index: 2,
@@ -6314,7 +6318,10 @@ fn lower_one(
         I::MlaUnabsorbed(f) => {
             let (Slot(q_latent), Slot(q), Slot(attended)) = (f.q_latent, f.q, f.attended);
             let (Slot(latent), Slot(k_pe), mla) = (f.latent, f.k_pe, &f.mla);
-            let (values, keys) = (w.of(WeightKind::Linear, 0)?, w.of(WeightKind::Linear, 1)?);
+            let (values, keys) = (
+                w.of(WeightKind::AffineLinear, 0)?,
+                w.of(WeightKind::AffineLinear, 1)?,
+            );
             let kv_layer = super::ids::LayerId(f.layer.0 + layer_offset);
             // The prefix's log-sum-exps lead the op scratch.
             let lse_at = 0;
@@ -7560,7 +7567,11 @@ fn lower_head_matmul(
 ) -> Result<LoweredCommand, LoweringError> {
     use crate::tape::step::HeadWeight;
     let layer = super::ids::LayerId(hm.layer.0 + layer_offset);
-    let ix = w.of(WeightKind::Linear, 0)?;
+    let kind = match hm.weight {
+        HeadWeight::Affine { .. } => WeightKind::AffineLinear,
+        HeadWeight::Dense => WeightKind::Linear,
+    };
+    let ix = w.of(kind, 0)?;
     let heads = hm.heads.get();
     let n = hm.n.get();
     let n_head = n / heads;
@@ -8042,9 +8053,8 @@ fn scale_dtype_for(p: &ModelFacts) -> ScaleDtype {
 
 /// Bindings shared by every `MetalStep::AffineQmm` lowering's qmv
 /// and qmm_t Standard kernels — both bind buffers 0..4 in the same
-/// order: (packed weight, scales, biases, x in, y out). Worker
-/// resolves the `Affine*` `WeightTensor` arms via
-/// `LinearLayer::AffineQuant` (`worker.rs:1414`).
+/// order: (packed weight, scales, biases, x in, y out), the `Affine*`
+/// [`WeightTensor`]s of a [`SourceRef::AffineLinear`](crate::tape::lowered::SourceRef::AffineLinear).
 fn affine_qmm_bindings(
     in_slot: u32,
     out_slot: u32,
@@ -10271,18 +10281,7 @@ mod tests {
     struct TestParams;
     impl CanonicalParams for TestParams {
         const FACTS: scratchy_ir::model_facts::ModelFacts = TP;
-        const KV_LORA_RANK: usize = 0;
-        const QK_NOPE_HEAD_DIM: usize = 0;
-        const QK_ROPE_HEAD_DIM: usize = 0;
-        const V_HEAD_DIM: usize = 0;
-        const QK_HEAD_DIM: usize = 0;
-        const MLA_ATTN_SCALE: f32 = 0.0;
     }
-    // `WeightAccessors` is a supertrait of `CanonicalParams`; every method
-    // has a default `unreachable!` body, and the lowering-shape tests never
-    // resolve a weight source (resolution is the pool's, at load), so the
-    // empty impl suffices.
-    impl scratchy_ir::WeightAccessors for TestParams {}
 
     /// A Llama layer's KV writer operands: bias-free projections.
     const LLAMA_KV: scratchy_ir::KvOffsets = scratchy_ir::KvOffsets {
@@ -10343,9 +10342,9 @@ mod tests {
         kind(Slot(3), Slot(6), LayerId(layer), pairing)
     }
 
-    /// The weight kinds a metal step binds. `GptOssMoe` last: `src()` numbers a kind's sources
-    /// `10·k + slot` by its index here, so appending keeps every earlier kind's numbers.
-    const KINDS: [WeightKind; 12] = [
+    /// The weight kinds a metal step binds. `src()` numbers a kind's sources `10·k + slot` by its
+    /// index here, so appending keeps every earlier kind's numbers.
+    const KINDS: [WeightKind; 13] = [
         WeightKind::Embedding,
         WeightKind::AffineQuantEmbedding,
         WeightKind::RmsNorm,
@@ -10358,6 +10357,7 @@ mod tests {
         WeightKind::GemmaSwitchGlu,
         WeightKind::GatedDeltaNet,
         WeightKind::GptOssMoe,
+        WeightKind::AffineLinear,
     ];
 
     /// The source every test row's site names as its `slot`-th `kind` weight: `10·k + slot`, so a
@@ -12213,7 +12213,7 @@ mod tests {
                             0,
                             1,
                             crate::tape::ids::LayerId(0),
-                            src(WeightKind::Linear, 0),
+                            src(WeightKind::AffineLinear, 0),
                         )[..],
                 "same weights and slots"
             );
@@ -12651,7 +12651,7 @@ mod tests {
         head.as_stored_sources = vec![
             TEST_SITE
                 .iter()
-                .find(|s| s.kind == WeightKind::Linear)
+                .find(|s| s.kind == WeightKind::AffineLinear)
                 .expect("a linear source")
                 .ix,
         ];
@@ -12825,7 +12825,7 @@ mod tests {
             .m_scaling
             .expect("scales with the sampled rows");
         assert_eq!(ms.set_axis, Some(SetAxis::SampledRows(MScaleAxis::X)));
-        let bindings = affine_qmm_bindings(7, 11, LayerId(3), src(WeightKind::Linear, 0));
+        let bindings = affine_qmm_bindings(7, 11, LayerId(3), src(WeightKind::AffineLinear, 0));
         assert_eq!(qmv.bindings, bindings);
         assert_eq!(tape.splitk_scratch_bytes, 0);
         // qmm_t's tile is 32 rows: a step of 33 sampled rows writes 64 of them.
@@ -13156,14 +13156,14 @@ mod tests {
         ];
         // One weight per projection, as a real layer states them: qkv (k=5120) and the out
         // projection (k=6144) are distinct families, each its own vote — so each row's site
-        // names its own Linear source, where the shared [`TEST_SITE`] would collapse every
+        // names its own affine linear source, where the shared [`TEST_SITE`] would collapse every
         // projection onto one weight read at three contraction widths.
         let rows = plain(&steps);
         let sites: Vec<Vec<RowSource>> = (0..rows.len())
             .map(|row| {
                 let mut site = TEST_SITE.clone();
                 for s in &mut site {
-                    if s.kind == WeightKind::Linear {
+                    if s.kind == WeightKind::AffineLinear {
                         s.ix = SourceIx(10_000 + 10 * row as u32 + s.ix.0 % 10);
                     }
                 }
@@ -13925,8 +13925,8 @@ mod tests {
         // 5 bindings: weight (idx 0), scales (1), biases (2), in (3), out (4).
         assert_eq!(cmd.lowered().bindings.len(), 5);
         // The `layer` baked into the bindings = inst.layer + layer_offset.
-        // The site's first Linear source, at inst.layer + layer_offset.
-        let affine = affine_weight_bindings(src(WeightKind::Linear, 0), LayerId(8));
+        // The site's first affine linear source, at inst.layer + layer_offset.
+        let affine = affine_weight_bindings(src(WeightKind::AffineLinear, 0), LayerId(8));
         assert_eq!(cmd.lowered().bindings[..3], affine);
         match &cmd.lowered().bindings[0] {
             Binding::Source {

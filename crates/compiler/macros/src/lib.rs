@@ -33,7 +33,6 @@ pub mod config;
 pub use config::{Scope, selected_config_paths, total_models_emitted};
 pub mod fuf;
 pub mod handoff;
-pub mod interpreter_codegen;
 // The DSL front end: a `dsl/<arch>.py` carrier → `Ast`.
 pub mod quantization;
 /// The front end, exposed for the `scratchy-forwards` build driver in
@@ -983,12 +982,6 @@ pub fn compile_carrier(
                 &model_workloads(&args.workloads, model),
                 &args.sk_buckets,
             );
-
-            // PD-wavefront macro-emission lives in `codegen::emit_model`
-            // (`dump_wavefront_mega`): the decode bucket's `weight_slots` —
-            // the real weight-locator source — only exists after lowering +
-            // loop compression, which happens inside `emit_model`, not in
-            // this pre-emit drive.
 
             eprintln!(
                 "  scratchy · {variant:<30} · {tiles:>4} tiles · tp={tp:<1}",

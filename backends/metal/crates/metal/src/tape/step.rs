@@ -974,10 +974,8 @@ pub enum StepRow {
     },
 }
 
-/// One weight of a row's site: its kind (the lowering asks for "the `n`th `kind` weight",
-/// [`accessor_slot`]'s rule) and the model source family it binds.
-///
-/// [`accessor_slot`]: scratchy_subtile::handoff::accessor_slot
+/// One weight of a row's site: its kind (the lowering asks for "the `n`th `kind` weight") and
+/// the model source family it binds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowSource {
     pub kind: WeightKind,

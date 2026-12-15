@@ -33,9 +33,8 @@ impl LayerId {
 
 /// Colored arena slot id (the worker's per-shape-class tile arena).
 ///
-/// Distinct from `LayerId` and from raw kernel binding indices. The
-/// post-coloring linear-scan reg allocator (`colored_slot_map()` in
-/// `scratchy-forward-compiler-macro/src/interpreter_codegen.rs`) emits these.
+/// Distinct from `LayerId` and from raw kernel binding indices. The shared
+/// slot colouring emits these.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, serde::Serialize)]
 pub struct ArenaSlotIdx(pub u32);
 

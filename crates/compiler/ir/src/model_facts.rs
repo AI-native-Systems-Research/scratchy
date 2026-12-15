@@ -1137,13 +1137,6 @@ pub mod raw {
             (None, None) => 0,
         }
     }
-    /// `KV_SIZE`: one K or V projection's width, the base class's.
-    pub const fn kv_size(f: ModelFacts) -> usize {
-        match f.0.attention {
-            Some(a) => a.base.kv_width() as usize,
-            None => 0,
-        }
-    }
     /// `INTERMEDIATE_SIZE`.
     pub const fn intermediate_size(f: ModelFacts) -> usize {
         match f.0.intermediate {
@@ -1156,15 +1149,6 @@ pub mod raw {
         match f.0.attention {
             Some(a) => a.scale.get(),
             None => 0.0,
-        }
-    }
-    /// `ATTN_SOFTCAP`.
-    pub const fn attn_softcap(f: ModelFacts) -> f32 {
-        match f.0.attention {
-            Some(Attention {
-                softcap: Some(c), ..
-            }) => c.get(),
-            _ => 0.0,
         }
     }
     /// `SLIDING_WINDOW`: `-1` without sliding layers.
@@ -1200,153 +1184,11 @@ pub mod raw {
             None => None,
         }
     }
-    /// `VISION_NUM_HEADS`.
-    pub const fn vision_num_heads(f: ModelFacts) -> u32 {
-        match f.0.vision {
-            Some(v) => v.heads.get(),
-            None => 0,
-        }
-    }
-    /// `VISION_HEAD_DIM`.
-    pub const fn vision_head_dim(f: ModelFacts) -> u32 {
-        match f.0.vision {
-            Some(v) => v.head_dim.get(),
-            None => 0,
-        }
-    }
-    /// `VISION_Q_SIZE`.
-    pub const fn vision_q_size(f: ModelFacts) -> usize {
-        match f.0.vision {
-            Some(v) => v.q_width(),
-            None => 0,
-        }
-    }
-    /// `VISION_IN_FEATURES`.
-    pub const fn vision_in_features(f: ModelFacts) -> usize {
-        match f.0.vision {
-            Some(v) => v.in_features.get(),
-            None => 0,
-        }
-    }
-    /// `VISION_ROPE_INTERLEAVED`.
-    pub const fn vision_rope_interleaved(f: ModelFacts) -> bool {
-        matches!(
-            f.0.vision,
-            Some(Vision {
-                pairing: VisionRopePairing::Interleaved,
-                ..
-            })
-        )
-    }
-    /// `VISION_ATTN_SCALE`.
-    pub const fn vision_attn_scale(f: ModelFacts) -> f32 {
-        match f.0.vision {
-            Some(v) => v.scale.get(),
-            None => 0.0,
-        }
-    }
-    /// `VISION_PATCH_GRID_SIDE`.
-    pub const fn vision_patch_grid_side(f: ModelFacts) -> u32 {
-        match f.0.vision {
-            Some(Vision {
-                patch_grid_side: Some(s),
-                ..
-            }) => s.get(),
-            _ => 0,
-        }
-    }
-    /// `VISION_POOL_KERNEL`.
-    pub const fn vision_pool_kernel(f: ModelFacts) -> u32 {
-        match f.0.vision {
-            Some(Vision {
-                pool_kernel: Some(k),
-                ..
-            }) => k.get(),
-            _ => 0,
-        }
-    }
     /// `BLOCK_SIZE`: the base class's page, else the default.
     pub const fn block_size(f: ModelFacts) -> u32 {
         match f.0.attention {
             Some(a) => a.base.page.get(),
             None => DEFAULT_KV_PAGE.get(),
-        }
-    }
-    /// `GLOBAL_BLOCK_SIZE`: the global class's page, else the default.
-    pub const fn global_block_size(f: ModelFacts) -> u32 {
-        match f.0.attention {
-            Some(a) => a.global.page.get(),
-            None => DEFAULT_KV_PAGE.get(),
-        }
-    }
-    /// `GDN_NUM_K_HEADS`.
-    pub const fn gdn_num_k_heads(f: ModelFacts) -> u32 {
-        match f.0.gdn {
-            Some(g) => g.k_heads().get(),
-            None => 0,
-        }
-    }
-    /// `GDN_NUM_V_HEADS`.
-    pub const fn gdn_num_v_heads(f: ModelFacts) -> u32 {
-        match f.0.gdn {
-            Some(g) => g.v_heads().get(),
-            None => 0,
-        }
-    }
-    /// `GDN_HEAD_K_DIM`.
-    pub const fn gdn_head_k_dim(f: ModelFacts) -> u32 {
-        match f.0.gdn {
-            Some(g) => g.k_dim().get(),
-            None => 0,
-        }
-    }
-    /// `GDN_HEAD_V_DIM`.
-    pub const fn gdn_head_v_dim(f: ModelFacts) -> u32 {
-        match f.0.gdn {
-            Some(g) => g.v_dim().get(),
-            None => 0,
-        }
-    }
-    /// `GDN_CONV_KERNEL`.
-    pub const fn gdn_conv_kernel(f: ModelFacts) -> u32 {
-        match f.0.gdn {
-            Some(g) => g.conv_kernel().get(),
-            None => 0,
-        }
-    }
-    /// `GDN_CONV_DIM`.
-    pub const fn gdn_conv_dim(f: ModelFacts) -> usize {
-        match f.0.gdn {
-            Some(g) => g.conv_dim().get(),
-            None => 0,
-        }
-    }
-    /// `SPEC_DRAFTS`.
-    pub const fn spec_drafts(f: ModelFacts) -> u32 {
-        match f.0.spec_drafts {
-            Some(d) => d.get(),
-            None => 0,
-        }
-    }
-    /// `DRAFT_CONV_GROUP`.
-    pub const fn draft_conv_group(f: ModelFacts) -> u32 {
-        match f.0.drafter {
-            Some(d) => d.conv_group.get(),
-            None => 0,
-        }
-    }
-    /// `DRAFT_SELECTOR_RANK`.
-    pub const fn draft_selector_rank(f: ModelFacts) -> u32 {
-        match f.0.drafter {
-            Some(d) => d.selector_rank.get(),
-            None => 0,
-        }
-    }
-    /// `DRAFT_MASK_TOKEN`.
-    pub const fn draft_mask_token(f: ModelFacts) -> u32 {
-        match f.0.drafter {
-            Some(d) => d.mask_token.get(),
-            None => 0,
         }
     }
     /// `TARGET_HIDDEN_WIDTH`: a head's target's, else the model's own hidden width.
@@ -1366,60 +1208,12 @@ pub mod raw {
             })
         )
     }
-    /// `DRAFT_CAPTURE_SLOTS`.
-    pub const fn draft_capture_slots(f: ModelFacts) -> u32 {
-        match f.0.capture_slots {
-            Some(s) => s.get(),
-            None => 0,
-        }
-    }
     /// `ROT_DIM`: the base class's, else `HEAD_DIM`.
     pub const fn rot_dim(f: ModelFacts) -> u32 {
         match f.0.attention {
             Some(a) => a.base.rot_dim.get(),
             None => head_dim(f),
         }
-    }
-    /// `GLOBAL_HEAD_DIM`: the global class's, else `HEAD_DIM`.
-    pub const fn global_head_dim(f: ModelFacts) -> u32 {
-        match f.0.attention {
-            Some(a) => a.global.head_dim.get(),
-            None => head_dim(f),
-        }
-    }
-    /// `NUM_GLOBAL_KV_HEADS`: the global class's.
-    pub const fn num_global_kv_heads(f: ModelFacts) -> u32 {
-        match f.0.attention {
-            Some(a) => a.global.kv_heads.get(),
-            None => 0,
-        }
-    }
-    /// `GLOBAL_ROT_DIM`: the global class's, else `GLOBAL_HEAD_DIM`.
-    pub const fn global_rot_dim(f: ModelFacts) -> u32 {
-        match f.0.attention {
-            Some(a) => a.global.rot_dim.get(),
-            None => global_head_dim(f),
-        }
-    }
-    /// `GLOBAL_Q_SIZE`: the global class's query width, else `Q_SIZE`.
-    pub const fn global_q_size(f: ModelFacts) -> usize {
-        match f.0.attention {
-            Some(a) => a.global.q_width() as usize,
-            None => q_size(f),
-        }
-    }
-    /// `ROPE_PROPORTIONAL`.
-    pub const fn rope_proportional(f: ModelFacts) -> bool {
-        matches!(
-            f.0.attention,
-            Some(Attention {
-                rope: Some(Rope {
-                    pairing: RopePairing::Proportional,
-                    ..
-                }),
-                ..
-            })
-        )
     }
     /// `ROPE_ON_READ`.
     pub const fn rope_on_read(f: ModelFacts) -> bool {
@@ -1437,13 +1231,6 @@ pub mod raw {
     /// `HIDDEN_SIZE`.
     pub const fn hidden_size(f: ModelFacts) -> usize {
         f.0.hidden.get()
-    }
-    /// `VOCAB_SIZE`.
-    pub const fn vocab_size(f: ModelFacts) -> usize {
-        match f.0.vocab {
-            Some(v) => v.get(),
-            None => 0,
-        }
     }
 }
 

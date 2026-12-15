@@ -103,7 +103,7 @@ impl TargetEmitter for Spyre {
                 tp_rank: u8,
             ) -> ::anyhow::Result<Weights> {
                 use crate::__gpu::layers::{
-                    LinearLayerOps as _, EmbeddingOps as _, RmsNormOps as _, LayerNormOps as _,
+                    LinearOps as _, EmbeddingOps as _, RmsNormOps as _, LayerNormOps as _,
                     GatedDeltaNetOps as _,
                 };
                 use crate::__gpu::layers_quant::{

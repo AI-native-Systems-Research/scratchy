@@ -47,13 +47,13 @@ pub fn eval_shape_with(shape: &Shape, bounds: &BTreeMap<String, u64>) -> Option<
 /// One field of the emitted `Weights` struct, as derived from the
 /// shared tape's weight bindings (`weight_bindings::from_tape`). A
 /// fused accessor (e.g. `mlp_gate_up_0` returning one packed
-/// `LinearLayer`) lists every DSL weight it stands in for.
+/// `Linear`) lists every DSL weight it stands in for.
 #[derive(Clone)]
 pub struct WeightAccessor {
     /// Accessor (field) name.
     pub name: syn::Ident,
     /// Return type, as emitted Rust tokens (e.g.
-    /// `crate::__gpu::layers::LinearLayer`).
+    /// `crate::__gpu::layers::Linear`).
     pub rust_type: TokenStream,
     /// The kind of weight it holds: what its typed handle wraps.
     pub kind: WeightKind,

@@ -4,12 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Backend-neutral universal interpreter instruction set for scratchy: the closed `Instruction` enum + the per-arch `WeightAccessors` dispatch trait. No backend — names only the neutral tensor/layer type defs the accessors return."
+description = "Backend-neutral facts scratchy's compiled models and their targets share: the per-canonical `CanonicalParams`, the typed model facts, the KV operand offsets and the KV codecs."
 
 [dependencies]
 scratchy-tensors = { workspace = true }
 # The tensor-parallel world, as the type a rank's share of the attention is taken for.
 scratchy-tp-world = { workspace = true }
 scratchy-layers = { workspace = true }
-scratchy-quantizations = { workspace = true }   # AffineQuantEmbedding in WeightAccessors::affine_quant_embedding_at
 scratchy-state-decoder-gdn = { workspace = true }

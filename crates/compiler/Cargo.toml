@@ -24,8 +24,7 @@ probe = ["dep:hf-hub-downloader", "dep:clap", "dep:ureq", "dep:scratchy-tls"]
 [dependencies]
 # Backend-neutral tensor core.
 scratchy-tensors = { workspace = true }
-# The cfg-free `Instruction` enum + `WeightAccessors` trait live here so
-# the forward pipeline and every target share one neutral definition.
+# The neutral `CanonicalParams`, model facts and KV codecs every target shares.
 scratchy-ir = { workspace = true }
 # `LayerKvGeometry`: a compiled model states each layer's KV geometry (`kv_layer_geometry`) in the
 # type the KV pool layout and the scheduler take.

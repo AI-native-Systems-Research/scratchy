@@ -20,28 +20,26 @@ pub use scratchy_layers::layers::*;
 // Quant layer types the metal macro arm names.
 pub use scratchy_quantizations::layers_quant::{AffineQuantEmbedding, AffineQuantLinear};
 // Metal quant load Ops (the macro imports these from `crate::__gpu::layers::…`).
-pub use crate::layers_quant::{
-    MetalAffineEmbedOps, MetalAffineQuantOps, MetalEmbeddingOps, MetalLinearLayerOps,
-};
+pub use crate::layers_quant::{MetalAffineEmbedOps, MetalAffineQuantOps, MetalEmbeddingOps};
 
-/// Metal dense-load surface for [`LinearLayer`]. Neutral loads delegate to the
+/// Metal dense-load surface for [`Linear`]. Neutral loads delegate to the
 /// shared `scratchy_layers::layers` fns; `load_dense_concat_packed` uses the
 /// metal direct-write pack — pre-allocate the destination `MTLBuffer` and
 /// stream each source tensor's bytes straight in, eliding the mmap → heap Vec →
 /// buffer double memcpy (the dominant chunk of metal init engine time).
-pub trait LinearLayerOps: Sized {
+pub trait LinearOps: Sized {
     fn load_dense(weights: &mut GpuWeights, prefix: &str) -> Result<Self>;
     fn load_raw(weights: &mut GpuWeights, key: &str) -> Result<Self>;
     fn load_dense_concat_packed(weights: &mut GpuWeights, prefixes: &[&str]) -> Result<Self>;
 }
 
-impl LinearLayerOps for LinearLayer {
+impl LinearOps for Linear {
     fn load_dense(weights: &mut GpuWeights, prefix: &str) -> Result<Self> {
-        scratchy_layers::layers::linear_layer_load_dense(weights, prefix)
+        scratchy_layers::layers::linear_load(weights, prefix)
     }
 
     fn load_raw(weights: &mut GpuWeights, key: &str) -> Result<Self> {
-        scratchy_layers::layers::linear_layer_load_raw(weights, key)
+        scratchy_layers::layers::linear_load_raw(weights, key)
     }
 
     fn load_dense_concat_packed(weights: &mut GpuWeights, prefixes: &[&str]) -> Result<Self> {
@@ -71,7 +69,7 @@ impl LinearLayerOps for LinearLayer {
         );
         let packed_weight = unsafe { GpuTensor::new(dst, &[total_out, hidden], dtype) };
         let packed_bias = scratchy_layers::layers::concat_packed_bias(weights, prefixes, dtype)?;
-        Ok(LinearLayer::Dense(Linear::new(packed_weight, packed_bias)))
+        Ok(Linear::new(packed_weight, packed_bias))
     }
 }
 

@@ -46,9 +46,8 @@ use scratchy_ir::CanonicalParams;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-/// Byte size of arena slot `i`. The macro's `colored_slot_map()`
-/// computes this from the FUF's per-slot shape × dtype × max bucket;
-/// for the Phase 5.C smoke test the test sets it explicitly.
+/// Byte size of each arena slot, by slot: the shared slot colouring's per-colour shape × dtype at
+/// the bucket's rows.
 pub type ArenaLayout = Vec<u64>;
 
 /// An activation buffer a worker binds by address: allocated in full, or placement-sparse and mapped
@@ -1290,9 +1289,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         // MTL4 compute encoders do NOT auto-serialize successive
         // dispatches the way MTL3's default-Serial encoder does;
         // the per-sub-dispatch `barrier_before` flag was computed
-        // at macro time by `scratchy-forward-compiler-macro::interpreter_codegen
-        // ::lower_bucket` from the FUF dataflow + `Implementation::
-        // kv_layer_io`. Runtime does zero analysis — just emits a
+        // at macro time from the tape's dataflow. Runtime does zero analysis — just emits a
         // `Dispatch→Dispatch` barrier wherever the flag fires.
         // Flat dispatch index across all steps. Counts EVERY dispatch
         // slot (including range-filtered and gate-skipped ones) so it
@@ -2086,7 +2083,7 @@ mod tests {
     use crate::specialized_pipeline_cache::{ConstantValue, SpecializedPipelineCache};
     use crate::tape::constants::TapeVariant;
     use scratchy_ir::CanonicalParams;
-    use scratchy_layers::{Linear, LinearLayer, RmsNorm};
+    use scratchy_layers::{Linear, RmsNorm};
     use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
     use std::sync::Arc;
 
@@ -2347,7 +2344,7 @@ mod tests {
     /// role of the per-canonical `Weights` struct the macro emits.
     struct TestWeights {
         rmsnorm_layer: RmsNorm,
-        linear_layer: LinearLayer,
+        linear_layer: Linear,
     }
     impl CanonicalParams for TestWeights {
         const FACTS: scratchy_ir::model_facts::ModelFacts = crate::tape::facts::llama_like(
@@ -2363,17 +2360,9 @@ mod tests {
             // bf16 dispatch GEMM routing has its own coverage in the e2e tests.
             scratchy_ir::model_facts::ActDtype::F16,
         );
-        const KV_LORA_RANK: usize = 0;
-        const QK_NOPE_HEAD_DIM: usize = 0;
-        const QK_ROPE_HEAD_DIM: usize = 0;
-        const V_HEAD_DIM: usize = 0;
-        const QK_HEAD_DIM: usize = 0;
-        const MLA_ATTN_SCALE: f32 = 0.0;
     }
 
-    // `WeightAccessors` is a supertrait of `CanonicalParams` (every method defaults). The
-    // synthetic tapes below bind two model sources: the RmsNorm (0) and the LinearLayer (1).
-    impl scratchy_ir::WeightAccessors for TestWeights {}
+    // The synthetic tapes below bind two model sources: the RmsNorm (0) and the Linear (1).
     const RMSNORM: SourceIx = SourceIx(0);
     const LINEAR: SourceIx = SourceIx(1);
     impl ModelSources for TestWeights {
@@ -2416,7 +2405,7 @@ mod tests {
         let rmsnorm_tensor =
             unsafe { GpuTensor::new(rmsnorm_ptr, &[TestWeights::Q_SIZE], DType::F16) };
 
-        // LinearLayer weight: [Q_SIZE, Q_SIZE] f16 = ~8 MB. Sized to
+        // Linear weight: [Q_SIZE, Q_SIZE] f16 = ~8 MB. Sized to
         // the largest TinyLlama-class projection so the dense-GEMM dim
         // checks pass.
         let linear_bytes = vec![0u8; TestWeights::Q_SIZE * TestWeights::Q_SIZE * 2];
@@ -2435,7 +2424,7 @@ mod tests {
 
         let weights = Arc::new(TestWeights {
             rmsnorm_layer: RmsNorm::new(rmsnorm_tensor, 1e-5),
-            linear_layer: LinearLayer::Dense(Linear::new(linear_tensor, None)),
+            linear_layer: Linear::new(linear_tensor, None),
         });
         (weights, Arc::new(allocator))
     }
@@ -2671,10 +2660,6 @@ mod tests {
             backbone_slot,
             arena_bytes: &[],
             logits_row_bytes: 0,
-            backbone: &[],
-            lm_head: &[],
-            backbone_barriers: &[],
-            lm_head_barriers: &[],
             tapes: &[],
             kernels: &[],
             plays_result: true,
@@ -3022,7 +3007,7 @@ mod tests {
     }
 
     /// A dense GEMM at bucket=`bucket_m` projecting `[bucket_m, k]` × `[n, k]^T` → `[bucket_m, n]`,
-    /// over arena slots `(0, 1)` for (out, in) and a `LinearLayer` weight, as the lowering pass
+    /// over arena slots `(0, 1)` for (out, in) and a `Linear` weight, as the lowering pass
     /// builds one.
     fn build_gemm_command(bucket_m: u32, n: u32, k: u32) -> TapeCommand {
         use crate::interpreter::metal::lowered::{Activation, Gemm, GemmDims, GemmWeight};

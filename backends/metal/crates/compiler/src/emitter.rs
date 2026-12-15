@@ -107,7 +107,7 @@ impl TargetEmitter for Metal {
         quote! {
             /// The `stream` is `()` and unused; the body shares the canonical's `lets`
             /// and `field_shorthand` — `LinearConcat` arms route
-            /// through `LinearLayer::load_dense_concat_packed`. The
+            /// through `Linear::load_dense_concat_packed`. The
             /// RoPE tables are not built here but with the pool
             /// (`build_rope_tables`), once the KV cache is sized.
             #[allow(clippy::too_many_lines, unused_variables)]
@@ -118,13 +118,13 @@ impl TargetEmitter for Metal {
                 tp_rank: u8,
             ) -> ::anyhow::Result<Weights> {
                 // Bring the relocated `load*` extension traits into scope so
-                // the path-syntax `LinearLayer::load_dense(...)`,
+                // the path-syntax `Linear::load_dense(...)`,
                 // `RmsNorm::load(...)`, `Embedding::load(...)`,
                 // `AffineQuantEmbedding::load(...)`, … calls the body
                 // emits below resolve.
                 use crate::__gpu::layers::{
-                    LinearLayerOps as _, EmbeddingOps as _, RmsNormOps as _, LayerNormOps as _,
-                    GatedDeltaNetOps as _, MetalAffineEmbedOps as _, MetalLinearLayerOps as _,
+                    LinearOps as _, EmbeddingOps as _, RmsNormOps as _, LayerNormOps as _,
+                    GatedDeltaNetOps as _, MetalAffineEmbedOps as _, MetalAffineQuantOps as _,
                 };
                 use crate::__gpu::layers_moe::{
                     FusedMoEOps as _, SharedFusedMoEOps as _, DeepSeekV2MoEOps as _,

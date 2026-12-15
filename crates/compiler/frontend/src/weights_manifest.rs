@@ -43,7 +43,7 @@ pub struct WeightsManifest {
     /// the DSL reads as ONE projection whose rows are several on-disk projections' rows, in the
     /// listed order (Splash's fused QKV: `self_attn.qkv_proj` ← q, k, v). Each part must itself
     /// appear in `entries`. An MLX-affine one loads still packed
-    /// (`LinearLayer::load_affine_quant_rows_concat`).
+    /// (`AffineQuantLinear::load_rows_concat`).
     pub packed_concats: BTreeMap<String, Vec<String>>,
     /// Optional `__pad_to_mult8__` top-level key — list of weights to
     /// zero-pad on a specified axis to the next multiple of 8 at CPU
@@ -57,16 +57,16 @@ pub struct WeightsManifest {
     /// and zero-row contractions are zero on the weight side).
     pub pad_to_mult8: Vec<PadHint>,
     /// Per-entry kind override. Absent ⇒ default
-    /// [`ManifestEntryKind::LinearLayer`] (the standard PyTorch
+    /// [`ManifestEntryKind::Linear`] (the standard PyTorch
     /// `nn.Linear` convention with `<prefix>.weight` / optional
     /// `<prefix>.bias` on disk). Present ⇒ the codegen routes
-    /// the matching `LinearLayer` accessor to the alternate loader.
+    /// the matching linear accessor to the alternate loader.
     /// See [`ManifestEntryKind`] for the variants.
     pub kinds: BTreeMap<String, ManifestEntryKind>,
 }
 
 /// Per-entry storage convention. The default
-/// ([`ManifestEntryKind::LinearLayer`]) is the standard PyTorch
+/// ([`ManifestEntryKind::Linear`]) is the standard PyTorch
 /// `nn.Linear` layout — the macro reads `<prefix>.weight` and
 /// optional `<prefix>.bias` off disk. [`ManifestEntryKind::RawLinear`]
 /// names an `nn.Parameter` weight (e.g. Gemma3's
@@ -78,7 +78,7 @@ pub enum ManifestEntryKind {
     /// PyTorch `nn.Linear` convention: `<prefix>.weight` (+ optional
     /// `<prefix>.bias`).
     #[default]
-    LinearLayer,
+    Linear,
     /// PyTorch `nn.Parameter` convention: the on-disk key is
     /// `<prefix>` verbatim with no `.weight` suffix; no bias.
     RawLinear,
@@ -107,7 +107,7 @@ impl WeightsManifest {
 
     /// Storage convention for a weight path. Returns the manifest's
     /// declared `kind` if present; otherwise falls back to the
-    /// default ([`ManifestEntryKind::LinearLayer`]).
+    /// default ([`ManifestEntryKind::Linear`]).
     pub fn kind<S: AsRef<str>>(&self, path_segments: &[S]) -> ManifestEntryKind {
         let dotted: Vec<&str> = path_segments.iter().map(|s| s.as_ref()).collect();
         self.kinds
@@ -352,7 +352,7 @@ pub fn load_file(path: &Path) -> Result<WeightsManifest, ManifestError> {
 
 /// Parse one weight entry value. Two accepted shapes:
 ///   - Array of dim strings (`["hidden_size", "num_heads * head_dim"]`)
-///     — the legacy default; entry kind defaults to `LinearLayer`.
+///     — the legacy default; entry kind defaults to `Linear`.
 ///   - Object `{ "shape": [...], "kind": "raw_linear" }` — opt-in
 ///     storage convention override. Today the only non-default
 ///     kind is `raw_linear` (Gemma3 MM projector's
@@ -523,7 +523,7 @@ mod tests {
         // `{ "shape": [...], "kind": "raw_linear" }` parses cleanly,
         // populates `entries` with the shape AND `kinds` with the
         // override. Array-form entries leave `kinds` absent (default
-        // is `LinearLayer`, exposed via `WeightsManifest::kind`).
+        // is `Linear`, exposed via `WeightsManifest::kind`).
         let tmp = std::env::temp_dir().join("scratchy_raw_linear_manifest_test");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
@@ -548,15 +548,9 @@ mod tests {
             m.kind(&["mm", "mm_input_projection_weight"]),
             ManifestEntryKind::RawLinear
         );
-        assert_eq!(
-            m.kind(&["self_attn", "q_proj"]),
-            ManifestEntryKind::LinearLayer
-        );
+        assert_eq!(m.kind(&["self_attn", "q_proj"]), ManifestEntryKind::Linear);
         // Absent path → default kind.
-        assert_eq!(
-            m.kind(&["does", "not", "exist"]),
-            ManifestEntryKind::LinearLayer
-        );
+        assert_eq!(m.kind(&["does", "not", "exist"]), ManifestEntryKind::Linear);
     }
 
     #[test]

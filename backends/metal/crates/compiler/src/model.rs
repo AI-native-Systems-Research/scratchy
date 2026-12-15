@@ -9,12 +9,11 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use scratchy_forward_compiler_frontend::classified::{OpKind, Program, UnrollIndex, WeightId};
 use scratchy_forward_compiler_macro::codegen::{
-    BackboneLayout, CanonicalLowered, DFLASH2_BLOCK_LANES, KvCacheLayers, backbone_layout,
-    bound_marker, bounds_for_wp, bucket_static_ident, dim_type, emit_weight_accessors_impl,
-    fuf_reads_target_hidden, fuf_uses_rotary, last_non_splice_node, lent_weight_prefix,
+    BackboneLayout, DFLASH2_BLOCK_LANES, KvCacheLayers, backbone_layout, bound_marker,
+    bounds_for_wp, bucket_static_ident, dim_type, fuf_reads_target_hidden, fuf_uses_rotary,
+    last_non_splice_node, lent_weight_prefix,
 };
 use scratchy_forward_compiler_macro::fuf::TileId;
-use scratchy_forward_compiler_macro::interpreter_codegen::emit_bucket_static_slice;
 use scratchy_forward_compiler_macro::target::{ModelCx, ModelEmission};
 use scratchy_forward_compiler_macro::weight_vocab::WeightAccessor;
 use scratchy_forward_compiler_macro::workload::WorkloadPoint;
@@ -523,7 +522,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     let mut canonical_lowered: BTreeMap<
         WorkloadPoint,
         (
-            CanonicalLowered,
             /* num_slots */ u32,
             /* backbone_slot */ u32,
             /* terminal_slot */ u32,
@@ -555,81 +553,12 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         canonical_lowered.insert(
             *wp,
             (
-                CanonicalLowered {
-                    backbone: scratchy_forward_compiler_macro::interpreter_codegen::LoweredBucket {
-                        instances: Vec::new(),
-                        weight_slots: Vec::new(),
-                        barriers: Vec::new(),
-                    },
-                    lm_head: scratchy_forward_compiler_macro::interpreter_codegen::LoweredBucket {
-                        instances: Vec::new(),
-                        weight_slots: Vec::new(),
-                        barriers: Vec::new(),
-                    },
-                },
                 0,
                 0,
                 0,
                 scratchy_forward_compiler_macro::weight_vocab::SlotMap::new(),
             ),
         );
-    }
-
-    // Per-canonical CanonicalParams impl + Instruction type alias.
-    // The alias keeps every static-slice row short instead of
-    // repeating `::scratchy_forward_compiler::Instruction::<Weights>::Variant(…)`.
-    // One value, two consumers: the impl's `FACTS` (serialized) and the metal bake — the
-    // `model_facts` hoisted above the bridge calls, computed once for both.
-    // Per-canonical: alias the generic `Instruction<Weights>` for
-    // the slice element type AND glob-import the variant
-    // constructors so each static-slice row reads `Embed(...)` /
-    // `RmsNorm(...)` instead of
-    // `::scratchy_forward_compiler::Instruction::<Weights>::Embed(...)`.
-    // The `__I` alias and the variant glob-import are backend-agnostic
-    // — `Instruction<W>` is defined in `scratchy-forward-compiler` without a
-    // backend gate. The per-tape_index static slices reference both, so
-    // they compile under every backend feature.
-    let instruction_alias = quote! {
-        #[allow(non_camel_case_types, dead_code)]
-        type __I = ::scratchy_forward_compiler::Instruction;
-        use ::scratchy_forward_compiler::Instruction::*;
-    };
-
-    // Static slices: BACKBONE_M_<wp> + LM_HEAD_M_<wp> per CANONICAL
-    // tape_index only. Non-canonical buckets share their canonical
-    // sibling's slices via the FORWARD_TABLE entries below.
-    let mut static_slices: Vec<TokenStream> = Vec::new();
-    for (i, wp) in bucket_points.iter().enumerate() {
-        if bucket_canonical[i] != *wp {
-            continue;
-        }
-        let (lowered, _, _, _, _) = &canonical_lowered[wp];
-        let backbone_static_ident = bucket_static_ident("BACKBONE_M", *wp);
-        let lm_head_static_ident = bucket_static_ident("LM_HEAD_M", *wp);
-        static_slices.push(emit_bucket_static_slice(
-            &backbone_static_ident,
-            &lowered.backbone.instances,
-        ));
-        static_slices.push(emit_bucket_static_slice(
-            &lm_head_static_ident,
-            &lowered.lm_head.instances,
-        ));
-        // MTL4 barrier flags, computed at FUF/SlotMap level
-        // (one bool per `OpInstance`). Length
-        // tracks the corresponding instructions static. Runtime
-        // consumes via `MetalBucketSpec.{backbone,lm_head}_barriers`.
-        {
-            let bb_barriers_ident = bucket_static_ident("BACKBONE_BARRIERS_M", *wp);
-            let lh_barriers_ident = bucket_static_ident("LM_HEAD_BARRIERS_M", *wp);
-            static_slices.push(crate::static_tape::emit_bucket_barriers_static(
-                &bb_barriers_ident,
-                &lowered.backbone.barriers,
-            ));
-            static_slices.push(crate::static_tape::emit_bucket_barriers_static(
-                &lh_barriers_ident,
-                &lowered.lm_head.barriers,
-            ));
-        }
     }
 
     // `sk_axis_active`: true when the model declared `sk_buckets`;
@@ -669,27 +598,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         .enumerate()
         .map(|(i, &m)| (m, i))
         .collect();
-    // Bucket-id assignment for the per-arch `WeightAccessors` impl:
-    // canonical_lowered.iter() ordering pairs each canonical with
-    // tape_index ids `(2*ci, 2*ci+1)` for backbone and lm_head. This
-    // mapping must match the iteration order in
-    // `emit_weight_accessors_impl` so the match-arm keys line up.
-    let canonical_to_bucket_id: HashMap<_, u32> = canonical_lowered
-        .iter()
-        .enumerate()
-        .map(|(ci, (wp, _))| (*wp, (ci as u32) * 2))
-        .collect();
-
-    // PD-wavefront macro-emission (env-gated, diagnostic + the const builder).
-    // HERE — not in the pre-emit drive — because the decode bucket's
-    // `weight_slots` (the real weight-locator source) only exists post-lowering
-    // + post-loop-compression, and the `(bucket, op_idx, slot)` triples must
-    // match the very match table `emit_weight_accessors_impl` builds from this
-    // same `canonical_lowered`.
-    // Wavefront-emitting builds only — a bundle target lowers the decode to a
-    // single fused bundle. Plain metal dispatches per-op and skips
-    // this; the expensive lowering + its hard panic on un-lowerable models
-    // must not run for them.
 
     // THE METAL FRONT END. Each decode canonical is lowered from the SHARED subtile tape by
     // `crate::canonical::lower_canonical` — metal's orchestration lives in
@@ -723,7 +631,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // embedding table, so its family's codes vote the way every reader of it reads them
     // (`MetalStepFacts::head_weight` → `MetalStepTape::as_stored_sources`).
     let head_weight = scratchy_forward_compiler_macro::codegen::head_weight(fuf, program);
-    for (canonical, (_, ns_field, bb_slot_field, term_field, slots_dec)) in
+    for (canonical, (ns_field, bb_slot_field, term_field, slots_dec)) in
         canonical_lowered.iter_mut()
     {
         use crate::canonical as mc3;
@@ -883,11 +791,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         .unwrap_or_else(|e| panic!("[weight-bindings] {stem}: {e}"));
         tape_accessors_for_struct = Some(synth.accessors);
     }
-    // The `(bucket, op_idx, slot)` accessor table. No stream records a slot, so it is the
-    // trait's defaults; on metal the model's tensors resolve through the source manifest's
-    // resolver instead.
-    let weight_accessors_impl =
-        emit_weight_accessors_impl(&canonical_lowered, model.source_stem.as_str());
     let dims = model_dims(tape_accessors_for_struct.as_deref());
     let resolver = metal_sources
         .resolver(&|base| {
@@ -897,14 +800,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             })
         })
         .unwrap_or_else(|e| panic!("[metal sources] {}: {e:?}", model.source_stem));
-    let weight_accessors_impl = {
-        let resolver = &resolver.tokens;
-        quote! {
-            #weight_accessors_impl
-            #[cfg(scratchy_target = "metal")]
-            #resolver
-        }
-    };
+    let resolver_tokens = &resolver.tokens;
     // The Weights struct is emitted from the TAPE's accessor set.
     // Re-emitted HERE because the tape accessors only exist after the
     // front-end swap has lowered the canonical.
@@ -914,26 +810,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     };
 
     let mut bucket_table_entries: Vec<TokenStream> = Vec::new();
-    for (i, wp) in bucket_points.iter().enumerate() {
-        let canonical = bucket_canonical[i];
-        let bb_static = bucket_static_ident("BACKBONE_M", canonical);
-        let lm_static = bucket_static_ident("LM_HEAD_M", canonical);
-        let bb_bucket_id = *canonical_to_bucket_id
-            .get(&canonical)
-            .expect("canonical_to_bucket_id missing entry for canonical workload point");
-        let bb_bucket_lit = proc_macro2::Literal::u32_unsuffixed(bb_bucket_id);
-        let lm_bucket_lit = proc_macro2::Literal::u32_unsuffixed(bb_bucket_id + 1);
-        // Per-tape_index slot metadata. The colored slot map is built
-        // per workload point (the solver may pick Impls that need
-        // different intermediate-tile counts per tape_index — e.g.
-        // CutlassGemmAdd fuses the residual into the GEMM at
-        // prefill, freeing a slot vs the decode-tape_index's separate
-        // Add). The non-canonical buckets share their canonical's
-        // slot metadata since they share its static slices.
-        let (_, num_slots_b, backbone_slot_b, terminal_slot_b, _) = &canonical_lowered[&canonical];
-        let num_slots_lit = proc_macro2::Literal::u32_unsuffixed(*num_slots_b);
-        let backbone_slot_lit = proc_macro2::Literal::u32_unsuffixed(*backbone_slot_b);
-        let terminal_slot_lit = proc_macro2::Literal::u32_unsuffixed(*terminal_slot_b);
+    for wp in &bucket_points {
         let m_idx = m_idx_of[&wp.num_tokens];
         let m_min = if wp.num_tokens == 1 {
             1
@@ -983,24 +860,16 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             quote! { #v }
         };
         bucket_table_entries.push(quote! {
-            __B(
-                #m_min_lit, #m_max_lit, #sk_min_lit, #sk_max_lit,
-                #bb_static, #lm_static,
-                #num_slots_lit, #backbone_slot_lit, #terminal_slot_lit,
-                #bb_bucket_lit, #lm_bucket_lit,
-            ),
+            __B { m_min: #m_min_lit, m_max_excl: #m_max_lit, sk_min: #sk_min_lit, sk_max_excl: #sk_max_lit },
         });
     }
 
-    // FORWARD_TABLE — one row per tape_index. `__B` aliases the
-    // `BucketEntry` tuple-struct constructor so each row stays on a
-    // single line in expanded source. `scr model info`'s per-variant
-    // `dump()` walks it; metal's pool uses `METAL_BUCKETS` for the
-    // forward and ignores the runtime fields here.
+    // FORWARD_TABLE — one row per bucket: the `num_tokens` and `seqlen_k` bounds it serves, which
+    // `scr model info`'s per-variant `dump()` prints.
     let forward_table = quote! {
         #[cfg(scratchy_target = "metal")]
-        static FORWARD_TABLE: &[::scratchy_forward_compiler::BucketEntry<__I>] = {
-            use ::scratchy_forward_compiler::BucketEntry as __B;
+        static FORWARD_TABLE: &[::scratchy_forward_compiler::BucketDump] = {
+            use ::scratchy_forward_compiler::BucketDump as __B;
             &[
                 #(#bucket_table_entries)*
             ]
@@ -1016,13 +885,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // that `m` if the model elided the sk=0 entry. TinyLlama-class
     // models have no sk axis, so this is a 1:1 enumeration of
     // `num_tokens_points`.
-    //
-    // Each row's `backbone` / `lm_head` ride on the per-canonical
-    // static slices the cuda emission already produced — under both
-    // backends the slices are unconditionally emitted (the
-    // `instruction_alias` and `Weights` definitions are now
-    // mutually-exclusive cfg-gated, but the slice statics
-    // themselves are backend-agnostic).
     let mut metal_bucket_entries: Vec<TokenStream> = Vec::new();
     // Each row of `METAL_BUCKETS` as its bucket type, in row order: its rows, band and arena
     // (`baked_buckets!`).
@@ -1122,11 +984,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             .position(|w| *w == wp)
             .expect("wp came from bucket_points");
         let canonical = bucket_canonical[i];
-        let bb_static = bucket_static_ident("BACKBONE_M", canonical);
-        let lm_static = bucket_static_ident("LM_HEAD_M", canonical);
-        let bb_barriers_static = bucket_static_ident("BACKBONE_BARRIERS_M", canonical);
-        let lh_barriers_static = bucket_static_ident("LM_HEAD_BARRIERS_M", canonical);
-        let (_, num_slots_b, backbone_slot_b, terminal_slot_b, slots_b) =
+        let (num_slots_b, backbone_slot_b, terminal_slot_b, slots_b) =
             &canonical_lowered[&canonical];
         let bucket_m_lit = proc_macro2::Literal::u32_unsuffixed(m as u32);
 
@@ -1250,8 +1108,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 (arena, colours),
             )
         };
-        // The narrow band's facts: the shared tuple the metal front-end swap wrote (which the
-        // FORWARD_TABLE row reads too).
+        // The narrow band's facts: the shared tuple the metal front-end swap wrote.
         let narrow = band_facts(*num_slots_b, *terminal_slot_b, *backbone_slot_b, slots_b);
         // The wide band's: its own canonical's when the bands fold differently at this bucket,
         // the narrow's twin when they fold the same (no routing ops, or the fold refused) —
@@ -1394,10 +1251,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     backbone_slot: #backbone_slot_lit,
                     arena_bytes: #arena_bytes,
                     logits_row_bytes: #logits_row_bytes_lit,
-                    backbone: #bb_static,
-                    lm_head: #lm_static,
-                    backbone_barriers: #bb_barriers_static,
-                    lm_head_barriers: #lh_barriers_static,
                     tapes: #tapes_static_toks,
                     kernels: #kernels_toks,
                     plays_result: #plays_result,
@@ -2823,51 +2676,21 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         }
     };
 
-    // Encoder layouts have no lm_head split — `forward_backbone` is
-    // semantically identical to `forward`. Decoder layouts return the
-    // pre-lm_head activation via a DtoD memcpy of the protected
-    // backbone slot. Both shapes are dispatched via the same
-    // `FORWARD_TABLE` row.
-    let forward_backbone_fn = match layout {
-        BackboneLayout::Decoder => quote! {},
-        BackboneLayout::Encoder => quote! {},
-    };
-    let static_slices_emit = quote! { #(#static_slices)* };
-
     let items = quote! {
         #canonical_params_impl
 
-        #weight_accessors_impl
-
-        #instruction_alias
-
-        #static_slices_emit
+        #[cfg(scratchy_target = "metal")]
+        #resolver_tokens
 
         #forward_table
 
         #metal_emission
 
-        #forward_backbone_fn
-
-        /// Walk `FORWARD_TABLE` and return one [`BucketDump`] per
-        /// row, with backbone + lm_head normalized for non-generic
-        /// inspection (no `&Weights`, no GPU). Used by
-        /// `scr model info` via the inventory registry. Available
-        /// under either backend so the CLI subcommand can dump
-        /// metal-compiled arches too.
+        /// This variant's buckets, by the bounds each serves: what `scr model info` prints (through
+        /// the inventory registry).
         #[cfg(scratchy_target = "metal")]
         pub fn dump() -> ::std::vec::Vec<::scratchy_forward_compiler::BucketDump> {
-            FORWARD_TABLE
-                .iter()
-                .map(|e| ::scratchy_forward_compiler::BucketDump {
-                    m_min: e.0,
-                    m_max_excl: e.1,
-                    sk_min: e.2,
-                    sk_max_excl: e.3,
-                    backbone: ::scratchy_forward_compiler::normalize_slice(e.4),
-                    lm_head: ::scratchy_forward_compiler::normalize_slice(e.5),
-                })
-                .collect()
+            FORWARD_TABLE.to_vec()
         }
     };
     ModelEmission {

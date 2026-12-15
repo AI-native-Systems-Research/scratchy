@@ -1244,14 +1244,6 @@ pub fn kv_cap_ladder(
     rungs.map(MaxBlocksPerSeq).collect()
 }
 
-/// A bucket's MTL4 barrier flags as a `static`.
-pub fn emit_bucket_barriers_static(static_ident: &syn::Ident, barriers: &[bool]) -> TokenStream {
-    quote! {
-        #[cfg(scratchy_target = "metal")]
-        static #static_ident: &[bool] = &[ #(#barriers),* ];
-    }
-}
-
 fn profile_for(class: GenClass) -> MetalTargetProfile {
     use scratchy_target_metal::tape::targets::{M1_MAX, M4_10CORE, M5_10CORE};
     match class {
