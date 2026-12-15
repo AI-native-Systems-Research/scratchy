@@ -423,3 +423,26 @@ so fp8 per-tensor and per-channel share a forward as before; a block scale is re
 One `OUT_DIR` change: the block-fp8 fingerprint sniffs its encoding's scale suffix,
 `weight_scale_inv` (the HF-native block format), where it hard-coded `weight_scale`; block fp8
 lowers on no target, and 3.3b verifies it on the pod.
+
+**3.3b as built.** The probe is a weight of the program: the q leaf of the first attention layer,
+or the packed concat that reads it (DFlash2's `qkv_proj`). It is read at its own storage from
+`storage_for_weight`, never the default's: gpt-oss OptiQ stores its attention as 8-bit affine
+under an MXFP4 default. Its extent comes from the manifest. A variant requires two things of it:
+- each tensor its encoding stores beside its codes, at the dims and dtype the encoding states
+  at that extent (`Storage::side_at`; unit dims aside, so compressed-tensors' `[1]` is AutoFP8's
+  scalar);
+- none of the suffixes another encoding stores and its own doesn't (`Storage::foreign_suffixes`).
+
+These replace the written `.weight_scale`/`.scales` markers, the `input_scale` test, the
+block-fp8 2-D heuristic and the cast-only scale sniff. The embedding's columns and an expert
+bank's packed width are its reader's codes cols. A table read only as a renamed tied head
+(Gemma 4's drafter) takes that head's storage, and a table no weight reads checks its rows only.
+
+Every fp8 preset is now strict about its scale's shape. A per-tensor variant refuses a
+per-channel checkpoint, and the reverse; before, either accepted both.
+
+The block-fp8 suffix is verified against `Qwen/Qwen3-0.6B-FP8`'s header (`weight_scale_inv`
+`[16, 8]`), not on the pod: no target lowers block fp8.
+
+The affine probe's scales are checked twice: by this identity and by the door's `AffineExtent`.
+3.3c moves the door onto the encodings' `side_at` and folds the identity's positive check into it.
