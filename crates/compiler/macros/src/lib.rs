@@ -185,10 +185,7 @@ trait HasSolvedSig {
 }
 
 /// One stable string per QuantMethod *FieldLoad arm* the codegen
-/// will emit. AWQ/GPTQ/CT collapse to `q:awq` / `q:gptq` because
-/// they all share the `MarlinLinear` arm (the runtime
-/// `marlin_storage` discriminator covers their on-disk split).
-/// FP8 splits on `block_size`: per-tensor / per-channel goes to
+/// will emit. FP8 splits on `block_size`: per-tensor / per-channel goes to
 /// `Fp8Linear` (1D scale), blockwise goes to `Fp8BlockLinear`
 /// (2D scale) — different `load_with` bodies, so they cannot
 /// share a canonical.
@@ -203,9 +200,6 @@ trait HasSolvedSig {
 fn dedup_quant_sig(method: Option<&crate::quantization::QuantMethod>) -> String {
     match method {
         None => "q:dense".to_string(),
-        Some(crate::quantization::QuantMethod::Awq { .. }) => "q:awq".to_string(),
-        Some(crate::quantization::QuantMethod::Gptq { .. }) => "q:gptq".to_string(),
-        Some(crate::quantization::QuantMethod::Bnb4 { .. }) => "q:bnb4".to_string(),
         Some(crate::quantization::QuantMethod::Fp8 { block_size, .. }) => {
             if block_size.is_some() {
                 "q:fp8-block".to_string()
@@ -213,7 +207,6 @@ fn dedup_quant_sig(method: Option<&crate::quantization::QuantMethod>) -> String 
                 "q:fp8-std".to_string()
             }
         }
-        Some(crate::quantization::QuantMethod::Ggml) => "q:ggml".to_string(),
         Some(crate::quantization::QuantMethod::Mlx {
             codes,
             quantize_embed,
@@ -245,9 +238,6 @@ fn dedup_quant_sig(method: Option<&crate::quantization::QuantMethod>) -> String 
             // unlisted experts apart from an affine one's.
             let (mode, bits, group_size) = (codes.format().mode(), codes.bits(), codes.group());
             format!("q:{mode}-b{bits}-g{group_size}{qe}|ov[{ov}]|pm[{pm}]")
-        }
-        Some(crate::quantization::QuantMethod::Nvfp4 { group_size }) => {
-            format!("q:nvfp4-g{group_size}")
         }
     }
 }
@@ -1142,11 +1132,6 @@ pub fn compile_carrier(
     // model — the set of safetensors `arch_hint` values
     // `scratchy_forward_compiler::try_load` will route to this arch. Deduped +
     // sorted for determinism.
-    //
-    // GGUF dispatch is on a SEPARATE field (`gguf_archs` below).
-    // GGUFs report family-level tags (`"deepseek2"` covers V2 + V3-LoRA +
-    // V3-flat; `"llama"` covers Llama + Mistral); the dispatcher tries
-    // every claimant of that tag and `fingerprint_matches` discriminates.
     let mut hf_arches: Vec<String> = models
         .iter()
         .flat_map(|m| m.architectures.iter().cloned())
@@ -1577,22 +1562,10 @@ pub fn compile_carrier(
             #head_tokens
         };
 
-        let gguf_spec = config::load_gguf_spec(models_dir)
-            .map_err(|e| {
-                syn::Error::new(
-                    name_span,
-                    format!(
-                        "quantizations.json gguf spec in {}: {e}",
-                        models_dir.display()
-                    ),
-                )
-            })
-            .map_err(CarrierError::Arch)?;
         emit_arch_dispatcher(
             &arch_ident,
             &hf_arches,
             &arch_dispatch_arms,
-            gguf_spec.as_ref(),
             recurrent_state_tokens,
             head_registration,
             emitter,
@@ -1704,8 +1677,6 @@ fn emit_arch_dispatcher(
     arch_ident: &Ident,
     hf_arches: &[String],
     arms: &[DispatchArm],
-    // The arch's `quantizations.json` GGUF spec (`config::load_gguf_spec`).
-    gguf_spec: Option<&config::GgufSpec>,
     recurrent_state_tokens: proc_macro2::TokenStream,
     head_registration: proc_macro2::TokenStream,
     emitter: &dyn target::TargetEmitter,
@@ -1807,23 +1778,6 @@ fn emit_arch_dispatcher(
         .map(|s| proc_macro2::Literal::string(s))
         .collect();
 
-    // GGUF spec (per-arch). Loaded once: drives both
-    // (a) the `gguf_archs` field of `ArchRegistration` (every arch
-    //     with a `"ggml"` entry claims its gguf tag for dispatch), and
-    // (b) the optional `scratchy_quantizations::gguf::register!` emission below (only
-    //     the canonical owner per gguf_arch tag — `register_spec=false`
-    //     opts out for non-canonical claimants like Mistral or
-    //     deepseek-v3-flat).
-    let gguf_arch_lits: Vec<proc_macro2::Literal> = match gguf_spec {
-        Some(spec) => vec![proc_macro2::Literal::string(
-            spec.gguf_arch
-                .clone()
-                .unwrap_or_else(|| arch_ident.to_string())
-                .as_str(),
-        )],
-        None => vec![],
-    };
-
     // Per-tp inventory submission, into the target's own registry row (each
     // target's own), each wrapping the shared `ArchRegistration` over its
     // `dyn <Target>Weights`. Each closure passes its own tp constant into `Weights::load(...)`;
@@ -1835,7 +1789,6 @@ fn emit_arch_dispatcher(
             ::scratchy_forward_compiler::ArchRegistration {
                 arch_name: #arch_name_lit,
                 hf_arches: &[#(#hf_arch_lits),*],
-                gguf_archs: &[#(#gguf_arch_lits),*],
                 tp_world_size: #tp_lit,
                 // The registry fn-pointer names the allocator-erased
                 // `GpuWeightsHandle`; recover the concrete
@@ -1952,11 +1905,6 @@ fn emit_arch_dispatcher(
 
         #target_loaded_model
         #arch_facts
-
-        // GGUF arch registration: empty when the arch's
-        // `quantizations.json` has no `"ggml"` entry; otherwise one
-        // `scratchy_quantizations::gguf::register! { ... }` block. All per-arch GGUF
-        // data flows through `quantizations.json`.
     })
 }
 
@@ -1994,7 +1942,7 @@ fn emit_model_stub_items(fuf: &fuf::Fuf) -> proc_macro2::TokenStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quantization::{BnbQuantType, Fp8ActivationScheme, GptqLayout, QuantMethod};
+    use crate::quantization::{Fp8ActivationScheme, QuantMethod};
 
     /// A head reading its target's KV compiles the rungs up to the first holding its verify rows —
     /// Gemma 4's assistant at 3 rows: 1, 2 and 4 of the default ladder; at 8 rows, through 8 — and
@@ -2042,41 +1990,6 @@ mod tests {
         );
     }
 
-    /// AWQ and GPTQ all collapse to one Marlin discriminator —
-    /// AWQ/GPTQ/CT variants of the same dense base SHOULD share
-    /// a canonical (the runtime `marlin_storage` param threads in
-    /// the on-disk format). Compressed-tensors INT4 routes through
-    /// `QuantMethod::Gptq`, so it lands on `q:gptq` alongside
-    /// AutoGPTQ.
-    #[test]
-    fn dedup_quant_sig_collapses_awq_and_gptq_internally() {
-        let awq_a = QuantMethod::Awq {
-            bits: 4,
-            group_size: 128,
-            zero_point: true,
-            version: crate::quantization::AwqVersion::Gemm,
-        };
-        let awq_b = QuantMethod::Awq {
-            bits: 4,
-            group_size: 64,
-            zero_point: true,
-            version: crate::quantization::AwqVersion::Gemm,
-        };
-        // Same arm, regardless of group_size.
-        assert_eq!(dedup_quant_sig(Some(&awq_a)), dedup_quant_sig(Some(&awq_b)));
-        let gptq = QuantMethod::Gptq {
-            bits: 4,
-            group_size: 128,
-            desc_act: true,
-            sym: true,
-            layout: GptqLayout::Qweight,
-        };
-        // AWQ and GPTQ must NOT collapse — different MarlinFormat
-        // discriminator threaded at load time, but more importantly
-        // their `marlin_storage` literal differs in the prelude.
-        assert_ne!(dedup_quant_sig(Some(&awq_a)), dedup_quant_sig(Some(&gptq)));
-    }
-
     /// `dedup_tp_sig` must give different strings for different
     /// tp_world_size values so the (variant × tp) fanout's canonical
     /// hash separates them. Mirrors
@@ -2116,18 +2029,6 @@ mod tests {
     fn dedup_tp_sig_format() {
         assert_eq!(dedup_tp_sig(1), "tp:1");
         assert_eq!(dedup_tp_sig(8), "tp:8");
-    }
-
-    /// BNB4 has its own FieldLoad arm (`Bnb4bitLinear::load`),
-    /// distinct from FP8 / Marlin / Dense.
-    #[test]
-    fn dedup_quant_sig_keeps_bnb4_separate() {
-        let bnb = QuantMethod::Bnb4 {
-            quant_type: BnbQuantType::NF4,
-            blocksize: 64,
-        };
-        let dense = None;
-        assert_ne!(dedup_quant_sig(Some(&bnb)), dedup_quant_sig(dense));
     }
 
     /// `compute_canonical_variants` end-to-end on the (variant × tp)

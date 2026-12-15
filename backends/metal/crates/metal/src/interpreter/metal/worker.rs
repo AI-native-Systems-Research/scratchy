@@ -1557,9 +1557,6 @@ fn kernel_kind(id: StepKernel) -> KernelKind {
         | K::AffineQmmW8a8
         | K::AffineGatherW4a8Quant
         | K::AffineGatherQmmW4a8
-        | K::Nvfp4Qmv
-        | K::Nvfp4QmmT
-        | K::Nvfp4QmmTNax
         | K::AffineGatherQmvFast
         | K::AffineGatherQmv
         | K::SplitKReduceSum => KernelKind::Gemm,

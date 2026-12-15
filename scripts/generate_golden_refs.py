@@ -47,55 +47,6 @@ MODELS = {
     # crate compiles. Exercises the GDN state pool, gate_split,
     # gate_apply, MRoPE positions, partial-RoPE.
     "qwen3_5_9b": "Qwen/Qwen3.5-9B",
-    # AWQ — exercises the scratchy-forward MarlinLinear / marlin_gemm path.
-    # Both SCRATCHY_ENABLED and SCRATCHY_DISABLE=1 runs should match this
-    # golden within the same top-N tolerance used for dense correctness tests.
-    "llama_3_2_1b_awq": "AMead10/Llama-3.2-1B-Instruct-AWQ",
-    # GPTQ symmetric INT4 — exercises the scratchy-forward GPTQ → Marlin
-    # path via `MarlinLinear::load_gptq` / `load_gptq_concat`. Same
-    # storage-vs-compute split as AWQ: the kernel is identical post-
-    # repack; only the loader differs.
-    "qwen2_0_5b_gptq": "Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4",
-    # Gemma2 GPTQ — same loader, different arch (alternating
-    # sliding/full attention + GELU MLP + softcap). Proves scratchy's
-    # GPTQ plumbing is arch-agnostic.
-    "gemma2_2b_gptq": "qilowoq/gemma-2-2B-it-4Bit-GPTQ",
-    # Gemma2 AWQ — dolphin-2.9.4 fine-tune of gemma-2-2b, instruct-
-    # formatted. Exercises the Marlin AWQ path on the gemma2 stack
-    # (alt sliding/full attention, softcap, fused GELU MLP). This
-    # repo ships both `embed_tokens.weight` and `lm_head.weight`
-    # explicitly; RichardErkhov's gemma-2-2b-it-awq omits
-    # embed_tokens and trips the fingerprint gate, so we picked
-    # solidrust's materialization-friendly variant.
-    "gemma2_2b_awq": "solidrust/dolphin-2.9.4-gemma2-2b-AWQ",
-    # TinyLlama GPTQ desc_act=true — exercises the g_idx argsort +
-    # sort_indices → gptq_repack_into perm path that Qwen2.5-0.5B and
-    # Gemma2-2B don't reach (both ship desc_act=false).
-    "tinyllama_1b_gptq_desc_act": "TheBloke/TinyLlama-1.1B-Chat-v0.3-GPTQ",
-    # Compressed-tensors INT4 (Neural Magic / RedHatAI pack format) —
-    # exercises the `GptqLayout::WeightPacked` branch of the shared
-    # `MarlinLinear::load_gptq` / `load_gptq_concat` loaders. The
-    # loader sniffs `.weight_packed` + `.weight_scale`, transposes
-    # them back to AutoGPTQ-native `[K/8, N]` / `[num_groups, N]`
-    # before the same repack / permute pipeline AutoGPTQ goes
-    # through. Same uint4b8 bits end-to-end.
-    "tinyllama_1b_w4a16_ct": "nm-testing/TinyLlama-1.1B-Chat-v1.0-W4A16-e2e",
-    # BNB4 NF4 (double-quant) — exercises `Bnb4bitLinear::load` +
-    # the singleton + fused BNB4 impl family. Qwen3's per-head
-    # QK-norm forces the singleton path for attention-side gemms
-    # (the QKV-fused matcher can't walk through rmsnorm), while the
-    # MLP gate/up still fuses via `Bnb4FusedGateUpSiluMulImpl`.
-    "qwen3_0_6b_bnb_4bit": "unsloth/Qwen3-0.6B-bnb-4bit",
-    # BNB4 NF4 Llama-3.2-1B — same NF4+double_quant format as the
-    # qwen3 entry, exercising the BNB4 Impl family on Llama's plain
-    # (no-QK-norm) QKV-rope fused path, so `Bnb4FusedQkvRope{Cache,Prefill}Impl`
-    # claims all three Q/K/V Gemms as one unit instead of falling to
-    # the singleton.
-    "llama_3_2_1b_bnb_4bit": "unsloth/Llama-3.2-1B-Instruct-bnb-4bit",
-    "qwen2_0_5b_bnb_4bit": "unsloth/Qwen2.5-0.5B-Instruct-bnb-4bit",
-    "gemma2_2b_w4a16_ct": "RedHatAI/gemma-2-2b-it-quantized.w4a16",
-    "granite_3_1_2b_gptq": "sroecker/granite-3.1-2b-instruct-gptq",
-    "granite_3_2b_bnb_4bit": "unsloth/granite-3.2-2b-instruct-bnb-4bit",
     # Unsloth mirror — `google/gemma-3-1b-it` is gated. Match this to
     # `TestModels::GEMMA3_1B_IT_CUDA` so engine + golden run on the same
     # weights.
@@ -255,7 +206,7 @@ def generate_for_model(model_id: str, output_key: str):
     # enforce_eager=True produce bit-identical output). FP8 goldens
     # MUST be generated with enforce_eager=True so scratchy's
     # deterministic output has a stable reference to compare against.
-    # Non-FP8 goldens (dense, AWQ, GPTQ, BNB4) use the default graphs
+    # Non-FP8 goldens (dense, MLX) use the default graphs
     # path — their numerics are already stable enough that graph
     # nondeterminism stays below the top-N tolerance.
     is_fp8 = "fp8" in output_key.lower()

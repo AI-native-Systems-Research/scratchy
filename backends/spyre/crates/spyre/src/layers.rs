@@ -13,7 +13,7 @@
 //! the packed buffer through the allocator-generic `take_cpu` /
 //! `alloc_packed_from_host` host pipeline — no GPU kernels, no stream.
 //!
-//! The quant constructors (MLX-affine int4, NVFP4) are kernel-bound and cannot
+//! The quant constructors (MLX-affine int4) are kernel-bound and cannot
 //! be done allocator-generically yet, so they `anyhow::bail!` with a clear
 //! "not yet implemented" runtime error. A bf16/fp16 checkpoint never calls them,
 //! but the macro emits the call site for every model variant so they must
@@ -33,9 +33,9 @@ pub use scratchy_layers::layers::*;
 
 // The quant payload TYPES live in `scratchy-quantizations` (a neutral leaf,
 // NOT a `targets/` crate). Re-export them under `crate::__gpu::layers::…` so the
-// macro-emitted `AffineQuant*` / `Nvfp4Linear` constructor + field paths keep
+// macro-emitted `AffineQuant*` constructor + field paths keep
 // resolving against the same type every target's arms use.
-pub use scratchy_quantizations::{AffineQuantEmbedding, AffineQuantLinear, Nvfp4Linear};
+pub use scratchy_quantizations::{AffineQuantEmbedding, AffineQuantLinear};
 
 // ---------------------------------------------------------------------------
 // LinearLayer — dense load Ops (real) + quant constructors (bail)
@@ -49,12 +49,6 @@ pub use scratchy_quantizations::{AffineQuantEmbedding, AffineQuantLinear, Nvfp4L
 pub trait LinearLayerOps: Sized {
     fn load_dense(weights: &mut GpuWeights, prefix: &str) -> Result<Self>;
     fn load_raw(weights: &mut GpuWeights, key: &str) -> Result<Self>;
-    fn load_dense_or_ggml(weights: &mut GpuWeights, prefix: &str) -> Result<Self>;
-    fn load_dense_concat_or_ggml(
-        weights: &mut GpuWeights,
-        prefixes: &[&str],
-        stream: LoadStream,
-    ) -> Result<Self>;
     fn load_dense_sharded(
         weights: &mut GpuWeights,
         prefix: &str,
@@ -99,12 +93,6 @@ pub trait LinearLayerOps: Sized {
         bits: u32,
         expected_in_features: u32,
     ) -> Result<Self>;
-    fn load_nvfp4_quant(weights: &mut GpuWeights, prefix: &str, group_size: u32) -> Result<Self>;
-    fn load_nvfp4_quant_concat(
-        weights: &mut GpuWeights,
-        prefixes: &[&str],
-        group_size: u32,
-    ) -> Result<Self>;
 }
 
 impl LinearLayerOps for LinearLayer {
@@ -119,25 +107,6 @@ impl LinearLayerOps for LinearLayer {
     /// on-disk layout to the gemm `[N, K]` convention. No bias.
     fn load_raw(weights: &mut GpuWeights, key: &str) -> Result<Self> {
         scratchy_layers::layers::linear_layer_load_raw(weights, key)
-    }
-
-    /// Load a linear that may be dense (safetensors) or GGUF-quantized — tries
-    /// the quantized map first, falls back to dense. Harmlessly equivalent to
-    /// `load_dense` on safetensors models.
-    fn load_dense_or_ggml(weights: &mut GpuWeights, prefix: &str) -> Result<Self> {
-        scratchy_layers::layers::linear_layer_load_dense_or_ggml(weights, prefix)
-    }
-
-    /// Concat-load variant of `load_dense_or_ggml`. Spyre runs the dense
-    /// host-concat path; GGUF byte-packing is out of scope for the fp16 host
-    /// backend, so this delegates straight to the dense concat (which errors
-    /// cleanly if a source is quantized).
-    fn load_dense_concat_or_ggml(
-        weights: &mut GpuWeights,
-        prefixes: &[&str],
-        stream: LoadStream,
-    ) -> Result<Self> {
-        Self::load_dense_concat(weights, prefixes, stream)
     }
 
     /// Tensor-parallel sharded dense load. `dim == 0` is column-parallel
@@ -357,22 +326,6 @@ impl LinearLayerOps for LinearLayer {
             expected_in_features,
         )?;
         Ok(Self::Dense(Linear::new(weight, None)))
-    }
-
-    fn load_nvfp4_quant(
-        _weights: &mut GpuWeights,
-        _prefix: &str,
-        _group_size: u32,
-    ) -> Result<Self> {
-        anyhow::bail!("scratchy-target-spyre: load_nvfp4_quant load not yet implemented")
-    }
-
-    fn load_nvfp4_quant_concat(
-        _weights: &mut GpuWeights,
-        _prefixes: &[&str],
-        _group_size: u32,
-    ) -> Result<Self> {
-        anyhow::bail!("scratchy-target-spyre: load_nvfp4_quant_concat load not yet implemented")
     }
 }
 

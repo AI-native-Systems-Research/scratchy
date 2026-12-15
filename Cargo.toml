@@ -151,9 +151,6 @@ minijinja-contrib = { version = "3", features = ["pycompat"] }
 llguidance = { version = "1.6" }
 toktrie = { version = "1.6" }
 
-# Binary format parsing
-byteorder = "1"
-
 # Tensor ops
 safetensors = { version = "0.8", default-features = false, features = ["alloc"] }
 half = "2.7"

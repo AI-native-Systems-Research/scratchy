@@ -286,12 +286,6 @@ impl LLMBuilder {
         self
     }
 
-    /// Set a specific GGUF filename to download.
-    pub fn gguf_file(mut self, filename: impl Into<String>) -> Self {
-        self.config.gguf_file = Some(filename.into());
-        self
-    }
-
     /// Set the tensor-parallel degree (only 1 is supported).
     pub fn tensor_parallel_size(mut self, n: usize) -> Self {
         self.config.tensor_parallel_size = n;
@@ -311,8 +305,6 @@ impl LLMBuilder {
     }
 
     /// Set an explicit chat template override. Accepts either inline
-    /// Jinja or a path to a `tokenizer_config.json` / `.jinja` file.
-    /// Used to inject a template for GGUFs (e.g. mmnga's Moonlight)
     /// whose metadata dropped the field.
     pub fn chat_template(mut self, tpl: impl Into<String>) -> Self {
         self.config.chat_template = Some(tpl.into());

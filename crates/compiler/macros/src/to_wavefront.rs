@@ -96,7 +96,7 @@ pub enum BridgeError {
     /// activation by the wrong constant.
     UnknownGainConvention { tile: TileId, offset: f32 },
     /// A Gemm's weight carries a quantization `StorageFormat` the SDSC/wavefront lowering does not yet
-    /// emit (fp8 needs the weight_scale wired as a 3rd Gemm input + 1-byte staging; int4/ggml unwired).
+    /// emit (MXFP4 is unwired).
     /// A build-time refusal — NOT a silent mis-lower of a packed weight as dense fp16.
     UnsupportedWeight { tile: TileId, detail: &'static str },
     /// NO KERNEL takes this shape at all — not a gap in the bridge, a gap
@@ -1125,7 +1125,7 @@ pub fn lower_decode_to_wavefront(
                 // The weight's quantization scheme is KNOWN here at expansion time (`weight_storage_of`);
                 // map it to the typed `GemmWeight` rather than laundering it through a bool. Dense is the
                 // only scheme the SDSC/wavefront lowering emits today; fp8 needs the weight_scale wired as
-                // a 3rd Gemm input + 1-byte staging (the coupled pass), and int4/ggml are unwired — refuse
+                // a 3rd Gemm input + 1-byte staging (the coupled pass), and MXFP4 is unwired — refuse
                 // at BUILD (guard) rather than mis-lower a packed weight as dense fp16.
                 let weight = match crate::weight_vocab::weight_storage_of(node) {
                     None | Some(crate::quantization::StorageFormat::Dense) => GemmWeight::Dense,
@@ -1149,8 +1149,7 @@ pub fn lower_decode_to_wavefront(
                     Some(_) => {
                         return Err(BridgeError::UnsupportedWeight {
                             tile,
-                            detail: "non-affine int4/ggml weight not yet lowered on the \
-                                     SDSC/wavefront path",
+                            detail: "MXFP4 weight not yet lowered on the SDSC/wavefront path",
                         });
                     }
                 };

@@ -10,8 +10,7 @@
 
 use scratchy_tensors::GpuTensor;
 
-use crate::{Fp8BlockLinear, GgmlLinear, Linear};
-use scratchy_quantizations::ggml_quant::GgmlStorage;
+use crate::{Fp8BlockLinear, Linear};
 
 /// Dynamic BLOCK_M selection for fused MoE GEMM tiling.
 ///
@@ -31,8 +30,8 @@ pub fn select_moe_block_m(num_tokens: usize, top_k: usize, num_experts: usize) -
     }
 }
 
-/// Routing-stage configuration shared by every fused-MoE layer (BF16, FP8
-/// FP8 block, GGML). The families differ only in how they consume
+/// Routing-stage configuration shared by every fused-MoE layer (BF16, FP8,
+/// FP8 block). The families differ only in how they consume
 /// the resulting `(topk_weights, topk_ids)` — the *selection* logic is uniform.
 ///
 /// The three branches mirror Python vLLM's expert-selection paths:
@@ -194,15 +193,6 @@ pub struct SwitchGluExpertsLayer {
     pub hidden_size: usize,
     pub group_size: u32,
     pub bits: u32,
-
-    /// Native INT4 (Marlin) expert storage. No in-tree forward reads these;
-    /// every loader sets them to `None` / `0`.
-    pub marlin_w1: Option<GpuTensor>,
-    pub marlin_w2: Option<GpuTensor>,
-    pub marlin_w1_scales: Option<GpuTensor>,
-    pub marlin_w2_scales: Option<GpuTensor>,
-    pub marlin_workspace: Option<GpuTensor>,
-    pub marlin_b_type_id: i32,
 }
 
 // ---------------------------------------------------------------------------
@@ -412,72 +402,6 @@ pub struct Fp8BlockFusedMoELayer {
     pub n_expert_group: usize,
     pub topk_group: usize,
     pub routed_scaling_factor: f64,
-}
-
-// ---------------------------------------------------------------------------
-// GgmlFusedMoELayer (GGML quantized MoE)
-// ---------------------------------------------------------------------------
-
-/// Fused Mixture of Experts layer with GGML-quantized expert weights.
-///
-/// Uses the `indexed_moe_forward` kernels which handle expert routing
-/// internally via an index array: `blockIdx.y = batch_idx`, `blockIdx.z = topk_idx`,
-/// expert looked up from `indices[batch * topk + topk_idx]`.
-///
-/// Forward pass:
-/// 1. Gate → router logits (dense matmul)
-/// 2. topk_softmax → topk_weights, topk_ids
-/// 3. Quantize hidden_states to Q8_1
-/// 4. indexed_moe_forward(w1, q8_input, indices) → [batch*topk, 2*inter] f32
-/// 5. silu_and_mul → [batch*topk, inter] f32
-/// 6. Quantize activated to Q8_1
-/// 7. indexed_moe_forward(w2, q8_activated, indices) → [batch*topk, hidden] f32
-/// 8. Scale by topk_weights, sum across topk → [batch, hidden] f32
-pub struct GgmlFusedMoELayer {
-    /// Gate projection: `[num_experts, hidden_size]` dense.
-    /// llama.cpp converters store the router gate as F32 unconditionally
-    /// (even in Q4_K_M GGUFs), so the scratchy GGUF loader puts it in
-    /// `gguf_dense` already cast to model dtype — a plain dense `Linear`
-    /// is the right type. (FP8/AWQ/etc. router gates are similarly dense.)
-    pub gate: Linear,
-    /// Stacked gate+up weights: `[num_experts, 2*intermediate_size, hidden_size]` quantized.
-    /// GgmlStorage with nrows = num_experts * 2 * intermediate_size, ncols = hidden_size.
-    pub w1: GgmlStorage,
-    /// Stacked down weights: `[num_experts, hidden_size, intermediate_size]` quantized.
-    /// GgmlStorage with nrows = num_experts * hidden_size, ncols = intermediate_size.
-    pub w2: GgmlStorage,
-    pub num_experts: usize,
-    pub top_k: usize,
-    pub intermediate_size: usize,
-    pub hidden_size: usize,
-    pub renormalize: bool,
-    /// `[num_experts]` F32 e_score_correction_bias for sigmoid routing
-    /// (DeepSeek V3 / Kimi K2). `None` ⇒ softmax routing.
-    pub e_score_correction_bias: Option<GpuTensor>,
-    pub n_expert_group: usize,
-    pub topk_group: usize,
-    pub routed_scaling_factor: f64,
-}
-
-// ---------------------------------------------------------------------------
-// DeepSeekV2GgmlMoELayer (GGML-quantized DeepSeek MoE)
-// ---------------------------------------------------------------------------
-
-/// GGUF/GGML-quantized analog of [`DeepSeekV2MoELayer`]. Used for any
-/// DeepSeek-family GGUF (V2-Lite, Moonlight V3-flat, K2 GGUFs).
-///
-/// Forward shape mirrors `DeepSeekV2MoELayer::forward` — only the
-/// expert storage changes (`GgmlFusedMoELayer` for routed experts;
-/// `GgmlLinear` for shared gate_up + down).
-pub struct DeepSeekV2GgmlMoELayer {
-    pub moe: GgmlFusedMoELayer,
-    /// Shared expert fused gate+up: concatenated `GgmlLinear`
-    /// `[2 * shared_inter, hidden_size]`.
-    pub shared_gate_up: GgmlLinear,
-    /// Shared expert down: `GgmlLinear` `[hidden_size, shared_inter]`.
-    pub shared_down: GgmlLinear,
-    pub shared_intermediate_size: usize,
-    pub routed_scaling_factor: f32,
 }
 
 // ---------------------------------------------------------------------------

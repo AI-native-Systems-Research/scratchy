@@ -11,7 +11,6 @@
 use std::path::{Path, PathBuf};
 
 use scratchy_core_common::SamplingParams;
-use scratchy_core_hub as hub;
 use scratchy_core_model::weight::HfModelConfig;
 
 use crate::error::{ExecutorError, ExecutorResult};
@@ -163,8 +162,6 @@ pub struct WorkerCreateConfig {
     pub pp_rank: usize,
     /// Pipeline parallelism size (1 = no PP).
     pub pp_size: usize,
-    /// Optional GGUF file name for HF Hub download (e.g. "model-Q4_K_M.gguf").
-    pub gguf_file: Option<String>,
     /// Optional LoRA adapter path (local directory or HF repo ID).
     pub lora_adapter: Option<String>,
     /// KV cache data type: "auto" (use model dtype) or "fp8_e4m3".
@@ -321,38 +318,20 @@ pub use scratchy_core_hub::{DownloadObserver, Hub};
 /// implementation shared by every Worker `load_model` body and by
 /// scratchy-serving-api's parallel-tokenizer hoist.
 ///
-/// Returns a `PathBuf` that is either:
-/// - A directory containing safetensors + config.json (normal path)
-/// - A `.gguf` file path (GGUF path — load_model detects this)
-///
-/// Three cases:
-/// 1. Local `.gguf` file path → returns as-is.
-/// 2. Local directory → returns as-is.
-/// 3. HuggingFace Hub model ID → [`hub::resolve`], the one routine for it,
+/// Returns the directory holding the model's safetensors + config.json:
+/// 1. Local directory → returns as-is.
+/// 2. HuggingFace Hub model ID → [`Hub::resolve`], the one routine for it,
 ///    which `scr model pull` calls too: from the HF cache, and with the `fetch`
 ///    feature downloaded when the cache lacks it.
 ///
 /// `hub` is what a fetch takes besides the id (`fetch` builds: the token for gated repos, and
 /// where weight-download progress is drawn).
-pub fn resolve_model_path(
-    model_path: &str,
-    gguf_file: Option<&str>,
-    hub: &Hub,
-) -> ExecutorResult<PathBuf> {
+pub fn resolve_model_path(model_path: &str, hub: &Hub) -> ExecutorResult<PathBuf> {
     let path = Path::new(model_path);
-
-    // Local .gguf file.
-    if path.is_file() && path.extension().is_some_and(|e| e == "gguf") {
-        return Ok(path.to_path_buf());
-    }
-
-    // Local directory.
     if path.is_dir() {
         return Ok(path.to_path_buf());
     }
-
-    let gguf = gguf_file.map_or(hub::Gguf::Auto, hub::Gguf::File);
-    hub.resolve(model_path, gguf)
+    hub.resolve(model_path)
         .map_err(|e| ExecutorError::WorkerInit(e.to_string()))
 }
 

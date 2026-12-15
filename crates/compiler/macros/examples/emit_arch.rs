@@ -33,7 +33,7 @@ fn main() {
     });
     // The quant presets the emission synthesizes variants for — a value, stated
     // here in one place with all three cases:
-    //   - `emit_arch qwen3 fp8-dynamic-per-channel,ggml qwen3-0.6b` — a comma
+    //   - `emit_arch qwen3 fp8-dynamic-per-channel,mlx-affine-b4-g64 qwen3-0.6b` — a comma
     //     list: only those presets synthesize (what a build with those
     //     `quant/<preset>` features emits).
     //   - `emit_arch qwen3 "" qwen3-0.6b` — the empty string: dense-only,

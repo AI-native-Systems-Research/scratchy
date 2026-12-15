@@ -5,7 +5,7 @@
 //! `mixtral`, `gemma3`, `deepseek_v3` all verified directly against
 //! `huggingface.co/api/models?filter=<tag>`), AND-filtered by whichever
 //! quantization family this build's enabled quant presets map to (`mlx`,
-//! `gptq`, `awq`, `gguf`, …; no filter added for a dense/bf16 build), ask
+//! `fp8`; no filter added for a dense/bf16 build), ask
 //! huggingface.co which repos match, and bake the union into
 //! `$OUT_DIR/hf_registry.rs` as a `&'static [&'static str]`.
 //!
@@ -53,24 +53,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// Declared preset-family → Hub library/quant tag correspondence (data, not
-/// logic — same status as `quantizations.json`'s own preset tables).
-/// Presets not listed here fall back to their name's leading `-`-delimited
-/// token, which already matches for most families (`gptq-sym` → `gptq`,
-/// `awq-gemm` → `awq`).
-const PRESET_TAG_OVERRIDES: &[(&str, &str)] = &[
-    ("ggml", "gguf"),
-    ("bnb-nf4-dq", "bitsandbytes"),
-    ("ct-int4-sym", "compressed-tensors"),
-    ("gptq-sym-desc_act", "gptq"),
-];
-
+/// A preset's Hub library/quant tag: its name's leading `-`-delimited token
+/// (`fp8-dynamic-per-channel` → `fp8`, `mlx-affine-b4-g64` → `mlx`).
 fn preset_hub_tag(preset: &str) -> &str {
-    for (name, tag) in PRESET_TAG_OVERRIDES {
-        if *name == preset {
-            return tag;
-        }
-    }
     preset.split('-').next().unwrap_or(preset)
 }
 

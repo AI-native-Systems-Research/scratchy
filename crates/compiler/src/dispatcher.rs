@@ -173,9 +173,9 @@ pub struct HfFingerprint<'a> {
     /// variant `inventory` happened to register first won.
     ///
     /// `None` is permissive (the variant's baked value stays authoritative),
-    /// matching [`Self::rope_scaling_hash`]. A caller that cannot trust its
-    /// source's value passes `None` rather than a guess (GGUF metadata, for
-    /// one, routinely disagrees with the canonical `config.json`). Note this is the checkpoint's TOP-LEVEL
+    /// matching [`Self::rope_scaling_hash`]. A `config.json` that declares no
+    /// value passes `None` rather than a guess.
+    /// Note this is the checkpoint's TOP-LEVEL
     /// `rope_theta` only — arches that carry per-attention-class thetas nested
     /// under `rope_parameters` (gemma3/gemma4/qwen3.5) declare no top-level value,
     /// so they pass `None` here and are unaffected either way.

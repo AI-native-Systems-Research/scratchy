@@ -188,7 +188,7 @@ cargo build -p scratchy-target-metal-cli --features model/granite-3.1-2b-instruc
 
 **A selected quant preset REPLACES a model's dense/bf16 emission — it does
 not add to it.** If any preset both survives Cargo-feature scoping and is
-claimable on the active backend (metal only claims `mlx-affine-*`/`nvfp4` —
+claimable on the active backend (metal only claims the `mlx-*` presets —
 see `quant_preset_active` in `crates/compiler/macros/src/config.rs`), every selected model in that arch
 it applies to gets its quant variant(s) *instead of* dense. A preset applies
 to every config of its arch, or — declared with `configs` in the arch's

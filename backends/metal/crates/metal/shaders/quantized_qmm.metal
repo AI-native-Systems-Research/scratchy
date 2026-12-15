@@ -226,11 +226,10 @@ METAL_FUNC void qmm_t_impl_inline(
   // 2-bit, bf16/bf16), same-compute only.
   static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 8,
                 "qmm_t_impl_inline only instantiated for bits in {2, 3, 4, 8}");
-  static_assert(group_size == 16 || group_size == 32 || group_size == 64 ||
-                    group_size == 128,
-                "qmm_t_impl_inline expects group_size in {16, 32, 64, 128}");
-  // `fp4`: E2M1 codes (`fp4_codes.h`) — NVFP4 in groups of 16, MXFP4 in groups of 32.
-  static_assert(!fp4 || group_size == 16 || group_size == 32, "FP4 groups are 16 or 32");
+  static_assert(group_size == 32 || group_size == 64 || group_size == 128,
+                "qmm_t_impl_inline expects group_size in {32, 64, 128}");
+  // `fp4`: MXFP4's E2M1 codes (`fp4_codes.h`), in groups of 32.
+  static_assert(!fp4 || group_size == 32, "FP4 (MXFP4) groups are 32");
 
   constexpr int BM = 32;
   constexpr int BN = 32;
@@ -312,12 +311,10 @@ METAL_FUNC void qmm_t_impl_inline(
   //    `loader_w` is unused there. `if constexpr` (C++17, supported
   //    by metal-stdlib) keeps the unused branch from being
   //    instantiated.
-  // NVFP4 forces the inline W-dequant path (its group_size=16 < BK=32
-  // violates `QuantizedBlockLoader`'s `BCOLS <= group_size` assert), so
-  // the loader is constructed but never used. Instantiate its type with
-  // a valid placeholder group_size (BK=32) to keep the static_assert
-  // happy; the construction stores pointers only and is harmless. MXFP4 likewise — its byte
-  // scales instantiate the loader at T_compute, the pointers it stores never read.
+  // FP4 takes the inline W-dequant path (its E2M1 codes are not the loader's affine dequant),
+  // so the loader is constructed but never used: its type is instantiated with a placeholder
+  // group_size (BK) and, for the byte scales, at T_compute; the construction stores pointers
+  // only, never read.
   constexpr int loader_gs = fp4 ? BK : group_size;
   using loader_t = metal::conditional_t<fp4, T_compute, T_scale>;
   using loader_w_t = QuantizedBlockLoader<
@@ -428,10 +425,8 @@ METAL_FUNC void qmm_t_impl_inline(
     if (!(AFFINE_CODES_PLANES && bits == 4)) {
       W_src_inline += kk * BCOLS_PACKED * bytes_per_pack;
     }
-    // NVFP4 group_size (16) is smaller than BK (32), so a BK column-
-    // block spans two scale groups; index the scale generally by the
-    // thread's absolute K offset. The general formula reduces to the
-    // affine `sb_step` when group_size >= BK (the `bj_w*pack_factor`
+    // FP4 indexes the scale generally by the thread's absolute K offset.
+    // The general formula reduces to the affine `sb_step` when group_size >= BK (the `bj_w*pack_factor`
     // term is then < group_size, contributing 0 within a block).
     const int sb_step = fp4
         ? ((kk * BK + int(bj_w) * pack_factor) / group_size)
@@ -1366,45 +1361,6 @@ INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat,  32, false, false)
 INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat, 128, true,  true)
 INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat, 128, false, false)
 
-// ─────────────────────────────────────────────────────────────────
-// nvfp4_qmm_t — NVFP4 prefill matmul (standard 32×32 tile)
-//
-// Reuses `qmm_t_impl_inline` with the `nvfp4` template flag: E2M1 LUT
-// decode, no per-group bias, and the inline W-dequant path forced (its
-// group_size=16 < BK=32 can't go through `QuantizedBlockLoader`).
-// 4-buffer layout (no biases buffer) — `scales` is passed as the
-// ignored bias pointer so the shared pointer arithmetic stays valid.
-// T_compute == T_act (no separate f16-compute fast-path wired for NVFP4
-// yet). Standard tile only; NAX prefill is the planned perf path.
-// ─────────────────────────────────────────────────────────────────
-template <typename T_act, typename T_compute, typename T_scale,
-          int group_size, int bits, bool aligned_N>
-[[kernel]] void nvfp4_qmm_t_kernel(
-    const device uint32_t*  w       [[buffer(0)]],
-    const device T_scale*   scales  [[buffer(1)]],
-    // biases [[buffer(2)]] = scales buffer (dummy). 5-buffer layout MUST
-    // match affine's (w,scales,biases,x,y); MTL4 mis-dispatches the
-    // 4-buffer (x@2,y@3) variant — see note in quantized_qmv.metal.
-    const device T_scale*   biases  [[buffer(2)]],
-    const device T_act*     x       [[buffer(3)]],
-    device T_act*           y       [[buffer(4)]],
-    uint  simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint  simd_lane_id  [[thread_index_in_simdgroup]],
-    uint3 tgid          [[threadgroup_position_in_grid]])
-{
-  constexpr int BM = 32, BN = 32, BK = 32;
-  constexpr int BK_padded = BK + 16 / int(sizeof(T_compute));
-  threadgroup T_compute Xs[BM * BK_padded];
-  threadgroup T_compute Ws[BN * BK_padded];
-  threadgroup float out_scratch[BM * BN];
-  qmm_t_impl_inline<T_act, T_compute, T_scale, group_size, bits, aligned_N,
-                    /*nvfp4=*/true>(
-      w, scales, biases, x, y,
-      Xs, Ws, out_scratch,
-      QMM_K, QMM_N, QMM_M, /*K_eff=*/QMM_K, QMM_K, QMM_N,
-      simd_group_id, simd_lane_id, tgid);
-}
-
 // MXFP4 grouped expert GEMM (gpt-oss OptiQ's experts): the gather wrapper at `fp4`, its scales
 // E8M0 bytes as written (`s_e8m0`), group 32, b4 — same-compute and the M1 f16-compute twin.
 #define INST_MXFP4_GATHER_QMM_T(act_tag, act_type, aln_tag, aln_val) \
@@ -1417,12 +1373,3 @@ INST_MXFP4_GATHER_QMM_T(bf16, bfloat, true, true)
 INST_MXFP4_GATHER_QMM_T(bf16, bfloat, false, false)
 INST_MXFP4_GATHER_QMM_T_C(bf16, bfloat, f16, half, true, true)
 INST_MXFP4_GATHER_QMM_T_C(bf16, bfloat, f16, half, false, false)
-
-#define INST_NVFP4_QMM_T(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(nvfp4_qmm_t_##act_tag##_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag##_batch_0, nvfp4_qmm_t_kernel<act_type, act_type, scale_type, gs, 4, aln_val>)
-
-// group_size always 16 for NVFP4; T_scale always half (folded F16).
-INST_NVFP4_QMM_T(f16, half, f16, half, 16, true, true)
-INST_NVFP4_QMM_T(f16, half, f16, half, 16, false, false)
-INST_NVFP4_QMM_T(bf16, bfloat, f16, half, 16, true, true)
-INST_NVFP4_QMM_T(bf16, bfloat, f16, half, 16, false, false)

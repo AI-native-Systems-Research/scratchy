@@ -74,7 +74,7 @@ pub struct ModelParams {
     /// on-disk `lm_head.*` tensors — the codegen FieldLoad plan
     /// falls back to [`crate::codegen::FieldLoad::LinearTiedToEmbedding`]
     /// and the quant resolver keeps `lm_head` dense even under an
-    /// AWQ config whose `modules_to_not_convert` doesn't list it.
+    /// quant config whose `modules_to_not_convert` doesn't list it.
     pub tie_word_embeddings: bool,
     /// HF `architectures: [..]` strings from this model's
     /// `config.json`. The macro unions these across every compiled
@@ -1072,9 +1072,8 @@ fn load_dir_mode(
     // presets; every listed preset fans out across every dense base in
     // the arch it applies to (all of them, or its `configs`) to produce
     // one compiled variant per `(size, preset)` pair. Per-HF-repo drift (e.g.
-    // TinyLlama-GPTQ's vocab_size=32003 vs the dense base's 32000)
-    // lands as `<size>-<preset>.overrides.json` files that deep-
-    // merge last.
+    // an OptiQ checkpoint's per-module widths) lands as
+    // `<size>-<preset>.overrides.json` files that deep-merge last.
     //
     // Universal fan-out is only compile-affordable because codegen
     // does cross-variant forward-fn deduplication — variants with
@@ -1082,9 +1081,7 @@ fn load_dir_mode(
     // that dedup, N sizes × M presets quickly blow up release-build
     // LLVM work.
     // A target skips the quant variants it does not lower (`TargetEmitter::lowers_preset`, e.g.
-    // awq-gemm / gptq-* / bnb-nf4-dq / fp8-* / ct-int4-sym / ggml on one) —
-    // their on-disk layouts route through `MarlinFusedGateUpSiluMul` /
-    // `Bnb4Linear` / `Fp8Linear` / `GgmlLinear` impls that its
+    // fp8-* on one) — their on-disk layouts route through `Fp8Linear` impls that its
     // kernels have no claimants for, so its lowering would explode with
     // `UnclaimedTile` on the first quant tile. A preset being
     // skipped this way means it was never `quant_preset_active`
@@ -1518,9 +1515,9 @@ impl DeclaredPreset {
 }
 
 /// The presets declared in an arch's `quantizations.json` (empty if the arch has none). Each entry
-/// is either a bare preset name (`"fp8-..."`, `"ggml"`) or a single-key object: its preset's
-/// `"configs"`, and registration data for its runtime side (picked up separately by
-/// `load_gguf_spec`). Shared by the dense suppression and the overlay-synthesis loop in
+/// is either a bare preset name (`"fp8-..."`) or a single-key object: its preset's
+/// `"configs"`.
+/// Shared by the dense suppression and the overlay-synthesis loop in
 /// `load_dir_mode`, so the two can never see a different preset list.
 fn declared_presets(quantizations_path: &Path) -> Result<Vec<DeclaredPreset>, ConfigError> {
     if !quantizations_path.is_file() {
@@ -1569,179 +1566,6 @@ fn declared_preset_names(quantizations_path: &Path) -> Result<Vec<String>, Confi
         .into_iter()
         .map(|p| p.name)
         .collect())
-}
-
-/// Per-arch GGUF registration data harvested from `quantizations.json`.
-/// Populated only when the arch's quantizations list contains a `"ggml"`
-/// entry (string or object form). Forwarded into the
-/// `scratchy_quantizations::gguf::register!` call the macro emits.
-#[derive(Debug, Clone)]
-pub struct GgufSpec {
-    /// GGUF `general.architecture` override. Defaults to the `arch`
-    /// ident on the `#[forward]` block; set explicitly when the arch
-    /// reports a non-matching tag (Mistral GGUFs report `"llama"`,
-    /// DeepSeek-V2 `"deepseek2"`, etc.).
-    pub gguf_arch: Option<String>,
-    pub qk_permute: bool,
-    pub llama3_rope_scaling_inference: bool,
-    /// Per-suffix tensor renames: `(gguf_suffix, hf_suffix)` pairs.
-    pub tensor_renames: Vec<(String, String)>,
-    /// `(gguf_key_template, extra_key)` u32 reads. The template may
-    /// contain `{arch}` which `apply_metadata` substitutes.
-    pub metadata_u32: Vec<(String, String)>,
-    pub metadata_f32: Vec<(String, String)>,
-    /// Constants always inserted into `HfModelConfig.extra` (split by
-    /// numeric type so the macro can emit the right `GgufDefault`
-    /// variant).
-    pub metadata_defaults_u32: Vec<(String, u32)>,
-    pub metadata_defaults_f32: Vec<(String, f32)>,
-    /// Subtracted from every rmsnorm weight at GGUF load time. Lets
-    /// archs (Gemma2/3) whose llama.cpp converter pre-bakes a
-    /// constant into the stored weight recover the canonical "raw w"
-    /// shape so the runtime kernel's `(w + offset)` fold isn't
-    /// double-applied. Default 0.0.
-    pub norm_weight_offset: f32,
-    /// Whether this arch is the canonical owner of the gguf tag —
-    /// the only crate that emits the inventory `scratchy_quantizations::gguf::register!`
-    /// call. Default `true`. Set `false` on non-canonical claimants
-    /// (e.g. Mistral for `"llama"`, deepseek-v3-flat for `"deepseek2"`)
-    /// so a single deterministic spec covers each gguf_arch. The arch
-    /// still gets a `-ggml` overlay variant + `gguf_archs` entry in
-    /// its `ArchRegistration` row so the dispatcher tries it.
-    pub register_spec: bool,
-}
-
-impl Default for GgufSpec {
-    fn default() -> Self {
-        Self {
-            gguf_arch: None,
-            qk_permute: false,
-            llama3_rope_scaling_inference: false,
-            tensor_renames: Vec::new(),
-            metadata_u32: Vec::new(),
-            metadata_f32: Vec::new(),
-            metadata_defaults_u32: Vec::new(),
-            metadata_defaults_f32: Vec::new(),
-            norm_weight_offset: 0.0,
-            register_spec: true,
-        }
-    }
-}
-
-/// Read the arch's `quantizations.json` and return its GGUF spec —
-/// `Some` when the list contains a `"ggml"` entry (string or object
-/// form), `None` otherwise.
-///
-/// Schema for the structured form (all fields optional):
-///
-/// ```json
-/// {"ggml": {
-///   "qk_permute": true,
-///   "gguf_arch": "llama",
-///   "tensor_renames": {
-///     "attn_qkv.weight": "self_attn.qkv_proj.weight"
-///   },
-///   "metadata_u32": {"{arch}.attention.sliding_window": "sliding_window"},
-///   "metadata_f32": {"{arch}.attention.scale": "attention_multiplier"},
-///   "metadata_defaults": {"sliding_window_pattern": 6},
-///   "llama3_rope_scaling_inference": true
-/// }}
-/// ```
-pub fn load_gguf_spec(dir: &Path) -> Result<Option<GgufSpec>, ConfigError> {
-    let path = dir.join("quantizations.json");
-    if !path.exists() {
-        return Ok(None);
-    }
-    let (_, qjson) = read_json_file(&path)?;
-    let arr = match qjson.get("quantizations").and_then(|v| v.as_array()) {
-        Some(a) => a,
-        None => return Ok(None),
-    };
-    let mut data: Option<&serde_json::Value> = None;
-    let mut found_bare = false;
-    for entry in arr {
-        if entry.as_str() == Some("ggml") {
-            found_bare = true;
-        }
-        if let Some(obj) = entry.as_object()
-            && let Some(d) = obj.get("ggml")
-        {
-            data = Some(d);
-            break;
-        }
-    }
-    if !found_bare && data.is_none() {
-        return Ok(None);
-    }
-    let mut spec = GgufSpec::default();
-    let Some(data) = data else {
-        return Ok(Some(spec));
-    };
-    let obj = data
-        .as_object()
-        .ok_or_else(|| ConfigError::BadQuantizations {
-            path: path.clone(),
-            reason: "`ggml` entry must be a string or `{\"ggml\": {<fields>}}` object",
-        })?;
-    let bad = || ConfigError::BadQuantizations {
-        path: path.clone(),
-        reason: "ggml field has wrong shape",
-    };
-    if let Some(v) = obj.get("gguf_arch").and_then(|v| v.as_str()) {
-        spec.gguf_arch = Some(v.to_string());
-    }
-    if let Some(v) = obj.get("qk_permute").and_then(|v| v.as_bool()) {
-        spec.qk_permute = v;
-    }
-    if let Some(v) = obj
-        .get("llama3_rope_scaling_inference")
-        .and_then(|v| v.as_bool())
-    {
-        spec.llama3_rope_scaling_inference = v;
-    }
-    if let Some(v) = obj.get("norm_weight_offset").and_then(|v| v.as_f64()) {
-        spec.norm_weight_offset = v as f32;
-    }
-    if let Some(v) = obj.get("register_spec").and_then(|v| v.as_bool()) {
-        spec.register_spec = v;
-    }
-    if let Some(v) = obj.get("tensor_renames") {
-        let map = v.as_object().ok_or_else(bad)?;
-        for (k, val) in map {
-            spec.tensor_renames
-                .push((k.clone(), val.as_str().ok_or_else(bad)?.to_string()));
-        }
-    }
-    if let Some(v) = obj.get("metadata_u32") {
-        let map = v.as_object().ok_or_else(bad)?;
-        for (k, val) in map {
-            spec.metadata_u32
-                .push((k.clone(), val.as_str().ok_or_else(bad)?.to_string()));
-        }
-    }
-    if let Some(v) = obj.get("metadata_f32") {
-        let map = v.as_object().ok_or_else(bad)?;
-        for (k, val) in map {
-            spec.metadata_f32
-                .push((k.clone(), val.as_str().ok_or_else(bad)?.to_string()));
-        }
-    }
-    if let Some(v) = obj.get("metadata_defaults") {
-        let map = v.as_object().ok_or_else(bad)?;
-        for (k, val) in map {
-            // Pick the variant by JSON type — integers go to u32,
-            // numbers to f32. Bools/strings are not currently used.
-            if let Some(n) = val.as_u64() {
-                spec.metadata_defaults_u32
-                    .push((k.clone(), n.try_into().map_err(|_| bad())?));
-            } else if let Some(f) = val.as_f64() {
-                spec.metadata_defaults_f32.push((k.clone(), f as f32));
-            } else {
-                return Err(bad());
-            }
-        }
-    }
-    Ok(Some(spec))
 }
 
 /// Extract a `Path::file_stem` as a String, erroring if it's
@@ -3268,26 +3092,14 @@ mod tests {
     /// lowers (`quant_preset_active`). A target lowering fewer loads fewer variants: its own
     /// compiler's tests pin its subset.
     const LLAMA_PRESETS: &[&str] = &[
-        "awq-gemm",
-        "bnb-nf4-dq",
-        "ct-int4-sym",
         "fp8-dynamic-per-tensor",
         "fp8-static-per-tensor",
-        "ggml",
-        "gptq-sym",
-        "gptq-sym-desc_act",
         "mlx-affine-b4-g64",
         "mlx-affine-b4-g64-qembed",
-        "nvfp4",
     ];
     const QWEN2_PRESETS: &[&str] = &[
-        "awq-gemm",
-        "bnb-nf4-dq",
-        "ct-int4-sym",
         "fp8-dynamic-per-tensor",
         "fp8-static-per-tensor",
-        "ggml",
-        "gptq-sym",
         "mlx-affine-b4-g64",
         "mlx-affine-b4-g64-qembed",
     ];

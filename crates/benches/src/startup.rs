@@ -44,9 +44,6 @@ fn create_llm(args: &BenchStartupArgs) -> Result<LLM> {
     if let Some(ref token) = args.hf_token {
         builder = builder.hf_token(token);
     }
-    if let Some(ref gguf) = args.gguf_file {
-        builder = builder.gguf_file(gguf);
-    }
 
     builder.build()
 }

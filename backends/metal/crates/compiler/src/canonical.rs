@@ -85,12 +85,9 @@ impl ModelNamed {
             | WeightKind::AttnSinks
             | WeightKind::Tensor
             | WeightKind::GptOssMoe
-            | WeightKind::Marlin
-            | WeightKind::Bnb4
             | WeightKind::Fp8
             | WeightKind::DeepSeekMoe
-            | WeightKind::DeepSeekMoeFp8
-            | WeightKind::DeepSeekMoeGgml => None,
+            | WeightKind::DeepSeekMoeFp8 => None,
         }
     }
 }
@@ -228,12 +225,7 @@ impl SourceManifest {
                     return Ok(quote!(#pat => Some(#r::Tensor(#device)),));
                 }
                 K::GptOssMoe => quote!(GptOssMoe),
-                K::Marlin
-                | K::Bnb4
-                | K::Fp8
-                | K::DeepSeekMoe
-                | K::DeepSeekMoeFp8
-                | K::DeepSeekMoeGgml => {
+                K::Fp8 | K::DeepSeekMoe | K::DeepSeekMoeFp8 => {
                     let (source, kind) = (f.base.clone(), f.kind.clone());
                     return Err(UnboundKind { source, kind });
                 }

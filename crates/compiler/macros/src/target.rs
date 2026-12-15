@@ -74,11 +74,9 @@ pub struct LoadCx<'a> {
     pub lets: &'a [TokenStream],
     /// The fields the `lets` bound, in struct order.
     pub field_shorthand: &'a [syn::Ident],
-    /// The bindings the `lets` read: packed-split tables, and the quant preludes (each empty
-    /// when the model has no accessor of its kind).
+    /// The bindings the `lets` read: packed-split tables, and the FP8 prelude (empty when the
+    /// model has no FP8 accessor).
     pub packed_splits_prelude: &'a TokenStream,
-    pub marlin_prelude: &'a TokenStream,
-    pub bnb4_prelude: &'a TokenStream,
     pub fp8_prelude: &'a TokenStream,
     /// Whether the struct holds the RoPE table (`rotary`) and the local one (`rotary_local`).
     pub uses_rotary: bool,

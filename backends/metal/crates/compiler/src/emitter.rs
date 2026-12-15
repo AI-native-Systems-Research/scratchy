@@ -30,10 +30,9 @@ impl TargetEmitter for Metal {
     }
 
     /// The MLX presets (`mlx-affine-*`, `mlx-optiq-*`) reach the tape as the codes the kernels
-    /// read as stored, and `nvfp4` as metal's own E2M1 qmv/qmm; every other preset's kernels
-    /// (Marlin, Bnb4, Fp8, Ggml) have no metal realization.
+    /// read as stored; the fp8 presets have no metal realization.
     fn lowers_preset(&self, preset: &str) -> bool {
-        preset.starts_with("mlx-") || preset == "nvfp4"
+        preset.starts_with("mlx-")
     }
 
     /// Every affine kernel takes its own width and group, so a per-module override map lowers.
@@ -119,7 +118,7 @@ impl TargetEmitter for Metal {
                 tp_rank: u8,
             ) -> ::anyhow::Result<Weights> {
                 // Bring the relocated `load*` extension traits into scope so
-                // the path-syntax `LinearLayer::load_dense_or_ggml(...)`,
+                // the path-syntax `LinearLayer::load_dense(...)`,
                 // `RmsNorm::load(...)`, `Embedding::load(...)`,
                 // `AffineQuantEmbedding::load(...)`, … calls the body
                 // emits below resolve.

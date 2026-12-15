@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The FP4 storage formats' decode, shared by every shader that reads their codes (the qmv, qmm_t
+// The FP4 storage format's decode, shared by every shader that reads its codes (the qmv, qmm_t
 // and NAX qmm_t families): E2M1 codes — two a byte, low nibble = even element, MLX-affine int4's
 // byte layout, so the tile machinery is shared and only the per-code dequant differs (no
-// per-group bias) — under a per-group scale: NVFP4's (group 16, an FP8 scale the loader converts)
-// or MXFP4's (`scratchy_tensors::CodesFormat::Mxfp4`: group 32, an E8M0 exponent byte as written).
+// per-group bias) — under MXFP4's per-group scale (`scratchy_tensors::CodesFormat::Mxfp4`:
+// group 32, an E8M0 exponent byte as written).
 
 #pragma once
 

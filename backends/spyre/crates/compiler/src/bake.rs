@@ -4162,7 +4162,7 @@ pub(crate) fn dump_wavefront_mega(
     };
     let first = lower_at(prefix_len);
     let lowered = match first {
-        // A quant weight scheme the wavefront/superdsc lowering does not emit (int4/ggml, or fp8 until
+        // A quant weight scheme the wavefront/superdsc lowering does not emit (MXFP4, or fp8 until
         // wired) genuinely has NO superdsc bundle — skip THIS preset (return no bundle). This
         // is NOT the silent-green bug the panic below guards against: DENSE models never hit
         // UnsupportedWeight, so a dense regression still panics; only quant presets are skipped.

@@ -471,12 +471,6 @@ pub fn instruction_to_tokens(inst: &Instruction) -> TokenStream {
             let c = lit_u32(c);
             quote! { DeepSeekMoeFp8Block(#a, #b, #c) }
         }
-        I::DeepSeekMoeGgml(a, b, c) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            quote! { DeepSeekMoeGgml(#a, #b, #c) }
-        }
         I::FusedMoe(a, b, c) => {
             let a = lit_u32(a);
             let b = lit_u32(b);
@@ -631,103 +625,6 @@ pub fn instruction_to_tokens(inst: &Instruction) -> TokenStream {
             let k = lit_u32(k);
             quote! { CutlassFusedQkvRopePrefill(#a, #b, #c, #d, #e, #f, #g, #h, #i, #j, #k) }
         }
-        I::MarlinGemm(a, b, c) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            quote! { MarlinGemm(#a, #b, #c) }
-        }
-        I::MarlinFusedGateUpSiluMul(a, b, c) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            quote! { MarlinFusedGateUpSiluMul(#a, #b, #c) }
-        }
-        I::MarlinFusedGateUpGeluMul(a, b, c) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            quote! { MarlinFusedGateUpGeluMul(#a, #b, #c) }
-        }
-        I::MarlinFusedQkvRopeCache(a, b, c) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            quote! { MarlinFusedQkvRopeCache(#a, #b, #c) }
-        }
-        I::MarlinFusedQkvRopePrefill(a, b, c, d, e) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            let d = lit_u32(d);
-            let e = lit_u32(e);
-            quote! { MarlinFusedQkvRopePrefill(#a, #b, #c, #d, #e) }
-        }
-        I::Bnb4Gemm(a, b, c) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            quote! { Bnb4Gemm(#a, #b, #c) }
-        }
-        I::Bnb4FusedGateUpSiluMul(a, b, c) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            quote! { Bnb4FusedGateUpSiluMul(#a, #b, #c) }
-        }
-        I::Bnb4FusedGateUpGeluMul(a, b, c) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            quote! { Bnb4FusedGateUpGeluMul(#a, #b, #c) }
-        }
-        I::Bnb4FusedQkvRopeCache(a, b, c) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            quote! { Bnb4FusedQkvRopeCache(#a, #b, #c) }
-        }
-        I::Bnb4FusedQkvRopePrefill(a, b, c, d, e) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            let d = lit_u32(d);
-            let e = lit_u32(e);
-            quote! { Bnb4FusedQkvRopePrefill(#a, #b, #c, #d, #e) }
-        }
-        I::GgmlGemm(a, b, c) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            quote! { GgmlGemm(#a, #b, #c) }
-        }
-        I::GgmlFusedGateUpSiluMul(a, b, c) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            quote! { GgmlFusedGateUpSiluMul(#a, #b, #c) }
-        }
-        I::GgmlFusedGateUpGeluMul(a, b, c) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            quote! { GgmlFusedGateUpGeluMul(#a, #b, #c) }
-        }
-        I::GgmlFusedQkvRopeCache(a, b, c, d) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            let d = lit_bool(d);
-            quote! { GgmlFusedQkvRopeCache(#a, #b, #c, #d) }
-        }
-        I::GgmlFusedQkvRopePrefill(a, b, c, d, e) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            let d = lit_u32(d);
-            let e = lit_u32(e);
-            quote! { GgmlFusedQkvRopePrefill(#a, #b, #c, #d, #e) }
-        }
         I::Fp8Gemm(a, b, c) => {
             let a = lit_u32(a);
             let b = lit_u32(b);
@@ -807,17 +704,6 @@ pub fn instruction_to_tokens(inst: &Instruction) -> TokenStream {
             let g = lit_u32(g);
             let h = lit_u32(h);
             quote! { AffineQmm(#a, #b, #c, #d, #e, #f, #g, #h) }
-        }
-        I::Nvfp4Qmm(a, b, c, d, e, f, g, h) => {
-            let a = lit_u32(a);
-            let b = lit_u32(b);
-            let c = lit_u32(c);
-            let d = lit_u32(d);
-            let e = lit_u32(e);
-            let f = lit_u32(f);
-            let g = lit_u32(g);
-            let h = lit_u32(h);
-            quote! { Nvfp4Qmm(#a, #b, #c, #d, #e, #f, #g, #h) }
         }
         I::SynthPreAttn(a, b, c, d, e, f, g, h, i) => {
             let a = lit_u32(a);

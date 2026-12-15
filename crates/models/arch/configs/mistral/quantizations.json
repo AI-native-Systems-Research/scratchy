@@ -3,10 +3,6 @@
     "fp8-dynamic-per-tensor",
     "fp8-static-per-tensor",
     "mlx-affine-b4-g64",
-    "mlx-affine-b4-g64-qembed",
-    {"ggml": {
-      "gguf_arch": "llama",
-      "register_spec": false
-    }}
+    "mlx-affine-b4-g64-qembed"
   ]
 }

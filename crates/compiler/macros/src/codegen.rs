@@ -291,22 +291,6 @@ enum FieldLoad {
         bits: u32,
         in_features: u32,
     },
-    /// NVFP4 int4 quantized linear, single source. Emits
-    /// `LinearLayer::load_nvfp4_quant` (forward-time `nvfp4_qmv` /
-    /// `nvfp4_qmm_t`). `group_size` from `quantization_config` (16);
-    /// bits is always 4.
-    LinearNvfp4 { prefix: String, group_size: u32 },
-    /// Fused-concat NVFP4 int4 quantized linear. `qkv_proj`
-    /// / `gate_up_proj` ship as separate NVFP4 triples in ModelOpt
-    /// checkpoints; the forward DSL fuses them. Emits
-    /// `LinearLayer::load_nvfp4_quant_concat` (per-prefix fold, byte-
-    /// concat packed weight + folded scales along dim 0). Concat is
-    /// valid because each projection's global scale is folded into its
-    /// per-group F16 scales before concatenation.
-    LinearNvfp4Concat {
-        prefixes: Vec<String>,
-        group_size: u32,
-    },
     /// `LinearLayer::load_raw(gw, key)` — reads `<key>` verbatim
     /// (no `.weight` / `.bias` suffix). Used for `nn.Parameter` weights
     /// (e.g. Gemma3 MM projector's `mm_input_projection_weight`) declared
@@ -332,33 +316,6 @@ enum FieldLoad {
     LinearTiedToEmbedding {
         embed_ident: syn::Ident,
         affine: Option<(u32, u32)>,
-    },
-    /// 4-bit packed INT4 linear that feeds a Marlin GEMM. Single-
-    /// source (one prefix) or fused (multiple prefixes concat along
-    /// dim N → one wider `MarlinLinear`). `format` selects the
-    /// on-disk convention (AWQ vs GPTQ); only the loader fn name
-    /// and a couple of storage-specific args (`desc_act` for GPTQ)
-    /// vary, so a single arm emits both. Emits
-    /// `MarlinLinear::load_{awq,gptq}[_concat]` against the
-    /// ambient `__marlin_ws` / `__device_id` bindings that
-    /// [`emit_weights_struct`] plants at the top of `Weights::load`
-    /// when any Marlin accessor is present.
-    MarlinLinear { prefixes: Vec<String> },
-    /// BitsAndBytes 4-bit packed linear. Single prefix
-    /// (`Bnb4bitLinear::load`) or fused across several
-    /// (`Bnb4bitLinear::load_concat` — packed nibbles + absmax
-    /// byte-concat along the N axis). Consumes the shared
-    /// `__bnb_code` + `__bnb_scratch` bindings the
-    /// [`emit_weights_struct`] prelude plants when any BNB4
-    /// accessor is present.
-    Bnb4Linear {
-        prefixes: Vec<String>,
-        /// Per-shard output dims — `sum()` is the fused
-        /// `out_features` the loader hands to `Bnb4bitLinear`.
-        /// Single-prefix loads carry one entry.
-        out_features_per_shard: Vec<u32>,
-        in_features: u32,
-        blocksize: u32,
     },
     /// FP8 E4M3 linear. Single prefix (`Fp8Linear::load`) or fused
     /// across several (`Fp8Linear::load_concat` — max-scale merge,
@@ -396,22 +353,6 @@ enum FieldLoad {
     /// FP8 blockwise-quantized analog of `DeepSeekV2Moe` — DeepSeek-V3
     /// official 671B and Kimi K2 official checkpoints.
     DeepSeekV2Fp8BlockMoe {
-        prefix: String,
-        n_routed_experts: usize,
-        n_shared_experts: usize,
-        top_k: usize,
-        moe_intermediate_size: usize,
-        hidden_size: usize,
-        norm_topk_prob: bool,
-        routed_scaling_factor: f32,
-        use_sigmoid: bool,
-        n_expert_group: usize,
-        topk_group: usize,
-    },
-    /// GGML/GGUF analog of `DeepSeekV2Moe` — V2-Lite, Moonlight, K2 GGUFs.
-    /// Calls `DeepSeekV2GgmlMoELayer::load_gguf` with the same per-arch
-    /// constants. Expert weights stay quantized end-to-end.
-    DeepSeekV2GgmlMoe {
         prefix: String,
         n_routed_experts: usize,
         n_shared_experts: usize,
@@ -705,30 +646,6 @@ fn compress_affine_rows(rows: Vec<(String, u32, u32)>) -> Vec<(String, u32, u32)
     out
 }
 
-/// Per-storage-format parameters carried on a [`FieldLoad::MarlinLinear`].
-/// `group_size` lives on the outer struct because both formats share
-/// it; the enum captures the storage-specific bits.
-#[derive(Clone, Copy, Debug)]
-enum MarlinFormat {
-    Awq,
-    Gptq {
-        /// Mirrors `quantization_config.desc_act`. `true` ⇒ loader
-        /// reads `.g_idx`, argsort-permutes, and hands sort_indices
-        /// to `gptq_repack_into` so same-group columns are
-        /// contiguous post-repack.
-        desc_act: bool,
-        /// On-disk layout — `Qweight` for AutoGPTQ native
-        /// (`.qweight [K/8, N]` + `.scales [num_groups, N]`) or
-        /// `WeightPacked` for compressed-tensors repack
-        /// (`.weight_packed [N, K/8]` + `.weight_scale [N,
-        /// num_groups]`). The loader transposes CT tensors before
-        /// `gptq_repack_into`, so the downstream kernel path is
-        /// identical regardless of which layout this variant came
-        /// from.
-        layout: crate::quantization::GptqLayout,
-    },
-}
-
 /// MoE config bits shared by `DeepSeekV2Moe` and `DeepSeekV2Fp8BlockMoe`
 /// FieldLoad variants. Reads the per-variant config JSON once and falls
 /// back to the model's `bounds` / `scalars` map when a key is absent.
@@ -957,8 +874,8 @@ fn read_deepseek_moe_cfg(
 /// weight doesn't have. Names the config (`model.source_stem`) and the
 /// offending accessor so the next person knows instantly WHICH config
 /// variant (verbatim vs quantized) and WHICH weight slot tripped it —
-/// the old `custom attribute panicked` text named neither. The five
-/// storage-gated panics (Marlin/Bnb4/Fp8/AffineQuantEmbedding/
+/// the old `custom attribute panicked` text named neither. The three
+/// storage-gated panics (Fp8/AffineQuantEmbedding/
 /// LinearAffine) route through here; they stay HARD ERRORS because their
 /// matchers gate on storage, so a Dense source provably can't select
 /// them — reaching the panic means a real matcher or manifest bug.
@@ -1056,9 +973,6 @@ fn plan_field_load(
     let is_gpt_oss_moe = ty.ends_with("::GptOssMoELayer")
         || ty == "GptOssMoELayer"
         || ty.ends_with("layers_moe::GptOssMoELayer");
-    let is_deepseek_v2_ggml_moe = ty.ends_with("::DeepSeekV2GgmlMoELayer")
-        || ty == "DeepSeekV2GgmlMoELayer"
-        || ty.ends_with("layers_moe::DeepSeekV2GgmlMoELayer");
     let is_gated_delta_net = ty.ends_with("::GatedDeltaNetLayer")
         || ty == "GatedDeltaNetLayer"
         || ty.ends_with("layers::GatedDeltaNetLayer");
@@ -1085,12 +999,6 @@ fn plan_field_load(
         ty.ends_with("::GpuTensor") || ty == "GpuTensor" || ty.ends_with("tensor::GpuTensor");
     let is_linear =
         ty.ends_with("::LinearLayer") || ty == "LinearLayer" || ty.ends_with("layers::LinearLayer");
-    let is_marlin = ty.ends_with("::MarlinLinear")
-        || ty == "MarlinLinear"
-        || ty.ends_with("layers::MarlinLinear");
-    let is_bnb4 = ty.ends_with("::Bnb4bitLinear")
-        || ty == "Bnb4bitLinear"
-        || ty.ends_with("layers::Bnb4bitLinear");
     // Post-Fp8AnyLinear: the macro-emitted field type is always
     // `Fp8AnyLinear` (the wrapper enum). Whether to load as `Std`
     // or `Block` is decided per-weight from the on-disk storage
@@ -1104,184 +1012,6 @@ fn plan_field_load(
         .iter()
         .map(|(id, idx)| safetensors_prefix(program.weight_naming(), &model.arch, *id, *idx))
         .collect();
-
-    if is_marlin {
-        // Marlin accessors are always emitted by a quant-aware impl
-        // whose sources resolve to an AWQ or GPTQ storage format.
-        // Group size + format must agree across every source of a
-        // fused accessor (HF's fused-QKV/gate-up layers share one
-        // quantization); mismatch is a data-integrity error in the
-        // upstream HF repo, so we panic at macro-expansion time
-        // rather than silently emit a wrong loader.
-        let mut resolved: Option<(MarlinFormat, u32)> = None;
-        for (wid, _idx) in &accessor.source_weights {
-            let fmt =
-                crate::quantization::storage_format_for_weight(program, fuf, *wid, None, model);
-            let (mf, g) = match fmt {
-                crate::quantization::StorageFormat::Awq { group_size: g, .. } => {
-                    (MarlinFormat::Awq, g)
-                }
-                crate::quantization::StorageFormat::Gptq {
-                    group_size: g,
-                    desc_act,
-                    layout,
-                    ..
-                } => (MarlinFormat::Gptq { desc_act, layout }, g),
-                other => panic!(
-                    "{}",
-                    storage_requirement_error(
-                        model,
-                        accessor,
-                        "Marlin (Awq|Gptq)",
-                        &format!("{other:?}"),
-                    )
-                ),
-            };
-            match &resolved {
-                None => resolved = Some((mf, g)),
-                Some((existing_mf, existing_g)) => {
-                    // Format mismatch (one source Awq, another Gptq)
-                    // would require two different loaders for one
-                    // fused accessor — HF never mixes formats within
-                    // a single MergedColumnParallelLinear.
-                    let format_match = matches!(
-                        (existing_mf, &mf),
-                        (MarlinFormat::Awq, MarlinFormat::Awq)
-                            | (MarlinFormat::Gptq { .. }, MarlinFormat::Gptq { .. })
-                    );
-                    if !format_match {
-                        panic!(
-                            "accessor `{}` fuses sources with mismatched Marlin formats \
-                                 ({existing_mf:?} vs {mf:?})",
-                            accessor.name,
-                        );
-                    }
-                    if *existing_g != g {
-                        panic!(
-                            "accessor `{}` fuses sources with mismatched group_size \
-                                 (saw {existing_g} then {g})",
-                            accessor.name,
-                        );
-                    }
-                    // desc_act and on-disk layout have to agree
-                    // across sources — `.g_idx` is shared at the K
-                    // axis, so fused-QKV sub-weights either all
-                    // carry it or none do; a mixed AutoGPTQ /
-                    // compressed-tensors fusion would be an upstream
-                    // packaging error that would produce garbage
-                    // after the repack.
-                    if let (
-                        MarlinFormat::Gptq {
-                            desc_act: existing_desc_act,
-                            layout: existing_layout,
-                        },
-                        MarlinFormat::Gptq { desc_act, layout },
-                    ) = (existing_mf, &mf)
-                    {
-                        if *existing_desc_act != *desc_act {
-                            panic!(
-                                "accessor `{}` fuses GPTQ sources with mismatched desc_act \
-                                     (saw {existing_desc_act} then {desc_act})",
-                                accessor.name,
-                            );
-                        }
-                        if *existing_layout != *layout {
-                            panic!(
-                                "accessor `{}` fuses GPTQ sources with mismatched layouts \
-                                     ({existing_layout:?} vs {layout:?})",
-                                accessor.name,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        // Resolved for its CHECK, not its value: the format/group-size it yields was stored on
-        // the variant and never read back. The accessor must still declare a source weight.
-        resolved.expect("MarlinLinear accessor declares at least one source weight");
-        return FieldLoad::MarlinLinear { prefixes };
-    }
-
-    if is_bnb4 {
-        // Each source weight's manifest shape evaluated against the
-        // arch's bounds gives `[out_features, in_features]`. Fused
-        // BNB4 concats along N, so every shard must agree on
-        // `in_features`; the loader takes `out_features_per_shard`
-        // + one shared `in_features`. Mismatched in_features is an
-        // upstream repo bug — panic at macro-expansion time.
-        let (mut out_per_shard, mut in_features, mut blocksize) =
-            (Vec::<u32>::new(), None::<u32>, None::<u32>);
-        for (wid, _idx) in &accessor.source_weights {
-            let fmt =
-                crate::quantization::storage_format_for_weight(program, fuf, *wid, None, model);
-            let bs = match fmt {
-                crate::quantization::StorageFormat::Bnb4 { blocksize: bs, .. } => bs,
-                other => panic!(
-                    "{}",
-                    storage_requirement_error(model, accessor, "BNB4", &format!("{other:?}"))
-                ),
-            };
-            if let Some(existing) = blocksize
-                && existing != bs
-            {
-                panic!(
-                    "accessor `{}` fuses BNB4 sources with mismatched blocksize \
-                         ({existing} then {bs})",
-                    accessor.name,
-                );
-            }
-            blocksize = Some(bs);
-
-            let segments = program.weights.path(*wid);
-            let dotted = segments.join(".");
-            let shape = manifest.lookup(segments).unwrap_or_else(|| {
-                panic!(
-                    "accessor `{}`: weight `{dotted}` missing from weights manifest; \
-                     required for BNB4 out_features/in_features evaluation",
-                    accessor.name,
-                )
-            });
-            if shape.len() != 2 {
-                panic!(
-                    "accessor `{}`: BNB4 source weight `{dotted}` has shape len \
-                     {} (expected 2 for a matmul)",
-                    accessor.name,
-                    shape.len(),
-                );
-            }
-            let in_f =
-                crate::shape::eval_closed_dim(&shape[0], &model.bounds).unwrap_or_else(|| {
-                    panic!(
-                        "accessor `{}`: can't resolve in_features for `{dotted}`",
-                        accessor.name
-                    )
-                }) as u32;
-            let out_f =
-                crate::shape::eval_closed_dim(&shape[1], &model.bounds).unwrap_or_else(|| {
-                    panic!(
-                        "accessor `{}`: can't resolve out_features for `{dotted}`",
-                        accessor.name
-                    )
-                }) as u32;
-            if let Some(existing) = in_features
-                && existing != in_f
-            {
-                panic!(
-                    "accessor `{}` fuses BNB4 sources with mismatched in_features \
-                         ({existing} then {in_f})",
-                    accessor.name,
-                );
-            }
-            in_features = Some(in_f);
-            out_per_shard.push(out_f);
-        }
-        return FieldLoad::Bnb4Linear {
-            prefixes,
-            out_features_per_shard: out_per_shard,
-            in_features: in_features.expect("at least one source weight"),
-            blocksize: blocksize.expect("at least one source weight"),
-        };
-    }
 
     if is_fp8_any {
         // The accessor's emitted field type is `Fp8AnyLinear`. We
@@ -1335,31 +1065,6 @@ fn plan_field_load(
         let prefix = prefixes.into_iter().next().unwrap();
         let cfg = read_deepseek_moe_cfg(model, BundleDims::of(accessor, program, model), accessor);
         return FieldLoad::DeepSeekV2Fp8BlockMoe {
-            prefix,
-            n_routed_experts: cfg.n_routed_experts,
-            n_shared_experts: cfg.n_shared_experts,
-            top_k: cfg.top_k,
-            moe_intermediate_size: cfg.moe_intermediate_size,
-            hidden_size: cfg.hidden_size,
-            norm_topk_prob: cfg.norm_topk_prob,
-            routed_scaling_factor: cfg.routed_scaling_factor,
-            use_sigmoid: cfg.use_sigmoid,
-            n_expert_group: cfg.n_expert_group,
-            topk_group: cfg.topk_group,
-        };
-    }
-
-    if is_deepseek_v2_ggml_moe {
-        assert_eq!(
-            prefixes.len(),
-            1,
-            "DeepSeekV2GgmlMoELayer accessor `{}` with {} sources (expected 1 per layer)",
-            accessor.name,
-            prefixes.len(),
-        );
-        let prefix = prefixes.into_iter().next().unwrap();
-        let cfg = read_deepseek_moe_cfg(model, BundleDims::of(accessor, program, model), accessor);
-        return FieldLoad::DeepSeekV2GgmlMoe {
             prefix,
             n_routed_experts: cfg.n_routed_experts,
             n_shared_experts: cfg.n_shared_experts,
@@ -1489,8 +1194,8 @@ fn plan_field_load(
         // G5b: this accessor is OP-keyed (selected by the `GemmaMoe` op),
         // not storage-gated — so the Dense/verbatim config reaches it too.
         // Op-keyed arms MUST default their storage params, never panic on
-        // non-matching storage (unlike the storage-gated Marlin/Bnb4/Fp8/
-        // Affine arms above, which route through storage_requirement_error).
+        // non-matching storage (unlike the storage-gated Fp8/Affine arms
+        // above, which route through storage_requirement_error).
         assert_eq!(
             prefixes.len(),
             1,
@@ -1519,14 +1224,6 @@ fn plan_field_load(
             crate::quantization::StorageFormat::Mlx(codes) if codes.is_affine() => {
                 (codes.group(), codes.bits())
             }
-            // compressed-tensors INT4 experts (cyankiwi g32): pass the REAL
-            // (group_size, bits) through. The marlin expert load uses
-            // `cfg.group_size` to size `num_groups` and permute the scales,
-            // so the mlx g64 default would misindex the g32 weight_scale
-            // (half the groups) → garbage expert output.
-            crate::quantization::StorageFormat::Gptq {
-                group_size, bits, ..
-            } => (group_size, bits),
             _ => (64, 4),
         };
         return FieldLoad::GemmaSwitchGlu {
@@ -1911,50 +1608,6 @@ fn plan_field_load(
             };
         }
 
-        // NVFP4 int4 storage: every source weight resolves to
-        // `StorageFormat::Nvfp4`. Single-source → LinearNvfp4; fused
-        // (qkv_proj / gate_up_proj) → LinearNvfp4Concat. Mixed Nvfp4 /
-        // non-Nvfp4 fuse is an upstream manifest authoring error and
-        // panics at compile time.
-        let mut nvfp4_gs: Option<u32> = None;
-        let mut any_non_nvfp4 = false;
-        for (wid, _idx) in &accessor.source_weights {
-            match crate::quantization::storage_format_for_weight(program, fuf, *wid, None, model) {
-                crate::quantization::StorageFormat::Nvfp4 { group_size } => {
-                    if let Some(eg) = nvfp4_gs
-                        && eg != group_size
-                    {
-                        panic!(
-                            "accessor `{}` fuses Nvfp4 sources with mismatched group_size \
-                             ({eg} vs {group_size})",
-                            accessor.name,
-                        );
-                    }
-                    nvfp4_gs = Some(group_size);
-                }
-                _ => any_non_nvfp4 = true,
-            }
-        }
-        if let Some(group_size) = nvfp4_gs {
-            if any_non_nvfp4 {
-                panic!(
-                    "accessor `{}` fuses Nvfp4 and non-Nvfp4 source weights — \
-                     the macro can't emit a unified Linear arm for mixed storage",
-                    accessor.name,
-                );
-            }
-            if prefixes.len() == 1 {
-                return FieldLoad::LinearNvfp4 {
-                    prefix: prefixes.into_iter().next().unwrap(),
-                    group_size,
-                };
-            }
-            return FieldLoad::LinearNvfp4Concat {
-                prefixes,
-                group_size,
-            };
-        }
-
         if prefixes.len() == 1 {
             // `kind: "raw_linear"` opt-in (per the per-arch
             // weights manifest): the underlying tensor is an
@@ -2013,9 +1666,7 @@ pub(crate) fn rms_norm_eps(model: &ModelParams) -> f32 {
 /// store gains zero-centered, effective gain `1 + weight`), every RMSNorm
 /// op carries it in its gain convention (`to_wavefront`'s `RmsNorm` arm) and
 /// `NORM_WEIGHT_OFFSET` bakes it for the kernels that read no convention. The
-/// GDN gated RMSNorm uses its own kernel and is unaffected. Distinct
-/// from the GGUF-only `norm_weight_offset` (a load-time SUBTRACTION that
-/// un-bakes a converter's pre-applied constant). Default 0.0.
+/// GDN gated RMSNorm uses its own kernel and is unaffected. Default 0.0.
 // `pub(crate)`: also consulted by a target's normed rope-append lowering
 // (the synth norm prologue is only bit-correct for offset-0 models).
 pub(crate) fn norm_weight_runtime_offset(model: &ModelParams) -> f32 {
@@ -2132,21 +1783,12 @@ fn expert_input_probe(
 /// 1. **Embedding shape** matches `(vocab_size, hidden_size)` from
 ///    config.json. Rules out arches with a different width or vocab.
 /// 2. **Last-layer tensor present** (`model.layers.{N-1}.self_attn.q_proj.<suffix>`)
-///    where `suffix` is `qweight` for AWQ/GPTQ, `weight` for dense.
+///    where `suffix` is the format's positive sniff (`weight_scale` for
+///    FP8, `weight` for dense and MLX).
 /// 3. **Next-layer tensor absent** (same name with layer `N`). Rules
 ///    out larger compiled variants with the same suffix.
-/// 4. **Opposite-suffix tensor absent**. Rules out the other
-///    dense-vs-quant twin (GPTQ vs AWQ share the qweight suffix —
-///    they're distinguished by check #5).
-/// 5. **Quant-format shape check**. When the compiled variant is
-///    AWQ or GPTQ, the `qweight` shape discriminates:
-///    `[K, N/8]` is AWQ, `[K/8, N]` is GPTQ. For the q_proj
-///    specifically both dims are `hidden_size`, so checking
-///    `shape[0] == hidden_size` (AWQ) vs `shape[0] == hidden_size/8`
-///    (GPTQ) is enough. Without this check a GPTQ model would
-///    fingerprint-match an AWQ variant of the same arch+width and
-///    the emitted `load_awq` loader would panic in
-///    `awq_to_marlin_zero_points`.
+/// 4. **Opposite-suffix tensor absent**. Rules out a quant twin.
+/// 5. **Quant-format shape check** (MLX-affine: the packed width).
 /// 6. **RoPE base frequency** matches the `rope_theta` this variant
 ///    baked, when the config declared one and the caller supplied
 ///    one. The only discriminator for variant groups that are
@@ -2168,7 +1810,6 @@ fn expert_input_probe(
 fn emit_fingerprint_check(
     model: &ModelParams,
     manifest: &crate::weights_manifest::WeightsManifest,
-    tp_world_size: u8,
     affine_rows: &[(String, u32, u32)],
     expert_input: Option<&ExpertInputProbe>,
 ) -> TokenStream {
@@ -2191,42 +1832,17 @@ fn emit_fingerprint_check(
         .unwrap_or(vocab_size);
 
     // Pick the on-disk tensor suffix per compiled variant's
-    // `quantization_config`. AutoGPTQ + AWQ both ship `.qweight`;
-    // compressed-tensors INT4 ships `.weight_packed` with the axes
-    // transposed. Dense ships `.weight`. bitsandbytes ships U8
-    // `.weight` alongside a sibling `.weight.absmax` that's unique
-    // to its storage layout — use that as the positive sniff so
-    // it's disjoint from dense bf16 `.weight`. The `opposite_suffix`
-    // is the negative check: if a compiled dense variant sees
-    // `.qweight`, that's a quant model in disguise and the
-    // fingerprint should miss.
+    // `quantization_config`. Dense ships `.weight`; FP8 ships `.weight`
+    // beside a `.weight_scale` sibling, its positive sniff. MLX-affine
+    // ships `.weight` (U32 packed) + `.scales` + `.biases`; dense's same
+    // `.weight` suffix is disjoint because the affine `tensor_info`
+    // shape gate keys on `hidden_size / pack_factor`. The
+    // `opposite_suffix` is the negative check: a `.qweight` is a
+    // checkpoint of a format no variant reads, and the fingerprint
+    // should miss.
     let (suffix, opposite_suffix) = match model.quantization.as_ref().map(|qc| &qc.method) {
-        Some(crate::quantization::QuantMethod::Gptq {
-            layout: crate::quantization::GptqLayout::WeightPacked,
-            ..
-        }) => ("weight_packed", "weight"),
-        Some(crate::quantization::QuantMethod::Bnb4 { .. }) => ("weight.absmax", "qweight"),
         Some(crate::quantization::QuantMethod::Fp8 { .. }) => ("weight_scale", "qweight"),
-        // GGUF ships the same `.weight` suffix as dense (the loader
-        // stores the quantized tensor under the HF-style name) — the
-        // disambiguator vs Dense is `gw.is_gguf()` (added below in
-        // qweight_shape_gate) plus the absence of fp8/bnb4 markers
-        // at `.weight_scale` / `.weight.absmax`.
-        Some(crate::quantization::QuantMethod::Ggml) => ("weight", "qweight"),
-        // MLX-affine ships `.weight` (U32 packed) + `.scales` + `.biases`
-        // sibling triple. Dense's same `.weight` suffix is disjoint
-        // because the affine `tensor_info` shape gate above keys on
-        // `hidden_size / pack_factor` rather than `hidden_size`.
-        Some(crate::quantization::QuantMethod::Mlx { .. }) => ("weight", "qweight"),
-        // NVFP4 ships `.weight` (U8 packed E2M1) + `.weight_scale`
-        // (fp8 block scale) + `.weight_scale_2` (f32 global). The
-        // `.weight_scale_2` global is unique to NVFP4 — FP8 has only
-        // `.weight_scale`, dense/AWQ/GPTQ have neither — so it's the
-        // positive sniff that disambiguates NVFP4 from every other
-        // format. `.qweight` (absent) is the negative.
-        Some(crate::quantization::QuantMethod::Nvfp4 { .. }) => ("weight_scale_2", "qweight"),
-        Some(_) => ("qweight", "weight"),
-        None => ("weight", "qweight"),
+        Some(crate::quantization::QuantMethod::Mlx { .. }) | None => ("weight", "qweight"),
     };
 
     let last_layer = num_hidden_layers.saturating_sub(1);
@@ -2311,43 +1927,14 @@ fn emit_fingerprint_check(
         &dec_root,
         &format!("layers.{marker_layer}.{fp_leaf}.{opposite_suffix}"),
     );
-    // BNB4 checkpoints ship the U8-packed nibbles at `.weight`
-    // (same suffix as dense bf16 weights) with a sibling
-    // `.weight.absmax` that's unique to bitsandbytes. Dense + AWQ
-    // + GPTQ + CT variants must reject when absmax is present; the
-    // BNB4 variant itself uses `.weight.absmax` as the positive
-    // sniff and doesn't need the rejection.
-    let bnb4_exclusion = matches!(
-        model.quantization.as_ref().map(|qc| &qc.method),
-        Some(crate::quantization::QuantMethod::Bnb4 { .. })
-    );
-    let bnb4_marker_tensor = under_root(
-        &dec_root,
-        &format!("layers.{marker_layer}.{fp_leaf}.weight.absmax"),
-    );
-    let bnb4_marker_tensor = bnb4_marker_tensor.as_str();
     // FP8 checkpoints ship `.weight` (FP8E4M3 bytes — same suffix
-    // as dense bf16) alongside a sibling `.weight_scale`. Dense /
-    // AWQ / native-GPTQ / BNB4 variants must reject when
-    // `.weight_scale` is present; the FP8 variant itself keys off
-    // this tensor in its suffix-based checks and doesn't need the
-    // rejection. Compressed-tensors INT4 (`GptqLayout::WeightPacked`)
-    // ALSO ships `.weight_scale` (as the group-scale tensor) — its
-    // own qweight-shape gate on `.weight_packed` already makes it
-    // disjoint from FP8, so skip the fp8 exclusion for it to avoid
-    // false-rejecting CT-INT4 checkpoints.
-    // NVFP4 also carries `.weight_scale` (its fp8-e4m3 block scale), so
-    // it must be excluded from the FP8-marker rejection or it would
-    // reject its own checkpoint. Its positive sniff is `.weight_scale_2`,
-    // which FP8 lacks, so the two stay disjoint.
+    // as dense bf16) alongside a sibling `.weight_scale`. Dense and
+    // MLX variants must reject when `.weight_scale` is present; the
+    // FP8 variant itself keys off this tensor in its suffix-based
+    // checks and doesn't need the rejection.
     let fp8_exclusion = matches!(
         model.quantization.as_ref().map(|qc| &qc.method),
         Some(crate::quantization::QuantMethod::Fp8 { .. })
-            | Some(crate::quantization::QuantMethod::Nvfp4 { .. })
-            | Some(crate::quantization::QuantMethod::Gptq {
-                layout: crate::quantization::GptqLayout::WeightPacked,
-                ..
-            })
     );
     let fp8_marker_tensor = under_root(
         &dec_root,
@@ -2356,10 +1943,9 @@ fn emit_fingerprint_check(
     let fp8_marker_tensor = fp8_marker_tensor.as_str();
     // MLX-affine marker exclusion. `mlx_lm.convert` ships every
     // quantized linear as a `.{weight,scales,biases}` triple. The
-    // packed `.weight` (U32) shares its suffix with dense bf16 and
-    // gptq's `.weight_packed`, so the only disjoint marker is the
-    // `.scales` sibling. Dense / AWQ / native-GPTQ / CT-INT4 / BNB4 /
-    // FP8 variants must reject when this sibling exists on layer.0
+    // packed `.weight` (U32) shares its suffix with dense bf16, so the
+    // only disjoint marker is the `.scales` sibling. Dense and FP8
+    // variants must reject when this sibling exists on layer.0
     // q_proj — otherwise an MLX 4bit checkpoint with a dense
     // `embed_tokens` (the untied case, e.g.
     // `mlx-community/Meta-Llama-3-8B-Instruct-4bit`) fingerprint-
@@ -2382,11 +1968,6 @@ fn emit_fingerprint_check(
     // than emit `if !#exclusion && gw.contains(..)`: an excluded variant emits
     // nothing, a non-excluded one emits a plain `if gw.contains(..)`. Keeps the
     // generated fingerprint free of `!true`/`!false` (clippy nonminimal_bool).
-    let bnb4_marker_check = if bnb4_exclusion {
-        quote! {}
-    } else {
-        quote! { if gw.contains(#bnb4_marker_tensor) { return false; } }
-    };
     let fp8_marker_check = if fp8_exclusion {
         quote! {}
     } else {
@@ -2399,21 +1980,10 @@ fn emit_fingerprint_check(
     };
 
     let hidden_lit = proc_macro2::Literal::usize_unsuffixed(hidden_size as usize);
-    // GGUF's on-disk loader (`GgufGpuWeights::load`) pre-shards
-    // `ShardDim0` tensors — including `embed_tokens` — at file-read
-    // time.
-    // At tp>1 the per-rank embed shape is `[vocab_size / tp, hidden]`,
-    // so the fingerprint's vocab literal must match the sharded dim-0.
     // Safetensors variants keep the full tensor in memory (sharding
     // happens inside the codegen-emitted `_sharded` load helpers AFTER
-    // `fingerprint_matches` runs), so their vocab literal stays whole.
-    let vocab_for_fp = match model.quantization.as_ref().map(|qc| &qc.method) {
-        Some(crate::quantization::QuantMethod::Ggml) if tp_world_size > 1 => {
-            embed_rows / (tp_world_size as u64)
-        }
-        _ => embed_rows,
-    };
-    let vocab_lit = proc_macro2::Literal::usize_unsuffixed(vocab_for_fp as usize);
+    // `fingerprint_matches` runs), so the vocab literal stays whole.
+    let vocab_lit = proc_macro2::Literal::usize_unsuffixed(embed_rows as usize);
 
     // HF-config disambiguator: variants of the same arch that share
     // on-disk tensor shapes (Phi-3-mini-4k vs Phi-3.5-mini-128k) only
@@ -2491,8 +2061,8 @@ fn emit_fingerprint_check(
         let tol_lit = proc_macro2::Literal::f64_unsuffixed(theta.abs() * 1e-9);
         quote! {
             // Permissive on `None` (see `HfFingerprint::rope_theta`): a caller
-            // that cannot trust its source's value — the cuda worker for GGUF —
-            // leaves the variant's baked value authoritative.
+            // that has no value (a `config.json` declaring none) leaves the
+            // variant's baked value authoritative.
             if let Some(theta) = hf.rope_theta
                 && (theta - #theta_lit).abs() > #tol_lit
             {
@@ -2522,84 +2092,10 @@ fn emit_fingerprint_check(
         None => quote! {},
     };
 
-    // Per-format qweight-shape gate. AWQ/GPTQ/CT all pack 4-bit
-    // weights but into different axis orders — this gate is the
-    // only way to distinguish compiled variants of the same
-    // arch+size that differ only in quantization method/layout.
-    //
-    //   AWQ            `.qweight`       [K, N/8]     → shape[0] == hidden
-    //   GPTQ  native   `.qweight`       [K/8, N]     → shape[0] == hidden/8
-    //   GPTQ  CT       `.weight_packed` [N, K/8]     → shape[0] == hidden (== N for q_proj, N==K)
-    //
-    // For q_proj specifically `N == K == hidden_size`, so the AWQ
-    // and CT gates coincide on `shape[0] == hidden_size`. The
-    // `suffix` picked above (`qweight` vs `weight_packed`) is what
-    // makes them disjoint — a CT model doesn't ship `.qweight`.
+    // Per-format packed-shape gate. FP8 and dense have none: their
+    // suffix and marker checks above distinguish them.
     let qweight_shape_gate: TokenStream = match model.quantization.as_ref().map(|qc| &qc.method) {
-        Some(crate::quantization::QuantMethod::Awq { .. }) => {
-            let k_lit = hidden_lit.clone();
-            quote! {
-                match gw.tensor_info(#last_tensor) {
-                    Some((shape, _))
-                        if shape.len() == 2 && shape[0] == #k_lit => {}
-                    _ => return false,
-                }
-            }
-        }
-        Some(crate::quantization::QuantMethod::Gptq {
-            layout: crate::quantization::GptqLayout::Qweight,
-            ..
-        }) => {
-            let k_packed = proc_macro2::Literal::usize_unsuffixed(hidden_size as usize / 8);
-            quote! {
-                match gw.tensor_info(#last_tensor) {
-                    Some((shape, _))
-                        if shape.len() == 2 && shape[0] == #k_packed => {}
-                    _ => return false,
-                }
-            }
-        }
-        Some(crate::quantization::QuantMethod::Gptq {
-            layout: crate::quantization::GptqLayout::WeightPacked,
-            ..
-        }) => {
-            // compressed-tensors `.weight_packed` is `[N, K/8]` (8 int4
-            // per int32 along the input axis K). Gate on the PACKED INPUT
-            // dim `shape[1] == hidden_size / 8`, not `shape[0] == hidden`:
-            // the q_proj output `N` equals hidden_size only for square
-            // attention (llama-style), but NOT for GQA archs whose
-            // `n_heads * head_dim != hidden` (e.g. Gemma-4-MoE q_proj is
-            // `[4096, 2816/8]` = `[16*256, 352]`, N=4096 != hidden=2816).
-            // The input `K == hidden_size` holds for q_proj on every arch,
-            // so `K/8` is the portable, correct discriminator.
-            let k_packed = proc_macro2::Literal::usize_unsuffixed(hidden_size as usize / 8);
-            quote! {
-                match gw.tensor_info(#last_tensor) {
-                    Some((shape, _))
-                        if shape.len() == 2 && shape[1] == #k_packed => {}
-                    _ => return false,
-                }
-            }
-        }
-        Some(crate::quantization::QuantMethod::Bnb4 { .. }) => {
-            // bitsandbytes fingerprint sniffs the `.weight.absmax`
-            // sibling itself — presence is sufficient to distinguish
-            // from dense bf16 `.weight`. No shape check: absmax
-            // length varies with blocksize (64 default) and is
-            // per-model, not worth baking into the compile-time
-            // fingerprint.
-            quote! {}
-        }
-        Some(crate::quantization::QuantMethod::Fp8 { .. }) => {
-            // FP8 fingerprint sniffs `.weight_scale` on the first
-            // q_proj — presence + shape distinguishes FP8 from every
-            // other variant. The `bnb4_exclusion` block below also
-            // rejects when `.weight.absmax` is present so FP8
-            // doesn't fingerprint-match a BNB4 checkpoint of the
-            // same arch+size.
-            quote! {}
-        }
-        Some(crate::quantization::QuantMethod::Ggml) | None => quote! {},
+        Some(crate::quantization::QuantMethod::Fp8 { .. }) | None => quote! {},
         // The probe reads the fingerprint leaf's `.scales`, so it runs only where this variant
         // reads that leaf affine: an MLX per-module map may leave it dense (Nemotron-H's
         // experts-only parity checkpoint quantizes the routed experts alone; a draft head's only
@@ -2641,14 +2137,6 @@ fn emit_fingerprint_check(
                 }
             }
         },
-        Some(crate::quantization::QuantMethod::Nvfp4 { .. }) => {
-            // NVFP4 fingerprint has no compile-time shape gate — the
-            // `.weight_scale` (float8_e4m3) + `.weight_scale_2` (f32)
-            // sibling presence and the `U8` dtype on `<prefix>.weight`
-            // are the load-time signals that distinguish it. Nothing
-            // to fingerprint at the shape level.
-            quote! {}
-        }
     };
 
     // Per-role affine BIT-WIDTH gate. The group-size gate above probes one
@@ -2734,64 +2222,6 @@ fn emit_fingerprint_check(
             }
         }
         None => quote! {},
-    };
-
-    // Backing-store reject: every non-Ggml variant must reject a
-    // GGUF-backed `GpuWeights`, and the Ggml variant must require
-    // one. Without this the dense variant's shape-only fingerprint
-    // matches a GGUF (since `gw.contains` checks the quantized map)
-    // and the dense load body's fused-QKV path fires on Ggml
-    // weights — panicking at runtime when a Cutlass instr calls
-    // `dense_weight()` on a `LinearLayer::GgmlConcat`.
-    let is_gguf_gate: TokenStream = match model.quantization.as_ref().map(|qc| &qc.method) {
-        Some(crate::quantization::QuantMethod::Ggml) => quote! {
-            if !gw.is_gguf() {
-                return false;
-            }
-        },
-        _ => quote! {
-            if gw.is_gguf() {
-                return false;
-            }
-        },
-    };
-
-    // GPTQ-Qweight desc_act disambiguation. With overlay fan-out we
-    // synthesize BOTH `gptq-sym` (desc_act=false) and
-    // `gptq-sym-desc_act` (desc_act=true) variants per dense base —
-    // both have the same `.qweight [K/8, N]` shape gate above. The
-    // `.g_idx` tensor is what the runtime actually needs to
-    // disambiguate: AutoGPTQ ships it iff desc_act=true (it encodes
-    // the activation-order permutation the loader passes to
-    // `gptq_repack_into`). desc_act=false repos either omit `.g_idx`
-    // or carry it inert; we treat presence as the signal that
-    // selects the desc_act=true variant. Without this disambiguation
-    // the alphabetically-earlier `gptq-sym` would win for a
-    // desc_act=true repo, threading `desc_act=false` through
-    // `MarlinFormat::Gptq` and producing garbage weights.
-    let g_idx_disambiguation: TokenStream = match model.quantization.as_ref().map(|qc| &qc.method) {
-        Some(crate::quantization::QuantMethod::Gptq {
-            desc_act,
-            layout: crate::quantization::GptqLayout::Qweight,
-            ..
-        }) => {
-            let g_idx_tensor_owned = under_root(&dec_root, "layers.0.self_attn.q_proj.g_idx");
-            let g_idx_tensor = g_idx_tensor_owned.as_str();
-            if *desc_act {
-                quote! {
-                    if !gw.contains(#g_idx_tensor) {
-                        return false;
-                    }
-                }
-            } else {
-                quote! {
-                    if gw.contains(#g_idx_tensor) {
-                        return false;
-                    }
-                }
-            }
-        }
-        _ => quote! {},
     };
 
     // FP8 `activation_scheme` disambiguation. Overlay fan-out may
@@ -3029,14 +2459,7 @@ fn emit_fingerprint_check(
             if gw.contains(#opposite_tensor) {
                 return false;
             }
-            // BNB4 marker exclusion — reject dense/AWQ/GPTQ/CT
-            // fingerprints when the checkpoint ships BNB4's
-            // `.weight.absmax` sibling. The BNB4 variant itself
-            // keys off this tensor in its suffix-based checks
-            // above, so this exclusion runs only for non-BNB4
-            // variants (empty for BNB4).
-            #bnb4_marker_check
-            // FP8 marker exclusion — reject dense/AWQ/GPTQ/CT/BNB4
+            // FP8 marker exclusion — reject dense/MLX
             // fingerprints when the checkpoint ships FP8's
             // `.weight_scale` sibling. The FP8 variant itself keys
             // off `.weight_scale` as its positive suffix, so this
@@ -3054,8 +2477,6 @@ fn emit_fingerprint_check(
             #affine_bit_map_gate
             // An ungated bank's experts' input width — LatentMoE vs plain MoE.
             #expert_input_check
-            #is_gguf_gate
-            #g_idx_disambiguation
             #input_scale_disambiguation
             #block_disambiguation
             #max_pos_check
@@ -3125,128 +2546,34 @@ fn emit_weights_struct(
 
     // Storage-format guard: a given accessor's `rust_type` must be
     // compatible with every one of its source weights' storage
-    // formats. The allowed pairs today:
-    //   `LinearLayer`   ↔ `Dense` | `Ggml`
-    //   `Embedding`     ↔ `Dense`
-    //   `RmsNorm`       ↔ `Dense`
-    //   `MarlinLinear`  ↔ `Awq { .. }` | `Gptq { .. }`
-    //   `Bnb4bitLinear` ↔ `Bnb4 { .. }`
-    //   `Fp8Linear`     ↔ `Fp8 { .. }`
+    // formats. The allowed pairs:
+    //   `Fp8AnyLinear` (and the FP8-block MoE) ↔ `Fp8 { .. }`
+    //   every other accessor                   ↔ `Dense` | `Mlx(_)`
     //
-    // GGUF rides on the `LinearLayer` accessor type because the
-    // runtime enum already has a `Ggml(Box<GgmlLinear>)` arm that
-    // dispatches at forward time — so codegen produces the same
-    // accessor field type for Dense and Ggml; the FieldLoad arm
-    // picks `take_quantized_linear` vs `take` based on storage.
+    // MLX pairs with the dense-style accessor types (Embedding,
+    // LinearLayer): the loader dequantizes or keeps the codes packed
+    // behind the same runtime type, and MXFP4 loads as written through
+    // the MoE banks (`GptOssMoELayer` takes its `Codes`).
     //
     // Any other pair means the solver picked an impl whose
     // declared accessor type doesn't match the bits on disk — a
-    // matcher bug. Fail at macro-expansion time so new quant
-    // formats can't slip through without a matching FieldLoad arm.
+    // matcher bug. Fail at macro-expansion time.
     for a in &accessors {
         let ty = a.rust_type.to_string().replace(' ', "");
-        let accessor_is_marlin = ty.ends_with("::MarlinLinear")
-            || ty == "MarlinLinear"
-            || ty.ends_with("layers::MarlinLinear");
-        let accessor_is_bnb4 = ty.ends_with("::Bnb4bitLinear")
-            || ty == "Bnb4bitLinear"
-            || ty.ends_with("layers::Bnb4bitLinear");
-        // FP8 accessors come through `fp8_accessor_type_for`, which
-        // post-Fp8AnyLinear-unblocker always returns `Fp8AnyLinear`.
-        // The storage-format guard accepts that type for both
-        // per-tensor / per-channel (`block_size: None`) and
-        // blockwise (`block_size: Some(_)`) FP8 storage — the
-        // Fp8AnyLinear enum dispatches at runtime on the loaded
-        // variant.
         let accessor_is_fp8_any = ty.ends_with("::Fp8AnyLinear")
             || ty == "Fp8AnyLinear"
             || ty.ends_with("layers::Fp8AnyLinear")
             || ty.ends_with("::DeepSeekV2Fp8BlockMoELayer")
             || ty == "DeepSeekV2Fp8BlockMoELayer"
             || ty.ends_with("layers_moe::DeepSeekV2Fp8BlockMoELayer");
-        // Gemma-4 SwitchGLU experts dequant their packed weights to dense BF16
-        // at LOAD (no Marlin GEMM), so this accessor pairs with BOTH MLX-affine
-        // (handled by the dense-style `(Affine, …)` arm below) AND
-        // compressed-tensors `Gptq{WeightPacked}` (cyankiwi gemma-4-26B-A4B-it
-        // AWQ-4bit) — the latter has no dense-style arm, so allow it explicitly.
-        let accessor_is_switch_glu = ty.ends_with("::SwitchGluExpertsLayer")
-            || ty == "SwitchGluExpertsLayer"
-            || ty.ends_with("layers_moe::SwitchGluExpertsLayer");
         for (wid, _idx) in &a.source_weights {
             let fmt =
                 crate::quantization::storage_format_for_weight(program, fuf, *wid, None, model);
-            let ok = (accessor_is_switch_glu
-                && matches!(
-                    fmt,
-                    crate::quantization::StorageFormat::Gptq {
-                        layout: crate::quantization::GptqLayout::WeightPacked,
-                        ..
-                    }
-                ))
-                || matches!(
-                    (
-                        &fmt,
-                        accessor_is_marlin,
-                        accessor_is_bnb4,
-                        accessor_is_fp8_any
-                    ),
-                    (
-                        crate::quantization::StorageFormat::Dense,
-                        false,
-                        false,
-                        false
-                    ) | (
-                        crate::quantization::StorageFormat::Awq { .. },
-                        true,
-                        false,
-                        false
-                    ) | (
-                        crate::quantization::StorageFormat::Gptq { .. },
-                        true,
-                        false,
-                        false
-                    ) | (
-                        crate::quantization::StorageFormat::Bnb4 { .. },
-                        false,
-                        true,
-                        false
-                    ) | (
-                        crate::quantization::StorageFormat::Fp8 { .. },
-                        false,
-                        false,
-                        true
-                    ) | (
-                        crate::quantization::StorageFormat::Ggml,
-                        false,
-                        false,
-                        false
-                    ) | (
-                        // MLX-affine pairs with the dense-style accessor
-                        // types (Embedding, LinearLayer, RmsNorm — though
-                        // RmsNorm is never quantized on disk). Under INT4
-                        // P2 the loader CPU-dequants at load time and
-                        // returns the dense runtime type, so the accessor
-                        // type stays `Embedding` / `LinearLayer` — no
-                        // separate AffineLinear runtime type is generated
-                        // by the macro.
-                        // MXFP4 likewise, through the accessors that load it as written — the
-                        // MoE banks (`GptOssMoELayer` takes its `Codes`).
-                        crate::quantization::StorageFormat::Mlx(_),
-                        false,
-                        false,
-                        false
-                    ) | (
-                        // NVFP4 pairs with the dense-style `LinearLayer`
-                        // accessor too: the FieldLoad emits
-                        // `LinearLayer::load_nvfp4_quant`, producing a
-                        // `LinearLayer::Nvfp4(..)` at runtime — the accessor
-                        // type stays `LinearLayer`, like Affine.
-                        crate::quantization::StorageFormat::Nvfp4 { .. },
-                        false,
-                        false,
-                        false
-                    ),
-                );
+            let ok = match fmt {
+                crate::quantization::StorageFormat::Fp8 { .. } => accessor_is_fp8_any,
+                crate::quantization::StorageFormat::Dense
+                | crate::quantization::StorageFormat::Mlx(_) => !accessor_is_fp8_any,
+            };
             // The storage/accessor match only matters for a target that loads each weight
             // through its accessor's host FieldLoad (`loads_by_accessor`). A target that
             // runs an embedded fused program loads + dequantizes weights itself
@@ -3306,12 +2633,6 @@ fn emit_weights_struct(
     // Order matters: a tied `lm_head` reads `embed_tokens.weight`,
     // and `groups` iterates BTreeMap-sorted by base, which puts
     // `embed_tokens` before `lm_head` alphabetically.
-    //
-    // Scan plans for the prelude-needed flags (any_marlin / any_bnb4
-    // / any_fp8) over the FULL accessor list — keeps the prelude
-    // logic identical to the pre-grouping version. The prelude
-    // bindings (`__marlin_ws`, `__bnb_code`, `__fp8_dtype`, …) are
-    // captured by the layered closures via lexical scope.
     let embed_is_affine_repr = embed_is_affine_repr(&accessors);
     let plans: Vec<FieldLoad> = accessors
         .iter()
@@ -3326,37 +2647,12 @@ fn emit_weights_struct(
     // Per-arch decoder root for embed_tokens probes etc.
     let dec_root_for_emit = model.arch.decoder_root();
     let embed_tokens_weight_path: String = under_root(&dec_root_for_emit, "embed_tokens.weight");
-    let any_marlin = plans
-        .iter()
-        .any(|p| matches!(p, FieldLoad::MarlinLinear { .. }));
-    let any_bnb4 = plans
-        .iter()
-        .any(|p| matches!(p, FieldLoad::Bnb4Linear { .. }));
     let any_fp8 = plans.iter().any(|p| {
         matches!(
             p,
             FieldLoad::Fp8Linear { .. } | FieldLoad::Fp8BlockLinear { .. }
         )
     });
-    // `max(out_features * in_features)` across every BNB4 accessor
-    // — sizes the per-model shared dequant scratch buffer. Zero
-    // when the model has no BNB4 accessors (the prelude block is
-    // then elided entirely).
-    let bnb4_max_elements: usize = plans
-        .iter()
-        .filter_map(|p| match p {
-            FieldLoad::Bnb4Linear {
-                out_features_per_shard,
-                in_features,
-                ..
-            } => {
-                let total_out: usize = out_features_per_shard.iter().map(|o| *o as usize).sum();
-                Some(total_out * (*in_features as usize))
-            }
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
     // Map each accessor to its FieldLoad once so the unindexed-let
     // arm and the layered Vec-build arm can both look it up by
     // accessor identity. (`accessors` is sorted, plans was built in
@@ -3376,71 +2672,10 @@ fn emit_weights_struct(
         })
         .collect();
 
-    // Shared-per-model Marlin prelude: one workspace allocation
-    // (GpuTensor is `Copy` — each MarlinLinear captures the same
-    // buffer by value), one device-id query. Only planted when at
-    // least one accessor resolves to a Marlin FieldLoad (AWQ or
-    // GPTQ); dense models skip it so their `Weights::load` body is
-    // byte-for-byte identical to before quantization landed.
-    let marlin_prelude: TokenStream = if any_marlin {
-        quote! {
-            let __device = unsafe { crate::__gpu::driver::current_device()? };
-            let __device_id: i32 = __device as i32;
-            let __num_sm = unsafe { crate::__gpu::driver::device_get_num_sm(__device)? };
-            let __marlin_ws =
-                crate::__gpu::layers_quant::alloc_marlin_workspace(__num_sm, stream)?;
-        }
-    } else {
-        quote! {}
-    };
-
-    // Shared-per-model BNB4 prelude: upload the NF4/FP4 LUT once
-    // (16-entry f32 table) and allocate a single dequant scratch
-    // buffer sized to `max(out*in)` across every BNB4 accessor.
-    // Every `Bnb4bitLinear` on this device captures both tensors by
-    // value (`GpuTensor: Copy`). Elided when the model has no BNB4.
-    //
-    // Compute dtype for the shared dequant scratch comes from
-    // `embed_tokens.weight` — guaranteed present on every arch and
-    // always stored in the model's compute dtype (never BNB-packed,
-    // per bitsandbytes' default `llm_int8_skip_modules`). Reading
-    // it off disk keeps bf16-compute and fp16-compute checkpoints
-    // both correct without a config scrape.
-    let bnb4_prelude: TokenStream = if any_bnb4 {
-        let max_elements = proc_macro2::Literal::usize_unsuffixed(bnb4_max_elements);
-        let code_expr = match model.quantization.as_ref().map(|qc| &qc.method) {
-            Some(crate::quantization::QuantMethod::Bnb4 {
-                quant_type: crate::quantization::BnbQuantType::NF4,
-                ..
-            }) => quote! { crate::__gpu::layers_quant::NF4_CODE },
-            Some(crate::quantization::QuantMethod::Bnb4 {
-                quant_type: crate::quantization::BnbQuantType::FP4,
-                ..
-            }) => quote! { crate::__gpu::layers_quant::FP4_CODE },
-            _ => unreachable!("any_bnb4 implies QuantMethod::Bnb4"),
-        };
-        quote! {
-            let __bnb_code =
-                crate::__gpu::layers_quant::upload_bnb_code(&#code_expr, stream)?;
-            let __bnb_dtype = gw
-                .tensor_info(#embed_tokens_weight_path)
-                .map(|(_, dt)| dt)
-                .unwrap_or(crate::__gpu::dtype::DType::BF16);
-            let __bnb_scratch = crate::__gpu::layers_quant::alloc_bnb_dequant_scratch(
-                #max_elements,
-                __bnb_dtype,
-                stream,
-            )?;
-        }
-    } else {
-        quote! {}
-    };
-
     // Shared-per-model FP8 prelude: read the compute dtype from
     // `embed_tokens.weight` (always present, always in compute dtype
     // — never FP8-quantized) and hand it to every `Fp8Linear::load`.
-    // Matches the pattern used by the BNB4 prelude for its dequant
-    // scratch allocation. Elided when no FP8 accessors are present.
+    // Elided when no FP8 accessors are present.
     let fp8_prelude: TokenStream = if any_fp8 {
         quote! {
             let __fp8_dtype = gw
@@ -3550,25 +2785,16 @@ fn emit_weights_struct(
                     quote! { (#suffix, #rows_lit) }
                 })
                 .collect();
-            let tp_world_lit = proc_macro2::Literal::u8_unsuffixed(tp_world_size);
             calls.push(quote! {
                 for __l in 0..#num_hidden_layers {
                     let __pp = ::std::format!(
                         concat!(#block_prefix_template, ".{}.{}"), __l, #packed_prefix,
                     );
-                    // `_tp` variant handles the GGUF quantized parent at
-                    // tp > 1 — fused `attn_qkv` / `ffn_up` are
-                    // replicated on every rank by the GGUF loader's
-                    // shard-kind rule table (the fused name isn't in
-                    // there), so the packed-splits prelude carves
-                    // per-rank views directly. At tp == 1 and for
-                    // safetensors parents, delegates to the unsharded
-                    // path below.
-                    gw.synthesize_packed_row_split_sizes_tp(
+                    // The slices keep their full sizes; a `_sharded` load
+                    // helper takes each rank's shard of them.
+                    gw.synthesize_packed_row_split_sizes(
                         &__pp,
                         &[ #(#pairs),* ],
-                        tp_rank as usize,
-                        #tp_world_lit as usize,
                     )?;
                 }
             });
@@ -3633,7 +2859,6 @@ fn emit_weights_struct(
         emit_fingerprint_check(
             model,
             manifest,
-            tp_world_size,
             &fingerprint_rows,
             expert_input_probe(program, fuf, model).as_ref(),
         )
@@ -4144,8 +3369,6 @@ fn emit_weights_struct(
         lets: &lets,
         field_shorthand: &field_shorthand,
         packed_splits_prelude: &packed_splits_prelude,
-        marlin_prelude: &marlin_prelude,
-        bnb4_prelude: &bnb4_prelude,
         fp8_prelude: &fp8_prelude,
         uses_rotary,
         uses_rotary_local,
@@ -4160,14 +3383,11 @@ fn emit_weights_struct(
     let target_load = emitter.load_fn(&load_cx);
     let target_weights_impl = emitter.weights_impl(&load_cx);
 
-    // Canonical emits the full `load_with(marlin_storage)` body +
-    // a thin `load()` wrapper that passes this variant's Marlin
-    // format literal. Shim variants skip `load_with` entirely —
-    // they just thread their own MarlinFormat into the canonical
-    // sibling's `load_with`. rustc doesn't re-monomorphize the
-    // shim's one-line delegation body, so the expensive load
-    // compile work (N_layers × N_accessors lines) runs ONCE per
-    // equivalence class.
+    // Canonical emits the full `load` body. Shim variants skip it
+    // and delegate to their canonical sibling's `load`: rustc doesn't
+    // re-monomorphize the shim's one-line delegation body, so the
+    // expensive load compile work (N_layers × N_accessors lines) runs
+    // ONCE per equivalence class.
     let tokens = match &mode {
         WeightsEmitMode::Canonical => quote! {
             #weights_def
@@ -4388,11 +3608,8 @@ impl ModelDims {
                     // `weight_bindings::kind_of`'s, which names none of them (a gemm is Linear,
                     // Fp8 or an affine Linear; the rotary is no field). A producer that starts to
                     // emit one gives it a handle here first.
-                    WeightKind::Marlin
-                    | WeightKind::Bnb4
-                    | WeightKind::DeepSeekMoe
+                    WeightKind::DeepSeekMoe
                     | WeightKind::DeepSeekMoeFp8
-                    | WeightKind::DeepSeekMoeGgml
                     | WeightKind::CosSin => {
                         return Err(untypable("no tape produces this kind as a field yet"));
                     }
@@ -5031,12 +4248,7 @@ fn emit_unindexed_let(
                     )?;
                 },
                 _ => quote! {
-                    // `load_dense_or_ggml`: try `take_quantized_linear`
-                    // first (for `StorageFormat::Ggml` weights), fall
-                    // back to dense safetensors path. Transparent on
-                    // every existing safetensors model since the
-                    // GGUF map is empty there.
-                    let #name = crate::__gpu::layers::LinearLayer::load_dense_or_ggml(gw, #prefix)?;
+                    let #name = crate::__gpu::layers::LinearLayer::load_dense(gw, #prefix)?;
                 },
             }
         }
@@ -5045,8 +4257,7 @@ fn emit_unindexed_let(
             // row-parallel concat exists in any current arch. A target
             // that loads concats packed takes the stream-free `_concat_packed`
             // path (CPU-concat then one allocator call); any other
-            // keeps the GGUF/safetensors `_or_ggml` path. A packed load
-            // has no sharded variant.
+            // concats on its stream. A packed load has no sharded variant.
             if packed_concat {
                 quote! {
                     let #name = crate::__gpu::layers::LinearLayer::load_dense_concat_packed(
@@ -5066,11 +4277,7 @@ fn emit_unindexed_let(
                 }
             } else {
                 quote! {
-                    // `load_dense_concat_or_ggml`: tries GGUF byte-pack
-                    // first (when every prefix has a quantized linear),
-                    // falls back to the existing safetensors concat
-                    // path. Transparent on safetensors models.
-                    let #name = crate::__gpu::layers::LinearLayer::load_dense_concat_or_ggml(
+                    let #name = crate::__gpu::layers::LinearLayer::load_dense_concat(
                         gw,
                         &[ #(#prefixes),* ],
                         stream,
@@ -5097,9 +4304,7 @@ fn emit_unindexed_let(
             in_features,
         } => {
             // MLX-affine int4. No sharded variant —
-            // an affine linear loads on one device. No
-            // GGUF fallback — affine and ggml are disjoint storage
-            // formats.
+            // an affine linear loads on one device.
             //
             // INT4 P3/P4 forward-time path (post-C4b): keeps the
             // packed / scales / biases on device so the solver's
@@ -5168,42 +4373,6 @@ fn emit_unindexed_let(
                 )?;
             }
         }
-        FieldLoad::LinearNvfp4 { prefix, group_size } => {
-            // NVFP4 int4, single source. Keeps packed E2M1
-            // weight + folded F16 scales on device for the forward-time
-            // `nvfp4_qmv` / `nvfp4_qmm_t` kernels via
-            // `Instruction::Nvfp4Qmm`.
-            let gs_lit = proc_macro2::Literal::u32_unsuffixed(*group_size);
-            quote! {
-                let #name = crate::__gpu::layers::LinearLayer::load_nvfp4_quant(
-                    gw,
-                    #prefix,
-                    #gs_lit,
-                )?;
-            }
-        }
-        FieldLoad::LinearNvfp4Concat {
-            prefixes,
-            group_size,
-        } => {
-            // Fused gate_up_proj / qkv_proj on ModelOpt NVFP4 repos —
-            // see `FieldLoad::LinearNvfp4Concat` doc.
-            let gs_lit = proc_macro2::Literal::u32_unsuffixed(*group_size);
-            let prefix_lits: Vec<TokenStream> = prefixes
-                .iter()
-                .map(|p| {
-                    let lit = syn::LitStr::new(p, proc_macro2::Span::call_site());
-                    quote! { #lit }
-                })
-                .collect();
-            quote! {
-                let #name = crate::__gpu::layers::LinearLayer::load_nvfp4_quant_concat(
-                    gw,
-                    &[#(#prefix_lits),*],
-                    #gs_lit,
-                )?;
-            }
-        }
         FieldLoad::LinearTiedToEmbedding {
             embed_ident,
             affine,
@@ -5252,37 +4421,6 @@ fn emit_unindexed_let(
                 }
             }
         }
-        FieldLoad::MarlinLinear { prefixes, .. } => {
-            // Every Marlin accessor emits the SAME call shape
-            // regardless of AWQ/GPTQ/CT: the runtime
-            // `MarlinFormat` discriminator is threaded in from
-            // `load_with`'s `marlin_storage` param. That's what
-            // lets cross-variant load-body dedup collapse
-            // AWQ/GPTQ/CT variants of the same (arch, size) to
-            // one canonical `load_with` body.
-            if prefixes.len() == 1 {
-                let prefix = &prefixes[0];
-                quote! {
-                    let #name = crate::__gpu::layers::MarlinLinear::load(
-                        gw,
-                        #prefix,
-                        marlin_storage,
-                        __marlin_ws,
-                        __device_id,
-                    )?;
-                }
-            } else {
-                quote! {
-                    let #name = crate::__gpu::layers::MarlinLinear::load_concat(
-                        gw,
-                        &[ #(#prefixes),* ],
-                        marlin_storage,
-                        __marlin_ws,
-                        __device_id,
-                    )?;
-                }
-            }
-        }
         FieldLoad::Fp8Linear { prefixes } => {
             if prefixes.len() == 1 {
                 let prefix = &prefixes[0];
@@ -5328,46 +4466,6 @@ fn emit_unindexed_let(
                             __fp8_dtype,
                         )?
                     );
-                }
-            }
-        }
-        FieldLoad::Bnb4Linear {
-            prefixes,
-            out_features_per_shard,
-            in_features,
-            blocksize,
-        } => {
-            let in_features = *in_features as usize;
-            let blocksize = *blocksize as usize;
-            let outs: Vec<proc_macro2::Literal> = out_features_per_shard
-                .iter()
-                .map(|o| proc_macro2::Literal::usize_unsuffixed(*o as usize))
-                .collect();
-            if prefixes.len() == 1 {
-                let prefix = &prefixes[0];
-                let out = &outs[0];
-                quote! {
-                    let #name = crate::__gpu::layers::Bnb4bitLinear::load(
-                        gw,
-                        #prefix,
-                        __bnb_code,
-                        __bnb_scratch,
-                        #out,
-                        #in_features,
-                        #blocksize,
-                    )?;
-                }
-            } else {
-                quote! {
-                    let #name = crate::__gpu::layers::Bnb4bitLinear::load_concat(
-                        gw,
-                        &[ #(#prefixes),* ],
-                        __bnb_code,
-                        __bnb_scratch,
-                        &[ #(#outs),* ],
-                        #in_features,
-                        #blocksize,
-                    )?;
                 }
             }
         }
@@ -5450,47 +4548,6 @@ fn emit_unindexed_let(
                     #n_expert_group,
                     #topk_group,
                     __fp8_dtype,
-                    stream,
-                )?;
-            }
-        }
-        FieldLoad::DeepSeekV2GgmlMoe {
-            prefix,
-            n_routed_experts,
-            n_shared_experts,
-            top_k,
-            moe_intermediate_size,
-            hidden_size,
-            norm_topk_prob,
-            routed_scaling_factor,
-            use_sigmoid,
-            n_expert_group,
-            topk_group,
-        } => {
-            let n_routed_experts = *n_routed_experts;
-            let n_shared_experts = *n_shared_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
-            let hidden_size = *hidden_size;
-            let norm_topk_prob = *norm_topk_prob;
-            let routed_scaling_factor = *routed_scaling_factor;
-            let use_sigmoid = *use_sigmoid;
-            let n_expert_group = *n_expert_group;
-            let topk_group = *topk_group;
-            quote! {
-                let #name = crate::__gpu::layers_moe::DeepSeekV2GgmlMoELayer::load_gguf(
-                    gw,
-                    #prefix,
-                    #n_routed_experts,
-                    #n_shared_experts,
-                    #top_k,
-                    #moe_intermediate_size,
-                    #hidden_size,
-                    #norm_topk_prob,
-                    #routed_scaling_factor,
-                    #use_sigmoid,
-                    #n_expert_group,
-                    #topk_group,
                     stream,
                 )?;
             }
@@ -5943,7 +5000,7 @@ fn emit_layered_load_body(
         None
     };
     let decoder_zero_prefix_ref: Option<&str> = decoder_zero_prefix.as_deref();
-    // Root literal for the quantized layered loaders (affine / nvfp4),
+    // Root literal for the quantized layered loaders (affine),
     // whose helpers take the root as a plain string parameter: the
     // vision layout's `<root>.<subpath>` under vision bodies, else the
     // decoder root. Written when only text was ever quantized — a
@@ -6055,7 +5112,7 @@ fn emit_layered_load_body(
             // Always column-parallel — no row-parallel concat exists.
             // A target that loads concats packed routes the layered helper to the stream-free
             // `_concat_packed` path; any other keeps the stream-
-            // based GGUF / vision / sharded variants.
+            // based vision / sharded variants.
             if packed_concat {
                 // Vision bodies use the per-MODEL vision layered root
                 // (Qwen2.5-VL's fused gate_up under `vision_tower.
@@ -6207,59 +5264,6 @@ fn emit_layered_load_body(
                 )?
             }
         }
-        FieldLoad::LinearNvfp4 { prefix, group_size } => {
-            let suffix = layered_suffix(prefix, vision_zero_prefix_ref, decoder_zero_prefix_ref);
-            let gs_lit = proc_macro2::Literal::u32_unsuffixed(*group_size);
-            quote! {
-                crate::__gpu::load_layered_linear_nvfp4_quant(
-                    gw, #n_lit, #quant_root_lit, #suffix, #gs_lit,
-                )?
-            }
-        }
-        FieldLoad::LinearNvfp4Concat {
-            prefixes,
-            group_size,
-        } => {
-            let suffixes: Vec<TokenStream> = prefixes
-                .iter()
-                .map(|p| {
-                    let s = layered_suffix(p, vision_zero_prefix_ref, decoder_zero_prefix_ref);
-                    quote! { #s }
-                })
-                .collect();
-            let gs_lit = proc_macro2::Literal::u32_unsuffixed(*group_size);
-            quote! {
-                crate::__gpu::load_layered_linear_nvfp4_quant_concat(
-                    gw, #n_lit, #quant_root_lit, &[ #(#suffixes),* ], #gs_lit,
-                )?
-            }
-        }
-        FieldLoad::MarlinLinear { prefixes, .. } => {
-            if prefixes.len() == 1 {
-                let suffix = layered_suffix(
-                    &prefixes[0],
-                    vision_zero_prefix_ref,
-                    decoder_zero_prefix_ref,
-                );
-                quote! {
-                    crate::__gpu::load_layered_marlin_linear(
-                        gw, #n_lit, #dec_root_lit, #suffix, marlin_storage, __marlin_ws, __device_id,
-                    )?
-                }
-            } else {
-                let suffixes: Vec<&str> = prefixes
-                    .iter()
-                    .map(|p| layered_suffix(p, vision_zero_prefix_ref, decoder_zero_prefix_ref))
-                    .collect();
-                quote! {
-                    crate::__gpu::load_layered_marlin_linear_concat(
-                        gw, #n_lit, #dec_root_lit,
-                        &[ #(#suffixes),* ],
-                        marlin_storage, __marlin_ws, __device_id,
-                    )?
-                }
-            }
-        }
         FieldLoad::Fp8Linear { prefixes } => {
             if prefixes.len() == 1 {
                 let suffix = layered_suffix(
@@ -6308,48 +5312,6 @@ fn emit_layered_load_body(
                         gw, #n_lit, #dec_root_lit,
                         &[ #(#suffixes),* ],
                         __fp8_dtype,
-                    )?
-                }
-            }
-        }
-        FieldLoad::Bnb4Linear {
-            prefixes,
-            out_features_per_shard,
-            in_features,
-            blocksize,
-        } => {
-            let in_features = *in_features as usize;
-            let blocksize = *blocksize as usize;
-            let outs: Vec<proc_macro2::Literal> = out_features_per_shard
-                .iter()
-                .map(|o| proc_macro2::Literal::usize_unsuffixed(*o as usize))
-                .collect();
-            if prefixes.len() == 1 {
-                let suffix = layered_suffix(
-                    &prefixes[0],
-                    vision_zero_prefix_ref,
-                    decoder_zero_prefix_ref,
-                );
-                let out = &outs[0];
-                quote! {
-                    crate::__gpu::load_layered_bnb4(
-                        gw, #n_lit, #dec_root_lit, #suffix,
-                        __bnb_code, __bnb_scratch,
-                        #out, #in_features, #blocksize,
-                    )?
-                }
-            } else {
-                let suffixes: Vec<&str> = prefixes
-                    .iter()
-                    .map(|p| layered_suffix(p, vision_zero_prefix_ref, decoder_zero_prefix_ref))
-                    .collect();
-                quote! {
-                    crate::__gpu::load_layered_bnb4_concat(
-                        gw, #n_lit, #dec_root_lit,
-                        &[ #(#suffixes),* ],
-                        __bnb_code, __bnb_scratch,
-                        &[ #(#outs),* ],
-                        #in_features, #blocksize,
                     )?
                 }
             }
@@ -6477,56 +5439,6 @@ fn emit_layered_load_body(
                             #n_expert_group,
                             #topk_group,
                             __fp8_dtype,
-                            stream,
-                        )
-                    })
-                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-            }
-        }
-        FieldLoad::DeepSeekV2GgmlMoe {
-            prefix,
-            n_routed_experts,
-            n_shared_experts,
-            top_k,
-            moe_intermediate_size,
-            hidden_size,
-            norm_topk_prob,
-            routed_scaling_factor,
-            use_sigmoid,
-            n_expert_group,
-            topk_group,
-        } => {
-            let p = layer_templated_prefix_expr(
-                prefix,
-                vision_zero_prefix_ref,
-                decoder_zero_prefix_ref,
-            );
-            let n_routed_experts = *n_routed_experts;
-            let n_shared_experts = *n_shared_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
-            let hidden_size = *hidden_size;
-            let norm_topk_prob = *norm_topk_prob;
-            let routed_scaling_factor = *routed_scaling_factor;
-            let use_sigmoid = *use_sigmoid;
-            let n_expert_group = *n_expert_group;
-            let topk_group = *topk_group;
-            quote! {
-                (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> {
-                        crate::__gpu::layers_moe::DeepSeekV2GgmlMoELayer::load_gguf(
-                            gw,
-                            &#p,
-                            #n_routed_experts,
-                            #n_shared_experts,
-                            #top_k,
-                            #moe_intermediate_size,
-                            #hidden_size,
-                            #norm_topk_prob,
-                            #routed_scaling_factor,
-                            #use_sigmoid,
-                            #n_expert_group,
-                            #topk_group,
                             stream,
                         )
                     })
@@ -6890,12 +5802,9 @@ pub(crate) fn weight_kind_accessor_method(kind: &crate::weight_vocab::WeightKind
         WeightKind::Embedding => "embedding_at",
         WeightKind::Linear => "linear_at",
         WeightKind::LayerNorm => "layer_norm_at",
-        WeightKind::Marlin => "marlin_at",
-        WeightKind::Bnb4 => "bnb4_at",
         WeightKind::Fp8 => "fp8_at",
         WeightKind::DeepSeekMoe => "deepseek_moe_at",
         WeightKind::DeepSeekMoeFp8 => "deepseek_moe_fp8_at",
-        WeightKind::DeepSeekMoeGgml => "deepseek_moe_ggml_at",
         WeightKind::GatedDeltaNet => "gated_delta_net_at",
         WeightKind::FusedMoe => "fused_moe_at",
         WeightKind::SharedFusedMoe => "shared_fused_moe_at",
@@ -7190,17 +6099,11 @@ pub fn emit_weight_accessors_impl(
     let embedding = method_emit_kind(&crate::weight_vocab::WeightKind::Embedding);
     let linear = method_emit_kind(&crate::weight_vocab::WeightKind::Linear);
     let layer_norm = method_emit_kind(&crate::weight_vocab::WeightKind::LayerNorm);
-    let marlin = method_emit_kind(&crate::weight_vocab::WeightKind::Marlin);
-    let bnb4 = method_emit_kind(&crate::weight_vocab::WeightKind::Bnb4);
     let fp8 = method_emit_kind(&crate::weight_vocab::WeightKind::Fp8);
     let dsmoe = method_emit_kind(&crate::weight_vocab::WeightKind::DeepSeekMoe);
     let dsmoe_fp8 = method_emit(
         "deepseek_moe_fp8_at",
         quote! { &crate::__gpu::layers_moe::DeepSeekV2Fp8BlockMoELayer },
-    );
-    let dsmoe_ggml = method_emit(
-        "deepseek_moe_ggml_at",
-        quote! { &crate::__gpu::layers_moe::DeepSeekV2GgmlMoELayer },
     );
     let gated_delta_net = method_emit_kind(&crate::weight_vocab::WeightKind::GatedDeltaNet);
     let fused_moe = method_emit_kind(&crate::weight_vocab::WeightKind::FusedMoe);
@@ -7271,12 +6174,9 @@ pub fn emit_weight_accessors_impl(
             #embedding
             #linear
             #layer_norm
-            #marlin
-            #bnb4
             #fp8
             #dsmoe
             #dsmoe_fp8
-            #dsmoe_ggml
             #gated_delta_net
             #fused_moe
             #shared_moe
@@ -7802,7 +6702,6 @@ fn model_facts_tokens(f: scratchy_ir::model_facts::ModelFacts) -> TokenStream {
     let act_dtype = match f.act_dtype() {
         scratchy_ir::model_facts::ActDtype::Bf16 => quote! { #m::ActDtype::Bf16 },
         scratchy_ir::model_facts::ActDtype::F16 => quote! { #m::ActDtype::F16 },
-        scratchy_ir::model_facts::ActDtype::Int4 => quote! { #m::ActDtype::Int4 },
     };
     let scale_dtype = match f.scale_dtype() {
         scratchy_ir::model_facts::ScaleDtype::Bf16 => quote! { #m::ScaleDtype::Bf16 },
@@ -8230,22 +7129,7 @@ pub(crate) fn fill_canonical_params(
     // per-checkpoint repacks override via the `scale_dtype` JSON
     // drift key). Must stay in sync with the synth-kernel
     // `t_scale` gate above (same declared value).
-    let scale_dtype_is_bf16 = {
-        let is_bf16_scale = model.arch.scale_dtype.as_deref() == Some("bf16");
-        // NVFP4 (NVIDIA ModelOpt) checkpoints ship BF16 RMSNorm gains
-        // (and BF16 embed/lm_head), unlike the mlx-community 4bit Llama
-        // convention of F16. `SCALE_DTYPE` selects the rmsnorm /
-        // fused_add_rmsnorm `_s_<dtype>_` symbol arm that reads the gain
-        // pointer; with the F16 default the BF16 gain bytes are
-        // mis-read (0x3D41 → 1.31 instead of 0.047) → garbage output.
-        // The NVFP4 GEMM scales are independently F16 (folded at load),
-        // so its kernels keep their hard-coded `_s_f16_` names.
-        let is_nvfp4 = matches!(
-            model.quantization.as_ref().map(|qc| &qc.method),
-            Some(crate::quantization::QuantMethod::Nvfp4 { .. })
-        );
-        is_bf16_scale || is_nvfp4
-    };
+    let scale_dtype_is_bf16 = { model.arch.scale_dtype.as_deref() == Some("bf16") };
 
     let kv_codec = kv_codec_for(
         model,
@@ -8841,18 +7725,14 @@ fn _unused(_: OpKind) {}
 ///   end up wrapping the same concrete type at the arch-dispatcher
 ///   level, which is fine for `enum Outer { V1(T), V2(T) }`.
 /// - `pub fn fingerprint_matches` — VARIANT-specific. The
-///   tensor-suffix gate (e.g. dense `.weight` vs AWQ `.qweight` vs
-///   CT `.weight_packed` vs BNB4 `.weight.absmax`) differs per
-///   variant, so each ships its own sniff. The affine bit-map gate
+///   tensor-suffix gate (e.g. dense `.weight` vs FP8 `.weight_scale`)
+///   differs per variant, so each ships its own sniff. The affine bit-map gate
 ///   inherits the CANONICAL's rows when the shim's own accessor set
 ///   yields none (a shim lowers no tape, so it is empty) — the
 ///   shim's `load` delegates to the canonical's body, so the
 ///   canonical's widths are what a selected shim actually reads.
-/// - `pub fn load` — VARIANT-specific. The loader calls
-///   `MarlinLinear::load_awq` vs `load_gptq` vs
-///   `Bnb4bitLinear::load` etc. depending on the variant's
-///   `quantization_config`, but constructs the same canonical
-///   `Weights` struct at the end (same accessor shapes across the
+/// - `pub fn load` — delegates to the canonical's, which constructs
+///   the same `Weights` struct at the end (same accessor shapes across the
 ///   equivalence class).
 /// - `pub use super::<canonical>::{forward, forward_backbone,
 ///   forward_m_<N>, forward_backbone_m_<N>, ...};` — no fn-body
@@ -10114,7 +8994,7 @@ mod fingerprint_tests {
                 )
             })
             .expect("at least one Qwen3 FP8-block variant");
-        let ts = emit_fingerprint_check(model, &manifest, 1, &[], None).to_string();
+        let ts = emit_fingerprint_check(model, &manifest, &[], None).to_string();
         assert!(
             ts.contains("q_proj.weight_scale_inv"),
             "non-MLA FP8-block fingerprint should still use q_proj, got:\n{ts}",
@@ -10127,7 +9007,7 @@ mod fingerprint_tests {
     fn emitted_rope_theta(model: &crate::config::ModelParams, arch: &str) -> Option<f64> {
         let manifest = crate::weights_manifest::load_or_empty(&arch_configs(arch))
             .expect("load weights manifest");
-        let ts = emit_fingerprint_check(model, &manifest, 1, &[], None).to_string();
+        let ts = emit_fingerprint_check(model, &manifest, &[], None).to_string();
         // `quote`'s stringification spaces tokens out: `theta - 100000.0`.
         let tail = ts.split("theta - ").nth(1)?;
         let lit: String = tail
@@ -10389,7 +9269,7 @@ mod fingerprint_tests {
             crate::weights_manifest::load_or_empty(&arch_configs(arch)).expect("manifest");
         let (program, fuf) = fuf_of(arch, model);
         let probe = expert_input_probe(&program, &fuf, model);
-        emit_fingerprint_check(model, &manifest, 1, rows, probe.as_ref()).to_string()
+        emit_fingerprint_check(model, &manifest, rows, probe.as_ref()).to_string()
     }
 
     /// A recurrent hybrid holds KV in its attention layers only: its KV layers are exactly its
@@ -10558,7 +9438,7 @@ mod fingerprint_tests {
         let dense = config_of(arch, "nemotron-3-super-120b-a12b");
         let manifest =
             crate::weights_manifest::load_or_empty(&arch_configs(arch)).expect("manifest");
-        let ts = emit_fingerprint_check(&dense, &manifest, 1, &[], None).to_string();
+        let ts = emit_fingerprint_check(&dense, &manifest, &[], None).to_string();
         let marker = format!("layers.{first_attn}.");
         assert!(
             ts.contains("q_proj.scales") && ts.contains(&marker) && !ts.contains("layers.0."),
@@ -10849,13 +9729,13 @@ mod fingerprint_tests {
             crate::weights_manifest::load_or_empty(&arch_configs("llama")).expect("load manifest");
 
         let rows = vec![("model.layers.*.mlp.gate.weight".to_string(), 8, 64)];
-        let ts = emit_fingerprint_check(&model, &manifest, 1, &rows, None).to_string();
+        let ts = emit_fingerprint_check(&model, &manifest, &rows, None).to_string();
         assert!(
             ts.contains("affine_widths_agree") && ts.contains("model.layers.*.mlp.gate.weight"),
             "the gate must pass the collected rows to the runtime helper, got:\n{ts}",
         );
 
-        let ts_none = emit_fingerprint_check(&model, &manifest, 1, &[], None).to_string();
+        let ts_none = emit_fingerprint_check(&model, &manifest, &[], None).to_string();
         assert!(
             !ts_none.contains("affine_widths_agree"),
             "a variant with no affine tensors must emit no width gate",
@@ -10864,14 +9744,14 @@ mod fingerprint_tests {
 
     /// The gate reads `hf.rope_theta` through `if let Some(..)`, so a caller
     /// that supplies nothing stays on the variant's baked value rather than
-    /// being rejected. The cuda worker relies on this for GGUF, whose metadata
-    /// routinely disagrees with the canonical `config.json`.
+    /// being rejected: a `config.json` that declares no `rope_theta` keeps the
+    /// variant's.
     #[test]
     fn the_theta_gate_is_permissive_when_the_caller_supplies_none() {
         let model = config_of("llama", "smollm2-135m");
         let manifest =
             crate::weights_manifest::load_or_empty(&arch_configs("llama")).expect("load manifest");
-        let ts = emit_fingerprint_check(&model, &manifest, 1, &[], None).to_string();
+        let ts = emit_fingerprint_check(&model, &manifest, &[], None).to_string();
         let gate = ts
             .split("rope_theta")
             .nth(1)
@@ -10892,7 +9772,7 @@ mod fingerprint_tests {
     fn emitted_embed_packed_width(model: &crate::config::ModelParams, arch: &str) -> Option<usize> {
         let manifest = crate::weights_manifest::load_or_empty(&arch_configs(arch))
             .expect("load weights manifest");
-        let ts = emit_fingerprint_check(model, &manifest, 1, &[], None).to_string();
+        let ts = emit_fingerprint_check(model, &manifest, &[], None).to_string();
         // `match gw . tensor_shape_any ("model.embed_tokens.weight") { ..
         // shape [0] == 201088usize && shape [1] == 360usize .. }`
         // — anchor on `[1]` so the `>= 2usize` rank check can't be

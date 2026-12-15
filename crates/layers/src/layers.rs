@@ -14,8 +14,7 @@ use anyhow::Result;
 use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
 
 use crate::weights::GpuWeights;
-use scratchy_quantizations::ggml_quant::GgmlStorage;
-use scratchy_quantizations::layers_quant::{AffineQuantLinear, Nvfp4Linear};
+use scratchy_quantizations::layers_quant::AffineQuantLinear;
 
 // ---------------------------------------------------------------------------
 // Linear
@@ -47,120 +46,6 @@ impl Linear {
 
     pub fn in_features(&self) -> usize {
         self.weight.dim(1)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// MarlinLinear (INT4 quantized via Marlin GEMM)
-// ---------------------------------------------------------------------------
-
-/// Quantized linear layer using Marlin INT4×FP16→FP16 GEMM.
-///
-/// Weights are repacked to Marlin tiled format at load time.
-/// Supports both AWQ (has zero points) and GPTQ (symmetric or with zeros).
-pub struct MarlinLinear {
-    /// Marlin-tiled packed INT4 weights.
-    pub qweight: GpuTensor,
-    /// Per-group scales `[num_groups, size_n]`, permuted for Marlin.
-    pub scales: GpuTensor,
-    /// Packed zero points (AWQ) or None (GPTQ symmetric).
-    pub zeros: Option<GpuTensor>,
-    /// Group index for act_order (desc_act) or None.
-    pub g_idx: Option<GpuTensor>,
-    /// Sort indices for act_order or None.
-    pub g_idx_sort_indices: Option<GpuTensor>,
-    /// `[num_sms]` i32 workspace for Marlin barrier sync.
-    pub workspace: GpuTensor,
-    /// Input features (unquantized K dimension).
-    pub size_k: usize,
-    /// Output features (N dimension).
-    pub size_n: usize,
-    /// Quantization group size.
-    pub group_size: usize,
-    /// Number of groups.
-    pub num_groups: usize,
-    /// Whether this layer has zero points.
-    pub has_zp: bool,
-    /// Whether act_order (desc_act) is enabled.
-    pub has_act_order: bool,
-    /// Marlin b_type_id: 0 = GPTQ (uint4b8), 1 = AWQ (uint4).
-    pub b_type_id: i32,
-    /// Device ID for the Marlin kernel.
-    pub device_id: i32,
-    /// Optional bias `[size_n]` — added after Marlin GEMM.
-    pub bias: Option<GpuTensor>,
-}
-
-impl MarlinLinear {
-    pub fn out_features(&self) -> usize {
-        self.size_n
-    }
-
-    pub fn in_features(&self) -> usize {
-        self.size_k
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Bnb4bitLinear (BitsAndBytes NF4/FP4 4-bit quantized)
-// ---------------------------------------------------------------------------
-
-/// BitsAndBytes 4-bit quantized linear layer.
-///
-/// Forward: dequantize packed NF4/FP4 weights to a BF16 scratch buffer, then GEMM.
-/// Matches Python `bitsandbytes.matmul_4bit` behavior.
-pub struct Bnb4bitLinear {
-    /// Packed NF4/FP4 nibbles `[num_packed_bytes]` U8 (2 values per byte).
-    pub packed_weight: GpuTensor,
-    /// Per-block scale factors `[num_blocks]` F32.
-    pub absmax: GpuTensor,
-    /// NF4 or FP4 lookup table `[16]` F32 on GPU.
-    pub code: GpuTensor,
-    /// Dequantization scratch buffer `[out_features, in_features]` BF16 on GPU.
-    /// Shared across layers — the caller allocates once and passes to all layers.
-    pub dequant_scratch: GpuTensor,
-    /// Original output features (rows).
-    pub out_features: usize,
-    /// Original input features (cols).
-    pub in_features: usize,
-    /// Block size for quantization (typically 64).
-    pub blocksize: usize,
-    /// Optional bias `[out_features]`.
-    pub bias: Option<GpuTensor>,
-}
-
-impl Bnb4bitLinear {
-    pub fn out_features(&self) -> usize {
-        self.out_features
-    }
-
-    pub fn in_features(&self) -> usize {
-        self.in_features
-    }
-}
-
-// ---------------------------------------------------------------------------
-// GgmlLinear (GGML quantized via llama.cpp kernels)
-// ---------------------------------------------------------------------------
-
-/// Quantized linear layer holding raw GGML-quantized bytes on GPU.
-///
-/// Forward dispatches to the appropriate dequant-matvec kernel based on GGML
-/// dtype and batch size:
-/// - BS=1: `dequantize_mul_mat_vec` (fused dequant + dot product)
-/// - BS>1: quantize activations to Q8_1, then integer dot products
-pub struct GgmlLinear {
-    pub storage: GgmlStorage,
-    pub bias: Option<GpuTensor>,
-}
-
-impl GgmlLinear {
-    pub fn out_features(&self) -> usize {
-        self.storage.nrows
-    }
-
-    pub fn in_features(&self) -> usize {
-        self.storage.ncols
     }
 }
 
@@ -201,38 +86,20 @@ impl Fp8Linear {
 }
 
 // ---------------------------------------------------------------------------
-// LinearLayer (enum dispatch: Dense, Marlin, Ggml, Bnb4bit, Fp8, AffineQuant)
+// LinearLayer (enum dispatch: Dense, Fp8, AffineQuant)
 // ---------------------------------------------------------------------------
 
-/// Unified linear layer — dense, Marlin INT4, GGML quantized,
-/// BNB 4-bit, FP8, or MLX-affine INT4.
+/// Unified linear layer — dense, FP8, or MLX-affine.
 ///
 /// Models use this everywhere they currently use `Linear`. The factory decides
 /// at load time which variant to create based on weight format.
 pub enum LinearLayer {
     Dense(Linear),
-    Marlin(Box<MarlinLinear>),
-    Ggml(Box<GgmlLinear>),
-    /// Heterogeneous-dtype concat of GGUF linears. Used by
-    /// `load_dense_concat_or_ggml` when the source tensors don't
-    /// share a `GgmlDType` (e.g. a Q4_K_M Llama-3.2-1B has gate_proj
-    /// at Q4_K but up_proj at Q6_K). Forward computes each branch
-    /// separately and concatenates outputs along dim 1, producing
-    /// the same `[tokens, sum(out_features)]` layout the
-    /// homogeneous packed `GgmlLinear` produces — so downstream
-    /// `silu_and_mul_fused` (which splits at `intermediate_size`)
-    /// works without per-variant kernel changes.
-    GgmlConcat(Vec<GgmlLinear>),
-    Bnb4bit(Box<Bnb4bitLinear>),
     Fp8(Box<Fp8Linear>),
     Fp8Block(Box<Fp8BlockLinear>),
     /// MLX-native int4 affine quantization. The variant
     /// is unconditional here so this enum stays backend-neutral.
     AffineQuant(Box<AffineQuantLinear>),
-    /// NVIDIA ModelOpt NVFP4 4-bit quantization. Like
-    /// `AffineQuant` it's dequant-on-read; the difference is the decode
-    /// (E2M1 LUT, no per-group bias) — see `Nvfp4Linear`.
-    Nvfp4(Box<Nvfp4Linear>),
 }
 
 impl LinearLayer {
@@ -243,41 +110,11 @@ impl LinearLayer {
     pub fn dense_weight(&self) -> GpuTensor {
         match self {
             Self::Dense(l) => l.weight,
-            Self::Marlin(_) => panic!("dense_weight() called on Marlin LinearLayer"),
-            Self::Ggml(s) => {
-                eprintln!(
-                    "[dense_weight] called on Ggml LinearLayer (storage dtype={:?} \
-                     shape=[{}, {}]). Call site backtrace:\n{}",
-                    s.storage.dtype,
-                    s.storage.nrows,
-                    s.storage.ncols,
-                    std::backtrace::Backtrace::force_capture()
-                );
-                panic!("dense_weight() called on Ggml LinearLayer");
-            }
-            Self::GgmlConcat(branches) => {
-                eprintln!(
-                    "[dense_weight] called on GgmlConcat LinearLayer ({} branches: {:?}). \
-                     Call site backtrace:\n{}",
-                    branches.len(),
-                    branches
-                        .iter()
-                        .map(|b| (b.storage.dtype, b.storage.nrows, b.storage.ncols))
-                        .collect::<Vec<_>>(),
-                    std::backtrace::Backtrace::force_capture()
-                );
-                panic!("dense_weight() called on GgmlConcat LinearLayer");
-            }
-            Self::Bnb4bit(_) => panic!("dense_weight() called on Bnb4bit LinearLayer"),
             Self::Fp8(_) => panic!("dense_weight() called on Fp8 LinearLayer"),
             Self::Fp8Block(_) => panic!("dense_weight() called on Fp8Block LinearLayer"),
             Self::AffineQuant(_) => panic!(
                 "dense_weight() called on AffineQuant LinearLayer — \
                  use affine_weight() / affine_scales() / affine_biases() instead"
-            ),
-            Self::Nvfp4(_) => panic!(
-                "dense_weight() called on Nvfp4 LinearLayer — \
-                 use nvfp4_weight() / nvfp4_scales() instead"
             ),
         }
     }
@@ -304,28 +141,18 @@ impl LinearLayer {
     pub fn out_features(&self) -> usize {
         match self {
             Self::Dense(l) => l.out_features(),
-            Self::Marlin(l) => l.out_features(),
-            Self::Ggml(l) => l.out_features(),
-            Self::GgmlConcat(branches) => branches.iter().map(|b| b.out_features()).sum(),
-            Self::Bnb4bit(l) => l.out_features(),
             Self::Fp8(l) => l.out_features(),
             Self::Fp8Block(l) => l.out_features(),
             Self::AffineQuant(l) => l.out_features(),
-            Self::Nvfp4(l) => l.out_features(),
         }
     }
 
     pub fn in_features(&self) -> usize {
         match self {
             Self::Dense(l) => l.in_features(),
-            Self::Marlin(l) => l.in_features(),
-            Self::Ggml(l) => l.in_features(),
-            Self::GgmlConcat(branches) => branches[0].in_features(),
-            Self::Bnb4bit(l) => l.in_features(),
             Self::Fp8(l) => l.in_features(),
             Self::Fp8Block(l) => l.in_features(),
             Self::AffineQuant(l) => l.in_features(),
-            Self::Nvfp4(l) => l.in_features(),
         }
     }
 
@@ -381,47 +208,6 @@ impl LinearLayer {
             _ => panic!("affine_bits() called on non-AffineQuant LinearLayer"),
         }
     }
-
-    /// Access the NVFP4 packed weight tensor (`[N, K/2]` U8, two E2M1
-    /// codes per byte). Panics on every other arm — like the `affine_*`
-    /// accessors, meaningful only on Nvfp4 layers.
-    pub fn nvfp4_weight(&self) -> GpuTensor {
-        match self {
-            Self::Nvfp4(l) => l.weight,
-            _ => panic!("nvfp4_weight() called on non-Nvfp4 LinearLayer"),
-        }
-    }
-
-    /// Per-group folded scales (`[N, K/group_size]` F16). See `nvfp4_weight`.
-    pub fn nvfp4_scales(&self) -> GpuTensor {
-        match self {
-            Self::Nvfp4(l) => l.scales,
-            _ => panic!("nvfp4_scales() called on non-Nvfp4 LinearLayer"),
-        }
-    }
-
-    /// Optional fp linear-layer bias on an NVFP4 layer. `[N]` in the
-    /// model's activation dtype. See `nvfp4_weight`.
-    pub fn nvfp4_linear_bias(&self) -> Option<GpuTensor> {
-        match self {
-            Self::Nvfp4(l) => l.linear_bias,
-            _ => panic!("nvfp4_linear_bias() called on non-Nvfp4 LinearLayer"),
-        }
-    }
-
-    pub fn nvfp4_group_size(&self) -> u32 {
-        match self {
-            Self::Nvfp4(l) => l.group_size,
-            _ => panic!("nvfp4_group_size() called on non-Nvfp4 LinearLayer"),
-        }
-    }
-
-    pub fn nvfp4_bits(&self) -> u32 {
-        match self {
-            Self::Nvfp4(l) => l.bits,
-            _ => panic!("nvfp4_bits() called on non-Nvfp4 LinearLayer"),
-        }
-    }
 }
 
 /// A linear's declared shape is `[in, out]` (the DSL's `W2<K, N>`), whatever its storage.
@@ -436,14 +222,7 @@ impl scratchy_tensors::typed::AffineCodes for LinearLayer {
     fn affine_codes(&self) -> Option<(u32, u32)> {
         match self {
             Self::AffineQuant(a) => Some((a.bits, a.group_size)),
-            Self::Dense(_)
-            | Self::Marlin(_)
-            | Self::Ggml(_)
-            | Self::GgmlConcat(_)
-            | Self::Bnb4bit(_)
-            | Self::Fp8(_)
-            | Self::Fp8Block(_)
-            | Self::Nvfp4(_) => None,
+            Self::Dense(_) | Self::Fp8(_) | Self::Fp8Block(_) => None,
         }
     }
 }
@@ -515,18 +294,6 @@ impl scratchy_tensors::typed::Extents<1> for LayerNorm {
 impl From<Linear> for LinearLayer {
     fn from(l: Linear) -> Self {
         Self::Dense(l)
-    }
-}
-
-impl From<MarlinLinear> for LinearLayer {
-    fn from(l: MarlinLinear) -> Self {
-        Self::Marlin(Box::new(l))
-    }
-}
-
-impl From<GgmlLinear> for LinearLayer {
-    fn from(l: GgmlLinear) -> Self {
-        Self::Ggml(Box::new(l))
     }
 }
 
@@ -852,23 +619,6 @@ pub fn linear_layer_load_raw<A: DeviceAllocator>(
     weights.transpose_2d_in_place(key)?;
     let weight = weights.take(key)?;
     Ok(LinearLayer::Dense(Linear::new(weight, None)))
-}
-
-/// Load a linear that may be dense (safetensors) or GGUF-quantized. Tries
-/// `take_quantized_linear` first; falls back to [`linear_layer_load_dense`].
-pub fn linear_layer_load_dense_or_ggml<A: DeviceAllocator>(
-    weights: &mut GpuWeights<A>,
-    prefix: &str,
-) -> Result<LinearLayer> {
-    let weight_name = format!("{prefix}.weight");
-    if let Some(storage) = weights.take_quantized_linear(&weight_name) {
-        // Optional bias — GGUF rarely ships bias on linears, but qwen-style
-        // checkpoints can. `take` falls back to gguf_dense automatically.
-        let bias_name = format!("{prefix}.bias");
-        let bias = weights.take(&bias_name).ok();
-        return Ok(LinearLayer::Ggml(Box::new(GgmlLinear { storage, bias })));
-    }
-    linear_layer_load_dense(weights, prefix)
 }
 
 /// Load an [`Embedding`] table by prefix.

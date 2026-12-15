@@ -18,12 +18,10 @@ use crate::weights_metal::MetalWeightsExt;
 // Neutral layer types + the shared neutral load free fns.
 pub use scratchy_layers::layers::*;
 // Quant layer types the metal macro arm names.
-pub use scratchy_quantizations::layers_quant::{
-    AffineQuantEmbedding, AffineQuantLinear, Nvfp4Linear,
-};
+pub use scratchy_quantizations::layers_quant::{AffineQuantEmbedding, AffineQuantLinear};
 // Metal quant load Ops (the macro imports these from `crate::__gpu::layers::…`).
 pub use crate::layers_quant::{
-    MetalAffineEmbedOps, MetalAffineQuantOps, MetalEmbeddingOps, MetalLinearLayerOps, MetalNvfp4Ops,
+    MetalAffineEmbedOps, MetalAffineQuantOps, MetalEmbeddingOps, MetalLinearLayerOps,
 };
 
 /// Metal dense-load surface for [`LinearLayer`]. Neutral loads delegate to the
@@ -34,7 +32,6 @@ pub use crate::layers_quant::{
 pub trait LinearLayerOps: Sized {
     fn load_dense(weights: &mut GpuWeights, prefix: &str) -> Result<Self>;
     fn load_raw(weights: &mut GpuWeights, key: &str) -> Result<Self>;
-    fn load_dense_or_ggml(weights: &mut GpuWeights, prefix: &str) -> Result<Self>;
     fn load_dense_concat_packed(weights: &mut GpuWeights, prefixes: &[&str]) -> Result<Self>;
 }
 
@@ -45,10 +42,6 @@ impl LinearLayerOps for LinearLayer {
 
     fn load_raw(weights: &mut GpuWeights, key: &str) -> Result<Self> {
         scratchy_layers::layers::linear_layer_load_raw(weights, key)
-    }
-
-    fn load_dense_or_ggml(weights: &mut GpuWeights, prefix: &str) -> Result<Self> {
-        scratchy_layers::layers::linear_layer_load_dense_or_ggml(weights, prefix)
     }
 
     fn load_dense_concat_packed(weights: &mut GpuWeights, prefixes: &[&str]) -> Result<Self> {

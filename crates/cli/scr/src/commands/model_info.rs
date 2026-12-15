@@ -153,8 +153,6 @@ fn kind_family_color(kind: &str) -> Option<&'static str> {
         Some("35") // magenta
     } else if k == "Gemm"
         || k.starts_with("Cutlass")
-        || k.starts_with("Marlin")
-        || k.starts_with("Bnb4")
         || k.starts_with("Fp8")
         || k.contains("GateUp")
         || k.contains("Qkv")

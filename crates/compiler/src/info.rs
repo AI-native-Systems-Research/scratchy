@@ -72,8 +72,8 @@ pub enum NormalizedField {
     /// Same, but the underlying field type was `[u8; N]`.
     ConstU8Array(Vec<u8>),
     /// One weight slot's kernel-class name (`L`'s type name) —
-    /// e.g. `"RmsNorm"`, `"LinearLayer"`, `"MarlinLinear"`,
-    /// `"Bnb4bitLinear"`, `"Fp8AnyLinear"`, `"CohereLayerNorm"`,
+    /// e.g. `"RmsNorm"`, `"LinearLayer"`, `"Fp8AnyLinear"`,
+    /// `"CohereLayerNorm"`,
     /// `"Embedding"`, `"DeepSeekV2MoELayer"`. Replaces the historical
     /// `WtFn<W, L>` field projection — multi-accessor variants emit
     /// one `LayerKind` per slot in declaration order.
@@ -715,15 +715,6 @@ impl InstructionInfo for Instruction {
                     F::LayerKind("DeepSeekV2Fp8BlockMoELayer"),
                 ],
             ),
-            Instruction::DeepSeekMoeGgml(in_slot, out_slot, layer) => (
-                "DeepSeekMoeGgml",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("DeepSeekV2GgmlMoELayer"),
-                ],
-            ),
             Instruction::FusedMoe(in_slot, out_slot, layer) => (
                 "FusedMoe",
                 vec![
@@ -1010,165 +1001,6 @@ impl InstructionInfo for Instruction {
                     F::WeightShape { n: packed_n, k },
                 ],
             ),
-            Instruction::MarlinGemm(in_slot, out_slot, layer) => (
-                "MarlinGemm",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("MarlinLinear"),
-                ],
-            ),
-            Instruction::MarlinFusedGateUpSiluMul(in_slot, out_slot, layer) => (
-                "MarlinFusedGateUpSiluMul",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("MarlinLinear"),
-                ],
-            ),
-            Instruction::MarlinFusedGateUpGeluMul(in_slot, out_slot, layer) => (
-                "MarlinFusedGateUpGeluMul",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("MarlinLinear"),
-                ],
-            ),
-            Instruction::MarlinFusedQkvRopeCache(in_slot, out_slot, layer) => (
-                "MarlinFusedQkvRopeCache",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("MarlinLinear"),
-                    F::RopeCosSin,
-                ],
-            ),
-            Instruction::MarlinFusedQkvRopePrefill(
-                in_slot,
-                q_out_slot,
-                k_out_slot,
-                v_out_slot,
-                layer,
-            ) => (
-                "MarlinFusedQkvRopePrefill",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(q_out_slot),
-                    F::Slot(k_out_slot),
-                    F::Slot(v_out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("MarlinLinear"),
-                    F::RopeCosSin,
-                ],
-            ),
-            Instruction::GgmlGemm(in_slot, out_slot, layer) => (
-                "GgmlGemm",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("LinearLayer"),
-                ],
-            ),
-            Instruction::GgmlFusedGateUpSiluMul(in_slot, out_slot, layer) => (
-                "GgmlFusedGateUpSiluMul",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("LinearLayer"),
-                ],
-            ),
-            Instruction::GgmlFusedGateUpGeluMul(in_slot, out_slot, layer) => (
-                "GgmlFusedGateUpGeluMul",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("LinearLayer"),
-                ],
-            ),
-            Instruction::GgmlFusedQkvRopeCache(in_slot, out_slot, layer, _i) => (
-                "GgmlFusedQkvRopeCache",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("LinearLayer"),
-                    F::RopeCosSin,
-                ],
-            ),
-            Instruction::GgmlFusedQkvRopePrefill(in_slot, q_out, k_out, v_out, layer) => (
-                "GgmlFusedQkvRopePrefill",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(q_out),
-                    F::Slot(k_out),
-                    F::Slot(v_out),
-                    F::Layer(layer),
-                    F::LayerKind("LinearLayer"),
-                    F::RopeCosSin,
-                ],
-            ),
-            Instruction::Bnb4Gemm(in_slot, out_slot, layer) => (
-                "Bnb4Gemm",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("Bnb4bitLinear"),
-                ],
-            ),
-            Instruction::Bnb4FusedGateUpSiluMul(in_slot, out_slot, layer) => (
-                "Bnb4FusedGateUpSiluMul",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("Bnb4bitLinear"),
-                ],
-            ),
-            Instruction::Bnb4FusedGateUpGeluMul(in_slot, out_slot, layer) => (
-                "Bnb4FusedGateUpGeluMul",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("Bnb4bitLinear"),
-                ],
-            ),
-            Instruction::Bnb4FusedQkvRopeCache(in_slot, out_slot, layer) => (
-                "Bnb4FusedQkvRopeCache",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("Bnb4bitLinear"),
-                    F::RopeCosSin,
-                ],
-            ),
-            Instruction::Bnb4FusedQkvRopePrefill(
-                in_slot,
-                q_out_slot,
-                k_out_slot,
-                v_out_slot,
-                layer,
-            ) => (
-                "Bnb4FusedQkvRopePrefill",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(q_out_slot),
-                    F::Slot(k_out_slot),
-                    F::Slot(v_out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("Bnb4bitLinear"),
-                    F::RopeCosSin,
-                ],
-            ),
             Instruction::Fp8Gemm(in_slot, out_slot, layer) => (
                 "Fp8Gemm",
                 vec![
@@ -1250,26 +1082,6 @@ impl InstructionInfo for Instruction {
                 _vector_limit,
             ) => (
                 "AffineQmm",
-                vec![
-                    F::Slot(in_slot),
-                    F::Slot(out_slot),
-                    F::Layer(layer),
-                    F::LayerKind("LinearLayer"),
-                    F::WeightShape { n, k },
-                ],
-            ),
-            // NVFP4 int4 family — same shape as `AffineQmm`.
-            Instruction::Nvfp4Qmm(
-                in_slot,
-                out_slot,
-                layer,
-                n,
-                k,
-                _group_size,
-                _bits,
-                _vector_limit,
-            ) => (
-                "Nvfp4Qmm",
                 vec![
                     F::Slot(in_slot),
                     F::Slot(out_slot),

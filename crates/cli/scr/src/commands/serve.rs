@@ -121,7 +121,6 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         hub: Hub::with_token(args.hf_token.clone()),
         #[cfg(not(feature = "fetch"))]
         hub: Hub::default(),
-        gguf_file: args.gguf_file.clone(),
         speculative_model: args.speculative_model.clone(),
         num_speculative_tokens: args.num_speculative_tokens,
         ngram_prompt_lookup_max: args.ngram_prompt_lookup_max,

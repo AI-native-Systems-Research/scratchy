@@ -34,10 +34,7 @@ pub async fn run_model_list(args: ListArgs) -> anyhow::Result<()> {
         if let Some(snap) = latest_snapshot(&dir, &snapshots_dir) {
             for e in std::fs::read_dir(&snap).into_iter().flatten().flatten() {
                 let fname = e.file_name().to_string_lossy().to_string();
-                if fname.ends_with(".safetensors")
-                    || fname.ends_with(".gguf")
-                    || fname.ends_with(".bin")
-                {
+                if fname.ends_with(".safetensors") || fname.ends_with(".bin") {
                     weight_files.push(fname);
                 }
             }

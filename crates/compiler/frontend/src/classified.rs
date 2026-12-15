@@ -537,7 +537,7 @@ pub enum OpKind {
     /// `Qwen2MoeSparseMoeBlock`, `DeepseekV2MoE`). The forward math
     /// (no shared / sigmoid-gated shared / scaled-plain-add shared)
     /// is encoded in the loaded layer struct (`FusedMoELayer` /
-    /// `SharedFusedMoELayer` / `DeepSeekV2MoELayer` + their FP8/Ggml
+    /// `SharedFusedMoELayer` / `DeepSeekV2MoELayer` + their FP8
     /// flavors), and each is claimed by a distinct `Implementation`
     /// keyed on the rust_type fingerprint of the `moe[layer]` weight
     /// accessor. Shape-preserving.

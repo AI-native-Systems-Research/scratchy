@@ -601,8 +601,7 @@ impl StepSlotMapping {
     }
 }
 
-/// Bytes per element of a metal KV pool's dense rows: bf16 and f16 are both 2;
-/// int4 KV is unsupported.
+/// Bytes per element of a metal KV pool's dense rows: bf16 and f16 are both 2.
 const METAL_KV_ELEM_BYTES: usize = 2;
 
 /// The most rows a step samples — and a decode or verify step brings — as the metal device
@@ -1729,18 +1728,13 @@ impl MetalWorker {
         allocator: MetalAllocator,
     ) -> ExecutorResult<(GpuWeights, String, HfModelConfig)> {
         let t_resolve = std::time::Instant::now();
-        let draft_dir = resolve_model_path(path, None, &self.config.hub)?;
+        let draft_dir = resolve_model_path(path, &self.config.hub)?;
         info!(
             "ScratchyWorker(metal): resolved draft model dir in {:?} ({})",
             t_resolve.elapsed(),
             draft_dir.display()
         );
-        if draft_dir.is_file() && draft_dir.extension().is_some_and(|e| e == "gguf") {
-            return Err(ExecutorError::WorkerInit(
-                "draft GGUF not supported on metal (safetensors only)".into(),
-            ));
-        }
-        let draft_hf_config = HfModelConfig::from_path(&draft_dir)
+        let draft_hf_config = HfModelConfig::from_dir(&draft_dir)
             .map_err(|e| ExecutorError::WorkerInit(format!("draft config parse failed: {e}")))?;
         let draft_arch = draft_hf_config.arch_hint().unwrap_or_default().to_string();
         let t_from_dir = std::time::Instant::now();
@@ -1800,7 +1794,7 @@ impl MetalWorker {
         if let Some(file) = target_config.sidecar_file()
             && let Some(prefix) = head.checkpoint_prefix
         {
-            let dir = resolve_model_path(model, None, &self.config.hub)?;
+            let dir = resolve_model_path(model, &self.config.hub)?;
             let path = dir.join(file);
             let sidecar = GpuWeights::from_single_file(&path, allocator.clone()).map_err(|e| {
                 ExecutorError::WorkerInit(format!("MTP head sidecar {}: {e}", path.display()))
@@ -3114,11 +3108,6 @@ impl MetalWorker {
         let cache_dtype = match model.metal_dtype() {
             scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 => GpuDType::BF16,
             scratchy_target_metal::interpreter::metal::MetalDtype::F16 => GpuDType::F16,
-            scratchy_target_metal::interpreter::metal::MetalDtype::Int4 => {
-                return Err(ExecutorError::WorkerInit(
-                    "draft KV cache cannot be int4-quantized".into(),
-                ));
-            }
         };
 
         let mtl_device = draft_dev.device.clone();
@@ -6379,27 +6368,15 @@ impl Worker for MetalWorker {
     fn load_model(&mut self) -> ExecutorResult<()> {
         let _t_total = std::time::Instant::now();
         let t_resolve = std::time::Instant::now();
-        let model_dir = resolve_model_path(
-            &self.config.model_path,
-            self.config.gguf_file.as_deref(),
-            &self.config.hub,
-        )?;
+        let model_dir = resolve_model_path(&self.config.model_path, &self.config.hub)?;
         info!(
             "ScratchyWorker(metal): resolved model dir in {:?} ({})",
             t_resolve.elapsed(),
             model_dir.display()
         );
 
-        // Metal supports safetensors only (no GGUF dequant kernels). Surface that early with a clear
-        // message rather than failing deep in `GpuWeights::from_dir`.
-        if model_dir.is_file() && model_dir.extension().is_some_and(|e| e == "gguf") {
-            return Err(ExecutorError::WorkerInit(
-                "GGUF source not supported under metal (safetensors only)".into(),
-            ));
-        }
-
         let t_cfg = std::time::Instant::now();
-        let hf_config = HfModelConfig::from_path(&model_dir)
+        let hf_config = HfModelConfig::from_dir(&model_dir)
             .map_err(|e| ExecutorError::WorkerInit(format!("config parse failed: {e}")))?;
         let arch = hf_config.architectures.first().cloned().unwrap_or_default();
         info!(
@@ -6803,11 +6780,6 @@ impl Worker for MetalWorker {
         let cache_dtype = match model.metal_dtype() {
             scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 => GpuDType::BF16,
             scratchy_target_metal::interpreter::metal::MetalDtype::F16 => GpuDType::F16,
-            scratchy_target_metal::interpreter::metal::MetalDtype::Int4 => {
-                return Err(ExecutorError::WorkerInit(
-                    "KV cache cannot be int4-quantized — must be bf16/f16".into(),
-                ));
-            }
         };
 
         // Per-sequence block-table width for this pool: the model's KV cap rung for the
@@ -8573,11 +8545,7 @@ impl Worker for MetalWorker {
                 }
             }
         }
-        if !fused_sample_jobs.is_empty()
-            && self.sampler_kernels.is_some()
-            && self.model.as_deref().map(|m| m.metal_dtype())
-                != Some(scratchy_target_metal::interpreter::metal::MetalDtype::Int4)
-        {
+        if !fused_sample_jobs.is_empty() && self.sampler_kernels.is_some() {
             match self.prepare_gpu_sampler(&fused_sample_jobs, &req_ids_in_order) {
                 Ok(ps) => self.pending_sampler = Some(ps),
                 Err(e) => tracing::warn!("fused sampler prep failed ({e}); using argmax fallback"),

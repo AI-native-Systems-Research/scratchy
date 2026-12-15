@@ -320,12 +320,12 @@ impl SwitchGluExpertsOps for SwitchGluExpertsLayer {
     /// fp8-verbatim (1 byte; `matmulfp8` reads them 1-byte — the W8A8 win), and
     /// the per-channel scales stay bf16-verbatim. `biases` are unused on this
     /// path (fp8 per-channel has none) — one shared `[1]` placeholder, the same
-    /// convention cuda's fused/marlin arms use for unused fields.
+    /// convention the fused arms use for unused fields.
     ///
     /// The HF fused 16-bit checkpoint (`gate_up_proj` / `down_proj`, the bank
     /// `kernels/moe.py` reads) is split into the same expert-major banks, in
-    /// its own 16-bit format. Any other layout (MLX-affine pre-stacked,
-    /// compressed-tensors INT4) bails for now.
+    /// its own 16-bit format. Any other layout (MLX-affine pre-stacked) bails
+    /// for now.
     #[allow(clippy::too_many_arguments)]
     fn load(
         gw: &mut crate::weights::GpuWeights,
@@ -407,12 +407,6 @@ impl SwitchGluExpertsOps for SwitchGluExpertsLayer {
                 hidden_size,
                 group_size,
                 bits,
-                marlin_w1: None,
-                marlin_w2: None,
-                marlin_w1_scales: None,
-                marlin_w2_scales: None,
-                marlin_workspace: None,
-                marlin_b_type_id: 0,
             });
         }
         let fp8 = format!("{experts_base}.0.gate_proj.weight");
@@ -421,7 +415,7 @@ impl SwitchGluExpertsOps for SwitchGluExpertsLayer {
                 "SwitchGluExpertsLayer (spyre): no per-expert fp8 tensors at \
                  `{experts_base}.{{e}}.{{gate,up,down}}_proj.weight` — this spyre loader \
                  covers the fp8-dynamic-per-channel checkpoint only (got group_size={group_size} \
-                 bits={bits}); the MLX-affine / HF-fused / INT4 layouts are not ported"
+                 bits={bits}); the MLX-affine / HF-fused layouts are not ported"
             );
         }
         // Per-proj extents: gate/up are [moe_inter, hidden], down is
@@ -491,12 +485,6 @@ impl SwitchGluExpertsOps for SwitchGluExpertsLayer {
             hidden_size,
             group_size,
             bits,
-            marlin_w1: None,
-            marlin_w2: None,
-            marlin_w1_scales: None,
-            marlin_w2_scales: None,
-            marlin_workspace: None,
-            marlin_b_type_id: 0,
         })
     }
 }
@@ -592,51 +580,5 @@ impl DeepSeekV2Fp8BlockMoEOps for DeepSeekV2Fp8BlockMoELayer {
         _stream: crate::LoadStream,
     ) -> anyhow::Result<Self> {
         anyhow::bail!("scratchy-target-spyre: DeepSeekV2Fp8BlockMoELayer load not yet implemented")
-    }
-}
-
-// ---------------------------------------------------------------------------
-// DeepSeekV2GgmlMoELayer (GGUF/GGML-quantized routed + shared experts)
-// ---------------------------------------------------------------------------
-
-pub trait DeepSeekV2GgmlMoEOps {
-    fn load_gguf(
-        gw: &mut crate::weights::GpuWeights,
-        prefix: &str,
-        n_routed_experts: usize,
-        n_shared_experts: usize,
-        top_k: usize,
-        moe_intermediate_size: usize,
-        hidden_size: usize,
-        norm_topk_prob: bool,
-        routed_scaling_factor: f32,
-        use_sigmoid: bool,
-        n_expert_group: usize,
-        topk_group: usize,
-        stream: crate::LoadStream,
-    ) -> anyhow::Result<Self>
-    where
-        Self: Sized;
-}
-
-impl DeepSeekV2GgmlMoEOps for DeepSeekV2GgmlMoELayer {
-    /// Macro-emitted load entry for DeepSeek-family GGUF/GGML MoE (spyre).
-    #[allow(clippy::too_many_arguments)]
-    fn load_gguf(
-        _gw: &mut crate::weights::GpuWeights,
-        _prefix: &str,
-        _n_routed_experts: usize,
-        _n_shared_experts: usize,
-        _top_k: usize,
-        _moe_intermediate_size: usize,
-        _hidden_size: usize,
-        _norm_topk_prob: bool,
-        _routed_scaling_factor: f32,
-        _use_sigmoid: bool,
-        _n_expert_group: usize,
-        _topk_group: usize,
-        _stream: crate::LoadStream,
-    ) -> anyhow::Result<Self> {
-        anyhow::bail!("scratchy-target-spyre: DeepSeekV2GgmlMoELayer load not yet implemented")
     }
 }

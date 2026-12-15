@@ -234,7 +234,7 @@ impl Repo<'_> {
     }
 
     /// Every file in the repo, for callers that must choose among them (the
-    /// GGUF quantisation picker).
+    /// shards of a repo that ships no shard index).
     pub fn files(&self) -> Result<Vec<String>> {
         #[derive(serde::Deserialize)]
         struct Sibling {

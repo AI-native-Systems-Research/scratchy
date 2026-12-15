@@ -234,23 +234,6 @@ pub enum KernelId {
     /// expert slab x its int8 rows.
     /// `affine_gather_qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<tn>_nsg_<nsg>`.
     AffineGatherQmmW4a8,
-    /// NVFP4 int4 decode matvec (generic). Maps to
-    /// `nvfp4_qmv_<dtype>_s_<scale>_gs_16_b_4_batch_0` in the
-    /// `quantized_qmv.metallib` (nvfp4 kernels share that library with
-    /// the affine `qmv` ones). Same structure as `AffineQmv`; the only
-    /// difference is the E2M1-LUT weight decode (no per-group bias).
-    Nvfp4Qmv,
-    /// NVFP4 int4 prefill matmul (transpose=true, standard tile). Maps
-    /// to `nvfp4_qmm_t_<dtype>_s_<scale>_gs_16_b_4_alN_<bool>_batch_0`
-    /// in `quantized_qmm.metallib`. Mirrors `AffineQmmT`.
-    Nvfp4QmmT,
-    /// NVFP4 int4 prefill matmul on NAX (Apple9 / M4+) — 64×64 MPP
-    /// matmul2d tile. Maps to
-    /// `nvfp4_qmm_t_nax_<dtype>_s_<scale>_gs_16_b_4_alN_<bool>_batch_0`
-    /// in `quantized_qmm_nax.metallib`. Dispatched (in place of
-    /// `Nvfp4QmmT`) when `is_nax_capable(profile.generation)` and
-    /// `K % 64 == 0`. Mirrors `AffineQmmTNax`.
-    Nvfp4QmmTNax,
     /// Fused `silu(gate) * up` for the decomposed q-MLP path. The
     /// macro emits this after a pair of `AffineQmm` GEMMs when the
     /// gate/up Linears are MLX-affine quantized (plan P12 branch
@@ -580,9 +563,6 @@ impl KernelId {
             | Self::AffineGatherW4a8Quant
             | Self::AffineGatherW4a8ActQuant
             | Self::AffineGatherQmmW4a8
-            | Self::Nvfp4Qmv
-            | Self::Nvfp4QmmT
-            | Self::Nvfp4QmmTNax
             | Self::SiluMul
             | Self::GeluMul
             | Self::SwigluOaiMul
@@ -1129,8 +1109,6 @@ impl SourceRef<'_> {
             (Self::Linear(l @ L::AffineQuant(_)), T::AffineScales) => Some(l.affine_scales()),
             (Self::Linear(l @ L::AffineQuant(_)), T::AffineBiases) => Some(l.affine_biases()),
             (Self::Linear(l @ L::AffineQuant(_)), T::AffineLinearBias) => l.affine_linear_bias(),
-            (Self::Linear(l @ L::Nvfp4(_)), T::Weight) => Some(l.nvfp4_weight()),
-            (Self::Linear(l @ L::Nvfp4(_)), T::Nvfp4Scales) => Some(l.nvfp4_scales()),
             (Self::GatedDeltaNet(g), T::GdnConv1d) => Some(g.conv1d),
             (Self::GatedDeltaNet(g), T::GdnALog) => Some(g.a_log),
             (Self::GatedDeltaNet(g), T::GdnDtBias) => Some(g.dt_bias),
@@ -1221,13 +1199,6 @@ pub enum WeightTensor {
     /// Worker reports `MissingBias` if the layer's `linear_bias` is
     /// `None`. Only valid against `LinearLayer::AffineQuant`.
     AffineLinearBias,
-    /// Per-group folded scales on an NVFP4 LinearLayer
-    /// (`Nvfp4Linear.scales`, `[N, K/group_size]` F16 —
-    /// `e4m3_to_f32(weight_scale) / weight_global_scale`). Only valid
-    /// against `LinearLayer::Nvfp4`. NVFP4 has no per-group bias, so
-    /// there is no `Nvfp4Biases` counterpart; the packed weight is
-    /// fetched via the shared `WeightTensor::Weight`.
-    Nvfp4Scales,
     // ── MoE bundle tensors ──────────────────────────────────────────
     //
     // Valid only against the `SourceRef::{FusedMoe, SharedFusedMoe}` bundles (the expert slabs

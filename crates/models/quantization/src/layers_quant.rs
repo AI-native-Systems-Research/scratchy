@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Backend-neutral quant payload TYPE DEFINITIONS for the MLX-affine INT4 and
-//! NVFP4 linears + the affine-quantized embedding.
+//! Backend-neutral quant payload TYPE DEFINITIONS for the MLX-affine linear
+//! and the affine-quantized embedding.
 //!
 //! These are pure data (`GpuTensor` / primitives) — the `LinearLayer`
-//! enum holds them behind `AffineQuant` / `Nvfp4` variants, so they must live
+//! enum holds them behind its `AffineQuant` variant, so they must live
 //! below it in a backend-neutral crate. Their `load()` constructors (against
 //! the `WeightSource` seam) and the `e4m3_to_f32` decode stay in
 //! the target that owns the runtime; this crate names no backend.
@@ -48,52 +48,6 @@ pub struct AffineQuantLinear {
 }
 
 impl AffineQuantLinear {
-    pub fn out_features(&self) -> usize {
-        self.out_features
-    }
-
-    pub fn in_features(&self) -> usize {
-        self.in_features
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Nvfp4Linear — NVIDIA ModelOpt NVFP4 4-bit linear
-// ---------------------------------------------------------------------------
-
-/// NVIDIA ModelOpt NVFP4 4-bit quantized linear.
-///
-/// On disk: `.weight` is `uint8 [N, K/2]` (two packed E2M1 codes per byte,
-/// low nibble = even element), `.weight_scale` is `float8_e4m3 [N, K/16]`
-/// (per-block scale), `.weight_scale_2` is an `f32` per-tensor global scale.
-///
-/// At load we fold the two-level scale into a single per-group `F16` tensor
-/// `scales[n,g] = e4m3_to_f32(weight_scale[n,g]) * weight_scale_2`, so
-/// the `nvfp4_qmv` / `nvfp4_qmm_t` kernels reconstruct exactly
-/// `w = E2M1_signed[code] * scales[n, k/16]` (matching Python vLLM's
-/// `dequantize_to_dtype`). Weight-only dequant — activations stay bf16/f16.
-/// No per-group bias (NVFP4 is symmetric); `linear_bias` is the optional
-/// fp linear-layer bias, distinct from any quantization offset.
-///
-/// As with `AffineQuantLinear`, there's no `forward()` here — a target's forwards
-/// go through the macro-emitted `Instruction` stream and the worker resolver.
-pub struct Nvfp4Linear {
-    /// Packed E2M1 weights, shape `[N, K/2]`, dtype `U8`.
-    pub weight: GpuTensor,
-    /// Per-group folded scales `[N, K/group_size]`, dtype `F16` —
-    /// `e4m3_to_f32(weight_scale) * weight_scale_2`.
-    pub scales: GpuTensor,
-    /// Optional fp linear-layer bias `[N]` (`<prefix>.bias`).
-    pub linear_bias: Option<GpuTensor>,
-    pub in_features: usize,
-    pub out_features: usize,
-    /// NVFP4 block size — 16 for every ModelOpt checkpoint.
-    pub group_size: u32,
-    /// Always 4 (NVFP4 is a 4-bit format).
-    pub bits: u32,
-}
-
-impl Nvfp4Linear {
     pub fn out_features(&self) -> usize {
         self.out_features
     }

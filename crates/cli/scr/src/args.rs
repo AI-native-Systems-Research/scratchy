@@ -224,7 +224,7 @@ pub enum ModelSubcommand {
     /// Print the per-bucket backbone instruction list for compiled
     /// scratchy variants. Optional positional filters AND-substring
     /// match against `<arch>/<variant_stem>` — e.g.
-    /// `scr model info llama 3.2 awq`.
+    /// `scr model info llama 3.2 mlx`.
     Info(ModelInfoArgs),
     /// Print compiled-in HuggingFace model ids for shell tab completion
     /// (one per line), optionally filtered by prefix. Sourced from
@@ -367,11 +367,6 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 0.9, env = "VLLM_GPU_MEMORY_UTILIZATION")]
     pub gpu_memory_utilization: f64,
 
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    /// Example: --gguf-file llama-2-7b-chat.Q4_K_M.gguf
-    #[arg(long)]
-    pub gguf_file: Option<String>,
-
     /// Tool call parser to use (e.g. "hermes", "llama3_json", "gemma4").
     /// Enables structured tool call extraction from model output.
     #[arg(long)]
@@ -389,8 +384,7 @@ pub struct ServeArgs {
     pub default_chat_template_kwargs: Option<std::collections::HashMap<String, serde_json::Value>>,
 
     /// Chat template override. Accepts either an inline Jinja string
-    /// or a path to a `tokenizer_config.json` / `.jinja` file. Used
-    /// for GGUFs whose metadata lacks `tokenizer.chat_template`.
+    /// or a path to a `tokenizer_config.json` / `.jinja` file.
     #[arg(long)]
     pub chat_template: Option<String>,
 
@@ -587,10 +581,6 @@ pub struct ChatArgs {
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
 
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
-
     /// Maximum model context length (overrides config.json).
     #[arg(long)]
     pub max_model_len: Option<usize>,
@@ -613,8 +603,7 @@ pub struct ChatArgs {
     pub tensor_parallel_size: usize,
 
     /// Chat template override. Accepts either an inline Jinja string
-    /// or a path to a `tokenizer_config.json` / `.jinja` file. Useful
-    /// for GGUFs whose metadata lacks `tokenizer.chat_template`.
+    /// or a path to a `tokenizer_config.json` / `.jinja` file.
     #[arg(long)]
     pub chat_template: Option<String>,
 }
@@ -737,10 +726,6 @@ pub struct BatchArgs {
     /// Example: '{"enable_thinking": false}'
     #[arg(long, value_parser = parse_json_map)]
     pub default_chat_template_kwargs: Option<std::collections::HashMap<String, serde_json::Value>>,
-
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
 }
 
 impl BatchArgs {
@@ -849,15 +834,6 @@ pub struct PullArgs {
     /// HuggingFace API token for gated models.
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
-
-    /// Specific GGUF filename to download (for GGUF repos).
-    #[arg(long)]
-    pub gguf_file: Option<String>,
-
-    /// GGUF quantization to prefer (e.g. Q4_K_M, Q8_0). Case-insensitive.
-    /// When set, auto-selects the matching GGUF file from the repo.
-    #[arg(short = 'q', long)]
-    pub quantization: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1246,8 +1222,6 @@ mod tests {
             "float16",
             "--max-model-len",
             "4096",
-            "--gguf-file",
-            "model.gguf",
             "--max-tokens",
             "256",
         ]);
@@ -1255,7 +1229,6 @@ mod tests {
             Commands::Chat(args) => {
                 assert_eq!(args.dtype, "float16");
                 assert_eq!(args.max_model_len, Some(4096));
-                assert_eq!(args.gguf_file.as_deref(), Some("model.gguf"));
                 assert_eq!(args.max_tokens, Some(256));
             }
             _ => panic!("expected Chat command"),

@@ -2,8 +2,8 @@
 
 Each `<preset>.json` here carries the `quantization_config` block
 for one well-known quant method + knob preset (e.g.
-`gptq-sym-desc_act` = AutoGPTQ symmetric 4-bit with activation
-ordering at group_size=128).
+`fp8-block-128x128` = FP8 weights in 128×128 blocks with dynamic
+activation scales).
 
 Per-arch `<arch>/quantizations.json` lists the presets the arch's configs
 compile under:
@@ -28,9 +28,8 @@ dense.
 Model and quant are orthogonal: a model config carries no quantization of
 its own, and a build names both (`model/gpt-oss-20b,quant/mlx-optiq-4bit`).
 When a specific HF repo for a `<size>, <preset>` combo diverges from the
-dense base (e.g. TinyLlama-1.1B-Chat-v0.3-GPTQ ships `vocab_size: 32003`
-vs the dense base's 32000), or completes the preset with a map of its own
-(an OptiQ checkpoint's per-module widths), drop a
+dense base, or completes the preset with a map of its own (an OptiQ
+checkpoint's per-module widths), drop a
 `<arch>/<size>-<preset>.overrides.json` alongside the dense base. Its
 top-level fields deep-merge last, after the preset. A preset whose recipe
 only such a map completes lists its `configs`.
@@ -40,11 +39,13 @@ entry in each applicable arch's `quantizations.json`. No per-variant
 full-config copies needed.
 
 Today's presets:
-- `awq-gemm` — AutoAWQ 4-bit, group_size=128, zero_point=true.
-- `gptq-sym` — AutoGPTQ 4-bit symmetric, group_size=128, desc_act=false.
-- `gptq-sym-desc_act` — as above but desc_act=true (activation ordering).
-- `ct-int4-sym` — compressed-tensors INT4 symmetric, group_size=128.
-- `bnb-nf4-dq` — bitsandbytes NF4, double quantization.
+- `fp8-dynamic-per-tensor`, `fp8-static-per-tensor` — FP8 weights with one
+  scale a tensor, activation scales dynamic or static.
+- `fp8-dynamic-per-channel` — compressed-tensors FP8, one weight scale a
+  channel.
+- `fp8-block-128x128` — FP8 weights in 128×128 blocks, dynamic activations.
+- `mlx-affine-b<bits>-g<group>[-qembed]` — MLX affine codes at a uniform
+  width (`-qembed`: the embedding quantized too).
 - `mlx-affine-b<2|3>-g64-attn4-router8-qembed` — gpt-oss's "proper"
   low-bit recipes: experts at the 2/3-bit default, attention/embed/
   lm_head widened to 4 and the router to 8 via `bits_overrides` (the
