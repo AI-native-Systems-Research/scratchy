@@ -408,15 +408,32 @@ jobs:
         run: cargo clippy -p scratchy-target-metal-models
           --features scratchy-models/all,scratchy-models/mtp,vision -- -D warnings
 
-      # The purity lints over the metal workspace at one model: they read source, and no metal
-      # crate gates code on a model, so the catalog the clippy above builds adds nothing.
+      # The other half of scope's skip: fails if this job compiled a crate
+      # whose PRs skip it.
+      - name: Compiled no crate outside the macOS scope
+        run: scripts/ci-scope.sh macos lock $MACOS_SCOPE
+
+  # The purity lints over the metal workspace, at one model: they read source, and no metal crate
+  # gates code on a model. A job of its own beside the clippy one: the dylint driver runs on the
+  # lint library's pinned nightly, so it compiles the metal crates a second time, and on the
+  # clippy job that second compile doubled its time.
+  macos-metal-purity:
+    name: macos-arm64 (metal purity lints)
+    needs: scope
+    if: ${{ !cancelled() && !(needs.scope.result == 'success' && needs.scope.outputs.macos == 'false') }}
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-metal-purity
+          workspaces: backends/metal -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-dylint
         run: scripts/install-dylint.sh
       - name: Purity lints (metal workspace)
         run: scripts/purity.sh --scope metal
-
-      # The other half of scope's skip: fails if this job compiled a crate
-      # whose PRs skip it.
       - name: Compiled no crate outside the macOS scope
         run: scripts/ci-scope.sh macos lock $MACOS_SCOPE
 
