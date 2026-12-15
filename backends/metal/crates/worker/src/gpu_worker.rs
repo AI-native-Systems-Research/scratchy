@@ -1336,18 +1336,14 @@ impl MetalWorker {
         let layout = |m: Model<'_>, bucket_m: u32, rows| {
             ExecutorResult::Ok(Self::metal_pick(m, dev, Some(bucket_m), 1)?.arena_layout(rows))
         };
-        let buckets = |m: Model<'_>| -> ExecutorResult<Vec<u32>> {
-            let rungs = scratchy_target_metal::interpreter::metal::MetalRungs::of(m.metal_rungs())
-                .map_err(|e| ExecutorError::WorkerInit(format!("bucket costs: {e}")))?;
-            Ok(rungs.bucket_ms())
-        };
+        let buckets = |m: Model<'_>| m.metal_rungs().bucket_ms();
         let rows = dev.max_decode_rows;
         let draft = self.draft_model.as_deref();
         let draft_buckets = match draft {
-            Some(d) if !d.reads_target_hidden() => buckets(d)?,
+            Some(d) if !d.reads_target_hidden() => buckets(d),
             _ => Vec::new(),
         };
-        (buckets(target)?.into_iter())
+        (buckets(target).into_iter())
             .map(|bucket_m| {
                 let own = layout(target, bucket_m, rows)?;
                 let draft = match draft {
@@ -1459,12 +1455,8 @@ impl MetalWorker {
         max_m: Option<u32>,
         block_cap: usize,
     ) -> ExecutorResult<scratchy_target_metal::interpreter::metal::PickedRung<'static>> {
-        let rungs = scratchy_target_metal::interpreter::metal::MetalRungs::of(model.metal_rungs());
-        let pick = |r: &scratchy_target_metal::interpreter::metal::MetalRungs| {
-            r.pick(&dev.device, max_m, block_cap, dev.kv_addressing)
-        };
-        rungs
-            .and_then(pick)
+        (model.metal_rungs())
+            .pick(&dev.device, max_m, block_cap, dev.kv_addressing)
             .map_err(|e| ExecutorError::WorkerInit(format!("KV cap rung: {e}")))
     }
 
@@ -1506,9 +1498,7 @@ impl MetalWorker {
         // The weight bytes of a model's forward at the bucket that holds a cycle's verify rows.
         let rows = budget.verify_rows as u32;
         let weight_bytes = |m: &dyn scratchy_target_metal::MetalWeights| {
-            let rungs = scratchy_target_metal::interpreter::metal::MetalRungs::of(m.metal_rungs())
-                .map_err(|e| init(&format!("its buckets: {e}")))?;
-            (rungs.bucket_row(rows))
+            (m.metal_rungs().bucket_row(rows))
                 .map(|b| b.weight_bytes)
                 .map_err(|e| init(&format!("{rows} verify rows: {e}")))
         };
@@ -1564,9 +1554,7 @@ impl MetalWorker {
             window.window,
             (2 * layers * slots * slot_bytes + slots * window_bytes) >> 20
         );
-        let target_kernels =
-            scratchy_target_metal::off_tape::OffTapeKernels::of(target.metal_off_tape())
-                .map_err(|e| init(&format!("its target's off-tape kernels: {e}")))?;
+        let target_kernels = target.metal_off_tape();
         let sampling = scratchy_target_metal::dflash2::TargetSamplingKernels::new(
             &gpu_device.device,
             target_kernels,
@@ -1935,9 +1923,7 @@ impl MetalWorker {
             draft_model.arch_name()
         );
 
-        let draft_off_tape =
-            scratchy_target_metal::off_tape::OffTapeKernels::of(draft_model.metal_off_tape())
-                .map_err(|e| ExecutorError::WorkerInit(format!("draft off-tape kernels: {e}")))?;
+        let draft_off_tape = draft_model.metal_off_tape();
         self.draft_argmax_kernels = Some(
             scratchy_target_metal::argmax::ArgmaxKernels::new(&gpu_device.device, draft_off_tape)
                 .map_err(|e| ExecutorError::WorkerInit(format!("draft argmax compile: {e:?}")))?,
@@ -3114,11 +3100,6 @@ impl MetalWorker {
         let cache_dtype = match model.metal_dtype() {
             scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 => GpuDType::BF16,
             scratchy_target_metal::interpreter::metal::MetalDtype::F16 => GpuDType::F16,
-            scratchy_target_metal::interpreter::metal::MetalDtype::Int4 => {
-                return Err(ExecutorError::WorkerInit(
-                    "draft KV cache cannot be int4-quantized".into(),
-                ));
-            }
         };
 
         let mtl_device = draft_dev.device.clone();
@@ -6318,7 +6299,7 @@ impl Worker for MetalWorker {
         // A prompt's rows are scored a tile at a time by the lm_head play of the prompt-scoring
         // bucket (`PROMPT_SCORING_ROWS`) over its prefill's final hidden states, with the logprobs
         // kernels: the bucket is one the model compiles, and one the device keeps.
-        use scratchy_target_metal::interpreter::metal::{MetalRungs, PROMPT_SCORING_ROWS};
+        use scratchy_target_metal::interpreter::metal::PROMPT_SCORING_ROWS;
         let (Some(model), Some(dev)) = (self.model.as_deref(), self.gpu_device.as_ref()) else {
             return false;
         };
@@ -6326,8 +6307,7 @@ impl Worker for MetalWorker {
             && dev
                 .metal_bucket_max_m
                 .is_none_or(|m| m >= PROMPT_SCORING_ROWS)
-            && MetalRungs::of(model.metal_rungs())
-                .is_ok_and(|r| r.bucket_ms().contains(&PROMPT_SCORING_ROWS))
+            && (model.metal_rungs().bucket_ms()).contains(&PROMPT_SCORING_ROWS)
     }
 
     fn max_num_seqs_override(&self) -> Option<usize> {
@@ -6635,8 +6615,7 @@ impl Worker for MetalWorker {
         // here on the worker rather than living in the per-canonical
         // `MetalWorkerPool`.
         let t_argmax = std::time::Instant::now();
-        let off_tape = scratchy_target_metal::off_tape::OffTapeKernels::of(model.metal_off_tape())
-            .map_err(|e| ExecutorError::WorkerInit(format!("off-tape kernels: {e}")))?;
+        let off_tape = model.metal_off_tape();
         let argmax =
             scratchy_target_metal::argmax::ArgmaxKernels::new(&gpu_device.device, off_tape)
                 .map_err(|e| ExecutorError::WorkerInit(format!("argmax kernel compile: {e:?}")))?;
@@ -6679,7 +6658,8 @@ impl Worker for MetalWorker {
             decode_rows(self.config.verify_seqs, self.max_num_seqs_resolved()).0,
             &sampler,
             max_model_len.max(1) as u32,
-        );
+        )
+        .map_err(|e| ExecutorError::WorkerInit(format!("sampler arena: {e:?}")))?;
         info!(
             "ScratchyWorker(metal): sampler arena in {:?}",
             t_arena.elapsed()
@@ -6803,11 +6783,6 @@ impl Worker for MetalWorker {
         let cache_dtype = match model.metal_dtype() {
             scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 => GpuDType::BF16,
             scratchy_target_metal::interpreter::metal::MetalDtype::F16 => GpuDType::F16,
-            scratchy_target_metal::interpreter::metal::MetalDtype::Int4 => {
-                return Err(ExecutorError::WorkerInit(
-                    "KV cache cannot be int4-quantized — must be bf16/f16".into(),
-                ));
-            }
         };
 
         // Per-sequence block-table width for this pool: the model's KV cap rung for the
@@ -7099,7 +7074,6 @@ impl Worker for MetalWorker {
             let next = std::cell::Cell::new(0usize);
             let gdn_pool = unsafe {
                 GdnStatePool::new(
-                    num_layers,
                     &gdn_cfg.linear_layers,
                     num_slots,
                     lanes,
@@ -8573,11 +8547,7 @@ impl Worker for MetalWorker {
                 }
             }
         }
-        if !fused_sample_jobs.is_empty()
-            && self.sampler_kernels.is_some()
-            && self.model.as_deref().map(|m| m.metal_dtype())
-                != Some(scratchy_target_metal::interpreter::metal::MetalDtype::Int4)
-        {
+        if !fused_sample_jobs.is_empty() && self.sampler_kernels.is_some() {
             match self.prepare_gpu_sampler(&fused_sample_jobs, &req_ids_in_order) {
                 Ok(ps) => self.pending_sampler = Some(ps),
                 Err(e) => tracing::warn!("fused sampler prep failed ({e}); using argmax fallback"),
