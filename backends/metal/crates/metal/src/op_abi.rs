@@ -282,11 +282,23 @@ pub enum GuardRun {
     Dropped,
 }
 
+/// The codec guard's one realization on metal: on every step, ungated. `MetalFusion::KvEncoded`
+/// folds the codec's encodes into their KV writer, which runs ungated, so a gated encode is not a
+/// value of the gate tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ungated;
+
+impl From<Ungated> for GuardRun {
+    fn from(_: Ungated) -> Self {
+        GuardRun::Gated(None)
+    }
+}
+
 /// The runtime gate each codec guard runs under on metal. The codec is the model's, fixed at
 /// build (`ModelFacts::kv_codec`): a dense model inserts no codec step, so a coded one's
 /// guards only ask whether the step is a decode step.
-pub const METAL_GUARD_GATES: GuardGates<GuardRun> = GuardGates {
-    codec: GuardRun::Gated(None),
+pub const METAL_GUARD_GATES: GuardGates<GuardRun, Ungated> = GuardGates {
+    codec: Ungated,
     codec_decode: GuardRun::Gated(Some(RuntimeGate::OnlyIfDecodeStep)),
     codec_not_decode: GuardRun::Gated(Some(RuntimeGate::UnlessDecodeStep)),
     unless_codec_decode: GuardRun::Gated(Some(RuntimeGate::UnlessDecodeStep)),
@@ -295,27 +307,20 @@ pub const METAL_GUARD_GATES: GuardGates<GuardRun> = GuardGates {
 /// A verify-sized multi-row bucket's guards ([`METAL_VERIFY_ROWS`]): its coded attention is the
 /// packed-store decode twin, one query row per token, on every step; the prefill form, and the
 /// staging and rotations around it, are dropped.
-pub const METAL_VERIFY_GUARD_GATES: GuardGates<GuardRun> = GuardGates {
-    codec: GuardRun::Gated(None),
+pub const METAL_VERIFY_GUARD_GATES: GuardGates<GuardRun, Ungated> = GuardGates {
+    codec: Ungated,
     codec_decode: GuardRun::Gated(None),
     codec_not_decode: GuardRun::Dropped,
     unless_codec_decode: GuardRun::Dropped,
 };
 
 /// The guards' realization at a bucket of `bucket_m` rows.
-pub fn metal_guard_gates(bucket_m: u32) -> &'static GuardGates<GuardRun> {
+pub fn metal_guard_gates(bucket_m: u32) -> &'static GuardGates<GuardRun, Ungated> {
     match bucket_m {
         2..=METAL_VERIFY_ROWS => &METAL_VERIFY_GUARD_GATES,
         _ => &METAL_GUARD_GATES,
     }
 }
-
-// `MetalFusion::KvEncoded` folds the codec's encodes into their KV writer, which runs ungated.
-const _: () = assert!(
-    matches!(METAL_GUARD_GATES.codec, GuardRun::Gated(None))
-        && matches!(METAL_VERIFY_GUARD_GATES.codec, GuardRun::Gated(None)),
-    "a gated encode cannot fold into its ungated writer"
-);
 
 // ── The MoE block ───────────────────────────────────────────────────
 

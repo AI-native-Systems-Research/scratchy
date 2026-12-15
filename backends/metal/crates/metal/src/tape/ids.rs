@@ -528,7 +528,7 @@ u32_newtype!(
     NDim,
     /// Split-K partition count (for `affine_qmm_t_splitk`).
     SplitK,
-    /// An MLX-affine GEMM's matvec/matmul boundary (`get_qmv_batch_limit`).
+    /// An MLX-affine GEMM's matvec/matmul boundary (`MetalTarget::qmv_batch_limit`).
     QmvBatchLimit,
     /// Routed experts of a MoE layer.
     NumExperts,
