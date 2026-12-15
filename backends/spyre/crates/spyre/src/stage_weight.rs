@@ -184,7 +184,8 @@ mod kani_proofs {
                 Element::Fp8 => dev[lin] = host[hoff],
                 Element::F16 => {
                     let x = u16::from_le_bytes([host[hoff * 2], host[hoff * 2 + 1]]);
-                    let v = crate::sen_convert::ieee_to_sen(crate::sen_convert::IeeeF16::new(x)).get();
+                    let v =
+                        crate::sen_convert::ieee_to_sen(crate::sen_convert::IeeeF16::new(x)).get();
                     dev[lin * 2..lin * 2 + 2].copy_from_slice(&v.to_le_bytes());
                 }
             }

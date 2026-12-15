@@ -55,7 +55,10 @@ fn granites_sharded_world_carries_its_prefill() {
         .expect("the sharded world bakes a prefill");
     assert!(tp.wirings.prefill.is_some(), "and its wiring");
     assert!(
-        one_rank.prefill.as_ref().is_none_or(|p| p.get() != prefill.get()),
+        one_rank
+            .prefill
+            .as_ref()
+            .is_none_or(|p| p.get() != prefill.get()),
         "the sharded prefill is its own bundle"
     );
 }
