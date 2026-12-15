@@ -122,7 +122,10 @@ impl BundleTensor {
 pub enum WeightKind {
     RmsNorm,
     Embedding,
+    /// A dense linear.
     Linear,
+    /// An MLX-affine packed linear: its codes, scales and offsets.
+    AffineLinear,
     LayerNorm,
     Fp8,
     DeepSeekMoe,
@@ -586,7 +589,8 @@ impl WeightKind {
         match self {
             Self::RmsNorm => "&crate::__gpu::layers::RmsNorm",
             Self::Embedding => "&crate::__gpu::layers::Embedding",
-            Self::Linear => "&crate::__gpu::layers::LinearLayer",
+            Self::Linear => "&crate::__gpu::layers::Linear",
+            Self::AffineLinear => "&crate::__gpu::layers::AffineQuantLinear",
             Self::LayerNorm => "&crate::__gpu::layers::LayerNorm",
             Self::Fp8 => "&crate::__gpu::layers::Fp8AnyLinear",
             Self::DeepSeekMoe => "&crate::__gpu::layers_moe::DeepSeekV2MoELayer",
@@ -618,11 +622,4 @@ impl WeightKind {
 pub struct WeightSlot {
     pub kind: WeightKind,
     pub base: String,
-}
-
-/// The `(tape_index, op_idx, slot)` accessor slot of weight `i` on an op's site: its ordinal
-/// among the site's weights of the same kind: the one rule every lowering that binds a site's
-/// weight computes the slot by.
-pub fn accessor_slot(site: &[WeightKind], i: usize) -> u32 {
-    site[..i].iter().filter(|k| **k == site[i]).count() as u32
 }

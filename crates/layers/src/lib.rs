@@ -27,6 +27,6 @@ pub use scratchy_tensors::{device_allocator, dtype, tensor};
 pub use kv_cache::KvCachePool;
 pub use layers::{
     CohereLayerNorm, Embedding, Fp8AnyLinear, Fp8BlockLinear, Fp8Linear, GatedDeltaNetLayer,
-    LayerNorm, LayerNormBias, Linear, LinearLayer, RmsNorm,
+    LayerNorm, LayerNormBias, Linear, RmsNorm,
 };
 pub use weights::{GpuWeights, TensorRefs, UploadSrc};

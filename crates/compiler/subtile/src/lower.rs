@@ -67,6 +67,18 @@ impl GemmWeight {
             Self::Affine { .. } => GemmWeightKind::Affine,
         }
     }
+
+    /// The layer type a weight of this scheme loads as — the one rule a struct field's type and a
+    /// target's weight sites both read, so a dense field never holds a weight the tape reads as
+    /// codes, or the reverse.
+    pub const fn weight_kind(self) -> crate::handoff::WeightKind {
+        use crate::handoff::WeightKind as K;
+        match self {
+            Self::Dense => K::Linear,
+            Self::Fp8Dynamic => K::Fp8,
+            Self::Affine { .. } => K::AffineLinear,
+        }
+    }
 }
 
 /// Bits per packed weight element. Minted only for widths a kernel family exists for,

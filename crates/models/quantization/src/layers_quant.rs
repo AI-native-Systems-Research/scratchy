@@ -2,9 +2,8 @@
 //! Backend-neutral quant payload TYPE DEFINITIONS for the MLX-affine linear
 //! and the affine-quantized embedding.
 //!
-//! These are pure data (`GpuTensor` / primitives) — the `LinearLayer`
-//! enum holds them behind its `AffineQuant` variant, so they must live
-//! below it in a backend-neutral crate. Their `load()` constructors (against
+//! These are pure data (`GpuTensor` / primitives) every target names, so they live in a
+//! backend-neutral crate. Their `load()` constructors (against
 //! the `WeightSource` seam) and the `e4m3_to_f32` decode stay in
 //! the target that owns the runtime; this crate names no backend.
 
@@ -27,9 +26,7 @@ use scratchy_tensors::GpuTensor;
 /// bias. The optional fp linear-layer bias (when models like Phi-3 / some
 /// Qwen2 variants ship it) lives in `linear_bias` separately.
 ///
-/// No `forward()` method on this type — a target's forwards go through the
-/// macro-emitted `Instruction<W>` stream and dispatch via the worker
-/// resolver, not direct method calls.
+/// No `forward()` method on this type — a target's baked tape binds its tensors.
 pub struct AffineQuantLinear {
     /// Packed quantized weights, shape `[N, ceil(K*bits/32)]`, dtype `U32`.
     pub weight: GpuTensor,
@@ -57,6 +54,20 @@ impl AffineQuantLinear {
     }
 }
 
+/// A linear's declared shape is `[in, out]` (the DSL's `W2<K, N>`).
+impl scratchy_tensors::typed::Extents<2> for AffineQuantLinear {
+    fn extents(&self) -> [usize; 2] {
+        [self.in_features, self.out_features]
+    }
+}
+
+/// A packed linear's MLX-affine codes: its bits and group.
+impl scratchy_tensors::typed::AffineCodes for AffineQuantLinear {
+    fn affine_codes(&self) -> (u32, u32) {
+        (self.bits, self.group_size)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AffineQuantEmbedding — MLX-affine int4 quantized token embedding
 // ---------------------------------------------------------------------------
@@ -69,12 +80,11 @@ impl AffineQuantLinear {
 /// terminology: "biases" is the per-group affine offset, NOT a
 /// linear-layer bias — embeddings have no fp bias term at all.
 ///
-/// Used by P6's `Instruction::AffineEmbed`: forward-time gather +
-/// dequant via `affine_embed_<dtype>_gs_<gs>_b_<bits>`. The macro emits this
+/// Read by the forward-time gather + dequant `affine_embed_<dtype>_gs_<gs>_b_<bits>`. The macro emits this
 /// type instead of `Embedding` when `model.embed_tokens` carries
 /// `(weight=U32, scales, biases)` safetensors keys. Tied lm_head reuses
 /// the same buffer triple (GpuTensor is Copy — it's a thin
-/// pointer wrapper) via `LinearLayer::AffineQuant`.
+/// pointer wrapper) as an `AffineQuantLinear`.
 pub struct AffineQuantEmbedding {
     /// Packed quantized weights, shape `[vocab_size, ceil(hidden*bits/32)]`,
     /// dtype `U32`.
@@ -110,7 +120,7 @@ impl scratchy_tensors::typed::Extents<2> for AffineQuantEmbedding {
 
 /// A packed embedding's MLX-affine codes: its bits and group.
 impl scratchy_tensors::typed::AffineCodes for AffineQuantEmbedding {
-    fn affine_codes(&self) -> Option<(u32, u32)> {
-        Some((self.bits, self.group_size))
+    fn affine_codes(&self) -> (u32, u32) {
+        (self.bits, self.group_size)
     }
 }

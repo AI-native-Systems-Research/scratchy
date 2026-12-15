@@ -344,7 +344,7 @@ pub fn emit_per_variant(
             }
             // Patch-embed conv weight ships as 4D (SigLIP) or 5D
             // (Qwen) on disk; flatten dims after `leading_dim` into
-            // one row so the macro's `LinearLayer::load_dense`
+            // one row so the macro's `Linear::load_dense`
             // reads a dense 2D `[d_lead, prod_rest]` (no shape-
             // override entry point on the loader). No-op if the
             // tensor is already 2D.

@@ -15,8 +15,8 @@ use anyhow::Result;
 use scratchy_tensors::DeviceAllocator;
 use scratchy_tensors::{layer_weight_path_with_root, vision_block_weight_path};
 
-use crate::layers::{Embedding, LayerNorm, LinearLayer};
-use crate::layers::{embedding_load, layer_norm_load, linear_layer_load_dense};
+use crate::layers::{Embedding, LayerNorm, Linear};
+use crate::layers::{embedding_load, layer_norm_load, linear_load};
 use crate::weights::GpuWeights;
 
 pub fn load_layered_embedding<A: DeviceAllocator>(
@@ -76,9 +76,9 @@ pub fn load_layered_linear_dense_vision<A: DeviceAllocator>(
     n_layers: u32,
     root: &str,
     suffix: &str,
-) -> Result<Vec<LinearLayer>> {
+) -> Result<Vec<Linear>> {
     (0..n_layers)
-        .map(|layer| linear_layer_load_dense(gw, &vision_block_weight_path(root, layer, suffix)))
+        .map(|layer| linear_load(gw, &vision_block_weight_path(root, layer, suffix)))
         .collect()
 }
 
@@ -87,8 +87,8 @@ pub fn load_layered_linear_dense<A: DeviceAllocator>(
     n_layers: u32,
     root: &str,
     suffix: &str,
-) -> Result<Vec<LinearLayer>> {
+) -> Result<Vec<Linear>> {
     (0..n_layers)
-        .map(|layer| linear_layer_load_dense(gw, &layer_weight_path_with_root(root, layer, suffix)))
+        .map(|layer| linear_load(gw, &layer_weight_path_with_root(root, layer, suffix)))
         .collect()
 }

@@ -728,6 +728,16 @@ impl Recording<'_> {
         Ok(vec![WeightSlot { kind, base }])
     }
 
+    /// Gemm op `i`'s site for its weight operand `e`, of the kind its [`GemmWeight`] loads as.
+    fn gemm_site(&self, i: usize, e: usize) -> Result<Vec<WeightSlot>, StepRefusal> {
+        match *self.op(i) {
+            SubOp::MatmulTile { weight, .. } | SubOp::HeadMatmul { weight, .. } => {
+                self.site(i, weight.weight_kind(), e)
+            }
+            _ => Err(self.no(i, Refused::FusionShape)),
+        }
+    }
+
     /// Weight operand `e`'s base ([`Self::base`]), noted as op `i` reading its DSL weight through a
     /// site of `kind`.
     fn read_base(&self, i: usize, kind: WeightKind, e: usize) -> Result<String, StepRefusal> {
@@ -783,7 +793,7 @@ impl Recording<'_> {
 
     /// The additive offset the KV operand produced by `op` carries into the cache of `layer`,
     /// and — for a bias — the producing projection's accessor, which the writer's weight site
-    /// must hold (`op_abi::rope_append_bias_slots`).
+    /// must hold (`op_abi::rope_append_weight_site`).
     fn kv_offset(
         &self,
         i: usize,
@@ -810,8 +820,8 @@ impl Recording<'_> {
             GemmWeight::Dense | GemmWeight::Fp8Dynamic => st::BiasStorage::Dense,
         };
         let linear = WeightSlot {
-            kind: WeightKind::Linear,
-            base: self.read_base(gemm, WeightKind::Linear, e)?,
+            kind: weight.weight_kind(),
+            base: self.read_base(gemm, weight.weight_kind(), e)?,
         };
         Ok((st::KvOffset::LinearBias(storage), Some(linear)))
     }
@@ -1535,7 +1545,7 @@ impl Recording<'_> {
                 };
                 let (latent, k_pe) = (self.colour(l)?, self.read(i, 2)?);
                 let ew = self.weight_of(e)?;
-                let embed_site = self.site(e, WeightKind::Linear, ew)?;
+                let embed_site = self.gemm_site(e, ew)?;
                 let step = MetalStep::MlaUnabsorbed(Box::new(st::MlaUnabsorbed {
                     q_latent,
                     q,
@@ -2034,7 +2044,7 @@ impl Recording<'_> {
         let layer = self.layer(e);
         let k = self.graph.tensors[e].rows.len();
         let (nd, kd) = (st::NDim(n), st::KDim(k));
-        let mut site = self.site(mm, WeightKind::Linear, e)?;
+        let mut site = self.site(mm, weight.weight_kind(), e)?;
         // What the matmul's folds put around its dot: the norm its input passes through (it reads
         // the norm's input and gain), and the residual add its rows feed (it writes the add's
         // buffer, which holds the residual).
@@ -2382,7 +2392,7 @@ impl Recording<'_> {
                 unary(&|a, b, w| S::SampledLogits(a, b, op, w))?
             }
             L::ScalarMul { scale } => unary(&|a, b, w| S::ScalarMul(a, b, st::Scale(scale), w))?,
-            // The accessor is the UPSTREAM gemm's LinearLayer (the bias rides on it): base name,
+            // The accessor is the UPSTREAM gemm's linear (the bias rides on it): base name, kind,
             // layer and storage all come from that gemm.
             L::Elementwise(E::BiasAdd) => {
                 let out = out()?;
@@ -2403,7 +2413,7 @@ impl Recording<'_> {
                     step,
                     &[input],
                     &[out],
-                    self.site(up, WeightKind::Linear, e)?,
+                    self.site(up, weight.weight_kind(), e)?,
                 )
             }
             // In place: `Add(delta, out)` accumulates into the out buffer, which aliases the other
@@ -2549,7 +2559,7 @@ impl Recording<'_> {
                     n: st::NDim(n),
                     weight,
                 });
-                em(step, &[input], &[out], self.site(i, WeightKind::Linear, e)?)
+                em(step, &[input], &[out], self.gemm_site(i, e)?)
             }
             L::MlaAttend { mla, layer } => {
                 let out = out()?;

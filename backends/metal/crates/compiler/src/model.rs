@@ -9,9 +9,9 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use scratchy_forward_compiler_frontend::classified::{OpKind, Program, UnrollIndex, WeightId};
 use scratchy_forward_compiler_macro::codegen::{
-    BackboneLayout, DFLASH2_BLOCK_LANES, KvCacheLayers, backbone_layout,
-    bound_marker, bounds_for_wp, bucket_static_ident, dim_type,
-    fuf_reads_target_hidden, fuf_uses_rotary, last_non_splice_node, lent_weight_prefix,
+    BackboneLayout, DFLASH2_BLOCK_LANES, KvCacheLayers, backbone_layout, bound_marker,
+    bounds_for_wp, bucket_static_ident, dim_type, fuf_reads_target_hidden, fuf_uses_rotary,
+    last_non_splice_node, lent_weight_prefix,
 };
 use scratchy_forward_compiler_macro::fuf::TileId;
 use scratchy_forward_compiler_macro::target::{ModelCx, ModelEmission};

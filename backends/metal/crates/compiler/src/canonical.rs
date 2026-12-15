@@ -77,6 +77,7 @@ impl ModelNamed {
             | WeightKind::RmsNorm
             | WeightKind::LayerNorm
             | WeightKind::Linear
+            | WeightKind::AffineLinear
             | WeightKind::FusedMoe
             | WeightKind::SharedFusedMoe
             | WeightKind::GemmaRouter
@@ -210,6 +211,7 @@ impl SourceManifest {
                 K::RmsNorm => quote!(RmsNorm),
                 K::LayerNorm => quote!(LayerNorm),
                 K::Linear => quote!(Linear),
+                K::AffineLinear => quote!(AffineLinear),
                 K::FusedMoe => quote!(FusedMoe),
                 K::SharedFusedMoe => quote!(SharedFusedMoe),
                 K::GemmaRouter => quote!(GemmaRouter),

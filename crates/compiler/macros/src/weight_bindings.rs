@@ -307,15 +307,9 @@ fn kind_of(lowered: &LoweredDecode, op_idx: usize) -> Result<WeightKind, String>
         // qwen2-vl and locateanything. The centering `Sub` on its input is what distinguishes
         // the two, so the kind is read from the op's NEIGHBOURHOOD, not the op alone.
         L::RmsNorm { .. } if reads_centered(lowered, op_idx) => WeightKind::LayerNorm,
-        L::MatmulTile { weight, .. } => match weight {
-            GemmWeight::Dense => WeightKind::Linear,
-            GemmWeight::Fp8Dynamic => WeightKind::Fp8,
-            // The quantized-linear kinds are named by the PRESET, which the
-            // tape carries on the gemm itself.
-            GemmWeight::Affine { .. } => WeightKind::Linear,
-        },
-        // A per-head matmul's blocks load as one linear, every head's rows in order.
-        L::HeadMatmul { .. } => WeightKind::Linear,
+        // The storage scheme the tape carries on the gemm names the layer type (a per-head
+        // matmul's blocks load as one linear, every head's rows in order).
+        L::MatmulTile { weight, .. } | L::HeadMatmul { weight, .. } => weight.weight_kind(),
         L::RmsNorm { .. } | L::RmsNormUnit { .. } => WeightKind::RmsNorm,
         L::EmbeddingGather { .. } => WeightKind::Embedding,
         L::GatedDeltaNet | L::Mamba2 { .. } => WeightKind::GatedDeltaNet,
@@ -852,7 +846,7 @@ mod tests {
         .expect("derives");
         assert_eq!(
             ty_of(&tw, "w").as_deref(),
-            Some("crate::__gpu::layers::LinearLayer")
+            Some("crate::__gpu::layers::Linear")
         );
     }
 

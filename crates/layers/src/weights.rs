@@ -982,7 +982,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     ///
     /// Backend-neutral: an allocator over host-visible memory allocates an arena slice and
     /// memcpys into it. Used by stream-free fused loaders (e.g.
-    /// `LinearLayer::load_dense_concat_packed`) that pre-concatenate
+    /// `Linear::load_dense_concat_packed`) that pre-concatenate
     /// CPU bytes and need a single packed device buffer.
     pub fn alloc_packed_from_host(
         &mut self,
@@ -1168,7 +1168,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// and the shape metadata is `[d0, d1]` → `[d1, d0]`. Element dtype
     /// must be 2-byte (bf16 / fp16) or 4-byte (fp32).
     ///
-    /// Used by `LinearLayer::load_raw` for `nn.Parameter` weights that
+    /// Used by `Linear::load_raw` for `nn.Parameter` weights that
     /// ship matmul-natural `[K, N]` (HF `Gemma3MultiModalProjector::
     /// mm_input_projection_weight`, used as `act @ param`) — scratchy's
     /// gemm expects `[N, K]` (PyTorch nn.Linear convention), so the

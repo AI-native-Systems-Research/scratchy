@@ -261,10 +261,9 @@ pub struct GptOssMoELayer {
 // FusedMoELayer (enum: Affine)
 // ---------------------------------------------------------------------------
 
-/// Unified fused-MoE layer. Mirrors the [`crate::LinearLayer`]
-/// precedent: one public enum that holds the per-backend storage. The
-/// per-target lowerings match on the variant they expect (the affine MoE
-/// lowering takes MLX-affine int4 checkpoints).
+/// Unified fused-MoE layer: one public enum that holds the per-backend
+/// storage. The per-target lowerings match on the variant they expect (the
+/// affine MoE lowering takes MLX-affine int4 checkpoints).
 pub enum FusedMoELayer {
     /// MLX-affine int4 MoE. Per-expert (W, scales,
     /// biases) triples + dense fp router; lowered to a 10-step ICB

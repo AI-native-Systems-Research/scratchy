@@ -2083,7 +2083,7 @@ mod tests {
     use crate::specialized_pipeline_cache::{ConstantValue, SpecializedPipelineCache};
     use crate::tape::constants::TapeVariant;
     use scratchy_ir::CanonicalParams;
-    use scratchy_layers::{Linear, LinearLayer, RmsNorm};
+    use scratchy_layers::{Linear, RmsNorm};
     use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
     use std::sync::Arc;
 
@@ -2344,7 +2344,7 @@ mod tests {
     /// role of the per-canonical `Weights` struct the macro emits.
     struct TestWeights {
         rmsnorm_layer: RmsNorm,
-        linear_layer: LinearLayer,
+        linear_layer: Linear,
     }
     impl CanonicalParams for TestWeights {
         const FACTS: scratchy_ir::model_facts::ModelFacts = crate::tape::facts::llama_like(
@@ -2362,7 +2362,7 @@ mod tests {
         );
     }
 
-    // The synthetic tapes below bind two model sources: the RmsNorm (0) and the LinearLayer (1).
+    // The synthetic tapes below bind two model sources: the RmsNorm (0) and the Linear (1).
     const RMSNORM: SourceIx = SourceIx(0);
     const LINEAR: SourceIx = SourceIx(1);
     impl ModelSources for TestWeights {
@@ -2405,7 +2405,7 @@ mod tests {
         let rmsnorm_tensor =
             unsafe { GpuTensor::new(rmsnorm_ptr, &[TestWeights::Q_SIZE], DType::F16) };
 
-        // LinearLayer weight: [Q_SIZE, Q_SIZE] f16 = ~8 MB. Sized to
+        // Linear weight: [Q_SIZE, Q_SIZE] f16 = ~8 MB. Sized to
         // the largest TinyLlama-class projection so the dense-GEMM dim
         // checks pass.
         let linear_bytes = vec![0u8; TestWeights::Q_SIZE * TestWeights::Q_SIZE * 2];
@@ -2424,7 +2424,7 @@ mod tests {
 
         let weights = Arc::new(TestWeights {
             rmsnorm_layer: RmsNorm::new(rmsnorm_tensor, 1e-5),
-            linear_layer: LinearLayer::Dense(Linear::new(linear_tensor, None)),
+            linear_layer: Linear::new(linear_tensor, None),
         });
         (weights, Arc::new(allocator))
     }
@@ -3007,7 +3007,7 @@ mod tests {
     }
 
     /// A dense GEMM at bucket=`bucket_m` projecting `[bucket_m, k]` × `[n, k]^T` → `[bucket_m, n]`,
-    /// over arena slots `(0, 1)` for (out, in) and a `LinearLayer` weight, as the lowering pass
+    /// over arena slots `(0, 1)` for (out, in) and a `Linear` weight, as the lowering pass
     /// builds one.
     fn build_gemm_command(bucket_m: u32, n: u32, k: u32) -> TapeCommand {
         use crate::interpreter::metal::lowered::{Activation, Gemm, GemmDims, GemmWeight};

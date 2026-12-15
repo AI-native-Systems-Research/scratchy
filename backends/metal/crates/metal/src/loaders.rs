@@ -5,14 +5,14 @@
 //! accessor. The fully-neutral loaders (every per-item load is a neutral free
 //! fn) are shared from `scratchy_layers::loaders`; this module supplies the
 //! metal-divergent ones — the `RmsNorm` keep-dtype load, the direct-write
-//! `load_dense_concat_packed`, and the metal-only MLX-affine quant
-//! loaders — calling the metal `*Ops` upload traits in `crate::layers`.
+//! `load_dense_concat_packed`, and the metal-only MLX-affine loaders — calling
+//! the metal `*Ops` upload traits in `crate::layers`.
 
 use anyhow::Result;
 use scratchy_tensors::{layer_weight_path_with_root, vision_block_weight_path};
 
-use crate::layers::{LinearLayer, MetalLinearLayerOps, RmsNorm};
-use crate::layers::{LinearLayerOps, RmsNormOps};
+use crate::layers::{AffineQuantLinear, Linear, MetalAffineQuantOps, RmsNorm};
+use crate::layers::{LinearOps, RmsNormOps};
 use crate::weights::GpuWeights;
 
 // Fully-neutral layered loaders shared from scratchy-layers (both backends).
@@ -71,7 +71,7 @@ pub fn load_layered_rms_norm_vision(
 }
 
 /// Stream-free CPU-concat then one direct-write pack per layer via
-/// [`LinearLayer::load_dense_concat_packed`]. The metal pack streams each source
+/// [`Linear::load_dense_concat_packed`]. The metal pack streams each source
 /// tensor's bytes straight into a pre-allocated `MTLBuffer`, so it's
 /// metal-divergent and stays per-target.
 pub fn load_layered_linear_dense_concat_packed(
@@ -79,20 +79,19 @@ pub fn load_layered_linear_dense_concat_packed(
     n_layers: u32,
     root: &str,
     suffixes: &[&str],
-) -> Result<Vec<LinearLayer>> {
+) -> Result<Vec<Linear>> {
     (0..n_layers)
         .map(|layer| {
             let paths = concat_paths_for_layer(root, layer, suffixes);
             let refs = as_str_refs(&paths);
-            LinearLayer::load_dense_concat_packed(gw, &refs)
+            Linear::load_dense_concat_packed(gw, &refs)
         })
         .collect()
 }
 
-/// MLX-affine int4 layered linear load (Metal-only). Reads the
+/// MLX-affine layered linear load (Metal-only). Reads the
 /// `<root>.<layer>.<suffix>.{weight,scales,biases,bias?}` triple per
-/// decoder layer. Produces AffineQuant LinearLayers — forward-time
-/// qmv path consumer (P3+).
+/// decoder layer, kept packed for the qmv / qmm_t kernels.
 pub fn load_layered_linear_affine_quant(
     gw: &mut GpuWeights,
     n_layers: u32,
@@ -101,10 +100,10 @@ pub fn load_layered_linear_affine_quant(
     group_size: u32,
     bits: u32,
     in_features: u32,
-) -> Result<Vec<LinearLayer>> {
+) -> Result<Vec<AffineQuantLinear>> {
     (0..n_layers)
         .map(|layer| {
-            LinearLayer::load_affine_quant(
+            AffineQuantLinear::load(
                 gw,
                 &layer_weight_path_with_root(root, layer, suffix),
                 group_size,
@@ -115,8 +114,8 @@ pub fn load_layered_linear_affine_quant(
         .collect()
 }
 
-/// Fused-rows sibling of [`load_layered_linear_affine_quant`]: one AffineQuant LinearLayer per
-/// layer, the per-layer prefixes' rows in order, still packed (Splash's fused QKV).
+/// Fused-rows sibling of [`load_layered_linear_affine_quant`]: one packed linear per layer, the
+/// per-layer prefixes' rows in order (Splash's fused QKV).
 pub fn load_layered_linear_affine_quant_rows_concat(
     gw: &mut GpuWeights,
     n_layers: u32,
@@ -125,65 +124,12 @@ pub fn load_layered_linear_affine_quant_rows_concat(
     group_size: u32,
     bits: u32,
     in_features: u32,
-) -> Result<Vec<LinearLayer>> {
+) -> Result<Vec<AffineQuantLinear>> {
     (0..n_layers)
         .map(|layer| {
             let paths = concat_paths_for_layer(root, layer, suffixes);
             let refs = as_str_refs(&paths);
-            LinearLayer::load_affine_quant_rows_concat(gw, &refs, group_size, bits, in_features)
-        })
-        .collect()
-}
-
-/// MLX-affine int4 layered dequant-as-dense load (Metal-only). INT4
-/// P2 slow-reference path: CPU-dequantize each per-layer affine
-/// triple into a BF16 Dense Linear. Mirrors
-/// [`load_layered_linear_affine_quant`] but the macro emits this
-/// (not the AffineQuant variant) so the forward path stays on the
-/// existing dense Gemm impls.
-pub fn load_layered_linear_affine_dequant_as_dense(
-    gw: &mut GpuWeights,
-    n_layers: u32,
-    root: &str,
-    suffix: &str,
-    group_size: u32,
-    bits: u32,
-) -> Result<Vec<LinearLayer>> {
-    (0..n_layers)
-        .map(|layer| {
-            LinearLayer::load_affine_dequant_as_dense(
-                gw,
-                &layer_weight_path_with_root(root, layer, suffix),
-                group_size,
-                bits,
-            )
-        })
-        .collect()
-}
-
-/// Fused-concat sibling of [`load_layered_linear_affine_dequant_as_dense`].
-/// One Dense per layer, each containing the byte-concat of the per-layer
-/// affine prefixes (gate / up, or q / k / v).
-pub fn load_layered_linear_affine_dequant_concat_as_dense(
-    gw: &mut GpuWeights,
-    n_layers: u32,
-    root: &str,
-    suffixes: &[&str],
-    group_size: u32,
-    bits: u32,
-    in_features: u32,
-) -> Result<Vec<LinearLayer>> {
-    (0..n_layers)
-        .map(|layer| {
-            let paths = concat_paths_for_layer(root, layer, suffixes);
-            let refs = as_str_refs(&paths);
-            LinearLayer::load_affine_dequant_concat_as_dense(
-                gw,
-                &refs,
-                group_size,
-                bits,
-                in_features,
-            )
+            AffineQuantLinear::load_rows_concat(gw, &refs, group_size, bits, in_features)
         })
         .collect()
 }
@@ -201,38 +147,12 @@ pub fn load_layered_linear_affine_quant_mixed(
     group_size: u32,
     bits_per_layer: &[u32],
     in_features: u32,
-) -> Result<Vec<LinearLayer>> {
+) -> Result<Vec<AffineQuantLinear>> {
     (0..n_layers)
         .map(|layer| {
-            LinearLayer::load_affine_quant(
+            AffineQuantLinear::load(
                 gw,
                 &layer_weight_path_with_root(root, layer, suffix),
-                group_size,
-                bits_per_layer[layer as usize],
-                in_features,
-            )
-        })
-        .collect()
-}
-
-/// Per-layer mixed-bit sibling of
-/// [`load_layered_linear_affine_dequant_concat_as_dense`].
-pub fn load_layered_linear_affine_dequant_concat_as_dense_mixed(
-    gw: &mut GpuWeights,
-    n_layers: u32,
-    root: &str,
-    suffixes: &[&str],
-    group_size: u32,
-    bits_per_layer: &[u32],
-    in_features: u32,
-) -> Result<Vec<LinearLayer>> {
-    (0..n_layers)
-        .map(|layer| {
-            let paths = concat_paths_for_layer(root, layer, suffixes);
-            let refs = as_str_refs(&paths);
-            LinearLayer::load_affine_dequant_concat_as_dense(
-                gw,
-                &refs,
                 group_size,
                 bits_per_layer[layer as usize],
                 in_features,

@@ -14,7 +14,6 @@ use anyhow::Result;
 use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
 
 use crate::weights::GpuWeights;
-use scratchy_quantizations::layers_quant::AffineQuantLinear;
 
 // ---------------------------------------------------------------------------
 // Linear
@@ -85,145 +84,10 @@ impl Fp8Linear {
     }
 }
 
-// ---------------------------------------------------------------------------
-// LinearLayer (enum dispatch: Dense, Fp8, AffineQuant)
-// ---------------------------------------------------------------------------
-
-/// Unified linear layer — dense, FP8, or MLX-affine.
-///
-/// Models use this everywhere they currently use `Linear`. The factory decides
-/// at load time which variant to create based on weight format.
-pub enum LinearLayer {
-    Dense(Linear),
-    Fp8(Box<Fp8Linear>),
-    Fp8Block(Box<Fp8BlockLinear>),
-    /// MLX-native int4 affine quantization. The variant
-    /// is unconditional here so this enum stays backend-neutral.
-    AffineQuant(Box<AffineQuantLinear>),
-}
-
-impl LinearLayer {
-    /// Access the raw dense weight tensor. Panics if quantized —
-    /// CUTLASS standalone GEMM only works with dense bf16 weights.
-    /// The macro only emits Dense `LinearLayer`s where this is
-    /// called, so the panic arms are unreachable in practice.
-    pub fn dense_weight(&self) -> GpuTensor {
-        match self {
-            Self::Dense(l) => l.weight,
-            Self::Fp8(_) => panic!("dense_weight() called on Fp8 LinearLayer"),
-            Self::Fp8Block(_) => panic!("dense_weight() called on Fp8Block LinearLayer"),
-            Self::AffineQuant(_) => panic!(
-                "dense_weight() called on AffineQuant LinearLayer — \
-                 use affine_weight() / affine_scales() / affine_biases() instead"
-            ),
-        }
-    }
-
-    /// Access the bias tensor from a dense layer. Returns the bias
-    /// `GpuTensor` or `None` if the layer has no bias. Panics on
-    /// quantized variants — solver only supports dense bf16.
-    pub fn dense_bias(&self) -> Option<GpuTensor> {
-        match self {
-            Self::Dense(l) => l.bias,
-            _ => panic!("dense_bias() called on quantized LinearLayer"),
-        }
-    }
-
-    /// Cheap copy for dense layers (GpuTensor metadata only, no weight copy).
-    /// Panics on quantized variants — solver only supports dense bf16.
-    pub fn shallow_clone(&self) -> Self {
-        match self {
-            Self::Dense(l) => Self::Dense(Linear::new(l.weight, l.bias)),
-            _ => panic!("shallow_clone() called on quantized LinearLayer"),
-        }
-    }
-
-    pub fn out_features(&self) -> usize {
-        match self {
-            Self::Dense(l) => l.out_features(),
-            Self::Fp8(l) => l.out_features(),
-            Self::Fp8Block(l) => l.out_features(),
-            Self::AffineQuant(l) => l.out_features(),
-        }
-    }
-
-    pub fn in_features(&self) -> usize {
-        match self {
-            Self::Dense(l) => l.in_features(),
-            Self::Fp8(l) => l.in_features(),
-            Self::Fp8Block(l) => l.in_features(),
-            Self::AffineQuant(l) => l.in_features(),
-        }
-    }
-
-    /// Access the affine-quantized packed weight tensor (`[N, ceil(K*bits/32)]`
-    /// U32). Panics on every other LinearLayer arm — affine accessors
-    /// are meaningful only on Affine layers.
-    pub fn affine_weight(&self) -> GpuTensor {
-        match self {
-            Self::AffineQuant(l) => l.weight,
-            _ => panic!("affine_weight() called on non-AffineQuant LinearLayer"),
-        }
-    }
-
-    /// Per-group scales (`[N, K / group_size]` F16). See `affine_weight`.
-    pub fn affine_scales(&self) -> GpuTensor {
-        match self {
-            Self::AffineQuant(l) => l.scales,
-            _ => panic!("affine_scales() called on non-AffineQuant LinearLayer"),
-        }
-    }
-
-    /// Per-group affine offsets (MLX-terminology "biases" — NOT the
-    /// linear-layer bias). `[N, K / group_size]` F16. See `affine_weight`.
-    pub fn affine_biases(&self) -> GpuTensor {
-        match self {
-            Self::AffineQuant(l) => l.affine_biases,
-            _ => panic!("affine_biases() called on non-AffineQuant LinearLayer"),
-        }
-    }
-
-    /// Optional fp linear-layer bias on an affine-quantized layer
-    /// (distinct from the per-group affine offsets). `[N]` in the
-    /// model's activation dtype. Most mlx-community 4bit checkpoints
-    /// don't have one (Llama-3.2 family has neither attention_bias nor
-    /// mlp_bias); some Phi-3 / Qwen2 variants do.
-    pub fn affine_linear_bias(&self) -> Option<GpuTensor> {
-        match self {
-            Self::AffineQuant(l) => l.linear_bias,
-            _ => panic!("affine_linear_bias() called on non-AffineQuant LinearLayer"),
-        }
-    }
-
-    pub fn affine_group_size(&self) -> u32 {
-        match self {
-            Self::AffineQuant(l) => l.group_size,
-            _ => panic!("affine_group_size() called on non-AffineQuant LinearLayer"),
-        }
-    }
-
-    pub fn affine_bits(&self) -> u32 {
-        match self {
-            Self::AffineQuant(l) => l.bits,
-            _ => panic!("affine_bits() called on non-AffineQuant LinearLayer"),
-        }
-    }
-}
-
-/// A linear's declared shape is `[in, out]` (the DSL's `W2<K, N>`), whatever its storage.
-impl scratchy_tensors::typed::Extents<2> for LinearLayer {
+/// A linear's declared shape is `[in, out]` (the DSL's `W2<K, N>`).
+impl scratchy_tensors::typed::Extents<2> for Linear {
     fn extents(&self) -> [usize; 2] {
         [self.in_features(), self.out_features()]
-    }
-}
-
-/// A linear's MLX-affine codes: an `AffineQuant` layer's bits and group, no other's.
-impl scratchy_tensors::typed::AffineCodes for LinearLayer {
-    fn affine_codes(&self) -> Option<(u32, u32)> {
-        match self {
-            Self::AffineQuant(a) => Some((a.bits, a.group_size)),
-            Self::Dense(_) | Self::Fp8(_) | Self::Fp8Block(_) => None,
-        }
     }
 }
 
@@ -288,24 +152,6 @@ impl scratchy_tensors::typed::Extents<1> for LayerNorm {
             Some(bias) if bias.numel() != width => [0],
             _ => [width],
         }
-    }
-}
-
-impl From<Linear> for LinearLayer {
-    fn from(l: Linear) -> Self {
-        Self::Dense(l)
-    }
-}
-
-impl From<Fp8Linear> for LinearLayer {
-    fn from(l: Fp8Linear) -> Self {
-        Self::Fp8(Box::new(l))
-    }
-}
-
-impl From<Fp8BlockLinear> for LinearLayer {
-    fn from(l: Fp8BlockLinear) -> Self {
-        Self::Fp8Block(Box::new(l))
     }
 }
 
@@ -601,24 +447,16 @@ pub fn linear_load<A: DeviceAllocator>(
     Ok(Linear::new(weight, bias))
 }
 
-/// `LinearLayer::Dense` via [`linear_load`].
-pub fn linear_layer_load_dense<A: DeviceAllocator>(
-    weights: &mut GpuWeights<A>,
-    prefix: &str,
-) -> Result<LinearLayer> {
-    Ok(LinearLayer::Dense(linear_load(weights, prefix)?))
-}
-
 /// Load an `nn.Parameter`-style weight by its verbatim safetensors key (no
 /// `.weight`/`.bias` suffix). Transposes the matmul-natural `[K, N]` on-disk
 /// layout to the gemm `[N, K]` convention. No bias.
-pub fn linear_layer_load_raw<A: DeviceAllocator>(
+pub fn linear_load_raw<A: DeviceAllocator>(
     weights: &mut GpuWeights<A>,
     key: &str,
-) -> Result<LinearLayer> {
+) -> Result<Linear> {
     weights.transpose_2d_in_place(key)?;
     let weight = weights.take(key)?;
-    Ok(LinearLayer::Dense(Linear::new(weight, None)))
+    Ok(Linear::new(weight, None))
 }
 
 /// Load an [`Embedding`] table by prefix.

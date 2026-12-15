@@ -1089,10 +1089,8 @@ fn load_dir_mode(
     // above — dense only drops out for a preset that actually synthesizes.
     //
     // MLX-affine presets (`mlx-affine-b<bits>-g<gs>`) are the
-    // exception: their codegen materializes a Dense `LinearLayer` at
-    // load time via `LinearLayer::load_affine_dequant_as_dense`, so
-    // the forward path remains the existing bf16 Gemm path that the
-    // kernels already claim. The preset-filter inside the
+    // exception: their gemms load as packed `AffineQuantLinear`s that the
+    // target's affine kernels claim. The preset-filter inside the
     // overlay loop below keeps unclaimable presets out while still
     // synthesizing the affine variant.
     if !declared.is_empty() {

@@ -1111,13 +1111,12 @@ pub fn storage_format_for_weight(
     // embedding (`Embedding::load_affine_dequant` → BF16 Dense),
     // so the tied lm_head saw a Dense tensor and routed through
     // the dense gemm. P6 lifts the embedding to forward-time gather
-    // + dequant (`Instruction::AffineEmbed`), which means the
+    // + dequant, which means the
     // embed buffer triple stays quantized at runtime — the tied
     // lm_head must now also see Affine storage so the solver
     // picks the affine qmm and the codegen
-    // `LinearTiedToEmbedding { affine: Some((gs, bits)) }` arm
-    // emits `LinearLayer::AffineQuant(...)` sharing the embed's
-    // packed buffers.
+    // `AffineTiedToEmbedding` arm emits an `AffineQuantLinear` sharing
+    // the embed's packed buffers.
     if is_tied_head(model, &dotted) {
         let tied_role = tied_table_role(program, &embed_role);
         if let QuantMethod::Mlx {

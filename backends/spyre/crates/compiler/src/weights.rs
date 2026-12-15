@@ -280,10 +280,19 @@ fn emit_weight_bindings(
             (WeightKind::Fp8, true) => {
                 quote! { ::scratchy_target_spyre::wiring::fp8_scale(&#expr) }
             }
-            (WeightKind::Linear, _) => {
-                quote! { ::scratchy_target_spyre::wiring::linear_weight(&#expr)? }
+            (WeightKind::AffineLinear, _) => {
+                return Err(format!(
+                    "weight_bindings: field `{name}` is an MLX-affine linear, which spyre's \
+                     superdsc emitter has no realization of"
+                ));
             }
-            (WeightKind::RmsNorm | WeightKind::LayerNorm | WeightKind::Embedding, _) => {
+            (
+                WeightKind::Linear
+                | WeightKind::RmsNorm
+                | WeightKind::LayerNorm
+                | WeightKind::Embedding,
+                _,
+            ) => {
                 quote! { #expr.weight }
             }
             // A MoE bundle's tensor: `bundle_tensor` names WHICH one (the source's own

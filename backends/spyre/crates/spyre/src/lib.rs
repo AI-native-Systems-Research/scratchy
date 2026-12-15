@@ -148,8 +148,7 @@ pub mod rotary;
 // `crate::__gpu::load_layered_*` calls resolve (mirrors every other target's lib.rs).
 pub use loaders::{
     load_layered_embedding, load_layered_fp8_linear, load_layered_layer_norm,
-    load_layered_layer_norm_vision, load_layered_linear_affine_dequant_as_dense,
-    load_layered_linear_affine_dequant_concat_as_dense, load_layered_linear_affine_quant,
-    load_layered_linear_dense, load_layered_linear_dense_concat_packed,
-    load_layered_linear_dense_vision, load_layered_rms_norm, load_layered_rms_norm_vision,
+    load_layered_layer_norm_vision, load_layered_linear_dense,
+    load_layered_linear_dense_concat_packed, load_layered_linear_dense_vision,
+    load_layered_rms_norm, load_layered_rms_norm_vision,
 };
