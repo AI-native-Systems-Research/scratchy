@@ -45,7 +45,7 @@ use crate::tape::ids::{DecodeRows, MaxBlocksPerSeq};
 use crate::tape::lowered::PerScratch;
 use crate::tape::lowered::{ClassedTape, KvAddressing};
 use objc2::runtime::ProtocolObject;
-use scratchy_ir::{CanonicalParams, Instruction};
+use scratchy_ir::CanonicalParams;
 
 /// The routed fold band a bucket row carries: which band's step tape its slots, terminal and
 /// arena were coloured under ([`crate::op_abi::METAL_FUSIONS`] wide,
@@ -73,25 +73,11 @@ impl FoldBand {
 /// One bucket's compile-time data, ready to be lowered + handed to a
 /// [`MetalWorkerPool`].
 ///
-/// Emitted by the `#[forward]` macro (Phase 5.F.5) as one row per
+/// Emitted by the `#[forward]` macro as one row per
 /// solved bucket per canonical model. The macro materializes:
 ///  - `bucket_m` — the workload point this bucket was specialized for;
-///  - `num_arena_slots` — colored slot count from `colored_slot_map()`;
-///  - `backbone` / `lm_head` — the bucket's `Instruction` static
-///    slices, identical to the cuda-side `BACKBONE_M_<wp>` /
-///    `LM_HEAD_M_<wp>` statics.
-///
-/// [`MetalWorkerPool::for_buckets`] calls [`lower`] on the concatenated
-/// `(backbone ++ lm_head)` to produce a [`LoweredMetalTape`] per spec
-/// at constructor time. Concatenation matches the cuda interpreter's
-/// behavior — `forward()` runs backbone then lm_head as one logical
-/// pass for a given bucket — and the metal worker bakes both halves
-/// into the bucket's single execution plan so `forward()` dispatches
-/// both halves without an extra mid-bucket boundary.
-///
-/// The slices are `&'static` because the macro emits them as static
-/// items; the spec is `Copy` so callers can drop the bucket plan into
-/// an `Arc<[MetalBucketSpec]>` cheaply.
+///  - `num_arena_slots` — the shared slot colouring's slot count;
+///  - `tapes` — the bucket's baked tape rungs, one of which the pool plays.
 pub struct MetalBucketSpec {
     pub bucket_m: u32,
     /// The routed fold band this row's slots, terminal and arena were coloured under; the pool
@@ -119,18 +105,6 @@ pub struct MetalBucketSpec {
     /// Bytes of one row of the logits the terminal slot holds (0 for an encoder layout, whose
     /// terminal rows are in [`Self::arena_bytes`]).
     pub logits_row_bytes: u64,
-    pub backbone: &'static [Instruction],
-    pub lm_head: &'static [Instruction],
-    /// MTL4 encoder barrier flags computed at macro time from the
-    /// FUF dataflow graph (one bool per `Instruction` in
-    /// `backbone`/`lm_head`). `true` means the MTL4 path must emit a
-    /// `Dispatch→Dispatch` barrier before this instruction's first
-    /// dispatched `LoweredCommand`. The runtime carries these
-    /// straight to `Mtl4Step.barrier_before`; no runtime hazard
-    /// walk. See `scratchy-forward-compiler-macro::interpreter_codegen::
-    /// lower_bucket` for the analysis.
-    pub backbone_barriers: &'static [bool],
-    pub lm_head_barriers: &'static [bool],
     /// The macro-baked tape rungs for this bucket — one per (generation
     /// class × chunked addressing × KV cap). The
     /// pool picks one at load. Empty in cuda-macro builds, where the metal
@@ -1716,8 +1690,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
 /// num_seqs = number of sequences packed into this forward, from the staged `cu_seqlens_q` slice
 /// (`batch + 1` entries), threaded through the dispatch path so the per-sub-dispatch `RuntimeGate`
 /// checks can pick the lm_head slice (single-seq) vs the full M=bucket_m fallback (multi-seq).
-/// Defaults to 1 when `cu_seqlens_q` is absent — those are the `Instruction::AttentionViaCache`
-/// decode buckets that always run a single-token forward, never the slice.
+/// Defaults to 1 when `cu_seqlens_q` is absent: a decode bucket's single-token forward, never the
+/// slice.
 fn num_seqs(inputs: &ForwardInputs<'_>) -> u32 {
     (inputs.cu_seqlens_q).map_or(1, |cu| (cu.len().saturating_sub(1)).max(1) as u32)
 }
@@ -2476,17 +2450,9 @@ mod tests {
             0.125,
             scratchy_ir::model_facts::ActDtype::Bf16,
         );
-        const KV_LORA_RANK: usize = 0;
-        const QK_NOPE_HEAD_DIM: usize = 0;
-        const QK_ROPE_HEAD_DIM: usize = 0;
-        const V_HEAD_DIM: usize = 0;
-        const QK_HEAD_DIM: usize = 0;
-        const MLA_ATTN_SCALE: f32 = 0.0;
     }
 
-    // `WeightAccessors` is a supertrait of `CanonicalParams` (every method defaults); metal
-    // resolves the synthetic RmsNorm command's weight through the one-family source manifest.
-    impl scratchy_ir::WeightAccessors for TestWeights {}
+    // Metal resolves the synthetic RmsNorm command's weight through the one-family source manifest.
     impl ModelSources for TestWeights {
         const SOURCES: &'static [&'static str] = &["rmsnorm"];
         fn source(&self, ix: SourceIx, _layer: LayerId) -> Option<SourceRef<'_>> {
@@ -3757,15 +3723,6 @@ mod tests {
 
     // ──────────────── Phase 5.F.4: for_buckets() ────────────────
 
-    /// Empty backbone + lm_head per bucket — exercises the
-    /// constructor's lower→pool-build path without requiring a real
-    /// `Instruction` to be constructible at the test site (the
-    /// macro emits those at codegen time; pool tests stay structural).
-    /// The resulting tape carries zero commands; the worker still
-    /// bakes a (trivially empty) dispatch per bucket and the pool still
-    /// stands one worker up eagerly.
-    const EMPTY_BACKBONE: &[Instruction] = &[];
-
     /// A bucket's two band rows, identical — the twin rows a real model emits when its bands
     /// fold the same step tape, so whichever band the device picks serves it.
     fn twin_rows(spec: &MetalBucketSpec) -> Vec<MetalBucketSpec> {
@@ -3813,11 +3770,7 @@ mod tests {
         }
         baked(v)
     }
-    const EMPTY_LM_HEAD: &[Instruction] = &[];
     const TEST_ARENA_BYTES: &[u64] = &[4096, 4096];
-    // One barrier flag per backbone/lm_head `Instruction`; both slices
-    // are empty here so the barrier slices are empty too.
-    const EMPTY_BARRIERS: &[bool] = &[];
 
     /// Each of `tapes` with its bucket row (leaked: a pool's rows are `'static`). A test's forwards
     /// read no output slot, so each row's are slot 0.
@@ -3847,10 +3800,6 @@ mod tests {
             backbone_slot: 0,
             arena_bytes: TEST_ARENA_BYTES,
             logits_row_bytes: 0,
-            backbone: EMPTY_BACKBONE,
-            lm_head: EMPTY_LM_HEAD,
-            backbone_barriers: EMPTY_BARRIERS,
-            lm_head_barriers: EMPTY_BARRIERS,
             tapes: &[],
             kernels: &[],
             plays_result,
@@ -3969,10 +3918,6 @@ mod tests {
             backbone_slot: 0,
             arena_bytes: TEST_ARENA_BYTES,
             logits_row_bytes: 0,
-            backbone: EMPTY_BACKBONE,
-            lm_head: EMPTY_LM_HEAD,
-            backbone_barriers: EMPTY_BARRIERS,
-            lm_head_barriers: EMPTY_BARRIERS,
             tapes: test_empty_tapes(1, 2),
             kernels: &[],
             plays_result: true,
@@ -4005,10 +3950,6 @@ mod tests {
             backbone_slot: 0,
             arena_bytes: TEST_ARENA_BYTES,
             logits_row_bytes: 0,
-            backbone: EMPTY_BACKBONE,
-            lm_head: EMPTY_LM_HEAD,
-            backbone_barriers: EMPTY_BARRIERS,
-            lm_head_barriers: EMPTY_BARRIERS,
             tapes: &[],
             kernels: &[],
             plays_result: true,
@@ -4045,10 +3986,6 @@ mod tests {
                 backbone_slot: 0,
                 arena_bytes: TEST_ARENA_BYTES,
                 logits_row_bytes: 0,
-                backbone: EMPTY_BACKBONE,
-                lm_head: EMPTY_LM_HEAD,
-                backbone_barriers: EMPTY_BARRIERS,
-                lm_head_barriers: EMPTY_BARRIERS,
                 tapes: test_empty_tapes(1, 2),
                 kernels: &[],
                 plays_result: true,
@@ -4062,10 +3999,6 @@ mod tests {
                 backbone_slot: 0,
                 arena_bytes: TEST_ARENA_BYTES,
                 logits_row_bytes: 0,
-                backbone: EMPTY_BACKBONE,
-                lm_head: EMPTY_LM_HEAD,
-                backbone_barriers: EMPTY_BARRIERS,
-                lm_head_barriers: EMPTY_BARRIERS,
                 tapes: test_empty_tapes(8, 2),
                 kernels: &[],
                 plays_result: true,
@@ -4104,10 +4037,6 @@ mod tests {
                 backbone_slot,
                 arena_bytes: TEST_ARENA_BYTES,
                 logits_row_bytes: 0,
-                backbone: EMPTY_BACKBONE,
-                lm_head: EMPTY_LM_HEAD,
-                backbone_barriers: EMPTY_BARRIERS,
-                lm_head_barriers: EMPTY_BARRIERS,
                 tapes: test_empty_tapes(bucket_m, 2),
                 kernels: &[],
                 plays_result: true,
@@ -4143,10 +4072,6 @@ mod tests {
             backbone_slot: 0,
             arena_bytes: TEST_ARENA_BYTES,
             logits_row_bytes: 0,
-            backbone: EMPTY_BACKBONE,
-            lm_head: EMPTY_LM_HEAD,
-            backbone_barriers: EMPTY_BARRIERS,
-            lm_head_barriers: EMPTY_BARRIERS,
             tapes: &[],
             kernels: &[],
             plays_result: true,
@@ -4184,10 +4109,6 @@ mod tests {
             backbone_slot,
             arena_bytes: arena,
             logits_row_bytes: 0,
-            backbone: EMPTY_BACKBONE,
-            lm_head: EMPTY_LM_HEAD,
-            backbone_barriers: EMPTY_BARRIERS,
-            lm_head_barriers: EMPTY_BARRIERS,
             tapes: test_empty_tapes(1, 3),
             kernels: &[],
             plays_result: true,

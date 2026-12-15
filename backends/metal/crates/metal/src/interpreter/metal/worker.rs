@@ -46,9 +46,8 @@ use scratchy_ir::CanonicalParams;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-/// Byte size of arena slot `i`. The macro's `colored_slot_map()`
-/// computes this from the FUF's per-slot shape × dtype × max bucket;
-/// for the Phase 5.C smoke test the test sets it explicitly.
+/// Byte size of each arena slot, by slot: the shared slot colouring's per-colour shape × dtype at
+/// the bucket's rows.
 pub type ArenaLayout = Vec<u64>;
 
 /// An activation buffer a worker binds by address: allocated in full, or placement-sparse and mapped
@@ -1290,9 +1289,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         // MTL4 compute encoders do NOT auto-serialize successive
         // dispatches the way MTL3's default-Serial encoder does;
         // the per-sub-dispatch `barrier_before` flag was computed
-        // at macro time by `scratchy-forward-compiler-macro::interpreter_codegen
-        // ::lower_bucket` from the FUF dataflow + `Implementation::
-        // kv_layer_io`. Runtime does zero analysis — just emits a
+        // at macro time from the tape's dataflow. Runtime does zero analysis — just emits a
         // `Dispatch→Dispatch` barrier wherever the flag fires.
         // Flat dispatch index across all steps. Counts EVERY dispatch
         // slot (including range-filtered and gate-skipped ones) so it
@@ -2363,17 +2360,9 @@ mod tests {
             // bf16 dispatch GEMM routing has its own coverage in the e2e tests.
             scratchy_ir::model_facts::ActDtype::F16,
         );
-        const KV_LORA_RANK: usize = 0;
-        const QK_NOPE_HEAD_DIM: usize = 0;
-        const QK_ROPE_HEAD_DIM: usize = 0;
-        const V_HEAD_DIM: usize = 0;
-        const QK_HEAD_DIM: usize = 0;
-        const MLA_ATTN_SCALE: f32 = 0.0;
     }
 
-    // `WeightAccessors` is a supertrait of `CanonicalParams` (every method defaults). The
-    // synthetic tapes below bind two model sources: the RmsNorm (0) and the LinearLayer (1).
-    impl scratchy_ir::WeightAccessors for TestWeights {}
+    // The synthetic tapes below bind two model sources: the RmsNorm (0) and the LinearLayer (1).
     const RMSNORM: SourceIx = SourceIx(0);
     const LINEAR: SourceIx = SourceIx(1);
     impl ModelSources for TestWeights {
@@ -2671,10 +2660,6 @@ mod tests {
             backbone_slot,
             arena_bytes: &[],
             logits_row_bytes: 0,
-            backbone: &[],
-            lm_head: &[],
-            backbone_barriers: &[],
-            lm_head_barriers: &[],
             tapes: &[],
             kernels: &[],
             plays_result: true,

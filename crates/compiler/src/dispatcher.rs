@@ -106,8 +106,8 @@ pub trait ScratchyWeights: Send + Sync {
         false
     }
 
-    /// The drafts each sequence of a speculative verify step carries (`CanonicalParams::
-    /// SPEC_DRAFTS`): an MTP head's, and its target's when this build compiles the head. 0 for a
+    /// The drafts each sequence of a speculative verify step carries (`ModelFacts::
+    /// spec_drafts`): an MTP head's, and its target's when this build compiles the head. 0 for a
     /// model without one.
     fn spec_drafts(&self) -> u32 {
         0

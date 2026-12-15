@@ -900,14 +900,7 @@ mod tests {
             0.125,
             scratchy_ir::model_facts::ActDtype::Bf16,
         );
-        const KV_LORA_RANK: usize = 0;
-        const QK_NOPE_HEAD_DIM: usize = 0;
-        const QK_ROPE_HEAD_DIM: usize = 0;
-        const V_HEAD_DIM: usize = 0;
-        const QK_HEAD_DIM: usize = 0;
-        const MLA_ATTN_SCALE: f32 = 0.0;
     }
-    impl scratchy_ir::WeightAccessors for TinyLlamaProbe {}
 
     /// Pure-CPU stub modelled on Llama-3.2-3B-Instruct. Exists only so
     /// the bf16 attention-prefill golden can exercise HEAD_DIM=128
@@ -924,14 +917,7 @@ mod tests {
             0.088388347,
             scratchy_ir::model_facts::ActDtype::Bf16,
         );
-        const KV_LORA_RANK: usize = 0;
-        const QK_NOPE_HEAD_DIM: usize = 0;
-        const QK_ROPE_HEAD_DIM: usize = 0;
-        const V_HEAD_DIM: usize = 0;
-        const QK_HEAD_DIM: usize = 0;
-        const MLA_ATTN_SCALE: f32 = 0.0;
     }
-    impl scratchy_ir::WeightAccessors for Llama32Probe {}
 
     /// Pure-CPU stub modelled on Llama-3.2-1B-Instruct. Same GQA
     /// ratio as `Llama32Probe` (8 KV heads) but at HEAD_DIM=64 and
@@ -951,16 +937,9 @@ mod tests {
             0.125,
             scratchy_ir::model_facts::ActDtype::Bf16,
         );
-        const KV_LORA_RANK: usize = 0;
-        const QK_NOPE_HEAD_DIM: usize = 0;
-        const QK_ROPE_HEAD_DIM: usize = 0;
-        const V_HEAD_DIM: usize = 0;
-        const QK_HEAD_DIM: usize = 0;
-        const MLA_ATTN_SCALE: f32 = 0.0;
         const ACT_DTYPE: crate::interpreter::metal::MetalDtype =
             crate::interpreter::metal::MetalDtype::Bf16;
     }
-    impl scratchy_ir::WeightAccessors for Llama32_1BProbe {}
 
     #[test]
     fn rmsnorm_constants_are_well_formed() {

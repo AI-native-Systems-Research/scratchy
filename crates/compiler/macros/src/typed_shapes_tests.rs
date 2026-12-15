@@ -487,7 +487,6 @@ fn head_facts(
         Some(width),
         crate::target::KvStore::Dense,
     )
-    .0
 }
 
 /// An in-checkpoint head reads its target's lent lm_head through `as_dim`: its own width stated as

@@ -927,10 +927,7 @@ impl ActivationWidth {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum Binding {
     /// `MetalWorker.arena[slot]` — the worker's private tile-arena
-    /// buffer for this slot. The arena is sized for the colored
-    /// `NUM_TILES` post-FUF coloring (linear-scan reg allocation
-    /// performed by `colored_slot_map()` in
-    /// `scratchy-forward-compiler-macro/src/interpreter_codegen.rs`).
+    /// buffer for this slot, sized by the shared slot colouring.
     ArenaSlot { slot: u32, binding_index: u8 },
     /// A model tensor: `which` tensor of source family `ix` at `layer`. The family is the
     /// model's source manifest entry (a weight bundle, every layer); the pool resolves each

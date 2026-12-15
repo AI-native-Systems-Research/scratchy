@@ -13,28 +13,6 @@ use scratchy_target_spyre::pool_pages::{
     BakedPool, ContextPages, PageBytes, PoolPages, Residency, SessionRole, of_bake,
 };
 
-/// PD-wavefront macro-emission (env-gated, diagnostic): route the solved
-/// decode FUF through the FULL compile-time wavefront pipeline — bridge
-/// (`to_wavefront`) → silu·mul fusion → region N-block tiling — with REAL
-/// per-weight [`WeightLoc`]s recovered from this decode bucket's
-/// `weight_slots`, and dump the result.
-///
-/// Lives here (not the pre-emit drive) because `weight_slots` — the real
-/// locator source — only exists after lowering + loop compression, and the
-/// `(bucket, op_idx, slot)` triples it produces must match the very match
-/// table [`emit_weight_accessors_impl`] builds from the same
-/// `canonical_lowered`. Every fallible step logs and returns; it never gates
-/// a build.
-///
-/// Under `-Fspyre`, fills `ktir_bundle_out` with the embedded KTIR/SuperDSC
-/// bundle for this model. A no-op otherwise: a program with placeholder
-/// locators (e.g. dense gate/up fused under one accessor) is not runnable.
-/// Stable content fingerprint of a sengraph JSON — the AoT g2 cache key shared
-/// between this proc-macro (which dumps `<fp>.sengraph.json`) and
-/// `scratchy-builder-spyre` (which compiles + bakes `<fp>.g2.sen`). FNV-1a 64-bit
-/// over the bytes, lowercase hex; deterministic, no deps. MUST stay byte-identical
-/// to `scratchy_builder_spyre::sengraph_fingerprint` (kept in sync by hand — a
-/// drift just misses the cache and falls back to CompileGraph, never miscompiles).
 /// Emit the per-model [`scratchy_target_spyre::wiring::Wiring`] value.
 ///
 /// ⛔ EVERY DERIVATION HERE USED TO RUN IN THE WORKER, AT MODEL LOAD, AGAINST

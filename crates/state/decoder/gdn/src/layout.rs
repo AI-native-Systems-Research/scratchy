@@ -58,7 +58,7 @@ pub struct GdnRuntimeConfig {
     /// Per global-layer-index linear-attention mask, length `num_hidden_layers`.
     /// `true` = this layer is a GDN (linear-attention) layer.
     pub linear_layers: Vec<bool>,
-    /// The drafts each sequence of a verify step carries (`CanonicalParams::SPEC_DRAFTS`): what a
+    /// The drafts each sequence of a verify step carries (`ModelFacts::spec_drafts`): what a
     /// slot keeps to undo them, as the GDN kernels bake it.
     pub spec_drafts: u8,
 }

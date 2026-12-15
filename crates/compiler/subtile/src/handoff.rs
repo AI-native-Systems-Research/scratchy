@@ -116,11 +116,8 @@ impl BundleTensor {
     }
 }
 
-/// Kind of weight a tape position consumes. The variant of
-/// the carrying [`Instruction`] determines the *count* and *kind
-/// list*; what the proc-macro records per-instance is the per-arch
-/// base name(s) so the per-arch [`WeightAccessors`] impl can emit
-/// the right match arm.
+/// Kind of weight a tape position consumes: which layer type its source resolves to
+/// ([`WeightKind::rust_type_name`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WeightKind {
     RmsNorm,
@@ -132,24 +129,19 @@ pub enum WeightKind {
     DeepSeekMoeFp8,
     FusedMoe,
     SharedFusedMoe,
-    /// Gemma-4 router bundle (`RouterBundle::Gemma`) — resolves to
-    /// `WeightAccessors::gemma_router_at` → `&GemmaRouterLayer`.
+    /// Gemma-4 router bundle (`RouterBundle::Gemma`): a `&GemmaRouterLayer`.
     GemmaRouter,
-    /// Gemma-4 SwitchGLU experts bundle (`ExpertBundle::SwitchGlu`) — resolves to
-    /// `WeightAccessors::gemma_switch_glu_at` → `&SwitchGluExpertsLayer`.
+    /// Gemma-4 SwitchGLU experts bundle (`ExpertBundle::SwitchGlu`): a `&SwitchGluExpertsLayer`.
     GemmaSwitchGlu,
     /// gpt-oss's whole MoE bundle (`RouterBundle::GptOss` /
     /// `ExpertBundle::GptOss`): the biased router, the SwiGLU-OAI
     /// expert stacks and their per-expert linear biases under one
-    /// `mlp[layer]` base — resolves to
-    /// `WeightAccessors::gpt_oss_moe_at` → `&GptOssMoELayer`.
+    /// `mlp[layer]` base: a `&GptOssMoELayer`.
     GptOssMoe,
-    /// Gated-DeltaNet per-layer weight bundle — resolves to
-    /// `WeightAccessors::gated_delta_net_at`.
+    /// Gated-DeltaNet per-layer weight bundle.
     GatedDeltaNet,
     CosSin,
-    /// MLX-affine int4 quantized embedding. Resolves to
-    /// `WeightAccessors::affine_quant_embedding_at`.
+    /// MLX-affine quantized embedding.
     AffineQuantEmbedding,
     /// Per-layer attention-sink logits (`[num_attention_heads]`,
     /// dense, never quantized — gpt-oss). An extra softmax column
@@ -161,19 +153,9 @@ pub enum WeightKind {
     Tensor,
 }
 
-/// Compile-time mapping from `(TileId, output_slot)` → flat slot
-/// index in the runtime tile table. Built once per (variant ×
-/// workload-point) FUF by codegen and consumed by `fan_out` so it
-/// can render `i32` slot ids into `Instruction` fields.
-///
-/// Indices are dense in `0..total()`. The runtime tile table is
-/// allocated as `Vec<Option<TileEntry>>` of size `total()` and
-/// indexed directly by these values.
-///
-/// Lives in the macro crate (not in `scratchy-forward-compiler`) because
-/// it's a *compile-time* artifact: by the time a forward fn runs,
-/// every i32 in the const `Instruction` array is already a flat
-/// slot index. The runtime never sees a `(TileId, slot)` pair.
+/// Compile-time mapping from `(TileId, output_slot)` → flat arena slot index, built once per
+/// (variant × workload-point) FUF by codegen. Indices are dense in `0..total()`; the runtime never
+/// sees a `(TileId, slot)` pair.
 #[derive(Clone, Debug, Default)]
 pub struct SlotMap {
     map: BTreeMap<(TileId, u8), u32>,
@@ -402,7 +384,7 @@ pub struct LoweredDecode<E: EmbedState = Option<EmbedRow>> {
     /// Parallel to `input.ops`: the FUF `(tile, output slot)` each op's
     /// output realizes, when it realizes one (fusion intermediates
     /// don't). Provenance lets per-target emitters reuse the SAME
-    /// slot-coloring authority (`colored_slot_map` keys on tiles)
+    /// slot-coloring authority (the colouring keys on tiles)
     /// instead of re-deriving a coloring.
     pub op_tiles: Vec<Option<(u32, u8)>>,
     /// For an rmsnorm op whose gain routed through a folded
@@ -594,8 +576,8 @@ pub struct Expansion {
 impl WeightKind {
     /// The Rust type an accessor of this kind resolves to.
     ///
-    /// ⭐ ONE SOURCE OF TRUTH. The macro crate parses tokens from this to emit the per-arch
-    /// `WeightAccessors` impl; a target's compiler compares accessor GROUP SIGNATURES against it.
+    /// ⭐ ONE SOURCE OF TRUTH. The macro crate parses tokens from this to type each weight a target's source resolver
+    /// returns; a target's compiler compares accessor GROUP SIGNATURES against it.
     /// Two hand-kept copies of the same mapping is how a kind comes to mean one type on one
     /// side and a different one on the other, with nothing to catch it.
     ///
@@ -627,8 +609,8 @@ impl WeightKind {
     }
 }
 
-/// One weight slot consumed by an op instance: which `WeightAccessors` method the per-arch
-/// match arm goes under (`kind`), and the user-source accessor method name it calls (`base`).
+/// One weight slot consumed by an op instance: its kind (`kind`), and the user-source accessor
+/// method name it reads (`base`).
 ///
 /// ⛔ `base` IS A `String`, NOT A `syn::Ident`. This crate is linked into a target's RUNTIME, and
 /// an `Ident` would drag `syn` in with it. The macro crate mints the identifier at emission.
@@ -639,8 +621,8 @@ pub struct WeightSlot {
 }
 
 /// The `(tape_index, op_idx, slot)` accessor slot of weight `i` on an op's site: its ordinal
-/// among the site's weights of the same kind. The per-arch `WeightAccessors` are emitted by
-/// this rule, so a lowering that binds a site's weight computes the slot by it too.
+/// among the site's weights of the same kind: the one rule every lowering that binds a site's
+/// weight computes the slot by.
 pub fn accessor_slot(site: &[WeightKind], i: usize) -> u32 {
     site[..i].iter().filter(|k| **k == site[i]).count() as u32
 }
