@@ -19,7 +19,7 @@
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-DYLINT_VERSION=6.4.0
+DYLINT_VERSION=$(sed -n 's/^DYLINT_VERSION=//p' "${ROOT}/scripts/install-dylint.sh")
 ROOT_FEATURES=scratchy-models/granite-3.1-8b-instruct
 SPYRE_FEATURES=scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0
 # The card workspace's own alias for the models crate; it panics at build time with zero models.
@@ -31,7 +31,7 @@ FILE_FEATURES=scratchy-models/smollm2-135m
 say() { echo "scratchy-purity: $*" >&2; }
 
 if ! cargo dylint --version 2>/dev/null | grep -q "${DYLINT_VERSION}"; then
-    say "cargo-dylint ${DYLINT_VERSION} is missing; run cargo install cargo-dylint dylint-link --version ${DYLINT_VERSION} --locked"
+    say "cargo-dylint ${DYLINT_VERSION} is missing; run scripts/install-dylint.sh (or, elsewhere, cargo install cargo-dylint dylint-link --version ${DYLINT_VERSION} --locked)"
     exit 3
 fi
 
