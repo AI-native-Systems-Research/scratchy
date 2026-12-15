@@ -196,7 +196,7 @@ fn the_grouped_gemm_dequantizes_as_mlx() {
         return;
     };
     let device = di.device.clone();
-    let nax = scratchy_target_metal::targets::is_nax_capable(di.profile.generation);
+    let nax = scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation);
     let (experts, n, k) = (3usize, 128usize, 2880usize);
     let bank = Bank::new(experts, n, k);
     let w = shared_slice(&device, &bank.codes);

@@ -62,19 +62,21 @@ impl CodecGuard {
 }
 
 /// A target's realization of each guard, one field per guard: a new guard is a missing field in
-/// every target's table, not a silent default.
+/// every target's table, not a silent default. The [`CodecGuard::Codec`] field has a type of its
+/// own, `C`, so a target whose codec guard has one realization states it as a type that holds only
+/// that one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GuardGates<G> {
-    pub codec: G,
+pub struct GuardGates<G, C = G> {
+    pub codec: C,
     pub codec_decode: G,
     pub codec_not_decode: G,
     pub unless_codec_decode: G,
 }
 
-impl<G: Copy> GuardGates<G> {
-    pub const fn gate(&self, guard: CodecGuard) -> G {
+impl<G: Copy, C: Copy + Into<G>> GuardGates<G, C> {
+    pub fn gate(&self, guard: CodecGuard) -> G {
         match guard {
-            CodecGuard::Codec => self.codec,
+            CodecGuard::Codec => self.codec.into(),
             CodecGuard::CodecDecode => self.codec_decode,
             CodecGuard::CodecNotDecode => self.codec_not_decode,
             CodecGuard::UnlessCodecDecode => self.unless_codec_decode,

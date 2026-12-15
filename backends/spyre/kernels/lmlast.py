@@ -23,7 +23,9 @@ THE SPLICE'S OWN CONTRACT (what `scratchy-triton-splice` states about this kerne
 
 * PARAMETERS, IN ORDER: `desc_src`, `desc_dst` — the final-norm output, then the
   reserved staging. The registry does not permute.
-* CONSTEXPRS: `MQ`, `HIDDEN`, `W`, `S`, `N_STICKS`. `W` and `S` are the rung's
+* CONSTEXPRS: `MQ`, `HIDDEN`, `W`, `S`, `N_STICKS`, `STICK`. `STICK` is the
+  baked generation's fp16 stick (the splice's `POOL_STICK`, read from
+  `DeviceGen`). `W` and `S` are the rung's
   `(per-request width, request capacity)` — the same `QueryExtent` pair the attention
   reads, minted once at the bake; each request's row is `r·W + W-1`, the
   `AnswerRows` law the splice states on the node and the door reads back.
@@ -57,16 +59,17 @@ def lmlast_fwd(desc_src, desc_dst,  #
                W: tl.constexpr,  #
                S: tl.constexpr,  #
                N_STICKS: tl.constexpr,  #
+               STICK: tl.constexpr,  #
                ):
     # THE SOURCE AS THE BUFFER IT IS — `[mq, hidden]`. The door reads `mq` and
     # `hidden` off this view.
     src_desc = tl.make_tensor_descriptor(desc_src, shape=[MQ, HIDDEN],
                                          strides=[HIDDEN, 1],
-                                         block_shape=[1, 64])
+                                         block_shape=[1, STICK])
     # THE RESERVED STAGING — `[S, hidden]`, whole-row.
     dst_desc = tl.make_tensor_descriptor(desc_dst, shape=[S, HIDDEN],
                                          strides=[HIDDEN, 1],
-                                         block_shape=[1, 64])
+                                         block_shape=[1, STICK])
 
     # ONE SINGLE-STICK COPY PER (REQUEST, STICK-GROUP) — both trip counts are
     # constexpr, so `to_ktir` unrolls them and the program is straight-line with one
@@ -79,5 +82,5 @@ def lmlast_fwd(desc_src, desc_dst,  #
         # the row law's offset is a bake-time constant).
         row = r * W + (W - 1)
         for j in tl.range(0, N_STICKS, 1):
-            v = src_desc.load([row, j * 64])
-            dst_desc.store([r, j * 64], v)
+            v = src_desc.load([row, j * STICK])
+            dst_desc.store([r, j * STICK], v)

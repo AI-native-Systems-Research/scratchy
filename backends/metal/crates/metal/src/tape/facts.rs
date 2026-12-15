@@ -82,11 +82,6 @@ pub(crate) fn base(p: &ModelFacts) -> Result<HeadGeometry, LoweringError> {
     attention(p).map(|a| a.base())
 }
 
-/// The attention's global class (equal to the base on a uniform model).
-pub(crate) fn global(p: &ModelFacts) -> Result<HeadGeometry, LoweringError> {
-    attention(p).map(|a| a.global())
-}
-
 /// The query heads every attention layer projects.
 pub(crate) fn q_heads(p: &ModelFacts) -> Result<u32, LoweringError> {
     attention(p).map(|a| a.q_heads().get())

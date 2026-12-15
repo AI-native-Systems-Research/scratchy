@@ -38,7 +38,7 @@ use ktir_core::attrkey::AttrKey;
 use ktir_core::ir::{Attr, IRFunction, Operation, Ssa};
 use ktir_core::opkind::OpKind;
 
-use super::lower_ktir_to_superdsc::{Error, err};
+use super::lower_ktir_to_superdsc::{Error, err, splat_value};
 use crate::ktir_node::KtirNode;
 
 /// One loop-carried value: the body's block argument, the value it starts as, the value each trip
@@ -297,26 +297,14 @@ pub fn flatten(k: &KtirNode) -> Result<Option<Flattened>, Error> {
             results.len()
         ));
     }
-    let def_of = |v: Ssa| f.operations.iter().find(|o| o.result == Some(v));
     let seed_of = |init: Ssa| -> Result<f32, Error> {
-        def_of(init)
-            .filter(|o| o.op_type == OpKind::TensorSplat)
-            .and_then(|o| o.operands.first().copied())
-            .and_then(def_of)
-            .filter(|o| o.op_type == OpKind::ArithConstant)
-            .and_then(|o| {
-                o.attributes.iter().find_map(|(k, v)| match (k, v) {
-                    (AttrKey::Value, Attr::Float(x)) => Some(*x as f32),
-                    _ => None,
-                })
-            })
-            .ok_or_else(|| Error {
-                message: format!(
-                    "{}: the walk's carried value %{} starts as something other than a splatted \
+        splat_value(f, init).map(|x| x as f32).ok_or_else(|| Error {
+            message: format!(
+                "{}: the walk's carried value %{} starts as something other than a splatted \
                      constant — the card seeds a carried buffer with ONE value",
-                    f.name, init.0
-                ),
-            })
+                f.name, init.0
+            ),
+        })
     };
     let carried: Vec<Carried> = (0..args.len())
         .map(|i| {

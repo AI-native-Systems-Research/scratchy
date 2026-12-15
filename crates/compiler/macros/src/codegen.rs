@@ -6797,10 +6797,10 @@ fn emit_layered_load_body(
 /// Non-layered bases get the same signature for caller uniformity;
 /// the body returns `&self.<base>` and ignores the layer arg.
 ///
-/// Compresses what used to be a 40-arm `match layer` per accessor
-/// into a single slice index — the 578-line `impl Weights { … }`
-/// block on commandr collapses to ~50 lines, and llama's 28k-line
-/// equivalent collapses by the same proportion.
+/// A single slice index per accessor, not a 40-arm `match layer`:
+/// the `impl Weights { … }` block on commandr is ~50 lines rather
+/// than 578, and llama's (28k lines as a `match`) shrinks by the
+/// same proportion.
 ///
 /// Returns an `impl Weights { ... }` block. Empty (zero accessors)
 /// is fine — the impl block is then elided entirely.
@@ -7802,7 +7802,6 @@ fn model_facts_tokens(f: scratchy_ir::model_facts::ModelFacts) -> TokenStream {
     let act_dtype = match f.act_dtype() {
         scratchy_ir::model_facts::ActDtype::Bf16 => quote! { #m::ActDtype::Bf16 },
         scratchy_ir::model_facts::ActDtype::F16 => quote! { #m::ActDtype::F16 },
-        scratchy_ir::model_facts::ActDtype::Int4 => quote! { #m::ActDtype::Int4 },
     };
     let scale_dtype = match f.scale_dtype() {
         scratchy_ir::model_facts::ScaleDtype::Bf16 => quote! { #m::ScaleDtype::Bf16 },
@@ -8718,9 +8717,6 @@ pub fn emit_model(
     // delegated load reads the canonical's widths, so its fingerprint
     // gate must too. `None` for canonicals themselves.
     canonical_affine_rows: Option<&[(String, u32, u32)]>,
-    // The build's own output directory for a `superdsc-dump` build (`compile_carrier`'s caller passes
-    // it); `None` writes no dump.
-    dump_dir: Option<&std::path::Path>,
     // The target this build compiles for: what it bakes per model is its own.
     emitter: &dyn crate::target::TargetEmitter,
 ) -> (TokenStream, Vec<(String, u32, u32)>) {
@@ -8811,7 +8807,6 @@ pub fn emit_model(
         workloads,
         inferred,
         tp_world_size,
-        dump_dir,
         canonical_params_impl: &canonical_params_impl,
         struct_with: &emit_struct,
         dims_of: &model_dims,
@@ -10304,8 +10299,8 @@ mod fingerprint_tests {
 
     /// Gemma-4-MoE's router is 8-bit while the rest of the checkpoint is 4-bit.
     /// That width must come from the arch's DECLARED override, so the loader and
-    /// the fingerprint read one value — it used to be hardcoded inside both
-    /// backends' `Gemma4RouterOps::load`, leaving the compiled bit map silently
+    /// the fingerprint read one value — hardcoding it inside both backends'
+    /// `Gemma4RouterOps::load` leaves the compiled bit map silently
     /// disagreeing with the tensor the loader reads.
     #[test]
     fn the_gemma4_moe_router_width_comes_from_the_declared_override() {
@@ -10648,8 +10643,8 @@ mod fingerprint_tests {
 
     /// `affine_tensors_of` must report the width THE LOAD CALL GETS, so the
     /// fingerprint cannot assert something the loader won't do. The MoE arm's
-    /// gate is the #202 role; the Gemma router is the one that used to be
-    /// hardcoded.
+    /// router gate carries `gate_bits`, not the expert width; the Gemma router's
+    /// width comes from the declared override, never a hardcoded value.
     #[test]
     fn affine_tensors_of_reports_the_width_the_load_call_receives() {
         let moe = FieldLoad::SharedFusedMoe {
