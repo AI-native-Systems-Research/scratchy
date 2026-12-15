@@ -363,13 +363,15 @@ when no kernel decodes its codes yet. No format name appears in a compiler pass.
 
 **Encodings**, `crates/models/quantization/encodings/<name>.json`, one per way a weight's codes
 are stored. Each states:
-- `decode`: the `codes!` row whose kernels decode the codes (`affine`, `mxfp4`, `e4m3`);
-- `params`: the knobs a preset sets, each with its legal values (`bits`, `group`, `block`);
+- `decode`: the `codes!` row whose kernels decode the codes (`affine`, `mxfp4`), or `cast`
+  (fp8: each code is a value of its stored dtype, times its scale);
+- `params`: the names of the knobs a preset sets (`bits`, `group`, `block`); their legal values
+  are the `codes!` row's, never restated in the encoding;
 - `tensors`: each tensor's suffix, role (`codes`, `scale`, `bias`, `input_scale`), dtype, and
   shape as dim expressions over the weight's `n`, `k` and the params, in the same expression
   language the weight manifests use (`["n", "k * bits / 32"]`, `["n", "k / group"]`,
-  `["n", 1]`, `[]`, `["ceil(n / block)", "ceil(k / block)"]`);
-- `laws`: the expressions that must divide exactly (`k % group`).
+  `["n", "1"]`, `[]`, `["cdiv(n, block)", "cdiv(k, block)"]`). A `/` must divide exactly:
+  that is the law, stated by the shape itself, so there is no separate `laws` list.
 
 Every fact a pass needs follows from these:
 - **Kernel facts:** the decode row plus the scale's grain, read off the scale's shape: rows per
@@ -413,3 +415,11 @@ Each stacks on the last, deletes what it replaces, and is gated as the plan's ga
 | 3.3e | The tp split from the shape expressions | the per-format scale splits in `tp_lowering` | tp tape hashes identical |
 
 3.5's MoE banks then load through 3.3c's path.
+
+**3.3a as built.** The kernel facts are read at a probe extent (`n = k = 2^20`): the code width
+off the codes' cols, the grain off the scale's dims. The dedup signature reads each storage's
+decode, width and how its scale is read (`ScaleRead`: a per-tensor scale is read as every row's,
+so fp8 per-tensor and per-channel share a forward as before; a block scale is read by its grain).
+One `OUT_DIR` change: the block-fp8 fingerprint sniffs its encoding's scale suffix,
+`weight_scale_inv` (the HF-native block format), where it hard-coded `weight_scale`; block fp8
+lowers on no target, and 3.3b verifies it on the pod.
