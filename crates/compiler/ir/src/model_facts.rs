@@ -771,9 +771,6 @@ impl Eq for Mla {}
 pub enum MlaLaw {
     /// The rope part has an odd lane count: its rotation pairs lanes.
     OddRope { rope: u32 },
-    /// The cached row (latent then rope key) is odd: the paged pool holds it as its K and V
-    /// halves.
-    OddRow { latent: u32, rope: u32 },
 }
 
 impl core::fmt::Display for MlaLaw {
@@ -783,20 +780,13 @@ impl core::fmt::Display for MlaLaw {
                 f,
                 "qk_rope_head_dim {rope} is odd, and a rope part pairs its lanes"
             ),
-            Self::OddRow { latent, rope } => write!(
-                f,
-                "kv_lora_rank {latent} + qk_rope_head_dim {rope} = {} is odd, and the paged pool \
-                 holds a cached row as its K and V halves",
-                latent + rope
-            ),
         }
     }
 }
 
 impl Mla {
-    /// The geometry, refused when the rope part has an odd lane (rotation pairs lanes) or the
-    /// cached row an odd width (the paged pool holds it as its K and V halves): [`MlaLaw`] names
-    /// the numbers.
+    /// The geometry, refused when the rope part has an odd lane (rotation pairs lanes):
+    /// [`MlaLaw`] names the numbers.
     pub const fn new(
         heads: QueryHeads,
         latent: LatentRank,
@@ -807,12 +797,6 @@ impl Mla {
     ) -> Result<Self, MlaLaw> {
         if !rope.get().is_multiple_of(2) {
             return Err(MlaLaw::OddRope { rope: rope.get() });
-        }
-        if !(latent.get() + rope.get()).is_multiple_of(2) {
-            return Err(MlaLaw::OddRow {
-                latent: latent.get(),
-                rope: rope.get(),
-            });
         }
         Ok(Self {
             heads,
@@ -855,9 +839,16 @@ impl Mla {
     pub const fn row(self) -> u32 {
         self.latent.get() + self.rope.get()
     }
-    /// The half of a cached row the paged pool's K (then V) rows hold.
-    pub const fn half_row(self) -> u32 {
-        self.row() / 2
+    /// The lanes of a cached row the paged pool's K store holds: the whole row, its latent then
+    /// its rotated shared key. The score reads it whole and the value its latent lanes: absorbed
+    /// attention is grouped attention over this one-head row, its values its keys'.
+    pub const fn k_lanes(self) -> u32 {
+        self.row()
+    }
+    /// The lanes of a cached row the paged pool's V store holds: none, the values being the K
+    /// row's first [`Self::latent`] lanes.
+    pub const fn v_lanes(self) -> u32 {
+        0
     }
     /// Whether attending to `rows` causal rows of one step un-absorbed (their keys and values
     /// decompressed per head first) takes fewer multiply-adds than attending to them absorbed. A

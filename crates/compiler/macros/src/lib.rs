@@ -1289,21 +1289,22 @@ pub fn compile_carrier(
         // Per-variant latent KV rows: a multi-head latent attention's cached row, from the mint its
         // facts carry (`codegen::mla_of`). Emitted only when some variant caches one.
         let latent_kv_row_tokens = {
-            let half = |a: &DispatchArm| {
+            let stores = |a: &DispatchArm| {
                 let sm = solved.iter().find(|sm| a.model_ident == sm.mod_name);
                 sm.and_then(|sm| codegen::mla_of(&sm.fuf, sm.model))
-                    .map(|mla| mla.half_row() as usize)
+                    .map(|mla| (mla.k_lanes() as usize, mla.v_lanes() as usize))
             };
-            match arch_dispatch_arms.iter().all(|a| half(a).is_none()) {
+            match arch_dispatch_arms.iter().all(|a| stores(a).is_none()) {
                 true => proc_macro2::TokenStream::new(),
                 false => {
                     let arms = arch_dispatch_arms.iter().map(|a| {
                         let variant_ident = pascal_case(&a.model_ident);
-                        let body = match half(a) {
-                            Some(h) => quote! {
+                        let body = match stores(a) {
+                            Some((k, v)) => quote! {
                                 ::core::option::Option::Some(::scratchy_forward_compiler::KvRow {
                                     kv_heads: 1,
-                                    head_size: #h,
+                                    k_lanes: #k,
+                                    v_lanes: #v,
                                 })
                             },
                             None => quote! { ::core::option::Option::None },
