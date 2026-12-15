@@ -170,9 +170,6 @@ fn run_chat_inproc(args: &ChatArgs, model: &str) -> Result<()> {
     if let Some(ref token) = args.hf_token {
         builder = builder.hf_token(token);
     }
-    if let Some(ref gguf) = args.gguf_file {
-        builder = builder.gguf_file(gguf);
-    }
     if let Some(len) = args.max_model_len {
         builder = builder.max_model_len(len);
     }

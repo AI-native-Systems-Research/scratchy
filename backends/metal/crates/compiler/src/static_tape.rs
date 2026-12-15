@@ -602,11 +602,10 @@ fn affine_part(which: scratchy_target_metal::tape::lowered::WeightTensor) -> boo
     use scratchy_target_metal::tape::lowered::WeightTensor as T;
     match which {
         T::AffineScales | T::AffineBiases | T::AffineLinearBias => true,
-        // The weight itself, a dense bias, an NVFP4 linear's scales, and every bundle's own
-        // tensors: each its family's, and none an affine linear's part.
+        // The weight itself, a dense bias, and every bundle's own tensors: each its family's, and
+        // none an affine linear's part.
         T::Weight
         | T::Bias
-        | T::Nvfp4Scales
         | T::MoeRouterGate
         | T::GemmaRouterGate
         | T::GemmaPerExpertScale

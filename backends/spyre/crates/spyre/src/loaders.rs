@@ -5,7 +5,7 @@
 //! accessor. The fully-neutral loaders (every per-item load is a neutral free
 //! fn) are shared from `scratchy_layers::loaders`; this module supplies the
 //! spyre-divergent ones — the `RmsNorm` keep-dtype load, the direct-write
-//! `load_dense_concat_packed`, and the spyre quant loaders (MLX-affine / NVFP4)
+//! `load_dense_concat_packed`, and the spyre quant loaders (MLX-affine)
 //! — calling the spyre `*Ops` load traits in `crate::layers`.
 //!
 //! Spyre is a HOST backend (fp16), so these helpers are allocator-generic over
@@ -163,46 +163,6 @@ pub fn load_layered_linear_affine_quant(
                 bits,
                 in_features,
             )
-        })
-        .collect()
-}
-
-/// NVFP4 int4 layered forward-time load. One `LinearLayer::Nvfp4` per decoder
-/// layer. Mirrors [`load_layered_linear_affine_quant`]; the host NVFP4 dispatch
-/// is not yet wired, so `load_nvfp4_quant` `bail!`s.
-pub fn load_layered_linear_nvfp4_quant(
-    gw: &mut GpuWeights,
-    n_layers: u32,
-    root: &str,
-    suffix: &str,
-    group_size: u32,
-) -> Result<Vec<LinearLayer>> {
-    (0..n_layers)
-        .map(|layer| {
-            LinearLayer::load_nvfp4_quant(
-                gw,
-                &layer_weight_path_with_root(root, layer, suffix),
-                group_size,
-            )
-        })
-        .collect()
-}
-
-/// Fused-concat sibling of [`load_layered_linear_nvfp4_quant`]. One
-/// `LinearLayer::Nvfp4` per layer, each the byte-concat of the per-layer
-/// NVFP4 prefixes (gate / up, or q / k / v).
-pub fn load_layered_linear_nvfp4_quant_concat(
-    gw: &mut GpuWeights,
-    n_layers: u32,
-    root: &str,
-    suffixes: &[&str],
-    group_size: u32,
-) -> Result<Vec<LinearLayer>> {
-    (0..n_layers)
-        .map(|layer| {
-            let paths = concat_paths_for_layer(root, layer, suffixes);
-            let refs = as_str_refs(&paths);
-            LinearLayer::load_nvfp4_quant_concat(gw, &refs, group_size)
         })
         .collect()
 }

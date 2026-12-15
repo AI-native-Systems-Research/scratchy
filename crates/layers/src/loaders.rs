@@ -16,9 +16,7 @@ use scratchy_tensors::DeviceAllocator;
 use scratchy_tensors::{layer_weight_path_with_root, vision_block_weight_path};
 
 use crate::layers::{Embedding, LayerNorm, LinearLayer};
-use crate::layers::{
-    embedding_load, layer_norm_load, linear_layer_load_dense, linear_layer_load_dense_or_ggml,
-};
+use crate::layers::{embedding_load, layer_norm_load, linear_layer_load_dense};
 use crate::weights::GpuWeights;
 
 pub fn load_layered_embedding<A: DeviceAllocator>(
@@ -90,12 +88,7 @@ pub fn load_layered_linear_dense<A: DeviceAllocator>(
     root: &str,
     suffix: &str,
 ) -> Result<Vec<LinearLayer>> {
-    // `load_dense_or_ggml`: tries `take_quantized_linear` first
-    // (for `StorageFormat::Ggml` weights), falls back to dense.
-    // Transparent on safetensors models since the GGUF map is empty.
     (0..n_layers)
-        .map(|layer| {
-            linear_layer_load_dense_or_ggml(gw, &layer_weight_path_with_root(root, layer, suffix))
-        })
+        .map(|layer| linear_layer_load_dense(gw, &layer_weight_path_with_root(root, layer, suffix)))
         .collect()
 }

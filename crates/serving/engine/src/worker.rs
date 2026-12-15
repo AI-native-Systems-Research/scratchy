@@ -47,8 +47,6 @@ pub struct WorkerConfig {
     /// The HF Hub access a fetch of the model takes (`fetch` builds: token, progress sink),
     /// forwarded to `resolve_model_path`.
     pub hub: scratchy_core_hub::Hub,
-    /// Optional GGUF file name for HF Hub download, forwarded to `resolve_model_path`.
-    pub gguf_file: Option<String>,
 }
 
 /// Trait defining the worker interface.
@@ -464,7 +462,6 @@ impl NoopWorker {
                 is_driver_worker: true,
                 distributed_init_method: "tcp://localhost:0".to_string(),
                 hub: scratchy_core_hub::Hub::default(),
-                gguf_file: None,
             },
             available_memory,
         )
@@ -644,7 +641,6 @@ mod tests {
             is_driver_worker: true,
             distributed_init_method: "tcp://localhost:29500".to_string(),
             hub: scratchy_core_hub::Hub::default(),
-            gguf_file: None,
         };
         assert_eq!(config.rank, 0);
         assert!(config.is_driver_worker);

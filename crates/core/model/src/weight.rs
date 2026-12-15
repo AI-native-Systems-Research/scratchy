@@ -466,14 +466,6 @@ impl HfModelConfig {
         Self::from_file(path)
     }
 
-    /// Load from a model directory (reads `config.json`).
-    ///
-    /// For `.gguf` paths, callers must use `scratchy_quantizations::gguf::gguf_model_config`
-    /// directly — GGUF format support lives in scratchy, not scratchy-core-model.
-    pub fn from_path(path: impl AsRef<Path>) -> ModelResult<Self> {
-        Self::from_dir(path)
-    }
-
     /// Effective head dimension.
     ///
     /// For MLA models (DeepSeek V2/V3) this returns `qk_nope_head_dim + qk_rope_head_dim`

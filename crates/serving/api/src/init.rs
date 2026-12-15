@@ -65,8 +65,6 @@ pub struct VllmConfig {
     /// and where weight-download progress is drawn). Never serialized.
     #[serde(skip)]
     pub hub: scratchy_serving_engine::worker_factory::Hub,
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    pub gguf_file: Option<String>,
     /// Speculative model: `"ngram"` selects the n-gram proposer; any other value names a draft
     /// checkpoint (local path or HuggingFace repo ID) — a multi-token-prediction head published
     /// apart from its target, or a standalone draft model. `None` drafts with the target's
@@ -109,11 +107,9 @@ pub struct VllmConfig {
     /// Optional chat template override.
     ///
     /// If `Some`, takes precedence over every auto-detected source
-    /// (GGUF metadata `tokenizer.chat_template`, `tokenizer_config.json`,
-    /// `chat_template.jinja`). Accepts either an inline Jinja template
-    /// string or a filesystem path that gets read as the template body.
-    /// Required for GGUFs (e.g. mmnga's Moonlight) whose converters
-    /// dropped the template and whose source HF repo isn't co-located.
+    /// (`tokenizer_config.json`, `chat_template.jinja`). Accepts either an
+    /// inline Jinja template string or a filesystem path that gets read as
+    /// the template body.
     pub chat_template: Option<String>,
 }
 
@@ -127,7 +123,6 @@ impl Default for VllmConfig {
             block_size: 16,
             gpu_memory_utilization: 0.9,
             hub: Default::default(),
-            gguf_file: None,
             speculative_model: None,
             // K=2 is the empirical sweet spot for draft-model spec
             // decode on the unified-memory GPUs measured, when the target dominates
@@ -434,7 +429,6 @@ fn create_worker(
         tp_world_size: 1,
         pp_rank: 0,
         pp_size: 1,
-        gguf_file: config.gguf_file.clone(),
         lora_adapter: config.lora_adapter.clone(),
         kv_cache_dtype: config.kv_cache_dtype.clone(),
         calculate_kv_scales: config.calculate_kv_scales,
@@ -689,9 +683,8 @@ fn draft_head(
     config: &VllmConfig,
     spec: &str,
 ) -> Result<Option<scratchy_forward_compiler::HeadRegistration>> {
-    let draft_dir =
-        scratchy_serving_worker::worker_factory::resolve_model_path(spec, None, &config.hub)
-            .with_context(|| format!("resolving draft model path {spec:?}"))?;
+    let draft_dir = scratchy_serving_worker::worker_factory::resolve_model_path(spec, &config.hub)
+        .with_context(|| format!("resolving draft model path {spec:?}"))?;
     let draft_cfg = HfModelConfig::from_dir(&draft_dir)
         .with_context(|| format!("reading draft config.json at {draft_dir:?}"))?;
     Ok(draft_cfg
@@ -765,12 +758,9 @@ fn resolve_speculative_decoding(config: &VllmConfig) -> Result<Speculation> {
 fn target_head(
     config: &VllmConfig,
 ) -> Result<Option<(scratchy_forward_compiler::HeadRegistration, Draft)>> {
-    let target_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
-        &config.model,
-        None,
-        &config.hub,
-    )
-    .with_context(|| format!("resolving model path {:?}", config.model))?;
+    let target_dir =
+        scratchy_serving_worker::worker_factory::resolve_model_path(&config.model, &config.hub)
+            .with_context(|| format!("resolving model path {:?}", config.model))?;
     let target = HfModelConfig::from_dir(&target_dir)
         .with_context(|| format!("reading config.json at {target_dir:?}"))?;
     let arch = target.arch_hint().unwrap_or_default();
@@ -832,8 +822,7 @@ fn published_head(
     head: scratchy_forward_compiler::HeadRegistration,
     repo: String,
 ) -> Option<(scratchy_forward_compiler::HeadRegistration, Draft)> {
-    let published =
-        scratchy_serving_worker::worker_factory::resolve_model_path(&repo, None, &config.hub);
+    let published = scratchy_serving_worker::worker_factory::resolve_model_path(&repo, &config.hub);
     match published {
         Ok(_) => Some((head, Draft::Checkpoint(repo))),
         Err(e) => {
@@ -864,18 +853,12 @@ fn published_head(
 /// HF download path — so a misconfigured draft URL surfaces here, not
 /// halfway through model load.
 fn validate_target_draft_pair(config: &VllmConfig, draft_spec: &str) -> Result<()> {
-    let target_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
-        &config.model,
-        config.gguf_file.as_deref(),
-        &config.hub,
-    )
-    .with_context(|| format!("resolving target model path {:?}", config.model))?;
-    let draft_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
-        draft_spec,
-        None, // draft never uses target's --gguf-file
-        &config.hub,
-    )
-    .with_context(|| format!("resolving draft model path {draft_spec:?}"))?;
+    let target_dir =
+        scratchy_serving_worker::worker_factory::resolve_model_path(&config.model, &config.hub)
+            .with_context(|| format!("resolving target model path {:?}", config.model))?;
+    let draft_dir =
+        scratchy_serving_worker::worker_factory::resolve_model_path(draft_spec, &config.hub)
+            .with_context(|| format!("resolving draft model path {draft_spec:?}"))?;
 
     let target_cfg = HfModelConfig::from_dir(&target_dir)
         .with_context(|| format!("reading target config.json at {:?}", target_dir))?;
@@ -1091,9 +1074,7 @@ fn weight_bytes_on_disk(dir: &std::path::Path) -> u64 {
         .filter(|e| {
             let n = e.file_name();
             let s = n.to_string_lossy();
-            s.ends_with(".safetensors")
-                || s.ends_with(".gguf")
-                || (s.starts_with("model") && s.ends_with(".bin"))
+            s.ends_with(".safetensors") || (s.starts_with("model") && s.ends_with(".bin"))
         })
         // `entry.metadata()` reports the *symlink's* own size; HF cache
         // entries are symlinks into the blob store, so we have to call
@@ -1316,15 +1297,10 @@ fn initialize_core(
     // here in scratchy-serving-api — workers shouldn't be re-implementing it.
     // For cached models `resolve_model_path` is sub-ms; for HF download
     // it does the download once, then `worker.load_model` re-resolves
-    // the same cached path (cheap). Returns `None` for `.gguf` sources
-    // (no sibling tokenizer.json) — that path falls through to the
-    // worker's `take_preloaded_tokenizer`.
-    let prefetched_model_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
-        &model_path,
-        config.gguf_file.as_deref(),
-        &config.hub,
-    )
-    .ok();
+    // the same cached path (cheap). A model dir with no tokenizer.json
+    // falls through to the worker's `take_preloaded_tokenizer`.
+    let prefetched_model_dir =
+        scratchy_serving_worker::worker_factory::resolve_model_path(&model_path, &config.hub).ok();
     let parallel_tokenizer_handle = prefetched_model_dir.as_ref().and_then(|dir| {
         let tok_path = dir.join("tokenizer.json");
         if !tok_path.exists() {
@@ -1864,18 +1840,7 @@ pub(crate) fn resolve_chat_template(
     } else {
         trimmed.to_string()
     };
-    let mut tpl = ChatTemplate::new(template_str).context("the --chat-template override")?;
-    // GGUFs almost always lack bos/eos at the template-string level —
-    // the original tokenizer_config.json renders them via
-    // `{{- bos_token }}` / `{{ eos_token }}`. When the override is paired
-    // with a GGUF, pull bos/eos from the file's metadata (same path the
-    // auto-detect branch uses) so an operator-supplied template still
-    // gets the right special tokens.
-    if let Some(gguf_path) = gguf_in_or_under(model_dir)
-        && let Ok(gguf) = scratchy_quantizations::gguf::GgufFile::open(&gguf_path)
-    {
-        tpl = apply_gguf_special_tokens(&gguf, tpl);
-    }
+    let tpl = ChatTemplate::new(template_str).context("the --chat-template override")?;
     info!("Chat template loaded from --chat-template override");
     Ok(Some(tpl))
 }
@@ -1911,81 +1876,13 @@ fn build_engine(
     })
 }
 
-/// Helper used by both `resolve_chat_template` and `try_load_chat_template`:
-/// locate the .gguf file at, or directly inside, `model_dir`.
-fn gguf_in_or_under(model_dir: &Path) -> Option<std::path::PathBuf> {
-    if model_dir.is_file() && model_dir.extension().is_some_and(|e| e == "gguf") {
-        Some(model_dir.to_path_buf())
-    } else if model_dir.is_dir() {
-        std::fs::read_dir(model_dir).ok().and_then(|mut it| {
-            it.find_map(|entry| {
-                let p = entry.ok()?.path();
-                (p.extension().is_some_and(|e| e == "gguf")).then_some(p)
-            })
-        })
-    } else {
-        None
-    }
-}
-
-/// Pull bos/eos token strings out of GGUF metadata and stamp them
-/// onto a `ChatTemplate`. Does nothing if either id or the tokens
-/// array is missing.
-fn apply_gguf_special_tokens(
-    gguf: &scratchy_quantizations::gguf::GgufFile,
-    mut tpl: ChatTemplate,
-) -> ChatTemplate {
-    if let Some(tokens_val) = gguf.metadata().get("tokenizer.ggml.tokens")
-        && let Ok(tokens) = tokens_val.to_vec()
-    {
-        let resolve =
-            |id: u32| -> Option<String> { tokens.get(id as usize)?.to_string().ok().cloned() };
-        if let Some(bos_id) = gguf.get_metadata_u32("tokenizer.ggml.bos_token_id")
-            && let Some(s) = resolve(bos_id)
-        {
-            tpl = tpl.with_bos_token(s);
-        }
-        if let Some(eos_id) = gguf.get_metadata_u32("tokenizer.ggml.eos_token_id")
-            && let Some(s) = resolve(eos_id)
-        {
-            tpl = tpl.with_eos_token(s);
-        }
-    }
-    tpl
-}
-
-/// Load the chat template the model ships. Sources tried, in order:
-/// 1. `tokenizer.chat_template` metadata in a `.gguf` file —
-///    handles both `model_dir` being a `.gguf` file directly and
-///    a directory containing one.
-/// 2. `tokenizer_config.json` (HF convention), or the
-///    `chat_template.jinja` beside it (Gemma 4, some quantized repos).
+/// Load the chat template the model ships: `tokenizer_config.json` (HF
+/// convention), or the `chat_template.jinja` beside it (Gemma 4, some
+/// quantized repos).
 ///
 /// `Ok(None)` when no source carries a template; one that fails to load
 /// is an error.
 fn try_load_chat_template(model_dir: &Path) -> Result<Option<ChatTemplate>> {
-    // GGUF: read from metadata. Try direct file, then look for any
-    // .gguf file in the directory.
-    if let Some(gguf_path) = gguf_in_or_under(model_dir)
-        && let Ok(gguf) = scratchy_quantizations::gguf::GgufFile::open(&gguf_path)
-        && let Some(template_str) = scratchy_quantizations::gguf::gguf_chat_template(&gguf)
-    {
-        let tpl = ChatTemplate::new(template_str)
-            .with_context(|| format!("the chat template in {}", gguf_path.display()))?;
-        info!("Chat template loaded from GGUF metadata");
-        return Ok(Some(apply_gguf_special_tokens(&gguf, tpl)));
-    }
-
-    // Bare .gguf file path with no template in metadata: fall through to
-    // checking the parent directory for tokenizer_config.json /
-    // chat_template.jinja (some HF GGUF repos ship those alongside).
-    let probe_dir: std::borrow::Cow<'_, Path> = if model_dir.is_file() {
-        std::borrow::Cow::Owned(model_dir.parent().unwrap_or(model_dir).to_path_buf())
-    } else {
-        std::borrow::Cow::Borrowed(model_dir)
-    };
-    let model_dir = probe_dir.as_ref();
-
     let tpl = ChatTemplate::from_tokenizer_config(&model_dir.join("tokenizer_config.json"))
         .with_context(|| format!("the chat template in {}", model_dir.display()))?;
     if tpl.is_some() {

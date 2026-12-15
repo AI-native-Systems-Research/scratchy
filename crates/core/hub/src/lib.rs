@@ -18,30 +18,12 @@ use std::sync::Arc;
 
 #[cfg(not(feature = "fetch"))]
 use hf_hub_downloader::{MAIN, cache};
-use tracing::warn;
 
 use scratchy_core_model::weight::{SafeTensorsIndex, unindexed_shards_in};
 
 const CONFIG: &str = "config.json";
 const SINGLE_FILE: &str = "model.safetensors";
 const SHARD_INDEX: &str = "model.safetensors.index.json";
-
-/// Quantisations picked, in this order, when a GGUF repo is fetched without
-/// saying which of its files to take.
-const DEFAULT_GGUF: [&str; 5] = ["Q4_K_M", "Q4_K_S", "Q4_K", "Q4_0", "Q8_0"];
-
-/// Which `.gguf`, if any, is fetched in place of safetensors weights.
-#[derive(Debug, Clone, Copy)]
-pub enum Gguf<'a> {
-    /// This file of the repo, by name.
-    File(&'a str),
-    /// The repo's `.gguf` whose name contains this quantisation
-    /// (case-insensitive), or the default pick if none does.
-    Matching(&'a str),
-    /// The default pick, but only from a repo whose id says it is GGUF; any
-    /// other repo is fetched as safetensors.
-    Auto,
-}
 
 /// What fetching a model from the Hub takes besides its id: a token for gated repos, and where
 /// weight-download progress is drawn. [`Hub::resolve`] resolves a model id with it.
@@ -124,10 +106,10 @@ pub enum DownloadError {
 
 #[cfg(not(feature = "fetch"))]
 impl Hub {
-    /// `repo_id`'s snapshot in the Hub cache: the snapshot directory for safetensors weights, or
-    /// the `.gguf` itself — found without the network, since this build has none.
-    pub fn resolve(&self, repo_id: &str, gguf: Gguf<'_>) -> Result<PathBuf, DownloadError> {
-        cached(&cache::default_root(), repo_id, gguf).ok_or_else(|| DownloadError::NotCached {
+    /// `repo_id`'s snapshot directory in the Hub cache — found without the network, since this
+    /// build has none.
+    pub fn resolve(&self, repo_id: &str) -> Result<PathBuf, DownloadError> {
+        cached(&cache::default_root(), repo_id).ok_or_else(|| DownloadError::NotCached {
             repo: repo_id.to_string(),
         })
     }
@@ -135,46 +117,8 @@ impl Hub {
 
 /// [`Hub::resolve`]'s answer from the cache under `root`, when it holds the model whole.
 #[cfg(not(feature = "fetch"))]
-fn cached(root: &Path, repo_id: &str, gguf: Gguf<'_>) -> Option<PathBuf> {
-    match gguf_choice(repo_id, gguf) {
-        GgufChoice::Safetensors => {
-            cache::cached_path(root, repo_id, MAIN, CONFIG).and_then(|config| complete(&config))
-        }
-        GgufChoice::File(file) => cache::cached_path(root, repo_id, MAIN, file),
-        GgufChoice::Pick(wanted) => cached_pick(root, repo_id, wanted),
-    }
-}
-
-/// The `.gguf` among the cached snapshot's files that [`choose_gguf`] picks.
-#[cfg(not(feature = "fetch"))]
-fn cached_pick(root: &Path, repo_id: &str, wanted: Option<&str>) -> Option<PathBuf> {
-    let repo = cache::repo_dir(root, repo_id);
-    let commit = std::fs::read_to_string(cache::ref_path(&repo, MAIN)).ok()?;
-    let files = std::fs::read_dir(cache::snapshot_path(&repo, commit.trim(), ""))
-        .ok()?
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .collect();
-    let file = choose_gguf(files, wanted)?;
-    cache::cached_path(root, repo_id, MAIN, &file)
-}
-
-/// What a [`Gguf`] asks of a repo.
-enum GgufChoice<'a> {
-    /// Its safetensors weights.
-    Safetensors,
-    /// This `.gguf`, by name.
-    File(&'a str),
-    /// The `.gguf` [`choose_gguf`] picks from its files, matching this quantisation if given.
-    Pick(Option<&'a str>),
-}
-
-fn gguf_choice<'a>(repo_id: &str, gguf: Gguf<'a>) -> GgufChoice<'a> {
-    match gguf {
-        Gguf::File(file) => GgufChoice::File(file),
-        Gguf::Matching(quant) => GgufChoice::Pick(Some(quant)),
-        Gguf::Auto if repo_id.to_ascii_uppercase().contains("GGUF") => GgufChoice::Pick(None),
-        Gguf::Auto => GgufChoice::Safetensors,
-    }
+fn cached(root: &Path, repo_id: &str) -> Option<PathBuf> {
+    cache::cached_path(root, repo_id, MAIN, CONFIG).and_then(|config| complete(&config))
 }
 
 /// The weight file the snapshot's `config.json` names beside its shards
@@ -195,19 +139,11 @@ fn complete(config: &Path) -> Option<PathBuf> {
 /// Returns true iff every safetensors weight file this model references
 /// is present on disk in `dir`.
 ///
-/// Safetensors-only by design — and that is the safe default for every
-/// other format:
-///   * The partial-cache crash is *structural* to multi-file safetensors
-///     (config.json + index + N shards, where config can exist while some
-///     shards are still missing). It is the only weights layout
-///     `GpuWeights::from_dir` loads from a directory.
-///   * GGUF is a single file that downloads to `.incomplete` and renames
-///     atomically — it is wholly present or absent, never partial — and is
-///     resolved as a file path, not via this dir fast path. Anything that
-///     is not complete safetensors returns false here and falls through to
-///     the cache-first, retrying download path. The only unsafe direction
-///     would be a false *positive* (claiming complete when it is not), which
-///     this never does for any format.
+/// Multi-file safetensors (config.json + index + N shards) can sit in the
+/// cache with config present and some shards still missing; anything short
+/// of complete returns false here and falls through to the cache-first,
+/// retrying download path. The only unsafe direction would be a false
+/// *positive* (claiming complete when it is not), which this never does.
 fn weights_present(dir: &Path) -> bool {
     let shards = dir.join(SINGLE_FILE).exists()
         || match SafeTensorsIndex::from_file(dir.join(SHARD_INDEX)) {
@@ -220,70 +156,9 @@ fn weights_present(dir: &Path) -> bool {
     shards && sidecar(dir).is_none_or(|file| dir.join(file).exists())
 }
 
-/// The `.gguf` among `files` to fetch: the one matching `wanted` if any
-/// does, else the first of [`DEFAULT_GGUF`] present, else the first by name.
-fn choose_gguf(files: Vec<String>, wanted: Option<&str>) -> Option<String> {
-    let mut ggufs: Vec<String> = files.into_iter().filter(|f| f.ends_with(".gguf")).collect();
-    if let Some(quant) = wanted {
-        let upper = quant.to_ascii_uppercase();
-        if let Some(file) = ggufs
-            .iter()
-            .find(|f| f.to_ascii_uppercase().contains(&upper))
-        {
-            return Some(file.clone());
-        }
-        if !ggufs.is_empty() {
-            warn!("no GGUF file matching '{quant}' found, using default selection");
-        }
-    }
-    for pattern in DEFAULT_GGUF {
-        if let Some(file) = ggufs.iter().find(|f| f.contains(pattern)) {
-            return Some(file.clone());
-        }
-    }
-    ggufs.sort();
-    (!ggufs.is_empty()).then(|| ggufs.swap_remove(0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn files(names: &[&str]) -> Vec<String> {
-        names.iter().map(|name| name.to_string()).collect()
-    }
-
-    /// `scr model pull --quantization` matched case-insensitively and the
-    /// engine could not ask at all; both now come through here.
-    #[test]
-    fn a_named_quantisation_wins_over_the_default_pick() {
-        let repo = files(&["m-Q4_K_M.gguf", "m-q8_0.gguf", "README.md"]);
-        assert_eq!(
-            choose_gguf(repo, Some("Q8_0")).as_deref(),
-            Some("m-q8_0.gguf")
-        );
-    }
-
-    #[test]
-    fn an_unmatched_quantisation_falls_back_to_the_default_pick() {
-        let repo = files(&["m-Q8_0.gguf", "m-Q4_K_S.gguf"]);
-        assert_eq!(
-            choose_gguf(repo, Some("IQ2_XS")).as_deref(),
-            Some("m-Q4_K_S.gguf")
-        );
-    }
-
-    #[test]
-    fn the_default_pick_prefers_q4_k_m_then_the_first_by_name() {
-        let preferred = files(&["m-Q8_0.gguf", "m-Q4_K_M.gguf"]);
-        assert_eq!(
-            choose_gguf(preferred, None).as_deref(),
-            Some("m-Q4_K_M.gguf")
-        );
-        let unranked = files(&["m-F16.gguf", "m-BF16.gguf"]);
-        assert_eq!(choose_gguf(unranked, None).as_deref(), Some("m-BF16.gguf"));
-        assert_eq!(choose_gguf(files(&["config.json"]), Some("Q4_K_M")), None);
-    }
 
     /// The fast path must never hand the loader a directory an interrupted
     /// pull left short of shards.
@@ -339,7 +214,7 @@ mod tests {
     }
 
     /// Without `fetch` a cached model still resolves, by the same rules the network half uses:
-    /// safetensors only when complete, a GGUF by name or by the default pick.
+    /// safetensors only when complete.
     #[cfg(not(feature = "fetch"))]
     #[test]
     fn a_cached_model_resolves_without_the_network() {
@@ -354,28 +229,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("model-00001-of-00002.safetensors"), b"").unwrap();
-        assert_eq!(
-            cached(root, "org/model", Gguf::Auto),
-            None,
-            "one of two shards"
-        );
+        assert_eq!(cached(root, "org/model"), None, "one of two shards");
         std::fs::write(dir.join("model-00002-of-00002.safetensors"), b"").unwrap();
-        assert_eq!(cached(root, "org/model", Gguf::Auto), Some(dir));
+        assert_eq!(cached(root, "org/model"), Some(dir));
 
-        let dir = snapshot(root, "org/model-GGUF", &["m-Q8_0.gguf", "m-Q4_K_M.gguf"]);
-        assert_eq!(
-            cached(root, "org/model-GGUF", Gguf::Auto),
-            Some(dir.join("m-Q4_K_M.gguf"))
-        );
-        assert_eq!(
-            cached(root, "org/model-GGUF", Gguf::Matching("q8_0")),
-            Some(dir.join("m-Q8_0.gguf"))
-        );
-        assert_eq!(
-            cached(root, "org/model-GGUF", Gguf::File("m-Q8_0.gguf")),
-            Some(dir.join("m-Q8_0.gguf"))
-        );
-        assert_eq!(cached(root, "org/absent", Gguf::Auto), None);
+        assert_eq!(cached(root, "org/absent"), None);
     }
 
     /// A config naming a sidecar weight file (`mtp_file`) is complete only with it: its shards

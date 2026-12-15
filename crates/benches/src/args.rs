@@ -131,10 +131,6 @@ pub struct BenchLatencyArgs {
     #[arg(long, hide = true)]
     pub enable_prefix_caching: bool,
 
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
-
     /// Path to write JSON results.
     #[arg(long)]
     pub output_json: Option<String>,
@@ -239,10 +235,6 @@ pub struct BenchThroughputArgs {
     /// Number of GPUs for tensor parallelism.
     #[arg(long, default_value_t = 1)]
     pub tensor_parallel_size: usize,
-
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
 
     /// Path to write JSON results.
     #[arg(long)]
@@ -724,10 +716,6 @@ pub struct BenchStartupArgs {
     #[arg(long)]
     pub no_prefix_caching: bool,
 
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
-
     /// Path to write JSON results.
     #[arg(long)]
     pub output_json: Option<String>,
@@ -908,10 +896,6 @@ pub struct BenchSpansArgs {
     #[arg(long)]
     pub max_model_len: Option<usize>,
 
-    /// GGUF filename for quantized models.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
-
     /// Log level.
     #[arg(long, default_value = "warn")]
     pub log_level: String,
@@ -998,10 +982,6 @@ pub struct BenchNiahArgs {
     /// HuggingFace token.
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
-
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
 
     /// Log level.
     #[arg(long, default_value = "warn")]
@@ -1108,10 +1088,6 @@ pub struct BenchRulerArgs {
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
 
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
-
     /// Log level.
     #[arg(long, default_value = "warn")]
     pub log_level: String,
@@ -1200,10 +1176,6 @@ pub struct BenchRagcsvArgs {
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
 
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
-
     /// Log level.
     #[arg(long, default_value = "warn")]
     pub log_level: String,
@@ -1283,10 +1255,6 @@ pub struct BenchMultihopArgs {
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
 
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
-
     /// Log level.
     #[arg(long, default_value = "warn")]
     pub log_level: String,
@@ -1365,10 +1333,6 @@ pub struct BenchMusiqueArgs {
     /// HuggingFace token.
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
-
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
 
     /// Log level.
     #[arg(long, default_value = "warn")]
@@ -1450,10 +1414,6 @@ pub struct BenchHotpotqaArgs {
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
 
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
-
     /// Log level.
     #[arg(long, default_value = "warn")]
     pub log_level: String,
@@ -1532,10 +1492,6 @@ pub struct BenchMsmarcoArgs {
     /// HuggingFace token.
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
-
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
 
     /// Log level.
     #[arg(long, default_value = "warn")]
@@ -1620,10 +1576,6 @@ pub struct BenchLongbenchArgs {
     /// HuggingFace token.
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
-
-    /// Specific GGUF filename to download from a HuggingFace repo.
-    #[arg(long)]
-    pub gguf_file: Option<String>,
 
     /// Disable prefix caching (for debugging).
     #[arg(long)]

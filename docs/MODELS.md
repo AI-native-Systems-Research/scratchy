@@ -128,13 +128,13 @@ crates/models/arch/
   just declares which ones apply to this arch.
 
   ```json
-  { "quantizations": ["awq-gemm", "gptq-sym", "fp8-block-128x128"] }
+  { "quantizations": ["mlx-affine-b4-g64", "fp8-block-128x128"] }
   ```
 
 - **`<size>-<preset>.overrides.json`** (optional) — per-HF-repo
   drift. Some HF quantization checkpoints diverge from their dense
-  base in non-quantization fields (e.g. TinyLlama-GPTQ has
-  `vocab_size=32003` vs. the dense base's `32000`). The overlay
+  base in non-quantization fields, or complete the preset with a map
+  of their own (an OptiQ checkpoint's per-module widths). The overlay
   deep-merges last on top of the dense base + preset.
 
 ## Shared quantization presets
@@ -144,14 +144,12 @@ base. They live once in `crates/models/quantization/presets/`:
 
 ```
 crates/models/quantization/presets/
-  awq-gemm.json
-  bnb-nf4-dq.json
-  ct-int4-sym.json
   fp8-block-128x128.json
+  fp8-dynamic-per-channel.json
   fp8-dynamic-per-tensor.json
   fp8-static-per-tensor.json
-  gptq-sym.json
-  gptq-sym-desc_act.json
+  mlx-affine-b4-g64.json
+  mlx-optiq-4bit.json
   ...
 ```
 

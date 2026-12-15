@@ -184,14 +184,14 @@ METAL_FUNC void qmm_t_nax_impl(
                   "K*bytes_per_pack/pack_factor is exact; 8-bit = "
                   "byte-per-element dequant; the NAX MMA runs on dequantized "
                   "T_act values either way)");
-    // `fp4`: E2M1 codes (`fp4_codes.h`) — NVFP4 in groups of 16, MXFP4 in groups of 32.
+    // `fp4`: MXFP4's E2M1 codes (`fp4_codes.h`), in groups of 32.
     static_assert(!fp4 || bits == 4, "FP4 is 4-bit by definition");
     // Affine NAX requires gs ∈ {64,128} (gs ≥ BK=64, one scale per
-    // thread). FP4's groups (NVFP4 16, MXFP4 32) are smaller than BK, handled by the per-byte
+    // thread). FP4's group (MXFP4, 32) is smaller than BK, handled by the per-byte
     // general scale index in the W-loader below.
     static_assert((!fp4 && (group_size == 64 || group_size == 128)) ||
-                      (fp4 && (group_size == 16 || group_size == 32)),
-                  "qmm_t_nax_impl: affine gs in {64,128}, FP4 gs in {16,32}");
+                      (fp4 && group_size == 32),
+                  "qmm_t_nax_impl: affine gs in {64,128}, FP4 gs 32");
 
     constexpr int BM = 64;
     constexpr int BN = 64;
@@ -302,7 +302,7 @@ METAL_FUNC void qmm_t_nax_impl(
     // the K-loop (the hand-inlined W-loader below was numerically
     // identical but ~1.33x slower at every M=4096 prefill shape — the
     // struct loader gives the MPP `matmul2d` scheduler the load pattern
-    // it wants). NVFP4 (gs=16 < BK=64) can't use the loader (its
+    // it wants). FP4 (gs=32 < BK=64) can't use the loader (its
     // `BCOLS<=group_size` invariant) so it keeps the inlined path.
     using loader_w_t = mlx::steel::QuantizedBlockLoader<
         T_act, T_scale, BN, BK, BK_padded, /*reduction_dim=*/1,
@@ -1026,48 +1026,6 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool align
 
 INST_QMM_T_NAX_DIMS(bf16, bfloat, bf16, bfloat, 64, 8, true, true)
 INST_QMM_T_NAX_DIMS(bf16, bfloat, bf16, bfloat, 64, 4, true, true)
-
-// ─────────────────────────────────────────────────────────────────
-// nvfp4_qmm_t_nax — NVFP4 NAX prefill matmul
-//
-// Reuses qmm_t_nax_impl with the `nvfp4` flag: E2M1 LUT decode, no
-// per-group bias, and a per-byte scale index (gs=16 < BK=64, so a
-// thread's W read spans multiple scale groups). 4-buffer layout (no
-// biases) — `scales` passed as the ignored bias pointer. T_scale is
-// always half (folded F16). gs=16 only.
-// ─────────────────────────────────────────────────────────────────
-template <typename T_act, typename T_scale, int group_size, int bits, bool aligned_N>
-[[kernel]] void nvfp4_qmm_t_nax_kernel(
-    const device uint32_t*  w       [[buffer(0)]],
-    const device T_scale*   scales  [[buffer(1)]],
-    // biases [[buffer(2)]] = scales (dummy). 5-buffer layout MUST match
-    // affine's; MTL4 mis-dispatches the 4-buffer variant — see note in
-    // quantized_qmv.metal.
-    const device T_scale*   biases  [[buffer(2)]],
-    const device T_act*     x       [[buffer(3)]],
-    device T_act*           y       [[buffer(4)]],
-    uint  simd_gid [[simdgroup_index_in_threadgroup]],
-    uint  simd_lid [[thread_index_in_simdgroup]],
-    uint3 tgid     [[threadgroup_position_in_grid]])
-{
-    constexpr int BN = 64;
-    constexpr int BK = 64;
-    constexpr int BK_padded = BK + 16 / int(sizeof(T_act));
-    threadgroup T_act Ws[BN * BK_padded];
-    qmm_t_nax_impl<T_act, T_scale, group_size, bits, aligned_N, /*fp4=*/true>(
-        w, scales, biases, x, y, Ws,
-        QMM_K, QMM_N, QMM_M, QMM_K, QMM_N,
-        simd_gid, simd_lid, tgid);
-}
-
-#define INST_NVFP4_QMM_T_NAX(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(nvfp4_qmm_t_nax_##act_tag##_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag##_batch_0, nvfp4_qmm_t_nax_kernel<act_type, scale_type, gs, 4, aln_val>)
-
-// gs=16 only for NVFP4; T_scale always half (folded F16).
-INST_NVFP4_QMM_T_NAX(f16, half, f16, half, 16, true, true)
-INST_NVFP4_QMM_T_NAX(f16, half, f16, half, 16, false, false)
-INST_NVFP4_QMM_T_NAX(bf16, bfloat, f16, half, 16, true, true)
-INST_NVFP4_QMM_T_NAX(bf16, bfloat, f16, half, 16, false, false)
 
 // ─────────────────────────────────────────────────────────────────
 // PLAIN bf16 NAX GEMM: y[M,N] = x[M,K] @ w[N,K]^T  (no quantization), the

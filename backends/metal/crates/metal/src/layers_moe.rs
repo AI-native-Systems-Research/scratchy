@@ -557,13 +557,6 @@ impl SwitchGluExpertsOps for SwitchGluExpertsLayer {
             hidden_size,
             group_size,
             bits,
-            // No native INT4 (Marlin) expert path on metal; it dequants.
-            marlin_w1: None,
-            marlin_w2: None,
-            marlin_w1_scales: None,
-            marlin_w2_scales: None,
-            marlin_workspace: None,
-            marlin_b_type_id: 0,
         })
     }
 }

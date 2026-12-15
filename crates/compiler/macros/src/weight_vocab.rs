@@ -74,7 +74,7 @@ pub use scratchy_subtile::handoff::SlotMap;
 /// `None` if the node has no weight inputs. Every Gemm tile in the
 /// FUF carries exactly one `FufInput::Weight`; non-Gemm tiles return
 /// `None`. Dense and quant-aware impls alike read this to decide
-/// whether the kernel they emit (cuBLAS / cutlass vs. Marlin) can
+/// whether the kernel they emit (dense, FP8 or MLX) can
 /// legally consume the weight's storage.
 pub fn weight_storage_of(node: &FufNode) -> Option<&StorageFormat> {
     node.inputs.iter().find_map(|i| match i {

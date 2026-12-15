@@ -59,16 +59,16 @@ fn python_costume_emits_the_qwen3_tape() {
     }
 }
 
-/// Metal lowers the MLX affine presets and NVFP4 alone: a build of every config of an arch with
+/// Metal lowers the MLX affine presets alone: a build of every config of an arch with
 /// every preset forwarded loads each base's variants exactly `<base>-<preset>` for those presets —
 /// a selected preset replaces the dense variant, it doesn't add to it.
 #[test]
-fn metal_lowers_the_mlx_affine_and_nvfp4_presets_only() {
+fn metal_lowers_the_mlx_affine_presets_only() {
     let metal = Metal;
     for (arch, presets) in [
         (
             "llama",
-            &["mlx-affine-b4-g64", "mlx-affine-b4-g64-qembed", "nvfp4"][..],
+            &["mlx-affine-b4-g64", "mlx-affine-b4-g64-qembed"][..],
         ),
         (
             "qwen2",

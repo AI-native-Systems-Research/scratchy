@@ -336,23 +336,6 @@ pub struct GpuWeights<A: DeviceAllocator> {
     /// causing silent data corruption on GPU. This field retains all mmaps
     /// until the GpuWeights struct is dropped (after model loading completes).
     _mmaps: Vec<Arc<memmap2::Mmap>>,
-
-    /// Quantized linear weights loaded from a GGUF file. Empty when
-    /// the backing store is safetensors. Keyed by HF-style tensor
-    /// name (e.g. `model.layers.0.self_attn.q_proj.weight`). The
-    /// underlying GPU bytes are deliberately leaked for the model's
-    /// lifetime; `take_quantized_linear` is non-destructive (returns
-    /// a `GgmlStorage` view, leaves the entry in place) so multiple
-    /// accessors can share the same source weight — see the docstring
-    /// on that method for the workload-fanout case.
-    quantized: HashMap<String, scratchy_quantizations::GgmlStorage>,
-
-    /// Already-on-GPU dense weights from a GGUF file (norms,
-    /// embeddings, lm_head — the GGUF loader dequantizes these at
-    /// load time). Mirrors `quantized` — both are populated only on
-    /// the GGUF path. Safetensors-backed `GpuWeights` populates
-    /// `tensors` instead and uploads on `take()`.
-    gguf_dense: HashMap<String, GpuTensor>,
 }
 
 // Safety: GPU device pointers accessible from any host thread.
@@ -465,8 +448,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             cast_scratch: Vec::new(),
             allocator,
             _mmaps: Vec::new(),
-            quantized: HashMap::new(),
-            gguf_dense: HashMap::new(),
         }
     }
 
@@ -503,8 +484,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             cast_scratch: Vec::new(),
             allocator,
             _mmaps: Vec::new(),
-            quantized: HashMap::new(),
-            gguf_dense: HashMap::new(),
         };
         gw.load_shard(path)?;
         Ok(gw)
@@ -551,8 +530,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
                 cast_scratch: Vec::new(),
                 allocator,
                 _mmaps: Vec::new(),
-                quantized: HashMap::new(),
-                gguf_dense: HashMap::new(),
             };
             if let Some(name) = shard_files.first() {
                 gw.load_shard(&dir.join(name))?;
@@ -630,8 +607,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             cast_scratch: Vec::new(),
             allocator,
             _mmaps: mmaps,
-            quantized: HashMap::new(),
-            gguf_dense: HashMap::new(),
         })
     }
 
@@ -827,7 +802,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
 
     /// The pinned RMSNorm gain dtype, if any. A target's RMSNorm loader uses it
     /// to decide whether the on-disk gain needs converting; `None` (a backend
-    /// that casts the gain itself, GGUF) means keep the on-disk dtype.
+    /// that casts the gain itself) means keep the on-disk dtype.
     pub fn rmsnorm_scale_dtype(&self) -> Option<DType> {
         self.rmsnorm_scale_dtype
     }
@@ -866,17 +841,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     }
 
     /// Remove a tensor by name and copy it to GPU. Returns a GPU tensor.
-    ///
-    /// GGUF backing: if the tensor is in `gguf_dense` (already on GPU,
-    /// dequantized at load), this short-circuits and returns it
-    /// directly — no upload.
     pub fn take(&mut self, name: &str) -> Result<GpuTensor> {
-        // GGUF fast-path: norms / embeddings / lm_head are
-        // pre-uploaded and dequantized by `load_gguf_into_weights`.
-        if let Some(t) = self.gguf_dense.remove(name) {
-            return Ok(t);
-        }
-
         let cpu_ref = self
             .tensors
             .remove(name)
@@ -907,9 +872,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// [`take`]: Self::take
     /// [`alloc_and_copy_host_aligned`]: crate::device_allocator::DeviceAllocator::alloc_and_copy_host_aligned
     pub fn take_keep_dtype(&mut self, name: &str) -> Result<GpuTensor> {
-        if let Some(t) = self.gguf_dense.remove(name) {
-            return Ok(t);
-        }
         let cpu_ref = self
             .tensors
             .remove(name)
@@ -937,14 +899,12 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// regardless of what the checkpoint shipped. A backend that casts the gain
     /// at load unconditionally doesn't need it.
     pub fn take_as_dtype(&mut self, name: &str, target: DType) -> Result<GpuTensor> {
-        // Inspect the on-disk dtype without consuming the entry. GGUF dense
-        // tensors are already device-resident in compute dtype — keep_dtype
-        // handles them and the cast (if any) would have happened at GGUF load.
+        // Inspect the on-disk dtype without consuming the entry.
         let on_disk = self.tensors.get(name).map(|r| r.dtype);
         match on_disk {
             // No CPU cast needed — identical to the keep-dtype fast path.
             Some(dt) if dt == target => self.take_keep_dtype(name),
-            // Non-float or absent (gguf_dense) — fall back to keep-dtype.
+            // Non-float or absent — fall back to keep-dtype.
             Some(dt) if !matches!(dt, DType::F32 | DType::F16 | DType::BF16) => {
                 self.take_keep_dtype(name)
             }
@@ -998,19 +958,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     ///
     /// [`take`]: Self::take
     pub fn take_with_shape(&mut self, name: &str, shape: &[usize]) -> Result<GpuTensor> {
-        if let Some(t) = self.gguf_dense.remove(name) {
-            // GGUF tensors don't usually overflow MAX_DIMS, but if a
-            // future arch's GGUF spec lands a 5D tensor, the same
-            // reshape applies. Same-size invariant.
-            let new_numel: usize = shape.iter().product();
-            anyhow::ensure!(
-                t.numel() == new_numel,
-                "take_with_shape: {name} numel mismatch (gguf {} vs new {new_numel})",
-                t.numel(),
-            );
-            return Ok(unsafe { GpuTensor::new(t.raw_ptr(), shape, t.dtype()) });
-        }
-
         let cpu_ref = self
             .tensors
             .remove(name)
@@ -1439,26 +1386,10 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         Ok(())
     }
 
-    /// Tensor shape lookup that checks all three backing maps —
-    /// safetensors `tensors`, `gguf_dense`, and `quantized`. Used by
-    /// the per-variant fingerprint sniff which needs to verify
-    /// embedding / first-layer shapes regardless of backing store.
-    /// Returns `Vec<usize>` to avoid borrow lifetime tangles across
-    /// heterogeneous backings (CpuTensorRef carries usize, GpuTensor
-    /// carries u32, GgmlStorage stores nrows/ncols).
+    /// A tensor's on-disk shape. Used by the per-variant fingerprint sniff
+    /// to verify embedding / first-layer shapes.
     pub fn tensor_shape_any(&self, name: &str) -> Option<Vec<usize>> {
-        if let Some(r) = self.tensors.get(name) {
-            return Some(r.shape.clone());
-        }
-        if let Some(t) = self.gguf_dense.get(name) {
-            return Some(t.shape().iter().map(|&d| d as usize).collect());
-        }
-        if let Some(s) = self.quantized.get(name) {
-            // 2D row-major weight; nrows = out, ncols = in. Match
-            // the safetensors layout convention.
-            return Some(vec![s.nrows, s.ncols]);
-        }
-        None
+        self.tensors.get(name).map(|r| r.shape.clone())
     }
 
     /// Read a CPU-side weight and convert to `f32`, regardless of its
@@ -1512,8 +1443,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// Check if a tensor exists.
     pub fn contains(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
-            || self.quantized.contains_key(name)
-            || self.gguf_dense.contains_key(name)
     }
 
     /// Whether every listed MLX-affine weight is packed at the bit-width the
@@ -1532,93 +1461,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// positive half [`Self::affine_widths_agree`] leaves out. See [`ships_affine_row_in`].
     pub fn ships_affine_row(&self, widths: &[(&str, u32, u32)]) -> bool {
         ships_affine_row_in(self.names(), |name| self.contains(name), widths)
-    }
-
-    // ----------------------------------------------------------------------
-    // GGUF backing-store accessors
-    // ----------------------------------------------------------------------
-    //
-    // No in-tree loader populates these maps; the safetensors construction
-    // paths leave them empty.
-
-    /// Get a quantized linear weight by HF tensor name. Returns
-    /// `None` when the backing store is safetensors or the tensor
-    /// is absent.
-    ///
-    /// **Non-destructive** — the entry stays in the map so multiple
-    /// consumers can each obtain a `GgmlStorage` view of the same
-    /// GPU buffer. Required because the same source weight (e.g.
-    /// `model.layers.5.self_attn.k_proj.weight`) may be referenced
-    /// by both a singleton accessor (prefill workload's
-    /// `GgmlGemmImpl`) and a fused-QKV accessor (decode workload's
-    /// `GgmlFusedQkvRopeCacheImpl`); the codegen emits both load
-    /// paths and both must succeed. `GgmlStorage` is `Copy` and
-    /// holds no ownership — the underlying GPU bytes are leaked
-    /// for the model's lifetime, matching the existing pattern.
-    ///
-    /// The returned storage is valid as long as the `GpuWeights`
-    /// (or its successor after `take_gpu_allocs`) is alive.
-    pub fn take_quantized_linear(
-        &mut self,
-        name: &str,
-    ) -> Option<scratchy_quantizations::GgmlStorage> {
-        self.quantized.get(name).copied()
-    }
-
-    /// Take a dense (already dequantized) GGUF weight — norms,
-    /// embeddings, lm_head. Returns `None` for the safetensors path.
-    pub fn take_gguf_dense(&mut self, name: &str) -> Option<GpuTensor> {
-        self.gguf_dense.remove(name)
-    }
-
-    /// True when this `GpuWeights` was populated from a GGUF file
-    /// (i.e. has at least one entry in `quantized` or `gguf_dense`).
-    /// Used by codegen to decide between the safetensors and GGUF
-    /// load helpers.
-    pub fn is_gguf(&self) -> bool {
-        !self.quantized.is_empty() || !self.gguf_dense.is_empty()
-    }
-
-    /// True iff the named tensor is present as a GGUF-quantized
-    /// linear (in `quantized`). Lets concat-loaders probe before
-    /// committing to the GGUF byte-pack path vs the dense fallback.
-    pub fn contains_quantized_linear(&self, name: &str) -> bool {
-        self.quantized.contains_key(name)
-    }
-
-    /// True iff the named tensor is present in the GGUF-dense map
-    /// (norms / embeddings / lm_head — pre-uploaded and dequantized).
-    pub fn gguf_dense_contains(&self, name: &str) -> bool {
-        self.gguf_dense.contains_key(name)
-    }
-
-    /// True iff the named tensor is present in the safetensors-backed
-    /// `tensors` map (CPU-mmap, uploaded on `take`).
-    pub fn safetensor_contains(&self, name: &str) -> bool {
-        self.tensors.contains_key(name)
-    }
-
-    /// Iterator over GGUF-quantized linear tensor names. Diagnostic
-    /// helper for `SCRATCHY_GGUF_TRACE`-style debug output.
-    pub fn quantized_linear_names(&self) -> impl Iterator<Item = &String> {
-        self.quantized.keys()
-    }
-
-    /// Direct access to the quantized-linear map for the GGUF
-    /// loader's population step. Not part of the public API for
-    /// model code — use `take_quantized_linear` from the model side.
-    #[doc(hidden)]
-    pub fn quantized_map_mut(
-        &mut self,
-    ) -> &mut HashMap<String, scratchy_quantizations::GgmlStorage> {
-        &mut self.quantized
-    }
-
-    /// Direct access to the GGUF-dense map for the loader's
-    /// population step. Same caveats as `quantized_map_mut`.
-    #[doc(hidden)]
-    pub fn gguf_dense_map_mut(&mut self) -> &mut HashMap<String, GpuTensor> {
-        &mut self.gguf_dense
     }
 
     /// Synthesize N virtual per-slice entries from a packed safetensors
@@ -1668,130 +1510,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         self.synthesize_packed_row_split_sizes(packed_prefix, &sized)
     }
 
-    /// Tensor-parallel-aware split. Carves per-rank views out of a
-    /// GGUF packed parent (e.g. Phi-3's `self_attn.qkv_proj` fused
-    /// across q/k/v heads) so downstream `_sharded` loaders see slices
-    /// that are already the right per-rank shape.
-    ///
-    /// At tp_world_size == 1, identical to
-    /// [`Self::synthesize_packed_row_split_sizes`].
-    ///
-    /// At tp_world_size > 1 with a **quantized** parent (`ShardDim0`
-    /// replicated across ranks by the GGUF loader because the fused
-    /// parent's name isn't in the shard-kind rule table), carves each
-    /// child slice at offset `slice_start + tp_rank * (slice_rows / tp)`
-    /// with `slice_rows / tp` rows. Each child ends up per-rank sized
-    /// and its `.weight` entry goes into `self.quantized` for the
-    /// subsequent `_sharded` load helpers to consume as-is (they see
-    /// the correct per-rank shape and skip further sharding).
-    ///
-    /// Safetensors parents at tp > 1 fall through to the unsharded
-    /// carve: the CPU slices keep their full sizes and the downstream
-    /// `Linear::load_sharded(dim=0, …)` does the per-rank `take_shard`.
-    ///
-    /// `split_targets` takes **full** per-slice row counts (what the
-    /// unsharded manifest declares). Per-rank division is done inside
-    /// this helper against `tp_world_size`; each `full_rows` must be
-    /// divisible by `tp_world_size`, else bail.
-    pub fn synthesize_packed_row_split_sizes_tp(
-        &mut self,
-        packed_prefix: &str,
-        split_targets: &[(&str, usize)],
-        tp_rank: usize,
-        tp_world_size: usize,
-    ) -> Result<bool> {
-        if tp_world_size <= 1 {
-            return self.synthesize_packed_row_split_sizes(packed_prefix, split_targets);
-        }
-        if tp_rank >= tp_world_size {
-            anyhow::bail!(
-                "synthesize_packed_row_split_sizes_tp: tp_rank ({tp_rank}) >= \
-                 tp_world_size ({tp_world_size})"
-            );
-        }
-        if split_targets.is_empty() {
-            anyhow::bail!("synthesize_packed_row_split_sizes_tp: empty split_targets");
-        }
-        let grandparent = packed_prefix
-            .rsplit_once('.')
-            .map(|(p, _)| p)
-            .ok_or_else(|| anyhow::anyhow!("packed prefix has no parent: {packed_prefix}"))?;
-        let packed_weight_name = format!("{packed_prefix}.weight");
-
-        // Quantized-parent path: Phi-3 family at tp > 1 ships the
-        // fused `attn_qkv` / `ffn_up` parent as a block-quantized
-        // GgmlStorage, replicated across ranks by the GGUF loader
-        // (the fused-parent name isn't in `gguf_shard_kind_for_hf_name`).
-        // Carve per-rank views directly here so `_sharded` helpers
-        // below see children of the right shape.
-        if self.quantized.contains_key(&packed_weight_name) {
-            let packed = self
-                .quantized
-                .remove(&packed_weight_name)
-                .expect("contains");
-            let total_rows = packed.nrows;
-            let hidden = packed.ncols;
-            let full_sum: usize = split_targets.iter().map(|(_, r)| *r).sum();
-            if full_sum != total_rows {
-                anyhow::bail!(
-                    "synthesize_packed_row_split_sizes_tp: `{packed_weight_name}` rows \
-                     ({total_rows}) != sum of full split sizes ({full_sum}) across {:?}",
-                    split_targets
-                        .iter()
-                        .map(|(s, r)| format!("{s}={r}"))
-                        .collect::<Vec<_>>(),
-                );
-            }
-            for (t, r) in split_targets {
-                if !r.is_multiple_of(tp_world_size) {
-                    anyhow::bail!(
-                        "synthesize_packed_row_split_sizes_tp: slice `{t}` rows ({r}) \
-                         not divisible by tp_world_size ({tp_world_size}) in \
-                         `{packed_weight_name}`"
-                    );
-                }
-            }
-            let block_elems = packed.dtype.block_size();
-            let type_size = packed.dtype.type_size();
-            if !hidden.is_multiple_of(block_elems) {
-                anyhow::bail!(
-                    "synthesize_packed_row_split_sizes_tp: `{packed_weight_name}` ncols \
-                     ({hidden}) not divisible by block_size ({block_elems}, dtype {:?})",
-                    packed.dtype,
-                );
-            }
-            let row_bytes = (hidden / block_elems) * type_size;
-            let mut full_row_offset = 0usize;
-            for (target, full_rows) in split_targets {
-                let per_rank_rows = full_rows / tp_world_size;
-                let rank_row_offset = full_row_offset + tp_rank * per_rank_rows;
-                let slice_bytes = per_rank_rows * row_bytes;
-                // Row-aligned byte offset inside the replicated parent
-                // buffer. Each row is a whole number of GGML blocks
-                // (validated above via `hidden % block_elems == 0`) so
-                // the pointer arithmetic never straddles a block boundary.
-                let child_ptr = unsafe { packed.ptr.add(rank_row_offset * row_bytes) };
-                let child = scratchy_quantizations::GgmlStorage {
-                    ptr: child_ptr,
-                    len: slice_bytes,
-                    dtype: packed.dtype,
-                    nrows: per_rank_rows,
-                    ncols: hidden,
-                };
-                let vname = format!("{grandparent}.{target}.weight");
-                self.quantized.insert(vname, child);
-                full_row_offset += full_rows;
-            }
-            return Ok(true);
-        }
-
-        // Safetensors parent: fall through to the unsharded carve.
-        // Downstream `Linear::load_sharded(dim=0, …)` applies per-rank
-        // `take_shard` to each full-size slice, yielding the same
-        // per-rank shape the quantized path produces above.
-        self.synthesize_packed_row_split_sizes(packed_prefix, split_targets)
-    }
-
     /// Sized-split sibling of `synthesize_packed_row_split`. Takes
     /// per-slice row counts so GQA-packed qkv (q and kv slices differ
     /// in output dim) and any other non-even split can be materialized.
@@ -1805,13 +1523,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// any `Weights::load` field read). No-op when the packed tensor
     /// isn't present — returns `Ok(false)` so non-packed checkpoints
     /// (Llama, Mistral, …) fall through unharmed.
-    ///
-    /// Two backing maps are checked: dense `tensors` (safetensors mmap
-    /// refs) and quantized `quantized` (GGUF `GgmlStorage` on GPU).
-    /// GGUF checkpoints (Phi-3, etc.) ship the fused parent in the
-    /// quantized map; the row-split there carves the existing GPU
-    /// buffer into N children that share the same allocation — no
-    /// memory doubling, no extra H2D, no dequant.
     pub fn synthesize_packed_row_split_sizes(
         &mut self,
         packed_prefix: &str,
@@ -1825,67 +1536,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             .rsplit_once('.')
             .map(|(p, _)| p)
             .ok_or_else(|| anyhow::anyhow!("packed prefix has no parent: {packed_prefix}"))?;
-
-        // GGUF quantized path — Phi-3 family ships fused qkv_proj /
-        // gate_up_proj as block-quantized GgmlStorage. Each child is a
-        // view into the parent's GPU buffer at a row-aligned byte
-        // offset; the parent allocation is leaked-by-design (model
-        // weights live for the model's lifetime, same as before this
-        // split) so single-buffer ownership is preserved without any
-        // refcount machinery.
-        if self.quantized.contains_key(&packed_weight_name) {
-            let packed = self
-                .quantized
-                .remove(&packed_weight_name)
-                .expect("contains");
-            let total_rows = packed.nrows;
-            let hidden = packed.ncols;
-            let sum_rows: usize = split_targets.iter().map(|(_, r)| *r).sum();
-            if sum_rows != total_rows {
-                anyhow::bail!(
-                    "packed quantized source `{packed_weight_name}` rows ({total_rows}) != \
-                     sum of split sizes ({sum_rows}) across {:?}",
-                    split_targets
-                        .iter()
-                        .map(|(s, r)| format!("{s}={r}"))
-                        .collect::<Vec<_>>(),
-                );
-            }
-            let block_elems = packed.dtype.block_size();
-            let type_size = packed.dtype.type_size();
-            // Each row contributes hidden / block_elems blocks; rows are
-            // stored contiguously, so a child at row offset `r` starts
-            // at byte offset `r * (hidden / block_elems) * type_size`.
-            // Row-alignment check: every quantized format we ship has
-            // hidden % block_elems == 0 in practice (k-quants block
-            // size 256, hidden ≥ 256 always; legacy quants block size
-            // 32). If a future format violates this, error rather than
-            // silently produce torn blocks.
-            if !hidden.is_multiple_of(block_elems) {
-                anyhow::bail!(
-                    "quantized row-split unsafe: `{packed_weight_name}` has ncols ({hidden}) \
-                     not divisible by `{}` block size ({block_elems})",
-                    packed.dtype,
-                );
-            }
-            let row_bytes = (hidden / block_elems) * type_size;
-            let mut row_offset = 0usize;
-            for (target, rows) in split_targets {
-                let slice_bytes = *rows * row_bytes;
-                let child_ptr = unsafe { packed.ptr.add(row_offset * row_bytes) };
-                let child = scratchy_quantizations::GgmlStorage {
-                    ptr: child_ptr,
-                    len: slice_bytes,
-                    dtype: packed.dtype,
-                    nrows: *rows,
-                    ncols: hidden,
-                };
-                let vname = format!("{grandparent}.{target}.weight");
-                self.quantized.insert(vname, child);
-                row_offset += rows;
-            }
-            return Ok(true);
-        }
 
         if !self.tensors.contains_key(&packed_weight_name) {
             return Ok(false);

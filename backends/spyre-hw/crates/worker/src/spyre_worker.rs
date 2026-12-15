@@ -227,7 +227,6 @@ impl scratchy_serving_engine::worker_factory::WorkerFactory for SpyreWorkerFacto
             is_driver_worker: cfg.tp_rank == 0,
             distributed_init_method: String::new(),
             hub: cfg.hub.clone(),
-            gguf_file: cfg.gguf_file.clone(),
         };
         let mut worker = SpyreWorker::new(worker_config, cfg.model_path.clone());
         // BEFORE `load_model`, which checks the declared context against the baked pool and the

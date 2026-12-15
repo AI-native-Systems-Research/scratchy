@@ -47,14 +47,6 @@ pub struct ArchRegistration<W: ?Sized + 'static> {
     /// HF `architectures` strings this arch claims to handle. Harvested from the union of every
     /// compiled model's `config.json` `architectures: [..]` field.
     pub hf_arches: &'static [&'static str],
-    /// GGUF `general.architecture` tags this arch claims to handle. Family-level — multiple
-    /// forward arches can claim the same gguf tag (`"deepseek2"` covers V2, V3-LoRA, V3-flat;
-    /// `"llama"` covers Llama and Mistral). The dispatcher tries each claimant in turn and the
-    /// per-variant `fingerprint_matches` discriminates by bounds.
-    ///
-    /// Populated from the arch's `quantizations.json` `ggml.gguf_arch` field (defaults to
-    /// `arch_name` when the entry is bare). Empty for arches without a `"ggml"` preset.
-    pub gguf_archs: &'static [&'static str],
     /// Compile-time tensor-parallel world size this registration covers — one registration per
     /// `(arch, tp_world_size)` the build baked. [`try_load`] matches on it, so the runtime tp
     /// size picks the right pre-compiled variant set.
@@ -69,8 +61,7 @@ pub struct ArchRegistration<W: ?Sized + 'static> {
 impl<W: ?Sized> ArchRegistration<W> {
     /// Whether this row claims the checkpoint architecture `arch_hint` at `tp_world_size`.
     pub fn claims(&self, arch_hint: &str, tp_world_size: u8) -> bool {
-        (self.hf_arches.contains(&arch_hint) || self.gguf_archs.contains(&arch_hint))
-            && self.tp_world_size == tp_world_size
+        self.hf_arches.contains(&arch_hint) && self.tp_world_size == tp_world_size
     }
 }
 
@@ -139,8 +130,7 @@ pub fn try_load<R: TargetRegistration, A: DeviceAllocator>(
     // `GpuWeights` falls through to the next claimant — required when more than one
     // registration claims the same HF arch (e.g. the `deepseek-v3` LoRA-Q variants alongside the
     // `deepseek-v3-flat` direct-Q variants for `DeepseekV3ForCausalLM` checkpoints with
-    // `q_lora_rank=null`, and the `mistral` arch claiming `LlamaForCausalLM` as an alias for
-    // GGUFs whose `general.architecture = "llama"` flattens Llama-2 and Mistral together).
+    // `q_lora_rank=null`).
     //
     // `claimed` is what separates the two miss cases: it records that SOME registration owned
     // the arch name even though every one of its variants declined the checkpoint.
@@ -191,7 +181,7 @@ pub type MmTryLoadFn = fn(
 ) -> ::anyhow::Result<Option<Box<dyn MultimodalForward>>>;
 
 /// Sibling registration row. One per arch that ships a vision
-/// encoder. `hf_arches` and `gguf_archs` follow the same rules
+/// encoder. `hf_arches` follows the same rules
 /// as [`ArchRegistration`] but the keys typically only
 /// list the multimodal-conditional-generation variants
 /// (e.g. `Qwen2VLForConditionalGeneration`, NOT plain
@@ -208,7 +198,6 @@ pub type MmTryLoadFn = fn(
 pub struct ScratchyMmRegistration {
     pub arch_name: &'static str,
     pub hf_arches: &'static [&'static str],
-    pub gguf_archs: &'static [&'static str],
     pub tp_world_size: u8,
     pub try_load_mm: MmTryLoadFn,
     pub mm_metadata: scratchy_vision::MmMetadata,
@@ -255,10 +244,7 @@ pub fn try_load_mm<A: DeviceAllocator>(
 ) -> ::anyhow::Result<Option<Box<dyn MultimodalForward>>> {
     let handle = GpuWeightsHandle::new(gw);
     inventory::iter::<ScratchyMmRegistration>()
-        .filter(|reg| {
-            (reg.hf_arches.contains(&arch_hint) || reg.gguf_archs.contains(&arch_hint))
-                && reg.tp_world_size == tp_world_size
-        })
+        .filter(|reg| reg.hf_arches.contains(&arch_hint) && reg.tp_world_size == tp_world_size)
         .find_map(|reg| (reg.try_load_mm)(handle, stream, max_model_len, tp_rank, hf).transpose())
         .transpose()
 }

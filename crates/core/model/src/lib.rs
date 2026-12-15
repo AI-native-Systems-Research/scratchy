@@ -8,8 +8,7 @@
 //!
 //! Quantization config parsing lives in the forward compiler
 //! (`scratchy-forward-compiler-macro`, `QuantMethod`) with runtime support in
-//! `scratchy-quantizations` and `scratchy-layers`; GGUF format support lives in
-//! `scratchy-quantizations::gguf`.
+//! `scratchy-quantizations` and `scratchy-layers`.
 
 pub mod attention_metadata;
 pub mod baked_tokenizer;

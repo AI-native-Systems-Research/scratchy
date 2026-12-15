@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Metal-only quantized linear / embedding LOADERS (MLX-affine INT4 + NVFP4).
+//! Metal-only quantized linear / embedding LOADERS (MLX-affine).
 //!
-//! The payload TYPES (`AffineQuantLinear` / `Nvfp4Linear` /
-//! `AffineQuantEmbedding`) + their pure accessors live in the
-//! `scratchy-quantizations` crate (so `scratchy_layers::layers::LinearLayer`
-//! can hold them behind `AffineQuant` / `Nvfp4` enum variants). Their `load()`
-//! constructors stay here as metal-local extension traits — they `load()`
-//! against the neutral [`WeightSource`] seam so they need not name
-//! `GpuWeights`. The
-//! `e4m3_to_f32` decode (used by the NVFP4 fold) is the tree's one codec, `scratchy_tensors::fp8`.
+//! The payload TYPES (`AffineQuantLinear` / `AffineQuantEmbedding`) + their
+//! pure accessors live in the `scratchy-quantizations` crate (so
+//! `scratchy_layers::layers::LinearLayer` can hold them behind its
+//! `AffineQuant` variant). Their `load()` constructors stay here as
+//! metal-local extension traits — they `load()` against the neutral
+//! [`WeightSource`] seam so they need not name `GpuWeights`.
 
 use anyhow::Result;
-// The tree's one `float8_e4m3fn` decode: the NVFP4 fold turns its per-block scales to `f32` with it.
 use scratchy_layers::{Embedding, Linear, LinearLayer};
-use scratchy_quantizations::{
-    AffineQuantEmbedding, AffineQuantLinear, Nvfp4Linear, affine_dequant_b4_to_dtype,
-};
-use scratchy_tensors::fp8::e4m3_to_f32;
+use scratchy_quantizations::{AffineQuantEmbedding, AffineQuantLinear, affine_dequant_b4_to_dtype};
 use scratchy_tensors::{DType, GpuTensor, WeightSource};
 
 use crate::weights::GpuWeights;
@@ -459,196 +453,6 @@ impl MetalAffineQuantOps for AffineQuantLinear {
 }
 
 // ---------------------------------------------------------------------------
-// Nvfp4Linear loader — NVIDIA ModelOpt NVFP4 4-bit linear (Metal-only)
-// ---------------------------------------------------------------------------
-
-/// Load extension trait on the neutral [`Nvfp4Linear`].
-pub trait MetalNvfp4Ops {
-    fn load<W: WeightSource + ?Sized>(
-        weights: &mut W,
-        prefix: &str,
-        group_size: u32,
-    ) -> Result<Self>
-    where
-        Self: Sized;
-
-    fn load_concat<W: WeightSource + ?Sized>(
-        weights: &mut W,
-        prefixes: &[&str],
-        group_size: u32,
-    ) -> Result<Self>
-    where
-        Self: Sized;
-}
-
-impl MetalNvfp4Ops for Nvfp4Linear {
-    /// Load from `GpuWeights` by prefix. Reads `<prefix>.weight` (`U8`,
-    /// `[N, K/2]`), `<prefix>.weight_scale` (`float8_e4m3`, `[N, K/gs]`),
-    /// `<prefix>.weight_scale_2` (`f32` scalar / per-partition → `max`),
-    /// and optional `<prefix>.bias`. Folds the two-level scale into a
-    /// single `F16` per-group `scales` tensor on the CPU and uploads it.
-    fn load<W: WeightSource + ?Sized>(
-        weights: &mut W,
-        prefix: &str,
-        group_size: u32,
-    ) -> Result<Self> {
-        // Packed E2M1 codes — keep `U8`, no float cast.
-        let weight = weights.take(&format!("{prefix}.weight"))?;
-
-        // Per-block scale: float8_e4m3, [N, K/group_size]. Read raw bytes.
-        let (sf_bytes, sf_shape, sf_dtype) = weights.take_cpu(&format!("{prefix}.weight_scale"))?;
-        anyhow::ensure!(
-            sf_dtype == DType::Fp8E4m3,
-            "NVFP4 {prefix}.weight_scale must be float8_e4m3, got {sf_dtype}"
-        );
-
-        // Per-tensor global scale: f32 scalar, or per-partition vector
-        // collapsed via `max` (matches Python `weight_scale_2.max()`).
-        // ModelOpt names it `weight_scale_2`; compressed-tensors uses
-        // `weight_global_scale` — accept either.
-        let gscale_name = if weights.contains(&format!("{prefix}.weight_scale_2")) {
-            format!("{prefix}.weight_scale_2")
-        } else {
-            format!("{prefix}.weight_global_scale")
-        };
-        let gscale = weights
-            .take_to_cpu_f32(&gscale_name)?
-            .into_iter()
-            .fold(f32::NEG_INFINITY, f32::max);
-        anyhow::ensure!(
-            gscale.is_finite() && gscale != 0.0,
-            "NVFP4 {gscale_name} global scale is {gscale}, expected finite non-zero"
-        );
-
-        // Fold: scales[n,g] = e4m3_to_f32(sf[n,g]) * gscale, stored F16.
-        // (`weight_scale_2` is the per-tensor multiplier — the kernel
-        // reconstructs `w = E2M1[code] * e4m3(weight_scale) * weight_scale_2`.)
-        let folded: Vec<u8> = sf_bytes
-            .iter()
-            .flat_map(|&b| half::f16::from_f32(e4m3_to_f32(b) * gscale).to_le_bytes())
-            .collect();
-        let scales = weights.alloc_packed_from_host(&folded, &sf_shape, DType::F16)?;
-
-        let bias_name = format!("{prefix}.bias");
-        let linear_bias = if weights.contains(&bias_name) {
-            Some(weights.take(&bias_name)?)
-        } else {
-            None
-        };
-
-        let out_features = weight.dim(0);
-        // Two E2M1 codes per packed byte.
-        let in_features = weight.dim(1) * 2;
-        Ok(Self {
-            weight,
-            scales,
-            linear_bias,
-            in_features,
-            out_features,
-            group_size,
-            bits: 4,
-        })
-    }
-
-    /// Load a fused (qkv_proj / gate_up_proj) NVFP4 linear from multiple
-    /// on-disk prefixes. Each prefix is folded independently (its own
-    /// global scale baked into the per-group F16 scales), then the
-    /// packed weights and folded scales are byte-concatenated along
-    /// dim 0 (out_features) — valid because dim 0 is the outermost axis,
-    /// so rows are contiguous and per-row dequant is unaffected by the
-    /// concat. No fused linear bias (ModelOpt fused projections ship
-    /// none); panics if a prefix carries a `.bias` so it isn't silently
-    /// dropped.
-    fn load_concat<W: WeightSource + ?Sized>(
-        weights: &mut W,
-        prefixes: &[&str],
-        group_size: u32,
-    ) -> Result<Self> {
-        anyhow::ensure!(
-            !prefixes.is_empty(),
-            "Nvfp4Linear::load_concat: empty prefix list"
-        );
-        let mut weight_bytes: Vec<u8> = Vec::new();
-        let mut scale_bytes: Vec<u8> = Vec::new();
-        let mut total_n = 0usize;
-        let mut packed_k: Option<usize> = None; // K/2
-        let mut scale_cols: Option<usize> = None; // K/group_size
-        for prefix in prefixes {
-            anyhow::ensure!(
-                !weights.contains(&format!("{prefix}.bias")),
-                "NVFP4 fused concat {prefix}.bias present — fused-projection bias not supported"
-            );
-            let (w_bytes, w_shape, w_dtype) = weights.take_cpu(&format!("{prefix}.weight"))?;
-            anyhow::ensure!(
-                w_dtype == DType::U8 && w_shape.len() == 2,
-                "NVFP4 {prefix}.weight must be U8 [N, K/2], got {w_dtype} {w_shape:?}"
-            );
-            let (ni, pk) = (w_shape[0], w_shape[1]);
-            match packed_k {
-                Some(pk0) => anyhow::ensure!(
-                    pk == pk0,
-                    "NVFP4 concat K mismatch: {prefix} packed_k {pk} != {pk0}"
-                ),
-                None => packed_k = Some(pk),
-            }
-
-            let (sf_bytes, sf_shape, sf_dtype) =
-                weights.take_cpu(&format!("{prefix}.weight_scale"))?;
-            anyhow::ensure!(
-                sf_dtype == DType::Fp8E4m3 && sf_shape.len() == 2 && sf_shape[0] == ni,
-                "NVFP4 {prefix}.weight_scale must be float8_e4m3 [{ni}, K/gs], got {sf_dtype} {sf_shape:?}"
-            );
-            match scale_cols {
-                Some(sc0) => anyhow::ensure!(
-                    sf_shape[1] == sc0,
-                    "NVFP4 concat scale-cols mismatch: {prefix} {} != {sc0}",
-                    sf_shape[1]
-                ),
-                None => scale_cols = Some(sf_shape[1]),
-            }
-
-            let gscale_name = if weights.contains(&format!("{prefix}.weight_scale_2")) {
-                format!("{prefix}.weight_scale_2")
-            } else {
-                format!("{prefix}.weight_global_scale")
-            };
-            let gscale = weights
-                .take_to_cpu_f32(&gscale_name)?
-                .into_iter()
-                .fold(f32::NEG_INFINITY, f32::max);
-            anyhow::ensure!(
-                gscale.is_finite() && gscale != 0.0,
-                "NVFP4 {gscale_name} global scale is {gscale}, expected finite non-zero"
-            );
-
-            // dim-0 byte concat: append this prefix's rows.
-            weight_bytes.extend_from_slice(&w_bytes);
-            scale_bytes.extend(
-                sf_bytes
-                    .iter()
-                    .flat_map(|&b| half::f16::from_f32(e4m3_to_f32(b) * gscale).to_le_bytes()),
-            );
-            total_n += ni;
-        }
-        let packed_k = packed_k.expect("at least one prefix");
-        let scale_cols = scale_cols.expect("at least one prefix");
-        let weight =
-            weights.alloc_packed_from_host(&weight_bytes, &[total_n, packed_k], DType::U8)?;
-        let scales =
-            weights.alloc_packed_from_host(&scale_bytes, &[total_n, scale_cols], DType::F16)?;
-        Ok(Self {
-            weight,
-            scales,
-            linear_bias: None,
-            in_features: packed_k * 2,
-            out_features: total_n,
-            group_size,
-            bits: 4,
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
 // AffineQuantEmbedding loader — MLX-affine int4 quantized token embedding
 // ---------------------------------------------------------------------------
 
@@ -697,12 +501,12 @@ impl MetalAffineEmbedOps for AffineQuantEmbedding {
 /// Metal-only forward-time quant constructors on the neutral [`LinearLayer`]
 /// enum. Defined + impl'd here (orphan rule) since `LinearLayer` lives in
 /// `scratchy-layers`; each wraps the corresponding metal payload loader above
-/// (`AffineQuantLinear::load` / `Nvfp4Linear::load{,_concat}`), which already
+/// (`AffineQuantLinear::load`), which already
 /// `load()` against the neutral [`WeightSource`] seam — so these need not name
 /// `GpuWeights`.
 ///
 /// Re-exported so the macro-emitted `crate::__gpu::…`
-/// `LinearLayer::load_affine_quant(...)` / `load_nvfp4_quant(...)` path-syntax
+/// `LinearLayer::load_affine_quant(...)` path-syntax
 /// calls resolve.
 pub trait MetalLinearLayerOps {
     fn load_affine_quant(
@@ -721,22 +525,6 @@ pub trait MetalLinearLayerOps {
         group_size: u32,
         bits: u32,
         expected_in_features: u32,
-    ) -> Result<Self>
-    where
-        Self: Sized;
-
-    fn load_nvfp4_quant<W: WeightSource + ?Sized>(
-        weights: &mut W,
-        prefix: &str,
-        group_size: u32,
-    ) -> Result<Self>
-    where
-        Self: Sized;
-
-    fn load_nvfp4_quant_concat<W: WeightSource + ?Sized>(
-        weights: &mut W,
-        prefixes: &[&str],
-        group_size: u32,
     ) -> Result<Self>
     where
         Self: Sized;
@@ -802,32 +590,6 @@ impl MetalLinearLayerOps for LinearLayer {
                 expected_in_features,
             )?,
         )))
-    }
-
-    /// Load an NVFP4 4-bit quantized linear by safetensors prefix
-    /// (Metal-only). Reads the `.weight` / `.weight_scale` /
-    /// `.weight_scale_2` triple and optional `.bias` via
-    /// [`Nvfp4Linear::load`].
-    fn load_nvfp4_quant<W: WeightSource + ?Sized>(
-        weights: &mut W,
-        prefix: &str,
-        group_size: u32,
-    ) -> Result<Self> {
-        Ok(Self::Nvfp4(Box::new(Nvfp4Linear::load(
-            weights, prefix, group_size,
-        )?)))
-    }
-
-    /// Load a fused (qkv_proj / gate_up_proj) NVFP4 linear from multiple
-    /// safetensors prefixes (Metal-only). See [`Nvfp4Linear::load_concat`].
-    fn load_nvfp4_quant_concat<W: WeightSource + ?Sized>(
-        weights: &mut W,
-        prefixes: &[&str],
-        group_size: u32,
-    ) -> Result<Self> {
-        Ok(Self::Nvfp4(Box::new(Nvfp4Linear::load_concat(
-            weights, prefixes, group_size,
-        )?)))
     }
 
     /// MLX-affine int4 → BF16 dequantize-at-load (Metal-only).

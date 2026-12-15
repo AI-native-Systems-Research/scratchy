@@ -8,7 +8,7 @@ description = "Backend-neutral neural-network layer types (LinearLayer, norms, e
 
 [dependencies]
 scratchy-tensors = { workspace = true }
-scratchy-quantizations = { workspace = true }   # LinearLayer/MoE hold GgmlStorage + AffineQuant/Nvfp4 payloads
+scratchy-quantizations = { workspace = true }   # LinearLayer/MoE hold AffineQuant payloads
 scratchy-core-model = { workspace = true }               # GpuWeights LoRA merge uses LoraAdapterConfig
 serde_json = { workspace = true }                              # safetensors index.json parsing
 anyhow = { workspace = true }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Shared quantization preset definitions + GGUF (llama.cpp) format support. Presets live in `presets/`; GGUF format-level code in the `gguf` module."
+description = "Shared quantization preset definitions (`presets/`) and the MLX-affine layer types."
 # `build.rs` publishes the enabled presets to every direct dependent's build script, as
 # `DEP_SCRATCHY_QUANTIZATIONS_PRESETS`.
 links = "scratchy-quantizations"
@@ -26,17 +26,10 @@ links = "scratchy-quantizations"
 # from a CLI and a `scratchy-quantizations/<preset>` from scratchy-models'
 # own features land on ONE build of it, the build whose `build.rs` publishes
 # the presets `scratchy-forwards.rs` synthesizes variants for.
-awq-gemm = []
-bnb-nf4-dq = []
-ct-int4-sym = []
 fp8-block-128x128 = []
 fp8-dynamic-per-channel = []
 fp8-dynamic-per-tensor = []
 fp8-static-per-tensor = []
-gemma4-moe-ct-int4-sym = []
-ggml = []
-gptq-sym = []
-gptq-sym-desc_act = []
 mlx-affine-b2-g64-attn4-router8-qembed = []
 mlx-affine-b2-g64-qembed = []
 mlx-affine-b3-g64-attn4-router8-qembed = []
@@ -50,17 +43,13 @@ mlx-affine-b4-g64-qembed = []
 "mlx-optiq-2.5bit" = []
 mlx-optiq-3bit = []
 mlx-optiq-4bit = []
-nvfp4 = []
 
 # Shorthand for "every MLX preset" (affine and OptiQ) — the dominant (in
 # practice, only) quant use case on a Mac, but still opt-in (`quant/mlx`),
 # not a default: a selected quant preset REPLACES a model's dense/bf16
 # emission rather than adding to it (see `arch_has_active_quant` in
 # crates/compiler/macros/src/config.rs), so defaulting any preset on would
-# silently kill dense on every build. NOT nvfp4: despite config.rs's
-# quant filter allowing it through, it panics codegen today
-# (`UnsupportedWeight`, "non-affine int4/ggml weight not yet lowered on the
-# SDSC/wavefront path") — not ready to bundle in.
+# silently kill dense on every build.
 mlx = [
     "mlx-affine-b2-g64-attn4-router8-qembed",
     "mlx-affine-b2-g64-qembed",
@@ -78,16 +67,7 @@ mlx = [
 ]
 
 [dependencies]
-scratchy-core-model = { workspace = true }
 scratchy-tensors = { workspace = true }
 anyhow = { workspace = true }
 half = { workspace = true }
 rayon = { workspace = true }
-byteorder = { workspace = true }
-serde_json = { workspace = true }
-tracing = { workspace = true }
-tokenizers = { workspace = true }
-inventory = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }

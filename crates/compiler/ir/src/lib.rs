@@ -54,8 +54,8 @@ pub mod model_facts;
 /// `scratchy-forward-compiler-macro::codegen::emit_weight_accessors_impl`.
 ///
 /// Sibling methods cover every weight kind: `rms_norm_at`,
-/// `embedding_at`, `linear_at`, `layer_norm_at`, `marlin_at`,
-/// `bnb4_at`, `fp8_at`, the four MoE getters, and `cos_sin_at`.
+/// `embedding_at`, `linear_at`, `layer_norm_at`,
+/// `fp8_at`, the MoE getters, and `cos_sin_at`.
 /// Default bodies all `unreachable!()` so per-arch impls only
 /// override the methods their generated tape actually exercises.
 /// Each method matches on `(bucket, op_idx, slot)` to resolve the
@@ -108,24 +108,6 @@ pub trait WeightAccessors {
     ) -> &::scratchy_layers::LayerNorm {
         unreachable!("layer_norm_at not implemented for this arch")
     }
-    fn marlin_at(
-        &self,
-        _bucket: u32,
-        _op_idx: u32,
-        _slot: u32,
-        _layer: u32,
-    ) -> &::scratchy_layers::MarlinLinear {
-        unreachable!("marlin_at not implemented for this arch")
-    }
-    fn bnb4_at(
-        &self,
-        _bucket: u32,
-        _op_idx: u32,
-        _slot: u32,
-        _layer: u32,
-    ) -> &::scratchy_layers::Bnb4bitLinear {
-        unreachable!("bnb4_at not implemented for this arch")
-    }
     fn fp8_at(
         &self,
         _bucket: u32,
@@ -161,15 +143,6 @@ pub trait WeightAccessors {
         _layer: u32,
     ) -> &::scratchy_layers::layers_moe::DeepSeekV2Fp8BlockMoELayer {
         unreachable!("deepseek_moe_fp8_at not implemented for this arch")
-    }
-    fn deepseek_moe_ggml_at(
-        &self,
-        _bucket: u32,
-        _op_idx: u32,
-        _slot: u32,
-        _layer: u32,
-    ) -> &::scratchy_layers::layers_moe::DeepSeekV2GgmlMoELayer {
-        unreachable!("deepseek_moe_ggml_at not implemented for this arch")
     }
     fn fused_moe_at(
         &self,
@@ -600,7 +573,6 @@ pub enum Instruction {
     GateScale(u32, u32, u32, u32),
     DeepSeekMoe(u32, u32, u32),
     DeepSeekMoeFp8Block(u32, u32, u32),
-    DeepSeekMoeGgml(u32, u32, u32),
     /// Mixtral-style BF16 fused MoE (no shared expert). Top-k routing
     /// via softmax; experts are stacked `[E, 2*inter, hidden]` /
     /// `[E, hidden, inter]` and dispatched through the fused-MoE GEMM.
@@ -671,21 +643,6 @@ pub enum Instruction {
     CutlassFusedGateUpGeluMul(u32, u32, u32, u32, u32, u32, u32, u32),
     CutlassFusedQkvRopeCache(u32, u32, u32, bool, u32, u32, u32, u32, u32),
     CutlassFusedQkvRopePrefill(u32, u32, u32, u32, u32, bool, u32, u32, u32, u32, u32),
-    MarlinGemm(u32, u32, u32),
-    MarlinFusedGateUpSiluMul(u32, u32, u32),
-    MarlinFusedGateUpGeluMul(u32, u32, u32),
-    MarlinFusedQkvRopeCache(u32, u32, u32),
-    MarlinFusedQkvRopePrefill(u32, u32, u32, u32, u32),
-    Bnb4Gemm(u32, u32, u32),
-    Bnb4FusedGateUpSiluMul(u32, u32, u32),
-    Bnb4FusedGateUpGeluMul(u32, u32, u32),
-    Bnb4FusedQkvRopeCache(u32, u32, u32),
-    Bnb4FusedQkvRopePrefill(u32, u32, u32, u32, u32),
-    GgmlGemm(u32, u32, u32),
-    GgmlFusedGateUpSiluMul(u32, u32, u32),
-    GgmlFusedGateUpGeluMul(u32, u32, u32),
-    GgmlFusedQkvRopeCache(u32, u32, u32, bool),
-    GgmlFusedQkvRopePrefill(u32, u32, u32, u32, u32),
     Fp8Gemm(u32, u32, u32),
     Fp8FusedGemmBias(u32, u32, u32),
     Fp8FusedGateUpSiluMul(u32, u32, u32),
@@ -710,20 +667,6 @@ pub enum Instruction {
     /// M ≥ limit → qmm_t (prefill-matmul, SplitK heuristic deferred
     /// to C3).
     AffineQmm(u32, u32, u32, u32, u32, u32, u32, u32),
-    /// NVIDIA ModelOpt NVFP4 int4 matmul (transpose=true).
-    /// Identical shape and dispatch to `AffineQmm` — the only difference
-    /// is the in-shader weight decode (E2M1 LUT, no per-group bias). The
-    /// `LinearLayer` resolved through `WeightAccessors::linear_at` must be
-    /// `Nvfp4`; the worker reads the quant accessors (packed E2M1
-    /// weight, folded per-group scales, optional fp linear bias) through
-    /// the `WeightTensor::Nvfp4*` arms.
-    ///
-    /// Tuple fields: `(in_slot, out_slot, layer, n, k, group_size, bits,
-    /// vector_limit)` — `group_size` is 16, `bits` is 4. `vector_limit` is
-    /// the matvec/matmul boundary baked at codegen time (same source as
-    /// `AffineQmm`). M < limit → nvfp4_qmv (decode); M ≥ limit →
-    /// nvfp4_qmm_t (prefill).
-    Nvfp4Qmm(u32, u32, u32, u32, u32, u32, u32, u32),
     /// Compiler-synthesized pre-attention chunk megakernel.
     /// Combines (Add → RmsNorm → 3×AffineQmv → RoPE → paged KV-cache
     /// write) into one dispatch. The kernel itself is generated at

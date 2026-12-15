@@ -43,7 +43,6 @@ pub async fn run_batch(args: BatchArgs) -> Result<()> {
         enable_prefix_caching: !args.no_prefix_caching,
         #[cfg(feature = "fetch")]
         hub: scratchy_serving_api::init::Hub::with_token(args.hf_token),
-        gguf_file: args.gguf_file,
         ..VllmConfig::default()
     };
 

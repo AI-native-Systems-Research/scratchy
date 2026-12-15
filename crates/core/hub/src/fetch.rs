@@ -13,8 +13,7 @@ use scratchy_core_model::weight::{SafeTensorsIndex, unindexed_shards};
 
 use crate::bar::{Bar, Bars};
 use crate::{
-    CONFIG, DownloadError, DownloadObserver, Gguf, GgufChoice, Hub, SHARD_INDEX, SINGLE_FILE,
-    choose_gguf, complete, gguf_choice, sidecar,
+    CONFIG, DownloadError, DownloadObserver, Hub, SHARD_INDEX, SINGLE_FILE, complete, sidecar,
 };
 
 /// Attempts per file before giving up, including the first.
@@ -49,15 +48,15 @@ impl Hub {
         }
     }
 
-    /// Fetch `repo_id` into the Hub cache, and return where it landed: the
-    /// snapshot directory for safetensors weights, or the `.gguf` itself.
+    /// Fetch `repo_id` into the Hub cache, and return the snapshot directory
+    /// it landed in.
     ///
     /// Cache-first throughout. A model whose every weight file is already on
     /// disk is answered without touching the network, and an interrupted one
     /// resumes. Weights report their progress — to `observer` when a caller owns
     /// the terminal, as stderr bars otherwise; config and tokenizer files are
     /// too small to report at all.
-    pub fn resolve(&self, repo_id: &str, gguf: Gguf<'_>) -> Result<PathBuf, DownloadError> {
+    pub fn resolve(&self, repo_id: &str) -> Result<PathBuf, DownloadError> {
         let client = hfdl::Client::builder()
             .retries(RETRIES)
             .token(self.token.clone())
@@ -65,9 +64,7 @@ impl Hub {
         let repo = client.model(repo_id);
         let display = Display::new(self.observer.clone());
 
-        if let Gguf::Auto = gguf
-            && let Some(dir) = fully_cached(&repo)
-        {
+        if let Some(dir) = fully_cached(&repo) {
             // Backfills the template for caches pulled before it was part of the
             // download set. One network fetch, ever: after it the cache holds the
             // file or the Hub's 404 for it, and most repos have no such file.
@@ -76,15 +73,6 @@ impl Hub {
         }
 
         info!("Downloading model from HuggingFace Hub: {repo_id}");
-
-        if let Some(file) = gguf_to_fetch(&repo, repo_id, gguf) {
-            info!("Downloading GGUF file: {file}");
-            let path = repo
-                .download(&file, &mut display.sink(&file))
-                .map_err(failed(repo_id, &file))?;
-            fetch_tokenizer(&repo);
-            return Ok(path);
-        }
 
         let config = repo.get(CONFIG).map_err(failed(repo_id, CONFIG))?;
         let dir = config
@@ -177,14 +165,6 @@ fn fully_cached(repo: &hfdl::Repo<'_>) -> Option<PathBuf> {
         dir.display()
     );
     Some(dir)
-}
-
-fn gguf_to_fetch(repo: &hfdl::Repo<'_>, repo_id: &str, gguf: Gguf<'_>) -> Option<String> {
-    match gguf_choice(repo_id, gguf) {
-        GgufChoice::Safetensors => None,
-        GgufChoice::File(file) => Some(file.to_string()),
-        GgufChoice::Pick(wanted) => choose_gguf(repo.files().ok()?, wanted),
-    }
 }
 
 /// Best effort: a model still loads without them.

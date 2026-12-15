@@ -148,53 +148,6 @@ impl TestModels {
     // Float16 variants for non-quantized testing
     pub const SMOLLM_135M_F16: &str = "mlx-community/SmolLM2-135M-Instruct";
 
-    // -----------------------------------------------------------------------
-    // GPTQ / AWQ / BNB quantized models
-    // -----------------------------------------------------------------------
-
-    // GPTQ quantized models (CPU, not MLX)
-    pub const QWEN2_0_5B_GPTQ_INT4: &str = "Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4";
-
-    // AWQ quantized models (CPU, not MLX)
-    pub const QWEN2_0_5B_AWQ: &str = "Qwen/Qwen2.5-0.5B-Instruct-AWQ";
-    // AWQ Llama-3.2-1B — exercises scratchy-forward-compiler's MarlinGemm +
-    // MarlinFusedQkvRope* + MarlinFusedGateUpSiluMul impls. The repo's
-    // `quantization_config` matches the `llama-3.2-1b` + `awq-gemm`
-    // overlay variant synthesized from `crates/models/arch/configs/llama/`.
-    pub const LLAMA_3_2_1B_AWQ: &str = "AMead10/Llama-3.2-1B-Instruct-AWQ";
-
-    // Gemma2 GPTQ quantized models (ungated)
-    pub const GEMMA2_2B_GPTQ_INT4: &str = "qilowoq/gemma-2-2B-it-4Bit-GPTQ";
-    // Gemma2 AWQ — dolphin fine-tune (instruct-formatted) of gemma-2-2b.
-    // solidrust's repo materializes both `embed_tokens.weight` and
-    // `lm_head.weight` explicitly, unlike RichardErkhov's
-    // `google_-_gemma-2-2b-it-awq` which ships only `lm_head.weight`
-    // and trips the fingerprint's `embed_tokens.weight` gate. Covers
-    // the AWQ × Gemma2 cell (alt sliding/full attention + softcap +
-    // GELU MLP) that parity.csv lists as supported but had no e2e
-    // coverage before.
-    pub const GEMMA2_2B_AWQ: &str = "solidrust/dolphin-2.9.4-gemma2-2b-AWQ";
-
-    // GPTQ with desc_act (activation ordering) — tests g_idx sort + perm pipeline
-    pub const TINYLLAMA_1B_GPTQ_DESC_ACT: &str = "TheBloke/TinyLlama-1.1B-Chat-v0.3-GPTQ";
-    // Compressed-tensors INT4 — Neural Magic / RedHatAI pack-quantized
-    // layout. Same uint4b8 bits as GPTQ; loader sniffs `.weight_packed`
-    // + `.weight_scale` and transposes before the shared Marlin repack.
-    pub const TINYLLAMA_1B_W4A16_CT: &str = "nm-testing/TinyLlama-1.1B-Chat-v1.0-W4A16-e2e";
-
-    // BitsAndBytes quantized models (MLX dequant-at-load or CPU)
-    pub const LLAMA_3_2_1B_BNB_4BIT: &str = "unsloth/Llama-3.2-1B-Instruct-bnb-4bit";
-    pub const TINYLLAMA_1B_BNB_8BIT: &str = "Jiqing/TinyLlama-1.1B-Chat-v1.0-bnb-8bit";
-    // BNB NF4 (4-bit, double-quant) — exercises scratchy-forward-compiler's
-    // Bnb4bitLinear::load{,_concat} + Bnb4GemmImpl / fused gate-up
-    // silu / fused QKV-rope path on Qwen3 (QK-norm variant). Unsloth
-    // repo matches parity.csv's verified BNB4 checkpoint.
-    pub const QWEN3_0_6B_BNB_4BIT: &str = "unsloth/Qwen3-0.6B-bnb-4bit";
-    pub const QWEN2_0_5B_BNB_4BIT: &str = "unsloth/Qwen2.5-0.5B-Instruct-bnb-4bit";
-    pub const GEMMA2_2B_W4A16_CT: &str = "RedHatAI/gemma-2-2b-it-quantized.w4a16";
-    pub const GRANITE_3_1_2B_GPTQ: &str = "sroecker/granite-3.1-2b-instruct-gptq";
-    pub const GRANITE_3_2B_BNB_4BIT: &str = "unsloth/granite-3.2-2b-instruct-bnb-4bit";
-
     // Granite (IBM) — MLX 4-bit quantized
     pub const GRANITE_3_3_2B_4BIT: &str = "mlx-community/granite-3.3-2b-instruct-4bit";
     // Multimodal (vision-language) models

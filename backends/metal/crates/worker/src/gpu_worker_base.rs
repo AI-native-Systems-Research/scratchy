@@ -9,12 +9,8 @@
 //! while delegating model-specific execution to `GPUModelRunner`.
 
 // ---------------------------------------------------------------------------
-// Model path resolution lives on `worker_factory::resolve_model_path` —
-// this module previously held a copy that diverged. Both copies have
-// been consolidated onto the worker_factory version (the one with
-// parallel shard download + GGUF auto-detect + HF-Cache short-circuit).
-// `scratchy-serving-api` and the worker `load_model` bodies all call into the
-// canonical version directly.
+// Model path resolution is `worker_factory::resolve_model_path`; `scratchy-serving-api`
+// and the worker `load_model` bodies all call it directly.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------

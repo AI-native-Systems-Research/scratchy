@@ -95,8 +95,8 @@ libc = { workspace = true }
 # Neutral leaf crate (NOT a `targets/` crate) — holds the shared `GpuWeights`
 # container the spyre `__gpu` facade re-exports for the macro's load path.
 scratchy-layers = { path = "../../../../crates/layers" }
-# Neutral leaf — the affine/nvfp4 quant layer TYPES the macro's `Weights` struct
-# names (`AffineQuantEmbedding`, `AffineQuantLinear`, `Nvfp4Linear`).
+# Neutral leaf — the affine quant layer TYPES the macro's `Weights` struct
+# names (`AffineQuantEmbedding`, `AffineQuantLinear`).
 scratchy-quantizations = { path = "../../../../crates/models/quantization" }
 # The serving step's own memory laws — `blocks_within` and
 # `DEFAULT_GPU_MEMORY_UTILIZATION`, the pool-pages budget's inputs (`pool_pages`).

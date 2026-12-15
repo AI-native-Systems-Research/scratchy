@@ -98,9 +98,9 @@ to serve speculative-decoding draft chains efficiently.)
 
 Quantization presets are JSON fragments that deep-merge onto a dense base config
 and cross-multiply with every model size. Supported presets live in
-`crates/models/quantization/presets/` and include AWQ, GPTQ (sym / desc_act),
-BitsAndBytes NF4, and FP8 (block / dynamic / static per-tensor), plus
-Metal-side affine 4-bit and NVFP4.
+`crates/models/quantization/presets/` and are FP8 (block / dynamic per-channel /
+dynamic and static per-tensor) and MLX (affine at 2/3/4/8 bits, and OptiQ's
+mixed MXFP4 + affine recipes).
 
 ## Multimodal
 

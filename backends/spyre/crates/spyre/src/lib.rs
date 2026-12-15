@@ -151,6 +151,5 @@ pub use loaders::{
     load_layered_layer_norm_vision, load_layered_linear_affine_dequant_as_dense,
     load_layered_linear_affine_dequant_concat_as_dense, load_layered_linear_affine_quant,
     load_layered_linear_dense, load_layered_linear_dense_concat_packed,
-    load_layered_linear_dense_vision, load_layered_linear_nvfp4_quant,
-    load_layered_linear_nvfp4_quant_concat, load_layered_rms_norm, load_layered_rms_norm_vision,
+    load_layered_linear_dense_vision, load_layered_rms_norm, load_layered_rms_norm_vision,
 };

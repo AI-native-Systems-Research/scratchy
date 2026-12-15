@@ -344,7 +344,7 @@ pub fn emit_per_variant(
             }
             // Patch-embed conv weight ships as 4D (SigLIP) or 5D
             // (Qwen) on disk; flatten dims after `leading_dim` into
-            // one row so the macro's `LinearLayer::load_dense_or_ggml`
+            // one row so the macro's `LinearLayer::load_dense`
             // reads a dense 2D `[d_lead, prod_rest]` (no shape-
             // override entry point on the loader). No-op if the
             // tensor is already 2D.
@@ -411,7 +411,6 @@ pub fn emit_per_variant(
             ::scratchy_forward_compiler::ScratchyMmRegistration {
                 arch_name: #arch_name_lit,
                 hf_arches: &[#(#hf_arch_lits),*],
-                gguf_archs: &[],
                 tp_world_size: 1,
                 try_load_mm: __try_load_mm_erased,
                 mm_metadata: #processor,

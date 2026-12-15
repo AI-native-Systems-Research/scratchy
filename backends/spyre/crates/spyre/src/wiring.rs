@@ -56,9 +56,9 @@ pub type BakedSinTable = SinTable<&'static [RotSign]>;
 /// That accessor exists for CUTLASS, which only takes dense bf16. Spyre stages
 /// BYTES and retiles them for the PT array, so a quantized weight is not a
 /// special case here — it is the point (fp8 W8A8 is the bandwidth win). A
-/// `Result` rather than a panic because a variant with no single backing
-/// tensor (a GGML concat of several) is a real "this model cannot be staged"
-/// answer, not a bug to abort on.
+/// `Result` rather than a panic because a variant this stager does not stage
+/// (fp8-block, MLX-affine) is a real "this model cannot be staged" answer, not a
+/// bug to abort on.
 pub fn linear_weight(l: &scratchy_layers::layers::LinearLayer) -> anyhow::Result<GpuTensor> {
     use scratchy_layers::layers::LinearLayer as L;
     Ok(match l {
