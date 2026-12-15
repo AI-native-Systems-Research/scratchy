@@ -449,9 +449,6 @@ pub enum KernelId {
     /// Row gather by a runtime u32 index buffer (`embedding_gather.metal`)
     /// — Qwen2.5-VL window permutation / inverse.
     EmbeddingGather,
-    /// 2-D non-overlapping average pool (`avg_pool_2d.metal`) — the
-    /// Gemma3-MM SigLIP→text projector's k×k spatial collapse.
-    AvgPool2d,
     /// Standalone tanh-approx GELU (Qwen3.5-VL ViT MLP / merger MLP).
     /// Maps to `gelu_tanh_{f16,bf16}` (and the erf / quick flavours) in
     /// `activation.metal`. Bindings: `(out @ 0, in @ 1)`, `GeluConstants` baked.
@@ -612,7 +609,6 @@ impl KernelId {
             | Self::VisionRope
             | Self::VisionVarlenAttn
             | Self::EmbeddingGather
-            | Self::AvgPool2d
             | Self::VisionGelu
             | Self::LoadRows
             | Self::ConcatRows
@@ -2725,7 +2721,6 @@ impl RowTile {
     /// step's rows (`None`: a kernel this table does not tile, whose logits the buffer holds for
     /// the bucket's every row).
     pub const fn of(kernel: KernelId) -> Option<Self> {
-        const _: () = assert!(crate::quantized::W4A8_TILE_ROWS == 32);
         match kernel {
             KernelId::AffineQmmT | KernelId::AffineQmmW4a8 | KernelId::AffineQmmW8a8 => {
                 Some(Self::Rows32)

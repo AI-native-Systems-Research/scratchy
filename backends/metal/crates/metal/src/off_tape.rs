@@ -22,9 +22,9 @@ use crate::tape::ids::{
     AffineBits, AffineGroupSize, BitsetWords, BlockSize, KDimI32, LogitsWidth, MDimI32, NDimI32,
 };
 use crate::tape::kernel_constants::{
-    AffineCodes, AffineQmvConstants, AffineQmvWideConstants, ArgmaxConstants,
+    AffineCodes, AffineQmvConstants, AffineQmvWideConstants, ArgmaxConstants, ArgmaxSplitConstants,
     ChainAdvanceConstants, DraftAcceptConstants, GrammarMaskConstants, LogprobsConstants,
-    MtpChainConstants, TargetSamplingConstants,
+    MtpChainConstants, SelectRowsConstants, TargetSamplingConstants,
 };
 use crate::tape::lowered::{BakedKernel, MetalDtype};
 use crate::tape::quantized::{
@@ -88,10 +88,11 @@ impl VocabSuffix {
             argmax: PipelineKey::new(
                 "argmax",
                 argmax_split,
-                vec![
-                    ConstantValue::uint(0, self.prefix),
-                    ConstantValue::uint(1, self.rows),
-                ],
+                ArgmaxSplitConstants {
+                    prefix: LogitsWidth(self.prefix),
+                    suffix: LogitsWidth(self.rows),
+                }
+                .into(),
             ),
         }
     }
@@ -270,7 +271,9 @@ impl OffTape<PipelineKey, Vec<PipelineKey>> {
                 ChainAdvanceConstants { block_size }.into(),
             ),
             mtp_chain: head.map(|c| PipelineKey::new("mtp_chain", "mtp_chain", c.into())),
-            select_rows: drafts.then(|| PipelineKey::new("select_rows", "select_rows", Vec::new())),
+            select_rows: drafts.then(|| {
+                PipelineKey::new("select_rows", "select_rows", SelectRowsConstants.into())
+            }),
             vocab_suffix,
             dflash2_accept: accept
                 .map(|c| PipelineKey::new("dflash2_accept", "dflash2_accept", c.into())),

@@ -34,13 +34,18 @@ pub type ComputePipelineState = Retained<ProtocolObject<dyn MTLComputePipelineSt
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 type ArgumentTable = Retained<ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>>;
 
-/// Threads per threadgroup — MUST equal `SAMPLING_BLOCK_SIZE` in
-/// `shaders/sampling.metal` (the kernels stride the vocab axis by exactly this
-/// and size their `warp_buf` for `SAMPLING_BLOCK_SIZE / 32` warps).
+/// Threads per threadgroup: the kernels take it compiled in, as `SAMPLING_BLOCK_SIZE`
+/// (`SamplerConstants`, slot 2). They stride the vocab axis by exactly this and size their
+/// `warp_buf` for `SAMPLING_BLOCK_SIZE / WARP_SIZE` warps.
 pub const SAMPLER_TG_SIZE: usize = 256;
 
-/// Simdgroup width the block reductions assume — MUST equal `WARP_SIZE` in
-/// `shaders/sampling.metal`. The reductions derive `simdgroup = tid / 32`,
+/// The candidates a row's descent keeps at most, and the cap of a row whose `top_k` is 0: the
+/// kernels take it compiled in, as `MAX_CANDIDATES` (`SamplerConstants`, slot 3). A slice stages
+/// `4 * SAMPLER_MAX_CANDIDATES` words.
+pub const SAMPLER_MAX_CANDIDATES: usize = 1024;
+
+/// Simdgroup width the block reductions assume: the kernels take it compiled in, as `WARP_SIZE`
+/// (`SamplerConstants`, slot 4). The reductions derive `simdgroup = tid / 32`,
 /// `lane = tid % 32`, shuffle across 32 lanes, and size `warp_buf` for
 /// `SAMPLER_TG_SIZE / 32` slots. Every shipping Apple GPU is 32-wide, but the
 /// width is a device property (not a compile-time constant), so
@@ -317,9 +322,9 @@ pub fn gather_gpu_sample_params<'h>(
 #[cfg(feature = "sampler-telemetry")]
 const SAMPLER_TELEM_K: u32 = 8;
 
-/// `row_state` word count per row — MUST equal `ROW_STATE_LEN` in
-/// `shaders/sampling.metal`.
-const ROW_STATE_LEN: usize = 16;
+/// `row_state` word count per row: the kernels take it compiled in, as `ROW_STATE_LEN`
+/// (`SamplerConstants`, slot 5).
+pub const ROW_STATE_LEN: usize = 16;
 /// The `row_state` word holding a row's uniform draw.
 const UNIFORM_WORD: usize = 6;
 
@@ -439,6 +444,16 @@ impl SliceTarget {
     }
 }
 
+/// Why the device could not allocate the sampler's arena: an operational failure (out of memory),
+/// never a law of its sizes.
+#[derive(Debug)]
+pub enum SamplerArenaError {
+    /// `newBufferWithLength` returned nil for the named buffer.
+    Buffer { what: &'static str, bytes: usize },
+    /// The device refused a stage's argument table of `bindings` buffers.
+    ArgumentTable { bindings: usize },
+}
+
 impl SamplerArena {
     /// The arena's per-row byte cost — the term of `new`'s allocation that is
     /// LINEAR in `max_rows`. The worker counts this BEFORE resolving an unset
@@ -454,14 +469,14 @@ impl SamplerArena {
         // `mk(n * vocab * 4, "scratch")` + penalty counts (the same) +
         // row_idx/reps/freqs/press (4·n) + out_ids + prompt_ids (2·n·h) +
         // row_state (16·n) + hist.
-        n * (2 * vocab as usize * 4 + 4 * 3 + 2 * h * 4 + 16 * 4 + DESCENT_HIST_LEN * 4)
+        n * (2 * vocab as usize * 4 + 4 * 3 + 2 * h * 4 + ROW_STATE_LEN * 4 + DESCENT_HIST_LEN * 4)
             // The sliced buffers scale with `sliced_max(nrows)` — the slice
             // target while rows are interior, `nrows` once they alone fill
             // the machine. Their per-row slope at small `n` is the slice
             // target; count it so a width near the slice boundary cannot
             // out-run the estimate. (partials 3 + counts 4 words + staging
             // 4 KiB, all × 4 B per slice.)
-            + (3 * 4 + 4 * 4 + 4 * 1024 * 4)
+            + (3 * 4 + 4 * 4 + 4 * SAMPLER_MAX_CANDIDATES * 4)
     }
 
     /// Allocate + bind everything the sampler pipeline needs, once. Sizes are
@@ -471,14 +486,15 @@ impl SamplerArena {
     /// pinned into the worker's persistent residency set (the one the pool
     /// commits once), so every forward command buffer sees them resident.
     /// Returned behind an `Arc`: the per-step [`PendingSampler`] handle holds a
-    /// refcount so it can move freely into the forward followup.
+    /// refcount so it can move freely into the forward followup. A device that
+    /// cannot allocate a buffer or table answers [`SamplerArenaError`].
     pub fn new(
         device: &Device,
         residency: &MetalResidencySet,
         max_rows: u32,
         kernels: &SamplerKernels,
         max_hist: u32,
-    ) -> std::sync::Arc<Self> {
+    ) -> Result<std::sync::Arc<Self>, SamplerArenaError> {
         let max_rows = max_rows.max(1);
         let max_hist = max_hist.max(1);
         let (vocab, slicing) = (kernels.vocab.get(), kernels.slicing);
@@ -487,67 +503,63 @@ impl SamplerArena {
         let h = max_hist as usize;
 
         let mut pins: Vec<Pinned> = Vec::new();
-        let mut mk = |bytes: usize, what: &str| -> Buffer {
+        let mut mk = |bytes: usize, what: &'static str| -> Result<Buffer, SamplerArenaError> {
             let buf = device
                 .newBufferWithLength_options(
                     bytes.max(1),
                     objc2_metal::MTLResourceOptions::StorageModeShared,
                 )
-                .unwrap_or_else(|| {
-                    panic!(
-                        "sampler arena: newBufferWithLength returned nil ({what}, {bytes} bytes)"
-                    )
-                });
+                .ok_or(SamplerArenaError::Buffer { what, bytes })?;
             pins.push(residency.pin(buf.clone()));
             unsafe {
                 std::ptr::write_bytes(buf.contents().as_ptr() as *mut u8, 0, bytes.max(1));
             }
-            buf
+            Ok(buf)
         };
-        let scratch_f32 = mk(n * vocab as usize * 4, "scratch");
-        let row_idx_buf = mk(n * 4, "row_idx");
-        let out_ids_buf = mk(n * h * 4, "out_ids");
-        let prompt_ids_buf = mk(n * h * 4, "prompt_ids");
-        let reps_buf = mk(n * 4, "reps");
-        let freqs_buf = mk(n * 4, "freqs");
-        let press_buf = mk(n * 4, "press");
-        let row_state_buf = mk(n * ROW_STATE_LEN * 4, "row_state");
-        let partials_buf = mk(sliced_max * 3 * 4, "partials");
-        let hist_buf = mk(n * DESCENT_HIST_LEN * 4, "hist");
-        let penalty_counts_buf = mk(n * vocab as usize * 4, "penalty_counts");
-        let counts_buf = mk(sliced_max * 4 * 4, "counts");
-        let staging_buf = mk(sliced_max * 4 * 1024 * 4, "staging");
-        let consts_buf = mk(4 * 4, "consts");
+        let scratch_f32 = mk(n * vocab as usize * 4, "scratch")?;
+        let row_idx_buf = mk(n * 4, "row_idx")?;
+        let out_ids_buf = mk(n * h * 4, "out_ids")?;
+        let prompt_ids_buf = mk(n * h * 4, "prompt_ids")?;
+        let reps_buf = mk(n * 4, "reps")?;
+        let freqs_buf = mk(n * 4, "freqs")?;
+        let press_buf = mk(n * 4, "press")?;
+        let row_state_buf = mk(n * ROW_STATE_LEN * 4, "row_state")?;
+        let partials_buf = mk(sliced_max * 3 * 4, "partials")?;
+        let hist_buf = mk(n * DESCENT_HIST_LEN * 4, "hist")?;
+        let penalty_counts_buf = mk(n * vocab as usize * 4, "penalty_counts")?;
+        let counts_buf = mk(sliced_max * 4 * 4, "counts")?;
+        let staging_buf = mk(sliced_max * 4 * SAMPLER_MAX_CANDIDATES * 4, "staging")?;
+        let consts_buf = mk(4 * 4, "consts")?;
         #[cfg(feature = "sampler-telemetry")]
         let telem_k: u32 = SAMPLER_TELEM_K;
         #[cfg(feature = "sampler-telemetry")]
         let (topk_probs_buf, topk_indices_buf, stats_buf, telem_consts_buf) = {
             let k = telem_k as usize;
             (
-                mk(n * k * 4, "topk_probs"),
-                mk(n * k * 4, "topk_indices"),
-                mk(n * 2 * 4, "stats"),
-                mk(2 * 4, "telem_consts"),
+                mk(n * k * 4, "topk_probs")?,
+                mk(n * k * 4, "topk_indices")?,
+                mk(n * 2 * 4, "stats")?,
+                mk(2 * 4, "telem_consts")?,
             )
         };
 
         // Per-stage argument tables, each bound in full by `bind_stage_tables`.
-        let mk_table = |count: usize| -> ArgumentTable {
+        let mk_table = |bindings: usize| -> Result<ArgumentTable, SamplerArenaError> {
             let desc = objc2_metal::MTL4ArgumentTableDescriptor::new();
-            desc.setMaxBufferBindCount(count);
+            desc.setMaxBufferBindCount(bindings);
             device
                 .newArgumentTableWithDescriptor_error(&desc)
-                .expect("sampler arg table alloc")
+                .map_err(|_| SamplerArenaError::ArgumentTable { bindings })
         };
-        let softmax_reduce_at = mk_table(13);
-        let softmax_materialize_at = mk_table(5);
-        let descent_at = mk_table(4);
-        let count_compact_at = mk_table(6);
+        let softmax_reduce_at = mk_table(13)?;
+        let softmax_materialize_at = mk_table(5)?;
+        let descent_at = mk_table(4)?;
+        let count_compact_at = mk_table(6)?;
         let finalize_at = mk_table(if cfg!(feature = "sampler-telemetry") {
             12
         } else {
             7
-        });
+        })?;
 
         let arena = std::sync::Arc::new(Self {
             max_rows,
@@ -585,7 +597,7 @@ impl SamplerArena {
             finalize_at,
         });
         arena.bind_stage_tables(device);
-        arena
+        Ok(arena)
     }
 
     /// Bind every stage's buffers into its argument table, in its kernel's
@@ -717,13 +729,13 @@ impl SamplerArena {
             s[4] = params.top_ps[r].to_bits();
             s[5] = params.min_ps[r].to_bits();
             s[UNIFORM_WORD] = params.uniforms[r].to_bits();
-            // cap = effective k; top_k == 0 → MAX_CANDIDATES (the shader's
+            // cap = effective k; top_k == 0 → SAMPLER_MAX_CANDIDATES (the shader's
             // `effective_k` fallback, computed host-side so the descent's
             // `pick` kernel never needs vocab).
             let k = if params.top_ks[r] > 0 {
                 (params.top_ks[r] as u32).min(self.vocab)
             } else {
-                1024u32.min(self.vocab)
+                (SAMPLER_MAX_CANDIDATES as u32).min(self.vocab)
             };
             s[8] = k;
         }
@@ -967,7 +979,8 @@ mod tests {
         let (pending, pins) = {
             let res = batch.residency();
             let max_hist = params.max_output_len.max(params.max_prompt_len).max(1);
-            let arena = SamplerArena::new(device, res, njobs, kernels, max_hist);
+            let arena = SamplerArena::new(device, res, njobs, kernels, max_hist)
+                .expect("the sampler arena");
             let pending = arena.prepare_step(params, njobs, None);
             (
                 pending,
@@ -1125,7 +1138,7 @@ mod tests {
     // an out-of-support token, or a robust case that mismatches, fails.
     // =======================================================================
 
-    const MAX_CANDIDATES: usize = 1024;
+    const MAX_CANDIDATES: usize = SAMPLER_MAX_CANDIDATES;
 
     /// Deterministic SplitMix64 -> reproducible pseudo-random cases.
     struct Rng(u64);
@@ -1540,7 +1553,8 @@ mod tests {
         let kernels = baked(device, vocab as usize, CastDtype::F32);
         let set = MetalResidencySet::new(device);
         let max_hist = params.max_output_len.max(params.max_prompt_len).max(1);
-        let arena = SamplerArena::new(device, &set, njobs, &kernels, max_hist);
+        let arena =
+            SamplerArena::new(device, &set, njobs, &kernels, max_hist).expect("the sampler arena");
         set.commit();
         reduce_step(device, &kernels, &arena, &set, params, logits, njobs)
     }
@@ -1810,7 +1824,8 @@ mod tests {
 
         let kernels = baked(&device, vocab, CastDtype::F32);
         let arena = |set: &MetalResidencySet| {
-            let arena = SamplerArena::new(&device, set, njobs, &kernels, 8);
+            let arena =
+                SamplerArena::new(&device, set, njobs, &kernels, 8).expect("the sampler arena");
             set.commit();
             arena
         };
@@ -1869,7 +1884,8 @@ mod tests {
         for njobs in [1u32, 8] {
             let n = njobs as usize;
             let set = MetalResidencySet::new(&device);
-            let arena = SamplerArena::new(&device, &set, njobs, &kernels, hist as u32);
+            let arena = SamplerArena::new(&device, &set, njobs, &kernels, hist as u32)
+                .expect("the sampler arena");
             set.commit();
             let nslices = arena.slicing.nslices(njobs) as usize;
             // The tokens: spread over the row, plus each slice's first and last id.
@@ -2057,7 +2073,8 @@ mod tests {
         let batch = Mtl4DispatchBatch::begin(device).expect("an MTL4 queue");
         let res = batch.residency();
         let max_hist = params.max_output_len.max(params.max_prompt_len).max(1);
-        let arena = SamplerArena::new(device, res, n as u32, kernels, max_hist);
+        let arena =
+            SamplerArena::new(device, res, n as u32, kernels, max_hist).expect("the sampler arena");
         let pending = arena.prepare_step(params, n as u32, None);
         let pins = [res.pin(logits_buf.clone()), res.pin(tokens.clone())];
         pending.encode_into(batch.encoder(), logits_buf.gpuAddress(), &tokens, kernels);

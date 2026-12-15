@@ -38,9 +38,9 @@
 // checkpoints and two record areas of `k + 1` rows — and the step code's start, drafts, record
 // area and lane. A sequence's rows are at most GDN_VER_ROWS (the bucket's, at most 8).
 //
-// Baked constants: 0-4 the scan's (num_k_heads, num_v_heads, head_k, head_v, scale), 5 the conv
-// kernel width, 6 the norm's eps, 7 the rows a sequence (GDN_VER_ROWS), 8 the model's drafts
-// (`SPEC_DRAFTS`, the lanes' layout; 0: the lanes, buffers 14 and 15, unread).
+// Baked constants: 0-6 `gdn_fused.h`'s — 0-4 the scan's (num_k_heads, num_v_heads, head_k, head_v,
+// scale), 5 the conv kernel width, 6 the norm's eps —, 7 the rows a sequence (GDN_VER_ROWS), 8 the
+// model's drafts (`SPEC_DRAFTS`, the lanes' layout; 0: the lanes, buffers 14 and 15, unread).
 // Dispatch: grid (1, num_k_heads * R, num_seqs) — R = num_v_heads / num_k_heads value heads a
 // key head serves, one threadgroup each — threads (1024, 1, 1); then `gdn_verify_qk_state`, grid
 // (1, num_k_heads, num_seqs), threads (1024, 1, 1), its bindings the same.
@@ -51,34 +51,15 @@
 
 using namespace metal;
 
-SCRATCHY_CONSTANT(uint, GDN_VER_NUM_K_HEADS, 0);
-SCRATCHY_CONSTANT(uint, GDN_VER_NUM_V_HEADS, 1);
-SCRATCHY_CONSTANT(uint, GDN_VER_HEAD_K, 2);
-SCRATCHY_CONSTANT(uint, GDN_VER_HEAD_V, 3);
-SCRATCHY_CONSTANT(float, GDN_VER_SCALE, 4);
-SCRATCHY_CONSTANT(uint, GDN_VER_CONV_KERNEL, 5);
-SCRATCHY_CONSTANT(float, GDN_VER_EPS, 6);
+#include "gdn_fused.h"
+
 SCRATCHY_CONSTANT(uint, GDN_VER_ROWS, 7);
 SCRATCHY_CONSTANT(uint, GDN_VER_DRAFTS, 8);
 
-constant constexpr uint H = GDN_VER_NUM_K_HEADS;
-constant constexpr uint HV = GDN_VER_NUM_V_HEADS;
-constant constexpr uint K = GDN_VER_HEAD_K;
-constant constexpr uint Vd = GDN_VER_HEAD_V;
 constant constexpr uint ROWS = GDN_VER_ROWS;
-// Value heads a key head serves; a threadgroup serves one of them.
-constant constexpr uint R = HV / H;
-constant constexpr uint KEY_DIM = H * K;
-constant constexpr uint VALUE_DIM = HV * Vd;
-constant constexpr uint CONV_DIM = 2u * KEY_DIM + VALUE_DIM;
-// A threadgroup's conv channels: the head's q and k, and its value head's v.
+// A threadgroup's conv channels: the head's q and k, and its value head's v (a threadgroup serves
+// one of the R value heads its key head serves).
 constant constexpr uint CHANNELS = 2u * K + Vd;
-constant constexpr uint THREADS = 1024u;
-constant constexpr uint SIMDGROUPS = THREADS / 32u;
-constant constexpr uint NPT = K / 32u;
-constant constexpr uint STATE_LEN = GDN_VER_CONV_KERNEL - 1u;
-// A slot's ssm elements, as the scan lays them out.
-constant constexpr uint SSM_SLOT_LEN = HV * Vd * K;
 // A lane's record row (the conv row, then each value head's g and beta) and record area.
 constant constexpr uint REC_LEN = CONV_DIM + 2u * HV;
 constant constexpr uint AREA_LEN = (GDN_VER_DRAFTS + 1u) * REC_LEN;
@@ -86,18 +67,14 @@ constant constexpr uint AREA_LEN = (GDN_VER_DRAFTS + 1u) * REC_LEN;
 constant constexpr uint REPLAY_MAX = GDN_VER_DRAFTS + 1u;
 // The value head this threadgroup serves (fixed): its value dims and gates.
 constant constexpr uint RV = Vd;
-// Value dims a simdgroup scans, and how many it holds the state rows of at once.
+// Value dims a simdgroup scans.
 constant constexpr uint DIMS = RV / SIMDGROUPS;
-constant constexpr uint BATCH = 4u;
 
-static_assert(K % 32u == 0u && K / 32u > 0u, "lanes split head_k");
-static_assert(HV % H == 0u, "a key head serves whole value heads");
 static_assert(CHANNELS <= THREADS, "a thread a conv channel");
 static_assert(RV % SIMDGROUPS == 0u && DIMS % BATCH == 0u, "simdgroups share the value dims evenly");
 static_assert(Vd == 128u, "a value head's norm halves 128 dims into one simdgroup");
 static_assert(ROWS >= 1u && ROWS <= 8u && ROWS <= SIMDGROUPS, "a simdgroup a row's norm");
 static_assert(REPLAY_MAX <= 8u && ROWS + REPLAY_MAX <= SIMDGROUPS, "a simdgroup a row's k norm");
-static_assert(STATE_LEN < 8u, "the conv window lives in registers");
 // The rows' conv and outputs, their norms and gates: within a threadgroup's 32 KB.
 static_assert(ROWS * (CHANNELS + RV) * 4u + (2u * ROWS + REPLAY_MAX + 3u * ROWS) * 4u <= 32768u,
               "the rows' operands fit threadgroup memory");
@@ -223,7 +200,7 @@ template <typename T>
     const bool records = owns || i == 0u;
     float wlocal[8], window[8], seed[8];
     for (uint ki = 0; ki <= STATE_LEN; ki++) {
-      wlocal[ki] = float(conv_w[c * GDN_VER_CONV_KERNEL + ki]);
+      wlocal[ki] = float(conv_w[c * GDN_FUSED_CONV_KERNEL + ki]);
     }
     // This channel's window in slot `s`, and in the lane's checkpoint at row `r`.
     auto ring = [&](int s) { return conv_state + (uint(s) * CONV_DIM + c) * STATE_LEN; };
@@ -274,7 +251,7 @@ template <typename T>
     q_sq = simd_sum(q_sq);
     k_sq = simd_sum(k_sq);
     if (lane == 0u) {
-      q_inv[t] = rsqrt(q_sq + 1e-6f) * GDN_VER_SCALE;
+      q_inv[t] = rsqrt(q_sq + 1e-6f) * GDN_FUSED_SCALE;
       k_inv[t] = rsqrt(k_sq + 1e-6f);
     }
   } else if (simd_gid >= ROWS && simd_gid - ROWS < replayed) {
@@ -447,7 +424,7 @@ template <typename T>
   for (uint x = tid; x < rows * RV; x += THREADS) {
     const uint t = x / RV;
     const uint j = x % RV;
-    const float inv = rsqrt(ss[t] / float(Vd) + GDN_VER_EPS);
+    const float inv = rsqrt(ss[t] / float(Vd) + GDN_FUSED_EPS);
     const uint row = (t0 + t) * VALUE_DIM + i_hv * Vd + j;
     const float zi = float(z[row]);
     const float silu_z = zi / (1.0f + exp(-zi));
