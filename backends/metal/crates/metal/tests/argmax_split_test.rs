@@ -13,9 +13,9 @@ use scratchy_target_metal::detect_device;
 use scratchy_target_metal::mtl4_dispatch::{
     Mtl4DispatchBatch, read_slice, shared_slice, shared_zeroed,
 };
-use scratchy_target_metal::specialized_pipeline_cache::{
-    ConstantValue, PipelineKey, SpecializedPipelineCache,
-};
+use scratchy_target_metal::specialized_pipeline_cache::{PipelineKey, SpecializedPipelineCache};
+use scratchy_target_metal::tape::ids::LogitsWidth;
+use scratchy_target_metal::tape::kernel_constants::{ArgmaxConstants, ArgmaxSplitConstants};
 
 /// The argmax's threadgroup (`ARGMAX_DEFAULT_TG_SIZE`).
 const THREADS: usize = scratchy_target_metal::argmax::ARGMAX_DEFAULT_TG_SIZE;
@@ -81,7 +81,10 @@ fn run(rows: &[Vec<f32>], prefix: Option<usize>) -> Option<Vec<u32>> {
             PipelineKey::new(
                 "argmax",
                 "argmax_bf16",
-                vec![ConstantValue::uint(0, width as u32)],
+                ArgmaxConstants {
+                    vocab: LogitsWidth(width as u32),
+                }
+                .into(),
             ),
             vec![segment(0, width)],
         ),
@@ -89,10 +92,11 @@ fn run(rows: &[Vec<f32>], prefix: Option<usize>) -> Option<Vec<u32>> {
             PipelineKey::new(
                 "argmax",
                 "argmax_split_bf16",
-                vec![
-                    ConstantValue::uint(0, p as u32),
-                    ConstantValue::uint(1, (width - p) as u32),
-                ],
+                ArgmaxSplitConstants {
+                    prefix: LogitsWidth(p as u32),
+                    suffix: LogitsWidth((width - p) as u32),
+                }
+                .into(),
             ),
             vec![segment(0, p), segment(p, width)],
         ),

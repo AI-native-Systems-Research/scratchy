@@ -574,7 +574,7 @@ async fn is_sleeping_endpoint(
 /// Returns current GPU memory usage (for testing sleep/wake).
 async fn gpu_memory_endpoint() -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     // Query the backend this binary links; one that can't report device memory yields zeros.
-    let (free, total) = scratchy_serving_worker::worker_factory::linked_factory()
+    let (free, total) = scratchy_serving_engine::worker_factory::linked_factory()
         .ok()
         .and_then(|f| f.device_memory_free_total())
         .unwrap_or((0, 0));

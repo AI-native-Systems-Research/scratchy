@@ -31,7 +31,6 @@ fn python_costume_emits_the_qwen3_tape() {
     let py_tokens = scratchy_forward_compiler_macro::compile_carrier(
         py_carrier,
         &configs_dir,
-        None,
         &Scope::stems(&[("qwen3", "qwen3-0.6b")]),
         &Metal,
     )

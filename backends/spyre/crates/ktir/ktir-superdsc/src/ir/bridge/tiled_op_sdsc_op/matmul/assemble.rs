@@ -267,20 +267,24 @@ pub fn assemble_matmul_off<T: crate::collective::Tp, O: crate::sdsc_abstract::Ki
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let a_off = a_off.into_raw_elems();
-    let w_off = w_off.into_raw_elems();
-    let o_off = o_off.into_raw_elems();
-
     // TYPED OPERANDS: the activation is RowBlocked, the weight/cache is a Kernel — a `cargo build` error
     // otherwise. The OUTPUT kind is generic (`O`): a projection/score/value output is RowBlocked, but a
     // cache-WRITE (cachewr, matmul-by-identity) outputs the K/V cache as a `Stk<KernelTag>` — so addressing
     // the cache as a non-Kernel does not type-check (the documented attention bug class). Handles carry
     // only `.name()` into `matmul_opspec_off`, so the emit is byte-identical.
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    let op = matmul_opspec_off::<Fp16>(
-        m, n, k, batch, form, a_name, w_name, o_name, a_off, w_off, o_off,
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    let op = opspec_off(
+        op_name,
+        OffShape {
+            m,
+            n,
+            k,
+            batch,
+            form,
+        },
+        OffOperand { h: a, at: a_off },
+        OffOperand { h: w, at: w_off },
+        OffOperand { h: o, at: o_off },
+    )?;
     assemble_from_opspec(op_name, op, sym_id_base, layout)
 }
 
@@ -325,21 +329,20 @@ pub fn assemble_matmul_windowed<T: crate::collective::Tp>(
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    let mut op = matmul_opspec_off::<Fp16>(
-        m,
-        n,
-        k,
-        MatY::of_batch(1),
-        SharedKernelBmmForm::batch_inner_proven(super::walk::MatmulWrapperSite::witness()),
-        a_name,
-        w_name,
-        o_name,
-        a_off.into_raw_elems(),
-        w_off.into_raw_elems(),
-        o_off.into_raw_elems(),
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    let w_name = w.name();
+    let mut op = opspec_off(
+        op_name,
+        OffShape {
+            m,
+            n,
+            k,
+            batch: MatY::of_batch(1),
+            form: SharedKernelBmmForm::batch_inner_proven(super::walk::MatmulWrapperSite::witness()),
+        },
+        OffOperand { h: a, at: a_off },
+        OffOperand { h: w, at: w_off },
+        OffOperand { h: o, at: o_off },
+    )?;
     // ⛔ THE KERNEL'S OWN `in` EXTENT, and a phys SMALLER than the swept k is a mis-declaration
     // (the same rule `matmul_opspec_batched_off` states): a window never covers more than its
     // allocation. Refused here rather than emitting a descriptor whose declared span exceeds the
@@ -436,28 +439,20 @@ pub fn assemble_matmul_off_phys_m<T: crate::collective::Tp, O: crate::sdsc_abstr
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let (a_off, w_off, o_off) = (
-        a_place.off().into_raw_elems(),
-        w_off.into_raw_elems(),
-        o_off.into_raw_elems(),
-    );
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    let op = super::opspec::matmul_opspec_off_operands_phys::<Fp16>(
-        m,
-        n,
-        k,
-        batch,
-        form,
-        a_name,
-        w_name,
-        o_name,
-        a_off,
-        w_off,
-        o_off,
-        <Fp16 as crate::superdsc_opspec::DataFormat>::DF,
-        Some(a_place.head_pitch()),
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    let op = opspec_off_phys_m(
+        op_name,
+        OffShape {
+            m,
+            n,
+            k,
+            batch,
+            form,
+        },
+        OffOperand { h: a, at: a_place },
+        OffOperand { h: w, at: w_off },
+        OffOperand { h: o, at: o_off },
+        None,
+    )?;
     assemble_from_opspec(op_name, op, sym_id_base, layout)
 }
 
@@ -563,6 +558,79 @@ pub fn assemble_matmul_rows<T: crate::collective::Tp>(
     )
     .map_err(crate::superdsc_error::SuperDscError)?;
     assemble_from_opspec(op_name, op, sym_id_base, layout)
+}
+
+/// The `[m, k] · [k, n]` an offset-addressed matmul computes: its extents, its batch and the
+/// bundle's shared-kernel bmm form.
+struct OffShape {
+    m: MatM,
+    n: MatN,
+    k: MatK,
+    batch: MatY,
+    form: SharedKernelBmmForm,
+}
+
+/// One operand of an offset-addressed matmul: its handle and where the op reads it — an element
+/// offset ([`crate::addr::DevOff`]) or the [`OperandPlacement`] of the law that placed it.
+struct OffOperand<'a, K: crate::sdsc_abstract::KindTag, At> {
+    h: &'a Stk<K>,
+    at: At,
+}
+
+/// The OpSpec of an offset-addressed matmul — each operand at its element offset, the `m`
+/// pitch the op's own. Every `assemble_matmul_off*` entry point builds its op here.
+fn opspec_off<O: crate::sdsc_abstract::KindTag>(
+    op_name: &str,
+    shape: OffShape,
+    a: OffOperand<'_, crate::sdsc_abstract::RowBlockedTag, crate::addr::DevOff>,
+    w: OffOperand<'_, crate::sdsc_abstract::KernelTag, crate::addr::DevOff>,
+    o: OffOperand<'_, O, crate::addr::DevOff>,
+) -> Result<crate::superdsc_opspec::OpSpec, crate::superdsc_error::SuperDscError> {
+    matmul_opspec_off::<Fp16>(
+        shape.m,
+        shape.n,
+        shape.k,
+        shape.batch,
+        shape.form,
+        a.h.name(),
+        w.h.name(),
+        o.h.name(),
+        a.at.into_raw_elems(),
+        w.at.into_raw_elems(),
+        o.at.into_raw_elems(),
+    )
+    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))
+}
+
+/// [`opspec_off`] with the activation placed by a law — its offset and its head pitch both
+/// read off one [`OperandPlacement`] — and the kernel optionally read through an index
+/// (`gather`; `None` is the ungathered op). Every `assemble_matmul_off_phys_m*` entry point
+/// builds its op here.
+fn opspec_off_phys_m<O: crate::sdsc_abstract::KindTag>(
+    op_name: &str,
+    shape: OffShape,
+    a: OffOperand<'_, crate::sdsc_abstract::RowBlockedTag, OperandPlacement>,
+    w: OffOperand<'_, crate::sdsc_abstract::KernelTag, crate::addr::DevOff>,
+    o: OffOperand<'_, O, crate::addr::DevOff>,
+    gather: Option<crate::superdsc_opspec::GatherIndex>,
+) -> Result<crate::superdsc_opspec::OpSpec, crate::superdsc_error::SuperDscError> {
+    super::opspec::matmul_opspec_off_operands_phys_gathered::<Fp16>(
+        shape.m,
+        shape.n,
+        shape.k,
+        shape.batch,
+        shape.form,
+        a.h.name(),
+        w.h.name(),
+        o.h.name(),
+        a.at.off().into_raw_elems(),
+        w.at.into_raw_elems(),
+        o.at.into_raw_elems(),
+        <Fp16 as DataFormat>::DF,
+        Some(a.at.head_pitch()),
+        gather,
+    )
+    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))
 }
 
 /// Shared tail: work-division folds + emit. Identical for both entry points, so a change to how an
@@ -694,16 +762,19 @@ pub fn assemble_matmul_off_maybe_epilogue<
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let (a_off_raw, w_off_raw, o_off_raw) = (
-        a_off.into_raw_elems(),
-        w_off.into_raw_elems(),
-        o_off.into_raw_elems(),
-    );
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    let op = matmul_opspec_off::<Fp16>(
-        m, n, k, batch, form, a_name, w_name, o_name, a_off_raw, w_off_raw, o_off_raw,
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    let op = opspec_off(
+        op_name,
+        OffShape {
+            m,
+            n,
+            k,
+            batch,
+            form,
+        },
+        OffOperand { h: a, at: a_off },
+        OffOperand { h: w, at: w_off },
+        OffOperand { h: o, at: o_off },
+    )?;
     assemble_from_opspec_maybe_epilogue(
         op_name,
         op,
@@ -743,28 +814,20 @@ pub fn assemble_matmul_off_phys_m_maybe_epilogue<
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let (a_off_raw, w_off_raw, o_off_raw) = (
-        a_place.off().into_raw_elems(),
-        w_off.into_raw_elems(),
-        o_off.into_raw_elems(),
-    );
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    let op = super::opspec::matmul_opspec_off_operands_phys::<Fp16>(
-        m,
-        n,
-        k,
-        batch,
-        form,
-        a_name,
-        w_name,
-        o_name,
-        a_off_raw,
-        w_off_raw,
-        o_off_raw,
-        <Fp16 as crate::superdsc_opspec::DataFormat>::DF,
-        Some(a_place.head_pitch()),
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    let op = opspec_off_phys_m(
+        op_name,
+        OffShape {
+            m,
+            n,
+            k,
+            batch,
+            form,
+        },
+        OffOperand { h: a, at: a_place },
+        OffOperand { h: w, at: w_off },
+        OffOperand { h: o, at: o_off },
+        None,
+    )?;
     assemble_from_opspec_maybe_epilogue(
         op_name,
         op,
@@ -804,16 +867,19 @@ pub fn assemble_matmul_off_with_epilogue<
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let (a_off_raw, w_off_raw, o_off_raw) = (
-        a_off.into_raw_elems(),
-        w_off.into_raw_elems(),
-        o_off.into_raw_elems(),
-    );
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    let op = matmul_opspec_off::<Fp16>(
-        m, n, k, batch, form, a_name, w_name, o_name, a_off_raw, w_off_raw, o_off_raw,
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    let op = opspec_off(
+        op_name,
+        OffShape {
+            m,
+            n,
+            k,
+            batch,
+            form,
+        },
+        OffOperand { h: a, at: a_off },
+        OffOperand { h: w, at: w_off },
+        OffOperand { h: o, at: o_off },
+    )?;
     assemble_from_opspec_with_epilogue(
         op_name,
         op,
@@ -855,28 +921,20 @@ pub fn assemble_matmul_off_phys_m_with_epilogue<
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let (a_off_raw, w_off_raw, o_off_raw) = (
-        a_place.off().into_raw_elems(),
-        w_off.into_raw_elems(),
-        o_off.into_raw_elems(),
-    );
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    let op = super::opspec::matmul_opspec_off_operands_phys::<Fp16>(
-        m,
-        n,
-        k,
-        batch,
-        form,
-        a_name,
-        w_name,
-        o_name,
-        a_off_raw,
-        w_off_raw,
-        o_off_raw,
-        <Fp16 as crate::superdsc_opspec::DataFormat>::DF,
-        Some(a_place.head_pitch()),
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    let op = opspec_off_phys_m(
+        op_name,
+        OffShape {
+            m,
+            n,
+            k,
+            batch,
+            form,
+        },
+        OffOperand { h: a, at: a_place },
+        OffOperand { h: w, at: w_off },
+        OffOperand { h: o, at: o_off },
+        None,
+    )?;
     assemble_from_opspec_with_epilogue(
         op_name,
         op,
@@ -942,33 +1000,24 @@ pub fn assemble_matmul_off_phys_m_with_epilogue_gathered<
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<crate::emit::EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    // Same three offsets, from the same places, as the ungathered sibling — the activation's comes from
-    // its PLACEMENT, so this entry point cannot pair a law's pitch with a hand-added offset.
-    let (a_off_raw, w_off_raw, o_off_raw) = (
-        a_place.off().into_raw_elems(),
-        w_off.into_raw_elems(),
-        o_off.into_raw_elems(),
-    );
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    // ONE failure channel: the gather is attached inside the builder, so a shortfall arrives as the
-    // same `Err` the ungathered path already reports, at the same `cargo build`.
-    let op = super::opspec::matmul_opspec_off_operands_phys_gathered::<Fp16>(
-        m,
-        n,
-        k,
-        batch,
-        form,
-        a_name,
-        w_name,
-        o_name,
-        a_off_raw,
-        w_off_raw,
-        o_off_raw,
-        <Fp16 as crate::superdsc_opspec::DataFormat>::DF,
-        Some(a_place.head_pitch()),
+    // The activation's offset comes from its PLACEMENT, as on the ungathered sibling, so this
+    // entry point cannot pair a law's pitch with a hand-added offset. ONE failure channel: the
+    // gather is attached inside the builder, so a shortfall arrives as the same `Err` the
+    // ungathered path already reports, at the same `cargo build`.
+    let op = opspec_off_phys_m(
+        op_name,
+        OffShape {
+            m,
+            n,
+            k,
+            batch,
+            form,
+        },
+        OffOperand { h: a, at: a_place },
+        OffOperand { h: w, at: w_off },
+        OffOperand { h: o, at: o_off },
         gather,
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
+    )?;
     assemble_from_opspec_with_epilogue(
         op_name,
         op,

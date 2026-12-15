@@ -552,42 +552,72 @@ fn write_qmm_n_instantiations(out_dir: &std::path::Path) {
 }
 
 /// 🛑 **Metal 4 ONLY — FOR ALL TIME.** Fail the build if classic-MTL3 dispatch
-/// reappears in the Metal backend.
+/// appears in any crate that reaches Metal.
 ///
 /// The MTL4 path creates command buffers via `device.newCommandBuffer()` +
 /// `MTL4CommandBuffer::beginCommandBufferWithAllocator` and NEVER calls
 /// `MTLCommandQueue::commandBuffer()`, so the exact substring `.commandBuffer()`
-/// is a precise, false-positive-free marker of classic MTL3. Any dispatch must
-/// go through `crate::mtl4_dispatch` (tests / cost-sweep) or
+/// is a precise, false-positive-free marker of classic MTL3. So are the classic
+/// command buffer's encoder (`computeCommandEncoderWithDispatchType`), the classic
+/// encoder's barrier (`memoryBarrierWithScope`) and the classic queue's described
+/// command buffer (`commandBufferWithDescriptor`): MTL4 has none of the three. Any
+/// dispatch must go through `crate::mtl4_dispatch` (tests) or
 /// `interpreter::metal::run_bucket_mtl4` (production). Do NOT reintroduce classic
 /// command buffers — there is no exception. This is the build-time enforcement of the METAL-4-only
 /// rule; clippy's `disallowed-methods` (clippy.toml) is the semantic/editor twin.
+///
+/// It reads every `.rs` file under every directory of every crate of the metal workspace
+/// (`backends/metal/crates/*`: this crate's `src` and `tests`, and the worker, models,
+/// compiler, cli, e2e, power-sampler and tui crates beside it), except a crate's `target`. A
+/// crate's top-level files are not read, so this `build.rs`, which names the markers, is not. The scan runs
+/// whenever this build script does, as every clean build does; it declares no
+/// `rerun-if-changed` on the other crates, so editing one of them does not rebuild this
+/// crate's shaders.
 fn guard_no_classic_mtl3(manifest_dir: &std::path::Path) {
-    const BANNED: &str = ".commandBuffer()";
+    const BANNED: &[&str] = &[
+        ".commandBuffer()",
+        "computeCommandEncoderWithDispatchType",
+        "memoryBarrierWithScope",
+        "commandBufferWithDescriptor",
+    ];
+    let subdirs = |dir: &std::path::Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+            .flatten()
+            .map(|entry| entry.path())
+            // A crate built on its own (tui) keeps its build output inside it.
+            .filter(|path| path.is_dir() && !path.ends_with("target"))
+            .collect()
+    };
+    let crates = manifest_dir
+        .parent()
+        .expect("the metal crate sits in the workspace's crates directory");
+    let roots: Vec<PathBuf> = subdirs(crates).iter().flat_map(|c| subdirs(c)).collect();
     let mut offenders = Vec::new();
-    for root in ["src", "tests", "cost-sweep/src"] {
-        scan_for_banned(&manifest_dir.join(root), BANNED, &mut offenders);
+    for root in &roots {
+        scan_for_banned(root, BANNED, &mut offenders);
     }
     if !offenders.is_empty() {
         let sites = offenders.join("\n  ");
         panic!(
-            "\n\n🛑🛑 BANNED: classic-MTL3 `{BANNED}` found in the Metal backend.\n\n\
+            "\n\n🛑🛑 BANNED: classic-MTL3 call found in a Metal-using crate.\n\n\
              The metal backend is METAL 4 ONLY, for all time. MTL4 builds command\n\
              buffers with `device.newCommandBuffer()` + `beginCommandBufferWithAllocator`,\n\
-             NEVER `queue.commandBuffer()`. Dispatch through `crate::mtl4_dispatch`\n\
-             (tests/cost-sweep) or `run_bucket_mtl4` (production).\n\n\
+             NEVER `queue.commandBuffer()`, and encodes and fences through the MTL4\n\
+             encoder, never `computeCommandEncoderWithDispatchType` or\n\
+             `memoryBarrierWithScope`. Dispatch through `crate::mtl4_dispatch`\n\
+             (tests) or `run_bucket_mtl4` (production).\n\n\
              Offending site(s):\n  {sites}\n\n"
         );
     }
 }
 
 /// Recursively flag every non-comment line under `dir` whose code contains
-/// `banned`. Only the text BEFORE a `//` on each line is inspected, so doc /
-/// line comments mentioning the pattern in prose don't trip it.
-fn scan_for_banned(dir: &std::path::Path, banned: &str, out: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return; // dir may not exist (e.g. no cost-sweep/) — nothing to scan
-    };
+/// one of `banned`. Only the text BEFORE a `//` on each line is inspected, so doc /
+/// line comments mentioning a pattern in prose don't trip it. A root that cannot be
+/// read fails the build, so a moved crate cannot drop out of the scan unseen.
+fn scan_for_banned(dir: &std::path::Path, banned: &[&str], out: &mut Vec<String>) {
+    let rd = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
     for entry in rd.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -598,8 +628,8 @@ fn scan_for_banned(dir: &std::path::Path, banned: &str, out: &mut Vec<String>) {
             };
             for (i, line) in src.lines().enumerate() {
                 let code = line.split("//").next().unwrap_or("");
-                if code.contains(banned) {
-                    out.push(format!("{}:{}", path.display(), i + 1));
+                for marker in banned.iter().filter(|m| code.contains(**m)) {
+                    out.push(format!("{}:{}: {marker}", path.display(), i + 1));
                 }
             }
         }

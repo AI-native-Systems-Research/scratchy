@@ -512,7 +512,7 @@ impl Mtl4DispatchBatch {
     /// sample, each reading the previous kernel's `device`-space store) needs
     /// this between the dependent dispatches. `Device` visibility because the
     /// producer's store may live in L2 only. Mirrors the pre-argmax barrier in
-    /// `argmax::encode_argmax_into_mtl4_inner`.
+    /// `argmax::encode_after_forward_into_mtl4`.
     pub fn barrier(&self) {
         use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};
         self.enc

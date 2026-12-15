@@ -17,8 +17,9 @@ THE SPLICE'S OWN CONTRACT (what `scratchy-triton-splice` states about this kerne
 
 * PARAMETERS, IN ORDER: `desc_src`, `desc_dst` — the node's one input, then the
   output.
-* CONSTEXPRS: `R_IN`, `C_IN`, `R_OUT`, `C_OUT`, `N_STICKS` — stated by the splice
-  from the node's own regions and tensors; the producer refuses unless
+* CONSTEXPRS: `R_IN`, `C_IN`, `R_OUT`, `C_OUT`, `N_STICKS`, `STICK` — stated by the splice
+  from the node's own regions and tensors, and `STICK` from the baked generation's fp16 stick
+  (`DeviceGen`); the producer refuses unless
   `R_IN·C_IN == R_OUT·C_OUT` (the element-count law) and both regions are whole
   tensors.
 * GRID: `[1]`.
@@ -45,20 +46,21 @@ def reshape_fwd(desc_src, desc_dst,  #
                 R_IN: tl.constexpr, C_IN: tl.constexpr,  #
                 R_OUT: tl.constexpr, C_OUT: tl.constexpr,  #
                 N_STICKS: tl.constexpr,  #
+                STICK: tl.constexpr,  #
                 ):
     # Both sides at their TRUE extents — the door reads `v_rows`/`v_cols` off
     # these views and derives its own stick walk from them.
     src_desc = tl.make_tensor_descriptor(desc_src, shape=[R_IN, C_IN],
                                          strides=[C_IN, 1],
-                                         block_shape=[1, 64])
+                                         block_shape=[1, STICK])
     dst_desc = tl.make_tensor_descriptor(desc_dst, shape=[R_OUT, C_OUT],
                                          strides=[C_OUT, 1],
-                                         block_shape=[1, 64])
-    # Sticks per row on each side (the extents are 64-multiples, the door's law).
-    IN_STICKS: tl.constexpr = C_IN // 64
-    OUT_STICKS: tl.constexpr = C_OUT // 64
+                                         block_shape=[1, STICK])
+    # Sticks per row on each side (the extents are whole sticks, the door's law).
+    IN_STICKS: tl.constexpr = C_IN // STICK
+    OUT_STICKS: tl.constexpr = C_OUT // STICK
     # ONE SINGLE-STICK COPY PER FLAT STICK — the `lmlast` form. Each stick's
     # coordinates on both sides are whole `//`/`%` of its own view's extents.
     for q in tl.range(0, N_STICKS, 1):
-        v = src_desc.load([q // IN_STICKS, (q % IN_STICKS) * 64])
-        dst_desc.store([q // OUT_STICKS, (q % OUT_STICKS) * 64], v)
+        v = src_desc.load([q // IN_STICKS, (q % IN_STICKS) * STICK])
+        dst_desc.store([q // OUT_STICKS, (q % OUT_STICKS) * STICK], v)
