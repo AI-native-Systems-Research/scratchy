@@ -111,10 +111,11 @@ impl AffineQuantEmbedding {
     }
 }
 
-/// A packed embedding's declared shape is its table's, `[vocab, hidden]`, as a dense one's is.
+/// A packed embedding's declared shape, as its `Q2` holds it: `[hidden, vocab]`, the hidden dim
+/// first since its codes' groups tile it (the orientation a head tied to the table reads).
 impl scratchy_tensors::typed::Extents<2> for AffineQuantEmbedding {
     fn extents(&self) -> [usize; 2] {
-        [self.vocab_size, self.hidden_size]
+        [self.hidden_size, self.vocab_size]
     }
 }
 

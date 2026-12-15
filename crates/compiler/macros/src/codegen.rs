@@ -3555,6 +3555,13 @@ impl ModelDims {
                     })
                 };
                 let handle = match &shapes[..] {
+                    // An affine table's codes group each row's hidden lanes: as a `Q2` its `K` (the dim
+                    // the groups tile) is the hidden one, `[vocab, hidden]` held as `[hidden, vocab]` —
+                    // the orientation a head tied to it reads.
+                    [table] if first.kind == WeightKind::AffineQuantEmbedding => match &table[..] {
+                        [vocab, hidden] => ty(&[hidden.clone(), vocab.clone()], layer_codes)?,
+                        _ => None,
+                    },
                     [one] => ty(one, layer_codes)?,
                     // A LayerNorm's weight and bias, each its width.
                     [weight, bias] if first.kind == WeightKind::LayerNorm && weight == bias => {
