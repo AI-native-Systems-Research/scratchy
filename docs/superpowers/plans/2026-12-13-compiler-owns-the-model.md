@@ -340,3 +340,76 @@ opened for this work unless the user asks.
   2 refers to "its crate after 1.3"; the StatePlan stays in `codegen/facts/state.rs`.
 - **The plan's other two 2.1 targets were already gone.** `emit_recurrent_state_arm_body` and
   `emit_kv_layer_geometry_arm_body` left with the registry in 1.4, so 2.1 replaced the rest.
+
+## Correction, 2026-12-15: a quant format is preset data
+
+**What went wrong.** 3.2 and 3.3 turned hand-written loaders into generated per-format Rust
+(`DensePlan::Fp8Linear`, an fp8 branch in `field_load`, an affine branch beside it). That kept the
+~110 `QuantMethod::`/`StorageFormat::` match sites the spec says the compiler must not have: a
+format was still a Rust variant with an arm in the fingerprint, the load plan, the lowering, the
+tp split and the dedup signature. The spec's weights axis is accessors × layout × **preset** × tp;
+a preset that the compiler can only read through per-format Rust is not an input, it is a switch.
+
+**Already done (3.3, `2675800f40`).** Every format no target runs is deleted rather than ported:
+GPTQ, AWQ, compressed-tensors int4, Marlin, bitsandbytes, GGUF/ggml (user, 12-15) and NVFP4.
+What is left is fp8 (per-tensor, per-channel, block), MLX affine and MXFP4. The 3.4 row is done
+by that deletion.
+
+**The rule.** A format is data in its preset; the compiler reads it through one generic path.
+Adding a format is a preset, plus one `scratchy_tensors::codes!` row and its dequant shader only
+when no kernel decodes its codes yet. No format name appears in a compiler pass.
+
+### The schema
+
+**Encodings**, `crates/models/quantization/encodings/<name>.json`, one per way a weight's codes
+are stored. Each states:
+- `decode`: the `codes!` row whose kernels decode the codes (`affine`, `mxfp4`, `e4m3`);
+- `params`: the knobs a preset sets, each with its legal values (`bits`, `group`, `block`);
+- `tensors`: each tensor's suffix, role (`codes`, `scale`, `bias`, `input_scale`), dtype, and
+  shape as dim expressions over the weight's `n`, `k` and the params, in the same expression
+  language the weight manifests use (`["n", "k * bits / 32"]`, `["n", "k / group"]`,
+  `["n", 1]`, `[]`, `["ceil(n / block)", "ceil(k / block)"]`);
+- `laws`: the expressions that must divide exactly (`k % group`).
+
+Every fact a pass needs follows from these:
+- **Kernel facts:** the decode row plus the scale's grain, read off the scale's shape: rows per
+  scale (1, `block`, or all) by inputs per scale (`group`, `block`, or all). Affine is
+  (1, group); MXFP4 (1, 32); fp8 per-channel (1, all); per-tensor (all, all); block
+  (block, block). A static activation scheme is an `input_scale` tensor.
+- **The checkpoint door:** the probe weight's tensors at their shapes and dtypes. A compiled
+  variant rejects a checkpoint carrying a suffix that another compiled encoding has and its own
+  lacks (the `.scales` and `.weight_scale` markers, derived instead of written).
+- **The load:** one read per tensor at its stored dtype into a generated slot.
+- **The tp split:** a tensor dim whose expression is a function of `n` splits as `n` splits; a
+  dim that is not replicates; a law that the per-rank extent breaks fails the build.
+
+**Presets** keep `quantization_config` as the checkpoint's own words only: it is the match key
+Hub completion compares a repo's config against (the repo's block must contain the preset's),
+and no compiler pass reads its fields. Each preset adds a `storage` block, scratchy's own:
+- `encoding` and its `params`;
+- `quantizes`: which consumers' weights are stored encoded (`matmul`, and `embedding` for a
+  `-qembed` preset); a tied head follows the embedding's storage;
+- `ignore`: module suffixes or `re:` patterns kept dense (fp8's `lm_head` moves here from a
+  hard-coded rule);
+- `overrides`: per-suffix params (today's `bits_overrides`);
+- `gain_offset_folded`: the MLX convert layout's RMSNorm gains (today's `is_mlx_affine` test in
+  `codegen/facts`).
+
+A model's `overrides.json` states its per-module map (`storage.modules`, path → params; exact
+membership is authoritative, as OptiQ's is today), its KV-scale statement and a sidecar head's
+storage in the same schema. Today's MLX-dialect copies of those maps are converted, not kept
+beside it.
+
+### Steps
+
+Each stacks on the last, deletes what it replaces, and is gated as the plan's gates say.
+
+| Step | What | Deletes | Gate |
+|---|---|---|---|
+| 3.3a | Encodings, `storage` blocks, one resolver giving each weight a `Storage` (encoding + params); every pass that matched on a format asks the `Storage` instead | `QuantMethod`, `QuantizationConfig::parse`, `StorageFormat`, `Fp8ActivationScheme`, the per-format arms in `quantization.rs`, `lib.rs` (dedup), `codegen/facts`, `config.rs`, `prefix.rs`, `weights_struct.rs` | `OUT_DIR` byte-identical on the gate stems at every preset |
+| 3.3b | The fingerprint from the encodings | its per-format suffix and marker code | accept/reject over every cached gate checkpoint, weight hashes |
+| 3.3c | One generic load and runtime weight type, routers included | `Fp8Linear`, `AffineQuantLinear`, `AffineQuantEmbedding`, `LinearLayer`, `take_affine_dequant_checked`, `AffineExtent::new`, `AffineParts::new` (the value-door ratchet back to 10) | weight hashes, greedy text, ABBA |
+| 3.3d | `GemmWeight`/`ExpertWeight` carry the decode row and grain; each target's support is a const table of decode rows | `Fp8Dynamic`/`Affine` variants, `AffineInt4`, `ExpertQuant`, `lowers_preset`'s name test | `OUT_DIR` tapes identical; tk-rs readers listed |
+| 3.3e | The tp split from the shape expressions | the per-format scale splits in `tp_lowering` | tp tape hashes identical |
+
+3.5's MoE banks then load through 3.3c's path.
