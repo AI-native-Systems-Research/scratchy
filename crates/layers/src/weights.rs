@@ -163,6 +163,12 @@ impl CpuTensorRef {
 // GpuWeights
 // ---------------------------------------------------------------------------
 
+/// One shard's tensors by name, with the mapping that backs them.
+type LoadedShard = (HashMap<String, CpuTensorRef>, Arc<memmap2::Mmap>);
+
+/// A LoRA layer's `lora_A` and `lora_B` weights, each as its bytes and shape.
+type LoraPair<'a> = (Option<&'a [u8]>, Vec<usize>, Option<&'a [u8]>, Vec<usize>);
+
 /// Parse a single shard file into a map of tensor references.
 ///
 /// Mmaps the file, issues madvise(WILLNEED) + madvise(SEQUENTIAL) to trigger
@@ -171,7 +177,7 @@ impl CpuTensorRef {
 ///
 /// This is a free function (not `&mut self`) so it can be called from parallel
 /// threads during multi-shard loading.
-fn load_shard_into_map(path: &Path) -> Result<(HashMap<String, CpuTensorRef>, Arc<memmap2::Mmap>)> {
+fn load_shard_into_map(path: &Path) -> Result<LoadedShard> {
     let _t_total = std::time::Instant::now();
     let _t_open = std::time::Instant::now();
     let file = std::fs::File::open(path)?;
@@ -402,7 +408,7 @@ impl TensorRefs {
     }
 }
 
-/// `name` moved from under `from_prefix` to under `as_prefix`: `<from_prefix>.<suffix>` becomes
+/// `name` relocated from under `from_prefix` to under `as_prefix`: `<from_prefix>.<suffix>` becomes
 /// `<as_prefix>.<suffix>`, or `<suffix>` for the empty `as_prefix` (the top level). `None` when
 /// `name` is not under `from_prefix`.
 fn relocated(name: &str, from_prefix: &str, as_prefix: &str) -> Option<String> {
@@ -565,10 +571,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         // disk I/O and CPU-side parsing across shards.
         tracing::info!("Loading {total} shards in parallel");
 
-        #[allow(clippy::type_complexity)]
-        let shard_results: Vec<
-            Result<(HashMap<String, CpuTensorRef>, Arc<memmap2::Mmap>)>,
-        > = std::thread::scope(|scope| {
+        let shard_results: Vec<Result<LoadedShard>> = std::thread::scope(|scope| {
             let handles: Vec<_> = shard_files
                 .iter()
                 .map(|shard_name| {
@@ -1410,25 +1413,14 @@ impl<A: DeviceAllocator> GpuWeights<A> {
 
         let src = cpu_ref.data();
         let mut buf = vec![0u8; new_size_bytes];
-        match dim {
-            0 => {
-                // Padding rows: copy old `[d0_old, d1] * elem` bytes
-                // to leading slice; trailing rows stay zero.
-                let copy_bytes = old_shape[0] * old_shape[1] * elem;
-                buf[..copy_bytes].copy_from_slice(&src[..copy_bytes]);
-            }
-            1 => {
-                // Padding cols: per-row copy of `d1_old * elem` bytes
-                // into the first `d1_old * elem` of each padded row.
-                let src_row = old_shape[1] * elem;
-                let dst_row = new_shape[1] * elem;
-                let rows = old_shape[0];
-                for r in 0..rows {
-                    let s = &src[r * src_row..(r + 1) * src_row];
-                    buf[r * dst_row..r * dst_row + src_row].copy_from_slice(s);
-                }
-            }
-            _ => unreachable!(),
+        // Each old row's `d1_old * elem` bytes land at the head of its padded
+        // row: padding cols leaves each row's tail zero, padding rows (equal
+        // widths) lays the old rows down contiguously and leaves the trailing
+        // rows zero.
+        let src_row = old_shape[1] * elem;
+        let dst_row = new_shape[1] * elem;
+        for r in 0..old_shape[0] {
+            buf[r * dst_row..][..src_row].copy_from_slice(&src[r * src_row..][..src_row]);
         }
 
         cpu_ref.mmap = None;
@@ -2058,11 +2050,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
 
         // 3. Group A/B pairs by layer prefix.
         //    PEFT names: base_model.model.{prefix}.lora_A.weight
-        #[allow(clippy::type_complexity)]
-        let mut pairs: HashMap<
-            String,
-            (Option<&[u8]>, Vec<usize>, Option<&[u8]>, Vec<usize>),
-        > = HashMap::new();
+        let mut pairs: HashMap<String, LoraPair<'_>> = HashMap::new();
 
         for name in st.names() {
             let view = st

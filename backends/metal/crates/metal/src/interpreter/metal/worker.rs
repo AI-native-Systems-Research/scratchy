@@ -16,7 +16,7 @@
 //! 31-entry argument-table bind cap.
 
 #[cfg(test)]
-use crate::interpreter::metal::lowered::IntoBaked;
+use crate::tape::lowered::IntoBaked;
 use std::sync::Arc;
 
 use crate::interpreter::metal::__re::{
@@ -26,17 +26,17 @@ use ::objc2::rc::Retained;
 use ::objc2::runtime::ProtocolObject;
 
 use super::bucket::{BakedBuckets, Buckets, Picked};
-use super::ids::LayerId;
-use super::lowered::{
-    Binding, Fence, KernelId, LoweredCommand, LoweredMetalTape, StepKernel, TapeCommand,
-    WeightTensor,
-};
 use super::pipelines::{PipelineLookupError, SpecializedPipelines};
 use super::runtime::RuntimeBindings;
 use crate::MetalAllocator;
 use crate::sparse_arena::SparseBuffer;
+use crate::tape::ids::LayerId;
 use crate::tape::ids::SourceIx;
 use crate::tape::lowered::ModelSources;
+use crate::tape::lowered::{
+    Binding, Fence, KernelId, LoweredCommand, LoweredMetalTape, StepKernel, TapeCommand,
+    WeightTensor,
+};
 use crate::tape::lowered::{PerScratch, ScratchKind};
 #[cfg(feature = "forward-telemetry")]
 use scratchy_core_common::forward_telemetry::{
@@ -91,12 +91,36 @@ pub enum TerminalReads {
 
 /// An arena slot: the buffer a tape's colour lives in, an index into a worker's `arena`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Slot(pub usize);
+pub struct Slot(usize);
+
+impl Slot {
+    /// The arena slot at index `v`.
+    pub const fn new(v: usize) -> Self {
+        Self(v)
+    }
+
+    /// Its index.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
 
 /// A slot's place in its model's [`ArenaRanks`]: a guest's slot of rank `r` is its host's slot
 /// of rank `r`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Rank(pub usize);
+pub struct Rank(usize);
+
+impl Rank {
+    /// The rank `v`.
+    pub const fn new(v: usize) -> Self {
+        Self(v)
+    }
+
+    /// Its value.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
 
 /// One `T` per rank, rank 0 first.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,7 +147,7 @@ impl<T> ByRank<T> {
 
     /// Each rank with its value.
     pub fn iter(&self) -> impl Iterator<Item = (Rank, &T)> {
-        self.0.iter().enumerate().map(|(r, v)| (Rank(r), v))
+        self.0.iter().enumerate().map(|(r, v)| (Rank::new(r), v))
     }
 }
 
@@ -282,7 +306,7 @@ impl<const N: usize> RankedSlots<N> {
 impl ArenaRanks {
     /// The slots of an arena of `len` slots, in the order of `ranks`.
     fn within(ranks: &[u32], len: usize) -> impl Iterator<Item = Slot> + '_ {
-        (ranks.iter().map(|&s| Slot(s as usize))).filter(move |s| s.0 < len)
+        (ranks.iter().map(|&s| Slot::new(s as usize))).filter(move |s| s.0 < len)
     }
 
     /// As a guest with an arena of `len` slots: its slots, rank by rank — every one of them, its
@@ -408,32 +432,42 @@ pub enum BucketStep {
         kernel: StepKernel,
         /// Pipeline state for this step's kernel(s).
         pipeline: ComputePipelineState,
-        /// Per-command explicit bindings: (buffer, offset, index).
-        direct_bindings: Vec<Vec<(Buffer, u64, u64)>>,
-        /// Per-command dispatch shape: (threadgroups, threads_per_tg).
-        direct_dispatch: Vec<(MTLSize, MTLSize)>,
-        /// Per-sub-dispatch m-axis scaling hint, parallel to
-        /// `direct_dispatch`. When `Some`, the runtime rewrites
-        /// `threadgroups.{axis}` proportionally with actual
-        /// `num_tokens` (see
-        /// [`crate::interpreter::metal::lowered::MScaling`]),
-        /// shrinking the grid to the actual M instead of paying
-        /// the `bucket_m`-shaped over-dispatch cost.
-        direct_m_scaling: Vec<Option<super::lowered::MScaling>>,
-        /// Per-sub-dispatch fence (hazard class), sourced from the
-        /// compile-time DAG hazard analysis in `LoweredMetalTape`.
-        /// Consumed by the MTL4 path via `Mtl4Step.barrier_before`.
-        barrier_before: Vec<Fence>,
-        /// Per-sub-dispatch runtime gate, mirroring
-        /// [`LoweredMetalTape::runtime_gate`]. `None` (the common
-        /// case) means always dispatch; `Some(OnlyIfSingleSeq)` /
-        /// `Some(OnlyIfMultiSeq)` skips the dispatch unless the
-        /// live `num_seqs` matches. Used by the lm_head slice +
-        /// fallback pair so the cheap M=1 slice fires for
-        /// single-seq forwards and the full M=bucket_m fallback
-        /// fires for multi-seq batched/mixed forwards.
-        runtime_gate: Vec<Option<super::lowered::RuntimeGate>>,
+        /// The step's commands, in tape order.
+        commands: Vec<BucketCommand>,
     },
+}
+
+/// One command of a [`BucketStep::Dispatch`]: the buffers it binds and how it launches.
+pub struct BucketCommand {
+    /// Explicit bindings: (buffer, offset, index).
+    pub bindings: Vec<(Buffer, u64, u64)>,
+    pub launch: Launch,
+}
+
+/// How one sub-dispatch launches: its grid, and when and after which fence it plays.
+#[derive(Clone, Copy)]
+pub struct Launch {
+    /// Dispatch shape: (threadgroups, threads_per_tg).
+    pub dispatch: (MTLSize, MTLSize),
+    /// M-axis scaling hint. When `Some`, the runtime rewrites
+    /// `threadgroups.{axis}` proportionally with actual
+    /// `num_tokens` (see
+    /// [`crate::tape::lowered::MScaling`]),
+    /// shrinking the grid to the actual M instead of paying
+    /// the `bucket_m`-shaped over-dispatch cost.
+    pub m_scaling: Option<crate::tape::lowered::MScaling>,
+    /// The fence (hazard class) before it, sourced from the
+    /// compile-time DAG hazard analysis in `LoweredMetalTape`. The
+    /// hazard class picks the MTL4 barrier's visibility: `Coherent`
+    /// (RAW) → `Device`, `Ordered` (WAR/WAW) → `None`.
+    pub barrier_before: Fence,
+    /// Runtime gate. `None` (the common case) means always
+    /// dispatch; `Some(OnlyIfSingleSeq)` / `Some(OnlyIfMultiSeq)`
+    /// skips the dispatch unless the live `num_seqs` matches. Used
+    /// by the lm_head slice + fallback pair so the cheap M=1 slice
+    /// fires for single-seq forwards and the full M=bucket_m
+    /// fallback fires for multi-seq batched/mixed forwards.
+    pub gate: Option<crate::tape::lowered::RuntimeGate>,
 }
 
 /// A `(buffer, offset)` pair for a resolved dense-GEMM operand. The
@@ -704,6 +738,20 @@ impl SparseActivation {
     }
 }
 
+/// Where a worker's arena lives: the `MetalResidencySet` its slots are pinned into, the most rows a
+/// decode or verify step brings (`GpuDevice::max_decode_rows`: the decode split's partials are
+/// reserved for at most these), how it is shared with another model's ([`ArenaShare`], by this
+/// model's `ranks`), and the plan placing what the host does not read by pointer sparsely
+/// ([`SparsePlan`]).
+#[derive(Clone, Copy)]
+pub struct ArenaPlacement<'a> {
+    pub residency: Option<&'a crate::residency::MetalResidencySet>,
+    pub decode_rows: Option<crate::tape::ids::DecodeRows>,
+    pub share: &'a ArenaShare,
+    pub ranks: &'a ArenaRanks,
+    pub plan: Option<&'a SparsePlan>,
+}
+
 impl<W: CanonicalParams> MetalWorker<W> {
     /// What this worker shares with its guest ([`HostArena`]): the slot each guest rank takes, and
     /// its scratch. A worker hosting no guest shares no slot.
@@ -727,7 +775,6 @@ impl<W: CanonicalParams> MetalWorker<W> {
     /// `bucket_tapes` is the per-bucket lowered tape set, in the
     /// caller's bucket order. The worker bakes one dispatch + execution
     /// plan per tape.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: Arc<Device>,
         arena_layout: &ArenaLayout,
@@ -743,11 +790,13 @@ impl<W: CanonicalParams> MetalWorker<W> {
             pipelines,
             sources,
             runtime,
-            None,
-            None,
-            &ArenaShare::Own,
-            &ArenaRanks::NONE,
-            None,
+            ArenaPlacement {
+                residency: None,
+                decode_rows: None,
+                share: &ArenaShare::Own,
+                ranks: &ArenaRanks::NONE,
+                plan: None,
+            },
         )
     }
 
@@ -760,7 +809,6 @@ impl<W: CanonicalParams> MetalWorker<W> {
     /// ([`ArenaShare`]); with a residency set and a `plan`, what the host does
     /// not read by pointer is placement-sparse, mapped as far as the buckets
     /// that run reach ([`SparsePlan`]).
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_residency(
         device: Arc<Device>,
         arena_layout: &ArenaLayout,
@@ -768,14 +816,15 @@ impl<W: CanonicalParams> MetalWorker<W> {
         pipelines: &SpecializedPipelines,
         sources: &ResolvedSources,
         runtime: &RuntimeBindings,
-        residency: Option<&crate::residency::MetalResidencySet>,
-        // The most rows a decode or verify step brings (`GpuDevice::max_decode_rows`): the decode
-        // split's partials are reserved for at most these.
-        decode_rows: Option<crate::tape::ids::DecodeRows>,
-        share: &ArenaShare,
-        ranks: &ArenaRanks,
-        plan: Option<&SparsePlan>,
+        placement: ArenaPlacement<'_>,
     ) -> Result<Self, WorkerError> {
+        let ArenaPlacement {
+            residency,
+            decode_rows,
+            share,
+            ranks,
+            plan,
+        } = placement;
         // Arena slot count comes from the lowered tape (post-FUF
         // coloring). The shared arena is sized to the MAX colored slot
         // count across buckets (see `for_buckets`); per-bucket counts can
@@ -845,7 +894,9 @@ impl<W: CanonicalParams> MetalWorker<W> {
             // Every slot is its host's: one its ranks miss would be allocated beside the host's
             // arena, unpriced.
             if let Some(slot) = hosted.iter().position(Option::is_none) {
-                return Err(WorkerError::GuestSlotUnranked { slot: Slot(slot) });
+                return Err(WorkerError::GuestSlotUnranked {
+                    slot: Slot::new(slot),
+                });
             }
         }
         // Shared storage so test code can seed/inspect arena contents without staging copies, and
@@ -1129,17 +1180,19 @@ impl<W: CanonicalParams> MetalWorker<W> {
             let baking = bake_bucket::<W>(
                 bucket_idx,
                 tape,
-                &arena,
-                scratch[ScratchKind::SplitK]
-                    .as_ref()
-                    .map(Activation::buffer),
-                scratch[ScratchKind::Moe].as_ref().map(Activation::buffer),
-                scratch[ScratchKind::RopedK]
-                    .as_ref()
-                    .map(Activation::buffer),
+                BindingBuffers {
+                    arena: &arena,
+                    splitk_scratch: scratch[ScratchKind::SplitK]
+                        .as_ref()
+                        .map(Activation::buffer),
+                    moe_scratch: scratch[ScratchKind::Moe].as_ref().map(Activation::buffer),
+                    roped_k_scratch: scratch[ScratchKind::RopedK]
+                        .as_ref()
+                        .map(Activation::buffer),
+                    sources,
+                    runtime,
+                },
                 pipelines,
-                sources,
-                runtime,
                 device.clone(),
             )?;
             bucket_bakings.push(baking);
@@ -1179,35 +1232,8 @@ impl<W: CanonicalParams> MetalWorker<W> {
         self.bucket_bakings
             .get(bucket.picked().index())
             .and_then(|b| b.mtl4_steps.as_ref())
-            .map(|steps| steps.iter().map(|s| s.dispatches.len()).sum())
+            .map(|steps| steps.iter().map(|s| s.commands.len()).sum())
             .unwrap_or(0)
-    }
-
-    /// True if this bucket's tape contains an `AvgPool2d` dispatch — the
-    /// gemma3-mm SigLIP projector's spatial pool. That op (and the
-    /// `soft_emb_norm -> mm_input_projection` tail after it) hits an
-    /// in-command-buffer write→read coherence failure at the 4096-patch
-    /// scale: the projector gemm reads the soft-emb-norm output as
-    /// all-zero (silent all-zero vision embeds → garbled text) UNLESS a
-    /// command-buffer boundary (commit + host-wait) separates the
-    /// writer from the reader. In-CB `Dispatch→Dispatch` barriers — even
-    /// `visibility=Device`, even forced on every dispatch — do NOT fix
-    /// it; only the CB boundary does. The pool serializes such buckets
-    /// via [`run_dump_segment`]-style chunked commits. Cheap to scan
-    /// (handful of steps) and the result gates a once-per-image path.
-    pub fn bucket_has_avg_pool_2d(&self, bucket: &W::Bucket) -> bool
-    where
-        W: BakedBuckets,
-    {
-        self.bucket_bakings
-            .get(bucket.picked().index())
-            .and_then(|b| b.mtl4_steps.as_ref())
-            .map(|steps| {
-                steps
-                    .iter()
-                    .any(|s| s.kernel == StepKernel::Kernel(KernelId::AvgPool2d))
-            })
-            .unwrap_or(false)
     }
 
     /// Phase A.3 MTL4 execution path. Encodes the
@@ -1306,7 +1332,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         let tape_enabled = range.is_none() && ForwardTelemetry::global().is_enabled();
         #[cfg(feature = "forward-telemetry")]
         let mut tape: Vec<TapeEntry> = if tape_enabled {
-            Vec::with_capacity(mtl4_steps.iter().map(|s| s.dispatches.len()).sum())
+            Vec::with_capacity(mtl4_steps.iter().map(|s| s.commands.len()).sum())
         } else {
             Vec::new()
         };
@@ -1326,13 +1352,16 @@ impl<W: CanonicalParams> MetalWorker<W> {
         let mut carried = Fence::None;
         for step in mtl4_steps {
             enc.setComputePipelineState(&step.pipeline);
-            for ((((table, (tg, tpt)), need_barrier), scaling), gate) in step
-                .tables
-                .iter()
-                .zip(step.dispatches.iter())
-                .zip(step.barrier_before.iter())
-                .zip(step.m_scaling.iter())
-                .zip(step.runtime_gate.iter())
+            for super::mtl4::Mtl4Command {
+                table,
+                launch:
+                    Launch {
+                        dispatch: (tg, tpt),
+                        m_scaling: scaling,
+                        barrier_before: need_barrier,
+                        gate,
+                    },
+            } in &step.commands
             {
                 let this_idx = flat_idx;
                 flat_idx += 1;
@@ -1372,29 +1401,29 @@ impl<W: CanonicalParams> MetalWorker<W> {
                     continue;
                 }
                 let need_barrier = std::mem::replace(&mut carried, Fence::None).max(need_barrier);
-                if need_barrier != Fence::None {
-                    // Visibility from the hazard class: RAW fences are
-                    // `Device` (memory-coherent — the reader must observe
-                    // the prior write; ordering alone left the m≥2 router
-                    // NormedGemv reading stale bytes ~50% of runs, issue
-                    // #295), WAR/WAW fences are `None` (ordering only —
-                    // `Device`'s flush costs real time where nothing reads
-                    // through the caches: measured -30 ms TTFT @ 2048-tok
-                    // on M4 Llama-3.2-3B-4bit, gemma-4-26b conc decode
-                    // ~5-10%).
-                    //
-                    // ⛔ NOT a fence pair: `updateFence`/`waitForFence`
-                    // between two dispatches of ONE MTL4 compute encoder
-                    // does NOT order them (measured, M5 Max: all-zero
-                    // logits, deterministic). MTL4 fences order work
-                    // across encoder boundaries, not within one —
-                    // the stage barrier is the only in-encoder
-                    // producer→consumer mechanism.
-                    let visibility = match need_barrier {
-                        Fence::Coherent => MTL4VisibilityOptions::Device,
-                        Fence::Ordered => MTL4VisibilityOptions::None,
-                        Fence::None => unreachable!("guarded above"),
-                    };
+                // Visibility from the hazard class: RAW fences are
+                // `Device` (memory-coherent — the reader must observe
+                // the prior write; ordering alone left the m≥2 router
+                // NormedGemv reading stale bytes ~50% of runs, issue
+                // #295), WAR/WAW fences are `None` (ordering only —
+                // `Device`'s flush costs real time where nothing reads
+                // through the caches: measured -30 ms TTFT @ 2048-tok
+                // on M4 Llama-3.2-3B-4bit, gemma-4-26b conc decode
+                // ~5-10%).
+                //
+                // ⛔ NOT a fence pair: `updateFence`/`waitForFence`
+                // between two dispatches of ONE MTL4 compute encoder
+                // does NOT order them (measured, M5 Max: all-zero
+                // logits, deterministic). MTL4 fences order work
+                // across encoder boundaries, not within one —
+                // the stage barrier is the only in-encoder
+                // producer→consumer mechanism.
+                let visibility = match need_barrier {
+                    Fence::None => None,
+                    Fence::Ordered => Some(MTL4VisibilityOptions::None),
+                    Fence::Coherent => Some(MTL4VisibilityOptions::Device),
+                };
+                if let Some(visibility) = visibility {
                     enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
                         MTLStages::Dispatch,
                         MTLStages::Dispatch,
@@ -1579,7 +1608,7 @@ fn kernel_kind(id: StepKernel) -> KernelKind {
         K::GatherSampledRows | K::PutSampledRowsBack | K::Softmax | K::SliceTrailingColsU32 => {
             KernelKind::Sample
         }
-        K::VisionLayerNorm | K::VisionRope | K::VisionVarlenAttn | K::AvgPool2d | K::VisionGelu => {
+        K::VisionLayerNorm | K::VisionRope | K::VisionVarlenAttn | K::VisionGelu => {
             KernelKind::Vision
         }
         K::ScalarWeightMul
@@ -1594,20 +1623,27 @@ fn kernel_kind(id: StepKernel) -> KernelKind {
     }
 }
 
+/// The buffers a command's bindings resolve to: the worker's arena, its shared scratch (split-K
+/// partials, the MoE's, roped K), the model's sources and the worker's runtime bindings.
+#[derive(Clone, Copy)]
+struct BindingBuffers<'a> {
+    arena: &'a [Buffer],
+    splitk_scratch: Option<&'a Buffer>,
+    moe_scratch: Option<&'a Buffer>,
+    roped_k_scratch: Option<&'a Buffer>,
+    sources: &'a ResolvedSources,
+    runtime: &'a RuntimeBindings,
+}
+
 /// Bake one bucket's execution plan.
-#[allow(clippy::too_many_arguments)]
 fn bake_bucket<W: CanonicalParams>(
     bucket_index: usize,
     tape: &LoweredMetalTape,
-    arena: &[Buffer],
-    splitk_scratch: Option<&Buffer>,
-    moe_scratch: Option<&Buffer>,
-    roped_k_scratch: Option<&Buffer>,
+    buffers: BindingBuffers<'_>,
     pipelines: &SpecializedPipelines,
-    sources: &ResolvedSources,
-    runtime: &RuntimeBindings,
     device: Arc<Device>,
 ) -> Result<BucketBaking, WorkerError> {
+    let arena = buffers.arena;
     // The shared arena is sized to the max colored slot count across
     // buckets; this bucket's tape may reference fewer slots (different
     // buckets pick different fusions). Only a tape demanding MORE slots
@@ -1640,12 +1676,11 @@ fn bake_bucket<W: CanonicalParams>(
                     bucket_index,
                     cmd_idx,
                     gemm.bindings(),
-                    arena,
-                    /*splitk_scratch=*/ None,
-                    moe_scratch,
-                    /*roped_k_scratch=*/ None,
-                    sources,
-                    runtime,
+                    BindingBuffers {
+                        splitk_scratch: None,
+                        roped_k_scratch: None,
+                        ..buffers
+                    },
                 )?;
                 // One row: MLX's GEMV; otherwise an MMA GEMM (`pipeline_for_gemm`). All are
                 // custom kernels on the same per-step dispatch plumbing as every other compute
@@ -1666,9 +1701,9 @@ fn bake_bucket<W: CanonicalParams>(
                 // step's live rows, so a step of fewer rows than the bucket runs only its chunks.
                 // A tiled GEMM's grid stays the bucket's.
                 let gemv_scaling = (shape.threadgroups.1 > 1 && pipeline_is_gemv(&shape, dims))
-                    .then_some(super::lowered::MScaling {
-                        axis: super::lowered::MScaleAxis::Y,
-                        bucket_m: super::ids::BucketM(dims.m),
+                    .then_some(crate::tape::lowered::MScaling {
+                        axis: crate::tape::lowered::MScaleAxis::Y,
+                        bucket_m: crate::tape::ids::BucketM::new(dims.m),
                         set_axis: None,
                     });
                 (pipeline, bindings_for_cmd, dispatch_for_cmd, gemv_scaling)
@@ -1682,17 +1717,8 @@ fn bake_bucket<W: CanonicalParams>(
                 let pipeline = pipelines
                     .pipeline_for_command::<W>(&cmd)
                     .map_err(WorkerError::PipelineLookup)?;
-                let bindings_for_cmd = resolve_bindings(
-                    bucket_index,
-                    cmd_idx,
-                    cmd.bindings.iter().copied(),
-                    arena,
-                    splitk_scratch,
-                    moe_scratch,
-                    roped_k_scratch,
-                    sources,
-                    runtime,
-                )?;
+                let bindings_for_cmd =
+                    resolve_bindings(bucket_index, cmd_idx, cmd.bindings.iter().copied(), buffers)?;
                 let dispatch_for_cmd = mtl_size_pair(&cmd);
                 (
                     pipeline,
@@ -1713,36 +1739,31 @@ fn bake_bucket<W: CanonicalParams>(
         // ungated one since they fire under different runtime conditions. A GEMM's and a
         // dispatch's alike.
         let same_gate = match steps.last() {
-            Some(BucketStep::Dispatch { runtime_gate, .. }) => {
-                runtime_gate.last().copied().unwrap_or(None) == cmd_gate
+            Some(BucketStep::Dispatch { commands, .. }) => {
+                commands.last().and_then(|c| c.launch.gate) == cmd_gate
             }
             _ => false,
+        };
+        let command = BucketCommand {
+            bindings: bindings_for_cmd,
+            launch: Launch {
+                dispatch: dispatch_for_cmd,
+                m_scaling: cmd_m_scaling,
+                barrier_before: cmd_barrier,
+                gate: cmd_gate,
+            },
         };
         match steps.last_mut() {
             Some(BucketStep::Dispatch {
                 pipeline: prev,
-                direct_bindings,
-                direct_dispatch,
-                direct_m_scaling,
-                barrier_before,
-                runtime_gate,
+                commands,
                 ..
-            }) if same_pipeline(prev, &pipeline) && same_gate => {
-                direct_bindings.push(bindings_for_cmd);
-                direct_dispatch.push(dispatch_for_cmd);
-                direct_m_scaling.push(cmd_m_scaling);
-                barrier_before.push(cmd_barrier);
-                runtime_gate.push(cmd_gate);
-            }
+            }) if same_pipeline(prev, &pipeline) && same_gate => commands.push(command),
             _ => {
                 steps.push(BucketStep::Dispatch {
                     kernel: gated.command.step_kernel(),
                     pipeline,
-                    direct_bindings: vec![bindings_for_cmd],
-                    direct_dispatch: vec![dispatch_for_cmd],
-                    direct_m_scaling: vec![cmd_m_scaling],
-                    barrier_before: vec![cmd_barrier],
-                    runtime_gate: vec![cmd_gate],
+                    commands: vec![command],
                 });
             }
         }
@@ -1805,7 +1826,7 @@ impl ResolvedSources {
                             tracing::error!(
                                 "binding {} {which:?} of layer {}: {} reads it {codes:?}: {e}",
                                 W::SOURCES.get(ix.get() as usize).copied().unwrap_or("?"),
-                                layer.0,
+                                layer.get(),
                                 reader
                             )
                         })
@@ -1843,18 +1864,20 @@ impl ResolvedSources {
 /// Returns owned `Buffer` clones (cheap ObjC refcount) so callers
 /// don't have to thread the [`MetalAllocator`]'s arenas-`Mutex` lock
 /// guard through to the encoder.
-#[allow(clippy::too_many_arguments)]
 fn resolve_bindings(
     bucket_index: usize,
     command_index: usize,
     bindings: impl IntoIterator<Item = Binding>,
-    arena: &[Buffer],
-    splitk_scratch: Option<&Buffer>,
-    moe_scratch: Option<&Buffer>,
-    roped_k_scratch: Option<&Buffer>,
-    sources: &ResolvedSources,
-    runtime: &RuntimeBindings,
+    buffers: BindingBuffers<'_>,
 ) -> Result<Vec<(Buffer, u64, u64)>, WorkerError> {
+    let BindingBuffers {
+        arena,
+        splitk_scratch,
+        moe_scratch,
+        roped_k_scratch,
+        sources,
+        runtime,
+    } = buffers;
     let mut out: Vec<(Buffer, u64, u64)> = Vec::new();
     for binding in bindings {
         let (buf, off, idx) = match &binding {
@@ -1934,7 +1957,7 @@ fn resolve_bindings(
 /// the compaction. The pair is exhaustive by construction: a decode step that ran neither left
 /// the logits slot's stale contents for the argmax, and every row froze on its first token
 /// (issue #361).
-pub fn gate_matches(gate: Option<super::lowered::RuntimeGate>, step: StepFacts) -> bool {
+pub fn gate_matches(gate: Option<crate::tape::lowered::RuntimeGate>, step: StepFacts) -> bool {
     let StepFacts {
         num_tokens,
         num_seqs,
@@ -1948,33 +1971,35 @@ pub fn gate_matches(gate: Option<super::lowered::RuntimeGate>, step: StepFacts) 
     let decode_step = num_tokens == num_seqs;
     match gate {
         None => true,
-        Some(super::lowered::RuntimeGate::UnlessEveryRowSampled) => sampled_rows.get() < num_tokens,
-        Some(super::lowered::RuntimeGate::OnlyIfEveryRowSampled) => {
+        Some(crate::tape::lowered::RuntimeGate::UnlessEveryRowSampled) => {
+            sampled_rows.get() < num_tokens
+        }
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfEveryRowSampled) => {
             sampled_rows.get() >= num_tokens
         }
-        Some(super::lowered::RuntimeGate::OnlyIfDecodeStep) => decode_step,
-        Some(super::lowered::RuntimeGate::UnlessDecodeStep) => !decode_step,
-        Some(super::lowered::RuntimeGate::OnlyIfSmallMTokens) => {
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfDecodeStep) => decode_step,
+        Some(crate::tape::lowered::RuntimeGate::UnlessDecodeStep) => !decode_step,
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfSmallMTokens) => {
             crate::quantized::SMALL_M_TOKENS.contains(&num_tokens)
         }
-        Some(super::lowered::RuntimeGate::UnlessSmallMTokens) => {
+        Some(crate::tape::lowered::RuntimeGate::UnlessSmallMTokens) => {
             !crate::quantized::SMALL_M_TOKENS.contains(&num_tokens)
         }
-        Some(super::lowered::RuntimeGate::OnlyIfOneSequence) => num_seqs == 1,
-        Some(super::lowered::RuntimeGate::UnlessOneSequence) => num_seqs > 1,
-        Some(super::lowered::RuntimeGate::OnlyIfUnrotatedBlocks) => unrotated_blocks,
-        Some(super::lowered::RuntimeGate::UnlessUnrotatedBlocks) => !unrotated_blocks,
-        Some(super::lowered::RuntimeGate::OnlyIfPlainGdn) => gdn_plain,
-        Some(super::lowered::RuntimeGate::UnlessPlainGdn) => !gdn_plain,
-        Some(super::lowered::RuntimeGate::OnlyIfPlainGdnRows) => gdn_plain_rows,
-        Some(super::lowered::RuntimeGate::OnlyIfLaneRows) => lane_rows,
-        Some(super::lowered::RuntimeGate::UnlessLaneRows) => !lane_rows,
-        Some(super::lowered::RuntimeGate::OnlyIfDraftCycle) => draft_cycle,
-        Some(super::lowered::RuntimeGate::UnlessDraftCycle) => !draft_cycle,
-        Some(super::lowered::RuntimeGate::All(gates)) => {
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfOneSequence) => num_seqs == 1,
+        Some(crate::tape::lowered::RuntimeGate::UnlessOneSequence) => num_seqs > 1,
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfUnrotatedBlocks) => unrotated_blocks,
+        Some(crate::tape::lowered::RuntimeGate::UnlessUnrotatedBlocks) => !unrotated_blocks,
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfPlainGdn) => gdn_plain,
+        Some(crate::tape::lowered::RuntimeGate::UnlessPlainGdn) => !gdn_plain,
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfPlainGdnRows) => gdn_plain_rows,
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfLaneRows) => lane_rows,
+        Some(crate::tape::lowered::RuntimeGate::UnlessLaneRows) => !lane_rows,
+        Some(crate::tape::lowered::RuntimeGate::OnlyIfDraftCycle) => draft_cycle,
+        Some(crate::tape::lowered::RuntimeGate::UnlessDraftCycle) => !draft_cycle,
+        Some(crate::tape::lowered::RuntimeGate::All(gates)) => {
             gates.iter().all(|g| gate_matches(Some(*g), step))
         }
-        Some(super::lowered::RuntimeGate::Any(gates)) => {
+        Some(crate::tape::lowered::RuntimeGate::Any(gates)) => {
             gates.iter().any(|g| gate_matches(Some(*g), step))
         }
     }
@@ -2016,33 +2041,36 @@ pub struct StepFacts {
 /// `set_axis`, if any, is then SET to the live count it names.
 fn scale_tg_for_num_tokens(
     mut tg: MTLSize,
-    scaling: Option<super::lowered::MScaling>,
+    scaling: Option<crate::tape::lowered::MScaling>,
     step: StepFacts,
 ) -> MTLSize {
     let Some(s) = scaling else {
         return tg;
     };
     let slot = match s.axis {
-        super::lowered::MScaleAxis::X => &mut tg.width,
-        super::lowered::MScaleAxis::Y => &mut tg.height,
-        super::lowered::MScaleAxis::Z => &mut tg.depth,
+        crate::tape::lowered::MScaleAxis::X => &mut tg.width,
+        crate::tape::lowered::MScaleAxis::Y => &mut tg.height,
+        crate::tape::lowered::MScaleAxis::Z => &mut tg.depth,
     };
     // new = ceil(baseline * n / bucket_m), n capped at the bucket so an
     // accidental num_tokens > bucket_m can't grow the grid past what was
     // baked — the count the logits buffer's rows are sized by too.
     let live = u64::from(step.num_tokens.max(1));
-    *slot = super::lowered::scaled_groups(*slot as u64, live, u64::from(s.bucket_m.get())) as usize;
+    *slot = crate::tape::lowered::scaled_groups(*slot as u64, live, u64::from(s.bucket_m.get()))
+        as usize;
     // `set_axis`: SET (not scale) the chosen axis to the live count (`SetAxis`).
     let set = match s.set_axis {
-        Some(super::lowered::SetAxis::Seqs(axis)) => Some((axis, step.num_seqs)),
-        Some(super::lowered::SetAxis::SampledRows(axis)) => Some((axis, step.sampled_rows.get())),
+        Some(crate::tape::lowered::SetAxis::Seqs(axis)) => Some((axis, step.num_seqs)),
+        Some(crate::tape::lowered::SetAxis::SampledRows(axis)) => {
+            Some((axis, step.sampled_rows.get()))
+        }
         None => None,
     };
     if let Some((axis, count)) = set {
         let slot = match axis {
-            super::lowered::MScaleAxis::X => &mut tg.width,
-            super::lowered::MScaleAxis::Y => &mut tg.height,
-            super::lowered::MScaleAxis::Z => &mut tg.depth,
+            crate::tape::lowered::MScaleAxis::X => &mut tg.width,
+            crate::tape::lowered::MScaleAxis::Y => &mut tg.height,
+            crate::tape::lowered::MScaleAxis::Z => &mut tg.depth,
         };
         *slot = count.max(1) as usize;
     }
@@ -2051,7 +2079,10 @@ fn scale_tg_for_num_tokens(
 
 /// Whether a dense GEMM of `dims` played at `shape` is the chunked GEMV (`gemm_pipeline`): its
 /// threadgroups of 256 threads, its grid's height its chunks of rows.
-fn pipeline_is_gemv(shape: &super::lowered::DispatchShape, dims: super::lowered::GemmDims) -> bool {
+fn pipeline_is_gemv(
+    shape: &crate::tape::lowered::DispatchShape,
+    dims: crate::tape::lowered::GemmDims,
+) -> bool {
     dims.m <= super::pipelines::GEMV_MAX_ROWS && shape.threads_per_threadgroup == (256, 1, 1)
 }
 
@@ -2082,20 +2113,20 @@ fn same_pipeline(a: &ComputePipelineState, b: &ComputePipelineState) -> bool {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::interpreter::metal::lowered::{
+    use crate::interpreter::metal::test_support::{empty_runtime, zeroed_f16};
+    use crate::specialized_pipeline_cache::{ConstantValue, SpecializedPipelineCache};
+    use crate::tape::constants::TapeVariant;
+    use crate::tape::lowered::{
         Binding, DispatchShape, GatedCommand, LoweredCommand, RuntimeBindingKind, RuntimeGate,
         SourceRef, WeightTensor,
     };
-    use crate::specialized_pipeline_cache::{ConstantValue, SpecializedPipelineCache};
-    use crate::tape::constants::TapeVariant;
     use scratchy_ir::CanonicalParams;
     use scratchy_layers::{Linear, LinearLayer, RmsNorm};
-    use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
     use std::sync::Arc;
 
     /// The test tapes' variant: `TestWeights`' block capacity.
     const TEST_VARIANT: TapeVariant = TapeVariant {
-        cap: crate::tape::ids::MaxBlocksPerSeq(TestWeights::MAX_BLOCKS_PER_SEQ),
+        cap: crate::tape::ids::MaxBlocksPerSeq::new(TestWeights::MAX_BLOCKS_PER_SEQ),
     };
 
     /// The decode-step gates follow whether every sequence contributes one
@@ -2107,14 +2138,14 @@ mod tests {
     /// conv, which a plain one leaves to the one-command decode.
     #[test]
     fn step_gates_follow_the_step() {
-        use super::super::lowered::RuntimeGate::{
+        use crate::tape::lowered::RuntimeGate::{
             All, Any, OnlyIfDecodeStep, OnlyIfOneSequence, OnlyIfPlainGdn, OnlyIfUnrotatedBlocks,
             UnlessDecodeStep, UnlessOneSequence, UnlessPlainGdn, UnlessUnrotatedBlocks,
         };
         let step = |num_tokens, num_seqs, unrotated_blocks| StepFacts {
             num_tokens,
             num_seqs,
-            sampled_rows: crate::tape::ids::SampledRowCount(num_seqs),
+            sampled_rows: crate::tape::ids::SampledRowCount::new(num_seqs),
             unrotated_blocks,
             gdn_plain: true,
             gdn_plain_rows: true,
@@ -2173,7 +2204,7 @@ mod tests {
             };
             assert_eq!(
                 gate_matches(
-                    Some(super::super::lowered::RuntimeGate::OnlyIfPlainGdnRows),
+                    Some(crate::tape::lowered::RuntimeGate::OnlyIfPlainGdnRows),
                     s
                 ),
                 gdn_plain_rows
@@ -2197,10 +2228,10 @@ mod tests {
         // `bucket_m ≥ vector_limit`) ran no lm_head at all — the argmax re-read
         // the logits slot's stale contents and every row froze on its first
         // token.
-        use super::super::lowered::RuntimeGate::{OnlyIfEveryRowSampled, UnlessEveryRowSampled};
+        use crate::tape::lowered::RuntimeGate::{OnlyIfEveryRowSampled, UnlessEveryRowSampled};
         let lm_head = |tokens, seqs, sampled| {
             let s = StepFacts {
-                sampled_rows: crate::tape::ids::SampledRowCount(sampled),
+                sampled_rows: crate::tape::ids::SampledRowCount::new(sampled),
                 ..step(tokens, seqs, false)
             };
             let slice = gate_matches(Some(UnlessEveryRowSampled), s);
@@ -2276,10 +2307,10 @@ mod tests {
             })
             .collect();
         let num_sampled = sampled.len();
-        let row_stride = crate::tape::ids::RowStride(1024);
+        let row_stride = crate::tape::ids::RowStride::new(1024);
         let width = row_stride.get();
         let bucket_m = 512;
-        let slot = crate::tape::ids::ArenaSlotIdx(0);
+        let slot = crate::tape::ids::ArenaSlotIdx::new(0);
         let gather = crate::tape::lowering::gather_sampled_rows_command(&p, slot, row_stride);
         let scatter = crate::tape::lowering::put_sampled_rows_back_command(&p, slot, row_stride);
         // `(row, the row it holds)`. Gather: row i holds sampled row i.
@@ -2288,7 +2319,9 @@ mod tests {
         let gathered = (0..num_sampled).map(|i| (i, at(i))).collect();
         let scattered = (0..num_sampled).map(|i| (at(i), i)).collect();
         let restored = (0..num_tokens).map(|r| (r, r)).collect();
-        let cases: [(&str, Vec<&LoweredCommand>, Vec<(usize, usize)>); 3] = [
+        // `(name, commands, (row, the row it holds) wanted)`.
+        type Case<'a> = (&'a str, Vec<&'a LoweredCommand>, Vec<(usize, usize)>);
+        let cases: [Case<'_>; 3] = [
             ("gather", vec![&gather], gathered),
             ("scatter", vec![&scatter], scattered),
             ("gather then scatter", vec![&gather, &scatter], restored),
@@ -2306,7 +2339,7 @@ mod tests {
             let step = StepFacts {
                 num_tokens: num_tokens as u32,
                 num_seqs: q_lens.len() as u32,
-                sampled_rows: crate::tape::ids::SampledRowCount(num_sampled as u32),
+                sampled_rows: crate::tape::ids::SampledRowCount::new(num_sampled as u32),
                 unrotated_blocks: false,
                 gdn_plain: true,
                 gdn_plain_rows: true,
@@ -2377,8 +2410,8 @@ mod tests {
     // `WeightAccessors` is a supertrait of `CanonicalParams` (every method defaults). The
     // synthetic tapes below bind two model sources: the RmsNorm (0) and the LinearLayer (1).
     impl scratchy_ir::WeightAccessors for TestWeights {}
-    const RMSNORM: SourceIx = SourceIx(0);
-    const LINEAR: SourceIx = SourceIx(1);
+    const RMSNORM: SourceIx = SourceIx::new(0);
+    const LINEAR: SourceIx = SourceIx::new(1);
     impl ModelSources for TestWeights {
         const SOURCES: &'static [&'static str] = &["rmsnorm", "linear"];
         fn source(&self, ix: SourceIx, _layer: LayerId) -> Option<SourceRef<'_>> {
@@ -2410,31 +2443,12 @@ mod tests {
         let mut allocator = MetalAllocator::new(device);
 
         // RmsNorm weight: [Q_SIZE] f16 = 4 KB.
-        let rmsnorm_bytes = vec![0u8; TestWeights::Q_SIZE * 2];
-        let rmsnorm_ptr = unsafe {
-            allocator
-                .alloc_and_copy_host(rmsnorm_bytes.as_ptr(), rmsnorm_bytes.len())
-                .expect("rmsnorm tensor")
-        };
-        let rmsnorm_tensor =
-            unsafe { GpuTensor::new(rmsnorm_ptr, &[TestWeights::Q_SIZE], DType::F16) };
+        let rmsnorm_tensor = zeroed_f16(&mut allocator, &[TestWeights::Q_SIZE]);
 
         // LinearLayer weight: [Q_SIZE, Q_SIZE] f16 = ~8 MB. Sized to
         // the largest TinyLlama-class projection so the dense-GEMM dim
         // checks pass.
-        let linear_bytes = vec![0u8; TestWeights::Q_SIZE * TestWeights::Q_SIZE * 2];
-        let linear_ptr = unsafe {
-            allocator
-                .alloc_and_copy_host(linear_bytes.as_ptr(), linear_bytes.len())
-                .expect("linear tensor")
-        };
-        let linear_tensor = unsafe {
-            GpuTensor::new(
-                linear_ptr,
-                &[TestWeights::Q_SIZE, TestWeights::Q_SIZE],
-                DType::F16,
-            )
-        };
+        let linear_tensor = zeroed_f16(&mut allocator, &[TestWeights::Q_SIZE, TestWeights::Q_SIZE]);
 
         let weights = Arc::new(TestWeights {
             rmsnorm_layer: RmsNorm::new(rmsnorm_tensor, 1e-5),
@@ -2443,63 +2457,13 @@ mod tests {
         (weights, Arc::new(allocator))
     }
 
-    fn alloc_buffer(device: &Device, bytes: u64) -> Buffer {
-        device
-            .newBufferWithLength_options(
-                bytes.max(1) as usize,
-                MTLResourceOptions::StorageModeShared,
-            )
-            .expect("newBufferWithLength_options returned nil")
-    }
-
-    fn empty_runtime(device: &Device, num_layers: usize) -> RuntimeBindings {
-        RuntimeBindings {
-            input_ids: alloc_buffer(device, 16),
-            positions: alloc_buffer(device, 16),
-            slot_mappings: vec![alloc_buffer(device, 16)],
-            cu_seqlens_q: alloc_buffer(device, 16),
-            seq_used_k: alloc_buffer(device, 16),
-            span_ids: alloc_buffer(device, 16),
-            block_tables: vec![alloc_buffer(device, 16)],
-            layer_to_group: Vec::new(),
-            kv_cache_k: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            kv_cache_v: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            block_unrotated_flags: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            int8: None,
-            num_tokens_u32: alloc_buffer(device, 4),
-            num_sample_rows_u32: alloc_buffer(device, 4),
-            sample_indices: alloc_buffer(device, 16),
-            gdn_state_conv: ::std::vec::Vec::new(),
-            gdn_state_ssm: ::std::vec::Vec::new(),
-            gdn_lanes_conv: ::std::vec::Vec::new(),
-            gdn_lanes_ssm: ::std::vec::Vec::new(),
-            gdn_state_indices: alloc_buffer(device, 16),
-            gdn_is_fresh: alloc_buffer(device, 16),
-            vision_rope_freqs: alloc_buffer(device, 16),
-            pixels: alloc_buffer(device, 16),
-            vision_pos_embeds: alloc_buffer(device, 16),
-            target_hidden: alloc_buffer(device, 16),
-            mm_embeds: alloc_buffer(device, 16),
-            mm_dst_rows: alloc_buffer(device, 16),
-            mrope_cos_sin: alloc_buffer(device, 16),
-            vision_cu_seqlens_full: alloc_buffer(device, 16),
-            vision_cu_seqlens_window: alloc_buffer(device, 16),
-            vision_window_index: alloc_buffer(device, 16),
-            vision_reverse_indices: alloc_buffer(device, 16),
-            vision_position_ids: alloc_buffer(device, 16),
-            draft_capture: alloc_buffer(device, 16),
-            draft: None,
-            written: Default::default(),
-        }
-    }
-
     /// The test weights' RMSNorm constants at `bucket_m` rows.
     fn rmsnorm_constants(bucket_m: u32) -> &'static [ConstantValue] {
         use crate::tape::ids::{BucketM, QSize, RmsNormEps};
         crate::tape::kernel_constants::RmsNormConstants {
-            bucket_m: BucketM(bucket_m),
-            q_size: QSize(<TestWeights as CanonicalParams>::Q_SIZE as u32),
-            rms_norm_eps: RmsNormEps(<TestWeights as CanonicalParams>::RMS_NORM_EPS),
+            bucket_m: BucketM::new(bucket_m),
+            q_size: QSize::new(<TestWeights as CanonicalParams>::Q_SIZE as u32),
+            rms_norm_eps: RmsNormEps::new(<TestWeights as CanonicalParams>::RMS_NORM_EPS),
             weight_offset: 0.0,
         }
         .into_baked()
@@ -2520,7 +2484,7 @@ mod tests {
                 threads_per_threadgroup: (crate::tape::kernel_constants::NORM_THREADS, 1, 1),
                 m_scaling: None,
             },
-            bindings: crate::interpreter::metal::lowered::baked(vec![
+            bindings: crate::tape::lowered::baked(vec![
                 Binding::ArenaSlot {
                     slot: 0,
                     binding_index: 0,
@@ -2532,7 +2496,7 @@ mod tests {
                 Binding::Source {
                     ix: RMSNORM,
                     which: WeightTensor::Weight,
-                    layer: LayerId(0),
+                    layer: LayerId::new(0),
                     binding_index: 2,
                 },
             ]),
@@ -2547,7 +2511,7 @@ mod tests {
                 threads_per_threadgroup: (crate::tape::kernel_constants::NORM_THREADS, 1, 1),
                 m_scaling: None,
             },
-            bindings: crate::interpreter::metal::lowered::baked(vec![
+            bindings: crate::tape::lowered::baked(vec![
                 Binding::ArenaSlot {
                     slot: 0,
                     binding_index: 0,
@@ -2559,7 +2523,7 @@ mod tests {
                 Binding::Source {
                     ix: RMSNORM,
                     which: WeightTensor::Weight,
-                    layer: LayerId(0),
+                    layer: LayerId::new(0),
                     binding_index: 2,
                 },
             ]),
@@ -2571,7 +2535,7 @@ mod tests {
         LoweredMetalTape {
             bucket_m,
             num_arena_slots: 2,
-            commands: crate::interpreter::metal::lowered::baked_commands(vec![
+            commands: crate::tape::lowered::baked_commands(vec![
                 rmsnorm.into(),
                 rmsnorm.into(),
                 fused_add_rmsnorm.into(),
@@ -2600,7 +2564,7 @@ mod tests {
             .mtl4_steps
             .as_ref()
             .expect("dispatch-only bucket bakes MTL4 steps")[step]
-            .dispatches
+            .commands
             .len()
     }
 
@@ -2796,11 +2760,13 @@ mod tests {
                 &pipelines,
                 &sources(&weights, &allocator, tapes),
                 &runtime,
-                None,
-                None,
-                share,
-                ranks,
-                None,
+                ArenaPlacement {
+                    residency: None,
+                    decode_rows: None,
+                    share,
+                    ranks,
+                    plan: None,
+                },
             )
         };
         const K: u64 = 1024;
@@ -2935,7 +2901,7 @@ mod tests {
             kernel: KernelId::AttentionViaCache,
             library: "attention",
             function: "attention_via_cache_v2_f16_specialized",
-            constants: crate::interpreter::metal::lowered::baked(vec![
+            constants: crate::tape::lowered::baked(vec![
                 ConstantValue::uint(0, TestWeights::HEAD_DIM),
                 ConstantValue::uint(1, TestWeights::NUM_Q_HEADS),
                 ConstantValue::uint(2, TestWeights::NUM_KV_HEADS),
@@ -2948,7 +2914,7 @@ mod tests {
                 threads_per_threadgroup: (TestWeights::HEAD_DIM, 1, 1),
                 m_scaling: None,
             },
-            bindings: crate::interpreter::metal::lowered::baked(vec![
+            bindings: crate::tape::lowered::baked(vec![
                 Binding::ArenaSlot {
                     slot: 0,
                     binding_index: 0,
@@ -2963,19 +2929,19 @@ mod tests {
                 },
                 Binding::Runtime {
                     kind: RuntimeBindingKind::BlockTable {
-                        layer: crate::interpreter::metal::ids::LayerId(0),
+                        layer: crate::tape::ids::LayerId::new(0),
                     },
                     binding_index: 3,
                 },
                 Binding::Runtime {
                     kind: RuntimeBindingKind::KvCacheK {
-                        layer: crate::interpreter::metal::ids::LayerId(0),
+                        layer: crate::tape::ids::LayerId::new(0),
                     },
                     binding_index: 4,
                 },
                 Binding::Runtime {
                     kind: RuntimeBindingKind::KvCacheV {
-                        layer: crate::interpreter::metal::ids::LayerId(0),
+                        layer: crate::tape::ids::LayerId::new(0),
                     },
                     binding_index: 5,
                 },
@@ -2984,8 +2950,7 @@ mod tests {
         let tape = LoweredMetalTape {
             bucket_m: 1,
             num_arena_slots: 2,
-            commands: crate::interpreter::metal::lowered::baked_commands(vec![attn.into()])
-                .expect("commands"),
+            commands: crate::tape::lowered::baked_commands(vec![attn.into()]).expect("commands"),
             splitk_scratch_bytes: 0,
             moe_scratch_bytes: 0,
             decode_partials: crate::tape::lowered::DecodePartials::default(),
@@ -3028,13 +2993,13 @@ mod tests {
     /// over arena slots `(0, 1)` for (out, in) and a `LinearLayer` weight, as the lowering pass
     /// builds one.
     fn build_gemm_command(bucket_m: u32, n: u32, k: u32) -> TapeCommand {
-        use crate::interpreter::metal::lowered::{Activation, Gemm, GemmDims, GemmWeight};
+        use crate::tape::lowered::{Activation, Gemm, GemmDims, GemmWeight};
         TapeCommand::Gemm(Gemm {
             dims: GemmDims { m: bucket_m, n, k },
             weight: GemmWeight {
                 ix: LINEAR,
                 which: WeightTensor::Weight,
-                layer: LayerId(0),
+                layer: LayerId::new(0),
             },
             out: Activation::Arena { slot: 0 },
             input: Activation::Arena { slot: 1 },
@@ -3054,8 +3019,7 @@ mod tests {
         let tape = LoweredMetalTape {
             bucket_m: 1,
             num_arena_slots: 2,
-            commands: crate::interpreter::metal::lowered::baked_commands(commands)
-                .expect("commands"),
+            commands: crate::tape::lowered::baked_commands(commands).expect("commands"),
             splitk_scratch_bytes: 0,
             moe_scratch_bytes: 0,
             decode_partials: crate::tape::lowered::DecodePartials::default(),
@@ -3086,7 +3050,7 @@ mod tests {
         assert_eq!(worker.bucket_bakings.len(), 1);
         let steps = worker.bucket_bakings[0].mtl4_steps.as_ref();
         let gates = (steps.into_iter().flatten())
-            .map(|s| s.runtime_gate.clone())
+            .map(|s| s.commands.iter().map(|c| c.launch.gate).collect())
             .collect();
         Some((steps.is_some(), gates))
     }
@@ -3166,7 +3130,7 @@ mod tests {
                 threads_per_threadgroup: (crate::tape::kernel_constants::NORM_THREADS, 1, 1),
                 m_scaling: None,
             },
-            bindings: crate::interpreter::metal::lowered::baked(vec![
+            bindings: crate::tape::lowered::baked(vec![
                 Binding::ArenaSlot {
                     slot: 0,
                     binding_index: 0,
@@ -3178,7 +3142,7 @@ mod tests {
                 Binding::Source {
                     ix: RMSNORM,
                     which: WeightTensor::Weight,
-                    layer: LayerId(0),
+                    layer: LayerId::new(0),
                     binding_index: 2,
                 },
             ]),
@@ -3220,7 +3184,7 @@ mod tests {
         let tape = LoweredMetalTape {
             bucket_m: 1,
             num_arena_slots: 2,
-            commands: crate::interpreter::metal::lowered::baked_commands(vec![
+            commands: crate::tape::lowered::baked_commands(vec![
                 rmsnorm_pre.into(),
                 build_gemm_command(1, 2048, 2048).into(),
                 rmsnorm_post.into(),

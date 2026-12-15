@@ -64,7 +64,7 @@ const LN2: f64 = std::f64::consts::LN_2;
 //===----------------------------------------------------------------------===//
 
 fn ssa(v: Ssa) -> KSsa {
-    KSsa(v.0)
+    KSsa::new(v.get())
 }
 
 /// Our element type as theirs.
@@ -144,6 +144,68 @@ fn irtype<'a>(t: &IrType, a: &'a Arena) -> Result<KIrType<'a>> {
 // Affine
 //===----------------------------------------------------------------------===//
 
+/// The wrapper an `affine_map<...>` or `affine_set<...>` attribute is written in: its
+/// prefix, the separator between the dimension list and the terms, and the name a
+/// refusal calls it by.
+struct AffineSyntax {
+    prefix: &'static str,
+    separator: &'static str,
+    noun: &'static str,
+}
+
+/// An affine attribute's dimension count and its non-empty, trimmed terms.
+struct AffineText<'t> {
+    num_dims: usize,
+    terms: Vec<&'t str>,
+}
+
+impl AffineSyntax {
+    /// `affine_map<(d0, ..) -> (results)>`.
+    const MAP: Self = Self {
+        prefix: "affine_map<",
+        separator: "->",
+        noun: "affine map",
+    };
+    /// `affine_set<(d0, ..) : (clauses)>`.
+    const SET: Self = Self {
+        prefix: "affine_set<",
+        separator: ":",
+        noun: "affine set",
+    };
+
+    /// Split `text` into its dimension count and its comma-separated terms. The
+    /// wrapper is optional; a missing separator is refused with the text.
+    fn read<'t>(&self, text: &'t str) -> Result<AffineText<'t>> {
+        let body = text
+            .trim()
+            .strip_prefix(self.prefix)
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or(text.trim());
+        let (dims, terms) = body.split_once(self.separator).ok_or_else(|| {
+            refuse(format!(
+                "{} `{text}` has no `{}`",
+                self.noun, self.separator
+            ))
+        })?;
+        let num_dims = dims
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .count();
+        let terms = terms
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        Ok(AffineText { num_dims, terms })
+    }
+}
+
 /// The bare-`dN` result list our passes emit, as their `AffineMap`.
 ///
 /// # THE SUBSET IS DELIBERATE AND IT IS CHECKED
@@ -155,34 +217,9 @@ fn irtype<'a>(t: &IrType, a: &'a Arena) -> Result<KIrType<'a>> {
 /// test covers. Their `affine.rs` is 1,378 lines; a partial reimplementation of it here
 /// that silently mishandles a `floordiv` would be the worst of the options.
 pub fn affine_map<'a>(text: &str, a: &'a Arena) -> Result<KMap<'a>> {
-    let body = text
-        .trim()
-        .strip_prefix("affine_map<")
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(text.trim());
-    let (dims, results) = body
-        .split_once("->")
-        .ok_or_else(|| refuse(format!("affine map `{text}` has no `->`")))?;
-
-    let num_dims = dims
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .split(',')
-        .filter(|s| !s.trim().is_empty())
-        .count();
-
+    let AffineText { num_dims, terms } = AffineSyntax::MAP.read(text)?;
     let mut exprs = Vec::new();
-    for r in results
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .split(',')
-    {
-        let r = r.trim();
-        if r.is_empty() {
-            continue;
-        }
+    for r in terms {
         exprs.push(affine_result(r, text, num_dims, a)?);
     }
     Ok(KMap {
@@ -252,34 +289,9 @@ fn affine_result<'a>(term: &str, whole: &str, num_dims: usize, a: &'a Arena) -> 
 /// >= 0`, the same convention, so each clause maps one-to-one. Anything else -- an
 /// > equality, a symbol, a product -- is refused by name.
 pub fn affine_set<'a>(text: &str, a: &'a Arena) -> Result<KSet<'a>> {
-    let body = text
-        .trim()
-        .strip_prefix("affine_set<")
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(text.trim());
-    let (dims, clauses) = body
-        .split_once(':')
-        .ok_or_else(|| refuse(format!("affine set `{text}` has no `:`")))?;
-
-    let num_dims = dims
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .split(',')
-        .filter(|s| !s.trim().is_empty())
-        .count();
-
+    let AffineText { num_dims, terms } = AffineSyntax::SET.read(text)?;
     let mut out = Vec::new();
-    for c in clauses
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .split(',')
-    {
-        let c = c.trim();
-        if c.is_empty() {
-            continue;
-        }
+    for c in terms {
         let lhs = c.strip_suffix(">= 0").map(str::trim).ok_or_else(|| {
             refuse(format!(
                 "affine set `{text}`: clause `{c}` is not `<expr> >= 0`. These passes emit \
@@ -671,7 +683,7 @@ struct Fresh(u32);
 
 impl Fresh {
     fn next(&mut self) -> KSsa {
-        let v = KSsa(self.0);
+        let v = KSsa::new(self.0);
         self.0 += 1;
         v
     }
@@ -1062,23 +1074,25 @@ fn generic_as_broadcast<'a>(op: &Op, a: &'a Arena) -> Result<Vec<Operation<'a>>>
 fn indirect_access_tile<'a>(op: &Op, a: &'a Arena) -> Result<Operation<'a>> {
     // `(base, captures.., index_view)`: the printed operand order, which `convert_indirect`
     // documents and `triton-superdsc-lower` reads `operands.last()` on.
-    if op.operands.len() < 3 {
-        return Err(refuse(format!(
-            "ktdp.construct_indirect_access_tile has {} operand(s); the form this crate emits is \
-             `(base, captures.., index_view)` with at least one capture, so fewer than three \
-             cannot be re-based onto their `(primary, index_views..)` layout",
-            op.operands.len()
-        )));
-    }
-    let base = op.operands[0];
-    let index_view = *op.operands.last().expect("checked");
-    let captures: Vec<Ssa> = op.operands[1..op.operands.len() - 1].to_vec();
+    let (base, captures, index_view): (Ssa, Vec<Ssa>, Ssa) = match op.operands.as_slice() {
+        [base, captures @ .., index_view] if !captures.is_empty() => {
+            (*base, captures.to_vec(), *index_view)
+        }
+        _ => {
+            return Err(refuse(format!(
+                "ktdp.construct_indirect_access_tile has {} operand(s); the form this crate emits is \
+                 `(base, captures.., index_view)` with at least one capture, so fewer than three \
+                 cannot be re-based onto their `(primary, index_views..)` layout",
+                op.operands.len()
+            )));
+        }
+    };
     let n_cap = captures.len();
 
-    let rank = op
+    let result_type = op
         .result_type()
-        .map(|t| t.rank())
         .ok_or_else(|| refuse("ktdp.construct_indirect_access_tile has no result type"))?;
+    let rank = result_type.rank();
 
     let kinds_attr = op
         .attr(&AttrKey::Other("per_dim_subscript_kinds".into()))
@@ -1141,7 +1155,7 @@ fn indirect_access_tile<'a>(op: &Op, a: &'a Arena) -> Result<Operation<'a>> {
         KOpKind::KtdpConstructIndirectAccessTile,
         &[ssa(base), ssa(index_view)],
     );
-    built.result_type = Some(irtype(op.result_type().expect("checked above"), a)?);
+    built.result_type = Some(irtype(result_type, a)?);
     let kind_refs: Vec<&str> = k_kinds.iter().map(|k| a.str(k.to_string())).collect();
     built = built
         .with_attr(a, KAttrKey::DimKinds, KAttr::StrList(a.names(kind_refs)))

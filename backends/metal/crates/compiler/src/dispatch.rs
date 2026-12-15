@@ -231,7 +231,7 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 quote! {
                     #[cfg(scratchy_target = "metal")]
                     ::scratchy_forward_compiler::inventory::submit! {
-                        ::scratchy_target_metal::MetalArchRegistration(#metal_row)
+                        ::scratchy_target_metal::MetalArchRegistration::new(#metal_row)
                     }
                 }
             })
@@ -249,7 +249,6 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         /// All tensors in `ctx` must be valid GPU memory; `device`
         /// must be the live backend device.
         #[cfg(scratchy_target = "metal")]
-        #[allow(clippy::too_many_arguments)]
         pub unsafe fn forward(
             w: &Weights,
             ctx: &crate::__gpu::ForwardCtx,
@@ -267,7 +266,6 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         /// # Safety
         /// Same as [`forward`].
         #[cfg(scratchy_target = "metal")]
-        #[allow(clippy::too_many_arguments)]
         pub unsafe fn forward_with_metal_followup(
             w: &Weights,
             ctx: &crate::__gpu::ForwardCtx,
@@ -312,7 +310,6 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         /// Same as [`forward`]; additionally, `body` must not retain
         /// any references to the encoder past its return.
         #[cfg(scratchy_target = "metal")]
-        #[allow(clippy::too_many_arguments)]
         pub unsafe fn forward_chain_with_encoder(
             w: &Weights,
             ctx: &crate::__gpu::ForwardCtx,
@@ -375,17 +372,13 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 }
             }
 
-            fn metal_off_tape(
-                &self,
-            ) -> &'static (dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync) {
+            fn metal_off_tape(&self) -> &'static ::scratchy_target_metal::off_tape::OffTapeKernels {
                 match self {
                     #(#metal_off_tape_arms)*
                 }
             }
 
-            fn metal_rungs(
-                &self,
-            ) -> &'static (dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync) {
+            fn metal_rungs(&self) -> &'static ::scratchy_target_metal::interpreter::metal::MetalRungs {
                 match self {
                     #(#metal_rungs_arms)*
                 }

@@ -1029,7 +1029,7 @@ impl SimpleBlockTracker {
             let first_token = k.first_token() as usize;
             let is_span_first_block =
                 first_token >= block_start && first_token < block_start + block_tokens.len();
-            if self.spans_config.debug {
+            if self.spans_config.get() {
                 tracing::debug!(
                     "[SPANS] Relocatable block (span_first_block={is_span_first_block}): \
                      parent {}",
@@ -1054,7 +1054,7 @@ impl SimpleBlockTracker {
         block_tokens.hash(&mut hasher);
 
         if matches!(kind, Some(BlockKind::Prefixed { .. })) {
-            if self.spans_config.debug {
+            if self.spans_config.get() {
                 tracing::debug!(
                     "[SPANS] Prefixed: including {} previous tokens in block hash",
                     all_tokens_before_block.len()
@@ -2437,7 +2437,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
 
         // An aborted request's last chunk may still be in flight: sealed blocks are journaled too.
         let sealed = self.register_full_blocks(request, num_full_blocks);
-        if self.spans_config.debug {
+        if self.spans_config.get() {
             let block_ids = &self.get_blocks(request.request_id)[0];
             for i in sealed {
                 tracing::debug!(
@@ -4118,16 +4118,17 @@ impl SchedulerInterface for Scheduler {
                 .map(|group| group.to_vec())
                 .collect();
             let reused = req_to_reused_blocks.get(&req.request_id).cloned();
-            let mut nrd = NewRequestData::new(
-                req.request_id,
-                Some(req.prompt_token_ids),
-                blocks,
-                req.num_computed_tokens,
-                Some(req.sampling_params),
-                req.mm_data,
-                req.block_annotations,
-                req.token_bound,
-            );
+            let mut nrd = NewRequestData {
+                req_id: req.request_id,
+                prompt_token_ids: Some(req.prompt_token_ids),
+                block_ids: blocks,
+                num_computed_tokens: req.num_computed_tokens,
+                sampling_params: Some(req.sampling_params),
+                mm_data: req.mm_data,
+                block_annotations: req.block_annotations,
+                reused_block_idxs: None,
+                token_bound: req.token_bound,
+            };
             nrd.reused_block_idxs = reused;
             nrd
         }));
@@ -4283,9 +4284,11 @@ mod tests {
             request_id,
             prompt_token_ids,
             sampling_params,
-            arrival_time,
-            client_index,
-            priority,
+            scratchy_core_common::Arrival {
+                arrival_time,
+                client_index,
+                priority,
+            },
             cache_salt,
             token_bound,
         )
@@ -6733,9 +6736,11 @@ mod tests {
                 max_tokens: Some(MAX_TOKENS),
                 ..Default::default()
             },
-            1.0,
-            0,
-            0,
+            scratchy_core_common::Arrival {
+                arrival_time: 1.0,
+                client_index: 0,
+                priority: 0,
+            },
             None,
             sched.token_window().bound(PROMPT, Some(MAX_TOKENS), false),
         );
@@ -6779,9 +6784,11 @@ mod tests {
                 max_tokens: Some(MAX_TOKENS),
                 ..Default::default()
             },
-            1.0,
-            0,
-            0,
+            scratchy_core_common::Arrival {
+                arrival_time: 1.0,
+                client_index: 0,
+                priority: 0,
+            },
             None,
             sched.token_window().bound(PROMPT, Some(MAX_TOKENS), false),
         );
@@ -7384,7 +7391,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn spans_config_enabled() -> SpansConfig {
-        SpansConfig { debug: false }
+        SpansConfig::new(false)
     }
 
     #[test]

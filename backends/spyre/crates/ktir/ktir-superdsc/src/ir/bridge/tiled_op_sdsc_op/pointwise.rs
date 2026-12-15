@@ -10,7 +10,7 @@ use crate::placement::BundleLayout;
 use crate::sdsc_abstract::{KindTag, StickKind, Stk};
 use crate::superdsc_opspec::{
     Allocation, AnyTensorArg, DataFormat, Df, Fp16, MbAxis, OpFunc, OpInfo, OpSpec, OutAxis, Role,
-    Scale, SdscFoldSet, TensorArg,
+    Scale, SdscFoldSet, TensorArg, TensorArgDecl,
 };
 use crate::work::{CoreDivision, EwDivision};
 
@@ -312,7 +312,7 @@ pub fn gather_copy_opspec(
     // gather's index may carry, whatever the value operands are. The gathered SOURCE takes the
     // chunk base AFTER the df is set (`set_offset_elems` scales by the word length itself).
     for a in op.args_mut().iter_mut() {
-        a.set_df(df).map_err(|e| e.0)?;
+        a.set_df(df).map_err(|e| e.get().to_owned())?;
     }
     if run.src_elems > 0 {
         op.args_mut()[0].set_offset_elems(run.src_elems);
@@ -421,7 +421,9 @@ pub fn assemble_gather_copy<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| {
-                crate::superdsc_error::SuperDscError(format!("assemble_gather_copy {op_name}: {e}"))
+                crate::superdsc_error::SuperDscError::new(format!(
+                    "assemble_gather_copy {op_name}: {e}"
+                ))
             })?;
         }
         // ⭐ THE SCATTER DESTINATION'S PLACEMENT HALF — the same stride-aware mint the raw door
@@ -441,14 +443,16 @@ pub fn assemble_gather_copy<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| {
-                crate::superdsc_error::SuperDscError(format!("assemble_gather_copy {op_name}: {e}"))
+                crate::superdsc_error::SuperDscError::new(format!(
+                    "assemble_gather_copy {op_name}: {e}"
+                ))
             })?;
         }
         crate::sdsc_abstract::GatherDest::CoreLocalLx => {
             if let Some(l) = layout
                 && !l.lx_core_local(dst)
             {
-                return Err(crate::superdsc_error::SuperDscError(format!(
+                return Err(crate::superdsc_error::SuperDscError::new(format!(
                     "assemble_gather_copy {op_name}: the copy states a CORE-LOCAL destination but \
                      the layout does not hold '{dst}' as core-local LX — the minted law and the \
                      layout disagree about where this run lands, so it addresses bytes neither \
@@ -473,8 +477,8 @@ pub fn assemble_gather_copy<T: crate::collective::Tp>(
             // first fp8 caller and states its own df at its own door.
             df: Df::Fp16,
             // ⛔ AND THE DESTINATION's base SEPARATELY, with the source's own base at its ZERO law. It
-            // used to be derived from the index base above; see `GatherCopy::dest_entry` for the
-            // measurement that separated them (a page-granular op names one entry at stick `r` but
+            // is not derived from the index base above; see `GatherCopy::dest_entry` for the
+            // measurement that separates them (a page-granular op names one entry at stick `r` but
             // writes run `r`, so the two advance at different rates). Both come from `copies()`, which
             // mints them from one request index. The KV pool's entries are GLOBAL block numbers — no
             // source base (the `GatherCopy` law).
@@ -487,7 +491,7 @@ pub fn assemble_gather_copy<T: crate::collective::Tp>(
         },
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_gather_copy {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_gather_copy {op_name}: {e}"))
     })?;
     // ⭐ THE DESTINATION MAY BE CORE-LOCAL LX — the chunk's V, landing in the scratchpad of the core whose
     // PV contracts it (`ChunkScratch::lx_form`). The copy keeps its own one-entry-per-core division; the
@@ -495,7 +499,7 @@ pub fn assemble_gather_copy<T: crate::collective::Tp>(
     crate::emit::apply_lx_residency(&mut op, layout)?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_gather_copy {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_gather_copy {op_name}: {e}"))
     })
 }
 
@@ -594,7 +598,7 @@ pub fn scatter_copy_opspec(
         OutView::at(0),
     )?;
     for a in op.args_mut().iter_mut() {
-        a.set_df(df).map_err(|e| e.0)?;
+        a.set_df(df).map_err(|e| e.get().to_owned())?;
     }
     if src_elems > 0 {
         op.args_mut()[0].set_offset_elems(src_elems);
@@ -712,7 +716,7 @@ pub fn page_gather_copy_opspec(
         OutView::at(0),
     )?;
     for a in op.args_mut().iter_mut() {
-        a.set_df(df).map_err(|e| e.0)?;
+        a.set_df(df).map_err(|e| e.get().to_owned())?;
     }
     op.attach_gather_index(gather, ins.len() - 1).ok_or_else(|| {
         format!(
@@ -832,22 +836,22 @@ fn landing_arg<DF: DataFormat>(
             DF::DF,
         ));
     Ok(AnyTensorArg::R4(
-        TensorArg::<4>::new(
+        TensorArg::<4>::new(TensorArgDecl {
             is_input,
-            name.to_string(),
+            name: name.to_string(),
             role,
-            [Scale::Active; 4],
-            plan.iter_syms(layout),
+            scale: [Scale::Active; 4],
+            device_dims: plan.iter_syms(layout),
             layout,
-            "out",
-            Allocation::Hbm,
-        )
-        .map_err(|e| e.0)?
+            stick: "out",
+            allocation: Allocation::Hbm,
+        })
+        .map_err(|e| e.get().to_owned())?
         .with_device_order(["x", "out", "y", "mb"])
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_frame(frame)
         .with_df(DF::DF)
-        .map_err(|e| e.0)?,
+        .map_err(|e| e.get().to_owned())?,
     ))
 }
 
@@ -968,22 +972,22 @@ pub fn index_select_opspec<L: LandingOp>(
     let plan = landing_plan(&dims)?;
     let layout = ["mb", "y", "x", "out"];
     let input = AnyTensorArg::R4(
-        TensorArg::<4>::new(
-            true,
-            src.to_string(),
-            L::IN_ROLE,
-            [Scale::Active; 4],
-            plan.iter_syms(layout),
+        TensorArg::<4>::new(TensorArgDecl {
+            is_input: true,
+            name: src.to_string(),
+            role: L::IN_ROLE,
+            scale: [Scale::Active; 4],
+            device_dims: plan.iter_syms(layout),
             layout,
-            "out",
-            Allocation::Hbm,
-        )
-        .map_err(|e| e.0)?
+            stick: "out",
+            allocation: Allocation::Hbm,
+        })
+        .map_err(|e| e.get().to_owned())?
         .with_device_order(["out", "x", "y", "mb"])
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_frame(crate::superdsc_opspec::ViewFrame::Own)
         .with_df(<L::In as DataFormat>::DF)
-        .map_err(|e| e.0)?,
+        .map_err(|e| e.get().to_owned())?,
     );
     let output = landing_arg::<L::Out>(
         false,
@@ -994,7 +998,7 @@ pub fn index_select_opspec<L: LandingOp>(
         rows,
         crate::superdsc_opspec::StickExtent::<L::Out>::new(cols.elems())?,
     )?;
-    let mut op = OpSpec::new(L::OP, plan, vec![input], output).map_err(|e| e.0)?;
+    let mut op = OpSpec::new(L::OP, plan, vec![input], output).map_err(|e| e.get().to_owned())?;
     op.attach_gather_index(gather.gather_index(), 0)
         .ok_or_else(|| {
             format!(
@@ -1077,23 +1081,23 @@ pub fn stick_permute_opspec(
             EwDivision::Law.resolve(false, false).splitter(),
             "out",
         )
-        .map_err(|e| e.0)?;
+        .map_err(|e| e.get().to_owned())?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
     let arg = |is_input: bool, name: &str, order: SprayOrder| -> Result<AnyTensorArg, String> {
         Ok(AnyTensorArg::R3(
-            TensorArg::<3>::new(
+            TensorArg::<3>::new(TensorArgDecl {
                 is_input,
-                name.to_string(),
-                Role::Output,
-                [Scale::Active, Scale::Active, Scale::Active],
-                plan.iter_syms(order.layout()),
-                order.layout(),
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+                name: name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active, Scale::Active, Scale::Active],
+                device_dims: plan.iter_syms(order.layout()),
+                layout: order.layout(),
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_row_blocked(matches!(df, Df::Fp32))
             // The stick-major side is iterated by its stick columns (`y` outermost).
             .with_frame(match order {
@@ -1101,12 +1105,12 @@ pub fn stick_permute_opspec(
                 SprayOrder::Inner => crate::superdsc_opspec::ViewFrame::Own,
             })
             .with_device_order(order.device_layout())
-            .map_err(|e| e.0)?,
+            .map_err(|e| e.get().to_owned())?,
         ))
     };
     let (input, output) = (arg(true, src, from)?, arg(false, dst, to)?);
     Ok(OpSpec::new(OpFunc::Identity, plan, vec![input], output)
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_time_tile(time_tile))
 }
 
@@ -1199,38 +1203,39 @@ pub fn stick_runs_copy_opspec(src: &str, dst: &str, runs: StickRuns) -> Result<O
             EwDivision::Law.resolve(false, false).splitter(),
             "out",
         )
-        .map_err(|e| e.0)?;
+        .map_err(|e| e.get().to_owned())?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
     let arg =
         |is_input: bool, name: &str, pitch: u32, elems: u32| -> Result<AnyTensorArg, String> {
-            let t = TensorArg::<3>::new(
+            let t = TensorArg::<3>::new(TensorArgDecl {
                 is_input,
-                name.to_string(),
-                Role::Output,
-                [Scale::Active, Scale::Active, Scale::Active],
-                plan.iter_syms(["mb", "y", "out"]),
-                ["mb", "y", "out"],
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+                name: name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active, Scale::Active, Scale::Active],
+                device_dims: plan.iter_syms(["mb", "y", "out"]),
+                layout: ["mb", "y", "out"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_offset(elems)
             // A run's sticks are its innermost dim, in dxp's innermost-first order.
             .with_device_order(crate::emit::SprayOrder::Inner.device_layout())
-            .map_err(|e| e.0)?;
+            .map_err(|e| e.get().to_owned())?;
             let t = if pitch == sticks {
                 t
             } else {
-                t.with_device_extent("y", pitch).map_err(|e| e.0)?
+                t.with_device_extent("y", pitch)
+                    .map_err(|e| e.get().to_owned())?
             };
             Ok(AnyTensorArg::R3(t))
         };
     let input = arg(true, src, src_pitch, src_elems)?;
     let output = arg(false, dst, dst_pitch, dst_elems)?;
     Ok(OpSpec::new(OpFunc::Identity, plan, vec![input], output)
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_time_tile(time_tile))
 }
 
@@ -1336,33 +1341,33 @@ pub fn stick_bands_opspec(
     let law = EwDivision::Law.resolve(false, false);
     let tiled = tile_op
         .tile(EwDivision::Law.budget(&tile_op), law.splitter(), "out")
-        .map_err(|e| e.0)?;
+        .map_err(|e| e.get().to_owned())?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
     let layout = ["mb", "out", "y"];
     let arg = |is_input: bool, b: BandAt<'_>| -> Result<AnyTensorArg, String> {
         Ok(AnyTensorArg::R3(
-            TensorArg::<3>::new(
+            TensorArg::<3>::new(TensorArgDecl {
                 is_input,
-                b.name.to_string(),
-                Role::Output,
-                [Scale::Active; 3],
-                plan.iter_syms(layout),
+                name: b.name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active; 3],
+                device_dims: plan.iter_syms(layout),
                 layout,
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             // A1-API: `with_df` is fallible once a stick pitch can freeze the df (A1 addition A07);
             // the df is stated BEFORE the pitch, as the freeze requires.
             .with_df(df)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             // The plane is stick-major at every rank — `[rows, bands · pitch]`, the arrangement
             // every other view of it states — so the rank-3 view is addressed as one.
             .with_row_blocked(true)
             // A1-API: `TensorArg::with_pitch::<OutAxis>` — the pitch on the STICK axis, named by
             // its marker type; the back gap (`pitch − band`, whole sticks) is A1's `Pitch::past`.
             .with_pitch::<OutAxis>(&plan, pitch_sticks * lanes)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_offset(
                 crate::addr::rc_of(rows, plane_cols, 0, b.stick * lanes, df).into_raw_elems(),
             ),
@@ -1374,7 +1379,7 @@ pub fn stick_bands_opspec(
         .collect::<Result<Vec<_>, _>>()?;
     let out = arg(false, output)?;
     Ok(OpSpec::new(func, plan, ins, out)
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_time_tile(time_tile))
 }
 
@@ -1526,22 +1531,22 @@ fn trip_batches_arg(
     df: Df,
 ) -> Result<AnyTensorArg, String> {
     Ok(AnyTensorArg::R3(
-        TensorArg::<3>::new(
+        TensorArg::<3>::new(TensorArgDecl {
             is_input,
-            name.to_string(),
-            Role::Output,
+            name: name.to_string(),
+            role: Role::Output,
             scale,
-            plan.iter_syms(["x", "mb", "out"]),
-            ["x", "mb", "out"],
-            "out",
-            Allocation::Hbm,
-        )
-        .map_err(|e| e.0)?
+            device_dims: plan.iter_syms(["x", "mb", "out"]),
+            layout: ["x", "mb", "out"],
+            stick: "out",
+            allocation: Allocation::Hbm,
+        })
+        .map_err(|e| e.get().to_owned())?
         .with_df(df)
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_frame(crate::superdsc_opspec::ViewFrame::FoldedRows)
         .with_device_order(["mb", "x", "out"])
-        .map_err(|e| e.0)?,
+        .map_err(|e| e.get().to_owned())?,
     ))
 }
 
@@ -1616,7 +1621,7 @@ where
         .unwrap_or(1);
     let tiled = tile_op
         .tile(division.budget, division.splitter, "out")
-        .map_err(|e| e.0)?;
+        .map_err(|e| e.get().to_owned())?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
     let device_dims = plan.iter_syms(["mb", "out", "y"]);
     // ── STICK-MAJOR RESIDUAL ── a whole-tensor residual pointwise op writes FLAT (rank-3
@@ -1635,32 +1640,32 @@ where
         }
         if stickmajor {
             Ok(AnyTensorArg::R2(
-                TensorArg::<2>::new(
+                TensorArg::<2>::new(TensorArgDecl {
                     is_input,
-                    name.to_string(),
-                    Role::Output,
-                    [Scale::Active, Scale::Active],
-                    device_dims_r2,
-                    ["mb", "out"],
-                    "out",
-                    Allocation::Hbm,
-                )
-                .map_err(|e| e.0)?
+                    name: name.to_string(),
+                    role: Role::Output,
+                    scale: [Scale::Active, Scale::Active],
+                    device_dims: device_dims_r2,
+                    layout: ["mb", "out"],
+                    stick: "out",
+                    allocation: Allocation::Hbm,
+                })
+                .map_err(|e| e.get().to_owned())?
                 .with_offset(off),
             ))
         } else {
             Ok(AnyTensorArg::R3(
-                TensorArg::<3>::new(
+                TensorArg::<3>::new(TensorArgDecl {
                     is_input,
-                    name.to_string(),
-                    Role::Output,
-                    [Scale::Active, Scale::Active, Scale::Active],
+                    name: name.to_string(),
+                    role: Role::Output,
+                    scale: [Scale::Active, Scale::Active, Scale::Active],
                     device_dims,
-                    ["mb", "out", "y"],
-                    "out",
-                    Allocation::Hbm,
-                )
-                .map_err(|e| e.0)?
+                    layout: ["mb", "out", "y"],
+                    stick: "out",
+                    allocation: Allocation::Hbm,
+                })
+                .map_err(|e| e.get().to_owned())?
                 .with_offset(off),
             ))
         }
@@ -1676,31 +1681,49 @@ where
     let output = match out_view.scatter_interleave {
         None => mk(false, o_name, out_view.offset)?,
         Some(interleave) => AnyTensorArg::R3(
-            TensorArg::<3>::new(
-                false,
-                o_name.to_string(),
-                Role::Output,
-                [Scale::Active, Scale::Active, Scale::Active],
-                plan.iter_syms(["mb", "y", "out"]),
-                ["mb", "y", "out"],
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+            TensorArg::<3>::new(TensorArgDecl {
+                is_input: false,
+                name: o_name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active, Scale::Active, Scale::Active],
+                device_dims: plan.iter_syms(["mb", "y", "out"]),
+                layout: ["mb", "y", "out"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             .with_offset(out_view.offset)
             .with_device_extent("y", interleave)
-            .map_err(|e| e.0)?,
+            .map_err(|e| e.get().to_owned())?,
         ),
     };
 
     Ok(OpSpec::new(op, plan, ins, output)
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_op_info(if op.needs_sfp_const_table() {
             OpInfo::SfpConstTable
         } else {
             OpInfo::None
         })
         .with_time_tile(time_tile))
+}
+
+/// An ALREADY-LOWERED `TileOp` with the untouched `rows` by `cols` it was lowered from (see
+/// [`pointwise_broadcast_opspec_from_tile`] for why those are not re-derived from `tile_op.dims`).
+#[derive(Clone, Copy)]
+pub struct TiledRows<'a> {
+    pub tile_op: &'a TileOp,
+    pub rows: u32,
+    pub cols: u32,
+}
+
+/// A pointwise op's output: its device name, the corner it writes at, and whether its handle is
+/// head-major (`Flat`).
+#[derive(Clone, Copy)]
+pub struct EwOutput<'a> {
+    pub o_name: &'a str,
+    pub out_offset: OutCorner,
+    pub head_major: bool,
 }
 
 /// TileIR → SdscOp for the [`EwOperand`]-broadcast pointwise family: takes an ALREADY-LOWERED
@@ -1715,16 +1738,19 @@ where
 /// pins). A gathered op passes [`CoreDivision::Gathered`] — its [`crate::work::GatherSplit`] is minted from
 /// its entries, not resolved from a layout, because only the entry axis may carry a split (the
 /// `skip_addr` law; see [`crate::work::GatherSplit`]).
-#[allow(clippy::too_many_arguments)]
 pub fn pointwise_broadcast_opspec_from_tile(
-    tile_op: &TileOp,
-    rows: u32,
-    cols: u32,
+    TiledRows {
+        tile_op,
+        rows,
+        cols,
+    }: TiledRows<'_>,
     op: OpFunc,
     inputs: &[EwOperand<'_>],
-    o_name: &str,
-    out_offset: OutCorner,
-    head_major: bool,
+    EwOutput {
+        o_name,
+        out_offset,
+        head_major,
+    }: EwOutput<'_>,
     layout: Option<&BundleLayout>,
     division: CoreDivision,
 ) -> Result<OpSpec, String> {
@@ -1869,14 +1895,14 @@ pub fn pointwise_broadcast_opspec_from_tile(
     let tiled = match (&division, spray_rows) {
         (CoreDivision::Gathered(g), None) => tile_op
             .tile(crate::device_gen::whole(), |_, _| g.splits(), "out")
-            .map_err(|e| e.0)?,
+            .map_err(|e| e.get().to_owned())?,
         (CoreDivision::Ew(EwDivision::Law), Some(rows)) => tile_op
             .tile(
                 crate::device_gen::whole(),
                 crate::work::distribute_cores_layout_first(rows),
                 "out",
             )
-            .map_err(|e| e.0)?,
+            .map_err(|e| e.get().to_owned())?,
         (CoreDivision::Ew(d), None) => {
             let d = match (d, layout) {
                 (EwDivision::Law, Some(l)) => l.ew_law(stickmajor, core_local),
@@ -1908,7 +1934,7 @@ pub fn pointwise_broadcast_opspec_from_tile(
             }
             tile.op()
                 .tile(d.budget(tile.op()), d.splitter(), "out")
-                .map_err(|e| e.0)?
+                .map_err(|e| e.get().to_owned())?
         }
         (stated, Some(_)) => {
             return Err(format!(
@@ -1994,55 +2020,59 @@ pub fn pointwise_broadcast_opspec_from_tile(
             return trip_batches_arg(is_input, name, scale, &plan, df);
         }
         if stickmajor {
-            let t = TensorArg::<2>::new(
+            let t = TensorArg::<2>::new(TensorArgDecl {
                 is_input,
-                name.to_string(),
-                Role::Output,
-                [scale[0], scale[1]],
-                device_dims_r2,
-                ["mb", "out"],
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+                name: name.to_string(),
+                role: Role::Output,
+                scale: [scale[0], scale[1]],
+                device_dims: device_dims_r2,
+                layout: ["mb", "out"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             .with_offset(off)
             .with_df(df)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_row_blocked(matches!(df, Df::Fp32));
             let t = match dev_rows {
-                Some(p) => t.with_pitch::<MbAxis>(&plan, p).map_err(|e| e.0)?,
+                Some(p) => t
+                    .with_pitch::<MbAxis>(&plan, p)
+                    .map_err(|e| e.get().to_owned())?,
                 None => t,
             };
             Ok(AnyTensorArg::R2(t))
         } else {
             Ok(AnyTensorArg::R3({
-                let t = TensorArg::<3>::new(
+                let t = TensorArg::<3>::new(TensorArgDecl {
                     is_input,
-                    name.to_string(),
-                    Role::Output,
+                    name: name.to_string(),
+                    role: Role::Output,
                     scale,
                     device_dims,
-                    match spray {
+                    layout: match spray {
                         Some(order) => order.layout(),
                         None => ["mb", "out", "y"],
                     },
-                    "out",
-                    Allocation::Hbm,
-                )
-                .map_err(|e| e.0)?
+                    stick: "out",
+                    allocation: Allocation::Hbm,
+                })
+                .map_err(|e| e.get().to_owned())?
                 .with_offset(off)
                 .with_df(df)
-                .map_err(|e| e.0)?
+                .map_err(|e| e.get().to_owned())?
                 .with_row_blocked(matches!(df, Df::Fp32));
                 let t = match dev_rows {
-                    Some(p) => t.with_pitch::<MbAxis>(&plan, p).map_err(|e| e.0)?,
+                    Some(p) => t
+                        .with_pitch::<MbAxis>(&plan, p)
+                        .map_err(|e| e.get().to_owned())?,
                     None => t,
                 };
                 // A spray's two row dims go to dxp innermost first.
                 match spray {
                     Some(order) => t
                         .with_device_order(order.device_layout())
-                        .map_err(|e| e.0)?,
+                        .map_err(|e| e.get().to_owned())?,
                     None => t,
                 }
             }))
@@ -2075,7 +2105,7 @@ pub fn pointwise_broadcast_opspec_from_tile(
         out_row_window.map(|w| w.parent_rows()),
     )?;
     Ok(OpSpec::new(op, plan, ins, output)
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_op_info(if op.needs_sfp_const_table() {
             OpInfo::SfpConstTable
         } else {
@@ -2089,13 +2119,14 @@ pub fn pointwise_broadcast_opspec_from_tile(
 /// params (needed for the SFP-transcendental guard and the stickmajor block-alignment calc — see
 /// [`pointwise_broadcast_opspec_from_tile`]'s doc for why they are not re-derived from
 /// `tile_op.dims`).
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_pointwise_broadcast_off_from_tile<T: crate::collective::Tp, O: KindTag>(
-    op_name: &str,
+    super::OpDecl {
+        op_name,
+        op_func,
+        rows,
+        cols,
+    }: super::OpDecl<'_>,
     tile_op: &TileOp,
-    op_func: &'static str,
-    rows: u32,
-    cols: u32,
     inputs: &[EwOperand<'_>],
     o: &Stk<O>,
     out_offset: impl Into<OutCorner>,
@@ -2118,7 +2149,9 @@ pub fn assemble_pointwise_broadcast_off_from_tile<T: crate::collective::Tp, O: K
         layout,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_pointwise_broadcast {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_pointwise_broadcast {op_name}: {e}"
+        ))
     })?;
     // ⛔ ONE SHARED LIST, NOT A SECOND COPY. This was a verbatim duplicate of the `const` in
     // `emit::assemble_pointwise_broadcast_off`, so a fix had to land in both — and `"mish"` had been
@@ -2128,7 +2161,7 @@ pub fn assemble_pointwise_broadcast_off_from_tile<T: crate::collective::Tp, O: K
         && cols > Fp16::ELEMS_PER_STICK
         && inputs.iter().any(|i| i.out_broadcast())
     {
-        return Err(crate::superdsc_error::SuperDscError(format!(
+        return Err(crate::superdsc_error::SuperDscError::new(format!(
             "[superdsc sfp-transcendental-guard] {op_name}: SFP `{op_func}` emitted at \
              multi-stick width (cols={cols} > {}) with an OUT-BROADCAST (reduction) input — \
              the full-width-transcendental geometry that CRASHES the dxp compile (map::at in \
@@ -2139,23 +2172,31 @@ pub fn assemble_pointwise_broadcast_off_from_tile<T: crate::collective::Tp, O: K
         )));
     }
     let op = pointwise_broadcast_opspec_from_tile(
-        tile_op,
-        rows,
-        cols,
+        TiledRows {
+            tile_op,
+            rows,
+            cols,
+        },
         op_func_from_str(op_func),
         inputs,
-        o_name,
-        out_offset,
-        head_major,
+        EwOutput {
+            o_name,
+            out_offset,
+            head_major,
+        },
         layout,
         CoreDivision::Ew(EwDivision::Law),
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_pointwise_broadcast {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_pointwise_broadcast {op_name}: {e}"
+        ))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_pointwise_broadcast {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_pointwise_broadcast {op_name}: {e}"
+        ))
     })
 }
 
@@ -2180,11 +2221,11 @@ pub fn assemble_pointwise_seeded_from_tile<T: crate::collective::Tp>(
         layout,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_pointwise {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_pointwise {op_name}: {e}"))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_pointwise {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_pointwise {op_name}: {e}"))
     })
 }
 
@@ -2344,10 +2385,10 @@ mod stick_permute_tests {
         let sdsc = crate::emit::emit_sdsc("permute_o1", &op, &folds, None).expect("it emits");
         let dsc = &sdsc.dscs_["permute_o1"];
         let side = |i: usize| {
-            let n = &dsc.scheduleTree_[i];
+            let n = &dsc.schedule_tree[i];
             (
-                n.layoutDimOrder_.to_vec(),
-                serde_json::to_value(&n.maxDimSizes_).expect("the walk serializes"),
+                n.layout_dim_order.to_vec(),
+                serde_json::to_value(&n.max_dim_sizes).expect("the walk serializes"),
             )
         };
         assert_eq!(

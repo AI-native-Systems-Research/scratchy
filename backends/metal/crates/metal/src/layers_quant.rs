@@ -14,7 +14,7 @@ use anyhow::Result;
 // The tree's one `float8_e4m3fn` decode: the NVFP4 fold turns its per-block scales to `f32` with it.
 use scratchy_layers::{Embedding, Linear, LinearLayer};
 use scratchy_quantizations::{
-    AffineQuantEmbedding, AffineQuantLinear, Nvfp4Linear, affine_dequant_b4_to_dtype,
+    AffineQuantEmbedding, AffineQuantLinear, AffineWeight, Nvfp4Linear, affine_dequant_b4_to_dtype,
 };
 use scratchy_tensors::fp8::e4m3_to_f32;
 use scratchy_tensors::{DType, GpuTensor, WeightSource};
@@ -35,9 +35,9 @@ use crate::weights::GpuWeights;
 /// `(weight, n, k)`.
 ///
 /// Uses ONLY the frozen `WeightSource` vocabulary (`take_cpu` +
-/// `alloc_packed_from_host`); the dequant arithmetic is byte-for-byte the math
-/// that used to live in `GpuWeights::take_affine_dequant_b4_bytes`. NOTE: the
-/// `take_cpu` read copies the small packed 4-bit weight (vs the old zero-copy
+/// `alloc_packed_from_host`); the dequant arithmetic is the pure
+/// [`affine_dequant_b4_to_dtype`] math, byte for byte. NOTE: the
+/// `take_cpu` read copies the small packed 4-bit weight (not a zero-copy
 /// mmap read) — one extra small copy at load, correctness-preserving.
 /// Number of u32 columns MLX-affine packing produces for `k` elements at
 /// `bits` width: a continuous LSB-first bitstream, `ceil(k * bits / 32)`
@@ -123,7 +123,17 @@ fn affine_dequant_b4_bytes<W: WeightSource + ?Sized>(
     );
 
     let out_bytes = affine_dequant_b4_to_dtype(
-        &w_bytes, &s_bytes, &b_bytes, n, k, group_size, bits, s_dtype, dtype_out,
+        AffineWeight {
+            weight_bytes: &w_bytes,
+            scales_bytes: &s_bytes,
+            biases_bytes: &b_bytes,
+            n,
+            k,
+            group_size,
+            bits,
+            scale_dtype: s_dtype,
+        },
+        dtype_out,
     )?;
     Ok((out_bytes, n, k))
 }

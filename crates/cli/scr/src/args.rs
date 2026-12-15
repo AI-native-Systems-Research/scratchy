@@ -513,7 +513,6 @@ impl ServeArgs {
     ///
     /// Priority: positional `model_tag` > `--model` flag > VLLM_MODEL env var.
     /// Returns an error if none is specified.
-    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
     pub fn resolved_model(&self) -> Result<String, String> {
         if let Some(ref tag) = self.model_tag {
             Ok(tag.clone())
@@ -622,7 +621,6 @@ pub struct ChatArgs {
 #[cfg(any(feature = "chat", feature = "fetch"))]
 impl ChatArgs {
     /// Resolve the effective model path/ID (if any).
-    #[cfg_attr(not(feature = "chat"), allow(dead_code))]
     pub fn resolved_model(&self) -> Option<String> {
         self.model_tag.clone().or_else(|| self.model.clone())
     }
@@ -745,7 +743,6 @@ pub struct BatchArgs {
 
 impl BatchArgs {
     /// Resolve the effective model path/ID.
-    #[cfg_attr(not(any(feature = "chat", feature = "serve")), allow(dead_code))]
     pub fn resolved_model(&self) -> Result<String, String> {
         if let Some(ref tag) = self.model_tag {
             Ok(tag.clone())
@@ -778,7 +775,19 @@ pub struct ConvertArgs {
 #[command(override_usage = "scr model rm <MODEL>")]
 pub struct RmArgs {
     /// Model to remove (e.g. "google/gemma-2-2b"). Must match the model ID shown by `scr model ls`.
-    pub model: String,
+    model: String,
+}
+
+impl RmArgs {
+    /// The arguments that remove `model`.
+    pub fn new(model: String) -> Self {
+        Self { model }
+    }
+
+    /// The model to remove.
+    pub fn get(&self) -> &str {
+        &self.model
+    }
 }
 
 /// Arguments for `scr model ls` / `scr model list`.

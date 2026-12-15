@@ -10,14 +10,12 @@
 //! Run: cargo test -p scratchy-target-metal --release --test verify_packed_attention_test -- \
 //!     --ignored --nocapture
 
-mod common;
-
 use half::bf16;
 use objc2_metal::{MTLBuffer, MTLSize};
 use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::mtl4_dispatch::{
-    Mtl4DispatchBatch, read_slice, shared_slice, shared_zeroed,
+    Mtl4DispatchBatch, ThreadgroupGrid, read_slice, shared_slice, shared_zeroed,
 };
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
@@ -61,7 +59,7 @@ fn split_verify_attention_matches_the_plain_tile() {
         eprintln!("skipping: no Metal device");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
         eprintln!("skipping: no NAX");
         return;
     }
@@ -88,6 +86,7 @@ fn split_verify_attention_matches_the_plain_tile() {
             ConstantValue::uint(6, (seqs * pages) as u32),
             ConstantValue::int(7, 0),
             ConstantValue::uint(99, 0),
+            scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes(),
         ];
         let tile = scratchy_target_metal::steel_paged::NaxTile::of(HD as u32, BS as u32)
             .expect("NAX bd256");
@@ -162,8 +161,10 @@ fn split_verify_attention_matches_the_plain_tile() {
             &[],
             &[],
             &[&k, &v],
-            size(1, NQ, seqs),
-            size(256, 1, 1),
+            ThreadgroupGrid {
+                threadgroups: size(1, NQ, seqs),
+                threads_per_threadgroup: size(256, 1, 1),
+            },
         );
         b.encode(
             &pack,
@@ -171,8 +172,10 @@ fn split_verify_attention_matches_the_plain_tile() {
             &[],
             &[],
             &[],
-            size(tile.bq() as usize, NKV, seqs),
-            size(HD, 1, 1),
+            ThreadgroupGrid {
+                threadgroups: size(tile.bq() as usize, NKV, seqs),
+                threads_per_threadgroup: size(HD, 1, 1),
+            },
         );
         b.barrier();
         let mut bind = paged(&o_split, &qp).to_vec();
@@ -183,8 +186,10 @@ fn split_verify_attention_matches_the_plain_tile() {
             &[],
             &[],
             &[&k, &v],
-            size(SPLITS, NKV, seqs),
-            size(256, 1, 1),
+            ThreadgroupGrid {
+                threadgroups: size(SPLITS, NKV, seqs),
+                threads_per_threadgroup: size(256, 1, 1),
+            },
         );
         b.barrier();
         b.encode(
@@ -193,8 +198,10 @@ fn split_verify_attention_matches_the_plain_tile() {
             &[],
             &[],
             &[],
-            size(tokens, NQ, 1),
-            size(32 * combine_groups as usize, 1, 1),
+            ThreadgroupGrid {
+                threadgroups: size(tokens, NQ, 1),
+                threads_per_threadgroup: size(32 * combine_groups as usize, 1, 1),
+            },
         );
         b.commit(true);
         let a: Vec<u16> = read_slice(&o_plain, tokens * NQ * HD);

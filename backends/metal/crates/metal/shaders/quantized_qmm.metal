@@ -574,6 +574,64 @@ METAL_FUNC void qmm_t_impl_inline(
 }
 
 // ─────────────────────────────────────────────────────────────────
+// affine_qmm_t_slab — the body of `affine_qmm_t_kernel` and
+// `affine_gather_qmm_t_kernel`: slab `slab` of a stack of [N(out), K(in)]
+// affine weights (a per-head matmul's head, a MoE expert; slab 0 of a
+// plain matrix) times `x` (row stride `ldx`) into `y` (row stride `ldy`).
+// The kernels pick the slab and declare the threadgroup tiles, which
+// only a kernel's own scope holds.
+// ─────────────────────────────────────────────────────────────────
+
+template <typename T_act, typename T_compute, typename T_scale,
+          int group_size, int bits, bool aligned_N, bool fp4>
+METAL_FUNC void affine_qmm_t_slab(
+    const device uint32_t*  w,
+    const device T_scale*   scales,
+    const device T_scale*   biases,
+    const device T_act*     x,
+    device T_act*           y,
+    threadgroup T_compute*  Xs,
+    threadgroup T_compute*  Ws,
+    threadgroup float*      out_scratch,
+    const uint              slab,
+    const int               ldx,
+    const int               ldy,
+    uint  simd_group_id,
+    uint  simd_lane_id,
+    uint3 tgid)
+{
+  constexpr int pack_factor    = get_pack_factor<bits, 8>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+
+  // Per-slab strides (mlx quantized.h:2298-2304, transpose):
+  //   w:      N rows × (K * bytes_per_pack / pack_factor) packed bytes
+  //   scales/biases: N rows × (K / group_size) groups
+  const int K_w = QMM_K * bytes_per_pack / pack_factor;
+  const int K_g = QMM_K / group_size;
+  const size_t w_stride = size_t(QMM_N) * size_t(K_w);   // bytes
+  const size_t s_stride = size_t(QMM_N) * size_t(K_g);   // elements
+  const device uint32_t* w_s = (const device uint32_t*)(
+      (const device uint8_t*)w + size_t(slab) * w_stride);
+  const device T_scale* s_s = scales + size_t(slab) * s_stride;
+  const device T_scale* b_s = biases + size_t(slab) * s_stride;
+
+  static_assert(!fp4 || !AFFINE_CODES_OFFSET8, "FP4 codes are read as written");
+  if constexpr (bits == 4 && AFFINE_CODES_OFFSET8) {
+  qmm_t_impl_inline<T_act, T_compute, T_scale, group_size, bits, aligned_N, false, true>(
+      w_s, s_s, b_s, x, y,
+      Xs, Ws, out_scratch,
+      QMM_K, QMM_N, QMM_M, /*K_eff=*/QMM_K, ldx, ldy,
+      simd_group_id, simd_lane_id, tgid);
+  } else {
+  qmm_t_impl_inline<T_act, T_compute, T_scale, group_size, bits, aligned_N, fp4>(
+      w_s, s_s, b_s, x, y,
+      Xs, Ws, out_scratch,
+      QMM_K, QMM_N, QMM_M, /*K_eff=*/QMM_K, ldx, ldy,
+      simd_group_id, simd_lane_id, tgid);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────
 // affine_qmm_t kernel wrapper — quantized.h:1707-1778
 //
 // batched=0 only; batched=1 needs `adjust_matrix_offsets`
@@ -597,36 +655,20 @@ template <typename T_act, typename T_compute, typename T_scale,
 {
   constexpr int BM = 32, BN = 32, BK = 32;
   constexpr int BK_padded = BK + 16 / int(sizeof(T_compute));
-  // A per-head matmul's head (QMM_HEADS): its weight block, scales and biases, as the MoE
-  // gather's expert slab; its part of the input rows and of the output rows. Planes regroup a
-  // whole matrix's codes, never a head's block.
+  // A per-head matmul's head (QMM_HEADS) is its slab, as the MoE gather's expert is; its part
+  // of the input rows and of the output rows. Planes regroup a whole matrix's codes, never a
+  // head's block.
   static_assert(!QMM_HEADS_SET || !(AFFINE_CODES_PLANES && bits == 4),
                 "a per-head matmul's codes are row-major");
   const uint head = QMM_HEADS_SET ? tgid.z : 0u;
-  const size_t w_head = size_t(head) * size_t(QMM_N)
-      * size_t(QMM_K * get_bytes_per_pack<bits>() / get_pack_factor<bits, 8>());
-  const size_t s_head = size_t(head) * size_t(QMM_N) * size_t(QMM_K / group_size);
-  const device uint32_t* w_h = (const device uint32_t*)((const device uint8_t*)w + w_head);
-  const device T_scale* s_h = scales + s_head;
-  const device T_scale* b_h = biases + s_head;
   const device T_act* x_h = x + size_t(head) * size_t(QMM_HEADS_SET ? QMM_IN_STRIDE : 0);
   device T_act* y_h = y + size_t(head) * size_t(QMM_HEAD_OUT);
   threadgroup T_compute Xs[BM * BK_padded];
   threadgroup T_compute Ws[BN * BK_padded];
   threadgroup float out_scratch[BM * BN];
-  if constexpr (bits == 4 && AFFINE_CODES_OFFSET8) {
-  qmm_t_impl_inline<T_act, T_compute, T_scale, group_size, bits, aligned_N, false, true>(
-      w_h, s_h, b_h, x_h, y_h,
-      Xs, Ws, out_scratch,
-      QMM_K, QMM_N, QMM_M, /*K_eff=*/QMM_K, QMM_LDX, QMM_LDY,
+  affine_qmm_t_slab<T_act, T_compute, T_scale, group_size, bits, aligned_N, false>(
+      w, scales, biases, x_h, y_h, Xs, Ws, out_scratch, head, QMM_LDX, QMM_LDY,
       simd_group_id, simd_lane_id, tgid);
-  } else {
-  qmm_t_impl_inline<T_act, T_compute, T_scale, group_size, bits, aligned_N>(
-      w_h, s_h, b_h, x_h, y_h,
-      Xs, Ws, out_scratch,
-      QMM_K, QMM_N, QMM_M, /*K_eff=*/QMM_K, QMM_LDX, QMM_LDY,
-      simd_group_id, simd_lane_id, tgid);
-  }
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -660,41 +702,15 @@ template <typename T_act, typename T_compute, typename T_scale,
 {
   constexpr int BM = 32, BN = 32, BK = 32;
   constexpr int BK_padded = BK + 16 / int(sizeof(T_compute));
-  constexpr int pack_factor    = get_pack_factor<bits, 8>();
-  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
-
-  // Per-expert weight slab strides (mlx quantized.h:2298-2304, transpose):
-  //   w:      N rows × (K * bytes_per_pack / pack_factor) packed bytes
-  //   scales/biases: N rows × (K / group_size) groups
   const uint expert = indices[tgid.y * uint(BM)];
   // Sentinel tile (trailing padded rows beyond the real Mpad) → skip.
   if (expert >= uint(QMM_NUM_EXPERTS)) return;
-  const int K_w = QMM_K * bytes_per_pack / pack_factor;
-  const int K_g = QMM_K / group_size;
-  const size_t w_stride = size_t(QMM_N) * size_t(K_w);   // bytes
-  const size_t s_stride = size_t(QMM_N) * size_t(K_g);   // elements
-  const device uint32_t* w_e = (const device uint32_t*)(
-      (const device uint8_t*)w + size_t(expert) * w_stride);
-  const device T_scale* s_e = scales + size_t(expert) * s_stride;
-  const device T_scale* b_e = biases + size_t(expert) * s_stride;
-
   threadgroup T_compute Xs[BM * BK_padded];
   threadgroup T_compute Ws[BN * BK_padded];
   threadgroup float out_scratch[BM * BN];
-  static_assert(!fp4 || !AFFINE_CODES_OFFSET8, "FP4 codes are read as written");
-  if constexpr (bits == 4 && AFFINE_CODES_OFFSET8) {
-  qmm_t_impl_inline<T_act, T_compute, T_scale, group_size, bits, aligned_N, false, true>(
-      w_e, s_e, b_e, x, y,
-      Xs, Ws, out_scratch,
-      QMM_K, QMM_N, QMM_M, /*K_eff=*/QMM_K, QMM_K, QMM_N,
+  affine_qmm_t_slab<T_act, T_compute, T_scale, group_size, bits, aligned_N, fp4>(
+      w, scales, biases, x, y, Xs, Ws, out_scratch, expert, QMM_K, QMM_N,
       simd_group_id, simd_lane_id, tgid);
-  } else {
-  qmm_t_impl_inline<T_act, T_compute, T_scale, group_size, bits, aligned_N, fp4>(
-      w_e, s_e, b_e, x, y,
-      Xs, Ws, out_scratch,
-      QMM_K, QMM_N, QMM_M, /*K_eff=*/QMM_K, QMM_K, QMM_N,
-      simd_group_id, simd_lane_id, tgid);
-  }
 }
 
 // ─────────────────────────────────────────────────────────────────

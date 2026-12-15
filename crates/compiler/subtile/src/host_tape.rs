@@ -52,12 +52,36 @@ use core::fmt;
 
 /// A tensor's launch-ABI id — the same `t{id}` space the bundle's placements use.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct TensorId(pub u32);
+pub struct TensorId(u32);
+
+impl TensorId {
+    /// The tensor `t{v}`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its launch-ABI id.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// Which kernel a step runs. Opaque to the player: it is an index into whatever
 /// table the target's launcher keeps (a baked `init_binary`, a CPU fn).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct KernelId(pub u32);
+pub struct KernelId(u32);
+
+impl KernelId {
+    /// The kernel at index `v` of the launcher table.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its index in the launcher table.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// Where a step runs. The player dispatches on this and does nothing else with it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -220,28 +244,28 @@ mod tests {
     /// the order inputs → launch → outputs.
     #[test]
     fn a_host_kernel_then_a_device_kernel_plays_in_protocol_order() {
-        static EMBED_OUT: &[Operand] = &[Operand::resident(TensorId(0))];
+        static EMBED_OUT: &[Operand] = &[Operand::resident(TensorId::new(0))];
         static DEC_IN: &[Operand] = &[
             Operand {
-                tensor: TensorId(0),
+                tensor: TensorId::new(0),
                 transfer: Transfer::ToDevice,
             },
             // A weight already staged — declared, and deliberately NOT moved.
-            Operand::resident(TensorId(7)),
+            Operand::resident(TensorId::new(7)),
         ];
         static DEC_OUT: &[Operand] = &[Operand {
-            tensor: TensorId(9),
+            tensor: TensorId::new(9),
             transfer: Transfer::ToHost,
         }];
         static STEPS: &[Step<'static>] = &[
             Step {
-                kernel: KernelId(100),
+                kernel: KernelId::new(100),
                 site: Site::Host,
                 inputs: &[],
                 outputs: EMBED_OUT,
             },
             Step {
-                kernel: KernelId(200),
+                kernel: KernelId::new(200),
                 site: Site::Device,
                 inputs: DEC_IN,
                 outputs: DEC_OUT,
@@ -267,18 +291,18 @@ mod tests {
     /// nothing else about the loop.
     #[test]
     fn moving_a_step_between_sites_changes_only_the_launcher() {
-        static OUT: &[Operand] = &[Operand::resident(TensorId(3))];
+        static OUT: &[Operand] = &[Operand::resident(TensorId::new(3))];
         // Statics, because `HostTape::steps` is `&'static` BY DESIGN: a tape
         // assembled at runtime would be the analysis this type removes. The
         // two differ in ONE field.
         static AS_HOST: &[Step<'static>] = &[Step {
-            kernel: KernelId(42),
+            kernel: KernelId::new(42),
             site: Site::Host,
             inputs: &[],
             outputs: OUT,
         }];
         static AS_DEVICE: &[Step<'static>] = &[Step {
-            kernel: KernelId(42),
+            kernel: KernelId::new(42),
             site: Site::Device,
             inputs: &[],
             outputs: OUT,
@@ -306,11 +330,11 @@ mod tests {
     #[test]
     fn a_weight_load_is_a_host_kernel_whose_output_goes_to_the_device() {
         static W: &[Operand] = &[Operand {
-            tensor: TensorId(2),
+            tensor: TensorId::new(2),
             transfer: Transfer::ToDevice,
         }];
         static STEPS: &[Step<'static>] = &[Step {
-            kernel: KernelId(1),
+            kernel: KernelId::new(1),
             site: Site::Host,
             inputs: &[],
             outputs: W,
@@ -333,11 +357,11 @@ mod tests {
     #[test]
     fn a_constant_upload_has_the_same_shape_as_a_weight_load() {
         static C: &[Operand] = &[Operand {
-            tensor: TensorId(4095),
+            tensor: TensorId::new(4095),
             transfer: Transfer::ToDevice,
         }];
         static STEPS: &[Step<'static>] = &[Step {
-            kernel: KernelId(77),
+            kernel: KernelId::new(77),
             site: Site::Host,
             inputs: &[],
             outputs: C,

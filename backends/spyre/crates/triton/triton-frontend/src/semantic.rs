@@ -297,7 +297,7 @@ impl Semantic {
         op.loc = next.clone();
         let results = op.results.clone();
         for r in results {
-            self.module.values[r.0 as usize].loc = next.clone();
+            self.module.values[r.get() as usize].loc = next.clone();
         }
     }
 
@@ -326,7 +326,7 @@ impl Semantic {
     // -- value creation ------------------------------------------------------
 
     fn new_value(&mut self, ty: Type, loc: Loc) -> ValueId {
-        let id = ValueId(self.module.values.len() as u32);
+        let id = ValueId::new(self.module.values.len() as u32);
         self.module.values.push(ValueInfo {
             ty,
             loc,
@@ -1457,7 +1457,7 @@ impl Semantic {
         operands.extend_from_slice(strides);
         let ty = Type::TensorDesc(block_shape.clone(), std::rc::Rc::new(elem));
         let handle = self.emit1("tt.make_tensor_descriptor", &operands, ty, &[]);
-        self.module.values[handle.0 as usize].described = described;
+        self.module.values[handle.get() as usize].described = described;
         Ok(Val::Desc {
             handle,
             shape: shape.to_vec(),
@@ -1695,8 +1695,8 @@ impl Semantic {
         value: ValueId,
     ) -> Result<()> {
         let dty = self.ty(desc);
-        let shape = match &dty {
-            Type::TensorDesc(s, _) => s.clone(),
+        let (shape, elem) = match &dty {
+            Type::TensorDesc(s, e) => (s.clone(), (**e).clone()),
             other => {
                 return Err(Error::new(
                     format!("`.store` needs a tensor descriptor, got {other}"),
@@ -1733,10 +1733,6 @@ impl Semantic {
         // (`semantic.py:1088`). That is not a formality: `attention_flash.py`'s epilogue
         // divides in f32 (under Triton's own promotion rule) and stores through an f16
         // descriptor, so the cast is the `arith.truncf` the golden shows just before the store.
-        let elem = match &dty {
-            Type::TensorDesc(_, e) => (**e).clone(),
-            _ => unreachable!("checked above"),
-        };
         let value = self.cast(value, &elem)?;
         let mut operands = vec![desc];
         operands.extend_from_slice(offsets);

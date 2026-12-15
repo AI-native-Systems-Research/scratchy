@@ -11,18 +11,19 @@
 use half::bf16;
 use objc2_metal::{MTLBuffer as _, MTLSize};
 use scratchy_target_metal::aot::baked_build;
+use scratchy_target_metal::argmax::ARGMAX_DEFAULT_TG_SIZE;
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::mtl4_dispatch::{
-    Buffer, Mtl4DispatchBatch, read_slice, shared_slice, shared_zeroed,
+    Buffer, Mtl4DispatchBatch, ThreadgroupGrid, read_slice, shared_slice, shared_zeroed,
 };
 use scratchy_target_metal::off_tape::VocabSuffix;
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
-use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize};
+use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize, LogitsWidth};
 use scratchy_target_metal::tape::ids::{KDimI32, MDimI32, NDimI32};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineQmvConstants, AffineQmvWideConstants,
+    AffineCodes, AffineQmvConstants, AffineQmvWideConstants, ArgmaxConstants,
 };
 use scratchy_target_metal::tape::lowered::MetalDtype;
 use scratchy_target_metal::tape::quantized::{
@@ -73,12 +74,12 @@ fn qmv_key(n: u32, m: u32, codes: AffineCodes) -> (PipelineKey, QmvKernel) {
         AffineBits::new(BITS).unwrap(),
         AffineGroupSize::new(GROUP).unwrap(),
     );
-    let (k, n_dim) = (KDimI32(H as i32), NDimI32(n as i32));
+    let (k, n_dim) = (KDimI32::new(H as i32), NDimI32::new(n as i32));
     let constants: Vec<ConstantValue> = match kernel {
         QmvKernel::Wide { .. } => AffineQmvWideConstants {
             k,
             n: n_dim,
-            m: MDimI32(m as i32),
+            m: MDimI32::new(m as i32),
             codes,
         }
         .into(),
@@ -141,7 +142,17 @@ fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
                 let (grid, threads) = qmv_dispatch_shape(kernel, m, n, 1);
                 let pso = build(&key);
                 let binds = [(&codes, 0), (&scales, 1), (&biases, 2), (&x, 3), (y, 4)];
-                batch.encode(&pso, &binds, &[], &[], &[], size(grid), size(threads));
+                batch.encode(
+                    &pso,
+                    &binds,
+                    &[],
+                    &[],
+                    &[],
+                    ThreadgroupGrid {
+                        threadgroups: size(grid),
+                        threads_per_threadgroup: size(threads),
+                    },
+                );
                 batch.barrier();
             };
             // The whole vocabulary: one matvec over every row, the argmax over each whole row.
@@ -152,7 +163,10 @@ fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
             let argmax = build(&PipelineKey::new(
                 "argmax",
                 "argmax_bf16",
-                vec![ConstantValue::uint(0, V)],
+                ArgmaxConstants {
+                    vocab: LogitsWidth::new(V),
+                }
+                .into(),
             ));
             let one = |w: usize| MTLSize {
                 width: w,
@@ -165,8 +179,10 @@ fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
                 &[(m, 2)],
                 &[],
                 &[],
-                one(m as usize),
-                one(1024),
+                ThreadgroupGrid {
+                    threadgroups: one(m as usize),
+                    threads_per_threadgroup: one(ARGMAX_DEFAULT_TG_SIZE),
+                },
             );
             batch.commit(true);
             // The prefix's matvec, then the pass past it.

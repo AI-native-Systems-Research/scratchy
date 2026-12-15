@@ -24,46 +24,17 @@ use crate::tokenizer::Tokenizer;
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SpanConfig {
-    pub(crate) pad_token: Option<u32>,
-    pub(crate) block_size: usize,
+    block_size: usize,
 }
 
 impl SpanConfig {
-    #[allow(dead_code)]
-    pub(crate) fn with_pad_token(block_size: usize, pad_token: u32) -> Self {
-        Self {
-            pad_token: Some(pad_token),
-            block_size,
-        }
-    }
-
-    /// Resolve pad token from `VLLM_V1_SPANS_PAD_TOKEN` env var, falling back
-    /// to the tokenizer's encoding of `" "` (whitespace), then 0.
-    ///
-    /// Set `VLLM_V1_SPANS_PAD_TOKEN=-1` to disable padding entirely.
-    pub(crate) fn from_tokenizer(
-        block_size: usize,
-        _tokenizer: &crate::tokenizer::Tokenizer,
-    ) -> Self {
-        // Default: no padding. Padding between Plus children injects tokens
-        // that corrupt text content and destroy model accuracy (verified by
-        // NIAH bench). Set VLLM_V1_SPANS_PAD_TOKEN to a token ID to enable
-        // padding (e.g. for synthetic benchmarks like `bench spans` that use
-        // pre-aligned token sequences).
-        let pad_token =
-            std::env::var("VLLM_V1_SPANS_PAD_TOKEN")
-                .ok()
-                .and_then(|v| match v.parse::<i64>() {
-                    Ok(-1) => None,
-                    Ok(id) if id >= 0 => Some(id as u32),
-                    _ => None,
-                });
-
-        tracing::info!("[SPANS] pad_token={pad_token:?}, block_size={block_size}");
-        Self {
-            pad_token,
-            block_size,
-        }
+    /// The serving span config: no padding. Padding between Plus children
+    /// injects tokens that corrupt text content and destroy model accuracy
+    /// (verified by the NIAH bench), so a partial-block tail is truncated
+    /// instead (`TokenizeState::align_to_block`).
+    pub(crate) fn unpadded(block_size: usize) -> Self {
+        tracing::info!("[SPANS] block_size={block_size}");
+        Self { block_size }
     }
 }
 
@@ -107,9 +78,8 @@ impl TokenizeState {
     }
 
     /// Align `tokens` to a block boundary so each span's blocks are
-    /// content-addressable (shareable). With a pad_token, pad forward; with
-    /// `pad_token=None` (the default — pad tokens corrupt NIAH accuracy),
-    /// TRUNCATE the partial-block tail (the only no-corruption path to
+    /// content-addressable (shareable): TRUNCATE the partial-block tail
+    /// (pad tokens corrupt NIAH accuracy; truncation is the only no-corruption path to
     /// alignment, matching vllm-rs). Without this, a relocatable fragment
     /// ending mid-block leaves its annotation at an unaligned offset → the
     /// block never hashes to a reusable id → zero span reuse.
@@ -118,13 +88,7 @@ impl TokenizeState {
         if remainder == 0 {
             return;
         }
-        if let Some(pad_token) = cfg.pad_token {
-            let pad_count = cfg.block_size - remainder;
-            self.tokens
-                .extend(std::iter::repeat_n(pad_token, pad_count));
-        } else {
-            self.tokens.truncate(self.tokens.len() - remainder);
-        }
+        self.tokens.truncate(self.tokens.len() - remainder);
     }
 
     /// Align to block boundary and record an annotation for the next block.
@@ -578,17 +542,23 @@ fn timed_generate(
     Ok(crate::llm::QueryOutput { steps })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What tokenizing a span query reads: the tokenizer, the chat template, the
+/// span settings and the KV block size spans align to.
+#[derive(Clone, Copy)]
+pub(crate) struct SpanTokenizing<'a> {
+    pub(crate) tokenizer: &'a Arc<Tokenizer>,
+    pub(crate) template: &'a crate::chat_template::ChatTemplate,
+    pub(crate) cfg: &'a SpanConfig,
+    pub(crate) block_size: usize,
+}
+
 pub(crate) fn execute_spnl_query_sync(
     spnl_json: &str,
     params: Option<scratchy_core_common::SamplingParams>,
     seal: bool,
     volatile: bool,
     #[cfg(feature = "rag")] aug_options: &crate::augment::AugmentOptions,
-    tokenizer: &Arc<Tokenizer>,
-    template: &crate::chat_template::ChatTemplate,
-    cfg: &SpanConfig,
-    block_size: usize,
+    tokenizing: SpanTokenizing<'_>,
     mut generate: impl FnMut(
         &[crate::llm::Prompt],
         Option<scratchy_core_common::SamplingParams>,
@@ -596,6 +566,12 @@ pub(crate) fn execute_spnl_query_sync(
         bool,
     ) -> anyhow::Result<Vec<crate::llm::RequestOutput>>,
 ) -> anyhow::Result<crate::llm::QueryOutput> {
+    let SpanTokenizing {
+        tokenizer,
+        template,
+        cfg,
+        block_size,
+    } = tokenizing;
     use spnl_core::optimizer::llo::llir::{Bulk, Repeat, SingleGenerateQuery};
 
     // Try full SpnlQuery first (supports nested generates).
@@ -618,17 +594,7 @@ pub(crate) fn execute_spnl_query_sync(
                 .map_err(|e| anyhow::anyhow!("RAG indexing failed: {e}"))?;
             rt.block_on(optimize_augments(&query, aug_options))?
         };
-        return dispatch_spnl_query_sync(
-            &query,
-            params,
-            seal,
-            volatile,
-            tokenizer,
-            template,
-            cfg,
-            block_size,
-            &mut generate,
-        );
+        return dispatch_spnl_query_sync(&query, params, seal, volatile, tokenizing, &mut generate);
     }
 
     // Fallback: parse as SingleGenerateQuery for backward compatibility.
@@ -674,16 +640,12 @@ pub(crate) fn execute_spnl_query_sync(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dispatch_spnl_query_sync(
     query: &SpnlQuery,
     params: Option<scratchy_core_common::SamplingParams>,
     seal: bool,
     volatile: bool,
-    tokenizer: &Arc<Tokenizer>,
-    template: &crate::chat_template::ChatTemplate,
-    cfg: &SpanConfig,
-    block_size: usize,
+    tokenizing: SpanTokenizing<'_>,
     generate: &mut impl FnMut(
         &[crate::llm::Prompt],
         Option<scratchy_core_common::SamplingParams>,
@@ -691,10 +653,16 @@ fn dispatch_spnl_query_sync(
         bool,
     ) -> anyhow::Result<Vec<crate::llm::RequestOutput>>,
 ) -> anyhow::Result<crate::llm::QueryOutput> {
+    let SpanTokenizing {
+        tokenizer,
+        template,
+        cfg,
+        block_size,
+    } = tokenizing;
     match query {
-        SpnlQuery::Generate(g) if has_nested_generates(&g.input) => execute_nested_generate_sync(
-            g, params, seal, volatile, tokenizer, template, cfg, block_size, generate,
-        ),
+        SpnlQuery::Generate(g) if has_nested_generates(&g.input) => {
+            execute_nested_generate_sync(g, params, seal, volatile, tokenizing, generate)
+        }
         SpnlQuery::Generate(g) => {
             let spec = outer_generate_to_single(g);
             let span_tok = tokenize_span_query(&spec, tokenizer, template, cfg)
@@ -707,9 +675,7 @@ fn dispatch_spnl_query_sync(
         SpnlQuery::Seq(children) => {
             let mut last = crate::llm::QueryOutput { steps: Vec::new() };
             for child in children {
-                last = dispatch_spnl_query_sync(
-                    child, None, seal, volatile, tokenizer, template, cfg, block_size, generate,
-                )?;
+                last = dispatch_spnl_query_sync(child, None, seal, volatile, tokenizing, generate)?;
             }
             Ok(last)
         }
@@ -750,16 +716,12 @@ fn dispatch_spnl_query_sync(
 
 /// Sync nested generate: execute inner generates, build outer prompt, execute outer.
 /// Uses raw token IDs from `RequestOutput` directly — no text round-tripping needed.
-#[allow(clippy::too_many_arguments)]
 fn execute_nested_generate_sync(
     outer_g: &Generate,
     params: Option<scratchy_core_common::SamplingParams>,
     seal: bool,
     volatile: bool,
-    tokenizer: &Arc<Tokenizer>,
-    template: &crate::chat_template::ChatTemplate,
-    cfg: &SpanConfig,
-    block_size: usize,
+    tokenizing: SpanTokenizing<'_>,
     generate: &mut impl FnMut(
         &[crate::llm::Prompt],
         Option<scratchy_core_common::SamplingParams>,
@@ -767,6 +729,12 @@ fn execute_nested_generate_sync(
         bool,
     ) -> anyhow::Result<Vec<crate::llm::RequestOutput>>,
 ) -> anyhow::Result<crate::llm::QueryOutput> {
+    let SpanTokenizing {
+        tokenizer,
+        template,
+        cfg,
+        block_size,
+    } = tokenizing;
     let mut inner_gens: Vec<&Generate> = Vec::new();
     collect_generates(&outer_g.input, &mut inner_gens);
 
@@ -914,35 +882,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn align_to_block_truncates_without_pad_pads_with() {
+    fn align_to_block_truncates_the_partial_tail() {
         let bs = 16usize;
-        // pad_token=None (default) → truncate the partial-block tail.
+        // A partial-block tail is truncated.
         let mut s = TokenizeState::new();
         s.tokens = (0..(bs as u32 + 5)).collect(); // 21 tokens
-        s.align_to_block(&SpanConfig {
-            pad_token: None,
-            block_size: bs,
-        });
-        assert_eq!(s.tokens.len(), bs, "no-pad: truncate to block boundary");
+        s.align_to_block(&SpanConfig { block_size: bs });
+        assert_eq!(s.tokens.len(), bs, "truncate to block boundary");
         assert_eq!(s.tokens.len() % bs, 0);
 
-        // pad_token=Some → pad forward to the next boundary.
-        let mut s2 = TokenizeState::new();
-        s2.tokens = (0..(bs as u32 + 5)).collect();
-        s2.align_to_block(&SpanConfig {
-            pad_token: Some(0),
-            block_size: bs,
-        });
-        assert_eq!(s2.tokens.len(), 2 * bs, "pad: extend to next boundary");
-        assert_eq!(s2.tokens.len() % bs, 0);
-
-        // Already aligned → no-op in both modes.
+        // Already aligned → no-op.
         let mut s3 = TokenizeState::new();
         s3.tokens = (0..(2 * bs as u32)).collect();
-        s3.align_to_block(&SpanConfig {
-            pad_token: None,
-            block_size: bs,
-        });
+        s3.align_to_block(&SpanConfig { block_size: bs });
         assert_eq!(s3.tokens.len(), 2 * bs, "aligned: no-op");
     }
 

@@ -26,6 +26,9 @@
 use ktir_superdsc::addr::{col_of, rc_of};
 use ktir_superdsc::collective::TpWorld;
 use ktir_superdsc::emit::{EmittedOp, rb};
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulDims;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulHandles;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulOperands;
 use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::{
     assemble_matmul_seeded, assemble_matmul_windowed,
 };
@@ -64,13 +67,13 @@ fn whole_form(m: MatM, k: MatK, n: MatN) -> Op {
     let (mu, ku, nu) = (m.get(), k.get(), n.get());
     assemble_matmul_seeded(
         &op_name(m, k, n),
-        m,
-        n,
-        k,
+        MatmulDims { m, n, k },
         1,
-        &rb("a", mu, ku),
-        &Stk::<KernelTag>::kernel(ku as usize, nu as usize, "w"),
-        &rb("o", mu, nu),
+        MatmulHandles {
+            a: &rb("a", mu, ku),
+            w: &Stk::<KernelTag>::kernel(ku as usize, nu as usize, "w"),
+            o: &rb("o", mu, nu),
+        },
         &mut 0,
         None,
     )
@@ -86,16 +89,16 @@ fn slice_form(m: MatM, k: MatK, n: MatN, slice: MatN, col_start: u32) -> Op {
     let (mu, ku, nu, su) = (m.get(), k.get(), n.get(), slice.get());
     assemble_matmul_windowed(
         &format!("{}_c{col_start}", op_name(m, k, slice)),
-        m,
-        slice,
-        k,
-        &rb("a", mu, ku),
-        rc_of(mu, ku, 0, 0, Df::Fp16),
-        &Stk::<KernelTag>::kernel(ku as usize, su as usize, "w"),
-        rc_of(ku, nu, 0, col_start, Df::Fp16),
+        MatmulDims { m, n: slice, k },
+        MatmulOperands {
+            a: &rb("a", mu, ku),
+            a_at: rc_of(mu, ku, 0, 0, Df::Fp16),
+            w: &Stk::<KernelTag>::kernel(ku as usize, su as usize, "w"),
+            w_off: rc_of(ku, nu, 0, col_start, Df::Fp16),
+            o: &rb("o", mu, su),
+            o_at: col_of(mu, nu, col_start, Df::Fp16),
+        },
         ku,
-        &rb("o", mu, su),
-        col_of(mu, nu, col_start, Df::Fp16),
         &mut 0,
         None,
     )

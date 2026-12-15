@@ -23,9 +23,19 @@ pub const DEFAULT_ALIGNMENT: u64 = 32;
 /// This is the u32 value from the GGUF spec, not an enum — consumers should
 /// map to their own dtype enum via `from_u32()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GgufDType(pub u32);
+pub struct GgufDType(u32);
 
 impl GgufDType {
+    /// The GGUF spec dtype value `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its GGUF spec value.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
     pub const F32: Self = Self(0);
     pub const F16: Self = Self(1);
     pub const Q4_0: Self = Self(2);
@@ -502,7 +512,7 @@ impl Content {
                 TensorInfo {
                     shape: Shape::from(dimensions),
                     offset,
-                    ggml_dtype: GgufDType(ggml_dtype),
+                    ggml_dtype: GgufDType::new(ggml_dtype),
                 },
             );
         }

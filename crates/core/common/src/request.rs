@@ -727,19 +727,32 @@ pub struct Request {
     pub token_bound: TokenBound,
 }
 
+/// When and from where a [`Request`] arrives, and how urgently it is served: the three
+/// admission facts [`Request::new`] takes together.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Arrival {
+    /// The engine-clock time the request arrived, in seconds.
+    pub arrival_time: f64,
+    /// The index of the client the request came from.
+    pub client_index: u32,
+    /// The scheduling priority; lower runs first.
+    pub priority: i32,
+}
+
 impl Request {
     /// Create a new `Request` with the given core fields, bounded by `token_bound`: its
     /// histories take their room here, once.
     ///
     /// Initializes all mutable counters to their default state.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         request_id: crate::RequestId,
         prompt_token_ids: Vec<u32>,
         sampling_params: SamplingParams,
-        arrival_time: f64,
-        client_index: u32,
-        priority: i32,
+        Arrival {
+            arrival_time,
+            client_index,
+            priority,
+        }: Arrival,
         cache_salt: Option<String>,
         token_bound: TokenBound,
     ) -> Self {
@@ -874,9 +887,11 @@ mod tests {
             crate::RequestId::of_bits(id),
             vec![1, 2, 3],
             SamplingParams::default(),
-            arrival,
-            0,
-            priority,
+            Arrival {
+                arrival_time: arrival,
+                client_index: 0,
+                priority,
+            },
             None,
             window().bound(3, None, false),
         )
@@ -997,9 +1012,11 @@ mod tests {
             crate::RequestId::of_bits(1),
             vec![1, 2, 3],
             params,
-            0.0,
-            0,
-            0,
+            Arrival {
+                arrival_time: 0.0,
+                client_index: 0,
+                priority: 0,
+            },
             None,
             window().bound(3, Some(64), false),
         );

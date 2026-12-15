@@ -165,8 +165,8 @@ fn spilled_weight_spans(
 use crate::card::pool::*;
 use crate::spyre_types::*;
 use crate::spyre_worker::*;
-use scratchy_serving_worker::error::ExecutorResult;
-use scratchy_serving_worker::worker_factory::resolve_model_path;
+use scratchy_serving_engine::error::ExecutorResult;
+use scratchy_serving_engine::worker_factory::resolve_model_path;
 
 /// Parsed per-program metadata + the owned manifest (kept alive for the shared
 /// session) + model-level dims. No weights, no session — the caller builds those
@@ -559,8 +559,8 @@ fn sharded_bundle(
         group: 0,
         input_tensor: g0.input_tensor,
         result_tensor: g0.result_tensor,
-        prefill: named(f.prefill.as_ref().map_or(f.decode.fp, |p| p.fp)),
-        decode: named(f.decode.fp),
+        prefill: named(f.prefill.as_ref().map_or(f.decode.get(), |p| p.get())),
+        decode: named(f.decode.get()),
         // The world's own ladders: every prompt length and live request count the one-rank world
         // serves, on this world's bundles.
         decode_rungs: f.decode_rungs,
@@ -1179,12 +1179,12 @@ impl SpyreWorker {
             };
             let prefill_rungs: Vec<EmuRung> = match (pparsed.as_ref(), bundle.prefill.as_ref()) {
                 (Some(_), Some(pb)) => {
-                    let (first, wider) = rungs(pb.fp)?;
+                    let (first, wider) = rungs(pb.get())?;
                     std::iter::once(first).chain(wider).collect()
                 }
                 _ => Vec::new(),
             };
-            let (decode_first, decode_wider) = rungs(bundle.decode[0].fp)?;
+            let (decode_first, decode_wider) = rungs(bundle.decode[0].get())?;
             let mut programs: Vec<(
                 &[scratchy_target_spyre::bundle_code::LaunchGroup<
                     'static,

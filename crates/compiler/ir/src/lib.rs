@@ -277,7 +277,6 @@ pub trait WeightAccessors {
 /// on `eval<W: CanonicalParams>` and `run<W>` / `run_backbone<W>` as
 /// method-level generics, parameterizing the interpreter's access to
 /// per-canonical model constants without polluting every static row.
-#[allow(clippy::type_complexity)]
 #[derive(Debug)]
 pub enum Instruction {
     Embed(u32),
@@ -703,7 +702,7 @@ pub enum Instruction {
     /// bits, vector_limit)`. Weight comes from
     /// `WeightAccessors::linear_at(bucket, op_idx, slot=0, layer)`.
     /// `vector_limit` is the matvec/matmul boundary from
-    /// `get_qmv_batch_limit(K, N, arch_gen)` (mirrors MLX
+    /// `MetalTarget::qmv_batch_limit(K, N, arch_gen)` (mirrors MLX
     /// `quantized.cpp:84`); the macro bakes it at codegen time so
     /// `lower_one` can compare against `bucket_m` without reaching
     /// for the target profile. M < limit → qmv (decode-matvec);

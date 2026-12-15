@@ -39,7 +39,6 @@ fn dimspec_to_dim(s: &ast::DimSpec) -> Dim {
 /// Classify the AST against the decoder prelude. Convenience entry
 /// point used by unit tests in adjacent modules; production code in
 /// `compile_carrier` calls [`classify_with`] with an explicit prelude.
-#[allow(dead_code)]
 pub fn classify(ast: &ast::Ast) -> ClassifyResult<Program> {
     classify_with(ast, Prelude::Decoder)
 }
@@ -217,7 +216,7 @@ impl Ctx {
                     }
                 }
                 // Stable ordering for determinism.
-                loop_carry.sort_by_key(|(o, _)| o.0);
+                loop_carry.sort_by_key(|(o, _)| o.get());
 
                 Ok(Stmt::For {
                     ivar: iv_id,

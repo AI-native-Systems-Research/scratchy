@@ -108,10 +108,7 @@ pub(crate) fn shard_kind_for_last_segment(last: &str) -> ShardKind {
 /// Returns `Replicate` on the empty string.
 ///
 /// Consumed by `codegen::emit_unindexed_let` /
-/// `codegen::emit_layered_load_body` once task #5 wires shard-kind
-/// dispatch into the load helpers. Pinned by tests now; the
-/// `dead_code` allow is removed on its first non-test caller.
-#[allow(dead_code)]
+/// `codegen::emit_layered_load_body`.
 pub(crate) fn shard_kind_for_dotted_prefix(prefix: &str) -> ShardKind {
     let last = prefix.rsplit('.').next().unwrap_or("");
     shard_kind_for_last_segment(last)
@@ -170,7 +167,7 @@ pub fn insert_all_reduces(fuf: &mut Fuf, program: &Program, tp_world_size: u8) {
 
     for src_id in producers {
         let src_shape = fuf.get(src_id).outputs[0].clone();
-        let new_id = TileId(fuf.nodes.len() as u32);
+        let new_id = TileId::new(fuf.nodes.len() as u32);
         fuf.nodes.push(FufNode {
             id: new_id,
             op: OpKind::AllReduce,
@@ -252,7 +249,7 @@ pub fn insert_lm_head_allgather(fuf: &mut Fuf, program: &Program, tp_world_size:
                 d => Dim::Mul(vec![d, tp_lit]),
             };
         }
-        let new_id = TileId(fuf.nodes.len() as u32);
+        let new_id = TileId::new(fuf.nodes.len() as u32);
         fuf.nodes.push(FufNode {
             id: new_id,
             op: OpKind::AllGather,
@@ -323,7 +320,7 @@ pub fn insert_mm_splices(fuf: &mut Fuf, _program: &Program) {
 
     for src_id in insertions {
         let src_shape = fuf.get(src_id).outputs[0].clone();
-        let new_id = TileId(fuf.nodes.len() as u32);
+        let new_id = TileId::new(fuf.nodes.len() as u32);
         fuf.nodes.push(FufNode {
             id: new_id,
             op: OpKind::MmEmbedSplice,
@@ -420,7 +417,7 @@ mod tests {
         Fuf {
             nodes: vec![
                 FufNode {
-                    id: TileId(0),
+                    id: TileId::new(0),
                     op: OpKind::Embed,
                     inputs: vec![FufInput::Extern {
                         kind: ExternKind::InputIds,
@@ -429,15 +426,15 @@ mod tests {
                     outputs: vec![shape()],
                 },
                 FufNode {
-                    id: TileId(1),
+                    id: TileId::new(1),
                     op: OpKind::Gemm,
                     inputs: vec![
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                         FufInput::Weight {
-                            id: WeightId(0),
+                            id: WeightId::new(0),
                             index: None,
                             storage: crate::quantization::StorageFormat::Dense,
                         },
@@ -445,15 +442,15 @@ mod tests {
                     outputs: vec![shape()],
                 },
                 FufNode {
-                    id: TileId(2),
+                    id: TileId::new(2),
                     op: OpKind::Add,
                     inputs: vec![
                         FufInput::Tile {
-                            id: TileId(1),
+                            id: TileId::new(1),
                             slot: 0,
                         },
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                     ],
@@ -650,8 +647,8 @@ mod tests {
         // The gemm at TileId(1) reads WeightId(0) which the synthetic
         // program maps to ["self_attn", "o_proj"] → ShardDim1.
 
-        let original_gemm_id = TileId(1);
-        let original_add_id = TileId(2);
+        let original_gemm_id = TileId::new(1);
+        let original_add_id = TileId::new(2);
         let original_node_count = fuf.nodes.len();
 
         insert_all_reduces(&mut fuf, &program, 2);
@@ -669,7 +666,7 @@ mod tests {
         assert_eq!(ar.op, OpKind::AllReduce);
         assert_eq!(
             ar.id,
-            TileId(original_node_count as u32),
+            TileId::new(original_node_count as u32),
             "new AllReduce gets the next sequential TileId",
         );
         match ar.inputs.as_slice() {
@@ -684,10 +681,7 @@ mod tests {
         let gemm = fuf.get(original_gemm_id);
         assert_eq!(gemm.op, OpKind::Gemm);
         match gemm.inputs.first() {
-            Some(FufInput::Tile {
-                id: TileId(0),
-                slot: 0,
-            }) => {}
+            Some(FufInput::Tile { id, slot: 0 }) if *id == TileId::new(0) => {}
             other => panic!("gemm input 0 (activation) must be unchanged: {other:?}"),
         }
 
@@ -732,7 +726,7 @@ mod tests {
         let mut fuf = Fuf {
             nodes: vec![
                 FufNode {
-                    id: TileId(0),
+                    id: TileId::new(0),
                     op: OpKind::Embed,
                     inputs: vec![FufInput::Extern {
                         kind: ExternKind::InputIds,
@@ -743,15 +737,15 @@ mod tests {
                 // The lm_head Gemm — weight path's last segment is
                 // `lm_head`. This is the AllGather target.
                 FufNode {
-                    id: TileId(1),
+                    id: TileId::new(1),
                     op: OpKind::Gemm,
                     inputs: vec![
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                         FufInput::Weight {
-                            id: WeightId(0),
+                            id: WeightId::new(0),
                             index: None,
                             storage: crate::quantization::StorageFormat::Dense,
                         },
@@ -786,7 +780,7 @@ mod tests {
         match ag.inputs.as_slice() {
             [FufInput::Tile { id, slot: 0 }] => assert_eq!(
                 *id,
-                TileId(1),
+                TileId::new(1),
                 "AllGather must read the lm_head gemm output",
             ),
             other => panic!("AllGather inputs malformed: {other:?}"),
@@ -797,7 +791,7 @@ mod tests {
         // slot. Empirically validated by the Qwen2.5-3B trace where
         // pre-fix `AllGather(6, 6)` (in_slot == out_slot) produced
         // wrong logits.
-        let in_shape = &fuf.get(TileId(1)).outputs[0];
+        let in_shape = &fuf.get(TileId::new(1)).outputs[0];
         assert_ne!(
             ag.outputs[0], *in_shape,
             "AllGather output shape must NOT equal input shape — same shape \
@@ -830,7 +824,7 @@ mod tests {
         let shape = || vec![Dim::Lit(4), Dim::Lit(16)];
         let mut fuf = Fuf {
             nodes: vec![FufNode {
-                id: TileId(0),
+                id: TileId::new(0),
                 op: OpKind::Gemm,
                 inputs: vec![
                     FufInput::Extern {
@@ -838,7 +832,7 @@ mod tests {
                         index: None,
                     },
                     FufInput::Weight {
-                        id: WeightId(0),
+                        id: WeightId::new(0),
                         index: None,
                         storage: crate::quantization::StorageFormat::Dense,
                     },
@@ -873,7 +867,7 @@ mod tests {
         let shape = || vec![Dim::Lit(4), Dim::Lit(16)];
         let mut fuf = Fuf {
             nodes: vec![FufNode {
-                id: TileId(0),
+                id: TileId::new(0),
                 op: OpKind::Gemm,
                 inputs: vec![
                     FufInput::Extern {
@@ -881,7 +875,7 @@ mod tests {
                         index: None,
                     },
                     FufInput::Weight {
-                        id: WeightId(0),
+                        id: WeightId::new(0),
                         index: None,
                         storage: crate::quantization::StorageFormat::Dense,
                     },
@@ -926,7 +920,7 @@ mod tests {
             nodes: vec![
                 // Embed reading `embed_tokens` (ShardDim0 by name).
                 FufNode {
-                    id: TileId(0),
+                    id: TileId::new(0),
                     op: OpKind::Embed,
                     inputs: vec![
                         FufInput::Extern {
@@ -934,7 +928,7 @@ mod tests {
                             index: None,
                         },
                         FufInput::Weight {
-                            id: WeightId(0),
+                            id: WeightId::new(0),
                             index: None,
                             storage: crate::quantization::StorageFormat::Dense,
                         },
@@ -944,15 +938,15 @@ mod tests {
                 // Downstream consumer (residual-add into hidden
                 // state). Should be rewired to read the AllReduce.
                 FufNode {
-                    id: TileId(1),
+                    id: TileId::new(1),
                     op: OpKind::Add,
                     inputs: vec![
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                     ],
@@ -984,12 +978,12 @@ mod tests {
         assert_eq!(ar.op, OpKind::AllReduce);
         match ar.inputs.as_slice() {
             [FufInput::Tile { id, slot: 0 }] => {
-                assert_eq!(*id, TileId(0), "AllReduce must read the embed output",)
+                assert_eq!(*id, TileId::new(0), "AllReduce must read the embed output",)
             }
             other => panic!("AllReduce inputs malformed: {other:?}"),
         }
         // Downstream Add must be rewired to read the AllReduce.
-        let add = fuf.get(TileId(1));
+        let add = fuf.get(TileId::new(1));
         let reads_allreduce = add
             .inputs
             .iter()
@@ -1011,7 +1005,7 @@ mod tests {
         let shape = || vec![Dim::Lit(4), Dim::Lit(16)];
         let mut fuf = Fuf {
             nodes: vec![FufNode {
-                id: TileId(0),
+                id: TileId::new(0),
                 op: OpKind::Embed,
                 inputs: vec![
                     FufInput::Extern {
@@ -1019,7 +1013,7 @@ mod tests {
                         index: None,
                     },
                     FufInput::Weight {
-                        id: WeightId(0),
+                        id: WeightId::new(0),
                         index: None,
                         storage: crate::quantization::StorageFormat::Dense,
                     },
@@ -1063,7 +1057,7 @@ mod tests {
         let mut fuf = Fuf {
             nodes: vec![
                 FufNode {
-                    id: TileId(0),
+                    id: TileId::new(0),
                     op: OpKind::Embed,
                     inputs: vec![FufInput::Extern {
                         kind: ExternKind::InputIds,
@@ -1072,17 +1066,17 @@ mod tests {
                     outputs: vec![shape()],
                 },
                 FufNode {
-                    id: TileId(1),
+                    id: TileId::new(1),
                     op: OpKind::Gemm,
                     inputs: vec![
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                         // WeightId(2) — the synthetic_program below
                         // maps it to "self_attn.q_proj".
                         FufInput::Weight {
-                            id: WeightId(2),
+                            id: WeightId::new(2),
                             index: None,
                             storage: crate::quantization::StorageFormat::Dense,
                         },
@@ -1090,15 +1084,15 @@ mod tests {
                     outputs: vec![shape()],
                 },
                 FufNode {
-                    id: TileId(2),
+                    id: TileId::new(2),
                     op: OpKind::Add,
                     inputs: vec![
                         FufInput::Tile {
-                            id: TileId(1),
+                            id: TileId::new(1),
                             slot: 0,
                         },
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                     ],
