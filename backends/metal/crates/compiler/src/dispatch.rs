@@ -159,17 +159,6 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         })
         .collect();
 
-    // Per-variant: what each model's resident pool shares with its guest.
-    let metal_hosted_arms: Vec<proc_macro2::TokenStream> = arms
-        .iter()
-        .map(|a| {
-            let variant_ident = a.variant_ident.clone();
-            quote! {
-                Weights::#variant_ident(w) => w.metal_pool.get().map(|p| p.hosted()),
-            }
-        })
-        .collect();
-
     // Per-variant: make each model's resident pool hold a guest's arena, before it is built.
     let metal_host_arms: Vec<proc_macro2::TokenStream> = arms
         .iter()
@@ -400,16 +389,6 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             ) -> &'static (dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync) {
                 match self {
                     #(#metal_rungs_arms)*
-                }
-            }
-
-            fn metal_hosted(
-                &self,
-            ) -> ::core::option::Option<
-                ::std::sync::Arc<::scratchy_target_metal::interpreter::metal::HostArena>,
-            > {
-                match self {
-                    #(#metal_hosted_arms)*
                 }
             }
 

@@ -1725,8 +1725,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     /// the guest builds its pool in it once, and every forward of it follows this pool's — an MTP
     /// head's even on the command buffer of the target forward that holds the worker. Shared, not
     /// copied: the one the pool built.
-    pub fn hosted(&self) -> Arc<HostArena> {
-        Arc::clone(&self.hosting)
+    pub fn hosted(&self) -> &Arc<HostArena> {
+        &self.hosting
     }
 
     /// What the pool is to the arena it runs in: a guest's host reads none of its slots.
@@ -4302,7 +4302,7 @@ mod tests {
             .sum();
         assert_eq!(allocated, HOST_ARENA.iter().sum::<u64>() + priced);
 
-        let shared = || ArenaShare::In(host_pool.hosted());
+        let shared = || ArenaShare::In(Arc::clone(host_pool.hosted()));
         let guest_pool = build(guest, shared(), TerminalReads::Gpu).expect("the guest pool builds");
         assert_eq!(guest_pool.role(), ArenaRole::Guest);
         let guest_worker = guest_pool.checkout().expect("a guest worker");

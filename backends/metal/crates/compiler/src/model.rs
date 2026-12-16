@@ -2315,6 +2315,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                             hidden: &worker.arena[spec.backbone_slot as usize],
                             // A DFlash2 head's target's captured rows.
                             captured: #captured_rows,
+                            // The arena its guest (an MTP head) is built in: this pool's.
+                            hosted: pool.hosted(),
                             rows: rows as u32,
                             vocab: METAL_VOCAB_SIZE as u32,
                         };

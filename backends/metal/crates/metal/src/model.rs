@@ -145,11 +145,6 @@ pub trait MetalWeights: ScratchyWeights {
     /// before the pool exists — the KV pool's block-table width, the memory budget.
     fn metal_rungs(&self) -> &'static (dyn core::any::Any + Send + Sync);
 
-    /// What the model's resident pool shares with its guest: the arena slots and scratch a model
-    /// whose forwards never overlap this one's runs in, which the pool was sized to hold — the
-    /// pool's own, shared. `None` until this model's first forward builds the pool.
-    fn metal_hosted(&self) -> Option<std::sync::Arc<crate::interpreter::metal::HostArena>>;
-
     /// Make this model's resident pool hold a guest's arena: `guest` a
     /// [`crate::interpreter::metal::GuestArena`] typed `Any` (as [`Self::metal_rungs`]), what a
     /// model whose forwards follow this one's on its command buffer (an MTP head) needs of it.
@@ -316,6 +311,10 @@ pub struct FollowupOutputs<'a> {
     /// The rows a DFlash2 head's target captured, `[num_tokens, slots, hidden]`; `None` for a
     /// model that captures none.
     pub captured: Option<&'a ProtocolObject<dyn MTLBuffer>>,
+    /// What the forward's pool shares with its guest ([`crate::interpreter::metal::HostArena`]):
+    /// the arena an MTP head's or block drafter's pool is built in, its forwards following this
+    /// one's on its command buffer. The pool that ran the forward built it.
+    pub hosted: &'a std::sync::Arc<crate::interpreter::metal::HostArena>,
     /// The sampled rows: the logits' row count.
     pub rows: u32,
     /// The logits' row width.
