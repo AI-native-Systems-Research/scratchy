@@ -295,8 +295,9 @@ fn bank(e: &str, d: &str, i: &str) -> [Shape; 3] {
 /// expert the config declares and the carrier does not state as ops of its own (a carrier that
 /// reads any weight under the bundle's own path owns it), and the experts' activation; its experts
 /// read the block's input, or, with two activations, a latent (`moe_latent_size`). Its bank is
-/// named as its routing's checkpoints name it: Mixtral's `w1`/`w3`/`w2`, the HF `*_proj` of every
-/// other, mlx's `SwitchMLP` `fc1`/`fc2` for un-gated experts.
+/// named as its routing's checkpoints name it ([`ExpertNaming`]): Mixtral's per-expert
+/// `w1`/`w3`/`w2`, the HF `*_proj` of every other, mlx's `SwitchMLP` `fc1`/`fc2` for un-gated
+/// experts.
 fn moe(
     program: &Program,
     w: WeightId,
