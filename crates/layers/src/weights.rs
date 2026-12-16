@@ -855,8 +855,8 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// Like [`take`] but skips the `target_dtype` cast — bytes go to
     /// the device exactly as they were stored on disk.
     ///
-    /// Used by `AffineQuantLinear::load` / `AffineQuantEmbedding::load`
-    /// (the int4 path) for `*.scales` / `*.biases`: those ship F16
+    /// Used by a stored weight's `checkpoint`-element roles ([`crate::stored::take`]) and
+    /// `AffineQuantEmbedding::load` (the int4 path) for `*.scales` / `*.biases`: those ship F16
     /// on disk and the int4 kernels read them as `F16`
     /// `T_scale` pointers, casting to the activation dtype in-register.
     /// Routing through `take()` would F16→BF16 truncate the scales at

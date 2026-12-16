@@ -577,7 +577,8 @@ pub struct Expansion {
 }
 
 impl WeightKind {
-    /// The Rust type an accessor of this kind resolves to.
+    /// The Rust type an accessor of this kind resolves to; `None` for a kind whose type is
+    /// generated per model from its weight's storage.
     ///
     /// ⭐ ONE SOURCE OF TRUTH. The macro crate parses tokens from this to type each weight a target's source resolver
     /// returns; a target's compiler compares accessor GROUP SIGNATURES against it.
@@ -585,14 +586,14 @@ impl WeightKind {
     /// side and a different one on the other, with nothing to catch it.
     ///
     /// Exhaustive by construction: adding a variant without a row here is a build error.
-    pub const fn rust_type_name(&self) -> &'static str {
-        match self {
+    pub const fn rust_type_name(&self) -> Option<&'static str> {
+        Some(match self {
             Self::RmsNorm => "&crate::__gpu::layers::RmsNorm",
             Self::Embedding => "&crate::__gpu::layers::Embedding",
             Self::Linear => "&crate::__gpu::layers::Linear",
-            Self::AffineLinear => "&crate::__gpu::layers::AffineQuantLinear",
+            // A quantized linear's type is the struct its storage generates (`__stored`).
+            Self::AffineLinear | Self::Fp8 => return None,
             Self::LayerNorm => "&crate::__gpu::layers::LayerNorm",
-            Self::Fp8 => "&crate::__gpu::layers::Fp8AnyLinear",
             Self::DeepSeekMoe => "&crate::__gpu::layers_moe::DeepSeekV2MoELayer",
             Self::DeepSeekMoeFp8 => "&crate::__gpu::layers_moe::DeepSeekV2Fp8BlockMoELayer",
             Self::GatedDeltaNet => "&crate::__gpu::layers::GatedDeltaNetLayer",
@@ -609,7 +610,7 @@ impl WeightKind {
             Self::AttnSinks => "crate::__gpu::tensor::GpuTensor",
             // NOTE: no leading `&` — a plain dense GpuTensor, taken verbatim at load.
             Self::Tensor => "crate::__gpu::tensor::GpuTensor",
-        }
+        })
     }
 }
 

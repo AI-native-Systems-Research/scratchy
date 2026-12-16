@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Shared quantization presets and the MLX-affine layer types.
+//! Shared quantization presets and the MLX-affine embedding type.
 //!
 //! Presets: the `#[forward]` macro discovers `presets/*.json` by walking
 //! up from the consuming crate's manifest dir to the workspace root, then
@@ -14,4 +14,4 @@ mod presets;
 pub use presets::enabled_presets;
 
 pub use affine::affine_dequant_b4_to_dtype;
-pub use layers_quant::{AffineQuantEmbedding, AffineQuantLinear};
+pub use layers_quant::AffineQuantEmbedding;

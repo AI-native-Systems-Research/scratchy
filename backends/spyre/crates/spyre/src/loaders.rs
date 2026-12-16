@@ -57,49 +57,6 @@ pub fn load_layered_rms_norm(
         .collect()
 }
 
-/// Layered FP8 (per-tensor / per-channel) linear load — spyre's own.
-///
-/// ⛔ NOT SHARED WITH CUDA, AND NOT A DUPLICATE OF IT. Cuda's `Fp8LoadOps::load`
-/// is bound to its device: it takes `weights.stream()`, forces the scale to f32
-/// because the CUTLASS epilogue requires `float*`, and will ONLINE-QUANTIZE a
-/// bf16 checkpoint with a device kernel. None of that is meaningful on a host
-/// backend that stages bytes and retiles them for the PT array.
-///
-/// ⛔⛔ AND IT DOES NOT DEQUANT. The fp8 code IS the device format (SEN143_FP8,
-/// same bit layout), so weight and scale are taken VERBATIM — `take_keep_dtype`,
-/// not `take`, which would widen the fp8 byte to the target dtype at load and
-/// silently turn a W8A8 model into fp16 inference with none of the bandwidth
-/// win it was quantized for.
-///
-/// `input_scale` / `bias` are optional in the checkpoint (dynamic-activation
-/// models ship neither), so a miss is `None`, not an error.
-pub fn load_layered_fp8_linear<A: scratchy_tensors::DeviceAllocator>(
-    gw: &mut scratchy_layers::weights::GpuWeights<A>,
-    n_layers: u32,
-    root: &str,
-    suffix: &str,
-    output_dtype: scratchy_tensors::DType,
-) -> Result<Vec<scratchy_layers::layers::Fp8AnyLinear>> {
-    (0..n_layers)
-        .map(|layer| {
-            let prefix = layer_weight_path_with_root(root, layer, suffix);
-            let weight = gw.take_keep_dtype(&format!("{prefix}.weight"))?;
-            let weight_scale = gw.take_keep_dtype(&format!("{prefix}.weight_scale"))?;
-            let input_scale = gw.take_keep_dtype(&format!("{prefix}.input_scale")).ok();
-            let bias = gw.take_keep_dtype(&format!("{prefix}.bias")).ok();
-            Ok(scratchy_layers::layers::Fp8AnyLinear::Std(
-                scratchy_layers::layers::Fp8Linear {
-                    weight,
-                    weight_scale,
-                    input_scale,
-                    bias,
-                    output_dtype,
-                },
-            ))
-        })
-        .collect()
-}
-
 /// Vision-tower analogue of [`load_layered_rms_norm`]:
 /// `visual.blocks.<L>.<suffix>` per-block prefix instead of
 /// `model.layers.<L>.<suffix>`. Used by Qwen2.5-VL's `norm1` / `norm2`

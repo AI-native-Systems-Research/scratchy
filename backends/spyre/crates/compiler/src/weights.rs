@@ -271,15 +271,11 @@ fn emit_weight_bindings(
             .get(&name)
             .ok_or_else(|| format!("weight_bindings: no kind recorded for field `{name}`"))?;
         // How to reach the TENSOR inside the field. Per-kind, because the field
-        // types differ — a norm holds one tensor, a quantized linear holds a
-        // code tensor and a scale under a variant.
+        // types differ — a norm holds one tensor, a quantized linear one per role its storage
+        // states (`__stored`): its codes, and the scale a `WeightScale` source binds.
         let tensor = match (kind, is_scale) {
-            (WeightKind::Fp8, false) => {
-                quote! { ::scratchy_target_spyre::wiring::fp8_weight(&#expr) }
-            }
-            (WeightKind::Fp8, true) => {
-                quote! { ::scratchy_target_spyre::wiring::fp8_scale(&#expr) }
-            }
+            (WeightKind::Fp8, false) => quote! { #expr.codes },
+            (WeightKind::Fp8, true) => quote! { #expr.scale },
             (WeightKind::AffineLinear, _) => {
                 return Err(format!(
                     "weight_bindings: field `{name}` is an MLX-affine linear, which spyre's \

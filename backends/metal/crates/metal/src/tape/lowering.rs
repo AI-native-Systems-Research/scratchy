@@ -8054,7 +8054,7 @@ fn scale_dtype_for(p: &ModelFacts) -> ScaleDtype {
 /// Bindings shared by every `MetalStep::AffineQmm` lowering's qmv
 /// and qmm_t Standard kernels — both bind buffers 0..4 in the same
 /// order: (packed weight, scales, biases, x in, y out), the `Affine*`
-/// [`WeightTensor`]s of a [`SourceRef::AffineLinear`](crate::tape::lowered::SourceRef::AffineLinear).
+/// [`WeightTensor`]s of a [`SourceRef::Stored`](crate::tape::lowered::SourceRef::Stored).
 fn affine_qmm_bindings(
     in_slot: u32,
     out_slot: u32,
