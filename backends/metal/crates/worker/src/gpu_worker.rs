@@ -1318,9 +1318,10 @@ impl MetalWorker {
     /// arena its pool allocates with its ladder pruned to the bucket, the logits held for the most
     /// rows a step samples (`GpuDevice::max_decode_rows`). A draft forward (an MTP head's pass 1,
     /// a draft model's lockstep prefill) runs the target's rows, so it needs the same bucket. A
-    /// draft model's arena is its own, at the smallest of its buckets that holds them, its logits
-    /// at every row (its lockstep device bounds no rows); a head's is the target's, grown to hold
-    /// it (`ArenaShare::Hosts`), so it adds what the target's arena grows by.
+    /// draft model's arena is its own, at its bucket that holds them ([`DraftModelLadder`]), its
+    /// logits at every row (its device bounds no rows, [`draft_device`]); a head's is the
+    /// target's, grown to hold it (`ArenaShare::Hosts`), so it adds what the target's arena grows
+    /// by.
     fn metal_bucket_costs(
         &self,
         target: &dyn scratchy_target_metal::MetalWeights,
@@ -1337,10 +1338,6 @@ impl MetalWorker {
         };
         let rows = dev.max_decode_rows;
         let draft = self.draft_model.as_deref();
-        let draft_buckets = match draft {
-            Some(d) if !d.reads_target_hidden() => buckets(d)?,
-            _ => Vec::new(),
-        };
         (buckets(target)?.into_iter())
             .map(|bucket_m| {
                 let own = layout(target, bucket_m, rows)?;
@@ -1351,9 +1348,10 @@ impl MetalWorker {
                         pick(target)?.hosting_arena_bytes(rows, &guest)
                     }
                     Some(draft) => {
-                        let holds = (draft_buckets.iter()).find(|&&m| m >= bucket_m);
-                        match holds.or(draft_buckets.last()) {
-                            Some(&m) => layout(draft, m, None)?.iter().sum(),
+                        let ladder = (DraftModelLadder::of(draft, Some(bucket_m)))
+                            .map_err(ExecutorError::WorkerInit)?;
+                        match ladder.max_m {
+                            Some(m) => layout(draft, m, ladder.decode_rows)?.iter().sum(),
                             None => 0,
                         }
                     }
@@ -1385,7 +1383,12 @@ impl MetalWorker {
                 let guest = Self::metal_pick(head, dev, max_m, self.head_block_cap(block_cap))?;
                 target_rung.hosting_scratch_bytes(rows, &guest.guest(rows))
             }
-            Some(draft) => pick(draft)?.scratch_bytes(rows),
+            Some(draft) => {
+                let ladder =
+                    DraftModelLadder::of(draft, max_m).map_err(ExecutorError::WorkerInit)?;
+                (Self::metal_pick(draft, dev, ladder.max_m, block_cap)?)
+                    .scratch_bytes(ladder.decode_rows)
+            }
             None => 0,
         };
         Ok(target_rung.scratch_bytes(rows) + draft_bytes)
@@ -3064,8 +3067,22 @@ impl MetalWorker {
             .gpu_device
             .as_ref()
             .ok_or_else(|| ExecutorError::WorkerInit("gpu_device not initialized".into()))?;
-        let (draft_block_cap, _) =
-            self.metal_rung(model.as_ref(), self.kv_block_cap(draft_blocks), draft_dev)?;
+        // Picked at the ladder its pool runs: a head's, its target's; a draft model's, its own.
+        let max_m = match model.reads_target_hidden() {
+            true => draft_dev.metal_bucket_max_m,
+            false => {
+                (DraftModelLadder::of(model.as_ref(), draft_dev.metal_bucket_max_m))
+                    .map_err(ExecutorError::WorkerInit)?
+                    .max_m
+            }
+        };
+        let draft_rung = Self::metal_pick(
+            model.as_ref(),
+            draft_dev,
+            max_m,
+            self.kv_block_cap(draft_blocks),
+        )?;
+        let draft_block_cap = draft_rung.cap.get() as usize;
 
         let cache_dtype = match model.metal_dtype() {
             scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 => GpuDType::BF16,
@@ -3549,13 +3566,12 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         // Phase 8 routing: a draft chain runs on the worker's draft
         // device ([`draft_device`]), so target verify and draft chain stay
         // disjoint when there is a draft queue.
-        let drafter = Drafter::of(self.draft_is_head(), self.model.as_deref())?;
         let device_mut: &mut GpuDevice = match model {
             ModelHandle(1) => draft_device(
                 &mut self.draft_device,
                 self.gpu_device.as_ref(),
                 self.draft_queue.as_ref(),
-                drafter,
+                Drafter::of(self.model.as_deref(), self.draft_model.as_deref())?,
             )?,
             _ => self
                 .gpu_device
@@ -3749,14 +3765,13 @@ impl MetalWorker {
         //
         // An MTP head's or block drafter's passes follow the target's
         // forward on that same draft device, like any head forward.
-        let drafter = Drafter::of(self.draft_is_head(), self.model.as_deref())?;
         let (device_mut, head_device): (&mut GpuDevice, Option<&mut GpuDevice>) = match forward {
             Forward::Draft => (
                 draft_device(
                     &mut self.draft_device,
                     self.gpu_device.as_ref(),
                     self.draft_queue.as_ref(),
-                    drafter,
+                    Drafter::of(self.model.as_deref(), self.draft_model.as_deref())?,
                 )?,
                 None,
             ),
@@ -3766,7 +3781,7 @@ impl MetalWorker {
                         &mut self.draft_device,
                         self.gpu_device.as_ref(),
                         self.draft_queue.as_ref(),
-                        drafter,
+                        Drafter::of(self.model.as_deref(), self.draft_model.as_deref())?,
                     )?),
                     Some(Then::ScorePrompt { .. }) | None => None,
                 };
@@ -4471,29 +4486,64 @@ impl ChainLayout {
 }
 
 /// What drafts for the target: an MTP head or block drafter, reading the target's hidden states
-/// (its target), or a draft model of its own.
+/// (its target), or a draft model of its own (its weights: its pool's ladder is its own).
 #[derive(Clone, Copy)]
 enum Drafter<'a> {
     Head(&'a dyn scratchy_target_metal::MetalWeights),
-    Model,
+    Model(&'a dyn scratchy_target_metal::MetalWeights),
 }
 
 impl<'a> Drafter<'a> {
-    /// The worker's drafter: a head when its draft reads the target's hidden states
-    /// ([`MetalWorker::draft_is_head`]), of `target`.
+    /// The worker's drafter, `draft`: a head of `target` when it reads the target's hidden states
+    /// ([`MetalWorker::draft_is_head`]), a model of its own otherwise.
     fn of(
-        is_head: bool,
         target: Option<&'a dyn scratchy_target_metal::MetalWeights>,
+        draft: Option<&'a dyn scratchy_target_metal::MetalWeights>,
     ) -> Result<Self, ::scratchy_serving_engine::spec_decode::BackendError> {
-        if !is_head {
-            return Ok(Drafter::Model);
+        use ::scratchy_serving_engine::spec_decode::BackendError;
+        let draft = draft.ok_or_else(|| BackendError::Backend("draft model not loaded".into()))?;
+        if !draft.reads_target_hidden() {
+            return Ok(Drafter::Model(draft));
         }
-        let target = target.ok_or_else(|| {
-            ::scratchy_serving_engine::spec_decode::BackendError::Backend(
-                "target model not loaded".into(),
-            )
-        })?;
+        let target =
+            target.ok_or_else(|| BackendError::Backend("target model not loaded".into()))?;
         Ok(Drafter::Head(target))
+    }
+}
+
+/// The ladder a draft model's own pool runs: its arena is its own, so its prefill bucket is the
+/// smallest of its buckets that holds the target's rows — its lockstep prefill runs them — or its
+/// largest when none does, and its logits are held at every row (it bounds no decode rows). The
+/// one rule the target's budget prices it by ([`MetalWorker::metal_bucket_costs`],
+/// [`MetalWorker::metal_rung_scratch`]), its KV pool's block-table width is picked at, and its
+/// device ([`draft_device`]) builds its pool at.
+#[derive(Clone, Copy)]
+struct DraftModelLadder {
+    /// The prefill bucket cap (`GpuDevice::metal_bucket_max_m`); `None`: every bucket.
+    max_m: Option<u32>,
+    /// The decode rows its partials and logits are held for (`GpuDevice::max_decode_rows`).
+    decode_rows: Option<scratchy_target_metal::tape::ids::DecodeRows>,
+}
+
+impl DraftModelLadder {
+    /// `draft`'s ladder beside a target whose ladder is capped at `target_m` rows (`None`: the
+    /// target keeps every bucket, and so does the draft).
+    fn of(
+        draft: &dyn scratchy_target_metal::MetalWeights,
+        target_m: Option<u32>,
+    ) -> Result<Self, String> {
+        let rungs = scratchy_target_metal::interpreter::metal::MetalRungs::of(draft.metal_rungs())
+            .map_err(|e| format!("draft model's ladder: {e}"))?;
+        let buckets = rungs.bucket_ms();
+        let max_m = target_m.and_then(|target_m| {
+            (buckets.iter().find(|&&m| m >= target_m))
+                .or(buckets.last())
+                .copied()
+        });
+        Ok(Self {
+            max_m,
+            decode_rows: None,
+        })
     }
 }
 
@@ -4501,7 +4551,10 @@ impl<'a> Drafter<'a> {
 /// device and allocator, on the draft `queue` when there is one (a draft model runs beside the
 /// target). A head ([`Drafter::Head`]) runs after the target, on its command buffer, so its pool
 /// runs in the target's arena, which the target's pool sized to hold it
-/// ([`MetalWorker::metal_head_guest`]): [`host_in`]. Who reads its logits is a fact of the
+/// ([`MetalWorker::metal_head_guest`]): [`host_in`], at the target's bucket cap and decode rows.
+/// A draft model's ([`Drafter::Model`]) arena is its own, priced by the target's budget
+/// ([`MetalWorker::metal_bucket_costs`]) at that ladder: its bucket that holds the target's rows
+/// ([`DraftModelLadder`]), its logits at every row. Who reads its logits is a fact of the
 /// drafter, fixed here once: a head's argmax runs on the GPU, on the forward's own command buffer;
 /// a draft model's verify seed is an argmax the host runs over them (the lockstep thread).
 fn draft_device<'d>(
@@ -4517,24 +4570,31 @@ fn draft_device<'d>(
     let device = match *slot {
         Some(ref mut device) => device,
         ref mut slot @ None => {
-            let main = main.ok_or_else(|| {
-                ::scratchy_serving_engine::spec_decode::BackendError::Backend(
-                    "gpu_device not initialized".into(),
-                )
-            })?;
+            use ::scratchy_serving_engine::spec_decode::BackendError;
+            let main =
+                main.ok_or_else(|| BackendError::Backend("gpu_device not initialized".into()))?;
+            let (metal_bucket_max_m, max_decode_rows, terminal_reads) = match drafter {
+                Drafter::Head(_) => (
+                    main.metal_bucket_max_m,
+                    main.max_decode_rows,
+                    TerminalReads::Gpu,
+                ),
+                Drafter::Model(draft) => {
+                    let ladder = (DraftModelLadder::of(draft, main.metal_bucket_max_m))
+                        .map_err(BackendError::Backend)?;
+                    (ladder.max_m, ladder.decode_rows, TerminalReads::Host)
+                }
+            };
             slot.insert(GpuDevice {
                 device: main.device.clone(),
                 queue: queue.unwrap_or(&main.queue).clone(),
                 allocator: main.allocator.clone(),
-                metal_bucket_max_m: main.metal_bucket_max_m,
+                metal_bucket_max_m,
                 kv_addressing: main.kv_addressing,
-                max_decode_rows: main.max_decode_rows,
+                max_decode_rows,
                 // A draft model's arena is its own; a head's is its target's, once that is built.
                 host: None,
-                terminal_reads: match drafter {
-                    Drafter::Head(_) => TerminalReads::Gpu,
-                    Drafter::Model => TerminalReads::Host,
-                },
+                terminal_reads,
             })
         }
     };
@@ -8511,8 +8571,8 @@ impl Worker for MetalWorker {
                 // while the target's verify holds `self`, back in it once the thread is joined.
                 // It fails only building a device not yet in the slot: none is lost.
                 let draft_err = |e| ExecutorError::WorkerExecution(format!("draft device: {e}"));
-                let drafter =
-                    Drafter::of(self.draft_is_head(), self.model.as_deref()).map_err(draft_err)?;
+                let drafter = Drafter::of(self.model.as_deref(), self.draft_model.as_deref())
+                    .map_err(draft_err)?;
                 let mut draft_slot = self.draft_device.take();
                 let lockstep_device = draft_device(
                     &mut draft_slot,
