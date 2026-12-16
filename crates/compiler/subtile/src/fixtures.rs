@@ -375,7 +375,7 @@ pub fn routed_block(hidden: u32, inter: u32, experts: u32, k: u32) -> LoweringIn
         proj,
         n,
         k: top,
-        weight: crate::lower::ExpertWeight::Dense,
+        weight: crate::lower::ExpertWeight::DENSE,
         bundle,
     };
     let op = |op, inputs| OpDesc::literal(op, 1, inputs);

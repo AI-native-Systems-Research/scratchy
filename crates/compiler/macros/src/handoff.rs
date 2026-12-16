@@ -70,7 +70,7 @@ fn target_model_input(
             bridge_model,
             prefix,
             at.m,
-            crate::to_wavefront::DenseExperts::Lower,
+            crate::to_wavefront::ExpertBanks::Lower,
         ) {
             Ok(lowered) => buckets.push(TargetBucket { point: at, lowered }),
             Err(e) => unlowered.push((at, e.to_string())),

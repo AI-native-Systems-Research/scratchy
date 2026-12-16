@@ -42,7 +42,7 @@ use scratchy_target_metal::tape::step::{
     IntermediateSize as Inter, LayerId, MetalStep, MoeRegion, MoeRows, MoeStep,
     RowsPerToken as Rows, StepRow, UnaryAct as Act,
 };
-use scratchy_target_metal::tape::typed::AFFINE_ROW;
+use scratchy_target_metal::tape::typed::{AFFINE_ROW, EXPERT_ROWS};
 
 use crate::canonical::MetalStepFacts;
 
@@ -127,9 +127,9 @@ pub enum Refused {
     UndeclaredSharedExpert {
         base: String,
     },
-    /// A dense (bf16) expert bank: metal's expert kernels are affine-only. The front end never
-    /// hands metal one (its call sites pass `DenseExperts::Refuse`); refused should one arrive.
-    DenseExperts,
+    /// An expert bank stored at a scheme no row of Metal's expert kernels computes. The front end
+    /// never hands metal one (its call sites state `EXPERT_KERNEL_ROWS`); refused should one arrive.
+    NoExpertRow(scratchy_subtile::lower::Scheme),
     /// Every step of the construct may drop its commands or not run, so its fence can land on
     /// none: no step of it runs always, and no two run under complementary guards.
     GroupNeverRuns(ExpansionId),
@@ -706,6 +706,31 @@ impl Recording<'_> {
         Err(self.no(i, Refused::NoGemmRow(scheme)))
     }
 
+    /// The codes expert bank `weight` of op `i` is stored at, as the first of Metal's expert
+    /// kernel rows that computes its scheme reads them: that row's dequant, the scheme's code
+    /// width and its scale's group.
+    fn expert_codes(
+        &self,
+        i: usize,
+        weight: ExpertWeight,
+    ) -> Result<scratchy_tensors::Codes, StepRefusal> {
+        use scratchy_tensors::stored::{Block, CodesElem, Extent};
+        let scheme = *weight.scheme();
+        let row = EXPERT_ROWS.iter().find(|(row, _)| row.accepts(&scheme));
+        let codes = match (row, scheme.codes, scheme.scale) {
+            (
+                Some(&(_, format)),
+                CodesElem::Stated { elem, .. },
+                Some(Block {
+                    block: [_, Extent::Count(group)],
+                    ..
+                }),
+            ) => scratchy_tensors::Codes::new(format, elem.bits(), group),
+            _ => None,
+        };
+        codes.ok_or_else(|| self.no(i, Refused::NoExpertRow(scheme)))
+    }
+
     /// How per-head matmul `i`'s `weight` blocks are stored.
     fn head_weight(&self, i: usize, weight: GemmWeight) -> Result<st::HeadWeight, StepRefusal> {
         Ok(match self.gemm_row(i, weight)? {
@@ -879,15 +904,13 @@ impl Recording<'_> {
                     bundle: b,
                     ..
                 } => {
-                    let ExpertWeight::Affine(q) = weight else {
-                        return Err(self.no(j, Refused::DenseExperts));
-                    };
+                    let bank = self.expert_codes(j, weight)?;
                     let width = Some(self.expert_matmul(j)?.step.width.bits());
                     match proj {
                         ExpertProj::Gate => gate = width,
                         ExpertProj::Up => {
                             (inter, bundle) = (Some(Inter(n)), Some(b));
-                            (codes, up) = (Some(q.codes()), width);
+                            (codes, up) = (Some(bank), width);
                         }
                         ExpertProj::Down => down = width,
                     }
@@ -1065,11 +1088,9 @@ impl Recording<'_> {
         else {
             return Err(self.no(j, Refused::FusionShape));
         };
-        let ExpertWeight::Affine(quant) = weight else {
-            return Err(self.no(j, Refused::DenseExperts));
-        };
+        let codes = self.expert_codes(j, weight)?;
         let ((rows, reads, norm), e) = (self.moe_rows(j, 0)?, self.source_arg(j, 2)?);
-        let (group_size, op_bits) = self.affine(j, quant.group().get(), quant.bits().get())?;
+        let (group_size, op_bits) = self.affine(j, codes.group(), codes.bits())?;
         let layer = self.layer(e);
         let at = |width| st::ExpertMatmul {
             rows,
