@@ -11,6 +11,7 @@ use proc_macro2::{Ident, Literal, TokenStream};
 use quote::{format_ident, quote};
 
 use scratchy_tensors::bundle_roles::{BundleKind, BundleRole};
+use scratchy_tensors::stored::Role as StoredRole;
 
 use crate::quantization::{
     Act, ActScale, Axis, Blocked, Blocks, CodesElem, Extent, Number, PackedRow, ScaleElem, Storage,
@@ -66,7 +67,7 @@ pub fn ident(storage: &Storage, bias: bool) -> Ident {
 /// blocks it holds one element of (`None` for the codes, one a weight element).
 struct Role {
     field: Ident,
-    variant: Ident,
+    role: StoredRole,
     suffix: String,
     elem: TokenStream,
     block: Option<[Extent; 2]>,
@@ -83,14 +84,14 @@ fn dtype(number: Number, what: &str, storage: &Storage) -> TokenStream {
     quote!(::scratchy_layers::stored::Elem::Stated(::scratchy_tensors::DType::#d))
 }
 
-fn blocked(b: &Blocked, field: &str, variant: &str, storage: &Storage) -> Role {
+fn blocked(b: &Blocked, field: &str, role: StoredRole, storage: &Storage) -> Role {
     let elem = match b.elem {
         ScaleElem::Stated(n) => dtype(n, field, storage),
         ScaleElem::Checkpoint => quote!(::scratchy_layers::stored::Elem::Checkpoint),
     };
     Role {
         field: format_ident!("{field}"),
-        variant: format_ident!("{variant}"),
+        role,
         suffix: b.suffix.clone(),
         elem,
         block: Some(b.block),
@@ -101,7 +102,7 @@ fn blocked(b: &Blocked, field: &str, variant: &str, storage: &Storage) -> Role {
 fn roles(storage: &Storage, bias: bool) -> Vec<Role> {
     let mut roles = vec![Role {
         field: format_ident!("codes"),
-        variant: format_ident!("Codes"),
+        role: StoredRole::Codes,
         suffix: storage.codes.suffix.clone(),
         elem: match storage.codes.elem {
             CodesElem::Stated { word, .. } => dtype(word, "codes word", storage),
@@ -110,10 +111,10 @@ fn roles(storage: &Storage, bias: bool) -> Vec<Role> {
         block: None,
     }];
     if let Blocks::Stored(b) = &storage.scale {
-        roles.push(blocked(b, "scale", "Scale", storage));
+        roles.push(blocked(b, "scale", StoredRole::Scale, storage));
     }
     if let Blocks::Stored(b) = &storage.offset {
-        roles.push(blocked(b, "offset", "Offset", storage));
+        roles.push(blocked(b, "offset", StoredRole::Offset, storage));
     }
     if let Act::Quantized {
         scale: ActScale::Stored(suffix),
@@ -123,7 +124,7 @@ fn roles(storage: &Storage, bias: bool) -> Vec<Role> {
     {
         roles.push(Role {
             field: format_ident!("act_scale"),
-            variant: format_ident!("ActScale"),
+            role: StoredRole::ActScale,
             suffix: suffix.clone(),
             elem: quote!(::scratchy_layers::stored::Elem::Checkpoint),
             block: Some(*block),
@@ -132,7 +133,7 @@ fn roles(storage: &Storage, bias: bool) -> Vec<Role> {
     if bias {
         roles.push(Role {
             field: format_ident!("bias"),
-            variant: format_ident!("Bias"),
+            role: StoredRole::Bias,
             suffix: "bias".to_string(),
             elem: quote!(::scratchy_layers::stored::Elem::Act),
             block: None,
@@ -141,42 +142,38 @@ fn roles(storage: &Storage, bias: bool) -> Vec<Role> {
     roles
 }
 
-/// Every `Role` variant, each with the field holding it when the struct has one.
-const ROLE_VARIANTS: [&str; 5] = ["Codes", "Scale", "Offset", "ActScale", "Bias"];
-
-/// The struct `name` holding `roles`, a `GpuTensor` each, and its `Stored` impl.
-fn stored_struct(name: &Ident, roles: &[Role], storage: &Storage) -> TokenStream {
+/// The struct `name` holding `roles`, a `GpuTensor` each.
+fn stored_struct(name: &Ident, roles: &[Role]) -> TokenStream {
     let fields = roles.iter().map(|r| &r.field);
-    let arms = ROLE_VARIANTS.iter().map(|v| {
-        let variant = format_ident!("{v}");
-        match roles.iter().find(|r| r.variant == variant) {
-            Some(r) => {
-                let f = &r.field;
-                quote!(::scratchy_tensors::stored::Role::#variant => Some(self.#f),)
-            }
-            None => quote!(::scratchy_tensors::stored::Role::#variant => None,),
-        }
-    });
-    let (elem, word) = storage.packing();
-    let packed = elem != word;
     quote! {
         #[derive(Clone, Copy)]
         pub struct #name {
             #(pub #fields: ::scratchy_tensors::GpuTensor,)*
         }
-
-        impl ::scratchy_tensors::stored::Stored for #name {
-            fn tensor(&self, role: ::scratchy_tensors::stored::Role) -> Option<::scratchy_tensors::GpuTensor> {
-                match role {
-                    #(#arms)*
-                }
-            }
-
-            fn packed_codes(&self) -> bool {
-                #packed
-            }
-        }
     }
+}
+
+/// A tensor a stored field holds, as a target binds it: the path of its field under the field's
+/// value, and whether it is packed codes (codes several to a word).
+pub struct HeldTensor {
+    pub path: TokenStream,
+    pub packed: bool,
+}
+
+/// The tensor at `role` of a weight at `storage` (with its own bias or without), under `under`.
+fn weight_tensor(
+    storage: &Storage,
+    bias: bool,
+    role: StoredRole,
+    under: TokenStream,
+) -> Option<HeldTensor> {
+    let r = roles(storage, bias).into_iter().find(|r| r.role == role)?;
+    let (elem, word) = storage.packing();
+    let field = r.field;
+    Some(HeldTensor {
+        path: quote!(#under.#field),
+        packed: role == StoredRole::Codes && elem != word,
+    })
 }
 
 /// The inputs a row of `words` codes at `storage` holds (`words` a `usize` expression).
@@ -190,12 +187,12 @@ fn code_inputs(storage: &Storage, words: TokenStream) -> TokenStream {
     }
 }
 
-/// The struct of a weight at `storage`: a `GpuTensor` per role, its `Stored` roles, its declared
+/// The struct of a weight at `storage`: a `GpuTensor` per role, its declared
 /// extents `[K, N]` read off its codes, and, for codes packed into words in groups along a row
 /// ([`Storage::packed_width`]), the codes a quantized handle states.
 pub fn struct_def(storage: &Storage, bias: bool) -> TokenStream {
     let name = ident(storage, bias);
-    let stored = stored_struct(&name, &roles(storage, bias), storage);
+    let stored = stored_struct(&name, &roles(storage, bias));
     let inputs = code_inputs(storage, quote!(self.codes.dim(1)));
     let codes = storage.packed_width().map(|width| {
         let (bits, group) = (
@@ -438,6 +435,34 @@ impl Held {
         }
     }
 
+    /// The tensor at stored role `role` of its bundle role `of` (`None`: a weight's own), under
+    /// `under` (an expression of its struct); `None` when it holds no such tensor. A role it
+    /// holds dense or as a tensor is that tensor alone, its codes.
+    pub fn tensor(
+        &self,
+        of: Option<BundleRole>,
+        role: StoredRole,
+        under: TokenStream,
+    ) -> Option<HeldTensor> {
+        match (self, of) {
+            (Self::Weight { storage, bias }, None) => weight_tensor(storage, *bias, role, under),
+            (Self::Bundle(bundle), Some(of)) => {
+                let (_, held) = bundle.roles.iter().find(|(r, _)| *r == of)?;
+                let f = format_ident!("{}", of.name());
+                match held {
+                    RoleHeld::Bank(s) => weight_tensor(s, false, role, quote!(#under.#f)),
+                    RoleHeld::Dense(_) | RoleHeld::Tensor => {
+                        (role == StoredRole::Codes).then(|| HeldTensor {
+                            path: quote!(#under.#f),
+                            packed: false,
+                        })
+                    }
+                }
+            }
+            (Self::Weight { .. }, Some(_)) | (Self::Bundle(_), None) => None,
+        }
+    }
+
     /// Its storages' names.
     pub fn storage(&self) -> String {
         match self {
@@ -455,11 +480,11 @@ fn bank_ident(storage: &Storage) -> Ident {
     format_ident!("{}Bank", ident(storage, false))
 }
 
-/// A bank at `storage`: a `GpuTensor` per role, every expert's `[E, N, K']`, its `Stored` roles
+/// A bank at `storage`: a `GpuTensor` per role, every expert's `[E, N, K']`,
 /// and its experts' extents `[E, K, N]` read off its codes.
 fn bank_def(storage: &Storage) -> TokenStream {
     let name = bank_ident(storage);
-    let stored = stored_struct(&name, &roles(storage, false), storage);
+    let stored = stored_struct(&name, &roles(storage, false));
     let inputs = code_inputs(storage, quote!(self.codes.dim(2)));
     quote! {
         #stored
@@ -477,7 +502,7 @@ fn bank_def(storage: &Storage) -> TokenStream {
     }
 }
 
-/// A bundle's struct: a field per role as it holds it, its `Bundle` roles, and its `RoleExtents`
+/// A bundle's struct: a field per role as it holds it, and its `RoleExtents`
 /// in each role's declared orientation (a bank's experts' `[E, K, N]`, a dense weight's
 /// `[in, out]`, a tensor's own).
 fn bundle_def(bundle: &BundleHeld) -> TokenStream {
@@ -494,10 +519,6 @@ fn bundle_def(bundle: &BundleHeld) -> TokenStream {
             RoleHeld::Dense(_) | RoleHeld::Tensor => quote!(pub #f: ::scratchy_tensors::GpuTensor),
         }
     });
-    let roles = bundle.roles.iter().map(|(r, _)| {
-        let (f, v) = (field(r), format_ident!("{r:?}"));
-        quote!(#role::#v => Some(&self.#f),)
-    });
     let extents = bundle.roles.iter().map(|(r, held)| {
         let (f, v) = (field(r), format_ident!("{r:?}"));
         let of = match held {
@@ -511,15 +532,6 @@ fn bundle_def(bundle: &BundleHeld) -> TokenStream {
         #[derive(Clone, Copy)]
         pub struct #name {
             #(#fields,)*
-        }
-
-        impl ::scratchy_tensors::stored::Bundle for #name {
-            fn role(&self, role: #role) -> Option<&dyn ::scratchy_tensors::stored::Stored> {
-                match role {
-                    #(#roles)*
-                    _ => None,
-                }
-            }
         }
 
         impl ::scratchy_tensors::typed::RoleExtents for #name {
@@ -906,7 +918,7 @@ pub fn module(families: &[(Ident, Vec<Held>)]) -> TokenStream {
 }
 
 /// A bundle family whose layers are held at different structs: the enum of them, each built
-/// `from` its struct, its `Bundle` roles and `RoleExtents` its layer's.
+/// `from` its struct, its `RoleExtents` its layer's.
 fn layers_enum(family: &Ident, layers: &[Held]) -> TokenStream {
     let names: Vec<Ident> = (layers.iter())
         .map(|held| match held {
@@ -928,14 +940,6 @@ fn layers_enum(family: &Ident, layers: &[Held]) -> TokenStream {
                 }
             }
         )*
-
-        impl ::scratchy_tensors::stored::Bundle for #family {
-            fn role(&self, role: #role) -> Option<&dyn ::scratchy_tensors::stored::Stored> {
-                match self {
-                    #(Self::#names(layer) => ::scratchy_tensors::stored::Bundle::role(layer, role),)*
-                }
-            }
-        }
 
         impl ::scratchy_tensors::typed::RoleExtents for #family {
             fn role_extents(&self, role: #role) -> Option<::std::vec::Vec<usize>> {

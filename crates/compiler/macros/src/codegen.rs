@@ -2377,6 +2377,9 @@ pub struct ModelDims {
     pub weight_markers: BTreeMap<u32, String>,
     /// Whether a handle holds a field's `__stored` struct.
     stored: bool,
+    /// Each field family held at a storage, by base: the structs its layers are held as, each
+    /// once (one, or the layers' several of a bundle family the enum over them holds).
+    held: BTreeMap<String, Vec<crate::stored::Held>>,
 }
 
 /// One field's typed handle: its path (`__handles::<Field>`, what the field, its accessor and
@@ -2595,6 +2598,23 @@ impl ModelDims {
 
     pub fn handle(&self, base: &str) -> Option<&TypedHandle> {
         self.handles.get(base)
+    }
+
+    /// What field family `base` is held as: its `__stored` type's name and the structs its
+    /// layers are held as (one, or the variants of that type, an enum); `None` for a family held
+    /// at no storage.
+    pub fn held(&self, base: &str) -> Option<(Ident, &[crate::stored::Held])> {
+        let held = self.held.get(base)?;
+        let alias = crate::weight_bindings::stored_alias(base);
+        Some((format_ident!("{alias}"), held.as_slice()))
+    }
+
+    /// Note that a layer of field family `base` is held as `held`.
+    fn hold(&mut self, base: String, held: crate::stored::Held) {
+        let family = self.held.entry(base).or_default();
+        if !family.contains(&held) {
+            family.push(held);
+        }
     }
 
     /// `__weights`: a marker per DSL weight a typed field holds and per field of more than one,
@@ -4866,9 +4886,18 @@ pub fn emit_model(
             let bundles = crate::bundles::derive(program, &config)
                 .unwrap_or_else(|e| panic!("`{}`: its bundles: {e}", model.source_stem));
             let groups = group_accessors_by_base(accs);
-            ModelDims::of(&groups, program, inferred, &codes, &bundles).unwrap_or_else(|e| {
-                panic!("[weights] {}: its weights' types: {e}", model.source_stem)
-            })
+            let mut dims = ModelDims::of(&groups, program, inferred, &codes, &bundles)
+                .unwrap_or_else(|e| {
+                    panic!("[weights] {}: its weights' types: {e}", model.source_stem)
+                });
+            // Each field family's structs, from the very plans its load is emitted from.
+            for a in accs {
+                let plan = plan_field_load(a, program, fuf, model, manifest);
+                if let Some(held) = layer_holding(&plan) {
+                    dims.hold(accessor_base_layer(a).0, held);
+                }
+            }
+            dims
         });
         dims.declare_tile_bounds(fuf, model);
         dims

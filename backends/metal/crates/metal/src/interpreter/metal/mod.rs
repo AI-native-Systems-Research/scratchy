@@ -32,7 +32,7 @@ pub use ids::{
 };
 pub use lowered::{
     Binding, DispatchShape, GemmDims, KernelId, LoweredCommand, LoweredMetalTape, LoweringError,
-    MetalDtype, ModelSources, RuntimeBindingKind, SourceRef, WeightTensor,
+    MetalDtype, RuntimeBindingKind, WeightTensor,
 };
 pub use pipelines::{GEMV_ROWS, PipelineLookupError, SpecializedPipelines};
 
@@ -52,9 +52,9 @@ pub use pool::{
 };
 pub use runtime::{DraftRuntimeBuffers, RuntimeBindings};
 pub use worker::{
-    Activation, ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BoundBuffer, BucketBaking,
-    BucketStep, ByRank, GuestArena, HostArena, HostPart, Hosting, MetalWorker, Rank, RankedSlots,
-    ResolvedSources, Slot, SourceMiss, SparsePlan, TerminalReads, WorkerError,
+    Activation, ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BindSources, BoundBuffer,
+    BucketBaking, BucketStep, ByRank, GuestArena, HostArena, HostPart, Hosting, MetalWorker, Rank,
+    RankedSlots, Slot, SourceAt, SourceMiss, SourceTable, SparsePlan, TerminalReads, WorkerError,
 };
 
 // Centralized type aliases for the objc2-metal `Retained` wrapper
