@@ -203,9 +203,9 @@ fn emit_weight_bindings(
     use scratchy_subtile::lower::GemmWeight;
     // An MLX-affine gemm reads its linear's codes, scales and offsets together; spyre's superdsc
     // emitter has no realization of one.
-    let affine = |op: &SubOp| {
+    if let Some(at) = lowered.input.ops.iter().position(|od| {
         matches!(
-            op,
+            od.op,
             SubOp::MatmulTile {
                 weight: GemmWeight::Affine { .. },
                 ..
@@ -214,8 +214,7 @@ fn emit_weight_bindings(
                 ..
             }
         )
-    };
-    if let Some(at) = lowered.input.ops.iter().position(|od| affine(&od.op)) {
+    }) {
         return Err(format!(
             "weight_bindings: op {at} is an MLX-affine gemm, which spyre's superdsc emitter has \
              no realization of"
