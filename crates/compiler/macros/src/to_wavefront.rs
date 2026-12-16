@@ -239,7 +239,6 @@ impl Producer {
 
 /// Mutable bridge state threaded through the FUF walk.
 struct Builder<'a> {
-    program: &'a crate::classified::Program,
     fuf: &'a Fuf,
     inferred: &'a Inferred,
     model: &'a ModelParams,
@@ -685,24 +684,22 @@ fn head_blocks(
     }
 }
 
-/// The weight at `node`'s input `idx`, `n` rows by `k` columns, minted at the scheme its storage
-/// states (`schemes.json`'s `dense` where no scheme quantizes it).
+/// The weight at `node`'s input `idx`, `n` rows by `k` columns, minted at the scheme its annotated
+/// storage states (`schemes.json`'s `dense` where no scheme quantizes it).
 fn weight_at(
-    bx: &Builder<'_>,
     tile: TileId,
     node: &FufNode,
     idx: usize,
     (n, k): (u32, u32),
 ) -> Result<GemmWeight, BridgeError> {
-    let Some(&FufInput::Weight { id, index, .. }) = node.inputs.get(idx) else {
+    let Some(FufInput::Weight { storage, .. }) = node.inputs.get(idx) else {
         return Err(BridgeError::MalformedOp {
             tile,
             op: node.op,
             detail: "the matmul's weight input is not a weight",
         });
     };
-    let storage = crate::quantization::storage_for_weight(bx.program, bx.fuf, id, index, bx.model);
-    let scheme = storage.map_or(Scheme::DENSE, |s| s.scheme());
+    let scheme = storage.scheme();
     GemmWeight::mint(scheme, n, k).map_err(|law| BridgeError::BlockLaw { tile, scheme, law })
 }
 
@@ -840,8 +837,6 @@ impl KvPool {
 /// The one model the bridge lowers: its config params and its typed facts
 /// travel together — they are the same model, and the bake holds both.
 pub struct BridgeModel<'a> {
-    /// The program its weights are stated in: a weight's storage resolves against it.
-    pub program: &'a crate::classified::Program,
     pub params: &'a ModelParams,
     pub facts: &'a ModelFacts,
 }
@@ -866,7 +861,7 @@ pub fn lower_decode_to_wavefront(
 ) -> Result<LoweredDecode, BridgeError> {
     // The config params and the typed facts are ONE model — the bake holds them
     // together, so the bridge takes them together.
-    let (program, model, facts) = (model.program, model.params, model.facts);
+    let (model, facts) = (model.params, model.facts);
     // Unwrap the typed pool to the plain counts once, at the boundary: the
     // context is `valid_len` and the length-mask columns, the rows are the
     // prefix `Source` size. The rest of the bridge keeps using plain `u32`s.
@@ -920,7 +915,6 @@ pub fn lower_decode_to_wavefront(
     let mut dims = Dims::default();
     let tokens = dims.extent(Dim::Bound("num_tokens".into()), m);
     let mut bx = Builder {
-        program,
         fuf,
         model,
         dims,
@@ -1127,7 +1121,7 @@ pub fn lower_decode_to_wavefront(
                 // The weight at the scheme its storage states. One that quantizes the activation
                 // multiplies its scale in: operand 2, one element per weight row (`[1, n]`), the
                 // weight's own `(id, index)` naming its `WeightScale`.
-                let weight = weight_at(&bx, tile, node, 1, (n, k))?;
+                let weight = weight_at(tile, node, 1, (n, k))?;
                 let scheme = *weight.scheme();
                 let inputs = match scheme.act {
                     None => vec![act, w],
@@ -1896,7 +1890,7 @@ pub fn lower_decode_to_wavefront(
                 let w = bx.input_at(tile, 1)?;
                 let (heads, k) = head_blocks(tile, node, &bx.bounds, bx.inferred)?;
                 let n = bx.out_cols(tile, 0, "head_matmul cols")?;
-                let weight = weight_at(&bx, tile, node, 1, (n.len(), k))?;
+                let weight = weight_at(tile, node, 1, (n.len(), k))?;
                 let op = SubOp::HeadMatmul {
                     heads: scratchy_ir::model_facts::QueryHeads::new(heads),
                     k,
@@ -2016,8 +2010,8 @@ pub fn lower_decode_to_wavefront(
                 // DSL order (router first, switch_glu second); mixed-bit
                 // presets quantize the router differently. Falls back to
                 // the dense/verbatim config's (`DENSE_CONFIG_EXPERT_CODES`).
-                let codes = match ew.2 {
-                    crate::quantization::StorageFormat::Mlx(codes) if codes.is_affine() => codes,
+                let codes = match ew.2.form() {
+                    crate::quantization::StorageFormat::Mlx(codes) if codes.is_affine() => *codes,
                     _ => crate::quantization::DENSE_CONFIG_EXPERT_CODES,
                 };
                 // A bank with no affine storage is the checkpoint's own bf16 experts: dense under
@@ -2025,9 +2019,9 @@ pub fn lower_decode_to_wavefront(
                 // then reads rows, pairs and its weight, as `moe_block`'s dense bank does). Under
                 // `Refuse` it keeps the affine fallback above.
                 // An fp8 bank under `Lower` binds its per-channel scales as an affine bank does.
-                let fp8 = matches!(ew.2, crate::quantization::StorageFormat::Fp8 { .. })
+                let fp8 = matches!(ew.2.form(), crate::quantization::StorageFormat::Fp8 { .. })
                     && bx.dense_experts == DenseExperts::Lower;
-                let dense = !matches!(ew.2, crate::quantization::StorageFormat::Mlx(_))
+                let dense = !matches!(ew.2.form(), crate::quantization::StorageFormat::Mlx(_))
                     && !fp8
                     && bx.dense_experts == DenseExperts::Lower;
                 // Routes off its own pre-norm of `router_in`: logits → top-k → scores at a
@@ -2495,7 +2489,7 @@ fn affine_gs_bits(fuf: &Fuf, id: u32, index: Option<UnrollIndex>) -> Option<(u32
                 && wid.0 == id
                 && *widx == index
             {
-                return storage.affine();
+                return storage.form().affine();
             }
         }
     }

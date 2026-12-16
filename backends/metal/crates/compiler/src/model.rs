@@ -426,7 +426,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     let mut tape_accessors_for_struct: Option<Vec<WeightAccessor>> = None;
     // The config params and the typed facts are ONE model — the bridge takes them together.
     let bridge_model = scratchy_forward_compiler_macro::to_wavefront::BridgeModel {
-        program,
         params: model,
         facts: &model_facts,
     };

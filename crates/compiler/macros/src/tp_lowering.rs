@@ -439,7 +439,7 @@ mod tests {
                         FufInput::Weight {
                             id: WeightId(0),
                             index: None,
-                            storage: crate::quantization::StorageFormat::Dense,
+                            storage: crate::quantization::WeightStorage::DENSE,
                         },
                     ],
                     outputs: vec![shape()],
@@ -753,7 +753,7 @@ mod tests {
                         FufInput::Weight {
                             id: WeightId(0),
                             index: None,
-                            storage: crate::quantization::StorageFormat::Dense,
+                            storage: crate::quantization::WeightStorage::DENSE,
                         },
                     ],
                     outputs: vec![shape()],
@@ -840,7 +840,7 @@ mod tests {
                     FufInput::Weight {
                         id: WeightId(0),
                         index: None,
-                        storage: crate::quantization::StorageFormat::Dense,
+                        storage: crate::quantization::WeightStorage::DENSE,
                     },
                 ],
                 outputs: vec![shape()],
@@ -883,7 +883,7 @@ mod tests {
                     FufInput::Weight {
                         id: WeightId(0),
                         index: None,
-                        storage: crate::quantization::StorageFormat::Dense,
+                        storage: crate::quantization::WeightStorage::DENSE,
                     },
                 ],
                 outputs: vec![shape()],
@@ -936,7 +936,7 @@ mod tests {
                         FufInput::Weight {
                             id: WeightId(0),
                             index: None,
-                            storage: crate::quantization::StorageFormat::Dense,
+                            storage: crate::quantization::WeightStorage::DENSE,
                         },
                     ],
                     outputs: vec![shape()],
@@ -1021,7 +1021,7 @@ mod tests {
                     FufInput::Weight {
                         id: WeightId(0),
                         index: None,
-                        storage: crate::quantization::StorageFormat::Dense,
+                        storage: crate::quantization::WeightStorage::DENSE,
                     },
                 ],
                 outputs: vec![shape()],
@@ -1084,7 +1084,7 @@ mod tests {
                         FufInput::Weight {
                             id: WeightId(2),
                             index: None,
-                            storage: crate::quantization::StorageFormat::Dense,
+                            storage: crate::quantization::WeightStorage::DENSE,
                         },
                     ],
                     outputs: vec![shape()],
