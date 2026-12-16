@@ -249,77 +249,25 @@ fn storages() -> &'static serde_json::Map<String, serde_json::Value> {
     })
 }
 
-/// A number format, as a storage's `elem` / `word` states it: `e<E>m<M>` a signed float of `E`
-/// exponent and `M` mantissa bits (`ue<E>m<M>` unsigned), `u<N>` / `i<N>` an integer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Number {
-    Float { signed: bool, exp: u8, man: u8 },
-    Uint(u8),
-    Int(u8),
-}
+pub use scratchy_tensors::stored::Number;
 
-impl Number {
-    /// Its width in bits.
-    pub const fn bits(self) -> u32 {
-        match self {
-            Self::Float { signed, exp, man } => signed as u32 + exp as u32 + man as u32,
-            Self::Uint(n) | Self::Int(n) => n as u32,
-        }
-    }
-
-    /// The `DType` variant a tensor of this number is held as; `None` for one no dtype holds.
-    pub const fn dtype(self) -> Option<&'static str> {
-        Some(match self {
-            Self::Uint(8)
-            | Self::Float {
-                signed: false,
-                exp: 8,
-                man: 0,
-            } => "U8",
-            Self::Uint(32) => "U32",
-            Self::Int(32) => "I32",
-            Self::Int(64) => "I64",
-            Self::Float {
-                signed: true,
-                exp: 4,
-                man: 3,
-            } => "Fp8E4m3",
-            Self::Float {
-                signed: true,
-                exp: 5,
-                man: 10,
-            } => "F16",
-            Self::Float {
-                signed: true,
-                exp: 8,
-                man: 7,
-            } => "BF16",
-            Self::Float {
-                signed: true,
-                exp: 8,
-                man: 23,
-            } => "F32",
-            _ => return None,
+/// The number format `text` names (`e4m3`, `ue8m0`, `u4`, `i8`); `None` for no number.
+fn parse_number(text: &str) -> Option<Number> {
+    let width = |s: &str| s.parse::<u8>().ok().filter(|&n| n > 0);
+    let float = |s: &str, signed| {
+        let (exp, man) = s.strip_prefix('e')?.split_once('m')?;
+        Some(Number::Float {
+            signed,
+            exp: width(exp)?,
+            man: man.parse().ok()?,
         })
-    }
-
-    fn parse(text: &str) -> Option<Self> {
-        let width = |s: &str| s.parse::<u8>().ok().filter(|&n| n > 0);
-        let float = |s: &str, signed| {
-            let (exp, man) = s.strip_prefix('e')?.split_once('m')?;
-            Some(Self::Float {
-                signed,
-                exp: width(exp)?,
-                man: man.parse().ok()?,
-            })
-        };
-        match text.as_bytes() {
-            [b'u', b'e', ..] => float(&text[1..], false),
-            [b'e', ..] => float(text, true),
-            [b'u', ..] => width(&text[1..]).map(Self::Uint),
-            [b'i', ..] => width(&text[1..]).map(Self::Int),
-            _ => None,
-        }
+    };
+    match text.as_bytes() {
+        [b'u', b'e', ..] => float(&text[1..], false),
+        [b'e', ..] => float(text, true),
+        [b'u', ..] => width(&text[1..]).map(Number::Uint),
+        [b'i', ..] => width(&text[1..]).map(Number::Int),
+        _ => None,
     }
 }
 
@@ -497,8 +445,7 @@ impl Storage {
             })
         }
         let number = |s: String, of: &str| {
-            Number::parse(&s)
-                .ok_or_else(|| bad(format!("`{of}` element `{s}` is no number format")))
+            parse_number(&s).ok_or_else(|| bad(format!("`{of}` element `{s}` is no number format")))
         };
         let only = |role: &serde_json::Map<String, serde_json::Value>,
                     of: &str,
@@ -1396,6 +1343,42 @@ pub fn scheme_storage_for_weight<'m>(
     }))
 }
 
+/// The storage a bundle's role at `leaf` (a linear of its own, `router.proj`) is held at under
+/// the scheme of the bundle's weight `id`, at its unrolled layer `index`: `schemes.json`'s
+/// `dense` where no scheme quantizes it (an `ignore` entry naming it, an MLX map leaving it
+/// dense), else its scheme's (an MLX role's own codes, [`mlx_role_codes`]).
+pub fn role_storage(
+    program: &Program,
+    fuf: &Fuf,
+    id: WeightId,
+    index: Option<UnrollIndex>,
+    model: &ModelParams,
+    leaf: &str,
+) -> Storage {
+    let Some(qc) = quantization_of(program, fuf, id, model) else {
+        return Storage::dense();
+    };
+    let dotted = format!("{}.{leaf}", program.weights.path(id).join("."));
+    let module = || {
+        let prefix =
+            crate::codegen::safetensors_prefix(program.weight_naming(), &model.arch, id, index);
+        format!("{prefix}.{leaf}")
+    };
+    if ignored(qc, &dotted, module) {
+        return Storage::dense();
+    }
+    let form = method_format(program, qc, &dotted, index);
+    if form == StorageFormat::Dense {
+        return Storage::dense();
+    }
+    qc.storage(&form).cloned().unwrap_or_else(|| {
+        panic!(
+            "{}: `{dotted}` is stored {form:?}, which no storage of its scheme is",
+            model.name
+        )
+    })
+}
+
 /// Resolve the storage format of a single weight from the model's
 /// scheme: excluded, tied-head, embedding and
 /// non-matmul weights stay `Dense`; the rest take the method's format.
@@ -1415,10 +1398,8 @@ pub fn storage_format_for_weight(
     // A regex entry names the module by its full checkpoint path, per unrolled layer.
     let module =
         || crate::codegen::safetensors_prefix(program.weight_naming(), &model.arch, id, index);
-    for excl in &qc.modules_to_not_convert {
-        if ignore_entry_matches(excl, &dotted, module) {
-            return StorageFormat::Dense;
-        }
+    if ignored(qc, &dotted, module) {
+        return StorageFormat::Dense;
     }
 
     // Tied lm_head: no on-disk `lm_head.*`; the codegen FieldLoad
@@ -1573,6 +1554,22 @@ pub fn storage_format_for_weight(
         };
     }
 
+    method_format(program, qc, &dotted, index)
+}
+
+/// Whether an `ignore` entry of `qc` names the weight at `dotted` (its checkpoint `module` path,
+/// for a regex entry), which holds it dense.
+fn ignored(qc: &QuantizationConfig, dotted: &str, module: impl Fn() -> String) -> bool {
+    (qc.modules_to_not_convert.iter()).any(|e| ignore_entry_matches(e, dotted, &module))
+}
+
+/// The format `qc`'s method holds the matmul weight at `dotted`, at unrolled layer `index`, in.
+fn method_format(
+    program: &Program,
+    qc: &QuantizationConfig,
+    dotted: &str,
+    index: Option<UnrollIndex>,
+) -> StorageFormat {
     match qc.method {
         QuantMethod::Fp8 { scheme, block_size } => StorageFormat::Fp8 { scheme, block_size },
         // MLX-native: [`mlx_role_codes`]'s law — a per-module (OptiQ) map's membership is
@@ -1581,7 +1578,7 @@ pub fn storage_format_for_weight(
         // independently; absent = Dense), else the uniform default with a per-role suffix
         // override (Gemma4-12B: 8-bit MLP projections; WeightIds are layer-agnostic so
         // `mlp.gate_proj` covers every layer).
-        QuantMethod::Mlx { .. } => match mlx_role_codes(program, &qc.method, &dotted, index) {
+        QuantMethod::Mlx { .. } => match mlx_role_codes(program, &qc.method, dotted, index) {
             Some(codes) => StorageFormat::Mlx(codes),
             None => StorageFormat::Dense,
         },

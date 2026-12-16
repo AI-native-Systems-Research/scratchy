@@ -321,26 +321,6 @@ enum FieldLoad {
         /// [`FieldLoad::FusedMoe::gate_bits`].
         gate_bits: Option<u32>,
     },
-    /// Gemma-4 router bundle (`GemmaMoe` op, base `router`). Dispatches to
-    /// `GemmaRouterLayer::load`. The router's storage is resolved through
-    /// `affine_role_widths` on the accessor's `{prefix}.proj` role — the same
-    /// law the fingerprint's affine bit map uses — never defaulted: the
-    /// backends used to bake an 8 no config stated, which left the variant's
-    /// bit map silently disagreeing with the tensor the loader would read
-    /// (#202), and the default kept fabricating an affine row for checkpoints
-    /// whose router is DENSE — the RedHatAI FP8 26b lists `router.proj` in
-    /// its own ignore list — so the fingerprint demanded `.scales` no such
-    /// checkpoint ships and refused the only cached 26b FP8 weights at load.
-    GemmaRouter {
-        prefix: String,
-        num_experts: usize,
-        hidden_size: usize,
-        /// `Some((group_size, bits))` when `router.proj` is MLX-affine — see
-        /// [`FieldLoad::FusedMoe::affine`]. `None` when the merged config
-        /// leaves it dense (fp8 checkpoints that skip the router, verbatim
-        /// bf16): the loader takes the bf16 `router.proj.weight` verbatim.
-        affine: Option<(u32, u32)>,
-    },
     /// gpt-oss fused MoE bundle (`GptOssMoe` op, base `mlp`). Dispatches
     /// to `GptOssMoELayer::load`. One bundle carries the
     /// affine router gate at `{prefix}.router` (dequantized at
@@ -438,11 +418,8 @@ fn affine_tensors_of(fl: &FieldLoad) -> Vec<(String, u32, u32)> {
             }
             rows
         }
-        FieldLoad::GemmaRouter {
-            prefix,
-            affine: Some((group_size, bits)),
-            ..
-        } => one(&format!("{prefix}.proj"), *bits, *group_size),
+        // A bundle's weights read dense: each MLX-affine one it dequantizes at load.
+        FieldLoad::Bundle(load) => load.affine_rows(),
         // gpt-oss router gate: `gate_bits` is what the load call dequantizes
         // `{prefix}.router` at. The expert stacks under `{prefix}.experts`
         // ARE listed — unlike the other MoE bundles, the macro states their
@@ -916,11 +893,16 @@ fn stored_load(
     })
 }
 
-/// The load of an expert bundle ([`WeightKind::GemmaSwitchGlu`]), its banks at its source
-/// weight's storage — `schemes.json`'s `dense` where its scheme quantizes none — from where its
-/// checkpoint puts them: a quantized checkpoint's as its scheme's exporter lays them out
-/// (`experts`), a dense one's as its naming fuses them, or each expert's own. Each bank's experts'
-/// extents are its derived role's (`[experts, in, out]`).
+/// The load of a weight bundle held at its storages ([`WeightKind::GemmaSwitchGlu`],
+/// [`WeightKind::GemmaRouter`]): each role of its kind as its layout puts it, its extents its
+/// derived role's.
+/// - An expert projection is a bank at its source weight's storage (`schemes.json`'s `dense`
+///   where its scheme quantizes none), from where its checkpoint puts it: a quantized
+///   checkpoint's as its scheme's exporter lays it out (`experts`), a dense one's as its naming
+///   fuses it, or each expert's own.
+/// - A linear its op reads dense is at its own storage ([`crate::quantization::role_storage`]),
+///   dequantized at load where that quantizes it.
+/// - A tensor is taken as stored.
 fn bundle_load(
     accessor: &WeightAccessor,
     prefixes: Vec<String>,
@@ -928,10 +910,12 @@ fn bundle_load(
     fuf: &Fuf,
     model: &ModelParams,
 ) -> FieldLoad {
-    use crate::stored::{Bank, BankLayout, BundleLoad};
+    use crate::bundles::{BundleRole, ExpertNaming};
+    use crate::stored::{Bank, BankLayout, BundleLoad, RoleLoad};
+    use scratchy_tensors::bundle_roles::Layout;
     let [prefix] = &prefixes[..] else {
         panic!(
-            "accessor `{}`: an expert bundle loads one source weight, not {}",
+            "accessor `{}`: a bundle loads one source weight, not {}",
             accessor.name,
             prefixes.len()
         );
@@ -939,69 +923,98 @@ fn bundle_load(
     let (wid, index) = accessor.source_weights[0];
     let derived = DerivedBundle::of(accessor, program, model);
     let kind = derived.bundle.kind;
-    let naming = derived.bundle.naming.unwrap_or_else(|| {
-        panic!(
-            "accessor `{}`: its {kind:?} bundle names no expert bank",
-            accessor.name
-        )
-    });
-    let stored = crate::quantization::scheme_storage_for_weight(program, fuf, wid, index, model);
-    let expert_stem = || {
-        naming.expert_stem(prefix).unwrap_or_else(|| {
+    let extents = |role: BundleRole| -> Vec<u32> {
+        let extents = derived.role(role).unwrap_or_else(|| {
             panic!(
-                "accessor `{}`: prefix `{prefix}` is not of its {naming:?} bank's naming",
+                "accessor `{}`: its {kind:?} bundle derives no {role:?}",
                 accessor.name
             )
-        })
+        });
+        extents.into_iter().map(|d| d as u32).collect()
     };
-    use crate::quantization::{ExpertLayout, Storage};
-    let (layout, stem, storage) = match stored {
-        Some((qc, storage)) => match qc.experts {
-            ExpertLayout::Stacked => (
-                BankLayout::Stacked,
-                match naming.stacked_infix() {
-                    Some(infix) => format!("{prefix}.{infix}"),
-                    None => prefix.clone(),
-                },
-                storage,
-            ),
-            ExpertLayout::PerExpert => (BankLayout::PerExpert, expert_stem(), storage),
-        },
-        None => match naming.fused() {
-            [] => (BankLayout::PerExpert, expert_stem(), Storage::dense()),
-            fused => (BankLayout::Fused(fused), expert_stem(), Storage::dense()),
-        },
-    };
-    let banks = (crate::stored::banks(kind).iter())
-        .map(|&role| {
-            let extents = derived.role(role).unwrap_or_default();
-            let [experts, k, n] = extents[..] else {
+    let bank = |naming: ExpertNaming, role: BundleRole| -> Bank {
+        let stored =
+            crate::quantization::scheme_storage_for_weight(program, fuf, wid, index, model);
+        let expert_stem = || {
+            naming.expert_stem(prefix).unwrap_or_else(|| {
                 panic!(
-                    "accessor `{}`: its {role:?} bank is not `[experts, in, out]`",
+                    "accessor `{}`: prefix `{prefix}` is not of its {naming:?} bank's naming",
                     accessor.name
-                );
-            };
-            let leaf = match layout {
-                BankLayout::PerExpert => naming.per_expert(role),
-                BankLayout::Stacked | BankLayout::Fused(_) => naming.proj(role),
-            };
-            Bank {
-                role,
-                leaf: leaf
-                    .unwrap_or_else(|| panic!("its {naming:?} bank names no {role:?} projection")),
-                experts: experts as u32,
-                rows: n as u32,
-                k: k as u32,
+                )
+            })
+        };
+        use crate::quantization::{ExpertLayout, Storage};
+        let (layout, stem, storage) = match stored {
+            Some((qc, storage)) => match qc.experts {
+                ExpertLayout::Stacked => (
+                    BankLayout::Stacked,
+                    match naming.stacked_infix() {
+                        Some(infix) => format!("{prefix}.{infix}"),
+                        None => prefix.clone(),
+                    },
+                    storage,
+                ),
+                ExpertLayout::PerExpert => (BankLayout::PerExpert, expert_stem(), storage),
+            },
+            None => match naming.fused() {
+                [] => (BankLayout::PerExpert, expert_stem(), Storage::dense()),
+                fused => (BankLayout::Fused(fused), expert_stem(), Storage::dense()),
+            },
+        };
+        let [experts, k, n] = extents(role)[..] else {
+            panic!(
+                "accessor `{}`: its {role:?} bank is not `[experts, in, out]`",
+                accessor.name
+            );
+        };
+        let leaf = match layout {
+            BankLayout::PerExpert => naming.per_expert(role),
+            BankLayout::Stacked | BankLayout::Fused(_) => naming.proj(role),
+        };
+        Bank {
+            role,
+            storage,
+            layout,
+            stem,
+            leaf: leaf
+                .unwrap_or_else(|| panic!("its {naming:?} bank names no {role:?} projection")),
+            experts,
+            rows: n,
+            k,
+        }
+    };
+    let roles = (kind.roles().iter())
+        .map(|&role| match role.layout(derived.bundle.naming) {
+            Some(Layout::ExpertProj(naming, role)) => RoleLoad::Bank(bank(naming, role)),
+            Some(Layout::Linear(leaf)) => {
+                let [k, n] = extents(role)[..] else {
+                    panic!(
+                        "accessor `{}`: its {role:?} is not a matrix `[in, out]`",
+                        accessor.name
+                    );
+                };
+                RoleLoad::Dense {
+                    role,
+                    path: format!("{prefix}.{leaf}"),
+                    storage: crate::quantization::role_storage(
+                        program, fuf, wid, index, model, leaf,
+                    ),
+                    rows: n,
+                    k,
+                }
             }
+            Some(Layout::Tensor(leaf)) => RoleLoad::Tensor {
+                role,
+                path: format!("{prefix}.{leaf}"),
+                shape: extents(role),
+            },
+            Some(Layout::Conv(_)) | None => panic!(
+                "accessor `{}`: its {kind:?} bundle's {role:?} is held at no storage",
+                accessor.name
+            ),
         })
         .collect();
-    FieldLoad::Bundle(BundleLoad {
-        storage,
-        kind,
-        layout,
-        stem,
-        banks,
-    })
+    FieldLoad::Bundle(BundleLoad { kind, roles })
 }
 
 /// The MLX-affine codes, `(bits, group)`, a field loaded by `plan` keeps packed on device: a
@@ -1036,9 +1049,6 @@ fn plan_field_load(
     let is_shared_fused_moe = ty.ends_with("::SharedFusedMoELayer")
         || ty == "SharedFusedMoELayer"
         || ty.ends_with("layers_moe::SharedFusedMoELayer");
-    let is_gemma_router = ty.ends_with("::GemmaRouterLayer")
-        || ty == "GemmaRouterLayer"
-        || ty.ends_with("layers_moe::GemmaRouterLayer");
     let is_gpt_oss_moe = ty.ends_with("::GptOssMoELayer")
         || ty == "GptOssMoELayer"
         || ty.ends_with("layers_moe::GptOssMoELayer");
@@ -1071,7 +1081,10 @@ fn plan_field_load(
     ) {
         return stored_load(accessor, prefixes, program, fuf, model, manifest);
     }
-    if accessor.kind == WeightKind::GemmaSwitchGlu {
+    if matches!(
+        accessor.kind,
+        WeightKind::GemmaSwitchGlu | WeightKind::GemmaRouter
+    ) {
         return bundle_load(accessor, prefixes, program, fuf, model);
     }
 
@@ -1168,46 +1181,6 @@ fn plan_field_load(
             hidden_size,
             affine,
             gate_bits,
-        };
-    }
-
-    if is_gemma_router {
-        assert_eq!(
-            prefixes.len(),
-            1,
-            "GemmaRouterLayer accessor `{}` with {} sources (expected 1 per layer)",
-            accessor.name,
-            prefixes.len(),
-        );
-        let prefix = prefixes.into_iter().next().unwrap();
-        let (hidden_size, num_experts) = BundleDims::of(accessor, program, model).router(accessor);
-        // `router.proj`'s storage, resolved by the same law the fingerprint's
-        // affine bit map uses — `affine_role_widths` on the accessor's
-        // `{prefix}.proj` role, honoring the preset's `bits_overrides`
-        // (gemma4-moe's MLX drift declares `router.proj: 8` over a 4-bit
-        // model) and the MLX per-module map. The role form matters: the
-        // router WeightId's registry path does not carry the `.proj` leaf,
-        // so `storage_format_for_weight`'s suffix match cannot see the
-        // override and would answer the section default. `None` — a
-        // non-affine method (fp8), a per-module map that leaves the role
-        // dense, or a verbatim model — means NO affine row and a dense
-        // router load. Never defaulted: the old `unwrap_or(8)` fabricated
-        // an affine row for dense-router checkpoints, and the fingerprint's
-        // positive sniff then demanded `.scales` no such checkpoint ships.
-        let (_, router_idx) = accessor.source_weights[0];
-        let affine = model.quantization.as_ref().and_then(|qc| {
-            crate::quantization::affine_role_widths(
-                program,
-                &qc.method,
-                &format!("{prefix}.proj"),
-                router_idx,
-            )
-        });
-        return FieldLoad::GemmaRouter {
-            prefix,
-            num_experts,
-            hidden_size,
-            affine,
         };
     }
 
@@ -4265,28 +4238,8 @@ fn emit_unindexed_let(
                 }
             }
         }
-        FieldLoad::GemmaRouter {
-            prefix,
-            num_experts,
-            hidden_size,
-            affine,
-        } => {
-            let num_experts = *num_experts;
-            let hidden_size = *hidden_size;
-            let affine = gemma_router_affine_ts(*affine);
-            quote! {
-                let #name = crate::__gpu::layers_moe::GemmaRouterLayer::load(
-                    gw,
-                    #prefix,
-                    #num_experts,
-                    #hidden_size,
-                    #affine,
-                )?;
-            }
-        }
         FieldLoad::Bundle(load) => {
-            let stem = &load.stem;
-            let expr = crate::stored::bundle_load_expr(load, &quote!(#stem));
+            let expr = crate::stored::bundle_load_expr(load, &|path: &str| quote!(#path));
             quote! {
                 let #name = #expr?;
             }
@@ -4355,21 +4308,6 @@ fn codes_tokens(codes: scratchy_tensors::Codes) -> TokenStream {
             };
             CODES
         }
-    }
-}
-
-/// Quote a [`FieldLoad::GemmaRouter::affine`] `Option<(u32, u32)>` for the
-/// emitted load call — the full `::core` path so it survives whatever `use`
-/// the emitted module carries. Both load emissions (single and layered) take
-/// the SAME token stream.
-fn gemma_router_affine_ts(affine: Option<(u32, u32)>) -> TokenStream {
-    match affine {
-        Some((group_size, bits)) => {
-            let group_size = proc_macro2::Literal::u32_unsuffixed(group_size);
-            let bits = proc_macro2::Literal::u32_unsuffixed(bits);
-            quote! { ::core::option::Option::Some((#group_size, #bits)) }
-        }
-        None => quote! { ::core::option::Option::None },
     }
 }
 
@@ -5027,45 +4965,15 @@ fn emit_layered_load_body(
                 }
             }
         }
-        FieldLoad::GemmaRouter {
-            prefix,
-            num_experts,
-            hidden_size,
-            affine,
-        } => {
-            let p = layer_templated_prefix_expr(
-                prefix,
-                vision_zero_prefix_ref,
-                decoder_zero_prefix_ref,
-            );
-            let num_experts = *num_experts;
-            let hidden_size = *hidden_size;
-            let affine = gemma_router_affine_ts(*affine);
-            quote! {
-                (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> {
-                        crate::__gpu::layers_moe::GemmaRouterLayer::load(
-                            gw,
-                            &#p,
-                            #num_experts,
-                            #hidden_size,
-                            #affine,
-                        )
-                    })
-                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-            }
-        }
         FieldLoad::Bundle(load) => {
             assert!(
                 per_layer_bits_lit.is_none(),
                 "a bundle's layers are held at one storage, one struct"
             );
-            let stem = layer_templated_prefix_expr(
-                &load.stem,
-                vision_zero_prefix_ref,
-                decoder_zero_prefix_ref,
-            );
-            let expr = crate::stored::bundle_load_expr(load, &stem);
+            let path = |path: &str| {
+                layer_templated_prefix_expr(path, vision_zero_prefix_ref, decoder_zero_prefix_ref)
+            };
+            let expr = crate::stored::bundle_load_expr(load, &path);
             quote! {
                 (0u32..#n_lit)
                     .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
@@ -8122,9 +8030,7 @@ mod fingerprint_tests {
 
     /// Gemma-4-MoE's router is 8-bit while the rest of the checkpoint is 4-bit.
     /// That width must come from the arch's DECLARED override, so the loader and
-    /// the fingerprint read one value — it used to be hardcoded inside both
-    /// backends' `Gemma4RouterOps::load`, leaving the compiled bit map silently
-    /// disagreeing with the tensor the loader reads.
+    /// the fingerprint read one value.
     #[test]
     fn the_gemma4_moe_router_width_comes_from_the_declared_override() {
         let Some(v) = variant_of("gemma4-moe", "gemma-4-26b-a4b-it", "mlx-affine-b4-g64") else {
@@ -8526,12 +8432,24 @@ mod fingerprint_tests {
             ],
         );
 
-        let router = FieldLoad::GemmaRouter {
-            prefix: "model.layers.0.router".to_string(),
-            num_experts: 128,
-            hidden_size: 2816,
-            affine: Some((64, 8)),
+        let router_at = |storage| {
+            FieldLoad::Bundle(crate::stored::BundleLoad {
+                kind: crate::bundles::BundleKind::ScaledRouter,
+                roles: vec![crate::stored::RoleLoad::Dense {
+                    role: crate::bundles::BundleRole::Proj,
+                    path: "model.layers.0.router.proj".to_string(),
+                    storage,
+                    rows: 128,
+                    k: 2816,
+                }],
+            })
         };
+        let router8 = crate::quantization::Storage::instantiate(
+            "mlx-affine",
+            vec![("bits".into(), 8), ("group_size".into(), 64)],
+        )
+        .expect("mlx-affine at 8 bits in groups of 64");
+        let router = router_at(router8);
         assert_eq!(
             affine_tensors_of(&router),
             vec![("model.layers.0.router.proj.weight".to_string(), 8, 64)],
@@ -8539,12 +8457,7 @@ mod fingerprint_tests {
         // A dense router (the fp8 26b's `ignore`d `router.proj`, verbatim
         // bf16) lists NOTHING — no fabricated width row, so the fingerprint's
         // positive sniff cannot demand `.scales` the checkpoint never ships.
-        let dense_router = FieldLoad::GemmaRouter {
-            prefix: "model.layers.0.router".to_string(),
-            num_experts: 128,
-            hidden_size: 2816,
-            affine: None,
-        };
+        let dense_router = router_at(crate::quantization::Storage::dense());
         assert_eq!(affine_tensors_of(&dense_router), vec![]);
 
         let affine = crate::quantization::Storage::instantiate(

@@ -139,34 +139,6 @@ impl ExpertBits {
 }
 
 // ---------------------------------------------------------------------------
-// Gemma-4 MoE (gemma_moe op): separate router + router-less SwitchGLU experts
-// ---------------------------------------------------------------------------
-
-/// Gemma-4-26B-A4B router weight bundle (base `router`).
-///
-/// Three on-disk leaves under `...layers.N.router`:
-/// * `router.proj` — `[num_experts, hidden]` **8-bit** MLX-affine; dequantized
-///   to a dense `gate` tensor at load (the router GEMM stays on the dense
-///   BF16/F16 path, like `AffineFusedMoELayer::router_gate`).
-/// * `router.per_expert_scale` — `[num_experts]` bf16, gather-multiplied into
-///   the softmaxed top-k weights (the NEW `moe_per_expert_scale` step).
-/// * `router.scale` — `[hidden]` bf16 RMSNorm gain applied to the router input
-///   (the post-attention residual) before the router GEMM. Plain `router.scale`;
-///   the `hidden^-0.5` temperature is folded into the softmax, not the gain.
-pub struct GemmaRouterLayer {
-    /// Dense `[num_experts, hidden]` router projection, dequantized from the
-    /// 8-bit affine `router.proj` at load. Read by the router `Gemm` step.
-    pub gate: GpuTensor,
-    /// `[num_experts]` bf16 per-expert score scale. Read by the
-    /// `moe_per_expert_scale` gather-multiply after the softmax.
-    pub per_expert_scale: GpuTensor,
-    /// `[hidden]` bf16 RMSNorm gain on the router input.
-    pub scale: GpuTensor,
-    pub num_experts: usize,
-    pub hidden_size: usize,
-}
-
-// ---------------------------------------------------------------------------
 // GptOssMoELayer (gptoss_moe op): biased router + SwiGLU-OAI experts with
 // per-expert LINEAR biases
 // ---------------------------------------------------------------------------
@@ -473,18 +445,6 @@ impl scratchy_tensors::typed::RoleExtents for GptOssMoELayer {
             BundleRole::Down => affine_bank(&self.expert_down_scales, gs),
             BundleRole::GateBias | BundleRole::UpBias => fused,
             BundleRole::DownBias => Some(shape(&self.down_linear_bias)),
-            _ => None,
-        }
-    }
-}
-
-/// Gemma 4's router: its dense projection, the input's scale and the per-expert scale.
-impl scratchy_tensors::typed::RoleExtents for GemmaRouterLayer {
-    fn role_extents(&self, role: BundleRole) -> Option<Vec<usize>> {
-        match role {
-            BundleRole::Proj => transposed(&self.gate),
-            BundleRole::Scale => Some(vec![self.scale.numel()]),
-            BundleRole::PerExpertScale => Some(vec![self.per_expert_scale.numel()]),
             _ => None,
         }
     }
