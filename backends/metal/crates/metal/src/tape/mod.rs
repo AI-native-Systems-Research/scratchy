@@ -16,6 +16,7 @@ pub mod kernel_identity;
 pub mod lowered;
 pub mod lowering;
 pub mod quantized;
+pub mod slots;
 pub mod step;
 pub mod targets;
 pub mod typed;

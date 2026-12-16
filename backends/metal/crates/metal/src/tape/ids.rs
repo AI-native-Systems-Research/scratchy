@@ -31,6 +31,19 @@ impl LayerId {
     }
 }
 
+/// The entry of a model's bound tensors a played command's weight binding reads: numbered at
+/// expansion, one per layer of each `(family, tensor)`'s block of the layers its tapes read it at
+/// ([`crate::tape::slots::SourceSlots`]), and bound by the model's generated binder in that
+/// order. A rolled loop's iteration `i` reads the entry `i` past its body's.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, serde::Serialize)]
+pub struct SourceSlot(pub u32);
+
+impl SourceSlot {
+    pub fn get(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// Colored arena slot id (the worker's per-shape-class tile arena).
 ///
 /// Distinct from `LayerId` and from raw kernel binding indices. The shared

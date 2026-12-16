@@ -45,7 +45,8 @@ use scratchy_forward_compiler_macro::stored::{Held, HeldTensor};
 use scratchy_tensors::bundle_roles::BundleRole;
 use scratchy_tensors::stored::Role as StoredRole;
 
-use crate::static_tape::{SourceBound, SourcesBound};
+use crate::static_tape::SourcesBound;
+use scratchy_target_metal::tape::slots::SlotBlock;
 
 use crate::steps_from_tape::{
     Assembled, MoeBits, OpColours, Recording, RowOperand, StepRefusal, UnrolledSteps, WeightRead,
@@ -192,12 +193,12 @@ impl SourceManifest {
         }
     }
 
-    /// The model's `BindSources` impl: per device class, every tensor its tapes bind (`bound`),
-    /// each a straight read of its field at each layer they bind it at — through its family's
-    /// typed handle (`typed`) where it has one, its role's field of the struct its storage
-    /// generates (`dims`) — and the store of its packed codes as every command reading them reads
-    /// them, each range once: by the field whose tensors it is ([`ModelDims::tensors_of`]: a tied
-    /// head's are its embedding's), whichever families read it, at any layer for a field of one
+    /// The model's `BindSources` impl: every block of slots its played tapes read (`blocks`), in
+    /// slot order, each a straight read of its field at each of the block's layers — through its
+    /// family's typed handle (`typed`) where it has one, its role's field of the struct its
+    /// storage generates (`dims`) — and, per device class, the store of the packed codes its
+    /// tapes bind (`bound`) as every command reading them reads them, each range once: by the
+    /// field whose tensors it is ([`ModelDims::tensors_of`]: a tied head's are its embedding's), whichever families read it, at any layer for a field of one
     /// tensor for every layer (`unindexed`); none of a weight `lent` names it borrows, which it
     /// reads as its lender stored it — plain, never planes. A weight it lends is stored, plain, on
     /// every class it binds anything on, or the model does not build.
@@ -206,25 +207,51 @@ impl SourceManifest {
         typed: &std::collections::HashSet<SourceIx>,
         dims: &ModelDims,
         bound: &SourcesBound,
+        blocks: &[SlotBlock],
         lent: &Lent<'_>,
         unindexed: &std::collections::BTreeSet<String>,
     ) -> Result<TokenStream, String> {
         let m = quote!(::scratchy_target_metal::interpreter::metal);
         let lowered = quote!(::scratchy_target_metal::tape::lowered);
-        let (mut arms, mut store_arms) = (Vec::new(), Vec::new());
-        let (mut binds_any, mut binds_rope) = (false, false);
+        // Every block of slots, in slot order: each layer's tensor, straight off its field.
+        let mut binds_rope = false;
+        let mut binds = Vec::new();
+        for block in blocks {
+            let HeldTensor { path, .. } = self.tensor(block.ix, block.which, typed, dims)?;
+            let layers: Vec<Literal> = (block.layers.iter())
+                .map(|l| Literal::u32_suffixed(l.get()))
+                .collect();
+            // A rotary table is one tensor of no layer: each slot of its block binds it.
+            let rope = self.families[block.ix.0 as usize].kind == WeightKind::CosSin;
+            binds.push(match (&layers[..], rope) {
+                (_, true) => {
+                    let n = Literal::usize_unsuffixed(layers.len());
+                    quote!(for _ in 0..#n { table.push(#path); })
+                }
+                ([one], false) => quote!({ let l = #one; table.push(#path); }),
+                (many, false) => quote!(for l in [#(#many),*] { table.push(#path); }),
+            });
+            binds_rope |= rope;
+        }
+        let mut store_arms = Vec::new();
+        let mut stores_any = false;
         let mut lent_stored = Vec::new();
         for class in crate::static_tape::CLASSES {
             let slots = (bound.classes().iter()).find(|c| c.class == class);
             let slots = slots.map_or(&[][..], |c| c.sources.as_slice());
-            let (mut binds, mut stores) = (Vec::new(), CodesStores::default());
+            let mut stores = CodesStores::default();
             for b in slots {
-                let (bind, codes) = self.bind_one(b, typed, dims)?;
-                binds.push(bind);
-                let base = &self.families[b.ix.0 as usize].base;
-                match (codes, lent) {
-                    (Some((_, runs)), Lent::Borrows(borrowed)) if borrowed.contains(base) => {
-                        if let Some((codes, _)) = (runs.iter()).find(|(c, _)| !c.plain()) {
+                let HeldTensor { path, packed } = self.tensor(b.ix, b.which, typed, dims)?;
+                if !packed {
+                    continue;
+                }
+                let f = &self.families[b.ix.0 as usize];
+                let what = format!("family `{}` ({:?}) {:?}", f.base, f.kind, b.which);
+                let codes = b.codes(&what).map_err(|e| e.0)?;
+                let base = &f.base;
+                match lent {
+                    Lent::Borrows(borrowed) if borrowed.contains(base) => {
+                        if let Some((codes, _)) = (codes.iter()).find(|(c, _)| !c.plain()) {
                             return Err(format!(
                                 "field `{base}` {:?} on {class:?}: a head reads the codes it is \
                                  lent as {codes:?}, but its lender stores them plain",
@@ -232,24 +259,21 @@ impl SourceManifest {
                             ));
                         }
                     }
-                    (Some((path, runs)), _) => {
+                    _ => {
                         let layered = !unindexed.contains(base);
-                        stores.note(dims.tensors_of(base), b.which, path, runs, layered)?;
+                        stores.note(dims.tensors_of(base), b.which, path, codes, layered)?;
                     }
-                    (None, _) => {}
                 }
-                binds_rope |= self.families[b.ix.0 as usize].kind == WeightKind::CosSin;
             }
-            if !binds.is_empty()
+            if !slots.is_empty()
                 && let Lent::Lends(lendable) = lent
             {
                 for (name, base) in *lendable {
                     lent_stored.push((class, name.as_str(), stores.at(dims.tensors_of(base))));
                 }
             }
-            binds_any |= !binds.is_empty();
+            stores_any |= !slots.is_empty();
             let v = format_ident!("{class:?}");
-            arms.push(quote!(#lowered::GenClass::#v => { #(#binds)* }));
             let stores = stores.tokens();
             store_arms.push(quote!(#lowered::GenClass::#v => { #(#stores)* }));
         }
@@ -259,29 +283,21 @@ impl SourceManifest {
             false => format_ident!("_rope"),
         };
         // A model every canonical of which metal refused (dense MoE) binds no source at all.
-        let (body, stores) = if binds_any {
-            (
-                quote! {
-                    let mut table = #m::SourceTable::default();
-                    match class {
-                        #(#arms)*
-                    }
-                    table
-                },
-                quote! {
-                    match class {
-                        #(#store_arms)*
-                    }
-                },
-            )
-        } else {
-            (
-                quote! {
-                    let _ = class;
-                    #m::SourceTable::default()
-                },
-                quote!(let _ = class;),
-            )
+        let body = match binds.is_empty() {
+            false => quote! {
+                let mut table = #m::SourceTable::default();
+                #(#binds)*
+                table
+            },
+            true => quote!(#m::SourceTable::default()),
+        };
+        let stores = match stores_any {
+            true => quote! {
+                match class {
+                    #(#store_arms)*
+                }
+            },
+            false => quote!(let _ = class;),
         };
         let lent_codes = match lent {
             Lent::Lends(lendable) => self.lent_codes(typed, dims, lendable, &lent_stored)?,
@@ -295,11 +311,7 @@ impl SourceManifest {
                     #stores
                 }
 
-                fn bind_sources(
-                    &self,
-                    class: #lowered::GenClass,
-                    #rope: &RopeTables,
-                ) -> #m::SourceTable {
+                fn bind_sources(&self, #rope: &RopeTables) -> #m::SourceTable {
                     #body
                 }
 
@@ -384,17 +396,15 @@ impl SourceManifest {
         }
     }
 
-    /// The binding of the tensor `b` at each layer its tapes bind it at, and, for packed codes,
-    /// their path under a layer `l` and each run of layers their readers read alike.
-    fn bind_one(
+    /// `which` tensor of family `ix` at a layer `l`, as its field holds it: its path under `l`
+    /// (and `rope`, for a rotary table) and whether it holds packed codes.
+    fn tensor(
         &self,
-        b: &SourceBound,
+        ix: SourceIx,
+        which: WeightTensor,
         typed: &std::collections::HashSet<SourceIx>,
         dims: &ModelDims,
-    ) -> Result<(TokenStream, Option<(TokenStream, CodesRuns)>), String> {
-        let m = quote!(::scratchy_target_metal::interpreter::metal);
-        let ids = quote!(::scratchy_target_metal::tape::ids);
-        let (ix, which) = (b.ix, b.which);
+    ) -> Result<HeldTensor, String> {
         let f = &self.families[ix.0 as usize];
         let (name, base) = (f.base.as_str(), format_ident!("{}", f.base));
         let what = format!("family `{name}` ({:?}) {which:?}", f.kind);
@@ -406,7 +416,7 @@ impl SourceManifest {
         use StoredRole as R;
         use WeightKind as K;
         use WeightTensor as T;
-        let tensor = match (&f.kind, which) {
+        Ok(match (&f.kind, which) {
             (K::CosSin, T::Weight) => plain(quote!(rope.#base.cos_sin_cache)),
             (K::RmsNorm | K::LayerNorm, T::Weight) => plain(quote!(#layer.weight)),
             (K::LayerNorm, T::Bias) => plain(quote!(#layer.bias)),
@@ -437,34 +447,7 @@ impl SourceManifest {
                     .find_map(|&(_, at, role)| held.tensor(Some(at), role, under.clone()))
             })?,
             (_, _) => return Err(format!("{what}: its family holds no such tensor")),
-        };
-        let n = Literal::u32_unsuffixed(ix.0);
-        let which_v = format_ident!("{which:?}");
-        let HeldTensor { path, packed } = tensor;
-        let at = quote! {
-            let at = #m::SourceAt {
-                ix: #ids::SourceIx(#n),
-                source: #name,
-                which: ::scratchy_target_metal::tape::lowered::WeightTensor::#which_v,
-                layer: #ids::LayerId(l),
-            };
-        };
-        let layers: Vec<Literal> = b
-            .layers
-            .keys()
-            .copied()
-            .map(Literal::u32_suffixed)
-            .collect();
-        let bind = quote!(table.bind(at, #path););
-        let bind = match &layers[..] {
-            [one] => quote!({ let l = #one; #at #bind }),
-            many => quote!(for l in [#(#many),*] { #at #bind }),
-        };
-        let codes = match packed {
-            true => Some((path, b.codes(&what).map_err(|e| e.0)?)),
-            false => None,
-        };
-        Ok((bind, codes))
+        })
     }
 }
 

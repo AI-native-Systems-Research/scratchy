@@ -143,7 +143,11 @@ pub fn baked_library(library: &str) -> Option<&'static BakedLibrary> {
 /// its library is baked: its variant-bound constants take the variant's values. A dense GEMM bakes
 /// every body ([`GemmBody::ALL`]): the device picks one at load
 /// ([`gemm_body`](crate::interpreter::metal::pipelines::gemm_body)).
-pub fn bake_keys(cmd: &TapeCommand, dtype: MetalDtype, variant: TapeVariant) -> Vec<PipelineKey> {
+pub fn bake_keys<L: crate::tape::lowered::SourceLayer>(
+    cmd: &TapeCommand<L>,
+    dtype: MetalDtype,
+    variant: TapeVariant,
+) -> Vec<PipelineKey> {
     let mut keys = match cmd {
         TapeCommand::Gemm(Gemm { dims, .. }) => GemmBody::ALL
             .into_iter()
@@ -395,9 +399,9 @@ pub fn baked_kernels(keys: &[PipelineKey]) -> Vec<BakedKernel> {
 
 /// The standard shaders and every baked kernel `tapes` name at `dtype` for tape `variant`, as the
 /// pool registers a model's — for tapes lowered outside the macro (tests).
-pub fn tape_pipelines(
+pub fn tape_pipelines<L: crate::tape::lowered::SourceLayer>(
     device: &Device,
-    tapes: &[LoweredMetalTape],
+    tapes: &[LoweredMetalTape<L>],
     dtype: MetalDtype,
     variant: TapeVariant,
 ) -> Result<SpecializedPipelines, MetalStreamError> {

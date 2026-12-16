@@ -32,7 +32,7 @@ use super::forward::{
     CommitFeedback, Deferral, Delivered, DeviceInputInto, ForwardError, ForwardInputs,
     ForwardReads, InFlight,
 };
-use super::lowered::LoweredMetalTape;
+use super::lowered::PlayedTape;
 use super::pipelines::SpecializedPipelines;
 use super::runtime::{InputWrite, InputWrites, Padding, RuntimeBindings};
 use super::worker::{
@@ -143,7 +143,7 @@ impl MetalBucketSpec {
     /// `sampled` rows (`None`: every row): the terminal slot holds what the tape writes of the
     /// logits ([`LoweredMetalTape::logits_slot_rows`], at [`Self::logits_held`]) beside what else
     /// it holds.
-    pub fn slot_bytes(&self, tape: &LoweredMetalTape, sampled: Option<DecodeRows>) -> Vec<u64> {
+    pub fn slot_bytes(&self, tape: &PlayedTape, sampled: Option<DecodeRows>) -> Vec<u64> {
         let logits =
             self.logits_row_bytes * u64::from(tape.logits_slot_rows(self.logits_held(sampled)));
         let mut bytes = self.arena_bytes.to_vec();
@@ -359,7 +359,7 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     /// the first `forward()`.
     allocator: Arc<MetalAllocator>,
     pipelines: Arc<SpecializedPipelines>,
-    bucket_tapes: Arc<[LoweredMetalTape]>,
+    bucket_tapes: Arc<[PlayedTape]>,
     /// Each tape's bucket row, index for index: the slots a forward's outputs are read from
     /// ([`Self::bucket_spec`]).
     bucket_specs: Arc<[&'static MetalBucketSpec]>,
@@ -769,7 +769,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         pipelines: Arc<SpecializedPipelines>,
         // Each bucket's row and the tape it runs, in bucket order: a forward's output slots are
         // read off the row of the tape it ran ([`Self::bucket_spec`]).
-        buckets: &[(&'static MetalBucketSpec, LoweredMetalTape)],
+        buckets: &[(&'static MetalBucketSpec, PlayedTape)],
         block_table_stride: MaxBlocksPerSeq,
         arena_layout: ArenaLayout,
         runtime_factory: RuntimeFactory,
@@ -780,7 +780,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         sparse_plan: Option<SparsePlan>,
     ) -> Result<Self, WorkerError> {
         assert!(max_workers >= 1, "max_workers must be >= 1");
-        let bucket_tapes: Arc<[LoweredMetalTape]> = buckets.iter().map(|&(_, tape)| tape).collect();
+        let bucket_tapes: Arc<[PlayedTape]> = buckets.iter().map(|&(_, tape)| tape).collect();
         let bucket_specs: Arc<[&'static MetalBucketSpec]> =
             buckets.iter().map(|&(spec, _)| spec).collect();
 
@@ -885,7 +885,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let bucket_arena = rung.bucket_arena(decode_rows);
         let host_slots = rung.host_slots(&share, terminal);
         let ranks = rung.ranks;
-        let sources = weights.bind_sources(rung.gen_class, rope);
+        let sources = weights.bind_sources(rope);
         let picked = rung.tapes;
 
         let cache = SpecializedPipelineCache::new((*device).clone(), &[])
@@ -2470,24 +2470,17 @@ mod tests {
         );
     }
 
-    // Metal resolves the synthetic RmsNorm command's weight through the one-family source manifest.
-    /// The synthetic tapes' one model source, as a model's generated impl binds it: the RmsNorm's
-    /// weight at layer 0, every class alike.
+    /// The synthetic tapes' one slot, as a model's generated impl binds it: the RmsNorm's weight
+    /// at layer 0, every synthetic tape's one block of slots ([`synthetic_tape`]).
     impl BindSources for TestWeights {
         type RopeTables = ();
 
         /// No packed codes.
         unsafe fn store_codes(&self, _class: crate::tape::lowered::GenClass) {}
 
-        fn bind_sources(&self, _class: crate::tape::lowered::GenClass, (): &()) -> SourceTable {
+        fn bind_sources(&self, (): &()) -> SourceTable {
             let mut table = SourceTable::default();
-            let at = super::super::worker::SourceAt {
-                ix: SourceIx(0),
-                source: "rmsnorm",
-                which: WeightTensor::Weight,
-                layer: LayerId(0),
-            };
-            table.bind(at, self.rmsnorm_layer.weight);
+            table.push(self.rmsnorm_layer.weight);
             table
         }
 
@@ -2564,10 +2557,10 @@ mod tests {
         }
     }
 
-    /// Single-bucket synthetic tape: one RmsNorm command. Enough to
-    /// verify the worker bakes; the kernel itself isn't fired in
-    /// 5.D tests (5.E hooks `run_bucket` to a real cmdbuf).
-    fn synthetic_tape(bucket_m: u32) -> LoweredMetalTape {
+    /// Single-bucket synthetic tape, played: one RmsNorm command, whose weight is slot 0 of its
+    /// slots, as every synthetic tape's is. Enough to verify the worker bakes; the kernel itself
+    /// isn't fired in 5.D tests (5.E hooks `run_bucket` to a real cmdbuf).
+    fn synthetic_tape(bucket_m: u32) -> PlayedTape {
         use crate::tape::lowered::IntoBaked;
         let cmd = LoweredCommand {
             kernel: KernelId::RmsNorm,
@@ -2606,7 +2599,7 @@ mod tests {
                 },
             ]),
         };
-        LoweredMetalTape {
+        let tape = LoweredMetalTape {
             bucket_m,
             num_arena_slots: 2,
             commands: crate::interpreter::metal::lowered::baked_commands(vec![cmd.into()])
@@ -2620,7 +2613,10 @@ mod tests {
             roped_k_scratch_bytes: 0,
             logits_rows: crate::tape::lowered::LogitsRows::Bucket,
             live: &[],
-        }
+        };
+        let (mut played, slots) = crate::tape::slots::play_tapes(&[tape]);
+        assert_eq!(slots.blocks().len(), 1, "the RmsNorm's weight at layer 0");
+        played.remove(0)
     }
 
     /// The prompt-scoring tile's terminal slot holds every one of its rows' logits whatever a step
@@ -2697,7 +2693,7 @@ mod tests {
 
         let pool = MetalWorkerPool::<TestWeights>::new(
             device,
-            weights.bind_sources(crate::tape::lowered::GenClass::M1, &()),
+            weights.bind_sources(&()),
             allocator,
             pipelines,
             &test_buckets(&tapes, |_| true),
@@ -2955,7 +2951,7 @@ mod tests {
         });
         let pool = MetalWorkerPool::<TestWeights>::new(
             device,
-            weights.bind_sources(crate::tape::lowered::GenClass::M1, &()),
+            weights.bind_sources(&()),
             allocator,
             pipelines,
             &test_buckets(&tapes, plays_result),
@@ -3777,8 +3773,8 @@ mod tests {
         bucket_m: u32,
         num_arena_slots: u32,
     ) -> &'static [crate::tape::lowered::ClassedTape] {
-        use crate::tape::lowered::{ClassedTape, GenClass, LoweredMetalTape, baked};
-        let tape = LoweredMetalTape {
+        use crate::tape::lowered::{ClassedTape, GenClass, PlayedTape, baked};
+        let tape: PlayedTape = crate::tape::lowered::LoweredMetalTape {
             bucket_m,
             num_arena_slots,
             commands: crate::tape::lowered::TapeCommands::EMPTY,
@@ -3810,9 +3806,9 @@ mod tests {
     /// Each of `tapes` with its bucket row (leaked: a pool's rows are `'static`). A test's forwards
     /// read no output slot, so each row's are slot 0.
     fn test_buckets(
-        tapes: &[LoweredMetalTape],
+        tapes: &[PlayedTape],
         plays_result: impl Fn(u32) -> bool,
-    ) -> Vec<(&'static MetalBucketSpec, LoweredMetalTape)> {
+    ) -> Vec<(&'static MetalBucketSpec, PlayedTape)> {
         (tapes.iter())
             .map(|&tape| {
                 let spec = MetalBucketSpec {

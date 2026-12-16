@@ -21,6 +21,7 @@ use scratchy_target_metal::tape::lowered::{
     KvAddressing, LoweredCommand, LoweredMetalTape, LoweringError, MetalDtype, PackedKind,
     TapeCommand, TapeCommands, baked,
 };
+use scratchy_target_metal::tape::slots::{RunId, Slots, SourceSlots};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::canonical::StepOperands;
@@ -54,7 +55,11 @@ use scratchy_target_metal::tape::lowering::TapeHalf;
 /// `__metal_bake` module ([`kernel_ref`]).
 #[derive(Default)]
 pub struct CommandPool {
-    table: CommandTableBuilder,
+    /// The played commands of every tape ([`SourceSlots::play`]), each distinct one once: each
+    /// weight binding names its run until the model's slots are numbered ([`Self::slots`]).
+    table: CommandTableBuilder<RunId>,
+    /// Every run the played tapes read.
+    slots: SourceSlots,
     named_kernels: std::collections::HashSet<PipelineKey>,
     kernels: Vec<PipelineKey>,
     /// Each weight family an MLX-affine matmul of any bucket reads, with every
@@ -98,6 +103,12 @@ impl CommandPool {
     /// Every tensor the tapes of each device class bind.
     pub fn bound(&self) -> &SourcesBound {
         &self.bound
+    }
+
+    /// The model's slots, numbered once every tape is played: what the binder binds, and what
+    /// the table's commands name ([`Self::into_tokens`]).
+    pub fn slots(&self) -> Slots {
+        self.slots.number()
     }
 }
 
@@ -399,7 +410,7 @@ impl CommandPool {
         Ok(())
     }
 
-    fn intern(&mut self, cmd: GatedCommand) -> Result<TokenStream, BakeDefect> {
+    fn intern(&mut self, cmd: GatedCommand<RunId>) -> Result<TokenStream, BakeDefect> {
         let ix = self.table.intern(cmd).map_err(|e| {
             BakeDefect(format!(
                 "more than {} distinct commands: a command index cannot address them",
@@ -444,6 +455,7 @@ impl CommandPool {
     /// no read naming their weight.
     pub fn into_tokens(
         self,
+        slots: &Slots,
         typed: &std::collections::HashSet<SourceIx>,
         named: &std::collections::HashSet<SourceIx>,
         weight_markers: &BTreeMap<u32, String>,
@@ -512,7 +524,7 @@ impl CommandPool {
             })
             .collect();
         let bindings = (parts.bindings.iter())
-            .map(|list| gemms.binding_list(list))
+            .map(|list| gemms.binding_list(list, slots))
             .collect::<Result<Vec<_>, BakeDefect>>()?;
         let gemm_entries = (parts.gemm_entries.iter())
             .map(|g| match gemms.record(*g)? {
@@ -523,14 +535,19 @@ impl CommandPool {
             .collect::<Result<Vec<_>, BakeDefect>>()?;
         let gemm_ats = (parts.gemms.iter())
             .map(|at| {
-                let (entry, layer, operands) = (at.entry.raw(), at.layer.0, at.operands.raw());
-                quote!(gemm_at(#entry, #layer, #operands))
+                let (entry, slot) = (at.entry.raw(), slots.slot(at.layer).0);
+                let operands = at.operands.raw();
+                quote!(gemm_at(#entry, #slot, #operands))
             })
             .collect();
         let markers = gemms.markers();
         let operands = self.operands.tokens()?;
         let statics = [
-            array("COMMANDS", commands, quote!(__tl::PackedCommand)),
+            array(
+                "COMMANDS",
+                commands,
+                quote!(__tl::PackedCommand<__ti::SourceSlot>),
+            ),
             array("SYMBOLS", symbols, quote!((&str, &str))),
             array(
                 "CONSTANTS",
@@ -542,8 +559,12 @@ impl CommandPool {
                 each(&parts.dispatches)?,
                 quote!(__tl::DispatchShape),
             ),
-            array("BINDINGS", bindings, quote!(&[__tl::Binding])),
-            array("GEMMS", gemm_ats, quote!(__tl::GemmAt)),
+            array(
+                "BINDINGS",
+                bindings,
+                quote!(&[__tl::Binding<__ti::SourceSlot>]),
+            ),
+            array("GEMMS", gemm_ats, quote!(__tl::GemmAt<__ti::SourceSlot>)),
             array("GEMM_ENTRIES", gemm_entries, quote!(__tl::GemmEntry)),
             array(
                 "GEMM_OPERANDS",
@@ -568,18 +589,22 @@ impl CommandPool {
         // has no GEMM, so no `gemm_at` or `gemm`.
         let gemm_helpers = (!parts.gemms.is_empty()).then(|| {
             quote! {
-                /// The table's GEMM of entry `entry` at layer `layer` over operands `operands`: a
-                /// GEMM of every layer is one, so each is written as this call, not a literal of
-                /// its three newtypes.
-                const fn gemm_at(entry: u16, layer: u16, operands: u16) -> __tl::GemmAt {
+                /// The table's GEMM of entry `entry` reading its weight's slot `slot` over operands
+                /// `operands`: a GEMM of every layer is one, so each is written as this call, not a
+                /// literal of its three newtypes.
+                const fn gemm_at(
+                    entry: u16,
+                    slot: u32,
+                    operands: u16,
+                ) -> __tl::GemmAt<__ti::SourceSlot> {
                     __tl::GemmAt {
                         entry: __ti::PartIx::at(entry),
-                        layer: __tl::PackedLayer(layer),
+                        layer: __ti::SourceSlot(slot),
                         operands: __ti::PartIx::at(operands),
                     }
                 }
                 /// The table's GEMM `gemm` of [`GEMMS`] under gate `gate`.
-                const fn gemm(gemm: u16, gate: u16) -> __tl::PackedCommand {
+                const fn gemm(gemm: u16, gate: u16) -> __tl::PackedCommand<__ti::SourceSlot> {
                     __tl::PackedCommand {
                         kind: __tl::PackedKind::Gemm(__ti::PartIx::at(gemm)),
                         gate: __ti::PartIx::at(gate),
@@ -601,7 +626,7 @@ impl CommandPool {
                     dispatch: u16,
                     bindings: u16,
                     gate: u16,
-                ) -> __tl::PackedCommand {
+                ) -> __tl::PackedCommand<__ti::SourceSlot> {
                     __tl::PackedCommand {
                         kind: __tl::PackedKind::Dispatch {
                             kernel,
@@ -624,7 +649,7 @@ impl CommandPool {
                 #gemm_helpers
                 #command_helper
                 #(#statics)*
-                pub(super) static TABLE: __tl::CommandTable = __tl::CommandTable {
+                pub(super) static TABLE: __tl::CommandTable<__ti::SourceSlot> = __tl::CommandTable {
                     commands: &COMMANDS,
                     symbols: __ti::PartArray(&SYMBOLS),
                     constants: __ti::PartArray(&CONSTANTS),
@@ -802,7 +827,7 @@ impl TypedGemms {
     /// The typed GEMM records, affine matmuls and bindings of `parts`, over the families of
     /// `typed` (`named` those the model names itself), read as `reads`.
     fn of(
-        parts: &CommandTableParts,
+        parts: &CommandTableParts<RunId>,
         typed: &std::collections::HashSet<SourceIx>,
         named: &std::collections::HashSet<SourceIx>,
         reads: &FamilyReads<'_>,
@@ -1028,10 +1053,12 @@ impl TypedGemms {
         })))
     }
 
-    /// `list`, each weight of a typed family named through its slot's index.
+    /// `list`, each weight named by its run's first slot of `slots`, a typed family's through
+    /// its slot's index.
     fn binding_list(
         &self,
-        list: &[scratchy_target_metal::tape::lowered::Binding],
+        list: &[scratchy_target_metal::tape::lowered::Binding<RunId>],
+        slots: &Slots,
     ) -> Result<TokenStream, BakeDefect> {
         use scratchy_target_metal::tape::lowered::Binding;
         fn tokens<T: serde::Serialize>(v: &T) -> Result<TokenStream, BakeDefect> {
@@ -1039,7 +1066,8 @@ impl TypedGemms {
                 .map_err(|e| BakeDefect(format!("serialize command table: {e}")))
         }
         let items = (list.iter())
-            .map(|b| match b {
+            .map(|b| b.map_layer(|_, _, run| slots.slot(run)))
+            .map(|b| match &b {
                 Binding::Source {
                     ix,
                     which,
@@ -1594,7 +1622,9 @@ pub fn bake_bucket_tapes(
                     &mut pool.gemm_weights,
                     &mut pool.sources,
                 )?;
-                let cmd_refs = (named.into_iter())
+                // Played: each weight binding names its slot.
+                let played = pool.slots.play(body.loops, &named);
+                let cmd_refs = (played.into_iter())
                     .map(|c| pool.intern(c))
                     .collect::<Result<Vec<_>, _>>()?;
                 let rest = LoweredMetalTape {
@@ -1607,7 +1637,7 @@ pub fn bake_bucket_tapes(
                 body_statics.push(quote! {
                     // A `static`: a `const` holding `&TABLE` would have rustc validate the whole
                     // table once per body.
-                    static #ident: __tl::LoweredMetalTape = __tl::LoweredMetalTape {
+                    static #ident: __tl::PlayedTape = __tl::LoweredMetalTape {
                         commands: __tl::TapeCommands {
                             table: &__tape_cmds::TABLE,
                             ixs: { use __ti::CommandIx as I; &[ #(#cmd_refs),* ] },

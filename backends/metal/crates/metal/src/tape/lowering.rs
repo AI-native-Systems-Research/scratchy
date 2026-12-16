@@ -6,7 +6,7 @@
 //!
 //! 1. Records each [`StepRow::Loop`] as a `TapeLoop` over its body, which
 //!    is lowered ONCE: iteration `i` is the body with every layer advanced
-//!    by `i * stride`, applied at load (`Binding::bump_layer`).
+//!    by `i * stride`, applied as it is played (`Binding::in_iteration`).
 //! 2. Emits no command for the metadata-only `Reshape`.
 //! 3. For each compute step, picks the right `KernelId`,
 //!    derives a `DispatchShape` from `bucket_m` + the kernel's
@@ -2379,8 +2379,8 @@ fn lower(
                 // `layer_offset` is consumed in exactly one pattern — `LayerId(*layer +
                 // layer_offset)` — and a weight's source family is identical across
                 // iterations (the roll proof checks it). So iteration `i` IS this body with every
-                // `LayerId` advanced by `i * layer_stride`, which `Binding::bump_layer` applies
-                // at load. Materialising the copies here is what made the baked tape 14.3M lines
+                // `LayerId` advanced by `i * layer_stride`, which `Binding::in_iteration` applies
+                // as it is played. Materialising the copies here is what made the baked tape 14.3M lines
                 // of const literals and pinned rustc's front end for ~46s on one file.
                 let body_start = i + 1;
                 let body_end = body_start
@@ -3047,7 +3047,7 @@ fn pair_coresident_param(
 /// `layer_offset` is added to each step's own layer at weight-binding
 /// time (the cuda interpreter's `let layer = ctx.layer_offset + layer;`).
 /// A rolled loop's body is lowered once at offset 0; its later
-/// iterations advance the layer at load (`Binding::bump_layer`).
+/// iterations advance the layer as they are played (`Binding::in_iteration`).
 ///
 /// `splitk_scratch_bytes` is the running max of `split_k * M * N *
 /// elem_size_bytes(dtype)` across every `PackedQmm` in this tape that

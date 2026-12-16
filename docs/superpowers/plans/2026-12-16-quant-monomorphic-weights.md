@@ -293,3 +293,30 @@ runtime.
     `WorkerError::CodesLayout`, `MetalAllocator::bind_codes`, `SourceTable::bind_codes` and the
     binder's allocator argument. `store_affine_codes` is an `unsafe fn`: its contract (a range
     stored once, as written) is discharged by the expansion's one statement per tensor.
+  - **M5c: a played tape names slots.** A rolled tape's weight binding names a layer, and the
+    player advances it per iteration (`bump_layer`). A slot fixed at expansion advances with the
+    iteration, not the layer:
+    - **A run** is the tensor one weight binding reads, at each layer it reads it across the
+      iterations of the loops around it, in played order. `walk`, the one walk every expansion
+      of a rolled tape takes, hands each position its `Iteration`: the layers advanced and its
+      ordinal among the iterations (outer-major). The expansion plays every tape a model bakes
+      (`tape::slots::SourceSlots::play`), and each binding names its run (`RunId`).
+    - **A block** is one `(family, tensor)`'s slots. Once every tape is played, each family's
+      runs are laid out as one layer sequence, the longest first, each run a stretch already laid
+      out where one holds it (`SourceSlots::number`). A tape that rolls its layers and one that
+      unrolls them read one block, and a sparse family's block holds only the layers read. A run
+      is its stretch's first slot, and iteration `i` reads the slot `i` past it.
+    - **The played tape** (`PlayedTape = LoweredMetalTape<SourceSlot>`) names slots. The tape
+      types are generic over what a binding names (`SourceLayer`: a layer while lowering, a run
+      while baking, a slot once played). Only a layer or a slot advances with an iteration
+      (`Advances`).
+    - **The generated binder** pushes each block's tensor at each of its layers, in slot order,
+      into `SourceTable(Vec<(Buffer, u64)>)`: one loop per `(family, tensor)`. One table serves
+      every class. The bake reads a slot by index.
+    - Deleted: `SourceAt`, `SourceMiss`, `WorkerError::SourceUnresolved`, the table's `HashMap`,
+      `bind_sources`' class argument and its per-class arms, `PackedLayer`.
+    - Kept: the codes stores stay per class (`store_codes(class)`), keyed by the tensors each
+      class's tapes bind, since each class stores its own layout.
+    - Numbering runs as first seen gave every unrolled layer a run of its own: GLM-4.7-Flash's
+      binder held 1,970 one-layer runs, and the models crate's build went from 47 s to 82 s.
+      Numbering by block emits a quarter of M5b's bind statements.

@@ -54,7 +54,7 @@ pub use runtime::{DraftRuntimeBuffers, RuntimeBindings};
 pub use worker::{
     Activation, ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BindSources, BoundBuffer,
     BucketBaking, BucketStep, ByRank, GuestArena, HostArena, HostPart, Hosting, MetalWorker, Rank,
-    RankedSlots, Slot, SourceAt, SourceMiss, SourceTable, SparsePlan, TerminalReads, WorkerError,
+    RankedSlots, Slot, SourceTable, SparsePlan, TerminalReads, WorkerError,
 };
 
 // Centralized type aliases for the objc2-metal `Retained` wrapper
