@@ -1613,11 +1613,13 @@ def moe_block(x, *bank):
             out = out + _swiglu_stacked(x, layer_w.shared_gate_up, layer_w.shared_down, 1.0)
         return out
     if hasattr(layer_w, "w1") and "num_local_experts" in b:
-        # Mixtral: softmax over the FULL logits first, then top-k over
-        # the softmaxed values (topk_softmax: softmax → moeTopK).
+        # Mixtral (HF `MixtralSparseMoeBlock`): a softmax over every
+        # expert, the top-k, renormalized over the chosen — a softmax over
+        # the top-k logits (`Routing::TopKThenSoftmax`).
         logits = x @ layer_w.gate
         probs = torch.softmax(logits, dim=-1)
         scores, idx = torch.topk(probs, top_k, dim=-1)
+        scores = scores / scores.sum(-1, keepdim=True)
         out = torch.zeros_like(x)
         for t in range(n):
             for j in range(top_k):
@@ -1813,7 +1815,8 @@ def prepare_quantized(arch, cfg, manifest, bounds, trees, carrier_text):
     - the embedding table (`embed(..)`'s weight), packed along hidden;
     - the routed-expert banks: Nemotron-H's ungated `switch_mlp.fc1/fc2`
       and the gated banks (`w1` = gate | up, `w2` = down: GLM-4.5 /
-      DeepSeek's sigmoid-routed one, Qwen-MoE's softmax-routed one), each
+      DeepSeek's sigmoid-routed one, Qwen-MoE's and Mixtral's softmax-routed
+      ones), each
       projection at its own width (`<leaf>_q` on the bundle). A router is
       quantized where its mlx module is an `nn.Linear` (Qwen's `mlp.gate`,
       `GATED_BANKS`); GLM-4.5's, DeepSeek's and Nemotron-H's `MoEGate` hold
@@ -1988,10 +1991,26 @@ def prepare_quantized(arch, cfg, manifest, bounds, trees, carrier_text):
 
 # The gated expert banks (`BUNDLE_LEAVES` keys holding `w1` = gate | up and
 # `w2` = down), each mapped to whether its router is a quantizable Linear in
-# the mlx module the checkpoints come from: Qwen-MoE's `mlp.gate` is an
-# `nn.Linear` (mlx-community ships it 4-bit on Qwen3.5, 8-bit on Qwen3.6);
+# the mlx module the checkpoints come from: Qwen-MoE's `mlp.gate` and
+# Mixtral's `block_sparse_moe.gate` are `nn.Linear`s (mlx-community ships
+# Qwen's 4-bit on Qwen3.5, 8-bit on Qwen3.6; Mixtral's at the default);
 # GLM-4.5 / DeepSeek-V3's `MoEGate` keeps a raw weight array.
-GATED_BANKS = {"n_routed_experts": False, "num_experts": True}
+GATED_BANKS = {"n_routed_experts": False, "num_experts": True, "num_local_experts": True}
+
+
+# A gated bank's gate, up and down projections, as mlx_lm's `SwitchGLU`
+# stores them stacked (`{prefix}.switch_mlp.<leaf>`).
+STACKED_LEAVES = ("gate_proj", "up_proj", "down_proj")
+
+
+def expert_leaves(kind):
+    """The same projections as each expert's own file names them
+    (`{prefix}.experts.<e>.<leaf>`, `ExpertNaming::per_expert`): Mixtral's
+    pre-Llama-2 `w1` / `w3` / `w2` (mlx_lm's `mixtral.sanitize` stacks them
+    into `STACKED_LEAVES`), every other bank's HF `*_proj`."""
+    if kind == "num_local_experts":
+        return ("w1", "w3", "w2")
+    return STACKED_LEAVES
 
 
 # The weight-bundle leaves the checkpoint stores F32 (`write_checkpoint`'s
@@ -2126,6 +2145,10 @@ def write_checkpoint(out_dir, arch, cfg, manifest, bounds, trees, depth, carrier
     packed = manifest.get("__packed_splits__") or {}
     packed_targets = {t for targets in packed.values() for t in targets}
     tie = bool(cfg.get("tie_word_embeddings", aj.get("tie_default", False)))
+    # The scheme's `experts` layout: `per_expert` stores each expert's own
+    # projections (`{prefix}.experts.<e>.<leaf>`), `stacked` the banks
+    # (`{prefix}.switch_mlp.<leaf>`).
+    per_expert = (affine_scheme(cfg) or {}).get("experts") == "per_expert"
 
     normalized = {}
     for key, dims in manifest.items():
@@ -2237,10 +2260,11 @@ def write_checkpoint(out_dir, arch, cfg, manifest, bounds, trees, depth, carrier
             # AffineSharedFusedMoELayer::load (Qwen naming; GLM-4.5's layout
             # too): the router `{prefix}.gate.weight` [E, hidden] — an affine
             # triple where the checkpoint quantizes it (Qwen), else dense — the
-            # F32 correction bias of a sigmoid router, and the stacked
-            # `switch_mlp.{gate,up,down}_proj` MLX-affine triples. A dense bank
-            # has no metal realization and is not written (the gate defers it
-            # by `dense_moe`).
+            # F32 correction bias of a sigmoid router, and the bank's
+            # MLX-affine triples, stacked (`STACKED_LEAVES`) or per expert
+            # (`expert_leaves`) as the scheme lays them out. A dense bank has
+            # no metal realization and is not written (the gate defers it by
+            # `dense_moe`).
             for l, bundle in enumerate(vals):
                 if not ran(bundle):
                     continue
@@ -2252,8 +2276,15 @@ def write_checkpoint(out_dir, arch, cfg, manifest, bounds, trees, depth, carrier
                 if hasattr(bundle, "e_score_correction_bias"):
                     put_f32(f"{pre}.gate.e_score_correction_bias",
                             bundle.e_score_correction_bias)
-                for leaf in ("gate_proj", "up_proj", "down_proj"):
-                    put_affine(f"{pre}.switch_mlp.{leaf}", getattr(bundle, f"{leaf}_q"))
+                own = expert_leaves(bundle_key_for(key, normalized[key], bounds))
+                for leaf, expert_leaf in zip(STACKED_LEAVES, own):
+                    codes, scales, biases = getattr(bundle, f"{leaf}_q")
+                    if per_expert:
+                        for e in range(codes.shape[0]):
+                            put_affine(f"{pre}.experts.{e}.{expert_leaf}",
+                                       (codes[e], scales[e], biases[e]))
+                    else:
+                        put_affine(f"{pre}.switch_mlp.{leaf}", (codes, scales, biases))
             continue
         # Dual-class per-layer leaves (gemma4): `weight_leaf_renames` maps
         # `q_proj_global` onto the SAME disk leaf as `q_proj`, but in a
