@@ -1838,7 +1838,6 @@ impl MetalWorker {
                 "gpu_device not initialized — draft load must run after target load".into(),
             )
         })?;
-        draft_weights.set_target_dtype(GpuDType::BF16);
         // A multi-token-prediction head carries no embedding or lm_head: lend it the target's,
         // from the target store's refs (same mmap → no second upload).
         let mut block_budget = None;
@@ -6448,16 +6447,6 @@ impl Worker for MetalWorker {
                 .ok(),
         );
         self.regions_resident_pending = true;
-
-        // Metal backend default dtype is bf16 — matches the on-disk
-        // `torch_dtype: bfloat16` of every modern HF Llama / Qwen /
-        // Phi / Mistral checkpoint. Apple Silicon M3+ has hardware bf16 MMA; the metal
-        // shaders ship `_bf16_specialized` siblings for every
-        // on-path kernel and `MetalDtype::Bf16` is the default on
-        // `CanonicalParams::ACT_DTYPE`. F16-on-disk weights get
-        // cast up to bf16 here (lossy in the mantissa but matches
-        // the kernel's expected binding type).
-        weights.set_target_dtype(GpuDType::BF16);
 
         // Build HF fingerprint.
         // `max_position_embeddings` is intentionally omitted (see

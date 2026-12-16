@@ -293,23 +293,8 @@ impl SourceManifest {
                 plain(quote!(self.#base.get().ok_or(#unbuilt)?.cos_sin_cache))
             }
             (K::RmsNorm | K::LayerNorm, T::Weight) => plain(quote!(#layer.weight)),
-            (K::LayerNorm, T::Bias) => {
-                let none = absent("NoTensor");
-                plain(quote!(#layer.bias.ok_or(#none)?))
-            }
+            (K::LayerNorm, T::Bias) => plain(quote!(#layer.bias)),
             (K::AttnSinks | K::Tensor, T::Weight) => plain(value),
-            (K::GatedDeltaNet, T::GdnConv1d) => plain(quote!(#layer.conv1d)),
-            (K::GatedDeltaNet, T::GdnALog) => plain(quote!(#layer.a_log)),
-            (K::GatedDeltaNet, T::GdnDtBias) => plain(quote!(#layer.dt_bias)),
-            (K::GatedDeltaNet, T::GdnNorm) => plain(quote!(#layer.norm)),
-            (K::GatedDeltaNet, T::GdnConvBias) => {
-                let none = absent("NoTensor");
-                plain(quote!(#layer.conv_bias.ok_or(#none)?))
-            }
-            (K::GatedDeltaNet, T::GdnSkip) => {
-                let none = absent("NoTensor");
-                plain(quote!(#layer.d.ok_or(#none)?))
-            }
             (K::Linear | K::Embedding, _) => {
                 let role = match which {
                     T::Weight => R::Codes,
@@ -323,7 +308,12 @@ impl SourceManifest {
                 })?
             }
             (
-                K::GemmaSwitchGlu | K::GemmaRouter | K::FusedMoe | K::SharedFusedMoe | K::GptOssMoe,
+                K::GemmaSwitchGlu
+                | K::GemmaRouter
+                | K::FusedMoe
+                | K::SharedFusedMoe
+                | K::GptOssMoe
+                | K::GatedDeltaNet,
                 _,
             ) => held_tensor(dims, name, &what, (layer, value), |held, under| {
                 (BUNDLE_ROLES.iter())
@@ -427,7 +417,7 @@ fn codes_tokens(codes: CodesLayout) -> TokenStream {
 /// role's codes, scale and offset each is. A binding several roles answer (the router: a linear,
 /// a corrected router's bare parameter or gpt-oss's; the score bias: a correction or gpt-oss's
 /// router bias) reads the one its bundle holds; no bundle kind holds two.
-const BUNDLE_ROLES: [(WeightTensor, BundleRole, StoredRole); 20] = {
+const BUNDLE_ROLES: [(WeightTensor, BundleRole, StoredRole); 26] = {
     use BundleRole as P;
     use StoredRole as R;
     use WeightTensor as T;
@@ -452,6 +442,12 @@ const BUNDLE_ROLES: [(WeightTensor, BundleRole, StoredRole); 20] = {
         (T::MoeExpertDownW, P::Down, R::Codes),
         (T::MoeExpertDownS, P::Down, R::Scale),
         (T::MoeExpertDownB, P::Down, R::Offset),
+        (T::GdnConv1d, P::Conv, R::Codes),
+        (T::GdnConvBias, P::ConvBias, R::Codes),
+        (T::GdnALog, P::ALog, R::Codes),
+        (T::GdnDtBias, P::DtBias, R::Codes),
+        (T::GdnSkip, P::D, R::Codes),
+        (T::GdnNorm, P::Norm, R::Codes),
     ]
 };
 

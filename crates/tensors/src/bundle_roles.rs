@@ -120,10 +120,10 @@ impl BundleRole {
             Self::PerExpertScale => Layout::Tensor("per_expert_scale", TensorRead::AsStored),
             Self::Conv => Layout::Conv("conv1d"),
             Self::ConvBias => Layout::Tensor("conv1d.bias", TensorRead::AsStored),
-            Self::ALog => Layout::Tensor("A_log", TensorRead::AsStored),
-            Self::D => Layout::Tensor("D", TensorRead::AsStored),
+            Self::ALog => Layout::Tensor("A_log", TensorRead::F32),
+            Self::D => Layout::Tensor("D", TensorRead::F32),
             Self::DtBias => Layout::Tensor("dt_bias", TensorRead::AsStored),
-            Self::Norm => Layout::Tensor("norm.weight", TensorRead::AsStored),
+            Self::Norm => Layout::Tensor("norm.weight", TensorRead::F32),
         })
     }
 
@@ -294,7 +294,8 @@ pub enum TensorRead {
     /// activations.
     Act,
     /// As f32, the checkpoint's floats widened: a bias routing adds to its scores, which it
-    /// computes in f32.
+    /// computes in f32; a recurrent mixer's decay base, skip and gated norm, which its kernels
+    /// bind as `float`.
     F32,
 }
 

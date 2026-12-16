@@ -63,6 +63,27 @@ pub struct WeightAccessor {
     /// weight object with the declared `rust_type` that stands in
     /// for the listed sources.
     pub source_weights: Vec<(WeightId, Option<UnrollIndex>)>,
+    /// How the checkpoint names its tensor from its prefix, as the op reading it states.
+    pub leaf: Leaf,
+}
+
+/// How the checkpoint names a weight's tensor from its prefix: a module's `<prefix>.weight`, or
+/// an `nn.Parameter`'s `<prefix>` itself (gemma-4's `layer_scalar`, gpt-oss's sinks, a DFlash2
+/// drafter's base kernels and codebooks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leaf {
+    Weight,
+    Param,
+}
+
+impl Leaf {
+    /// The tensor's name, from its `prefix`.
+    pub fn name(self, prefix: &str) -> String {
+        match self {
+            Self::Weight => format!("{prefix}.weight"),
+            Self::Param => prefix.to_string(),
+        }
+    }
 }
 pub use scratchy_subtile::handoff::WeightKind;
 

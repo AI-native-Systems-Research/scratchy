@@ -145,7 +145,8 @@ pub enum WeightKind {
     /// router, the SwiGLU-OAI expert banks and their per-expert linear biases under one
     /// `mlp[layer]` base, generated as [`Self::FusedMoe`]'s is.
     GptOssMoe,
-    /// Gated-DeltaNet per-layer weight bundle.
+    /// A recurrent mixer's bundle (`BundleKind::GatedDeltaNet` / `Mamba2`), generated as
+    /// [`Self::FusedMoe`]'s is.
     GatedDeltaNet,
     CosSin,
     /// Per-layer attention-sink logits (`[num_attention_heads]`,
@@ -599,13 +600,11 @@ impl WeightKind {
             | Self::GemmaRouter
             | Self::FusedMoe
             | Self::SharedFusedMoe
-            | Self::GptOssMoe => {
+            | Self::GptOssMoe
+            | Self::GatedDeltaNet => {
                 return None;
             }
             Self::LayerNorm => "&crate::__gpu::layers::LayerNorm<crate::__gpu::weights::Home>",
-            Self::GatedDeltaNet => {
-                "&crate::__gpu::layers::GatedDeltaNetLayer<crate::__gpu::weights::Home>"
-            }
             // NOTE: no leading `&` — this one is passed by value.
             Self::CosSin => "crate::__gpu::tensor::GpuTensor<crate::__gpu::weights::Home>",
             // NOTE: no leading `&` — a per-layer plain dense

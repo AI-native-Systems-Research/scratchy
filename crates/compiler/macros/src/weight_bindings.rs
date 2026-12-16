@@ -29,7 +29,7 @@
 
 use crate::classified::{Program, UnrollIndex, WeightId};
 use crate::to_wavefront::{LoweredDecode, SourceBinding};
-use crate::weight_vocab::{WeightAccessor, WeightKind};
+use crate::weight_vocab::{Leaf, WeightAccessor, WeightKind};
 use scratchy_subtile::handoff::EmbedState;
 use scratchy_subtile::lower::InputRef;
 use scratchy_subtile::subtile_ir::{EwKind, SubOp};
@@ -356,6 +356,19 @@ fn kind_of(lowered: &LoweredDecode, op_idx: usize) -> Result<WeightKind, String>
     })
 }
 
+/// How the checkpoint names the tensor of the weight op `op_idx` binds: an `nn.Parameter` its op
+/// reads bare (a scalar a layer's output is scaled by, attention sinks, a DFlash2 drafter's base
+/// kernels and codebooks) by its prefix, every other a module's `.weight`.
+fn leaf_of(lowered: &LoweredDecode, op_idx: usize) -> Leaf {
+    match lowered.input.ops[op_idx].op {
+        SubOp::ScalarWeightMul
+        | SubOp::AttnDecode { .. }
+        | SubOp::DraftConv { .. }
+        | SubOp::DraftSelect => Leaf::Param,
+        _ => Leaf::Weight,
+    }
+}
+
 /// The struct FIELD type of a weight of `kind` held in the field family `base`: a kind of one
 /// layer type is that type; a quantized linear's is the family's alias in `__stored`, the struct
 /// its storage generates.
@@ -459,6 +472,7 @@ pub fn from_tape(
                 continue;
             };
             let kind = kind_of(lowered, op_idx)?;
+            let leaf = leaf_of(lowered, op_idx);
             // A packed pair is ONE field named for both halves, whose sources are both weights in
             // the order the name spells them — which is how the load body recovers them.
             if let Some(&up_op) = packed_partner.get(&op_idx) {
@@ -479,6 +493,7 @@ pub fn from_tape(
                         rust_type: owned,
                         kind,
                         source_weights: vec![(id, index), (up_id, up_index)],
+                        leaf,
                     });
                 continue;
             }
@@ -492,6 +507,7 @@ pub fn from_tape(
                     rust_type: owned,
                     kind,
                     source_weights: vec![(id, index)],
+                    leaf,
                 });
         }
     }
@@ -521,6 +537,7 @@ pub fn from_tape(
                 rust_type: owned,
                 kind,
                 source_weights: vec![(id, None)],
+                leaf: Leaf::Weight,
             });
     }
 

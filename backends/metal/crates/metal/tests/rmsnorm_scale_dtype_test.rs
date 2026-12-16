@@ -7,22 +7,22 @@
 //! A standard HF bf16 checkpoint (e.g. `unsloth/Llama-3.2-1B-Instruct`)
 //! ships BF16 gains; reading those bytes as F16 mis-scales every gain →
 //! garbage generation (`defdef…`). `mlx-community/*-4bit` shipped F16
-//! gains so it accidentally matched the default. The metal `load` body
-//! pins `SCALE_DTYPE` via `GpuWeights::set_rmsnorm_scale_dtype`, and
-//! `RmsNorm::load` routes through `take_as_dtype`, which converts the
-//! gain ONLY on a genuine mismatch (the mlx zero-copy path is preserved).
+//! gains so it accidentally matched the default. The generated load takes
+//! a gain by Metal's gain rule (`weights::Rules::Gain<S>`, `S` the model's
+//! scale dtype), which converts the gain ONLY on a genuine mismatch (the
+//! mlx zero-copy path is preserved).
 //!
-//! This test loads a tiny bf16 gain through the real metal loader and
-//! asserts the resident buffer's dtype matches the pinned scale dtype
-//! (converting when needed, keeping it otherwise).
+//! This test takes a tiny bf16 gain by that rule and asserts the resident
+//! buffer's dtype is the scale dtype (converting when needed, keeping it
+//! otherwise).
 
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
+use scratchy_layers::stored::{Float, dtype, take_shaped};
 use scratchy_target_metal::MetalAllocator;
 use scratchy_target_metal::detect_device;
-use scratchy_target_metal::layers::{RmsNorm, RmsNormOps};
-use scratchy_target_metal::weights::GpuWeights;
-use scratchy_tensors::{DType, ScaleDtype};
+use scratchy_target_metal::weights::{GpuWeights, Rules};
+use scratchy_tensors::{DType, GpuTensor};
 
 /// Eight values exactly representable in both bf16 and f16, so the
 /// bf16→f16 conversion round-trips losslessly and the readback is exact.
@@ -46,51 +46,50 @@ fn write_bf16_gain_fixture() -> std::path::PathBuf {
 /// Returns `(gw, gain)`. The caller MUST keep `gw` alive while reading the
 /// gain: the `GpuTensor` is a raw pointer into `gw`'s allocator arena, which
 /// is freed when `gw` drops (in production the model owns the allocator).
-fn load_gain(
+fn load_gain<S: Float>(
     path: &std::path::Path,
     gpu: &scratchy_target_metal::MetalDevice,
-    pin: ScaleDtype,
-) -> (GpuWeights, RmsNorm<scratchy_target_metal::MetalHome>) {
+) -> (GpuWeights, GpuTensor<scratchy_target_metal::MetalHome>) {
     let alloc = MetalAllocator::new(gpu.device.clone());
     let mut gw = GpuWeights::from_single_file(path, alloc).expect("load fixture");
-    gw.set_rmsnorm_scale_dtype(pin);
-    let gain = <RmsNorm<_> as RmsNormOps>::load(&mut gw, "model.norm", 1e-5).expect("rmsnorm load");
+    let rule = <Rules as scratchy_layers::stored::Rules>::Gain::<S>::default();
+    let gain = take_shaped(&mut gw, "model.norm.weight", rule, [VALS.len()]).expect("gain");
     (gw, gain)
 }
 
 #[test]
-fn rmsnorm_gain_converts_to_pinned_scale_dtype() {
+fn rmsnorm_gain_converts_to_the_scale_dtype() {
     let Some(gpu) = detect_device() else {
         eprintln!("skipping: no metal device");
         return;
     };
     let path = write_bf16_gain_fixture();
 
-    // F16-pinned (Llama family): the bf16 on-disk gain MUST be converted to
+    // F16 scale dtype (Llama family): the bf16 on-disk gain MUST be converted to
     // F16 so it matches the `_s_f16_` kernel's `T_scale` pointer. This is the
     // exact case that produced garbage before the fix.
-    let (_gw_f16, f16_gain) = load_gain(&path, &gpu, ScaleDtype::F16);
+    let (_gw_f16, f16_gain) = load_gain::<dtype::F16>(&path, &gpu);
     assert_eq!(
-        f16_gain.weight.dtype(),
+        f16_gain.dtype(),
         DType::F16,
         "gain must be converted to F16"
     );
-    assert_eq!(f16_gain.weight.numel(), VALS.len());
-    let p = f16_gain.weight.as_ptr::<half::f16>();
+    assert_eq!(f16_gain.numel(), VALS.len());
+    let p = f16_gain.as_ptr::<half::f16>();
     for (i, &want) in VALS.iter().enumerate() {
         let got = unsafe { *p.add(i) }.to_f32();
         assert_eq!(got, want, "f16 gain[{i}] = {got}, want {want}");
     }
 
-    // BF16-pinned (Qwen3 family / dense bf16): on-disk already bf16, so the
+    // BF16 scale dtype (Qwen3 family / dense bf16): on-disk already bf16, so the
     // gain stays bf16 — NO conversion (mlx/zero-copy-class fast path).
-    let (_gw_bf16, bf16_gain) = load_gain(&path, &gpu, ScaleDtype::Bf16);
+    let (_gw_bf16, bf16_gain) = load_gain::<dtype::BF16>(&path, &gpu);
     assert_eq!(
-        bf16_gain.weight.dtype(),
+        bf16_gain.dtype(),
         DType::BF16,
         "matching dtype must be left untouched (no needless conversion)"
     );
-    let p = bf16_gain.weight.as_ptr::<half::bf16>();
+    let p = bf16_gain.as_ptr::<half::bf16>();
     for (i, &want) in VALS.iter().enumerate() {
         let got = unsafe { *p.add(i) }.to_f32();
         assert_eq!(got, want, "bf16 gain[{i}] = {got}, want {want}");

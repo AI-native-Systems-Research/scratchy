@@ -339,11 +339,6 @@ pub mod select_rows;
 // kernel-buffer pool).
 pub mod device_metal;
 pub mod layers;
-// Per-accessor layered weight-load helpers the forward-compiler macro emits as
-// `crate::__gpu::load_layered_*`: the neutral ones re-shared from
-// scratchy-layers, the metal-divergent (RmsNorm keep-dtype, direct-write pack)
-// + metal-only quant loaders defined locally.
-pub mod loaders;
 pub mod weights_metal;
 pub use weights_metal::MetalWeightsExt;
 pub mod metal_allocator;
@@ -441,6 +436,14 @@ pub mod weights {
     pub type GpuWeights<A = crate::MetalAllocator> = scratchy_layers::weights::GpuWeights<A>;
     /// Where a weight `GpuWeights` loads is placed: the allocator's home.
     pub type Home = <crate::MetalAllocator as scratchy_tensors::DeviceAllocator>::Home;
+    /// How Metal's kernels read the model's numbers: a scale typed at the model's scale dtype
+    /// (`T_scale`), a weight at its activation dtype, a norm's gain converted to the scale dtype.
+    pub struct Rules;
+    impl scratchy_layers::stored::Rules for Rules {
+        type Scale<S: scratchy_layers::stored::Float> = scratchy_layers::stored::Stated<S>;
+        type Act<A: scratchy_layers::stored::Float> = scratchy_layers::stored::Cast<A>;
+        type Gain<S: scratchy_layers::stored::Float> = scratchy_layers::stored::To<S>;
+    }
     pub use crate::weights_metal::MetalWeightsExt;
     pub use scratchy_layers::weights::TensorRefs;
 }
@@ -469,15 +472,6 @@ pub use interpreter::metal::ForwardReads;
 pub use mm_dispatch::{MultimodalForward, PixelInput};
 #[cfg(feature = "vision")]
 pub use vision_arch::{VisionArchWeights, VisionWrapper};
-
-// Layered-load helpers re-exported at the crate root so the macro's emitted
-// `crate::__gpu::load_layered_*` resolves under metal. Neutral ones come from
-// scratchy-layers (via the loaders module's re-export); the RmsNorm keep-dtype
-// loaders are local.
-pub use loaders::{
-    load_layered_layer_norm, load_layered_layer_norm_vision, load_layered_rms_norm,
-    load_layered_rms_norm_vision,
-};
 
 /// Per-layer device-memory RAII type for the pooled caches under metal:
 /// `MetalMem` carries the `MTLBuffer` + `gpuAddress` the dispatch binding needs.

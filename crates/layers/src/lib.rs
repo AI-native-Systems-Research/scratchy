@@ -10,7 +10,6 @@ pub mod kv_cache;
 pub mod kv_int8;
 pub mod layers;
 pub mod load_time;
-pub mod loaders;
 pub mod rotary;
 pub mod stored;
 pub mod weights;
@@ -25,5 +24,5 @@ pub mod weights;
 pub use scratchy_tensors::{device_allocator, dtype, tensor};
 
 pub use kv_cache::KvCachePool;
-pub use layers::{CohereLayerNorm, GatedDeltaNetLayer, LayerNorm, LayerNormBias, RmsNorm};
+pub use layers::{LayerNorm, RmsNorm};
 pub use weights::{GpuWeights, TensorRefs};

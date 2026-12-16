@@ -124,7 +124,6 @@ mod green_gate {
         let mut device = GpuDevice::new(device_arc.clone(), Arc::new(allocator.clone()));
 
         let mut gw = GpuWeights::from_dir(SNAPSHOT, allocator).expect("GpuWeights::from_dir");
-        gw.set_target_dtype(DType::BF16);
         // Conv3d patch-embed weight ships 5D `[1152, 2, 16, 16, 3]`
         // (channels-LAST). It must be permuted to `[out, in, kt, kh, kw]`
         // then flattened to `[1152, 1536]` so it pairs with the

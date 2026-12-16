@@ -2191,7 +2191,7 @@ def write_checkpoint(out_dir, arch, cfg, manifest, bounds, trees, depth, carrier
     out = {}
 
     def put(key, tensor):
-        # bf16 on disk — the gate's GpuWeights runs set_target_dtype(BF16).
+        # bf16 on disk, the dtype the gate binds.
         out[key] = tensor.detach().to(torch.bfloat16).contiguous()
 
     def put_f32(key, tensor):

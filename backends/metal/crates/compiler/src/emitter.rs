@@ -115,21 +115,6 @@ impl TargetEmitter for Metal {
                 max_model_len: usize,
                 tp_rank: u8,
             ) -> ::anyhow::Result<Weights> {
-                // Bring the relocated `load*` extension traits into scope so
-                // the path-syntax `RmsNorm::load(...)`, `LayerNorm::load(...)`,
-                // … calls the body emits below resolve.
-                use crate::__gpu::layers::{
-                    RmsNormOps as _, LayerNormOps as _, GatedDeltaNetOps as _,
-                };
-                // Pin the RMSNorm gain dtype to the kernel's `T_scale` (the
-                // `_s_<scale>_` arm fixes it from `SCALE_DTYPE`, not the on-disk
-                // dtype). `RmsNorm::load`'s `take_as_dtype` then converts the
-                // gain only when a checkpoint ships a different dtype (e.g. a
-                // standard HF bf16 export feeding an `_s_f16_` Llama arm) — the
-                // mlx zero-copy gain path is preserved on the matching case.
-                gw.set_rmsnorm_scale_dtype(
-                    <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS.scale_dtype(),
-                );
                 #packed_splits_prelude
                 #(#lets)*
                 Ok(#weights_ctor {
