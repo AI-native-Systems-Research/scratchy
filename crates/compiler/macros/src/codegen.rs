@@ -214,7 +214,7 @@ enum FieldLoad {
     /// embedding as an affine triple,
     /// with the sole exception of Gemma-3-MM's language-model
     /// embedding (Gemma-3-MM is currently absent from the int4 P2
-    /// gate). `group_size` / `bits` are taken from `quantization_config`
+    /// gate). `group_size` / `bits` are taken from the scheme
     /// at compile time. Emits `Embedding::load_affine_dequant`.
     EmbeddingAffine {
         prefix: String,
@@ -251,7 +251,7 @@ enum FieldLoad {
     /// `Linear::load_dense_concat(gw, &[prefix0, prefix1, ...], stream)`.
     LinearConcat(Vec<String>),
     /// MLX-affine quantized linear, single source, kept packed:
-    /// `AffineQuantLinear::load`. `group_size` and `bits` come from `quantization_config`.
+    /// `AffineQuantLinear::load`. `group_size` and `bits` come from the scheme.
     LinearAffine {
         prefix: String,
         group_size: u32,
@@ -1734,7 +1734,7 @@ fn emit_fingerprint_check(
         .unwrap_or(vocab_size);
 
     // Pick the on-disk tensor suffix per compiled variant's
-    // `quantization_config`. Dense ships `.weight`; FP8 ships `.weight`
+    // scheme. Dense ships `.weight`; FP8 ships `.weight`
     // beside a `.weight_scale` sibling, its positive sniff. MLX-affine
     // ships `.weight` (U32 packed) + `.scales` + `.biases`; dense's same
     // `.weight` suffix is disjoint because the affine `tensor_info`
@@ -2273,7 +2273,7 @@ fn emit_fingerprint_check(
     //     mlx-affine TIED checkpoint
     //     checkpoint (embed IS the quantized lm_head, e.g.
     //     Llama-3.2-{1B,3B}-4bit) PLUS untied checkpoints whose
-    //     preset opted in via `quant_embed: true` (e.g.
+    //     preset opted in via the scheme's `embedding: true` (e.g.
     //     Llama-3.1-8B-Instruct-4bit under the
     //     `mlx-affine-b4-g64-qembed` preset).
     //
@@ -5855,7 +5855,7 @@ impl KvCacheLayers {
     }
 }
 
-/// ⭐ A FLOAT8 CACHE'S SCALES, from the config's own statement (`quantization_config.kv_cache_scheme`,
+/// ⭐ A FLOAT8 CACHE'S SCALES, from the config's own statement (its scheme's `kv_cache`,
 /// [`crate::quantization::KvCacheScheme`]) — the reference's `_k_scale_float` / `_v_scale_float`
 /// (spyre-inference `spyre_attn.py:1993-2002`, set by vLLM's `BaseKVCacheMethod` from the
 /// checkpoint). A config that states no scheme stores K and V unscaled. A config that states one

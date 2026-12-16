@@ -45,7 +45,7 @@ macro_rules! codes {
                 }
             }
 
-            /// Its MLX config spelling (`quantization.mode`).
+            /// Its kernels' symbol stem (MLX's `mode` spelling).
             pub const fn mode(self) -> &'static str {
                 match self {
                     $(Self::$name => $mode,)+
@@ -120,12 +120,6 @@ impl Codes {
         }
     }
 
-    /// The storage an MLX config states (`mode`, `bits`, `group_size`).
-    pub fn from_mlx(mode: &str, bits: u32, group: u32) -> Option<Self> {
-        let format = CodesFormat::ALL.iter().find(|f| f.mode() == mode)?;
-        Self::new(*format, bits, group)
-    }
-
     pub const fn format(self) -> CodesFormat {
         self.format
     }
@@ -153,18 +147,16 @@ impl Codes {
 mod tests {
     use super::*;
 
-    /// A format is written only at its own widths and groups; an MLX `mode` names its row.
+    /// A format is written only at its own widths and groups.
     #[test]
     fn a_format_takes_only_its_own_widths_and_groups() {
         assert!(Codes::affine(3, 64).is_some());
         assert!(Codes::affine(5, 64).is_none());
         assert!(Codes::affine(4, 16).is_none());
-        let mx = Codes::from_mlx("mxfp4", 4, 32).expect("MXFP4 at 4 bits, group 32");
-        assert_eq!(mx.format(), CodesFormat::Mxfp4);
+        let mx = Codes::new(CodesFormat::Mxfp4, 4, 32).expect("MXFP4 at 4 bits, group 32");
         assert_eq!(mx.format().scale(), CodesScale::E8m0);
         assert!(!mx.format().has_biases());
-        assert!(Codes::from_mlx("mxfp4", 4, 64).is_none());
-        assert!(Codes::from_mlx("nvfp4", 4, 16).is_none());
-        assert_eq!(Codes::from_mlx("affine", 8, 64), Codes::affine(8, 64));
+        assert!(Codes::new(CodesFormat::Mxfp4, 4, 64).is_none());
+        assert_eq!(Codes::new(CodesFormat::Affine, 8, 64), Codes::affine(8, 64));
     }
 }

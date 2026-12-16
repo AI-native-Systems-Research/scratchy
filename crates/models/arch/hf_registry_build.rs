@@ -46,7 +46,6 @@
 //! cost is never paid and the registry is simply emitted empty.
 
 use rayon::prelude::*;
-use scratchy_forward_compiler_macro::{QuantMethod, QuantizationConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -99,7 +98,7 @@ pub fn resolve_hf_registry(
         .iter()
         .map(|p| preset_hub_tag(p))
         .collect();
-    let allowed_methods = compiled_quant_methods(enabled_quant_presets, repo_root);
+    let allowed_quants = compiled_quant_fingerprints(enabled_quant_presets, repo_root);
 
     let cache_dir = cache_dir();
     let _ = std::fs::create_dir_all(&cache_dir);
@@ -136,7 +135,7 @@ pub fn resolve_hf_registry(
             let verdicts: Vec<(Ranked, Verdict)> = candidates
                 .into_par_iter()
                 .map(|c| {
-                    let v = verify(&c.id, &shapes, &allowed_methods, &config_cache_dir);
+                    let v = verify(&c.id, &shapes, &allowed_quants, &config_cache_dir);
                     (c, v)
                 })
                 .collect();
@@ -337,9 +336,10 @@ fn compiled_variants(arch: &str, configs_dir: &Path) -> BTreeMap<String, BTreeSe
 /// `config.json` shape (`hidden_size`/`num_hidden_layers`) must match one of
 /// this arch's compiled shapes (skipped if extraction found no compiled
 /// shape at all — an extraction gap, not grounds to reject everything), AND
-/// its own `quantization_config` must match one of the compiled quant presets
-/// (by [`QuantMethod::same_storage_format`]) — a dense build requires the
-/// candidate to have NO `quantization_config` at all. Fetches (cache-first,
+/// its own quantization block (`quantization_config`, or MLX's `quantization`)
+/// must state everything one compiled quant preset's `quantization_config`
+/// states ([`states`]) — a dense build requires the candidate to have NO
+/// quantization block at all. Fetches (cache-first,
 /// same TTL as the search queries)
 /// `https://huggingface.co/<id>/raw/main/config.json` once for both checks.
 /// Network/parse failure degrades to `false` (excluded) — a candidate we
@@ -347,7 +347,7 @@ fn compiled_variants(arch: &str, configs_dir: &Path) -> BTreeMap<String, BTreeSe
 fn verify(
     id: &str,
     compiled_shapes: &BTreeSet<Shape>,
-    allowed_methods: &[QuantMethod],
+    allowed_quants: &[serde_json::Value],
     config_cache_dir: &Path,
 ) -> Verdict {
     let cache_path = config_cache_dir.join(format!("{}.json", sanitize(id)));
@@ -388,17 +388,16 @@ fn verify(
         return Verdict::NotLoadable;
     }
 
-    let candidate_method = QuantizationConfig::parse(&json)
-        .ok()
-        .flatten()
-        .map(|c| c.method);
-    let loadable = match (candidate_method, allowed_methods.is_empty()) {
+    let candidate = json
+        .get("quantization_config")
+        .or_else(|| json.get("quantization"));
+    let loadable = match (candidate, allowed_quants.is_empty()) {
         // Dense build (no quant preset enabled): only a candidate with NO
         // quantization_config at all is something this build can load.
         (None, true) => true,
         (None, false) => false,
         (Some(_), true) => false,
-        (Some(m), false) => allowed_methods.iter().any(|a| m.same_storage_format(a)),
+        (Some(c), false) => allowed_quants.iter().any(|a| states(c, a)),
     };
     if loadable {
         Verdict::Loadable
@@ -407,15 +406,14 @@ fn verify(
     }
 }
 
-/// Loads each enabled quant preset's own declared `quantization_config`
+/// Each enabled quant preset's own `quantization_config`
 /// (`crates/models/quantization/presets/<preset>.json` — the SAME file
-/// `scratchy-quantizations` ships, parsed with the SAME parser the compiler
-/// uses to interpret a real checkpoint's config) into its `QuantMethod`.
+/// `scratchy-quantizations` ships): the block a checkpoint of that preset states.
 /// Empty for a dense/bf16 build (no quant preset enabled).
-fn compiled_quant_methods(
+fn compiled_quant_fingerprints(
     enabled_quant_presets: &BTreeSet<String>,
     repo_root: &Path,
-) -> Vec<QuantMethod> {
+) -> Vec<serde_json::Value> {
     let presets_dir = repo_root
         .join("crates")
         .join("models")
@@ -426,12 +424,20 @@ fn compiled_quant_methods(
         .filter_map(|preset| {
             let text = std::fs::read_to_string(presets_dir.join(format!("{preset}.json"))).ok()?;
             let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-            QuantizationConfig::parse(&json)
-                .ok()
-                .flatten()
-                .map(|c| c.method)
+            json.get("quantization_config").cloned()
         })
         .collect()
+}
+
+/// Whether `have` states everything `want` does: every key of an object `want`, at a value
+/// `have` states in turn; any other value, equal.
+fn states(have: &serde_json::Value, want: &serde_json::Value) -> bool {
+    match (have, want) {
+        (serde_json::Value::Object(have), serde_json::Value::Object(want)) => want
+            .iter()
+            .all(|(k, w)| have.get(k).is_some_and(|h| states(h, w))),
+        _ => have == want,
+    }
 }
 
 /// Why a `config.json` could not be read.

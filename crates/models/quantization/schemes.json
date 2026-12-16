@@ -1,0 +1,32 @@
+{
+  "mlx-affine": {
+    "params": { "bits": [2, 3, 4, 8], "group_size": [32, 64, 128] },
+    "codes": { "suffix": "weight", "elem": "u{bits}", "word": "u32" },
+    "scale": { "suffix": "scales", "elem": "checkpoint", "block": [1, "{group_size}"] },
+    "offset": { "suffix": "biases", "elem": "checkpoint", "block": [1, "{group_size}"] }
+  },
+  "mlx-mxfp4": {
+    "codes": { "suffix": "weight", "elem": "e2m1", "word": "u32" },
+    "scale": { "suffix": "scales", "elem": "ue8m0", "block": [1, 32] }
+  },
+  "fp8-per-tensor-dynamic": {
+    "codes": { "suffix": "weight", "elem": "e4m3" },
+    "scale": { "suffix": "weight_scale", "elem": "checkpoint", "block": ["N", "K"] },
+    "act": { "elem": "e4m3", "block": ["M", "K"] }
+  },
+  "fp8-per-tensor-static": {
+    "codes": { "suffix": "weight", "elem": "e4m3" },
+    "scale": { "suffix": "weight_scale", "elem": "checkpoint", "block": ["N", "K"] },
+    "act": { "elem": "e4m3", "block": ["M", "K"], "suffix": "input_scale" }
+  },
+  "fp8-per-channel-dynamic": {
+    "codes": { "suffix": "weight", "elem": "e4m3" },
+    "scale": { "suffix": "weight_scale", "elem": "checkpoint", "block": [1, "K"] },
+    "act": { "elem": "e4m3", "block": [1, "K"] }
+  },
+  "fp8-block-128x128-dynamic": {
+    "codes": { "suffix": "weight", "elem": "e4m3" },
+    "scale": { "suffix": "weight_scale_inv", "elem": "checkpoint", "block": [128, 128] },
+    "act": { "elem": "e4m3", "block": [1, 128] }
+  }
+}

@@ -1,9 +1,34 @@
 # Quantization presets
 
-Each `<preset>.json` here carries the `quantization_config` block
-for one well-known quant method + knob preset (e.g.
-`fp8-block-128x128` = FP8 weights in 128×128 blocks with dynamic
-activation scales).
+Each `<preset>.json` here carries two blocks for one well-known quant
+recipe (e.g. `fp8-block-128x128` = FP8 weights in 128×128 blocks with
+dynamic activation scales):
+
+- `scheme` — what the compiler reads: the storage every quantized weight
+  takes (`default`), named from [`../schemes.json`](../schemes.json) at the
+  parameters it declares, and optionally:
+  - `embedding: true` — the embedding table is quantized too;
+  - `overrides` — a storage per dotted-path suffix
+    (`{"mlp.gate_proj": {"bits": 8}}`);
+  - `modules` — a storage per checkpoint module path, authoritative: a
+    module it does not list is dense (an MLX checkpoint's per-module map);
+  - `ignore` — modules kept dense, by suffix or `re:<regex>`;
+  - `sidecar` — the storage of a multi-token-prediction head's sidecar file.
+
+  An entry states `{"storage": <name>, <param>: <value>, …}`; a field it
+  omits is the default's (a parameter only within the default's storage).
+- `quantization_config` — the block a checkpoint of the recipe states in its
+  own `config.json`, which the build-time Hub registry matches candidates
+  against. The compiler does not read it.
+
+`schemes.json` defines each storage as the tensors a weight stores: its
+`codes` (checkpoint `suffix`, element `elem`, packed into `word`), its
+`scale` and optional `offset` (one element per `block` of the weight
+`[N, K]`), and the `act` quant of the activation it multiplies (its scale
+computed, or stored at a `suffix`). An element is a number format
+(`e<E>m<M>` / `ue<E>m<M>` floats, `u<N>` / `i<N>` integers) or `checkpoint`,
+the dtype the checkpoint stores; a block side is a count or an axis name
+(`M`, `N`, `K`). `{param}` substitutes a parameter.
 
 Per-arch `<arch>/quantizations.json` lists the presets the arch's configs
 compile under:
@@ -29,14 +54,15 @@ Model and quant are orthogonal: a model config carries no quantization of
 its own, and a build names both (`model/gpt-oss-20b,quant/mlx-optiq-4bit`).
 When a specific HF repo for a `<size>, <preset>` combo diverges from the
 dense base, or completes the preset with a map of its own (an OptiQ
-checkpoint's per-module widths), drop a
+checkpoint's per-module widths, as `scheme.modules`), drop a
 `<arch>/<size>-<preset>.overrides.json` alongside the dense base. Its
 top-level fields deep-merge last, after the preset. A preset whose recipe
 only such a map completes lists its `configs`.
 
-Adding a new quant method: drop a new `<preset>.json` here + one
-entry in each applicable arch's `quantizations.json`. No per-variant
-full-config copies needed.
+Adding a new quant method: drop a new `<preset>.json` here (and its storage
+in `schemes.json` when no storage there states its tensors) + one entry in
+each applicable arch's `quantizations.json`. No per-variant full-config
+copies needed.
 
 Today's presets:
 - `fp8-dynamic-per-tensor`, `fp8-static-per-tensor` — FP8 weights with one
@@ -48,7 +74,7 @@ Today's presets:
   width (`-qembed`: the embedding quantized too).
 - `mlx-affine-b<2|3>-g64-attn4-router8-qembed` — gpt-oss's "proper"
   low-bit recipes: experts at the 2/3-bit default, attention/embed/
-  lm_head widened to 4 and the router to 8 via `bits_overrides` (the
+  lm_head widened to 4 and the router to 8 via `overrides` (the
   first presets whose overrides sit BELOW and ABOVE the default at
   once; override width may be any of 2/3/4/8).
 - `mlx-optiq-4bit` — OptiQ's 4-bit recipe for gpt-oss-20b: MXFP4 experts

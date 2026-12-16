@@ -43,7 +43,7 @@ pub enum FufInput {
     /// unrolled integer (the former loop variable).
     ///
     /// `storage` is the bits-on-disk format resolved at macro time
-    /// from the model's `quantization_config` (see
+    /// from the model's scheme (see
     /// [`crate::quantization::storage_format_for_weight`] for the
     /// full resolver rules). `fuf::unroll` always emits `Dense`; the
     /// per-model [`Fuf::annotate_storage_formats`] pass overwrites

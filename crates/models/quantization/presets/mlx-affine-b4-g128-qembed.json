@@ -1,7 +1,14 @@
 {
   "quantization_config": {
     "bits": 4,
-    "group_size": 128,
-    "quant_embed": true
+    "group_size": 128
+  },
+  "scheme": {
+    "default": {
+      "storage": "mlx-affine",
+      "bits": 4,
+      "group_size": 128
+    },
+    "embedding": true
   }
 }

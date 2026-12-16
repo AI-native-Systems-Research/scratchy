@@ -225,7 +225,7 @@ impl MetalAffineQuantOps for AffineQuantLinear {
     /// and optional `<prefix>.bias` (model dtype, `[N]`).
     ///
     /// `group_size` and `bits` come from the model's
-    /// `quantization_config` (parsed at compile time by the macro);
+    /// scheme (read at compile time by the macro);
     /// `in_features` / `out_features` are derived from the weight
     /// tensor's shape, then aligned against `expected_in_features` (K
     /// from the arch manifest) so a checkpoint quantized at different
@@ -406,7 +406,7 @@ impl MetalAffineEmbedOps for AffineQuantEmbedding {
     /// (`F16`, same shape).
     ///
     /// `group_size` and `bits` come from the model's
-    /// `quantization_config` (parsed at compile time by the macro);
+    /// scheme (read at compile time by the macro);
     /// `vocab_size` / `hidden_size` are derived from the weight
     /// tensor's shape.
     fn load(weights: &mut GpuWeights, prefix: &str, group_size: u32, bits: u32) -> Result<Self> {

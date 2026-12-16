@@ -196,7 +196,7 @@ impl Fp8BlockLinear {
 /// the codegen pick a single `weight_fn` Rust type for FP8 GEMM Impls
 /// — every claim of an FP8 Impl in a model's Weights struct holds an
 /// `Fp8AnyLinear`, regardless of whether that specific tile's
-/// `quantization_config` declared per-tensor / per-channel scales
+/// scheme declared per-tensor / per-channel scales
 /// (`Std`) or per-block scales (`Block`).
 ///
 /// `forward` matches both inner `forward`s' signature, so the
