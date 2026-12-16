@@ -247,7 +247,7 @@ fn carrier_models(
     let label = |p: &std::path::Path| p.file_stem().unwrap().to_str().unwrap().to_string();
     let own = model_configs(configs_dir.clone());
     if !own.is_empty() {
-        // Load-or-refuse: a config shipping a mixed-bit affine quantization
+        // Load-or-refuse: a config stating a per-module storage map
         // refuses under a backend that can't lower it (asserted by name inside
         // the helper) and is skipped; a loadable config always loads.
         return (own.into_iter())
@@ -773,8 +773,8 @@ fn bundle_header_fixtures() -> Vec<(
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         for config in fixture["configs"].as_array().unwrap() {
             let config = config.as_str().unwrap();
-            // Load-or-refuse: a fixture config shipping a mixed-bit affine
-            // quantization refuses under a backend that can't lower it (asserted
+            // Load-or-refuse: a fixture config stating a per-module
+            // storage map refuses under a backend that can't lower it (asserted
             // by name inside the helper) and is skipped; otherwise it loads.
             let loaded = match fixture["head"].as_bool().unwrap() {
                 // A head's config is its target's: `<head>/<target carrier>/<target stem>`.

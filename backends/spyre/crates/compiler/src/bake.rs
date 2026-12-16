@@ -7650,8 +7650,8 @@ mod tests {
             } else {
                 match variant_of(arch, stem, preset) {
                     Some(model) => model,
-                    // Load-or-refuse: a mixed-bit variant skips under a
-                    // backend that can't lower it.
+                    // Load-or-refuse: a variant of a per-module storage map
+                    // skips under a backend that can't lower it.
                     None => continue,
                 }
             };

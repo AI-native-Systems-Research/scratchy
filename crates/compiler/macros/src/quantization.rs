@@ -261,6 +261,31 @@ pub enum Act {
     },
 }
 
+/// How a storage packs a weight's codes, as its tensors show it on disk: a row of `K` codes of
+/// `code_bits` fills `K · code_bits / word_bits` words of its codes tensor, and its scale tensor
+/// holds one scale per run of `group` codes along the row. Both encode the same `K`, so a
+/// checkpoint's tensors agree with it exactly when
+/// `codes.last() · word_bits == scales.last() · group · code_bits`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PackedWidth {
+    /// Its codes tensor's suffix.
+    pub codes: String,
+    /// Its scale tensor's suffix.
+    pub scale: String,
+    pub code_bits: u32,
+    pub word_bits: u32,
+    pub group: u32,
+}
+
+/// A weight a variant reads packed, at its storage's [`PackedWidth`]: `stem` is its on-disk path
+/// (its tensors are `{stem}.{codes}`, `{stem}.{scale}`), its layer index `*` where every layer
+/// agrees on the width.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PackedRow {
+    pub stem: String,
+    pub width: PackedWidth,
+}
+
 /// A storage of `schemes.json` at the parameters a scheme gives it: the tensors a weight stored
 /// so holds. `w = decode(codes) (· scale[block]) (+ offset[block])`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -553,6 +578,26 @@ impl Storage {
         };
         (word != Number::Uint(bits) && offset.block == scale.block)
             .then_some((group, u32::from(bits)))
+    }
+
+    /// How it packs a weight's codes ([`PackedWidth`]), where it packs them into words, each run
+    /// of `group` along a row under one scale. `None` for codes that fill their words.
+    pub fn packed_width(&self) -> Option<PackedWidth> {
+        let Blocks::Stored(scale) = &self.scale else {
+            return None;
+        };
+        let ([Extent::Count(1), Extent::Count(group)], true) = (scale.block, self.packs_codes())
+        else {
+            return None;
+        };
+        let (code_bits, word_bits) = self.packing();
+        Some(PackedWidth {
+            codes: self.codes.suffix.clone(),
+            scale: scale.suffix.clone(),
+            code_bits,
+            word_bits,
+            group,
+        })
     }
 
     /// The suffix of its scale tensor, if it has one.
@@ -905,18 +950,6 @@ pub fn named_storage<'q>(
     (qc.overrides.iter())
         .find(|(suffix, _)| dotted_role.ends_with(suffix.as_str()))
         .map(|(_, storage)| storage)
-}
-
-/// The `(group_size, bits)` of a weight-role held at MLX-affine codes ([`role_storage_in`]) —
-/// a role no weight of its own carries (the Gemma4 router's load parameter, a lent head's
-/// vocabulary suffix). `None` for a role held otherwise.
-pub fn affine_role_widths(
-    program: &Program,
-    qc: &QuantizationConfig,
-    dotted_role: &str,
-    index: Option<UnrollIndex>,
-) -> Option<(u32, u32)> {
-    role_storage_in(program, qc, dotted_role, index)?.affine()
 }
 
 /// Each routed-expert projection's storage, in the bank's own form ([`moe_expert_storages`]).
@@ -1522,14 +1555,16 @@ mod tests {
         storages.projections().map(|p| p.map(|s| s.packing().0))
     }
 
-    /// [`affine_role_widths`]' bits.
-    fn affine_role_bits(
+    /// The code width of a role whose storage packs its codes ([`role_storage_in`]).
+    fn packed_role_bits(
         program: &Program,
         qc: &QuantizationConfig,
         role: &str,
         index: Option<UnrollIndex>,
     ) -> Option<u32> {
-        affine_role_widths(program, qc, role, index).map(|(_, bits)| bits)
+        (role_storage_in(program, qc, role, index))
+            .and_then(Storage::packed_width)
+            .map(|w| w.code_bits)
     }
 
     /// ONE resolver gives each routed-expert projection its own storage: the 4/2 split bundle of
@@ -1559,16 +1594,16 @@ mod tests {
     }
 
     /// A per-module map is authoritative: the router gate it does not list is DENSE, so no
-    /// affine width is claimed for it (the fingerprint would otherwise demand a packed gate the
+    /// packed width is claimed for it (the fingerprint would otherwise demand a packed gate the
     /// checkpoint does not have). The section default is no stand-in.
     #[test]
-    fn a_router_gate_the_per_module_map_leaves_dense_has_no_affine_width() {
+    fn a_router_gate_the_per_module_map_leaves_dense_has_no_packed_width() {
         let (qc, program) = (scheme_of(NEMOTRON_SUPER_OPTIQ_SLICE), nemotron_program());
-        let gate = |layer| affine_role_bits(&program, &qc, "moe.gate", Some(UnrollIndex(layer)));
+        let gate = |layer| packed_role_bits(&program, &qc, "moe.gate", Some(UnrollIndex(layer)));
         assert_eq!(gate(8), None);
         assert_eq!(gate(1), None);
         assert_eq!(
-            affine_role_bits(
+            packed_role_bits(
                 &program,
                 &qc,
                 "moe.shared_experts.up_proj",
@@ -1742,7 +1777,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                affine_role_bits(&program, &qc, "moe.gate", Some(UnrollIndex(layer))),
+                packed_role_bits(&program, &qc, "moe.gate", Some(UnrollIndex(layer))),
                 None,
                 "layer {layer}: the router gate is dense"
             );
@@ -1753,7 +1788,7 @@ mod tests {
                 "moe.fc2_latent_proj",
             ] {
                 assert_eq!(
-                    affine_role_bits(&program, &qc, role, Some(UnrollIndex(layer))),
+                    packed_role_bits(&program, &qc, role, Some(UnrollIndex(layer))),
                     Some(4),
                     "layer {layer} {role}"
                 );
@@ -1847,7 +1882,7 @@ mod tests {
                 "mlp.shared_expert_gate",
             ] {
                 assert_eq!(
-                    affine_role_bits(&program, &qc, role, Some(UnrollIndex(layer))),
+                    packed_role_bits(&program, &qc, role, Some(UnrollIndex(layer))),
                     Some(4),
                     "layer {layer} {role}"
                 );
@@ -1871,7 +1906,7 @@ mod tests {
             };
             for role in attn_roles {
                 assert_eq!(
-                    affine_role_bits(&program, &qc, role, Some(UnrollIndex(layer))),
+                    packed_role_bits(&program, &qc, role, Some(UnrollIndex(layer))),
                     Some(4),
                     "layer {layer} {role}"
                 );

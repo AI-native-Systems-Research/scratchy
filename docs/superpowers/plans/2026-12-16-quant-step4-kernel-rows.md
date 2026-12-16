@@ -70,6 +70,17 @@ storage rather than an "affine width":
 - `MixedBitAffine` becomes a mixed-storage refusal stated by facts;
 - `affine_role_widths` becomes the role's storage.
 
+Done. `Storage::packed_width` states a packed storage's codes and scale suffixes, its
+`code_bits`/`word_bits` and its group, for any storage that packs its codes under a `[1, group]`
+scale. The macro's `PackedRow`s (a stem and that width) replace the `(name, bits, group)`
+tuples, and the fingerprint emits `__PACKED_ROWS` of `scratchy_layers::weights::PackedRow`.
+`packed_widths_agree_in` holds each row to `codes.last() · word_bits == scales.last() · group ·
+code_bits` at the row's own suffixes, and no longer restates the affine bit set. MXFP4 banks are
+now listed too (gpt-oss's three expert banks). `ConfigError::MixedBitAffine` /
+`lowers_mixed_bit_affine` are `ModuleStorages` / `lowers_module_storages`. `affine_role_widths`
+is gone: Metal reads the lm_head's and the embedding's storage through
+`CodesFormat::Affine.instantiate`.
+
 **4d. The shared crates' leftover names.** The subtile's test rows (`AFFINE_B4_G64`), the
 handoff's and IR's doc words, and `typed::AffineCodes` are renamed by the facts they state.
 
@@ -80,5 +91,10 @@ family reads (packed codes, a gather, a matmul). Symbol strings stay the kernels
 
 **4f. Spyre's names.** The `matmul_fp8` emitters and their rows are renamed by facts (e4m3
 codes, a per-row scale). Spyre CI gates this slice.
+
+**4g. A target lowers a preset by its rows.** Metal's `lowers_preset` answers by the preset's
+name (`preset.starts_with("mlx-")`). A target lowers a preset when its rows compute every storage
+the preset states, so the trait takes the preset's storages, and Metal answers from its gemm and
+expert rows.
 
 Step 5, the proof point, follows on Spyre.

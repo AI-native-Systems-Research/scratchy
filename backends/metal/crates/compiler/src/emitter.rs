@@ -35,8 +35,9 @@ impl TargetEmitter for Metal {
         preset.starts_with("mlx-")
     }
 
-    /// Every affine kernel takes its own width and group, so a per-module override map lowers.
-    fn lowers_mixed_bit_affine(&self) -> bool {
+    /// Every packed-code kernel takes its own weight's width and group, so a per-module storage
+    /// map lowers.
+    fn lowers_module_storages(&self) -> bool {
         true
     }
 
