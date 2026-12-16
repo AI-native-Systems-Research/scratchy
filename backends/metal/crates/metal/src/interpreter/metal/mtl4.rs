@@ -110,6 +110,9 @@ pub struct KernelTimeHeap {
     /// Registration label ("heap 0", "heap 1", ...), so a print names which
     /// worker's — and so which model's — tape it is.
     label: String,
+    /// Whether a print also lists the window's dispatches in order, `|` where a barrier precedes
+    /// one (`SCRATCHY_METAL_KERNEL_TIME=order`, read once where the heap is built).
+    order: bool,
 }
 
 // Same ARC-handles story as `Mtl4Step` above.
@@ -123,7 +126,7 @@ impl KernelTimeHeap {
     /// the cap and wraps logically past it.
     const CAPACITY: usize = 4096;
 
-    pub fn new(device: &super::__re::Device, label: String) -> Self {
+    pub fn new(device: &super::__re::Device, label: String, order: bool) -> Self {
         use ::objc2_metal::MTL4CounterHeapType;
         let desc = ::objc2_metal::MTL4CounterHeapDescriptor::new();
         desc.setType(MTL4CounterHeapType::Timestamp);
@@ -143,6 +146,7 @@ impl KernelTimeHeap {
             tick_hz,
             entries: std::sync::Mutex::new(Vec::new()),
             label,
+            order,
         }
     }
 
@@ -249,8 +253,8 @@ impl KernelTimeHeap {
         // Per (kernel, grid@threadgroup) aggregates, for the occupancy question: (count, ticks).
         let mut shapes: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
         // The window's dispatches in order, `|` where a barrier precedes one
-        // (`SCRATCHY_METAL_KERNEL_TIME=order`): which run between the same barriers.
-        let order = std::env::var_os("SCRATCHY_METAL_KERNEL_TIME").is_some_and(|v| v == "order");
+        // ([`Self::order`]): which run between the same barriers.
+        let order = self.order;
         let mut sequence = String::new();
         {
             let entries = self.entries.lock().expect("kernel-time entries mutex");
@@ -344,10 +348,11 @@ pub fn kernel_time_cursors() -> Vec<(std::sync::Arc<KernelTimeHeap>, u64)> {
 /// order — the label names which worker's (so which model's) tape a print is.
 pub fn new_registered_kernel_time_heap(
     device: &super::__re::Device,
+    order: bool,
 ) -> std::sync::Arc<KernelTimeHeap> {
     let mut heaps = heaps().lock().expect("kernel-time heaps mutex");
     let label = format!("heap {}", heaps.len());
-    let heap = std::sync::Arc::new(KernelTimeHeap::new(device, label));
+    let heap = std::sync::Arc::new(KernelTimeHeap::new(device, label, order));
     heaps.push(heap.clone());
     heap
 }

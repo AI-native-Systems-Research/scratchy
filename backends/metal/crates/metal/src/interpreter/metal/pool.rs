@@ -395,6 +395,31 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     hosting: HostArena,
     /// What the pool is to the arena it runs in ([`Self::role`]).
     role: ArenaRole,
+    /// Which diagnostic printouts its forwards make, read once when the pool is built.
+    diagnostics: PoolDiagnostics,
+}
+
+/// The diagnostic printouts a pool's forwards make, read from the environment once, when the pool
+/// is built ([`MetalWorkerPool::new`]): a step reads these, never the environment.
+#[derive(Clone, Copy)]
+struct PoolDiagnostics {
+    /// `SCRATCHY_METAL_TRACE`: each forward's dispatch count and timings, and its runtime inputs.
+    trace: bool,
+    /// `VLLM_DUMP_ARENA`: each arena slot's non-zero byte count after a forward.
+    dump_arena: bool,
+    /// `VLLM_DUMP_ARENA_BF16`: each arena slot's first 16 values, as bf16, after a forward.
+    dump_arena_bf16: bool,
+}
+
+impl PoolDiagnostics {
+    fn from_env() -> Self {
+        let set = |name: &str| std::env::var_os(name).is_some();
+        Self {
+            trace: set("SCRATCHY_METAL_TRACE"),
+            dump_arena: set("VLLM_DUMP_ARENA"),
+            dump_arena_bf16: set("VLLM_DUMP_ARENA_BF16"),
+        }
+    }
 }
 
 /// Pool-owned MTL4 surface. The command buffer is re-created per forward
@@ -820,6 +845,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             cv: Condvar::new(),
             hosting: HostArena::default(),
             role: share.role(),
+            diagnostics: PoolDiagnostics::from_env(),
         };
         let first = pool.spawn_worker(&share, &ranks)?;
         pool.hosting = HostArena {
@@ -1164,7 +1190,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             }
             return Ok(());
         }
-        let trace = std::env::var_os("SCRATCHY_METAL_TRACE").is_some();
         let encode = |enc: &::objc2::runtime::ProtocolObject<
             dyn ::objc2_metal::MTL4ComputeCommandEncoder,
         >| {
@@ -1185,7 +1210,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             return Ok(());
         }
         let ((), took) = self.submit(Some(writes), encode)?;
-        if trace {
+        if self.diagnostics.trace {
             let dispatches = worker.count_dispatches(bucket);
             let (m, num_tokens) = (bucket.row().bucket_m, bucket.tokens());
             eprintln!(
@@ -1398,17 +1423,16 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         ) -> Result<R, ForwardError>,
     {
         self.ensure_mtl4();
-        let trace = std::env::var_os("SCRATCHY_METAL_TRACE").is_some();
         self.attach_residency();
 
         let guard = self.checkout()?;
-        let writes = begin_step(&guard, inputs, self.block_table_stride)?;
+        let writes = begin_step(&guard, inputs, self.block_table_stride, &self.diagnostics)?;
 
         // Caller's body encodes the entire chain onto the encoder.
         let (body_result, took) = self.submit(Some(&writes), |enc| {
             body(&guard.worker, &guard.runtime, enc)
         })?;
-        if trace {
+        if self.diagnostics.trace {
             eprintln!("[chain encoder mtl4] {took}");
         }
         Ok(body_result)
@@ -1471,7 +1495,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         self.attach_residency();
 
         let guard = self.checkout()?;
-        let writes = begin_step(&guard, inputs, self.block_table_stride)?;
+        let writes = begin_step(&guard, inputs, self.block_table_stride, &self.diagnostics)?;
         // An lm_head play's input: the final hidden states it scores, in the bucket's backbone
         // slot (kept allocated in full and shared, as the host reads it by pointer), before any of
         // its commands is encoded.
@@ -1518,7 +1542,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
 
         // DIAGNOSTIC: dump non-zero counts for each arena slot. Tells
         // us where in the chain values transition from real to zero.
-        if std::env::var_os("VLLM_DUMP_ARENA").is_some() {
+        if self.diagnostics.dump_arena {
             for (slot, buf) in guard.worker.arena.iter().enumerate() {
                 let len_bytes = buf.length();
                 let ptr = crate::sparse_arena::host_ptr(buf);
@@ -1541,7 +1565,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         // DIAGNOSTIC: dump first/last 4 bf16 values of every arena
         // slot. Used to bisect where forward N's outputs diverge from
         // forward N+1's across runs. Reads bytes directly as bf16.
-        if std::env::var_os("VLLM_DUMP_ARENA_BF16").is_some() {
+        if self.diagnostics.dump_arena_bf16 {
             fn bf16_bits_to_f32(bits: u16) -> f32 {
                 f32::from_bits((bits as u32) << 16)
             }
@@ -1838,7 +1862,12 @@ impl<W: CanonicalParams + BakedBuckets> Onto<'_, W> {
             !self.guard.worker.bucket_has_avg_pool_2d(&bucket),
             "a serialized forward runs in command buffers of its own"
         );
-        let writes = begin_step(&self.guard, inputs, pool.block_table_stride)?;
+        let writes = begin_step(
+            &self.guard,
+            inputs,
+            pool.block_table_stride,
+            &pool.diagnostics,
+        )?;
         let pooled = &mut *self.guard;
         let staging = &mut pooled.staging[self.slot];
         let (at, replaced) = pool.stage(&mut staging.buffer, self.staged, &writes.staged);
@@ -1868,7 +1897,7 @@ impl<W: CanonicalParams + BakedBuckets> Onto<'_, W> {
                 enc,
             )
             .map_err(ForwardError::Worker)?;
-        if std::env::var_os("SCRATCHY_METAL_TRACE").is_some() {
+        if pool.diagnostics.trace {
             let dispatches = pooled.worker.count_dispatches(&bucket);
             eprintln!(
                 "[forward-onto bucket_m={} num_tokens={} mtl4 dispatches={dispatches}]",
@@ -1962,11 +1991,18 @@ fn begin_step<W: CanonicalParams>(
     worker: &PooledWorker<W>,
     inputs: &ForwardInputs<'_>,
     block_table_stride: MaxBlocksPerSeq,
+    diagnostics: &PoolDiagnostics,
 ) -> Result<InputWrites, ForwardError> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut writes = InputWrites::default();
     let runtime = &worker.runtime;
-    write_runtime_inputs(runtime, inputs, block_table_stride, &mut writes)?;
+    write_runtime_inputs(
+        runtime,
+        inputs,
+        block_table_stride,
+        diagnostics,
+        &mut writes,
+    )?;
     if let Some(draft) = inputs.draft {
         write_draft_inputs(runtime, draft, &mut writes)?;
     }
@@ -2186,6 +2222,7 @@ fn write_runtime_inputs(
     runtime: &RuntimeBindings,
     inputs: &ForwardInputs<'_>,
     block_table_stride: MaxBlocksPerSeq,
+    diagnostics: &PoolDiagnostics,
     writes: &mut InputWrites,
 ) -> Result<(), ForwardError> {
     // `src` at the head of runtime input `buffer`, every byte past it `padding`
@@ -2254,7 +2291,7 @@ fn write_runtime_inputs(
         bytes_of(spans),
         Padding::Zero,
     )?;
-    if std::env::var("SCRATCHY_METAL_TRACE").is_ok() {
+    if diagnostics.trace {
         if let Some(s) = inputs.block_tables.first() {
             eprintln!(
                 "[runtime] block_table[0][0..min(8,len)] = {:?} (len={})",
@@ -3304,7 +3341,8 @@ mod tests {
                 backbone_rows: None,
             };
             let before = input_ids();
-            let writes = begin_step(&guard, &inputs, pool.block_table_stride).expect("inputs fit");
+            let writes = begin_step(&guard, &inputs, pool.block_table_stride, &pool.diagnostics)
+                .expect("inputs fit");
             assert_eq!(
                 input_ids(),
                 before,
@@ -3385,7 +3423,8 @@ mod tests {
             reads: ForwardReads::Outputs,
             backbone_rows: None,
         };
-        let writes = begin_step(&guard, &inputs, pool.block_table_stride).expect("inputs fit");
+        let writes = begin_step(&guard, &inputs, pool.block_table_stride, &pool.diagnostics)
+            .expect("inputs fit");
         let ((), committed) = pool.commit(Some(&writes), |_| Ok(())).expect("commits");
         committed.in_flight.wait().expect("runs");
         assert_eq!(
@@ -3443,7 +3482,8 @@ mod tests {
             reads: ForwardReads::Outputs,
             backbone_rows: None,
         };
-        let writes = begin_step(&guard, &inputs, pool.block_table_stride).expect("inputs fit");
+        let writes = begin_step(&guard, &inputs, pool.block_table_stride, &pool.diagnostics)
+            .expect("inputs fit");
         let reached: Vec<&Buffer> = (writes.ops.iter())
             .flat_map(|op| match op {
                 InputWrite::Staged { to, .. } | InputWrite::Fill { to, .. } => vec![to],

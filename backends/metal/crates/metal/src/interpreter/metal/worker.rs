@@ -1118,11 +1118,9 @@ impl<W: CanonicalParams> MetalWorker<W> {
             gdn_plain_rows: std::sync::atomic::AtomicBool::new(true),
             draft_cycle: std::sync::atomic::AtomicBool::new(false),
             lane_rows: std::sync::atomic::AtomicBool::new(true),
-            kernel_time_heap: if std::env::var_os("SCRATCHY_METAL_KERNEL_TIME").is_some() {
-                Some(super::mtl4::new_registered_kernel_time_heap(&device))
-            } else {
-                None
-            },
+            // `SCRATCHY_METAL_KERNEL_TIME=order` also prints each window's dispatches in order.
+            kernel_time_heap: std::env::var_os("SCRATCHY_METAL_KERNEL_TIME")
+                .map(|v| super::mtl4::new_registered_kernel_time_heap(&device, v == "order")),
             _marker: std::marker::PhantomData,
         })
     }
