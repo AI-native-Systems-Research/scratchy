@@ -313,33 +313,26 @@ fn emit_weight_bindings(
                     ));
                 }
             },
-            (WeightKind::GemmaSwitchGlu, false) => match bundle_tensor {
-                Some(BundleTensor::ExpertGateW) => {
-                    quote! { ::scratchy_target_spyre::wiring::switch_glu_gate_w(&#expr) }
-                }
-                Some(BundleTensor::ExpertGateS) => {
-                    quote! { ::scratchy_target_spyre::wiring::switch_glu_gate_s(&#expr) }
-                }
-                Some(BundleTensor::ExpertUpW) => {
-                    quote! { ::scratchy_target_spyre::wiring::switch_glu_up_w(&#expr) }
-                }
-                Some(BundleTensor::ExpertUpS) => {
-                    quote! { ::scratchy_target_spyre::wiring::switch_glu_up_s(&#expr) }
-                }
-                Some(BundleTensor::ExpertDownW) => {
-                    quote! { ::scratchy_target_spyre::wiring::switch_glu_down_w(&#expr) }
-                }
-                Some(BundleTensor::ExpertDownS) => {
-                    quote! { ::scratchy_target_spyre::wiring::switch_glu_down_s(&#expr) }
-                }
-                other => {
-                    return Err(format!(
-                        "weight_bindings: SwitchGluExperts field `{name}` binds bundle tensor \
-                         {other:?}, which is not an expert tensor — the source and the field \
-                         kind disagree"
-                    ));
-                }
-            },
+            // An expert bundle's tensor: its projection's bank, at the role `bundle_tensor`
+            // names (the bank's codes or its scale), staged as its experts' rows.
+            (WeightKind::GemmaSwitchGlu, false) => {
+                let (bank, role) = match bundle_tensor {
+                    Some(BundleTensor::ExpertGateW) => (quote!(gate), quote!(codes)),
+                    Some(BundleTensor::ExpertGateS) => (quote!(gate), quote!(scale)),
+                    Some(BundleTensor::ExpertUpW) => (quote!(up), quote!(codes)),
+                    Some(BundleTensor::ExpertUpS) => (quote!(up), quote!(scale)),
+                    Some(BundleTensor::ExpertDownW) => (quote!(down), quote!(codes)),
+                    Some(BundleTensor::ExpertDownS) => (quote!(down), quote!(scale)),
+                    other => {
+                        return Err(format!(
+                            "weight_bindings: expert bundle field `{name}` binds bundle tensor \
+                             {other:?}, which is not an expert tensor — the source and the \
+                             field kind disagree"
+                        ));
+                    }
+                };
+                quote! { ::scratchy_target_spyre::wiring::bank_rows(#expr.#bank.#role) }
+            }
             (other, _) => {
                 return Err(format!(
                     "weight_bindings: no staged-tensor accessor for weight kind {other:?} (field \

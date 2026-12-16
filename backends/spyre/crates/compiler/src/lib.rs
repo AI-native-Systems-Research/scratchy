@@ -109,7 +109,7 @@ impl TargetEmitter for Spyre {
                 use crate::__gpu::layers_moe::{
                     DeepSeekV2MoEOps as _, DeepSeekV2Fp8BlockMoEOps as _,
                     FusedMoEOps as _, SharedFusedMoEOps as _,
-                    Gemma4RouterOps as _, SwitchGluExpertsOps as _,
+                    Gemma4RouterOps as _,
                 };
                 use crate::__gpu::rotary::CudaRotaryExt as _;
                 #packed_splits_prelude

@@ -4,6 +4,7 @@
     "activation_scheme": "static"
   },
   "scheme": {
+    "experts": "per_expert",
     "default": {
       "storage": "fp8-per-tensor-static"
     },

@@ -1,4 +1,7 @@
 {
+  "dense": {
+    "codes": { "suffix": "weight", "elem": "act" }
+  },
   "mlx-affine": {
     "params": { "bits": [2, 3, 4, 8], "group_size": [32, 64, 128] },
     "codes": { "suffix": "weight", "elem": "u{bits}", "word": "u32" },

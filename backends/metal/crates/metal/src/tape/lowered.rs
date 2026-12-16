@@ -1019,8 +1019,8 @@ pub enum SourceRef<'w> {
     SharedFusedMoe(&'w scratchy_layers::layers_moe::SharedFusedMoELayer),
     /// Gemma-4 router (dense gate, per-expert scale, norm gain).
     GemmaRouter(&'w scratchy_layers::layers_moe::GemmaRouterLayer),
-    /// Gemma-4 SwitchGLU experts (router-less).
-    GemmaSwitchGlu(&'w scratchy_layers::layers_moe::SwitchGluExpertsLayer),
+    /// An expert bundle whose banks are held at their storage: each projection's tensors by role.
+    Bundle(&'w dyn scratchy_tensors::stored::Bundle),
     /// gpt-oss MoE (biased router + SwiGLU-OAI experts with per-expert
     /// linear biases).
     GptOssMoe(&'w scratchy_layers::layers_moe::GptOssMoELayer),
@@ -1037,7 +1037,7 @@ pub fn codes_tensor(kind: &scratchy_subtile::handoff::WeightKind, which: WeightT
     use WeightTensor as T;
     use scratchy_subtile::handoff::WeightKind as K;
     match kind {
-        K::FusedMoe | K::SharedFusedMoe | K::GemmaSwitchGlu | K::GptOssMoe => matches!(
+        K::FusedMoe | K::SharedFusedMoe | K::GptOssMoe => matches!(
             which,
             T::MoeExpertGateW
                 | T::MoeExpertUpW
@@ -1057,9 +1057,13 @@ impl SourceRef<'_> {
         use scratchy_subtile::handoff::WeightKind as K;
         match self {
             Self::Stored(s) => which == WeightTensor::Weight && s.packed_codes(),
+            Self::Bundle(b) => matches!(
+                bank_role(which),
+                Some((proj, scratchy_tensors::stored::Role::Codes))
+                    if b.bank(proj).is_some_and(|bank| bank.packed_codes())
+            ),
             Self::FusedMoe(_) => codes_tensor(&K::FusedMoe, which),
             Self::SharedFusedMoe(_) => codes_tensor(&K::SharedFusedMoe, which),
-            Self::GemmaSwitchGlu(_) => codes_tensor(&K::GemmaSwitchGlu, which),
             Self::GptOssMoe(_) => codes_tensor(&K::GptOssMoe, which),
             _ => false,
         }
@@ -1107,15 +1111,10 @@ impl SourceRef<'_> {
             (Self::GemmaRouter(r), T::GemmaRouterGate) => Some(r.gate),
             (Self::GemmaRouter(r), T::GemmaPerExpertScale) => Some(r.per_expert_scale),
             (Self::GemmaRouter(r), T::GemmaRouterScale) => Some(r.scale),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertGateW) => Some(e.expert_gate_w),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertGateS) => Some(e.expert_gate_scales),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertGateB) => Some(e.expert_gate_biases),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertUpW) => Some(e.expert_up_w),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertUpS) => Some(e.expert_up_scales),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertUpB) => Some(e.expert_up_biases),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertDownW) => Some(e.expert_down_w),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertDownS) => Some(e.expert_down_scales),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertDownB) => Some(e.expert_down_biases),
+            (Self::Bundle(b), _) => {
+                let (proj, role) = bank_role(which)?;
+                b.bank(proj)?.tensor(role)
+            }
             (Self::FusedMoe(F::Affine(a)), _) => routed(a),
             (Self::GptOssMoe(g), _) => match which {
                 T::MoeRouterGate => Some(g.router_gate),
@@ -1147,6 +1146,41 @@ impl SourceRef<'_> {
             _ => None,
         }
     }
+}
+
+/// The expert bank and role each expert tensor binding reads of a [`SourceRef::Bundle`]: the one
+/// table of which projection's codes, scale and offset each is.
+const BANK_ROLES: [(
+    WeightTensor,
+    scratchy_tensors::bundle_roles::BundleRole,
+    scratchy_tensors::stored::Role,
+); 9] = {
+    use WeightTensor as T;
+    use scratchy_tensors::bundle_roles::BundleRole as P;
+    use scratchy_tensors::stored::Role as R;
+    [
+        (T::MoeExpertGateW, P::Gate, R::Codes),
+        (T::MoeExpertGateS, P::Gate, R::Scale),
+        (T::MoeExpertGateB, P::Gate, R::Offset),
+        (T::MoeExpertUpW, P::Up, R::Codes),
+        (T::MoeExpertUpS, P::Up, R::Scale),
+        (T::MoeExpertUpB, P::Up, R::Offset),
+        (T::MoeExpertDownW, P::Down, R::Codes),
+        (T::MoeExpertDownS, P::Down, R::Scale),
+        (T::MoeExpertDownB, P::Down, R::Offset),
+    ]
+};
+
+/// The expert bank and role `which` reads ([`BANK_ROLES`]); `None` for a tensor of no bank.
+fn bank_role(
+    which: WeightTensor,
+) -> Option<(
+    scratchy_tensors::bundle_roles::BundleRole,
+    scratchy_tensors::stored::Role,
+)> {
+    (BANK_ROLES.iter())
+        .find(|(t, ..)| *t == which)
+        .map(|&(_, proj, role)| (proj, role))
 }
 
 /// A model's tensors by source index — implemented per model by the `#[forward]` macro from
@@ -1184,7 +1218,7 @@ pub enum WeightTensor {
     // ── MoE bundle tensors ──────────────────────────────────────────
     //
     // Valid only against the `SourceRef::{FusedMoe, SharedFusedMoe}` bundles (the expert slabs
-    // also against `GemmaSwitchGlu`). Each names a concrete tensor; the worker reads its
+    // also against an expert `Bundle`). Each names a concrete tensor; the worker reads its
     // arena-backed pointer and stamps it onto the encoder.
     /// `[num_experts, hidden_size]` dense router gate weight (BF16 /
     /// F16 — not quantized). Output of `Gemm(x, router_gate)` produces

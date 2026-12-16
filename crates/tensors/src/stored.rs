@@ -33,3 +33,10 @@ pub trait Stored {
     /// Whether its codes are packed several to a word.
     fn packed_codes(&self) -> bool;
 }
+
+/// A weight bundle whose projections are each a bank of experts held at a storage: a projection's
+/// every expert stacked `[E, N, K']`, one tensor per role its storage states.
+pub trait Bundle {
+    /// Its projection at `role`; `None` for a role it holds no bank at.
+    fn bank(&self, role: crate::bundle_roles::BundleRole) -> Option<&dyn Stored>;
+}

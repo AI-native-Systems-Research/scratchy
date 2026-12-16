@@ -20,6 +20,8 @@ use anyhow::{Context, Result, bail};
 
 use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
 
+use crate::stored::Elem;
+
 // ---------------------------------------------------------------------------
 // DType conversion
 // ---------------------------------------------------------------------------
@@ -1977,6 +1979,132 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         crate::load_time::record_to_vec(size_bytes, to_vec_timer);
         Ok((data, cpu_ref.shape, dtype))
     }
+
+    /// `name` removed from the store, stored as `elem` states (its bytes as stored, or cast to
+    /// the activation dtype), `[shape]` at the dtype `elem` states, else at `first`'s (where
+    /// either is): the data→type door of a tensor copied into a stored weight's, checked before
+    /// any byte is read.
+    fn remove_part(
+        &mut self,
+        name: &str,
+        elem: Elem,
+        shape: &[usize],
+        first: Option<DType>,
+    ) -> Result<Part> {
+        use crate::stored::StoredError;
+        let cpu_ref = (self.tensors.remove(name))
+            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
+        let (ptr, bytes, stored) = match elem {
+            Elem::Act => self.maybe_cast_cpu(&cpu_ref),
+            Elem::Stated(_) | Elem::Checkpoint => {
+                (cpu_ref.data().as_ptr(), cpu_ref.size_bytes, cpu_ref.dtype)
+            }
+        };
+        if let Some(stated) = elem.dtype(self.rmsnorm_scale_dtype()).or(first)
+            && stored != stated
+        {
+            let tensor = name.to_string();
+            return Err(StoredError::Dtype {
+                tensor,
+                stored,
+                stated,
+            }
+            .into());
+        }
+        if cpu_ref.shape != shape {
+            let (tensor, stored, stated) = (name.to_string(), cpu_ref.shape, shape.to_vec());
+            return Err(StoredError::Shape {
+                tensor,
+                stored,
+                stated,
+            }
+            .into());
+        }
+        Ok(match std::ptr::eq(ptr, cpu_ref.data().as_ptr()) {
+            true => Part::Stored(cpu_ref),
+            // SAFETY: a cast's bytes are the cast scratch's, which the next take overwrites:
+            // copied out now.
+            false => Part::Cast(
+                unsafe { std::slice::from_raw_parts(ptr, bytes) }.to_vec(),
+                stored,
+            ),
+        })
+    }
+
+    /// The `N` tensors `names`, each `[rows, cols]` stored as `elem` states (all at one dtype),
+    /// removed from the store as one `[N, rows, cols]` device tensor: each copied, in parallel,
+    /// into its own slab of one allocation.
+    pub fn take_stacked<const N: usize>(
+        &mut self,
+        names: &[String; N],
+        [rows, cols]: [usize; 2],
+        elem: Elem,
+    ) -> Result<GpuTensor> {
+        use rayon::prelude::*;
+        const { assert!(N > 0, "a stack holds one tensor or more") };
+        let mut parts: Vec<Part> = Vec::with_capacity(N);
+        for name in names {
+            let first = parts.first().map(Part::dtype);
+            parts.push(self.remove_part(name, elem, &[rows, cols], first)?);
+        }
+        let (dtype, slab) = (parts[0].dtype(), parts[0].bytes().len());
+        self.alloc_packed_with(&[N, rows, cols], dtype, |dst| {
+            (dst.par_chunks_exact_mut(slab).zip(&parts))
+                .for_each(|(d, p)| d.copy_from_slice(p.bytes()));
+            Ok(())
+        })
+    }
+
+    /// The tensor `name`, `[blocks, P·rows, cols]` stored as `elem` states, removed from the
+    /// store as `P` device tensors `[blocks, rows, cols]`: the `p`-th of each block's `P` parts
+    /// of its rows in the `p`-th, copied per block in parallel.
+    pub fn take_split<const P: usize>(
+        &mut self,
+        name: &str,
+        [blocks, rows, cols]: [usize; 3],
+        elem: Elem,
+    ) -> Result<[GpuTensor; P]> {
+        use rayon::prelude::*;
+        const { assert!(P > 0, "a split holds one part or more") };
+        let part = self.remove_part(name, elem, &[blocks, P * rows, cols], None)?;
+        let (src, dtype) = (part.bytes(), part.dtype());
+        let block = src.len() / blocks;
+        let slice = block / P;
+        let mut out = [GpuTensor::null(dtype); P];
+        for (p, t) in out.iter_mut().enumerate() {
+            *t = self.alloc_packed_with(&[blocks, rows, cols], dtype, |dst| {
+                (dst.par_chunks_exact_mut(slice)
+                    .zip(src.par_chunks_exact(block)))
+                .for_each(|(d, x)| d.copy_from_slice(&x[p * slice..(p + 1) * slice]));
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+}
+
+/// A tensor removed from the store for a copy.
+enum Part {
+    /// Its bytes as stored (the store's mapping, kept alive).
+    Stored(CpuTensorRef),
+    /// Its bytes cast, at their dtype.
+    Cast(Vec<u8>, DType),
+}
+
+impl Part {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Stored(t) => t.data(),
+            Self::Cast(bytes, _) => bytes,
+        }
+    }
+
+    fn dtype(&self) -> DType {
+        match self {
+            Self::Stored(t) => t.dtype,
+            Self::Cast(_, dtype) => *dtype,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2518,8 +2646,110 @@ mod affine_width_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Host memory, as a unified-memory device's.
+    #[derive(Default)]
+    pub(crate) struct HostAllocator(Vec<Box<[u8]>>);
+
+    pub(crate) struct HostMem(*mut u8);
+
+    // SAFETY: a test's host pointer, read on the thread that wrote it.
+    unsafe impl Send for HostMem {}
+    unsafe impl Sync for HostMem {}
+
+    impl scratchy_tensors::device_allocator::PoolMemory for HostMem {
+        fn ptr(&self) -> *mut u8 {
+            self.0
+        }
+    }
+
+    impl DeviceAllocator for HostAllocator {
+        unsafe fn alloc_and_copy_host(&mut self, src: *const u8, bytes: usize) -> Result<*mut u8> {
+            // SAFETY: the caller's `bytes` host bytes at `src`.
+            let mut buf: Box<[u8]> = unsafe { std::slice::from_raw_parts(src, bytes) }.into();
+            let ptr = buf.as_mut_ptr();
+            self.0.push(buf);
+            Ok(ptr)
+        }
+
+        unsafe fn alloc_host_writable(&mut self, bytes: usize) -> Result<Option<*mut u8>> {
+            let mut buf = vec![0u8; bytes].into_boxed_slice();
+            let ptr = buf.as_mut_ptr();
+            self.0.push(buf);
+            Ok(Some(ptr))
+        }
+
+        type Stream = ();
+        type Mem = HostMem;
+
+        fn stream(&self) {}
+    }
+
+    /// A store of `tensors`, each `(name, shape, dtype, bytes)`.
+    pub(crate) fn store(tensors: &[(&str, &[usize], DType, Vec<u8>)]) -> GpuWeights<HostAllocator> {
+        let mut gw = GpuWeights::empty(HostAllocator::default());
+        for (name, shape, dtype, bytes) in tensors {
+            gw.tensors.insert(
+                name.to_string(),
+                CpuTensorRef {
+                    mmap: None,
+                    data_offset: 0,
+                    size_bytes: bytes.len(),
+                    shape: shape.to_vec(),
+                    dtype: *dtype,
+                    owned: Some(Arc::new(bytes.clone())),
+                },
+            );
+        }
+        gw
+    }
+
+    /// A device tensor's bytes, from host memory.
+    pub(crate) fn bytes(t: GpuTensor) -> Vec<u8> {
+        // SAFETY: a host allocation of the tensor's size.
+        unsafe { std::slice::from_raw_parts(t.raw_ptr(), t.size_bytes()) }.to_vec()
+    }
+
+    /// A stack is each part's bytes in order, under `[parts, …]`; parts that disagree in shape
+    /// are refused before a byte is copied.
+    #[test]
+    fn a_stack_is_its_parts_in_order() {
+        let names = ["e.0".to_string(), "e.1".to_string()];
+        let mut gw = store(&[
+            ("e.0", &[2, 2], DType::U8, vec![0, 1, 2, 3]),
+            ("e.1", &[2, 2], DType::U8, vec![4, 5, 6, 7]),
+        ]);
+        let t = gw
+            .take_stacked(&names, [2, 2], Elem::Checkpoint)
+            .expect("stacks");
+        assert_eq!(t.shape(), [2, 2, 2]);
+        assert_eq!(bytes(t), (0u8..8).collect::<Vec<_>>());
+        let mut gw = store(&[
+            ("e.0", &[2, 2], DType::U8, vec![0; 4]),
+            ("e.1", &[1, 4], DType::U8, vec![0; 4]),
+        ]);
+        assert!(gw.take_stacked(&names, [2, 2], Elem::Checkpoint).is_err());
+    }
+
+    /// A split takes the `p`-th part of every block's rows into the `p`-th tensor.
+    #[test]
+    fn a_split_takes_each_blocks_parts_apart() {
+        // Two blocks of four rows of one byte: block 0 is 0..4, block 1 is 4..8.
+        let mut gw = store(&[("f", &[2, 4, 1], DType::U8, (0u8..8).collect())]);
+        let [a, b] = gw
+            .take_split::<2>("f", [2, 2, 1], Elem::Checkpoint)
+            .expect("splits");
+        assert_eq!(a.shape(), [2, 2, 1]);
+        assert_eq!(bytes(a), [0, 1, 4, 5]);
+        assert_eq!(bytes(b), [2, 3, 6, 7]);
+        let mut gw = store(&[("f", &[2, 3, 1], DType::U8, vec![0; 6])]);
+        assert!(
+            gw.take_split::<2>("f", [2, 2, 1], Elem::Checkpoint)
+                .is_err()
+        );
+    }
 
     /// A tensor's leading rows are its leading bytes, under its own shape; asking for more rows
     /// than it has is an error.
