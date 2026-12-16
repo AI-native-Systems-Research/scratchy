@@ -13,7 +13,7 @@ use quote::{format_ident, quote};
 use scratchy_tensors::bundle_roles::{BundleKind, BundleRole};
 
 use crate::quantization::{
-    Act, ActScale, Axis, Blocked, Blocks, CodesElem, Extent, Number, ScaleElem, Storage,
+    Act, ActScale, Axis, Blocked, Blocks, CodesElem, Extent, Number, PackedRow, ScaleElem, Storage,
 };
 
 /// Where a stored weight's tensors come from.
@@ -622,21 +622,21 @@ impl BundleLoad {
         })
     }
 
-    /// The MLX-affine rows `(path, bits, group)` of its weights a checkpoint names whole: each it
-    /// dequantizes at load, and each bank the checkpoint holds pre-stacked (a bank held per expert
-    /// is named per expert).
-    pub fn affine_rows(&self) -> Vec<(String, u32, u32)> {
+    /// The rows of its weights a checkpoint names whole that it reads packed
+    /// ([`Storage::packed_width`]): each role it dequantizes at load, and each bank the checkpoint
+    /// holds pre-stacked (a bank held per expert is named per expert).
+    pub fn packed_rows(&self) -> Vec<PackedRow> {
         (self.roles.iter())
             .filter_map(|r| {
-                let (name, storage) = match r {
+                let (stem, storage) = match r {
                     RoleLoad::Dense { path, storage, .. } => (path.clone(), storage),
                     RoleLoad::Bank(b) if matches!(b.layout, BankLayout::Stacked) => {
                         (format!("{}.{}", b.stem, b.leaf), &b.storage)
                     }
                     _ => return None,
                 };
-                let (group, bits) = storage.affine()?;
-                Some((format!("{name}.{}", storage.codes.suffix), bits, group))
+                let width = storage.packed_width()?;
+                Some(PackedRow { stem, width })
             })
             .collect()
     }
@@ -1146,7 +1146,19 @@ mod tests {
             load.held().ident().to_string(),
             "MlxAffineBits8GroupSize64ScaledRouter"
         );
-        assert_eq!(load.affine_rows(), [("r.proj.weight".to_string(), 8, 64)]);
+        assert_eq!(
+            load.packed_rows(),
+            [PackedRow {
+                stem: "r.proj".to_string(),
+                width: crate::quantization::PackedWidth {
+                    codes: "weight".to_string(),
+                    scale: "scales".to_string(),
+                    code_bits: 8,
+                    word_bits: 32,
+                    group: 64,
+                },
+            }]
+        );
         let text = text(&load);
         for want in [
             "proj:::scratchy_layers::stored::take_dequant(gw,&path(\"r.proj\"),\

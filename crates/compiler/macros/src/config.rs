@@ -449,16 +449,14 @@ pub enum ConfigError {
         path: PathBuf,
         limit: serde_json::Value,
     },
-    /// A config's quant spec carries per-module (mixed-bit, OptiQ/DWQ) affine
-    /// overrides that this target cannot lower (a target that does reads the
-    /// per-tensor widths back: `unpack_moe_expert_bits` /
-    /// `affine_gather_qmv_symbol`). Raised at the ONE place the quant spec is
-    /// decided — `parse_quantization` — naming the config and WHICH tensors
-    /// are mixed-bit. The build refuses; it never silently emits nothing and
-    /// lets a later "no models selected" panic stand in for the fact.
-    MixedBitAffine {
+    /// A config's quant spec states its modules' storages apart (a per-module map: OptiQ/DWQ),
+    /// which this target does not lower (a target that does reads each module's storage back:
+    /// `unpack_moe_expert_bits` / `affine_gather_qmv_symbol`). Raised where the quant spec is
+    /// decided, naming the config and the modules its map states. The build refuses; it never
+    /// silently emits nothing and lets a later "no models selected" panic stand in for the fact.
+    ModuleStorages {
         stem: String,
-        tensors: Vec<String>,
+        modules: Vec<String>,
     },
     /// A model config under `configs/<arch>/` carrying a quantization (`scheme`, or a checkpoint's
     /// `quantization` / `quantization_config`): model and quant are orthogonal, so a model config states the
@@ -513,12 +511,11 @@ impl std::fmt::Display for ConfigError {
                  `<stem>-<preset>.overrides.json`",
                 path.display()
             ),
-            Self::MixedBitAffine { stem, tensors } => write!(
+            Self::ModuleStorages { stem, modules } => write!(
                 f,
-                "{stem}: ships a mixed-bit (OptiQ) affine quantization — per-tensor width \
-                 overrides this target does not lower, so it cannot compile it. Mixed-bit \
-                 tensors: {}",
-                tensors.join(", ")
+                "{stem}: its quantization states its modules' storages apart (a per-module \
+                 map), which this target does not lower, so it cannot compile it. Modules: {}",
+                modules.join(", ")
             ),
             Self::Geometry { path, reason } => {
                 write!(f, "text geometry of {}: {reason}", path.display())
@@ -1171,7 +1168,7 @@ fn load_dir_mode(
     }
 
     for m in &out {
-        refuse_unlowered_mixed_bits(m, target)?;
+        refuse_unlowered_module_storages(m, target)?;
     }
 
     // Keep the final list sorted by stem so emitted
@@ -1373,11 +1370,11 @@ pub fn load_file_declared(config_path: &Path) -> Result<ModelParams, ConfigError
 }
 
 /// The load-OR-refuse law, stated once for tests: a config either loads, or —
-/// under a backend that cannot lower its mixed-bit (OptiQ) affine
-/// quantization — the loader refuses NAMING the config and its mixed-bit
-/// tensors. A well-formed refusal is asserted here and returned as `None`
-/// (the caller skips the config); any other error still fails the test
-/// loudly. Under a backend that lowers mixed-bit affine this never refuses.
+/// under a backend that cannot lower its per-module storage map (OptiQ) —
+/// the loader refuses NAMING the config and the modules its map states. A
+/// well-formed refusal is asserted here and returned as `None` (the caller
+/// skips the config); any other error still fails the test loudly. Under a
+/// backend that lowers a per-module map this never refuses.
 #[cfg(any(test, feature = "test-support"))]
 pub fn assert_load_or_refuse_by_name(
     stem: &str,
@@ -1385,14 +1382,14 @@ pub fn assert_load_or_refuse_by_name(
 ) -> Option<ModelParams> {
     match result {
         Ok(model) => Some(model),
-        Err(ConfigError::MixedBitAffine {
+        Err(ConfigError::ModuleStorages {
             stem: refused,
-            tensors,
+            modules,
         }) => {
             assert_eq!(refused, stem, "the refusal names its config");
             assert!(
-                !tensors.is_empty(),
-                "{stem}: the refusal names its mixed-bit tensors"
+                !modules.is_empty(),
+                "{stem}: the refusal names its map's modules"
             );
             None
         }
@@ -1729,20 +1726,20 @@ fn parse_quantizations(
     }
 }
 
-/// A target that cannot lower a mixed-bit affine quantization refuses the model, by name, listing
-/// its tensors. Mixed-bit-ness is the quant spec's own fact (a per-module OptiQ/DWQ override map),
+/// A target that cannot lower a per-module storage map refuses the model, by name, listing the
+/// modules its map states. The map is the quant spec's own fact (an OptiQ/DWQ `modules` block),
 /// read here off the parsed spec — no second re-derivation from the raw JSON.
-fn refuse_unlowered_mixed_bits(
+fn refuse_unlowered_module_storages(
     model: &ModelParams,
     target: &dyn crate::target::TargetEmitter,
 ) -> Result<(), ConfigError> {
     if let Some(cfg) = &model.quantization
         && !cfg.modules.is_empty()
-        && !target.lowers_mixed_bit_affine()
+        && !target.lowers_module_storages()
     {
-        return Err(ConfigError::MixedBitAffine {
+        return Err(ConfigError::ModuleStorages {
             stem: model.source_stem.clone(),
-            tensors: cfg.modules.iter().map(|(k, _)| k.clone()).collect(),
+            modules: cfg.modules.iter().map(|(k, _)| k.clone()).collect(),
         });
     }
     Ok(())
