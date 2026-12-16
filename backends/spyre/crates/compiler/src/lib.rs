@@ -81,7 +81,6 @@ impl TargetEmitter for Spyre {
             lets,
             field_shorthand,
             packed_splits_prelude,
-            fp8_prelude,
             rope_rows,
             rotary_load,
             rotary_local_load,
@@ -106,17 +105,8 @@ impl TargetEmitter for Spyre {
                     LinearOps as _, EmbeddingOps as _, RmsNormOps as _, LayerNormOps as _,
                     GatedDeltaNetOps as _,
                 };
-                use crate::__gpu::layers_moe::{
-                    DeepSeekV2MoEOps as _, DeepSeekV2Fp8BlockMoEOps as _,
-                    FusedMoEOps as _, SharedFusedMoEOps as _,
-                };
                 use crate::__gpu::rotary::CudaRotaryExt as _;
                 #packed_splits_prelude
-                // ⛔ THE QUANT PRELUDE, because the `#lets` below are the shared per-accessor
-                // load plans and they REFERENCE its binding (`__fp8_dtype`). Omitting it does not
-                // disable quant — it emits a load body that names an undefined local. It elides
-                // itself when the model has no fp8 accessor, so a dense model is unaffected.
-                #fp8_prelude
                 #(#lets)*
                 #rope_rows
                 #rotary_load

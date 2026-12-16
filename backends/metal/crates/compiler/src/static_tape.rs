@@ -619,13 +619,6 @@ fn affine_part(which: scratchy_target_metal::tape::lowered::WeightTensor) -> boo
         | T::MoeExpertDownW
         | T::MoeExpertDownS
         | T::MoeExpertDownB
-        | T::MoeSharedGateUpW
-        | T::MoeSharedGateUpS
-        | T::MoeSharedGateUpB
-        | T::MoeSharedDownW
-        | T::MoeSharedDownS
-        | T::MoeSharedDownB
-        | T::MoeSharedExpertGate
         | T::MoeRouterBias
         | T::MoeExpertGateUpLinearBias
         | T::MoeExpertDownLinearBias

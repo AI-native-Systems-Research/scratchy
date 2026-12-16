@@ -966,7 +966,29 @@ pub fn mlx_role_codes(
     index: Option<UnrollIndex>,
 ) -> Option<scratchy_tensors::Codes> {
     let QuantMethod::Mlx {
-        codes,
+        codes, per_module, ..
+    } = method
+    else {
+        return None;
+    };
+    match mlx_named_codes(program, method, dotted_role, index) {
+        Some(named) => Some(named),
+        None if per_module.is_empty() => Some(*codes),
+        None => None,
+    }
+}
+
+/// The storage an MLX checkpoint NAMES a weight-role at, the section default aside: its per-module
+/// map's entry when the map is authoritative, else a suffix `bits_overrides` entry. A bare
+/// parameter (no linear, which the exporter's default reaches) is quantized only where named.
+/// `None` for a non-MLX method, or a role nothing names.
+pub fn mlx_named_codes(
+    program: &Program,
+    method: &QuantMethod,
+    dotted_role: &str,
+    index: Option<UnrollIndex>,
+) -> Option<scratchy_tensors::Codes> {
+    let QuantMethod::Mlx {
         bits_overrides,
         per_module,
         ..
@@ -977,10 +999,9 @@ pub fn mlx_role_codes(
     if !per_module.is_empty() {
         return per_module_lookup(program, per_module, dotted_role, index);
     }
-    let overridden = bits_overrides
-        .iter()
-        .find(|(suffix, _)| dotted_role.ends_with(suffix.as_str()));
-    Some(overridden.map_or(*codes, |&(_, at)| at))
+    (bits_overrides.iter())
+        .find(|(suffix, _)| dotted_role.ends_with(suffix.as_str()))
+        .map(|&(_, at)| at)
 }
 
 /// Effective on-disk bits for an arbitrary MLX-affine weight-role ([`mlx_role_codes`]) — used by
@@ -1009,62 +1030,6 @@ pub fn affine_role_widths(
     codes.is_affine().then(|| (codes.group(), codes.bits()))
 }
 
-/// Each routed-expert projection's on-disk affine width, in the bank's own form — the compile-time
-/// twin of the runtime `layers_moe::ExpertBits` the loaders take, which [`Self::tokens`] names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExpertBits {
-    /// A gated bank's `gate_proj` / `up_proj` / `down_proj`.
-    Gated { gate: u32, up: u32, down: u32 },
-    /// An ungated bank's `fc1` / `fc2` (Nemotron-H's `SwitchMLP`).
-    Ungated { fc1: u32, fc2: u32 },
-}
-
-impl ExpertBits {
-    /// The widths of the gate, up and down projections, as the expert-step records index them
-    /// (`None`: a projection the bank does not have).
-    pub const fn projections(self) -> [Option<u32>; 3] {
-        match self {
-            Self::Gated { gate, up, down } => [Some(gate), Some(up), Some(down)],
-            Self::Ungated { fc1, fc2 } => [None, Some(fc1), Some(fc2)],
-        }
-    }
-
-    /// The width of the projection the activation reads (a gated bank's up, an ungated `fc1`).
-    pub const fn up(self) -> u32 {
-        match self {
-            Self::Gated { up, .. } => up,
-            Self::Ungated { fc1, .. } => fc1,
-        }
-    }
-
-    /// Each projection's on-disk leaf under the bank, with its width.
-    pub fn leaves(self) -> Vec<(&'static str, u32)> {
-        match self {
-            Self::Gated { gate, up, down } => {
-                vec![("gate_proj", gate), ("up_proj", up), ("down_proj", down)]
-            }
-            Self::Ungated { fc1, fc2 } => vec![("fc1", fc1), ("fc2", fc2)],
-        }
-    }
-
-    /// The runtime value's constructor, as emitted code names it.
-    pub fn tokens(self) -> proc_macro2::TokenStream {
-        let lit = proc_macro2::Literal::u32_unsuffixed;
-        match self {
-            Self::Gated { gate, up, down } => {
-                let (g, u, d) = (lit(gate), lit(up), lit(down));
-                quote::quote! {
-                    crate::__gpu::layers_moe::ExpertBits::Gated { gate: #g, up: #u, down: #d }
-                }
-            }
-            Self::Ungated { fc1, fc2 } => {
-                let (a, b) = (lit(fc1), lit(fc2));
-                quote::quote! { crate::__gpu::layers_moe::ExpertBits::Ungated { fc1: #a, fc2: #b } }
-            }
-        }
-    }
-}
-
 /// Each routed-expert projection's storage, in the bank's own form ([`moe_expert_codes`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpertCodes {
@@ -1091,18 +1056,25 @@ impl ExpertCodes {
         }
     }
 
-    /// The widths alone, as the MLX-affine bank loaders take them.
-    pub const fn bits(self) -> ExpertBits {
+    /// The gate, up and down projections' storages, as the expert-step records index them
+    /// (`None`: a projection the bank does not have).
+    pub const fn projections(self) -> [Option<scratchy_tensors::Codes>; 3] {
         match self {
-            Self::Gated { gate, up, down } => ExpertBits::Gated {
-                gate: gate.bits(),
-                up: up.bits(),
-                down: down.bits(),
-            },
-            Self::Ungated { fc1, fc2 } => ExpertBits::Ungated {
-                fc1: fc1.bits(),
-                fc2: fc2.bits(),
-            },
+            Self::Gated { gate, up, down } => [Some(gate), Some(up), Some(down)],
+            Self::Ungated { fc1, fc2 } => [None, Some(fc1), Some(fc2)],
+        }
+    }
+
+    /// The storage of the projection `role` (an ungated bank's `fc1` is its up, `fc2` its down);
+    /// `None` for a role that is no projection of the bank.
+    pub const fn of(self, role: crate::bundles::BundleRole) -> Option<scratchy_tensors::Codes> {
+        use crate::bundles::BundleRole as R;
+        let [gate, up, down] = self.projections();
+        match role {
+            R::Gate => gate,
+            R::Up => up,
+            R::Down => down,
+            _ => None,
         }
     }
 }
@@ -1163,19 +1135,6 @@ pub fn moe_expert_codes(
             fc2: proj("fc2"),
         },
     })
-}
-
-/// Each routed-expert projection's bit-width for a MoE bundle under an MLX method: the widths of
-/// [`moe_expert_codes`], the one resolver. `None` for non-MLX methods, so the caller keeps the
-/// storage-format bits.
-pub fn affine_moe_expert_bits(
-    program: &Program,
-    method: &QuantMethod,
-    moe_prefix: &str,
-    index: Option<UnrollIndex>,
-    body: scratchy_subtile::subtile_ir::ExpertBody,
-) -> Option<ExpertBits> {
-    moe_expert_codes(program, method, moe_prefix, index, body).map(ExpertCodes::bits)
 }
 
 /// The DSL role of the embedding table: the weight an `embed(..)` op gathers from
@@ -1343,18 +1302,26 @@ pub fn scheme_storage_for_weight<'m>(
     }))
 }
 
-/// The storage a bundle's role at `leaf` (a linear of its own, `router.proj`) is held at under
-/// the scheme of the bundle's weight `id`, at its unrolled layer `index`: `schemes.json`'s
-/// `dense` where no scheme quantizes it (an `ignore` entry naming it, an MLX map leaving it
-/// dense), else its scheme's (an MLX role's own codes, [`mlx_role_codes`]).
+/// The storage a bundle's matrix role laid out `layout` (a linear of its own, `router.proj`, or a
+/// bare parameter, a corrected router's `gate`) is held at under the scheme of the bundle's weight
+/// `id`, at its unrolled layer `index`: `schemes.json`'s `dense` where no scheme quantizes it (an
+/// `ignore` entry naming it, an MLX map leaving it dense), else its scheme's ([`method_format`]
+/// for a linear; a bare parameter only where its checkpoint names it, [`mlx_named_codes`]).
 pub fn role_storage(
     program: &Program,
     fuf: &Fuf,
     id: WeightId,
     index: Option<UnrollIndex>,
     model: &ModelParams,
-    leaf: &str,
+    layout: scratchy_tensors::bundle_roles::Layout,
 ) -> Storage {
+    use scratchy_tensors::bundle_roles::Layout;
+    let (Layout::Linear(leaf) | Layout::Param(leaf)) = layout else {
+        panic!(
+            "{}: a {layout:?} role is no matrix held at a storage",
+            model.name
+        );
+    };
     let Some(qc) = quantization_of(program, fuf, id, model) else {
         return Storage::dense();
     };
@@ -1367,7 +1334,13 @@ pub fn role_storage(
     if ignored(qc, &dotted, module) {
         return Storage::dense();
     }
-    let form = method_format(program, qc, &dotted, index);
+    let form = match layout {
+        Layout::Param(_) => match mlx_named_codes(program, &qc.method, &dotted, index) {
+            Some(codes) => StorageFormat::Mlx(codes),
+            None => StorageFormat::Dense,
+        },
+        _ => method_format(program, qc, &dotted, index),
+    };
     if form == StorageFormat::Dense {
         return Storage::dense();
     }
@@ -1851,30 +1824,43 @@ mod tests {
         }
     }
 
-    /// ONE resolver gives each routed-expert projection its own width: the 4/2 split bundle of
+    /// Each projection's width of a bank's storages ([`ExpertCodes::projections`]).
+    fn projection_bits(codes: Option<ExpertCodes>) -> Option<[Option<u32>; 3]> {
+        codes.map(|c| c.projections().map(|p| p.map(|c| c.bits())))
+    }
+
+    /// ONE resolver gives each routed-expert projection its own storage: the 4/2 split bundle of
     /// layer 8 resolves apart — through the DSL role the step records ask by (`moe`) and the
     /// layer-0 safetensors prefix the loader plans by alike — and its neighbours resolve whole.
     #[test]
-    fn affine_moe_expert_bits_resolves_each_projection_of_a_split_bundle() {
+    fn moe_expert_codes_resolves_each_projection_of_a_split_bundle() {
+        use crate::bundles::BundleRole;
         use scratchy_subtile::subtile_ir::{ExpertBody, UngatedAct};
         let (method, program) = (method_of(NEMOTRON_SUPER_OPTIQ_SLICE), nemotron_program());
         let relu2 = ExpertBody::Ungated(UngatedAct::Relu2);
         let at = |prefix: &str, layer: u64| {
-            affine_moe_expert_bits(&program, &method, prefix, Some(UnrollIndex(layer)), relu2)
+            moe_expert_codes(&program, &method, prefix, Some(UnrollIndex(layer)), relu2)
         };
         for prefix in ["moe", "backbone.layers.0.mixer"] {
-            assert_eq!(at(prefix, 8), Some(ExpertBits::Ungated { fc1: 4, fc2: 2 }));
-            assert_eq!(at(prefix, 10), Some(ExpertBits::Ungated { fc1: 2, fc2: 2 }));
-            assert_eq!(at(prefix, 1), Some(ExpertBits::Ungated { fc1: 4, fc2: 4 }));
+            assert_eq!(
+                projection_bits(at(prefix, 8)),
+                Some([None, Some(4), Some(2)])
+            );
+            assert_eq!(
+                projection_bits(at(prefix, 10)),
+                Some([None, Some(2), Some(2)])
+            );
+            assert_eq!(
+                projection_bits(at(prefix, 1)),
+                Some([None, Some(4), Some(4)])
+            );
         }
+        let split = at("moe", 8).expect("an MLX method");
         assert_eq!(
-            ExpertBits::Ungated { fc1: 4, fc2: 2 }.projections(),
+            [BundleRole::Gate, BundleRole::Up, BundleRole::Down]
+                .map(|r| split.of(r).map(|c| c.bits())),
             [None, Some(4), Some(2)],
             "an ungated bank has no gate; fc1 is its up projection, fc2 its down"
-        );
-        assert_eq!(
-            ExpertBits::Ungated { fc1: 4, fc2: 2 }.leaves(),
-            vec![("fc1", 4), ("fc2", 2)]
         );
     }
 
@@ -1900,8 +1886,7 @@ mod tests {
     }
 
     /// Without a per-module map the gated projections share the bank's width — the section
-    /// default, or a `bits_overrides` suffix naming the bank — exactly as the one width the
-    /// resolver returned before it was per projection.
+    /// default, or a `bits_overrides` suffix naming the bank.
     #[test]
     fn uniform_affine_expert_bits_are_the_banks_one_width() {
         use scratchy_subtile::subtile_ir::{ExpertBody, GatedAct, UngatedAct};
@@ -1911,42 +1896,35 @@ mod tests {
             r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-affine", "group_size": 64, "bits": 4}}}"#,
         );
         assert_eq!(
-            affine_moe_expert_bits(&program, &uniform, "mlp", Some(UnrollIndex(3)), silu),
-            Some(ExpertBits::Gated {
-                gate: 4,
-                up: 4,
-                down: 4
-            })
+            projection_bits(moe_expert_codes(
+                &program,
+                &uniform,
+                "mlp",
+                Some(UnrollIndex(3)),
+                silu
+            )),
+            Some([Some(4); 3])
         );
         let relu2 = ExpertBody::Ungated(UngatedAct::Relu2);
         assert_eq!(
-            affine_moe_expert_bits(&program, &uniform, "moe", None, relu2),
-            Some(ExpertBits::Ungated { fc1: 4, fc2: 4 })
+            projection_bits(moe_expert_codes(&program, &uniform, "moe", None, relu2)),
+            Some([None, Some(4), Some(4)])
         );
         let overridden = method_of(
             r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-affine", "group_size": 64, "bits": 4},
                 "overrides": {"mlp.switch_mlp": {"bits": 8}}}}"#,
         );
         assert_eq!(
-            affine_moe_expert_bits(&program, &overridden, "mlp", None, silu),
-            Some(ExpertBits::Gated {
-                gate: 8,
-                up: 8,
-                down: 8
-            })
+            projection_bits(moe_expert_codes(&program, &overridden, "mlp", None, silu)),
+            Some([Some(8); 3])
+        );
+        let fp8 = method_of(
+            r#"{"scheme": {"experts": "stacked", "default": {"storage": "fp8-per-tensor-dynamic"}}}"#,
         );
         assert_eq!(
-            affine_moe_expert_bits(
-                &program,
-                &method_of(
-                    r#"{"scheme": {"experts": "stacked", "default": {"storage": "fp8-per-tensor-dynamic"}}}"#
-                ),
-                "mlp",
-                None,
-                silu
-            ),
+            projection_bits(moe_expert_codes(&program, &fp8, "mlp", None, silu)),
             None,
-            "a non-affine method keeps its storage format's bits"
+            "a non-MLX method resolves no MLX storage"
         );
     }
 
@@ -2053,19 +2031,19 @@ mod tests {
         assert_eq!(moe_layers.len(), 40);
         for &layer in &moe_layers {
             let want = match layer {
-                8 => ExpertBits::Ungated { fc1: 4, fc2: 2 },
-                1 | 3 | 5 | 79 | 81 | 83 | 85 | 87 => ExpertBits::Ungated { fc1: 4, fc2: 4 },
-                _ => ExpertBits::Ungated { fc1: 2, fc2: 2 },
+                8 => [None, Some(4), Some(2)],
+                1 | 3 | 5 | 79 | 81 | 83 | 85 | 87 => [None, Some(4), Some(4)],
+                _ => [None, Some(2), Some(2)],
             };
             for prefix in ["moe", "backbone.layers.0.mixer"] {
                 assert_eq!(
-                    affine_moe_expert_bits(
+                    projection_bits(moe_expert_codes(
                         &program,
                         &method,
                         prefix,
                         Some(UnrollIndex(layer)),
                         relu2
-                    ),
+                    )),
                     Some(want),
                     "layer {layer} via `{prefix}`",
                 );
@@ -2157,31 +2135,19 @@ mod tests {
         for (layer, kind) in layer_types.iter().enumerate() {
             let layer = layer as u64;
             let want = match layer {
-                5..=41 => ExpertBits::Gated {
-                    gate: 2,
-                    up: 2,
-                    down: 2,
-                },
-                42 => ExpertBits::Gated {
-                    gate: 2,
-                    up: 2,
-                    down: 4,
-                },
-                _ => ExpertBits::Gated {
-                    gate: 4,
-                    up: 4,
-                    down: 4,
-                },
+                5..=41 => [Some(2); 3],
+                42 => [Some(2), Some(2), Some(4)],
+                _ => [Some(4); 3],
             };
             for prefix in ["mlp", "language_model.model.layers.0.mlp"] {
                 assert_eq!(
-                    affine_moe_expert_bits(
+                    projection_bits(moe_expert_codes(
                         &program,
                         &method,
                         prefix,
                         Some(UnrollIndex(layer)),
                         silu
-                    ),
+                    )),
                     Some(want),
                     "layer {layer} via `{prefix}`",
                 );

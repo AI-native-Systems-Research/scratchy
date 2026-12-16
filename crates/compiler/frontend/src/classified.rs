@@ -535,12 +535,10 @@ pub enum OpKind {
     /// every MoE arch: `moe_out = moe_block(x, moe[layer])`. Mirrors
     /// HF Python naming (`MixtralSparseMoeBlock`,
     /// `Qwen2MoeSparseMoeBlock`, `DeepseekV2MoE`). The forward math
-    /// (no shared / sigmoid-gated shared / scaled-plain-add shared)
-    /// is encoded in the loaded layer struct (`FusedMoELayer` /
-    /// `SharedFusedMoELayer` / `DeepSeekV2MoELayer` + their FP8
-    /// flavors), and each is claimed by a distinct `Implementation`
-    /// keyed on the rust_type fingerprint of the `moe[layer]` weight
-    /// accessor. Shape-preserving.
+    /// (no shared / sigmoid-gated shared expert, a corrected router) is
+    /// the bundle the `moe[layer]` weight derives (`bundles::derive`),
+    /// held at the struct `#[forward]` generates for its roles' storages.
+    /// Shape-preserving.
     Moe,
     /// Gemma-4 fused MoE block (`Gemma4ForConditionalGeneration` 26B-A4B).
     /// DSL form: `h2 = gemma_moe(router_in, expert_in, router[layer],

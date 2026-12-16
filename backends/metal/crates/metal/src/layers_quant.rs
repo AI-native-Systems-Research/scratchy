@@ -116,9 +116,8 @@ fn affine_dequant_b4_bytes<W: WeightSource + ?Sized>(
 /// Dequantize one MLX-affine int4 prefix into a dense `[N, K]` device tensor.
 /// Wraps [`affine_dequant_b4_bytes`] + `alloc_packed_from_host`.
 ///
-/// `pub` so the cuda-crate `GpuWeights::take_affine_dequant_b4` thin wrapper
-/// (used by the metal-cfg `AffineFusedMoELayer` router-gate load, which still
-/// names `GpuWeights`) can delegate here through the `WeightSource` seam.
+/// `pub` so the `GpuWeights::take_affine_dequant_b4` thin wrapper (gpt-oss's router-gate load)
+/// can delegate here through the `WeightSource` seam.
 pub fn affine_dequant_b4<W: WeightSource + ?Sized>(
     weights: &mut W,
     prefix: &str,
