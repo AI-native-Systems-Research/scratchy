@@ -26,7 +26,9 @@
 use half::bf16;
 use objc2_metal::MTLCreateSystemDefaultDevice;
 use scratchy_target_metal::kv_cache::KvCachePool;
-use scratchy_target_metal::{DType, ForwardCtx, GpuDevice, GpuWeights, MetalAllocator};
+use scratchy_target_metal::{
+    DType, ForwardCtx, GpuDevice, GpuWeights, MetalAllocator, TokenInputs,
+};
 use std::sync::Arc;
 
 const SNAPSHOT: &str = concat!(
@@ -196,15 +198,17 @@ fn qwen3_py_carrier_parity() {
     let lti: Vec<u32> = vec![n as u32 - 1];
 
     let ctx = ForwardCtx {
-        input_ids: Some(&ids),
-        positions: Some(&pos),
-        slot_mapping: Some(&slot_mapping),
+        tokens: Some(TokenInputs {
+            input_ids: &ids,
+            positions: &pos,
+            slot_mapping: &slot_mapping,
+            seqused_k: &seqused_k,
+            block_table: &block_table,
+            sliding_slot_mappings: &[],
+            sliding_block_tables: &[],
+        }),
         cu_seqlens_q: Some(&cu_seqlens),
-        seqused_k: Some(&seqused_k),
         span_ids: None,
-        block_table: Some(&block_table),
-        sliding_slot_mappings: &[],
-        sliding_block_tables: &[],
         max_seqlen_q: n,
         max_seqlen_k: n,
         kv_cache: &kv,

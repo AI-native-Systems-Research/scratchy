@@ -53,7 +53,7 @@ mod imp {
     use scratchy_target_metal::kv_cache::KvCachePool;
     use scratchy_target_metal::try_load;
     use scratchy_target_metal::{
-        DType, ForwardCtx, GpuDevice, GpuWeights, MetalAllocator, MetalMem,
+        DType, ForwardCtx, GpuDevice, GpuWeights, MetalAllocator, MetalMem, TokenInputs,
     };
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -514,20 +514,22 @@ mod imp {
             let step_sliding_bt: Vec<&[u32]> =
                 (sliding_bt.iter()).map(|bt| &bt[..NUM_BLOCKS]).collect();
             let ctx = ForwardCtx {
-                input_ids: Some(&ids[start..end]),
-                positions: Some(&pos[start..end]),
-                slot_mapping: Some(&slot_mapping[start..end]),
+                tokens: Some(TokenInputs {
+                    input_ids: &ids[start..end],
+                    positions: &pos[start..end],
+                    slot_mapping: &slot_mapping[start..end],
+                    seqused_k: &su,
+                    // Row stride = NUM_BLOCKS: the pool is built with
+                    // `max_blocks_per_seq = NUM_BLOCKS.max(1)`, and the macro
+                    // bakes the kernel's MAX_BLOCKS_PER_SEQ from that same pool
+                    // value — so host stride == kernel stride by construction
+                    // (the worker's own rule).
+                    block_table: &block_table[..NUM_BLOCKS],
+                    sliding_slot_mappings: &step_sliding_sm,
+                    sliding_block_tables: &step_sliding_bt,
+                }),
                 cu_seqlens_q: Some(&cu),
-                seqused_k: Some(&su),
                 span_ids: None,
-                // Row stride = NUM_BLOCKS: the pool is built with
-                // `max_blocks_per_seq = NUM_BLOCKS.max(1)`, and the macro
-                // bakes the kernel's MAX_BLOCKS_PER_SEQ from that same pool
-                // value — so host stride == kernel stride by construction
-                // (the worker's own rule).
-                block_table: Some(&block_table[..NUM_BLOCKS]),
-                sliding_slot_mappings: &step_sliding_sm,
-                sliding_block_tables: &step_sliding_bt,
                 max_seqlen_q: len,
                 max_seqlen_k: end,
                 kv_cache: &kv,

@@ -1458,7 +1458,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // under the same `W::MROPE_SECTION` gate. Every 1D-rope arch keeps
     // `positions` untouched and passes `mrope_cos_sin: None`. The `[3, n]`
     // vs broadcast `[n]` positions are disambiguated at runtime by
-    // `ctx.positions`' length (the worker passes `[3, n]` only when image
+    // `ctx.tokens`' positions length (the worker passes `[3, n]` only when image
     // tokens are present).
     // MRoPE (Qwen3.5-VL): the per-token rotary cos/sin rows a forward reads in place of the
     // position-indexed cache, built on the host from its positions (`metal_rope_rows`); `None` on
@@ -1514,7 +1514,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     };
     let mrope_runtime_block = quote! {
         let mut __mrope_ident_vec: ::std::vec::Vec<u32> = ::std::vec::Vec::new();
-        let __rope_rows = ctx.positions.and_then(|__pos_all| metal_rope_rows(__pos_all, n));
+        let __rope_rows = ctx.tokens.and_then(|__t| metal_rope_rows(__t.positions, n));
         let (positions, mrope_cos_sin): (&[u32], ::core::option::Option<&[u8]>) =
             match &__rope_rows {
                 ::core::option::Option::Some(rows) => {
@@ -2105,19 +2105,44 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             // ones whole. A vision tower carries no token ids / positions / KV tables (`None`):
             // its tape consumes pixels / freqs / cu_seqlens instead.
             let n = num_tokens as usize;
-            let input_ids: &[u32] = ctx.input_ids.map_or(&[][..], |s| &s[..n]);
-            let positions: &[u32] = ctx.positions.map_or(&[][..], |s| &s[..n]);
-            let slot_mapping = ctx.slot_mapping.map(|s| &s[..n]);
             let cu_seqlens_q = ctx.cu_seqlens_q;
-            let seq_used_k = ctx.seqused_k;
-            let block_table = ctx.block_table;
             // Sliding KV-cache GROUPS (gemma4 SWA): per sliding group, the
             // per-token slot_mapping + per-block block table, the latter in the full group's
             // `[num_seqs, stride]` shape. Empty on non-SWA models. Group `s` here is KV-cache
             // group `s + 1` (group 0 = full).
-            let sliding_slot_mappings = ctx.sliding_slot_mappings.iter().map(|s| &s[..n]);
-            let sliding_block_tables = (ctx.sliding_block_tables.iter())
-                .map(|s| &s[..block_table.map_or(s.len(), <[u32]>::len)]);
+            // One `match` on the one `Option`: a decoder's inputs all, a tower's none. The groups'
+            // vecs are collected where `ForwardInputs` is built, below.
+            let (
+                input_ids,
+                positions,
+                slot_mapping,
+                seq_used_k,
+                block_table,
+                sliding_slot_mappings,
+                sliding_block_tables,
+            ) = match ctx.tokens {
+                ::core::option::Option::Some(t) => (
+                    &t.input_ids[..n],
+                    &t.positions[..n],
+                    ::core::option::Option::Some(&t.slot_mapping[..n]),
+                    ::core::option::Option::Some(t.seqused_k),
+                    ::core::option::Option::Some(t.block_table),
+                    t.sliding_slot_mappings,
+                    t.sliding_block_tables,
+                ),
+                ::core::option::Option::None => (
+                    &[][..],
+                    &[][..],
+                    ::core::option::Option::None,
+                    ::core::option::Option::None,
+                    ::core::option::Option::None,
+                    &[][..],
+                    &[][..],
+                ),
+            };
+            let sliding_slot_mappings = sliding_slot_mappings.iter().map(|s| &s[..n]);
+            let block_table_len = block_table.map_or(0, <[u32]>::len);
+            let sliding_block_tables = sliding_block_tables.iter().map(|s| &s[..block_table_len]);
 
             // The rows the forward samples (`None`: each sequence's last), resolved once here
             // for every reader of the inputs: the lm_head leaves their logits at the front of
@@ -2234,10 +2259,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 input_ids,
                 positions,
                 // Per-KV-cache-group slot_mappings / block tables (vLLM hybrid
-                // layout): group 0 = full, then the sliding group(s). On non-SWA
-                // models `sliding_*` are `None`, so this is a single-element vec
-                // == the pre-hybrid single table (byte-identical). Stage 6
-                // widens `ForwardCtx` to carry all N sliding groups.
+                // layout): group 0 = full, then the sliding group(s); one entry on
+                // non-SWA models, none on a vision tower.
                 slot_mappings: slot_mapping
                     .into_iter()
                     .chain(sliding_slot_mappings)

@@ -234,15 +234,9 @@ mod green_gate {
         let freqs_view = unsafe { freqs.as_view() };
         let cu_seqlens_q: Vec<u32> = cu_host.iter().map(|&c| c as u32).collect();
         let ctx = ForwardCtx {
-            input_ids: None,
-            positions: None,
-            slot_mapping: None,
+            tokens: None,
             cu_seqlens_q: Some(&cu_seqlens_q),
-            seqused_k: None,
             span_ids: None,
-            block_table: None,
-            sliding_slot_mappings: &[],
-            sliding_block_tables: &[],
             max_seqlen_q: max_seqlen,
             max_seqlen_k: 0,
             kv_cache: &kv,
