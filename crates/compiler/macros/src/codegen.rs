@@ -803,7 +803,7 @@ fn expert_input_probe(
         .filter(|n| n.op == OpKind::Moe)
         .find_map(|n| {
             n.inputs.iter().find_map(|i| match i {
-                FufInput::Weight { id, index, storage } => Some((n, *id, *index, storage)),
+                FufInput::Weight { id, index, storage } => Some((n, *id, *index, storage.form())),
                 _ => None,
             })
         })?;
@@ -6003,7 +6003,7 @@ mod fingerprint_tests {
                         .unwrap_or(prefix);
                     let dotted = program.weights.path(*id).join(".");
                     let fmt = storage_format_for_weight(&program, &fuf, *id, *index, &model);
-                    assert_eq!(&fmt, storage, "{stem}: {prefix}'s annotated storage");
+                    assert_eq!(&fmt, storage.form(), "{stem}: {prefix}'s annotated storage");
                     weights.push((prefix, dotted, fmt));
                 }
             }
@@ -6075,7 +6075,7 @@ mod fingerprint_tests {
             let model = variant_of(arch, stem, "fp8-dynamic-per-channel")
                 .unwrap_or_else(|| panic!("{stem}: the declared fp8 preset was refused"));
             let ast = crate::draft_capture::insert(&dsl_of(arch));
-            let (program, fuf, inferred) = crate::fixtures::inferred_fuf_of_ast(arch, &model, &ast);
+            let (_, fuf, inferred) = crate::fixtures::inferred_fuf_of_ast(arch, &model, &ast);
             let lower = |experts| {
                 let wp = crate::workload::WorkloadPoint {
                     num_tokens: 1,
@@ -6093,7 +6093,6 @@ mod fingerprint_tests {
                     crate::target::KvStore::Dense,
                 );
                 let bridge = crate::to_wavefront::BridgeModel {
-                    program: &program,
                     params: &model,
                     facts: &facts,
                 };
@@ -7147,7 +7146,7 @@ mod fingerprint_tests {
     fn backbone_layout_recognizes_decoder_terminator() {
         use crate::classified::{ExternKind, OpKind, WeightId};
         use crate::fuf::{Fuf, FufInput, FufNode, TileId};
-        use crate::quantization::StorageFormat;
+        use crate::quantization::WeightStorage;
 
         let program = layout_test_program(&[&["lm_head", "weight"]]);
         let fuf = Fuf {
@@ -7172,7 +7171,7 @@ mod fingerprint_tests {
                         FufInput::Weight {
                             id: WeightId(0),
                             index: None,
-                            storage: StorageFormat::Dense,
+                            storage: WeightStorage::DENSE,
                         },
                     ],
                     outputs: vec![shape_2d()],
@@ -7199,7 +7198,7 @@ mod fingerprint_tests {
     fn backbone_layout_walks_past_logits_post_ops() {
         use crate::classified::{ExternKind, OpKind, WeightId};
         use crate::fuf::{Fuf, FufInput, FufNode, TileId};
-        use crate::quantization::StorageFormat;
+        use crate::quantization::WeightStorage;
 
         // `embed -> gemm(_, lm_head) -> <post-ops...>` for each shape a real
         // arch produces. Every one must report Decoder with the Gemm's
@@ -7231,7 +7230,7 @@ mod fingerprint_tests {
                         FufInput::Weight {
                             id: WeightId(0),
                             index: None,
-                            storage: StorageFormat::Dense,
+                            storage: WeightStorage::DENSE,
                         },
                     ],
                     outputs: vec![shape_2d()],
@@ -7317,7 +7316,7 @@ mod fingerprint_tests {
     fn backbone_layout_walks_past_allgather_to_decoder_gemm() {
         use crate::classified::{ExternKind, OpKind, WeightId};
         use crate::fuf::{Fuf, FufInput, FufNode, TileId};
-        use crate::quantization::StorageFormat;
+        use crate::quantization::WeightStorage;
 
         let program = layout_test_program(&[&["lm_head", "weight"]]);
         let fuf = Fuf {
@@ -7342,7 +7341,7 @@ mod fingerprint_tests {
                         FufInput::Weight {
                             id: WeightId(0),
                             index: None,
-                            storage: StorageFormat::Dense,
+                            storage: WeightStorage::DENSE,
                         },
                     ],
                     outputs: vec![shape_2d()],
@@ -7372,7 +7371,7 @@ mod fingerprint_tests {
     fn backbone_layout_non_lm_head_gemm_is_encoder() {
         use crate::classified::{ExternKind, OpKind, WeightId};
         use crate::fuf::{Fuf, FufInput, FufNode, TileId};
-        use crate::quantization::StorageFormat;
+        use crate::quantization::WeightStorage;
 
         let program = layout_test_program(&[&["mlp", "down_proj", "weight"]]);
         let fuf = Fuf {
@@ -7397,7 +7396,7 @@ mod fingerprint_tests {
                         FufInput::Weight {
                             id: WeightId(0),
                             index: None,
-                            storage: StorageFormat::Dense,
+                            storage: WeightStorage::DENSE,
                         },
                     ],
                     outputs: vec![shape_2d()],

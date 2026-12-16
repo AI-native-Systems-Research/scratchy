@@ -78,7 +78,7 @@ pub use scratchy_subtile::handoff::SlotMap;
 /// legally consume the weight's storage.
 pub fn weight_storage_of(node: &FufNode) -> Option<&StorageFormat> {
     node.inputs.iter().find_map(|i| match i {
-        FufInput::Weight { storage, .. } => Some(storage),
+        FufInput::Weight { storage, .. } => Some(storage.form()),
         _ => None,
     })
 }
