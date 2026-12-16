@@ -2808,8 +2808,10 @@ def main():
     manifest = json.loads((ARCH_DIR / arch / "weights.json").read_text())
     # A `moe_block`'s bank: the manifest no longer declares its bundle marker (the typed shapes
     # derive the bank from the carrier), so the marker the synthesis keys the bank by is restored
-    # here, from the carrier's own call.
-    for key in re.findall(r"\bmoe_block\([^,]+,\s*([A-Za-z_][A-Za-z_0-9.]*)\[", carrier):
+    # here, from the carrier's own call: its last argument, after the block input (and a
+    # LatentMoE's latent, `moe_block(x, latent, moe[layer])`).
+    for key in re.findall(
+            r"\bmoe_block\([^()]*,\s*([A-Za-z_][A-Za-z_0-9.]*)\[[^\]]*\]\s*\)", carrier):
         manifest.setdefault(key, ["hidden_size"])
     # The recurrent mixers' bundles likewise: `gated_delta_net(.., <key>[layer])` and
     # `mamba2(.., <key>[layer])` take theirs as the last argument.
