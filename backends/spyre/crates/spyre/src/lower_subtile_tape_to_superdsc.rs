@@ -5212,7 +5212,6 @@ pub fn numeric_gate<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // this is `Some` — the twin `covering_twin_groups` mints.
     trunc: Option<&GateTrunc>,
 ) -> Result<(), String> {
-    use scratchy_subtile::lower::GemmWeight;
     // The rung's identity, named for the body: the messages say `{fp}`, the
     // decode mask stages `cap` — both off the ONE param that carried them in.
     let (fp, cap) = (rung.fp, rung.cap);
