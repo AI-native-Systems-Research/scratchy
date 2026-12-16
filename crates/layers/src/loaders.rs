@@ -31,7 +31,7 @@ pub fn load_layered_layer_norm<A: DeviceAllocator>(
     root: &str,
     suffix: &str,
     eps: f32,
-) -> Result<Vec<LayerNorm>> {
+) -> Result<Vec<LayerNorm<A::Home>>> {
     (0..n_layers)
         .map(|layer| layer_norm_load(gw, &layer_weight_path_with_root(root, layer, suffix), eps))
         .collect()
@@ -50,7 +50,7 @@ pub fn load_layered_layer_norm_vision<A: DeviceAllocator>(
     root: &str,
     suffix: &str,
     eps: f32,
-) -> Result<Vec<LayerNorm>> {
+) -> Result<Vec<LayerNorm<A::Home>>> {
     (0..n_layers)
         .map(|layer| layer_norm_load(gw, &vision_block_weight_path(root, layer, suffix), eps))
         .collect()

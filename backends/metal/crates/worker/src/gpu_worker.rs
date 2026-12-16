@@ -4757,6 +4757,7 @@ fn vocab_suffix_draft(
 > {
     use scratchy_target_metal::off_tape::OffTapePipeline;
     use scratchy_target_metal::vocab_suffix::{LmHead, LmHeadPart, SuffixDraft};
+    type Placed = GpuTensor<scratchy_target_metal::MetalHome>;
     const LENT: &str = "draft_vocab_suffix";
     let suffix = kernels.suffix;
     let from = (target.lent_weight_prefix(scratchy_forward_compiler::LentWeight::LmHead))
@@ -4776,7 +4777,7 @@ fn vocab_suffix_draft(
     let rows = (suffix.prefix + suffix.rows) as usize;
     let (code_bytes, scale_bytes) = suffix.row_bytes();
     let scale = suffix.scale.as_dtype();
-    let fits = |t: &GpuTensor, row_bytes: usize| {
+    let fits = |t: &Placed, row_bytes: usize| {
         t.shape().first().map(|&r| r as usize) == Some(rows) && t.size_bytes() == rows * row_bytes
     };
     let baked = fits(&codes, code_bytes)
@@ -4784,7 +4785,7 @@ fn vocab_suffix_draft(
             .iter()
             .all(|t| t.dtype() == scale && fits(t, scale_bytes));
     if !baked {
-        let shape = |t: &GpuTensor| (t.shape().to_vec(), t.dtype(), t.size_bytes());
+        let shape = |t: &Placed| (t.shape().to_vec(), t.dtype(), t.size_bytes());
         return Err(format!(
             "the target's lm_head (codes {:?}, scales {:?}, biases {:?}) is not the one the head \
              baked ({suffix:?})",
@@ -4798,17 +4799,16 @@ fn vocab_suffix_draft(
     // the same one the target's tapes baked (`MetalStepTape::as_stored_sources`): the allocator
     // hands back the target's own binding of the range.
     let codes_read = allocator.codes_layout(suffix.bits);
-    let (buffer, offset) = (allocator.bind_codes(codes.raw_ptr(), codes.size_bytes(), codes_read))
+    let (buffer, offset) = (allocator.bind_codes(codes, codes_read))
         .map_err(|e| format!("binding the target's lm_head codes: {e:?}"))?;
-    let part = |t: &GpuTensor, what: &str| {
-        (allocator.buffer_for(t.raw_ptr()))
-            .map(|(buffer, offset)| LmHeadPart { buffer, offset })
-            .ok_or_else(|| format!("the target's lm_head {what} is not resident"))
+    let part = |t: Placed| {
+        let (buffer, offset) = t.home().binding();
+        LmHeadPart { buffer, offset }
     };
     let lm_head = LmHead {
         codes: LmHeadPart { buffer, offset },
-        scales: part(&scales, "scales")?,
-        biases: part(&biases, "biases")?,
+        scales: part(scales),
+        biases: part(biases),
     };
     let device: &scratchy_target_metal::mtl4_dispatch::Device = &gpu_device.device;
     let pipeline = |k| OffTapePipeline::new(device, k).map_err(|e| format!("{e:?}"));
@@ -6394,11 +6394,11 @@ impl Worker for MetalWorker {
             .ok_or_else(|| ExecutorError::WorkerInit("metal device not initialized".into()))?;
         let device_arc = std::sync::Arc::new(metal_dev.device.clone());
         // Single allocator shared between `GpuWeights` (loader-side
-        // bump arena) and `GpuDevice.allocator` (worker-side
-        // `buffer_for` reverse-lookup at ICB-record time). `MetalAllocator::clone`
+        // bump arena) and `GpuDevice.allocator` (worker-side: the
+        // residency set and the codes' stores). `MetalAllocator::clone`
         // shares the underlying arena vec via `Arc<Mutex<…>>`, so a
-        // weight allocated through the GpuWeights clone is reachable
-        // via the GpuDevice clone — same `MTLBuffer`s, same offsets.
+        // weight allocated through the GpuWeights clone lives in the
+        // GpuDevice clone's `MTLBuffer`s.
         let allocator = MetalAllocator::new((*device_arc).clone());
         let mut gpu_device =
             GpuDevice::new(device_arc.clone(), std::sync::Arc::new(allocator.clone()));

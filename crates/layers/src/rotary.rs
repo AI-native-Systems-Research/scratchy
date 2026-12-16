@@ -3,14 +3,14 @@
 //!
 //! Backend-neutral half of the RoPE cache: the cos/sin trig math is
 //! identical across backends, and the stream-free `*_from_gpuweights`
-//! constructors upload through the active [`scratchy_tensors::WeightSource`]
-//! (the `GpuWeights` allocator), naming no backend type. The YaRN host
+//! constructors upload through the `GpuWeights` allocator, naming no
+//! backend type: the cache is placed where that allocator places it. The YaRN host
 //! math lives in [`yarn_cos_sin_table`].
 
 use crate::weights::GpuWeights;
 use anyhow::Result;
 use rayon::prelude::*;
-use scratchy_tensors::{DType, DeviceAllocator, GpuTensor, WeightSource};
+use scratchy_tensors::{DType, DeviceAllocator, GpuTensor, Home, Unplaced};
 
 // ---------------------------------------------------------------------------
 // Config
@@ -115,14 +115,11 @@ pub struct LlamaConfig {
 // RoPE cache
 // ---------------------------------------------------------------------------
 
-/// Pre-computed rotary embedding cos/sin cache on GPU.
-pub struct RotaryCache {
+/// Pre-computed rotary embedding cos/sin cache on GPU, placed at `H` by the allocator that
+/// uploaded it.
+pub struct RotaryCache<H: Home = Unplaced> {
     /// `[max_pos, rotary_dim]` combined cos|sin cache (used by RoPE kernels).
-    pub cos_sin_cache: GpuTensor,
-    /// `[max_pos, rotary_dim/2]` separate cos cache (used by FA2 fused RoPE).
-    pub cos_cache: GpuTensor,
-    /// `[max_pos, rotary_dim/2]` separate sin cache (used by FA2 fused RoPE).
-    pub sin_cache: GpuTensor,
+    pub cos_sin_cache: GpuTensor<H>,
     pub head_dim: usize,
     /// MRoPE section lengths (T/H/W) for arches with multimodal RoPE
     /// (Qwen2-VL, Qwen2.5-VL). `None` for every text-only arch — the
@@ -136,14 +133,14 @@ pub struct RotaryCache {
 }
 
 /// Cast an f32 cos/sin buffer to `dtype` (F32 / F16 / BF16) and
-/// upload via the active [`WeightSource`] allocator. Backend-neutral
+/// upload it through `weights`' allocator. Backend-neutral
 /// — used by the `*_from_gpuweights` constructors.
-fn upload_via_gpuweights<W: WeightSource + ?Sized>(
-    weights: &mut W,
+fn upload_via_gpuweights<A: DeviceAllocator>(
+    weights: &mut GpuWeights<A>,
     cache: &[f32],
     shape: &[usize],
     dtype: DType,
-) -> Result<GpuTensor> {
+) -> Result<GpuTensor<A::Home>> {
     // Converted in parallel into one typed buffer, then viewed as bytes. Pushing each element's bytes
     // onto a growing `Vec<u8>` was ~130 ms of gemma-4-26b's load: its tables run to 262144 positions.
     let bits: Vec<u16> = match dtype {
@@ -189,7 +186,7 @@ fn upload_cos_sin<A: DeviceAllocator>(
     max_pos: usize,
     rotary_dim: usize,
     dtype: DType,
-) -> Result<GpuTensor> {
+) -> Result<GpuTensor<A::Home>> {
     weights.alloc_packed_with(&[max_pos, rotary_dim], dtype, |table| {
         write_cos_sin(table, inv_freqs, rotary_dim, dtype)
     })
@@ -391,7 +388,7 @@ pub fn yarn_cos_sin_table(
     cache
 }
 
-impl RotaryCache {
+impl<H: Home> RotaryCache<H> {
     /// Backend-neutral, stream-free constructor. Computes the cos/sin
     /// tables on CPU and uploads them through `weights`' allocator
     /// ([`GpuWeights::alloc_packed_with`]), one table per cache.
@@ -402,7 +399,7 @@ impl RotaryCache {
     /// [`Self::new_partial_from_gpuweights`] (partial rotary),
     /// [`Self::new_longrope_from_gpuweights`], and
     /// [`Self::new_yarn_from_gpuweights`].
-    pub fn new_from_gpuweights<A: DeviceAllocator>(
+    pub fn new_from_gpuweights<A: DeviceAllocator<Home = H>>(
         weights: &mut GpuWeights<A>,
         head_dim: usize,
         max_pos: usize,
@@ -430,7 +427,7 @@ impl RotaryCache {
     /// `head_dim - rotary_dim` channels through unrotated. Covers
     /// no-scaling and Llama3 scaling; LongRoPE and YaRN have their own
     /// `*_from_gpuweights` constructors.
-    pub fn new_partial_from_gpuweights<A: DeviceAllocator>(
+    pub fn new_partial_from_gpuweights<A: DeviceAllocator<Home = H>>(
         weights: &mut GpuWeights<A>,
         head_dim: usize,
         rotary_dim: usize,
@@ -466,19 +463,8 @@ impl RotaryCache {
 
         let cos_sin_cache = upload_cos_sin(weights, &inv_freqs, max_pos, rotary_dim, dtype)?;
 
-        // Split `cos_cache` / `sin_cache` are wgpu-only — every
-        // kernel reads the unified `cos_sin_cache` above. Building +
-        // uploading two ~32 MB caches that nothing reads costs ~30-50ms
-        // on Llama-3.2-3B at max_pos = 131072, so skip them.
-        let (cos_cache, sin_cache) = (
-            unsafe { GpuTensor::new(std::ptr::null_mut(), &[0usize], dtype) },
-            unsafe { GpuTensor::new(std::ptr::null_mut(), &[0usize], dtype) },
-        );
-
         Ok(Self {
             cos_sin_cache,
-            cos_cache,
-            sin_cache,
             head_dim,
             mrope_section: None,
         })
@@ -486,7 +472,7 @@ impl RotaryCache {
 
     /// LongRoPE (Phi-3 `rope_scaling.type == "longrope"` / `"su"`)
     /// cos/sin cache, built on CPU and uploaded via the
-    /// [`WeightSource`] (f32 throughout, matching Python's float32
+    /// `weights`' allocator (f32 throughout, matching Python's float32
     /// `inv_freq` path).
     ///
     /// LongRoPE differs from the plain/Llama3 builder in exactly two
@@ -496,8 +482,8 @@ impl RotaryCache {
     /// `use_long_rope = max_model_len > original_max_position_embeddings`
     /// — vLLM builds both caches and indexes whichever; baking the
     /// selected one keeps a single cache and one kernel path.
-    pub fn new_longrope_from_gpuweights<W: WeightSource + ?Sized>(
-        weights: &mut W,
+    pub fn new_longrope_from_gpuweights<A: DeviceAllocator<Home = H>>(
+        weights: &mut GpuWeights<A>,
         head_dim: usize,
         rotary_dim: usize,
         extent: LongRopeExtent,
@@ -548,22 +534,16 @@ impl RotaryCache {
             });
 
         let cos_sin_cache = upload_via_gpuweights(weights, &cache, &[max_pos, rotary_dim], dtype)?;
-        let (cos_cache, sin_cache) = (
-            unsafe { GpuTensor::new(std::ptr::null_mut(), &[0usize], dtype) },
-            unsafe { GpuTensor::new(std::ptr::null_mut(), &[0usize], dtype) },
-        );
         Ok(Self {
             cos_sin_cache,
-            cos_cache,
-            sin_cache,
             head_dim,
             mrope_section: None,
         })
     }
 
     /// YaRN (`rope_scaling.type == "yarn"` — DeepSeek-V2 MLA, gpt-oss)
-    /// cos/sin cache, built on CPU and uploaded via the
-    /// [`WeightSource`], through the shared [`yarn_cos_sin_table`].
+    /// cos/sin cache, built on CPU and uploaded through `weights`' allocator, by the shared
+    /// [`yarn_cos_sin_table`].
     /// NTK-by-parts interpolation between the original frequencies and
     /// the ÷`factor` interpolated ones, ramped over the correction
     /// range; the cos/sin carry the mscale ratio, which is 1.0 for
@@ -574,8 +554,8 @@ impl RotaryCache {
     /// `rope_head_dim` is the rope-portion head dim: the full
     /// `head_dim` for standard attention, `qk_rope_head_dim` for MLA
     /// models.
-    pub fn new_yarn_from_gpuweights<W: WeightSource + ?Sized>(
-        weights: &mut W,
+    pub fn new_yarn_from_gpuweights<A: DeviceAllocator<Home = H>>(
+        weights: &mut GpuWeights<A>,
         rope_head_dim: usize,
         max_pos: usize,
         rope_theta: f64,
@@ -585,14 +565,8 @@ impl RotaryCache {
         let cache = yarn_cos_sin_table(rope_head_dim, max_pos, rope_theta, yarn);
         let cos_sin_cache =
             upload_via_gpuweights(weights, &cache, &[max_pos, rope_head_dim], dtype)?;
-        let (cos_cache, sin_cache) = (
-            unsafe { GpuTensor::new(std::ptr::null_mut(), &[0usize], dtype) },
-            unsafe { GpuTensor::new(std::ptr::null_mut(), &[0usize], dtype) },
-        );
         Ok(Self {
             cos_sin_cache,
-            cos_cache,
-            sin_cache,
             head_dim: rope_head_dim,
             mrope_section: None,
         })
@@ -615,7 +589,7 @@ impl RotaryCache {
     ///
     /// # Safety
     /// Same as `new_partial_from_gpuweights`.
-    pub fn new_proportional_from_gpuweights<A: DeviceAllocator>(
+    pub fn new_proportional_from_gpuweights<A: DeviceAllocator<Home = H>>(
         weights: &mut GpuWeights<A>,
         head_dim: usize,
         rotary_dim: usize,
@@ -635,15 +609,9 @@ impl RotaryCache {
             .collect();
 
         let cos_sin_cache = upload_cos_sin(weights, &inv_freqs, max_pos, rotary_dim, dtype)?;
-        let (cos_cache, sin_cache) = (
-            unsafe { GpuTensor::new(std::ptr::null_mut(), &[0usize], dtype) },
-            unsafe { GpuTensor::new(std::ptr::null_mut(), &[0usize], dtype) },
-        );
 
         Ok(Self {
             cos_sin_cache,
-            cos_cache,
-            sin_cache,
             head_dim,
             mrope_section: None,
         })

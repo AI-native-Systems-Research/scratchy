@@ -18,6 +18,8 @@ use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::tensor::{Home, Placement};
+
 /// A device-memory handle stored by the shared GPU containers
 /// (`GpuWeights` / `KvCachePool` / `GdnStatePool`) in `Vec<Self::Mem>`.
 ///
@@ -40,9 +42,13 @@ pub trait PoolMemory: Send + Sync {
 /// Implementations own the device memory they hand out and free it
 /// on drop (or transfer ownership out via a backend-specific method).
 pub trait DeviceAllocator: Send + Sync {
+    /// Where this allocator places a tensor, as the target's kernels bind it: minted with each
+    /// allocation ([`Placement`]), so a tensor placed here is bound by what it holds.
+    type Home: Home;
+
     /// Allocate `bytes` of device memory and copy `src_host` (host
-    /// memory) into it. Returns the device-visible pointer suitable
-    /// for [`GpuTensor::new`](crate::tensor::GpuTensor::new).
+    /// memory) into it. Returns where it was placed, for
+    /// [`GpuTensor::placed`](crate::tensor::GpuTensor::placed).
     ///
     /// The implementation synchronizes before returning, so the
     /// device sees the bytes by the time the caller receives the
@@ -53,7 +59,11 @@ pub trait DeviceAllocator: Send + Sync {
     /// `src_host` must point to `bytes` valid host bytes for the
     /// duration of this call. A unified-memory implementation `memcpy`s from
     /// `src_host`, so any host memory is fine.
-    unsafe fn alloc_and_copy_host(&mut self, src_host: *const u8, bytes: usize) -> Result<*mut u8>;
+    unsafe fn alloc_and_copy_host(
+        &mut self,
+        src_host: *const u8,
+        bytes: usize,
+    ) -> Result<Placement<Self::Home>>;
 
     /// Variant of [`alloc_and_copy_host`] that promises the resulting
     /// device pointer will only be bound to kernel arguments whose
@@ -86,7 +96,7 @@ pub trait DeviceAllocator: Send + Sync {
         src_host: *const u8,
         bytes: usize,
         _min_align: usize,
-    ) -> Result<*mut u8> {
+    ) -> Result<Placement<Self::Home>> {
         unsafe { self.alloc_and_copy_host(src_host, bytes) }
     }
 
@@ -100,7 +110,10 @@ pub trait DeviceAllocator: Send + Sync {
     /// No kernel may read the memory before the host has written it.
     ///
     /// [`alloc_and_copy_host`]: Self::alloc_and_copy_host
-    unsafe fn alloc_host_writable(&mut self, _bytes: usize) -> Result<Option<*mut u8>> {
+    unsafe fn alloc_host_writable(
+        &mut self,
+        _bytes: usize,
+    ) -> Result<Option<Placement<Self::Home>>> {
         Ok(None)
     }
 

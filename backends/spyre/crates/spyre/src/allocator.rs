@@ -298,6 +298,8 @@ impl PoolMemory for SpyreMem {
 }
 
 impl DeviceAllocator for SpyreAllocator {
+    /// Staging walks the host bytes at the pointer: the pointer is all a tensor's home is.
+    type Home = scratchy_tensors::Unplaced;
     type Stream = ();
     type Mem = SpyreMem;
 
@@ -320,7 +322,11 @@ impl DeviceAllocator for SpyreAllocator {
         Ok(())
     }
 
-    unsafe fn alloc_and_copy_host(&mut self, src_host: *const u8, bytes: usize) -> Result<*mut u8> {
+    unsafe fn alloc_and_copy_host(
+        &mut self,
+        src_host: *const u8,
+        bytes: usize,
+    ) -> Result<scratchy_tensors::Placement<Self::Home>> {
         // ⭐ ALIAS FIRST: a source inside a registered mmap needs no copy —
         // staging, its only reader, walks byte slices (the law stated on
         // [`HostBytes::as_slice`]), so the mapping's own pages are the
@@ -335,7 +341,7 @@ impl DeviceAllocator for SpyreAllocator {
                 offset,
                 len: bytes,
             });
-            return Ok(src_host as *mut u8);
+            return Ok(scratchy_tensors::Placement::unplaced(src_host as *mut u8));
         }
         // `SCRATCHY_LOAD_TIME`: the zero-fill and the copy are counted apart —
         // the copy is the pass's contract, the zero is `vec!`'s price for a
@@ -353,18 +359,21 @@ impl DeviceAllocator for SpyreAllocator {
         }
         let ptr = buf.as_mut_ptr();
         self.allocs.push(HostBytes::Owned(buf));
-        Ok(ptr)
+        Ok(scratchy_tensors::Placement::unplaced(ptr))
     }
 
     /// ⭐ THE SAME OWNED HOST BUFFER [`alloc_and_copy_host`](Self::alloc_and_copy_host) copies
     /// into, handed to the caller to write: this allocator's "device memory" is host bytes that
     /// staging walks, so a loader that builds a tensor on the host (a split, a repack) writes it
     /// here once instead of into a second buffer that is then copied.
-    unsafe fn alloc_host_writable(&mut self, bytes: usize) -> Result<Option<*mut u8>> {
+    unsafe fn alloc_host_writable(
+        &mut self,
+        bytes: usize,
+    ) -> Result<Option<scratchy_tensors::Placement<Self::Home>>> {
         let mut buf = vec![0u8; bytes];
         let ptr = buf.as_mut_ptr();
         self.allocs.push(HostBytes::Owned(buf));
-        Ok(Some(ptr))
+        Ok(Some(scratchy_tensors::Placement::unplaced(ptr)))
     }
 }
 
@@ -438,7 +447,7 @@ mod tests {
             .unwrap();
         let src = unsafe { backing.as_ptr().add(8) };
         // SAFETY: 16 valid bytes at `src` inside the mapping.
-        let ptr = unsafe { alloc.alloc_and_copy_host(src, 16) }.unwrap();
+        let ptr = unsafe { alloc.alloc_and_copy_host(src, 16) }.unwrap().ptr();
         assert_eq!(ptr as *const u8, src, "the alias IS the mapping's pointer");
 
         // The take hands the view out; dropping the allocator must not
@@ -456,7 +465,9 @@ mod tests {
         let mut alloc = SpyreAllocator::new();
         let src = [7u8; 32];
         // SAFETY: 32 valid bytes of `src`.
-        let ptr = unsafe { alloc.alloc_and_copy_host(src.as_ptr(), 32) }.unwrap();
+        let ptr = unsafe { alloc.alloc_and_copy_host(src.as_ptr(), 32) }
+            .unwrap()
+            .ptr();
         assert_ne!(
             ptr as *const u8,
             src.as_ptr(),
@@ -494,7 +505,9 @@ mod tests {
         let mut alloc = SpyreAllocator::new();
         let src = [5u8; 16];
         // SAFETY: 16 valid bytes of `src`.
-        let ptr = unsafe { alloc.alloc_and_copy_host(src.as_ptr(), 16) }.unwrap();
+        let ptr = unsafe { alloc.alloc_and_copy_host(src.as_ptr(), 16) }
+            .unwrap()
+            .ptr();
         assert!(
             alloc.share(ptr, 16).is_none(),
             "an owned buffer has no handle"

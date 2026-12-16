@@ -1523,6 +1523,9 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             };
     };
 
+    // The model's binder: every tensor its tapes bind, read straight off its field.
+    let binder = (metal_sources.binder(&resolver.typed, &dims, metal_tape_cmds.bound()))
+        .unwrap_or_else(|e| panic!("[metal binder] {}: {e}", model.source_stem));
     {
         let table = metal_tape_cmds
             .into_tokens(&resolver.typed, &resolver.named, &dims.weight_markers)
@@ -2688,6 +2691,9 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
 
         #[cfg(scratchy_target = "metal")]
         #resolver_tokens
+
+        #[cfg(scratchy_target = "metal")]
+        #binder
 
         #forward_table
 

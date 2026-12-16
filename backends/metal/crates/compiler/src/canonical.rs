@@ -36,7 +36,16 @@ use scratchy_target_metal::tape::step::{
     RowSource, StepRow,
 };
 
+use scratchy_target_metal::tape::kernel_constants::CodesLayout;
+use scratchy_target_metal::tape::lowered::WeightTensor;
 use scratchy_target_metal::tape::lowering::TapeHalf;
+
+use scratchy_forward_compiler_macro::codegen::ModelDims;
+use scratchy_forward_compiler_macro::stored::{Held, HeldTensor};
+use scratchy_tensors::bundle_roles::BundleRole;
+use scratchy_tensors::stored::Role as StoredRole;
+
+use crate::static_tape::{SourceBound, SourcesBound};
 
 use crate::steps_from_tape::{
     Assembled, MoeBits, OpColours, Recording, RowOperand, StepRefusal, UnrolledSteps, WeightRead,
@@ -147,118 +156,307 @@ impl SourceManifest {
         RotaryTables { global, sliding }
     }
 
-    /// The model's `ModelSources` impl: one arm per family, `ix => bundle at layer`. A family
-    /// whose field holds a typed handle (`handle`: its type and the marker of the DSL weights it
-    /// stands in for, by field base) is a source slot ([`slot`]): its arm matches the slot's `IX`
-    /// and reaches the field through the slot.
+    /// The model's source slots ([`slot`]): one per family whose field holds a typed handle
+    /// (`handle`: its type and the marker of the DSL weights it stands in for, by field base),
+    /// which reaches the field through the slot.
     pub fn resolver(
         &self,
         handle: &dyn Fn(&str) -> Option<(TokenStream, TokenStream)>,
     ) -> Resolver {
-        let r = quote!(::scratchy_target_metal::tape::lowered::SourceRef);
         let ids = quote!(::scratchy_target_metal::tape::ids);
         let (mut slots, mut typed) = (Vec::new(), std::collections::HashSet::new());
-        let arms = (0u32..).zip(&self.families).map(|(n, f)| {
+        for (n, f) in (0u32..).zip(&self.families) {
+            let Some((ty, weights)) = handle(&f.base) else {
+                continue;
+            };
             let (ix, base) = (Literal::u32_unsuffixed(n), format_ident!("{}", f.base));
-            // `device`: the field's device layer, copied out — a typed field's through its handle.
-            let (field, device, pat) = match handle(&f.base) {
-                Some((ty, weights)) => {
-                    let s = slot(SourceIx(n));
-                    typed.insert(SourceIx(n));
-                    slots.push(quote! {
-                        pub enum #s {}
-                        impl ::scratchy_target_metal::tape::typed::Source for #s {
-                            type Model = Weights;
-                            type Handle = #ty;
-                            type Weights = #weights;
-                            const IX: #ids::SourceIx = #ids::SourceIx(#ix);
-                            fn at(w: &Weights, layer: #ids::LayerId) -> &#ty {
-                                w.#base(layer.get())
-                            }
-                        }
-                    });
-                    let source = quote!(<#s as ::scratchy_target_metal::tape::typed::Source>);
-                    let field = quote!(#source::at(self, layer));
-                    (field.clone(), quote!(**#field), quote!(#source::IX))
+            let s = slot(SourceIx(n));
+            typed.insert(SourceIx(n));
+            slots.push(quote! {
+                pub enum #s {}
+                impl ::scratchy_target_metal::tape::typed::Source for #s {
+                    type Model = Weights;
+                    type Handle = #ty;
+                    type Weights = #weights;
+                    const IX: #ids::SourceIx = #ids::SourceIx(#ix);
+                    fn at(w: &Weights, layer: #ids::LayerId) -> &#ty {
+                        w.#base(layer.get())
+                    }
                 }
-                None => {
-                    let field = quote!(self.#base(layer.get()));
-                    (field.clone(), quote!(*#field), quote!(#ids::SourceIx(#ix)))
-                }
-            };
-            use WeightKind as K;
-            let bundle = match f.kind {
-                // Unbound until the pool builds the table (`Weights::build_rope_tables`).
-                K::CosSin => {
-                    return quote!(#pat => Some(#r::CosSin(self.#base.get()?.cos_sin_cache)),);
-                }
-                K::RmsNorm => quote!(RmsNorm),
-                K::LayerNorm => quote!(LayerNorm),
-                // A linear or an embedding table binds by role, through its storage's struct.
-                K::Linear | K::Embedding => {
-                    return quote!(#pat => Some(#r::Stored(&#device)),);
-                }
-                // A bundle binds by its roles, through the struct of each at its storage.
-                K::GemmaSwitchGlu
-                | K::GemmaRouter
-                | K::FusedMoe
-                | K::SharedFusedMoe
-                | K::GptOssMoe => {
-                    return quote!(#pat => Some(#r::Bundle(&#device)),);
-                }
-                K::GatedDeltaNet => quote!(GatedDeltaNet),
-                // The layered sinks accessor borrows; the SourceRef
-                // carries the `Copy` GpuTensor handle by value (same
-                // deref as the `weight_at` arm in codegen.rs).
-                K::AttnSinks => {
-                    return quote!(#pat => Some(#r::AttnSinks(#device)),);
-                }
-                K::Tensor => {
-                    return quote!(#pat => Some(#r::Tensor(#device)),);
-                }
-            };
-            quote!(#pat => Some(#r::#bundle(#field)),)
-        });
-        let arms = arms.collect::<Vec<_>>();
-        let names = self.families.iter().map(|f| f.base.as_str());
-        let layered = self.families.iter().any(|f| f.kind != WeightKind::CosSin);
-        let layer = if layered {
-            quote!(layer)
-        } else {
-            quote!(_layer)
+            });
+        }
+        Resolver {
+            tokens: quote!(#(#slots)*),
+            typed,
+            named: self.named.clone(),
+        }
+    }
+
+    /// The model's `BindSources` impl: per device class, every tensor its tapes bind (`bound`),
+    /// each a straight read of its field at each layer they bind it at — through its family's
+    /// typed handle (`typed`) where it has one, its role's field of the struct its storage
+    /// generates (`dims`) — its packed codes stored as every command reading them reads them.
+    pub fn binder(
+        &self,
+        typed: &std::collections::HashSet<SourceIx>,
+        dims: &ModelDims,
+        bound: &SourcesBound,
+    ) -> Result<TokenStream, String> {
+        let m = quote!(::scratchy_target_metal::interpreter::metal);
+        let lowered = quote!(::scratchy_target_metal::tape::lowered);
+        let mut arms = Vec::new();
+        let (mut binds_any, mut binds_codes) = (false, false);
+        for class in crate::static_tape::CLASSES {
+            let slots = (bound.classes().iter()).find(|c| c.class == class);
+            let slots = slots.map_or(&[][..], |c| c.sources.as_slice());
+            let mut binds = Vec::new();
+            for b in slots {
+                let (bind, codes) = self.bind_one(b, typed, dims)?;
+                binds.push(bind);
+                binds_codes |= codes;
+            }
+            binds_any |= !binds.is_empty();
+            let v = format_ident!("{class:?}");
+            arms.push(quote!(#lowered::GenClass::#v => { #(#binds)* }));
+        }
+        // The allocator stores packed codes as their readers read them; a model binding none
+        // reads nothing of it.
+        let allocator = match binds_codes {
+            true => format_ident!("allocator"),
+            false => format_ident!("_allocator"),
         };
         // A model every canonical of which metal refused (dense MoE) binds no source at all.
-        let (ix, body) = if arms.is_empty() {
-            (quote!(_ix), quote!(None))
-        } else {
-            let body = quote! {
-                match ix {
+        let body = if binds_any {
+            quote! {
+                let mut table = #m::SourceTable::default();
+                match class {
                     #(#arms)*
-                    _ => None,
                 }
-            };
-            (quote!(ix), body)
+                Ok(table)
+            }
+        } else {
+            quote! {
+                let _ = class;
+                Ok(#m::SourceTable::default())
+            }
         };
-        let tokens = quote! {
-            #(#slots)*
-            impl ::scratchy_target_metal::tape::lowered::ModelSources for Weights {
-                const SOURCES: &'static [&'static str] = &[#(#names),*];
-                fn source(&self, #ix: #ids::SourceIx, #layer: #ids::LayerId) -> Option<#r<'_>> {
+        Ok(quote! {
+            impl #m::BindSources for Weights {
+                fn bind_sources(
+                    &self,
+                    #allocator: &::scratchy_target_metal::MetalAllocator,
+                    class: #lowered::GenClass,
+                ) -> ::core::result::Result<#m::SourceTable, #m::WorkerError> {
                     #body
                 }
             }
+        })
+    }
+
+    /// The binding of the tensor `b` at each layer its tapes bind it at, and whether it binds
+    /// packed codes (which the allocator stores as their readers read them).
+    fn bind_one(
+        &self,
+        b: &SourceBound,
+        typed: &std::collections::HashSet<SourceIx>,
+        dims: &ModelDims,
+    ) -> Result<(TokenStream, bool), String> {
+        let m = quote!(::scratchy_target_metal::interpreter::metal);
+        let ids = quote!(::scratchy_target_metal::tape::ids);
+        let (ix, which) = (b.ix, b.which);
+        let f = &self.families[ix.0 as usize];
+        let (name, base) = (f.base.as_str(), format_ident!("{}", f.base));
+        let what = format!("family `{name}` ({:?}) {which:?}", f.kind);
+        // The layer's value, by reference (`layer`, whose fields a read reaches through its
+        // handle's `Deref`) and copied out (`value`): through its typed handle where it has one.
+        let (layer, value) = if typed.contains(&ix) {
+            let s = slot(ix);
+            let at = quote!(<#s as ::scratchy_target_metal::tape::typed::Source>::at(self, #ids::LayerId(l)));
+            (at.clone(), quote!(**#at))
+        } else {
+            (quote!(self.#base(l)), quote!(*self.#base(l)))
         };
-        let named = self.named.clone();
-        Resolver {
-            tokens,
-            typed,
-            named,
+        let absent = |why: &str| {
+            let why = format_ident!("{why}");
+            quote!(at.miss(#m::SourceMiss::#why))
+        };
+        let plain = |t: TokenStream| HeldTensor {
+            path: t,
+            packed: false,
+        };
+        use StoredRole as R;
+        use WeightKind as K;
+        use WeightTensor as T;
+        let tensor = match (&f.kind, which) {
+            (K::CosSin, T::Weight) => {
+                let unbuilt = absent("RopeUnbuilt");
+                plain(quote!(self.#base.get().ok_or(#unbuilt)?.cos_sin_cache))
+            }
+            (K::RmsNorm | K::LayerNorm, T::Weight) => plain(quote!(#layer.weight)),
+            (K::LayerNorm, T::Bias) => {
+                let none = absent("NoTensor");
+                plain(quote!(#layer.bias.ok_or(#none)?))
+            }
+            (K::AttnSinks | K::Tensor, T::Weight) => plain(value),
+            (K::GatedDeltaNet, T::GdnConv1d) => plain(quote!(#layer.conv1d)),
+            (K::GatedDeltaNet, T::GdnALog) => plain(quote!(#layer.a_log)),
+            (K::GatedDeltaNet, T::GdnDtBias) => plain(quote!(#layer.dt_bias)),
+            (K::GatedDeltaNet, T::GdnNorm) => plain(quote!(#layer.norm)),
+            (K::GatedDeltaNet, T::GdnConvBias) => {
+                let none = absent("NoTensor");
+                plain(quote!(#layer.conv_bias.ok_or(#none)?))
+            }
+            (K::GatedDeltaNet, T::GdnSkip) => {
+                let none = absent("NoTensor");
+                plain(quote!(#layer.d.ok_or(#none)?))
+            }
+            (K::Linear | K::Embedding, _) => {
+                let role = match which {
+                    T::Weight => R::Codes,
+                    T::Scale => R::Scale,
+                    T::Offset => R::Offset,
+                    T::Bias => R::Bias,
+                    _ => return Err(format!("{what}: a stored weight holds no such tensor")),
+                };
+                held_tensor(dims, name, &what, (layer, value), |held, under| {
+                    held.tensor(None, role, under)
+                })?
+            }
+            (
+                K::GemmaSwitchGlu | K::GemmaRouter | K::FusedMoe | K::SharedFusedMoe | K::GptOssMoe,
+                _,
+            ) => held_tensor(dims, name, &what, (layer, value), |held, under| {
+                (BUNDLE_ROLES.iter())
+                    .filter(|&&(t, _, _)| t == which)
+                    .find_map(|&(_, at, role)| held.tensor(Some(at), role, under.clone()))
+            })?,
+            (_, _) => return Err(format!("{what}: its family holds no such tensor")),
+        };
+        let n = Literal::u32_unsuffixed(ix.0);
+        let which_v = format_ident!("{which:?}");
+        let HeldTensor { path, packed } = tensor;
+        let at = quote! {
+            let at = #m::SourceAt {
+                ix: #ids::SourceIx(#n),
+                source: #name,
+                which: ::scratchy_target_metal::tape::lowered::WeightTensor::#which_v,
+                layer: #ids::LayerId(l),
+            };
+        };
+        // Each run of layers bound alike: packed codes by the way their readers read them.
+        let runs: Vec<(TokenStream, Vec<u32>)> = if packed {
+            (b.codes(&what).map_err(|e| e.0)?.into_iter())
+                .map(|(codes, layers)| {
+                    let codes = codes_tokens(codes);
+                    (
+                        quote!(table.bind_codes(allocator, at, #path, #codes)?;),
+                        layers,
+                    )
+                })
+                .collect()
+        } else {
+            let layers = b.layers.keys().copied().collect();
+            vec![(quote!(table.bind(at, #path);), layers)]
+        };
+        let runs = runs.into_iter().map(|(bind, layers)| {
+            let layers: Vec<Literal> = layers.into_iter().map(Literal::u32_suffixed).collect();
+            match &layers[..] {
+                [one] => quote!({ let l = #one; #at #bind }),
+                many => quote!(for l in [#(#many),*] { #at #bind }),
+            }
+        });
+        Ok((quote!(#(#runs)*), packed))
+    }
+}
+
+/// The tensor `of` picks out of the struct field family `base` is held as, read off `layer` (a
+/// reference to its value, and the value): the struct's, or, for a family whose layers are held
+/// at several structs, a `match` over the enum of them, each arm its struct's. Every struct must
+/// hold it, and all of them alike packed or not.
+fn held_tensor(
+    dims: &ModelDims,
+    base: &str,
+    what: &str,
+    (layer, value): (TokenStream, TokenStream),
+    of: impl Fn(&Held, TokenStream) -> Option<HeldTensor>,
+) -> Result<HeldTensor, String> {
+    let Some((family, helds)) = dims.held(base) else {
+        return Err(format!("{what}: its field is held at no storage"));
+    };
+    let missing =
+        |held: &Held| format!("{what}: its struct `{}` holds no such tensor", held.ident());
+    match helds {
+        [one] => of(one, layer).ok_or_else(|| missing(one)),
+        layers => {
+            let mut arms = Vec::new();
+            let mut packed = None;
+            for held in layers {
+                let v = held.ident();
+                let t = of(held, quote!(x)).ok_or_else(|| missing(held))?;
+                if packed.is_some_and(|p| p != t.packed) {
+                    return Err(format!(
+                        "{what}: its layers' structs hold it packed and not"
+                    ));
+                }
+                packed = Some(t.packed);
+                let path = t.path;
+                arms.push(quote!(__stored::#family::#v(x) => #path,));
+            }
+            Ok(HeldTensor {
+                path: quote!(match #value { #(#arms)* }),
+                packed: packed.unwrap_or(false),
+            })
         }
     }
 }
 
-/// A model's resolver, the families it declared a source slot ([`slot`]) for, and the families
-/// the model names itself ([`ModelNamed`]).
+/// `codes`, as an expression.
+fn codes_tokens(codes: CodesLayout) -> TokenStream {
+    let c = quote!(::scratchy_target_metal::tape::kernel_constants::CodesLayout);
+    match codes {
+        CodesLayout::AsWritten => quote!(#c::AsWritten),
+        CodesLayout::Offset8 => quote!(#c::Offset8),
+        CodesLayout::Planes { k } => {
+            let k = Literal::u32_unsuffixed(k);
+            quote!(#c::Planes { k: #k })
+        }
+    }
+}
+
+/// The bundle role and stored role each bundle tensor binding reads: the one table of which
+/// role's codes, scale and offset each is. A binding several roles answer (the router: a linear,
+/// a corrected router's bare parameter or gpt-oss's; the score bias: a correction or gpt-oss's
+/// router bias) reads the one its bundle holds; no bundle kind holds two.
+const BUNDLE_ROLES: [(WeightTensor, BundleRole, StoredRole); 20] = {
+    use BundleRole as P;
+    use StoredRole as R;
+    use WeightTensor as T;
+    [
+        (T::GemmaRouterGate, P::Proj, R::Codes),
+        (T::GemmaPerExpertScale, P::PerExpertScale, R::Codes),
+        (T::GemmaRouterScale, P::Scale, R::Codes),
+        (T::MoeRouterGate, P::Router, R::Codes),
+        (T::MoeRouterGate, P::CorrectedRouter, R::Codes),
+        (T::MoeRouterGate, P::GptOssRouter, R::Codes),
+        (T::MoeRouterBias, P::Correction, R::Codes),
+        (T::MoeRouterBias, P::RouterBias, R::Codes),
+        (T::MoeExpertGateLinearBias, P::GateBias, R::Codes),
+        (T::MoeExpertUpLinearBias, P::UpBias, R::Codes),
+        (T::MoeExpertDownLinearBias, P::DownBias, R::Codes),
+        (T::MoeExpertGateW, P::Gate, R::Codes),
+        (T::MoeExpertGateS, P::Gate, R::Scale),
+        (T::MoeExpertGateB, P::Gate, R::Offset),
+        (T::MoeExpertUpW, P::Up, R::Codes),
+        (T::MoeExpertUpS, P::Up, R::Scale),
+        (T::MoeExpertUpB, P::Up, R::Offset),
+        (T::MoeExpertDownW, P::Down, R::Codes),
+        (T::MoeExpertDownS, P::Down, R::Scale),
+        (T::MoeExpertDownB, P::Down, R::Offset),
+    ]
+};
+
+/// The model's source slots, the families it declared one for ([`slot`]), and the families the
+/// model names itself ([`ModelNamed`]).
 pub struct Resolver {
     pub tokens: TokenStream,
     pub typed: std::collections::HashSet<SourceIx>,

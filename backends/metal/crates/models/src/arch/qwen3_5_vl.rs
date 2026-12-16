@@ -115,10 +115,10 @@ mod green_gate {
         }
 
         // Single allocator shared between GpuWeights (loader arena) and
-        // GpuDevice (worker-side buffer_for), exactly as the metal worker
+        // GpuDevice (worker side), exactly as the metal worker
         // does (gpu_worker.rs): MetalAllocator::clone shares the
         // arena vec via Arc<Mutex<…>>, so a weight uploaded through the
-        // GpuWeights clone is reachable via the GpuDevice clone.
+        // GpuWeights clone lives in the GpuDevice clone's buffers.
         let device_arc = Arc::new(raw_device);
         let allocator = MetalAllocator::new((*device_arc).clone());
         let mut device = GpuDevice::new(device_arc.clone(), Arc::new(allocator.clone()));

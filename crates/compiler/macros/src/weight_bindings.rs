@@ -839,7 +839,7 @@ mod tests {
         .expect("derives");
         assert_eq!(
             ty_of(&tw, "w").as_deref(),
-            Some("crate::__gpu::layers::RmsNorm")
+            Some("crate::__gpu::layers::RmsNorm<crate::__gpu::weights::Home>")
         );
 
         let tw = tape_weights(

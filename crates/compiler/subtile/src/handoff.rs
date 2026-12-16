@@ -590,7 +590,7 @@ impl WeightKind {
     /// Exhaustive by construction: adding a variant without a row here is a build error.
     pub const fn rust_type_name(&self) -> Option<&'static str> {
         Some(match self {
-            Self::RmsNorm => "&crate::__gpu::layers::RmsNorm",
+            Self::RmsNorm => "&crate::__gpu::layers::RmsNorm<crate::__gpu::weights::Home>",
             // A linear's or an embedding table's type is the struct its storage generates
             // (`__stored`), a bundle's the struct of its roles at theirs.
             Self::Linear
@@ -602,15 +602,17 @@ impl WeightKind {
             | Self::GptOssMoe => {
                 return None;
             }
-            Self::LayerNorm => "&crate::__gpu::layers::LayerNorm",
-            Self::GatedDeltaNet => "&crate::__gpu::layers::GatedDeltaNetLayer",
+            Self::LayerNorm => "&crate::__gpu::layers::LayerNorm<crate::__gpu::weights::Home>",
+            Self::GatedDeltaNet => {
+                "&crate::__gpu::layers::GatedDeltaNetLayer<crate::__gpu::weights::Home>"
+            }
             // NOTE: no leading `&` — this one is passed by value.
-            Self::CosSin => "crate::__gpu::tensor::GpuTensor",
+            Self::CosSin => "crate::__gpu::tensor::GpuTensor<crate::__gpu::weights::Home>",
             // NOTE: no leading `&` — a per-layer plain dense
             // `[num_heads]` GpuTensor, taken verbatim at load.
-            Self::AttnSinks => "crate::__gpu::tensor::GpuTensor",
+            Self::AttnSinks => "crate::__gpu::tensor::GpuTensor<crate::__gpu::weights::Home>",
             // NOTE: no leading `&` — a plain dense GpuTensor, taken verbatim at load.
-            Self::Tensor => "crate::__gpu::tensor::GpuTensor",
+            Self::Tensor => "crate::__gpu::tensor::GpuTensor<crate::__gpu::weights::Home>",
         })
     }
 }

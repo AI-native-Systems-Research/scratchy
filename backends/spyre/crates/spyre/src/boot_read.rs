@@ -712,6 +712,7 @@ mod tests {
                 len,
             )
             .unwrap()
+            .ptr()
         };
         let p0 = view(head, sizes[0]);
         let p1 = view(head + sizes[0], sizes[1]);

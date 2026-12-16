@@ -1,31 +1,187 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The one take of a stored weight's tensors ([`scratchy_tensors::stored`]): the loader
-//! `#[forward]` generates for each storage calls it once per role, with the role's checkpoint
-//! name and the element its storage states. It is the data→type door: the tensor's dtype and
-//! extent are checked against the storage here, and nowhere after.
+//! The takes of a stored weight's tensors ([`scratchy_tensors::stored`]): the loader `#[forward]`
+//! generates for each storage calls one per role, with the role's checkpoint name, its declared
+//! extents and the rule its storage states the element by, a type per rule ([`Elem`]), so each
+//! take is compiled to its rule. Each goes through the one door ([`GpuWeights::door`]): the
+//! tensor's header is checked against the extents and the rule there, before any byte is read,
+//! and nowhere after.
+
+use std::marker::PhantomData;
 
 use anyhow::Result;
 use scratchy_tensors::stored::Number;
-use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
+use scratchy_tensors::{DType, DeviceAllocator, GpuTensor, Home};
 
 use crate::weights::GpuWeights;
 
-/// How a role's element is stored, as its storage states it.
+/// A dtype a storage states, as a type.
+pub trait Dtype {
+    const DTYPE: DType;
+}
+
+/// Each [`DType`] as a [`Dtype`].
+pub mod dtype {
+    use super::{DType, Dtype};
+
+    macro_rules! dtypes {
+        ($($d:ident),+ $(,)?) => {$(
+            #[doc = concat!("`DType::", stringify!($d), "`, as a [`Dtype`].")]
+            pub enum $d {}
+            impl Dtype for $d {
+                const DTYPE: DType = DType::$d;
+            }
+        )+};
+    }
+    dtypes!(F16, BF16, F32, U32, I64, I32, U8, Fp8E4m3);
+}
+
+/// What a rule does to a tensor's bytes on their way from the checkpoint to the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Elem {
-    /// A number format the storage names: the tensor is taken as stored, and must be this dtype.
-    Stated(DType),
-    /// Whatever dtype the checkpoint stores it in: taken as stored, and where the model pins its
-    /// scale dtype (the dtype its kernels read scales as), it must be that one.
-    Checkpoint,
-    /// The model's activation dtype: the checkpoint's floats cast to it.
-    Act,
-    /// Whatever dtype the checkpoint stores it in, taken as stored: a tensor its op reads as
-    /// the checkpoint holds it (a norm's gain, a router's input scale).
+pub enum Hold {
+    /// Its bytes as stored.
     AsStored,
-    /// F32, the checkpoint's floats widened: a tensor its op computes with in f32 (a bias routing
-    /// adds to its scores).
+    /// The checkpoint's floats cast to the model's activation dtype.
+    Act,
+    /// The checkpoint's floats widened to `f32`.
     F32,
+}
+
+/// The rule a role's element is stored by, as its storage states it: a type per rule, passed
+/// as its value (a unit), so every take is compiled to the one rule it follows.
+pub trait Elem: Copy {
+    /// What it does to the tensor's bytes.
+    const HOLD: Hold;
+    /// The dtype the checkpoint must store the tensor at, given the model's pinned scale dtype;
+    /// `None` where any is held (a float, where the rule casts or widens).
+    fn stated(pinned: Option<DType>) -> Option<DType>;
+}
+
+/// A number format the storage names: the tensor is taken as stored, and must be `D`.
+pub struct Stated<D>(PhantomData<fn() -> D>);
+
+impl<D> Clone for Stated<D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D> Copy for Stated<D> {}
+
+impl<D: Dtype> Stated<D> {
+    /// The rule, as the value a take is passed.
+    pub const RULE: Self = Self(PhantomData);
+}
+
+impl<D: Dtype> Elem for Stated<D> {
+    const HOLD: Hold = Hold::AsStored;
+    fn stated(_: Option<DType>) -> Option<DType> {
+        Some(D::DTYPE)
+    }
+}
+
+/// Whatever dtype the checkpoint stores it in: taken as stored, and where the model pins its
+/// scale dtype (the dtype its kernels read scales as), it must be that one.
+#[derive(Clone, Copy, Debug)]
+pub struct Checkpoint;
+
+impl Elem for Checkpoint {
+    const HOLD: Hold = Hold::AsStored;
+    fn stated(pinned: Option<DType>) -> Option<DType> {
+        pinned
+    }
+}
+
+/// The model's activation dtype: the checkpoint's floats cast to it.
+#[derive(Clone, Copy, Debug)]
+pub struct Act;
+
+impl Elem for Act {
+    const HOLD: Hold = Hold::Act;
+    fn stated(_: Option<DType>) -> Option<DType> {
+        None
+    }
+}
+
+/// Whatever dtype the checkpoint stores it in, taken as stored: a tensor its op reads as the
+/// checkpoint holds it (a norm's gain, a router's input scale).
+#[derive(Clone, Copy, Debug)]
+pub struct AsStored;
+
+impl Elem for AsStored {
+    const HOLD: Hold = Hold::AsStored;
+    fn stated(_: Option<DType>) -> Option<DType> {
+        None
+    }
+}
+
+/// F32, the checkpoint's floats widened: a tensor its op computes with in f32 (a bias routing
+/// adds to its scores).
+#[derive(Clone, Copy, Debug)]
+pub struct F32;
+
+impl Elem for F32 {
+    const HOLD: Hold = Hold::F32;
+    fn stated(_: Option<DType>) -> Option<DType> {
+        None
+    }
+}
+
+/// The extents a take declares its tensor at, which the door checks the header against.
+pub(crate) trait Declared {
+    /// Whether a tensor stored at `shape` is at them.
+    fn admits(&self, shape: &[usize]) -> bool;
+    /// The refusal of a tensor `name` stored at `shape`.
+    fn refusal(&self, name: &str, shape: &[usize]) -> StoredError;
+}
+
+/// Extents `shape`, exactly.
+pub(crate) struct Shape<'a>(pub(crate) &'a [usize]);
+
+impl Declared for Shape<'_> {
+    fn admits(&self, shape: &[usize]) -> bool {
+        shape == self.0
+    }
+    fn refusal(&self, name: &str, shape: &[usize]) -> StoredError {
+        StoredError::Shape {
+            tensor: name.to_string(),
+            stored: shape.to_vec(),
+            stated: self.0.to_vec(),
+        }
+    }
+}
+
+/// `numel` elements, of any extents: a weight whose checkpoint holds its rows as a matrix or
+/// as a stack of blocks ([`as_rows`]).
+pub(crate) struct Numel(pub(crate) usize);
+
+impl Declared for Numel {
+    fn admits(&self, shape: &[usize]) -> bool {
+        shape.iter().product::<usize>() == self.0
+    }
+    fn refusal(&self, name: &str, shape: &[usize]) -> StoredError {
+        StoredError::Numel {
+            tensor: name.to_string(),
+            stored: shape.iter().product(),
+            stated: self.0,
+        }
+    }
+}
+
+/// Rows of extents `row`, any count of them: a part of a weight packed from several tensors'
+/// rows.
+pub(crate) struct RowsOf<'a>(pub(crate) &'a [usize]);
+
+impl Declared for RowsOf<'_> {
+    fn admits(&self, shape: &[usize]) -> bool {
+        shape.split_first().is_some_and(|(_, row)| row == self.0)
+    }
+    fn refusal(&self, name: &str, shape: &[usize]) -> StoredError {
+        StoredError::RowWidth {
+            tensor: name.to_string(),
+            stored: shape.to_vec(),
+            stated: self.0.to_vec(),
+        }
+    }
 }
 
 /// A stored tensor that is not what its storage states.
@@ -107,21 +263,9 @@ impl std::fmt::Display for StoredError {
 
 impl std::error::Error for StoredError {}
 
-impl Elem {
-    /// The dtype it states, given the model's pinned scale dtype; `None` where it states none.
-    pub(crate) fn dtype(self, pinned: Option<DType>) -> Option<DType> {
-        match self {
-            Self::Stated(d) => Some(d),
-            Self::Checkpoint => pinned,
-            Self::F32 => Some(DType::F32),
-            Self::Act | Self::AsStored => None,
-        }
-    }
-}
-
 /// A stack of blocks `[H, R, C]` (a per-head matmul's, MLX's `MultiLinear`) as its `H·R` rows: a
 /// block's scale and offset run along its row, so each row reads its own wherever it sits.
-fn as_rows(t: GpuTensor) -> GpuTensor {
+fn as_rows<H: Home>(t: GpuTensor<H>) -> GpuTensor<H> {
     match t.ndim() {
         3 => {
             let (blocks, rows, cols) = (t.dim(0), t.dim(1), t.dim(2));
@@ -131,63 +275,38 @@ fn as_rows(t: GpuTensor) -> GpuTensor {
     }
 }
 
-/// `dtype`, the tensor `name`'s, against the dtype `stated` (where one is).
-fn check_dtype(name: &str, dtype: DType, stated: Option<DType>) -> Result<()> {
-    match stated {
-        Some(stated) if dtype != stated => Err(StoredError::Dtype {
-            tensor: name.to_string(),
-            stored: dtype,
-            stated,
-        }
-        .into()),
-        _ => Ok(()),
-    }
-}
-
-/// The tensor `name`, stored as `elem` states: taken as stored, or cast to the activation dtype.
-fn take_as<A: DeviceAllocator>(
+/// The tensor `name`, stored by the rule `elem`, holding `numel` elements: taken whole, as its
+/// rows.
+pub fn take<E: Elem, A: DeviceAllocator>(
     gw: &mut GpuWeights<A>,
     name: &str,
-    elem: Elem,
-) -> Result<GpuTensor> {
-    let t = match elem {
-        Elem::Stated(_) | Elem::Checkpoint | Elem::AsStored => gw.take_keep_dtype(name)?,
-        Elem::Act => gw.take(name)?,
-        Elem::F32 => gw.take_as_dtype(name, DType::F32)?,
-    };
-    check_dtype(name, t.dtype(), elem.dtype(gw.rmsnorm_scale_dtype()))?;
-    Ok(t)
-}
-
-/// The tensor `name`, stored as `elem` states, holding `numel` elements.
-pub fn take<A: DeviceAllocator>(
-    gw: &mut GpuWeights<A>,
-    name: &str,
-    elem: Elem,
+    elem: E,
     numel: usize,
-) -> Result<GpuTensor> {
-    let t = take_as(gw, name, elem)?;
-    if t.numel() != numel {
-        return Err(StoredError::Numel {
-            tensor: name.to_string(),
-            stored: t.numel(),
-            stated: numel,
-        }
-        .into());
-    }
-    Ok(as_rows(t))
+) -> Result<GpuTensor<A::Home>> {
+    gw.take_whole(name, elem, Numel(numel)).map(as_rows)
 }
 
-/// The tensors `names`, each in rows of `row` (`[cols]` a matrix's, `[]` a vector's) stored as
-/// `elem` states, as one tensor of their `rows` rows in order, each part at the first's dtype.
+/// The tensor `name`, of extents `shape` exactly, stored by the rule `elem`: taken whole. An
+/// expert bank's, every expert's `[N, W]` stacked, is `[E, N, W]`.
+pub fn take_shaped<E: Elem, A: DeviceAllocator, const R: usize>(
+    gw: &mut GpuWeights<A>,
+    name: &str,
+    elem: E,
+    shape: [usize; R],
+) -> Result<GpuTensor<A::Home>> {
+    gw.take_whole(name, elem, Shape(&shape))
+}
+
+/// The tensors `names`, each in rows of `row` (`[cols]` a matrix's, `[]` a vector's) stored by
+/// the rule `elem`, as one tensor of their `rows` rows in order, each part at the first's dtype.
 /// Each stays in the store, as another weight may be built from it too.
-pub fn take_rows<A: DeviceAllocator, const N: usize, const R: usize>(
+pub fn take_rows<E: Elem, A: DeviceAllocator, const N: usize, const R: usize>(
     gw: &mut GpuWeights<A>,
     names: [&str; N],
-    elem: Elem,
+    elem: E,
     rows: usize,
     row: [usize; R],
-) -> Result<GpuTensor> {
+) -> Result<GpuTensor<A::Home>> {
     const {
         assert!(
             N > 1,
@@ -197,107 +316,101 @@ pub fn take_rows<A: DeviceAllocator, const N: usize, const R: usize>(
     gw.take_rows(names, elem, rows, &row)
 }
 
-/// An expert bank's tensor `name`: every expert's `[N, W]`, stacked `[E, N, W]` (or the same rows,
-/// `[E·N, W]`), stored as `elem` states. Taken whole, as stored.
-pub fn take_bank<A: DeviceAllocator>(
+/// An expert bank whose checkpoint holds each of its `E` experts' own `[N, W]` at `names`, in
+/// order, stored by the rule `elem`, as one `[E, N, W]` tensor: one allocation, each expert's
+/// copied into its slab.
+pub fn take_experts<R: Elem, A: DeviceAllocator, const E: usize>(
     gw: &mut GpuWeights<A>,
-    name: &str,
-    elem: Elem,
-    [experts, rows, cols]: [usize; 3],
-) -> Result<GpuTensor> {
-    let t = take_as(gw, name, elem)?;
-    match *t.shape() {
-        [e, n, w] if [e, n, w].map(|d| d as usize) == [experts, rows, cols] => Ok(t),
-        [r, w] if (r as usize, w as usize) == (experts * rows, cols) => {
-            Ok(t.reshape(&[experts, rows, cols]))
-        }
-        _ => Err(StoredError::Shape {
-            tensor: name.to_string(),
-            stored: t.shape().iter().map(|&d| d as usize).collect(),
-            stated: vec![experts, rows, cols],
-        }
-        .into()),
-    }
-}
-
-/// An expert bank whose checkpoint holds each of its `E` experts' own `[N, W]` at
-/// `{stem}.{e}.{leaf}`, stored as `elem` states, as one `[E, N, W]` tensor: one allocation, each
-/// expert's copied into its slab.
-pub fn take_experts<A: DeviceAllocator, const E: usize>(
-    gw: &mut GpuWeights<A>,
-    stem: &str,
-    leaf: &str,
-    elem: Elem,
+    names: [&str; E],
+    elem: R,
     [rows, cols]: [usize; 2],
-) -> Result<GpuTensor> {
-    let names: [String; E] = std::array::from_fn(|e| format!("{stem}.{e}.{leaf}"));
+) -> Result<GpuTensor<A::Home>> {
     gw.take_stacked(&names, [rows, cols], elem)
 }
 
 /// The `P` expert banks a checkpoint fuses into the one tensor `name`, `[E, P·N, W]` (each
-/// expert's rows the banks' rows in order), stored as `elem` states: each bank `[E, N, W]`. One
-/// bank is the tensor itself, taken whole.
-pub fn take_parts<A: DeviceAllocator, const P: usize>(
+/// expert's rows the banks' rows in order), stored by the rule `elem`: each bank `[E, N, W]`.
+pub fn take_parts<R: Elem, A: DeviceAllocator, const P: usize>(
     gw: &mut GpuWeights<A>,
     name: &str,
-    elem: Elem,
-    [experts, rows, cols]: [usize; 3],
-) -> Result<[GpuTensor; P]> {
-    if P == 1 {
-        return take_bank(gw, name, elem, [experts, rows, cols]).map(|t| [t; P]);
-    }
-    gw.take_split::<P>(name, [experts, rows, cols], elem)
+    elem: R,
+    extents: [usize; 3],
+) -> Result<[GpuTensor<A::Home>; P]> {
+    const { assert!(P > 1, "a fused tensor holds two banks or more") };
+    gw.take_split::<R, P>(name, extents, elem)
 }
 
-/// The tensor `name`, of extents `shape` exactly, stored as `elem` states: taken whole.
-pub fn take_shaped<A: DeviceAllocator, const R: usize>(
-    gw: &mut GpuWeights<A>,
-    name: &str,
-    elem: Elem,
-    shape: [usize; R],
-) -> Result<GpuTensor> {
-    let t = take_as(gw, name, elem)?;
-    let stored: Vec<usize> = t.shape().iter().map(|&d| d as usize).collect();
-    if stored != shape {
-        return Err(StoredError::Shape {
-            tensor: name.to_string(),
-            stored,
-            stated: shape.to_vec(),
-        }
-        .into());
-    }
-    Ok(t)
-}
-
-/// A number a dequant reads, and the dtype a tensor of it is held as.
-#[derive(Clone, Copy, Debug)]
-pub struct Held {
+/// A number format a storage states, held as the dtype `D`: the rule [`Stated<D>`]'s, with the
+/// number a dequant decodes each element as.
+pub struct Numbered<D> {
     pub number: Number,
-    pub dtype: DType,
+    held: PhantomData<fn() -> D>,
 }
 
-/// A storage's codes as a dequant reads them: the tensor at `suffix`, each code a `code`, a row's
+impl<D> Clone for Numbered<D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D> Copy for Numbered<D> {}
+
+impl<D: Dtype> Numbered<D> {
+    pub const fn of(number: Number) -> Self {
+        Self {
+            number,
+            held: PhantomData,
+        }
+    }
+}
+
+impl<D: Dtype> Elem for Numbered<D> {
+    const HOLD: Hold = Hold::AsStored;
+    fn stated(_: Option<DType>) -> Option<DType> {
+        Some(D::DTYPE)
+    }
+}
+
+/// A rule a dequant decodes a scale's or offset's elements by.
+pub trait Decoded: Elem {
+    /// The number each element of the tensor `name`, held as `held`, is.
+    fn number(&self, name: &str, held: DType) -> Result<Number>;
+    /// The dtype a weight it scales dequantizes to where the model casts to none: the scale's
+    /// own float, or `f32`.
+    fn dequantized(held: DType) -> DType;
+}
+
+impl<D: Dtype> Decoded for Numbered<D> {
+    fn number(&self, _: &str, _: DType) -> Result<Number> {
+        Ok(self.number)
+    }
+    fn dequantized(_: DType) -> DType {
+        DType::F32
+    }
+}
+
+impl Decoded for Checkpoint {
+    fn number(&self, name: &str, held: DType) -> Result<Number> {
+        float_number(name, held)
+    }
+    fn dequantized(held: DType) -> DType {
+        held
+    }
+}
+
+/// A storage's codes as a dequant reads them: the tensor `name`, each code a `code`, a row's
 /// packed least-significant bit first into little-endian `word`s.
-#[derive(Clone, Copy, Debug)]
-pub struct Codes {
-    pub suffix: &'static str,
+pub struct Codes<W> {
+    pub name: &'static str,
     pub code: Number,
-    pub word: Held,
+    pub word: Numbered<W>,
 }
 
-/// A scale's or offset's element: a number its storage states, or the checkpoint's float.
-#[derive(Clone, Copy, Debug)]
-pub enum BlockElem {
-    Stated(Held),
-    Checkpoint,
-}
-
-/// A scale's or offset's tensor as a dequant reads it: one `elem` per block of the weight, each
-/// `block` (`[rows, cols]`, `None` a whole axis).
-#[derive(Clone, Copy, Debug)]
-pub struct Blocks {
-    pub suffix: &'static str,
-    pub elem: BlockElem,
+/// A scale's or offset's tensor `name` as a dequant reads it: one element per block of the
+/// weight, each `block` (`[rows, cols]`, `None` a whole axis), stored by the rule `elem`.
+pub struct Blocks<E> {
+    pub name: &'static str,
+    pub elem: E,
     pub block: [Option<usize>; 2],
 }
 
@@ -352,27 +465,19 @@ fn bits_at(bytes: &[u8], at: usize, width: u32) -> u64 {
 
 /// A scale's or offset's tensor of a weight `[rows, cols]`, removed from the store and decoded:
 /// its values, its blocks' `[rows, cols]`, and its dtype.
-fn take_blocks<A: DeviceAllocator>(
+fn take_blocks<E: Decoded, A: DeviceAllocator>(
     gw: &mut GpuWeights<A>,
-    stem: &str,
-    blocks: Blocks,
+    blocks: &Blocks<E>,
     [rows, cols]: [usize; 2],
 ) -> Result<(Vec<f32>, [usize; 2], DType)> {
     use rayon::prelude::*;
-    let name = format!("{stem}.{}", blocks.suffix);
+    let name = blocks.name;
     let block = [
         blocks.block[0].unwrap_or(rows),
         blocks.block[1].unwrap_or(cols),
     ];
-    let elem = match blocks.elem {
-        BlockElem::Stated(held) => Elem::Stated(held.dtype),
-        BlockElem::Checkpoint => Elem::Checkpoint,
-    };
-    let part = gw.remove_part(&name, elem, &[rows / block[0], cols / block[1]], None)?;
-    let number = match blocks.elem {
-        BlockElem::Stated(held) => held.number,
-        BlockElem::Checkpoint => float_number(&name, part.dtype())?,
-    };
+    let part = gw.remove_part(name, blocks.elem, &[rows / block[0], cols / block[1]], None)?;
+    let number = blocks.elem.number(name, part.dtype())?;
     let size = part.dtype().size_bytes();
     let values = (part.bytes().par_chunks_exact(size))
         .map(|b| decode(number, bits_at(b, 0, number.bits())))
@@ -380,38 +485,32 @@ fn take_blocks<A: DeviceAllocator>(
     Ok((values, block, part.dtype()))
 }
 
-/// The weight at `stem`, `[rows, cols]`, stored as `codes` scaled by `scale` (and offset by
+/// The weight `[rows, cols]` stored as `codes` scaled by `scale` (and offset by
 /// `offset`), as the dense weight its op reads: `w = decode(code) · scale[block] (+
 /// offset[block])`, computed in `f32` and rounded once to the model's activation dtype (the
 /// scale's own float where the model casts to none).
-pub fn take_dequant<A: DeviceAllocator>(
+pub fn take_dequant<W: Dtype, S: Decoded, O: Decoded, A: DeviceAllocator>(
     gw: &mut GpuWeights<A>,
-    stem: &str,
-    codes: Codes,
-    scale: Blocks,
-    offset: Option<Blocks>,
+    codes: Codes<W>,
+    scale: Blocks<S>,
+    offset: Option<Blocks<O>>,
     [rows, cols]: [usize; 2],
-) -> Result<GpuTensor> {
+) -> Result<GpuTensor<A::Home>> {
     use rayon::prelude::*;
     let width = codes.code.bits();
     let words = cols * width as usize / codes.word.number.bits() as usize;
-    let name = format!("{stem}.{}", codes.suffix);
-    let packed = gw.remove_part(&name, Elem::Stated(codes.word.dtype), &[rows, words], None)?;
-    let (scales, scale_block, scale_dtype) = take_blocks(gw, stem, scale, [rows, cols])?;
-    let offsets = match offset {
-        Some(offset) => Some(take_blocks(gw, stem, offset, [rows, cols])?),
+    let packed = gw.remove_part(codes.name, codes.word, &[rows, words], None)?;
+    let (scales, scale_block, scale_dtype) = take_blocks(gw, &scale, [rows, cols])?;
+    let offsets = match &offset {
+        Some(offset) => Some(take_blocks(gw, offset, [rows, cols])?),
         None => None,
     };
-    let out = match (gw.target_dtype(), scale.elem) {
-        (Some(target), _) => target,
-        (None, BlockElem::Checkpoint) => scale_dtype,
-        (None, BlockElem::Stated(_)) => DType::F32,
-    };
+    let out = gw.target_dtype().unwrap_or(S::dequantized(scale_dtype));
     float_number("the dequantized weight", out)?;
     let at = |values: &[f32], [bn, bk]: [usize; 2], r: usize, c: usize| {
         values[(r / bn) * (cols / bk) + c / bk]
     };
-    let row_bytes = words * codes.word.dtype.size_bytes();
+    let row_bytes = words * W::DTYPE.size_bytes();
     let size = out.size_bytes();
     gw.alloc_packed_with(&[rows, cols], out, |dst| {
         (dst.par_chunks_exact_mut(cols * size).enumerate()).for_each(|(r, d)| {
@@ -440,23 +539,23 @@ mod tests {
 
     /// An affine storage's codes, `bits` wide in `u32` words, scaled and offset per group of
     /// `group` along a row by the checkpoint's floats.
-    fn affine(bits: u8, group: usize) -> (Codes, Blocks, Blocks) {
-        let blocks = |suffix| Blocks {
-            suffix,
-            elem: BlockElem::Checkpoint,
+    fn affine(
+        bits: u8,
+        group: usize,
+    ) -> (Codes<dtype::U32>, Blocks<Checkpoint>, Blocks<Checkpoint>) {
+        let blocks = |name| Blocks {
+            name,
+            elem: Checkpoint,
             block: [Some(1), Some(group)],
         };
         (
             Codes {
-                suffix: "weight",
+                name: "w.weight",
                 code: Number::Uint(bits),
-                word: Held {
-                    number: Number::Uint(32),
-                    dtype: DType::U32,
-                },
+                word: Numbered::of(Number::Uint(32)),
             },
-            blocks("scales"),
-            blocks("biases"),
+            blocks("w.scales"),
+            blocks("w.biases"),
         )
     }
 
@@ -505,7 +604,7 @@ mod tests {
                 ),
             ]);
             let (c, s, o) = affine(bits, group);
-            let t = take_dequant(&mut gw, "w", c, s, Some(o), [rows, cols]).expect("dequantizes");
+            let t = take_dequant(&mut gw, c, s, Some(o), [rows, cols]).expect("dequantizes");
             let mlx = scratchy_quantizations::affine::affine_dequant_b4_to_dtype(
                 &codes,
                 &scales,
@@ -546,20 +645,18 @@ mod tests {
                 [2f32, 0.5].map(f32::to_le_bytes).concat(),
             ),
         ]);
-        let codes = Codes {
-            suffix: "weight",
+        let codes = Codes::<dtype::Fp8E4m3> {
+            name: "w.weight",
             code: e4m3,
-            word: Held {
-                number: e4m3,
-                dtype: DType::Fp8E4m3,
-            },
+            word: Numbered::of(e4m3),
         };
         let scale = Blocks {
-            suffix: "weight_scale",
-            elem: BlockElem::Checkpoint,
+            name: "w.weight_scale",
+            elem: Checkpoint,
             block: [Some(1), None],
         };
-        let t = take_dequant(&mut gw, "w", codes, scale, None, [2, 2]).expect("dequantizes");
+        let t = take_dequant(&mut gw, codes, scale, None::<Blocks<Checkpoint>>, [2, 2])
+            .expect("dequantizes");
         let want = [2.0f32, -4.0, 2f32.powi(-10), 224.0];
         assert_eq!(bytes(t), want.map(f32::to_le_bytes).concat());
         // Signed 4-bit codes 7 and -8 (0x87), scaled by 2^(130-127) = 8.
@@ -572,27 +669,22 @@ mod tests {
             ("w.weight", &[1, 1], DType::U8, vec![0x87]),
             ("w.scales", &[1, 1], DType::U8, vec![130]),
         ]);
-        let codes = Codes {
-            suffix: "weight",
+        let codes = Codes::<dtype::U8> {
+            name: "w.weight",
             code: Number::Int(4),
-            word: Held {
-                number: Number::Uint(8),
-                dtype: DType::U8,
-            },
+            word: Numbered::of(Number::Uint(8)),
         };
         let scale = Blocks {
-            suffix: "scales",
-            elem: BlockElem::Stated(Held {
-                number: ue8m0,
-                dtype: DType::U8,
-            }),
+            name: "w.scales",
+            elem: Numbered::<dtype::U8>::of(ue8m0),
             block: [Some(1), Some(2)],
         };
-        let t = take_dequant(&mut gw, "w", codes, scale, None, [1, 2]).expect("dequantizes");
+        let t = take_dequant(&mut gw, codes, scale, None::<Blocks<Checkpoint>>, [1, 2])
+            .expect("dequantizes");
         assert_eq!(bytes(t), [56f32, -64.0].map(f32::to_le_bytes).concat());
     }
 
-    /// A per-expert bank is each expert's tensor at `{stem}.{e}.{leaf}`, stacked; one at another
+    /// A per-expert bank is each expert's tensor, stacked; one at another
     /// dtype than its storage states is refused by name.
     #[test]
     fn a_per_expert_bank_stacks_each_experts_tensor() {
@@ -600,30 +692,32 @@ mod tests {
             ("x.0.p.weight", &[1, 2], DType::Fp8E4m3, vec![0, 1]),
             ("x.1.p.weight", &[1, 2], DType::Fp8E4m3, vec![2, 3]),
         ]);
-        let elem = Elem::Stated(DType::Fp8E4m3);
-        let t = take_experts::<_, 2>(&mut gw, "x", "p.weight", elem, [1, 2]).expect("stacks");
+        let elem = Stated::<dtype::Fp8E4m3>::RULE;
+        let names = ["x.0.p.weight", "x.1.p.weight"];
+        let t = take_experts(&mut gw, names, elem, [1, 2]).expect("stacks");
         assert_eq!(t.shape(), [2, 1, 2]);
         assert_eq!(bytes(t), [0, 1, 2, 3]);
         let mut gw = store(&[
             ("x.0.p.weight", &[1, 2], DType::U8, vec![0, 1]),
             ("x.1.p.weight", &[1, 2], DType::U8, vec![2, 3]),
         ]);
-        let err = take_experts::<_, 2>(&mut gw, "x", "p.weight", elem, [1, 2]).unwrap_err();
+        let err = take_experts(&mut gw, names, elem, [1, 2]).unwrap_err();
         assert!(err.to_string().contains("`x.0.p.weight` is U8"), "{err}");
     }
 
-    /// A fused tensor's banks are each expert's rows in order; a lone bank is the tensor whole,
-    /// held `[E, N, W]` though its checkpoint states the same rows `[E·N, W]`.
+    /// A fused tensor's banks are each expert's rows in order; a bank is its declared extents
+    /// exactly, the same elements at other extents refused before a byte is read.
     #[test]
     fn a_fused_tensor_splits_into_its_banks() {
         let mut gw = store(&[("gu", &[2, 2, 1], DType::BF16, (0u8..8).collect())]);
-        let [g, u] = take_parts::<_, 2>(&mut gw, "gu", Elem::Act, [2, 1, 1]).expect("splits");
+        let [g, u] = take_parts::<_, _, 2>(&mut gw, "gu", Act, [2, 1, 1]).expect("splits");
         assert_eq!(bytes(g), [0, 1, 4, 5]);
         assert_eq!(bytes(u), [2, 3, 6, 7]);
-        let mut gw = store(&[("d", &[4, 1], DType::BF16, vec![0; 8])]);
-        let [d] = take_parts::<_, 1>(&mut gw, "d", Elem::Act, [2, 2, 1]).expect("takes");
+        let mut gw = store(&[("d", &[2, 2, 1], DType::BF16, vec![0; 8])]);
+        let d = take_shaped(&mut gw, "d", Act, [2, 2, 1]).expect("takes");
         assert_eq!(d.shape(), [2, 2, 1]);
-        let mut gw = store(&[("d", &[2, 2, 2], DType::BF16, vec![0; 16])]);
-        assert!(take_parts::<_, 1>(&mut gw, "d", Elem::Act, [2, 2, 1]).is_err());
+        let mut gw = store(&[("d", &[4, 1], DType::BF16, vec![0; 8])]);
+        let err = take_shaped(&mut gw, "d", Act, [2, 2, 1]).unwrap_err();
+        assert!(err.to_string().contains("`d` is [4, 1]"), "{err}");
     }
 }
