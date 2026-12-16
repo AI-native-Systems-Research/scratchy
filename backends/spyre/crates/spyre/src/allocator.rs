@@ -465,7 +465,9 @@ mod tests {
         let mut alloc = SpyreAllocator::new();
         let src = [7u8; 32];
         // SAFETY: 32 valid bytes of `src`.
-        let ptr = unsafe { alloc.alloc_and_copy_host(src.as_ptr(), 32) }.unwrap().ptr();
+        let ptr = unsafe { alloc.alloc_and_copy_host(src.as_ptr(), 32) }
+            .unwrap()
+            .ptr();
         assert_ne!(
             ptr as *const u8,
             src.as_ptr(),
@@ -503,7 +505,9 @@ mod tests {
         let mut alloc = SpyreAllocator::new();
         let src = [5u8; 16];
         // SAFETY: 16 valid bytes of `src`.
-        let ptr = unsafe { alloc.alloc_and_copy_host(src.as_ptr(), 16) }.unwrap().ptr();
+        let ptr = unsafe { alloc.alloc_and_copy_host(src.as_ptr(), 16) }
+            .unwrap()
+            .ptr();
         assert!(
             alloc.share(ptr, 16).is_none(),
             "an owned buffer has no handle"
