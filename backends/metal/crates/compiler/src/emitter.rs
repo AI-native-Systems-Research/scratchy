@@ -115,9 +115,6 @@ impl TargetEmitter for Metal {
                 max_model_len: usize,
                 tp_rank: u8,
             ) -> ::anyhow::Result<Weights> {
-                // Bring the `GatedDeltaNetLayer::load(...)` extension trait into scope for the
-                // path-syntax calls the body emits below.
-                use crate::__gpu::layers::GatedDeltaNetOps as _;
                 #packed_splits_prelude
                 #(#lets)*
                 Ok(#weights_ctor {

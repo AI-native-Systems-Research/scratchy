@@ -203,6 +203,28 @@ impl Declared for Numel {
     }
 }
 
+/// Extents `shape` once each unit axis is dropped: a tensor its checkpoints store with a unit
+/// axis where each places it (a depthwise conv's `[channels, 1, taps]`, MLX's
+/// `[channels, taps, 1]`).
+pub(crate) struct Squeezed<'a>(pub(crate) &'a [usize]);
+
+impl Declared for Squeezed<'_> {
+    fn admits(&self, shape: &[usize]) -> bool {
+        shape
+            .iter()
+            .copied()
+            .filter(|&d| d != 1)
+            .eq(self.0.iter().copied())
+    }
+    fn refusal(&self, name: &str, shape: &[usize]) -> StoredError {
+        StoredError::Shape {
+            tensor: name.to_string(),
+            stored: shape.to_vec(),
+            stated: self.0.to_vec(),
+        }
+    }
+}
+
 /// Rows of extents `row`, any count of them: a part of a weight packed from several tensors'
 /// rows.
 pub(crate) struct RowsOf<'a>(pub(crate) &'a [usize]);
@@ -311,6 +333,17 @@ fn as_rows<H: Home>(t: GpuTensor<H>) -> GpuTensor<H> {
     }
 }
 
+/// The tensor `name`, stored by the rule `elem`, holding `numel` elements: taken whole, at its
+/// stored extents (a parameter its checkpoints shape as they please, its op reading its elements).
+pub fn take_elements<E: Elem, A: DeviceAllocator>(
+    gw: &mut GpuWeights<A>,
+    name: &str,
+    elem: E,
+    numel: usize,
+) -> Result<GpuTensor<A::Home>> {
+    gw.take_whole(name, elem, Numel(numel))
+}
+
 /// The tensor `name`, stored by the rule `elem`, holding `numel` elements: taken whole, as its
 /// rows.
 pub fn take<E: Elem, A: DeviceAllocator>(
@@ -331,6 +364,17 @@ pub fn take_shaped<E: Elem, A: DeviceAllocator, const R: usize>(
     shape: [usize; R],
 ) -> Result<GpuTensor<A::Home>> {
     gw.take_whole(name, elem, Shape(&shape))
+}
+
+/// The tensor `name`, stored by the rule `elem` at `shape` and any unit axes, whole, at its
+/// stored extents.
+pub fn take_squeezed<E: Elem, A: DeviceAllocator, const R: usize>(
+    gw: &mut GpuWeights<A>,
+    name: &str,
+    elem: E,
+    shape: [usize; R],
+) -> Result<GpuTensor<A::Home>> {
+    gw.take_whole(name, elem, Squeezed(&shape))
 }
 
 /// The tensors `names`, each in rows of `row` (`[cols]` a matrix's, `[]` a vector's) stored by

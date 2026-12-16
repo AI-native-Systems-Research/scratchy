@@ -9,7 +9,7 @@
 //! 2. **Parallel shard loading** — multi-shard models parse headers concurrently.
 //! 3. **Background pre-cast pipeline** — a thread pool pre-faults mmap pages and
 //!    casts float tensors (F32→BF16/F16) into pinned host buffers ahead of
-//!    `take()` calls. The main thread just enqueues H2D DMAs from ready buffers,
+//!    the takes. The main thread just enqueues H2D DMAs from ready buffers,
 //!    overlapping CPU work with PCIe transfers.
 
 use std::collections::HashMap;
@@ -291,9 +291,9 @@ fn load_shard_into_map(path: &Path) -> Result<(HashMap<String, CpuTensorRef>, Ar
 /// Model weights loaded from CPU (mmap) to the device.
 ///
 /// Weights are memory-mapped on CPU with madvise(WILLNEED) to trigger OS
-/// readahead; `take()` casts (if needed) and copies each tensor up.
+/// readahead; a take casts (if its rule says so) and copies each tensor up.
 ///
-/// GPU memory allocated by `take()` is NOT freed on drop — ownership transfers
+/// GPU memory allocated by a take is NOT freed on drop — ownership transfers
 /// to the caller (model layers).
 pub struct GpuWeights<A: DeviceAllocator> {
     /// Per-tensor CPU references, keyed by tensor name.
@@ -309,7 +309,7 @@ pub struct GpuWeights<A: DeviceAllocator> {
     allocator: A,
     /// Keep mmaps alive for the lifetime of GpuWeights.
     ///
-    /// `take()` and `take_into()` use `memcpy_htod_async` which reads from
+    /// The takes use `memcpy_htod_async`, which reads from
     /// mmap'd memory asynchronously. The `CpuTensorRef` holding the `Arc<Mmap>`
     /// is dropped at the end of those functions. If that was the last reference,
     /// the mmap would be unmapped while the async DMA is still in flight,
@@ -734,16 +734,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         self.target_dtype = Some(dtype);
     }
 
-    /// Read back the configured target dtype (the same value
-    /// [`Self::take_into`] casts floating-point weights to). `None` when no
-    /// target is configured — in that case the caller should treat the
-    /// on-disk dtype as authoritative. Used by stacked-tensor loaders
-    /// (fused MoE expert stacks) that pre-allocate a single buffer and
-    /// need to size it against the post-cast element width.
-    pub fn target_dtype(&self) -> Option<DType> {
-        self.target_dtype
-    }
-
     // ---- Accessors for backend extension traits ------------------------------
     // GpuWeights itself is backend-neutral; the backend upload methods live in
     // extension traits in the target crates and reach the
@@ -757,126 +747,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// Mutable backend allocator.
     pub fn allocator_mut(&mut self) -> &mut A {
         &mut self.allocator
-    }
-
-    /// Remove a tensor by name and copy it to GPU. Returns a GPU tensor.
-    pub fn take(&mut self, name: &str) -> Result<GpuTensor<A::Home>> {
-        self.take_cast_to(name, self.target_dtype)
-    }
-
-    /// The tensor `name` removed from the store and copied to the device, its floats cast to
-    /// `to` (as stored where they are it already).
-    fn take_cast(&mut self, name: &str, to: DType) -> Result<GpuTensor<A::Home>> {
-        self.take_cast_to(name, Some(to))
-    }
-
-    fn take_cast_to(&mut self, name: &str, to: Option<DType>) -> Result<GpuTensor<A::Home>> {
-        let cpu_ref = self
-            .tensors
-            .remove(name)
-            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-
-        let (data, size_bytes, dtype) = self.cast_cpu(&cpu_ref, to);
-        let placed = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes)? };
-        Ok(unsafe { GpuTensor::placed(placed, &cpu_ref.shape, dtype) })
-    }
-
-    /// Like [`take`] but skips the `target_dtype` cast — bytes go to
-    /// the device exactly as they were stored on disk.
-    ///
-    /// Used by a stored weight's stated and `checkpoint`-element roles
-    /// ([`crate::stored::take`]), e.g. MLX-affine `*.scales` / `*.biases`: those ship F16
-    /// on disk and the int4 kernels read them as `F16`
-    /// `T_scale` pointers, casting to the activation dtype in-register.
-    /// Routing through `take()` would F16→BF16 truncate the scales at
-    /// load on the bf16 stack — that's the P10b regression site.
-    ///
-    /// Routes through [`alloc_and_copy_host_aligned`] with the
-    /// dtype's scalar size as `min_align`. On a target that maps registered mmaps this unlocks the
-    /// mmap-zero-copy fast path for F16/BF16 scales/biases/RMSNorm
-    /// gains in `mlx-community` 4bit safetensors (whose data section
-    /// lands at file-offset `mod 16 = 2`, permanently failing the
-    /// strict 16-byte allocator's minimum bind alignment gate).
-    ///
-    /// [`take`]: Self::take
-    /// [`alloc_and_copy_host_aligned`]: crate::device_allocator::DeviceAllocator::alloc_and_copy_host_aligned
-    pub fn take_keep_dtype(&mut self, name: &str) -> Result<GpuTensor<A::Home>> {
-        let cpu_ref = self
-            .tensors
-            .remove(name)
-            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-        let placed = unsafe {
-            self.allocator.alloc_and_copy_host_aligned(
-                cpu_ref.data().as_ptr(),
-                cpu_ref.size_bytes,
-                cpu_ref.dtype.size_bytes(),
-            )?
-        };
-        Ok(unsafe { GpuTensor::placed(placed, &cpu_ref.shape, cpu_ref.dtype) })
-    }
-
-    /// Like [`take_keep_dtype`](Self::take_keep_dtype), but guarantees the
-    /// uploaded buffer is in `target` dtype. When the on-disk dtype already
-    /// equals `target` this is byte-for-byte identical to `take_keep_dtype`
-    /// (the mlx zero-copy / aligned fast path — NO CPU cast); only a genuine
-    /// mismatch (e.g. a standard HF `bfloat16` checkpoint feeding a kernel
-    /// whose `T_scale` arm is `half`) triggers a one-shot CPU cast.
-    ///
-    /// A target's RMSNorm gain load uses this: the `_s_<scale>_` kernel binds the
-    /// gain through a `device const T_scale*` chosen at compile time from
-    /// `W::SCALE_DTYPE`, so the gain buffer's dtype must match `T_scale`
-    /// regardless of what the checkpoint shipped. A backend that casts the gain
-    /// at load unconditionally doesn't need it.
-    pub fn take_as_dtype(&mut self, name: &str, target: DType) -> Result<GpuTensor<A::Home>> {
-        // Inspect the on-disk dtype without consuming the entry.
-        let on_disk = self.tensors.get(name).map(|r| r.dtype);
-        match on_disk {
-            // No CPU cast needed — identical to the keep-dtype fast path.
-            Some(dt) if dt == target => self.take_keep_dtype(name),
-            // Non-float or absent — fall back to keep-dtype.
-            Some(dt) if !matches!(dt, DType::F32 | DType::F16 | DType::BF16) => {
-                self.take_keep_dtype(name)
-            }
-            None => self.take_keep_dtype(name),
-            // Float dtype that doesn't match the kernel's T_scale: cast once.
-            Some(_) => {
-                let shape = self
-                    .tensors
-                    .get(name)
-                    .map(|r| r.shape.clone())
-                    .expect("on_disk was Some");
-                let bytes = f32_as(&self.take_to_cpu_f32(name)?, target)?;
-                self.alloc_packed_from_host(&bytes, &shape, target)
-            }
-        }
-    }
-
-    /// Same as [`take`] but creates the returned `GpuTensor` with a
-    /// caller-provided shape instead of the on-disk shape. The two
-    /// shapes must agree on total element count. Used to flatten
-    /// `>MAX_DIMS`-dim tensors at load time — e.g. Qwen2-VL's
-    /// `visual.patch_embed.proj.weight` which lands as a 5D Conv3d
-    /// weight on disk but the runtime treats it as a 2D GEMM kernel
-    /// (stride==kernel collapses the conv).
-    ///
-    /// [`take`]: Self::take
-    pub fn take_with_shape(&mut self, name: &str, shape: &[usize]) -> Result<GpuTensor<A::Home>> {
-        let cpu_ref = self
-            .tensors
-            .remove(name)
-            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-        let on_disk_numel: usize = cpu_ref.shape.iter().product();
-        let new_numel: usize = shape.iter().product();
-        anyhow::ensure!(
-            on_disk_numel == new_numel,
-            "take_with_shape: {name} on-disk shape {:?} (numel {on_disk_numel}) != new shape {:?} (numel {new_numel})",
-            cpu_ref.shape,
-            shape,
-        );
-
-        let (data, size_bytes, dtype) = self.maybe_cast_cpu(&cpu_ref);
-        let placed = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes)? };
-        Ok(unsafe { GpuTensor::placed(placed, shape, dtype) })
     }
 
     /// Allocate a single GPU buffer and copy `data` into it via the
@@ -936,26 +806,85 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         }
     }
 
-    /// Take a tensor and upload it to GPU as **F32**, upcasting F16/BF16
-    /// on the CPU first. Use for kernel bindings that are typed
-    /// `const device float*` but whose on-disk dtype varies across
-    /// checkpoint conventions — e.g. the Gated-DeltaNet gated-RMSNorm
-    /// `linear_attn.norm.weight`, which the official Qwen3.5 checkpoint
-    /// ships as F32 but the `mlx-community/*-MLX-4bit` repack ships as
-    /// BF16. Without the upcast the kernel reads 2-byte BF16 as 4-byte
-    /// F32 → garbage → NaN. Upcast is lossless, so the F32-on-disk path
-    /// is byte-identical to before.
-    pub fn take_as_f32(&mut self, name: &str) -> Result<GpuTensor<A::Home>> {
-        let shape = self
+    /// The tensor `name` removed from the store and copied to the device, its floats cast to
+    /// `to` (as stored where they are it already).
+    fn take_cast(&mut self, name: &str, to: DType) -> Result<GpuTensor<A::Home>> {
+        let cpu_ref = self
             .tensors
-            .get(name)
-            .map(|r| r.shape.clone())
+            .remove(name)
             .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-        let f32_data = self.take_to_cpu_f32(name)?;
-        let bytes = unsafe {
-            std::slice::from_raw_parts(f32_data.as_ptr() as *const u8, f32_data.len() * 4)
+        let (data, size_bytes, dtype) = self.cast_cpu(&cpu_ref, Some(to));
+        let placed = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes)? };
+        Ok(unsafe { GpuTensor::placed(placed, &cpu_ref.shape, dtype) })
+    }
+
+    /// The tensor `name` removed from the store and copied to the device exactly as it is
+    /// stored on disk (no `target_dtype` cast).
+    ///
+    /// Used by a stored weight's stated and `checkpoint`-element roles
+    /// ([`crate::stored::take`]), e.g. MLX-affine `*.scales` / `*.biases`: those ship F16
+    /// on disk and the int4 kernels read them as `F16`
+    /// `T_scale` pointers, casting to the activation dtype in-register.
+    /// Casting them to the activation dtype would F16→BF16 truncate the scales at
+    /// load on the bf16 stack — that's the P10b regression site.
+    ///
+    /// Routes through [`alloc_and_copy_host_aligned`] with the
+    /// dtype's scalar size as `min_align`. On a target that maps registered mmaps this unlocks the
+    /// mmap-zero-copy fast path for F16/BF16 scales/biases/RMSNorm
+    /// gains in `mlx-community` 4bit safetensors (whose data section
+    /// lands at file-offset `mod 16 = 2`, permanently failing the
+    /// strict 16-byte allocator's minimum bind alignment gate).
+    ///
+    /// [`alloc_and_copy_host_aligned`]: crate::device_allocator::DeviceAllocator::alloc_and_copy_host_aligned
+    pub fn take_keep_dtype(&mut self, name: &str) -> Result<GpuTensor<A::Home>> {
+        let cpu_ref = self
+            .tensors
+            .remove(name)
+            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
+        let placed = unsafe {
+            self.allocator.alloc_and_copy_host_aligned(
+                cpu_ref.data().as_ptr(),
+                cpu_ref.size_bytes,
+                cpu_ref.dtype.size_bytes(),
+            )?
         };
-        self.alloc_packed_from_host(bytes, &shape, DType::F32)
+        Ok(unsafe { GpuTensor::placed(placed, &cpu_ref.shape, cpu_ref.dtype) })
+    }
+
+    /// Like [`take_keep_dtype`](Self::take_keep_dtype), but guarantees the
+    /// uploaded buffer is in `target` dtype. When the on-disk dtype already
+    /// equals `target` this is byte-for-byte identical to `take_keep_dtype`
+    /// (the mlx zero-copy / aligned fast path — NO CPU cast); only a genuine
+    /// mismatch (e.g. a standard HF `bfloat16` checkpoint feeding a kernel
+    /// whose `T_scale` arm is `half`) triggers a one-shot CPU cast.
+    ///
+    /// A target's RMSNorm gain load uses this: the `_s_<scale>_` kernel binds the
+    /// gain through a `device const T_scale*` chosen at compile time from
+    /// `W::SCALE_DTYPE`, so the gain buffer's dtype must match `T_scale`
+    /// regardless of what the checkpoint shipped. A backend that casts the gain
+    /// at load unconditionally doesn't need it.
+    pub fn take_as_dtype(&mut self, name: &str, target: DType) -> Result<GpuTensor<A::Home>> {
+        // Inspect the on-disk dtype without consuming the entry.
+        let on_disk = self.tensors.get(name).map(|r| r.dtype);
+        match on_disk {
+            // No CPU cast needed — identical to the keep-dtype fast path.
+            Some(dt) if dt == target => self.take_keep_dtype(name),
+            // Non-float or absent — fall back to keep-dtype.
+            Some(dt) if !matches!(dt, DType::F32 | DType::F16 | DType::BF16) => {
+                self.take_keep_dtype(name)
+            }
+            None => self.take_keep_dtype(name),
+            // Float dtype that doesn't match the kernel's T_scale: cast once.
+            Some(_) => {
+                let shape = self
+                    .tensors
+                    .get(name)
+                    .map(|r| r.shape.clone())
+                    .expect("on_disk was Some");
+                let bytes = f32_as(&self.take_to_cpu_f32(name)?, target)?;
+                self.alloc_packed_from_host(&bytes, &shape, target)
+            }
+        }
     }
 
     /// Take a tensor and return its data as a CPU `Vec<f32>`.
@@ -1292,7 +1221,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// Get a tensor by name (copies to GPU). For read-only access.
     ///
     /// WARNING: The returned GPU tensor is leaked — caller must arrange cleanup.
-    /// Prefer `take()` which is more explicit about ownership transfer.
+    /// Prefer the `crate::stored` takes, which transfer ownership.
     pub fn get(&mut self, name: &str) -> Option<GpuTensor<A::Home>> {
         // Remove temporarily to satisfy borrow checker, then re-insert.
         let cpu_ref = self.tensors.remove(name)?;
@@ -1497,7 +1426,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// in f32 intermediate precision and replaces the mmap'd `CpuTensorRef`
     /// with an owned buffer containing the merged result.
     ///
-    /// Must be called BEFORE `take()`/`take_into()` so that model construction
+    /// Must be called BEFORE the takes so that model construction
     /// picks up already-merged weights (including fused QKV / gate_up).
     ///
     /// Returns the number of weight tensors merged.
@@ -1660,28 +1589,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         );
 
         Ok(merged_count)
-    }
-
-    /// Take a tensor's raw CPU bytes without uploading to GPU.
-    /// Returns (data_bytes, shape, dtype).
-    ///
-    /// Routes through [`Self::maybe_cast_cpu`] so the bytes match
-    /// `target_dtype` when one is set, so callers don't have to track
-    /// the dtype drift between disk and target separately. With an mmap-aliasing allocator
-    /// this is the only on-the-way-in cast path.
-    pub fn take_cpu(&mut self, name: &str) -> Result<(Vec<u8>, Vec<usize>, DType)> {
-        let cpu_ref = self
-            .tensors
-            .remove(name)
-            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-        let (ptr, size_bytes, dtype) = self.maybe_cast_cpu(&cpu_ref);
-        // SAFETY: `ptr` points into either `cpu_ref.data()` (if no cast
-        // happened) or `self.cast_scratch` (filled by `maybe_cast_cpu`).
-        // We immediately copy out before either source is reused.
-        let to_vec_timer = std::time::Instant::now();
-        let data = unsafe { std::slice::from_raw_parts(ptr, size_bytes) }.to_vec();
-        crate::load_time::record_to_vec(size_bytes, to_vec_timer);
-        Ok((data, cpu_ref.shape, dtype))
     }
 
     /// ⛔ THE ONE DOOR a stored weight's tensor leaves the store by: the tensor `name`'s header,

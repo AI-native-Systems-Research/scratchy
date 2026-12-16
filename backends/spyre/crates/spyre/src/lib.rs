@@ -145,8 +145,7 @@ pub mod weights {
 // the same for every target, written entirely against `crate::__gpu::…`. spyre
 // supplies that surface the same way every other target crate does: the layer
 // TYPES come from the neutral `scratchy-layers` / `scratchy-quantizations` /
-// `scratchy-tensors` leaves; the LOADER `GatedDeltaNetOps` trait is spyre's own
-// (host, allocator-generic — no GPU kernels), living in the modules below. No
+// `scratchy-tensors` leaves, and every load is the generated code's own. No
 // backend is special-cased in the macro.
 pub use scratchy_tensors::{DType, GpuTensor, OwnedTensor, dtype, tensor};
 pub mod layers;

@@ -120,6 +120,24 @@ pub enum NormForm {
     Layer { bias: String },
 }
 
+/// A bare tensor's load: one tensor at `name` (layer 0's, for a layered one), of `numel`
+/// elements, at the activation rule: a parameter its op reads at the model's dtype (attention
+/// sinks, a DFlash2 drafter's base kernels and codebooks), each element in order, whatever extents
+/// its checkpoint gives it (a drafter's `[8192]` base kernel is stored `[2, 2, 2048]`).
+#[derive(Clone)]
+pub struct TensorLoad {
+    pub name: String,
+    pub numel: u64,
+}
+
+/// The `anyhow::Result` of a bare tensor's load, at its `names`.
+pub fn tensor_load_expr(load: &TensorLoad, names: Names) -> TokenStream {
+    let name = name_tokens(names(&load.name));
+    let numel = Literal::u64_unsuffixed(load.numel);
+    let rule = act_rule();
+    quote!(::scratchy_layers::stored::take_elements(gw, #name, #rule, #numel,))
+}
+
 /// The `anyhow::Result` of a norm's load, its tensors at their `names`.
 pub fn norm_load_expr(load: &NormLoad, names: Names) -> TokenStream {
     let (len, eps) = (Literal::usize_unsuffixed(load.len as usize), load.eps);
@@ -455,6 +473,9 @@ pub enum RoleHeld {
     Dense(Storage),
     /// A tensor, as the checkpoint stores it.
     Tensor,
+    /// A depthwise conv, as the checkpoint stores it (its unit axis where the checkpoint puts
+    /// it), read `[channels, taps]`.
+    Conv,
 }
 
 impl RoleHeld {
@@ -462,7 +483,7 @@ impl RoleHeld {
     fn storage(&self) -> Option<&Storage> {
         match self {
             Self::Bank(s) | Self::Dense(s) => Some(s),
-            Self::Tensor => None,
+            Self::Tensor | Self::Conv => None,
         }
     }
 }
@@ -548,7 +569,7 @@ impl Held {
                 let f = format_ident!("{}", of.name());
                 match held {
                     RoleHeld::Bank(s) => weight_tensor(s, false, role, quote!(#under.#f)),
-                    RoleHeld::Dense(_) | RoleHeld::Tensor => {
+                    RoleHeld::Dense(_) | RoleHeld::Tensor | RoleHeld::Conv => {
                         (role == StoredRole::Codes).then(|| HeldTensor {
                             path: quote!(#under.#f),
                             packed: false,
@@ -613,7 +634,7 @@ fn bundle_def(bundle: &BundleHeld) -> TokenStream {
                 let bank = bank_ident(s);
                 quote!(pub #f: #bank)
             }
-            RoleHeld::Dense(_) | RoleHeld::Tensor => {
+            RoleHeld::Dense(_) | RoleHeld::Tensor | RoleHeld::Conv => {
                 quote!(pub #f: ::scratchy_tensors::GpuTensor<crate::__gpu::weights::Home>)
             }
         }
@@ -624,6 +645,7 @@ fn bundle_def(bundle: &BundleHeld) -> TokenStream {
             RoleHeld::Bank(_) => quote!(self.#f.extents()),
             RoleHeld::Dense(_) => quote!(::std::vec![self.#f.dim(1), self.#f.dim(0)]),
             RoleHeld::Tensor => quote!(self.#f.shape().iter().map(|&d| d as usize).collect()),
+            RoleHeld::Conv => quote!(::std::vec![self.#f.dim(0), self.#f.numel() / self.#f.dim(0)]),
         };
         quote!(#role::#v => Some(#of),)
     });
@@ -690,6 +712,12 @@ pub enum RoleLoad {
         shape: Vec<u32>,
         read: scratchy_tensors::bundle_roles::TensorRead,
     },
+    /// A depthwise conv at `path`, of `[channels, taps]` and a unit axis, as stored.
+    Conv {
+        role: BundleRole,
+        path: String,
+        shape: [u32; 2],
+    },
 }
 
 impl RoleLoad {
@@ -699,6 +727,7 @@ impl RoleLoad {
             Self::Bank(b) => (b.role, RoleHeld::Bank(b.storage.clone())),
             Self::Dense { role, storage, .. } => (*role, RoleHeld::Dense(storage.clone())),
             Self::Tensor { role, .. } => (*role, RoleHeld::Tensor),
+            Self::Conv { role, .. } => (*role, RoleHeld::Conv),
         }
     }
 }
@@ -924,6 +953,22 @@ pub fn bundle_load_expr(load: &BundleLoad, names: Names) -> TokenStream {
             };
             quote! {
                 #field: ::scratchy_layers::stored::take_shaped(gw, #name, #elem, [#(#shape),*],)?
+            }
+        }
+        RoleLoad::Conv {
+            role,
+            path: at,
+            shape,
+        } => {
+            let field = format_ident!("{}", role.name());
+            let (name, shape) = (name_tokens(names(at)), shape.map(lit));
+            quote! {
+                #field: ::scratchy_layers::stored::take_squeezed(
+                    gw,
+                    #name,
+                    ::scratchy_layers::stored::AsStored,
+                    [#(#shape),*],
+                )?
             }
         }
     });

@@ -26,29 +26,6 @@ pub use scratchy_core_config::LayerKvGeometry;
 // Device-runtime code that names the concrete `GpuWeights` / `GpuDevice` lives in the target
 // crates, never here: re-exporting it would make the compiler depend UP on a target.
 
-/// Build a `model.layers.<layer>.<suffix>` weight-name string. The
-/// emitted `Weights::load_with` body fires one of these per layered
-/// accessor, per layer, per canonical (~9 accessors × 32 layers ×
-/// 57 canonicals on llama). Routing through a helper fn instead
-/// of inlining `format!("model.layers.{}.{suffix}", layer)` keeps
-/// the expanded source one line per call site (a fn call) instead
-/// of five (the post-expansion `format!` →
-/// `::alloc::__export::must_use({ ::alloc::fmt::format(...) })`
-/// pipeline). Returns a `String` because
-/// the loads (`GatedDeltaNetLayer::load`, a bare tensor's take) take `&str` and the
-/// binding outlives the `&str` borrow.
-#[inline]
-pub fn layer_weight_path(layer: u32, suffix: &str) -> String {
-    format!("model.layers.{layer}.{suffix}")
-}
-
-// The `<root>.<layer>.<suffix>` decoder + vision-tower path builders are pure
-// `String` helpers in the universal leaf crate (scratchy-tensors), so the
-// per-target layered loaders can name them without depending on this compiler
-// crate. Re-exported here so every `scratchy_forward_compiler::…` reference
-// (the codegen macro's emitted `::scratchy_forward_compiler::layer_weight_path_with_root`
-// / `vision_block_weight_path`) keeps resolving unchanged.
-pub use scratchy_tensors::{layer_weight_path_with_root, vision_block_weight_path};
 // Allocator-erased weight-store handle the cross-arch registry fn-pointers
 // take. Re-exported so the `#[forward]` macro's emitted `try_load` /
 // `try_load_mm` closures name it as `::scratchy_forward_compiler::GpuWeightsHandle`

@@ -201,8 +201,33 @@ runtime.
   - `layer_templated_prefix_expr`, `layer_weight_path*`, `vision_block_weight_path`;
   - the runtime scale-dtype pin;
   - every name-keyed take of `GpuWeights` left without a caller.
+- **Steps.**
+  - **M4a**: the model's scale and activation dtypes are types (`stored::Rules`), and the runtime
+    pins leave the stored takes.
+  - **M4b**: the norms are generated takes (`NormLoad`, `Rules::Gain`). A weight's tensor name
+    is its binding op's fact: `WeightAccessor::leaf` says a module's `.weight` or an
+    `nn.Parameter`'s bare prefix (gemma-4's `layer_scalar`). A LayerNorm's bias is required.
+  - **M4c**: the recurrent mixers and the bare tensors.
+    - A mixer is the bundle its role table already names (`BundleKind::GatedDeltaNet` /
+      `Mamba2`), so it loads, and is held and bound, as every bundle is:
+      - a struct generated in `__stored`, of exactly its kind's roles;
+      - its tensors at literal names;
+      - its extents the bundle derivation's;
+      - Metal's binder reads it through its bundle role table.
+    - The conv is a bundle role of its own (`RoleLoad::Conv`), taken at `[channels, taps]` with
+      its unit axis on either side (`take_squeezed`).
+    - The role table states `A_log`, `D` and the norm as `TensorRead::F32`, which is what their
+      kernels bind.
+    - A bare tensor is a generated take at its literal name and manifest extents, by the
+      activation rule.
+    - Deleted: `layer_templated_prefix_expr`, `layer_weight_path*`, `vision_block_weight_path`,
+      `GatedDeltaNetLayer`, `gated_delta_net_load`, `GatedDeltaNetOps`, `NoTensor`, and the
+      name-keyed takes left without a caller (`take`, `take_as_f32`, `take_with_shape`,
+      `take_cpu`).
 - **The lm_head the Metal worker lends a drafter** (`backends/metal/crates/worker/src/gpu_worker.rs:4765`) reads the target's
-  generated field instead of taking it by name, if the drafter's struct can name it.
+  generated field instead of taking it by name, if the drafter's struct can name it. It cannot:
+  a drafter is paired with its target at runtime (`&dyn MetalWeights`), so no generated struct
+  names the other model's field type.
 - **Gate.** As M1–M3:
   - 10 greedy chats md5-identical to main, with unchanged load routing and Mixtral parity;
   - clippy at every scope;

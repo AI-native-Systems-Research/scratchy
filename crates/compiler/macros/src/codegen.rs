@@ -207,16 +207,10 @@ fn translate_digit_suffix(seg: &str) -> String {
 enum FieldLoad {
     /// A norm: its tensors at their names and extents, and its eps.
     Norm(crate::stored::NormLoad),
-    /// `GatedDeltaNetLayer::load(gw, prefix)` — pulls the 4 GDN
-    /// per-layer weights `<prefix>.{conv1d.weight, A_log, dt_bias,
-    /// norm.weight}`. `prefix` is the `linear_attn` prefix for the layer.
-    /// Used by `GatedDeltaNetImpl` (Qwen3.5 / Qwen3-Next linear layers).
-    GatedDeltaNet(String),
-    /// A plain dense GpuTensor read verbatim via `gw.take` (the on-disk key is `<prefix>` itself —
-    /// an `nn.Parameter`): gpt-oss's per-layer attention sinks, a
-    /// DFlash2 drafter's per-layer convolution base kernels and its selector's codebooks. Never
+    /// A bare tensor (an `nn.Parameter`): gpt-oss's per-layer attention sinks, a DFlash2
+    /// drafter's per-layer convolution base kernels and its selector's codebooks. Never
     /// quantized, so [`packed_tensors_of`] lists no row for it.
-    RawTensor(String),
+    Tensor(crate::stored::TensorLoad),
     /// A linear or an embedding table, held at its storage: the generated `__stored` struct of
     /// its roles, each taken at the suffix and element its storage states.
     Stored(Box<crate::stored::StoredLoad>),
@@ -233,7 +227,7 @@ enum FieldLoad {
 /// hand-maintained patch table for Gemma-4's router.
 ///
 /// Stems are exact on-disk paths (the prefixes are layer-0 concrete, the same ones
-/// `layer_templated_prefix_expr` templates for the load calls), so the runtime does equality,
+/// `layer_names` derives every layer's names from), so the runtime does equality,
 /// never suffix matching: `mlp.gate_proj` can never collide with `switch_mlp.gate_proj`.
 ///
 /// A bundle lists each role it reads packed, and each packed bank its checkpoint holds
@@ -618,7 +612,20 @@ fn bundle_load(
                 shape: extents(role),
                 read,
             },
-            Some(Layout::Conv(_)) | None => panic!(
+            Some(Layout::Conv(leaf)) => {
+                let [channels, taps] = extents(role)[..] else {
+                    panic!(
+                        "accessor `{}`: its {role:?} is not a conv `[channels, taps]`",
+                        accessor.name
+                    );
+                };
+                RoleLoad::Conv {
+                    role,
+                    path: format!("{prefix}.{leaf}.weight"),
+                    shape: [channels, taps],
+                }
+            }
+            None => panic!(
                 "accessor `{}`: its {kind:?} bundle's {role:?} is held at no storage",
                 accessor.name
             ),
@@ -689,11 +696,17 @@ fn plan_field_load(
         | WeightKind::GemmaRouter
         | WeightKind::FusedMoe
         | WeightKind::SharedFusedMoe
-        | WeightKind::GptOssMoe => bundle_load(accessor, prefixes, program, fuf, model),
-        WeightKind::GatedDeltaNet => FieldLoad::GatedDeltaNet(one("GatedDeltaNetLayer")),
+        | WeightKind::GptOssMoe
+        | WeightKind::GatedDeltaNet => bundle_load(accessor, prefixes, program, fuf, model),
         // A bare `GpuTensor` field (gpt-oss's sinks, a DFlash2 drafter's convolution kernels and
         // codebooks), read verbatim.
-        WeightKind::AttnSinks | WeightKind::Tensor => FieldLoad::RawTensor(one("raw tensor")),
+        WeightKind::AttnSinks | WeightKind::Tensor => {
+            let name = accessor.leaf.name(&one("bare tensor"));
+            let numel = (manifest_extents(accessor, program, model, manifest).iter())
+                .map(|&d| u64::from(d))
+                .product();
+            FieldLoad::Tensor(crate::stored::TensorLoad { name, numel })
+        }
         WeightKind::RmsNorm => {
             let gain = accessor.leaf.name(&one("RmsNorm"));
             norm_load(accessor, gain, NormForm::Rms, program, model, manifest)
@@ -732,18 +745,10 @@ fn norm_load(
     model: &ModelParams,
     manifest: &crate::weights_manifest::WeightsManifest,
 ) -> FieldLoad {
-    let segments = program.weights.path(accessor.source_weights[0].0);
-    let dotted = segments.join(".");
-    let len = match manifest.lookup(segments).map(|s| s.as_slice()) {
-        Some([len]) => crate::shape::eval_closed_dim(len, &model.bounds).unwrap_or_else(|| {
-            panic!(
-                "accessor `{}`: can't resolve `{dotted}`'s extent",
-                accessor.name
-            )
-        }) as u32,
-        shape => panic!(
-            "accessor `{}`: norm weight `{dotted}` is {shape:?} in the weights manifest, whose \
-             one extent its tensors are checked against",
+    let len = match manifest_extents(accessor, program, model, manifest)[..] {
+        [len] => len,
+        ref shape => panic!(
+            "accessor `{}`: a norm's weight is {shape:?} in the weights manifest, not one extent",
             accessor.name,
         ),
     };
@@ -753,6 +758,35 @@ fn norm_load(
         len,
         eps: rms_norm_eps(model),
     })
+}
+
+/// The extents the weights manifest states for `accessor`'s weight, which its tensors are checked
+/// against at load.
+fn manifest_extents(
+    accessor: &WeightAccessor,
+    program: &Program,
+    model: &ModelParams,
+    manifest: &crate::weights_manifest::WeightsManifest,
+) -> Vec<u32> {
+    let segments = program.weights.path(accessor.source_weights[0].0);
+    let dotted = segments.join(".");
+    let shape = manifest.lookup(segments).unwrap_or_else(|| {
+        panic!(
+            "accessor `{}`: weight `{dotted}` missing from the weights manifest, whose extents its \
+             tensors are checked against",
+            accessor.name,
+        )
+    });
+    (shape.iter())
+        .map(|d| {
+            crate::shape::eval_closed_dim(d, &model.bounds).unwrap_or_else(|| {
+                panic!(
+                    "accessor `{}`: can't resolve `{dotted}`'s extents",
+                    accessor.name
+                )
+            }) as u32
+        })
+        .collect()
 }
 
 pub(crate) fn rms_norm_eps(model: &ModelParams) -> f32 {
@@ -3009,74 +3043,9 @@ pub fn group_accessors_by_base(accessors: &[WeightAccessor]) -> Vec<AccessorGrou
         .collect()
 }
 
-/// Convert an L=0-baked safetensors prefix (e.g.
-/// `"model.layers.0.input_layernorm"` or
-/// `"visual.blocks.0.attn.q"`) into a TokenStream that evaluates
-/// to a runtime `String` for the layer in scope. The emitted tokens
-/// reference a local `layer: u32` binding the caller plants in scope
-/// (the closure arg of the Vec-build).
-///
-/// `vision_layered_root_with_zero` is the per-arch vision-side
-/// `<default_root>.<layered_subpath>.0.` prefix (e.g.
-/// `"visual.blocks.0."` for Qwen or
-/// `"vision_tower.vision_model.encoder.layers.0."` for Gemma3-MM).
-/// `None` for decoder bodies — the function only knows about
-/// `model.layers.0.`.
-fn layer_templated_prefix_expr(
-    layer0_prefix: &str,
-    vision_layered_root_with_zero: Option<&str>,
-    decoder_layered_root_with_zero: Option<&str>,
-) -> TokenStream {
-    if let Some(tail) = layer0_prefix.strip_prefix("model.layers.0.") {
-        // Route through `scratchy_forward_compiler::layer_weight_path(layer,
-        // suffix)` instead of inlining `format!()`. The post-macro
-        // expansion of `format!("model.layers.{}.X", layer)` is a
-        // 5-line `::alloc::__export::must_use({
-        //     ::alloc::fmt::format(format_args!(...))
-        // })` block; the helper fn collapses every call site to
-        // one line of expanded source. Fires per-layer per-accessor
-        // per-canonical — thousands of times on llama.
-        return quote! { ::scratchy_forward_compiler::layer_weight_path(layer, #tail) };
-    }
-    if layer0_prefix == "model.layers.0" {
-        return quote! { ::std::format!("model.layers.{}", layer) };
-    }
-    if let Some(zero_prefix) = vision_layered_root_with_zero
-        && let Some(tail) = layer0_prefix.strip_prefix(zero_prefix)
-    {
-        // Shave the trailing `.0.` from the zero_prefix to recover
-        // the bare root (`visual.blocks` /
-        // `vision_tower.vision_model.encoder.layers`) for the
-        // runtime templater.
-        let root = zero_prefix
-            .strip_suffix(".0.")
-            .or_else(|| zero_prefix.strip_suffix(".0"))
-            .unwrap_or(zero_prefix);
-        return quote! { ::scratchy_forward_compiler::vision_block_weight_path(#root, layer, #tail) };
-    }
-    if let Some(zero_prefix) = decoder_layered_root_with_zero
-        && let Some(tail) = layer0_prefix.strip_prefix(zero_prefix)
-    {
-        // MM-decoder-prefixed root (e.g.
-        // `language_model.model.layers`). Same shape as vision —
-        // strip the trailing `.0.` to recover the bare root and emit
-        // a `layer_weight_path_with_root` call.
-        let root = zero_prefix
-            .strip_suffix(".0.")
-            .or_else(|| zero_prefix.strip_suffix(".0"))
-            .unwrap_or(zero_prefix);
-        return quote! { ::scratchy_forward_compiler::layer_weight_path_with_root(#root, layer, #tail) };
-    }
-    panic!(
-        "layered accessor's L=0 prefix `{layer0_prefix}` doesn't \
-         start with `model.layers.0` or the per-arch vision layered \
-         root — codegen invariant violated"
-    );
-}
-
 /// The checkpoint name of the tensor whose layer-0 name is `layer0`, at each of `layers` layers:
 /// `<root>.<layer>.<tail>`, its root the decoder's (`model.layers`), the vision tower's or an
-/// MM decoder's, as [`layer_templated_prefix_expr`] names it at load.
+/// MM decoder's.
 fn layer_names(
     layer0: &str,
     layers: u32,
@@ -3120,12 +3089,12 @@ fn emit_unindexed_let(name: &syn::Ident, plan: &FieldLoad) -> TokenStream {
                 let #name = #expr?;
             }
         }
-        FieldLoad::GatedDeltaNet(prefix) => quote! {
-            let #name = crate::__gpu::layers::GatedDeltaNetLayer::load(gw, #prefix)?;
-        },
-        FieldLoad::RawTensor(key) => quote! {
-            let #name = gw.take(#key)?;
-        },
+        FieldLoad::Tensor(load) => {
+            let expr = crate::stored::tensor_load_expr(load, &|path: &str| vec![path.to_string()]);
+            quote! {
+                let #name = #expr?;
+            }
+        }
         FieldLoad::Stored(load) => {
             let expr = crate::stored::load_expr(load, &|path: &str| vec![path.to_string()]);
             quote! {
@@ -3282,12 +3251,10 @@ fn emit_layered_load_body(
     per_layer: Option<&[&FieldLoad]>,
 ) -> TokenStream {
     let n_lit = proc_macro2::Literal::u32_unsuffixed(n_layers);
-    // Build the `<root>.0.` form for `layer_names` /
-    // `layer_templated_prefix_expr` consumers. `None` for decoder bodies.
+    // Build the `<root>.0.` form for `layer_names`. `None` for decoder bodies.
     let vision_zero_prefix: Option<String> = vision_layered_root.map(|r| format!("{r}.0."));
     let vision_zero_prefix_ref: Option<&str> = vision_zero_prefix.as_deref();
-    // `<decoder_root>.0.` form for `layer_names` /
-    // `layer_templated_prefix_expr` consumers under decoder bodies
+    // `<decoder_root>.0.` form for `layer_names` under decoder bodies
     // whose variant overrides the default `model.layers.<L>.<suffix>`
     // template (Gemma3-MM nests under `language_model.<...>`). Empty
     // when the root is the canonical `model.layers` (no override).
@@ -3334,31 +3301,19 @@ fn emit_layered_load_body(
                     .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
             }
         }
-        FieldLoad::GatedDeltaNet(prefix) => {
-            let p = layer_templated_prefix_expr(
-                prefix,
-                vision_zero_prefix_ref,
-                decoder_zero_prefix_ref,
-            );
+        FieldLoad::Tensor(load) => {
+            let names = |path: &str| {
+                layer_names(
+                    path,
+                    n_layers,
+                    vision_zero_prefix_ref,
+                    decoder_zero_prefix_ref,
+                )
+            };
+            let expr = crate::stored::tensor_load_expr(load, &names);
             quote! {
                 (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> {
-                        crate::__gpu::layers::GatedDeltaNetLayer::load(gw, &#p)
-                    })
-                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-            }
-        }
-        FieldLoad::RawTensor(prefix) => {
-            let p = layer_templated_prefix_expr(
-                prefix,
-                vision_zero_prefix_ref,
-                decoder_zero_prefix_ref,
-            );
-            quote! {
-                (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> {
-                        gw.take(&#p)
-                    })
+                    .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
                     .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
             }
         }
@@ -5732,30 +5687,20 @@ mod tests {
     // ── Vec compression: layered prefix templating ──────────────────
 
     #[test]
-    fn layer_template_replaces_layers_dot_zero_with_runtime_format() {
-        let ts =
-            layer_templated_prefix_expr("model.layers.0.input_layernorm", None, None).to_string();
-        // Routes through the `layer_weight_path` helper so the
-        // emitted load_with body has one fn-call per accessor per
-        // layer instead of the 5-line `format!()` macro expansion.
-        assert!(
-            ts.contains("layer_weight_path"),
-            "expected layer_weight_path call, got: {ts}"
-        );
-        assert!(
-            ts.contains("\"input_layernorm\""),
-            "expected suffix string literal, got: {ts}"
-        );
+    fn layer_names_name_every_layer_literally() {
+        let names = layer_names("model.layers.0.input_layernorm", 32, None, None);
+        assert_eq!(names.len(), 32);
+        assert_eq!(names[0], "model.layers.0.input_layernorm");
+        assert_eq!(names[31], "model.layers.31.input_layernorm");
     }
 
     #[test]
-    #[should_panic(expected = "doesn't start with `model.layers.0`")]
-    fn layer_template_rejects_unindexed_prefix() {
-        // `lm_head` and `model.embed_tokens` are unindexed prefixes;
-        // they must never reach the layered template helper. A panic
-        // here surfaces a `default_required_weights` bug instead of
-        // silently emitting a malformed Vec build.
-        let _ = layer_templated_prefix_expr("model.embed_tokens", None, None);
+    #[should_panic(expected = "doesn't start with `model.layers.0.`")]
+    fn layer_names_reject_an_unindexed_tensor() {
+        // `lm_head` and `model.embed_tokens` are unindexed; they must never reach a layered
+        // load. A panic here surfaces a `default_required_weights` bug instead of silently
+        // emitting malformed names.
+        let _ = layer_names("model.embed_tokens", 2, None, None);
     }
 
     /// A layered norm takes each layer's gain at its literal name, checked against its one
