@@ -732,21 +732,25 @@ fn w4a8_act_quant_matches_the_separated_pair() {
                 let up: Vec<u16> = (0..m * k)
                     .map(|_| dtype.bits(4.0 * rng.unit() - 2.0))
                     .collect();
-                // [E, 2·k]: the expert's gate rows then its up rows.
-                let linear_bias: Vec<u16> = (0..experts * 2 * k)
-                    .map(|_| dtype.bits(rng.unit() - 0.5))
-                    .collect();
+                // Each [E, k]: the expert's gate and up biases.
+                let mut linear_bias = || -> Vec<u16> {
+                    (0..experts * k)
+                        .map(|_| dtype.bits(rng.unit() - 0.5))
+                        .collect()
+                };
+                let (gate_bias, up_bias) = (linear_bias(), linear_bias());
                 let indices: Vec<u32> = (0..m)
                     .map(|r| match r % run < counts[r / run] {
                         true => (r / run) as u32,
                         false => experts as u32,
                     })
                     .collect();
-                let (g_buf, u_buf, i_buf, b_buf) = (
+                let (g_buf, u_buf, i_buf, gb_buf, ub_buf) = (
                     shared(device, &gate),
                     shared(device, &up),
                     shared(device, &indices),
-                    shared(device, &linear_bias),
+                    shared(device, &gate_bias),
+                    shared(device, &up_bias),
                 );
                 let scratch_bytes = w4a8_scratch_bytes(m as u32, k as u32) as usize;
                 let quant_consts = vec![
@@ -786,7 +790,7 @@ fn w4a8_act_quant_matches_the_separated_pair() {
                         ConstantValue::uint(2, experts as u32),
                     ]);
                     if bias {
-                        elem_bindings.push((&b_buf, 4));
+                        elem_bindings.extend([(&gb_buf, 4), (&ub_buf, 5)]);
                         elem_consts.push(ConstantValue::boolean(3, true));
                     }
                 } else {
@@ -837,7 +841,7 @@ fn w4a8_act_quant_matches_the_separated_pair() {
                 ];
                 let mut fused_consts = quant_consts;
                 if bias {
-                    fused_bindings.push((&b_buf, 4));
+                    fused_bindings.extend([(&gb_buf, 4), (&ub_buf, 5)]);
                     fused_consts.push(ConstantValue::boolean(7, true));
                 }
                 let fused = PipelineKey::new(

@@ -1,26 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Metal-only `GpuWeights` operations: the metal device-memory accessor, the
-//! rayon parallel upload helper, and the MLX-affine int4 dequant hop.
+//! Metal-only `GpuWeights` operations: the metal device-memory accessor and the
+//! rayon parallel upload helper.
 //!
 //! The neutral `GpuWeights` struct lives in `scratchy-layers`; these methods
-//! issue metal-specific work (and the affine-dequant calls into this crate's
-//! `layers_quant`), so they ride this extension trait. Callers `use` it.
+//! issue metal-specific work, so they ride this extension trait. Callers `use` it.
 
 use anyhow::Result;
 use scratchy_layers::weights::{GpuWeights, UploadSrc};
-use scratchy_tensors::{DType, GpuTensor};
+use scratchy_tensors::DType;
 
 /// Metal-only `GpuWeights` operations. Implemented for the metal-allocator pool.
 pub trait MetalWeightsExt {
-    /// MLX-affine int4 dequantize-then-upload (router-gate load).
-    fn take_affine_dequant_b4(
-        &mut self,
-        prefix: &str,
-        group_size: u32,
-        bits: u32,
-        dtype_out: DType,
-    ) -> Result<GpuTensor>;
-
     /// Copy a tensor's (cast-aware) bytes directly into `dst` via a parallel
     /// rayon memcpy. Returns `(bytes_written, shape, dtype)`.
     ///
@@ -38,16 +28,6 @@ pub trait MetalWeightsExt {
 }
 
 impl MetalWeightsExt for GpuWeights<crate::MetalAllocator> {
-    fn take_affine_dequant_b4(
-        &mut self,
-        prefix: &str,
-        group_size: u32,
-        bits: u32,
-        dtype_out: DType,
-    ) -> Result<GpuTensor> {
-        crate::layers_quant::affine_dequant_b4(self, prefix, group_size, bits, dtype_out)
-    }
-
     unsafe fn take_into_metal(
         &mut self,
         name: &str,

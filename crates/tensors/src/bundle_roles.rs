@@ -102,28 +102,28 @@ impl BundleRole {
             Self::Router => Layout::Linear("gate"),
             Self::CorrectedRouter => Layout::Param("gate"),
             Self::GptOssRouter => Layout::Linear("router"),
-            Self::RouterBias => Layout::Tensor("router.bias"),
-            Self::Correction => Layout::Tensor("gate.e_score_correction_bias"),
+            Self::RouterBias => Layout::Tensor("router.bias", TensorRead::F32),
+            Self::Correction => Layout::Tensor("gate.e_score_correction_bias", TensorRead::F32),
             Self::Gate | Self::Up | Self::Down => match naming {
                 Some(naming) => Layout::ExpertProj(naming, self),
                 None => return None,
             },
-            Self::GateBias => Layout::Tensor("experts.gate_proj.bias"),
-            Self::UpBias => Layout::Tensor("experts.up_proj.bias"),
-            Self::DownBias => Layout::Tensor("experts.down_proj.bias"),
+            Self::GateBias => Layout::Tensor("experts.gate_proj.bias", TensorRead::Act),
+            Self::UpBias => Layout::Tensor("experts.up_proj.bias", TensorRead::Act),
+            Self::DownBias => Layout::Tensor("experts.down_proj.bias", TensorRead::Act),
             Self::SharedGate => Layout::Linear("shared_expert.gate_proj"),
             Self::SharedUp => Layout::Linear("shared_expert.up_proj"),
             Self::SharedDown => Layout::Linear("shared_expert.down_proj"),
             Self::SharedScale => Layout::Linear("shared_expert_gate"),
             Self::Proj => Layout::Linear("proj"),
-            Self::Scale => Layout::Tensor("scale"),
-            Self::PerExpertScale => Layout::Tensor("per_expert_scale"),
+            Self::Scale => Layout::Tensor("scale", TensorRead::AsStored),
+            Self::PerExpertScale => Layout::Tensor("per_expert_scale", TensorRead::AsStored),
             Self::Conv => Layout::Conv("conv1d"),
-            Self::ConvBias => Layout::Tensor("conv1d.bias"),
-            Self::ALog => Layout::Tensor("A_log"),
-            Self::D => Layout::Tensor("D"),
-            Self::DtBias => Layout::Tensor("dt_bias"),
-            Self::Norm => Layout::Tensor("norm.weight"),
+            Self::ConvBias => Layout::Tensor("conv1d.bias", TensorRead::AsStored),
+            Self::ALog => Layout::Tensor("A_log", TensorRead::AsStored),
+            Self::D => Layout::Tensor("D", TensorRead::AsStored),
+            Self::DtBias => Layout::Tensor("dt_bias", TensorRead::AsStored),
+            Self::Norm => Layout::Tensor("norm.weight", TensorRead::AsStored),
         })
     }
 
@@ -131,7 +131,7 @@ impl BundleRole {
     /// bank's naming's, [`ExpertNaming::proj`]) has one.
     pub const fn leaf(self) -> Option<&'static str> {
         match self.layout(None) {
-            Some(Layout::Tensor(l) | Layout::Linear(l) | Layout::Param(l) | Layout::Conv(l)) => {
+            Some(Layout::Tensor(l, _) | Layout::Linear(l) | Layout::Param(l) | Layout::Conv(l)) => {
                 Some(l)
             }
             Some(Layout::ExpertProj(..)) | None => None,
@@ -283,11 +283,24 @@ impl ExpertNaming {
     }
 }
 
+/// The number a tensor role is read as: what its op does with it decides, never its checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TensorRead {
+    /// As its checkpoint stores it (a gain, a scale).
+    AsStored,
+    /// At the model's activation dtype, the checkpoint's floats cast to it: a bias its op adds to
+    /// activations.
+    Act,
+    /// As f32, the checkpoint's floats widened: a bias routing adds to its scores, which it
+    /// computes in f32.
+    F32,
+}
+
 /// Where a bundle role sits under its bundle's prefix, and how it is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
-    /// One tensor, `{prefix}.{leaf}`, read as stored.
-    Tensor(&'static str),
+    /// One tensor, `{prefix}.{leaf}`, read as [`TensorRead`] states.
+    Tensor(&'static str, TensorRead),
     /// A linear at `{prefix}.{leaf}`: dense `.weight` `[out, in]`, or MLX-affine (`.weight`
     /// packed, with `.scales` / `.biases` `[out, in / group]`); read `[in, out]`.
     Linear(&'static str),

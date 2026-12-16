@@ -36,8 +36,8 @@ SCRATCHY_CONSTANT_OPTIONAL(uint, SILU_MUL_ROW, 1);
 SCRATCHY_CONSTANT_OPTIONAL(uint, SILU_MUL_EXPERTS, 2);
 // 3 (`SILU_MUL_LINEAR_BIAS`): gpt-oss's grouped bake — the pair's expert adds its gate and up
 // LINEAR biases before the activation, the decomposed sibling of the gathered
-// `affine_gather_qmv_gated` epilogue (buffer(14) there). Unset: no buffer(4), and the adds
-// const-fold away.
+// `affine_gather_qmv_gated` epilogue (buffers 14 and 16 there), its gate and up biases at
+// buffers 4 and 5. Unset: neither buffer, and the adds const-fold away.
 SCRATCHY_CONSTANT_OPTIONAL(bool, SILU_MUL_LINEAR_BIAS_FC, 3);
 constant constexpr bool SILU_MUL_LINEAR_BIAS =
     SILU_MUL_LINEAR_BIAS_FC_SET && SILU_MUL_LINEAR_BIAS_FC;
@@ -103,7 +103,8 @@ template <typename T>
     const device T* gate [[buffer(1)]],
     const device T* up   [[buffer(2)]],
     const device uint* row_expert [[buffer(3)]],
-    const device T* linear_bias [[buffer(4)]],
+    const device T* gate_bias [[buffer(4)]],
+    const device T* up_bias [[buffer(5)]],
     uint gid [[thread_position_in_grid]])
 {
   if (silu_mul_skips(row_expert, gid)) {
@@ -112,11 +113,11 @@ template <typename T>
   float g = float(gate[gid]);
   float u = float(up[gid]);
   if (SILU_MUL_LINEAR_BIAS) {
-    // [E, 2·row]: the expert's gate rows then its up rows.
-    const uint row = max(SILU_MUL_ROW, 1u), col = gid % row;
-    const device T* b = linear_bias + size_t(row_expert[gid / row]) * 2 * size_t(row);
-    g += float(b[col]);
-    u += float(b[row + col]);
+    // Each [E, row]: the row's expert's gate and up biases.
+    const uint row = max(SILU_MUL_ROW, 1u);
+    const size_t at = size_t(row_expert[gid / row]) * size_t(row) + gid % row;
+    g += float(gate_bias[at]);
+    u += float(up_bias[at]);
   }
   out[gid] = static_cast<T>(swiglu_oai_mul_f(g, u));
 }

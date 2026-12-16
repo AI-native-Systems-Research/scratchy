@@ -98,8 +98,8 @@ constant constexpr int QMM_LDX =
 constant constexpr int QMM_LDY = QMM_HEADS_SET ? QMM_HEADS * QMM_N : QMM_N;
 // The fused act+quant (`affine_gather_w4a8_quant_<act>_*`) only: gpt-oss's grouped
 // bake — the pair's expert adds its gate and up LINEAR biases before the activation
-// ([E, 2·K], buffer(4)), the same switch `silu_mul.metal`'s `SILU_MUL_LINEAR_BIAS`
-// makes. Unset: no buffer(4), and the adds const-fold away.
+// (each [E, K], buffers 4 and 5), the same switch `silu_mul.metal`'s `SILU_MUL_LINEAR_BIAS`
+// makes. Unset: neither buffer, and the adds const-fold away.
 SCRATCHY_CONSTANT_OPTIONAL(bool, W4A8GQ_LINEAR_BIAS, 7);
 
 // ─────────────────────────────────────────────────────────────────
@@ -1360,8 +1360,8 @@ template <typename T>
 // The value quantized is the pair's own: the act in float, then rounded
 // through T in-register — the store the elementwise kernel made and the
 // pre-pass reloaded — so the scratch comes out byte-identical.
-// Buffers: gate[0] up[1] scratch[2] indices[3], the gpt-oss gate/up LINEAR
-// biases at [4] behind `W4A8GQ_LINEAR_BIAS` (slot 7). Grid and constants
+// Buffers: gate[0] up[1] scratch[2] indices[3], the gpt-oss gate and up LINEAR
+// biases at [4] and [5] behind `W4A8GQ_LINEAR_BIAS` (slot 7). Grid and constants
 // as the plain gather pre-pass: ((K/64)/16, M) x 128, QMM_K/QMM_M/
 // QMM_NUM_EXPERTS at slots 0/2/4.
 // ─────────────────────────────────────────────────────────────────
@@ -1382,7 +1382,7 @@ METAL_FUNC float w4a8_act_mul(float g, float u) {
 template <typename T, int ACT>
 METAL_FUNC void w4a8_act_quant_impl(
     const device T* gate, const device T* up, device uchar* scratch,
-    const device uint32_t* indices, const device T* linear_bias,
+    const device uint32_t* indices, const device T* gate_bias, const device T* up_bias,
     uint2 tgid, uint sgid, uint lid) {
     const int K = QMM_K, M = QMM_M, KC = K / 64;
     const int c = (int(tgid.x) * 4 + int(sgid)) * 4 + int(lid / 8);
@@ -1403,14 +1403,15 @@ METAL_FUNC void w4a8_act_quant_impl(
         u1 = float4(pu[1]);
     }
     if (W4A8GQ_LINEAR_BIAS) {
-        // [E, 2·K]: the expert's gate rows then its up rows.
-        const device vec<T, 4>* b =
-            (const device vec<T, 4>*)(linear_bias + size_t(indices[m]) * 2 * size_t(K) + col);
-        g0 += float4(b[0]);
-        g1 += float4(b[1]);
+        // Each [E, K]: the row's expert's gate and up biases.
+        const size_t at = size_t(indices[m]) * size_t(K) + col;
+        const device vec<T, 4>* bg = (const device vec<T, 4>*)(gate_bias + at);
+        g0 += float4(bg[0]);
+        g1 += float4(bg[1]);
         if (ACT != 3) {
-            u0 += float4(b[K / 4]);
-            u1 += float4(b[K / 4 + 1]);
+            const device vec<T, 4>* bu = (const device vec<T, 4>*)(up_bias + at);
+            u0 += float4(bu[0]);
+            u1 += float4(bu[1]);
         }
     }
     // The act in float, rounded through T — the elementwise kernel's store.
@@ -1440,10 +1441,10 @@ template <typename T, int ACT>
 [[kernel]] void affine_gather_act_w4a8_quant(
     const device T* gate [[buffer(0)]], const device T* up [[buffer(1)]],
     device uchar* scratch [[buffer(2)]], const device uint32_t* indices [[buffer(3)]],
-    const device T* linear_bias [[buffer(4)]],
+    const device T* gate_bias [[buffer(4)]], const device T* up_bias [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]],
     uint lid [[thread_index_in_simdgroup]]) {
-    w4a8_act_quant_impl<T, ACT>(gate, up, scratch, indices, linear_bias, tgid, sgid, lid);
+    w4a8_act_quant_impl<T, ACT>(gate, up, scratch, indices, gate_bias, up_bias, tgid, sgid, lid);
 }
 
 #define INST_W4A8_ACT_QUANT(act_tag, act_val, dtype_tag, mtl_type)                            \

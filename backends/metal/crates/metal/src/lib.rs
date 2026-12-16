@@ -339,8 +339,6 @@ pub mod select_rows;
 // kernel-buffer pool).
 pub mod device_metal;
 pub mod layers;
-pub mod layers_moe;
-pub mod layers_quant;
 // Per-accessor layered weight-load helpers the forward-compiler macro emits as
 // `crate::__gpu::load_layered_*`: the neutral ones re-shared from
 // scratchy-layers, the metal-divergent (RmsNorm keep-dtype, direct-write pack)

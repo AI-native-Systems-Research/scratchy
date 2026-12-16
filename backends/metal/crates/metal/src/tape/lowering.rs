@@ -9255,10 +9255,11 @@ fn lower_moe_step(
         if let Some(l) = bias_layer {
             bindings.push(source(
                 router()?,
-                WeightTensor::MoeExpertGateUpLinearBias,
+                WeightTensor::MoeExpertGateLinearBias,
                 l,
                 4,
             ));
+            bindings.push(source(router()?, WeightTensor::MoeExpertUpLinearBias, l, 5));
             constants.push(C::boolean(7, true));
         }
         Ok(cmd(
@@ -9271,8 +9272,8 @@ fn lower_moe_step(
         ))
     };
     // The act over the experts' gate/up rows, at `bias_layer` the gpt-oss pair's expert adding its
-    // gate and up LINEAR biases first — the [E, 2·inter] concat the loader interleaves, at 4 with
-    // the kernel's switch at slot 3; the grouped GEMMs cannot. Every other bundle's `None` leaves
+    // gate and up LINEAR biases first — each [E, inter], at 4 and 5 with the kernel's switch at
+    // slot 3; the grouped GEMMs cannot. Every other bundle's `None` leaves
     // both unset and the kernel const-folds the adds away.
     let gated_act_command =
         |act, bias_layer: Option<LayerId>| -> Result<Vec<LoweredCommand>, LoweringError> {
@@ -9315,10 +9316,11 @@ fn lower_moe_step(
             if let Some(l) = bias_layer {
                 bindings.push(source(
                     router()?,
-                    WeightTensor::MoeExpertGateUpLinearBias,
+                    WeightTensor::MoeExpertGateLinearBias,
                     l,
                     4,
                 ));
+                bindings.push(source(router()?, WeightTensor::MoeExpertUpLinearBias, l, 5));
                 constants.push(C::boolean(3, true));
             }
             Ok(vec![cmd(
@@ -9466,12 +9468,23 @@ fn lower_moe_step(
                 program,
             }));
         }
-        // gpt-oss experts carry per-expert LINEAR biases on gate and up — the [E, 2·inter]
-        // concat the loader interleaves — bound at 14, with the kernel's switch at slot 4.
-        // Every other bundle leaves both unset, and the kernel const-folds the adds away.
+        // gpt-oss experts carry per-expert LINEAR biases on gate and up, each [E, inter], bound
+        // at 14 and 16, with the kernel's switch at slot 4. Every other bundle leaves them
+        // unset, and the kernel const-folds the adds away.
         if b.bundle == ExpertBundle::GptOss {
-            let bias = WeightTensor::MoeExpertGateUpLinearBias;
-            bindings.push(source(router()?, bias, layer(&first.layer), 14));
+            let at = layer(&first.layer);
+            bindings.push(source(
+                router()?,
+                WeightTensor::MoeExpertGateLinearBias,
+                at,
+                14,
+            ));
+            bindings.push(source(
+                router()?,
+                WeightTensor::MoeExpertUpLinearBias,
+                at,
+                16,
+            ));
             constants.push(C::boolean(4, true));
         }
         commands.push(TapeCommand::Dispatch(cmd(
@@ -14446,8 +14459,8 @@ mod tests {
     }
 
     /// A grouped GptOss bake's GEMMs cannot add the experts' LINEAR biases, so the decomposed
-    /// act and combine do: the [E, 2·inter] gate/up bias at the act's buffer 4 (its switch at
-    /// constant 3, the row's expert from `indices_pad` at buffer 3), the [E, hidden] down bias
+    /// act and combine do: the [E, inter] gate and up biases at the act's buffers 4 and 5 (its
+    /// switch at constant 3, the row's expert from `indices_pad` at buffer 3), the [E, hidden] down bias
     /// at the combine's buffer 5 with the pair's own top-k index at 4. At bucket 512 — the
     /// measured prefill regime, the NAX grouped GEMMs (is_nax, bits 3, gs 64).
     #[test]
@@ -14510,9 +14523,15 @@ mod tests {
                 },
                 Binding::Source {
                     ix: bias,
-                    which: WeightTensor::MoeExpertGateUpLinearBias,
+                    which: WeightTensor::MoeExpertGateLinearBias,
                     layer: LayerId(0),
                     binding_index: 4,
+                },
+                Binding::Source {
+                    ix: bias,
+                    which: WeightTensor::MoeExpertUpLinearBias,
+                    layer: LayerId(0),
+                    binding_index: 5,
                 },
             ]
         );

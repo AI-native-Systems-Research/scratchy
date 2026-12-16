@@ -9,7 +9,6 @@
 pub mod kv_cache;
 pub mod kv_int8;
 pub mod layers;
-pub mod layers_moe;
 pub mod load_time;
 pub mod loaders;
 pub mod rotary;
