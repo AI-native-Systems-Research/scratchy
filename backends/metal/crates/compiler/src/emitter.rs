@@ -106,7 +106,8 @@ impl TargetEmitter for Metal {
             /// The `stream` is `()` and unused; the body shares the canonical's `lets`
             /// and `field_shorthand`. The
             /// RoPE tables are not built here but with the pool
-            /// (`rope_tables`), once the KV cache is sized.
+            /// (`rope_tables`), once the KV cache is sized. The packed codes it placed are stored
+            /// as this device's tapes read them before it returns (`BindSources::store_codes`).
             #[allow(clippy::too_many_lines, unused_variables)]
             pub fn load(
                 gw: &mut crate::__gpu::weights::GpuWeights,
@@ -116,12 +117,23 @@ impl TargetEmitter for Metal {
             ) -> ::anyhow::Result<Weights> {
                 #packed_splits_prelude
                 #(#lets)*
-                Ok(#weights_ctor {
+                let weights = #weights_ctor {
                     #(#field_shorthand,)*
                     #rope_context_init
                     metal_pool: ::std::sync::OnceLock::new(),
                     metal_guest: ::std::sync::OnceLock::new(),
-                })
+                };
+                let class = ::scratchy_target_metal::interpreter::metal::device_class(
+                    gw.allocator().device(),
+                )
+                .map_err(|e| ::anyhow::anyhow!("{e}"))?;
+                // SAFETY: this load placed every codes tensor `weights` holds but those it was
+                // lent (stored by their lender), and no command has read one.
+                unsafe {
+                    <#weights_ctor as ::scratchy_target_metal::interpreter::metal::BindSources>
+                        ::store_codes(&weights, class)
+                };
+                Ok(weights)
             }
         }
     }

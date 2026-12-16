@@ -274,3 +274,22 @@ runtime.
       embedding and lm_head, the memory the target's binder already stored. The record is what
       keeps that range from being stored Offset8 (XOR 0x88) twice. Removing it needs a lent
       tensor to carry its stored codes as a type.
+  - **M5b: a load stores the codes it placed, once; a lent weight comes stored.** The record
+    did three jobs, and each goes to the place that already knows the answer:
+    - *Repeat binds of one model.* The codes are stored by the model's `load`, not at a bind:
+      the generated `BindSources::store_codes` holds one statement per codes tensor, keyed at
+      expansion by the field whose tensors it is (`ModelDims::tensors_of`, read off the load plan:
+      a tied head's are its embedding's), the tensor and its layer. A tensor two families or two
+      fields read (a tied embedding: the gather and the head) is stored once, and two readers
+      reading it two ways fail the build. `bind_sources` binds codes like any tensor; it can no longer
+      fail, so it returns its `SourceTable`.
+    - *A drafter's lent embedding and lm_head.* `GpuWeights::lend` takes the lender's placed
+      codes with its refs (`BindSources::lent_codes`, the target's codes as its load stored
+      them), and a take of a lent name hands back that placement. The drafter's expansion knows
+      which fields it borrows (a head's `lent_weight_id`s) and stores none of them. This also
+      drops a second copy of a lent tensor the allocator could not map zero-copy.
+    - *The draft-vocab suffix* reads the target's stored lm_head through the same lend.
+    Deleted: `BoundCodes`, `CodesBindError::{ReadersDisagree, Overlap}`,
+    `WorkerError::CodesLayout`, `MetalAllocator::bind_codes`, `SourceTable::bind_codes` and the
+    binder's allocator argument. `store_affine_codes` is an `unsafe fn`: its contract (a range
+    stored once, as written) is discharged by the expansion's one statement per tensor.

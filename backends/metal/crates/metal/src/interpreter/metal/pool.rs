@@ -638,12 +638,7 @@ pub fn pick_rung(
             .filter(|s| s.band == band)
             .collect::<Vec<_>>()
     };
-    let profile = crate::device::known_profile(device)
-        .ok_or_else(|| PoolBuildError::UnknownDevice(device.name().to_string()))?;
-    let gpu_cores = crate::device::gpu_cores(device).ok_or(PoolBuildError::UnknownGpuCores)?;
-    // The class the routed fold's band rides on: a Max-scale M5 (enough GPU cores) takes the
-    // wide band, every other chip the narrow one — selection only, both bands baked at expansion.
-    let gen_class = crate::tape::lowered::GenClass::for_device(profile.generation, gpu_cores);
+    let gen_class = device_class(device)?;
     let band = FoldBand::for_class(gen_class);
     let band_buckets = band_specs(band);
     let smallest = band_buckets
@@ -673,7 +668,7 @@ pub fn pick_rung(
         .collect();
     tracing::info!(
         target: "scratchy-target-metal",
-        gpu_cores = gpu_cores.get(),
+        gen_class = ?gen_class,
         kv_cap_rung = cap.get(),
         buckets = tapes.len(),
         "baked tape rung"
@@ -684,6 +679,21 @@ pub fn pick_rung(
         tapes,
         ranks,
     })
+}
+
+/// The class of `device` a pool runs its tapes on, and its load stores its codes for: its chip
+/// generation, and the routed fold's band — a Max-scale M5 (enough GPU cores) takes the wide band,
+/// every other chip the narrow one. Selection only; both bands are baked at expansion.
+pub fn device_class(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Result<crate::tape::lowered::GenClass, PoolBuildError> {
+    let profile = crate::device::known_profile(device)
+        .ok_or_else(|| PoolBuildError::UnknownDevice(device.name().to_string()))?;
+    let gpu_cores = crate::device::gpu_cores(device).ok_or(PoolBuildError::UnknownGpuCores)?;
+    Ok(crate::tape::lowered::GenClass::for_device(
+        profile.generation,
+        gpu_cores,
+    ))
 }
 
 /// Make the pool built into `pool` hold `guest`'s arena too (`ScratchyWeights::metal_host`, typed
@@ -875,8 +885,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let bucket_arena = rung.bucket_arena(decode_rows);
         let host_slots = rung.host_slots(&share, terminal);
         let ranks = rung.ranks;
-        let sources = (weights.bind_sources(&allocator, rung.gen_class, rope))
-            .map_err(PoolBuildError::Worker)?;
+        let sources = weights.bind_sources(rung.gen_class, rope);
         let picked = rung.tapes;
 
         let cache = SpecializedPipelineCache::new((*device).clone(), &[])
@@ -2467,12 +2476,10 @@ mod tests {
     impl BindSources for TestWeights {
         type RopeTables = ();
 
-        fn bind_sources(
-            &self,
-            _allocator: &MetalAllocator,
-            _class: crate::tape::lowered::GenClass,
-            (): &(),
-        ) -> Result<SourceTable, WorkerError> {
+        /// No packed codes.
+        unsafe fn store_codes(&self, _class: crate::tape::lowered::GenClass) {}
+
+        fn bind_sources(&self, _class: crate::tape::lowered::GenClass, (): &()) -> SourceTable {
             let mut table = SourceTable::default();
             let at = super::super::worker::SourceAt {
                 ix: SourceIx(0),
@@ -2481,7 +2488,12 @@ mod tests {
                 layer: LayerId(0),
             };
             table.bind(at, self.rmsnorm_layer.weight);
-            Ok(table)
+            table
+        }
+
+        /// Lends nothing.
+        fn lent_codes(&self) -> Vec<(&'static str, GpuTensor<crate::MetalHome>)> {
+            Vec::new()
         }
     }
 
@@ -2685,8 +2697,7 @@ mod tests {
 
         let pool = MetalWorkerPool::<TestWeights>::new(
             device,
-            (weights.bind_sources(&allocator, crate::tape::lowered::GenClass::M1, &()))
-                .expect("sources bind"),
+            weights.bind_sources(crate::tape::lowered::GenClass::M1, &()),
             allocator,
             pipelines,
             &test_buckets(&tapes, |_| true),
@@ -2944,8 +2955,7 @@ mod tests {
         });
         let pool = MetalWorkerPool::<TestWeights>::new(
             device,
-            (weights.bind_sources(&allocator, crate::tape::lowered::GenClass::M1, &()))
-                .expect("sources bind"),
+            weights.bind_sources(crate::tape::lowered::GenClass::M1, &()),
             allocator,
             pipelines,
             &test_buckets(&tapes, plays_result),

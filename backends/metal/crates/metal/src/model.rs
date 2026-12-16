@@ -158,6 +158,13 @@ pub trait MetalWeights: ScratchyWeights {
     /// exists — it was sized without the guest.
     fn metal_host(&self, guest: Box<dyn core::any::Any>) -> Result<(), String>;
 
+    /// The packed codes of each weight this model lends a multi-token-prediction head, as its
+    /// load placed and stored them (`BindSources::lent_codes`): what a head borrowing them is
+    /// lent in place of their bytes on disk (`GpuWeights::lend`).
+    fn metal_lent_codes(
+        &self,
+    ) -> Vec<(&'static str, scratchy_tensors::GpuTensor<crate::MetalHome>)>;
+
     /// The model's `CanonicalParams::ACT_DTYPE`, so the worker can size
     /// its KV cache without monomorphizing on `W`.
     fn metal_dtype(&self) -> MetalDtype;

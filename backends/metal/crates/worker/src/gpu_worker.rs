@@ -1777,7 +1777,7 @@ impl MetalWorker {
             })?;
         if let Some(prefix) = head.checkpoint_prefix.filter(|p| refs.holds(p)) {
             let mut weights = GpuWeights::empty(allocator);
-            let lent = weights.lend(refs, prefix, "", None).map_err(|e| {
+            let lent = weights.lend(refs, &[], prefix, "", None).map_err(|e| {
                 ExecutorError::WorkerInit(format!("MTP head: lending {prefix}.*: {e}"))
             })?;
             info!(
@@ -1801,9 +1801,11 @@ impl MetalWorker {
             })?;
             let sidecar_refs = sidecar.tensor_refs();
             let mut weights = GpuWeights::empty(allocator);
-            let lent = weights.lend(&sidecar_refs, prefix, "", None).map_err(|e| {
-                ExecutorError::WorkerInit(format!("MTP head: lending {prefix}.*: {e}"))
-            })?;
+            let lent = weights
+                .lend(&sidecar_refs, &[], prefix, "", None)
+                .map_err(|e| {
+                    ExecutorError::WorkerInit(format!("MTP head: lending {prefix}.*: {e}"))
+                })?;
             info!(
                 "ScratchyWorker(metal): MTP head from the target's sidecar {file} ({lent} tensors \
                  under {prefix})"
@@ -1839,7 +1841,8 @@ impl MetalWorker {
             )
         })?;
         // A multi-token-prediction head carries no embedding or lm_head: lend it the target's,
-        // from the target store's refs (same mmap → no second upload).
+        // from the target store's refs, its packed codes as the target's load placed and stored
+        // them (no second upload, no second store).
         let mut block_budget = None;
         if let Some(head) = scratchy_forward_compiler::draft_head(&draft_arch) {
             match head.drafting {
@@ -1864,6 +1867,7 @@ impl MetalWorker {
                     "MTP head: the target must load first (its weight refs lend the head)".into(),
                 ));
             };
+            let placed = target.metal_lent_codes();
             let borrowed = scratchy_forward_compiler::LentWeight::ALL
                 .into_iter()
                 .filter_map(|w| head.prefix(w).map(|to| (w, to)));
@@ -1872,7 +1876,7 @@ impl MetalWorker {
                     ExecutorError::WorkerInit(format!("MTP head: the target has no {w:?} to lend"))
                 })?;
                 let lent = draft_weights
-                    .lend(refs, from, to, head.rows(w))
+                    .lend(refs, &placed, from, to, head.rows(w))
                     .map_err(|e| {
                         ExecutorError::WorkerInit(format!("MTP head: lending {w:?}: {e}"))
                     })?;
@@ -4761,7 +4765,8 @@ fn vocab_suffix_draft(
     let suffix = kernels.suffix;
     let from = (target.lent_weight_prefix(scratchy_forward_compiler::LentWeight::LmHead))
         .ok_or("the target has no lm_head")?;
-    (weights.lend(refs, from, LENT, None)).map_err(|e| format!("lending its lm_head: {e}"))?;
+    (weights.lend(refs, &target.metal_lent_codes(), from, LENT, None))
+        .map_err(|e| format!("lending its lm_head: {e}"))?;
     let take = |weights: &mut GpuWeights, part: &str| {
         let name = format!("{LENT}.{part}");
         (weights.take_keep_dtype(&name)).map_err(|e| format!("`{name}`: {e}"))
@@ -4794,18 +4799,16 @@ fn vocab_suffix_draft(
         ));
     }
     let allocator = &gpu_device.allocator;
-    // The head's codes, read the way the device stores them — the head family's as-stored vote,
-    // the same one the target's tapes baked (`MetalStepTape::as_stored_sources`): the allocator
-    // hands back the target's own binding of the range.
+    // The head's codes, the target's lm_head as its load stored them, read the way the device
+    // stores them — the head family's as-stored vote, the same one the target's tapes baked
+    // (`MetalStepTape::as_stored_sources`).
     let codes_read = allocator.codes_layout(suffix.bits);
-    let (buffer, offset) = (allocator.bind_codes(codes, codes_read))
-        .map_err(|e| format!("binding the target's lm_head codes: {e:?}"))?;
     let part = |t: Placed| {
         let (buffer, offset) = t.home().binding();
         LmHeadPart { buffer, offset }
     };
     let lm_head = LmHead {
-        codes: LmHeadPart { buffer, offset },
+        codes: part(codes),
         scales: part(scales),
         biases: part(biases),
     };

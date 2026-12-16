@@ -2362,6 +2362,9 @@ pub struct ModelDims {
     /// Each field family held at a storage, by base: the structs its layers are held as, each
     /// once (one, or the layers' several of a bundle family the enum over them holds).
     held: BTreeMap<String, Vec<crate::stored::Held>>,
+    /// Each field that loads no tensor of its own, by base: the field whose tensors it holds (a
+    /// tied head's, its embedding's — `StoredSource::Tied`).
+    tied: BTreeMap<String, String>,
 }
 
 /// One field's typed handle: its path (`__handles::<Field>`, what the field, its accessor and
@@ -2589,6 +2592,13 @@ impl ModelDims {
         let held = self.held.get(base)?;
         let alias = crate::weight_bindings::stored_alias(base);
         Some((format_ident!("{alias}"), held.as_slice()))
+    }
+
+    /// The field whose tensors the field `base` holds: its own, or, for a field that loads none
+    /// of its own (a tied head), the field it reads them from. Two fields that hold one tensor
+    /// name one field here.
+    pub fn tensors_of<'a>(&'a self, base: &'a str) -> &'a str {
+        self.tied.get(base).map_or(base, String::as_str)
     }
 
     /// Note that a layer of field family `base` is held as `held`.
@@ -4751,6 +4761,11 @@ pub fn emit_model(
             // Each field family's structs, from the very plans its load is emitted from.
             for a in accs {
                 let plan = plan_field_load(a, program, fuf, model, manifest);
+                if let FieldLoad::Stored(load) = &plan
+                    && let crate::stored::StoredSource::Tied(table) = &load.source
+                {
+                    (dims.tied).insert(accessor_base_layer(a).0, table.to_string());
+                }
                 if let Some(held) = layer_holding(&plan) {
                     dims.hold(accessor_base_layer(a).0, held);
                 }

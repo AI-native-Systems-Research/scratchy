@@ -11,7 +11,7 @@ use scratchy_forward_compiler_frontend::classified::{OpKind, Program, UnrollInde
 use scratchy_forward_compiler_macro::codegen::{
     BackboneLayout, DFLASH2_BLOCK_LANES, KvCacheLayers, backbone_layout, bound_marker,
     bounds_for_wp, bucket_static_ident, dim_type, fuf_reads_target_hidden, fuf_uses_rotary,
-    last_non_splice_node, lent_weight_prefix,
+    last_non_splice_node, lent_weight_id, lent_weight_prefix,
 };
 use scratchy_forward_compiler_macro::fuf::TileId;
 use scratchy_forward_compiler_macro::target::{ModelCx, ModelEmission};
@@ -649,6 +649,9 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // embedding table, so its family's codes vote the way every reader of it reads them
     // (`MetalStepFacts::head_weight` → `MetalStepTape::as_stored_sources`).
     let head_weight = scratchy_forward_compiler_macro::codegen::head_weight(fuf, program);
+    // The field each weight a head borrows of its target is held at, on this model: what a head
+    // is lent and a target lends ([`crate::canonical::Lent`]).
+    let mut lent_fields: Option<Vec<(scratchy_forward_compiler::LentWeight, String)>> = None;
     for (canonical, (ns_field, bb_slot_field, term_field, slots_dec)) in
         canonical_lowered.iter_mut()
     {
@@ -714,6 +717,14 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         // The fields the weights' layers are held in: one value, which the step records' sites
         // and the weights struct below both read.
         let families = scratchy_forward_compiler_macro::weight_bindings::Families::of(&l, program);
+        lent_fields.get_or_insert_with(|| {
+            (scratchy_forward_compiler::LentWeight::ALL.into_iter())
+                .filter_map(|w| {
+                    let id = lent_weight_id(program, fuf, model, w)?;
+                    Some((w, families.base(id.0, None)))
+                })
+                .collect()
+        });
         let embed_base = (program.weights.ids())
             .map(|id| families.base(id.0, None))
             .find(|p| p.contains("embed"));
@@ -1523,9 +1534,43 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             };
     };
 
+    // What it lends and borrows: a head (its body reads the target's hidden rows) is lent its
+    // target's weights, which the target's load stored; any model may lend its own packed codes,
+    // by the name a lend relocates (its on-disk prefix, its storage's codes suffix).
+    let lent_fields = lent_fields.unwrap_or_default();
+    let borrowed: std::collections::BTreeSet<String> = (lent_fields.iter())
+        .filter(|_| reads_target_hidden)
+        .map(|(_, base)| base.clone())
+        .collect();
+    let lendable: Vec<(String, String)> = (lent_fields.iter())
+        .filter_map(|&(w, ref base)| {
+            let prefix = lent_weight_prefix(program, fuf, model, w)?;
+            let qc = model.quantization.as_ref()?;
+            let storage = scratchy_forward_compiler_macro::quantization::role_storage_in(
+                program, qc, &prefix, None,
+            )?;
+            Some((format!("{prefix}.{}", storage.codes.suffix), base.clone()))
+        })
+        .collect();
+    let lent = crate::canonical::Lent {
+        borrowed: &borrowed,
+        lendable: &lendable,
+    };
+    // The fields that hold one tensor for every layer: each weight they hold read at no layer.
+    let unindexed: std::collections::BTreeSet<String> =
+        (tape_accessors_for_struct.iter().flatten())
+            .filter(|a| a.source_weights.iter().all(|(_, index)| index.is_none()))
+            .map(|a| a.name.to_string())
+            .collect();
     // The model's binder: every tensor its tapes bind, read straight off its field.
-    let binder = (metal_sources.binder(&resolver.typed, &dims, metal_tape_cmds.bound()))
-        .unwrap_or_else(|e| panic!("[metal binder] {}: {e}", model.source_stem));
+    let binder = (metal_sources.binder(
+        &resolver.typed,
+        &dims,
+        metal_tape_cmds.bound(),
+        &lent,
+        &unindexed,
+    ))
+    .unwrap_or_else(|e| panic!("[metal binder] {}: {e}", model.source_stem));
     {
         let table = metal_tape_cmds
             .into_tokens(&resolver.typed, &resolver.named, &dims.weight_markers)
