@@ -298,6 +298,9 @@ fn load_shard_into_map(path: &Path) -> Result<(HashMap<String, CpuTensorRef>, Ar
 pub struct GpuWeights<A: DeviceAllocator> {
     /// Per-tensor CPU references, keyed by tensor name.
     tensors: HashMap<String, CpuTensorRef>,
+    /// Tensors another store's load placed, lent under these names ([`Self::lend`]): a take of
+    /// one hands back that placement, its header the lent ref's.
+    placed: HashMap<String, GpuTensor<A::Home>>,
     /// Reusable host scratch for casting a tensor before upload.
     /// Grows as needed, never shrinks.
     cast_scratch: Vec<u8>,
@@ -355,11 +358,15 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// of its target's lm_head). How a multi-token-prediction head borrows its target's token
     /// embedding and lm_head, and loads its own tensors from a target checkpoint that carries
     /// them: the refs share the source's mmap, so an allocator that maps registered mmaps
-    /// zero-copy uploads nothing new. Errors when `from` holds nothing under the prefix,
-    /// or this store already holds a lent name.
+    /// zero-copy uploads nothing new. `placed` are those of `from`'s tensors its own load placed
+    /// and rewrote on the device (a target's packed codes, stored as its kernels read them), by
+    /// name: a take of one of them hands back that placement — the lender's bytes, as it stored
+    /// them — rather than placing the ref's bytes again. Errors when `from` holds nothing under
+    /// the prefix, or this store already holds a lent name.
     pub fn lend(
         &mut self,
         from: &TensorRefs,
+        placed: &[(&str, GpuTensor<A::Home>)],
         from_prefix: &str,
         as_prefix: &str,
         rows: Option<usize>,
@@ -377,6 +384,13 @@ impl<A: DeviceAllocator> GpuWeights<A> {
                 Some(rows) => t.leading_rows(rows)?,
                 None => t.clone(),
             };
+            if let Some(&(_, p)) = placed.iter().find(|(n, _)| n == name) {
+                let p = match rows {
+                    Some(rows) => p.narrow_dim0(0, rows),
+                    None => p,
+                };
+                self.placed.insert(as_name.clone(), p);
+            }
             self.tensors.insert(as_name, t);
             lent += 1;
         }
@@ -390,6 +404,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     pub fn empty(allocator: A) -> Self {
         Self {
             tensors: HashMap::new(),
+            placed: HashMap::new(),
             cast_scratch: Vec::new(),
             allocator,
             _mmaps: Vec::new(),
@@ -424,6 +439,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         let path = path.as_ref();
         let mut gw = Self {
             tensors: HashMap::new(),
+            placed: HashMap::new(),
             cast_scratch: Vec::new(),
             allocator,
             _mmaps: Vec::new(),
@@ -468,6 +484,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             // Single shard — no need for threading.
             let mut gw = Self {
                 tensors: HashMap::new(),
+                placed: HashMap::new(),
                 cast_scratch: Vec::new(),
                 allocator,
                 _mmaps: Vec::new(),
@@ -543,6 +560,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
 
         Ok(Self {
             tensors,
+            placed: HashMap::new(),
             cast_scratch: Vec::new(),
             allocator,
             _mmaps: mmaps,
@@ -808,6 +826,10 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             .tensors
             .remove(name)
             .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
+        // A tensor its lender placed comes back as placed ([`Self::lend`]).
+        if let Some(placed) = self.placed.remove(name) {
+            return Ok(placed);
+        }
         let placed = unsafe {
             self.allocator.alloc_and_copy_host_aligned(
                 cpu_ref.data().as_ptr(),
@@ -2461,6 +2483,32 @@ pub(crate) mod tests {
             gw.take_split::<_, 2>("f", [2, 2, 1], crate::stored::AsStored)
                 .is_err()
         );
+    }
+
+    /// A lent tensor its lender placed comes back as that placement — its leading rows for a
+    /// head reading a prefix — not as a new upload of its ref's bytes; one it did not place is
+    /// uploaded from its ref.
+    #[test]
+    fn a_lent_tensor_its_lender_placed_is_that_placement() {
+        let mut target = store(&[
+            ("head.weight", &[4, 2], DType::U8, (0u8..8).collect()),
+            ("head.scales", &[4, 1], DType::U8, vec![9; 4]),
+        ]);
+        let refs = target.tensor_refs();
+        let codes = target.take_keep_dtype("head.weight").expect("placed");
+        // The lender rewrote its placement (as a target stores its codes); its ref still reads
+        // the bytes as written.
+        // SAFETY: the host allocation `codes` was placed in, which nothing else reads.
+        unsafe { std::slice::from_raw_parts_mut(codes.raw_ptr(), 8) }.fill(0x88);
+        let placed = [("head.weight", codes)];
+        let mut head = GpuWeights::empty(HostAllocator::default());
+        let lent = (head.lend(&refs, &placed, "head", "lm_head", Some(2))).expect("lends");
+        assert_eq!(lent, 2);
+        let taken = head.take_keep_dtype("lm_head.weight").expect("lent");
+        assert_eq!(taken.raw_ptr(), codes.raw_ptr());
+        assert_eq!(bytes(taken), [0x88; 4]);
+        let scales = head.take_keep_dtype("lm_head.scales").expect("lent");
+        assert_eq!(bytes(scales), [9, 9]);
     }
 
     /// A tensor's leading rows are its leading bytes, under its own shape; asking for more rows

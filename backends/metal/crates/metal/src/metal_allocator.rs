@@ -128,6 +128,22 @@ unsafe fn store_codes(ptr: *mut u8, len: usize, how: StoredCodes) {
     }
 }
 
+/// Store the MLX-affine codes `range`, as written, the way every command reading them reads them
+/// (`codes`), in place in its home (a copied region or a weight arena): XOR 0x88 — signed q - 8 —
+/// on [`CodesLayout::Offset8`], and regrouped into planes as well on [`CodesLayout::Planes`]. The
+/// load that placed a weight stores each of its ranges once (the generated
+/// `BindSources::store_codes`); a weight lent by another model arrives stored by that model's.
+///
+/// # Safety
+/// `range` holds codes as written: no command has read it, nothing else is storing it, and it has
+/// not been stored before — a second store XORs it back.
+pub unsafe fn store_affine_codes(range: GpuTensor<MetalHome>, codes: CodesLayout) {
+    if let Some(how) = StoredCodes::of(codes) {
+        // SAFETY: the range lies in its home's shared contents, as written (the caller's).
+        unsafe { store_codes(range.home().contents(), range.size_bytes(), how) };
+    }
+}
+
 /// Rows of `k` inputs' 4-bit codes (`k / 2` bytes a row, as written) regrouped into planes:
 /// chunk `c`'s 32 bytes of every row, row after row (`affine_codes.h`).
 fn codes_to_planes(rows: &[u8], k: usize) -> Vec<u8> {
@@ -162,58 +178,6 @@ unsafe fn xor_codes_0x88(ptr: *mut u8, len: usize) {
         *w ^= 0x8888_8888_8888_8888;
     }
 }
-
-/// The MLX-affine codes ranges a [`MetalAllocator`] has bound, keyed by
-/// source address.
-#[derive(Default)]
-struct BoundCodes {
-    /// (length, how every reader reads it) — two readers can never disagree.
-    reads: std::collections::BTreeMap<usize, (usize, CodesLayout)>,
-}
-
-/// Why [`MetalAllocator::bind_codes`] refused a codes range.
-#[derive(Debug)]
-pub enum CodesBindError {
-    /// Two commands read one range differently.
-    ReadersDisagree {
-        addr: usize,
-        first: CodesLayout,
-        then: CodesLayout,
-    },
-    /// The range partially overlaps one bound before it.
-    Overlap {
-        addr: usize,
-        len: usize,
-        bound: usize,
-        bound_len: usize,
-    },
-}
-
-impl std::fmt::Display for CodesBindError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ReadersDisagree { addr, first, then } => {
-                write!(
-                    f,
-                    "affine codes {addr:#x}: one command reads them {first:?}, another {then:?}"
-                )
-            }
-            Self::Overlap {
-                addr,
-                len,
-                bound,
-                bound_len,
-            } => {
-                write!(
-                    f,
-                    "affine codes {addr:#x}+{len} overlap bound range {bound:#x}+{bound_len}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for CodesBindError {}
 
 /// Per-tensor record stored in the parent `MmapRegion`. Each tensor's
 /// bytes live at `aligned_buffer.contents() + dst_offset` (the
@@ -348,9 +312,6 @@ pub struct MetalAllocator {
     /// `residency` (weights pinned alongside the working set — legacy).
     weights_residency: crate::residency::MetalResidencySet,
     mmaps: Arc<Mutex<Vec<MmapRegion>>>,
-    /// Every MLX-affine codes range bound so far; see
-    /// [`Self::bind_codes`].
-    bound_codes: Arc<Mutex<BoundCodes>>,
     /// Diagnostic counters for `alloc_and_copy_host` routing. Bumped
     /// once per call so the worker can print a one-shot "zero-copy
     /// vs memcpy" breakdown after `try_load` completes. Atomics are
@@ -426,7 +387,6 @@ impl Clone for MetalAllocator {
             residency: self.residency.clone(),
             weights_residency: self.weights_residency.clone(),
             mmaps: Arc::clone(&self.mmaps),
-            bound_codes: Arc::clone(&self.bound_codes),
             load_stats: Arc::clone(&self.load_stats),
             sparse_kv: Arc::clone(&self.sparse_kv),
         }
@@ -498,7 +458,6 @@ impl MetalAllocator {
             residency,
             weights_residency,
             mmaps: Arc::new(Mutex::new(Vec::new())),
-            bound_codes: Arc::default(),
             load_stats: Arc::new(LoadStats::default()),
             sparse_kv: Arc::default(),
         }
@@ -625,63 +584,10 @@ impl MetalAllocator {
         CodesLayoutTarget::of(Some(&crate::device::profile_for_device(&self.device)))
     }
 
-    /// How this device's kernels read `bits`-bit MLX-affine codes: what a command binding them
-    /// by [`Self::bind_codes`] reads them as.
+    /// How this device's kernels read `bits`-bit MLX-affine codes as the device stores them
+    /// ([`store_affine_codes`]).
     pub fn codes_layout(&self, bits: crate::tape::ids::PackedBits) -> CodesLayout {
         self.codes_layout_target().for_bits(bits.get())
-    }
-
-    /// The buffer binding for the MLX-affine codes `range` (its home),
-    /// stored the way the reading command's kernel reads them (`codes`,
-    /// from its constants). On `Offset8` they are stored XOR 0x88 — signed
-    /// q - 8 — once, in place: in a copied region or a weight arena. The
-    /// reads table records each range's first bind (it starts empty with its
-    /// allocator, as every launch's copies do) and refuses two readers that
-    /// disagree, so a range already stored is always stored exactly the way
-    /// this reader reads it.
-    pub fn bind_codes(
-        &self,
-        range: GpuTensor<MetalHome>,
-        codes: CodesLayout,
-    ) -> std::result::Result<(Buffer, u64), CodesBindError> {
-        let (p, len) = (range.raw_ptr() as usize, range.size_bytes());
-        let mut bound = self.bound_codes.lock().expect("bound codes Mutex");
-        let prev = bound
-            .reads
-            .range(..p + len.max(1))
-            .next_back()
-            .map(|(&a, &r)| (a, r));
-        let first = match prev {
-            Some((a, (l, first))) if a == p && l == len => {
-                if first != codes {
-                    return Err(CodesBindError::ReadersDisagree {
-                        addr: p,
-                        first,
-                        then: codes,
-                    });
-                }
-                false
-            }
-            Some((a, (l, _))) if a + l > p => {
-                return Err(CodesBindError::Overlap {
-                    addr: p,
-                    len,
-                    bound: a,
-                    bound_len: l,
-                });
-            }
-            _ => {
-                bound.reads.insert(p, (len, codes));
-                true
-            }
-        };
-        // Stored in place, in its home (a copied region or a weight arena), on its first bind.
-        let home = range.home();
-        if let (true, Some(want)) = (first, StoredCodes::of(codes)) {
-            // SAFETY: the range lies in its home's shared contents; no command has run.
-            unsafe { store_codes(home.contents(), len, want) };
-        }
-        Ok(home.binding())
     }
 
     /// Parse a safetensors header (`[u64 header_size_le][JSON header]
@@ -1634,11 +1540,9 @@ mod tests {
         assert_eq!(alloc.used_bytes(), 0);
     }
 
-    /// Codes in a weight arena are stored offset-8 once, however many
-    /// commands bind them; a reader that disagrees and a partially overlapping
-    /// range are refused; codes read as written stay.
+    /// Codes in a weight arena are stored offset-8 in place; codes read as written stay.
     #[test]
-    fn affine_codes_store_offset8_once_in_a_weight_arena() {
+    fn affine_codes_store_offset8_in_a_weight_arena() {
         let Some(device) = try_device() else {
             eprintln!("skipping: no Metal device");
             return;
@@ -1656,21 +1560,10 @@ mod tests {
             unsafe { std::slice::from_raw_parts(t.raw_ptr(), codes.len()) }.to_vec()
         };
         let flipped: Vec<u8> = codes.iter().map(|c| c ^ 0x88).collect();
-
-        for _ in 0..2 {
-            let bound = alloc.bind_codes(a, CodesLayout::Offset8);
-            assert_eq!(bound.ok().map(|(_, o)| o), Some(a.home().binding().1));
-            assert_eq!(read(a), flipped);
-        }
-        assert!(matches!(
-            alloc.bind_codes(a, CodesLayout::AsWritten),
-            Err(CodesBindError::ReadersDisagree { .. })
-        ));
-        assert!(matches!(
-            alloc.bind_codes(a.narrow_dim0(16, 16), CodesLayout::Offset8),
-            Err(CodesBindError::Overlap { .. })
-        ));
-        assert!(alloc.bind_codes(b, CodesLayout::AsWritten).is_ok());
+        // SAFETY: each range is fresh, as written, and stored once.
+        unsafe { store_affine_codes(a, CodesLayout::Offset8) };
+        assert_eq!(read(a), flipped);
+        unsafe { store_affine_codes(b, CodesLayout::AsWritten) };
         assert_eq!(read(b), codes);
     }
 
@@ -1695,10 +1588,9 @@ mod tests {
         assert_eq!(sorted, codes, "a permutation of the bytes");
     }
 
-    /// A planes reader stores its range once, XOR 0x88 and regrouped; a reader of the same range
-    /// stored any other way refuses the bind.
+    /// A planes range is stored XOR 0x88 and regrouped.
     #[test]
-    fn affine_codes_store_planes_once_in_a_weight_arena() {
+    fn affine_codes_store_planes_in_a_weight_arena() {
         let Some(device) = try_device() else {
             eprintln!("skipping: no Metal device");
             return;
@@ -1715,23 +1607,10 @@ mod tests {
                 scratchy_tensors::DType::U8,
             )
         };
-        let read = || unsafe { std::slice::from_raw_parts(a.raw_ptr(), codes.len()) }.to_vec();
         let flipped: Vec<u8> = codes.iter().map(|c| c ^ 0x88).collect();
-        let want = codes_to_planes(&flipped, k);
-        let planes = CodesLayout::Planes { k: k as u32 };
-        for _ in 0..2 {
-            assert!(alloc.bind_codes(a, planes).is_ok());
-            assert_eq!(read(), want);
-        }
-        for other in [
-            CodesLayout::Offset8,
-            CodesLayout::AsWritten,
-            CodesLayout::Planes { k: 64 },
-        ] {
-            assert!(matches!(
-                alloc.bind_codes(a, other),
-                Err(CodesBindError::ReadersDisagree { .. })
-            ));
-        }
+        // SAFETY: the range is fresh, as written, and stored once.
+        unsafe { store_affine_codes(a, CodesLayout::Planes { k: k as u32 }) };
+        let stored = unsafe { std::slice::from_raw_parts(a.raw_ptr(), codes.len()) }.to_vec();
+        assert_eq!(stored, codes_to_planes(&flipped, k));
     }
 }

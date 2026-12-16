@@ -124,8 +124,8 @@ pub struct ByCodes<T> {
 impl<T> ByCodes<T> {
     /// The kernels reading codes stored as `codes`. A vocabulary suffix reads rows past its
     /// head's prefix, which planes regroup across: its kernels read the lm_head as the device
-    /// stores 4-bit codes (`MetalAllocator::codes_layout`), never planes — a target whose own
-    /// lm_head binds planes makes that bind refuse (`ReadersDisagree`) before this is asked.
+    /// stores 4-bit codes (`MetalAllocator::codes_layout`), never planes — the target's lm_head
+    /// is one of its as-stored sources, which its vote never lowers as planes (`codes_for`).
     pub fn get(&self, codes: CodesLayout) -> &T {
         match codes {
             CodesLayout::AsWritten => &self.as_written,

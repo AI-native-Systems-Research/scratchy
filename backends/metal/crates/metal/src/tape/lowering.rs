@@ -222,8 +222,8 @@ pub fn lower_with_rows(
     // device stores them (`MetalStepTape::as_stored_sources` — the head, the gathered tables),
     // resolved per model from the weights themselves, never from where a reader sits. Every
     // command binding a family's codes reads the family's vote (`codes_for`), so two readers of
-    // one weight cannot vote it two ways — and the load's `MetalAllocator::bind_codes`
-    // reuses the weight's one binding.
+    // one weight cannot vote it two ways — and the load stores each weight's codes once, as its
+    // vote says (`BindSources::store_codes`).
     let as_stored = AsStoredCodes {
         sources: &steps.as_stored_sources,
     };

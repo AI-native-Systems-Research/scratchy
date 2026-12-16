@@ -33,7 +33,6 @@ use super::lowered::{
 };
 use super::pipelines::{PipelineLookupError, SpecializedPipelines};
 use super::runtime::RuntimeBindings;
-use crate::MetalAllocator;
 use crate::sparse_arena::SparseBuffer;
 use crate::tape::ids::SourceIx;
 use crate::tape::lowered::{PerScratch, ScratchKind};
@@ -475,9 +474,6 @@ pub enum WorkerError {
     },
     /// A per-bucket scratch or inline buffer a binding needs was not provisioned.
     WeightLookupFailed { reason: &'static str },
-    /// A command's MLX-affine codes operand could not be bound stored the
-    /// way its kernel reads them.
-    CodesLayout(crate::metal_allocator::CodesBindError),
     /// A model source a tape binds did not resolve at load.
     SourceUnresolved {
         ix: SourceIx,
@@ -543,7 +539,6 @@ impl std::fmt::Display for WorkerError {
                 "MetalWorker: bucket {bucket_index} command {command_index} \
                  references arena slot {slot} but arena has only {arena_len} slots"
             ),
-            Self::CodesLayout(e) => write!(f, "MetalWorker: {e}"),
             Self::WeightLookupFailed { reason } => {
                 write!(f, "MetalWorker: weight lookup: {reason}")
             }
@@ -1785,30 +1780,6 @@ impl SourceTable {
             .insert((at.ix, at.which, at.layer), tensor.home().binding());
     }
 
-    /// Bind the MLX-affine packed codes `tensor` as `at`, stored as every command of the model's
-    /// tapes reading them reads them (`codes`, which the expansion read off those commands).
-    pub fn bind_codes(
-        &mut self,
-        allocator: &MetalAllocator,
-        at: SourceAt,
-        tensor: GpuTensor<crate::MetalHome>,
-        codes: crate::tape::kernel_constants::CodesLayout,
-    ) -> Result<(), WorkerError> {
-        let held = allocator
-            .bind_codes(tensor, codes)
-            .inspect_err(|e| {
-                tracing::error!(
-                    "binding {} {:?} of layer {} as {codes:?}: {e}",
-                    at.source,
-                    at.which,
-                    at.layer.0
-                )
-            })
-            .map_err(WorkerError::CodesLayout)?;
-        self.0.insert((at.ix, at.which, at.layer), held);
-        Ok(())
-    }
-
     fn get(
         &self,
         ix: SourceIx,
@@ -1828,25 +1799,36 @@ impl SourceTable {
 
 /// A model's tensors bound for its tapes — implemented per model by the `#[forward]` macro from
 /// the tensors its baked tapes read: per `(family, tensor)`, a straight read of its field at each
-/// layer a tape of `class` reads it at, its packed codes stored as those tapes' commands read
-/// them.
+/// layer a tape of `class` reads it at.
 pub trait BindSources {
     /// The model's RoPE tables, built for the positions its pool's KV cache reaches: none for a
     /// model with no rotary embedding.
     type RopeTables;
 
+    /// Store the packed codes its load placed as the tapes of `class` read them, each range once
+    /// ([`crate::metal_allocator::store_affine_codes`]): every codes tensor of its own, by the
+    /// field it is held at — none it was lent, which arrive stored by the model that lent them.
+    ///
+    /// # Safety
+    /// Called once, by the load that placed the codes, before any command reads them.
+    unsafe fn store_codes(&self, class: crate::tape::lowered::GenClass);
+
     /// Bind every tensor the tapes of `class` read, the RoPE tables `rope`'s.
     fn bind_sources(
         &self,
-        allocator: &MetalAllocator,
         class: crate::tape::lowered::GenClass,
         rope: &Self::RopeTables,
-    ) -> Result<SourceTable, WorkerError>;
+    ) -> SourceTable;
+
+    /// The packed codes of each weight this model lends a multi-token-prediction head (its
+    /// embedding, its lm_head), by the name a lend relocates, as its load placed and stored them:
+    /// what `GpuWeights::lend` hands the head in place of the bytes its refs name.
+    fn lent_codes(&self) -> Vec<(&'static str, GpuTensor<crate::MetalHome>)>;
 }
 /// Resolve every binding on `cmd` to (buffer, offset, binding-index).
 ///
 /// Returns owned `Buffer` clones (cheap ObjC refcount) so callers
-/// don't have to thread the [`MetalAllocator`]'s arenas-`Mutex` lock
+/// don't have to thread the [`crate::MetalAllocator`]'s arenas-`Mutex` lock
 /// guard through to the encoder.
 #[allow(clippy::too_many_arguments)]
 fn resolve_bindings(
@@ -2087,6 +2069,7 @@ fn same_pipeline(a: &ComputePipelineState, b: &ComputePipelineState) -> bool {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use crate::MetalAllocator;
     use crate::interpreter::metal::lowered::{
         Binding, DispatchShape, GatedCommand, LoweredCommand, RuntimeBindingKind, RuntimeGate,
         WeightTensor,

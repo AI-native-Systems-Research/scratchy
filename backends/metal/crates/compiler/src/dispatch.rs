@@ -186,6 +186,19 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         })
         .collect();
 
+    // Per-variant: the packed codes each model lends a head, as its load stored them.
+    let metal_lent_codes_arms: Vec<proc_macro2::TokenStream> = arms
+        .iter()
+        .map(|a| {
+            let variant_ident = a.variant_ident.clone();
+            let model_ident = &a.model_ident;
+            quote! {
+                Weights::#variant_ident(w) => <#model_ident::Weights as
+                    ::scratchy_target_metal::interpreter::metal::BindSources>::lent_codes(w),
+            }
+        })
+        .collect();
+
     // Per-variant `METAL_RUNGS` reads: each model's baked tape rungs.
     let metal_rungs_arms: Vec<proc_macro2::TokenStream> = arms
         .iter()
@@ -403,6 +416,17 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             ) -> ::core::result::Result<(), ::std::string::String> {
                 match self {
                     #(#metal_host_arms)*
+                }
+            }
+
+            fn metal_lent_codes(
+                &self,
+            ) -> ::std::vec::Vec<(
+                &'static str,
+                ::scratchy_target_metal::GpuTensor<::scratchy_target_metal::MetalHome>,
+            )> {
+                match self {
+                    #(#metal_lent_codes_arms)*
                 }
             }
 
