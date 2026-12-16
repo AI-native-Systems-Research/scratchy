@@ -8,27 +8,15 @@
 //! so the forward-compiler macro's emitted `crate::__gpu::load_layered_*`
 //! resolves under any backend.
 //!
-//! Genuinely backend-divergent loaders (the RmsNorm keep-dtype split, the
-//! direct-write `load_dense_concat_packed`, a target's MLX-affine variants) stay in the target crates.
+//! A genuinely backend-divergent loader (the RmsNorm keep-dtype split) stays in its target crate.
 
 use anyhow::Result;
 use scratchy_tensors::DeviceAllocator;
 use scratchy_tensors::{layer_weight_path_with_root, vision_block_weight_path};
 
-use crate::layers::{Embedding, LayerNorm, Linear};
-use crate::layers::{embedding_load, layer_norm_load, linear_load};
+use crate::layers::LayerNorm;
+use crate::layers::layer_norm_load;
 use crate::weights::GpuWeights;
-
-pub fn load_layered_embedding<A: DeviceAllocator>(
-    gw: &mut GpuWeights<A>,
-    n_layers: u32,
-    root: &str,
-    suffix: &str,
-) -> Result<Vec<Embedding>> {
-    (0..n_layers)
-        .map(|layer| embedding_load(gw, &layer_weight_path_with_root(root, layer, suffix)))
-        .collect()
-}
 
 /// Layered LayerNorm load — pulls `<prefix>.weight` AND optional
 /// `<prefix>.bias` together. Used by the `MeanSubRmsNormBiasAddImpl`
@@ -65,30 +53,5 @@ pub fn load_layered_layer_norm_vision<A: DeviceAllocator>(
 ) -> Result<Vec<LayerNorm>> {
     (0..n_layers)
         .map(|layer| layer_norm_load(gw, &vision_block_weight_path(root, layer, suffix), eps))
-        .collect()
-}
-
-/// Vision-tower analogue of [`load_layered_linear_dense`]:
-/// `visual.blocks.<L>.<suffix>` per-block prefix instead of
-/// `model.layers.<L>.<suffix>`.
-pub fn load_layered_linear_dense_vision<A: DeviceAllocator>(
-    gw: &mut GpuWeights<A>,
-    n_layers: u32,
-    root: &str,
-    suffix: &str,
-) -> Result<Vec<Linear>> {
-    (0..n_layers)
-        .map(|layer| linear_load(gw, &vision_block_weight_path(root, layer, suffix)))
-        .collect()
-}
-
-pub fn load_layered_linear_dense<A: DeviceAllocator>(
-    gw: &mut GpuWeights<A>,
-    n_layers: u32,
-    root: &str,
-    suffix: &str,
-) -> Result<Vec<Linear>> {
-    (0..n_layers)
-        .map(|layer| linear_load(gw, &layer_weight_path_with_root(root, layer, suffix)))
         .collect()
 }

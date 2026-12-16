@@ -546,7 +546,7 @@ impl CommandPool {
 /// lowered from read it: `__SOURCE<slot>` is `source_slot::<slot, W>()` (and `holds::<slot, W2>()`
 /// each other one), `W` the marker of a DSL weight they read through a site of that family
 /// ([`SourceReads`]), E0277 where the slot's field holds another weight. A binding of an affine
-/// weight's scales, offsets or linear bias names `__SCALES<slot>` instead, the same check through
+/// weight's scales or offsets names `__SCALES<slot>` instead, the same check through
 /// `affine_part`, which only an affine slot has: so a part binds its own weight's slot, and only a
 /// quantized one. A typed family a command binds that no row it was lowered from names refuses the
 /// bake. Only a family the model names itself ([`ModelNamed`](crate::canonical::ModelNamed): its
@@ -595,15 +595,15 @@ struct TypedGemms {
 /// The markers of the DSL weights a slot's field must hold, the first apart ([`held_markers`]).
 type HeldMarkers = (proc_macro2::Ident, Vec<proc_macro2::Ident>);
 
-/// Whether `which` is a part of an MLX-affine weight: its scales, offsets or linear bias, which
-/// only an affine slot has. Every tensor is placed here by name: a new one is a compile error,
+/// Whether `which` is a part of an MLX-affine weight: its scales or offsets, which only an affine
+/// slot has. Every tensor is placed here by name: a new one is a compile error,
 /// not a binding that silently skips the affine check.
 fn affine_part(which: scratchy_target_metal::tape::lowered::WeightTensor) -> bool {
     use scratchy_target_metal::tape::lowered::WeightTensor as T;
     match which {
-        T::AffineScales | T::AffineBiases | T::AffineLinearBias => true,
-        // The weight itself, a dense bias, and every bundle's own tensors: each its family's, and
-        // none an affine linear's part.
+        T::Scale | T::Offset => true,
+        // The weight itself, a linear's own bias, and every bundle's own tensors: each its
+        // family's, and none an affine linear's part.
         T::Weight
         | T::Bias
         | T::MoeRouterGate

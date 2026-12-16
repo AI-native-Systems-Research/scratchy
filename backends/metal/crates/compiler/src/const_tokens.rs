@@ -171,7 +171,7 @@ mod tests {
                     },
                     Binding::Source {
                         ix: SourceIx(7),
-                        which: WeightTensor::AffineScales,
+                        which: WeightTensor::Scale,
                         layer: LayerId(3),
                         binding_index: 1,
                     },
@@ -193,7 +193,7 @@ mod tests {
             "kernel : __tl :: KernelId :: Embed",
             "Binding :: ArenaSlot { slot : 2u32 , binding_index : 0u8 }",
             "Binding :: Source { ix : __ti :: SourceIx (7u32) , which : __tl :: WeightTensor :: \
-             AffineScales , layer : __ti :: LayerId (3u32) , binding_index : 1u8 }",
+             Scale , layer : __ti :: LayerId (3u32) , binding_index : 1u8 }",
             "index : 3u16",
             "RuntimeGate :: OnlyIfDecodeStep",
             "\"metal_embed_f16\"",

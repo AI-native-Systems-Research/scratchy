@@ -7,53 +7,14 @@
 //! kernel-calling `forward` passes live in the target crates as `*Ops`
 //! extension traits; the **backend-neutral** `GpuWeights`-bound `load_*` logic
 //! (which names only neutral `GpuWeights` access methods) lives here as shared
-//! free fns every target delegates to — only genuinely backend-divergent loads
-//! (direct-write packing, the RmsNorm keep-dtype split) stay in the target crates.
+//! free fns every target delegates to — only a genuinely backend-divergent load
+//! (the RmsNorm keep-dtype split) stays in its target crate. A linear or an embedding table is
+//! held at its storage, generated per model (`__stored`).
 
 use anyhow::Result;
-use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
+use scratchy_tensors::{DeviceAllocator, GpuTensor};
 
 use crate::weights::GpuWeights;
-
-// ---------------------------------------------------------------------------
-// Linear
-// ---------------------------------------------------------------------------
-
-/// Dense linear layer: y = x @ W^T + b
-///
-/// Weight is stored in `[out_features, in_features]` layout (NOT pre-transposed);
-/// the GEMM kernel handles the transpose, which is cheaper than a separate copy.
-pub struct Linear {
-    pub weight: GpuTensor,       // [out_features, in_features]
-    pub bias: Option<GpuTensor>, // [out_features]
-}
-
-impl Linear {
-    /// Create from explicit weight and bias tensors.
-    pub fn new(weight: GpuTensor, bias: Option<GpuTensor>) -> Self {
-        debug_assert_eq!(weight.ndim(), 2);
-        if let Some(ref b) = bias {
-            debug_assert_eq!(b.ndim(), 1);
-            debug_assert_eq!(b.dim(0), weight.dim(0));
-        }
-        Self { weight, bias }
-    }
-
-    pub fn out_features(&self) -> usize {
-        self.weight.dim(0)
-    }
-
-    pub fn in_features(&self) -> usize {
-        self.weight.dim(1)
-    }
-}
-
-/// A linear's declared shape is `[in, out]` (the DSL's `W2<K, N>`).
-impl scratchy_tensors::typed::Extents<2> for Linear {
-    fn extents(&self) -> [usize; 2] {
-        [self.in_features(), self.out_features()]
-    }
-}
 
 /// A recurrent mixer's roles' extents, read off its tensors: the conv's `[channels, taps]` (its
 /// on-disk singleton dim dropped, as the kernels drop it), and each vector's length. A role of a
@@ -95,13 +56,6 @@ impl scratchy_tensors::typed::RoleExtents for GatedDeltaNetLayer {
     }
 }
 
-/// An embedding's declared shape is its table's, `[vocab, hidden]`.
-impl scratchy_tensors::typed::Extents<2> for Embedding {
-    fn extents(&self) -> [usize; 2] {
-        [self.vocab_size(), self.hidden_size()]
-    }
-}
-
 impl scratchy_tensors::typed::Extents<1> for RmsNorm {
     fn extents(&self) -> [usize; 1] {
         [self.hidden_size()]
@@ -117,33 +71,6 @@ impl scratchy_tensors::typed::Extents<1> for LayerNorm {
             Some(bias) if bias.numel() != width => [0],
             _ => [width],
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Embedding
-// ---------------------------------------------------------------------------
-
-/// Token embedding lookup table.
-///
-/// Weight shape: `[vocab_size, hidden_size]`.
-/// Forward gathers rows by token IDs.
-pub struct Embedding {
-    pub weight: GpuTensor, // [vocab_size, hidden_size]
-}
-
-impl Embedding {
-    pub fn new(weight: GpuTensor) -> Self {
-        debug_assert_eq!(weight.ndim(), 2);
-        Self { weight }
-    }
-
-    pub fn vocab_size(&self) -> usize {
-        self.weight.dim(0)
-    }
-
-    pub fn hidden_size(&self) -> usize {
-        self.weight.dim(1)
     }
 }
 
@@ -293,70 +220,6 @@ pub struct GatedDeltaNetLayer {
 // Genuinely-divergent loads (direct-write packing, the RmsNorm
 // keep-dtype split) stay in the target crates.
 
-/// Packed-source fallback: when `{prefix}.weight` is missing, detect the
-/// packed-source convention (`qkv_proj` / `gate_up_proj`) by `prefix`'s last
-/// segment and synthesize even row-wise per-slice entries before the take.
-pub fn try_synthesize_packed_slice<A: DeviceAllocator>(
-    weights: &mut GpuWeights<A>,
-    prefix: &str,
-) -> Result<()> {
-    let (parent, suffix) = match prefix.rsplit_once('.') {
-        Some(split) => split,
-        None => return Ok(()),
-    };
-    let (packed_suffix, targets): (&str, &[&str]) = match suffix {
-        "q_proj" | "k_proj" | "v_proj" => ("qkv_proj", &["q_proj", "k_proj", "v_proj"]),
-        "gate_proj" | "up_proj" => ("gate_up_proj", &["gate_proj", "up_proj"]),
-        _ => return Ok(()),
-    };
-    let packed_prefix = format!("{parent}.{packed_suffix}");
-    weights.synthesize_packed_row_split(&packed_prefix, targets)?;
-    Ok(())
-}
-
-/// Load a dense [`Linear`] by prefix (with packed-source fallback + bias).
-pub fn linear_load<A: DeviceAllocator>(
-    weights: &mut GpuWeights<A>,
-    prefix: &str,
-) -> Result<Linear> {
-    let weight_name = format!("{prefix}.weight");
-    let bias_name = format!("{prefix}.bias");
-
-    if !weights.contains(&weight_name) {
-        try_synthesize_packed_slice(weights, prefix)?;
-    }
-
-    let weight = weights.take(&weight_name)?;
-    let bias = if weights.contains(&bias_name) {
-        Some(weights.take(&bias_name)?)
-    } else {
-        None
-    };
-    Ok(Linear::new(weight, bias))
-}
-
-/// Load an `nn.Parameter`-style weight by its verbatim safetensors key (no
-/// `.weight`/`.bias` suffix). Transposes the matmul-natural `[K, N]` on-disk
-/// layout to the gemm `[N, K]` convention. No bias.
-pub fn linear_load_raw<A: DeviceAllocator>(
-    weights: &mut GpuWeights<A>,
-    key: &str,
-) -> Result<Linear> {
-    weights.transpose_2d_in_place(key)?;
-    let weight = weights.take(key)?;
-    Ok(Linear::new(weight, None))
-}
-
-/// Load an [`Embedding`] table by prefix.
-pub fn embedding_load<A: DeviceAllocator>(
-    weights: &mut GpuWeights<A>,
-    prefix: &str,
-) -> Result<Embedding> {
-    let weight_name = format!("{prefix}.weight");
-    let weight = weights.take(&weight_name)?;
-    Ok(Embedding::new(weight))
-}
-
 /// Load a [`LayerNorm`] by prefix (bias if present).
 pub fn layer_norm_load<A: DeviceAllocator>(
     weights: &mut GpuWeights<A>,
@@ -412,97 +275,4 @@ pub fn gated_delta_net_load<A: DeviceAllocator>(
         },
         norm: weights.take_as_f32(&format!("{prefix}.{NORM}"))?,
     })
-}
-
-/// Validate a `load_dense_concat_packed` prefix set: synthesize missing
-/// per-slice entries, then check every `{p}.weight` is rank-2 with a uniform
-/// `in_features` (`hidden`) and `dtype`. Returns
-/// `(total_out_features, hidden, dtype, total_bytes)` for the packed buffer.
-/// The neutral preamble shared by both backends' direct-pack loaders (only the
-/// per-tensor byte-copy into the packed buffer differs, e.g. a
-/// target's direct write into device memory).
-pub fn concat_packed_plan<A: DeviceAllocator>(
-    weights: &mut GpuWeights<A>,
-    prefixes: &[&str],
-) -> Result<(usize, usize, DType, usize)> {
-    if prefixes.is_empty() {
-        anyhow::bail!("load_dense_concat_packed: empty prefix list");
-    }
-    for p in prefixes {
-        if !weights.contains(&format!("{p}.weight")) {
-            try_synthesize_packed_slice(weights, p)?;
-        }
-    }
-    let mut shapes_dtypes: Vec<(Vec<usize>, DType)> = Vec::with_capacity(prefixes.len());
-    for p in prefixes {
-        let weight_name = format!("{p}.weight");
-        let (shape, dtype) = weights
-            .tensor_info(&weight_name)
-            .ok_or_else(|| anyhow::anyhow!("weight not found: {weight_name}"))?;
-        anyhow::ensure!(
-            shape.len() == 2,
-            "load_dense_concat_packed: `{weight_name}` has rank {}, expected 2",
-            shape.len(),
-        );
-        shapes_dtypes.push((shape.to_vec(), dtype));
-    }
-    let hidden = shapes_dtypes[0].0[1];
-    let dtype = shapes_dtypes[0].1;
-    for (i, (shape, dt)) in shapes_dtypes.iter().enumerate() {
-        anyhow::ensure!(
-            shape[1] == hidden,
-            "load_dense_concat_packed: `{}` has in_features {}, expected {}",
-            prefixes[i],
-            shape[1],
-            hidden,
-        );
-        anyhow::ensure!(
-            *dt == dtype,
-            "load_dense_concat_packed: `{}` has dtype {:?}, expected {:?}",
-            prefixes[i],
-            dt,
-            dtype,
-        );
-    }
-    let total_out: usize = shapes_dtypes.iter().map(|(s, _)| s[0]).sum();
-    let total_bytes = total_out * hidden * dtype.size_bytes();
-    Ok((total_out, hidden, dtype, total_bytes))
-}
-
-/// Load + pack the all-or-none biases for a `load_dense_concat_packed` set.
-/// Returns `None` when no prefix carries a bias; errors if some-but-not-all do.
-pub fn concat_packed_bias<A: DeviceAllocator>(
-    weights: &mut GpuWeights<A>,
-    prefixes: &[&str],
-    dtype: DType,
-) -> Result<Option<GpuTensor>> {
-    let bias_names: Vec<String> = prefixes.iter().map(|p| format!("{p}.bias")).collect();
-    let any_bias = bias_names.iter().any(|n| weights.contains(n));
-    let all_bias = bias_names.iter().all(|n| weights.contains(n));
-    anyhow::ensure!(
-        !any_bias || all_bias,
-        "load_dense_concat_packed: inconsistent biases across prefixes {:?}",
-        prefixes,
-    );
-    if !all_bias {
-        return Ok(None);
-    }
-    let mut bias_bytes: Vec<u8> = Vec::new();
-    let mut total_bias_elems: usize = 0;
-    for bn in &bias_names {
-        let (data, shape, bdt) = weights.take_cpu(bn)?;
-        anyhow::ensure!(
-            bdt == dtype,
-            "load_dense_concat_packed: bias `{bn}` dtype {:?} != weight dtype {:?}",
-            bdt,
-            dtype,
-        );
-        total_bias_elems += shape.iter().product::<usize>();
-        bias_bytes.extend_from_slice(&data);
-    }
-    Ok(Some(weights.alloc_packed_from_host(
-        &bias_bytes,
-        &[total_bias_elems],
-        dtype,
-    )?))
 }

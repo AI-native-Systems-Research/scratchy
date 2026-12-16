@@ -2083,7 +2083,7 @@ mod tests {
     use crate::specialized_pipeline_cache::{ConstantValue, SpecializedPipelineCache};
     use crate::tape::constants::TapeVariant;
     use scratchy_ir::CanonicalParams;
-    use scratchy_layers::{Linear, RmsNorm};
+    use scratchy_layers::RmsNorm;
     use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
     use std::sync::Arc;
 
@@ -2344,7 +2344,7 @@ mod tests {
     /// role of the per-canonical `Weights` struct the macro emits.
     struct TestWeights {
         rmsnorm_layer: RmsNorm,
-        linear_layer: Linear,
+        linear_weight: GpuTensor,
     }
     impl CanonicalParams for TestWeights {
         const FACTS: scratchy_ir::model_facts::ModelFacts = crate::tape::facts::llama_like(
@@ -2362,7 +2362,8 @@ mod tests {
         );
     }
 
-    // The synthetic tapes below bind two model sources: the RmsNorm (0) and the Linear (1).
+    // The synthetic tapes below bind two model sources: the RmsNorm (0) and the linear's
+    // weight (1).
     const RMSNORM: SourceIx = SourceIx(0);
     const LINEAR: SourceIx = SourceIx(1);
     impl ModelSources for TestWeights {
@@ -2370,7 +2371,7 @@ mod tests {
         fn source(&self, ix: SourceIx, _layer: LayerId) -> Option<SourceRef<'_>> {
             match ix {
                 RMSNORM => Some(SourceRef::RmsNorm(&self.rmsnorm_layer)),
-                LINEAR => Some(SourceRef::Linear(&self.linear_layer)),
+                LINEAR => Some(SourceRef::Tensor(self.linear_weight)),
                 _ => None,
             }
         }
@@ -2424,7 +2425,7 @@ mod tests {
 
         let weights = Arc::new(TestWeights {
             rmsnorm_layer: RmsNorm::new(rmsnorm_tensor, 1e-5),
-            linear_layer: Linear::new(linear_tensor, None),
+            linear_weight: linear_tensor,
         });
         (weights, Arc::new(allocator))
     }

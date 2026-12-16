@@ -271,10 +271,12 @@ fn emit_weight_bindings(
             .get(&name)
             .ok_or_else(|| format!("weight_bindings: no kind recorded for field `{name}`"))?;
         // How to reach the TENSOR inside the field. Per-kind, because the field
-        // types differ — a norm holds one tensor, a quantized linear one per role its storage
-        // states (`__stored`): its codes, and the scale a `WeightScale` source binds.
+        // types differ — a norm holds one tensor, a linear or an embedding table one per role its
+        // storage states (`__stored`): its codes, and the scale a `WeightScale` source binds.
         let tensor = match (kind, is_scale) {
-            (WeightKind::Fp8, false) => quote! { #expr.codes },
+            (WeightKind::Linear | WeightKind::Embedding | WeightKind::Fp8, false) => {
+                quote! { #expr.codes }
+            }
             (WeightKind::Fp8, true) => quote! { #expr.scale },
             (WeightKind::AffineLinear, _) => {
                 return Err(format!(
@@ -282,13 +284,7 @@ fn emit_weight_bindings(
                      superdsc emitter has no realization of"
                 ));
             }
-            (
-                WeightKind::Linear
-                | WeightKind::RmsNorm
-                | WeightKind::LayerNorm
-                | WeightKind::Embedding,
-                _,
-            ) => {
+            (WeightKind::RmsNorm | WeightKind::LayerNorm, _) => {
                 quote! { #expr.weight }
             }
             // A router bundle's tensor: the field of the role `bundle_tensor` names, the dense
@@ -370,7 +366,7 @@ fn emit_weight_bindings(
         Some(f) => quote! {
             /// The embedding table, for the host-side token gather.
             pub fn superdsc_embed(w: &Weights) -> ::anyhow::Result<::scratchy_target_spyre::GpuTensor> {
-                Ok(w.#f.weight)
+                Ok(w.#f.codes)
             }
         },
         None => {
