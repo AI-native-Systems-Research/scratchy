@@ -441,6 +441,13 @@ pub mod weights {
     pub type GpuWeights<A = crate::MetalAllocator> = scratchy_layers::weights::GpuWeights<A>;
     /// Where a weight `GpuWeights` loads is placed: the allocator's home.
     pub type Home = <crate::MetalAllocator as scratchy_tensors::DeviceAllocator>::Home;
+    /// How Metal's kernels read the model's numbers: a scale typed at the model's scale dtype
+    /// (`T_scale`), a weight at its activation dtype.
+    pub struct Rules;
+    impl scratchy_layers::stored::Rules for Rules {
+        type Scale<S: scratchy_layers::stored::Float> = scratchy_layers::stored::Stated<S>;
+        type Act<A: scratchy_layers::stored::Float> = scratchy_layers::stored::Cast<A>;
+    }
     pub use crate::weights_metal::MetalWeightsExt;
     pub use scratchy_layers::weights::TensorRefs;
 }

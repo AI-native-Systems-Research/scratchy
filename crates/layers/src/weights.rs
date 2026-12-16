@@ -591,7 +591,13 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// Only floating-point weights (F32, BF16, F16) are cast. Integer dtypes
     /// (I32, U32, I64) are left untouched — they're used for indices/metadata.
     fn maybe_cast_cpu(&mut self, cpu_ref: &CpuTensorRef) -> (*const u8, usize, DType) {
-        let target = match self.target_dtype {
+        self.cast_cpu(cpu_ref, self.target_dtype)
+    }
+
+    /// [`Self::maybe_cast_cpu`], to `to`: a float cast to it on the CPU, into the reusable host
+    /// scratch buffer, or anything else as stored.
+    fn cast_cpu(&mut self, cpu_ref: &CpuTensorRef, to: Option<DType>) -> (*const u8, usize, DType) {
+        let target = match to {
             Some(t) => t,
             None => return (cpu_ref.data().as_ptr(), cpu_ref.size_bytes, cpu_ref.dtype),
         };
@@ -783,12 +789,22 @@ impl<A: DeviceAllocator> GpuWeights<A> {
 
     /// Remove a tensor by name and copy it to GPU. Returns a GPU tensor.
     pub fn take(&mut self, name: &str) -> Result<GpuTensor<A::Home>> {
+        self.take_cast_to(name, self.target_dtype)
+    }
+
+    /// The tensor `name` removed from the store and copied to the device, its floats cast to
+    /// `to` (as stored where they are it already).
+    fn take_cast(&mut self, name: &str, to: DType) -> Result<GpuTensor<A::Home>> {
+        self.take_cast_to(name, Some(to))
+    }
+
+    fn take_cast_to(&mut self, name: &str, to: Option<DType>) -> Result<GpuTensor<A::Home>> {
         let cpu_ref = self
             .tensors
             .remove(name)
             .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
 
-        let (data, size_bytes, dtype) = self.maybe_cast_cpu(&cpu_ref);
+        let (data, size_bytes, dtype) = self.cast_cpu(&cpu_ref, to);
         let placed = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes)? };
         Ok(unsafe { GpuTensor::placed(placed, &cpu_ref.shape, dtype) })
     }
@@ -1722,7 +1738,9 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             // Widening reads a float of any width.
             Hold::F32 if matches!(cpu_ref.dtype, DType::F32 | DType::F16 | DType::BF16) => None,
             Hold::F32 => Some(DType::F32),
-            Hold::AsStored | Hold::Act => E::stated(self.rmsnorm_scale_dtype()),
+            Hold::Cast(_) if matches!(cpu_ref.dtype, DType::F32 | DType::F16 | DType::BF16) => None,
+            Hold::Cast(to) => Some(to),
+            Hold::AsStored => E::STATED,
         };
         match stated {
             Some(stated) if cpu_ref.dtype != stated => Err(StoredError::Dtype {
@@ -1746,7 +1764,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         self.door::<E>(name, declared)?;
         match E::HOLD {
             Hold::AsStored => self.take_keep_dtype(name),
-            Hold::Act => self.take(name),
+            Hold::Cast(to) => self.take_cast(name, to),
             Hold::F32 => self.take_as_dtype(name, DType::F32),
         }
     }
@@ -1798,8 +1816,8 @@ impl<A: DeviceAllocator> GpuWeights<A> {
                     .collect(),
                 DType::F32,
             ),
-            Hold::Act => {
-                let (ptr, bytes, dtype) = self.maybe_cast_cpu(&cpu_ref);
+            Hold::Cast(to) => {
+                let (ptr, bytes, dtype) = self.cast_cpu(&cpu_ref, Some(to));
                 match std::ptr::eq(ptr, cpu_ref.data().as_ptr()) {
                     true => Part::Stored(cpu_ref),
                     // SAFETY: a cast's bytes are the cast scratch's, which the next take
@@ -2612,7 +2630,7 @@ pub(crate) mod tests {
             ("e.1", &[2, 2], DType::U8, vec![4, 5, 6, 7]),
         ]);
         let t = gw
-            .take_stacked(&names, [2, 2], crate::stored::Checkpoint)
+            .take_stacked(&names, [2, 2], crate::stored::AsStored)
             .expect("stacks");
         assert_eq!(t.shape(), [2, 2, 2]);
         assert_eq!(bytes(t), (0u8..8).collect::<Vec<_>>());
@@ -2621,7 +2639,7 @@ pub(crate) mod tests {
             ("e.1", &[1, 4], DType::U8, vec![0; 4]),
         ]);
         assert!(
-            gw.take_stacked(&names, [2, 2], crate::stored::Checkpoint)
+            gw.take_stacked(&names, [2, 2], crate::stored::AsStored)
                 .is_err()
         );
     }
@@ -2632,14 +2650,14 @@ pub(crate) mod tests {
         // Two blocks of four rows of one byte: block 0 is 0..4, block 1 is 4..8.
         let mut gw = store(&[("f", &[2, 4, 1], DType::U8, (0u8..8).collect())]);
         let [a, b] = gw
-            .take_split::<_, 2>("f", [2, 2, 1], crate::stored::Checkpoint)
+            .take_split::<_, 2>("f", [2, 2, 1], crate::stored::AsStored)
             .expect("splits");
         assert_eq!(a.shape(), [2, 2, 1]);
         assert_eq!(bytes(a), [0, 1, 4, 5]);
         assert_eq!(bytes(b), [2, 3, 6, 7]);
         let mut gw = store(&[("f", &[2, 3, 1], DType::U8, vec![0; 6])]);
         assert!(
-            gw.take_split::<_, 2>("f", [2, 2, 1], crate::stored::Checkpoint)
+            gw.take_split::<_, 2>("f", [2, 2, 1], crate::stored::AsStored)
                 .is_err()
         );
     }

@@ -154,3 +154,77 @@ loads the tensor. The struct holds it, so the binder reads a `(Buffer, u64)` fie
   `Copy`, so a retained buffer cannot ride in it.
 - `CodesBindError::{ReadersDisagree, Overlap}`, `NotResolved`, `NoTensor` and `RopeUnbuilt`
   stay, as M1 named them.
+
+**M4. The hand-written layers are loaded by generated code.** The norms, the recurrent mixers
+(Gated DeltaNet, Mamba-2) and the bare tensors are the last weights still loaded by name at
+runtime.
+
+*Where it is still an interpreter (at #1733, `bafe49aea1`).*
+- **Names.** The macro templates their names per layer at load (`layer_templated_prefix_expr`,
+  `crates/compiler/macros/src/codegen.rs:2970`, through `layer_weight_path*` and
+  `vision_block_weight_path`), inside the `load_layered_*` helpers
+  (`crates/layers/src/loaders.rs`, `backends/metal/crates/metal/src/loaders.rs`).
+- **Presence.** A LayerNorm's bias and a mixer's conv bias and `D` are found by asking the
+  checkpoint (`weights.contains`, `crates/layers/src/layers.rs:232,265,272`), so they are
+  `Option`s that the binder unwraps at load (`NoTensor`).
+- **Two names tried.** The RMSNorm gain is taken at `<prefix>.weight`, else at `<prefix>`
+  (`backends/metal/crates/metal/src/layers.rs:41-45`), a fallback with no stated reason, there
+  since the first commit.
+- **Rules held at runtime.**
+  - `GpuWeights` carries the model's scale dtype (`rmsnorm_scale_dtype`). Metal's load sets it
+    from a constant (`FACTS.scale_dtype()`).
+  - M2's `Checkpoint` rule reads it (`Elem::stated(pinned)`).
+  - The gains are taken through name-keyed calls that pick their dtype handling at runtime:
+    `take`, `take_keep_dtype`, `take_as_dtype` and `take_as_f32`.
+
+*Design.*
+- **The scale dtype is a type.** The expansion emits the model's scale dtype as a marker type.
+  A rule that needs it names it (`Stated<D>`, or a rule that converts to `D` on a mismatch). The
+  runtime pin and `Elem::stated`'s parameter go.
+- **Each part is a generated take.** Each part of a norm or a mixer is taken by
+  `scratchy_layers::stored::take_shaped`:
+  - at its literal name, from the `layer_names` tables M2 built;
+  - at its exact extents (hidden, head dim, conv dim, value heads), from the model's dims;
+  - by its rule: the gain as the scale dtype, the mixer's `A_log`, `D` and norm widened to
+    `f32`, the conv weight and `dt_bias` as stored.
+- **Presence is decided at expansion.**
+  - A LayerNorm's bias, and a mixer's conv bias and `D`, are present or absent by what the
+    model reads.
+  - The struct's type says which, as a stored struct's `Biased` does, so the binder binds
+    exactly the parts that exist and `NoTensor` goes.
+- **The RMSNorm gain has one name,** `<prefix>.weight`. First check that every cached
+  checkpoint's header names its gains that way.
+- **Deleted:**
+  - `load_layered_*`;
+  - the `RmsNormOps`/`LayerNormOps`/`GatedDeltaNetOps` load traits, `layer_norm_load`,
+    `gated_delta_net_load`;
+  - `layer_templated_prefix_expr`, `layer_weight_path*`, `vision_block_weight_path`;
+  - the runtime scale-dtype pin;
+  - every name-keyed take of `GpuWeights` left without a caller.
+- **The lm_head the Metal worker lends a drafter** (`backends/metal/crates/worker/src/gpu_worker.rs:4765`) reads the target's
+  generated field instead of taking it by name, if the drafter's struct can name it.
+- **Gate.** As M1–M3:
+  - 10 greedy chats md5-identical to main, with unchanged load routing and Mixtral parity;
+  - clippy at every scope;
+  - tk-rs's tape hashes held.
+
+  Every arch whose norms or mixers change also needs its parity-tiny config clippy-clean
+  (`model/<arch>-*-parity-tiny`), since no chat covers it.
+
+**M5. Metal binds into slots fixed at expansion.**
+- **Where it is still an interpreter.** `SourceTable` is a
+  `HashMap<(SourceIx, WeightTensor, LayerId), (Buffer, u64)>`
+  (`backends/metal/crates/metal/src/interpreter/metal/worker.rs:1755`). The bake looks every
+  binding up in it, and `NotResolved` is the miss.
+  `bind_codes` keeps a runtime record of each code range's reader and refuses
+  `ReadersDisagree`/`Overlap`. The build already proves two readers agree
+  (`backends/metal/crates/compiler/src/static_tape.rs:159`), and each field is its own
+  allocation, so neither can happen. The RoPE tables are built after load, so their bind can
+  miss (`RopeUnbuilt`).
+- **Design.**
+  - The compiler numbers every binding the class's tapes read, as a slot.
+  - The generated binder writes each slot, and the bake reads slots by index: a binding cannot
+    be missing.
+  - Each packed field's codes layout is the binder's constant: it is stored once, at its one
+    bind, so the reads record and both refusals go.
+  - The binder takes the built RoPE tables as an argument, so it cannot bind before they exist.

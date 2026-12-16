@@ -35,15 +35,34 @@ pub mod dtype {
     dtypes!(F16, BF16, F32, U32, I64, I32, U8, Fp8E4m3);
 }
 
+/// A float dtype, as a type: what a rule casts to, or a scale is stated at.
+pub trait Float: Dtype {}
+
+impl Float for dtype::F16 {}
+impl Float for dtype::BF16 {}
+impl Float for dtype::F32 {}
+
 /// What a rule does to a tensor's bytes on their way from the checkpoint to the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {
     /// Its bytes as stored.
     AsStored,
-    /// The checkpoint's floats cast to the model's activation dtype.
-    Act,
+    /// The checkpoint's floats cast to the dtype (as stored where they are it already).
+    Cast(DType),
     /// The checkpoint's floats widened to `f32`.
     F32,
+}
+
+/// How a target's kernels read the model's numbers, as the rules its weights are taken by: each
+/// target's facade implements it (`weights::Rules`), and the generated loads name the model's
+/// dtypes through it.
+pub trait Rules {
+    /// A scale the checkpoint states in a float, `S` the model's scale dtype: what a kernel that
+    /// binds scales typed reads, or the checkpoint's own float where it reads any.
+    type Scale<S: Float>: Decoded + Default;
+    /// A weight held at the model's activation dtype `A`: the checkpoint's floats cast to it, or
+    /// taken as stored where the target's kernels read any.
+    type Act<A: Float>: Elem + Default;
 }
 
 /// The rule a role's element is stored by, as its storage states it: a type per rule, passed
@@ -51,9 +70,9 @@ pub enum Hold {
 pub trait Elem: Copy {
     /// What it does to the tensor's bytes.
     const HOLD: Hold;
-    /// The dtype the checkpoint must store the tensor at, given the model's pinned scale dtype;
-    /// `None` where any is held (a float, where the rule casts or widens).
-    fn stated(pinned: Option<DType>) -> Option<DType>;
+    /// The dtype the checkpoint must store the tensor at; `None` where any is held (a float,
+    /// where the rule casts or widens).
+    const STATED: Option<DType>;
 }
 
 /// A number format the storage names: the tensor is taken as stored, and must be `D`.
@@ -72,46 +91,48 @@ impl<D: Dtype> Stated<D> {
     pub const RULE: Self = Self(PhantomData);
 }
 
+impl<D: Dtype> Default for Stated<D> {
+    fn default() -> Self {
+        Self::RULE
+    }
+}
+
 impl<D: Dtype> Elem for Stated<D> {
     const HOLD: Hold = Hold::AsStored;
-    fn stated(_: Option<DType>) -> Option<DType> {
-        Some(D::DTYPE)
+    const STATED: Option<DType> = Some(D::DTYPE);
+}
+
+/// The checkpoint's floats cast to `D`: a weight held at the model's activation dtype, where the
+/// target's kernels read it at that dtype.
+pub struct Cast<D>(PhantomData<fn() -> D>);
+
+impl<D> Clone for Cast<D> {
+    fn clone(&self) -> Self {
+        *self
     }
 }
 
-/// Whatever dtype the checkpoint stores it in: taken as stored, and where the model pins its
-/// scale dtype (the dtype its kernels read scales as), it must be that one.
-#[derive(Clone, Copy, Debug)]
-pub struct Checkpoint;
+impl<D> Copy for Cast<D> {}
 
-impl Elem for Checkpoint {
-    const HOLD: Hold = Hold::AsStored;
-    fn stated(pinned: Option<DType>) -> Option<DType> {
-        pinned
+impl<D: Float> Default for Cast<D> {
+    fn default() -> Self {
+        Self(PhantomData)
     }
 }
 
-/// The model's activation dtype: the checkpoint's floats cast to it.
-#[derive(Clone, Copy, Debug)]
-pub struct Act;
-
-impl Elem for Act {
-    const HOLD: Hold = Hold::Act;
-    fn stated(_: Option<DType>) -> Option<DType> {
-        None
-    }
+impl<D: Float> Elem for Cast<D> {
+    const HOLD: Hold = Hold::Cast(D::DTYPE);
+    const STATED: Option<DType> = None;
 }
 
 /// Whatever dtype the checkpoint stores it in, taken as stored: a tensor its op reads as the
 /// checkpoint holds it (a norm's gain, a router's input scale).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct AsStored;
 
 impl Elem for AsStored {
     const HOLD: Hold = Hold::AsStored;
-    fn stated(_: Option<DType>) -> Option<DType> {
-        None
-    }
+    const STATED: Option<DType> = None;
 }
 
 /// F32, the checkpoint's floats widened: a tensor its op computes with in f32 (a bias routing
@@ -121,9 +142,7 @@ pub struct F32;
 
 impl Elem for F32 {
     const HOLD: Hold = Hold::F32;
-    fn stated(_: Option<DType>) -> Option<DType> {
-        None
-    }
+    const STATED: Option<DType> = None;
 }
 
 /// The extents a take declares its tensor at, which the door checks the header against.
@@ -366,9 +385,7 @@ impl<D: Dtype> Numbered<D> {
 
 impl<D: Dtype> Elem for Numbered<D> {
     const HOLD: Hold = Hold::AsStored;
-    fn stated(_: Option<DType>) -> Option<DType> {
-        Some(D::DTYPE)
-    }
+    const STATED: Option<DType> = Some(D::DTYPE);
 }
 
 /// A rule a dequant decodes a scale's or offset's elements by.
@@ -389,7 +406,18 @@ impl<D: Dtype> Decoded for Numbered<D> {
     }
 }
 
-impl Decoded for Checkpoint {
+/// A scale stated at the float `D`, decoded as that float.
+impl<D: Float> Decoded for Stated<D> {
+    fn number(&self, name: &str, held: DType) -> Result<Number> {
+        float_number(name, held)
+    }
+    fn dequantized(held: DType) -> DType {
+        held
+    }
+}
+
+/// A scale in whatever float the checkpoint states, decoded as that float.
+impl Decoded for AsStored {
     fn number(&self, name: &str, held: DType) -> Result<Number> {
         float_number(name, held)
     }
@@ -489,11 +517,12 @@ fn take_blocks<E: Decoded, A: DeviceAllocator>(
 /// `offset`), as the dense weight its op reads: `w = decode(code) · scale[block] (+
 /// offset[block])`, computed in `f32` and rounded once to the model's activation dtype (the
 /// scale's own float where the model casts to none).
-pub fn take_dequant<W: Dtype, S: Decoded, O: Decoded, A: DeviceAllocator>(
+pub fn take_dequant<W: Dtype, S: Decoded, O: Decoded, H: Elem, A: DeviceAllocator>(
     gw: &mut GpuWeights<A>,
     codes: Codes<W>,
     scale: Blocks<S>,
     offset: Option<Blocks<O>>,
+    _: H,
     [rows, cols]: [usize; 2],
 ) -> Result<GpuTensor<A::Home>> {
     use rayon::prelude::*;
@@ -505,7 +534,10 @@ pub fn take_dequant<W: Dtype, S: Decoded, O: Decoded, A: DeviceAllocator>(
         Some(offset) => Some(take_blocks(gw, offset, [rows, cols])?),
         None => None,
     };
-    let out = gw.target_dtype().unwrap_or(S::dequantized(scale_dtype));
+    let out = match H::HOLD {
+        Hold::Cast(out) => out,
+        Hold::AsStored | Hold::F32 => S::dequantized(scale_dtype),
+    };
     float_number("the dequantized weight", out)?;
     let at = |values: &[f32], [bn, bk]: [usize; 2], r: usize, c: usize| {
         values[(r / bn) * (cols / bk) + c / bk]
@@ -539,13 +571,10 @@ mod tests {
 
     /// An affine storage's codes, `bits` wide in `u32` words, scaled and offset per group of
     /// `group` along a row by the checkpoint's floats.
-    fn affine(
-        bits: u8,
-        group: usize,
-    ) -> (Codes<dtype::U32>, Blocks<Checkpoint>, Blocks<Checkpoint>) {
+    fn affine(bits: u8, group: usize) -> (Codes<dtype::U32>, Blocks<AsStored>, Blocks<AsStored>) {
         let blocks = |name| Blocks {
             name,
-            elem: Checkpoint,
+            elem: AsStored,
             block: [Some(1), Some(group)],
         };
         (
@@ -604,7 +633,8 @@ mod tests {
                 ),
             ]);
             let (c, s, o) = affine(bits, group);
-            let t = take_dequant(&mut gw, c, s, Some(o), [rows, cols]).expect("dequantizes");
+            let t =
+                take_dequant(&mut gw, c, s, Some(o), AsStored, [rows, cols]).expect("dequantizes");
             let mlx = scratchy_quantizations::affine::affine_dequant_b4_to_dtype(
                 &codes,
                 &scales,
@@ -652,11 +682,18 @@ mod tests {
         };
         let scale = Blocks {
             name: "w.weight_scale",
-            elem: Checkpoint,
+            elem: AsStored,
             block: [Some(1), None],
         };
-        let t = take_dequant(&mut gw, codes, scale, None::<Blocks<Checkpoint>>, [2, 2])
-            .expect("dequantizes");
+        let t = take_dequant(
+            &mut gw,
+            codes,
+            scale,
+            None::<Blocks<AsStored>>,
+            AsStored,
+            [2, 2],
+        )
+        .expect("dequantizes");
         let want = [2.0f32, -4.0, 2f32.powi(-10), 224.0];
         assert_eq!(bytes(t), want.map(f32::to_le_bytes).concat());
         // Signed 4-bit codes 7 and -8 (0x87), scaled by 2^(130-127) = 8.
@@ -679,8 +716,15 @@ mod tests {
             elem: Numbered::<dtype::U8>::of(ue8m0),
             block: [Some(1), Some(2)],
         };
-        let t = take_dequant(&mut gw, codes, scale, None::<Blocks<Checkpoint>>, [1, 2])
-            .expect("dequantizes");
+        let t = take_dequant(
+            &mut gw,
+            codes,
+            scale,
+            None::<Blocks<AsStored>>,
+            AsStored,
+            [1, 2],
+        )
+        .expect("dequantizes");
         assert_eq!(bytes(t), [56f32, -64.0].map(f32::to_le_bytes).concat());
     }
 
@@ -710,14 +754,17 @@ mod tests {
     #[test]
     fn a_fused_tensor_splits_into_its_banks() {
         let mut gw = store(&[("gu", &[2, 2, 1], DType::BF16, (0u8..8).collect())]);
-        let [g, u] = take_parts::<_, _, 2>(&mut gw, "gu", Act, [2, 1, 1]).expect("splits");
+        let [g, u] =
+            take_parts::<_, _, 2>(&mut gw, "gu", Cast::<dtype::BF16>::default(), [2, 1, 1])
+                .expect("splits");
         assert_eq!(bytes(g), [0, 1, 4, 5]);
         assert_eq!(bytes(u), [2, 3, 6, 7]);
         let mut gw = store(&[("d", &[2, 2, 1], DType::BF16, vec![0; 8])]);
-        let d = take_shaped(&mut gw, "d", Act, [2, 2, 1]).expect("takes");
+        let d =
+            take_shaped(&mut gw, "d", Cast::<dtype::BF16>::default(), [2, 2, 1]).expect("takes");
         assert_eq!(d.shape(), [2, 2, 1]);
         let mut gw = store(&[("d", &[4, 1], DType::BF16, vec![0; 8])]);
-        let err = take_shaped(&mut gw, "d", Act, [2, 2, 1]).unwrap_err();
+        let err = take_shaped(&mut gw, "d", Cast::<dtype::BF16>::default(), [2, 2, 1]).unwrap_err();
         assert!(err.to_string().contains("`d` is [4, 1]"), "{err}");
     }
 }

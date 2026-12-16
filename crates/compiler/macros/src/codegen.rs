@@ -646,6 +646,20 @@ fn packed_codes_of(plan: &FieldLoad) -> Option<(u32, u32)> {
     }
 }
 
+/// The model's activation dtype: no arch overrides it.
+const ACT_DTYPE: scratchy_ir::model_facts::ActDtype = scratchy_ir::model_facts::ActDtype::Bf16;
+
+/// The dtype the model's checkpoint states its scales, biases and norm gains in, which its
+/// kernels read them typed as: F16 (Llama-3.x, Qwen2.5, SmolLM) unless the arch declares BF16
+/// (`scale_dtype`, as the Qwen3 family does; a repack overrides it by the `scale_dtype` drift key).
+fn scale_dtype(model: &ModelParams) -> scratchy_ir::model_facts::ScaleDtype {
+    use scratchy_ir::model_facts::ScaleDtype;
+    match model.arch.scale_dtype.as_deref() == Some("bf16") {
+        true => ScaleDtype::Bf16,
+        false => ScaleDtype::F16,
+    }
+}
+
 /// Distill a `WeightAccessor` into its field-load plan, by the kind the tape reads it as: a
 /// linear or an embedding table held at its storage, a bundle at its roles', a norm, a recurrent
 /// mixer's weights, or a bare tensor.
@@ -2227,7 +2241,7 @@ fn emit_weights_struct(
         let families: Vec<_> = (stored.into_iter())
             .map(|(alias, helds)| (format_ident!("{alias}"), helds))
             .collect();
-        crate::stored::module(&families)
+        crate::stored::module(&families, scale_dtype(model), ACT_DTYPE)
     });
     let dims_module = match dims.module(model) {
         Ok(module) => module,
@@ -4397,17 +4411,6 @@ pub(crate) fn fill_canonical_params(
 
     // SCALE_DTYPE override — only matters to a target whose kernels read it.
     // mlx-community 4bit convention (probed across cached HF snapshots):
-    // Llama-3.x / Qwen2.5 / SmolLM ship F16 scales+biases+norm gains,
-    // Qwen3 family ships BF16. Default in the trait is F16; emit a
-    // `BF16` override for the Qwen3-family architectures so their
-    // affine kernels and RMSNorm pipelines pick the matching
-    // `_s_bf16_` symbol arms. Match on the HF `architectures` strings
-    // baked into `model.architectures`.
-    // Declared per arch (`const SCALE_DTYPE` on the carrier mod;
-    // per-checkpoint repacks override via the `scale_dtype` JSON
-    // drift key). Must stay in sync with the synth-kernel
-    // `t_scale` gate above (same declared value).
-    let scale_dtype_is_bf16 = { model.arch.scale_dtype.as_deref() == Some("bf16") };
 
     let kv_codec = kv_codec_for(
         model,
@@ -4533,12 +4536,8 @@ pub(crate) fn fill_canonical_params(
         let kv_layers = (kv_layers.proper_subset(num_hidden_layers))
             .map(|layers| mf::KvLayers::new(Vec::leak(layers.to_vec())));
         mf::ModelFacts::new(mf::FactsParts {
-            // No arch overrides the activation dtype.
-            act_dtype: mf::ActDtype::Bf16,
-            scale_dtype: match scale_dtype_is_bf16 {
-                true => mf::ScaleDtype::Bf16,
-                false => mf::ScaleDtype::F16,
-            },
+            act_dtype: ACT_DTYPE,
+            scale_dtype: scale_dtype(model),
             hidden: mf::HiddenSize::new(hidden_size_for_const),
             intermediate: (intermediate_size > 0)
                 .then(|| mf::IntermediateSize::new(intermediate_size)),
@@ -5822,7 +5821,10 @@ mod tests {
         assert!(!ts.contains("format !"), "{ts}");
         assert!(ts.contains("3072 , [2048]"), "{ts}");
         assert!(ts.contains("3072 , []"), "{ts}");
-        assert!(ts.contains("stored :: Act ,"), "{ts}");
+        assert!(
+            ts.contains("< __stored :: Act as :: core :: default :: Default > :: default () ,"),
+            "{ts}"
+        );
         assert!(ts.contains("DenseBiased"), "{ts}");
     }
 

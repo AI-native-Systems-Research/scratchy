@@ -84,10 +84,20 @@ fn dtype(number: Number, what: &str, storage: &Storage) -> TokenStream {
     quote!(::scratchy_layers::stored::Stated::<::scratchy_layers::stored::dtype::#d>::RULE)
 }
 
+/// The model's scale dtype, as its target's rules take a scale stated in a float.
+fn scale_rule() -> TokenStream {
+    quote!(<__stored::Scale as ::core::default::Default>::default())
+}
+
+/// The model's activation dtype, as its target's rules take a weight held at it.
+fn act_rule() -> TokenStream {
+    quote!(<__stored::Act as ::core::default::Default>::default())
+}
+
 fn blocked(b: &Blocked, field: &str, role: StoredRole, storage: &Storage) -> Role {
     let elem = match b.elem {
         ScaleElem::Stated(n) => dtype(n, field, storage),
-        ScaleElem::Checkpoint => quote!(::scratchy_layers::stored::Checkpoint),
+        ScaleElem::Checkpoint => scale_rule(),
     };
     Role {
         field: format_ident!("{field}"),
@@ -106,7 +116,7 @@ fn roles(storage: &Storage, bias: bool) -> Vec<Role> {
         suffix: storage.codes.suffix.clone(),
         elem: match storage.codes.elem {
             CodesElem::Stated { word, .. } => dtype(word, "codes word", storage),
-            CodesElem::Act => quote!(::scratchy_layers::stored::Act),
+            CodesElem::Act => act_rule(),
         },
         block: None,
     }];
@@ -126,7 +136,7 @@ fn roles(storage: &Storage, bias: bool) -> Vec<Role> {
             field: format_ident!("act_scale"),
             role: StoredRole::ActScale,
             suffix: suffix.clone(),
-            elem: quote!(::scratchy_layers::stored::Checkpoint),
+            elem: scale_rule(),
             block: Some(*block),
         });
     }
@@ -135,7 +145,7 @@ fn roles(storage: &Storage, bias: bool) -> Vec<Role> {
             field: format_ident!("bias"),
             role: StoredRole::Bias,
             suffix: "bias".to_string(),
-            elem: quote!(::scratchy_layers::stored::Act),
+            elem: act_rule(),
             block: None,
         });
     }
@@ -729,7 +739,7 @@ fn blocks_tokens(
 ) -> TokenStream {
     let elem = match b.elem {
         ScaleElem::Stated(n) => numbered_tokens(n, what, storage),
-        ScaleElem::Checkpoint => quote!(::scratchy_layers::stored::Checkpoint),
+        ScaleElem::Checkpoint => scale_rule(),
     };
     let side = |extent: Extent, axis: Axis| match extent {
         Extent::Count(c) => {
@@ -757,10 +767,9 @@ fn dense_expr(storage: &Storage, path: &str, names: Names, [rows, k]: [u32; 2]) 
     let (elem, word) = match storage.codes.elem {
         CodesElem::Act => {
             let name = name_tokens(names(&format!("{path}.{}", storage.codes.suffix)));
+            let act = act_rule();
             return quote! {
-                ::scratchy_layers::stored::take_shaped(
-                    gw, #name, ::scratchy_layers::stored::Act, [#rows, #k],
-                )?
+                ::scratchy_layers::stored::take_shaped(gw, #name, #act, [#rows, #k],)?
             };
         }
         CodesElem::Stated { elem, word } => (elem, word),
@@ -783,16 +792,15 @@ fn dense_expr(storage: &Storage, path: &str, names: Names, [rows, k]: [u32; 2]) 
             quote!(Some(#o))
         }
         Blocks::Absent => quote!(
-            ::core::option::Option::<
-                ::scratchy_layers::stored::Blocks<::scratchy_layers::stored::Checkpoint>,
-            >::None
+            ::core::option::Option::<::scratchy_layers::stored::Blocks<__stored::Scale>>::None
         ),
     };
+    let act = act_rule();
     quote! {
         ::scratchy_layers::stored::take_dequant(
             gw,
             ::scratchy_layers::stored::Codes { name: #name, code: #code, word: #word },
-            #scale, #offset, [#rows, #k],
+            #scale, #offset, #act, [#rows, #k],
         )?
     }
 }
@@ -863,14 +871,12 @@ pub fn bundle_load_expr(load: &BundleLoad, names: Names) -> TokenStream {
             let field = format_ident!("{}", role.name());
             let (name, shape) = (name_tokens(names(at)), shape.iter().map(|&d| lit(d)));
             let elem = match read {
-                TensorRead::AsStored => quote!(AsStored),
-                TensorRead::Act => quote!(Act),
-                TensorRead::F32 => quote!(F32),
+                TensorRead::AsStored => quote!(::scratchy_layers::stored::AsStored),
+                TensorRead::Act => act_rule(),
+                TensorRead::F32 => quote!(::scratchy_layers::stored::F32),
             };
             quote! {
-                #field: ::scratchy_layers::stored::take_shaped(
-                    gw, #name, ::scratchy_layers::stored::#elem, [#(#shape),*],
-                )?
+                #field: ::scratchy_layers::stored::take_shaped(gw, #name, #elem, [#(#shape),*],)?
             }
         }
     });
@@ -956,7 +962,20 @@ fn fused_lets(load: &BundleLoad, names: Names) -> Vec<TokenStream> {
 /// The `__stored` module: each storage's struct, once, and each stored field family's type — its
 /// one struct, or, for a bundle family whose layers are held apart (an OptiQ map's per-layer
 /// expert widths), the enum over its layers' structs. Either is built `from` a layer's struct.
-pub fn module(families: &[(Ident, Vec<Held>)]) -> TokenStream {
+pub fn module(
+    families: &[(Ident, Vec<Held>)],
+    scale: scratchy_ir::model_facts::ScaleDtype,
+    act: scratchy_ir::model_facts::ActDtype,
+) -> TokenStream {
+    use scratchy_ir::model_facts::{ActDtype, ScaleDtype};
+    let scale = match scale {
+        ScaleDtype::F16 => quote!(F16),
+        ScaleDtype::Bf16 => quote!(BF16),
+    };
+    let act = match act {
+        ActDtype::F16 => quote!(F16),
+        ActDtype::Bf16 => quote!(BF16),
+    };
     let structs: std::collections::BTreeMap<String, TokenStream> = (families.iter())
         .flat_map(|(_, helds)| helds.iter().flat_map(Held::defs))
         .collect();
@@ -972,6 +991,13 @@ pub fn module(families: &[(Ident, Vec<Held>)]) -> TokenStream {
         /// The storages the model's quantized weights are held at, a struct each, and each such
         /// field's.
         pub mod __stored {
+            /// A scale the checkpoint states in a float, at the model's scale dtype, as the
+            /// target's rules take it.
+            pub type Scale = <crate::__gpu::weights::Rules as ::scratchy_layers::stored::Rules>
+                ::Scale<::scratchy_layers::stored::dtype::#scale>;
+            /// A weight held at the model's activation dtype, as the target's rules take it.
+            pub type Act = <crate::__gpu::weights::Rules as ::scratchy_layers::stored::Rules>
+                ::Act<::scratchy_layers::stored::dtype::#act>;
             #(#structs)*
             #(#families)*
         }
@@ -1097,7 +1123,8 @@ mod tests {
             text.contains(
                 "scale:::scratchy_layers::stored::take_experts(gw,[\"x.0.gate_proj.weight_scale\",\
                  \"x.1.gate_proj.weight_scale\",\"x.2.gate_proj.weight_scale\",\
-                 \"x.3.gate_proj.weight_scale\"],::scratchy_layers::stored::Checkpoint,[8,1],)?"
+                 \"x.3.gate_proj.weight_scale\"],<__stored::Scaleas::core::default::Default>::default(),\
+                 [8,1],)?"
             ),
             "{text}"
         );
@@ -1232,7 +1259,8 @@ mod tests {
         assert!(
             text.contains(
                 "let[__gate,__up]=::scratchy_layers::stored::take_parts(gw,\
-                 \"x.gate_up_proj\",::scratchy_layers::stored::Act,[4,8,64],)?;"
+                 \"x.gate_up_proj\",<__stored::Actas::core::default::Default>::default(),\
+                 [4,8,64],)?;"
             ),
             "{text}"
         );
@@ -1302,9 +1330,10 @@ mod tests {
              ::scratchy_layers::stored::Codes{name:\"r.proj.weight\",\
              code:::scratchy_tensors::stored::Number::Uint(8u8),",
             "::scratchy_layers::stored::Blocks{name:\"r.proj.scales\",\
-             elem:::scratchy_layers::stored::Checkpoint,block:[Some(1),Some(64)]},\
+             elem:<__stored::Scaleas::core::default::Default>::default(),\
+             block:[Some(1),Some(64)]},\
              Some(::scratchy_layers::stored::Blocks{name:\"r.proj.biases\",",
-            "[4,128],)?",
+            "<__stored::Actas::core::default::Default>::default(),[4,128],)?",
             "scale:::scratchy_layers::stored::take_shaped(gw,\"r.scale\",\
              ::scratchy_layers::stored::AsStored,[128],)?",
         ] {
@@ -1314,7 +1343,7 @@ mod tests {
         assert!(
             text.contains(
                 "proj:::scratchy_layers::stored::take_shaped(gw,\"r.proj.weight\",\
-                 ::scratchy_layers::stored::Act,[4,128],)?"
+                 <__stored::Actas::core::default::Default>::default(),[4,128],)?"
             ),
             "{text}"
         );

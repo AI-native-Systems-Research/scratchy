@@ -129,6 +129,13 @@ pub mod weights {
     pub type GpuWeights<A = crate::SpyreAllocator> = scratchy_layers::weights::GpuWeights<A>;
     /// Where a weight `GpuWeights` loads is placed: the allocator's home.
     pub type Home = <crate::SpyreAllocator as scratchy_tensors::DeviceAllocator>::Home;
+    /// How Spyre's kernels read the model's numbers: a scale and a weight as the checkpoint
+    /// stores them.
+    pub struct Rules;
+    impl scratchy_layers::stored::Rules for Rules {
+        type Scale<S: scratchy_layers::stored::Float> = scratchy_layers::stored::AsStored;
+        type Act<A: scratchy_layers::stored::Float> = scratchy_layers::stored::AsStored;
+    }
 }
 
 // ── `crate::__gpu::…` loader surface ──
