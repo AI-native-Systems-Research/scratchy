@@ -5,6 +5,7 @@
     "mode": "mxfp4"
   },
   "scheme": {
+    "experts": "stacked",
     "default": {
       "storage": "mlx-mxfp4"
     }

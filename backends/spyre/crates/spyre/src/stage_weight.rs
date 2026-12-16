@@ -606,8 +606,8 @@ mod tests {
     }
 
     /// ⭐⭐⭐⭐⭐ THE EXPERT BANK'S PACKED SLABS ARE DEVICE-CONTIGUOUS — the property the MoE
-    /// gather copy's ENTRY UNIT is. The bank is the expert-major stack `[E·out, in]` (the spyre
-    /// `SwitchGluExpertsLayer` loader stacks the per-expert fp8 files), and the manifest emits the
+    /// gather copy's ENTRY UNIT is. The bank is the expert-major stack `[E·out, in]` (every expert's
+    /// `[E, out, in]` bank, its per-expert fp8 files stacked at load, staged as its rows), and the manifest emits the
     /// SAME dense-fp8 descriptor for it at `n = E·out`:
     ///
     /// ```text

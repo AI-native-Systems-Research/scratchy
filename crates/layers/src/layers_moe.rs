@@ -166,35 +166,6 @@ pub struct GemmaRouterLayer {
     pub hidden_size: usize,
 }
 
-/// Gemma-4-26B-A4B SwitchGLU expert weight bundle (base `experts.switch_glu`).
-/// Same stacked-per-expert MLX-affine int4 layout as
-/// [`AffineFusedMoELayer`]'s routed experts, but with NO router gate (the router
-/// is the separate [`GemmaRouterLayer`] bundle) and `gate/up/down_proj` naming
-/// directly under `...layers.N.experts.switch_glu` (NOT `switch_mlp`).
-///
-/// `gate/up`: `[num_experts, moe_inter, hidden / div]`; `down`:
-/// `[num_experts, hidden, moe_inter / div]`. 4-bit, group_size 64.
-pub struct SwitchGluExpertsLayer {
-    pub expert_gate_w: GpuTensor,
-    pub expert_gate_scales: GpuTensor,
-    pub expert_gate_biases: GpuTensor,
-
-    pub expert_up_w: GpuTensor,
-    pub expert_up_scales: GpuTensor,
-    pub expert_up_biases: GpuTensor,
-
-    pub expert_down_w: GpuTensor,
-    pub expert_down_scales: GpuTensor,
-    pub expert_down_biases: GpuTensor,
-
-    pub num_experts: usize,
-    pub top_k: usize,
-    pub moe_intermediate_size: usize,
-    pub hidden_size: usize,
-    pub group_size: u32,
-    pub bits: u32,
-}
-
 // ---------------------------------------------------------------------------
 // GptOssMoELayer (gptoss_moe op): biased router + SwiGLU-OAI experts with
 // per-expert LINEAR biases
@@ -516,31 +487,5 @@ impl scratchy_tensors::typed::RoleExtents for GemmaRouterLayer {
             BundleRole::PerExpertScale => Some(vec![self.per_expert_scale.numel()]),
             _ => None,
         }
-    }
-}
-
-/// Gemma 4's router-less SwitchGLU bank.
-impl scratchy_tensors::typed::RoleExtents for SwitchGluExpertsLayer {
-    fn role_extents(&self, role: BundleRole) -> Option<Vec<usize>> {
-        let (w, s) = match role {
-            BundleRole::Gate => (&self.expert_gate_w, &self.expert_gate_scales),
-            BundleRole::Up => (&self.expert_up_w, &self.expert_up_scales),
-            BundleRole::Down => (&self.expert_down_w, &self.expert_down_scales),
-            _ => return None,
-        };
-        affine_bank(s, self.group_size).or_else(|| expert_major_bank(w, self.num_experts))
-    }
-}
-
-/// An expert bank held at its weights' own extents — a 16-bit or fp8 bank, whose scales (none,
-/// or one per output row) carry no `[experts, out, in / group]` grid: `[experts, in, out]` read
-/// off the weight, stacked `[experts, out, in]` or expert-major `[experts · out, in]`.
-fn expert_major_bank(w: &GpuTensor, experts: usize) -> Option<Vec<usize>> {
-    match *w.shape() {
-        [e, out, input] => Some(vec![e as usize, input as usize, out as usize]),
-        [rows, input] if experts > 0 && (rows as usize).is_multiple_of(experts) => {
-            Some(vec![experts, input as usize, rows as usize / experts])
-        }
-        _ => None,
     }
 }

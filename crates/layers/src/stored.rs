@@ -39,6 +39,11 @@ pub enum StoredError {
         stored: Vec<usize>,
         stated: usize,
     },
+    Shape {
+        tensor: String,
+        stored: Vec<usize>,
+        stated: Vec<usize>,
+    },
 }
 
 impl std::fmt::Display for StoredError {
@@ -68,18 +73,28 @@ impl std::fmt::Display for StoredError {
                 f,
                 "`{tensor}` is {stored:?} in the checkpoint; its storage states rows of {stated}"
             ),
+            Self::Shape {
+                tensor,
+                stored,
+                stated,
+            } => write!(
+                f,
+                "`{tensor}` is {stored:?} in the checkpoint; its storage states {stated:?}"
+            ),
         }
     }
 }
 
 impl std::error::Error for StoredError {}
 
-/// The dtype `elem` states, given the model's pinned scale dtype; `None` where it states none.
-fn stated_dtype(elem: Elem, pinned: Option<DType>) -> Option<DType> {
-    match elem {
-        Elem::Stated(d) => Some(d),
-        Elem::Checkpoint => pinned,
-        Elem::Act => None,
+impl Elem {
+    /// The dtype it states, given the model's pinned scale dtype; `None` where it states none.
+    pub(crate) fn dtype(self, pinned: Option<DType>) -> Option<DType> {
+        match self {
+            Self::Stated(d) => Some(d),
+            Self::Checkpoint => pinned,
+            Self::Act => None,
+        }
     }
 }
 
@@ -95,6 +110,33 @@ fn as_rows(t: GpuTensor) -> GpuTensor {
     }
 }
 
+/// `dtype`, the tensor `name`'s, against the dtype `stated` (where one is).
+fn check_dtype(name: &str, dtype: DType, stated: Option<DType>) -> Result<()> {
+    match stated {
+        Some(stated) if dtype != stated => Err(StoredError::Dtype {
+            tensor: name.to_string(),
+            stored: dtype,
+            stated,
+        }
+        .into()),
+        _ => Ok(()),
+    }
+}
+
+/// The tensor `name`, stored as `elem` states: taken as stored, or cast to the activation dtype.
+fn take_as<A: DeviceAllocator>(
+    gw: &mut GpuWeights<A>,
+    name: &str,
+    elem: Elem,
+) -> Result<GpuTensor> {
+    let t = match elem {
+        Elem::Stated(_) | Elem::Checkpoint => gw.take_keep_dtype(name)?,
+        Elem::Act => gw.take(name)?,
+    };
+    check_dtype(name, t.dtype(), elem.dtype(gw.rmsnorm_scale_dtype()))?;
+    Ok(t)
+}
+
 /// The tensor `name`, stored as `elem` states, holding `numel` elements.
 pub fn take<A: DeviceAllocator>(
     gw: &mut GpuWeights<A>,
@@ -102,20 +144,7 @@ pub fn take<A: DeviceAllocator>(
     elem: Elem,
     numel: usize,
 ) -> Result<GpuTensor> {
-    let t = match elem {
-        Elem::Stated(_) | Elem::Checkpoint => gw.take_keep_dtype(name)?,
-        Elem::Act => gw.take(name)?,
-    };
-    if let Some(stated) = stated_dtype(elem, gw.rmsnorm_scale_dtype())
-        && t.dtype() != stated
-    {
-        return Err(StoredError::Dtype {
-            tensor: name.to_string(),
-            stored: t.dtype(),
-            stated,
-        }
-        .into());
-    }
+    let t = take_as(gw, name, elem)?;
     if t.numel() != numel {
         return Err(StoredError::Numel {
             tensor: name.to_string(),
@@ -172,7 +201,7 @@ pub fn take_rows<A: DeviceAllocator, const N: usize>(
             "a manifest-packed weight concatenates two tensors or more"
         )
     };
-    let stated = stated_dtype(elem, gw.rmsnorm_scale_dtype());
+    let stated = elem.dtype(gw.rmsnorm_scale_dtype());
     let (mut bytes, mut rows, dtype) = part(gw, names[0], stated, cols)?;
     for name in &names[1..] {
         let (b, r, _) = part(gw, name, Some(dtype), cols)?;
@@ -180,4 +209,97 @@ pub fn take_rows<A: DeviceAllocator, const N: usize>(
         rows += r;
     }
     gw.alloc_packed_from_host(&bytes, &[rows, cols], dtype)
+}
+
+/// An expert bank's tensor `name`: every expert's `[N, W]`, stacked `[E, N, W]` (or the same rows,
+/// `[E·N, W]`), stored as `elem` states. Taken whole, as stored.
+pub fn take_bank<A: DeviceAllocator>(
+    gw: &mut GpuWeights<A>,
+    name: &str,
+    elem: Elem,
+    [experts, rows, cols]: [usize; 3],
+) -> Result<GpuTensor> {
+    let t = take_as(gw, name, elem)?;
+    match *t.shape() {
+        [e, n, w] if [e, n, w].map(|d| d as usize) == [experts, rows, cols] => Ok(t),
+        [r, w] if (r as usize, w as usize) == (experts * rows, cols) => {
+            Ok(t.reshape(&[experts, rows, cols]))
+        }
+        _ => Err(StoredError::Shape {
+            tensor: name.to_string(),
+            stored: t.shape().iter().map(|&d| d as usize).collect(),
+            stated: vec![experts, rows, cols],
+        }
+        .into()),
+    }
+}
+
+/// An expert bank whose checkpoint holds each of its `E` experts' own `[N, W]` at
+/// `{stem}.{e}.{leaf}`, stored as `elem` states, as one `[E, N, W]` tensor: one allocation, each
+/// expert's copied into its slab.
+pub fn take_experts<A: DeviceAllocator, const E: usize>(
+    gw: &mut GpuWeights<A>,
+    stem: &str,
+    leaf: &str,
+    elem: Elem,
+    [rows, cols]: [usize; 2],
+) -> Result<GpuTensor> {
+    let names: [String; E] = std::array::from_fn(|e| format!("{stem}.{e}.{leaf}"));
+    gw.take_stacked(&names, [rows, cols], elem)
+}
+
+/// The `P` expert banks a checkpoint fuses into the one tensor `name`, `[E, P·N, W]` (each
+/// expert's rows the banks' rows in order), stored as `elem` states: each bank `[E, N, W]`. One
+/// bank is the tensor itself, taken whole.
+pub fn take_parts<A: DeviceAllocator, const P: usize>(
+    gw: &mut GpuWeights<A>,
+    name: &str,
+    elem: Elem,
+    [experts, rows, cols]: [usize; 3],
+) -> Result<[GpuTensor; P]> {
+    if P == 1 {
+        return take_bank(gw, name, elem, [experts, rows, cols]).map(|t| [t; P]);
+    }
+    gw.take_split::<P>(name, [experts, rows, cols], elem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weights::tests::{bytes, store};
+
+    /// A per-expert bank is each expert's tensor at `{stem}.{e}.{leaf}`, stacked; one at another
+    /// dtype than its storage states is refused by name.
+    #[test]
+    fn a_per_expert_bank_stacks_each_experts_tensor() {
+        let mut gw = store(&[
+            ("x.0.p.weight", &[1, 2], DType::Fp8E4m3, vec![0, 1]),
+            ("x.1.p.weight", &[1, 2], DType::Fp8E4m3, vec![2, 3]),
+        ]);
+        let elem = Elem::Stated(DType::Fp8E4m3);
+        let t = take_experts::<_, 2>(&mut gw, "x", "p.weight", elem, [1, 2]).expect("stacks");
+        assert_eq!(t.shape(), [2, 1, 2]);
+        assert_eq!(bytes(t), [0, 1, 2, 3]);
+        let mut gw = store(&[
+            ("x.0.p.weight", &[1, 2], DType::U8, vec![0, 1]),
+            ("x.1.p.weight", &[1, 2], DType::U8, vec![2, 3]),
+        ]);
+        let err = take_experts::<_, 2>(&mut gw, "x", "p.weight", elem, [1, 2]).unwrap_err();
+        assert!(err.to_string().contains("`x.0.p.weight` is U8"), "{err}");
+    }
+
+    /// A fused tensor's banks are each expert's rows in order; a lone bank is the tensor whole,
+    /// held `[E, N, W]` though its checkpoint states the same rows `[E·N, W]`.
+    #[test]
+    fn a_fused_tensor_splits_into_its_banks() {
+        let mut gw = store(&[("gu", &[2, 2, 1], DType::BF16, (0u8..8).collect())]);
+        let [g, u] = take_parts::<_, 2>(&mut gw, "gu", Elem::Act, [2, 1, 1]).expect("splits");
+        assert_eq!(bytes(g), [0, 1, 4, 5]);
+        assert_eq!(bytes(u), [2, 3, 6, 7]);
+        let mut gw = store(&[("d", &[4, 1], DType::BF16, vec![0; 8])]);
+        let [d] = take_parts::<_, 1>(&mut gw, "d", Elem::Act, [2, 2, 1]).expect("takes");
+        assert_eq!(d.shape(), [2, 2, 1]);
+        let mut gw = store(&[("d", &[2, 2, 2], DType::BF16, vec![0; 16])]);
+        assert!(take_parts::<_, 1>(&mut gw, "d", Elem::Act, [2, 2, 1]).is_err());
+    }
 }

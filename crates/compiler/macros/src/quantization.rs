@@ -84,6 +84,31 @@ pub struct QuantizationConfig {
     pub kv_cache_scheme: KvCacheScheme,
     /// Every storage the scheme states (its default, overrides and modules), each once.
     pub storages: Vec<Storage>,
+    /// How its exporter lays out a MoE's experts (the scheme's `experts`).
+    pub experts: ExpertLayout,
+}
+
+/// How a quantized checkpoint holds an expert bank's projections: the exporter's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertLayout {
+    /// Each projection's experts one `[E, N, K]` tensor (mlx_lm).
+    Stacked,
+    /// Each expert's own `[N, K]` tensor (llm-compressor).
+    PerExpert,
+}
+
+/// A `scheme` block's `experts`.
+fn expert_layout(
+    scheme: &serde_json::Map<String, serde_json::Value>,
+) -> Result<ExpertLayout, ParseError> {
+    match scheme.get("experts").and_then(|v| v.as_str()) {
+        Some("stacked") => Ok(ExpertLayout::Stacked),
+        Some("per_expert") => Ok(ExpertLayout::PerExpert),
+        _ => Err(ParseError::BadField {
+            field: "scheme.experts",
+            reason: "missing, or neither `stacked` nor `per_expert`",
+        }),
+    }
 }
 
 /// ⭐ THE CHECKPOINT'S KV CACHE SCHEME — the scheme's `kv_cache`, compressed-tensors'
@@ -321,12 +346,21 @@ pub enum Extent {
     Whole(Axis),
 }
 
-/// A weight's codes: the tensor at `suffix`, each code an `elem`, packed into `word`s.
+/// A code's element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CodesElem {
+    /// A number format the storage names, packed into `word`s (the code's own width when it
+    /// fills its word).
+    Stated { elem: Number, word: Number },
+    /// The model's activation dtype: a dense weight, its floats cast to it.
+    Act,
+}
+
+/// A weight's codes: the tensor at `suffix`, each code an `elem`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CodesTensor {
     pub suffix: String,
-    pub elem: Number,
-    pub word: Number,
+    pub elem: CodesElem,
 }
 
 /// A scale or offset tensor: one `elem` per `block` of the operand.
@@ -337,9 +371,9 @@ pub struct Blocked {
     pub block: [Extent; 2],
 }
 
-/// Whether a storage adds an offset to each scaled block.
+/// Whether a storage holds a tensor of one element per block (a scale, an offset).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Offset {
+pub enum Blocks {
     Absent,
     Stored(Blocked),
 }
@@ -365,14 +399,14 @@ pub enum Act {
 }
 
 /// A storage of `schemes.json` at the parameters a scheme gives it: the tensors a weight stored
-/// so holds. `w = decode(codes) · scale[block] (+ offset[block])`.
+/// so holds. `w = decode(codes) (· scale[block]) (+ offset[block])`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Storage {
     pub name: String,
     pub params: Vec<(String, u32)>,
     pub codes: CodesTensor,
-    pub scale: Blocked,
-    pub offset: Offset,
+    pub scale: Blocks,
+    pub offset: Blocks,
     pub act: Act,
 }
 
@@ -512,14 +546,37 @@ impl Storage {
         };
         let codes = role("codes")?;
         only(codes, "codes", &["suffix", "elem", "word"])?;
-        let elem = number(
-            text(field(name, codes, "elem", "codes")?, "codes")?,
-            "codes",
-        )?;
-        let word = match codes.get("word") {
-            Some(w) => number(text(w, "codes")?, "codes")?,
-            None => elem,
+        let elem = match (
+            text(field(name, codes, "elem", "codes")?, "codes")?.as_str(),
+            codes.get("word"),
+        ) {
+            ("act", None) => CodesElem::Act,
+            ("act", Some(_)) => {
+                return Err(bad(
+                    "`codes` of the activation's element pack into no word".into()
+                ));
+            }
+            (elem, word) => {
+                let elem = number(elem.to_string(), "codes")?;
+                let word = match word {
+                    Some(w) => number(text(w, "codes")?, "codes")?,
+                    None => elem,
+                };
+                CodesElem::Stated { elem, word }
+            }
         };
+        let stored = |key: &str| -> Result<Blocks, ParseError> {
+            match def.get(key) {
+                None => Ok(Blocks::Absent),
+                Some(_) => Ok(Blocks::Stored(blocked(key)?)),
+            }
+        };
+        let (scale, offset) = (stored("scale")?, stored("offset")?);
+        if let (Blocks::Absent, Blocks::Stored(_)) = (&scale, &offset) {
+            return Err(bad(
+                "an `offset` is added to a scaled block, and it has no `scale`".into(),
+            ));
+        }
         let act = match def.get("act") {
             None => Act::Unquantized,
             Some(_) => {
@@ -540,13 +597,9 @@ impl Storage {
             codes: CodesTensor {
                 suffix: text(field(name, codes, "suffix", "codes")?, "codes")?,
                 elem,
-                word,
             },
-            scale: blocked("scale")?,
-            offset: match def.get("offset") {
-                None => Offset::Absent,
-                Some(_) => Offset::Stored(blocked("offset")?),
-            },
+            scale,
+            offset,
             act,
             params,
         })
@@ -619,8 +672,15 @@ impl Storage {
     /// offset, at the code width and the scale's group), or unpacked 8-bit float codes.
     pub(crate) fn form(&self) -> Result<StorageFormat, ParseError> {
         let untaken = || ParseError::Untaken(self.name.clone());
-        if self.codes.word != self.codes.elem {
-            let scale = match self.scale.elem {
+        let (elem, word) = match self.codes.elem {
+            CodesElem::Act => return Ok(StorageFormat::Dense),
+            CodesElem::Stated { elem, word } => (elem, word),
+        };
+        let Blocks::Stored(scale) = &self.scale else {
+            return Err(untaken());
+        };
+        if word != elem {
+            let scale_elem = match scale.elem {
                 ScaleElem::Checkpoint => scratchy_tensors::CodesScale::Float,
                 ScaleElem::Stated(Number::Float {
                     signed: false,
@@ -629,21 +689,21 @@ impl Storage {
                 }) => scratchy_tensors::CodesScale::E8m0,
                 ScaleElem::Stated(_) => return Err(untaken()),
             };
-            let [Extent::Count(1), Extent::Count(group)] = self.scale.block else {
+            let [Extent::Count(1), Extent::Count(group)] = scale.block else {
                 return Err(untaken());
             };
-            let biased = matches!(self.offset, Offset::Stored(_));
+            let biased = matches!(self.offset, Blocks::Stored(_));
             let row = (scratchy_tensors::CodesFormat::ALL.iter())
-                .find(|f| f.scale() == scale && f.has_biases() == biased)
+                .find(|f| f.scale() == scale_elem && f.has_biases() == biased)
                 .ok_or_else(untaken)?;
-            return scratchy_tensors::Codes::new(*row, self.codes.elem.bits(), group)
+            return scratchy_tensors::Codes::new(*row, elem.bits(), group)
                 .map(StorageFormat::Mlx)
                 .ok_or_else(untaken);
         }
-        let Number::Float { .. } = self.codes.elem else {
+        let Number::Float { .. } = elem else {
             return Err(untaken());
         };
-        if self.codes.elem.bits() != 8 {
+        if elem.bits() != 8 {
             return Err(untaken());
         }
         let scheme = match &self.act {
@@ -657,7 +717,7 @@ impl Storage {
             } => Fp8ActivationScheme::Dynamic,
             Act::Unquantized => return Err(untaken()),
         };
-        let block_size = match self.scale.block {
+        let block_size = match scale.block {
             [Extent::Count(bn), Extent::Count(bk)] if bn > 1 => Some([bn, bk]),
             _ => None,
         };
@@ -671,11 +731,27 @@ impl Storage {
             _ => Err(ParseError::Untaken(self.name.clone())),
         }
     }
+
+    /// A code's bits and its word's, as a ratio: a row of `K` codes fills `K · code / word`
+    /// words. Codes that fill their word (8-bit floats, a dense weight's) are one to one.
+    pub fn packing(&self) -> (u32, u32) {
+        match self.codes.elem {
+            CodesElem::Stated { elem, word } => (elem.bits(), word.bits()),
+            CodesElem::Act => (1, 1),
+        }
+    }
+
+    /// The storage a weight no scheme quantizes is held at: `schemes.json`'s `dense`.
+    pub fn dense() -> Self {
+        Self::instantiate("dense", Vec::new())
+            .unwrap_or_else(|e| panic!("schemes.json's `dense` storage: {e:?}"))
+    }
 }
 
 /// The keys of a config's `scheme` block.
-const SCHEME_KEYS: [&str; 7] = [
+const SCHEME_KEYS: [&str; 8] = [
     "default",
+    "experts",
     "embedding",
     "overrides",
     "modules",
@@ -798,6 +874,7 @@ impl QuantizationConfig {
             })
             .collect::<Result<_, _>>()?,
         };
+        let experts = expert_layout(obj)?;
         let kv_cache_scheme = match obj.get("kv_cache") {
             None => KvCacheScheme::Absent,
             Some(serde_json::Value::Object(_)) => KvCacheScheme::Stated,
@@ -810,6 +887,7 @@ impl QuantizationConfig {
             modules_to_not_convert,
             kv_cache_scheme,
             storages,
+            experts,
         }))
     }
 
@@ -819,7 +897,10 @@ impl QuantizationConfig {
     /// target stores them (`ModelParams::lent_quantization`). `Ok(None)` when the scheme states no
     /// sidecar.
     pub fn parse_sidecar(root: &serde_json::Value) -> Result<Option<Self>, ParseError> {
-        let Some(sidecar) = root.get("scheme").and_then(|s| s.get("sidecar")) else {
+        let Some(scheme) = root.get("scheme").and_then(|s| s.as_object()) else {
+            return Ok(None);
+        };
+        let Some(sidecar) = scheme.get("sidecar") else {
             return Ok(None);
         };
         let storage = Storage::of_stated(sidecar, "sidecar")?;
@@ -834,6 +915,7 @@ impl QuantizationConfig {
             modules_to_not_convert: Vec::new(),
             kv_cache_scheme: KvCacheScheme::Absent,
             storages: vec![storage],
+            experts: expert_layout(scheme)?,
         }))
     }
 
@@ -1263,7 +1345,7 @@ pub fn ignore_regex_matches(pattern: &str, module: &str) -> bool {
 
 /// The scheme weight `id` is stored by: the model's own, or, for a weight its target lends the
 /// model, the target's.
-fn quantization_of<'m>(
+pub fn quantization_of<'m>(
     program: &Program,
     fuf: &Fuf,
     id: WeightId,
@@ -1287,12 +1369,24 @@ pub fn storage_for_weight(
     index: Option<UnrollIndex>,
     model: &ModelParams,
 ) -> Option<Storage> {
+    scheme_storage_for_weight(program, fuf, id, index, model).map(|(_, storage)| storage)
+}
+
+/// The storage weight `id` at `index` is held at, with the scheme stating it; `None` for a dense
+/// weight.
+pub fn scheme_storage_for_weight<'m>(
+    program: &Program,
+    fuf: &Fuf,
+    id: WeightId,
+    index: Option<UnrollIndex>,
+    model: &'m ModelParams,
+) -> Option<(&'m QuantizationConfig, Storage)> {
     let form = storage_format_for_weight(program, fuf, id, index, model);
     if form == StorageFormat::Dense {
         return None;
     }
-    let stored = quantization_of(program, fuf, id, model).and_then(|qc| qc.storage(&form));
-    let stored = stored.cloned();
+    let qc = quantization_of(program, fuf, id, model);
+    let stored = qc.and_then(|qc| Some((qc, qc.storage(&form)?.clone())));
     Some(stored.unwrap_or_else(|| {
         panic!(
             "{}: weight `{}` is stored {form:?}, which no storage of its scheme is",
@@ -1545,6 +1639,7 @@ mod tests {
         let v = json(
             r#"{
                 "scheme": {
+                    "experts": "stacked",
                     "default": {"storage": "mlx-affine", "bits": 4, "group_size": 64},
                     "overrides": {
                         "mlp.gate_proj": {"bits": 8},
@@ -1585,6 +1680,7 @@ mod tests {
     /// L6 experts 4-bit; router 8-bit).
     const OPTIQ_SLICE: &str = r#"{
         "scheme": {
+            "experts": "stacked",
             "default": {"storage": "mlx-affine", "group_size": 64, "bits": 4},
             "modules": {
             "language_model.model.embed_tokens": { "bits": 8, "group_size": 64 },
@@ -1716,6 +1812,7 @@ mod tests {
     /// map does not list them.
     const NEMOTRON_SUPER_OPTIQ_SLICE: &str = r#"{
         "scheme": {
+            "experts": "stacked",
             "default": {"storage": "mlx-affine", "group_size": 64, "bits": 4},
             "modules": {
             "backbone.layers.0.mixer.in_proj": { "bits": 4, "group_size": 64 },
@@ -1814,7 +1911,7 @@ mod tests {
         let program = Program::default();
         let silu = ExpertBody::Gated(GatedAct::Silu);
         let uniform = method_of(
-            r#"{"scheme": {"default": {"storage": "mlx-affine", "group_size": 64, "bits": 4}}}"#,
+            r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-affine", "group_size": 64, "bits": 4}}}"#,
         );
         assert_eq!(
             affine_moe_expert_bits(&program, &uniform, "mlp", Some(UnrollIndex(3)), silu),
@@ -1830,7 +1927,7 @@ mod tests {
             Some(ExpertBits::Ungated { fc1: 4, fc2: 4 })
         );
         let overridden = method_of(
-            r#"{"scheme": {"default": {"storage": "mlx-affine", "group_size": 64, "bits": 4},
+            r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-affine", "group_size": 64, "bits": 4},
                 "overrides": {"mlp.switch_mlp": {"bits": 8}}}}"#,
         );
         assert_eq!(
@@ -1844,7 +1941,9 @@ mod tests {
         assert_eq!(
             affine_moe_expert_bits(
                 &program,
-                &method_of(r#"{"scheme": {"default": {"storage": "fp8-per-tensor-dynamic"}}}"#),
+                &method_of(
+                    r#"{"scheme": {"experts": "stacked", "default": {"storage": "fp8-per-tensor-dynamic"}}}"#
+                ),
                 "mlp",
                 None,
                 silu
@@ -1886,7 +1985,7 @@ mod tests {
     /// A drift file's `scheme.modules` is its checkpoint's per-module map, entry for entry: the
     /// checkpoint's `quantization` keys of object value (its scalars are the section's own), each
     /// at the same `{bits, group_size}`. Returns the method the drift compiles to under the
-    /// preset `preset` (its default and `embedding` beneath the drift's map).
+    /// preset `preset` (its default, `embedding` and `experts` beneath the drift's map).
     fn drift_states_the_checkpoints_map(
         checkpoint: &serde_json::Value,
         drift: &serde_json::Value,
@@ -1906,7 +2005,7 @@ mod tests {
         );
         let preset = checked_in(&format!("../../models/quantization/presets/{preset}.json"));
         let mut compiled = drift.clone();
-        for key in ["default", "embedding"] {
+        for key in ["default", "embedding", "experts"] {
             compiled["scheme"][key] = preset["scheme"][key].clone();
         }
         QuantizationConfig::parse(&compiled)
@@ -2167,7 +2266,7 @@ mod tests {
     fn rejects_per_module_bad_bits() {
         // A per-module width the storage does not declare must reject (no kernel).
         let v = json(
-            r#"{"scheme": {"default": {"storage": "mlx-affine", "bits": 4, "group_size": 64},
+            r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-affine", "bits": 4, "group_size": 64},
                 "modules": {
                     "language_model.model.layers.0.mlp.gate_proj": {"bits": 6, "group_size": 64}
                 }}}"#,
@@ -2185,19 +2284,19 @@ mod tests {
     fn a_storage_takes_only_its_declared_params() {
         assert!(
             QuantizationConfig::parse(&json(
-                r#"{"scheme": {"default": {"storage": "mlx-affine", "bits": 8, "group_size": 64}}}"#
+                r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-affine", "bits": 8, "group_size": 64}}}"#
             ))
             .is_ok()
         );
         assert!(matches!(
             QuantizationConfig::parse(&json(
-                r#"{"scheme": {"default": {"storage": "mlx-mxfp4", "group_size": 64}}}"#
+                r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-mxfp4", "group_size": 64}}}"#
             )),
             Err(ParseError::Param { ref param, .. }) if param == "group_size"
         ));
         assert!(matches!(
             QuantizationConfig::parse(&json(
-                r#"{"scheme": {"default": {"storage": "mlx-affine", "bits": 4}}}"#
+                r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-affine", "bits": 4}}}"#
             )),
             Err(ParseError::Param { ref param, reason: "not given", .. }) if param == "group_size"
         ));
@@ -2208,6 +2307,7 @@ mod tests {
         let v = json(
             r#"{
                 "scheme": {
+                    "experts": "stacked",
                     "default": {"storage": "mlx-affine", "bits": 4, "group_size": 64},
                     "overrides": { "mlp.gate_proj": {"bits": 6} }
                 }
@@ -2225,6 +2325,7 @@ mod tests {
         let v = json(
             r#"{
                 "scheme": {
+                    "experts": "stacked",
                     "default": {"storage": "mlx-affine", "bits": 2, "group_size": 64},
                     "embedding": true,
                     "overrides": {
@@ -2298,10 +2399,13 @@ mod tests {
 
     #[test]
     fn rejects_unknown_storage() {
-        let v = json(r#"{"scheme": {"default": {"storage": "smoothquant"}}}"#);
+        let v =
+            json(r#"{"scheme": {"experts": "stacked", "default": {"storage": "smoothquant"}}}"#);
         let err = QuantizationConfig::parse(&v).unwrap_err();
         assert!(matches!(err, ParseError::UnknownStorage(ref s) if s == "smoothquant"));
-        let v = json(r#"{"scheme": {"default": {"storage": "fp8-per-tensor-dynamic"}, "x": 1}}"#);
+        let v = json(
+            r#"{"scheme": {"experts": "stacked", "default": {"storage": "fp8-per-tensor-dynamic"}, "x": 1}}"#,
+        );
         assert!(matches!(
             QuantizationConfig::parse(&v),
             Err(ParseError::UnknownKey { block: "scheme", ref key }) if key == "x"
@@ -2418,7 +2522,13 @@ mod tests {
             );
         }
         let int8 = Storage::instantiate_in(defs, "int8", Vec::new()).expect("reads");
-        assert_eq!(int8.codes.elem, Number::Int(8));
+        assert_eq!(
+            int8.codes.elem,
+            CodesElem::Stated {
+                elem: Number::Int(8),
+                word: Number::Int(8)
+            }
+        );
         assert!(matches!(int8.form(), Err(ParseError::Untaken(ref s)) if s == "int8"));
     }
 
@@ -2427,29 +2537,38 @@ mod tests {
     /// per-channel scale over a whole row of `K` and its computed per-token activation scale.
     #[test]
     fn schemes_json_states_its_storages() {
+        let scale = |s: &Storage| match &s.scale {
+            Blocks::Stored(b) => b.clone(),
+            Blocks::Absent => panic!("`{}` states a scale", s.name),
+        };
         let mx = Storage::instantiate("mlx-mxfp4", Vec::new()).expect("reads");
         assert_eq!(
             mx.codes.elem,
-            Number::Float {
-                signed: true,
-                exp: 2,
-                man: 1
+            CodesElem::Stated {
+                elem: Number::Float {
+                    signed: true,
+                    exp: 2,
+                    man: 1
+                },
+                word: Number::Uint(32)
             }
         );
-        assert_eq!(mx.codes.word, Number::Uint(32));
         assert_eq!(
-            mx.scale.elem,
+            scale(&mx).elem,
             ScaleElem::Stated(Number::Float {
                 signed: false,
                 exp: 8,
                 man: 0
             })
         );
-        assert_eq!(mx.scale.block, [Extent::Count(1), Extent::Count(32)]);
-        assert_eq!(mx.offset, Offset::Absent);
+        assert_eq!(scale(&mx).block, [Extent::Count(1), Extent::Count(32)]);
+        assert_eq!(mx.offset, Blocks::Absent);
         let fp8 = Storage::instantiate("fp8-per-channel-dynamic", Vec::new()).expect("reads");
-        assert_eq!(fp8.codes.word, fp8.codes.elem);
-        assert_eq!(fp8.scale.block, [Extent::Count(1), Extent::Whole(Axis::K)]);
+        assert_eq!(fp8.packing(), (8, 8));
+        assert_eq!(
+            scale(&fp8).block,
+            [Extent::Count(1), Extent::Whole(Axis::K)]
+        );
         assert!(matches!(
             fp8.act,
             Act::Quantized {
@@ -2462,9 +2581,17 @@ mod tests {
             vec![("bits".into(), 3), ("group_size".into(), 128)],
         )
         .expect("reads");
-        assert_eq!(affine.codes.elem, Number::Uint(3));
-        assert_eq!(affine.scale.block, [Extent::Count(1), Extent::Count(128)]);
-        assert!(matches!(affine.offset, Offset::Stored(_)));
+        assert_eq!(affine.packing(), (3, 32));
+        assert_eq!(scale(&affine).block, [Extent::Count(1), Extent::Count(128)]);
+        assert!(matches!(affine.offset, Blocks::Stored(_)));
+        // A dense weight: its codes at the activation's element, nothing else.
+        let dense = Storage::dense();
+        assert_eq!(dense.codes.elem, CodesElem::Act);
+        assert_eq!(
+            (&dense.scale, &dense.offset),
+            (&Blocks::Absent, &Blocks::Absent)
+        );
+        assert!(matches!(dense.form(), Ok(StorageFormat::Dense)));
     }
 
     /// axteam/Qwen3.8-27B-FP8-dynamic's whole `ignore` list, verbatim: each regex keeps what the

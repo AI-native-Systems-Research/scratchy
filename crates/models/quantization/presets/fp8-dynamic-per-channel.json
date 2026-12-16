@@ -25,6 +25,7 @@
     }
   },
   "scheme": {
+    "experts": "per_expert",
     "default": {
       "storage": "fp8-per-channel-dynamic"
     },

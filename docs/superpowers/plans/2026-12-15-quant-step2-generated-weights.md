@@ -64,6 +64,53 @@ The MoE layer structs (`FusedMoELayer`, `SharedFusedMoELayer`, `SwitchGluExperts
 at its storage, stacked by the manifest's expert layout. That deletes their `Option` fields and
 `gw.contains` sniffing.
 
+2d comes before 2c: the proof point's experts (gemma-4's `SwitchGluExpertsLayer`, affine-only
+fields) are what keeps fp8 from flowing, and the dense linear has no scheme.
+
+**The bank.**
+- `__stored` gains one bank struct per storage (`<Storage>Bank`): the storage's roles over
+  `[E, N, K']`. It implements `Stored`, plus `RoleExtents` through its bundle.
+- A dense bank is held at the `dense` storage of `schemes.json`: codes only, at the `act`
+  element (the checkpoint's floats cast to the activation dtype, as a dense linear's are). That
+  is data, not a Rust case.
+
+**The layout is data.** It is never sniffed with `gw.contains`.
+- A preset's scheme states its exporter's expert layout (`"experts"`): `stacked` (mlx_lm) or
+  `per_expert` (llm-compressor).
+- A dense checkpoint's layout is its bundle's naming (`ExpertNaming::fused`, beside the bundle's
+  other leaves): gemma-4's HF checkpoint fuses `gate_up_proj` (`[E, 2I, H]`, each expert's gate
+  rows then up rows) and holds `down_proj` raw. A naming that fuses nothing holds each expert's
+  own projections.
+- The bank takes in `scratchy_layers::stored` are one function per layout:
+  - stacked (`take_bank`): zero-copy;
+  - per-expert (`take_experts`, the expert count a const generic): one allocation, each
+    expert's copied into its slab in parallel;
+  - fused (`take_parts`, the part count a const generic): one allocation per part, filled per
+    expert in parallel.
+
+  A copied tensor's dtype and shape are checked once, where it leaves the store.
+
+**The bundle.**
+- `#[forward]` emits the bundle struct (`gate`, `up` and `down` banks) and its `RoleExtents`
+  (`[E, K, N]` read off each bank's codes).
+- `scratchy_tensors::stored::Bundle::bank(BundleRole) -> Option<&dyn Stored>` is how a target
+  reaches a bank:
+  - Metal's `SourceRef::Bundle` maps `WeightTensor` to `(BundleRole, Role)` through one const
+    table;
+  - Spyre's bindings read `field.gate.codes` as rows (`[E·N, K']`, the staged shape it states
+    today).
+- A family whose layers sit at different storages (OptiQ's per-layer expert widths) is the
+  slice that first needs it, and gets a generated enum over those storages there. Until then it
+  is a `compile_error!` naming the field.
+
+**Slices.** Each one is gated:
+1. gemma-4's `SwitchGluExpertsLayer` (MLX stacked on Metal; fp8 per-expert and bf16 fused on
+   Spyre);
+2. `FusedMoE` / `SharedFusedMoE` (with the per-layer enum);
+3. gpt-oss (MXFP4, linear biases);
+4. the routers (`GemmaRouterLayer`, the routers dequantized at load);
+5. the DeepSeek pair.
+
 ## 2e. The weight kinds
 
 `WeightKind::{AffineLinear, Fp8, AffineQuantEmbedding, DeepSeekMoeFp8}` fold into the kind of

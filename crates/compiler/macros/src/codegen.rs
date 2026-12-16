@@ -242,6 +242,8 @@ enum FieldLoad {
     /// A quantized linear, held at its storage: the generated `__stored` struct of its roles,
     /// each taken at the suffix and element its storage states.
     Stored(crate::stored::StoredLoad),
+    /// An expert bundle, its banks held at their storage (`__stored`).
+    Bundle(crate::stored::BundleLoad),
     /// DeepSeek V2/V3 MoE layer. One field per layer index; each
     /// calls `DeepSeekV2MoELayer::load` with the per-arch constants
     /// baked in as literals.
@@ -339,18 +341,6 @@ enum FieldLoad {
         /// bf16): the loader takes the bf16 `router.proj.weight` verbatim.
         affine: Option<(u32, u32)>,
     },
-    /// Gemma-4 SwitchGLU experts bundle (`GemmaMoe` op, base
-    /// `experts.switch_glu`). Dispatches to `SwitchGluExpertsLayer::load`
-    /// Always MLX-affine int4 (`group_size`, `bits`).
-    GemmaSwitchGlu {
-        prefix: String,
-        num_experts: usize,
-        top_k: usize,
-        moe_intermediate_size: usize,
-        hidden_size: usize,
-        group_size: u32,
-        bits: u32,
-    },
     /// gpt-oss fused MoE bundle (`GptOssMoe` op, base `mlp`). Dispatches
     /// to `GptOssMoELayer::load`. One bundle carries the
     /// affine router gate at `{prefix}.router` (dequantized at
@@ -394,11 +384,12 @@ enum FieldLoad {
 ///
 /// ⚠️ RESIDUAL RISK, now scoped: the GATED routed-expert stacks of the SHARED
 /// MoE bundles are NOT listed (an ungated bank's are — see the arm).
-/// `switch_mlp.{gate,up,down}_proj`, Mixtral's
-/// `w1/w2/w3` and `GemmaSwitchGlu`'s sub-leaves are named inside the backend
+/// `switch_mlp.{gate,up,down}_proj` and Mixtral's
+/// `w1/w2/w3` are named inside the backend
 /// loaders, not here, so this function cannot state their on-disk paths
 /// without duplicating that naming — which is the duplication the whole
-/// design exists to remove. The consequence is explicit: for those bundles
+/// design exists to remove. An expert bundle held at its storage
+/// (`FieldLoad::Bundle`, Gemma 4's) is not listed either. The consequence is explicit: for those bundles
 /// the expert-bit axis has NO fingerprint coverage, so a #202-class
 /// divergence in EXPERT widths (rather than the router gates') would still
 /// mis-select and surface down in the dequant path. No in-tree pair of
@@ -608,8 +599,14 @@ struct BundleDims {
     shared: Option<usize>,
 }
 
-impl BundleDims {
-    /// The bundle `accessor` reads (its one source weight's), derived.
+/// The bundle `accessor` reads (its one source weight's), derived, and each of its roles' extents
+/// under the model's bounds (`None` for a role its kind has none of).
+struct DerivedBundle {
+    bundle: crate::bundles::Bundle,
+    extents: Vec<Vec<usize>>,
+}
+
+impl DerivedBundle {
     fn of(accessor: &WeightAccessor, program: &Program, model: &ModelParams) -> Self {
         let (src, _) = accessor.source_weights[0];
         let path = program.weights.path(src).join(".");
@@ -617,31 +614,47 @@ impl BundleDims {
             bounds: &model.bounds,
             activation: &model.expert_activation,
         };
-        let derived = crate::bundles::derive(program, &config)
+        let mut derived = crate::bundles::derive(program, &config)
             .unwrap_or_else(|e| panic!("`{}`: its bundles: {e}", model.source_stem));
-        let bundle = derived.get(&path).unwrap_or_else(|| {
+        let bundle = derived.remove(&path).unwrap_or_else(|| {
             panic!(
                 "accessor `{}`: `{path}` is no bundle an op reads whole, to size its loader by",
                 accessor.name
             )
         });
+        let extents = (bundle.kind.roles().iter().zip(&bundle.roles))
+            .map(|(role, shape)| {
+                (shape.iter())
+                    .map(|d| {
+                        let v =
+                            crate::shape::eval_closed_dim(d, &model.bounds).unwrap_or_else(|| {
+                                panic!(
+                                    "`{path}.{}`: {d:?} names a bound `{}` lacks",
+                                    role.name(),
+                                    model.source_stem
+                                )
+                            });
+                        v as usize
+                    })
+                    .collect()
+            })
+            .collect();
+        Self { bundle, extents }
+    }
+
+    /// The extents of its role `role`.
+    fn role(&self, role: crate::bundles::BundleRole) -> Option<Vec<usize>> {
+        let at = self.bundle.kind.roles().iter().position(|r| *r == role)?;
+        Some(self.extents[at].clone())
+    }
+}
+
+impl BundleDims {
+    /// The bundle `accessor` reads (its one source weight's), derived.
+    fn of(accessor: &WeightAccessor, program: &Program, model: &ModelParams) -> Self {
+        let derived = DerivedBundle::of(accessor, program, model);
         use crate::bundles::BundleRole as R;
-        let role = |role: R| -> Option<Vec<usize>> {
-            let at = bundle.kind.roles().iter().position(|r| *r == role)?;
-            let dims = (bundle.roles[at].iter())
-                .map(|d| {
-                    let v = crate::shape::eval_closed_dim(d, &model.bounds).unwrap_or_else(|| {
-                        panic!(
-                            "`{path}.{}`: {d:?} names a bound `{}` lacks",
-                            role.name(),
-                            model.source_stem
-                        )
-                    });
-                    v as usize
-                })
-                .collect();
-            Some(dims)
-        };
+        let role = |role: R| derived.role(role);
         let pair = |s: Vec<usize>| (s[0], s[1]);
         Self {
             router: (role(R::Router))
@@ -903,6 +916,94 @@ fn stored_load(
     })
 }
 
+/// The load of an expert bundle ([`WeightKind::GemmaSwitchGlu`]), its banks at its source
+/// weight's storage — `schemes.json`'s `dense` where its scheme quantizes none — from where its
+/// checkpoint puts them: a quantized checkpoint's as its scheme's exporter lays them out
+/// (`experts`), a dense one's as its naming fuses them, or each expert's own. Each bank's experts'
+/// extents are its derived role's (`[experts, in, out]`).
+fn bundle_load(
+    accessor: &WeightAccessor,
+    prefixes: Vec<String>,
+    program: &Program,
+    fuf: &Fuf,
+    model: &ModelParams,
+) -> FieldLoad {
+    use crate::stored::{Bank, BankLayout, BundleLoad};
+    let [prefix] = &prefixes[..] else {
+        panic!(
+            "accessor `{}`: an expert bundle loads one source weight, not {}",
+            accessor.name,
+            prefixes.len()
+        );
+    };
+    let (wid, index) = accessor.source_weights[0];
+    let derived = DerivedBundle::of(accessor, program, model);
+    let kind = derived.bundle.kind;
+    let naming = derived.bundle.naming.unwrap_or_else(|| {
+        panic!(
+            "accessor `{}`: its {kind:?} bundle names no expert bank",
+            accessor.name
+        )
+    });
+    let stored = crate::quantization::scheme_storage_for_weight(program, fuf, wid, index, model);
+    let expert_stem = || {
+        naming.expert_stem(prefix).unwrap_or_else(|| {
+            panic!(
+                "accessor `{}`: prefix `{prefix}` is not of its {naming:?} bank's naming",
+                accessor.name
+            )
+        })
+    };
+    use crate::quantization::{ExpertLayout, Storage};
+    let (layout, stem, storage) = match stored {
+        Some((qc, storage)) => match qc.experts {
+            ExpertLayout::Stacked => (
+                BankLayout::Stacked,
+                match naming.stacked_infix() {
+                    Some(infix) => format!("{prefix}.{infix}"),
+                    None => prefix.clone(),
+                },
+                storage,
+            ),
+            ExpertLayout::PerExpert => (BankLayout::PerExpert, expert_stem(), storage),
+        },
+        None => match naming.fused() {
+            [] => (BankLayout::PerExpert, expert_stem(), Storage::dense()),
+            fused => (BankLayout::Fused(fused), expert_stem(), Storage::dense()),
+        },
+    };
+    let banks = (crate::stored::banks(kind).iter())
+        .map(|&role| {
+            let extents = derived.role(role).unwrap_or_default();
+            let [experts, k, n] = extents[..] else {
+                panic!(
+                    "accessor `{}`: its {role:?} bank is not `[experts, in, out]`",
+                    accessor.name
+                );
+            };
+            let leaf = match layout {
+                BankLayout::PerExpert => naming.per_expert(role),
+                BankLayout::Stacked | BankLayout::Fused(_) => naming.proj(role),
+            };
+            Bank {
+                role,
+                leaf: leaf
+                    .unwrap_or_else(|| panic!("its {naming:?} bank names no {role:?} projection")),
+                experts: experts as u32,
+                rows: n as u32,
+                k: k as u32,
+            }
+        })
+        .collect();
+    FieldLoad::Bundle(BundleLoad {
+        storage,
+        kind,
+        layout,
+        stem,
+        banks,
+    })
+}
+
 /// The MLX-affine codes, `(bits, group)`, a field loaded by `plan` keeps packed on device: a
 /// stored weight's whose storage's form is theirs. `None` for any other load.
 fn packed_affine_codes(plan: &FieldLoad) -> Option<(u32, u32)> {
@@ -938,9 +1039,6 @@ fn plan_field_load(
     let is_gemma_router = ty.ends_with("::GemmaRouterLayer")
         || ty == "GemmaRouterLayer"
         || ty.ends_with("layers_moe::GemmaRouterLayer");
-    let is_gemma_switch_glu = ty.ends_with("::SwitchGluExpertsLayer")
-        || ty == "SwitchGluExpertsLayer"
-        || ty.ends_with("layers_moe::SwitchGluExpertsLayer");
     let is_gpt_oss_moe = ty.ends_with("::GptOssMoELayer")
         || ty == "GptOssMoELayer"
         || ty.ends_with("layers_moe::GptOssMoELayer");
@@ -972,6 +1070,9 @@ fn plan_field_load(
         WeightKind::AffineLinear | WeightKind::Fp8 | WeightKind::AffineQuantEmbedding
     ) {
         return stored_load(accessor, prefixes, program, fuf, model, manifest);
+    }
+    if accessor.kind == WeightKind::GemmaSwitchGlu {
+        return bundle_load(accessor, prefixes, program, fuf, model);
     }
 
     if is_deepseek_v2_fp8_block_moe {
@@ -1110,53 +1211,6 @@ fn plan_field_load(
         };
     }
 
-    if is_gemma_switch_glu {
-        // G5b: this accessor is OP-keyed (selected by the `GemmaMoe` op),
-        // not storage-gated — so the Dense/verbatim config reaches it too.
-        // Op-keyed arms MUST default their storage params, never panic on
-        // non-matching storage (unlike the storage-gated Fp8/Affine arms
-        // above, which route through storage_requirement_error).
-        assert_eq!(
-            prefixes.len(),
-            1,
-            "SwitchGluExpertsLayer accessor `{}` with {} sources (expected 1 per layer)",
-            accessor.name,
-            prefixes.len(),
-        );
-        let prefix = prefixes.into_iter().next().unwrap();
-        let (num_experts, hidden_size, moe_intermediate_size) =
-            BundleDims::of(accessor, program, model).bank(accessor);
-        let top_k = routed_top_k(model);
-        let only_src = accessor.source_weights[0].0;
-        // Resolve at THIS accessor's unrolled layer index so MLX-native
-        // mixed/dynamic quant (OptiQ) gives each layer's experts their own
-        // bits — the middle layers ship 4-bit, the sensitive edge layers
-        // 8-bit. emit_group_let gathers the per-layer bits across the group.
-        let only_idx = accessor.source_weights[0].1;
-        // The mlx-4bit checkpoint is the real runtime path (Affine gs/bits).
-        // The verbatim BF16/Dense config also reaches here; it never becomes
-        // the runtime-selected specialization but must still codegen,
-        // so default to the mlx checkpoint's g64/b4 rather than panicking
-        // (same tolerance as the GemmaRouter group_size default above).
-        let (group_size, bits) = match crate::quantization::storage_format_for_weight(
-            program, fuf, only_src, only_idx, model,
-        ) {
-            crate::quantization::StorageFormat::Mlx(codes) if codes.is_affine() => {
-                (codes.group(), codes.bits())
-            }
-            _ => (64, 4),
-        };
-        return FieldLoad::GemmaSwitchGlu {
-            prefix,
-            num_experts,
-            top_k,
-            moe_intermediate_size,
-            hidden_size,
-            group_size,
-            bits,
-        };
-    }
-
     if is_gpt_oss_moe {
         assert_eq!(
             prefixes.len(),
@@ -1169,7 +1223,7 @@ fn plan_field_load(
         let (num_experts, hidden_size, intermediate_size) =
             BundleDims::of(accessor, program, model).bank(accessor);
         let top_k = routed_top_k(model);
-        // Op-keyed arm (the `GptOssMoe` op selects it), so like GemmaSwitchGlu
+        // Op-keyed arm (the `GptOssMoe` op selects it), so
         // it MUST tolerate the Dense/verbatim config and default its storage
         // params rather than panic — that config never becomes the
         // runtime-selected specialization.
@@ -3068,21 +3122,28 @@ fn emit_weights_struct(
         WeightsEmitMode::Canonical => quote! { Weights },
         WeightsEmitMode::Shim { canonical } => quote! { super::#canonical::Weights },
     };
-    // Each stored family's struct: one storage, and one bias or none, across its layers.
-    let mut stored: BTreeMap<String, (crate::quantization::Storage, bool)> = BTreeMap::new();
+    // Each stored family's struct: one storage, and one bias or none (a bundle: one kind), across
+    // its layers.
+    let mut stored: BTreeMap<String, crate::stored::Held> = BTreeMap::new();
     for (a, p) in accessors.iter().zip(&plans) {
-        let FieldLoad::Stored(load) = p else {
-            continue;
+        let held = match p {
+            FieldLoad::Stored(load) => load.held(),
+            FieldLoad::Bundle(load) => load.held(),
+            _ => continue,
         };
         let alias = crate::weight_bindings::stored_alias(&accessor_base_layer(a).0);
-        let held = (load.storage.clone(), load.bias());
         if let Some(other) = stored.get(&alias)
             && *other != held
         {
             let msg = format!(
-                "model `{}`: field `{}` is held at {} (bias: {}) on one layer and {} (bias: {}) \
-                 on another; a field's layers are one struct",
-                model.source_stem, a.name, other.0.name, other.1, held.0.name, held.1
+                "model `{}`: field `{}` is held as `{}` (at `{}`) on one layer and as `{}` (at \
+                 `{}`) on another; a field's layers are one struct",
+                model.source_stem,
+                a.name,
+                other.ident(),
+                other.storage(),
+                held.ident(),
+                held.storage()
             );
             return (quote! { compile_error!(#msg); }, Vec::new());
         }
@@ -3090,7 +3151,7 @@ fn emit_weights_struct(
     }
     let stored_module = (!stored.is_empty()).then(|| {
         let aliases: Vec<_> = (stored.into_iter())
-            .map(|(alias, (storage, bias))| (format_ident!("{alias}"), storage, bias))
+            .map(|(alias, held)| (format_ident!("{alias}"), held))
             .collect();
         crate::stored::module(&aliases)
     });
@@ -3301,10 +3362,7 @@ impl ModelDims {
                 return Err(untypable("its layers read different weights"));
             }
             let layer = &g.rust_type;
-            dims.stored |= matches!(
-                kind,
-                WeightKind::AffineLinear | WeightKind::Fp8 | WeightKind::AffineQuantEmbedding
-            );
+            dims.stored |= kind.rust_type_name().is_none();
             let def = 'def: {
                 // A bundle an op reads whole: its kind and each role at its derived shape.
                 let bundle = match ids[..] {
@@ -4226,32 +4284,11 @@ fn emit_unindexed_let(
                 )?;
             }
         }
-        FieldLoad::GemmaSwitchGlu {
-            prefix,
-            num_experts,
-            top_k,
-            moe_intermediate_size,
-            hidden_size,
-            group_size,
-            bits,
-        } => {
-            let num_experts = *num_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
-            let hidden_size = *hidden_size;
-            let group_size = *group_size;
-            let bits = *bits;
+        FieldLoad::Bundle(load) => {
+            let stem = &load.stem;
+            let expr = crate::stored::bundle_load_expr(load, &quote!(#stem));
             quote! {
-                let #name = crate::__gpu::layers_moe::SwitchGluExpertsLayer::load(
-                    gw,
-                    #prefix,
-                    #num_experts,
-                    #top_k,
-                    #moe_intermediate_size,
-                    #hidden_size,
-                    #group_size,
-                    #bits,
-                )?;
+                let #name = #expr?;
             }
         }
         FieldLoad::GptOssMoe {
@@ -4269,8 +4306,7 @@ fn emit_unindexed_let(
             let hidden_size = *hidden_size;
             // Op-keyed arm: the Dense/verbatim config reaches here too and
             // must still codegen (it is never the runtime-selected
-            // specialization), so default its storage params —
-            // the GemmaSwitchGlu tolerance.
+            // specialization), so default its storage params.
             let codes =
                 codes_tokens(experts.unwrap_or(crate::quantization::DENSE_CONFIG_EXPERT_CODES));
             let router = router_codes_tokens(
@@ -4360,7 +4396,6 @@ impl quote::ToTokens for PlanBits {
 /// loader. `None` for plans with no single affine bits.
 fn field_load_affine_bits(plan: &FieldLoad) -> Option<PlanBits> {
     match plan {
-        FieldLoad::GemmaSwitchGlu { bits, .. } => Some(PlanBits::Width(*bits)),
         FieldLoad::Stored(load) => load.affine_codes().map(|(bits, _)| PlanBits::Width(bits)),
         // MoE bundles carry the routed-expert bits in `affine`; the router
         // `gate_bits` is uniform across layers so it stays out of the
@@ -5020,48 +5055,20 @@ fn emit_layered_load_body(
                     .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
             }
         }
-        FieldLoad::GemmaSwitchGlu {
-            prefix,
-            num_experts,
-            top_k,
-            moe_intermediate_size,
-            hidden_size,
-            group_size,
-            bits,
-        } => {
-            let p = layer_templated_prefix_expr(
-                prefix,
+        FieldLoad::Bundle(load) => {
+            assert!(
+                per_layer_bits_lit.is_none(),
+                "a bundle's layers are held at one storage, one struct"
+            );
+            let stem = layer_templated_prefix_expr(
+                &load.stem,
                 vision_zero_prefix_ref,
                 decoder_zero_prefix_ref,
             );
-            let num_experts = *num_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
-            let hidden_size = *hidden_size;
-            let group_size = *group_size;
-            let bits = *bits;
-            // MLX-native mixed/dynamic quant (OptiQ): the experts ship at
-            // 8-bit on the sensitive edge layers and 4-bit in the middle.
-            // Index a per-layer bits slice by the loop's `layer` when the
-            // group is heterogeneous; otherwise the single width.
-            let bits_expr: TokenStream = match &per_layer_bits_lit {
-                Some(bits_slice) => quote! { (#bits_slice)[layer as usize] },
-                None => quote! { #bits },
-            };
+            let expr = crate::stored::bundle_load_expr(load, &stem);
             quote! {
                 (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> {
-                        crate::__gpu::layers_moe::SwitchGluExpertsLayer::load(
-                            gw,
-                            &#p,
-                            #num_experts,
-                            #top_k,
-                            #moe_intermediate_size,
-                            #hidden_size,
-                            #group_size,
-                            #bits_expr,
-                        )
-                    })
+                    .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
                     .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
             }
         }
@@ -5089,7 +5096,7 @@ fn emit_layered_load_body(
             let router = router_codes_tokens(
                 router.unwrap_or(crate::quantization::DENSE_CONFIG_EXPERT_CODES),
             );
-            // Per-layer expert widths (OptiQ) — same treatment as GemmaSwitchGlu: index the
+            // Per-layer expert widths (OptiQ): index the
             // layers' codes when their widths differ, else the one bank's. The router's widths are
             // uniform across layers (the collapsed layer-0 plan supplies them).
             let codes_expr: TokenStream = match per_layer_bits {

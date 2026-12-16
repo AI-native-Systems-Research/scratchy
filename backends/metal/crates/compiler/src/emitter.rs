@@ -127,7 +127,7 @@ impl TargetEmitter for Metal {
                 };
                 use crate::__gpu::layers_moe::{
                     FusedMoEOps as _, SharedFusedMoEOps as _, DeepSeekV2MoEOps as _,
-                    Gemma4RouterOps as _, SwitchGluExpertsOps as _,
+                    Gemma4RouterOps as _,
                     GptOssMoEOps as _,
                 };
                 // Pin the RMSNorm gain dtype to the kernel's `T_scale` (the

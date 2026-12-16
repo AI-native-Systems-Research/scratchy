@@ -409,7 +409,7 @@ impl ExpertProjAt {
 }
 
 // ---------------------------------------------------------------------------
-// Gemma-4 MoE loaders: GemmaRouterLayer + SwitchGluExpertsLayer (Metal-only)
+// Gemma-4 MoE router loader: GemmaRouterLayer (Metal-only)
 // ---------------------------------------------------------------------------
 
 /// Metal load extension trait on the neutral [`GemmaRouterLayer`].
@@ -491,72 +491,6 @@ impl Gemma4RouterOps for GemmaRouterLayer {
             scale,
             num_experts,
             hidden_size,
-        })
-    }
-}
-
-/// Metal load extension trait on the neutral [`SwitchGluExpertsLayer`].
-pub trait SwitchGluExpertsOps {
-    fn load(
-        gw: &mut crate::weights::GpuWeights,
-        prefix: &str,
-        num_experts: usize,
-        top_k: usize,
-        moe_intermediate_size: usize,
-        hidden_size: usize,
-        group_size: u32,
-        bits: u32,
-    ) -> anyhow::Result<Self>
-    where
-        Self: Sized;
-}
-
-impl SwitchGluExpertsOps for SwitchGluExpertsLayer {
-    /// Load the router-less SwitchGLU expert stack from `{prefix}`
-    /// (= `...layers.N.experts.switch_glu`) through [`load_expert_projection`]
-    /// with no stacked infix (the leaves are `{prefix}.{gate,up,down}_proj.*`).
-    /// NO router gate is loaded.
-    #[allow(clippy::too_many_arguments)]
-    fn load(
-        gw: &mut crate::weights::GpuWeights,
-        prefix: &str,
-        num_experts: usize,
-        top_k: usize,
-        moe_intermediate_size: usize,
-        hidden_size: usize,
-        group_size: u32,
-        bits: u32,
-    ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            bits == 4 || bits == 8,
-            "SwitchGluExpertsLayer: only bits ∈ {{4, 8}} supported (got {bits})"
-        );
-        let (n, inter, hidden) = (num_experts, moe_intermediate_size, hidden_size);
-        let naming = ExpertNaming::SwitchGlu;
-        let proj = |gw: &mut crate::weights::GpuWeights, role, n_out, k_in| {
-            load_expert_projection(gw, prefix, naming, role, n, n_out, k_in, group_size, bits)
-        };
-        let [expert_gate_w, expert_gate_scales, expert_gate_biases] =
-            proj(gw, R::Gate, inter, hidden)?;
-        let [expert_up_w, expert_up_scales, expert_up_biases] = proj(gw, R::Up, inter, hidden)?;
-        let [expert_down_w, expert_down_scales, expert_down_biases] =
-            proj(gw, R::Down, hidden, inter)?;
-        Ok(SwitchGluExpertsLayer {
-            expert_gate_w,
-            expert_gate_scales,
-            expert_gate_biases,
-            expert_up_w,
-            expert_up_scales,
-            expert_up_biases,
-            expert_down_w,
-            expert_down_scales,
-            expert_down_biases,
-            num_experts,
-            top_k,
-            moe_intermediate_size,
-            hidden_size,
-            group_size,
-            bits,
         })
     }
 }
