@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 
 use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
 
-use crate::stored::Elem;
+use crate::stored::{Declared, Elem, Hold, RowsOf, Shape, StoredError};
 
 // ---------------------------------------------------------------------------
 // DType conversion
@@ -1738,109 +1738,128 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         Ok((data, cpu_ref.shape, dtype))
     }
 
-    /// `name` removed from the store, stored as `elem` states (its bytes as stored, or cast to
-    /// the activation dtype), `[shape]` at the dtype `elem` states, else at `first`'s (where
-    /// either is): the data→type door of a tensor copied into a stored weight's, checked before
-    /// any byte is read.
-    pub(crate) fn remove_part(
+    /// ⛔ THE ONE DOOR a stored weight's tensor leaves the store by: the tensor `name`'s header,
+    /// its extents against the take's `declared` and its dtype against the rule `E`, checked
+    /// before any byte is read. Every take of [`crate::stored`] goes through it, and nothing
+    /// re-checks what it checked.
+    fn door<E: Elem>(&self, name: &str, declared: impl Declared) -> Result<CpuTensorRef> {
+        let cpu_ref = (self.tensors.get(name).cloned())
+            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
+        if !declared.admits(&cpu_ref.shape) {
+            return Err(declared.refusal(name, &cpu_ref.shape).into());
+        }
+        let stated = match E::HOLD {
+            // Widening reads a float of any width.
+            Hold::F32 if matches!(cpu_ref.dtype, DType::F32 | DType::F16 | DType::BF16) => None,
+            Hold::F32 => Some(DType::F32),
+            Hold::AsStored | Hold::Act => E::stated(self.rmsnorm_scale_dtype()),
+        };
+        match stated {
+            Some(stated) if cpu_ref.dtype != stated => Err(StoredError::Dtype {
+                tensor: name.to_string(),
+                stored: cpu_ref.dtype,
+                stated,
+            }
+            .into()),
+            _ => Ok(cpu_ref),
+        }
+    }
+
+    /// The tensor `name`, at `declared` and stored by the rule `E`, removed from the store whole
+    /// and copied to the device as the rule holds it.
+    pub(crate) fn take_whole<E: Elem>(
         &mut self,
         name: &str,
-        elem: Elem,
+        _: E,
+        declared: impl Declared,
+    ) -> Result<GpuTensor> {
+        self.door::<E>(name, declared)?;
+        match E::HOLD {
+            Hold::AsStored => self.take_keep_dtype(name),
+            Hold::Act => self.take(name),
+            Hold::F32 => self.take_as_dtype(name, DType::F32),
+        }
+    }
+
+    /// `name` removed from the store, at `[shape]` and stored by the rule `elem`, its bytes as
+    /// the rule holds them, at `first`'s dtype (where there is a first).
+    pub(crate) fn remove_part<E: Elem>(
+        &mut self,
+        name: &str,
+        elem: E,
         shape: &[usize],
         first: Option<DType>,
     ) -> Result<Part> {
-        let cpu_ref = (self.tensors.remove(name))
-            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-        if cpu_ref.shape != shape {
-            let (tensor, stored, stated) = (name.to_string(), cpu_ref.shape, shape.to_vec());
-            return Err(crate::stored::StoredError::Shape {
-                tensor,
-                stored,
-                stated,
-            }
-            .into());
-        }
+        let cpu_ref = self.door::<E>(name, Shape(shape))?;
+        self.tensors.remove(name);
         self.part(name, cpu_ref, elem, first)
     }
 
-    /// `name`, left in the store (another weight may be built from it too), stored as `elem`
-    /// states, in rows of `row` at the dtype `elem` states, else at `first`'s: its bytes and its
-    /// count of rows. The data→type door of a part of a weight packed from several tensors' rows.
-    fn row_part(
+    /// `name`, left in the store (another weight may be built from it too), in rows of `row`
+    /// stored by the rule `elem`, at `first`'s dtype: its bytes and its count of rows.
+    fn row_part<E: Elem>(
         &mut self,
         name: &str,
-        elem: Elem,
+        elem: E,
         row: &[usize],
         first: Option<DType>,
     ) -> Result<(Part, usize)> {
-        let cpu_ref = (self.tensors.get(name).cloned())
-            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-        let rows = match cpu_ref.shape.split_first() {
-            Some((&rows, rest)) if rest == row => rows,
-            _ => {
-                return Err(crate::stored::StoredError::RowWidth {
-                    tensor: name.to_string(),
-                    stored: cpu_ref.shape,
-                    stated: row.to_vec(),
-                }
-                .into());
-            }
-        };
+        let cpu_ref = self.door::<E>(name, RowsOf(row))?;
+        let rows = cpu_ref.shape[0];
         Ok((self.part(name, cpu_ref, elem, first)?, rows))
     }
 
-    /// `cpu_ref`, the tensor `name`, stored as `elem` states (its bytes as stored, or cast to the
-    /// activation dtype or widened to `f32`), at the dtype `elem` states, else at `first`'s.
-    fn part(
+    /// `cpu_ref`, the tensor `name` the door passed, its bytes as the rule `E` holds them (as
+    /// stored, cast to the activation dtype, or widened to `f32`), at `first`'s dtype: the parts
+    /// of one weight are of one dtype.
+    fn part<E: Elem>(
         &mut self,
         name: &str,
         cpu_ref: CpuTensorRef,
-        elem: Elem,
+        _: E,
         first: Option<DType>,
     ) -> Result<Part> {
-        let widened: Vec<u8>;
-        let (ptr, bytes, stored) = match elem {
-            Elem::Act => self.maybe_cast_cpu(&cpu_ref),
-            Elem::F32 if cpu_ref.dtype != DType::F32 => {
-                widened = (widened_f32(&cpu_ref)?.iter())
+        let part = match E::HOLD {
+            Hold::AsStored => Part::Stored(cpu_ref),
+            Hold::F32 if cpu_ref.dtype == DType::F32 => Part::Stored(cpu_ref),
+            Hold::F32 => Part::Cast(
+                (widened_f32(&cpu_ref)?.iter())
                     .flat_map(|v| v.to_le_bytes())
-                    .collect();
-                (widened.as_ptr(), widened.len(), DType::F32)
-            }
-            Elem::F32 | Elem::Stated(_) | Elem::Checkpoint | Elem::AsStored => {
-                (cpu_ref.data().as_ptr(), cpu_ref.size_bytes, cpu_ref.dtype)
+                    .collect(),
+                DType::F32,
+            ),
+            Hold::Act => {
+                let (ptr, bytes, dtype) = self.maybe_cast_cpu(&cpu_ref);
+                match std::ptr::eq(ptr, cpu_ref.data().as_ptr()) {
+                    true => Part::Stored(cpu_ref),
+                    // SAFETY: a cast's bytes are the cast scratch's, which the next take
+                    // overwrites: copied out now.
+                    false => Part::Cast(
+                        unsafe { std::slice::from_raw_parts(ptr, bytes) }.to_vec(),
+                        dtype,
+                    ),
+                }
             }
         };
-        if let Some(stated) = elem.dtype(self.rmsnorm_scale_dtype()).or(first)
-            && stored != stated
-        {
-            let tensor = name.to_string();
-            return Err(crate::stored::StoredError::Dtype {
-                tensor,
-                stored,
-                stated,
+        match first {
+            Some(first) if part.dtype() != first => Err(StoredError::Dtype {
+                tensor: name.to_string(),
+                stored: part.dtype(),
+                stated: first,
             }
-            .into());
+            .into()),
+            _ => Ok(part),
         }
-        Ok(match std::ptr::eq(ptr, cpu_ref.data().as_ptr()) {
-            true => Part::Stored(cpu_ref),
-            // SAFETY: a cast's bytes are the cast scratch's, which the next take overwrites:
-            // copied out now.
-            false => Part::Cast(
-                unsafe { std::slice::from_raw_parts(ptr, bytes) }.to_vec(),
-                stored,
-            ),
-        })
     }
 
-    /// The `N` tensors `names`, each in rows of `row` stored as `elem` states (all at one dtype),
-    /// as one device tensor `[rows, row…]` of their rows in order, each copied, in parallel
+    /// The `N` tensors `names`, each in rows of `row` stored by the rule `elem` (all at one
+    /// dtype), as one device tensor `[rows, row…]` of their rows in order, each copied, in parallel
     /// chunks, straight into its place in one allocation. Each stays in the store, as another
     /// weight may be built from it too.
-    pub fn take_rows<const N: usize>(
+    pub fn take_rows<E: Elem, const N: usize>(
         &mut self,
         names: [&str; N],
-        elem: Elem,
+        elem: E,
         rows: usize,
         row: &[usize],
     ) -> Result<GpuTensor> {
@@ -1855,7 +1874,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             held += r;
         }
         if held != rows {
-            return Err(crate::stored::StoredError::Rows {
+            return Err(StoredError::Rows {
                 tensors: names.map(str::to_string).to_vec(),
                 stored: held,
                 stated: rows,
@@ -1874,14 +1893,14 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         })
     }
 
-    /// The `N` tensors `names`, each `[rows, cols]` stored as `elem` states (all at one dtype),
+    /// The `N` tensors `names`, each `[rows, cols]` stored by the rule `elem` (all at one dtype),
     /// removed from the store as one `[N, rows, cols]` device tensor: each copied, in parallel,
     /// into its own slab of one allocation.
-    pub fn take_stacked<const N: usize>(
+    pub fn take_stacked<E: Elem, const N: usize>(
         &mut self,
-        names: &[String; N],
+        names: &[&str; N],
         [rows, cols]: [usize; 2],
-        elem: Elem,
+        elem: E,
     ) -> Result<GpuTensor> {
         use rayon::prelude::*;
         const { assert!(N > 0, "a stack holds one tensor or more") };
@@ -1898,14 +1917,14 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         })
     }
 
-    /// The tensor `name`, `[blocks, P·rows, cols]` stored as `elem` states, removed from the
+    /// The tensor `name`, `[blocks, P·rows, cols]` stored by the rule `elem`, removed from the
     /// store as `P` device tensors `[blocks, rows, cols]`: the `p`-th of each block's `P` parts
     /// of its rows in the `p`-th, copied per block in parallel.
-    pub fn take_split<const P: usize>(
+    pub fn take_split<E: Elem, const P: usize>(
         &mut self,
         name: &str,
         [blocks, rows, cols]: [usize; 3],
-        elem: Elem,
+        elem: E,
     ) -> Result<[GpuTensor; P]> {
         use rayon::prelude::*;
         const { assert!(P > 0, "a split holds one part or more") };
@@ -2605,13 +2624,13 @@ pub(crate) mod tests {
     /// are refused before a byte is copied.
     #[test]
     fn a_stack_is_its_parts_in_order() {
-        let names = ["e.0".to_string(), "e.1".to_string()];
+        let names = ["e.0", "e.1"];
         let mut gw = store(&[
             ("e.0", &[2, 2], DType::U8, vec![0, 1, 2, 3]),
             ("e.1", &[2, 2], DType::U8, vec![4, 5, 6, 7]),
         ]);
         let t = gw
-            .take_stacked(&names, [2, 2], Elem::Checkpoint)
+            .take_stacked(&names, [2, 2], crate::stored::Checkpoint)
             .expect("stacks");
         assert_eq!(t.shape(), [2, 2, 2]);
         assert_eq!(bytes(t), (0u8..8).collect::<Vec<_>>());
@@ -2619,7 +2638,7 @@ pub(crate) mod tests {
             ("e.0", &[2, 2], DType::U8, vec![0; 4]),
             ("e.1", &[1, 4], DType::U8, vec![0; 4]),
         ]);
-        assert!(gw.take_stacked(&names, [2, 2], Elem::Checkpoint).is_err());
+        assert!(gw.take_stacked(&names, [2, 2], crate::stored::Checkpoint).is_err());
     }
 
     /// A split takes the `p`-th part of every block's rows into the `p`-th tensor.
@@ -2628,14 +2647,14 @@ pub(crate) mod tests {
         // Two blocks of four rows of one byte: block 0 is 0..4, block 1 is 4..8.
         let mut gw = store(&[("f", &[2, 4, 1], DType::U8, (0u8..8).collect())]);
         let [a, b] = gw
-            .take_split::<2>("f", [2, 2, 1], Elem::Checkpoint)
+            .take_split::<_, 2>("f", [2, 2, 1], crate::stored::Checkpoint)
             .expect("splits");
         assert_eq!(a.shape(), [2, 2, 1]);
         assert_eq!(bytes(a), [0, 1, 4, 5]);
         assert_eq!(bytes(b), [2, 3, 6, 7]);
         let mut gw = store(&[("f", &[2, 3, 1], DType::U8, vec![0; 6])]);
         assert!(
-            gw.take_split::<2>("f", [2, 2, 1], Elem::Checkpoint)
+            gw.take_split::<_, 2>("f", [2, 2, 1], crate::stored::Checkpoint)
                 .is_err()
         );
     }
