@@ -59,7 +59,7 @@ pub use worker::{
 
 // Centralized type aliases for the objc2-metal `Retained` wrapper
 // types so per-model crates whose macro expansion emits e.g.
-// `metal_pool(...)` constructor signatures can name `Buffer` / `Device`
+// resident-pool code can name `Buffer` / `Device`
 // without hand-spelling `Retained<ProtocolObject<dyn MTLBuffer>>` at
 // each call site. Per-arch crates already depend on `scratchy-forward-compiler`,
 // so all macro-emitted paths route through this crate.

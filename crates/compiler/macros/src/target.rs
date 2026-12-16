@@ -76,17 +76,15 @@ pub struct LoadCx<'a> {
     pub field_shorthand: &'a [syn::Ident],
     /// The bindings the `lets` read: the packed-split tables.
     pub packed_splits_prelude: &'a TokenStream,
-    /// Whether the struct holds the RoPE table (`rotary`) and the local one (`rotary_local`).
+    /// Whether the model reads the RoPE table (`rotary`) and the local one (`rotary_local`).
     pub uses_rotary: bool,
     pub uses_rotary_local: bool,
-    /// The rotary tables' rows and loads, built at load or after it.
+    /// The rotary tables' rows and loads, for a target that builds them: each load binds its
+    /// table by its name (`rotary`, `rotary_local`).
     pub rope_rows: &'a TokenStream,
     pub rotary_load: &'a TokenStream,
     pub rotary_local_load: &'a TokenStream,
-    /// The rotary fields' initializers: built now, or deferred to the pool.
-    pub rotary_init: &'a TokenStream,
-    pub rotary_local_init: &'a TokenStream,
-    pub rotary_deferred_init: &'a TokenStream,
+    /// The initializer of the context `load` was asked for, which bounds tables built after it.
     pub rope_context_init: &'a TokenStream,
 }
 

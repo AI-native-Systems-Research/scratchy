@@ -605,8 +605,6 @@ impl std::error::Error for WorkerError {}
 /// Why a [`WorkerError::SourceUnresolved`] source did not bind.
 #[derive(Debug)]
 pub enum SourceMiss {
-    /// The RoPE table is not built yet (`Weights::build_rope_tables`).
-    RopeUnbuilt,
     /// A bake met a binding its pool did not bind.
     NotResolved,
 }
@@ -1833,11 +1831,16 @@ impl SourceTable {
 /// layer a tape of `class` reads it at, its packed codes stored as those tapes' commands read
 /// them.
 pub trait BindSources {
-    /// Bind every tensor the tapes of `class` read.
+    /// The model's RoPE tables, built for the positions its pool's KV cache reaches: none for a
+    /// model with no rotary embedding.
+    type RopeTables;
+
+    /// Bind every tensor the tapes of `class` read, the RoPE tables `rope`'s.
     fn bind_sources(
         &self,
         allocator: &MetalAllocator,
         class: crate::tape::lowered::GenClass,
+        rope: &Self::RopeTables,
     ) -> Result<SourceTable, WorkerError>;
 }
 /// Resolve every binding on `cmd` to (buffer, offset, binding-index).

@@ -7,7 +7,7 @@
 //! "superdsc_weights returned": that window is `try_load` almost whole
 //! (measured 2b fp8, nickm3, 2026-11-10: 1.01s of the 1.13s window), and every
 //! per-byte pass the load makes lives in shared code — the cast in
-//! [`crate::weights::GpuWeights`]'s `maybe_cast_cpu`, the `.to_vec()` of
+//! [`crate::weights::GpuWeights`]'s `cast_cpu`, the `.to_vec()` of
 //! `take_cpu`, and the backend allocator's
 //! host-copy. Each site accumulates into the counters here; the worker that
 //! ran the load prints [`summary`] next to its own whole-pass timing, so the
@@ -80,7 +80,7 @@ pub fn arm() {
     }
 }
 
-/// The cast pass of `maybe_cast_cpu`: one dtype conversion of `bytes` through
+/// The cast pass of `GpuWeights::cast_cpu`: one dtype conversion of `bytes` through
 /// the cast scratch (the no-cast early return records nothing — it is not a
 /// pass over the bytes).
 pub fn record_cast(bytes: usize, start: Instant) {

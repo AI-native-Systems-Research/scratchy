@@ -81,19 +81,13 @@ impl TargetEmitter for Spyre {
             lets,
             field_shorthand,
             packed_splits_prelude,
-            rope_rows,
-            rotary_load,
-            rotary_local_load,
-            rotary_init,
-            rotary_local_init,
             rope_context_init,
             ..
         } = cx;
         quote! {
-            /// It builds the real `Weights` through `crate::__gpu`'s loader `*Ops`, which
-            /// `scratchy-target-spyre` provides (backed by the neutral allocator-generic
-            /// loaders + `SpyreAllocator`). `stream` is `()` (`LoadStream`); rotary loads from
-            /// `GpuWeights` (no stream).
+            /// It builds the real `Weights` by the generated loads, over `SpyreAllocator`.
+            /// `stream` is `()` (`LoadStream`). Spyre's RoPE values are its wiring's, so it builds
+            /// no RoPE table.
             #[allow(clippy::too_many_lines, unused_variables)]
             pub fn load(
                 gw: &mut crate::__gpu::weights::GpuWeights,
@@ -101,16 +95,10 @@ impl TargetEmitter for Spyre {
                 max_model_len: usize,
                 tp_rank: u8,
             ) -> ::anyhow::Result<Weights> {
-                use crate::__gpu::rotary::CudaRotaryExt as _;
                 #packed_splits_prelude
                 #(#lets)*
-                #rope_rows
-                #rotary_load
-                #rotary_local_load
                 Ok(#weights_ctor {
                     #(#field_shorthand,)*
-                    #rotary_init
-                    #rotary_local_init
                     #rope_context_init
                 })
             }

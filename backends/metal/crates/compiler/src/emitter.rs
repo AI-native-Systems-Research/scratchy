@@ -3,7 +3,7 @@
 //! model and an arch on it.
 
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{format_ident, quote};
 use scratchy_forward_compiler_macro::quantization::Storage;
 use scratchy_forward_compiler_macro::target::{
     DispatchCx, KvStore, LoadCx, ModelCx, ModelEmission, TargetEmitter,
@@ -99,7 +99,6 @@ impl TargetEmitter for Metal {
             lets,
             field_shorthand,
             packed_splits_prelude,
-            rotary_deferred_init,
             rope_context_init,
             ..
         } = cx;
@@ -107,7 +106,7 @@ impl TargetEmitter for Metal {
             /// The `stream` is `()` and unused; the body shares the canonical's `lets`
             /// and `field_shorthand`. The
             /// RoPE tables are not built here but with the pool
-            /// (`build_rope_tables`), once the KV cache is sized.
+            /// (`rope_tables`), once the KV cache is sized.
             #[allow(clippy::too_many_lines, unused_variables)]
             pub fn load(
                 gw: &mut crate::__gpu::weights::GpuWeights,
@@ -119,7 +118,6 @@ impl TargetEmitter for Metal {
                 #(#lets)*
                 Ok(#weights_ctor {
                     #(#field_shorthand,)*
-                    #rotary_deferred_init
                     #rope_context_init
                     metal_pool: ::std::sync::OnceLock::new(),
                     metal_guest: ::std::sync::OnceLock::new(),
@@ -128,11 +126,14 @@ impl TargetEmitter for Metal {
         }
     }
 
-    /// `Weights::build_rope_tables`: the metal pool builds the RoPE tables before it binds them,
-    /// once the KV cache is sized, for the positions its block table reaches — the KV cap rung the
-    /// pool runs on, picked from `max_model_len` and the blocks the memory budget funds — rather
-    /// than at load for every position the checkpoint names. A launch whose KV cache holds less
-    /// than `max_position_embeddings` builds only the rows it can serve.
+    /// `RopeTables` and `Weights::rope_tables`, which builds them: the metal pool builds the RoPE
+    /// tables it binds once the KV cache is sized, for the positions its block table reaches — the
+    /// KV cap rung the pool runs on, picked from `max_model_len` and the blocks the memory budget
+    /// funds — rather than at load for every position the checkpoint names. A launch whose KV
+    /// cache holds less than `max_position_embeddings` builds only the rows it can serve. The
+    /// pool's binder takes them ([`BindSources::RopeTables`]), so it binds none before they exist.
+    ///
+    /// [`BindSources::RopeTables`]: scratchy_target_metal::interpreter::metal::BindSources
     fn weights_impl(&self, cx: &LoadCx<'_>) -> TokenStream {
         let LoadCx {
             uses_rotary,
@@ -142,21 +143,20 @@ impl TargetEmitter for Metal {
             rotary_local_load,
             ..
         } = *cx;
-        let set_rotary = uses_rotary.then(|| {
+        let table = quote!(crate::__gpu::rotary::RotaryCache<crate::__gpu::weights::Home>);
+        // Each table the model reads: its field, and its name as `rotary_load` binds it.
+        let tables: Vec<syn::Ident> =
+            [(uses_rotary, "rotary"), (uses_rotary_local, "rotary_local")]
+                .into_iter()
+                .filter(|&(used, _)| used)
+                .map(|(_, name)| format_ident!("{name}"))
+                .collect();
+        let body = if tables.is_empty() {
             quote! {
-                if self.rotary.set(rotary).is_err() {
-                    ::anyhow::bail!("RoPE table built twice");
-                }
+                let _ = (ctx, device);
+                Ok(RopeTables {})
             }
-        });
-        let set_rotary_local = uses_rotary_local.then(|| {
-            quote! {
-                if self.rotary_local.set(rotary_local).is_err() {
-                    ::anyhow::bail!("local RoPE table built twice");
-                }
-            }
-        });
-        let body = if uses_rotary || uses_rotary_local {
+        } else {
             quote! {
                 let reach = ctx.kv_cache.max_blocks_per_seq * ctx.kv_cache.block_size;
                 let max_model_len = ::core::cmp::min(self.max_model_len, reach);
@@ -164,22 +164,26 @@ impl TargetEmitter for Metal {
                 #rope_rows
                 #rotary_load
                 #rotary_local_load
-                #set_rotary
-                #set_rotary_local
+                Ok(RopeTables { #(#tables),* })
             }
-        } else {
-            quote! { let _ = (ctx, device); }
         };
         quote! {
+            /// The model's RoPE tables, built for the positions its pool's KV cache reaches
+            /// ([`Weights::rope_tables`]).
+            #[cfg(scratchy_target = "metal")]
+            pub struct RopeTables {
+                #(pub #tables: #table,)*
+            }
+
             impl Weights {
+                /// Its RoPE tables, for the positions `ctx`'s KV cache reaches.
                 #[cfg(scratchy_target = "metal")]
-                pub fn build_rope_tables(
+                pub fn rope_tables(
                     &self,
                     ctx: &crate::__gpu::ForwardCtx,
                     device: &crate::__gpu::GpuDevice,
-                ) -> ::anyhow::Result<()> {
+                ) -> ::anyhow::Result<RopeTables> {
                     #body
-                    Ok(())
                 }
             }
         }
@@ -199,7 +203,6 @@ impl TargetEmitter for Metal {
                 forward, forward_chain_with_encoder, forward_onto, forward_with_metal_followup,
                 metal_rope_rows,
                 METAL_BUCKETS, METAL_OFF_TAPE, METAL_RUNGS,
-                metal_pool,
             };
         }
     }
