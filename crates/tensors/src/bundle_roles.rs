@@ -198,7 +198,8 @@ impl BundleKind {
 /// How an expert bank's projections are named in its checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExpertNaming {
-    /// Mixtral's pre-Llama-2 `w1` (gate), `w3` (up), `w2` (down).
+    /// Mixtral's: each expert's own file keeps the pre-Llama-2 `w1` (gate), `w3` (up), `w2`
+    /// (down); mlx_lm's `SwitchGLU` stacks them as `gate_proj` / `up_proj` / `down_proj`.
     Mixtral,
     /// `gate_proj`, `up_proj`, `down_proj` (Qwen-MoE, GLM-4, every other HF MoE).
     Qwen,
@@ -213,13 +214,10 @@ pub enum ExpertNaming {
 }
 
 impl ExpertNaming {
-    /// The leaf of the projection `role` (`Gate`, `Up` or `Down`); `None` for a role the bank does
-    /// not hold (an un-gated bank's gate) or one that is no projection.
+    /// The leaf of the projection `role` (`Gate`, `Up` or `Down`) in its pre-stacked bank; `None`
+    /// for a role the bank does not hold (an un-gated bank's gate) or one that is no projection.
     pub const fn proj(self, role: BundleRole) -> Option<&'static str> {
         match (self, role) {
-            (Self::Mixtral, BundleRole::Gate) => Some("w1"),
-            (Self::Mixtral, BundleRole::Up) => Some("w3"),
-            (Self::Mixtral, BundleRole::Down) => Some("w2"),
             (Self::Ungated, BundleRole::Up) => Some("fc1"),
             (Self::Ungated, BundleRole::Down) => Some("fc2"),
             (Self::Ungated, _) => None,
@@ -231,10 +229,14 @@ impl ExpertNaming {
     }
 
     /// The leaf each expert's own copy of the projection `role` takes (`{prefix}.experts.{e}.<leaf>`):
-    /// [`Self::proj`]'s, but an un-gated bank's, whose per-expert files keep the HF `up_proj` /
-    /// `down_proj` where its pre-stacked ones are mlx's `fc1` / `fc2`.
+    /// [`Self::proj`]'s, but where the per-expert files keep the checkpoint's own names and mlx
+    /// renamed them when stacking — Mixtral's `w1` / `w3` / `w2`, an un-gated bank's HF `up_proj` /
+    /// `down_proj` (mlx's `fc1` / `fc2`).
     pub const fn per_expert(self, role: BundleRole) -> Option<&'static str> {
         match (self, role) {
+            (Self::Mixtral, BundleRole::Gate) => Some("w1"),
+            (Self::Mixtral, BundleRole::Up) => Some("w3"),
+            (Self::Mixtral, BundleRole::Down) => Some("w2"),
             (Self::Ungated, BundleRole::Up) => Some("up_proj"),
             (Self::Ungated, BundleRole::Down) => Some("down_proj"),
             _ => self.proj(role),
