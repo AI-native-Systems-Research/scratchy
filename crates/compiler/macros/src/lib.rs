@@ -192,8 +192,13 @@ fn dedup_quant_sig(quantization: Option<&crate::quantization::QuantizationConfig
     match quantization {
         None => "q:dense".to_string(),
         Some(qc) => format!(
-            "q:{:?}|e{}|o{:?}|m{:?}|i{:?}",
-            qc.default, qc.embedding, qc.overrides, qc.modules, qc.modules_to_not_convert
+            "q:{:?}|t{:?}|g{:?}|o{:?}|m{:?}|i{:?}",
+            qc.default,
+            qc.tables,
+            qc.norm_gain,
+            qc.overrides,
+            qc.modules,
+            qc.modules_to_not_convert
         ),
     }
 }

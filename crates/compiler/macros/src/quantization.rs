@@ -17,10 +17,10 @@ use crate::fuf::{Fuf, FufInput};
 pub struct QuantizationConfig {
     /// The storage a quantized weight no entry below names is held at.
     pub default: Storage,
-    /// The scheme's `embedding`: whether an untied embedding table no entry names is held at the
-    /// default (`mlx_lm.convert`'s newer convention) rather than dense (its older one). A tied
-    /// table is the head's, and held as the head is.
-    pub embedding: bool,
+    /// How its exporter stores the tables the forward gathers (the scheme's `tables`).
+    pub tables: Tables,
+    /// How its exporter stores a zero-centered norm's gain (the scheme's `norm_gain`).
+    pub norm_gain: NormGain,
     /// The scheme's `overrides`, by dotted-path suffix (Gemma4-12B's 8-bit MLP projections over a
     /// 4-bit default), each the storage it states. Sorted by key.
     pub overrides: Vec<(String, Storage)>,
@@ -46,6 +46,66 @@ pub enum ExpertLayout {
     Stacked,
     /// Each expert's own `[N, K]` tensor (llm-compressor).
     PerExpert,
+}
+
+/// How a checkpoint stores the tables the forward gathers (an embedding, a tied head's table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tables {
+    /// Dense, every one (the scheme states no `tables`: llm-compressor's).
+    Dense,
+    /// At the scheme's storages, as a matmul's weight is (`"tables": "quantized"`, mlx_lm's): a
+    /// table a map entry or an override names at that storage, a tied table (the head's) and every
+    /// other gathered table at the default — and the untied embedding table at the default iff
+    /// `embedding` (the scheme's `"embedding": true`: `mlx_lm.convert`'s newer convention; its older
+    /// one kept that table dense).
+    Quantized { embedding: bool },
+}
+
+/// How a checkpoint stores the gain of a norm the model computes zero-centered (`1 + weight`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NormGain {
+    /// As the model's weight, the offset from one (the scheme states no `norm_gain`: HF's).
+    Offset,
+    /// As the full gain, the one already added (`"norm_gain": "full"`: `mlx_lm.convert`
+    /// sanitizes such norms so).
+    Full,
+}
+
+/// A `scheme` block's `tables`, with the `embedding` read beneath it.
+fn tables(scheme: &serde_json::Map<String, serde_json::Value>) -> Result<Tables, ParseError> {
+    let embedding = match scheme.get("embedding") {
+        None => false,
+        Some(v) => v.as_bool().ok_or(ParseError::BadField {
+            field: "scheme.embedding",
+            reason: "not a bool",
+        })?,
+    };
+    match (scheme.get("tables"), embedding) {
+        (None, false) => Ok(Tables::Dense),
+        (None, true) => Err(ParseError::BadField {
+            field: "scheme.embedding",
+            reason: "read only under `\"tables\": \"quantized\"`",
+        }),
+        (Some(v), embedding) if v.as_str() == Some("quantized") => {
+            Ok(Tables::Quantized { embedding })
+        }
+        (Some(_), _) => Err(ParseError::BadField {
+            field: "scheme.tables",
+            reason: "not `quantized`",
+        }),
+    }
+}
+
+/// A `scheme` block's `norm_gain`.
+fn norm_gain(scheme: &serde_json::Map<String, serde_json::Value>) -> Result<NormGain, ParseError> {
+    match scheme.get("norm_gain") {
+        None => Ok(NormGain::Offset),
+        Some(v) if v.as_str() == Some("full") => Ok(NormGain::Full),
+        Some(_) => Err(ParseError::BadField {
+            field: "scheme.norm_gain",
+            reason: "not `full`",
+        }),
+    }
 }
 
 /// A `scheme` block's `experts`.
@@ -621,10 +681,12 @@ impl Storage {
 }
 
 /// The keys of a config's `scheme` block.
-const SCHEME_KEYS: [&str; 8] = [
+const SCHEME_KEYS: [&str; 10] = [
     "default",
     "experts",
+    "tables",
     "embedding",
+    "norm_gain",
     "overrides",
     "modules",
     "ignore",
@@ -673,19 +735,15 @@ impl QuantizationConfig {
             })?,
             "default",
         )?;
-        let embedding = match obj.get("embedding") {
-            None => false,
-            Some(v) => v.as_bool().ok_or(ParseError::BadField {
-                field: "scheme.embedding",
-                reason: "not a bool",
-            })?,
-        };
+        let tables = tables(obj)?;
         let overrides = entries(obj, "overrides", &default)?;
         let modules = entries(obj, "modules", &default)?;
-        if !default.packs_codes() && (embedding || !overrides.is_empty() || !modules.is_empty()) {
+        if !default.packs_codes()
+            && (tables != Tables::Dense || !overrides.is_empty() || !modules.is_empty())
+        {
             return Err(ParseError::BadField {
                 field: "scheme",
-                reason: "`embedding`, `overrides` and `modules` are read under a default whose \
+                reason: "`tables`, `overrides` and `modules` are read under a default whose \
                          codes pack into words only",
             });
         }
@@ -714,7 +772,8 @@ impl QuantizationConfig {
         };
         Ok(Some(Self {
             default,
-            embedding,
+            tables,
+            norm_gain: norm_gain(obj)?,
             overrides,
             modules,
             modules_to_not_convert,
@@ -737,19 +796,14 @@ impl QuantizationConfig {
         };
         Ok(Some(Self {
             default: Storage::of_stated(sidecar, "sidecar")?,
-            embedding: false,
+            tables: tables(scheme)?,
+            norm_gain: norm_gain(scheme)?,
             overrides: Vec::new(),
             modules: Vec::new(),
             modules_to_not_convert: Vec::new(),
             kv_cache_scheme: KvCacheScheme::Absent,
             experts: expert_layout(scheme)?,
         }))
-    }
-
-    /// Whether its default storage packs its codes into words: the scheme of an exporter
-    /// (`mlx_lm`) that quantizes embedding tables as it does linears.
-    pub fn packs_codes(&self) -> bool {
-        self.default.packs_codes()
     }
 }
 
@@ -1110,13 +1164,12 @@ fn held_at<'q>(
 ) -> Option<&'q Storage> {
     let embed_role = embed_table_role(program, fuf);
     // A tied head has no `lm_head.*` of its own: the codegen's stored load
-    // (`StoredSource::Tied`) holds the table's own struct, so the head is held as the table is.
-    // An exporter that quantizes tables (mlx_lm: `model.embed_tokens.{weight,scales,biases}`,
-    // confirmed across every mlx-community 4bit repo sampled) gathers it quantized at forward
-    // time, and the head reads the same codes; one that holds tables dense (fp8) holds the head
-    // dense.
+    // (`StoredSource::Tied`) holds the table's own struct, so the head is held as the table is:
+    // dense where the scheme's tables are, else gathered quantized at forward time and the head
+    // reading the same codes (mlx_lm's `model.embed_tokens.{weight,scales,biases}`, confirmed
+    // across every mlx-community 4bit repo sampled).
     if is_tied_head(model, dotted) {
-        if !qc.packs_codes() {
+        if qc.tables == Tables::Dense {
             return None;
         }
         let tied_role = tied_table_role(program, &embed_role);
@@ -1129,13 +1182,16 @@ fn held_at<'q>(
         let named = (qc.overrides.iter()).find(|(s, _)| names_embed(s, &tied_role));
         return Some(named.map_or(&qc.default, |(_, storage)| storage));
     }
-    // An untied table under an exporter that quantizes tables: listed in a mixed checkpoint's map
-    // at its own width, else named by an override, else at the default iff the scheme's
-    // `embedding` says its converter quantized it (`mlx_lm.convert`'s newer convention,
+    // An untied table under quantized tables: listed in a mixed checkpoint's map at its own width,
+    // else named by an override, else at the default iff the scheme's `embedding` says its
+    // converter quantized it (`mlx_lm.convert`'s newer convention,
     // `Meta-Llama-3.1-8B-Instruct-4bit`; its older one kept the table dense,
     // `Meta-Llama-3-8B-Instruct-4bit`). The checkpoint is not read at expansion, so the scheme
     // states which.
-    if dotted == embed_role && !model.tie_word_embeddings && qc.packs_codes() {
+    if dotted == embed_role
+        && !model.tie_word_embeddings
+        && let Tables::Quantized { embedding } = qc.tables
+    {
         if !qc.modules.is_empty() {
             return per_module_lookup(program, &qc.modules, &embed_role, None);
         }
@@ -1143,12 +1199,12 @@ fn held_at<'q>(
         {
             return Some(storage);
         }
-        return qc.embedding.then_some(&qc.default);
+        return embedding.then_some(&qc.default);
     }
     // A scheme quantizes the weights a matmul reads: a Gemm's, a head's, an expert bank's (one
-    // logical `moe[layer]` weight whose experts are matmuls) — and, under an exporter that
-    // quantizes tables, an embedding's. A norm's gain or a bias has no quantized form on disk.
-    let tables = qc.packs_codes();
+    // logical `moe[layer]` weight whose experts are matmuls) — and, under quantized tables, an
+    // embedding's. A norm's gain or a bias has no quantized form on disk.
+    let tables = qc.tables != Tables::Dense;
     let reads = |n: &crate::fuf::FufNode| {
         (n.inputs.iter()).any(|i| matches!(i, FufInput::Weight { id: w, .. } if *w == id))
     };
@@ -1620,7 +1676,8 @@ mod tests {
     /// A drift file's `scheme.modules` is its checkpoint's per-module map, entry for entry: the
     /// checkpoint's `quantization` keys of object value (its scalars are the section's own), each
     /// at the same `{bits, group_size}`. Returns the scheme the drift compiles to under the
-    /// preset `preset` (its default, `embedding` and `experts` beneath the drift's map).
+    /// preset `preset` (its default, table and norm-gain conventions and `experts` beneath the
+    /// drift's map).
     fn drift_states_the_checkpoints_map(
         checkpoint: &serde_json::Value,
         drift: &serde_json::Value,
@@ -1640,8 +1697,10 @@ mod tests {
         );
         let preset = checked_in(&format!("../../models/quantization/presets/{preset}.json"));
         let mut compiled = drift.clone();
-        for key in ["default", "embedding", "experts"] {
-            compiled["scheme"][key] = preset["scheme"][key].clone();
+        for key in ["default", "tables", "embedding", "norm_gain", "experts"] {
+            if let Some(value) = preset["scheme"].get(key) {
+                compiled["scheme"][key] = value.clone();
+            }
         }
         QuantizationConfig::parse(&compiled).unwrap().expect("some")
     }
@@ -1937,6 +1996,7 @@ mod tests {
                 "scheme": {
                     "experts": "stacked",
                     "default": {"storage": "mlx-affine", "bits": 2, "group_size": 64},
+                    "tables": "quantized",
                     "embedding": true,
                     "overrides": {
                         "embed_tokens": {"bits": 4},
@@ -1950,7 +2010,7 @@ mod tests {
         let qc = QuantizationConfig::parse(&v).unwrap().expect("some");
         let bits_overrides = override_bits(&qc.overrides);
         assert_eq!(width(&qc.default), (2, 64));
-        assert!(qc.embedding);
+        assert_eq!(qc.tables, Tables::Quantized { embedding: true });
         assert_eq!(
             bits_overrides.as_slice(),
             [
@@ -2009,6 +2069,48 @@ mod tests {
         ));
     }
 
+    /// A scheme's table and norm-gain conventions read as stated, absent ones as the HF
+    /// checkpoint's (dense tables, the gain's offset): `embedding` only beneath quantized tables,
+    /// and no spelling either key does not have.
+    #[test]
+    fn a_schemes_exporter_conventions_read_as_stated() {
+        let read = |keys: &str| {
+            QuantizationConfig::parse(&json(&format!(
+                r#"{{"scheme": {{"experts": "stacked",
+                    "default": {{"storage": "mlx-affine", "bits": 4, "group_size": 64}}{keys}}}}}"#
+            )))
+            .map(|qc| qc.map(|qc| (qc.tables, qc.norm_gain)))
+        };
+        assert!(matches!(
+            read(""),
+            Ok(Some((Tables::Dense, NormGain::Offset)))
+        ));
+        assert!(matches!(
+            read(r#", "tables": "quantized", "norm_gain": "full""#),
+            Ok(Some((
+                Tables::Quantized { embedding: false },
+                NormGain::Full
+            )))
+        ));
+        assert!(matches!(
+            read(r#", "tables": "quantized", "embedding": true"#),
+            Ok(Some((
+                Tables::Quantized { embedding: true },
+                NormGain::Offset
+            )))
+        ));
+        for (keys, field) in [
+            (r#", "embedding": true"#, "scheme.embedding"),
+            (r#", "tables": "dense""#, "scheme.tables"),
+            (r#", "norm_gain": "offset""#, "scheme.norm_gain"),
+        ] {
+            assert!(
+                matches!(read(keys), Err(ParseError::BadField { field: f, .. }) if f == field),
+                "{keys}"
+            );
+        }
+    }
+
     /// Every checked-in preset's scheme reads as the storages it states: FP8's at its scale
     /// block and its activation scale stored (static) or computed (dynamic), with the output
     /// projection its `ignore` keeps dense; packed codes at the default's width and group, with
@@ -2032,7 +2134,9 @@ mod tests {
         ] {
             let qc = read(preset);
             assert_eq!(qc.default, stored(storage), "{preset}");
-            assert!(!qc.embedding && qc.overrides.is_empty() && qc.modules.is_empty());
+            assert_eq!(qc.tables, Tables::Dense, "{preset}");
+            assert_eq!(qc.norm_gain, NormGain::Offset, "{preset}");
+            assert!(qc.overrides.is_empty() && qc.modules.is_empty());
             assert_eq!(qc.modules_to_not_convert, ["lm_head"], "{preset}");
         }
         let overridden = |overrides: &[(&str, u32)]| -> Vec<(String, Storage)> {
@@ -2076,7 +2180,8 @@ mod tests {
         ] {
             let qc = read(preset);
             assert_eq!(qc.default, default, "{preset}");
-            assert_eq!(qc.embedding, embedding, "{preset}");
+            assert_eq!(qc.tables, Tables::Quantized { embedding }, "{preset}");
+            assert_eq!(qc.norm_gain, NormGain::Full, "{preset}");
             assert_eq!(qc.overrides, overrides, "{preset}");
             assert!(qc.modules.is_empty(), "{preset}");
             assert!(qc.modules_to_not_convert.is_empty(), "{preset}");

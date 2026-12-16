@@ -9,8 +9,18 @@ dynamic activation scales):
   parameters it declares; how its exporter lays out a MoE's experts
   (`experts`: `stacked`, each projection's experts one `[E, N, K]` tensor as
   mlx_lm writes them, or `per_expert`, each expert's own tensor as
-  llm-compressor writes them); and optionally:
-  - `embedding: true` — the embedding table is quantized too;
+  llm-compressor writes them); and optionally its exporter's conventions,
+  each absent as an HF checkpoint's:
+  - `tables: "quantized"` — the tables the forward gathers are stored at the
+    scheme's storages, as mlx_lm stores them: every one but an untied
+    embedding table (a tied table is the head's) at the default, unless an
+    entry below names it; absent, every table is dense;
+  - `embedding: true` (beneath `tables`) — an untied embedding table is
+    quantized too (`mlx_lm.convert`'s newer convention);
+  - `norm_gain: "full"` — a zero-centered norm's gain is stored whole
+    (`1 + weight`, as `mlx_lm.convert` sanitizes it), not as its offset;
+
+  and:
   - `overrides` — a storage per dotted-path suffix
     (`{"mlp.gate_proj": {"bits": 8}}`);
   - `modules` — a storage per checkpoint module path, authoritative: a
