@@ -111,6 +111,14 @@ symbol.
 **4f. Spyre's names.** The `matmul_fp8` emitters and their rows are renamed by facts (e4m3
 codes, a per-row scale). Spyre CI gates this slice.
 
+Done. The row Spyre selects its gemm kernel by, `scratchy_triton_splice::FP8_ROW`, is
+`E4M3_PER_CHANNEL_ROW` (e4m3 codes, one scale per weight row, e4m3 activations per row), the name
+the subtile's test row took in 4d. What remains named `fp8` names the device's own element type
+and ops: `Fp8E4m3`, KTIR's `matmulfp8`, the Triton kernel `matmul_fp8_fwd`, and the `ktir-superdsc`
+emitters of them (`ktir_matmul_fp8`, `Fp8Dims`, `Fp8KernelKRows`). Those are the kernels' own
+names, as Metal's symbols are. Several are `pub` items that deeptools-rs reads from outside this
+tree, which is a second reason they keep them.
+
 **4g. A target lowers a preset by its rows.** Metal's `lowers_preset` answers by the preset's
 name (`preset.starts_with("mlx-")`). A target lowers a preset when its rows compute every storage
 the preset states, so the trait takes the preset's storages, and Metal answers from its gemm and

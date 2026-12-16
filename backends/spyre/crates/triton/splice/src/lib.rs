@@ -44,8 +44,8 @@
 //! The members whose device realization does not exist yet are likewise DECLARED, never
 //! discovered at runtime:
 //!
-//! * **A gemm weight no row of [`FP8_ROW`] or the dense row accepts** (MLX-affine) — the
-//!   wavefront lowering skips affine-quantized presets before a tape is ever lowered
+//! * **A gemm weight no row of [`E4M3_PER_CHANNEL_ROW`] or the dense row accepts** (packed
+//!   unsigned codes under a scale and offset) — the wavefront lowering skips such presets before a tape is ever lowered
 //!   (`codegen`'s `no superdsc bundle` gate), so no such node reaches this crate on any
 //!   build today. [`matmul_row`] refuses it by its scheme until a kernel lands with a row.
 //! * **`EwKind::QuickGelu` / `EwKind::GeluErf`** — the DDL has NO primitive for either
@@ -185,10 +185,10 @@ pub fn rmsnorm_row(gain: GainConvention) -> TritonKernelRow {
     }
 }
 
-/// ⭐ SPYRE'S fp8 W8A8 GEMM ROW: `e4m3` codes, one scale of the checkpoint's element per weight
+/// ⭐ SPYRE'S e4m3 W8A8 GEMM ROW: `e4m3` codes, one scale of the checkpoint's element per weight
 /// row (`[1, K]`), and the activation quantized to `e4m3` per row (`[1, K]`) at forward time. The
 /// spliced `matmul_fp8_fwd` and the superdsc `matmulfp8` compute it.
-pub const FP8_ROW: Row = {
+pub const E4M3_PER_CHANNEL_ROW: Row = {
     use scratchy_subtile::lower::facts::{
         ActQuant, ActScale, Axis, BlockRow, CodesRow, Extent, Number, ScaleElem,
     };
@@ -228,7 +228,7 @@ pub fn matmul_row(weight: &GemmWeight) -> TritonKernelRow {
             entry: "matmul_fwd",
             program: Program::Matmul,
         }
-    } else if FP8_ROW.accepts(scheme) {
+    } else if E4M3_PER_CHANNEL_ROW.accepts(scheme) {
         // THE fp8 W8A8 ROW — the delivery target (granite 8b fp8). Same
         // `Program::Matmul` classification as dense: the DOOR discriminates fp8 from
         // the weight view's `is_fp8` + arity-3 bindings, never from the program kind,
@@ -4564,7 +4564,7 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
 }
 
 /// ⭐ THE fp8-DYNAMIC EPILOGUE'S LIVE `[m, N]` f16 TILES AT ITS PEAK — a fact of
-/// the program the `SubOp::MatmulTile` [`FP8_ROW`] arm of
+/// the program the `SubOp::MatmulTile` [`E4M3_PER_CHANNEL_ROW`] arm of
 /// [`kernel_spec`] mints (`matmul_fp8_fwd`): the dot result `p`, the broadcast's
 /// shape-defining `tensor.empty`, and the broadcast replica of the per-channel
 /// scale row. MEASURED by the isolated single-node probe through the production
@@ -4727,7 +4727,9 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             ce("N_TOTAL", Bound::Int(n_total))?;
             ce("C_START", Bound::Int(lit(c_start)))?;
         }
-        (SubOp::MatmulTile { n, weight }, "matmul_fp8_fwd") if FP8_ROW.accepts(weight.scheme()) => {
+        (SubOp::MatmulTile { n, weight }, "matmul_fp8_fwd")
+            if E4M3_PER_CHANNEL_ROW.accepts(weight.scheme()) =>
+        {
             // The arity-3 twin of the dense arm: A [M, K], W fp8-packed [N, K] (the
             // checkpoint's own on-disk layout, 1 byte per element — the descriptor's
             // elem says fp8, the load widens on read), ws the [1, N] per-channel scale

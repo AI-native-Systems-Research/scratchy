@@ -1667,7 +1667,7 @@ fn spliced_fp8_matmul_lowers_through_the_door() {
         )
         .unwrap_or_else(|e| panic!("layout minted m={m} k={k} n={n}: {e}"));
 
-        // The splice — the fp8 row (`FP8_ROW`) compiles the kernel for this node.
+        // The splice — the fp8 row (`E4M3_PER_CHANNEL_ROW`) compiles the kernel for this node.
         let node = &ir.nodes[0];
         let spliced = scratchy_triton_splice::lower::<ktir_superdsc::collective::TpWorld<1>, _>(
             node, &ir, true,
@@ -1881,7 +1881,9 @@ fn matmul_fp8_ir(m: u32, k: u32, n: u32) -> SubtileIR {
         op: SubOp::MatmulTile {
             n,
             weight: scratchy_subtile::lower::GemmWeight::mint(
-                scratchy_triton_splice::FP8_ROW.only().expect("one scheme"),
+                scratchy_triton_splice::E4M3_PER_CHANNEL_ROW
+                    .only()
+                    .expect("one scheme"),
                 n,
                 k,
             )

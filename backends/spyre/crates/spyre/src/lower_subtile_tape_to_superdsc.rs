@@ -3174,7 +3174,7 @@ fn stage_synth_weights<F: RopeForm>(
     for node in &ir.nodes {
         match &node.op {
             SubOp::MatmulTile { weight, .. }
-                if scratchy_triton_splice::FP8_ROW.accepts(weight.scheme())
+                if scratchy_triton_splice::E4M3_PER_CHANNEL_ROW.accepts(weight.scheme())
                     && node.inputs.len() == 3 =>
             {
                 fp8_payloads.insert(node.inputs[1].tensor.index() as u32);
@@ -3848,7 +3848,7 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
         // value a second time at the same scale, so only an UNstaged payload (one
         // the byte staging does not own) takes the round-trip re-eval.
         if let SubOp::MatmulTile { weight, .. } = &node_ref.op
-            && scratchy_triton_splice::FP8_ROW.accepts(weight.scheme())
+            && scratchy_triton_splice::E4M3_PER_CHANNEL_ROW.accepts(weight.scheme())
             && node_ref.inputs.len() == 3
         {
             let w_tid = node_ref.inputs[1].tensor.index();
@@ -4160,7 +4160,7 @@ fn teacher_forced_walk<F: RopeForm>(
             _ => eval_attn_packed(node_ref, ir, scale_site, &tf, packed),
         };
         if let SubOp::MatmulTile { weight, .. } = &node_ref.op
-            && scratchy_triton_splice::FP8_ROW.accepts(weight.scheme())
+            && scratchy_triton_splice::E4M3_PER_CHANNEL_ROW.accepts(weight.scheme())
             && node_ref.inputs.len() == 3
         {
             let w_tid = node_ref.inputs[1].tensor.index();
@@ -5332,7 +5332,7 @@ pub fn numeric_gate<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     let mut tainted: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for node in &ir.nodes {
         let crosses = matches!(&node.op,
-            SubOp::MatmulTile { weight, .. } if scratchy_triton_splice::FP8_ROW.accepts(weight.scheme()))
+            SubOp::MatmulTile { weight, .. } if scratchy_triton_splice::E4M3_PER_CHANNEL_ROW.accepts(weight.scheme()))
             || matches!(&node.op,
             SubOp::AllRowsMatmul if node.inputs.len() == 4)
             || node
@@ -10031,7 +10031,9 @@ mod tests {
 
     /// An `n` by `k` weight at the scheme Spyre's fp8 gemm row computes.
     fn fp8_weight(n: u32, k: u32) -> GemmWeight {
-        let scheme = scratchy_triton_splice::FP8_ROW.only().expect("one scheme");
+        let scheme = scratchy_triton_splice::E4M3_PER_CHANNEL_ROW
+            .only()
+            .expect("one scheme");
         GemmWeight::mint(scheme, n, k).expect("a per-row scale tiles any weight")
     }
     // ⛔ THIS WHOLE MODULE WAS DEAD. `matmul_opspec`/`matmul_dims`/`matmul_split_map`/
