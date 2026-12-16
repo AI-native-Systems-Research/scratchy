@@ -60,9 +60,10 @@ AffineLinearBias}` become roles.
 ## 2d. Expert banks and routers
 
 The MoE layer structs (`FusedMoELayer`, `SharedFusedMoELayer`, `SwitchGluExpertsLayer`,
-`GptOssMoELayer`, the DeepSeek pair) become generated bundles: one stored bank per projection
-at its storage, stacked by the manifest's expert layout. That deletes their `Option` fields and
-`gw.contains` sniffing.
+`GptOssMoELayer`) become generated bundles: one stored bank per projection at its storage,
+stacked by the manifest's expert layout. That deletes their `Option` fields and `gw.contains`
+sniffing. The DeepSeek pair (`DeepSeekV2MoELayer`, `DeepSeekV2Fp8BlockMoELayer`) is deleted
+outright: no frontend path classifies a weight as either kind, so no model reached them.
 
 2d comes before 2c: the proof point's experts (gemma-4's `SwitchGluExpertsLayer`, affine-only
 fields) are what keeps fp8 from flowing, and the dense linear has no scheme.
@@ -107,21 +108,23 @@ fields) are what keeps fp8 from flowing, and the dense linear has no scheme.
     table;
   - Spyre's bindings read `field.gate.codes` as rows (`[E·N, K']`, the staged shape it states
     today), and a dense role's field as is.
-- A family whose layers sit at different storages (OptiQ's per-layer expert widths) is the
-  slice that first needs it, and gets a generated enum over those storages there. Until then it
-  is a `compile_error!` naming the field.
+- A family whose layers sit at different storages (OptiQ's per-layer expert widths) is a
+  generated enum over its layers' structs (`__stored::<Family>`, a type alias where they agree),
+  each layer loaded at its own and converted `From` it; the enum delegates `Bundle` and
+  `RoleExtents`. Only a stored *weight* family whose layers differ is a `compile_error!`.
+- Under an MLX map each projection of a bank is at its own width
+  (`moe_expert_codes`); a bare-parameter router (`BundleRole::CorrectedRouter`,
+  `Layout::Param`) is quantized only where its checkpoint names it.
 
 **Slices.** Each one is gated:
 1. gemma-4's `SwitchGluExpertsLayer` (MLX stacked on Metal; fp8 per-expert and bf16 fused on
    Spyre);
 2. gemma-4's router (`GemmaRouterLayer`): the general bundle and the generic dequant, which
    `FusedMoE`'s router role needs;
-3. `FusedMoE` / `SharedFusedMoE` (with the per-layer enum);
-4. gpt-oss (MXFP4, linear biases);
-5. the DeepSeek pair.
+3. `FusedMoE` / `SharedFusedMoE` (with the per-layer enum), and the dead DeepSeek pair deleted;
+4. gpt-oss (MXFP4, linear biases).
 
 ## 2e. The weight kinds
 
-`WeightKind::{AffineLinear, Fp8, AffineQuantEmbedding, DeepSeekMoeFp8}` fold into the kind of
-op that reads the weight (`Linear`, `Embedding`, `DeepSeekMoe`), with the storage as its
-parameter.
+`WeightKind::{AffineLinear, Fp8, AffineQuantEmbedding}` fold into the kind of op that reads the
+weight (`Linear`, `Embedding`), with the storage as its parameter.

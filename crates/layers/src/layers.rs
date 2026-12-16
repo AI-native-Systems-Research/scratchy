@@ -74,6 +74,7 @@ impl scratchy_tensors::typed::RoleExtents for GatedDeltaNetLayer {
             R::D => self.d.as_ref().map(vector),
             R::Norm => Some(vector(&self.norm)),
             R::Router
+            | R::CorrectedRouter
             | R::GptOssRouter
             | R::RouterBias
             | R::Correction
@@ -262,8 +263,7 @@ impl LayerNormBias {
 /// sequence state; Mamba-2 adds the conv bias and the `D` skip.
 ///
 /// Tensors are kept in their on-disk dtype unless a kernel binds them `float`
-/// (see [`gated_delta_net_load`]). This mirrors the `DeepSeekV2MoELayer`
-/// typed-bundle pattern: one DSL weight accessor (`linear_attn[layer]`,
+/// (see [`gated_delta_net_load`]). One DSL weight accessor (`linear_attn[layer]`,
 /// `mamba[layer]`) resolves to one of these via `required_weights`.
 pub struct GatedDeltaNetLayer {
     /// Causal depthwise conv1d weight. HF on-disk shape `[conv_dim, 1, kernel]`

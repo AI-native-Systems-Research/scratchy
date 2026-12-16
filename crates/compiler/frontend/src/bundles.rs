@@ -54,7 +54,7 @@ pub const fn args(kind: BundleKind) -> &'static [BundleArg] {
     match kind {
         BundleKind::RoutedExperts => &[Role(Router), Role(Gate), Role(Up), Role(Down)],
         BundleKind::CorrectedExperts => &[
-            Role(Router),
+            Role(CorrectedRouter),
             Role(Correction),
             Role(Gate),
             Role(Up),
@@ -68,7 +68,12 @@ pub const fn args(kind: BundleKind) -> &'static [BundleArg] {
             Part("swiglu", &[SharedGate, SharedUp, SharedDown]),
             Role(SharedScale),
         ],
-        BundleKind::UngatedExperts => &[Role(Router), Role(Correction), Role(Up), Role(Down)],
+        BundleKind::UngatedExperts => &[
+            Role(CorrectedRouter),
+            Role(Correction),
+            Role(Up),
+            Role(Down),
+        ],
         BundleKind::BiasedExperts => &[
             Role(GptOssRouter),
             Role(RouterBias),
@@ -552,7 +557,7 @@ impl Bundle {
 /// input width — and is read `[in, out]`; a conv `[C, 1, K]` or `[C, K, 1]` is read `[C, K]`; an
 /// expert projection is the MLX-affine bank the loader stacks — pre-stacked under its naming's
 /// infix (`[E, out, in / group]` scales, or 2-D `[E·out, ..]`), else each expert's own
-/// `experts.{e}` copy — read `[E, in, out]`; a shared expert's gate and up may be fused.
+/// `experts.{e}` copy — read `[E, in, out]`; a bare parameter is stored as a linear is.
 #[cfg(any(test, feature = "test-support"))]
 pub fn role_in_checkpoint(
     role: BundleRole,
@@ -561,7 +566,7 @@ pub fn role_in_checkpoint(
     groups: &GroupSizes,
     prefix: &str,
 ) -> Result<Held, String> {
-    use scratchy_tensors::bundle_roles::{Layout, PER_EXPERT_INFIX, SHARED_GATE_UP_FUSED};
+    use scratchy_tensors::bundle_roles::{Layout, PER_EXPERT_INFIX};
     let at = |name: &str| header.get(name).cloned();
     let need = |name: &str| at(name).ok_or_else(|| format!("no `{name}` in the checkpoint"));
     let group = |module: &str| {
@@ -585,13 +590,7 @@ pub fn role_in_checkpoint(
         .ok_or_else(|| format!("{role:?} is an expert projection and the bundle names no bank"))?;
     match layout {
         Layout::Tensor(leaf) => Ok(Held::Shape(need(&format!("{prefix}.{leaf}"))?)),
-        Layout::Linear(leaf) => {
-            let fused = format!("{prefix}.{SHARED_GATE_UP_FUSED}");
-            let shared_half = matches!(role, BundleRole::SharedGate | BundleRole::SharedUp);
-            if shared_half && at(&format!("{fused}.weight")).is_some() {
-                let (two_i, inp) = linear(&fused)?;
-                return Ok(Held::Shape(vec![inp, two_i / 2]));
-            }
+        Layout::Linear(leaf) | Layout::Param(leaf) => {
             let (out, inp) = linear(&format!("{prefix}.{leaf}"))?;
             Ok(Held::Shape(vec![inp, out]))
         }

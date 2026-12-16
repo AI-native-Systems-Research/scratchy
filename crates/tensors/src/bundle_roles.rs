@@ -31,8 +31,11 @@ pub enum BundleKind {
 /// One tensor of a bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BundleRole {
-    /// The router's projection, at `gate`.
+    /// The router's projection, a linear at `gate`.
     Router,
+    /// A corrected router's projection: a bare parameter at `gate` (DeepSeek-V3's `MoEGate`, no
+    /// linear), which an exporter's default storage does not reach.
+    CorrectedRouter,
     /// gpt-oss's router's projection, at `router`.
     GptOssRouter,
     /// gpt-oss's router's bias.
@@ -67,7 +70,7 @@ impl BundleRole {
     /// Its name: a typed carrier's field is `<bundle>_<name>`.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Router | Self::GptOssRouter => "router",
+            Self::Router | Self::CorrectedRouter | Self::GptOssRouter => "router",
             Self::RouterBias => "router_bias",
             Self::Correction => "correction",
             Self::Gate => "gate",
@@ -97,6 +100,7 @@ impl BundleRole {
     pub const fn layout(self, naming: Option<ExpertNaming>) -> Option<Layout> {
         Some(match self {
             Self::Router => Layout::Linear("gate"),
+            Self::CorrectedRouter => Layout::Param("gate"),
             Self::GptOssRouter => Layout::Linear("router"),
             Self::RouterBias => Layout::Tensor("router.bias"),
             Self::Correction => Layout::Tensor("gate.e_score_correction_bias"),
@@ -127,7 +131,9 @@ impl BundleRole {
     /// bank's naming's, [`ExpertNaming::proj`]) has one.
     pub const fn leaf(self) -> Option<&'static str> {
         match self.layout(None) {
-            Some(Layout::Tensor(l) | Layout::Linear(l) | Layout::Conv(l)) => Some(l),
+            Some(Layout::Tensor(l) | Layout::Linear(l) | Layout::Param(l) | Layout::Conv(l)) => {
+                Some(l)
+            }
             Some(Layout::ExpertProj(..)) | None => None,
         }
     }
@@ -153,17 +159,13 @@ pub const SWITCH_GLU_HOME: (&str, &str) = ("experts.switch_glu", "experts");
 /// expert, and the down's.
 pub const SWITCH_GLU_FUSED_LEAVES: (&str, &str) = ("gate_up_proj", "down_proj");
 
-/// The leaf of a shared expert's gate and up projections fused into one (`[2·I, in]`), which a
-/// checkpoint may hold in place of [`BundleRole::SharedGate`] and [`BundleRole::SharedUp`].
-pub const SHARED_GATE_UP_FUSED: &str = "shared_expert.gate_up_proj";
-
 impl BundleKind {
     /// Its roles, in its constructor's argument order.
     pub const fn roles(self) -> &'static [BundleRole] {
         use BundleRole::*;
         match self {
             Self::RoutedExperts => &[Router, Gate, Up, Down],
-            Self::CorrectedExperts => &[Router, Correction, Gate, Up, Down],
+            Self::CorrectedExperts => &[CorrectedRouter, Correction, Gate, Up, Down],
             Self::GatedSharedExperts => &[
                 Router,
                 Gate,
@@ -174,7 +176,7 @@ impl BundleKind {
                 SharedDown,
                 SharedScale,
             ],
-            Self::UngatedExperts => &[Router, Correction, Up, Down],
+            Self::UngatedExperts => &[CorrectedRouter, Correction, Up, Down],
             Self::BiasedExperts => &[
                 GptOssRouter,
                 RouterBias,
@@ -289,6 +291,10 @@ pub enum Layout {
     /// A linear at `{prefix}.{leaf}`: dense `.weight` `[out, in]`, or MLX-affine (`.weight`
     /// packed, with `.scales` / `.biases` `[out, in / group]`); read `[in, out]`.
     Linear(&'static str),
+    /// A matrix held as a bare parameter at `{prefix}.{leaf}`, stored as a [`Self::Linear`] is:
+    /// no linear, so an exporter's default storage (which quantizes linears) does not reach it,
+    /// only a storage its checkpoint names it at; read `[in, out]`.
+    Param(&'static str),
     /// A depthwise conv `{prefix}.{leaf}.weight`, stored `[C, 1, K]` (or mlx's `[C, K, 1]`, the
     /// same bytes); read `[C, K]`.
     Conv(&'static str),
