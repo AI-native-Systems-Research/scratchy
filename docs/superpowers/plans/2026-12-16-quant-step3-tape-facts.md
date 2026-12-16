@@ -95,6 +95,18 @@ activation-quantizing weight's scale as one element per weight row, and refuses 
 `Affine`-means-MLX variant go, and so does the `DENSE_CONFIG_EXPERT_CODES` fallback (a dense
 gemma bank is dense).
 
+Done. `ExpertWeight` holds its `Scheme`, minted by `ExpertWeight::mint(scheme, hidden, inter)` (the
+block law at every projection of the bank) where the bridge expands the bank; a projection binds a
+scale operand exactly when the scheme states a scale, and an activation-quantizing bank's scale is
+bound one element per weight row, as a gemm's (`per_row_scale`, the one check both read).
+`ExpertQuant`, the subtile's `QuantBits`/`GroupSize` and `DENSE_CONFIG_EXPERT_CODES` are deleted.
+The bridge's `DenseExperts` becomes `ExpertBanks`: `Lower` (Spyre, the handoff) lowers every bank
+and the target refuses in its own lowering; `Rows(rows)` (Metal's `EXPERT_KERNEL_ROWS`, from
+`EXPERT_ROWS`: `AFFINE_ROW` and `MXFP4_ROW`, each with the dequant its kernels monomorphize on)
+refuses at the bridge a bank no row computes, so a dense Gemma bank on Metal bakes no tape instead
+of the old `(4, 64)` affine fallback. Metal reads a bank's `Codes` off the row that computes it;
+tk-rs states `CUDA_EXPERT_ROWS` (`Row::DENSE`, `FP8_ROW`).
+
 **3c. `StorageFormat` and `QuantMethod` go.** The FUF annotates a weight with its `Storage`. Each
 macro reader reads the fact it needs:
 - fingerprint suffixes come from the storage's own suffixes;

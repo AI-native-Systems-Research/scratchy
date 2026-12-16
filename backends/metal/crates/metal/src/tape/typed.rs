@@ -399,6 +399,50 @@ const AFFINE_GROUPS: [scratchy_tensors::stored::Extent; AFFINE_GROUP_SIZES.len()
 /// [`AFFINE_GROUP_SIZES`], the schemes the affine qmv and qmm families compute.
 pub const AFFINE_ROW: scratchy_tensors::stored::Row = affine_row!(&AFFINE_CODES, &AFFINE_GROUPS);
 
+/// ⭐ THE MXFP4 EXPERT KERNELS' ROW: `e2m1` codes packed in `u32` words, a `ue8m0` exponent per
+/// `[1, 32]`, no offset.
+pub const MXFP4_ROW: scratchy_tensors::stored::Row = {
+    use scratchy_tensors::stored::{BlockRow, CodesRow, Extent, Number, Row, ScaleElem};
+    Row {
+        codes: CodesRow::Stated {
+            elem: &[Number::Float {
+                signed: true,
+                exp: 2,
+                man: 1,
+            }],
+            word: Number::Uint(32),
+        },
+        scale: Some(BlockRow {
+            elem: ScaleElem::Stated(Number::Float {
+                signed: false,
+                exp: 8,
+                man: 0,
+            }),
+            block: [&[Extent::Count(1)], &[Extent::Count(32)]],
+        }),
+        offset: None,
+        act: None,
+    }
+};
+
+/// ⭐ THE EXPERT KERNELS' ROWS, each with the dequant its kernels monomorphize on: a bank runs on
+/// the first row that computes its scheme.
+pub const EXPERT_ROWS: [(scratchy_tensors::stored::Row, scratchy_tensors::CodesFormat); 2] = [
+    (AFFINE_ROW, scratchy_tensors::CodesFormat::Affine),
+    (MXFP4_ROW, scratchy_tensors::CodesFormat::Mxfp4),
+];
+
+/// [`EXPERT_ROWS`]' rows, as the front end takes the banks a target computes.
+pub const EXPERT_KERNEL_ROWS: [scratchy_tensors::stored::Row; EXPERT_ROWS.len()] = {
+    let mut rows = [scratchy_tensors::stored::Row::DENSE; EXPERT_ROWS.len()];
+    let mut i = 0;
+    while i < rows.len() {
+        rows[i] = EXPERT_ROWS[i].0;
+        i += 1;
+    }
+    rows
+};
+
 kernel_set! {
     /// The width the int4-only kernels are instantiated for.
     INT4_BITS: Bits, Int4 { B4 }

@@ -1117,22 +1117,7 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
                 k,
                 weight,
                 bundle,
-            } => match weight {
-                crate::lower::ExpertWeight::Affine(quant) => (
-                    proj,
-                    n,
-                    k,
-                    quant.codes().format(),
-                    quant.group().get(),
-                    quant.bits().get(),
-                    bundle,
-                )
-                    .hash(h),
-                crate::lower::ExpertWeight::Dense => (proj, n, k, bundle).hash(h),
-                crate::lower::ExpertWeight::Fp8Dynamic => {
-                    (proj, n, k, bundle, std::mem::discriminant(weight)).hash(h)
-                }
-            },
+            } => (proj, n, k, weight, bundle).hash(h),
             SubOp::ExpertGatedAct { act } => act.hash(h),
             SubOp::ExpertAct { act } => act.hash(h),
             SubOp::ExpertCombine { hidden, shared } => (hidden, shared).hash(h),

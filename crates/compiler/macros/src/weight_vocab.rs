@@ -82,6 +82,14 @@ pub fn weight_storage_of(node: &FufNode) -> Option<&StorageFormat> {
         _ => None,
     })
 }
+/// The scheme the first weight input of `node` is stored at, or `None` if the node has no weight
+/// inputs.
+pub fn weight_scheme_of(node: &FufNode) -> Option<scratchy_tensors::stored::Scheme> {
+    node.inputs.iter().find_map(|i| match i {
+        FufInput::Weight { storage, .. } => Some(storage.scheme()),
+        _ => None,
+    })
+}
 /// Static (N, K) of a Gemm tile from its FUF node + variable bounds.
 /// `N` is the tile's output last dim (out_features); `K` is the
 /// input's last dim (in_features). Available to `fan_out` impls so
