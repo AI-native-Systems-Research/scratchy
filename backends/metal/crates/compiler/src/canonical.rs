@@ -37,7 +37,7 @@ use scratchy_target_metal::tape::step::{
 };
 
 use scratchy_target_metal::tape::kernel_constants::CodesLayout;
-use scratchy_target_metal::tape::lowered::WeightTensor;
+use scratchy_target_metal::tape::lowered::{GenClass, WeightTensor};
 use scratchy_target_metal::tape::lowering::TapeHalf;
 
 use scratchy_forward_compiler_macro::codegen::ModelDims;
@@ -198,7 +198,9 @@ impl SourceManifest {
     /// generates (`dims`) — and the store of its packed codes as every command reading them reads
     /// them, each range once: by the field whose tensors it is ([`ModelDims::tensors_of`]: a tied
     /// head's are its embedding's), whichever families read it, at any layer for a field of one
-    /// tensor for every layer (`unindexed`); none of a weight `lent` names it borrows.
+    /// tensor for every layer (`unindexed`); none of a weight `lent` names it borrows, which it
+    /// reads as its lender stored it — plain, never planes. A weight it lends is stored, plain, on
+    /// every class it binds anything on, or the model does not build.
     pub fn binder(
         &self,
         typed: &std::collections::HashSet<SourceIx>,
@@ -211,6 +213,7 @@ impl SourceManifest {
         let lowered = quote!(::scratchy_target_metal::tape::lowered);
         let (mut arms, mut store_arms) = (Vec::new(), Vec::new());
         let (mut binds_any, mut binds_rope) = (false, false);
+        let mut lent_stored = Vec::new();
         for class in crate::static_tape::CLASSES {
             let slots = (bound.classes().iter()).find(|c| c.class == class);
             let slots = slots.map_or(&[][..], |c| c.sources.as_slice());
@@ -219,13 +222,30 @@ impl SourceManifest {
                 let (bind, codes) = self.bind_one(b, typed, dims)?;
                 binds.push(bind);
                 let base = &self.families[b.ix.0 as usize].base;
-                if let Some((path, runs)) = codes
-                    && !lent.borrowed.contains(base)
-                {
-                    let layered = !unindexed.contains(base);
-                    stores.note(dims.tensors_of(base), b.which, path, runs, layered)?;
+                match (codes, lent) {
+                    (Some((_, runs)), Lent::Borrows(borrowed)) if borrowed.contains(base) => {
+                        if let Some((codes, _)) = (runs.iter()).find(|(c, _)| !c.plain()) {
+                            return Err(format!(
+                                "field `{base}` {:?} on {class:?}: a head reads the codes it is \
+                                 lent as {codes:?}, but its lender stores them plain",
+                                b.which
+                            ));
+                        }
+                    }
+                    (Some((path, runs)), _) => {
+                        let layered = !unindexed.contains(base);
+                        stores.note(dims.tensors_of(base), b.which, path, runs, layered)?;
+                    }
+                    (None, _) => {}
                 }
                 binds_rope |= self.families[b.ix.0 as usize].kind == WeightKind::CosSin;
+            }
+            if !binds.is_empty()
+                && let Lent::Lends(lendable) = lent
+            {
+                for (name, base) in *lendable {
+                    lent_stored.push((class, name.as_str(), stores.at(dims.tensors_of(base))));
+                }
             }
             binds_any |= !binds.is_empty();
             let v = format_ident!("{class:?}");
@@ -263,7 +283,10 @@ impl SourceManifest {
                 quote!(let _ = class;),
             )
         };
-        let lent_codes = self.lent_codes(typed, dims, lent.lendable)?;
+        let lent_codes = match lent {
+            Lent::Lends(lendable) => self.lent_codes(typed, dims, lendable, &lent_stored)?,
+            Lent::Borrows(_) => quote!(::std::vec::Vec::new()),
+        };
         Ok(quote! {
             impl #m::BindSources for Weights {
                 type RopeTables = RopeTables;
@@ -293,29 +316,52 @@ impl SourceManifest {
     }
 
     /// The packed codes of each weight this model lends a head (`lendable`: the name a lend
-    /// relocates, the field it is held at), as its load placed and stored them.
+    /// relocates, the field it is held at), as its load placed and stored them: plain, on every
+    /// class this model binds anything on (`stored`: each class's layout of each lent name, if
+    /// its load stores it), which a head reads them as.
     fn lent_codes(
         &self,
         typed: &std::collections::HashSet<SourceIx>,
         dims: &ModelDims,
         lendable: &[(String, String)],
+        stored: &[(GenClass, &str, Option<CodesLayout>)],
     ) -> Result<TokenStream, String> {
         let mut lent = Vec::new();
         for (name, base) in lendable {
+            let what = format!("lent weight `{name}` (field `{base}`)");
             let Some(n) = (self.families.iter()).position(|f| {
                 &f.base == base && matches!(f.kind, WeightKind::Linear | WeightKind::Embedding)
             }) else {
-                continue;
+                return Err(format!(
+                    "{what}: no linear or embedding family reads its field"
+                ));
             };
             let (layer, value) = self.layer_value(SourceIx(n as u32), typed);
-            let what = format!("lent weight `{name}` (field `{base}`)");
             let held = held_tensor(dims, base, &what, (layer, value), |held, under| {
                 held.tensor(None, StoredRole::Codes, under)
             })?;
-            if held.packed {
-                let path = held.path;
-                lent.push(quote!({ let l = 0u32; (#name, #path) }));
+            if !held.packed {
+                continue;
             }
+            for (class, _, codes) in (stored.iter()).filter(|(_, n, _)| n == name) {
+                match codes {
+                    Some(codes) if codes.plain() => {}
+                    Some(codes) => {
+                        return Err(format!(
+                            "{what} on {class:?}: its load stores its codes {codes:?}, but a \
+                             head reads the codes it is lent plain"
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "{what} on {class:?}: its load stores none of its codes, which a \
+                             head reads as stored"
+                        ));
+                    }
+                }
+            }
+            let path = held.path;
+            lent.push(quote!({ let l = 0u32; (#name, #path) }));
         }
         Ok(quote!(::std::vec![#(#lent),*]))
     }
@@ -425,12 +471,14 @@ impl SourceManifest {
 /// Each run of layers whose commands read a tensor's packed codes alike, and how.
 type CodesRuns = Vec<(CodesLayout, Vec<u32>)>;
 
-/// What a model's binder knows of the weights it lends and borrows: those a head is lent, which
-/// its target's load stored ([`SourceManifest::binder`]), and those it may lend a head, by the
-/// name a lend relocates and the field each is held at.
-pub struct Lent<'a> {
-    pub borrowed: &'a std::collections::BTreeSet<String>,
-    pub lendable: &'a [(String, String)],
+/// What a model's binder knows of the weights a head borrows of its target or any other model
+/// may lend one: a head is lent its target's embedding and lm_head, which the target's load
+/// stored ([`SourceManifest::binder`]); a target lends them, by the name a lend relocates and the
+/// field each is held at.
+#[derive(Clone, Copy)]
+pub enum Lent<'a> {
+    Borrows(&'a std::collections::BTreeSet<String>),
+    Lends(&'a [(String, String)]),
 }
 
 /// One device class's codes stores: each packed codes tensor by the field whose tensors it is,
@@ -472,6 +520,13 @@ impl CodesStores {
             }
         }
         Ok(())
+    }
+
+    /// How the codes of the field `base`'s weight are stored, by its tensor at layer 0 (a lent
+    /// weight is one tensor for every layer), if this class stores them.
+    fn at(&self, base: &str) -> Option<CodesLayout> {
+        let key = (base.to_string(), format!("{:?}", WeightTensor::Weight), 0);
+        self.0.get(&key).map(|(codes, _, _)| *codes)
     }
 
     /// The stores, each run of layers one path reads alike in one statement.

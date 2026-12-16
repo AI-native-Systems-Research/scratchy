@@ -688,6 +688,13 @@ impl CodesLayout {
         matches!(self, CodesLayout::Offset8 | CodesLayout::Planes { .. })
     }
 
+    /// As the device stores a weight's codes for every command ([`Self::of`]): not regrouped
+    /// into planes, which a weight takes only when no reader reads it as stored. A weight one
+    /// model lends another is read this way by both.
+    pub fn plain(self) -> bool {
+        !matches!(self, CodesLayout::Planes { .. })
+    }
+
     /// The same codes regrouped into planes, for rows of `k` inputs: offset-8 storage only
     /// (the planes kernels read signed codes), whole 64-input chunks only.
     pub fn planes(self, k: u32) -> Self {

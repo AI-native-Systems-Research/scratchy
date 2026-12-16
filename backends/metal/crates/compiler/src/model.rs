@@ -1534,27 +1534,27 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             };
     };
 
-    // What it lends and borrows: a head (its body reads the target's hidden rows) is lent its
-    // target's weights, which the target's load stored; any model may lend its own packed codes,
-    // by the name a lend relocates (its on-disk prefix, its storage's codes suffix).
+    // What it lends or borrows: a head (its body reads the target's hidden rows) is lent its
+    // target's weights, which the target's load stored; any other model may lend its own packed
+    // codes, by the name a lend relocates (its on-disk prefix, its storage's codes suffix).
     let lent_fields = lent_fields.unwrap_or_default();
-    let borrowed: std::collections::BTreeSet<String> = (lent_fields.iter())
-        .filter(|_| reads_target_hidden)
-        .map(|(_, base)| base.clone())
-        .collect();
-    let lendable: Vec<(String, String)> = (lent_fields.iter())
-        .filter_map(|&(w, ref base)| {
-            let prefix = lent_weight_prefix(program, fuf, model, w)?;
-            let qc = model.quantization.as_ref()?;
-            let storage = scratchy_forward_compiler_macro::quantization::role_storage_in(
-                program, qc, &prefix, None,
-            )?;
-            Some((format!("{prefix}.{}", storage.codes.suffix), base.clone()))
-        })
-        .collect();
-    let lent = crate::canonical::Lent {
-        borrowed: &borrowed,
-        lendable: &lendable,
+    let borrowed: std::collections::BTreeSet<String>;
+    let lendable: Vec<(String, String)>;
+    let lent = if reads_target_hidden {
+        borrowed = (lent_fields.iter()).map(|(_, base)| base.clone()).collect();
+        crate::canonical::Lent::Borrows(&borrowed)
+    } else {
+        lendable = (lent_fields.iter())
+            .filter_map(|&(w, ref base)| {
+                let prefix = lent_weight_prefix(program, fuf, model, w)?;
+                let qc = model.quantization.as_ref()?;
+                let storage = scratchy_forward_compiler_macro::quantization::role_storage_in(
+                    program, qc, &prefix, None,
+                )?;
+                Some((format!("{prefix}.{}", storage.codes.suffix), base.clone()))
+            })
+            .collect();
+        crate::canonical::Lent::Lends(&lendable)
     };
     // The fields that hold one tensor for every layer: each weight they hold read at no layer.
     let unindexed: std::collections::BTreeSet<String> =
