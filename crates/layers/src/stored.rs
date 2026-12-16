@@ -542,11 +542,7 @@ mod tests {
     fn affine(
         bits: u8,
         group: usize,
-    ) -> (
-        Codes<dtype::U32>,
-        Blocks<Checkpoint>,
-        Blocks<Checkpoint>,
-    ) {
+    ) -> (Codes<dtype::U32>, Blocks<Checkpoint>, Blocks<Checkpoint>) {
         let blocks = |name| Blocks {
             name,
             elem: Checkpoint,

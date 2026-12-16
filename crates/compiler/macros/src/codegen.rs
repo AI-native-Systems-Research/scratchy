@@ -3031,21 +3031,27 @@ fn layer_names(
     let (root, tail) = match layer0.strip_prefix("model.layers.0.") {
         Some(tail) => ("model.layers", tail),
         None => {
-            let (zero, tail) = [vision_layered_root_with_zero, decoder_layered_root_with_zero]
-                .into_iter()
-                .flatten()
-                .find_map(|zero| Some((zero, layer0.strip_prefix(zero)?)))
-                .unwrap_or_else(|| {
-                    panic!(
-                        "layered tensor `{layer0}` doesn't start with `model.layers.0.` or the \
+            let (zero, tail) = [
+                vision_layered_root_with_zero,
+                decoder_layered_root_with_zero,
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(|zero| Some((zero, layer0.strip_prefix(zero)?)))
+            .unwrap_or_else(|| {
+                panic!(
+                    "layered tensor `{layer0}` doesn't start with `model.layers.0.` or the \
                          per-arch vision/decoder layered root"
-                    )
-                });
-            let root = (zero.strip_suffix(".0.").or_else(|| zero.strip_suffix(".0"))).unwrap_or(zero);
+                )
+            });
+            let root =
+                (zero.strip_suffix(".0.").or_else(|| zero.strip_suffix(".0"))).unwrap_or(zero);
             (root, tail)
         }
     };
-    (0..layers).map(|layer| format!("{root}.{layer}.{tail}")).collect()
+    (0..layers)
+        .map(|layer| format!("{root}.{layer}.{tail}"))
+        .collect()
 }
 
 /// Strip the `model.layers.0.` prefix to recover the per-layer
@@ -3326,7 +3332,12 @@ fn emit_layered_load_body(
                 "a stored linear's layers are held at one storage, one struct"
             );
             let names = |path: &str| {
-                layer_names(path, n_layers, vision_zero_prefix_ref, decoder_zero_prefix_ref)
+                layer_names(
+                    path,
+                    n_layers,
+                    vision_zero_prefix_ref,
+                    decoder_zero_prefix_ref,
+                )
             };
             let expr = crate::stored::load_expr(load, &names);
             quote! {
@@ -3365,7 +3376,12 @@ fn emit_layered_load_body(
         }
         FieldLoad::Bundle(load) => {
             let path = |path: &str| {
-                layer_names(path, n_layers, vision_zero_prefix_ref, decoder_zero_prefix_ref)
+                layer_names(
+                    path,
+                    n_layers,
+                    vision_zero_prefix_ref,
+                    decoder_zero_prefix_ref,
+                )
             };
             // Layers held apart load each at its own struct, into their family's enum: one load
             // per struct, the layers it holds matched to it (the last struct's, every other).
