@@ -70,7 +70,7 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
         model.source_stem,
         tw.as_ref().map(|t| t.accessors.len()).unwrap_or(0),
     );
-    let (struct_tokens, struct_affine_rows) =
+    let (struct_tokens, struct_packed_rows) =
         struct_of(tw.as_ref().map(|t| t.accessors.as_slice()));
     // The id → FIELD binding, emitted INTO THE SAME MODULE as the struct so
     // its arms can name `w.self_attn_q_proj[3]` directly. Only generated code
@@ -99,7 +99,7 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
             }
         }
     };
-    (quote! { #struct_tokens #bindings }, struct_affine_rows)
+    (quote! { #struct_tokens #bindings }, struct_packed_rows)
 }
 
 /// One launch source the weight binding stages: the field it binds, whether it is the field's

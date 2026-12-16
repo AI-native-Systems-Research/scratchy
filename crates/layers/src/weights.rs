@@ -1364,22 +1364,21 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         self.tensors.contains_key(name)
     }
 
-    /// Whether every listed MLX-affine weight is packed at the bit-width the
-    /// compiled variant will read it as. The per-variant affine bit-map gate in
-    /// the macro-emitted `fingerprint_matches` — see [`affine_widths_agree_in`]
-    /// for the rule and the permissiveness contract.
-    pub fn affine_widths_agree(&self, widths: &[(&str, u32, u32)]) -> bool {
-        affine_widths_agree_in(
+    /// Whether every listed packed weight is packed at the width the compiled variant will read
+    /// it at. The per-variant width gate in the macro-emitted `fingerprint_matches` — see
+    /// [`packed_widths_agree_in`] for the rule and the permissiveness contract.
+    pub fn packed_widths_agree(&self, rows: &[PackedRow<'_>]) -> bool {
+        packed_widths_agree_in(
             self.names(),
             |name| self.tensor_info(name).map(|(shape, _)| shape),
-            widths,
+            rows,
         )
     }
 
-    /// Whether the checkpoint ships at least one listed MLX-affine weight packed — the
-    /// positive half [`Self::affine_widths_agree`] leaves out. See [`ships_affine_row_in`].
-    pub fn ships_affine_row(&self, widths: &[(&str, u32, u32)]) -> bool {
-        ships_affine_row_in(self.names(), |name| self.contains(name), widths)
+    /// Whether the checkpoint ships at least one listed weight packed — the positive half
+    /// [`Self::packed_widths_agree`] leaves out. See [`ships_packed_row_in`].
+    pub fn ships_packed_row(&self, rows: &[PackedRow<'_>]) -> bool {
+        ships_packed_row_in(self.names(), |name| self.contains(name), rows)
     }
 
     /// Split the packed tensor at `packed_prefix` into its slices, each the rows the manifest
@@ -1952,8 +1951,41 @@ impl Part {
 }
 
 // ---------------------------------------------------------------------------
-// MLX-affine width agreement
+// Packed width agreement
 // ---------------------------------------------------------------------------
+
+/// A weight a variant reads packed, as its fingerprint lists it: its codes tensor
+/// `{stem}.{codes}` and its scale tensor `{stem}.{scale}`, at its storage's packing — a row of
+/// `K` codes of `code_bits` fills `K · code_bits / word_bits` words, one scale per run of `group`.
+///
+/// `stem` is an exact on-disk path except for at most one `*`, which stands for the layer index
+/// ([`starred_pattern_matches`]). The `#[forward]` macro emits these from the very loads the
+/// variant's loader is built from, so they are the widths the loader WILL use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedRow<'a> {
+    pub stem: &'a str,
+    pub codes: &'a str,
+    pub scale: &'a str,
+    pub code_bits: u32,
+    pub word_bits: u32,
+    pub group: u32,
+}
+
+impl PackedRow<'_> {
+    /// The weight `name` is the codes tensor of, where it is this row's.
+    fn codes_of<'n>(&self, name: &'n str) -> Option<&'n str> {
+        let stem = name.strip_suffix(self.codes)?.strip_suffix('.')?;
+        starred_pattern_matches(self.stem, stem).then_some(stem)
+    }
+}
+
+/// The first row of `rows` whose codes tensor `name` is, with the weight it names.
+fn row_of<'r, 'n>(
+    rows: &'r [PackedRow<'_>],
+    name: &'n str,
+) -> Option<(&'r PackedRow<'r>, &'n str)> {
+    rows.iter().find_map(|row| Some((row, row.codes_of(name)?)))
+}
 
 /// Whether `name` is the tensor `pattern` names. `pattern` is an exact on-disk
 /// path except for at most one `*`, which stands for the layer index — one
@@ -1963,7 +1995,7 @@ impl Part {
 /// replaced could not tell `…mlp.gate_proj` from `…switch_mlp.gate_proj`, which
 /// is precisely where a per-role bit map and the loader's own resolution drift
 /// apart.
-fn affine_pattern_matches(pattern: &str, name: &str) -> bool {
+fn starred_pattern_matches(pattern: &str, name: &str) -> bool {
     match pattern.split_once('*') {
         None => pattern == name,
         Some((head, tail)) => {
@@ -1978,29 +2010,22 @@ fn affine_pattern_matches(pattern: &str, name: &str) -> bool {
     }
 }
 
-/// Whether every MLX-affine weight the compiled variant will read is packed at
-/// the width that variant resolved for it.
+/// Whether every packed weight the compiled variant will read is packed at the width that
+/// variant resolved for it ([`PackedRow`]).
 ///
-/// `widths` is `(pattern, bits, group_size)`, emitted by the `#[forward]` macro
-/// from the very `FieldLoad`s the load calls are built from (see
-/// `affine_tensors_of`), so these are the widths the loader WILL use — not a
-/// re-derivation that could drift from it.
-///
-/// `mlx_lm.convert` ships each quantized linear as a `.{weight,scales,biases}`
-/// triple where the U32 `.weight` is `[.., ceil(K*bits/32)]` and `.scales` is
-/// `[.., K / group_size]`. (bits=3 packs a continuous LSB-first bitstream,
-/// 8 elements per 3 bytes, so `K / (32 / bits)` is not the law — the ceil form
-/// covers every width.) Both encode the same `K`, so for every listed weight
-/// whose `.scales` sibling exists:
+/// A packed weight's codes and scale tensors encode the same `K`: the codes' last dim is
+/// `ceil(K · code_bits / word_bits)` words (MLX's 3-bit codes pack a continuous LSB-first
+/// bitstream, 8 elements per 3 bytes, so `K / (word_bits / code_bits)` is not the law — the
+/// cross-multiplied form covers every width), the scale's `K / group`. So for every listed
+/// weight whose scale tensor exists:
 ///
 /// ```text
-/// weight.last() * 32 == scales.last() * group_size * bits
+/// codes.last() * word_bits == scales.last() * group * code_bits
 /// ```
 ///
-/// That is exactly the invariant `affine_dequant_b4_bytes` asserts at load time,
-/// lifted to fingerprint time: a variant whose widths disagree with the
-/// checkpoint now REJECTS instead of being selected and then panicking inside a
-/// dequant helper, far from the cause.
+/// That is exactly the invariant `affine_dequant_b4_bytes` asserts at load time, lifted to
+/// fingerprint time: a variant whose widths disagree with the checkpoint REJECTS instead of
+/// being selected and then panicking inside a dequant helper, far from the cause.
 ///
 /// ⛔ THIS IS WHAT SEPARATES TWO VARIANTS DIFFERING ONLY IN THEIR PER-ROLE BIT
 /// MAP. `Qwen3.5-35B-A3B-4bit` and `Qwen3.6-35B-A3B-4bit` are byte-identical on
@@ -2008,66 +2033,48 @@ fn affine_pattern_matches(pattern: &str, name: &str) -> bool {
 /// size, same (absent) rope_scaling — and differ only in `mlp.gate` +
 /// `mlp.shared_expert_gate` being 4-bit on 3.5 and 8-bit on 3.6. It is symmetric
 /// because both variants list the SAME tensors at their OWN widths: the 4-bit
-/// variant rejects 3.6's 8-bit gate (`512 * 8 != 32 * 64`) exactly as the 8-bit
-/// one rejects 3.5's (`256 * 4 != 32 * 64`).
+/// variant rejects 3.6's 8-bit gate (`512 * 32 != 32 * 64 * 4`) exactly as the 8-bit
+/// one rejects 3.5's (`256 * 32 != 32 * 64 * 8`).
 ///
-/// Rank-agnostic: keying off `last()` means a 3-D stacked-expert tensor would
-/// validate by the same arithmetic. Note that no row the macro emits currently
-/// names one — see `affine_tensors_of`, which cannot source those widths — so
-/// today that generality is exercised only by this module's own tests, not by
-/// any generated fingerprint.
+/// Rank-agnostic: keying off `last()` validates a 3-D stacked-expert bank by the same
+/// arithmetic as a 2-D linear.
 ///
-/// **Permissive by design.** A listed weight that is absent, has no `.scales`
-/// sibling, or whose shapes are empty yields no opinion — and a tensor NOT
-/// listed is never examined, so the gate can only ever speak about weights this
-/// variant actually reads at a width it actually resolved. Only a genuine
-/// arithmetic disagreement rejects.
-pub fn affine_widths_agree_in<'a, S>(
+/// **Permissive by design.** A listed weight that is absent, has no scale tensor, or whose
+/// shapes are empty yields no opinion — and a tensor NOT listed is never examined, so the gate
+/// can only ever speak about weights this variant actually reads at a width it actually
+/// resolved. Only a genuine arithmetic disagreement rejects.
+pub fn packed_widths_agree_in<'a, S>(
     names: impl Iterator<Item = &'a str>,
     shape_of: S,
-    widths: &[(&str, u32, u32)],
+    rows: &[PackedRow<'_>],
 ) -> bool
 where
     S: Fn(&str) -> Option<&'a [usize]>,
 {
     for name in names {
-        // Patterns name the `.weight` tensor itself (that is what
-        // `affine_tensors_of` collects), so match the FULL name and derive the
-        // `.scales` sibling from it — matching a stripped role against a pattern
-        // that still carries `.weight` silently matches nothing at all.
-        let Some(&(_, bits, group_size)) = widths
-            .iter()
-            .find(|(pattern, _, _)| affine_pattern_matches(pattern, name))
-        else {
+        let Some((row, stem)) = row_of(rows, name) else {
             continue;
         };
-        let Some(role) = name.strip_suffix(".weight") else {
+        let Some(scales) = shape_of(&format!("{stem}.{}", row.scale)) else {
             continue;
         };
-        if !matches!(bits, 2 | 3 | 4 | 8) || group_size == 0 {
-            continue;
-        }
-        let Some(scales) = shape_of(&format!("{role}.scales")) else {
+        let Some(codes) = shape_of(name) else {
             continue;
         };
-        let Some(weight) = shape_of(name) else {
+        let (Some(&packed), Some(&groups)) = (codes.last(), scales.last()) else {
             continue;
         };
-        let (Some(&packed), Some(&groups)) = (weight.last(), scales.last()) else {
-            continue;
-        };
-        // MLX packs a continuous LSB-first bitstream: packed cols =
-        // ceil(K*bits/32), exact since K is a multiple of group_size (≥32).
-        // Cross-multiply so bits=3 (8 elements per 3 bytes, 3∤32) needs no
-        // integer division.
-        if packed as u64 * 32 != groups as u64 * group_size as u64 * bits as u64 {
+        if packed as u64 * u64::from(row.word_bits)
+            != groups as u64 * u64::from(row.group) * u64::from(row.code_bits)
+        {
             tracing::debug!(
                 tensor = name,
-                resolved_bits = bits,
-                resolved_group_size = group_size,
+                code_bits = row.code_bits,
+                word_bits = row.word_bits,
+                group = row.group,
                 packed_cols = packed,
                 scale_cols = groups,
-                "affine width disagrees with checkpoint; variant rejected",
+                "packed width disagrees with checkpoint; variant rejected",
             );
             return false;
         }
@@ -2075,74 +2082,74 @@ where
     true
 }
 
-/// Whether some checkpoint `.weight` a row of `widths` names ships its `.scales` sibling — i.e.
-/// the checkpoint stores at least one of the variant's affine tensors packed.
+/// Whether some checkpoint codes tensor a row of `rows` names ships its scale tensor — i.e. the
+/// checkpoint stores at least one of the variant's packed weights packed.
 ///
 /// The positive sniff for a variant whose fingerprint leaf is DENSE (an MLX per-module map that
 /// quantizes only some roles — Nemotron-H's experts-only parity checkpoint): the width gate
-/// ([`affine_widths_agree_in`]) is silent on a listed tensor without `.scales`, so without this a
+/// ([`packed_widths_agree_in`]) is silent on a listed weight without its scale, so without this a
 /// dense checkpoint satisfies such a variant vacuously and fails later, in its loader. An
 /// existential (not universal) test on purpose: a row whose tensor is carved at load time (a
 /// packed-split slice) has no on-disk name to probe at fingerprint time.
-pub fn ships_affine_row_in<'a, C>(
+pub fn ships_packed_row_in<'a, C>(
     names: impl Iterator<Item = &'a str>,
     contains: C,
-    widths: &[(&str, u32, u32)],
+    rows: &[PackedRow<'_>],
 ) -> bool
 where
     C: Fn(&str) -> bool,
 {
     names
-        .filter(|name| {
-            widths
-                .iter()
-                .any(|(pattern, _, _)| affine_pattern_matches(pattern, name))
-        })
-        .filter_map(|name| name.strip_suffix(".weight"))
-        .any(|role| contains(&format!("{role}.scales")))
+        .filter_map(|name| row_of(rows, name))
+        .any(|(row, stem)| contains(&format!("{stem}.{}", row.scale)))
 }
 
 #[cfg(test)]
-mod affine_width_tests {
+mod packed_width_tests {
     use std::collections::HashMap;
 
-    use super::{affine_pattern_matches, affine_widths_agree_in, ships_affine_row_in};
+    use super::{PackedRow, packed_widths_agree_in, ships_packed_row_in, starred_pattern_matches};
+
+    /// `stem` as `mlx_lm.convert` writes an MLX-affine weight: `bits`-bit codes in U32 words
+    /// at `.weight`, one scale per `group` at `.scales`.
+    const fn affine(stem: &str, bits: u32, group: u32) -> PackedRow<'_> {
+        PackedRow {
+            stem,
+            codes: "weight",
+            scale: "scales",
+            code_bits: bits,
+            word_bits: 32,
+            group,
+        }
+    }
 
     /// What a `mlx-affine-b4-g64-qembed` variant of qwen3-5-moe emits: one
     /// starred row per role, at the width its own load call will use.
-    const V3_5: &[(&str, u32, u32)] = &[
-        ("language_model.model.layers.*.mlp.gate.weight", 4, 64),
-        (
-            "language_model.model.layers.*.mlp.shared_expert_gate.weight",
+    const V3_5: &[PackedRow<'static>] = &[
+        affine("language_model.model.layers.*.mlp.gate", 4, 64),
+        affine(
+            "language_model.model.layers.*.mlp.shared_expert_gate",
             4,
             64,
         ),
-        (
-            "language_model.model.layers.*.self_attn.q_proj.weight",
-            4,
-            64,
-        ),
+        affine("language_model.model.layers.*.self_attn.q_proj", 4, 64),
     ];
     /// The same, for the stem whose `.overrides.json` widens both router gates.
-    const V3_6: &[(&str, u32, u32)] = &[
-        ("language_model.model.layers.*.mlp.gate.weight", 8, 64),
-        (
-            "language_model.model.layers.*.mlp.shared_expert_gate.weight",
+    const V3_6: &[PackedRow<'static>] = &[
+        affine("language_model.model.layers.*.mlp.gate", 8, 64),
+        affine(
+            "language_model.model.layers.*.mlp.shared_expert_gate",
             8,
             64,
         ),
-        (
-            "language_model.model.layers.*.self_attn.q_proj.weight",
-            4,
-            64,
-        ),
+        affine("language_model.model.layers.*.self_attn.q_proj", 4, 64),
     ];
 
-    fn check(tensors: &HashMap<String, Vec<usize>>, widths: &[(&str, u32, u32)]) -> bool {
-        affine_widths_agree_in(
+    fn check(tensors: &HashMap<String, Vec<usize>>, rows: &[PackedRow<'_>]) -> bool {
+        packed_widths_agree_in(
             tensors.keys().map(|s| s.as_str()),
             |name| tensors.get(name).map(|s| s.as_slice()),
-            widths,
+            rows,
         )
     }
 
@@ -2194,18 +2201,16 @@ mod affine_width_tests {
     /// between a 2-bit and a 4-bit checkpoint is the packed-column count
     /// (K/16 vs K/8). Each variant's row must accept its own and reject its
     /// sibling's, or a b2 build dequantizes a b4 checkpoint (or vice versa)
-    /// with the wrong stride. Before b2 was a member of the gate's bit set,
-    /// a 2-bit row silently `continue`d — permissive — so this also pins
-    /// that the gate now FIRES at bits=2.
+    /// with the wrong stride.
     #[test]
     fn the_two_affine_bit_widths_select_different_variants() {
-        let b2: &[(&str, u32, u32)] = &[(
-            "language_model.model.layers.*.self_attn.q_proj.weight",
+        let b2 = &[affine(
+            "language_model.model.layers.*.self_attn.q_proj",
             2,
             64,
         )];
-        let b4: &[(&str, u32, u32)] = &[(
-            "language_model.model.layers.*.self_attn.q_proj.weight",
+        let b4 = &[affine(
+            "language_model.model.layers.*.self_attn.q_proj",
             4,
             64,
         )];
@@ -2232,15 +2237,10 @@ mod affine_width_tests {
 
     /// Stacked routed experts are 3-D (`[num_experts, out, in/pack]`); keying
     /// off the LAST dim means the same arithmetic covers them.
-    ///
-    /// FORWARD-LOOKING, not current coverage: `affine_tensors_of` emits no row
-    /// naming an expert stack (those leaf names live in the backend loaders —
-    /// see its doc for the accepted residual risk), so this asserts the
-    /// arithmetic is ready for such a row rather than that one exists.
     #[test]
     fn stacked_expert_tensors_are_checked_on_their_last_dim() {
-        let widths: &[(&str, u32, u32)] = &[(
-            "language_model.model.layers.*.mlp.switch_mlp.gate_proj.weight",
+        let rows = &[affine(
+            "language_model.model.layers.*.mlp.switch_mlp.gate_proj",
             4,
             64,
         )];
@@ -2248,13 +2248,43 @@ mod affine_width_tests {
         let base = "language_model.model.layers.7.mlp.switch_mlp.gate_proj";
         m.insert(format!("{base}.weight"), vec![256, 512, 256]);
         m.insert(format!("{base}.scales"), vec![256, 512, 32]);
-        assert!(check(&m, widths), "256 * 8 == 32 * 64");
+        assert!(check(&m, rows), "256 * 32 == 32 * 64 * 4");
 
         m.insert(format!("{base}.weight"), vec![256, 512, 512]);
         assert!(
-            !check(&m, widths),
+            !check(&m, rows),
             "an 8-bit-packed expert stack must not satisfy a 4-bit row",
         );
+    }
+
+    /// An MXFP4 bank (gpt-oss's experts, as `mlx_lm.convert` writes them: E2M1 codes eight to a
+    /// U32 word, one E8M0 exponent per 32) is held to the same law as an affine one: its codes
+    /// pack `K/8` words beside `K/32` scales, and a 4-bit affine bank of group 64 beside it
+    /// (`K/8` words, `K/64` scales) is not its width.
+    #[test]
+    fn an_mxfp4_bank_is_held_to_the_same_law() {
+        let stem = "model.layers.*.mlp.experts.gate_proj";
+        let mxfp4 = &[PackedRow {
+            stem,
+            codes: "weight",
+            scale: "scales",
+            code_bits: 4,
+            word_bits: 32,
+            group: 32,
+        }];
+        let base = "model.layers.3.mlp.experts.gate_proj";
+        let bank = |groups: usize| {
+            HashMap::from([
+                (format!("{base}.weight"), vec![32, 5760, 2880 / 8]),
+                (format!("{base}.scales"), vec![32, 5760, groups]),
+            ])
+        };
+        assert!(check(&bank(2880 / 32), mxfp4), "360 * 32 == 90 * 32 * 4");
+        assert!(
+            !check(&bank(2880 / 64), mxfp4),
+            "a group-64 bank is not the MXFP4 bank's width"
+        );
+        assert!(check(&bank(2880 / 64), &[affine(stem, 4, 64)]));
     }
 
     /// ⛔ WHY THE PATTERNS ARE EXACT. Suffix matching could not tell
@@ -2264,46 +2294,64 @@ mod affine_width_tests {
     #[test]
     fn a_pattern_matches_only_the_tensor_it_names() {
         let p = "language_model.model.layers.*.mlp.gate_proj";
-        assert!(affine_pattern_matches(
+        assert!(starred_pattern_matches(
             p,
             "language_model.model.layers.3.mlp.gate_proj"
         ));
         assert!(
-            !affine_pattern_matches(p, "language_model.model.layers.3.mlp.switch_mlp.gate_proj"),
+            !starred_pattern_matches(p, "language_model.model.layers.3.mlp.switch_mlp.gate_proj"),
             "the routed expert stack is a different tensor at a separately resolved width",
         );
         assert!(
-            !affine_pattern_matches(
+            !starred_pattern_matches(
                 p,
                 "language_model.model.layers.3.mlp.shared_expert.gate_proj"
             ),
             "so is the shared expert's projection",
         );
         assert!(
-            !affine_pattern_matches(p, "language_model.model.layers.X.mlp.gate_proj"),
+            !starred_pattern_matches(p, "language_model.model.layers.X.mlp.gate_proj"),
             "`*` stands for a layer INDEX, not an arbitrary segment",
         );
         assert!(
-            !affine_pattern_matches(p, "language_model.model.layers..mlp.gate_proj"),
+            !starred_pattern_matches(p, "language_model.model.layers..mlp.gate_proj"),
             "`*` requires at least one digit",
         );
         // A row with no `*` is plain equality (embeddings, lm_head).
-        assert!(affine_pattern_matches(
+        assert!(starred_pattern_matches(
             "language_model.model.embed_tokens",
             "language_model.model.embed_tokens"
         ));
-        assert!(!affine_pattern_matches(
+        assert!(!starred_pattern_matches(
             "language_model.model.embed_tokens",
             "language_model.lm_head"
         ));
     }
 
-    /// Permissiveness: a listed weight with no `.scales` sibling means the
+    /// A row names its weight's codes tensor alone: its scale tensor, or a tensor of another
+    /// suffix under the same stem, is not the weight the row checks.
+    #[test]
+    fn a_row_names_its_codes_tensor_alone() {
+        let row = affine("model.layers.*.self_attn.q_proj", 4, 64);
+        assert_eq!(
+            row.codes_of("model.layers.2.self_attn.q_proj.weight"),
+            Some("model.layers.2.self_attn.q_proj")
+        );
+        for other in [
+            "model.layers.2.self_attn.q_proj.scales",
+            "model.layers.2.self_attn.q_proj.biases",
+            "model.layers.2.self_attn.q_projweight",
+        ] {
+            assert_eq!(row.codes_of(other), None, "{other}");
+        }
+    }
+
+    /// Permissiveness: a listed weight with no scale tensor means the
     /// checkpoint says nothing about it, so the gate must stay silent.
     #[test]
     fn a_weight_without_a_scales_sibling_is_not_an_opinion() {
-        let widths: &[(&str, u32, u32)] = &[(
-            "language_model.model.layers.*.self_attn.q_proj.weight",
+        let rows = &[affine(
+            "language_model.model.layers.*.self_attn.q_proj",
             4,
             64,
         )];
@@ -2312,7 +2360,7 @@ mod affine_width_tests {
             "language_model.model.layers.7.self_attn.q_proj.weight".to_string(),
             vec![4096, 4096],
         );
-        assert!(check(&m, widths));
+        assert!(check(&m, rows));
     }
 
     /// A tensor no row names is never examined — so a separately quantized
@@ -2334,7 +2382,7 @@ mod affine_width_tests {
     }
 
     /// ⛔ THE 3-BIT LAW. bits=3 packs a continuous LSB-first bitstream —
-    /// 8 elements per 3 bytes — so `32 / bits` is NOT an integer and the old
+    /// 8 elements per 3 bytes — so `32 / bits` is NOT an integer and a
     /// `packed * (32/bits) == groups * group_size` equation could not be
     /// written. The cross-multiplied form must accept a real b3 checkpoint
     /// (hidden 4096, gs 64: packed 384 = 4096*3/32, scales 64) and still
@@ -2343,13 +2391,13 @@ mod affine_width_tests {
     /// arch+group_size, since their `.scales` shapes are identical.
     #[test]
     fn a_b3_row_selects_its_own_checkpoint_and_rejects_its_b4_twin() {
-        let widths_b3: &[(&str, u32, u32)] = &[(
-            "language_model.model.layers.*.self_attn.q_proj.weight",
+        let rows_b3 = &[affine(
+            "language_model.model.layers.*.self_attn.q_proj",
             3,
             64,
         )];
-        let widths_b4: &[(&str, u32, u32)] = &[(
-            "language_model.model.layers.*.self_attn.q_proj.weight",
+        let rows_b4 = &[affine(
+            "language_model.model.layers.*.self_attn.q_proj",
             4,
             64,
         )];
@@ -2359,30 +2407,27 @@ mod affine_width_tests {
         let ckpt_b3 = ckpt(&[("self_attn.q_proj", 384, 64)]);
         let ckpt_b4 = ckpt(&[("self_attn.q_proj", 512, 64)]);
 
-        assert!(check(&ckpt_b3, widths_b3), "b3 variant accepts b3");
+        assert!(check(&ckpt_b3, rows_b3), "b3 variant accepts b3");
         assert!(
-            !check(&ckpt_b4, widths_b3),
+            !check(&ckpt_b4, rows_b3),
             "b3 variant REJECTS b4 — else the loader derives K=512*32/3 and \
              mis-rejects at scales-shape, or worse, dequantizes garbage"
         );
-        assert!(check(&ckpt_b4, widths_b4), "b4 variant accepts b4");
+        assert!(check(&ckpt_b4, rows_b4), "b4 variant accepts b4");
         assert!(
-            !check(&ckpt_b3, widths_b4),
+            !check(&ckpt_b3, rows_b4),
             "b4 variant REJECTS b3 — the b4 loader would derive K=384*8 and \
              silently dequantize with the wrong width"
         );
     }
 
-    /// The rows a Nemotron-3-Super variant's fingerprint carries for its routed experts, at the
-    /// layers that matter: OptiQ lists each MoE layer apart (the 4/2 split bundle on layer 8, a
-    /// 2/2 bundle on layer 10, a 4/4 one on layer 1); a uniform 4-bit variant stars one width.
-    fn super_expert_rows(optiq: bool) -> Vec<(String, u32, u32)> {
+    /// The stems a Nemotron-3-Super variant's fingerprint carries for its routed experts, with
+    /// their bits, at the layers that matter: OptiQ lists each MoE layer apart (the 4/2 split
+    /// bundle on layer 8, a 2/2 bundle on layer 10, a 4/4 one on layer 1); a uniform 4-bit
+    /// variant stars one width.
+    fn super_expert_stems(optiq: bool) -> Vec<(String, u32)> {
         let fc = |l: &str, leaf: &str, b: u32| {
-            (
-                format!("backbone.layers.{l}.mixer.switch_mlp.{leaf}.weight"),
-                b,
-                64,
-            )
+            (format!("backbone.layers.{l}.mixer.switch_mlp.{leaf}"), b)
         };
         if optiq {
             vec![
@@ -2398,8 +2443,8 @@ mod affine_width_tests {
         }
     }
 
-    fn refs(rows: &[(String, u32, u32)]) -> Vec<(&str, u32, u32)> {
-        rows.iter().map(|(n, b, g)| (n.as_str(), *b, *g)).collect()
+    fn rows(stems: &[(String, u32)]) -> Vec<PackedRow<'_>> {
+        stems.iter().map(|(s, b)| affine(s, *b, 64)).collect()
     }
 
     /// A Super checkpoint's routed-expert stacks as `mlx_lm.convert` writes them (E = 512,
@@ -2435,32 +2480,32 @@ mod affine_width_tests {
         let optiq_ckpt = super_experts(&[(1, Some((4, 4))), (8, Some((4, 2))), (10, Some((2, 2)))]);
         let uniform_ckpt =
             super_experts(&[(1, Some((4, 4))), (8, Some((4, 4))), (10, Some((4, 4)))]);
-        let (optiq, uniform) = (super_expert_rows(true), super_expert_rows(false));
-        assert!(check(&optiq_ckpt, &refs(&optiq)), "OptiQ accepts OptiQ");
+        let (optiq, uniform) = (super_expert_stems(true), super_expert_stems(false));
+        assert!(check(&optiq_ckpt, &rows(&optiq)), "OptiQ accepts OptiQ");
         assert!(
-            !check(&uniform_ckpt, &refs(&optiq)),
+            !check(&uniform_ckpt, &rows(&optiq)),
             "OptiQ REJECTS a uniform 4-bit map: layer 8's fc2 and layer 10's stacks pack K/8, \
              not K/16"
         );
         assert!(
-            check(&uniform_ckpt, &refs(&uniform)),
+            check(&uniform_ckpt, &rows(&uniform)),
             "uniform accepts uniform"
         );
         assert!(
-            !check(&optiq_ckpt, &refs(&uniform)),
+            !check(&optiq_ckpt, &rows(&uniform)),
             "uniform REJECTS OptiQ"
         );
     }
 
-    /// The positive half: a variant whose only affine rows are its experts must see at least one
+    /// The positive half: a variant whose only packed rows are its experts must see at least one
     /// of them packed. A DENSE checkpoint carries every listed `.weight` without `.scales` — the
     /// width gate has no opinion on it, and this sniff is what turns it into `NoVariantMatched`.
     #[test]
-    fn a_dense_checkpoint_ships_none_of_an_experts_only_variants_affine_rows() {
-        let rows = super_expert_rows(true);
-        let rows = refs(&rows);
+    fn a_dense_checkpoint_ships_none_of_an_experts_only_variants_packed_rows() {
+        let stems = super_expert_stems(true);
+        let rows = rows(&stems);
         let ships = |m: &HashMap<String, Vec<usize>>| {
-            ships_affine_row_in(m.keys().map(|s| s.as_str()), |n| m.contains_key(n), &rows)
+            ships_packed_row_in(m.keys().map(|s| s.as_str()), |n| m.contains_key(n), &rows)
         };
         let dense = super_experts(&[(1, None), (8, None), (10, None)]);
         assert!(
@@ -2469,7 +2514,7 @@ mod affine_width_tests {
         );
         assert!(
             !ships(&dense),
-            "a dense checkpoint ships none of the variant's affine rows"
+            "a dense checkpoint ships none of the variant's packed rows"
         );
         let packed = super_experts(&[(1, Some((4, 4))), (8, Some((4, 2))), (10, Some((2, 2)))]);
         assert!(ships(&packed));

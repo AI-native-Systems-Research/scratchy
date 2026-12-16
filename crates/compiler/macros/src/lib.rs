@@ -531,7 +531,7 @@ pub fn compile_carrier(
         // never the arch's, which would name the wrong thing. The reason
         // text is the error's own Display, stated once.
         let per_config_stem = match &e {
-            config::ConfigError::MixedBitAffine { stem, .. } => Some(stem.clone()),
+            config::ConfigError::ModuleStorages { stem, .. } => Some(stem.clone()),
             _ => None,
         };
         match per_config_stem {
@@ -977,7 +977,7 @@ pub fn compile_carrier(
     let canonical_for: std::collections::HashMap<usize, Ident> =
         compute_canonical_variants(&solved);
 
-    // The affine rows each emitted variant's fingerprint gate carries,
+    // The packed rows each emitted variant's fingerprint gate carries,
     // keyed by module name. Populated as canonicals emit and read when
     // a shim's own accessor set yields no rows (a shim lowers no tape,
     // so its set is empty) — the shim's `load` delegates to the
@@ -988,8 +988,10 @@ pub fn compile_carrier(
     // alphabetically-earliest stem as canonical — so the canonical is
     // always the FIRST member of its class in `solved` order and its
     // rows are in the map before any of its shims emit.
-    let mut emitted_affine_rows: std::collections::HashMap<String, Vec<(String, u32, u32)>> =
-        std::collections::HashMap::new();
+    let mut emitted_packed_rows: std::collections::HashMap<
+        String,
+        Vec<crate::quantization::PackedRow>,
+    > = std::collections::HashMap::new();
 
     let mut per_model_ts: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut arch_dispatch_arms: Vec<DispatchArm> = Vec::new();
@@ -1003,15 +1005,15 @@ pub fn compile_carrier(
         } else {
             Some(canonical_ident.clone())
         };
-        let canonical_affine_rows = if is_canonical {
+        let canonical_packed_rows = if is_canonical {
             None
         } else {
-            emitted_affine_rows
+            emitted_packed_rows
                 .get(canonical_ident.to_string().as_str())
                 .map(|rows| rows.as_slice())
         };
 
-        let (codegen_items, model_affine_rows) = codegen::emit_model(
+        let (codegen_items, model_packed_rows) = codegen::emit_model(
             &sm.prog,
             sm.model,
             &sm.fuf,
@@ -1021,12 +1023,12 @@ pub fn compile_carrier(
             canonical_override.as_ref(),
             sm.tp_world_size,
             mode.emit_arch_dispatch,
-            canonical_affine_rows,
+            canonical_packed_rows,
             dump_dir,
             emitter,
         );
         if is_canonical {
-            emitted_affine_rows.insert(sm.mod_name.clone(), model_affine_rows);
+            emitted_packed_rows.insert(sm.mod_name.clone(), model_packed_rows);
         }
         let stub_items = &sm.stub_items;
         // Vision arch glue: per-variant `VisionArchWeights` impl,

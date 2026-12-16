@@ -539,7 +539,7 @@ fn every_model(carrier: &str) -> Vec<ModelParams> {
         let vision = crate::parse_python::parse_python_file(&source)
             .unwrap()
             .vision;
-        // Load-or-refuse: a config shipping a mixed-bit affine quantization
+        // Load-or-refuse: a config stating a per-module storage map
         // refuses under a backend that can't lower it (asserted by name inside
         // the helper) and is skipped; a loadable config always loads.
         return (own.iter())
