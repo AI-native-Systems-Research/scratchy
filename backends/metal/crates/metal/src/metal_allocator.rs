@@ -316,7 +316,7 @@ enum MmapClassify {
     /// path.
     Unaligned,
     /// Source `src` is outside every registered mmap (e.g. the bytes
-    /// were heap-allocated by `maybe_cast_cpu` after a CPU cast).
+    /// were heap-allocated by `GpuWeights::cast_cpu` after a CPU cast).
     Outside,
 }
 
