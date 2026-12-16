@@ -246,7 +246,7 @@ its target drafts with by default, the repo each compiled variant of it is
 published as (**`published_as`**, at most one config a target; a drafter
 checkpoint loads only into the variant of its own precision). 26B-A4B's is
 Google's assistant at MLX 4-bit g32,
-`guardiangate1775/gemma-4-26B-A4B-it-assistant-4bit` (its variant compiles
+`scratchery/gemma-4-26B-A4B-it-assistant-4bit` (its variant compiles
 under `mlx-affine-b4-g32`, which `quant/mlx` selects). Google's bf16 assistant
 accepts as many drafts but reads every draft's 262k-row lm_head at bf16, and
 on prose decodes slower than the target alone; the QAT assistant pairs with
@@ -259,7 +259,7 @@ under `spec/mtp` and draft when `--speculative-model` names them:
 
 ```bash
 cd backends/metal && cargo build --release -p scratchy-target-metal-cli --features serve,model/gemma-4-26b-a4b-it,quant/mlx
-scr serve mlx-community/gemma-4-26b-a4b-it-4bit   # drafter: guardiangate1775/gemma-4-26B-A4B-it-assistant-4bit
+scr serve mlx-community/gemma-4-26b-a4b-it-4bit   # drafter: scratchery/gemma-4-26B-A4B-it-assistant-4bit
 ```
 
 The head drafts each sequence of a step as many tokens as keep the step's

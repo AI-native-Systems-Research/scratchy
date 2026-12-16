@@ -140,15 +140,19 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 ROOT="$(cd -- "${HERE}/../../.." &>/dev/null && pwd)"
 METAL="${ROOT}/backends/metal"   # the Metal workspace: scr and the power sampler build there
 
-# Every id verified against the HuggingFace API with its download size.
+# Every id verified against the HuggingFace API with its download size. A scratchery/ id that
+# names an mlx-community/ checkpoint is that checkpoint re-laid-out so each tensor's data starts
+# 16-byte aligned in its shard (header padding; gemma-4's 2-byte layer scalars moved to the end of
+# their shard): every tensor's name, dtype, shape and bytes are unchanged, and its README names the
+# source revision. Every engine reads the same files, so the comparison stays like for like.
 MODELS_ALL=(
   # One model per class, small for a 36 GB Mac and large for a 64 GB one:
   # sliding-window attention, Mamba-2 hybrid, Gated DeltaNet hybrid, multi-head latent attention.
-  "gpt-oss-20b=mlx-community/gpt-oss-20b-OptiQ-4bit:mlx-optiq-4bit"                    # 11.7 GB, MoE, alternating sliding window, MXFP4 experts
+  "gpt-oss-20b=scratchery/gpt-oss-20b-OptiQ-4bit:mlx-optiq-4bit"                    # 11.7 GB, MoE, alternating sliding window, MXFP4 experts
   "gpt-oss-120b-3bit=scratchery/gpt-oss-120b-3bit:mlx-affine-b3-g64-attn4-router8-qembed" # 51.4 GB, MoE, alternating sliding window, 3-bit
-  "nemotron-3-nano-30b-a3b=mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit:mlx-affine-b4-g64-qembed"             # 17.8 GB, MoE, Mamba-2 hybrid
+  "nemotron-3-nano-30b-a3b=scratchery/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit:mlx-affine-b4-g64-qembed"             # 17.8 GB, MoE, Mamba-2 hybrid
   "nemotron-3-super-120b-a12b=mlx-community/NVIDIA-Nemotron-3-Super-120B-A12B-OptiQ-2bit:mlx-affine-b4-g64-qembed" # 47.5 GB, latent MoE, Mamba-2 hybrid, OptiQ 2-bit
-  "qwen3.6-35b-a3b=mlx-community/Qwen3.6-35B-A3B-4bit:mlx-affine-b4-g64-qembed"        # 20.4 GB, MoE, GDN hybrid
+  "qwen3.6-35b-a3b=scratchery/Qwen3.6-35B-A3B-4bit:mlx-affine-b4-g64-qembed"        # 20.4 GB, MoE, GDN hybrid
   "qwen3.5-122b-a10b=scratchery/Qwen3.5-122B-A10B-OptiQ-2bit-mtp:mlx-affine-b4-g64-qembed" # 48.3 GB, MoE, GDN hybrid, OptiQ 2-bit, MTP head
   "glm-4.7-flash=scratchery/GLM-4.7-Flash-OptiQ-3bit:mlx-optiq-3bit"                  # 13.9 GB, MoE, multi-head latent attention, OptiQ 3-bit, MTP head
   # By name only (--models <stem>): the earlier rounds' models. Dense models left the round:
@@ -157,7 +161,7 @@ MODELS_ALL=(
   "granite-4.2-8b=ibm-granite/granite-4.2-8b-q4-mlx:mlx-affine-b4-g64-qembed"             # 4.9 GB, dense
   "granite-4.2-30b=ibm-granite/granite-4.2-30b-q4-mlx:mlx-affine-b4-g64-qembed"           # 16.5 GB, dense
   "granite-4.2-3b=ibm-granite/granite-4.2-3b-q4-mlx:mlx-affine-b4-g64-qembed"             # 2.1 GB, dense
-  "gemma-4-26b-a4b-it=mlx-community/gemma-4-26b-a4b-it-4bit:mlx-affine-b4-g64"         # 15.4 GB, MoE, sliding window
+  "gemma-4-26b-a4b-it=scratchery/gemma-4-26b-a4b-it-4bit:mlx-affine-b4-g64"         # 15.4 GB, MoE, sliding window
   "qwen3.6-27b=mlx-community/Qwen3.6-27B-4bit:mlx-affine-b4-g64-qembed"                # 16.1 GB, dense, GDN hybrid
   "gemma-4-31b-it=mlx-community/gemma-4-31b-it-4bit:mlx-affine-b4-g64"                 # 18.4 GB, dense, sliding window
   "glm-4.5-air=mlx-community/GLM-4.5-Air-3bit:mlx-affine-b3-g64-qembed"                # 46.8 GB, MoE (12B active), 3-bit

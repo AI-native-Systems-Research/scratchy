@@ -3873,7 +3873,7 @@ mod tests {
                 "{stem}"
             );
             let published = (stem == g32).then(|| PublishedDrafter {
-                repo: "guardiangate1775/gemma-4-26B-A4B-it-assistant-4bit".to_string(),
+                repo: "scratchery/gemma-4-26B-A4B-it-assistant-4bit".to_string(),
                 target_hidden_size: 2816,
                 target_num_hidden_layers: 30,
             });

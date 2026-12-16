@@ -217,7 +217,7 @@ cargo build -p scratchy-target-metal-cli --features serve,model/qwen3.6-35b-a3b,
 # → Qwen3.6-35B-A3B plus its multi-token-prediction head; serving it drafts with the head
 cargo build -p scratchy-target-metal-cli --features serve,model/gemma-4-26b-a4b-it,quant/mlx
 # → Gemma 4 26B-A4B plus its assistant at MLX 4-bit g32 (`quant/mlx` selects mlx-affine-b4-g32);
-#   serving it drafts with guardiangate1775/gemma-4-26B-A4B-it-assistant-4bit
+#   serving it drafts with scratchery/gemma-4-26B-A4B-it-assistant-4bit
 cargo build -p scratchy-target-metal-cli --features serve,model/gemma-4-26b-a4b-it,spec/mtp,quant/mlx
 # → also the bf16 and QAT assistants; serving drafts with one when `--speculative-model` names it
 ```
@@ -241,7 +241,7 @@ cargo build -p scratchy-target-metal-cli --features serve,model/gemma-4-26b-a4b-
   repo each compiled variant of it is published as (`published_as`; a drafter
   checkpoint loads only into the variant of its own precision) — Gemma 4
   26B-A4B's assistant at MLX 4-bit g32,
-  `guardiangate1775/gemma-4-26B-A4B-it-assistant-4bit` (Google ships no
+  `scratchery/gemma-4-26B-A4B-it-assistant-4bit` (Google ships no
   Gemma 4 checkpoint that carries its drafter). Serving a checkpoint of that
   target's shape (`hidden_size` + `num_hidden_layers`) drafts with it when the
   repo resolves (downloading it on first use), else serves without drafting

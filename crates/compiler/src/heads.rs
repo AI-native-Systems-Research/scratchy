@@ -79,7 +79,7 @@ pub enum HeadDrafting {
 /// own), so the compiled drafter names the repo it loads from.
 #[derive(Clone, Copy, Debug)]
 pub struct PublishedDrafter {
-    /// The Hub repo it loads from (`guardiangate1775/gemma-4-26B-A4B-it-assistant-4bit`).
+    /// The Hub repo it loads from (`scratchery/gemma-4-26B-A4B-it-assistant-4bit`).
     pub repo: &'static str,
     /// The shape of the target config it compiled against.
     pub target: TargetShape,
@@ -195,7 +195,7 @@ mod tests {
             checkpoint_prefix: None,
             layers_path: None,
             published: &[PublishedDrafter {
-                repo: "guardiangate1775/gemma-4-26B-A4B-it-assistant-4bit",
+                repo: "scratchery/gemma-4-26B-A4B-it-assistant-4bit",
                 target: GEMMA_26B,
             }],
             drafts: 2,
@@ -204,7 +204,7 @@ mod tests {
         };
         assert_eq!(
             head.published_for(GEMMA_26B),
-            Some("guardiangate1775/gemma-4-26B-A4B-it-assistant-4bit")
+            Some("scratchery/gemma-4-26B-A4B-it-assistant-4bit")
         );
         let gemma_31b = TargetShape {
             hidden_size: 5376,

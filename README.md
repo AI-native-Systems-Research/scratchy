@@ -94,7 +94,7 @@ Note the convention for selecting models and quants:
   checkpoint carries a head (Qwen3.5/3.6 MoE) compiles it, and so does every
   selected model whose drafter is published as a model of its own (Gemma 4
   26B-A4B's assistant at MLX 4-bit g32, under `quant/mlx`, downloaded from
-  `guardiangate1775/gemma-4-26B-A4B-it-assistant-4bit`); serving the model
+  `scratchery/gemma-4-26B-A4B-it-assistant-4bit`); serving the model
   drafts with it (`--num-speculative-tokens 0` serves without). `spec/mtp`
   adds the other published drafters (the bf16 and QAT assistants, which draft
   when `--speculative-model` names them).
