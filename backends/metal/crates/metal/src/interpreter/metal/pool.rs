@@ -3466,18 +3466,13 @@ mod tests {
 
         // A selection: the variant a device-side selector names (2) of a host table, over the host's
         // placeholders in the middle of `input_ids`.
-        let cache = crate::specialized_pipeline_cache::SpecializedPipelineCache::new(
-            (*pool.device).clone(),
-            &[],
-        )
-        .expect("pipeline cache");
-        let select = crate::aot::baked_build(
-            &cache,
-            &crate::specialized_pipeline_cache::PipelineKey::new(
+        let select = crate::off_tape::OffTapePipeline::new(
+            &pool.device,
+            &crate::aot::baked_kernels(&[crate::specialized_pipeline_cache::PipelineKey::new(
                 "select_rows",
                 "select_rows",
                 Vec::new(),
-            ),
+            )])[0],
         )
         .expect("select_rows");
         let picked = pool

@@ -451,7 +451,7 @@ pub struct Deferral {
     /// Inputs that depend on how many drafts the step before it kept, picked on the device after
     /// the writes above ([`crate::select_rows`]), by `select`, the model's kernel for it.
     pub selections: Vec<crate::select_rows::Selection>,
-    pub select: Option<super::__re::ComputePipelineState>,
+    pub select: Option<crate::off_tape::OffTapePipeline<{ crate::kernel_bindings::SELECT_ROWS }>>,
     in_flight: std::sync::OnceLock<InFlight>,
 }
 

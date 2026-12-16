@@ -22,6 +22,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLSize};
 
+use crate::kernel_bindings::GRAMMAR_MASK;
 use crate::off_tape::OffTapePipeline;
 use crate::shader_cache::Device;
 use crate::stream::MetalStreamError;
@@ -34,9 +35,9 @@ pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub const GRAMMAR_MASK_TG_SIZE: usize = 256;
 
 pub struct GrammarMaskKernels {
-    pub mask: OffTapePipeline,
+    pub mask: OffTapePipeline<GRAMMAR_MASK>,
     /// Its bindings, bound again for each step it masks.
-    table: crate::mtl4_dispatch::StepTable<3>,
+    table: crate::mtl4_dispatch::StepTable<GRAMMAR_MASK>,
 }
 
 impl GrammarMaskKernels {
@@ -71,7 +72,7 @@ pub fn words_per_row(vocab: u32) -> u32 {
 pub fn encode_grammar_mask_into_mtl4(
     kernels: &mut GrammarMaskKernels,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    bindings: &[u64; 3],
+    bindings: &[u64; GRAMMAR_MASK],
     num_rows: u32,
 ) -> Result<(), MetalStreamError> {
     use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};

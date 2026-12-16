@@ -8,19 +8,17 @@
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLSize;
 
+use crate::kernel_bindings::MTP_CHAIN;
 use crate::off_tape::{OffTapeKernels, OffTapePipeline};
 use crate::shader_cache::Device;
 use crate::stream::MetalStreamError;
 
 pub struct MtpChainKernel {
-    pub pipeline: OffTapePipeline,
-    /// Its bindings, bound again for each pass.
-    table: crate::mtl4_dispatch::StepTable<MTP_CHAIN_BINDINGS>,
+    pub pipeline: OffTapePipeline<MTP_CHAIN>,
+    /// Its bindings — the pass's picks and hidden states, the target's tokens, and the chain
+    /// buffer's sections, consts and rope rows — bound again for each pass.
+    table: crate::mtl4_dispatch::StepTable<MTP_CHAIN>,
 }
-
-/// The chain kernel's bindings: the pass's picks and hidden states, the target's tokens, and the
-/// chain buffer's sections, consts and rope rows.
-pub const MTP_CHAIN_BINDINGS: usize = 17;
 
 impl MtpChainKernel {
     /// `None` for a model that is no multi-token-prediction head.
@@ -45,7 +43,7 @@ impl MtpChainKernel {
 pub fn encode_mtp_chain_into_mtl4(
     kernel: &mut MtpChainKernel,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    bindings: &[u64; MTP_CHAIN_BINDINGS],
+    bindings: &[u64; MTP_CHAIN],
     num_seqs: u32,
 ) {
     use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};

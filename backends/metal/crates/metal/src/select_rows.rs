@@ -9,12 +9,13 @@
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer as _, MTLSize};
 
+use crate::kernel_bindings::SELECT_ROWS;
 use crate::off_tape::{OffTapeKernels, OffTapePipeline};
 use crate::shader_cache::Device;
 use crate::stream::MetalStreamError;
 
 pub struct SelectRowsKernel {
-    pub pipeline: OffTapePipeline,
+    pub pipeline: OffTapePipeline<SELECT_ROWS>,
 }
 
 impl SelectRowsKernel {
@@ -105,18 +106,16 @@ impl SelectOp {
     }
 }
 
-/// The kernel's bindings: its ops, and the staged region their tables sit in.
-pub const SELECT_BINDINGS: usize = 2;
-
 /// The kernel's argument table ([`crate::mtl4_dispatch::StepTable`]): kept with the staging its
 /// region is in, one a staging slot, and bound again for each forward whose selections it runs.
-pub type SelectTable = crate::mtl4_dispatch::StepTable<SELECT_BINDINGS>;
+/// Its bindings: its ops, and the staged region their tables sit in.
+pub type SelectTable = crate::mtl4_dispatch::StepTable<SELECT_ROWS>;
 
 /// Encode the ops at `ops` (in the staged region at `region`) onto `encoder` through `table`,
 /// behind a barrier on the input writes before them; the forward's dispatches wait on them with
 /// the barrier after.
 pub fn encode_select_rows(
-    kernel: &crate::shader_cache::ComputePipelineState,
+    kernel: &OffTapePipeline<SELECT_ROWS>,
     table: &mut SelectTable,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
     (region, ops): (u64, u64),

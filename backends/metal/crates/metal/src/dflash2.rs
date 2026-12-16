@@ -6,6 +6,9 @@
 //! The model's own geometry (heads, head dim, window, convolution group, selector rank, block) is
 //! the drafter's `CanonicalParams`; these are the rest, each where Splash fixes it.
 
+use crate::kernel_bindings::{
+    DFLASH2_ACCEPT, DFLASH2_SAMPLE_DRAW, DFLASH2_SAMPLE_MASS, DFLASH2_SAMPLE_SEARCH,
+};
 use crate::tape::ids::BucketM;
 
 /// The splits a draft attention deals a lane's live ring tiles to (SPLASH_DRAFT_ATTENTION_SPLITS,
@@ -221,9 +224,9 @@ pub struct VerifyLane {
 /// from the position after them. Baked per drafter with its block and mask token
 /// ([`crate::off_tape`]).
 pub struct DraftAcceptKernel {
-    pipeline: crate::off_tape::OffTapePipeline,
+    pipeline: crate::off_tape::OffTapePipeline<DFLASH2_ACCEPT>,
     /// Its bindings ([`CycleLayout::accept`]), bound again each cycle.
-    table: crate::mtl4_dispatch::StepTable<ACCEPT_BINDINGS>,
+    table: crate::mtl4_dispatch::StepTable<DFLASH2_ACCEPT>,
 }
 
 /// Splash's target policy over a cycle's sampled verify rows (`dflash2_target_sampling.metal`):
@@ -231,14 +234,14 @@ pub struct DraftAcceptKernel {
 /// with its draft token's target probability, the last row's bonus. Baked per target with its
 /// logits and its drafter's block ([`crate::off_tape`]).
 pub struct TargetSamplingKernels {
-    mass: crate::off_tape::OffTapePipeline,
-    search: crate::off_tape::OffTapePipeline,
-    draw: crate::off_tape::OffTapePipeline,
+    mass: crate::off_tape::OffTapePipeline<DFLASH2_SAMPLE_MASS>,
+    search: crate::off_tape::OffTapePipeline<DFLASH2_SAMPLE_SEARCH>,
+    draw: crate::off_tape::OffTapePipeline<DFLASH2_SAMPLE_DRAW>,
     /// Each stage's bindings ([`CycleLayout::sampling`]), bound again each sampled cycle.
     tables: (
-        crate::mtl4_dispatch::StepTable<3>,
-        crate::mtl4_dispatch::StepTable<4>,
-        crate::mtl4_dispatch::StepTable<9>,
+        crate::mtl4_dispatch::StepTable<DFLASH2_SAMPLE_MASS>,
+        crate::mtl4_dispatch::StepTable<DFLASH2_SAMPLE_SEARCH>,
+        crate::mtl4_dispatch::StepTable<DFLASH2_SAMPLE_DRAW>,
     ),
 }
 
@@ -299,7 +302,7 @@ impl CycleLayout {
 
     /// The acceptance's bindings in a buffer at `base`, the target's tokens (one a sampled row) at
     /// `tokens`.
-    pub fn accept(self, base: u64, tokens: u64) -> [u64; ACCEPT_BINDINGS] {
+    pub fn accept(self, base: u64, tokens: u64) -> [u64; DFLASH2_ACCEPT] {
         [
             base + self.lanes,
             base + self.drafted,
@@ -341,16 +344,13 @@ impl CycleLayout {
     }
 }
 
-/// The acceptance kernel's bindings ([`CycleLayout::accept`]).
-pub const ACCEPT_BINDINGS: usize = 10;
-
 /// The target policy's bindings ([`CycleLayout::sampling`]): each stage's, as many as its kernel
 /// binds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamplingBindings {
-    pub mass: [u64; 3],
-    pub search: [u64; 4],
-    pub draw: [u64; 9],
+    pub mass: [u64; DFLASH2_SAMPLE_MASS],
+    pub search: [u64; DFLASH2_SAMPLE_SEARCH],
+    pub draw: [u64; DFLASH2_SAMPLE_DRAW],
 }
 
 /// A stage's argument table, as a kernel's constructor reports a failure.
@@ -364,7 +364,7 @@ fn table<const N: usize>(
 /// Encode `pipeline` over `groups` threadgroups of `threads` onto `encoder` behind a barrier on
 /// everything before it, reading `bindings` through `table`.
 fn encode_after<const N: usize>(
-    pipeline: &crate::off_tape::OffTapePipeline,
+    pipeline: &crate::off_tape::OffTapePipeline<N>,
     table: &mut crate::mtl4_dispatch::StepTable<N>,
     encoder: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
     bindings: &[u64; N],
@@ -406,7 +406,7 @@ impl DraftAcceptKernel {
     pub fn encode(
         &mut self,
         encoder: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-        bindings: &[u64; ACCEPT_BINDINGS],
+        bindings: &[u64; DFLASH2_ACCEPT],
         lanes: u32,
     ) {
         encode_after(&self.pipeline, &mut self.table, encoder, bindings, lanes, 1);

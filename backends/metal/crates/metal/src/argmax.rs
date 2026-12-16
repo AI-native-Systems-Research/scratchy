@@ -8,6 +8,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions, MTLSize};
 
+use crate::kernel_bindings::{ARGMAX, ARGMAX_DUAL_WRITE};
 use crate::mtl4_dispatch::StepTable;
 use crate::off_tape::{OffTapeKernels, OffTapePipeline};
 use crate::stream::MetalStreamError;
@@ -18,17 +19,17 @@ pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 pub const ARGMAX_DEFAULT_TG_SIZE: usize = 1024;
 
 pub struct ArgmaxKernels {
-    pub argmax: OffTapePipeline,
+    pub argmax: OffTapePipeline<ARGMAX>,
     /// Phase 6 dual-write variant: writes the argmax to BOTH the
     /// per-iter output buffer (host-visible draft target) AND a
     /// second buffer (the next K-step iter's `runtime.input_ids`).
     /// Encoded into the same MTL4 compute encoder as the forward; the
     /// next iter's embed kernel reads from `next_in` and Metal's
     /// intra-encoder write→read hazard tracking serializes them.
-    pub dual_write: OffTapePipeline,
+    pub dual_write: OffTapePipeline<ARGMAX_DUAL_WRITE>,
     /// Each kernel's bindings, bound again for each dispatch ([`StepTable`]).
-    argmax_table: StepTable<3>,
-    dual_write_table: StepTable<4>,
+    argmax_table: StepTable<ARGMAX>,
+    dual_write_table: StepTable<ARGMAX_DUAL_WRITE>,
 }
 
 impl ArgmaxKernels {
@@ -58,7 +59,7 @@ impl ArgmaxKernels {
 pub fn encode_argmax_into_mtl4(
     kernels: &mut ArgmaxKernels,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    bindings: &[u64; 3],
+    bindings: &[u64; ARGMAX],
     batch: u32,
 ) -> Result<(), MetalStreamError> {
     let groups = argmax_groups(encoder, batch, "argmax")?;
@@ -81,7 +82,7 @@ pub fn encode_argmax_into_mtl4(
 pub fn encode_argmax_dual_write_into_mtl4(
     kernels: &mut ArgmaxKernels,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    bindings: &[u64; 4],
+    bindings: &[u64; ARGMAX_DUAL_WRITE],
     batch: u32,
 ) -> Result<(), MetalStreamError> {
     let groups = argmax_groups(encoder, batch, "argmax_dual_write")?;

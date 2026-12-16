@@ -13,6 +13,7 @@ use objc2_metal::{
     MTLSize, MTLStages,
 };
 
+use crate::kernel_bindings::LOGPROBS_TOPK;
 use crate::mtl4_dispatch::{Buffer, Device};
 use crate::off_tape::{OffTapeKernels, OffTapePipeline};
 use crate::stream::MetalStreamError;
@@ -26,10 +27,10 @@ pub const SLOTS: usize = TOP + 1;
 pub const THREADS: usize = 1024;
 
 pub struct LogprobsKernels {
-    pipeline: OffTapePipeline,
+    pipeline: OffTapePipeline<LOGPROBS_TOPK>,
     row_bytes: u64,
     /// Its bindings ([`LogprobsLayout::addresses`]), bound again for each pass.
-    table: crate::mtl4_dispatch::StepTable<7>,
+    table: crate::mtl4_dispatch::StepTable<LOGPROBS_TOPK>,
 }
 
 impl LogprobsKernels {
@@ -130,7 +131,7 @@ impl LogprobsLayout {
 
     /// The argument table's addresses in `buffer` at `base`, with the logits rows and the tokens
     /// emitted from them (one a row): the kernel's bindings 0-6.
-    pub fn addresses(&self, base: u64, logits: u64, tokens: u64) -> [u64; 7] {
+    pub fn addresses(&self, base: u64, logits: u64, tokens: u64) -> [u64; LOGPROBS_TOPK] {
         [
             logits,
             base + self.rows,
@@ -208,7 +209,7 @@ pub struct Scored {
 pub fn encode(
     kernels: &mut LogprobsKernels,
     encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    addresses: &[u64; 7],
+    addresses: &[u64; LOGPROBS_TOPK],
     entries: usize,
 ) {
     if entries == 0 {

@@ -13,14 +13,15 @@
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLSize;
 
+use crate::kernel_bindings::CHAIN_ADVANCE;
 use crate::off_tape::{OffTapeKernels, OffTapePipeline};
 use crate::shader_cache::Device;
 use crate::stream::MetalStreamError;
 
 pub struct ChainAdvanceKernel {
-    pub pipeline: OffTapePipeline,
+    pub pipeline: OffTapePipeline<CHAIN_ADVANCE>,
     /// Its bindings, bound again for each dispatch.
-    table: crate::mtl4_dispatch::StepTable<6>,
+    table: crate::mtl4_dispatch::StepTable<CHAIN_ADVANCE>,
 }
 
 impl ChainAdvanceKernel {
@@ -50,7 +51,7 @@ impl ChainAdvanceKernel {
 pub fn encode_chain_advance_into_mtl4(
     kernel: &mut ChainAdvanceKernel,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    bindings: &[u64; 6],
+    bindings: &[u64; CHAIN_ADVANCE],
     num_reqs: u32,
 ) -> Result<(), MetalStreamError> {
     use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};

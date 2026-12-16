@@ -319,9 +319,13 @@ pub fn dispatch_threadgroups(
 /// `setArgumentTable`: "Metal takes a snapshot of the resources in the argument table when you make
 /// dispatch or execute calls"), so binding it again never reaches a dispatch already encoded, in
 /// this command buffer or one still running (`one_table_rebound_between_dispatches_feeds_each_its_own`
-/// in `tests/select_rows_test.rs` holds Metal to it). `N` is the kernel's binding count: the
-/// addresses a layout hands it are an array of exactly that many, so a table can be neither
-/// undersized nor left with a stale binding.
+/// in `tests/select_rows_test.rs` holds Metal to it). `N` is the binding count of the kernel it
+/// dispatches — one past the highest `[[buffer(i)]]` slot its `.metal` signature declares, which
+/// `build.rs` reads into [`crate::kernel_bindings`] — and [`Self::dispatch`] takes only a pipeline
+/// of that count ([`OffTapePipeline<N>`](crate::off_tape::OffTapePipeline), typed by its owner
+/// with its kernel's generated count) and exactly `N` addresses: the table, the pipeline and the
+/// addresses share the one `N` the source declares, so a kernel that gains a slot fails the build
+/// at every dispatch of it, and every dispatch rebinds every slot.
 ///
 /// A table has one owner, and binds only through `&mut` ([`Self::dispatch`] binds, sets and
 /// dispatches in one call): no two encoders can bind it at once, nor one bind between another's
@@ -342,7 +346,7 @@ impl<const N: usize> StepTable<N> {
     pub fn dispatch(
         &mut self,
         encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-        pipeline: &Pipeline,
+        pipeline: &crate::off_tape::OffTapePipeline<N>,
         addresses: &[u64; N],
         groups: MTLSize,
         threads: MTLSize,

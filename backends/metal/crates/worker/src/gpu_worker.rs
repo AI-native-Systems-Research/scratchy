@@ -246,11 +246,7 @@ pub struct MetalWorker {
         std::collections::HashMap<RequestId, Vec<scratchy_core_common::LogprobsOutput>>,
     /// A multi-token-prediction head drafting over a prefix of its target's vocabulary: the rest
     /// of the target's lm_head, for the steps that draft over all of it ([`vocab_suffix_draft`]).
-    draft_vocab_suffix: Option<
-        scratchy_target_metal::vocab_suffix::SuffixDraft<
-            scratchy_target_metal::off_tape::OffTapePipeline,
-        >,
-    >,
+    draft_vocab_suffix: Option<scratchy_target_metal::vocab_suffix::SuffixDraft>,
     /// The passes of a multi-token-prediction head (a `draft_model` that reads the target's
     /// hidden states), run at the end of a step the engine planned drafts for.
     mtp_drafter: Option<::scratchy_serving_engine::spec_decode::MtpDrafter>,
@@ -3980,10 +3976,7 @@ impl MetalWorker {
         let sampler = pending_sampler.as_ref();
         #[cfg(feature = "sampler-telemetry")]
         let sampler_telem = sampler.and_then(|p| p.telemetry_output());
-        let sampler_kernels_addr = self
-            .sampler_kernels
-            .as_ref()
-            .map(|k| k as *const scratchy_target_metal::sampling::SamplerKernels as usize);
+        let sampler_kernels = self.sampler_kernels.as_mut();
         let (head_cell, head_onto_cell) = (&head, &head_onto);
         // A grammar mask overwrites the logits in place: the step's logprobs score the raw rows,
         // set aside before it.
@@ -4060,13 +4053,8 @@ impl MetalWorker {
                 // Fused sampler: encode cast → [penalties] → sample onto THIS
                 // encoder, after argmax, reading the (grammar-masked) logits;
                 // each sampled token overwrites its row's argmax.
-                if let Some(ps) = sampler
-                    && let Some(addr) = sampler_kernels_addr
-                {
-                    let kernels_ref = unsafe {
-                        &*(addr as *const scratchy_target_metal::sampling::SamplerKernels)
-                    };
-                    ps.encode_into(enc, logits_addr, &argmax_out_for_closure, kernels_ref);
+                if let (Some(ps), Some(kernels)) = (sampler, sampler_kernels) {
+                    ps.encode_into(enc, logits_addr, &argmax_out_for_closure, kernels);
                 }
                 // The step's logprobs, of the tokens the sampler left.
                 if let Some(pass) = logprobs.as_mut() {
@@ -4518,12 +4506,7 @@ fn vocab_suffix_draft(
         scratchy_target_metal::tape::lowered::BakedKernel,
         &'static [scratchy_target_metal::tape::lowered::BakedKernel],
     >,
-) -> Result<
-    scratchy_target_metal::vocab_suffix::SuffixDraft<
-        scratchy_target_metal::off_tape::OffTapePipeline,
-    >,
-    String,
-> {
+) -> Result<scratchy_target_metal::vocab_suffix::SuffixDraft, String> {
     use scratchy_target_metal::off_tape::OffTapePipeline;
     use scratchy_target_metal::vocab_suffix::{LmHead, LmHeadPart, SuffixDraft};
     type Placed = GpuTensor<scratchy_target_metal::MetalHome>;
@@ -4579,9 +4562,9 @@ fn vocab_suffix_draft(
         biases: part(biases),
     };
     let device: &scratchy_target_metal::mtl4_dispatch::Device = &gpu_device.device;
-    let pipeline = |k| OffTapePipeline::new(device, k).map_err(|e| format!("{e:?}"));
+    let fail = |e| format!("{e:?}");
     let qmv = (kernels.qmv.get(codes_read).iter())
-        .map(pipeline)
+        .map(|k| OffTapePipeline::new(device, k).map_err(fail))
         .collect::<Result<Vec<_>, String>>()?;
     let residency = allocator.residency();
     let logits = residency.pin(scratchy_target_metal::mtl4_dispatch::shared_zeroed(
@@ -4594,7 +4577,7 @@ fn vocab_suffix_draft(
         suffix,
         lm_head,
         qmv,
-        pipeline(&kernels.argmax)?,
+        OffTapePipeline::new(device, &kernels.argmax).map_err(fail)?,
         logits,
     )
 }
@@ -4620,11 +4603,7 @@ struct HeadPassesEncoder<'a> {
     sliding: StepTables,
     argmax_kernels: &'a mut scratchy_target_metal::argmax::ArgmaxKernels,
     /// The rest of the vocabulary, for a step whose reply lies past the head's draft prefix.
-    suffix: Option<
-        &'a mut scratchy_target_metal::vocab_suffix::SuffixDraft<
-            scratchy_target_metal::off_tape::OffTapePipeline,
-        >,
-    >,
+    suffix: Option<&'a mut scratchy_target_metal::vocab_suffix::SuffixDraft>,
     chain_kernel: Option<&'a mut scratchy_target_metal::mtp_chain::MtpChainKernel>,
     /// The buffer the chain's [`ChainLayout`] lays out; `None` without a chain.
     buffer: Option<Arc<ChainBuffer>>,
@@ -8240,7 +8219,7 @@ impl Worker for MetalWorker {
                 head_passes.as_ref(),
                 &req_ids_in_order,
             )?;
-            let select = (self.select_rows_kernel.as_ref()).map(|k| (*k.pipeline).clone());
+            let select = (self.select_rows_kernel.as_ref()).map(|k| k.pipeline.clone());
             let (deferral, _) = (self.deferral.as_mut()).ok_or_else(|| {
                 ExecutorError::WorkerExecution("a step behind another is not deferred".into())
             })?;

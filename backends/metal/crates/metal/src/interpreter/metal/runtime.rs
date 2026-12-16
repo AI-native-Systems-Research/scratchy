@@ -352,7 +352,7 @@ pub(super) enum InputWrite {
     Select {
         ops_at: usize,
         count: usize,
-        pipeline: super::__re::ComputePipelineState,
+        pipeline: crate::off_tape::OffTapePipeline<{ crate::kernel_bindings::SELECT_ROWS }>,
     },
 }
 

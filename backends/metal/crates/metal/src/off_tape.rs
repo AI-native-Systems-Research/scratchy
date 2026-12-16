@@ -336,13 +336,16 @@ impl OffTapeKernels {
     }
 }
 
-/// A baked kernel's pipeline, held with the library it was built from.
-pub struct OffTapePipeline {
+/// A baked kernel's pipeline, held with the library it was built from, of a kernel whose
+/// signature declares `N` binding slots ([`crate::kernel_bindings`]): it is dispatched only
+/// through a [`StepTable<N>`](crate::mtl4_dispatch::StepTable) bound with `N` addresses.
+#[derive(Clone, Debug)]
+pub struct OffTapePipeline<const N: usize> {
     pipeline: ComputePipelineState,
     _library: Library,
 }
 
-impl OffTapePipeline {
+impl<const N: usize> OffTapePipeline<N> {
     pub fn new(device: &Device, kernel: &BakedKernel) -> Result<Self, MetalStreamError> {
         let name = format!("{}.{}", kernel.library, kernel.function);
         let fail =
@@ -363,7 +366,7 @@ impl OffTapePipeline {
     }
 }
 
-impl std::ops::Deref for OffTapePipeline {
+impl<const N: usize> std::ops::Deref for OffTapePipeline<N> {
     type Target = ComputePipelineState;
     fn deref(&self) -> &ComputePipelineState {
         &self.pipeline

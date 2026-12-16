@@ -10,12 +10,12 @@
 
 use half::bf16;
 use objc2_metal::{MTLBuffer as _, MTLSize};
-use scratchy_target_metal::aot::baked_build;
+use scratchy_target_metal::aot::{baked_build, baked_kernels};
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::mtl4_dispatch::{
-    Buffer, Mtl4DispatchBatch, read_slice, shared_slice, shared_zeroed,
+    Buffer, Device, Mtl4DispatchBatch, read_slice, shared_slice, shared_zeroed,
 };
-use scratchy_target_metal::off_tape::VocabSuffix;
+use scratchy_target_metal::off_tape::{OffTapePipeline, VocabSuffix};
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
@@ -87,6 +87,11 @@ fn qmv_key(n: u32, m: u32, codes: CodesLayout) -> (PipelineKey, QmvKernel) {
     (PipelineKey::new("quantized_qmv", name, constants), kernel)
 }
 
+/// `key`'s kernel, baked, as a pipeline of `N` binding slots.
+fn off_tape<const N: usize>(device: &Device, key: &PipelineKey) -> OffTapePipeline<N> {
+    OffTapePipeline::new(device, &baked_kernels(std::slice::from_ref(key))[0]).expect("pipeline")
+}
+
 #[test]
 fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
     let Some(di) = detect_device() else {
@@ -132,8 +137,8 @@ fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
             CodesLayout::Planes { .. } => unreachable!("a vocabulary suffix never reads planes"),
         };
         let codes = shared_slice(&device, &stored);
-        let qmv_pipelines: Vec<Box<_>> = (keys.qmv.get(codes_read).iter())
-            .map(|k| Box::new(build(k)))
+        let qmv_pipelines: Vec<_> = (keys.qmv.get(codes_read).iter())
+            .map(|k| off_tape(&device, k))
             .collect();
         for m in 1..=VERIFY_ROWS {
             let qmv = |batch: &mut Mtl4DispatchBatch, n: u32, y: &Buffer| {
@@ -192,7 +197,7 @@ fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
                 suffix,
                 lm_head,
                 qmv_pipelines.clone(),
-                Box::new(build(&keys.argmax)),
+                off_tape(&device, &keys.argmax),
                 logits,
             )
             .expect("suffix draft");
