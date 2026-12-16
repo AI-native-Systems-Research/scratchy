@@ -207,12 +207,11 @@ impl SourceManifest {
                     return Ok(quote!(#pat => Some(#r::CosSin(self.#base.get()?.cos_sin_cache)),));
                 }
                 K::Embedding => quote!(Embedding),
-                K::AffineQuantEmbedding => quote!(AffineQuantEmbedding),
                 K::RmsNorm => quote!(RmsNorm),
                 K::LayerNorm => quote!(LayerNorm),
                 K::Linear => quote!(Linear),
-                // A quantized linear binds by role, through its storage's struct.
-                K::AffineLinear => {
+                // A quantized weight binds by role, through its storage's struct.
+                K::AffineLinear | K::AffineQuantEmbedding => {
                     return Ok(quote!(#pat => Some(#r::Stored(&#device)),));
                 }
                 K::FusedMoe => quote!(FusedMoe),

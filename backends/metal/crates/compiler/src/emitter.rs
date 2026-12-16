@@ -119,12 +119,11 @@ impl TargetEmitter for Metal {
             ) -> ::anyhow::Result<Weights> {
                 // Bring the relocated `load*` extension traits into scope so
                 // the path-syntax `Linear::load_dense(...)`,
-                // `RmsNorm::load(...)`, `Embedding::load(...)`,
-                // `AffineQuantEmbedding::load(...)`, … calls the body
+                // `RmsNorm::load(...)`, `Embedding::load(...)`, … calls the body
                 // emits below resolve.
                 use crate::__gpu::layers::{
                     LinearOps as _, EmbeddingOps as _, RmsNormOps as _, LayerNormOps as _,
-                    GatedDeltaNetOps as _, MetalAffineEmbedOps as _,
+                    GatedDeltaNetOps as _,
                 };
                 use crate::__gpu::layers_moe::{
                     FusedMoEOps as _, SharedFusedMoEOps as _, DeepSeekV2MoEOps as _,

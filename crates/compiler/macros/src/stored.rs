@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A quantized linear's generated storage: the struct `#[forward]` emits for each storage a
-//! model's linears are held at, and the load of one from its checkpoint tensors.
+//! A quantized weight's generated storage: the struct `#[forward]` emits for each storage a
+//! model's quantized weights (its linears, its embedding table) are held at, and the load of one
+//! from its checkpoint tensors.
 //!
 //! Both are read off the [`Storage`] alone: a field per role it states (its codes, scale,
 //! offset, stored activation scale), each taken at the checkpoint suffix and element the storage
@@ -13,7 +14,7 @@ use crate::quantization::{
     Act, ActScale, Axis, Blocked, Extent, Number, Offset, ScaleElem, Storage,
 };
 
-/// Where a stored linear's tensors come from.
+/// Where a stored weight's tensors come from.
 #[derive(Clone)]
 pub enum StoredSource {
     /// The checkpoint.
@@ -22,27 +23,28 @@ pub enum StoredSource {
     Tied(Ident),
 }
 
-/// A stored linear's tensors in the checkpoint.
+/// A stored weight's tensors in the checkpoint.
 #[derive(Clone)]
 pub struct Checkpoint {
     /// Its prefixes: one, or the parts a weights manifest packs it from, whose rows it holds in
     /// order.
     pub prefixes: Vec<String>,
-    /// Its rows (`N`, or a per-head stack's `H·N`) and its inner dim `K`.
+    /// Its rows (`N`, a per-head stack's `H·N`, a table's vocab) and its inner dim `K` (a
+    /// table's hidden).
     pub rows: u32,
     pub k: u32,
     /// Whether the arch's weights manifest declares the linear's own bias.
     pub bias: bool,
 }
 
-/// The load of a linear held at its storage.
+/// The load of a weight held at its storage.
 #[derive(Clone)]
 pub struct StoredLoad {
     pub storage: Storage,
     pub source: StoredSource,
 }
 
-/// The struct holding a linear at `storage`, with its bias or without.
+/// The struct holding a weight at `storage`, with a linear's bias or without.
 pub fn ident(storage: &Storage, bias: bool) -> Ident {
     let mut name =
         scratchy_forward_compiler_frontend::typed_emit::marker(&storage.name.replace('-', "_"));
@@ -137,7 +139,7 @@ fn roles(storage: &Storage, bias: bool) -> Vec<Role> {
 /// Every `Role` variant, each with the field holding it when the struct has one.
 const ROLE_VARIANTS: [&str; 5] = ["Codes", "Scale", "Offset", "ActScale", "Bias"];
 
-/// The struct of a linear at `storage`: a `GpuTensor` per role, its `Stored` roles, its declared
+/// The struct of a weight at `storage`: a `GpuTensor` per role, its `Stored` roles, its declared
 /// extents `[K, N]` read off its codes, and, for codes of an unsigned width in groups along a
 /// row, the codes a quantized handle states.
 pub fn struct_def(storage: &Storage, bias: bool) -> TokenStream {
@@ -191,7 +193,8 @@ pub fn struct_def(storage: &Storage, bias: bool) -> TokenStream {
             }
         }
 
-        /// A linear's declared shape is `[in, out]`: its codes' rows are its outputs.
+        /// A weight's declared shape is `[in, out]` (a table's `[hidden, vocab]`): its codes'
+        /// rows are its outputs.
         impl ::scratchy_tensors::typed::Extents<2> for #name {
             fn extents(&self) -> [usize; 2] {
                 [self.codes.dim(1) * #word / #elem, self.codes.dim(0)]
@@ -214,7 +217,7 @@ fn blocks(extent: Extent, axis: Axis, of: u32, storage: &Storage, role: &str) ->
     }
 }
 
-/// Element count of `role` for a linear of `load.rows` outputs over `load.k` inputs.
+/// Element count of `role` for a weight of `load.rows` rows over `load.k` inputs.
 fn numel(role: &Role, storage: &Storage, load: &Checkpoint) -> u32 {
     let name = role.field.to_string();
     match (role.block, name.as_str()) {
@@ -268,22 +271,13 @@ pub fn load_expr(load: &StoredLoad, parts: &[TokenStream]) -> TokenStream {
     let storage = &load.storage;
     let checkpoint = match &load.source {
         StoredSource::Checkpoint(c) => c,
+        // The head reads its table's own tensors, role for role: a field of the same storage.
         StoredSource::Tied(embed) => {
             let name = ident(storage, false);
-            let take = |r: &Role| {
-                let f = &r.field;
-                match f.to_string().as_str() {
-                    "codes" => quote!(#f: #embed.weight),
-                    "scale" => quote!(#f: #embed.scales),
-                    "offset" => quote!(#f: #embed.affine_biases),
-                    other => panic!(
-                        "storage `{}`: a tied head shares its embedding's codes, scale and \
-                         offset, and holds no {other} of its own",
-                        storage.name
-                    ),
-                }
-            };
-            let fields = roles(storage, false).iter().map(take).collect::<Vec<_>>();
+            let fields = roles(storage, false).into_iter().map(|r| {
+                let f = r.field;
+                quote!(#f: #embed.#f)
+            });
             return quote!(::anyhow::Ok(__stored::#name { #(#fields,)* }));
         }
     };
@@ -320,7 +314,7 @@ pub fn load_expr(load: &StoredLoad, parts: &[TokenStream]) -> TokenStream {
     quote!(::anyhow::Ok(__stored::#name { #(#fields,)* }))
 }
 
-/// `__stored`: each storage struct a model's linears use, once, and each stored field's alias
+/// `__stored`: each storage struct a model's quantized weights use, once, and each stored field's alias
 /// of its struct (`aliases`: the field's marker, the struct's storage and bias).
 pub fn module(aliases: &[(Ident, Storage, bool)]) -> TokenStream {
     let structs: std::collections::BTreeMap<String, TokenStream> = (aliases.iter())
@@ -332,7 +326,7 @@ pub fn module(aliases: &[(Ident, Storage, bool)]) -> TokenStream {
         quote!(pub type #alias = #name;)
     });
     quote! {
-        /// The storages the model's quantized linears are held at, a struct each, and each such
+        /// The storages the model's quantized weights are held at, a struct each, and each such
         /// field's.
         pub mod __stored {
             #(#structs)*

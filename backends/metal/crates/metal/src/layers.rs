@@ -17,10 +17,6 @@ use crate::weights_metal::MetalWeightsExt;
 
 // Neutral layer types + the shared neutral load free fns.
 pub use scratchy_layers::layers::*;
-// Quant layer types the metal macro arm names.
-pub use scratchy_quantizations::layers_quant::AffineQuantEmbedding;
-// Metal quant load Ops (the macro imports these from `crate::__gpu::layers::…`).
-pub use crate::layers_quant::{MetalAffineEmbedOps, MetalEmbeddingOps};
 
 /// Metal dense-load surface for [`Linear`]. Neutral loads delegate to the
 /// shared `scratchy_layers::layers` fns; `load_dense_concat_packed` uses the

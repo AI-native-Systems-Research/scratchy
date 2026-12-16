@@ -997,13 +997,12 @@ pub enum Binding {
 #[derive(Clone, Copy)]
 pub enum SourceRef<'w> {
     Embedding(&'w scratchy_layers::Embedding),
-    /// MLX-affine int4 quantized embedding.
-    AffineQuantEmbedding(&'w scratchy_quantizations::AffineQuantEmbedding),
     RmsNorm(&'w scratchy_layers::RmsNorm),
     /// Torch-style LayerNorm with bias (vision towers).
     LayerNorm(&'w scratchy_layers::LayerNorm),
     Linear(&'w scratchy_layers::Linear),
-    /// A quantized linear, held at its storage: its tensors by role.
+    /// A quantized weight (a linear, an embedding table), held at its storage: its tensors by
+    /// role.
     Stored(&'w dyn scratchy_tensors::stored::Stored),
     /// A RoPE table's packed cos/sin cache (layer-independent).
     CosSin(scratchy_tensors::tensor::GpuTensor),
@@ -1032,13 +1031,12 @@ pub enum SourceRef<'w> {
 /// The `which` tensors of a `kind` family that are MLX-affine packed codes — what a kernel
 /// reads as written or offset-8 ([`crate::tape::kernel_constants::AffineCodes`]). The one
 /// statement of which tensors of a family carry codes: [`SourceRef::is_affine_codes`] routes
-/// every family's arm through it, a stored linear's codes being its storage's
+/// every family's arm through it, a stored weight's codes being its storage's
 /// ([`scratchy_tensors::stored::Stored::packed_codes`]).
 pub fn codes_tensor(kind: &scratchy_subtile::handoff::WeightKind, which: WeightTensor) -> bool {
     use WeightTensor as T;
     use scratchy_subtile::handoff::WeightKind as K;
     match kind {
-        K::AffineQuantEmbedding => which == T::Weight,
         K::FusedMoe | K::SharedFusedMoe | K::GemmaSwitchGlu | K::GptOssMoe => matches!(
             which,
             T::MoeExpertGateW
@@ -1059,7 +1057,6 @@ impl SourceRef<'_> {
         use scratchy_subtile::handoff::WeightKind as K;
         match self {
             Self::Stored(s) => which == WeightTensor::Weight && s.packed_codes(),
-            Self::AffineQuantEmbedding(_) => codes_tensor(&K::AffineQuantEmbedding, which),
             Self::FusedMoe(_) => codes_tensor(&K::FusedMoe, which),
             Self::SharedFusedMoe(_) => codes_tensor(&K::SharedFusedMoe, which),
             Self::GemmaSwitchGlu(_) => codes_tensor(&K::GemmaSwitchGlu, which),
@@ -1089,9 +1086,6 @@ impl SourceRef<'_> {
         };
         match (self, which) {
             (Self::Embedding(e), T::Weight) => Some(e.weight),
-            (Self::AffineQuantEmbedding(e), T::Weight) => Some(e.weight),
-            (Self::AffineQuantEmbedding(e), T::AffineScales) => Some(e.scales),
-            (Self::AffineQuantEmbedding(e), T::AffineBiases) => Some(e.affine_biases),
             (Self::RmsNorm(n), T::Weight) => Some(n.weight),
             (Self::LayerNorm(n), T::Weight) => Some(n.weight),
             (Self::LayerNorm(n), T::Bias) => n.bias,

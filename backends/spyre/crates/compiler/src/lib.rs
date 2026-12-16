@@ -106,7 +106,6 @@ impl TargetEmitter for Spyre {
                     LinearOps as _, EmbeddingOps as _, RmsNormOps as _, LayerNormOps as _,
                     GatedDeltaNetOps as _,
                 };
-                use crate::__gpu::layers_quant::AffineQuantEmbeddingOps as _;
                 use crate::__gpu::layers_moe::{
                     DeepSeekV2MoEOps as _, DeepSeekV2Fp8BlockMoEOps as _,
                     FusedMoEOps as _, SharedFusedMoEOps as _,
