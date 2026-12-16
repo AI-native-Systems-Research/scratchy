@@ -158,29 +158,24 @@ pub trait CanonicalParams {
     /// happen to be equal because each Q head is `hidden_size /
     /// num_heads`. On Qwen3 (and any GQA / different head_dim
     /// arch) they differ: e.g. Qwen3-30B-A3B has hidden=2048,
-    /// num_q=32, head_dim=128 → Q_SIZE=4096. A target
-    /// previously baked `W::Q_SIZE` as `AFFINE_EMBED_HIDDEN_SIZE`
-    /// and `RMSNORM_HIDDEN_SIZE`, which broke Qwen3 silently. The
+    /// num_q=32, head_dim=128 → Q_SIZE=4096, so a kernel sized by
+    /// the residual stream reads this, never `Q_SIZE`. The
     /// macro emits this const from `model.bounds["hidden_size"]`.
     /// Default value is invalid (0) so unset arches surface as
     /// compile-time-detectable bad values rather than silent
     /// corruption.
     const HIDDEN_SIZE: usize = model_facts::raw::hidden_size(Self::FACTS);
 
-    /// On-disk storage dtype for `*.scales` / `*.biases` tensors on
-    /// mlx-affine-b4 checkpoints. The affine quant kernels
-    /// (`affine_qmv`, `affine_qmm_t`, `affine_qvm`, `affine_gather_qmv`,
-    /// `affine_embed`) read these as `T_scale` and cast to `T_act` in-
-    /// register. MLX templates `T_scale ∈ {half, bfloat16_t}` natively
-    /// (`mlx/.../quantized.h INSTANTIATE_QUANTIZED_FUNCTIONS`);
-    /// a target's kernels mirror that surface, picking the right symbol
-    /// based on this const.
+    /// On-disk dtype of a packed weight's scale and offset tensors (a
+    /// storage whose scale's element is the checkpoint's). A target's
+    /// packed-code kernels read them at this dtype (`T_scale`) and cast
+    /// to the activation's in-register, picking their symbol by it.
     ///
-    /// `mlx-community` convention varies by arch family (probed across
+    /// The exporter's convention varies by arch family (probed across
     /// the cached HF snapshots): Llama-3.x / Qwen2.5 / SmolLM → F16,
     /// Qwen3 family → BF16. Default `F16` matches the
     /// majority-of-checkpoints convention; per-arch macro overrides
     /// flip it to BF16 (Qwen3 family). Sourced from the manifest's
-    /// `scale_dtype` field on the matched `mlx-affine-*` preset.
+    /// `scale_dtype` field.
     const SCALE_DTYPE: ScaleDtype = Self::FACTS.scale_dtype();
 }

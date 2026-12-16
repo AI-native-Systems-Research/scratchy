@@ -47,7 +47,7 @@ pub enum BundleTensor {
     /// form — the LOADER decides the representation, the target reads what the
     /// bundle's kind says it holds).
     ExpertGateW,
-    /// Experts: the gate projection's per-channel fp8 scale (`[E, out, 1]` stacked).
+    /// Experts: the gate projection's per-channel scale (`[E, out, 1]` stacked).
     ExpertGateS,
     ExpertUpW,
     ExpertUpS,
@@ -60,7 +60,7 @@ pub enum BundleTensor {
 /// target that loads each bundle tensor as a weight of its own reads them by. Gemma 4's router
 /// (`router.proj.weight`, `router.scale`, `router.per_expert_scale`) and its fused experts
 /// (`experts.gate_up_proj`, the gate's rows then the up's per expert, and `experts.down_proj`). An
-/// affine bank's scales have no row: a dense checkpoint ships none.
+/// packed bank's scales have no row: a dense checkpoint ships none.
 pub const BUNDLE_TENSOR_LEAVES: &[(BundleTensor, &str)] = &[
     (BundleTensor::RouterGate, "proj.weight"),
     (BundleTensor::RouterScale, "scale"),
@@ -71,8 +71,8 @@ pub const BUNDLE_TENSOR_LEAVES: &[(BundleTensor, &str)] = &[
 ];
 
 /// Each expert tensor's leaf in a checkpoint that stores every expert apart (the compressed-tensors
-/// fp8 ones: Qwen3.6's `mlp.experts`, Gemma 4's `experts`), after the bank's prefix and the
-/// expert's index: `<bank>.{e}.<leaf>`. A per-channel fp8 projection is its e4m3 `weight` and its
+/// e4m3 ones: Qwen3.6's `mlp.experts`, Gemma 4's `experts`), after the bank's prefix and the
+/// expert's index: `<bank>.{e}.<leaf>`. A projection scaled per channel is its e4m3 `weight` and its
 /// `weight_scale` (`[out, 1]`).
 pub const PER_EXPERT_TENSOR_LEAVES: &[(BundleTensor, &str)] = &[
     (BundleTensor::ExpertGateW, "gate_proj.weight"),
@@ -245,10 +245,10 @@ pub enum SourceBinding {
         id: u32,
         index: Option<UnrollIndex>,
     },
-    /// The per-CHANNEL fp8 `weight_scale` sibling of a [`SourceBinding::Weight`]: SAME `(id, index)` as
-    /// the fp8 weight, but the worker loads it from `{prefix}.weight_scale` (vs `.weight`). It is the
-    /// 3rd input of an arity-3 fp8 W8A8 [`crate::subtile_ir::SubOp::MatmulTile`]
-    /// (`[act, weight_fp8, weight_scale]`). Shape `[1, n]` (n = output channels), byte-identical
+    /// The per-CHANNEL `weight_scale` sibling of a [`SourceBinding::Weight`]: SAME `(id, index)` as
+    /// the weight, but the worker loads it from `{prefix}.weight_scale` (vs `.weight`). It is the
+    /// 3rd input of an arity-3 [`crate::subtile_ir::SubOp::MatmulTile`], whose weight's scale is its
+    /// own operand (`[act, weight, weight_scale]`). Shape `[1, n]` (n = output channels), byte-identical
     /// to the on-disk `[n, 1]` per-output-channel scale.
     WeightScale {
         id: u32,

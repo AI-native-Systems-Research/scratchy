@@ -2089,7 +2089,7 @@ mod tests {
     };
     use crate::handoff::{Expansion, ExpansionId};
     use crate::kv_codec::expand_kv_codec;
-    use crate::lower::test_schemes::{FP8, FP8_ROW};
+    use crate::lower::test_schemes::{E4M3_PER_CHANNEL, E4M3_PER_CHANNEL_ROW};
     use crate::lower::{ArchOp, GemmWeight, InputRef, LoweringInput, OpDesc};
     use crate::subtile_ir::{
         AttnMask, EwKind, GainConvention, RopeFormTag, RowScale, SourceShape, ValidatedGraph,
@@ -2378,7 +2378,7 @@ mod tests {
         counted: &[],
         sweeps: &[&[FoldPattern::SiblingMatmuls {
             matmul: SubOpKind::MatmulTile,
-            weights: &[Row::DENSE, FP8_ROW],
+            weights: &[Row::DENSE, E4M3_PER_CHANNEL_ROW],
             max: 3,
             bands: &[
                 ColsBand {
@@ -2453,20 +2453,21 @@ mod tests {
         assert_eq!(f.role(s[8]), StepRole::Kept);
     }
 
-    /// A sibling group's members share their weights' scheme: two fp8 matmuls off one norm group
+    /// A sibling group's members share their weights' scheme: two e4m3 matmuls off one norm group
     /// together, each binding its own scale, and two dense ones apart from them, never one group
     /// of both.
     #[test]
     fn sibling_matmuls_group_only_with_their_own_weights() {
-        let fp8 = |inputs| {
-            let weight = GemmWeight::mint(FP8, 256, 64).expect("a per-channel fp8 weight");
+        let e4m3 = |inputs| {
+            let weight =
+                GemmWeight::mint(E4M3_PER_CHANNEL, 256, 64).expect("a per-channel e4m3 weight");
             op(SubOp::MatmulTile { n: 256, weight }, 1, inputs)
         };
         let ops = vec![
             norm(vec![Ext(0), Ext(1)]),
-            fp8(vec![Op(0), Ext(2), Ext(3)]),
+            e4m3(vec![Op(0), Ext(2), Ext(3)]),
             gemm(256, vec![Op(0), Ext(4)]),
-            fp8(vec![Op(0), Ext(5), Ext(6)]),
+            e4m3(vec![Op(0), Ext(5), Ext(6)]),
             gemm(256, vec![Op(0), Ext(7)]),
             op(ADD, 1, vec![Op(1), Op(2)]),
             op(ADD, 1, vec![Op(5), Op(3)]),
@@ -2593,7 +2594,8 @@ mod tests {
         let (router, bundle) = (RouterBundle::SharedFused, ExpertBundle::SharedFused);
         let matmul = |proj, m, inputs| {
             let weight =
-                ExpertWeight::mint(crate::lower::test_schemes::affine(4, 64), 64, 64).unwrap();
+                ExpertWeight::mint(crate::lower::test_schemes::uint_grouped(4, 64), 64, 64)
+                    .unwrap();
             let n = 32;
             op(
                 SubOp::ExpertMatmul {
@@ -2675,7 +2677,8 @@ mod tests {
             let (experts, k) = (NumExperts::new(nz(experts)), TopK::new(nz(top_k)));
             let matmul = |proj, n, inputs| {
                 let weight =
-                    ExpertWeight::mint(crate::lower::test_schemes::affine(4, 64), 64, 64).unwrap();
+                    ExpertWeight::mint(crate::lower::test_schemes::uint_grouped(4, 64), 64, 64)
+                        .unwrap();
                 let m = SubOp::ExpertMatmul {
                     proj,
                     n,
@@ -3064,7 +3067,8 @@ mod tests {
         let matmul = |proj, n, inputs| {
             let k = TopK::new(std::num::NonZeroU32::new(2).expect("two experts"));
             let weight =
-                ExpertWeight::mint(crate::lower::test_schemes::affine(4, 64), 64, 64).unwrap();
+                ExpertWeight::mint(crate::lower::test_schemes::uint_grouped(4, 64), 64, 64)
+                    .unwrap();
             let bundle = ExpertBundle::SwitchGlu;
             op(
                 SubOp::ExpertMatmul {
@@ -3137,7 +3141,8 @@ mod tests {
         let k = TopK::new(std::num::NonZeroU32::new(2).expect("two experts"));
         let matmul = |proj, n, inputs| {
             let (weight, bundle) = (
-                ExpertWeight::mint(crate::lower::test_schemes::affine(4, 64), 64, 64).unwrap(),
+                ExpertWeight::mint(crate::lower::test_schemes::uint_grouped(4, 64), 64, 64)
+                    .unwrap(),
                 ExpertBundle::SharedFused,
             );
             op(

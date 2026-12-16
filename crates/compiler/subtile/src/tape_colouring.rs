@@ -1178,7 +1178,8 @@ mod tests {
             TopK::new(nz(2)),
             ExpertBundle::Fused,
         );
-        let weight = ExpertWeight::mint(crate::lower::test_schemes::affine(4, 64), 64, 64).unwrap();
+        let weight =
+            ExpertWeight::mint(crate::lower::test_schemes::uint_grouped(4, 64), 64, 64).unwrap();
         let proj = ExpertProj::Gate;
         let router = RouterBundle::Fused;
         let (sort, combine) = (
