@@ -137,7 +137,6 @@ mod green_gate {
         let mut device = GpuDevice::new(device_arc.clone(), Arc::new(allocator.clone()));
 
         let mut gw = GpuWeights::from_dir(SNAPSHOT, allocator).expect("GpuWeights::from_dir");
-        gw.set_target_dtype(DType::BF16);
         // Conv2d patch-embed weight ships 4D channels-LAST `[1152,14,14,3]`
         // (mlx layout); permute channels first then flatten → `[1152, 588]`
         // in (c,h,w) element order, pairing with the channels-first packing.

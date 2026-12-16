@@ -324,7 +324,6 @@ mod imp {
         // The gate reads the logits on the host: the pool keeps its terminal slot shared.
         device.terminal_reads = scratchy_target_metal::interpreter::metal::TerminalReads::Host;
         let mut gw = GpuWeights::from_dir(&ckpt, allocator.clone()).expect("GpuWeights::from_dir");
-        gw.set_target_dtype(DType::BF16);
         let model =
             match try_load(&mut gw, (), &arch_hint, 1, 0, max_model_len, hf).expect("try_load") {
                 ArchLoad::Loaded(m) => m,
@@ -682,7 +681,6 @@ mod imp {
         device.terminal_reads = scratchy_target_metal::interpreter::metal::TerminalReads::Host;
         let mut weights = GpuWeights::from_dir(dir.join("checkpoint"), allocator.clone())
             .expect("GpuWeights::from_dir");
-        weights.set_target_dtype(DType::BF16);
         let model = match try_load_mm(&mut weights, (), arch_hint, 1, 0, max_model_len, hf)
             .expect("try_load_mm")
         {

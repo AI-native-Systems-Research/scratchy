@@ -230,7 +230,6 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
     // `run_step` reads each step's logits on the host, so the terminal slots stay shared.
     gpu.terminal_reads = TerminalReads::Host;
     let mut weights = GpuWeights::from_dir(&dir, allocator).expect("GpuWeights::from_dir");
-    weights.set_target_dtype(DType::BF16);
 
     let hf = HfModelConfig::from_dir(&dir).expect("config.json");
     let arch = hf.architectures.first().cloned().unwrap_or_default();

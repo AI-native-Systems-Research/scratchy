@@ -134,7 +134,6 @@ fn qwen3_py_carrier_parity() {
     let allocator = MetalAllocator::new((*device_arc).clone());
     let mut device = GpuDevice::new(device_arc.clone(), Arc::new(allocator.clone()));
     let mut gw = GpuWeights::from_dir(SNAPSHOT, allocator.clone()).expect("GpuWeights::from_dir");
-    gw.set_target_dtype(DType::BF16);
     // max_model_len small: rope cache only needs to cover our positions.
     let w = scratchy_target_metal_models::qwen3::qwen3_0_6b::load(&mut gw, (), n_tokens, 0)
         .expect("load (qwen3-0.6b)");

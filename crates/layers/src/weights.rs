@@ -298,9 +298,6 @@ fn load_shard_into_map(path: &Path) -> Result<(HashMap<String, CpuTensorRef>, Ar
 pub struct GpuWeights<A: DeviceAllocator> {
     /// Per-tensor CPU references, keyed by tensor name.
     tensors: HashMap<String, CpuTensorRef>,
-    /// Target dtype for floating-point weights. When set, F32 weights are cast
-    /// to this dtype on CPU before H2D copy.
-    target_dtype: Option<DType>,
     /// Reusable host scratch for casting a tensor before upload.
     /// Grows as needed, never shrinks.
     cast_scratch: Vec<u8>,
@@ -393,7 +390,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     pub fn empty(allocator: A) -> Self {
         Self {
             tensors: HashMap::new(),
-            target_dtype: None,
             cast_scratch: Vec::new(),
             allocator,
             _mmaps: Vec::new(),
@@ -428,7 +424,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         let path = path.as_ref();
         let mut gw = Self {
             tensors: HashMap::new(),
-            target_dtype: None,
             cast_scratch: Vec::new(),
             allocator,
             _mmaps: Vec::new(),
@@ -473,7 +468,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             // Single shard — no need for threading.
             let mut gw = Self {
                 tensors: HashMap::new(),
-                target_dtype: None,
                 cast_scratch: Vec::new(),
                 allocator,
                 _mmaps: Vec::new(),
@@ -549,7 +543,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
 
         Ok(Self {
             tensors,
-            target_dtype: None,
             cast_scratch: Vec::new(),
             allocator,
             _mmaps: mmaps,
@@ -569,26 +562,10 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         Ok(())
     }
 
-    /// Ensure the pinned cast buffer has at least `needed` bytes.
-    /// Grows by freeing + reallocating (pinned memory can't realloc).
-    /// If target_dtype is set and the weight needs casting, cast on CPU into
-    /// the reusable host scratch buffer. Returns (data_ptr, size_bytes,
+    /// `cpu_ref` as `target`: a float (F32, BF16, F16) cast to it on the CPU, into the reusable
+    /// host scratch buffer, or anything else as stored. Returns (data_ptr, size_bytes,
     /// effective_dtype).
-    ///
-    /// Only floating-point weights (F32, BF16, F16) are cast. Integer dtypes
-    /// (I32, U32, I64) are left untouched — they're used for indices/metadata.
-    fn maybe_cast_cpu(&mut self, cpu_ref: &CpuTensorRef) -> (*const u8, usize, DType) {
-        self.cast_cpu(cpu_ref, self.target_dtype)
-    }
-
-    /// [`Self::maybe_cast_cpu`], to `to`: a float cast to it on the CPU, into the reusable host
-    /// scratch buffer, or anything else as stored.
-    fn cast_cpu(&mut self, cpu_ref: &CpuTensorRef, to: Option<DType>) -> (*const u8, usize, DType) {
-        let target = match to {
-            Some(t) => t,
-            None => return (cpu_ref.data().as_ptr(), cpu_ref.size_bytes, cpu_ref.dtype),
-        };
-
+    fn cast_cpu(&mut self, cpu_ref: &CpuTensorRef, target: DType) -> (*const u8, usize, DType) {
         // Only cast floating-point types.
         let is_float = matches!(cpu_ref.dtype, DType::F32 | DType::F16 | DType::BF16);
         if !is_float || cpu_ref.dtype == target {
@@ -724,16 +701,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         (dst as *const u8, cast_size, target)
     }
 
-    /// Set the target dtype for floating-point weight casting.
-    ///
-    /// When set, floating-point weights (F32, F16, BF16) are cast to the target
-    /// dtype on CPU before H2D copy. Integer weights are never cast.
-    /// This matches Python vLLM where model parameters are initialized with
-    /// `torch_dtype` and PyTorch auto-casts during weight loading.
-    pub fn set_target_dtype(&mut self, dtype: DType) {
-        self.target_dtype = Some(dtype);
-    }
-
     // ---- Accessors for backend extension traits ------------------------------
     // GpuWeights itself is backend-neutral; the backend upload methods live in
     // extension traits in the target crates and reach the
@@ -813,13 +780,13 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             .tensors
             .remove(name)
             .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-        let (data, size_bytes, dtype) = self.cast_cpu(&cpu_ref, Some(to));
+        let (data, size_bytes, dtype) = self.cast_cpu(&cpu_ref, to);
         let placed = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes)? };
         Ok(unsafe { GpuTensor::placed(placed, &cpu_ref.shape, dtype) })
     }
 
     /// The tensor `name` removed from the store and copied to the device exactly as it is
-    /// stored on disk (no `target_dtype` cast).
+    /// stored on disk.
     ///
     /// Used by a stored weight's stated and `checkpoint`-element roles
     /// ([`crate::stored::take`]), e.g. MLX-affine `*.scales` / `*.biases`: those ship F16
@@ -964,25 +931,11 @@ fn widened_f32(cpu_ref: &CpuTensorRef) -> Result<Vec<f32>> {
 }
 
 impl<A: DeviceAllocator> GpuWeights<A> {
-    /// Get the shape and effective dtype of a tensor without loading it to GPU.
-    ///
-    /// If `target_dtype` is set and the tensor is a floating-point type, the
-    /// returned dtype reflects the cast target (matching what `take`/`take_into`
-    /// will produce). This ensures callers compute correct byte sizes for
-    /// pre-allocated buffers.
+    /// The shape and dtype a tensor is stored at, without loading it to the device.
     pub fn tensor_info(&self, name: &str) -> Option<(&[usize], DType)> {
-        self.tensors.get(name).map(|r| {
-            let effective_dtype = match self.target_dtype {
-                Some(target)
-                    if matches!(r.dtype, DType::F32 | DType::F16 | DType::BF16)
-                        && r.dtype != target =>
-                {
-                    target
-                }
-                _ => r.dtype,
-            };
-            (r.shape.as_slice(), effective_dtype)
-        })
+        self.tensors
+            .get(name)
+            .map(|r| (r.shape.as_slice(), r.dtype))
     }
 
     /// Rewrite a safetensors entry's shape in place. Element count
@@ -1216,22 +1169,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             _ => return None,
         };
         Some(v)
-    }
-
-    /// Get a tensor by name (copies to GPU). For read-only access.
-    ///
-    /// WARNING: The returned GPU tensor is leaked — caller must arrange cleanup.
-    /// Prefer the `crate::stored` takes, which transfer ownership.
-    pub fn get(&mut self, name: &str) -> Option<GpuTensor<A::Home>> {
-        // Remove temporarily to satisfy borrow checker, then re-insert.
-        let cpu_ref = self.tensors.remove(name)?;
-        let (data, size_bytes, dtype) = self.maybe_cast_cpu(&cpu_ref);
-        let placed = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes).ok()? };
-
-        let shape = cpu_ref.shape.clone();
-        self.tensors.insert(name.to_string(), cpu_ref);
-
-        Some(unsafe { GpuTensor::placed(placed, &shape, dtype) })
     }
 
     /// Check if a tensor exists.
@@ -1681,7 +1618,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             Hold::To(to) if cpu_ref.dtype == to => Part::Stored(cpu_ref),
             Hold::To(to) => Part::Cast(f32_as(&widened_f32(&cpu_ref)?, to)?, to),
             Hold::Cast(to) => {
-                let (ptr, bytes, dtype) = self.cast_cpu(&cpu_ref, Some(to));
+                let (ptr, bytes, dtype) = self.cast_cpu(&cpu_ref, to);
                 match std::ptr::eq(ptr, cpu_ref.data().as_ptr()) {
                     true => Part::Stored(cpu_ref),
                     // SAFETY: a cast's bytes are the cast scratch's, which the next take
