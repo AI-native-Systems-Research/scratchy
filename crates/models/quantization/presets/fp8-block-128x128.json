@@ -8,6 +8,7 @@
     ]
   },
   "scheme": {
+    "experts": "per_expert",
     "default": {
       "storage": "fp8-block-128x128-dynamic"
     },

@@ -74,30 +74,10 @@ pub fn gemma_router_scale(l: &scratchy_layers::layers_moe::GemmaRouterLayer) -> 
     l.scale
 }
 
-/// The SwitchGLU experts' gate-projection codes, stacked `[E, out, in]`.
-pub fn switch_glu_gate_w(l: &scratchy_layers::layers_moe::SwitchGluExpertsLayer) -> GpuTensor {
-    l.expert_gate_w
-}
-
-/// The SwitchGLU experts' gate-projection per-channel scale, stacked `[E, out, 1]`.
-pub fn switch_glu_gate_s(l: &scratchy_layers::layers_moe::SwitchGluExpertsLayer) -> GpuTensor {
-    l.expert_gate_scales
-}
-
-pub fn switch_glu_up_w(l: &scratchy_layers::layers_moe::SwitchGluExpertsLayer) -> GpuTensor {
-    l.expert_up_w
-}
-
-pub fn switch_glu_up_s(l: &scratchy_layers::layers_moe::SwitchGluExpertsLayer) -> GpuTensor {
-    l.expert_up_scales
-}
-
-pub fn switch_glu_down_w(l: &scratchy_layers::layers_moe::SwitchGluExpertsLayer) -> GpuTensor {
-    l.expert_down_w
-}
-
-pub fn switch_glu_down_s(l: &scratchy_layers::layers_moe::SwitchGluExpertsLayer) -> GpuTensor {
-    l.expert_down_scales
+/// An expert bank's tensor, every expert's `[E, N, W]`, as the expert-major rows `[E·N, W]` a
+/// bank is staged as.
+pub fn bank_rows(t: GpuTensor) -> GpuTensor {
+    t.reshape(&[t.dim(0) * t.dim(1), t.dim(2)])
 }
 
 // ── WHAT THE BAKE PLACED ────────────────────────────────────────────────────

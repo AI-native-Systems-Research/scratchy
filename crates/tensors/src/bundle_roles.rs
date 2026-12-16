@@ -145,6 +145,14 @@ pub const fn const_leaf(role: BundleRole) -> &'static str {
 /// The infix each expert's own copy of a projection sits under: `{prefix}.experts.{e}.{proj}`.
 pub const PER_EXPERT_INFIX: &str = "experts";
 
+/// Where Gemma 4's experts sit: `(mlx_lm's, every other checkpoint's)`. mlx_lm re-homes the bank
+/// at `experts.switch_glu`, pre-stacked; HF's and llm-compressor's keep it at `experts`.
+pub const SWITCH_GLU_HOME: (&str, &str) = ("experts.switch_glu", "experts");
+
+/// The leaves of Gemma 4's HF checkpoint's fused experts: the gate's rows then the up's per
+/// expert, and the down's.
+pub const SWITCH_GLU_FUSED_LEAVES: (&str, &str) = ("gate_up_proj", "down_proj");
+
 /// The leaf of a shared expert's gate and up projections fused into one (`[2·I, in]`), which a
 /// checkpoint may hold in place of [`BundleRole::SharedGate`] and [`BundleRole::SharedUp`].
 pub const SHARED_GATE_UP_FUSED: &str = "shared_expert.gate_up_proj";
@@ -237,6 +245,38 @@ impl ExpertNaming {
             Self::SwitchGlu => None,
             Self::GptOss => Some("experts"),
             Self::Mixtral | Self::Qwen | Self::Ungated => Some("switch_mlp"),
+        }
+    }
+
+    /// The stem each expert's own copy of a projection sits under (`{stem}.{e}.<leaf>`), from the
+    /// bundle's prefix: Gemma 4's experts are its prefix's parent (`…experts`, which mlx_lm
+    /// re-homes at `…experts.switch_glu`), every other bank's its prefix's
+    /// [`PER_EXPERT_INFIX`] child. `None` for a prefix not of its naming.
+    pub fn expert_stem(self, prefix: &str) -> Option<String> {
+        match self {
+            Self::SwitchGlu => {
+                let (mlx, home) = SWITCH_GLU_HOME;
+                let parent = prefix.strip_suffix(mlx)?;
+                Some(format!("{parent}{home}"))
+            }
+            _ => Some(format!("{prefix}.{PER_EXPERT_INFIX}")),
+        }
+    }
+
+    /// How a dense checkpoint fuses the bank's projections, under [`Self::expert_stem`]: each
+    /// tensor's leaf and the projections whose rows it holds, per expert, in order (Gemma 4's HF
+    /// `gate_up_proj` `[E, 2·I, H]` and `down_proj`). Empty where a dense checkpoint holds each
+    /// expert's own.
+    pub const fn fused(self) -> &'static [(&'static str, &'static [BundleRole])] {
+        match self {
+            Self::SwitchGlu => &[
+                (
+                    SWITCH_GLU_FUSED_LEAVES.0,
+                    &[BundleRole::Gate, BundleRole::Up],
+                ),
+                (SWITCH_GLU_FUSED_LEAVES.1, &[BundleRole::Down]),
+            ],
+            Self::Mixtral | Self::Qwen | Self::Ungated | Self::GptOss => &[],
         }
     }
 }

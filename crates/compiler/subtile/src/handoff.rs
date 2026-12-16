@@ -16,6 +16,7 @@
 //! `(WeightKind, String)` and the macro crate mints the `Ident`.
 
 use crate::lower::LoweringInput;
+use scratchy_tensors::bundle_roles::{SWITCH_GLU_FUSED_LEAVES, SWITCH_GLU_HOME};
 use std::collections::BTreeMap;
 
 pub use scratchy_tensors::compiler_ids::{UnrollIndex, WeightId};
@@ -64,9 +65,9 @@ pub const BUNDLE_TENSOR_LEAVES: &[(BundleTensor, &str)] = &[
     (BundleTensor::RouterGate, "proj.weight"),
     (BundleTensor::RouterScale, "scale"),
     (BundleTensor::RouterPerExpertScale, "per_expert_scale"),
-    (BundleTensor::ExpertGateW, "gate_up_proj"),
-    (BundleTensor::ExpertUpW, "gate_up_proj"),
-    (BundleTensor::ExpertDownW, "down_proj"),
+    (BundleTensor::ExpertGateW, SWITCH_GLU_FUSED_LEAVES.0),
+    (BundleTensor::ExpertUpW, SWITCH_GLU_FUSED_LEAVES.0),
+    (BundleTensor::ExpertDownW, SWITCH_GLU_FUSED_LEAVES.1),
 ];
 
 /// Each expert tensor's leaf in a checkpoint that stores every expert apart (the compressed-tensors
@@ -87,7 +88,7 @@ pub const PER_EXPERT_TENSOR_LEAVES: &[(BundleTensor, &str)] = &[
 /// checkpoint keeps the experts at `experts`. Read only by the bundle-tensor names of the
 /// target-emitter handoff ([`TargetModelInput::bundle_tensor_names`]), never by a weight's own
 /// prefix, which every target's loader reads as it is.
-pub const BUNDLE_PREFIX_REWRITES: &[(&str, &str)] = &[("experts.switch_glu", "experts")];
+pub const BUNDLE_PREFIX_REWRITES: &[(&str, &str)] = &[SWITCH_GLU_HOME];
 
 impl BundleTensor {
     /// The tensor's registry name — for dumps and the manifest, so no consumer keeps a
@@ -134,7 +135,8 @@ pub enum WeightKind {
     SharedFusedMoe,
     /// Gemma-4 router bundle (`RouterBundle::Gemma`): a `&GemmaRouterLayer`.
     GemmaRouter,
-    /// Gemma-4 SwitchGLU experts bundle (`ExpertBundle::SwitchGlu`): a `&SwitchGluExpertsLayer`.
+    /// Gemma-4 SwitchGLU experts bundle (`ExpertBundle::SwitchGlu`): its banks at their storage,
+    /// the struct `#[forward]` generates (`__stored`).
     GemmaSwitchGlu,
     /// gpt-oss's whole MoE bundle (`RouterBundle::GptOss` /
     /// `ExpertBundle::GptOss`): the biased router, the SwiGLU-OAI
@@ -591,8 +593,11 @@ impl WeightKind {
             Self::RmsNorm => "&crate::__gpu::layers::RmsNorm",
             Self::Embedding => "&crate::__gpu::layers::Embedding",
             Self::Linear => "&crate::__gpu::layers::Linear",
-            // A quantized weight's type is the struct its storage generates (`__stored`).
-            Self::AffineLinear | Self::Fp8 | Self::AffineQuantEmbedding => return None,
+            // A quantized weight's type is the struct its storage generates (`__stored`), an
+            // expert bundle's the struct of its banks at theirs.
+            Self::AffineLinear | Self::Fp8 | Self::AffineQuantEmbedding | Self::GemmaSwitchGlu => {
+                return None;
+            }
             Self::LayerNorm => "&crate::__gpu::layers::LayerNorm",
             Self::DeepSeekMoe => "&crate::__gpu::layers_moe::DeepSeekV2MoELayer",
             Self::DeepSeekMoeFp8 => "&crate::__gpu::layers_moe::DeepSeekV2Fp8BlockMoELayer",
@@ -600,7 +605,6 @@ impl WeightKind {
             Self::FusedMoe => "&crate::__gpu::layers_moe::FusedMoELayer",
             Self::SharedFusedMoe => "&crate::__gpu::layers_moe::SharedFusedMoELayer",
             Self::GemmaRouter => "&crate::__gpu::layers_moe::GemmaRouterLayer",
-            Self::GemmaSwitchGlu => "&crate::__gpu::layers_moe::SwitchGluExpertsLayer",
             Self::GptOssMoe => "&crate::__gpu::layers_moe::GptOssMoELayer",
             // NOTE: no leading `&` — this one is passed by value.
             Self::CosSin => "crate::__gpu::tensor::GpuTensor",

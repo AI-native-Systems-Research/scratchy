@@ -214,10 +214,13 @@ impl SourceManifest {
                 K::AffineLinear | K::AffineQuantEmbedding => {
                     return Ok(quote!(#pat => Some(#r::Stored(&#device)),));
                 }
+                // An expert bundle binds by projection and role, through its banks' structs.
+                K::GemmaSwitchGlu => {
+                    return Ok(quote!(#pat => Some(#r::Bundle(&#device)),));
+                }
                 K::FusedMoe => quote!(FusedMoe),
                 K::SharedFusedMoe => quote!(SharedFusedMoe),
                 K::GemmaRouter => quote!(GemmaRouter),
-                K::GemmaSwitchGlu => quote!(GemmaSwitchGlu),
                 K::GatedDeltaNet => quote!(GatedDeltaNet),
                 // The layered sinks accessor borrows; the SourceRef
                 // carries the `Copy` GpuTensor handle by value (same

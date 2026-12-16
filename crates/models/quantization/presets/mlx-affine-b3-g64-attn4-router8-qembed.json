@@ -4,6 +4,7 @@
     "group_size": 64
   },
   "scheme": {
+    "experts": "stacked",
     "default": {
       "storage": "mlx-affine",
       "bits": 3,
