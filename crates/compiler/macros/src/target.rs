@@ -185,12 +185,6 @@ pub trait TargetEmitter: Sync {
         false
     }
 
-    /// Whether a concatenated weight (a fused QKV or gate/up) loads packed, in one allocation
-    /// from the concatenated host rows, rather than through the streamed, shardable load.
-    fn loads_concat_packed(&self) -> bool {
-        false
-    }
-
     /// A model's weights struct, for a target that derives it itself; `None` takes the shared
     /// emission.
     fn weights_struct(&self, cx: &StructCx<'_>) -> Option<WeightsStruct> {

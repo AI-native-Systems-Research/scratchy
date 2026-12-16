@@ -186,15 +186,25 @@ fn fused_field_name(
     up: WeightId,
     index: Option<UnrollIndex>,
 ) -> syn::Ident {
-    let base = format!(
-        "{}__fused__{}",
-        families.base(gate.0, index),
-        families.base(up.0, index)
-    );
+    let base = fused_base(families, gate, up, index);
     match index {
         Some(i) => quote::format_ident!("{}_{}", base, i.0),
         None => quote::format_ident!("{}", base),
     }
+}
+
+/// The family of a gate/up pair packed into one weight: `{gate}__fused__{up}`.
+fn fused_base(
+    families: &Families,
+    gate: WeightId,
+    up: WeightId,
+    index: Option<UnrollIndex>,
+) -> String {
+    format!(
+        "{}__fused__{}",
+        families.base(gate.0, index),
+        families.base(up.0, index)
+    )
 }
 
 /// The gate/up pair a `Mul` closes, when the op is the tail of an MLP
@@ -458,7 +468,7 @@ pub fn from_tape(
                     ));
                 };
                 let name = fused_field_name(families, id, up_id, index);
-                let owned = field_type(&kind, &name.to_string())?;
+                let owned = field_type(&kind, &fused_base(families, id, up_id, index))?;
                 kind_of_field.insert(name.to_string(), kind.clone());
                 by_field
                     .entry(name.to_string())
@@ -854,10 +864,7 @@ mod tests {
             },
         )
         .expect("derives");
-        assert_eq!(
-            ty_of(&tw, "w").as_deref(),
-            Some("crate::__gpu::layers::Linear")
-        );
+        assert_eq!(ty_of(&tw, "w").as_deref(), Some("__stored::W"));
     }
 
     /// The emitted Rust type of accessor `name`, spaces stripped.

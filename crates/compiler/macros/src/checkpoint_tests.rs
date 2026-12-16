@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use crate::classified::{Expr, OpKind, Program, Stmt, WeightId};
 use crate::config::ModelParams;
 use crate::dim::{Dim, Shape};
-use crate::weights_manifest::{ManifestEntryKind, WeightsManifest};
+use crate::weights_manifest::WeightsManifest;
 
 /// A checkpoint's tensors' shapes by name.
 type Header = BTreeMap<String, Vec<u64>>;
@@ -252,7 +252,6 @@ fn names_of(c: &Checked, id: WeightId) -> Vec<String> {
         return vec![name.clone()];
     }
     let naming = c.program.weight_naming();
-    let raw = c.manifest.kind(c.program.weights.path(id)) == ManifestEntryKind::RawLinear;
     let respell = |name: String| -> String {
         // A head's tensors sit under its `checkpoint_prefix` in its target's checkpoint.
         let name = match &c.model.checkpoint_prefix {
@@ -270,7 +269,7 @@ fn names_of(c: &Checked, id: WeightId) -> Vec<String> {
         .flat_map(|ix| {
             let index = ix.map(scratchy_tensors::compiler_ids::UnrollIndex);
             let prefix = crate::codegen::safetensors_prefix(naming, &c.model.arch, id, index);
-            match raw || path.ends_with("bias") {
+            match path.ends_with("bias") {
                 true => vec![respell(prefix)],
                 false => vec![respell(format!("{prefix}.weight")), respell(prefix)],
             }
@@ -290,9 +289,8 @@ fn oriented(c: &Checked, id: WeightId, stored: &[u64]) -> Vec<u64> {
             *d = d.div_ceil(8) * 8;
         }
     }
-    let raw = c.manifest.kind(c.program.weights.path(id)) == ManifestEntryKind::RawLinear;
     match s.as_slice() {
-        [rows, cols] if tables(&c.program).contains(&id) || raw => vec![*rows, *cols],
+        [rows, cols] if tables(&c.program).contains(&id) => vec![*rows, *cols],
         [out, inp] => vec![*inp, *out],
         [heads, out, inp] if declared_rank(c, id) == Some(3) => vec![*heads, *inp, *out],
         [out, rest @ ..] if !rest.is_empty() => vec![rest.iter().product(), *out],

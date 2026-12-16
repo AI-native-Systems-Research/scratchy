@@ -204,12 +204,10 @@ impl SourceManifest {
                 K::CosSin => {
                     return Ok(quote!(#pat => Some(#r::CosSin(self.#base.get()?.cos_sin_cache)),));
                 }
-                K::Embedding => quote!(Embedding),
                 K::RmsNorm => quote!(RmsNorm),
                 K::LayerNorm => quote!(LayerNorm),
-                K::Linear => quote!(Linear),
-                // A quantized weight binds by role, through its storage's struct.
-                K::AffineLinear | K::AffineQuantEmbedding => {
+                // A linear or an embedding table binds by role, through its storage's struct.
+                K::Linear | K::Embedding | K::AffineLinear | K::AffineQuantEmbedding => {
                     return Ok(quote!(#pat => Some(#r::Stored(&#device)),));
                 }
                 // A bundle binds by its roles, through the struct of each at its storage.

@@ -9,9 +9,9 @@
 //! the emitted module contains both:
 //!
 //! - `pub struct Weights { … }` — one field per unique `WeightAccessor`
-//!   across every picked Impl in every workload tape_index. Fused
-//!   accessors' fields are packed `Linear`s produced by
-//!   streaming concat at load time.
+//!   across every picked Impl in every workload tape_index. A fused
+//!   accessor's field is one linear packed from its sources' rows at
+//!   load time.
 //! - `impl Weights { pub fn load(gw, stream) -> Result<Self> }` —
 //!   reads safetensors via `GpuWeights` and produces the packed
 //!   struct.
@@ -204,8 +204,6 @@ fn translate_digit_suffix(seg: &str) -> String {
 /// How the `Weights::load` method constructs a field from safetensors.
 #[derive(Clone)]
 enum FieldLoad {
-    /// `Embedding::load(gw, prefix)`.
-    Embedding(String),
     /// `RmsNorm::load(gw, prefix, eps)`. `eps` is baked in from the
     /// model config (`rms_norm_eps`).
     RmsNorm(String, f32),
@@ -218,29 +216,13 @@ enum FieldLoad {
     /// norm.weight}`. `prefix` is the `linear_attn` prefix for the layer.
     /// Used by `GatedDeltaNetImpl` (Qwen3.5 / Qwen3-Next linear layers).
     GatedDeltaNet(String),
-    /// `Linear::load_dense(gw, prefix)`.
-    LinearDense(String),
-    /// `Linear::load_dense_concat(gw, &[prefix0, prefix1, ...], stream)`.
-    LinearConcat(Vec<String>),
-    /// `Linear::load_raw(gw, key)` — reads `<key>` verbatim
-    /// (no `.weight` / `.bias` suffix). Used for `nn.Parameter` weights
-    /// (e.g. Gemma3 MM projector's `mm_input_projection_weight`) declared
-    /// in the per-arch manifest with `kind: "raw_linear"`. Single-source
-    /// only; fused-concat raw-linear isn't a real PyTorch shape and would
-    /// be a manifest authoring error.
-    RawLinear(String),
     /// A plain dense GpuTensor read verbatim via `gw.take` (the on-disk key is `<prefix>` itself —
-    /// an `nn.Parameter`, like [`Self::RawLinear`]): gpt-oss's per-layer attention sinks, a
+    /// an `nn.Parameter`): gpt-oss's per-layer attention sinks, a
     /// DFlash2 drafter's per-layer convolution base kernels and its selector's codebooks. Never
     /// quantized, so [`affine_tensors_of`] lists no row for it.
     RawTensor(String),
-    /// The model has `tie_word_embeddings: true`: `lm_head` shares
-    /// its weight with `embed_tokens`. No safetensors read — build
-    /// a `Linear::new(embed.weight, None)` from the already-loaded
-    /// dense embedding field whose name is carried here.
-    LinearTiedToEmbedding { embed_ident: syn::Ident },
-    /// A quantized linear, held at its storage: the generated `__stored` struct of its roles,
-    /// each taken at the suffix and element its storage states.
+    /// A linear or an embedding table, held at its storage: the generated `__stored` struct of
+    /// its roles, each taken at the suffix and element its storage states.
     Stored(Box<crate::stored::StoredLoad>),
     /// A weight bundle, each of its roles held at its storage (`__stored`).
     Bundle(crate::stored::BundleLoad),
@@ -416,11 +398,11 @@ fn ties_to_embedding(model: &ModelParams, accessor: &WeightAccessor, prefixes: &
                 .is_some_and(|p| p.ends_with('.')))
 }
 
-/// The load of a weight the tape reads quantized ([`WeightKind::AffineLinear`],
-/// [`WeightKind::Fp8`], [`WeightKind::AffineQuantEmbedding`]), held at its storage: a tied head
-/// as its embedding's own struct, a manifest-packed weight's parts' rows in order, or its one
-/// source. Its storage is its source weight's; its rows and inner dim (`K`, which the load checks
-/// each tensor's extent against) and whether it carries a bias are the arch's weights manifest's.
+/// The load of a linear or an embedding table, held at its storage: a tied head as its
+/// embedding's own struct, else its sources' rows in order (each source's own, or the parts a
+/// weights manifest packs it from). Its storage is its source weight's, `schemes.json`'s `dense`
+/// where no scheme quantizes it; its rows and inner dim (`K`, which the load checks each tensor's
+/// extent against) and whether it carries a bias are the arch's weights manifest's.
 fn stored_load(
     accessor: &WeightAccessor,
     prefixes: Vec<String>,
@@ -430,37 +412,35 @@ fn stored_load(
     manifest: &crate::weights_manifest::WeightsManifest,
 ) -> FieldLoad {
     use crate::stored::{Checkpoint, StoredLoad, StoredSource};
-    let [prefix] = &prefixes[..] else {
-        panic!(
-            "{}",
-            storage_requirement_error(
-                model,
-                accessor,
-                "one source weight",
-                &format!(
-                    "{} fused sources: a quantized weight loads one source",
-                    prefixes.len()
-                ),
-            )
-        );
-    };
     let (wid, index) = accessor.source_weights[0];
     let tied = ties_to_embedding(model, accessor, &prefixes);
     // Resolved at the source weight's unrolled layer index — MLX mixed/dynamic quant (OptiQ)
     // varies bits per numbered layer. A tied head is its table's, which is no layer's.
     let at = if tied { None } else { index };
-    let storage = crate::quantization::storage_for_weight(program, fuf, wid, at, model)
-        .unwrap_or_else(|| {
-            panic!(
-                "{}",
-                storage_requirement_error(
-                    model,
-                    accessor,
-                    "quantized storage",
-                    "a dense weight, which the tape reads quantized",
-                )
+    let storage = crate::quantization::storage_for_weight(program, fuf, wid, at, model);
+    let dense = matches!(accessor.kind, WeightKind::Linear | WeightKind::Embedding);
+    let storage = match (storage, dense) {
+        (None, true) => crate::quantization::Storage::dense(),
+        (Some(storage), false) => storage,
+        (None, false) => panic!(
+            "{}",
+            storage_requirement_error(
+                model,
+                accessor,
+                "quantized storage",
+                "a dense weight, which the tape reads quantized",
             )
-        });
+        ),
+        (Some(storage), true) => panic!(
+            "{}",
+            storage_requirement_error(
+                model,
+                accessor,
+                "dense storage (the tape reads this weight dense)",
+                &storage.name,
+            )
+        ),
+    };
     if tied {
         let embed = syn::Ident::new("embed_tokens", proc_macro2::Span::call_site());
         return FieldLoad::Stored(Box::new(StoredLoad {
@@ -468,61 +448,97 @@ fn stored_load(
             source: StoredSource::Tied(embed),
         }));
     }
-    let segments = program.weights.path(wid);
-    let dotted = segments.join(".");
-    let shape = manifest.lookup(segments).unwrap_or_else(|| {
-        panic!(
-            "accessor `{}`: weight `{dotted}` missing from weights manifest, whose extents a \
-             stored linear's tensors are checked against",
-            accessor.name,
-        )
-    });
-    let dim = |d: &crate::dim::Dim| {
-        crate::shape::eval_closed_dim(d, &model.bounds).unwrap_or_else(|| {
+    let table = matches!(
+        accessor.kind,
+        WeightKind::Embedding | WeightKind::AffineQuantEmbedding
+    );
+    // Each source: its rows, its inner dim, whether it carries a bias, and its parts.
+    let sources = (accessor.source_weights.iter().zip(&prefixes)).map(|(&(wid, _), prefix)| {
+        let segments = program.weights.path(wid);
+        let dotted = segments.join(".");
+        let shape = manifest.lookup(segments).unwrap_or_else(|| {
             panic!(
-                "accessor `{}`: can't resolve `{dotted}`'s extents",
-                accessor.name
+                "accessor `{}`: weight `{dotted}` missing from weights manifest, whose extents a \
+                 stored weight's tensors are checked against",
+                accessor.name,
             )
-        }) as u32
-    };
-    // A table's `[vocab, hidden]`, its rows the vocab; a matmul's `[K, N]`; or a per-head
-    // matmul's `[heads, K, N]` blocks, held as their `heads · N` rows.
-    let (rows, k) = match (&accessor.kind, shape.as_slice()) {
-        (WeightKind::AffineQuantEmbedding, [vocab, hidden]) => (dim(vocab), dim(hidden)),
-        (WeightKind::AffineLinear | WeightKind::Fp8, [k, n]) => (dim(n), dim(k)),
-        (WeightKind::AffineLinear | WeightKind::Fp8, [h, k, n]) => (dim(h) * dim(n), dim(k)),
-        (kind, _) => panic!(
-            "accessor `{}`: stored source weight `{dotted}` has shape len {} (expected \
-             `[vocab, hidden]` for a table, `[K, N]` for a matmul, or `[heads, K, N]` for a \
-             per-head matmul's blocks; its kind is {kind:?})",
-            accessor.name,
-            shape.len(),
-        ),
-    };
-    let mut bias_path = segments.to_vec();
-    bias_path.push("bias".to_string());
-    let bias = manifest.lookup(&bias_path).is_some();
-    // A weight the manifest packs from several on-disk projections' rows.
-    let prefixes = match manifest.packed_concats.get(&dotted) {
-        Some(parts) => {
-            let stem = prefix.strip_suffix(dotted.as_str()).unwrap_or_else(|| {
+        });
+        let dim = |d: &crate::dim::Dim| {
+            crate::shape::eval_closed_dim(d, &model.bounds).unwrap_or_else(|| {
                 panic!(
-                    "accessor `{}`: prefix `{prefix}` does not end in its packed weight \
-                     `{dotted}`",
-                    accessor.name,
+                    "accessor `{}`: can't resolve `{dotted}`'s extents",
+                    accessor.name
                 )
-            });
-            parts.iter().map(|p| format!("{stem}{p}")).collect()
+            }) as u32
+        };
+        // A table's `[vocab, hidden]`, its rows the vocab; a matmul's `[K, N]`; or a per-head
+        // matmul's `[heads, K, N]` blocks, held as their `heads · N` rows.
+        let (rows, k) = match (table, shape.as_slice()) {
+            (true, [vocab, hidden]) => (dim(vocab), dim(hidden)),
+            (false, [k, n]) => (dim(n), dim(k)),
+            (false, [h, k, n]) => (dim(h) * dim(n), dim(k)),
+            _ => panic!(
+                "accessor `{}`: stored source weight `{dotted}` has shape len {} (expected \
+                 `[vocab, hidden]` for a table, `[K, N]` for a matmul, or `[heads, K, N]` for a \
+                 per-head matmul's blocks; its kind is {:?})",
+                accessor.name,
+                shape.len(),
+                accessor.kind,
+            ),
+        };
+        // A stored axis the manifest zero-pads to a multiple of 8 at load (`__pad_to_mult8__`):
+        // 0 its rows, 1 its inputs.
+        let (mut rows, mut k) = (rows, k);
+        for hint in manifest.pad_to_mult8.iter().filter(|h| h.weight == dotted) {
+            let axis = match hint.dim {
+                0 => &mut rows,
+                _ => &mut k,
+            };
+            *axis = axis.div_ceil(8) * 8;
         }
-        None => prefixes.clone(),
-    };
+        let mut bias_path = segments.to_vec();
+        bias_path.push("bias".to_string());
+        let bias = manifest.lookup(&bias_path).is_some();
+        // A weight the manifest packs from several on-disk projections' rows.
+        let parts = match manifest.packed_concats.get(&dotted) {
+            Some(parts) => {
+                let stem = prefix.strip_suffix(dotted.as_str()).unwrap_or_else(|| {
+                    panic!(
+                        "accessor `{}`: prefix `{prefix}` does not end in its packed weight \
+                         `{dotted}`",
+                        accessor.name,
+                    )
+                });
+                parts.iter().map(|p| format!("{stem}{p}")).collect()
+            }
+            None => vec![prefix.clone()],
+        };
+        (rows, k, bias, parts)
+    });
+    let sources: Vec<(u32, u32, bool, Vec<String>)> = sources.collect();
+    let (_, k, bias, _) = &sources[0];
+    let (k, bias) = (*k, *bias);
+    if let Some((_, other, _, parts)) = sources.iter().find(|(_, other, _, _)| *other != k) {
+        panic!(
+            "accessor `{}`: its sources' rows are packed into one weight, but `{}` holds rows of \
+             {other} inputs where the first's hold {k}",
+            accessor.name, parts[0],
+        );
+    }
+    if sources.iter().any(|(_, _, b, _)| *b != bias) {
+        panic!(
+            "accessor `{}`: its sources' rows are packed into one weight, but only some of them \
+             carry a bias",
+            accessor.name,
+        );
+    }
     FieldLoad::Stored(Box::new(StoredLoad {
         storage,
         source: StoredSource::Checkpoint(Checkpoint {
-            prefixes,
-            rows,
+            rows: sources.iter().map(|(rows, ..)| rows).sum(),
             k,
             bias,
+            prefixes: sources.into_iter().flat_map(|(.., parts)| parts).collect(),
         }),
     }))
 }
@@ -691,9 +707,9 @@ fn packed_affine_codes(plan: &FieldLoad) -> Option<(u32, u32)> {
     }
 }
 
-/// Distill a `WeightAccessor` into its field-load plan. Uses the
-/// accessor's declared `rust_type` + `source_weights` and the
-/// model's config (for `rms_norm_eps` / `tie_word_embeddings`).
+/// Distill a `WeightAccessor` into its field-load plan, by the kind the tape reads it as: a
+/// linear or an embedding table held at its storage, a bundle at its roles', a norm, a recurrent
+/// mixer's weights, or a bare tensor.
 fn plan_field_load(
     accessor: &WeightAccessor,
     program: &Program,
@@ -701,166 +717,49 @@ fn plan_field_load(
     model: &ModelParams,
     manifest: &crate::weights_manifest::WeightsManifest,
 ) -> FieldLoad {
-    let ty = accessor.rust_type.to_string().replace(' ', "");
-    let is_gated_delta_net = ty.ends_with("::GatedDeltaNetLayer")
-        || ty == "GatedDeltaNetLayer"
-        || ty.ends_with("layers::GatedDeltaNetLayer");
-    let is_embedding =
-        ty.ends_with("::Embedding") || ty == "Embedding" || ty.ends_with("layers::Embedding");
-    let is_rmsnorm =
-        ty.ends_with("::RmsNorm") || ty == "RmsNorm" || ty.ends_with("layers::RmsNorm");
-    let is_layer_norm =
-        ty.ends_with("::LayerNorm") || ty == "LayerNorm" || ty.ends_with("layers::LayerNorm");
-    // A bare `GpuTensor` field (gpt-oss's sinks, a DFlash2 drafter's convolution kernels and
-    // codebooks). The rotary (`WeightKind::CosSin`) is the only other GpuTensor on a Weights
-    // struct and is planted directly by `emit_weights_struct`, never through this walk — so a
-    // GpuTensor-typed accessor here is read verbatim.
-    let is_raw_tensor =
-        ty.ends_with("::GpuTensor") || ty == "GpuTensor" || ty.ends_with("tensor::GpuTensor");
     let prefixes: Vec<String> = accessor
         .source_weights
         .iter()
         .map(|(id, idx)| safetensors_prefix(program.weight_naming(), &model.arch, *id, *idx))
         .collect();
-
-    // ⭐ THE KIND DECIDES: the tape reads this weight quantized (`GemmWeight::weight_kind`), so
-    // its field is held at its storage. The storage only supplies the roles and their tensors.
-    if matches!(
-        accessor.kind,
-        WeightKind::AffineLinear | WeightKind::Fp8 | WeightKind::AffineQuantEmbedding
-    ) {
-        return stored_load(accessor, prefixes, program, fuf, model, manifest);
-    }
-    if matches!(
-        accessor.kind,
-        WeightKind::GemmaSwitchGlu
-            | WeightKind::GemmaRouter
-            | WeightKind::FusedMoe
-            | WeightKind::SharedFusedMoe
-            | WeightKind::GptOssMoe
-    ) {
-        return bundle_load(accessor, prefixes, program, fuf, model);
-    }
-
-    if is_gated_delta_net {
-        assert_eq!(
-            prefixes.len(),
-            1,
-            "GatedDeltaNetLayer accessor `{}` with {} sources (expected 1 per layer)",
-            accessor.name,
-            prefixes.len(),
-        );
-        return FieldLoad::GatedDeltaNet(prefixes.into_iter().next().unwrap());
-    }
-
-    if is_raw_tensor {
-        assert_eq!(
-            prefixes.len(),
-            1,
-            "raw tensor accessor `{}` with {} sources (expected 1)",
-            accessor.name,
-            prefixes.len(),
-        );
-        return FieldLoad::RawTensor(prefixes.into_iter().next().unwrap());
-    }
-
-    if is_embedding {
-        assert_eq!(
-            prefixes.len(),
-            1,
-            "Embedding accessor `{}` with {} sources",
-            accessor.name,
-            prefixes.len()
-        );
-        // The tape gathers this table dense (`WeightKind::Embedding`), so its source is stored
-        // dense: a quantized table is gathered by its own kind, held at its storage.
-        let only_src = accessor.source_weights[0].0;
-        let got =
-            crate::quantization::storage_format_for_weight(program, fuf, only_src, None, model);
-        if got.affine().is_some() {
+    let one = |what: &str| -> String {
+        let [prefix] = &prefixes[..] else {
             panic!(
-                "{}",
-                storage_requirement_error(
-                    model,
-                    accessor,
-                    "Dense (the tape gathers this table dense)",
-                    &format!("{got:?}"),
-                )
+                "{what} accessor `{}` with {} sources (expected 1)",
+                accessor.name,
+                prefixes.len()
             );
+        };
+        prefix.clone()
+    };
+    match accessor.kind {
+        WeightKind::Linear
+        | WeightKind::Embedding
+        | WeightKind::AffineLinear
+        | WeightKind::Fp8
+        | WeightKind::AffineQuantEmbedding => {
+            stored_load(accessor, prefixes, program, fuf, model, manifest)
         }
-        FieldLoad::Embedding(prefixes.into_iter().next().unwrap())
-    } else if is_rmsnorm {
-        assert_eq!(
-            prefixes.len(),
-            1,
-            "RmsNorm accessor `{}` with {} sources",
-            accessor.name,
-            prefixes.len()
-        );
-        let eps = rms_norm_eps(model);
-        FieldLoad::RmsNorm(prefixes.into_iter().next().unwrap(), eps)
-    } else if is_layer_norm {
-        assert_eq!(
-            prefixes.len(),
-            1,
-            "LayerNorm accessor `{}` with {} sources",
-            accessor.name,
-            prefixes.len()
-        );
-        // Same eps source as RmsNorm — `rms_norm_eps` already accepts
-        // the `layer_norm_eps` JSON key (CommandR convention) as a
-        // fallback. ModernBERT writes `norm_eps` / `layer_norm_eps`,
-        // both already in the fallback chain. Vision configs (Qwen2-VL
-        // / Qwen2.5-VL / SigLIP) carry `vision_norm_eps` as a scalar;
-        // `rms_norm_eps`'s JSON-only fallback chain misses that, so
-        // vision-prefixed accessors override eps via the
-        // `vision_norm_eps` scalar lookup once routed to a vision
-        // loader at codegen time.
-        let eps = rms_norm_eps(model);
-        FieldLoad::LayerNorm(prefixes.into_iter().next().unwrap(), eps)
-    } else if accessor.kind == WeightKind::Linear {
-        // Tied-embedding special case: if this accessor is the
-        // `lm_head` and the model's config.json has
-        // `tie_word_embeddings: true`, there's no lm_head weight in
-        // safetensors — its buffer is shared with `embed_tokens`.
-        // HF convention: every decoder-only model that ties them
-        // calls the sharing field `embed_tokens`; the macro looks
-        // up that field by name.
-        if ties_to_embedding(model, accessor, &prefixes) {
-            return FieldLoad::LinearTiedToEmbedding {
-                embed_ident: syn::Ident::new("embed_tokens", proc_macro2::Span::call_site()),
-            };
-        }
-        if prefixes.len() == 1 {
-            // `kind: "raw_linear"` opt-in (per the per-arch
-            // weights manifest): the underlying tensor is an
-            // `nn.Parameter`, not an `nn.Linear`. Looked up off
-            // the DSL-side path of the source weight (same
-            // convention as `manifest.lookup`). Fused-concat
-            // RawLinear is not a real PyTorch shape — only the
-            // single-source branch routes here.
-            let segments = program.weights.path(accessor.source_weights[0].0);
-            if matches!(
-                manifest.kind(segments),
-                crate::weights_manifest::ManifestEntryKind::RawLinear
-            ) {
-                return FieldLoad::RawLinear(prefixes.into_iter().next().unwrap());
-            }
-            FieldLoad::LinearDense(prefixes.into_iter().next().unwrap())
-        } else {
-            FieldLoad::LinearConcat(prefixes)
-        }
-    } else {
-        // Unknown weight type — fall back to raw Embedding-shaped
-        // load. New weight types (LayerNorm with bias, etc.) land
-        // as new arms here alongside their Impl's `rust_type`.
-        assert_eq!(
-            prefixes.len(),
-            1,
-            "unhandled weight type `{ty}` for accessor `{}`",
-            accessor.name,
-        );
-        FieldLoad::Embedding(prefixes.into_iter().next().unwrap())
+        WeightKind::GemmaSwitchGlu
+        | WeightKind::GemmaRouter
+        | WeightKind::FusedMoe
+        | WeightKind::SharedFusedMoe
+        | WeightKind::GptOssMoe => bundle_load(accessor, prefixes, program, fuf, model),
+        WeightKind::GatedDeltaNet => FieldLoad::GatedDeltaNet(one("GatedDeltaNetLayer")),
+        // A bare `GpuTensor` field (gpt-oss's sinks, a DFlash2 drafter's convolution kernels and
+        // codebooks), read verbatim.
+        WeightKind::AttnSinks | WeightKind::Tensor => FieldLoad::RawTensor(one("raw tensor")),
+        WeightKind::RmsNorm => FieldLoad::RmsNorm(one("RmsNorm"), rms_norm_eps(model)),
+        // Same eps source as RmsNorm — `rms_norm_eps` already accepts the `layer_norm_eps` JSON
+        // key (CommandR convention) as a fallback. ModernBERT writes `norm_eps` /
+        // `layer_norm_eps`, both already in the fallback chain. Vision configs (Qwen2-VL /
+        // Qwen2.5-VL / SigLIP) carry `vision_norm_eps` as a scalar, in the same chain.
+        WeightKind::LayerNorm => FieldLoad::LayerNorm(one("LayerNorm"), rms_norm_eps(model)),
+        // The rotary is planted directly by `emit_weights_struct`, never through this walk.
+        WeightKind::CosSin => panic!(
+            "accessor `{}`: a rotary table is no field this walk loads",
+            accessor.name
+        ),
     }
 }
 
@@ -1756,7 +1655,6 @@ fn emit_weights_struct(
     model: &ModelParams,
     manifest: &crate::weights_manifest::WeightsManifest,
     mode: WeightsEmitMode<'_>,
-    tp_world_size: u8,
     emit_fingerprint: bool,
     canonical_affine_rows: Option<&[(String, u32, u32)]>,
     emitter: &dyn crate::target::TargetEmitter,
@@ -1869,10 +1767,7 @@ fn emit_weights_struct(
     let is_vision = matches!(program.prelude, crate::classified::Prelude::Vision);
     let lets: Vec<TokenStream> = groups
         .iter()
-        .map(|g| {
-            let packed = emitter.loads_concat_packed();
-            emit_group_let(g, &plan_by_name, model, tp_world_size, is_vision, packed)
-        })
+        .map(|g| emit_group_let(g, &plan_by_name, model, is_vision))
         .collect();
 
     // Manifest-driven packed-tensor splits: archs whose checkpoints
@@ -2880,13 +2775,20 @@ impl ModelDims {
                     })
                 };
                 let handle = match &shapes[..] {
-                    // An affine table's codes group each row's hidden lanes: as a `Q2` its `K` (the dim
-                    // the groups tile) is the hidden one, `[vocab, hidden]` held as `[hidden, vocab]` —
-                    // the orientation a head tied to it reads.
-                    [table] if first.kind == WeightKind::AffineQuantEmbedding => match &table[..] {
-                        [vocab, hidden] => ty(&[hidden.clone(), vocab.clone()], layer_codes)?,
-                        _ => None,
-                    },
+                    // A table is held as its storage's struct, `[vocab, hidden]` as `[hidden, vocab]`:
+                    // its `K` is the hidden dim (the one an affine table's groups tile), the
+                    // orientation a head tied to it reads.
+                    [table]
+                        if matches!(
+                            first.kind,
+                            WeightKind::Embedding | WeightKind::AffineQuantEmbedding
+                        ) =>
+                    {
+                        match &table[..] {
+                            [vocab, hidden] => ty(&[hidden.clone(), vocab.clone()], layer_codes)?,
+                            _ => None,
+                        }
+                    }
                     [one] => ty(one, layer_codes)?,
                     // A LayerNorm's weight and bias, each its width.
                     [weight, bias] if first.kind == WeightKind::LayerNorm && weight == bias => {
@@ -3387,39 +3289,11 @@ fn layered_suffix<'a>(
     )
 }
 
-/// Emit the unindexed accessor's let-binding (kept as the
-/// existing per-FieldLoad shape — the prefix is a baked `&str`
-/// literal, so no runtime `format!` machinery is needed). The
-/// returned tokens include the trailing `;` and the leading
+/// Emit the unindexed accessor's let-binding (the prefix is a baked `&str` literal, so no runtime
+/// `format!` machinery is needed). The returned tokens include the trailing `;` and the leading
 /// `let #name = …`.
-fn emit_unindexed_let(
-    name: &syn::Ident,
-    plan: &FieldLoad,
-    tp_world_size: u8,
-    packed_concat: bool,
-) -> TokenStream {
-    use crate::tp_lowering::{ShardKind, shard_kind_for_dotted_prefix};
-    let tp_world_lit = proc_macro2::Literal::u8_unsuffixed(tp_world_size);
-    let sharded = tp_world_size > 1;
+fn emit_unindexed_let(name: &syn::Ident, plan: &FieldLoad) -> TokenStream {
     match plan {
-        FieldLoad::Embedding(prefix) => {
-            // Embed paths route to vocab-parallel `_sharded` at tp>1
-            // (matches Python vLLM `VocabParallelEmbedding`). Non-
-            // embed names that happen to deserialize through the
-            // `Embedding` FieldLoad arm fall back to `Replicate`.
-            let kind = shard_kind_for_dotted_prefix(prefix);
-            if sharded && kind == ShardKind::ShardDim0 {
-                quote! {
-                    let #name = crate::__gpu::layers::Embedding::load_sharded(
-                        gw, #prefix, tp_rank as usize, #tp_world_lit as usize,
-                    )?;
-                }
-            } else {
-                quote! {
-                    let #name = crate::__gpu::layers::Embedding::load(gw, #prefix)?;
-                }
-            }
-        }
         FieldLoad::RmsNorm(prefix, eps) => quote! {
             let #name = crate::__gpu::layers::RmsNorm::load(gw, #prefix, #eps)?;
         },
@@ -3428,72 +3302,6 @@ fn emit_unindexed_let(
         },
         FieldLoad::LayerNorm(prefix, eps) => quote! {
             let #name = crate::__gpu::layers::LayerNorm::load(gw, #prefix, #eps)?;
-        },
-        FieldLoad::LinearDense(prefix) => {
-            // Per-Linear shard kind: q/k/v/gate/up/lm_head/embed →
-            // ShardDim0 (column / vocab parallel); o/down → ShardDim1
-            // (row parallel); else Replicate. lm_head's shard is what
-            // makes Python's tied-weights case self-consistent — since
-            // both embed_tokens and lm_head end up dim-0-sharded, the
-            // tied `Linear::new(embed.weight, None)` in
-            // `LinearTiedToEmbedding` below sees an already-sharded
-            // weight without further work.
-            let kind = shard_kind_for_dotted_prefix(prefix);
-            match (sharded, kind) {
-                (true, ShardKind::ShardDim0) => quote! {
-                    let #name = crate::__gpu::layers::Linear::load_dense_sharded(
-                        gw, #prefix, 0usize, tp_rank as usize, #tp_world_lit as usize,
-                    )?;
-                },
-                (true, ShardKind::ShardDim1) => quote! {
-                    let #name = crate::__gpu::layers::Linear::load_dense_sharded(
-                        gw, #prefix, 1usize, tp_rank as usize, #tp_world_lit as usize,
-                    )?;
-                },
-                _ => quote! {
-                    let #name = crate::__gpu::layers::Linear::load_dense(gw, #prefix)?;
-                },
-            }
-        }
-        FieldLoad::LinearConcat(prefixes) => {
-            // Fused QKV / gate_up are always column-parallel — no
-            // row-parallel concat exists in any current arch. A target
-            // that loads concats packed takes the stream-free `_concat_packed`
-            // path (CPU-concat then one allocator call); any other
-            // concats on its stream. A packed load has no sharded variant.
-            if packed_concat {
-                quote! {
-                    let #name = crate::__gpu::layers::Linear::load_dense_concat_packed(
-                        gw,
-                        &[ #(#prefixes),* ],
-                    )?;
-                }
-            } else if sharded {
-                quote! {
-                    let #name = crate::__gpu::layers::Linear::load_dense_concat_sharded(
-                        gw,
-                        &[ #(#prefixes),* ],
-                        stream,
-                        tp_rank as usize,
-                        #tp_world_lit as usize,
-                    )?;
-                }
-            } else {
-                quote! {
-                    let #name = crate::__gpu::layers::Linear::load_dense_concat(
-                        gw,
-                        &[ #(#prefixes),* ],
-                        stream,
-                    )?;
-                }
-            }
-        }
-        FieldLoad::RawLinear(key) => quote! {
-            // Raw nn.Parameter load — `<key>` is the verbatim
-            // safetensors key (no `.weight` / `.bias` suffix).
-            // No bias, no TP shard (raw projector weights are
-            // global, not per-block / per-rank).
-            let #name = crate::__gpu::layers::Linear::load_raw(gw, #key)?;
         },
         FieldLoad::RawTensor(key) => quote! {
             let #name = gw.take(#key)?;
@@ -3505,12 +3313,6 @@ fn emit_unindexed_let(
                 let #name = #expr?;
             }
         }
-        FieldLoad::LinearTiedToEmbedding { embed_ident } => quote! {
-            // Tied embedding (dense): lm_head reuses the `#embed_ident` field's weight tensor.
-            // Shape [vocab_size, hidden_size] works for both the embedding (gather rows) and the
-            // linear (matmul against hidden_size). No bias.
-            let #name = crate::__gpu::layers::Linear::new(#embed_ident.weight, None);
-        },
         FieldLoad::Bundle(load) => {
             let expr = crate::stored::bundle_load_expr(load, &|path: &str| quote!(#path));
             quote! {
@@ -3548,10 +3350,7 @@ fn emit_group_let(
     group: &AccessorGroup<'_>,
     plans: &std::collections::BTreeMap<String, &FieldLoad>,
     model: &ModelParams,
-    tp_world_size: u8,
     is_vision: bool,
-    // Whether a concatenated weight loads packed (`TargetEmitter::loads_concat_packed`).
-    packed_concat: bool,
 ) -> TokenStream {
     match group.kind {
         AccessorGroupKind::Unindexed => {
@@ -3561,7 +3360,7 @@ fn emit_group_let(
                 .get(&acc.name.to_string())
                 .copied()
                 .expect("unindexed accessor missing from plan map");
-            emit_unindexed_let(&base_ident, plan, tp_world_size, packed_concat)
+            emit_unindexed_let(&base_ident, plan)
         }
         AccessorGroupKind::LayeredSparse => {
             // Each entry keeps its per-layer field name and gets
@@ -3576,7 +3375,7 @@ fn emit_group_let(
                         .get(&acc.name.to_string())
                         .copied()
                         .expect("sparse-layered accessor missing from plan map");
-                    emit_unindexed_let(&acc.name, plan, tp_world_size, packed_concat)
+                    emit_unindexed_let(&acc.name, plan)
                 })
                 .collect();
             quote! { #(#lets)* }
@@ -3640,11 +3439,9 @@ fn emit_group_let(
             let call = emit_layered_load_body(
                 plan,
                 n_layers,
-                tp_world_size,
                 vision_root_owned.as_deref(),
                 &decoder_root_owned,
                 per_layer.as_deref(),
-                packed_concat,
             );
             quote! {
                 let #base_ident = #call;
@@ -3660,26 +3457,19 @@ fn emit_group_let(
 /// call site collapses from ~4 lines (typed Vec annotation, range,
 /// closure, collect) to one.
 ///
-/// `LinearTiedToEmbedding` is unreachable here — tied embedding
-/// only attaches to the `lm_head` accessor, which is unindexed.
+/// A tied head is unindexed, so never a layered group's.
 fn emit_layered_load_body(
     plan: &FieldLoad,
     n_layers: u32,
-    tp_world_size: u8,
     // A vision body's per-model layered root; `None` for a decoder body.
     vision_layered_root: Option<&str>,
     decoder_layered_root: &str,
     // `Some(each layer's plan)` when this layered group's layers are held apart (MLX-native
     // mixed/dynamic quant, OptiQ); the held arms then load each layer at its own. `None` = uniform.
     per_layer: Option<&[&FieldLoad]>,
-    // Whether a concatenated weight loads packed (`TargetEmitter::loads_concat_packed`).
-    packed_concat: bool,
 ) -> TokenStream {
-    use crate::tp_lowering::{ShardKind, shard_kind_for_dotted_prefix};
     let is_vision = vision_layered_root.is_some();
     let n_lit = proc_macro2::Literal::u32_unsuffixed(n_layers);
-    let tp_world_lit = proc_macro2::Literal::u8_unsuffixed(tp_world_size);
-    let sharded = tp_world_size > 1;
     // Build the `<root>.0.` form for `layered_suffix` /
     // `layer_templated_prefix_expr` consumers. `None` for decoder bodies.
     let vision_zero_prefix: Option<String> = vision_layered_root.map(|r| format!("{r}.0."));
@@ -3709,26 +3499,6 @@ fn emit_layered_load_body(
     };
     let decoder_zero_prefix_ref: Option<&str> = decoder_zero_prefix.as_deref();
     match plan {
-        FieldLoad::Embedding(prefix) => {
-            let suffix = layered_suffix(prefix, vision_zero_prefix_ref, decoder_zero_prefix_ref);
-            // Embedding is vocab-parallel at tp>1 (matches Python
-            // VocabParallelEmbedding). Layered embed accessors don't
-            // exist in any current arch but the helper is here for
-            // codegen uniformity; non-`embed_tokens` last segments
-            // fall back to the unsharded path.
-            let kind = shard_kind_for_dotted_prefix(prefix);
-            if sharded && kind == ShardKind::ShardDim0 {
-                quote! {
-                    crate::__gpu::load_layered_embedding_sharded(
-                        gw, #n_lit, #dec_root_lit, #suffix, tp_rank as usize, #tp_world_lit as usize,
-                    )?
-                }
-            } else {
-                quote! {
-                    crate::__gpu::load_layered_embedding(gw, #n_lit, #dec_root_lit, #suffix)?
-                }
-            }
-        }
         FieldLoad::RmsNorm(prefix, eps) => {
             let suffix = layered_suffix(prefix, vision_zero_prefix_ref, decoder_zero_prefix_ref);
             if is_vision {
@@ -3759,114 +3529,6 @@ fn emit_layered_load_body(
                 }
             }
         }
-        FieldLoad::LinearDense(prefix) => {
-            let suffix = layered_suffix(prefix, vision_zero_prefix_ref, decoder_zero_prefix_ref);
-            let kind = shard_kind_for_dotted_prefix(prefix);
-            match (sharded, kind, is_vision) {
-                (true, ShardKind::ShardDim0, _) => quote! {
-                    crate::__gpu::load_layered_linear_dense_sharded(
-                        gw, #n_lit, #dec_root_lit, #suffix, 0usize, tp_rank as usize, #tp_world_lit as usize,
-                    )?
-                },
-                (true, ShardKind::ShardDim1, _) => quote! {
-                    crate::__gpu::load_layered_linear_dense_sharded(
-                        gw, #n_lit, #dec_root_lit, #suffix, 1usize, tp_rank as usize, #tp_world_lit as usize,
-                    )?
-                },
-                (_, _, true) => {
-                    let root = vision_root_lit_opt
-                        .clone()
-                        .expect("is_vision=true requires vision_layered_root");
-                    quote! {
-                        crate::__gpu::load_layered_linear_dense_vision(gw, #n_lit, #root, #suffix)?
-                    }
-                }
-                (_, _, false) => quote! {
-                    crate::__gpu::load_layered_linear_dense(gw, #n_lit, #dec_root_lit, #suffix)?
-                },
-            }
-        }
-        FieldLoad::LinearConcat(prefixes) => {
-            let suffixes: Vec<&str> = prefixes
-                .iter()
-                .map(|p| layered_suffix(p, vision_zero_prefix_ref, decoder_zero_prefix_ref))
-                .collect();
-            // Always column-parallel — no row-parallel concat exists.
-            // A target that loads concats packed routes the layered helper to the stream-free
-            // `_concat_packed` path; any other keeps the stream-
-            // based vision / sharded variants.
-            if packed_concat {
-                // Vision bodies use the per-MODEL vision layered root
-                // (Qwen2.5-VL's fused gate_up under `vision_tower.
-                // blocks`); the decoder root here would query
-                // `model.layers.<L>.<leaf>` and fail the load.
-                let root = if is_vision {
-                    vision_root_lit_opt
-                        .clone()
-                        .expect("is_vision=true requires vision_layered_root")
-                } else {
-                    dec_root_lit.clone()
-                };
-                quote! {
-                    crate::__gpu::load_layered_linear_dense_concat_packed(
-                        gw,
-                        #n_lit,
-                        #root,
-                        &[ #(#suffixes),* ],
-                    )?
-                }
-            } else if sharded {
-                quote! {
-                    crate::__gpu::load_layered_linear_dense_concat_sharded(
-                        gw,
-                        #n_lit,
-                        #dec_root_lit,
-                        &[ #(#suffixes),* ],
-                        stream,
-                        tp_rank as usize,
-                        #tp_world_lit as usize,
-                    )?
-                }
-            } else if is_vision {
-                // Vision-prelude per-block prefix is `<root>.<L>.`,
-                // baked from `vision_safetensors_layout` in the per-
-                // arch config (e.g. `visual.blocks` for Qwen,
-                // `vision_tower.vision_model.encoder.layers` for
-                // Gemma3-MM).
-                let root = vision_root_lit_opt
-                    .clone()
-                    .expect("is_vision=true requires vision_layered_root");
-                quote! {
-                    crate::__gpu::load_layered_linear_dense_concat_vision(
-                        gw,
-                        #n_lit,
-                        #root,
-                        &[ #(#suffixes),* ],
-                        stream,
-                    )?
-                }
-            } else {
-                quote! {
-                    crate::__gpu::load_layered_linear_dense_concat(
-                        gw,
-                        #n_lit,
-                        #dec_root_lit,
-                        &[ #(#suffixes),* ],
-                        stream,
-                    )?
-                }
-            }
-        }
-        FieldLoad::LinearTiedToEmbedding { .. } => {
-            panic!(
-                "a tied head is only ever used for the unindexed \
-             `lm_head` accessor — should never appear in a layered group"
-            )
-        }
-        FieldLoad::RawLinear(_) => panic!(
-            "RawLinear (nn.Parameter) is global by construction — \
-             should never appear in a layered group"
-        ),
         FieldLoad::Stored(load) => {
             assert!(
                 per_layer.is_none(),
@@ -5420,7 +5082,6 @@ pub fn emit_model(
             model,
             manifest,
             canonical,
-            tp_world_size,
             emit_fingerprint,
             canonical_affine_rows,
             emitter,
@@ -5438,7 +5099,6 @@ pub fn emit_model(
             model,
             manifest,
             WeightsEmitMode::Canonical,
-            tp_world_size,
             emit_fingerprint,
             None,
             emitter,
@@ -5543,7 +5203,6 @@ fn emit_shim_model(
     model: &ModelParams,
     manifest: &crate::weights_manifest::WeightsManifest,
     canonical: &Ident,
-    tp_world_size: u8,
     emit_fingerprint: bool,
     // The canonical's affine rows — the fallback for this shim's
     // fingerprint gate when its own accessor set yields none.
@@ -5558,7 +5217,6 @@ fn emit_shim_model(
         model,
         manifest,
         WeightsEmitMode::Shim { canonical },
-        tp_world_size,
         emit_fingerprint,
         canonical_affine_rows,
         emitter,
@@ -6026,7 +5684,7 @@ mod tests {
         // never had a match.
         let accessors = vec![WeightAccessor {
             name: format_ident!("embed_tokens"),
-            rust_type: quote! { crate::__gpu::layers::Embedding },
+            rust_type: quote! { __stored::EmbedTokens },
             kind: crate::weight_vocab::WeightKind::Embedding,
             source_weights: vec![],
         }];
@@ -6082,7 +5740,7 @@ mod tests {
             },
             WeightAccessor {
                 name: format_ident!("input_layernorm_1"),
-                rust_type: quote! { crate::__gpu::layers::Linear },
+                rust_type: quote! { __stored::InputLayernorm },
                 kind: crate::weight_vocab::WeightKind::Linear,
                 source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(1)))],
             },
@@ -6140,7 +5798,7 @@ mod tests {
     fn group_accessors_unindexed_is_one_entry_with_none() {
         let accs = vec![WeightAccessor {
             name: format_ident!("embed_tokens"),
-            rust_type: quote! { crate::__gpu::layers::Embedding },
+            rust_type: quote! { __stored::EmbedTokens },
             kind: crate::weight_vocab::WeightKind::Embedding,
             source_weights: vec![],
         }];
@@ -6162,13 +5820,13 @@ mod tests {
         let accs = vec![
             WeightAccessor {
                 name: format_ident!("lm_head"),
-                rust_type: quote! { crate::__gpu::layers::Linear },
+                rust_type: quote! { __stored::LmHead },
                 kind: crate::weight_vocab::WeightKind::Linear,
                 source_weights: vec![],
             },
             WeightAccessor {
                 name: format_ident!("embed_tokens"),
-                rust_type: quote! { crate::__gpu::layers::Embedding },
+                rust_type: quote! { __stored::EmbedTokens },
                 kind: crate::weight_vocab::WeightKind::Embedding,
                 source_weights: vec![],
             },
@@ -6199,7 +5857,7 @@ mod tests {
             },
             WeightAccessor {
                 name: format_ident!("input_layernorm_1"),
-                rust_type: quote! { crate::__gpu::layers::Linear },
+                rust_type: quote! { __stored::InputLayernorm },
                 kind: crate::weight_vocab::WeightKind::Linear,
                 source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(1)))],
             },
@@ -6307,8 +5965,7 @@ mod tests {
     #[test]
     fn emit_layered_load_body_uses_layer_template_for_rmsnorm() {
         let plan = FieldLoad::RmsNorm("model.layers.0.input_layernorm".to_string(), 1e-5);
-        let ts =
-            emit_layered_load_body(&plan, 32, 1, None, "model.layers", None, false).to_string();
+        let ts = emit_layered_load_body(&plan, 32, None, "model.layers", None).to_string();
         // Delegates to the load_layered_rms_norm helper in
         // scratchy-forward-compiler. The closure / collect / Vec annotation
         // the loop used to emit per accessor are now owned by the
@@ -6328,138 +5985,35 @@ mod tests {
         assert!(!ts.contains("| layer :"));
     }
 
+    /// A dense linear packed from its sources' rows (a fused q|k|v) takes each role's rows, its
+    /// bias's included, from every layer's parts in order: one take per role, checked against the
+    /// rows the parts hold together and the width each row holds.
     #[test]
-    fn emit_layered_load_body_binds_locals_for_concat_prefixes() {
-        // The `_concat` helpers take `&[&str]` of suffixes; the
-        // emitter strips each `model.layers.0.` prefix down to the
-        // tail and bakes them as a static `&[…]`. The per-iteration
-        // String binds + as_str refs the previous shape needed are
-        // now owned by `load_layered_linear_dense_concat`.
-        let plan = FieldLoad::LinearConcat(vec![
-            "model.layers.0.self_attn.q_proj".to_string(),
-            "model.layers.0.self_attn.k_proj".to_string(),
-            "model.layers.0.self_attn.v_proj".to_string(),
-        ]);
-        let ts =
-            emit_layered_load_body(&plan, 32, 1, None, "model.layers", None, false).to_string();
-        assert!(
-            ts.contains("load_layered_linear_dense_concat"),
-            "expected helper call, got: {ts}"
-        );
-        assert!(ts.contains("\"self_attn.q_proj\""));
-        assert!(ts.contains("\"self_attn.k_proj\""));
-        assert!(ts.contains("\"self_attn.v_proj\""));
-        // No per-iteration String bind / .as_str() / closure tokens.
-        assert!(!ts.contains("__p_0"));
-        assert!(!ts.contains(". as_str ()"));
-        assert!(!ts.contains("| layer :"));
-    }
-
-    /// At `tp_world_size = 1` every emitted load call must be
-    /// byte-identical to the pre-task-#5 build — the existing tests
-    /// above pin one direction (helper presence + suffix bake), this
-    /// one pins the negative: the `_sharded` variant must NOT appear.
-    /// Defends against a future regression that drops the `tp == 1`
-    /// short-circuit and silently routes the dense build through
-    /// `_sharded` with `world = 1`.
-    #[test]
-    fn emit_layered_load_body_at_tp_eq_1_emits_no_sharded_call() {
-        let plans: &[FieldLoad] = &[
-            FieldLoad::LinearDense("model.layers.0.self_attn.q_proj".to_string()),
-            FieldLoad::LinearDense("model.layers.0.self_attn.o_proj".to_string()),
-            FieldLoad::LinearDense("model.layers.0.input_layernorm".to_string()),
-            FieldLoad::LinearConcat(vec![
-                "model.layers.0.self_attn.q_proj".to_string(),
-                "model.layers.0.self_attn.k_proj".to_string(),
-                "model.layers.0.self_attn.v_proj".to_string(),
-            ]),
-            FieldLoad::Embedding("model.layers.0.embed_tokens".to_string()),
-        ];
-        for plan in plans {
-            let ts =
-                emit_layered_load_body(plan, 32, 1, None, "model.layers", None, false).to_string();
-            assert!(
-                !ts.contains("_sharded"),
-                "tp=1 must never emit a `_sharded` helper call (got: {ts})",
-            );
-            assert!(
-                !ts.contains("tp_rank"),
-                "tp=1 must not reference `tp_rank` (got: {ts})",
-            );
+    fn a_layered_packed_linear_takes_each_roles_rows_from_its_parts() {
+        let plan = FieldLoad::Stored(Box::new(crate::stored::StoredLoad {
+            storage: crate::quantization::Storage::dense(),
+            source: crate::stored::StoredSource::Checkpoint(crate::stored::Checkpoint {
+                prefixes: ["q_proj", "k_proj", "v_proj"]
+                    .map(|p| format!("model.layers.0.self_attn.{p}"))
+                    .to_vec(),
+                rows: 3072,
+                k: 2048,
+                bias: true,
+            }),
+        }));
+        let ts = emit_layered_load_body(&plan, 32, None, "model.layers", None).to_string();
+        assert_eq!(ts.matches("take_rows").count(), 2, "{ts}");
+        for p in [
+            "\"self_attn.q_proj\"",
+            "\"self_attn.k_proj\"",
+            "\"self_attn.v_proj\"",
+        ] {
+            assert_eq!(ts.matches(p).count(), 2, "{p} in {ts}");
         }
-    }
-
-    /// At tp>1, layered `LinearDense` accessors route to the sharded
-    /// helper with the right `dim` baked in: column-parallel
-    /// (q/k/v/gate/up) → `dim = 0`; row-parallel (o/down) → `dim = 1`.
-    /// The shard kind comes from the prefix's last segment via
-    /// `tp_lowering::shard_kind_for_dotted_prefix`. A regression that
-    /// flipped the dim or routed q_proj as row-parallel would mismatch
-    /// the FUF's sharded `<W>::*` constants → kernel shape error at
-    /// the first per-rank gemm; this test catches that at codegen time.
-    #[test]
-    fn emit_layered_load_body_at_tp_gt_1_dispatches_by_shard_kind() {
-        // Column-parallel (ShardDim0): q_proj. Expect `dim = 0` lit.
-        let q = FieldLoad::LinearDense("model.layers.0.self_attn.q_proj".to_string());
-        let ts = emit_layered_load_body(&q, 32, 2, None, "model.layers", None, false).to_string();
-        assert!(
-            ts.contains("load_layered_linear_dense_sharded"),
-            "tp=2 q_proj must route to sharded helper (got: {ts})",
-        );
-        assert!(
-            ts.contains("0usize"),
-            "q_proj must be dim=0 column-parallel (got: {ts})",
-        );
-        assert!(ts.contains("tp_rank"));
-
-        // Row-parallel (ShardDim1): o_proj. Expect `dim = 1` lit.
-        let o = FieldLoad::LinearDense("model.layers.0.self_attn.o_proj".to_string());
-        let ts = emit_layered_load_body(&o, 32, 2, None, "model.layers", None, false).to_string();
-        assert!(
-            ts.contains("load_layered_linear_dense_sharded"),
-            "tp=2 o_proj must route to sharded helper (got: {ts})",
-        );
-        assert!(
-            ts.contains("1usize"),
-            "o_proj must be dim=1 row-parallel (got: {ts})",
-        );
-
-        // Replicate (norm, etc.): NO sharded helper, even at tp>1.
-        let n = FieldLoad::LinearDense("model.layers.0.input_layernorm".to_string());
-        let ts = emit_layered_load_body(&n, 32, 2, None, "model.layers", None, false).to_string();
-        assert!(
-            !ts.contains("_sharded"),
-            "Replicate path must not route to sharded helper at tp>1 (got: {ts})",
-        );
-
-        // Concat (always column-parallel). A target that loads concats packed, which has no
-        // tensor-parallel load, routes every concat to the stream-free `_concat_packed`, whatever
-        // the world; any other routes a sharded world to `_concat_sharded`, which bakes the
-        // `world` literal but no `dim` arg (concat-sharded is always dim=0 internally).
-        let c = FieldLoad::LinearConcat(vec![
-            "model.layers.0.mlp.gate_proj".to_string(),
-            "model.layers.0.mlp.up_proj".to_string(),
-        ]);
-        let packed =
-            emit_layered_load_body(&c, 32, 4, None, "model.layers", None, true).to_string();
-        assert!(
-            packed.contains("load_layered_linear_dense_concat_packed")
-                && !packed.contains("_sharded"),
-            "a packed-concat target routes a tp=4 gate_up concat to concat_packed (got: {packed})",
-        );
-        let ts = emit_layered_load_body(&c, 32, 4, None, "model.layers", None, false).to_string();
-        assert!(
-            ts.contains("load_layered_linear_dense_concat_sharded"),
-            "tp=4 gate_up concat must route to concat_sharded (got: {ts})",
-        );
-        // The macro bakes `tp_world_size` as an unsuffixed integer
-        // literal cast to `usize` (e.g. `4 as usize`). Asserting on
-        // the bare `4 as usize` token sequence — the unsuffixed form
-        // is `proc_macro2::Literal::u8_unsuffixed`'s contract.
-        assert!(
-            ts.contains("4 as usize"),
-            "expected `4 as usize` for baked tp_world_size literal (got: {ts})",
-        );
+        assert!(ts.contains("3072 , [2048]"), "{ts}");
+        assert!(ts.contains("3072 , []"), "{ts}");
+        assert!(ts.contains("Elem :: Act"), "{ts}");
+        assert!(ts.contains("DenseBiased"), "{ts}");
     }
 
     /// ⭐ THE FLOAT8 STORE'S RULE, ON THE CHECKED-IN CONFIGS — a float8 store of 128-element sticks
@@ -7470,7 +7024,16 @@ mod fingerprint_tests {
         );
 
         // Nothing is claimed for a dense load.
-        assert!(affine_tensors_of(&FieldLoad::LinearDense("x".into())).is_empty());
+        let dense = FieldLoad::Stored(Box::new(crate::stored::StoredLoad {
+            storage: crate::quantization::Storage::dense(),
+            source: crate::stored::StoredSource::Checkpoint(crate::stored::Checkpoint {
+                prefixes: vec!["x".into()],
+                rows: 8,
+                k: 64,
+                bias: false,
+            }),
+        }));
+        assert!(affine_tensors_of(&dense).is_empty());
 
         // ⛔ EVERY row names the `.weight` TENSOR, not the role. The runtime
         // matcher compares patterns against full tensor names, so a row that

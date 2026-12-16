@@ -57,6 +57,10 @@ storage. The tied head reads the embedding's fields.
 shards and packed concats move onto the same take. `WeightTensor::{AffineScales, AffineBiases,
 AffineLinearBias}` become roles.
 
+Done. Packed concats are the stored take's multi-part form (`take_rows`, bias included). The
+macro's TP shard arms are deleted rather than moved: the macro compiles one rank only
+(`tp_set = &[1]`), so no shard arm ever ran; Spyre shards in its bake.
+
 ## 2d. Expert banks and routers
 
 The MoE layer structs (`FusedMoELayer`, `SharedFusedMoELayer`, `SwitchGluExpertsLayer`,

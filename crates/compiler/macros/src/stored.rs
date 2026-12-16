@@ -316,35 +316,43 @@ pub fn load_expr(load: &StoredLoad, parts: &[TokenStream]) -> TokenStream {
         }
     };
     let name = ident(storage, checkpoint.bias);
-    let fields = roles(storage, checkpoint.bias).iter().map(|r| {
-        let (f, elem) = (&r.field, &r.elem);
-        let suffix = &r.suffix;
-        match parts {
-            [p] => {
-                let n = Literal::usize_unsuffixed(numel(r, storage, checkpoint) as usize);
-                quote! {
-                    #f: ::scratchy_layers::stored::take(
-                        gw, &::std::format!("{}.{}", #p, #suffix), #elem, #n,
-                    )?
+    let fields = roles(storage, checkpoint.bias)
+        .iter()
+        .map(|r| {
+            let (f, elem) = (&r.field, &r.elem);
+            let suffix = &r.suffix;
+            match parts {
+                [p] => {
+                    let n = Literal::usize_unsuffixed(numel(r, storage, checkpoint) as usize);
+                    quote! {
+                        #f: ::scratchy_layers::stored::take(
+                            gw, &::std::format!("{}.{}", #p, #suffix), #elem, #n,
+                        )?
+                    }
+                }
+                _ => {
+                    // Each part's rows, in order: of its row width (a matrix role's), or of one
+                    // element (its bias).
+                    let row = match r.field == "bias" {
+                        true => Vec::new(),
+                        false => {
+                            let w = row_width(r, storage, checkpoint.k) as usize;
+                            vec![Literal::usize_unsuffixed(w)]
+                        }
+                    };
+                    let rows = Literal::usize_unsuffixed(checkpoint.rows as usize);
+                    let names = parts
+                        .iter()
+                        .map(|p| quote!(&::std::format!("{}.{}", #p, #suffix)));
+                    quote! {
+                        #f: ::scratchy_layers::stored::take_rows(
+                            gw, [#(#names),*], #elem, #rows, [#(#row),*],
+                        )?
+                    }
                 }
             }
-            _ => {
-                if r.field == "bias" {
-                    panic!(
-                        "storage `{}`: a linear packed from several parts' rows carries no bias",
-                        storage.name
-                    );
-                }
-                let w = Literal::usize_unsuffixed(row_width(r, storage, checkpoint.k) as usize);
-                let names = parts
-                    .iter()
-                    .map(|p| quote!(&::std::format!("{}.{}", #p, #suffix)));
-                quote! {
-                    #f: ::scratchy_layers::stored::take_rows(gw, [#(#names),*], #elem, #w)?
-                }
-            }
-        }
-    }).collect::<Vec<_>>();
+        })
+        .collect::<Vec<_>>();
     quote!(::anyhow::Ok(__stored::#name { #(#fields,)* }))
 }
 

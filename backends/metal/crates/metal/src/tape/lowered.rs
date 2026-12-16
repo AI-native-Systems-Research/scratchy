@@ -995,13 +995,11 @@ pub enum Binding {
 /// hands back and [`SourceRef::tensor`] picks a [`WeightTensor`] out of.
 #[derive(Clone, Copy)]
 pub enum SourceRef<'w> {
-    Embedding(&'w scratchy_layers::Embedding),
     RmsNorm(&'w scratchy_layers::RmsNorm),
     /// Torch-style LayerNorm with bias (vision towers).
     LayerNorm(&'w scratchy_layers::LayerNorm),
-    Linear(&'w scratchy_layers::Linear),
-    /// A quantized weight (a linear, an embedding table), held at its storage: its tensors by
-    /// role.
+    /// A linear or an embedding table, held at its storage (dense, or quantized): its tensors
+    /// by role.
     Stored(&'w dyn scratchy_tensors::stored::Stored),
     /// A RoPE table's packed cos/sin cache (layer-independent).
     CosSin(scratchy_tensors::tensor::GpuTensor),
@@ -1041,19 +1039,16 @@ impl SourceRef<'_> {
         use WeightTensor as T;
         use scratchy_tensors::stored::Role;
         match (self, which) {
-            (Self::Embedding(e), T::Weight) => Some(e.weight),
             (Self::RmsNorm(n), T::Weight) => Some(n.weight),
             (Self::LayerNorm(n), T::Weight) => Some(n.weight),
             (Self::LayerNorm(n), T::Bias) => n.bias,
             (Self::CosSin(t), T::Weight) => Some(t),
             (Self::AttnSinks(t), T::Weight) => Some(t),
             (Self::Tensor(t), T::Weight) => Some(t),
-            (Self::Linear(l), T::Weight) => Some(l.weight),
-            (Self::Linear(l), T::Bias) => l.bias,
             (Self::Stored(s), T::Weight) => s.tensor(Role::Codes),
-            (Self::Stored(s), T::AffineScales) => s.tensor(Role::Scale),
-            (Self::Stored(s), T::AffineBiases) => s.tensor(Role::Offset),
-            (Self::Stored(s), T::AffineLinearBias) => s.tensor(Role::Bias),
+            (Self::Stored(s), T::Scale) => s.tensor(Role::Scale),
+            (Self::Stored(s), T::Offset) => s.tensor(Role::Offset),
+            (Self::Stored(s), T::Bias) => s.tensor(Role::Bias),
             (Self::GatedDeltaNet(g), T::GdnConv1d) => Some(g.conv1d),
             (Self::GatedDeltaNet(g), T::GdnALog) => Some(g.a_log),
             (Self::GatedDeltaNet(g), T::GdnDtBias) => Some(g.dt_bias),
@@ -1134,23 +1129,22 @@ pub trait ModelSources {
 /// offset) and its own bias when it has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum WeightTensor {
-    /// The bundle's primary weight (`RmsNorm.weight`,
-    /// `Linear.weight`, a stored linear's codes — packed words, in
-    /// the MLX-affine case — `Embedding.weight`).
+    /// The bundle's primary weight (`RmsNorm.weight`, a stored weight's
+    /// codes — a linear's or an embedding table's, packed words in the
+    /// MLX-affine case).
     Weight,
-    /// The bundle's bias, if present (`Linear.bias`,
-    /// `LayerNorm.bias`). The worker treats absent bias as
-    /// `LoweringError::MissingBias` if a binding asks for it.
+    /// The bundle's bias, if present: a stored linear's own fp bias
+    /// (`[N]`, in activation dtype, its `Bias` role, held where the
+    /// weights manifest declares one), `LayerNorm.bias`. The worker
+    /// treats absent bias as `LoweringError::MissingBias` if a binding
+    /// asks for it.
     Bias,
-    /// A stored linear's scales, one per block (MLX-affine's per-group
-    /// `[N, K / group_size]`).
-    AffineScales,
-    /// A stored linear's offsets, one per block (MLX-affine's per-group
-    /// "biases" — NOT the linear-layer bias).
-    AffineBiases,
-    /// A stored linear's own fp bias (`[N]`, in activation dtype): its
-    /// `Bias` role, held where the weights manifest declares one.
-    AffineLinearBias,
+    /// A stored weight's scales (its `Scale` role), one per block
+    /// (MLX-affine's per-group `[N, K / group_size]`).
+    Scale,
+    /// A stored weight's offsets (its `Offset` role), one per block
+    /// (MLX-affine's per-group "biases" — NOT the linear-layer bias).
+    Offset,
     // ── MoE bundle tensors ──────────────────────────────────────────
     //
     // Valid against a routed-experts `SourceRef::Bundle` (its roles: `BUNDLE_ROLES`). Each
