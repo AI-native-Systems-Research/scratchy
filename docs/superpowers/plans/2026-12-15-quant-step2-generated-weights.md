@@ -91,14 +91,22 @@ fields) are what keeps fp8 from flowing, and the dense linear has no scheme.
   A copied tensor's dtype and shape are checked once, where it leaves the store.
 
 **The bundle.**
-- `#[forward]` emits the bundle struct (`gate`, `up` and `down` banks) and its `RoleExtents`
-  (`[E, K, N]` read off each bank's codes).
-- `scratchy_tensors::stored::Bundle::bank(BundleRole) -> Option<&dyn Stored>` is how a target
-  reaches a bank:
+- `#[forward]` emits one bundle struct per (bundle kind, each role's holding) and its
+  `RoleExtents`. Each role is held as its layout (`BundleRole::layout`) puts it:
+  - an expert projection: its storage's bank (`[E, K, N]` read off the bank's codes);
+  - a linear of its own (a router's `proj`): at its storage (`role_storage`: the scheme's, or
+    `dense` where an `ignore` entry or the MLX map leaves it), read dense;
+  - a tensor (a gain, a per-expert scale): as stored.
+- A role quantized in the checkpoint but read dense is dequantized by one generic take,
+  `take_dequant`: `w = decode(code) * scale[block] (+ offset[block])` in f32, rounded once. The
+  storage states the codes' number, the word they pack into and each block tensor's element, so
+  no format is a Rust case. It is byte-identical to MLX's affine dequant at 2, 3, 4 and 8 bits.
+- `scratchy_tensors::stored::Bundle::role(BundleRole) -> Option<&dyn Stored>` is how a target
+  reaches a role (`GpuTensor` is `Stored` as its own codes):
   - Metal's `SourceRef::Bundle` maps `WeightTensor` to `(BundleRole, Role)` through one const
     table;
   - Spyre's bindings read `field.gate.codes` as rows (`[E·N, K']`, the staged shape it states
-    today).
+    today), and a dense role's field as is.
 - A family whose layers sit at different storages (OptiQ's per-layer expert widths) is the
   slice that first needs it, and gets a generated enum over those storages there. Until then it
   is a `compile_error!` naming the field.
@@ -106,9 +114,10 @@ fields) are what keeps fp8 from flowing, and the dense linear has no scheme.
 **Slices.** Each one is gated:
 1. gemma-4's `SwitchGluExpertsLayer` (MLX stacked on Metal; fp8 per-expert and bf16 fused on
    Spyre);
-2. `FusedMoE` / `SharedFusedMoE` (with the per-layer enum);
-3. gpt-oss (MXFP4, linear biases);
-4. the routers (`GemmaRouterLayer`, the routers dequantized at load);
+2. gemma-4's router (`GemmaRouterLayer`): the general bundle and the generic dequant, which
+   `FusedMoE`'s router role needs;
+3. `FusedMoE` / `SharedFusedMoE` (with the per-layer enum);
+4. gpt-oss (MXFP4, linear biases);
 5. the DeepSeek pair.
 
 ## 2e. The weight kinds
