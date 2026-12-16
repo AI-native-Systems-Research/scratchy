@@ -1065,7 +1065,7 @@ impl WeightBytes {
     fn routed(b: &MoeBlock) -> u64 {
         let (inter, hidden) = (b.inter.get(), b.hidden.get());
         let (w, codes) = (b.quant.widths, b.quant.codes);
-        let at = |n, k, bits| Self::stored(n, k, codes.format(), codes.group(), bits);
+        let at = |n, k, bits| Self::stored(n, k, codes.format(), codes.group().get(), bits);
         let expert = (w.gate.map_or(0, |g| at(inter, hidden, g)))
             + at(inter, hidden, w.up)
             + at(hidden, inter, w.down);

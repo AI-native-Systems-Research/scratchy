@@ -740,27 +740,14 @@ impl AffineCodesTarget {
         }
     }
 
-    /// [`Self::for_bits`] for codes stored `format`: as written unless the format's kernels read
-    /// them rewritten ([`MetalCodes::rewritable`]).
+    /// [`Self::for_bits`] for codes of family `format`: as written unless its kernels read them
+    /// rewritten ([`crate::tape::codes::CodesFormat::rewritable`]).
     pub fn for_codes(self, format: crate::tape::codes::CodesFormat, bits: u32) -> AffineCodes {
-        match MetalCodes::of(format).rewritable {
+        match format.rewritable() {
             true => self.for_bits(bits),
             false => AffineCodes::AsWritten,
         }
     }
-}
-
-/// What metal's kernels make of a storage format ([`crate::tape::codes::CodesFormat`]'s rows): the
-/// one table the lowering reads a format's kernel facts from.
-#[derive(Clone, Copy, Debug)]
-pub struct MetalCodes {
-    /// Whether its kernels may read its codes stored otherwise than written (offset-8, planes:
-    /// MLX-affine's 4-bit codes, [`AffineCodesTarget::for_bits`]).
-    pub rewritable: bool,
-    /// How its NAX expert GEMM fills a W tile.
-    pub nax: NaxLoader,
-    /// How its W4A8 expert GEMM (int8 activations, the matrix unit's int8 lane) reads its codes.
-    pub w4a8: W4a8Weights,
 }
 
 /// How a W4A8 expert GEMM (`quantized_qmm_nax.metal`) reads a format's codes.
@@ -779,23 +766,6 @@ pub enum W4a8Weights {
     /// gpt-oss-20b (32 experts, top 4), TTFT of the bf16 producer against this GEMM: 128 tokens
     /// +25%, 192 +9%, 256 even, 384 −7%, 512 −6%, 1024 −13%.
     StagedE2m1,
-}
-
-impl MetalCodes {
-    pub const fn of(format: crate::tape::codes::CodesFormat) -> Self {
-        match format {
-            crate::tape::codes::CodesFormat::Affine => Self {
-                rewritable: true,
-                nax: NaxLoader::Block,
-                w4a8: W4a8Weights::Int4Offset8,
-            },
-            crate::tape::codes::CodesFormat::Mxfp4 => Self {
-                rewritable: false,
-                nax: NaxLoader::Producer,
-                w4a8: W4a8Weights::StagedE2m1,
-            },
-        }
-    }
 }
 
 /// How a NAX expert GEMM fills its W tile (`quantized_qmm_nax.metal`'s `qmm_t_nax_impl`).

@@ -1385,7 +1385,7 @@ pub fn mxfp4_gather_qmm_w4a8_splitk_static_name(
                     codes.format().mode(),
                     dtype.symbol_infix(),
                     codes_scale_infix(codes.format(), scale_dtype),
-                    codes.group(),
+                    codes.group().get(),
                     split.ways(),
                 )
                 .into_boxed_str(),
