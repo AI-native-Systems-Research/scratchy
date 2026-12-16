@@ -4249,7 +4249,9 @@ mod scalar_mul_weight_fold_tests {
 
     /// An `n` by `k` weight at the scheme Spyre's fp8 gemm row computes.
     pub(super) fn fp8_weight(n: u32, k: u32) -> GemmWeight {
-        let scheme = scratchy_triton_splice::FP8_ROW.only().expect("one scheme");
+        let scheme = scratchy_triton_splice::E4M3_PER_CHANNEL_ROW
+            .only()
+            .expect("one scheme");
         GemmWeight::mint(scheme, n, k).expect("a per-row scale tiles any weight")
     }
 
