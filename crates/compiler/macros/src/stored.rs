@@ -81,13 +81,13 @@ fn dtype(number: Number, what: &str, storage: &Storage) -> TokenStream {
         );
     };
     let d = format_ident!("{d:?}");
-    quote!(::scratchy_layers::stored::Elem::Stated(::scratchy_tensors::DType::#d))
+    quote!(::scratchy_layers::stored::Stated::<::scratchy_layers::stored::dtype::#d>::RULE)
 }
 
 fn blocked(b: &Blocked, field: &str, role: StoredRole, storage: &Storage) -> Role {
     let elem = match b.elem {
         ScaleElem::Stated(n) => dtype(n, field, storage),
-        ScaleElem::Checkpoint => quote!(::scratchy_layers::stored::Elem::Checkpoint),
+        ScaleElem::Checkpoint => quote!(::scratchy_layers::stored::Checkpoint),
     };
     Role {
         field: format_ident!("{field}"),
@@ -106,7 +106,7 @@ fn roles(storage: &Storage, bias: bool) -> Vec<Role> {
         suffix: storage.codes.suffix.clone(),
         elem: match storage.codes.elem {
             CodesElem::Stated { word, .. } => dtype(word, "codes word", storage),
-            CodesElem::Act => quote!(::scratchy_layers::stored::Elem::Act),
+            CodesElem::Act => quote!(::scratchy_layers::stored::Act),
         },
         block: None,
     }];
@@ -126,7 +126,7 @@ fn roles(storage: &Storage, bias: bool) -> Vec<Role> {
             field: format_ident!("act_scale"),
             role: StoredRole::ActScale,
             suffix: suffix.clone(),
-            elem: quote!(::scratchy_layers::stored::Elem::Checkpoint),
+            elem: quote!(::scratchy_layers::stored::Checkpoint),
             block: Some(*block),
         });
     }
@@ -135,7 +135,7 @@ fn roles(storage: &Storage, bias: bool) -> Vec<Role> {
             field: format_ident!("bias"),
             role: StoredRole::Bias,
             suffix: "bias".to_string(),
-            elem: quote!(::scratchy_layers::stored::Elem::Act),
+            elem: quote!(::scratchy_layers::stored::Act),
             block: None,
         });
     }
@@ -283,9 +283,51 @@ fn row_width(role: &Role, storage: &Storage, k: u32) -> u32 {
     }
 }
 
-/// The expression loading a linear at `load`, evaluating to `anyhow::Result<__stored::_>`.
-/// `parts` are the expressions of its checkpoint prefixes (each a `String`), one per part.
-pub fn load_expr(load: &StoredLoad, parts: &[TokenStream]) -> TokenStream {
+/// Each checkpoint name of the tensor whose layer-0 name is the argument, one per layer of the
+/// field a load runs over (one, a field of no layers).
+pub type Names<'a> = &'a dyn Fn(&str) -> Vec<String>;
+
+/// The `&'static str` expression of a tensor's name, its `names` one per layer, at the load's
+/// `layer`: its literal, or a static table of every layer's literal, indexed.
+fn name_tokens(names: Vec<String>) -> TokenStream {
+    match &names[..] {
+        [one] => quote!(#one),
+        _ => {
+            let n = Literal::usize_unsuffixed(names.len());
+            quote!({
+                static __NAMES: [&str; #n] = [#(#names),*];
+                __NAMES[layer as usize]
+            })
+        }
+    }
+}
+
+/// The `[&'static str; E]` expression of `E` tensors' names, each's `per_tensor` one per layer,
+/// at the load's `layer`: their literals, or a static table of every layer's, indexed.
+fn names_tokens(per_tensor: Vec<Vec<String>>) -> TokenStream {
+    let layers = per_tensor.first().map_or(0, Vec::len);
+    let per_layer: Vec<Vec<&String>> = (0..layers)
+        .map(|l| per_tensor.iter().map(|names| &names[l]).collect())
+        .collect();
+    match &per_layer[..] {
+        [one] => quote!([#(#one),*]),
+        _ => {
+            let (n, e) = (
+                Literal::usize_unsuffixed(per_layer.len()),
+                Literal::usize_unsuffixed(per_tensor.len()),
+            );
+            let rows = per_layer.iter().map(|names| quote!([#(#names),*]));
+            quote!({
+                static __NAMES: [[&str; #e]; #n] = [#(#rows),*];
+                __NAMES[layer as usize]
+            })
+        }
+    }
+}
+
+/// The expression loading a linear at `load`, evaluating to `anyhow::Result<__stored::_>`, its
+/// tensors at `names`.
+pub fn load_expr(load: &StoredLoad, names: Names) -> TokenStream {
     let storage = &load.storage;
     let checkpoint = match &load.source {
         StoredSource::Checkpoint(c) => c,
@@ -300,6 +342,7 @@ pub fn load_expr(load: &StoredLoad, parts: &[TokenStream]) -> TokenStream {
         }
     };
     let name = ident(storage, checkpoint.bias);
+    let parts = &checkpoint.prefixes[..];
     let fields = roles(storage, checkpoint.bias)
         .iter()
         .map(|r| {
@@ -308,10 +351,9 @@ pub fn load_expr(load: &StoredLoad, parts: &[TokenStream]) -> TokenStream {
             match parts {
                 [p] => {
                     let n = Literal::usize_unsuffixed(numel(r, storage, checkpoint) as usize);
+                    let name = name_tokens(names(&format!("{p}.{suffix}")));
                     quote! {
-                        #f: ::scratchy_layers::stored::take(
-                            gw, &::std::format!("{}.{}", #p, #suffix), #elem, #n,
-                        )?
+                        #f: ::scratchy_layers::stored::take(gw, #name, #elem, #n)?
                     }
                 }
                 _ => {
@@ -327,7 +369,7 @@ pub fn load_expr(load: &StoredLoad, parts: &[TokenStream]) -> TokenStream {
                     let rows = Literal::usize_unsuffixed(checkpoint.rows as usize);
                     let names = parts
                         .iter()
-                        .map(|p| quote!(&::std::format!("{}.{}", #p, #suffix)));
+                        .map(|p| name_tokens(names(&format!("{p}.{suffix}"))));
                     quote! {
                         #f: ::scratchy_layers::stored::take_rows(
                             gw, [#(#names),*], #elem, #rows, [#(#row),*],
@@ -662,8 +704,8 @@ fn number_tokens(number: Number) -> TokenStream {
     }
 }
 
-/// `number` and the dtype a tensor of it is held as, as a `scratchy_layers::stored::Held`.
-fn held_tokens(number: Number, what: &str, storage: &Storage) -> TokenStream {
+/// `number`, held as the dtype a tensor of it is, as a `scratchy_layers::stored::Numbered`.
+fn numbered_tokens(number: Number, what: &str, storage: &Storage) -> TokenStream {
     let Some(d) = number.dtype() else {
         panic!(
             "storage `{}`: its {what} element {number:?} is held as no dtype",
@@ -671,17 +713,21 @@ fn held_tokens(number: Number, what: &str, storage: &Storage) -> TokenStream {
         );
     };
     let (number, d) = (number_tokens(number), format_ident!("{d:?}"));
-    quote!(::scratchy_layers::stored::Held { number: #number, dtype: ::scratchy_tensors::DType::#d })
+    quote!(::scratchy_layers::stored::Numbered::<::scratchy_layers::stored::dtype::#d>::of(#number))
 }
 
-/// A scale's or offset's tensor as `take_dequant` reads it.
-fn blocks_tokens(b: &Blocked, what: &str, storage: &Storage) -> TokenStream {
+/// A scale's or offset's tensor as `take_dequant` reads it, of the weight whose tensors sit under
+/// `path`.
+fn blocks_tokens(
+    b: &Blocked,
+    what: &str,
+    storage: &Storage,
+    path: &str,
+    names: Names,
+) -> TokenStream {
     let elem = match b.elem {
-        ScaleElem::Stated(n) => {
-            let held = held_tokens(n, what, storage);
-            quote!(::scratchy_layers::stored::BlockElem::Stated(#held))
-        }
-        ScaleElem::Checkpoint => quote!(::scratchy_layers::stored::BlockElem::Checkpoint),
+        ScaleElem::Stated(n) => numbered_tokens(n, what, storage),
+        ScaleElem::Checkpoint => quote!(::scratchy_layers::stored::Checkpoint),
     };
     let side = |extent: Extent, axis: Axis| match extent {
         Extent::Count(c) => {
@@ -695,27 +741,25 @@ fn blocks_tokens(b: &Blocked, what: &str, storage: &Storage) -> TokenStream {
         ),
     };
     let (rows, cols) = (side(b.block[0], Axis::N), side(b.block[1], Axis::K));
-    let suffix = &b.suffix;
-    quote!(::scratchy_layers::stored::Blocks { suffix: #suffix, elem: #elem, block: [#rows, #cols] })
+    let name = name_tokens(names(&format!("{path}.{}", b.suffix)));
+    quote!(::scratchy_layers::stored::Blocks { name: #name, elem: #elem, block: [#rows, #cols] })
 }
 
-/// The expression taking a weight `[rows, k]` at `storage` whose tensors sit at `path` (an
-/// expression of a `&str`), as the dense weight its op reads.
-fn dense_expr(storage: &Storage, path: TokenStream, [rows, k]: [u32; 2]) -> TokenStream {
+/// The expression taking a weight `[rows, k]` at `storage` whose tensors sit under `path` (its
+/// layer-0 name), as the dense weight its op reads.
+fn dense_expr(storage: &Storage, path: &str, names: Names, [rows, k]: [u32; 2]) -> TokenStream {
     let (rows, k) = (
         Literal::usize_unsuffixed(rows as usize),
         Literal::usize_unsuffixed(k as usize),
     );
     let (elem, word) = match storage.codes.elem {
         CodesElem::Act => {
-            let suffix = &storage.codes.suffix;
-            return quote!({
-                let __path: &str = #path;
+            let name = name_tokens(names(&format!("{path}.{}", storage.codes.suffix)));
+            return quote! {
                 ::scratchy_layers::stored::take_shaped(
-                    gw, &::std::format!("{__path}.{}", #suffix),
-                    ::scratchy_layers::stored::Elem::Act, [#rows, #k],
+                    gw, #name, ::scratchy_layers::stored::Act, [#rows, #k],
                 )?
-            });
+            };
         }
         CodesElem::Stated { elem, word } => (elem, word),
     };
@@ -725,34 +769,36 @@ fn dense_expr(storage: &Storage, path: TokenStream, [rows, k]: [u32; 2]) -> Toke
             storage.name
         );
     };
-    let suffix = &storage.codes.suffix;
+    let name = name_tokens(names(&format!("{path}.{}", storage.codes.suffix)));
     let (code, word) = (
         number_tokens(elem),
-        held_tokens(word, "codes word", storage),
+        numbered_tokens(word, "codes word", storage),
     );
-    let scale = blocks_tokens(scale, "scale", storage);
+    let scale = blocks_tokens(scale, "scale", storage, path, names);
     let offset = match &storage.offset {
         Blocks::Stored(o) => {
-            let o = blocks_tokens(o, "offset", storage);
+            let o = blocks_tokens(o, "offset", storage, path, names);
             quote!(Some(#o))
         }
-        Blocks::Absent => quote!(None),
+        Blocks::Absent => quote!(::core::option::Option::<
+            ::scratchy_layers::stored::Blocks<::scratchy_layers::stored::Checkpoint>,
+        >::None),
     };
     quote! {
         ::scratchy_layers::stored::take_dequant(
-            gw, #path,
-            ::scratchy_layers::stored::Codes { suffix: #suffix, code: #code, word: #word },
+            gw,
+            ::scratchy_layers::stored::Codes { name: #name, code: #code, word: #word },
             #scale, #offset, [#rows, #k],
         )?
     }
 }
 
-/// The expression loading the bundle `load`, evaluating to `anyhow::Result<__stored::_>`. `path`
-/// is the expression of a checkpoint path (a `&str`) from its layer's concrete one.
-pub fn bundle_load_expr(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -> TokenStream {
+/// The expression loading the bundle `load`, evaluating to `anyhow::Result<__stored::_>`, its
+/// tensors at `names`.
+pub fn bundle_load_expr(load: &BundleLoad, names: Names) -> TokenStream {
     let name = load.held().ident();
     let lit = |n: u32| Literal::usize_unsuffixed(n as usize);
-    let lets = fused_lets(load, path);
+    let lets = fused_lets(load, names);
     let fields = load.roles.iter().map(|r| match r {
         RoleLoad::Bank(b) => {
             let (field, bank) = (format_ident!("{}", b.role.name()), bank_ident(&b.storage));
@@ -770,17 +816,20 @@ pub fn bundle_load_expr(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -
                 );
                 match b.layout {
                     BankLayout::PerExpert => {
-                        let stem = path(&b.stem);
+                        let each = (0..b.experts)
+                            .map(|e| names(&format!("{}.{e}.{leaf}", b.stem)))
+                            .collect();
+                        let each = names_tokens(each);
                         quote! {
-                            #f: ::scratchy_layers::stored::take_experts::<_, #experts>(
-                                gw, #stem, #leaf, #elem, [#rows, #w],
+                            #f: ::scratchy_layers::stored::take_experts(
+                                gw, #each, #elem, [#rows, #w],
                             )?
                         }
                     }
                     _ => {
-                        let name = path(&format!("{}.{leaf}", b.stem));
+                        let name = name_tokens(names(&format!("{}.{leaf}", b.stem)));
                         quote! {
-                            #f: ::scratchy_layers::stored::take_bank(
+                            #f: ::scratchy_layers::stored::take_shaped(
                                 gw, #name, #elem, [#experts, #rows, #w],
                             )?
                         }
@@ -797,7 +846,7 @@ pub fn bundle_load_expr(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -
             k,
         } => {
             let field = format_ident!("{}", role.name());
-            let expr = dense_expr(storage, path(at), [*rows, *k]);
+            let expr = dense_expr(storage, at, names, [*rows, *k]);
             quote!(#field: #expr)
         }
         RoleLoad::Tensor {
@@ -808,7 +857,7 @@ pub fn bundle_load_expr(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -
         } => {
             use scratchy_tensors::bundle_roles::TensorRead;
             let field = format_ident!("{}", role.name());
-            let (name, shape) = (path(at), shape.iter().map(|&d| lit(d)));
+            let (name, shape) = (name_tokens(names(at)), shape.iter().map(|&d| lit(d)));
             let elem = match read {
                 TensorRead::AsStored => quote!(AsStored),
                 TensorRead::Act => quote!(Act),
@@ -816,7 +865,7 @@ pub fn bundle_load_expr(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -
             };
             quote! {
                 #field: ::scratchy_layers::stored::take_shaped(
-                    gw, #name, ::scratchy_layers::stored::Elem::#elem, [#(#shape),*],
+                    gw, #name, ::scratchy_layers::stored::#elem, [#(#shape),*],
                 )?
             }
         }
@@ -830,7 +879,7 @@ pub fn bundle_load_expr(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -
 
 /// The takes of a dense checkpoint's fused tensors, each binding its banks' codes (`__<role>`):
 /// one per tensor its banks' layout names, every fused bank in exactly one.
-fn fused_lets(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -> Vec<TokenStream> {
+fn fused_lets(load: &BundleLoad, names: Names) -> Vec<TokenStream> {
     let fused: Vec<&Bank> = (load.banks())
         .filter(|b| matches!(b.layout, BankLayout::Fused(_)))
         .collect();
@@ -882,11 +931,19 @@ fn fused_lets(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -> Vec<Toke
                 row_width(codes, &first.storage, first.k),
             ]
             .map(|n| Literal::usize_unsuffixed(n as usize));
-            let name = path(&format!("{}.{leaf}", first.stem));
-            quote! {
-                let [#(#vars),*] = ::scratchy_layers::stored::take_parts(
-                    gw, #name, #elem, [#(#extents),*],
-                )?;
+            let name = name_tokens(names(&format!("{}.{leaf}", first.stem)));
+            match parts {
+                // A lone bank is the tensor, whole.
+                [_] => quote! {
+                    let #(#vars),* = ::scratchy_layers::stored::take_shaped(
+                        gw, #name, #elem, [#(#extents),*],
+                    )?;
+                },
+                _ => quote! {
+                    let [#(#vars),*] = ::scratchy_layers::stored::take_parts(
+                        gw, #name, #elem, [#(#extents),*],
+                    )?;
+                },
             }
         })
         .collect()
@@ -1001,9 +1058,9 @@ mod tests {
         }
     }
 
-    /// A load's expression as text, each checkpoint path `path("<layer 0's>")`.
+    /// A load's expression as text, each checkpoint name the literal it is at layer 0.
     fn text(load: &BundleLoad) -> String {
-        bundle_load_expr(load, &|p: &str| quote!(&path(#p)))
+        bundle_load_expr(load, &|p: &str| vec![p.to_string()])
             .to_string()
             .replace(' ', "")
     }
@@ -1025,17 +1082,59 @@ mod tests {
         let text = load_text(gate(storage, BankLayout::PerExpert));
         assert!(
             text.contains(
-                "codes:::scratchy_layers::stored::take_experts::<_,4>(gw,&path(\"x\"),\
-                 \"gate_proj.weight\",\
-                 ::scratchy_layers::stored::Elem::Stated(::scratchy_tensors::DType::Fp8E4m3),\
-                 [8,64],)?"
+                "codes:::scratchy_layers::stored::take_experts(gw,[\"x.0.gate_proj.weight\",\
+                 \"x.1.gate_proj.weight\",\"x.2.gate_proj.weight\",\"x.3.gate_proj.weight\"],\
+                 ::scratchy_layers::stored::Stated::<::scratchy_layers::stored::dtype::Fp8E4m3>\
+                 ::RULE,[8,64],)?"
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "scale:::scratchy_layers::stored::take_experts::<_,4>(gw,&path(\"x\"),\
-                 \"gate_proj.weight_scale\",::scratchy_layers::stored::Elem::Checkpoint,[8,1],)?"
+                "scale:::scratchy_layers::stored::take_experts(gw,[\"x.0.gate_proj.weight_scale\",\
+                 \"x.1.gate_proj.weight_scale\",\"x.2.gate_proj.weight_scale\",\
+                 \"x.3.gate_proj.weight_scale\"],::scratchy_layers::stored::Checkpoint,[8,1],)?"
+            ),
+            "{text}"
+        );
+    }
+
+    /// A layered field's tensors are named by literals: one static table of every layer's names
+    /// a tensor (or a per-expert bank's experts) has, indexed by the load's layer.
+    #[test]
+    fn a_layered_load_names_each_layers_tensors_by_literals() {
+        let layered = |load: &BundleLoad| {
+            bundle_load_expr(load, &|p: &str| vec![format!("l.0.{p}"), format!("l.1.{p}")])
+                .to_string()
+                .replace(' ', "")
+        };
+        let storage = Storage::instantiate(
+            "mlx-affine",
+            vec![("bits".into(), 4), ("group_size".into(), 32)],
+        )
+        .expect("reads");
+        let bundle = |bank| BundleLoad {
+            kind: BundleKind::ExpertBank,
+            roles: vec![RoleLoad::Bank(bank)],
+            family: format_ident!("Experts"),
+        };
+        let text = layered(&bundle(gate(storage, BankLayout::Stacked)));
+        assert!(
+            text.contains(
+                "{static__NAMES:[&str;2]=[\"l.0.x.gate_proj.weight\",\"l.1.x.gate_proj.weight\"];\
+                 __NAMES[layerasusize]}"
+            ),
+            "{text}"
+        );
+        let storage = Storage::instantiate("fp8-per-channel-dynamic", Vec::new()).expect("reads");
+        let text = layered(&bundle(gate(storage, BankLayout::PerExpert)));
+        assert!(
+            text.contains(
+                "{static__NAMES:[[&str;4];2]=[[\"l.0.x.0.gate_proj.weight\",\
+                 \"l.0.x.1.gate_proj.weight\",\"l.0.x.2.gate_proj.weight\",\
+                 \"l.0.x.3.gate_proj.weight\"],[\"l.1.x.0.gate_proj.weight\",\
+                 \"l.1.x.1.gate_proj.weight\",\"l.1.x.2.gate_proj.weight\",\
+                 \"l.1.x.3.gate_proj.weight\"]];__NAMES[layerasusize]}"
             ),
             "{text}"
         );
@@ -1058,7 +1157,7 @@ mod tests {
         ] {
             assert!(
                 text.contains(&format!(
-                    "{role}:::scratchy_layers::stored::take_bank(gw,&path(\"x.{leaf}\"),"
+                    "{role}:::scratchy_layers::stored::take_shaped(gw,\"x.{leaf}\","
                 )) && text.contains(&format!("[4,8,{cols}],)?")),
                 "{role}: {text}"
             );
@@ -1127,7 +1226,7 @@ mod tests {
         assert!(
             text.contains(
                 "let[__gate,__up]=::scratchy_layers::stored::take_parts(gw,\
-                 &path(\"x.gate_up_proj\"),::scratchy_layers::stored::Elem::Act,[4,8,64],)?;"
+                 \"x.gate_up_proj\",::scratchy_layers::stored::Act,[4,8,64],)?;"
             ),
             "{text}"
         );
@@ -1193,24 +1292,23 @@ mod tests {
         );
         let text = text(&load);
         for want in [
-            "proj:::scratchy_layers::stored::take_dequant(gw,&path(\"r.proj\"),\
-             ::scratchy_layers::stored::Codes{suffix:\"weight\",\
+            "proj:::scratchy_layers::stored::take_dequant(gw,\
+             ::scratchy_layers::stored::Codes{name:\"r.proj.weight\",\
              code:::scratchy_tensors::stored::Number::Uint(8u8),",
-            "::scratchy_layers::stored::Blocks{suffix:\"scales\",\
-             elem:::scratchy_layers::stored::BlockElem::Checkpoint,block:[Some(1),Some(64)]},\
-             Some(::scratchy_layers::stored::Blocks{suffix:\"biases\",",
+            "::scratchy_layers::stored::Blocks{name:\"r.proj.scales\",\
+             elem:::scratchy_layers::stored::Checkpoint,block:[Some(1),Some(64)]},\
+             Some(::scratchy_layers::stored::Blocks{name:\"r.proj.biases\",",
             "[4,128],)?",
-            "scale:::scratchy_layers::stored::take_shaped(gw,&path(\"r.scale\"),\
-             ::scratchy_layers::stored::Elem::AsStored,[128],)?",
+            "scale:::scratchy_layers::stored::take_shaped(gw,\"r.scale\",\
+             ::scratchy_layers::stored::AsStored,[128],)?",
         ] {
             assert!(text.contains(want), "{want}: {text}");
         }
         let text = self::text(&router(Storage::dense()));
         assert!(
             text.contains(
-                "proj:{let__path:&str=&path(\"r.proj\");::scratchy_layers::stored::take_shaped(gw,\
-                 &::std::format!(\"{__path}.{}\",\"weight\"),::scratchy_layers::stored::Elem::Act,\
-                 [4,128],)?}"
+                "proj:::scratchy_layers::stored::take_shaped(gw,\"r.proj.weight\",\
+                 ::scratchy_layers::stored::Act,[4,128],)?"
             ),
             "{text}"
         );

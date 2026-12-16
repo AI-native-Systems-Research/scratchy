@@ -3019,6 +3019,35 @@ fn layer_templated_prefix_expr(
     );
 }
 
+/// The checkpoint name of the tensor whose layer-0 name is `layer0`, at each of `layers` layers:
+/// `<root>.<layer>.<tail>`, its root the decoder's (`model.layers`), the vision tower's or an
+/// MM decoder's, as [`layer_templated_prefix_expr`] names it at load.
+fn layer_names(
+    layer0: &str,
+    layers: u32,
+    vision_layered_root_with_zero: Option<&str>,
+    decoder_layered_root_with_zero: Option<&str>,
+) -> Vec<String> {
+    let (root, tail) = match layer0.strip_prefix("model.layers.0.") {
+        Some(tail) => ("model.layers", tail),
+        None => {
+            let (zero, tail) = [vision_layered_root_with_zero, decoder_layered_root_with_zero]
+                .into_iter()
+                .flatten()
+                .find_map(|zero| Some((zero, layer0.strip_prefix(zero)?)))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "layered tensor `{layer0}` doesn't start with `model.layers.0.` or the \
+                         per-arch vision/decoder layered root"
+                    )
+                });
+            let root = (zero.strip_suffix(".0.").or_else(|| zero.strip_suffix(".0"))).unwrap_or(zero);
+            (root, tail)
+        }
+    };
+    (0..layers).map(|layer| format!("{root}.{layer}.{tail}")).collect()
+}
+
 /// Strip the `model.layers.0.` prefix to recover the per-layer
 /// suffix string the `load_layered_*` helpers in
 /// `scratchy_layers::loaders` take. E.g. `"model.layers.0.input_layernorm"`
@@ -3070,14 +3099,13 @@ fn emit_unindexed_let(name: &syn::Ident, plan: &FieldLoad) -> TokenStream {
             let #name = gw.take(#key)?;
         },
         FieldLoad::Stored(load) => {
-            let parts: Vec<TokenStream> = load.prefixes().iter().map(|p| quote!(#p)).collect();
-            let expr = crate::stored::load_expr(load, &parts);
+            let expr = crate::stored::load_expr(load, &|path: &str| vec![path.to_string()]);
             quote! {
                 let #name = #expr?;
             }
         }
         FieldLoad::Bundle(load) => {
-            let expr = crate::stored::bundle_load_expr(load, &|path: &str| quote!(#path));
+            let expr = crate::stored::bundle_load_expr(load, &|path: &str| vec![path.to_string()]);
             quote! {
                 let #name = #expr?;
             }
@@ -3297,12 +3325,10 @@ fn emit_layered_load_body(
                 per_layer.is_none(),
                 "a stored linear's layers are held at one storage, one struct"
             );
-            let parts: Vec<TokenStream> = (load.prefixes().iter())
-                .map(|p| {
-                    layer_templated_prefix_expr(p, vision_zero_prefix_ref, decoder_zero_prefix_ref)
-                })
-                .collect();
-            let expr = crate::stored::load_expr(load, &parts);
+            let names = |path: &str| {
+                layer_names(path, n_layers, vision_zero_prefix_ref, decoder_zero_prefix_ref)
+            };
+            let expr = crate::stored::load_expr(load, &names);
             quote! {
                 (0u32..#n_lit)
                     .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
@@ -3339,12 +3365,7 @@ fn emit_layered_load_body(
         }
         FieldLoad::Bundle(load) => {
             let path = |path: &str| {
-                let path = layer_templated_prefix_expr(
-                    path,
-                    vision_zero_prefix_ref,
-                    decoder_zero_prefix_ref,
-                );
-                quote!(&#path)
+                layer_names(path, n_layers, vision_zero_prefix_ref, decoder_zero_prefix_ref)
             };
             // Layers held apart load each at its own struct, into their family's enum: one load
             // per struct, the layers it holds matched to it (the last struct's, every other).
@@ -5775,16 +5796,17 @@ mod tests {
         }));
         let ts = emit_layered_load_body(&plan, 32, None, "model.layers", None).to_string();
         assert_eq!(ts.matches("take_rows").count(), 2, "{ts}");
-        for p in [
-            "\"self_attn.q_proj\"",
-            "\"self_attn.k_proj\"",
-            "\"self_attn.v_proj\"",
-        ] {
-            assert_eq!(ts.matches(p).count(), 2, "{p} in {ts}");
+        // Every layer's part of every role, a literal of the field's table.
+        for p in ["q_proj", "k_proj", "v_proj"] {
+            for (layer, role) in [(0, "weight"), (31, "weight"), (0, "bias"), (31, "bias")] {
+                let name = format!("\"model.layers.{layer}.self_attn.{p}.{role}\"");
+                assert_eq!(ts.matches(&name).count(), 1, "{name} in {ts}");
+            }
         }
+        assert!(!ts.contains("format !"), "{ts}");
         assert!(ts.contains("3072 , [2048]"), "{ts}");
         assert!(ts.contains("3072 , []"), "{ts}");
-        assert!(ts.contains("Elem :: Act"), "{ts}");
+        assert!(ts.contains("stored :: Act ,"), "{ts}");
         assert!(ts.contains("DenseBiased"), "{ts}");
     }
 

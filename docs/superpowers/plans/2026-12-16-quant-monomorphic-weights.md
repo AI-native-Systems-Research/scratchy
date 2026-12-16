@@ -81,6 +81,29 @@ gate is a diff of the tape tables, normalized for the binding encoding only.
   afterwards.
 - `Elem` and the per-take checks go.
 
+*Built.*
+- **Rules as types.** `scratchy_layers::stored` types each rule: `Stated<D>` (with a marker
+  `dtype::D` per `DType`), `Checkpoint`, `Act`, `AsStored`, `F32`, and `Numbered<D>`, a stated
+  word with the number a dequant decodes it as. Each implements `Elem` (`const HOLD`: as stored,
+  cast to the activation dtype, or widened to `f32`; `fn stated`: the dtype the header must
+  carry). The takes are generic over the rule, so each call is compiled to its own. A dequant's
+  scale and offset decode through `Decoded`, implemented by `Numbered<D>` (the stated number)
+  and `Checkpoint` (the header's float).
+- **The one door.** `GpuWeights::door` checks a header against a `Declared` (`Shape` exact,
+  `Numel`, or `RowsOf` for a packed part) and against the rule's dtype, before any byte is read.
+  `take_whole`, `remove_part` and `row_part` call it. The checks after upload are gone.
+- **Literal names.** The expansion computes every stored load's tensor name (`layer_names`),
+  emitting it as a literal, or as a `static` table indexed by layer, with a `[[&str; E]; L]`
+  table for a per-expert bank.
+- **Banks.** A bank is `[E, N, W]` exactly: `take_bank` and its `[E·N, W]` reading are gone. A
+  lone fused bank is `take_shaped`, and `take_parts` const-asserts two banks or more.
+
+*Kept, and named.*
+- The loads that aren't stored-storage loads (RMS and layer norms, Gated DeltaNet, a raw
+  tensor) still template their names at runtime (`layer_templated_prefix_expr`).
+- A linear is still declared by `Numel`, because an MLX `MultiLinear` stores its rows as
+  `[H, R, C]` and a dense one as `[H·R, C]`.
+
 **M3. A loaded weight is resident by construction.** The allocator mints the buffer when it
 loads the tensor. The struct holds it, so the binder reads a `(Buffer, u64)` field, and
 `NotResident` and `buffer_for` leave the load path.
