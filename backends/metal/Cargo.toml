@@ -26,7 +26,6 @@ exclude = ["crates/tui"]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/AI-native-Systems-Research/scratchy"
 
 # The versions and features are the root workspace's, row for row (the root's Cargo.toml says why
 # each is set as it is).
