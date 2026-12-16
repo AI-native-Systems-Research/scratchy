@@ -529,46 +529,30 @@ impl Storage {
         Self::instantiate(name, params)
     }
 
-    /// Its packed codes as a [`scratchy_tensors::codes`] row, at the code width and the scale's
-    /// group: codes packed into words beside a scale per `[1, group]` block, the row the scale's
-    /// element and whether it has an offset pick. `None` for every other storage.
-    pub fn codes(&self) -> Option<scratchy_tensors::Codes> {
-        let CodesElem::Stated { elem, word } = self.codes.elem else {
-            return None;
-        };
-        let Blocks::Stored(scale) = &self.scale else {
-            return None;
-        };
-        if word == elem {
-            return None;
-        }
-        let scale_elem = match scale.elem {
-            ScaleElem::Checkpoint => scratchy_tensors::CodesScale::Float,
-            ScaleElem::Stated(Number::Float {
-                signed: false,
-                man: 0,
-                ..
-            }) => scratchy_tensors::CodesScale::E8m0,
-            ScaleElem::Stated(_) => return None,
-        };
-        let [Extent::Count(1), Extent::Count(group)] = scale.block else {
-            return None;
-        };
-        let biased = matches!(self.offset, Blocks::Stored(_));
-        let row = (scratchy_tensors::CodesFormat::ALL.iter())
-            .find(|f| f.scale() == scale_elem && f.has_biases() == biased)?;
-        scratchy_tensors::Codes::new(*row, elem.bits(), group)
-    }
-
     /// Whether its codes pack into words.
     pub fn packs_codes(&self) -> bool {
         self.scheme().packed().is_some()
     }
 
-    /// The `(group_size, bits)` of its codes, where they are an MLX-affine row's.
+    /// The `(group, bits)` of its codes where they are unsigned integers of `bits` packed into
+    /// words, each run of `group` along a row scaled and offset by its block's
+    /// (`w = scale · q + offset`).
     pub fn affine(&self) -> Option<(u32, u32)> {
-        let codes = self.codes()?;
-        codes.is_affine().then(|| (codes.group(), codes.bits()))
+        let CodesElem::Stated {
+            elem: Number::Uint(bits),
+            word,
+        } = self.codes.elem
+        else {
+            return None;
+        };
+        let (Blocks::Stored(scale), Blocks::Stored(offset)) = (&self.scale, &self.offset) else {
+            return None;
+        };
+        let [Extent::Count(1), Extent::Count(group)] = scale.block else {
+            return None;
+        };
+        (word != Number::Uint(bits) && offset.block == scale.block)
+            .then_some((group, u32::from(bits)))
     }
 
     /// The suffix of its scale tensor, if it has one.
@@ -2232,7 +2216,7 @@ mod tests {
         );
         let facts = int8.scheme();
         assert_eq!(facts.packed(), None);
-        assert!(facts.act.is_some() && int8.codes().is_none());
+        assert!(facts.act.is_some() && int8.affine().is_none());
     }
 
     /// A storage of `schemes.json` reads its number formats and blocks as stated: MXFP4's E2M1
@@ -2294,7 +2278,7 @@ mod tests {
             (&dense.scale, &dense.offset),
             (&Blocks::Absent, &Blocks::Absent)
         );
-        assert!(dense.is_dense() && dense.codes().is_none());
+        assert!(dense.is_dense() && dense.affine().is_none());
     }
 
     /// axteam/Qwen3.8-27B-FP8-dynamic's whole `ignore` list, verbatim: each regex keeps what the

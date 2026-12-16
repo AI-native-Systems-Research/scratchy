@@ -742,7 +742,7 @@ impl AffineCodesTarget {
 
     /// [`Self::for_bits`] for codes stored `format`: as written unless the format's kernels read
     /// them rewritten ([`MetalCodes::rewritable`]).
-    pub fn for_codes(self, format: scratchy_tensors::CodesFormat, bits: u32) -> AffineCodes {
+    pub fn for_codes(self, format: crate::tape::codes::CodesFormat, bits: u32) -> AffineCodes {
         match MetalCodes::of(format).rewritable {
             true => self.for_bits(bits),
             false => AffineCodes::AsWritten,
@@ -750,7 +750,7 @@ impl AffineCodesTarget {
     }
 }
 
-/// What metal's kernels make of a storage format ([`scratchy_tensors::CodesFormat`]'s rows): the
+/// What metal's kernels make of a storage format ([`crate::tape::codes::CodesFormat`]'s rows): the
 /// one table the lowering reads a format's kernel facts from.
 #[derive(Clone, Copy, Debug)]
 pub struct MetalCodes {
@@ -782,14 +782,14 @@ pub enum W4a8Weights {
 }
 
 impl MetalCodes {
-    pub const fn of(format: scratchy_tensors::CodesFormat) -> Self {
+    pub const fn of(format: crate::tape::codes::CodesFormat) -> Self {
         match format {
-            scratchy_tensors::CodesFormat::Affine => Self {
+            crate::tape::codes::CodesFormat::Affine => Self {
                 rewritable: true,
                 nax: NaxLoader::Block,
                 w4a8: W4a8Weights::Int4Offset8,
             },
-            scratchy_tensors::CodesFormat::Mxfp4 => Self {
+            crate::tape::codes::CodesFormat::Mxfp4 => Self {
                 rewritable: false,
                 nax: NaxLoader::Producer,
                 w4a8: W4a8Weights::StagedE2m1,

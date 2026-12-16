@@ -427,9 +427,12 @@ pub const MXFP4_ROW: scratchy_tensors::stored::Row = {
 
 /// ⭐ THE EXPERT KERNELS' ROWS, each with the dequant its kernels monomorphize on: a bank runs on
 /// the first row that computes its scheme.
-pub const EXPERT_ROWS: [(scratchy_tensors::stored::Row, scratchy_tensors::CodesFormat); 2] = [
-    (AFFINE_ROW, scratchy_tensors::CodesFormat::Affine),
-    (MXFP4_ROW, scratchy_tensors::CodesFormat::Mxfp4),
+pub const EXPERT_ROWS: [(
+    scratchy_tensors::stored::Row,
+    crate::tape::codes::CodesFormat,
+); 2] = [
+    (AFFINE_ROW, crate::tape::codes::CodesFormat::Affine),
+    (MXFP4_ROW, crate::tape::codes::CodesFormat::Mxfp4),
 ];
 
 /// [`EXPERT_ROWS`]' rows, as the front end takes the banks a target computes.

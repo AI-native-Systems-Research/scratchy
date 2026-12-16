@@ -1264,12 +1264,12 @@ impl W4a8Rows {
 /// A kernel's `_s_` infix for weights stored `format`: their scales' own dtype — the model's float
 /// scale dtype, or `e8m0` for MXFP4's exponent bytes.
 pub fn codes_scale_infix(
-    format: scratchy_tensors::CodesFormat,
+    format: crate::tape::codes::CodesFormat,
     scale_dtype: ScaleDtype,
 ) -> &'static str {
     match format.scale() {
-        scratchy_tensors::CodesScale::Float => scale_dtype.symbol_infix(),
-        scratchy_tensors::CodesScale::E8m0 => "e8m0",
+        crate::tape::codes::CodesScale::Float => scale_dtype.symbol_infix(),
+        crate::tape::codes::CodesScale::E8m0 => "e8m0",
     }
 }
 
@@ -1360,7 +1360,7 @@ pub const MXFP4_GROUPED_SPLIT: W4a8SplitK = W4a8SplitK::Ways4;
 pub fn mxfp4_gather_qmm_w4a8_splitk_static_name(
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    codes: scratchy_tensors::Codes,
+    codes: crate::tape::codes::Codes,
     split: W4a8SplitK,
 ) -> &'static str {
     use std::collections::HashMap;
@@ -1368,7 +1368,7 @@ pub fn mxfp4_gather_qmm_w4a8_splitk_static_name(
     type Key = (
         DequantDtype,
         ScaleDtype,
-        scratchy_tensors::Codes,
+        crate::tape::codes::Codes,
         W4a8SplitK,
     );
     static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();

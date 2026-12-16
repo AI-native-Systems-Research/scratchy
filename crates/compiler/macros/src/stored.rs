@@ -197,20 +197,11 @@ pub fn struct_def(storage: &Storage, bias: bool) -> TokenStream {
     let name = ident(storage, bias);
     let stored = stored_struct(&name, &roles(storage, bias), storage);
     let inputs = code_inputs(storage, quote!(self.codes.dim(1)));
-    let codes = match (storage.codes.elem, &storage.scale) {
-        (
-            CodesElem::Stated {
-                elem: Number::Uint(bits),
-                ..
-            },
-            Blocks::Stored(Blocked {
-                block: [Extent::Count(1), Extent::Count(group)],
-                ..
-            }),
-        ) => {
+    let codes = match storage.affine() {
+        Some((group, bits)) => {
             let (bits, group) = (
-                Literal::u32_unsuffixed(u32::from(bits)),
-                Literal::u32_unsuffixed(*group),
+                Literal::u32_unsuffixed(bits),
+                Literal::u32_unsuffixed(group),
             );
             Some(quote! {
                 impl ::scratchy_tensors::typed::AffineCodes for #name {
@@ -220,7 +211,7 @@ pub fn struct_def(storage: &Storage, bias: bool) -> TokenStream {
                 }
             })
         }
-        _ => None,
+        None => None,
     };
     quote! {
         #stored
