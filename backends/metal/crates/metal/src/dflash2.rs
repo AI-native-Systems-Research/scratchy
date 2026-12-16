@@ -221,7 +221,9 @@ pub struct VerifyLane {
 /// from the position after them. Baked per drafter with its block and mask token
 /// ([`crate::off_tape`]).
 pub struct DraftAcceptKernel {
-    pub pipeline: crate::off_tape::OffTapePipeline,
+    pipeline: crate::off_tape::OffTapePipeline,
+    /// Its bindings ([`CycleLayout::accept`]), bound again each cycle.
+    table: crate::mtl4_dispatch::StepTable<ACCEPT_BINDINGS>,
 }
 
 /// Splash's target policy over a cycle's sampled verify rows (`dflash2_target_sampling.metal`):
@@ -229,9 +231,15 @@ pub struct DraftAcceptKernel {
 /// with its draft token's target probability, the last row's bonus. Baked per target with its
 /// logits and its drafter's block ([`crate::off_tape`]).
 pub struct TargetSamplingKernels {
-    pub mass: crate::off_tape::OffTapePipeline,
-    pub search: crate::off_tape::OffTapePipeline,
-    pub draw: crate::off_tape::OffTapePipeline,
+    mass: crate::off_tape::OffTapePipeline,
+    search: crate::off_tape::OffTapePipeline,
+    draw: crate::off_tape::OffTapePipeline,
+    /// Each stage's bindings ([`CycleLayout::sampling`]), bound again each sampled cycle.
+    tables: (
+        crate::mtl4_dispatch::StepTable<3>,
+        crate::mtl4_dispatch::StepTable<4>,
+        crate::mtl4_dispatch::StepTable<9>,
+    ),
 }
 
 /// Where one step's cycle reads and writes, in one buffer for `lanes` lanes of `rows`-row blocks,
@@ -345,51 +353,36 @@ pub struct SamplingBindings {
     pub draw: [u64; 9],
 }
 
-/// The target policy's argument tables, one a stage ([`TargetSamplingKernels::encode`]).
-#[derive(Clone)]
-pub struct SamplingTables {
-    pub mass: crate::mtl4_dispatch::StepTable<3>,
-    pub search: crate::mtl4_dispatch::StepTable<4>,
-    pub draw: crate::mtl4_dispatch::StepTable<9>,
-}
-
-impl SamplingTables {
-    pub fn new(device: &crate::shader_cache::Device) -> Result<Self, String> {
-        use crate::mtl4_dispatch::StepTable;
-        Ok(Self {
-            mass: StepTable::new(device)?,
-            search: StepTable::new(device)?,
-            draw: StepTable::new(device)?,
-        })
-    }
+/// A stage's argument table, as a kernel's constructor reports a failure.
+fn table<const N: usize>(
+    device: &crate::shader_cache::Device,
+) -> Result<crate::mtl4_dispatch::StepTable<N>, crate::stream::MetalStreamError> {
+    crate::mtl4_dispatch::StepTable::new(device)
+        .map_err(crate::stream::MetalStreamError::ArgumentTable)
 }
 
 /// Encode `pipeline` over `groups` threadgroups of `threads` onto `encoder` behind a barrier on
-/// everything before it, its buffers bound through `arg_table`.
-fn encode_after(
+/// everything before it, reading `bindings` through `table`.
+fn encode_after<const N: usize>(
     pipeline: &crate::off_tape::OffTapePipeline,
+    table: &mut crate::mtl4_dispatch::StepTable<N>,
     encoder: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+    bindings: &[u64; N],
     groups: u32,
     threads: u32,
 ) {
-    use objc2_metal::{
-        MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions, MTLSize,
-        MTLStages,
-    };
+    use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLSize, MTLStages};
     encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
         MTLStages::Dispatch,
         MTLStages::Dispatch,
         MTL4VisibilityOptions::Device,
     );
-    encoder.setComputePipelineState(pipeline);
-    encoder.setArgumentTable(Some(arg_table));
     let size = |width: u32| MTLSize {
         width: width as usize,
         height: 1,
         depth: 1,
     };
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(threads));
+    table.dispatch(encoder, pipeline, bindings, size(groups), size(threads));
 }
 
 impl DraftAcceptKernel {
@@ -402,21 +395,21 @@ impl DraftAcceptKernel {
             .map(|k| {
                 Ok(Self {
                     pipeline: crate::off_tape::OffTapePipeline::new(device, k)?,
+                    table: table(device)?,
                 })
             })
             .transpose()
     }
 
-    /// Encode the acceptance of `lanes` lanes onto `encoder`, `table` bound to `bindings`
+    /// Encode the acceptance of `lanes` lanes onto `encoder`, reading `bindings`
     /// ([`CycleLayout::accept`]).
     pub fn encode(
-        &self,
+        &mut self,
         encoder: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-        table: &crate::mtl4_dispatch::StepTable<ACCEPT_BINDINGS>,
         bindings: &[u64; ACCEPT_BINDINGS],
         lanes: u32,
     ) {
-        encode_after(&self.pipeline, encoder, table.bind(bindings), lanes, 1);
+        encode_after(&self.pipeline, &mut self.table, encoder, bindings, lanes, 1);
     }
 }
 
@@ -432,38 +425,46 @@ impl TargetSamplingKernels {
                     mass: crate::off_tape::OffTapePipeline::new(device, &k.mass)?,
                     search: crate::off_tape::OffTapePipeline::new(device, &k.search)?,
                     draw: crate::off_tape::OffTapePipeline::new(device, &k.draw)?,
+                    tables: (table(device)?, table(device)?, table(device)?),
                 })
             })
             .transpose()
     }
 
-    /// Encode the policy over `rows` verify rows (`lanes · ROWS`) onto `encoder`, each stage's
-    /// table bound to its `bindings` ([`CycleLayout::sampling`]); a lane that does not sample
-    /// returns at once.
+    /// Encode the policy over `rows` verify rows (`lanes · ROWS`) onto `encoder`, each stage
+    /// reading its `bindings` ([`CycleLayout::sampling`]); a lane that does not sample returns at
+    /// once.
     pub fn encode(
-        &self,
+        &mut self,
         encoder: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-        tables: &SamplingTables,
         bindings: &SamplingBindings,
         rows: u32,
     ) {
-        let mass = tables.mass.bind(&bindings.mass);
+        let (mass, search, draw) = &mut self.tables;
         encode_after(
             &self.mass,
-            encoder,
             mass,
+            encoder,
+            &bindings.mass,
             rows * TARGET_SAMPLING_SHARDS,
             256,
         );
-        let search = tables.search.bind(&bindings.search);
-        encode_after(&self.search, encoder, search, rows, VOCABULARY_THREADS);
-        let draw = tables.draw.bind(&bindings.draw);
+        let threads = VOCABULARY_THREADS;
+        encode_after(
+            &self.search,
+            search,
+            encoder,
+            &bindings.search,
+            rows,
+            threads,
+        );
         encode_after(
             &self.draw,
-            encoder,
             draw,
+            encoder,
+            &bindings.draw,
             rows * VOCABULARY_GROUPS,
-            VOCABULARY_THREADS,
+            threads,
         );
     }
 }

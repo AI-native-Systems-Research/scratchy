@@ -48,14 +48,12 @@ impl ChainAdvanceKernel {
 /// `slot_mapping`/`seqused_k` happen-after any in-flight forward
 /// dispatches that read them.
 pub fn encode_chain_advance_into_mtl4(
-    kernel: &ChainAdvanceKernel,
+    kernel: &mut ChainAdvanceKernel,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
     bindings: &[u64; 6],
     num_reqs: u32,
 ) -> Result<(), MetalStreamError> {
-    use objc2_metal::{
-        MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions, MTLStages,
-    };
+    use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};
     if num_reqs == 0 {
         return Err(MetalStreamError::ShaderCompilationFailed(
             "chain_advance encode: num_reqs=0".into(),
@@ -66,8 +64,6 @@ pub fn encode_chain_advance_into_mtl4(
         MTLStages::Dispatch,
         MTL4VisibilityOptions::Device,
     );
-    encoder.setComputePipelineState(&kernel.pipeline);
-    encoder.setArgumentTable(Some(kernel.table.bind(bindings)));
     // One threadgroup, num_reqs threads. K-step batches have
     // num_reqs <= max_num_seqs which is typically <= 256. Single
     // threadgroup is fine.
@@ -81,7 +77,13 @@ pub fn encode_chain_advance_into_mtl4(
         height: 1,
         depth: 1,
     };
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
+    (kernel.table).dispatch(
+        encoder,
+        &kernel.pipeline,
+        bindings,
+        threadgroups,
+        threads_per_tg,
+    );
     Ok(())
 }
 

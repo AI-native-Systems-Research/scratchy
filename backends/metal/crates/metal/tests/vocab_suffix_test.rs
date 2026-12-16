@@ -187,7 +187,7 @@ fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
                 scales: part(&scales),
                 biases: part(&biases),
             };
-            let draft = SuffixDraft::new(
+            let mut draft = SuffixDraft::new(
                 &device,
                 suffix,
                 lm_head,

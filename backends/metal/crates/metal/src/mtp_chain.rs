@@ -43,21 +43,17 @@ impl MtpChainKernel {
 /// Encode the chain after a head pass onto `encoder`, one threadgroup for each of `num_seqs`
 /// drafting sequences, behind a barrier on everything before it (the pass, its argmax).
 pub fn encode_mtp_chain_into_mtl4(
-    kernel: &MtpChainKernel,
+    kernel: &mut MtpChainKernel,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
     bindings: &[u64; MTP_CHAIN_BINDINGS],
     num_seqs: u32,
 ) {
-    use objc2_metal::{
-        MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions, MTLStages,
-    };
+    use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};
     encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
         MTLStages::Dispatch,
         MTLStages::Dispatch,
         MTL4VisibilityOptions::Device,
     );
-    encoder.setComputePipelineState(&kernel.pipeline);
-    encoder.setArgumentTable(Some(kernel.table.bind(bindings)));
     let threadgroups = MTLSize {
         width: num_seqs as usize,
         height: 1,
@@ -68,5 +64,5 @@ pub fn encode_mtp_chain_into_mtl4(
         height: 1,
         depth: 1,
     };
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads);
+    (kernel.table).dispatch(encoder, &kernel.pipeline, bindings, threadgroups, threads);
 }

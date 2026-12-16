@@ -10,8 +10,12 @@ mod common;
 use objc2_metal::{MTLBuffer as _, MTLSize};
 use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
-use scratchy_target_metal::mtl4_dispatch::{read_slice, shared_slice, shared_zeroed};
-use scratchy_target_metal::select_rows::{SelectFrom, SelectInto, SelectOp, Selection};
+use scratchy_target_metal::mtl4_dispatch::{
+    Mtl4DispatchBatch, StepTable, read_slice, shared_slice, shared_zeroed,
+};
+use scratchy_target_metal::select_rows::{
+    SelectFrom, SelectInto, SelectOp, Selection, encode_select_rows,
+};
 use scratchy_target_metal::specialized_pipeline_cache::{PipelineKey, SpecializedPipelineCache};
 
 #[test]
@@ -103,4 +107,66 @@ fn select_rows_copies_the_variant_each_selector_names() {
         [502, 503],
         "a selector past its variants takes the last"
     );
+}
+
+/// One argument table, bound again between the dispatches of one command buffer, feeds each
+/// dispatch the bindings it had when it was encoded: Metal snapshots a table at each dispatch, which
+/// every kernel-owned table ([`StepTable`]) relies on — an MTP head's argmax a pass, a K-step
+/// chain's argmax a step, a vocabulary suffix's matvec and argmax a pass, all through one table in
+/// one command buffer. Three selections, each in a region of its own and landing in a destination
+/// of its own, through one table: were the table read when the command buffer runs instead, every
+/// dispatch would run the last region's op, and the first two destinations would stay zero.
+#[test]
+fn one_table_rebound_between_dispatches_feeds_each_its_own() {
+    let Some(di) = detect_device() else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    let device = di.device.clone();
+    let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("pipeline cache");
+    let pso = baked_build(
+        &cache,
+        &PipelineKey::new("select_rows", "select_rows", Vec::new()),
+    )
+    .expect("select_rows");
+    let selector = shared_slice(&device, &[0u32]);
+    let words = |i: u32| [100 * (i + 1), 100 * (i + 1) + 1];
+    let dsts: Vec<_> = (0..3).map(|_| shared_zeroed(&device, 16)).collect();
+    // Each region: its op, then its table.
+    let regions: Vec<_> = (dsts.iter().zip(0u32..))
+        .map(|(dst, i)| {
+            let selection = Selection {
+                source: SelectFrom::Table(words(i).to_vec()),
+                stride: 0,
+                len: 2,
+                selector: (selector.clone(), 0),
+                variants: 1,
+                to: SelectInto::Buffer(dst.clone()),
+                at: 0,
+            };
+            let op = SelectOp::new(size_of::<SelectOp>(), &selection, dst.gpuAddress());
+            let mut region = op.bytes().to_vec();
+            region.extend(words(i).iter().flat_map(|w| w.to_le_bytes()));
+            shared_slice(&device, &region)
+        })
+        .collect();
+    let Some(batch) = Mtl4DispatchBatch::begin(&device) else {
+        return;
+    };
+    let _pins: Vec<_> = (regions.iter().chain(&dsts).chain([&selector]))
+        .map(|b| batch.residency().pin(b.clone()))
+        .collect();
+    let mut table = StepTable::new(&device).expect("argument table");
+    for region in &regions {
+        let at = region.gpuAddress();
+        encode_select_rows(&pso, &mut table, batch.encoder(), (at, at), 1);
+    }
+    batch.commit(true);
+    for (dst, i) in dsts.iter().zip(0u32..) {
+        assert_eq!(
+            read_slice::<u32>(dst, 2),
+            words(i),
+            "dispatch {i} ran with its own bindings"
+        );
+    }
 }

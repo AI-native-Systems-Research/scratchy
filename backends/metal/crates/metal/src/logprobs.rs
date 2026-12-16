@@ -206,7 +206,7 @@ pub struct Scored {
 /// `addresses` ([`LogprobsLayout::addresses`]). A Device-visible barrier first: the logits and the
 /// tokens are the step's last writes.
 pub fn encode(
-    kernels: &LogprobsKernels,
+    kernels: &mut LogprobsKernels,
     encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     addresses: &[u64; 7],
     entries: usize,
@@ -219,9 +219,10 @@ pub fn encode(
         MTLStages::Dispatch,
         MTL4VisibilityOptions::Device,
     );
-    encoder.setComputePipelineState(&kernels.pipeline);
-    encoder.setArgumentTable(Some(kernels.table.bind(addresses)));
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+    kernels.table.dispatch(
+        encoder,
+        &kernels.pipeline,
+        addresses,
         MTLSize {
             width: entries,
             height: 1,

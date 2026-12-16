@@ -599,12 +599,24 @@ struct Record {
 /// against the shared event the queue signals after the command buffer — a wait that read it the
 /// moment that event fired could find it not yet delivered, and take a failed command buffer for a
 /// finished one. A slot is armed for its next command buffer only once its last one's word has
-/// arrived ([`Self::arm`]), so each word is its own command buffer's: never charged to the next
+/// arrived ([`Self::drained`]), so each word is its own command buffer's: never charged to the next
 /// one, nor lost to it. Its lock and condition variable are made, and first used, when
 /// the record is, so no commit or wait allocates them.
 pub struct CommitRecord {
     record: std::sync::Mutex<Record>,
     arrived: std::sync::Condvar,
+}
+
+/// A [`CommitRecord`] whose last armed command buffer's word has arrived
+/// ([`CommitRecord::drained`]): what arms it for the next.
+pub(super) struct Drained<'a>(&'a CommitRecord);
+
+impl Drained<'_> {
+    /// Arm the slot for the command buffer of `value`, about to be committed: the word on the one
+    /// before has arrived, so it is never taken for this one's.
+    pub(super) fn arm(self, value: u64) {
+        self.0.record.lock().expect("commit record mutex").armed = value;
+    }
 }
 
 /// What a wait on one command buffer learns from its slot's [`CommitRecord`].
@@ -653,33 +665,15 @@ impl CommitRecord {
         self.arrived.notify_all();
     }
 
-    /// Arm the slot for the command buffer of `value`, about to be committed: once the word on the
-    /// one before has arrived (at once in a steady step, whose wait heard it), so that word is
-    /// never taken for this one's.
-    pub(super) fn arm(&self, value: u64) {
-        let started = std::time::Instant::now();
-        let mut record = self.record.lock().expect("commit record mutex");
-        while record.delivered_for < record.armed {
-            let (next, timeout) = (self.arrived)
-                .wait_timeout(record, std::time::Duration::from_secs(60))
-                .expect("commit record mutex");
-            record = next;
-            if timeout.timed_out() && record.delivered_for < record.armed {
-                eprintln!(
-                    "[scratchy-target-metal] a command buffer's commit feedback is {:?} late; \
-                     waiting for it to commit the next",
-                    started.elapsed(),
-                );
-            }
-        }
-        record.armed = value;
-    }
-
-    /// Block until the word on the slot's command buffer of `value` (or a later one) has arrived:
-    /// at once for a slot that has committed nothing (`value` 0). The slot's command buffer is
-    /// begun again only after this, so nothing of its last commit is still pending when it is.
-    pub(super) fn await_delivered(&self, value: u64) {
-        drop(self.heard(value));
+    /// Block until the word on the command buffer the slot was last armed for has arrived: at
+    /// once for a slot that has committed nothing, and in a steady step, whose wait heard it. The
+    /// slot's command buffer is begun again only after this, so nothing of its last commit is still
+    /// pending when it is; and only what this returns arms it for the next ([`Drained::arm`]), so
+    /// no word is taken for another command buffer's.
+    pub(super) fn drained(&self) -> Drained<'_> {
+        let armed = self.record.lock().expect("commit record mutex").armed;
+        drop(self.heard(armed));
+        Drained(self)
     }
 
     /// What the slot's feedback says of its command buffer of `value`, waiting for the word.
@@ -975,7 +969,7 @@ mod tests {
     #[test]
     fn a_wait_before_the_feedback_arrives_gets_its_answer() {
         let record = CommitRecord::new();
-        record.arm(1);
+        record.drained().arm(1);
         let handler = std::thread::spawn({
             let record = std::sync::Arc::clone(&record);
             move || {
@@ -995,9 +989,9 @@ mod tests {
     #[test]
     fn a_failure_is_still_reported_after_its_slot_is_armed_again() {
         let record = CommitRecord::new();
-        record.arm(1);
+        record.drained().arm(1);
         record.deliver(Delivered::Err("out of memory".into()));
-        record.arm(4);
+        record.drained().arm(4);
         let span = GpuSpan(std::time::Duration::from_micros(7));
         record.deliver(Delivered::Ok(span));
         assert_eq!(
@@ -1010,7 +1004,7 @@ mod tests {
             Heard::Word(Delivered::Ok(span)),
             "the next one"
         );
-        record.arm(7);
+        record.drained().arm(7);
         record.deliver(Delivered::Ok(span));
         assert_eq!(
             record.hear(4),
@@ -1024,7 +1018,7 @@ mod tests {
     #[test]
     fn a_slot_is_armed_again_only_after_its_last_word() {
         let record = CommitRecord::new();
-        record.arm(1);
+        record.drained().arm(1);
         let handler = std::thread::spawn({
             let record = std::sync::Arc::clone(&record);
             move || {
@@ -1032,7 +1026,7 @@ mod tests {
                 record.deliver(Delivered::Err("out of memory".into()));
             }
         });
-        record.arm(4);
+        record.drained().arm(4);
         handler.join().expect("the handler thread");
         assert_eq!(
             record.hear(1),

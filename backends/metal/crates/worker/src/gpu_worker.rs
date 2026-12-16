@@ -88,18 +88,14 @@ struct GrammarMaskHost {
 }
 
 /// GPU-resident form of [`GrammarMaskHost`]: the uploaded bitset / row
-/// buffers + the MTL4
-/// argument table, captured by the forward followup closure to dispatch
-/// the grammar mask just before argmax. `kernels_addr` is a raw pointer
-/// to the worker's `GrammarMaskKernels` (same `'static` trick the argmax
-/// path uses for `argmax_kernels`); valid for the synchronous duration of
-/// the forward call.
+/// buffers and the worker's mask kernels, lent for the forward, captured by
+/// the forward followup closure to dispatch the grammar mask just before argmax.
 #[cfg(feature = "guided-decoding")]
-struct GrammarMaskGpu {
+struct GrammarMaskGpu<'k> {
     allow_bits: scratchy_target_metal::grammar_mask::Buffer,
     rows: scratchy_target_metal::grammar_mask::Buffer,
     num_rows: u32,
-    kernels_addr: usize,
+    kernels: &'k mut scratchy_target_metal::grammar_mask::GrammarMaskKernels,
 }
 
 /// A worker backed by the GPU runtime (metal) for
@@ -1557,10 +1553,6 @@ impl MetalWorker {
         )
         .map_err(|e| init(&format!("its target's policy compile: {e:?}")))?
         .ok_or_else(|| init("its target baked no policy for its verify rows"))?;
-        let accept_table = scratchy_target_metal::mtl4_dispatch::StepTable::new(device)
-            .map_err(|e| init(&format!("its acceptance's {e}")))?;
-        let sampling_tables = scratchy_target_metal::dflash2::SamplingTables::new(device)
-            .map_err(|e| init(&format!("its target's policy's {e}")))?;
         Ok(Dflash2 {
             drafter: ::scratchy_serving_engine::spec_decode::BlockDrafter {
                 budget,
@@ -1568,9 +1560,7 @@ impl MetalWorker {
                 window: window.window as usize,
             },
             accept,
-            accept_table,
             sampling,
-            sampling_tables,
             rings,
             slots: RingSlots::new(slots as u32),
             cycles: HashMap::new(),
@@ -3241,8 +3231,8 @@ fn metal_chain_dispatch(
     model_ref: &dyn scratchy_target_metal::MetalWeights,
     kv_cache_ref: &KvCachePool,
     device_mut: &mut GpuDevice,
-    argmax_kernels: &scratchy_target_metal::argmax::ArgmaxKernels,
-    chain_kernel: &scratchy_target_metal::chain_advance::ChainAdvanceKernel,
+    argmax_kernels: &mut scratchy_target_metal::argmax::ArgmaxKernels,
+    chain_kernel: &mut scratchy_target_metal::chain_advance::ChainAdvanceKernel,
     req: &::scratchy_serving_engine::spec_decode::ForwardArgmaxRequest<'_>,
     k: usize,
 ) -> Result<Vec<Vec<u32>>, String> {
@@ -3337,33 +3327,20 @@ fn metal_chain_dispatch(
         backbone_rows: None,
     };
 
-    // SAFETY: kernel refs survive the synchronous call below.
-    let argmax_kernels_addr: usize =
-        argmax_kernels as *const scratchy_target_metal::argmax::ArgmaxKernels as usize;
-    let chain_kernel_addr: usize =
-        chain_kernel as *const scratchy_target_metal::chain_advance::ChainAdvanceKernel as usize;
-
     let out_buf_for_closure = out_buf.clone();
     let consts_buf_for_closure = consts_buf.clone();
 
     let num_reqs_u32 = num_reqs as u32;
     let k_usize = k;
 
-    let body: scratchy_target_metal::model::MetalChainBody<'_> = Box::new(
-        move |handle, runtime, enc| -> Result<(), String> {
+    let body: scratchy_target_metal::model::MetalChainBody<'_> =
+        Box::new(move |handle, runtime, enc| -> Result<(), String> {
             // `MetalChainBody` hands the per-forward bindings through the
             // neutral `MetalRuntimeHandle` (the compiler's chain-body type
             // names no metal-target struct); recover the concrete metal
             // `RuntimeBindings` the closure reads buffer addresses off.
             let runtime: &scratchy_target_metal::interpreter::metal::RuntimeBindings =
                 unsafe { runtime.as_ref() };
-            let argmax_kernels_ref: &scratchy_target_metal::argmax::ArgmaxKernels = unsafe {
-                &*(argmax_kernels_addr as *const scratchy_target_metal::argmax::ArgmaxKernels)
-            };
-            let chain_kernel_ref: &scratchy_target_metal::chain_advance::ChainAdvanceKernel = unsafe {
-                &*(chain_kernel_addr
-                    as *const scratchy_target_metal::chain_advance::ChainAdvanceKernel)
-            };
 
             let logits_buf = handle.logits_buf();
             let logits_addr = logits_buf.gpuAddress();
@@ -3386,7 +3363,7 @@ fn metal_chain_dispatch(
 
                 let out_addr = out_buf_for_closure.gpuAddress() + iter as u64 * row_bytes;
                 scratchy_target_metal::argmax::encode_argmax_dual_write_into_mtl4(
-                    argmax_kernels_ref,
+                    argmax_kernels,
                     enc,
                     &[logits_addr, out_addr, consts_addr, next_in_addr],
                     num_reqs_u32,
@@ -3395,7 +3372,7 @@ fn metal_chain_dispatch(
 
                 if iter + 1 < k_usize {
                     scratchy_target_metal::chain_advance::encode_chain_advance_into_mtl4(
-                        chain_kernel_ref,
+                        chain_kernel,
                         enc,
                         &chain_bindings,
                         num_reqs_u32,
@@ -3404,8 +3381,7 @@ fn metal_chain_dispatch(
                 }
             }
             Ok(())
-        },
-    );
+        });
 
     unsafe {
         model_ref.metal_chain_with_encoder(
@@ -3513,16 +3489,16 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
             };
 
         let argmax_kernels = match model {
-            ModelHandle::TARGET => &self.argmax_kernels,
-            _ => &self.draft_argmax_kernels,
+            ModelHandle::TARGET => &mut self.argmax_kernels,
+            _ => &mut self.draft_argmax_kernels,
         }
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| BackendError::Backend("argmax_kernels not built".into()))?;
         let chain_kernel = match model {
-            ModelHandle::TARGET => &self.chain_advance_kernel,
-            _ => &self.draft_chain_advance_kernel,
+            ModelHandle::TARGET => &mut self.chain_advance_kernel,
+            _ => &mut self.draft_chain_advance_kernel,
         }
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| BackendError::Backend("chain_advance_kernel not built".into()))?;
 
         metal_chain_dispatch(
@@ -3645,23 +3621,36 @@ impl MetalWorker {
         // target prefill) and a step `execute_model` defers (the target forward is committed
         // without waiting for it). The draft is a separate, text-only, non-GDN model, never
         // deferred: its arm cannot name them. Its weights and device are matched below, together.
-        let (argmax_kernels, then, gdn_state_ref, gdn_pending, mm_pending, deferral) = match forward
-        {
-            Forward::Target(then) => {
-                let gdn_state_ref = self.gdn_state.as_ref();
-                let gdn_pending = gdn_state_ref.and_then(|_| self.gdn_pending.take());
-                (
-                    &self.argmax_kernels,
-                    then,
-                    gdn_state_ref,
-                    gdn_pending,
-                    self.mm_pending.take(),
-                    self.deferral.take(),
-                )
-            }
-            Forward::Draft => (&self.draft_argmax_kernels, None, None, None, None, None),
-        };
-        let argmax_kernels = (argmax_kernels.as_ref())
+        // An MTP head's argmax kernels are the draft's: the forward its passes follow lends them.
+        let (argmax_kernels, head_argmax, then, gdn_state_ref, gdn_pending, mm_pending, deferral) =
+            match forward {
+                Forward::Target(then) => {
+                    let gdn_state_ref = self.gdn_state.as_ref();
+                    let gdn_pending = gdn_state_ref.and_then(|_| self.gdn_pending.take());
+                    (
+                        &mut self.argmax_kernels,
+                        match then {
+                            Some(Then::Mtp(_)) => self.draft_argmax_kernels.as_mut(),
+                            _ => None,
+                        },
+                        then,
+                        gdn_state_ref,
+                        gdn_pending,
+                        self.mm_pending.take(),
+                        self.deferral.take(),
+                    )
+                }
+                Forward::Draft => (
+                    &mut self.draft_argmax_kernels,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            };
+        let argmax_kernels = (argmax_kernels.as_mut())
             .ok_or_else(|| BackendError::Backend("argmax_kernels not built".into()))?;
         let kv_cache_ref: &KvCachePool =
             match kv_pool {
@@ -3828,26 +3817,29 @@ impl MetalWorker {
         let consts_buf = (*argmax.consts).clone();
         // This step's logprobs: the target's, scored in its command buffer — not a prompt-scoring
         // tile's, whose step's tokens were scored by the step itself.
-        let logprobs = match forward {
-            Forward::Target(None | Some(Then::Mtp(_) | Then::Block(_))) => logprobs_pass(
-                self.logprobs_step.as_ref(),
-                self.logprobs_kernels.as_ref(),
-                &mut self.logprobs_buffer,
-                &mtl_device,
-                &residency,
-            ),
-            _ => None,
-        };
         // A prompt-scoring tile's prompt logprobs: its rows at the prompt tokens after them.
-        let prompt_logprobs = match then {
-            Some(Then::ScorePrompt { step, .. }) => prompt_logprobs_pass(
-                Some(step),
-                self.logprobs_kernels.as_ref(),
-                &mut self.prompt_logprobs_buffer,
-                &mtl_device,
-                &residency,
+        let (logprobs, mut prompt_logprobs) = match forward {
+            Forward::Target(Some(Then::ScorePrompt { step, .. })) => (
+                None,
+                prompt_logprobs_pass(
+                    Some(step),
+                    self.logprobs_kernels.as_mut(),
+                    &mut self.prompt_logprobs_buffer,
+                    &mtl_device,
+                    &residency,
+                ),
             ),
-            _ => None,
+            Forward::Target(None | Some(Then::Mtp(_) | Then::Block(_))) => (
+                logprobs_pass(
+                    self.logprobs_step.as_ref(),
+                    self.logprobs_kernels.as_mut(),
+                    &mut self.logprobs_buffer,
+                    &mtl_device,
+                    &residency,
+                ),
+                None,
+            ),
+            Forward::Draft => (None, None),
         };
         // A block drafter's cycle buffer, for the step's lanes.
         if let (Some(Then::Block(step)), Some(d)) = (then, self.dflash2.as_mut()) {
@@ -3865,7 +3857,7 @@ impl MetalWorker {
                     model,
                     kv_cache: (self.kv_cache.as_ref())
                         .ok_or_else(|| BackendError::Backend("target kv_cache missing".into()))?,
-                    dflash2: (self.dflash2.as_ref()).ok_or_else(|| {
+                    dflash2: (self.dflash2.as_mut()).ok_or_else(|| {
                         BackendError::Backend("DFlash2 drafter not loaded".into())
                     })?,
                     device,
@@ -3898,11 +3890,11 @@ impl MetalWorker {
                     kv_cache: kv_cache
                         .ok_or_else(|| BackendError::Backend("MTP head kv_cache missing".into()))?,
                     sliding,
-                    argmax_kernels: (self.draft_argmax_kernels.as_ref()).ok_or_else(|| {
+                    argmax_kernels: head_argmax.ok_or_else(|| {
                         BackendError::Backend("draft argmax_kernels not built".into())
                     })?,
-                    suffix: self.draft_vocab_suffix.as_ref(),
-                    chain_kernel: self.mtp_chain_kernel.as_ref(),
+                    suffix: self.draft_vocab_suffix.as_mut(),
+                    chain_kernel: self.mtp_chain_kernel.as_mut(),
                     buffer,
                     layout,
                     device,
@@ -3917,13 +3909,6 @@ impl MetalWorker {
         > = std::cell::RefCell::new(None);
         let argmax_out_for_closure = argmax_out.clone();
         let consts_for_closure = consts_buf.clone();
-        // SAFETY: `argmax_kernels` is borrowed from `&self.argmax_kernels`;
-        // the closure runs synchronously inside `model_ref.forward_*` while
-        // that borrow is live. Cast to a raw pointer to keep the closure
-        // 'static + Send-safe per `MetalForwardFollowup`'s bound.
-        let argmax_kernels_ptr: *const scratchy_target_metal::argmax::ArgmaxKernels =
-            argmax_kernels;
-        let argmax_kernels_addr = argmax_kernels_ptr as usize;
         // Stage this step's grammar mask (constrained / guided decoding) into
         // its pinned buffers. The closure binds these by gpuAddress and runs
         // the mask on the forward encoder before argmax.
@@ -3931,11 +3916,9 @@ impl MetalWorker {
         let grammar_pending = self.grammar_pending.take();
         #[cfg(feature = "guided-decoding")]
         let grammar_mask_ctx: Option<GrammarMaskGpu> = if let (Some(h), Some(kernels)) =
-            (grammar_pending, self.grammar_mask_kernels.as_ref())
+            (grammar_pending, self.grammar_mask_kernels.as_mut())
         {
             use ::objc2_metal::MTLBuffer;
-            let kernels_addr =
-                kernels as *const scratchy_target_metal::grammar_mask::GrammarMaskKernels as usize;
             let grew = reserve_pinned(
                 &mut self.grammar_buf_allow,
                 &mtl_device,
@@ -3968,7 +3951,7 @@ impl MetalWorker {
                 allow_bits: (**allow).clone(),
                 rows: (**rows).clone(),
                 num_rows: h.rows.len() as u32,
-                kernels_addr,
+                kernels,
             })
         } else {
             None
@@ -4008,14 +3991,14 @@ impl MetalWorker {
         let masked = grammar_mask_ctx.is_some();
         #[cfg(not(feature = "guided-decoding"))]
         let masked = false;
-        let logprobs = match logprobs {
+        let mut logprobs = match logprobs {
             Some(pass) if masked => {
                 Some(pass.with_raw(&mut self.logprobs_raw, &mtl_device, &residency))
             }
             pass => pass,
         };
-        let followup: scratchy_target_metal::model::MetalForwardFollowup<'_> = Box::new(
-            move |enc, outputs| -> Result<(), String> {
+        let followup: scratchy_target_metal::model::MetalForwardFollowup<'_> =
+            Box::new(move |enc, outputs| -> Result<(), String> {
                 let scratchy_target_metal::model::FollowupOutputs {
                     logits: logits_buf,
                     rows: total_n_actual,
@@ -4043,24 +4026,20 @@ impl MetalWorker {
                 // pre-barrier then orders mask-write -> argmax-read.
                 // The prompt rows' logprobs, at the prompt tokens after them: off the logits as the
                 // forward left them, before anything below writes a row.
-                if let Some((pass, tokens)) = &prompt_logprobs {
+                if let Some((pass, tokens)) = prompt_logprobs.as_mut() {
                     pass.encode(enc, logits_addr, *tokens);
                 }
                 if let Some(pass) = &logprobs {
                     pass.set_aside(enc, logits_buf);
                 }
                 #[cfg(feature = "guided-decoding")]
-                if let Some(ref gm) = grammar_mask_ctx {
+                if let Some(gm) = grammar_mask_ctx {
                     // Mask the FULL logits width. The shader treats any slot
                     // beyond the bitset (the lm_head's vocab padding past the
                     // tokenizer vocab) as disallowed, so padded tokens can never
                     // be sampled and the bits[] read stays in bounds.
-                    let gm_kernels: &scratchy_target_metal::grammar_mask::GrammarMaskKernels = unsafe {
-                        &*(gm.kernels_addr
-                            as *const scratchy_target_metal::grammar_mask::GrammarMaskKernels)
-                    };
                     scratchy_target_metal::grammar_mask::encode_grammar_mask_into_mtl4(
-                        gm_kernels,
+                        gm.kernels,
                         enc,
                         &[
                             logits_addr,
@@ -4071,11 +4050,8 @@ impl MetalWorker {
                     )
                     .map_err(|e| format!("encode_grammar_mask: {e:?}"))?;
                 }
-                let argmax_kernels_ref: &scratchy_target_metal::argmax::ArgmaxKernels = unsafe {
-                    &*(argmax_kernels_addr as *const scratchy_target_metal::argmax::ArgmaxKernels)
-                };
                 scratchy_target_metal::argmax::encode_argmax_into_mtl4(
-                    argmax_kernels_ref,
+                    argmax_kernels,
                     enc,
                     &[logits_addr, out_addr, consts_addr],
                     total_n_actual,
@@ -4093,7 +4069,7 @@ impl MetalWorker {
                     ps.encode_into(enc, logits_addr, &argmax_out_for_closure, kernels_ref);
                 }
                 // The step's logprobs, of the tokens the sampler left.
-                if let Some(pass) = &logprobs {
+                if let Some(pass) = logprobs.as_mut() {
                     pass.encode(enc, logits_addr, out_addr);
                 }
                 // The head's passes, reading the tokens just picked and what the target left.
@@ -4102,8 +4078,7 @@ impl MetalWorker {
                     *head_onto_cell.borrow_mut() = Some(onto);
                 }
                 Ok(())
-            },
-        );
+            });
         let forward_start = std::time::Instant::now();
         let logits = unsafe {
             model_ref.forward_with_metal_followup(
@@ -4643,14 +4618,14 @@ struct HeadPassesEncoder<'a> {
     kv_cache: &'a KvCachePool,
     /// The step's sliding KV groups' tables, when the head reads its target's KV.
     sliding: StepTables,
-    argmax_kernels: &'a scratchy_target_metal::argmax::ArgmaxKernels,
+    argmax_kernels: &'a mut scratchy_target_metal::argmax::ArgmaxKernels,
     /// The rest of the vocabulary, for a step whose reply lies past the head's draft prefix.
     suffix: Option<
-        &'a scratchy_target_metal::vocab_suffix::SuffixDraft<
+        &'a mut scratchy_target_metal::vocab_suffix::SuffixDraft<
             scratchy_target_metal::off_tape::OffTapePipeline,
         >,
     >,
-    chain_kernel: Option<&'a scratchy_target_metal::mtp_chain::MtpChainKernel>,
+    chain_kernel: Option<&'a mut scratchy_target_metal::mtp_chain::MtpChainKernel>,
     /// The buffer the chain's [`ChainLayout`] lays out; `None` without a chain.
     buffer: Option<Arc<ChainBuffer>>,
     layout: ChainLayout,
@@ -4690,9 +4665,8 @@ impl<'a> HeadPassesEncoder<'a> {
         let chain = &drafting.chain;
         let row_bytes = self.layout.hidden_bytes;
         let buffer = &buffer.0;
-        let kernel = self
-            .chain_kernel
-            .ok_or("an MTP head without its chain kernel")?;
+        let kernel =
+            (self.chain_kernel.as_deref_mut()).ok_or("an MTP head without its chain kernel")?;
         let layout = &self.layout;
         let mut creq = chain.request();
         let (ctables, cslots) = self.sliding.rows(chain.steps(), creq.num_tokens);
@@ -4736,7 +4710,7 @@ impl<'a> HeadPassesEncoder<'a> {
             let batch = if depth == 1 { layout.window.len() } else { n };
             let consts = |i: usize| layout.address(buffer, ChainLayout::CONSTS) + (i * 4) as u64;
             let picked = layout.address(buffer, ChainLayout::PICKED);
-            match self.suffix.filter(|_| drafting.wide) {
+            match self.suffix.as_deref_mut().filter(|_| drafting.wide) {
                 // The reply lies past the prefix: draft over the whole vocabulary.
                 Some(suffix) => {
                     let hidden = onto.hidden().gpuAddress() + (first as usize * row_bytes) as u64;
@@ -4751,7 +4725,7 @@ impl<'a> HeadPassesEncoder<'a> {
                 }
                 None => {
                     scratchy_target_metal::argmax::encode_argmax_into_mtl4(
-                        self.argmax_kernels,
+                        &mut *self.argmax_kernels,
                         enc,
                         &[logits, picked, consts(depth - 1)],
                         batch as u32,
@@ -4783,7 +4757,12 @@ impl<'a> HeadPassesEncoder<'a> {
                 at(ChainLayout::NEXT_ROPE),
             ];
             let n = n as u32;
-            scratchy_target_metal::mtp_chain::encode_mtp_chain_into_mtl4(kernel, enc, &bindings, n);
+            scratchy_target_metal::mtp_chain::encode_mtp_chain_into_mtl4(
+                &mut *kernel,
+                enc,
+                &bindings,
+                n,
+            );
         }
         Ok(onto)
     }
@@ -4990,13 +4969,7 @@ impl RingSlots {
 struct Dflash2 {
     drafter: ::scratchy_serving_engine::spec_decode::BlockDrafter,
     accept: scratchy_target_metal::dflash2::DraftAcceptKernel,
-    /// The acceptance's bindings, bound again each cycle.
-    accept_table: scratchy_target_metal::mtl4_dispatch::StepTable<
-        { scratchy_target_metal::dflash2::ACCEPT_BINDINGS },
-    >,
     sampling: scratchy_target_metal::dflash2::TargetSamplingKernels,
-    /// The policy's bindings, a table a stage, bound again each sampled cycle.
-    sampling_tables: scratchy_target_metal::dflash2::SamplingTables,
     rings: scratchy_target_metal::dflash2::DraftRingPool,
     slots: RingSlots,
     /// Each request's cycle: drafted by one step, verified by the next.
@@ -5070,7 +5043,7 @@ struct BlockPassesEncoder<'a> {
     model: &'a dyn scratchy_target_metal::MetalWeights,
     /// The target's KV cache: the drafter's forwards read none (its rings are its KV).
     kv_cache: &'a KvCachePool,
-    dflash2: &'a Dflash2,
+    dflash2: &'a mut Dflash2,
     /// The drafter's device ([`HeadDevice`]), lent for the step: reached for a forward in the
     /// arena of the target's pool, which its forward hands the passes.
     device: &'a mut HeadDevice,
@@ -5135,16 +5108,10 @@ impl<'a> BlockPassesEncoder<'a> {
             if (step.verify.iter()).any(|l| l.sampling != 0 && l.drafts > 0) {
                 let logits = outputs.logits.gpuAddress();
                 let bindings = layout.sampling(base, logits, tokens.gpuAddress());
-                let dflash2 = self.dflash2;
-                (dflash2.sampling).encode(
-                    enc,
-                    &dflash2.sampling_tables,
-                    &bindings,
-                    (lanes * rows) as u32,
-                );
+                (self.dflash2.sampling).encode(enc, &bindings, (lanes * rows) as u32);
             }
             let accept = layout.accept(base, tokens.gpuAddress());
-            (self.dflash2.accept).encode(enc, &self.dflash2.accept_table, &accept, lanes as u32);
+            (self.dflash2.accept).encode(enc, &accept, lanes as u32);
         }
         let mut onto: Option<Box<dyn scratchy_target_metal::model::MetalForwardOnto + 'a>> = None;
         // 2. The rings a restore gives back: each window from its snapshot, then the rings rebuilt
@@ -5192,7 +5159,16 @@ impl<'a> BlockPassesEncoder<'a> {
             ctx.draft = Some(draft);
             // SAFETY: every view points at the step's vectors, alive for the call; the forward is
             // encoded onto `enc`, which the target's command buffer outlives.
-            unsafe { self.play(&mut onto, &ctx, req.num_tokens as u64, enc, outputs.hosted) }?;
+            unsafe {
+                Self::play(
+                    (self.model, &mut *self.device),
+                    &mut onto,
+                    &ctx,
+                    req.num_tokens as u64,
+                    enc,
+                    outputs.hosted,
+                )
+            }?;
         }
         // 3. The snapshots the step saves take their sequences' windows as the step finds them.
         if !step.saves.is_empty() {
@@ -5232,7 +5208,16 @@ impl<'a> BlockPassesEncoder<'a> {
                 ctx.draft_ring = Some(&self.dflash2.rings);
                 ctx.draft = Some(draft);
                 // SAFETY: as the rebuild's.
-                unsafe { self.play(&mut onto, &ctx, req.num_tokens as u64, enc, outputs.hosted) }?;
+                unsafe {
+                    Self::play(
+                        (self.model, &mut *self.device),
+                        &mut onto,
+                        &ctx,
+                        req.num_tokens as u64,
+                        enc,
+                        outputs.hosted,
+                    )
+                }?;
             }
             let snapshots = snapshots.ok_or("a DFlash2 snapshot without snapshot windows");
             let rows: Vec<_> = (saved.iter())
@@ -5284,7 +5269,16 @@ impl<'a> BlockPassesEncoder<'a> {
             ctx.draft_ring = Some(&self.dflash2.rings);
             ctx.draft = Some(draft);
             // SAFETY: as the rebuild's.
-            unsafe { self.play(&mut onto, &ctx, req.num_tokens as u64, enc, outputs.hosted) }?;
+            unsafe {
+                Self::play(
+                    (self.model, &mut *self.device),
+                    &mut onto,
+                    &ctx,
+                    req.num_tokens as u64,
+                    enc,
+                    outputs.hosted,
+                )
+            }?;
         }
         onto.ok_or_else(|| "a DFlash2 step that plays no drafter forward".into())
     }
@@ -5295,7 +5289,7 @@ impl<'a> BlockPassesEncoder<'a> {
     /// # Safety
     /// Same as [`scratchy_target_metal::MetalWeights::metal_forward_onto`].
     unsafe fn play(
-        &mut self,
+        (model, device): (&'a dyn scratchy_target_metal::MetalWeights, &mut HeadDevice),
         onto: &mut Option<Box<dyn scratchy_target_metal::model::MetalForwardOnto + 'a>>,
         ctx: &scratchy_target_metal::ForwardCtx<'_>,
         num_tokens: u64,
@@ -5309,10 +5303,10 @@ impl<'a> BlockPassesEncoder<'a> {
             None => {
                 // The drafter's pool is built at its first forward, in the arena of the target's
                 // pool, whose forward this rides.
-                let device = self.device.in_arena(hosted);
+                let device = device.in_arena(hosted);
                 // SAFETY: the caller's.
                 *onto = Some(unsafe {
-                    self.model.metal_forward_onto(
+                    model.metal_forward_onto(
                         handle,
                         scratchy_target_metal::ForwardDeviceHandle::new(device),
                         num_tokens,
@@ -5586,17 +5580,16 @@ struct LogprobsStep {
 
 /// The step's logprobs pass (`step`'s entries' rows written into `buffer`, grown to hold them);
 /// `None` when no request of the step asks for logprobs.
-fn logprobs_pass(
+fn logprobs_pass<'k>(
     step: Option<&LogprobsStep>,
-    kernels: Option<&scratchy_target_metal::logprobs::LogprobsKernels>,
+    kernels: Option<&'k mut scratchy_target_metal::logprobs::LogprobsKernels>,
     buffer: &mut Option<scratchy_target_metal::residency::Pinned>,
     device: &scratchy_target_metal::mtl4_dispatch::Device,
     residency: &scratchy_target_metal::residency::MetalResidencySet,
-) -> Option<LogprobsPass> {
+) -> Option<LogprobsPass<'k>> {
     let step = step?;
     let kernels = kernels?;
     let row_bytes = kernels.row_bytes();
-    let kernels = kernels as *const scratchy_target_metal::logprobs::LogprobsKernels as usize;
     if reserve_pinned(buffer, device, residency, step.layout.total as usize) {
         residency.commit();
     }
@@ -5662,18 +5655,17 @@ impl PromptLogprobsStep {
 /// The step's prompt logprobs pass: `step`'s rows and, at each, the prompt token it is scored at,
 /// written into `buffer` (grown to hold them), and the token table's address. `None` when the step
 /// scores no prompt rows.
-fn prompt_logprobs_pass(
+fn prompt_logprobs_pass<'k>(
     step: Option<&PromptLogprobsStep>,
-    kernels: Option<&scratchy_target_metal::logprobs::LogprobsKernels>,
+    kernels: Option<&'k mut scratchy_target_metal::logprobs::LogprobsKernels>,
     buffer: &mut Option<scratchy_target_metal::residency::Pinned>,
     device: &scratchy_target_metal::mtl4_dispatch::Device,
     residency: &scratchy_target_metal::residency::MetalResidencySet,
-) -> Option<(LogprobsPass, u64)> {
+) -> Option<(LogprobsPass<'k>, u64)> {
     use ::objc2_metal::MTLBuffer as _;
     let step = step?;
     let kernels = kernels?;
     let row_bytes = kernels.row_bytes();
-    let kernels = kernels as *const scratchy_target_metal::logprobs::LogprobsKernels as usize;
     if reserve_pinned(buffer, device, residency, step.total() as usize) {
         residency.commit();
     }
@@ -5707,10 +5699,9 @@ fn prompt_logprobs_pass(
 
 /// The logprobs pass of a target's command buffer: scores its entries once the step's tokens are
 /// final, after the sampler.
-#[derive(Clone)]
-struct LogprobsPass {
-    /// The worker's `LogprobsKernels`, alive for the forward (as the argmax kernels' address).
-    kernels: usize,
+struct LogprobsPass<'k> {
+    /// The worker's `LogprobsKernels`, lent for the forward.
+    kernels: &'k mut scratchy_target_metal::logprobs::LogprobsKernels,
     buffer: scratchy_target_metal::mtl4_dispatch::Buffer,
     layout: scratchy_target_metal::logprobs::LogprobsLayout,
     /// The logits rows it scores, and their width.
@@ -5721,7 +5712,7 @@ struct LogprobsPass {
     raw: Option<scratchy_target_metal::mtl4_dispatch::Buffer>,
 }
 
-impl LogprobsPass {
+impl LogprobsPass<'_> {
     /// This pass scoring its rows' raw logits, set aside in `raw` (grown to hold them).
     fn with_raw(
         mut self,
@@ -5757,7 +5748,7 @@ impl LogprobsPass {
 
     /// Encode the scoring of the logits rows at `logits` and the tokens at `tokens` (one a row).
     fn encode(
-        &self,
+        &mut self,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
         logits: u64,
         tokens: u64,
@@ -5765,12 +5756,9 @@ impl LogprobsPass {
         use ::objc2_metal::MTLBuffer as _;
         let base = self.buffer.gpuAddress();
         let logits = self.raw.as_ref().map_or(logits, |raw| raw.gpuAddress());
-        // SAFETY: `kernels` is the worker's `LogprobsKernels`, borrowed for the forward that runs
-        // this pass.
-        let kernels =
-            unsafe { &*(self.kernels as *const scratchy_target_metal::logprobs::LogprobsKernels) };
         let addresses = self.layout.addresses(base, logits, tokens);
-        scratchy_target_metal::logprobs::encode(kernels, enc, &addresses, self.layout.entries);
+        let entries = self.layout.entries;
+        scratchy_target_metal::logprobs::encode(self.kernels, enc, &addresses, entries);
     }
 }
 
@@ -8473,17 +8461,17 @@ impl Worker for MetalWorker {
                 // scope (scoped threads are joined before scope exit).
                 let dkv_addr: usize = (self.draft_kv_cache.as_ref().expect("checked above")
                     as *const KvCachePool) as usize;
-                // Spec-9: raw pointers for argmax + chain_advance
-                // kernels so the speculative chain can call
-                // `metal_chain_dispatch` from inside the thread
-                // (no `&self` access while target verify is in flight).
-                let spec9_argmax_addr: usize = self.draft_argmax_kernels.as_ref().map_or(0, |k| {
-                    k as *const scratchy_target_metal::argmax::ArgmaxKernels as usize
+                // Spec-9: the draft's argmax + chain_advance kernels, lent to the thread by
+                // address so the speculative chain can call `metal_chain_dispatch` from inside
+                // it (no `&self` access while target verify is in flight). Exclusively: the
+                // target's verify binds its own kernels' tables, never the draft model's (a
+                // head's are the draft's, and a worker drafts with a head or a model, not both).
+                let spec9_argmax_addr: usize = self.draft_argmax_kernels.as_mut().map_or(0, |k| {
+                    k as *mut scratchy_target_metal::argmax::ArgmaxKernels as usize
                 });
                 let spec9_chain_addr: usize =
-                    self.draft_chain_advance_kernel.as_ref().map_or(0, |k| {
-                        k as *const scratchy_target_metal::chain_advance::ChainAdvanceKernel
-                            as usize
+                    self.draft_chain_advance_kernel.as_mut().map_or(0, |k| {
+                        k as *mut scratchy_target_metal::chain_advance::ChainAdvanceKernel as usize
                     });
                 // Snapshot host slices the lockstep thread reads.
                 let lock_input_ids = &input_ids_u32;
@@ -8639,13 +8627,14 @@ impl Worker for MetalWorker {
                         let spec_drafts: Vec<Vec<u32>> = if spec9_eligible_thread
                             && !spec_seeds.is_empty()
                         {
-                            let argmax_kernels_ref: &scratchy_target_metal::argmax::ArgmaxKernels = unsafe {
-                                &*(spec9_argmax_addr
-                                    as *const scratchy_target_metal::argmax::ArgmaxKernels)
+                            // SAFETY: lent to this thread alone for the scope (above).
+                            let argmax_kernels_ref: &mut scratchy_target_metal::argmax::ArgmaxKernels = unsafe {
+                                &mut *(spec9_argmax_addr
+                                    as *mut scratchy_target_metal::argmax::ArgmaxKernels)
                             };
-                            let chain_kernel_ref: &scratchy_target_metal::chain_advance::ChainAdvanceKernel = unsafe {
-                                &*(spec9_chain_addr
-                                    as *const scratchy_target_metal::chain_advance::ChainAdvanceKernel)
+                            let chain_kernel_ref: &mut scratchy_target_metal::chain_advance::ChainAdvanceKernel = unsafe {
+                                &mut *(spec9_chain_addr
+                                    as *mut scratchy_target_metal::chain_advance::ChainAdvanceKernel)
                             };
                             // Single-req inputs assuming "all K drafts
                             // accepted + bonus": position after bonus =

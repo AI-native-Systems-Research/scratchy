@@ -301,12 +301,29 @@ pub struct PooledWorker<W: CanonicalParams> {
     writes: InputWrites,
 }
 
-/// One of a [`PooledWorker`]'s staging slots: its buffer, and those a larger one replaced, kept
-/// until the slot is next taken.
-#[derive(Default)]
+/// One of a [`PooledWorker`]'s staging slots: its buffer, those a larger one replaced, kept until
+/// the slot is next taken, and the argument table its selections bind.
 struct Staging {
     buffer: Option<crate::residency::Pinned>,
     retired: Vec<crate::residency::Pinned>,
+    select: crate::select_rows::SelectTable,
+}
+
+impl Staging {
+    fn new(device: &ProtocolObject<dyn objc2_metal::MTLDevice>) -> Self {
+        Self {
+            buffer: None,
+            retired: Vec::new(),
+            select: select_table(device),
+        }
+    }
+}
+
+/// A staging slot's [`SelectTable`](crate::select_rows::SelectTable), built with the slot.
+fn select_table(
+    device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+) -> crate::select_rows::SelectTable {
+    crate::mtl4_dispatch::StepTable::new(device).expect("select_rows argument table")
 }
 
 /// RAII guard returned by [`MetalWorkerPool::checkout`]. Returns the
@@ -454,6 +471,8 @@ struct CommitSlot {
     record: std::sync::Arc<CommitRecord>,
     /// What a deferred forward's recorded input writes are copied from.
     staging: Option<crate::residency::Pinned>,
+    /// The argument table the selections in `staging` bind.
+    select: crate::select_rows::SelectTable,
     /// The shared-event value its last command buffer signals.
     signal: u64,
 }
@@ -472,6 +491,7 @@ impl CommitSlot {
             options: None,
             record,
             staging: None,
+            select: select_table(device),
             signal: 0,
         }
     }
@@ -1312,8 +1332,9 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
                 crate::mtl4_dispatch::wait_drained(&mtl4.shared_event, ring.signal);
             }
             // Nor is its command buffer begun again before that one's feedback has arrived (at
-            // once in a steady step, whose wait heard it).
-            ring.record.await_delivered(ring.signal);
+            // once in a steady step, whose wait heard it): what arms the slot for the next.
+            let record = std::sync::Arc::clone(&ring.record);
+            let drained = record.drained();
             ring.allocator.reset();
             let cb = &ring.command_buffer;
             cb.beginCommandBufferWithAllocator(&ring.allocator);
@@ -1341,7 +1362,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
                 );
             }
             let ops = writes.map_or(&[][..], |w| &w.ops[..]);
-            encode_input_writes(&enc, &self.device, ring.staging.as_deref(), 0, ops);
+            encode_input_writes(&enc, ring.staging.as_deref(), &mut ring.select, 0, ops);
             let encoded = encode(&enc);
             enc.endEncoding();
             cb.endCommandBuffer();
@@ -1354,7 +1375,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             let ring = &mut mtl4.ring[taken];
             ring.signal = value;
             // The slot's feedback handler speaks of this command buffer next.
-            ring.record.arm(value);
+            drained.arm(value);
             let t_encoded = t_pre.elapsed();
             // MTL4 does not order command buffers on a queue: one still running when this is
             // committed holds it back (KV it appends, the token it samples, the inputs it reads).
@@ -1733,7 +1754,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         Ok(PooledWorker {
             worker,
             runtime,
-            staging: Default::default(),
+            staging: [Staging::new(&self.device), Staging::new(&self.device)],
             next_staging: 0,
             writes: InputWrites::default(),
         })
@@ -1765,8 +1786,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
 /// `base` on — then a barrier before the dispatches that read them.
 fn encode_input_writes(
     enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    device: &Device,
     staging: Option<&Buffer>,
+    select: &mut crate::select_rows::SelectTable,
     base: usize,
     ops: &[InputWrite],
 ) {
@@ -1819,7 +1840,7 @@ fn encode_input_writes(
                     let staging = staging.expect("selections have a staging buffer");
                     let region = staging.gpuAddress() + base as u64;
                     let ops = (region, region + *ops_at as u64);
-                    crate::select_rows::encode_select_rows(pipeline, enc, device, ops, *count);
+                    crate::select_rows::encode_select_rows(pipeline, select, enc, ops, *count);
                     // The forward's dispatches read what it wrote.
                     enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
                         MTLStages::Dispatch,
@@ -1899,10 +1920,11 @@ impl<'p, W: CanonicalParams + BakedBuckets> Onto<'p, W> {
             all,
             MTL4VisibilityOptions::Device,
         );
+        let staging = &mut pooled.staging[self.slot];
         encode_input_writes(
             enc,
-            &pool.device,
-            pooled.staging[self.slot].buffer.as_deref(),
+            staging.buffer.as_deref(),
+            &mut staging.select,
             at,
             &pooled.writes.ops,
         );
@@ -2094,23 +2116,21 @@ fn begin_step<W: CanonicalParams>(
         .filter(|(d, _)| !d.selections.is_empty())
     {
         use crate::select_rows::{SelectFrom, SelectInto, SelectOp};
-        let tables: Vec<usize> = (d.selections.iter())
-            .map(|s| match &s.source {
+        // The ops, then each one's table, written in place.
+        let count = d.selections.len();
+        let ops_at = writes.reserve(count * size_of::<SelectOp>());
+        for (i, s) in d.selections.iter().enumerate() {
+            let at = match &s.source {
                 SelectFrom::Table(table) => writes.raw(bytemuck_words(table)),
                 SelectFrom::Device(..) => 0,
-            })
-            .collect();
-        let ops: Vec<u8> = (d.selections.iter().zip(tables))
-            .flat_map(|(s, at)| {
-                let to = match &s.to {
-                    SelectInto::Input(into) => input(*into),
-                    SelectInto::Buffer(b) => b,
-                };
-                SelectOp::new(at, s, to.gpuAddress() + s.at as u64).bytes()
-            })
-            .collect();
-        let ops_at = writes.raw(&ops);
-        let count = d.selections.len();
+            };
+            let to = match &s.to {
+                SelectInto::Input(into) => input(*into),
+                SelectInto::Buffer(b) => b,
+            };
+            let op = SelectOp::new(at, s, to.gpuAddress() + s.at as u64);
+            writes.put(ops_at + i * size_of::<SelectOp>(), &op.bytes());
+        }
         writes.ops.push(InputWrite::Select {
             ops_at,
             count,
@@ -3332,7 +3352,7 @@ mod tests {
         };
         let committed = |value, word| {
             let record = CommitRecord::new();
-            record.arm(value);
+            record.drained().arm(value);
             record.deliver(word);
             record
         };
@@ -3346,7 +3366,7 @@ mod tests {
             );
         }
         // The first one's slot runs its next command buffer, which runs to the end.
-        first.record.arm(4);
+        first.record.drained().arm(4);
         first
             .record
             .deliver(Delivered::Ok(crate::interpreter::metal::GpuSpan::default()));

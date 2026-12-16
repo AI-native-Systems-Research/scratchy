@@ -132,7 +132,7 @@ impl<P: Deref<Target = ComputePipelineState>> SuffixDraft<P> {
     /// After a pass ([`PassPick`]): the matvec of its rows over the suffix, then the argmax across
     /// the prefix's logits and the suffix's into its picks, each behind a fence on what it reads.
     pub fn encode(
-        &self,
+        &mut self,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
         pick: PassPick,
     ) -> Result<(), String> {
@@ -152,26 +152,18 @@ impl<P: Deref<Target = ComputePipelineState>> SuffixDraft<P> {
             )
         };
         let logits = self.logits.gpuAddress();
-        let qmv_table =
-            (self.qmv_table).bind(&[self.codes, self.scales, self.biases, pick.hidden, logits]);
+        let qmv = [self.codes, self.scales, self.biases, pick.hidden, logits];
         fence();
-        enc.setComputePipelineState(pso);
-        enc.setArgumentTable(Some(qmv_table));
-        enc.dispatchThreadgroups_threadsPerThreadgroup(*grid, *threads);
-        let argmax_table =
-            (self.argmax_table).bind(&[pick.prefix_logits, pick.picked, pick.batch_const, logits]);
+        (self.qmv_table).dispatch(enc, pso, &qmv, *grid, *threads);
+        let argmax = [pick.prefix_logits, pick.picked, pick.batch_const, logits];
         fence();
-        enc.setComputePipelineState(&self.argmax);
-        enc.setArgumentTable(Some(argmax_table));
         let one = |width| MTLSize {
             width,
             height: 1,
             depth: 1,
         };
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            one(pick.batch),
-            one(ARGMAX_DEFAULT_TG_SIZE),
-        );
+        let (groups, threads) = (one(pick.batch), one(ARGMAX_DEFAULT_TG_SIZE));
+        (self.argmax_table).dispatch(enc, &self.argmax, &argmax, groups, threads);
         Ok(())
     }
 }

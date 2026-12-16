@@ -169,7 +169,7 @@ fn a_wide_pass_whole_vocabulary_vs_prefix_and_suffix() {
                 .chain([&x, &prefix_logits, &picked, &batch_const])
                 .map(|b| res.pin(b.clone()))
                 .collect();
-            let drafts: Vec<_> = (heads.iter())
+            let mut drafts: Vec<_> = (heads.iter())
                 .map(|(w, s, b)| {
                     let part = |buffer: &scratchy_target_metal::mtl4_dispatch::Buffer| LmHeadPart {
                         buffer: buffer.clone(),

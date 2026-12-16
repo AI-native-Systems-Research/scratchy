@@ -314,14 +314,18 @@ pub fn dispatch_threadgroups(
 }
 
 /// An argument table of exactly `N` buffer bindings, built once by the object whose kernel binds it
-/// and bound again before each dispatch that reads it ([`Self::bind`]): a step builds no table.
+/// and bound again for each dispatch that reads it ([`Self::dispatch`]): a step builds no table.
 /// Metal snapshots a table's bindings when a dispatch reads it (`MTL4ComputeCommandEncoder`'s
 /// `setArgumentTable`: "Metal takes a snapshot of the resources in the argument table when you make
 /// dispatch or execute calls"), so binding it again never reaches a dispatch already encoded, in
-/// this command buffer or one still running. `N` is the kernel's binding count: the addresses a
-/// layout hands it are an array of exactly that many, so a table can be neither undersized nor
-/// left with a stale binding.
-#[derive(Clone)]
+/// this command buffer or one still running (`one_table_rebound_between_dispatches_feeds_each_its_own`
+/// in `tests/select_rows_test.rs` holds Metal to it). `N` is the kernel's binding count: the
+/// addresses a layout hands it are an array of exactly that many, so a table can be neither
+/// undersized nor left with a stale binding.
+///
+/// A table has one owner, and binds only through `&mut` ([`Self::dispatch`] binds, sets and
+/// dispatches in one call): no two encoders can bind it at once, nor one bind between another's
+/// bind and dispatch. Hence no `Clone`.
 pub struct StepTable<const N: usize>(Retained<ProtocolObject<dyn MTL4ArgumentTable>>);
 
 impl<const N: usize> StepTable<N> {
@@ -333,14 +337,24 @@ impl<const N: usize> StepTable<N> {
             .map_err(|e| format!("argument table of {N}: {e:?}"))
     }
 
-    /// The table, binding `addresses` in order, for the next dispatch that reads it.
-    pub fn bind(&self, addresses: &[u64; N]) -> &ProtocolObject<dyn MTL4ArgumentTable> {
+    /// Encode `pipeline` over `groups` threadgroups of `threads` onto `encoder`, reading `addresses`
+    /// (in binding order) through this table.
+    pub fn dispatch(
+        &mut self,
+        encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        pipeline: &Pipeline,
+        addresses: &[u64; N],
+        groups: MTLSize,
+        threads: MTLSize,
+    ) {
         for (i, &address) in addresses.iter().enumerate() {
             // SAFETY: each address is inside a buffer resident for the command buffer the
             // dispatch is encoded in, which the caller keeps alive until it is done.
             unsafe { self.0.setAddress_atIndex(address, i) };
         }
-        &self.0
+        encoder.setComputePipelineState(pipeline);
+        encoder.setArgumentTable(Some(&self.0));
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
     }
 }
 
@@ -539,7 +553,7 @@ impl Mtl4DispatchBatch {
     /// sample, each reading the previous kernel's `device`-space store) needs
     /// this between the dependent dispatches. `Device` visibility because the
     /// producer's store may live in L2 only. Mirrors the pre-argmax barrier in
-    /// `argmax::encode_argmax_into_mtl4_inner`.
+    /// `argmax::argmax_groups`.
     pub fn barrier(&self) {
         use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};
         self.enc

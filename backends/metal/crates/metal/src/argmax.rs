@@ -10,7 +10,6 @@ use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions, MTLSize};
 
 use crate::mtl4_dispatch::StepTable;
 use crate::off_tape::{OffTapeKernels, OffTapePipeline};
-use crate::shader_cache::ComputePipelineState;
 use crate::stream::MetalStreamError;
 
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -57,13 +56,19 @@ impl ArgmaxKernels {
 /// - index 1: output GPU address
 /// - index 2: 4-byte address holding `batch` (u32)
 pub fn encode_argmax_into_mtl4(
-    kernels: &ArgmaxKernels,
+    kernels: &mut ArgmaxKernels,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
     bindings: &[u64; 3],
     batch: u32,
 ) -> Result<(), MetalStreamError> {
-    let arg_table = kernels.argmax_table.bind(bindings);
-    encode_argmax_into_mtl4_inner(&kernels.argmax, encoder, arg_table, batch, "argmax")
+    let groups = argmax_groups(encoder, batch, "argmax")?;
+    let ArgmaxKernels {
+        argmax,
+        argmax_table,
+        ..
+    } = kernels;
+    argmax_table.dispatch(encoder, argmax, bindings, groups, argmax_threads());
+    Ok(())
 }
 
 /// Phase 6 dual-write argmax — writes argmax to TWO buffers in one
@@ -74,34 +79,40 @@ pub fn encode_argmax_into_mtl4(
 ///   index 2: batch       (read const u32)
 ///   index 3: next_in     (write — next iter's input_ids buffer)
 pub fn encode_argmax_dual_write_into_mtl4(
-    kernels: &ArgmaxKernels,
+    kernels: &mut ArgmaxKernels,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
     bindings: &[u64; 4],
     batch: u32,
 ) -> Result<(), MetalStreamError> {
-    let arg_table = kernels.dual_write_table.bind(bindings);
-    encode_argmax_into_mtl4_inner(
-        &kernels.dual_write,
-        encoder,
-        arg_table,
-        batch,
-        "argmax_dual_write",
-    )
+    let groups = argmax_groups(encoder, batch, "argmax_dual_write")?;
+    let ArgmaxKernels {
+        dual_write,
+        dual_write_table,
+        ..
+    } = kernels;
+    dual_write_table.dispatch(encoder, dual_write, bindings, groups, argmax_threads());
+    Ok(())
 }
 
-fn encode_argmax_into_mtl4_inner(
-    pipeline: &ComputePipelineState,
+/// The argmax's threadgroup: one a row.
+fn argmax_threads() -> MTLSize {
+    MTLSize {
+        width: ARGMAX_DEFAULT_TG_SIZE,
+        height: 1,
+        depth: 1,
+    }
+}
+
+/// An argmax's `batch` threadgroups, behind a barrier on everything before it on `encoder`.
+fn argmax_groups(
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
     batch: u32,
     name: &'static str,
-) -> Result<(), MetalStreamError> {
-    use objc2_metal::{
-        MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions, MTLStages,
-    };
+) -> Result<MTLSize, MetalStreamError> {
+    use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};
     // `barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions`
     // is on the `MTL4CommandEncoder` super-trait; the `as _`
-    // imports above bring its methods into scope on the
+    // import above brings it into scope on the
     // `&ProtocolObject<dyn MTL4ComputeCommandEncoder>` we received.
     if batch == 0 {
         return Err(MetalStreamError::ShaderCompilationFailed(format!(
@@ -134,20 +145,11 @@ fn encode_argmax_into_mtl4_inner(
         MTLStages::Dispatch,
         MTL4VisibilityOptions::Device,
     );
-    encoder.setComputePipelineState(pipeline);
-    encoder.setArgumentTable(Some(arg_table));
-    let threadgroups = MTLSize {
+    Ok(MTLSize {
         width: batch as usize,
         height: 1,
         depth: 1,
-    };
-    let threads_per_tg = MTLSize {
-        width: ARGMAX_DEFAULT_TG_SIZE,
-        height: 1,
-        depth: 1,
-    };
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
-    Ok(())
+    })
 }
 
 /// Tiny helper: stage `data` into a fresh `StorageModeShared` buffer.

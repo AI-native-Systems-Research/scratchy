@@ -312,6 +312,20 @@ impl InputWrites {
         self.staged.extend_from_slice(src);
         at
     }
+
+    /// `len` zeroed bytes staged for the device to read in place, which [`Self::put`] fills: their
+    /// offset in `staged`.
+    pub(super) fn reserve(&mut self, len: usize) -> usize {
+        let at = self.staged.len().next_multiple_of(16);
+        self.staged.resize(at + len, 0);
+        at
+    }
+
+    /// `src` over the staged bytes from `at`, inside room [`Self::reserve`] made: `N` bytes, a
+    /// length the compiler knows, so the write is a few stores and no copy call.
+    pub(super) fn put<const N: usize>(&mut self, at: usize, src: &[u8; N]) {
+        self.staged[at..at + N].copy_from_slice(src);
+    }
 }
 
 /// One of [`InputWrites::ops`], in order.

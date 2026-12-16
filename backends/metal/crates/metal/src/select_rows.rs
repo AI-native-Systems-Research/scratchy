@@ -105,30 +105,33 @@ impl SelectOp {
     }
 }
 
-/// Encode the ops at `ops` (in the staged region at `region`) onto `encoder`, behind a barrier on
-/// the input writes before them; the forward's dispatches wait on them with the barrier after.
+/// The kernel's bindings: its ops, and the staged region their tables sit in.
+pub const SELECT_BINDINGS: usize = 2;
+
+/// The kernel's argument table ([`crate::mtl4_dispatch::StepTable`]): kept with the staging its
+/// region is in, one a staging slot, and bound again for each forward whose selections it runs.
+pub type SelectTable = crate::mtl4_dispatch::StepTable<SELECT_BINDINGS>;
+
+/// Encode the ops at `ops` (in the staged region at `region`) onto `encoder` through `table`,
+/// behind a barrier on the input writes before them; the forward's dispatches wait on them with
+/// the barrier after.
 pub fn encode_select_rows(
     kernel: &crate::shader_cache::ComputePipelineState,
+    table: &mut SelectTable,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    device: &Device,
     (region, ops): (u64, u64),
     count: usize,
 ) {
-    use objc2_metal::{
-        MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions, MTLStages,
-    };
+    use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};
     encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
         MTLStages::Blit | MTLStages::Dispatch,
         MTLStages::Dispatch,
         MTL4VisibilityOptions::Device,
     );
-    let table = crate::mtl4_dispatch::build_arg_table(device, &[(ops, 0), (region, 1)], region);
-    encoder.setComputePipelineState(kernel);
-    encoder.setArgumentTable(Some(&table));
     let size = |width| MTLSize {
         width,
         height: 1,
         depth: 1,
     };
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(size(count), size(64));
+    table.dispatch(encoder, kernel, &[ops, region], size(count), size(64));
 }
