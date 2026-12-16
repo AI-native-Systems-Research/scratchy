@@ -4,14 +4,12 @@
 //! the id → FIELD binding (`superdsc_weights`) the worker stages each launch source through.
 
 use quote::quote;
-use scratchy_forward_compiler_frontend::classified::{OpKind, WeightId};
+use scratchy_forward_compiler_frontend::classified::WeightId;
 use scratchy_forward_compiler_macro::target::{StructCx, WeightsStruct};
 use scratchy_forward_compiler_macro::to_wavefront::{
     self, BridgeModel, KvPool, LoweredDecode, PrefixCapacity, SourceBinding,
 };
-use scratchy_forward_compiler_macro::weight_bindings::{
-    self, EmbedStorage, MlpPacking, TapeWeights, WeightAbi,
-};
+use scratchy_forward_compiler_macro::weight_bindings::{self, MlpPacking, TapeWeights, WeightAbi};
 use scratchy_forward_compiler_macro::weight_vocab::WeightKind;
 use scratchy_subtile::lower::InputRef;
 use scratchy_subtile::subtile_ir::SubOp;
@@ -63,18 +61,6 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
                 WeightAbi {
                     // Two matmuls plus a SiluMul — no packed-buffer kernel to read one.
                     mlp: MlpPacking::Split,
-                    // ⛔ DERIVED, NOT ASSUMED. Read from the FUF, exactly as the subtile bridge reads
-                    // it, so the two cannot disagree about one model.
-                    embed: match fuf.nodes.iter().find_map(|n| {
-                        (n.op == OpKind::Embed)
-                            .then(|| {
-                                scratchy_forward_compiler_macro::weight_vocab::weight_storage_of(n)
-                            })
-                            .flatten()
-                    }) {
-                        Some(storage) if storage.affine().is_some() => EmbedStorage::AffineQuant,
-                        _ => EmbedStorage::Dense,
-                    },
                 },
             )
             .unwrap_or_else(|e| panic!("[weight-bindings] {}: {e}", model.source_stem))
@@ -214,6 +200,27 @@ fn emit_weight_bindings(
     // Function-scoped because every user is in this spyre-gated body: a
     // module-level import would be dead outside spyre (b76516bab).
     use scratchy_subtile::handoff::BundleTensor;
+    use scratchy_subtile::lower::GemmWeight;
+    // An MLX-affine gemm reads its linear's codes, scales and offsets together; spyre's superdsc
+    // emitter has no realization of one.
+    let affine = |op: &SubOp| {
+        matches!(
+            op,
+            SubOp::MatmulTile {
+                weight: GemmWeight::Affine { .. },
+                ..
+            } | SubOp::HeadMatmul {
+                weight: GemmWeight::Affine { .. },
+                ..
+            }
+        )
+    };
+    if let Some(at) = lowered.input.ops.iter().position(|od| affine(&od.op)) {
+        return Err(format!(
+            "weight_bindings: op {at} is an MLX-affine gemm, which spyre's superdsc emitter has \
+             no realization of"
+        ));
+    }
     // Accessor name → how to reach that field on `w`. The three group shapes
     // are the struct emitter's own (`Unindexed` ⇒ `w.base`,
     // `LayeredContiguous` ⇒ `w.base[L]`, `LayeredSparse` ⇒ `w.base_L`), keyed
@@ -274,16 +281,8 @@ fn emit_weight_bindings(
         // types differ — a norm holds one tensor, a linear or an embedding table one per role its
         // storage states (`__stored`): its codes, and the scale a `WeightScale` source binds.
         let tensor = match (kind, is_scale) {
-            (WeightKind::Linear | WeightKind::Embedding | WeightKind::Fp8, false) => {
-                quote! { #expr.codes }
-            }
-            (WeightKind::Fp8, true) => quote! { #expr.scale },
-            (WeightKind::AffineLinear, _) => {
-                return Err(format!(
-                    "weight_bindings: field `{name}` is an MLX-affine linear, which spyre's \
-                     superdsc emitter has no realization of"
-                ));
-            }
+            (WeightKind::Linear | WeightKind::Embedding, false) => quote! { #expr.codes },
+            (WeightKind::Linear, true) => quote! { #expr.scale },
             (WeightKind::RmsNorm | WeightKind::LayerNorm, _) => {
                 quote! { #expr.weight }
             }
