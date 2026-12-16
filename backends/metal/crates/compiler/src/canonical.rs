@@ -211,7 +211,10 @@ impl SourceManifest {
                 K::RmsNorm => quote!(RmsNorm),
                 K::LayerNorm => quote!(LayerNorm),
                 K::Linear => quote!(Linear),
-                K::AffineLinear => quote!(AffineLinear),
+                // A quantized linear binds by role, through its storage's struct.
+                K::AffineLinear => {
+                    return Ok(quote!(#pat => Some(#r::Stored(&#device)),));
+                }
                 K::FusedMoe => quote!(FusedMoe),
                 K::SharedFusedMoe => quote!(SharedFusedMoe),
                 K::GemmaRouter => quote!(GemmaRouter),
