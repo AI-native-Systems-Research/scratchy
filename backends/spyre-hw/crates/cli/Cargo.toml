@@ -6,8 +6,14 @@ license.workspace = true
 description = "`spyre`: the scratchy CLI on IBM Spyre — the shared commands, served through the spyre worker"
 
 [features]
-# The in-process engine (`spyre chat`); `serve` adds the HTTP server.
-default = ["chat"]
+# The in-process engine (`spyre chat`); `serve` adds the HTTP server. The
+# build-time HF query behind tab completion (`model/hf-completions`) is on by
+# default — a build-dependency only (never linked into `spyre`), cache-first
+# out of the target dir, falling back to the last cached registry when
+# huggingface.co is unreachable, so an air-gapped card host never fails a
+# build over it; opt out with `--no-default-features --features
+# chat,model/<stem>`.
+default = ["chat", "model/hf-completions"]
 chat = ["scratchy-cli/chat"]
 serve = ["scratchy-cli/serve"]
 claude = ["scratchy-cli/claude"]
@@ -17,9 +23,10 @@ guided-decoding = ["scratchy-cli/guided-decoding"]
 otel = ["scratchy-cli/otel"]
 tls = ["scratchy-cli/tls"]
 metrics = ["scratchy-cli/metrics"]
-# Every network client: HuggingFace Hub downloads and the client for a running server
-# (scratchy-cli's `fetch`), and the build-time HF query behind tab completion over real model ids
-# (`model/hf-completions`). Off by default: a card host's build is air-gapped.
+# Every RUNTIME network client: HuggingFace Hub downloads and the client for a running server
+# (scratchy-cli's `fetch`). The build-time HF query (`model/hf-completions`) rides along so a
+# `fetch` build certainly resolves the registry, but it is on by default (see above) — `fetch`
+# is purely additive, never a prerequisite for completion.
 fetch = ["scratchy-cli/fetch", "model/hf-completions"]
 # ANY CARD — the SDK and the builder. `main.rs`'s `libc::_exit` (senlib's atexit faults, so the
 # process must not run it) and `spyre bundle run` are this tier's.
