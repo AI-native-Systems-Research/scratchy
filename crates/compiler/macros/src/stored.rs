@@ -577,11 +577,12 @@ pub enum RoleLoad {
         rows: u32,
         k: u32,
     },
-    /// A tensor at `path`, of extents `shape`, as stored.
+    /// A tensor at `path`, of extents `shape`, read as `read` states.
     Tensor {
         role: BundleRole,
         path: String,
         shape: Vec<u32>,
+        read: scratchy_tensors::bundle_roles::TensorRead,
     },
 }
 
@@ -802,12 +803,19 @@ pub fn bundle_load_expr(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -
             role,
             path: at,
             shape,
+            read,
         } => {
+            use scratchy_tensors::bundle_roles::TensorRead;
             let field = format_ident!("{}", role.name());
             let (name, shape) = (path(at), shape.iter().map(|&d| lit(d)));
+            let elem = match read {
+                TensorRead::AsStored => quote!(AsStored),
+                TensorRead::Act => quote!(Act),
+                TensorRead::F32 => quote!(F32),
+            };
             quote! {
                 #field: ::scratchy_layers::stored::take_shaped(
-                    gw, #name, ::scratchy_layers::stored::Elem::AsStored, [#(#shape),*],
+                    gw, #name, ::scratchy_layers::stored::Elem::#elem, [#(#shape),*],
                 )?
             }
         }
@@ -1128,11 +1136,13 @@ mod tests {
                     role: BundleRole::Scale,
                     path: "r.scale".to_string(),
                     shape: vec![128],
+                    read: scratchy_tensors::bundle_roles::TensorRead::AsStored,
                 },
                 RoleLoad::Tensor {
                     role: BundleRole::PerExpertScale,
                     path: "r.per_expert_scale".to_string(),
                     shape: vec![4],
+                    read: scratchy_tensors::bundle_roles::TensorRead::AsStored,
                 },
             ],
             family: format_ident!("Router"),

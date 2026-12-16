@@ -1926,8 +1926,8 @@ constant constexpr int ROUTED_E = ROUTED ? ROUTED_EXPERTS : 32;
 constant constexpr bool ROUTED_SOFT = ROUTED && ROUTED_PRE == 1;
 
 // 4 (`GATED_LINEAR_BIAS`): the gated kernel's experts carry per-expert LINEAR biases on gate and
-// up — gpt-oss's SwiGLU-OAI — bound at buffer(14) as [E, 2·out_vec], each expert's gate rows then
-// its up rows. Unset (every other model): no buffer(14), and the epilogue's adds const-fold away.
+// up — gpt-oss's SwiGLU-OAI — bound at buffer(14) (gate) and buffer(16) (up), each [E, out_vec].
+// Unset (every other model): neither buffer, and the epilogue's adds const-fold away.
 SCRATCHY_CONSTANT_OPTIONAL(bool, GATED_LINEAR_BIAS_FC, 4);
 constant constexpr bool GATED_LINEAR_BIAS = GATED_LINEAR_BIAS_FC_SET && GATED_LINEAR_BIAS_FC;
 
@@ -2047,8 +2047,9 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool fast,
     device T_act*          scores      [[buffer(11)]],
     const device T_act*    expert_scale [[buffer(12)]],
     const device float*    router_bias [[buffer(13)]],
-    const device T_act*    linear_bias [[buffer(14)]],
+    const device T_act*    gate_bias   [[buffer(14)]],
     const device T_scale*  gain        [[buffer(15)]],
+    const device T_act*    up_bias     [[buffer(16)]],
     uint3 tid       [[threadgroup_position_in_grid]],
     uint3 grid      [[threadgroups_per_grid]],
     uint  simd_gid  [[simdgroup_index_in_threadgroup]],
@@ -2116,11 +2117,11 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool fast,
       }
       float u = float(up_y[at]);
       if (GATED_LINEAR_BIAS) {
-        // gpt-oss: the pair's expert adds its gate and up LINEAR biases before the activation —
-        // [E, 2·out_vec], the expert's gate rows then its up rows.
-        const device T_act* b = linear_bias + size_t(expert) * 2 * size_t(OUT_VEC_SIZE);
-        g += float(b[row]);
-        u += float(b[OUT_VEC_SIZE + row]);
+        // gpt-oss: the pair's expert adds its gate and up LINEAR biases before the activation,
+        // each [E, out_vec].
+        const size_t b = size_t(expert) * size_t(OUT_VEC_SIZE) + row;
+        g += float(gate_bias[b]);
+        u += float(up_bias[b]);
       }
       gate_y[at] = static_cast<T_act>(GATED_ACT == 1 ? gelu_mul_f(g, u)
                                 : GATED_ACT == 2 ? swiglu_oai_mul_f(g, u)

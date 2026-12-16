@@ -241,30 +241,9 @@ enum FieldLoad {
     LinearTiedToEmbedding { embed_ident: syn::Ident },
     /// A quantized linear, held at its storage: the generated `__stored` struct of its roles,
     /// each taken at the suffix and element its storage states.
-    Stored(crate::stored::StoredLoad),
+    Stored(Box<crate::stored::StoredLoad>),
     /// A weight bundle, each of its roles held at its storage (`__stored`).
     Bundle(crate::stored::BundleLoad),
-    /// gpt-oss fused MoE bundle (`GptOssMoe` op, base `mlp`). Dispatches
-    /// to `GptOssMoELayer::load`. One bundle carries the
-    /// affine router gate at `{prefix}.router` (dequantized at
-    /// `gate_bits` — gpt-oss-2Bit quantizes the router at the preset's
-    /// own width), the F32 router bias, the pre-stacked affine experts,
-    /// and the per-expert SwiGLU-OAI linear biases.
-    GptOssMoe {
-        prefix: String,
-        num_experts: usize,
-        top_k: usize,
-        intermediate_size: usize,
-        hidden_size: usize,
-        /// The experts' storage (MLX-affine or MXFP4) — `None` tolerated for the dense/verbatim
-        /// config (never runtime-selected).
-        experts: Option<scratchy_tensors::Codes>,
-        /// Router `{prefix}.router`'s storage, resolved through `mlx_role_codes` like every
-        /// other affine role, else the experts' own.
-        /// The gpt-oss path names the gate `router`, not `gate`; a module map may store it apart
-        /// from the experts (an MLX-affine router at 64 over MXFP4 experts at 32).
-        router: Option<scratchy_tensors::Codes>,
-    },
 }
 
 /// The MLX-affine `.weight` tensors this field load will read, each paired with
@@ -288,11 +267,9 @@ enum FieldLoad {
 /// A bundle lists each MLX-affine role it reads dense, and each MLX-affine bank its
 /// checkpoint holds pre-stacked ([`crate::stored::BundleLoad::affine_rows`]): the expert widths
 /// are load-bearing (Nemotron-3-Super's OptiQ map and a uniform 4-bit one agree on every other
-/// width). A bank held per expert is named per expert, and is not listed. `GptOssMoe` lists its
-/// expert stacks too: its b2-attn4/b3-attn4 preset pair agrees on attention, router and embed
-/// widths and differs ONLY in expert bits.
+/// width; gpt-oss's b2-attn4/b3-attn4 preset pair differs ONLY in expert bits). A bank held per
+/// expert is named per expert, and is not listed.
 fn affine_tensors_of(fl: &FieldLoad) -> Vec<(String, u32, u32)> {
-    let one = |p: &str, bits: u32, gs: u32| vec![(format!("{p}.weight"), bits, gs)];
     match fl {
         FieldLoad::Stored(load) => match load.affine_codes() {
             Some((bits, group)) => (load.prefixes().iter())
@@ -301,35 +278,6 @@ fn affine_tensors_of(fl: &FieldLoad) -> Vec<(String, u32, u32)> {
             None => Vec::new(),
         },
         FieldLoad::Bundle(load) => load.affine_rows(),
-        // gpt-oss router gate: `gate_bits` is what the load call dequantizes
-        // `{prefix}.router` at. The expert stacks under `{prefix}.experts`
-        // ARE listed — unlike the other MoE bundles, the macro states their
-        // on-disk leaf names here because it constructs the very load call
-        // that reads them. They are not optional: the b2-attn4 and b3-attn4
-        // presets agree on every OTHER fingerprinted width (attention 4,
-        // router 8, embed/lm_head 4), so the expert bits are the only row
-        // that separates the two variants — without it whichever variant is
-        // consulted first claims the other's checkpoint and dies in the
-        // loader's packed-width assert (#316).
-        FieldLoad::GptOssMoe {
-            prefix,
-            experts: Some(codes),
-            router: Some(router),
-            ..
-        } => {
-            let mut rows = one(&format!("{prefix}.router"), router.bits(), router.group());
-            // The experts' rows are MLX-affine widths: an MXFP4 bank is no affine row.
-            if codes.is_affine() {
-                for proj in ["gate_proj", "up_proj", "down_proj"] {
-                    rows.push((
-                        format!("{prefix}.experts.{proj}.weight"),
-                        codes.bits(),
-                        codes.group(),
-                    ));
-                }
-            }
-            rows
-        }
         _ => Vec::new(),
     }
 }
@@ -429,37 +377,6 @@ impl DerivedBundle {
     }
 }
 
-/// The expert bank of the bundle `accessor` reads, `[experts, width, inner]` (its up
-/// projection's derived role, `bundles::derive`, evaluated under the model's bounds): the bake
-/// emits them as the loader's constants, the same bundle rustc typed against the ops
-/// (`typed_shapes`) and the tests hold to the checkpoints
-/// (`every_derived_bundle_is_its_checkpoints`).
-fn bank_dims(
-    accessor: &WeightAccessor,
-    program: &Program,
-    model: &ModelParams,
-) -> (usize, usize, usize) {
-    let derived = DerivedBundle::of(accessor, program, model);
-    match derived.role(crate::bundles::BundleRole::Up).as_deref() {
-        Some(&[e, width, inner]) => (e, width, inner),
-        other => panic!(
-            "accessor `{}`: its bundle's up bank is {other:?}, not `[experts, width, inner]`",
-            accessor.name
-        ),
-    }
-}
-
-/// The experts a token routes to (`num_experts_per_tok`): routing, a model bound.
-fn routed_top_k(model: &ModelParams) -> usize {
-    let k = model.bounds.get("num_experts_per_tok").unwrap_or_else(|| {
-        panic!(
-            "model `{}` states no `num_experts_per_tok` for its MoE",
-            model.source_stem
-        )
-    });
-    *k as usize
-}
-
 /// Guard G5b: uniform actionable error for a storage-gated weight-load
 /// arm whose accessor requires a specific on-disk storage the resolved
 /// weight doesn't have. Names the config (`model.source_stem`) and the
@@ -546,10 +463,10 @@ fn stored_load(
         });
     if tied {
         let embed = syn::Ident::new("embed_tokens", proc_macro2::Span::call_site());
-        return FieldLoad::Stored(StoredLoad {
+        return FieldLoad::Stored(Box::new(StoredLoad {
             storage,
             source: StoredSource::Tied(embed),
-        });
+        }));
     }
     let segments = program.weights.path(wid);
     let dotted = segments.join(".");
@@ -599,7 +516,7 @@ fn stored_load(
         }
         None => prefixes.clone(),
     };
-    FieldLoad::Stored(StoredLoad {
+    FieldLoad::Stored(Box::new(StoredLoad {
         storage,
         source: StoredSource::Checkpoint(Checkpoint {
             prefixes,
@@ -607,7 +524,7 @@ fn stored_load(
             k,
             bias,
         }),
-    })
+    }))
 }
 
 /// The load of a weight bundle held at its storages (a routed MoE, Gemma 4's experts and router):
@@ -745,10 +662,11 @@ fn bundle_load(
                     k,
                 }
             }
-            Some(Layout::Tensor(leaf)) => RoleLoad::Tensor {
+            Some(Layout::Tensor(leaf, read)) => RoleLoad::Tensor {
                 role,
                 path: format!("{prefix}.{leaf}"),
                 shape: extents(role),
+                read,
             },
             Some(Layout::Conv(_)) | None => panic!(
                 "accessor `{}`: its {kind:?} bundle's {role:?} is held at no storage",
@@ -784,9 +702,6 @@ fn plan_field_load(
     manifest: &crate::weights_manifest::WeightsManifest,
 ) -> FieldLoad {
     let ty = accessor.rust_type.to_string().replace(' ', "");
-    let is_gpt_oss_moe = ty.ends_with("::GptOssMoELayer")
-        || ty == "GptOssMoELayer"
-        || ty.ends_with("layers_moe::GptOssMoELayer");
     let is_gated_delta_net = ty.ends_with("::GatedDeltaNetLayer")
         || ty == "GatedDeltaNetLayer"
         || ty.ends_with("layers::GatedDeltaNetLayer");
@@ -822,69 +737,9 @@ fn plan_field_load(
             | WeightKind::GemmaRouter
             | WeightKind::FusedMoe
             | WeightKind::SharedFusedMoe
+            | WeightKind::GptOssMoe
     ) {
         return bundle_load(accessor, prefixes, program, fuf, model);
-    }
-
-    if is_gpt_oss_moe {
-        assert_eq!(
-            prefixes.len(),
-            1,
-            "GptOssMoELayer accessor `{}` with {} sources (expected 1 per layer)",
-            accessor.name,
-            prefixes.len(),
-        );
-        let prefix = prefixes.into_iter().next().unwrap();
-        let (num_experts, hidden_size, intermediate_size) = bank_dims(accessor, program, model);
-        let top_k = routed_top_k(model);
-        // Op-keyed arm (the `GptOssMoe` op selects it), so
-        // it MUST tolerate the Dense/verbatim config and default its storage
-        // params rather than panic — that config never becomes the
-        // runtime-selected specialization.
-        let only_idx = accessor.source_weights[0].1;
-        let method = model.quantization.as_ref().map(|qc| &qc.method);
-        // The bank's storage, each projection resolved on its own path
-        // (`moe_expert_codes`); its kernels and loader read one storage for all three.
-        let gated = scratchy_subtile::subtile_ir::ExpertBody::Gated(
-            scratchy_subtile::subtile_ir::GatedAct::SwigluOai,
-        );
-        let experts = method
-            .and_then(|m| {
-                crate::quantization::moe_expert_codes(program, m, &prefix, only_idx, gated)
-            })
-            .map(|bank| match bank {
-                crate::quantization::ExpertCodes::Gated { gate, up, down }
-                    if gate == up && up == down =>
-                {
-                    up
-                }
-                other => panic!(
-                    "{}: gpt-oss bank `{prefix}` is stored {other:?}: its kernels read one storage \
-                     for gate, up and down",
-                    model.name
-                ),
-            });
-        // Router storage at the gpt-oss path `{prefix}.router` (NOT `.gate`): `mlx_role_codes`
-        // honors preset `bits_overrides` and MLX per-module maps alike; a map leaving it
-        // unlisted leaves it at the experts' (the jesusoctavioas 2-bit checkpoint quantizes the
-        // router at the preset's own width).
-        let router = experts.map(|codes| {
-            let router_path = format!("{prefix}.router");
-            method
-                .and_then(|m| {
-                    crate::quantization::mlx_role_codes(program, m, &router_path, only_idx)
-                })
-                .unwrap_or(codes)
-        });
-        return FieldLoad::GptOssMoe {
-            prefix,
-            num_experts,
-            top_k,
-            intermediate_size,
-            hidden_size,
-            experts,
-            router,
-        };
     }
 
     if is_gated_delta_net {
@@ -1916,7 +1771,7 @@ fn emit_weights_struct(
     //
     // MLX pairs with the embedding and linear accessor types: the
     // loader dequantizes or keeps the codes packed, and MXFP4 loads as written through
-    // the MoE banks (`GptOssMoELayer` takes its `Codes`).
+    // the MoE banks (a generated bank at its storage).
     //
     // Any other pair means the solver picked an impl whose
     // declared accessor type doesn't match the bits on disk — a
@@ -3662,88 +3517,16 @@ fn emit_unindexed_let(
                 let #name = #expr?;
             }
         }
-        FieldLoad::GptOssMoe {
-            prefix,
-            num_experts,
-            top_k,
-            intermediate_size,
-            hidden_size,
-            experts,
-            router,
-        } => {
-            let num_experts = *num_experts;
-            let top_k = *top_k;
-            let intermediate_size = *intermediate_size;
-            let hidden_size = *hidden_size;
-            // Op-keyed arm: the Dense/verbatim config reaches here too and
-            // must still codegen (it is never the runtime-selected
-            // specialization), so default its storage params.
-            let codes =
-                codes_tokens(experts.unwrap_or(crate::quantization::DENSE_CONFIG_EXPERT_CODES));
-            let router = router_codes_tokens(
-                router.unwrap_or(crate::quantization::DENSE_CONFIG_EXPERT_CODES),
-            );
-            quote! {
-                let #name = crate::__gpu::layers_moe::GptOssMoELayer::load(
-                    gw,
-                    #prefix,
-                    #num_experts,
-                    #top_k,
-                    #intermediate_size,
-                    #hidden_size,
-                    #codes,
-                    #router,
-                )?;
-            }
-        }
     }
 }
 
-/// A gpt-oss router's storage as an emitted constant: the router loads dequantized from
-/// MLX-affine codes, so a router stored otherwise fails the expansion, naming its storage.
-fn router_codes_tokens(router: scratchy_tensors::Codes) -> TokenStream {
-    assert!(
-        router.is_affine(),
-        "a gpt-oss router stored {router:?} has no loader: it dequantizes MLX-affine codes"
-    );
-    codes_tokens(router)
-}
-
-/// `codes` as an emitted constant: evaluated at compile time, so the emitted model names only
-/// storage a format takes.
-fn codes_tokens(codes: scratchy_tensors::Codes) -> TokenStream {
-    let format = format_ident!("{}", codes.format().name());
-    let (bits, group) = (codes.bits(), codes.group());
-    quote! {
-        {
-            const CODES: ::scratchy_tensors::Codes = match ::scratchy_tensors::Codes::new(
-                ::scratchy_tensors::CodesFormat::#format,
-                #bits,
-                #group,
-            ) {
-                ::core::option::Option::Some(codes) => codes,
-                ::core::option::Option::None => panic!("a storage format's own widths"),
-            };
-            CODES
-        }
-    }
-}
-
-/// What a layered plan holds one layer at: a stored weight's or bundle's struct, or a gpt-oss
-/// bank's storage. A family whose layers differ in it (an OptiQ map's per-layer widths) is loaded
-/// per layer.
-#[derive(PartialEq)]
-enum LayerHolding {
-    Held(Box<crate::stored::Held>),
-    Codes(scratchy_tensors::Codes),
-}
-
-/// What `plan` holds its layer at, if it is held at a storage.
-fn layer_holding(plan: &FieldLoad) -> Option<LayerHolding> {
+/// What a layered plan holds one layer at, if it is held at a storage: a stored weight's or
+/// bundle's struct. A family whose layers differ in it (an OptiQ map's per-layer widths) is
+/// loaded per layer.
+fn layer_holding(plan: &FieldLoad) -> Option<crate::stored::Held> {
     match plan {
-        FieldLoad::Stored(load) => Some(LayerHolding::Held(Box::new(load.held()))),
-        FieldLoad::Bundle(load) => Some(LayerHolding::Held(Box::new(load.held()))),
-        FieldLoad::GptOssMoe { experts, .. } => experts.map(LayerHolding::Codes),
+        FieldLoad::Stored(load) => Some(load.held()),
+        FieldLoad::Bundle(load) => Some(load.held()),
         _ => None,
     }
 }
@@ -4170,62 +3953,6 @@ fn emit_layered_load_body(
             quote! {
                 (0u32..#n_lit)
                     .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
-                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-            }
-        }
-        FieldLoad::GptOssMoe {
-            prefix,
-            num_experts,
-            top_k,
-            intermediate_size,
-            hidden_size,
-            experts,
-            router,
-        } => {
-            let p = layer_templated_prefix_expr(
-                prefix,
-                vision_zero_prefix_ref,
-                decoder_zero_prefix_ref,
-            );
-            let num_experts = *num_experts;
-            let top_k = *top_k;
-            let intermediate_size = *intermediate_size;
-            let hidden_size = *hidden_size;
-            // Op-keyed arm — the Dense/verbatim config's storage params
-            // default rather than panic (the unindexed arm's tolerance).
-            let codes = experts.unwrap_or(crate::quantization::DENSE_CONFIG_EXPERT_CODES);
-            let router = router_codes_tokens(
-                router.unwrap_or(crate::quantization::DENSE_CONFIG_EXPERT_CODES),
-            );
-            // Per-layer expert widths (OptiQ): index the
-            // layers' codes when their widths differ, else the one bank's. The router's widths are
-            // uniform across layers (the collapsed layer-0 plan supplies them).
-            let codes_expr: TokenStream = match per_layer {
-                Some(layers) => {
-                    let each = layers.iter().map(|plan| match plan {
-                        FieldLoad::GptOssMoe {
-                            experts: Some(at), ..
-                        } => codes_tokens(*at),
-                        _ => panic!("a gpt-oss family's layer is planned at no bank storage"),
-                    });
-                    quote! { [#(#each),*][layer as usize] }
-                }
-                None => codes_tokens(codes),
-            };
-            quote! {
-                (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> {
-                        crate::__gpu::layers_moe::GptOssMoELayer::load(
-                            gw,
-                            &#p,
-                            #num_experts,
-                            #top_k,
-                            #intermediate_size,
-                            #hidden_size,
-                            #codes_expr,
-                            #router,
-                        )
-                    })
                     .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
             }
         }
@@ -5850,7 +5577,7 @@ fn emit_shim_model(
     (tokens, shim_affine_rows)
 }
 
-/// No bundle loader is sized off the config: `plan_field_load` (and [`bank_dims`], which it
+/// No bundle loader is sized off the config: `plan_field_load` (and [`bundle_load`], which it
 /// calls) reads none of the config keys a bundle's dims could come from, so every dim it emits is
 /// its derived bundle's roles evaluated under the model's bounds.
 #[cfg(test)]
@@ -5876,7 +5603,7 @@ fn no_bundle_loader_reads_a_dim_from_the_config() {
         "shared_expert_intermediate_size",
         "hidden_size",
     ];
-    for name in ["plan_field_load", "bank_dims"] {
+    for name in ["plan_field_load", "bundle_load"] {
         let text = body(name);
         for key in keys {
             let read = format!("get(\"{key}\")");
@@ -6524,13 +6251,13 @@ mod tests {
         let accs = vec![
             WeightAccessor {
                 name: format_ident!("moe_1"),
-                rust_type: quote! { crate::__gpu::layers_moe::GptOssMoELayer },
+                rust_type: quote! { __stored::Moe },
                 kind: crate::weight_vocab::WeightKind::GptOssMoe,
                 source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(1)))],
             },
             WeightAccessor {
                 name: format_ident!("moe_2"),
-                rust_type: quote! { crate::__gpu::layers_moe::GptOssMoELayer },
+                rust_type: quote! { __stored::Moe },
                 kind: crate::weight_vocab::WeightKind::GptOssMoe,
                 source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(2)))],
             },
@@ -7645,6 +7372,7 @@ mod fingerprint_tests {
                         role: BundleRole::Correction,
                         path: "backbone.layers.8.mixer.gate.e_score_correction_bias".to_string(),
                         shape: vec![8],
+                        read: scratchy_tensors::bundle_roles::TensorRead::F32,
                     },
                     at(BundleRole::Up, "fc1", 4),
                     at(BundleRole::Down, "fc2", 2),
@@ -7698,7 +7426,7 @@ mod fingerprint_tests {
             vec![("bits".into(), 4), ("group_size".into(), 64)],
         )
         .expect("mlx-affine at 4 bits in groups of 64");
-        let leaf = FieldLoad::Stored(crate::stored::StoredLoad {
+        let leaf = FieldLoad::Stored(Box::new(crate::stored::StoredLoad {
             storage: affine,
             source: crate::stored::StoredSource::Checkpoint(crate::stored::Checkpoint {
                 prefixes: vec!["model.layers.0.self_attn.q_proj".to_string()],
@@ -7706,51 +7434,39 @@ mod fingerprint_tests {
                 k: 128,
                 bias: false,
             }),
-        });
+        }));
         assert_eq!(
             affine_tensors_of(&leaf),
             vec![("model.layers.0.self_attn.q_proj.weight".to_string(), 4, 64)],
         );
 
-        // gpt-oss lists its expert stacks at the EXPERT width. The
-        // b2-attn4/b3-attn4 preset pair agrees on every other fingerprinted
-        // width (attention 4, router 8, embed/lm_head 4), so these rows are
-        // the only discriminator between the two variants — without them the
-        // pair fingerprints identically and the first-consulted variant
-        // claims the other's checkpoint (#316: the b2 variant's 180 packed
-        // cols vs the b3 checkpoint's 270).
-        let gptoss = FieldLoad::GptOssMoe {
-            prefix: "model.layers.0.mlp".to_string(),
-            num_experts: 128,
-            top_k: 4,
-            intermediate_size: 2880,
-            hidden_size: 2880,
-            experts: scratchy_tensors::Codes::affine(3, 64),
-            router: scratchy_tensors::Codes::affine(8, 64),
-        };
+        // gpt-oss's MXFP4 experts beside its MLX-affine router: an MXFP4 bank is no affine row,
+        // so only the router claims a width.
+        let stem = "model.layers.0.mlp.experts";
+        let mxfp4 = Storage::instantiate("mlx-mxfp4", Vec::new()).expect("an mlx-mxfp4 storage");
+        let gptoss = FieldLoad::Bundle(BundleLoad {
+            kind: BundleKind::BiasedExperts,
+            roles: vec![
+                RoleLoad::Dense {
+                    role: BundleRole::GptOssRouter,
+                    path: "model.layers.0.mlp.router".to_string(),
+                    storage: Storage::instantiate(
+                        "mlx-affine",
+                        vec![("bits".into(), 8), ("group_size".into(), 64)],
+                    )
+                    .expect("an mlx-affine storage"),
+                    rows: 8,
+                    k: 128,
+                },
+                bank(stem, BundleRole::Gate, "gate_proj", mxfp4.clone()),
+                bank(stem, BundleRole::Up, "up_proj", mxfp4.clone()),
+                bank(stem, BundleRole::Down, "down_proj", mxfp4),
+            ],
+            family: format_ident!("Moe"),
+        });
         assert_eq!(
             affine_tensors_of(&gptoss),
-            vec![
-                ("model.layers.0.mlp.router.weight".to_string(), 8, 64),
-                (
-                    "model.layers.0.mlp.experts.gate_proj.weight".to_string(),
-                    3,
-                    64
-                ),
-                (
-                    "model.layers.0.mlp.experts.up_proj.weight".to_string(),
-                    3,
-                    64
-                ),
-                (
-                    "model.layers.0.mlp.experts.down_proj.weight".to_string(),
-                    3,
-                    64
-                ),
-            ],
-            "the expert stacks must be listed at the expert width (`affine`'s \
-             bits), NOT the router's — they are the only width separating the \
-             attn4-router8 presets from each other",
+            vec![("model.layers.0.mlp.router.weight".to_string(), 8, 64)],
         );
 
         // Nothing is claimed for a dense load.

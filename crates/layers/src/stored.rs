@@ -21,8 +21,11 @@ pub enum Elem {
     /// The model's activation dtype: the checkpoint's floats cast to it.
     Act,
     /// Whatever dtype the checkpoint stores it in, taken as stored: a tensor its op reads as
-    /// the checkpoint holds it (a norm's gain, a router's score correction).
+    /// the checkpoint holds it (a norm's gain, a router's input scale).
     AsStored,
+    /// F32, the checkpoint's floats widened: a tensor its op computes with in f32 (a bias routing
+    /// adds to its scores).
+    F32,
 }
 
 /// A stored tensor that is not what its storage states.
@@ -97,6 +100,7 @@ impl Elem {
         match self {
             Self::Stated(d) => Some(d),
             Self::Checkpoint => pinned,
+            Self::F32 => Some(DType::F32),
             Self::Act | Self::AsStored => None,
         }
     }
@@ -136,6 +140,7 @@ fn take_as<A: DeviceAllocator>(
     let t = match elem {
         Elem::Stated(_) | Elem::Checkpoint | Elem::AsStored => gw.take_keep_dtype(name)?,
         Elem::Act => gw.take(name)?,
+        Elem::F32 => gw.take_as_dtype(name, DType::F32)?,
     };
     check_dtype(name, t.dtype(), elem.dtype(gw.rmsnorm_scale_dtype()))?;
     Ok(t)

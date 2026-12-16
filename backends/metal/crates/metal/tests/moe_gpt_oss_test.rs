@@ -1,6 +1,6 @@
 // The gpt-oss MoE block's expert kernels at the 120b's decode shapes — 128 experts, top 4,
 // hidden 2880, intermediate 2880, 2-bit g64, bf16/bf16, SwiGLU-OAI, per-expert LINEAR biases:
-//   affine_gather_qmv_gated   gate/up linear biases at buffer(14), switch at slot 4
+//   affine_gather_qmv_gated   gate/up linear biases at buffers 14/16, switch at slot 4
 //   affine_gather_qmv_combine down linear bias at buffer(10), switch at slot 6
 //   the gated kernel routing its token itself (PRE 3: F32 logit + linear bias, softmax over
 //   the top-4's biased values)
@@ -189,18 +189,17 @@ impl Experts {
     }
 }
 
-/// A per-expert linear bias the loader packs: `[E, rows]` bf16.
+/// A per-expert linear bias, as the checkpoint holds it: `[E, rows]` bf16.
 struct LinearBias {
     buf: common::Buffer,
     host: Vec<bf16>,
 }
 
 impl LinearBias {
-    /// The gate/up concat `[E, 2·inter]` — expert e's gate rows then its up rows — wide enough
-    /// to push past the ±7 clamps on its own: the reference must catch a mis-clamp, not just a
-    /// mis-add.
-    fn gate_up(device: &common::Device, rng: &mut Lcg, experts: usize) -> Self {
-        let host = rng.bf16s(experts * 2 * INTER, -9.0, 9.0);
+    /// A gate or up bias `[E, inter]`, wide enough to push past the ±7 clamps on its own: the
+    /// reference must catch a mis-clamp, not just a mis-add.
+    fn gated(device: &common::Device, rng: &mut Lcg, experts: usize) -> Self {
+        let host = rng.bf16s(experts * INTER, -9.0, 9.0);
         Self {
             buf: common::shared_slice(device, &host),
             host,
@@ -254,7 +253,8 @@ struct Block {
     routed_indices: common::Buffer,
     routed_scores: common::Buffer,
     logits: common::Buffer,
-    gate_up_bias: LinearBias,
+    gate_bias: LinearBias,
+    up_bias: LinearBias,
     down_bias: LinearBias,
     router_bias: common::Buffer,
     route: BakedPipeline,
@@ -310,8 +310,9 @@ impl Block {
         }) {
             logits_host = rng.bf16s(tokens * EXPERTS, -3.0, 3.0);
         }
-        let (gate_up_bias, down_bias) = (
-            LinearBias::gate_up(device, &mut rng, EXPERTS),
+        let (gate_bias, up_bias, down_bias) = (
+            LinearBias::gated(device, &mut rng, EXPERTS),
+            LinearBias::gated(device, &mut rng, EXPERTS),
             LinearBias::down(device, &mut rng, EXPERTS),
         );
         let (rows, experts) = (
@@ -354,7 +355,8 @@ impl Block {
             routed_indices: common::shared_zeroed(device, pairs * 4),
             routed_scores: common::shared_zeroed(device, pairs * 2),
             logits: common::shared_slice(device, &logits_host),
-            gate_up_bias,
+            gate_bias,
+            up_bias,
             down_bias,
             router_bias: common::shared_slice(device, &router_bias_host),
             rows: GatedRows {
@@ -373,8 +375,8 @@ impl Block {
     }
 
     /// The gated kernel over `indices`' picks, its activation into `rows.gate`: buffers 0-2 the
-    /// gate projection, 3-5 x / indices / the gate rows, 6-9 the up projection and its rows, 14 the
-    /// gate/up linear biases.
+    /// gate projection, 3-5 x / indices / the gate rows, 6-9 the up projection and its rows, 14 and
+    /// 16 the gate and up linear biases.
     fn gated<'a>(
         &'a self,
         pso: &'a BakedPipeline,
@@ -386,7 +388,7 @@ impl Block {
         buffers.extend([(&self.x, 3), (indices, 4), (&rows.gate, 5)]);
         buffers.extend([(&self.up.w, 6), (&self.up.s, 7), (&self.up.b, 8)]);
         buffers.push((&rows.up, 9));
-        buffers.push((&self.gate_up_bias.buf, 14));
+        buffers.extend([(&self.gate_bias.buf, 14), (&self.up_bias.buf, 16)]);
         if let Some((logits, scores, router_bias)) = routed {
             buffers.extend([(logits, 10), (scores, 11), (router_bias, 13)]);
         }
@@ -552,10 +554,10 @@ fn gpt_oss_linear_biases_match_the_reference() {
             )
         };
         let (g_raw, u_raw) = (matvec(&block.gate), matvec(&block.up));
-        let bias = &block.gate_up_bias.host[e * 2 * INTER..(e + 1) * 2 * INTER];
+        let at = |b: &LinearBias, j: usize| b.host[e * INTER + j].to_f32();
         for j in 0..INTER {
-            let g = g_raw[j].to_f32() + bias[j].to_f32();
-            let u = u_raw[j].to_f32() + bias[INTER + j].to_f32();
+            let g = g_raw[j].to_f32() + at(&block.gate_bias, j);
+            let u = u_raw[j].to_f32() + at(&block.up_bias, j);
             act.push(bf16::from_f32(swiglu_oai(g, u)));
         }
     }

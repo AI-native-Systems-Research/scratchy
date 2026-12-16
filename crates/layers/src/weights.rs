@@ -1081,40 +1081,43 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             .tensors
             .remove(name)
             .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-
-        let data = cpu_ref.data();
-        let num_elems: usize = cpu_ref.shape.iter().product();
-        let mut result = Vec::with_capacity(num_elems);
-
-        match cpu_ref.dtype {
-            DType::F32 => {
-                let src =
-                    unsafe { std::slice::from_raw_parts(data.as_ptr() as *const f32, num_elems) };
-                result.extend_from_slice(src);
-            }
-            // Unaligned byte reads: mmap'd safetensors tensors are NOT
-            // guaranteed 2-byte aligned (a tensor can start at an odd
-            // offset after an odd-sized neighbor), so reinterpreting the
-            // raw pointer as `*const f16/bf16` trips the debug-build
-            // alignment precondition → abort. `from_le_bytes` over a
-            // stack-copied `[u8; 2]` is alignment-free.
-            DType::F16 => {
-                let (pairs, _) = data[..num_elems * 2].as_chunks::<2>();
-                for &pair in pairs {
-                    result.push(half::f16::from_le_bytes(pair).to_f32());
-                }
-            }
-            DType::BF16 => {
-                let (pairs, _) = data[..num_elems * 2].as_chunks::<2>();
-                for &pair in pairs {
-                    result.push(half::bf16::from_le_bytes(pair).to_f32());
-                }
-            }
-            other => anyhow::bail!("take_to_cpu_f32: unsupported dtype {other}"),
-        }
-
-        Ok(result)
+        widened_f32(&cpu_ref)
     }
+}
+
+/// A float tensor's elements, widened to f32.
+fn widened_f32(cpu_ref: &CpuTensorRef) -> Result<Vec<f32>> {
+    let data = cpu_ref.data();
+    let num_elems: usize = cpu_ref.shape.iter().product();
+    let mut result = Vec::with_capacity(num_elems);
+
+    match cpu_ref.dtype {
+        DType::F32 => {
+            let src = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const f32, num_elems) };
+            result.extend_from_slice(src);
+        }
+        // Unaligned byte reads: mmap'd safetensors tensors are NOT
+        // guaranteed 2-byte aligned (a tensor can start at an odd
+        // offset after an odd-sized neighbor), so reinterpreting the
+        // raw pointer as `*const f16/bf16` trips the debug-build
+        // alignment precondition → abort. `from_le_bytes` over a
+        // stack-copied `[u8; 2]` is alignment-free.
+        DType::F16 => {
+            let (pairs, _) = data[..num_elems * 2].as_chunks::<2>();
+            for &pair in pairs {
+                result.push(half::f16::from_le_bytes(pair).to_f32());
+            }
+        }
+        DType::BF16 => {
+            let (pairs, _) = data[..num_elems * 2].as_chunks::<2>();
+            for &pair in pairs {
+                result.push(half::bf16::from_le_bytes(pair).to_f32());
+            }
+        }
+        other => anyhow::bail!("a tensor widened to f32 is a float, not {other}"),
+    }
+
+    Ok(result)
 }
 
 impl<A: DeviceAllocator> GpuWeights<A> {
@@ -1994,9 +1997,16 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         use crate::stored::StoredError;
         let cpu_ref = (self.tensors.remove(name))
             .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
+        let widened: Vec<u8>;
         let (ptr, bytes, stored) = match elem {
             Elem::Act => self.maybe_cast_cpu(&cpu_ref),
-            Elem::Stated(_) | Elem::Checkpoint | Elem::AsStored => {
+            Elem::F32 if cpu_ref.dtype != DType::F32 => {
+                widened = (widened_f32(&cpu_ref)?.iter())
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                (widened.as_ptr(), widened.len(), DType::F32)
+            }
+            Elem::F32 | Elem::Stated(_) | Elem::Checkpoint | Elem::AsStored => {
                 (cpu_ref.data().as_ptr(), cpu_ref.size_bytes, cpu_ref.dtype)
             }
         };
