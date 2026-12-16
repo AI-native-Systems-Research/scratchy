@@ -32,9 +32,6 @@ const SHARED_GATE: &str = const_leaf(R::SharedGate);
 const SHARED_UP: &str = const_leaf(R::SharedUp);
 const SHARED_DOWN: &str = const_leaf(R::SharedDown);
 const SHARED_SCALE: &str = const_leaf(R::SharedScale);
-const PROJ: &str = const_leaf(R::Proj);
-const SCALE: &str = const_leaf(R::Scale);
-const PER_EXPERT_SCALE: &str = const_leaf(R::PerExpertScale);
 const GATE_BIAS: &str = const_leaf(R::GateBias);
 const UP_BIAS: &str = const_leaf(R::UpBias);
 const DOWN_BIAS: &str = const_leaf(R::DownBias);
@@ -405,93 +402,6 @@ impl ExpertProjAt {
         }
         // SAFETY: the buffer was sized for exactly this shape and filled above.
         Ok(unsafe { crate::tensor::GpuTensor::new(ptr, &[num_experts, n_out, cols], dtype) })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Gemma-4 MoE router loader: GemmaRouterLayer (Metal-only)
-// ---------------------------------------------------------------------------
-
-/// Metal load extension trait on the neutral [`GemmaRouterLayer`].
-pub trait Gemma4RouterOps {
-    fn load(
-        gw: &mut crate::weights::GpuWeights,
-        prefix: &str,
-        num_experts: usize,
-        hidden_size: usize,
-        // `Some((group_size, bits))` when `router.proj` is MLX-affine;
-        // `None` when the merged config leaves it dense — the fp8
-        // checkpoints that skip the router, and verbatim bf16.
-        affine: Option<(u32, u32)>,
-    ) -> anyhow::Result<Self>
-    where
-        Self: Sized;
-}
-
-impl Gemma4RouterOps for GemmaRouterLayer {
-    /// Load the Gemma-4 router bundle from `{prefix}` (= `...layers.N.router`):
-    /// * affine (`Some`): `{prefix}.proj` → dequantized affine `[E, hidden]`
-    ///   dense gate at the caller-resolved `bits` (8 on every affine
-    ///   checkpoint shipped so far, while the rest of the model is 4-bit).
-    /// * dense (`None`): `{prefix}.proj.weight` → dense bf16 `[E, hidden]`
-    ///   gate, cast to the router dtype if the checkpoint shipped another
-    ///   (the RedHatAI FP8 26b never quantizes the router — its own
-    ///   `quantization_config.ignore` says so).
-    /// * `{prefix}.per_expert_scale` → `[E]` bf16, kept verbatim.
-    /// * `{prefix}.scale` → `[hidden]` bf16 RMSNorm gain, kept verbatim.
-    fn load(
-        gw: &mut crate::weights::GpuWeights,
-        prefix: &str,
-        num_experts: usize,
-        hidden_size: usize,
-        affine: Option<(u32, u32)>,
-    ) -> anyhow::Result<Self> {
-        use crate::dtype::DType;
-
-        let router_dtype = gw.target_dtype().unwrap_or(DType::BF16);
-        anyhow::ensure!(
-            matches!(router_dtype, DType::BF16 | DType::F16),
-            "GemmaRouterLayer: router dequant target must be BF16 or F16, got {router_dtype}"
-        );
-        let gate = match affine {
-            // router.proj is MLX-affine on disk at its OWN width. The width
-            // arrives from the macro (resolved through `affine_role_widths`
-            // from the arch's declared `bits_overrides`) rather than being
-            // baked here, so the fingerprint's bit map and this call cannot
-            // disagree (#202). Dequant at load so the routing GEMM stays on
-            // the dense path.
-            Some((group_size, bits)) => gw.take_affine_dequant_b4(
-                &format!("{prefix}.{PROJ}"),
-                group_size,
-                bits,
-                router_dtype,
-            )?,
-            // Dense bf16 router, landed at the same dtype the affine branch
-            // dequants to (a checkpoint shipping FP16 routers over a BF16
-            // model must not reach the kernels as a misread bit-pattern).
-            // Shape asserted so an affine-packed weight misconfigured as
-            // dense refuses here instead of reaching the GEMM as garbage.
-            None => {
-                let gate = gw.take_as_dtype(&format!("{prefix}.{PROJ}.weight"), router_dtype)?;
-                let shape = gate.shape();
-                anyhow::ensure!(
-                    shape == [num_experts as u32, hidden_size as u32],
-                    "GemmaRouterLayer: {prefix}.{PROJ}.weight is {shape:?}, expected \
-                     [{num_experts}, {hidden_size}] — the checkpoint and the config \
-                     disagree"
-                );
-                gate
-            }
-        };
-        let per_expert_scale = gw.take_keep_dtype(&format!("{prefix}.{PER_EXPERT_SCALE}"))?;
-        let scale = gw.take_keep_dtype(&format!("{prefix}.{SCALE}"))?;
-        Ok(GemmaRouterLayer {
-            gate,
-            per_expert_scale,
-            scale,
-            num_experts,
-            hidden_size,
-        })
     }
 }
 

@@ -291,28 +291,23 @@ fn emit_weight_bindings(
             ) => {
                 quote! { #expr.weight }
             }
-            // A MoE bundle's tensor: `bundle_tensor` names WHICH one (the source's own
-            // `BundleTensor`), and the wiring accessors are per-(kind, tensor) — one free
-            // function per combination, so an unmodelled combination is a MISSING arm here
-            // rather than a wrong-tensor guess.
-            (WeightKind::GemmaRouter, false) => match bundle_tensor {
-                Some(BundleTensor::RouterGate) => {
-                    quote! { ::scratchy_target_spyre::wiring::gemma_router_gate(&#expr) }
-                }
-                Some(BundleTensor::RouterPerExpertScale) => {
-                    quote! { ::scratchy_target_spyre::wiring::gemma_router_per_expert_scale(&#expr) }
-                }
-                Some(BundleTensor::RouterScale) => {
-                    quote! { ::scratchy_target_spyre::wiring::gemma_router_scale(&#expr) }
-                }
-                other => {
-                    return Err(format!(
-                        "weight_bindings: GemmaRouter field `{name}` binds bundle tensor \
-                         {other:?}, which is not a router tensor — the source and the field \
-                         kind disagree"
-                    ));
-                }
-            },
+            // A router bundle's tensor: the field of the role `bundle_tensor` names, the dense
+            // weight its op reads.
+            (WeightKind::GemmaRouter, false) => {
+                let role = match bundle_tensor {
+                    Some(BundleTensor::RouterGate) => quote!(proj),
+                    Some(BundleTensor::RouterPerExpertScale) => quote!(per_expert_scale),
+                    Some(BundleTensor::RouterScale) => quote!(scale),
+                    other => {
+                        return Err(format!(
+                            "weight_bindings: router bundle field `{name}` binds bundle tensor \
+                             {other:?}, which is not a router tensor — the source and the field \
+                             kind disagree"
+                        ));
+                    }
+                };
+                quote! { #expr.#role }
+            }
             // An expert bundle's tensor: its projection's bank, at the role `bundle_tensor`
             // names (the bank's codes or its scale), staged as its experts' rows.
             (WeightKind::GemmaSwitchGlu, false) => {

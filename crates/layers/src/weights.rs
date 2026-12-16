@@ -110,7 +110,7 @@ fn write_from_f32(data: &[f32], dtype: DType) -> Vec<u8> {
 /// A CPU-side reference to tensor data — either mmap'd (read-only) or owned
 /// (e.g. after LoRA merging). Cloning shares the backing (an Arc), never the bytes.
 #[derive(Clone)]
-struct CpuTensorRef {
+pub(crate) struct CpuTensorRef {
     /// The mmap that backs this tensor (None for owned data).
     mmap: Option<Arc<memmap2::Mmap>>,
     /// Byte offset within the mmap where tensor data starts.
@@ -1984,7 +1984,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// the activation dtype), `[shape]` at the dtype `elem` states, else at `first`'s (where
     /// either is): the data→type door of a tensor copied into a stored weight's, checked before
     /// any byte is read.
-    fn remove_part(
+    pub(crate) fn remove_part(
         &mut self,
         name: &str,
         elem: Elem,
@@ -1996,7 +1996,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
         let (ptr, bytes, stored) = match elem {
             Elem::Act => self.maybe_cast_cpu(&cpu_ref),
-            Elem::Stated(_) | Elem::Checkpoint => {
+            Elem::Stated(_) | Elem::Checkpoint | Elem::AsStored => {
                 (cpu_ref.data().as_ptr(), cpu_ref.size_bytes, cpu_ref.dtype)
             }
         };
@@ -2084,7 +2084,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
 }
 
 /// A tensor removed from the store for a copy.
-enum Part {
+pub(crate) enum Part {
     /// Its bytes as stored (the store's mapping, kept alive).
     Stored(CpuTensorRef),
     /// Its bytes cast, at their dtype.
@@ -2092,14 +2092,14 @@ enum Part {
 }
 
 impl Part {
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             Self::Stored(t) => t.data(),
             Self::Cast(bytes, _) => bytes,
         }
     }
 
-    fn dtype(&self) -> DType {
+    pub(crate) fn dtype(&self) -> DType {
         match self {
             Self::Stored(t) => t.dtype,
             Self::Cast(_, dtype) => *dtype,

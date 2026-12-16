@@ -79,7 +79,7 @@ fn dtype(number: Number, what: &str, storage: &Storage) -> TokenStream {
             storage.name
         );
     };
-    let d = format_ident!("{d}");
+    let d = format_ident!("{d:?}");
     quote!(::scratchy_layers::stored::Elem::Stated(::scratchy_tensors::DType::#d))
 }
 
@@ -353,8 +353,72 @@ pub fn load_expr(load: &StoredLoad, parts: &[TokenStream]) -> TokenStream {
 pub enum Held {
     /// A weight at its storage, with its own bias or without.
     Weight { storage: Storage, bias: bool },
-    /// A bundle of `kind`, each of its expert banks at `storage`.
-    Bundle { storage: Storage, kind: BundleKind },
+    /// A bundle, each of its roles as held.
+    Bundle(BundleHeld),
+}
+
+/// How a bundle holds one of its roles.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoleHeld {
+    /// An expert projection: every expert's, stacked, a bank at the storage.
+    Bank(Storage),
+    /// A weight its op reads dense: a dense storage's as it is, any other's dequantized at load.
+    Dense(Storage),
+    /// A tensor, as the checkpoint stores it.
+    Tensor,
+}
+
+impl RoleHeld {
+    /// The storage it is held at; `None` for a tensor.
+    fn storage(&self) -> Option<&Storage> {
+        match self {
+            Self::Bank(s) | Self::Dense(s) => Some(s),
+            Self::Tensor => None,
+        }
+    }
+}
+
+/// A bundle of `kind`, each of its roles (in the kind's order) as held.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BundleHeld {
+    pub kind: BundleKind,
+    pub roles: Vec<(BundleRole, RoleHeld)>,
+}
+
+impl BundleHeld {
+    /// Its struct: the kind's, at its roles' one storage, or at each role's where they differ.
+    fn ident(&self) -> Ident {
+        let stored: Vec<(BundleRole, &Storage)> = (self.roles.iter())
+            .filter_map(|(role, held)| Some((*role, held.storage()?)))
+            .collect();
+        let kind = self.kind;
+        match &stored[..] {
+            [] => format_ident!("{kind:?}"),
+            [(_, first), rest @ ..] if rest.iter().all(|(_, s)| s == first) => {
+                format_ident!("{}{kind:?}", ident(first, false))
+            }
+            _ => {
+                let roles = stored.iter().map(|(role, storage)| {
+                    let role = scratchy_forward_compiler_frontend::typed_emit::marker(role.name());
+                    format!("{role}{}", ident(storage, false))
+                });
+                format_ident!("{kind:?}{}", roles.collect::<String>())
+            }
+        }
+    }
+
+    /// Its banks' storages, each once.
+    fn bank_storages(&self) -> Vec<&Storage> {
+        let mut storages: Vec<&Storage> = Vec::new();
+        for (_, held) in &self.roles {
+            if let RoleHeld::Bank(s) = held
+                && !storages.contains(&s)
+            {
+                storages.push(s);
+            }
+        }
+        storages
+    }
 }
 
 impl Held {
@@ -362,7 +426,7 @@ impl Held {
     pub fn ident(&self) -> Ident {
         match self {
             Self::Weight { storage, bias } => ident(storage, *bias),
-            Self::Bundle { storage, kind } => bundle_ident(storage, *kind),
+            Self::Bundle(bundle) => bundle.ident(),
         }
     }
 
@@ -372,17 +436,21 @@ impl Held {
             Self::Weight { storage, bias } => {
                 vec![(self.ident().to_string(), struct_def(storage, *bias))]
             }
-            Self::Bundle { storage, kind } => vec![
-                (bank_ident(storage).to_string(), bank_def(storage)),
-                (self.ident().to_string(), bundle_def(storage, *kind)),
-            ],
+            Self::Bundle(bundle) => (bundle.bank_storages().into_iter())
+                .map(|s| (bank_ident(s).to_string(), bank_def(s)))
+                .chain([(self.ident().to_string(), bundle_def(bundle))])
+                .collect(),
         }
     }
 
-    /// Its storage's name.
-    pub fn storage(&self) -> &str {
+    /// Its storages' names.
+    pub fn storage(&self) -> String {
         match self {
-            Self::Weight { storage, .. } | Self::Bundle { storage, .. } => &storage.name,
+            Self::Weight { storage, .. } => storage.name.clone(),
+            Self::Bundle(bundle) => {
+                let names = (bundle.roles.iter()).filter_map(|(_, h)| Some(&h.storage()?.name));
+                names.cloned().collect::<Vec<_>>().join(", ")
+            }
         }
     }
 }
@@ -390,23 +458,6 @@ impl Held {
 /// The struct of one projection's experts at `storage` (its bank).
 fn bank_ident(storage: &Storage) -> Ident {
     format_ident!("{}Bank", ident(storage, false))
-}
-
-/// The struct of a bundle of `kind` whose banks are at `storage`.
-fn bundle_ident(storage: &Storage, kind: BundleKind) -> Ident {
-    format_ident!("{}{kind:?}", ident(storage, false))
-}
-
-/// The expert banks a bundle of `kind` holds: every one of its roles, each a projection.
-pub fn banks(kind: BundleKind) -> &'static [BundleRole] {
-    let roles = kind.roles();
-    if let Some(r) = (roles.iter()).find(|r| r.layout(None).is_some()) {
-        panic!(
-            "a {kind:?} bundle's {r:?} is no expert projection: its bundle holds more than its \
-             banks"
-        );
-    }
-    roles
 }
 
 /// A bank at `storage`: a `GpuTensor` per role, every expert's `[E, N, K']`, its `Stored` roles
@@ -431,28 +482,46 @@ fn bank_def(storage: &Storage) -> TokenStream {
     }
 }
 
-/// A bundle of `kind` whose banks are at `storage`: a bank per projection role, its `Bundle`
-/// banks and its `RoleExtents`, each bank's experts' extents.
-fn bundle_def(storage: &Storage, kind: BundleKind) -> TokenStream {
-    let name = bundle_ident(storage, kind);
-    let bank = bank_ident(storage);
-    let banks = banks(kind);
-    let fields: Vec<Ident> = banks
-        .iter()
-        .map(|r| format_ident!("{}", r.name()))
-        .collect();
-    let variants: Vec<Ident> = banks.iter().map(|r| format_ident!("{r:?}")).collect();
+/// A bundle's struct: a field per role as it holds it, its `Bundle` roles, and its `RoleExtents`
+/// in each role's declared orientation (a bank's experts' `[E, K, N]`, a dense weight's
+/// `[in, out]`, a tensor's own).
+fn bundle_def(bundle: &BundleHeld) -> TokenStream {
+    let name = bundle.ident();
     let role = quote!(::scratchy_tensors::bundle_roles::BundleRole);
+    let field = |r: &BundleRole| format_ident!("{}", r.name());
+    let fields = bundle.roles.iter().map(|(r, held)| {
+        let f = field(r);
+        match held {
+            RoleHeld::Bank(s) => {
+                let bank = bank_ident(s);
+                quote!(pub #f: #bank)
+            }
+            RoleHeld::Dense(_) | RoleHeld::Tensor => quote!(pub #f: ::scratchy_tensors::GpuTensor),
+        }
+    });
+    let roles = bundle.roles.iter().map(|(r, _)| {
+        let (f, v) = (field(r), format_ident!("{r:?}"));
+        quote!(#role::#v => Some(&self.#f),)
+    });
+    let extents = bundle.roles.iter().map(|(r, held)| {
+        let (f, v) = (field(r), format_ident!("{r:?}"));
+        let of = match held {
+            RoleHeld::Bank(_) => quote!(self.#f.extents()),
+            RoleHeld::Dense(_) => quote!(::std::vec![self.#f.dim(1), self.#f.dim(0)]),
+            RoleHeld::Tensor => quote!(self.#f.shape().iter().map(|&d| d as usize).collect()),
+        };
+        quote!(#role::#v => Some(#of),)
+    });
     quote! {
         #[derive(Clone, Copy)]
         pub struct #name {
-            #(pub #fields: #bank,)*
+            #(#fields,)*
         }
 
         impl ::scratchy_tensors::stored::Bundle for #name {
-            fn bank(&self, role: #role) -> Option<&dyn ::scratchy_tensors::stored::Stored> {
+            fn role(&self, role: #role) -> Option<&dyn ::scratchy_tensors::stored::Stored> {
                 match role {
-                    #(#role::#variants => Some(&self.#fields),)*
+                    #(#roles)*
                     _ => None,
                 }
             }
@@ -461,7 +530,7 @@ fn bundle_def(storage: &Storage, kind: BundleKind) -> TokenStream {
         impl ::scratchy_tensors::typed::RoleExtents for #name {
             fn role_extents(&self, role: #role) -> Option<::std::vec::Vec<usize>> {
                 match role {
-                    #(#role::#variants => Some(self.#fields.extents()),)*
+                    #(#extents)*
                     _ => None,
                 }
             }
@@ -469,10 +538,10 @@ fn bundle_def(storage: &Storage, kind: BundleKind) -> TokenStream {
     }
 }
 
-/// Where a checkpoint holds a bundle's banks.
-#[derive(Clone)]
+/// Where a checkpoint holds an expert bank.
+#[derive(Clone, Debug)]
 pub enum BankLayout {
-    /// Each bank's roles one tensor each, every expert's stacked: `{stem}.<leaf>.<suffix>`.
+    /// Each of its roles one tensor, every expert's stacked: `{stem}.<leaf>.<suffix>`.
     Stacked,
     /// Each expert's own: `{stem}.{e}.<leaf>.<suffix>`.
     PerExpert,
@@ -481,126 +550,325 @@ pub enum BankLayout {
     Fused(&'static [(&'static str, &'static [BundleRole])]),
 }
 
-/// One bank of a bundle: its projection, its checkpoint leaf, and its experts' `[E, N, K]`.
-#[derive(Clone)]
+/// One expert bank of a bundle: its projection and storage, where its checkpoint holds it (under
+/// `stem`, at `leaf`), and its experts' `[E, N, K]`.
+#[derive(Clone, Debug)]
 pub struct Bank {
     pub role: BundleRole,
+    pub storage: Storage,
+    pub layout: BankLayout,
+    pub stem: String,
     pub leaf: &'static str,
     pub experts: u32,
     pub rows: u32,
     pub k: u32,
 }
 
-/// The load of a bundle whose banks are at `storage`, from where `layout` puts them under `stem`.
-#[derive(Clone)]
+/// The load of one role of a bundle.
+#[derive(Clone, Debug)]
+pub enum RoleLoad {
+    /// An expert projection's bank.
+    Bank(Bank),
+    /// A weight its op reads dense, `[rows, k]`, its tensors at `path` and its storage's suffixes.
+    Dense {
+        role: BundleRole,
+        path: String,
+        storage: Storage,
+        rows: u32,
+        k: u32,
+    },
+    /// A tensor at `path`, of extents `shape`, as stored.
+    Tensor {
+        role: BundleRole,
+        path: String,
+        shape: Vec<u32>,
+    },
+}
+
+impl RoleLoad {
+    /// The role it loads, and how the bundle holds it.
+    fn held(&self) -> (BundleRole, RoleHeld) {
+        match self {
+            Self::Bank(b) => (b.role, RoleHeld::Bank(b.storage.clone())),
+            Self::Dense { role, storage, .. } => (*role, RoleHeld::Dense(storage.clone())),
+            Self::Tensor { role, .. } => (*role, RoleHeld::Tensor),
+        }
+    }
+}
+
+/// The load of a bundle of `kind`: each of its roles', in the kind's order.
+#[derive(Clone, Debug)]
 pub struct BundleLoad {
-    pub storage: Storage,
     pub kind: BundleKind,
-    pub layout: BankLayout,
-    pub stem: String,
-    pub banks: Vec<Bank>,
+    pub roles: Vec<RoleLoad>,
 }
 
 impl BundleLoad {
     /// What its field family is held as.
     pub fn held(&self) -> Held {
-        Held::Bundle {
-            storage: self.storage.clone(),
+        Held::Bundle(BundleHeld {
             kind: self.kind,
-        }
+            roles: self.roles.iter().map(RoleLoad::held).collect(),
+        })
+    }
+
+    /// Its banks.
+    fn banks(&self) -> impl Iterator<Item = &Bank> {
+        self.roles.iter().filter_map(|r| match r {
+            RoleLoad::Bank(b) => Some(b),
+            _ => None,
+        })
+    }
+
+    /// The MLX-affine rows `(path, bits, group)` of the weights it dequantizes at load.
+    pub fn affine_rows(&self) -> Vec<(String, u32, u32)> {
+        (self.roles.iter())
+            .filter_map(|r| match r {
+                RoleLoad::Dense { path, storage, .. } => match storage.form() {
+                    Ok(crate::quantization::StorageFormat::Mlx(c)) if c.is_affine() => Some((
+                        format!("{path}.{}", storage.codes.suffix),
+                        c.bits(),
+                        c.group(),
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
     }
 }
 
-/// The expression loading the bundle `load`, evaluating to `anyhow::Result<__stored::_>`. `stem`
-/// is the expression of its stem (a `String`).
-pub fn bundle_load_expr(load: &BundleLoad, stem: &TokenStream) -> TokenStream {
-    let storage = &load.storage;
-    let (name, bank) = (bundle_ident(storage, load.kind), bank_ident(storage));
-    let roles = roles(storage, false);
+/// `number`, as the expression of its `scratchy_tensors::stored::Number`.
+fn number_tokens(number: Number) -> TokenStream {
+    let n = quote!(::scratchy_tensors::stored::Number);
+    match number {
+        Number::Float { signed, exp, man } => {
+            quote!(#n::Float { signed: #signed, exp: #exp, man: #man })
+        }
+        Number::Uint(w) => quote!(#n::Uint(#w)),
+        Number::Int(w) => quote!(#n::Int(#w)),
+    }
+}
+
+/// `number` and the dtype a tensor of it is held as, as a `scratchy_layers::stored::Held`.
+fn held_tokens(number: Number, what: &str, storage: &Storage) -> TokenStream {
+    let Some(d) = number.dtype() else {
+        panic!(
+            "storage `{}`: its {what} element {number:?} is held as no dtype",
+            storage.name
+        );
+    };
+    let (number, d) = (number_tokens(number), format_ident!("{d:?}"));
+    quote!(::scratchy_layers::stored::Held { number: #number, dtype: ::scratchy_tensors::DType::#d })
+}
+
+/// A scale's or offset's tensor as `take_dequant` reads it.
+fn blocks_tokens(b: &Blocked, what: &str, storage: &Storage) -> TokenStream {
+    let elem = match b.elem {
+        ScaleElem::Stated(n) => {
+            let held = held_tokens(n, what, storage);
+            quote!(::scratchy_layers::stored::BlockElem::Stated(#held))
+        }
+        ScaleElem::Checkpoint => quote!(::scratchy_layers::stored::BlockElem::Checkpoint),
+    };
+    let side = |extent: Extent, axis: Axis| match extent {
+        Extent::Count(c) => {
+            let c = Literal::usize_unsuffixed(c as usize);
+            quote!(Some(#c))
+        }
+        Extent::Whole(a) if a == axis => quote!(None),
+        Extent::Whole(a) => panic!(
+            "storage `{}`: its {what} block spans the {a:?} axis where a weight has {axis:?}",
+            storage.name
+        ),
+    };
+    let (rows, cols) = (side(b.block[0], Axis::N), side(b.block[1], Axis::K));
+    let suffix = &b.suffix;
+    quote!(::scratchy_layers::stored::Blocks { suffix: #suffix, elem: #elem, block: [#rows, #cols] })
+}
+
+/// The expression taking a weight `[rows, k]` at `storage` whose tensors sit at `path` (an
+/// expression of a `String`), as the dense weight its op reads.
+fn dense_expr(storage: &Storage, path: TokenStream, [rows, k]: [u32; 2]) -> TokenStream {
+    let (rows, k) = (
+        Literal::usize_unsuffixed(rows as usize),
+        Literal::usize_unsuffixed(k as usize),
+    );
+    let (elem, word) = match storage.codes.elem {
+        CodesElem::Act => {
+            let suffix = &storage.codes.suffix;
+            return quote! {
+                ::scratchy_layers::stored::take_shaped(
+                    gw, &::std::format!("{}.{}", #path, #suffix),
+                    ::scratchy_layers::stored::Elem::Act, [#rows, #k],
+                )?
+            };
+        }
+        CodesElem::Stated { elem, word } => (elem, word),
+    };
+    let Blocks::Stored(scale) = &storage.scale else {
+        panic!(
+            "storage `{}`: its codes are scaled by nothing, so no dense weight is read off them",
+            storage.name
+        );
+    };
+    let suffix = &storage.codes.suffix;
+    let (code, word) = (
+        number_tokens(elem),
+        held_tokens(word, "codes word", storage),
+    );
+    let scale = blocks_tokens(scale, "scale", storage);
+    let offset = match &storage.offset {
+        Blocks::Stored(o) => {
+            let o = blocks_tokens(o, "offset", storage);
+            quote!(Some(#o))
+        }
+        Blocks::Absent => quote!(None),
+    };
+    quote! {
+        ::scratchy_layers::stored::take_dequant(
+            gw, &#path,
+            ::scratchy_layers::stored::Codes { suffix: #suffix, code: #code, word: #word },
+            #scale, #offset, [#rows, #k],
+        )?
+    }
+}
+
+/// The expression loading the bundle `load`, evaluating to `anyhow::Result<__stored::_>`. `path`
+/// is the expression of a checkpoint path (a `String`) from its layer's concrete one.
+pub fn bundle_load_expr(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -> TokenStream {
+    let name = load.held().ident();
     let lit = |n: u32| Literal::usize_unsuffixed(n as usize);
-    let field = |b: &Bank| format_ident!("{}", b.role.name());
-    let tensors: &[(&str, &[BundleRole])] = match &load.layout {
-        BankLayout::Fused(tensors) => tensors,
-        BankLayout::Stacked | BankLayout::PerExpert => {
-            let banks = load.banks.iter().map(|b| {
-                let field = field(b);
-                let tensors = roles.iter().map(|r| {
-                    let (f, elem) = (&r.field, &r.elem);
-                    let leaf = format!("{}.{}", b.leaf, r.suffix);
-                    let (experts, rows, w) =
-                        (lit(b.experts), lit(b.rows), lit(row_width(r, storage, b.k)));
-                    match load.layout {
-                        BankLayout::PerExpert => quote! {
+    let lets = fused_lets(load, path);
+    let fields = load.roles.iter().map(|r| match r {
+        RoleLoad::Bank(b) => {
+            let (field, bank) = (format_ident!("{}", b.role.name()), bank_ident(&b.storage));
+            if let BankLayout::Fused(_) = b.layout {
+                let var = format_ident!("__{}", b.role.name());
+                return quote!(#field: __stored::#bank { codes: #var });
+            }
+            let tensors = roles(&b.storage, false).into_iter().map(|r| {
+                let (f, elem) = (&r.field, &r.elem);
+                let leaf = format!("{}.{}", b.leaf, r.suffix);
+                let (experts, rows, w) = (
+                    lit(b.experts),
+                    lit(b.rows),
+                    lit(row_width(&r, &b.storage, b.k)),
+                );
+                match b.layout {
+                    BankLayout::PerExpert => {
+                        let stem = path(&b.stem);
+                        quote! {
                             #f: ::scratchy_layers::stored::take_experts::<_, #experts>(
                                 gw, &#stem, #leaf, #elem, [#rows, #w],
                             )?
-                        },
-                        _ => quote! {
-                            #f: ::scratchy_layers::stored::take_bank(
-                                gw, &::std::format!("{}.{}", #stem, #leaf), #elem,
-                                [#experts, #rows, #w],
-                            )?
-                        },
+                        }
                     }
-                });
-                quote!(#field: __stored::#bank { #(#tensors,)* })
+                    _ => {
+                        let name = path(&format!("{}.{leaf}", b.stem));
+                        quote! {
+                            #f: ::scratchy_layers::stored::take_bank(
+                                gw, &#name, #elem, [#experts, #rows, #w],
+                            )?
+                        }
+                    }
+                }
             });
-            return quote!(::anyhow::Ok(__stored::#name { #(#banks,)* }));
+            quote!(#field: __stored::#bank { #(#tensors,)* })
         }
-    };
-    // A dense checkpoint fuses its banks' codes, which are all a dense bank holds.
-    let [codes] = &roles[..] else {
-        panic!(
-            "storage `{}`: a checkpoint fusing its experts' projections holds their codes alone, \
-             and the storage states {} roles",
-            storage.name,
-            roles.len()
-        );
-    };
-    let bank_of = |role: BundleRole| {
-        (load.banks.iter())
-            .find(|b| b.role == role)
-            .unwrap_or_else(|| {
-                panic!("a fused tensor holds the {role:?} bank, which the bundle has none of")
-            })
-    };
-    let lets = tensors.iter().map(|(leaf, parts)| {
-        let first = bank_of(parts[0]);
-        if let Some(other) = (parts.iter().map(|r| bank_of(*r)))
-            .find(|b| (b.experts, b.rows, b.k) != (first.experts, first.rows, first.k))
-        {
-            panic!(
-                "the fused `{leaf}` holds the {:?} and {:?} banks, whose experts' extents differ",
-                first.role, other.role
-            );
+        RoleLoad::Dense {
+            role,
+            path: at,
+            storage,
+            rows,
+            k,
+        } => {
+            let field = format_ident!("{}", role.name());
+            let expr = dense_expr(storage, path(at), [*rows, *k]);
+            quote!(#field: #expr)
         }
-        let vars = parts.iter().map(|r| format_ident!("__{}", r.name()));
-        let elem = &codes.elem;
-        let extents = [
-            first.experts,
-            first.rows,
-            row_width(codes, storage, first.k),
-        ]
-        .map(lit);
-        quote! {
-            let [#(#vars),*] = ::scratchy_layers::stored::take_parts(
-                gw, &::std::format!("{}.{}", #stem, #leaf), #elem, [#(#extents),*],
-            )?;
+        RoleLoad::Tensor {
+            role,
+            path: at,
+            shape,
+        } => {
+            let field = format_ident!("{}", role.name());
+            let (name, shape) = (path(at), shape.iter().map(|&d| lit(d)));
+            quote! {
+                #field: ::scratchy_layers::stored::take_shaped(
+                    gw, &#name, ::scratchy_layers::stored::Elem::AsStored, [#(#shape),*],
+                )?
+            }
         }
-    });
-    if let Some(b) = (load.banks.iter())
-        .find(|b| tensors.iter().filter(|(_, p)| p.contains(&b.role)).count() != 1)
-    {
-        panic!("the {:?} bank is in no one fused tensor", b.role);
-    }
-    let banks = load.banks.iter().map(|b| {
-        let (field, var) = (field(b), format_ident!("__{}", b.role.name()));
-        quote!(#field: __stored::#bank { codes: #var })
     });
     quote!({
         #(#lets)*
-        ::anyhow::Ok(__stored::#name { #(#banks,)* })
+        ::anyhow::Ok(__stored::#name { #(#fields,)* })
     })
+}
+
+/// The takes of a dense checkpoint's fused tensors, each binding its banks' codes (`__<role>`):
+/// one per tensor its banks' layout names, every fused bank in exactly one.
+fn fused_lets(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -> Vec<TokenStream> {
+    let fused: Vec<&Bank> = (load.banks())
+        .filter(|b| matches!(b.layout, BankLayout::Fused(_)))
+        .collect();
+    let Some(BankLayout::Fused(tensors)) = fused.first().map(|b| &b.layout) else {
+        return Vec::new();
+    };
+    let bank_of = |role: BundleRole| {
+        (fused.iter()).find(|b| b.role == role).unwrap_or_else(|| {
+            panic!("a fused tensor holds the {role:?} bank, which the bundle has none of")
+        })
+    };
+    if let Some(b) =
+        (fused.iter()).find(|b| tensors.iter().filter(|(_, p)| p.contains(&b.role)).count() != 1)
+    {
+        panic!("the {:?} bank is in no one fused tensor", b.role);
+    }
+    (tensors.iter())
+        .map(|(leaf, parts)| {
+            let first = bank_of(parts[0]);
+            if let Some(other) = (parts.iter().map(|r| bank_of(*r))).find(|b| {
+                (b.experts, b.rows, b.k, &b.storage, &b.stem)
+                    != (
+                        first.experts,
+                        first.rows,
+                        first.k,
+                        &first.storage,
+                        &first.stem,
+                    )
+            }) {
+                panic!(
+                    "the fused `{leaf}` holds the {:?} and {:?} banks, which differ in their \
+                     experts' extents, storage or stem",
+                    first.role, other.role
+                );
+            }
+            // A dense checkpoint fuses its banks' codes, which are all a dense bank holds.
+            let [codes] = &roles(&first.storage, false)[..] else {
+                panic!(
+                    "storage `{}`: a checkpoint fusing its experts' projections holds their codes \
+                     alone",
+                    first.storage.name
+                );
+            };
+            let vars = parts.iter().map(|r| format_ident!("__{}", r.name()));
+            let elem = &codes.elem;
+            let extents = [
+                first.experts,
+                first.rows,
+                row_width(codes, &first.storage, first.k),
+            ]
+            .map(|n| Literal::usize_unsuffixed(n as usize));
+            let name = path(&format!("{}.{leaf}", first.stem));
+            quote! {
+                let [#(#vars),*] = ::scratchy_layers::stored::take_parts(
+                    gw, &#name, #elem, [#(#extents),*],
+                )?;
+            }
+        })
+        .collect()
 }
 
 /// `__stored`: each struct a model's stored fields are held as, once, and each such field's alias
@@ -660,10 +928,13 @@ impl StoredLoad {
 mod tests {
     use super::*;
 
-    /// A gate bank of 4 experts of 8 rows over 64 inputs.
-    fn gate() -> Bank {
+    /// A gate bank of 4 experts of 8 rows over 64 inputs at `storage`, laid out `layout`.
+    fn gate(storage: Storage, layout: BankLayout) -> Bank {
         Bank {
             role: BundleRole::Gate,
+            storage,
+            layout,
+            stem: "x".to_string(),
             leaf: "gate_proj",
             experts: 4,
             rows: 8,
@@ -671,18 +942,19 @@ mod tests {
         }
     }
 
-    /// The load of a one-bank bundle at `storage`, laid out `layout`, as text.
-    fn load_text(storage: Storage, layout: BankLayout) -> String {
-        let load = BundleLoad {
-            storage,
-            kind: BundleKind::ExpertBank,
-            layout,
-            stem: "x".to_string(),
-            banks: vec![gate()],
-        };
-        bundle_load_expr(&load, &quote!(stem))
+    /// A load's expression as text, each checkpoint path `path("<layer 0's>")`.
+    fn text(load: &BundleLoad) -> String {
+        bundle_load_expr(load, &|p: &str| quote!(path(#p)))
             .to_string()
             .replace(' ', "")
+    }
+
+    /// The load of a one-bank bundle, as text.
+    fn load_text(bank: Bank) -> String {
+        text(&BundleLoad {
+            kind: BundleKind::ExpertBank,
+            roles: vec![RoleLoad::Bank(bank)],
+        })
     }
 
     /// An llm-compressor fp8 bank takes each expert's own codes and per-channel scale, the codes at
@@ -690,10 +962,10 @@ mod tests {
     #[test]
     fn a_per_expert_fp8_bank_takes_each_experts_codes_and_scale() {
         let storage = Storage::instantiate("fp8-per-channel-dynamic", Vec::new()).expect("reads");
-        let text = load_text(storage, BankLayout::PerExpert);
+        let text = load_text(gate(storage, BankLayout::PerExpert));
         assert!(
             text.contains(
-                "codes:::scratchy_layers::stored::take_experts::<_,4>(gw,&stem,\
+                "codes:::scratchy_layers::stored::take_experts::<_,4>(gw,&path(\"x\"),\
                  \"gate_proj.weight\",\
                  ::scratchy_layers::stored::Elem::Stated(::scratchy_tensors::DType::Fp8E4m3),\
                  [8,64],)?"
@@ -702,7 +974,7 @@ mod tests {
         );
         assert!(
             text.contains(
-                "scale:::scratchy_layers::stored::take_experts::<_,4>(gw,&stem,\
+                "scale:::scratchy_layers::stored::take_experts::<_,4>(gw,&path(\"x\"),\
                  \"gate_proj.weight_scale\",::scratchy_layers::stored::Elem::Checkpoint,[8,1],)?"
             ),
             "{text}"
@@ -718,7 +990,7 @@ mod tests {
             vec![("bits".into(), 4), ("group_size".into(), 32)],
         )
         .expect("reads");
-        let text = load_text(storage, BankLayout::Stacked);
+        let text = load_text(gate(storage, BankLayout::Stacked));
         for (role, leaf, cols) in [
             ("codes", "gate_proj.weight", 8),
             ("scale", "gate_proj.scales", 2),
@@ -726,8 +998,7 @@ mod tests {
         ] {
             assert!(
                 text.contains(&format!(
-                    "{role}:::scratchy_layers::stored::take_bank(gw,&::std::format!(\"{{}}.{{}}\",\
-                     stem,\"{leaf}\"),"
+                    "{role}:::scratchy_layers::stored::take_bank(gw,&path(\"x.{leaf}\"),"
                 )) && text.contains(&format!("[4,8,{cols}],)?")),
                 "{role}: {text}"
             );
@@ -737,37 +1008,34 @@ mod tests {
     /// A dense checkpoint's fused tensor splits into the banks it names, by their order.
     #[test]
     fn a_dense_fused_bank_splits_its_tensor() {
+        let fused = BankLayout::Fused(&[
+            ("gate_up_proj", &[BundleRole::Gate, BundleRole::Up]),
+            ("down_proj", &[BundleRole::Down]),
+        ]);
+        let gate = gate(Storage::dense(), fused);
         let load = BundleLoad {
-            storage: Storage::dense(),
             kind: BundleKind::ExpertBank,
-            layout: BankLayout::Fused(&[
-                ("gate_up_proj", &[BundleRole::Gate, BundleRole::Up]),
-                ("down_proj", &[BundleRole::Down]),
-            ]),
-            stem: "x".to_string(),
-            banks: vec![
-                gate(),
-                Bank {
+            roles: vec![
+                RoleLoad::Bank(gate.clone()),
+                RoleLoad::Bank(Bank {
                     role: BundleRole::Up,
                     leaf: "up_proj",
-                    ..gate()
-                },
-                Bank {
+                    ..gate.clone()
+                }),
+                RoleLoad::Bank(Bank {
                     role: BundleRole::Down,
                     leaf: "down_proj",
-                    experts: 4,
                     rows: 64,
                     k: 8,
-                },
+                    ..gate
+                }),
             ],
         };
-        let text = bundle_load_expr(&load, &quote!(stem))
-            .to_string()
-            .replace(' ', "");
+        let text = text(&load);
         assert!(
             text.contains(
-                "let[__gate,__up]=::scratchy_layers::stored::take_parts(gw,&::std::format!(\
-                 \"{}.{}\",stem,\"gate_up_proj\"),::scratchy_layers::stored::Elem::Act,[4,8,64],)?;"
+                "let[__gate,__up]=::scratchy_layers::stored::take_parts(gw,\
+                 &path(\"x.gate_up_proj\"),::scratchy_layers::stored::Elem::Act,[4,8,64],)?;"
             ),
             "{text}"
         );
@@ -776,5 +1044,92 @@ mod tests {
             text.contains("up:__stored::DenseBank{codes:__up}"),
             "{text}"
         );
+    }
+
+    /// A router read dense is dequantized from an affine storage (its codes, its scale and offset
+    /// one per group of 64 along a row), or taken as it is at the dense storage; its other
+    /// tensors are taken as stored.
+    #[test]
+    fn a_router_is_dequantized_or_taken_dense_and_its_gains_as_stored() {
+        let router = |storage: Storage| BundleLoad {
+            kind: BundleKind::ScaledRouter,
+            roles: vec![
+                RoleLoad::Dense {
+                    role: BundleRole::Proj,
+                    path: "r.proj".to_string(),
+                    storage,
+                    rows: 4,
+                    k: 128,
+                },
+                RoleLoad::Tensor {
+                    role: BundleRole::Scale,
+                    path: "r.scale".to_string(),
+                    shape: vec![128],
+                },
+                RoleLoad::Tensor {
+                    role: BundleRole::PerExpertScale,
+                    path: "r.per_expert_scale".to_string(),
+                    shape: vec![4],
+                },
+            ],
+        };
+        let affine = Storage::instantiate(
+            "mlx-affine",
+            vec![("bits".into(), 8), ("group_size".into(), 64)],
+        )
+        .expect("reads");
+        let load = router(affine);
+        assert_eq!(
+            load.held().ident().to_string(),
+            "MlxAffineBits8GroupSize64ScaledRouter"
+        );
+        assert_eq!(load.affine_rows(), [("r.proj.weight".to_string(), 8, 64)]);
+        let text = text(&load);
+        for want in [
+            "proj:::scratchy_layers::stored::take_dequant(gw,&path(\"r.proj\"),\
+             ::scratchy_layers::stored::Codes{suffix:\"weight\",\
+             code:::scratchy_tensors::stored::Number::Uint(8u8),",
+            "::scratchy_layers::stored::Blocks{suffix:\"scales\",\
+             elem:::scratchy_layers::stored::BlockElem::Checkpoint,block:[Some(1),Some(64)]},\
+             Some(::scratchy_layers::stored::Blocks{suffix:\"biases\",",
+            "[4,128],)?",
+            "scale:::scratchy_layers::stored::take_shaped(gw,&path(\"r.scale\"),\
+             ::scratchy_layers::stored::Elem::AsStored,[128],)?",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        let text = self::text(&router(Storage::dense()));
+        assert!(
+            text.contains(
+                "proj:::scratchy_layers::stored::take_shaped(gw,&::std::format!(\"{}.{}\",\
+                 path(\"r.proj\"),\"weight\"),::scratchy_layers::stored::Elem::Act,[4,128],)?"
+            ),
+            "{text}"
+        );
+    }
+
+    /// A bundle whose projections sit at different storages names each projection's.
+    #[test]
+    fn a_bundle_of_storages_apart_names_each_roles() {
+        let at = |bits| {
+            Storage::instantiate(
+                "mlx-affine",
+                vec![("bits".into(), bits), ("group_size".into(), 64)],
+            )
+            .expect("reads")
+        };
+        let held = |gate, down| BundleHeld {
+            kind: BundleKind::ExpertBank,
+            roles: vec![
+                (BundleRole::Gate, RoleHeld::Bank(at(gate))),
+                (BundleRole::Up, RoleHeld::Bank(at(4))),
+                (BundleRole::Down, RoleHeld::Bank(at(down))),
+            ],
+        };
+        assert_eq!(
+            held(4, 4).ident().to_string(),
+            "MlxAffineBits4GroupSize64ExpertBank"
+        );
+        assert_ne!(held(2, 4).ident(), held(4, 2).ident());
     }
 }

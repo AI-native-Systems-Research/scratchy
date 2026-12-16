@@ -50,29 +50,7 @@ pub use scratchy_triton_splice::{BlockSize, HeadDim, HeadGeometry, KvHeads, Quer
 /// of every [`Wiring::sin_srcs`] entry. The stagers read it; nothing at run time derives it.
 pub type BakedSinTable = SinTable<&'static [RotSign]>;
 
-// ── The MoE bundle tensors, one accessor per (bundle, tensor) ─────────────────
-//
-// A MoE bundle field holds SEVERAL tensors where every other weight kind holds one, so
-// `superdsc_weights`'s per-source arms reach INSIDE the field through these. They return the
-// tensor VERBATIM — staging (orientation, device-width pad) is the worker's, decided by the
-// source's baked shape, exactly as for a single-tensor weight.
-
-/// The gemma-4 router's dense `[num_experts, hidden]` projection.
-pub fn gemma_router_gate(l: &scratchy_layers::layers_moe::GemmaRouterLayer) -> GpuTensor {
-    l.gate
-}
-
-/// The gemma-4 router's `[num_experts]` per-expert score scale.
-pub fn gemma_router_per_expert_scale(
-    l: &scratchy_layers::layers_moe::GemmaRouterLayer,
-) -> GpuTensor {
-    l.per_expert_scale
-}
-
-/// The gemma-4 router's `[hidden]` RMSNorm gain on its input.
-pub fn gemma_router_scale(l: &scratchy_layers::layers_moe::GemmaRouterLayer) -> GpuTensor {
-    l.scale
-}
+// ── The expert banks ───────────────────────────────────────────────────────────
 
 /// An expert bank's tensor, every expert's `[E, N, W]`, as the expert-major rows `[E·N, W]` a
 /// bank is staged as.

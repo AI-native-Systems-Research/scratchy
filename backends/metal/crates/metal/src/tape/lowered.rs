@@ -1017,9 +1017,7 @@ pub enum SourceRef<'w> {
     FusedMoe(&'w scratchy_layers::layers_moe::FusedMoELayer),
     /// Qwen-style MoE with an optional shared expert.
     SharedFusedMoe(&'w scratchy_layers::layers_moe::SharedFusedMoELayer),
-    /// Gemma-4 router (dense gate, per-expert scale, norm gain).
-    GemmaRouter(&'w scratchy_layers::layers_moe::GemmaRouterLayer),
-    /// An expert bundle whose banks are held at their storage: each projection's tensors by role.
+    /// A bundle each of whose roles is held at its storage: each role's tensors by stored role.
     Bundle(&'w dyn scratchy_tensors::stored::Bundle),
     /// gpt-oss MoE (biased router + SwiGLU-OAI experts with per-expert
     /// linear biases).
@@ -1058,9 +1056,9 @@ impl SourceRef<'_> {
         match self {
             Self::Stored(s) => which == WeightTensor::Weight && s.packed_codes(),
             Self::Bundle(b) => matches!(
-                bank_role(which),
-                Some((proj, scratchy_tensors::stored::Role::Codes))
-                    if b.bank(proj).is_some_and(|bank| bank.packed_codes())
+                bundle_role(which),
+                Some((at, scratchy_tensors::stored::Role::Codes))
+                    if b.role(at).is_some_and(|w| w.packed_codes())
             ),
             Self::FusedMoe(_) => codes_tensor(&K::FusedMoe, which),
             Self::SharedFusedMoe(_) => codes_tensor(&K::SharedFusedMoe, which),
@@ -1108,12 +1106,9 @@ impl SourceRef<'_> {
             (Self::GatedDeltaNet(g), T::GdnNorm) => Some(g.norm),
             (Self::GatedDeltaNet(g), T::GdnConvBias) => g.conv_bias,
             (Self::GatedDeltaNet(g), T::GdnSkip) => g.d,
-            (Self::GemmaRouter(r), T::GemmaRouterGate) => Some(r.gate),
-            (Self::GemmaRouter(r), T::GemmaPerExpertScale) => Some(r.per_expert_scale),
-            (Self::GemmaRouter(r), T::GemmaRouterScale) => Some(r.scale),
             (Self::Bundle(b), _) => {
-                let (proj, role) = bank_role(which)?;
-                b.bank(proj)?.tensor(role)
+                let (at, role) = bundle_role(which)?;
+                b.role(at)?.tensor(role)
             }
             (Self::FusedMoe(F::Affine(a)), _) => routed(a),
             (Self::GptOssMoe(g), _) => match which {
@@ -1148,17 +1143,20 @@ impl SourceRef<'_> {
     }
 }
 
-/// The expert bank and role each expert tensor binding reads of a [`SourceRef::Bundle`]: the one
-/// table of which projection's codes, scale and offset each is.
-const BANK_ROLES: [(
+/// The bundle role and stored role each bundle tensor binding reads of a [`SourceRef::Bundle`]:
+/// the one table of which role's codes, scale and offset each is.
+const BUNDLE_ROLES: [(
     WeightTensor,
     scratchy_tensors::bundle_roles::BundleRole,
     scratchy_tensors::stored::Role,
-); 9] = {
+); 12] = {
     use WeightTensor as T;
     use scratchy_tensors::bundle_roles::BundleRole as P;
     use scratchy_tensors::stored::Role as R;
     [
+        (T::GemmaRouterGate, P::Proj, R::Codes),
+        (T::GemmaPerExpertScale, P::PerExpertScale, R::Codes),
+        (T::GemmaRouterScale, P::Scale, R::Codes),
         (T::MoeExpertGateW, P::Gate, R::Codes),
         (T::MoeExpertGateS, P::Gate, R::Scale),
         (T::MoeExpertGateB, P::Gate, R::Offset),
@@ -1171,16 +1169,17 @@ const BANK_ROLES: [(
     ]
 };
 
-/// The expert bank and role `which` reads ([`BANK_ROLES`]); `None` for a tensor of no bank.
-fn bank_role(
+/// The bundle role and stored role `which` reads ([`BUNDLE_ROLES`]); `None` for a tensor of no
+/// bundle role.
+fn bundle_role(
     which: WeightTensor,
 ) -> Option<(
     scratchy_tensors::bundle_roles::BundleRole,
     scratchy_tensors::stored::Role,
 )> {
-    (BANK_ROLES.iter())
+    (BUNDLE_ROLES.iter())
         .find(|(t, ..)| *t == which)
-        .map(|&(_, proj, role)| (proj, role))
+        .map(|&(_, at, role)| (at, role))
 }
 
 /// A model's tensors by source index — implemented per model by the `#[forward]` macro from
@@ -1226,7 +1225,7 @@ pub enum WeightTensor {
     MoeRouterGate,
     /// Gemma-4 router bundle: dequant'd dense `[num_experts, hidden]`
     /// router projection (`router.proj` 8-bit → dense). Same role as
-    /// `MoeRouterGate` but resolved through the `GemmaRouter` bundle.
+    /// `MoeRouterGate` but resolved through the router's bundle.
     GemmaRouterGate,
     /// Gemma-4 router bundle: `[num_experts]` bf16 per-expert score scale
     /// (`router.per_expert_scale`). Read by the `moe_per_expert_scale`
