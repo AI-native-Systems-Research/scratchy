@@ -218,8 +218,8 @@ pub fn emit_per_variant(
             // hint, grow the named weight's specified axis to the
             // next multiple of 8 with zero fill. This dodges cuBLAS
             // bf16 GEMM rejecting `K=intermediate_size=3420` on
-            // Qwen2.5-VL-3B; the macro's downstream `Linear::load`
-            // sees the padded shape directly. No-op if already
+            // Qwen2.5-VL-3B; the weight's load takes the padded
+            // shape, which its stored extents state. No-op if already
             // mult-of-8.
             #(#pad_calls)*
         }
@@ -344,10 +344,9 @@ pub fn emit_per_variant(
             }
             // Patch-embed conv weight ships as 4D (SigLIP) or 5D
             // (Qwen) on disk; flatten dims after `leading_dim` into
-            // one row so the macro's `Linear::load_dense`
-            // reads a dense 2D `[d_lead, prod_rest]` (no shape-
-            // override entry point on the loader). No-op if the
-            // tensor is already 2D.
+            // one row so the stored take reads a dense 2D
+            // `[d_lead, prod_rest]`. No-op if the tensor is
+            // already 2D.
             if let ::std::option::Option::Some(pe) =
                 gw.tensor_shape_any(#flatten_key_lit)
                 && pe.len() > 2

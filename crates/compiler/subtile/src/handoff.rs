@@ -593,11 +593,11 @@ impl WeightKind {
     pub const fn rust_type_name(&self) -> Option<&'static str> {
         Some(match self {
             Self::RmsNorm => "&crate::__gpu::layers::RmsNorm",
-            Self::Embedding => "&crate::__gpu::layers::Embedding",
-            Self::Linear => "&crate::__gpu::layers::Linear",
-            // A quantized weight's type is the struct its storage generates (`__stored`), a
-            // bundle's the struct of its roles at theirs.
-            Self::AffineLinear
+            // A linear's or an embedding table's type is the struct its storage generates
+            // (`__stored`), a bundle's the struct of its roles at theirs.
+            Self::Linear
+            | Self::Embedding
+            | Self::AffineLinear
             | Self::Fp8
             | Self::AffineQuantEmbedding
             | Self::GemmaSwitchGlu

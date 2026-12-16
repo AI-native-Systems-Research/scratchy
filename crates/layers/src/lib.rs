@@ -25,7 +25,5 @@ pub mod weights;
 pub use scratchy_tensors::{device_allocator, dtype, tensor};
 
 pub use kv_cache::KvCachePool;
-pub use layers::{
-    CohereLayerNorm, Embedding, GatedDeltaNetLayer, LayerNorm, LayerNormBias, Linear, RmsNorm,
-};
-pub use weights::{GpuWeights, TensorRefs, UploadSrc};
+pub use layers::{CohereLayerNorm, GatedDeltaNetLayer, LayerNorm, LayerNormBias, RmsNorm};
+pub use weights::{GpuWeights, TensorRefs};

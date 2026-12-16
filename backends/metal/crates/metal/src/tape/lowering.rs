@@ -661,11 +661,11 @@ fn linear_bias(
     storage: BiasStorage,
     w: RowSources<'_>,
 ) -> Result<(SourceIx, WeightTensor), LoweringError> {
-    let (kind, which) = match storage {
-        BiasStorage::Affine => (WeightKind::AffineLinear, WeightTensor::AffineLinearBias),
-        BiasStorage::Dense => (WeightKind::Linear, WeightTensor::Bias),
+    let kind = match storage {
+        BiasStorage::Affine => WeightKind::AffineLinear,
+        BiasStorage::Dense => WeightKind::Linear,
     };
-    Ok((w.of(kind, 0)?, which))
+    Ok((w.of(kind, 0)?, WeightTensor::Bias))
 }
 
 /// The sampled rows' gather and put-back kernels, each with its f16 and bf16 symbols.
@@ -4905,13 +4905,13 @@ fn lower_one(
                     ),
                     source(
                         w.of(WeightKind::AffineQuantEmbedding, 0)?,
-                        WeightTensor::AffineScales,
+                        WeightTensor::Scale,
                         super::ids::LayerId(0),
                         1,
                     ),
                     source(
                         w.of(WeightKind::AffineQuantEmbedding, 0)?,
-                        WeightTensor::AffineBiases,
+                        WeightTensor::Offset,
                         super::ids::LayerId(0),
                         2,
                     ),
@@ -6111,10 +6111,9 @@ fn lower_one(
         //   buffer(1) = bias   [N]               T_act r
         //   buffer(2) = output [M, N]            T_act w
         //
-        // `WeightTensor::Bias` resolves dense `<prefix>.bias`;
-        // `WeightTensor::AffineLinearBias` resolves MLX-affine's
-        // `linear_bias` (Qwen2 4bit ships this). The `BiasStorage` on
-        // the step picks which arm — the macro knows the
+        // `WeightTensor::Bias` resolves the linear's own `Bias` role,
+        // dense or MLX-affine (Qwen2 4bit ships one). The `BiasStorage` on
+        // the step picks which linear's — the macro knows the
         // weight's StorageFormat at FUF construction time.
         I::MetalBiasAdd(Slot(in_slot), Slot(out_slot), LayerId(layer), NDim(n), storage) => {
             let (bias, which) = linear_bias(*storage, w)?;
@@ -8079,11 +8078,7 @@ fn affine_qmm_bindings(
 fn affine_weight_bindings(ix: SourceIx, layer: super::ids::LayerId) -> [Binding; 3] {
     use WeightTensor as T;
     let at = |which, binding_index| source(ix, which, layer, binding_index);
-    [
-        at(T::Weight, 0),
-        at(T::AffineScales, 1),
-        at(T::AffineBiases, 2),
-    ]
+    [at(T::Weight, 0), at(T::Scale, 1), at(T::Offset, 2)]
 }
 
 /// Bindings for `affine_qmm_t_splitk`: same first four bindings as
@@ -13955,12 +13950,12 @@ mod tests {
             _ => panic!("bindings[0]: expected Source"),
         }
         match &cmd.lowered().bindings[1] {
-            Binding::Source { which, .. } => assert_eq!(*which, WeightTensor::AffineScales),
-            _ => panic!("bindings[1]: expected AffineScales Source"),
+            Binding::Source { which, .. } => assert_eq!(*which, WeightTensor::Scale),
+            _ => panic!("bindings[1]: expected Scale Source"),
         }
         match &cmd.lowered().bindings[2] {
-            Binding::Source { which, .. } => assert_eq!(*which, WeightTensor::AffineBiases),
-            _ => panic!("bindings[2]: expected AffineBiases Source"),
+            Binding::Source { which, .. } => assert_eq!(*which, WeightTensor::Offset),
+            _ => panic!("bindings[2]: expected Offset Source"),
         }
         match &cmd.lowered().bindings[3] {
             Binding::ArenaSlot {
@@ -14322,15 +14317,15 @@ mod tests {
         }
         match &cmd.lowered().bindings[1] {
             Binding::Source { ix, which, .. } => {
-                assert_eq!((*ix, *which), (embedding, WeightTensor::AffineScales))
+                assert_eq!((*ix, *which), (embedding, WeightTensor::Scale))
             }
-            _ => panic!("bindings[1]: expected AffineScales"),
+            _ => panic!("bindings[1]: expected Scale"),
         }
         match &cmd.lowered().bindings[2] {
             Binding::Source { ix, which, .. } => {
-                assert_eq!((*ix, *which), (embedding, WeightTensor::AffineBiases))
+                assert_eq!((*ix, *which), (embedding, WeightTensor::Offset))
             }
-            _ => panic!("bindings[2]: expected AffineBiases"),
+            _ => panic!("bindings[2]: expected Offset"),
         }
         match &cmd.lowered().bindings[3] {
             Binding::Runtime {

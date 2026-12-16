@@ -44,6 +44,11 @@ pub enum StoredError {
     RowWidth {
         tensor: String,
         stored: Vec<usize>,
+        stated: Vec<usize>,
+    },
+    Rows {
+        tensors: Vec<String>,
+        stored: usize,
         stated: usize,
     },
     Shape {
@@ -78,7 +83,15 @@ impl std::fmt::Display for StoredError {
                 stated,
             } => write!(
                 f,
-                "`{tensor}` is {stored:?} in the checkpoint; its storage states rows of {stated}"
+                "`{tensor}` is {stored:?} in the checkpoint; its storage states rows of {stated:?}"
+            ),
+            Self::Rows {
+                tensors,
+                stored,
+                stated,
+            } => write!(
+                f,
+                "{tensors:?} hold {stored} rows in the checkpoint; their weight states {stated}"
             ),
             Self::Shape {
                 tensor,
@@ -165,44 +178,15 @@ pub fn take<A: DeviceAllocator>(
     Ok(as_rows(t))
 }
 
-/// One part of a manifest-packed weight: its bytes and rows, stored as `want` states (where it
-/// states a dtype) in rows of `cols`.
-fn part<A: DeviceAllocator>(
-    gw: &mut GpuWeights<A>,
-    name: &str,
-    want: Option<DType>,
-    cols: usize,
-) -> Result<(Vec<u8>, usize, DType)> {
-    let (bytes, shape, dtype) = gw.copy_cpu(name)?;
-    if let Some(stated) = want
-        && dtype != stated
-    {
-        return Err(StoredError::Dtype {
-            tensor: name.to_string(),
-            stored: dtype,
-            stated,
-        }
-        .into());
-    }
-    match shape[..] {
-        [rows, c] if c == cols => Ok((bytes, rows, dtype)),
-        _ => Err(StoredError::RowWidth {
-            tensor: name.to_string(),
-            stored: shape,
-            stated: cols,
-        }
-        .into()),
-    }
-}
-
-/// The tensors `names`, each stored as `elem` states in rows of `cols`, as one: their rows in
-/// order, each part at the first's dtype. Each stays in the store, as another weight may be built
-/// from it too.
-pub fn take_rows<A: DeviceAllocator, const N: usize>(
+/// The tensors `names`, each in rows of `row` (`[cols]` a matrix's, `[]` a vector's) stored as
+/// `elem` states, as one tensor of their `rows` rows in order, each part at the first's dtype.
+/// Each stays in the store, as another weight may be built from it too.
+pub fn take_rows<A: DeviceAllocator, const N: usize, const R: usize>(
     gw: &mut GpuWeights<A>,
     names: [&str; N],
     elem: Elem,
-    cols: usize,
+    rows: usize,
+    row: [usize; R],
 ) -> Result<GpuTensor> {
     const {
         assert!(
@@ -210,14 +194,7 @@ pub fn take_rows<A: DeviceAllocator, const N: usize>(
             "a manifest-packed weight concatenates two tensors or more"
         )
     };
-    let stated = elem.dtype(gw.rmsnorm_scale_dtype());
-    let (mut bytes, mut rows, dtype) = part(gw, names[0], stated, cols)?;
-    for name in &names[1..] {
-        let (b, r, _) = part(gw, name, Some(dtype), cols)?;
-        bytes.extend_from_slice(&b);
-        rows += r;
-    }
-    gw.alloc_packed_from_host(&bytes, &[rows, cols], dtype)
+    gw.take_rows(names, elem, rows, &row)
 }
 
 /// An expert bank's tensor `name`: every expert's `[N, W]`, stacked `[E, N, W]` (or the same rows,

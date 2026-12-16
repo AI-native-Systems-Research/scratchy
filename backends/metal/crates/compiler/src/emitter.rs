@@ -56,11 +56,6 @@ impl TargetEmitter for Metal {
         true
     }
 
-    /// Metal is one device: a concat is CPU-concatenated and allocated once, never sharded.
-    fn loads_concat_packed(&self) -> bool {
-        true
-    }
-
     fn facade(&self) -> TokenStream {
         quote! { ::scratchy_target_metal }
     }
@@ -106,8 +101,7 @@ impl TargetEmitter for Metal {
         } = cx;
         quote! {
             /// The `stream` is `()` and unused; the body shares the canonical's `lets`
-            /// and `field_shorthand` — `LinearConcat` arms route
-            /// through `Linear::load_dense_concat_packed`. The
+            /// and `field_shorthand`. The
             /// RoPE tables are not built here but with the pool
             /// (`build_rope_tables`), once the KV cache is sized.
             #[allow(clippy::too_many_lines, unused_variables)]
@@ -118,12 +112,10 @@ impl TargetEmitter for Metal {
                 tp_rank: u8,
             ) -> ::anyhow::Result<Weights> {
                 // Bring the relocated `load*` extension traits into scope so
-                // the path-syntax `Linear::load_dense(...)`,
-                // `RmsNorm::load(...)`, `Embedding::load(...)`, … calls the body
-                // emits below resolve.
+                // the path-syntax `RmsNorm::load(...)`, `LayerNorm::load(...)`,
+                // … calls the body emits below resolve.
                 use crate::__gpu::layers::{
-                    LinearOps as _, EmbeddingOps as _, RmsNormOps as _, LayerNormOps as _,
-                    GatedDeltaNetOps as _,
+                    RmsNormOps as _, LayerNormOps as _, GatedDeltaNetOps as _,
                 };
                 // Pin the RMSNorm gain dtype to the kernel's `T_scale` (the
                 // `_s_<scale>_` arm fixes it from `SCALE_DTYPE`, not the on-disk
