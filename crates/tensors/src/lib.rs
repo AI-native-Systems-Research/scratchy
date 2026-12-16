@@ -24,7 +24,6 @@ pub mod stored;
 pub mod tensor;
 pub mod typed;
 pub mod weight_path;
-pub mod weight_source;
 
 pub use device_allocator::{DeviceAllocator, PoolMemory};
 pub use dtype::DType;
@@ -32,9 +31,8 @@ pub use lowering_dtype::{ActDtype, ScaleDtype};
 pub use owned_tensor::OwnedTensor;
 pub use raw_mem::RawGpuMem;
 pub use rotary_facts::RopeTheta;
-pub use tensor::{GpuTensor, TensorView};
+pub use tensor::{GpuTensor, Home, Placement, TensorView, Unplaced};
 pub use weight_path::{layer_weight_path_with_root, vision_block_weight_path};
-pub use weight_source::WeightSource;
 
 /// The stream a weight load queues its host→device copies on. No backend
 /// has one, so it is `()`; the load signatures keep the parameter so

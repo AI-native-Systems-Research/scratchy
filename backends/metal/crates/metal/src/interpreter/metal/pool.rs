@@ -346,9 +346,8 @@ impl<W: CanonicalParams> Drop for WorkerGuard<'_, W> {
 pub struct MetalWorkerPool<W: CanonicalParams> {
     device: Arc<Device>,
     /// Allocator that owns the `MTLBuffer` arenas the loaded
-    /// `GpuTensor`s point into. The worker uses
-    /// [`MetalAllocator::buffer_for`] to map a tensor's raw pointer
-    /// back to `(&MTLBuffer, offset)` for encoder bindings.
+    /// `GpuTensor`s are placed in (each holds its buffer and offset,
+    /// its [`crate::MetalHome`]).
     ///
     /// The allocator also owns the shared `MetalResidencySet` that
     /// pins every weight / arena / KV-cache buffer as resident across
@@ -2444,7 +2443,7 @@ mod tests {
     /// RmsNorm bindings (the `synthetic_tape` builder below), so only
     /// the rmsnorm layer needs real backing.
     struct TestWeights {
-        rmsnorm_layer: RmsNorm,
+        rmsnorm_layer: RmsNorm<crate::MetalHome>,
     }
     impl CanonicalParams for TestWeights {
         const FACTS: scratchy_ir::model_facts::ModelFacts = crate::tape::facts::llama_like(
@@ -2464,7 +2463,7 @@ mod tests {
     impl BindSources for TestWeights {
         fn bind_sources(
             &self,
-            allocator: &MetalAllocator,
+            _allocator: &MetalAllocator,
             _class: crate::tape::lowered::GenClass,
         ) -> Result<SourceTable, WorkerError> {
             let mut table = SourceTable::default();
@@ -2474,24 +2473,22 @@ mod tests {
                 which: WeightTensor::Weight,
                 layer: LayerId(0),
             };
-            table.bind(allocator, at, self.rmsnorm_layer.weight)?;
+            table.bind(at, self.rmsnorm_layer.weight);
             Ok(table)
         }
     }
 
     /// Build a `TestWeights` + the allocator that owns its RmsNorm
-    /// weight's backing MTLBuffer. The allocator is also threaded
-    /// into the pool so it can map `weight.raw_ptr()` back to
-    /// `(&MTLBuffer, offset)` when it resolves the tapes' sources.
+    /// weight's backing MTLBuffer, which the weight is placed in.
     fn build_test_weights(device: &Device) -> (Arc<TestWeights>, Arc<MetalAllocator>) {
         let mut allocator = MetalAllocator::new(device.clone());
         let bytes = vec![0u8; TestWeights::Q_SIZE * 2];
-        let ptr = unsafe {
+        let placed = unsafe {
             allocator
                 .alloc_and_copy_host(bytes.as_ptr(), bytes.len())
                 .expect("rmsnorm weight alloc")
         };
-        let tensor = unsafe { GpuTensor::new(ptr, &[TestWeights::Q_SIZE], DType::F16) };
+        let tensor = unsafe { GpuTensor::placed(placed, &[TestWeights::Q_SIZE], DType::F16) };
         let weights = Arc::new(TestWeights {
             rmsnorm_layer: RmsNorm::new(tensor, 1e-5),
         });

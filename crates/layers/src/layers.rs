@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Backend-neutral model layer TYPE DEFINITIONS + pure accessors.
 //!
-//! Weights are stored as `GpuTensor` (raw GPU pointers / metadata only). The
+//! Weights are stored as `GpuTensor<H>` (raw GPU pointers / metadata, placed at the loading
+//! allocator's home `H`). The
 //! struct/enum definitions and their *pure* shape/accessor methods live here so
 //! every target crate can name them without a circular dependency. The
 //! kernel-calling `forward` passes live in the target crates as `*Ops`
@@ -12,17 +13,17 @@
 //! held at its storage, generated per model (`__stored`).
 
 use anyhow::Result;
-use scratchy_tensors::{DeviceAllocator, GpuTensor};
+use scratchy_tensors::{DeviceAllocator, GpuTensor, Home, Unplaced};
 
 use crate::weights::GpuWeights;
 
 /// A recurrent mixer's roles' extents, read off its tensors: the conv's `[channels, taps]` (its
 /// on-disk singleton dim dropped, as the kernels drop it), and each vector's length. A role of a
 /// mixer kind it does not hold (a GDN's conv bias or `D`, any expert role) is `None`.
-impl scratchy_tensors::typed::RoleExtents for GatedDeltaNetLayer {
+impl<H: Home> scratchy_tensors::typed::RoleExtents for GatedDeltaNetLayer<H> {
     fn role_extents(&self, role: scratchy_tensors::bundle_roles::BundleRole) -> Option<Vec<usize>> {
         use scratchy_tensors::bundle_roles::BundleRole as R;
-        let vector = |t: &GpuTensor| vec![t.numel()];
+        let vector = |t: &GpuTensor<H>| vec![t.numel()];
         match role {
             R::Conv => {
                 let shape = self.conv1d.shape();
@@ -56,7 +57,7 @@ impl scratchy_tensors::typed::RoleExtents for GatedDeltaNetLayer {
     }
 }
 
-impl scratchy_tensors::typed::Extents<1> for RmsNorm {
+impl<H: Home> scratchy_tensors::typed::Extents<1> for RmsNorm<H> {
     fn extents(&self) -> [usize; 1] {
         [self.hidden_size()]
     }
@@ -64,7 +65,7 @@ impl scratchy_tensors::typed::Extents<1> for RmsNorm {
 
 /// A LayerNorm's declared shape is its width: its weight's, which its bias (when it has one) is
 /// too — a bias of another width has no width (zero, which no declared shape is).
-impl scratchy_tensors::typed::Extents<1> for LayerNorm {
+impl<H: Home> scratchy_tensors::typed::Extents<1> for LayerNorm<H> {
     fn extents(&self) -> [usize; 1] {
         let width = self.weight.numel();
         match self.bias {
@@ -83,13 +84,13 @@ impl scratchy_tensors::typed::Extents<1> for LayerNorm {
 /// `y = x / sqrt(mean(x^2) + eps) * weight`
 ///
 /// Weight shape: `[hidden_size]`.
-pub struct RmsNorm {
-    pub weight: GpuTensor, // [hidden_size]
+pub struct RmsNorm<H: Home = Unplaced> {
+    pub weight: GpuTensor<H>, // [hidden_size]
     pub eps: f32,
 }
 
-impl RmsNorm {
-    pub fn new(weight: GpuTensor, eps: f32) -> Self {
+impl<H: Home> RmsNorm<H> {
+    pub fn new(weight: GpuTensor<H>, eps: f32) -> Self {
         debug_assert_eq!(weight.ndim(), 1);
         Self { weight, eps }
     }
@@ -102,14 +103,14 @@ impl RmsNorm {
 /// Standard LayerNorm with weight and optional bias.
 ///
 /// Computes: `(x - mean) / sqrt(var + eps) * weight + bias`
-pub struct LayerNorm {
-    pub weight: GpuTensor,       // [hidden_size]
-    pub bias: Option<GpuTensor>, // [hidden_size] or None
+pub struct LayerNorm<H: Home = Unplaced> {
+    pub weight: GpuTensor<H>,       // [hidden_size]
+    pub bias: Option<GpuTensor<H>>, // [hidden_size] or None
     pub eps: f32,
 }
 
-impl LayerNorm {
-    pub fn new(weight: GpuTensor, bias: Option<GpuTensor>, eps: f32) -> Self {
+impl<H: Home> LayerNorm<H> {
+    pub fn new(weight: GpuTensor<H>, bias: Option<GpuTensor<H>>, eps: f32) -> Self {
         debug_assert_eq!(weight.ndim(), 1);
         if let Some(ref b) = bias {
             debug_assert_eq!(b.ndim(), 1);
@@ -133,13 +134,13 @@ impl LayerNorm {
 ///
 /// Used by Command R (CohereForCausalLM).
 /// Weight shape: `[hidden_size]`.
-pub struct CohereLayerNorm {
-    pub weight: GpuTensor, // [hidden_size]
+pub struct CohereLayerNorm<H: Home = Unplaced> {
+    pub weight: GpuTensor<H>, // [hidden_size]
     pub eps: f32,
 }
 
-impl CohereLayerNorm {
-    pub fn new(weight: GpuTensor, eps: f32) -> Self {
+impl<H: Home> CohereLayerNorm<H> {
+    pub fn new(weight: GpuTensor<H>, eps: f32) -> Self {
         debug_assert_eq!(weight.ndim(), 1);
         Self { weight, eps }
     }
@@ -160,14 +161,14 @@ impl CohereLayerNorm {
 /// Used by every CLIP/ViT-style vision tower (Qwen2-VL, Qwen2.5-VL,
 /// SigLIP, BERT, …) where the layer-norm sites carry both gamma and
 /// beta. Sibling of [`CohereLayerNorm`] (which is bias-free).
-pub struct LayerNormBias {
-    pub weight: GpuTensor, // [hidden]
-    pub bias: GpuTensor,   // [hidden]
+pub struct LayerNormBias<H: Home = Unplaced> {
+    pub weight: GpuTensor<H>, // [hidden]
+    pub bias: GpuTensor<H>,   // [hidden]
     pub eps: f32,
 }
 
-impl LayerNormBias {
-    pub fn new(weight: GpuTensor, bias: GpuTensor, eps: f32) -> Self {
+impl<H: Home> LayerNormBias<H> {
+    pub fn new(weight: GpuTensor<H>, bias: GpuTensor<H>, eps: f32) -> Self {
         debug_assert_eq!(weight.ndim(), 1);
         debug_assert_eq!(bias.ndim(), 1);
         debug_assert_eq!(weight.dim(0), bias.dim(0));
@@ -192,22 +193,22 @@ impl LayerNormBias {
 /// Tensors are kept in their on-disk dtype unless a kernel binds them `float`
 /// (see [`gated_delta_net_load`]). One DSL weight accessor (`linear_attn[layer]`,
 /// `mamba[layer]`) resolves to one of these via `required_weights`.
-pub struct GatedDeltaNetLayer {
+pub struct GatedDeltaNetLayer<H: Home = Unplaced> {
     /// Causal depthwise conv1d weight. HF on-disk shape `[conv_dim, 1, kernel]`
     /// (mlx: `[conv_dim, kernel, 1]` — the same elements in the same order;
     /// the singleton dim is dropped at use → `[conv_dim, kernel]`).
-    pub conv1d: GpuTensor,
+    pub conv1d: GpuTensor<H>,
     /// Causal conv1d bias `[conv_dim]` — Mamba-2 (`use_conv_bias`); GDN has none.
-    pub conv_bias: Option<GpuTensor>,
+    pub conv_bias: Option<GpuTensor<H>>,
     /// Per-value-head log-decay base `A_log`, shape `[num_v_heads]`.
-    pub a_log: GpuTensor,
+    pub a_log: GpuTensor<H>,
     /// Per-value-head softplus bias `dt_bias`, shape `[num_v_heads]`.
-    pub dt_bias: GpuTensor,
+    pub dt_bias: GpuTensor<H>,
     /// Per-head skip `D` `[num_heads]` (f32) — Mamba-2; GDN has none.
-    pub d: Option<GpuTensor>,
+    pub d: Option<GpuTensor<H>>,
     /// Gated-RMSNorm weight: `[head_v_dim]` for GDN (norm per value head),
     /// `[d_inner]` for Mamba-2 (norm per group of `d_inner / n_groups`).
-    pub norm: GpuTensor,
+    pub norm: GpuTensor<H>,
 }
 
 // ---------------------------------------------------------------------------
@@ -225,7 +226,7 @@ pub fn layer_norm_load<A: DeviceAllocator>(
     weights: &mut GpuWeights<A>,
     prefix: &str,
     eps: f32,
-) -> Result<LayerNorm> {
+) -> Result<LayerNorm<A::Home>> {
     let weight = weights.take(&format!("{prefix}.weight"))?;
     let bias_name = format!("{prefix}.bias");
     let bias = if weights.contains(&bias_name) {
@@ -249,7 +250,7 @@ pub fn layer_norm_load<A: DeviceAllocator>(
 pub fn gated_delta_net_load<A: DeviceAllocator>(
     weights: &mut GpuWeights<A>,
     prefix: &str,
-) -> Result<GatedDeltaNetLayer> {
+) -> Result<GatedDeltaNetLayer<A::Home>> {
     use scratchy_tensors::bundle_roles::{BundleRole as R, const_leaf};
     const CONV: &str = const_leaf(R::Conv);
     const CONV_BIAS: &str = const_leaf(R::ConvBias);

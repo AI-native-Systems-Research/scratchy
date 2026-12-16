@@ -255,7 +255,7 @@ pub trait Extents<const R: usize> {
 
 /// A raw tensor declared a vector is read as one, whatever its stored rank: its extent is its
 /// element count (a checkpoint may store `[8192]` as `[2048, 4]`; the kernel reads it flat).
-impl Extents<1> for crate::GpuTensor {
+impl<H: crate::Home> Extents<1> for crate::GpuTensor<H> {
     fn extents(&self) -> [usize; 1] {
         [self.numel()]
     }
@@ -263,7 +263,7 @@ impl Extents<1> for crate::GpuTensor {
 
 /// A raw tensor declared a matrix is one: its shape, and none (all zero, which no declared shape
 /// is) for a tensor of another rank.
-impl Extents<2> for crate::GpuTensor {
+impl<H: crate::Home> Extents<2> for crate::GpuTensor<H> {
     fn extents(&self) -> [usize; 2] {
         match *self.shape() {
             [a, b] => [a as usize, b as usize],

@@ -413,7 +413,7 @@ macro_rules! embedded_metallib {
 pub use allocator::{AllocatorError, PooledBuffer, PooledBufferAllocator};
 pub use device::{MetalDevice, detect_device, metal4_available};
 pub use device_metal::GpuDevice;
-pub use metal_allocator::MetalAllocator;
+pub use metal_allocator::{MetalAllocator, MetalHome};
 pub use metal_mem::MetalMem;
 pub use owned_metal::owned_from_metal_buffer;
 pub use stream::MetalStreamError;
@@ -439,6 +439,8 @@ pub use scratchy_layers::rotary::{
 pub mod weights {
     /// `GpuWeights<A = MetalAllocator>`.
     pub type GpuWeights<A = crate::MetalAllocator> = scratchy_layers::weights::GpuWeights<A>;
+    /// Where a weight `GpuWeights` loads is placed: the allocator's home.
+    pub type Home = <crate::MetalAllocator as scratchy_tensors::DeviceAllocator>::Home;
     pub use crate::weights_metal::MetalWeightsExt;
     pub use scratchy_layers::weights::TensorRefs;
 }

@@ -4,9 +4,8 @@
 //! Rotary positional embedding cache — Spyre (host/KTIR) runtime half.
 //!
 //! Spyre is a host fp16 backend (like the GPU target): the RoPE cos/sin cache is built
-//! on CPU from the model config and uploaded through the active
-//! [`scratchy_tensors::WeightSource`] allocator — there is no GPU stream and no
-//! kernel. The neutral [`RotaryCache`] type, the rope-scaling config structs,
+//! on CPU from the model config and uploaded through the `GpuWeights`
+//! allocator — there is no GPU stream and no kernel. The neutral [`RotaryCache`] type, the rope-scaling config structs,
 //! and the stream-free `*_from_gpuweights` constructors live in
 //! `scratchy-layers` (re-exported below); the macro-emitted spyre `load` body
 //! calls those inherent constructors directly (`RotaryCache::new_from_gpuweights`,
@@ -39,7 +38,7 @@ use anyhow::Result;
 /// Spyre is a host backend with no device stream, so the `*_from_stream`
 /// constructors here are not the working load path — the macro's spyre body
 /// builds the cache through the neutral `RotaryCache::new_*_from_gpuweights`
-/// inherent constructors (allocator-generic host trig + `WeightSource` upload).
+/// inherent constructors (allocator-generic host trig + `GpuWeights` upload).
 /// These trait methods exist so the shared load body type-checks and
 /// return a recoverable [`anyhow::Error`] if ever called on Spyre.
 pub trait CudaRotaryExt: Sized {

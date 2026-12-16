@@ -20,7 +20,7 @@ pub use scratchy_layers::layers::*;
 pub trait RmsNormOps: Sized {
     fn load(weights: &mut GpuWeights, prefix: &str, eps: f32) -> Result<Self>;
 }
-impl RmsNormOps for RmsNorm {
+impl RmsNormOps for RmsNorm<crate::MetalHome> {
     /// Metal: route through `take_keep_dtype` so the on-disk gain dtype (F16 on
     /// every sampled mlx-community / Llama-3.x checkpoint) reaches the device
     /// verbatim — the `<T_act, T_scale>` rmsnorm kernel casts the gain to the
@@ -52,7 +52,7 @@ impl RmsNormOps for RmsNorm {
 pub trait LayerNormOps: Sized {
     fn load(weights: &mut GpuWeights, prefix: &str, eps: f32) -> Result<Self>;
 }
-impl LayerNormOps for LayerNorm {
+impl LayerNormOps for LayerNorm<crate::MetalHome> {
     fn load(weights: &mut GpuWeights, prefix: &str, eps: f32) -> Result<Self> {
         scratchy_layers::layers::layer_norm_load(weights, prefix, eps)
     }
@@ -62,7 +62,7 @@ impl LayerNormOps for LayerNorm {
 pub trait GatedDeltaNetOps: Sized {
     fn load(weights: &mut GpuWeights, prefix: &str) -> Result<Self>;
 }
-impl GatedDeltaNetOps for GatedDeltaNetLayer {
+impl GatedDeltaNetOps for GatedDeltaNetLayer<crate::MetalHome> {
     fn load(weights: &mut GpuWeights, prefix: &str) -> Result<Self> {
         scratchy_layers::layers::gated_delta_net_load(weights, prefix)
     }

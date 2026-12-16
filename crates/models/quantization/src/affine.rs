@@ -10,9 +10,8 @@
 //! hardware fp16/bf16 FMA (see `cpu_golden::affine_dequantize_b4_*` in
 //! scratchy-forward-compiler).
 //!
-//! No tensor store, no device, no backend — callers fetch the bytes (via the
-//! neutral `WeightSource`) and pass them in. The numerics are byte-for-byte the
-//! arithmetic that previously lived in `GpuWeights::take_affine_dequant_b4_bytes`.
+//! No tensor store, no device, no backend — callers fetch the bytes and pass
+//! them in.
 
 use anyhow::Result;
 use rayon::prelude::*;

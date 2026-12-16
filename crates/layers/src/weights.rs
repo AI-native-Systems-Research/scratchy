@@ -331,36 +331,6 @@ pub struct GpuWeights<A: DeviceAllocator> {
 unsafe impl<A: DeviceAllocator> Send for GpuWeights<A> {}
 unsafe impl<A: DeviceAllocator> Sync for GpuWeights<A> {}
 
-/// Neutral [`WeightSource`](scratchy_tensors::WeightSource) view — forwards to
-/// the inherent methods so per-format quant loader types can `load()` against a
-/// generic `W: WeightSource` without naming `GpuWeights` (lets them live in a
-/// backend crate below the one that owns `GpuWeights`).
-impl<A: DeviceAllocator> scratchy_tensors::WeightSource for GpuWeights<A> {
-    fn take(&mut self, name: &str) -> Result<GpuTensor> {
-        GpuWeights::take(self, name)
-    }
-    fn take_keep_dtype(&mut self, name: &str) -> Result<GpuTensor> {
-        GpuWeights::take_keep_dtype(self, name)
-    }
-    fn take_cpu(&mut self, name: &str) -> Result<(Vec<u8>, Vec<usize>, DType)> {
-        GpuWeights::take_cpu(self, name)
-    }
-    fn take_to_cpu_f32(&mut self, name: &str) -> Result<Vec<f32>> {
-        GpuWeights::take_to_cpu_f32(self, name)
-    }
-    fn contains(&self, name: &str) -> bool {
-        GpuWeights::contains(self, name)
-    }
-    fn alloc_packed_from_host(
-        &mut self,
-        data: &[u8],
-        shape: &[usize],
-        dtype: DType,
-    ) -> Result<GpuTensor> {
-        GpuWeights::alloc_packed_from_host(self, data, shape, dtype)
-    }
-}
-
 /// A snapshot of a weight store's tensor refs — mmap-backed views, no tensor bytes — kept to lend
 /// tensors after the store's own loader has consumed them (`take` removes what it uploads).
 pub struct TensorRefs(HashMap<String, CpuTensorRef>);
@@ -812,15 +782,15 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     }
 
     /// Remove a tensor by name and copy it to GPU. Returns a GPU tensor.
-    pub fn take(&mut self, name: &str) -> Result<GpuTensor> {
+    pub fn take(&mut self, name: &str) -> Result<GpuTensor<A::Home>> {
         let cpu_ref = self
             .tensors
             .remove(name)
             .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
 
         let (data, size_bytes, dtype) = self.maybe_cast_cpu(&cpu_ref);
-        let gpu_ptr = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes)? };
-        Ok(unsafe { GpuTensor::new(gpu_ptr, &cpu_ref.shape, dtype) })
+        let placed = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes)? };
+        Ok(unsafe { GpuTensor::placed(placed, &cpu_ref.shape, dtype) })
     }
 
     /// Like [`take`] but skips the `target_dtype` cast — bytes go to
@@ -842,19 +812,19 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     ///
     /// [`take`]: Self::take
     /// [`alloc_and_copy_host_aligned`]: crate::device_allocator::DeviceAllocator::alloc_and_copy_host_aligned
-    pub fn take_keep_dtype(&mut self, name: &str) -> Result<GpuTensor> {
+    pub fn take_keep_dtype(&mut self, name: &str) -> Result<GpuTensor<A::Home>> {
         let cpu_ref = self
             .tensors
             .remove(name)
             .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-        let gpu_ptr = unsafe {
+        let placed = unsafe {
             self.allocator.alloc_and_copy_host_aligned(
                 cpu_ref.data().as_ptr(),
                 cpu_ref.size_bytes,
                 cpu_ref.dtype.size_bytes(),
             )?
         };
-        Ok(unsafe { GpuTensor::new(gpu_ptr, &cpu_ref.shape, cpu_ref.dtype) })
+        Ok(unsafe { GpuTensor::placed(placed, &cpu_ref.shape, cpu_ref.dtype) })
     }
 
     /// Like [`take_keep_dtype`](Self::take_keep_dtype), but guarantees the
@@ -869,7 +839,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// `W::SCALE_DTYPE`, so the gain buffer's dtype must match `T_scale`
     /// regardless of what the checkpoint shipped. A backend that casts the gain
     /// at load unconditionally doesn't need it.
-    pub fn take_as_dtype(&mut self, name: &str, target: DType) -> Result<GpuTensor> {
+    pub fn take_as_dtype(&mut self, name: &str, target: DType) -> Result<GpuTensor<A::Home>> {
         // Inspect the on-disk dtype without consuming the entry.
         let on_disk = self.tensors.get(name).map(|r| r.dtype);
         match on_disk {
@@ -928,7 +898,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// (stride==kernel collapses the conv).
     ///
     /// [`take`]: Self::take
-    pub fn take_with_shape(&mut self, name: &str, shape: &[usize]) -> Result<GpuTensor> {
+    pub fn take_with_shape(&mut self, name: &str, shape: &[usize]) -> Result<GpuTensor<A::Home>> {
         let cpu_ref = self
             .tensors
             .remove(name)
@@ -943,8 +913,8 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         );
 
         let (data, size_bytes, dtype) = self.maybe_cast_cpu(&cpu_ref);
-        let gpu_ptr = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes)? };
-        Ok(unsafe { GpuTensor::new(gpu_ptr, shape, dtype) })
+        let placed = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes)? };
+        Ok(unsafe { GpuTensor::placed(placed, shape, dtype) })
     }
 
     /// Allocate a single GPU buffer and copy `data` into it via the
@@ -959,7 +929,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         data: &[u8],
         shape: &[usize],
         dtype: DType,
-    ) -> Result<GpuTensor> {
+    ) -> Result<GpuTensor<A::Home>> {
         let elem = dtype.size_bytes();
         let expected = shape.iter().product::<usize>() * elem;
         anyhow::ensure!(
@@ -969,11 +939,11 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             shape,
             elem,
         );
-        let gpu_ptr = unsafe {
+        let placed = unsafe {
             self.allocator
                 .alloc_and_copy_host(data.as_ptr(), data.len())?
         };
-        Ok(unsafe { GpuTensor::new(gpu_ptr, shape, dtype) })
+        Ok(unsafe { GpuTensor::placed(placed, shape, dtype) })
     }
 
     /// A `shape`/`dtype` device tensor whose packed bytes `fill` writes: in place where the
@@ -985,16 +955,16 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         shape: &[usize],
         dtype: DType,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
-    ) -> Result<GpuTensor> {
+    ) -> Result<GpuTensor<A::Home>> {
         let bytes = shape.iter().product::<usize>() * dtype.size_bytes();
         // SAFETY: `fill` writes the tensor's bytes before the tensor exists, so no kernel reads
         // one unwritten.
         match unsafe { self.allocator.alloc_host_writable(bytes)? } {
-            Some(ptr) => {
-                // SAFETY: the allocator hands out `bytes` host-writable bytes at `ptr`, which no
+            Some(placed) => {
+                // SAFETY: the allocator hands out `bytes` host-writable bytes at `placed`, which no
                 // other reference covers until the tensor below is built over them.
-                fill(unsafe { std::slice::from_raw_parts_mut(ptr, bytes) })?;
-                Ok(unsafe { GpuTensor::new(ptr, shape, dtype) })
+                fill(unsafe { std::slice::from_raw_parts_mut(placed.ptr(), bytes) })?;
+                Ok(unsafe { GpuTensor::placed(placed, shape, dtype) })
             }
             None => {
                 let mut host = vec![0u8; bytes];
@@ -1013,7 +983,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// BF16. Without the upcast the kernel reads 2-byte BF16 as 4-byte
     /// F32 → garbage → NaN. Upcast is lossless, so the F32-on-disk path
     /// is byte-identical to before.
-    pub fn take_as_f32(&mut self, name: &str) -> Result<GpuTensor> {
+    pub fn take_as_f32(&mut self, name: &str) -> Result<GpuTensor<A::Home>> {
         let shape = self
             .tensors
             .get(name)
@@ -1347,16 +1317,16 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     ///
     /// WARNING: The returned GPU tensor is leaked — caller must arrange cleanup.
     /// Prefer `take()` which is more explicit about ownership transfer.
-    pub fn get(&mut self, name: &str) -> Option<GpuTensor> {
+    pub fn get(&mut self, name: &str) -> Option<GpuTensor<A::Home>> {
         // Remove temporarily to satisfy borrow checker, then re-insert.
         let cpu_ref = self.tensors.remove(name)?;
         let (data, size_bytes, dtype) = self.maybe_cast_cpu(&cpu_ref);
-        let gpu_ptr = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes).ok()? };
+        let placed = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes).ok()? };
 
         let shape = cpu_ref.shape.clone();
         self.tensors.insert(name.to_string(), cpu_ref);
 
-        Some(unsafe { GpuTensor::new(gpu_ptr, &shape, dtype) })
+        Some(unsafe { GpuTensor::placed(placed, &shape, dtype) })
     }
 
     /// Check if a tensor exists.
@@ -1772,7 +1742,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         name: &str,
         _: E,
         declared: impl Declared,
-    ) -> Result<GpuTensor> {
+    ) -> Result<GpuTensor<A::Home>> {
         self.door::<E>(name, declared)?;
         match E::HOLD {
             Hold::AsStored => self.take_keep_dtype(name),
@@ -1862,7 +1832,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         elem: E,
         rows: usize,
         row: &[usize],
-    ) -> Result<GpuTensor> {
+    ) -> Result<GpuTensor<A::Home>> {
         use rayon::prelude::*;
         const CHUNK: usize = 4 * 1024 * 1024;
         let mut parts: Vec<Part> = Vec::with_capacity(N);
@@ -1901,7 +1871,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         names: &[&str; N],
         [rows, cols]: [usize; 2],
         elem: E,
-    ) -> Result<GpuTensor> {
+    ) -> Result<GpuTensor<A::Home>> {
         use rayon::prelude::*;
         const { assert!(N > 0, "a stack holds one tensor or more") };
         let mut parts: Vec<Part> = Vec::with_capacity(N);
@@ -1925,21 +1895,24 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         name: &str,
         [blocks, rows, cols]: [usize; 3],
         elem: E,
-    ) -> Result<[GpuTensor; P]> {
+    ) -> Result<[GpuTensor<A::Home>; P]> {
         use rayon::prelude::*;
         const { assert!(P > 0, "a split holds one part or more") };
         let part = self.remove_part(name, elem, &[blocks, P * rows, cols], None)?;
         let (src, dtype) = (part.bytes(), part.dtype());
         let block = src.len() / blocks;
         let slice = block / P;
-        let mut out = [GpuTensor::null(dtype); P];
-        for (p, t) in out.iter_mut().enumerate() {
-            *t = self.alloc_packed_with(&[blocks, rows, cols], dtype, |dst| {
+        let mut nth = |p: usize| {
+            self.alloc_packed_with(&[blocks, rows, cols], dtype, |dst| {
                 (dst.par_chunks_exact_mut(slice)
                     .zip(src.par_chunks_exact(block)))
                 .for_each(|(d, x)| d.copy_from_slice(&x[p * slice..(p + 1) * slice]));
                 Ok(())
-            })?;
+            })
+        };
+        let mut out = [nth(0)?; P];
+        for (p, t) in out.iter_mut().enumerate().skip(1) {
+            *t = nth(p)?;
         }
         Ok(out)
     }
@@ -2574,19 +2547,28 @@ pub(crate) mod tests {
     }
 
     impl DeviceAllocator for HostAllocator {
-        unsafe fn alloc_and_copy_host(&mut self, src: *const u8, bytes: usize) -> Result<*mut u8> {
+        type Home = scratchy_tensors::Unplaced;
+
+        unsafe fn alloc_and_copy_host(
+            &mut self,
+            src: *const u8,
+            bytes: usize,
+        ) -> Result<scratchy_tensors::Placement<Self::Home>> {
             // SAFETY: the caller's `bytes` host bytes at `src`.
             let mut buf: Box<[u8]> = unsafe { std::slice::from_raw_parts(src, bytes) }.into();
             let ptr = buf.as_mut_ptr();
             self.0.push(buf);
-            Ok(ptr)
+            Ok(scratchy_tensors::Placement::unplaced(ptr))
         }
 
-        unsafe fn alloc_host_writable(&mut self, bytes: usize) -> Result<Option<*mut u8>> {
+        unsafe fn alloc_host_writable(
+            &mut self,
+            bytes: usize,
+        ) -> Result<Option<scratchy_tensors::Placement<Self::Home>>> {
             let mut buf = vec![0u8; bytes].into_boxed_slice();
             let ptr = buf.as_mut_ptr();
             self.0.push(buf);
-            Ok(Some(ptr))
+            Ok(Some(scratchy_tensors::Placement::unplaced(ptr)))
         }
 
         type Stream = ();

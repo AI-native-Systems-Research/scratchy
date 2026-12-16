@@ -127,6 +127,8 @@ pub type BackendAllocator = SpyreAllocator;
 pub mod weights {
     /// `GpuWeights` defaulted to the host `SpyreAllocator`.
     pub type GpuWeights<A = crate::SpyreAllocator> = scratchy_layers::weights::GpuWeights<A>;
+    /// Where a weight `GpuWeights` loads is placed: the allocator's home.
+    pub type Home = <crate::SpyreAllocator as scratchy_tensors::DeviceAllocator>::Home;
 }
 
 // ── `crate::__gpu::…` loader surface ──

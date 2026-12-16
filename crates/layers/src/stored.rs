@@ -10,7 +10,7 @@ use std::marker::PhantomData;
 
 use anyhow::Result;
 use scratchy_tensors::stored::Number;
-use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
+use scratchy_tensors::{DType, DeviceAllocator, GpuTensor, Home};
 
 use crate::weights::GpuWeights;
 
@@ -265,7 +265,7 @@ impl std::error::Error for StoredError {}
 
 /// A stack of blocks `[H, R, C]` (a per-head matmul's, MLX's `MultiLinear`) as its `H·R` rows: a
 /// block's scale and offset run along its row, so each row reads its own wherever it sits.
-fn as_rows(t: GpuTensor) -> GpuTensor {
+fn as_rows<H: Home>(t: GpuTensor<H>) -> GpuTensor<H> {
     match t.ndim() {
         3 => {
             let (blocks, rows, cols) = (t.dim(0), t.dim(1), t.dim(2));
@@ -282,7 +282,7 @@ pub fn take<E: Elem, A: DeviceAllocator>(
     name: &str,
     elem: E,
     numel: usize,
-) -> Result<GpuTensor> {
+) -> Result<GpuTensor<A::Home>> {
     gw.take_whole(name, elem, Numel(numel)).map(as_rows)
 }
 
@@ -293,7 +293,7 @@ pub fn take_shaped<E: Elem, A: DeviceAllocator, const R: usize>(
     name: &str,
     elem: E,
     shape: [usize; R],
-) -> Result<GpuTensor> {
+) -> Result<GpuTensor<A::Home>> {
     gw.take_whole(name, elem, Shape(&shape))
 }
 
@@ -306,7 +306,7 @@ pub fn take_rows<E: Elem, A: DeviceAllocator, const N: usize, const R: usize>(
     elem: E,
     rows: usize,
     row: [usize; R],
-) -> Result<GpuTensor> {
+) -> Result<GpuTensor<A::Home>> {
     const {
         assert!(
             N > 1,
@@ -324,7 +324,7 @@ pub fn take_experts<R: Elem, A: DeviceAllocator, const E: usize>(
     names: [&str; E],
     elem: R,
     [rows, cols]: [usize; 2],
-) -> Result<GpuTensor> {
+) -> Result<GpuTensor<A::Home>> {
     gw.take_stacked(&names, [rows, cols], elem)
 }
 
@@ -335,7 +335,7 @@ pub fn take_parts<R: Elem, A: DeviceAllocator, const P: usize>(
     name: &str,
     elem: R,
     extents: [usize; 3],
-) -> Result<[GpuTensor; P]> {
+) -> Result<[GpuTensor<A::Home>; P]> {
     const { assert!(P > 1, "a fused tensor holds two banks or more") };
     gw.take_split::<R, P>(name, extents, elem)
 }
@@ -495,7 +495,7 @@ pub fn take_dequant<W: Dtype, S: Decoded, O: Decoded, A: DeviceAllocator>(
     scale: Blocks<S>,
     offset: Option<Blocks<O>>,
     [rows, cols]: [usize; 2],
-) -> Result<GpuTensor> {
+) -> Result<GpuTensor<A::Home>> {
     use rayon::prelude::*;
     let width = codes.code.bits();
     let words = cols * width as usize / codes.word.number.bits() as usize;

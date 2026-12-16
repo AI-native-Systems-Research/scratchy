@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context, Result};
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
@@ -13,11 +14,65 @@ use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
 use crate::residency::Pinned;
 use crate::tape::kernel_constants::{CodesLayout, CodesLayoutTarget};
 use scratchy_tensors::DeviceAllocator;
+use scratchy_tensors::{GpuTensor, Home, Placement};
 
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 
 const DEFAULT_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+
+/// Where a [`MetalAllocator`] placed a tensor: the buffer holding it and its offset there, what
+/// a command binds it by. Minted with the allocation, from the arena or region it lands in.
+#[derive(Clone, Copy)]
+pub struct MetalHome {
+    /// The allocator's buffer. SAFETY: its arenas and regions are kept for the allocator's life
+    /// and never move (each is a retained object), so the reference is valid as long as the
+    /// tensor's pointer is: the lifetime every [`GpuTensor`] already carries by contract.
+    buffer: &'static ProtocolObject<dyn MTLBuffer>,
+    offset: u64,
+}
+
+impl MetalHome {
+    /// `offset` into `buffer`.
+    ///
+    /// # Safety
+    /// `buffer` is one of the allocator's arenas or regions, alive while its tensors are.
+    unsafe fn at(buffer: &Pinned, offset: usize) -> Self {
+        let buffer: &ProtocolObject<dyn MTLBuffer> = buffer;
+        // SAFETY: the caller's.
+        let buffer = unsafe { &*std::ptr::from_ref(buffer) };
+        Self {
+            buffer,
+            offset: offset as u64,
+        }
+    }
+
+    /// The binding: the buffer and the offset in it.
+    pub fn binding(self) -> (Buffer, u64) {
+        (self.buffer.retain(), self.offset)
+    }
+
+    /// The host's view of the home's first byte (unified memory).
+    fn contents(self) -> *mut u8 {
+        // SAFETY: `offset` lies in the buffer, which the allocator placed it in.
+        unsafe {
+            self.buffer
+                .contents()
+                .as_ptr()
+                .cast::<u8>()
+                .add(self.offset as usize)
+        }
+    }
+}
+
+impl Home for MetalHome {
+    fn advanced(self, bytes: usize) -> Self {
+        Self {
+            offset: self.offset + bytes as u64,
+            ..self
+        }
+    }
+}
 
 struct MetalArena {
     buffer: Pinned,
@@ -28,6 +83,15 @@ struct MetalArena {
 
 unsafe impl Send for MetalArena {}
 unsafe impl Sync for MetalArena {}
+
+impl MetalArena {
+    /// The arena's bytes at `offset`, and their home.
+    fn placed(&self, offset: usize) -> Placement<MetalHome> {
+        // SAFETY: `offset` lies in the arena (`used` or below), and an arena is kept for its
+        // allocator's life: the home is the buffer the pointer is in, at the pointer's offset.
+        unsafe { Placement::new(self.base.add(offset), MetalHome::at(&self.buffer, offset)) }
+    }
+}
 
 /// How a region's 4-bit code range is stored, past as written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,12 +112,6 @@ impl StoredCodes {
         }
     }
 }
-
-/// A region's 4-bit code ranges not stored as written (aligned-buffer offset →
-/// (length, how)) — the in-launch record of which ranges were already stored
-/// in place, so a second bind reads them instead of re-storing.
-type StoredRanges = std::collections::BTreeMap<usize, (usize, StoredCodes)>;
-type Offset8Ranges = Arc<Mutex<StoredRanges>>;
 
 /// Store `len` bytes of as-written codes at `ptr` the way `how` says, in place: XOR 0x88, and
 /// for planes regroup them a 64-input chunk at a time (`affine_codes.h`) through a scratch of
@@ -116,8 +174,6 @@ struct BoundCodes {
 /// Why [`MetalAllocator::bind_codes`] refused a codes range.
 #[derive(Debug)]
 pub enum CodesBindError {
-    /// The range lies in none of this allocator's buffers.
-    NotAllocated { addr: usize },
     /// Two commands read one range differently.
     ReadersDisagree {
         addr: usize,
@@ -136,7 +192,6 @@ pub enum CodesBindError {
 impl std::fmt::Display for CodesBindError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotAllocated { addr } => write!(f, "affine codes {addr:#x} are in no arena"),
             Self::ReadersDisagree { addr, first, then } => {
                 write!(
                     f,
@@ -233,8 +288,8 @@ struct MmapRegion {
     /// (storageModeShared) sized to fit every tensor in the shard
     /// laid out at 16-aligned offsets. The CPU-mappable
     /// `.contents()` pointer is what the loader threads `pread`
-    /// into. All `alloc_and_copy_host{,_aligned}` zero-copy returns
-    /// and `buffer_for` lookups resolve into this buffer.
+    /// into. Every `alloc_and_copy_host{,_aligned}` zero-copy return
+    /// is placed in this buffer (its home).
     aligned_buffer: Pinned,
     aligned_base: *mut u8,
     aligned_capacity: usize,
@@ -243,8 +298,6 @@ struct MmapRegion {
     /// `alloc_and_copy_host`.
     tensors: Vec<MmapTensor>,
     _mmap: Arc<memmap2::Mmap>,
-    /// Code ranges stored past as written in `aligned_buffer` (offset-8, or planes).
-    offset8: Offset8Ranges,
 }
 
 unsafe impl Send for MmapRegion {}
@@ -257,7 +310,7 @@ enum MmapClassify {
     /// `aligned_ptr` is the address inside the per-region pre-aligned
     /// destination buffer where the bulk-copied bytes live — i.e.
     /// what `alloc_and_copy_host{,_aligned}` returns to the caller.
-    Aligned { aligned_ptr: *mut u8 },
+    Aligned { placed: Placement<MetalHome> },
     /// Source `src` is in a registered mmap but the shifted offset
     /// isn't `min_align`-aligned — falls through to the arena memcpy
     /// path.
@@ -567,37 +620,6 @@ impl MetalAllocator {
         &self.device
     }
 
-    pub fn buffer_for(&self, ptr: *const u8) -> Option<(Buffer, u64)> {
-        let p = ptr as usize;
-        {
-            let mmaps = self.mmaps.lock().expect("MetalAllocator mmaps Mutex");
-            for region in mmaps.iter() {
-                // Zero-copy returns from `alloc_and_copy_host_aligned`
-                // point into the per-region pre-aligned MTLBuffer that
-                // covers the packed-aligned tensor layout, valid range
-                // `[aligned_base, aligned_base + aligned_capacity)`.
-                let a_start = region.aligned_base as usize;
-                let a_end = a_start + region.aligned_capacity;
-                if p >= a_start && p < a_end {
-                    return Some((region.aligned_buffer.clone(), (p - a_start) as u64));
-                }
-            }
-        }
-        // A returned pointer lives in either the scratch arenas (alloc_uninit)
-        // or the weight-memcpy arenas (alloc_and_copy_host) — search both.
-        for pool in [&self.arenas, &self.weight_arenas] {
-            let arenas = pool.lock().expect("MetalAllocator arenas Mutex");
-            for arena in arenas.iter() {
-                let start = arena.base as usize;
-                let end = start + arena.used;
-                if p >= start && p < end {
-                    return Some((arena.buffer.clone(), (p - start) as u64));
-                }
-            }
-        }
-        None
-    }
-
     /// How this device's kernels read MLX-affine codes.
     fn codes_layout_target(&self) -> CodesLayoutTarget {
         CodesLayoutTarget::of(Some(&crate::device::profile_for_device(&self.device)))
@@ -609,21 +631,20 @@ impl MetalAllocator {
         self.codes_layout_target().for_bits(bits.get())
     }
 
-    /// The buffer binding for the MLX-affine codes `ptr..ptr + len`,
+    /// The buffer binding for the MLX-affine codes `range` (its home),
     /// stored the way the reading command's kernel reads them (`codes`,
     /// from its constants). On `Offset8` they are stored XOR 0x88 — signed
-    /// q - 8 — once, in place: in a copied region or a weight arena. Every
-    /// launch stores its own ranges (a region's map starts empty), and the
-    /// reads table above refuses two readers that disagree, so a range
-    /// already stored is always stored exactly the way this reader reads
-    /// it.
+    /// q - 8 — once, in place: in a copied region or a weight arena. The
+    /// reads table records each range's first bind (it starts empty with its
+    /// allocator, as every launch's copies do) and refuses two readers that
+    /// disagree, so a range already stored is always stored exactly the way
+    /// this reader reads it.
     pub fn bind_codes(
         &self,
-        ptr: *const u8,
-        len: usize,
+        range: GpuTensor<MetalHome>,
         codes: CodesLayout,
     ) -> std::result::Result<(Buffer, u64), CodesBindError> {
-        let p = ptr as usize;
+        let (p, len) = (range.raw_ptr() as usize, range.size_bytes());
         let mut bound = self.bound_codes.lock().expect("bound codes Mutex");
         let prev = bound
             .reads
@@ -654,44 +675,13 @@ impl MetalAllocator {
                 true
             }
         };
-        // In a region: bind in place, storing on first bind. Every write
-        // goes through the allocator's own mapping of the range, never
-        // the caller's pointer.
-        let in_region = {
-            let mmaps = self.mmaps.lock().expect("MetalAllocator mmaps Mutex");
-            mmaps.iter().find_map(|r| {
-                let off = p
-                    .checked_sub(r.aligned_base as usize)
-                    .filter(|&o| o + len <= r.aligned_capacity)?;
-                let mut stored = r.offset8.lock().expect("offset8 ranges Mutex");
-                let has = stored
-                    .get(&off)
-                    .filter(|(l, _)| *l == len)
-                    .map(|&(_, how)| how);
-                if let (Some(want), None) = (StoredCodes::of(codes), has) {
-                    // SAFETY: inside the region's writable aligned buffer;
-                    // no command has run.
-                    unsafe { store_codes(r.aligned_base.add(off), len, want) };
-                    stored.insert(off, (len, want));
-                }
-                Some((r.aligned_buffer.clone(), off as u64))
-            })
-        };
-        if let Some(binding) = in_region {
-            return Ok(binding);
-        }
-        let (buffer, off) = self
-            .buffer_for(ptr)
-            .ok_or(CodesBindError::NotAllocated { addr: p })?;
+        // Stored in place, in its home (a copied region or a weight arena), on its first bind.
+        let home = range.home();
         if let (true, Some(want)) = (first, StoredCodes::of(codes)) {
-            // SAFETY: the range lies in `buffer`'s shared contents
-            // (resolved above); no command has run.
-            unsafe {
-                let at = buffer.contents().as_ptr().cast::<u8>().add(off as usize);
-                store_codes(at, len, want);
-            }
+            // SAFETY: the range lies in its home's shared contents; no command has run.
+            unsafe { store_codes(home.contents(), len, want) };
         }
-        Ok((buffer, off))
+        Ok(home.binding())
     }
 
     /// Parse a safetensors header (`[u64 header_size_le][JSON header]
@@ -1001,7 +991,6 @@ impl MetalAllocator {
         let dst_buffer = self.weights_residency.pin(dst_buffer);
         self.weights_residency.commit();
 
-        let offset8: Offset8Ranges = Arc::default();
         self.mmaps
             .lock()
             .expect("MetalAllocator mmaps Mutex")
@@ -1013,7 +1002,6 @@ impl MetalAllocator {
                 aligned_capacity,
                 tensors,
                 _mmap: mmap,
-                offset8: Arc::clone(&offset8),
             });
         Ok(())
     }
@@ -1087,7 +1075,7 @@ impl MetalAllocator {
         let p = src as usize;
         let end = p.saturating_add(bytes);
         let ready;
-        let aligned_ptr;
+        let placed;
         {
             let mmaps = self.mmaps.lock().expect("MetalAllocator mmaps Mutex");
             let region = match mmaps
@@ -1118,11 +1106,18 @@ impl MetalAllocator {
             if min_align != 0 && tensor.dst_offset % min_align != 0 {
                 return MmapClassify::Unaligned;
             }
-            aligned_ptr = unsafe { region.aligned_base.add(tensor.dst_offset) };
+            // SAFETY: the tensor's bytes in the region's aligned buffer, kept for the allocator's
+            // life, whose contents start at `aligned_base`.
+            placed = unsafe {
+                Placement::new(
+                    region.aligned_base.add(tensor.dst_offset),
+                    MetalHome::at(&region.aligned_buffer, tensor.dst_offset),
+                )
+            };
             ready = Arc::clone(&tensor.ready);
         }
         ready.wait();
-        MmapClassify::Aligned { aligned_ptr }
+        MmapClassify::Aligned { placed }
     }
 
     pub fn arena_count(&self) -> usize {
@@ -1210,11 +1205,11 @@ impl MetalAllocator {
         // measured before/after with three and two samples — a real
         // regression against PLAN's perf gate, and a separate
         // decision from fixing the accounting.
-        self.alloc_uninit_in(&self.weight_arenas, &self.residency, bytes)
+        (self.alloc_uninit_in(&self.weight_arenas, &self.residency, bytes)).map(Placement::ptr)
     }
 
     pub fn alloc_uninit(&self, bytes: usize) -> Result<*mut u8> {
-        self.alloc_uninit_in(&self.arenas, &self.residency, bytes)
+        (self.alloc_uninit_in(&self.arenas, &self.residency, bytes)).map(Placement::ptr)
     }
 
     /// Shared body: identical bump-allocation, different pool and
@@ -1225,7 +1220,7 @@ impl MetalAllocator {
         pool: &Arc<Mutex<Vec<MetalArena>>>,
         residency: &crate::residency::MetalResidencySet,
         bytes: usize,
-    ) -> Result<*mut u8> {
+    ) -> Result<Placement<MetalHome>> {
         let mut arenas = pool.lock().expect("MetalAllocator arenas Mutex");
         if bytes == 0 {
             if arenas.is_empty() {
@@ -1238,7 +1233,7 @@ impl MetalAllocator {
                     residency,
                 )?;
             }
-            return Ok(arenas[0].base);
+            return Ok(arenas[0].placed(0));
         }
         // Pad `used` up to MIN_BIND_ALIGN so every subsequent
         // allocation lands at a properly-aligned offset. Without this,
@@ -1272,13 +1267,14 @@ impl MetalAllocator {
             "arena.used is not {}-aligned on entry; previous alloc didn't pad",
             Self::MIN_BIND_ALIGN
         );
-        let dst = unsafe { arena.base.add(offset) };
+        let placed = arena.placed(offset);
         arena.used = offset + aligned_bytes;
-        Ok(dst)
+        Ok(placed)
     }
 }
 
 impl DeviceAllocator for MetalAllocator {
+    type Home = MetalHome;
     type Stream = ();
     type Mem = crate::MetalMem;
 
@@ -1290,14 +1286,18 @@ impl DeviceAllocator for MetalAllocator {
     // push_alloc / take_allocations / unrecord_alloc: trait defaults (no-op) —
     // metal arenas own their memory; nothing to track for ownership transfer.
 
-    unsafe fn alloc_and_copy_host(&mut self, src_host: *const u8, bytes: usize) -> Result<*mut u8> {
+    unsafe fn alloc_and_copy_host(
+        &mut self,
+        src_host: *const u8,
+        bytes: usize,
+    ) -> Result<Placement<MetalHome>> {
         unsafe { self.alloc_and_copy_host_aligned(src_host, bytes, Self::MIN_BIND_ALIGN) }
     }
 
     /// Where the weight-memcpy fallback below copies to — the weight-arena pool in
     /// `weights_residency` — without the copy: unified memory, so the host's writes are the
     /// GPU's bytes.
-    unsafe fn alloc_host_writable(&mut self, bytes: usize) -> Result<Option<*mut u8>> {
+    unsafe fn alloc_host_writable(&mut self, bytes: usize) -> Result<Option<Placement<MetalHome>>> {
         self.alloc_uninit_in(&self.weight_arenas, &self.weights_residency, bytes)
             .map(Some)
     }
@@ -1307,7 +1307,7 @@ impl DeviceAllocator for MetalAllocator {
         src_host: *const u8,
         bytes: usize,
         min_align: usize,
-    ) -> Result<*mut u8> {
+    ) -> Result<Placement<MetalHome>> {
         // Zero-copy fast path: the source already lives in a
         // registered safetensors mmap AND lands at a `min_align`-aligned
         // offset. `min_align` is clamped above by `MIN_BIND_ALIGN` since
@@ -1327,7 +1327,7 @@ impl DeviceAllocator for MetalAllocator {
         let effective_min_align = min_align.clamp(1, Self::MIN_BIND_ALIGN);
         if bytes > 0 {
             match self.classify_mmap_offset(src_host, bytes, effective_min_align) {
-                MmapClassify::Aligned { aligned_ptr } => {
+                MmapClassify::Aligned { placed } => {
                     self.load_stats
                         .zero_copy_calls
                         .fetch_add(1, Ordering::Relaxed);
@@ -1354,7 +1354,7 @@ impl DeviceAllocator for MetalAllocator {
                                 .fetch_add(bytes as u64, Ordering::Relaxed);
                         }
                     }
-                    return Ok(aligned_ptr);
+                    return Ok(placed);
                 }
                 MmapClassify::Unaligned => {
                     self.load_stats
@@ -1391,7 +1391,7 @@ impl DeviceAllocator for MetalAllocator {
                     &self.weights_residency,
                 )?;
             }
-            return Ok(arenas[0].base);
+            return Ok(arenas[0].placed(0));
         }
 
         let idx = if let Some(idx) = arenas
@@ -1417,8 +1417,8 @@ impl DeviceAllocator for MetalAllocator {
             "arena.used is not {}-aligned on entry",
             Self::MIN_BIND_ALIGN
         );
-        let dst = unsafe { arena.base.add(offset) };
-        unsafe { std::ptr::copy_nonoverlapping(src_host, dst, bytes) };
+        let placed = arena.placed(offset);
+        unsafe { std::ptr::copy_nonoverlapping(src_host, placed.ptr(), bytes) };
         arena.used = offset + aligned_bytes;
         self.load_stats.memcpy_calls.fetch_add(1, Ordering::Relaxed);
         self.load_stats
@@ -1432,7 +1432,7 @@ impl DeviceAllocator for MetalAllocator {
             &self.load_stats.memcpy_large_calls
         };
         bucket.fetch_add(1, Ordering::Relaxed);
-        Ok(dst)
+        Ok(placed)
     }
 }
 
@@ -1504,11 +1504,12 @@ mod tests {
         };
         let mut alloc = MetalAllocator::new(device);
         let src = b"hello, metal";
-        let ptr = unsafe {
+        let placed = unsafe {
             alloc
                 .alloc_and_copy_host(src.as_ptr(), src.len())
                 .expect("alloc")
         };
+        let ptr = placed.ptr();
         assert!(!ptr.is_null());
         let read = unsafe { std::slice::from_raw_parts(ptr, src.len()) };
         assert_eq!(read, src);
@@ -1520,9 +1521,11 @@ mod tests {
         assert_eq!(alloc.used_bytes(), expected_used);
         assert_eq!(alloc.arena_count(), 1);
 
-        let (buf, off) = alloc.buffer_for(ptr).expect("buffer_for");
+        // Its home is the arena's buffer, at the pointer's offset in it.
+        let (buf, off) = placed.home().binding();
         assert_eq!(off, 0);
         assert_eq!(buf.length(), DEFAULT_CHUNK_BYTES);
+        assert_eq!(buf.contents().as_ptr().cast::<u8>(), ptr);
     }
 
     #[test]
@@ -1552,17 +1555,17 @@ mod tests {
                 .unwrap()
         };
 
-        let (ba, oa) = alloc.buffer_for(pa).unwrap();
-        let (bb, ob) = alloc.buffer_for(pb).unwrap();
-        let (bc, oc) = alloc.buffer_for(pc).unwrap();
+        let (ba, oa) = pa.home().binding();
+        let (bb, ob) = pb.home().binding();
+        let (bc, oc) = pc.home().binding();
         assert_eq!(Retained::as_ptr(&ba), Retained::as_ptr(&bb));
         assert_ne!(Retained::as_ptr(&ba), Retained::as_ptr(&bc));
         assert_eq!(oa, 0);
         assert_eq!(ob, 1024);
         assert_eq!(oc, 0);
 
-        let read_a = unsafe { std::slice::from_raw_parts(pa, buf_a.len()) };
-        let read_c = unsafe { std::slice::from_raw_parts(pc, buf_c.len()) };
+        let read_a = unsafe { std::slice::from_raw_parts(pa.ptr(), buf_a.len()) };
+        let read_c = unsafe { std::slice::from_raw_parts(pc.ptr(), buf_c.len()) };
         assert!(read_a.iter().all(|&b| b == 0xAA));
         assert!(read_c.iter().all(|&b| b == 0xCC));
 
@@ -1585,15 +1588,16 @@ mod tests {
         // (alloc_and_copy_host) → un-wired `weight_arenas`. They must land
         // in DIFFERENT arena buffers so the weight pool can be un-wired
         // without dragging the scratch pool with it.
-        let scratch = alloc.alloc_uninit(64).expect("scratch alloc");
+        let scratch =
+            (alloc.alloc_uninit_in(&alloc.arenas, &alloc.residency, 64)).expect("scratch alloc");
         let w = [0x9u8; 64];
         let weight = unsafe {
             alloc
                 .alloc_and_copy_host(w.as_ptr(), w.len())
                 .expect("weight alloc")
         };
-        let (sb, _) = alloc.buffer_for(scratch).expect("scratch buffer_for");
-        let (wb, _) = alloc.buffer_for(weight).expect("weight buffer_for");
+        let (sb, _) = scratch.home().binding();
+        let (wb, _) = weight.home().binding();
         assert_ne!(
             Retained::as_ptr(&sb),
             Retained::as_ptr(&wb),
@@ -1612,7 +1616,7 @@ mod tests {
         let mut alloc = MetalAllocator::with_chunk_bytes(device, 4096);
         let big = vec![0x42u8; 16 * 1024];
         let p = unsafe { alloc.alloc_and_copy_host(big.as_ptr(), big.len()).unwrap() };
-        let (buf, off) = alloc.buffer_for(p).unwrap();
+        let (buf, off) = p.home().binding();
         assert_eq!(off, 0);
         assert!(buf.length() >= big.len());
         assert_eq!(alloc.arena_count(), 1);
@@ -1625,14 +1629,14 @@ mod tests {
             return;
         };
         let mut alloc = MetalAllocator::new(device);
-        let p = unsafe { alloc.alloc_and_copy_host(std::ptr::null(), 0).unwrap() };
+        let p = unsafe { alloc.alloc_and_copy_host(std::ptr::null(), 0).unwrap() }.ptr();
         assert!(!p.is_null());
         assert_eq!(alloc.used_bytes(), 0);
     }
 
     /// Codes in a weight arena are stored offset-8 once, however many
-    /// commands bind them; a reader that disagrees, a partially overlapping
-    /// range and a foreign pointer are refused; codes read as written stay.
+    /// commands bind them; a reader that disagrees and a partially overlapping
+    /// range are refused; codes read as written stay.
     #[test]
     fn affine_codes_store_offset8_once_in_a_weight_arena() {
         let Some(device) = try_device() else {
@@ -1642,40 +1646,32 @@ mod tests {
         let mut alloc = MetalAllocator::new(device);
         let codes: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37)).collect();
         let [a, b] = [(); 2].map(|()| unsafe {
-            alloc
-                .alloc_and_copy_host(codes.as_ptr(), codes.len())
-                .expect("weight alloc")
+            GpuTensor::placed(
+                (alloc.alloc_and_copy_host(codes.as_ptr(), codes.len())).expect("weight alloc"),
+                &[codes.len()],
+                scratchy_tensors::DType::U8,
+            )
         });
-        let read = |p: *mut u8| unsafe { std::slice::from_raw_parts(p, codes.len()) }.to_vec();
+        let read = |t: GpuTensor<MetalHome>| {
+            unsafe { std::slice::from_raw_parts(t.raw_ptr(), codes.len()) }.to_vec()
+        };
         let flipped: Vec<u8> = codes.iter().map(|c| c ^ 0x88).collect();
 
         for _ in 0..2 {
-            let bound = alloc.bind_codes(a, codes.len(), CodesLayout::Offset8);
-            assert_eq!(
-                bound.ok().map(|(_, o)| o),
-                alloc.buffer_for(a).map(|(_, o)| o)
-            );
+            let bound = alloc.bind_codes(a, CodesLayout::Offset8);
+            assert_eq!(bound.ok().map(|(_, o)| o), Some(a.home().binding().1));
             assert_eq!(read(a), flipped);
         }
         assert!(matches!(
-            alloc.bind_codes(a, codes.len(), CodesLayout::AsWritten),
+            alloc.bind_codes(a, CodesLayout::AsWritten),
             Err(CodesBindError::ReadersDisagree { .. })
         ));
         assert!(matches!(
-            alloc.bind_codes(a.wrapping_add(16), 16, CodesLayout::Offset8),
+            alloc.bind_codes(a.narrow_dim0(16, 16), CodesLayout::Offset8),
             Err(CodesBindError::Overlap { .. })
         ));
-        assert!(
-            alloc
-                .bind_codes(b, codes.len(), CodesLayout::AsWritten)
-                .is_ok()
-        );
+        assert!(alloc.bind_codes(b, CodesLayout::AsWritten).is_ok());
         assert_eq!(read(b), codes);
-        let stack = [0u8; 4];
-        assert!(matches!(
-            alloc.bind_codes(stack.as_ptr(), 4, CodesLayout::Offset8),
-            Err(CodesBindError::NotAllocated { .. })
-        ));
     }
 
     /// Planes regroup a weight's rows a 64-input chunk at a time: row `r`'s chunk `c` (32 bytes)
@@ -1713,17 +1709,19 @@ mod tests {
             .map(|i| (i as u8).wrapping_mul(37))
             .collect();
         let a = unsafe {
-            alloc
-                .alloc_and_copy_host(codes.as_ptr(), codes.len())
-                .expect("weight alloc")
+            GpuTensor::placed(
+                (alloc.alloc_and_copy_host(codes.as_ptr(), codes.len())).expect("weight alloc"),
+                &[codes.len()],
+                scratchy_tensors::DType::U8,
+            )
         };
-        let read = |p: *mut u8| unsafe { std::slice::from_raw_parts(p, codes.len()) }.to_vec();
+        let read = || unsafe { std::slice::from_raw_parts(a.raw_ptr(), codes.len()) }.to_vec();
         let flipped: Vec<u8> = codes.iter().map(|c| c ^ 0x88).collect();
         let want = codes_to_planes(&flipped, k);
         let planes = CodesLayout::Planes { k: k as u32 };
         for _ in 0..2 {
-            assert!(alloc.bind_codes(a, codes.len(), planes).is_ok());
-            assert_eq!(read(a), want);
+            assert!(alloc.bind_codes(a, planes).is_ok());
+            assert_eq!(read(), want);
         }
         for other in [
             CodesLayout::Offset8,
@@ -1731,20 +1729,9 @@ mod tests {
             CodesLayout::Planes { k: 64 },
         ] {
             assert!(matches!(
-                alloc.bind_codes(a, codes.len(), other),
+                alloc.bind_codes(a, other),
                 Err(CodesBindError::ReadersDisagree { .. })
             ));
         }
-    }
-
-    #[test]
-    fn buffer_for_returns_none_for_foreign_pointer() {
-        let Some(device) = try_device() else {
-            eprintln!("skipping: no Metal device");
-            return;
-        };
-        let alloc = MetalAllocator::new(device);
-        let stack = 0u8;
-        assert!(alloc.buffer_for(&stack).is_none());
     }
 }
