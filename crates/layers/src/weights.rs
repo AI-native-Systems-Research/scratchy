@@ -2638,7 +2638,10 @@ pub(crate) mod tests {
             ("e.0", &[2, 2], DType::U8, vec![0; 4]),
             ("e.1", &[1, 4], DType::U8, vec![0; 4]),
         ]);
-        assert!(gw.take_stacked(&names, [2, 2], crate::stored::Checkpoint).is_err());
+        assert!(
+            gw.take_stacked(&names, [2, 2], crate::stored::Checkpoint)
+                .is_err()
+        );
     }
 
     /// A split takes the `p`-th part of every block's rows into the `p`-th tensor.

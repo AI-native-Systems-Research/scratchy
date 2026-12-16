@@ -780,9 +780,11 @@ fn dense_expr(storage: &Storage, path: &str, names: Names, [rows, k]: [u32; 2]) 
             let o = blocks_tokens(o, "offset", storage, path, names);
             quote!(Some(#o))
         }
-        Blocks::Absent => quote!(::core::option::Option::<
-            ::scratchy_layers::stored::Blocks<::scratchy_layers::stored::Checkpoint>,
-        >::None),
+        Blocks::Absent => quote!(
+            ::core::option::Option::<
+                ::scratchy_layers::stored::Blocks<::scratchy_layers::stored::Checkpoint>,
+            >::None
+        ),
     };
     quote! {
         ::scratchy_layers::stored::take_dequant(
@@ -1104,9 +1106,11 @@ mod tests {
     #[test]
     fn a_layered_load_names_each_layers_tensors_by_literals() {
         let layered = |load: &BundleLoad| {
-            bundle_load_expr(load, &|p: &str| vec![format!("l.0.{p}"), format!("l.1.{p}")])
-                .to_string()
-                .replace(' ', "")
+            bundle_load_expr(load, &|p: &str| {
+                vec![format!("l.0.{p}"), format!("l.1.{p}")]
+            })
+            .to_string()
+            .replace(' ', "")
         };
         let storage = Storage::instantiate(
             "mlx-affine",
