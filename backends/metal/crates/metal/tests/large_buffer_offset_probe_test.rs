@@ -29,13 +29,13 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTL4CommandBuffer, MTL4CommandEncoder, MTL4CommandQueue, MTL4ComputeCommandEncoder, MTLBuffer,
     MTLDevice, MTLLibrary, MTLResourceOptions, MTLSharedEvent,
 };
 use scratchy_target_metal::device::detect_device;
-use scratchy_target_metal::residency::MetalResidencySet;
+use scratchy_target_metal::residency::{MetalResidencySet, ResidentQueue};
 
 const GIB: usize = 1024 * 1024 * 1024;
 
@@ -44,8 +44,8 @@ const GIB: usize = 1024 * 1024 * 1024;
 /// command encoder
 /// (`copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:`). This
 /// runs the production MTL4 command lifecycle — `newMTL4CommandQueue` →
-/// `beginCommandBufferWithAllocator` → attach a committed residency set →
-/// encode the copies → `endCommandBuffer` → `commit_count` → signal + host
+/// `beginCommandBufferWithAllocator` (a committed residency set the queue
+/// holds) → encode the copies → `endCommandBuffer` → `commit_count` → signal + host
 /// event-wait — around whatever copies the `encode` closure emits on the
 /// compute encoder.
 ///
@@ -65,6 +65,7 @@ where
     let res = MetalResidencySet::new(device);
     let _pins: Vec<_> = residency.iter().map(|&b| res.pin(b.clone())).collect();
     res.commit();
+    let queue4 = ResidentQueue::new(queue4, &[&res]);
 
     let alloc4 = device
         .newCommandAllocator()
@@ -72,10 +73,6 @@ where
     let event = device.newSharedEvent().expect("shared event");
     let cb = device.newCommandBuffer().expect("mtl4 command buffer");
     cb.beginCommandBufferWithAllocator(&alloc4);
-    let cb_ptr: *mut AnyObject = Retained::as_ptr(&cb) as *const AnyObject as *mut AnyObject;
-    unsafe {
-        res.attach_to_mtl4_command_buffer(cb_ptr);
-    }
     let enc = cb.computeCommandEncoder().expect("mtl4 compute encoder");
     encode(&enc);
     enc.endEncoding();
@@ -525,6 +522,7 @@ fn shared_buffer_mtl4_gpuaddress_read_at_large_offsets() {
     let res = scratchy_target_metal::residency::MetalResidencySet::new(device);
     let _pins = [res.pin(big.clone()), res.pin(dst.clone())];
     res.commit();
+    let queue4 = ResidentQueue::new(queue4, &[&res]);
 
     let mut failures = Vec::new();
     for (k, &off) in offsets.iter().enumerate() {
@@ -541,7 +539,7 @@ fn shared_buffer_mtl4_gpuaddress_read_at_large_offsets() {
         }
 
         // Mirror the production CB lifecycle (pool.rs run path):
-        // begin(allocator) → attach residency → encode → end → commit
+        // begin(allocator) → encode → end → commit
         // → signalEvent → host wait.
         let alloc4 = device
             .newCommandAllocator()
@@ -549,10 +547,6 @@ fn shared_buffer_mtl4_gpuaddress_read_at_large_offsets() {
         let event = device.newSharedEvent().expect("shared event");
         let cb = device.newCommandBuffer().expect("mtl4 command buffer");
         cb.beginCommandBufferWithAllocator(&alloc4);
-        let cb_ptr: *mut objc2::runtime::AnyObject = objc2::rc::Retained::as_ptr(&cb)
-            as *const objc2::runtime::AnyObject
-            as *mut objc2::runtime::AnyObject;
-        unsafe { res.attach_to_mtl4_command_buffer(cb_ptr) };
         let enc = cb.computeCommandEncoder().expect("mtl4 encoder");
         enc.setComputePipelineState(&pso);
         enc.setArgumentTable(Some(&table));
@@ -641,6 +635,7 @@ fn shared_buffer_mtl4_read_under_residency_pressure() {
             .expect("dst"),
     );
     res.commit();
+    let queue4 = ResidentQueue::new(queue4, &[&res]);
 
     const MSL: &str = r#"
         #include <metal_stdlib>
@@ -687,10 +682,6 @@ fn shared_buffer_mtl4_read_under_residency_pressure() {
         }
         let cb = device.newCommandBuffer().expect("cb");
         cb.beginCommandBufferWithAllocator(&alloc4);
-        let cb_ptr: *mut objc2::runtime::AnyObject = objc2::rc::Retained::as_ptr(&cb)
-            as *const objc2::runtime::AnyObject
-            as *mut objc2::runtime::AnyObject;
-        unsafe { res.attach_to_mtl4_command_buffer(cb_ptr) };
         let enc = cb.computeCommandEncoder().expect("enc");
         enc.setComputePipelineState(&pso);
         enc.setArgumentTable(Some(&table));
@@ -956,6 +947,7 @@ fn nocopy_residency_wiring_at_scale() {
             .expect("dst"),
     );
     res.commit();
+    let queue4 = ResidentQueue::new(queue4, &[&res]);
 
     let alloc4 = device.newCommandAllocator().expect("alloc4");
     let event = device.newSharedEvent().expect("event");
@@ -975,10 +967,6 @@ fn nocopy_residency_wiring_at_scale() {
             }
             let cb = device.newCommandBuffer().expect("cb");
             cb.beginCommandBufferWithAllocator(&alloc4);
-            let cb_ptr: *mut objc2::runtime::AnyObject = objc2::rc::Retained::as_ptr(&cb)
-                as *const objc2::runtime::AnyObject
-                as *mut objc2::runtime::AnyObject;
-            unsafe { res.attach_to_mtl4_command_buffer(cb_ptr) };
             let enc = cb.computeCommandEncoder().expect("enc");
             enc.setComputePipelineState(&pso);
             enc.setArgumentTable(Some(&table));

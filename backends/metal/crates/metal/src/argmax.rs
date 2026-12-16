@@ -8,6 +8,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions, MTLSize};
 
+use crate::mtl4_dispatch::StepTable;
 use crate::off_tape::{OffTapeKernels, OffTapePipeline};
 use crate::shader_cache::ComputePipelineState;
 use crate::stream::MetalStreamError;
@@ -26,6 +27,9 @@ pub struct ArgmaxKernels {
     /// next iter's embed kernel reads from `next_in` and Metal's
     /// intra-encoder write→read hazard tracking serializes them.
     pub dual_write: OffTapePipeline,
+    /// Each kernel's bindings, bound again for each dispatch ([`StepTable`]).
+    argmax_table: StepTable<3>,
+    dual_write_table: StepTable<4>,
 }
 
 impl ArgmaxKernels {
@@ -33,6 +37,8 @@ impl ArgmaxKernels {
         Ok(Self {
             argmax: OffTapePipeline::new(device, &kernels.argmax)?,
             dual_write: OffTapePipeline::new(device, &kernels.argmax_dual_write)?,
+            argmax_table: StepTable::new(device).map_err(MetalStreamError::ArgumentTable)?,
+            dual_write_table: StepTable::new(device).map_err(MetalStreamError::ArgumentTable)?,
         })
     }
 }
@@ -46,16 +52,17 @@ impl ArgmaxKernels {
 /// to encode the model forward — append argmax as the tail of the
 /// forward CB so they share one commit and one host wait).
 ///
-/// The argument table must be pre-built with:
+/// `bindings`, in order:
 /// - index 0: logits GPU address
 /// - index 1: output GPU address
 /// - index 2: 4-byte address holding `batch` (u32)
 pub fn encode_argmax_into_mtl4(
     kernels: &ArgmaxKernels,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+    bindings: &[u64; 3],
     batch: u32,
 ) -> Result<(), MetalStreamError> {
+    let arg_table = kernels.argmax_table.bind(bindings);
     encode_argmax_into_mtl4_inner(&kernels.argmax, encoder, arg_table, batch, "argmax")
 }
 
@@ -69,9 +76,10 @@ pub fn encode_argmax_into_mtl4(
 pub fn encode_argmax_dual_write_into_mtl4(
     kernels: &ArgmaxKernels,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+    bindings: &[u64; 4],
     batch: u32,
 ) -> Result<(), MetalStreamError> {
+    let arg_table = kernels.dual_write_table.bind(bindings);
     encode_argmax_into_mtl4_inner(
         &kernels.dual_write,
         encoder,

@@ -28,12 +28,16 @@ pub const THREADS: usize = 1024;
 pub struct LogprobsKernels {
     pipeline: OffTapePipeline,
     row_bytes: u64,
+    /// Its bindings ([`LogprobsLayout::addresses`]), bound again for each pass.
+    table: crate::mtl4_dispatch::StepTable<7>,
 }
 
 impl LogprobsKernels {
     pub fn new(device: &Device, kernels: &OffTapeKernels) -> Result<Self, MetalStreamError> {
         Ok(Self {
             pipeline: OffTapePipeline::new(device, &kernels.logprobs)?,
+            table: crate::mtl4_dispatch::StepTable::new(device)
+                .map_err(MetalStreamError::ArgumentTable)?,
             // The kernel's logits are the model's 16-bit activations (`logprobs_topk_{f16,bf16}`).
             row_bytes: u64::from(kernels.vocab.get()) * 2,
         })
@@ -198,13 +202,13 @@ pub struct Scored {
     pub top: Vec<TokenScore>,
 }
 
-/// Encode the scoring of `entries` entries onto `encoder`, whose argument table holds
-/// [`LogprobsLayout::addresses`]. A Device-visible barrier first: the logits and the tokens are
-/// the step's last writes.
+/// Encode the scoring of `entries` entries onto `encoder`, its argument table bound to
+/// `addresses` ([`LogprobsLayout::addresses`]). A Device-visible barrier first: the logits and the
+/// tokens are the step's last writes.
 pub fn encode(
     kernels: &LogprobsKernels,
     encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+    addresses: &[u64; 7],
     entries: usize,
 ) {
     if entries == 0 {
@@ -216,7 +220,7 @@ pub fn encode(
         MTL4VisibilityOptions::Device,
     );
     encoder.setComputePipelineState(&kernels.pipeline);
-    encoder.setArgumentTable(Some(table));
+    encoder.setArgumentTable(Some(kernels.table.bind(addresses)));
     encoder.dispatchThreadgroups_threadsPerThreadgroup(
         MTLSize {
             width: entries,

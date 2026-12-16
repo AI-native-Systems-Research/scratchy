@@ -177,6 +177,7 @@ fn a_wide_pass_whole_vocabulary_vs_prefix_and_suffix() {
                     };
                     let logits = res.pin(shared_zeroed(&device, 8 * (V - P) as usize * 2));
                     SuffixDraft::new(
+                        &device,
                         suffix,
                         LmHead {
                             codes: part(w),
@@ -211,7 +212,7 @@ fn a_wide_pass_whole_vocabulary_vs_prefix_and_suffix() {
                     batch: m as usize,
                 };
                 drafts[i % COPIES]
-                    .encode(batch.encoder(), &device, pick)
+                    .encode(batch.encoder(), pick)
                     .expect("encode");
             }
             let t0 = std::time::Instant::now();

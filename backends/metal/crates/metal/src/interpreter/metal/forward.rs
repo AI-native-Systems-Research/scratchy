@@ -579,36 +579,131 @@ pub fn last_gpu_span() -> GpuSpan {
     GpuSpan(std::time::Duration::from_secs_f64(seconds.max(0.0)))
 }
 
-/// One command buffer's commit feedback, which its handler delivers on a thread of Metal's own,
-/// not ordered against the shared event the queue signals after the command buffer. A wait that
-/// read it the moment that event fired could find it not yet delivered, and take a failed command
-/// buffer for a finished one.
-#[derive(Default)]
-pub struct CommitFeedback {
-    delivered: std::sync::Mutex<Option<Delivered>>,
+/// What a ring slot's command buffers' commit feedback said ([`CommitRecord::deliver`]), kept
+/// under the record's lock.
+struct Record {
+    /// The value of the command buffer last committed from the slot: the one its handler's next
+    /// word is about.
+    armed: u64,
+    /// The value whose word arrived last; `armed` once it has.
+    delivered_for: u64,
+    /// That word.
+    last: Delivered,
+    /// Every value of the slot's whose command buffer failed: what a wait on one answers once the
+    /// slot has run another. Grows on a failure only.
+    failures: Vec<u64>,
+}
+
+/// The commit feedback of one ring slot's command buffers, built once with the slot: its handler
+/// (built once, added to each commit's options) delivers on a thread of Metal's own, not ordered
+/// against the shared event the queue signals after the command buffer — a wait that read it the
+/// moment that event fired could find it not yet delivered, and take a failed command buffer for a
+/// finished one. A slot is armed for its next command buffer only once its last one's word has
+/// arrived ([`Self::arm`]), so each word is its own command buffer's: never charged to the next
+/// one, nor lost to it. Its lock and condition variable are made, and first used, when
+/// the record is, so no commit or wait allocates them.
+pub struct CommitRecord {
+    record: std::sync::Mutex<Record>,
     arrived: std::sync::Condvar,
 }
 
-impl CommitFeedback {
-    /// Delivered: the handler's word, once.
-    pub fn deliver(&self, d: Delivered) {
-        *self.delivered.lock().expect("commit feedback mutex") = Some(d);
+/// What a wait on one command buffer learns from its slot's [`CommitRecord`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Heard {
+    /// Its own word.
+    Word(Delivered),
+    /// The slot has run another command buffer since; this one ran, its span no longer held.
+    RanBefore,
+    /// The slot has run another command buffer since; this one failed.
+    FailedBefore,
+}
+
+impl CommitRecord {
+    /// A slot's record, nothing yet committed from it.
+    pub(super) fn new() -> std::sync::Arc<Self> {
+        let record = Self {
+            record: std::sync::Mutex::new(Record {
+                armed: 0,
+                delivered_for: 0,
+                last: Delivered::Ok(GpuSpan::default()),
+                failures: Vec::new(),
+            }),
+            arrived: std::sync::Condvar::new(),
+        };
+        // std's lock and condition variable allocate on first use: take that use here.
+        let guard = record.record.lock().expect("commit record mutex");
+        let (guard, _) = (record.arrived)
+            .wait_timeout(guard, std::time::Duration::ZERO)
+            .expect("commit record mutex");
+        drop(guard);
+        record.arrived.notify_all();
+        std::sync::Arc::new(record)
+    }
+
+    /// The handler's word on the command buffer the slot was last armed for.
+    pub(super) fn deliver(&self, word: Delivered) {
+        let mut record = self.record.lock().expect("commit record mutex");
+        let value = record.armed;
+        if matches!(word, Delivered::Err(_)) {
+            record.failures.push(value);
+        }
+        record.last = word;
+        record.delivered_for = value;
+        drop(record);
         self.arrived.notify_all();
     }
 
-    /// What it said, waiting for the handler to say it.
-    fn wait(&self) -> Delivered {
+    /// Arm the slot for the command buffer of `value`, about to be committed: once the word on the
+    /// one before has arrived (at once in a steady step, whose wait heard it), so that word is
+    /// never taken for this one's.
+    pub(super) fn arm(&self, value: u64) {
         let started = std::time::Instant::now();
-        let mut d = self.delivered.lock().expect("commit feedback mutex");
-        loop {
-            if let Some(d) = d.as_ref() {
-                return d.clone();
-            }
+        let mut record = self.record.lock().expect("commit record mutex");
+        while record.delivered_for < record.armed {
             let (next, timeout) = (self.arrived)
-                .wait_timeout(d, std::time::Duration::from_secs(60))
-                .expect("commit feedback mutex");
-            d = next;
-            if timeout.timed_out() && d.is_none() {
+                .wait_timeout(record, std::time::Duration::from_secs(60))
+                .expect("commit record mutex");
+            record = next;
+            if timeout.timed_out() && record.delivered_for < record.armed {
+                eprintln!(
+                    "[scratchy-target-metal] a command buffer's commit feedback is {:?} late; \
+                     waiting for it to commit the next",
+                    started.elapsed(),
+                );
+            }
+        }
+        record.armed = value;
+    }
+
+    /// Block until the word on the slot's command buffer of `value` (or a later one) has arrived:
+    /// at once for a slot that has committed nothing (`value` 0). The slot's command buffer is
+    /// begun again only after this, so nothing of its last commit is still pending when it is.
+    pub(super) fn await_delivered(&self, value: u64) {
+        drop(self.heard(value));
+    }
+
+    /// What the slot's feedback says of its command buffer of `value`, waiting for the word.
+    fn hear(&self, value: u64) -> Heard {
+        let record = self.heard(value);
+        if record.delivered_for == value {
+            Heard::Word(record.last.clone())
+        } else if record.failures.contains(&value) {
+            Heard::FailedBefore
+        } else {
+            Heard::RanBefore
+        }
+    }
+
+    /// The record once the word on `value` has arrived.
+    fn heard(&self, value: u64) -> std::sync::MutexGuard<'_, Record> {
+        let started = std::time::Instant::now();
+        let mut record = self.record.lock().expect("commit record mutex");
+        while record.delivered_for < value {
+            let (next, timeout) = (self.arrived)
+                .wait_timeout(record, std::time::Duration::from_secs(60))
+                .expect("commit record mutex");
+            record = next;
+            if timeout.timed_out() && record.delivered_for < value {
                 eprintln!(
                     "[scratchy-target-metal] a command buffer's commit feedback is {:?} late; \
                      waiting for it",
@@ -616,17 +711,21 @@ impl CommitFeedback {
                 );
             }
         }
+        record
     }
 }
 
 /// A committed command buffer the host has not waited for.
+///
+/// A wait on it after its ring slot has run another command buffer (a deferred step's, resolved
+/// late) still answers by its own command buffer ([`CommitRecord::hear`]): failed or not. Only its
+/// GPU span is no longer held, and no reader misses it: the one reader of [`last_gpu_span`] is a
+/// blocking forward, right after its own wait, before anything else is committed.
 pub struct InFlight {
     pub(super) event: super::__re::SharedEvent,
     pub(super) value: u64,
-    /// Its GPU execution error, or none, delivered by its own commit feedback handler.
-    pub(super) error: std::sync::Arc<CommitFeedback>,
-    /// The commit options carrying that handler, kept until the command buffer is done.
-    pub(super) _feedback: objc2::rc::Retained<objc2_metal::MTL4CommitOptions>,
+    /// Its ring slot's commit feedback, which says how it went.
+    pub(super) record: std::sync::Arc<CommitRecord>,
     /// Every registered kernel-time heap's cursor at this command buffer's
     /// commit (`SCRATCHY_METAL_KERNEL_TIME`): its stamps up to here belong to
     /// command buffers this one's wait drains, so the wait prints them. Empty
@@ -635,8 +734,7 @@ pub struct InFlight {
 }
 
 // SAFETY: like the pool's (`MetalWorkerPool`), the markers objc2's objects lack: a shared event is
-// made to be waited on from any thread, the error slot is a mutex, and the commit options are only
-// held, never used, once committed.
+// made to be waited on from any thread, and the record is a mutex.
 unsafe impl Send for InFlight {}
 unsafe impl Sync for InFlight {}
 
@@ -651,15 +749,23 @@ impl InFlight {
     /// outputs silently.
     pub fn wait(&self) -> Result<(), ForwardError> {
         crate::mtl4_dispatch::wait_drained(&self.event, self.value);
-        match self.error.wait() {
-            Delivered::Err(msg) => {
+        match self.record.hear(self.value) {
+            Heard::Word(Delivered::Err(msg)) => {
                 eprintln!("[scratchy-target-metal] GPU commit error surfaced: {msg}");
                 return Err(ForwardError::ExecutionFailed(MTLCommandBufferStatus::Error));
             }
-            Delivered::Ok(GpuSpan(span)) => LAST_GPU_SPAN.store(
+            Heard::FailedBefore => {
+                eprintln!(
+                    "[scratchy-target-metal] GPU commit error surfaced (command buffer {})",
+                    self.value
+                );
+                return Err(ForwardError::ExecutionFailed(MTLCommandBufferStatus::Error));
+            }
+            Heard::Word(Delivered::Ok(GpuSpan(span))) => LAST_GPU_SPAN.store(
                 span.as_secs_f64().to_bits(),
                 std::sync::atomic::Ordering::Relaxed,
             ),
+            Heard::RanBefore => {}
         }
         if !self.kernel_time.is_empty() {
             let cb = KERNEL_TIME_CB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -861,24 +967,80 @@ impl From<WorkerError> for ForwardError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommitFeedback, Delivered};
+    use super::{CommitRecord, Delivered, GpuSpan, Heard};
 
     /// A wait that starts before the commit feedback arrives, as it can once the shared event has
     /// fired, waits for it, and every wait after sees the same: a failed command buffer is never
     /// taken for a finished one.
     #[test]
     fn a_wait_before_the_feedback_arrives_gets_its_answer() {
-        let feedback = std::sync::Arc::new(CommitFeedback::default());
+        let record = CommitRecord::new();
+        record.arm(1);
         let handler = std::thread::spawn({
-            let feedback = std::sync::Arc::clone(&feedback);
+            let record = std::sync::Arc::clone(&record);
             move || {
                 std::thread::sleep(std::time::Duration::from_millis(50));
-                feedback.deliver(Delivered::Err("out of memory".into()));
+                record.deliver(Delivered::Err("out of memory".into()));
             }
         });
-        let failed = Delivered::Err("out of memory".into());
-        assert_eq!(feedback.wait(), failed, "the first wait");
-        assert_eq!(feedback.wait(), failed, "a later wait");
+        let failed = Heard::Word(Delivered::Err("out of memory".into()));
+        assert_eq!(record.hear(1), failed, "the first wait");
+        assert_eq!(record.hear(1), failed, "a later wait");
         handler.join().expect("the handler thread");
+    }
+
+    /// A command buffer's failure is still its own once its slot has run another: a wait that comes
+    /// after the slot was armed again hears that it failed, and the next one's word stays the next
+    /// one's.
+    #[test]
+    fn a_failure_is_still_reported_after_its_slot_is_armed_again() {
+        let record = CommitRecord::new();
+        record.arm(1);
+        record.deliver(Delivered::Err("out of memory".into()));
+        record.arm(4);
+        let span = GpuSpan(std::time::Duration::from_micros(7));
+        record.deliver(Delivered::Ok(span));
+        assert_eq!(
+            record.hear(1),
+            Heard::FailedBefore,
+            "the failed one, waited late"
+        );
+        assert_eq!(
+            record.hear(4),
+            Heard::Word(Delivered::Ok(span)),
+            "the next one"
+        );
+        record.arm(7);
+        record.deliver(Delivered::Ok(span));
+        assert_eq!(
+            record.hear(4),
+            Heard::RanBefore,
+            "a finished one, waited late"
+        );
+    }
+
+    /// A slot is armed for its next command buffer only once its last one's word arrived: a word
+    /// arriving late is still its own command buffer's, never the next one's.
+    #[test]
+    fn a_slot_is_armed_again_only_after_its_last_word() {
+        let record = CommitRecord::new();
+        record.arm(1);
+        let handler = std::thread::spawn({
+            let record = std::sync::Arc::clone(&record);
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                record.deliver(Delivered::Err("out of memory".into()));
+            }
+        });
+        record.arm(4);
+        handler.join().expect("the handler thread");
+        assert_eq!(
+            record.hear(1),
+            Heard::Word(Delivered::Err("out of memory".into()))
+        );
+        let span = GpuSpan(std::time::Duration::from_micros(3));
+        record.deliver(Delivered::Ok(span));
+        assert_eq!(record.hear(1), Heard::FailedBefore);
+        assert_eq!(record.hear(4), Heard::Word(Delivered::Ok(span)));
     }
 }

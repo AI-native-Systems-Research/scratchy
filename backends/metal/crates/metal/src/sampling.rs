@@ -1560,7 +1560,7 @@ mod tests {
     ) -> Option<Vec<f32>> {
         use objc2_metal::{MTL4ArgumentTable as _, MTLBuffer as _};
         let logits_buf = shared_slice(device, logits);
-        let batch = Mtl4DispatchBatch::begin(device)?;
+        let mut batch = Mtl4DispatchBatch::begin(device)?;
         batch.declare(set);
         let _logits_pin = batch.residency().pin(logits_buf.clone());
         let pending = arena.prepare_step(params, njobs, None);

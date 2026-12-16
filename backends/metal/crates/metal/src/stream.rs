@@ -23,6 +23,8 @@ pub enum MetalStreamError {
     /// `ScratchyWeights::metal_off_tape` handed out something other than
     /// [`crate::off_tape::OffTapeKernels`].
     NotOffTapeKernels,
+    /// The device made no argument table for a kernel ([`crate::mtl4_dispatch::StepTable`]).
+    ArgumentTable(String),
 }
 
 impl std::fmt::Display for MetalStreamError {
@@ -36,6 +38,7 @@ impl std::fmt::Display for MetalStreamError {
             Self::NotOffTapeKernels => {
                 write!(f, "the model's off-tape kernels are not OffTapeKernels")
             }
+            Self::ArgumentTable(msg) => write!(f, "{msg}"),
         }
     }
 }

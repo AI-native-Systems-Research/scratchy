@@ -254,7 +254,7 @@ pub(crate) fn map_step(
     residency.commit();
     let mut zeroed = ranges.iter().filter(|r| r.zeroed).peekable();
     if zeroed.peek().is_some() {
-        let batch = Mtl4DispatchBatch::begin(device).ok_or("zero fill: no MTL4 queue")?;
+        let mut batch = Mtl4DispatchBatch::begin(device).ok_or("zero fill: no MTL4 queue")?;
         batch.declare(residency);
         for r in zeroed {
             let range = NSRange::new(r.from, r.to - r.from);
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!((stores.unit, stores.capacity), (128, 1024));
         let host = shared_zeroed(&device, 256 * 1024);
         let gpu = |body: &dyn Fn(&ProtocolObject<dyn MTL4ComputeCommandEncoder>)| {
-            let batch = Mtl4DispatchBatch::begin(&device).expect("MTL4 queue");
+            let mut batch = Mtl4DispatchBatch::begin(&device).expect("MTL4 queue");
             batch.declare(&residency);
             let _host = batch.residency().pin(host.clone());
             body(batch.encoder());
@@ -399,7 +399,7 @@ mod tests {
         let host = shared_zeroed(&device, 3 * big);
         let a = stores.buffer(0);
         let gpu = |body: &dyn Fn(&ProtocolObject<dyn MTL4ComputeCommandEncoder>)| {
-            let batch = Mtl4DispatchBatch::begin(&device).expect("MTL4 queue");
+            let mut batch = Mtl4DispatchBatch::begin(&device).expect("MTL4 queue");
             batch.declare(&residency);
             let _host = batch.residency().pin(host.clone());
             body(batch.encoder());

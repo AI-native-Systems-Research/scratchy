@@ -5,22 +5,22 @@
 //! / `run_bucket_mtl4`). This helper lets out-of-band callers (isolated
 //! kernel parity tests and the cost-sweep profiler)
 //! exercise the SAME kernel on the SAME MTL4 path — argument-table
-//! `setAddress`/`gpuAddress` bindings, a committed residency set, and the
-//! `begin → useResidencySet → encode → commit → event-wait` command
+//! `setAddress`/`gpuAddress` bindings, a committed residency set its queue
+//! holds, and the `begin → encode → commit → event-wait` command
 //! lifecycle — instead of a classic `queue.commandBuffer()` encoder.
 //! Scalars that the classic path passed via `setBytes` become tiny
 //! address-bound `StorageModeShared` buffers (see [`shared_u32`]).
 
 use half::{bf16, f16};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandBuffer,
     MTL4CommandEncoder, MTL4CommandQueue, MTL4ComputeCommandEncoder, MTLBuffer,
     MTLComputePipelineState, MTLDevice, MTLResourceOptions, MTLSharedEvent, MTLSize,
 };
 
-use crate::residency::{MetalResidencySet, Pinned};
+use crate::residency::{MetalResidencySet, Pinned, ResidentQueue};
 
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -226,8 +226,7 @@ impl TryFrom<scratchy_tensors::DType> for Dtype {
 /// Dispatch one compute kernel on MTL4. `buffers[i].gpuAddress()` is
 /// bound at argument-table index `i` (so the kernel's `[[buffer(i)]]`
 /// resolves to it), the residency set covers every buffer, and the
-/// command buffer declares it via `useResidencySet:` exactly like
-/// production. Blocks on a shared event until the GPU completes.
+/// queue holds it ([`ResidentQueue`]) exactly like production. Blocks on a shared event until the GPU completes.
 /// Hard occupancy guard. A compute dispatch that requests more
 /// threads/threadgroup than the pipeline's `maxTotalThreadsPerThreadgroup`
 /// is illegal: the driver silently under-launches and produces WRONG results
@@ -273,10 +272,11 @@ pub fn dispatch_threadgroups(
 
     // Residency: MTL4 declares residency explicitly (no implicit
     // tracking), so every address-bound buffer must be in a committed
-    // set attached to the command buffer.
+    // set the queue holds.
     let res = crate::residency::MetalResidencySet::new(device);
     let _pins: Vec<Pinned> = buffers.iter().map(|&b| res.pin(b.clone())).collect();
     res.commit();
+    let queue4 = ResidentQueue::new(queue4, &[&res]);
 
     let desc = MTL4ArgumentTableDescriptor::new();
     desc.setMaxBufferBindCount(buffers.len());
@@ -295,10 +295,6 @@ pub fn dispatch_threadgroups(
     let event = device.newSharedEvent().expect("shared event");
     let cb = device.newCommandBuffer().expect("mtl4 command buffer");
     cb.beginCommandBufferWithAllocator(&alloc4);
-    let cb_ptr: *mut AnyObject = Retained::as_ptr(&cb) as *const AnyObject as *mut AnyObject;
-    unsafe {
-        res.attach_to_mtl4_command_buffer(cb_ptr);
-    }
     let enc = cb.computeCommandEncoder().expect("mtl4 encoder");
     enc.setComputePipelineState(pso);
     enc.setArgumentTable(Some(&table));
@@ -315,6 +311,37 @@ pub fn dispatch_threadgroups(
     queue4.signalEvent_value(ProtocolObject::from_ref(&*event), 1);
     wait_drained(&event, 1);
     true
+}
+
+/// An argument table of exactly `N` buffer bindings, built once by the object whose kernel binds it
+/// and bound again before each dispatch that reads it ([`Self::bind`]): a step builds no table.
+/// Metal snapshots a table's bindings when a dispatch reads it (`MTL4ComputeCommandEncoder`'s
+/// `setArgumentTable`: "Metal takes a snapshot of the resources in the argument table when you make
+/// dispatch or execute calls"), so binding it again never reaches a dispatch already encoded, in
+/// this command buffer or one still running. `N` is the kernel's binding count: the addresses a
+/// layout hands it are an array of exactly that many, so a table can be neither undersized nor
+/// left with a stale binding.
+#[derive(Clone)]
+pub struct StepTable<const N: usize>(Retained<ProtocolObject<dyn MTL4ArgumentTable>>);
+
+impl<const N: usize> StepTable<N> {
+    pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self, String> {
+        let desc = MTL4ArgumentTableDescriptor::new();
+        desc.setMaxBufferBindCount(N);
+        (device.newArgumentTableWithDescriptor_error(&desc))
+            .map(Self)
+            .map_err(|e| format!("argument table of {N}: {e:?}"))
+    }
+
+    /// The table, binding `addresses` in order, for the next dispatch that reads it.
+    pub fn bind(&self, addresses: &[u64; N]) -> &ProtocolObject<dyn MTL4ArgumentTable> {
+        for (i, &address) in addresses.iter().enumerate() {
+            // SAFETY: each address is inside a buffer resident for the command buffer the
+            // dispatch is encoded in, which the caller keeps alive until it is done.
+            unsafe { self.0.setAddress_atIndex(address, i) };
+        }
+        &self.0
+    }
 }
 
 /// Build a per-dispatch MTL4 argument table from an index→address map.
@@ -366,7 +393,8 @@ pub fn build_arg_table(
 /// resources to a commit-feedback handler that releases them on GPU completion.
 pub struct Mtl4DispatchBatch {
     device: Device,
-    queue4: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
+    /// A queue of its own, holding the batch's set and any [`Self::declare`]d.
+    queue4: ResidentQueue,
     res: MetalResidencySet,
     alloc4: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
@@ -388,7 +416,7 @@ pub struct Mtl4DispatchBatch {
 /// has run it. A forward's first command buffer otherwise does this before its first dispatch:
 /// ~140 ms for gemma-4-26b's 14 GB of weights on a base M5.
 pub fn make_resident(device: &Device, set: &MetalResidencySet) {
-    let Some(batch) = Mtl4DispatchBatch::begin(device) else {
+    let Some(mut batch) = Mtl4DispatchBatch::begin(device) else {
         return;
     };
     batch.declare(set);
@@ -408,8 +436,8 @@ impl Mtl4DispatchBatch {
     /// Open a fresh MTL4 command buffer + compute encoder + residency set.
     /// Returns `None` if the host has no MTL4 queue (caller should skip).
     pub fn begin(device: &Device) -> Option<Self> {
-        let queue4 = device.newMTL4CommandQueue()?;
         let res = MetalResidencySet::new(device);
+        let queue4 = ResidentQueue::new(device.newMTL4CommandQueue()?, &[&res]);
         let alloc4 = device
             .newCommandAllocator()
             .expect("MTL4 command allocator");
@@ -491,11 +519,10 @@ impl Mtl4DispatchBatch {
         &self.res
     }
 
-    /// Declare `set` (committed) to the command buffer as well, for what only it makes resident.
-    pub fn declare(&self, set: &MetalResidencySet) {
-        let cb_ptr = Retained::as_ptr(&self.cb) as *const AnyObject as *mut AnyObject;
-        // SAFETY: the command buffer is between begin and end until `commit`.
-        unsafe { set.attach_to_mtl4_command_buffer(cb_ptr) };
+    /// Hold `set` (committed) resident for the batch's command buffer as well, for what only it
+    /// makes resident.
+    pub fn declare(&mut self, set: &MetalResidencySet) {
+        self.queue4.declare(set);
     }
 
     /// The batch's MTL4 compute encoder, for callers encoding their own
@@ -529,47 +556,45 @@ impl Mtl4DispatchBatch {
     /// forget — queue ordering guarantees a later dispatch on the same device
     /// sees the result — and keeps the batch's resources alive via a commit-
     /// feedback handler that drops them only after GPU completion.
-    pub fn commit(mut self, wait: bool) {
+    pub fn commit(self, wait: bool) {
         self.enc.endEncoding();
-        // Commit the now-populated residency set, THEN attach it to the CB
-        // (between begin and endCommandBuffer) so the driver wires every bound +
-        // dereferenced buffer for this CB. Attaching after the commit (rather
-        // than while empty) avoids any chance of binding an empty snapshot.
+        // Commit the now-populated residency set before the command buffer, so the queue that
+        // holds it has every bound + dereferenced buffer resident for it.
         self.res.commit();
-        let cb_ptr: *mut AnyObject =
-            Retained::as_ptr(&self.cb) as *const AnyObject as *mut AnyObject;
-        unsafe {
-            self.res.attach_to_mtl4_command_buffer(cb_ptr);
-        }
-        let cb_protocol: &ProtocolObject<dyn MTL4CommandBuffer> = &self.cb;
-        let cb_nn = std::ptr::NonNull::from(cb_protocol);
         self.cb.endCommandBuffer();
+        let Self {
+            queue4,
+            res,
+            alloc4,
+            event,
+            cb,
+            pins,
+            tables,
+            ..
+        } = self;
+        let cb_protocol: &ProtocolObject<dyn MTL4CommandBuffer> = &cb;
+        let mut cb_array = [std::ptr::NonNull::from(cb_protocol)];
         if wait {
-            let mut cb_array = [cb_nn];
             unsafe {
-                self.queue4
-                    .commit_count(std::ptr::NonNull::from(&mut cb_array[0]), 1);
+                queue4.commit_count(std::ptr::NonNull::from(&mut cb_array[0]), 1);
             }
-            self.queue4
-                .signalEvent_value(ProtocolObject::from_ref(&*self.event), 1);
-            wait_drained(&self.event, 1);
-            // `self` drops here → residency set + pinned buffers + tables freed
-            // AFTER the GPU has drained. Safe.
+            queue4.signalEvent_value(ProtocolObject::from_ref(&*event), 1);
+            wait_drained(&event, 1);
+            // Everything drops here → queue (and its hold on the sets), residency set, pinned
+            // buffers and tables freed AFTER the GPU has drained. Safe.
         } else {
             use block2::RcBlock;
+            use objc2::Message as _;
             use objc2_metal::{MTL4CommitFeedback, MTL4CommitOptions};
             // No host wait: the GPU still references the residency set, the
             // pinned buffers, and the argument tables. MTL4 does
             // NOT implicitly retain any of them, so move them into a commit-
             // feedback handler that fires on completion — its captured handles
-            // (Arc/Retained clones) keep everything alive until the GPU is done.
+            // keep everything alive until the GPU is done, the queue's hold on
+            // the residency sets with them.
             let opts = MTL4CommitOptions::new();
-            let res = self.res.clone();
-            let pins = std::mem::take(&mut self.pins);
-            let tables = std::mem::take(&mut self.tables);
-            let alloc4 = self.alloc4.clone();
-            let queue4 = self.queue4.clone();
-            let cb_keep = self.cb.clone();
+            let commit_on = (*queue4).retain();
+            let cb_keep = cb.clone();
             let block = RcBlock::new(
                 move |_fb: std::ptr::NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
                     // Touch every captured handle so the closure owns them; the
@@ -581,13 +606,8 @@ impl Mtl4DispatchBatch {
             unsafe {
                 opts.addFeedbackHandler(RcBlock::as_ptr(&block) as _);
             }
-            let mut cb_array = [cb_nn];
             unsafe {
-                self.queue4.commit_count_options(
-                    std::ptr::NonNull::from(&mut cb_array[0]),
-                    1,
-                    &opts,
-                );
+                commit_on.commit_count_options(std::ptr::NonNull::from(&mut cb_array[0]), 1, &opts);
             }
             // Drop our `block` handle: Metal retained it in `addFeedbackHandler`
             // and releases it after firing, dropping the captured resources.

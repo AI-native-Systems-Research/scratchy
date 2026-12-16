@@ -19,18 +19,22 @@ use crate::stream::MetalStreamError;
 
 pub struct ChainAdvanceKernel {
     pub pipeline: OffTapePipeline,
+    /// Its bindings, bound again for each dispatch.
+    table: crate::mtl4_dispatch::StepTable<6>,
 }
 
 impl ChainAdvanceKernel {
     pub fn new(device: &Device, kernels: &OffTapeKernels) -> Result<Self, MetalStreamError> {
         Ok(Self {
             pipeline: OffTapePipeline::new(device, &kernels.chain_advance)?,
+            table: crate::mtl4_dispatch::StepTable::new(device)
+                .map_err(MetalStreamError::ArgumentTable)?,
         })
     }
 }
 
 /// Encode the chain-advance kernel onto an MTL4 compute encoder.
-/// The argument table must be pre-built with addresses for:
+/// `bindings` are the addresses of:
 ///   index 0: positions     [num_reqs]  read+write u32
 ///   index 1: slot_mapping  [num_reqs]  write u32
 ///   index 2: seqused_k     [num_reqs]  write u32
@@ -46,7 +50,7 @@ impl ChainAdvanceKernel {
 pub fn encode_chain_advance_into_mtl4(
     kernel: &ChainAdvanceKernel,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+    bindings: &[u64; 6],
     num_reqs: u32,
 ) -> Result<(), MetalStreamError> {
     use objc2_metal::{
@@ -63,7 +67,7 @@ pub fn encode_chain_advance_into_mtl4(
         MTL4VisibilityOptions::Device,
     );
     encoder.setComputePipelineState(&kernel.pipeline);
-    encoder.setArgumentTable(Some(arg_table));
+    encoder.setArgumentTable(Some(kernel.table.bind(bindings)));
     // One threadgroup, num_reqs threads. K-step batches have
     // num_reqs <= max_num_seqs which is typically <= 256. Single
     // threadgroup is fine.
@@ -79,4 +83,43 @@ pub fn encode_chain_advance_into_mtl4(
     };
     encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
     Ok(())
+}
+
+/// What a K-step chain writes beside its forwards, kept by the device the chain runs on
+/// ([`crate::GpuDevice::chain`]) and replaced only by a chain that needs more: each step's argmax,
+/// a `u32` a row (step `i` at `i` times the chain's rows), and the chain's constants (its rows and
+/// block-table stride). A chain is one blocking command buffer, so the next one writes them only
+/// once the last is done.
+pub struct ChainScratch {
+    pub out: crate::residency::Pinned,
+    pub consts: crate::residency::Pinned,
+}
+
+impl ChainScratch {
+    /// The scratch in `slot`, replaced by one with room for `out_bytes` of argmax if it has less
+    /// (and the residency set committed with the new buffers in it).
+    pub fn reserve<'a>(
+        slot: &'a mut Option<Self>,
+        device: &Device,
+        residency: &crate::residency::MetalResidencySet,
+        out_bytes: usize,
+    ) -> &'a Self {
+        use objc2_metal::MTLBuffer as _;
+        if slot.as_ref().is_some_and(|s| s.out.length() < out_bytes) {
+            *slot = None;
+        }
+        let mut made = false;
+        let scratch = slot.get_or_insert_with(|| {
+            made = true;
+            let pin = |bytes| residency.pin(crate::mtl4_dispatch::shared_zeroed(device, bytes));
+            Self {
+                out: pin(out_bytes),
+                consts: pin(2 * size_of::<u32>()),
+            }
+        });
+        if made {
+            residency.commit();
+        }
+        scratch
+    }
 }

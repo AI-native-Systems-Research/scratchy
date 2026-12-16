@@ -35,6 +35,8 @@ pub const GRAMMAR_MASK_TG_SIZE: usize = 256;
 
 pub struct GrammarMaskKernels {
     pub mask: OffTapePipeline,
+    /// Its bindings, bound again for each step it masks.
+    table: crate::mtl4_dispatch::StepTable<3>,
 }
 
 impl GrammarMaskKernels {
@@ -42,6 +44,8 @@ impl GrammarMaskKernels {
     pub fn new(device: &Device, kernel: &BakedKernel) -> Result<Self, MetalStreamError> {
         Ok(Self {
             mask: OffTapePipeline::new(device, kernel)?,
+            table: crate::mtl4_dispatch::StepTable::new(device)
+                .map_err(MetalStreamError::ArgumentTable)?,
         })
     }
 }
@@ -60,16 +64,17 @@ pub fn words_per_row(vocab: u32) -> u32 {
 /// encoder used to encode the forward, so the mask runs inside the
 /// forward CB right before the fused argmax (one commit, one host wait).
 ///
-/// The argument table must be pre-built with:
+/// `bindings`, in order:
 /// - index 0: logits GPU address        (`[total_n, vocab]`, in/out)
 /// - index 1: allow_bits GPU address    (`[num_rows * words_per_row]` u32)
 /// - index 2: rows GPU address          (`[num_rows]` u32; grammar row -> logits row)
 pub fn encode_grammar_mask_into_mtl4(
     kernels: &GrammarMaskKernels,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+    bindings: &[u64; 3],
     num_rows: u32,
 ) -> Result<(), MetalStreamError> {
+    let arg_table = kernels.table.bind(bindings);
     encode_grammar_mask_into_mtl4_inner(&kernels.mask, encoder, arg_table, num_rows, "grammar_mask")
 }
 

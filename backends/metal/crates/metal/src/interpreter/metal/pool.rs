@@ -29,8 +29,8 @@ use crate::specialized_pipeline_cache::SpecializedPipelineCache;
 
 use super::bucket::{BakedBuckets, Buckets, bucket};
 use super::forward::{
-    CommitFeedback, Deferral, Delivered, DeviceInputInto, ForwardError, ForwardInputs,
-    ForwardReads, InFlight, StepTokens, TokenInputs,
+    CommitRecord, Deferral, Delivered, DeviceInputInto, ForwardError, ForwardInputs, ForwardReads,
+    InFlight, StepTokens, TokenInputs,
 };
 use super::lowered::PlayedTape;
 use super::pipelines::SpecializedPipelines;
@@ -382,8 +382,8 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     decode_rows: Option<DecodeRows>,
     /// Tracks whether the allocator's residency set has been committed
     /// yet. Committed lazily on the first `forward()` (after the
-    /// `register_mmap` / arena / KV-cache inserts are queued); MTL4
-    /// command buffers then declare it per-CB via `useResidencySet:`.
+    /// `register_mmap` / arena / KV-cache inserts are queued); the pool's
+    /// MTL4 queue holds it for every command buffer ([`Mtl4Pool::queue`]).
     /// Gated by an atomic so the one-time commit isn't repeated across
     /// thousands of forwards.
     residency_attached: std::sync::atomic::AtomicBool,
@@ -425,28 +425,56 @@ impl PoolDiagnostics {
     }
 }
 
-/// Pool-owned MTL4 surface. The command buffer is re-created per forward
-/// (cheap — Metal pools internally). The shared event is monotonically
-/// signaled after each commit.
+/// Pool-owned MTL4 surface, built once ([`MetalWorkerPool::ensure_mtl4`]): its queue, holding the
+/// allocator's residency sets for every command buffer committed to it, and its ring of commit
+/// slots. The shared event is monotonically signaled after each commit.
 struct Mtl4Pool {
-    queue: crate::interpreter::metal::__re::Mtl4Queue,
-    /// Command allocators, each with the staging a deferred forward's input writes ride in, taken
-    /// in turn: one is reset only once its last command buffer is done, so a forward is encoded
-    /// while the ones before it run — the one in flight, the one queued, and this one.
-    ring: [RingSlot; 3],
+    queue: crate::residency::ResidentQueue,
+    /// The commit slots, taken in turn: one is begun again only once its last command buffer is
+    /// done, so a forward is encoded while the ones before it run — the one in flight, the one
+    /// queued, and this one.
+    ring: [CommitSlot; 3],
     /// The ring slot the next command buffer takes.
     next: usize,
     shared_event: crate::interpreter::metal::__re::SharedEvent,
     signal_counter: u64,
 }
 
-/// One of [`Mtl4Pool::ring`]'s command allocators.
-struct RingSlot {
+/// One of [`Mtl4Pool::ring`]'s slots: what a commit uses, built once with the ring — its command
+/// allocator, the one command buffer it begins again each time, the feedback handler that says how
+/// each of its command buffers went into its [`CommitRecord`], and the staging a deferred forward's
+/// input writes ride in. A commit makes only its options ([`commit_options`]).
+struct CommitSlot {
     allocator: crate::interpreter::metal::__re::Mtl4Allocator,
+    command_buffer: objc2::rc::Retained<ProtocolObject<dyn objc2_metal::MTL4CommandBuffer>>,
+    /// Its feedback handler, which delivers into `record`.
+    handler: FeedbackHandler,
+    /// The commit options of its last command buffer, held until that one's word arrived.
+    options: Option<objc2::rc::Retained<objc2_metal::MTL4CommitOptions>>,
+    record: std::sync::Arc<CommitRecord>,
     /// What a deferred forward's recorded input writes are copied from.
     staging: Option<crate::residency::Pinned>,
     /// The shared-event value its last command buffer signals.
     signal: u64,
+}
+
+impl CommitSlot {
+    fn new(device: &ProtocolObject<dyn objc2_metal::MTLDevice>) -> Self {
+        let record = CommitRecord::new();
+        Self {
+            allocator: device
+                .newCommandAllocator()
+                .expect("device.newCommandAllocator() returned nil"),
+            command_buffer: device
+                .newCommandBuffer()
+                .expect("newCommandBuffer returned nil"),
+            handler: feedback_handler(std::sync::Arc::clone(&record)),
+            options: None,
+            record,
+            staging: None,
+            signal: 0,
+        }
+    }
 }
 
 /// A command buffer [`MetalWorkerPool::commit`] committed, and how long encoding and committing it
@@ -1107,14 +1135,17 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             "device.newMTL4CommandQueue() returned nil \
              — host does not support MTL4 (requires macOS 15+ on Apple Family 7+)",
         );
-        let ring = std::array::from_fn(|_| RingSlot {
-            allocator: self
-                .device
-                .newCommandAllocator()
-                .expect("device.newCommandAllocator() returned nil"),
-            staging: None,
-            signal: 0,
-        });
+        // The pool's set (arenas, KV cache) and the weights' — a distinct un-wired set by default,
+        // resident while a command buffer runs and pageable between them, the same object as the
+        // pool's under `WeightResidency::Wired` — held by the queue for every command buffer.
+        let queue = crate::residency::ResidentQueue::new(
+            queue,
+            &[
+                self.allocator.residency(),
+                self.allocator.weights_residency(),
+            ],
+        );
+        let ring = std::array::from_fn(|_| CommitSlot::new(&self.device));
         let shared_event = self
             .device
             .newSharedEvent()
@@ -1266,25 +1297,25 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
         ) -> Result<R, ForwardError>,
     ) -> Result<(R, Committed), ForwardError> {
-        use objc2::runtime::AnyObject;
         use objc2_metal::MTLSharedEvent;
         use std::ptr::NonNull;
         let t_pre = std::time::Instant::now();
-        let cb = self
-            .device
-            .newCommandBuffer()
-            .expect("newCommandBuffer returned nil");
         let (encoded, t_encoded, in_flight) = {
             let mut slot = self.mtl4.lock().expect("mtl4 mutex");
             let mtl4 = slot.as_mut().expect("ensure_mtl4 succeeded");
             let taken = mtl4.next;
             mtl4.next = (taken + 1) % mtl4.ring.len();
             let ring = &mut mtl4.ring[taken];
-            // Its allocator and staging are reused only once its last command buffer is done.
+            // Its allocator, command buffer and staging are reused only once its last command
+            // buffer is done.
             if mtl4.shared_event.signaledValue() < ring.signal {
                 crate::mtl4_dispatch::wait_drained(&mtl4.shared_event, ring.signal);
             }
+            // Nor is its command buffer begun again before that one's feedback has arrived (at
+            // once in a steady step, whose wait heard it).
+            ring.record.await_delivered(ring.signal);
             ring.allocator.reset();
+            let cb = &ring.command_buffer;
             cb.beginCommandBufferWithAllocator(&ring.allocator);
             // No command buffer reads the slot's staging, nor a buffer it replaces: the last one
             // that did is done.
@@ -1293,22 +1324,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
                 0,
                 writes.map_or(&[][..], |w| &w.staged[..]),
             );
-            // Residency: MTL4 cmdbufs declare per-cmdbuf.
-            // Reuse the same set as the pool (weights + arenas + KV cache).
-            let cb_ptr: *mut AnyObject =
-                ::objc2::rc::Retained::as_ptr(&cb) as *const AnyObject as *mut AnyObject;
-            unsafe {
-                self.allocator
-                    .residency()
-                    .attach_to_mtl4_command_buffer(cb_ptr);
-                // Also declare the weights set. A distinct un-wired set by
-                // default, where this call is what keeps weights resident for
-                // the duration of the forward; the same object as residency()
-                // under WeightResidency::Wired (idempotent re-attach).
-                self.allocator
-                    .weights_residency()
-                    .attach_to_mtl4_command_buffer(cb_ptr);
-            }
             let enc = cb
                 .computeCommandEncoder()
                 .expect("MTL4 computeCommandEncoder returned nil");
@@ -1332,37 +1347,40 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             cb.endCommandBuffer();
             // Propagate an encode error AFTER the encoder/CB have been ended
             // (so allocator state stays consistent) and BEFORE committing
-            // any half-encoded work to the GPU.
+            // any half-encoded work to the GPU: nothing is armed, and the signal does not move.
             let encoded = encoded?;
             mtl4.signal_counter = mtl4.signal_counter.checked_add(1).expect("event overflow");
-            mtl4.ring[taken].signal = mtl4.signal_counter;
+            let value = mtl4.signal_counter;
+            let ring = &mut mtl4.ring[taken];
+            ring.signal = value;
+            // The slot's feedback handler speaks of this command buffer next.
+            ring.record.arm(value);
             let t_encoded = t_pre.elapsed();
             // MTL4 does not order command buffers on a queue: one still running when this is
             // committed holds it back (KV it appends, the token it samples, the inputs it reads).
             // Committed under the lock, so command buffers reach the queue in signal order.
             let (queue, event) = (&mtl4.queue, &mtl4.shared_event);
-            let before = mtl4.signal_counter - 1;
+            let before = value - 1;
             if event.signaledValue() < before {
                 queue.waitForEvent_value(ProtocolObject::from_ref(&**event), before);
             }
-            let error = std::sync::Arc::new(CommitFeedback::default());
-            let feedback = commit_options(&error);
-            let cb_protocol: &ProtocolObject<dyn ::objc2_metal::MTL4CommandBuffer> = &cb;
+            let cb_protocol: &ProtocolObject<dyn ::objc2_metal::MTL4CommandBuffer> =
+                &ring.command_buffer;
             let mut cb_array = [NonNull::from(cb_protocol)];
+            let options = ring.options.insert(commit_options(&ring.handler));
             unsafe {
-                queue.commit_count_options(NonNull::from(&mut cb_array[0]), 1, &feedback);
+                queue.commit_count_options(NonNull::from(&mut cb_array[0]), 1, options);
             }
             // Signal AFTER the cmdbuf so the wait fires only once GPU work
             // is fully drained.
-            queue.signalEvent_value(ProtocolObject::from_ref(&**event), mtl4.signal_counter);
+            queue.signalEvent_value(ProtocolObject::from_ref(&**event), value);
             (
                 encoded,
                 t_encoded,
                 InFlight {
                     event: event.clone(),
-                    value: mtl4.signal_counter,
-                    error,
-                    _feedback: feedback,
+                    value,
+                    record: std::sync::Arc::clone(&ring.record),
                     kernel_time: super::mtl4::kernel_time_cursors(),
                 },
             )
@@ -1411,15 +1429,15 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     /// The pool owns:
     ///   * worker checkout / checkin (via the `WorkerGuard` drop),
     ///   * iter-0 input upload (via `write_runtime_inputs`),
-    ///   * residency attach (idempotent),
+    ///   * residency (the queue's sets, committed once),
     ///   * MTL4 CB begin/end,
     ///   * commit, signal, host wait,
     ///   * allocator reset.
     ///
     /// One CB ⇒ one commit ⇒ one host wait for the entire chain.
     /// The residency set is committed on the first call (same lazy
-    /// pattern as `forward_with_tail`) and declared per-CB via
-    /// `useResidencySet:`; the commit runs on the pool's MTL4 queue.
+    /// pattern as `forward_with_tail`) and held by the pool's MTL4 queue,
+    /// which the commit runs on.
     pub fn with_chain_encoder<F, R>(
         &self,
         inputs: &ForwardInputs<'_>,
@@ -1634,8 +1652,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     }
 
     /// Lazily commit the allocator's residency sets on the pool's first forward — gated with an
-    /// atomic bool so the one-time commit isn't repeated across thousands of forwards. MTL4
-    /// command buffers declare the sets per-CB via `useResidencySet:`.
+    /// atomic bool so the one-time commit isn't repeated across thousands of forwards. The pool's
+    /// MTL4 queue holds the sets for every command buffer committed to it.
     ///
     /// commit() applies any inserts queued by `register_mmap` / arena push /
     /// `gpu_worker::initialize_cache`'s KV-cache wiring (~125ms on Llama-3.2-3B's 4.7 GB KV pool).
@@ -1932,18 +1950,18 @@ impl<'p, W: CanonicalParams + BakedBuckets> Onto<'p, W> {
     }
 }
 
-/// Commit options for ONE command buffer, whose feedback handler delivers how that command buffer
-/// went into `feedback`: its GPU execution error (e.g. kIOGPUCommandBufferCallbackErrorOutOfMemory),
-/// or that it had none. Every wait waits for it — a silently-failed command buffer otherwise
-/// produces all-zero outputs and degenerate logits (the macOS 26.5.1 Qwen3.5-MoE "!!!!" failure
-/// mode), and the handler is not ordered before the event the queue signals — and one of its own
-/// means a later command buffer's error can neither be taken for it nor consumed by it.
-fn commit_options(
-    feedback: &std::sync::Arc<CommitFeedback>,
-) -> objc2::rc::Retained<objc2_metal::MTL4CommitOptions> {
-    let options = objc2_metal::MTL4CommitOptions::new();
-    let err_slot = std::sync::Arc::clone(feedback);
-    let block = block2::RcBlock::new(
+/// A commit feedback handler: what Metal calls with how a command buffer went.
+type FeedbackHandler =
+    block2::RcBlock<dyn Fn(std::ptr::NonNull<ProtocolObject<dyn objc2_metal::MTL4CommitFeedback>>)>;
+
+/// A commit slot's feedback handler, built once with it ([`CommitSlot::new`]): it delivers how each
+/// command buffer committed from the slot went into `record` — its GPU execution error (e.g.
+/// kIOGPUCommandBufferCallbackErrorOutOfMemory), or that it had none. Every wait waits for it — a
+/// silently-failed command buffer otherwise produces all-zero outputs and degenerate logits (the
+/// macOS 26.5.1 Qwen3.5-MoE "!!!!" failure mode).
+fn feedback_handler(record: std::sync::Arc<CommitRecord>) -> FeedbackHandler {
+    let err_slot = record;
+    block2::RcBlock::new(
         move |feedback: std::ptr::NonNull<
             objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4CommitFeedback>,
         >| {
@@ -1983,10 +2001,19 @@ fn commit_options(
                 )));
             }
         },
-    );
-    // The options object retains the handler block ("references your commit feedback handler
-    // after you add it"); the in-flight command buffer keeps the options until it is done.
-    unsafe { options.addFeedbackHandler(block2::RcBlock::as_ptr(&block) as _) };
+    )
+}
+
+/// One commit's options, carrying its slot's `handler`. Options are made a commit: an options
+/// object reused for a second commit never calls its handler again (macOS 26: the slot's next wait
+/// never heard its word), so this one allocation a commit stays. The options retain the handler
+/// ("references your commit feedback handler after you add it"), which is built once.
+fn commit_options(
+    handler: &FeedbackHandler,
+) -> objc2::rc::Retained<objc2_metal::MTL4CommitOptions> {
+    let options = objc2_metal::MTL4CommitOptions::new();
+    // SAFETY: a live handler block of the signature `addFeedbackHandler` calls.
+    unsafe { options.addFeedbackHandler(block2::RcBlock::as_ptr(handler) as _) };
     options
 }
 
@@ -3286,7 +3313,8 @@ mod tests {
 
     /// Two failed command buffers in flight each report their own failure, to every wait: the
     /// engine's resolver and the worker both wait on a deferred step, and a wait does not consume
-    /// the error a later wait — or another command buffer's — needs.
+    /// the error a later wait — or another command buffer's — needs. A failure is still reported
+    /// once its slot has committed another command buffer, which ran.
     #[test]
     fn every_wait_on_a_failed_command_buffer_reports_it() {
         use objc2_metal::MTLSharedEvent;
@@ -3295,25 +3323,60 @@ mod tests {
             return;
         };
         let event = pool.device.newSharedEvent().expect("shared event");
-        event.setSignaledValue(2);
-        let failed = |value| {
-            let error = Arc::new(CommitFeedback::default());
-            error.deliver(Delivered::Err(format!("command buffer {value} failed")));
-            InFlight {
-                event: event.clone(),
-                value,
-                _feedback: commit_options(&error),
-                error,
-                kernel_time: Vec::new(),
-            }
+        event.setSignaledValue(4);
+        let in_flight = |record: &Arc<CommitRecord>, value| InFlight {
+            event: event.clone(),
+            value,
+            record: Arc::clone(record),
+            kernel_time: Vec::new(),
         };
-        let (first, second) = (failed(1), failed(2));
+        let committed = |value, word| {
+            let record = CommitRecord::new();
+            record.arm(value);
+            record.deliver(word);
+            record
+        };
+        let failed = |value| Delivered::Err(format!("command buffer {value} failed"));
+        let (first, second) = (committed(1, failed(1)), committed(2, failed(2)));
+        let (first, second) = (in_flight(&first, 1), in_flight(&second, 2));
         for step in [&first, &first, &second, &second] {
             assert!(
                 matches!(step.wait(), Err(ForwardError::ExecutionFailed(_))),
                 "a failed command buffer waited on reports its failure"
             );
         }
+        // The first one's slot runs its next command buffer, which runs to the end.
+        first.record.arm(4);
+        first
+            .record
+            .deliver(Delivered::Ok(crate::interpreter::metal::GpuSpan::default()));
+        let next = in_flight(&first.record, 4);
+        assert!(
+            matches!(first.wait(), Err(ForwardError::ExecutionFailed(_))),
+            "a failed command buffer waited on after its slot ran another reports its failure"
+        );
+        assert!(next.wait().is_ok(), "the slot's next command buffer ran");
+    }
+
+    /// A slot's one feedback handler hears every command buffer committed from it: forwards past
+    /// the ring's depth each hear their own word, each slot's command buffer begun again for them.
+    /// (A commit's options are its own: an options object committed twice calls its handler for
+    /// the first commit only, and this test then never returns.)
+    #[test]
+    fn a_reused_slot_hears_each_of_its_command_buffers() {
+        let Some(pool) = build_multi_bucket_pool(&[1], 1) else {
+            eprintln!("skipping: no Metal device");
+            return;
+        };
+        pool.ensure_mtl4();
+        for _ in 0..7 {
+            let ((), committed) = pool.commit(None, |_enc| Ok(())).expect("commits");
+            committed.in_flight.wait().expect("runs");
+        }
+        // Each wait returned on its own command buffer's word (a wait returns only once the word
+        // on its value arrived), so every slot's handler fired for each of its commits.
+        let mtl4 = pool.mtl4.lock().expect("mtl4 mutex");
+        assert_eq!(mtl4.as_ref().expect("built").signal_counter, 7);
     }
 
     /// A forward's input writes are made on the device, not the host: the staged ones, re-padding

@@ -13,7 +13,7 @@ use objc2_metal::{
 };
 
 use crate::argmax::ARGMAX_DEFAULT_TG_SIZE;
-use crate::mtl4_dispatch::{Buffer, Device, build_arg_table};
+use crate::mtl4_dispatch::{Buffer, Device, StepTable};
 use crate::off_tape::VocabSuffix;
 use crate::residency::Pinned;
 use crate::shader_cache::ComputePipelineState;
@@ -66,13 +66,19 @@ pub struct SuffixDraft<P> {
     /// The matvec of `m` rows at `m - 1`, with its grid and threadgroup.
     qmv: Vec<(P, MTLSize, MTLSize)>,
     argmax: P,
+    /// The matvec's bindings (codes, scales, biases, hidden, logits) and the argmax's (prefix
+    /// logits, picks, batch, suffix logits), bound again for each pass.
+    qmv_table: StepTable<5>,
+    argmax_table: StepTable<4>,
 }
 
 impl<P: Deref<Target = ComputePipelineState>> SuffixDraft<P> {
     /// `qmv`: the matvec of `m` rows at `m - 1`, `suffix.verify_rows` of them, reading `lm_head`'s
     /// codes the way its binding stores them; `argmax`: the argmax across both parts; `logits`:
-    /// room, resident, for `verify_rows` rows of the suffix's logits.
+    /// room, resident, for `verify_rows` rows of the suffix's logits; `device`: what its argument
+    /// tables are made on.
     pub fn new(
+        device: &Device,
         suffix: VocabSuffix,
         lm_head: LmHead,
         qmv: Vec<P>,
@@ -114,6 +120,8 @@ impl<P: Deref<Target = ComputePipelineState>> SuffixDraft<P> {
             logits,
             qmv,
             argmax,
+            qmv_table: StepTable::new(device)?,
+            argmax_table: StepTable::new(device)?,
         })
     }
 
@@ -126,7 +134,6 @@ impl<P: Deref<Target = ComputePipelineState>> SuffixDraft<P> {
     pub fn encode(
         &self,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-        device: &Device,
         pick: PassPick,
     ) -> Result<(), String> {
         let (pso, grid, threads) = (pick.batch.checked_sub(1))
@@ -144,20 +151,18 @@ impl<P: Deref<Target = ComputePipelineState>> SuffixDraft<P> {
                 MTL4VisibilityOptions::Device,
             )
         };
-        let table = |addresses: &[u64]| {
-            let bindings: Vec<(u64, usize)> = addresses.iter().copied().zip(0..).collect();
-            build_arg_table(device, &bindings, addresses[0])
-        };
         let logits = self.logits.gpuAddress();
-        let qmv_table = table(&[self.codes, self.scales, self.biases, pick.hidden, logits]);
+        let qmv_table =
+            (self.qmv_table).bind(&[self.codes, self.scales, self.biases, pick.hidden, logits]);
         fence();
         enc.setComputePipelineState(pso);
-        enc.setArgumentTable(Some(&qmv_table));
+        enc.setArgumentTable(Some(qmv_table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(*grid, *threads);
-        let argmax_table = table(&[pick.prefix_logits, pick.picked, pick.batch_const, logits]);
+        let argmax_table =
+            (self.argmax_table).bind(&[pick.prefix_logits, pick.picked, pick.batch_const, logits]);
         fence();
         enc.setComputePipelineState(&self.argmax);
-        enc.setArgumentTable(Some(&argmax_table));
+        enc.setArgumentTable(Some(argmax_table));
         let one = |width| MTLSize {
             width,
             height: 1,

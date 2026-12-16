@@ -188,6 +188,7 @@ fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
                 biases: part(&biases),
             };
             let draft = SuffixDraft::new(
+                &device,
                 suffix,
                 lm_head,
                 qmv_pipelines.clone(),
@@ -202,9 +203,7 @@ fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
                 batch_const: batch_const.gpuAddress(),
                 batch: m as usize,
             };
-            draft
-                .encode(batch.encoder(), &device, pick)
-                .expect("encode");
+            draft.encode(batch.encoder(), pick).expect("encode");
             batch.commit(true);
             drop(pins);
             let (want, got): (Vec<u32>, Vec<u32>) =

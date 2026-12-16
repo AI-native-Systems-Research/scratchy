@@ -42,6 +42,9 @@ pub struct GpuDevice {
     /// Whether this device's owner reads its logits on the host (a draft model's verify seed), so
     /// the lazy `MetalWorkerPool::for_buckets` keeps the terminal slots shared rather than sparse.
     pub terminal_reads: crate::interpreter::metal::TerminalReads,
+    /// What a K-step chain on this device writes beside its forwards, made by its first chain
+    /// ([`crate::chain_advance::ChainScratch::reserve`]); `None` before one.
+    pub chain: Option<crate::chain_advance::ChainScratch>,
 }
 
 impl GpuDevice {
@@ -58,6 +61,7 @@ impl GpuDevice {
             max_decode_rows: None,
             host: None,
             terminal_reads: Default::default(),
+            chain: None,
         }
     }
 

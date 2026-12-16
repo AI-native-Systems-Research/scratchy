@@ -14,7 +14,13 @@ use crate::stream::MetalStreamError;
 
 pub struct MtpChainKernel {
     pub pipeline: OffTapePipeline,
+    /// Its bindings, bound again for each pass.
+    table: crate::mtl4_dispatch::StepTable<MTP_CHAIN_BINDINGS>,
 }
+
+/// The chain kernel's bindings: the pass's picks and hidden states, the target's tokens, and the
+/// chain buffer's sections, consts and rope rows.
+pub const MTP_CHAIN_BINDINGS: usize = 17;
 
 impl MtpChainKernel {
     /// `None` for a model that is no multi-token-prediction head.
@@ -26,6 +32,8 @@ impl MtpChainKernel {
             .map(|k| {
                 Ok(Self {
                     pipeline: OffTapePipeline::new(device, k)?,
+                    table: crate::mtl4_dispatch::StepTable::new(device)
+                        .map_err(MetalStreamError::ArgumentTable)?,
                 })
             })
             .transpose()
@@ -37,7 +45,7 @@ impl MtpChainKernel {
 pub fn encode_mtp_chain_into_mtl4(
     kernel: &MtpChainKernel,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+    bindings: &[u64; MTP_CHAIN_BINDINGS],
     num_seqs: u32,
 ) {
     use objc2_metal::{
@@ -49,7 +57,7 @@ pub fn encode_mtp_chain_into_mtl4(
         MTL4VisibilityOptions::Device,
     );
     encoder.setComputePipelineState(&kernel.pipeline);
-    encoder.setArgumentTable(Some(arg_table));
+    encoder.setArgumentTable(Some(kernel.table.bind(bindings)));
     let threadgroups = MTLSize {
         width: num_seqs as usize,
         height: 1,

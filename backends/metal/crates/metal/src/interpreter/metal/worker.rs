@@ -1177,7 +1177,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
     /// bucket's `mtl4_steps` onto a caller-provided MTL4 compute
     /// encoder using pre-baked `MTL4ArgumentTable`s. The caller owns
     /// command-buffer lifecycle (`begin`/`endCommandBuffer`),
-    /// residency wiring (`useResidencySet`), commit, and event-based
+    /// residency (its queue's sets), commit, and event-based
     /// wait. Returns an error if MTL4 was not baked for this bucket
     /// (e.g. a kernel exceeds the 31-binding argument-table cap).
     /// The token count it plays is the bucket's proof's: at most its rows.

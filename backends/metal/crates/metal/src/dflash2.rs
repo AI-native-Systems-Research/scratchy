@@ -291,7 +291,7 @@ impl CycleLayout {
 
     /// The acceptance's bindings in a buffer at `base`, the target's tokens (one a sampled row) at
     /// `tokens`.
-    pub fn accept(self, base: u64, tokens: u64) -> [u64; 10] {
+    pub fn accept(self, base: u64, tokens: u64) -> [u64; ACCEPT_BINDINGS] {
         [
             base + self.lanes,
             base + self.drafted,
@@ -308,17 +308,17 @@ impl CycleLayout {
 
     /// The target policy's bindings — its mass, search and draw — over the logits at `logits`,
     /// its tokens at `tokens`.
-    pub fn sampling(self, base: u64, logits: u64, tokens: u64) -> [Vec<u64>; 3] {
+    pub fn sampling(self, base: u64, logits: u64, tokens: u64) -> SamplingBindings {
         let at = |section: u64| base + section;
-        [
-            vec![logits, at(self.lanes), at(self.partial_masses)],
-            vec![
+        SamplingBindings {
+            mass: [logits, at(self.lanes), at(self.partial_masses)],
+            search: [
                 logits,
                 at(self.lanes),
                 at(self.partial_masses),
                 at(self.vocabulary_rows),
             ],
-            vec![
+            draw: [
                 logits,
                 at(self.lanes),
                 at(self.vocabulary_rows),
@@ -329,7 +329,38 @@ impl CycleLayout {
                 at(self.ranges),
                 at(self.arrivals),
             ],
-        ]
+        }
+    }
+}
+
+/// The acceptance kernel's bindings ([`CycleLayout::accept`]).
+pub const ACCEPT_BINDINGS: usize = 10;
+
+/// The target policy's bindings ([`CycleLayout::sampling`]): each stage's, as many as its kernel
+/// binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplingBindings {
+    pub mass: [u64; 3],
+    pub search: [u64; 4],
+    pub draw: [u64; 9],
+}
+
+/// The target policy's argument tables, one a stage ([`TargetSamplingKernels::encode`]).
+#[derive(Clone)]
+pub struct SamplingTables {
+    pub mass: crate::mtl4_dispatch::StepTable<3>,
+    pub search: crate::mtl4_dispatch::StepTable<4>,
+    pub draw: crate::mtl4_dispatch::StepTable<9>,
+}
+
+impl SamplingTables {
+    pub fn new(device: &crate::shader_cache::Device) -> Result<Self, String> {
+        use crate::mtl4_dispatch::StepTable;
+        Ok(Self {
+            mass: StepTable::new(device)?,
+            search: StepTable::new(device)?,
+            draw: StepTable::new(device)?,
+        })
     }
 }
 
@@ -376,14 +407,16 @@ impl DraftAcceptKernel {
             .transpose()
     }
 
-    /// Encode the acceptance of `lanes` lanes onto `encoder` ([`CycleLayout::accept`]).
+    /// Encode the acceptance of `lanes` lanes onto `encoder`, `table` bound to `bindings`
+    /// ([`CycleLayout::accept`]).
     pub fn encode(
         &self,
         encoder: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-        arg_table: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+        table: &crate::mtl4_dispatch::StepTable<ACCEPT_BINDINGS>,
+        bindings: &[u64; ACCEPT_BINDINGS],
         lanes: u32,
     ) {
-        encode_after(&self.pipeline, encoder, arg_table, lanes, 1);
+        encode_after(&self.pipeline, encoder, table.bind(bindings), lanes, 1);
     }
 }
 
@@ -404,15 +437,17 @@ impl TargetSamplingKernels {
             .transpose()
     }
 
-    /// Encode the policy over `rows` verify rows (`lanes · ROWS`) onto `encoder`, one argument
-    /// table a stage ([`CycleLayout::sampling`]); a lane that does not sample returns at once.
+    /// Encode the policy over `rows` verify rows (`lanes · ROWS`) onto `encoder`, each stage's
+    /// table bound to its `bindings` ([`CycleLayout::sampling`]); a lane that does not sample
+    /// returns at once.
     pub fn encode(
         &self,
         encoder: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-        tables: [&objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>; 3],
+        tables: &SamplingTables,
+        bindings: &SamplingBindings,
         rows: u32,
     ) {
-        let [mass, search, draw] = tables;
+        let mass = tables.mass.bind(&bindings.mass);
         encode_after(
             &self.mass,
             encoder,
@@ -420,7 +455,9 @@ impl TargetSamplingKernels {
             rows * TARGET_SAMPLING_SHARDS,
             256,
         );
+        let search = tables.search.bind(&bindings.search);
         encode_after(&self.search, encoder, search, rows, VOCABULARY_THREADS);
+        let draw = tables.draw.bind(&bindings.draw);
         encode_after(
             &self.draw,
             encoder,
