@@ -52,7 +52,7 @@ pub mod fixtures;
 mod frontend_tests;
 mod rows_lowering;
 pub mod shape;
-mod stored;
+pub mod stored;
 pub mod target;
 pub mod to_wavefront;
 mod tp_lowering;

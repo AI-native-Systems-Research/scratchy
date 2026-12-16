@@ -32,12 +32,12 @@ use super::forward::{
     CommitFeedback, Deferral, Delivered, DeviceInputInto, ForwardError, ForwardInputs,
     ForwardReads, InFlight,
 };
-use super::lowered::{LoweredMetalTape, ModelSources};
+use super::lowered::LoweredMetalTape;
 use super::pipelines::SpecializedPipelines;
 use super::runtime::{InputWrite, InputWrites, Padding, RuntimeBindings};
 use super::worker::{
-    ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, GuestArena, HostArena, Hosting, MetalWorker,
-    ResolvedSources, Slot, SparsePlan, TerminalReads, WorkerError,
+    ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BindSources, GuestArena, HostArena, Hosting,
+    MetalWorker, Slot, SourceTable, SparsePlan, TerminalReads, WorkerError,
 };
 use crate::MetalAllocator;
 use crate::tape::constants::TapeVariant;
@@ -340,8 +340,8 @@ impl<W: CanonicalParams> Drop for WorkerGuard<'_, W> {
 /// The pool stays parameterized over `W` for the per-bucket
 /// `LoweredMetalTape` (workers bake dispatchs from these), but it
 /// does *not* hold a back-reference to the loaded `Weights`: it
-/// resolves the tapes' model sources once at construction
-/// ([`ResolvedSources`]) and keeps only their buffers, so it can be
+/// binds the tapes' model sources once at construction
+/// ([`SourceTable`]) and keeps only their buffers, so it can be
 /// stored as a field on the `Weights` struct without an `Arc`-cycle.
 pub struct MetalWorkerPool<W: CanonicalParams> {
     device: Arc<Device>,
@@ -367,8 +367,8 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     /// The KV cap rung the tapes are baked for: the row stride each step's block tables are laid
     /// out at.
     block_table_stride: MaxBlocksPerSeq,
-    /// Every model tensor the tapes bind, resolved once in [`Self::new`].
-    sources: ResolvedSources,
+    /// Every model tensor the tapes bind, bound once before [`Self::new`].
+    sources: SourceTable,
     arena_layout: Arc<ArenaLayout>,
     /// What its workers map as their buckets reach it rather than allocate in full; `None`
     /// allocates every activation in full.
@@ -497,6 +497,8 @@ pub struct MetalRungs {
 /// The rung a pool runs on: its KV cap, which is the row width of every step's block tables, and
 /// the tape each kept bucket runs.
 pub struct PickedRung<'a> {
+    /// The class of the device the pool runs on, whose tapes it picked.
+    pub gen_class: crate::tape::lowered::GenClass,
     pub cap: MaxBlocksPerSeq,
     pub tapes: Vec<(&'a MetalBucketSpec, &'a ClassedTape)>,
     /// The model's arena ranks, which it shares an arena with another model's by.
@@ -677,7 +679,12 @@ pub fn pick_rung(
         buckets = tapes.len(),
         "baked tape rung"
     );
-    Ok(PickedRung { cap, tapes, ranks })
+    Ok(PickedRung {
+        gen_class,
+        cap,
+        tapes,
+        ranks,
+    })
 }
 
 /// Make the pool built into `pool` hold `guest`'s arena too (`ScratchyWeights::metal_host`, typed
@@ -747,7 +754,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: Arc<Device>,
-        weights: &W,
+        // Every model tensor the tapes bind ([`BindSources`]).
+        sources: SourceTable,
         allocator: Arc<MetalAllocator>,
         pipelines: Arc<SpecializedPipelines>,
         // Each bucket's row and the tape it runs, in bucket order: a forward's output slots are
@@ -761,15 +769,11 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         share: ArenaShare,
         ranks: ArenaRanks,
         sparse_plan: Option<SparsePlan>,
-    ) -> Result<Self, WorkerError>
-    where
-        W: ModelSources,
-    {
+    ) -> Result<Self, WorkerError> {
         assert!(max_workers >= 1, "max_workers must be >= 1");
         let bucket_tapes: Arc<[LoweredMetalTape]> = buckets.iter().map(|&(_, tape)| tape).collect();
         let bucket_specs: Arc<[&'static MetalBucketSpec]> =
             buckets.iter().map(|&(spec, _)| spec).collect();
-        let sources = ResolvedSources::resolve(weights, &allocator, &bucket_tapes)?;
 
         // The shared `MetalResidencySet` lives on the allocator now —
         // arena buffers are pinned automatically as `push_arena_locked`
@@ -857,7 +861,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         terminal: TerminalReads,
     ) -> Result<Self, PoolBuildError>
     where
-        W: ModelSources,
+        W: BindSources,
     {
         if share.role() == ArenaRole::Guest && terminal == TerminalReads::Host {
             return Err(PoolBuildError::GuestReadsLogits);
@@ -868,6 +872,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let bucket_arena = rung.bucket_arena(decode_rows);
         let host_slots = rung.host_slots(&share, terminal);
         let ranks = rung.ranks;
+        let sources =
+            (weights.bind_sources(&allocator, rung.gen_class)).map_err(PoolBuildError::Worker)?;
         let picked = rung.tapes;
 
         let cache = SpecializedPipelineCache::new((*device).clone(), &[])
@@ -891,7 +897,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
 
         Self::new(
             device,
-            weights,
+            sources,
             allocator,
             pipelines,
             &buckets,
@@ -2416,7 +2422,7 @@ mod tests {
     use super::*;
     use crate::interpreter::metal::__re::{Buffer, MTLDevice, MTLResourceOptions};
     use crate::interpreter::metal::lowered::{
-        Binding, DispatchShape, KernelId, LoweredCommand, LoweredMetalTape, SourceRef, WeightTensor,
+        Binding, DispatchShape, KernelId, LoweredCommand, LoweredMetalTape, WeightTensor,
     };
     use crate::tape::ids::{LayerId, SourceIx};
     use scratchy_layers::RmsNorm;
@@ -2453,10 +2459,23 @@ mod tests {
     }
 
     // Metal resolves the synthetic RmsNorm command's weight through the one-family source manifest.
-    impl ModelSources for TestWeights {
-        const SOURCES: &'static [&'static str] = &["rmsnorm"];
-        fn source(&self, ix: SourceIx, _layer: LayerId) -> Option<SourceRef<'_>> {
-            (ix == SourceIx(0)).then_some(SourceRef::RmsNorm(&self.rmsnorm_layer))
+    /// The synthetic tapes' one model source, as a model's generated impl binds it: the RmsNorm's
+    /// weight at layer 0, every class alike.
+    impl BindSources for TestWeights {
+        fn bind_sources(
+            &self,
+            allocator: &MetalAllocator,
+            _class: crate::tape::lowered::GenClass,
+        ) -> Result<SourceTable, WorkerError> {
+            let mut table = SourceTable::default();
+            let at = super::super::worker::SourceAt {
+                ix: SourceIx(0),
+                source: "rmsnorm",
+                which: WeightTensor::Weight,
+                layer: LayerId(0),
+            };
+            table.bind(allocator, at, self.rmsnorm_layer.weight)?;
+            Ok(table)
         }
     }
 
@@ -2662,7 +2681,8 @@ mod tests {
 
         let pool = MetalWorkerPool::<TestWeights>::new(
             device,
-            &weights,
+            (weights.bind_sources(&allocator, crate::tape::lowered::GenClass::M1))
+                .expect("sources bind"),
             allocator,
             pipelines,
             &test_buckets(&tapes, |_| true),
@@ -2920,7 +2940,8 @@ mod tests {
         });
         let pool = MetalWorkerPool::<TestWeights>::new(
             device,
-            &weights,
+            (weights.bind_sources(&allocator, crate::tape::lowered::GenClass::M1))
+                .expect("sources bind"),
             allocator,
             pipelines,
             &test_buckets(&tapes, plays_result),
