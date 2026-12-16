@@ -10,7 +10,9 @@
       "bits": 3,
       "group_size": 64
     },
+    "tables": "quantized",
     "embedding": true,
+    "norm_gain": "full",
     "overrides": {
       "self_attn.k_proj": {
         "bits": 4

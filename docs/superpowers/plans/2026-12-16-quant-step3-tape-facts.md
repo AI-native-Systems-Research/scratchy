@@ -135,6 +135,17 @@ exporter's conventions (the tables stored quantized, the tied head, the norm gai
 convention are stated by the scheme (`"embedding"` already is; the gain offset gains a key),
 never inferred from a format.
 
+Done. `QuantizationConfig::packs_codes()` is deleted. A scheme states its exporter's two conventions,
+each absent as an HF checkpoint's:
+- `"tables": "quantized"` (`Tables::Quantized { embedding }`, with `"embedding": true` read
+  beneath it): the gathered tables, the tied head's among them, are stored at the scheme's
+  storages. `held_at` reads it for the tied head, the untied table and the Embed consumer.
+- `"norm_gain": "full"` (`NormGain::Full`): a zero-centered norm's gain is stored whole, so the
+  kernel folds no offset.
+
+Every MLX preset states both keys; the fp8 presets state neither. A sidecar head reads them from
+its target's scheme.
+
 Each slice: macro, subtile and Metal unit tests; root CI clippy; Metal clippy over the three mlx
 scopes and the dense configs; tk-rs clippy; greedy `scr chat` byte-identical to main on SmolLM2-135M,
 granite-3.1-2b, Qwen3.5-0.8B, Llama-3.2-1B-4bit, granite-3.3-2b-4bit, Qwen3.6-35B-A3B-4bit,
