@@ -125,10 +125,7 @@ impl TargetEmitter for Metal {
                     LinearOps as _, EmbeddingOps as _, RmsNormOps as _, LayerNormOps as _,
                     GatedDeltaNetOps as _,
                 };
-                use crate::__gpu::layers_moe::{
-                    FusedMoEOps as _, SharedFusedMoEOps as _, DeepSeekV2MoEOps as _,
-                    GptOssMoEOps as _,
-                };
+                use crate::__gpu::layers_moe::GptOssMoEOps as _;
                 // Pin the RMSNorm gain dtype to the kernel's `T_scale` (the
                 // `_s_<scale>_` arm fixes it from `SCALE_DTYPE`, not the on-disk
                 // dtype). `RmsNorm::load`'s `take_as_dtype` then converts the

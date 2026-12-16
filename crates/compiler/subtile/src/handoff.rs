@@ -129,9 +129,11 @@ pub enum WeightKind {
     AffineLinear,
     LayerNorm,
     Fp8,
-    DeepSeekMoe,
-    DeepSeekMoeFp8,
+    /// A Mixtral-style routed MoE bundle (`RouterBundle::Fused`): its roles at their storages,
+    /// the struct `#[forward]` generates (`__stored`).
     FusedMoe,
+    /// A Qwen-style routed MoE bundle (`RouterBundle::SharedFused`), generated as
+    /// [`Self::FusedMoe`]'s is.
     SharedFusedMoe,
     /// Gemma-4 router bundle (`RouterBundle::Gemma`): its projection, read dense, and its scales,
     /// the struct `#[forward]` generates (`__stored`).
@@ -600,15 +602,13 @@ impl WeightKind {
             | Self::Fp8
             | Self::AffineQuantEmbedding
             | Self::GemmaSwitchGlu
-            | Self::GemmaRouter => {
+            | Self::GemmaRouter
+            | Self::FusedMoe
+            | Self::SharedFusedMoe => {
                 return None;
             }
             Self::LayerNorm => "&crate::__gpu::layers::LayerNorm",
-            Self::DeepSeekMoe => "&crate::__gpu::layers_moe::DeepSeekV2MoELayer",
-            Self::DeepSeekMoeFp8 => "&crate::__gpu::layers_moe::DeepSeekV2Fp8BlockMoELayer",
             Self::GatedDeltaNet => "&crate::__gpu::layers::GatedDeltaNetLayer",
-            Self::FusedMoe => "&crate::__gpu::layers_moe::FusedMoELayer",
-            Self::SharedFusedMoe => "&crate::__gpu::layers_moe::SharedFusedMoELayer",
             Self::GptOssMoe => "&crate::__gpu::layers_moe::GptOssMoELayer",
             // NOTE: no leading `&` — this one is passed by value.
             Self::CosSin => "crate::__gpu::tensor::GpuTensor",

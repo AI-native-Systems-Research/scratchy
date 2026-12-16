@@ -86,9 +86,7 @@ impl ModelNamed {
             | WeightKind::AttnSinks
             | WeightKind::Tensor
             | WeightKind::GptOssMoe
-            | WeightKind::Fp8
-            | WeightKind::DeepSeekMoe
-            | WeightKind::DeepSeekMoeFp8 => None,
+            | WeightKind::Fp8 => None,
         }
     }
 }
@@ -215,11 +213,9 @@ impl SourceManifest {
                     return Ok(quote!(#pat => Some(#r::Stored(&#device)),));
                 }
                 // A bundle binds by its roles, through the struct of each at its storage.
-                K::GemmaSwitchGlu | K::GemmaRouter => {
+                K::GemmaSwitchGlu | K::GemmaRouter | K::FusedMoe | K::SharedFusedMoe => {
                     return Ok(quote!(#pat => Some(#r::Bundle(&#device)),));
                 }
-                K::FusedMoe => quote!(FusedMoe),
-                K::SharedFusedMoe => quote!(SharedFusedMoe),
                 K::GatedDeltaNet => quote!(GatedDeltaNet),
                 // The layered sinks accessor borrows; the SourceRef
                 // carries the `Copy` GpuTensor handle by value (same
@@ -231,7 +227,7 @@ impl SourceManifest {
                     return Ok(quote!(#pat => Some(#r::Tensor(#device)),));
                 }
                 K::GptOssMoe => quote!(GptOssMoe),
-                K::Fp8 | K::DeepSeekMoe | K::DeepSeekMoeFp8 => {
+                K::Fp8 => {
                     let (source, kind) = (f.base.clone(), f.kind.clone());
                     return Err(UnboundKind { source, kind });
                 }

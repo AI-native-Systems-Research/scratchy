@@ -596,11 +596,13 @@ impl RoleLoad {
     }
 }
 
-/// The load of a bundle of `kind`: each of its roles', in the kind's order.
+/// The load of a bundle of `kind`: each of its roles', in the kind's order, into its field
+/// family's type (`__stored::<family>`: its struct, or the enum over its layers' structs).
 #[derive(Clone, Debug)]
 pub struct BundleLoad {
     pub kind: BundleKind,
     pub roles: Vec<RoleLoad>,
+    pub family: Ident,
 }
 
 impl BundleLoad {
@@ -620,19 +622,27 @@ impl BundleLoad {
         })
     }
 
-    /// The MLX-affine rows `(path, bits, group)` of the weights it dequantizes at load.
+    /// The MLX-affine rows `(path, bits, group)` of its weights a checkpoint names whole: each it
+    /// dequantizes at load, and each bank the checkpoint holds pre-stacked (a bank held per expert
+    /// is named per expert).
     pub fn affine_rows(&self) -> Vec<(String, u32, u32)> {
+        let affine = |storage: &Storage| match storage.form() {
+            Ok(crate::quantization::StorageFormat::Mlx(c)) if c.is_affine() => {
+                Some((c.bits(), c.group()))
+            }
+            _ => None,
+        };
         (self.roles.iter())
-            .filter_map(|r| match r {
-                RoleLoad::Dense { path, storage, .. } => match storage.form() {
-                    Ok(crate::quantization::StorageFormat::Mlx(c)) if c.is_affine() => Some((
-                        format!("{path}.{}", storage.codes.suffix),
-                        c.bits(),
-                        c.group(),
-                    )),
-                    _ => None,
-                },
-                _ => None,
+            .filter_map(|r| {
+                let (name, storage) = match r {
+                    RoleLoad::Dense { path, storage, .. } => (path.clone(), storage),
+                    RoleLoad::Bank(b) if matches!(b.layout, BankLayout::Stacked) => {
+                        (format!("{}.{}", b.stem, b.leaf), &b.storage)
+                    }
+                    _ => return None,
+                };
+                let (bits, group) = affine(storage)?;
+                Some((format!("{name}.{}", storage.codes.suffix), bits, group))
             })
             .collect()
     }
@@ -688,7 +698,7 @@ fn blocks_tokens(b: &Blocked, what: &str, storage: &Storage) -> TokenStream {
 }
 
 /// The expression taking a weight `[rows, k]` at `storage` whose tensors sit at `path` (an
-/// expression of a `String`), as the dense weight its op reads.
+/// expression of a `&str`), as the dense weight its op reads.
 fn dense_expr(storage: &Storage, path: TokenStream, [rows, k]: [u32; 2]) -> TokenStream {
     let (rows, k) = (
         Literal::usize_unsuffixed(rows as usize),
@@ -697,12 +707,13 @@ fn dense_expr(storage: &Storage, path: TokenStream, [rows, k]: [u32; 2]) -> Toke
     let (elem, word) = match storage.codes.elem {
         CodesElem::Act => {
             let suffix = &storage.codes.suffix;
-            return quote! {
+            return quote!({
+                let __path: &str = #path;
                 ::scratchy_layers::stored::take_shaped(
-                    gw, &::std::format!("{}.{}", #path, #suffix),
+                    gw, &::std::format!("{__path}.{}", #suffix),
                     ::scratchy_layers::stored::Elem::Act, [#rows, #k],
                 )?
-            };
+            });
         }
         CodesElem::Stated { elem, word } => (elem, word),
     };
@@ -727,7 +738,7 @@ fn dense_expr(storage: &Storage, path: TokenStream, [rows, k]: [u32; 2]) -> Toke
     };
     quote! {
         ::scratchy_layers::stored::take_dequant(
-            gw, &#path,
+            gw, #path,
             ::scratchy_layers::stored::Codes { suffix: #suffix, code: #code, word: #word },
             #scale, #offset, [#rows, #k],
         )?
@@ -735,7 +746,7 @@ fn dense_expr(storage: &Storage, path: TokenStream, [rows, k]: [u32; 2]) -> Toke
 }
 
 /// The expression loading the bundle `load`, evaluating to `anyhow::Result<__stored::_>`. `path`
-/// is the expression of a checkpoint path (a `String`) from its layer's concrete one.
+/// is the expression of a checkpoint path (a `&str`) from its layer's concrete one.
 pub fn bundle_load_expr(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -> TokenStream {
     let name = load.held().ident();
     let lit = |n: u32| Literal::usize_unsuffixed(n as usize);
@@ -760,7 +771,7 @@ pub fn bundle_load_expr(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -
                         let stem = path(&b.stem);
                         quote! {
                             #f: ::scratchy_layers::stored::take_experts::<_, #experts>(
-                                gw, &#stem, #leaf, #elem, [#rows, #w],
+                                gw, #stem, #leaf, #elem, [#rows, #w],
                             )?
                         }
                     }
@@ -768,7 +779,7 @@ pub fn bundle_load_expr(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -
                         let name = path(&format!("{}.{leaf}", b.stem));
                         quote! {
                             #f: ::scratchy_layers::stored::take_bank(
-                                gw, &#name, #elem, [#experts, #rows, #w],
+                                gw, #name, #elem, [#experts, #rows, #w],
                             )?
                         }
                     }
@@ -796,14 +807,15 @@ pub fn bundle_load_expr(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -
             let (name, shape) = (path(at), shape.iter().map(|&d| lit(d)));
             quote! {
                 #field: ::scratchy_layers::stored::take_shaped(
-                    gw, &#name, ::scratchy_layers::stored::Elem::AsStored, [#(#shape),*],
+                    gw, #name, ::scratchy_layers::stored::Elem::AsStored, [#(#shape),*],
                 )?
             }
         }
     });
+    let family = &load.family;
     quote!({
         #(#lets)*
-        ::anyhow::Ok(__stored::#name { #(#fields,)* })
+        ::anyhow::Ok(__stored::#family::from(__stored::#name { #(#fields,)* }))
     })
 }
 
@@ -864,29 +876,78 @@ fn fused_lets(load: &BundleLoad, path: &dyn Fn(&str) -> TokenStream) -> Vec<Toke
             let name = path(&format!("{}.{leaf}", first.stem));
             quote! {
                 let [#(#vars),*] = ::scratchy_layers::stored::take_parts(
-                    gw, &#name, #elem, [#(#extents),*],
+                    gw, #name, #elem, [#(#extents),*],
                 )?;
             }
         })
         .collect()
 }
 
-/// `__stored`: each struct a model's stored fields are held as, once, and each such field's alias
-/// of its struct (`aliases`: the field's marker, what it is held as).
-pub fn module(aliases: &[(Ident, Held)]) -> TokenStream {
-    let structs: std::collections::BTreeMap<String, TokenStream> =
-        aliases.iter().flat_map(|(_, held)| held.defs()).collect();
+/// The `__stored` module: each storage's struct, once, and each stored field family's type — its
+/// one struct, or, for a bundle family whose layers are held apart (an OptiQ map's per-layer
+/// expert widths), the enum over its layers' structs. Either is built `from` a layer's struct.
+pub fn module(families: &[(Ident, Vec<Held>)]) -> TokenStream {
+    let structs: std::collections::BTreeMap<String, TokenStream> = (families.iter())
+        .flat_map(|(_, helds)| helds.iter().flat_map(Held::defs))
+        .collect();
     let structs = structs.values();
-    let aliases = aliases.iter().map(|(alias, held)| {
-        let name = held.ident();
-        quote!(pub type #alias = #name;)
+    let families = families.iter().map(|(family, helds)| match &helds[..] {
+        [one] => {
+            let name = one.ident();
+            quote!(pub type #family = #name;)
+        }
+        layers => layers_enum(family, layers),
     });
     quote! {
         /// The storages the model's quantized weights are held at, a struct each, and each such
         /// field's.
         pub mod __stored {
             #(#structs)*
-            #(#aliases)*
+            #(#families)*
+        }
+    }
+}
+
+/// A bundle family whose layers are held at different structs: the enum of them, each built
+/// `from` its struct, its `Bundle` roles and `RoleExtents` its layer's.
+fn layers_enum(family: &Ident, layers: &[Held]) -> TokenStream {
+    let names: Vec<Ident> = (layers.iter())
+        .map(|held| match held {
+            Held::Bundle(_) => held.ident(),
+            Held::Weight { .. } => panic!("`{family}`: a weight's layers are held as one struct"),
+        })
+        .collect();
+    let role = quote!(::scratchy_tensors::bundle_roles::BundleRole);
+    quote! {
+        #[derive(Clone, Copy)]
+        pub enum #family {
+            #(#names(#names),)*
+        }
+
+        #(
+            impl ::core::convert::From<#names> for #family {
+                fn from(layer: #names) -> Self {
+                    Self::#names(layer)
+                }
+            }
+        )*
+
+        impl ::scratchy_tensors::stored::Bundle for #family {
+            fn role(&self, role: #role) -> Option<&dyn ::scratchy_tensors::stored::Stored> {
+                match self {
+                    #(Self::#names(layer) => ::scratchy_tensors::stored::Bundle::role(layer, role),)*
+                }
+            }
+        }
+
+        impl ::scratchy_tensors::typed::RoleExtents for #family {
+            fn role_extents(&self, role: #role) -> Option<::std::vec::Vec<usize>> {
+                match self {
+                    #(Self::#names(layer) => {
+                        ::scratchy_tensors::typed::RoleExtents::role_extents(layer, role)
+                    })*
+                }
+            }
         }
     }
 }
@@ -944,7 +1005,7 @@ mod tests {
 
     /// A load's expression as text, each checkpoint path `path("<layer 0's>")`.
     fn text(load: &BundleLoad) -> String {
-        bundle_load_expr(load, &|p: &str| quote!(path(#p)))
+        bundle_load_expr(load, &|p: &str| quote!(&path(#p)))
             .to_string()
             .replace(' ', "")
     }
@@ -954,6 +1015,7 @@ mod tests {
         text(&BundleLoad {
             kind: BundleKind::ExpertBank,
             roles: vec![RoleLoad::Bank(bank)],
+            family: format_ident!("Experts"),
         })
     }
 
@@ -1030,6 +1092,7 @@ mod tests {
                     ..gate
                 }),
             ],
+            family: format_ident!("Experts"),
         };
         let text = text(&load);
         assert!(
@@ -1072,6 +1135,7 @@ mod tests {
                     shape: vec![4],
                 },
             ],
+            family: format_ident!("Router"),
         };
         let affine = Storage::instantiate(
             "mlx-affine",
@@ -1101,8 +1165,9 @@ mod tests {
         let text = self::text(&router(Storage::dense()));
         assert!(
             text.contains(
-                "proj:::scratchy_layers::stored::take_shaped(gw,&::std::format!(\"{}.{}\",\
-                 path(\"r.proj\"),\"weight\"),::scratchy_layers::stored::Elem::Act,[4,128],)?"
+                "proj:{let__path:&str=&path(\"r.proj\");::scratchy_layers::stored::take_shaped(gw,\
+                 &::std::format!(\"{__path}.{}\",\"weight\"),::scratchy_layers::stored::Elem::Act,\
+                 [4,128],)?}"
             ),
             "{text}"
         );

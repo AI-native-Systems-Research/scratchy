@@ -725,10 +725,12 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             let qc = quant.expect("MoE widths are read for a quantized model only");
             let at = Some(UnrollIndex(layer.0 as u64));
             let prefix = program.weights.path(WeightId(bank)).join(".");
-            let bits = scratchy_forward_compiler_macro::quantization::affine_moe_expert_bits(
+            let codes = scratchy_forward_compiler_macro::quantization::moe_expert_codes(
                 program, &qc.method, &prefix, at, body,
             );
-            bits.map_or([None; 3], |b| b.projections().map(|w| w.map(affine_bits)))
+            codes.map_or([None; 3], |c| {
+                c.projections().map(|p| p.map(|c| affine_bits(c.bits())))
+            })
         };
         let facts = mc3::MetalStepFacts {
             families: &families,
