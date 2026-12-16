@@ -739,17 +739,15 @@ pub(crate) fn norm_weight_runtime_offset(model: &ModelParams) -> f32 {
         .unwrap_or(0)
         != 0
     {
-        // The standard kernels fold `weight + 1.0`, assuming the
-        // checkpoint stores the gain ZERO-CENTERED (`weight = gain - 1`,
-        // the HF convention). But `mlx_lm.convert` "sanitizes" these
-        // norms by pre-adding 1.0 (storing the full gain `1 + weight`),
-        // so for MLX-affine checkpoints folding another +1.0 double-
-        // counts the offset → gain ≈1.7× too large → garbage. Verified
-        // on `mlx-community/Qwen3.5-0.8B-MLX-4bit` (input_layernorm.weight
-        // is exactly +1.0 vs the official bf16). Use 0.0 there so the
-        // kernel reads the pre-offset gain as-is. (GDN gated norm uses a
+        // The standard kernels fold `weight + 1.0`, assuming the checkpoint stores the gain
+        // ZERO-CENTERED (`weight = gain - 1`, the HF convention). A scheme whose exporter stores
+        // the full gain (`norm_gain: full`: `mlx_lm.convert` "sanitizes" these norms by
+        // pre-adding 1.0, verified on `mlx-community/Qwen3.5-0.8B-MLX-4bit`, whose
+        // `input_layernorm.weight` is exactly +1.0 vs the official bf16) folds nothing: another
+        // +1.0 would double-count the offset (gain ≈1.7× too large). (GDN gated norm uses a
         // separate kernel with no offset and is unaffected either way.)
-        let full_gain = (model.quantization.as_ref()).is_some_and(|qc| qc.packs_codes());
+        let full_gain = (model.quantization.as_ref())
+            .is_some_and(|qc| qc.norm_gain == crate::quantization::NormGain::Full);
         if full_gain { 0.0 } else { 1.0 }
     } else {
         0.0

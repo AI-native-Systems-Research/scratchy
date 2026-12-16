@@ -10,6 +10,8 @@
       "bits": 4,
       "group_size": 128
     },
-    "embedding": true
+    "tables": "quantized",
+    "embedding": true,
+    "norm_gain": "full"
   }
 }

@@ -8,6 +8,8 @@
     "experts": "stacked",
     "default": {
       "storage": "mlx-mxfp4"
-    }
+    },
+    "tables": "quantized",
+    "norm_gain": "full"
   }
 }
