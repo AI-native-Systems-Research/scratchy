@@ -921,19 +921,20 @@ impl ActivationWidth {
 /// init time.
 ///
 /// A model tensor is a [`Binding::Source`]: a family of the model's source
-/// manifest, resolved ONCE at load through the macro-generated
-/// [`ModelSources`] impl. No fn pointers live here, so `Binding` is fully
-/// backend-neutral.
+/// manifest, bound ONCE at load by the model's generated
+/// [`BindSources`](crate::interpreter::metal::BindSources) impl. No fn pointers live here, so
+/// `Binding` is fully backend-neutral.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum Binding {
     /// `MetalWorker.arena[slot]` — the worker's private tile-arena
     /// buffer for this slot, sized by the shared slot colouring.
     ArenaSlot { slot: u32, binding_index: u8 },
     /// A model tensor: `which` tensor of source family `ix` at `layer`. The family is the
-    /// model's source manifest entry (a weight bundle, every layer); the pool resolves each
-    /// distinct `(ix, which, layer)` ONCE at load through the macro-generated [`ModelSources`]
-    /// impl — no locator, no accessor table, no per-dispatch lookup. A rolled loop's later
-    /// iterations advance only `layer` ([`Binding::bump_layer`]).
+    /// model's source manifest entry (a weight bundle, every layer); the model's generated
+    /// [`BindSources`](crate::interpreter::metal::BindSources) impl binds each `(ix, which,
+    /// layer)` its tapes read ONCE at load, reading its field straight — no locator, no
+    /// accessor table, no per-dispatch lookup. A rolled loop's later iterations advance only
+    /// `layer` ([`Binding::bump_layer`]).
     Source {
         ix: SourceIx,
         which: WeightTensor,
@@ -991,138 +992,6 @@ pub enum Binding {
     MoeScratch { binding_index: u8, byte_offset: u32 },
 }
 
-/// A model's weight bundle, as its source manifest names it — what [`ModelSources::source`]
-/// hands back and [`SourceRef::tensor`] picks a [`WeightTensor`] out of.
-#[derive(Clone, Copy)]
-pub enum SourceRef<'w> {
-    RmsNorm(&'w scratchy_layers::RmsNorm),
-    /// Torch-style LayerNorm with bias (vision towers).
-    LayerNorm(&'w scratchy_layers::LayerNorm),
-    /// A linear or an embedding table, held at its storage (dense, or quantized): its tensors
-    /// by role.
-    Stored(&'w dyn scratchy_tensors::stored::Stored),
-    /// A RoPE table's packed cos/sin cache (layer-independent).
-    CosSin(scratchy_tensors::tensor::GpuTensor),
-    /// gpt-oss attention sinks: the per-layer `[num_attention_heads]`
-    /// plain dense sink-logit tensor (the single tensor of its bundle,
-    /// read through [`WeightTensor::Weight`] like [`Self::CosSin`]).
-    AttnSinks(scratchy_tensors::tensor::GpuTensor),
-    /// A bare tensor read verbatim (a DFlash2 drafter's convolution base kernel, selector
-    /// codebook), read through [`WeightTensor::Weight`] like [`Self::CosSin`].
-    Tensor(scratchy_tensors::tensor::GpuTensor),
-    /// A bundle each of whose roles is held at its storage: each role's tensors by stored role.
-    Bundle(&'w dyn scratchy_tensors::stored::Bundle),
-    /// Qwen3.5 Gated-DeltaNet / Nemotron-H Mamba-2 per-layer weights.
-    GatedDeltaNet(&'w scratchy_layers::GatedDeltaNetLayer),
-}
-
-impl SourceRef<'_> {
-    /// Whether the `which` tensor of this bundle is packed codes — what a kernel reads
-    /// as written or offset-8 ([`crate::tape::kernel_constants::CodesLayout`]): a stored weight's
-    /// or bundle role's codes, as its storage states them
-    /// ([`scratchy_tensors::stored::Stored::packed_codes`]).
-    pub fn is_packed_codes(self, which: WeightTensor) -> bool {
-        match self {
-            Self::Stored(s) => which == WeightTensor::Weight && s.packed_codes(),
-            Self::Bundle(b) => matches!(
-                bundle_role(b, which),
-                Some((at, scratchy_tensors::stored::Role::Codes))
-                    if b.role(at).is_some_and(|w| w.packed_codes())
-            ),
-            _ => false,
-        }
-    }
-
-    /// The `which` tensor of this bundle; `None` when the bundle holds no such tensor (a `which`
-    /// of another kind, an absent optional bias or shared expert, a Dense MoE on metal).
-    pub fn tensor(self, which: WeightTensor) -> Option<scratchy_tensors::tensor::GpuTensor> {
-        use WeightTensor as T;
-        use scratchy_tensors::stored::Role;
-        match (self, which) {
-            (Self::RmsNorm(n), T::Weight) => Some(n.weight),
-            (Self::LayerNorm(n), T::Weight) => Some(n.weight),
-            (Self::LayerNorm(n), T::Bias) => n.bias,
-            (Self::CosSin(t), T::Weight) => Some(t),
-            (Self::AttnSinks(t), T::Weight) => Some(t),
-            (Self::Tensor(t), T::Weight) => Some(t),
-            (Self::Stored(s), T::Weight) => s.tensor(Role::Codes),
-            (Self::Stored(s), T::Scale) => s.tensor(Role::Scale),
-            (Self::Stored(s), T::Offset) => s.tensor(Role::Offset),
-            (Self::Stored(s), T::Bias) => s.tensor(Role::Bias),
-            (Self::GatedDeltaNet(g), T::GdnConv1d) => Some(g.conv1d),
-            (Self::GatedDeltaNet(g), T::GdnALog) => Some(g.a_log),
-            (Self::GatedDeltaNet(g), T::GdnDtBias) => Some(g.dt_bias),
-            (Self::GatedDeltaNet(g), T::GdnNorm) => Some(g.norm),
-            (Self::GatedDeltaNet(g), T::GdnConvBias) => g.conv_bias,
-            (Self::GatedDeltaNet(g), T::GdnSkip) => g.d,
-            (Self::Bundle(b), _) => {
-                let (at, role) = bundle_role(b, which)?;
-                b.role(at)?.tensor(role)
-            }
-            _ => None,
-        }
-    }
-}
-
-/// The bundle role and stored role each bundle tensor binding reads of a [`SourceRef::Bundle`]:
-/// the one table of which role's codes, scale and offset each is. A binding several roles answer
-/// (the router: a linear, a corrected router's bare parameter or gpt-oss's; the score bias: a
-/// correction or gpt-oss's router bias) reads the one its bundle holds; no bundle kind holds two.
-const BUNDLE_ROLES: [(
-    WeightTensor,
-    scratchy_tensors::bundle_roles::BundleRole,
-    scratchy_tensors::stored::Role,
-); 20] = {
-    use WeightTensor as T;
-    use scratchy_tensors::bundle_roles::BundleRole as P;
-    use scratchy_tensors::stored::Role as R;
-    [
-        (T::GemmaRouterGate, P::Proj, R::Codes),
-        (T::GemmaPerExpertScale, P::PerExpertScale, R::Codes),
-        (T::GemmaRouterScale, P::Scale, R::Codes),
-        (T::MoeRouterGate, P::Router, R::Codes),
-        (T::MoeRouterGate, P::CorrectedRouter, R::Codes),
-        (T::MoeRouterGate, P::GptOssRouter, R::Codes),
-        (T::MoeRouterBias, P::Correction, R::Codes),
-        (T::MoeRouterBias, P::RouterBias, R::Codes),
-        (T::MoeExpertGateLinearBias, P::GateBias, R::Codes),
-        (T::MoeExpertUpLinearBias, P::UpBias, R::Codes),
-        (T::MoeExpertDownLinearBias, P::DownBias, R::Codes),
-        (T::MoeExpertGateW, P::Gate, R::Codes),
-        (T::MoeExpertGateS, P::Gate, R::Scale),
-        (T::MoeExpertGateB, P::Gate, R::Offset),
-        (T::MoeExpertUpW, P::Up, R::Codes),
-        (T::MoeExpertUpS, P::Up, R::Scale),
-        (T::MoeExpertUpB, P::Up, R::Offset),
-        (T::MoeExpertDownW, P::Down, R::Codes),
-        (T::MoeExpertDownS, P::Down, R::Scale),
-        (T::MoeExpertDownB, P::Down, R::Offset),
-    ]
-};
-
-/// The bundle role and stored role `which` reads of `bundle` ([`BUNDLE_ROLES`]): the row whose
-/// role it holds; `None` for a tensor of no role it holds.
-fn bundle_role(
-    bundle: &dyn scratchy_tensors::stored::Bundle,
-    which: WeightTensor,
-) -> Option<(
-    scratchy_tensors::bundle_roles::BundleRole,
-    scratchy_tensors::stored::Role,
-)> {
-    (BUNDLE_ROLES.iter())
-        .find(|&&(t, at, _)| t == which && bundle.role(at).is_some())
-        .map(|&(_, at, role)| (at, role))
-}
-
-/// A model's tensors by source index — implemented per model by the `#[forward]` macro from
-/// the tapes' source manifest (one arm per family), and read ONCE at load by the pool.
-pub trait ModelSources {
-    /// Each source family's accessor, by index — for error messages only, never a key.
-    const SOURCES: &'static [&'static str];
-    /// Source family `ix` at `layer`; `None` when the manifest has no such family.
-    fn source(&self, ix: SourceIx, layer: LayerId) -> Option<SourceRef<'_>>;
-}
-
 /// Which tensor inside a multi-tensor weight bundle this binding
 /// references. Most bundles have a single weight tensor (`Weight`);
 /// a stored linear holds one per role its storage states (codes, scale,
@@ -1147,7 +1016,8 @@ pub enum WeightTensor {
     Offset,
     // ── MoE bundle tensors ──────────────────────────────────────────
     //
-    // Valid against a routed-experts `SourceRef::Bundle` (its roles: `BUNDLE_ROLES`). Each
+    // Valid against a routed-experts bundle family (its roles: the Metal compiler's
+    // `BUNDLE_ROLES`). Each
     // names a concrete tensor; the worker reads its
     // arena-backed pointer and stamps it onto the encoder.
     /// `[num_experts, hidden_size]` router gate weight, read dense (a quantized checkpoint's
@@ -1201,7 +1071,7 @@ pub enum WeightTensor {
     MoeExpertDownLinearBias,
     // ── Gated-DeltaNet bundle tensors ───────────────────────────────
     //
-    // Valid only against the `SourceRef::GatedDeltaNet` bundle.
+    // Valid only against a Gated-DeltaNet layer family.
     /// Causal depthwise conv1d weight `[conv_dim, 1, kernel]` (on-disk dtype).
     GdnConv1d,
     /// Per-value-head log-decay base `A_log` `[num_v_heads]`.

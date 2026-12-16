@@ -14,6 +14,8 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 use scratchy_target_metal::tape::ids::{BlockSize, MaxBlocksPerSeq, MaxPositions, SourceIx};
+use scratchy_target_metal::tape::kernel_constants::CodesLayout;
+use scratchy_target_metal::tape::lowered::WeightTensor;
 use scratchy_target_metal::tape::lowered::{
     Activation, Binding, CommandTableBuilder, CommandTableParts, GatedCommand, Gemm, GenClass,
     KvAddressing, LoweredCommand, LoweredMetalTape, LoweringError, MetalDtype, PackedKind,
@@ -67,6 +69,117 @@ pub struct CommandPool {
     packed_weights: BTreeMap<u32, BTreeSet<u32>>,
     /// Each weight family any command binds a tensor of, with the DSL weights its rows' ops read.
     sources: SourceReads,
+    /// Every tensor the tapes of each device class bind ([`SourcesBound`]).
+    bound: SourcesBound,
+}
+
+/// Every tensor a model's tapes bind, by the device class whose tapes bind it ([`ClassBound`]).
+/// What the model's generated binder binds, per class.
+#[derive(Default)]
+pub struct SourcesBound(Vec<ClassBound>);
+
+/// Every tensor the tapes of `class` bind, first-seen.
+pub struct ClassBound {
+    pub class: GenClass,
+    pub sources: Vec<SourceBound>,
+}
+
+/// One tensor the tapes of a class bind: `which` tensor of family `ix`.
+pub struct SourceBound {
+    pub ix: SourceIx,
+    pub which: WeightTensor,
+    /// The layers a command binds it at, each with how the commands reading it there read codes,
+    /// each way once, with a command reading it so: one, for packed codes
+    /// ([`SourceBound::codes`]).
+    pub layers: BTreeMap<u32, Vec<(CodesLayout, &'static str)>>,
+}
+
+impl CommandPool {
+    /// Every tensor the tapes of each device class bind.
+    pub fn bound(&self) -> &SourcesBound {
+        &self.bound
+    }
+}
+
+impl SourcesBound {
+    /// Note every tensor `tape`'s commands bind, every loop played out, for `class`.
+    fn note(&mut self, class: GenClass, tape: &LoweredMetalTape) {
+        let at = match self.0.iter().position(|c| c.class == class) {
+            Some(at) => at,
+            None => {
+                self.0.push(ClassBound {
+                    class,
+                    sources: Vec::new(),
+                });
+                self.0.len() - 1
+            }
+        };
+        let bound = &mut self.0[at].sources;
+        for c in tape.commands_expanded() {
+            // A GEMM's kernel reads its weight dense: it names no codes.
+            let (constants, reader) = match c.command {
+                TapeCommand::Dispatch(d) => (d.constants, d.function),
+                TapeCommand::Gemm(_) => (&[][..], "gemm"),
+            };
+            let codes = CodesLayout::of_constants(constants);
+            for b in c.command.bindings() {
+                let Binding::Source {
+                    ix, which, layer, ..
+                } = b
+                else {
+                    continue;
+                };
+                let slot = match bound.iter().position(|s| (s.ix, s.which) == (ix, which)) {
+                    Some(slot) => slot,
+                    None => {
+                        bound.push(SourceBound {
+                            ix,
+                            which,
+                            layers: BTreeMap::new(),
+                        });
+                        bound.len() - 1
+                    }
+                };
+                let read = bound[slot].layers.entry(layer.get()).or_default();
+                if !read.iter().any(|&(l, _)| l == codes) {
+                    read.push((codes, reader));
+                }
+            }
+        }
+    }
+
+    /// The classes, each with the tensors its tapes bind.
+    pub fn classes(&self) -> &[ClassBound] {
+        &self.0
+    }
+}
+
+impl SourceBound {
+    /// Its layers by the one way every command reading its packed codes at a layer reads them
+    /// (layers held at different storages read them differently): two that disagree at one layer
+    /// are a defect of the bake, which stores one tensor one way.
+    pub fn codes(&self, what: &str) -> Result<Vec<(CodesLayout, Vec<u32>)>, BakeDefect> {
+        let mut by: Vec<(CodesLayout, Vec<u32>)> = Vec::new();
+        for (&layer, read) in &self.layers {
+            let codes = match &read[..] {
+                [(one, _)] => *one,
+                many => {
+                    return Err(BakeDefect(format!(
+                        "{what}: its packed codes at layer {layer} are read {}",
+                        (many.iter())
+                            .map(|(l, reader)| format!("{l:?} by `{reader}`"))
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    )));
+                }
+            };
+            match by.iter_mut().find(|(c, _)| *c == codes) {
+                Some((_, layers)) => layers.push(layer),
+                None => by.push((codes, vec![layer])),
+            }
+        }
+        Ok(by)
+    }
 }
 
 /// The DSL weights row `row` of `half`'s op reads through a site of family `ix`.
@@ -1177,6 +1290,9 @@ use scratchy_target_metal::tape::lowering as tl;
 use scratchy_target_metal::tape::step::{MetalStepTape, RotaryTables};
 use scratchy_target_metal::tape::targets::MetalTargetProfile;
 
+/// Every device class a bucket bakes a rung ladder for.
+pub const CLASSES: [GenClass; 4] = [GenClass::M1, GenClass::Mid, GenClass::M5, GenClass::M5Wide];
+
 /// Why a bucket's tape could not bake — a defect; the caller panics with it.
 pub struct BakeDefect(pub String);
 
@@ -1395,7 +1511,6 @@ pub fn bake_bucket_tapes(
     if let Some(wide) = &input.wide_band {
         pool.read_packed(wide.steps, wide.operands)?;
     }
-    let classes = [GenClass::M1, GenClass::Mid, GenClass::M5, GenClass::M5Wide];
     let mut entries: Vec<TokenStream> = Vec::new();
     let mut body_statics: Vec<TokenStream> = Vec::new();
     // Dedupe: identical bodies share ONE hoisted static — every labelled variant would otherwise
@@ -1413,7 +1528,7 @@ pub fn bake_bucket_tapes(
     let defect = |e: LoweringError| BakeDefect(format!("bucket_m={}: {e}", input.bucket_m));
     // Every rung's tapes, lowered in parallel (each lowering is independent); `None` = the rung
     // cannot exist for this bucket.
-    let points: Vec<(GenClass, KvAddressing, MaxBlocksPerSeq)> = (classes.iter())
+    let points: Vec<(GenClass, KvAddressing, MaxBlocksPerSeq)> = (CLASSES.iter())
         .flat_map(|&c| [KvAddressing::Direct, KvAddressing::Chunked].map(|a| (c, a)))
         .flat_map(|(c, a)| input.cap_ladder.iter().map(move |&cap| (c, a, cap)))
         .collect();
@@ -1457,6 +1572,8 @@ pub fn bake_bucket_tapes(
             (GenClass::M5Wide, Some(wide)) => (true, (wide.steps, wide.operands, wide.arena)),
             _ => (false, (input.steps, input.operands, input.arena)),
         };
+        // Every tensor the rung binds, for the generated binder of its class.
+        pool.bound.note(class, &tape);
         // The cap-sized scratch is the variant's; the rest of the tape is the body.
         let roped_k = tape.roped_k_scratch_bytes;
         let body = LoweredMetalTape {
