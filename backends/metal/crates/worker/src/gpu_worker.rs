@@ -2170,7 +2170,7 @@ impl MetalWorker {
                 rows: bytes,
             };
             self.forward_argmax_then(Forward::Target(Some(then)), KvPoolHandle::TARGET, &req, &[])
-            .map_err(|e| ExecutorError::WorkerExecution(format!("prompt logprobs: {e}")))?;
+                .map_err(|e| ExecutorError::WorkerExecution(format!("prompt logprobs: {e}")))?;
             self.read_prompt_logprobs(req_ids, &step)?;
         }
         // The tiles' logits are no step's to sample.
@@ -3549,13 +3549,13 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         // Phase 8 routing: a draft chain runs on the worker's draft
         // device ([`draft_device`]), so target verify and draft chain stay
         // disjoint when there is a draft queue.
-        let head_of = (self.model.as_deref()).filter(|_| self.draft_is_head());
+        let drafter = Drafter::of(self.draft_is_head(), self.model.as_deref())?;
         let device_mut: &mut GpuDevice = match model {
             ModelHandle(1) => draft_device(
                 &mut self.draft_device,
                 self.gpu_device.as_ref(),
                 self.draft_queue.as_ref(),
-                head_of,
+                drafter,
             )?,
             _ => self
                 .gpu_device
@@ -3673,22 +3673,46 @@ impl MetalWorker {
         req: &::scratchy_serving_engine::spec_decode::ForwardArgmaxRequest<'_>,
         hidden_rows: &[u32],
     ) -> Result<Forwarded, ::scratchy_serving_engine::spec_decode::BackendError> {
-        use ::scratchy_serving_engine::spec_decode::{BackendError, KvPoolHandle, ModelHandle};
+        use ::scratchy_serving_engine::spec_decode::{BackendError, KvPoolHandle};
 
-        let (model, then) = match forward {
-            Forward::Target(then) => (ModelHandle::TARGET, then),
-            Forward::Draft => (ModelHandle(1), None),
-        };
-        let model_ref: &dyn scratchy_target_metal::MetalWeights = match forward {
-            Forward::Target(_) => self
-                .model
-                .as_deref()
-                .ok_or_else(|| BackendError::Backend("target model not loaded".into()))?,
-            Forward::Draft => self
-                .draft_model
-                .as_deref()
-                .ok_or_else(|| BackendError::Backend("draft model not loaded".into()))?,
-        };
+        // Whose forward it is decides, in one match, its weights, its argmax kernels and what
+        // follows it — and what only the target's forward reads: the GDN recurrent state of a
+        // hybrid arch (the pool's per-linear-layer conv/ssm buffers, and the per-sequence slot ids
+        // / fresh flags `execute_model` parked in `self.gdn_pending`), the vision-encoder output
+        // `execute_model` staged (driving the baked `Instruction::Embed` splice; taken so it fires
+        // once, on the target prefill) and a step `execute_model` defers (the target forward is
+        // committed without waiting for it). The draft is a separate, text-only, non-GDN model,
+        // never deferred: its arm cannot name them.
+        let (model_ref, argmax_kernels, then, gdn_state_ref, gdn_pending, mm_pending, deferral) =
+            match forward {
+                Forward::Target(then) => {
+                    let gdn_state_ref = self.gdn_state.as_ref();
+                    let gdn_pending = gdn_state_ref.and_then(|_| self.gdn_pending.take());
+                    (
+                        (self.model.as_deref()).ok_or_else(|| {
+                            BackendError::Backend("target model not loaded".into())
+                        })?,
+                        &self.argmax_kernels,
+                        then,
+                        gdn_state_ref,
+                        gdn_pending,
+                        self.mm_pending.take(),
+                        self.deferral.take(),
+                    )
+                }
+                Forward::Draft => (
+                    (self.draft_model.as_deref())
+                        .ok_or_else(|| BackendError::Backend("draft model not loaded".into()))?,
+                    &self.draft_argmax_kernels,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            };
+        let argmax_kernels = (argmax_kernels.as_ref())
+            .ok_or_else(|| BackendError::Backend("argmax_kernels not built".into()))?;
         let kv_cache_ref: &KvCachePool =
             match kv_pool {
                 KvPoolHandle::TARGET => self.kv_cache.as_ref().ok_or_else(|| {
@@ -3700,35 +3724,6 @@ impl MetalWorker {
                 _ => return Err(BackendError::UnknownHandle("KvPoolHandle")),
             };
 
-        // GDN recurrent state for hybrid arches — TARGET model only (the
-        // speculative draft is a separate, non-GDN model). The pool's
-        // per-linear-layer conv/ssm buffers reach the metal runtime
-        // through `ForwardCtx::gdn_state`; the per-sequence slot ids /
-        // fresh flags were built this step in `execute_model` and parked
-        // in `self.gdn_pending` (consumed here). `None` for non-hybrid
-        // arches / the draft → unchanged behavior.
-        let gdn_state_ref = if matches!(model, ModelHandle::TARGET) {
-            self.gdn_state.as_ref()
-        } else {
-            None
-        };
-        let gdn_pending = if gdn_state_ref.is_some() {
-            self.gdn_pending.take()
-        } else {
-            None
-        };
-
-        // Vision-encoder output staged this step in `execute_model`.
-        // TARGET model only (the speculative draft is text-only). Threads
-        // into `ForwardCtx::{mm_embeds, embed_patches}` below to drive the
-        // baked `Instruction::Embed` splice. `.take()` so it fires exactly
-        // once (the upcoming target prefill), not on draft-chain calls.
-        let mm_pending = if matches!(model, ModelHandle::TARGET) {
-            self.mm_pending.take()
-        } else {
-            None
-        };
-
         let device_buf = self
             .gpu_device
             .as_ref()
@@ -3738,13 +3733,6 @@ impl MetalWorker {
         // later `self.gpu_device.as_mut()` borrow) so the argmax and grammar-mask
         // buffers can be pinned without extending `device_buf`'s borrow.
         let residency = device_buf.allocator.residency().clone();
-
-        let argmax_kernels = match model {
-            ModelHandle::TARGET => &self.argmax_kernels,
-            _ => &self.draft_argmax_kernels,
-        }
-        .as_ref()
-        .ok_or_else(|| BackendError::Backend("argmax_kernels not built".into()))?;
 
         // ── 1. Build ForwardCtx + run forward ────────────────────────────
         // Disjoint borrows: `model_ref`/`kv_cache_ref`/`argmax_kernels`
@@ -3761,14 +3749,14 @@ impl MetalWorker {
         //
         // An MTP head's or block drafter's passes follow the target's
         // forward on that same draft device, like any head forward.
-        let head_of = (self.model.as_deref()).filter(|_| self.draft_is_head());
+        let drafter = Drafter::of(self.draft_is_head(), self.model.as_deref())?;
         let (device_mut, head_device): (&mut GpuDevice, Option<&mut GpuDevice>) = match forward {
             Forward::Draft => (
                 draft_device(
                     &mut self.draft_device,
                     self.gpu_device.as_ref(),
                     self.draft_queue.as_ref(),
-                    head_of,
+                    drafter,
                 )?,
                 None,
             ),
@@ -3778,7 +3766,7 @@ impl MetalWorker {
                         &mut self.draft_device,
                         self.gpu_device.as_ref(),
                         self.draft_queue.as_ref(),
-                        head_of,
+                        drafter,
                     )?),
                     Some(Then::ScorePrompt { .. }) | None => None,
                 };
@@ -3789,18 +3777,10 @@ impl MetalWorker {
         };
 
         // The per-step GDN slot ids / fresh flags, read on the host as the step's other inputs.
-        let gdn_inputs = gdn_pending.as_ref().filter(|_| gdn_state_ref.is_some());
-
-        // A step `execute_model` defers: the target forward is committed
-        // without waiting for it.
-        let (mut deferral, device_inputs) = match self.deferral.take() {
-            Some((deferral, inputs)) if matches!(model, ModelHandle::TARGET) => {
-                (Some(deferral), inputs)
-            }
-            taken => {
-                self.deferral = taken;
-                (None, Vec::new())
-            }
+        let gdn_inputs = gdn_pending.as_ref();
+        let (mut deferral, device_inputs) = match deferral {
+            Some((deferral, inputs)) => (Some(deferral), inputs),
+            None => (None, Vec::new()),
         };
         // An MTP head's input hidden rows (host bytes; the forward copies them into its runtime
         // buffer) and the rows of this forward's own final hidden states the caller wants back.
@@ -3891,9 +3871,8 @@ impl MetalWorker {
         let consts_buf = (*argmax.consts).clone();
         // This step's logprobs: the target's, scored in its command buffer — not a prompt-scoring
         // tile's, whose step's tokens were scored by the step itself.
-        let scores_prompt = matches!(then, Some(Then::ScorePrompt { .. }));
-        let logprobs = match model {
-            ModelHandle::TARGET if !scores_prompt => logprobs_pass(
+        let logprobs = match forward {
+            Forward::Target(None | Some(Then::Mtp(_) | Then::Block(_))) => logprobs_pass(
                 self.logprobs_step.as_ref(),
                 self.logprobs_kernels.as_ref(),
                 &mut self.logprobs_buffer,
@@ -3903,8 +3882,8 @@ impl MetalWorker {
             _ => None,
         };
         // A prompt-scoring tile's prompt logprobs: its rows at the prompt tokens after them.
-        let prompt_logprobs = match (model, then) {
-            (ModelHandle::TARGET, Some(Then::ScorePrompt { step, .. })) => prompt_logprobs_pass(
+        let prompt_logprobs = match then {
+            Some(Then::ScorePrompt { step, .. }) => prompt_logprobs_pass(
                 Some(step),
                 self.logprobs_kernels.as_ref(),
                 &mut self.prompt_logprobs_buffer,
@@ -4491,18 +4470,49 @@ impl ChainLayout {
     }
 }
 
+/// What drafts for the target: an MTP head or block drafter, reading the target's hidden states
+/// (its target), or a draft model of its own.
+#[derive(Clone, Copy)]
+enum Drafter<'a> {
+    Head(&'a dyn scratchy_target_metal::MetalWeights),
+    Model,
+}
+
+impl<'a> Drafter<'a> {
+    /// The worker's drafter: a head when its draft reads the target's hidden states
+    /// ([`MetalWorker::draft_is_head`]), of `target`.
+    fn of(
+        is_head: bool,
+        target: Option<&'a dyn scratchy_target_metal::MetalWeights>,
+    ) -> Result<Self, ::scratchy_serving_engine::spec_decode::BackendError> {
+        if !is_head {
+            return Ok(Drafter::Model);
+        }
+        let target = target.ok_or_else(|| {
+            ::scratchy_serving_engine::spec_decode::BackendError::Backend(
+                "target model not loaded".into(),
+            )
+        })?;
+        Ok(Drafter::Head(target))
+    }
+}
+
 /// The device a draft forward runs on, built at the first into `slot` (the worker's): `main`'s
 /// device and allocator, on the draft `queue` when there is one (a draft model runs beside the
-/// target). A head (`head_of`, its target) runs after the target, on its command buffer, so its pool
+/// target). A head ([`Drafter::Head`]) runs after the target, on its command buffer, so its pool
 /// runs in the target's arena, which the target's pool sized to hold it
-/// ([`MetalWorker::metal_head_guest`]): [`host_in`].
+/// ([`MetalWorker::metal_head_guest`]): [`host_in`]. Who reads its logits is a fact of the
+/// drafter, fixed here once: a head's argmax runs on the GPU, on the forward's own command buffer;
+/// a draft model's verify seed is an argmax the host runs over them (the lockstep thread).
 fn draft_device<'d>(
     slot: &'d mut Option<GpuDevice>,
     main: Option<&GpuDevice>,
     queue: Option<
-        &::objc2::rc::Retained<::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTLCommandQueue>>,
+        &::objc2::rc::Retained<
+            ::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTLCommandQueue>,
+        >,
     >,
-    head_of: Option<&dyn scratchy_target_metal::MetalWeights>,
+    drafter: Drafter<'_>,
 ) -> Result<&'d mut GpuDevice, ::scratchy_serving_engine::spec_decode::BackendError> {
     let device = match *slot {
         Some(ref mut device) => device,
@@ -4521,12 +4531,14 @@ fn draft_device<'d>(
                 max_decode_rows: main.max_decode_rows,
                 // A draft model's arena is its own; a head's is its target's, once that is built.
                 host: None,
-                // Its argmax runs on the GPU, on the forward's own command buffer.
-                terminal_reads: TerminalReads::Gpu,
+                terminal_reads: match drafter {
+                    Drafter::Head(_) => TerminalReads::Gpu,
+                    Drafter::Model => TerminalReads::Host,
+                },
             })
         }
     };
-    if let Some(target) = head_of {
+    if let Drafter::Head(target) = drafter {
         host_in(device, target);
     }
     Ok(device)
@@ -8494,10 +8506,21 @@ impl Worker for MetalWorker {
                         k as *const scratchy_target_metal::chain_advance::ChainAdvanceKernel
                             as usize
                     });
-                let main_dev = self.gpu_device.as_ref().expect("init");
-                let mtl_device_clone = main_dev.device.clone();
-                let allocator_clone = main_dev.allocator.clone();
-                let draft_queue_clone = self.draft_queue.as_ref().expect("checked above").clone();
+                // The draft model runs on the worker's one draft device ([`draft_device`]), on
+                // the draft queue, lent to the lockstep thread for the scope: out of its slot
+                // while the target's verify holds `self`, back in it once the thread is joined.
+                // It fails only building a device not yet in the slot: none is lost.
+                let draft_err = |e| ExecutorError::WorkerExecution(format!("draft device: {e}"));
+                let drafter =
+                    Drafter::of(self.draft_is_head(), self.model.as_deref()).map_err(draft_err)?;
+                let mut draft_slot = self.draft_device.take();
+                let lockstep_device = draft_device(
+                    &mut draft_slot,
+                    self.gpu_device.as_ref(),
+                    self.draft_queue.as_ref(),
+                    drafter,
+                )
+                .map_err(draft_err)?;
                 // Snapshot host slices the lockstep thread reads.
                 let lock_input_ids = &input_ids_u32;
                 let lock_positions = &positions_u32;
@@ -8522,29 +8545,9 @@ impl Worker for MetalWorker {
                 let spec9_block_ids_thread = spec9_block_ids.clone();
                 let spec9_block_size_thread = spec9_block_size;
                 let spec9_block_table_stride_thread = lock_block_table_stride;
-                let (v, spec9_seeds_out, spec9_drafts_out): (Vec<u32>, Vec<u32>, Vec<Vec<u32>>) =
-                    std::thread::scope(|s| -> ExecutorResult<_> {
-                        let lockstep_handle =
+                let lockstep = std::thread::scope(|s| -> ExecutorResult<_> {
+                    let lockstep_handle =
                         s.spawn(move || -> Result<(Vec<u32>, Vec<Vec<u32>>), String> {
-                        // Build shadow GpuDevice on draft_queue.
-                        let mut shadow_device = GpuDevice {
-                            device: mtl_device_clone,
-                            queue: draft_queue_clone,
-                            allocator: allocator_clone,
-                            // Draft chain shadow device: draft is a small
-                            // non-GDN model; keep all its buckets (no prune),
-                            // and every bucket row's decode partials.
-                            metal_bucket_max_m: None,
-                            max_decode_rows: None,
-                            // The draft chain runs under spec-decode: chunked addressing.
-                            kv_addressing:
-                                scratchy_target_metal::tape::lowered::KvAddressing::Chunked,
-                            // It runs beside the target: its arena is its own.
-                            host: None,
-                            // Its verify seed is an argmax the host runs over the logits.
-                            terminal_reads:
-                                scratchy_target_metal::interpreter::metal::TerminalReads::Host,
-                        };
                         // Reassemble fat pointer from (data, vtable)
                         // pair, then immutable-borrow.
                         let dm_fat_reassembled: *const dyn scratchy_target_metal::MetalWeights =
@@ -8609,7 +8612,7 @@ impl Worker for MetalWorker {
                         let logits = unsafe {
                             dm.forward_with_metal_followup(
                                 scratchy_target_metal::ForwardCtxHandle::new(&ctx),
-                                scratchy_target_metal::ForwardDeviceHandle::new(&mut shadow_device),
+                                scratchy_target_metal::ForwardDeviceHandle::new(&mut *lockstep_device),
                                 lock_num_tokens as u64,
                                 None,
                             )
@@ -8727,7 +8730,7 @@ impl Worker for MetalWorker {
                             metal_chain_dispatch(
                                 dm,
                                 dkv,
-                                &mut shadow_device,
+                                &mut *lockstep_device,
                                 argmax_kernels_ref,
                                 chain_kernel_ref,
                                 &spec_req,
@@ -8741,52 +8744,55 @@ impl Worker for MetalWorker {
                         Ok((spec_seeds, spec_drafts))
                     });
 
-                        let r = self
-                            .forward_argmax_hidden_blocking(
-                                ModelHandle::TARGET,
-                                KvPoolHandle::TARGET,
-                                &req,
-                                &prompt_hidden_rows,
-                            )
-                            .map(|(argmax, hidden)| {
-                                prompt_hidden = hidden;
-                                argmax
-                            })
-                            .map_err(|e| {
-                                ExecutorError::WorkerExecution(format!("spec verify forward: {e}"))
-                            });
-                        // join propagates any panic the lockstep thread
-                        // raised; treat as worker execution failure. Each side's error keeps its
-                        // own label, and the target's fails the step rather than reading as an
-                        // empty argmax (the scope joins the draft thread on the way out).
-                        let (spec_seeds, spec_drafts) = (lockstep_handle.join())
-                            .expect("lockstep thread panicked")
-                            .map_err(|e| {
-                                ExecutorError::WorkerExecution(format!("draft forward: {e}"))
-                            })?;
-                        let target_argmax = r?;
-                        if !spec_seeds.is_empty() && !target_argmax.is_empty() {
-                            // Probe: compare draft's predicted bonus
-                            // vs target's actual bonus (per req).
-                            // Each request's last sampled row is its last verify row.
-                            let seeds = spec_seeds.iter().take(lock_num_reqs).enumerate();
-                            for (i, &spec_seed) in seeds {
-                                let target_bonus_idx = sampled_rows.last_of(i);
-                                if target_bonus_idx < target_argmax.len() {
-                                    let target_bonus = target_argmax[target_bonus_idx];
-                                    eprintln!(
-                                        "[spec9-probe] req={} spec_seed={} \
+                    let r = self
+                        .forward_argmax_hidden_blocking(
+                            ModelHandle::TARGET,
+                            KvPoolHandle::TARGET,
+                            &req,
+                            &prompt_hidden_rows,
+                        )
+                        .map(|(argmax, hidden)| {
+                            prompt_hidden = hidden;
+                            argmax
+                        })
+                        .map_err(|e| {
+                            ExecutorError::WorkerExecution(format!("spec verify forward: {e}"))
+                        });
+                    // join propagates any panic the lockstep thread
+                    // raised; treat as worker execution failure. Each side's error keeps its
+                    // own label, and the target's fails the step rather than reading as an
+                    // empty argmax (the scope joins the draft thread on the way out).
+                    let (spec_seeds, spec_drafts) = (lockstep_handle.join())
+                        .expect("lockstep thread panicked")
+                        .map_err(|e| {
+                            ExecutorError::WorkerExecution(format!("draft forward: {e}"))
+                        })?;
+                    let target_argmax = r?;
+                    if !spec_seeds.is_empty() && !target_argmax.is_empty() {
+                        // Probe: compare draft's predicted bonus
+                        // vs target's actual bonus (per req).
+                        // Each request's last sampled row is its last verify row.
+                        let seeds = spec_seeds.iter().take(lock_num_reqs).enumerate();
+                        for (i, &spec_seed) in seeds {
+                            let target_bonus_idx = sampled_rows.last_of(i);
+                            if target_bonus_idx < target_argmax.len() {
+                                let target_bonus = target_argmax[target_bonus_idx];
+                                eprintln!(
+                                    "[spec9-probe] req={} spec_seed={} \
                                      target_bonus={} match={}",
-                                        i,
-                                        spec_seed,
-                                        target_bonus,
-                                        spec_seed == target_bonus,
-                                    );
-                                }
+                                    i,
+                                    spec_seed,
+                                    target_bonus,
+                                    spec_seed == target_bonus,
+                                );
                             }
                         }
-                        Ok((target_argmax, spec_seeds, spec_drafts))
-                    })?;
+                    }
+                    Ok((target_argmax, spec_seeds, spec_drafts))
+                });
+                self.draft_device = draft_slot;
+                let (v, spec9_seeds_out, spec9_drafts_out): (Vec<u32>, Vec<u32>, Vec<Vec<u32>>) =
+                    lockstep?;
                 async_lockstep_done = true;
                 spec9_seeds_final = spec9_seeds_out;
                 spec9_drafts_final = spec9_drafts_out;
