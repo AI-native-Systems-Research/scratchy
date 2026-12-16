@@ -42,7 +42,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-MODELS_DIR = Path(__file__).resolve().parents[4] / "models"
+MODELS_DIR = Path(__file__).resolve().parents[5] / "crates" / "models"
 ARCH_DIR = MODELS_DIR / "arch" / "configs"
 DSL_DIR = MODELS_DIR / "arch" / "dsl"
 PRESET_DIR = MODELS_DIR / "quantization" / "presets"
@@ -1716,7 +1716,8 @@ def affine_quantize(w, bits, group_size):
     magnitude is a code exactly (`scale = (max - min) / (2^bits - 1)`
     signed toward it, snapped so the edge rounds to a whole code; `bias`
     is the edge, or 0 when it rounds to code 0), codes clipped to
-    [0, 2^bits - 1]. Scales and biases round to the checkpoint's bf16.
+    [0, 2^bits - 1]. Scales and biases round to the dtype the variant's
+    kernels read them at (`STATE["scale_dtype"]`, `scale_dtype_of`).
     Returns (packed codes, scales, biases, the dequantized weight
     `q · scale + bias` at those stored scales — what the kernels compute
     with, and so what the oracle executes)."""
@@ -1733,29 +1734,44 @@ def affine_quantize(w, bits, group_size):
     scale = torch.where(q0 != 0, edge / q0, scale)
     bias = torch.where(q0 == 0, torch.zeros_like(edge), edge)
     q = torch.clamp(torch.round((g - bias) / scale), 0, n_bins)
-    scales = scale.to(torch.bfloat16)
-    biases = bias.to(torch.bfloat16)
+    scales = scale.to(STATE["scale_dtype"])
+    biases = bias.to(STATE["scale_dtype"])
     w_hat = (q * scales.float() + biases.float()).reshape(shape)
     groups = (*shape[:-1], shape[-1] // group_size)
     return (pack_codes(q.reshape(shape), bits), scales.reshape(groups),
             biases.reshape(groups), w_hat)
 
 
-def per_module_quant(cfg):
-    """The config's MLX per-module affine map — `{disk module: (bits,
-    group_size)}`; empty for a dense or uniformly quantized config."""
-    q = cfg.get("quantization") or cfg.get("quantization_config") or {}
-    return {k: (v.get("bits", q.get("bits")), v.get("group_size", q.get("group_size")))
-            for k, v in q.items() if isinstance(v, dict)}
+def scale_dtype_of(arch, cfg):
+    """The dtype the compiled variant's packed-code kernels read affine scales
+    and biases at (`SCALE_DTYPE`): the config's `scale_dtype`, else its
+    arch.json's, else f16 (config.rs; `layers_quant.rs` refuses any other)."""
+    aj_path = ARCH_DIR / arch / "arch.json"
+    aj = json.loads(aj_path.read_text()) if aj_path.exists() else {}
+    name = cfg.get("scale_dtype") or aj.get("scale_dtype") or "f16"
+    return {"f16": torch.float16, "bf16": torch.bfloat16}[name]
 
 
-def affine_section(cfg):
-    """The config's MLX-affine quantization section, or None (dense, or a
-    non-affine method: those carry a `quant_method`)."""
-    q = cfg.get("quantization_config") or cfg.get("quantization")
-    if not q or "quant_method" in q or "bits" not in q or "group_size" not in q:
+def affine_scheme(cfg):
+    """The config's `scheme` when its default storage is MLX-affine (the
+    scheme reader's `QuantMethod::Mlx`), or None (dense, or another storage)."""
+    s = cfg.get("scheme")
+    if not s or s["default"].get("storage") != "mlx-affine":
         return None
-    return q
+    return s
+
+
+def scheme_entry(entry, default):
+    """`Storage::of_entry`: an `overrides` or `modules` entry's `(bits,
+    group_size)`, each the scheme default's where the entry states none."""
+    return (entry.get("bits", default["bits"]), entry.get("group_size", default["group_size"]))
+
+
+def per_module_quant(cfg):
+    """The scheme's per-module map (`scheme.modules`) — `{disk module: (bits,
+    group_size)}`; empty for a dense or uniformly quantized config."""
+    s = affine_scheme(cfg) or {}
+    return {k: scheme_entry(v, s["default"]) for k, v in (s.get("modules") or {}).items()}
 
 
 def set_leaf(trees, key, layer, value):
@@ -1805,10 +1821,11 @@ def prepare_quantized(arch, cfg, manifest, bounds, trees, carrier_text):
       router without `.scales` as dense.
 
     Which weights, and at what width, mirrors `storage_format_for_weight`:
-    a per-module map is authoritative (a listed module is quantized at its
-    own width, an unlisted one stays dense); a uniform section quantizes
-    every gemm weight and bank at `bits` (a `bits_overrides` suffix wins),
-    and the embedding table iff tied, `quant_embed`, or an override names it.
+    a per-module map (`scheme.modules`) is authoritative (a listed module is
+    quantized at its own width, an unlisted one stays dense); otherwise every
+    gemm weight and bank takes the scheme's default (an `overrides` suffix
+    wins), and the embedding table iff tied, `scheme.embedding`, or an
+    override names it.
 
     A LatentMoE's `fc1_latent_proj` / `fc2_latent_proj` take nn.Linear's
     init, as the bank's experts do: at the generic 0.02 the latent the
@@ -1819,7 +1836,7 @@ def prepare_quantized(arch, cfg, manifest, bounds, trees, carrier_text):
     module silently left dense would be a false parity); a uniform section
     over a bundle kind it does not quantize returns False before touching
     any weight (the checkpoint stays dense and the gate skips the case)."""
-    q = affine_section(cfg)
+    q = affine_scheme(cfg)
     qmap = per_module_quant(cfg)
     aj_path = ARCH_DIR / arch / "arch.json"
     aj = json.loads(aj_path.read_text()) if aj_path.exists() else {}
@@ -1829,7 +1846,8 @@ def prepare_quantized(arch, cfg, manifest, bounds, trees, carrier_text):
     embed_keys = embed_keys_of(carrier_text)
     packed_targets = {t for ts in (manifest.get("__packed_splits__") or {}).values() for t in ts}
     tied = is_tied(arch, cfg)
-    overrides = sorted((q or {}).get("bits_overrides", {}).items())
+    overrides = sorted((sfx, scheme_entry(e, q["default"]))
+                       for sfx, e in ((q or {}).get("overrides") or {}).items())
 
     def node_of(key):
         node = trees
@@ -1841,11 +1859,11 @@ def prepare_quantized(arch, cfg, manifest, bounds, trees, carrier_text):
         """(bits, group_size) the compiled variant reads `module` at, or None."""
         if qmap:
             return qmap.get(module)
-        if embed and not (tied or q.get("quant_embed")
+        if embed and not (tied or q.get("embedding")
                           or any(dsl.endswith(sfx) for sfx, _ in overrides)):
             return None
-        b = next((b for sfx, b in overrides if dsl.endswith(sfx)), q["bits"])
-        return (b, q["group_size"])
+        default = (q["default"]["bits"], q["default"]["group_size"])
+        return next((spec for sfx, spec in overrides if dsl.endswith(sfx)), default)
 
     # The per-head weights `head_matmul` reads: `[heads, k, n_head]` blocks, MLX `MultiLinear`'s
     # `[heads, n_head, k]` on disk, each row packed along K.
@@ -2157,10 +2175,11 @@ def write_checkpoint(out_dir, arch, cfg, manifest, bounds, trees, depth, carrier
         out[key] = tensor.detach().to(torch.float32).contiguous()
 
     def put_affine(stem_, triple):
+        # The scales and biases as `affine_quantize` rounded them: the dtype the kernels read.
         codes, scales, biases = triple
         out[f"{stem_}.weight"] = codes.contiguous()
-        put(f"{stem_}.scales", scales)
-        put(f"{stem_}.biases", biases)
+        out[f"{stem_}.scales"] = scales.detach().contiguous()
+        out[f"{stem_}.biases"] = biases.detach().contiguous()
 
     def is_gated_bank(key):
         return f"{key}[" in bundle_args \
@@ -2361,7 +2380,8 @@ def write_checkpoint(out_dir, arch, cfg, manifest, bounds, trees, depth, carrier
     # the oracle did not run (a false-green guard), so leaving them in
     # would make the gate skip its own case.
     cfg_out = {k: v for k, v in cfg.items()
-               if STATE["oracle_quant"] or k not in ("quantization", "quantization_config")}
+               if STATE["oracle_quant"]
+               or k not in ("scheme", "quantization", "quantization_config")}
     (ckpt_dir / "config.json").write_text(json.dumps(cfg_out, indent=2))
     return ckpt_dir
 
@@ -2571,6 +2591,7 @@ def main():
         n += args.decode_steps
 
     cfg = load_config(arch, stem, preset)
+    STATE["scale_dtype"] = scale_dtype_of(arch, cfg)
     if args.tiny:
         # Derived keys the derivation below recomputes: drop them before
         # shrinking so a shrunk input (e.g. qk_nope_head_dim) doesn't pair
@@ -2909,7 +2930,7 @@ def main():
     # codegen.rs `norm_weight_runtime_offset`: an MLX-affine checkpoint of a zero-centred arch
     # stores its RMSNorm gains sanitized — `mlx_lm.convert` pre-adds the 1.0 — and the compiled
     # variant reads them as stored, so its checkpoint carries the full gain, executed as is.
-    if STATE["norm_gain_offset"] and STATE["oracle_quant"] and affine_section(cfg) is not None:
+    if STATE["norm_gain_offset"] and STATE["oracle_quant"] and affine_scheme(cfg) is not None:
         for key in sorted(rmsnorm_gain_keys(carrier)):
             node = trees
             for part in key.split("."):
