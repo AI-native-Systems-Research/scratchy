@@ -154,10 +154,10 @@ pub trait TargetEmitter: Sync {
         Ok(())
     }
 
-    /// Whether the target lowers the quant preset `preset` (`quant/<preset>`). A preset it does
-    /// not lower is no variant of any model.
-    fn lowers_preset(&self, preset: &str) -> bool {
-        let _ = preset;
+    /// Whether the target lowers a quant preset (`quant/<preset>`) that states `storages`: whether
+    /// its rows compute every one. A preset it does not lower is no variant of any model.
+    fn lowers_preset(&self, storages: &[crate::quantization::Storage]) -> bool {
+        let _ = storages;
         true
     }
 
