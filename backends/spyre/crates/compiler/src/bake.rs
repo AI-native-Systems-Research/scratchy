@@ -4084,7 +4084,6 @@ pub(crate) fn dump_wavefront_mega(
     // so this bake needs no facts of its own.
     // The config params and the typed facts are ONE model — the bridge takes them together.
     let bridge = to_wavefront::BridgeModel {
-        program,
         params: model,
         facts,
     };

@@ -42,7 +42,6 @@ fn target_model_input(
         cx.tp_world_size,
     );
     let bridge_model = &crate::to_wavefront::BridgeModel {
-        program,
         params: cx.model,
         facts: cx.facts,
     };

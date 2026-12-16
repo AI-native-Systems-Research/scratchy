@@ -30,7 +30,6 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
         struct_of,
     } = *cx;
     let bridge_model = BridgeModel {
-        program,
         params: model,
         facts,
     };

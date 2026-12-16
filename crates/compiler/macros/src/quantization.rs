@@ -1263,6 +1263,48 @@ pub fn quantization_of<'m>(
     }
 }
 
+/// ⭐ A WEIGHT'S RESOLVED STORAGE, as the FUF annotates it: its weight form and the facts its
+/// storage states, both resolved at once by [`WeightStorage::of`] from the one resolver
+/// ([`storage_format_for_weight`]). A pass that lowers a weight reads its facts here, with no
+/// program in hand.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeightStorage {
+    form: StorageFormat,
+    scheme: scratchy_tensors::stored::Scheme,
+}
+
+impl WeightStorage {
+    /// A dense weight's: `schemes.json`'s `dense` storage.
+    pub const DENSE: Self = Self {
+        form: StorageFormat::Dense,
+        scheme: scratchy_tensors::stored::Scheme::DENSE,
+    };
+
+    /// Weight `id`'s at its unrolled `index`.
+    pub fn of(
+        program: &Program,
+        fuf: &Fuf,
+        id: WeightId,
+        index: Option<UnrollIndex>,
+        model: &ModelParams,
+    ) -> Self {
+        let form = storage_format_for_weight(program, fuf, id, index, model);
+        let scheme = (storage_for_weight(program, fuf, id, index, model))
+            .map_or(scratchy_tensors::stored::Scheme::DENSE, |s| s.scheme());
+        Self { form, scheme }
+    }
+
+    /// Its weight form.
+    pub const fn form(&self) -> &StorageFormat {
+        &self.form
+    }
+
+    /// The facts its storage states.
+    pub const fn scheme(&self) -> scratchy_tensors::stored::Scheme {
+        self.scheme
+    }
+}
+
 /// The storage weight `id` at `index` is held at: the one its scheme states whose weight form is
 /// [`storage_format_for_weight`]'s answer; `None` for a dense weight.
 pub fn storage_for_weight(
