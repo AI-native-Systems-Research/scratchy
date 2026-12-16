@@ -336,14 +336,23 @@ impl Hosting {
 /// What a host pool shares with its guest ([`ArenaShare::In`]): the slot each guest rank takes, its
 /// scratch by kind; and its int8 KV scratch, which a guest of the same geometry stages through,
 /// and whole int8 KV store — its codes, scales and scratch — which a guest reading the host's KV
-/// binds (an MTP head with none of its own).
-#[derive(Clone, Default)]
+/// binds (an MTP head with none of its own). Built once, when the host's pool is, and shared by
+/// [`Arc`] — never copied: every guest and every step reads the one the host built.
+#[derive(Default)]
 pub struct HostArena {
     pub arena: ByRank<Activation>,
     pub scratch: PerScratch<Option<Activation>>,
     pub kv_scratch: Option<super::runtime::KvScratch>,
     pub int8: Option<super::runtime::Int8KvBuffers>,
 }
+
+// SAFETY: a `HostArena` is never written after its host's pool builds it — every reader holds
+// it by `Arc` and reads the buffer handles it names. Those are `Retained<ProtocolObject<dyn
+// MTLBuffer>>`s, whose retain/release Metal documents thread-safe; objc2 leaves them without the
+// markers only because the protocol traits carry none, as the pool that owns it says
+// (`MetalWorkerPool`'s `Send`/`Sync`).
+unsafe impl Send for HostArena {}
+unsafe impl Sync for HostArena {}
 
 /// How a pool's arena relates to that of a model whose forwards never overlap its own, and follow
 /// them on its command buffer: an MTP head's, its target's.
@@ -356,16 +365,16 @@ pub enum ArenaShare {
     Hosts(GuestArena),
     /// Its arena and scratch are its host's, rank by rank and kind by kind. The host reads none
     /// of them by pointer: neither its hidden states nor its logits.
-    In(Box<HostArena>),
+    In(Arc<HostArena>),
 }
 
 impl ArenaShare {
     /// A pool's share: holding `guest`'s arena (its model's guest, set before the pool is built),
     /// or in `host`'s (its device's host). A model is a host or a guest, never both.
-    pub fn of(guest: Option<&GuestArena>, host: Option<&HostArena>) -> Self {
+    pub fn of(guest: Option<&GuestArena>, host: Option<&Arc<HostArena>>) -> Self {
         match (guest, host) {
             (Some(guest), None) => Self::Hosts(guest.clone()),
-            (None, Some(host)) => Self::In(Box::new(host.clone())),
+            (None, Some(host)) => Self::In(Arc::clone(host)),
             (None, None) => Self::Own,
             (Some(_), Some(_)) => panic!("a pool both holds a guest's arena and runs in a host's"),
         }
@@ -2727,7 +2736,7 @@ mod tests {
             "the host allocates what its hosting prices"
         );
         assert_eq!(lengths, [128 * K, 16 * K, 8 * K, 4 * K]);
-        let hosted = ArenaShare::In(Box::new(host.hosted()));
+        let hosted = ArenaShare::In(Arc::new(host.hosted()));
         let guest_worker =
             build(&guest_layout, &tapes, &hosted, &guest_ranks).expect("the guest builds");
         let at = |w: &MetalWorker<TestWeights>, slot: usize| w.arena[slot].gpuAddress();

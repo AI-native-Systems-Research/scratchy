@@ -145,11 +145,10 @@ pub trait MetalWeights: ScratchyWeights {
     /// before the pool exists — the KV pool's block-table width, the memory budget.
     fn metal_rungs(&self) -> &'static (dyn core::any::Any + Send + Sync);
 
-    /// What the model's resident pool shares with its guest, a
-    /// [`crate::interpreter::metal::HostArena`] typed `Any` (as [`Self::metal_rungs`]): the
-    /// arena slots and scratch a model whose forwards never overlap this one's runs in, which the
-    /// pool was sized to hold. `None` until this model's first forward builds the pool.
-    fn metal_hosted(&self) -> Option<Box<dyn core::any::Any>>;
+    /// What the model's resident pool shares with its guest: the arena slots and scratch a model
+    /// whose forwards never overlap this one's runs in, which the pool was sized to hold — the
+    /// pool's own, shared. `None` until this model's first forward builds the pool.
+    fn metal_hosted(&self) -> Option<std::sync::Arc<crate::interpreter::metal::HostArena>>;
 
     /// Make this model's resident pool hold a guest's arena: `guest` a
     /// [`crate::interpreter::metal::GuestArena`] typed `Any` (as [`Self::metal_rungs`]), what a

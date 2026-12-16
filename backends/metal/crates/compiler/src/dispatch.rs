@@ -165,10 +165,7 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         .map(|a| {
             let variant_ident = a.variant_ident.clone();
             quote! {
-                Weights::#variant_ident(w) => w.metal_pool.get().map(|p| {
-                    ::std::boxed::Box::new(p.hosted())
-                        as ::std::boxed::Box<dyn ::core::any::Any>
-                }),
+                Weights::#variant_ident(w) => w.metal_pool.get().map(|p| p.hosted()),
             }
         })
         .collect();
@@ -406,7 +403,11 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 }
             }
 
-            fn metal_hosted(&self) -> ::core::option::Option<::std::boxed::Box<dyn ::core::any::Any>> {
+            fn metal_hosted(
+                &self,
+            ) -> ::core::option::Option<
+                ::std::sync::Arc<::scratchy_target_metal::interpreter::metal::HostArena>,
+            > {
                 match self {
                     #(#metal_hosted_arms)*
                 }

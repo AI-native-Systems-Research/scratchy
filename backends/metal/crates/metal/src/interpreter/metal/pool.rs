@@ -395,7 +395,7 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     inner: Mutex<PoolInner<W>>,
     cv: Condvar,
     /// What the first worker shares with the pool's guest ([`Self::hosted`]).
-    hosting: HostArena,
+    hosting: Arc<HostArena>,
     /// What the pool is to the arena it runs in ([`Self::role`]).
     role: ArenaRole,
     /// Which diagnostic printouts its forwards make, read once when the pool is built.
@@ -846,16 +846,16 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
                 total_created: 0,
             }),
             cv: Condvar::new(),
-            hosting: HostArena::default(),
+            hosting: Arc::default(),
             role: share.role(),
             diagnostics: PoolDiagnostics::from_env(),
         };
         let first = pool.spawn_worker(&share, &ranks)?;
-        pool.hosting = HostArena {
+        pool.hosting = Arc::new(HostArena {
             kv_scratch: first.runtime.int8.as_ref().map(|t| t.scratch.clone()),
             int8: first.runtime.int8.clone(),
             ..first.worker.hosted()
-        };
+        });
         {
             let mut inner = pool.inner.lock().unwrap();
             inner.total_created = 1;
@@ -1723,9 +1723,10 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
 
     /// What the first worker shares with the pool's guest ([`HostArena`]), out of the pool or not:
     /// the guest builds its pool in it once, and every forward of it follows this pool's — an MTP
-    /// head's even on the command buffer of the target forward that holds the worker.
-    pub fn hosted(&self) -> HostArena {
-        self.hosting.clone()
+    /// head's even on the command buffer of the target forward that holds the worker. Shared, not
+    /// copied: the one the pool built.
+    pub fn hosted(&self) -> Arc<HostArena> {
+        Arc::clone(&self.hosting)
     }
 
     /// What the pool is to the arena it runs in: a guest's host reads none of its slots.
@@ -4301,7 +4302,7 @@ mod tests {
             .sum();
         assert_eq!(allocated, HOST_ARENA.iter().sum::<u64>() + priced);
 
-        let shared = || ArenaShare::In(Box::new(host_pool.hosted()));
+        let shared = || ArenaShare::In(host_pool.hosted());
         let guest_pool = build(guest, shared(), TerminalReads::Gpu).expect("the guest pool builds");
         assert_eq!(guest_pool.role(), ArenaRole::Guest);
         let guest_worker = guest_pool.checkout().expect("a guest worker");

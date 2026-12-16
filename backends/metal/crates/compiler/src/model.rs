@@ -2056,7 +2056,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     // its first forward), a head runs in its target's (its device's).
                     ::scratchy_target_metal::interpreter::metal::ArenaShare::of(
                         wm.metal_guest.get(),
-                        device.host.as_deref(),
+                        device.host.as_ref(),
                     ),
                     // Whether its owner reads the logits on the host (a draft model's seed).
                     device.terminal_reads,
