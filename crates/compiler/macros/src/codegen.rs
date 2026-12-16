@@ -6075,7 +6075,7 @@ mod fingerprint_tests {
             let model = variant_of(arch, stem, "fp8-dynamic-per-channel")
                 .unwrap_or_else(|| panic!("{stem}: the declared fp8 preset was refused"));
             let ast = crate::draft_capture::insert(&dsl_of(arch));
-            let (_, fuf, inferred) = crate::fixtures::inferred_fuf_of_ast(arch, &model, &ast);
+            let (program, fuf, inferred) = crate::fixtures::inferred_fuf_of_ast(arch, &model, &ast);
             let lower = |experts| {
                 let wp = crate::workload::WorkloadPoint {
                     num_tokens: 1,
@@ -6093,6 +6093,7 @@ mod fingerprint_tests {
                     crate::target::KvStore::Dense,
                 );
                 let bridge = crate::to_wavefront::BridgeModel {
+                    program: &program,
                     params: &model,
                     facts: &facts,
                 };

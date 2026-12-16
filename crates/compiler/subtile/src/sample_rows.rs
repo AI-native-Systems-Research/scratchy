@@ -32,13 +32,14 @@
 use std::cmp::Ordering;
 
 use crate::handoff::{Expansion, ExpansionId, LoweredDecode};
-use crate::lower::{ColsDim, GemmWeightKind, InputRef, LoweringInput, OpDesc};
+use crate::lower::{ColsDim, InputRef, LoweringInput, OpDesc, Scheme};
 use crate::subtile_ir::SubOp;
+use scratchy_tensors::stored::Row;
 
 /// A target's sampled rows, as data.
 pub struct SampleRowsFacts {
-    /// The result matmul weights whose rows the target samples.
-    pub weights: &'static [GemmWeightKind],
+    /// The rows of the result matmuls whose rows the target samples.
+    pub weights: &'static [Row],
 }
 
 /// The rows of a canonical's result its caller reads.
@@ -60,7 +61,7 @@ pub enum SampleRowsError {
     Unsampled {
         op: usize,
         name: &'static str,
-        kind: GemmWeightKind,
+        scheme: Scheme,
     },
     /// The result matmul has no activation operand.
     NoActivation { op: usize, name: &'static str },
@@ -76,9 +77,10 @@ impl std::fmt::Display for SampleRowsError {
                 "op {op} ({name}): the multi-row result under its logit tail is no matmul, so \
                  nothing leaves the sampled rows at its front"
             ),
-            Self::Unsampled { op, name, kind } => write!(
+            Self::Unsampled { op, name, scheme } => write!(
                 f,
-                "op {op} ({name}): the target samples no rows of a {kind:?} result matmul, so \
+                "op {op} ({name}): the target samples no rows of a result matmul stored at \
+                 {scheme:?}, so \
                  nothing leaves the sampled rows at its front"
             ),
             Self::NoActivation { op, name } => write!(f, "op {op} ({name}): no activation operand"),
@@ -138,9 +140,13 @@ pub fn expand_sample_rows(
     let SubOp::MatmulTile { weight, .. } = od.op else {
         return Err(SampleRowsError::NotAMatmul { op: r, name });
     };
-    let kind = weight.kind();
-    if !facts.weights.contains(&kind) {
-        return Err(SampleRowsError::Unsampled { op: r, name, kind });
+    let scheme = *weight.scheme();
+    if !facts.weights.iter().any(|row| row.accepts(&scheme)) {
+        return Err(SampleRowsError::Unsampled {
+            op: r,
+            name,
+            scheme,
+        });
     }
     if l.op_expansion[r].is_some() {
         return Err(SampleRowsError::AlreadyExpanded { op: r, name });
@@ -214,7 +220,8 @@ mod tests {
     use super::*;
     use crate::extent::Dims;
     use crate::handoff::SourceBinding;
-    use crate::lower::{AffineInt4, GemmWeight, LoweringInput};
+    use crate::lower::test_schemes::{AFFINE_B4_G64, affine as affine_scheme};
+    use crate::lower::{GemmWeight, LoweringInput};
     use crate::subtile_ir::{GainConvention, SourceShape, ValidatedGraph, lower_region};
     use crate::subtile_tape::lower_dag_to_tape;
     use crate::tape_colouring::{ColourFacts, ColourRule, FoldFacts, OutputAlias, colour_tape};
@@ -222,12 +229,11 @@ mod tests {
     use InputRef::{Ext, Op};
 
     const AFFINE: SampleRowsFacts = SampleRowsFacts {
-        weights: &[GemmWeightKind::Affine],
+        weights: &[AFFINE_B4_G64],
     };
 
     fn affine(k: u32) -> GemmWeight {
-        let affine = AffineInt4::mint(4, 64, k).expect("a 4-bit g64 weight");
-        GemmWeight::Affine { affine }
+        GemmWeight::mint(affine_scheme(4, 64), 512, k).expect("a 4-bit g64 weight")
     }
 
     /// A final norm and the result projection onto a 512-wide vocabulary, `m` rows each: op `i`
@@ -320,11 +326,11 @@ mod tests {
         let cap = SubOp::TanhSoftCap { cap: 30.0 };
         for rows in [ResultRows::Sampled, ResultRows::Every] {
             unchanged(head(1, affine(256)), rows);
-            unchanged(head(1, GemmWeight::Dense), rows);
+            unchanged(head(1, GemmWeight::DENSE), rows);
             unchanged(then(head(1, affine(256)), cap, 1), rows);
         }
         unchanged(head(2, affine(256)), ResultRows::Every);
-        unchanged(head(2, GemmWeight::Dense), ResultRows::Every);
+        unchanged(head(2, GemmWeight::DENSE), ResultRows::Every);
         unchanged(then(head(2, affine(256)), cap, 0), ResultRows::Every);
     }
 
@@ -338,11 +344,11 @@ mod tests {
             Ok(_) => panic!("expected a refusal"),
             Err(e) => e,
         };
-        match refused(head(2, GemmWeight::Dense)) {
+        match refused(head(2, GemmWeight::DENSE)) {
             SampleRowsError::Unsampled {
                 op: 1,
                 name: "MatmulTile",
-                kind: GemmWeightKind::Dense,
+                scheme: Scheme::DENSE,
             } => {}
             other => panic!("expected Unsampled at op 1, got {other:?}"),
         }

@@ -4084,6 +4084,7 @@ pub(crate) fn dump_wavefront_mega(
     // so this bake needs no facts of its own.
     // The config params and the typed facts are ONE model — the bridge takes them together.
     let bridge = to_wavefront::BridgeModel {
+        program,
         params: model,
         facts,
     };
@@ -4144,25 +4145,21 @@ pub(crate) fn dump_wavefront_mega(
         // wired) genuinely has NO superdsc bundle — skip THIS preset (return no bundle). This
         // is NOT the silent-green bug the panic below guards against: DENSE models never hit
         // UnsupportedWeight, so a dense regression still panics; only quant presets are skipped.
-        // The bridge now lowers MLX-affine gemms (for the GPU target's static-tape
-        // path); the superdsc emitter here still has no affine
-        // realization — skip the preset exactly as the bridge's refusal used
-        // to, rather than letting a packed weight flow into a dense-only
-        // emitter.
+        // The bridge lowers every gemm at its weight's scheme; the superdsc emitter here
+        // realizes the schemes a row of spyre's gemm kernels computes alone — skip any
+        // other preset (MLX-affine) rather than letting a packed weight flow into an
+        // emitter with no row for it.
         Ok(l)
-            if l.input.ops.iter().any(|od| {
-                matches!(
-                    od.op,
-                    scratchy_subtile::subtile_ir::SubOp::MatmulTile {
-                        weight: scratchy_subtile::lower::GemmWeight::Affine { .. },
-                        ..
-                    }
-                )
+            if l.input.ops.iter().any(|od| match &od.op {
+                scratchy_subtile::subtile_ir::SubOp::MatmulTile { weight, .. } => {
+                    !scratchy_triton_splice::gemm_runs(weight)
+                }
+                _ => false,
             }) =>
         {
             eprintln!(
-                "[wavefront] {stem}: no superdsc bundle — affine-quantized \
-                 weights have no realization on this path; preset skipped"
+                "[wavefront] {stem}: no superdsc bundle — a gemm weight's scheme has no row \
+                 on this path; preset skipped"
             );
             return;
         }

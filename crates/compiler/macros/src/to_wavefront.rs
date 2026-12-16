@@ -39,8 +39,8 @@ use scratchy_ir::model_facts::ModelFacts;
 use scratchy_subtile::extent::{DimId, Dims, Extent};
 use scratchy_subtile::handoff::{BundleTensor, Expansion, ExpansionId};
 use scratchy_subtile::lower::{
-    AffineInt4, ArchOp, ColsDim, ExpertQuant, ExpertWeight, GemmWeight, InputRef, LoweringInput,
-    OpDesc,
+    ArchOp, BlockLaw, ColsDim, ExpertQuant, ExpertWeight, GemmWeight, InputRef, LoweringInput,
+    OpDesc, Scheme,
 };
 use scratchy_subtile::subtile_ir::{
     AttnMask, DraftConvStage, EwKind, ExpertBody, ExpertBundle, ExpertProj, GainConvention,
@@ -52,7 +52,6 @@ use crate::classified::{ExternKind, OpKind, UnrollIndex};
 use crate::config::ModelParams;
 use crate::dim::{Dim, Shape, canonical_mul};
 use crate::fuf::{Fuf, FufInput, FufNode, TileId};
-use crate::quantization::StorageFormat;
 use crate::shape::Inferred;
 use crate::weight_vocab::{eval_shape_with, gemm_nk_from_fuf};
 
@@ -95,10 +94,17 @@ pub enum BridgeError {
     /// kernel implements a third — rounding it to the nearest would scale every normalized
     /// activation by the wrong constant.
     UnknownGainConvention { tile: TileId, offset: f32 },
-    /// A Gemm's weight carries a quantization `StorageFormat` the SDSC/wavefront lowering does not yet
-    /// emit (MXFP4 is unwired).
-    /// A build-time refusal — NOT a silent mis-lower of a packed weight as dense fp16.
+    /// A Gemm's weight input is not a weight the bridge binds.
     UnsupportedWeight { tile: TileId, detail: &'static str },
+    /// A gemm weight's scheme states a block that does not tile the axis it covers.
+    BlockLaw {
+        tile: TileId,
+        scheme: Scheme,
+        law: BlockLaw,
+    },
+    /// A gemm weight's scheme quantizes the activation with a scale block other than one per
+    /// weight row: the bridge binds a scale operand of one element per row (`[1, n]`) alone.
+    UnboundScale { tile: TileId, scheme: Scheme },
     /// NO KERNEL takes this shape at all — not a gap in the bridge, a gap
     /// in the kernels. Distinct from
     /// [`Self::UnsupportedWeight`] because the two are handled
@@ -173,12 +179,17 @@ impl std::fmt::Display for BridgeError {
                 tile.0
             ),
             Self::UnsupportedWeight { tile, detail } => {
-                write!(
-                    f,
-                    "tile {} gemm weight scheme not lowered: {detail}",
-                    tile.0
-                )
+                write!(f, "tile {} gemm weight: {detail}", tile.0)
             }
+            Self::BlockLaw { tile, scheme, law } => {
+                write!(f, "tile {} gemm weight stored at {scheme:?}: {law}", tile.0)
+            }
+            Self::UnboundScale { tile, scheme } => write!(
+                f,
+                "tile {} gemm weight stored at {scheme:?}: its scale is no one element per weight \
+                 row, the one scale operand the bridge binds",
+                tile.0
+            ),
         }
     }
 }
@@ -228,6 +239,7 @@ impl Producer {
 
 /// Mutable bridge state threaded through the FUF walk.
 struct Builder<'a> {
+    program: &'a crate::classified::Program,
     fuf: &'a Fuf,
     inferred: &'a Inferred,
     model: &'a ModelParams,
@@ -673,37 +685,25 @@ fn head_blocks(
     }
 }
 
-/// The storage scheme of the per-head weight at `node`'s input `idx`, its blocks `k` rows deep:
-/// dense, or MLX-affine with groups that tile `k`.
-fn head_weight(
+/// The weight at `node`'s input `idx`, `n` rows by `k` columns, minted at the scheme its storage
+/// states (`schemes.json`'s `dense` where no scheme quantizes it).
+fn weight_at(
+    bx: &Builder<'_>,
     tile: TileId,
     node: &FufNode,
     idx: usize,
-    k: u32,
+    (n, k): (u32, u32),
 ) -> Result<GemmWeight, BridgeError> {
-    match node.inputs.get(idx) {
-        Some(FufInput::Weight { storage, .. }) => match storage {
-            StorageFormat::Dense => Ok(GemmWeight::Dense),
-            StorageFormat::Mlx(codes) if codes.is_affine() => {
-                AffineInt4::mint(codes.bits(), codes.group(), k)
-                    .map(|affine| GemmWeight::Affine { affine })
-                    .ok_or(BridgeError::UnsupportedWeight {
-                        tile,
-                        detail: "per-head affine weight: bits unsupported, or group_size does not \
-                             tile k",
-                    })
-            }
-            _ => Err(BridgeError::UnsupportedWeight {
-                tile,
-                detail: "per-head weight: only dense and MLX-affine storage are lowered",
-            }),
-        },
-        _ => Err(BridgeError::MalformedOp {
+    let Some(&FufInput::Weight { id, index, .. }) = node.inputs.get(idx) else {
+        return Err(BridgeError::MalformedOp {
             tile,
             op: node.op,
-            detail: "per-head matmul weight is not a weight input",
-        }),
-    }
+            detail: "the matmul's weight input is not a weight",
+        });
+    };
+    let storage = crate::quantization::storage_for_weight(bx.program, bx.fuf, id, index, bx.model);
+    let scheme = storage.map_or(Scheme::DENSE, |s| s.scheme());
+    GemmWeight::mint(scheme, n, k).map_err(|law| BridgeError::BlockLaw { tile, scheme, law })
 }
 
 /// Pull the kv-cache extern's layer index out of an attention /
@@ -840,6 +840,8 @@ impl KvPool {
 /// The one model the bridge lowers: its config params and its typed facts
 /// travel together — they are the same model, and the bake holds both.
 pub struct BridgeModel<'a> {
+    /// The program its weights are stated in: a weight's storage resolves against it.
+    pub program: &'a crate::classified::Program,
     pub params: &'a ModelParams,
     pub facts: &'a ModelFacts,
 }
@@ -864,7 +866,7 @@ pub fn lower_decode_to_wavefront(
 ) -> Result<LoweredDecode, BridgeError> {
     // The config params and the typed facts are ONE model — the bake holds them
     // together, so the bridge takes them together.
-    let (model, facts) = (model.params, model.facts);
+    let (program, model, facts) = (model.program, model.params, model.facts);
     // Unwrap the typed pool to the plain counts once, at the boundary: the
     // context is `valid_len` and the length-mask columns, the rows are the
     // prefix `Source` size. The rest of the bridge keeps using plain `u32`s.
@@ -918,6 +920,7 @@ pub fn lower_decode_to_wavefront(
     let mut dims = Dims::default();
     let tokens = dims.extent(Dim::Bound("num_tokens".into()), m);
     let mut bx = Builder {
+        program,
         fuf,
         model,
         dims,
@@ -1121,71 +1124,39 @@ pub fn lower_decode_to_wavefront(
                 let n_extent = bx.out_cols(tile, 0, "gemm n")?;
                 let act = bx.input_at(tile, 0)?;
                 let w = bx.input_at(tile, 1)?;
-                let _ = k; // k is now derived from in0_cols at lower-time
-                // The weight's quantization scheme is KNOWN here at expansion time (`weight_storage_of`);
-                // map it to the typed `GemmWeight` rather than laundering it through a bool. Dense is the
-                // only scheme the SDSC/wavefront lowering emits today; fp8 needs the weight_scale wired as
-                // a 3rd Gemm input + 1-byte staging (the coupled pass), and MXFP4 is unwired — refuse
-                // at BUILD (guard) rather than mis-lower a packed weight as dense fp16.
-                let weight = match crate::weight_vocab::weight_storage_of(node) {
-                    None | Some(crate::quantization::StorageFormat::Dense) => GemmWeight::Dense,
-                    // fp8 W8A8: the arity-3 branch in `lower_subtile_tape_to_superdsc` does the per-token
-                    // qfp8ch quant + matmulfp8 (fp8×fp8→fp16) + `a_scale·w_scale` dequant. Feed it the
-                    // per-channel `weight_scale` as the 3rd input; the worker loads the 1-byte weight + scale.
-                    Some(crate::quantization::StorageFormat::Fp8 { .. }) => GemmWeight::Fp8Dynamic,
-                    // MLX-affine packed weights — the format every 4-bit MLX checkpoint
-                    // ships. `k` is the activation's column count, checked here against the
-                    // group so a weight whose groups do not tile K cannot be lowered.
-                    Some(crate::quantization::StorageFormat::Mlx(codes)) if codes.is_affine() => {
-                        let affine = AffineInt4::mint(codes.bits(), codes.group(), k).ok_or(
-                            BridgeError::UnsupportedWeight {
-                                tile,
-                                detail: "affine weight: bits unsupported, or group_size does \
-                                         not tile k",
-                            },
-                        )?;
-                        GemmWeight::Affine { affine }
-                    }
+                // The weight at the scheme its storage states. One that quantizes the activation
+                // multiplies its scale in: operand 2, one element per weight row (`[1, n]`), the
+                // weight's own `(id, index)` naming its `WeightScale`.
+                let weight = weight_at(&bx, tile, node, 1, (n, k))?;
+                let scheme = *weight.scheme();
+                let inputs = match scheme.act {
+                    None => vec![act, w],
                     Some(_) => {
-                        return Err(BridgeError::UnsupportedWeight {
-                            tile,
-                            detail: "MXFP4 weight not yet lowered on the SDSC/wavefront path",
-                        });
-                    }
-                };
-                // Dense = arity-2 `[act, W]`. fp8 = arity-3 `[act, W_fp8, w_scale]`: the scale sibling
-                // reuses the weight's `(id, index)` (worker resolves `{prefix}.weight_scale`), shape `[1,n]`.
-                let inputs = match weight {
-                    GemmWeight::Fp8Dynamic => {
-                        let we = match w {
-                            InputRef::Ext(e) => e,
-                            _ => {
-                                return Err(BridgeError::UnsupportedWeight {
-                                    tile,
-                                    detail: "fp8 gemm weight input is not an external Weight source",
-                                });
-                            }
+                        use scratchy_tensors::stored::{Axis, Extent as Side};
+                        let per_row = (scheme.scale)
+                            .is_some_and(|b| b.block == [Side::Count(1), Side::Whole(Axis::K)]);
+                        if !per_row {
+                            return Err(BridgeError::UnboundScale { tile, scheme });
+                        }
+                        let InputRef::Ext(we) = w else {
+                            return Err(BridgeError::UnsupportedWeight {
+                                tile,
+                                detail: "a scaled weight's input is not an external Weight source",
+                            });
                         };
-                        let (wid, widx) = match &bx.bindings[we] {
-                            SourceBinding::Weight { id, index } => (*id, *index),
-                            _ => {
-                                return Err(BridgeError::UnsupportedWeight {
-                                    tile,
-                                    detail: "fp8 gemm weight source is not a Weight binding",
-                                });
-                            }
+                        let SourceBinding::Weight { id, index } = bx.bindings[we] else {
+                            return Err(BridgeError::UnsupportedWeight {
+                                tile,
+                                detail: "a scaled weight's source is not a Weight binding",
+                            });
                         };
                         let ws = bx.push_source(
                             Extent::lit(1),
                             n_extent,
-                            SourceBinding::WeightScale {
-                                id: wid,
-                                index: widx,
-                            },
+                            SourceBinding::WeightScale { id, index },
                         );
                         vec![act, InputRef::Ext(we), InputRef::Ext(ws)]
                     }
-                    _ => vec![act, w],
                 };
                 let idx = bx.push_own(SubOp::MatmulTile { n, weight }, inputs, n_extent.dim());
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
@@ -1925,7 +1896,7 @@ pub fn lower_decode_to_wavefront(
                 let w = bx.input_at(tile, 1)?;
                 let (heads, k) = head_blocks(tile, node, &bx.bounds, bx.inferred)?;
                 let n = bx.out_cols(tile, 0, "head_matmul cols")?;
-                let weight = head_weight(tile, node, 1, k)?;
+                let weight = weight_at(&bx, tile, node, 1, (n.len(), k))?;
                 let op = SubOp::HeadMatmul {
                     heads: scratchy_ir::model_facts::QueryHeads::new(heads),
                     k,

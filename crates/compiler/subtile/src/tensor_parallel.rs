@@ -83,7 +83,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 
 use crate::extent::{Dims, Extent};
 use crate::lower::ColsDim;
-use crate::lower::{GemmWeight, InputRef, LoweringInput, OpDesc};
+use crate::lower::{InputRef, LoweringInput, OpDesc};
 use crate::subtile_ir::{RopeForm, RowScale, SourceShape, SubOp, SubtileIR, TensorShape};
 
 /// ⭐ THE WORLD IS A TYPE — the one `tp/N` the build names ([`TpWorld<N>`]). Every function here
@@ -1165,10 +1165,8 @@ impl<T: World> Weave<'_, T> {
             Some((se, shard))
         };
         let act_padded = matches!(act, InputRef::Op(j) if self.padded[j]);
-        let group_ok = |kk: u32| match weight {
-            GemmWeight::Affine { affine } => kk.is_multiple_of(affine.group().get()),
-            GemmWeight::Dense | GemmWeight::Fp8Dynamic => true,
-        };
+        // A rank's K block is a weight of its own: its blocks must tile it.
+        let group_ok = |kk: u32| weight.scheme().tiles(n, kk).is_ok();
         match act_place {
             // A split reduced axis: each rank contracts its K block — the result is partial.
             Placement::Split(Axis::Cols)
@@ -2717,7 +2715,7 @@ mod tests {
         };
         let dense = |n: u32| SubOp::MatmulTile {
             n,
-            weight: GemmWeight::Dense,
+            weight: crate::lower::GemmWeight::DENSE,
         };
         let view = |heads: u32, cols: u32| SubOp::Reshape {
             rows: RowScale::Times(NonZeroU32::new(heads).unwrap()),
@@ -3384,7 +3382,7 @@ mod tests {
         input.ops.push(OpDesc::literal(
             SubOp::MatmulTile {
                 n: vocab,
-                weight: GemmWeight::Dense,
+                weight: crate::lower::GemmWeight::DENSE,
             },
             1,
             vec![InputRef::Op(norm), InputRef::Ext(table)],
@@ -3805,7 +3803,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: 512,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     1,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],

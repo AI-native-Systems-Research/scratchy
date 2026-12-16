@@ -3502,7 +3502,7 @@ pub(crate) mod tests {
         let (experts, k) = (NumExperts::new(nz(4)), TopK::new(nz(2)));
         let (router, bundle) = (RouterBundle::Fused, ExpertBundle::Fused);
         let op = |op, inputs| OpDesc::literal(op, 1, inputs);
-        let weight = GemmWeight::Dense;
+        let weight = GemmWeight::DENSE;
         let mut ops = vec![];
         for bits in [8, 4] {
             // Each block reads a projection, as a layer's MoE reads its norm.

@@ -35,7 +35,7 @@ pub fn plain_router_ops<F: RopeForm>(ir: &mut SubtileIR<F>) {
             },
             SubOp::RouterLogits { experts, .. } => SubOp::MatmulTile {
                 n: experts.get(),
-                weight: scratchy_subtile::lower::GemmWeight::Dense,
+                weight: scratchy_subtile::lower::GemmWeight::DENSE,
             },
             _ => continue,
         };

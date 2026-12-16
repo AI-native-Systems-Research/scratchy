@@ -263,7 +263,7 @@ fn regenerate_sampler_fixture() {
         ops: vec![OpDesc::literal(
             SubOp::MatmulTile {
                 n: VOCAB,
-                weight: GemmWeight::Dense,
+                weight: GemmWeight::DENSE,
             },
             1,
             vec![InputRef::Ext(0), InputRef::Ext(1)],

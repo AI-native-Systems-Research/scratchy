@@ -768,7 +768,7 @@ mod tests {
     };
 
     fn gemm(n: u32, inputs: Vec<InputRef>) -> OpDesc {
-        let weight = GemmWeight::Dense;
+        let weight = GemmWeight::DENSE;
         OpDesc::literal(SubOp::MatmulTile { n, weight }, 1, inputs)
     }
 
@@ -1113,7 +1113,7 @@ mod tests {
             OpDesc::literal(
                 SubOp::MatmulTile {
                     n: 2 * half,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 m,
                 vec![Ext(0), Ext(1)],

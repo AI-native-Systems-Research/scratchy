@@ -1087,7 +1087,7 @@ fn single_matmul_ir(m: u32, n: u32, k: u32) -> scratchy_subtile::subtile_ir::Sub
         id: SubtileId::from_index(0),
         op: SubOp::MatmulTile {
             n,
-            weight: scratchy_subtile::lower::GemmWeight::Dense,
+            weight: scratchy_subtile::lower::GemmWeight::DENSE,
         },
         inputs: vec![whole(0, &tensors), whole(1, &tensors)],
         output: whole(2, &tensors),

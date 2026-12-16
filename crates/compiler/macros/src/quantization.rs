@@ -271,38 +271,7 @@ fn parse_number(text: &str) -> Option<Number> {
     }
 }
 
-/// A scale's or offset's element: a stated number format, or whatever dtype the checkpoint
-/// stores it in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ScaleElem {
-    Stated(Number),
-    Checkpoint,
-}
-
-/// An operand axis a block names whole: a weight is `[N, K]`, an activation `[M, K]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Axis {
-    M,
-    N,
-    K,
-}
-
-/// One side of a block: a count of rows or columns, or a whole axis.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Extent {
-    Count(u32),
-    Whole(Axis),
-}
-
-/// A code's element.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum CodesElem {
-    /// A number format the storage names, packed into `word`s (the code's own width when it
-    /// fills its word).
-    Stated { elem: Number, word: Number },
-    /// The model's activation dtype: a dense weight, its floats cast to it.
-    Act,
-}
+pub use scratchy_tensors::stored::{Axis, CodesElem, Extent, ScaleElem};
 
 /// A weight's codes: the tensor at `suffix`, each code an `elem`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -685,6 +654,34 @@ impl Storage {
         match self.codes.elem {
             CodesElem::Stated { elem, word } => (elem.bits(), word.bits()),
             CodesElem::Act => (1, 1),
+        }
+    }
+
+    /// What it states about a weight, as facts: its suffixes dropped.
+    pub fn scheme(&self) -> scratchy_tensors::stored::Scheme {
+        use scratchy_tensors::stored as st;
+        let block = |b: &Blocks| match b {
+            Blocks::Absent => None,
+            Blocks::Stored(b) => Some(st::Block {
+                elem: b.elem,
+                block: b.block,
+            }),
+        };
+        st::Scheme {
+            codes: self.codes.elem,
+            scale: block(&self.scale),
+            offset: block(&self.offset),
+            act: match &self.act {
+                Act::Unquantized => None,
+                Act::Quantized { elem, block, scale } => Some(st::ActQuant {
+                    elem: *elem,
+                    block: *block,
+                    scale: match scale {
+                        ActScale::Computed => st::ActScale::Computed,
+                        ActScale::Stored(_) => st::ActScale::Stored,
+                    },
+                }),
+            },
         }
     }
 

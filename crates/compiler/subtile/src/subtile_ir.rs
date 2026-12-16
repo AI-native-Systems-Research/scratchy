@@ -1017,7 +1017,11 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             SubOp::MatmulTile { n, weight } => {
                 std::mem::discriminant(self).hash(h);
                 n.hash(h);
-                std::mem::discriminant(weight).hash(h);
+                // The scheme's tensors, their numbers and blocks masked.
+                let scheme = weight.scheme();
+                let dense = matches!(scheme.codes, scratchy_tensors::stored::CodesElem::Act);
+                (dense, scheme.scale.is_some(), scheme.offset.is_some()).hash(h);
+                scheme.act.is_some().hash(h);
             }
             SubOp::ExpertMatmul {
                 proj,
@@ -1043,14 +1047,7 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             // The weight's storage scheme IS part of the class: a 4-bit and an
             // 8-bit affine matmul are different programs. Without this, OptiQ's
             // mixed-precision layers all hash alike and re-roll onto one body.
-            SubOp::MatmulTile { n, weight } => {
-                n.hash(h);
-                std::mem::discriminant(weight).hash(h);
-                if let crate::lower::GemmWeight::Affine { affine } = weight {
-                    affine.bits().get().hash(h);
-                    affine.group().get().hash(h);
-                }
-            }
+            SubOp::MatmulTile { n, weight } => (n, weight).hash(h),
             // No attributes: the discriminant is the whole class.
             SubOp::SumReduce { .. }
             | SubOp::SiluMul
@@ -1102,12 +1099,7 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
                 n,
                 weight,
             } => {
-                (heads.get(), k, n).hash(h);
-                std::mem::discriminant(weight).hash(h);
-                if let crate::lower::GemmWeight::Affine { affine } = weight {
-                    affine.bits().get().hash(h);
-                    affine.group().get().hash(h);
-                }
+                (heads.get(), k, n, weight).hash(h);
             }
             SubOp::RouterNorm { eps, router } => (eps.to_bits(), router).hash(h),
             SubOp::RouterLogits { experts, router } => (experts, router).hash(h),
@@ -2191,22 +2183,14 @@ impl<F: RopeForm> SubtileIR<F> {
         F::TAG
     }
 
-    /// Every fp8 weight payload the graph's matmuls read: input 1 of each fp8 W8A8
-    /// `MatmulTile` (`[act, weight_fp8, weight_scale]`). The one statement every reader (the
-    /// placement's 1-byte footprint, the re-tile descriptor, the folds that must not rescale a
+    /// Every quantized weight payload the graph's matmuls read: input 1 of each `MatmulTile` whose
+    /// activation is quantized (`[act, weight codes, weight scale]`). The one statement every
+    /// reader (the placement's footprint, the re-tile descriptor, the folds that must not rescale a
     /// quantized payload) takes.
-    pub fn fp8_weight_payloads(&self) -> std::collections::BTreeSet<TensorId> {
+    pub fn quantized_payloads(&self) -> std::collections::BTreeSet<TensorId> {
         self.nodes
             .iter()
-            .filter(|n| {
-                matches!(
-                    n.op,
-                    SubOp::MatmulTile {
-                        weight: crate::lower::GemmWeight::Fp8Dynamic,
-                        ..
-                    }
-                )
-            })
+            .filter(|n| matches!(n.op, SubOp::MatmulTile { weight, .. } if weight.scheme().act.is_some()))
             .map(|n| n.inputs[1].tensor)
             .collect()
     }
@@ -5078,10 +5062,11 @@ pub fn lower_region(
                     },
                 },
             ];
-            if matches!(weight, crate::lower::GemmWeight::Fp8Dynamic) {
-                // fp8 W8A8: carry the PER-CHANNEL weight_scale (desc.inputs[2], shape [N,1]) as the
-                // MatmulTile's THIRD input, so `lower_matmul_node` sees arity-3 == fp8 and dequants via
-                // `Fp8W8A8Dequant` (w_scale[n]). Dense matmul stays arity-2 [act, W] (byte-identical).
+            if weight.scheme().act.is_some() {
+                // A quantized activation (W8A8): carry the weight's scale (desc.inputs[2]) as the
+                // MatmulTile's THIRD input, applied after the quantized product (`a_scale ·
+                // w_scale`). Every other matmul stays arity-2 [act, W]: a weight-only scheme's
+                // scales resolve from its weight source by role.
                 let (ws_t, ws_r, ws_c) = resolve(desc.inputs[2], &op_tensor, &op_cols, &tensors);
                 mm_inputs.push(TensorRegion {
                     tensor: ws_t,
@@ -5697,7 +5682,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: 128,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     1,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -5832,7 +5817,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     m,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -5875,7 +5860,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     m,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -5883,7 +5868,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     m,
                     vec![InputRef::Ext(0), InputRef::Ext(2)],
@@ -6016,7 +6001,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: qdim,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     m,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -6315,7 +6300,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: 2048,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     4,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -6380,7 +6365,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: 2048,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     12,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -6439,7 +6424,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: FIXTURE_VOCAB,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     width,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -7217,7 +7202,7 @@ mod tests {
                 ops: vec![OpDesc::literal(
                     SubOp::MatmulTile {
                         n: 5,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     1,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -7270,7 +7255,7 @@ mod sample_rows_tests {
             ops: vec![OpDesc::literal(
                 SubOp::MatmulTile {
                     n: 5,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 m,
                 vec![InputRef::Ext(0), InputRef::Ext(1)],
