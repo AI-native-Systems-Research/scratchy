@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The MXFP4 expert kernels (`scratchy_tensors::CodesFormat::Mxfp4`: E2M1 codes two a byte, the
+//! The MXFP4 expert kernels (`scratchy_target_metal::tape::codes::CodesFormat::Mxfp4`: E2M1 codes two a byte, the
 //! even input in the low nibble, one E8M0 exponent byte a group of 32 inputs, no bias) compute
 //! each chosen expert's rows as MLX dequantizes them — `2^(e - 127) · e2m1(q)` (`fp_quantized.h`)
 //! — in the decode gather matvec (both its whole-block and its tail bodies) and the grouped
