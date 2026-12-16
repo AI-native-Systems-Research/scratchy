@@ -26,7 +26,7 @@ pub fn load_layered_rms_norm(
     root: &str,
     suffix: &str,
     eps: f32,
-) -> Result<Vec<RmsNorm>> {
+) -> Result<Vec<RmsNorm<crate::MetalHome>>> {
     (0..n_layers)
         .map(|layer| RmsNorm::load(gw, &layer_weight_path_with_root(root, layer, suffix), eps))
         .collect()
@@ -43,7 +43,7 @@ pub fn load_layered_rms_norm_vision(
     root: &str,
     suffix: &str,
     eps: f32,
-) -> Result<Vec<RmsNorm>> {
+) -> Result<Vec<RmsNorm<crate::MetalHome>>> {
     (0..n_layers)
         .map(|layer| RmsNorm::load(gw, &vision_block_weight_path(root, layer, suffix), eps))
         .collect()

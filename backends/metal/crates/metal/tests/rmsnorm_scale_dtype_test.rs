@@ -50,11 +50,11 @@ fn load_gain(
     path: &std::path::Path,
     gpu: &scratchy_target_metal::MetalDevice,
     pin: ScaleDtype,
-) -> (GpuWeights, RmsNorm) {
+) -> (GpuWeights, RmsNorm<scratchy_target_metal::MetalHome>) {
     let alloc = MetalAllocator::new(gpu.device.clone());
     let mut gw = GpuWeights::from_single_file(path, alloc).expect("load fixture");
     gw.set_rmsnorm_scale_dtype(pin);
-    let gain = <RmsNorm as RmsNormOps>::load(&mut gw, "model.norm", 1e-5).expect("rmsnorm load");
+    let gain = <RmsNorm<_> as RmsNormOps>::load(&mut gw, "model.norm", 1e-5).expect("rmsnorm load");
     (gw, gain)
 }
 

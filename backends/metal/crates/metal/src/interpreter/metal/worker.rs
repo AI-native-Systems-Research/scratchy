@@ -42,6 +42,7 @@ use scratchy_core_common::forward_telemetry::{
     ForwardRecord, ForwardTelemetry, KernelKind, TapeEntry,
 };
 use scratchy_ir::CanonicalParams;
+use scratchy_tensors::GpuTensor;
 use std::collections::HashMap;
 
 /// Byte size of each arena slot, by slot: the shared slot colouring's per-colour shape × dtype at
@@ -609,8 +610,6 @@ pub enum SourceMiss {
     /// The optional tensor of a hand-written layer (a LayerNorm's bias, a Gated-DeltaNet
     /// layer's convolution bias or skip) is absent.
     NoTensor,
-    /// The tensor lives in no arena of the pool's allocator.
-    NotResident,
     /// A bake met a binding its pool did not bind.
     NotResolved,
 }
@@ -1785,17 +1784,10 @@ impl SourceAt {
 }
 
 impl SourceTable {
-    /// Bind `tensor` as `at`: the buffer holding it.
-    pub fn bind(
-        &mut self,
-        allocator: &MetalAllocator,
-        at: SourceAt,
-        tensor: scratchy_tensors::tensor::GpuTensor,
-    ) -> Result<(), WorkerError> {
-        let held = allocator.buffer_for(tensor.raw_ptr());
-        let held = held.ok_or(at.miss(SourceMiss::NotResident))?;
-        self.0.insert((at.ix, at.which, at.layer), held);
-        Ok(())
+    /// Bind `tensor` as `at`: the buffer its allocator placed it in.
+    pub fn bind(&mut self, at: SourceAt, tensor: GpuTensor<crate::MetalHome>) {
+        self.0
+            .insert((at.ix, at.which, at.layer), tensor.home().binding());
     }
 
     /// Bind the MLX-affine packed codes `tensor` as `at`, stored as every command of the model's
@@ -1804,11 +1796,11 @@ impl SourceTable {
         &mut self,
         allocator: &MetalAllocator,
         at: SourceAt,
-        tensor: scratchy_tensors::tensor::GpuTensor,
+        tensor: GpuTensor<crate::MetalHome>,
         codes: crate::tape::kernel_constants::CodesLayout,
     ) -> Result<(), WorkerError> {
         let held = allocator
-            .bind_codes(tensor.raw_ptr(), tensor.size_bytes(), codes)
+            .bind_codes(tensor, codes)
             .inspect_err(|e| {
                 tracing::error!(
                     "binding {} {:?} of layer {} as {codes:?}: {e}",
@@ -2362,8 +2354,8 @@ mod tests {
     /// tensors its test binder (`sources`) binds. Plays the
     /// role of the per-canonical `Weights` struct the macro emits.
     struct TestWeights {
-        rmsnorm_layer: RmsNorm,
-        linear_weight: GpuTensor,
+        rmsnorm_layer: RmsNorm<crate::MetalHome>,
+        linear_weight: GpuTensor<crate::MetalHome>,
     }
     impl CanonicalParams for TestWeights {
         const FACTS: scratchy_ir::model_facts::ModelFacts = crate::tape::facts::llama_like(
@@ -2388,7 +2380,7 @@ mod tests {
 
     /// `tapes`' model sources, bound as a model's generated `BindSources` impl binds them: each
     /// tensor a tape reads, at each layer it reads it.
-    fn sources(w: &TestWeights, a: &MetalAllocator, tapes: &[LoweredMetalTape]) -> SourceTable {
+    fn sources(w: &TestWeights, tapes: &[LoweredMetalTape]) -> SourceTable {
         let mut table = SourceTable::default();
         for c in tapes.iter().flat_map(LoweredMetalTape::commands_expanded) {
             for b in c.command.bindings() {
@@ -2409,15 +2401,14 @@ mod tests {
                     which,
                     layer,
                 };
-                table.bind(a, at, tensor).expect("sources bind");
+                table.bind(at, tensor);
             }
         }
         table
     }
 
     /// Build a `TestWeights` + the `MetalAllocator` that owns its
-    /// MTLBuffer arenas. The allocator maps each resolved source's
-    /// tensor back to its `(MTLBuffer, offset)`.
+    /// MTLBuffer arenas, which each of its tensors is placed in.
     ///
     /// Allocations are zero-filled — sufficient for verifying the
     /// recording flow. Numerical correctness lives in `pipelines.rs`'s
@@ -2431,26 +2422,26 @@ mod tests {
 
         // RmsNorm weight: [Q_SIZE] f16 = 4 KB.
         let rmsnorm_bytes = vec![0u8; TestWeights::Q_SIZE * 2];
-        let rmsnorm_ptr = unsafe {
+        let rmsnorm_placed = unsafe {
             allocator
                 .alloc_and_copy_host(rmsnorm_bytes.as_ptr(), rmsnorm_bytes.len())
                 .expect("rmsnorm tensor")
         };
         let rmsnorm_tensor =
-            unsafe { GpuTensor::new(rmsnorm_ptr, &[TestWeights::Q_SIZE], DType::F16) };
+            unsafe { GpuTensor::placed(rmsnorm_placed, &[TestWeights::Q_SIZE], DType::F16) };
 
         // Linear weight: [Q_SIZE, Q_SIZE] f16 = ~8 MB. Sized to
         // the largest TinyLlama-class projection so the dense-GEMM dim
         // checks pass.
         let linear_bytes = vec![0u8; TestWeights::Q_SIZE * TestWeights::Q_SIZE * 2];
-        let linear_ptr = unsafe {
+        let linear_placed = unsafe {
             allocator
                 .alloc_and_copy_host(linear_bytes.as_ptr(), linear_bytes.len())
                 .expect("linear tensor")
         };
         let linear_tensor = unsafe {
-            GpuTensor::new(
-                linear_ptr,
+            GpuTensor::placed(
+                linear_placed,
                 &[TestWeights::Q_SIZE, TestWeights::Q_SIZE],
                 DType::F16,
             )
@@ -2632,7 +2623,7 @@ mod tests {
         };
         let device = Arc::new(device.device.clone());
 
-        let (weights, allocator) = build_test_weights();
+        let (weights, _allocator) = build_test_weights();
         let runtime = empty_runtime(&device, 1);
 
         // Two buckets: M=1 (decode) and M=8 (small prefill).
@@ -2651,7 +2642,7 @@ mod tests {
             &arena_layout,
             &tapes,
             &pipelines,
-            &sources(&weights, &allocator, &tapes),
+            &sources(&weights, &tapes),
             &runtime,
         )
         .expect("worker builds");
@@ -2791,7 +2782,7 @@ mod tests {
             return;
         };
         let device = Arc::new(device.device.clone());
-        let (weights, allocator) = build_test_weights();
+        let (weights, _allocator) = build_test_weights();
         let runtime = empty_runtime(&device, 1);
         let tapes = vec![build_synthetic_tape(1)];
         let pipelines = crate::aot::tape_pipelines(
@@ -2810,7 +2801,7 @@ mod tests {
                 layout,
                 tapes,
                 &pipelines,
-                &sources(&weights, &allocator, tapes),
+                &sources(&weights, tapes),
                 &runtime,
                 None,
                 None,
@@ -2896,7 +2887,7 @@ mod tests {
         };
         let device = Arc::new(device.device.clone());
 
-        let (weights, allocator) = build_test_weights();
+        let (weights, _allocator) = build_test_weights();
         let runtime = empty_runtime(&device, 1);
 
         let tapes = vec![build_synthetic_tape(1)]; // num_arena_slots = 2
@@ -2915,7 +2906,7 @@ mod tests {
             &bad_layout,
             &tapes,
             &pipelines,
-            &sources(&weights, &allocator, &tapes),
+            &sources(&weights, &tapes),
             &runtime,
         )
         .err()
@@ -2942,7 +2933,7 @@ mod tests {
             return;
         };
         let device = Arc::new(device.device.clone());
-        let (weights, allocator) = build_test_weights();
+        let (weights, _allocator) = build_test_weights();
         let runtime = empty_runtime(&device, 1);
 
         // Single AttentionViaCache command at decode bucket=1
@@ -3025,7 +3016,7 @@ mod tests {
             &vec![1024, 1024],
             &[tape],
             &pipelines,
-            &sources(&weights, &allocator, &[tape]),
+            &sources(&weights, &[tape]),
             &runtime,
         )
         .expect("worker bakes attention command");
@@ -3062,7 +3053,7 @@ mod tests {
     fn bake_gemms(gemms: &[Option<RuntimeGate>]) -> Option<(bool, Vec<Vec<Option<RuntimeGate>>>)> {
         let device = crate::detect_device().filter(|_| crate::metal4_available())?;
         let device = Arc::new(device.device.clone());
-        let (weights, allocator) = build_test_weights();
+        let (weights, _allocator) = build_test_weights();
         let runtime = empty_runtime(&device, 1);
         let commands = (gemms.iter())
             .map(|&gate| GatedCommand::gated_by(build_gemm_command(1, 2048, 2048), gate))
@@ -3095,7 +3086,7 @@ mod tests {
             &vec![64 * 1024, 64 * 1024],
             &[tape],
             &pipelines,
-            &sources(&weights, &allocator, &[tape]),
+            &sources(&weights, &[tape]),
             &runtime,
         )
         .expect("worker bakes GEMM command");
@@ -3169,7 +3160,7 @@ mod tests {
         };
         let device = Arc::new(device.device.clone());
 
-        let (weights, allocator) = build_test_weights();
+        let (weights, _allocator) = build_test_weights();
         let runtime = empty_runtime(&device, 1);
 
         let rmsnorm_pre = LoweredCommand {
@@ -3265,7 +3256,7 @@ mod tests {
             &vec![64 * 1024, 64 * 1024],
             &[tape],
             &pipelines,
-            &sources(&weights, &allocator, &[tape]),
+            &sources(&weights, &[tape]),
             &runtime,
         )
         .expect("worker bakes mixed tape");

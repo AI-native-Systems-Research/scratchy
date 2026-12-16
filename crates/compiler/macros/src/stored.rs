@@ -148,7 +148,7 @@ fn stored_struct(name: &Ident, roles: &[Role]) -> TokenStream {
     quote! {
         #[derive(Clone, Copy)]
         pub struct #name {
-            #(pub #fields: ::scratchy_tensors::GpuTensor,)*
+            #(pub #fields: ::scratchy_tensors::GpuTensor<crate::__gpu::weights::Home>,)*
         }
     }
 }
@@ -558,7 +558,9 @@ fn bundle_def(bundle: &BundleHeld) -> TokenStream {
                 let bank = bank_ident(s);
                 quote!(pub #f: #bank)
             }
-            RoleHeld::Dense(_) | RoleHeld::Tensor => quote!(pub #f: ::scratchy_tensors::GpuTensor),
+            RoleHeld::Dense(_) | RoleHeld::Tensor => {
+                quote!(pub #f: ::scratchy_tensors::GpuTensor<crate::__gpu::weights::Home>)
+            }
         }
     });
     let extents = bundle.roles.iter().map(|(r, held)| {

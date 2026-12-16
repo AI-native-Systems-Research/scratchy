@@ -107,3 +107,50 @@ gate is a diff of the tape tables, normalized for the binding encoding only.
 **M3. A loaded weight is resident by construction.** The allocator mints the buffer when it
 loads the tensor. The struct holds it, so the binder reads a `(Buffer, u64)` field, and
 `NotResident` and `buffer_for` leave the load path.
+
+*Design.*
+- **A tensor's home is a type of its allocator.** `scratchy_tensors::Home` is where an
+  allocator placed a tensor, as its kernels bind it. `DeviceAllocator::Home` names it per
+  target:
+  - Metal: `MetalHome`, the buffer (unretained, valid while the allocator lives, as the pointer
+    is) and the offset;
+  - Spyre and CUDA: `Unplaced`, a unit, since their bindings are the pointer.
+- **`GpuTensor<H: Home = Unplaced>`.** Every tensor that isn't a placed weight is unchanged.
+  - A view keeps its home: `narrow_dim0` advances it as it advances the pointer, and `reshape`
+    keeps it.
+  - `GpuTensor::new` mints only `Unplaced`. A placed tensor is minted only from an allocator's
+    placement.
+- **The allocator mints the home.** `alloc_and_copy_host`, `alloc_and_copy_host_aligned` and
+  `alloc_host_writable` return a `Placement<Self::Home>`. That is the pointer and its home, read
+  from the region or arena the allocation lands in, at the moment it lands.
+- **A weight holds it.**
+  - `GpuWeights<A>`' takes return `GpuTensor<A::Home>`.
+  - The generated structs' fields, and the bound fields of the hand-written layers (`RmsNorm`,
+    `LayerNorm`, `GatedDeltaNetLayer`, the RoPE table), are `GpuTensor<H>`.
+  - The generated code names `H` through the target's `GpuWeights`.
+- **Metal binds it.**
+  - `SourceTable::bind` reads the home: no lookup, no `NotResident`.
+  - `bind_codes` takes the home, so `CodesBindError::NotAllocated` goes.
+  - The worker's lm_head reads its parts' homes, so its `buffer_for` goes.
+- **Spyre and tk-rs** take `Unplaced`: one associated type per allocator and no other change.
+
+*Built.*
+- As designed. `Placement` is minted by one `unsafe` constructor (the home is where the pointer
+  lies), or by `Placement::unplaced` for a target that binds the pointer.
+- **`buffer_for` is deleted.** Its three callers were the bind, `bind_codes` and the lm_head; the
+  allocator's tests read the homes.
+- **One record of stored codes.** `bind_codes` stores a range in its home on its first bind,
+  which the allocator's reads table records. The per-region record of stored ranges, and the
+  scan of the regions by pointer that consulted it, are deleted: it recorded the same first bind.
+- The facade's `weights::Home` names the target's home for the generated code
+  (`crate::__gpu::weights::Home`): Metal `MetalHome`, Spyre and tk-rs `Unplaced`. CUDA's tapes
+  are byte-identical (tk-rs's tape hashes held).
+- The RoPE table keeps one tensor, `cos_sin_cache`; its unread `cos_cache`/`sin_cache` halves
+  are deleted.
+
+*Kept, and named.*
+- `MetalHome` holds its buffer as `&'static`, a lifetime the allocator's arenas and regions
+  outlive in practice, as every `GpuTensor` pointer already does by contract. `GpuTensor` is
+  `Copy`, so a retained buffer cannot ride in it.
+- `CodesBindError::{ReadersDisagree, Overlap}`, `NotResolved`, `NoTensor` and `RopeUnbuilt`
+  stay, as M1 named them.

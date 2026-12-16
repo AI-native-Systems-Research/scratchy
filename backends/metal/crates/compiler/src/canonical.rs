@@ -205,17 +205,26 @@ impl SourceManifest {
         let m = quote!(::scratchy_target_metal::interpreter::metal);
         let lowered = quote!(::scratchy_target_metal::tape::lowered);
         let mut arms = Vec::new();
-        let mut binds_any = false;
+        let (mut binds_any, mut binds_codes) = (false, false);
         for class in crate::static_tape::CLASSES {
             let slots = (bound.classes().iter()).find(|c| c.class == class);
             let slots = slots.map_or(&[][..], |c| c.sources.as_slice());
-            let binds = (slots.iter())
-                .map(|b| self.bind_one(b, typed, dims))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut binds = Vec::new();
+            for b in slots {
+                let (bind, codes) = self.bind_one(b, typed, dims)?;
+                binds.push(bind);
+                binds_codes |= codes;
+            }
             binds_any |= !binds.is_empty();
             let v = format_ident!("{class:?}");
             arms.push(quote!(#lowered::GenClass::#v => { #(#binds)* }));
         }
+        // The allocator stores packed codes as their readers read them; a model binding none
+        // reads nothing of it.
+        let allocator = match binds_codes {
+            true => format_ident!("allocator"),
+            false => format_ident!("_allocator"),
+        };
         // A model every canonical of which metal refused (dense MoE) binds no source at all.
         let body = if binds_any {
             quote! {
@@ -227,7 +236,7 @@ impl SourceManifest {
             }
         } else {
             quote! {
-                let _ = (allocator, class);
+                let _ = class;
                 Ok(#m::SourceTable::default())
             }
         };
@@ -235,7 +244,7 @@ impl SourceManifest {
             impl #m::BindSources for Weights {
                 fn bind_sources(
                     &self,
-                    allocator: &::scratchy_target_metal::MetalAllocator,
+                    #allocator: &::scratchy_target_metal::MetalAllocator,
                     class: #lowered::GenClass,
                 ) -> ::core::result::Result<#m::SourceTable, #m::WorkerError> {
                     #body
@@ -244,13 +253,14 @@ impl SourceManifest {
         })
     }
 
-    /// The binding of the tensor `b` at each layer its tapes bind it at.
+    /// The binding of the tensor `b` at each layer its tapes bind it at, and whether it binds
+    /// packed codes (which the allocator stores as their readers read them).
     fn bind_one(
         &self,
         b: &SourceBound,
         typed: &std::collections::HashSet<SourceIx>,
         dims: &ModelDims,
-    ) -> Result<TokenStream, String> {
+    ) -> Result<(TokenStream, bool), String> {
         let m = quote!(::scratchy_target_metal::interpreter::metal);
         let ids = quote!(::scratchy_target_metal::tape::ids);
         let (ix, which) = (b.ix, b.which);
@@ -346,7 +356,7 @@ impl SourceManifest {
                 .collect()
         } else {
             let layers = b.layers.keys().copied().collect();
-            vec![(quote!(table.bind(allocator, at, #path)?;), layers)]
+            vec![(quote!(table.bind(at, #path);), layers)]
         };
         let runs = runs.into_iter().map(|(bind, layers)| {
             let layers: Vec<Literal> = layers.into_iter().map(Literal::u32_suffixed).collect();
@@ -355,7 +365,7 @@ impl SourceManifest {
                 many => quote!(for l in [#(#many),*] { #at #bind }),
             }
         });
-        Ok(quote!(#(#runs)*))
+        Ok((quote!(#(#runs)*), packed))
     }
 }
 

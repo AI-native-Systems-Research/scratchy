@@ -1725,7 +1725,7 @@ fn emit_weights_struct(
     // The RoPE tables are `OnceLock`s: a target builds them at load, or (one whose pool is built after load) when its pool
     // is built (`build_rope_tables`), for the positions the KV cache's block table reaches.
     let rotary_local_field: TokenStream = if uses_rotary_local {
-        quote! { pub rotary_local: ::std::sync::OnceLock<crate::__gpu::rotary::RotaryCache>, }
+        quote! { pub rotary_local: ::std::sync::OnceLock<crate::__gpu::rotary::RotaryCache<crate::__gpu::weights::Home>>, }
     } else {
         quote! {}
     };
@@ -1773,7 +1773,7 @@ fn emit_weights_struct(
     });
 
     let rotary_field: TokenStream = if uses_rotary {
-        quote! { pub rotary: ::std::sync::OnceLock<crate::__gpu::rotary::RotaryCache>, }
+        quote! { pub rotary: ::std::sync::OnceLock<crate::__gpu::rotary::RotaryCache<crate::__gpu::weights::Home>>, }
     } else {
         quote! {}
     };
@@ -2125,7 +2125,7 @@ fn emit_weights_struct(
                     #[inline]
                     #[allow(dead_code)]
                     pub fn rotary_cos_sin(&self, _layer: u32)
-                        -> crate::__gpu::tensor::GpuTensor
+                        -> crate::__gpu::tensor::GpuTensor<crate::__gpu::weights::Home>
                     {
                         self.rotary.get().expect("RoPE tables are built at load, or after it (`build_rope_tables`)").cos_sin_cache
                     }
@@ -2138,7 +2138,7 @@ fn emit_weights_struct(
                     #[inline]
                     #[allow(dead_code)]
                     pub fn rotary_local_cos_sin(&self, _layer: u32)
-                        -> crate::__gpu::tensor::GpuTensor
+                        -> crate::__gpu::tensor::GpuTensor<crate::__gpu::weights::Home>
                     {
                         self.rotary_local.get().expect("RoPE tables are built at load, or after it (`build_rope_tables`)").cos_sin_cache
                     }

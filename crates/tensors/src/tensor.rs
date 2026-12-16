@@ -21,19 +21,88 @@ pub const MAX_DIMS: usize = 4;
 /// - `ptr` must point to valid GPU memory for the lifetime of use.
 /// - The caller is responsible for ensuring the pointed-to memory outlives this tensor.
 /// - All operations assume contiguous row-major layout.
+///
+/// `H` is the tensor's [`Home`]: where the allocator that placed it put it, as the target's
+/// kernels bind it. A tensor no allocator placed (an activation, a scratch view) is
+/// [`Unplaced`], and its pointer is all there is.
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub struct GpuTensor {
+pub struct GpuTensor<H: Home = Unplaced> {
     ptr: *mut u8,
     shape: [u32; MAX_DIMS],
     ndim: u8,
     dtype: DType,
+    home: H,
 }
 
 // GpuTensor is Send/Sync — the raw pointer is a GPU device pointer,
 // and device memory is accessible from any host thread.
-unsafe impl Send for GpuTensor {}
-unsafe impl Sync for GpuTensor {}
+unsafe impl<H: Home> Send for GpuTensor<H> {}
+unsafe impl<H: Home> Sync for GpuTensor<H> {}
+
+/// Where an allocator placed a tensor, as the target's kernels bind it: minted by the
+/// allocator when the tensor lands ([`Placement`]), carried by every view of it.
+pub trait Home: Copy {
+    /// The same home, `bytes` further in.
+    fn advanced(self, bytes: usize) -> Self;
+}
+
+/// The home of a tensor no allocator placed, or of every tensor on a target whose kernels bind
+/// the pointer itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unplaced;
+
+impl Home for Unplaced {
+    fn advanced(self, _: usize) -> Self {
+        self
+    }
+}
+
+/// Device memory as an allocator placed it: its pointer, and its home there.
+#[derive(Clone, Copy, Debug)]
+pub struct Placement<H: Home> {
+    ptr: *mut u8,
+    home: H,
+}
+
+impl<H: Home> Placement<H> {
+    /// The memory at `ptr`, placed at `home`.
+    ///
+    /// # Safety
+    /// `home` is where the allocator placed the byte at `ptr`.
+    pub unsafe fn new(ptr: *mut u8, home: H) -> Self {
+        Self { ptr, home }
+    }
+
+    /// The device pointer.
+    pub fn ptr(self) -> *mut u8 {
+        self.ptr
+    }
+
+    /// Where it was placed.
+    pub fn home(self) -> H {
+        self.home
+    }
+}
+
+impl Placement<Unplaced> {
+    /// Memory whose pointer is all its home is.
+    pub fn unplaced(ptr: *mut u8) -> Self {
+        Self {
+            ptr,
+            home: Unplaced,
+        }
+    }
+}
+
+fn dims(shape: &[usize]) -> [u32; MAX_DIMS] {
+    debug_assert!(shape.len() <= MAX_DIMS, "too many dims: {}", shape.len());
+    let mut s = [1u32; MAX_DIMS];
+    for (i, &d) in shape.iter().enumerate() {
+        s[i] = d as u32;
+    }
+    s
+}
 
 impl GpuTensor {
     /// Create a new tensor from a raw device pointer and shape.
@@ -41,17 +110,7 @@ impl GpuTensor {
     /// # Safety
     /// `ptr` must point to `numel * dtype.size_bytes()` bytes of valid GPU memory.
     pub unsafe fn new(ptr: *mut u8, shape: &[usize], dtype: DType) -> Self {
-        debug_assert!(shape.len() <= MAX_DIMS, "too many dims: {}", shape.len());
-        let mut s = [1u32; MAX_DIMS];
-        for (i, &d) in shape.iter().enumerate() {
-            s[i] = d as u32;
-        }
-        Self {
-            ptr,
-            shape: s,
-            ndim: shape.len() as u8,
-            dtype,
-        }
+        unsafe { Self::placed(Placement::unplaced(ptr), shape, dtype) }
     }
 
     /// Create a null (invalid) tensor. Used as placeholder before initialization.
@@ -61,12 +120,8 @@ impl GpuTensor {
             shape: [0; MAX_DIMS],
             ndim: 0,
             dtype,
+            home: Unplaced,
         }
-    }
-
-    /// Whether this tensor has a null pointer.
-    pub fn is_null(self) -> bool {
-        self.ptr.is_null()
     }
 
     /// Borrow this `GpuTensor` as a `TensorView`. Used by generated
@@ -81,6 +136,32 @@ impl GpuTensor {
     /// caller binds it to.
     pub unsafe fn as_view<'a>(&self) -> TensorView<'a> {
         unsafe { TensorView::from_raw(*self) }
+    }
+}
+
+impl<H: Home> GpuTensor<H> {
+    /// The tensor of `shape` and `dtype` at `placement`.
+    ///
+    /// # Safety
+    /// `placement.ptr` must point to `numel * dtype.size_bytes()` bytes of valid GPU memory.
+    pub unsafe fn placed(placement: Placement<H>, shape: &[usize], dtype: DType) -> Self {
+        Self {
+            ptr: placement.ptr,
+            shape: dims(shape),
+            ndim: shape.len() as u8,
+            dtype,
+            home: placement.home,
+        }
+    }
+
+    /// Where its allocator placed it.
+    pub fn home(self) -> H {
+        self.home
+    }
+
+    /// Whether this tensor has a null pointer.
+    pub fn is_null(self) -> bool {
+        self.ptr.is_null()
     }
 
     /// Raw device pointer as `*const T`.
@@ -150,7 +231,7 @@ impl GpuTensor {
     }
 
     /// Narrow on dimension 0: returns a view with offset pointer. O(1), zero copies.
-    pub fn narrow_dim0(self, start: usize, len: usize) -> GpuTensor {
+    pub fn narrow_dim0(self, start: usize, len: usize) -> Self {
         debug_assert!(start + len <= self.shape[0] as usize);
         let row_bytes = self.leading_stride() * self.dtype.size_bytes();
         let mut shape = self.shape;
@@ -158,16 +239,14 @@ impl GpuTensor {
         GpuTensor {
             ptr: unsafe { self.ptr.add(start * row_bytes) },
             shape,
+            home: self.home.advanced(start * row_bytes),
             ..self
         }
     }
 
     /// Reshape: metadata only, preserves total element count.
-    pub fn reshape(self, new_shape: &[usize]) -> GpuTensor {
-        let mut s = [1u32; MAX_DIMS];
-        for (i, &d) in new_shape.iter().enumerate() {
-            s[i] = d as u32;
-        }
+    pub fn reshape(self, new_shape: &[usize]) -> Self {
+        let s = dims(new_shape);
         let new_numel: usize = new_shape.iter().product();
         debug_assert_eq!(
             self.numel(),
@@ -187,16 +266,13 @@ impl GpuTensor {
     ///
     /// # Safety
     /// Caller must ensure the resulting pointer + shape stays within valid memory.
-    pub unsafe fn offset_bytes(self, byte_offset: usize, new_shape: &[usize]) -> GpuTensor {
-        let mut s = [1u32; MAX_DIMS];
-        for (i, &d) in new_shape.iter().enumerate() {
-            s[i] = d as u32;
-        }
+    pub unsafe fn offset_bytes(self, byte_offset: usize, new_shape: &[usize]) -> Self {
         GpuTensor {
             ptr: unsafe { self.ptr.add(byte_offset) },
-            shape: s,
+            shape: dims(new_shape),
             ndim: new_shape.len() as u8,
             dtype: self.dtype,
+            home: self.home.advanced(byte_offset),
         }
     }
 }
@@ -303,7 +379,7 @@ impl std::fmt::Debug for TensorView<'_> {
     }
 }
 
-impl std::fmt::Debug for GpuTensor {
+impl<H: Home> std::fmt::Debug for GpuTensor<H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
