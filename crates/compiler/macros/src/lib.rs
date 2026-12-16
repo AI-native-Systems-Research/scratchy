@@ -52,6 +52,7 @@ pub mod fixtures;
 mod frontend_tests;
 mod rows_lowering;
 pub mod shape;
+mod stored;
 pub mod target;
 pub mod to_wavefront;
 mod tp_lowering;
@@ -178,61 +179,22 @@ trait HasSolvedSig {
     fn model_name(&self) -> &str;
 }
 
-/// One stable string per QuantMethod *FieldLoad arm* the codegen
-/// will emit. FP8 splits on `block_size`: per-tensor / per-channel goes to
-/// `Fp8Linear` (1D scale), blockwise goes to `Fp8BlockLinear`
-/// (2D scale) — different `load_with` bodies, so they cannot
-/// share a canonical.
+/// One stable string per quantization a variant's loader reads: its weight form, every storage
+/// it states and the weights it keeps dense. A storage is the struct `#[forward]` generates for
+/// its weights and the loader that fills it, so two variants whose storages differ in any role
+/// (fp8 per-tensor vs per-channel scales, a stored vs a dynamic activation scale, a 128×128
+/// block) cannot share a canonical: a shim loads through its canonical's loader.
 ///
-/// Threaded into `dedup_signature` so equivalence-class hashing
-/// keeps FP8 block / std variants in separate canonicals. Without
-/// this discriminator, qwen3's `fp8-block-128x128` and
-/// `fp8-dynamic-per-tensor` hash identical (bounds match), `block` wins canonical alphabetically, the
-/// `dynamic` shim calls `Fp8BlockLinear::load` on a 1D scale, and
-/// the kernel panics during graph capture with `FP8 block scale
-/// must be 2D, got 1D`.
-fn dedup_quant_sig(method: Option<&crate::quantization::QuantMethod>) -> String {
-    match method {
+/// The per-role (`bits_overrides`) and per-module (`per_module`) bit assignments are part of
+/// the method: two affine variants that share a default but differ in their per-layer map emit
+/// different forwards (OptiQ's mixed 4/8-bit against the uniform `mlp8-router8`).
+fn dedup_quant_sig(quantization: Option<&crate::quantization::QuantizationConfig>) -> String {
+    match quantization {
         None => "q:dense".to_string(),
-        Some(crate::quantization::QuantMethod::Fp8 { block_size, .. }) => {
-            if block_size.is_some() {
-                "q:fp8-block".to_string()
-            } else {
-                "q:fp8-std".to_string()
-            }
-        }
-        Some(crate::quantization::QuantMethod::Mlx {
-            codes,
-            quantize_embed,
-            bits_overrides,
-            per_module,
-        }) => {
-            let qe = if *quantize_embed { "-qe" } else { "" };
-            // The per-role (`bits_overrides`) and per-module (`per_module`,
-            // MLX dynamic/mixed-bit like OptiQ) bit assignments MUST be in
-            // the signature: two affine variants that share a top-level
-            // `bits`/`group_size` but differ in their per-layer bit map
-            // emit DIFFERENT forwards (per-layer kernel selection), so they
-            // cannot collapse to one canonical. Omitting them let OptiQ
-            // (per_module mixed 4/8-bit) dedup onto the uniform
-            // `mlp8-router8` variant → OptiQ ran the wrong per-role forward
-            // → garbage whenever both were compiled into one binary. Both
-            // vecs are already sorted, so the string is deterministic.
-            let ov = bits_overrides
-                .iter()
-                .map(|(k, at)| format!("{k}={}", at.bits()))
-                .collect::<Vec<_>>()
-                .join(",");
-            let pm = per_module
-                .iter()
-                .map(|(k, at)| format!("{k}={}/{}", at.bits(), at.group()))
-                .collect::<Vec<_>>()
-                .join(",");
-            // The section default's format is the signature too: an MXFP4 default stores its
-            // unlisted experts apart from an affine one's.
-            let (mode, bits, group_size) = (codes.format().mode(), codes.bits(), codes.group());
-            format!("q:{mode}-b{bits}-g{group_size}{qe}|ov[{ov}]|pm[{pm}]")
-        }
+        Some(qc) => format!(
+            "q:{:?}|s{:?}|i{:?}",
+            qc.method, qc.storages, qc.modules_to_not_convert
+        ),
     }
 }
 
@@ -836,9 +798,7 @@ pub fn compile_carrier(
             // vision glue, so folding them would have one variant
             // silently loading the other's paths.
             parts.push(format!("a:{:?}", self.model.arch));
-            parts.push(dedup_quant_sig(
-                self.model.quantization.as_ref().map(|qc| &qc.method),
-            ));
+            parts.push(dedup_quant_sig(self.model.quantization.as_ref()));
             // Tensor-parallel canonicalization axis. The
             // SolvedModel.tp_world_size field is the per-(model, tp)
             // discriminator; until task #7's outer-loop fanout lands
@@ -1930,7 +1890,6 @@ fn emit_model_stub_items(fuf: &fuf::Fuf) -> proc_macro2::TokenStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quantization::{Fp8ActivationScheme, QuantMethod};
 
     /// A head reading its target's KV compiles the rungs up to the first holding its verify rows —
     /// Gemma 4's assistant at 3 rows: 1, 2 and 4 of the default ladder; at 8 rows, through 8 — and
@@ -1945,43 +1904,39 @@ mod tests {
         assert_eq!(rungs_holding(&[1, 2], Some(3)), [1, 2]);
     }
 
-    /// `dedup_quant_sig` must keep FP8 block and per-tensor / per-
-    /// channel variants on separate canonicals — the load_with body
-    /// emits `Fp8BlockLinear::load` for one and `Fp8Linear::load` for
-    /// the other, and the runtime kernels can't share a path
-    /// (`Fp8BlockLinear::load` panics on a 1D scale tensor).
+    /// `dedup_quant_sig` keeps every fp8 preset on its own canonical: each states a different
+    /// storage (a per-tensor, per-channel or 128×128-block scale; a stored or a dynamic
+    /// activation scale), so each generates its own struct and loader.
     #[test]
-    fn dedup_quant_sig_separates_fp8_block_from_fp8_std() {
-        let block = QuantMethod::Fp8 {
-            scheme: Fp8ActivationScheme::Dynamic,
-            block_size: Some([128, 128]),
+    fn dedup_quant_sig_separates_every_fp8_storage() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/quantization/presets");
+        let sig = |preset: &str| {
+            let text = std::fs::read_to_string(dir.join(format!("{preset}.json"))).expect("read");
+            let root: serde_json::Value = serde_json::from_str(&text).expect("json");
+            let qc = crate::quantization::QuantizationConfig::parse(&root)
+                .unwrap_or_else(|e| panic!("{preset}: {e}"))
+                .expect("a scheme");
+            dedup_quant_sig(Some(&qc))
         };
-        let std_dyn = QuantMethod::Fp8 {
-            scheme: Fp8ActivationScheme::Dynamic,
-            block_size: None,
-        };
-        let std_static = QuantMethod::Fp8 {
-            scheme: Fp8ActivationScheme::Static,
-            block_size: None,
-        };
-        // Block vs std must differ — that's the load-arm split.
-        assert_ne!(
-            dedup_quant_sig(Some(&block)),
-            dedup_quant_sig(Some(&std_dyn))
-        );
-        // Within `std`, dynamic vs static can share a canonical:
-        // both go through `Fp8Linear::load`, the activation_scheme
-        // is a runtime Impl detail (Fp8GemmImpl handles both).
-        assert_eq!(
-            dedup_quant_sig(Some(&std_dyn)),
-            dedup_quant_sig(Some(&std_static))
-        );
+        let presets = [
+            "fp8-dynamic-per-tensor",
+            "fp8-static-per-tensor",
+            "fp8-dynamic-per-channel",
+            "fp8-block-128x128",
+        ];
+        for (i, a) in presets.iter().enumerate() {
+            assert_eq!(sig(a), sig(a), "{a}");
+            for b in &presets[i + 1..] {
+                assert_ne!(sig(a), sig(b), "{a} vs {b}");
+            }
+        }
+        assert_eq!(dedup_quant_sig(None), "q:dense");
     }
 
     /// `dedup_tp_sig` must give different strings for different
     /// tp_world_size values so the (variant × tp) fanout's canonical
-    /// hash separates them. Mirrors
-    /// `dedup_quant_sig_separates_fp8_block_from_fp8_std`'s shape.
+    /// hash separates them.
     #[test]
     fn dedup_tp_sig_separates_each_compile_time_tp() {
         // The compile-time set is {1,2,4,8}.

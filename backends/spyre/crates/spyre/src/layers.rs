@@ -35,7 +35,7 @@ pub use scratchy_layers::layers::*;
 // NOT a `targets/` crate). Re-export them under `crate::__gpu::layers::…` so the
 // macro-emitted `AffineQuant*` constructor + field paths keep
 // resolving against the same type every target's arms use.
-pub use scratchy_quantizations::{AffineQuantEmbedding, AffineQuantLinear};
+pub use scratchy_quantizations::AffineQuantEmbedding;
 
 // ---------------------------------------------------------------------------
 // Linear — dense load Ops

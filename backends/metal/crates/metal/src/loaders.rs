@@ -11,7 +11,7 @@
 use anyhow::Result;
 use scratchy_tensors::{layer_weight_path_with_root, vision_block_weight_path};
 
-use crate::layers::{AffineQuantLinear, Linear, MetalAffineQuantOps, RmsNorm};
+use crate::layers::{Linear, RmsNorm};
 use crate::layers::{LinearOps, RmsNormOps};
 use crate::weights::GpuWeights;
 
@@ -85,78 +85,6 @@ pub fn load_layered_linear_dense_concat_packed(
             let paths = concat_paths_for_layer(root, layer, suffixes);
             let refs = as_str_refs(&paths);
             Linear::load_dense_concat_packed(gw, &refs)
-        })
-        .collect()
-}
-
-/// MLX-affine layered linear load (Metal-only). Reads the
-/// `<root>.<layer>.<suffix>.{weight,scales,biases,bias?}` triple per
-/// decoder layer, kept packed for the qmv / qmm_t kernels.
-pub fn load_layered_linear_affine_quant(
-    gw: &mut GpuWeights,
-    n_layers: u32,
-    root: &str,
-    suffix: &str,
-    group_size: u32,
-    bits: u32,
-    in_features: u32,
-) -> Result<Vec<AffineQuantLinear>> {
-    (0..n_layers)
-        .map(|layer| {
-            AffineQuantLinear::load(
-                gw,
-                &layer_weight_path_with_root(root, layer, suffix),
-                group_size,
-                bits,
-                in_features,
-            )
-        })
-        .collect()
-}
-
-/// Fused-rows sibling of [`load_layered_linear_affine_quant`]: one packed linear per layer, the
-/// per-layer prefixes' rows in order (Splash's fused QKV).
-pub fn load_layered_linear_affine_quant_rows_concat(
-    gw: &mut GpuWeights,
-    n_layers: u32,
-    root: &str,
-    suffixes: &[&str],
-    group_size: u32,
-    bits: u32,
-    in_features: u32,
-) -> Result<Vec<AffineQuantLinear>> {
-    (0..n_layers)
-        .map(|layer| {
-            let paths = concat_paths_for_layer(root, layer, suffixes);
-            let refs = as_str_refs(&paths);
-            AffineQuantLinear::load_rows_concat(gw, &refs, group_size, bits, in_features)
-        })
-        .collect()
-}
-
-/// Per-layer mixed-bit sibling of [`load_layered_linear_affine_quant`].
-/// MLX-native dynamic quant (OptiQ) ships different numbered layers at
-/// different bit-widths; `bits_per_layer[l]` is layer `l`'s on-disk width
-/// (4 or 8) at the shared `group_size`. The uniform helper stays the fast
-/// path — this is only emitted for a heterogeneous layered group.
-pub fn load_layered_linear_affine_quant_mixed(
-    gw: &mut GpuWeights,
-    n_layers: u32,
-    root: &str,
-    suffix: &str,
-    group_size: u32,
-    bits_per_layer: &[u32],
-    in_features: u32,
-) -> Result<Vec<AffineQuantLinear>> {
-    (0..n_layers)
-        .map(|layer| {
-            AffineQuantLinear::load(
-                gw,
-                &layer_weight_path_with_root(root, layer, suffix),
-                group_size,
-                bits_per_layer[layer as usize],
-                in_features,
-            )
         })
         .collect()
 }

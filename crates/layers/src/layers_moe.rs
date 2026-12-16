@@ -10,7 +10,7 @@
 
 use scratchy_tensors::GpuTensor;
 
-use crate::{Fp8BlockLinear, Linear};
+use crate::Linear;
 
 /// Dynamic BLOCK_M selection for fused MoE GEMM tiling.
 ///
@@ -357,14 +357,17 @@ pub struct DeepSeekV2MoELayer {
 ///
 /// Forward shape is identical to `DeepSeekV2MoELayer::forward` — the only
 /// change is the storage of the routed experts (`Fp8BlockFusedMoELayer`) and
-/// the shared expert (`Fp8BlockLinear`).
+/// of the shared expert (FP8 E4M3 codes with per-block weight scales).
 pub struct DeepSeekV2Fp8BlockMoELayer {
     pub moe: Fp8BlockFusedMoELayer,
-    /// Shared expert fused gate+up: concatenated `Fp8BlockLinear`
-    /// `[2 * shared_inter, hidden_size]`.
-    pub shared_gate_up: Fp8BlockLinear,
-    /// Shared expert down: `Fp8BlockLinear` `[hidden_size, shared_inter]`.
-    pub shared_down: Fp8BlockLinear,
+    /// Shared expert fused gate+up: `[2 * shared_inter, hidden_size]` FP8 E4M3.
+    pub shared_gate_up: GpuTensor,
+    /// Block scales for `shared_gate_up`: `[ceil(2*shared_inter/bn), ceil(hidden/bk)]` f32.
+    pub shared_gate_up_scale_inv: GpuTensor,
+    /// Shared expert down: `[hidden_size, shared_inter]` FP8 E4M3.
+    pub shared_down: GpuTensor,
+    /// Block scales for `shared_down`: `[ceil(hidden/bn), ceil(shared_inter/bk)]` f32.
+    pub shared_down_scale_inv: GpuTensor,
     pub shared_intermediate_size: usize,
     pub routed_scaling_factor: f32,
 }

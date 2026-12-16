@@ -124,7 +124,7 @@ impl TargetEmitter for Metal {
                 // emits below resolve.
                 use crate::__gpu::layers::{
                     LinearOps as _, EmbeddingOps as _, RmsNormOps as _, LayerNormOps as _,
-                    GatedDeltaNetOps as _, MetalAffineEmbedOps as _, MetalAffineQuantOps as _,
+                    GatedDeltaNetOps as _, MetalAffineEmbedOps as _,
                 };
                 use crate::__gpu::layers_moe::{
                     FusedMoEOps as _, SharedFusedMoEOps as _, DeepSeekV2MoEOps as _,
