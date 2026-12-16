@@ -141,10 +141,11 @@ ROOT="$(cd -- "${HERE}/../../.." &>/dev/null && pwd)"
 METAL="${ROOT}/backends/metal"   # the Metal workspace: scr and the power sampler build there
 
 # Every id verified against the HuggingFace API with its download size. A scratchery/ id that
-# names an mlx-community/ checkpoint is that checkpoint re-laid-out so each tensor's data starts
-# 16-byte aligned in its shard (header padding; gemma-4's 2-byte layer scalars moved to the end of
-# their shard): every tensor's name, dtype, shape and bytes are unchanged, and its README names the
-# source revision. Every engine reads the same files, so the comparison stays like for like.
+# names an mlx-community/ checkpoint is that checkpoint re-laid-out so every tensor's data starts
+# 16-byte aligned in its shard (header padding), except gemma-4's 2-byte layer scalars, which sit
+# packed at their shard's end: every tensor's name, dtype, shape and bytes are unchanged, and its
+# README names the source revision. Every engine reads the same files, so the comparison stays
+# like for like.
 MODELS_ALL=(
   # One model per class, small for a 36 GB Mac and large for a 64 GB one:
   # sliding-window attention, Mamba-2 hybrid, Gated DeltaNet hybrid, multi-head latent attention.
