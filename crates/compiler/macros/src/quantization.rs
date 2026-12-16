@@ -376,11 +376,17 @@ impl Storage {
             let allowed = allowed
                 .as_array()
                 .ok_or_else(|| bad(format!("parameter `{param}` lists no values")))?;
-            if !allowed.iter().any(|v| v.as_u64() == Some(u64::from(*value))) {
+            if !allowed
+                .iter()
+                .any(|v| v.as_u64() == Some(u64::from(*value)))
+            {
                 return Err(param_err(param, "a value the storage does not declare"));
             }
         }
-        if let Some(missing) = declared.keys().find(|p| !params.iter().any(|(q, _)| q == *p)) {
+        if let Some(missing) = declared
+            .keys()
+            .find(|p| !params.iter().any(|(q, _)| q == *p))
+        {
             return Err(param_err(missing, "not given"));
         }
         for key in def.keys() {
@@ -419,7 +425,8 @@ impl Storage {
             })
         }
         let number = |s: String, of: &str| {
-            Number::parse(&s).ok_or_else(|| bad(format!("`{of}` element `{s}` is no number format")))
+            Number::parse(&s)
+                .ok_or_else(|| bad(format!("`{of}` element `{s}` is no number format")))
         };
         let only = |role: &serde_json::Map<String, serde_json::Value>,
                     of: &str,
@@ -467,7 +474,10 @@ impl Storage {
         };
         let codes = role("codes")?;
         only(codes, "codes", &["suffix", "elem", "word"])?;
-        let elem = number(text(field(name, codes, "elem", "codes")?, "codes")?, "codes")?;
+        let elem = number(
+            text(field(name, codes, "elem", "codes")?, "codes")?,
+            "codes",
+        )?;
         let word = match codes.get("word") {
             Some(w) => number(text(w, "codes")?, "codes")?,
             None => elem,
@@ -648,7 +658,12 @@ fn entries(
     };
     let map = map.as_object().ok_or(ParseError::NotAnObject(block))?;
     let mut out = (map.iter())
-        .map(|(k, v)| Ok((k.clone(), Storage::of_entry(v, block, default)?.packed_codes()?)))
+        .map(|(k, v)| {
+            Ok((
+                k.clone(),
+                Storage::of_entry(v, block, default)?.packed_codes()?,
+            ))
+        })
         .collect::<Result<Vec<_>, ParseError>>()?;
     out.sort();
     Ok(out)
@@ -661,7 +676,9 @@ impl QuantizationConfig {
         let Some(scheme) = root.get("scheme") else {
             return Ok(None);
         };
-        let obj = scheme.as_object().ok_or(ParseError::NotAnObject("scheme"))?;
+        let obj = scheme
+            .as_object()
+            .ok_or(ParseError::NotAnObject("scheme"))?;
         if let Some(key) = obj.keys().find(|k| !SCHEME_KEYS.contains(&k.as_str())) {
             return Err(ParseError::UnknownKey {
                 block: "scheme",
@@ -1164,9 +1181,8 @@ const LOADER_PREFIX_ALIASES: &[(&str, &str)] = &[
 /// path as the compiled loader reads it: Python's `re.match`, anchored at the start only. The
 /// pattern may name the module by any of the loader's aliases of it ([`LOADER_PREFIX_ALIASES`]).
 pub fn ignore_regex_matches(pattern: &str, module: &str) -> bool {
-    let re = regex::Regex::new(&format!("^(?:{pattern})")).unwrap_or_else(|e| {
-        panic!("scheme.ignore entry `re:{pattern}` is not a valid regex: {e}")
-    });
+    let re = regex::Regex::new(&format!("^(?:{pattern})"))
+        .unwrap_or_else(|e| panic!("scheme.ignore entry `re:{pattern}` is not a valid regex: {e}"));
     re.is_match(module)
         || (LOADER_PREFIX_ALIASES.iter()).any(|&(from, to)| {
             (module.strip_prefix(from)).is_some_and(|rest| re.is_match(&format!("{to}{rest}")))
@@ -1777,7 +1793,9 @@ mod tests {
         drift: &serde_json::Value,
         preset: &str,
     ) -> QuantMethod {
-        let map = checkpoint["quantization"].as_object().expect("a quantization map");
+        let map = checkpoint["quantization"]
+            .as_object()
+            .expect("a quantization map");
         let checkpoint_modules: serde_json::Map<_, _> = (map.iter())
             .filter(|(_, v)| v.is_object())
             .map(|(k, v)| (k.clone(), v.clone()))

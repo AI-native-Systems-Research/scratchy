@@ -3829,7 +3829,9 @@ mod tests {
             "a map naming no head module"
         );
         let entry = serde_json::json!({ "bits": 4, "group_size": 64 });
-        let map = stripped["scheme"]["modules"].as_object_mut().expect("a map");
+        let map = stripped["scheme"]["modules"]
+            .as_object_mut()
+            .expect("a map");
         map.insert("mtp.layers.0.self_attn.q_a_proj".into(), entry);
         assert!(
             carries_head(&head, &stripped),
