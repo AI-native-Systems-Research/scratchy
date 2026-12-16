@@ -59,10 +59,8 @@ pub struct ModelParams {
     /// [`derive_layer_sets`]. Empty for configs without a per-layer
     /// block schedule.
     pub layer_sets: BTreeMap<String, LayerSet>,
-    /// Parsed `scheme` block, if present in the
-    /// JSON. `None` for plain dense models. Consumers resolve
-    /// per-weight storage format via
-    /// [`crate::quantization::storage_format_for_weight`].
+    /// Parsed `scheme` block, if present in the JSON. `None` for plain dense models. Consumers
+    /// resolve a weight's storage via [`crate::quantization::storage_for_weight`].
     pub quantization: Option<QuantizationConfig>,
     /// The quantization of the model that lends this one its embedding and lm_head, where the two
     /// store their weights apart: an in-checkpoint head shipped in a sidecar of its own codes
@@ -1250,13 +1248,10 @@ fn head_codes_stated(head: &crate::arch_spec::DeclaredArchSpec, json: &serde_jso
     let Ok(Some(q)) = crate::quantization::QuantizationConfig::parse(json) else {
         return true;
     };
-    let crate::quantization::QuantMethod::Mlx { per_module, .. } = &q.method else {
-        return true;
-    };
-    per_module.is_empty()
+    q.modules.is_empty()
         || (head.checkpoint_prefix.as_deref()).is_some_and(|prefix| {
             let under = crate::codegen::under_root(prefix, "");
-            (per_module.iter()).any(|(k, _)| k.starts_with(&under))
+            (q.modules.iter()).any(|(k, _)| k.starts_with(&under))
         })
 }
 
@@ -1742,13 +1737,12 @@ fn refuse_unlowered_mixed_bits(
     target: &dyn crate::target::TargetEmitter,
 ) -> Result<(), ConfigError> {
     if let Some(cfg) = &model.quantization
-        && let crate::quantization::QuantMethod::Mlx { per_module, .. } = &cfg.method
-        && !per_module.is_empty()
+        && !cfg.modules.is_empty()
         && !target.lowers_mixed_bit_affine()
     {
         return Err(ConfigError::MixedBitAffine {
             stem: model.source_stem.clone(),
-            tensors: per_module.iter().map(|(k, _)| k.clone()).collect(),
+            tensors: cfg.modules.iter().map(|(k, _)| k.clone()).collect(),
         });
     }
     Ok(())
@@ -3771,7 +3765,7 @@ mod tests {
     /// target stores them (8 bits), and the target keeps its per-module map.
     #[test]
     fn a_sidecar_head_compiles_at_its_stated_codes() {
-        use crate::quantization::{StorageFormat, storage_format_for_weight};
+        use crate::quantization::storage_for_weight;
         let target_path = repo_model_archs("glm4-moe-lite").join("glm-4.7-flash.json");
         let preset = repo_preset("mlx-optiq-2.5bit");
         let head = load_head_file_with_preset(
@@ -3783,9 +3777,9 @@ mod tests {
         let (program, fuf) = crate::fixtures::fuf_of("glm4-moe-lite-mtp", &head);
         let stored = |path: &[&str], layer| {
             let id = program.weights.find(path).expect("a weight of the head");
-            storage_format_for_weight(&program, &fuf, id, layer, &head)
+            storage_for_weight(&program, &fuf, id, layer, &head).affine()
         };
-        let affine = |bits| StorageFormat::Mlx(scratchy_tensors::Codes::affine(bits, 64).unwrap());
+        let affine = |bits| Some((64, bits));
         let layer = Some(crate::classified::UnrollIndex(0));
         assert_eq!(stored(&["self_attn", "q_a_proj"], layer), affine(4));
         assert_eq!(stored(&["self_attn", "embed_q"], layer), affine(4));
@@ -3793,10 +3787,7 @@ mod tests {
         assert_eq!(stored(&["embed_tokens"], None), affine(8));
         assert_eq!(stored(&["lm_head"], None), affine(8));
         let target = load_file_with_preset(&target_path, &preset).expect("loads");
-        assert!(matches!(
-            target.quantization.map(|q| q.method),
-            Some(crate::quantization::QuantMethod::Mlx { per_module, .. }) if !per_module.is_empty()
-        ));
+        assert!(target.quantization.is_some_and(|q| !q.modules.is_empty()));
         assert!(target.lender_quantization.is_none());
     }
 

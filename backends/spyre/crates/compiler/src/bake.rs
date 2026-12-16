@@ -3622,10 +3622,9 @@ fn emu_prefill_lx_width(fuf: &Fuf, model: &ModelParams, prefix_len: u32) -> u32 
         if is_lm_head_tail {
             continue; // the prefill lm-head fold runs it at m=1
         }
-        if matches!(
-            scratchy_forward_compiler_macro::weight_vocab::weight_storage_of(node),
-            Some(scratchy_forward_compiler_macro::quantization::StorageFormat::Fp8 { .. })
-        ) {
+        if scratchy_forward_compiler_macro::weight_vocab::weight_storage_of(node)
+            .is_some_and(|storage| scratchy_triton_splice::FP8_ROW.accepts(&storage.scheme()))
+        {
             fp8_ns.push(n);
         }
     }
