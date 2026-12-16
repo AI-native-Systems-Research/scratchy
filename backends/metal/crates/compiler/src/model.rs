@@ -1443,7 +1443,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // rows its step samples, at the front; an encoder's hidden state at every row.
     let terminal_rows = match layout {
         BackboneLayout::Decoder => quote! { inputs.sampled_rows.len() },
-        BackboneLayout::Encoder => quote! { n },
+        BackboneLayout::Encoder => quote! { inputs.num_tokens() as usize },
     };
 
     // Per-forward MRoPE cos/sin override builder, spliced into the metal
@@ -1510,17 +1510,20 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     };
     let mrope_runtime_block = quote! {
         let mut __mrope_ident_vec: ::std::vec::Vec<u32> = ::std::vec::Vec::new();
-        let __rope_rows = ctx.tokens.and_then(|__t| metal_rope_rows(__t.positions()));
-        let tokens = match (&__rope_rows, ctx.tokens) {
-            (::core::option::Option::Some(_), ::core::option::Option::Some(__t)) => {
+        let __rope_rows = rows.tokens().and_then(|__t| metal_rope_rows(__t.positions()));
+        let rows = match (&__rope_rows, rows) {
+            (
+                ::core::option::Option::Some(_),
+                ::scratchy_target_metal::interpreter::metal::ForwardRows::Tokens(__t),
+            ) => {
                 __mrope_ident_vec.extend(0..__t.num_tokens() as u32);
-                ::core::option::Option::Some(__t.at_positions(
+                ::scratchy_target_metal::interpreter::metal::ForwardRows::Tokens(__t.at_positions(
                     ::scratchy_target_metal::interpreter::metal::Positions::Flat(
                         __mrope_ident_vec.as_slice(),
                     ),
                 ))
             }
-            (_, __tokens) => __tokens,
+            (_, __rows) => __rows,
         };
         let mrope_cos_sin = __rope_rows.as_deref();
     };
@@ -2083,23 +2086,36 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 .unwrap_or_else(|e| ::core::panic!("{e}"))
         }
 
-        /// The runtime inputs `ctx` carries for a forward of `num_tokens` tokens, handed to `run`:
-        /// they borrow the host slices `ctx` holds and the rows built here. Refused
-        /// when they name no rows to sample (`ForwardError::EmptySequence`).
+        /// The runtime inputs `ctx` carries for a forward on `pool` — a vision tower's of
+        /// `num_tokens` patch rows; a decoder's step names its own tokens — handed to `run`: they
+        /// borrow the host slices `ctx` holds and the rows built here. Refused when they name no
+        /// rows to sample (`ForwardError::EmptySequence`).
         ///
         /// # Safety
         /// Every view in `ctx` (the vision, hidden-state and embed inputs) points at host-visible
         /// memory of its size.
         #[cfg(scratchy_target = "metal")]
         unsafe fn with_forward_inputs<R>(
+            pool: &::scratchy_target_metal::interpreter::metal::MetalWorkerPool<Weights>,
             ctx: &crate::__gpu::ForwardCtx,
             num_tokens: u64,
             run: impl FnOnce(&::scratchy_target_metal::interpreter::metal::ForwardInputs<'_>) -> R,
         ) -> ::core::result::Result<R, ::scratchy_target_metal::interpreter::metal::ForwardError> {
-            // The step's host input slices are ctx's: its tokens (a decoder's, already cut to the
-            // step's shape; a vision tower has none) and the rows' bounds, handed on whole.
-            let n = num_tokens as usize;
-            let cu_seqlens_q = ctx.cu_seqlens_q;
+            // The step's host input slices are ctx's: a decoder's step, cut to its shape at the
+            // pool's block-table stride, or a tower's patch rows and their per-image bounds.
+            let rows = match ctx.step {
+                ::scratchy_target_metal::interpreter::metal::StepInputs::Tokens(step) => {
+                    ::scratchy_target_metal::interpreter::metal::ForwardRows::Tokens(pool.tokens(step))
+                }
+                ::scratchy_target_metal::interpreter::metal::StepInputs::Patches { cu_seqlens } => {
+                    ::scratchy_target_metal::interpreter::metal::ForwardRows::Patches {
+                        rows: num_tokens as u32,
+                        cu_seqlens,
+                    }
+                }
+            };
+            let n = rows.num_tokens() as usize;
+            let cu_seqlens_q = rows.cu_seqlens_q();
 
             // The rows the forward samples (`None`: each sequence's last), resolved once here
             // for every reader of the inputs: the lm_head leaves their logits at the front of
@@ -2207,9 +2223,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             // as they are) on 1D-rope arches.
             #mrope_runtime_block
             let inputs = ::scratchy_target_metal::interpreter::metal::ForwardInputs {
-                num_tokens: num_tokens as u32,
-                tokens,
-                cu_seqlens_q,
+                rows,
                 // Block-diagonal span labels — wired from the request's block
                 // annotations via ForwardCtx; `None` until that path is
                 // populated (buffer stays zeroed ⇒ span mask inert).
@@ -2263,7 +2277,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 "a forward asked the host for hidden rows of a pool that runs in another's arena \
                  (an MTP head's)"
             );
-            let n = num_tokens as usize;
 
             // ── Run forward + copy logits out ─────────────────────
             //
@@ -2277,7 +2290,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             // handle clone — no copy) so the caller can read
             // `[sampled rows, vocab_size]` f16 logits without taking
             // ownership of the worker's arena.
-            with_forward_inputs(ctx, num_tokens, |inputs| {
+            with_forward_inputs(pool, ctx, num_tokens, |inputs| {
+                let n = inputs.num_tokens() as usize;
                 let rows = #terminal_rows;
                 // Adapter: pool's tail receives `(encoder, worker, runtime, bucket)`
                 // and returns `Result<(), ForwardError>`. The public hook
@@ -2360,7 +2374,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             .and_then(::core::convert::identity)
             // A command buffer the GPU failed (an out-of-memory, say) fails this step, not the
             // worker thread: the executor fails its requests and schedules again. Any other error
-            // is an invariant the forward broke (no bucket fits, a block table of the wrong width,
+            // is an invariant the forward broke (no bucket fits, an input past its buffer,
             // KV not mapped), which still stops the server.
             .map_err(|e| match e {
                 ::scratchy_target_metal::interpreter::metal::ForwardError::ExecutionFailed(_) => {
@@ -2402,7 +2416,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     >,
                 ) -> ::core::result::Result<(), ::std::string::String> {
                     let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
-                    with_forward_inputs(ctx, num_tokens, |inputs| self.0.then(inputs, encoder))
+                    let pool = self.0.pool();
+                    with_forward_inputs(pool, ctx, num_tokens, |inputs| self.0.then(inputs, encoder))
                         .and_then(::core::convert::identity)
                         .map_err(|e| format!("Onto::then: {e}"))
                 }
@@ -2445,7 +2460,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 }
             }
             let pool = resident_metal_pool(wm, ctx, device);
-            with_forward_inputs(ctx, num_tokens, |inputs| pool.forward_onto(inputs, encoder))
+            with_forward_inputs(pool, ctx, num_tokens, |inputs| pool.forward_onto(inputs, encoder))
                 .and_then(::core::convert::identity)
                 .map(|onto| ::std::boxed::Box::new(Onto(onto))
                     as ::std::boxed::Box<dyn ::scratchy_target_metal::model::MetalForwardOnto + 'w>)
@@ -2475,7 +2490,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             body: ::scratchy_target_metal::model::MetalChainBody<'_>,
         ) -> ::core::result::Result<(), ::std::string::String> {
             let pool = resident_metal_pool(wm, ctx, device);
-            with_forward_inputs(ctx, num_tokens, |inputs| {
+            with_forward_inputs(pool, ctx, num_tokens, |inputs| {
                 // The bucket of iter 0's tokens, at the door. The chain's shape is constant across
                 // iters, so every iter plays it, at its tokens.
                 let bucket = pool

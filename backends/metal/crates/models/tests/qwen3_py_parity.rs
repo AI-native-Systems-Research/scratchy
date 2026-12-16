@@ -27,7 +27,8 @@ use half::bf16;
 use objc2_metal::MTLCreateSystemDefaultDevice;
 use scratchy_target_metal::kv_cache::KvCachePool;
 use scratchy_target_metal::{
-    DType, ForwardCtx, GpuDevice, GpuWeights, KvSlots, MetalAllocator, Positions, TokenInputs,
+    DType, ForwardCtx, GpuDevice, GpuWeights, KvSlots, MetalAllocator, Positions, StepInputs,
+    StepTokens,
 };
 use std::sync::Arc;
 
@@ -200,15 +201,19 @@ fn qwen3_py_carrier_parity() {
     let kv_slots = KvSlots {
         slot_mapping: &slot_mapping,
         seqused_k: &seqused_k,
-        block_table: &block_table,
         // One sequence: its row is the whole table.
-        stride: block_table.len(),
+        block_table: &block_table,
         sliding_slot_mappings: &[],
         sliding_block_tables: &[],
     };
     let ctx = ForwardCtx {
-        tokens: Some(TokenInputs::new(n, &ids, Positions::Flat(&pos), kv_slots)),
-        cu_seqlens_q: &cu_seqlens,
+        step: StepInputs::Tokens(StepTokens {
+            num_tokens: n,
+            input_ids: &ids,
+            positions: Positions::Flat(&pos),
+            cu_seqlens_q: &cu_seqlens,
+            kv: kv_slots,
+        }),
         span_ids: None,
         max_seqlen_q: n,
         max_seqlen_k: n,

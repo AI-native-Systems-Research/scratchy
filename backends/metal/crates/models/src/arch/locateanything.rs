@@ -262,8 +262,9 @@ mod green_gate {
         let sin_view = unsafe { sin.as_view() };
         let freqs_view = unsafe { freqs.as_view() };
         let ctx = ForwardCtx {
-            tokens: None,
-            cu_seqlens_q: &cu_seqlens_q,
+            step: scratchy_target_metal::StepInputs::Patches {
+                cu_seqlens: &cu_seqlens_q,
+            },
             span_ids: None,
             max_seqlen_q: max_seqlen,
             max_seqlen_k: 0,

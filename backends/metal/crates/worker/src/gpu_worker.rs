@@ -3339,21 +3339,20 @@ fn metal_chain_dispatch(
     // Draft K-step chain is single-group (no SWA ring) — no sliding groups.
     // Its iter-0 inputs are the request's host slices, one position a token.
     let ctx = scratchy_target_metal::ForwardCtx {
-        tokens: Some(scratchy_target_metal::TokenInputs::new(
-            req.num_tokens,
-            req.input_ids,
-            scratchy_target_metal::Positions::Flat(req.positions),
-            scratchy_target_metal::KvSlots {
+        step: scratchy_target_metal::StepInputs::Tokens(scratchy_target_metal::StepTokens {
+            num_tokens: req.num_tokens,
+            input_ids: req.input_ids,
+            positions: scratchy_target_metal::Positions::Flat(req.positions),
+            cu_seqlens_q: req.cu_seqlens_q,
+            kv: scratchy_target_metal::KvSlots {
                 slot_mapping: req.slot_mapping,
                 seqused_k: req.seqused_k,
                 block_table: req.block_table,
-                stride: req.block_table_stride,
                 // This path (non-paged / draft warmup) has no sliding groups.
                 sliding_slot_mappings: &[],
                 sliding_block_tables: &[],
             },
-        )),
-        cu_seqlens_q: req.cu_seqlens_q,
+        }),
         span_ids: None,
         max_seqlen_q: req.max_seqlen_q,
         max_seqlen_k: req.max_seqlen_k,
@@ -3825,20 +3824,19 @@ impl MetalWorker {
         // The step's inputs are the request's host slices: its own positions (MRoPE's `[3, n]`
         // on an image-bearing step) and every KV-cache group's tables.
         let ctx = scratchy_target_metal::ForwardCtx {
-            tokens: Some(scratchy_target_metal::TokenInputs::new(
-                req.num_tokens,
-                req.input_ids,
-                scratchy_target_metal::Positions::of_step(req.positions, req.num_tokens),
-                scratchy_target_metal::KvSlots {
+            step: scratchy_target_metal::StepInputs::Tokens(scratchy_target_metal::StepTokens {
+                num_tokens: req.num_tokens,
+                input_ids: req.input_ids,
+                positions: scratchy_target_metal::Positions::of_step(req.positions, req.num_tokens),
+                cu_seqlens_q: req.cu_seqlens_q,
+                kv: scratchy_target_metal::KvSlots {
                     slot_mapping: req.slot_mapping,
                     seqused_k: req.seqused_k,
                     block_table: req.block_table,
-                    stride: req.block_table_stride,
                     sliding_slot_mappings: req.sliding_slot_mappings,
                     sliding_block_tables: req.sliding_block_tables,
                 },
-            )),
-            cu_seqlens_q: req.cu_seqlens_q,
+            }),
             span_ids: req.span_ids,
             max_seqlen_q: req.max_seqlen_q,
             max_seqlen_k: req.max_seqlen_k,
@@ -5484,24 +5482,22 @@ fn head_ctx<'c>(
     device_inputs: &'c [DeviceInput],
     reads: scratchy_target_metal::ForwardReads,
 ) -> scratchy_target_metal::ForwardCtx<'c> {
-    let num_seqs = req.seqused_k.len();
     // The request's host slices, one position a token.
     scratchy_target_metal::ForwardCtx {
-        tokens: Some(scratchy_target_metal::TokenInputs::new(
-            req.num_tokens,
-            req.input_ids,
-            scratchy_target_metal::Positions::Flat(req.positions),
-            scratchy_target_metal::KvSlots {
+        step: scratchy_target_metal::StepInputs::Tokens(scratchy_target_metal::StepTokens {
+            num_tokens: req.num_tokens,
+            input_ids: req.input_ids,
+            positions: scratchy_target_metal::Positions::Flat(req.positions),
+            cu_seqlens_q: req.cu_seqlens_q,
+            kv: scratchy_target_metal::KvSlots {
                 slot_mapping: req.slot_mapping,
                 seqused_k: req.seqused_k,
                 block_table: req.block_table,
-                stride: req.block_table_stride,
                 // A head reading its target's KV reads each layer's group's table (gemma4 SWA).
                 sliding_slot_mappings: req.sliding_slot_mappings,
                 sliding_block_tables: req.sliding_block_tables,
             },
-        )),
-        cu_seqlens_q: &req.cu_seqlens_q[..num_seqs + 1],
+        }),
         span_ids: None,
         max_seqlen_q: req.max_seqlen_q,
         max_seqlen_k: req.max_seqlen_k,
@@ -7661,12 +7657,11 @@ impl Worker for MetalWorker {
             .map(|p| p.max_blocks_per_seq)
             .unwrap_or_else(|| self.kv_block_cap(usize::MAX));
         let runtime_max_blocks = attn.block_ids.iter().map(|b| b.len()).max().unwrap_or(0);
-        // `.max(runtime_max_blocks)` is a defensive floor only: the scheduler
-        // caps admission at max_model_len so a sequence never holds more than
-        // `kernel_block_table_stride` blocks — but if it ever did, growing the
-        // stride keeps the host write self-consistent (the kernel would still
-        // read its baked stride; this never under-runs the host buffer).
-        let max_blocks_eff = kernel_block_table_stride.max(runtime_max_blocks).max(1);
+        // Every row is exactly the stride the forward cuts the table at (the pool's KV cap
+        // rung, this pool's `max_blocks_per_seq`): the scheduler caps admission at
+        // max_model_len, so a sequence never holds more blocks than a row, and a row is never
+        // wider than the tapes read it.
+        let max_blocks_eff = kernel_block_table_stride.max(1);
         let mut block_table_u32: Vec<u32> = vec![0u32; num_reqs * max_blocks_eff];
         if runtime_max_blocks > 0 {
             for (i, blocks) in attn.block_ids.iter().enumerate() {
@@ -7677,7 +7672,7 @@ impl Worker for MetalWorker {
                 } else {
                     None
                 };
-                for (j, &bid) in blocks.iter().enumerate() {
+                for (j, &bid) in blocks.iter().take(max_blocks_eff).enumerate() {
                     let mut entry = bid as u32;
                     if ann.is_some_and(|a| {
                         a.get(&j)
@@ -8530,21 +8525,20 @@ impl Worker for MetalWorker {
                             unsafe { &*(dkv_addr as *const KvCachePool) };
                         // The host slices it reads, one position a token.
                         let ctx = scratchy_target_metal::ForwardCtx {
-                            tokens: Some(scratchy_target_metal::TokenInputs::new(
-                                lock_num_tokens,
-                                lock_input_ids,
-                                scratchy_target_metal::Positions::Flat(lock_positions),
-                                scratchy_target_metal::KvSlots {
-                                    slot_mapping: lock_slot_mapping,
-                                    seqused_k: lock_seqused_k,
-                                    block_table: lock_block_table,
-                                    stride: lock_block_table_stride,
-                                    // Spec-9 chain is single-group (no sliding groups).
-                                    sliding_slot_mappings: &[],
-                                    sliding_block_tables: &[],
+                            step: scratchy_target_metal::StepInputs::Tokens(scratchy_target_metal::StepTokens {
+                                num_tokens: lock_num_tokens,
+                                input_ids: lock_input_ids,
+                                positions: scratchy_target_metal::Positions::Flat(lock_positions),
+                                cu_seqlens_q: lock_cu_seqlens,
+                                kv: scratchy_target_metal::KvSlots {
+                                        slot_mapping: lock_slot_mapping,
+                                        seqused_k: lock_seqused_k,
+                                        block_table: lock_block_table,
+                                        // Spec-9 chain is single-group (no sliding groups).
+                                        sliding_slot_mappings: &[],
+                                        sliding_block_tables: &[],
                                 },
-                            )),
-                            cu_seqlens_q: lock_cu_seqlens,
+                            }),
                             span_ids: None,
                             max_seqlen_q: lock_max_q,
                             max_seqlen_k: lock_max_k,

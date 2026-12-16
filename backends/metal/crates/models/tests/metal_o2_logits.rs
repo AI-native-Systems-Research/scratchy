@@ -42,7 +42,7 @@ use scratchy_target_metal::sparse_kv::{KvMapper, SparseStores};
 use scratchy_target_metal::weights::GpuWeights;
 use scratchy_target_metal::{
     DType, ForwardCtx, ForwardCtxHandle, ForwardDeviceHandle, GpuDevice, KvSlots, MetalAllocator,
-    MetalMem, PoolMem, Positions, TokenInputs, detect_device,
+    MetalMem, PoolMem, Positions, StepTokens, detect_device,
 };
 use scratchy_target_metal::{MetalWeights, try_load};
 use sha2::{Digest, Sha256};
@@ -505,20 +505,19 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
     let kv_slots = KvSlots {
         slot_mapping: &s.slot_mappings[0],
         seqused_k: &s.seqused_k,
-        block_table: &s.block_tables[0],
         // One sequence: its row is the whole table.
-        stride: s.block_tables[0].len(),
+        block_table: &s.block_tables[0],
         sliding_slot_mappings: &sliding_slot_mappings,
         sliding_block_tables: &sliding_block_tables,
     };
     let ctx = ForwardCtx {
-        tokens: Some(TokenInputs::new(
-            n,
-            &s.ids,
-            Positions::Flat(&s.positions),
-            kv_slots,
-        )),
-        cu_seqlens_q: &s.cu_seqlens_q,
+        step: scratchy_target_metal::StepInputs::Tokens(StepTokens {
+            num_tokens: n,
+            input_ids: &s.ids,
+            positions: Positions::Flat(&s.positions),
+            cu_seqlens_q: &s.cu_seqlens_q,
+            kv: kv_slots,
+        }),
         span_ids: None,
         max_seqlen_q: n,
         max_seqlen_k: s.seqused_k[0] as usize,

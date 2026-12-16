@@ -15,7 +15,7 @@
 //! field (metal is single-device).
 
 use crate::TensorView;
-use crate::interpreter::metal::TokenInputs;
+use crate::interpreter::metal::StepInputs;
 use crate::kv_cache::KvCachePool;
 use scratchy_state_decoder_gdn::pool::GdnStatePool;
 
@@ -35,13 +35,11 @@ pub struct HiddenRowsOut<'a> {
 /// fields, which is the extension point. RoPE caches live on the emitted
 /// per-arch `Weights` struct (built inside `Weights::load`), not threaded here.
 pub struct ForwardCtx<'a> {
-    /// A paged decoder's per-token step inputs and the KV tables they address, all at once, cut
-    /// to the step's shape ([`TokenInputs::new`]): `Some` on every decoder forward, `None` on a
-    /// vision tower (which consumes pixels / freqs / cu_seqlens instead).
-    pub tokens: Option<TokenInputs<'a>>,
-    /// `[num_seqs + 1]` u32 cumulative row boundaries, read whole: a decoder's sequences, a
-    /// tower's images. Every forward segments its rows by it.
-    pub cu_seqlens_q: &'a [u32],
+    /// The forward's rows, whole as the caller holds them: a paged decoder's step inputs and the
+    /// KV tables they address — which the pool that runs it cuts to the step's shape
+    /// ([`crate::interpreter::metal::MetalWorkerPool::tokens`]) — or a vision tower's patch rows'
+    /// per-image bounds (it consumes pixels / freqs instead).
+    pub step: StepInputs<'a>,
     /// Per-TOKEN SPAN LABEL for block-diagonal span attention (`0` =
     /// shared/query — attends everything; `first_token+1` = a Relocatable span —
     /// attends only `[first_token, q_pos]`). One entry per token (NOT per block),
@@ -102,9 +100,9 @@ pub struct ForwardCtx<'a> {
     pub hidden_out: Option<HiddenRowsOut<'a>>,
     /// Qwen2.5-VL: cu_seqlens for the per-window segmentation. `None` outside
     /// windowed-attention vision arches; `Some`, the tower's full-attention layers read the
-    /// per-image segmentation, [`Self::cu_seqlens_q`].
+    /// per-image segmentation, its [`StepInputs::Patches`] bounds.
     pub vision_cu_seqlens_window: Option<TensorView<'a>>,
-    /// Qwen2.5-VL: max segment length under [`Self::cu_seqlens_q`], on a windowed tower.
+    /// Qwen2.5-VL: max segment length under its per-image bounds, on a windowed tower.
     pub vision_max_seqlen_full: Option<usize>,
     /// Qwen2.5-VL: max segment length under [`Self::vision_cu_seqlens_window`].
     pub vision_max_seqlen_window: Option<usize>,

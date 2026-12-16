@@ -81,17 +81,16 @@ impl<'a> Positions<'a> {
 }
 
 /// A paged step's KV addressing, whole as its request holds it: what [`TokenInputs::new`] cuts
-/// to the step's tokens and `[num_seqs, stride]` tables.
+/// to the step's tokens and `[num_seqs, stride]` tables, at the stride of the pool that runs it.
 #[derive(Clone, Copy)]
 pub struct KvSlots<'a> {
     /// Group 0's KV slot per token, at least the step's tokens.
     pub slot_mapping: &'a [u32],
-    /// Each sequence's used KV length, `[num_seqs]`: it names the step's sequences.
+    /// Each sequence's used KV length, at least the step's sequences.
     pub seqused_k: &'a [u32],
-    /// Group 0's block table, at least `[num_seqs, stride]`.
+    /// Group 0's block table, at least `[num_seqs, stride]` at the pool's stride; empty for a
+    /// step that addresses no paged block (a drafter's, whose rings are its KV).
     pub block_table: &'a [u32],
-    /// Every group's block-table row width.
-    pub stride: usize,
     /// Sliding KV-cache groups (gemma4 SWA): group `s + 1`'s slot mapping at `s`, as
     /// [`Self::slot_mapping`]. Empty on a model of one group.
     pub sliding_slot_mappings: &'a [&'a [u32]],
@@ -99,36 +98,63 @@ pub struct KvSlots<'a> {
     pub sliding_block_tables: &'a [&'a [u32]],
 }
 
-/// A paged decoder forward's step inputs: its tokens' ids, positions and KV slots, and the
-/// per-sequence KV lengths and `[num_seqs, stride]` block tables those slots belong to, every one
-/// a borrowed host slice the forward writes into its runtime input buffers (no device buffer
-/// carries one). [`Self::new`] is the one place they are cut to the step's shape: every reader
-/// reads exactly the step's tokens and rows.
+/// A paged decoder step's inputs, whole as its request holds them: what the pool that runs it
+/// cuts to the step's shape ([`super::MetalWorkerPool::tokens`]).
+#[derive(Clone, Copy)]
+pub struct StepTokens<'a> {
+    /// The step's tokens.
+    pub num_tokens: usize,
+    /// The tokens' ids, at least `num_tokens`.
+    pub input_ids: &'a [u32],
+    /// The tokens' positions, at least `num_tokens` of them.
+    pub positions: Positions<'a>,
+    /// `[num_seqs + 1]` cumulative row bounds: they name the step's sequences.
+    pub cu_seqlens_q: &'a [u32],
+    /// The KV slots and tables the tokens address.
+    pub kv: KvSlots<'a>,
+}
+
+/// A paged decoder forward's step inputs: its tokens' ids, positions and KV slots, its sequences'
+/// row bounds, KV lengths and `[num_seqs, stride]` block tables, every one a borrowed host slice
+/// the forward writes into its runtime input buffers (no device buffer carries one). [`Self::new`]
+/// is the one place they are cut to the step's shape — its tokens from the step's count, its
+/// sequences from `cu_seqlens_q`, its table rows at the stride of the pool that runs it, which
+/// alone mints one ([`super::MetalWorkerPool::tokens`]) — so every reader reads exactly the
+/// step's tokens and rows.
 #[derive(Clone, Copy)]
 pub struct TokenInputs<'a> {
     input_ids: &'a [u32],
     positions: Positions<'a>,
+    cu_seqlens_q: &'a [u32],
     kv: KvSlots<'a>,
+    stride: MaxBlocksPerSeq,
 }
 
 impl<'a> TokenInputs<'a> {
-    /// The step of `num_tokens` tokens over `kv.seqused_k`'s sequences: each per-token input cut
-    /// to `num_tokens`, each block table to `[num_seqs, kv.stride]`.
-    pub fn new(
-        num_tokens: usize,
-        input_ids: &'a [u32],
-        positions: Positions<'a>,
-        kv: KvSlots<'a>,
-    ) -> Self {
-        let table = kv.seqused_k.len() * kv.stride;
+    /// `step`, cut to its shape: each per-token input to its tokens, its KV lengths to the
+    /// sequences `cu_seqlens_q` bounds, each block table to `[num_seqs, stride]`, `stride` the KV
+    /// cap rung the pool's tapes read the tables at.
+    pub(super) fn new(step: StepTokens<'a>, stride: MaxBlocksPerSeq) -> Self {
+        let (n, kv) = (step.num_tokens, step.kv);
+        let num_seqs = step.cu_seqlens_q.len().saturating_sub(1);
+        // A step addressing no paged block names no table, at any stride.
+        let rows = if kv.block_table.is_empty() {
+            0
+        } else {
+            num_seqs
+        };
+        let table = rows * stride.get() as usize;
         Self {
-            input_ids: &input_ids[..num_tokens],
-            positions: positions.cut(num_tokens),
+            input_ids: &step.input_ids[..n],
+            positions: step.positions.cut(n),
+            cu_seqlens_q: step.cu_seqlens_q,
             kv: KvSlots {
-                slot_mapping: &kv.slot_mapping[..num_tokens],
+                slot_mapping: &kv.slot_mapping[..n],
+                seqused_k: &kv.seqused_k[..num_seqs],
                 block_table: &kv.block_table[..table],
                 ..kv
             },
+            stride,
         }
     }
 
@@ -138,11 +164,7 @@ impl<'a> TokenInputs<'a> {
     where
         'a: 'b,
     {
-        TokenInputs {
-            input_ids: self.input_ids,
-            positions,
-            kv: self.kv,
-        }
+        TokenInputs { positions, ..self }
     }
 
     /// The step's tokens.
@@ -160,14 +182,19 @@ impl<'a> TokenInputs<'a> {
         self.positions
     }
 
+    /// `[num_seqs + 1]` cumulative row bounds of the step's sequences.
+    pub fn cu_seqlens_q(&self) -> &'a [u32] {
+        self.cu_seqlens_q
+    }
+
     /// `[num_seqs]` used KV length per sequence.
     pub fn seqused_k(&self) -> &'a [u32] {
         self.kv.seqused_k
     }
 
-    /// Every group's block-table row width.
-    pub fn stride(&self) -> usize {
-        self.kv.stride
+    /// Every group's block-table row width: the pool's KV cap rung.
+    pub fn stride(&self) -> MaxBlocksPerSeq {
+        self.stride
     }
 
     /// Each KV-cache group's `[num_tokens]` slot mapping, in group order (group 0, then the
@@ -191,6 +218,51 @@ impl<'a> TokenInputs<'a> {
     }
 }
 
+/// A forward's rows as its caller holds them ([`crate::ForwardCtx::step`]): a paged decoder's
+/// step, whole, or a vision tower's patch rows.
+#[derive(Clone, Copy)]
+pub enum StepInputs<'a> {
+    /// A paged decoder's step, which the pool that runs it cuts to its shape.
+    Tokens(StepTokens<'a>),
+    /// A vision tower's patch rows, `cu_seqlens` (`[num_images + 1]`) bounding each image's.
+    Patches { cu_seqlens: &'a [u32] },
+}
+
+/// A forward's rows: what picks its bucket and segments its attention.
+#[derive(Clone, Copy)]
+pub enum ForwardRows<'a> {
+    /// A paged decoder's step, cut to its shape: its tokens are its rows.
+    Tokens(TokenInputs<'a>),
+    /// A vision tower's `rows` patch rows, `cu_seqlens` (`[num_images + 1]`) bounding each image's.
+    Patches { rows: u32, cu_seqlens: &'a [u32] },
+}
+
+impl<'a> ForwardRows<'a> {
+    /// The forward's rows: a decoder's tokens, a tower's patches.
+    pub fn num_tokens(&self) -> u32 {
+        match self {
+            Self::Tokens(t) => t.num_tokens() as u32,
+            Self::Patches { rows, .. } => *rows,
+        }
+    }
+
+    /// `[num_seqs + 1]` cumulative bounds of the rows' sequences: a decoder's, a tower's images.
+    pub fn cu_seqlens_q(&self) -> &'a [u32] {
+        match self {
+            Self::Tokens(t) => t.cu_seqlens_q(),
+            Self::Patches { cu_seqlens, .. } => cu_seqlens,
+        }
+    }
+
+    /// A decoder's step inputs; `None` on a vision tower.
+    pub fn tokens(&self) -> Option<TokenInputs<'a>> {
+        match self {
+            Self::Tokens(t) => Some(*t),
+            Self::Patches { .. } => None,
+        }
+    }
+}
+
 /// One forward step's runtime inputs.
 ///
 /// The bucket chosen at the door ([`super::bucket::bucket`])
@@ -200,22 +272,17 @@ impl<'a> TokenInputs<'a> {
 /// against the worker's runtime buffer sizes happens before any GPU
 /// work is submitted, so a malformed input never partially executes.
 ///
-/// `num_tokens` is the *real* token count for this step. It selects
+/// The rows' count ([`Self::num_tokens`]) is the *real* row count for this step. It selects
 /// the bucket (smallest `bucket_m >= num_tokens`). The shader still processes
 /// `bucket_m` work units — anything past `num_tokens` is padding the
 /// worker fills with whatever was last in the runtime buffer; the
 /// model owns interpreting the result for `[0, num_tokens)` only.
 pub struct ForwardInputs<'a> {
-    /// Number of real tokens this step processes.
-    pub num_tokens: u32,
-    /// A paged decoder's token inputs and KV tables, all at once; `None` on a vision tower, which
-    /// reads pixels / freqs / [`Self::cu_seqlens_q`] instead. The pool writes each KV-cache
-    /// group's slot mapping and block table into `RuntimeBindings::slot_mappings[g]` /
-    /// `block_tables[g]`.
-    pub tokens: Option<TokenInputs<'a>>,
-    /// `[num_seqs + 1]` u32 — cumulative sequence boundaries of the forward's rows (a decoder's
-    /// sequences, a tower's images).
-    pub cu_seqlens_q: &'a [u32],
+    /// The forward's rows: a paged decoder's step inputs and KV tables, all at once, cut to its
+    /// shape — the pool writes each KV-cache group's slot mapping and block table into
+    /// `RuntimeBindings::slot_mappings[g]` / `block_tables[g]` — or a vision tower's patch rows,
+    /// which read pixels / freqs instead. Either names its count and its sequences' bounds.
+    pub rows: ForwardRows<'a>,
     /// `[num_logical_blocks]` u32 — per-block SPAN LABEL for block-diagonal
     /// span attention (`0` = shared/query, `k+1` = k-th Relocatable span).
     /// `None` ⇒ no spans ⇒ the kernel's span buffer stays zeroed (mask inert).
@@ -302,7 +369,22 @@ pub struct ForwardInputs<'a> {
     pub backbone_rows: Option<&'a [u8]>,
 }
 
-impl ForwardInputs<'_> {
+impl<'a> ForwardInputs<'a> {
+    /// The forward's real rows ([`ForwardRows::num_tokens`]).
+    pub fn num_tokens(&self) -> u32 {
+        self.rows.num_tokens()
+    }
+
+    /// `[num_seqs + 1]` cumulative bounds of the forward's rows' sequences.
+    pub fn cu_seqlens_q(&self) -> &'a [u32] {
+        self.rows.cu_seqlens_q()
+    }
+
+    /// A decoder's step inputs; `None` on a vision tower.
+    pub fn tokens(&self) -> Option<TokenInputs<'a>> {
+        self.rows.tokens()
+    }
+
     /// How many rows the forward samples ([`Self::sampled_rows`]).
     pub fn sampled_row_count(&self) -> crate::tape::ids::SampledRowCount {
         crate::tape::ids::SampledRowCount(self.sampled_rows.len() as u32)
@@ -317,7 +399,7 @@ impl ForwardInputs<'_> {
 
     /// The sequences the forward's rows belong to, from [`Self::cu_seqlens_q`]: at least one.
     pub fn num_seqs(&self) -> usize {
-        self.cu_seqlens_q.len().saturating_sub(1).max(1)
+        self.cu_seqlens_q().len().saturating_sub(1).max(1)
     }
 }
 
@@ -686,13 +768,6 @@ pub enum ForwardError {
     /// A caller-supplied followup hook (e.g. argmax encode + wait
     /// chained on the forward CB's shared event) failed.
     Followup(String),
-    /// A step's block table of `len` entries is not `num_seqs` rows of the KV cap rung's width,
-    /// the stride the pool's tapes read it at.
-    BlockTableWidth {
-        len: usize,
-        num_seqs: usize,
-        rung: MaxBlocksPerSeq,
-    },
     /// A step names group-0 block `block`, past the `mapped` its int8 stores are mapped
     /// through: its caller grows them first (`SparseRegistry::reach`), or the forward would read
     /// un-wired memory.
@@ -749,16 +824,6 @@ impl std::fmt::Display for ForwardError {
             Self::Followup(msg) => {
                 write!(f, "MetalWorkerPool::forward: followup hook failed: {msg}")
             }
-            Self::BlockTableWidth {
-                len,
-                num_seqs,
-                rung,
-            } => write!(
-                f,
-                "MetalWorkerPool::forward: a block table of {len} entries is not {num_seqs} \
-                 rows of the KV cap rung's {} blocks",
-                rung.get()
-            ),
             Self::KvNotMapped { block, mapped } => write!(
                 f,
                 "MetalWorkerPool::forward: block {block} is past the {mapped} blocks the \

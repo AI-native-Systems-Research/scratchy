@@ -283,21 +283,19 @@ impl WrittenExtents {
 }
 
 /// A forward's runtime-input writes, made by the device at the head of its command buffer: the
-/// forward before it may still be reading those buffers. The host writes only `staged`.
-#[derive(Debug)]
+/// forward before it may still be reading those buffers. The host writes only `staged`. A worker
+/// keeps one, cleared for each forward it runs: the room its forwards grew stays theirs.
+#[derive(Debug, Default)]
 pub struct InputWrites {
     pub(super) staged: Vec<u8>,
     pub(super) ops: Vec<InputWrite>,
 }
 
 impl InputWrites {
-    /// None yet, room for `bytes` staged: a forward's staged bytes grow in place up to it, never
-    /// moving what they hold.
-    pub(super) fn with_capacity(bytes: usize) -> Self {
-        Self {
-            staged: Vec::with_capacity(bytes),
-            ops: Vec::new(),
-        }
+    /// None yet, every byte of room the earlier forwards grew kept.
+    pub(super) fn clear(&mut self) {
+        self.staged.clear();
+        self.ops.clear();
     }
 
     /// `src`, staged for the head of `to`.

@@ -322,8 +322,9 @@ impl<W: VisionArchWeights> MultimodalForward for VisionWrapper<W> {
         let sin_view = unsafe { sin.as_view() };
         // A vision encoder has no token ids, positions or paged KV cache.
         let ctx = ForwardCtx {
-            tokens: None,
-            cu_seqlens_q: &cu_seqlens_q,
+            step: crate::StepInputs::Patches {
+                cu_seqlens: &cu_seqlens_q,
+            },
             span_ids: None,
             max_seqlen_q: max_seqlen,
             max_seqlen_k: 0,

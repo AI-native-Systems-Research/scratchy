@@ -54,7 +54,7 @@ mod imp {
     use scratchy_target_metal::try_load;
     use scratchy_target_metal::{
         DType, ForwardCtx, GpuDevice, GpuWeights, KvSlots, MetalAllocator, MetalMem, Positions,
-        TokenInputs,
+        StepInputs, StepTokens,
     };
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -516,24 +516,21 @@ mod imp {
             let kv_slots = KvSlots {
                 slot_mapping: &slot_mapping[start..end],
                 seqused_k: &su,
+                // Rows of NUM_BLOCKS: the pool is built with
+                // `max_blocks_per_seq = NUM_BLOCKS.max(1)`, and its tapes read
+                // the tables at that rung — the stride it cuts them at.
                 block_table: &block_table,
-                // Row stride = NUM_BLOCKS: the pool is built with
-                // `max_blocks_per_seq = NUM_BLOCKS.max(1)`, and the macro
-                // bakes the kernel's MAX_BLOCKS_PER_SEQ from that same pool
-                // value — so host stride == kernel stride by construction
-                // (the worker's own rule).
-                stride: NUM_BLOCKS,
                 sliding_slot_mappings: &step_sliding_sm,
                 sliding_block_tables: &step_sliding_bt,
             };
             let ctx = ForwardCtx {
-                tokens: Some(TokenInputs::new(
-                    len,
-                    &ids[start..end],
-                    Positions::Flat(&pos[start..end]),
-                    kv_slots,
-                )),
-                cu_seqlens_q: &cu,
+                step: StepInputs::Tokens(StepTokens {
+                    num_tokens: len,
+                    input_ids: &ids[start..end],
+                    positions: Positions::Flat(&pos[start..end]),
+                    cu_seqlens_q: &cu,
+                    kv: kv_slots,
+                }),
                 span_ids: None,
                 max_seqlen_q: len,
                 max_seqlen_k: end,

@@ -30,7 +30,7 @@ use crate::specialized_pipeline_cache::SpecializedPipelineCache;
 use super::bucket::{BakedBuckets, Buckets, bucket};
 use super::forward::{
     CommitFeedback, Deferral, Delivered, DeviceInputInto, ForwardError, ForwardInputs,
-    ForwardReads, InFlight,
+    ForwardReads, InFlight, StepTokens, TokenInputs,
 };
 use super::lowered::PlayedTape;
 use super::pipelines::SpecializedPipelines;
@@ -296,10 +296,9 @@ pub struct PooledWorker<W: CanonicalParams> {
     staging: [Staging; 2],
     /// The slot the next checkout takes.
     next_staging: usize,
-    /// The most bytes one forward on this worker staged ([`InputWrites`]): the next one's are
-    /// sized for it up front, so a step's block tables never grow them past their room, which
-    /// copied every byte staged before.
-    staged_peak: std::sync::atomic::AtomicUsize,
+    /// Its forwards' input writes ([`InputWrites`]), one forward's at a time: each forward clears
+    /// and refills them in place, so their room, once grown, is every later forward's.
+    writes: InputWrites,
 }
 
 /// One of a [`PooledWorker`]'s staging slots: its buffer, and those a larger one replaced, kept
@@ -1059,6 +1058,13 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         }
     }
 
+    /// `step` cut to its shape at the KV cap rung this pool's tapes read its block tables at
+    /// ([`TokenInputs::new`]): the one way a forward's token inputs are made, so their tables'
+    /// stride is always the one the forward that writes them reads.
+    pub fn tokens<'a>(&self, step: StepTokens<'a>) -> TokenInputs<'a> {
+        TokenInputs::new(step, self.block_table_stride)
+    }
+
     /// The bucket a request of `inputs` runs ([`bucket`]: the door), whose logits its bucket's
     /// buffer must hold ([`LoweredMetalTape::logits_overflow`]): a step writing more would write
     /// past it.
@@ -1066,7 +1072,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     where
         W: BakedBuckets,
     {
-        let bucket: W::Bucket = bucket(&self.bucket_specs, inputs.num_tokens)?;
+        let bucket: W::Bucket = bucket(&self.bucket_specs, inputs.num_tokens())?;
         let spec = bucket.row();
         // A rebuild plays the window's load and the ring writers after it: every tile of it is one
         // the context commit's arena holds.
@@ -1076,7 +1082,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         );
         if !spec.plays_result && !commit_only {
             return Err(ForwardError::CacheWritesOnly {
-                num_tokens: inputs.num_tokens,
+                num_tokens: inputs.num_tokens(),
                 bucket_m: spec.bucket_m,
                 reads: inputs.reads,
             });
@@ -1429,11 +1435,11 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         self.ensure_mtl4();
         self.attach_residency();
 
-        let guard = self.checkout()?;
-        let writes = begin_step(&guard, inputs, self.block_table_stride, &self.diagnostics)?;
+        let mut guard = self.checkout()?;
+        begin_step(&mut guard, inputs, &self.diagnostics)?;
 
         // Caller's body encodes the entire chain onto the encoder.
-        let (body_result, took) = self.submit(Some(&writes), |enc| {
+        let (body_result, took) = self.submit(Some(&guard.writes), |enc| {
             body(&guard.worker, &guard.runtime, enc)
         })?;
         if self.diagnostics.trace {
@@ -1500,8 +1506,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let sampled_rows = inputs.sampled_row_count();
         self.attach_residency();
 
-        let guard = self.checkout()?;
-        let writes = begin_step(&guard, inputs, self.block_table_stride, &self.diagnostics)?;
+        let mut guard = self.checkout()?;
+        begin_step(&mut guard, inputs, &self.diagnostics)?;
         // An lm_head play's input: the final hidden states it scores, in the bucket's backbone
         // slot (kept allocated in full and shared, as the host reads it by pointer), before any of
         // its commands is encoded.
@@ -1542,7 +1548,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             sampled_rows,
             inputs.reads,
             tail,
-            &writes,
+            &guard.writes,
             inputs.deferred,
         )?;
 
@@ -1711,7 +1717,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             runtime,
             staging: Default::default(),
             next_staging: 0,
-            staged_peak: Default::default(),
+            writes: InputWrites::default(),
         })
     }
 
@@ -1831,7 +1837,7 @@ pub struct Onto<'p, W: CanonicalParams + BakedBuckets> {
     staged: usize,
 }
 
-impl<W: CanonicalParams + BakedBuckets> Onto<'_, W> {
+impl<'p, W: CanonicalParams + BakedBuckets> Onto<'p, W> {
     /// Encode another forward on the same worker onto `enc`, after what is on it — the forwards
     /// before it among that — with its input writes at its head.
     pub fn then(
@@ -1860,14 +1866,9 @@ impl<W: CanonicalParams + BakedBuckets> Onto<'_, W> {
             !self.guard.worker.bucket_has_avg_pool_2d(&bucket),
             "a serialized forward runs in command buffers of its own"
         );
-        let writes = begin_step(
-            &self.guard,
-            inputs,
-            pool.block_table_stride,
-            &pool.diagnostics,
-        )?;
+        begin_step(&mut self.guard, inputs, &pool.diagnostics)?;
         let pooled = &mut *self.guard;
-        let staging = &mut pooled.staging[self.slot];
+        let (staging, writes) = (&mut pooled.staging[self.slot], &pooled.writes);
         let (at, replaced) = pool.stage(&mut staging.buffer, self.staged, &writes.staged);
         staging.retired.extend(replaced);
         self.staged = at + writes.staged.len();
@@ -1884,7 +1885,7 @@ impl<W: CanonicalParams + BakedBuckets> Onto<'_, W> {
             &pool.device,
             pooled.staging[self.slot].buffer.as_deref(),
             at,
-            &writes.ops,
+            &pooled.writes.ops,
         );
         (pooled.worker)
             .run_bucket_mtl4(
@@ -1905,6 +1906,12 @@ impl<W: CanonicalParams + BakedBuckets> Onto<'_, W> {
         }
         self.bucket = bucket;
         Ok(())
+    }
+
+    /// The pool the worker came from, which mints its forwards' step inputs
+    /// ([`MetalWorkerPool::tokens`]).
+    pub fn pool(&self) -> &'p MetalWorkerPool<W> {
+        self.guard.pool
     }
 
     /// The worker whose arena holds the last forward's outputs once the command buffer is done.
@@ -1986,32 +1993,30 @@ fn commit_options(
 /// then the bytes earlier forwards wrote on the device — and set the per-step values its dispatch
 /// reads.
 fn begin_step<W: CanonicalParams>(
-    worker: &PooledWorker<W>,
+    pooled: &mut PooledWorker<W>,
     inputs: &ForwardInputs<'_>,
-    block_table_stride: MaxBlocksPerSeq,
     diagnostics: &PoolDiagnostics,
-) -> Result<InputWrites, ForwardError> {
+) -> Result<(), ForwardError> {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut writes = InputWrites::with_capacity(worker.staged_peak.load(Relaxed));
-    let runtime = &worker.runtime;
-    write_runtime_inputs(
+    let PooledWorker {
+        worker,
         runtime,
-        inputs,
-        block_table_stride,
-        diagnostics,
-        &mut writes,
-    )?;
+        writes,
+        ..
+    } = pooled;
+    let runtime = &*runtime;
+    writes.clear();
+    write_runtime_inputs(runtime, inputs, diagnostics, writes)?;
     if let Some(draft) = inputs.draft {
-        write_draft_inputs(runtime, draft, &mut writes)?;
+        write_draft_inputs(runtime, draft, writes)?;
     }
     worker
-        .worker
         .draft_cycle
         .store(inputs.draft.is_some_and(|d| d.cycle), Relaxed);
     // No sequence holds more rows than a verify lane.
     let lane = crate::op_abi::METAL_LANE_VERIFY_ROWS;
-    worker.worker.lane_rows.store(
-        (inputs.cu_seqlens_q.windows(2)).all(|w| w[1].saturating_sub(w[0]) <= lane),
+    worker.lane_rows.store(
+        (inputs.cu_seqlens_q().windows(2)).all(|w| w[1].saturating_sub(w[0]) <= lane),
         Relaxed,
     );
     for (to, bytes) in inputs.deferred.iter().flat_map(|d| &d.host_writes) {
@@ -2024,7 +2029,7 @@ fn begin_step<W: CanonicalParams>(
     if let (None, Some(len)) = (inputs.target_hidden, device_hidden) {
         let hidden = &runtime.target_hidden;
         (runtime.written)
-            .cover(hidden, len, Padding::Zero, &mut writes)
+            .cover(hidden, len, Padding::Zero, writes)
             .map_err(|bytes_needed| ForwardError::BufferTooSmall {
                 kind: "target_hidden",
                 bytes_needed,
@@ -2092,36 +2097,33 @@ fn begin_step<W: CanonicalParams>(
             attention.global().page().get(),
         );
         worker
-            .worker
             .kv_stage_max_blocks
             .store(live_block_width(inputs, base.min(global)), Relaxed);
         worker
-            .worker
             .unrotated_blocks
             .store(step_has_unrotated_blocks(inputs, global), Relaxed);
     }
     let plain = |c: &u32| scratchy_state_decoder_gdn::pool::GdnStep::decode(*c).is_plain();
-    worker.worker.gdn_plain.store(
+    worker.gdn_plain.store(
         inputs
             .gdn_is_fresh
             .is_none_or(|codes| codes.iter().all(plain)),
         Relaxed,
     );
     // A plain sequence over more than one row: a prefill chunk, which the pipelined scan runs.
-    let cu = inputs.cu_seqlens_q;
+    let cu = inputs.cu_seqlens_q();
     let rows = |i: usize| {
         (cu.get(i + 1).zip(cu.get(i)))
             .map(|(end, start)| end.saturating_sub(*start))
             .unwrap_or(0)
     };
-    worker.worker.gdn_plain_rows.store(
+    worker.gdn_plain_rows.store(
         inputs
             .gdn_is_fresh
             .is_none_or(|codes| (codes.iter().enumerate()).any(|(i, c)| plain(c) && rows(i) > 1)),
         Relaxed,
     );
-    worker.staged_peak.fetch_max(writes.staged.len(), Relaxed);
-    Ok(writes)
+    Ok(())
 }
 
 /// A drafter's per-forward inputs into its runtime buffers: each lane's ring slot and policy. A
@@ -2169,11 +2171,11 @@ fn write_draft_inputs(
 /// Whether some sequence of the step has an unrotated (bit-31, span) block
 /// among the blocks it uses, in the full KV group's block table.
 fn step_has_unrotated_blocks(inputs: &ForwardInputs<'_>, block_size: u32) -> bool {
-    let Some(tokens) = inputs.tokens.filter(|t| t.stride() > 0) else {
+    let Some(tokens) = inputs.tokens().filter(|t| !t.block_table().is_empty()) else {
         return false;
     };
     let used = tokens.seqused_k();
-    (tokens.block_table().chunks(tokens.stride()))
+    (tokens.block_table().chunks(tokens.stride().get() as usize))
         .zip(used)
         .any(|(row, &kv)| {
             let blocks = (kv as usize).div_ceil(block_size.max(1) as usize);
@@ -2190,10 +2192,10 @@ fn step_has_unrotated_blocks(inputs: &ForwardInputs<'_>, block_size: u32) -> boo
 /// block past the longest sequence's is one those kernels exit on. 0 without a block table: the
 /// dispatch keeps its baked grid.
 fn live_block_width(inputs: &ForwardInputs<'_>, block_size: u32) -> u32 {
-    let Some(tokens) = inputs.tokens else {
+    let Some(tokens) = inputs.tokens().filter(|t| !t.block_table().is_empty()) else {
         return 0;
     };
-    let stride = tokens.stride() as u32;
+    let stride = tokens.stride().get();
     let longest = tokens.seqused_k().iter().max();
     longest.map_or(stride, |&kv| kv.div_ceil(block_size.max(1)).min(stride))
 }
@@ -2204,7 +2206,6 @@ fn live_block_width(inputs: &ForwardInputs<'_>, block_size: u32) -> u32 {
 fn write_runtime_inputs(
     runtime: &RuntimeBindings,
     inputs: &ForwardInputs<'_>,
-    block_table_stride: MaxBlocksPerSeq,
     diagnostics: &PoolDiagnostics,
     writes: &mut InputWrites,
 ) -> Result<(), ForwardError> {
@@ -2220,7 +2221,7 @@ fn write_runtime_inputs(
             })
     };
     // A vision tower has no tokens: its ids and positions are empty, so past nothing, zero.
-    let tokens = inputs.tokens;
+    let tokens = inputs.tokens();
     let (input_ids, positions) = tokens.map_or((&[][..], &[][..]), |t| {
         (t.input_ids(), t.positions().one_per_token())
     });
@@ -2254,7 +2255,7 @@ fn write_runtime_inputs(
     write(
         "cu_seqlens_q",
         &runtime.cu_seqlens_q,
-        bytes_of(inputs.cu_seqlens_q),
+        bytes_of(inputs.cu_seqlens_q()),
         Padding::Zero,
     )?;
     if let Some(t) = tokens {
@@ -2287,22 +2288,15 @@ fn write_runtime_inputs(
         }
         eprintln!(
             "[runtime] num_tokens = {} input_ids[0..min(8,len)] = {:?} positions[0..min(8,len)] = {:?}",
-            inputs.num_tokens,
+            inputs.num_tokens(),
             &input_ids[..input_ids.len().min(8)],
             &positions[..positions.len().min(8)],
         );
     }
     // Per-KV-cache-group block tables (group 0 = full, then sliding): one row per sequence, each
-    // the KV cap rung's width, the stride the tapes read them at.
-    let num_seqs = inputs.num_seqs();
+    // the KV cap rung's width, the stride the tapes read them at ([`TokenInputs::new`] cut them
+    // so, at this pool's).
     for (g, s) in tokens.iter().flat_map(|t| t.block_tables()).enumerate() {
-        if !s.is_empty() && s.len() != num_seqs * block_table_stride.get() as usize {
-            return Err(ForwardError::BlockTableWidth {
-                len: s.len(),
-                num_seqs,
-                rung: block_table_stride,
-            });
-        }
         write(
             "block_table",
             &runtime.block_tables[g],
@@ -2326,7 +2320,7 @@ fn write_runtime_inputs(
     write(
         "num_tokens",
         &runtime.num_tokens_u32,
-        bytes_of(&[inputs.num_tokens]),
+        bytes_of(&[inputs.num_tokens()]),
         Padding::Zero,
     )?;
     // The rows the forward samples: the lm_head slice gathers them and puts them back, a
@@ -2459,7 +2453,7 @@ mod tests {
     use crate::interpreter::metal::lowered::{
         Binding, DispatchShape, KernelId, LoweredCommand, LoweredMetalTape, WeightTensor,
     };
-    use crate::interpreter::metal::{KvSlots, Positions, TokenInputs};
+    use crate::interpreter::metal::{ForwardRows, KvSlots, Positions, StepTokens, TokenInputs};
     use crate::tape::ids::{LayerId, SourceIx};
     use scratchy_layers::RmsNorm;
     use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
@@ -2473,19 +2467,28 @@ mod tests {
     /// No KV slot — the sentinel a token's KV write skips — for each token of a test step.
     const NO_SLOT: [u32; 9] = [u32::MAX; 9];
 
+    /// A test step's rows: `step` cut to its shape at a test pool's stride.
+    fn step_rows(step: StepTokens<'_>) -> ForwardRows<'_> {
+        ForwardRows::Tokens(TokenInputs::new(step, MaxBlocksPerSeq(128)))
+    }
+
     /// `ids`' tokens at `positions` as one sequence, its keys its own: writing no KV, reading no
     /// block table.
-    fn one_sequence<'a>(ids: &'a [u32], positions: &'a [u32]) -> Option<TokenInputs<'a>> {
-        let n = ids.len();
+    fn one_sequence<'a>(ids: &'a [u32], positions: &'a [u32]) -> ForwardRows<'a> {
         let kv = KvSlots {
             slot_mapping: &NO_SLOT,
             seqused_k: &bounds_of(ids)[1..],
             block_table: &[],
-            stride: 0,
             sliding_slot_mappings: &[],
             sliding_block_tables: &[],
         };
-        Some(TokenInputs::new(n, ids, Positions::Flat(positions), kv))
+        step_rows(StepTokens {
+            num_tokens: ids.len(),
+            input_ids: ids,
+            positions: Positions::Flat(positions),
+            cu_seqlens_q: bounds_of(ids),
+            kv,
+        })
     }
 
     /// The row bounds (`cu_seqlens_q`) of [`one_sequence`] over `ids`.
@@ -2736,10 +2739,15 @@ mod tests {
     /// TinyLlama-shaped synthetic tape. Returns `None` when no
     /// Metal device is present (lets each test silent-skip).
     fn build_pool(max: usize) -> Option<MetalWorkerPool<TestWeights>> {
+        build_pool_of(max, 1)
+    }
+
+    /// [`build_pool`] whose one bucket holds `bucket_m` rows, its runtime buffers still 16 bytes.
+    fn build_pool_of(max: usize, bucket_m: u32) -> Option<MetalWorkerPool<TestWeights>> {
         let device = crate::detect_device().filter(|_| crate::metal4_available())?;
         let device = Arc::new(device.device.clone());
 
-        let tapes: Arc<[_]> = Arc::from(vec![synthetic_tape(1)]);
+        let tapes: Arc<[_]> = Arc::from(vec![synthetic_tape(bucket_m)]);
         let pipelines = Arc::new(
             crate::aot::tape_pipelines(&device, &tapes, TestWeights::ACT_DTYPE, TEST_VARIANT)
                 .expect("pipelines"),
@@ -2747,7 +2755,8 @@ mod tests {
 
         let (weights, allocator) = build_test_weights(&device);
 
-        let arena_layout: ArenaLayout = vec![4096, 4096];
+        let slot_bytes = (u64::from(bucket_m) * TestWeights::Q_SIZE as u64 * 2).max(4096);
+        let arena_layout: ArenaLayout = vec![slot_bytes, slot_bytes];
         let runtime_factory: RuntimeFactory = RuntimeFactory::new(|d, _| empty_runtime(d, 1));
 
         let pool = MetalWorkerPool::<TestWeights>::new(
@@ -3083,9 +3092,7 @@ mod tests {
         let at = |num_tokens: usize, reads: ForwardReads| {
             let inputs = ForwardInputs {
                 span_ids: None,
-                num_tokens: num_tokens as u32,
-                tokens: one_sequence(&rows[..num_tokens], &rows[..num_tokens]),
-                cu_seqlens_q: bounds_of(&rows[..num_tokens]),
+                rows: one_sequence(&rows[..num_tokens], &rows[..num_tokens]),
                 sampled_rows: &EVERY_ROW[..1],
                 gdn_state_indices: None,
                 gdn_is_fresh: None,
@@ -3166,15 +3173,20 @@ mod tests {
             slot_mapping: &NO_SLOT,
             seqused_k: used,
             block_table: table,
-            stride: table.len() / used.len(),
             sliding_slot_mappings: &[],
             sliding_block_tables: &[],
         };
+        let step = StepTokens {
+            num_tokens: 2,
+            input_ids: &[0, 0],
+            positions: Positions::Flat(&[31, 16]),
+            cu_seqlens_q: cu,
+            kv,
+        };
+        let stride = MaxBlocksPerSeq((table.len() / used.len()) as u32);
         ForwardInputs {
             span_ids: None,
-            num_tokens: 2,
-            tokens: Some(TokenInputs::new(2, &[0, 0], Positions::Flat(&[31, 16]), kv)),
-            cu_seqlens_q: cu,
+            rows: ForwardRows::Tokens(TokenInputs::new(step, stride)),
             sampled_rows: &EVERY_ROW[..2],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3233,9 +3245,7 @@ mod tests {
         };
         let inputs = ForwardInputs {
             span_ids: None,
-            num_tokens: 1,
-            tokens: one_sequence(&[0u32], &[0u32]),
-            cu_seqlens_q: bounds_of(&[0u32]),
+            rows: one_sequence(&[0u32], &[0u32]),
             sampled_rows: &EVERY_ROW[..1],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3323,16 +3333,15 @@ mod tests {
                 bytes_of(&[7, 42]),
             ));
         pool.allocator.residency().commit();
-        let guard = pool.checkout().expect("a worker");
-        let input_ids = || crate::mtl4_dispatch::read_slice::<u32>(&guard.runtime.input_ids, 4);
-        let run = |ids: &[u32], device_inputs: &[crate::interpreter::metal::DeviceInput]| {
+        let mut guard = pool.checkout().expect("a worker");
+        let input_ids =
+            |g: &PooledWorker<_>| crate::mtl4_dispatch::read_slice::<u32>(&g.runtime.input_ids, 4);
+        let mut run = |ids: &[u32], device_inputs: &[crate::interpreter::metal::DeviceInput]| {
             let positions: Vec<u32> = (0..ids.len() as u32).collect();
             let deferral = Deferral::default();
             let inputs = ForwardInputs {
                 span_ids: None,
-                num_tokens: ids.len() as u32,
-                tokens: one_sequence(ids, &positions),
-                cu_seqlens_q: bounds_of(ids),
+                rows: one_sequence(ids, &positions),
                 sampled_rows: &EVERY_ROW[..ids.len()],
                 gdn_state_indices: None,
                 gdn_is_fresh: None,
@@ -3354,17 +3363,17 @@ mod tests {
                 reads: ForwardReads::Outputs,
                 backbone_rows: None,
             };
-            let before = input_ids();
-            let writes = begin_step(&guard, &inputs, pool.block_table_stride, &pool.diagnostics)
-                .expect("inputs fit");
+            let before = input_ids(&guard);
+            begin_step(&mut guard, &inputs, &pool.diagnostics).expect("inputs fit");
+            let writes = &guard.writes;
             assert_eq!(
-                input_ids(),
+                input_ids(&guard),
                 before,
                 "a recorded write leaves the host copy alone"
             );
-            let ((), committed) = pool.commit(Some(&writes), |_| Ok(())).expect("commits");
+            let ((), committed) = pool.commit(Some(writes), |_| Ok(())).expect("commits");
             committed.in_flight.wait().expect("runs");
-            input_ids()
+            input_ids(&guard)
         };
         let device_input =
             crate::interpreter::metal::DeviceInput::token((*sampled).clone(), size_of::<u32>(), 1);
@@ -3409,9 +3418,7 @@ mod tests {
         deferral.select = Some(select);
         let inputs = ForwardInputs {
             span_ids: None,
-            num_tokens: 4,
-            tokens: one_sequence(&[5, 0, 0, 9], &positions),
-            cu_seqlens_q: bounds_of(&[5, 0, 0, 9]),
+            rows: one_sequence(&[5, 0, 0, 9], &positions),
             sampled_rows: &EVERY_ROW[..4],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3433,12 +3440,12 @@ mod tests {
             reads: ForwardReads::Outputs,
             backbone_rows: None,
         };
-        let writes = begin_step(&guard, &inputs, pool.block_table_stride, &pool.diagnostics)
-            .expect("inputs fit");
-        let ((), committed) = pool.commit(Some(&writes), |_| Ok(())).expect("commits");
+        begin_step(&mut guard, &inputs, &pool.diagnostics).expect("inputs fit");
+        let writes = &guard.writes;
+        let ((), committed) = pool.commit(Some(writes), |_| Ok(())).expect("commits");
         committed.in_flight.wait().expect("runs");
         assert_eq!(
-            input_ids(),
+            input_ids(&guard),
             [5, 80, 81, 9],
             "variant 2, picked on the device"
         );
@@ -3455,27 +3462,31 @@ mod tests {
             return;
         };
         pool.ensure_mtl4();
-        let guard = pool.checkout().expect("a worker");
-        let landed = || {
+        let mut guard = pool.checkout().expect("a worker");
+        let landed = |g: &PooledWorker<_>| {
             (
-                crate::mtl4_dispatch::read_slice::<u32>(&guard.runtime.cu_seqlens_q, 4),
-                crate::mtl4_dispatch::read_slice::<u32>(&guard.runtime.seq_used_k, 4),
+                crate::mtl4_dispatch::read_slice::<u32>(&g.runtime.cu_seqlens_q, 4),
+                crate::mtl4_dispatch::read_slice::<u32>(&g.runtime.seq_used_k, 4),
             )
         };
-        let run = |per_seq: &[u32]| {
+        // `per_seq` a sequence's used KV lengths, over sequences of no rows.
+        let mut run = |per_seq: &[u32]| {
             let kv = KvSlots {
                 slot_mapping: &NO_SLOT,
                 seqused_k: per_seq,
                 block_table: &[],
-                stride: 0,
                 sliding_slot_mappings: &[],
                 sliding_block_tables: &[],
             };
             let inputs = ForwardInputs {
                 span_ids: None,
-                num_tokens: 1,
-                tokens: Some(TokenInputs::new(1, &[5], Positions::Flat(&[0]), kv)),
-                cu_seqlens_q: per_seq,
+                rows: step_rows(StepTokens {
+                    num_tokens: 1,
+                    input_ids: &[5],
+                    positions: Positions::Flat(&[0]),
+                    cu_seqlens_q: &[0; 4][..=per_seq.len()],
+                    kv,
+                }),
                 sampled_rows: &EVERY_ROW[..1],
                 gdn_state_indices: None,
                 gdn_is_fresh: None,
@@ -3497,11 +3508,11 @@ mod tests {
                 reads: ForwardReads::Outputs,
                 backbone_rows: None,
             };
-            let writes = begin_step(&guard, &inputs, pool.block_table_stride, &pool.diagnostics)
-                .expect("inputs fit");
-            let ((), committed) = pool.commit(Some(&writes), |_| Ok(())).expect("commits");
+            begin_step(&mut guard, &inputs, &pool.diagnostics).expect("inputs fit");
+            let writes = &guard.writes;
+            let ((), committed) = pool.commit(Some(writes), |_| Ok(())).expect("commits");
             committed.in_flight.wait().expect("runs");
-            landed()
+            landed(&guard)
         };
         run(&[7, 8, 9]);
         let uploaded = run(&[0]);
@@ -3530,21 +3541,24 @@ mod tests {
             bytes_of(&[42]),
         ));
         residency.commit();
-        let guard = pool.checkout().expect("a worker");
+        let mut guard = pool.checkout().expect("a worker");
         let token = crate::interpreter::metal::DeviceInput::token((*sampled).clone(), 0, 0);
         let kv = KvSlots {
             slot_mapping: &[3],
             seqused_k: &[4],
             block_table: &[],
-            stride: 0,
             sliding_slot_mappings: &[],
             sliding_block_tables: &[],
         };
         let inputs = ForwardInputs {
             span_ids: Some(&[0]),
-            num_tokens: 1,
-            tokens: Some(TokenInputs::new(1, &[5], Positions::Flat(&[3]), kv)),
-            cu_seqlens_q: &[0, 1],
+            rows: step_rows(StepTokens {
+                num_tokens: 1,
+                input_ids: &[5],
+                positions: Positions::Flat(&[3]),
+                cu_seqlens_q: &[0, 1],
+                kv,
+            }),
             sampled_rows: &EVERY_ROW[..1],
             gdn_state_indices: None,
             gdn_is_fresh: Some(&[0]),
@@ -3566,8 +3580,8 @@ mod tests {
             reads: ForwardReads::Outputs,
             backbone_rows: None,
         };
-        let writes = begin_step(&guard, &inputs, pool.block_table_stride, &pool.diagnostics)
-            .expect("inputs fit");
+        begin_step(&mut guard, &inputs, &pool.diagnostics).expect("inputs fit");
+        let writes = &guard.writes;
         let reached: Vec<&Buffer> = (writes.ops.iter())
             .flat_map(|op| match op {
                 InputWrite::Staged { to, .. } | InputWrite::Fill { to, .. } => vec![to],
@@ -3622,9 +3636,7 @@ mod tests {
         pool.allocator.residency().commit();
         let inputs = |ids, positions, device_inputs| ForwardInputs {
             span_ids: None,
-            num_tokens: <[u32]>::len(ids) as u32,
-            tokens: one_sequence(ids, positions),
-            cu_seqlens_q: bounds_of(ids),
+            rows: one_sequence(ids, positions),
             sampled_rows: &EVERY_ROW[..<[u32]>::len(ids)],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3724,9 +3736,7 @@ mod tests {
         };
         let inputs = ForwardInputs {
             span_ids: None,
-            num_tokens: 0,
-            tokens: one_sequence(&[], &[]),
-            cu_seqlens_q: bounds_of(&[]),
+            rows: one_sequence(&[], &[]),
             sampled_rows: &EVERY_ROW[..0],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3765,9 +3775,7 @@ mod tests {
         let big = vec![0u32; 9];
         let inputs = ForwardInputs {
             span_ids: None,
-            num_tokens: 9,
-            tokens: one_sequence(&big, &big),
-            cu_seqlens_q: bounds_of(&big),
+            rows: one_sequence(&big, &big),
             sampled_rows: &EVERY_ROW[..9],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3801,24 +3809,23 @@ mod tests {
 
     /// `BufferTooSmall` fires when the caller stages more bytes than
     /// the runtime buffer can hold. Crafted by sizing the runtime
-    /// `input_ids` buffer to 16 bytes (default in this test setup) and
-    /// passing a 5-element slice (20 bytes).
+    /// `input_ids` buffer to 16 bytes (default in this test setup) under
+    /// a bucket of 8 rows, and passing a step of 5 tokens (20 bytes).
     #[test]
     fn forward_rejects_oversized_input_slice() {
-        // Single-bucket pool with the *smaller* runtime layout — the
-        // existing `build_pool` allocates 16-byte runtime buffers,
+        // Single-bucket pool with the *smaller* runtime layout — `build_pool_of`
+        // allocates 16-byte runtime buffers whatever its bucket holds,
         // perfect for triggering the overflow path.
-        let Some(pool) = build_pool(1) else {
+        let Some(pool) = build_pool_of(1, 8) else {
             eprintln!("skipping: no Metal device");
             return;
         };
-        // 5 × u32 = 20 bytes; runtime input_ids buffer is 16 bytes.
+        // 5 × u32 = 20 bytes; runtime input_ids buffer is 16 bytes. The door picks the 8-row
+        // bucket for its 5 tokens.
         let too_big = [0u32, 0u32, 0u32, 0u32, 0u32];
         let inputs = ForwardInputs {
             span_ids: None,
-            num_tokens: 1, // the door picks bucket 0 (decode)
-            tokens: one_sequence(&too_big, &too_big),
-            cu_seqlens_q: bounds_of(&too_big),
+            rows: one_sequence(&too_big, &too_big),
             sampled_rows: &EVERY_ROW[..1],
             gdn_state_indices: None,
             gdn_is_fresh: None,
