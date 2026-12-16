@@ -116,6 +116,21 @@ macro reader reads the fact it needs:
 `codes!` becomes Metal's kernel rows (its `mode` is a Metal symbol stem). That is step 4's move,
 and lands here only as far as `StorageFormat::Mlx` needs it gone.
 
+Done. `StorageFormat`, `Fp8ActivationScheme`, `QuantMethod` and `WeightStorage` are deleted: the
+FUF annotates a weight with its `Storage` (`storage_for_weight`, through the one resolver
+`held_at`), and `QuantizationConfig` holds its `default` storage beside the overrides and the
+module map. The readers read storage facts:
+- the fingerprint's suffixes are the held storage's own (its scale, its codes when a module map
+  names the bits, its stated activation scale), its exclusions every other storage's;
+- its scale-block gate reads the storage's block;
+- packed widths (the embed width, the expert-input probe) come from `Storage::packing`;
+- the MoE banks resolve as `ExpertStorages`, the affine roles' widths as `affine_role_widths`.
+
+`codes!` was not needed for this and stays for step 4. One interim fact remains:
+`QuantizationConfig::packs_codes()` (the default packs codes into words) stands for the mlx_lm
+exporter's conventions (the tables stored quantized, the tied head, the norm gain stored full).
+3d replaces it with scheme keys.
+
 **3d. Exporter conventions are scheme data.** The mlx_lm norm-gain offset and the quantized-embed
 convention are stated by the scheme (`"embedding"` already is; the gain offset gains a key),
 never inferred from a format.

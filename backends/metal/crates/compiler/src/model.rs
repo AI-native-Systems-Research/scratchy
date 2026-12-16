@@ -382,9 +382,9 @@ fn metal_vocab_suffix(
         model,
         scratchy_forward_compiler::LentWeight::LmHead,
     )?;
-    let method = &model.quantization.as_ref()?.method;
+    let qc = model.quantization.as_ref()?;
     let (group, bits) = scratchy_forward_compiler_macro::quantization::affine_role_widths(
-        program, method, &lm_head, None,
+        program, qc, &lm_head, None,
     )?;
     let fits = |v: u64| u32::try_from(v).expect("a vocabulary fits u32");
     use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize};
@@ -724,12 +724,12 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             let qc = quant.expect("MoE widths are read for a quantized model only");
             let at = Some(UnrollIndex(layer.0 as u64));
             let prefix = program.weights.path(WeightId(bank)).join(".");
-            let codes = scratchy_forward_compiler_macro::quantization::moe_expert_codes(
-                program, &qc.method, &prefix, at, body,
+            let banks = scratchy_forward_compiler_macro::quantization::moe_expert_storages(
+                program, qc, &prefix, at, body,
             );
-            codes.map_or([None; 3], |c| {
-                c.projections().map(|p| p.map(|c| affine_bits(c.bits())))
-            })
+            banks
+                .projections()
+                .map(|p| p.map(|storage| affine_bits(storage.packing().0)))
         };
         let facts = mc3::MetalStepFacts {
             families: &families,

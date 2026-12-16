@@ -27,7 +27,7 @@ use std::collections::HashMap;
 
 use crate::cfg::{BlockId, BoolPredResolved, Cfg, Instr, Terminator};
 use crate::classified::{Expr, ExternKind, LocalId, OpKind, UnrollIndex, WeightId};
-use crate::quantization::WeightStorage;
+use crate::quantization::Storage;
 use crate::shape::{Inferred, Shape};
 
 // ── Types ─────────────────────────────────────────────────────────
@@ -43,14 +43,14 @@ pub enum FufInput {
     /// unrolled integer (the former loop variable).
     ///
     /// `storage` is the storage resolved at macro time from the model's scheme (see
-    /// [`crate::quantization::storage_format_for_weight`] for the full resolver rules).
-    /// `fuf::unroll` always emits [`WeightStorage::DENSE`]; the per-model
+    /// [`crate::quantization::scheme_storage_for_weight`] for the full resolver rules).
+    /// `fuf::unroll` always emits [`Storage::dense`]; the per-model
     /// [`Fuf::annotate_storage_formats`] pass overwrites it for quantized models before the
-    /// solver runs.
+    /// solver runs. Shared: every input of one weight at one index holds the same storage.
     Weight {
         id: WeightId,
         index: Option<UnrollIndex>,
-        storage: WeightStorage,
+        storage: std::sync::Arc<Storage>,
     },
     /// Reference to a non-weight extern, optionally indexed.
     Extern {
@@ -95,9 +95,9 @@ impl Fuf {
     }
 
     /// Populate the `storage` field on every `FufInput::Weight` by
-    /// running [`crate::quantization::storage_format_for_weight`]
+    /// running [`crate::quantization::storage_for_weight`]
     /// over the model's config. `fuf::unroll` emits every Weight
-    /// input as [`WeightStorage::DENSE`]; this pass overwrites them
+    /// input as [`Storage::dense`]; this pass overwrites them
     /// for quantized models before the solver runs.
     ///
     /// Called once per model in the macro drive between unroll and
@@ -117,13 +117,16 @@ impl Fuf {
         // bit-widths, so the same WeightId's storage varies with the
         // unrolled `index` — key the cache on `(WeightId, index)`.
         use std::collections::HashMap;
-        let mut cache: HashMap<(WeightId, Option<UnrollIndex>), WeightStorage> = HashMap::new();
+        let mut cache: HashMap<(WeightId, Option<UnrollIndex>), std::sync::Arc<Storage>> =
+            HashMap::new();
         for node in &self.nodes {
             for input in &node.inputs {
                 if let FufInput::Weight { id, index, .. } = input {
-                    cache
-                        .entry((*id, *index))
-                        .or_insert_with(|| WeightStorage::of(program, self, *id, *index, model));
+                    cache.entry((*id, *index)).or_insert_with(|| {
+                        std::sync::Arc::new(crate::quantization::storage_for_weight(
+                            program, self, *id, *index, model,
+                        ))
+                    });
                 }
             }
         }
@@ -525,7 +528,7 @@ impl<'a> Unroller<'a> {
                 Ok(FufInput::Weight {
                     id: *id,
                     index,
-                    storage: WeightStorage::DENSE,
+                    storage: std::sync::Arc::new(Storage::dense()),
                 })
             }
             Expr::Call { op, args } => {
