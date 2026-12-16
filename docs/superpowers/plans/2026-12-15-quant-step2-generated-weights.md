@@ -97,7 +97,10 @@ fields) are what keeps fp8 from flowing, and the dense linear has no scheme.
   - an expert projection: its storage's bank (`[E, K, N]` read off the bank's codes);
   - a linear of its own (a router's `proj`): at its storage (`role_storage`: the scheme's, or
     `dense` where an `ignore` entry or the MLX map leaves it), read dense;
-  - a tensor (a gain, a per-expert scale): as stored.
+  - a tensor: read as its op uses it (`TensorRead`): a gain or a per-expert scale as stored, an
+    expert's linear bias at the activation dtype, a bias routing adds to its f32 scores as f32.
+    gpt-oss's gate and up biases stay the two tensors the checkpoint holds; its kernels read
+    each, so no load interleaves them.
 - A role quantized in the checkpoint but read dense is dequantized by one generic take,
   `take_dequant`: `w = decode(code) * scale[block] (+ offset[block])` in f32, rounded once. The
   storage states the codes' number, the word they pack into and each block tensor's element, so

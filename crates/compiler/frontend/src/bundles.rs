@@ -589,7 +589,7 @@ pub fn role_in_checkpoint(
         .layout(naming)
         .ok_or_else(|| format!("{role:?} is an expert projection and the bundle names no bank"))?;
     match layout {
-        Layout::Tensor(leaf) => Ok(Held::Shape(need(&format!("{prefix}.{leaf}"))?)),
+        Layout::Tensor(leaf, _) => Ok(Held::Shape(need(&format!("{prefix}.{leaf}"))?)),
         Layout::Linear(leaf) | Layout::Param(leaf) => {
             let (out, inp) = linear(&format!("{prefix}.{leaf}"))?;
             Ok(Held::Shape(vec![inp, out]))

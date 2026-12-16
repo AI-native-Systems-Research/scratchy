@@ -561,7 +561,7 @@ pub enum OpKind {
     /// normalizer is a softmax over the top-4 (no renorm), and the
     /// experts are SwiGLU-OAI (`y = (clamp(u,±7)+1)·min(g,7)·
     /// sigmoid(1.702·g)`) with per-expert LINEAR biases on gate/up/down.
-    /// Resolves to a `GptOssMoELayer` at base `mlp`. Shape-preserving.
+    /// Its weights are one generated bundle at base `mlp`. Shape-preserving.
     /// lowered by a target's gpt-oss MoE arm.
     GptOssMoe,
     /// Gated-DeltaNet linear attention (Qwen3.5 / Qwen3-Next). One coarse op

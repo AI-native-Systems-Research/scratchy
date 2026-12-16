@@ -213,7 +213,11 @@ impl SourceManifest {
                     return Ok(quote!(#pat => Some(#r::Stored(&#device)),));
                 }
                 // A bundle binds by its roles, through the struct of each at its storage.
-                K::GemmaSwitchGlu | K::GemmaRouter | K::FusedMoe | K::SharedFusedMoe => {
+                K::GemmaSwitchGlu
+                | K::GemmaRouter
+                | K::FusedMoe
+                | K::SharedFusedMoe
+                | K::GptOssMoe => {
                     return Ok(quote!(#pat => Some(#r::Bundle(&#device)),));
                 }
                 K::GatedDeltaNet => quote!(GatedDeltaNet),
@@ -226,7 +230,6 @@ impl SourceManifest {
                 K::Tensor => {
                     return Ok(quote!(#pat => Some(#r::Tensor(#device)),));
                 }
-                K::GptOssMoe => quote!(GptOssMoe),
                 K::Fp8 => {
                     let (source, kind) = (f.base.clone(), f.kind.clone());
                     return Err(UnboundKind { source, kind });

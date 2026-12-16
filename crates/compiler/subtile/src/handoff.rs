@@ -141,10 +141,9 @@ pub enum WeightKind {
     /// Gemma-4 SwitchGLU experts bundle (`ExpertBundle::SwitchGlu`): its banks at their storage,
     /// the struct `#[forward]` generates (`__stored`).
     GemmaSwitchGlu,
-    /// gpt-oss's whole MoE bundle (`RouterBundle::GptOss` /
-    /// `ExpertBundle::GptOss`): the biased router, the SwiGLU-OAI
-    /// expert stacks and their per-expert linear biases under one
-    /// `mlp[layer]` base: a `&GptOssMoELayer`.
+    /// gpt-oss's whole MoE bundle (`RouterBundle::GptOss` / `ExpertBundle::GptOss`): the biased
+    /// router, the SwiGLU-OAI expert banks and their per-expert linear biases under one
+    /// `mlp[layer]` base, generated as [`Self::FusedMoe`]'s is.
     GptOssMoe,
     /// Gated-DeltaNet per-layer weight bundle.
     GatedDeltaNet,
@@ -604,12 +603,12 @@ impl WeightKind {
             | Self::GemmaSwitchGlu
             | Self::GemmaRouter
             | Self::FusedMoe
-            | Self::SharedFusedMoe => {
+            | Self::SharedFusedMoe
+            | Self::GptOssMoe => {
                 return None;
             }
             Self::LayerNorm => "&crate::__gpu::layers::LayerNorm",
             Self::GatedDeltaNet => "&crate::__gpu::layers::GatedDeltaNetLayer",
-            Self::GptOssMoe => "&crate::__gpu::layers_moe::GptOssMoELayer",
             // NOTE: no leading `&` — this one is passed by value.
             Self::CosSin => "crate::__gpu::tensor::GpuTensor",
             // NOTE: no leading `&` — a per-layer plain dense
