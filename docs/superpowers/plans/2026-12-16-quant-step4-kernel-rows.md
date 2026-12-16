@@ -84,6 +84,14 @@ is gone: Metal reads the lm_head's and the embedding's storage through
 **4d. The shared crates' leftover names.** The subtile's test rows (`AFFINE_B4_G64`), the
 handoff's and IR's doc words, and `typed::AffineCodes` are renamed by the facts they state.
 
+Done. `typed::AffineCodes` is `typed::PackedCodes`, whose codes are types (`type Bits`,
+`type Group`, the handles' own markers). Every storage `Storage::packed_width` states (MXFP4 as
+well as affine) implements it on its struct. `Q2`/`Q3` bind `L: PackedCodes<Bits = B, Group = G>`,
+so a handle of other codes than its layer's fails the build (a `compile_fail,E0271` doctest), and
+the runtime `check_codes`/`CodesMismatch` are deleted. The subtile's test schemes and rows are
+named by their facts (`uint_grouped`, `U4_G64_ROW`, `E4M3_PER_CHANNEL`); the doc words state
+packing, codes and scales in place of a format's name.
+
 **4e. Metal's kernel-family names.** `KernelId::Affine*`, the `Affine*Constants` structs, the
 allocator's codes binding, `static_tape`'s slots and the tape's `GemmRow`/`HeadWeight`/
 `SampledMatmul` `Affine` variants (which carry the matched `Codes`) are named by what each

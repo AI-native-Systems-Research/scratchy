@@ -220,7 +220,7 @@ mod tests {
     use super::*;
     use crate::extent::Dims;
     use crate::handoff::SourceBinding;
-    use crate::lower::test_schemes::{AFFINE_B4_G64, affine as affine_scheme};
+    use crate::lower::test_schemes::{U4_G64_ROW, uint_grouped};
     use crate::lower::{GemmWeight, LoweringInput};
     use crate::subtile_ir::{GainConvention, SourceShape, ValidatedGraph, lower_region};
     use crate::subtile_tape::lower_dag_to_tape;
@@ -228,12 +228,12 @@ mod tests {
     use crate::tape_steps::OperandIx;
     use InputRef::{Ext, Op};
 
-    const AFFINE: SampleRowsFacts = SampleRowsFacts {
-        weights: &[AFFINE_B4_G64],
+    const U4_G64: SampleRowsFacts = SampleRowsFacts {
+        weights: &[U4_G64_ROW],
     };
 
-    fn affine(k: u32) -> GemmWeight {
-        GemmWeight::mint(affine_scheme(4, 64), 512, k).expect("a 4-bit g64 weight")
+    fn u4_g64(k: u32) -> GemmWeight {
+        GemmWeight::mint(uint_grouped(4, 64), 512, k).expect("a 4-bit g64 weight")
     }
 
     /// A final norm and the result projection onto a 512-wide vocabulary, `m` rows each: op `i`
@@ -283,7 +283,7 @@ mod tests {
     /// activation's tile, the rest the matmul's.
     #[test]
     fn a_multi_row_result_matmul_is_sampled() {
-        let x = expand_sample_rows(&head(2, affine(256)), &AFFINE, ResultRows::Sampled)
+        let x = expand_sample_rows(&head(2, u4_g64(256)), &U4_G64, ResultRows::Sampled)
             .expect("expands");
         assert_eq!(
             names(&x),
@@ -319,19 +319,19 @@ mod tests {
     #[test]
     fn a_one_row_or_whole_result_is_left_as_it_is() {
         let unchanged = |l: LoweredDecode, rows| {
-            let x = expand_sample_rows(&l, &AFFINE, rows).expect("passes through");
+            let x = expand_sample_rows(&l, &U4_G64, rows).expect("passes through");
             assert_eq!(names(&x), names(&l));
             assert_eq!(x.input.result, l.input.result);
         };
         let cap = SubOp::TanhSoftCap { cap: 30.0 };
         for rows in [ResultRows::Sampled, ResultRows::Every] {
-            unchanged(head(1, affine(256)), rows);
+            unchanged(head(1, u4_g64(256)), rows);
             unchanged(head(1, GemmWeight::DENSE), rows);
-            unchanged(then(head(1, affine(256)), cap, 1), rows);
+            unchanged(then(head(1, u4_g64(256)), cap, 1), rows);
         }
-        unchanged(head(2, affine(256)), ResultRows::Every);
+        unchanged(head(2, u4_g64(256)), ResultRows::Every);
         unchanged(head(2, GemmWeight::DENSE), ResultRows::Every);
-        unchanged(then(head(2, affine(256)), cap, 0), ResultRows::Every);
+        unchanged(then(head(2, u4_g64(256)), cap, 0), ResultRows::Every);
     }
 
     /// A multi-row result its caller samples, which the construct cannot wrap — a weight the
@@ -339,7 +339,7 @@ mod tests {
     /// naming the op: the caller would read the front rows of a result that never moved them.
     #[test]
     fn an_unwrappable_sampled_result_is_refused() {
-        let refused = |l: LoweredDecode| match expand_sample_rows(&l, &AFFINE, ResultRows::Sampled)
+        let refused = |l: LoweredDecode| match expand_sample_rows(&l, &U4_G64, ResultRows::Sampled)
         {
             Ok(_) => panic!("expected a refusal"),
             Err(e) => e,
@@ -355,7 +355,7 @@ mod tests {
         // A cap over the norm, and a scale beside another reader of the matmul: neither is the
         // matmul's tail, so the result under it is the post-op itself.
         let cap = SubOp::TanhSoftCap { cap: 30.0 };
-        match refused(then(head(2, affine(256)), cap, 0)) {
+        match refused(then(head(2, u4_g64(256)), cap, 0)) {
             SampleRowsError::NotAMatmul {
                 op: 2,
                 name: "TanhSoftCap",
@@ -363,7 +363,7 @@ mod tests {
             other => panic!("expected NotAMatmul at op 2, got {other:?}"),
         }
         let scale = SubOp::ScalarMul { scale: 0.25 };
-        match refused(then(then(head(2, affine(256)), cap, 1), scale, 1)) {
+        match refused(then(then(head(2, u4_g64(256)), cap, 1), scale, 1)) {
             SampleRowsError::NotAMatmul {
                 op: 3,
                 name: "ScalarMul",
@@ -387,9 +387,9 @@ mod tests {
     /// result, on its own tiles and outside the construct.
     #[test]
     fn a_result_matmul_under_its_logit_tail_is_sampled() {
-        let capped = then(head(2, affine(256)), SubOp::TanhSoftCap { cap: 30.0 }, 1);
+        let capped = then(head(2, u4_g64(256)), SubOp::TanhSoftCap { cap: 30.0 }, 1);
         let tailed = then(capped, SubOp::ScalarMul { scale: 0.25 }, 2);
-        let x = expand_sample_rows(&tailed, &AFFINE, ResultRows::Sampled).expect("expands");
+        let x = expand_sample_rows(&tailed, &U4_G64, ResultRows::Sampled).expect("expands");
         assert_eq!(
             names(&x),
             [
@@ -419,12 +419,12 @@ mod tests {
     /// A result matmul some construct already expanded to is refused, by name.
     #[test]
     fn an_expanded_result_matmul_is_refused() {
-        let mut l = head(2, affine(256));
+        let mut l = head(2, u4_g64(256));
         l.op_expansion[1] = Some(Expansion {
             id: ExpansionId(0),
             guard: None,
         });
-        match expand_sample_rows(&l, &AFFINE, ResultRows::Sampled) {
+        match expand_sample_rows(&l, &U4_G64, ResultRows::Sampled) {
             Err(SampleRowsError::AlreadyExpanded { op: 1, name }) => assert_eq!(name, "MatmulTile"),
             other => panic!("expected AlreadyExpanded at op 1, got {other:?}"),
         }
@@ -433,12 +433,12 @@ mod tests {
     /// The construct takes the next expansion id after every existing one.
     #[test]
     fn the_construct_takes_a_fresh_expansion_id() {
-        let mut l = head(2, affine(256));
+        let mut l = head(2, u4_g64(256));
         l.op_expansion[0] = Some(Expansion {
             id: ExpansionId(6),
             guard: None,
         });
-        let x = expand_sample_rows(&l, &AFFINE, ResultRows::Sampled).expect("expands");
+        let x = expand_sample_rows(&l, &U4_G64, ResultRows::Sampled).expect("expands");
         assert_eq!(x.op_expansion[2].map(|e| e.id), Some(ExpansionId(7)));
     }
 
@@ -468,10 +468,10 @@ mod tests {
                 .expect("colours");
             (c.count(), c.result())
         };
-        let capped = then(head(2, affine(256)), SubOp::TanhSoftCap { cap: 30.0 }, 1);
-        for plain in [head(2, affine(256)), capped] {
+        let capped = then(head(2, u4_g64(256)), SubOp::TanhSoftCap { cap: 30.0 }, 1);
+        for plain in [head(2, u4_g64(256)), capped] {
             let sampled =
-                expand_sample_rows(&plain, &AFFINE, ResultRows::Sampled).expect("expands");
+                expand_sample_rows(&plain, &U4_G64, ResultRows::Sampled).expect("expands");
             assert_eq!(colours(&sampled), colours(&plain));
         }
     }

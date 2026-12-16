@@ -446,7 +446,7 @@ mod tests {
     #[test]
     fn a_step_absorbed_past_its_driver_runs_in_its_command() {
         use InputRef::{Ext, Op};
-        // Granite's MLX-affine matvec 1 stores its rows scaled (the scale 2, absorbed) and added
+        // Granite's 4-bit matvec 1 stores its rows scaled (the scale 2, absorbed) and added
         // into the residual 0 (the add 3, its epilogue); 4 reads the add (#284).
         let l = decode(vec![
             mul(vec![Ext(0)]),

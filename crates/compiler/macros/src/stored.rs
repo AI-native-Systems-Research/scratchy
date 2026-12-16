@@ -191,28 +191,24 @@ fn code_inputs(storage: &Storage, words: TokenStream) -> TokenStream {
 }
 
 /// The struct of a weight at `storage`: a `GpuTensor` per role, its `Stored` roles, its declared
-/// extents `[K, N]` read off its codes, and, for codes of an unsigned width in groups along a
-/// row, the codes a quantized handle states.
+/// extents `[K, N]` read off its codes, and, for codes packed into words in groups along a row
+/// ([`Storage::packed_width`]), the codes a quantized handle states.
 pub fn struct_def(storage: &Storage, bias: bool) -> TokenStream {
     let name = ident(storage, bias);
     let stored = stored_struct(&name, &roles(storage, bias), storage);
     let inputs = code_inputs(storage, quote!(self.codes.dim(1)));
-    let codes = match storage.affine() {
-        Some((group, bits)) => {
-            let (bits, group) = (
-                Literal::u32_unsuffixed(bits),
-                Literal::u32_unsuffixed(group),
-            );
-            Some(quote! {
-                impl ::scratchy_tensors::typed::AffineCodes for #name {
-                    fn affine_codes(&self) -> (u32, u32) {
-                        (#bits, #group)
-                    }
-                }
-            })
+    let codes = storage.packed_width().map(|width| {
+        let (bits, group) = (
+            format_ident!("B{}", width.code_bits),
+            format_ident!("G{}", width.group),
+        );
+        quote! {
+            impl ::scratchy_tensors::typed::PackedCodes for #name {
+                type Bits = ::scratchy_tensors::typed::#bits;
+                type Group = ::scratchy_tensors::typed::#group;
+            }
         }
-        None => None,
-    };
+    });
     quote! {
         #stored
 
@@ -962,10 +958,11 @@ impl StoredLoad {
         }
     }
 
-    /// Its MLX-affine codes, `(bits, group)`, when its storage's codes are theirs.
-    pub fn affine_codes(&self) -> Option<(u32, u32)> {
-        let (group, bits) = self.storage.affine()?;
-        Some((bits, group))
+    /// The codes it keeps packed on device, `(bits, group)`: its storage's
+    /// ([`Storage::packed_width`]).
+    pub fn packed_codes(&self) -> Option<(u32, u32)> {
+        let width = self.storage.packed_width()?;
+        Some((width.code_bits, width.group))
     }
 
     /// Its checkpoint prefixes; none for a tied head.
@@ -1062,6 +1059,37 @@ mod tests {
                 "{role}: {text}"
             );
         }
+    }
+
+    /// A storage that packs its codes into words under a `[1, group]` scale states them on its
+    /// struct, as the marker types of its code width and group: MLX-affine at its parameters,
+    /// MLX-MXFP4 at its 4-bit codes and 32-wide groups. A storage of unpacked codes (fp8) and the
+    /// dense one state none.
+    #[test]
+    fn a_packed_storages_struct_states_its_codes_as_types() {
+        let codes = |storage: &str, params: Vec<(String, u32)>| {
+            let storage = Storage::instantiate(storage, params).expect("reads");
+            let text = struct_def(&storage, false).to_string().replace(' ', "");
+            let typed = "::scratchy_tensors::typed::";
+            let at = text.find(&format!("impl{typed}PackedCodesfor"))?;
+            let bits = text[at..].split(&format!("typeBits={typed}")).nth(1)?;
+            let group = text[at..].split(&format!("typeGroup={typed}")).nth(1)?;
+            Some((
+                bits[..bits.find(';')?].to_string(),
+                group[..group.find(';')?].to_string(),
+            ))
+        };
+        let affine = vec![("bits".into(), 3), ("group_size".into(), 64)];
+        assert_eq!(
+            codes("mlx-affine", affine),
+            Some(("B3".into(), "G64".into()))
+        );
+        assert_eq!(
+            codes("mlx-mxfp4", Vec::new()),
+            Some(("B4".into(), "G32".into()))
+        );
+        assert_eq!(codes("fp8-per-channel-dynamic", Vec::new()), None);
+        assert_eq!(codes("dense", Vec::new()), None);
     }
 
     /// A dense checkpoint's fused tensor splits into the banks it names, by their order.

@@ -1044,9 +1044,9 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
         use std::hash::Hash;
         std::mem::discriminant(self).hash(h);
         match self {
-            // The weight's storage scheme IS part of the class: a 4-bit and an
-            // 8-bit affine matmul are different programs. Without this, OptiQ's
-            // mixed-precision layers all hash alike and re-roll onto one body.
+            // The weight's storage scheme IS part of the class: matmuls of 4-bit
+            // and of 8-bit codes are different programs. Without this, a per-module
+            // storage map's layers all hash alike and re-roll onto one body.
             SubOp::MatmulTile { n, weight } => (n, weight).hash(h),
             // No attributes: the discriminant is the whole class.
             SubOp::SumReduce { .. }
@@ -1109,8 +1109,8 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             SubOp::RouteScale { scale } => scale.to_bits().hash(h),
             SubOp::RouteExpertScale { router } => router.hash(h),
             SubOp::ExpertSort { experts, k, bundle } => (experts, k, bundle).hash(h),
-            // The per-layer expert storage is class: an 8-bit and a 4-bit layer, an affine and an
-            // MXFP4 one, are different programs.
+            // The per-layer expert storage is class: 8-bit and 4-bit codes, offset unsigned codes
+            // and E2M1 ones under an E8M0 scale, are different programs.
             SubOp::ExpertMatmul {
                 proj,
                 n,
@@ -1378,11 +1378,12 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     /// `[mr.len, nr.len]` contributed by this K-chunk.
     ///
     /// `weight` is the weight's storage SCHEME, carried on the node because it
-    /// is part of what this matmul *is*: a 4-bit and an 8-bit affine matmul are
+    /// is part of what this matmul *is*: matmuls of 4-bit and of 8-bit codes are
     /// different programs, and without it here they hash to the same re-roll
     /// class (see `reroll_class_key`) and a mixed-precision model re-rolls
-    /// layers that do not match. It is not the operand arity — fp8 is arity-3
-    /// and affine is arity-2, but `Dense` and `Affine` are both arity-2.
+    /// layers that do not match. It is not the operand arity: a weight whose scale
+    /// is its own operand is arity 3 and codes carrying their scales are arity 2,
+    /// but a dense weight and packed codes are both arity 2.
     ///
     /// `n` is the Linear's full output width N — the op's output columns as the front end
     /// states it. A tile of the matmul keeps its Linear's `n`.
@@ -1745,7 +1746,7 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
         bundle: ExpertBundle,
     },
     /// One projection of each pair's expert, `n` wide. `inputs` = `[rows, routing, experts]`,
-    /// with a 4th, the bank's scale source, for an affine bank whose front end binds one.
+    /// with a 4th, the bank's scale source, for a bank whose front end binds its scale apart.
     ExpertMatmul {
         proj: ExpertProj,
         n: u32,

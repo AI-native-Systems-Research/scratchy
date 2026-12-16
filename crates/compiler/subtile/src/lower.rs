@@ -73,7 +73,7 @@ pub(crate) mod test_schemes {
 
     /// `mlx-affine` at `bits` and `group`: `u{bits}` codes in `u32` words, a scale and an offset
     /// per `[1, group]`.
-    pub(crate) const fn affine(bits: u8, group: u32) -> Scheme {
+    pub(crate) const fn uint_grouped(bits: u8, group: u32) -> Scheme {
         let block = Some(Block {
             elem: ScaleElem::Checkpoint,
             block: [Extent::Count(1), Extent::Count(group)],
@@ -91,7 +91,7 @@ pub(crate) mod test_schemes {
 
     /// `fp8-per-channel-dynamic`: `e4m3` codes, a scale per `[1, K]`, the activation quantized per
     /// `[1, K]` at forward time.
-    pub(crate) const FP8: Scheme = Scheme {
+    pub(crate) const E4M3_PER_CHANNEL: Scheme = Scheme {
         codes: CodesElem::Stated {
             elem: E4M3,
             word: E4M3,
@@ -114,8 +114,8 @@ pub(crate) mod test_schemes {
         man: 3,
     };
 
-    /// A row computing [`FP8`].
-    pub(crate) const FP8_ROW: Row = Row {
+    /// A row computing [`E4M3_PER_CHANNEL`].
+    pub(crate) const E4M3_PER_CHANNEL_ROW: Row = Row {
         codes: CodesRow::Stated {
             elem: &[E4M3],
             word: E4M3,
@@ -125,11 +125,11 @@ pub(crate) mod test_schemes {
             block: [&[Extent::Count(1)], &[Extent::Whole(Axis::K)]],
         }),
         offset: None,
-        act: FP8.act,
+        act: E4M3_PER_CHANNEL.act,
     };
 
-    /// A row computing [`affine`] at 4 bits and a group of 64.
-    pub(crate) const AFFINE_B4_G64: Row = {
+    /// A row computing [`uint_grouped`] at 4 bits and a group of 64.
+    pub(crate) const U4_G64_ROW: Row = {
         const BLOCK: BlockRow = BlockRow {
             elem: ScaleElem::Checkpoint,
             block: [&[Extent::Count(1)], &[Extent::Count(64)]],

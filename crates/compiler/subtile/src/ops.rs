@@ -80,7 +80,7 @@
 macro_rules! for_each_subop {
     ($cb:ident) => {
         $cb! {
-            // 2 = [act, W] fp16 / affine; 3 = [act, W, w_scale] fp8 W8A8.
+            // 2 = [act, W]: dense, or codes carrying their scales; 3 = [act, W, w_scale].
             MatmulTile [SubOp::MatmulTile { .. }] arity = (|n| n == 2 || n == 3),
                 cols = [field n], rows = [in0], gemm_w = [in 1], tp = [contract];
             SumReduce [SubOp::SumReduce { .. }] arity = (|n| n >= 1), cols = [in0], rows = [in0],
@@ -293,7 +293,7 @@ macro_rules! for_each_subop {
                 rows = [in0], gemm_w = [none], tp = [whole];
             SampleRowsScatter [SubOp::SampleRowsScatter] arity = (|n| n == 1), cols = [in0],
                 rows = [in0], gemm_w = [none], tp = [whole];
-            // `[rows, over, weight]`, or `[.., weight, w_scale]` for an fp8 matmul.
+            // `[rows, over, weight]`, or `[.., weight, w_scale]` for a weight whose scale is apart.
             AllRowsMatmul [SubOp::AllRowsMatmul] arity = (|n| n == 3 || n == 4), cols = [in1],
                 rows = [in0], gemm_w = [in 2], tp = [whole];
         }

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Backend-neutral, format-agnostic view of a weight store.
 //!
-//! The minimal vocabulary that per-format quantized `load()` paths need from a
-//! weight store (`take`/`take_cpu`/`alloc_packed_from_host`/…). Implemented by
-//! the backend crates' `GpuWeights`, it lets per-format loader types (e.g. the
-//! MLX-affine quant linears) live in a backend crate *below* the one
-//! that owns `GpuWeights` — both target crates already depend on
+//! The minimal vocabulary that quantized `load()` paths need from a weight store
+//! (`take`/`take_cpu`/`alloc_packed_from_host`/…). Implemented by the backend
+//! crates' `GpuWeights`, it lets loader types live in a backend crate *below*
+//! the one that owns `GpuWeights` — both target crates already depend on
 //! `scratchy-tensors`, so this trait is the one name both sides can reach.
 //!
 //! Deliberately FROZEN to this method set. It must stay object-safe and must
