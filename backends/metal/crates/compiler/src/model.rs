@@ -1458,7 +1458,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // under the same `W::MROPE_SECTION` gate. Every 1D-rope arch keeps
     // `positions` untouched and passes `mrope_cos_sin: None`. The `[3, n]`
     // vs broadcast `[n]` positions are disambiguated at runtime by
-    // `ctx.positions` numel (the worker uploads `[3, n]` only when image
+    // `ctx.positions`' length (the worker passes `[3, n]` only when image
     // tokens are present).
     // MRoPE (Qwen3.5-VL): the per-token rotary cos/sin rows a forward reads in place of the
     // position-indexed cache, built on the host from its positions (`metal_rope_rows`); `None` on
@@ -1514,15 +1514,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     };
     let mrope_runtime_block = quote! {
         let mut __mrope_ident_vec: ::std::vec::Vec<u32> = ::std::vec::Vec::new();
-        let __rope_rows = if !ctx.positions.as_raw().raw_ptr().is_null() {
-            let __pos_all = ::std::slice::from_raw_parts(
-                ctx.positions.as_raw().raw_ptr() as *const u32,
-                ctx.positions.as_raw().numel(),
-            );
-            metal_rope_rows(__pos_all, n)
-        } else {
-            ::core::option::Option::None
-        };
+        let __rope_rows = ctx.positions.and_then(|__pos_all| metal_rope_rows(__pos_all, n));
         let (positions, mrope_cos_sin): (&[u32], ::core::option::Option<&[u8]>) =
             match &__rope_rows {
                 ::core::option::Option::Some(rows) => {
@@ -2095,109 +2087,44 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         }
 
         /// The runtime inputs `ctx` carries for a forward of `num_tokens` tokens, handed to `run`:
-        /// they borrow the host slices `ctx`'s views point at and the rows built here. Refused
+        /// they borrow the host slices `ctx` holds and the rows built here. Refused
         /// when they name no rows to sample (`ForwardError::EmptySequence`).
         ///
         /// # Safety
-        /// Every non-null view in `ctx` points at host-visible memory of its numel.
+        /// Every view in `ctx` (the vision, hidden-state and embed inputs) points at host-visible
+        /// memory of its size.
         #[cfg(scratchy_target = "metal")]
         unsafe fn with_forward_inputs<R>(
             ctx: &crate::__gpu::ForwardCtx,
             num_tokens: u64,
             run: impl FnOnce(&::scratchy_target_metal::interpreter::metal::ForwardInputs<'_>) -> R,
         ) -> ::core::result::Result<R, ::scratchy_target_metal::interpreter::metal::ForwardError> {
-            // ── Read host-visible input slices off ctx ────────────
+            // ── The step's host input slices, off ctx ────────────
             //
-            // Under metal, every `TensorView` in `ctx` resolves to a
-            // pointer inside a `StorageModeShared` `MTLBuffer.contents()`,
-            // so reading as `&[u32]` is a direct CPU borrow. The
-            // shared buffer keeps backing the slice until the worker
-            // memcopies through `write_runtime_inputs`.
+            // Token-indexed inputs are read up to the forward's token count; the per-sequence
+            // ones whole. A vision tower carries no token ids / positions / KV tables (`None`):
+            // its tape consumes pixels / freqs / cu_seqlens instead.
             let n = num_tokens as usize;
-            // Vision towers carry no token ids / positions — the tape
-            // consumes pixels / freqs / cu_seqlens instead, so the macro's
-            // ctx leaves these as `null_view`. `from_raw_parts(null, n)` is
-            // UB even for an unused read (and `write_runtime_inputs` only
-            // copies `len` bytes), so hand the worker an empty slice when
-            // the pointer is null — same null-guard shape as the optional
-            // decoder inputs (slot_mapping / cu_seqlens_q / …) just below.
-            let input_ids: &[u32] = if ctx.input_ids.as_raw().raw_ptr().is_null() {
-                &[]
-            } else {
-                ::std::slice::from_raw_parts(
-                    ctx.input_ids.as_raw().raw_ptr() as *const u32,
-                    n,
-                )
-            };
-            let positions: &[u32] = if ctx.positions.as_raw().raw_ptr().is_null() {
-                &[]
-            } else {
-                ::std::slice::from_raw_parts(
-                    ctx.positions.as_raw().raw_ptr() as *const u32,
-                    n,
-                )
-            };
-            let slot_mapping = if !ctx.slot_mapping.as_raw().raw_ptr().is_null() {
-                ::std::option::Option::Some(::std::slice::from_raw_parts(
-                    ctx.slot_mapping.as_raw().raw_ptr() as *const u32,
-                    n,
-                ))
-            } else {
-                ::std::option::Option::None
-            };
-            let cu_seqlens_q = if !ctx.cu_seqlens_q.as_raw().raw_ptr().is_null() {
-                let cu_n = ctx.cu_seqlens_q.as_raw().numel();
-                ::std::option::Option::Some(::std::slice::from_raw_parts(
-                    ctx.cu_seqlens_q.as_raw().raw_ptr() as *const u32,
-                    cu_n,
-                ))
-            } else {
-                ::std::option::Option::None
-            };
-            let seq_used_k = if !ctx.seqused_k.as_raw().raw_ptr().is_null() {
-                let su_n = ctx.seqused_k.as_raw().numel();
-                ::std::option::Option::Some(::std::slice::from_raw_parts(
-                    ctx.seqused_k.as_raw().raw_ptr() as *const u32,
-                    su_n,
-                ))
-            } else {
-                ::std::option::Option::None
-            };
-            let block_table = if !ctx.block_table.as_raw().raw_ptr().is_null() {
-                let bt_n = ctx.block_table.as_raw().numel();
-                ::std::option::Option::Some(::std::slice::from_raw_parts(
-                    ctx.block_table.as_raw().raw_ptr() as *const u32,
-                    bt_n,
-                ))
-            } else {
-                ::std::option::Option::None
-            };
+            let input_ids: &[u32] = ctx.input_ids.map_or(&[][..], |s| &s[..n]);
+            let positions: &[u32] = ctx.positions.map_or(&[][..], |s| &s[..n]);
+            let slot_mapping = ctx.slot_mapping.map(|s| &s[..n]);
+            let cu_seqlens_q = ctx.cu_seqlens_q;
+            let seq_used_k = ctx.seqused_k;
+            let block_table = ctx.block_table;
             // Sliding KV-cache GROUPS (gemma4 SWA): per sliding group, the
-            // per-token slot_mapping + per-block block table. Empty on non-SWA
-            // models. Group `s` here is KV-cache group `s + 1` (group 0 = full).
-            let sliding_slot_mappings: ::std::vec::Vec<&[u32]> = ctx
-                .sliding_slot_mappings
-                .iter()
-                .map(|v| ::std::slice::from_raw_parts(v.as_raw().raw_ptr() as *const u32, n))
-                .collect();
-            let sliding_block_tables: ::std::vec::Vec<&[u32]> = ctx
-                .sliding_block_tables
-                .iter()
-                .map(|v| {
-                    let sbt_n = v.as_raw().numel();
-                    ::std::slice::from_raw_parts(v.as_raw().raw_ptr() as *const u32, sbt_n)
-                })
-                .collect();
+            // per-token slot_mapping + per-block block table, the latter in the full group's
+            // `[num_seqs, stride]` shape. Empty on non-SWA models. Group `s` here is KV-cache
+            // group `s + 1` (group 0 = full).
+            let sliding_slot_mappings = ctx.sliding_slot_mappings.iter().map(|s| &s[..n]);
+            let sliding_block_tables = (ctx.sliding_block_tables.iter())
+                .map(|s| &s[..block_table.map_or(s.len(), <[u32]>::len)]);
 
             // The rows the forward samples (`None`: each sequence's last), resolved once here
             // for every reader of the inputs: the lm_head leaves their logits at the front of
             // its output, in order. A sequence of no rows has no last row: refused.
             let last_rows;
-            let sampled_rows: &[u32] = match ctx.sampled_rows.as_ref() {
-                ::std::option::Option::Some(view) => {
-                    let raw = view.as_raw();
-                    ::std::slice::from_raw_parts(raw.raw_ptr() as *const u32, raw.numel())
-                }
+            let sampled_rows: &[u32] = match ctx.sampled_rows {
+                ::std::option::Option::Some(rows) => rows,
                 ::std::option::Option::None => {
                     last_rows = ::scratchy_target_metal::interpreter::metal::ForwardInputs::last_rows(
                         cu_seqlens_q,
@@ -2208,22 +2135,10 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 }
             };
 
-            // GDN per-forward indices (hybrid arches): read from ctx's
-            // host-visible TensorViews (a `GdnSeqSlots` record — 6 i32s —
-            // per seq, a step code per seq). `None` for non-hybrid arches
-            // (ctx fields are None).
-            let gdn_state_indices = ctx.recurrent_state_indices.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const i32,
-                    tv.as_raw().numel(),
-                )
-            });
-            let gdn_is_fresh = ctx.recurrent_is_fresh.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u32,
-                    tv.as_raw().numel(),
-                )
-            });
+            // GDN per-forward indices (hybrid arches): a `GdnSeqSlots` record — 6 i32s — per
+            // seq, a step code per seq. `None` for non-hybrid arches.
+            let gdn_state_indices = ctx.recurrent_state_indices;
+            let gdn_is_fresh = ctx.recurrent_is_fresh;
             // Vision externs (vision towers): read as raw bytes from the
             // ctx TensorViews. `freqs` is f32, `pixels` is the model
             // dtype; the worker copies bytes verbatim. `None` for text.
@@ -2332,7 +2247,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 // Block-diagonal span labels — wired from the request's block
                 // annotations via ForwardCtx; `None` until that path is
                 // populated (buffer stays zeroed ⇒ span mask inert).
-                span_ids: ctx.span_ids.as_deref(),
+                span_ids: ctx.span_ids,
                 block_tables: block_table
                     .into_iter()
                     .chain(sliding_block_tables)

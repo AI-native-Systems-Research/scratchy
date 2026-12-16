@@ -41,8 +41,8 @@ use scratchy_target_metal::kv_cache::{BlockElems, KvCachePool};
 use scratchy_target_metal::sparse_kv::{KvMapper, SparseStores};
 use scratchy_target_metal::weights::GpuWeights;
 use scratchy_target_metal::{
-    DType, ForwardCtx, ForwardCtxHandle, ForwardDeviceHandle, GpuDevice, GpuTensor, MetalAllocator,
-    MetalMem, PoolMem, TensorView, detect_device,
+    DType, ForwardCtx, ForwardCtxHandle, ForwardDeviceHandle, GpuDevice, MetalAllocator, MetalMem,
+    PoolMem, detect_device,
 };
 use scratchy_target_metal::{MetalWeights, try_load};
 use sha2::{Digest, Sha256};
@@ -486,10 +486,6 @@ fn step_inputs(
     }
 }
 
-fn view<'a, T>(v: &'a [T], shape: &[usize], dtype: DType) -> TensorView<'a> {
-    unsafe { TensorView::from_raw(GpuTensor::new(v.as_ptr() as *mut u8, shape, dtype)) }
-}
-
 /// Run one step; return the terminal slot's `[n, width]` bytes (bf16/f16 raw) and `width`.
 fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) {
     // the int8 stores hold every group's blocks: map them through the step's last, as
@@ -503,24 +499,19 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
         .reach(reach, &l.mapper);
     reached.expect("int8 KV grow");
     let n = s.ids.len();
-    let stride = l.kv.max_blocks_per_seq;
-    let u32t = DType::U32;
+    let sliding_slot_mappings: Vec<&[u32]> =
+        s.slot_mappings[1..].iter().map(Vec::as_slice).collect();
+    let sliding_block_tables: Vec<&[u32]> = s.block_tables[1..].iter().map(Vec::as_slice).collect();
     let ctx = ForwardCtx {
-        input_ids: view(&s.ids, &[n], u32t),
-        positions: view(&s.positions, &[n], u32t),
-        slot_mapping: view(&s.slot_mappings[0], &[n], u32t),
-        cu_seqlens_q: view(&s.cu_seqlens_q, &[2], u32t),
-        seqused_k: view(&s.seqused_k, &[1], u32t),
+        input_ids: Some(&s.ids),
+        positions: Some(&s.positions),
+        slot_mapping: Some(&s.slot_mappings[0]),
+        cu_seqlens_q: Some(&s.cu_seqlens_q),
+        seqused_k: Some(&s.seqused_k),
         span_ids: None,
-        block_table: view(&s.block_tables[0], &[1, stride], u32t),
-        sliding_slot_mappings: s.slot_mappings[1..]
-            .iter()
-            .map(|v| view(v, &[n], u32t))
-            .collect(),
-        sliding_block_tables: s.block_tables[1..]
-            .iter()
-            .map(|v| view(v, &[1, stride], u32t))
-            .collect(),
+        block_table: Some(&s.block_tables[0]),
+        sliding_slot_mappings: &sliding_slot_mappings,
+        sliding_block_tables: &sliding_block_tables,
         max_seqlen_q: n,
         max_seqlen_k: s.seqused_k[0] as usize,
         kv_cache: &l.kv,
@@ -541,14 +532,11 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
         vision_reverse_indices: None,
         vision_position_ids: None,
         recurrent_state: l.gdn.as_ref(),
-        recurrent_state_indices: l
-            .gdn
-            .as_ref()
-            .map(|_| view(&s.gdn_indices, &[s.gdn_indices.len()], DType::I32)),
-        recurrent_is_fresh: l.gdn.as_ref().map(|_| view(&s.gdn_fresh, &[1], u32t)),
+        recurrent_state_indices: l.gdn.as_ref().map(|_| s.gdn_indices.as_slice()),
+        recurrent_is_fresh: l.gdn.as_ref().map(|_| s.gdn_fresh.as_slice()),
         draft_ring: None,
         draft: None,
-        sampled_rows: Some(view(&s.sampled_rows, &[1], u32t)),
+        sampled_rows: Some(&s.sampled_rows),
         device_inputs: &[],
         deferred: None,
         reads: scratchy_target_metal::ForwardReads::Outputs,

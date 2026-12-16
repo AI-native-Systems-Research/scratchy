@@ -55,11 +55,9 @@ mod green_gate {
     use half::bf16;
     use objc2_metal::MTLCreateSystemDefaultDevice;
     use scratchy_target_metal::kv_cache::KvCachePool;
-    use scratchy_target_metal::{DType, GpuDevice, GpuTensor, GpuWeights, MetalAllocator};
+    use scratchy_target_metal::{DType, GpuDevice, GpuWeights, MetalAllocator};
     use scratchy_target_metal::{ForwardCtx, VisionArchWeights};
-    use scratchy_vision::{
-        bf16_slice_as_bytes, build_cu_seqlens_i32, f32_slice_as_bytes, i32_slice_as_bytes,
-    };
+    use scratchy_vision::{bf16_slice_as_bytes, build_cu_seqlens_i32, f32_slice_as_bytes};
     use std::sync::Arc;
 
     const SNAPSHOT: &str = concat!(
@@ -255,30 +253,25 @@ mod green_gate {
 
         // cu_seqlens [0, 256], one segment (the single image).
         let (cu_host, max_seqlen) = build_cu_seqlens_i32(&grid_thw);
-        let cu = device.alloc_gpu_tensor_from_host(
-            &[cu_host.len()],
-            DType::I32,
-            i32_slice_as_bytes(&cu_host),
-        );
 
         let kv = KvCachePool::empty_for_vision();
 
-        let null_view = unsafe { GpuTensor::null(DType::U32).as_view() };
         let pixels_view = unsafe { pixels.as_view() };
         let pos_view = unsafe { pos_embeds.as_view() };
-        let cu_view = unsafe { cu.as_view() };
         let cos_view = unsafe { cos.as_view() };
         let sin_view = unsafe { sin.as_view() };
         let freqs_view = unsafe { freqs.as_view() };
+        let cu_seqlens_q: Vec<u32> = cu_host.iter().map(|&c| c as u32).collect();
         let ctx = ForwardCtx {
-            input_ids: null_view,
-            positions: null_view,
-            slot_mapping: null_view,
-            cu_seqlens_q: cu_view,
-            seqused_k: null_view,
-            block_table: null_view,
-            sliding_slot_mapping: null_view,
-            sliding_block_table: null_view,
+            input_ids: None,
+            positions: None,
+            slot_mapping: None,
+            cu_seqlens_q: Some(&cu_seqlens_q),
+            seqused_k: None,
+            span_ids: None,
+            block_table: None,
+            sliding_slot_mappings: &[],
+            sliding_block_tables: &[],
             max_seqlen_q: max_seqlen,
             max_seqlen_k: 0,
             kv_cache: &kv,

@@ -3434,6 +3434,72 @@ mod tests {
         );
     }
 
+    /// A per-sequence input the host hands over as an empty slice lands the bytes the one zeroed
+    /// word a `len.max(1)` shared buffer once carried for it did: the zero padding past an input
+    /// covers that word, so a step input borrowed straight from the request writes what an upload
+    /// of it wrote.
+    #[test]
+    fn an_empty_per_sequence_input_lands_as_its_one_zero_word() {
+        let Some(pool) = build_multi_bucket_pool(&[4], 1) else {
+            eprintln!("skipping: no Metal device");
+            return;
+        };
+        pool.ensure_mtl4();
+        let guard = pool.checkout().expect("a worker");
+        let landed = || {
+            (
+                crate::mtl4_dispatch::read_slice::<u32>(&guard.runtime.cu_seqlens_q, 4),
+                crate::mtl4_dispatch::read_slice::<u32>(&guard.runtime.seq_used_k, 4),
+            )
+        };
+        let run = |per_seq: &[u32]| {
+            let inputs = ForwardInputs {
+                span_ids: None,
+                num_tokens: 1,
+                input_ids: &[5],
+                positions: &[0],
+                slot_mappings: Vec::new(),
+                cu_seqlens_q: Some(per_seq),
+                seq_used_k: Some(per_seq),
+                block_tables: Vec::new(),
+                sampled_rows: &EVERY_ROW[..1],
+                gdn_state_indices: None,
+                gdn_is_fresh: None,
+                draft: None,
+                vision_rope_freqs: None,
+                vision_cu_seqlens_full: None,
+                vision_cu_seqlens_window: None,
+                vision_window_index: None,
+                vision_reverse_indices: None,
+                vision_position_ids: None,
+                pixels: None,
+                pos_embeds: None,
+                mm_embeds: None,
+                mm_dst_rows: None,
+                mrope_cos_sin: None,
+                target_hidden: None,
+                device_inputs: &[],
+                deferred: None,
+                reads: ForwardReads::Outputs,
+                backbone_rows: None,
+            };
+            let writes = begin_step(&guard, &inputs, pool.block_table_stride, &pool.diagnostics)
+                .expect("inputs fit");
+            let ((), committed) = pool.commit(Some(&writes), |_| Ok(())).expect("commits");
+            committed.in_flight.wait().expect("runs");
+            landed()
+        };
+        run(&[7, 8, 9]);
+        let uploaded = run(&[0]);
+        run(&[7, 8, 9]);
+        assert_eq!(
+            run(&[]),
+            uploaded,
+            "an empty slice lands one zero word's bytes"
+        );
+        assert_eq!(uploaded, (vec![0; 4], vec![0; 4]));
+    }
+
     /// Every buffer a step's input writes reach is in the set its command buffer declares: a copy
     /// or fill into one that is not lands wherever its stale pages map, which on gemma-4-12b at a
     /// long context is a buffer the forward reads (#429).

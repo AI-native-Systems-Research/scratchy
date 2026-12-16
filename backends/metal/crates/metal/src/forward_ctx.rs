@@ -34,31 +34,39 @@ pub struct HiddenRowsOut<'a> {
 /// fields, which is the extension point. RoPE caches live on the emitted
 /// per-arch `Weights` struct (built inside `Weights::load`), not threaded here.
 pub struct ForwardCtx<'a> {
-    pub input_ids: TensorView<'a>,
-    /// Positions tensor. Text arches: `[n_tokens]` u32. MRoPE arches
-    /// (Qwen2-VL etc.): `[3, n_tokens]` u32 — rows are (T, H, W) coordinates.
-    /// Set up by whoever constructs the `ForwardCtx` (the metal worker).
-    pub positions: TensorView<'a>,
-    pub slot_mapping: TensorView<'a>,
-    pub cu_seqlens_q: TensorView<'a>,
-    pub seqused_k: TensorView<'a>,
+    /// The step's token ids, the host slice the request holds (`[n_tokens]` u32, read up to the
+    /// forward's token count). Every step input below is a borrowed host slice: the forward reads
+    /// them on the host and writes them into its runtime input buffers, so no device buffer ever
+    /// carries one. `None`: a forward with no such input (a vision tower).
+    pub input_ids: Option<&'a [u32]>,
+    /// Positions. Text arches: `[n_tokens]` u32. MRoPE arches
+    /// (Qwen2-VL etc.): `[3, n_tokens]` u32 — rows are (T, H, W) coordinates, the slice's
+    /// whole length read for the rope rows.
+    pub positions: Option<&'a [u32]>,
+    /// `[n_tokens]` u32 KV slot per token (read up to the forward's token count).
+    pub slot_mapping: Option<&'a [u32]>,
+    /// `[num_seqs + 1]` u32, read whole.
+    pub cu_seqlens_q: Option<&'a [u32]>,
+    /// `[num_seqs]` u32, read whole.
+    pub seqused_k: Option<&'a [u32]>,
     /// Per-TOKEN SPAN LABEL for block-diagonal span attention (`0` =
     /// shared/query — attends everything; `first_token+1` = a Relocatable span —
     /// attends only `[first_token, q_pos]`). One entry per token (NOT per block),
-    /// so a span may begin/end mid-block with no cropping. Owned, built
-    /// per-forward from the request's `block_annotations` via
-    /// `span_ids_per_token`. `None` ⇒ no spans ⇒ the kernel's span mask is
-    /// inert (byte-identical to the legacy path).
-    pub span_ids: Option<Vec<u32>>,
-    pub block_table: TensorView<'a>,
+    /// so a span may begin/end mid-block with no cropping. Borrowed from the
+    /// request. `None` ⇒ no spans ⇒ the kernel's span mask is inert.
+    pub span_ids: Option<&'a [u32]>,
+    /// `[num_seqs, stride]` u32 block ids, read whole: exactly the step's rows.
+    pub block_table: Option<&'a [u32]>,
     /// Sliding KV-cache groups (gemma4 SWA): per SLIDING group, the
     /// slot_mapping + block table for that group's local layers. vLLM's
     /// group-shared layout has N sliding groups (gemma4: 5); group 0 (full)
     /// uses [`Self::slot_mapping`] / [`Self::block_table`]. Empty on non-SWA
     /// models (the macro emits a single-group `ForwardInputs`). Index `s` here
-    /// is KV-cache group `s + 1`.
-    pub sliding_slot_mappings: Vec<TensorView<'a>>,
-    pub sliding_block_tables: Vec<TensorView<'a>>,
+    /// is KV-cache group `s + 1`. Each group's slot mapping is read up to the forward's token
+    /// count, its block table up to [`Self::block_table`]'s length (every group shares its
+    /// `[num_seqs, stride]` shape).
+    pub sliding_slot_mappings: &'a [&'a [u32]],
+    pub sliding_block_tables: &'a [&'a [u32]],
     pub max_seqlen_q: usize,
     pub max_seqlen_k: usize,
     pub kv_cache: &'a KvCachePool,
@@ -72,10 +80,10 @@ pub struct ForwardCtx<'a> {
     /// [`GdnSeqSlots`](scratchy_state_decoder_gdn::pool::GdnSeqSlots) a sequence flattened to
     /// `GdnSeqSlots::WORDS` i32s (`[num_seqs * 6]` elements, read whole). `None` for non-hybrid
     /// arches.
-    pub recurrent_state_indices: Option<TensorView<'a>>,
+    pub recurrent_state_indices: Option<&'a [i32]>,
     /// Per-sequence GDN fresh flags, shape `[num_seqs]` u32 — 1 on a
     /// sequence's first (fresh) forward. `None` for non-hybrid arches.
-    pub recurrent_is_fresh: Option<TensorView<'a>>,
+    pub recurrent_is_fresh: Option<&'a [u32]>,
     /// A DFlash2 drafter's rings, the sibling of `recurrent_state`. `None` for every other model.
     pub draft_ring: Option<&'a crate::dflash2::DraftRingPool>,
     /// A DFlash2 drafter's per-forward inputs. `None` for every other model's forward.
@@ -133,7 +141,7 @@ pub struct ForwardCtx<'a> {
     /// The rows the forward samples, `[num_sample_rows]` u32 ascending: each
     /// sequence's last, every row of a sequence verifying drafts. Their logits
     /// lead the forward's logits, in order. `None`: each sequence's last row.
-    pub sampled_rows: Option<TensorView<'a>>,
+    pub sampled_rows: Option<&'a [u32]>,
     /// Bytes earlier forwards wrote on the device, for this one's runtime inputs.
     pub device_inputs: &'a [crate::interpreter::metal::DeviceInput],
     /// `Some`: the host does not wait for this forward

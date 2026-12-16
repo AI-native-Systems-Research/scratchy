@@ -320,22 +320,23 @@ impl<W: VisionArchWeights> MultimodalForward for VisionWrapper<W> {
                 (None, None, None, None)
             };
 
-        let null_view = unsafe { GpuTensor::null(DType::U32).as_view() };
+        // The segmentation's i32 boundaries, bit for bit as the u32 words the forward writes.
+        let cu_seqlens_q: Vec<u32> = cu_seqlens_host.iter().map(|&c| c as u32).collect();
         let pixels_view = unsafe { pixels.as_view() };
         let cu_view = unsafe { cu_seqlens.as_view() };
         let cos_view = unsafe { cos.as_view() };
         let sin_view = unsafe { sin.as_view() };
+        // A vision encoder has no token ids, positions or paged KV cache.
         let ctx = ForwardCtx {
-            input_ids: null_view,
-            positions: null_view,
-            slot_mapping: null_view,
-            cu_seqlens_q: cu_view,
-            seqused_k: null_view,
+            input_ids: None,
+            positions: None,
+            slot_mapping: None,
+            cu_seqlens_q: Some(&cu_seqlens_q),
+            seqused_k: None,
             span_ids: None,
-            block_table: null_view,
-            // Vision encoder never touches the paged KV cache → no sliding groups.
-            sliding_slot_mappings: Vec::new(),
-            sliding_block_tables: Vec::new(),
+            block_table: None,
+            sliding_slot_mappings: &[],
+            sliding_block_tables: &[],
             max_seqlen_q: max_seqlen,
             max_seqlen_k: 0,
             kv_cache: &self.kv_placeholder,

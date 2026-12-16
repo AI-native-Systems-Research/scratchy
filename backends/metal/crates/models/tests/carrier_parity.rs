@@ -53,7 +53,7 @@ mod imp {
     use scratchy_target_metal::kv_cache::KvCachePool;
     use scratchy_target_metal::try_load;
     use scratchy_target_metal::{
-        DType, ForwardCtx, GpuDevice, GpuTensor, GpuWeights, MetalAllocator, MetalMem, TensorView,
+        DType, ForwardCtx, GpuDevice, GpuWeights, MetalAllocator, MetalMem,
     };
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -83,12 +83,6 @@ mod imp {
 
     fn load_bin_u32(path: &Path) -> Vec<u32> {
         load_bin_f32(path).into_iter().map(|v| v as u32).collect()
-    }
-
-    /// A ctx input over host memory — what the worker hands the forward,
-    /// which reads every input on the host into its own runtime buffers.
-    fn host_view<'a, T>(v: &'a [T], shape: &[usize], dtype: DType) -> TensorView<'a> {
-        unsafe { TensorView::from_raw(GpuTensor::new(v.as_ptr() as *mut u8, shape, dtype)) }
     }
 
     fn cosine(a: &[f32], b: &[f32]) -> f64 {
@@ -513,36 +507,33 @@ mod imp {
             // no-ops, leaving only stale arena at the last row.
             let lti = [len as u32 - 1];
             let fresh = [u32::from(start == 0)];
-            let u32t = DType::U32;
+            // Host slices, as the worker hands the forward its request's: it reads every input
+            // on the host into its own runtime buffers.
+            let step_sliding_sm: Vec<&[u32]> =
+                (sliding_sm.iter()).map(|sm| &sm[start..end]).collect();
+            let step_sliding_bt: Vec<&[u32]> =
+                (sliding_bt.iter()).map(|bt| &bt[..NUM_BLOCKS]).collect();
             let ctx = ForwardCtx {
-                input_ids: host_view(&ids[start..end], &[len], u32t),
-                positions: host_view(&pos[start..end], &[len], u32t),
-                slot_mapping: host_view(&slot_mapping[start..end], &[len], u32t),
-                cu_seqlens_q: host_view(&cu, &[2], u32t),
-                seqused_k: host_view(&su, &[1], u32t),
+                input_ids: Some(&ids[start..end]),
+                positions: Some(&pos[start..end]),
+                slot_mapping: Some(&slot_mapping[start..end]),
+                cu_seqlens_q: Some(&cu),
+                seqused_k: Some(&su),
                 span_ids: None,
                 // Row stride = NUM_BLOCKS: the pool is built with
                 // `max_blocks_per_seq = NUM_BLOCKS.max(1)`, and the macro
                 // bakes the kernel's MAX_BLOCKS_PER_SEQ from that same pool
                 // value — so host stride == kernel stride by construction
                 // (the worker's own rule).
-                block_table: host_view(&block_table, &[1, NUM_BLOCKS], u32t),
-                sliding_slot_mappings: sliding_sm
-                    .iter()
-                    .map(|sm| host_view(&sm[start..end], &[len], u32t))
-                    .collect(),
-                sliding_block_tables: sliding_bt
-                    .iter()
-                    .map(|bt| host_view(bt, &[1, NUM_BLOCKS], u32t))
-                    .collect(),
+                block_table: Some(&block_table[..NUM_BLOCKS]),
+                sliding_slot_mappings: &step_sliding_sm,
+                sliding_block_tables: &step_sliding_bt,
                 max_seqlen_q: len,
                 max_seqlen_k: end,
                 kv_cache: &kv,
                 recurrent_state: gdn_pool.as_ref(),
-                recurrent_state_indices: gdn_pool
-                    .as_ref()
-                    .map(|_| host_view(&gdn_idx, &[gdn_idx.len()], DType::I32)),
-                recurrent_is_fresh: gdn_pool.as_ref().map(|_| host_view(&fresh, &[1], u32t)),
+                recurrent_state_indices: gdn_pool.as_ref().map(|_| gdn_idx.as_slice()),
+                recurrent_is_fresh: gdn_pool.as_ref().map(|_| &fresh[..]),
                 draft_ring: None,
                 draft: None,
                 mm_embeds: None,
@@ -561,7 +552,7 @@ mod imp {
                 vision_window_index: None,
                 vision_reverse_indices: None,
                 vision_position_ids: None,
-                sampled_rows: Some(host_view(&lti, &[1], u32t)),
+                sampled_rows: Some(&lti),
                 device_inputs: &[],
                 deferred: None,
                 reads: scratchy_target_metal::ForwardReads::Outputs,

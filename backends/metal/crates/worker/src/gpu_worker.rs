@@ -3196,32 +3196,6 @@ impl MetalWorker {
         Ok(())
     }
 
-    /// Allocate a `StorageModeShared` u32 buffer and memcpy `data` into it.
-    /// Shared between the verify path (via the `SpecDecodeBackend` trait
-    /// impl) and the K-step draft chain inlined in `execute_model`.
-    fn alloc_shared_u32_buf(
-        device: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTLDevice>,
-        data: &[u32],
-    ) -> ::objc2::rc::Retained<::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTLBuffer>> {
-        let bytes = (data.len().max(1)) * 4;
-        let buf = device
-            .newBufferWithLength_options(
-                bytes,
-                ::objc2_metal::MTLResourceOptions::StorageModeShared,
-            )
-            .expect("newBufferWithLength_options returned nil");
-        if !data.is_empty() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    buf.contents().as_ptr() as *mut u32,
-                    data.len(),
-                );
-            }
-        }
-        buf
-    }
-
     /// Run the on-GPU token sampler for a set of non-greedy decode rows and
     /// return one sampled token per job (in job order).
     ///
@@ -3311,58 +3285,6 @@ fn metal_chain_dispatch(
 
     let mtl_device = device_mut.device.clone();
 
-    // ── 1. Upload iter-0 inputs ─────────────────────────────────
-    let buf_input_ids = MetalWorker::alloc_shared_u32_buf(&mtl_device, req.input_ids);
-    let buf_positions = MetalWorker::alloc_shared_u32_buf(&mtl_device, req.positions);
-    let buf_slot_mapping = MetalWorker::alloc_shared_u32_buf(&mtl_device, req.slot_mapping);
-    let buf_cu_seqlens = MetalWorker::alloc_shared_u32_buf(&mtl_device, req.cu_seqlens_q);
-    let buf_seqused_k = MetalWorker::alloc_shared_u32_buf(&mtl_device, req.seqused_k);
-    let buf_block_table = MetalWorker::alloc_shared_u32_buf(&mtl_device, req.block_table);
-
-    let dtype_u32 = scratchy_target_metal::dtype::DType::U32;
-    let view_input_ids = unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            buf_input_ids.contents().as_ptr() as *mut u8,
-            &[req.num_tokens.max(1)],
-            dtype_u32,
-        ))
-    };
-    let view_positions = unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            buf_positions.contents().as_ptr() as *mut u8,
-            &[req.num_tokens.max(1)],
-            dtype_u32,
-        ))
-    };
-    let view_slot_mapping = unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            buf_slot_mapping.contents().as_ptr() as *mut u8,
-            &[req.num_tokens.max(1)],
-            dtype_u32,
-        ))
-    };
-    let view_cu_seqlens = unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            buf_cu_seqlens.contents().as_ptr() as *mut u8,
-            &[req.cu_seqlens_q.len().max(1)],
-            dtype_u32,
-        ))
-    };
-    let view_seqused_k = unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            buf_seqused_k.contents().as_ptr() as *mut u8,
-            &[req.seqused_k.len().max(1)],
-            dtype_u32,
-        ))
-    };
-    let view_block_table = unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            buf_block_table.contents().as_ptr() as *mut u8,
-            &[num_reqs.max(1), req.block_table_stride.max(1)],
-            dtype_u32,
-        ))
-    };
-
     // ── 2. Allocate K argmax output buffers (host-visible) ──────
     // Pinned for the duration of this call, like the constants below.
     let residency = device_mut.allocator.residency().clone();
@@ -3415,17 +3337,19 @@ fn metal_chain_dispatch(
     // sampled rows (each sequence's last) are all of them, and the lm_head
     // runs over every row with no slice to gate.
     // Draft K-step chain is single-group (no SWA ring) — null sliding views.
+    // Its iter-0 inputs are the request's host slices: one position per token, the step's
+    // `[num_reqs, stride]` block table.
     let ctx = scratchy_target_metal::ForwardCtx {
-        input_ids: view_input_ids,
-        positions: view_positions,
-        slot_mapping: view_slot_mapping,
-        cu_seqlens_q: view_cu_seqlens,
-        seqused_k: view_seqused_k,
+        input_ids: Some(req.input_ids),
+        positions: Some(&req.positions[..req.num_tokens]),
+        slot_mapping: Some(req.slot_mapping),
+        cu_seqlens_q: Some(req.cu_seqlens_q),
+        seqused_k: Some(req.seqused_k),
         span_ids: None,
-        block_table: view_block_table,
+        block_table: Some(&req.block_table[..num_reqs * req.block_table_stride]),
         // This path (non-paged / draft warmup) has no sliding groups.
-        sliding_slot_mappings: Vec::new(),
-        sliding_block_tables: Vec::new(),
+        sliding_slot_mappings: &[],
+        sliding_block_tables: &[],
         max_seqlen_q: req.max_seqlen_q,
         max_seqlen_k: req.max_seqlen_k,
         kv_cache: kv_cache_ref,
@@ -3842,81 +3766,9 @@ impl MetalWorker {
         .as_ref()
         .ok_or_else(|| BackendError::Backend("argmax_kernels not built".into()))?;
 
-        // ── 1. Upload host slices to fresh shared-storage MTLBuffers ─────
-        let buf_input_ids = Self::alloc_shared_u32_buf(&mtl_device, req.input_ids);
-        let buf_positions = Self::alloc_shared_u32_buf(&mtl_device, req.positions);
-        let buf_slot_mapping = Self::alloc_shared_u32_buf(&mtl_device, req.slot_mapping);
-        let buf_cu_seqlens = Self::alloc_shared_u32_buf(&mtl_device, req.cu_seqlens_q);
-        let buf_seqused_k = Self::alloc_shared_u32_buf(&mtl_device, req.seqused_k);
-        let buf_block_table = Self::alloc_shared_u32_buf(&mtl_device, req.block_table);
-        // Stage the rows the forward samples. The closure inside macro-generated
-        // `forward` reads them via `ctx.sampled_rows.as_raw()` and converts to a
-        // `&[u32]` that drives the index-driven gather/scatter kernels.
-        let buf_sampled_rows = req
-            .sampled_rows
-            .map(|s| Self::alloc_shared_u32_buf(&mtl_device, s));
-        // ── 2. Wrap MTLBuffers in TensorViews. Dtype is purely
-        //       descriptive; the macro-emitted forward only reads
-        //       `as_raw().raw_ptr()` and `numel()`.
-        let dtype_u32 = scratchy_target_metal::dtype::DType::U32;
         let num_reqs = req.cu_seqlens_q.len().saturating_sub(1);
-        let view_input_ids = unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_input_ids.contents().as_ptr() as *mut u8,
-                &[req.num_tokens.max(1)],
-                dtype_u32,
-            ))
-        };
-        // Sized from the actual slice length, not `num_tokens`: MRoPE
-        // batches pass `[3, n]` positions (len = 3·num_tokens), and the
-        // macro forward reads this numel to detect the band-split layout.
-        // For 1D positions `req.positions.len() == num_tokens`, so this is
-        // unchanged for every non-MRoPE forward.
-        let view_positions = unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_positions.contents().as_ptr() as *mut u8,
-                &[req.positions.len().max(1)],
-                dtype_u32,
-            ))
-        };
-        let view_slot_mapping = unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_slot_mapping.contents().as_ptr() as *mut u8,
-                &[req.num_tokens.max(1)],
-                dtype_u32,
-            ))
-        };
-        let view_cu_seqlens = unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_cu_seqlens.contents().as_ptr() as *mut u8,
-                &[req.cu_seqlens_q.len().max(1)],
-                dtype_u32,
-            ))
-        };
-        let view_seqused_k = unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_seqused_k.contents().as_ptr() as *mut u8,
-                &[req.seqused_k.len().max(1)],
-                dtype_u32,
-            ))
-        };
-        let view_block_table = unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_block_table.contents().as_ptr() as *mut u8,
-                &[num_reqs.max(1), req.block_table_stride.max(1)],
-                dtype_u32,
-            ))
-        };
-        // `None`: each sequence's last row.
-        let view_sampled_rows = req.sampled_rows.map(|s| unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_sampled_rows.as_ref().unwrap().contents().as_ptr() as *mut u8,
-                &[s.len().max(1)],
-                dtype_u32,
-            ))
-        });
 
-        // ── 3. Build ForwardCtx + run forward ────────────────────────────
+        // ── 1. Build ForwardCtx + run forward ────────────────────────────
         // Disjoint borrows: `model_ref`/`kv_cache_ref`/`argmax_kernels`
         // are immutable references into `self`; `device_mut` is a
         // mutable borrow of `self.gpu_device`. NLL accepts the split.
@@ -3944,81 +3796,8 @@ impl MetalWorker {
                 .ok_or_else(|| BackendError::Backend("gpu_device not initialized".into()))?
         };
 
-        // Upload the per-step GDN slot ids / fresh flags into shared
-        // (host-readable) buffers. The macro-emitted metal forward reads
-        // them back off `ctx.recurrent_state_indices` / `recurrent_is_fresh` as host
-        // slices for `ForwardInputs`, then `write_runtime_inputs` copies
-        // them into the runtime buffers the kernels bind. i32 and u32
-        // share the 4-byte layout `alloc_shared_u32_buf` writes. The
-        // `buf_*` locals must outlive the forward call below — the views
-        // hold raw pointers into their `contents()`.
-        let gdn_pending_views = gdn_pending.as_ref().filter(|_| gdn_state_ref.is_some());
-        let buf_gdn_indices = gdn_pending_views.map(|(idx, _)| {
-            let idx_u32: &[u32] =
-                unsafe { std::slice::from_raw_parts(idx.as_ptr() as *const u32, idx.len()) };
-            MetalWorker::alloc_shared_u32_buf(&mtl_device, idx_u32)
-        });
-        let buf_gdn_is_fresh = gdn_pending_views
-            .map(|(_, fresh)| MetalWorker::alloc_shared_u32_buf(&mtl_device, fresh));
-        let view_gdn_indices =
-            buf_gdn_indices
-                .as_ref()
-                .zip(gdn_pending_views)
-                .map(|(b, (idx, _))| unsafe {
-                    TensorView::from_raw(GpuTensor::new(
-                        b.contents().as_ptr() as *mut u8,
-                        &[idx.len().max(1)],
-                        scratchy_target_metal::dtype::DType::I32,
-                    ))
-                });
-        let view_gdn_is_fresh =
-            buf_gdn_is_fresh
-                .as_ref()
-                .zip(gdn_pending_views)
-                .map(|(b, (_, fresh))| unsafe {
-                    TensorView::from_raw(GpuTensor::new(
-                        b.contents().as_ptr() as *mut u8,
-                        &[fresh.len().max(1)],
-                        scratchy_target_metal::dtype::DType::U32,
-                    ))
-                });
-
-        // Sliding KV-cache group (gemma4 SWA): wrap the ring's slot_mapping +
-        // block table. Empty request slices (non-SWA models / draft) → null
-        // views → the macro reads `None` → the sliding runtime buffers stay
-        // unbound. The `buf_*` locals must outlive the forward (the views hold
-        // raw pointers into their `contents()`).
-        // Per sliding GROUP (vLLM group-shared): one Shared buffer + view each.
-        let bufs_sliding_sm: Vec<_> = req
-            .sliding_slot_mappings
-            .iter()
-            .map(|s| MetalWorker::alloc_shared_u32_buf(&mtl_device, s))
-            .collect();
-        let bufs_sliding_bt: Vec<_> = req
-            .sliding_block_tables
-            .iter()
-            .map(|s| MetalWorker::alloc_shared_u32_buf(&mtl_device, s))
-            .collect();
-        let view_sliding_slot_mappings: Vec<TensorView> = bufs_sliding_sm
-            .iter()
-            .map(|b| unsafe {
-                TensorView::from_raw(GpuTensor::new(
-                    b.contents().as_ptr() as *mut u8,
-                    &[req.num_tokens.max(1)],
-                    dtype_u32,
-                ))
-            })
-            .collect();
-        let view_sliding_block_tables: Vec<TensorView> = bufs_sliding_bt
-            .iter()
-            .map(|b| unsafe {
-                TensorView::from_raw(GpuTensor::new(
-                    b.contents().as_ptr() as *mut u8,
-                    &[num_reqs.max(1), req.block_table_stride.max(1)],
-                    dtype_u32,
-                ))
-            })
-            .collect();
+        // The per-step GDN slot ids / fresh flags, read on the host as the step's other inputs.
+        let gdn_inputs = gdn_pending.as_ref().filter(|_| gdn_state_ref.is_some());
 
         // A step `execute_model` defers: the target forward is committed
         // without waiting for it.
@@ -4041,16 +3820,18 @@ impl MetalWorker {
             ))
         });
         let hidden_capture = std::cell::RefCell::new(Vec::new());
+        // The step's inputs are the request's host slices: positions whole (MRoPE's `[3, n]`
+        // too), the `[num_reqs, stride]` block table.
         let ctx = scratchy_target_metal::ForwardCtx {
-            input_ids: view_input_ids,
-            positions: view_positions,
-            slot_mapping: view_slot_mapping,
-            cu_seqlens_q: view_cu_seqlens,
-            seqused_k: view_seqused_k,
-            span_ids: req.span_ids.map(|s| s.to_vec()),
-            block_table: view_block_table,
-            sliding_slot_mappings: view_sliding_slot_mappings,
-            sliding_block_tables: view_sliding_block_tables,
+            input_ids: Some(req.input_ids),
+            positions: Some(req.positions),
+            slot_mapping: Some(req.slot_mapping),
+            cu_seqlens_q: Some(req.cu_seqlens_q),
+            seqused_k: Some(req.seqused_k),
+            span_ids: req.span_ids,
+            block_table: Some(&req.block_table[..num_reqs * req.block_table_stride]),
+            sliding_slot_mappings: req.sliding_slot_mappings,
+            sliding_block_tables: req.sliding_block_tables,
             max_seqlen_q: req.max_seqlen_q,
             max_seqlen_k: req.max_seqlen_k,
             kv_cache: kv_cache_ref,
@@ -4080,11 +3861,11 @@ impl MetalWorker {
             vision_reverse_indices: None,
             vision_position_ids: None,
             recurrent_state: gdn_state_ref,
-            recurrent_state_indices: view_gdn_indices,
-            recurrent_is_fresh: view_gdn_is_fresh,
+            recurrent_state_indices: gdn_inputs.map(|(idx, _)| idx.as_slice()),
+            recurrent_is_fresh: gdn_inputs.map(|(_, fresh)| fresh.as_slice()),
             draft_ring: None,
             draft: None,
-            sampled_rows: view_sampled_rows,
+            sampled_rows: req.sampled_rows,
             device_inputs: &device_inputs,
             deferred: deferral.as_ref(),
             // A prompt-scoring tile plays its lm_head over the final hidden states it is handed.
@@ -5696,29 +5477,20 @@ fn head_ctx<'c>(
     device_inputs: &'c [DeviceInput],
     reads: scratchy_target_metal::ForwardReads,
 ) -> scratchy_target_metal::ForwardCtx<'c> {
-    let view = |s: &[u32], shape: &[usize]| unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            s.as_ptr() as *mut u8,
-            shape,
-            scratchy_target_metal::dtype::DType::U32,
-        ))
-    };
     let (n, num_seqs) = (req.num_tokens, req.seqused_k.len());
+    // The request's host slices, cut to the head's shapes: one position per token, a
+    // `[num_seqs, stride]` block table.
     scratchy_target_metal::ForwardCtx {
-        input_ids: view(req.input_ids, &[n]),
-        positions: view(req.positions, &[n]),
-        slot_mapping: view(req.slot_mapping, &[n]),
-        cu_seqlens_q: view(req.cu_seqlens_q, &[num_seqs + 1]),
-        seqused_k: view(req.seqused_k, &[num_seqs]),
+        input_ids: Some(req.input_ids),
+        positions: Some(&req.positions[..n]),
+        slot_mapping: Some(req.slot_mapping),
+        cu_seqlens_q: Some(&req.cu_seqlens_q[..num_seqs + 1]),
+        seqused_k: Some(req.seqused_k),
         span_ids: None,
-        block_table: view(req.block_table, &[num_seqs, req.block_table_stride]),
+        block_table: Some(&req.block_table[..num_seqs * req.block_table_stride]),
         // A head reading its target's KV reads each layer's group's table (gemma4 SWA).
-        sliding_slot_mappings: (req.sliding_slot_mappings.iter())
-            .map(|s| view(s, &[n]))
-            .collect(),
-        sliding_block_tables: (req.sliding_block_tables.iter())
-            .map(|t| view(t, &[num_seqs, req.block_table_stride]))
-            .collect(),
+        sliding_slot_mappings: req.sliding_slot_mappings,
+        sliding_block_tables: req.sliding_block_tables,
         max_seqlen_q: req.max_seqlen_q,
         max_seqlen_k: req.max_seqlen_k,
         kv_cache,
@@ -5743,7 +5515,7 @@ fn head_ctx<'c>(
         recurrent_is_fresh: None,
         draft_ring: None,
         draft: None,
-        sampled_rows: req.sampled_rows.map(|r| view(r, &[r.len()])),
+        sampled_rows: req.sampled_rows,
         device_inputs,
         deferred: None,
         reads,
@@ -8143,9 +7915,9 @@ impl Worker for MetalWorker {
         let mrope_positions_2d: Option<Vec<u32>> = None;
         let input_ids_u32 = std::mem::take(&mut prepared.flat_token_ids);
         // `[3, n]` MRoPE override (image batches) or the 1D per-token
-        // positions (everything else). `forward_argmax_blocking` sizes the
-        // `positions` TensorView from this slice's len (3n vs n), which the
-        // macro forward disambiguates to drive the cos/sin override.
+        // positions (everything else). `forward_argmax_blocking` hands the
+        // forward this whole slice, whose len (3n vs n) the macro forward
+        // disambiguates to drive the cos/sin override.
         let positions_u32 = match mrope_positions_2d {
             Some(p) => p,
             None => std::mem::take(&mut prepared.flat_positions),
@@ -8733,37 +8505,6 @@ impl Worker for MetalWorker {
                             terminal_reads:
                                 scratchy_target_metal::interpreter::metal::TerminalReads::Host,
                         };
-                        // Upload host slices into fresh shared
-                        // MTLBuffers (thread-local, dropped at thread
-                        // exit).
-                        let dev = &shadow_device.device;
-                        let b_in = Self::alloc_shared_u32_buf(dev, lock_input_ids);
-                        let b_pos = Self::alloc_shared_u32_buf(dev, lock_positions);
-                        let b_slot = Self::alloc_shared_u32_buf(dev, lock_slot_mapping);
-                        let b_cu = Self::alloc_shared_u32_buf(dev, lock_cu_seqlens);
-                        let b_su = Self::alloc_shared_u32_buf(dev, lock_seqused_k);
-                        let b_bt = Self::alloc_shared_u32_buf(dev, lock_block_table);
-
-                        let dt = scratchy_target_metal::dtype::DType::U32;
-                        let v_in = unsafe { TensorView::from_raw(GpuTensor::new(
-                            b_in.contents().as_ptr() as *mut u8,
-                            &[lock_num_tokens.max(1)], dt)) };
-                        let v_pos = unsafe { TensorView::from_raw(GpuTensor::new(
-                            b_pos.contents().as_ptr() as *mut u8,
-                            &[lock_num_tokens.max(1)], dt)) };
-                        let v_slot = unsafe { TensorView::from_raw(GpuTensor::new(
-                            b_slot.contents().as_ptr() as *mut u8,
-                            &[lock_num_tokens.max(1)], dt)) };
-                        let v_cu = unsafe { TensorView::from_raw(GpuTensor::new(
-                            b_cu.contents().as_ptr() as *mut u8,
-                            &[lock_cu_seqlens.len().max(1)], dt)) };
-                        let v_su = unsafe { TensorView::from_raw(GpuTensor::new(
-                            b_su.contents().as_ptr() as *mut u8,
-                            &[lock_seqused_k.len().max(1)], dt)) };
-                        let v_bt = unsafe { TensorView::from_raw(GpuTensor::new(
-                            b_bt.contents().as_ptr() as *mut u8,
-                            &[lock_num_reqs.max(1), lock_block_table_stride.max(1)], dt)) };
-
                         // Reassemble fat pointer from (data, vtable)
                         // pair, then immutable-borrow.
                         let dm_fat_reassembled: *const dyn scratchy_target_metal::MetalWeights =
@@ -8776,17 +8517,21 @@ impl Worker for MetalWorker {
                         let dm = unsafe { &*dm_fat_reassembled };
                         let dkv: &KvCachePool =
                             unsafe { &*(dkv_addr as *const KvCachePool) };
+                        // The host slices it reads: one position per token, the step's
+                        // `[num_reqs, stride]` block table.
                         let ctx = scratchy_target_metal::ForwardCtx {
-                            input_ids: v_in,
-                            positions: v_pos,
-                            slot_mapping: v_slot,
-                            cu_seqlens_q: v_cu,
-                            seqused_k: v_su,
+                            input_ids: Some(lock_input_ids.as_slice()),
+                            positions: Some(&lock_positions[..lock_num_tokens]),
+                            slot_mapping: Some(lock_slot_mapping.as_slice()),
+                            cu_seqlens_q: Some(lock_cu_seqlens.as_slice()),
+                            seqused_k: Some(lock_seqused_k.as_slice()),
                             span_ids: None,
-                            block_table: v_bt,
+                            block_table: Some(
+                                &lock_block_table[..lock_num_reqs * lock_block_table_stride],
+                            ),
                             // Spec-9 chain is single-group (no sliding groups).
-                            sliding_slot_mappings: Vec::new(),
-                            sliding_block_tables: Vec::new(),
+                            sliding_slot_mappings: &[],
+                            sliding_block_tables: &[],
                             max_seqlen_q: lock_max_q,
                             max_seqlen_k: lock_max_k,
                             kv_cache: dkv,
