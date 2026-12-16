@@ -11,7 +11,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
 
 use crate::residency::Pinned;
-use crate::tape::kernel_constants::{AffineCodes, AffineCodesTarget};
+use crate::tape::kernel_constants::{CodesLayout, CodesLayoutTarget};
 use scratchy_tensors::DeviceAllocator;
 
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -32,19 +32,19 @@ unsafe impl Sync for MetalArena {}
 /// How a region's 4-bit code range is stored, past as written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoredCodes {
-    /// XOR 0x88 ([`AffineCodes::Offset8`]).
+    /// XOR 0x88 ([`CodesLayout::Offset8`]).
     Offset8,
-    /// XOR 0x88 and regrouped into planes of rows of `k` inputs ([`AffineCodes::Planes`]).
+    /// XOR 0x88 and regrouped into planes of rows of `k` inputs ([`CodesLayout::Planes`]).
     Planes { k: u32 },
 }
 
 impl StoredCodes {
     /// What a command reading `codes` needs a range stored as (`None`: as written).
-    fn of(codes: AffineCodes) -> Option<Self> {
+    fn of(codes: CodesLayout) -> Option<Self> {
         match codes {
-            AffineCodes::AsWritten => None,
-            AffineCodes::Offset8 => Some(Self::Offset8),
-            AffineCodes::Planes { k } => Some(Self::Planes { k }),
+            CodesLayout::AsWritten => None,
+            CodesLayout::Offset8 => Some(Self::Offset8),
+            CodesLayout::Planes { k } => Some(Self::Planes { k }),
         }
     }
 }
@@ -108,21 +108,21 @@ unsafe fn xor_codes_0x88(ptr: *mut u8, len: usize) {
 /// The MLX-affine codes ranges a [`MetalAllocator`] has bound, keyed by
 /// source address.
 #[derive(Default)]
-struct BoundAffineCodes {
+struct BoundCodes {
     /// (length, how every reader reads it) — two readers can never disagree.
-    reads: std::collections::BTreeMap<usize, (usize, AffineCodes)>,
+    reads: std::collections::BTreeMap<usize, (usize, CodesLayout)>,
 }
 
-/// Why [`MetalAllocator::bind_affine_codes`] refused a codes range.
+/// Why [`MetalAllocator::bind_codes`] refused a codes range.
 #[derive(Debug)]
-pub enum AffineCodesBindError {
+pub enum CodesBindError {
     /// The range lies in none of this allocator's buffers.
     NotAllocated { addr: usize },
     /// Two commands read one range differently.
     ReadersDisagree {
         addr: usize,
-        first: AffineCodes,
-        then: AffineCodes,
+        first: CodesLayout,
+        then: CodesLayout,
     },
     /// The range partially overlaps one bound before it.
     Overlap {
@@ -133,7 +133,7 @@ pub enum AffineCodesBindError {
     },
 }
 
-impl std::fmt::Display for AffineCodesBindError {
+impl std::fmt::Display for CodesBindError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotAllocated { addr } => write!(f, "affine codes {addr:#x} are in no arena"),
@@ -158,7 +158,7 @@ impl std::fmt::Display for AffineCodesBindError {
     }
 }
 
-impl std::error::Error for AffineCodesBindError {}
+impl std::error::Error for CodesBindError {}
 
 /// Per-tensor record stored in the parent `MmapRegion`. Each tensor's
 /// bytes live at `aligned_buffer.contents() + dst_offset` (the
@@ -296,8 +296,8 @@ pub struct MetalAllocator {
     weights_residency: crate::residency::MetalResidencySet,
     mmaps: Arc<Mutex<Vec<MmapRegion>>>,
     /// Every MLX-affine codes range bound so far; see
-    /// [`Self::bind_affine_codes`].
-    affine_codes: Arc<Mutex<BoundAffineCodes>>,
+    /// [`Self::bind_codes`].
+    bound_codes: Arc<Mutex<BoundCodes>>,
     /// Diagnostic counters for `alloc_and_copy_host` routing. Bumped
     /// once per call so the worker can print a one-shot "zero-copy
     /// vs memcpy" breakdown after `try_load` completes. Atomics are
@@ -373,7 +373,7 @@ impl Clone for MetalAllocator {
             residency: self.residency.clone(),
             weights_residency: self.weights_residency.clone(),
             mmaps: Arc::clone(&self.mmaps),
-            affine_codes: Arc::clone(&self.affine_codes),
+            bound_codes: Arc::clone(&self.bound_codes),
             load_stats: Arc::clone(&self.load_stats),
             sparse_kv: Arc::clone(&self.sparse_kv),
         }
@@ -445,7 +445,7 @@ impl MetalAllocator {
             residency,
             weights_residency,
             mmaps: Arc::new(Mutex::new(Vec::new())),
-            affine_codes: Arc::default(),
+            bound_codes: Arc::default(),
             load_stats: Arc::new(LoadStats::default()),
             sparse_kv: Arc::default(),
         }
@@ -599,14 +599,14 @@ impl MetalAllocator {
     }
 
     /// How this device's kernels read MLX-affine codes.
-    fn affine_codes_target(&self) -> AffineCodesTarget {
-        AffineCodesTarget::of(Some(&crate::device::profile_for_device(&self.device)))
+    fn codes_layout_target(&self) -> CodesLayoutTarget {
+        CodesLayoutTarget::of(Some(&crate::device::profile_for_device(&self.device)))
     }
 
     /// How this device's kernels read `bits`-bit MLX-affine codes: what a command binding them
-    /// by [`Self::bind_affine_codes`] reads them as.
-    pub fn affine_codes(&self, bits: crate::tape::ids::AffineBits) -> AffineCodes {
-        self.affine_codes_target().for_bits(bits.get())
+    /// by [`Self::bind_codes`] reads them as.
+    pub fn codes_layout(&self, bits: crate::tape::ids::PackedBits) -> CodesLayout {
+        self.codes_layout_target().for_bits(bits.get())
     }
 
     /// The buffer binding for the MLX-affine codes `ptr..ptr + len`,
@@ -617,14 +617,14 @@ impl MetalAllocator {
     /// reads table above refuses two readers that disagree, so a range
     /// already stored is always stored exactly the way this reader reads
     /// it.
-    pub fn bind_affine_codes(
+    pub fn bind_codes(
         &self,
         ptr: *const u8,
         len: usize,
-        codes: AffineCodes,
-    ) -> std::result::Result<(Buffer, u64), AffineCodesBindError> {
+        codes: CodesLayout,
+    ) -> std::result::Result<(Buffer, u64), CodesBindError> {
         let p = ptr as usize;
-        let mut bound = self.affine_codes.lock().expect("affine codes Mutex");
+        let mut bound = self.bound_codes.lock().expect("bound codes Mutex");
         let prev = bound
             .reads
             .range(..p + len.max(1))
@@ -633,7 +633,7 @@ impl MetalAllocator {
         let first = match prev {
             Some((a, (l, first))) if a == p && l == len => {
                 if first != codes {
-                    return Err(AffineCodesBindError::ReadersDisagree {
+                    return Err(CodesBindError::ReadersDisagree {
                         addr: p,
                         first,
                         then: codes,
@@ -642,7 +642,7 @@ impl MetalAllocator {
                 false
             }
             Some((a, (l, _))) if a + l > p => {
-                return Err(AffineCodesBindError::Overlap {
+                return Err(CodesBindError::Overlap {
                     addr: p,
                     len,
                     bound: a,
@@ -682,7 +682,7 @@ impl MetalAllocator {
         }
         let (buffer, off) = self
             .buffer_for(ptr)
-            .ok_or(AffineCodesBindError::NotAllocated { addr: p })?;
+            .ok_or(CodesBindError::NotAllocated { addr: p })?;
         if let (true, Some(want)) = (first, StoredCodes::of(codes)) {
             // SAFETY: the range lies in `buffer`'s shared contents
             // (resolved above); no command has run.
@@ -1650,7 +1650,7 @@ mod tests {
         let flipped: Vec<u8> = codes.iter().map(|c| c ^ 0x88).collect();
 
         for _ in 0..2 {
-            let bound = alloc.bind_affine_codes(a, codes.len(), AffineCodes::Offset8);
+            let bound = alloc.bind_codes(a, codes.len(), CodesLayout::Offset8);
             assert_eq!(
                 bound.ok().map(|(_, o)| o),
                 alloc.buffer_for(a).map(|(_, o)| o)
@@ -1658,23 +1658,23 @@ mod tests {
             assert_eq!(read(a), flipped);
         }
         assert!(matches!(
-            alloc.bind_affine_codes(a, codes.len(), AffineCodes::AsWritten),
-            Err(AffineCodesBindError::ReadersDisagree { .. })
+            alloc.bind_codes(a, codes.len(), CodesLayout::AsWritten),
+            Err(CodesBindError::ReadersDisagree { .. })
         ));
         assert!(matches!(
-            alloc.bind_affine_codes(a.wrapping_add(16), 16, AffineCodes::Offset8),
-            Err(AffineCodesBindError::Overlap { .. })
+            alloc.bind_codes(a.wrapping_add(16), 16, CodesLayout::Offset8),
+            Err(CodesBindError::Overlap { .. })
         ));
         assert!(
             alloc
-                .bind_affine_codes(b, codes.len(), AffineCodes::AsWritten)
+                .bind_codes(b, codes.len(), CodesLayout::AsWritten)
                 .is_ok()
         );
         assert_eq!(read(b), codes);
         let stack = [0u8; 4];
         assert!(matches!(
-            alloc.bind_affine_codes(stack.as_ptr(), 4, AffineCodes::Offset8),
-            Err(AffineCodesBindError::NotAllocated { .. })
+            alloc.bind_codes(stack.as_ptr(), 4, CodesLayout::Offset8),
+            Err(CodesBindError::NotAllocated { .. })
         ));
     }
 
@@ -1720,19 +1720,19 @@ mod tests {
         let read = |p: *mut u8| unsafe { std::slice::from_raw_parts(p, codes.len()) }.to_vec();
         let flipped: Vec<u8> = codes.iter().map(|c| c ^ 0x88).collect();
         let want = codes_to_planes(&flipped, k);
-        let planes = AffineCodes::Planes { k: k as u32 };
+        let planes = CodesLayout::Planes { k: k as u32 };
         for _ in 0..2 {
-            assert!(alloc.bind_affine_codes(a, codes.len(), planes).is_ok());
+            assert!(alloc.bind_codes(a, codes.len(), planes).is_ok());
             assert_eq!(read(a), want);
         }
         for other in [
-            AffineCodes::Offset8,
-            AffineCodes::AsWritten,
-            AffineCodes::Planes { k: 64 },
+            CodesLayout::Offset8,
+            CodesLayout::AsWritten,
+            CodesLayout::Planes { k: 64 },
         ] {
             assert!(matches!(
-                alloc.bind_affine_codes(a, codes.len(), other),
-                Err(AffineCodesBindError::ReadersDisagree { .. })
+                alloc.bind_codes(a, codes.len(), other),
+                Err(CodesBindError::ReadersDisagree { .. })
             ));
         }
     }

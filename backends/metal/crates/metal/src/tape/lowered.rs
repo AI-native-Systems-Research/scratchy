@@ -139,54 +139,54 @@ pub enum KernelId {
     /// Maps to `affine_qmv_quad_<dtype>_gs_<gs>_b_4_d_<K>_batch_<batched>`
     /// in `quantized_qmv.metallib`. Faithful port of MLX's
     /// `affine_qmv_quad` (`quantized.h:1444`).
-    AffineQmvQuad,
+    PackedQmvQuad,
     /// MLX-affine int4 decode matvec, `N % 8 == 0 ∧ K % 512 == 0`.
     /// Maps to `affine_qmv_fast_<dtype>_gs_<gs>_b_4_batch_<batched>`; the m≥2 fold
     /// buckets without the wide band (pre-M5) name its 8-row-threadgroup twin
     /// `affine_qmv_fast_<dtype>_gs_<gs>_b_4_t8_batch_0`.
     /// Faithful port of MLX's `affine_qmv_fast` (`quantized.h:1496`).
-    AffineQmvFast,
+    PackedQmvFast,
     /// MLX-affine int4 decode matvec, generic shape fallback.
     /// Maps to `affine_qmv_<dtype>_gs_<gs>_b_4_batch_<batched>`.
     /// Faithful port of MLX's `affine_qmv` (`quantized.h:1548`).
-    AffineQmv,
-    /// A dense gated MLP of one row: the gate and up matvecs (`AffineQmvFast` / `AffineQmv`'s)
+    PackedQmv,
+    /// A dense gated MLP of one row: the gate and up matvecs (`PackedQmvFast` / `PackedQmv`'s)
     /// and `act(gate) * up`, in one command. Maps to
     /// `affine_qmv_gated[_fast]_<dtype>_s_<sdtype>_gs_<gs>_b_<bits>`.
-    AffineQmvGated,
+    PackedQmvGated,
     /// MLX-affine int4 small-M band matvec (`2 ≤ M < vector_limit`):
     /// each weight group dequantized once, reused across the
     /// threadgroup's `nv` input vectors. Maps to
     /// `affine_qmv_wide_<dtype>_gs_<gs>_b_4_nv_<nv>_kl_8_batch_0`.
     /// Faithful port of MLX's `affine_qmv_wide` (`quantized.h:1723`).
-    AffineQmvWide,
+    PackedQmvWide,
     /// Sub-tile-N (`N < 8`) one-row matvec, power-of-two bits: both
     /// simdgroups of one threadgroup split K, partials combined through
     /// threadgroup memory — where the generic kernel parks a whole
     /// simdgroup and serializes K. Maps to
     /// `affine_qmv_tiny_<dtype>_s_<sdtype>_gs_<gs>_b_<bits>_batch_0`.
-    AffineQmvTiny,
+    PackedQmvTiny,
     /// MLX-affine int4 prefill matmul, transpose=true. Maps to
     /// `affine_qmm_t_<dtype>_gs_<gs>_b_4_alN_<bool>_batch_0` in
     /// `quantized_qmm.metallib`. Faithful port of MLX's
     /// `affine_qmm_t` (`quantized.h:1707`).
-    AffineQmmT,
+    PackedQmmT,
     /// MoE grouped expert GEMM (mlx `affine_gather_qmm_rhs`). Same as
-    /// `AffineQmmT` but selects the per-expert weight slab via an
+    /// `PackedQmmT` but selects the per-expert weight slab via an
     /// `indices` buffer (the padded, expert-sorted per-row expert id);
     /// trailing sentinel tiles (`expert == QMM_NUM_EXPERTS`) skip. Maps
     /// to `affine_gather_qmm_t_<dtype>_s_<scale>_gs_<gs>_b_4_alN_<bool>
     /// _batch_0` in `quantized_qmm.metallib`. Bindings add `indices @ 5`;
     /// constants reuse `QMM_K/N/M` (0/1/2) + `QMM_NUM_EXPERTS` (4).
-    AffineGatherQmmT,
+    PackedGatherQmmT,
     /// MoE grouped expert GEMM on the M5 matrix accelerator (NAX) — the
-    /// fast path for the MoE prefill (the steel `AffineGatherQmmT` runs
+    /// fast path for the MoE prefill (the steel `PackedGatherQmmT` runs
     /// ~5-10x slower per call). BM=64 tile. Maps to
     /// `affine_gather_qmm_t_nax_<dtype>_s_<scale>_gs_<gs>_b_4_alN_<bool>
     /// _batch_0` in `quantized_qmm_nax.metallib`. Same bindings/constants
-    /// as `AffineGatherQmmT`. Dispatched when `is_nax_capable` + N%64==0
+    /// as `PackedGatherQmmT`. Dispatched when `is_nax_capable` + N%64==0
     /// + gs in {64,128}.
-    AffineGatherQmmTNax,
+    PackedGatherQmmTNax,
     /// MLX-affine int4 prefill matmul, transpose=true, split-K
     /// variant for small-M / B=1 shapes. Maps to
     /// `affine_qmm_t_splitk_<dtype>_gs_<gs>_b_4_alN_<bool>`. Faithful
@@ -194,48 +194,48 @@ pub enum KernelId {
     /// Downstream sum-reduce across the split_k partition axis is
     /// emitted by the lowering pass (mirroring
     /// `quantized.cpp:861 strided_reduce_general_dispatch`).
-    AffineQmmTSplitK,
+    PackedQmmTSplitK,
     /// NAX (Apple9 / M4+) prefill matmul — 64×64×64 MPP matmul2d tile.
     /// Maps to `affine_qmm_t_nax_<dtype>_gs_<gs>_b_4_alN_<bool>_batch_0`
     /// in `quantized_qmm_nax.metallib`. Only dispatched when
     /// `is_nax_capable(profile.generation)` and `K % 64 == 0`.
-    AffineQmmTNax,
+    PackedQmmTNax,
     /// NAX decode-batch matmul: the 4-bit codes as the MPP `matmul2d`
     /// operand, one threadgroup's rows covering the batch, so each weight is
     /// read once per 8 or 16 rows. Maps to `affine_qmm_small_m_*` in
     /// `quantized_qmm_nax.metallib`; runs on `SMALL_M_TOKENS` steps only.
-    AffineQmmSmallM,
+    PackedQmmSmallM,
     /// W4A8 pre-pass: quantizes a GEMM's activations to int8 per (row,
     /// 64-chunk) into the shared scratch. `affine_w4a8_quant_<dtype>`.
-    AffineW4a8Quant,
+    PackedW4a8Quant,
     /// W4A8 GEMM on the matrix unit's int8 lane: the pre-pass's int8
     /// activations x the offset-8 4-bit codes.
     /// `affine_qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<tn>_nsg_<nsg>`.
-    AffineQmmW4a8,
+    PackedQmmW4a8,
     /// The 8-bit W8A8 GEMM split over K on the matrix unit: the pre-pass's int8 activations x
     /// the 8-bit codes, recentred to int8 as staged.
     /// `affine_qmm_w8a8_splitk_<dtype>_s_<scale>_gs_<gs>_tn_32_ks_<ways>`; bindings as
-    /// [`KernelId::AffineQmmW4a8`]'s.
-    AffineQmmW8a8,
+    /// [`KernelId::PackedQmmW4a8`]'s.
+    PackedQmmW8a8,
     /// The MoE grouped W4A8 pre-pass over the padded rows (sentinel rows
     /// skipped): the token rows quantized to the int8 scratch.
     /// `affine_gather_w4a8_quant_<dtype>`; bindings `x @ 0, scratch @ 1,
     /// indices @ 2`.
-    AffineGatherW4a8Quant,
-    /// The grouped act fused into [`KernelId::AffineGatherW4a8Quant`]:
+    PackedGatherW4a8Quant,
+    /// The grouped act fused into [`KernelId::PackedGatherW4a8Quant`]:
     /// `act(gate) * up` (an ungated expert's `act(up)`, the up rows bound
     /// at the gate slot) quantized straight to the int8 scratch — the bf16
     /// intermediate the separated pair wrote and re-read never exists.
     /// `affine_gather_w4a8_quant_<act>_<dtype>`; bindings `gate @ 0,
     /// up @ 1, scratch @ 2, indices @ 3`, the gpt-oss gate/up LINEAR biases
     /// at `4` behind `W4A8GQ_LINEAR_BIAS` (constant slot 7).
-    AffineGatherW4a8ActQuant,
+    PackedGatherW4a8ActQuant,
     /// The MoE grouped expert GEMM on the int8 lane: each 32-row tile's
     /// expert slab x its int8 rows.
     /// `affine_gather_qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<tn>_nsg_<nsg>`.
-    AffineGatherQmmW4a8,
+    PackedGatherQmmW4a8,
     /// Fused `silu(gate) * up` for the decomposed q-MLP path. The
-    /// macro emits this after a pair of `AffineQmm` GEMMs when the
+    /// macro emits this after a pair of `PackedQmm` GEMMs when the
     /// gate/up Linears are MLX-affine quantized (plan P12 branch
     /// (i)). Maps to `silu_mul_<dtype>` in `silu_mul.metallib`.
     SiluMul,
@@ -281,9 +281,9 @@ pub enum KernelId {
     /// shared key into each of its heads (`mla_own_keys_<dtype>`, `mla.metal`).
     MlaOwnKeys,
     /// Sum-along-axis-0 reduce for the `[split_k, M, N]` intermediate
-    /// `AffineQmmTSplitK` produces. Maps to
+    /// `PackedQmmTSplitK` produces. Maps to
     /// `splitk_reduce_sum_<dtype>` in `quantized_splitk_reduce.metallib`.
-    /// Lowered alongside `AffineQmmTSplitK` so the worker sees
+    /// Lowered alongside `PackedQmmTSplitK` so the worker sees
     /// (qmm_t_splitk → scratch, reduce → out) as adjacent commands.
     SplitKReduceSum,
     /// MLX-affine int4 quantized embedding lookup: gather + dequant
@@ -292,7 +292,7 @@ pub enum KernelId {
     /// `quantized_dequantize.metallib`. Faithful port of MLX's
     /// `nn.QuantizedEmbedding.__call__`
     /// (`python/mlx/nn/layers/quantized.py:144`).
-    AffineEmbed,
+    PackedEmbed,
     /// Swap the step's sampled rows of a buffer to its front, in order,
     /// in place: the lm_head input before the lm_head slice's matvec
     /// runs at the sampled rows alone, or every row's logits compacted
@@ -351,24 +351,24 @@ pub enum KernelId {
     /// 3× SwitchGLU gate/up/down projections inside one MoE block.
     /// Bindings: `(packed_w @ 0, scales @ 1, biases @ 2, x @ 3,
     /// rhs_indices @ 4, y @ 5)`. Baked constants 0/1/2 carry K/N and the
-    /// output rows one x row feeds (`AffineGatherQmvConstants`). Dispatch:
+    /// output rows one x row feeds (`PackedGatherQmvConstants`). Dispatch:
     /// `(1, N/8, num_tokens*top_k)` threadgroups × `(32, 2, 1)` threads.
     /// Symbol: `affine_gather_qmv_fast_<dtype>_s_<sdtype>_gs_<gs>_b_4`
     /// in `quantized_qmv.metallib`.
-    AffineGatherQmvFast,
+    PackedGatherQmvFast,
     /// MLX-affine int4 gather-matvec generic-shape fallback. Same
-    /// bindings + dispatch as [`KernelId::AffineGatherQmvFast`].
+    /// bindings + dispatch as [`KernelId::PackedGatherQmvFast`].
     /// Symbol: `affine_gather_qmv_<dtype>_s_<sdtype>_gs_<gs>_b_4`.
-    AffineGatherQmv,
+    PackedGatherQmv,
     /// A gathered MoE bake's gate and up expert matvecs and `act(gate) * up`, in one command.
     /// Bindings: gate `(w @ 0, scales @ 1, biases @ 2)`, `x @ 3`, `rhs_indices @ 4`, gate rows
     /// `@ 5` (left holding the activation), up `(w @ 6, scales @ 7, biases @ 8)`, up rows `@ 9`
-    /// (`AffineGatedQmvConstants`). Dispatch `(1, N/8, num_tokens*top_k)` × `(32, 4, 1)`. Symbol:
+    /// (`PackedGatedQmvConstants`). Dispatch `(1, N/8, num_tokens*top_k)` × `(32, 4, 1)`. Symbol:
     /// `affine_gather_qmv_gated[_fast]_<dtype>_s_<sdtype>_gs_<gs>_b_<bits>`.
     MoeGateUpAct,
     /// A gathered MoE bake's down expert matvecs and the weighted combine, in one command.
     /// Bindings: `(w @ 0, scales @ 1, biases @ 2, x @ 3, rhs_indices @ 4)`, pair rows `@ 5`,
-    /// `scores @ 6`, `out @ 7` (`AffineCombineQmvConstants`). Dispatch `(1, N/4, num_tokens)` ×
+    /// `scores @ 6`, `out @ 7` (`PackedCombineQmvConstants`). Dispatch `(1, N/4, num_tokens)` ×
     /// `(32, top_k, 1)`. Symbol: `affine_gather_qmv_combine[_fast]_<dtype>_s_<sdtype>_gs_<gs>_b_<bits>`.
     MoeDownCombine,
     /// A MoE block's routing, from the router logits to each token's top-k indices and scores,
@@ -545,24 +545,24 @@ impl KernelId {
             | Self::Add
             | Self::BiasAdd
             | Self::Reshape
-            | Self::AffineQmvQuad
-            | Self::AffineQmvFast
-            | Self::AffineQmv
-            | Self::AffineQmvGated
-            | Self::AffineQmvWide
-            | Self::AffineQmvTiny
-            | Self::AffineQmmT
-            | Self::AffineGatherQmmT
-            | Self::AffineGatherQmmTNax
-            | Self::AffineQmmTSplitK
-            | Self::AffineQmmTNax
-            | Self::AffineQmmSmallM
-            | Self::AffineW4a8Quant
-            | Self::AffineQmmW4a8
-            | Self::AffineQmmW8a8
-            | Self::AffineGatherW4a8Quant
-            | Self::AffineGatherW4a8ActQuant
-            | Self::AffineGatherQmmW4a8
+            | Self::PackedQmvQuad
+            | Self::PackedQmvFast
+            | Self::PackedQmv
+            | Self::PackedQmvGated
+            | Self::PackedQmvWide
+            | Self::PackedQmvTiny
+            | Self::PackedQmmT
+            | Self::PackedGatherQmmT
+            | Self::PackedGatherQmmTNax
+            | Self::PackedQmmTSplitK
+            | Self::PackedQmmTNax
+            | Self::PackedQmmSmallM
+            | Self::PackedW4a8Quant
+            | Self::PackedQmmW4a8
+            | Self::PackedQmmW8a8
+            | Self::PackedGatherW4a8Quant
+            | Self::PackedGatherW4a8ActQuant
+            | Self::PackedGatherQmmW4a8
             | Self::SiluMul
             | Self::GeluMul
             | Self::SwigluOaiMul
@@ -571,15 +571,15 @@ impl KernelId {
             | Self::GateSplit
             | Self::GatedDeltaNet
             | Self::SplitKReduceSum
-            | Self::AffineEmbed
+            | Self::PackedEmbed
             | Self::GatherSampledRows
             | Self::PutSampledRowsBack
             | Self::Softmax
             | Self::ArgPartitionTopK
             | Self::TakeAlongAxis
             | Self::SliceTrailingColsU32
-            | Self::AffineGatherQmvFast
-            | Self::AffineGatherQmv
+            | Self::PackedGatherQmvFast
+            | Self::PackedGatherQmv
             | Self::MoeGateUpAct
             | Self::MoeDownCombine
             | Self::MoeRoute
@@ -748,10 +748,10 @@ pub enum RuntimeGate {
     /// there, and the K/V staging ahead of it.
     UnlessDecodeStep,
     /// Run only on a step whose token count is in
-    /// `quantized::SMALL_M_TOKENS`: the `AffineQmmSmallM` twin of a GEMM.
+    /// `quantized::SMALL_M_TOKENS`: the `PackedQmmSmallM` twin of a GEMM.
     OnlyIfSmallMTokens,
     /// Run unless the step's token count is in `quantized::SMALL_M_TOKENS`:
-    /// the GEMM an `AffineQmmSmallM` twin replaces there.
+    /// the GEMM an `PackedQmmSmallM` twin replaces there.
     UnlessSmallMTokens,
     /// Run only on a step with one sequence: the prefill attention that reads
     /// K from the rope-once scratch, which holds one sequence's keys.
@@ -952,16 +952,16 @@ pub enum Binding {
     },
     /// The worker's shared SplitK scratch buffer — sized to
     /// `LoweredMetalTape::splitk_scratch_bytes` at worker init, used
-    /// by the two-command lowering for `Instruction::AffineQmm` when
+    /// by the two-command lowering for `Instruction::PackedQmm` when
     /// the bucket picks `QmmTKernel::SplitK`. The first command
     /// (`affine_qmm_t_splitk_*`) writes the `[split_k, M, N]`
     /// partial here; the second (`splitk_reduce_sum_*`) reads it and
-    /// reduces to `[M, N]` in the AffineQmm's arena slot.
+    /// reduces to `[M, N]` in the PackedQmm's arena slot.
     ///
-    /// Only one scratch buffer is needed even when multiple AffineQmm
+    /// Only one scratch buffer is needed even when multiple PackedQmm
     /// tiles pick SplitK: dispatch commands inside a single encoder are
     /// serialized, so the writer/reader pair fully completes before
-    /// the next AffineQmm overwrites the scratch.
+    /// the next PackedQmm overwrites the scratch.
     Scratch { binding_index: u8 },
     /// The worker's shared roped-K scratch buffer (spans rope-on-read on
     /// NAX) — sized to `LoweredMetalTape::roped_k_scratch_bytes` at worker
@@ -1017,11 +1017,11 @@ pub enum SourceRef<'w> {
 }
 
 impl SourceRef<'_> {
-    /// Whether the `which` tensor of this bundle is MLX-affine packed codes — what a kernel reads
-    /// as written or offset-8 ([`crate::tape::kernel_constants::AffineCodes`]): a stored weight's
+    /// Whether the `which` tensor of this bundle is packed codes — what a kernel reads
+    /// as written or offset-8 ([`crate::tape::kernel_constants::CodesLayout`]): a stored weight's
     /// or bundle role's codes, as its storage states them
     /// ([`scratchy_tensors::stored::Stored::packed_codes`]).
-    pub fn is_affine_codes(self, which: WeightTensor) -> bool {
+    pub fn is_packed_codes(self, which: WeightTensor) -> bool {
         match self {
             Self::Stored(s) => which == WeightTensor::Weight && s.packed_codes(),
             Self::Bundle(b) => matches!(
@@ -2624,10 +2624,10 @@ impl RowTile {
     pub const fn of(kernel: KernelId) -> Option<Self> {
         const _: () = assert!(crate::quantized::W4A8_TILE_ROWS == 32);
         match kernel {
-            KernelId::AffineQmmT | KernelId::AffineQmmW4a8 | KernelId::AffineQmmW8a8 => {
+            KernelId::PackedQmmT | KernelId::PackedQmmW4a8 | KernelId::PackedQmmW8a8 => {
                 Some(Self::Rows32)
             }
-            KernelId::AffineQmmTNax => Some(Self::Rows64),
+            KernelId::PackedQmmTNax => Some(Self::Rows64),
             _ => None,
         }
     }
@@ -2686,10 +2686,10 @@ pub struct LoweredMetalTape {
     /// every enclosing loop's contribution. A single `Option` could hold one or the other.
     pub loops: &'static [TapeLoop],
     /// Byte size of the shared SplitK scratch buffer the worker
-    /// allocates if any `Instruction::AffineQmm` in this tape was
+    /// allocates if any `Instruction::PackedQmm` in this tape was
     /// lowered to the SplitK two-command form. Computed as
     /// `max(split_k * bucket_m * N * elem_size)` across all such
-    /// instructions. Zero when no AffineQmm picked SplitK (in which
+    /// instructions. Zero when no PackedQmm picked SplitK (in which
     /// case `Binding::Scratch` never appears and the worker skips
     /// the buffer allocation).
     pub splitk_scratch_bytes: u32,
@@ -3040,9 +3040,9 @@ impl GenClass {
     /// (signed q - 8): the matrix unit's int8 x int4 lane reads them as
     /// stored (the W4A8 GEMM). The weight loader flips them on load and the
     /// lowering tells every other reader to flip them back
-    /// ([`AffineCodes`](super::kernel_constants::AffineCodes)) — one fact,
+    /// ([`CodesLayout`](super::kernel_constants::CodesLayout)) — one fact,
     /// read by both.
-    pub fn stores_affine_b4_offset8(self) -> bool {
+    pub fn stores_b4_codes_offset8(self) -> bool {
         matches!(self, GenClass::M5 | GenClass::M5Wide)
     }
 }

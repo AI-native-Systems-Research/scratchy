@@ -57,14 +57,14 @@ pub struct CommandPool {
     kernels: Vec<PipelineKey>,
     /// Each weight family an MLX-affine matmul of any bucket reads, with every
     /// `(n, k, bits, group)` the bake minted for it.
-    affine_reads: AffineReads,
+    packed_reads: PackedReads,
     operands: ArenaOperands,
     /// Each weight family a dense GEMM reads, with the DSL weights the GEMM's ops read (their own
     /// operands', `Recording::read`): what its slot's field must hold.
     gemm_weights: BTreeMap<u32, BTreeSet<u32>>,
     /// Each weight family an MLX-affine matmul reads, with the DSL weights the matmul's op reads:
     /// what its slot's field must hold.
-    affine_weights: BTreeMap<u32, BTreeSet<u32>>,
+    packed_weights: BTreeMap<u32, BTreeSet<u32>>,
     /// Each weight family any command binds a tensor of, with the DSL weights its rows' ops read.
     sources: SourceReads,
 }
@@ -264,24 +264,24 @@ impl ArenaOperands {
 
 /// Each weight family's MLX-affine matmul reads: the `(n, k, bits, group)` the bake minted for
 /// it, each once.
-type AffineReads =
+type PackedReads =
     std::collections::BTreeMap<u32, std::collections::BTreeSet<(u32, u32, u32, u32)>>;
 
 impl CommandPool {
     /// Add the MLX-affine matmuls of `steps` to the families' reads, each with the linears its
     /// row's op reads (`operands`).
-    fn read_affine(
+    fn read_packed(
         &mut self,
         steps: &MetalStepTape,
         operands: &StepOperands,
     ) -> Result<(), BakeDefect> {
-        let reads = scratchy_target_metal::tape::lowering::affine_matmul_reads(steps)
+        let reads = scratchy_target_metal::tape::lowering::packed_matmul_reads(steps)
             .map_err(|e| BakeDefect(format!("an affine matmul's weight: {e}")))?;
         for (half, row, ix, g) in reads {
             let read = (g.n.get(), g.k.get(), g.bits.get(), g.group_size.get());
-            self.affine_reads.entry(ix.0).or_default().insert(read);
+            self.packed_reads.entry(ix.0).or_default().insert(read);
             let read = read_through(operands, half, row, ix);
-            self.affine_weights.entry(ix.0).or_default().extend(read);
+            self.packed_weights.entry(ix.0).or_default().extend(read);
         }
         Ok(())
     }
@@ -345,9 +345,9 @@ impl CommandPool {
         }
         let parts = self.table.finish();
         let reads = FamilyReads {
-            affine_reads: &self.affine_reads,
+            packed_reads: &self.packed_reads,
             gemm_weights: &self.gemm_weights,
-            affine_weights: &self.affine_weights,
+            packed_weights: &self.packed_weights,
             sources: &self.sources,
         };
         let gemms = TypedGemms::of(&parts, typed, named, &reads, weight_markers)?;
@@ -547,27 +547,27 @@ impl CommandPool {
 /// each other one), `W` the marker of a DSL weight they read through a site of that family
 /// ([`SourceReads`]), E0277 where the slot's field holds another weight. A binding of an affine
 /// weight's scales or offsets names `__SCALES<slot>` instead, the same check through
-/// `affine_part`, which only an affine slot has: so a part binds its own weight's slot, and only a
+/// `packed_part`, which only an affine slot has: so a part binds its own weight's slot, and only a
 /// quantized one. A typed family a command binds that no row it was lowered from names refuses the
 /// bake. Only a family the model names itself ([`ModelNamed`](crate::canonical::ModelNamed): its
 /// embedding table, under `embed_base`) is bound by its index alone, its parts by
-/// `affine_part_of`; any other typed family whose rows read no weight through it refuses the bake.
+/// `packed_part_of`; any other typed family whose rows read no weight through it refuses the bake.
 ///
 /// Each typed value is one `const` per slot: the weight's index and dims depend on the slot
 /// alone, so a record that named a type of its own would only re-check it.
 ///
 /// ⭐ AND ITS MLX-AFFINE MATMULS, TYPED BY THEIRS. Each typed family an affine matmul reads is a
-/// slot whose handle is a quantized weight (`AffineSlot`, else E0277). The bake picked the
+/// slot whose handle is a quantized weight (`PackedSlot`, else E0277). The bake picked the
 /// kernels, named their symbols and compiled their pipelines from the numbers it minted, so each
 /// slot's numbers are tied to the bake's in the build:
 ///
 /// - the weight it reads by what its field holds: its record's weight, `__AFFINE<slot>`, is
-///   `affine_slot::<slot, W>()`, `W` the marker of a DSL weight its matmuls' ops read (and
+///   `packed_slot::<slot, W>()`, `W` the marker of a DSL weight its matmuls' ops read (and
 ///   `holds::<slot, W2>()` each other one), E0277 where the slot's field holds another weight;
-/// - its codes by a bound: `affine_codes_agree::<slot, B, G>()`, `B` and `G` the markers of the
+/// - its codes by a bound: `packed_codes_agree::<slot, B, G>()`, `B` and `G` the markers of the
 ///   bits and group the bake minted, is E0271 where they are not the handle's;
 /// - an int4-only or matrix-unit kernel's codes by its bound (`int4_codes`, `nax_group`: E0277);
-/// - its n and k — and a dense GEMM's — by type equality: `affine_dims_agree::<slot, N, K>()`
+/// - its n and k — and a dense GEMM's — by type equality: `packed_dims_agree::<slot, N, K>()`
 ///   (`gemm_dims_agree`), `N` and `K` the numbers the bake baked, as types, is E0271 where they
 ///   are not the numbers of the handle's dims.
 ///
@@ -586,7 +586,7 @@ struct TypedGemms {
     /// The typed families the binding lists bind an affine part of, likewise.
     parts: std::collections::BTreeMap<u32, Option<HeldMarkers>>,
     /// Each typed family an affine matmul reads, with the numbers the bake minted for it.
-    affine: std::collections::BTreeMap<u32, AffineSlotRead>,
+    affine: std::collections::BTreeMap<u32, PackedSlotRead>,
     /// Each typed family a dense GEMM reads, with the markers of the DSL weights its GEMMs' ops
     /// read (`__weights::<Marker>`).
     gemm_weights: std::collections::BTreeMap<u32, HeldMarkers>,
@@ -598,7 +598,7 @@ type HeldMarkers = (proc_macro2::Ident, Vec<proc_macro2::Ident>);
 /// Whether `which` is a part of an MLX-affine weight: its scales or offsets, which only an affine
 /// slot has. Every tensor is placed here by name: a new one is a compile error,
 /// not a binding that silently skips the affine check.
-fn affine_part(which: scratchy_target_metal::tape::lowered::WeightTensor) -> bool {
+fn packed_part(which: scratchy_target_metal::tape::lowered::WeightTensor) -> bool {
     use scratchy_target_metal::tape::lowered::WeightTensor as T;
     match which {
         T::Scale | T::Offset => true,
@@ -634,7 +634,7 @@ fn affine_part(which: scratchy_target_metal::tape::lowered::WeightTensor) -> boo
 
 /// A typed family's MLX-affine matmul reads: the one `(n, k, bits, group)` the bake minted for
 /// it, and whether an int4-only or a matrix-unit kernel reads it.
-struct AffineSlotRead {
+struct PackedSlotRead {
     n: u32,
     k: u32,
     bits: u32,
@@ -679,9 +679,9 @@ fn held_markers(
 /// What the pool read of each weight family across the model's tapes: its affine matmuls' numbers,
 /// and the DSL weights its dense GEMMs', affine matmuls' and bindings' rows' ops read through it.
 struct FamilyReads<'a> {
-    affine_reads: &'a AffineReads,
+    packed_reads: &'a PackedReads,
     gemm_weights: &'a BTreeMap<u32, BTreeSet<u32>>,
-    affine_weights: &'a BTreeMap<u32, BTreeSet<u32>>,
+    packed_weights: &'a BTreeMap<u32, BTreeSet<u32>>,
     sources: &'a SourceReads,
 }
 
@@ -696,9 +696,9 @@ impl TypedGemms {
         weight_markers: &BTreeMap<u32, String>,
     ) -> Result<Self, BakeDefect> {
         let FamilyReads {
-            affine_reads,
+            packed_reads,
             gemm_weights,
-            affine_weights,
+            packed_weights,
             sources,
         } = *reads;
         use scratchy_target_metal::tape::kernel_constants::{
@@ -745,13 +745,13 @@ impl TypedGemms {
                 ))),
             }
         };
-        let (mut bound, mut affine_parts) = (BTreeMap::new(), BTreeMap::new());
+        let (mut bound, mut packed_parts) = (BTreeMap::new(), BTreeMap::new());
         for b in parts.bindings.iter().copied().flatten() {
             if let Binding::Source { ix, which, .. } = b
                 && typed.contains(ix)
             {
-                let to = if affine_part(*which) {
-                    &mut affine_parts
+                let to = if packed_part(*which) {
+                    &mut packed_parts
                 } else {
                     &mut bound
                 };
@@ -771,7 +771,7 @@ impl TypedGemms {
         }
         // Each typed family's one affine read: two are no one slot's.
         let mut affine = std::collections::BTreeMap::new();
-        for (&ix, reads) in affine_reads {
+        for (&ix, reads) in packed_reads {
             if !typed.contains(&SourceIx(ix)) {
                 continue;
             }
@@ -781,7 +781,7 @@ impl TypedGemms {
                      states one"
                 )));
             };
-            let read = AffineSlotRead {
+            let read = PackedSlotRead {
                 n,
                 k,
                 bits,
@@ -790,7 +790,7 @@ impl TypedGemms {
                 nax: false,
                 weights: held_markers(
                     ix,
-                    affine_weights.get(&ix),
+                    packed_weights.get(&ix),
                     weight_markers,
                     "affine matmuls",
                 )?,
@@ -853,7 +853,7 @@ impl TypedGemms {
             typed: typed.clone(),
             gemm_dims,
             bound,
-            parts: affine_parts,
+            parts: packed_parts,
             affine,
             gemm_weights,
         })
@@ -863,7 +863,7 @@ impl TypedGemms {
         quote::format_ident!("__SCALES{}", slot.0)
     }
 
-    fn affine_slot(slot: u32) -> proc_macro2::Ident {
+    fn packed_slot(slot: u32) -> proc_macro2::Ident {
         quote::format_ident!("__AFFINE{slot}")
     }
 
@@ -933,7 +933,7 @@ impl TypedGemms {
                     layer,
                     binding_index,
                 } if self.typed.contains(ix) => {
-                    let s = match affine_part(*which) {
+                    let s = match packed_part(*which) {
                         true => Self::part(*ix),
                         false => Self::source(*ix),
                     };
@@ -995,20 +995,20 @@ impl TypedGemms {
             }
         });
         // Each slot an affine part of which is bound: likewise, and only an affine slot has one
-        // (`affine_part`, `affine_part_of`).
+        // (`packed_part`, `packed_part_of`).
         let parts = self.parts.iter().map(|(&ix, held)| {
             let ix = SourceIx(ix);
             let (c, s) = (Self::part(ix), crate::canonical::slot(ix));
             match held {
                 Some((first, rest)) => quote!(const #c: __ti::SourceIx = {
                     #(#tt::holds::<super::#s, super::__weights::#rest>();)*
-                    #tt::affine_part::<super::#s, super::__weights::#first>()
+                    #tt::packed_part::<super::#s, super::__weights::#first>()
                 };),
-                None => quote!(const #c: __ti::SourceIx = #tt::affine_part_of::<super::#s>();),
+                None => quote!(const #c: __ti::SourceIx = #tt::packed_part_of::<super::#s>();),
             }
         });
         let affine = self.affine.iter().map(|(&ix, r)| {
-            let (c, s) = (Self::affine_slot(ix), crate::canonical::slot(SourceIx(ix)));
+            let (c, s) = (Self::packed_slot(ix), crate::canonical::slot(SourceIx(ix)));
             let w = quote!(::scratchy_tensors::typed);
             let (b, g) = (
                 quote::format_ident!("B{}", r.bits),
@@ -1021,15 +1021,15 @@ impl TypedGemms {
             let nax = r
                 .nax
                 .then(|| quote!(const _: () = #tt::nax_group::<super::#s>();));
-            // The slot's weight, as its matmuls' ops' DSL weights read it (`affine_slot`).
+            // The slot's weight, as its matmuls' ops' DSL weights read it (`packed_slot`).
             let (first, rest) = &r.weights;
             quote! {
-                const #c: #tt::AffineSlotWeight = {
+                const #c: #tt::PackedSlotWeight = {
                     #(#tt::holds::<super::#s, super::__weights::#rest>();)*
-                    #tt::affine_slot::<super::#s, super::__weights::#first>()
+                    #tt::packed_slot::<super::#s, super::__weights::#first>()
                 };
-                const _: () = #tt::affine_dims_agree::<super::#s, #n, #k>();
-                const _: () = #tt::affine_codes_agree::<super::#s, #w::#b, #w::#g>();
+                const _: () = #tt::packed_dims_agree::<super::#s, #n, #k>();
+                const _: () = #tt::packed_codes_agree::<super::#s, #w::#b, #w::#g>();
                 #int4
                 #nax
             }
@@ -1391,9 +1391,9 @@ pub fn bake_bucket_tapes(
     input: &BucketLowerInput<'_>,
     pool: &mut CommandPool,
 ) -> Result<TokenStream, BakeDefect> {
-    pool.read_affine(input.steps, input.operands)?;
+    pool.read_packed(input.steps, input.operands)?;
     if let Some(wide) = &input.wide_band {
-        pool.read_affine(wide.steps, wide.operands)?;
+        pool.read_packed(wide.steps, wide.operands)?;
     }
     let classes = [GenClass::M1, GenClass::Mid, GenClass::M5, GenClass::M5Wide];
     let mut entries: Vec<TokenStream> = Vec::new();

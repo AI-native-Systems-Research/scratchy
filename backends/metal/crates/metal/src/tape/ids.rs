@@ -387,10 +387,10 @@ macro_rules! refined_u32 {
 refined_u32! {
     /// MLX-affine bits per quantized weight: the widths the affine kernels are instantiated for
     /// (`_b_{2,3,4,8}` in `quantized*.metal`; the packing stride is `32 / bits` elements a word).
-    AffineBits: AFFINE_BITS;
+    PackedBits: AFFINE_BITS;
     /// MLX-affine quantization group size: the groups the affine kernels are instantiated for
     /// (`_gs_{32,64,128}`).
-    AffineGroupSize: AFFINE_GROUP_SIZES;
+    PackedGroupSize: AFFINE_GROUP_SIZES;
     /// The group size of an MLX-affine kernel on the matrix unit (`quantized_qmm_nax`: the W4A8
     /// GEMMs, the NAX gather GEMM, a planes layout): those are instantiated for 64 and 128 only.
     NaxGroupSize: NAX_GROUP_SIZES;
@@ -399,7 +399,7 @@ refined_u32! {
     Int4Bits: INT4_BITS;
 }
 
-impl AffineBits {
+impl PackedBits {
     /// Four bits a weight: the width the int4-only kernels (the small-M tiles, W4A8, split-K) take.
     pub const B4: Self = Self(4);
 
@@ -411,12 +411,12 @@ impl AffineBits {
 
 impl Int4Bits {
     /// The width as every affine kernel takes it.
-    pub const fn affine(self) -> AffineBits {
-        AffineBits(self.0)
+    pub const fn affine(self) -> PackedBits {
+        PackedBits(self.0)
     }
 }
 
-impl AffineGroupSize {
+impl PackedGroupSize {
     /// The group as the matrix-unit kernels take it; `None` for a group they lack.
     pub const fn nax(self) -> Option<NaxGroupSize> {
         NaxGroupSize::new(self.0)
@@ -516,7 +516,7 @@ u32_newtype!(
     /// MLP intermediate size (`W::INTERMEDIATE_SIZE`).
     IntermediateSize,
     /// Generic hidden size in elements (used by elementwise kernels —
-    /// `AffineEmbed.hidden_size`).
+    /// `PackedEmbed.hidden_size`).
     HiddenSize,
     /// Elements between one row of a buffer and the next, that a row-moving kernel swaps whole:
     /// the hidden size (the lm_head's input) or the vocabulary (its logits).
@@ -652,20 +652,20 @@ mod refined_tests {
         candidates(widest).filter(|&v| new(v).is_some()).collect()
     }
 
-    /// `AffineBits` is minted for exactly the widths the affine kernels are instantiated for, and
+    /// `PackedBits` is minted for exactly the widths the affine kernels are instantiated for, and
     /// refuses every other.
     #[test]
     fn affine_bits_refuses_each_width_no_kernel_is_instantiated_for() {
         assert_eq!(AFFINE_BITS, &[2, 3, 4, 8]);
         assert_eq!(
-            accepted(8, |v| AffineBits::new(v).map(AffineBits::get)),
+            accepted(8, |v| PackedBits::new(v).map(PackedBits::get)),
             AFFINE_BITS
         );
-        assert_eq!(AffineBits::B4.get(), 4);
+        assert_eq!(PackedBits::B4.get(), 4);
     }
 
     /// `Int4Bits` takes 4 alone: every other affine width is one the int4-only kernels lack,
-    /// refused by the constructor and by [`AffineBits::int4`].
+    /// refused by the constructor and by [`PackedBits::int4`].
     #[test]
     fn int4_bits_refuses_each_width_the_int4_kernels_lack() {
         assert_eq!(INT4_BITS, &[4]);
@@ -674,36 +674,36 @@ mod refined_tests {
             INT4_BITS
         );
         for &bits in AFFINE_BITS {
-            let int4 = AffineBits::new(bits).and_then(AffineBits::int4);
+            let int4 = PackedBits::new(bits).and_then(PackedBits::int4);
             assert_eq!(
                 int4.map(Int4Bits::get),
                 (bits == 4).then_some(4),
                 "{bits} bits"
             );
         }
-        assert_eq!(Int4Bits::of(4).affine(), AffineBits::B4);
+        assert_eq!(Int4Bits::of(4).affine(), PackedBits::B4);
     }
 
     /// `of`, the const-context constructor, mints what `new` does and refuses what it refuses.
     #[test]
     fn of_mints_what_new_mints_and_refuses_the_rest() {
-        assert_eq!(AffineBits::of(8), AffineBits::new(8).unwrap());
-        assert!(std::panic::catch_unwind(|| AffineBits::of(5)).is_err());
-        assert!(std::panic::catch_unwind(|| AffineGroupSize::of(16)).is_err());
+        assert_eq!(PackedBits::of(8), PackedBits::new(8).unwrap());
+        assert!(std::panic::catch_unwind(|| PackedBits::of(5)).is_err());
+        assert!(std::panic::catch_unwind(|| PackedGroupSize::of(16)).is_err());
     }
 
-    /// `AffineGroupSize` is minted for exactly the groups the affine kernels are instantiated for.
+    /// `PackedGroupSize` is minted for exactly the groups the affine kernels are instantiated for.
     #[test]
     fn affine_group_size_refuses_each_group_no_kernel_is_instantiated_for() {
         assert_eq!(AFFINE_GROUP_SIZES, &[32, 64, 128]);
         assert_eq!(
-            accepted(128, |v| AffineGroupSize::new(v).map(AffineGroupSize::get)),
+            accepted(128, |v| PackedGroupSize::new(v).map(PackedGroupSize::get)),
             AFFINE_GROUP_SIZES
         );
     }
 
     /// `NaxGroupSize` takes 64 and 128 alone: a group of 32 is an affine group the matrix-unit
-    /// kernels lack, refused by the constructor and by [`AffineGroupSize::nax`].
+    /// kernels lack, refused by the constructor and by [`PackedGroupSize::nax`].
     #[test]
     fn nax_group_size_refuses_each_group_the_matrix_unit_kernels_lack() {
         assert_eq!(NAX_GROUP_SIZES, &[64, 128]);
@@ -711,7 +711,7 @@ mod refined_tests {
             accepted(128, |v| NaxGroupSize::new(v).map(NaxGroupSize::get)),
             NAX_GROUP_SIZES
         );
-        let nax = |g| AffineGroupSize::new(g).and_then(AffineGroupSize::nax);
+        let nax = |g| PackedGroupSize::new(g).and_then(PackedGroupSize::nax);
         assert_eq!(nax(32), None);
         assert_eq!(nax(64).map(NaxGroupSize::get), Some(64));
         assert_eq!(nax(128).map(NaxGroupSize::get), Some(128));

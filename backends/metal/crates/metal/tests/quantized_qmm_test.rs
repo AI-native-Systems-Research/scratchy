@@ -16,7 +16,7 @@
 //     sum-reduce in CPU (mirroring `quantized.cpp:861
 //     strided_reduce_general_dispatch`).
 
-use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize};
+use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -31,7 +31,7 @@ use scratchy_target_metal::quantized::{
     qmm_t_kernel_name,
 };
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
-use scratchy_target_metal::tape::kernel_constants::AffineCodes;
+use scratchy_target_metal::tape::kernel_constants::CodesLayout;
 
 mod common;
 
@@ -55,7 +55,7 @@ fn build_qmm_t_pipeline(
     bits: u32,
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    codes: AffineCodes,
+    codes: CodesLayout,
 ) -> BakedPipeline {
     let aligned_n = match kernel {
         QmmTKernel::Nax(_) => n.is_multiple_of(64),
@@ -176,7 +176,7 @@ fn run_qmm_t_bf16(
         x,
         (m, n, k, group_size),
         expected_kernel,
-        AffineCodes::AsWritten,
+        CodesLayout::AsWritten,
     )
 }
 
@@ -187,7 +187,7 @@ fn run_qmm_t_bf16_codes(
     x: &[half::bf16],
     (m, n, k, group_size): (usize, usize, usize, u32),
     expected_kernel: QmmTKernel,
-    codes: AffineCodes,
+    codes: CodesLayout,
 ) -> Option<Vec<half::bf16>> {
     let device = detect_device()?.device;
 
@@ -330,8 +330,8 @@ fn affine_qmm_t_aligned_b4_bf16_matches_cpu_reference() {
         n as u32,
         k as u32,
         1,
-        AffineGroupSize::new(group_size as u32).unwrap(),
-        AffineBits::new(4).unwrap(),
+        PackedGroupSize::new(group_size as u32).unwrap(),
+        PackedBits::new(4).unwrap(),
         false,
     );
     assert_eq!(
@@ -387,8 +387,8 @@ fn affine_qmm_t_unaligned_b4_bf16_matches_cpu_reference() {
         n as u32,
         k as u32,
         1,
-        AffineGroupSize::new(group_size as u32).unwrap(),
-        AffineBits::new(4).unwrap(),
+        PackedGroupSize::new(group_size as u32).unwrap(),
+        PackedBits::new(4).unwrap(),
         false,
     );
     assert_eq!(
@@ -445,8 +445,8 @@ fn affine_qmm_t_b4_bf16_llama_3_2_1b_q_proj_prefill_shape() {
         n as u32,
         k as u32,
         1,
-        AffineGroupSize::new(group_size as u32).unwrap(),
-        AffineBits::new(4).unwrap(),
+        PackedGroupSize::new(group_size as u32).unwrap(),
+        PackedBits::new(4).unwrap(),
         false,
     );
     assert!(
@@ -496,8 +496,8 @@ fn affine_qmm_t_b4_bf16_llama_3_2_1b_kv_proj_prefill_shape() {
         n as u32,
         k as u32,
         1,
-        AffineGroupSize::new(group_size as u32).unwrap(),
-        AffineBits::new(4).unwrap(),
+        PackedGroupSize::new(group_size as u32).unwrap(),
+        PackedBits::new(4).unwrap(),
         false,
     );
     assert!(
@@ -547,8 +547,8 @@ fn affine_qmm_t_b4_bf16_llama_3_2_1b_gate_up_prefill_shape() {
         n as u32,
         k as u32,
         1,
-        AffineGroupSize::new(group_size as u32).unwrap(),
-        AffineBits::new(4).unwrap(),
+        PackedGroupSize::new(group_size as u32).unwrap(),
+        PackedBits::new(4).unwrap(),
         false,
     );
     assert_eq!(
@@ -597,8 +597,8 @@ fn affine_qmm_t_b4_bf16_llama_3_2_1b_down_proj_prefill_shape() {
         n as u32,
         k as u32,
         1,
-        AffineGroupSize::new(group_size as u32).unwrap(),
-        AffineBits::new(4).unwrap(),
+        PackedGroupSize::new(group_size as u32).unwrap(),
+        PackedBits::new(4).unwrap(),
         false,
     );
     assert!(
@@ -652,8 +652,8 @@ fn affine_qmm_t_splitk_b4_bf16_matches_cpu_reference() {
         n as u32,
         k as u32,
         1,
-        AffineGroupSize::new(group_size as u32).unwrap(),
-        AffineBits::new(4).unwrap(),
+        PackedGroupSize::new(group_size as u32).unwrap(),
+        PackedBits::new(4).unwrap(),
         false,
     );
     assert!(
@@ -785,7 +785,7 @@ fn affine_qmm_t_nax_b4_bf16_matches_cpu_reference() {
             4,
             DequantDtype::Bf16,
             ScaleDtype::F16,
-            AffineCodes::AsWritten,
+            CodesLayout::AsWritten,
         );
         let (tg, tpg) = qmm_t_dispatch_shape(kernel, m as u32, n as u32, 1);
         let threadgroups = objc2_metal::MTLSize {
@@ -891,8 +891,8 @@ fn affine_qmm_t_b4_offset8_codes_match_cpu_reference() {
             n as u32,
             k as u32,
             1,
-            AffineGroupSize::new(gs).unwrap(),
-            AffineBits::new(4).unwrap(),
+            PackedGroupSize::new(gs).unwrap(),
+            PackedBits::new(4).unwrap(),
             false,
         ),
     ];
@@ -915,14 +915,14 @@ fn affine_qmm_t_b4_offset8_codes_match_cpu_reference() {
             1.0
         };
         let (idx, mv, ev, err, allowed) =
-            worst_abs_error_vs_noise_floor(&run(&offset8, AffineCodes::Offset8), &expected, k, 0.5);
+            worst_abs_error_vs_noise_floor(&run(&offset8, CodesLayout::Offset8), &expected, k, 0.5);
         assert!(
             err <= allowed * slack,
             "{kernel:?} offset-8: abs_err={err:.5} at {idx} (allowed {:.5}; metal={mv}, cpu={ev})",
             allowed * slack
         );
         let (_, _, _, wrong, allowed) = worst_abs_error_vs_noise_floor(
-            &run(&offset8, AffineCodes::AsWritten),
+            &run(&offset8, CodesLayout::AsWritten),
             &expected,
             k,
             0.5,
@@ -958,8 +958,8 @@ fn affine_qmm_t_nax_k_steps_and_tails_match_cpu_reference() {
         let offset8: Vec<u8> = packed.iter().map(|b| b ^ 0x88).collect();
         for (dequant, (codes, packed)) in NaxDequant::ALL.into_iter().flat_map(|d| {
             [
-                (AffineCodes::AsWritten, &packed),
-                (AffineCodes::Offset8, &offset8),
+                (CodesLayout::AsWritten, &packed),
+                (CodesLayout::Offset8, &offset8),
             ]
             .map(|c| (d, c))
         }) {

@@ -49,13 +49,13 @@ MLX_MTL_CONST int QUAD_SIZE = 4;
 MLX_MTL_CONST int QMV_FAST_ROWS = 2;
 
 // ─────────────────────────────────────────────────────────────────
-// `AffineQmvConstants`, compiled in: the K/N dims MLX passes as
+// `PackedQmvConstants`, compiled in: the K/N dims MLX passes as
 // setBytes runtime args, folded into each kernel the bake compiles.
 // ─────────────────────────────────────────────────────────────────
 
 SCRATCHY_CONSTANT(int, IN_VEC_SIZE,  0);
 SCRATCHY_CONSTANT(int, OUT_VEC_SIZE, 1);
-// 5: the 4-bit codes are stored XOR 0x88 (signed q - 8; `AffineCodes::Offset8`,
+// 5: the 4-bit codes are stored XOR 0x88 (signed q - 8; `CodesLayout::Offset8`,
 // set on matrix-unit tapes, where the W4A8 prefill GEMM reads them as int4).
 // XOR-ing each loaded word restores the unsigned codes. Unset: as written.
 SCRATCHY_CONSTANT_OPTIONAL(bool, AFFINE_CODES_OFFSET8, 5);
@@ -1405,7 +1405,7 @@ inline void dequantize(const device uint8_t* w, U scale, U bias, W w_local) {
     // (quantized_loader.h:50-62): the masks stay in place (0x0c is 4·q,
     // 0x30 is 16·q, 0xc0 is 64·q) and the scale divides instead — exact
     // in f32, power-of-two scalings. No XOR path exists for 2-bit codes
-    // (`AffineCodes::Offset8` is 4-bit-only), so the codes read as
+    // (`CodesLayout::Offset8` is 4-bit-only), so the codes read as
     // written.
     float sc[4] = {s, s / 4.0f, s / 16.0f, s / 64.0f};
     for (int i = 0; i < (N / 4); i++) {
@@ -1421,7 +1421,7 @@ inline void dequantize(const device uint8_t* w, U scale, U bias, W w_local) {
     // Continuous LSB-first bitstream, byte-anchored every 8 elements
     // (group_size is a multiple of 8): 8 codes span exactly 3 bytes.
     // Verbatim MLX `qdot` bits==3 shifts (quantized_loader.h:64-77) —
-    // no XOR path exists for 3-bit codes (`AffineCodes::Offset8` is
+    // no XOR path exists for 3-bit codes (`CodesLayout::Offset8` is
     // 4-bit-only), so the codes read as written.
     for (int i = 0; i < (N / 8); i++) {
       const device uint8_t* wb = w + 3 * i;
@@ -1439,7 +1439,7 @@ inline void dequantize(const device uint8_t* w, U scale, U bias, W w_local) {
 
   else if (bits == 4) {
     // Codes as stored are UNSIGNED in MLX; our storage may hold them
-    // XOR 0x88 (signed q - 8, `AffineCodes::Offset8`, baked constant
+    // XOR 0x88 (signed q - 8, `CodesLayout::Offset8`, baked constant
     // 5) — the same `AFFINE_CODES_XOR` every other kernel in this file
     // applies. Un-XOR the byte before splitting its nibbles.
     const uint8_t xor8 = AFFINE_CODES_XOR ? 0x88 : 0;
@@ -1824,7 +1824,7 @@ INST_QMV_WIDE_ALL_B2(f16, half, f16, half, 64)
 //
 // IN_VEC_SIZE / OUT_VEC_SIZE are constant slots 0/1, compiled in just
 // like the non-gather affine_qmv variants; GATHER_PER_ROW (slot 2,
-// `AffineGatherQmvConstants`) is the output rows each x row feeds.
+// `PackedGatherQmvConstants`) is the output rows each x row feeds.
 //
 // Dispatch: tid.x = 0 (we feed the broadcast token via z-axis),
 // tid.y = output-block-row index, tid.z = n * top_k + slot_k. The

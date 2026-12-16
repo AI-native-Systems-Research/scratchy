@@ -17,8 +17,8 @@ use scratchy_target_metal::device::detect_device;
 use scratchy_target_metal::tape::constants::ConstantValue;
 use scratchy_target_metal::tape::ids::{ElementCount, KDimI32, NDimI32, NumExperts, TopK};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineCombineQmvConstants, AffineGatedQmvConstants, AffineGatherQmvConstants,
-    AffineQmvConstants, GatherRows, GeluConstants, MoeRouteConstants, RoutedConstants,
+    CodesLayout, GatherRows, GeluConstants, MoeRouteConstants, PackedCombineQmvConstants,
+    PackedGatedQmvConstants, PackedGatherQmvConstants, PackedQmvConstants, RoutedConstants,
 };
 use scratchy_target_metal::tape::step::{LayerId, RoutePost, RoutePre, RouteProgram, Scale};
 
@@ -102,11 +102,11 @@ impl Experts {
         }
     }
 
-    fn qmv(&self) -> AffineQmvConstants {
-        AffineQmvConstants {
+    fn qmv(&self) -> PackedQmvConstants {
+        PackedQmvConstants {
             k: KDimI32(self.k_in as i32),
             n: NDimI32(self.n_out as i32),
-            codes: AffineCodes::AsWritten,
+            codes: CodesLayout::AsWritten,
         }
     }
 
@@ -266,11 +266,11 @@ impl Block {
 
     /// The fused ungated command's constants; `routed`: it routes the token itself.
     fn up_act_constants(&self, routed: bool) -> Vec<ConstantValue> {
-        let qmv = AffineGatherQmvConstants {
+        let qmv = PackedGatherQmvConstants {
             qmv: self.fc1.qmv(),
             rows: self.rows(),
         };
-        let mut c: Vec<ConstantValue> = AffineGatedQmvConstants {
+        let mut c: Vec<ConstantValue> = PackedGatedQmvConstants {
             qmv,
             act: ExpertBody::Ungated(UngatedAct::Relu2),
         }
@@ -285,7 +285,7 @@ impl Block {
     }
 
     fn combine_pipeline(&self, d: &common::Device) -> BakedPipeline {
-        let c = AffineCombineQmvConstants {
+        let c = PackedCombineQmvConstants {
             qmv: self.fc2.qmv(),
             top_k: TopK(self.k as u32),
             gate_scale: false,
@@ -531,7 +531,7 @@ fn fused_ungated_command_matches_the_split_chain_and_the_routing_command() {
         let plain = blk.fc1.pipeline(
             &d,
             "affine_gather_qmv",
-            AffineGatherQmvConstants {
+            PackedGatherQmvConstants {
                 qmv: blk.fc1.qmv(),
                 rows: blk.rows(),
             }

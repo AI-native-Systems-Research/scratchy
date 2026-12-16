@@ -24,10 +24,10 @@ use scratchy_target_metal::mtl4_dispatch::Mtl4DispatchBatch;
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
-use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize};
 use scratchy_target_metal::tape::ids::{BucketM, KDimI32, LayerId, NDimI32, QSize, RmsNormEps};
+use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineGatedQmvConstants, AffineQmvConstants, RmsNormConstants, norm_threads,
+    CodesLayout, PackedGatedQmvConstants, PackedQmvConstants, RmsNormConstants, norm_threads,
 };
 use scratchy_target_metal::tape::quantized::{
     DequantDtype, QmvKernel, ScaleDtype, gated_tile_rows, pick_qmv_kernel, qmv_dispatch_shape,
@@ -229,14 +229,14 @@ fn rig(c: &Case) -> Option<Rig> {
         c.kernel(),
         c.dtype.dequant(),
         c.dtype.scale(),
-        AffineBits::new(4).unwrap(),
-        AffineGroupSize::new(c.group_size as u32).unwrap(),
+        PackedBits::new(4).unwrap(),
+        PackedGroupSize::new(c.group_size as u32).unwrap(),
     );
     let qmv = |e: QmvEnds| {
-        let mut v: Vec<ConstantValue> = AffineQmvConstants {
+        let mut v: Vec<ConstantValue> = PackedQmvConstants {
             k: KDimI32(c.k as i32),
             n: NDimI32(c.n as i32),
-            codes: AffineCodes::AsWritten,
+            codes: CodesLayout::AsWritten,
         }
         .into();
         v.extend(Vec::<ConstantValue>::from(e));
@@ -446,7 +446,7 @@ fn a_normalizing_matvec_is_as_close_to_the_exact_normed_product_as_the_norm_then
 #[test]
 fn a_normalizing_wide_matvec_is_as_close_to_the_exact_normed_product_on_every_row() {
     use scratchy_target_metal::tape::ids::MDimI32;
-    use scratchy_target_metal::tape::kernel_constants::AffineQmvWideConstants;
+    use scratchy_target_metal::tape::kernel_constants::PackedQmvWideConstants;
     use scratchy_target_metal::tape::quantized::pick_qmv_kernel_wide;
     for c in cases() {
         let Some(device) = detect_device().map(|d| d.device.clone()) else {
@@ -464,15 +464,15 @@ fn a_normalizing_wide_matvec_is_as_close_to_the_exact_normed_product_on_every_ro
                 kernel,
                 c.dtype.dequant(),
                 c.dtype.scale(),
-                AffineBits::new(4).unwrap(),
-                AffineGroupSize::new(gs).unwrap(),
+                PackedBits::new(4).unwrap(),
+                PackedGroupSize::new(gs).unwrap(),
             );
             let pso = |e: QmvEnds| {
-                let mut v: Vec<ConstantValue> = AffineQmvWideConstants {
+                let mut v: Vec<ConstantValue> = PackedQmvWideConstants {
                     k: KDimI32(c.k as i32),
                     n: NDimI32(c.n as i32),
                     m: MDimI32(m as i32),
-                    codes: AffineCodes::AsWritten,
+                    codes: CodesLayout::AsWritten,
                 }
                 .into();
                 v.extend(Vec::<ConstantValue>::from(e));
@@ -585,11 +585,11 @@ fn a_normalizing_gated_matvec_is_as_close_as_the_norm_then_gated_matvec() {
     let Some(r) = rig(&c) else { return };
     let cache = SpecializedPipelineCache::new(r.device.clone(), &[]).expect("shaders");
     let gated = |e: QmvEnds| {
-        let mut v: Vec<ConstantValue> = AffineGatedQmvConstants {
-            qmv: AffineQmvConstants {
+        let mut v: Vec<ConstantValue> = PackedGatedQmvConstants {
+            qmv: PackedQmvConstants {
                 k: KDimI32(c.k as i32),
                 n: NDimI32(c.n as i32),
-                codes: AffineCodes::AsWritten,
+                codes: CodesLayout::AsWritten,
             },
             act: ExpertBody::Gated(GatedAct::Silu),
         }
@@ -701,17 +701,17 @@ fn a_b3_normed_biased_matvec_matches_the_reference_at_glm_decode_shapes() {
             c.kernel(),
             c.dtype.dequant(),
             c.dtype.scale(),
-            AffineBits::new(bits).unwrap(),
-            AffineGroupSize::new(group_size as u32).unwrap(),
+            PackedBits::new(bits).unwrap(),
+            PackedGroupSize::new(group_size as u32).unwrap(),
         );
         assert!(
             name.contains("affine_qmv_fast") && name.contains("b_3"),
             "picked {name}"
         );
-        let mut v: Vec<ConstantValue> = AffineQmvConstants {
+        let mut v: Vec<ConstantValue> = PackedQmvConstants {
             k: KDimI32(c.k as i32),
             n: NDimI32(c.n as i32),
-            codes: AffineCodes::AsWritten,
+            codes: CodesLayout::AsWritten,
         }
         .into();
         // norm + bias, the M1 q/k/v ends: eps at 8, offset at 9, bias flag
@@ -829,18 +829,18 @@ fn a_b3_normed_residual_matvec_matches_the_reference_at_glm_o_proj_shape() {
         c.kernel(),
         c.dtype.dequant(),
         c.dtype.scale(),
-        AffineBits::new(bits).unwrap(),
-        AffineGroupSize::new(group_size as u32).unwrap(),
+        PackedBits::new(bits).unwrap(),
+        PackedGroupSize::new(group_size as u32).unwrap(),
     );
     assert!(
         name.contains("affine_qmv_fast") && name.contains("b_3"),
         "picked {name}"
     );
     // norm (8/9) + bias (11) + residual (10): the o-proj's M1 end.
-    let mut v: Vec<ConstantValue> = AffineQmvConstants {
+    let mut v: Vec<ConstantValue> = PackedQmvConstants {
         k: KDimI32(c.k as i32),
         n: NDimI32(c.n as i32),
-        codes: AffineCodes::AsWritten,
+        codes: CodesLayout::AsWritten,
     }
     .into();
     v.extend(Vec::<ConstantValue>::from(normed(&c)));
@@ -966,11 +966,11 @@ fn a_b3_gated_matvec_matches_the_reference_at_glm_shared_expert_shapes() {
         let name: &'static str = Box::leak(
             format!("affine_qmv_gated_fast_bf16_s_bf16_gs_{group_size}_b_{bits}").into_boxed_str(),
         );
-        let mut v: Vec<ConstantValue> = AffineGatedQmvConstants {
-            qmv: AffineQmvConstants {
+        let mut v: Vec<ConstantValue> = PackedGatedQmvConstants {
+            qmv: PackedQmvConstants {
                 k: KDimI32(c.k as i32),
                 n: NDimI32(c.n as i32),
-                codes: AffineCodes::AsWritten,
+                codes: CodesLayout::AsWritten,
             },
             act: ExpertBody::Gated(GatedAct::Silu),
         }

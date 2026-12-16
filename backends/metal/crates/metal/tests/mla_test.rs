@@ -193,7 +193,7 @@ fn head_dispatch(
 
 /// A per-head matmul's MLX-affine weight: every head's block of rows, `bits`-wide codes packed
 /// eight a pack, `bits` bytes a pack, little-endian, one bf16 scale and bias a group.
-struct AffineBlocks {
+struct PackedBlocks {
     codes: Vec<u8>,
     code: Vec<u32>,
     scales: Vec<f32>,
@@ -202,7 +202,7 @@ struct AffineBlocks {
     group: usize,
 }
 
-impl AffineBlocks {
+impl PackedBlocks {
     fn new(c: &HeadCase, bits: usize, group: usize) -> Self {
         let n = c.heads * c.n_head;
         let groups = c.k / group;
@@ -278,7 +278,7 @@ fn head_qmv_matches_reference_at_every_code_width() {
             (6, 64),
             (8, 32),
         ] {
-            let blocks = AffineBlocks::new(c, bits, group);
+            let blocks = PackedBlocks::new(c, bits, group);
             let x = fill(c.rows * c.heads * c.stride, 17);
             let w = |row: usize, i: usize| blocks.weight(row, i);
             let want = head_reference(c, &x, &w);
@@ -365,7 +365,7 @@ fn head_qmm_matches_reference() {
             if c.k % group != 0 || (matrix && (c.k % 64 != 0 || group < 64)) {
                 continue;
             }
-            let blocks = AffineBlocks::new(c, bits, group);
+            let blocks = PackedBlocks::new(c, bits, group);
             let x = fill(c.rows * c.heads * c.stride, 17);
             // The tile dequantizes each weight into threadgroup memory in the activation dtype.
             let want = head_reference(c, &x, &|row, i| BF16.round(blocks.weight(row, i)));
@@ -450,7 +450,7 @@ fn head_qmm_decompresses_a_shared_latent() {
                 stride: codes,
                 n_head: block_rows,
             };
-            let blocks = AffineBlocks::new(&c, bits, group);
+            let blocks = PackedBlocks::new(&c, bits, group);
             let w = |h: usize, i: usize, j: usize| match transposed {
                 true => blocks.weight(h * n + j, i),
                 false => blocks.weight(h * k + i, j),

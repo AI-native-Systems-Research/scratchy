@@ -24,9 +24,9 @@ use scratchy_target_metal::mtl4_dispatch::{Mtl4DispatchBatch, shared_slice, shar
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
-use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize};
 use scratchy_target_metal::tape::ids::{KDimI32, MDimI32, NDimI32};
-use scratchy_target_metal::tape::kernel_constants::{AffineCodes, AffineQmvWideConstants};
+use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
+use scratchy_target_metal::tape::kernel_constants::{CodesLayout, PackedQmvWideConstants};
 use scratchy_target_metal::tape::quantized::{
     DequantDtype, SMALL_M_SIMDGROUPS, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile, W4a8Gemm,
     W4a8Rows, pick_qmv_kernel_wide, qmv_dispatch_shape, qmv_kernel_static_name,
@@ -116,7 +116,7 @@ fn small_m_steps_in_the_eight_row_bucket_at_qwen38_27b_shapes() {
     let device = di.device.clone();
     let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("pipeline cache");
     let (act, scale) = (DequantDtype::Bf16, ScaleDtype::Bf16);
-    let codes = AffineCodes::of(Some(&di.profile), 4);
+    let codes = CodesLayout::of(Some(&di.profile), 4);
     let twin = SmallMTile::for_bucket(BUCKET).expect("a small-M bucket");
     for live in LIVE {
         println!("µs (GB/s) a dispatch, {live} live rows in the {BUCKET}-row bucket");
@@ -156,7 +156,7 @@ fn small_m_steps_in_the_eight_row_bucket_at_qwen38_27b_shapes() {
             };
             let mut cells: Vec<(String, Run)> = Vec::new();
             let wide = pick_qmv_kernel_wide(n, k, 4, BUCKET, true);
-            let wide_constants: Vec<ConstantValue> = AffineQmvWideConstants {
+            let wide_constants: Vec<ConstantValue> = PackedQmvWideConstants {
                 k: KDimI32(k as i32),
                 n: NDimI32(n as i32),
                 m: MDimI32(BUCKET as i32),
@@ -174,8 +174,8 @@ fn small_m_steps_in_the_eight_row_bucket_at_qwen38_27b_shapes() {
                             wide,
                             act,
                             scale,
-                            AffineBits::new(4).unwrap(),
-                            AffineGroupSize::new(GROUP).unwrap(),
+                            PackedBits::new(4).unwrap(),
+                            PackedGroupSize::new(GROUP).unwrap(),
                         ),
                         wide_constants,
                     ),

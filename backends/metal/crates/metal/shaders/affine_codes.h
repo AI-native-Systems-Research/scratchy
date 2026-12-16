@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // How an MLX-affine 4-bit weight's packed codes are laid out in memory
-// (`scratchy_target_metal::tape::kernel_constants::AffineCodes`), the half every kernel reading
+// (`scratchy_target_metal::tape::kernel_constants::CodesLayout`), the half every kernel reading
 // them shares with the allocator that stores them.
 //
 // As written (MLX's checkpoint layout): row `n`'s codes are one run of `K / 2` bytes, the input

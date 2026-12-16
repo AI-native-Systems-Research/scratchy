@@ -35,7 +35,7 @@ inline constexpr short get_bytes_per_pack() {
   return power_of_2_bits ? (wsize / 8) : (bits == 5 ? 5 : 3);
 }
 
-// `offset8` (4-bit only): the codes are stored XOR 0x88 (`AffineCodes::
+// `offset8` (4-bit only): the codes are stored XOR 0x88 (`CodesLayout::
 // Offset8`), i.e. each nibble is the signed q - 8. Read signed and fold the 8
 // into the bias: 16·(q - 8) is the byte's high nibble as int8, and its low
 // nibble shifted up; s/16 of that plus (b + 8s) is s·q + b, exactly. A

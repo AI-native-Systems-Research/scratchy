@@ -76,7 +76,7 @@ SCRATCHY_CONSTANT_OPTIONAL(int, QMM_N2, 9);
 // MoE grouped GEMM only: number of valid experts. Padded tiles whose
 // expert index == QMM_NUM_EXPERTS are trailing sentinels and skip.
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_NUM_EXPERTS, 4);
-// 5: the 4-bit codes are stored XOR 0x88 (`AffineCodes::Offset8` — always
+// 5: the 4-bit codes are stored XOR 0x88 (`CodesLayout::Offset8` — always
 // the case on the matrix-unit tapes this library serves); the dequantizing
 // loader XORs each byte back. The small-M and W4A8 kernels read the stored
 // codes directly as signed int4 (q - 8) and fold the 8 into the bias.
@@ -1153,7 +1153,7 @@ METAL_FUNC void gemm_t_nax_impl(
 // ─────────────────────────────────────────────────────────────────
 // Small-M (decode-batch) MLX-affine 4-bit GEMM on the matrix unit:
 // `y = x · Wᵀ`, W = s·q + b per group of G along K. The 4-bit codes are
-// stored offset-8 (q' = q - 8, `AffineCodes::Offset8`), so they are the
+// stored offset-8 (q' = q - 8, `CodesLayout::Offset8`), so they are the
 // `int4b_format` matmul2d operand as stored — no dequant stage — and one
 // threadgroup's TM rows cover the whole batch (up to TM), so each weight is
 // read once per TM rows instead of once per row (qmv) or as a

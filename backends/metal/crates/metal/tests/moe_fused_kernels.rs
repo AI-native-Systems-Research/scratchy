@@ -15,7 +15,7 @@ use scratchy_target_metal::device::detect_device;
 use scratchy_target_metal::tape::constants::{ConstSlot, ConstantValue};
 use scratchy_target_metal::tape::ids::{KDimI32, NDimI32, NumExperts, TopK};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineGatherQmvConstants, AffineQmvConstants, GatherRows, MoeRouteConstants,
+    CodesLayout, GatherRows, MoeRouteConstants, PackedGatherQmvConstants, PackedQmvConstants,
     RoutedConstants, SharedExperts,
 };
 use scratchy_target_metal::tape::step::{LayerId, RoutePost, RoutePre, RouteProgram, Scale};
@@ -84,11 +84,11 @@ impl Experts {
     }
 
     fn constants(&self, rows: GatherRows) -> Vec<ConstantValue> {
-        AffineGatherQmvConstants {
-            qmv: AffineQmvConstants {
+        PackedGatherQmvConstants {
+            qmv: PackedQmvConstants {
                 k: KDimI32(self.k_in as i32),
                 n: NDimI32(self.n_out as i32),
-                codes: AffineCodes::AsWritten,
+                codes: CodesLayout::AsWritten,
             },
             rows,
         }
@@ -951,10 +951,10 @@ fn plain_qmv_us(device: &common::Device, n_out: usize, k_in: usize) -> f64 {
         qmv_dispatch_shape(kernel, 1, n_out as u32, 1);
     let fast = if fast { "_fast" } else { "" };
     let name = format!("affine_qmv{fast}_bf16_s_bf16_gs_64_b_4_batch_0");
-    let constants = AffineQmvConstants {
+    let constants = PackedQmvConstants {
         k: KDimI32(k_in as i32),
         n: NDimI32(n_out as i32),
-        codes: AffineCodes::AsWritten,
+        codes: CodesLayout::AsWritten,
     };
     let pso = baked_pipeline(device, "quantized_qmv", &name, constants.into()).expect("qmv");
     run(device, 300, 4, |i| {

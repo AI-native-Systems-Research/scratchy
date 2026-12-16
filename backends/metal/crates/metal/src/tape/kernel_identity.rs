@@ -15,16 +15,16 @@
 //!
 //! Phase 4 lands the attention family (the kernels where bug #8's
 //! sibling — the slot-99 ATTN_PAGED_DEBUG_MODE omission — fired).
-//! Dynamic-symbol kernels (AffineQmv/QmmT/Synth*) keep the
+//! Dynamic-symbol kernels (PackedQmv/QmmT/Synth*) keep the
 //! `&'static str` pattern for now — their symbol is composed at
 //! lowering time and doesn't fit a `const &'static str` field. Phase
 //! 6 (const generics) lifts that restriction.
 //!
 //! Kernels not yet typed:
-//!   - AffineQmv{Quad,Fast,_} (symbol depends on dtype × bucket × group_size)
-//!   - AffineQmmT / Nax / SplitK (same)
+//!   - PackedQmv{Quad,Fast,_} (symbol depends on dtype × bucket × group_size)
+//!   - PackedQmmT / Nax / SplitK (same)
 //!   - SplitKReduceSum (dtype-only — could be typed; left for follow-up)
-//!   - AffineEmbed (same)
+//!   - PackedEmbed (same)
 //!   - SiluMul (same)
 //!   - Embed (same — static after dtype pick; left for follow-up)
 //!   - RmsNorm / FusedAddRmsNorm (depends on scale dtype)
