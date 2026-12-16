@@ -31,8 +31,11 @@ pub enum BundleKind {
 /// One tensor of a bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BundleRole {
-    /// The router's projection, at `gate`.
+    /// The router's projection, a linear at `gate`.
     Router,
+    /// A corrected router's projection: a bare parameter at `gate` (DeepSeek-V3's `MoEGate`, no
+    /// linear), which an exporter's default storage does not reach.
+    CorrectedRouter,
     /// gpt-oss's router's projection, at `router`.
     GptOssRouter,
     /// gpt-oss's router's bias.
@@ -67,7 +70,7 @@ impl BundleRole {
     /// Its name: a typed carrier's field is `<bundle>_<name>`.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Router | Self::GptOssRouter => "router",
+            Self::Router | Self::CorrectedRouter | Self::GptOssRouter => "router",
             Self::RouterBias => "router_bias",
             Self::Correction => "correction",
             Self::Gate => "gate",
@@ -97,29 +100,30 @@ impl BundleRole {
     pub const fn layout(self, naming: Option<ExpertNaming>) -> Option<Layout> {
         Some(match self {
             Self::Router => Layout::Linear("gate"),
+            Self::CorrectedRouter => Layout::Param("gate"),
             Self::GptOssRouter => Layout::Linear("router"),
-            Self::RouterBias => Layout::Tensor("router.bias"),
-            Self::Correction => Layout::Tensor("gate.e_score_correction_bias"),
+            Self::RouterBias => Layout::Tensor("router.bias", TensorRead::F32),
+            Self::Correction => Layout::Tensor("gate.e_score_correction_bias", TensorRead::F32),
             Self::Gate | Self::Up | Self::Down => match naming {
                 Some(naming) => Layout::ExpertProj(naming, self),
                 None => return None,
             },
-            Self::GateBias => Layout::Tensor("experts.gate_proj.bias"),
-            Self::UpBias => Layout::Tensor("experts.up_proj.bias"),
-            Self::DownBias => Layout::Tensor("experts.down_proj.bias"),
+            Self::GateBias => Layout::Tensor("experts.gate_proj.bias", TensorRead::Act),
+            Self::UpBias => Layout::Tensor("experts.up_proj.bias", TensorRead::Act),
+            Self::DownBias => Layout::Tensor("experts.down_proj.bias", TensorRead::Act),
             Self::SharedGate => Layout::Linear("shared_expert.gate_proj"),
             Self::SharedUp => Layout::Linear("shared_expert.up_proj"),
             Self::SharedDown => Layout::Linear("shared_expert.down_proj"),
             Self::SharedScale => Layout::Linear("shared_expert_gate"),
             Self::Proj => Layout::Linear("proj"),
-            Self::Scale => Layout::Tensor("scale"),
-            Self::PerExpertScale => Layout::Tensor("per_expert_scale"),
+            Self::Scale => Layout::Tensor("scale", TensorRead::AsStored),
+            Self::PerExpertScale => Layout::Tensor("per_expert_scale", TensorRead::AsStored),
             Self::Conv => Layout::Conv("conv1d"),
-            Self::ConvBias => Layout::Tensor("conv1d.bias"),
-            Self::ALog => Layout::Tensor("A_log"),
-            Self::D => Layout::Tensor("D"),
-            Self::DtBias => Layout::Tensor("dt_bias"),
-            Self::Norm => Layout::Tensor("norm.weight"),
+            Self::ConvBias => Layout::Tensor("conv1d.bias", TensorRead::AsStored),
+            Self::ALog => Layout::Tensor("A_log", TensorRead::AsStored),
+            Self::D => Layout::Tensor("D", TensorRead::AsStored),
+            Self::DtBias => Layout::Tensor("dt_bias", TensorRead::AsStored),
+            Self::Norm => Layout::Tensor("norm.weight", TensorRead::AsStored),
         })
     }
 
@@ -127,7 +131,9 @@ impl BundleRole {
     /// bank's naming's, [`ExpertNaming::proj`]) has one.
     pub const fn leaf(self) -> Option<&'static str> {
         match self.layout(None) {
-            Some(Layout::Tensor(l) | Layout::Linear(l) | Layout::Conv(l)) => Some(l),
+            Some(Layout::Tensor(l, _) | Layout::Linear(l) | Layout::Param(l) | Layout::Conv(l)) => {
+                Some(l)
+            }
             Some(Layout::ExpertProj(..)) | None => None,
         }
     }
@@ -145,9 +151,13 @@ pub const fn const_leaf(role: BundleRole) -> &'static str {
 /// The infix each expert's own copy of a projection sits under: `{prefix}.experts.{e}.{proj}`.
 pub const PER_EXPERT_INFIX: &str = "experts";
 
-/// The leaf of a shared expert's gate and up projections fused into one (`[2·I, in]`), which a
-/// checkpoint may hold in place of [`BundleRole::SharedGate`] and [`BundleRole::SharedUp`].
-pub const SHARED_GATE_UP_FUSED: &str = "shared_expert.gate_up_proj";
+/// Where Gemma 4's experts sit: `(mlx_lm's, every other checkpoint's)`. mlx_lm re-homes the bank
+/// at `experts.switch_glu`, pre-stacked; HF's and llm-compressor's keep it at `experts`.
+pub const SWITCH_GLU_HOME: (&str, &str) = ("experts.switch_glu", "experts");
+
+/// The leaves of Gemma 4's HF checkpoint's fused experts: the gate's rows then the up's per
+/// expert, and the down's.
+pub const SWITCH_GLU_FUSED_LEAVES: (&str, &str) = ("gate_up_proj", "down_proj");
 
 impl BundleKind {
     /// Its roles, in its constructor's argument order.
@@ -155,7 +165,7 @@ impl BundleKind {
         use BundleRole::*;
         match self {
             Self::RoutedExperts => &[Router, Gate, Up, Down],
-            Self::CorrectedExperts => &[Router, Correction, Gate, Up, Down],
+            Self::CorrectedExperts => &[CorrectedRouter, Correction, Gate, Up, Down],
             Self::GatedSharedExperts => &[
                 Router,
                 Gate,
@@ -166,7 +176,7 @@ impl BundleKind {
                 SharedDown,
                 SharedScale,
             ],
-            Self::UngatedExperts => &[Router, Correction, Up, Down],
+            Self::UngatedExperts => &[CorrectedRouter, Correction, Up, Down],
             Self::BiasedExperts => &[
                 GptOssRouter,
                 RouterBias,
@@ -188,7 +198,8 @@ impl BundleKind {
 /// How an expert bank's projections are named in its checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExpertNaming {
-    /// Mixtral's pre-Llama-2 `w1` (gate), `w3` (up), `w2` (down).
+    /// Mixtral's: each expert's own file keeps the pre-Llama-2 `w1` (gate), `w3` (up), `w2`
+    /// (down); mlx_lm's `SwitchGLU` stacks them as `gate_proj` / `up_proj` / `down_proj`.
     Mixtral,
     /// `gate_proj`, `up_proj`, `down_proj` (Qwen-MoE, GLM-4, every other HF MoE).
     Qwen,
@@ -203,13 +214,10 @@ pub enum ExpertNaming {
 }
 
 impl ExpertNaming {
-    /// The leaf of the projection `role` (`Gate`, `Up` or `Down`); `None` for a role the bank does
-    /// not hold (an un-gated bank's gate) or one that is no projection.
+    /// The leaf of the projection `role` (`Gate`, `Up` or `Down`) in its pre-stacked bank; `None`
+    /// for a role the bank does not hold (an un-gated bank's gate) or one that is no projection.
     pub const fn proj(self, role: BundleRole) -> Option<&'static str> {
         match (self, role) {
-            (Self::Mixtral, BundleRole::Gate) => Some("w1"),
-            (Self::Mixtral, BundleRole::Up) => Some("w3"),
-            (Self::Mixtral, BundleRole::Down) => Some("w2"),
             (Self::Ungated, BundleRole::Up) => Some("fc1"),
             (Self::Ungated, BundleRole::Down) => Some("fc2"),
             (Self::Ungated, _) => None,
@@ -221,10 +229,14 @@ impl ExpertNaming {
     }
 
     /// The leaf each expert's own copy of the projection `role` takes (`{prefix}.experts.{e}.<leaf>`):
-    /// [`Self::proj`]'s, but an un-gated bank's, whose per-expert files keep the HF `up_proj` /
-    /// `down_proj` where its pre-stacked ones are mlx's `fc1` / `fc2`.
+    /// [`Self::proj`]'s, but where the per-expert files keep the checkpoint's own names and mlx
+    /// renamed them when stacking — Mixtral's `w1` / `w3` / `w2`, an un-gated bank's HF `up_proj` /
+    /// `down_proj` (mlx's `fc1` / `fc2`).
     pub const fn per_expert(self, role: BundleRole) -> Option<&'static str> {
         match (self, role) {
+            (Self::Mixtral, BundleRole::Gate) => Some("w1"),
+            (Self::Mixtral, BundleRole::Up) => Some("w3"),
+            (Self::Mixtral, BundleRole::Down) => Some("w2"),
             (Self::Ungated, BundleRole::Up) => Some("up_proj"),
             (Self::Ungated, BundleRole::Down) => Some("down_proj"),
             _ => self.proj(role),
@@ -239,16 +251,65 @@ impl ExpertNaming {
             Self::Mixtral | Self::Qwen | Self::Ungated => Some("switch_mlp"),
         }
     }
+
+    /// The stem each expert's own copy of a projection sits under (`{stem}.{e}.<leaf>`), from the
+    /// bundle's prefix: Gemma 4's experts are its prefix's parent (`…experts`, which mlx_lm
+    /// re-homes at `…experts.switch_glu`), every other bank's its prefix's
+    /// [`PER_EXPERT_INFIX`] child. `None` for a prefix not of its naming.
+    pub fn expert_stem(self, prefix: &str) -> Option<String> {
+        match self {
+            Self::SwitchGlu => {
+                let (mlx, home) = SWITCH_GLU_HOME;
+                let parent = prefix.strip_suffix(mlx)?;
+                Some(format!("{parent}{home}"))
+            }
+            _ => Some(format!("{prefix}.{PER_EXPERT_INFIX}")),
+        }
+    }
+
+    /// How a dense checkpoint fuses the bank's projections, under [`Self::expert_stem`]: each
+    /// tensor's leaf and the projections whose rows it holds, per expert, in order (Gemma 4's HF
+    /// `gate_up_proj` `[E, 2·I, H]` and `down_proj`). Empty where a dense checkpoint holds each
+    /// expert's own.
+    pub const fn fused(self) -> &'static [(&'static str, &'static [BundleRole])] {
+        match self {
+            Self::SwitchGlu => &[
+                (
+                    SWITCH_GLU_FUSED_LEAVES.0,
+                    &[BundleRole::Gate, BundleRole::Up],
+                ),
+                (SWITCH_GLU_FUSED_LEAVES.1, &[BundleRole::Down]),
+            ],
+            Self::Mixtral | Self::Qwen | Self::Ungated | Self::GptOss => &[],
+        }
+    }
+}
+
+/// The number a tensor role is read as: what its op does with it decides, never its checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TensorRead {
+    /// As its checkpoint stores it (a gain, a scale).
+    AsStored,
+    /// At the model's activation dtype, the checkpoint's floats cast to it: a bias its op adds to
+    /// activations.
+    Act,
+    /// As f32, the checkpoint's floats widened: a bias routing adds to its scores, which it
+    /// computes in f32.
+    F32,
 }
 
 /// Where a bundle role sits under its bundle's prefix, and how it is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
-    /// One tensor, `{prefix}.{leaf}`, read as stored.
-    Tensor(&'static str),
+    /// One tensor, `{prefix}.{leaf}`, read as [`TensorRead`] states.
+    Tensor(&'static str, TensorRead),
     /// A linear at `{prefix}.{leaf}`: dense `.weight` `[out, in]`, or MLX-affine (`.weight`
     /// packed, with `.scales` / `.biases` `[out, in / group]`); read `[in, out]`.
     Linear(&'static str),
+    /// A matrix held as a bare parameter at `{prefix}.{leaf}`, stored as a [`Self::Linear`] is:
+    /// no linear, so an exporter's default storage (which quantizes linears) does not reach it,
+    /// only a storage its checkpoint names it at; read `[in, out]`.
+    Param(&'static str),
     /// A depthwise conv `{prefix}.{leaf}.weight`, stored `[C, 1, K]` (or mlx's `[C, K, 1]`, the
     /// same bytes); read `[C, K]`.
     Conv(&'static str),

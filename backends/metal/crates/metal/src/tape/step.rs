@@ -12,7 +12,7 @@ pub use super::ids::{
     LayerId, LayerStride, LoopIters, NDim, NumExperts, QmvBatchLimit, RowsDivisor, RowsPerToken,
     SourceIx, TopK,
 };
-pub use scratchy_ir::{BiasStorage, KvOffset, KvOffsets};
+pub use scratchy_ir::{KvOffset, KvOffsets};
 use scratchy_subtile::handoff::WeightKind;
 /// A KV writer's geometry class on hybrid sliding/global arches is its layer's [`AttnMask`]
 /// (`Causal` takes the `GLOBAL_*` consts, `SlidingWindow` the base ones; on uniform arches the two
@@ -242,8 +242,8 @@ pub enum MetalStep {
     Gemm(Slot, Slot, LayerId, NDim, KDim),
     /// MLX-affine GEMM.
     AffineQmm(AffineMatmul),
-    /// `(in, out, layer, n, storage)`: row-broadcast projection bias.
-    MetalBiasAdd(Slot, Slot, LayerId, NDim, BiasStorage),
+    /// `(in, out, layer, n)`: row-broadcast projection bias, its linear's `Bias` role.
+    MetalBiasAdd(Slot, Slot, LayerId, NDim),
     /// `(in, out, layer)`: dense fused gate/up GEMM + `silu(gate) * up`.
     FusedGateUpSiluMul(Slot, Slot, LayerId),
     /// `(in, out, layer)`: dense fused gate/up GEMM + `gelu(gate) * up`.
@@ -612,7 +612,8 @@ pub struct AffineMatmul {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QmvEnds {
     pub norm: Option<RowNorm>,
-    pub bias: Option<BiasStorage>,
+    /// Adds its linear's `Bias` role.
+    pub bias: bool,
     pub scale: Option<Scale>,
     pub residual: bool,
 }

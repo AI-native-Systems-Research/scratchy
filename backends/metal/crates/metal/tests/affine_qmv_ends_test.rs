@@ -33,9 +33,7 @@ use scratchy_target_metal::tape::quantized::{
     DequantDtype, QmvKernel, ScaleDtype, gated_tile_rows, pick_qmv_kernel, qmv_dispatch_shape,
     qmv_kernel_static_name,
 };
-use scratchy_target_metal::tape::step::{
-    BiasStorage, Eps, GainOffset, GatedAct, QmvEnds, RowNorm, Scale,
-};
+use scratchy_target_metal::tape::step::{Eps, GainOffset, GatedAct, QmvEnds, RowNorm, Scale};
 
 type Device = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn MTLDevice>>;
 type Buffer = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn MTLBuffer>>;
@@ -217,7 +215,7 @@ fn normed(c: &Case) -> QmvEnds {
 /// The epilogue: the bias, and with `all` the scale and the residual add too.
 fn ending(all: bool) -> QmvEnds {
     QmvEnds {
-        bias: Some(BiasStorage::Affine),
+        bias: true,
         scale: all.then_some(Scale(SCALE)),
         residual: all,
         ..QmvEnds::default()
@@ -847,7 +845,7 @@ fn a_b3_normed_residual_matvec_matches_the_reference_at_glm_o_proj_shape() {
     .into();
     v.extend(Vec::<ConstantValue>::from(normed(&c)));
     v.extend(Vec::<ConstantValue>::from(QmvEnds {
-        bias: Some(BiasStorage::Affine),
+        bias: true,
         scale: None,
         residual: true,
         ..QmvEnds::default()

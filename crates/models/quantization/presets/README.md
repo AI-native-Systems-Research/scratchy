@@ -6,7 +6,10 @@ dynamic activation scales):
 
 - `scheme` — what the compiler reads: the storage every quantized weight
   takes (`default`), named from [`../schemes.json`](../schemes.json) at the
-  parameters it declares, and optionally:
+  parameters it declares; how its exporter lays out a MoE's experts
+  (`experts`: `stacked`, each projection's experts one `[E, N, K]` tensor as
+  mlx_lm writes them, or `per_expert`, each expert's own tensor as
+  llm-compressor writes them); and optionally:
   - `embedding: true` — the embedding table is quantized too;
   - `overrides` — a storage per dotted-path suffix
     (`{"mlp.gate_proj": {"bits": 8}}`);
@@ -27,7 +30,9 @@ dynamic activation scales):
 `[N, K]`), and the `act` quant of the activation it multiplies (its scale
 computed, or stored at a `suffix`). An element is a number format
 (`e<E>m<M>` / `ue<E>m<M>` floats, `u<N>` / `i<N>` integers) or `checkpoint`,
-the dtype the checkpoint stores; a block side is a count or an axis name
+the dtype the checkpoint stores (or, for codes, `act`: the activation's, a
+dense weight's — the `dense` storage, which a weight no scheme quantizes is
+held at); a block side is a count or an axis name
 (`M`, `N`, `K`). `{param}` substitutes a parameter.
 
 Per-arch `<arch>/quantizations.json` lists the presets the arch's configs

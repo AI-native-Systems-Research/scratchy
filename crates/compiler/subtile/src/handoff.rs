@@ -16,6 +16,7 @@
 //! `(WeightKind, String)` and the macro crate mints the `Ident`.
 
 use crate::lower::LoweringInput;
+use scratchy_tensors::bundle_roles::{SWITCH_GLU_FUSED_LEAVES, SWITCH_GLU_HOME};
 use std::collections::BTreeMap;
 
 pub use scratchy_tensors::compiler_ids::{UnrollIndex, WeightId};
@@ -64,9 +65,9 @@ pub const BUNDLE_TENSOR_LEAVES: &[(BundleTensor, &str)] = &[
     (BundleTensor::RouterGate, "proj.weight"),
     (BundleTensor::RouterScale, "scale"),
     (BundleTensor::RouterPerExpertScale, "per_expert_scale"),
-    (BundleTensor::ExpertGateW, "gate_up_proj"),
-    (BundleTensor::ExpertUpW, "gate_up_proj"),
-    (BundleTensor::ExpertDownW, "down_proj"),
+    (BundleTensor::ExpertGateW, SWITCH_GLU_FUSED_LEAVES.0),
+    (BundleTensor::ExpertUpW, SWITCH_GLU_FUSED_LEAVES.0),
+    (BundleTensor::ExpertDownW, SWITCH_GLU_FUSED_LEAVES.1),
 ];
 
 /// Each expert tensor's leaf in a checkpoint that stores every expert apart (the compressed-tensors
@@ -87,7 +88,7 @@ pub const PER_EXPERT_TENSOR_LEAVES: &[(BundleTensor, &str)] = &[
 /// checkpoint keeps the experts at `experts`. Read only by the bundle-tensor names of the
 /// target-emitter handoff ([`TargetModelInput::bundle_tensor_names`]), never by a weight's own
 /// prefix, which every target's loader reads as it is.
-pub const BUNDLE_PREFIX_REWRITES: &[(&str, &str)] = &[("experts.switch_glu", "experts")];
+pub const BUNDLE_PREFIX_REWRITES: &[(&str, &str)] = &[SWITCH_GLU_HOME];
 
 impl BundleTensor {
     /// The tensor's registry name — for dumps and the manifest, so no consumer keeps a
@@ -121,31 +122,32 @@ impl BundleTensor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WeightKind {
     RmsNorm,
+    /// An embedding table, at its weight's storage (dense, or its scheme's codes and their
+    /// roles).
     Embedding,
-    /// A dense linear.
+    /// A linear, at its weight's storage: the gemm that reads it carries the scheme
+    /// ([`crate::lower::GemmWeight`]).
     Linear,
-    /// An MLX-affine packed linear: its codes, scales and offsets.
-    AffineLinear,
     LayerNorm,
-    Fp8,
-    DeepSeekMoe,
-    DeepSeekMoeFp8,
+    /// A Mixtral-style routed MoE bundle (`RouterBundle::Fused`): its roles at their storages,
+    /// the struct `#[forward]` generates (`__stored`).
     FusedMoe,
+    /// A Qwen-style routed MoE bundle (`RouterBundle::SharedFused`), generated as
+    /// [`Self::FusedMoe`]'s is.
     SharedFusedMoe,
-    /// Gemma-4 router bundle (`RouterBundle::Gemma`): a `&GemmaRouterLayer`.
+    /// Gemma-4 router bundle (`RouterBundle::Gemma`): its projection, read dense, and its scales,
+    /// the struct `#[forward]` generates (`__stored`).
     GemmaRouter,
-    /// Gemma-4 SwitchGLU experts bundle (`ExpertBundle::SwitchGlu`): a `&SwitchGluExpertsLayer`.
+    /// Gemma-4 SwitchGLU experts bundle (`ExpertBundle::SwitchGlu`): its banks at their storage,
+    /// the struct `#[forward]` generates (`__stored`).
     GemmaSwitchGlu,
-    /// gpt-oss's whole MoE bundle (`RouterBundle::GptOss` /
-    /// `ExpertBundle::GptOss`): the biased router, the SwiGLU-OAI
-    /// expert stacks and their per-expert linear biases under one
-    /// `mlp[layer]` base: a `&GptOssMoELayer`.
+    /// gpt-oss's whole MoE bundle (`RouterBundle::GptOss` / `ExpertBundle::GptOss`): the biased
+    /// router, the SwiGLU-OAI expert banks and their per-expert linear biases under one
+    /// `mlp[layer]` base, generated as [`Self::FusedMoe`]'s is.
     GptOssMoe,
     /// Gated-DeltaNet per-layer weight bundle.
     GatedDeltaNet,
     CosSin,
-    /// MLX-affine quantized embedding.
-    AffineQuantEmbedding,
     /// Per-layer attention-sink logits (`[num_attention_heads]`,
     /// dense, never quantized — gpt-oss). An extra softmax column
     /// added unscaled after qk·sm_scale; the sink column is dropped
@@ -577,7 +579,8 @@ pub struct Expansion {
 }
 
 impl WeightKind {
-    /// The Rust type an accessor of this kind resolves to.
+    /// The Rust type an accessor of this kind resolves to; `None` for a kind whose type is
+    /// generated per model from its weight's storage.
     ///
     /// ⭐ ONE SOURCE OF TRUTH. The macro crate parses tokens from this to type each weight a target's source resolver
     /// returns; a target's compiler compares accessor GROUP SIGNATURES against it.
@@ -585,31 +588,30 @@ impl WeightKind {
     /// side and a different one on the other, with nothing to catch it.
     ///
     /// Exhaustive by construction: adding a variant without a row here is a build error.
-    pub const fn rust_type_name(&self) -> &'static str {
-        match self {
+    pub const fn rust_type_name(&self) -> Option<&'static str> {
+        Some(match self {
             Self::RmsNorm => "&crate::__gpu::layers::RmsNorm",
-            Self::Embedding => "&crate::__gpu::layers::Embedding",
-            Self::Linear => "&crate::__gpu::layers::Linear",
-            Self::AffineLinear => "&crate::__gpu::layers::AffineQuantLinear",
+            // A linear's or an embedding table's type is the struct its storage generates
+            // (`__stored`), a bundle's the struct of its roles at theirs.
+            Self::Linear
+            | Self::Embedding
+            | Self::GemmaSwitchGlu
+            | Self::GemmaRouter
+            | Self::FusedMoe
+            | Self::SharedFusedMoe
+            | Self::GptOssMoe => {
+                return None;
+            }
             Self::LayerNorm => "&crate::__gpu::layers::LayerNorm",
-            Self::Fp8 => "&crate::__gpu::layers::Fp8AnyLinear",
-            Self::DeepSeekMoe => "&crate::__gpu::layers_moe::DeepSeekV2MoELayer",
-            Self::DeepSeekMoeFp8 => "&crate::__gpu::layers_moe::DeepSeekV2Fp8BlockMoELayer",
             Self::GatedDeltaNet => "&crate::__gpu::layers::GatedDeltaNetLayer",
-            Self::FusedMoe => "&crate::__gpu::layers_moe::FusedMoELayer",
-            Self::SharedFusedMoe => "&crate::__gpu::layers_moe::SharedFusedMoELayer",
-            Self::GemmaRouter => "&crate::__gpu::layers_moe::GemmaRouterLayer",
-            Self::GemmaSwitchGlu => "&crate::__gpu::layers_moe::SwitchGluExpertsLayer",
-            Self::GptOssMoe => "&crate::__gpu::layers_moe::GptOssMoELayer",
             // NOTE: no leading `&` — this one is passed by value.
             Self::CosSin => "crate::__gpu::tensor::GpuTensor",
-            Self::AffineQuantEmbedding => "&crate::__gpu::layers::AffineQuantEmbedding",
             // NOTE: no leading `&` — a per-layer plain dense
             // `[num_heads]` GpuTensor, taken verbatim at load.
             Self::AttnSinks => "crate::__gpu::tensor::GpuTensor",
             // NOTE: no leading `&` — a plain dense GpuTensor, taken verbatim at load.
             Self::Tensor => "crate::__gpu::tensor::GpuTensor",
-        }
+        })
     }
 }
 

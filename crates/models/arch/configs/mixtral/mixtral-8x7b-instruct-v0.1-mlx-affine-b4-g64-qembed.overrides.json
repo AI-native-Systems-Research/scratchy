@@ -1,0 +1,6 @@
+{
+  "_comment": "Per-(stem, preset) drift: `mlx-community/Mixtral-8x7B-Instruct-v0.1-4bit` predates mlx_lm's SwitchGLU stacking \u2014 it holds each expert's own projections, `block_sparse_moe.experts.<e>.w{1,2,3}`, where the preset declares mlx_lm's pre-stacked `switch_mlp` banks. The loader stacks them at load.",
+  "scheme": {
+    "experts": "per_expert"
+  }
+}

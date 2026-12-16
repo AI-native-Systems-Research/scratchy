@@ -18,8 +18,8 @@
 pub mod info;
 pub use info::{BackboneDumpRegistration, BucketDump, VariantDump};
 
-pub use scratchy_ir::{BiasStorage, KvOffset, KvOffsets, RowsExtern};
 pub use scratchy_ir::{CanonicalParams, KvCacheScales, KvCodec, model_facts};
+pub use scratchy_ir::{KvOffset, KvOffsets, RowsExtern};
 // A compiled model's per-layer KV geometry (`ScratchyWeights::kv_layer_geometry`), as the macro
 // path `::scratchy_forward_compiler::LayerKvGeometry` names it.
 pub use scratchy_core_config::LayerKvGeometry;
@@ -35,7 +35,7 @@ pub use scratchy_core_config::LayerKvGeometry;
 /// of five (the post-expansion `format!` →
 /// `::alloc::__export::must_use({ ::alloc::fmt::format(...) })`
 /// pipeline). Returns a `String` because
-/// `Linear::load_dense`/`RmsNorm::load`/etc. take `&str` and the
+/// the loads (`RmsNorm::load`, the stored takes) take `&str` and the
 /// binding outlives the `&str` borrow.
 #[inline]
 pub fn layer_weight_path(layer: u32, suffix: &str) -> String {

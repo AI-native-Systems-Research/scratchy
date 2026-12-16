@@ -985,8 +985,7 @@ pub enum Binding {
     /// topk_scores (`[M, top_k]` act), gate_up_out (`[M, top_k,
     /// intermediate]` act), down_out (`[M, top_k, hidden]` act),
     /// plus optional shared_expert scratch (gate_up / act / out /
-    /// gate_logit) when the variant is SharedFusedMoe with
-    /// `shared_expert_intermediate_size > 0`. Layout is computed at
+    /// gate_logit) when the block holds a shared expert. Layout is computed at
     /// lowering time and stamped into the byte_offset field; the
     /// worker only sees opaque offsets.
     MoeScratch { binding_index: u8, byte_offset: u32 },
@@ -996,15 +995,12 @@ pub enum Binding {
 /// hands back and [`SourceRef::tensor`] picks a [`WeightTensor`] out of.
 #[derive(Clone, Copy)]
 pub enum SourceRef<'w> {
-    Embedding(&'w scratchy_layers::Embedding),
-    /// MLX-affine int4 quantized embedding.
-    AffineQuantEmbedding(&'w scratchy_quantizations::AffineQuantEmbedding),
     RmsNorm(&'w scratchy_layers::RmsNorm),
     /// Torch-style LayerNorm with bias (vision towers).
     LayerNorm(&'w scratchy_layers::LayerNorm),
-    Linear(&'w scratchy_layers::Linear),
-    /// An MLX-affine packed linear.
-    AffineLinear(&'w scratchy_quantizations::AffineQuantLinear),
+    /// A linear or an embedding table, held at its storage (dense, or quantized): its tensors
+    /// by role.
+    Stored(&'w dyn scratchy_tensors::stored::Stored),
     /// A RoPE table's packed cos/sin cache (layer-independent).
     CosSin(scratchy_tensors::tensor::GpuTensor),
     /// gpt-oss attention sinks: the per-layer `[num_attention_heads]`
@@ -1014,55 +1010,25 @@ pub enum SourceRef<'w> {
     /// A bare tensor read verbatim (a DFlash2 drafter's convolution base kernel, selector
     /// codebook), read through [`WeightTensor::Weight`] like [`Self::CosSin`].
     Tensor(scratchy_tensors::tensor::GpuTensor),
-    /// Mixtral-style MoE: dense router + packed per-expert slabs.
-    FusedMoe(&'w scratchy_layers::layers_moe::FusedMoELayer),
-    /// Qwen-style MoE with an optional shared expert.
-    SharedFusedMoe(&'w scratchy_layers::layers_moe::SharedFusedMoELayer),
-    /// Gemma-4 router (dense gate, per-expert scale, norm gain).
-    GemmaRouter(&'w scratchy_layers::layers_moe::GemmaRouterLayer),
-    /// Gemma-4 SwitchGLU experts (router-less).
-    GemmaSwitchGlu(&'w scratchy_layers::layers_moe::SwitchGluExpertsLayer),
-    /// gpt-oss MoE (biased router + SwiGLU-OAI experts with per-expert
-    /// linear biases).
-    GptOssMoe(&'w scratchy_layers::layers_moe::GptOssMoELayer),
+    /// A bundle each of whose roles is held at its storage: each role's tensors by stored role.
+    Bundle(&'w dyn scratchy_tensors::stored::Bundle),
     /// Qwen3.5 Gated-DeltaNet / Nemotron-H Mamba-2 per-layer weights.
     GatedDeltaNet(&'w scratchy_layers::GatedDeltaNetLayer),
 }
 
-/// The `which` tensors of a `kind` family that are MLX-affine packed codes — what a kernel
-/// reads as written or offset-8 ([`crate::tape::kernel_constants::AffineCodes`]). The one
-/// statement of which tensors of a family carry codes: [`SourceRef::is_affine_codes`] routes
-/// every arm through it.
-pub fn codes_tensor(kind: &scratchy_subtile::handoff::WeightKind, which: WeightTensor) -> bool {
-    use WeightTensor as T;
-    use scratchy_subtile::handoff::WeightKind as K;
-    match kind {
-        K::AffineLinear | K::AffineQuantEmbedding => which == T::Weight,
-        K::FusedMoe | K::SharedFusedMoe | K::GemmaSwitchGlu | K::GptOssMoe => matches!(
-            which,
-            T::MoeExpertGateW
-                | T::MoeExpertUpW
-                | T::MoeExpertDownW
-                | T::MoeSharedGateUpW
-                | T::MoeSharedDownW
-        ),
-        _ => false,
-    }
-}
-
 impl SourceRef<'_> {
     /// Whether the `which` tensor of this bundle is MLX-affine packed codes — what a kernel reads
-    /// as written or offset-8 ([`crate::tape::kernel_constants::AffineCodes`]); which tensors are
-    /// codes is [`codes_tensor`]'s one statement.
+    /// as written or offset-8 ([`crate::tape::kernel_constants::AffineCodes`]): a stored weight's
+    /// or bundle role's codes, as its storage states them
+    /// ([`scratchy_tensors::stored::Stored::packed_codes`]).
     pub fn is_affine_codes(self, which: WeightTensor) -> bool {
-        use scratchy_subtile::handoff::WeightKind as K;
         match self {
-            Self::AffineLinear(_) => codes_tensor(&K::AffineLinear, which),
-            Self::AffineQuantEmbedding(_) => codes_tensor(&K::AffineQuantEmbedding, which),
-            Self::FusedMoe(_) => codes_tensor(&K::FusedMoe, which),
-            Self::SharedFusedMoe(_) => codes_tensor(&K::SharedFusedMoe, which),
-            Self::GemmaSwitchGlu(_) => codes_tensor(&K::GemmaSwitchGlu, which),
-            Self::GptOssMoe(_) => codes_tensor(&K::GptOssMoe, which),
+            Self::Stored(s) => which == WeightTensor::Weight && s.packed_codes(),
+            Self::Bundle(b) => matches!(
+                bundle_role(b, which),
+                Some((at, scratchy_tensors::stored::Role::Codes))
+                    if b.role(at).is_some_and(|w| w.packed_codes())
+            ),
             _ => false,
         }
     }
@@ -1071,86 +1037,81 @@ impl SourceRef<'_> {
     /// of another kind, an absent optional bias or shared expert, a Dense MoE on metal).
     pub fn tensor(self, which: WeightTensor) -> Option<scratchy_tensors::tensor::GpuTensor> {
         use WeightTensor as T;
-        use scratchy_layers::layers_moe::{FusedMoELayer as F, SharedFusedMoELayer as Sh};
-        let routed = |r: &scratchy_layers::layers_moe::AffineFusedMoELayer| match which {
-            T::MoeRouterGate => Some(r.router_gate),
-            T::MoeExpertGateW => r.expert_gate_w,
-            T::MoeExpertGateS => r.expert_gate_scales,
-            T::MoeExpertGateB => r.expert_gate_biases,
-            T::MoeExpertUpW => Some(r.expert_up_w),
-            T::MoeExpertUpS => Some(r.expert_up_scales),
-            T::MoeExpertUpB => Some(r.expert_up_biases),
-            T::MoeExpertDownW => Some(r.expert_down_w),
-            T::MoeExpertDownS => Some(r.expert_down_scales),
-            T::MoeExpertDownB => Some(r.expert_down_biases),
-            _ => None,
-        };
+        use scratchy_tensors::stored::Role;
         match (self, which) {
-            (Self::Embedding(e), T::Weight) => Some(e.weight),
-            (Self::AffineQuantEmbedding(e), T::Weight) => Some(e.weight),
-            (Self::AffineQuantEmbedding(e), T::AffineScales) => Some(e.scales),
-            (Self::AffineQuantEmbedding(e), T::AffineBiases) => Some(e.affine_biases),
             (Self::RmsNorm(n), T::Weight) => Some(n.weight),
             (Self::LayerNorm(n), T::Weight) => Some(n.weight),
             (Self::LayerNorm(n), T::Bias) => n.bias,
             (Self::CosSin(t), T::Weight) => Some(t),
             (Self::AttnSinks(t), T::Weight) => Some(t),
             (Self::Tensor(t), T::Weight) => Some(t),
-            (Self::Linear(l), T::Weight) => Some(l.weight),
-            (Self::Linear(l), T::Bias) => l.bias,
-            (Self::AffineLinear(l), T::Weight) => Some(l.weight),
-            (Self::AffineLinear(l), T::AffineScales) => Some(l.scales),
-            (Self::AffineLinear(l), T::AffineBiases) => Some(l.affine_biases),
-            (Self::AffineLinear(l), T::AffineLinearBias) => l.linear_bias,
+            (Self::Stored(s), T::Weight) => s.tensor(Role::Codes),
+            (Self::Stored(s), T::Scale) => s.tensor(Role::Scale),
+            (Self::Stored(s), T::Offset) => s.tensor(Role::Offset),
+            (Self::Stored(s), T::Bias) => s.tensor(Role::Bias),
             (Self::GatedDeltaNet(g), T::GdnConv1d) => Some(g.conv1d),
             (Self::GatedDeltaNet(g), T::GdnALog) => Some(g.a_log),
             (Self::GatedDeltaNet(g), T::GdnDtBias) => Some(g.dt_bias),
             (Self::GatedDeltaNet(g), T::GdnNorm) => Some(g.norm),
             (Self::GatedDeltaNet(g), T::GdnConvBias) => g.conv_bias,
             (Self::GatedDeltaNet(g), T::GdnSkip) => g.d,
-            (Self::GemmaRouter(r), T::GemmaRouterGate) => Some(r.gate),
-            (Self::GemmaRouter(r), T::GemmaPerExpertScale) => Some(r.per_expert_scale),
-            (Self::GemmaRouter(r), T::GemmaRouterScale) => Some(r.scale),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertGateW) => Some(e.expert_gate_w),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertGateS) => Some(e.expert_gate_scales),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertGateB) => Some(e.expert_gate_biases),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertUpW) => Some(e.expert_up_w),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertUpS) => Some(e.expert_up_scales),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertUpB) => Some(e.expert_up_biases),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertDownW) => Some(e.expert_down_w),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertDownS) => Some(e.expert_down_scales),
-            (Self::GemmaSwitchGlu(e), T::MoeExpertDownB) => Some(e.expert_down_biases),
-            (Self::FusedMoe(F::Affine(a)), _) => routed(a),
-            (Self::GptOssMoe(g), _) => match which {
-                T::MoeRouterGate => Some(g.router_gate),
-                T::MoeRouterBias => Some(g.router_bias),
-                T::MoeExpertGateW => Some(g.expert_gate_w),
-                T::MoeExpertGateS => Some(g.expert_gate_scales),
-                T::MoeExpertGateB => g.expert_gate_biases,
-                T::MoeExpertUpW => Some(g.expert_up_w),
-                T::MoeExpertUpS => Some(g.expert_up_scales),
-                T::MoeExpertUpB => g.expert_up_biases,
-                T::MoeExpertDownW => Some(g.expert_down_w),
-                T::MoeExpertDownS => Some(g.expert_down_scales),
-                T::MoeExpertDownB => g.expert_down_biases,
-                T::MoeExpertGateUpLinearBias => Some(g.gate_up_linear_bias),
-                T::MoeExpertDownLinearBias => Some(g.down_linear_bias),
-                _ => None,
-            },
-            (Self::SharedFusedMoe(Sh::Affine(s)), _) => match which {
-                T::MoeSharedGateUpW => s.shared_gate_up_w,
-                T::MoeSharedGateUpS => s.shared_gate_up_scales,
-                T::MoeSharedGateUpB => s.shared_gate_up_biases,
-                T::MoeSharedDownW => s.shared_down_w,
-                T::MoeSharedDownS => s.shared_down_scales,
-                T::MoeSharedDownB => s.shared_down_biases,
-                T::MoeSharedExpertGate => s.shared_expert_gate,
-                T::MoeRouterBias => s.e_score_correction_bias,
-                _ => routed(&s.routed),
-            },
+            (Self::Bundle(b), _) => {
+                let (at, role) = bundle_role(b, which)?;
+                b.role(at)?.tensor(role)
+            }
             _ => None,
         }
     }
+}
+
+/// The bundle role and stored role each bundle tensor binding reads of a [`SourceRef::Bundle`]:
+/// the one table of which role's codes, scale and offset each is. A binding several roles answer
+/// (the router: a linear, a corrected router's bare parameter or gpt-oss's; the score bias: a
+/// correction or gpt-oss's router bias) reads the one its bundle holds; no bundle kind holds two.
+const BUNDLE_ROLES: [(
+    WeightTensor,
+    scratchy_tensors::bundle_roles::BundleRole,
+    scratchy_tensors::stored::Role,
+); 20] = {
+    use WeightTensor as T;
+    use scratchy_tensors::bundle_roles::BundleRole as P;
+    use scratchy_tensors::stored::Role as R;
+    [
+        (T::GemmaRouterGate, P::Proj, R::Codes),
+        (T::GemmaPerExpertScale, P::PerExpertScale, R::Codes),
+        (T::GemmaRouterScale, P::Scale, R::Codes),
+        (T::MoeRouterGate, P::Router, R::Codes),
+        (T::MoeRouterGate, P::CorrectedRouter, R::Codes),
+        (T::MoeRouterGate, P::GptOssRouter, R::Codes),
+        (T::MoeRouterBias, P::Correction, R::Codes),
+        (T::MoeRouterBias, P::RouterBias, R::Codes),
+        (T::MoeExpertGateLinearBias, P::GateBias, R::Codes),
+        (T::MoeExpertUpLinearBias, P::UpBias, R::Codes),
+        (T::MoeExpertDownLinearBias, P::DownBias, R::Codes),
+        (T::MoeExpertGateW, P::Gate, R::Codes),
+        (T::MoeExpertGateS, P::Gate, R::Scale),
+        (T::MoeExpertGateB, P::Gate, R::Offset),
+        (T::MoeExpertUpW, P::Up, R::Codes),
+        (T::MoeExpertUpS, P::Up, R::Scale),
+        (T::MoeExpertUpB, P::Up, R::Offset),
+        (T::MoeExpertDownW, P::Down, R::Codes),
+        (T::MoeExpertDownS, P::Down, R::Scale),
+        (T::MoeExpertDownB, P::Down, R::Offset),
+    ]
+};
+
+/// The bundle role and stored role `which` reads of `bundle` ([`BUNDLE_ROLES`]): the row whose
+/// role it holds; `None` for a tensor of no role it holds.
+fn bundle_role(
+    bundle: &dyn scratchy_tensors::stored::Bundle,
+    which: WeightTensor,
+) -> Option<(
+    scratchy_tensors::bundle_roles::BundleRole,
+    scratchy_tensors::stored::Role,
+)> {
+    (BUNDLE_ROLES.iter())
+        .find(|&&(t, at, _)| t == which && bundle.role(at).is_some())
+        .map(|&(_, at, role)| (at, role))
 }
 
 /// A model's tensors by source index — implemented per model by the `#[forward]` macro from
@@ -1164,45 +1125,38 @@ pub trait ModelSources {
 
 /// Which tensor inside a multi-tensor weight bundle this binding
 /// references. Most bundles have a single weight tensor (`Weight`);
-/// an MLX-affine `AffineQuantLinear` carries four (packed weight,
-/// per-group scales, per-group affine offsets, optional fp linear bias).
+/// a stored linear holds one per role its storage states (codes, scale,
+/// offset) and its own bias when it has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum WeightTensor {
-    /// The bundle's primary weight (`RmsNorm.weight`,
-    /// `Linear.weight`, `AffineQuantLinear.weight`
-    /// — the U32 packed weights, in the affine case —
-    /// `Embedding.weight`).
+    /// The bundle's primary weight (`RmsNorm.weight`, a stored weight's
+    /// codes — a linear's or an embedding table's, packed words in the
+    /// MLX-affine case).
     Weight,
-    /// The bundle's bias, if present (`Linear.bias`,
-    /// `LayerNorm.bias`). The worker treats absent bias as
-    /// `LoweringError::MissingBias` if a binding asks for it.
+    /// The bundle's bias, if present: a stored linear's own fp bias
+    /// (`[N]`, in activation dtype, its `Bias` role, held where the
+    /// weights manifest declares one), `LayerNorm.bias`. The worker
+    /// treats absent bias as `LoweringError::MissingBias` if a binding
+    /// asks for it.
     Bias,
-    /// Per-group scales on an MLX-affine linear
-    /// (`AffineQuantLinear.scales`, `[N, K / group_size]` F16).
-    /// Only valid against `AffineQuantLinear`.
-    AffineScales,
-    /// Per-group affine offsets on an MLX-affine linear
-    /// (`AffineQuantLinear.affine_biases`, `[N, K / group_size]` F16).
-    /// MLX terminology calls these "biases" — they are NOT the
-    /// linear-layer bias. Only valid against `AffineQuantLinear`.
-    AffineBiases,
-    /// Optional fp linear-layer bias on an MLX-affine linear
-    /// (`AffineQuantLinear.linear_bias`, `[N]` in activation dtype).
-    /// Worker reports `MissingBias` if the layer's `linear_bias` is
-    /// `None`. Only valid against `AffineQuantLinear`.
-    AffineLinearBias,
+    /// A stored weight's scales (its `Scale` role), one per block
+    /// (MLX-affine's per-group `[N, K / group_size]`).
+    Scale,
+    /// A stored weight's offsets (its `Offset` role), one per block
+    /// (MLX-affine's per-group "biases" — NOT the linear-layer bias).
+    Offset,
     // ── MoE bundle tensors ──────────────────────────────────────────
     //
-    // Valid only against the `SourceRef::{FusedMoe, SharedFusedMoe}` bundles (the expert slabs
-    // also against `GemmaSwitchGlu`). Each names a concrete tensor; the worker reads its
+    // Valid against a routed-experts `SourceRef::Bundle` (its roles: `BUNDLE_ROLES`). Each
+    // names a concrete tensor; the worker reads its
     // arena-backed pointer and stamps it onto the encoder.
-    /// `[num_experts, hidden_size]` dense router gate weight (BF16 /
-    /// F16 — not quantized). Output of `Gemm(x, router_gate)` produces
-    /// `[num_tokens, num_experts]` router logits.
+    /// `[num_experts, hidden_size]` router gate weight, read dense (a quantized checkpoint's
+    /// dequantized at load). Output of `Gemm(x, router_gate)` produces `[num_tokens, num_experts]`
+    /// router logits.
     MoeRouterGate,
     /// Gemma-4 router bundle: dequant'd dense `[num_experts, hidden]`
     /// router projection (`router.proj` 8-bit → dense). Same role as
-    /// `MoeRouterGate` but resolved through the `GemmaRouter` bundle.
+    /// `MoeRouterGate` but resolved through the router's bundle.
     GemmaRouterGate,
     /// Gemma-4 router bundle: `[num_experts]` bf16 per-expert score scale
     /// (`router.per_expert_scale`). Read by the `moe_per_expert_scale`
@@ -1231,39 +1185,19 @@ pub enum WeightTensor {
     MoeExpertDownW,
     MoeExpertDownS,
     MoeExpertDownB,
-    /// Shared-expert `gate_up` packed weight (`[2*shared_intermediate,
-    /// hidden / 8]` U32) — present only when
-    /// `shared_expert_intermediate_size > 0`. Lowering arm reads this
-    /// through `AffineQuantLinear` semantics: one AffineQmm
-    /// emits both halves stacked, then `SiluMul` splits.
-    MoeSharedGateUpW,
-    MoeSharedGateUpS,
-    MoeSharedGateUpB,
-    /// Shared-expert `down_proj` packed weight (`[hidden,
-    /// shared_intermediate / 8]` U32).
-    MoeSharedDownW,
-    MoeSharedDownS,
-    MoeSharedDownB,
-    /// Dense `[1, hidden_size]` sigmoid gate that scales the shared-
-    /// expert output. Stored as a `Linear` (not quantized) in MLX
-    /// safetensors.
-    MoeSharedExpertGate,
-    /// `[num_experts]` F32 `e_score_correction_bias` on a sigmoid-routed
-    /// MoE (GLM-4 / DeepSeek-V3 `noaux_tc`). Valid against the
-    /// `SourceRef::SharedFusedMoe` bundle; the route command reads it as
-    /// its 4th buffer (the gathered expert kernels' 13th). Also the
-    /// gpt-oss router's linear bias (BF16→F32 at load, read as the
-    /// route command's 4th buffer and the gathered kernels' 13th).
+    /// `[num_experts]` F32 bias routing adds to its scores: a sigmoid-routed MoE's
+    /// `e_score_correction_bias` (GLM-4 / DeepSeek-V3 `noaux_tc`, a bundle's `Correction`) or
+    /// gpt-oss's router linear bias (`RouterBias`), each read as f32. The route command reads it
+    /// as its 4th buffer, the gathered expert kernels as their 13th.
     MoeRouterBias,
-    /// gpt-oss experts: dense `[E, 2*intermediate]` per-expert gate/up
-    /// LINEAR biases (gate rows then up rows), added by the gate/up
-    /// gather kernel (`affine_gather_qmv_gated`'s buffer 14). Valid only
-    /// against the `SourceRef::GptOssMoe` bundle.
-    MoeExpertGateUpLinearBias,
-    /// gpt-oss experts: dense `[E, hidden]` per-expert down-proj LINEAR
-    /// biases, added by the down/combine gather kernel
-    /// (`affine_gather_qmv_combine`'s buffer 10). Valid only against the
-    /// `SourceRef::GptOssMoe` bundle.
+    /// gpt-oss experts: `[E, intermediate]` per-expert gate-proj LINEAR biases (`GateBias`, at
+    /// the activation dtype), added by the gate/up kernels before the activation.
+    MoeExpertGateLinearBias,
+    /// gpt-oss experts: `[E, intermediate]` per-expert up-proj LINEAR biases (`UpBias`), as
+    /// [`Self::MoeExpertGateLinearBias`].
+    MoeExpertUpLinearBias,
+    /// gpt-oss experts: `[E, hidden]` per-expert down-proj LINEAR biases (`DownBias`), added
+    /// by the combine before the expert's score weights its rows.
     MoeExpertDownLinearBias,
     // ── Gated-DeltaNet bundle tensors ───────────────────────────────
     //

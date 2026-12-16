@@ -535,22 +535,20 @@ pub enum OpKind {
     /// every MoE arch: `moe_out = moe_block(x, moe[layer])`. Mirrors
     /// HF Python naming (`MixtralSparseMoeBlock`,
     /// `Qwen2MoeSparseMoeBlock`, `DeepseekV2MoE`). The forward math
-    /// (no shared / sigmoid-gated shared / scaled-plain-add shared)
-    /// is encoded in the loaded layer struct (`FusedMoELayer` /
-    /// `SharedFusedMoELayer` / `DeepSeekV2MoELayer` + their FP8
-    /// flavors), and each is claimed by a distinct `Implementation`
-    /// keyed on the rust_type fingerprint of the `moe[layer]` weight
-    /// accessor. Shape-preserving.
+    /// (no shared / sigmoid-gated shared expert, a corrected router) is
+    /// the bundle the `moe[layer]` weight derives (`bundles::derive`),
+    /// held at the struct `#[forward]` generates for its roles' storages.
+    /// Shape-preserving.
     Moe,
     /// Gemma-4 fused MoE block (`Gemma4ForConditionalGeneration` 26B-A4B).
     /// DSL form: `h2 = gemma_moe(router_in, expert_in, router[layer],
     /// experts.switch_glu[layer])`. Unlike [`OpKind::Moe`] it takes TWO
     /// activation inputs (the router runs on the post-attention residual
     /// `router_in`; the experts on the pre-FF2-normed `expert_in`) and TWO
-    /// weight bundles (a `GemmaRouterLayer` at base `router` carrying the
-    /// 8-bit dequant'd dense gate + per-expert score scale + RMSNorm gain,
-    /// and a router-less `SwitchGluExpertsLayer` at base `experts.switch_glu`
-    /// carrying the 4-bit GeGLU experts). Routing = folded-temperature
+    /// weight bundles (a router at base `router` carrying the dense gate
+    /// (dequantized at load where its checkpoint quantizes it) + per-expert
+    /// score scale + RMSNorm gain, and router-less expert banks at base
+    /// `experts.switch_glu` carrying the GeGLU experts). Routing = folded-temperature
     /// softmax over the top-k scores × per-expert-scale; experts use
     /// GeGLU (not SiLU). No shared expert. Output = `expert_in` shape.
     /// lowered by a target's Gemma MoE arm.
@@ -563,7 +561,7 @@ pub enum OpKind {
     /// normalizer is a softmax over the top-4 (no renorm), and the
     /// experts are SwiGLU-OAI (`y = (clamp(u,±7)+1)·min(g,7)·
     /// sigmoid(1.702·g)`) with per-expert LINEAR biases on gate/up/down.
-    /// Resolves to a `GptOssMoELayer` at base `mlp`. Shape-preserving.
+    /// Its weights are one generated bundle at base `mlp`. Shape-preserving.
     /// lowered by a target's gpt-oss MoE arm.
     GptOssMoe,
     /// Gated-DeltaNet linear attention (Qwen3.5 / Qwen3-Next). One coarse op

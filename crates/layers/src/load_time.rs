@@ -8,7 +8,7 @@
 //! (measured 2b fp8, nickm3, 2026-11-10: 1.01s of the 1.13s window), and every
 //! per-byte pass the load makes lives in shared code — the cast in
 //! [`crate::weights::GpuWeights`]'s `maybe_cast_cpu`, the `.to_vec()` of
-//! `take_cpu`, the transpose of `load_raw`, and the backend allocator's
+//! `take_cpu`, and the backend allocator's
 //! host-copy. Each site accumulates into the counters here; the worker that
 //! ran the load prints [`summary`] next to its own whole-pass timing, so the
 //! residual (fingerprint match, store ops, struct building) is the difference
@@ -60,11 +60,6 @@ static ALLOC_VIEW: Counters = Counters {
     elapsed_ns: AtomicU64::new(0),
 };
 static TO_VEC: Counters = Counters {
-    calls: AtomicU64::new(0),
-    bytes: AtomicU64::new(0),
-    elapsed_ns: AtomicU64::new(0),
-};
-static TRANSPOSE: Counters = Counters {
     calls: AtomicU64::new(0),
     bytes: AtomicU64::new(0),
     elapsed_ns: AtomicU64::new(0),
@@ -122,18 +117,11 @@ pub fn record_alloc_view(bytes: usize) {
     }
 }
 
-/// `take_cpu`/`copy_cpu`'s `.to_vec()` — a whole-tensor copy out of the store
+/// `take_cpu`'s `.to_vec()` — a whole-tensor copy out of the store
 /// or the cast scratch.
 pub fn record_to_vec(bytes: usize, start: Instant) {
     if enabled() {
         TO_VEC.record(bytes, start.elapsed().as_nanos() as u64);
-    }
-}
-
-/// `transpose_2d_in_place` — the whole-tensor transpose `load_raw` runs.
-pub fn record_transpose(bytes: usize, start: Instant) {
-    if enabled() {
-        TRANSPOSE.record(bytes, start.elapsed().as_nanos() as u64);
     }
 }
 
@@ -161,8 +149,7 @@ pub fn summary(total: std::time::Duration) -> String {
     let counted = CAST.elapsed_ns.load(Ordering::Relaxed)
         + ALLOC_ZERO.elapsed_ns.load(Ordering::Relaxed)
         + ALLOC_COPY.elapsed_ns.load(Ordering::Relaxed)
-        + TO_VEC.elapsed_ns.load(Ordering::Relaxed)
-        + TRANSPOSE.elapsed_ns.load(Ordering::Relaxed);
+        + TO_VEC.elapsed_ns.load(Ordering::Relaxed);
     let total_ns = total.as_nanos() as u64;
     let residual = total_ns.saturating_sub(counted);
     let mut out = format!("[load-time] try_load   {:6.3}s\n", total.as_secs_f64());
@@ -171,7 +158,6 @@ pub fn summary(total: std::time::Duration) -> String {
     push_line(&mut out, "alloc-copy", &ALLOC_COPY);
     push_line(&mut out, "alloc-view", &ALLOC_VIEW);
     push_line(&mut out, "to-vec", &TO_VEC);
-    push_line(&mut out, "transpose", &TRANSPOSE);
     let _ = writeln!(
         out,
         "[load-time] {:<10} {:6.3}s  (fingerprint match, store ops, struct building)",

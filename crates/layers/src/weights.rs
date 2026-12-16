@@ -20,6 +20,8 @@ use anyhow::{Context, Result, bail};
 
 use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
 
+use crate::stored::Elem;
+
 // ---------------------------------------------------------------------------
 // DType conversion
 // ---------------------------------------------------------------------------
@@ -108,7 +110,7 @@ fn write_from_f32(data: &[f32], dtype: DType) -> Vec<u8> {
 /// A CPU-side reference to tensor data — either mmap'd (read-only) or owned
 /// (e.g. after LoRA merging). Cloning shares the backing (an Arc), never the bytes.
 #[derive(Clone)]
-struct CpuTensorRef {
+pub(crate) struct CpuTensorRef {
     /// The mmap that backs this tensor (None for owned data).
     mmap: Option<Arc<memmap2::Mmap>>,
     /// Byte offset within the mmap where tensor data starts.
@@ -284,19 +286,6 @@ fn load_shard_into_map(path: &Path) -> Result<(HashMap<String, CpuTensorRef>, Ar
     );
 
     Ok((tensors, mmap))
-}
-
-/// The host bytes for a device upload, returned by [`GpuWeights::take_upload_src`]
-/// so a backend extension trait can issue the copy without touching
-/// `GpuWeights`' private loader state (mmap map, cast scratch).
-pub struct UploadSrc {
-    pub ptr: *const u8,
-    pub bytes: usize,
-    pub dtype: DType,
-    pub shape: Vec<usize>,
-    /// The bytes live in the shared cast scratch (sync before the next take
-    /// to avoid an overwrite).
-    pub from_scratch: bool,
 }
 
 /// Model weights loaded from CPU (mmap) to the device.
@@ -822,24 +811,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         &mut self.allocator
     }
 
-    /// Remove `name` and resolve where its (cast) host bytes live for a device
-    /// upload. The backend extension issues the actual copy.
-    pub fn take_upload_src(&mut self, name: &str) -> Result<UploadSrc> {
-        let cpu_ref = self
-            .tensors
-            .remove(name)
-            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-        let (ptr, bytes, dtype) = self.maybe_cast_cpu(&cpu_ref);
-        let from_scratch = std::ptr::eq(ptr, self.cast_scratch.as_ptr());
-        Ok(UploadSrc {
-            ptr,
-            bytes,
-            dtype,
-            shape: cpu_ref.shape,
-            from_scratch,
-        })
-    }
-
     /// Remove a tensor by name and copy it to GPU. Returns a GPU tensor.
     pub fn take(&mut self, name: &str) -> Result<GpuTensor> {
         let cpu_ref = self
@@ -855,8 +826,8 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// Like [`take`] but skips the `target_dtype` cast — bytes go to
     /// the device exactly as they were stored on disk.
     ///
-    /// Used by `AffineQuantLinear::load` / `AffineQuantEmbedding::load`
-    /// (the int4 path) for `*.scales` / `*.biases`: those ship F16
+    /// Used by a stored weight's stated and `checkpoint`-element roles
+    /// ([`crate::stored::take`]), e.g. MLX-affine `*.scales` / `*.biases`: those ship F16
     /// on disk and the int4 kernels read them as `F16`
     /// `T_scale` pointers, casting to the activation dtype in-register.
     /// Routing through `take()` would F16→BF16 truncate the scales at
@@ -981,9 +952,8 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// given `shape` and `dtype` over that buffer.
     ///
     /// Backend-neutral: an allocator over host-visible memory allocates an arena slice and
-    /// memcpys into it. Used by stream-free fused loaders (e.g.
-    /// `Linear::load_dense_concat_packed`) that pre-concatenate
-    /// CPU bytes and need a single packed device buffer.
+    /// memcpys into it. Used by a loader that builds a tensor's
+    /// bytes on the host and needs a single packed device buffer.
     pub fn alloc_packed_from_host(
         &mut self,
         data: &[u8],
@@ -1079,40 +1049,43 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             .tensors
             .remove(name)
             .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-
-        let data = cpu_ref.data();
-        let num_elems: usize = cpu_ref.shape.iter().product();
-        let mut result = Vec::with_capacity(num_elems);
-
-        match cpu_ref.dtype {
-            DType::F32 => {
-                let src =
-                    unsafe { std::slice::from_raw_parts(data.as_ptr() as *const f32, num_elems) };
-                result.extend_from_slice(src);
-            }
-            // Unaligned byte reads: mmap'd safetensors tensors are NOT
-            // guaranteed 2-byte aligned (a tensor can start at an odd
-            // offset after an odd-sized neighbor), so reinterpreting the
-            // raw pointer as `*const f16/bf16` trips the debug-build
-            // alignment precondition → abort. `from_le_bytes` over a
-            // stack-copied `[u8; 2]` is alignment-free.
-            DType::F16 => {
-                let (pairs, _) = data[..num_elems * 2].as_chunks::<2>();
-                for &pair in pairs {
-                    result.push(half::f16::from_le_bytes(pair).to_f32());
-                }
-            }
-            DType::BF16 => {
-                let (pairs, _) = data[..num_elems * 2].as_chunks::<2>();
-                for &pair in pairs {
-                    result.push(half::bf16::from_le_bytes(pair).to_f32());
-                }
-            }
-            other => anyhow::bail!("take_to_cpu_f32: unsupported dtype {other}"),
-        }
-
-        Ok(result)
+        widened_f32(&cpu_ref)
     }
+}
+
+/// A float tensor's elements, widened to f32.
+fn widened_f32(cpu_ref: &CpuTensorRef) -> Result<Vec<f32>> {
+    let data = cpu_ref.data();
+    let num_elems: usize = cpu_ref.shape.iter().product();
+    let mut result = Vec::with_capacity(num_elems);
+
+    match cpu_ref.dtype {
+        DType::F32 => {
+            let src = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const f32, num_elems) };
+            result.extend_from_slice(src);
+        }
+        // Unaligned byte reads: mmap'd safetensors tensors are NOT
+        // guaranteed 2-byte aligned (a tensor can start at an odd
+        // offset after an odd-sized neighbor), so reinterpreting the
+        // raw pointer as `*const f16/bf16` trips the debug-build
+        // alignment precondition → abort. `from_le_bytes` over a
+        // stack-copied `[u8; 2]` is alignment-free.
+        DType::F16 => {
+            let (pairs, _) = data[..num_elems * 2].as_chunks::<2>();
+            for &pair in pairs {
+                result.push(half::f16::from_le_bytes(pair).to_f32());
+            }
+        }
+        DType::BF16 => {
+            let (pairs, _) = data[..num_elems * 2].as_chunks::<2>();
+            for &pair in pairs {
+                result.push(half::bf16::from_le_bytes(pair).to_f32());
+            }
+        }
+        other => anyhow::bail!("a tensor widened to f32 is a float, not {other}"),
+    }
+
+    Ok(result)
 }
 
 impl<A: DeviceAllocator> GpuWeights<A> {
@@ -1158,60 +1131,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             new_shape,
         );
         cpu_ref.shape = new_shape.to_vec();
-        Ok(())
-    }
-
-    /// Physically transpose a 2D weight in place at CPU side, before
-    /// any `take`/`take_with_shape` runs. The `CpuTensorRef` switches
-    /// from mmap-backed to owned-backed: an owned `Vec<u8>` of the same
-    /// size is allocated, the source bytes are copied with axes swapped,
-    /// and the shape metadata is `[d0, d1]` → `[d1, d0]`. Element dtype
-    /// must be 2-byte (bf16 / fp16) or 4-byte (fp32).
-    ///
-    /// Used by `Linear::load_raw` for `nn.Parameter` weights that
-    /// ship matmul-natural `[K, N]` (HF `Gemma3MultiModalProjector::
-    /// mm_input_projection_weight`, used as `act @ param`) — scratchy's
-    /// gemm expects `[N, K]` (PyTorch nn.Linear convention), so the
-    /// transpose lands the on-disk param into the runtime convention.
-    pub fn transpose_2d_in_place(&mut self, name: &str) -> Result<()> {
-        let cpu_ref = self
-            .tensors
-            .get_mut(name)
-            .ok_or_else(|| anyhow::anyhow!("transpose_2d_in_place: weight not found: {name}"))?;
-        anyhow::ensure!(
-            cpu_ref.shape.len() == 2,
-            "transpose_2d_in_place: {name} must be 2D, got {:?}",
-            cpu_ref.shape,
-        );
-        let d0 = cpu_ref.shape[0];
-        let d1 = cpu_ref.shape[1];
-        let elem = cpu_ref.dtype.size_bytes();
-        let total_bytes = d0 * d1 * elem;
-        let src = cpu_ref.data();
-        anyhow::ensure!(
-            src.len() == total_bytes,
-            "transpose_2d_in_place: {name} byte length {} doesn't match shape {:?} × elem {}",
-            src.len(),
-            cpu_ref.shape,
-            elem,
-        );
-
-        let transpose_timer = std::time::Instant::now();
-        let mut buf = vec![0u8; total_bytes];
-        for i in 0..d0 {
-            for j in 0..d1 {
-                let src_off = (i * d1 + j) * elem;
-                let dst_off = (j * d0 + i) * elem;
-                buf[dst_off..dst_off + elem].copy_from_slice(&src[src_off..src_off + elem]);
-            }
-        }
-        crate::load_time::record_transpose(total_bytes, transpose_timer);
-
-        cpu_ref.mmap = None;
-        cpu_ref.data_offset = 0;
-        cpu_ref.size_bytes = total_bytes;
-        cpu_ref.shape = vec![d1, d0];
-        cpu_ref.owned = Some(Arc::new(buf));
         Ok(())
     }
 
@@ -1463,56 +1382,9 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         ships_affine_row_in(self.names(), |name| self.contains(name), widths)
     }
 
-    /// Synthesize N virtual per-slice entries from a packed safetensors
-    /// source by taking an even row-wise split.
-    ///
-    /// `packed_prefix` is the full dotted path to the packed tensor (its
-    /// `.weight` is at `{packed_prefix}.weight`; `.bias` is optional and
-    /// split the same way). `split_targets` lists the sibling suffixes
-    /// under the shared parent; each becomes a new entry at
-    /// `{grandparent}.{target}.weight` whose `CpuTensorRef` points at the
-    /// matching row range within the original mmap (no data is copied).
-    /// The packed entry itself is removed on success.
-    ///
-    /// Returns `Ok(true)` when the split happened, `Ok(false)` when the
-    /// packed tensor does not exist (caller should propagate the
-    /// downstream `weight not found` error the normal way).
-    ///
-    /// Even-split convenience wrapper around
-    /// `synthesize_packed_row_split_sizes`. Only valid when `total_rows`
-    /// is divisible by `split_targets.len()` — e.g. MHA `qkv_proj`
-    /// (`num_attention_heads == num_key_value_heads`) and every
-    /// `gate_up_proj`. GQA checkpoints must go through the sized
-    /// variant with explicit per-slice row counts.
-    pub fn synthesize_packed_row_split(
-        &mut self,
-        packed_prefix: &str,
-        split_targets: &[&str],
-    ) -> Result<bool> {
-        let packed_weight_name = format!("{packed_prefix}.weight");
-        if !self.tensors.contains_key(&packed_weight_name) {
-            return Ok(false);
-        }
-        let n = split_targets.len();
-        if n == 0 {
-            anyhow::bail!("synthesize_packed_row_split: empty split_targets");
-        }
-        let total_rows = self.tensors[&packed_weight_name].shape[0];
-        if !total_rows.is_multiple_of(n) {
-            anyhow::bail!(
-                "packed source `{packed_weight_name}` rows ({total_rows}) not divisible by {n} slices; \
-                 GQA-packed qkv needs `synthesize_packed_row_split_sizes` with explicit per-slice row counts",
-            );
-        }
-        let rows_per_slice = total_rows / n;
-        let sized: Vec<(&str, usize)> =
-            split_targets.iter().map(|t| (*t, rows_per_slice)).collect();
-        self.synthesize_packed_row_split_sizes(packed_prefix, &sized)
-    }
-
-    /// Sized-split sibling of `synthesize_packed_row_split`. Takes
-    /// per-slice row counts so GQA-packed qkv (q and kv slices differ
-    /// in output dim) and any other non-even split can be materialized.
+    /// Split the packed tensor at `packed_prefix` into its slices, each the rows the manifest
+    /// states for it, so GQA-packed qkv (q and kv slices differ in output dim) and any other
+    /// split is materialized.
     ///
     /// `split_targets` is `&[(suffix, rows)]`; the sum of `rows` must
     /// equal the packed tensor's first dim. Bias, if present on the
@@ -1845,103 +1717,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         Ok(merged_count)
     }
 
-    // -----------------------------------------------------------------------
-    // Tensor-parallel sharding (CPU-side slice → GPU)
-    // -----------------------------------------------------------------------
-
-    /// Remove a tensor by name, slice it along `dim` for tensor parallelism,
-    /// and copy only the shard to GPU. Returns a GPU tensor of the shard.
-    ///
-    /// For dim=0 sharding (column parallel): contiguous slice of rows.
-    /// For dim=1 sharding (row parallel): strided extraction of columns,
-    /// copied row-by-row into a contiguous pinned buffer before H2D.
-    pub fn take_shard(
-        &mut self,
-        name: &str,
-        dim: usize,
-        rank: usize,
-        world_size: usize,
-    ) -> Result<GpuTensor> {
-        let cpu_ref = self
-            .tensors
-            .remove(name)
-            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-
-        let (data, shard_shape, dtype) = self.shard_cpu_data(&cpu_ref, dim, rank, world_size);
-
-        let size_bytes = shard_shape.iter().product::<usize>() * dtype.size_bytes();
-        let gpu_ptr = unsafe { self.allocator.alloc_and_copy_host(data, size_bytes)? };
-
-        Ok(unsafe { GpuTensor::new(gpu_ptr, &shard_shape, dtype) })
-    }
-
-    /// Internal: extract a shard from CPU tensor data. Returns (ptr, shard_shape, dtype).
-    ///
-    /// For dim=0: returns a pointer into the original data (contiguous slice).
-    /// For dim=1: copies strided columns into the pinned cast buffer, returns pointer to that.
-    fn shard_cpu_data(
-        &mut self,
-        cpu_ref: &CpuTensorRef,
-        dim: usize,
-        rank: usize,
-        world_size: usize,
-    ) -> (*const u8, Vec<usize>, DType) {
-        assert!(!cpu_ref.shape.is_empty(), "cannot shard scalar");
-        assert!(dim < cpu_ref.shape.len(), "dim out of range");
-        let full_size = cpu_ref.shape[dim];
-        assert!(
-            full_size.is_multiple_of(world_size),
-            "dim {dim} size {full_size} not divisible by world_size {world_size}"
-        );
-        let shard_size = full_size / world_size;
-
-        // Apply dtype casting first if needed.
-        let (src_data, _src_bytes, dtype) = self.maybe_cast_cpu(cpu_ref);
-
-        let elem_size = dtype.size_bytes();
-        let mut shard_shape = cpu_ref.shape.clone();
-        shard_shape[dim] = shard_size;
-
-        if dim == 0 {
-            // Contiguous slice: rows [rank*shard_size .. (rank+1)*shard_size].
-            // Each row has product(shape[1:]) elements.
-            let row_elems: usize = cpu_ref.shape[1..].iter().product();
-            let row_bytes = row_elems * elem_size;
-            let offset = rank * shard_size * row_bytes;
-            let data = unsafe { src_data.add(offset) };
-            (data, shard_shape, dtype)
-        } else if dim == 1 && cpu_ref.shape.len() == 2 {
-            // Strided column extraction for 2D tensor [rows, cols].
-            // Extract columns [rank*shard_size .. (rank+1)*shard_size] from each row.
-            let rows = cpu_ref.shape[0];
-            let cols = cpu_ref.shape[1];
-            let col_start = rank * shard_size;
-            let shard_row_bytes = shard_size * elem_size;
-            let needed = rows * shard_row_bytes;
-            if self.cast_scratch.len() < needed {
-                self.cast_scratch.resize(needed, 0);
-            }
-            let dst = self.cast_scratch.as_mut_ptr();
-            for r in 0..rows {
-                let src_offset = (r * cols + col_start) * elem_size;
-                let dst_offset = r * shard_row_bytes;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src_data.add(src_offset),
-                        dst.add(dst_offset),
-                        shard_row_bytes,
-                    );
-                }
-            }
-            (dst as *const u8, shard_shape, dtype)
-        } else {
-            panic!(
-                "take_shard: unsupported dim={dim} for {}D tensor",
-                cpu_ref.shape.len()
-            );
-        }
-    }
-
     /// Take a tensor's raw CPU bytes without uploading to GPU.
     /// Returns (data_bytes, shape, dtype).
     ///
@@ -1964,18 +1739,215 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         Ok((data, cpu_ref.shape, dtype))
     }
 
-    /// [`Self::take_cpu`], leaving the tensor in the store: for a tensor more than one weight is
-    /// built from (a projection two fused ones pack, as Splash's DFlash2 drafter packs its K and V
-    /// into its q|k|v and its k|v).
-    pub fn copy_cpu(&mut self, name: &str) -> Result<(Vec<u8>, Vec<usize>, DType)> {
+    /// `name` removed from the store, stored as `elem` states (its bytes as stored, or cast to
+    /// the activation dtype), `[shape]` at the dtype `elem` states, else at `first`'s (where
+    /// either is): the data→type door of a tensor copied into a stored weight's, checked before
+    /// any byte is read.
+    pub(crate) fn remove_part(
+        &mut self,
+        name: &str,
+        elem: Elem,
+        shape: &[usize],
+        first: Option<DType>,
+    ) -> Result<Part> {
+        let cpu_ref = (self.tensors.remove(name))
+            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
+        if cpu_ref.shape != shape {
+            let (tensor, stored, stated) = (name.to_string(), cpu_ref.shape, shape.to_vec());
+            return Err(crate::stored::StoredError::Shape {
+                tensor,
+                stored,
+                stated,
+            }
+            .into());
+        }
+        self.part(name, cpu_ref, elem, first)
+    }
+
+    /// `name`, left in the store (another weight may be built from it too), stored as `elem`
+    /// states, in rows of `row` at the dtype `elem` states, else at `first`'s: its bytes and its
+    /// count of rows. The data→type door of a part of a weight packed from several tensors' rows.
+    fn row_part(
+        &mut self,
+        name: &str,
+        elem: Elem,
+        row: &[usize],
+        first: Option<DType>,
+    ) -> Result<(Part, usize)> {
         let cpu_ref = (self.tensors.get(name).cloned())
             .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
-        let (ptr, size_bytes, dtype) = self.maybe_cast_cpu(&cpu_ref);
-        // SAFETY: as `take_cpu`'s.
-        let to_vec_timer = std::time::Instant::now();
-        let data = unsafe { std::slice::from_raw_parts(ptr, size_bytes) }.to_vec();
-        crate::load_time::record_to_vec(size_bytes, to_vec_timer);
-        Ok((data, cpu_ref.shape, dtype))
+        let rows = match cpu_ref.shape.split_first() {
+            Some((&rows, rest)) if rest == row => rows,
+            _ => {
+                return Err(crate::stored::StoredError::RowWidth {
+                    tensor: name.to_string(),
+                    stored: cpu_ref.shape,
+                    stated: row.to_vec(),
+                }
+                .into());
+            }
+        };
+        Ok((self.part(name, cpu_ref, elem, first)?, rows))
+    }
+
+    /// `cpu_ref`, the tensor `name`, stored as `elem` states (its bytes as stored, or cast to the
+    /// activation dtype or widened to `f32`), at the dtype `elem` states, else at `first`'s.
+    fn part(
+        &mut self,
+        name: &str,
+        cpu_ref: CpuTensorRef,
+        elem: Elem,
+        first: Option<DType>,
+    ) -> Result<Part> {
+        let widened: Vec<u8>;
+        let (ptr, bytes, stored) = match elem {
+            Elem::Act => self.maybe_cast_cpu(&cpu_ref),
+            Elem::F32 if cpu_ref.dtype != DType::F32 => {
+                widened = (widened_f32(&cpu_ref)?.iter())
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                (widened.as_ptr(), widened.len(), DType::F32)
+            }
+            Elem::F32 | Elem::Stated(_) | Elem::Checkpoint | Elem::AsStored => {
+                (cpu_ref.data().as_ptr(), cpu_ref.size_bytes, cpu_ref.dtype)
+            }
+        };
+        if let Some(stated) = elem.dtype(self.rmsnorm_scale_dtype()).or(first)
+            && stored != stated
+        {
+            let tensor = name.to_string();
+            return Err(crate::stored::StoredError::Dtype {
+                tensor,
+                stored,
+                stated,
+            }
+            .into());
+        }
+        Ok(match std::ptr::eq(ptr, cpu_ref.data().as_ptr()) {
+            true => Part::Stored(cpu_ref),
+            // SAFETY: a cast's bytes are the cast scratch's, which the next take overwrites:
+            // copied out now.
+            false => Part::Cast(
+                unsafe { std::slice::from_raw_parts(ptr, bytes) }.to_vec(),
+                stored,
+            ),
+        })
+    }
+
+    /// The `N` tensors `names`, each in rows of `row` stored as `elem` states (all at one dtype),
+    /// as one device tensor `[rows, row…]` of their rows in order, each copied, in parallel
+    /// chunks, straight into its place in one allocation. Each stays in the store, as another
+    /// weight may be built from it too.
+    pub fn take_rows<const N: usize>(
+        &mut self,
+        names: [&str; N],
+        elem: Elem,
+        rows: usize,
+        row: &[usize],
+    ) -> Result<GpuTensor> {
+        use rayon::prelude::*;
+        const CHUNK: usize = 4 * 1024 * 1024;
+        let mut parts: Vec<Part> = Vec::with_capacity(N);
+        let mut held = 0;
+        for name in names {
+            let first = parts.first().map(Part::dtype);
+            let (part, r) = self.row_part(name, elem, row, first)?;
+            parts.push(part);
+            held += r;
+        }
+        if held != rows {
+            return Err(crate::stored::StoredError::Rows {
+                tensors: names.map(str::to_string).to_vec(),
+                stored: held,
+                stated: rows,
+            }
+            .into());
+        }
+        let shape: Vec<usize> = std::iter::once(rows).chain(row.iter().copied()).collect();
+        self.alloc_packed_with(&shape, parts[0].dtype(), |mut dst| {
+            for part in &parts {
+                let (d, rest) = std::mem::take(&mut dst).split_at_mut(part.bytes().len());
+                (d.par_chunks_mut(CHUNK).zip(part.bytes().par_chunks(CHUNK)))
+                    .for_each(|(d, s)| d.copy_from_slice(s));
+                dst = rest;
+            }
+            Ok(())
+        })
+    }
+
+    /// The `N` tensors `names`, each `[rows, cols]` stored as `elem` states (all at one dtype),
+    /// removed from the store as one `[N, rows, cols]` device tensor: each copied, in parallel,
+    /// into its own slab of one allocation.
+    pub fn take_stacked<const N: usize>(
+        &mut self,
+        names: &[String; N],
+        [rows, cols]: [usize; 2],
+        elem: Elem,
+    ) -> Result<GpuTensor> {
+        use rayon::prelude::*;
+        const { assert!(N > 0, "a stack holds one tensor or more") };
+        let mut parts: Vec<Part> = Vec::with_capacity(N);
+        for name in names {
+            let first = parts.first().map(Part::dtype);
+            parts.push(self.remove_part(name, elem, &[rows, cols], first)?);
+        }
+        let (dtype, slab) = (parts[0].dtype(), parts[0].bytes().len());
+        self.alloc_packed_with(&[N, rows, cols], dtype, |dst| {
+            (dst.par_chunks_exact_mut(slab).zip(&parts))
+                .for_each(|(d, p)| d.copy_from_slice(p.bytes()));
+            Ok(())
+        })
+    }
+
+    /// The tensor `name`, `[blocks, P·rows, cols]` stored as `elem` states, removed from the
+    /// store as `P` device tensors `[blocks, rows, cols]`: the `p`-th of each block's `P` parts
+    /// of its rows in the `p`-th, copied per block in parallel.
+    pub fn take_split<const P: usize>(
+        &mut self,
+        name: &str,
+        [blocks, rows, cols]: [usize; 3],
+        elem: Elem,
+    ) -> Result<[GpuTensor; P]> {
+        use rayon::prelude::*;
+        const { assert!(P > 0, "a split holds one part or more") };
+        let part = self.remove_part(name, elem, &[blocks, P * rows, cols], None)?;
+        let (src, dtype) = (part.bytes(), part.dtype());
+        let block = src.len() / blocks;
+        let slice = block / P;
+        let mut out = [GpuTensor::null(dtype); P];
+        for (p, t) in out.iter_mut().enumerate() {
+            *t = self.alloc_packed_with(&[blocks, rows, cols], dtype, |dst| {
+                (dst.par_chunks_exact_mut(slice)
+                    .zip(src.par_chunks_exact(block)))
+                .for_each(|(d, x)| d.copy_from_slice(&x[p * slice..(p + 1) * slice]));
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+}
+
+/// A tensor removed from the store for a copy.
+pub(crate) enum Part {
+    /// Its bytes as stored (the store's mapping, kept alive).
+    Stored(CpuTensorRef),
+    /// Its bytes cast, at their dtype.
+    Cast(Vec<u8>, DType),
+}
+
+impl Part {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Stored(t) => t.data(),
+            Self::Cast(bytes, _) => bytes,
+        }
+    }
+
+    pub(crate) fn dtype(&self) -> DType {
+        match self {
+            Self::Stored(t) => t.dtype,
+            Self::Cast(_, dtype) => *dtype,
+        }
     }
 }
 
@@ -2518,8 +2490,110 @@ mod affine_width_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Host memory, as a unified-memory device's.
+    #[derive(Default)]
+    pub(crate) struct HostAllocator(Vec<Box<[u8]>>);
+
+    pub(crate) struct HostMem(*mut u8);
+
+    // SAFETY: a test's host pointer, read on the thread that wrote it.
+    unsafe impl Send for HostMem {}
+    unsafe impl Sync for HostMem {}
+
+    impl scratchy_tensors::device_allocator::PoolMemory for HostMem {
+        fn ptr(&self) -> *mut u8 {
+            self.0
+        }
+    }
+
+    impl DeviceAllocator for HostAllocator {
+        unsafe fn alloc_and_copy_host(&mut self, src: *const u8, bytes: usize) -> Result<*mut u8> {
+            // SAFETY: the caller's `bytes` host bytes at `src`.
+            let mut buf: Box<[u8]> = unsafe { std::slice::from_raw_parts(src, bytes) }.into();
+            let ptr = buf.as_mut_ptr();
+            self.0.push(buf);
+            Ok(ptr)
+        }
+
+        unsafe fn alloc_host_writable(&mut self, bytes: usize) -> Result<Option<*mut u8>> {
+            let mut buf = vec![0u8; bytes].into_boxed_slice();
+            let ptr = buf.as_mut_ptr();
+            self.0.push(buf);
+            Ok(Some(ptr))
+        }
+
+        type Stream = ();
+        type Mem = HostMem;
+
+        fn stream(&self) {}
+    }
+
+    /// A store of `tensors`, each `(name, shape, dtype, bytes)`.
+    pub(crate) fn store(tensors: &[(&str, &[usize], DType, Vec<u8>)]) -> GpuWeights<HostAllocator> {
+        let mut gw = GpuWeights::empty(HostAllocator::default());
+        for (name, shape, dtype, bytes) in tensors {
+            gw.tensors.insert(
+                name.to_string(),
+                CpuTensorRef {
+                    mmap: None,
+                    data_offset: 0,
+                    size_bytes: bytes.len(),
+                    shape: shape.to_vec(),
+                    dtype: *dtype,
+                    owned: Some(Arc::new(bytes.clone())),
+                },
+            );
+        }
+        gw
+    }
+
+    /// A device tensor's bytes, from host memory.
+    pub(crate) fn bytes(t: GpuTensor) -> Vec<u8> {
+        // SAFETY: a host allocation of the tensor's size.
+        unsafe { std::slice::from_raw_parts(t.raw_ptr(), t.size_bytes()) }.to_vec()
+    }
+
+    /// A stack is each part's bytes in order, under `[parts, …]`; parts that disagree in shape
+    /// are refused before a byte is copied.
+    #[test]
+    fn a_stack_is_its_parts_in_order() {
+        let names = ["e.0".to_string(), "e.1".to_string()];
+        let mut gw = store(&[
+            ("e.0", &[2, 2], DType::U8, vec![0, 1, 2, 3]),
+            ("e.1", &[2, 2], DType::U8, vec![4, 5, 6, 7]),
+        ]);
+        let t = gw
+            .take_stacked(&names, [2, 2], Elem::Checkpoint)
+            .expect("stacks");
+        assert_eq!(t.shape(), [2, 2, 2]);
+        assert_eq!(bytes(t), (0u8..8).collect::<Vec<_>>());
+        let mut gw = store(&[
+            ("e.0", &[2, 2], DType::U8, vec![0; 4]),
+            ("e.1", &[1, 4], DType::U8, vec![0; 4]),
+        ]);
+        assert!(gw.take_stacked(&names, [2, 2], Elem::Checkpoint).is_err());
+    }
+
+    /// A split takes the `p`-th part of every block's rows into the `p`-th tensor.
+    #[test]
+    fn a_split_takes_each_blocks_parts_apart() {
+        // Two blocks of four rows of one byte: block 0 is 0..4, block 1 is 4..8.
+        let mut gw = store(&[("f", &[2, 4, 1], DType::U8, (0u8..8).collect())]);
+        let [a, b] = gw
+            .take_split::<2>("f", [2, 2, 1], Elem::Checkpoint)
+            .expect("splits");
+        assert_eq!(a.shape(), [2, 2, 1]);
+        assert_eq!(bytes(a), [0, 1, 4, 5]);
+        assert_eq!(bytes(b), [2, 3, 6, 7]);
+        let mut gw = store(&[("f", &[2, 3, 1], DType::U8, vec![0; 6])]);
+        assert!(
+            gw.take_split::<2>("f", [2, 2, 1], Elem::Checkpoint)
+                .is_err()
+        );
+    }
 
     /// A tensor's leading rows are its leading bytes, under its own shape; asking for more rows
     /// than it has is an error.

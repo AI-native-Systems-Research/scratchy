@@ -339,8 +339,6 @@ pub mod select_rows;
 // kernel-buffer pool).
 pub mod device_metal;
 pub mod layers;
-pub mod layers_moe;
-pub mod layers_quant;
 // Per-accessor layered weight-load helpers the forward-compiler macro emits as
 // `crate::__gpu::load_layered_*`: the neutral ones re-shared from
 // scratchy-layers, the metal-divergent (RmsNorm keep-dtype, direct-write pack)
@@ -442,7 +440,7 @@ pub mod weights {
     /// `GpuWeights<A = MetalAllocator>`.
     pub type GpuWeights<A = crate::MetalAllocator> = scratchy_layers::weights::GpuWeights<A>;
     pub use crate::weights_metal::MetalWeightsExt;
-    pub use scratchy_layers::weights::{TensorRefs, UploadSrc};
+    pub use scratchy_layers::weights::TensorRefs;
 }
 pub use weights::GpuWeights;
 
@@ -473,13 +471,10 @@ pub use vision_arch::{VisionArchWeights, VisionWrapper};
 // Layered-load helpers re-exported at the crate root so the macro's emitted
 // `crate::__gpu::load_layered_*` resolves under metal. Neutral ones come from
 // scratchy-layers (via the loaders module's re-export); the RmsNorm keep-dtype
-// + direct-write pack + metal-only MLX-affine loaders are local.
+// loaders are local.
 pub use loaders::{
-    load_layered_embedding, load_layered_layer_norm, load_layered_layer_norm_vision,
-    load_layered_linear_affine_quant, load_layered_linear_affine_quant_mixed,
-    load_layered_linear_affine_quant_rows_concat, load_layered_linear_dense,
-    load_layered_linear_dense_concat_packed, load_layered_linear_dense_vision,
-    load_layered_rms_norm, load_layered_rms_norm_vision,
+    load_layered_layer_norm, load_layered_layer_norm_vision, load_layered_rms_norm,
+    load_layered_rms_norm_vision,
 };
 
 /// Per-layer device-memory RAII type for the pooled caches under metal:

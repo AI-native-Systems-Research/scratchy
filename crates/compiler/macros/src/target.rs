@@ -74,10 +74,8 @@ pub struct LoadCx<'a> {
     pub lets: &'a [TokenStream],
     /// The fields the `lets` bound, in struct order.
     pub field_shorthand: &'a [syn::Ident],
-    /// The bindings the `lets` read: packed-split tables, and the FP8 prelude (empty when the
-    /// model has no FP8 accessor).
+    /// The bindings the `lets` read: the packed-split tables.
     pub packed_splits_prelude: &'a TokenStream,
-    pub fp8_prelude: &'a TokenStream,
     /// Whether the struct holds the RoPE table (`rotary`) and the local one (`rotary_local`).
     pub uses_rotary: bool,
     pub uses_rotary_local: bool,
@@ -177,19 +175,6 @@ pub trait TargetEmitter: Sync {
     /// Whether a decoder splices a multimodal tower's embeddings into its embedded rows on this
     /// target (`OpKind::MmEmbedSplice`, after the embedding).
     fn splices_mm_embeds(&self) -> bool {
-        false
-    }
-
-    /// Whether the target loads each weight through its accessor's own host load plan, so a
-    /// weight's storage must be one its accessor's type loads. A target whose program loads its
-    /// weights itself takes any storage under the dense accessor.
-    fn loads_by_accessor(&self) -> bool {
-        false
-    }
-
-    /// Whether a concatenated weight (a fused QKV or gate/up) loads packed, in one allocation
-    /// from the concatenated host rows, rather than through the streamed, shardable load.
-    fn loads_concat_packed(&self) -> bool {
         false
     }
 

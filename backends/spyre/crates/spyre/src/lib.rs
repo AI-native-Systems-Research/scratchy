@@ -140,15 +140,11 @@ pub mod weights {
 // modules below. No backend is special-cased in the macro.
 pub use scratchy_tensors::{DType, GpuTensor, OwnedTensor, dtype, tensor};
 pub mod layers;
-pub mod layers_moe;
-pub mod layers_quant;
 pub mod loaders;
 pub mod rotary;
 // Re-export the `load_layered_*` free fns at the crate root so the macro's
 // `crate::__gpu::load_layered_*` calls resolve (mirrors every other target's lib.rs).
 pub use loaders::{
-    load_layered_embedding, load_layered_fp8_linear, load_layered_layer_norm,
-    load_layered_layer_norm_vision, load_layered_linear_dense,
-    load_layered_linear_dense_concat_packed, load_layered_linear_dense_vision,
-    load_layered_rms_norm, load_layered_rms_norm_vision,
+    load_layered_layer_norm, load_layered_layer_norm_vision, load_layered_rms_norm,
+    load_layered_rms_norm_vision,
 };

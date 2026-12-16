@@ -67,18 +67,6 @@ impl GemmWeight {
             Self::Affine { .. } => GemmWeightKind::Affine,
         }
     }
-
-    /// The layer type a weight of this scheme loads as — the one rule a struct field's type and a
-    /// target's weight sites both read, so a dense field never holds a weight the tape reads as
-    /// codes, or the reverse.
-    pub const fn weight_kind(self) -> crate::handoff::WeightKind {
-        use crate::handoff::WeightKind as K;
-        match self {
-            Self::Dense => K::Linear,
-            Self::Fp8Dynamic => K::Fp8,
-            Self::Affine { .. } => K::AffineLinear,
-        }
-    }
 }
 
 /// Bits per packed weight element. Minted only for widths a kernel family exists for,
@@ -278,11 +266,11 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
     }
 }
 
-/// The projection — its op index and weight — whose bias the KV operand
-/// produced by `ops[op]` carries, or `None` if it carries none: views are
-/// followed back to the producer, which [`SubOp::additive_offset`] decides.
-/// `Err` names a producer with no rule, or a bias on something not a projection.
-pub fn kv_operand_bias(ops: &[OpDesc], op: usize) -> Result<Option<(usize, GemmWeight)>, String> {
+/// The projection (its op index) whose bias the KV operand produced by `ops[op]` carries, or
+/// `None` if it carries none: views are followed back to the producer, which
+/// [`SubOp::additive_offset`] decides. `Err` names a producer with no rule, or a bias on something
+/// not a projection.
+pub fn kv_operand_bias(ops: &[OpDesc], op: usize) -> Result<Option<usize>, String> {
     let source = || match ops[op].inputs.first() {
         Some(InputRef::Op(s)) => Ok(*s),
         _ => Err(format!(
@@ -294,7 +282,7 @@ pub fn kv_operand_bias(ops: &[OpDesc], op: usize) -> Result<Option<(usize, GemmW
         Some(AdditiveOffset::Absent) => Ok(None),
         Some(AdditiveOffset::OfOperand0) => kv_operand_bias(ops, source()?),
         Some(AdditiveOffset::Bias) => match ops[source()?].op {
-            SubOp::MatmulTile { weight, .. } => Ok(Some((source()?, weight))),
+            SubOp::MatmulTile { .. } => Ok(Some(source()?)),
             other => Err(format!("op {op}: a KV bias on {other:?}, not a projection")),
         },
         None => Err(format!(

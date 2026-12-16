@@ -69,15 +69,11 @@ impl ModelNamed {
     fn of(site: &WeightSlot, embed_base: &str) -> Option<Self> {
         match site.kind {
             WeightKind::CosSin => Some(Self::Rotary),
-            WeightKind::Embedding | WeightKind::AffineQuantEmbedding if site.base == embed_base => {
-                Some(Self::Embedding)
-            }
+            WeightKind::Embedding if site.base == embed_base => Some(Self::Embedding),
             WeightKind::Embedding
-            | WeightKind::AffineQuantEmbedding
             | WeightKind::RmsNorm
             | WeightKind::LayerNorm
             | WeightKind::Linear
-            | WeightKind::AffineLinear
             | WeightKind::FusedMoe
             | WeightKind::SharedFusedMoe
             | WeightKind::GemmaRouter
@@ -85,19 +81,9 @@ impl ModelNamed {
             | WeightKind::GatedDeltaNet
             | WeightKind::AttnSinks
             | WeightKind::Tensor
-            | WeightKind::GptOssMoe
-            | WeightKind::Fp8
-            | WeightKind::DeepSeekMoe
-            | WeightKind::DeepSeekMoeFp8 => None,
+            | WeightKind::GptOssMoe => None,
         }
     }
-}
-
-/// A weight kind metal binds no bundle of (quantized linears and MoEs metal has no kernels for).
-#[derive(Debug)]
-pub struct UnboundKind {
-    pub source: String,
-    pub kind: WeightKind,
 }
 
 impl SourceManifest {
@@ -168,7 +154,7 @@ impl SourceManifest {
     pub fn resolver(
         &self,
         handle: &dyn Fn(&str) -> Option<(TokenStream, TokenStream)>,
-    ) -> Result<Resolver, UnboundKind> {
+    ) -> Resolver {
         let r = quote!(::scratchy_target_metal::tape::lowered::SourceRef);
         let ids = quote!(::scratchy_target_metal::tape::ids);
         let (mut slots, mut typed) = (Vec::new(), std::collections::HashSet::new());
@@ -204,37 +190,36 @@ impl SourceManifest {
             let bundle = match f.kind {
                 // Unbound until the pool builds the table (`Weights::build_rope_tables`).
                 K::CosSin => {
-                    return Ok(quote!(#pat => Some(#r::CosSin(self.#base.get()?.cos_sin_cache)),));
+                    return quote!(#pat => Some(#r::CosSin(self.#base.get()?.cos_sin_cache)),);
                 }
-                K::Embedding => quote!(Embedding),
-                K::AffineQuantEmbedding => quote!(AffineQuantEmbedding),
                 K::RmsNorm => quote!(RmsNorm),
                 K::LayerNorm => quote!(LayerNorm),
-                K::Linear => quote!(Linear),
-                K::AffineLinear => quote!(AffineLinear),
-                K::FusedMoe => quote!(FusedMoe),
-                K::SharedFusedMoe => quote!(SharedFusedMoe),
-                K::GemmaRouter => quote!(GemmaRouter),
-                K::GemmaSwitchGlu => quote!(GemmaSwitchGlu),
+                // A linear or an embedding table binds by role, through its storage's struct.
+                K::Linear | K::Embedding => {
+                    return quote!(#pat => Some(#r::Stored(&#device)),);
+                }
+                // A bundle binds by its roles, through the struct of each at its storage.
+                K::GemmaSwitchGlu
+                | K::GemmaRouter
+                | K::FusedMoe
+                | K::SharedFusedMoe
+                | K::GptOssMoe => {
+                    return quote!(#pat => Some(#r::Bundle(&#device)),);
+                }
                 K::GatedDeltaNet => quote!(GatedDeltaNet),
                 // The layered sinks accessor borrows; the SourceRef
                 // carries the `Copy` GpuTensor handle by value (same
                 // deref as the `weight_at` arm in codegen.rs).
                 K::AttnSinks => {
-                    return Ok(quote!(#pat => Some(#r::AttnSinks(#device)),));
+                    return quote!(#pat => Some(#r::AttnSinks(#device)),);
                 }
                 K::Tensor => {
-                    return Ok(quote!(#pat => Some(#r::Tensor(#device)),));
-                }
-                K::GptOssMoe => quote!(GptOssMoe),
-                K::Fp8 | K::DeepSeekMoe | K::DeepSeekMoeFp8 => {
-                    let (source, kind) = (f.base.clone(), f.kind.clone());
-                    return Err(UnboundKind { source, kind });
+                    return quote!(#pat => Some(#r::Tensor(#device)),);
                 }
             };
-            Ok(quote!(#pat => Some(#r::#bundle(#field)),))
+            quote!(#pat => Some(#r::#bundle(#field)),)
         });
-        let arms = arms.collect::<Result<Vec<_>, _>>()?;
+        let arms = arms.collect::<Vec<_>>();
         let names = self.families.iter().map(|f| f.base.as_str());
         let layered = self.families.iter().any(|f| f.kind != WeightKind::CosSin);
         let layer = if layered {
@@ -264,11 +249,11 @@ impl SourceManifest {
             }
         };
         let named = self.named.clone();
-        Ok(Resolver {
+        Resolver {
             tokens,
             typed,
             named,
-        })
+        }
     }
 }
 
@@ -703,7 +688,7 @@ pub fn lower_canonical(
             as_stored_sources.extend(
                 sources_of_row
                     .iter()
-                    .filter(|s| s.kind == WeightKind::AffineQuantEmbedding)
+                    .filter(|s| s.kind == WeightKind::Embedding)
                     .map(|s| s.ix),
             );
         }

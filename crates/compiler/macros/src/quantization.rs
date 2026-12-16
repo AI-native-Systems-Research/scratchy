@@ -82,6 +82,33 @@ pub struct QuantizationConfig {
     pub modules_to_not_convert: Vec<String>,
     /// Whether the checkpoint quantizes its KV cache ([`KvCacheScheme`]).
     pub kv_cache_scheme: KvCacheScheme,
+    /// Every storage the scheme states (its default, overrides and modules), each once.
+    pub storages: Vec<Storage>,
+    /// How its exporter lays out a MoE's experts (the scheme's `experts`).
+    pub experts: ExpertLayout,
+}
+
+/// How a quantized checkpoint holds an expert bank's projections: the exporter's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertLayout {
+    /// Each projection's experts one `[E, N, K]` tensor (mlx_lm).
+    Stacked,
+    /// Each expert's own `[N, K]` tensor (llm-compressor).
+    PerExpert,
+}
+
+/// A `scheme` block's `experts`.
+fn expert_layout(
+    scheme: &serde_json::Map<String, serde_json::Value>,
+) -> Result<ExpertLayout, ParseError> {
+    match scheme.get("experts").and_then(|v| v.as_str()) {
+        Some("stacked") => Ok(ExpertLayout::Stacked),
+        Some("per_expert") => Ok(ExpertLayout::PerExpert),
+        _ => Err(ParseError::BadField {
+            field: "scheme.experts",
+            reason: "missing, or neither `stacked` nor `per_expert`",
+        }),
+    }
 }
 
 /// ⭐ THE CHECKPOINT'S KV CACHE SCHEME — the scheme's `kv_cache`, compressed-tensors'
@@ -222,41 +249,25 @@ fn storages() -> &'static serde_json::Map<String, serde_json::Value> {
     })
 }
 
-/// A number format, as a storage's `elem` / `word` states it: `e<E>m<M>` a signed float of `E`
-/// exponent and `M` mantissa bits (`ue<E>m<M>` unsigned), `u<N>` / `i<N>` an integer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Number {
-    Float { signed: bool, exp: u8, man: u8 },
-    Uint(u8),
-    Int(u8),
-}
+pub use scratchy_tensors::stored::Number;
 
-impl Number {
-    /// Its width in bits.
-    pub const fn bits(self) -> u32 {
-        match self {
-            Self::Float { signed, exp, man } => signed as u32 + exp as u32 + man as u32,
-            Self::Uint(n) | Self::Int(n) => n as u32,
-        }
-    }
-
-    fn parse(text: &str) -> Option<Self> {
-        let width = |s: &str| s.parse::<u8>().ok().filter(|&n| n > 0);
-        let float = |s: &str, signed| {
-            let (exp, man) = s.strip_prefix('e')?.split_once('m')?;
-            Some(Self::Float {
-                signed,
-                exp: width(exp)?,
-                man: man.parse().ok()?,
-            })
-        };
-        match text.as_bytes() {
-            [b'u', b'e', ..] => float(&text[1..], false),
-            [b'e', ..] => float(text, true),
-            [b'u', ..] => width(&text[1..]).map(Self::Uint),
-            [b'i', ..] => width(&text[1..]).map(Self::Int),
-            _ => None,
-        }
+/// The number format `text` names (`e4m3`, `ue8m0`, `u4`, `i8`); `None` for no number.
+fn parse_number(text: &str) -> Option<Number> {
+    let width = |s: &str| s.parse::<u8>().ok().filter(|&n| n > 0);
+    let float = |s: &str, signed| {
+        let (exp, man) = s.strip_prefix('e')?.split_once('m')?;
+        Some(Number::Float {
+            signed,
+            exp: width(exp)?,
+            man: man.parse().ok()?,
+        })
+    };
+    match text.as_bytes() {
+        [b'u', b'e', ..] => float(&text[1..], false),
+        [b'e', ..] => float(text, true),
+        [b'u', ..] => width(&text[1..]).map(Number::Uint),
+        [b'i', ..] => width(&text[1..]).map(Number::Int),
+        _ => None,
     }
 }
 
@@ -283,12 +294,21 @@ pub enum Extent {
     Whole(Axis),
 }
 
-/// A weight's codes: the tensor at `suffix`, each code an `elem`, packed into `word`s.
+/// A code's element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CodesElem {
+    /// A number format the storage names, packed into `word`s (the code's own width when it
+    /// fills its word).
+    Stated { elem: Number, word: Number },
+    /// The model's activation dtype: a dense weight, its floats cast to it.
+    Act,
+}
+
+/// A weight's codes: the tensor at `suffix`, each code an `elem`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CodesTensor {
     pub suffix: String,
-    pub elem: Number,
-    pub word: Number,
+    pub elem: CodesElem,
 }
 
 /// A scale or offset tensor: one `elem` per `block` of the operand.
@@ -299,9 +319,9 @@ pub struct Blocked {
     pub block: [Extent; 2],
 }
 
-/// Whether a storage adds an offset to each scaled block.
+/// Whether a storage holds a tensor of one element per block (a scale, an offset).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Offset {
+pub enum Blocks {
     Absent,
     Stored(Blocked),
 }
@@ -327,14 +347,14 @@ pub enum Act {
 }
 
 /// A storage of `schemes.json` at the parameters a scheme gives it: the tensors a weight stored
-/// so holds. `w = decode(codes) · scale[block] (+ offset[block])`.
+/// so holds. `w = decode(codes) (· scale[block]) (+ offset[block])`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Storage {
     pub name: String,
     pub params: Vec<(String, u32)>,
     pub codes: CodesTensor,
-    pub scale: Blocked,
-    pub offset: Offset,
+    pub scale: Blocks,
+    pub offset: Blocks,
     pub act: Act,
 }
 
@@ -425,8 +445,7 @@ impl Storage {
             })
         }
         let number = |s: String, of: &str| {
-            Number::parse(&s)
-                .ok_or_else(|| bad(format!("`{of}` element `{s}` is no number format")))
+            parse_number(&s).ok_or_else(|| bad(format!("`{of}` element `{s}` is no number format")))
         };
         let only = |role: &serde_json::Map<String, serde_json::Value>,
                     of: &str,
@@ -474,14 +493,37 @@ impl Storage {
         };
         let codes = role("codes")?;
         only(codes, "codes", &["suffix", "elem", "word"])?;
-        let elem = number(
-            text(field(name, codes, "elem", "codes")?, "codes")?,
-            "codes",
-        )?;
-        let word = match codes.get("word") {
-            Some(w) => number(text(w, "codes")?, "codes")?,
-            None => elem,
+        let elem = match (
+            text(field(name, codes, "elem", "codes")?, "codes")?.as_str(),
+            codes.get("word"),
+        ) {
+            ("act", None) => CodesElem::Act,
+            ("act", Some(_)) => {
+                return Err(bad(
+                    "`codes` of the activation's element pack into no word".into()
+                ));
+            }
+            (elem, word) => {
+                let elem = number(elem.to_string(), "codes")?;
+                let word = match word {
+                    Some(w) => number(text(w, "codes")?, "codes")?,
+                    None => elem,
+                };
+                CodesElem::Stated { elem, word }
+            }
         };
+        let stored = |key: &str| -> Result<Blocks, ParseError> {
+            match def.get(key) {
+                None => Ok(Blocks::Absent),
+                Some(_) => Ok(Blocks::Stored(blocked(key)?)),
+            }
+        };
+        let (scale, offset) = (stored("scale")?, stored("offset")?);
+        if let (Blocks::Absent, Blocks::Stored(_)) = (&scale, &offset) {
+            return Err(bad(
+                "an `offset` is added to a scaled block, and it has no `scale`".into(),
+            ));
+        }
         let act = match def.get("act") {
             None => Act::Unquantized,
             Some(_) => {
@@ -502,13 +544,9 @@ impl Storage {
             codes: CodesTensor {
                 suffix: text(field(name, codes, "suffix", "codes")?, "codes")?,
                 elem,
-                word,
             },
-            scale: blocked("scale")?,
-            offset: match def.get("offset") {
-                None => Offset::Absent,
-                Some(_) => Offset::Stored(blocked("offset")?),
-            },
+            scale,
+            offset,
             act,
             params,
         })
@@ -579,10 +617,17 @@ impl Storage {
     /// What the compiler's weight forms make of this storage: packed codes of a
     /// [`scratchy_tensors::codes`] row (matched by its scale's element and whether it has an
     /// offset, at the code width and the scale's group), or unpacked 8-bit float codes.
-    fn form(&self) -> Result<StorageFormat, ParseError> {
+    pub(crate) fn form(&self) -> Result<StorageFormat, ParseError> {
         let untaken = || ParseError::Untaken(self.name.clone());
-        if self.codes.word != self.codes.elem {
-            let scale = match self.scale.elem {
+        let (elem, word) = match self.codes.elem {
+            CodesElem::Act => return Ok(StorageFormat::Dense),
+            CodesElem::Stated { elem, word } => (elem, word),
+        };
+        let Blocks::Stored(scale) = &self.scale else {
+            return Err(untaken());
+        };
+        if word != elem {
+            let scale_elem = match scale.elem {
                 ScaleElem::Checkpoint => scratchy_tensors::CodesScale::Float,
                 ScaleElem::Stated(Number::Float {
                     signed: false,
@@ -591,21 +636,21 @@ impl Storage {
                 }) => scratchy_tensors::CodesScale::E8m0,
                 ScaleElem::Stated(_) => return Err(untaken()),
             };
-            let [Extent::Count(1), Extent::Count(group)] = self.scale.block else {
+            let [Extent::Count(1), Extent::Count(group)] = scale.block else {
                 return Err(untaken());
             };
-            let biased = matches!(self.offset, Offset::Stored(_));
+            let biased = matches!(self.offset, Blocks::Stored(_));
             let row = (scratchy_tensors::CodesFormat::ALL.iter())
-                .find(|f| f.scale() == scale && f.has_biases() == biased)
+                .find(|f| f.scale() == scale_elem && f.has_biases() == biased)
                 .ok_or_else(untaken)?;
-            return scratchy_tensors::Codes::new(*row, self.codes.elem.bits(), group)
+            return scratchy_tensors::Codes::new(*row, elem.bits(), group)
                 .map(StorageFormat::Mlx)
                 .ok_or_else(untaken);
         }
-        let Number::Float { .. } = self.codes.elem else {
+        let Number::Float { .. } = elem else {
             return Err(untaken());
         };
-        if self.codes.elem.bits() != 8 {
+        if elem.bits() != 8 {
             return Err(untaken());
         }
         let scheme = match &self.act {
@@ -619,7 +664,7 @@ impl Storage {
             } => Fp8ActivationScheme::Dynamic,
             Act::Unquantized => return Err(untaken()),
         };
-        let block_size = match self.scale.block {
+        let block_size = match scale.block {
             [Extent::Count(bn), Extent::Count(bk)] if bn > 1 => Some([bn, bk]),
             _ => None,
         };
@@ -633,11 +678,27 @@ impl Storage {
             _ => Err(ParseError::Untaken(self.name.clone())),
         }
     }
+
+    /// A code's bits and its word's, as a ratio: a row of `K` codes fills `K · code / word`
+    /// words. Codes that fill their word (8-bit floats, a dense weight's) are one to one.
+    pub fn packing(&self) -> (u32, u32) {
+        match self.codes.elem {
+            CodesElem::Stated { elem, word } => (elem.bits(), word.bits()),
+            CodesElem::Act => (1, 1),
+        }
+    }
+
+    /// The storage a weight no scheme quantizes is held at: `schemes.json`'s `dense`.
+    pub fn dense() -> Self {
+        Self::instantiate("dense", Vec::new())
+            .unwrap_or_else(|e| panic!("schemes.json's `dense` storage: {e:?}"))
+    }
 }
 
 /// The keys of a config's `scheme` block.
-const SCHEME_KEYS: [&str; 7] = [
+const SCHEME_KEYS: [&str; 8] = [
     "default",
+    "experts",
     "embedding",
     "overrides",
     "modules",
@@ -652,21 +713,31 @@ fn entries(
     obj: &serde_json::Map<String, serde_json::Value>,
     block: &'static str,
     default: &Storage,
-) -> Result<Vec<(String, scratchy_tensors::Codes)>, ParseError> {
+) -> Result<Vec<(String, Storage)>, ParseError> {
     let Some(map) = obj.get(block) else {
         return Ok(Vec::new());
     };
     let map = map.as_object().ok_or(ParseError::NotAnObject(block))?;
     let mut out = (map.iter())
-        .map(|(k, v)| {
-            Ok((
-                k.clone(),
-                Storage::of_entry(v, block, default)?.packed_codes()?,
-            ))
-        })
+        .map(|(k, v)| Ok((k.clone(), Storage::of_entry(v, block, default)?)))
         .collect::<Result<Vec<_>, ParseError>>()?;
     out.sort();
     Ok(out)
+}
+
+/// `entries`' storages' packed codes.
+fn packed(
+    entries: &[(String, Storage)],
+) -> Result<Vec<(String, scratchy_tensors::Codes)>, ParseError> {
+    (entries.iter())
+        .map(|(k, s)| Ok((k.clone(), s.packed_codes()?)))
+        .collect()
+}
+
+/// `stated`, each storage once.
+fn distinct(stated: impl IntoIterator<Item = Storage>) -> Vec<Storage> {
+    let set: std::collections::BTreeSet<Storage> = stated.into_iter().collect();
+    set.into_iter().collect()
 }
 
 impl QuantizationConfig {
@@ -699,8 +770,23 @@ impl QuantizationConfig {
                 reason: "not a bool",
             })?,
         };
-        let bits_overrides = entries(obj, "overrides", &default)?;
-        let per_module = entries(obj, "modules", &default)?;
+        let overrides = entries(obj, "overrides", &default)?;
+        let modules = entries(obj, "modules", &default)?;
+        let storages = distinct(
+            std::iter::once(default.clone())
+                .chain(overrides.iter().map(|(_, s)| s.clone()))
+                .chain(modules.iter().map(|(_, s)| s.clone())),
+        );
+        let (bits_overrides, per_module) = match default.form()? {
+            StorageFormat::Mlx(_) => (packed(&overrides)?, packed(&modules)?),
+            _ if overrides.is_empty() && modules.is_empty() => (Vec::new(), Vec::new()),
+            _ => {
+                return Err(ParseError::BadField {
+                    field: "scheme",
+                    reason: "a storage of unpacked codes takes no embedding, overrides or modules",
+                });
+            }
+        };
         let method = match default.form()? {
             StorageFormat::Mlx(codes) => QuantMethod::Mlx {
                 codes,
@@ -735,6 +821,7 @@ impl QuantizationConfig {
             })
             .collect::<Result<_, _>>()?,
         };
+        let experts = expert_layout(obj)?;
         let kv_cache_scheme = match obj.get("kv_cache") {
             None => KvCacheScheme::Absent,
             Some(serde_json::Value::Object(_)) => KvCacheScheme::Stated,
@@ -746,6 +833,8 @@ impl QuantizationConfig {
             method,
             modules_to_not_convert,
             kv_cache_scheme,
+            storages,
+            experts,
         }))
     }
 
@@ -755,10 +844,14 @@ impl QuantizationConfig {
     /// target stores them (`ModelParams::lent_quantization`). `Ok(None)` when the scheme states no
     /// sidecar.
     pub fn parse_sidecar(root: &serde_json::Value) -> Result<Option<Self>, ParseError> {
-        let Some(sidecar) = root.get("scheme").and_then(|s| s.get("sidecar")) else {
+        let Some(scheme) = root.get("scheme").and_then(|s| s.as_object()) else {
             return Ok(None);
         };
-        let codes = Storage::of_stated(sidecar, "sidecar")?.packed_codes()?;
+        let Some(sidecar) = scheme.get("sidecar") else {
+            return Ok(None);
+        };
+        let storage = Storage::of_stated(sidecar, "sidecar")?;
+        let codes = storage.packed_codes()?;
         Ok(Some(Self {
             method: QuantMethod::Mlx {
                 codes,
@@ -768,7 +861,15 @@ impl QuantizationConfig {
             },
             modules_to_not_convert: Vec::new(),
             kv_cache_scheme: KvCacheScheme::Absent,
+            storages: vec![storage],
+            experts: expert_layout(scheme)?,
         }))
+    }
+
+    /// The storage this scheme states whose weight form is `form`: within one scheme a form is
+    /// one storage's.
+    pub fn storage(&self, form: &StorageFormat) -> Option<&Storage> {
+        (self.storages.iter()).find(|s| matches!(s.form(), Ok(f) if &f == form))
     }
 }
 
@@ -865,7 +966,29 @@ pub fn mlx_role_codes(
     index: Option<UnrollIndex>,
 ) -> Option<scratchy_tensors::Codes> {
     let QuantMethod::Mlx {
-        codes,
+        codes, per_module, ..
+    } = method
+    else {
+        return None;
+    };
+    match mlx_named_codes(program, method, dotted_role, index) {
+        Some(named) => Some(named),
+        None if per_module.is_empty() => Some(*codes),
+        None => None,
+    }
+}
+
+/// The storage an MLX checkpoint NAMES a weight-role at, the section default aside: its per-module
+/// map's entry when the map is authoritative, else a suffix `bits_overrides` entry. A bare
+/// parameter (no linear, which the exporter's default reaches) is quantized only where named.
+/// `None` for a non-MLX method, or a role nothing names.
+pub fn mlx_named_codes(
+    program: &Program,
+    method: &QuantMethod,
+    dotted_role: &str,
+    index: Option<UnrollIndex>,
+) -> Option<scratchy_tensors::Codes> {
+    let QuantMethod::Mlx {
         bits_overrides,
         per_module,
         ..
@@ -876,10 +999,9 @@ pub fn mlx_role_codes(
     if !per_module.is_empty() {
         return per_module_lookup(program, per_module, dotted_role, index);
     }
-    let overridden = bits_overrides
-        .iter()
-        .find(|(suffix, _)| dotted_role.ends_with(suffix.as_str()));
-    Some(overridden.map_or(*codes, |&(_, at)| at))
+    (bits_overrides.iter())
+        .find(|(suffix, _)| dotted_role.ends_with(suffix.as_str()))
+        .map(|&(_, at)| at)
 }
 
 /// Effective on-disk bits for an arbitrary MLX-affine weight-role ([`mlx_role_codes`]) — used by
@@ -908,62 +1030,6 @@ pub fn affine_role_widths(
     codes.is_affine().then(|| (codes.group(), codes.bits()))
 }
 
-/// Each routed-expert projection's on-disk affine width, in the bank's own form — the compile-time
-/// twin of the runtime `layers_moe::ExpertBits` the loaders take, which [`Self::tokens`] names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExpertBits {
-    /// A gated bank's `gate_proj` / `up_proj` / `down_proj`.
-    Gated { gate: u32, up: u32, down: u32 },
-    /// An ungated bank's `fc1` / `fc2` (Nemotron-H's `SwitchMLP`).
-    Ungated { fc1: u32, fc2: u32 },
-}
-
-impl ExpertBits {
-    /// The widths of the gate, up and down projections, as the expert-step records index them
-    /// (`None`: a projection the bank does not have).
-    pub const fn projections(self) -> [Option<u32>; 3] {
-        match self {
-            Self::Gated { gate, up, down } => [Some(gate), Some(up), Some(down)],
-            Self::Ungated { fc1, fc2 } => [None, Some(fc1), Some(fc2)],
-        }
-    }
-
-    /// The width of the projection the activation reads (a gated bank's up, an ungated `fc1`).
-    pub const fn up(self) -> u32 {
-        match self {
-            Self::Gated { up, .. } => up,
-            Self::Ungated { fc1, .. } => fc1,
-        }
-    }
-
-    /// Each projection's on-disk leaf under the bank, with its width.
-    pub fn leaves(self) -> Vec<(&'static str, u32)> {
-        match self {
-            Self::Gated { gate, up, down } => {
-                vec![("gate_proj", gate), ("up_proj", up), ("down_proj", down)]
-            }
-            Self::Ungated { fc1, fc2 } => vec![("fc1", fc1), ("fc2", fc2)],
-        }
-    }
-
-    /// The runtime value's constructor, as emitted code names it.
-    pub fn tokens(self) -> proc_macro2::TokenStream {
-        let lit = proc_macro2::Literal::u32_unsuffixed;
-        match self {
-            Self::Gated { gate, up, down } => {
-                let (g, u, d) = (lit(gate), lit(up), lit(down));
-                quote::quote! {
-                    crate::__gpu::layers_moe::ExpertBits::Gated { gate: #g, up: #u, down: #d }
-                }
-            }
-            Self::Ungated { fc1, fc2 } => {
-                let (a, b) = (lit(fc1), lit(fc2));
-                quote::quote! { crate::__gpu::layers_moe::ExpertBits::Ungated { fc1: #a, fc2: #b } }
-            }
-        }
-    }
-}
-
 /// Each routed-expert projection's storage, in the bank's own form ([`moe_expert_codes`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpertCodes {
@@ -990,18 +1056,25 @@ impl ExpertCodes {
         }
     }
 
-    /// The widths alone, as the MLX-affine bank loaders take them.
-    pub const fn bits(self) -> ExpertBits {
+    /// The gate, up and down projections' storages, as the expert-step records index them
+    /// (`None`: a projection the bank does not have).
+    pub const fn projections(self) -> [Option<scratchy_tensors::Codes>; 3] {
         match self {
-            Self::Gated { gate, up, down } => ExpertBits::Gated {
-                gate: gate.bits(),
-                up: up.bits(),
-                down: down.bits(),
-            },
-            Self::Ungated { fc1, fc2 } => ExpertBits::Ungated {
-                fc1: fc1.bits(),
-                fc2: fc2.bits(),
-            },
+            Self::Gated { gate, up, down } => [Some(gate), Some(up), Some(down)],
+            Self::Ungated { fc1, fc2 } => [None, Some(fc1), Some(fc2)],
+        }
+    }
+
+    /// The storage of the projection `role` (an ungated bank's `fc1` is its up, `fc2` its down);
+    /// `None` for a role that is no projection of the bank.
+    pub const fn of(self, role: crate::bundles::BundleRole) -> Option<scratchy_tensors::Codes> {
+        use crate::bundles::BundleRole as R;
+        let [gate, up, down] = self.projections();
+        match role {
+            R::Gate => gate,
+            R::Up => up,
+            R::Down => down,
+            _ => None,
         }
     }
 }
@@ -1062,19 +1135,6 @@ pub fn moe_expert_codes(
             fc2: proj("fc2"),
         },
     })
-}
-
-/// Each routed-expert projection's bit-width for a MoE bundle under an MLX method: the widths of
-/// [`moe_expert_codes`], the one resolver. `None` for non-MLX methods, so the caller keeps the
-/// storage-format bits.
-pub fn affine_moe_expert_bits(
-    program: &Program,
-    method: &QuantMethod,
-    moe_prefix: &str,
-    index: Option<UnrollIndex>,
-    body: scratchy_subtile::subtile_ir::ExpertBody,
-) -> Option<ExpertBits> {
-    moe_expert_codes(program, method, moe_prefix, index, body).map(ExpertCodes::bits)
 }
 
 /// The DSL role of the embedding table: the weight an `embed(..)` op gathers from
@@ -1147,7 +1207,7 @@ pub fn affine_embed_bits(method: &QuantMethod, embed_role: &str) -> Option<u32> 
     }
 }
 
-/// The expert storage a Dense/verbatim config's op-keyed MoE plans and bridges take (that config
+/// The expert storage a Dense/verbatim config's op-keyed MoE bridge takes (that config
 /// is never the runtime-selected specialization): MLX-affine 4-bit in groups of 64.
 pub const DENSE_CONFIG_EXPERT_CODES: scratchy_tensors::Codes =
     match scratchy_tensors::Codes::affine(4, 64) {
@@ -1189,6 +1249,109 @@ pub fn ignore_regex_matches(pattern: &str, module: &str) -> bool {
         })
 }
 
+/// The scheme weight `id` is stored by: the model's own, or, for a weight its target lends the
+/// model, the target's.
+pub fn quantization_of<'m>(
+    program: &Program,
+    fuf: &Fuf,
+    id: WeightId,
+    model: &'m ModelParams,
+) -> Option<&'m QuantizationConfig> {
+    let lent = scratchy_forward_compiler::LentWeight::ALL
+        .into_iter()
+        .any(|w| crate::codegen::lent_weight_id(program, fuf, model, w) == Some(id));
+    match lent {
+        true => model.lent_quantization(),
+        false => model.quantization.as_ref(),
+    }
+}
+
+/// The storage weight `id` at `index` is held at: the one its scheme states whose weight form is
+/// [`storage_format_for_weight`]'s answer; `None` for a dense weight.
+pub fn storage_for_weight(
+    program: &Program,
+    fuf: &Fuf,
+    id: WeightId,
+    index: Option<UnrollIndex>,
+    model: &ModelParams,
+) -> Option<Storage> {
+    scheme_storage_for_weight(program, fuf, id, index, model).map(|(_, storage)| storage)
+}
+
+/// The storage weight `id` at `index` is held at, with the scheme stating it; `None` for a dense
+/// weight.
+pub fn scheme_storage_for_weight<'m>(
+    program: &Program,
+    fuf: &Fuf,
+    id: WeightId,
+    index: Option<UnrollIndex>,
+    model: &'m ModelParams,
+) -> Option<(&'m QuantizationConfig, Storage)> {
+    let form = storage_format_for_weight(program, fuf, id, index, model);
+    if form == StorageFormat::Dense {
+        return None;
+    }
+    let qc = quantization_of(program, fuf, id, model);
+    let stored = qc.and_then(|qc| Some((qc, qc.storage(&form)?.clone())));
+    Some(stored.unwrap_or_else(|| {
+        panic!(
+            "{}: weight `{}` is stored {form:?}, which no storage of its scheme is",
+            model.name,
+            program.weights.path(id).join(".")
+        )
+    }))
+}
+
+/// The storage a bundle's matrix role laid out `layout` (a linear of its own, `router.proj`, or a
+/// bare parameter, a corrected router's `gate`) is held at under the scheme of the bundle's weight
+/// `id`, at its unrolled layer `index`: `schemes.json`'s `dense` where no scheme quantizes it (an
+/// `ignore` entry naming it, an MLX map leaving it dense), else its scheme's ([`method_format`]
+/// for a linear; a bare parameter only where its checkpoint names it, [`mlx_named_codes`]).
+pub fn role_storage(
+    program: &Program,
+    fuf: &Fuf,
+    id: WeightId,
+    index: Option<UnrollIndex>,
+    model: &ModelParams,
+    layout: scratchy_tensors::bundle_roles::Layout,
+) -> Storage {
+    use scratchy_tensors::bundle_roles::Layout;
+    let (Layout::Linear(leaf) | Layout::Param(leaf)) = layout else {
+        panic!(
+            "{}: a {layout:?} role is no matrix held at a storage",
+            model.name
+        );
+    };
+    let Some(qc) = quantization_of(program, fuf, id, model) else {
+        return Storage::dense();
+    };
+    let dotted = format!("{}.{leaf}", program.weights.path(id).join("."));
+    let module = || {
+        let prefix =
+            crate::codegen::safetensors_prefix(program.weight_naming(), &model.arch, id, index);
+        format!("{prefix}.{leaf}")
+    };
+    if ignored(qc, &dotted, module) {
+        return Storage::dense();
+    }
+    let form = match layout {
+        Layout::Param(_) => match mlx_named_codes(program, &qc.method, &dotted, index) {
+            Some(codes) => StorageFormat::Mlx(codes),
+            None => StorageFormat::Dense,
+        },
+        _ => method_format(program, qc, &dotted, index),
+    };
+    if form == StorageFormat::Dense {
+        return Storage::dense();
+    }
+    qc.storage(&form).cloned().unwrap_or_else(|| {
+        panic!(
+            "{}: `{dotted}` is stored {form:?}, which no storage of its scheme is",
+            model.name
+        )
+    })
+}
+
 /// Resolve the storage format of a single weight from the model's
 /// scheme: excluded, tied-head, embedding and
 /// non-matmul weights stay `Dense`; the rest take the method's format.
@@ -1199,15 +1362,7 @@ pub fn storage_format_for_weight(
     index: Option<UnrollIndex>,
     model: &ModelParams,
 ) -> StorageFormat {
-    // A weight its target lends the model is stored as the target stores it.
-    let lent = scratchy_forward_compiler::LentWeight::ALL
-        .into_iter()
-        .any(|w| crate::codegen::lent_weight_id(program, fuf, model, w) == Some(id));
-    let quantization = match lent {
-        true => model.lent_quantization(),
-        false => model.quantization.as_ref(),
-    };
-    let Some(qc) = quantization else {
+    let Some(qc) = quantization_of(program, fuf, id, model) else {
         return StorageFormat::Dense;
     };
 
@@ -1216,10 +1371,8 @@ pub fn storage_format_for_weight(
     // A regex entry names the module by its full checkpoint path, per unrolled layer.
     let module =
         || crate::codegen::safetensors_prefix(program.weight_naming(), &model.arch, id, index);
-    for excl in &qc.modules_to_not_convert {
-        if ignore_entry_matches(excl, &dotted, module) {
-            return StorageFormat::Dense;
-        }
+    if ignored(qc, &dotted, module) {
+        return StorageFormat::Dense;
     }
 
     // Tied lm_head: no on-disk `lm_head.*`; the codegen FieldLoad
@@ -1231,16 +1384,10 @@ pub fn storage_format_for_weight(
     // For MLX-affine the on-disk embed_tokens is itself quantized
     // (`model.embed_tokens.{weight,scales,biases}` is the affine
     // triple — confirmed across every mlx-community 4bit repo
-    // sampled in P0). Pre-P6, the load path CPU-dequantized the
-    // embedding (`Embedding::load_affine_dequant` → BF16 Dense),
-    // so the tied lm_head saw a Dense tensor and routed through
-    // the dense gemm. P6 lifts the embedding to forward-time gather
-    // + dequant, which means the
-    // embed buffer triple stays quantized at runtime — the tied
-    // lm_head must now also see Affine storage so the solver
-    // picks the affine qmm and the codegen
-    // `AffineTiedToEmbedding` arm emits an `AffineQuantLinear` sharing
-    // the embed's packed buffers.
+    // sampled in P0) and gathered quantized at forward time, so the
+    // tied lm_head sees the table's Affine storage: the solver picks
+    // the affine qmm and the codegen's stored load (`StoredSource::Tied`)
+    // holds the table's own struct.
     if is_tied_head(model, &dotted) {
         let tied_role = tied_table_role(program, &embed_role);
         if let QuantMethod::Mlx {
@@ -1380,6 +1527,22 @@ pub fn storage_format_for_weight(
         };
     }
 
+    method_format(program, qc, &dotted, index)
+}
+
+/// Whether an `ignore` entry of `qc` names the weight at `dotted` (its checkpoint `module` path,
+/// for a regex entry), which holds it dense.
+fn ignored(qc: &QuantizationConfig, dotted: &str, module: impl Fn() -> String) -> bool {
+    (qc.modules_to_not_convert.iter()).any(|e| ignore_entry_matches(e, dotted, &module))
+}
+
+/// The format `qc`'s method holds the matmul weight at `dotted`, at unrolled layer `index`, in.
+fn method_format(
+    program: &Program,
+    qc: &QuantizationConfig,
+    dotted: &str,
+    index: Option<UnrollIndex>,
+) -> StorageFormat {
     match qc.method {
         QuantMethod::Fp8 { scheme, block_size } => StorageFormat::Fp8 { scheme, block_size },
         // MLX-native: [`mlx_role_codes`]'s law — a per-module (OptiQ) map's membership is
@@ -1388,7 +1551,7 @@ pub fn storage_format_for_weight(
         // independently; absent = Dense), else the uniform default with a per-role suffix
         // override (Gemma4-12B: 8-bit MLP projections; WeightIds are layer-agnostic so
         // `mlp.gate_proj` covers every layer).
-        QuantMethod::Mlx { .. } => match mlx_role_codes(program, &qc.method, &dotted, index) {
+        QuantMethod::Mlx { .. } => match mlx_role_codes(program, &qc.method, dotted, index) {
             Some(codes) => StorageFormat::Mlx(codes),
             None => StorageFormat::Dense,
         },
@@ -1446,6 +1609,7 @@ mod tests {
         let v = json(
             r#"{
                 "scheme": {
+                    "experts": "stacked",
                     "default": {"storage": "mlx-affine", "bits": 4, "group_size": 64},
                     "overrides": {
                         "mlp.gate_proj": {"bits": 8},
@@ -1486,6 +1650,7 @@ mod tests {
     /// L6 experts 4-bit; router 8-bit).
     const OPTIQ_SLICE: &str = r#"{
         "scheme": {
+            "experts": "stacked",
             "default": {"storage": "mlx-affine", "group_size": 64, "bits": 4},
             "modules": {
             "language_model.model.embed_tokens": { "bits": 8, "group_size": 64 },
@@ -1617,6 +1782,7 @@ mod tests {
     /// map does not list them.
     const NEMOTRON_SUPER_OPTIQ_SLICE: &str = r#"{
         "scheme": {
+            "experts": "stacked",
             "default": {"storage": "mlx-affine", "group_size": 64, "bits": 4},
             "modules": {
             "backbone.layers.0.mixer.in_proj": { "bits": 4, "group_size": 64 },
@@ -1658,30 +1824,43 @@ mod tests {
         }
     }
 
-    /// ONE resolver gives each routed-expert projection its own width: the 4/2 split bundle of
+    /// Each projection's width of a bank's storages ([`ExpertCodes::projections`]).
+    fn projection_bits(codes: Option<ExpertCodes>) -> Option<[Option<u32>; 3]> {
+        codes.map(|c| c.projections().map(|p| p.map(|c| c.bits())))
+    }
+
+    /// ONE resolver gives each routed-expert projection its own storage: the 4/2 split bundle of
     /// layer 8 resolves apart — through the DSL role the step records ask by (`moe`) and the
     /// layer-0 safetensors prefix the loader plans by alike — and its neighbours resolve whole.
     #[test]
-    fn affine_moe_expert_bits_resolves_each_projection_of_a_split_bundle() {
+    fn moe_expert_codes_resolves_each_projection_of_a_split_bundle() {
+        use crate::bundles::BundleRole;
         use scratchy_subtile::subtile_ir::{ExpertBody, UngatedAct};
         let (method, program) = (method_of(NEMOTRON_SUPER_OPTIQ_SLICE), nemotron_program());
         let relu2 = ExpertBody::Ungated(UngatedAct::Relu2);
         let at = |prefix: &str, layer: u64| {
-            affine_moe_expert_bits(&program, &method, prefix, Some(UnrollIndex(layer)), relu2)
+            moe_expert_codes(&program, &method, prefix, Some(UnrollIndex(layer)), relu2)
         };
         for prefix in ["moe", "backbone.layers.0.mixer"] {
-            assert_eq!(at(prefix, 8), Some(ExpertBits::Ungated { fc1: 4, fc2: 2 }));
-            assert_eq!(at(prefix, 10), Some(ExpertBits::Ungated { fc1: 2, fc2: 2 }));
-            assert_eq!(at(prefix, 1), Some(ExpertBits::Ungated { fc1: 4, fc2: 4 }));
+            assert_eq!(
+                projection_bits(at(prefix, 8)),
+                Some([None, Some(4), Some(2)])
+            );
+            assert_eq!(
+                projection_bits(at(prefix, 10)),
+                Some([None, Some(2), Some(2)])
+            );
+            assert_eq!(
+                projection_bits(at(prefix, 1)),
+                Some([None, Some(4), Some(4)])
+            );
         }
+        let split = at("moe", 8).expect("an MLX method");
         assert_eq!(
-            ExpertBits::Ungated { fc1: 4, fc2: 2 }.projections(),
+            [BundleRole::Gate, BundleRole::Up, BundleRole::Down]
+                .map(|r| split.of(r).map(|c| c.bits())),
             [None, Some(4), Some(2)],
             "an ungated bank has no gate; fc1 is its up projection, fc2 its down"
-        );
-        assert_eq!(
-            ExpertBits::Ungated { fc1: 4, fc2: 2 }.leaves(),
-            vec![("fc1", 4), ("fc2", 2)]
         );
     }
 
@@ -1707,51 +1886,45 @@ mod tests {
     }
 
     /// Without a per-module map the gated projections share the bank's width — the section
-    /// default, or a `bits_overrides` suffix naming the bank — exactly as the one width the
-    /// resolver returned before it was per projection.
+    /// default, or a `bits_overrides` suffix naming the bank.
     #[test]
     fn uniform_affine_expert_bits_are_the_banks_one_width() {
         use scratchy_subtile::subtile_ir::{ExpertBody, GatedAct, UngatedAct};
         let program = Program::default();
         let silu = ExpertBody::Gated(GatedAct::Silu);
         let uniform = method_of(
-            r#"{"scheme": {"default": {"storage": "mlx-affine", "group_size": 64, "bits": 4}}}"#,
+            r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-affine", "group_size": 64, "bits": 4}}}"#,
         );
         assert_eq!(
-            affine_moe_expert_bits(&program, &uniform, "mlp", Some(UnrollIndex(3)), silu),
-            Some(ExpertBits::Gated {
-                gate: 4,
-                up: 4,
-                down: 4
-            })
+            projection_bits(moe_expert_codes(
+                &program,
+                &uniform,
+                "mlp",
+                Some(UnrollIndex(3)),
+                silu
+            )),
+            Some([Some(4); 3])
         );
         let relu2 = ExpertBody::Ungated(UngatedAct::Relu2);
         assert_eq!(
-            affine_moe_expert_bits(&program, &uniform, "moe", None, relu2),
-            Some(ExpertBits::Ungated { fc1: 4, fc2: 4 })
+            projection_bits(moe_expert_codes(&program, &uniform, "moe", None, relu2)),
+            Some([None, Some(4), Some(4)])
         );
         let overridden = method_of(
-            r#"{"scheme": {"default": {"storage": "mlx-affine", "group_size": 64, "bits": 4},
+            r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-affine", "group_size": 64, "bits": 4},
                 "overrides": {"mlp.switch_mlp": {"bits": 8}}}}"#,
         );
         assert_eq!(
-            affine_moe_expert_bits(&program, &overridden, "mlp", None, silu),
-            Some(ExpertBits::Gated {
-                gate: 8,
-                up: 8,
-                down: 8
-            })
+            projection_bits(moe_expert_codes(&program, &overridden, "mlp", None, silu)),
+            Some([Some(8); 3])
+        );
+        let fp8 = method_of(
+            r#"{"scheme": {"experts": "stacked", "default": {"storage": "fp8-per-tensor-dynamic"}}}"#,
         );
         assert_eq!(
-            affine_moe_expert_bits(
-                &program,
-                &method_of(r#"{"scheme": {"default": {"storage": "fp8-per-tensor-dynamic"}}}"#),
-                "mlp",
-                None,
-                silu
-            ),
+            projection_bits(moe_expert_codes(&program, &fp8, "mlp", None, silu)),
             None,
-            "a non-affine method keeps its storage format's bits"
+            "a non-MLX method resolves no MLX storage"
         );
     }
 
@@ -1787,7 +1960,7 @@ mod tests {
     /// A drift file's `scheme.modules` is its checkpoint's per-module map, entry for entry: the
     /// checkpoint's `quantization` keys of object value (its scalars are the section's own), each
     /// at the same `{bits, group_size}`. Returns the method the drift compiles to under the
-    /// preset `preset` (its default and `embedding` beneath the drift's map).
+    /// preset `preset` (its default, `embedding` and `experts` beneath the drift's map).
     fn drift_states_the_checkpoints_map(
         checkpoint: &serde_json::Value,
         drift: &serde_json::Value,
@@ -1807,7 +1980,7 @@ mod tests {
         );
         let preset = checked_in(&format!("../../models/quantization/presets/{preset}.json"));
         let mut compiled = drift.clone();
-        for key in ["default", "embedding"] {
+        for key in ["default", "embedding", "experts"] {
             compiled["scheme"][key] = preset["scheme"][key].clone();
         }
         QuantizationConfig::parse(&compiled)
@@ -1858,19 +2031,19 @@ mod tests {
         assert_eq!(moe_layers.len(), 40);
         for &layer in &moe_layers {
             let want = match layer {
-                8 => ExpertBits::Ungated { fc1: 4, fc2: 2 },
-                1 | 3 | 5 | 79 | 81 | 83 | 85 | 87 => ExpertBits::Ungated { fc1: 4, fc2: 4 },
-                _ => ExpertBits::Ungated { fc1: 2, fc2: 2 },
+                8 => [None, Some(4), Some(2)],
+                1 | 3 | 5 | 79 | 81 | 83 | 85 | 87 => [None, Some(4), Some(4)],
+                _ => [None, Some(2), Some(2)],
             };
             for prefix in ["moe", "backbone.layers.0.mixer"] {
                 assert_eq!(
-                    affine_moe_expert_bits(
+                    projection_bits(moe_expert_codes(
                         &program,
                         &method,
                         prefix,
                         Some(UnrollIndex(layer)),
                         relu2
-                    ),
+                    )),
                     Some(want),
                     "layer {layer} via `{prefix}`",
                 );
@@ -1962,31 +2135,19 @@ mod tests {
         for (layer, kind) in layer_types.iter().enumerate() {
             let layer = layer as u64;
             let want = match layer {
-                5..=41 => ExpertBits::Gated {
-                    gate: 2,
-                    up: 2,
-                    down: 2,
-                },
-                42 => ExpertBits::Gated {
-                    gate: 2,
-                    up: 2,
-                    down: 4,
-                },
-                _ => ExpertBits::Gated {
-                    gate: 4,
-                    up: 4,
-                    down: 4,
-                },
+                5..=41 => [Some(2); 3],
+                42 => [Some(2), Some(2), Some(4)],
+                _ => [Some(4); 3],
             };
             for prefix in ["mlp", "language_model.model.layers.0.mlp"] {
                 assert_eq!(
-                    affine_moe_expert_bits(
+                    projection_bits(moe_expert_codes(
                         &program,
                         &method,
                         prefix,
                         Some(UnrollIndex(layer)),
                         silu
-                    ),
+                    )),
                     Some(want),
                     "layer {layer} via `{prefix}`",
                 );
@@ -2068,7 +2229,7 @@ mod tests {
     fn rejects_per_module_bad_bits() {
         // A per-module width the storage does not declare must reject (no kernel).
         let v = json(
-            r#"{"scheme": {"default": {"storage": "mlx-affine", "bits": 4, "group_size": 64},
+            r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-affine", "bits": 4, "group_size": 64},
                 "modules": {
                     "language_model.model.layers.0.mlp.gate_proj": {"bits": 6, "group_size": 64}
                 }}}"#,
@@ -2086,19 +2247,19 @@ mod tests {
     fn a_storage_takes_only_its_declared_params() {
         assert!(
             QuantizationConfig::parse(&json(
-                r#"{"scheme": {"default": {"storage": "mlx-affine", "bits": 8, "group_size": 64}}}"#
+                r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-affine", "bits": 8, "group_size": 64}}}"#
             ))
             .is_ok()
         );
         assert!(matches!(
             QuantizationConfig::parse(&json(
-                r#"{"scheme": {"default": {"storage": "mlx-mxfp4", "group_size": 64}}}"#
+                r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-mxfp4", "group_size": 64}}}"#
             )),
             Err(ParseError::Param { ref param, .. }) if param == "group_size"
         ));
         assert!(matches!(
             QuantizationConfig::parse(&json(
-                r#"{"scheme": {"default": {"storage": "mlx-affine", "bits": 4}}}"#
+                r#"{"scheme": {"experts": "stacked", "default": {"storage": "mlx-affine", "bits": 4}}}"#
             )),
             Err(ParseError::Param { ref param, reason: "not given", .. }) if param == "group_size"
         ));
@@ -2109,6 +2270,7 @@ mod tests {
         let v = json(
             r#"{
                 "scheme": {
+                    "experts": "stacked",
                     "default": {"storage": "mlx-affine", "bits": 4, "group_size": 64},
                     "overrides": { "mlp.gate_proj": {"bits": 6} }
                 }
@@ -2126,6 +2288,7 @@ mod tests {
         let v = json(
             r#"{
                 "scheme": {
+                    "experts": "stacked",
                     "default": {"storage": "mlx-affine", "bits": 2, "group_size": 64},
                     "embedding": true,
                     "overrides": {
@@ -2199,10 +2362,13 @@ mod tests {
 
     #[test]
     fn rejects_unknown_storage() {
-        let v = json(r#"{"scheme": {"default": {"storage": "smoothquant"}}}"#);
+        let v =
+            json(r#"{"scheme": {"experts": "stacked", "default": {"storage": "smoothquant"}}}"#);
         let err = QuantizationConfig::parse(&v).unwrap_err();
         assert!(matches!(err, ParseError::UnknownStorage(ref s) if s == "smoothquant"));
-        let v = json(r#"{"scheme": {"default": {"storage": "fp8-per-tensor-dynamic"}, "x": 1}}"#);
+        let v = json(
+            r#"{"scheme": {"experts": "stacked", "default": {"storage": "fp8-per-tensor-dynamic"}, "x": 1}}"#,
+        );
         assert!(matches!(
             QuantizationConfig::parse(&v),
             Err(ParseError::UnknownKey { block: "scheme", ref key }) if key == "x"
@@ -2319,7 +2485,13 @@ mod tests {
             );
         }
         let int8 = Storage::instantiate_in(defs, "int8", Vec::new()).expect("reads");
-        assert_eq!(int8.codes.elem, Number::Int(8));
+        assert_eq!(
+            int8.codes.elem,
+            CodesElem::Stated {
+                elem: Number::Int(8),
+                word: Number::Int(8)
+            }
+        );
         assert!(matches!(int8.form(), Err(ParseError::Untaken(ref s)) if s == "int8"));
     }
 
@@ -2328,29 +2500,38 @@ mod tests {
     /// per-channel scale over a whole row of `K` and its computed per-token activation scale.
     #[test]
     fn schemes_json_states_its_storages() {
+        let scale = |s: &Storage| match &s.scale {
+            Blocks::Stored(b) => b.clone(),
+            Blocks::Absent => panic!("`{}` states a scale", s.name),
+        };
         let mx = Storage::instantiate("mlx-mxfp4", Vec::new()).expect("reads");
         assert_eq!(
             mx.codes.elem,
-            Number::Float {
-                signed: true,
-                exp: 2,
-                man: 1
+            CodesElem::Stated {
+                elem: Number::Float {
+                    signed: true,
+                    exp: 2,
+                    man: 1
+                },
+                word: Number::Uint(32)
             }
         );
-        assert_eq!(mx.codes.word, Number::Uint(32));
         assert_eq!(
-            mx.scale.elem,
+            scale(&mx).elem,
             ScaleElem::Stated(Number::Float {
                 signed: false,
                 exp: 8,
                 man: 0
             })
         );
-        assert_eq!(mx.scale.block, [Extent::Count(1), Extent::Count(32)]);
-        assert_eq!(mx.offset, Offset::Absent);
+        assert_eq!(scale(&mx).block, [Extent::Count(1), Extent::Count(32)]);
+        assert_eq!(mx.offset, Blocks::Absent);
         let fp8 = Storage::instantiate("fp8-per-channel-dynamic", Vec::new()).expect("reads");
-        assert_eq!(fp8.codes.word, fp8.codes.elem);
-        assert_eq!(fp8.scale.block, [Extent::Count(1), Extent::Whole(Axis::K)]);
+        assert_eq!(fp8.packing(), (8, 8));
+        assert_eq!(
+            scale(&fp8).block,
+            [Extent::Count(1), Extent::Whole(Axis::K)]
+        );
         assert!(matches!(
             fp8.act,
             Act::Quantized {
@@ -2363,9 +2544,17 @@ mod tests {
             vec![("bits".into(), 3), ("group_size".into(), 128)],
         )
         .expect("reads");
-        assert_eq!(affine.codes.elem, Number::Uint(3));
-        assert_eq!(affine.scale.block, [Extent::Count(1), Extent::Count(128)]);
-        assert!(matches!(affine.offset, Offset::Stored(_)));
+        assert_eq!(affine.packing(), (3, 32));
+        assert_eq!(scale(&affine).block, [Extent::Count(1), Extent::Count(128)]);
+        assert!(matches!(affine.offset, Blocks::Stored(_)));
+        // A dense weight: its codes at the activation's element, nothing else.
+        let dense = Storage::dense();
+        assert_eq!(dense.codes.elem, CodesElem::Act);
+        assert_eq!(
+            (&dense.scale, &dense.offset),
+            (&Blocks::Absent, &Blocks::Absent)
+        );
+        assert!(matches!(dense.form(), Ok(StorageFormat::Dense)));
     }
 
     /// axteam/Qwen3.8-27B-FP8-dynamic's whole `ignore` list, verbatim: each regex keeps what the

@@ -53,18 +53,6 @@ pub enum MlpPacking {
     Split,
 }
 
-/// How the embedding table is stored.
-///
-/// ⛔ THIS IS NOT VISIBLE FROM THE TAPE. The gather `embed_tokens[id]` is a host lookup before
-/// the first op, so it binds to no tape op — its storage lives in the FUF node. Getting it
-/// wrong does not mis-name anything; it emits a `load` body that calls `load_affine_dequant` on
-/// a dense `Embedding`, which does not compile. That is the good case.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EmbedStorage {
-    Dense,
-    AffineQuant,
-}
-
 /// THE TARGET'S WEIGHT ABI — every fact the shared accessor walk needs and cannot derive.
 ///
 /// ⭐⭐ ONE ARGUMENT, NAMED FIELDS, NO BOOLEANS. This was two adjacent `bool` parameters, which
@@ -78,7 +66,6 @@ pub enum EmbedStorage {
 #[derive(Clone, Copy, Debug)]
 pub struct WeightAbi {
     pub mlp: MlpPacking,
-    pub embed: EmbedStorage,
 }
 
 /// The storage a matmul op reads its weight at — its MLX-affine codes, `None` for other storage;
@@ -186,15 +173,25 @@ fn fused_field_name(
     up: WeightId,
     index: Option<UnrollIndex>,
 ) -> syn::Ident {
-    let base = format!(
-        "{}__fused__{}",
-        families.base(gate.0, index),
-        families.base(up.0, index)
-    );
+    let base = fused_base(families, gate, up, index);
     match index {
         Some(i) => quote::format_ident!("{}_{}", base, i.0),
         None => quote::format_ident!("{}", base),
     }
+}
+
+/// The family of a gate/up pair packed into one weight: `{gate}__fused__{up}`.
+fn fused_base(
+    families: &Families,
+    gate: WeightId,
+    up: WeightId,
+    index: Option<UnrollIndex>,
+) -> String {
+    format!(
+        "{}__fused__{}",
+        families.base(gate.0, index),
+        families.base(up.0, index)
+    )
 }
 
 /// The gate/up pair a `Mul` closes, when the op is the tail of an MLP
@@ -307,9 +304,9 @@ fn kind_of(lowered: &LoweredDecode, op_idx: usize) -> Result<WeightKind, String>
         // qwen2-vl and locateanything. The centering `Sub` on its input is what distinguishes
         // the two, so the kind is read from the op's NEIGHBOURHOOD, not the op alone.
         L::RmsNorm { .. } if reads_centered(lowered, op_idx) => WeightKind::LayerNorm,
-        // The storage scheme the tape carries on the gemm names the layer type (a per-head
+        // A gemm's weight is a linear at its storage, whose scheme the gemm carries (a per-head
         // matmul's blocks load as one linear, every head's rows in order).
-        L::MatmulTile { weight, .. } | L::HeadMatmul { weight, .. } => weight.weight_kind(),
+        L::MatmulTile { .. } | L::HeadMatmul { .. } => WeightKind::Linear,
         L::RmsNorm { .. } | L::RmsNormUnit { .. } => WeightKind::RmsNorm,
         L::EmbeddingGather { .. } => WeightKind::Embedding,
         L::GatedDeltaNet | L::Mamba2 { .. } => WeightKind::GatedDeltaNet,
@@ -344,19 +341,29 @@ fn kind_of(lowered: &LoweredDecode, op_idx: usize) -> Result<WeightKind, String>
     })
 }
 
-/// The struct FIELD type for a weight kind.
+/// The struct FIELD type of a weight of `kind` held in the field family `base`: a kind of one
+/// layer type is that type; a quantized linear's is the family's alias in `__stored`, the struct
+/// its storage generates.
 ///
 /// ⛔ `weight_kind_rust_type` yields the ACCESSOR type `&T` — a borrow of the
 /// stored field, which is what an accessor RETURNS. The field itself stores the
 /// owned `T`, so the borrow is stripped. Emitting the borrow verbatim is a
 /// `missing lifetime specifier` on every field.
-fn field_type(kind: &WeightKind) -> Result<proc_macro2::TokenStream, String> {
-    crate::codegen::weight_kind_rust_type(kind)
-        .to_string()
+fn field_type(kind: &WeightKind, base: &str) -> Result<proc_macro2::TokenStream, String> {
+    let Some(ty) = crate::codegen::weight_kind_rust_type(kind) else {
+        let alias = quote::format_ident!("{}", stored_alias(base));
+        return Ok(quote::quote!(__stored::#alias));
+    };
+    ty.to_string()
         .replace(' ', "")
         .trim_start_matches('&')
         .parse()
         .map_err(|e| format!("weight_bindings: accessor type does not re-parse: {e}"))
+}
+
+/// The alias in `__stored` of the struct the field family `base` is held as.
+pub fn stored_alias(base: &str) -> String {
+    scratchy_forward_compiler_frontend::typed_emit::marker(base)
 }
 
 /// The model's weight binding: the accessor set the `Weights` struct is built
@@ -416,8 +423,8 @@ pub fn from_tape(
             continue;
         }
         // `BiasAdd`'s own weight operand mints no field of its own — the bias
-        // rides on its upstream gemm's accessor (`AffineQuantLinear`/`Linear`
-        // both carry an optional bias loaded off the SAME prefix), matching
+        // rides on its upstream gemm's accessor (a stored linear's `bias` role, a
+        // `Linear`'s optional bias, loaded off the SAME prefix), matching
         // a target's own `BiasAdd` step lowering, which derives
         // base/kind from the upstream gemm and never reads this op's weight
         // input. Minting a second, independent accessor here for the same
@@ -448,7 +455,7 @@ pub fn from_tape(
                     ));
                 };
                 let name = fused_field_name(families, id, up_id, index);
-                let owned = field_type(&kind)?;
+                let owned = field_type(&kind, &fused_base(families, id, up_id, index))?;
                 kind_of_field.insert(name.to_string(), kind.clone());
                 by_field
                     .entry(name.to_string())
@@ -461,7 +468,7 @@ pub fn from_tape(
                 continue;
             }
             let name = families.field_name(id, index);
-            let owned = field_type(&kind)?;
+            let owned = field_type(&kind, &families.base(id.0, index))?;
             kind_of_field.insert(name.to_string(), kind.clone());
             by_field
                 .entry(name.to_string())
@@ -488,12 +495,9 @@ pub fn from_tape(
     let embed =
         (program.weights.ids()).find(|id| program.weights.path(*id).join("_").contains("embed"));
     if let Some(id) = embed {
-        let kind = match abi.embed {
-            EmbedStorage::AffineQuant => WeightKind::AffineQuantEmbedding,
-            EmbedStorage::Dense => WeightKind::Embedding,
-        };
+        let kind = WeightKind::Embedding;
         let name = families.field_name(id, None);
-        let owned = field_type(&kind)?;
+        let owned = field_type(&kind, &families.base(id.0, None))?;
         kind_of_field.insert(name.to_string(), kind.clone());
         by_field
             .entry(name.to_string())
@@ -613,7 +617,6 @@ mod tests {
             &program,
             WeightAbi {
                 mlp: MlpPacking::Packed,
-                embed: EmbedStorage::Dense,
             },
         )
         .expect("derives");
@@ -649,7 +652,6 @@ mod tests {
             &program,
             WeightAbi {
                 mlp: MlpPacking::Split,
-                embed: EmbedStorage::Dense,
             },
         )
         .expect("derives");
@@ -705,7 +707,6 @@ mod tests {
         );
         let abi = WeightAbi {
             mlp: MlpPacking::Split,
-            embed: EmbedStorage::Dense,
         };
         let names: Vec<String> = (tape_weights(&tape, &program, abi)
             .expect("derives")
@@ -782,7 +783,6 @@ mod tests {
             // asserted before these facts were arguments
             WeightAbi {
                 mlp: MlpPacking::Split,
-                embed: EmbedStorage::Dense,
             },
         )
         .expect("derives");
@@ -818,7 +818,6 @@ mod tests {
             // asserted before these facts were arguments
             WeightAbi {
                 mlp: MlpPacking::Split,
-                embed: EmbedStorage::Dense,
             },
         )
         .expect("derives");
@@ -840,14 +839,10 @@ mod tests {
             // asserted before these facts were arguments
             WeightAbi {
                 mlp: MlpPacking::Split,
-                embed: EmbedStorage::Dense,
             },
         )
         .expect("derives");
-        assert_eq!(
-            ty_of(&tw, "w").as_deref(),
-            Some("crate::__gpu::layers::Linear")
-        );
+        assert_eq!(ty_of(&tw, "w").as_deref(), Some("__stored::W"));
     }
 
     /// The emitted Rust type of accessor `name`, spaces stripped.
@@ -886,7 +881,6 @@ mod tests {
             // asserted before these facts were arguments
             WeightAbi {
                 mlp: MlpPacking::Split,
-                embed: EmbedStorage::Dense,
             },
         );
         let err = match err {

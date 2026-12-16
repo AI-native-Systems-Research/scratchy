@@ -4,14 +4,12 @@
 //! the id → FIELD binding (`superdsc_weights`) the worker stages each launch source through.
 
 use quote::quote;
-use scratchy_forward_compiler_frontend::classified::{OpKind, WeightId};
+use scratchy_forward_compiler_frontend::classified::WeightId;
 use scratchy_forward_compiler_macro::target::{StructCx, WeightsStruct};
 use scratchy_forward_compiler_macro::to_wavefront::{
     self, BridgeModel, KvPool, LoweredDecode, PrefixCapacity, SourceBinding,
 };
-use scratchy_forward_compiler_macro::weight_bindings::{
-    self, EmbedStorage, MlpPacking, TapeWeights, WeightAbi,
-};
+use scratchy_forward_compiler_macro::weight_bindings::{self, MlpPacking, TapeWeights, WeightAbi};
 use scratchy_forward_compiler_macro::weight_vocab::WeightKind;
 use scratchy_subtile::lower::InputRef;
 use scratchy_subtile::subtile_ir::SubOp;
@@ -63,18 +61,6 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
                 WeightAbi {
                     // Two matmuls plus a SiluMul — no packed-buffer kernel to read one.
                     mlp: MlpPacking::Split,
-                    // ⛔ DERIVED, NOT ASSUMED. Read from the FUF, exactly as the subtile bridge reads
-                    // it, so the two cannot disagree about one model.
-                    embed: match fuf.nodes.iter().find_map(|n| {
-                        (n.op == OpKind::Embed)
-                            .then(|| {
-                                scratchy_forward_compiler_macro::weight_vocab::weight_storage_of(n)
-                            })
-                            .flatten()
-                    }) {
-                        Some(storage) if storage.affine().is_some() => EmbedStorage::AffineQuant,
-                        _ => EmbedStorage::Dense,
-                    },
                 },
             )
             .unwrap_or_else(|e| panic!("[weight-bindings] {}: {e}", model.source_stem))
@@ -214,6 +200,26 @@ fn emit_weight_bindings(
     // Function-scoped because every user is in this spyre-gated body: a
     // module-level import would be dead outside spyre (b76516bab).
     use scratchy_subtile::handoff::BundleTensor;
+    use scratchy_subtile::lower::GemmWeight;
+    // An MLX-affine gemm reads its linear's codes, scales and offsets together; spyre's superdsc
+    // emitter has no realization of one.
+    if let Some(at) = lowered.input.ops.iter().position(|od| {
+        matches!(
+            od.op,
+            SubOp::MatmulTile {
+                weight: GemmWeight::Affine { .. },
+                ..
+            } | SubOp::HeadMatmul {
+                weight: GemmWeight::Affine { .. },
+                ..
+            }
+        )
+    }) {
+        return Err(format!(
+            "weight_bindings: op {at} is an MLX-affine gemm, which spyre's superdsc emitter has \
+             no realization of"
+        ));
+    }
     // Accessor name → how to reach that field on `w`. The three group shapes
     // are the struct emitter's own (`Unindexed` ⇒ `w.base`,
     // `LayeredContiguous` ⇒ `w.base[L]`, `LayeredSparse` ⇒ `w.base_L`), keyed
@@ -271,79 +277,51 @@ fn emit_weight_bindings(
             .get(&name)
             .ok_or_else(|| format!("weight_bindings: no kind recorded for field `{name}`"))?;
         // How to reach the TENSOR inside the field. Per-kind, because the field
-        // types differ — a norm holds one tensor, a quantized linear holds a
-        // code tensor and a scale under a variant.
+        // types differ — a norm holds one tensor, a linear or an embedding table one per role its
+        // storage states (`__stored`): its codes, and the scale a `WeightScale` source binds.
         let tensor = match (kind, is_scale) {
-            (WeightKind::Fp8, false) => {
-                quote! { ::scratchy_target_spyre::wiring::fp8_weight(&#expr) }
-            }
-            (WeightKind::Fp8, true) => {
-                quote! { ::scratchy_target_spyre::wiring::fp8_scale(&#expr) }
-            }
-            (WeightKind::AffineLinear, _) => {
-                return Err(format!(
-                    "weight_bindings: field `{name}` is an MLX-affine linear, which spyre's \
-                     superdsc emitter has no realization of"
-                ));
-            }
-            (
-                WeightKind::Linear
-                | WeightKind::RmsNorm
-                | WeightKind::LayerNorm
-                | WeightKind::Embedding,
-                _,
-            ) => {
+            (WeightKind::Linear | WeightKind::Embedding, false) => quote! { #expr.codes },
+            (WeightKind::Linear, true) => quote! { #expr.scale },
+            (WeightKind::RmsNorm | WeightKind::LayerNorm, _) => {
                 quote! { #expr.weight }
             }
-            // A MoE bundle's tensor: `bundle_tensor` names WHICH one (the source's own
-            // `BundleTensor`), and the wiring accessors are per-(kind, tensor) — one free
-            // function per combination, so an unmodelled combination is a MISSING arm here
-            // rather than a wrong-tensor guess.
-            (WeightKind::GemmaRouter, false) => match bundle_tensor {
-                Some(BundleTensor::RouterGate) => {
-                    quote! { ::scratchy_target_spyre::wiring::gemma_router_gate(&#expr) }
-                }
-                Some(BundleTensor::RouterPerExpertScale) => {
-                    quote! { ::scratchy_target_spyre::wiring::gemma_router_per_expert_scale(&#expr) }
-                }
-                Some(BundleTensor::RouterScale) => {
-                    quote! { ::scratchy_target_spyre::wiring::gemma_router_scale(&#expr) }
-                }
-                other => {
-                    return Err(format!(
-                        "weight_bindings: GemmaRouter field `{name}` binds bundle tensor \
-                         {other:?}, which is not a router tensor — the source and the field \
-                         kind disagree"
-                    ));
-                }
-            },
-            (WeightKind::GemmaSwitchGlu, false) => match bundle_tensor {
-                Some(BundleTensor::ExpertGateW) => {
-                    quote! { ::scratchy_target_spyre::wiring::switch_glu_gate_w(&#expr) }
-                }
-                Some(BundleTensor::ExpertGateS) => {
-                    quote! { ::scratchy_target_spyre::wiring::switch_glu_gate_s(&#expr) }
-                }
-                Some(BundleTensor::ExpertUpW) => {
-                    quote! { ::scratchy_target_spyre::wiring::switch_glu_up_w(&#expr) }
-                }
-                Some(BundleTensor::ExpertUpS) => {
-                    quote! { ::scratchy_target_spyre::wiring::switch_glu_up_s(&#expr) }
-                }
-                Some(BundleTensor::ExpertDownW) => {
-                    quote! { ::scratchy_target_spyre::wiring::switch_glu_down_w(&#expr) }
-                }
-                Some(BundleTensor::ExpertDownS) => {
-                    quote! { ::scratchy_target_spyre::wiring::switch_glu_down_s(&#expr) }
-                }
-                other => {
-                    return Err(format!(
-                        "weight_bindings: SwitchGluExperts field `{name}` binds bundle tensor \
-                         {other:?}, which is not an expert tensor — the source and the field \
-                         kind disagree"
-                    ));
-                }
-            },
+            // A router bundle's tensor: the field of the role `bundle_tensor` names, the dense
+            // weight its op reads.
+            (WeightKind::GemmaRouter, false) => {
+                let role = match bundle_tensor {
+                    Some(BundleTensor::RouterGate) => quote!(proj),
+                    Some(BundleTensor::RouterPerExpertScale) => quote!(per_expert_scale),
+                    Some(BundleTensor::RouterScale) => quote!(scale),
+                    other => {
+                        return Err(format!(
+                            "weight_bindings: router bundle field `{name}` binds bundle tensor \
+                             {other:?}, which is not a router tensor — the source and the field \
+                             kind disagree"
+                        ));
+                    }
+                };
+                quote! { #expr.#role }
+            }
+            // An expert bundle's tensor: its projection's bank, at the role `bundle_tensor`
+            // names (the bank's codes or its scale), staged as its experts' rows.
+            (WeightKind::GemmaSwitchGlu, false) => {
+                let (bank, role) = match bundle_tensor {
+                    Some(BundleTensor::ExpertGateW) => (quote!(gate), quote!(codes)),
+                    Some(BundleTensor::ExpertGateS) => (quote!(gate), quote!(scale)),
+                    Some(BundleTensor::ExpertUpW) => (quote!(up), quote!(codes)),
+                    Some(BundleTensor::ExpertUpS) => (quote!(up), quote!(scale)),
+                    Some(BundleTensor::ExpertDownW) => (quote!(down), quote!(codes)),
+                    Some(BundleTensor::ExpertDownS) => (quote!(down), quote!(scale)),
+                    other => {
+                        return Err(format!(
+                            "weight_bindings: expert bundle field `{name}` binds bundle tensor \
+                             {other:?}, which is not an expert tensor — the source and the \
+                             field kind disagree"
+                        ));
+                    }
+                };
+                quote! { ::scratchy_target_spyre::wiring::bank_rows(#expr.#bank.#role) }
+            }
             (other, _) => {
                 return Err(format!(
                     "weight_bindings: no staged-tensor accessor for weight kind {other:?} (field \
@@ -386,7 +364,7 @@ fn emit_weight_bindings(
         Some(f) => quote! {
             /// The embedding table, for the host-side token gather.
             pub fn superdsc_embed(w: &Weights) -> ::anyhow::Result<::scratchy_target_spyre::GpuTensor> {
-                Ok(w.#f.weight)
+                Ok(w.#f.codes)
             }
         },
         None => {
