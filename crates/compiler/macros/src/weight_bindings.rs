@@ -57,8 +57,8 @@ pub enum MlpPacking {
 ///
 /// ⛔ THIS IS NOT VISIBLE FROM THE TAPE. The gather `embed_tokens[id]` is a host lookup before
 /// the first op, so it binds to no tape op — its storage lives in the FUF node. Getting it
-/// wrong does not mis-name anything; it emits a `load` body that calls `load_affine_dequant` on
-/// a dense `Embedding`, which does not compile. That is the good case.
+/// wrong does not mis-name anything: a dense table read as quantized has no storage, and a
+/// quantized one read dense is refused at expansion (`plan_field_load`). That is the good case.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EmbedStorage {
     Dense,

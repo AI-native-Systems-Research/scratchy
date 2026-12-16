@@ -1336,15 +1336,10 @@ pub fn storage_format_for_weight(
     // For MLX-affine the on-disk embed_tokens is itself quantized
     // (`model.embed_tokens.{weight,scales,biases}` is the affine
     // triple — confirmed across every mlx-community 4bit repo
-    // sampled in P0). Pre-P6, the load path CPU-dequantized the
-    // embedding (`Embedding::load_affine_dequant` → BF16 Dense),
-    // so the tied lm_head saw a Dense tensor and routed through
-    // the dense gemm. P6 lifts the embedding to forward-time gather
-    // + dequant, which means the
-    // embed buffer triple stays quantized at runtime — the tied
-    // lm_head must now also see Affine storage so the solver
-    // picks the affine qmm and the codegen's stored load
-    // (`StoredSource::Tied`) binds the embed's packed buffers.
+    // sampled in P0) and gathered quantized at forward time, so the
+    // tied lm_head sees the table's Affine storage: the solver picks
+    // the affine qmm and the codegen's stored load (`StoredSource::Tied`)
+    // holds the table's own struct.
     if is_tied_head(model, &dotted) {
         let tied_role = tied_table_role(program, &embed_role);
         if let QuantMethod::Mlx {
