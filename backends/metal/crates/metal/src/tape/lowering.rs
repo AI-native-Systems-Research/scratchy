@@ -7815,11 +7815,11 @@ fn gdn_rms_norm_gated_simd_static_name(dtype: DequantDtype) -> &'static str {
 /// Dtype the gain/bias buffers of a norm bundle actually hold on the
 /// device — the LOADER decides it, so it follows the bundle kind:
 ///
-/// * `RmsNorm` gains go through `RmsNormOps::load`'s `take_as_dtype`,
-///   pinned to the canonical's `SCALE_DTYPE` (ModernBERT: f16 gains
-///   under bf16 activations).
-/// * `LayerNorm` gains/biases go through `layer_norm_load`'s plain
-///   `take`, which casts to the model's activation dtype (every ViT
+/// * `RmsNorm` gains are taken by Metal's gain rule (`stored::To<S>`),
+///   at the canonical's `SCALE_DTYPE` (ModernBERT: f16 gains under bf16
+///   activations).
+/// * `LayerNorm` gains/biases are taken by its activation rule
+///   (`stored::Cast<A>`), at the model's activation dtype (every ViT
 ///   norm today).
 ///
 /// Reading one as the other is a bit-reinterpretation, not a rounding

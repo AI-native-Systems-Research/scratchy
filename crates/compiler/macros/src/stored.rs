@@ -94,6 +94,51 @@ fn act_rule() -> TokenStream {
     quote!(<__stored::Act as ::core::default::Default>::default())
 }
 
+/// A norm's gain, at the model's scale dtype, as its target's rules take it.
+fn gain_rule() -> TokenStream {
+    quote!(<__stored::Gain as ::core::default::Default>::default())
+}
+
+/// A norm's load: its tensors, each of `len` elements, taken at their names and the rules its
+/// form states, and its `eps`.
+#[derive(Clone)]
+pub struct NormLoad {
+    pub form: NormForm,
+    /// The tensor its gain is (layer 0's, for a layered norm).
+    pub gain: String,
+    /// Its extent, the weights manifest's.
+    pub len: u32,
+    pub eps: f32,
+}
+
+/// What a norm scales by.
+#[derive(Clone)]
+pub enum NormForm {
+    /// An RMSNorm: its gain, at the model's scale dtype ([`gain_rule`]).
+    Rms,
+    /// A LayerNorm: its gain and its `bias` tensor, at the activation dtype ([`act_rule`]).
+    Layer { bias: String },
+}
+
+/// The `anyhow::Result` of a norm's load, its tensors at their `names`.
+pub fn norm_load_expr(load: &NormLoad, names: Names) -> TokenStream {
+    let (len, eps) = (Literal::usize_unsuffixed(load.len as usize), load.eps);
+    let take = |name: &str, rule: TokenStream| {
+        let name = name_tokens(names(name));
+        quote!(::scratchy_layers::stored::take_shaped(gw, #name, #rule, [#len],)?)
+    };
+    match &load.form {
+        NormForm::Rms => {
+            let gain = take(&load.gain, gain_rule());
+            quote!(::anyhow::Ok(crate::__gpu::layers::RmsNorm::new(#gain, #eps)))
+        }
+        NormForm::Layer { bias } => {
+            let (gain, bias) = (take(&load.gain, act_rule()), take(bias, act_rule()));
+            quote!(::anyhow::Ok(crate::__gpu::layers::LayerNorm::new(#gain, #bias, #eps)))
+        }
+    }
+}
+
 fn blocked(b: &Blocked, field: &str, role: StoredRole, storage: &Storage) -> Role {
     let elem = match b.elem {
         ScaleElem::Stated(n) => dtype(n, field, storage),
@@ -873,7 +918,9 @@ pub fn bundle_load_expr(load: &BundleLoad, names: Names) -> TokenStream {
             let elem = match read {
                 TensorRead::AsStored => quote!(::scratchy_layers::stored::AsStored),
                 TensorRead::Act => act_rule(),
-                TensorRead::F32 => quote!(::scratchy_layers::stored::F32),
+                TensorRead::F32 => quote!(::scratchy_layers::stored::To::<
+                    ::scratchy_layers::stored::dtype::F32,
+                >::default()),
             };
             quote! {
                 #field: ::scratchy_layers::stored::take_shaped(gw, #name, #elem, [#(#shape),*],)?
@@ -988,8 +1035,8 @@ pub fn module(
         layers => layers_enum(family, layers),
     });
     quote! {
-        /// The storages the model's quantized weights are held at, a struct each, and each such
-        /// field's.
+        /// The rules the model's weights are taken by, and the storages its quantized weights are
+        /// held at, a struct each, and each such field's.
         pub mod __stored {
             /// A scale the checkpoint states in a float, at the model's scale dtype, as the
             /// target's rules take it.
@@ -998,6 +1045,9 @@ pub fn module(
             /// A weight held at the model's activation dtype, as the target's rules take it.
             pub type Act = <crate::__gpu::weights::Rules as ::scratchy_layers::stored::Rules>
                 ::Act<::scratchy_layers::stored::dtype::#act>;
+            /// A norm's gain, at the model's scale dtype, as the target's rules take it.
+            pub type Gain = <crate::__gpu::weights::Rules as ::scratchy_layers::stored::Rules>
+                ::Gain<::scratchy_layers::stored::dtype::#scale>;
             #(#structs)*
             #(#families)*
         }

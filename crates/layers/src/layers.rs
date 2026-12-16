@@ -63,15 +63,10 @@ impl<H: Home> scratchy_tensors::typed::Extents<1> for RmsNorm<H> {
     }
 }
 
-/// A LayerNorm's declared shape is its width: its weight's, which its bias (when it has one) is
-/// too — a bias of another width has no width (zero, which no declared shape is).
+/// A LayerNorm's declared shape is its width: its weight's, which its load took its bias at too.
 impl<H: Home> scratchy_tensors::typed::Extents<1> for LayerNorm<H> {
     fn extents(&self) -> [usize; 1] {
-        let width = self.weight.numel();
-        match self.bias {
-            Some(bias) if bias.numel() != width => [0],
-            _ => [width],
-        }
+        [self.weight.numel()]
     }
 }
 
@@ -100,79 +95,23 @@ impl<H: Home> RmsNorm<H> {
     }
 }
 
-/// Standard LayerNorm with weight and optional bias.
+/// Standard `nn.LayerNorm`, its affine weight and bias (a centred norm without a bias is an
+/// [`RmsNorm`] of a centred input).
 ///
 /// Computes: `(x - mean) / sqrt(var + eps) * weight + bias`
 pub struct LayerNorm<H: Home = Unplaced> {
-    pub weight: GpuTensor<H>,       // [hidden_size]
-    pub bias: Option<GpuTensor<H>>, // [hidden_size] or None
+    pub weight: GpuTensor<H>, // [hidden_size]
+    pub bias: GpuTensor<H>,   // [hidden_size]
     pub eps: f32,
 }
 
 impl<H: Home> LayerNorm<H> {
-    pub fn new(weight: GpuTensor<H>, bias: Option<GpuTensor<H>>, eps: f32) -> Self {
-        debug_assert_eq!(weight.ndim(), 1);
-        if let Some(ref b) = bias {
-            debug_assert_eq!(b.ndim(), 1);
-            debug_assert_eq!(b.dim(0), weight.dim(0));
-        }
-        Self { weight, bias, eps }
-    }
-
-    pub fn hidden_size(&self) -> usize {
-        self.weight.dim(0)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// CohereLayerNorm
-// ---------------------------------------------------------------------------
-
-/// Cohere LayerNorm: full LayerNorm with mean subtraction, weight only (no bias).
-///
-/// `y = weight * (x - mean(x)) / sqrt(var(x) + eps)`
-///
-/// Used by Command R (CohereForCausalLM).
-/// Weight shape: `[hidden_size]`.
-pub struct CohereLayerNorm<H: Home = Unplaced> {
-    pub weight: GpuTensor<H>, // [hidden_size]
-    pub eps: f32,
-}
-
-impl<H: Home> CohereLayerNorm<H> {
-    pub fn new(weight: GpuTensor<H>, eps: f32) -> Self {
-        debug_assert_eq!(weight.ndim(), 1);
-        Self { weight, eps }
-    }
-
-    pub fn hidden_size(&self) -> usize {
-        self.weight.dim(0)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// LayerNormBias — standard PyTorch nn.LayerNorm
-// ---------------------------------------------------------------------------
-
-/// Standard `nn.LayerNorm` with both affine weight AND bias.
-///
-/// `y = weight * (x - mean(x)) / sqrt(var(x) + eps) + bias`
-///
-/// Used by every CLIP/ViT-style vision tower (Qwen2-VL, Qwen2.5-VL,
-/// SigLIP, BERT, …) where the layer-norm sites carry both gamma and
-/// beta. Sibling of [`CohereLayerNorm`] (which is bias-free).
-pub struct LayerNormBias<H: Home = Unplaced> {
-    pub weight: GpuTensor<H>, // [hidden]
-    pub bias: GpuTensor<H>,   // [hidden]
-    pub eps: f32,
-}
-
-impl<H: Home> LayerNormBias<H> {
     pub fn new(weight: GpuTensor<H>, bias: GpuTensor<H>, eps: f32) -> Self {
-        debug_assert_eq!(weight.ndim(), 1);
-        debug_assert_eq!(bias.ndim(), 1);
-        debug_assert_eq!(weight.dim(0), bias.dim(0));
         Self { weight, bias, eps }
+    }
+
+    pub fn hidden_size(&self) -> usize {
+        self.weight.dim(0)
     }
 }
 
@@ -220,22 +159,6 @@ pub struct GatedDeltaNetLayer<H: Home = Unplaced> {
 // load logic lives once here instead of being copied into each target crate.
 // Genuinely-divergent loads (direct-write packing, the RmsNorm
 // keep-dtype split) stay in the target crates.
-
-/// Load a [`LayerNorm`] by prefix (bias if present).
-pub fn layer_norm_load<A: DeviceAllocator>(
-    weights: &mut GpuWeights<A>,
-    prefix: &str,
-    eps: f32,
-) -> Result<LayerNorm<A::Home>> {
-    let weight = weights.take(&format!("{prefix}.weight"))?;
-    let bias_name = format!("{prefix}.bias");
-    let bias = if weights.contains(&bias_name) {
-        Some(weights.take(&bias_name)?)
-    } else {
-        None
-    };
-    Ok(LayerNorm::new(weight, bias, eps))
-}
 
 /// Load a [`GatedDeltaNetLayer`] by mixer prefix. `A_log`, `D` and
 /// `norm.weight` are upcast to f32 because the kernels bind them as `float*`

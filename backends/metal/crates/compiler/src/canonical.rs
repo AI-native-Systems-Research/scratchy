@@ -293,10 +293,7 @@ impl SourceManifest {
                 plain(quote!(self.#base.get().ok_or(#unbuilt)?.cos_sin_cache))
             }
             (K::RmsNorm | K::LayerNorm, T::Weight) => plain(quote!(#layer.weight)),
-            (K::LayerNorm, T::Bias) => {
-                let none = absent("NoTensor");
-                plain(quote!(#layer.bias.ok_or(#none)?))
-            }
+            (K::LayerNorm, T::Bias) => plain(quote!(#layer.bias)),
             (K::AttnSinks | K::Tensor, T::Weight) => plain(value),
             (K::GatedDeltaNet, T::GdnConv1d) => plain(quote!(#layer.conv1d)),
             (K::GatedDeltaNet, T::GdnALog) => plain(quote!(#layer.a_log)),

@@ -49,8 +49,9 @@ pub enum Hold {
     AsStored,
     /// The checkpoint's floats cast to the dtype (as stored where they are it already).
     Cast(DType),
-    /// The checkpoint's floats widened to `f32`.
-    F32,
+    /// The checkpoint's floats converted to the dtype through `f32` (as stored, at its
+    /// element's alignment, where they are it already): a weight its op reads at that dtype.
+    To(DType),
 }
 
 /// How a target's kernels read the model's numbers, as the rules its weights are taken by: each
@@ -63,6 +64,9 @@ pub trait Rules {
     /// A weight held at the model's activation dtype `A`: the checkpoint's floats cast to it, or
     /// taken as stored where the target's kernels read any.
     type Act<A: Float>: Elem + Default;
+    /// A norm's gain, `S` the model's scale dtype: converted to it where the target's kernels
+    /// bind gains typed, or taken as stored where they read any.
+    type Gain<S: Float>: Elem + Default;
 }
 
 /// The rule a role's element is stored by, as its storage states it: a type per rule, passed
@@ -135,13 +139,26 @@ impl Elem for AsStored {
     const STATED: Option<DType> = None;
 }
 
-/// F32, the checkpoint's floats widened: a tensor its op computes with in f32 (a bias routing
-/// adds to its scores).
-#[derive(Clone, Copy, Debug)]
-pub struct F32;
+/// The checkpoint's floats converted to `D`: a tensor its op computes with at `D` (`f32`: a bias
+/// routing adds to its scores; the model's scale dtype: a norm's gain its kernel binds typed).
+pub struct To<D>(PhantomData<fn() -> D>);
 
-impl Elem for F32 {
-    const HOLD: Hold = Hold::F32;
+impl<D> Clone for To<D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D> Copy for To<D> {}
+
+impl<D: Float> Default for To<D> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<D: Float> Elem for To<D> {
+    const HOLD: Hold = Hold::To(D::DTYPE);
     const STATED: Option<DType> = None;
 }
 
@@ -535,8 +552,8 @@ pub fn take_dequant<W: Dtype, S: Decoded, O: Decoded, H: Elem, A: DeviceAllocato
         None => None,
     };
     let out = match H::HOLD {
-        Hold::Cast(out) => out,
-        Hold::AsStored | Hold::F32 => S::dequantized(scale_dtype),
+        Hold::Cast(out) | Hold::To(out) => out,
+        Hold::AsStored => S::dequantized(scale_dtype),
     };
     float_number("the dequantized weight", out)?;
     let at = |values: &[f32], [bn, bk]: [usize; 2], r: usize, c: usize| {

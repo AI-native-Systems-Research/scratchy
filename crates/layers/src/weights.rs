@@ -301,15 +301,6 @@ pub struct GpuWeights<A: DeviceAllocator> {
     /// Target dtype for floating-point weights. When set, F32 weights are cast
     /// to this dtype on CPU before H2D copy.
     target_dtype: Option<DType>,
-    /// Dtype the RMSNorm gain MUST be stored as so it matches the kernel's
-    /// `T_scale` pointer (a target binds the gain through `device const T_scale*`
-    /// and picks `T_scale` from the compile-time `W::SCALE_DTYPE`, not the
-    /// on-disk dtype). Set once per model from `W::SCALE_DTYPE`;
-    /// [`take_as_dtype`](Self::take_as_dtype) honors it, converting only when
-    /// the on-disk gain dtype differs (so the mlx zero-copy path is preserved).
-    /// `None` leaves the gain at its on-disk dtype (a backend that casts the
-    /// gain itself never sets it).
-    rmsnorm_scale_dtype: Option<DType>,
     /// Reusable host scratch for casting a tensor before upload.
     /// Grows as needed, never shrinks.
     cast_scratch: Vec<u8>,
@@ -403,7 +394,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         Self {
             tensors: HashMap::new(),
             target_dtype: None,
-            rmsnorm_scale_dtype: None,
             cast_scratch: Vec::new(),
             allocator,
             _mmaps: Vec::new(),
@@ -439,7 +429,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         let mut gw = Self {
             tensors: HashMap::new(),
             target_dtype: None,
-            rmsnorm_scale_dtype: None,
             cast_scratch: Vec::new(),
             allocator,
             _mmaps: Vec::new(),
@@ -485,7 +474,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             let mut gw = Self {
                 tensors: HashMap::new(),
                 target_dtype: None,
-                rmsnorm_scale_dtype: None,
                 cast_scratch: Vec::new(),
                 allocator,
                 _mmaps: Vec::new(),
@@ -562,7 +550,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         Ok(Self {
             tensors,
             target_dtype: None,
-            rmsnorm_scale_dtype: None,
             cast_scratch: Vec::new(),
             allocator,
             _mmaps: mmaps,
@@ -757,21 +744,6 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         self.target_dtype
     }
 
-    /// Pin the dtype RMSNorm gains must be stored as to match the
-    /// `_s_<scale>_` kernel's `T_scale` pointer. Set once per model from
-    /// `W::SCALE_DTYPE`. See [`Self::take_as_dtype`] and the
-    /// `rmsnorm_scale_dtype` field doc.
-    pub fn set_rmsnorm_scale_dtype(&mut self, dtype: scratchy_tensors::ScaleDtype) {
-        self.rmsnorm_scale_dtype = Some(dtype.as_dtype());
-    }
-
-    /// The pinned RMSNorm gain dtype, if any. A target's RMSNorm loader uses it
-    /// to decide whether the on-disk gain needs converting; `None` (a backend
-    /// that casts the gain itself) means keep the on-disk dtype.
-    pub fn rmsnorm_scale_dtype(&self) -> Option<DType> {
-        self.rmsnorm_scale_dtype
-    }
-
     // ---- Accessors for backend extension traits ------------------------------
     // GpuWeights itself is backend-neutral; the backend upload methods live in
     // extension traits in the target crates and reach the
@@ -873,33 +845,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
                     .get(name)
                     .map(|r| r.shape.clone())
                     .expect("on_disk was Some");
-                let f32_data = self.take_to_cpu_f32(name)?;
-                let numel = f32_data.len();
-                let bytes: Vec<u8> = match target {
-                    DType::F16 => {
-                        use half::slice::HalfFloatSliceExt;
-                        let mut dst = vec![half::f16::ZERO; numel];
-                        dst.convert_from_f32_slice(&f32_data);
-                        unsafe {
-                            std::slice::from_raw_parts(dst.as_ptr() as *const u8, numel * 2)
-                                .to_vec()
-                        }
-                    }
-                    DType::BF16 => {
-                        use half::slice::HalfFloatSliceExt;
-                        let mut dst = vec![half::bf16::ZERO; numel];
-                        dst.convert_from_f32_slice(&f32_data);
-                        unsafe {
-                            std::slice::from_raw_parts(dst.as_ptr() as *const u8, numel * 2)
-                                .to_vec()
-                        }
-                    }
-                    DType::F32 => unsafe {
-                        std::slice::from_raw_parts(f32_data.as_ptr() as *const u8, numel * 4)
-                            .to_vec()
-                    },
-                    other => anyhow::bail!("take_as_dtype: unsupported target dtype {other:?}"),
-                };
+                let bytes = f32_as(&self.take_to_cpu_f32(name)?, target)?;
                 self.alloc_packed_from_host(&bytes, &shape, target)
             }
         }
@@ -1037,6 +983,20 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
         widened_f32(&cpu_ref)
     }
+}
+
+/// `values` as little-endian elements of the float dtype `to`.
+fn f32_as(values: &[f32], to: DType) -> Result<Vec<u8>> {
+    Ok(match to {
+        DType::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        DType::F16 => (values.iter())
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect(),
+        DType::BF16 => (values.iter())
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect(),
+        other => anyhow::bail!("f32_as: {other:?} is not a float dtype"),
+    })
 }
 
 /// A float tensor's elements, widened to f32.
@@ -1735,11 +1695,13 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             return Err(declared.refusal(name, &cpu_ref.shape).into());
         }
         let stated = match E::HOLD {
-            // Widening reads a float of any width.
-            Hold::F32 if matches!(cpu_ref.dtype, DType::F32 | DType::F16 | DType::BF16) => None,
-            Hold::F32 => Some(DType::F32),
-            Hold::Cast(_) if matches!(cpu_ref.dtype, DType::F32 | DType::F16 | DType::BF16) => None,
-            Hold::Cast(to) => Some(to),
+            // A conversion reads a float of any width.
+            Hold::To(_) | Hold::Cast(_)
+                if matches!(cpu_ref.dtype, DType::F32 | DType::F16 | DType::BF16) =>
+            {
+                None
+            }
+            Hold::To(to) | Hold::Cast(to) => Some(to),
             Hold::AsStored => E::STATED,
         };
         match stated {
@@ -1765,7 +1727,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         match E::HOLD {
             Hold::AsStored => self.take_keep_dtype(name),
             Hold::Cast(to) => self.take_cast(name, to),
-            Hold::F32 => self.take_as_dtype(name, DType::F32),
+            Hold::To(to) => self.take_as_dtype(name, to),
         }
     }
 
@@ -1798,7 +1760,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     }
 
     /// `cpu_ref`, the tensor `name` the door passed, its bytes as the rule `E` holds them (as
-    /// stored, cast to the activation dtype, or widened to `f32`), at `first`'s dtype: the parts
+    /// stored, cast to the activation dtype, or converted to the rule's dtype), at `first`'s dtype: the parts
     /// of one weight are of one dtype.
     fn part<E: Elem>(
         &mut self,
@@ -1809,13 +1771,8 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     ) -> Result<Part> {
         let part = match E::HOLD {
             Hold::AsStored => Part::Stored(cpu_ref),
-            Hold::F32 if cpu_ref.dtype == DType::F32 => Part::Stored(cpu_ref),
-            Hold::F32 => Part::Cast(
-                (widened_f32(&cpu_ref)?.iter())
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect(),
-                DType::F32,
-            ),
+            Hold::To(to) if cpu_ref.dtype == to => Part::Stored(cpu_ref),
+            Hold::To(to) => Part::Cast(f32_as(&widened_f32(&cpu_ref)?, to)?, to),
             Hold::Cast(to) => {
                 let (ptr, bytes, dtype) = self.cast_cpu(&cpu_ref, Some(to));
                 match std::ptr::eq(ptr, cpu_ref.data().as_ptr()) {

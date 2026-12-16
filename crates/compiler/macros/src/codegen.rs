@@ -205,13 +205,8 @@ fn translate_digit_suffix(seg: &str) -> String {
 /// How the `Weights::load` method constructs a field from safetensors.
 #[derive(Clone)]
 enum FieldLoad {
-    /// `RmsNorm::load(gw, prefix, eps)`. `eps` is baked in from the
-    /// model config (`rms_norm_eps`).
-    RmsNorm(String, f32),
-    /// `LayerNorm::load(gw, prefix, eps)` — pulls `<prefix>.weight` AND
-    /// optional `<prefix>.bias`. Used by `MeanSubRmsNormBiasAddImpl`
-    /// (encoder models like ModernBERT, vision towers like Qwen2-VL).
-    LayerNorm(String, f32),
+    /// A norm: its tensors at their names and extents, and its eps.
+    Norm(crate::stored::NormLoad),
     /// `GatedDeltaNetLayer::load(gw, prefix)` — pulls the 4 GDN
     /// per-layer weights `<prefix>.{conv1d.weight, A_log, dt_bias,
     /// norm.weight}`. `prefix` is the `linear_attn` prefix for the layer.
@@ -670,6 +665,7 @@ fn plan_field_load(
     model: &ModelParams,
     manifest: &crate::weights_manifest::WeightsManifest,
 ) -> FieldLoad {
+    use crate::stored::NormForm;
     let prefixes: Vec<String> = accessor
         .source_weights
         .iter()
@@ -698,18 +694,65 @@ fn plan_field_load(
         // A bare `GpuTensor` field (gpt-oss's sinks, a DFlash2 drafter's convolution kernels and
         // codebooks), read verbatim.
         WeightKind::AttnSinks | WeightKind::Tensor => FieldLoad::RawTensor(one("raw tensor")),
-        WeightKind::RmsNorm => FieldLoad::RmsNorm(one("RmsNorm"), rms_norm_eps(model)),
-        // Same eps source as RmsNorm — `rms_norm_eps` already accepts the `layer_norm_eps` JSON
-        // key (CommandR convention) as a fallback. ModernBERT writes `norm_eps` /
-        // `layer_norm_eps`, both already in the fallback chain. Vision configs (Qwen2-VL /
-        // Qwen2.5-VL / SigLIP) carry `vision_norm_eps` as a scalar, in the same chain.
-        WeightKind::LayerNorm => FieldLoad::LayerNorm(one("LayerNorm"), rms_norm_eps(model)),
+        WeightKind::RmsNorm => {
+            let gain = accessor.leaf.name(&one("RmsNorm"));
+            norm_load(accessor, gain, NormForm::Rms, program, model, manifest)
+        }
+        // A LayerNorm is a module's: its `.weight` gain and its `.bias`, which its `BiasAdd`
+        // reads (a centred norm with no bias consumer is an RmsNorm).
+        WeightKind::LayerNorm => {
+            let prefix = one("LayerNorm");
+            let (gain, bias) = (format!("{prefix}.weight"), format!("{prefix}.bias"));
+            norm_load(
+                accessor,
+                gain,
+                NormForm::Layer { bias },
+                program,
+                model,
+                manifest,
+            )
+        }
         // The rotary is planted directly by `emit_weights_struct`, never through this walk.
         WeightKind::CosSin => panic!(
             "accessor `{}`: a rotary table is no field this walk loads",
             accessor.name
         ),
     }
+}
+
+/// A norm's load: its `gain` tensor (and its form's), each of the extent the weights manifest
+/// states for its weight, and its eps. `rms_norm_eps` reads a LayerNorm's too: its chain takes
+/// `layer_norm_eps` (CommandR), `norm_eps` (ModernBERT) and `vision_norm_eps` (Qwen2-VL,
+/// Qwen2.5-VL, SigLIP).
+fn norm_load(
+    accessor: &WeightAccessor,
+    gain: String,
+    form: crate::stored::NormForm,
+    program: &Program,
+    model: &ModelParams,
+    manifest: &crate::weights_manifest::WeightsManifest,
+) -> FieldLoad {
+    let segments = program.weights.path(accessor.source_weights[0].0);
+    let dotted = segments.join(".");
+    let len = match manifest.lookup(segments).map(|s| s.as_slice()) {
+        Some([len]) => crate::shape::eval_closed_dim(len, &model.bounds).unwrap_or_else(|| {
+            panic!(
+                "accessor `{}`: can't resolve `{dotted}`'s extent",
+                accessor.name
+            )
+        }) as u32,
+        shape => panic!(
+            "accessor `{}`: norm weight `{dotted}` is {shape:?} in the weights manifest, whose \
+             one extent its tensors are checked against",
+            accessor.name,
+        ),
+    };
+    FieldLoad::Norm(crate::stored::NormLoad {
+        form,
+        gain,
+        len,
+        eps: rms_norm_eps(model),
+    })
 }
 
 pub(crate) fn rms_norm_eps(model: &ModelParams) -> f32 {
@@ -2237,12 +2280,10 @@ fn emit_weights_struct(
         }
         family.push(held);
     }
-    let stored_module = (!stored.is_empty()).then(|| {
-        let families: Vec<_> = (stored.into_iter())
-            .map(|(alias, helds)| (format_ident!("{alias}"), helds))
-            .collect();
-        crate::stored::module(&families, scale_dtype(model), ACT_DTYPE)
-    });
+    let families: Vec<_> = (stored.into_iter())
+        .map(|(alias, helds)| (format_ident!("{alias}"), helds))
+        .collect();
+    let stored_module = crate::stored::module(&families, scale_dtype(model), ACT_DTYPE);
     let dims_module = match dims.module(model) {
         Ok(module) => module,
         Err(e) => {
@@ -3068,52 +3109,19 @@ fn layer_names(
         .collect()
 }
 
-/// Strip the `model.layers.0.` prefix to recover the per-layer
-/// suffix string the `load_layered_*` helpers in
-/// `scratchy_layers::loaders` take. E.g. `"model.layers.0.input_layernorm"`
-/// → `"input_layernorm"`. Panics on prefixes that don't start with
-/// `model.layers.0.` — every layered accessor's L=0 prefix carries
-/// that prefix by construction (see [`safetensors_prefix`]); a
-/// mismatch surfaces a `default_required_weights` bug instead of
-/// silently emitting a malformed helper call.
-fn layered_suffix<'a>(
-    layer0_prefix: &'a str,
-    vision_layered_root_with_zero: Option<&str>,
-    decoder_layered_root_with_zero: Option<&str>,
-) -> &'a str {
-    if let Some(s) = layer0_prefix.strip_prefix("model.layers.0.") {
-        return s;
-    }
-    if let Some(zero_prefix) = vision_layered_root_with_zero
-        && let Some(s) = layer0_prefix.strip_prefix(zero_prefix)
-    {
-        return s;
-    }
-    if let Some(zero_prefix) = decoder_layered_root_with_zero
-        && let Some(s) = layer0_prefix.strip_prefix(zero_prefix)
-    {
-        return s;
-    }
-    panic!(
-        "layered accessor's L=0 prefix `{layer0_prefix}` doesn't \
-         start with `model.layers.0.` or the per-arch vision/decoder \
-         layered root — codegen invariant violated"
-    )
-}
-
 /// Emit the unindexed accessor's let-binding (the prefix is a baked `&str` literal, so no runtime
 /// `format!` machinery is needed). The returned tokens include the trailing `;` and the leading
 /// `let #name = …`.
 fn emit_unindexed_let(name: &syn::Ident, plan: &FieldLoad) -> TokenStream {
     match plan {
-        FieldLoad::RmsNorm(prefix, eps) => quote! {
-            let #name = crate::__gpu::layers::RmsNorm::load(gw, #prefix, #eps)?;
-        },
+        FieldLoad::Norm(load) => {
+            let expr = crate::stored::norm_load_expr(load, &|path: &str| vec![path.to_string()]);
+            quote! {
+                let #name = #expr?;
+            }
+        }
         FieldLoad::GatedDeltaNet(prefix) => quote! {
             let #name = crate::__gpu::layers::GatedDeltaNetLayer::load(gw, #prefix)?;
-        },
-        FieldLoad::LayerNorm(prefix, eps) => quote! {
-            let #name = crate::__gpu::layers::LayerNorm::load(gw, #prefix, #eps)?;
         },
         FieldLoad::RawTensor(key) => quote! {
             let #name = gw.take(#key)?;
@@ -3194,10 +3202,8 @@ fn emit_group_let(
         AccessorGroupKind::LayeredContiguous => {
             let base_ident = syn::Ident::new(&group.base, proc_macro2::Span::call_site());
             // Plan from the first entry (layer 0). All entries share
-            // this plan modulo prefix; emit_layered_load_body
-            // delegates to a `crate::__gpu::load_layered_*`
-            // helper that owns the (0..N).map().collect() loop. The
-            // call site collapses to one line of expanded source.
+            // this plan modulo their names, which emit_layered_load_body
+            // derives per layer.
             let l0 = group.entries[0].1;
             let plan = plans
                 .get(&l0.name.to_string())
@@ -3261,12 +3267,8 @@ fn emit_group_let(
     }
 }
 
-/// Emit the full `Result<Vec<T>>` expression for a layered
-/// accessor's load. Delegates to a `crate::__gpu::load_layered_*`
-/// helper that owns the `(0..N).map(|layer| Type::load(…)).collect()`
-/// loop, replacing the previous emit-the-closure-body shape. Each
-/// call site collapses from ~4 lines (typed Vec annotation, range,
-/// closure, collect) to one.
+/// Emit the full `Result<Vec<T>>` expression for a layered accessor's load: each layer's, at
+/// its tensors' names.
 ///
 /// A tied head is unindexed, so never a layered group's.
 fn emit_layered_load_body(
@@ -3279,26 +3281,12 @@ fn emit_layered_load_body(
     // mixed/dynamic quant, OptiQ); the held arms then load each layer at its own. `None` = uniform.
     per_layer: Option<&[&FieldLoad]>,
 ) -> TokenStream {
-    let is_vision = vision_layered_root.is_some();
     let n_lit = proc_macro2::Literal::u32_unsuffixed(n_layers);
-    // Build the `<root>.0.` form for `layered_suffix` /
+    // Build the `<root>.0.` form for `layer_names` /
     // `layer_templated_prefix_expr` consumers. `None` for decoder bodies.
     let vision_zero_prefix: Option<String> = vision_layered_root.map(|r| format!("{r}.0."));
     let vision_zero_prefix_ref: Option<&str> = vision_zero_prefix.as_deref();
-    let vision_root_lit_opt: Option<TokenStream> = vision_layered_root.map(|root| {
-        let lit = syn::LitStr::new(root, proc_macro2::Span::call_site());
-        quote! { #lit }
-    });
-    // Decoder layered root literal for the `*_with_root`-aware
-    // load_layered_* helpers. `"model.layers"` for text-only and
-    // Qwen-style VL; `"language_model.model.layers"` (or wherever
-    // `decoder_safetensors_prefix` points) for Gemma3-MM-style arches
-    // where HF nests the text decoder.
-    let dec_root_lit: TokenStream = {
-        let lit = syn::LitStr::new(decoder_layered_root, proc_macro2::Span::call_site());
-        quote! { #lit }
-    };
-    // `<decoder_root>.0.` form for `layered_suffix` /
+    // `<decoder_root>.0.` form for `layer_names` /
     // `layer_templated_prefix_expr` consumers under decoder bodies
     // whose variant overrides the default `model.layers.<L>.<suffix>`
     // template (Gemma3-MM nests under `language_model.<...>`). Empty
@@ -3310,34 +3298,20 @@ fn emit_layered_load_body(
     };
     let decoder_zero_prefix_ref: Option<&str> = decoder_zero_prefix.as_deref();
     match plan {
-        FieldLoad::RmsNorm(prefix, eps) => {
-            let suffix = layered_suffix(prefix, vision_zero_prefix_ref, decoder_zero_prefix_ref);
-            if is_vision {
-                let root = vision_root_lit_opt
-                    .clone()
-                    .expect("is_vision=true requires vision_layered_root");
-                quote! {
-                    crate::__gpu::load_layered_rms_norm_vision(gw, #n_lit, #root, #suffix, #eps)?
-                }
-            } else {
-                quote! {
-                    crate::__gpu::load_layered_rms_norm(gw, #n_lit, #dec_root_lit, #suffix, #eps)?
-                }
-            }
-        }
-        FieldLoad::LayerNorm(prefix, eps) => {
-            let suffix = layered_suffix(prefix, vision_zero_prefix_ref, decoder_zero_prefix_ref);
-            if is_vision {
-                let root = vision_root_lit_opt
-                    .clone()
-                    .expect("is_vision=true requires vision_layered_root");
-                quote! {
-                    crate::__gpu::load_layered_layer_norm_vision(gw, #n_lit, #root, #suffix, #eps)?
-                }
-            } else {
-                quote! {
-                    crate::__gpu::load_layered_layer_norm(gw, #n_lit, #dec_root_lit, #suffix, #eps)?
-                }
+        FieldLoad::Norm(load) => {
+            let names = |path: &str| {
+                layer_names(
+                    path,
+                    n_layers,
+                    vision_zero_prefix_ref,
+                    decoder_zero_prefix_ref,
+                )
+            };
+            let expr = crate::stored::norm_load_expr(load, &names);
+            quote! {
+                (0u32..#n_lit)
+                    .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
+                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
             }
         }
         FieldLoad::Stored(load) => {
@@ -5462,6 +5436,7 @@ mod tests {
                 rust_type: ty.clone(),
                 kind: crate::weight_vocab::WeightKind::RmsNorm,
                 source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(n)))],
+                leaf: crate::weight_vocab::Leaf::Weight,
             })
             .collect::<Vec<_>>();
         let ts = emit_weights_accessor_methods(&accessors, &ModelDims::default()).to_string();
@@ -5495,6 +5470,7 @@ mod tests {
             rust_type: quote! { __stored::EmbedTokens },
             kind: crate::weight_vocab::WeightKind::Embedding,
             source_weights: vec![],
+            leaf: crate::weight_vocab::Leaf::Weight,
         }];
         let ts = emit_weights_accessor_methods(&accessors, &ModelDims::default()).to_string();
         assert!(ts.contains("fn embed_tokens"));
@@ -5523,12 +5499,14 @@ mod tests {
                 rust_type: ty.clone(),
                 kind: crate::weight_vocab::WeightKind::RmsNorm,
                 source_weights: vec![],
+                leaf: crate::weight_vocab::Leaf::Weight,
             },
             WeightAccessor {
                 name: format_ident!("norm_0"),
                 rust_type: ty.clone(),
                 kind: crate::weight_vocab::WeightKind::RmsNorm,
                 source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(0)))],
+                leaf: crate::weight_vocab::Leaf::Weight,
             },
         ];
         let _ = emit_weights_accessor_methods(&accessors, &ModelDims::default());
@@ -5545,12 +5523,14 @@ mod tests {
                 rust_type: quote! { crate::__gpu::layers::RmsNorm },
                 kind: crate::weight_vocab::WeightKind::RmsNorm,
                 source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(0)))],
+                leaf: crate::weight_vocab::Leaf::Weight,
             },
             WeightAccessor {
                 name: format_ident!("input_layernorm_1"),
                 rust_type: quote! { __stored::InputLayernorm },
                 kind: crate::weight_vocab::WeightKind::Linear,
                 source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(1)))],
+                leaf: crate::weight_vocab::Leaf::Weight,
             },
         ];
         let _ = emit_weights_accessor_methods(&accessors, &ModelDims::default());
@@ -5578,6 +5558,7 @@ mod tests {
             // The layer rides the source weight, as `accessor_base_layer`
             // reads it in production.
             source_weights: vec![(crate::classified::WeightId(0), layer.map(UnrollIndex))],
+            leaf: crate::weight_vocab::Leaf::Weight,
         }
     }
 
@@ -5609,6 +5590,7 @@ mod tests {
             rust_type: quote! { __stored::EmbedTokens },
             kind: crate::weight_vocab::WeightKind::Embedding,
             source_weights: vec![],
+            leaf: crate::weight_vocab::Leaf::Weight,
         }];
         let groups = group_accessors_by_base(&accs);
         assert_eq!(groups.len(), 1);
@@ -5631,12 +5613,14 @@ mod tests {
                 rust_type: quote! { __stored::LmHead },
                 kind: crate::weight_vocab::WeightKind::Linear,
                 source_weights: vec![],
+                leaf: crate::weight_vocab::Leaf::Weight,
             },
             WeightAccessor {
                 name: format_ident!("embed_tokens"),
                 rust_type: quote! { __stored::EmbedTokens },
                 kind: crate::weight_vocab::WeightKind::Embedding,
                 source_weights: vec![],
+                leaf: crate::weight_vocab::Leaf::Weight,
             },
             ln_acc(Some(0)),
             ln_acc(Some(1)),
@@ -5662,12 +5646,14 @@ mod tests {
                 rust_type: quote! { crate::__gpu::layers::RmsNorm },
                 kind: crate::weight_vocab::WeightKind::RmsNorm,
                 source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(0)))],
+                leaf: crate::weight_vocab::Leaf::Weight,
             },
             WeightAccessor {
                 name: format_ident!("input_layernorm_1"),
                 rust_type: quote! { __stored::InputLayernorm },
                 kind: crate::weight_vocab::WeightKind::Linear,
                 source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(1)))],
+                leaf: crate::weight_vocab::Leaf::Weight,
             },
         ];
         let _ = group_accessors_by_base(&accs);
@@ -5720,12 +5706,14 @@ mod tests {
                 rust_type: quote! { __stored::Moe },
                 kind: crate::weight_vocab::WeightKind::GptOssMoe,
                 source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(1)))],
+                leaf: crate::weight_vocab::Leaf::Weight,
             },
             WeightAccessor {
                 name: format_ident!("moe_2"),
                 rust_type: quote! { __stored::Moe },
                 kind: crate::weight_vocab::WeightKind::GptOssMoe,
                 source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(2)))],
+                leaf: crate::weight_vocab::Leaf::Weight,
             },
         ];
         // No typed dims: a MoE bundle is no handle kind, so its accessor returns the bare layer.
@@ -5770,27 +5758,48 @@ mod tests {
         let _ = layer_templated_prefix_expr("model.embed_tokens", None, None);
     }
 
+    /// A layered norm takes each layer's gain at its literal name, checked against its one
+    /// extent, at the target's gain rule, with its eps baked in: no name is formatted at load.
     #[test]
-    fn emit_layered_load_body_uses_layer_template_for_rmsnorm() {
-        let plan = FieldLoad::RmsNorm("model.layers.0.input_layernorm".to_string(), 1e-5);
+    fn a_layered_norm_takes_each_layers_gain_at_its_literal_name() {
+        let plan = FieldLoad::Norm(crate::stored::NormLoad {
+            form: crate::stored::NormForm::Rms,
+            gain: "model.layers.0.input_layernorm.weight".to_string(),
+            len: 2048,
+            eps: 1e-5,
+        });
         let ts = emit_layered_load_body(&plan, 32, None, "model.layers", None).to_string();
-        // Delegates to the load_layered_rms_norm helper in
-        // scratchy-forward-compiler. The closure / collect / Vec annotation
-        // the loop used to emit per accessor are now owned by the
-        // helper — call sites collapse to one line.
-        assert!(
-            ts.contains("load_layered_rms_norm"),
-            "expected helper call, got: {ts}"
-        );
-        // Threads (gw, n_layers, suffix, eps) — the suffix is the
-        // post-`model.layers.0.` tail, n_layers is the count.
-        assert!(ts.contains("\"input_layernorm\""));
-        assert!(ts.contains("32"));
-        // and bakes the static eps literal.
-        assert!(ts.contains("0.00001"));
-        // No closure / collect machinery on the call site.
-        assert!(!ts.contains(". collect"));
-        assert!(!ts.contains("| layer :"));
+        for layer in [0, 31] {
+            let name = format!("\"model.layers.{layer}.input_layernorm.weight\"");
+            assert!(ts.contains(&name), "{name} in {ts}");
+        }
+        assert!(ts.contains("RmsNorm :: new"), "{ts}");
+        assert!(ts.contains("< __stored :: Gain as :: core :: default :: Default > :: default ()"));
+        assert!(ts.contains("[2048]"), "{ts}");
+        assert!(ts.contains("0.00001"), "{ts}");
+        assert!(!ts.contains("format !"), "{ts}");
+    }
+
+    /// A LayerNorm takes its gain and its bias, each at the activation rule.
+    #[test]
+    fn a_layer_norm_takes_its_gain_and_bias() {
+        let plan = FieldLoad::Norm(crate::stored::NormLoad {
+            form: crate::stored::NormForm::Layer {
+                bias: "visual.merger.ln_q.bias".to_string(),
+            },
+            gain: "visual.merger.ln_q.weight".to_string(),
+            len: 1280,
+            eps: 1e-6,
+        });
+        let ts = emit_unindexed_let(&format_ident!("ln_q"), &plan).to_string();
+        for name in [
+            "\"visual.merger.ln_q.weight\"",
+            "\"visual.merger.ln_q.bias\"",
+        ] {
+            assert!(ts.contains(name), "{name} in {ts}");
+        }
+        assert_eq!(ts.matches("< __stored :: Act as").count(), 2, "{ts}");
+        assert!(ts.contains("LayerNorm :: new"), "{ts}");
     }
 
     /// A dense linear packed from its sources' rows (a fused q|k|v) takes each role's rows, its

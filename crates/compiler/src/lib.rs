@@ -35,7 +35,7 @@ pub use scratchy_core_config::LayerKvGeometry;
 /// of five (the post-expansion `format!` →
 /// `::alloc::__export::must_use({ ::alloc::fmt::format(...) })`
 /// pipeline). Returns a `String` because
-/// the loads (`RmsNorm::load`, the stored takes) take `&str` and the
+/// the loads (`GatedDeltaNetLayer::load`, a bare tensor's take) take `&str` and the
 /// binding outlives the `&str` borrow.
 #[inline]
 pub fn layer_weight_path(layer: u32, suffix: &str) -> String {

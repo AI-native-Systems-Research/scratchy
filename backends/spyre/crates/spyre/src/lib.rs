@@ -129,12 +129,13 @@ pub mod weights {
     pub type GpuWeights<A = crate::SpyreAllocator> = scratchy_layers::weights::GpuWeights<A>;
     /// Where a weight `GpuWeights` loads is placed: the allocator's home.
     pub type Home = <crate::SpyreAllocator as scratchy_tensors::DeviceAllocator>::Home;
-    /// How Spyre's kernels read the model's numbers: a scale and a weight as the checkpoint
-    /// stores them.
+    /// How Spyre's kernels read the model's numbers: a scale, a weight and a norm's gain
+    /// as the checkpoint stores them.
     pub struct Rules;
     impl scratchy_layers::stored::Rules for Rules {
         type Scale<S: scratchy_layers::stored::Float> = scratchy_layers::stored::AsStored;
         type Act<A: scratchy_layers::stored::Float> = scratchy_layers::stored::AsStored;
+        type Gain<S: scratchy_layers::stored::Float> = scratchy_layers::stored::AsStored;
     }
 }
 
@@ -144,16 +145,9 @@ pub mod weights {
 // the same for every target, written entirely against `crate::__gpu::…`. spyre
 // supplies that surface the same way every other target crate does: the layer
 // TYPES come from the neutral `scratchy-layers` / `scratchy-quantizations` /
-// `scratchy-tensors` leaves; the LOADER `*Ops` traits + `load_layered_*` free fns
-// are spyre's own (host, allocator-generic — no GPU kernels), living in the
-// modules below. No backend is special-cased in the macro.
+// `scratchy-tensors` leaves; the LOADER `GatedDeltaNetOps` trait is spyre's own
+// (host, allocator-generic — no GPU kernels), living in the modules below. No
+// backend is special-cased in the macro.
 pub use scratchy_tensors::{DType, GpuTensor, OwnedTensor, dtype, tensor};
 pub mod layers;
-pub mod loaders;
 pub mod rotary;
-// Re-export the `load_layered_*` free fns at the crate root so the macro's
-// `crate::__gpu::load_layered_*` calls resolve (mirrors every other target's lib.rs).
-pub use loaders::{
-    load_layered_layer_norm, load_layered_layer_norm_vision, load_layered_rms_norm,
-    load_layered_rms_norm_vision,
-};

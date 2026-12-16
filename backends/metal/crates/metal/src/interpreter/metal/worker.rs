@@ -607,8 +607,8 @@ impl std::error::Error for WorkerError {}
 pub enum SourceMiss {
     /// The RoPE table is not built yet (`Weights::build_rope_tables`).
     RopeUnbuilt,
-    /// The optional tensor of a hand-written layer (a LayerNorm's bias, a Gated-DeltaNet
-    /// layer's convolution bias or skip) is absent.
+    /// The optional tensor of a hand-written layer (a Gated-DeltaNet layer's convolution bias
+    /// or skip) is absent.
     NoTensor,
     /// A bake met a binding its pool did not bind.
     NotResolved,
