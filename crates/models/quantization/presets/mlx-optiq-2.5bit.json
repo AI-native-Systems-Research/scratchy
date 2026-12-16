@@ -1,12 +1,14 @@
 {
-  "quantization": {
-    "group_size": 64,
-    "bits": 4,
-    "mode": "affine"
-  },
   "quantization_config": {
     "group_size": 64,
     "bits": 4,
     "mode": "affine"
+  },
+  "scheme": {
+    "default": {
+      "storage": "mlx-affine",
+      "bits": 4,
+      "group_size": 64
+    }
   }
 }

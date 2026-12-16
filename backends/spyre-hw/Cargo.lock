@@ -2251,7 +2251,6 @@ name = "scratchy-models"
 version = "0.1.0"
 dependencies = [
  "rayon",
- "scratchy-forward-compiler-macro",
  "scratchy-models-build",
  "scratchy-quantizations",
  "scratchy-tls",

@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Parse `quantization_config` from HF `config.json` and resolve the
-//! storage format of every weight the DSL references.
+//! Read a config's `scheme` (its preset's, with a checkpoint's drift merged over it) and resolve
+//! the storage format of every weight the DSL references.
 //!
-//! Storage format is a property of the bits on disk — it's fixed by
-//! the upstream HF repo and known at compile time from the model's
-//! `config.json`. This module handles what the weights ARE: `Dense`
-//! (no `quantization_config`), FP8 (`quant_method: "fp8"` or
-//! compressed-tensors `float`/8) and MLX (affine or MXFP4, no
-//! `quant_method`).
+//! A scheme names storages of `crates/models/quantization/schemes.json` — the tensors a weight
+//! stores, as data — at the parameters it gives them: one for every quantized weight, others for
+//! path suffixes (`overrides`) or, authoritatively, per checkpoint module (`modules`), with the
+//! modules it leaves dense (`ignore`). A config with no scheme is dense.
 
 use crate::classified::{OpKind, Program, UnrollIndex, WeightId};
 use crate::config::ModelParams;
@@ -73,24 +71,22 @@ pub enum Fp8ActivationScheme {
     Static,
 }
 
-/// Top-level `quantization_config` section of HF's `config.json`,
-/// when present.
+/// A config's quantization, read from its `scheme` ([`QuantizationConfig::parse`]).
 #[derive(Clone, Debug)]
 pub struct QuantizationConfig {
     pub method: QuantMethod,
-    /// Suffix-match against a weight's dotted path — each entry
-    /// that matches keeps that weight in `StorageFormat::Dense`.
-    /// HF's canonical use: `["lm_head"]` to leave the tied or
-    /// untied output projection unquantized. An entry spelled
-    /// `re:<pattern>` is a regex instead ([`ignore_entry_matches`]).
+    /// The scheme's `ignore`: suffix-matched against a weight's dotted path, each entry that
+    /// matches keeps that weight in `StorageFormat::Dense` (`["lm_head"]` leaves the output
+    /// projection unquantized). An entry spelled `re:<pattern>` is a regex instead
+    /// ([`ignore_entry_matches`]).
     pub modules_to_not_convert: Vec<String>,
     /// Whether the checkpoint quantizes its KV cache ([`KvCacheScheme`]).
     pub kv_cache_scheme: KvCacheScheme,
 }
 
-/// ⭐ THE CHECKPOINT'S KV CACHE SCHEME — compressed-tensors' `quantization_config.kv_cache_scheme`,
-/// read as vLLM reads it (`config.get("kv_cache_scheme")`, `compressed_tensors.py:262`): absent or
-/// `null` is `Absent`; an object is `Stated`, a per-tensor (k, v) scale pair per layer whose values
+/// ⭐ THE CHECKPOINT'S KV CACHE SCHEME — the scheme's `kv_cache`, compressed-tensors'
+/// `quantization_config.kv_cache_scheme` as vLLM reads it (`config.get("kv_cache_scheme")`,
+/// `compressed_tensors.py:262`): absent is `Absent`; an object is `Stated`, a per-tensor (k, v) scale pair per layer whose values
 /// the checkpoint's tensors hold (`….self_attn.{k,v}_scale`, vLLM's `maybe_remap_kv_scale_name`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvCacheScheme {
@@ -98,23 +94,17 @@ pub enum KvCacheScheme {
     Stated,
 }
 
-/// The parsed `quant_method` discriminator. One variant per HF-
-/// supported method we handle; unknown methods produce
-/// [`ParseError::UnsupportedMethod`] so new formats don't silently
-/// degrade to `Dense`.
+/// The weight form a scheme's storages take ([`Storage::form`]): unpacked 8-bit float codes, or
+/// packed codes of a [`scratchy_tensors::codes`] row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuantMethod {
     Fp8 {
         scheme: Fp8ActivationScheme,
         block_size: Option<[u32; 2]>,
     },
-    /// MLX-native affine INT4 quantization. MLX-format `config.json`
-    /// has no `quant_method` field — the parser detects this method
-    /// via the absence of `quant_method` plus presence of `bits` +
-    /// `group_size` directly under `quantization_config` (or the
-    /// alternative top-level `quantization` key MLX also writes).
+    /// Packed codes (MLX-affine, MXFP4).
     ///
-    /// `quantize_embed` distinguishes two `mlx_lm.convert` conventions
+    /// `quantize_embed` (the scheme's `embedding`) distinguishes two `mlx_lm.convert` conventions
     /// for `tie_word_embeddings: false` checkpoints:
     ///   * `false` (default, `mlx-affine-b<bits>-g<gs>` preset) —
     ///     older convert behavior: `embed_tokens` is kept dense F16
@@ -131,21 +121,19 @@ pub enum QuantMethod {
     /// quantized (because it's the same tensor as the quantized
     /// lm_head) and this flag has no effect.
     Mlx {
-        /// The section default's storage: MLX-affine at its `bits` and `group_size`, or another
-        /// MLX format (`mode: "mxfp4"`, whose expert banks a map leaves unlisted are stored at
-        /// it).
+        /// The scheme default's storage: MLX-affine at its `bits` and `group_size`, or another
+        /// packed storage (gpt-oss OptiQ's MXFP4, whose expert banks a map leaves unlisted are
+        /// stored at it).
         codes: scratchy_tensors::Codes,
         quantize_embed: bool,
-        /// Per-weight-path bit-width overrides keyed by dotted-path
-        /// SUFFIX (e.g. `"mlp.gate_proj"` → 8). Sorted for determinism.
-        /// Gemma4-12B ships its MLP projections at 8-bit g64 while the
-        /// attention projections + embed stay 4-bit; encoded in the
-        /// `mlx-affine-b4-g64-mlp8` preset's `bits_overrides` map.
-        /// Empty for every uniform-bits checkpoint. Each override is the section's storage at
-        /// its own width (an MLX-affine section's: another format's section has none).
+        /// The scheme's `overrides`, keyed by dotted-path SUFFIX (e.g. `"mlp.gate_proj"` at
+        /// 8 bits). Sorted for determinism. Gemma4-12B ships its MLP projections at 8-bit g64
+        /// while the attention projections + embed stay 4-bit (the `mlx-affine-b4-g64-mlp8`
+        /// preset). Empty for every uniform-bits checkpoint. An entry states its own parameters
+        /// over the default's.
         bits_overrides: Vec<(String, scratchy_tensors::Codes)>,
-        /// MLX-native *mixed / dynamic* quantization: the `quantization`
-        /// dict carries a per-MODULE entry keyed by the exact on-disk
+        /// Mixed / dynamic quantization, the scheme's `modules` (an MLX checkpoint's own
+        /// `quantization` dict): a per-MODULE entry keyed by the exact on-disk
         /// path (`language_model.model.layers.22.self_attn.q_proj`) whose
         /// value is that module's own `{bits, group_size}`. Different
         /// numbered layers get different bit-widths (OptiQ / DWQ
@@ -157,141 +145,601 @@ pub enum QuantMethod {
         /// against `.scales` tensors on `gemma-4-26B-A4B-it-OptiQ-4bit`);
         /// absent weights (norms, unlisted towers) stay `Dense`. Empty
         /// for uniform / suffix-preset checkpoints, which keep the
-        /// `bits` + `bits_overrides` path. Each entry is MLX-affine, at its own width and group.
+        /// default + `overrides` path. Each entry is the storage it states, at its own width and
+        /// group.
         per_module: Vec<(String, scratchy_tensors::Codes)>,
     },
 }
 
-impl QuantMethod {
-    /// Whether two parsed methods describe the SAME on-disk storage format —
-    /// i.e. whether the kernel selected for `self` can read a checkpoint
-    /// declaring `other` at all.
-    ///
-    /// Same variant, plus the fields that decide tensor layout: codes and
-    /// activation scheme. Deliberately ignores per-checkpoint bookkeeping
-    /// that varies model to model without changing the FORMAT — `Mlx`'s
-    /// `bits_overrides`/`per_module` (per-layer OptiQ overrides are a
-    /// property of one specific checkpoint, not of "is this 4-bit
-    /// MLX-affine at all") and `quantize_embed` (an embed-tying detail,
-    /// not a storage difference).
-    ///
-    /// The caller is the build-time completion registry
-    /// (`crates/models/arch/hf_registry_build.rs`), which needs to split
-    /// buckets the Hub's own tags cannot: a `filter=mlx` search returns 4-, 6-
-    /// and 8-bit repos indiscriminately, and a compiled `mlx-affine-b4-g64`
-    /// preset can load exactly one of those.
-    pub fn same_storage_format(&self, other: &Self) -> bool {
-        use QuantMethod::*;
-        match (self, other) {
-            (Fp8 { scheme: s1, .. }, Fp8 { scheme: s2, .. }) => s1 == s2,
-            (Mlx { codes: c1, .. }, Mlx { codes: c2, .. }) => c1 == c2,
-            _ => false,
-        }
-    }
-}
-
-/// Errors from [`QuantizationConfig::parse`]. All variants preserve
-/// enough context to tell the user which field of which config was
-/// malformed — surfaces as a `compile_error!` via
-/// [`syn::Error`] in the macro drive.
+/// Errors from reading a config's `scheme` ([`QuantizationConfig::parse`]) or a storage of
+/// `schemes.json` it names. Each names the block, key or storage at fault; it surfaces as a
+/// `compile_error!` in the macro drive.
 #[derive(Debug)]
 pub enum ParseError {
-    /// `quantization_config` was present but not a JSON object.
-    NotAnObject,
-    /// `quant_method` missing or not a string.
-    MissingMethod,
-    /// `quant_method` value isn't one we understand. Lists the
-    /// method we saw — "smoothquant", "awq", etc. — so
-    /// the user can see what needs to be wired up next.
-    UnsupportedMethod(String),
-    /// A required numeric field (`bits`, `group_size`) was missing
-    /// or out of range.
+    /// A block that must be an object is not one.
+    NotAnObject(&'static str),
+    /// A block states a key the schema does not have.
+    UnknownKey { block: &'static str, key: String },
+    /// A scheme names a storage `schemes.json` does not define.
+    UnknownStorage(String),
+    /// A storage's parameter is given that it does not declare, is missing, or takes a value
+    /// outside the ones it declares.
+    Param {
+        storage: String,
+        param: String,
+        reason: &'static str,
+    },
+    /// A field is malformed.
     BadField {
         field: &'static str,
         reason: &'static str,
     },
+    /// A storage of `schemes.json` is malformed.
+    BadStorage { storage: String, reason: String },
+    /// A storage no weight form of the compiler takes (its codes and scales match no
+    /// `scratchy_tensors::codes` row, and are not unpacked 8-bit floats).
+    Untaken(String),
 }
 
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotAnObject => write!(f, "`quantization_config` is not an object"),
-            Self::MissingMethod => {
-                write!(
-                    f,
-                    "`quantization_config.quant_method` missing or not a string"
-                )
+            Self::NotAnObject(block) => write!(f, "`{block}` is not an object"),
+            Self::UnknownKey { block, key } => write!(f, "`{block}` has no key `{key}`"),
+            Self::UnknownStorage(s) => {
+                write!(f, "storage `{s}` is not defined in schemes.json")
             }
-            Self::UnsupportedMethod(m) => write!(
+            Self::Param {
+                storage,
+                param,
+                reason,
+            } => write!(f, "storage `{storage}`, parameter `{param}`: {reason}"),
+            Self::BadField { field, reason } => write!(f, "`{field}`: {reason}"),
+            Self::BadStorage { storage, reason } => {
+                write!(f, "schemes.json, storage `{storage}`: {reason}")
+            }
+            Self::Untaken(s) => write!(
                 f,
-                "`quantization_config.quant_method = \"{m}\"` not yet supported by scratchy-forward-compiler",
+                "storage `{s}` is neither packed codes of a `scratchy_tensors::codes` row nor \
+                 unpacked 8-bit float codes"
             ),
-            Self::BadField { field, reason } => {
-                write!(f, "`quantization_config.{field}`: {reason}")
-            }
         }
     }
 }
 
 impl std::error::Error for ParseError {}
 
+/// Every storage a scheme can name: `crates/models/quantization/schemes.json`, read by
+/// [`Storage::instantiate`].
+const STORAGES: &str = include_str!("../../../models/quantization/schemes.json");
+
+fn storages() -> &'static serde_json::Map<String, serde_json::Value> {
+    static PARSED: std::sync::OnceLock<serde_json::Map<String, serde_json::Value>> =
+        std::sync::OnceLock::new();
+    PARSED.get_or_init(|| match serde_json::from_str(STORAGES) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => panic!("crates/models/quantization/schemes.json is not a JSON object"),
+    })
+}
+
+/// A number format, as a storage's `elem` / `word` states it: `e<E>m<M>` a signed float of `E`
+/// exponent and `M` mantissa bits (`ue<E>m<M>` unsigned), `u<N>` / `i<N>` an integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Number {
+    Float { signed: bool, exp: u8, man: u8 },
+    Uint(u8),
+    Int(u8),
+}
+
+impl Number {
+    /// Its width in bits.
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::Float { signed, exp, man } => signed as u32 + exp as u32 + man as u32,
+            Self::Uint(n) | Self::Int(n) => n as u32,
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let width = |s: &str| s.parse::<u8>().ok().filter(|&n| n > 0);
+        let float = |s: &str, signed| {
+            let (exp, man) = s.strip_prefix('e')?.split_once('m')?;
+            Some(Self::Float {
+                signed,
+                exp: width(exp)?,
+                man: man.parse().ok()?,
+            })
+        };
+        match text.as_bytes() {
+            [b'u', b'e', ..] => float(&text[1..], false),
+            [b'e', ..] => float(text, true),
+            [b'u', ..] => width(&text[1..]).map(Self::Uint),
+            [b'i', ..] => width(&text[1..]).map(Self::Int),
+            _ => None,
+        }
+    }
+}
+
+/// A scale's or offset's element: a stated number format, or whatever dtype the checkpoint
+/// stores it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ScaleElem {
+    Stated(Number),
+    Checkpoint,
+}
+
+/// An operand axis a block names whole: a weight is `[N, K]`, an activation `[M, K]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Axis {
+    M,
+    N,
+    K,
+}
+
+/// One side of a block: a count of rows or columns, or a whole axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Extent {
+    Count(u32),
+    Whole(Axis),
+}
+
+/// A weight's codes: the tensor at `suffix`, each code an `elem`, packed into `word`s.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CodesTensor {
+    pub suffix: String,
+    pub elem: Number,
+    pub word: Number,
+}
+
+/// A scale or offset tensor: one `elem` per `block` of the operand.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Blocked {
+    pub suffix: String,
+    pub elem: ScaleElem,
+    pub block: [Extent; 2],
+}
+
+/// Whether a storage adds an offset to each scaled block.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Offset {
+    Absent,
+    Stored(Blocked),
+}
+
+/// Where an activation quant's scale comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ActScale {
+    /// Computed from the activation at forward time.
+    Computed,
+    /// The checkpoint's tensor at this suffix.
+    Stored(String),
+}
+
+/// Whether a storage quantizes the activation a weight multiplies.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Act {
+    Unquantized,
+    Quantized {
+        elem: Number,
+        block: [Extent; 2],
+        scale: ActScale,
+    },
+}
+
+/// A storage of `schemes.json` at the parameters a scheme gives it: the tensors a weight stored
+/// so holds. `w = decode(codes) · scale[block] (+ offset[block])`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Storage {
+    pub name: String,
+    pub params: Vec<(String, u32)>,
+    pub codes: CodesTensor,
+    pub scale: Blocked,
+    pub offset: Offset,
+    pub act: Act,
+}
+
+impl Storage {
+    /// The storage `name` of `schemes.json` at `params` ([`Self::instantiate_in`]).
+    pub fn instantiate(name: &str, params: Vec<(String, u32)>) -> Result<Self, ParseError> {
+        Self::instantiate_in(storages(), name, params)
+    }
+
+    /// The storage `name` of `defs` at `params`. Every parameter it declares is given, at one of
+    /// the values it declares, and none other.
+    fn instantiate_in(
+        defs: &serde_json::Map<String, serde_json::Value>,
+        name: &str,
+        params: Vec<(String, u32)>,
+    ) -> Result<Self, ParseError> {
+        let def = defs
+            .get(name)
+            .and_then(|d| d.as_object())
+            .ok_or_else(|| ParseError::UnknownStorage(name.to_string()))?;
+        let bad = |reason: String| ParseError::BadStorage {
+            storage: name.to_string(),
+            reason,
+        };
+        let declared = match def.get("params") {
+            None => serde_json::Map::new(),
+            Some(serde_json::Value::Object(p)) => p.clone(),
+            Some(_) => return Err(bad("`params` is not an object".into())),
+        };
+        let param_err = |param: &str, reason| ParseError::Param {
+            storage: name.to_string(),
+            param: param.to_string(),
+            reason,
+        };
+        for (param, value) in &params {
+            let allowed = declared
+                .get(param)
+                .ok_or_else(|| param_err(param, "the storage declares no such parameter"))?;
+            let allowed = allowed
+                .as_array()
+                .ok_or_else(|| bad(format!("parameter `{param}` lists no values")))?;
+            if !allowed
+                .iter()
+                .any(|v| v.as_u64() == Some(u64::from(*value)))
+            {
+                return Err(param_err(param, "a value the storage does not declare"));
+            }
+        }
+        if let Some(missing) = declared
+            .keys()
+            .find(|p| !params.iter().any(|(q, _)| q == *p))
+        {
+            return Err(param_err(missing, "not given"));
+        }
+        for key in def.keys() {
+            if !matches!(
+                key.as_str(),
+                "params" | "codes" | "scale" | "offset" | "act"
+            ) {
+                return Err(bad(format!("no key `{key}`")));
+            }
+        }
+        // `{param}` in a string is the parameter's value.
+        let text = |v: &serde_json::Value, what: &str| -> Result<String, ParseError> {
+            let mut s = v
+                .as_str()
+                .ok_or_else(|| bad(format!("{what} is not a string")))?
+                .to_string();
+            for (param, value) in &params {
+                s = s.replace(&format!("{{{param}}}"), &value.to_string());
+            }
+            Ok(s)
+        };
+        let role = |key: &str| -> Result<&serde_json::Map<String, serde_json::Value>, ParseError> {
+            def.get(key)
+                .and_then(|r| r.as_object())
+                .ok_or_else(|| bad(format!("`{key}` is missing or not an object")))
+        };
+        fn field<'a>(
+            storage: &str,
+            role: &'a serde_json::Map<String, serde_json::Value>,
+            key: &str,
+            of: &str,
+        ) -> Result<&'a serde_json::Value, ParseError> {
+            role.get(key).ok_or_else(|| ParseError::BadStorage {
+                storage: storage.to_string(),
+                reason: format!("`{of}.{key}` is missing"),
+            })
+        }
+        let number = |s: String, of: &str| {
+            Number::parse(&s)
+                .ok_or_else(|| bad(format!("`{of}` element `{s}` is no number format")))
+        };
+        let only = |role: &serde_json::Map<String, serde_json::Value>,
+                    of: &str,
+                    keys: &[&str]|
+         -> Result<(), ParseError> {
+            match role.keys().find(|k| !keys.contains(&k.as_str())) {
+                Some(k) => Err(bad(format!("`{of}` has no key `{k}`"))),
+                None => Ok(()),
+            }
+        };
+        let block = |v: &serde_json::Value, of: &str| -> Result<[Extent; 2], ParseError> {
+            let side = |v: &serde_json::Value| -> Result<Extent, ParseError> {
+                let count = |n: u64| {
+                    (u32::try_from(n).ok().filter(|&n| n > 0).map(Extent::Count))
+                        .ok_or_else(|| bad(format!("`{of}.block` counts from 1")))
+                };
+                match v {
+                    serde_json::Value::Number(n) => count(n.as_u64().unwrap_or(0)),
+                    serde_json::Value::String(_) => match text(v, of)?.as_str() {
+                        "M" => Ok(Extent::Whole(Axis::M)),
+                        "N" => Ok(Extent::Whole(Axis::N)),
+                        "K" => Ok(Extent::Whole(Axis::K)),
+                        n => count(n.parse().unwrap_or(0)),
+                    },
+                    _ => Err(bad(format!("`{of}.block` is counts and axis names"))),
+                }
+            };
+            match v.as_array().map(Vec::as_slice) {
+                Some([rows, cols]) => Ok([side(rows)?, side(cols)?]),
+                _ => Err(bad(format!("`{of}.block` is not [rows, cols]"))),
+            }
+        };
+        let blocked = |key: &str| -> Result<Blocked, ParseError> {
+            let r = role(key)?;
+            only(r, key, &["suffix", "elem", "block"])?;
+            let elem = match text(field(name, r, "elem", key)?, key)?.as_str() {
+                "checkpoint" => ScaleElem::Checkpoint,
+                s => ScaleElem::Stated(number(s.to_string(), key)?),
+            };
+            Ok(Blocked {
+                suffix: text(field(name, r, "suffix", key)?, key)?,
+                elem,
+                block: block(field(name, r, "block", key)?, key)?,
+            })
+        };
+        let codes = role("codes")?;
+        only(codes, "codes", &["suffix", "elem", "word"])?;
+        let elem = number(
+            text(field(name, codes, "elem", "codes")?, "codes")?,
+            "codes",
+        )?;
+        let word = match codes.get("word") {
+            Some(w) => number(text(w, "codes")?, "codes")?,
+            None => elem,
+        };
+        let act = match def.get("act") {
+            None => Act::Unquantized,
+            Some(_) => {
+                let r = role("act")?;
+                only(r, "act", &["elem", "block", "suffix"])?;
+                Act::Quantized {
+                    elem: number(text(field(name, r, "elem", "act")?, "act")?, "act")?,
+                    block: block(field(name, r, "block", "act")?, "act")?,
+                    scale: match r.get("suffix") {
+                        Some(s) => ActScale::Stored(text(s, "act")?),
+                        None => ActScale::Computed,
+                    },
+                }
+            }
+        };
+        Ok(Self {
+            name: name.to_string(),
+            codes: CodesTensor {
+                suffix: text(field(name, codes, "suffix", "codes")?, "codes")?,
+                elem,
+                word,
+            },
+            scale: blocked("scale")?,
+            offset: match def.get("offset") {
+                None => Offset::Absent,
+                Some(_) => Offset::Stored(blocked("offset")?),
+            },
+            act,
+            params,
+        })
+    }
+
+    /// The storage an entry of a scheme states whole (`{"storage": <name>, <param>: <value>, …}`):
+    /// the scheme's `default`, or its `sidecar`.
+    fn of_stated(entry: &serde_json::Value, block: &'static str) -> Result<Self, ParseError> {
+        let obj = entry.as_object().ok_or(ParseError::NotAnObject(block))?;
+        let name = obj.get("storage").ok_or(ParseError::BadField {
+            field: "storage",
+            reason: "missing from an entry that inherits none",
+        })?;
+        Self::with_params(obj, Self::storage_name(name)?, Vec::new())
+    }
+
+    /// The storage an entry of `overrides` or `modules` states: its own storage and parameters,
+    /// the scheme default's where it states none of its own (a parameter is inherited only by an
+    /// entry of the default's storage).
+    fn of_entry(
+        entry: &serde_json::Value,
+        block: &'static str,
+        default: &Self,
+    ) -> Result<Self, ParseError> {
+        let obj = entry.as_object().ok_or(ParseError::NotAnObject(block))?;
+        let name = match obj.get("storage") {
+            Some(name) => Self::storage_name(name)?,
+            None => default.name.as_str(),
+        };
+        let inherited = match default.name == name {
+            true => default.params.clone(),
+            false => Vec::new(),
+        };
+        Self::with_params(obj, name, inherited)
+    }
+
+    fn storage_name(name: &serde_json::Value) -> Result<&str, ParseError> {
+        name.as_str().ok_or(ParseError::BadField {
+            field: "storage",
+            reason: "not a string",
+        })
+    }
+
+    /// The storage `name` at `params` with an entry's own parameters (its keys but `storage`)
+    /// stated over them.
+    fn with_params(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        name: &str,
+        mut params: Vec<(String, u32)>,
+    ) -> Result<Self, ParseError> {
+        for (key, value) in obj.iter().filter(|(k, _)| *k != "storage") {
+            let value = (value.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| ParseError::Param {
+                    storage: name.to_string(),
+                    param: key.clone(),
+                    reason: "not an unsigned integer",
+                })?;
+            match params.iter_mut().find(|(p, _)| p == key) {
+                Some(slot) => slot.1 = value,
+                None => params.push((key.clone(), value)),
+            }
+        }
+        params.sort();
+        Self::instantiate(name, params)
+    }
+
+    /// What the compiler's weight forms make of this storage: packed codes of a
+    /// [`scratchy_tensors::codes`] row (matched by its scale's element and whether it has an
+    /// offset, at the code width and the scale's group), or unpacked 8-bit float codes.
+    fn form(&self) -> Result<StorageFormat, ParseError> {
+        let untaken = || ParseError::Untaken(self.name.clone());
+        if self.codes.word != self.codes.elem {
+            let scale = match self.scale.elem {
+                ScaleElem::Checkpoint => scratchy_tensors::CodesScale::Float,
+                ScaleElem::Stated(Number::Float {
+                    signed: false,
+                    man: 0,
+                    ..
+                }) => scratchy_tensors::CodesScale::E8m0,
+                ScaleElem::Stated(_) => return Err(untaken()),
+            };
+            let [Extent::Count(1), Extent::Count(group)] = self.scale.block else {
+                return Err(untaken());
+            };
+            let biased = matches!(self.offset, Offset::Stored(_));
+            let row = (scratchy_tensors::CodesFormat::ALL.iter())
+                .find(|f| f.scale() == scale && f.has_biases() == biased)
+                .ok_or_else(untaken)?;
+            return scratchy_tensors::Codes::new(*row, self.codes.elem.bits(), group)
+                .map(StorageFormat::Mlx)
+                .ok_or_else(untaken);
+        }
+        let Number::Float { .. } = self.codes.elem else {
+            return Err(untaken());
+        };
+        if self.codes.elem.bits() != 8 {
+            return Err(untaken());
+        }
+        let scheme = match &self.act {
+            Act::Quantized {
+                scale: ActScale::Stored(_),
+                ..
+            } => Fp8ActivationScheme::Static,
+            Act::Quantized {
+                scale: ActScale::Computed,
+                ..
+            } => Fp8ActivationScheme::Dynamic,
+            Act::Unquantized => return Err(untaken()),
+        };
+        let block_size = match self.scale.block {
+            [Extent::Count(bn), Extent::Count(bk)] if bn > 1 => Some([bn, bk]),
+            _ => None,
+        };
+        Ok(StorageFormat::Fp8 { scheme, block_size })
+    }
+
+    /// Its packed codes; refused for a storage of unpacked codes.
+    fn packed_codes(&self) -> Result<scratchy_tensors::Codes, ParseError> {
+        match self.form()? {
+            StorageFormat::Mlx(codes) => Ok(codes),
+            _ => Err(ParseError::Untaken(self.name.clone())),
+        }
+    }
+}
+
+/// The keys of a config's `scheme` block.
+const SCHEME_KEYS: [&str; 7] = [
+    "default",
+    "embedding",
+    "overrides",
+    "modules",
+    "ignore",
+    "sidecar",
+    "kv_cache",
+];
+
+/// A `scheme` block's map of entries (`overrides` by path suffix, `modules` by checkpoint path),
+/// each the storage it states, sorted by key.
+fn entries(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    block: &'static str,
+    default: &Storage,
+) -> Result<Vec<(String, scratchy_tensors::Codes)>, ParseError> {
+    let Some(map) = obj.get(block) else {
+        return Ok(Vec::new());
+    };
+    let map = map.as_object().ok_or(ParseError::NotAnObject(block))?;
+    let mut out = (map.iter())
+        .map(|(k, v)| {
+            Ok((
+                k.clone(),
+                Storage::of_entry(v, block, default)?.packed_codes()?,
+            ))
+        })
+        .collect::<Result<Vec<_>, ParseError>>()?;
+    out.sort();
+    Ok(out)
+}
+
 impl QuantizationConfig {
-    /// Parse the `quantization_config` subobject. Returns `Ok(None)`
-    /// when the key is absent (the model is plain dense); `Ok(Some)`
-    /// on a recognized method; `Err` on a present-but-malformed or
-    /// not-yet-supported config.
+    /// Read a config's `scheme` block. `Ok(None)` when it has none (the model is dense);
+    /// `Err` on a malformed scheme or one naming a storage no weight form takes.
     pub fn parse(root: &serde_json::Value) -> Result<Option<Self>, ParseError> {
-        // MLX-format checkpoints write the same payload under both
-        // `quantization_config` (HF-canonical) and `quantization`
-        // (MLX-only) — accept either. HF-transformers checkpoints
-        // only write `quantization_config`.
-        let qc_value = root
-            .get("quantization_config")
-            .or_else(|| root.get("quantization"));
-        let Some(qc) = qc_value else {
+        let Some(scheme) = root.get("scheme") else {
             return Ok(None);
         };
-        let obj = qc.as_object().ok_or(ParseError::NotAnObject)?;
-
-        // HF-canonical configs carry `quant_method`; MLX-affine
-        // checkpoints have no `quant_method`, just `{bits,
-        // group_size}` at the root of the section. Distinguish on
-        // presence of `quant_method` first; fall through to MLX-
-        // affine only when neither path matches.
-        let method = if let Some(method_str) = obj.get("quant_method").and_then(|v| v.as_str()) {
-            match method_str {
-                "compressed-tensors" => parse_compressed_tensors(obj)?,
-                "fp8" => parse_fp8(obj)?,
-                other => return Err(ParseError::UnsupportedMethod(other.to_string())),
-            }
-        } else if obj.contains_key("bits") && obj.contains_key("group_size") {
-            parse_affine_no_method(obj)?
-        } else {
-            return Err(ParseError::MissingMethod);
+        let obj = scheme
+            .as_object()
+            .ok_or(ParseError::NotAnObject("scheme"))?;
+        if let Some(key) = obj.keys().find(|k| !SCHEME_KEYS.contains(&k.as_str())) {
+            return Err(ParseError::UnknownKey {
+                block: "scheme",
+                key: key.clone(),
+            });
+        }
+        let default = Storage::of_stated(
+            obj.get("default").ok_or(ParseError::BadField {
+                field: "scheme.default",
+                reason: "missing",
+            })?,
+            "default",
+        )?;
+        let quantize_embed = match obj.get("embedding") {
+            None => false,
+            Some(v) => v.as_bool().ok_or(ParseError::BadField {
+                field: "scheme.embedding",
+                reason: "not a bool",
+            })?,
         };
-
-        // HF FP8 carries `modules_to_not_convert`; compressed-tensors
-        // carries the same list under `ignore`. Accept whichever the
-        // upstream repo shipped.
-        let modules_to_not_convert = obj
-            .get("modules_to_not_convert")
-            .or_else(|| obj.get("ignore"))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
+        let bits_overrides = entries(obj, "overrides", &default)?;
+        let per_module = entries(obj, "modules", &default)?;
+        let method = match default.form()? {
+            StorageFormat::Mlx(codes) => QuantMethod::Mlx {
+                codes,
+                quantize_embed,
+                bits_overrides,
+                per_module,
+            },
+            StorageFormat::Fp8 { scheme, block_size }
+                if !quantize_embed && bits_overrides.is_empty() && per_module.is_empty() =>
+            {
+                QuantMethod::Fp8 { scheme, block_size }
+            }
+            _ => {
+                return Err(ParseError::BadField {
+                    field: "scheme",
+                    reason: "a storage of unpacked codes takes no embedding, overrides or modules",
+                });
+            }
+        };
+        let modules_to_not_convert = match obj.get("ignore") {
+            None => Vec::new(),
+            Some(v) => (v.as_array().ok_or(ParseError::BadField {
+                field: "scheme.ignore",
+                reason: "not an array",
+            })?)
+            .iter()
+            .map(|e| {
+                e.as_str().map(str::to_string).ok_or(ParseError::BadField {
+                    field: "scheme.ignore",
+                    reason: "an entry is not a string",
+                })
             })
-            .unwrap_or_default();
-
-        let kv_cache_scheme = match obj.get("kv_cache_scheme") {
-            None | Some(serde_json::Value::Null) => KvCacheScheme::Absent,
+            .collect::<Result<_, _>>()?,
+        };
+        let kv_cache_scheme = match obj.get("kv_cache") {
+            None => KvCacheScheme::Absent,
             Some(serde_json::Value::Object(_)) => KvCacheScheme::Stated,
             Some(_) => {
-                return Err(ParseError::BadField {
-                    field: "kv_cache_scheme",
-                    reason: "neither null nor an object",
-                });
+                return Err(ParseError::NotAnObject("scheme.kv_cache"));
             }
         };
         Ok(Some(Self {
@@ -300,43 +748,18 @@ impl QuantizationConfig {
             kv_cache_scheme,
         }))
     }
-}
 
-/// Parse the MLX-native affine quantization payload — `{bits,
-/// group_size}` directly under `quantization_config` (or
-/// `quantization`), with no `quant_method` field. MLX writes this
-/// shape on every `mlx-community/*-4bit` repo on HF.
-fn parse_affine_no_method(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<QuantMethod, ParseError> {
-    let codes = mlx_section_codes(obj)?;
-    parse_affine_rest(obj, codes)
-}
-
-/// An MLX section's own storage: its `mode` (MLX-affine when absent), `bits` and `group_size`,
-/// one of the [`scratchy_tensors::codes`] rows.
-fn mlx_section_codes(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<scratchy_tensors::Codes, ParseError> {
-    let (bits, group_size) = affine_section_codes(obj)?;
-    let mode = (obj.get("mode").and_then(|v| v.as_str())).unwrap_or("affine");
-    scratchy_tensors::Codes::from_mlx(mode, bits, group_size).ok_or(ParseError::BadField {
-        field: "mode",
-        reason: "an MLX section's mode must be `affine` (bits 2, 3, 4 or 8; group 32, 64 or \
-                 128) or `mxfp4` (bits 4, group 32)",
-    })
-}
-
-impl QuantizationConfig {
     /// The quantization of the multi-token-prediction head a target ships in a sidecar file, as
-    /// the target's config states it (`mtplx_mtp_quantization`, OptiQ's convention: the sidecar's
-    /// every quantized weight at its `{bits, group_size}`, MLX-affine). The head's own weights are
-    /// stored at these codes; the weights its target lends it at the target's
-    /// (`ModelParams::lent_quantization`).
-    pub fn parse_sidecar(section: &serde_json::Value) -> Result<Self, ParseError> {
-        let obj = section.as_object().ok_or(ParseError::NotAnObject)?;
-        let codes = mlx_section_codes(obj)?;
-        Ok(Self {
+    /// the target's scheme states it (`scheme.sidecar`: every quantized weight of the sidecar at
+    /// one storage). The head's own weights are stored so; the weights its target lends it as the
+    /// target stores them (`ModelParams::lent_quantization`). `Ok(None)` when the scheme states no
+    /// sidecar.
+    pub fn parse_sidecar(root: &serde_json::Value) -> Result<Option<Self>, ParseError> {
+        let Some(sidecar) = root.get("scheme").and_then(|s| s.get("sidecar")) else {
+            return Ok(None);
+        };
+        let codes = Storage::of_stated(sidecar, "sidecar")?.packed_codes()?;
+        Ok(Some(Self {
             method: QuantMethod::Mlx {
                 codes,
                 quantize_embed: false,
@@ -345,306 +768,8 @@ impl QuantizationConfig {
             },
             modules_to_not_convert: Vec::new(),
             kv_cache_scheme: KvCacheScheme::Absent,
-        })
+        }))
     }
-}
-
-/// An MLX section's `(bits, group_size)`, as written; [`mlx_section_codes`] reads them as a
-/// storage format's.
-fn affine_section_codes(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(u32, u32), ParseError> {
-    let bits = obj
-        .get("bits")
-        .and_then(|v| v.as_u64())
-        .ok_or(ParseError::BadField {
-            field: "bits",
-            reason: "missing or not a u64",
-        })? as u32;
-    let group_size = obj
-        .get("group_size")
-        .and_then(|v| v.as_u64())
-        .ok_or(ParseError::BadField {
-            field: "group_size",
-            reason: "missing or not a u64",
-        })? as u32;
-    Ok((bits, group_size))
-}
-
-/// The rest of an MLX section past its own codes: its suffix overrides, its per-module map and
-/// whether it quantizes the embedding. Overrides and per-module entries are MLX-affine (an entry
-/// naming any other `mode` is refused); a section whose default is another format states none of
-/// its own overrides.
-fn parse_affine_rest(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    codes: scratchy_tensors::Codes,
-) -> Result<QuantMethod, ParseError> {
-    let group_size = codes.group();
-    if !codes.is_affine() && obj.contains_key("bits_overrides") {
-        return Err(ParseError::BadField {
-            field: "bits_overrides",
-            reason: "suffix overrides are MLX-affine widths: a section of another format has none",
-        });
-    }
-    // Optional per-path-suffix bit-width overrides (preset-owned shape,
-    // `bits_overrides: { "mlp.gate_proj": 8, ... }`). Gemma4-12B ships
-    // 8-bit MLP projections alongside the 4-bit default; gpt-oss's
-    // proper low-bit recipes widen attention/embed/lm_head to 4 and the
-    // router to 8 over a 2/3-bit expert default. Any affine width the
-    // section default takes is a valid override (an entry equal to the
-    // default is a pointless no-op, but harmless).
-    let mut bits_overrides: Vec<(String, scratchy_tensors::Codes)> = Vec::new();
-    if let Some(ov) = obj.get("bits_overrides") {
-        let map = ov.as_object().ok_or(ParseError::BadField {
-            field: "bits_overrides",
-            reason: "must be an object of path-suffix -> bits",
-        })?;
-        for (k, v) in map {
-            let b = v.as_u64().ok_or(ParseError::BadField {
-                field: "bits_overrides",
-                reason: "override bits must be a u64",
-            })? as u32;
-            let at =
-                scratchy_tensors::Codes::affine(b, group_size).ok_or(ParseError::BadField {
-                    field: "bits_overrides",
-                    reason: "an override is MLX-affine at bits 2, 3, 4 or 8",
-                })?;
-            bits_overrides.push((k.clone(), at));
-        }
-        bits_overrides.sort();
-    }
-    // MLX-native mixed / dynamic quantization (OptiQ, DWQ, any
-    // `mlx.nn.quantize(..., class_predicate=...)` convert): the section
-    // carries a per-MODULE entry keyed by the exact on-disk path
-    // (`language_model.model.layers.22.self_attn.q_proj`) whose value is
-    // an object with that module's own `{bits, group_size}`. A `false`
-    // value means "left dense" — but so does absence, so we drop it. The
-    // scalar keys (`bits`, `group_size`, `mode`, `bits_overrides`,
-    // `quant_embed`) are the section's own config, not modules.
-    let mut per_module: Vec<(String, scratchy_tensors::Codes)> = Vec::new();
-    for (key, val) in obj {
-        if matches!(
-            key.as_str(),
-            "bits" | "group_size" | "mode" | "bits_overrides" | "quant_embed"
-        ) {
-            continue;
-        }
-        let Some(entry) = val.as_object() else {
-            // `false` (module explicitly left dense) or any non-object:
-            // treated as dense, same as absence. Non-bool scalars are an
-            // unexpected shape — reject so a schema drift surfaces.
-            if val.is_boolean() {
-                continue;
-            }
-            return Err(ParseError::BadField {
-                field: "quantization.<module>",
-                reason: "per-module quant entry must be an object {bits, group_size} or false",
-            });
-        };
-        // Per-module fields default to the section-level bits/group_size
-        // when omitted (MLX's convention for "quantize with the default").
-        let mb = entry
-            .get("bits")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(codes.bits() as u64) as u32;
-        let mg = entry
-            .get("group_size")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(group_size as u64) as u32;
-        // An entry is at the section's mode unless it names its own; only MLX-affine entries
-        // are read per module.
-        let mode = (entry.get("mode").and_then(|v| v.as_str())).unwrap_or(codes.format().mode());
-        if mode != scratchy_tensors::CodesFormat::Affine.mode() {
-            return Err(ParseError::BadField {
-                field: "quantization.<module>.mode",
-                reason: "a per-module entry is MLX-affine",
-            });
-        }
-        let at = scratchy_tensors::Codes::affine(mb, mg).ok_or_else(|| {
-            match scratchy_tensors::CodesFormat::Affine.takes_bits(mb) {
-                false => ParseError::BadField {
-                    field: "quantization.<module>.bits",
-                    reason: "per-module MLX-affine bits must be 2, 3, 4 or 8",
-                },
-                true => ParseError::BadField {
-                    field: "quantization.<module>.group_size",
-                    reason: "per-module MLX-affine group_size must be ∈ {32, 64, 128}",
-                },
-            }
-        })?;
-        per_module.push((key.clone(), at));
-    }
-    per_module.sort();
-
-    // Optional discriminator emitted by the
-    // `mlx-affine-b<bits>-g<gs>-qembed` preset. Default false — the
-    // original preset shape (embed_tokens dense F16 on untied
-    // checkpoints, e.g. Llama-3-8B-4bit) keeps the prior default.
-    let quantize_embed = obj
-        .get("quant_embed")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    Ok(QuantMethod::Mlx {
-        codes,
-        quantize_embed,
-        bits_overrides,
-        per_module,
-    })
-}
-
-/// Parse `quantization_config.quant_method == "compressed-tensors"`.
-///
-/// Neural Magic / RedHatAI's compressed-tensors format is a union of
-/// several storage formats selected by the tuple
-/// `(config_groups[*].weights.type, num_bits)`. scratchy reads the FP8
-/// group (`"float"` / `8`).
-fn parse_compressed_tensors(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<QuantMethod, ParseError> {
-    let config_groups =
-        obj.get("config_groups")
-            .and_then(|v| v.as_object())
-            .ok_or(ParseError::BadField {
-                field: "config_groups",
-                reason: "missing or not an object",
-            })?;
-    let group = config_groups.values().next().ok_or(ParseError::BadField {
-        field: "config_groups",
-        reason: "empty — no quantization group declared",
-    })?;
-    let weights = group.get("weights").ok_or(ParseError::BadField {
-        field: "config_groups.*.weights",
-        reason: "missing weights spec",
-    })?;
-
-    let weight_type = weights.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let weight_bits =
-        weights
-            .get("num_bits")
-            .and_then(|v| v.as_u64())
-            .ok_or(ParseError::BadField {
-                field: "config_groups.*.weights.num_bits",
-                reason: "missing or not a u64",
-            })? as u32;
-
-    // FP8 float-quantized → same on-disk layout as `quant_method: "fp8"`.
-    // Neural Magic / RedHatAI FP8 checkpoints. The activation scheme is
-    // derived from `input_activations.dynamic`: `true` (or absent, the
-    // common case for per-token quantization) maps to `Dynamic`, `false`
-    // to `Static`. Blockwise scales carry a `weights.block_structure`
-    // `[bn, bk]` array (e.g., `[128, 128]` for DeepSeek-style blockwise).
-    if weight_type == "float" && weight_bits == 8 {
-        let scheme = match group
-            .get("input_activations")
-            .and_then(|v| v.get("dynamic"))
-            .and_then(|v| v.as_bool())
-        {
-            Some(false) => Fp8ActivationScheme::Static,
-            Some(true) | None => Fp8ActivationScheme::Dynamic,
-        };
-        let block_size = match weights.get("block_structure") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(v) => {
-                let arr = v.as_array().ok_or(ParseError::BadField {
-                    field: "config_groups.*.weights.block_structure",
-                    reason: "must be a two-element array",
-                })?;
-                if arr.len() != 2 {
-                    return Err(ParseError::BadField {
-                        field: "config_groups.*.weights.block_structure",
-                        reason: "must have exactly two elements",
-                    });
-                }
-                let bn = arr[0].as_u64().ok_or(ParseError::BadField {
-                    field: "config_groups.*.weights.block_structure[0]",
-                    reason: "not a u64",
-                })? as u32;
-                let bk = arr[1].as_u64().ok_or(ParseError::BadField {
-                    field: "config_groups.*.weights.block_structure[1]",
-                    reason: "not a u64",
-                })? as u32;
-                if bn == 0 || bk == 0 {
-                    return Err(ParseError::BadField {
-                        field: "config_groups.*.weights.block_structure",
-                        reason: "block dimensions must be > 0",
-                    });
-                }
-                Some([bn, bk])
-            }
-        };
-        return Ok(QuantMethod::Fp8 { scheme, block_size });
-    }
-
-    Err(ParseError::UnsupportedMethod(format!(
-        "compressed-tensors weights type={weight_type:?} num_bits={weight_bits} \
-         (scratchy reads FP8)",
-    )))
-}
-
-/// Parse `quantization_config.quant_method == "fp8"`.
-///
-/// Matches Python vLLM's `Fp8Config.from_config()` / HF `neuralmagic` /
-/// `RedHatAI` FP8 checkpoint schemas. Fields:
-/// - `activation_scheme`: `"dynamic"` (default, per-token at runtime) or
-///   `"static"` (pre-calibrated per-tensor `input_scale` in the
-///   safetensors).
-/// - `weight_block_size`: optional `[bn, bk]` two-element array. Present
-///   on DeepSeek-style block-quantized checkpoints (typically
-///   `[128, 128]`); absent on per-tensor / per-channel checkpoints.
-///
-/// Other Python `Fp8Config` fields (`is_checkpoint_fp8_serialized`,
-/// `ignored_layers`) are load-time concerns: the fingerprint + the
-/// `modules_to_not_convert` / `ignore` list handle them. This parser
-/// only pulls the shape-bearing knobs the solver and codegen need.
-fn parse_fp8(obj: &serde_json::Map<String, serde_json::Value>) -> Result<QuantMethod, ParseError> {
-    let scheme = match obj
-        .get("activation_scheme")
-        .and_then(|v| v.as_str())
-        .unwrap_or("dynamic")
-    {
-        "dynamic" => Fp8ActivationScheme::Dynamic,
-        "static" => Fp8ActivationScheme::Static,
-        other => {
-            return Err(ParseError::BadField {
-                field: "activation_scheme",
-                reason: match other {
-                    "dynamic" | "static" => unreachable!(),
-                    _ => "unrecognized FP8 activation_scheme (want dynamic / static)",
-                },
-            });
-        }
-    };
-    let block_size = match obj.get("weight_block_size") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(v) => {
-            let arr = v.as_array().ok_or(ParseError::BadField {
-                field: "weight_block_size",
-                reason: "must be a two-element array",
-            })?;
-            if arr.len() != 2 {
-                return Err(ParseError::BadField {
-                    field: "weight_block_size",
-                    reason: "must have exactly two elements",
-                });
-            }
-            let bn = arr[0].as_u64().ok_or(ParseError::BadField {
-                field: "weight_block_size[0]",
-                reason: "not a u64",
-            })? as u32;
-            let bk = arr[1].as_u64().ok_or(ParseError::BadField {
-                field: "weight_block_size[1]",
-                reason: "not a u64",
-            })? as u32;
-            if bn == 0 || bk == 0 {
-                return Err(ParseError::BadField {
-                    field: "weight_block_size",
-                    reason: "block dimensions must be > 0",
-                });
-            }
-            Some([bn, bk])
-        }
-    };
-    Ok(QuantMethod::Fp8 { scheme, block_size })
 }
 
 /// Apply the arch's DSL-leaf → disk-leaf renames to a dotted role path
@@ -1056,9 +1181,8 @@ const LOADER_PREFIX_ALIASES: &[(&str, &str)] = &[
 /// path as the compiled loader reads it: Python's `re.match`, anchored at the start only. The
 /// pattern may name the module by any of the loader's aliases of it ([`LOADER_PREFIX_ALIASES`]).
 pub fn ignore_regex_matches(pattern: &str, module: &str) -> bool {
-    let re = regex::Regex::new(&format!("^(?:{pattern})")).unwrap_or_else(|e| {
-        panic!("quantization_config.ignore entry `re:{pattern}` is not a valid regex: {e}")
-    });
+    let re = regex::Regex::new(&format!("^(?:{pattern})"))
+        .unwrap_or_else(|e| panic!("scheme.ignore entry `re:{pattern}` is not a valid regex: {e}"));
     re.is_match(module)
         || (LOADER_PREFIX_ALIASES.iter()).any(|&(from, to)| {
             (module.strip_prefix(from)).is_some_and(|rest| re.is_match(&format!("{to}{rest}")))
@@ -1066,7 +1190,7 @@ pub fn ignore_regex_matches(pattern: &str, module: &str) -> bool {
 }
 
 /// Resolve the storage format of a single weight from the model's
-/// `quantization_config`: excluded, tied-head, embedding and
+/// scheme: excluded, tied-head, embedding and
 /// non-matmul weights stay `Dense`; the rest take the method's format.
 pub fn storage_format_for_weight(
     program: &Program,
@@ -1174,7 +1298,7 @@ pub fn storage_format_for_weight(
         } = qc.method
     {
         // MLX mixed: the embed is quantized iff it's listed, at its own
-        // bits (OptiQ: 8-bit). Otherwise fall back to the `quant_embed`
+        // bits (OptiQ: 8-bit). Otherwise fall back to the `embedding`
         // preset flag (older uniform converts).
         if !per_module.is_empty() {
             return match per_module_lookup(program, per_module, &embed_role, None) {
@@ -1198,14 +1322,6 @@ pub fn storage_format_for_weight(
         } else {
             StorageFormat::Dense
         };
-    }
-
-    // FP8 convention: `lm_head` is never quantized. neuralmagic /
-    // RedHatAI FP8 checkpoints ship `lm_head.weight` as BF16/F16
-    // alongside the FP8 decoder layers: the output projection is tied
-    // or kept high-precision for sampling quality.
-    if dotted == crate::config::LM_HEAD_ROLE && matches!(qc.method, QuantMethod::Fp8 { .. }) {
-        return StorageFormat::Dense;
     }
 
     // Quant metadata applies to matmul weights only. Weights that
@@ -1329,13 +1445,12 @@ mod tests {
         // 8-bit MLP projections over a 4-bit default).
         let v = json(
             r#"{
-                "quantization_config": {
-                    "bits": 4,
-                    "group_size": 64,
-                    "bits_overrides": {
-                        "mlp.gate_proj": 8,
-                        "mlp.up_proj": 8,
-                        "mlp.down_proj": 8
+                "scheme": {
+                    "default": {"storage": "mlx-affine", "bits": 4, "group_size": 64},
+                    "overrides": {
+                        "mlp.gate_proj": {"bits": 8},
+                        "mlp.up_proj": {"bits": 8},
+                        "mlp.down_proj": {"bits": 8}
                     }
                 }
             }"#,
@@ -1365,15 +1480,14 @@ mod tests {
 
     /// A representative slice of the real
     /// `mlx-community/gemma-4-26B-A4B-it-OptiQ-4bit` `quantization`
-    /// section: 4-bit affine default (group_size 64) with per-MODULE
+    /// section, as a scheme: 4-bit affine default (group_size 64) with per-MODULE
     /// 8-bit overrides. Values are the exact bits observed on that repo
     /// (embed 8-bit; L0 attn/experts 8-bit; L22 q_proj drops to 4-bit;
     /// L6 experts 4-bit; router 8-bit).
     const OPTIQ_SLICE: &str = r#"{
-        "quantization": {
-            "group_size": 64,
-            "bits": 4,
-            "mode": "affine",
+        "scheme": {
+            "default": {"storage": "mlx-affine", "group_size": 64, "bits": 4},
+            "modules": {
             "language_model.model.embed_tokens": { "bits": 8, "group_size": 64 },
             "language_model.model.layers.0.self_attn.q_proj": { "bits": 8, "group_size": 64 },
             "language_model.model.layers.0.self_attn.v_proj": { "bits": 8, "group_size": 64 },
@@ -1382,6 +1496,7 @@ mod tests {
             "language_model.model.layers.6.experts.switch_glu.gate_proj": { "bits": 4, "group_size": 64 },
             "language_model.model.layers.22.self_attn.q_proj": { "bits": 4, "group_size": 64 },
             "language_model.model.layers.22.self_attn.k_proj": { "bits": 8, "group_size": 64 }
+            }
         }
     }"#;
 
@@ -1410,9 +1525,7 @@ mod tests {
         // Section-level default is the 4-bit / g64 base.
         assert_eq!(bits, 4);
         assert_eq!(group_size, 64);
-        // Every listed module is captured with its OWN (bits, group_size),
-        // and `mode` / `bits` / `group_size` scalars are NOT treated as
-        // modules.
+        // Every listed module is captured with its OWN (bits, group_size).
         let get = |k: &str| per_module.iter().find(|(p, _)| p == k).map(|(_, v)| *v);
         assert_eq!(get("language_model.model.embed_tokens"), Some((8, 64)));
         assert_eq!(
@@ -1428,7 +1541,6 @@ mod tests {
             get("language_model.model.layers.6.experts.switch_glu.gate_proj"),
             Some((4, 64))
         );
-        assert!(!per_module.iter().any(|(k, _)| k == "mode" || k == "bits"));
         // 8 module entries in the fixture; sorted for determinism.
         assert_eq!(per_module.len(), 8);
         let mut sorted = per_module.clone();
@@ -1500,14 +1612,13 @@ mod tests {
     }
 
     /// Nemotron-3-Super-120B-A12B-OptiQ-2bit's per-module map, the rows of its layers 0
-    /// (Mamba), 1 (a 4/4 bank), 8 (the 4/2 split bundle) and 10 (a 2/2 bank), verbatim from
-    /// the checkpoint's `config.json`. The router gate and the correction bias are dense: the
+    /// (Mamba), 1 (a 4/4 bank), 8 (the 4/2 split bundle) and 10 (a 2/2 bank), entry for entry
+    /// the checkpoint's `config.json`'s. The router gate and the correction bias are dense: the
     /// map does not list them.
     const NEMOTRON_SUPER_OPTIQ_SLICE: &str = r#"{
-        "quantization": {
-            "group_size": 64,
-            "bits": 4,
-            "mode": "affine",
+        "scheme": {
+            "default": {"storage": "mlx-affine", "group_size": 64, "bits": 4},
+            "modules": {
             "backbone.layers.0.mixer.in_proj": { "bits": 4, "group_size": 64 },
             "backbone.layers.0.mixer.out_proj": { "bits": 4, "group_size": 64 },
             "backbone.layers.1.mixer.switch_mlp.fc1": { "bits": 4, "group_size": 64 },
@@ -1528,6 +1639,7 @@ mod tests {
             "backbone.layers.10.mixer.shared_experts.down_proj": { "bits": 4, "group_size": 64 },
             "backbone.layers.10.mixer.fc1_latent_proj": { "bits": 4, "group_size": 64 },
             "backbone.layers.10.mixer.fc2_latent_proj": { "bits": 4, "group_size": 64 }
+            }
         }
     }"#;
 
@@ -1602,7 +1714,9 @@ mod tests {
         use scratchy_subtile::subtile_ir::{ExpertBody, GatedAct, UngatedAct};
         let program = Program::default();
         let silu = ExpertBody::Gated(GatedAct::Silu);
-        let uniform = method_of(r#"{"quantization": {"group_size": 64, "bits": 4}}"#);
+        let uniform = method_of(
+            r#"{"scheme": {"default": {"storage": "mlx-affine", "group_size": 64, "bits": 4}}}"#,
+        );
         assert_eq!(
             affine_moe_expert_bits(&program, &uniform, "mlp", Some(UnrollIndex(3)), silu),
             Some(ExpertBits::Gated {
@@ -1617,8 +1731,8 @@ mod tests {
             Some(ExpertBits::Ungated { fc1: 4, fc2: 4 })
         );
         let overridden = method_of(
-            r#"{"quantization": {"group_size": 64, "bits": 4,
-                "bits_overrides": {"mlp.switch_mlp": 8}}}"#,
+            r#"{"scheme": {"default": {"storage": "mlx-affine", "group_size": 64, "bits": 4},
+                "overrides": {"mlp.switch_mlp": {"bits": 8}}}}"#,
         );
         assert_eq!(
             affine_moe_expert_bits(&program, &overridden, "mlp", None, silu),
@@ -1631,7 +1745,7 @@ mod tests {
         assert_eq!(
             affine_moe_expert_bits(
                 &program,
-                &method_of(r#"{"quantization_config": {"quant_method": "fp8"}}"#),
+                &method_of(r#"{"scheme": {"default": {"storage": "fp8-per-tensor-dynamic"}}}"#),
                 "mlp",
                 None,
                 silu
@@ -1663,34 +1777,6 @@ mod tests {
         );
     }
 
-    /// Opt-in: parse the FULL upstream OptiQ `config.json` and assert
-    /// the exact mixed-bit census (247 × 8-bit, 79 × 4-bit, all g64).
-    /// Skips unless `SCRATCHY_OPTIQ_CONFIG` points at a downloaded copy,
-    /// so it's inert in CI but validates against ground truth on demand.
-    #[test]
-    fn full_optiq_config_census() {
-        let Ok(path) = std::env::var("SCRATCHY_OPTIQ_CONFIG") else {
-            return;
-        };
-        let raw = std::fs::read_to_string(&path).expect("read OptiQ config");
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let qc = QuantizationConfig::parse(&v).unwrap().expect("some");
-        let QuantMethod::Mlx {
-            codes, per_module, ..
-        } = qc.method
-        else {
-            panic!("expected Affine mixed");
-        };
-        let (bits, group_size) = (codes.bits(), codes.group());
-        let per_module = widths(&per_module);
-        assert_eq!((bits, group_size), (4, 64));
-        assert_eq!(per_module.len(), 326, "one entry per quantized module");
-        let n8 = per_module.iter().filter(|(_, (b, _))| *b == 8).count();
-        let n4 = per_module.iter().filter(|(_, (b, _))| *b == 4).count();
-        assert_eq!((n8, n4), (247, 79));
-        assert!(per_module.iter().all(|(_, (_, g))| *g == 64));
-    }
-
     /// `(path under the macro crate, parsed JSON)` of a checked-in file.
     fn checked_in(rel: &str) -> serde_json::Value {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
@@ -1698,7 +1784,39 @@ mod tests {
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     }
 
-    /// The FULL Nemotron-3-Super-120B-A12B-OptiQ-2bit per-module map, verbatim from the
+    /// A drift file's `scheme.modules` is its checkpoint's per-module map, entry for entry: the
+    /// checkpoint's `quantization` keys of object value (its scalars are the section's own), each
+    /// at the same `{bits, group_size}`. Returns the method the drift compiles to under the
+    /// preset `preset` (its default and `embedding` beneath the drift's map).
+    fn drift_states_the_checkpoints_map(
+        checkpoint: &serde_json::Value,
+        drift: &serde_json::Value,
+        preset: &str,
+    ) -> QuantMethod {
+        let map = checkpoint["quantization"]
+            .as_object()
+            .expect("a quantization map");
+        let checkpoint_modules: serde_json::Map<_, _> = (map.iter())
+            .filter(|(_, v)| v.is_object())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(
+            drift["scheme"]["modules"].as_object(),
+            Some(&checkpoint_modules),
+            "the drift file drifted from the checkpoint"
+        );
+        let preset = checked_in(&format!("../../models/quantization/presets/{preset}.json"));
+        let mut compiled = drift.clone();
+        for key in ["default", "embedding"] {
+            compiled["scheme"][key] = preset["scheme"][key].clone();
+        }
+        QuantizationConfig::parse(&compiled)
+            .unwrap()
+            .expect("some")
+            .method
+    }
+
+    /// The FULL Nemotron-3-Super-120B-A12B-OptiQ-2bit per-module map, verbatim in the
     /// checkpoint's `config.json` (`test_fixtures/`), and the per-(stem, preset) drift file the
     /// build actually compiles: they are the same map, it parses whole, and every MoE layer's
     /// projections resolve to the widths the checkpoint ships — the 4/2 split bundle on layer 8
@@ -1714,44 +1832,20 @@ mod tests {
             "../../models/arch/configs/nemotron-h-latent/\
              nemotron-3-super-120b-a12b-mlx-affine-b4-g64-qembed.overrides.json",
         );
+        let method =
+            drift_states_the_checkpoints_map(&checkpoint, &drift, "mlx-affine-b4-g64-qembed");
         let QuantMethod::Mlx {
             codes, per_module, ..
-        } = QuantizationConfig::parse(&checkpoint)
-            .unwrap()
-            .expect("some")
-            .method
+        } = &method
         else {
             panic!("OptiQ is MLX affine");
         };
-        let (bits, group_size) = (codes.bits(), codes.group());
-        let per_module = widths(&per_module);
-        assert_eq!((bits, group_size), (4, 64));
+        let per_module = widths(per_module);
+        assert_eq!((codes.bits(), codes.group()), (4, 64));
         assert_eq!(per_module.len(), 354, "one entry per quantized module");
         let at = |b: u32| per_module.iter().filter(|(_, (w, _))| *w == b).count();
         assert_eq!((at(4), at(2)), (291, 63));
         assert!(per_module.iter().all(|(_, (_, g))| *g == 64));
-
-        // The drift file over the preset is the checkpoint's map, entry for entry.
-        let mut compiled = drift.clone();
-        compiled["quantization_config"]["bits"] = 4.into();
-        compiled["quantization_config"]["group_size"] = 64.into();
-        compiled["quantization_config"]["quant_embed"] = true.into();
-        let method = QuantizationConfig::parse(&compiled)
-            .unwrap()
-            .expect("some")
-            .method;
-        let QuantMethod::Mlx {
-            per_module: compiled_map,
-            ..
-        } = &method
-        else {
-            panic!("the compiled variant is MLX affine");
-        };
-        assert_eq!(
-            &widths(compiled_map),
-            &per_module,
-            "the drift file drifted from the checkpoint"
-        );
 
         let program = nemotron_program();
         let relu2 = ExpertBody::Ungated(UngatedAct::Relu2);
@@ -1818,7 +1912,7 @@ mod tests {
         );
     }
 
-    /// The FULL Qwen3.5-122B-A10B OptiQ-2bit per-module map, verbatim from the
+    /// The FULL Qwen3.5-122B-A10B OptiQ-2bit per-module map, verbatim in the
     /// checkpoint's `config.json` (`test_fixtures/`), and the per-(stem, preset) drift
     /// file the build actually compiles: they are the same map, it parses whole, and
     /// every one of the 48 MoE layers resolves to the widths the checkpoint ships —
@@ -1838,44 +1932,20 @@ mod tests {
             "../../models/arch/configs/qwen3-5-moe/\
              qwen3.5-122b-a10b-mlx-affine-b4-g64-qembed.overrides.json",
         );
+        let method =
+            drift_states_the_checkpoints_map(&checkpoint, &drift, "mlx-affine-b4-g64-qembed");
         let QuantMethod::Mlx {
             codes, per_module, ..
-        } = QuantizationConfig::parse(&checkpoint)
-            .unwrap()
-            .expect("some")
-            .method
+        } = &method
         else {
             panic!("OptiQ is MLX affine");
         };
-        let (bits, group_size) = (codes.bits(), codes.group());
-        let per_module = widths(&per_module);
-        assert_eq!((bits, group_size), (4, 64));
+        let per_module = widths(per_module);
+        assert_eq!((codes.bits(), codes.group()), (4, 64));
         assert_eq!(per_module.len(), 614, "one entry per quantized module");
         let at = |b: u32| per_module.iter().filter(|(_, (w, _))| *w == b).count();
         assert_eq!((at(4), at(2)), (501, 113));
         assert!(per_module.iter().all(|(_, (_, g))| *g == 64));
-
-        // The drift file over the preset is the checkpoint's map, entry for entry.
-        let mut compiled = drift.clone();
-        compiled["quantization_config"]["bits"] = 4.into();
-        compiled["quantization_config"]["group_size"] = 64.into();
-        compiled["quantization_config"]["quant_embed"] = true.into();
-        let method = QuantizationConfig::parse(&compiled)
-            .unwrap()
-            .expect("some")
-            .method;
-        let QuantMethod::Mlx {
-            per_module: compiled_map,
-            ..
-        } = &method
-        else {
-            panic!("the compiled variant is MLX affine");
-        };
-        assert_eq!(
-            &widths(compiled_map),
-            &per_module,
-            "the drift file drifted from the checkpoint"
-        );
 
         // Every layer is MoE. The routed experts run 2-bit on layers 5-42 — layer 42's
         // down_proj split back to 4-bit — and whole 4-bit on the outer layers, through
@@ -1996,34 +2066,41 @@ mod tests {
 
     #[test]
     fn rejects_per_module_bad_bits() {
-        // A per-module width other than 4/8 must reject (no kernel).
+        // A per-module width the storage does not declare must reject (no kernel).
         let v = json(
-            r#"{"quantization": {"bits": 4, "group_size": 64,
-                "language_model.model.layers.0.mlp.gate_proj": {"bits": 6, "group_size": 64}}}"#,
+            r#"{"scheme": {"default": {"storage": "mlx-affine", "bits": 4, "group_size": 64},
+                "modules": {
+                    "language_model.model.layers.0.mlp.gate_proj": {"bits": 6, "group_size": 64}
+                }}}"#,
         );
         assert!(matches!(
             QuantizationConfig::parse(&v),
-            Err(ParseError::BadField {
-                field: "quantization.<module>.bits",
-                ..
-            })
+            Err(ParseError::Param { ref param, .. }) if param == "bits"
         ));
     }
 
+    /// A storage takes exactly the parameters it declares: an 8-bit affine default reads; an
+    /// MXFP4 one, whose group is its own, takes no `group_size`; an affine one missing its group
+    /// is refused.
     #[test]
-    fn accepts_8bit_default_and_rejects_non_affine_mode() {
-        // 8-bit section default is allowed; a non-affine mode rejects.
+    fn a_storage_takes_only_its_declared_params() {
         assert!(
             QuantizationConfig::parse(&json(
-                r#"{"quantization": {"bits": 8, "group_size": 64, "mode": "affine"}}"#
+                r#"{"scheme": {"default": {"storage": "mlx-affine", "bits": 8, "group_size": 64}}}"#
             ))
             .is_ok()
         );
         assert!(matches!(
             QuantizationConfig::parse(&json(
-                r#"{"quantization": {"bits": 4, "group_size": 64, "mode": "mxfp4"}}"#
+                r#"{"scheme": {"default": {"storage": "mlx-mxfp4", "group_size": 64}}}"#
             )),
-            Err(ParseError::BadField { field: "mode", .. })
+            Err(ParseError::Param { ref param, .. }) if param == "group_size"
+        ));
+        assert!(matches!(
+            QuantizationConfig::parse(&json(
+                r#"{"scheme": {"default": {"storage": "mlx-affine", "bits": 4}}}"#
+            )),
+            Err(ParseError::Param { ref param, reason: "not given", .. }) if param == "group_size"
         ));
     }
 
@@ -2031,10 +2108,9 @@ mod tests {
     fn affine_bits_overrides_rejects_unknown_width() {
         let v = json(
             r#"{
-                "quantization_config": {
-                    "bits": 4,
-                    "group_size": 64,
-                    "bits_overrides": { "mlp.gate_proj": 6 }
+                "scheme": {
+                    "default": {"storage": "mlx-affine", "bits": 4, "group_size": 64},
+                    "overrides": { "mlp.gate_proj": {"bits": 6} }
                 }
             }"#,
         );
@@ -2049,15 +2125,14 @@ mod tests {
     fn parses_affine_bits_overrides_below_the_default() {
         let v = json(
             r#"{
-                "quantization_config": {
-                    "bits": 2,
-                    "group_size": 64,
-                    "quant_embed": true,
-                    "bits_overrides": {
-                        "embed_tokens": 4,
-                        "lm_head": 4,
-                        "mlp.router": 8,
-                        "self_attn.q_proj": 4
+                "scheme": {
+                    "default": {"storage": "mlx-affine", "bits": 2, "group_size": 64},
+                    "embedding": true,
+                    "overrides": {
+                        "embed_tokens": {"bits": 4},
+                        "lm_head": {"bits": 4},
+                        "mlp.router": {"bits": 8},
+                        "self_attn.q_proj": {"bits": 4}
                     }
                 }
             }"#,
@@ -2123,263 +2198,174 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_method() {
-        let v = json(r#"{"quantization_config": {"quant_method": "smoothquant"}}"#);
+    fn rejects_unknown_storage() {
+        let v = json(r#"{"scheme": {"default": {"storage": "smoothquant"}}}"#);
         let err = QuantizationConfig::parse(&v).unwrap_err();
-        assert!(matches!(err, ParseError::UnsupportedMethod(ref s) if s == "smoothquant"));
-    }
-
-    #[test]
-    fn parses_fp8_dynamic_per_tensor() {
-        // Default activation_scheme is "dynamic"; absent
-        // `weight_block_size` → per-tensor.
-        let v = json(
-            r#"{
-                "quantization_config": {
-                    "quant_method": "fp8",
-                    "activation_scheme": "dynamic"
-                }
-            }"#,
-        );
-        let qc = QuantizationConfig::parse(&v).unwrap().expect("some");
-        assert!(matches!(
-            qc.method,
-            QuantMethod::Fp8 {
-                scheme: Fp8ActivationScheme::Dynamic,
-                block_size: None,
-            }
-        ));
-    }
-
-    #[test]
-    fn parses_fp8_static_per_tensor() {
-        let v = json(
-            r#"{
-                "quantization_config": {
-                    "quant_method": "fp8",
-                    "activation_scheme": "static",
-                    "ignored_layers": ["lm_head"]
-                }
-            }"#,
-        );
-        let qc = QuantizationConfig::parse(&v).unwrap().unwrap();
-        assert!(matches!(
-            qc.method,
-            QuantMethod::Fp8 {
-                scheme: Fp8ActivationScheme::Static,
-                block_size: None,
-            }
-        ));
-    }
-
-    #[test]
-    fn parses_fp8_block_128x128() {
-        // DeepSeek-V3 style blockwise FP8.
-        let v = json(
-            r#"{
-                "quantization_config": {
-                    "quant_method": "fp8",
-                    "activation_scheme": "dynamic",
-                    "weight_block_size": [128, 128]
-                }
-            }"#,
-        );
-        let qc = QuantizationConfig::parse(&v).unwrap().unwrap();
-        assert!(matches!(
-            qc.method,
-            QuantMethod::Fp8 {
-                scheme: Fp8ActivationScheme::Dynamic,
-                block_size: Some([128, 128]),
-            }
-        ));
-    }
-
-    #[test]
-    fn rejects_fp8_bad_block_size() {
-        let v =
-            json(r#"{"quantization_config": {"quant_method": "fp8", "weight_block_size": [128]}}"#);
+        assert!(matches!(err, ParseError::UnknownStorage(ref s) if s == "smoothquant"));
+        let v = json(r#"{"scheme": {"default": {"storage": "fp8-per-tensor-dynamic"}, "x": 1}}"#);
         assert!(matches!(
             QuantizationConfig::parse(&v),
-            Err(ParseError::BadField {
-                field: "weight_block_size",
-                ..
+            Err(ParseError::UnknownKey { block: "scheme", ref key }) if key == "x"
+        ));
+    }
+
+    /// Every checked-in preset's scheme reads, as the weight form its storage takes: FP8's
+    /// activation scale stored (static) or computed (dynamic), and its scale block a block or
+    /// not; packed codes at the default's width and group, with its embedding, overrides and the
+    /// output projection its `ignore` keeps dense.
+    #[test]
+    fn every_preset_reads_as_its_weight_form() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/quantization/presets");
+        let read = |preset: &str| {
+            let text = std::fs::read_to_string(dir.join(format!("{preset}.json"))).expect("read");
+            QuantizationConfig::parse(&json(&text))
+                .unwrap_or_else(|e| panic!("{preset}: {e}"))
+                .expect("a scheme")
+        };
+        let fp8 = |scheme, block_size| QuantMethod::Fp8 { scheme, block_size };
+        for (preset, method) in [
+            (
+                "fp8-dynamic-per-tensor",
+                fp8(Fp8ActivationScheme::Dynamic, None),
+            ),
+            (
+                "fp8-static-per-tensor",
+                fp8(Fp8ActivationScheme::Static, None),
+            ),
+            (
+                "fp8-dynamic-per-channel",
+                fp8(Fp8ActivationScheme::Dynamic, None),
+            ),
+            (
+                "fp8-block-128x128",
+                fp8(Fp8ActivationScheme::Dynamic, Some([128, 128])),
+            ),
+        ] {
+            let qc = read(preset);
+            assert_eq!(qc.method, method, "{preset}");
+            assert_eq!(qc.modules_to_not_convert, ["lm_head"], "{preset}");
+        }
+        let mxfp4 = scratchy_tensors::Codes::new(scratchy_tensors::CodesFormat::Mxfp4, 4, 32);
+        let mlx = |codes, quantize_embed, bits_overrides: &[(&str, u32)]| QuantMethod::Mlx {
+            codes,
+            quantize_embed,
+            bits_overrides: (bits_overrides.iter())
+                .map(|&(k, b)| (k.to_string(), affine(b, 64)))
+                .collect(),
+            per_module: Vec::new(),
+        };
+        for (preset, method) in [
+            ("mlx-affine-b4-g64", mlx(affine(4, 64), false, &[])),
+            ("mlx-affine-b4-g32", mlx(affine(4, 32), false, &[])),
+            ("mlx-affine-b4-g128-qembed", mlx(affine(4, 128), true, &[])),
+            ("mlx-affine-b3-g64-qembed", mlx(affine(3, 64), true, &[])),
+            (
+                "mlx-affine-b4-g64-mlp8-router8",
+                mlx(
+                    affine(4, 64),
+                    false,
+                    &[
+                        ("mlp.down_proj", 8),
+                        ("mlp.gate_proj", 8),
+                        ("mlp.up_proj", 8),
+                        ("router.proj", 8),
+                    ],
+                ),
+            ),
+            ("mlx-optiq-2.5bit", mlx(affine(4, 64), false, &[])),
+            (
+                "mlx-optiq-4bit",
+                mlx(mxfp4.expect("MXFP4 at 4 bits, group 32"), false, &[]),
+            ),
+        ] {
+            let qc = read(preset);
+            assert_eq!(qc.method, method, "{preset}");
+            assert!(qc.modules_to_not_convert.is_empty(), "{preset}");
+        }
+    }
+
+    /// A storage definition is read whole or refused: a block of one side, a role key no storage
+    /// has, and codes no weight form takes (unpacked 8-bit integers) each fail by name.
+    #[test]
+    fn a_malformed_or_untaken_storage_is_refused() {
+        let defs = json(
+            r#"{
+                "one-sided": {
+                    "codes": {"suffix": "weight", "elem": "e4m3"},
+                    "scale": {"suffix": "weight_scale", "elem": "checkpoint", "block": [128]},
+                    "act": {"elem": "e4m3", "block": [1, "K"]}
+                },
+                "act-key": {
+                    "codes": {"suffix": "weight", "elem": "e4m3"},
+                    "scale": {"suffix": "weight_scale", "elem": "checkpoint", "block": [1, "K"]},
+                    "act": {"elem": "e4m3", "block": [1, "K"], "scheme": "channelwise"}
+                },
+                "int8": {
+                    "codes": {"suffix": "weight", "elem": "i8"},
+                    "scale": {"suffix": "weight_scale", "elem": "checkpoint", "block": [1, "K"]},
+                    "act": {"elem": "i8", "block": [1, "K"]}
+                }
+            }"#,
+        );
+        let defs = defs.as_object().expect("an object");
+        for name in ["one-sided", "act-key"] {
+            assert!(
+                matches!(
+                    Storage::instantiate_in(defs, name, Vec::new()),
+                    Err(ParseError::BadStorage { ref storage, .. }) if storage == name
+                ),
+                "{name}"
+            );
+        }
+        let int8 = Storage::instantiate_in(defs, "int8", Vec::new()).expect("reads");
+        assert_eq!(int8.codes.elem, Number::Int(8));
+        assert!(matches!(int8.form(), Err(ParseError::Untaken(ref s)) if s == "int8"));
+    }
+
+    /// A storage of `schemes.json` reads its number formats and blocks as stated: MXFP4's E2M1
+    /// codes packed in `u32` words beside unsigned E8M0 scales over blocks of 32, FP8's
+    /// per-channel scale over a whole row of `K` and its computed per-token activation scale.
+    #[test]
+    fn schemes_json_states_its_storages() {
+        let mx = Storage::instantiate("mlx-mxfp4", Vec::new()).expect("reads");
+        assert_eq!(
+            mx.codes.elem,
+            Number::Float {
+                signed: true,
+                exp: 2,
+                man: 1
+            }
+        );
+        assert_eq!(mx.codes.word, Number::Uint(32));
+        assert_eq!(
+            mx.scale.elem,
+            ScaleElem::Stated(Number::Float {
+                signed: false,
+                exp: 8,
+                man: 0
             })
-        ));
-    }
-
-    #[test]
-    fn rejects_fp8_unknown_activation_scheme() {
-        let v = json(
-            r#"{"quantization_config": {"quant_method": "fp8", "activation_scheme": "channelwise"}}"#,
         );
+        assert_eq!(mx.scale.block, [Extent::Count(1), Extent::Count(32)]);
+        assert_eq!(mx.offset, Offset::Absent);
+        let fp8 = Storage::instantiate("fp8-per-channel-dynamic", Vec::new()).expect("reads");
+        assert_eq!(fp8.codes.word, fp8.codes.elem);
+        assert_eq!(fp8.scale.block, [Extent::Count(1), Extent::Whole(Axis::K)]);
         assert!(matches!(
-            QuantizationConfig::parse(&v),
-            Err(ParseError::BadField {
-                field: "activation_scheme",
+            fp8.act,
+            Act::Quantized {
+                scale: ActScale::Computed,
                 ..
-            })
-        ));
-    }
-
-    #[test]
-    fn rejects_compressed_tensors_unsupported_type() {
-        // INT8 and other yet-unsupported CT variants reject so they
-        // don't silently fall into an unrelated path.
-        let v = json(
-            r#"{
-                "quantization_config": {
-                    "quant_method": "compressed-tensors",
-                    "config_groups": {
-                        "g": {
-                            "weights": {"type": "int", "num_bits": 8}
-                        }
-                    }
-                }
-            }"#,
-        );
-        assert!(matches!(
-            QuantizationConfig::parse(&v),
-            Err(ParseError::UnsupportedMethod(_))
-        ));
-    }
-
-    #[test]
-    fn parses_compressed_tensors_fp8_dynamic_per_tensor() {
-        // RedHatAI / Neural Magic FP8-dynamic shape: `type: "float"`,
-        // `num_bits: 8`, `input_activations.dynamic: true`.
-        let v = json(
-            r#"{
-                "quantization_config": {
-                    "quant_method": "compressed-tensors",
-                    "format": "float-quantized",
-                    "ignore": ["lm_head"],
-                    "config_groups": {
-                        "group_0": {
-                            "weights": {
-                                "type": "float",
-                                "num_bits": 8,
-                                "symmetric": true,
-                                "strategy": "channel"
-                            },
-                            "input_activations": {
-                                "type": "float",
-                                "num_bits": 8,
-                                "dynamic": true,
-                                "strategy": "token"
-                            },
-                            "targets": ["Linear"]
-                        }
-                    }
-                }
-            }"#,
-        );
-        let qc = QuantizationConfig::parse(&v).unwrap().expect("some");
-        assert!(matches!(
-            qc.method,
-            QuantMethod::Fp8 {
-                scheme: Fp8ActivationScheme::Dynamic,
-                block_size: None,
             }
         ));
-        assert_eq!(qc.modules_to_not_convert, vec!["lm_head".to_string()]);
-    }
-
-    #[test]
-    fn parses_compressed_tensors_fp8_static() {
-        let v = json(
-            r#"{
-                "quantization_config": {
-                    "quant_method": "compressed-tensors",
-                    "config_groups": {
-                        "g": {
-                            "weights": {"type": "float", "num_bits": 8},
-                            "input_activations": {"type": "float", "num_bits": 8, "dynamic": false}
-                        }
-                    }
-                }
-            }"#,
-        );
-        let qc = QuantizationConfig::parse(&v).unwrap().expect("some");
-        assert!(matches!(
-            qc.method,
-            QuantMethod::Fp8 {
-                scheme: Fp8ActivationScheme::Static,
-                block_size: None,
-            }
-        ));
-    }
-
-    #[test]
-    fn parses_compressed_tensors_fp8_blockwise() {
-        let v = json(
-            r#"{
-                "quantization_config": {
-                    "quant_method": "compressed-tensors",
-                    "config_groups": {
-                        "g": {
-                            "weights": {
-                                "type": "float",
-                                "num_bits": 8,
-                                "strategy": "block",
-                                "block_structure": [128, 128]
-                            }
-                        }
-                    }
-                }
-            }"#,
-        );
-        let qc = QuantizationConfig::parse(&v).unwrap().expect("some");
-        assert!(matches!(
-            qc.method,
-            QuantMethod::Fp8 {
-                scheme: Fp8ActivationScheme::Dynamic,
-                block_size: Some([128, 128]),
-            }
-        ));
-    }
-
-    /// `same_storage_format` is what the build-time completion registry uses to
-    /// decide whether a Hub candidate is loadable by THIS build, so the cases
-    /// that matter are the ones the Hub's own `filter=` tags conflate.
-    fn method(s: &str) -> QuantMethod {
-        QuantizationConfig::parse(&json(s)).unwrap().unwrap().method
-    }
-
-    #[test]
-    fn affine_matches_only_same_bits_and_group_size() {
-        // A `filter=mlx` search returns every MLX repo regardless of width; a
-        // compiled `mlx-affine-b4-g64` preset can load exactly the 4-bit g64 ones.
-        let b4g64 = method(r#"{"quantization_config": {"bits": 4, "group_size": 64}}"#);
-        let also_b4g64 = method(r#"{"quantization_config": {"bits": 4, "group_size": 64}}"#);
-        // 8-bit, not 6: the parser only accepts a 4- or 8-bit affine default, so
-        // a 6-bit MLX repo never reaches this comparison — it fails `parse` and
-        // the registry drops it as unloadable, which is also correct.
-        let b8g64 = method(r#"{"quantization_config": {"bits": 8, "group_size": 64}}"#);
-        let b4g128 = method(r#"{"quantization_config": {"bits": 4, "group_size": 128}}"#);
-
-        assert!(b4g64.same_storage_format(&also_b4g64));
-        assert!(
-            !b4g64.same_storage_format(&b8g64),
-            "8-bit is a different format"
-        );
-        assert!(
-            !b4g64.same_storage_format(&b4g128),
-            "g128 is a different format"
-        );
-    }
-
-    #[test]
-    fn affine_ignores_per_checkpoint_bookkeeping() {
-        // `bits_overrides` / `quantize_embed` describe ONE checkpoint, not the
-        // storage format — an OptiQ-style sibling is still loadable 4-bit g64.
-        let plain = method(r#"{"quantization_config": {"bits": 4, "group_size": 64}}"#);
-        let overridden = method(
-            r#"{"quantization_config": {
-                "bits": 4, "group_size": 64,
-                "bits_overrides": {"mlp.gate_proj": 8}
-            }}"#,
-        );
-        assert!(plain.same_storage_format(&overridden));
+        let affine = Storage::instantiate(
+            "mlx-affine",
+            vec![("bits".into(), 3), ("group_size".into(), 128)],
+        )
+        .expect("reads");
+        assert_eq!(affine.codes.elem, Number::Uint(3));
+        assert_eq!(affine.scale.block, [Extent::Count(1), Extent::Count(128)]);
+        assert!(matches!(affine.offset, Offset::Stored(_)));
     }
 
     /// axteam/Qwen3.8-27B-FP8-dynamic's whole `ignore` list, verbatim: each regex keeps what the

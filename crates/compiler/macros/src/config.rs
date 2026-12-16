@@ -59,7 +59,7 @@ pub struct ModelParams {
     /// [`derive_layer_sets`]. Empty for configs without a per-layer
     /// block schedule.
     pub layer_sets: BTreeMap<String, LayerSet>,
-    /// Parsed `quantization_config` subobject, if present in the
+    /// Parsed `scheme` block, if present in the
     /// JSON. `None` for plain dense models. Consumers resolve
     /// per-weight storage format via
     /// [`crate::quantization::storage_format_for_weight`].
@@ -462,8 +462,8 @@ pub enum ConfigError {
         stem: String,
         tensors: Vec<String>,
     },
-    /// A model config under `configs/<arch>/` carrying a quantization (`quantization` /
-    /// `quantization_config`): model and quant are orthogonal, so a model config states the
+    /// A model config under `configs/<arch>/` carrying a quantization (`scheme`, or a checkpoint's
+    /// `quantization` / `quantization_config`): model and quant are orthogonal, so a model config states the
     /// model alone and a quantized checkpoint is its model's config under a preset
     /// (`quantizations.json`), its own per-module map or drift in `<stem>-<preset>.overrides.json`.
     QuantizedModelConfig {
@@ -487,7 +487,7 @@ impl std::fmt::Display for ConfigError {
                 write!(f, "bad file stem for {}: {reason}", path.display())
             }
             Self::Quantization { path, source } => {
-                write!(f, "quantization_config in {}: {source}", path.display())
+                write!(f, "scheme in {}: {source}", path.display())
             }
             Self::BadQuantizations { path, reason } => {
                 write!(f, "{}: {reason}", path.display())
@@ -548,7 +548,7 @@ impl std::error::Error for ConfigError {}
 /// Overlay presets are looked up under `<dir>/../quantizations/`
 /// (sibling of the arch directory). Each preset's JSON fragment
 /// deep-merges onto the base — typically just
-/// `{quantization_config: {...}}`, but any top-level field is
+/// `{quantization_config: {...}, scheme: {...}}`, but any top-level field is
 /// allowed.
 ///
 /// Results are sorted alphabetically by file stem for build
@@ -1033,10 +1033,9 @@ fn load_dir_mode(
         }
         selected_configs().lock().unwrap().insert(p.clone());
         let (raw, mut json) = read_json_file(p)?;
-        if json
-            .get("quantization")
-            .or(json.get("quantization_config"))
-            .is_some()
+        if ["scheme", "quantization", "quantization_config"]
+            .iter()
+            .any(|key| json.get(key).is_some())
         {
             return Err(ConfigError::QuantizedModelConfig { path: p.clone() });
         }
@@ -1242,10 +1241,10 @@ pub(crate) fn carries_head(
 /// Whether a target config states the codes the in-checkpoint head `head`'s weights are stored
 /// at: its quantization is no per-module map (every weight at the section's codes, or a
 /// preset's), or its per-module map names modules under the head's `checkpoint_prefix`, or it
-/// states the codes of the sidecar the head ships in ([`HEAD_QUANTIZATION`]). A per-module map
+/// states the codes of the sidecar the head ships in (its scheme's `sidecar`). A per-module map
 /// names exactly the modules its conversion quantized, so a head it names none of has no codes.
 fn head_codes_stated(head: &crate::arch_spec::DeclaredArchSpec, json: &serde_json::Value) -> bool {
-    if json.get(HEAD_QUANTIZATION).is_some() {
+    if let Ok(Some(_)) = crate::quantization::QuantizationConfig::parse_sidecar(json) {
         return true;
     }
     let Ok(Some(q)) = crate::quantization::QuantizationConfig::parse(json) else {
@@ -1706,14 +1705,9 @@ fn parse_quantization(
     })
 }
 
-/// Where a target checkpoint states the quantization of the multi-token-prediction head it ships
-/// in a sidecar file (`mtp_file`): OptiQ's convention, `{bits, group_size, mode}`, the sidecar's
-/// every quantized tensor at one width.
-const HEAD_QUANTIZATION: &str = "mtplx_mtp_quantization";
-
 /// A model's quantization and the quantization of the model lending it its embedding and lm_head
 /// ([`ModelParams::lender_quantization`]), read once from its config. An in-checkpoint head whose
-/// target ships it in a sidecar of stated codes ([`HEAD_QUANTIZATION`]) is stored at them, and
+/// target ships it in a sidecar of stated codes (its scheme's `sidecar`) is stored at them, and
 /// its lent weights as its target stores them; every other model is its config's quantization,
 /// lent weights and all.
 fn parse_quantizations(
@@ -1728,17 +1722,14 @@ fn parse_quantizations(
     ConfigError,
 > {
     let own = parse_quantization(json, source_path)?;
-    match (spec.checkpoint_of.is_empty(), json.get(HEAD_QUANTIZATION)) {
-        (false, Some(sidecar)) => {
-            let sidecar =
-                crate::quantization::QuantizationConfig::parse_sidecar(sidecar).map_err(|e| {
-                    ConfigError::Quantization {
-                        path: source_path.to_path_buf(),
-                        source: e,
-                    }
-                })?;
-            Ok((Some(sidecar), own))
+    let sidecar = crate::quantization::QuantizationConfig::parse_sidecar(json).map_err(|e| {
+        ConfigError::Quantization {
+            path: source_path.to_path_buf(),
+            source: e,
         }
+    })?;
+    match (spec.checkpoint_of.is_empty(), sidecar) {
+        (false, Some(sidecar)) => Ok((Some(sidecar), own)),
         _ => Ok((own, None)),
     }
 }
@@ -3773,7 +3764,7 @@ mod tests {
     }
 
     /// GLM-4.7-Flash under OptiQ-2.5bit: its checkpoint's per-module map names none of its head's
-    /// tensors (they sit in its `mtp.safetensors` sidecar); its `mtplx_mtp_quantization` states
+    /// tensors (they sit in its `mtp.safetensors` sidecar); its scheme's `sidecar` states
     /// the sidecar's codes. Both are the checkpoint's (`glm-4.7-flash-mlx-optiq-2.5bit
     /// .overrides.json`, the target arch's), stated once and the head's config too. The head's own
     /// weights are stored at them (4 bits), the embedding and lm_head its target lends it as the
@@ -3831,17 +3822,17 @@ mod tests {
             );
         }
         let mut stripped = optiq("mlx-optiq-3bit");
-        let obj = stripped.as_object_mut().expect("an object");
-        obj.remove(HEAD_QUANTIZATION);
+        let scheme = stripped["scheme"].as_object_mut().expect("a scheme");
+        scheme.remove("sidecar");
         assert!(
             !carries_head(&head, &stripped),
             "a map naming no head module"
         );
         let entry = serde_json::json!({ "bits": 4, "group_size": 64 });
-        for section in ["quantization", "quantization_config"] {
-            let map = stripped[section].as_object_mut().expect("a map");
-            map.insert("mtp.layers.0.self_attn.q_a_proj".into(), entry.clone());
-        }
+        let map = stripped["scheme"]["modules"]
+            .as_object_mut()
+            .expect("a map");
+        map.insert("mtp.layers.0.self_attn.q_a_proj".into(), entry);
         assert!(
             carries_head(&head, &stripped),
             "a map naming the head's own modules"

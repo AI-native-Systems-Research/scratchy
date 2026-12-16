@@ -2,10 +2,11 @@
   "quantization_config": {
     "quant_method": "compressed-tensors",
     "format": "float-quantized",
-    "ignore": ["lm_head"],
     "config_groups": {
       "group_0": {
-        "targets": ["Linear"],
+        "targets": [
+          "Linear"
+        ],
         "weights": {
           "num_bits": 8,
           "type": "float",
@@ -22,5 +23,13 @@
         }
       }
     }
+  },
+  "scheme": {
+    "default": {
+      "storage": "fp8-per-channel-dynamic"
+    },
+    "ignore": [
+      "lm_head"
+    ]
   }
 }
