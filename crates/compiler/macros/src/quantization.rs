@@ -742,6 +742,12 @@ fn entries(
 }
 
 impl QuantizationConfig {
+    /// Every storage it states: its default, then each override's and each module's.
+    pub fn storages(&self) -> impl Iterator<Item = &Storage> {
+        let entries = self.overrides.iter().chain(&self.modules);
+        std::iter::once(&self.default).chain(entries.map(|(_, storage)| storage))
+    }
+
     /// Read a config's `scheme` block. `Ok(None)` when it has none (the model is dense); `Err` on
     /// a malformed scheme.
     pub fn parse(root: &serde_json::Value) -> Result<Option<Self>, ParseError> {

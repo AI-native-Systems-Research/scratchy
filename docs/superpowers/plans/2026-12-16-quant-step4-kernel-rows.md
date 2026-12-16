@@ -124,4 +124,13 @@ name (`preset.starts_with("mlx-")`). A target lowers a preset when its rows comp
 the preset states, so the trait takes the preset's storages, and Metal answers from its gemm and
 expert rows.
 
+Done. `TargetEmitter::lowers_preset` takes the storages a preset's fragment states
+(`QuantizationConfig::storages`, its scheme's and its sidecar's). Metal lowers a preset when each
+storage is its dense row's or a packed-code family's (`CodesFormat::first_of`, the match its expert
+banks take). CUDA (tk-rs) lowers one its fp8 row accepts. Spyre keeps the default. The config
+loader reads each selected preset once (`read_presets`), and the dense suppression and the overlay
+fan-out read the one list of presets the target lowers. A selected preset the target does not
+lower leaves the bases it applies to dense, and those bases track its fragment so an edit to it
+rebuilds them.
+
 Step 5, the proof point, follows on Spyre.

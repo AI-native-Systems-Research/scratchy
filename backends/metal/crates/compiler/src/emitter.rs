@@ -4,9 +4,12 @@
 
 use proc_macro2::TokenStream;
 use quote::quote;
+use scratchy_forward_compiler_macro::quantization::Storage;
 use scratchy_forward_compiler_macro::target::{
     DispatchCx, KvStore, LoadCx, ModelCx, ModelEmission, TargetEmitter,
 };
+use scratchy_target_metal::tape::codes::CodesFormat;
+use scratchy_tensors::stored::Row;
 
 /// The metal target's emitter.
 pub struct Metal;
@@ -29,10 +32,14 @@ impl TargetEmitter for Metal {
             })
     }
 
-    /// The MLX presets (`mlx-affine-*`, `mlx-optiq-*`) reach the tape as the codes the kernels
-    /// read as stored; the fp8 presets have no metal realization.
-    fn lowers_preset(&self, preset: &str) -> bool {
-        preset.starts_with("mlx-")
+    /// A preset lowers when each storage it states is computed by one of Metal's rows: the
+    /// dense one, or a packed-code family's ([`CodesFormat::first_of`], the gemm's and the expert
+    /// banks' one match).
+    fn lowers_preset(&self, storages: &[Storage]) -> bool {
+        storages.iter().all(|storage| {
+            let scheme = storage.scheme();
+            Row::DENSE.accepts(&scheme) || CodesFormat::first_of(&scheme).is_some()
+        })
     }
 
     /// Every packed-code kernel takes its own weight's width and group, so a per-module storage
