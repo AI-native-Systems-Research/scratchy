@@ -34,12 +34,10 @@ impl ActDtype {
 
 /// Storage dtype the kernel reads `scales` / `biases` device pointers
 /// as — the kernel template parameter `T_scale`, cast to the
-/// activation dtype in-register. Llama-3.x
-/// mlx-community 4bit ships F16 scales; Qwen3-MoE (and other
-/// `torch_dtype: bfloat16` exports) ships BF16 scales. MLX templates
-/// both natively (`mlx/.../quantized.h:INSTANTIATE_QUANTIZED_FUNCTIONS`
-/// instantiates `T_scale ∈ {half, bfloat16_t}`), and a target's kernels
-/// mirror that surface.
+/// activation dtype in-register. A Llama-3.x
+/// 4-bit export ships F16 scales; Qwen3-MoE (and other
+/// `torch_dtype: bfloat16` exports) ships BF16 scales, and a target's
+/// kernels are instantiated at both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScaleDtype {
     F16,

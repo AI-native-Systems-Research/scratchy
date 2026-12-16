@@ -637,11 +637,11 @@ fn bundle_load(
     })
 }
 
-/// The MLX-affine codes, `(bits, group)`, a field loaded by `plan` keeps packed on device: a
-/// stored weight's whose storage's form is theirs. `None` for any other load.
-fn packed_affine_codes(plan: &FieldLoad) -> Option<(u32, u32)> {
+/// The codes, `(bits, group)`, a field loaded by `plan` keeps packed on device: a stored
+/// weight's ([`crate::stored::StoredLoad::packed_codes`]). `None` for any other load.
+fn packed_codes_of(plan: &FieldLoad) -> Option<(u32, u32)> {
     match plan {
-        FieldLoad::Stored(load) => load.affine_codes(),
+        FieldLoad::Stored(load) => load.packed_codes(),
         _ => None,
     }
 }
@@ -2400,7 +2400,7 @@ impl ModelDims {
     /// the shape the arch's trace gives it. A packed pair is its two weights side by side along
     /// `N`, which only weights of one `K` are (`PackedN`).
     ///
-    /// A linear every layer of which keeps the same MLX-affine codes packed on device (`codes`,
+    /// A linear every layer of which keeps the same codes packed on device (`codes`,
     /// `(bits, group)` from its load plan) is a quantized handle (`Q2`) of those codes; a group
     /// whose layers' codes differ (an OptiQ per-module map) gets none.
     ///
@@ -2495,7 +2495,7 @@ impl ModelDims {
                 // Every layer's codes, which must be one: a group of two is no one handle.
                 let layer_codes = codes(first);
                 if g.entries.iter().any(|(_, acc)| codes(acc) != layer_codes) {
-                    return Err(untypable("its layers hold different affine codes"));
+                    return Err(untypable("its layers hold different packed codes"));
                 }
                 let mut ty = |shape: &[crate::dim::Dim],
                               codes: Option<(u32, u32)>|
@@ -2526,7 +2526,7 @@ impl ModelDims {
                 };
                 let handle = match &shapes[..] {
                     // A table is held as its storage's struct, `[vocab, hidden]` as `[hidden, vocab]`:
-                    // its `K` is the hidden dim (the one an affine table's groups tile), the
+                    // its `K` is the hidden dim (the one a packed table's groups tile), the
                     // orientation a head tied to it reads.
                     [table] if first.kind == WeightKind::Embedding => match &table[..] {
                         [vocab, hidden] => ty(&[hidden.clone(), vocab.clone()], layer_codes)?,
@@ -2537,7 +2537,7 @@ impl ModelDims {
                     [weight, bias] if first.kind == WeightKind::LayerNorm && weight == bias => {
                         ty(weight, None)?
                     }
-                    // A packed pair is dense: affine sources fused at load are dequantized.
+                    // A packed pair is dense: packed sources fused at load are dequantized.
                     [gate, up] if first.kind == WeightKind::Linear && layer_codes.is_none() => {
                         match (ty(gate, None)?, ty(up, None)?) {
                             (Some(gate), Some(up)) => {
@@ -4856,7 +4856,7 @@ pub fn emit_model(
             // from.
             let codes = |a: &WeightAccessor| {
                 let plan = plan_field_load(a, program, fuf, model, manifest);
-                packed_affine_codes(&plan)
+                packed_codes_of(&plan)
             };
             // The bundles its ops read whole, as the bundle loaders' dims derive them.
             let config = crate::bundles::BundleConfig {

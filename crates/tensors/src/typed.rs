@@ -328,11 +328,11 @@ impl<K: Dim, N: Dim, L> Shape2 for W2<K, N, L> {
     type N = N;
 }
 
-/// An MLX-affine weight's code width, as a type: `B` bits a weight, its number its [`Dim`]'s.
+/// A packed weight's code width, as a type: `B` bits a weight, its number its [`Dim`]'s.
 pub trait Bits: Dim {}
 
-/// An MLX-affine weight's quantization group, as a type: `G` weights a scale and bias, its number
-/// its [`Dim`]'s.
+/// A packed weight's quantization group, as a type: `G` weights a scale (and an offset), its
+/// number its [`Dim`]'s.
 pub trait Group: Dim {}
 
 macro_rules! markers {
@@ -346,7 +346,7 @@ macro_rules! markers {
     )+};
 }
 
-// Every width and group MLX's affine format writes; which of them a target's kernels take is that
+// Every code width and group a packed storage states; which of them a target's kernels take is that
 // target's set of these.
 markers!(Bits: B2 = U2, B3 = U3, B4 = U4, B5 = U5, B6 = U6, B8 = U8);
 markers!(Group: G32 = U32, G64 = U64, G128 = U128);
@@ -354,13 +354,13 @@ markers!(Group: G32 = U32, G64 = U64, G128 = U128);
 /// `G` divides `K`: a matrix quantized in groups of `G` along its inner dim `K` holds whole groups.
 #[diagnostic::on_unimplemented(
     message = "a group of `{Self}` does not divide the inner dim `{K}`",
-    label = "an MLX-affine weight's groups tile its inner dim"
+    label = "a packed weight's groups tile its inner dim"
 )]
 pub trait Tiles<K: Dim>: Group {}
 
 impl<K: Dim, G: Group + Divides<K>> Tiles<K> for G {}
 
-/// A rank-2 MLX-affine weight `[K, N]`, its codes `B` bits wide in groups of `G`, held as `L`.
+/// A rank-2 packed weight `[K, N]`, its codes `B` bits wide in groups of `G`, held as `L`.
 /// Not a [`Shape2`]: a quantized weight is read by the kernels of its codes alone, never as a
 /// dense one. Its groups tile its inner dim ([`Tiles`]): there is no `Q2` whose `G` does not
 /// divide its `K`.
@@ -385,7 +385,7 @@ pub struct Q2<K: Dim, N, B, G: Tiles<K>, L> {
     codes: PhantomData<fn() -> (B, G)>,
 }
 
-/// A rank-2 MLX-affine weight's dims and codes, as types.
+/// A rank-2 packed weight's dims and codes, as types.
 pub trait QShape2 {
     type K: Dim;
     type N: Dim;
@@ -407,7 +407,7 @@ impl<K: Dim, N, B, G: Tiles<K>, L> std::ops::Deref for Q2<K, N, B, G, L> {
     }
 }
 
-/// A per-head MLX-affine weight `[H, K, N]` — `H` blocks of `[K, N]`, a matmul per head — its
+/// A per-head packed weight `[H, K, N]` — `H` blocks of `[K, N]`, a matmul per head — its
 /// codes `B` bits wide in groups of `G`, held as `L`, one linear of every block's rows in order:
 /// `[K, H · N]`. Its groups tile its inner dim ([`Tiles`]), as [`Q2`]'s do.
 ///
@@ -442,10 +442,45 @@ impl<H, K: Dim, N, B, G: Tiles<K>, L> std::ops::Deref for Q3<H, K, N, B, G, L> {
     }
 }
 
-/// A packed device layer's MLX-affine codes, `(bits, group)`. Only a layer that holds codes
-/// implements it, so a handle that declares codes holds no layer of other storage.
-pub trait AffineCodes {
-    fn affine_codes(&self) -> (u32, u32);
+/// A device layer's packed codes, as types: their width and the group each scale covers. Only a
+/// layer that holds packed codes implements it, so a handle that declares codes holds no layer of
+/// other storage; a handle's bound names its own (`PackedCodes<Bits = B, Group = G>`), so it holds
+/// no layer of other codes either.
+///
+/// ```
+/// # use scratchy_tensors::typed::{B4, Extents, G64, Mint, PackedCodes, Q2};
+/// # use scratchy_tensors::typed::typenum::{U1024, U2048};
+/// struct Layer;
+/// impl Extents<2> for Layer {
+///     fn extents(&self) -> [usize; 2] {
+///         [2048, 1024]
+///     }
+/// }
+/// impl PackedCodes for Layer {
+///     type Bits = B4;
+///     type Group = G64;
+/// }
+/// let _ = <Q2<U2048, U1024, B4, G64, Layer> as Mint<Layer>>::mint(Layer, "w").expect("mints");
+/// ```
+///
+/// ```compile_fail,E0271
+/// # use scratchy_tensors::typed::{B4, B8, Extents, G64, Mint, PackedCodes, Q2};
+/// # use scratchy_tensors::typed::typenum::{U1024, U2048};
+/// struct Layer;
+/// impl Extents<2> for Layer {
+///     fn extents(&self) -> [usize; 2] {
+///         [2048, 1024]
+///     }
+/// }
+/// impl PackedCodes for Layer {
+///     type Bits = B8;
+///     type Group = G64;
+/// }
+/// let _ = <Q2<U2048, U1024, B4, G64, Layer> as Mint<Layer>>::mint(Layer, "w");
+/// ```
+pub trait PackedCodes {
+    type Bits: Bits;
+    type Group: Group;
 }
 
 /// A weight bundle's role at `[D]`, as a type.
@@ -602,29 +637,6 @@ impl std::fmt::Display for ShapeMismatch {
 
 impl std::error::Error for ShapeMismatch {}
 
-/// A loaded layer whose MLX-affine codes are not its type's.
-#[derive(Debug)]
-pub struct CodesMismatch {
-    pub tensor: String,
-    pub loaded: (u32, u32),
-    pub declared: (u32, u32),
-}
-
-impl std::fmt::Display for CodesMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (bits, group) = self.declared;
-        let (b, g) = self.loaded;
-        write!(
-            f,
-            "weight `{}` loaded at {b} bits in groups of {g}, its type declares {bits} in groups \
-             of {group}",
-            self.tensor
-        )
-    }
-}
-
-impl std::error::Error for CodesMismatch {}
-
 /// A loaded bundle whose tensor at `role` is not at its type's extents: `loaded` `None` for a
 /// bundle that holds no tensor there.
 #[derive(Debug)]
@@ -746,30 +758,6 @@ fn check_layers<const R: usize, L: Extents<R>>(
     }))
 }
 
-/// The codes check a quantized handle's mint runs beside [`check_layers`]: each of `layers`'
-/// `(bits, group)` against `declared`, the first mismatch naming `tensor` (and its layer).
-#[inline(never)]
-fn check_codes<L: AffineCodes>(
-    layers: &[L],
-    declared: (u32, u32),
-    tensor: &str,
-    layered: bool,
-) -> anyhow::Result<()> {
-    let Some((at, loaded)) = (layers.iter().map(AffineCodes::affine_codes).enumerate())
-        .find(|(_, loaded)| *loaded != declared)
-    else {
-        return Ok(());
-    };
-    Err(anyhow::Error::new(CodesMismatch {
-        tensor: match layered {
-            true => format!("{tensor}[{at}]"),
-            false => tensor.to_string(),
-        },
-        loaded,
-        declared,
-    }))
-}
-
 /// A layer its handle type's mint checked: the one thing a handle's wrap takes. Its field is
 /// private, and nothing in this module builds one but the mints below, each right after
 /// its `check` passed on that same layer (a layered field's mint: on those same layers), so a
@@ -809,12 +797,11 @@ impl<K: Dim, N: Dim, L: Extents<2>> Shaped<L> for W2<K, N, L> {
     }
 }
 
-impl<K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + AffineCodes> Shaped<L>
-    for Q2<K, N, B, G, L>
+impl<K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + PackedCodes<Bits = B, Group = G>>
+    Shaped<L> for Q2<K, N, B, G, L>
 {
     fn check(layers: &[L], tensor: &str, layered: bool) -> anyhow::Result<()> {
-        check_layers(layers, [K::N, N::N], tensor, layered)?;
-        check_codes(layers, (B::N, G::N), tensor, layered)
+        check_layers(layers, [K::N, N::N], tensor, layered)
     }
 
     fn wrap(Checked(layer): Checked<L>) -> Self {
@@ -826,7 +813,7 @@ impl<K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + AffineCodes> Shaped<L
     }
 }
 
-impl<K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + AffineCodes> Mint<L>
+impl<K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + PackedCodes<Bits = B, Group = G>> Mint<L>
     for Q2<K, N, B, G, L>
 {
     fn mint(layer: L, tensor: &str) -> anyhow::Result<Self> {
@@ -835,12 +822,11 @@ impl<K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + AffineCodes> Mint<L>
     }
 }
 
-impl<H: Dim, K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + AffineCodes> Shaped<L>
-    for Q3<H, K, N, B, G, L>
+impl<H: Dim, K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + PackedCodes<Bits = B, Group = G>>
+    Shaped<L> for Q3<H, K, N, B, G, L>
 {
     fn check(layers: &[L], tensor: &str, layered: bool) -> anyhow::Result<()> {
-        check_layers(layers, [K::N, H::N * N::N], tensor, layered)?;
-        check_codes(layers, (B::N, G::N), tensor, layered)
+        check_layers(layers, [K::N, H::N * N::N], tensor, layered)
     }
 
     fn wrap(Checked(layer): Checked<L>) -> Self {
@@ -853,8 +839,8 @@ impl<H: Dim, K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + AffineCodes> 
     }
 }
 
-impl<H: Dim, K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + AffineCodes> Mint<L>
-    for Q3<H, K, N, B, G, L>
+impl<H: Dim, K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + PackedCodes<Bits = B, Group = G>>
+    Mint<L> for Q3<H, K, N, B, G, L>
 {
     fn mint(layer: L, tensor: &str) -> anyhow::Result<Self> {
         Self::check(std::slice::from_ref(&layer), tensor, false)?;

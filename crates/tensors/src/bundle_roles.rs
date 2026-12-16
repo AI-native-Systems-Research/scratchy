@@ -301,8 +301,8 @@ pub enum TensorRead {
 pub enum Layout {
     /// One tensor, `{prefix}.{leaf}`, read as [`TensorRead`] states.
     Tensor(&'static str, TensorRead),
-    /// A linear at `{prefix}.{leaf}`: dense `.weight` `[out, in]`, or MLX-affine (`.weight`
-    /// packed, with `.scales` / `.biases` `[out, in / group]`); read `[in, out]`.
+    /// A linear at `{prefix}.{leaf}`: dense `.weight` `[out, in]`, or packed (`.weight` codes,
+    /// with their storage's scale and offset tensors `[out, in / group]`); read `[in, out]`.
     Linear(&'static str),
     /// A matrix held as a bare parameter at `{prefix}.{leaf}`, stored as a [`Self::Linear`] is:
     /// no linear, so an exporter's default storage (which quantizes linears) does not reach it,
@@ -312,7 +312,7 @@ pub enum Layout {
     /// same bytes); read `[C, K]`.
     Conv(&'static str),
     /// An expert bank's projection: pre-stacked `{prefix}[.{infix}].{proj}` (`[E, out, in]`, or
-    /// 2-D `[E·out, in]`), else each expert's own `{prefix}.experts.{e}.{proj}`; MLX-affine, read
-    /// `[E, in, out]`. See [`ExpertNaming`].
+    /// 2-D `[E·out, in]`), else each expert's own `{prefix}.experts.{e}.{proj}`; packed or dense,
+    /// read `[E, in, out]`. See [`ExpertNaming`].
     ExpertProj(ExpertNaming, BundleRole),
 }

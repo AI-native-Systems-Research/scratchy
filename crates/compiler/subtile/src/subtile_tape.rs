@@ -3508,7 +3508,8 @@ pub(crate) mod tests {
             ops.push(op(SubOp::MatmulTile { n: 64, weight }, vec![input, Ext(1)]));
             let x = ops.len() - 1;
             let weight =
-                ExpertWeight::mint(crate::lower::test_schemes::affine(bits, 64), 64, 64).unwrap();
+                ExpertWeight::mint(crate::lower::test_schemes::uint_grouped(bits, 64), 64, 64)
+                    .unwrap();
             let proj = ExpertProj::Gate;
             let shared = SharedExpertBound(None);
             ops.extend([
