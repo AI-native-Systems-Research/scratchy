@@ -35,6 +35,7 @@ use scratchy_target_metal::op_abi::{
     moe_write, rope_append_weight_site,
 };
 use scratchy_target_metal::steel_paged::SteelPagedHead;
+use scratchy_target_metal::tape::codes::{Codes, CodesFormat};
 use scratchy_target_metal::tape::lowered::{Fence, PlayLive, RuntimeGate};
 use scratchy_target_metal::tape::quantized::QmmN;
 use scratchy_target_metal::tape::step::{
@@ -42,7 +43,6 @@ use scratchy_target_metal::tape::step::{
     IntermediateSize as Inter, LayerId, MetalStep, MoeRegion, MoeRows, MoeStep,
     RowsPerToken as Rows, StepRow, UnaryAct as Act,
 };
-use scratchy_target_metal::tape::typed::{AFFINE_ROW, EXPERT_ROWS};
 
 use crate::canonical::MetalStepFacts;
 
@@ -63,12 +63,6 @@ pub struct StepRefusal {
 /// What about an op (or the canonical) metal's step records cannot express.
 #[derive(Debug)]
 pub enum Refused {
-    /// An MLX-affine weight of a width or group no affine kernel is instantiated for
-    /// (`ids::AffineBits`, `ids::AffineGroupSize`).
-    UninstantiatedAffine {
-        bits: u32,
-        group_size: u32,
-    },
     NoFirstNorm,
     NoTapeStep,
     NoColour,
@@ -565,13 +559,6 @@ impl Recording<'_> {
         st::ActivationWidth::of_cols(self.graph.shape(self.graph.op_output[i]).cols.len())
     }
 
-    /// Op `i`'s MLX-affine group and width, as the kernels take them; refused when no kernel is
-    /// instantiated for either.
-    fn affine(&self, i: usize, group_size: u32, bits: u32) -> Result<(Gs, Bits), StepRefusal> {
-        (Gs::new(group_size).zip(Bits::new(bits)))
-            .ok_or_else(|| self.no(i, Refused::UninstantiatedAffine { bits, group_size }))
-    }
-
     fn no(&self, i: usize, why: Refused) -> StepRefusal {
         StepRefusal {
             op: Some((i, self.op(i).name())),
@@ -688,47 +675,24 @@ impl Recording<'_> {
     /// The row of Metal's gemm kernels that computes matmul `i`'s `weight`: the dense row, or the
     /// MLX-affine one at the weight's code width and group.
     fn gemm_row(&self, i: usize, weight: GemmWeight) -> Result<GemmRow, StepRefusal> {
-        use scratchy_tensors::stored::{Block, CodesElem, Extent, Row};
         let scheme = *weight.scheme();
-        if Row::DENSE.accepts(&scheme) {
+        if scratchy_tensors::stored::Row::DENSE.accepts(&scheme) {
             return Ok(GemmRow::Dense);
         }
-        if AFFINE_ROW.accepts(&scheme)
-            && let CodesElem::Stated { elem, .. } = scheme.codes
-            && let Some(Block {
-                block: [_, Extent::Count(group)],
-                ..
-            }) = scheme.scale
-        {
-            let (group_size, bits) = self.affine(i, group, elem.bits())?;
-            return Ok(GemmRow::Affine { group_size, bits });
+        match CodesFormat::Affine.instantiate(&scheme) {
+            Some(codes) => Ok(GemmRow::Affine {
+                group_size: codes.group(),
+                bits: codes.bits(),
+            }),
+            None => Err(self.no(i, Refused::NoGemmRow(scheme))),
         }
-        Err(self.no(i, Refused::NoGemmRow(scheme)))
     }
 
-    /// The codes expert bank `weight` of op `i` is stored at, as the first of Metal's expert
-    /// kernel rows that computes its scheme reads them: that row's dequant, the scheme's code
-    /// width and its scale's group.
-    fn expert_codes(
-        &self,
-        i: usize,
-        weight: ExpertWeight,
-    ) -> Result<scratchy_target_metal::tape::codes::Codes, StepRefusal> {
-        use scratchy_tensors::stored::{Block, CodesElem, Extent};
+    /// The codes expert bank `weight` of op `i` is stored at, as the first of Metal's packed-code
+    /// families whose row computes its scheme reads them.
+    fn expert_codes(&self, i: usize, weight: ExpertWeight) -> Result<Codes, StepRefusal> {
         let scheme = *weight.scheme();
-        let row = EXPERT_ROWS.iter().find(|(row, _)| row.accepts(&scheme));
-        let codes = match (row, scheme.codes, scheme.scale) {
-            (
-                Some(&(_, format)),
-                CodesElem::Stated { elem, .. },
-                Some(Block {
-                    block: [_, Extent::Count(group)],
-                    ..
-                }),
-            ) => scratchy_target_metal::tape::codes::Codes::new(format, elem.bits(), group),
-            _ => None,
-        };
-        codes.ok_or_else(|| self.no(i, Refused::NoExpertRow(scheme)))
+        CodesFormat::first_of(&scheme).ok_or_else(|| self.no(i, Refused::NoExpertRow(scheme)))
     }
 
     /// How per-head matmul `i`'s `weight` blocks are stored.
@@ -1090,7 +1054,7 @@ impl Recording<'_> {
         };
         let codes = self.expert_codes(j, weight)?;
         let ((rows, reads, norm), e) = (self.moe_rows(j, 0)?, self.source_arg(j, 2)?);
-        let (group_size, op_bits) = self.affine(j, codes.group(), codes.bits())?;
+        let (group_size, op_bits) = (codes.group(), codes.bits());
         let layer = self.layer(e);
         let at = |width| st::ExpertMatmul {
             rows,
