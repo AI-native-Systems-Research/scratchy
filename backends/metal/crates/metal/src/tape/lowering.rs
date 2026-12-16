@@ -16,6 +16,7 @@
 //! The match over [`MetalStep`] is exhaustive: a new step kind fails to
 //! compile here (E0004) until its arm exists.
 
+use crate::tape::codes::CodesFormat;
 use crate::tape::facts::{
     attention, base, class, drafter, final_softcap, gdn, global, intermediate, kernel_drafts,
     kernel_window, masked, proportional, q_heads, rope_on_read, target, vision, vocab,
@@ -34,7 +35,6 @@ use crate::tape::step::{
 use scratchy_ir::model_facts::{AttnClass, ModelFacts};
 use scratchy_subtile::handoff::WeightKind;
 use scratchy_subtile::subtile_ir::ExpertBody;
-use scratchy_tensors::CodesFormat;
 
 /// Value passed as `ATTN_BLOCKS_PER_CHUNK` to the attention reader's
 /// pipeline. `0` selects the direct-addressing fast path: the kernel
@@ -14350,7 +14350,7 @@ mod tests {
             bundle: ExpertBundle::SharedFused,
             input: RouterInput::Raw,
             quant: ExpertQuant {
-                codes: scratchy_tensors::Codes::affine(4, 64).unwrap(),
+                codes: crate::tape::codes::Codes::affine(4, 64).unwrap(),
                 widths: ExpertWidths {
                     gate: Some(four),
                     up: four,
@@ -14405,7 +14405,7 @@ mod tests {
             bundle: ExpertBundle::GptOss,
             input: RouterInput::Raw,
             quant: ExpertQuant {
-                codes: scratchy_tensors::Codes::affine(4, 64).unwrap(),
+                codes: crate::tape::codes::Codes::affine(4, 64).unwrap(),
                 widths: ExpertWidths {
                     gate: Some(three),
                     up: three,
@@ -14759,7 +14759,7 @@ mod tests {
             bundle: ExpertBundle::SharedFused,
             input: RouterInput::Raw,
             quant: ExpertQuant {
-                codes: scratchy_tensors::Codes::affine(4, 64).unwrap(),
+                codes: crate::tape::codes::Codes::affine(4, 64).unwrap(),
                 widths: ExpertWidths {
                     gate: None,
                     up: AffineBits::new(4).unwrap(),

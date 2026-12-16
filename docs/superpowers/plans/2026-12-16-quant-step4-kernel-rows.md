@@ -1,0 +1,74 @@
+# Quant step 4: kernels are selected by matching facts
+
+Parent spec: `docs/superpowers/specs/2026-12-15-quant-spec-codegen.md`, step 4. Step 3
+(`docs/superpowers/plans/2026-12-16-quant-step3-tape-facts.md`) is done:
+- tape weights carry a `Scheme`;
+- each target states its gemm and expert kernels as `stored::Row`s;
+- the macro reads storage facts, and a scheme states its exporter's conventions.
+
+## Where the formats still are
+
+- **`codes!` in `scratchy-tensors`.** `CodesFormat::{Affine, Mxfp4}` is a shared table, but only
+  Metal reads it: its kernels' symbol stems (`mode`), each scale's binding, and whether codes
+  carry an offset. The macro also picked a `CodesFormat` row, by the scale element and the
+  offset, to answer "is this affine".
+- **Metal's selection (the inventory's 17 identifiers).** These still name a format where they
+  should match a row:
+  - `MetalCodes::of(CodesFormat)` (rewritable, NAX loader, W4A8 read);
+  - `AffineCodesTarget::for_codes`;
+  - `WeightBytes::affine`;
+  - `GemmRow::Affine`, `HeadWeight::Affine`, `SampledMatmul::Affine` and
+    `HeadMatmulConstants.affine`.
+
+  Some invariants are stated twice:
+  - `AFFINE_ROW` is built from `AFFINE_BITS × AFFINE_GROUP_SIZES`, then `steps_from_tape`'s
+    `fn affine` re-checks the same widths into `AffineBits`/`AffineGroupSize`
+    (`Refused::UninstantiatedAffine`, unreachable once the row accepted);
+  - `codes!`'s `Affine` row repeats those widths and groups again;
+  - `EXPERT_ROWS` pairs each row with a `CodesFormat` by hand.
+- **The macro's affine-width machinery.** These compute a width table for affine storages
+  only: `affine_rows`, `affine_tensors_of`, `__AFFINE_WIDTHS`, `affine_role_widths`,
+  `MixedBitAffine`/`lowers_mixed_bit_affine`. The width they gate is the storage's packing,
+  which every packed storage has.
+- **Names.** Metal's kernel families (`KernelId::Affine*`, `Affine*Constants`, the allocator's
+  `bind_affine_codes`) and Spyre's `matmul_fp8` emitters carry format words. Their `.metal`
+  and KTIR symbols are the kernels' own and are left as they are.
+
+## Slices (each gated as step 3's: generated code byte-identical, the ten chats unchanged)
+
+**4a. `codes!` leaves the shared crate.** It moves to Metal (`tape::codes`), as the dequants
+Metal's packed-code kernels monomorphize on. The macro answers "affine" from the storage's own
+tensors: unsigned codes packed into words, scaled and offset per `[1, group]` block. The
+generated struct's codes impl reads the same fact. `scratchy-tensors` holds no format table.
+
+Done. `crates/tensors/src/codes.rs` is now `backends/metal/crates/metal/src/tape/codes.rs`.
+`Storage::codes()` is deleted, and `Storage::affine()` reads the storage's codes, scale and
+offset. A storage of other widths or groups is left to `schemes.json`'s params and Metal's
+row, so the macro no longer holds Metal's instantiated widths.
+
+**4b. One Metal kernel table.** Each `codes!` row declares its `Row` facts beside its kernel
+facts: symbol stem, scale binding, offset, the `MetalCodes` entries. `AFFINE_ROW`, `MXFP4_ROW`,
+`EXPERT_ROWS` and `MetalCodes::of` are read off it. Matching a scheme against a row yields that
+row's typed instantiation, `Codes` (the row with its `AffineBits`/`AffineGroupSize`), so the
+match is the one check. `fn affine` and `Refused::UninstantiatedAffine` go, and so do the
+widths stated twice. `GemmRow`, `HeadWeight` and `SampledMatmul` carry the matched `Codes`
+rather than an `Affine` variant.
+
+**4c. The macro's width table reads packing.** Every packed storage lists its tensors' packed
+widths from `Storage::packing`, so the fingerprint and Metal's typed handles read a role's
+storage rather than an "affine width":
+- `affine_rows` / `__AFFINE_WIDTHS` become the packed-width table;
+- `MixedBitAffine` becomes a mixed-storage refusal stated by facts;
+- `affine_role_widths` becomes the role's storage.
+
+**4d. The shared crates' leftover names.** The subtile's test rows (`AFFINE_B4_G64`), the
+handoff's and IR's doc words, and `typed::AffineCodes` are renamed by the facts they state.
+
+**4e. Metal's kernel-family names.** `KernelId::Affine*`, the `Affine*Constants` structs, the
+allocator's codes binding and `static_tape`'s slots are named by what each family reads
+(packed codes, a gather, a matmul). Symbol strings stay the kernels' own.
+
+**4f. Spyre's names.** The `matmul_fp8` emitters and their rows are renamed by facts (e4m3
+codes, a per-row scale). Spyre CI gates this slice.
+
+Step 5, the proof point, follows on Spyre.

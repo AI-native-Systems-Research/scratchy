@@ -10,7 +10,6 @@
 //! target crates a shared home that cannot name a backend.
 
 pub mod bundle_roles;
-pub mod codes;
 pub mod compiler_ids;
 pub mod device_allocator;
 pub mod dim;
@@ -27,7 +26,6 @@ pub mod typed;
 pub mod weight_path;
 pub mod weight_source;
 
-pub use codes::{Codes, CodesFormat, CodesScale};
 pub use device_allocator::{DeviceAllocator, PoolMemory};
 pub use dtype::DType;
 pub use lowering_dtype::{ActDtype, ScaleDtype};

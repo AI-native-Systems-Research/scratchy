@@ -713,7 +713,7 @@ impl Recording<'_> {
         &self,
         i: usize,
         weight: ExpertWeight,
-    ) -> Result<scratchy_tensors::Codes, StepRefusal> {
+    ) -> Result<scratchy_target_metal::tape::codes::Codes, StepRefusal> {
         use scratchy_tensors::stored::{Block, CodesElem, Extent};
         let scheme = *weight.scheme();
         let row = EXPERT_ROWS.iter().find(|(row, _)| row.accepts(&scheme));
@@ -725,7 +725,7 @@ impl Recording<'_> {
                     block: [_, Extent::Count(group)],
                     ..
                 }),
-            ) => scratchy_tensors::Codes::new(format, elem.bits(), group),
+            ) => scratchy_target_metal::tape::codes::Codes::new(format, elem.bits(), group),
             _ => None,
         };
         codes.ok_or_else(|| self.no(i, Refused::NoExpertRow(scheme)))

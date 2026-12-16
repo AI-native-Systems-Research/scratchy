@@ -125,10 +125,10 @@ pub struct MoeBlock {
 }
 
 /// An expert bank's storage (its format — which dequant its kernels run — and group, as the
-/// bank's [`scratchy_tensors::Codes`] states them) and each projection's code width.
+/// bank's [`crate::tape::codes::Codes`] states them) and each projection's code width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertQuant {
-    pub codes: scratchy_tensors::Codes,
+    pub codes: crate::tape::codes::Codes,
     pub widths: ExpertWidths,
 }
 
@@ -1037,7 +1037,7 @@ impl WeightBytes {
         Self::stored(
             n,
             k,
-            scratchy_tensors::CodesFormat::Affine,
+            crate::tape::codes::CodesFormat::Affine,
             group_size.get(),
             bits,
         )
@@ -1048,14 +1048,14 @@ impl WeightBytes {
     fn stored(
         n: u32,
         k: u32,
-        format: scratchy_tensors::CodesFormat,
+        format: crate::tape::codes::CodesFormat,
         group: u32,
         bits: AffineBits,
     ) -> u64 {
         let (n, k) = (u64::from(n), u64::from(k));
         let scale = match format.scale() {
-            scratchy_tensors::CodesScale::Float => 2,
-            scratchy_tensors::CodesScale::E8m0 => 1,
+            crate::tape::codes::CodesScale::Float => 2,
+            crate::tape::codes::CodesScale::E8m0 => 1,
         };
         let per_group = scale * (1 + u64::from(format.has_biases()));
         n * k * u64::from(bits.get()) / 8 + n * (k / u64::from(group)) * per_group

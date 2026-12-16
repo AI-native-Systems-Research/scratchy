@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! MLX's weight storage formats, one row each ([`codes!`]).
+//! The dequants metal's packed-code kernels monomorphize on, one row each ([`codes!`]): MLX's
+//! kernel families, by their symbol stem.
 //!
-//! A quantized weight is stored as codes plus per-group scales (and, for some formats, per-group
-//! biases). Every layer that reads one — the compiler choosing a kernel, the loader naming its
-//! tensors, the device monomorphizing a dequant — reads the same [`Codes`] value, so a format is
-//! one row here and its dequant shader, never a match arm per crate.
+//! A bank or table of packed codes is read through one of them, the one its kernel row
+//! ([`super::typed::EXPERT_ROWS`]) pairs with the row that computes its scheme; its symbol, its
+//! function constants and its scale's binding read the same [`Codes`] value.
 
 /// How a format's per-group scale is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
