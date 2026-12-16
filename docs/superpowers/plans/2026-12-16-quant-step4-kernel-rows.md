@@ -51,8 +51,17 @@ facts: symbol stem, scale binding, offset, the `MetalCodes` entries. `AFFINE_ROW
 `EXPERT_ROWS` and `MetalCodes::of` are read off it. Matching a scheme against a row yields that
 row's typed instantiation, `Codes` (the row with its `AffineBits`/`AffineGroupSize`), so the
 match is the one check. `fn affine` and `Refused::UninstantiatedAffine` go, and so do the
-widths stated twice. `GemmRow`, `HeadWeight` and `SampledMatmul` carry the matched `Codes`
-rather than an `Affine` variant.
+widths stated twice.
+
+Done. `codes!` rows state `mode`, `row`, `rewritable`, `nax` and `w4a8`. Each family's scale
+binding is read off its row in a const item, so a row of any other scale fails the build. Its
+offset is `row.offset`. `CodesFormat::instantiate(&scheme)` is the one mint of `Codes`, which
+now holds `AffineBits`/`AffineGroupSize`; `CodesFormat::first_of` takes the first family whose
+row computes a scheme. Deleted: `MetalCodes`, `EXPERT_ROWS` (`EXPERT_KERNEL_ROWS` is
+`CodesFormat::ROWS`), `Codes::{new, affine, is_affine}`, the `takes*` width lists,
+`steps_from_tape`'s `fn affine` and `Refused::UninstantiatedAffine`. `GemmRow`, `HeadWeight` and
+`SampledMatmul` keep their `Affine` variants (now carrying the instantiated widths); 4e renames
+them with the other kernel-family names.
 
 **4c. The macro's width table reads packing.** Every packed storage lists its tensors' packed
 widths from `Storage::packing`, so the fingerprint and Metal's typed handles read a role's
@@ -65,8 +74,9 @@ storage rather than an "affine width":
 handoff's and IR's doc words, and `typed::AffineCodes` are renamed by the facts they state.
 
 **4e. Metal's kernel-family names.** `KernelId::Affine*`, the `Affine*Constants` structs, the
-allocator's codes binding and `static_tape`'s slots are named by what each family reads
-(packed codes, a gather, a matmul). Symbol strings stay the kernels' own.
+allocator's codes binding, `static_tape`'s slots and the tape's `GemmRow`/`HeadWeight`/
+`SampledMatmul` `Affine` variants (which carry the matched `Codes`) are named by what each
+family reads (packed codes, a gather, a matmul). Symbol strings stay the kernels' own.
 
 **4f. Spyre's names.** The `matmul_fp8` emitters and their rows are renamed by facts (e4m3
 codes, a per-row scale). Spyre CI gates this slice.

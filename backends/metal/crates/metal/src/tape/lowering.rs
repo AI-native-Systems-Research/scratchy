@@ -24,7 +24,7 @@ use crate::tape::facts::{
 use crate::tape::ids::ArenaSlotIdx as Slot;
 use crate::tape::ids::{QSize, RowStride, SourceIx};
 use crate::tape::kernel_bindings::{CosSinTable, source};
-use crate::tape::kernel_constants::{MetalCodes, QueryRows, norm_threads};
+use crate::tape::kernel_constants::{QueryRows, norm_threads};
 use crate::tape::step::{
     AffineBits, AffineGroupSize, AffineMatmul, AttnMask, CuSeqlens, ExpertBundle, ExpertMatmul,
     ExpertProj, GainOffset, GatedAct, GatherIndices, HiddenSize, IntermediateSize, KDim, KvOperand,
@@ -8884,7 +8884,7 @@ fn gather_qmm_t_nax_symbol(
     (format, group_size, bits): (CodesFormat, AffineGroupSize, AffineBits),
 ) -> Option<&'static str> {
     let (group_size, bits) = (group_size.get(), bits.get());
-    MetalCodes::of(format).nax.takes(group_size).then(|| {
+    format.nax().takes(group_size).then(|| {
         let (d, s) = (
             dequant_infix(dtype),
             crate::quantized::codes_scale_infix(format, scale_dtype),
@@ -8951,14 +8951,14 @@ struct MoeBake {
 /// every step of the block agrees.
 fn moe_w4a8(b: &MoeBlock, at: MoeBake, s: &MoeScratch) -> bool {
     let (hidden, inter) = (b.hidden.0, b.inter.0);
-    // The codes as the format's W4A8 GEMM reads them (`MetalCodes::w4a8`).
+    // The codes as the format's W4A8 GEMM reads them (`CodesFormat::w4a8`).
     let codes = b.quant.codes;
-    let reads = match MetalCodes::of(codes.format()).w4a8 {
+    let reads = match codes.format().w4a8() {
         super::kernel_constants::W4a8Weights::Int4Offset8 => {
             b.quant.widths.uniform().is_some_and(|w| {
                 at.codes.for_codes(codes.format(), w.get())
                     == super::kernel_constants::AffineCodes::Offset8
-            }) && super::ids::NaxGroupSize::new(codes.group()).is_some()
+            }) && codes.group().nax().is_some()
         }
         // While the bucket's shortest prompt averages under one tile of the bf16 GEMM an expert,
         // which then streams weights it barely multiplies (`W4a8Weights::StagedE2m1`).
@@ -9850,10 +9850,10 @@ fn lower_moe_step(
                 .collect();
                 let mut bindings = weights.clone();
                 bindings.extend([x_pad, s.at(4, out), scratch_at(5, s.l.grp_indices_pad)]);
-                // The format's GEMM (`MetalCodes::w4a8`): affine's offset-8 int4 tiles, or
+                // The format's GEMM (`CodesFormat::w4a8`): affine's offset-8 int4 tiles, or
                 // MXFP4's E2M1 codes decoded split over K.
                 let format = b.quant.codes.format();
-                let (symbol, cols, threads) = match MetalCodes::of(format).w4a8 {
+                let (symbol, cols, threads) = match format.w4a8() {
                     super::kernel_constants::W4a8Weights::Int4Offset8 => (
                         qmm_w4a8_static_name(W4a8Rows::Grouped, dtype, scale_dtype, gs.get(), tile),
                         tile.cols(),
@@ -9893,7 +9893,7 @@ fn lower_moe_step(
                 // bits=3-exact and metal_nax.h carries the dequantize
                 // branch; bits=2 likewise (4 codes per byte).
                 let codes = (b.quant.codes.format(), gs, bits);
-                let dequant = MetalCodes::of(b.quant.codes.format()).nax.dequant(
+                let dequant = b.quant.codes.format().nax().dequant(
                     at.fewest_rows.get() * b.top_k.0,
                     n_out,
                     k_in,
@@ -14350,7 +14350,7 @@ mod tests {
             bundle: ExpertBundle::SharedFused,
             input: RouterInput::Raw,
             quant: ExpertQuant {
-                codes: crate::tape::codes::Codes::affine(4, 64).unwrap(),
+                codes: crate::tape::codes::affine_at(4, 64),
                 widths: ExpertWidths {
                     gate: Some(four),
                     up: four,
@@ -14405,7 +14405,7 @@ mod tests {
             bundle: ExpertBundle::GptOss,
             input: RouterInput::Raw,
             quant: ExpertQuant {
-                codes: crate::tape::codes::Codes::affine(4, 64).unwrap(),
+                codes: crate::tape::codes::affine_at(4, 64),
                 widths: ExpertWidths {
                     gate: Some(three),
                     up: three,
@@ -14759,7 +14759,7 @@ mod tests {
             bundle: ExpertBundle::SharedFused,
             input: RouterInput::Raw,
             quant: ExpertQuant {
-                codes: crate::tape::codes::Codes::affine(4, 64).unwrap(),
+                codes: crate::tape::codes::affine_at(4, 64),
                 widths: ExpertWidths {
                     gate: None,
                     up: AffineBits::new(4).unwrap(),
