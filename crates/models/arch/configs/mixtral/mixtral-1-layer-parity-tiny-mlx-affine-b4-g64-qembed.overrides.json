@@ -1,0 +1,6 @@
+{
+  "_comment": "The parity-tiny checkpoint of `mixtral-8x7b-instruct-v0.1-mlx-affine-b4-g64-qembed`'s layout: each expert's own projections, `block_sparse_moe.experts.<e>.w{1,2,3}`, so the carrier-parity oracle covers the per-expert load the published checkpoint takes.",
+  "scheme": {
+    "experts": "per_expert"
+  }
+}
