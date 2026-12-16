@@ -39,8 +39,8 @@ use scratchy_ir::model_facts::ModelFacts;
 use scratchy_subtile::extent::{DimId, Dims, Extent};
 use scratchy_subtile::handoff::{BundleTensor, Expansion, ExpansionId};
 use scratchy_subtile::lower::{
-    ArchOp, BlockLaw, ColsDim, ExpertQuant, ExpertWeight, GemmWeight, InputRef, LoweringInput,
-    OpDesc, Scheme,
+    ArchOp, BlockLaw, ColsDim, ExpertWeight, GemmWeight, InputRef, LoweringInput, OpDesc, Row,
+    Scheme,
 };
 use scratchy_subtile::subtile_ir::{
     AttnMask, DraftConvStage, EwKind, ExpertBody, ExpertBundle, ExpertProj, GainConvention,
@@ -96,14 +96,15 @@ pub enum BridgeError {
     UnknownGainConvention { tile: TileId, offset: f32 },
     /// A Gemm's weight input is not a weight the bridge binds.
     UnsupportedWeight { tile: TileId, detail: &'static str },
-    /// A gemm weight's scheme states a block that does not tile the axis it covers.
+    /// A gemm weight's or expert bank's scheme states a block that does not tile the axis it
+    /// covers.
     BlockLaw {
         tile: TileId,
         scheme: Scheme,
         law: BlockLaw,
     },
-    /// A gemm weight's scheme quantizes the activation with a scale block other than one per
-    /// weight row: the bridge binds a scale operand of one element per row (`[1, n]`) alone.
+    /// A gemm weight's or expert bank's scheme quantizes the activation with a scale block other
+    /// than one per weight row: the bridge binds a scale operand of one element per row alone.
     UnboundScale { tile: TileId, scheme: Scheme },
     /// NO KERNEL takes this shape at all — not a gap in the bridge, a gap
     /// in the kernels. Distinct from
@@ -182,12 +183,12 @@ impl std::fmt::Display for BridgeError {
                 write!(f, "tile {} gemm weight: {detail}", tile.0)
             }
             Self::BlockLaw { tile, scheme, law } => {
-                write!(f, "tile {} gemm weight stored at {scheme:?}: {law}", tile.0)
+                write!(f, "tile {} weight stored at {scheme:?}: {law}", tile.0)
             }
             Self::UnboundScale { tile, scheme } => write!(
                 f,
-                "tile {} gemm weight stored at {scheme:?}: its scale is no one element per weight \
-                 row, the one scale operand the bridge binds",
+                "tile {} weight stored at {scheme:?}: its scale is no one element per weight row, \
+                 the one scale operand the bridge binds",
                 tile.0
             ),
         }
@@ -274,8 +275,8 @@ struct Builder<'a> {
     prefix: HashMap<(u64, u32), (usize, usize)>,
     eps: f32,
     m: u32,
-    /// Whether a dense expert bank lowers or is refused ([`DenseExperts`]).
-    dense_experts: DenseExperts,
+    /// Which expert banks the caller's target computes ([`ExpertBanks`]).
+    expert_banks: ExpertBanks,
     /// Modeled prefix length for the KV-cache `Source` rows (structural;
     /// the host eval / GPU player binds the real length at run time).
     prefix_len: u32,
@@ -299,7 +300,9 @@ struct Experts {
     top_k: Extent,
     inter: Extent,
     hidden: Extent,
-    weight: ExpertWeight,
+    /// The scheme the bank's storage states, minted against `hidden` and `inter` by
+    /// [`Builder::experts`].
+    scheme: Scheme,
     bundle: ExpertBundle,
     body: ExpertBody,
     shared: SharedExpertBound,
@@ -364,13 +367,19 @@ impl<'a> Builder<'a> {
     /// operands 2 and 3. A dense bank has no scale: its matmul binds the weight alone, as operand 2.
     fn experts(
         &mut self,
+        tile: TileId,
         x: InputRef,
         indices: usize,
         scores: usize,
         bank: &dyn Fn(ExpertProj) -> (InputRef, InputRef),
         e: Experts,
-    ) -> usize {
-        let (k, weight, bundle) = (e.k, e.weight, e.bundle);
+    ) -> Result<usize, BridgeError> {
+        let (k, scheme, bundle) = (e.k, e.scheme, e.bundle);
+        let weight = ExpertWeight::mint(scheme, e.hidden.len(), e.inter.len())
+            .map_err(|law| BridgeError::BlockLaw { tile, scheme, law })?;
+        if scheme.act.is_some() {
+            per_row_scale(tile, scheme)?;
+        }
         let matmul = |proj, n| SubOp::ExpertMatmul {
             proj,
             n,
@@ -387,11 +396,9 @@ impl<'a> Builder<'a> {
         let pairs_of = |me: &mut Self, w: Extent| me.product(w, e.top_k).dim();
         let (inter_pairs, hidden_pairs) = (pairs_of(self, inter), pairs_of(self, hidden));
         let pairs = self.push_own(sort, vec![x, InputRef::Op(indices)], hidden_pairs);
-        let rows = |r: usize, w: InputRef, s: InputRef| match weight {
-            ExpertWeight::Affine(_) | ExpertWeight::Fp8Dynamic => {
-                vec![InputRef::Op(r), InputRef::Op(pairs), w, s]
-            }
-            ExpertWeight::Dense => vec![InputRef::Op(r), InputRef::Op(pairs), w],
+        let rows = |r: usize, w: InputRef, s: InputRef| match weight.scaled() {
+            true => vec![InputRef::Op(r), InputRef::Op(pairs), w, s],
+            false => vec![InputRef::Op(r), InputRef::Op(pairs), w],
         };
         let act = match e.body {
             ExpertBody::Gated(act) => {
@@ -424,7 +431,7 @@ impl<'a> Builder<'a> {
             hidden.dim(),
         );
         self.expanding = None;
-        sum
+        Ok(sum)
     }
 
     /// The bound `key`'s extent: its value under the walk's bounds, of `Dim::Bound(key)`.
@@ -703,6 +710,18 @@ fn weight_at(
     GemmWeight::mint(scheme, n, k).map_err(|law| BridgeError::BlockLaw { tile, scheme, law })
 }
 
+/// ⭐ THE ONE SCALE BINDING OF AN ACTIVATION-QUANTIZING WEIGHT: one element per weight row, the
+/// scale operand a gemm and an expert bank bind. `Err` for a scheme whose scale is blocked any
+/// other way, which a per-row binding would misread.
+fn per_row_scale(tile: TileId, scheme: Scheme) -> Result<(), BridgeError> {
+    use scratchy_tensors::stored::{Axis, Extent as Side};
+    let per_row = (scheme.scale).is_some_and(|b| b.block == [Side::Count(1), Side::Whole(Axis::K)]);
+    match per_row {
+        true => Ok(()),
+        false => Err(BridgeError::UnboundScale { tile, scheme }),
+    }
+}
+
 /// Pull the kv-cache extern's layer index out of an attention /
 /// rope_append input list. Returns the first `Extern{KvCache, Some(i)}`.
 fn kv_cache_index(node: &FufNode) -> Option<u64> {
@@ -749,21 +768,33 @@ fn moe_counts(tile: TileId, experts: u32, k: u32) -> Result<(NumExperts, TopK), 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefixCapacity(std::num::NonZeroU32);
 
-/// Whether a [`lower_decode_to_wavefront`] caller's target realizes DENSE expert banks: a fact
-/// about which banks the canonical's consumer has kernels for, never a target's name.
+/// Which expert banks a [`lower_decode_to_wavefront`] caller's target computes: a fact about the
+/// kernels the canonical's consumer has, stated as its kernel rows, never a target's name.
 ///
-/// A dense MoE (its experts the checkpoint's own bf16 tensors, no affine storage) lowers to
-/// [`ExpertWeight::Dense`] expert matmuls only under [`Self::Lower`]; under [`Self::Refuse`] the
-/// bridge refuses it ([`BridgeError::NoKernel`]), as it always has. The `moe_block` and
-/// `gemma_moe` banks read this: under [`Self::Refuse`] a Gemma bank with no affine storage keeps
-/// its `(64, 4)` affine fallback. An fp8 bank lowers to [`ExpertWeight::Fp8Dynamic`] under
-/// [`Self::Lower`] and as before under [`Self::Refuse`]. The gpt-oss bank is affine-only either way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DenseExperts {
-    /// The caller's target has no dense expert kernels: refuse a dense bank.
-    Refuse,
-    /// The caller's target has dense expert kernels: lower a dense bank.
+/// Every bank is minted at the scheme its storage states ([`ExpertWeight::mint`]); this decides
+/// only where a scheme with no kernel is refused.
+#[derive(Debug, Clone, Copy)]
+pub enum ExpertBanks {
+    /// Every bank lowers; the target's own lowering refuses a scheme it has no kernel for.
     Lower,
+    /// A bank lowers only where one of these rows computes its scheme; the bridge refuses any other
+    /// ([`BridgeError::NoKernel`]), so the target bakes none of the canonical.
+    Rows(&'static [Row]),
+}
+
+impl ExpertBanks {
+    /// The bank at `tile` stored at `scheme`, where the caller's target computes it.
+    fn admit(self, tile: TileId, scheme: Scheme) -> Result<Scheme, BridgeError> {
+        match self {
+            Self::Rows(rows) if !rows.iter().any(|row| row.accepts(&scheme)) => {
+                Err(BridgeError::NoKernel {
+                    tile,
+                    detail: "no expert kernel computes the bank's scheme",
+                })
+            }
+            Self::Lower | Self::Rows(_) => Ok(scheme),
+        }
+    }
 }
 
 impl PrefixCapacity {
@@ -849,7 +880,7 @@ pub struct BridgeModel<'a> {
 /// (structural only — the real length binds at run time); its rows are the
 /// `Source` segments' baked size. The decode and prefill bundles of one
 /// model MUST share one pool.
-/// `experts` says whether the caller's target realizes dense expert banks ([`DenseExperts`]).
+/// `experts` says which expert banks the caller's target computes ([`ExpertBanks`]).
 pub fn lower_decode_to_wavefront(
     fuf: &Fuf,
     inferred: &Inferred,
@@ -857,7 +888,7 @@ pub fn lower_decode_to_wavefront(
     model: &BridgeModel<'_>,
     pool: KvPool,
     num_tokens: u32,
-    experts: DenseExperts,
+    experts: ExpertBanks,
 ) -> Result<LoweredDecode, BridgeError> {
     // The config params and the typed facts are ONE model — the bake holds them
     // together, so the bridge takes them together.
@@ -932,7 +963,7 @@ pub fn lower_decode_to_wavefront(
         prefix: HashMap::new(),
         eps,
         m,
-        dense_experts: experts,
+        expert_banks: experts,
         prefix_len,
         pool_rows,
         op_expansion: Vec::new(),
@@ -1126,12 +1157,7 @@ pub fn lower_decode_to_wavefront(
                 let inputs = match scheme.act {
                     None => vec![act, w],
                     Some(_) => {
-                        use scratchy_tensors::stored::{Axis, Extent as Side};
-                        let per_row = (scheme.scale)
-                            .is_some_and(|b| b.block == [Side::Count(1), Side::Whole(Axis::K)]);
-                        if !per_row {
-                            return Err(BridgeError::UnboundScale { tile, scheme });
-                        }
+                        per_row_scale(tile, scheme)?;
                         let InputRef::Ext(we) = w else {
                             return Err(BridgeError::UnsupportedWeight {
                                 tile,
@@ -1680,33 +1706,10 @@ pub fn lower_decode_to_wavefront(
                     .get("routed_scaling_factor")
                     .map(|&f| f as f32)
                     .filter(|&f| f != 1.0);
-                let weight = match (
-                    crate::weight_vocab::weight_storage_of(node),
-                    bx.dense_experts,
-                ) {
-                    (Some(crate::quantization::StorageFormat::Mlx(codes)), _)
-                        if codes.is_affine() =>
-                    {
-                        ExpertWeight::Affine(ExpertQuant::of(*codes))
-                    }
-                    // Read as dense, an fp8 bank's bytes would be taken for bf16.
-                    (Some(crate::quantization::StorageFormat::Fp8 { .. }), DenseExperts::Lower) => {
-                        ExpertWeight::Fp8Dynamic
-                    }
-                    // Nor is a bank in another MLX format (MXFP4) dense: it lowers as the MLX
-                    // bank it is, which a target without its kernels refuses in its own lowering.
-                    (Some(crate::quantization::StorageFormat::Mlx(codes)), DenseExperts::Lower) => {
-                        ExpertWeight::Affine(ExpertQuant::of(*codes))
-                    }
-                    (_, DenseExperts::Lower) => ExpertWeight::Dense,
-                    (_, DenseExperts::Refuse) => {
-                        return Err(BridgeError::NoKernel {
-                            tile,
-                            detail: "MoE without affine expert storage has no kernel \
-                                     (no expert kernel takes dense expert storage)",
-                        });
-                    }
-                };
+                // The bank at the scheme its storage states: read as dense, an fp8 or MXFP4 bank's
+                // bytes would be taken for bf16.
+                let scheme = (crate::weight_vocab::weight_scheme_of(node)).unwrap_or(Scheme::DENSE);
+                let scheme = bx.expert_banks.admit(tile, scheme)?;
                 let (experts, k) = moe_counts(tile, num_experts, top_k)?;
                 let count = bx.fact(&[count_key], num_experts);
                 let top_k = bx.fact(&["num_experts_per_tok"], top_k);
@@ -1761,7 +1764,7 @@ pub fn lower_decode_to_wavefront(
                     top_k,
                     inter,
                     hidden,
-                    weight,
+                    scheme,
                     bundle,
                     body,
                     shared: SharedExpertBound(shared),
@@ -1770,7 +1773,7 @@ pub fn lower_decode_to_wavefront(
                 // tensor role at the target, not as separate operands), so both of a
                 // projection's weight operands bind it.
                 let bank = &|_proj: ExpertProj| (w, w);
-                let idx = bx.experts(expert_x, indices, scores, bank, experts);
+                let idx = bx.experts(tile, expert_x, indices, scores, bank, experts)?;
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
@@ -2006,24 +2009,13 @@ pub fn lower_decode_to_wavefront(
                     .ok_or(BridgeError::MissingBound {
                         key: "moe_intermediate_size",
                     })? as u32;
-                // The EXPERT bundle's storage — the SECOND weight edge in
-                // DSL order (router first, switch_glu second); mixed-bit
-                // presets quantize the router differently. Falls back to
-                // the dense/verbatim config's (`DENSE_CONFIG_EXPERT_CODES`).
-                let codes = match ew.2.form() {
-                    crate::quantization::StorageFormat::Mlx(codes) if codes.is_affine() => *codes,
-                    _ => crate::quantization::DENSE_CONFIG_EXPERT_CODES,
-                };
-                // A bank with no affine storage is the checkpoint's own bf16 experts: dense under
-                // `DenseExperts::Lower`, with no per-channel scale sources (each `ExpertMatmul`
-                // then reads rows, pairs and its weight, as `moe_block`'s dense bank does). Under
-                // `Refuse` it keeps the affine fallback above.
-                // An fp8 bank under `Lower` binds its per-channel scales as an affine bank does.
-                let fp8 = matches!(ew.2.form(), crate::quantization::StorageFormat::Fp8 { .. })
-                    && bx.dense_experts == DenseExperts::Lower;
-                let dense = !matches!(ew.2.form(), crate::quantization::StorageFormat::Mlx(_))
-                    && !fp8
-                    && bx.dense_experts == DenseExperts::Lower;
+                // The EXPERT bundle's storage — the SECOND weight edge in DSL order (router first,
+                // switch_glu second); mixed-bit presets quantize the router differently. A bank of no
+                // scale (the checkpoint's own bf16 experts) binds no per-channel scale sources: each
+                // `ExpertMatmul` then reads rows, pairs and its weight, as `moe_block`'s dense bank
+                // does.
+                let scheme = bx.expert_banks.admit(tile, ew.2.scheme())?;
+                let scaled = scheme.scale.is_some();
                 // Routes off its own pre-norm of `router_in`: logits → top-k → scores at a
                 // `hidden^-0.5` temperature → softmax → × per-expert scale. GeGLU experts over
                 // `expert_in`.
@@ -2054,19 +2046,19 @@ pub fn lower_decode_to_wavefront(
                 // A dense bank binds no scale: its "scale" is its weight, which a dense
                 // `ExpertMatmul` never reads as an operand.
                 let gate_w = w_src(&mut bx, BundleTensor::ExpertGateW, inter, hidden);
-                let gate_s = match dense {
-                    true => gate_w,
-                    false => s_src(&mut bx, BundleTensor::ExpertGateS, inter),
+                let gate_s = match scaled {
+                    false => gate_w,
+                    true => s_src(&mut bx, BundleTensor::ExpertGateS, inter),
                 };
                 let up_w = w_src(&mut bx, BundleTensor::ExpertUpW, inter, hidden);
-                let up_s = match dense {
-                    true => up_w,
-                    false => s_src(&mut bx, BundleTensor::ExpertUpS, inter),
+                let up_s = match scaled {
+                    false => up_w,
+                    true => s_src(&mut bx, BundleTensor::ExpertUpS, inter),
                 };
                 let down_w = w_src(&mut bx, BundleTensor::ExpertDownW, hidden, inter);
-                let down_s = match dense {
-                    true => down_w,
-                    false => s_src(&mut bx, BundleTensor::ExpertDownS, hidden),
+                let down_s = match scaled {
+                    false => down_w,
+                    true => s_src(&mut bx, BundleTensor::ExpertDownS, hidden),
                 };
                 bx.expand();
                 let norm = SubOp::RouterNorm { eps, router: gemma };
@@ -2094,11 +2086,7 @@ pub fn lower_decode_to_wavefront(
                     top_k,
                     inter,
                     hidden,
-                    weight: match (dense, fp8) {
-                        (true, _) => ExpertWeight::Dense,
-                        (false, true) => ExpertWeight::Fp8Dynamic,
-                        (false, false) => ExpertWeight::Affine(ExpertQuant::of(codes)),
-                    },
+                    scheme,
                     bundle: ExpertBundle::SwitchGlu,
                     body: ExpertBody::Gated(GatedAct::Gelu),
                     shared: SharedExpertBound(None),
@@ -2111,7 +2099,7 @@ pub fn lower_decode_to_wavefront(
                     };
                     (InputRef::Ext(w), InputRef::Ext(s))
                 };
-                let idx = bx.experts(expert_in, indices, scores, bank, experts);
+                let idx = bx.experts(tile, expert_in, indices, scores, bank, experts)?;
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
@@ -2156,19 +2144,17 @@ pub fn lower_decode_to_wavefront(
                     .ok_or(BridgeError::MissingBound {
                         key: "moe_intermediate_size",
                     })? as u32;
-                // The bank's storage, as the bundle weight's FUF storage states it
-                // (`storage_format_for_weight`: a gpt-oss bundle's is its expert bank's).
-                let quant =
-                    match (crate::weight_vocab::weight_storage_of(node)).and_then(|s| s.mlx()) {
-                        Some(codes) => ExpertQuant::of(codes),
-                        None => {
-                            return Err(BridgeError::NoKernel {
-                                tile,
-                                detail: "gptoss_moe without MLX expert storage has no kernel \
-                                     (no expert kernel takes dense expert storage)",
-                            });
-                        }
-                    };
+                // The bank at the scheme its storage states (`storage_format_for_weight`: a gpt-oss
+                // bundle's is its expert bank's). Its kernels read packed codes alone.
+                let scheme = (crate::weight_vocab::weight_scheme_of(node)).unwrap_or(Scheme::DENSE);
+                if scheme.packed().is_none() {
+                    return Err(BridgeError::NoKernel {
+                        tile,
+                        detail: "gptoss_moe without packed expert storage has no kernel \
+                                 (no expert kernel takes dense expert storage)",
+                    });
+                }
+                let scheme = bx.expert_banks.admit(tile, scheme)?;
                 // The SwiGLU-OAI limit is BAKED as 7.0 into the kernels
                 // (`swiglu_oai_mul_f`, the GATED_ACT==2 epilogue); gpt-oss is
                 // the only consumer, so a config carrying any other limit is
@@ -2213,7 +2199,7 @@ pub fn lower_decode_to_wavefront(
                     top_k,
                     inter,
                     hidden,
-                    weight: ExpertWeight::Affine(quant),
+                    scheme,
                     bundle: ExpertBundle::GptOss,
                     body: ExpertBody::Gated(GatedAct::SwigluOai),
                     shared: SharedExpertBound(None),
@@ -2222,7 +2208,7 @@ pub fn lower_decode_to_wavefront(
                 // role at the target, not as separate operands), so both of a projection's
                 // weight operands bind it — the `moe_block` arm's own law.
                 let bank = &|_proj: ExpertProj| (w, w);
-                let idx = bx.experts(x, indices, scores, bank, experts);
+                let idx = bx.experts(tile, x, indices, scores, bank, experts)?;
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }

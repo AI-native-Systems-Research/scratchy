@@ -1204,14 +1204,6 @@ pub fn affine_embed_bits(method: &QuantMethod, embed_role: &str) -> Option<u32> 
     }
 }
 
-/// The expert storage a Dense/verbatim config's op-keyed MoE bridge takes (that config
-/// is never the runtime-selected specialization): MLX-affine 4-bit in groups of 64.
-pub const DENSE_CONFIG_EXPERT_CODES: scratchy_tensors::Codes =
-    match scratchy_tensors::Codes::affine(4, 64) {
-        Some(codes) => codes,
-        None => panic!("MLX-affine takes 4 bits in groups of 64"),
-    };
-
 /// The ops whose bundle weight is a routed-expert bank ([`moe_expert_codes`] resolves its
 /// storage).
 pub const EXPERT_BANK_OPS: [OpKind; 3] = [OpKind::Moe, OpKind::GemmaMoe, OpKind::GptOssMoe];

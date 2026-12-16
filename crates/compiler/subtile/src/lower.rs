@@ -146,73 +146,42 @@ pub(crate) mod test_schemes {
     };
 }
 
-/// Bits per packed weight element. Minted only for widths a kernel family exists for,
-/// so a checkpoint declaring an unsupported width is refused at lowering rather than
-/// unpacked with the wrong stride.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct QuantBits(u32);
-
-impl QuantBits {
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
-
-/// Elements of K sharing one scale/bias pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct GroupSize(u32);
-
-impl GroupSize {
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
-
-/// An MoE expert bundle's storage, AS THE CHECKPOINT DECLARES IT: its [`scratchy_tensors::Codes`]
-/// (format, group and code width — one of a storage format's own combinations).
+/// ⭐ HOW A [`SubOp::ExpertMatmul`]'S EXPERT BANK IS STORED: THE [`Scheme`] ITS STORAGE STATES —
+/// [`GemmWeight`]'s counterpart for a bank of `[inter, hidden]` gate and up projections and
+/// `[hidden, inter]` down projections.
 ///
-/// ⚠️ NOT a minted [`GemmWeight`]: nothing checks the group against the projection's `k` or the width
-/// against a kernel family. The expert kernels take the declared storage verbatim, as they always
-/// have; minting would refuse configs that bake today.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExpertQuant {
-    codes: scratchy_tensors::Codes,
+/// Minted only by [`ExpertWeight::mint`], which checks the scheme's shape law at every projection
+/// of the bank; nothing downstream re-checks it. It names no format: a target computes the schemes
+/// its expert kernel rows accept, and an op binds a scale operand exactly when the scheme states a
+/// scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExpertWeight {
+    scheme: Scheme,
 }
 
-impl ExpertQuant {
-    /// A bank stored as `codes`.
-    pub const fn of(codes: scratchy_tensors::Codes) -> Self {
-        Self { codes }
+impl ExpertWeight {
+    /// A dense bank, the checkpoint's own floats: tiles any shape.
+    pub const DENSE: Self = Self {
+        scheme: Scheme::DENSE,
+    };
+
+    /// A bank of `hidden`-wide experts with `inter`-wide bodies stored at `scheme`; `Err` where a
+    /// block of it does not tile a projection's axis.
+    pub fn mint(scheme: Scheme, hidden: u32, inter: u32) -> Result<Self, BlockLaw> {
+        scheme.tiles(inter, hidden)?;
+        scheme.tiles(hidden, inter)?;
+        Ok(Self { scheme })
     }
 
-    pub const fn codes(self) -> scratchy_tensors::Codes {
-        self.codes
+    /// The scheme its storage states.
+    pub const fn scheme(&self) -> &Scheme {
+        &self.scheme
     }
 
-    pub const fn group(self) -> GroupSize {
-        GroupSize(self.codes.group())
+    /// Whether its projections bind a scale operand: the scheme states one.
+    pub const fn scaled(&self) -> bool {
+        self.scheme.scale.is_some()
     }
-
-    pub const fn bits(self) -> QuantBits {
-        QuantBits(self.codes.bits())
-    }
-}
-
-/// How a [`SubOp::ExpertMatmul`]'s expert bank is stored — [`GemmWeight`]'s counterpart for an
-/// expert bundle, AS A TYPE, so a target matches it exhaustively and never reads a dense bank as
-/// a quantized one (or the reverse).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExpertWeight {
-    /// Dense bf16 experts, the checkpoint's own tensors. `inputs` = `[rows, routing, bundle]`:
-    /// no scale operand.
-    Dense,
-    /// MLX packed experts, as the checkpoint declares them: its [`ExpertQuant`] codes, MLX-affine
-    /// or MXFP4.
-    Affine(ExpertQuant),
-    /// compressed-tensors fp8-dynamic experts (an fp8 gemm's counterpart): each
-    /// expert's per-channel fp8 weight and its `weight_scale`. `inputs` = `[rows, routing, bundle,
-    /// scale]`, the scale bound as an affine bank's.
-    Fp8Dynamic,
 }
 
 /// An op as the front end states it: THE op vocabulary [`SubOp`] at its [`Arch`] stage, before

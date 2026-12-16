@@ -2583,7 +2583,7 @@ mod tests {
 
     #[test]
     fn a_norm_a_router_gathered_experts_and_a_shared_matvec_read_folds_into_each() {
-        use crate::lower::{ExpertQuant, ExpertWeight};
+        use crate::lower::ExpertWeight;
         use crate::subtile_ir::{
             ExpertBundle, ExpertProj, GatedAct, NumExperts, RouterBundle, TopK,
         };
@@ -2592,9 +2592,8 @@ mod tests {
         let k = TopK::new(NonZeroU32::new(2).expect("top 2"));
         let (router, bundle) = (RouterBundle::SharedFused, ExpertBundle::SharedFused);
         let matmul = |proj, m, inputs| {
-            let weight = ExpertWeight::Affine(ExpertQuant::of(
-                scratchy_tensors::Codes::affine(4, 64).unwrap(),
-            ));
+            let weight =
+                ExpertWeight::mint(crate::lower::test_schemes::affine(4, 64), 64, 64).unwrap();
             let n = 32;
             op(
                 SubOp::ExpertMatmul {
@@ -2663,7 +2662,7 @@ mod tests {
 
     #[test]
     fn a_routing_only_expert_commands_read_folds_into_each_of_them() {
-        use crate::lower::{ExpertQuant, ExpertWeight};
+        use crate::lower::ExpertWeight;
         use crate::subtile_ir::{
             ExpertBundle, ExpertProj, GatedAct, NumExperts, RouterBundle, SharedExpertBound, TopK,
         };
@@ -2675,9 +2674,8 @@ mod tests {
         let ops = |scores_read_again: bool, rows: u32, experts: u32, top_k: u32| {
             let (experts, k) = (NumExperts::new(nz(experts)), TopK::new(nz(top_k)));
             let matmul = |proj, n, inputs| {
-                let weight = ExpertWeight::Affine(ExpertQuant::of(
-                    scratchy_tensors::Codes::affine(4, 64).unwrap(),
-                ));
+                let weight =
+                    ExpertWeight::mint(crate::lower::test_schemes::affine(4, 64), 64, 64).unwrap();
                 let m = SubOp::ExpertMatmul {
                     proj,
                     n,
@@ -3061,13 +3059,12 @@ mod tests {
 
     #[test]
     fn expert_projections_fold_into_their_activation_and_combine_only_when_read_once() {
-        use crate::lower::{ExpertQuant, ExpertWeight};
+        use crate::lower::ExpertWeight;
         use crate::subtile_ir::{ExpertBundle, ExpertProj, GatedAct, SharedExpertBound, TopK};
         let matmul = |proj, n, inputs| {
             let k = TopK::new(std::num::NonZeroU32::new(2).expect("two experts"));
-            let weight = ExpertWeight::Affine(ExpertQuant::of(
-                scratchy_tensors::Codes::affine(4, 64).unwrap(),
-            ));
+            let weight =
+                ExpertWeight::mint(crate::lower::test_schemes::affine(4, 64), 64, 64).unwrap();
             let bundle = ExpertBundle::SwitchGlu;
             op(
                 SubOp::ExpertMatmul {
@@ -3135,14 +3132,12 @@ mod tests {
 
     #[test]
     fn an_ungated_experts_one_projection_folds_into_its_activation() {
-        use crate::lower::{ExpertQuant, ExpertWeight};
+        use crate::lower::ExpertWeight;
         use crate::subtile_ir::{ExpertBundle, ExpertProj, SharedExpertBound, TopK, UngatedAct};
         let k = TopK::new(std::num::NonZeroU32::new(2).expect("two experts"));
         let matmul = |proj, n, inputs| {
             let (weight, bundle) = (
-                ExpertWeight::Affine(ExpertQuant::of(
-                    scratchy_tensors::Codes::affine(4, 64).unwrap(),
-                )),
+                ExpertWeight::mint(crate::lower::test_schemes::affine(4, 64), 64, 64).unwrap(),
                 ExpertBundle::SharedFused,
             );
             op(
