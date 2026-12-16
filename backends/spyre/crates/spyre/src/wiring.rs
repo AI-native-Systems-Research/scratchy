@@ -50,27 +50,6 @@ pub use scratchy_triton_splice::{BlockSize, HeadDim, HeadGeometry, KvHeads, Quer
 /// of every [`Wiring::sin_srcs`] entry. The stagers read it; nothing at run time derives it.
 pub type BakedSinTable = SinTable<&'static [RotSign]>;
 
-/// The fp8 code tensor — the 1-byte payload staged verbatim.
-pub fn fp8_weight(l: &scratchy_layers::layers::Fp8AnyLinear) -> GpuTensor {
-    use scratchy_layers::layers::Fp8AnyLinear as F;
-    match l {
-        F::Std(x) => x.weight,
-        F::Block(x) => x.weight,
-    }
-}
-
-/// The fp8 per-channel scale — the sibling of [`fp8_weight`], bound at the
-/// `WeightScale` source of the same gemm.
-pub fn fp8_scale(l: &scratchy_layers::layers::Fp8AnyLinear) -> GpuTensor {
-    use scratchy_layers::layers::Fp8AnyLinear as F;
-    match l {
-        F::Std(x) => x.weight_scale,
-        // The block-scaled variant names it `weight_scale_inv` — it stores the
-        // RECIPROCAL, per the block-fp8 checkpoint convention.
-        F::Block(x) => x.weight_scale_inv,
-    }
-}
-
 // ── The MoE bundle tensors, one accessor per (bundle, tensor) ─────────────────
 //
 // A MoE bundle field holds SEVERAL tensors where every other weight kind holds one, so

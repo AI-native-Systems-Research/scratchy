@@ -1003,8 +1003,8 @@ pub enum SourceRef<'w> {
     /// Torch-style LayerNorm with bias (vision towers).
     LayerNorm(&'w scratchy_layers::LayerNorm),
     Linear(&'w scratchy_layers::Linear),
-    /// An MLX-affine packed linear.
-    AffineLinear(&'w scratchy_quantizations::AffineQuantLinear),
+    /// A quantized linear, held at its storage: its tensors by role.
+    Stored(&'w dyn scratchy_tensors::stored::Stored),
     /// A RoPE table's packed cos/sin cache (layer-independent).
     CosSin(scratchy_tensors::tensor::GpuTensor),
     /// gpt-oss attention sinks: the per-layer `[num_attention_heads]`
@@ -1032,12 +1032,13 @@ pub enum SourceRef<'w> {
 /// The `which` tensors of a `kind` family that are MLX-affine packed codes — what a kernel
 /// reads as written or offset-8 ([`crate::tape::kernel_constants::AffineCodes`]). The one
 /// statement of which tensors of a family carry codes: [`SourceRef::is_affine_codes`] routes
-/// every arm through it.
+/// every family's arm through it, a stored linear's codes being its storage's
+/// ([`scratchy_tensors::stored::Stored::packed_codes`]).
 pub fn codes_tensor(kind: &scratchy_subtile::handoff::WeightKind, which: WeightTensor) -> bool {
     use WeightTensor as T;
     use scratchy_subtile::handoff::WeightKind as K;
     match kind {
-        K::AffineLinear | K::AffineQuantEmbedding => which == T::Weight,
+        K::AffineQuantEmbedding => which == T::Weight,
         K::FusedMoe | K::SharedFusedMoe | K::GemmaSwitchGlu | K::GptOssMoe => matches!(
             which,
             T::MoeExpertGateW
@@ -1057,7 +1058,7 @@ impl SourceRef<'_> {
     pub fn is_affine_codes(self, which: WeightTensor) -> bool {
         use scratchy_subtile::handoff::WeightKind as K;
         match self {
-            Self::AffineLinear(_) => codes_tensor(&K::AffineLinear, which),
+            Self::Stored(s) => which == WeightTensor::Weight && s.packed_codes(),
             Self::AffineQuantEmbedding(_) => codes_tensor(&K::AffineQuantEmbedding, which),
             Self::FusedMoe(_) => codes_tensor(&K::FusedMoe, which),
             Self::SharedFusedMoe(_) => codes_tensor(&K::SharedFusedMoe, which),
@@ -1072,6 +1073,7 @@ impl SourceRef<'_> {
     pub fn tensor(self, which: WeightTensor) -> Option<scratchy_tensors::tensor::GpuTensor> {
         use WeightTensor as T;
         use scratchy_layers::layers_moe::{FusedMoELayer as F, SharedFusedMoELayer as Sh};
+        use scratchy_tensors::stored::Role;
         let routed = |r: &scratchy_layers::layers_moe::AffineFusedMoELayer| match which {
             T::MoeRouterGate => Some(r.router_gate),
             T::MoeExpertGateW => r.expert_gate_w,
@@ -1098,10 +1100,10 @@ impl SourceRef<'_> {
             (Self::Tensor(t), T::Weight) => Some(t),
             (Self::Linear(l), T::Weight) => Some(l.weight),
             (Self::Linear(l), T::Bias) => l.bias,
-            (Self::AffineLinear(l), T::Weight) => Some(l.weight),
-            (Self::AffineLinear(l), T::AffineScales) => Some(l.scales),
-            (Self::AffineLinear(l), T::AffineBiases) => Some(l.affine_biases),
-            (Self::AffineLinear(l), T::AffineLinearBias) => l.linear_bias,
+            (Self::Stored(s), T::Weight) => s.tensor(Role::Codes),
+            (Self::Stored(s), T::AffineScales) => s.tensor(Role::Scale),
+            (Self::Stored(s), T::AffineBiases) => s.tensor(Role::Offset),
+            (Self::Stored(s), T::AffineLinearBias) => s.tensor(Role::Bias),
             (Self::GatedDeltaNet(g), T::GdnConv1d) => Some(g.conv1d),
             (Self::GatedDeltaNet(g), T::GdnALog) => Some(g.a_log),
             (Self::GatedDeltaNet(g), T::GdnDtBias) => Some(g.dt_bias),
@@ -1164,32 +1166,26 @@ pub trait ModelSources {
 
 /// Which tensor inside a multi-tensor weight bundle this binding
 /// references. Most bundles have a single weight tensor (`Weight`);
-/// an MLX-affine `AffineQuantLinear` carries four (packed weight,
-/// per-group scales, per-group affine offsets, optional fp linear bias).
+/// a stored linear holds one per role its storage states (codes, scale,
+/// offset) and its own bias when it has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum WeightTensor {
     /// The bundle's primary weight (`RmsNorm.weight`,
-    /// `Linear.weight`, `AffineQuantLinear.weight`
-    /// — the U32 packed weights, in the affine case —
-    /// `Embedding.weight`).
+    /// `Linear.weight`, a stored linear's codes — packed words, in
+    /// the MLX-affine case — `Embedding.weight`).
     Weight,
     /// The bundle's bias, if present (`Linear.bias`,
     /// `LayerNorm.bias`). The worker treats absent bias as
     /// `LoweringError::MissingBias` if a binding asks for it.
     Bias,
-    /// Per-group scales on an MLX-affine linear
-    /// (`AffineQuantLinear.scales`, `[N, K / group_size]` F16).
-    /// Only valid against `AffineQuantLinear`.
+    /// A stored linear's scales, one per block (MLX-affine's per-group
+    /// `[N, K / group_size]`).
     AffineScales,
-    /// Per-group affine offsets on an MLX-affine linear
-    /// (`AffineQuantLinear.affine_biases`, `[N, K / group_size]` F16).
-    /// MLX terminology calls these "biases" — they are NOT the
-    /// linear-layer bias. Only valid against `AffineQuantLinear`.
+    /// A stored linear's offsets, one per block (MLX-affine's per-group
+    /// "biases" — NOT the linear-layer bias).
     AffineBiases,
-    /// Optional fp linear-layer bias on an MLX-affine linear
-    /// (`AffineQuantLinear.linear_bias`, `[N]` in activation dtype).
-    /// Worker reports `MissingBias` if the layer's `linear_bias` is
-    /// `None`. Only valid against `AffineQuantLinear`.
+    /// A stored linear's own fp bias (`[N]`, in activation dtype): its
+    /// `Bias` role, held where the weights manifest declares one.
     AffineLinearBias,
     // ── MoE bundle tensors ──────────────────────────────────────────
     //
@@ -1234,7 +1230,7 @@ pub enum WeightTensor {
     /// Shared-expert `gate_up` packed weight (`[2*shared_intermediate,
     /// hidden / 8]` U32) — present only when
     /// `shared_expert_intermediate_size > 0`. Lowering arm reads this
-    /// through `AffineQuantLinear` semantics: one AffineQmm
+    /// as a stored MLX-affine linear: one AffineQmm
     /// emits both halves stacked, then `SiluMul` splits.
     MoeSharedGateUpW,
     MoeSharedGateUpS,

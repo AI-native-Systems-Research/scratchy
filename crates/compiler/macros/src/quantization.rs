@@ -82,6 +82,8 @@ pub struct QuantizationConfig {
     pub modules_to_not_convert: Vec<String>,
     /// Whether the checkpoint quantizes its KV cache ([`KvCacheScheme`]).
     pub kv_cache_scheme: KvCacheScheme,
+    /// Every storage the scheme states (its default, overrides and modules), each once.
+    pub storages: Vec<Storage>,
 }
 
 /// ⭐ THE CHECKPOINT'S KV CACHE SCHEME — the scheme's `kv_cache`, compressed-tensors'
@@ -238,6 +240,42 @@ impl Number {
             Self::Float { signed, exp, man } => signed as u32 + exp as u32 + man as u32,
             Self::Uint(n) | Self::Int(n) => n as u32,
         }
+    }
+
+    /// The `DType` variant a tensor of this number is held as; `None` for one no dtype holds.
+    pub const fn dtype(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Uint(8)
+            | Self::Float {
+                signed: false,
+                exp: 8,
+                man: 0,
+            } => "U8",
+            Self::Uint(32) => "U32",
+            Self::Int(32) => "I32",
+            Self::Int(64) => "I64",
+            Self::Float {
+                signed: true,
+                exp: 4,
+                man: 3,
+            } => "Fp8E4m3",
+            Self::Float {
+                signed: true,
+                exp: 5,
+                man: 10,
+            } => "F16",
+            Self::Float {
+                signed: true,
+                exp: 8,
+                man: 7,
+            } => "BF16",
+            Self::Float {
+                signed: true,
+                exp: 8,
+                man: 23,
+            } => "F32",
+            _ => return None,
+        })
     }
 
     fn parse(text: &str) -> Option<Self> {
@@ -579,7 +617,7 @@ impl Storage {
     /// What the compiler's weight forms make of this storage: packed codes of a
     /// [`scratchy_tensors::codes`] row (matched by its scale's element and whether it has an
     /// offset, at the code width and the scale's group), or unpacked 8-bit float codes.
-    fn form(&self) -> Result<StorageFormat, ParseError> {
+    pub(crate) fn form(&self) -> Result<StorageFormat, ParseError> {
         let untaken = || ParseError::Untaken(self.name.clone());
         if self.codes.word != self.codes.elem {
             let scale = match self.scale.elem {
@@ -652,21 +690,31 @@ fn entries(
     obj: &serde_json::Map<String, serde_json::Value>,
     block: &'static str,
     default: &Storage,
-) -> Result<Vec<(String, scratchy_tensors::Codes)>, ParseError> {
+) -> Result<Vec<(String, Storage)>, ParseError> {
     let Some(map) = obj.get(block) else {
         return Ok(Vec::new());
     };
     let map = map.as_object().ok_or(ParseError::NotAnObject(block))?;
     let mut out = (map.iter())
-        .map(|(k, v)| {
-            Ok((
-                k.clone(),
-                Storage::of_entry(v, block, default)?.packed_codes()?,
-            ))
-        })
+        .map(|(k, v)| Ok((k.clone(), Storage::of_entry(v, block, default)?)))
         .collect::<Result<Vec<_>, ParseError>>()?;
     out.sort();
     Ok(out)
+}
+
+/// `entries`' storages' packed codes.
+fn packed(
+    entries: &[(String, Storage)],
+) -> Result<Vec<(String, scratchy_tensors::Codes)>, ParseError> {
+    (entries.iter())
+        .map(|(k, s)| Ok((k.clone(), s.packed_codes()?)))
+        .collect()
+}
+
+/// `stated`, each storage once.
+fn distinct(stated: impl IntoIterator<Item = Storage>) -> Vec<Storage> {
+    let set: std::collections::BTreeSet<Storage> = stated.into_iter().collect();
+    set.into_iter().collect()
 }
 
 impl QuantizationConfig {
@@ -699,8 +747,23 @@ impl QuantizationConfig {
                 reason: "not a bool",
             })?,
         };
-        let bits_overrides = entries(obj, "overrides", &default)?;
-        let per_module = entries(obj, "modules", &default)?;
+        let overrides = entries(obj, "overrides", &default)?;
+        let modules = entries(obj, "modules", &default)?;
+        let storages = distinct(
+            std::iter::once(default.clone())
+                .chain(overrides.iter().map(|(_, s)| s.clone()))
+                .chain(modules.iter().map(|(_, s)| s.clone())),
+        );
+        let (bits_overrides, per_module) = match default.form()? {
+            StorageFormat::Mlx(_) => (packed(&overrides)?, packed(&modules)?),
+            _ if overrides.is_empty() && modules.is_empty() => (Vec::new(), Vec::new()),
+            _ => {
+                return Err(ParseError::BadField {
+                    field: "scheme",
+                    reason: "a storage of unpacked codes takes no embedding, overrides or modules",
+                });
+            }
+        };
         let method = match default.form()? {
             StorageFormat::Mlx(codes) => QuantMethod::Mlx {
                 codes,
@@ -746,6 +809,7 @@ impl QuantizationConfig {
             method,
             modules_to_not_convert,
             kv_cache_scheme,
+            storages,
         }))
     }
 
@@ -758,7 +822,8 @@ impl QuantizationConfig {
         let Some(sidecar) = root.get("scheme").and_then(|s| s.get("sidecar")) else {
             return Ok(None);
         };
-        let codes = Storage::of_stated(sidecar, "sidecar")?.packed_codes()?;
+        let storage = Storage::of_stated(sidecar, "sidecar")?;
+        let codes = storage.packed_codes()?;
         Ok(Some(Self {
             method: QuantMethod::Mlx {
                 codes,
@@ -768,7 +833,14 @@ impl QuantizationConfig {
             },
             modules_to_not_convert: Vec::new(),
             kv_cache_scheme: KvCacheScheme::Absent,
+            storages: vec![storage],
         }))
+    }
+
+    /// The storage this scheme states whose weight form is `form`: within one scheme a form is
+    /// one storage's.
+    pub fn storage(&self, form: &StorageFormat) -> Option<&Storage> {
+        (self.storages.iter()).find(|s| matches!(s.form(), Ok(f) if &f == form))
     }
 }
 
@@ -1189,6 +1261,47 @@ pub fn ignore_regex_matches(pattern: &str, module: &str) -> bool {
         })
 }
 
+/// The scheme weight `id` is stored by: the model's own, or, for a weight its target lends the
+/// model, the target's.
+fn quantization_of<'m>(
+    program: &Program,
+    fuf: &Fuf,
+    id: WeightId,
+    model: &'m ModelParams,
+) -> Option<&'m QuantizationConfig> {
+    let lent = scratchy_forward_compiler::LentWeight::ALL
+        .into_iter()
+        .any(|w| crate::codegen::lent_weight_id(program, fuf, model, w) == Some(id));
+    match lent {
+        true => model.lent_quantization(),
+        false => model.quantization.as_ref(),
+    }
+}
+
+/// The storage weight `id` at `index` is held at: the one its scheme states whose weight form is
+/// [`storage_format_for_weight`]'s answer; `None` for a dense weight.
+pub fn storage_for_weight(
+    program: &Program,
+    fuf: &Fuf,
+    id: WeightId,
+    index: Option<UnrollIndex>,
+    model: &ModelParams,
+) -> Option<Storage> {
+    let form = storage_format_for_weight(program, fuf, id, index, model);
+    if form == StorageFormat::Dense {
+        return None;
+    }
+    let stored = quantization_of(program, fuf, id, model).and_then(|qc| qc.storage(&form));
+    let stored = stored.cloned();
+    Some(stored.unwrap_or_else(|| {
+        panic!(
+            "{}: weight `{}` is stored {form:?}, which no storage of its scheme is",
+            model.name,
+            program.weights.path(id).join(".")
+        )
+    }))
+}
+
 /// Resolve the storage format of a single weight from the model's
 /// scheme: excluded, tied-head, embedding and
 /// non-matmul weights stay `Dense`; the rest take the method's format.
@@ -1199,15 +1312,7 @@ pub fn storage_format_for_weight(
     index: Option<UnrollIndex>,
     model: &ModelParams,
 ) -> StorageFormat {
-    // A weight its target lends the model is stored as the target stores it.
-    let lent = scratchy_forward_compiler::LentWeight::ALL
-        .into_iter()
-        .any(|w| crate::codegen::lent_weight_id(program, fuf, model, w) == Some(id));
-    let quantization = match lent {
-        true => model.lent_quantization(),
-        false => model.quantization.as_ref(),
-    };
-    let Some(qc) = quantization else {
+    let Some(qc) = quantization_of(program, fuf, id, model) else {
         return StorageFormat::Dense;
     };
 
@@ -1238,9 +1343,8 @@ pub fn storage_format_for_weight(
     // + dequant, which means the
     // embed buffer triple stays quantized at runtime — the tied
     // lm_head must now also see Affine storage so the solver
-    // picks the affine qmm and the codegen
-    // `AffineTiedToEmbedding` arm emits an `AffineQuantLinear` sharing
-    // the embed's packed buffers.
+    // picks the affine qmm and the codegen's stored load
+    // (`StoredSource::Tied`) binds the embed's packed buffers.
     if is_tied_head(model, &dotted) {
         let tied_role = tied_table_role(program, &embed_role);
         if let QuantMethod::Mlx {

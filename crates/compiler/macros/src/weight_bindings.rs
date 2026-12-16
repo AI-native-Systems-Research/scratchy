@@ -344,19 +344,29 @@ fn kind_of(lowered: &LoweredDecode, op_idx: usize) -> Result<WeightKind, String>
     })
 }
 
-/// The struct FIELD type for a weight kind.
+/// The struct FIELD type of a weight of `kind` held in the field family `base`: a kind of one
+/// layer type is that type; a quantized linear's is the family's alias in `__stored`, the struct
+/// its storage generates.
 ///
 /// ⛔ `weight_kind_rust_type` yields the ACCESSOR type `&T` — a borrow of the
 /// stored field, which is what an accessor RETURNS. The field itself stores the
 /// owned `T`, so the borrow is stripped. Emitting the borrow verbatim is a
 /// `missing lifetime specifier` on every field.
-fn field_type(kind: &WeightKind) -> Result<proc_macro2::TokenStream, String> {
-    crate::codegen::weight_kind_rust_type(kind)
-        .to_string()
+fn field_type(kind: &WeightKind, base: &str) -> Result<proc_macro2::TokenStream, String> {
+    let Some(ty) = crate::codegen::weight_kind_rust_type(kind) else {
+        let alias = quote::format_ident!("{}", stored_alias(base));
+        return Ok(quote::quote!(__stored::#alias));
+    };
+    ty.to_string()
         .replace(' ', "")
         .trim_start_matches('&')
         .parse()
         .map_err(|e| format!("weight_bindings: accessor type does not re-parse: {e}"))
+}
+
+/// The alias in `__stored` of the struct the field family `base` is held as.
+pub fn stored_alias(base: &str) -> String {
+    scratchy_forward_compiler_frontend::typed_emit::marker(base)
 }
 
 /// The model's weight binding: the accessor set the `Weights` struct is built
@@ -416,8 +426,8 @@ pub fn from_tape(
             continue;
         }
         // `BiasAdd`'s own weight operand mints no field of its own — the bias
-        // rides on its upstream gemm's accessor (`AffineQuantLinear`/`Linear`
-        // both carry an optional bias loaded off the SAME prefix), matching
+        // rides on its upstream gemm's accessor (a stored linear's `bias` role, a
+        // `Linear`'s optional bias, loaded off the SAME prefix), matching
         // a target's own `BiasAdd` step lowering, which derives
         // base/kind from the upstream gemm and never reads this op's weight
         // input. Minting a second, independent accessor here for the same
@@ -448,7 +458,7 @@ pub fn from_tape(
                     ));
                 };
                 let name = fused_field_name(families, id, up_id, index);
-                let owned = field_type(&kind)?;
+                let owned = field_type(&kind, &name.to_string())?;
                 kind_of_field.insert(name.to_string(), kind.clone());
                 by_field
                     .entry(name.to_string())
@@ -461,7 +471,7 @@ pub fn from_tape(
                 continue;
             }
             let name = families.field_name(id, index);
-            let owned = field_type(&kind)?;
+            let owned = field_type(&kind, &families.base(id.0, index))?;
             kind_of_field.insert(name.to_string(), kind.clone());
             by_field
                 .entry(name.to_string())
@@ -493,7 +503,7 @@ pub fn from_tape(
             EmbedStorage::Dense => WeightKind::Embedding,
         };
         let name = families.field_name(id, None);
-        let owned = field_type(&kind)?;
+        let owned = field_type(&kind, &families.base(id.0, None))?;
         kind_of_field.insert(name.to_string(), kind.clone());
         by_field
             .entry(name.to_string())

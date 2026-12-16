@@ -16,7 +16,7 @@ pub mod model_facts;
 pub use scratchy_tensors::compiler_ids::RowsExtern;
 
 /// How a projection's learned bias is stored — which accessor reads it: a
-/// dense `Linear`'s `.bias`, or an MLX-affine `AffineQuantLinear`'s `linear_bias`.
+/// dense `Linear`'s `.bias`, or a stored (quantized) linear's `bias` role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BiasStorage {
     Dense,

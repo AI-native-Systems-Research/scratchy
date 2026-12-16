@@ -21,6 +21,7 @@ pub mod owned_tensor;
 pub mod positive;
 pub mod raw_mem;
 pub mod rotary_facts;
+pub mod stored;
 pub mod tensor;
 pub mod typed;
 pub mod weight_path;

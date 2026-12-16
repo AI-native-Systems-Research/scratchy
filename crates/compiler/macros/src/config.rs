@@ -1080,7 +1080,7 @@ fn load_dir_mode(
     // that dedup, N sizes × M presets quickly blow up release-build
     // LLVM work.
     // A target skips the quant variants it does not lower (`TargetEmitter::lowers_preset`, e.g.
-    // fp8-* on one) — their on-disk layouts route through `Fp8Linear` impls that its
+    // fp8-* on one) — their on-disk layouts load as stored fp8 linears that its
     // kernels have no claimants for, so its lowering would explode with
     // `UnclaimedTile` on the first quant tile. A preset being
     // skipped this way means it was never `quant_preset_active`
@@ -1088,7 +1088,7 @@ fn load_dir_mode(
     // above — dense only drops out for a preset that actually synthesizes.
     //
     // MLX-affine presets (`mlx-affine-b<bits>-g<gs>`) are the
-    // exception: their gemms load as packed `AffineQuantLinear`s that the
+    // exception: their gemms load as packed stored linears that the
     // target's affine kernels claim. The preset-filter inside the
     // overlay loop below keeps unclaimable presets out while still
     // synthesizing the affine variant.

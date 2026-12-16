@@ -42,8 +42,8 @@ pub struct WeightsManifest {
     /// Optional `__packed_concats__` top-level key — the reverse of `__packed_splits__`: a weight
     /// the DSL reads as ONE projection whose rows are several on-disk projections' rows, in the
     /// listed order (Splash's fused QKV: `self_attn.qkv_proj` ← q, k, v). Each part must itself
-    /// appear in `entries`. An MLX-affine one loads still packed
-    /// (`AffineQuantLinear::load_rows_concat`).
+    /// appear in `entries`. A quantized one loads still packed, each role's rows in order
+    /// (`scratchy_layers::stored::take_rows`).
     pub packed_concats: BTreeMap<String, Vec<String>>,
     /// Optional `__pad_to_mult8__` top-level key — list of weights to
     /// zero-pad on a specified axis to the next multiple of 8 at CPU

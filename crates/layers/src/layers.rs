@@ -48,42 +48,6 @@ impl Linear {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fp8Linear (FP8 E4M3 quantized)
-// ---------------------------------------------------------------------------
-
-/// FP8 (E4M3) quantized linear layer.
-///
-/// Weights stored as FP8 `[out_features, in_features]` with a per-tensor
-/// f32 weight scale on GPU. Activations are dynamically quantized to FP8
-/// per-token at runtime (or statically if `input_scale` is provided).
-///
-/// Forward: quantize(x) → FP8 GEMM → BF16 output.
-/// Matches Python vLLM's `Fp8LinearMethod`.
-pub struct Fp8Linear {
-    /// FP8 E4M3 weights `[out_features, in_features]`.
-    pub weight: GpuTensor,
-    /// Per-tensor weight scale: single f32 scalar on GPU.
-    pub weight_scale: GpuTensor,
-    /// Pre-calibrated input scale (static activation quantization).
-    /// If `None`, uses dynamic per-token quantization.
-    pub input_scale: Option<GpuTensor>,
-    /// Optional bias `[out_features]` in output dtype (BF16/F16).
-    pub bias: Option<GpuTensor>,
-    /// Output dtype (BF16 or F16) — determines GEMM output and bias dtype.
-    pub output_dtype: DType,
-}
-
-impl Fp8Linear {
-    pub fn out_features(&self) -> usize {
-        self.weight.dim(0)
-    }
-
-    pub fn in_features(&self) -> usize {
-        self.weight.dim(1)
-    }
-}
-
 /// A linear's declared shape is `[in, out]` (the DSL's `W2<K, N>`).
 impl scratchy_tensors::typed::Extents<2> for Linear {
     fn extents(&self) -> [usize; 2] {
@@ -151,82 +115,6 @@ impl scratchy_tensors::typed::Extents<1> for LayerNorm {
         match self.bias {
             Some(bias) if bias.numel() != width => [0],
             _ => [width],
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Fp8BlockLinear (FP8 E4M3 with per-block scales, e.g. DeepSeek-V3)
-// ---------------------------------------------------------------------------
-
-/// FP8 block-quantized linear layer with per-block weight scales.
-///
-/// Weights are stored as FP8 `[out_features, in_features]` with per-block
-/// scales `[ceil(N/block_n), ceil(K/block_k)]`.
-///
-/// Matches Python vLLM's `Fp8LinearMethod` with `weight_block_size`.
-pub struct Fp8BlockLinear {
-    /// FP8 E4M3 weights `[out_features, in_features]`.
-    pub weight: GpuTensor,
-    /// Per-block weight scale inverse: `[ceil(N/block_n), ceil(K/block_k)]` f32.
-    pub weight_scale_inv: GpuTensor,
-    /// Block quantization block size `[block_n, block_k]`.
-    pub block_size: [usize; 2],
-    /// Optional bias `[out_features]`.
-    pub bias: Option<GpuTensor>,
-    /// Output dtype (BF16 or F16).
-    pub output_dtype: DType,
-}
-
-impl Fp8BlockLinear {
-    pub fn out_features(&self) -> usize {
-        self.weight.dim(0)
-    }
-
-    pub fn in_features(&self) -> usize {
-        self.weight.dim(1)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Fp8AnyLinear (per-tensor / per-channel `Fp8Linear` ⨁ blockwise `Fp8BlockLinear`)
-// ---------------------------------------------------------------------------
-
-/// Storage-uniform wrapper around the two FP8 linear variants. Lets
-/// the codegen pick a single `weight_fn` Rust type for FP8 GEMM Impls
-/// — every claim of an FP8 Impl in a model's Weights struct holds an
-/// `Fp8AnyLinear`, regardless of whether that specific tile's
-/// scheme declared per-tensor / per-channel scales
-/// (`Std`) or per-block scales (`Block`).
-///
-/// `forward` matches both inner `forward`s' signature, so the
-/// per-arch interpreter arm calls `(weight_fn)(wm, layer).forward(..)`
-/// without caring which variant is inside.
-pub enum Fp8AnyLinear {
-    Std(Fp8Linear),
-    Block(Fp8BlockLinear),
-}
-
-/// An fp8 linear's declared shape is `[in, out]` (the DSL's `W2<K, N>`), whichever scale layout
-/// it holds: its handle is the dense rank-2 one, since it carries no MLX-affine codes.
-impl scratchy_tensors::typed::Extents<2> for Fp8AnyLinear {
-    fn extents(&self) -> [usize; 2] {
-        [self.in_features(), self.out_features()]
-    }
-}
-
-impl Fp8AnyLinear {
-    pub fn out_features(&self) -> usize {
-        match self {
-            Self::Std(l) => l.out_features(),
-            Self::Block(l) => l.out_features(),
-        }
-    }
-
-    pub fn in_features(&self) -> usize {
-        match self {
-            Self::Std(l) => l.in_features(),
-            Self::Block(l) => l.in_features(),
         }
     }
 }

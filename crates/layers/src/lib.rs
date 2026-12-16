@@ -13,6 +13,7 @@ pub mod layers_moe;
 pub mod load_time;
 pub mod loaders;
 pub mod rotary;
+pub mod stored;
 pub mod weights;
 
 // Neutral tensor-core *modules* re-exported so this crate can serve as the
@@ -26,7 +27,6 @@ pub use scratchy_tensors::{device_allocator, dtype, tensor};
 
 pub use kv_cache::KvCachePool;
 pub use layers::{
-    CohereLayerNorm, Embedding, Fp8AnyLinear, Fp8BlockLinear, Fp8Linear, GatedDeltaNetLayer,
-    LayerNorm, LayerNormBias, Linear, RmsNorm,
+    CohereLayerNorm, Embedding, GatedDeltaNetLayer, LayerNorm, LayerNormBias, Linear, RmsNorm,
 };
 pub use weights::{GpuWeights, TensorRefs, UploadSrc};
