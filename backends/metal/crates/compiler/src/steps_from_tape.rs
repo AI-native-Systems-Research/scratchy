@@ -35,15 +35,23 @@ use scratchy_target_metal::op_abi::{
     moe_write, rope_append_weight_site,
 };
 use scratchy_target_metal::steel_paged::SteelPagedHead;
+use scratchy_target_metal::tape::codes::{Codes, CodesFormat};
 use scratchy_target_metal::tape::lowered::{Fence, PlayLive, RuntimeGate};
 use scratchy_target_metal::tape::quantized::QmmN;
 use scratchy_target_metal::tape::step::{
-    self as st, AffineBits as Bits, AffineGroupSize as Gs, ArenaSlotIdx as Slot, HiddenSize as W,
-    IntermediateSize as Inter, LayerId, MetalStep, MoeRegion, MoeRows, MoeStep,
+    self as st, ArenaSlotIdx as Slot, HiddenSize as W, IntermediateSize as Inter, LayerId,
+    MetalStep, MoeRegion, MoeRows, MoeStep, PackedBits as Bits, PackedGroupSize as Gs,
     RowsPerToken as Rows, StepRow, UnaryAct as Act,
 };
 
 use crate::canonical::MetalStepFacts;
+
+/// The row of Metal's gemm kernels a weight runs on, at the facts its kernel is built at.
+#[derive(Clone, Copy)]
+enum GemmRow {
+    Dense,
+    Packed { group_size: Gs, bits: Bits },
+}
 
 /// Why a record could not be built, naming the source op when one is at fault.
 #[derive(Debug)]
@@ -55,12 +63,6 @@ pub struct StepRefusal {
 /// What about an op (or the canonical) metal's step records cannot express.
 #[derive(Debug)]
 pub enum Refused {
-    /// An MLX-affine weight of a width or group no affine kernel is instantiated for
-    /// (`ids::AffineBits`, `ids::AffineGroupSize`).
-    UninstantiatedAffine {
-        bits: u32,
-        group_size: u32,
-    },
     NoFirstNorm,
     NoTapeStep,
     NoColour,
@@ -83,7 +85,8 @@ pub enum Refused {
     UnwrittenSlot(u8),
     NoWeight,
     NotAWeight(usize),
-    Fp8Gemm,
+    /// A gemm weight stored at a scheme no row of Metal's gemm kernels computes.
+    NoGemmRow(scratchy_subtile::lower::Scheme),
     KvBias(String),
     KvBiasFromLayer {
         projection: LayerId,
@@ -118,9 +121,9 @@ pub enum Refused {
     UndeclaredSharedExpert {
         base: String,
     },
-    /// A dense (bf16) expert bank: metal's expert kernels are affine-only. The front end never
-    /// hands metal one (its call sites pass `DenseExperts::Refuse`); refused should one arrive.
-    DenseExperts,
+    /// An expert bank stored at a scheme no row of Metal's expert kernels computes. The front end
+    /// never hands metal one (its call sites state `EXPERT_KERNEL_ROWS`); refused should one arrive.
+    NoExpertRow(scratchy_subtile::lower::Scheme),
     /// Every step of the construct may drop its commands or not run, so its fence can land on
     /// none: no step of it runs always, and no two run under complementary guards.
     GroupNeverRuns(ExpansionId),
@@ -556,13 +559,6 @@ impl Recording<'_> {
         st::ActivationWidth::of_cols(self.graph.shape(self.graph.op_output[i]).cols.len())
     }
 
-    /// Op `i`'s MLX-affine group and width, as the kernels take them; refused when no kernel is
-    /// instantiated for either.
-    fn affine(&self, i: usize, group_size: u32, bits: u32) -> Result<(Gs, Bits), StepRefusal> {
-        (Gs::new(group_size).zip(Bits::new(bits)))
-            .ok_or_else(|| self.no(i, Refused::UninstantiatedAffine { bits, group_size }))
-    }
-
     fn no(&self, i: usize, why: Refused) -> StepRefusal {
         StepRefusal {
             op: Some((i, self.op(i).name())),
@@ -676,17 +672,35 @@ impl Recording<'_> {
         })
     }
 
+    /// The row of Metal's gemm kernels that computes matmul `i`'s `weight`: the dense row, or the
+    /// MLX-affine one at the weight's code width and group.
+    fn gemm_row(&self, i: usize, weight: GemmWeight) -> Result<GemmRow, StepRefusal> {
+        let scheme = *weight.scheme();
+        if scratchy_tensors::stored::Row::DENSE.accepts(&scheme) {
+            return Ok(GemmRow::Dense);
+        }
+        match CodesFormat::Affine.instantiate(&scheme) {
+            Some(codes) => Ok(GemmRow::Packed {
+                group_size: codes.group(),
+                bits: codes.bits(),
+            }),
+            None => Err(self.no(i, Refused::NoGemmRow(scheme))),
+        }
+    }
+
+    /// The codes expert bank `weight` of op `i` is stored at, as the first of Metal's packed-code
+    /// families whose row computes its scheme reads them.
+    fn expert_codes(&self, i: usize, weight: ExpertWeight) -> Result<Codes, StepRefusal> {
+        let scheme = *weight.scheme();
+        CodesFormat::first_of(&scheme).ok_or_else(|| self.no(i, Refused::NoExpertRow(scheme)))
+    }
+
     /// How per-head matmul `i`'s `weight` blocks are stored.
     fn head_weight(&self, i: usize, weight: GemmWeight) -> Result<st::HeadWeight, StepRefusal> {
-        match weight {
-            GemmWeight::Dense => Ok(st::HeadWeight::Dense),
-            GemmWeight::Affine { affine } => {
-                let (group_size, bits) =
-                    self.affine(i, affine.group().get(), affine.bits().get())?;
-                Ok(st::HeadWeight::Affine { group_size, bits })
-            }
-            GemmWeight::Fp8Dynamic => Err(self.no(i, Refused::Fp8Gemm)),
-        }
+        Ok(match self.gemm_row(i, weight)? {
+            GemmRow::Dense => st::HeadWeight::Dense,
+            GemmRow::Packed { group_size, bits } => st::HeadWeight::Packed { group_size, bits },
+        })
     }
 
     fn weight_of(&self, i: usize) -> Result<usize, StepRefusal> {
@@ -854,15 +868,13 @@ impl Recording<'_> {
                     bundle: b,
                     ..
                 } => {
-                    let ExpertWeight::Affine(q) = weight else {
-                        return Err(self.no(j, Refused::DenseExperts));
-                    };
+                    let bank = self.expert_codes(j, weight)?;
                     let width = Some(self.expert_matmul(j)?.step.width.bits());
                     match proj {
                         ExpertProj::Gate => gate = width,
                         ExpertProj::Up => {
                             (inter, bundle) = (Some(Inter(n)), Some(b));
-                            (codes, up) = (Some(q.codes()), width);
+                            (codes, up) = (Some(bank), width);
                         }
                         ExpertProj::Down => down = width,
                     }
@@ -1040,11 +1052,9 @@ impl Recording<'_> {
         else {
             return Err(self.no(j, Refused::FusionShape));
         };
-        let ExpertWeight::Affine(quant) = weight else {
-            return Err(self.no(j, Refused::DenseExperts));
-        };
+        let codes = self.expert_codes(j, weight)?;
         let ((rows, reads, norm), e) = (self.moe_rows(j, 0)?, self.source_arg(j, 2)?);
-        let (group_size, op_bits) = self.affine(j, quant.group().get(), quant.bits().get())?;
+        let (group_size, op_bits) = (codes.group(), codes.bits());
         let layer = self.layer(e);
         let at = |width| st::ExpertMatmul {
             rows,
@@ -1194,7 +1204,7 @@ impl Recording<'_> {
         // The embedding table's rows: a drafter reading its target's table writes its target's.
         let width = st::ActivationWidth::of_cols(self.l.input.sources[e].cols.len());
         let embed = match self.facts.embed_quant {
-            Some((gs, bits)) => MetalStep::AffineEmbed(zero, gs, bits, width),
+            Some((gs, bits)) => MetalStep::PackedEmbed(zero, gs, bits, width),
             None => MetalStep::Embed(zero, width),
         };
         let kind = WeightKind::Embedding;
@@ -1931,12 +1941,12 @@ impl Recording<'_> {
         let (gate_slot, up_slot) = (self.colour(gate)?, self.colour(up)?);
         match kernel {
             F::FusedGateUpSiluMul | F::FusedGateUpGeluMul
-                if matches!(self.matmul(gate, None)?.step, MetalStep::AffineQmm(_)) =>
+                if matches!(self.matmul(gate, None)?.step, MetalStep::PackedQmm(_)) =>
             {
                 // The gate matvec's command, writing the activation's rows; the up's weight after
                 // the gate's.
                 let (mut g, mut u) = (self.matmul(gate, None)?, self.matmul(up, None)?);
-                let (MetalStep::AffineQmm(mut mm), MetalStep::AffineQmm(um)) = (g.step, u.step)
+                let (MetalStep::PackedQmm(mut mm), MetalStep::PackedQmm(um)) = (g.step, u.step)
                 else {
                     return Err(self.no(i, Refused::FusionShape));
                 };
@@ -1952,7 +1962,7 @@ impl Recording<'_> {
                 };
                 g.sites.append(&mut u.sites);
                 Ok(em(
-                    MetalStep::AffineGatedQmv(mm, act),
+                    MetalStep::PackedGatedQmv(mm, act),
                     &[mm.input],
                     &[out],
                     g.sites,
@@ -2086,33 +2096,28 @@ impl Recording<'_> {
             }
         }
         reads.insert(0, input);
-        let plain = match weight {
-            GemmWeight::Dense if ends == st::QmvEnds::default() => {
+        let plain = match self.gemm_row(mm, weight)? {
+            GemmRow::Dense if ends == st::QmvEnds::default() => {
                 MetalStep::Gemm(input, out, layer, nd, kd)
             }
-            GemmWeight::Dense => return Err(self.no(mm, Refused::FusionShape)),
-            GemmWeight::Fp8Dynamic => return Err(self.no(mm, Refused::Fp8Gemm)),
-            GemmWeight::Affine { affine } => {
-                let (group_size, bits) =
-                    self.affine(mm, affine.group().get(), affine.bits().get())?;
-                MetalStep::AffineQmm(st::AffineMatmul {
-                    input,
-                    output: out,
-                    layer,
-                    n: nd,
-                    k: kd,
-                    group_size,
-                    bits,
-                    vector_limit: st::QmvBatchLimit(affine_qmm_vector_limit(k, n)),
-                    ends,
-                })
-            }
+            GemmRow::Dense => return Err(self.no(mm, Refused::FusionShape)),
+            GemmRow::Packed { group_size, bits } => MetalStep::PackedQmm(st::PackedMatmul {
+                input,
+                output: out,
+                layer,
+                n: nd,
+                k: kd,
+                group_size,
+                bits,
+                vector_limit: st::QmvBatchLimit(affine_qmm_vector_limit(k, n)),
+                ends,
+            }),
         };
         let Some(step) = step else {
             return Ok(em(plain, &reads, &[out], site));
         };
         let sampled = match plain {
-            MetalStep::AffineQmm(g) => st::SampledMatmul::Affine(g),
+            MetalStep::PackedQmm(g) => st::SampledMatmul::Packed(g),
             MetalStep::Gemm(input, out, layer, n, k) => {
                 st::SampledMatmul::Dense(input, out, layer, n, k)
             }

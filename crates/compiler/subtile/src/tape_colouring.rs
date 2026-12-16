@@ -768,7 +768,7 @@ mod tests {
     };
 
     fn gemm(n: u32, inputs: Vec<InputRef>) -> OpDesc {
-        let weight = GemmWeight::Dense;
+        let weight = GemmWeight::DENSE;
         OpDesc::literal(SubOp::MatmulTile { n, weight }, 1, inputs)
     }
 
@@ -1113,7 +1113,7 @@ mod tests {
             OpDesc::literal(
                 SubOp::MatmulTile {
                     n: 2 * half,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 m,
                 vec![Ext(0), Ext(1)],
@@ -1168,7 +1168,7 @@ mod tests {
     /// projection, the weighted sum, then a projection of it. `x` is read by the router and the
     /// sort only — off-arena steps both.
     fn moe_block(tail: bool) -> (Vec<(u32, u32)>, Vec<OpDesc>) {
-        use crate::lower::{ExpertQuant, ExpertWeight};
+        use crate::lower::ExpertWeight;
         use crate::subtile_ir::{
             ExpertBundle, ExpertProj, NumExperts, RouterBundle, SharedExpertBound, TopK,
         };
@@ -1178,9 +1178,8 @@ mod tests {
             TopK::new(nz(2)),
             ExpertBundle::Fused,
         );
-        let weight = ExpertWeight::Affine(ExpertQuant::of(
-            scratchy_tensors::Codes::affine(4, 64).unwrap(),
-        ));
+        let weight =
+            ExpertWeight::mint(crate::lower::test_schemes::uint_grouped(4, 64), 64, 64).unwrap();
         let proj = ExpertProj::Gate;
         let router = RouterBundle::Fused;
         let (sort, combine) = (

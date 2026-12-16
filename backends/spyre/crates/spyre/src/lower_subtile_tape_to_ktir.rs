@@ -140,7 +140,7 @@ pub(crate) fn scalar_mul_weight_folds<F: RopeForm>(
 ) -> Vec<(SubtileId, u32, f32)> {
     let _pc = crate::pc::Pc::start("foldscan");
     crate::pc::count("foldscan", ir.nodes.len() as u64);
-    let fp8_payloads = ir.fp8_weight_payloads();
+    let fp8_payloads = ir.quantized_payloads();
     let mut folds = Vec::new();
     for node in &ir.nodes {
         let SubOp::ScalarMul { scale } = &node.op else {
@@ -169,7 +169,7 @@ pub(crate) fn scalar_mul_weight_folds<F: RopeForm>(
         // a REQUANTIZE (the product has to re-encode into fp8's own exponent range), not the
         // exact algebra this fold is. The `ws` dequant row is the fp8 fold's target precisely
         // because it sits OUTSIDE the quantized payload. The fp8-weight test is the graph's own
-        // (`SubtileIR::fp8_weight_payloads`, the set the placement sizes by), so a matmul whose
+        // (`SubtileIR::quantized_payloads`, the set the placement sizes by), so a matmul whose
         // last input is a quantized payload is refused at RECOGNITION — a build-time fact, not a
         // load-time dtype check.
         if fp8_payloads.contains(&target.tensor) {
@@ -285,7 +285,7 @@ pub(crate) fn attn_scale_weight_folds<F: RopeForm>(
         }
         Some(target.tensor)
     }
-    let fp8_payloads = ir.fp8_weight_payloads();
+    let fp8_payloads = ir.quantized_payloads();
     let shared = |tid: TensorId, skip: SubtileId| {
         ir.nodes
             .iter()
@@ -3754,12 +3754,12 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // copies → a RetileDescriptor built SOLELY from the DeviceTileLayout witness (the
     // SAME source per_core_addr uses for the stride), so the shim's host re-tile and the
     // on-card per-core address cannot diverge. KERNEL layout = [in,out] sticked on out.
-    // fp8 W8A8 weights (the graph's fp8 payloads, `SubtileIR::fp8_weight_payloads`) stage 1-byte /
+    // fp8 W8A8 weights (the graph's fp8 payloads, `SubtileIR::quantized_payloads`) stage 1-byte /
     // 128-elem stick (SEN143_FP8); dense weights stay fp16 2-byte / 64-stick. The shim reads
     // `word_length` from this descriptor to size the H2D re-tile, so an fp8 weight MUST carry the
     // fp8 descriptor or it is staged as 2-byte.
     let fp8_weight_tids: std::collections::HashSet<u32> = ir
-        .fp8_weight_payloads()
+        .quantized_payloads()
         .into_iter()
         .map(|t| t.index() as u32)
         .collect();
@@ -4247,6 +4247,14 @@ mod scalar_mul_weight_fold_tests {
     use scratchy_subtile::lower::GemmWeight;
     use scratchy_subtile::subtile_ir::{Region, TensorId, TensorRegion, TensorShape};
 
+    /// An `n` by `k` weight at the scheme Spyre's fp8 gemm row computes.
+    pub(super) fn fp8_weight(n: u32, k: u32) -> GemmWeight {
+        let scheme = scratchy_triton_splice::E4M3_PER_CHANNEL_ROW
+            .only()
+            .expect("one scheme");
+        GemmWeight::mint(scheme, n, k).expect("a per-row scale tiles any weight")
+    }
+
     /// granite's residual shape and its refusals, as one fixture with switches: t0 = x
     /// (activation source), t1 = W (weight source), t2 = the matmul's whole output, t3 = the
     /// ScalarMul's output, t4 = W2 (the consumer's OWN weight), t5 = the consumer's output,
@@ -4281,7 +4289,7 @@ mod scalar_mul_weight_fold_tests {
                 id: SubtileId::from_index(0),
                 op: SubOp::MatmulTile {
                     n: 16,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 inputs: vec![whole(0), whole(1)],
                 output: whole(2),
@@ -4309,7 +4317,7 @@ mod scalar_mul_weight_fold_tests {
             id: SubtileId::from_index(2),
             op: SubOp::MatmulTile {
                 n: 4,
-                weight: GemmWeight::Dense,
+                weight: GemmWeight::DENSE,
             },
             inputs: vec![whole(3), whole(4)],
             output: whole(5),
@@ -4320,7 +4328,7 @@ mod scalar_mul_weight_fold_tests {
                 id: SubtileId::from_index(3),
                 op: SubOp::MatmulTile {
                     n: 16,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 inputs: vec![whole(0), whole(1)],
                 output: whole(6),
@@ -4437,7 +4445,7 @@ mod scalar_mul_weight_fold_tests {
                 id: SubtileId::from_index(0),
                 op: SubOp::MatmulTile {
                     n: 16,
-                    weight: GemmWeight::Fp8Dynamic,
+                    weight: fp8_weight(16, 8),
                 },
                 inputs: vec![whole(0), whole(1), whole(2)],
                 output: whole(3),
@@ -4452,7 +4460,7 @@ mod scalar_mul_weight_fold_tests {
                 id: SubtileId::from_index(2),
                 op: SubOp::MatmulTile {
                     n: 4,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 inputs: vec![whole(4), whole(5)],
                 output: whole(6),
@@ -4545,7 +4553,7 @@ mod attn_scale_weight_fold_tests {
             OpDesc::literal(
                 SubOp::MatmulTile {
                     n: 16,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -4560,7 +4568,7 @@ mod attn_scale_weight_fold_tests {
             OpDesc::literal(
                 SubOp::MatmulTile {
                     n: 8,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Ext(0), InputRef::Ext(2)],
@@ -4606,7 +4614,7 @@ mod attn_scale_weight_fold_tests {
             ops.push(OpDesc::literal(
                 SubOp::MatmulTile {
                     n: 16,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -4618,7 +4626,7 @@ mod attn_scale_weight_fold_tests {
             ops.push(OpDesc::literal(
                 SubOp::MatmulTile {
                     n: 4,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Op(0), InputRef::Ext(8)],
@@ -4629,7 +4637,7 @@ mod attn_scale_weight_fold_tests {
             ops.push(OpDesc::literal(
                 SubOp::MatmulTile {
                     n: 4,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Op(1), InputRef::Ext(8)],
@@ -4697,7 +4705,7 @@ mod attn_scale_weight_fold_tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: 16,
-                        weight: GemmWeight::Fp8Dynamic,
+                        weight: super::scalar_mul_weight_fold_tests::fp8_weight(16, 8),
                     },
                     1,
                     vec![InputRef::Ext(0), InputRef::Ext(1), InputRef::Ext(2)],
@@ -4710,7 +4718,7 @@ mod attn_scale_weight_fold_tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: 8,
-                        weight: GemmWeight::Fp8Dynamic,
+                        weight: super::scalar_mul_weight_fold_tests::fp8_weight(8, 8),
                     },
                     1,
                     vec![InputRef::Ext(0), InputRef::Ext(3), InputRef::Ext(4)],

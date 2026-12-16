@@ -59,10 +59,8 @@ pub struct ModelParams {
     /// [`derive_layer_sets`]. Empty for configs without a per-layer
     /// block schedule.
     pub layer_sets: BTreeMap<String, LayerSet>,
-    /// Parsed `scheme` block, if present in the
-    /// JSON. `None` for plain dense models. Consumers resolve
-    /// per-weight storage format via
-    /// [`crate::quantization::storage_format_for_weight`].
+    /// Parsed `scheme` block, if present in the JSON. `None` for plain dense models. Consumers
+    /// resolve a weight's storage via [`crate::quantization::storage_for_weight`].
     pub quantization: Option<QuantizationConfig>,
     /// The quantization of the model that lends this one its embedding and lm_head, where the two
     /// store their weights apart: an in-checkpoint head shipped in a sidecar of its own codes
@@ -451,16 +449,14 @@ pub enum ConfigError {
         path: PathBuf,
         limit: serde_json::Value,
     },
-    /// A config's quant spec carries per-module (mixed-bit, OptiQ/DWQ) affine
-    /// overrides that this target cannot lower (a target that does reads the
-    /// per-tensor widths back: `unpack_moe_expert_bits` /
-    /// `affine_gather_qmv_symbol`). Raised at the ONE place the quant spec is
-    /// decided — `parse_quantization` — naming the config and WHICH tensors
-    /// are mixed-bit. The build refuses; it never silently emits nothing and
-    /// lets a later "no models selected" panic stand in for the fact.
-    MixedBitAffine {
+    /// A config's quant spec states its modules' storages apart (a per-module map: OptiQ/DWQ),
+    /// which this target does not lower (a target that does reads each module's storage back:
+    /// `unpack_moe_expert_bits` / `affine_gather_qmv_symbol`). Raised where the quant spec is
+    /// decided, naming the config and the modules its map states. The build refuses; it never
+    /// silently emits nothing and lets a later "no models selected" panic stand in for the fact.
+    ModuleStorages {
         stem: String,
-        tensors: Vec<String>,
+        modules: Vec<String>,
     },
     /// A model config under `configs/<arch>/` carrying a quantization (`scheme`, or a checkpoint's
     /// `quantization` / `quantization_config`): model and quant are orthogonal, so a model config states the
@@ -515,12 +511,11 @@ impl std::fmt::Display for ConfigError {
                  `<stem>-<preset>.overrides.json`",
                 path.display()
             ),
-            Self::MixedBitAffine { stem, tensors } => write!(
+            Self::ModuleStorages { stem, modules } => write!(
                 f,
-                "{stem}: ships a mixed-bit (OptiQ) affine quantization — per-tensor width \
-                 overrides this target does not lower, so it cannot compile it. Mixed-bit \
-                 tensors: {}",
-                tensors.join(", ")
+                "{stem}: its quantization states its modules' storages apart (a per-module \
+                 map), which this target does not lower, so it cannot compile it. Modules: {}",
+                modules.join(", ")
             ),
             Self::Geometry { path, reason } => {
                 write!(f, "text geometry of {}: {reason}", path.display())
@@ -622,7 +617,7 @@ pub struct Scope {
     mtp_heads: bool,
     /// The quant presets the enabled `quant/<preset>` features named, as the
     /// build computed them. `None` = unset = legacy behaviour (every
-    /// backend-applicable preset; see `quant_preset_active`).
+    /// backend-applicable preset; see `read_presets`).
     quants: Option<std::collections::HashSet<String>>,
 }
 
@@ -946,39 +941,6 @@ fn load_dir_mode(
         Ok(facts)
     };
 
-    // Quant scoping. The scope's `quants` restricts the synthesized
-    // `<base>-<preset>` variants to those presets (dense bases always emit).
-    // The build states them as a value — the union of the enabled
-    // `quant/<preset>` features (scratchy-quantizations, via its own `cfg!`),
-    // handed to the scope by the build script; a test states `None`.
-    // `None` = legacy behaviour (every backend-applicable preset emits);
-    // `Some` (even an empty set) = emit only the listed presets, i.e.
-    // dense-only by default.
-    let enabled_quants = &scope.quants;
-    // Whether `preset_name` both survived Cargo-feature quant scoping AND is
-    // one this backend can actually claim. Shared by the dense-suppression
-    // pre-check (below, before the base loop) and the overlay-synthesis
-    // loop (further down) so the two can never drift apart — a preset that
-    // wouldn't actually synthesize must never suppress the dense fallback,
-    // or a model ends up with ZERO compiled variants.
-    //
-    // Quant feature scoping: when the scope's `quants` is `Some` (the build
-    // computed the union of the enabled `quant/<preset>` features from
-    // scratchy-quantizations), only listed presets are active. `None` ⇒
-    // legacy all-presets behaviour.
-    //
-    // And a preset is active only where the target lowers it
-    // (`TargetEmitter::lowers_preset`): one it has no kernels for is no
-    // variant of any model.
-    let quant_preset_active = |preset_name: &str| -> bool {
-        if let Some(q) = &enabled_quants
-            && !q.contains(preset_name)
-        {
-            return false;
-        }
-        target.lowers_preset(preset_name)
-    };
-
     // An in-checkpoint head's configs are the selected configs of its target arches that carry it.
     let mut in_checkpoint: Vec<PathBuf> = Vec::new();
     for target_arch in spec.checkpoint_of.iter().filter(|_| mtp_heads) {
@@ -1007,8 +969,8 @@ fn load_dir_mode(
     // law the overlay loop's fan-out takes too, so a base gets exactly the
     // variants the presets applying to it make, or its dense one.
     let declared = declared_presets(&dir.join("quantizations.json"))?;
-    let quantized =
-        |stem: &str| (declared.iter()).any(|p| p.applies_to(stem) && quant_preset_active(&p.name));
+    let Presets { active, unlowered } = read_presets(dir, &declared, scope, target)?;
+    let quantized = |stem: &str| (active.iter()).any(|a| a.preset.applies_to(stem));
 
     let mut out: Vec<ModelParams> = Vec::new();
     // Remember each base's raw JSON so we can deep-merge overlays
@@ -1054,6 +1016,12 @@ fn load_dir_mode(
         // rebuilds on override edits.
         let mut tracked: Vec<PathBuf> = Vec::new();
         apply_overrides_file(dir, &stem, &mut json, &mut tracked)?;
+        // A selected preset the target does not lower is why this base stays dense: its storages
+        // decided that, so an edit to it rebuilds the base.
+        let unlowered_here = unlowered
+            .iter()
+            .filter(|(preset, _)| preset.applies_to(&stem));
+        tracked.extend(unlowered_here.map(|(_, path)| path.clone()));
         // `quantized` gates the dense emission: a selected quant preset
         // replaces dense, it doesn't add to it. The base still needs to stay in
         // `base_raw` below so a quant variant can be synthesized from it.
@@ -1079,101 +1047,53 @@ fn load_dir_mode(
     // identical Impl-set signatures share one emitted body. Without
     // that dedup, N sizes × M presets quickly blow up release-build
     // LLVM work.
-    // A target skips the quant variants it does not lower (`TargetEmitter::lowers_preset`, e.g.
-    // fp8-* on one) — their on-disk layouts load as stored fp8 linears that its
-    // kernels have no claimants for, so its lowering would explode with
-    // `UnclaimedTile` on the first quant tile. A preset being
-    // skipped this way means it was never `quant_preset_active`
-    // in the first place, so it also never suppressed the dense base
-    // above — dense only drops out for a preset that actually synthesizes.
-    //
-    // MLX-affine presets (`mlx-affine-b<bits>-g<gs>`) are the
-    // exception: their gemms load as packed stored linears that the
-    // target's affine kernels claim. The preset-filter inside the
-    // overlay loop below keeps unclaimable presets out while still
-    // synthesizing the affine variant.
-    if !declared.is_empty() {
-        // Presets live in the shared `quantization` crate.
-        // Walk up from `dir` (which is `<crate>/configs/`) to find
-        // the workspace root (first ancestor with a `Cargo.toml`
-        // containing `[workspace]`), then descend to
-        // `crates/models/quantization/presets/`.
-        let preset_root = {
-            let mut cur: Option<&Path> = Some(dir);
-            let mut found: Option<PathBuf> = None;
-            while let Some(d) = cur {
-                let cargo_toml = d.join("Cargo.toml");
-                if cargo_toml.exists()
-                    && let Ok(s) = fs::read_to_string(&cargo_toml)
-                    && s.contains("[workspace]")
-                {
-                    found = Some(
-                        d.join("crates")
-                            .join("models")
-                            .join("quantization")
-                            .join("presets"),
-                    );
-                    break;
-                }
-                cur = d.parent();
-            }
-            found.ok_or_else(|| ConfigError::NotADirectory(dir.to_path_buf()))?
-        };
-
-        for preset in &declared {
-            // Quant feature scoping (the scope's `quants`) + the target's lowering (`TargetEmitter::lowers_preset`
-            // — see
-            // `quant_preset_active`'s definition above for the full
-            // reasoning, shared with the dense-suppression pre-check so the
-            // two can't drift apart).
-            let preset_name = &preset.name;
-            if !quant_preset_active(preset_name) {
+    for ActivePreset {
+        preset,
+        path: preset_path,
+        json: preset_json,
+    } in &active
+    {
+        let preset_name = &preset.name;
+        for (base_path, base_stem, base_json) in &base_raw {
+            if !preset.applies_to(base_stem) {
                 continue;
             }
-            let preset_path = preset_root.join(format!("{preset_name}.json"));
-            let (_, preset_json) = read_json_file(&preset_path)?;
-
-            for (base_path, base_stem, base_json) in &base_raw {
-                if !preset.applies_to(base_stem) {
-                    continue;
-                }
-                let variant_stem = format!("{base_stem}-{preset_name}");
-                let mut extra_tracked = vec![preset_path.clone()];
-                let base_dir = base_path
-                    .parent()
-                    .ok_or_else(|| ConfigError::NotADirectory(base_path.clone()))?;
-                let merged = merge_variant_config(
-                    dir,
-                    base_dir,
-                    base_json,
-                    &variant_stem,
-                    &preset_json,
-                    &mut extra_tracked,
-                )?;
-                // An in-checkpoint head compiles on the variants of its target that carry it,
-                // as on its target's configs: a per-module map naming none of its modules states
-                // no codes for them.
-                if base_dir != dir && !carries_head(spec, &merged) {
-                    continue;
-                }
-
-                tracing::info!("[COMPILING] variant {}", variant_stem);
-                let variant = model_params_from_json_mode(
-                    &merged,
-                    &variant_stem,
-                    base_path,
-                    extra_tracked,
-                    mode,
-                    spec,
-                )?;
-                out.push(variant);
-                total_models_emitted_counter().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let variant_stem = format!("{base_stem}-{preset_name}");
+            let mut extra_tracked = vec![preset_path.clone()];
+            let base_dir = base_path
+                .parent()
+                .ok_or_else(|| ConfigError::NotADirectory(base_path.clone()))?;
+            let merged = merge_variant_config(
+                dir,
+                base_dir,
+                base_json,
+                &variant_stem,
+                preset_json,
+                &mut extra_tracked,
+            )?;
+            // An in-checkpoint head compiles on the variants of its target that carry it,
+            // as on its target's configs: a per-module map naming none of its modules states
+            // no codes for them.
+            if base_dir != dir && !carries_head(spec, &merged) {
+                continue;
             }
+
+            tracing::info!("[COMPILING] variant {}", variant_stem);
+            let variant = model_params_from_json_mode(
+                &merged,
+                &variant_stem,
+                base_path,
+                extra_tracked,
+                mode,
+                spec,
+            )?;
+            out.push(variant);
+            total_models_emitted_counter().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     for m in &out {
-        refuse_unlowered_mixed_bits(m, target)?;
+        refuse_unlowered_module_storages(m, target)?;
     }
 
     // Keep the final list sorted by stem so emitted
@@ -1250,13 +1170,10 @@ fn head_codes_stated(head: &crate::arch_spec::DeclaredArchSpec, json: &serde_jso
     let Ok(Some(q)) = crate::quantization::QuantizationConfig::parse(json) else {
         return true;
     };
-    let crate::quantization::QuantMethod::Mlx { per_module, .. } = &q.method else {
-        return true;
-    };
-    per_module.is_empty()
+    q.modules.is_empty()
         || (head.checkpoint_prefix.as_deref()).is_some_and(|prefix| {
             let under = crate::codegen::under_root(prefix, "");
-            (per_module.iter()).any(|(k, _)| k.starts_with(&under))
+            (q.modules.iter()).any(|(k, _)| k.starts_with(&under))
         })
 }
 
@@ -1378,11 +1295,11 @@ pub fn load_file_declared(config_path: &Path) -> Result<ModelParams, ConfigError
 }
 
 /// The load-OR-refuse law, stated once for tests: a config either loads, or —
-/// under a backend that cannot lower its mixed-bit (OptiQ) affine
-/// quantization — the loader refuses NAMING the config and its mixed-bit
-/// tensors. A well-formed refusal is asserted here and returned as `None`
-/// (the caller skips the config); any other error still fails the test
-/// loudly. Under a backend that lowers mixed-bit affine this never refuses.
+/// under a backend that cannot lower its per-module storage map (OptiQ) —
+/// the loader refuses NAMING the config and the modules its map states. A
+/// well-formed refusal is asserted here and returned as `None` (the caller
+/// skips the config); any other error still fails the test loudly. Under a
+/// backend that lowers a per-module map this never refuses.
 #[cfg(any(test, feature = "test-support"))]
 pub fn assert_load_or_refuse_by_name(
     stem: &str,
@@ -1390,14 +1307,14 @@ pub fn assert_load_or_refuse_by_name(
 ) -> Option<ModelParams> {
     match result {
         Ok(model) => Some(model),
-        Err(ConfigError::MixedBitAffine {
+        Err(ConfigError::ModuleStorages {
             stem: refused,
-            tensors,
+            modules,
         }) => {
             assert_eq!(refused, stem, "the refusal names its config");
             assert!(
-                !tensors.is_empty(),
-                "{stem}: the refusal names its mixed-bit tensors"
+                !modules.is_empty(),
+                "{stem}: the refusal names its map's modules"
             );
             None
         }
@@ -1477,6 +1394,83 @@ pub fn load_head_file_with_preset(
     )?;
     let spec = load_arch_json(head_arch_dir)?;
     model_params_from_json(&merged, &variant_stem, target_config_path, tracked, &spec)
+}
+
+/// The presets directory of the shared `quantization` crate: under the first ancestor of `dir`
+/// (`<crate>/configs/`) whose `Cargo.toml` is a workspace's, `crates/models/quantization/presets`.
+fn preset_root(dir: &Path) -> Result<PathBuf, ConfigError> {
+    let mut cur: Option<&Path> = Some(dir);
+    while let Some(d) = cur {
+        let cargo_toml = d.join("Cargo.toml");
+        if cargo_toml.exists()
+            && let Ok(s) = fs::read_to_string(&cargo_toml)
+            && s.contains("[workspace]")
+        {
+            return Ok(d.join("crates/models/quantization/presets"));
+        }
+        cur = d.parent();
+    }
+    Err(ConfigError::NotADirectory(dir.to_path_buf()))
+}
+
+/// A declared preset a build compiles, with the fragment its variants merge.
+struct ActivePreset<'a> {
+    preset: &'a DeclaredPreset,
+    path: PathBuf,
+    json: serde_json::Value,
+}
+
+/// The declared presets the scope selects (its `quants`, the enabled `quant/<preset>` features;
+/// `None` selects every one), each read once and split by whether the target lowers its storages
+/// ([`crate::target::TargetEmitter::lowers_preset`]).
+struct Presets<'a> {
+    /// The presets the build compiles: the dense suppression and the overlay fan-out read this
+    /// one list.
+    active: Vec<ActivePreset<'a>>,
+    /// The presets the target does not lower, with their fragments' paths: no variant of any
+    /// model, so they never suppress a base's dense variant, which tracks them.
+    unlowered: Vec<(&'a DeclaredPreset, PathBuf)>,
+}
+
+fn read_presets<'a>(
+    dir: &Path,
+    declared: &'a [DeclaredPreset],
+    scope: &Scope,
+    target: &dyn crate::target::TargetEmitter,
+) -> Result<Presets<'a>, ConfigError> {
+    let selected = |name: &str| (scope.quants.as_ref()).is_none_or(|q| q.contains(name));
+    let mut presets = Presets {
+        active: Vec::new(),
+        unlowered: Vec::new(),
+    };
+    for preset in declared.iter().filter(|p| selected(&p.name)) {
+        let path = preset_root(dir)?.join(format!("{}.json", preset.name));
+        let (_, json) = read_json_file(&path)?;
+        if target.lowers_preset(&preset_storages(&json, &path)?) {
+            presets.active.push(ActivePreset { preset, path, json });
+        } else {
+            presets.unlowered.push((preset, path));
+        }
+    }
+    Ok(presets)
+}
+
+/// Every storage a preset's fragment states: its scheme's default, overrides and per-module
+/// entries, and its sidecar's.
+fn preset_storages(
+    json: &serde_json::Value,
+    path: &Path,
+) -> Result<Vec<crate::quantization::Storage>, ConfigError> {
+    let at = |source| ConfigError::Quantization {
+        path: path.to_path_buf(),
+        source,
+    };
+    let scheme = crate::quantization::QuantizationConfig::parse(json).map_err(at)?;
+    let sidecar = crate::quantization::QuantizationConfig::parse_sidecar(json).map_err(at)?;
+    Ok((scheme.iter().chain(&sidecar))
+        .flat_map(crate::quantization::QuantizationConfig::storages)
+        .cloned()
+        .collect())
 }
 
 /// Read + parse a JSON file, returning the raw string (for
@@ -1734,21 +1728,20 @@ fn parse_quantizations(
     }
 }
 
-/// A target that cannot lower a mixed-bit affine quantization refuses the model, by name, listing
-/// its tensors. Mixed-bit-ness is the quant spec's own fact (a per-module OptiQ/DWQ override map),
+/// A target that cannot lower a per-module storage map refuses the model, by name, listing the
+/// modules its map states. The map is the quant spec's own fact (an OptiQ/DWQ `modules` block),
 /// read here off the parsed spec — no second re-derivation from the raw JSON.
-fn refuse_unlowered_mixed_bits(
+fn refuse_unlowered_module_storages(
     model: &ModelParams,
     target: &dyn crate::target::TargetEmitter,
 ) -> Result<(), ConfigError> {
     if let Some(cfg) = &model.quantization
-        && let crate::quantization::QuantMethod::Mlx { per_module, .. } = &cfg.method
-        && !per_module.is_empty()
-        && !target.lowers_mixed_bit_affine()
+        && !cfg.modules.is_empty()
+        && !target.lowers_module_storages()
     {
-        return Err(ConfigError::MixedBitAffine {
+        return Err(ConfigError::ModuleStorages {
             stem: model.source_stem.clone(),
-            tensors: per_module.iter().map(|(k, _)| k.clone()).collect(),
+            modules: cfg.modules.iter().map(|(k, _)| k.clone()).collect(),
         });
     }
     Ok(())
@@ -3078,7 +3071,7 @@ mod tests {
     }
 
     /// The presets of an arch's `quantizations.json`, every one of which the shared target
-    /// lowers (`quant_preset_active`). A target lowering fewer loads fewer variants: its own
+    /// lowers (`read_presets`). A target lowering fewer loads fewer variants: its own
     /// compiler's tests pin its subset.
     const LLAMA_PRESETS: &[&str] = &[
         "fp8-dynamic-per-tensor",
@@ -3771,7 +3764,7 @@ mod tests {
     /// target stores them (8 bits), and the target keeps its per-module map.
     #[test]
     fn a_sidecar_head_compiles_at_its_stated_codes() {
-        use crate::quantization::{StorageFormat, storage_format_for_weight};
+        use crate::quantization::storage_for_weight;
         let target_path = repo_model_archs("glm4-moe-lite").join("glm-4.7-flash.json");
         let preset = repo_preset("mlx-optiq-2.5bit");
         let head = load_head_file_with_preset(
@@ -3783,9 +3776,9 @@ mod tests {
         let (program, fuf) = crate::fixtures::fuf_of("glm4-moe-lite-mtp", &head);
         let stored = |path: &[&str], layer| {
             let id = program.weights.find(path).expect("a weight of the head");
-            storage_format_for_weight(&program, &fuf, id, layer, &head)
+            storage_for_weight(&program, &fuf, id, layer, &head).affine()
         };
-        let affine = |bits| StorageFormat::Mlx(scratchy_tensors::Codes::affine(bits, 64).unwrap());
+        let affine = |bits| Some((64, bits));
         let layer = Some(crate::classified::UnrollIndex(0));
         assert_eq!(stored(&["self_attn", "q_a_proj"], layer), affine(4));
         assert_eq!(stored(&["self_attn", "embed_q"], layer), affine(4));
@@ -3793,10 +3786,7 @@ mod tests {
         assert_eq!(stored(&["embed_tokens"], None), affine(8));
         assert_eq!(stored(&["lm_head"], None), affine(8));
         let target = load_file_with_preset(&target_path, &preset).expect("loads");
-        assert!(matches!(
-            target.quantization.map(|q| q.method),
-            Some(crate::quantization::QuantMethod::Mlx { per_module, .. }) if !per_module.is_empty()
-        ));
+        assert!(target.quantization.is_some_and(|q| !q.modules.is_empty()));
         assert!(target.lender_quantization.is_none());
     }
 

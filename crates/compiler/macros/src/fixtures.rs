@@ -27,7 +27,7 @@ pub fn config_of(arch: &str, stem: &str) -> ModelParams {
 
 /// Load ONE synthesized `(stem, preset)` quant variant — the same deep merge `load_dir`'s overlay
 /// loop performs, for one pair — under the load-OR-refuse law: a variant whose merged config
-/// ships a mixed-bit affine quantization refuses under a backend that can't lower it (asserted by
+/// states a per-module storage map refuses under a backend that can't lower it (asserted by
 /// name inside the helper) and yields `None` — the caller skips it; any other error still fails
 /// loudly.
 pub fn variant_of(arch: &str, stem: &str, preset: &str) -> Option<ModelParams> {

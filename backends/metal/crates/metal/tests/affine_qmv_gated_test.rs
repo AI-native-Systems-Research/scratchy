@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The dense gated matvec (`affine_qmv_gated[_fast]`, `KernelId::AffineQmvGated`) against the
+//! The dense gated matvec (`affine_qmv_gated[_fast]`, `KernelId::PackedQmvGated`) against the
 //! commands it replaces in a one-row decode step: the gate and up `affine_qmv[_fast]` matvecs,
 //! then `silu_mul` / `gelu_mul`. The output must be the same bits.
 //!
@@ -16,7 +16,7 @@ use scratchy_target_metal::specialized_pipeline_cache::{
 };
 use scratchy_target_metal::tape::ids::{HiddenSize, KDimI32, NDimI32};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineGatedQmvConstants, AffineQmvConstants, SiluMulConstants,
+    CodesLayout, PackedGatedQmvConstants, PackedQmvConstants, SiluMulConstants,
 };
 use scratchy_target_metal::tape::quantized::{QmvKernel, gated_tile_rows, qmv_dispatch_shape};
 use scratchy_target_metal::tape::step::GatedAct;
@@ -143,10 +143,10 @@ impl Weights {
 fn run(c: Case) -> Option<(Vec<u16>, Vec<u16>)> {
     let device = detect_device()?.device.clone();
     let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("shaders");
-    let qmv = || AffineQmvConstants {
+    let qmv = || PackedQmvConstants {
         k: KDimI32(c.k as i32),
         n: NDimI32(c.n as i32),
-        codes: AffineCodes::AsWritten,
+        codes: CodesLayout::AsWritten,
     };
     let (a, s, gs, b) = (c.act.tag(), c.scale.tag(), c.group_size, c.bits);
     let fast = if c.fast() { "_fast" } else { "" };
@@ -159,7 +159,7 @@ fn run(c: Case) -> Option<(Vec<u16>, Vec<u16>)> {
         format!("affine_qmv{fast}_{a}_s_{s}_gs_{gs}_b_{b}_batch_0"),
         qmv().into(),
     );
-    let gated = AffineGatedQmvConstants {
+    let gated = PackedGatedQmvConstants {
         qmv: qmv(),
         act: ExpertBody::Gated(c.gated),
     };

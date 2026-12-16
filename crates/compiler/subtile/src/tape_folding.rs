@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 
 use crate::handoff::{LoweredDecode, SourceBinding};
-use crate::lower::{GemmWeight, GemmWeightKind};
+use crate::lower::GemmWeight;
 use crate::ops::SubOpKind;
 use crate::subtile_ir::{
     ExpertBundle, KvOperand, NumExperts, RowScale, SubOp, SubtileIR, TensorId, TopK,
@@ -34,6 +34,7 @@ use crate::subtile_ir::{
 use crate::subtile_tape::{SlotId, SubtileTape};
 use crate::tape_colouring::FoldFacts;
 use crate::tape_steps::{Operand, OperandIx, StepPos, TapeReadError, read_steps};
+use scratchy_tensors::stored::Row;
 
 /// Operand `operand` of the step writing `step`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,8 +185,8 @@ pub enum FoldPattern<K: 'static> {
         bands: &'static RoutedBands,
         kernel: K,
     },
-    /// An `anchor` (of `weights`, when it carries one) read by one step alone, down a chain of
-    /// such steps: at most a `bias`, then a `scale`, then a `gate_scale` reading the chain as its
+    /// An `anchor` (a matmul whose weight a row of `weights` accepts, when it carries one) read by
+    /// one step alone, down a chain of such steps: at most a `bias`, then a `scale`, then a `gate_scale` reading the chain as its
     /// operand 0 (`chain + shared · σ(g)`), then a residual `add` reading the chain as either
     /// operand — each stage the target's anchor computes, and every operand outside the chain
     /// computed before the anchor. The chain folds into the anchor, which computes it as it
@@ -194,7 +195,7 @@ pub enum FoldPattern<K: 'static> {
     /// Only on a model whose matvecs take their ends ([`ModelFoldFacts::matvec_ends`]).
     MatvecEpilogue {
         anchor: SubOpKind,
-        weights: Option<GemmWeightKind>,
+        weights: Option<&'static [Row]>,
         bias: Option<SubOpKind>,
         scale: Option<SubOpKind>,
         gate_scale: Option<SubOpKind>,
@@ -234,24 +235,18 @@ pub enum FoldPattern<K: 'static> {
         kernel: K,
     },
     /// Up to `max` free `matmul`s reading the same operand 0 — the q, k and v projections off one
-    /// norm — all dense or all fp8, whose output widths fall in the same one of `bands`, fold into the first on
-    /// the tape: one command over several weights that shares the input. Each other matmul is the
-    /// command's epilogue, so every output keeps its own buffer. A matmul a step of `gated` kinds
-    /// reads is left to the gated folds, which take it whole; one in no band never folds.
+    /// norm — all at one scheme a row of `weights` accepts, whose output widths fall in the same
+    /// one of `bands`, fold into the first on the tape: one command over several weights that
+    /// shares the input. Each other matmul is the command's epilogue, so every output keeps its
+    /// own buffer. A matmul a step of `gated` kinds reads is left to the gated folds, which take it whole; one in no band never folds.
     SiblingMatmuls {
         matmul: SubOpKind,
+        weights: &'static [Row],
         max: u8,
         bands: &'static [ColsBand],
         gated: &'static [SubOpKind],
         kernel: K,
     },
-}
-
-/// An affine weight's format, as a target's table names one: its code width and group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AffineFormat {
-    pub bits: u32,
-    pub group: u32,
 }
 
 /// What a target's un-absorbed MLA form ([`FoldPattern::UnabsorbedMla`]) takes: its declared
@@ -266,8 +261,8 @@ pub struct MlaForm {
     /// The lanes the per-head decompressions tile by: the latent, a head's un-rotated part and a
     /// value head are whole multiples of them.
     pub lanes: u32,
-    /// The affine formats the per-head decompressions take a weight at.
-    pub formats: &'static [AffineFormat],
+    /// The rows the per-head decompressions take a weight at, one kernel each.
+    pub formats: &'static [Row],
 }
 
 /// A row of one of a target's [`MlaForm`] tables, minted by [`MlaForm::takes`] alone: the target
@@ -302,15 +297,10 @@ impl MlaForm {
         embed: GemmWeight,
         unembed: GemmWeight,
     ) -> Option<MlaTaken> {
-        let format = |w: GemmWeight| match w {
-            GemmWeight::Affine { affine } => {
-                let format = AffineFormat {
-                    bits: affine.bits().get(),
-                    group: affine.group().get(),
-                };
-                self.formats.iter().position(|f| *f == format).map(TableRow)
-            }
-            GemmWeight::Dense | GemmWeight::Fp8Dynamic => None,
+        let format = |w: GemmWeight| {
+            (self.formats.iter())
+                .position(|row| row.accepts(w.scheme()))
+                .map(TableRow)
         };
         let widths = [mla.latent().get(), mla.nope().get(), mla.value().get()];
         let tiles = mla.q_head() == mla.value().get()
@@ -389,12 +379,12 @@ impl RoutedBands {
 /// A step that normalizes a norm's input as it loads it ([`FoldPattern::NormedMatvecs`]).
 #[derive(Clone, Copy, Debug)]
 pub enum NormReader {
-    /// A matvec of `kind`, of `weights`. `None` — a kind that carries none, a router's logits —
-    /// takes the norm on every row count; one of weights takes it only while
-    /// [`ModelFoldFacts::matvec_norms`] says so.
+    /// A matvec of `kind`, its weight one a row of `weights` accepts. `None` — a kind that
+    /// carries none, a router's logits — takes the norm on every row count; one of weights takes
+    /// it only while [`ModelFoldFacts::matvec_norms`] says so.
     Matvec {
         kind: SubOpKind,
-        weights: Option<GemmWeightKind>,
+        weights: Option<&'static [Row]>,
     },
     /// An expert `sort` at fewer than `gathered_below` (row, pick) pairs: the target's expert
     /// steps read each row through it by its picks, with no sorted copy, and normalize the row as
@@ -1089,12 +1079,13 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
             } => self.roped_attention(i, rope, writers, kernel),
             FoldPattern::SiblingMatmuls {
                 matmul,
+                weights,
                 max,
                 bands,
                 gated,
                 kernel,
             } => {
-                self.sibling_matmuls(i, (matmul, max), (bands, gated), kernel);
+                self.sibling_matmuls(i, (matmul, weights, max), (bands, gated), kernel);
                 Ok(())
             }
             FoldPattern::UnabsorbedMla {
@@ -1222,13 +1213,13 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
         Ok(())
     }
 
-    /// Matmul `i` and the other free dense `matmul`s reading its operand 0 in its band, up to
-    /// `max` in all, as one command ([`FoldPattern::SiblingMatmuls`]). `i` drives only when it is
+    /// Matmul `i` and the other free `matmul`s at its scheme reading its operand 0 in its band, up
+    /// to `max` in all, as one command ([`FoldPattern::SiblingMatmuls`]). `i` drives only when it is
     /// the first of them on the tape: the command runs there, before any sibling's reader.
     fn sibling_matmuls(
         &mut self,
         i: usize,
-        (matmul, max): (SubOpKind, u8),
+        (matmul, weights, max): (SubOpKind, &[Row], u8),
         (bands, gated): (&[ColsBand], &[SubOpKind]),
         kernel: K,
     ) {
@@ -1246,17 +1237,18 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
                         .any(|a| matches!(a, Arg::Op(q) if *q == j))
             })
         };
-        // A group's members share the driver's weights: all dense, or all fp8 (each its own scale).
-        let weights = match ops.op(i) {
-            SubOp::MatmulTile { weight, .. } => weight.kind(),
+        // A group's members share the driver's scheme, one the command takes (each weight its
+        // own tensors).
+        let driver = match ops.op(i) {
+            SubOp::MatmulTile { weight, .. } => *weight,
             _ => return,
         };
-        if !matches!(weights, GemmWeightKind::Dense | GemmWeightKind::Fp8Dynamic) {
+        if !weights.iter().any(|row| row.accepts(driver.scheme())) {
             return;
         }
         let free = |j: usize| {
             ops.kind(j) == matmul
-                && self.is_matvec(j, weights)
+                && matches!(ops.op(j), SubOp::MatmulTile { weight, .. } if *weight == driver)
                 && self.absorbed[j].is_none()
                 && self.epilogue[j].is_none()
                 && self.fusions[j].is_empty()
@@ -1401,9 +1393,10 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
         }
     }
 
-    /// Whether `j` is a one-row matmul over `weights`.
-    fn is_matvec(&self, j: usize, weights: GemmWeightKind) -> bool {
-        matches!(self.ops.op(j), SubOp::MatmulTile { weight, .. } if weight.kind() == weights)
+    /// Whether `j` is a matmul whose weight a row of `weights` accepts.
+    fn is_matvec(&self, j: usize, weights: &[Row]) -> bool {
+        matches!(self.ops.op(j), SubOp::MatmulTile { weight, .. }
+            if weights.iter().any(|row| row.accepts(weight.scheme())))
     }
 
     /// The one step reading `j`, when one step reads it once and nothing else does.
@@ -1423,7 +1416,7 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
     fn matvec_epilogue(
         &mut self,
         i: usize,
-        (anchor, weights): (SubOpKind, Option<GemmWeightKind>),
+        (anchor, weights): (SubOpKind, Option<&[Row]>),
         [bias, scale, gate_scale]: [Option<SubOpKind>; 3],
         add: SubOpKind,
         gated: &[SubOpKind],
@@ -2096,6 +2089,7 @@ mod tests {
     };
     use crate::handoff::{Expansion, ExpansionId};
     use crate::kv_codec::expand_kv_codec;
+    use crate::lower::test_schemes::{E4M3_PER_CHANNEL, E4M3_PER_CHANNEL_ROW};
     use crate::lower::{ArchOp, GemmWeight, InputRef, LoweringInput, OpDesc};
     use crate::subtile_ir::{
         AttnMask, EwKind, GainConvention, RopeFormTag, RowScale, SourceShape, ValidatedGraph,
@@ -2148,7 +2142,7 @@ mod tests {
                 },
                 FoldPattern::MatvecEpilogue {
                     anchor: K::MatmulTile,
-                    weights: Some(GemmWeightKind::Dense),
+                    weights: Some(&[Row::DENSE]),
                     bias: Some(K::BiasAdd),
                     scale: Some(K::ScalarMul),
                     gate_scale: None,
@@ -2161,7 +2155,7 @@ mod tests {
                     readers: &[
                         NormReader::Matvec {
                             kind: K::MatmulTile,
-                            weights: Some(GemmWeightKind::Dense),
+                            weights: Some(&[Row::DENSE]),
                         },
                         NormReader::Matvec {
                             kind: K::RouterLogits,
@@ -2285,7 +2279,7 @@ mod tests {
     };
 
     fn gemm(n: u32, inputs: Vec<InputRef>) -> OpDesc {
-        let weight = GemmWeight::Dense;
+        let weight = GemmWeight::DENSE;
         op(SubOp::MatmulTile { n, weight }, 1, inputs)
     }
 
@@ -2384,6 +2378,7 @@ mod tests {
         counted: &[],
         sweeps: &[&[FoldPattern::SiblingMatmuls {
             matmul: SubOpKind::MatmulTile,
+            weights: &[Row::DENSE, E4M3_PER_CHANNEL_ROW],
             max: 3,
             bands: &[
                 ColsBand {
@@ -2458,20 +2453,21 @@ mod tests {
         assert_eq!(f.role(s[8]), StepRole::Kept);
     }
 
-    /// A sibling group's members share their weights' scheme: two fp8 matmuls off one norm group
+    /// A sibling group's members share their weights' scheme: two e4m3 matmuls off one norm group
     /// together, each binding its own scale, and two dense ones apart from them, never one group
     /// of both.
     #[test]
     fn sibling_matmuls_group_only_with_their_own_weights() {
-        let fp8 = |inputs| {
-            let weight = GemmWeight::Fp8Dynamic;
+        let e4m3 = |inputs| {
+            let weight =
+                GemmWeight::mint(E4M3_PER_CHANNEL, 256, 64).expect("a per-channel e4m3 weight");
             op(SubOp::MatmulTile { n: 256, weight }, 1, inputs)
         };
         let ops = vec![
             norm(vec![Ext(0), Ext(1)]),
-            fp8(vec![Op(0), Ext(2), Ext(3)]),
+            e4m3(vec![Op(0), Ext(2), Ext(3)]),
             gemm(256, vec![Op(0), Ext(4)]),
-            fp8(vec![Op(0), Ext(5), Ext(6)]),
+            e4m3(vec![Op(0), Ext(5), Ext(6)]),
             gemm(256, vec![Op(0), Ext(7)]),
             op(ADD, 1, vec![Op(1), Op(2)]),
             op(ADD, 1, vec![Op(5), Op(3)]),
@@ -2588,7 +2584,7 @@ mod tests {
 
     #[test]
     fn a_norm_a_router_gathered_experts_and_a_shared_matvec_read_folds_into_each() {
-        use crate::lower::{ExpertQuant, ExpertWeight};
+        use crate::lower::ExpertWeight;
         use crate::subtile_ir::{
             ExpertBundle, ExpertProj, GatedAct, NumExperts, RouterBundle, TopK,
         };
@@ -2597,9 +2593,9 @@ mod tests {
         let k = TopK::new(NonZeroU32::new(2).expect("top 2"));
         let (router, bundle) = (RouterBundle::SharedFused, ExpertBundle::SharedFused);
         let matmul = |proj, m, inputs| {
-            let weight = ExpertWeight::Affine(ExpertQuant::of(
-                scratchy_tensors::Codes::affine(4, 64).unwrap(),
-            ));
+            let weight =
+                ExpertWeight::mint(crate::lower::test_schemes::uint_grouped(4, 64), 64, 64)
+                    .unwrap();
             let n = 32;
             op(
                 SubOp::ExpertMatmul {
@@ -2615,7 +2611,7 @@ mod tests {
         };
         let dense = SubOp::MatmulTile {
             n: 64,
-            weight: GemmWeight::Dense,
+            weight: GemmWeight::DENSE,
         };
         // A MoE block's input norm, read by its router's logits, the expert sort its picks feed
         // and a shared expert's matvec.
@@ -2668,7 +2664,7 @@ mod tests {
 
     #[test]
     fn a_routing_only_expert_commands_read_folds_into_each_of_them() {
-        use crate::lower::{ExpertQuant, ExpertWeight};
+        use crate::lower::ExpertWeight;
         use crate::subtile_ir::{
             ExpertBundle, ExpertProj, GatedAct, NumExperts, RouterBundle, SharedExpertBound, TopK,
         };
@@ -2680,9 +2676,9 @@ mod tests {
         let ops = |scores_read_again: bool, rows: u32, experts: u32, top_k: u32| {
             let (experts, k) = (NumExperts::new(nz(experts)), TopK::new(nz(top_k)));
             let matmul = |proj, n, inputs| {
-                let weight = ExpertWeight::Affine(ExpertQuant::of(
-                    scratchy_tensors::Codes::affine(4, 64).unwrap(),
-                ));
+                let weight =
+                    ExpertWeight::mint(crate::lower::test_schemes::uint_grouped(4, 64), 64, 64)
+                        .unwrap();
                 let m = SubOp::ExpertMatmul {
                     proj,
                     n,
@@ -3066,13 +3062,13 @@ mod tests {
 
     #[test]
     fn expert_projections_fold_into_their_activation_and_combine_only_when_read_once() {
-        use crate::lower::{ExpertQuant, ExpertWeight};
+        use crate::lower::ExpertWeight;
         use crate::subtile_ir::{ExpertBundle, ExpertProj, GatedAct, SharedExpertBound, TopK};
         let matmul = |proj, n, inputs| {
             let k = TopK::new(std::num::NonZeroU32::new(2).expect("two experts"));
-            let weight = ExpertWeight::Affine(ExpertQuant::of(
-                scratchy_tensors::Codes::affine(4, 64).unwrap(),
-            ));
+            let weight =
+                ExpertWeight::mint(crate::lower::test_schemes::uint_grouped(4, 64), 64, 64)
+                    .unwrap();
             let bundle = ExpertBundle::SwitchGlu;
             op(
                 SubOp::ExpertMatmul {
@@ -3140,14 +3136,13 @@ mod tests {
 
     #[test]
     fn an_ungated_experts_one_projection_folds_into_its_activation() {
-        use crate::lower::{ExpertQuant, ExpertWeight};
+        use crate::lower::ExpertWeight;
         use crate::subtile_ir::{ExpertBundle, ExpertProj, SharedExpertBound, TopK, UngatedAct};
         let k = TopK::new(std::num::NonZeroU32::new(2).expect("two experts"));
         let matmul = |proj, n, inputs| {
             let (weight, bundle) = (
-                ExpertWeight::Affine(ExpertQuant::of(
-                    scratchy_tensors::Codes::affine(4, 64).unwrap(),
-                )),
+                ExpertWeight::mint(crate::lower::test_schemes::uint_grouped(4, 64), 64, 64)
+                    .unwrap(),
                 ExpertBundle::SharedFused,
             );
             op(

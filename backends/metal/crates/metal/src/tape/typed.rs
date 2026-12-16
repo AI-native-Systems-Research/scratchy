@@ -129,7 +129,7 @@
 //!
 //! ```
 //! # use scratchy_target_metal::tape::ids::{LayerId, SourceIx};
-//! # use scratchy_target_metal::tape::typed::{AffineSlot, Source};
+//! # use scratchy_target_metal::tape::typed::{PackedSlot, Source};
 //! # use scratchy_tensors::typed::{B4, Dim, G64, Q2};
 //! # enum Hidden {}
 //! # impl Dim for Hidden { type Num = scratchy_tensors::typed::typenum::U2048; }
@@ -146,7 +146,7 @@
 //! #     const IX: SourceIx = SourceIx(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Head { &w.lm_head }
 //! # }
-//! let w = <LmHead as AffineSlot>::WEIGHT;
+//! let w = <LmHead as PackedSlot>::WEIGHT;
 //! assert_eq!((w.n, w.k, w.bits.get(), w.group.get()), (128256, 2048, 4, 64));
 //! ```
 //!
@@ -179,7 +179,7 @@
 //!
 //! ```compile_fail,E0277
 //! # use scratchy_target_metal::tape::ids::{LayerId, SourceIx};
-//! # use scratchy_target_metal::tape::typed::{AffineSlot, Source};
+//! # use scratchy_target_metal::tape::typed::{PackedSlot, Source};
 //! # use scratchy_tensors::typed::{B5, Dim, G64, Q2};
 //! # enum Hidden {}
 //! # impl Dim for Hidden { type Num = scratchy_tensors::typed::typenum::U2048; }
@@ -196,7 +196,7 @@
 //! #     const IX: SourceIx = SourceIx(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Head { &w.lm_head }
 //! # }
-//! let w = <LmHead as AffineSlot>::WEIGHT;
+//! let w = <LmHead as PackedSlot>::WEIGHT;
 //! ```
 //!
 //! (vi) The bake's numbers are the slot's, tied in the build. Its codes by a bound: the markers
@@ -204,7 +204,7 @@
 //!
 //! ```
 //! # use scratchy_target_metal::tape::ids::{LayerId, SourceIx};
-//! # use scratchy_target_metal::tape::typed::{Source, affine_codes_agree, affine_dims_agree, nax_group};
+//! # use scratchy_target_metal::tape::typed::{Source, packed_codes_agree, packed_dims_agree, nax_group};
 //! # use scratchy_tensors::typed::typenum::{Prod, U128, U1002, U2048};
 //! # use scratchy_tensors::typed::{B4, Dim, G64, Q2};
 //! # enum Hidden {}
@@ -222,14 +222,14 @@
 //! #     const IX: SourceIx = SourceIx(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Head { &w.lm_head }
 //! # }
-//! const _: () = affine_codes_agree::<LmHead, scratchy_tensors::typed::B4, G64>();
-//! const _: () = affine_dims_agree::<LmHead, Prod<U1002, U128>, U2048>();
+//! const _: () = packed_codes_agree::<LmHead, scratchy_tensors::typed::B4, G64>();
+//! const _: () = packed_dims_agree::<LmHead, Prod<U1002, U128>, U2048>();
 //! const _: () = nax_group::<LmHead>();
 //! ```
 //!
 //! ```compile_fail,E0271
 //! # use scratchy_target_metal::tape::ids::{LayerId, SourceIx};
-//! # use scratchy_target_metal::tape::typed::{Source, affine_codes_agree};
+//! # use scratchy_target_metal::tape::typed::{Source, packed_codes_agree};
 //! # use scratchy_tensors::typed::{B4, Dim, G64, Q2};
 //! # enum Hidden {}
 //! # impl Dim for Hidden { type Num = scratchy_tensors::typed::typenum::U2048; }
@@ -246,7 +246,7 @@
 //! #     const IX: SourceIx = SourceIx(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Head { &w.lm_head }
 //! # }
-//! const _: () = affine_codes_agree::<LmHead, scratchy_tensors::typed::B8, G64>();
+//! const _: () = packed_codes_agree::<LmHead, scratchy_tensors::typed::B8, G64>();
 //! ```
 //!
 //! — its n and k by type equality: the numbers the bake baked, as types, must be the handle's
@@ -254,7 +254,7 @@
 //!
 //! ```compile_fail,E0271
 //! # use scratchy_target_metal::tape::ids::{LayerId, SourceIx};
-//! # use scratchy_target_metal::tape::typed::{Source, affine_dims_agree};
+//! # use scratchy_target_metal::tape::typed::{Source, packed_dims_agree};
 //! # use scratchy_tensors::typed::typenum::{Prod, U128, U1000, U2048};
 //! # use scratchy_tensors::typed::{B4, Dim, G64, Q2};
 //! # enum Hidden {}
@@ -272,7 +272,7 @@
 //! #     const IX: SourceIx = SourceIx(0);
 //! #     fn at(w: &Weights, _: LayerId) -> &Head { &w.lm_head }
 //! # }
-//! const _: () = affine_dims_agree::<LmHead, Prod<U1000, U128>, U2048>();
+//! const _: () = packed_dims_agree::<LmHead, Prod<U1000, U128>, U2048>();
 //! ```
 //!
 //! — and a matrix-unit kernel's group by its bound (E0277): those take no group of 32.
@@ -303,28 +303,28 @@ use scratchy_tensors::typed::{
     B2, B3, B4, B8, Bits, Dim, DimN, G32, G64, G128, Group, QShape2, Shape2,
 };
 
-use super::ids::{AffineBits, AffineGroupSize, LayerId, SourceIx};
+use super::ids::{LayerId, PackedBits, PackedGroupSize, SourceIx};
 
-/// A code width the MLX-affine kernels are instantiated for, as a type: its [`AffineBits`].
-pub trait AffineBitsOf: Bits {
-    const BITS: AffineBits;
+/// A code width the MLX-affine kernels are instantiated for, as a type: its [`PackedBits`].
+pub trait PackedBitsOf: Bits {
+    const BITS: PackedBits;
 }
 
-/// A group the MLX-affine kernels are instantiated for, as a type: its [`AffineGroupSize`].
-pub trait AffineGroupOf: Group {
-    const GROUP: AffineGroupSize;
+/// A group the MLX-affine kernels are instantiated for, as a type: its [`PackedGroupSize`].
+pub trait PackedGroupOf: Group {
+    const GROUP: PackedGroupSize;
 }
 
 /// The width of the kernels instantiated for int4 codes alone (`qmm_t_splitk`, `qmm_n`, `qvm`,
 /// the W4A8 pair).
-pub trait Int4: AffineBitsOf {}
+pub trait Int4: PackedBitsOf {}
 
 /// A group the matrix-unit kernels (`quantized_qmm_nax`) are instantiated for.
-pub trait NaxGroup: AffineGroupOf {}
+pub trait NaxGroup: PackedGroupOf {}
 
 /// ⭐ A KERNEL SET, STATED ONCE: the marker types a kernel family is instantiated for, each
 /// implementing its trait, and the table of their numbers the refined value type
-/// ([`AffineBits`], …) is minted against. The impls and the table are one list.
+/// ([`PackedBits`], …) is minted against. The impls and the table are one list.
 macro_rules! kernel_set {
     ($(#[$m:meta])* $table:ident: $carrier:ident, $set:ident { $($marker:ident),+ }
         $(=> $assoc:ident: $value:ident)?) => {
@@ -344,12 +344,93 @@ macro_rules! kernel_set {
 
 kernel_set! {
     /// The widths the affine kernels are instantiated for (`_b_{2,3,4,8}` in `quantized*.metal`).
-    AFFINE_BITS: Bits, AffineBitsOf { B2, B3, B4, B8 } => BITS: AffineBits
+    AFFINE_BITS: Bits, PackedBitsOf { B2, B3, B4, B8 } => BITS: PackedBits
 }
 kernel_set! {
     /// The groups the affine kernels are instantiated for (`_gs_{32,64,128}`).
-    AFFINE_GROUP_SIZES: Group, AffineGroupOf { G32, G64, G128 } => GROUP: AffineGroupSize
+    AFFINE_GROUP_SIZES: Group, PackedGroupOf { G32, G64, G128 } => GROUP: PackedGroupSize
 }
+/// The kernel row of an MLX-affine kernel instantiated at the code numbers `$elems` and the groups
+/// `$groups`: those codes packed in `u32` words, a scale and an offset of the checkpoint's element
+/// per `[1, group]`.
+macro_rules! affine_row {
+    ($elems:expr, $groups:expr) => {{
+        use scratchy_tensors::stored::{BlockRow, CodesRow, Extent, Number, Row, ScaleElem};
+        const BLOCK: BlockRow = BlockRow {
+            elem: ScaleElem::Checkpoint,
+            block: [&[Extent::Count(1)], $groups],
+        };
+        Row {
+            codes: CodesRow::Stated {
+                elem: $elems,
+                word: Number::Uint(32),
+            },
+            scale: Some(BLOCK),
+            offset: Some(BLOCK),
+            act: None,
+        }
+    }};
+}
+pub(crate) use affine_row;
+
+/// [`AFFINE_BITS`] as the code numbers they are.
+const AFFINE_CODES: [scratchy_tensors::stored::Number; AFFINE_BITS.len()] = {
+    let mut codes = [scratchy_tensors::stored::Number::Uint(0); AFFINE_BITS.len()];
+    let mut i = 0;
+    while i < codes.len() {
+        codes[i] = scratchy_tensors::stored::Number::Uint(AFFINE_BITS[i] as u8);
+        i += 1;
+    }
+    codes
+};
+
+/// [`AFFINE_GROUP_SIZES`] as the block sides they are.
+const AFFINE_GROUPS: [scratchy_tensors::stored::Extent; AFFINE_GROUP_SIZES.len()] = {
+    let mut groups = [scratchy_tensors::stored::Extent::Count(0); AFFINE_GROUP_SIZES.len()];
+    let mut i = 0;
+    while i < groups.len() {
+        groups[i] = scratchy_tensors::stored::Extent::Count(AFFINE_GROUP_SIZES[i]);
+        i += 1;
+    }
+    groups
+};
+
+/// ⭐ THE MLX-AFFINE KERNELS' ROW: every width of [`AFFINE_BITS`] at every group of
+/// [`AFFINE_GROUP_SIZES`], the schemes the affine qmv and qmm families compute.
+pub const AFFINE_ROW: scratchy_tensors::stored::Row = affine_row!(&AFFINE_CODES, &AFFINE_GROUPS);
+
+/// ⭐ THE MXFP4 EXPERT KERNELS' ROW: `e2m1` codes packed in `u32` words, a `ue8m0` exponent per
+/// `[1, 32]`, no offset.
+pub const MXFP4_ROW: scratchy_tensors::stored::Row = {
+    use scratchy_tensors::stored::{BlockRow, CodesRow, Extent, Number, Row, ScaleElem};
+    Row {
+        codes: CodesRow::Stated {
+            elem: &[Number::Float {
+                signed: true,
+                exp: 2,
+                man: 1,
+            }],
+            word: Number::Uint(32),
+        },
+        scale: Some(BlockRow {
+            elem: ScaleElem::Stated(Number::Float {
+                signed: false,
+                exp: 8,
+                man: 0,
+            }),
+            block: [&[Extent::Count(1)], &[Extent::Count(32)]],
+        }),
+        offset: None,
+        act: None,
+    }
+};
+
+/// ⭐ THE EXPERT KERNELS' ROWS, as the front end takes the banks a target computes: each
+/// packed-code family's ([`crate::tape::codes::CodesFormat::ROWS`]), a bank running on the first
+/// that computes its scheme.
+pub const EXPERT_KERNEL_ROWS: [scratchy_tensors::stored::Row;
+    crate::tape::codes::CodesFormat::ALL.len()] = crate::tape::codes::CodesFormat::ROWS;
+
 kernel_set! {
     /// The width the int4-only kernels are instantiated for.
     INT4_BITS: Bits, Int4 { B4 }
@@ -439,7 +520,7 @@ where
 ///
 /// ```
 /// # use scratchy_target_metal::tape::ids::{LayerId, SourceIx};
-/// # use scratchy_target_metal::tape::typed::{Source, affine_slot};
+/// # use scratchy_target_metal::tape::typed::{Source, packed_slot};
 /// # use scratchy_tensors::typed::{B4, G64, HoldsWeight, Q2};
 /// # use scratchy_tensors::typed::typenum::{U256, U2048};
 /// # struct Layer;
@@ -457,14 +538,14 @@ where
 ///     const IX: SourceIx = SourceIx(1);
 ///     fn at(w: &Weights, _: LayerId) -> &Proj { &w.v_proj }
 /// }
-/// assert_eq!(affine_slot::<VSlot, VProj>().ix, SourceIx(1));
+/// assert_eq!(packed_slot::<VSlot, VProj>().ix, SourceIx(1));
 /// ```
 ///
 /// The same slot read by a matmul of the K projection, of the very same shape and codes:
 ///
 /// ```compile_fail,E0277
 /// # use scratchy_target_metal::tape::ids::{LayerId, SourceIx};
-/// # use scratchy_target_metal::tape::typed::{Source, affine_slot};
+/// # use scratchy_target_metal::tape::typed::{Source, packed_slot};
 /// # use scratchy_tensors::typed::{B4, G64, HoldsWeight, Q2};
 /// # use scratchy_tensors::typed::typenum::{U256, U2048};
 /// # struct Layer;
@@ -482,11 +563,11 @@ where
 ///     const IX: SourceIx = SourceIx(1);
 ///     fn at(w: &Weights, _: LayerId) -> &Proj { &w.v_proj }
 /// }
-/// let _ = affine_slot::<VSlot, KProj>();
+/// let _ = packed_slot::<VSlot, KProj>();
 /// ```
-pub const fn affine_slot<S, W>() -> AffineSlotWeight
+pub const fn packed_slot<S, W>() -> PackedSlotWeight
 where
-    S: AffineSlot + Source<Weights: scratchy_tensors::typed::HoldsWeight<W>>,
+    S: PackedSlot + Source<Weights: scratchy_tensors::typed::HoldsWeight<W>>,
 {
     S::WEIGHT
 }
@@ -556,7 +637,7 @@ where
 ///
 /// ```compile_fail,E0277
 /// # use scratchy_target_metal::tape::ids::{LayerId, SourceIx};
-/// # use scratchy_target_metal::tape::typed::{Source, affine_part};
+/// # use scratchy_target_metal::tape::typed::{Source, packed_part};
 /// # use scratchy_tensors::typed::{HoldsWeight, W2};
 /// # use scratchy_tensors::typed::typenum::{U256, U2048};
 /// # struct Layer;
@@ -571,14 +652,14 @@ where
 ///     const IX: SourceIx = SourceIx(1);
 ///     fn at(w: &Weights, _: LayerId) -> &Self::Handle { &w.k_proj }
 /// }
-/// let _ = affine_part::<KSlot, KProj>();
+/// let _ = packed_part::<KSlot, KProj>();
 /// ```
 ///
 /// An affine slot's scales bound for its own weight:
 ///
 /// ```
 /// # use scratchy_target_metal::tape::ids::{LayerId, SourceIx};
-/// # use scratchy_target_metal::tape::typed::{Source, affine_part};
+/// # use scratchy_target_metal::tape::typed::{Source, packed_part};
 /// # use scratchy_tensors::typed::{B4, G64, HoldsWeight, Q2};
 /// # use scratchy_tensors::typed::typenum::{U256, U2048};
 /// # struct Layer;
@@ -594,19 +675,19 @@ where
 ///     const IX: SourceIx = SourceIx(1);
 ///     fn at(w: &Weights, _: LayerId) -> &Proj { &w.k_proj }
 /// }
-/// assert_eq!(affine_part::<KSlot, KProj>(), SourceIx(1));
+/// assert_eq!(packed_part::<KSlot, KProj>(), SourceIx(1));
 /// ```
-pub const fn affine_part<S, W>() -> SourceIx
+pub const fn packed_part<S, W>() -> SourceIx
 where
-    S: AffineSlot + Source<Weights: scratchy_tensors::typed::HoldsWeight<W>>,
+    S: PackedSlot + Source<Weights: scratchy_tensors::typed::HoldsWeight<W>>,
 {
     S::IX
 }
 
 /// Slot `S`'s index, as a command binding the MLX-affine scales, offsets or linear bias of a
 /// weight no op reads through an operand (the embedding table, named by the model): only an affine
-/// slot has them ([`affine_part`] without the weight).
-pub const fn affine_part_of<S: AffineSlot + Source>() -> SourceIx {
+/// slot has them ([`packed_part`] without the weight).
+pub const fn packed_part_of<S: PackedSlot + Source>() -> SourceIx {
     S::IX
 }
 
@@ -645,59 +726,59 @@ where
 /// An MLX-affine matmul's weight, as its slot states it: the slot's index, the handle's dims and
 /// its codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AffineSlotWeight {
+pub struct PackedSlotWeight {
     pub ix: SourceIx,
     pub n: u32,
     pub k: u32,
-    pub bits: AffineBits,
-    pub group: AffineGroupSize,
+    pub bits: PackedBits,
+    pub group: PackedGroupSize,
 }
 
 /// A slot an MLX-affine matmul reads: only a slot whose handle is a quantized rank-2 weight of
-/// codes the affine kernels are instantiated for has an [`AffineSlotWeight`].
-pub trait AffineSlot {
-    type Bits: AffineBitsOf;
-    type Group: AffineGroupOf;
-    const WEIGHT: AffineSlotWeight;
+/// codes the affine kernels are instantiated for has an [`PackedSlotWeight`].
+pub trait PackedSlot {
+    type Bits: PackedBitsOf;
+    type Group: PackedGroupOf;
+    const WEIGHT: PackedSlotWeight;
 }
 
-impl<S> AffineSlot for S
+impl<S> PackedSlot for S
 where
     S: Source<Handle: QShape2>,
-    <S::Handle as QShape2>::Bits: AffineBitsOf,
-    <S::Handle as QShape2>::Group: AffineGroupOf,
+    <S::Handle as QShape2>::Bits: PackedBitsOf,
+    <S::Handle as QShape2>::Group: PackedGroupOf,
 {
     type Bits = <S::Handle as QShape2>::Bits;
     type Group = <S::Handle as QShape2>::Group;
-    const WEIGHT: AffineSlotWeight = AffineSlotWeight {
+    const WEIGHT: PackedSlotWeight = PackedSlotWeight {
         ix: S::IX,
         n: <<S::Handle as QShape2>::N as DimN>::N,
         k: <<S::Handle as QShape2>::K as DimN>::N,
-        bits: <Self::Bits as AffineBitsOf>::BITS,
-        group: <Self::Group as AffineGroupOf>::GROUP,
+        bits: <Self::Bits as PackedBitsOf>::BITS,
+        group: <Self::Group as PackedGroupOf>::GROUP,
     };
 }
 
 /// The bake's codes for slot `S` are `S`'s: `B` and `G` the markers the bake minted, which must
 /// be the slot's handle's (E0271 where they are not).
-pub const fn affine_codes_agree<S: AffineSlot<Bits = B, Group = G>, B, G>() {}
+pub const fn packed_codes_agree<S: PackedSlot<Bits = B, Group = G>, B, G>() {}
 
 /// The bake's `(N, K)` for slot `S`'s affine matmuls are `S`'s: `N` and `K` the numbers it baked
 /// the kernels at, as types, which must be the numbers of the slot's handle's dims (E0271 where
 /// they are not).
-pub const fn affine_dims_agree<S, N, K>()
+pub const fn packed_dims_agree<S, N, K>()
 where
-    S: AffineSlot + Source<Handle: QShape2>,
+    S: PackedSlot + Source<Handle: QShape2>,
     <S::Handle as QShape2>::N: Dim<Num = N>,
     <S::Handle as QShape2>::K: Dim<Num = K>,
 {
 }
 
 /// Slot `S` is read by an int4-only kernel: its codes must be 4 bits (E0277 where not).
-pub const fn int4_codes<S: AffineSlot<Bits: Int4>>() {}
+pub const fn int4_codes<S: PackedSlot<Bits: Int4>>() {}
 
 /// Slot `S` is read by a matrix-unit kernel: its group must be one they take (E0277 where not).
-pub const fn nax_group<S: AffineSlot<Group: NaxGroup>>() {}
+pub const fn nax_group<S: PackedSlot<Group: NaxGroup>>() {}
 pub use scratchy_tensors::typed::{Act, Extent, ExtentAt, Hosts};
 
 /// An arena colour: its slot, and the bytes its buffer holds, the largest of the extents it hosts.

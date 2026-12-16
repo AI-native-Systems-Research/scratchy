@@ -3622,9 +3622,8 @@ fn emu_prefill_lx_width(fuf: &Fuf, model: &ModelParams, prefix_len: u32) -> u32 
         if is_lm_head_tail {
             continue; // the prefill lm-head fold runs it at m=1
         }
-        if matches!(
-            scratchy_forward_compiler_macro::weight_vocab::weight_storage_of(node),
-            Some(scratchy_forward_compiler_macro::quantization::StorageFormat::Fp8 { .. })
+        if scratchy_forward_compiler_macro::weight_vocab::weight_storage_of(node).is_some_and(
+            |storage| scratchy_triton_splice::E4M3_PER_CHANNEL_ROW.accepts(&storage.scheme()),
         ) {
             fp8_ns.push(n);
         }
@@ -4144,25 +4143,21 @@ pub(crate) fn dump_wavefront_mega(
         // wired) genuinely has NO superdsc bundle — skip THIS preset (return no bundle). This
         // is NOT the silent-green bug the panic below guards against: DENSE models never hit
         // UnsupportedWeight, so a dense regression still panics; only quant presets are skipped.
-        // The bridge now lowers MLX-affine gemms (for the GPU target's static-tape
-        // path); the superdsc emitter here still has no affine
-        // realization — skip the preset exactly as the bridge's refusal used
-        // to, rather than letting a packed weight flow into a dense-only
-        // emitter.
+        // The bridge lowers every gemm at its weight's scheme; the superdsc emitter here
+        // realizes the schemes a row of spyre's gemm kernels computes alone — skip any
+        // other preset (MLX-affine) rather than letting a packed weight flow into an
+        // emitter with no row for it.
         Ok(l)
-            if l.input.ops.iter().any(|od| {
-                matches!(
-                    od.op,
-                    scratchy_subtile::subtile_ir::SubOp::MatmulTile {
-                        weight: scratchy_subtile::lower::GemmWeight::Affine { .. },
-                        ..
-                    }
-                )
+            if l.input.ops.iter().any(|od| match &od.op {
+                scratchy_subtile::subtile_ir::SubOp::MatmulTile { weight, .. } => {
+                    !scratchy_triton_splice::gemm_runs(weight)
+                }
+                _ => false,
             }) =>
         {
             eprintln!(
-                "[wavefront] {stem}: no superdsc bundle — affine-quantized \
-                 weights have no realization on this path; preset skipped"
+                "[wavefront] {stem}: no superdsc bundle — a gemm weight's scheme has no row \
+                 on this path; preset skipped"
             );
             return;
         }
@@ -7655,8 +7650,8 @@ mod tests {
             } else {
                 match variant_of(arch, stem, preset) {
                     Some(model) => model,
-                    // Load-or-refuse: a mixed-bit variant skips under a
-                    // backend that can't lower it.
+                    // Load-or-refuse: a variant of a per-module storage map
+                    // skips under a backend that can't lower it.
                     None => continue,
                 }
             };

@@ -108,7 +108,7 @@ pub fn one_layer_input_shaped(h: u32, kv: u32, i: u32, hd: u32) -> LoweringInput
             OpDesc::literal(
                 SubOp::MatmulTile {
                     n: h,
-                    weight: crate::lower::GemmWeight::Dense,
+                    weight: crate::lower::GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Op(0), InputRef::Ext(2)],
@@ -117,7 +117,7 @@ pub fn one_layer_input_shaped(h: u32, kv: u32, i: u32, hd: u32) -> LoweringInput
             OpDesc::literal(
                 SubOp::MatmulTile {
                     n: kv,
-                    weight: crate::lower::GemmWeight::Dense,
+                    weight: crate::lower::GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Op(0), InputRef::Ext(3)],
@@ -126,7 +126,7 @@ pub fn one_layer_input_shaped(h: u32, kv: u32, i: u32, hd: u32) -> LoweringInput
             OpDesc::literal(
                 SubOp::MatmulTile {
                     n: kv,
-                    weight: crate::lower::GemmWeight::Dense,
+                    weight: crate::lower::GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Op(0), InputRef::Ext(4)],
@@ -174,7 +174,7 @@ pub fn one_layer_input_shaped(h: u32, kv: u32, i: u32, hd: u32) -> LoweringInput
             OpDesc::literal(
                 SubOp::MatmulTile {
                     n: h,
-                    weight: crate::lower::GemmWeight::Dense,
+                    weight: crate::lower::GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Op(6), InputRef::Ext(9)],
@@ -198,7 +198,7 @@ pub fn one_layer_input_shaped(h: u32, kv: u32, i: u32, hd: u32) -> LoweringInput
             OpDesc::literal(
                 SubOp::MatmulTile {
                     n: i,
-                    weight: crate::lower::GemmWeight::Dense,
+                    weight: crate::lower::GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Op(9), InputRef::Ext(11)],
@@ -207,7 +207,7 @@ pub fn one_layer_input_shaped(h: u32, kv: u32, i: u32, hd: u32) -> LoweringInput
             OpDesc::literal(
                 SubOp::MatmulTile {
                     n: i,
-                    weight: crate::lower::GemmWeight::Dense,
+                    weight: crate::lower::GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Op(9), InputRef::Ext(12)],
@@ -218,7 +218,7 @@ pub fn one_layer_input_shaped(h: u32, kv: u32, i: u32, hd: u32) -> LoweringInput
             OpDesc::literal(
                 SubOp::MatmulTile {
                     n: h,
-                    weight: crate::lower::GemmWeight::Dense,
+                    weight: crate::lower::GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Op(12), InputRef::Ext(13)],
@@ -316,7 +316,7 @@ pub fn mlp_sublayer(h: u32, i: u32) -> LoweringInput {
         OpDesc::literal(
             SubOp::MatmulTile {
                 n,
-                weight: crate::lower::GemmWeight::Dense,
+                weight: crate::lower::GemmWeight::DENSE,
             },
             1,
             vec![InputRef::Op(act), InputRef::Ext(w)],
@@ -375,7 +375,7 @@ pub fn routed_block(hidden: u32, inter: u32, experts: u32, k: u32) -> LoweringIn
         proj,
         n,
         k: top,
-        weight: crate::lower::ExpertWeight::Dense,
+        weight: crate::lower::ExpertWeight::DENSE,
         bundle,
     };
     let op = |op, inputs| OpDesc::literal(op, 1, inputs);
@@ -396,7 +396,7 @@ pub fn routed_block(hidden: u32, inter: u32, experts: u32, k: u32) -> LoweringIn
             op(
                 SubOp::MatmulTile {
                     n: experts,
-                    weight: crate::lower::GemmWeight::Dense,
+                    weight: crate::lower::GemmWeight::DENSE,
                 },
                 vec![Ext(X), Ext(ROUTER)],
             ),
@@ -491,7 +491,7 @@ pub fn vocab_projection(h: u32, v: u32) -> LoweringInput {
             OpDesc::literal(
                 SubOp::MatmulTile {
                     n: v,
-                    weight: crate::lower::GemmWeight::Dense,
+                    weight: crate::lower::GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Op(0), InputRef::Ext(2)],
@@ -548,7 +548,7 @@ pub fn mlp_chain_distinct_m(n: u32, h: u32, m: u32) -> LoweringInput {
         ops.push(OpDesc::literal(
             SubOp::MatmulTile {
                 n: h,
-                weight: crate::lower::GemmWeight::Dense,
+                weight: crate::lower::GemmWeight::DENSE,
             },
             m,
             vec![InputRef::Op(base_op), InputRef::Ext(w)],
@@ -822,7 +822,7 @@ pub fn gemm_m1_only_input() -> LoweringInput {
         ops: vec![OpDesc::literal(
             SubOp::MatmulTile {
                 n,
-                weight: crate::lower::GemmWeight::Dense,
+                weight: crate::lower::GemmWeight::DENSE,
             },
             1,
             vec![InputRef::Ext(0), InputRef::Ext(1)],

@@ -1017,7 +1017,11 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             SubOp::MatmulTile { n, weight } => {
                 std::mem::discriminant(self).hash(h);
                 n.hash(h);
-                std::mem::discriminant(weight).hash(h);
+                // The scheme's tensors, their numbers and blocks masked.
+                let scheme = weight.scheme();
+                let dense = matches!(scheme.codes, scratchy_tensors::stored::CodesElem::Act);
+                (dense, scheme.scale.is_some(), scheme.offset.is_some()).hash(h);
+                scheme.act.is_some().hash(h);
             }
             SubOp::ExpertMatmul {
                 proj,
@@ -1040,17 +1044,10 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
         use std::hash::Hash;
         std::mem::discriminant(self).hash(h);
         match self {
-            // The weight's storage scheme IS part of the class: a 4-bit and an
-            // 8-bit affine matmul are different programs. Without this, OptiQ's
-            // mixed-precision layers all hash alike and re-roll onto one body.
-            SubOp::MatmulTile { n, weight } => {
-                n.hash(h);
-                std::mem::discriminant(weight).hash(h);
-                if let crate::lower::GemmWeight::Affine { affine } = weight {
-                    affine.bits().get().hash(h);
-                    affine.group().get().hash(h);
-                }
-            }
+            // The weight's storage scheme IS part of the class: matmuls of 4-bit
+            // and of 8-bit codes are different programs. Without this, a per-module
+            // storage map's layers all hash alike and re-roll onto one body.
+            SubOp::MatmulTile { n, weight } => (n, weight).hash(h),
             // No attributes: the discriminant is the whole class.
             SubOp::SumReduce { .. }
             | SubOp::SiluMul
@@ -1102,12 +1099,7 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
                 n,
                 weight,
             } => {
-                (heads.get(), k, n).hash(h);
-                std::mem::discriminant(weight).hash(h);
-                if let crate::lower::GemmWeight::Affine { affine } = weight {
-                    affine.bits().get().hash(h);
-                    affine.group().get().hash(h);
-                }
+                (heads.get(), k, n, weight).hash(h);
             }
             SubOp::RouterNorm { eps, router } => (eps.to_bits(), router).hash(h),
             SubOp::RouterLogits { experts, router } => (experts, router).hash(h),
@@ -1117,30 +1109,15 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             SubOp::RouteScale { scale } => scale.to_bits().hash(h),
             SubOp::RouteExpertScale { router } => router.hash(h),
             SubOp::ExpertSort { experts, k, bundle } => (experts, k, bundle).hash(h),
-            // The per-layer expert storage is class: an 8-bit and a 4-bit layer, an affine and an
-            // MXFP4 one, are different programs.
+            // The per-layer expert storage is class: 8-bit and 4-bit codes, offset unsigned codes
+            // and E2M1 ones under an E8M0 scale, are different programs.
             SubOp::ExpertMatmul {
                 proj,
                 n,
                 k,
                 weight,
                 bundle,
-            } => match weight {
-                crate::lower::ExpertWeight::Affine(quant) => (
-                    proj,
-                    n,
-                    k,
-                    quant.codes().format(),
-                    quant.group().get(),
-                    quant.bits().get(),
-                    bundle,
-                )
-                    .hash(h),
-                crate::lower::ExpertWeight::Dense => (proj, n, k, bundle).hash(h),
-                crate::lower::ExpertWeight::Fp8Dynamic => {
-                    (proj, n, k, bundle, std::mem::discriminant(weight)).hash(h)
-                }
-            },
+            } => (proj, n, k, weight, bundle).hash(h),
             SubOp::ExpertGatedAct { act } => act.hash(h),
             SubOp::ExpertAct { act } => act.hash(h),
             SubOp::ExpertCombine { hidden, shared } => (hidden, shared).hash(h),
@@ -1401,11 +1378,12 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     /// `[mr.len, nr.len]` contributed by this K-chunk.
     ///
     /// `weight` is the weight's storage SCHEME, carried on the node because it
-    /// is part of what this matmul *is*: a 4-bit and an 8-bit affine matmul are
+    /// is part of what this matmul *is*: matmuls of 4-bit and of 8-bit codes are
     /// different programs, and without it here they hash to the same re-roll
     /// class (see `reroll_class_key`) and a mixed-precision model re-rolls
-    /// layers that do not match. It is not the operand arity — fp8 is arity-3
-    /// and affine is arity-2, but `Dense` and `Affine` are both arity-2.
+    /// layers that do not match. It is not the operand arity: a weight whose scale
+    /// is its own operand is arity 3 and codes carrying their scales are arity 2,
+    /// but a dense weight and packed codes are both arity 2.
     ///
     /// `n` is the Linear's full output width N — the op's output columns as the front end
     /// states it. A tile of the matmul keeps its Linear's `n`.
@@ -1768,7 +1746,7 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
         bundle: ExpertBundle,
     },
     /// One projection of each pair's expert, `n` wide. `inputs` = `[rows, routing, experts]`,
-    /// with a 4th, the bank's scale source, for an affine bank whose front end binds one.
+    /// with a 4th, the bank's scale source, for a bank whose front end binds its scale apart.
     ExpertMatmul {
         proj: ExpertProj,
         n: u32,
@@ -2191,22 +2169,14 @@ impl<F: RopeForm> SubtileIR<F> {
         F::TAG
     }
 
-    /// Every fp8 weight payload the graph's matmuls read: input 1 of each fp8 W8A8
-    /// `MatmulTile` (`[act, weight_fp8, weight_scale]`). The one statement every reader (the
-    /// placement's 1-byte footprint, the re-tile descriptor, the folds that must not rescale a
+    /// Every quantized weight payload the graph's matmuls read: input 1 of each `MatmulTile` whose
+    /// activation is quantized (`[act, weight codes, weight scale]`). The one statement every
+    /// reader (the placement's footprint, the re-tile descriptor, the folds that must not rescale a
     /// quantized payload) takes.
-    pub fn fp8_weight_payloads(&self) -> std::collections::BTreeSet<TensorId> {
+    pub fn quantized_payloads(&self) -> std::collections::BTreeSet<TensorId> {
         self.nodes
             .iter()
-            .filter(|n| {
-                matches!(
-                    n.op,
-                    SubOp::MatmulTile {
-                        weight: crate::lower::GemmWeight::Fp8Dynamic,
-                        ..
-                    }
-                )
-            })
+            .filter(|n| matches!(n.op, SubOp::MatmulTile { weight, .. } if weight.scheme().act.is_some()))
             .map(|n| n.inputs[1].tensor)
             .collect()
     }
@@ -5078,10 +5048,11 @@ pub fn lower_region(
                     },
                 },
             ];
-            if matches!(weight, crate::lower::GemmWeight::Fp8Dynamic) {
-                // fp8 W8A8: carry the PER-CHANNEL weight_scale (desc.inputs[2], shape [N,1]) as the
-                // MatmulTile's THIRD input, so `lower_matmul_node` sees arity-3 == fp8 and dequants via
-                // `Fp8W8A8Dequant` (w_scale[n]). Dense matmul stays arity-2 [act, W] (byte-identical).
+            if weight.scheme().act.is_some() {
+                // A quantized activation (W8A8): carry the weight's scale (desc.inputs[2]) as the
+                // MatmulTile's THIRD input, applied after the quantized product (`a_scale ·
+                // w_scale`). Every other matmul stays arity-2 [act, W]: a weight-only scheme's
+                // scales resolve from its weight source by role.
                 let (ws_t, ws_r, ws_c) = resolve(desc.inputs[2], &op_tensor, &op_cols, &tensors);
                 mm_inputs.push(TensorRegion {
                     tensor: ws_t,
@@ -5697,7 +5668,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: 128,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     1,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -5832,7 +5803,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     m,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -5875,7 +5846,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     m,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -5883,7 +5854,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     m,
                     vec![InputRef::Ext(0), InputRef::Ext(2)],
@@ -6016,7 +5987,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: qdim,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     m,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -6315,7 +6286,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: 2048,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     4,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -6380,7 +6351,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: 2048,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     12,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -6439,7 +6410,7 @@ mod tests {
                 OpDesc::literal(
                     SubOp::MatmulTile {
                         n: FIXTURE_VOCAB,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     width,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -7217,7 +7188,7 @@ mod tests {
                 ops: vec![OpDesc::literal(
                     SubOp::MatmulTile {
                         n: 5,
-                        weight: crate::lower::GemmWeight::Dense,
+                        weight: crate::lower::GemmWeight::DENSE,
                     },
                     1,
                     vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -7270,7 +7241,7 @@ mod sample_rows_tests {
             ops: vec![OpDesc::literal(
                 SubOp::MatmulTile {
                     n: 5,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 m,
                 vec![InputRef::Ext(0), InputRef::Ext(1)],

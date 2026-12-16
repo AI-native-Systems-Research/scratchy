@@ -30,7 +30,7 @@ use scratchy_target_metal::quantized::{
     qmv_kernel_name,
 };
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
-use scratchy_target_metal::tape::kernel_constants::AffineCodes;
+use scratchy_target_metal::tape::kernel_constants::CodesLayout;
 
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Device = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -44,7 +44,7 @@ type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 /// original test's `execute(.., 1 /* B */, group_size, 4, ..)` call.
 /// M ≥ 2 picks the small-M band (`qmv_wide`) when `wide_ok` passes, as an
 /// M5 target does; without it the buckets take the fast kernel's fold twin.
-/// M is baked at slot 7 (`AffineQmvWideConstants`) for the wide pick.
+/// M is baked at slot 7 (`PackedQmvWideConstants`) for the wide pick.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_qmv(
     device: &Device,
@@ -58,7 +58,7 @@ fn dispatch_qmv(
     k: usize,
     group_size: u32,
     scale_dtype: ScaleDtype,
-    codes: AffineCodes,
+    codes: CodesLayout,
     wide_ok: bool,
 ) -> bool {
     let kernel = pick_qmv_kernel_wide(n as u32, k as u32, 4, m as u32, wide_ok);
@@ -195,7 +195,7 @@ fn run_qmv_bf16(
         x,
         (m, n, k),
         group_size,
-        AffineCodes::AsWritten,
+        CodesLayout::AsWritten,
         /*wide_ok=*/ true,
     )
 }
@@ -208,7 +208,7 @@ fn run_qmv_bf16_codes(
     x: &[half::bf16],
     (m, n, k): (usize, usize, usize),
     group_size: u32,
-    codes: AffineCodes,
+    codes: CodesLayout,
     wide_ok: bool,
 ) -> Option<Vec<half::bf16>> {
     let device = detect_device()?.device;
@@ -500,7 +500,7 @@ fn run_qmv_bf16_with_packed_prefix(
         k,
         group_size,
         ScaleDtype::F16,
-        AffineCodes::AsWritten,
+        CodesLayout::AsWritten,
         /*wide_ok=*/ true,
     ) {
         return Some(Vec::new());
@@ -835,7 +835,7 @@ fn run_qmv_bf16_s_bf16(
         k,
         group_size,
         ScaleDtype::Bf16,
-        AffineCodes::AsWritten,
+        CodesLayout::AsWritten,
         /*wide_ok=*/ true,
     ) {
         return Some(Vec::new());
@@ -930,7 +930,7 @@ fn affine_qmv_generic_b4_bf16_s_bf16_matches_cpu_reference() {
 /// ships: Granite 4.1's mlx-community 4bit checkpoints are g32, and a g32
 /// build failed at bake when only gs 64 was instantiated. Only an M5 picks
 /// this kernel, and an M5 stores 4-bit codes offset-8, so each case also
-/// runs on XOR-0x88 codes under `AffineCodes::Offset8` and must match the
+/// runs on XOR-0x88 codes under `CodesLayout::Offset8` and must match the
 /// as-written run exactly.
 #[test]
 fn affine_qmv_wide_b4_bf16_matches_cpu_reference_at_every_group_size() {
@@ -959,7 +959,7 @@ fn affine_qmv_wide_b4_bf16_matches_cpu_reference_at_every_group_size() {
                     /*wide_ok=*/ true,
                 )
             };
-            let Some(as_written) = run(&packed, AffineCodes::AsWritten) else {
+            let Some(as_written) = run(&packed, CodesLayout::AsWritten) else {
                 eprintln!("skipping: no Metal 4 GPU");
                 return;
             };
@@ -973,7 +973,7 @@ fn affine_qmv_wide_b4_bf16_matches_cpu_reference_at_every_group_size() {
             );
             let offset8: Vec<u8> = packed.iter().map(|b| b ^ 0x88).collect();
             assert_eq!(
-                run(&offset8, AffineCodes::Offset8),
+                run(&offset8, CodesLayout::Offset8),
                 Some(as_written),
                 "qmv_wide offset-8 gs={group_size} M={m}"
             );
@@ -985,7 +985,7 @@ fn affine_qmv_wide_b4_bf16_matches_cpu_reference_at_every_group_size() {
 /// pre-gen-15 target decodes with — `wide_ok` false, the pick `qmv_kernel_wide` makes
 /// there. The same `qmv_fast_impl` at MLX's 8-row threadgroups, so the parity bound is
 /// the one-row test's. Each case also runs on XOR-0x88 codes under
-/// `AffineCodes::Offset8` and must match the as-written run exactly.
+/// `CodesLayout::Offset8` and must match the as-written run exactly.
 #[test]
 fn affine_qmv_fast_fold_b4_bf16_matches_cpu_reference() {
     let (n, k) = (64, 512);
@@ -1011,7 +1011,7 @@ fn affine_qmv_fast_fold_b4_bf16_matches_cpu_reference() {
                     /*wide_ok=*/ false,
                 )
             };
-            let Some(as_written) = run(&packed, AffineCodes::AsWritten) else {
+            let Some(as_written) = run(&packed, CodesLayout::AsWritten) else {
                 eprintln!("skipping: no Metal 4 GPU");
                 return;
             };
@@ -1025,7 +1025,7 @@ fn affine_qmv_fast_fold_b4_bf16_matches_cpu_reference() {
             );
             let offset8: Vec<u8> = packed.iter().map(|b| b ^ 0x88).collect();
             assert_eq!(
-                run(&offset8, AffineCodes::Offset8),
+                run(&offset8, CodesLayout::Offset8),
                 Some(as_written),
                 "qmv_fast fold twin offset-8 gs={group_size} M={m}"
             );
@@ -1053,18 +1053,18 @@ fn affine_qmv_b4_offset8_codes_match_as_written() {
                 /*wide_ok=*/ true,
             )
         };
-        let Some(as_written) = run(&packed, AffineCodes::AsWritten) else {
+        let Some(as_written) = run(&packed, CodesLayout::AsWritten) else {
             eprintln!("skipping: no Metal 4 GPU");
             return;
         };
         assert!(!as_written.is_empty(), "no MTL4 queue");
         let offset8: Vec<u8> = packed.iter().map(|b| b ^ 0x88).collect();
         assert_ne!(
-            run(&offset8, AffineCodes::AsWritten).as_ref(),
+            run(&offset8, CodesLayout::AsWritten).as_ref(),
             Some(&as_written)
         );
         assert_eq!(
-            run(&offset8, AffineCodes::Offset8),
+            run(&offset8, CodesLayout::Offset8),
             Some(as_written),
             "m={m} n={n} k={k}"
         );
@@ -1094,12 +1094,12 @@ fn a_narrow_projection_fast_matvec_row_is_the_one_row_bits() {
     let (n, k, gs) = (48usize, 5120usize, 64usize);
     let m_max = 64usize;
     let (packed, scales, biases, x) = make_inputs_bf16(0x27BA_B5EED, n, k, m_max, gs);
-    // The tape's codes on this chip: offset-8 (`AffineCodes::of`), stored XOR 0x88.
-    let codes = AffineCodes::of(Some(&dev.profile), 4);
+    // The tape's codes on this chip: offset-8 (`CodesLayout::of`), stored XOR 0x88.
+    let codes = CodesLayout::of(Some(&dev.profile), 4);
     let stored: Vec<u8> = match codes {
-        AffineCodes::Offset8 => packed.iter().map(|b| b ^ 0x88).collect(),
-        AffineCodes::AsWritten => packed.clone(),
-        AffineCodes::Planes { .. } => unreachable!("`AffineCodes::of` never stores planes"),
+        CodesLayout::Offset8 => packed.iter().map(|b| b ^ 0x88).collect(),
+        CodesLayout::AsWritten => packed.clone(),
+        CodesLayout::Planes { .. } => unreachable!("`CodesLayout::of` never stores planes"),
     };
     let as_bytes =
         |v: &[half::f16]| -> Vec<u8> { v.iter().flat_map(|h| h.to_le_bytes()).collect() };

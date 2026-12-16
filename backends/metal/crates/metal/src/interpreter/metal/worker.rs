@@ -478,7 +478,7 @@ pub enum WorkerError {
     WeightLookupFailed { reason: &'static str },
     /// A command's MLX-affine codes operand could not be bound stored the
     /// way its kernel reads them.
-    AffineCodes(crate::metal_allocator::AffineCodesBindError),
+    CodesLayout(crate::metal_allocator::CodesBindError),
     /// A model source a tape binds did not resolve at load.
     SourceUnresolved {
         ix: SourceIx,
@@ -544,7 +544,7 @@ impl std::fmt::Display for WorkerError {
                 "MetalWorker: bucket {bucket_index} command {command_index} \
                  references arena slot {slot} but arena has only {arena_len} slots"
             ),
-            Self::AffineCodes(e) => write!(f, "MetalWorker: {e}"),
+            Self::CodesLayout(e) => write!(f, "MetalWorker: {e}"),
             Self::WeightLookupFailed { reason } => {
                 write!(f, "MetalWorker: weight lookup: {reason}")
             }
@@ -1502,7 +1502,7 @@ fn is_fused(id: StepKernel) -> bool {
         id,
         K::FusedAddRmsNorm
             | K::FusedGateUpSiluMul
-            | K::AffineQmvGated
+            | K::PackedQmvGated
             | K::RopeAppendNormed
             | K::NormAddScalarMul
             | K::AttentionDecodeInt8
@@ -1519,7 +1519,7 @@ fn kernel_kind(id: StepKernel) -> KernelKind {
         return KernelKind::Gemm;
     };
     match id {
-        K::Embed | K::AffineEmbed | K::EmbeddingGather | K::MmEmbedSplice => KernelKind::Embed,
+        K::Embed | K::PackedEmbed | K::EmbeddingGather | K::MmEmbedSplice => KernelKind::Embed,
         K::RmsNorm | K::RmsNormUnit | K::FusedAddRmsNorm | K::NormAddScalarMul | K::RowProgram => {
             KernelKind::Norm
         }
@@ -1537,25 +1537,25 @@ fn kernel_kind(id: StepKernel) -> KernelKind {
         | K::AttentionPrefillSdpaPaged => KernelKind::Attention,
         K::GatedDeltaNet => KernelKind::GatedDeltaNet,
         K::NormedGemv
-        | K::AffineQmvQuad
-        | K::AffineQmvFast
-        | K::AffineQmvWide
-        | K::AffineQmvTiny
-        | K::AffineQmv
-        | K::AffineQmvGated
-        | K::AffineQmmT
-        | K::AffineGatherQmmT
-        | K::AffineGatherQmmTNax
-        | K::AffineQmmTSplitK
-        | K::AffineQmmTNax
-        | K::AffineQmmSmallM
-        | K::AffineW4a8Quant
-        | K::AffineQmmW4a8
-        | K::AffineQmmW8a8
-        | K::AffineGatherW4a8Quant
-        | K::AffineGatherQmmW4a8
-        | K::AffineGatherQmvFast
-        | K::AffineGatherQmv
+        | K::PackedQmvQuad
+        | K::PackedQmvFast
+        | K::PackedQmvWide
+        | K::PackedQmvTiny
+        | K::PackedQmv
+        | K::PackedQmvGated
+        | K::PackedQmmT
+        | K::PackedGatherQmmT
+        | K::PackedGatherQmmTNax
+        | K::PackedQmmTSplitK
+        | K::PackedQmmTNax
+        | K::PackedQmmSmallM
+        | K::PackedW4a8Quant
+        | K::PackedQmmW4a8
+        | K::PackedQmmW8a8
+        | K::PackedGatherW4a8Quant
+        | K::PackedGatherQmmW4a8
+        | K::PackedGatherQmvFast
+        | K::PackedGatherQmv
         | K::SplitKReduceSum => KernelKind::Gemm,
         K::MoeWeightedSum
         | K::MoeGroupOffsets
@@ -1567,7 +1567,7 @@ fn kernel_kind(id: StepKernel) -> KernelKind {
         | K::GateSplit
         | K::ArgPartitionTopK
         | K::TakeAlongAxis => KernelKind::Moe,
-        K::FusedGateUpSiluMul | K::SiluMul | K::GeluMul | K::AffineGatherW4a8ActQuant => {
+        K::FusedGateUpSiluMul | K::SiluMul | K::GeluMul | K::PackedGatherW4a8ActQuant => {
             KernelKind::Mlp
         }
         K::GatherSampledRows | K::PutSampledRowsBack | K::Softmax | K::SliceTrailingColsU32 => {
@@ -1790,11 +1790,11 @@ impl ResolvedSources {
                     .ok_or(miss(SourceMiss::NoFamily))?;
                 // MLX-affine packed codes bind stored the way each reading command's kernel
                 // reads them — every reader, so two that disagree refuse the load.
-                if bundle.is_affine_codes(which) {
+                if bundle.is_packed_codes(which) {
                     let tensor = bundle.tensor(which).ok_or(miss(SourceMiss::NoTensor))?;
-                    let codes = crate::tape::kernel_constants::AffineCodes::of_constants(constants);
+                    let codes = crate::tape::kernel_constants::CodesLayout::of_constants(constants);
                     let at = allocator
-                        .bind_affine_codes(tensor.raw_ptr(), tensor.size_bytes(), codes)
+                        .bind_codes(tensor.raw_ptr(), tensor.size_bytes(), codes)
                         .inspect_err(|e| {
                             tracing::error!(
                                 "binding {} {which:?} of layer {}: {} reads it {codes:?}: {e}",
@@ -1803,7 +1803,7 @@ impl ResolvedSources {
                                 reader
                             )
                         })
-                        .map_err(WorkerError::AffineCodes)?;
+                        .map_err(WorkerError::CodesLayout)?;
                     table.entry((ix, which, layer)).or_insert(at);
                 } else if let Entry::Vacant(v) = table.entry((ix, which, layer)) {
                     let tensor = bundle.tensor(which).ok_or(miss(SourceMiss::NoTensor))?;

@@ -51,7 +51,7 @@ impl DequantDtype {
 /// `interpreter::metal::mod` re-export) keep resolving via this path.
 pub use scratchy_tensors::ScaleDtype;
 
-use crate::tape::ids::{AffineBits, AffineGroupSize, Int4Bits};
+use crate::tape::ids::{Int4Bits, PackedBits, PackedGroupSize};
 
 // ─────────────────────────────────────────────────────────────────
 // Decode-bucket qmv dispatcher — port of `quantized.cpp:1365
@@ -320,8 +320,8 @@ pub fn qmv_kernel_static_name(
     kernel: QmvKernel,
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    bits: AffineBits,
-    group_size: AffineGroupSize,
+    bits: PackedBits,
+    group_size: PackedGroupSize,
 ) -> &'static str {
     let (bits, group_size) = (bits.get(), group_size.get());
     let key = (kernel, dtype, scale_dtype, group_size, bits);
@@ -379,7 +379,7 @@ pub fn qmv_kernel_static_name(
 // ─────────────────────────────────────────────────────────────────
 // `get_qmv_batch_limit` — port of `quantized.cpp:84`. Decides where
 // the matvec / matmul boundary sits per arch generation. Used by
-// `lower_one` to choose between `Instruction::AffineQmm` (matvec
+// `lower_one` to choose between `Instruction::PackedQmm` (matvec
 // branch) and `Instruction::Gemm`-equivalent (matmul branch).
 // ─────────────────────────────────────────────────────────────────
 
@@ -599,8 +599,8 @@ pub fn pick_qmm_t_kernel(
     n: u32,
     k: u32,
     b: u32,
-    group: AffineGroupSize,
-    bits: AffineBits,
+    group: PackedGroupSize,
+    bits: PackedBits,
     is_nax: bool,
 ) -> QmmTKernel {
     let group_size = group.get();
@@ -647,7 +647,7 @@ pub fn pick_qmm_t_batch_kernel(
     fewest_rows: std::num::NonZeroU32,
     n: u32,
     k: u32,
-    group: AffineGroupSize,
+    group: PackedGroupSize,
     is_nax: bool,
 ) -> QmmTBatchKernel {
     // NAX's 64×64 tiling wastes work and yields too few threadgroups at
@@ -722,8 +722,8 @@ pub fn qmm_t_kernel_static_name(
     kernel: QmmTKernel,
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    bits: AffineBits,
-    group: AffineGroupSize,
+    bits: PackedBits,
+    group: PackedGroupSize,
     aligned_n: bool,
 ) -> &'static str {
     // A split-K kernel names the int4 width it was picked for.
@@ -813,7 +813,7 @@ impl QmmN {
     }
 
     /// Its weight's width and group.
-    pub fn format(self) -> (AffineBits, AffineGroupSize) {
+    pub fn format(self) -> (PackedBits, PackedGroupSize) {
         qmm_n::AFFINE_QMM_N_TYPED[self.0]
     }
 
@@ -837,11 +837,11 @@ impl QmmNNax {
     /// The matrix unit's kernel at the simdgroup one's format, for an `n`-wide, `k`-deep matmul;
     /// `None` where it takes no such matmul.
     pub fn at(n: u32, k: u32, simdgroup: QmmN) -> Option<Self> {
-        let format = qmm_n::AFFINE_QMM_N_FORMATS[simdgroup.0];
+        let format = qmm_n::AFFINE_QMM_N_TYPED[simdgroup.0];
         let whole = n.is_multiple_of(Self::TILE) && k.is_multiple_of(Self::TILE);
         whole
             .then(|| {
-                qmm_n::AFFINE_QMM_N_NAX_FORMATS
+                qmm_n::AFFINE_QMM_N_NAX_TYPED
                     .iter()
                     .position(|f| *f == format)
             })
@@ -1264,12 +1264,12 @@ impl W4a8Rows {
 /// A kernel's `_s_` infix for weights stored `format`: their scales' own dtype — the model's float
 /// scale dtype, or `e8m0` for MXFP4's exponent bytes.
 pub fn codes_scale_infix(
-    format: scratchy_tensors::CodesFormat,
+    format: crate::tape::codes::CodesFormat,
     scale_dtype: ScaleDtype,
 ) -> &'static str {
     match format.scale() {
-        scratchy_tensors::CodesScale::Float => scale_dtype.symbol_infix(),
-        scratchy_tensors::CodesScale::E8m0 => "e8m0",
+        crate::tape::codes::CodesScale::Float => scale_dtype.symbol_infix(),
+        crate::tape::codes::CodesScale::E8m0 => "e8m0",
     }
 }
 
@@ -1360,7 +1360,7 @@ pub const MXFP4_GROUPED_SPLIT: W4a8SplitK = W4a8SplitK::Ways4;
 pub fn mxfp4_gather_qmm_w4a8_splitk_static_name(
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    codes: scratchy_tensors::Codes,
+    codes: crate::tape::codes::Codes,
     split: W4a8SplitK,
 ) -> &'static str {
     use std::collections::HashMap;
@@ -1368,7 +1368,7 @@ pub fn mxfp4_gather_qmm_w4a8_splitk_static_name(
     type Key = (
         DequantDtype,
         ScaleDtype,
-        scratchy_tensors::Codes,
+        crate::tape::codes::Codes,
         W4a8SplitK,
     );
     static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
@@ -1385,7 +1385,7 @@ pub fn mxfp4_gather_qmm_w4a8_splitk_static_name(
                     codes.format().mode(),
                     dtype.symbol_infix(),
                     codes_scale_infix(codes.format(), scale_dtype),
-                    codes.group(),
+                    codes.group().get(),
                     split.ways(),
                 )
                 .into_boxed_str(),
@@ -1479,8 +1479,8 @@ pub fn qmm_t_kernel_static_name_with_compute(
     act_dtype: DequantDtype,
     compute_dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    bits: AffineBits,
-    group_size: AffineGroupSize,
+    bits: PackedBits,
+    group_size: PackedGroupSize,
     aligned_n: bool,
 ) -> &'static str {
     if compute_dtype == act_dtype {
@@ -1501,7 +1501,7 @@ pub fn qmm_t_kernel_static_name_with_compute(
     // request a compute-flip for bits!=4 (see the `bits_v == 4` gate on the
     // M1 f16 flip in lowering). This makes the mis-dispatch structurally
     // impossible rather than a release-elided debug_assert.
-    if bits != AffineBits::B4 {
+    if bits != PackedBits::B4 {
         return qmm_t_kernel_static_name(
             kernel,
             act_dtype,
@@ -1986,8 +1986,8 @@ mod tests {
             2048,
             2048,
             1,
-            AffineGroupSize::new(64).unwrap(),
-            AffineBits::new(4).unwrap(),
+            PackedGroupSize::new(64).unwrap(),
+            PackedBits::new(4).unwrap(),
             false,
         );
         assert!(matches!(k, QmmTKernel::SplitK { split_k: 4, .. }));
@@ -1999,8 +1999,8 @@ mod tests {
             2048,
             2048,
             2,
-            AffineGroupSize::new(64).unwrap(),
-            AffineBits::new(4).unwrap(),
+            PackedGroupSize::new(64).unwrap(),
+            PackedBits::new(4).unwrap(),
             false,
         );
         assert_eq!(k, QmmTKernel::Standard);
@@ -2012,8 +2012,8 @@ mod tests {
             2048,
             2048,
             1,
-            AffineGroupSize::new(64).unwrap(),
-            AffineBits::new(4).unwrap(),
+            PackedGroupSize::new(64).unwrap(),
+            PackedBits::new(4).unwrap(),
             false,
         );
         assert_eq!(k, QmmTKernel::Standard);
@@ -2131,8 +2131,8 @@ mod tests {
                 n,
                 k,
                 1,
-                AffineGroupSize::new(64).unwrap(),
-                AffineBits::new(4).unwrap(),
+                PackedGroupSize::new(64).unwrap(),
+                PackedBits::new(4).unwrap(),
                 true,
             )
         };
@@ -2146,8 +2146,8 @@ mod tests {
                 128,
                 2816,
                 1,
-                AffineGroupSize::new(64).unwrap(),
-                AffineBits::new(4).unwrap(),
+                PackedGroupSize::new(64).unwrap(),
+                PackedBits::new(4).unwrap(),
                 true
             ),
             QmmTKernel::Nax(NaxDequant::Loader)

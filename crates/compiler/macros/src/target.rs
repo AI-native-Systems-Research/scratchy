@@ -47,8 +47,8 @@ pub struct DispatchCx<'a> {
     pub arch_rows: &'a dyn Fn(TokenStream) -> Vec<TokenStream>,
 }
 
-/// A model's weights struct with the affine rows its fingerprint gate carries.
-pub type WeightsStruct = (TokenStream, Vec<(String, u32, u32)>);
+/// A model's weights struct with the packed rows its fingerprint gate carries.
+pub type WeightsStruct = (TokenStream, Vec<crate::quantization::PackedRow>);
 
 /// What a target that derives a model's weights struct itself reads.
 pub struct StructCx<'a> {
@@ -154,16 +154,16 @@ pub trait TargetEmitter: Sync {
         Ok(())
     }
 
-    /// Whether the target lowers the quant preset `preset` (`quant/<preset>`). A preset it does
-    /// not lower is no variant of any model.
-    fn lowers_preset(&self, preset: &str) -> bool {
-        let _ = preset;
+    /// Whether the target lowers a quant preset (`quant/<preset>`) that states `storages`: whether
+    /// its rows compute every one. A preset it does not lower is no variant of any model.
+    fn lowers_preset(&self, storages: &[crate::quantization::Storage]) -> bool {
+        let _ = storages;
         true
     }
 
-    /// Whether the target lowers an affine checkpoint whose modules differ in width (a
-    /// per-module override map). A target that does not refuses the model at its config.
-    fn lowers_mixed_bit_affine(&self) -> bool {
+    /// Whether the target lowers a quantization that states its modules' storages apart (a
+    /// per-module map). A target that does not refuses the model at its config.
+    fn lowers_module_storages(&self) -> bool {
         false
     }
 

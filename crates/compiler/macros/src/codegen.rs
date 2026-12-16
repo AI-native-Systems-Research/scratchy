@@ -31,6 +31,7 @@ use syn::Ident;
 use crate::classified::{OpKind, Program, UnrollIndex, WeightId};
 use crate::config::ModelParams;
 use crate::fuf::{Fuf, FufInput};
+use crate::quantization::{PackedRow, PackedWidth, Storage};
 use crate::weight_vocab::{WeightAccessor, WeightKind};
 use crate::workload::{WorkloadPoint, WorkloadPoints};
 
@@ -219,7 +220,7 @@ enum FieldLoad {
     /// A plain dense GpuTensor read verbatim via `gw.take` (the on-disk key is `<prefix>` itself —
     /// an `nn.Parameter`): gpt-oss's per-layer attention sinks, a
     /// DFlash2 drafter's per-layer convolution base kernels and its selector's codebooks. Never
-    /// quantized, so [`affine_tensors_of`] lists no row for it.
+    /// quantized, so [`packed_tensors_of`] lists no row for it.
     RawTensor(String),
     /// A linear or an embedding table, held at its storage: the generated `__stored` struct of
     /// its roles, each taken at the suffix and element its storage states.
@@ -228,50 +229,47 @@ enum FieldLoad {
     Bundle(crate::stored::BundleLoad),
 }
 
-/// The MLX-affine `.weight` tensors this field load will read, each paired with
-/// the `(bits, group_size)` THE LOAD CALL IS GIVEN.
+/// The weights this field load reads packed, each at the [`PackedWidth`] its load reads.
 ///
-/// ⛔ SINGLE SOURCE OF TRUTH for the fingerprint's affine bit table. The widths
-/// are read straight off the `FieldLoad` the loader is about to be handed — not
-/// re-derived — so the compiled fingerprint cannot claim a width the loader
-/// won't use. A second resolver that merely *agreed* in the cases we tested is
-/// what made #202's gate need a hand-maintained patch table for Gemma-4's
-/// router.
+/// ⛔ SINGLE SOURCE OF TRUTH for the fingerprint's packed-width table. The widths are read
+/// straight off the `FieldLoad` the loader is about to be handed — its storage's — not
+/// re-derived, so the compiled fingerprint cannot claim a width the loader won't use. A second
+/// resolver that merely *agreed* in the cases we tested is what made #202's gate need a
+/// hand-maintained patch table for Gemma-4's router.
 ///
-/// Names are exact on-disk paths (the prefixes are layer-0 concrete, the same
-/// ones `layer_templated_prefix_expr` templates for the load calls), so the
-/// runtime does equality, never suffix matching: `mlp.gate_proj` can never
-/// collide with `switch_mlp.gate_proj`.
+/// Stems are exact on-disk paths (the prefixes are layer-0 concrete, the same ones
+/// `layer_templated_prefix_expr` templates for the load calls), so the runtime does equality,
+/// never suffix matching: `mlp.gate_proj` can never collide with `switch_mlp.gate_proj`.
 ///
-/// Only tensors whose width this function can state are listed. Unlisted
-/// tensors are simply not checked.
-///
-/// A bundle lists each MLX-affine role it reads dense, and each MLX-affine bank its
-/// checkpoint holds pre-stacked ([`crate::stored::BundleLoad::affine_rows`]): the expert widths
-/// are load-bearing (Nemotron-3-Super's OptiQ map and a uniform 4-bit one agree on every other
-/// width; gpt-oss's b2-attn4/b3-attn4 preset pair differs ONLY in expert bits). A bank held per
-/// expert is named per expert, and is not listed.
-fn affine_tensors_of(fl: &FieldLoad) -> Vec<(String, u32, u32)> {
+/// A bundle lists each role it reads packed, and each packed bank its checkpoint holds
+/// pre-stacked ([`crate::stored::BundleLoad::packed_rows`]): the expert widths are load-bearing
+/// (Nemotron-3-Super's OptiQ map and a uniform 4-bit one agree on every other width; gpt-oss's
+/// b2-attn4/b3-attn4 preset pair differs ONLY in expert bits). A bank held per expert is named
+/// per expert, and is not listed.
+fn packed_tensors_of(fl: &FieldLoad) -> Vec<PackedRow> {
     match fl {
-        FieldLoad::Stored(load) => match load.affine_codes() {
-            Some((bits, group)) => (load.prefixes().iter())
-                .map(|p| (format!("{p}.{}", load.storage.codes.suffix), bits, group))
+        FieldLoad::Stored(load) => match load.storage.packed_width() {
+            Some(width) => (load.prefixes().iter())
+                .map(|stem| PackedRow {
+                    stem: stem.clone(),
+                    width: width.clone(),
+                })
                 .collect(),
             None => Vec::new(),
         },
-        FieldLoad::Bundle(load) => load.affine_rows(),
+        FieldLoad::Bundle(load) => load.packed_rows(),
         _ => Vec::new(),
     }
 }
 
-/// Collapse exact per-layer affine rows into one row per role wherever every
-/// layer agrees on `(bits, group_size)`, by replacing the layer index with `*`.
+/// Collapse exact per-layer rows into one row per role wherever every layer agrees on its
+/// width, by replacing the layer index with `*`.
 ///
-/// Keeps the table at one row per role for a uniform checkpoint (17 for
-/// qwen3.5, not 40 x 17) while staying exact: a role whose width VARIES by layer
-/// — MLX mixed/dynamic, i.e. OptiQ — keeps its concrete per-layer rows, because
-/// starring it would claim layer 0's width for all 40 layers.
-fn compress_affine_rows(rows: Vec<(String, u32, u32)>) -> Vec<(String, u32, u32)> {
+/// Keeps the table at one row per role for a uniform checkpoint (17 for qwen3.5, not 40 x 17)
+/// while staying exact: a role whose width VARIES by layer — MLX mixed/dynamic, i.e. OptiQ —
+/// keeps its concrete per-layer rows, because starring it would claim layer 0's width for all
+/// 40 layers.
+fn compress_packed_rows(rows: Vec<PackedRow>) -> Vec<PackedRow> {
     /// Replace a path's layer index with `*`. The FIRST all-digits segment is
     /// the layer slot (`model.layers.7.…`, `visual.blocks.7.…`); rows arrive one
     /// per concrete layer, so this must match any index, not just layer 0.
@@ -284,24 +282,27 @@ fn compress_affine_rows(rows: Vec<(String, u32, u32)>) -> Vec<(String, u32, u32)
         out[at] = "*";
         Some(out.join("."))
     }
-    let mut widths: std::collections::BTreeMap<String, std::collections::BTreeSet<(u32, u32)>> =
+    let mut widths: std::collections::BTreeMap<String, std::collections::BTreeSet<&PackedWidth>> =
         Default::default();
-    for (name, bits, gs) in &rows {
-        if let Some(pat) = starred(name) {
-            widths.entry(pat).or_default().insert((*bits, *gs));
+    for row in &rows {
+        if let Some(pat) = starred(&row.stem) {
+            widths.entry(pat).or_default().insert(&row.width);
         }
     }
-    let mut out: Vec<(String, u32, u32)> = Vec::new();
-    for (name, bits, gs) in rows {
-        match starred(&name) {
+    let mut out: Vec<PackedRow> = Vec::new();
+    for row in &rows {
+        match starred(&row.stem) {
             // One width across every layer of this role — one starred row.
-            Some(pat) if widths.get(&pat).is_some_and(|w| w.len() == 1) => {
-                if !out.iter().any(|(n, _, _)| *n == pat) {
-                    out.push((pat, bits, gs));
+            Some(stem) if widths.get(&stem).is_some_and(|w| w.len() == 1) => {
+                if !out.iter().any(|r| r.stem == stem) {
+                    out.push(PackedRow {
+                        stem,
+                        width: row.width.clone(),
+                    });
                 }
             }
             // Per-layer variation, or not layered at all — keep it concrete.
-            _ => out.push((name, bits, gs)),
+            _ => out.push(row.clone()),
         }
     }
     out.sort();
@@ -389,8 +390,7 @@ fn stored_load(
     // Resolved at the source weight's unrolled layer index — MLX mixed/dynamic quant (OptiQ)
     // varies bits per numbered layer. A tied head is its table's, which is no layer's.
     let at = if tied { None } else { index };
-    let storage = crate::quantization::storage_for_weight(program, fuf, wid, at, model)
-        .unwrap_or_else(crate::quantization::Storage::dense);
+    let storage = crate::quantization::storage_for_weight(program, fuf, wid, at, model);
     if tied {
         let embed = syn::Ident::new("embed_tokens", proc_macro2::Span::call_site());
         return FieldLoad::Stored(Box::new(StoredLoad {
@@ -493,9 +493,9 @@ fn stored_load(
 /// The load of a weight bundle held at its storages (a routed MoE, Gemma 4's experts and router):
 /// each role of its kind as its layout puts it, its extents its derived role's, into its field
 /// family's type.
-/// - An expert projection is a bank at its source weight's storage (`schemes.json`'s `dense`
-///   where its scheme quantizes none; under an MLX map, the projection's own width,
-///   [`crate::quantization::moe_expert_codes`]), from where its checkpoint puts it: a quantized
+/// - An expert projection is a bank at its own storage (`schemes.json`'s `dense` where its
+///   scheme quantizes none; under a per-module map, the projection's own width,
+///   [`crate::quantization::moe_expert_storages`]), from where its checkpoint puts it: a quantized
 ///   checkpoint's as its scheme's exporter lays it out (`experts`), a dense one's as its naming
 ///   fuses it, or each expert's own.
 /// - A linear its op reads dense is at its own storage ([`crate::quantization::role_storage`]),
@@ -531,12 +531,14 @@ fn bundle_load(
         extents.into_iter().map(|d| d as u32).collect()
     };
     let stored = crate::quantization::scheme_storage_for_weight(program, fuf, wid, index, model);
-    // Each projection's own storage under an MLX method (an OptiQ map's per-projection widths):
-    // the one resolver's, [`crate::quantization::moe_expert_codes`], at the bundle's DSL path.
-    let projections = stored.as_ref().and_then(|(qc, _)| {
+    // Each projection's own storage (an OptiQ map's per-projection widths): the one resolver's,
+    // [`crate::quantization::moe_expert_storages`], at the bundle's DSL path.
+    let projections = stored.and_then(|(qc, _)| {
         let body = crate::config::expert_body(&model.expert_activation).ok()?;
         let dotted = program.weights.path(wid).join(".");
-        crate::quantization::moe_expert_codes(program, &qc.method, &dotted, index, body)
+        Some(crate::quantization::moe_expert_storages(
+            program, qc, &dotted, index, body,
+        ))
     });
     let bank = |naming: ExpertNaming, role: BundleRole| -> Bank {
         let expert_stem = || {
@@ -548,22 +550,12 @@ fn bundle_load(
             })
         };
         use crate::quantization::{ExpertLayout, Storage};
-        let (layout, stem, storage) = match &stored {
+        let (layout, stem, storage) = match stored {
             Some((qc, storage)) => {
                 let storage = match projections {
-                    Some(codes) => {
-                        let form =
-                            crate::quantization::StorageFormat::Mlx(codes.of(role).unwrap_or_else(
-                                || panic!("its {naming:?} bank has no {role:?} projection"),
-                            ));
-                        qc.storage(&form).cloned().unwrap_or_else(|| {
-                            panic!(
-                                "{}: its {role:?} bank is stored {form:?}, which no storage of \
-                                 its scheme is",
-                                model.name
-                            )
-                        })
-                    }
+                    Some(banks) => (banks.of(role).cloned()).unwrap_or_else(|| {
+                        panic!("its {naming:?} bank has no {role:?} projection")
+                    }),
                     None => storage.clone(),
                 };
                 match qc.experts {
@@ -645,11 +637,11 @@ fn bundle_load(
     })
 }
 
-/// The MLX-affine codes, `(bits, group)`, a field loaded by `plan` keeps packed on device: a
-/// stored weight's whose storage's form is theirs. `None` for any other load.
-fn packed_affine_codes(plan: &FieldLoad) -> Option<(u32, u32)> {
+/// The codes, `(bits, group)`, a field loaded by `plan` keeps packed on device: a stored
+/// weight's ([`crate::stored::StoredLoad::packed_codes`]). `None` for any other load.
+fn packed_codes_of(plan: &FieldLoad) -> Option<(u32, u32)> {
     match plan {
-        FieldLoad::Stored(load) => load.affine_codes(),
+        FieldLoad::Stored(load) => load.packed_codes(),
         _ => None,
     }
 }
@@ -747,21 +739,16 @@ pub(crate) fn norm_weight_runtime_offset(model: &ModelParams) -> f32 {
         .unwrap_or(0)
         != 0
     {
-        // The standard kernels fold `weight + 1.0`, assuming the
-        // checkpoint stores the gain ZERO-CENTERED (`weight = gain - 1`,
-        // the HF convention). But `mlx_lm.convert` "sanitizes" these
-        // norms by pre-adding 1.0 (storing the full gain `1 + weight`),
-        // so for MLX-affine checkpoints folding another +1.0 double-
-        // counts the offset → gain ≈1.7× too large → garbage. Verified
-        // on `mlx-community/Qwen3.5-0.8B-MLX-4bit` (input_layernorm.weight
-        // is exactly +1.0 vs the official bf16). Use 0.0 there so the
-        // kernel reads the pre-offset gain as-is. (GDN gated norm uses a
+        // The standard kernels fold `weight + 1.0`, assuming the checkpoint stores the gain
+        // ZERO-CENTERED (`weight = gain - 1`, the HF convention). A scheme whose exporter stores
+        // the full gain (`norm_gain: full`: `mlx_lm.convert` "sanitizes" these norms by
+        // pre-adding 1.0, verified on `mlx-community/Qwen3.5-0.8B-MLX-4bit`, whose
+        // `input_layernorm.weight` is exactly +1.0 vs the official bf16) folds nothing: another
+        // +1.0 would double-count the offset (gain ≈1.7× too large). (GDN gated norm uses a
         // separate kernel with no offset and is unaffected either way.)
-        let is_mlx_affine = matches!(
-            model.quantization.as_ref().map(|qc| &qc.method),
-            Some(crate::quantization::QuantMethod::Mlx { .. })
-        );
-        if is_mlx_affine { 0.0 } else { 1.0 }
+        let full_gain = (model.quantization.as_ref())
+            .is_some_and(|qc| qc.norm_gain == crate::quantization::NormGain::Full);
+        if full_gain { 0.0 } else { 1.0 }
     } else {
         0.0
     }
@@ -784,8 +771,8 @@ struct ExpertInputProbe {
 }
 
 /// [`ExpertInputProbe`] for the model's last ungated `moe_block`: the experts' width is the op's
-/// output (`sig_moe`), stored dense or MLX-affine at `fc1`'s own resolved width. `None` for a
-/// model without an ungated bank.
+/// output (`sig_moe`), as many words as `fc1`'s own storage packs it into. `None` for a model
+/// without an ungated bank.
 fn expert_input_probe(
     program: &Program,
     fuf: &Fuf,
@@ -810,21 +797,9 @@ fn expert_input_probe(
     let width = node.outputs.first()?.last()?.clone();
     let k = *crate::weight_vocab::eval_shape_with(&vec![width], &model.bounds)?.first()? as usize;
     let prefix = safetensors_prefix(program.weight_naming(), &model.arch, id, index);
-    let packed_cols = match storage {
-        crate::quantization::StorageFormat::Dense => k,
-        crate::quantization::StorageFormat::Mlx(codes) if codes.is_affine() => {
-            let bits = &codes.bits();
-            let fc1 = model
-                .quantization
-                .as_ref()
-                .and_then(|qc| {
-                    crate::quantization::moe_expert_codes(program, &qc.method, &prefix, index, body)
-                })
-                .map_or(*bits, |c| c.up().bits());
-            (k * fc1 as usize).div_ceil(32)
-        }
-        _ => return None,
-    };
+    // The bank's annotated storage is its `fc1`'s ([`crate::quantization::ExpertStorages::up`]).
+    let (code, word) = storage.packing();
+    let packed_cols = (k * code as usize).div_ceil(word as usize);
     Some(ExpertInputProbe {
         tensors: vec![
             format!("{prefix}.switch_mlp.fc1.weight"),
@@ -835,6 +810,44 @@ fn expert_input_probe(
     })
 }
 
+/// The table the fingerprint probes, by its path under the decoder root: the manifest entry of
+/// shape `[vocab_size | embed_vocab_size, hidden_size]` (`embed_tokens` on the llama-style fleet,
+/// ModernBERT's `embeddings.tok_embeddings`), `embed_tokens` where none is.
+fn fingerprint_table(manifest: &crate::weights_manifest::WeightsManifest) -> &str {
+    manifest
+        .entries
+        .iter()
+        .find(|(_, shape)| {
+            shape.len() == 2
+                && matches!(&shape[0], crate::shape::Dim::Bound(s)
+                    if s == "vocab_size" || s == "embed_vocab_size")
+                && matches!(&shape[1], crate::shape::Dim::Bound(s) if s == "hidden_size")
+        })
+        .map_or("embed_tokens", |(k, _)| k.as_str())
+}
+
+/// The storage the table the fingerprint probes ([`fingerprint_table`]) is held at: the FUF's
+/// annotation of the weight read at that path on disk — the gathered table, or a head read
+/// straight from it (Gemma 4's drafter reads its own tied table only as its renamed `lm_head`,
+/// gathering from the table its target lends it) — dense where no weight is read there.
+fn fingerprint_table_storage(
+    program: &Program,
+    fuf: &Fuf,
+    manifest: &crate::weights_manifest::WeightsManifest,
+) -> Storage {
+    let table = fingerprint_table(manifest);
+    (fuf.nodes.iter().flat_map(|n| &n.inputs))
+        .find_map(|input| match input {
+            FufInput::Weight { id, storage, .. }
+                if program.rename_dotted(&program.weights.path(*id).join(".")) == table =>
+            {
+                Some(Storage::clone(storage))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(Storage::dense)
+}
+
 /// Emit a `fingerprint_matches(gw)` method body — the per-variant
 /// check the arch-level dispatcher uses to auto-detect which
 /// compiled model a runtime `GpuWeights` corresponds to. All values
@@ -842,16 +855,24 @@ fn expert_input_probe(
 /// `model.quantization`; the runtime cost is a handful of
 /// `gw.contains` / `gw.tensor_info` lookups.
 ///
+/// Every quant check reads the storages' own facts: the variant's (its scheme's default, `dense`
+/// without one) against every storage `schemes.json` states ([`Storage::every`]).
+///
 /// Checks:
 /// 1. **Embedding shape** matches `(vocab_size, hidden_size)` from
-///    config.json. Rules out arches with a different width or vocab.
+///    config.json, its width packed as the table's own storage packs it (`embed`). Rules out
+///    arches with a different width or vocab.
 /// 2. **Last-layer tensor present** (`model.layers.{N-1}.self_attn.q_proj.<suffix>`)
-///    where `suffix` is the format's positive sniff (`weight_scale` for
-///    FP8, `weight` for dense and MLX).
+///    where `suffix` marks the variant's storage: its scale's, where every linear is held at
+///    it; its codes' otherwise.
 /// 3. **Next-layer tensor absent** (same name with layer `N`). Rules
 ///    out larger compiled variants with the same suffix.
-/// 4. **Opposite-suffix tensor absent**. Rules out a quant twin.
-/// 5. **Quant-format shape check** (MLX-affine: the packed width).
+/// 4. **Codes present, other scales absent**: the leaf ships its codes at the variant's codes
+///    suffix, and no scale a storage of another suffix holds; a variant that quantizes the
+///    activation ships its activation scale where its storage states one, and none it would
+///    ignore.
+/// 5. **Scale block**: the leaf's scale tensor tiles its input as the storage's block does (an
+///    packed group's count, one column for a whole-row scale).
 /// 6. **RoPE base frequency** matches the `rope_theta` this variant
 ///    baked, when the config declared one and the caller supplied
 ///    one. The only discriminator for variant groups that are
@@ -859,13 +880,12 @@ fn expert_input_probe(
 ///    (granite 3.0 vs 3.1 vs 3.3; phi-4 vs phi-4-reasoning) — see
 ///    the `rope_theta_check` comment for why guessing wrong here is
 ///    silent rather than loud.
-/// 7. **Per-role affine bit widths**. For MLX-affine variants, every
-///    quantized weight under the decoder root must be packed at the
-///    width this variant's baked bit map (`bits` + `bits_overrides`
-///    / `per_module`) claims for its role. The only discriminator
+/// 7. **Per-role packed widths**. Every weight this variant reads
+///    packed must be packed at the width its storage (the scheme's
+///    default, overrides and per-module map) claims for its role. The only discriminator
 ///    for variants differing solely in that map — qwen3.5 vs
 ///    qwen3.6 35B-A3B, whose gates are 4- vs 8-bit with every other
-///    axis identical. See the `affine_bit_map_gate` comment.
+///    axis identical. See the `packed_width_gate` comment.
 /// 8. **Experts' input width** of an ungated bank ([`ExpertInputProbe`]) —
 ///    LatentMoE vs plain MoE under one architecture string, probed at
 ///    whichever spelling of the width-carrying tensor the checkpoint ships
@@ -873,8 +893,9 @@ fn expert_input_probe(
 fn emit_fingerprint_check(
     model: &ModelParams,
     manifest: &crate::weights_manifest::WeightsManifest,
-    affine_rows: &[(String, u32, u32)],
+    packed_rows: &[PackedRow],
     expert_input: Option<&ExpertInputProbe>,
+    embed: &Storage,
 ) -> TokenStream {
     let num_hidden_layers = model.text.layers.get() as u64;
     let hidden_size = *model
@@ -894,19 +915,18 @@ fn emit_fingerprint_check(
         .copied()
         .unwrap_or(vocab_size);
 
-    // Pick the on-disk tensor suffix per compiled variant's
-    // scheme. Dense ships `.weight`; FP8 ships `.weight`
-    // beside a `.weight_scale` sibling, its positive sniff. MLX-affine
-    // ships `.weight` (U32 packed) + `.scales` + `.biases`; dense's same
-    // `.weight` suffix is disjoint because the affine `tensor_info`
-    // shape gate keys on `hidden_size / pack_factor`. The
-    // `opposite_suffix` is the negative check: a `.qweight` is a
-    // checkpoint of a format no variant reads, and the fingerprint
-    // should miss.
-    let (suffix, opposite_suffix) = match model.quantization.as_ref().map(|qc| &qc.method) {
-        Some(crate::quantization::QuantMethod::Fp8 { .. }) => ("weight_scale", "qweight"),
-        Some(crate::quantization::QuantMethod::Mlx { .. }) | None => ("weight", "qweight"),
+    // The storage the variant holds its linears at, and whether a per-module map may leave one
+    // (the fingerprint leaf among them) dense.
+    let held = (model.quantization.as_ref()).map_or_else(Storage::dense, |qc| qc.default.clone());
+    let mapped = (model.quantization.as_ref()).is_some_and(|qc| !qc.modules.is_empty());
+    // The tensor that marks the variant's checkpoint on the fingerprint leaf: its scale, where
+    // every linear is held at the default (an fp8 `.weight_scale`, an MLX-affine `.scales`); its
+    // codes otherwise (dense, or a map that may leave the leaf dense).
+    let suffix: &str = match (held.scale_suffix(), mapped) {
+        (Some(scale), false) => scale,
+        _ => &held.codes.suffix,
     };
+    let every = Storage::every();
 
     let last_layer = num_hidden_layers.saturating_sub(1);
     // Per-arch decoder root for fingerprint-tensor names — the same
@@ -957,28 +977,19 @@ fn emit_fingerprint_check(
         .and_then(|set| set.members().last().copied())
         .unwrap_or(last_layer);
     let last_tensor = under_root(&dec_root, &format!("layers.{fp_layer}.{fp_leaf}.{suffix}"));
-    // MLX-affine `.scales` sibling of `last_tensor`. The affine group-size
-    // gate must probe a layer that ACTUALLY HAS `fp_leaf` (= `self_attn.q_proj`).
-    // It MUST NOT hardcode `layers.0`: hybrid arches (Qwen3.5 Gated-DeltaNet,
-    // Mamba/Jamba) make layer 0 a linear-attention layer with NO `self_attn.q_proj`,
-    // so `layers.0.self_attn.q_proj.scales` is absent there and the gate would
-    // reject every variant → `ArchNotSupported`. `fp_layer` is the same layer
-    // the present-check (`last_tensor`) already requires, so its `.scales`
-    // sibling is guaranteed present for the affine checkpoint.
-    let last_scales_tensor = under_root(&dec_root, &format!("layers.{fp_layer}.{fp_leaf}.scales"));
-    // The group this variant reads `fp_leaf` MLX-affine at, if it does at all (a per-module map
-    // may leave it dense, or list it at a group of its own — gpt-oss OptiQ's attention is affine
-    // at 64 under an MXFP4 section default of 32).
-    let fp_leaf_group = affine_rows.iter().find_map(|(name, _, group)| {
-        let at = |layer: &str| under_root(&dec_root, &format!("layers.{layer}.{fp_leaf}.weight"));
-        (*name == at(&fp_layer.to_string()) || *name == at("*")).then_some(*group)
+    // The width this variant reads `fp_leaf` packed at, if it does at all (a per-module map may
+    // leave it dense, or list it at a group of its own — gpt-oss OptiQ's attention is affine at
+    // 64 under an MXFP4 section default of 32).
+    let codes_suffix = held.codes.suffix.as_str();
+    let fp_leaf_width = packed_rows.iter().find_map(|row| {
+        let at = |layer: &str| under_root(&dec_root, &format!("layers.{layer}.{fp_leaf}"));
+        (row.stem == at(&fp_layer.to_string()) || row.stem == at("*")).then_some(&row.width)
     });
-    let fp_leaf_affine = fp_leaf_group.is_some();
     let one_past_tensor = under_root(
         &dec_root,
         &format!("layers.{num_hidden_layers}.{fp_leaf}.{suffix}"),
     );
-    // The format-marker probes below read `fp_leaf`'s siblings at the FIRST layer that has it:
+    // The marker probes below read `fp_leaf`'s siblings at the FIRST layer that has it:
     // layer 0 on a uniform decoder, the first `attention_layers` member on a hybrid one (layer 0
     // is a Gated-DeltaNet / Mamba block there, and a probe of an absent leaf is inert).
     let marker_layer = model
@@ -986,63 +997,50 @@ fn emit_fingerprint_check(
         .get("attention_layers")
         .and_then(|set| set.members().first().copied())
         .unwrap_or(0);
-    let opposite_tensor = under_root(
-        &dec_root,
-        &format!("layers.{marker_layer}.{fp_leaf}.{opposite_suffix}"),
-    );
-    // FP8 checkpoints ship `.weight` (FP8E4M3 bytes — same suffix
-    // as dense bf16) alongside a sibling `.weight_scale`. Dense and
-    // MLX variants must reject when `.weight_scale` is present; the
-    // FP8 variant itself keys off this tensor in its suffix-based
-    // checks and doesn't need the rejection.
-    let fp8_exclusion = matches!(
-        model.quantization.as_ref().map(|qc| &qc.method),
-        Some(crate::quantization::QuantMethod::Fp8 { .. })
-    );
-    let fp8_marker_tensor = under_root(
-        &dec_root,
-        &format!("layers.{marker_layer}.{fp_leaf}.weight_scale"),
-    );
-    let fp8_marker_tensor = fp8_marker_tensor.as_str();
-    // MLX-affine marker exclusion. `mlx_lm.convert` ships every
-    // quantized linear as a `.{weight,scales,biases}` triple. The
-    // packed `.weight` (U32) shares its suffix with dense bf16, so the
-    // only disjoint marker is the `.scales` sibling. Dense and FP8
-    // variants must reject when this sibling exists on layer.0
-    // q_proj — otherwise an MLX 4bit checkpoint with a dense
-    // `embed_tokens` (the untied case, e.g.
-    // `mlx-community/Meta-Llama-3-8B-Instruct-4bit`) fingerprint-
-    // matches the dense variant and silently corrupts decoding.
-    // The affine variant itself doesn't need this rejection — it
-    // keys off the embed shape (or, in the untied dense-embed case,
-    // off the same `.scales` sibling on q_proj via the per-Impl
-    // load-time gate).
-    let mlx_affine_exclusion = matches!(
-        model.quantization.as_ref().map(|qc| &qc.method),
-        Some(crate::quantization::QuantMethod::Mlx { .. })
-    );
-    let mlx_marker_tensor = under_root(
-        &dec_root,
-        &format!("layers.{marker_layer}.{fp_leaf}.scales"),
-    );
-    let mlx_marker_tensor = mlx_marker_tensor.as_str();
-
-    // Each marker exclusion is a compile-time bool, so fold it in HERE rather
-    // than emit `if !#exclusion && gw.contains(..)`: an excluded variant emits
-    // nothing, a non-excluded one emits a plain `if gw.contains(..)`. Keeps the
-    // generated fingerprint free of `!true`/`!false` (clippy nonminimal_bool).
-    let fp8_marker_check = if fp8_exclusion {
-        quote! {}
-    } else {
-        quote! { if gw.contains(#fp8_marker_tensor) { return false; } }
+    let marker = |suffix: &str| {
+        under_root(
+            &dec_root,
+            &format!("layers.{marker_layer}.{fp_leaf}.{suffix}"),
+        )
     };
-    let mlx_marker_check = if mlx_affine_exclusion {
-        quote! {}
-    } else {
-        quote! { if gw.contains(#mlx_marker_tensor) { return false; } }
+    // The leaf's codes, at the variant's codes suffix: a checkpoint storing them under another
+    // (a `.qweight`) is of a storage no variant reads.
+    let codes_tensor = marker(codes_suffix);
+    // A scale another storage holds and this variant's does not: an fp8 `.weight_scale` beside
+    // codes of the same `.weight` suffix as dense bf16, an MLX `.scales` beside packed U32 codes
+    // of that suffix too (an MLX 4bit checkpoint with a dense `embed_tokens`, the untied
+    // `mlx-community/Meta-Llama-3-8B-Instruct-4bit`, would otherwise match the dense variant and
+    // silently corrupt decoding), a block fp8 `.weight_scale_inv`. Each is the mark of another
+    // variant's checkpoint.
+    let scales: std::collections::BTreeSet<&str> =
+        (every.iter()).filter_map(Storage::scale_suffix).collect();
+    let foreign_scales = (scales.into_iter())
+        .filter(|&scale| Some(scale) != held.scale_suffix())
+        .map(|scale| {
+            let tensor = marker(scale);
+            quote! { if gw.contains(#tensor) { return false; } }
+        });
+    let foreign_scale_checks = quote! { #(#foreign_scales)* };
+    // A variant that quantizes the activation reads its scale from where its storage states: a
+    // stored one (a static checkpoint's pre-calibrated `.input_scale`) must ship, and one it would
+    // compute must not (a static checkpoint's scale, which its storage has no role for). The
+    // variants of one dense base differ in nothing else on disk.
+    let act_checks: TokenStream = match &held.act {
+        crate::quantization::Act::Unquantized => quote! {},
+        crate::quantization::Act::Quantized { .. } => {
+            let stored: std::collections::BTreeSet<&str> =
+                (every.iter()).filter_map(Storage::act_suffix).collect();
+            let checks = stored.into_iter().map(|act| {
+                let tensor = marker(act);
+                match held.act_suffix() == Some(act) {
+                    true => quote! { if !gw.contains(#tensor) { return false; } },
+                    false => quote! { if gw.contains(#tensor) { return false; } },
+                }
+            });
+            quote! { #(#checks)* }
+        }
     };
 
-    let hidden_lit = proc_macro2::Literal::usize_unsuffixed(hidden_size as usize);
     // Safetensors variants keep the full tensor in memory (sharding
     // happens inside the codegen-emitted `_sharded` load helpers AFTER
     // `fingerprint_matches` runs), so the vocab literal stays whole.
@@ -1155,56 +1153,83 @@ fn emit_fingerprint_check(
         None => quote! {},
     };
 
-    // Per-format packed-shape gate. FP8 and dense have none: their
-    // suffix and marker checks above distinguish them.
-    let qweight_shape_gate: TokenStream = match model.quantization.as_ref().map(|qc| &qc.method) {
-        Some(crate::quantization::QuantMethod::Fp8 { .. }) | None => quote! {},
-        // The probe reads the fingerprint leaf's `.scales`, so it runs only where this variant
-        // reads that leaf affine: an MLX per-module map may leave it dense (Nemotron-H's
-        // experts-only parity checkpoint quantizes the routed experts alone; a draft head's only
-        // affine weight may be the embedding its target lends it). Each module the map DOES list
-        // must then ship its `.scales` sibling, and the per-role bit-map gate below carries the
-        // positive affine sniff.
-        Some(crate::quantization::QuantMethod::Mlx { per_module, .. }) => match fp_leaf_group {
-            None => {
-                let scales = per_module.iter().map(|(k, _)| format!("{k}.scales"));
-                quote! { #(if !gw.contains(#scales) { return false; })* }
-            }
-            Some(group_size) => {
-                // Group-size discriminator. The packed `.weight` (U32) has
-                // the SAME shape for every group_size — 4-bit packs 8 values
-                // per word along `in`, independent of the grouping — so g64
-                // and g128 affine variants are otherwise fingerprint-
-                // identical, and a mismatched checkpoint would dequantize
-                // with the wrong group stride → silent garbage (not a
-                // rejection). The `.scales` sibling is `[out, in/group_size]`;
-                // for the q_proj fingerprint leaf `in == hidden_size`, so its
-                // last dim must equal `hidden_size / group_size`. Reject
-                // otherwise: a checkpoint whose group_size has no compiled
-                // variant then gets the `ArchNotSupported` error (pointing at
-                // quantizations.json) instead of corrupt output, and one that
-                // DOES have a matching variant is routed to it deterministically
-                // regardless of variant registration order. (bits are
-                // discriminated by the `affine_bit_map_gate` below, which
-                // reads the effective per-role bits rather than the section
-                // default.) The group is the leaf's own row's.
-                let scales_groups = proc_macro2::Literal::usize_unsuffixed(
-                    hidden_size as usize / group_size as usize,
-                );
-                quote! {
-                    match gw.tensor_info(#last_scales_tensor) {
-                        Some((shape, _))
-                            if shape.len() == 2 && shape[1] == #scales_groups => {}
-                        _ => return false,
-                    }
+    // The scale-block gate: the leaf's scale tensor tiles its input (`hidden_size`) as the
+    // storage's block does. A dense variant has no scale to probe.
+    use crate::quantization::Blocks;
+    let scale_block_gate: TokenStream = match (&held.scale, fp_leaf_width, mapped) {
+        (Blocks::Absent, ..) => quote! {},
+        // Group-size discriminator, where the variant reads the leaf packed (its own row's
+        // group). The packed `.weight` (U32) has the SAME shape for every group_size — 4-bit
+        // packs 8 values per word along `in`, independent of the grouping — so g64 and g128
+        // affine variants are otherwise fingerprint-identical, and a mismatched checkpoint would
+        // dequantize with the wrong group stride → silent garbage (not a rejection). The scale is
+        // `[out, in/group_size]`; for the q_proj fingerprint leaf `in == hidden_size`. Reject
+        // otherwise: a checkpoint whose group_size has no compiled variant then gets the
+        // `ArchNotSupported` error (pointing at quantizations.json) instead of corrupt output, and
+        // one that DOES have a matching variant is routed to it deterministically regardless of
+        // variant registration order. (Bits are discriminated by the `packed_width_gate` below,
+        // which reads the effective per-role bits rather than the default.)
+        (Blocks::Stored(_), Some(width), _) => {
+            let scales_groups =
+                proc_macro2::Literal::usize_unsuffixed(hidden_size as usize / width.group as usize);
+            // At `fp_layer`, a layer that HAS `fp_leaf` (= `self_attn.q_proj`). It MUST NOT
+            // hardcode `layers.0`: hybrid arches (Qwen3.5 Gated-DeltaNet, Mamba/Jamba) make layer 0
+            // a linear-attention layer with NO `self_attn.q_proj`, so a probe there is absent and
+            // would reject every variant → `ArchNotSupported`. `fp_layer` is the layer the
+            // present-check (`last_tensor`) already requires.
+            let tensor = under_root(
+                &dec_root,
+                &format!("layers.{fp_layer}.{fp_leaf}.{}", width.scale),
+            );
+            quote! {
+                match gw.tensor_info(#tensor) {
+                    Some((shape, _))
+                        if shape.len() == 2 && shape[1] == #scales_groups => {}
+                    _ => return false,
                 }
             }
-        },
+        }
+        // A per-module map may leave the leaf dense (Nemotron-H's experts-only parity checkpoint
+        // quantizes the routed experts alone; a draft head's only quantized weight may be the
+        // embedding its target lends it). Each module the map DOES list must then ship its scale,
+        // and the per-role bit-map gate below carries the positive sniff.
+        (Blocks::Stored(_), None, true) => {
+            let modules = (model.quantization.iter()).flat_map(|qc| &qc.modules);
+            let scales =
+                modules.filter_map(|(k, storage)| Some(format!("{k}.{}", storage.scale_suffix()?)));
+            quote! { #(if !gw.contains(#scales) { return false; })* }
+        }
+        // Every linear at the default: its scale's columns are the blocks its block tiles the
+        // leaf's input into — one, for a scale over a whole row (per channel, per tensor); one per
+        // counted column block.
+        (Blocks::Stored(scale), None, false) => {
+            let tensor = marker(&scale.suffix);
+            match scale.block[1] {
+                crate::quantization::Extent::Count(cols) => {
+                    let blocks = proc_macro2::Literal::usize_unsuffixed(
+                        hidden_size.div_ceil(u64::from(cols)) as usize,
+                    );
+                    quote! {
+                        match gw.tensor_info(#tensor) {
+                            Some((shape, _)) if shape.len() == 2 && shape[1] == #blocks => {}
+                            _ => return false,
+                        }
+                    }
+                }
+                crate::quantization::Extent::Whole(_) => quote! {
+                    if let Some((shape, _)) = gw.tensor_info(#tensor)
+                        && shape.len() == 2
+                        && shape[1] > 1
+                    {
+                        return false;
+                    }
+                },
+            }
+        }
     };
 
-    // Per-role affine BIT-WIDTH gate. The group-size gate above probes one
-    // tensor at one width; this one asserts the width of EVERY affine tensor the
-    // emitted loader is about to read.
+    // Per-role packed-WIDTH gate. The group-size gate above probes one tensor at one width;
+    // this one asserts the width of EVERY packed tensor the emitted loader is about to read.
     //
     // ⛔ THE ONLY DISCRIMINATOR FOR VARIANTS THAT DIFFER ONLY IN THEIR PER-ROLE
     // BIT MAP. `Qwen3.5-35B-A3B-4bit` and `Qwen3.6-35B-A3B-4bit` agree on every
@@ -1215,42 +1240,59 @@ fn emit_fingerprint_check(
     // mismatch surfaces as a shape `ensure!` deep inside `affine_dequant_b4_bytes`
     // rather than as a rejection (#202).
     //
-    // The rows come from `affine_tensors_of` — read off the same `FieldLoad`s the
-    // load calls are emitted from — so the gate cannot assert a width the loader
-    // won't use, and there is no second bit-resolution algorithm to drift from
-    // `affine_role_bits`. Names are exact (patterns star only the layer index),
-    // so nothing is matched by suffix and nothing is claimed about a tensor this
-    // variant does not read.
+    // The rows come from `packed_tensors_of` — read off the same `FieldLoad`s the load calls
+    // are emitted from — so the gate cannot assert a width the loader won't use, and there is
+    // no second width resolution to drift from the role's storage. Stems are exact (patterns
+    // star only the layer index), so nothing is matched by suffix and nothing is claimed about
+    // a tensor this variant does not read.
     //
     // Symmetry comes from both variants listing the SAME tensor at their OWN
     // width: 3.5 lists `…layers.*.mlp.gate` at 4 and so rejects 3.6's 8-bit gate,
     // exactly as 3.6 lists it at 8 and rejects 3.5's.
-    let affine_bit_map_gate: TokenStream = if affine_rows.is_empty() {
+    let packed_width_gate: TokenStream = if packed_rows.is_empty() {
         quote! {}
     } else {
-        let row_toks = affine_rows.iter().map(|(name, b, g)| {
-            let name = proc_macro2::Literal::string(name);
-            let b = proc_macro2::Literal::u32_unsuffixed(*b);
-            let g = proc_macro2::Literal::u32_unsuffixed(*g);
-            quote! { (#name, #b, #g) }
-        });
-        // The width check is silent on a listed tensor without `.scales`, so a variant the
-        // group-size probe above does not cover (its `fp_leaf` is dense) must positively see the
-        // checkpoint ship at least one of its affine tensors packed — or a DENSE checkpoint
-        // satisfies an experts-only per-module variant vacuously and dies in its loader.
-        let positive_sniff = if fp_leaf_affine {
-            quote! {}
-        } else {
+        let row_toks = packed_rows.iter().map(|row| {
+            let PackedRow {
+                stem,
+                width:
+                    PackedWidth {
+                        codes,
+                        scale,
+                        code_bits,
+                        word_bits,
+                        group,
+                    },
+            } = row;
+            let [code_bits, word_bits, group] =
+                [code_bits, word_bits, group].map(|n| proc_macro2::Literal::u32_unsuffixed(*n));
             quote! {
-                if !gw.ships_affine_row(__AFFINE_WIDTHS) {
-                    return false;
+                ::scratchy_layers::weights::PackedRow {
+                    stem: #stem,
+                    codes: #codes,
+                    scale: #scale,
+                    code_bits: #code_bits,
+                    word_bits: #word_bits,
+                    group: #group,
                 }
             }
+        });
+        // The width check is silent on a listed tensor without its scale, so a variant the
+        // group-size probe above does not cover (its `fp_leaf` is dense) must positively see the
+        // checkpoint ship at least one of its packed tensors — or a DENSE checkpoint satisfies an
+        // experts-only per-module variant vacuously and dies in its loader.
+        let positive_sniff = match fp_leaf_width {
+            Some(_) => quote! {},
+            None => quote! {
+                if !gw.ships_packed_row(__PACKED_ROWS) {
+                    return false;
+                }
+            },
         };
         quote! {
-            const __AFFINE_WIDTHS: &[(&str, u32, u32)] = &[#(#row_toks),*];
+            const __PACKED_ROWS: &[::scratchy_layers::weights::PackedRow<'static>] = &[#(#row_toks),*];
             #positive_sniff
-            if !gw.affine_widths_agree(__AFFINE_WIDTHS) {
+            if !gw.packed_widths_agree(__PACKED_ROWS) {
                 return false;
             }
         }
@@ -1287,121 +1329,6 @@ fn emit_fingerprint_check(
         None => quote! {},
     };
 
-    // FP8 `activation_scheme` disambiguation. Overlay fan-out may
-    // synthesize both `fp8-dynamic-per-tensor` and
-    // `fp8-static-per-tensor` variants for a single dense base; they
-    // share the same `.weight_scale` suffix gate above. The on-disk
-    // signal that actually distinguishes them is the per-projection
-    // `.input_scale` tensor — neuralmagic / RedHatAI static FP8
-    // checkpoints carry it (it's the pre-calibrated per-tensor
-    // activation scale), dynamic checkpoints omit it. Without this
-    // disambiguation the alphabetically-earlier dynamic variant
-    // would win for a static checkpoint, whose stored activation scale
-    // its storage (a dynamic one) has no role for.
-    let input_scale_disambiguation: TokenStream =
-        match model.quantization.as_ref().map(|qc| &qc.method) {
-            Some(crate::quantization::QuantMethod::Fp8 {
-                scheme: crate::quantization::Fp8ActivationScheme::Static,
-                block_size: None,
-            }) => {
-                let input_scale_tensor_owned =
-                    under_root(&dec_root, "layers.0.self_attn.q_proj.input_scale");
-                let input_scale_tensor = input_scale_tensor_owned.as_str();
-                quote! {
-                    if !gw.contains(#input_scale_tensor) {
-                        return false;
-                    }
-                }
-            }
-            Some(crate::quantization::QuantMethod::Fp8 {
-                scheme: crate::quantization::Fp8ActivationScheme::Dynamic,
-                block_size: None,
-            }) => {
-                let input_scale_tensor_owned =
-                    under_root(&dec_root, "layers.0.self_attn.q_proj.input_scale");
-                let input_scale_tensor = input_scale_tensor_owned.as_str();
-                quote! {
-                    if gw.contains(#input_scale_tensor) {
-                        return false;
-                    }
-                }
-            }
-            _ => quote! {},
-        };
-
-    // FP8 blockwise disambiguation. Overlay fan-out may synthesize
-    // both `fp8-*-per-tensor` and `fp8-block-*` variants for a single
-    // dense base; they share the `.weight_scale` positive sniff. The
-    // on-disk signal that distinguishes them is the scale tensor's
-    // shape — per-tensor ships a scalar `[1]` or per-channel `[N, 1]`,
-    // blockwise ships a 2-D `[ceil(N/bn), ceil(K/bk)]` with bk > 1.
-    // Some blockwise repos name the tensor `.weight_scale_inv`
-    // (DeepSeek-V3, Qwen3-MoE); its mere presence is a sufficient
-    // block signal too. Without this, the alphabetically-earlier
-    // per-tensor variant would win for a block checkpoint, whose 2-D
-    // scale its storage's take refuses at the numel check.
-    let block_disambiguation: TokenStream = match model.quantization.as_ref().map(|qc| &qc.method) {
-        Some(crate::quantization::QuantMethod::Fp8 {
-            block_size: Some(_),
-            ..
-        }) => {
-            // MLA archs ship `q_a_proj` instead of `q_proj` — match
-            // the leaf the fingerprint already chose above so V3 / K2
-            // FP8-block fixtures aren't silently rejected.
-            let inv_tensor = under_root(
-                &dec_root,
-                &format!("layers.{marker_layer}.{fp_leaf}.weight_scale_inv"),
-            );
-            let scale_tensor = under_root(
-                &dec_root,
-                &format!("layers.{marker_layer}.{fp_leaf}.weight_scale"),
-            );
-            let inv_tensor = inv_tensor.as_str();
-            let scale_tensor = scale_tensor.as_str();
-            quote! {
-                // Block variant: accept if `.weight_scale_inv` exists,
-                // or if `.weight_scale` is 2-D with more than one
-                // column (the per-tensor and per-channel layouts have
-                // `shape.len() == 1` or `shape[1] == 1` respectively).
-                let __fp8_is_block = gw.contains(#inv_tensor)
-                    || matches!(
-                        gw.tensor_info(#scale_tensor),
-                        Some((shape, _)) if shape.len() == 2 && shape[1] > 1,
-                    );
-                if !__fp8_is_block {
-                    return false;
-                }
-            }
-        }
-        Some(crate::quantization::QuantMethod::Fp8 {
-            block_size: None, ..
-        }) => {
-            let inv_tensor = under_root(
-                &dec_root,
-                &format!("layers.{marker_layer}.{fp_leaf}.weight_scale_inv"),
-            );
-            let scale_tensor = under_root(
-                &dec_root,
-                &format!("layers.{marker_layer}.{fp_leaf}.weight_scale"),
-            );
-            let inv_tensor = inv_tensor.as_str();
-            let scale_tensor = scale_tensor.as_str();
-            quote! {
-                // Per-tensor variant: reject block checkpoints.
-                if gw.contains(#inv_tensor) {
-                    return false;
-                }
-                if let Some((shape, _)) = gw.tensor_info(#scale_tensor)
-                    && shape.len() == 2
-                    && shape[1] > 1
-                {
-                    return false;
-                }
-            }
-        }
-        _ => quote! {},
-    };
-
     // The embedding tensor's on-disk path varies per arch — llama uses
     // `model.embed_tokens.weight`, ModernBERT uses
     // `model.embeddings.tok_embeddings.weight`. The manifest entry whose
@@ -1410,86 +1337,22 @@ fn emit_fingerprint_check(
     // fingerprint sniff. Fall back to the llama-style path when no
     // entry matches, preserving the previous behavior for any arch
     // whose manifest predates this generalization.
-    let embed_role: &str = manifest
-        .entries
-        .iter()
-        .find(|(_, shape)| {
-            shape.len() == 2
-                && matches!(&shape[0], crate::shape::Dim::Bound(s)
-                    if s == "vocab_size" || s == "embed_vocab_size")
-                && matches!(&shape[1], crate::shape::Dim::Bound(s) if s == "hidden_size")
-        })
-        .map_or("embed_tokens", |(k, _)| k.as_str());
-    let embed_path = under_root(&dec_root, &format!("{embed_role}.weight"));
+    let embed_role = fingerprint_table(manifest);
+    let embed_path = under_root(&dec_root, &format!("{embed_role}.{}", embed.codes.suffix));
     let embed_path_lit = proc_macro2::Literal::string(embed_path.as_str());
 
-    // Hidden-size shape gate for the embedding fingerprint sniff.
-    // Three on-disk shapes for `embed_tokens`:
-    //   * dense `[vocab, hidden]` — every non-affine variant, AND
-    //     the older mlx-affine convention for untied checkpoints
-    //     (e.g. Llama-3-8B-Instruct-4bit).
-    //   * packed `[vocab, ceil(hidden*bits/32)]` (8 for bits=4) — every
-    //     mlx-affine TIED checkpoint
-    //     checkpoint (embed IS the quantized lm_head, e.g.
-    //     Llama-3.2-{1B,3B}-4bit) PLUS untied checkpoints whose
-    //     preset opted in via the scheme's `embedding: true` (e.g.
-    //     Llama-3.1-8B-Instruct-4bit under the
-    //     `mlx-affine-b4-g64-qembed` preset).
-    //
-    // Per-variant the shape is unambiguous — we pick the single
-    // expected shape from (quant method, tie_word_embeddings,
-    // quantize_embed). The `.scales`/`.biases` sibling on layer.0
-    // q_proj (mlx_marker_tensor below) disambiguates affine-vs-dense;
-    // here we just need a precise embed-shape gate so a checkpoint
-    // doesn't false-positive against the wrong affine sub-variant.
-    let embed_expects_packed: bool = match model.lent_quantization().map(|qc| &qc.method) {
-        Some(crate::quantization::QuantMethod::Mlx {
-            quantize_embed,
-            bits_overrides,
-            per_module,
-            ..
-        }) => {
-            // MLX mixed/dynamic (OptiQ) lists `embed_tokens` in the per-module
-            // map at its own bits WITHOUT setting the `quantize_embed` preset
-            // flag — so the fingerprint must also consider per-module membership,
-            // else the embedded (non-preset) OptiQ variant computes a DENSE embed
-            // shape, never matches the real 8-bit-packed embed, and OptiQ is
-            // forced onto the preset hybrid variant. `storage_format_for_weight`
-            // already quantizes the embed in that case; keep the two in agreement.
-            // A `bits_overrides` entry naming the embed implies packed the same
-            // way (gpt-oss's proper low-bit recipes ship a 4-bit embed over a
-            // 2/3-bit default) — same agreement, same reason.
-            // A non-empty per-module map is authoritative, exactly as `storage_format_for_weight`
-            // reads it: the embedding is packed iff the map lists IT (not a `target_embed_tokens`
-            // a draft head borrows).
-            match per_module.is_empty() {
-                false => (per_module.iter())
-                    .any(|(k, _)| crate::quantization::names_embed(k, embed_role)),
-                true => {
-                    model.tie_word_embeddings
-                        || *quantize_embed
-                        || bits_overrides
-                            .iter()
-                            .any(|(s, _)| crate::quantization::names_embed(s, embed_role))
-                }
-            }
-        }
-        _ => false,
-    };
-    let embed_hidden_lit: TokenStream = match model.lent_quantization().map(|qc| &qc.method) {
-        Some(method @ crate::quantization::QuantMethod::Mlx { .. }) if embed_expects_packed => {
-            // Use the embed's OWN bits, not the section default: MLX
-            // mixed/dynamic checkpoints (OptiQ) pack `embed_tokens` at
-            // 8-bit (hidden/4) while the default is 4-bit (hidden/8).
-            // Packed width follows the ceil(hidden*bits/32) law — bits=3
-            // packs 8 elements per 3 bytes, so it is NOT hidden/(32/bits).
-            let bits = crate::quantization::affine_embed_bits(method, embed_role).unwrap_or(4);
-            let packed = (hidden_size * bits as u64).div_ceil(32) as usize;
-            let lit = proc_macro2::Literal::usize_unsuffixed(packed);
-            quote! { #lit }
-        }
-        _ => quote! { #hidden_lit },
-    };
+    // The embedding table's width as its own storage holds it (`embed`, the storage the loader
+    // reads it at): `hidden` codes packed `code/word` to a word — dense `[vocab, hidden]`, MLX
+    // affine `[vocab, ceil(hidden*bits/32)]` (bits=3 packs 8 elements per 3 bytes, so it is NOT
+    // hidden/(32/bits)), at the table's OWN width (OptiQ packs `embed_tokens` at 8 bits over a
+    // 4-bit default; gpt-oss's proper low-bit recipes at 4 over 2/3). Per variant the shape is
+    // unambiguous, so a checkpoint doesn't false-positive against the wrong sub-variant: the
+    // tied, the `embedding`-quantized and the dense-table conversions of one model each differ
+    // here.
+    let (code, word) = embed.packing();
+    let embed_hidden_lit = proc_macro2::Literal::usize_unsuffixed(
+        (hidden_size * u64::from(code)).div_ceil(u64::from(word)) as usize,
+    );
     let embed_shape_check: TokenStream = quote! {
         match gw.tensor_shape_any(#embed_path_lit) {
             Some(ref shape)
@@ -1517,29 +1380,21 @@ fn emit_fingerprint_check(
             if gw.contains(#one_past_tensor) {
                 return false;
             }
-            if gw.contains(#opposite_tensor) {
+            if !gw.contains(#codes_tensor) {
                 return false;
             }
-            // FP8 marker exclusion — reject dense/MLX
-            // fingerprints when the checkpoint ships FP8's
-            // `.weight_scale` sibling. The FP8 variant itself keys
-            // off `.weight_scale` as its positive suffix, so this
-            // exclusion runs only for non-FP8 variants (empty for FP8).
-            #fp8_marker_check
-            // MLX-affine marker exclusion — every non-affine variant
-            // rejects checkpoints that ship `.scales` on layer.0
-            // q_proj. See `emit_fingerprint_check` for the rationale.
-            #mlx_marker_check
-            #qweight_shape_gate
-            // Per-role affine bit widths — the only thing separating two
-            // variants whose configs differ solely in `bits_overrides` /
-            // `per_module` (qwen3.5 vs qwen3.6 35B-A3B). See
+            // Another storage's scale on the leaf: another variant's checkpoint. See
             // `emit_fingerprint_check`.
-            #affine_bit_map_gate
+            #foreign_scale_checks
+            #act_checks
+            #scale_block_gate
+            // Per-role packed widths — the only thing separating two
+            // variants whose schemes differ solely in their overrides or
+            // per-module map (qwen3.5 vs qwen3.6 35B-A3B). See
+            // `emit_fingerprint_check`.
+            #packed_width_gate
             // An ungated bank's experts' input width — LatentMoE vs plain MoE.
             #expert_input_check
-            #input_scale_disambiguation
-            #block_disambiguation
             #max_pos_check
             #rope_scaling_check
             #rope_scaling_hash_check
@@ -1563,17 +1418,17 @@ pub(crate) enum WeightsEmitMode<'a> {
     Shim { canonical: &'a Ident },
 }
 
-/// The affine rows a variant's fingerprint gate should carry. A shim's
-/// `load` delegates to its canonical's body, where the affine
-/// bit-widths are baked in — and a shim lowers no tape, so its own
+/// The packed rows a variant's fingerprint gate should carry. A shim's
+/// `load` delegates to its canonical's body, where the packed
+/// widths are baked in — and a shim lowers no tape, so its own
 /// accessor set is empty and a rowless shim would otherwise gate on
 /// nothing and select anything. A shim with no rows of its own
 /// inherits its canonical's; own rows always win when present.
 fn effective_fingerprint_rows<'a>(
     mode: &WeightsEmitMode<'_>,
-    own: &'a [(String, u32, u32)],
-    canonical: Option<&'a [(String, u32, u32)]>,
-) -> &'a [(String, u32, u32)] {
+    own: &'a [PackedRow],
+    canonical: Option<&'a [PackedRow]>,
+) -> &'a [PackedRow] {
     match (mode, own.is_empty()) {
         (WeightsEmitMode::Shim { .. }, true) => canonical.unwrap_or(&[]),
         _ => own,
@@ -1582,7 +1437,7 @@ fn effective_fingerprint_rows<'a>(
 
 /// Emit the `Weights` struct definition (or alias) + its `load` +
 /// `fingerprint_matches` free fns. Returns the tokens alongside the
-/// affine rows its fingerprint gate actually carries (the canonical's,
+/// packed rows its fingerprint gate actually carries (the canonical's,
 /// for a rowless shim) so the caller can hand them to that variant's
 /// future shims.
 #[allow(clippy::too_many_arguments)]
@@ -1599,9 +1454,9 @@ fn emit_weights_struct(
     manifest: &crate::weights_manifest::WeightsManifest,
     mode: WeightsEmitMode<'_>,
     emit_fingerprint: bool,
-    canonical_affine_rows: Option<&[(String, u32, u32)]>,
+    canonical_packed_rows: Option<&[PackedRow]>,
     emitter: &dyn crate::target::TargetEmitter,
-) -> (TokenStream, Vec<(String, u32, u32)>) {
+) -> (TokenStream, Vec<PackedRow>) {
     let accessors: Vec<WeightAccessor> = tape_accessors.map(<[_]>::to_vec).unwrap_or_default();
 
     // Group accessors by base for the Vec<T> compression. Layered
@@ -1649,12 +1504,12 @@ fn emit_weights_struct(
         .iter()
         .map(|a| plan_field_load(a, program, fuf, model, manifest))
         .collect();
-    // The affine widths the emitted load calls will use, harvested from the very
+    // The packed widths the emitted load calls will use, harvested from the very
     // `FieldLoad`s they are emitted from, then collapsed per role. This is what
-    // the fingerprint's bit table is built from — see `affine_tensors_of`.
-    let affine_rows = compress_affine_rows(plans.iter().flat_map(affine_tensors_of).collect());
+    // the fingerprint's width table is built from — see `packed_tensors_of`.
+    let packed_rows = compress_packed_rows(plans.iter().flat_map(packed_tensors_of).collect());
     let fingerprint_rows =
-        effective_fingerprint_rows(&mode, &affine_rows, canonical_affine_rows).to_vec();
+        effective_fingerprint_rows(&mode, &packed_rows, canonical_packed_rows).to_vec();
     // Map each accessor to its FieldLoad once so the unindexed-let
     // arm and the layered Vec-build arm can both look it up by
     // accessor identity. (`accessors` is sorted, plans was built in
@@ -1845,6 +1700,7 @@ fn emit_weights_struct(
             manifest,
             &fingerprint_rows,
             expert_input_probe(program, fuf, model).as_ref(),
+            &fingerprint_table_storage(program, fuf, manifest),
         )
     } else {
         TokenStream::new()
@@ -2544,7 +2400,7 @@ impl ModelDims {
     /// the shape the arch's trace gives it. A packed pair is its two weights side by side along
     /// `N`, which only weights of one `K` are (`PackedN`).
     ///
-    /// A linear every layer of which keeps the same MLX-affine codes packed on device (`codes`,
+    /// A linear every layer of which keeps the same codes packed on device (`codes`,
     /// `(bits, group)` from its load plan) is a quantized handle (`Q2`) of those codes; a group
     /// whose layers' codes differ (an OptiQ per-module map) gets none.
     ///
@@ -2639,7 +2495,7 @@ impl ModelDims {
                 // Every layer's codes, which must be one: a group of two is no one handle.
                 let layer_codes = codes(first);
                 if g.entries.iter().any(|(_, acc)| codes(acc) != layer_codes) {
-                    return Err(untypable("its layers hold different affine codes"));
+                    return Err(untypable("its layers hold different packed codes"));
                 }
                 let mut ty = |shape: &[crate::dim::Dim],
                               codes: Option<(u32, u32)>|
@@ -2670,7 +2526,7 @@ impl ModelDims {
                 };
                 let handle = match &shapes[..] {
                     // A table is held as its storage's struct, `[vocab, hidden]` as `[hidden, vocab]`:
-                    // its `K` is the hidden dim (the one an affine table's groups tile), the
+                    // its `K` is the hidden dim (the one a packed table's groups tile), the
                     // orientation a head tied to it reads.
                     [table] if first.kind == WeightKind::Embedding => match &table[..] {
                         [vocab, hidden] => ty(&[hidden.clone(), vocab.clone()], layer_codes)?,
@@ -2681,7 +2537,7 @@ impl ModelDims {
                     [weight, bias] if first.kind == WeightKind::LayerNorm && weight == bias => {
                         ty(weight, None)?
                     }
-                    // A packed pair is dense: affine sources fused at load are dequantized.
+                    // A packed pair is dense: packed sources fused at load are dequantized.
                     [gate, up] if first.kind == WeightKind::Linear && layer_codes.is_none() => {
                         match (ty(gate, None)?, ty(up, None)?) {
                             (Some(gate), Some(up)) => {
@@ -4944,17 +4800,17 @@ pub fn emit_model(
     canonical_override: Option<&Ident>,
     tp_world_size: u8,
     emit_fingerprint: bool,
-    // The canonical's affine rows, for a shim whose own accessor set
+    // The canonical's packed rows, for a shim whose own accessor set
     // yields none (a shim lowers no tape, so it has no accessors) — its
     // delegated load reads the canonical's widths, so its fingerprint
     // gate must too. `None` for canonicals themselves.
-    canonical_affine_rows: Option<&[(String, u32, u32)]>,
+    canonical_packed_rows: Option<&[PackedRow]>,
     // The build's own output directory for a `superdsc-dump` build (`compile_carrier`'s caller passes
     // it); `None` writes no dump.
     dump_dir: Option<&std::path::Path>,
     // The target this build compiles for: what it bakes per model is its own.
     emitter: &dyn crate::target::TargetEmitter,
-) -> (TokenStream, Vec<(String, u32, u32)>) {
+) -> (TokenStream, Vec<PackedRow>) {
     // Vision encoders have no terminal `gemm(<tile>, lm_head)`; the
     // entire FUF is the backbone. The `BackboneLayout::Encoder` arm
     // (which already covers text-side encoders like ModernBERT)
@@ -4970,12 +4826,12 @@ pub fn emit_model(
             manifest,
             canonical,
             emit_fingerprint,
-            canonical_affine_rows,
+            canonical_packed_rows,
             emitter,
         );
     }
     // The struct emitter. A target may call it more than once — with no accessors, then with its
-    // tape's once it has lowered one. Returns the emitted tokens alongside the affine rows its
+    // tape's once it has lowered one. Returns the emitted tokens alongside the packed rows its
     // fingerprint gate carries.
     let emit_struct = |tape_accs: Option<&[WeightAccessor]>, dims: &ModelDims| {
         emit_weights_struct(
@@ -5000,7 +4856,7 @@ pub fn emit_model(
             // from.
             let codes = |a: &WeightAccessor| {
                 let plan = plan_field_load(a, program, fuf, model, manifest);
-                packed_affine_codes(&plan)
+                packed_codes_of(&plan)
             };
             // The bundles its ops read whole, as the bundle loaders' dims derive them.
             let config = crate::bundles::BundleConfig {
@@ -5044,13 +4900,13 @@ pub fn emit_model(
         struct_with: &emit_struct,
         dims_of: &model_dims,
     });
-    let (weights, weights_affine_rows) = weights;
+    let (weights, weights_packed_rows) = weights;
     let tokens = quote! {
         #weights
 
         #items
     };
-    (tokens, weights_affine_rows)
+    (tokens, weights_packed_rows)
 }
 
 /// Unused — consumers used to reach this by name from tests.
@@ -5070,7 +4926,7 @@ fn _unused(_: OpKind) {}
 ///   level, which is fine for `enum Outer { V1(T), V2(T) }`.
 /// - `pub fn fingerprint_matches` — VARIANT-specific. The
 ///   tensor-suffix gate (e.g. dense `.weight` vs FP8 `.weight_scale`)
-///   differs per variant, so each ships its own sniff. The affine bit-map gate
+///   differs per variant, so each ships its own sniff. The packed-width gate
 ///   inherits the CANONICAL's rows when the shim's own accessor set
 ///   yields none (a shim lowers no tape, so it is empty) — the
 ///   shim's `load` delegates to the canonical's body, so the
@@ -5091,12 +4947,12 @@ fn emit_shim_model(
     manifest: &crate::weights_manifest::WeightsManifest,
     canonical: &Ident,
     emit_fingerprint: bool,
-    // The canonical's affine rows — the fallback for this shim's
+    // The canonical's packed rows — the fallback for this shim's
     // fingerprint gate when its own accessor set yields none.
-    canonical_affine_rows: Option<&[(String, u32, u32)]>,
+    canonical_packed_rows: Option<&[PackedRow]>,
     emitter: &dyn crate::target::TargetEmitter,
-) -> (TokenStream, Vec<(String, u32, u32)>) {
-    let (weights, shim_affine_rows) = emit_weights_struct(
+) -> (TokenStream, Vec<PackedRow>) {
+    let (weights, shim_packed_rows) = emit_weights_struct(
         program,
         fuf,
         None,
@@ -5105,7 +4961,7 @@ fn emit_shim_model(
         manifest,
         WeightsEmitMode::Shim { canonical },
         emit_fingerprint,
-        canonical_affine_rows,
+        canonical_packed_rows,
         emitter,
     );
 
@@ -5119,7 +4975,7 @@ fn emit_shim_model(
         // What the target re-exports from the canonical a shim shares its solve with.
         #target_shim_items
     };
-    (tokens, shim_affine_rows)
+    (tokens, shim_packed_rows)
 }
 
 /// No bundle loader is sized off the config: `plan_field_load` (and [`bundle_load`], which it
@@ -5280,7 +5136,7 @@ mod tests {
         paths.sort();
         let mut stated = 0usize;
         for path in &paths {
-            // Load-or-refuse: a config shipping a mixed-bit affine quantization
+            // Load-or-refuse: a config stating a per-module storage map
             // refuses under a backend that can't lower it (asserted by name
             // inside the helper) and is skipped; otherwise it loads.
             let stem = path.file_stem().unwrap().to_string_lossy().to_string();
@@ -5965,15 +5821,35 @@ mod fingerprint_tests {
     use super::*;
     use crate::fixtures::{arch_configs, config_of, dsl_of, fuf_of, fuf_of_ast, variant_of};
 
+    /// The row of a weight at `stem` held at `schemes.json`'s `storage` at `params`.
+    fn row_at(stem: &str, storage: &str, params: Vec<(String, u32)>) -> PackedRow {
+        let storage = Storage::instantiate(storage, params).expect("a storage of schemes.json");
+        PackedRow {
+            stem: stem.to_string(),
+            width: storage.packed_width().expect("a storage packing its codes"),
+        }
+    }
+
+    /// The row of a weight at `stem` held MLX-affine at `bits` in groups of `group`.
+    fn affine_row(stem: &str, bits: u32, group: u32) -> PackedRow {
+        let params = vec![("bits".into(), bits), ("group_size".into(), group)];
+        row_at(stem, "mlx-affine", params)
+    }
+
+    /// The row of a weight at `stem` held MLX-MXFP4.
+    fn mxfp4_row(stem: &str) -> PackedRow {
+        row_at(stem, "mlx-mxfp4", Vec::new())
+    }
+
     /// The three fp8 checkpoints' layer-0 and layer-3 tensors, from their safetensors headers
     /// (`tests/fixtures/fp8_checkpoint_layer_dtypes.json`): each resolves to fp8 iff the header
-    /// stores it F8_E4M3. A tensor that is a model weight's own reads `storage_format_for_weight`;
+    /// stores it F8_E4M3. A tensor that is a model weight's own reads `storage_for_weight`;
     /// one inside a MoE bundle (a router's projection, an expert's) reads its bundle's format, unless
     /// an `ignore` entry names its module, the way a target's loader must read each bundle tensor.
     /// Only a Linear's `.weight` is ever quantized (compressed-tensors `targets: ["Linear"]`).
     #[test]
     fn fp8_storage_follows_each_checkpoints_header() {
-        use crate::quantization::{StorageFormat, ignore_entry_matches, storage_format_for_weight};
+        use crate::quantization::{ignore_entry_matches, storage_for_weight};
         use scratchy_subtile::handoff::{BUNDLE_PREFIX_REWRITES, PER_EXPERT_TENSOR_LEAVES};
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/fp8_checkpoint_layer_dtypes.json");
@@ -5991,7 +5867,7 @@ mod fingerprint_tests {
             let ignore = &model.quantization.as_ref().unwrap().modules_to_not_convert;
             let (program, fuf) = fuf_of(arch, &model);
             // Each layer-0/3 weight's checkpoint prefix (a bundle's as its tensors sit on disk).
-            let mut weights: Vec<(String, String, StorageFormat)> = Vec::new();
+            let mut weights: Vec<(String, String, Storage)> = Vec::new();
             for input in fuf.nodes.iter().flat_map(|n| &n.inputs) {
                 if let crate::fuf::FufInput::Weight { id, index, storage } = input
                     && matches!(index.map(|i| i.0), Some(0 | 3))
@@ -6002,8 +5878,8 @@ mod fingerprint_tests {
                         .find_map(|&(from, to)| Some(format!("{}{to}", prefix.strip_suffix(from)?)))
                         .unwrap_or(prefix);
                     let dotted = program.weights.path(*id).join(".");
-                    let fmt = storage_format_for_weight(&program, &fuf, *id, *index, &model);
-                    assert_eq!(&fmt, storage, "{stem}: {prefix}'s annotated storage");
+                    let fmt = storage_for_weight(&program, &fuf, *id, *index, &model);
+                    assert_eq!(&fmt, &**storage, "{stem}: {prefix}'s annotated storage");
                     weights.push((prefix, dotted, fmt));
                 }
             }
@@ -6019,7 +5895,7 @@ mod fingerprint_tests {
                     .unwrap_or_else(|| panic!("{stem}: no model weight loads {name}"));
                 let leaf = name[prefix.len()..].trim_start_matches('.');
                 let fp8 = match leaf {
-                    "" | "weight" => matches!(fmt, StorageFormat::Fp8 { .. }),
+                    "" | "weight" => *fmt == model.quantization.as_ref().unwrap().default,
                     sub => {
                         let Some(sub) = sub.strip_suffix(".weight") else {
                             assert_eq!(dtype, "BF16", "{stem}: {name} is no Linear's weight");
@@ -6033,7 +5909,7 @@ mod fingerprint_tests {
                             experts += 1;
                         }
                         let (role, module) = (format!("{dotted}.{sub}"), format!("{prefix}.{sub}"));
-                        matches!(fmt, StorageFormat::Fp8 { .. })
+                        *fmt == model.quantization.as_ref().unwrap().default
                             && !(ignore.iter())
                                 .any(|e| ignore_entry_matches(e, &role, || module.clone()))
                     }
@@ -6053,21 +5929,20 @@ mod fingerprint_tests {
         }
     }
 
-    /// An fp8 checkpoint's expert banks (Qwen3.6's `moe_block`, Gemma 4's SwitchGLU) lower as
-    /// fp8 expert matmuls, each binding its scale as operand 3, for a target that realizes them
-    /// (`DenseExperts::Lower`); read as dense, their e4m3 bytes would be taken for bf16. A target
-    /// passing `Refuse` (Metal, Spyre) keeps the path it had: the Qwen bank refused, the Gemma one
-    /// the affine fallback.
+    /// An fp8 checkpoint's expert banks (Qwen3.6's `moe_block`, Gemma 4's SwitchGLU) lower at the
+    /// fp8 scheme their storage states, each binding its scale as operand 3, for a target that
+    /// lowers every bank (`ExpertBanks::Lower`); read as dense, their e4m3 bytes would be taken for
+    /// bf16. A target whose rows compute no fp8 bank refuses both, Gemma's as Qwen's.
     #[test]
-    fn an_fp8_expert_bank_lowers_as_fp8_only_where_its_target_realizes_it() {
-        use crate::to_wavefront::{
-            DenseExperts, KvPool, PrefixCapacity, lower_decode_to_wavefront,
-        };
-        use scratchy_subtile::lower::ExpertWeight;
+    fn an_fp8_expert_bank_lowers_at_its_scheme_only_where_its_target_computes_it() {
+        use crate::to_wavefront::{ExpertBanks, KvPool, PrefixCapacity, lower_decode_to_wavefront};
         use scratchy_subtile::subtile_ir::SubOp;
         let prefix = KvPool::at_context(PrefixCapacity::new(
             std::num::NonZeroU32::new(8192).unwrap(),
         ));
+        let fp8 = crate::quantization::Storage::instantiate("fp8-per-channel-dynamic", Vec::new())
+            .expect("reads")
+            .scheme();
         for (arch, stem) in [
             ("qwen3-5-moe", "qwen3.6-35b-a3b"),
             ("gemma4-moe", "gemma-4-26b-a4b-it"),
@@ -6098,32 +5973,22 @@ mod fingerprint_tests {
                 };
                 lower_decode_to_wavefront(&fuf, &inferred, &bounds, &bridge, prefix, 1, experts)
             };
-            let lowered = lower(DenseExperts::Lower).expect("the fp8 model lowers");
+            let lowered = lower(ExpertBanks::Lower).expect("the fp8 model lowers");
             let banks: Vec<_> = (lowered.input.ops.iter())
                 .filter_map(|o| match o.op {
-                    SubOp::ExpertMatmul { weight, .. } => Some((weight, o.inputs.len())),
+                    SubOp::ExpertMatmul { weight, .. } => Some((*weight.scheme(), o.inputs.len())),
                     _ => None,
                 })
                 .collect();
             assert!(!banks.is_empty(), "{stem}: no expert matmul");
             for bank in banks {
-                assert_eq!(bank, (ExpertWeight::Fp8Dynamic, 4), "{stem}");
+                assert_eq!(bank, (fp8, 4), "{stem}");
             }
-            let refused = lower(DenseExperts::Refuse);
-            let kept = (refused.iter().flat_map(|l| &l.input.ops)).all(|o| {
-                !matches!(
-                    o.op,
-                    SubOp::ExpertMatmul {
-                        weight: ExpertWeight::Fp8Dynamic | ExpertWeight::Dense,
-                        ..
-                    }
-                )
-            });
-            assert!(kept, "{stem}: an fp8 expert matmul under Refuse");
-            assert_eq!(
-                refused.is_err(),
-                arch == "qwen3-5-moe",
-                "{stem}: Refuse's path"
+            let refused = lower(ExpertBanks::Rows(&[])).map(|_| ());
+            let no_kernel = refused.as_ref().is_err_and(|e| e.is_no_kernel());
+            assert!(
+                no_kernel,
+                "{stem}: a bank no row computes lowered: {refused:?}"
             );
         }
     }
@@ -6137,16 +6002,12 @@ mod fingerprint_tests {
     /// its delegated bits-2 load died in the element-count assert).
     /// Own rows win when present; canonicals never inherit.
     #[test]
-    fn a_rowless_shim_inherits_its_canonicals_affine_rows() {
+    fn a_rowless_shim_inherits_its_canonicals_packed_rows() {
         let canonical_rows = vec![
-            (
-                "model.layers.*.mlp.experts.gate_proj.weight".to_string(),
-                2,
-                64,
-            ),
-            ("model.layers.*.mlp.router".to_string(), 8, 64),
+            affine_row("model.layers.*.mlp.experts.gate_proj", 2, 64),
+            affine_row("model.layers.*.mlp.router", 8, 64),
         ];
-        let empty: Vec<(String, u32, u32)> = Vec::new();
+        let empty: Vec<PackedRow> = Vec::new();
         let canonical_mod = Ident::new("canonical_mod", proc_macro2::Span::call_site());
         let shim = WeightsEmitMode::Shim {
             canonical: &canonical_mod,
@@ -6158,7 +6019,7 @@ mod fingerprint_tests {
             canonical_rows.as_slice()
         );
         // Shim with its own rows keeps them.
-        let own = vec![("model.layers.*.mlp.router".to_string(), 2, 64)];
+        let own = vec![affine_row("model.layers.*.mlp.router", 2, 64)];
         assert_eq!(
             effective_fingerprint_rows(&shim, &own, Some(&canonical_rows)),
             own.as_slice()
@@ -6187,19 +6048,19 @@ mod fingerprint_tests {
         .expect("load qwen3 configs");
         let manifest =
             crate::weights_manifest::load_or_empty(&dir).expect("load qwen3 weights manifest");
+        // A scale per block of more than one row: a block-scaled variant.
+        let blocked = |qc: &crate::quantization::QuantizationConfig| {
+            matches!(
+                &qc.default.scale,
+                crate::quantization::Blocks::Stored(b)
+                    if matches!(b.block[0], crate::quantization::Extent::Count(rows) if rows > 1)
+            )
+        };
         let model = configs
             .iter()
-            .find(|c| {
-                matches!(
-                    c.quantization.as_ref().map(|qc| &qc.method),
-                    Some(crate::quantization::QuantMethod::Fp8 {
-                        block_size: Some(_),
-                        ..
-                    })
-                )
-            })
+            .find(|c| c.quantization.as_ref().is_some_and(blocked))
             .expect("at least one Qwen3 FP8-block variant");
-        let ts = emit_fingerprint_check(model, &manifest, &[], None).to_string();
+        let ts = emit_fingerprint_check(model, &manifest, &[], None, &Storage::dense()).to_string();
         assert!(
             ts.contains("q_proj.weight_scale_inv"),
             "non-MLA FP8-block fingerprint should still use q_proj, got:\n{ts}",
@@ -6212,7 +6073,7 @@ mod fingerprint_tests {
     fn emitted_rope_theta(model: &crate::config::ModelParams, arch: &str) -> Option<f64> {
         let manifest = crate::weights_manifest::load_or_empty(&arch_configs(arch))
             .expect("load weights manifest");
-        let ts = emit_fingerprint_check(model, &manifest, &[], None).to_string();
+        let ts = emit_fingerprint_check(model, &manifest, &[], None, &Storage::dense()).to_string();
         // `quote`'s stringification spaces tokens out: `theta - 100000.0`.
         let tail = ts.split("theta - ").nth(1)?;
         let lit: String = tail
@@ -6329,16 +6190,18 @@ mod fingerprint_tests {
         assert_eq!(emitted_rope_theta(&model, "llama"), Some(10_000.0));
     }
 
-    /// `affine_role_bits` resolved against a variant's own config — the single
+    /// The code width of a role's storage, resolved against a variant's own config — the single
     /// resolver the load calls and the fingerprint table both go through.
     fn resolved_role_bits(model: &crate::config::ModelParams, role: &str) -> Option<u32> {
         let program = layout_test_program(&[]);
-        crate::quantization::affine_role_bits(
+        crate::quantization::role_storage_in(
             &program,
-            &model.quantization.as_ref().expect("a quant variant").method,
+            model.quantization.as_ref().expect("a quant variant"),
             role,
             None,
         )
+        .and_then(Storage::packed_width)
+        .map(|w| w.code_bits)
     }
 
     /// ⛔ THE REGRESSION THIS GATE EXISTS FOR (#202), at the layer that decides
@@ -6382,7 +6245,7 @@ mod fingerprint_tests {
                 resolved_role_bits(&v3_6, role),
                 Some(8),
                 "3.6 ships {role} at 8-bit — that is what its `.overrides.json` declares, and \
-                 what `affine_tensors_of` puts in the fingerprint table",
+                 what `packed_tensors_of` puts in the fingerprint table",
             );
         }
     }
@@ -6466,13 +6329,14 @@ mod fingerprint_tests {
     fn nemotron_fingerprint(
         arch: &str,
         model: &crate::config::ModelParams,
-        rows: &[(String, u32, u32)],
+        rows: &[PackedRow],
     ) -> String {
         let manifest =
             crate::weights_manifest::load_or_empty(&arch_configs(arch)).expect("manifest");
         let (program, fuf) = fuf_of(arch, model);
         let probe = expert_input_probe(&program, &fuf, model);
-        emit_fingerprint_check(model, &manifest, rows, probe.as_ref()).to_string()
+        let table = fingerprint_table_storage(&program, &fuf, &manifest);
+        emit_fingerprint_check(model, &manifest, rows, probe.as_ref(), &table).to_string()
     }
 
     /// A recurrent hybrid holds KV in its attention layers only: its KV layers are exactly its
@@ -6606,7 +6470,7 @@ mod fingerprint_tests {
             .last()
             .unwrap();
         assert_ne!(first_attn, 0, "premise: layer 0 is not an attention block");
-        let q_rows = vec![("backbone.layers.*.mixer.q_proj.weight".to_string(), 4, 64)];
+        let q_rows = vec![affine_row("backbone.layers.*.mixer.q_proj", 4, 64)];
         let ts = nemotron_fingerprint(arch, &model, &q_rows);
         let squash = ts.replace(' ', "");
         assert!(
@@ -6632,8 +6496,8 @@ mod fingerprint_tests {
              sidecar ships `experts.<e>.up_proj`, no pre-stacked `switch_mlp`): {ts}"
         );
         assert!(
-            !squash.contains("ships_affine_row"),
-            "q_proj is affine, so its group-size probe is the positive sniff already"
+            !squash.contains("ships_packed_row"),
+            "q_proj is packed, so its group-size probe is the positive sniff already"
         );
 
         // The dense base rejects an MLX checkpoint by the `.scales` marker, at the FIRST layer
@@ -6641,7 +6505,8 @@ mod fingerprint_tests {
         let dense = config_of(arch, "nemotron-3-super-120b-a12b");
         let manifest =
             crate::weights_manifest::load_or_empty(&arch_configs(arch)).expect("manifest");
-        let ts = emit_fingerprint_check(&dense, &manifest, &[], None).to_string();
+        let ts =
+            emit_fingerprint_check(&dense, &manifest, &[], None, &Storage::dense()).to_string();
         let marker = format!("layers.{first_attn}.");
         assert!(
             ts.contains("q_proj.scales") && ts.contains(&marker) && !ts.contains("layers.0."),
@@ -6700,11 +6565,11 @@ mod fingerprint_tests {
     }
 
     /// An MLX per-module variant whose fingerprint leaf is DENSE (the experts-only parity map)
-    /// skips the group-size probe, and then must positively see one of its affine tensors packed
+    /// skips the group-size probe, and then must positively see one of its tensors packed
     /// — else a dense checkpoint satisfies its width gate vacuously (`NoVariantMatched` is the
     /// right answer, not a loader failure).
     #[test]
-    fn an_experts_only_per_module_variant_sniffs_its_affine_tensors_positively() {
+    fn an_experts_only_per_module_variant_sniffs_its_packed_tensors_positively() {
         let arch = "nemotron-h";
         let Some(model) = variant_of(
             arch,
@@ -6713,14 +6578,10 @@ mod fingerprint_tests {
         ) else {
             return;
         };
-        let expert_rows = vec![(
-            "backbone.layers.1.mixer.switch_mlp.fc1.weight".to_string(),
-            4,
-            64,
-        )];
+        let expert_rows = vec![affine_row("backbone.layers.1.mixer.switch_mlp.fc1", 4, 64)];
         let squash = nemotron_fingerprint(arch, &model, &expert_rows).replace(' ', "");
         assert!(
-            squash.contains("ships_affine_row(__AFFINE_WIDTHS)"),
+            squash.contains("ships_packed_row(__PACKED_ROWS)"),
             "{squash}"
         );
         assert!(
@@ -6729,11 +6590,11 @@ mod fingerprint_tests {
         );
     }
 
-    /// `affine_tensors_of` reports the width the load reads, so the fingerprint asserts only what
+    /// `packed_tensors_of` reports the width the load reads, so the fingerprint asserts only what
     /// the loader does: a router at its own width beside its banks', and no row for a bank whose
     /// experts are each their own.
     #[test]
-    fn affine_tensors_of_reports_the_width_the_load_call_receives() {
+    fn packed_tensors_of_reports_the_width_the_load_call_receives() {
         use crate::bundles::{BundleKind, BundleRole};
         use crate::quantization::Storage;
         use crate::stored::{Bank, BankLayout, BundleLoad, RoleLoad};
@@ -6775,12 +6636,12 @@ mod fingerprint_tests {
             family: format_ident!("Moe"),
         });
         assert_eq!(
-            affine_tensors_of(&moe),
+            packed_tensors_of(&moe),
             vec![
-                ("model.layers.0.mlp.gate.weight".to_string(), 8, 64),
-                (format!("{stem}.gate_proj.weight"), 4, 64),
-                (format!("{stem}.up_proj.weight"), 4, 64),
-                (format!("{stem}.down_proj.weight"), 4, 64),
+                affine_row("model.layers.0.mlp.gate", 8, 64),
+                affine_row(&format!("{stem}.gate_proj"), 4, 64),
+                affine_row(&format!("{stem}.up_proj"), 4, 64),
+                affine_row(&format!("{stem}.down_proj"), 4, 64),
             ],
             "the router gate carries its own width (8), NOT the experts' (4) — they are \
              different tensors at different widths",
@@ -6822,14 +6683,14 @@ mod fingerprint_tests {
             })
         };
         assert_eq!(
-            affine_tensors_of(&ungated(BankLayout::Stacked)),
+            packed_tensors_of(&ungated(BankLayout::Stacked)),
             vec![
-                (format!("{stem}.fc1.weight"), 4, 64),
-                (format!("{stem}.fc2.weight"), 2, 64),
+                affine_row(&format!("{stem}.fc1"), 4, 64),
+                affine_row(&format!("{stem}.fc2"), 2, 64),
             ],
         );
         assert_eq!(
-            affine_tensors_of(&ungated(BankLayout::PerExpert)),
+            packed_tensors_of(&ungated(BankLayout::PerExpert)),
             Vec::new()
         );
 
@@ -6853,14 +6714,14 @@ mod fingerprint_tests {
         .expect("mlx-affine at 8 bits in groups of 64");
         let router = router_at(router8);
         assert_eq!(
-            affine_tensors_of(&router),
-            vec![("model.layers.0.router.proj.weight".to_string(), 8, 64)],
+            packed_tensors_of(&router),
+            vec![affine_row("model.layers.0.router.proj", 8, 64)],
         );
         // A dense router (the fp8 26b's `ignore`d `router.proj`, verbatim
         // bf16) lists NOTHING — no fabricated width row, so the fingerprint's
         // positive sniff cannot demand `.scales` the checkpoint never ships.
         let dense_router = router_at(crate::quantization::Storage::dense());
-        assert_eq!(affine_tensors_of(&dense_router), vec![]);
+        assert_eq!(packed_tensors_of(&dense_router), vec![]);
 
         let affine = crate::quantization::Storage::instantiate(
             "mlx-affine",
@@ -6877,12 +6738,12 @@ mod fingerprint_tests {
             }),
         }));
         assert_eq!(
-            affine_tensors_of(&leaf),
-            vec![("model.layers.0.self_attn.q_proj.weight".to_string(), 4, 64)],
+            packed_tensors_of(&leaf),
+            vec![affine_row("model.layers.0.self_attn.q_proj", 4, 64)],
         );
 
-        // gpt-oss's MXFP4 experts beside its MLX-affine router: an MXFP4 bank is no affine row,
-        // so only the router claims a width.
+        // gpt-oss's MXFP4 experts beside its MLX-affine router: each claims its own width, the
+        // banks' codes E2M1 in groups of 32 under an E8M0 scale.
         let stem = "model.layers.0.mlp.experts";
         let mxfp4 = Storage::instantiate("mlx-mxfp4", Vec::new()).expect("an mlx-mxfp4 storage");
         let gptoss = FieldLoad::Bundle(BundleLoad {
@@ -6906,8 +6767,13 @@ mod fingerprint_tests {
             family: format_ident!("Moe"),
         });
         assert_eq!(
-            affine_tensors_of(&gptoss),
-            vec![("model.layers.0.mlp.router.weight".to_string(), 8, 64)],
+            packed_tensors_of(&gptoss),
+            [
+                affine_row("model.layers.0.mlp.router", 8, 64),
+                mxfp4_row(&format!("{stem}.gate_proj")),
+                mxfp4_row(&format!("{stem}.up_proj")),
+                mxfp4_row(&format!("{stem}.down_proj")),
+            ],
         );
 
         // Nothing is claimed for a dense load.
@@ -6920,17 +6786,18 @@ mod fingerprint_tests {
                 bias: false,
             }),
         }));
-        assert!(affine_tensors_of(&dense).is_empty());
+        assert!(packed_tensors_of(&dense).is_empty());
 
-        // ⛔ EVERY row names the `.weight` TENSOR, not the role. The runtime
-        // matcher compares patterns against full tensor names, so a row that
-        // stopped at the role would match nothing and the gate would go silently
+        // ⛔ EVERY row's stem is the weight's path, its tensors the stem at its suffixes. The
+        // runtime matcher compares `{stem}.{codes}` against full tensor names, so a stem that
+        // carried its codes suffix already would match nothing and the gate would go silently
         // dead — it fails open, so no test of the widths themselves would notice.
         for fl in [&moe, &router, &leaf, &gptoss] {
-            for (name, _, _) in affine_tensors_of(fl) {
+            for row in packed_tensors_of(fl) {
                 assert!(
-                    name.ends_with(".weight"),
-                    "row `{name}` must name the .weight tensor",
+                    !row.stem.ends_with(&format!(".{}", row.width.codes)),
+                    "row `{}` must name the weight, not its codes tensor",
+                    row.stem,
                 );
             }
         }
@@ -6947,22 +6814,22 @@ mod fingerprint_tests {
     /// than left to one.
     #[test]
     fn compression_stars_a_uniform_role_and_keeps_a_per_layer_one_concrete() {
-        let uniform: Vec<(String, u32, u32)> = (0..3)
-            .map(|l| (format!("model.layers.{l}.self_attn.q_proj.weight"), 4, 64))
+        let uniform: Vec<PackedRow> = (0..3)
+            .map(|l| affine_row(&format!("model.layers.{l}.self_attn.q_proj"), 4, 64))
             .collect();
         assert_eq!(
-            compress_affine_rows(uniform),
-            vec![("model.layers.*.self_attn.q_proj.weight".to_string(), 4, 64)],
+            compress_packed_rows(uniform),
+            vec![affine_row("model.layers.*.self_attn.q_proj", 4, 64)],
             "a role every layer agrees on collapses to ONE starred row",
         );
 
         // Layer 1 is 8-bit (sensitivity-aware quant); 0 and 2 stay 4-bit.
-        let mixed: Vec<(String, u32, u32)> = vec![
-            ("model.layers.0.self_attn.q_proj.weight".to_string(), 4, 64),
-            ("model.layers.1.self_attn.q_proj.weight".to_string(), 8, 64),
-            ("model.layers.2.self_attn.q_proj.weight".to_string(), 4, 64),
+        let mixed: Vec<PackedRow> = vec![
+            affine_row("model.layers.0.self_attn.q_proj", 4, 64),
+            affine_row("model.layers.1.self_attn.q_proj", 8, 64),
+            affine_row("model.layers.2.self_attn.q_proj", 4, 64),
         ];
-        let got = compress_affine_rows(mixed.clone());
+        let got = compress_packed_rows(mixed.clone());
         assert_eq!(
             got.len(),
             3,
@@ -6973,30 +6840,32 @@ mod fingerprint_tests {
             assert!(got.contains(row), "missing {row:?} from {got:?}");
         }
         assert!(
-            !got.iter().any(|(n, _, _)| n.contains('*')),
+            !got.iter().any(|r| r.stem.contains('*')),
             "no starred row may survive per-layer variation",
         );
     }
 
     /// The emitted gate calls the runtime helper with the collected rows. A
-    /// variant with no affine tensors emits nothing at all.
+    /// variant with no packed tensors emits nothing at all.
     #[test]
-    fn the_affine_width_gate_is_emitted_from_the_collected_rows() {
+    fn the_packed_width_gate_is_emitted_from_the_collected_rows() {
         let model = config_of("llama", "smollm2-135m");
         let manifest =
             crate::weights_manifest::load_or_empty(&arch_configs("llama")).expect("load manifest");
 
-        let rows = vec![("model.layers.*.mlp.gate.weight".to_string(), 8, 64)];
-        let ts = emit_fingerprint_check(&model, &manifest, &rows, None).to_string();
+        let rows = vec![affine_row("model.layers.*.mlp.gate", 8, 64)];
+        let ts =
+            emit_fingerprint_check(&model, &manifest, &rows, None, &Storage::dense()).to_string();
         assert!(
-            ts.contains("affine_widths_agree") && ts.contains("model.layers.*.mlp.gate.weight"),
+            ts.contains("packed_widths_agree") && ts.contains("\"model.layers.*.mlp.gate\""),
             "the gate must pass the collected rows to the runtime helper, got:\n{ts}",
         );
 
-        let ts_none = emit_fingerprint_check(&model, &manifest, &[], None).to_string();
+        let ts_none =
+            emit_fingerprint_check(&model, &manifest, &[], None, &Storage::dense()).to_string();
         assert!(
-            !ts_none.contains("affine_widths_agree"),
-            "a variant with no affine tensors must emit no width gate",
+            !ts_none.contains("packed_widths_agree"),
+            "a variant with no packed tensors must emit no width gate",
         );
     }
 
@@ -7009,7 +6878,8 @@ mod fingerprint_tests {
         let model = config_of("llama", "smollm2-135m");
         let manifest =
             crate::weights_manifest::load_or_empty(&arch_configs("llama")).expect("load manifest");
-        let ts = emit_fingerprint_check(&model, &manifest, &[], None).to_string();
+        let ts =
+            emit_fingerprint_check(&model, &manifest, &[], None, &Storage::dense()).to_string();
         let gate = ts
             .split("rope_theta")
             .nth(1)
@@ -7030,7 +6900,9 @@ mod fingerprint_tests {
     fn emitted_embed_packed_width(model: &crate::config::ModelParams, arch: &str) -> Option<usize> {
         let manifest = crate::weights_manifest::load_or_empty(&arch_configs(arch))
             .expect("load weights manifest");
-        let ts = emit_fingerprint_check(model, &manifest, &[], None).to_string();
+        let (program, fuf) = fuf_of(arch, model);
+        let table = fingerprint_table_storage(&program, &fuf, &manifest);
+        let ts = emit_fingerprint_check(model, &manifest, &[], None, &table).to_string();
         // `match gw . tensor_shape_any ("model.embed_tokens.weight") { ..
         // shape [0] == 201088usize && shape [1] == 360usize .. }`
         // — anchor on `[1]` so the `>= 2usize` rank check can't be
@@ -7074,26 +6946,12 @@ mod fingerprint_tests {
             plain.bounds.get("hidden_size"),
             "premise broken: the two variants disagree on hidden_size",
         );
-        let proper_m = proper.quantization.as_ref().map(|qc| qc.method.clone());
-        let plain_m = plain.quantization.as_ref().map(|qc| qc.method.clone());
-        let (
-            Some(crate::quantization::QuantMethod::Mlx {
-                codes: proper_codes,
-                bits_overrides: proper_ov,
-                ..
-            }),
-            Some(crate::quantization::QuantMethod::Mlx {
-                codes: plain_codes,
-                bits_overrides: plain_ov,
-                ..
-            }),
-        ) = (proper_m, plain_m)
-        else {
-            panic!("both variants must parse as MLX-affine");
+        let (Some(proper_q), Some(plain_q)) = (&proper.quantization, &plain.quantization) else {
+            panic!("both variants are quantized");
         };
-        assert_eq!(proper_codes, plain_codes);
+        assert_eq!(proper_q.default, plain_q.default);
         assert!(
-            plain_ov.is_empty() && !proper_ov.is_empty(),
+            plain_q.overrides.is_empty() && !proper_q.overrides.is_empty(),
             "premise broken: the presets differ in more than their bit map",
         );
 
@@ -7146,7 +7004,7 @@ mod fingerprint_tests {
     fn backbone_layout_recognizes_decoder_terminator() {
         use crate::classified::{ExternKind, OpKind, WeightId};
         use crate::fuf::{Fuf, FufInput, FufNode, TileId};
-        use crate::quantization::StorageFormat;
+        use crate::quantization::Storage;
 
         let program = layout_test_program(&[&["lm_head", "weight"]]);
         let fuf = Fuf {
@@ -7171,7 +7029,7 @@ mod fingerprint_tests {
                         FufInput::Weight {
                             id: WeightId(0),
                             index: None,
-                            storage: StorageFormat::Dense,
+                            storage: std::sync::Arc::new(Storage::dense()),
                         },
                     ],
                     outputs: vec![shape_2d()],
@@ -7198,7 +7056,7 @@ mod fingerprint_tests {
     fn backbone_layout_walks_past_logits_post_ops() {
         use crate::classified::{ExternKind, OpKind, WeightId};
         use crate::fuf::{Fuf, FufInput, FufNode, TileId};
-        use crate::quantization::StorageFormat;
+        use crate::quantization::Storage;
 
         // `embed -> gemm(_, lm_head) -> <post-ops...>` for each shape a real
         // arch produces. Every one must report Decoder with the Gemm's
@@ -7230,7 +7088,7 @@ mod fingerprint_tests {
                         FufInput::Weight {
                             id: WeightId(0),
                             index: None,
-                            storage: StorageFormat::Dense,
+                            storage: std::sync::Arc::new(Storage::dense()),
                         },
                     ],
                     outputs: vec![shape_2d()],
@@ -7316,7 +7174,7 @@ mod fingerprint_tests {
     fn backbone_layout_walks_past_allgather_to_decoder_gemm() {
         use crate::classified::{ExternKind, OpKind, WeightId};
         use crate::fuf::{Fuf, FufInput, FufNode, TileId};
-        use crate::quantization::StorageFormat;
+        use crate::quantization::Storage;
 
         let program = layout_test_program(&[&["lm_head", "weight"]]);
         let fuf = Fuf {
@@ -7341,7 +7199,7 @@ mod fingerprint_tests {
                         FufInput::Weight {
                             id: WeightId(0),
                             index: None,
-                            storage: StorageFormat::Dense,
+                            storage: std::sync::Arc::new(Storage::dense()),
                         },
                     ],
                     outputs: vec![shape_2d()],
@@ -7371,7 +7229,7 @@ mod fingerprint_tests {
     fn backbone_layout_non_lm_head_gemm_is_encoder() {
         use crate::classified::{ExternKind, OpKind, WeightId};
         use crate::fuf::{Fuf, FufInput, FufNode, TileId};
-        use crate::quantization::StorageFormat;
+        use crate::quantization::Storage;
 
         let program = layout_test_program(&[&["mlp", "down_proj", "weight"]]);
         let fuf = Fuf {
@@ -7396,7 +7254,7 @@ mod fingerprint_tests {
                         FufInput::Weight {
                             id: WeightId(0),
                             index: None,
-                            storage: StorageFormat::Dense,
+                            storage: std::sync::Arc::new(Storage::dense()),
                         },
                     ],
                     outputs: vec![shape_2d()],

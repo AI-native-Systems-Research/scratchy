@@ -4,8 +4,8 @@
 //
 // Plan P12 branch (i): when both gate_proj and up_proj are MLX-affine
 // quantized, the macro emits the SwiGLU MLP as three instructions:
-//   AffineQmm(gate_proj)  -> gate scratch [M, I]
-//   AffineQmm(up_proj)    -> up   scratch [M, I]
+//   PackedQmm(gate_proj)  -> gate scratch [M, I]
+//   PackedQmm(up_proj)    -> up   scratch [M, I]
 //   SiluMul(gate, up)     -> out          [M, I]
 // instead of the single `FusedGateUpSiluMul` (which assumes Dense
 // storage and produces a packed [M, 2I] gate_up via cuBLAS GEMM).

@@ -1667,7 +1667,7 @@ fn spliced_fp8_matmul_lowers_through_the_door() {
         )
         .unwrap_or_else(|e| panic!("layout minted m={m} k={k} n={n}: {e}"));
 
-        // The splice — the Fp8Dynamic row compiles the kernel for this node.
+        // The splice — the fp8 row (`E4M3_PER_CHANNEL_ROW`) compiles the kernel for this node.
         let node = &ir.nodes[0];
         let spliced = scratchy_triton_splice::lower::<ktir_superdsc::collective::TpWorld<1>, _>(
             node, &ir, true,
@@ -1880,7 +1880,14 @@ fn matmul_fp8_ir(m: u32, k: u32, n: u32) -> SubtileIR {
         id: scratchy_subtile::subtile_ir::SubtileId::from_index(0),
         op: SubOp::MatmulTile {
             n,
-            weight: scratchy_subtile::lower::GemmWeight::Fp8Dynamic,
+            weight: scratchy_subtile::lower::GemmWeight::mint(
+                scratchy_triton_splice::E4M3_PER_CHANNEL_ROW
+                    .only()
+                    .expect("one scheme"),
+                n,
+                k,
+            )
+            .expect("a per-row scale tiles any weight"),
         },
         inputs: vec![whole(0), whole(1), whole(2)],
         output: whole(3),
@@ -1911,7 +1918,7 @@ fn matmul_ir(m: u32, k: u32, n: u32) -> SubtileIR {
         id: scratchy_subtile::subtile_ir::SubtileId::from_index(0),
         op: SubOp::MatmulTile {
             n,
-            weight: scratchy_subtile::lower::GemmWeight::Dense,
+            weight: scratchy_subtile::lower::GemmWeight::DENSE,
         },
         inputs: vec![whole(0), whole(1)],
         output: whole(2),

@@ -116,7 +116,7 @@ DEFINE_AFFINE_DEQUANTIZE_B4(bf16, bfloat, f16, half, 128)
 // surfaces.
 
 SCRATCHY_CONSTANT_OPTIONAL(uint, AFFINE_EMBED_HIDDEN_SIZE, 0);
-// 5: the 4-bit codes are stored XOR 0x88 (`AffineCodes::Offset8`, matrix-unit
+// 5: the 4-bit codes are stored XOR 0x88 (`CodesLayout::Offset8`, matrix-unit
 // tapes); XOR-ing each loaded byte restores them. Unset: as written.
 SCRATCHY_CONSTANT_OPTIONAL(bool, AFFINE_CODES_OFFSET8, 5);
 constant constexpr uint AFFINE_CODES_XOR = AFFINE_CODES_OFFSET8 ? 0x88u : 0u;

@@ -3490,9 +3490,7 @@ pub(crate) mod tests {
     /// router steps ahead of it do not.
     #[test]
     fn an_expanded_block_carries_its_class_to_its_last_step() {
-        use crate::lower::{
-            ExpertQuant, ExpertWeight, GemmWeight, InputRef, LoweringInput, OpDesc,
-        };
+        use crate::lower::{ExpertWeight, GemmWeight, InputRef, LoweringInput, OpDesc};
         use crate::subtile_ir::{
             ExpertBundle, ExpertProj, NumExperts, RouterBundle, SharedExpertBound, SourceShape,
             TopK, lower_region,
@@ -3502,16 +3500,16 @@ pub(crate) mod tests {
         let (experts, k) = (NumExperts::new(nz(4)), TopK::new(nz(2)));
         let (router, bundle) = (RouterBundle::Fused, ExpertBundle::Fused);
         let op = |op, inputs| OpDesc::literal(op, 1, inputs);
-        let weight = GemmWeight::Dense;
+        let weight = GemmWeight::DENSE;
         let mut ops = vec![];
         for bits in [8, 4] {
             // Each block reads a projection, as a layer's MoE reads its norm.
             let input = ops.len().checked_sub(1).map_or(Ext(0), Op);
             ops.push(op(SubOp::MatmulTile { n: 64, weight }, vec![input, Ext(1)]));
             let x = ops.len() - 1;
-            let weight = ExpertWeight::Affine(ExpertQuant::of(
-                scratchy_tensors::Codes::affine(bits, 64).unwrap(),
-            ));
+            let weight =
+                ExpertWeight::mint(crate::lower::test_schemes::uint_grouped(bits, 64), 64, 64)
+                    .unwrap();
             let proj = ExpertProj::Gate;
             let shared = SharedExpertBound(None);
             ops.extend([

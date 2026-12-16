@@ -298,8 +298,8 @@ fn metal_off_tape_tokens(
                     prefix: #prefix,
                     rows: #rows,
                     hidden: #hidden,
-                    bits: const { ::scratchy_target_metal::tape::ids::AffineBits::of(#bits) },
-                    group: const { ::scratchy_target_metal::tape::ids::AffineGroupSize::of(#group) },
+                    bits: const { ::scratchy_target_metal::tape::ids::PackedBits::of(#bits) },
+                    group: const { ::scratchy_target_metal::tape::ids::PackedGroupSize::of(#group) },
                     scale: #scale,
                     verify_rows: #verify_rows,
                     window: #window,
@@ -382,26 +382,42 @@ fn metal_vocab_suffix(
         model,
         scratchy_forward_compiler::LentWeight::LmHead,
     )?;
-    let method = &model.quantization.as_ref()?.method;
-    let (group, bits) = scratchy_forward_compiler_macro::quantization::affine_role_widths(
-        program, method, &lm_head, None,
+    let qc = model.quantization.as_ref()?;
+    let codes = affine_codes_of(
+        scratchy_forward_compiler_macro::quantization::role_storage_in(
+            program, qc, &lm_head, None,
+        )?,
     )?;
     let fits = |v: u64| u32::try_from(v).expect("a vocabulary fits u32");
-    use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize};
     Some(scratchy_target_metal::off_tape::VocabSuffix {
         prefix: fits(prefix),
         rows: fits(all - prefix),
         hidden: fits(mc.hidden().get() as u64),
-        bits: AffineBits::new(bits).unwrap_or_else(|| {
-            panic!("the lm_head's {bits}-bit width is one no affine kernel is instantiated for")
-        }),
-        group: AffineGroupSize::new(group).unwrap_or_else(|| {
-            panic!("the lm_head's group of {group} is one no affine kernel is instantiated for")
-        }),
+        bits: codes.bits(),
+        group: codes.group(),
         scale: mc.scale_dtype(),
         verify_rows: fits(verify_rows),
         window: fits(window),
     })
+}
+
+/// The codes Metal's affine family reads a weight held at `storage` as, where the macro keeps
+/// its codes packed on device (unsigned codes, scaled and offset per group); `None` for a weight
+/// it holds dense or dequantizes at load.
+fn affine_codes_of(
+    storage: &scratchy_forward_compiler_macro::quantization::Storage,
+) -> Option<scratchy_target_metal::tape::codes::Codes> {
+    storage.affine()?;
+    let codes =
+        scratchy_target_metal::tape::codes::CodesFormat::Affine.instantiate(&storage.scheme());
+    Some(codes.unwrap_or_else(|| {
+        panic!(
+            "storage `{}` keeps its codes packed at a width or group no affine kernel is \
+             instantiated for: {:?}",
+            storage.name,
+            storage.scheme(),
+        )
+    }))
 }
 
 /// One canonical model's emission on metal.
@@ -422,7 +438,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     let emit_struct = cx.struct_with;
     let model_dims = cx.dims_of;
     // The struct before the tape's accessors: what a canonical whose lowering refuses keeps.
-    let (weights, weights_affine_rows) = cx.struct_of(None);
+    let (weights, weights_packed_rows) = cx.struct_of(None);
     let mut tape_accessors_for_struct: Option<Vec<WeightAccessor>> = None;
     // The config params and the typed facts are ONE model — the bridge takes them together.
     let bridge_model = scratchy_forward_compiler_macro::to_wavefront::BridgeModel {
@@ -454,7 +470,9 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     ),
                 ),
                 wp.num_tokens as u32,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+                scratchy_forward_compiler_macro::to_wavefront::ExpertBanks::Rows(
+                    &scratchy_target_metal::tape::typed::EXPERT_KERNEL_ROWS,
+                ),
             ) {
                 Ok(l) => {
                     let m = wp.num_tokens as u32;
@@ -651,7 +669,9 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             &bridge_model,
             prefix,
             m as u32,
-            scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+            scratchy_forward_compiler_macro::to_wavefront::ExpertBanks::Rows(
+                &scratchy_target_metal::tape::typed::EXPERT_KERNEL_ROWS,
+            ),
         ) {
             Ok(l) => l,
             // METAL HAS NO KERNEL (dense MoE) is not a front-end gap: the canonical gets no steps,
@@ -667,15 +687,10 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 continue;
             }
         };
-        // A preset's widths and groups are the kernels' (`quantization`'s preset check refuses
-        // any other), so each mints.
-        let affine_group = |g: u32| {
-            st::AffineGroupSize::new(g).unwrap_or_else(|| {
-                panic!("an affine group of {g}, which no kernel is instantiated for")
-            })
-        };
+        // A preset's widths are the kernels' (`quantization`'s preset check refuses any other),
+        // so each mints.
         let affine_bits = |b: u32| {
-            st::AffineBits::new(b).unwrap_or_else(|| {
+            st::PackedBits::new(b).unwrap_or_else(|| {
                 panic!("an affine width of {b} bits, which no kernel is instantiated for")
             })
         };
@@ -684,19 +699,17 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 n.op,
                 scratchy_forward_compiler_macro::weight_vocab::weight_storage_of(n),
             ) {
-                (OpKind::Embed, Some(storage)) => (storage.affine())
-                    .map(|(group_size, bits)| (affine_group(group_size), affine_bits(bits))),
+                (OpKind::Embed, Some(storage)) => {
+                    affine_codes_of(storage).map(|codes| (codes.group(), codes.bits()))
+                }
                 _ => None,
             }
         });
-        let fused_mlp = l.input.ops.iter().all(|od| {
-            !matches!(
-                od.op,
-                scratchy_subtile::subtile_ir::SubOp::MatmulTile {
-                    weight: scratchy_subtile::lower::GemmWeight::Affine { .. },
-                    ..
-                }
-            )
+        let fused_mlp = l.input.ops.iter().all(|od| match od.op {
+            scratchy_subtile::subtile_ir::SubOp::MatmulTile { weight, .. } => {
+                !scratchy_target_metal::tape::typed::AFFINE_ROW.accepts(weight.scheme())
+            }
+            _ => true,
         });
         // The fields the weights' layers are held in: one value, which the step records' sites
         // and the weights struct below both read.
@@ -723,12 +736,12 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             let qc = quant.expect("MoE widths are read for a quantized model only");
             let at = Some(UnrollIndex(layer.0 as u64));
             let prefix = program.weights.path(WeightId(bank)).join(".");
-            let codes = scratchy_forward_compiler_macro::quantization::moe_expert_codes(
-                program, &qc.method, &prefix, at, body,
+            let banks = scratchy_forward_compiler_macro::quantization::moe_expert_storages(
+                program, qc, &prefix, at, body,
             );
-            codes.map_or([None; 3], |c| {
-                c.projections().map(|p| p.map(|c| affine_bits(c.bits())))
-            })
+            banks
+                .projections()
+                .map(|p| p.map(|storage| affine_bits(storage.packing().0)))
         };
         let facts = mc3::MetalStepFacts {
             families: &families,
@@ -798,9 +811,9 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // The Weights struct is emitted from the TAPE's accessor set.
     // Re-emitted HERE because the tape accessors only exist after the
     // front-end swap has lowered the canonical.
-    let (weights, weights_affine_rows) = match tape_accessors_for_struct.as_ref() {
+    let (weights, weights_packed_rows) = match tape_accessors_for_struct.as_ref() {
         Some(tape_accs) => emit_struct(Some(tape_accs), &dims),
-        None => (weights, weights_affine_rows),
+        None => (weights, weights_packed_rows),
     };
 
     let mut bucket_table_entries: Vec<TokenStream> = Vec::new();
@@ -2688,7 +2701,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         }
     };
     ModelEmission {
-        weights: (weights, weights_affine_rows),
+        weights: (weights, weights_packed_rows),
         items,
     }
 }

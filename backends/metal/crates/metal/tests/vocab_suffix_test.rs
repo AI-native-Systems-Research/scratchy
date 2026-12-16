@@ -19,10 +19,10 @@ use scratchy_target_metal::off_tape::VocabSuffix;
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
-use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize};
 use scratchy_target_metal::tape::ids::{KDimI32, MDimI32, NDimI32};
+use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineQmvConstants, AffineQmvWideConstants,
+    CodesLayout, PackedQmvConstants, PackedQmvWideConstants,
 };
 use scratchy_target_metal::tape::lowered::MetalDtype;
 use scratchy_target_metal::tape::quantized::{
@@ -61,7 +61,7 @@ fn bf16s(n: usize, salt: u32, scale: f32) -> Vec<u16> {
 }
 
 /// The matvec key over `n` rows of the lm_head for `m` input rows, its codes read as `codes`.
-fn qmv_key(n: u32, m: u32, codes: AffineCodes) -> (PipelineKey, QmvKernel) {
+fn qmv_key(n: u32, m: u32, codes: CodesLayout) -> (PipelineKey, QmvKernel) {
     let kernel = match m {
         1 => pick_qmv_kernel(n, H, BITS),
         _ => pick_qmv_kernel_wide(n, H, BITS, m, true),
@@ -70,19 +70,19 @@ fn qmv_key(n: u32, m: u32, codes: AffineCodes) -> (PipelineKey, QmvKernel) {
         kernel,
         DequantDtype::Bf16,
         ScaleDtype::Bf16,
-        AffineBits::new(BITS).unwrap(),
-        AffineGroupSize::new(GROUP).unwrap(),
+        PackedBits::new(BITS).unwrap(),
+        PackedGroupSize::new(GROUP).unwrap(),
     );
     let (k, n_dim) = (KDimI32(H as i32), NDimI32(n as i32));
     let constants: Vec<ConstantValue> = match kernel {
-        QmvKernel::Wide { .. } => AffineQmvWideConstants {
+        QmvKernel::Wide { .. } => PackedQmvWideConstants {
             k,
             n: n_dim,
             m: MDimI32(m as i32),
             codes,
         }
         .into(),
-        _ => AffineQmvConstants { k, n: n_dim, codes }.into(),
+        _ => PackedQmvConstants { k, n: n_dim, codes }.into(),
     };
     (PipelineKey::new("quantized_qmv", name, constants), kernel)
 }
@@ -100,8 +100,8 @@ fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
         prefix: P,
         rows: V - P,
         hidden: H,
-        bits: AffineBits::new(BITS).unwrap(),
-        group: AffineGroupSize::new(GROUP).unwrap(),
+        bits: PackedBits::new(BITS).unwrap(),
+        group: PackedGroupSize::new(GROUP).unwrap(),
         scale: ScaleDtype::Bf16,
         verify_rows: VERIFY_ROWS,
         window: 4,
@@ -124,12 +124,12 @@ fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
     let hidden = x_all.gpuAddress() + (first * H as usize * 2) as u64;
     // Every id picked: the prefix's and the suffix's both, or the comparison proves nothing.
     let mut picked = Vec::new();
-    for codes_read in [AffineCodes::AsWritten, AffineCodes::Offset8] {
+    for codes_read in [CodesLayout::AsWritten, CodesLayout::Offset8] {
         // Stored the way the kernels read them: offset-8 codes are XOR 0x88 a byte.
         let stored: Vec<u32> = match codes_read {
-            AffineCodes::AsWritten => words.clone(),
-            AffineCodes::Offset8 => words.iter().map(|w| w ^ 0x8888_8888).collect(),
-            AffineCodes::Planes { .. } => unreachable!("a vocabulary suffix never reads planes"),
+            CodesLayout::AsWritten => words.clone(),
+            CodesLayout::Offset8 => words.iter().map(|w| w ^ 0x8888_8888).collect(),
+            CodesLayout::Planes { .. } => unreachable!("a vocabulary suffix never reads planes"),
         };
         let codes = shared_slice(&device, &stored);
         let qmv_pipelines: Vec<Box<_>> = (keys.qmv.get(codes_read).iter())

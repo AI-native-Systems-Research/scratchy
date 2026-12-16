@@ -25,8 +25,8 @@ use scratchy_target_metal::quantized::{
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
+use scratchy_target_metal::tape::codes::CodesFormat;
 use scratchy_target_metal::targets::is_nax_capable;
-use scratchy_tensors::CodesFormat;
 
 type Device = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn MTLDevice>>;
 type Buffer = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn MTLBuffer>>;
@@ -978,7 +978,10 @@ fn run_grouped_at(
             mxfp4_gather_qmm_w4a8_splitk_static_name(
                 act.act(),
                 scale.scale(),
-                scratchy_tensors::Codes::new(format, 4, gs as u32).expect("the format takes it"),
+                (format.row().only())
+                    .and_then(|scheme| format.instantiate(&scheme))
+                    .filter(|codes| codes.group().get() as usize == gs)
+                    .expect("the family's one scheme, at this group"),
                 split,
             ),
             MXFP4_SPLITK_COLS,
