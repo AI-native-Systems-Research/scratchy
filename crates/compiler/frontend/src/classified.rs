@@ -547,10 +547,10 @@ pub enum OpKind {
     /// experts.switch_glu[layer])`. Unlike [`OpKind::Moe`] it takes TWO
     /// activation inputs (the router runs on the post-attention residual
     /// `router_in`; the experts on the pre-FF2-normed `expert_in`) and TWO
-    /// weight bundles (a `GemmaRouterLayer` at base `router` carrying the
-    /// 8-bit dequant'd dense gate + per-expert score scale + RMSNorm gain,
-    /// and a router-less `SwitchGluExpertsLayer` at base `experts.switch_glu`
-    /// carrying the 4-bit GeGLU experts). Routing = folded-temperature
+    /// weight bundles (a router at base `router` carrying the dense gate
+    /// (dequantized at load where its checkpoint quantizes it) + per-expert
+    /// score scale + RMSNorm gain, and router-less expert banks at base
+    /// `experts.switch_glu` carrying the GeGLU experts). Routing = folded-temperature
     /// softmax over the top-k scores × per-expert-scale; experts use
     /// GeGLU (not SiLU). No shared expert. Output = `expert_in` shape.
     /// lowered by a target's Gemma MoE arm.

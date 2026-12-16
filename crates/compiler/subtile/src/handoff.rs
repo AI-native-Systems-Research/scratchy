@@ -133,7 +133,8 @@ pub enum WeightKind {
     DeepSeekMoeFp8,
     FusedMoe,
     SharedFusedMoe,
-    /// Gemma-4 router bundle (`RouterBundle::Gemma`): a `&GemmaRouterLayer`.
+    /// Gemma-4 router bundle (`RouterBundle::Gemma`): its projection, read dense, and its scales,
+    /// the struct `#[forward]` generates (`__stored`).
     GemmaRouter,
     /// Gemma-4 SwitchGLU experts bundle (`ExpertBundle::SwitchGlu`): its banks at their storage,
     /// the struct `#[forward]` generates (`__stored`).
@@ -593,9 +594,13 @@ impl WeightKind {
             Self::RmsNorm => "&crate::__gpu::layers::RmsNorm",
             Self::Embedding => "&crate::__gpu::layers::Embedding",
             Self::Linear => "&crate::__gpu::layers::Linear",
-            // A quantized weight's type is the struct its storage generates (`__stored`), an
-            // expert bundle's the struct of its banks at theirs.
-            Self::AffineLinear | Self::Fp8 | Self::AffineQuantEmbedding | Self::GemmaSwitchGlu => {
+            // A quantized weight's type is the struct its storage generates (`__stored`), a
+            // bundle's the struct of its roles at theirs.
+            Self::AffineLinear
+            | Self::Fp8
+            | Self::AffineQuantEmbedding
+            | Self::GemmaSwitchGlu
+            | Self::GemmaRouter => {
                 return None;
             }
             Self::LayerNorm => "&crate::__gpu::layers::LayerNorm",
@@ -604,7 +609,6 @@ impl WeightKind {
             Self::GatedDeltaNet => "&crate::__gpu::layers::GatedDeltaNetLayer",
             Self::FusedMoe => "&crate::__gpu::layers_moe::FusedMoELayer",
             Self::SharedFusedMoe => "&crate::__gpu::layers_moe::SharedFusedMoELayer",
-            Self::GemmaRouter => "&crate::__gpu::layers_moe::GemmaRouterLayer",
             Self::GptOssMoe => "&crate::__gpu::layers_moe::GptOssMoELayer",
             // NOTE: no leading `&` — this one is passed by value.
             Self::CosSin => "crate::__gpu::tensor::GpuTensor",
