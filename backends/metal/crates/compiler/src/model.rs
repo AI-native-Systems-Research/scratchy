@@ -635,9 +635,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         canonical_lowered.iter_mut()
     {
         use crate::canonical as mc3;
-        use scratchy_forward_compiler_macro::weight_bindings::{
-            EmbedStorage, MlpPacking, WeightAbi,
-        };
+        use scratchy_forward_compiler_macro::weight_bindings::{MlpPacking, WeightAbi};
         use scratchy_target_metal::tape::step as st;
         let (m, stem) = (canonical.num_tokens, &model.source_stem);
         let bounds = bounds_for_wp(model, *canonical, tp_world_size);
@@ -782,10 +780,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             } else {
                 MlpPacking::Split
             },
-            embed: match embed_quant {
-                Some(_) => EmbedStorage::AffineQuant,
-                None => EmbedStorage::Dense,
-            },
         };
         let synth = scratchy_forward_compiler_macro::weight_bindings::from_tape(
             &l, program, &families, abi,
@@ -794,14 +788,12 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         tape_accessors_for_struct = Some(synth.accessors);
     }
     let dims = model_dims(tape_accessors_for_struct.as_deref());
-    let resolver = metal_sources
-        .resolver(&|base| {
-            dims.handle(base).map(|h| {
-                let weights = &h.weights;
-                (h.ty.clone(), quote!(__weights::#weights))
-            })
+    let resolver = metal_sources.resolver(&|base| {
+        dims.handle(base).map(|h| {
+            let weights = &h.weights;
+            (h.ty.clone(), quote!(__weights::#weights))
         })
-        .unwrap_or_else(|e| panic!("[metal sources] {}: {e:?}", model.source_stem));
+    });
     let resolver_tokens = &resolver.tokens;
     // The Weights struct is emitted from the TAPE's accessor set.
     // Re-emitted HERE because the tape accessors only exist after the

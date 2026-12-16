@@ -53,18 +53,6 @@ pub enum MlpPacking {
     Split,
 }
 
-/// How the embedding table is stored.
-///
-/// ⛔ THIS IS NOT VISIBLE FROM THE TAPE. The gather `embed_tokens[id]` is a host lookup before
-/// the first op, so it binds to no tape op — its storage lives in the FUF node. Getting it
-/// wrong does not mis-name anything: a dense table read as quantized has no storage, and a
-/// quantized one read dense is refused at expansion (`plan_field_load`). That is the good case.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EmbedStorage {
-    Dense,
-    AffineQuant,
-}
-
 /// THE TARGET'S WEIGHT ABI — every fact the shared accessor walk needs and cannot derive.
 ///
 /// ⭐⭐ ONE ARGUMENT, NAMED FIELDS, NO BOOLEANS. This was two adjacent `bool` parameters, which
@@ -78,7 +66,6 @@ pub enum EmbedStorage {
 #[derive(Clone, Copy, Debug)]
 pub struct WeightAbi {
     pub mlp: MlpPacking,
-    pub embed: EmbedStorage,
 }
 
 /// The storage a matmul op reads its weight at — its MLX-affine codes, `None` for other storage;
@@ -317,9 +304,9 @@ fn kind_of(lowered: &LoweredDecode, op_idx: usize) -> Result<WeightKind, String>
         // qwen2-vl and locateanything. The centering `Sub` on its input is what distinguishes
         // the two, so the kind is read from the op's NEIGHBOURHOOD, not the op alone.
         L::RmsNorm { .. } if reads_centered(lowered, op_idx) => WeightKind::LayerNorm,
-        // The storage scheme the tape carries on the gemm names the layer type (a per-head
+        // A gemm's weight is a linear at its storage, whose scheme the gemm carries (a per-head
         // matmul's blocks load as one linear, every head's rows in order).
-        L::MatmulTile { weight, .. } | L::HeadMatmul { weight, .. } => weight.weight_kind(),
+        L::MatmulTile { .. } | L::HeadMatmul { .. } => WeightKind::Linear,
         L::RmsNorm { .. } | L::RmsNormUnit { .. } => WeightKind::RmsNorm,
         L::EmbeddingGather { .. } => WeightKind::Embedding,
         L::GatedDeltaNet | L::Mamba2 { .. } => WeightKind::GatedDeltaNet,
@@ -508,10 +495,7 @@ pub fn from_tape(
     let embed =
         (program.weights.ids()).find(|id| program.weights.path(*id).join("_").contains("embed"));
     if let Some(id) = embed {
-        let kind = match abi.embed {
-            EmbedStorage::AffineQuant => WeightKind::AffineQuantEmbedding,
-            EmbedStorage::Dense => WeightKind::Embedding,
-        };
+        let kind = WeightKind::Embedding;
         let name = families.field_name(id, None);
         let owned = field_type(&kind, &families.base(id.0, None))?;
         kind_of_field.insert(name.to_string(), kind.clone());
@@ -633,7 +617,6 @@ mod tests {
             &program,
             WeightAbi {
                 mlp: MlpPacking::Packed,
-                embed: EmbedStorage::Dense,
             },
         )
         .expect("derives");
@@ -669,7 +652,6 @@ mod tests {
             &program,
             WeightAbi {
                 mlp: MlpPacking::Split,
-                embed: EmbedStorage::Dense,
             },
         )
         .expect("derives");
@@ -725,7 +707,6 @@ mod tests {
         );
         let abi = WeightAbi {
             mlp: MlpPacking::Split,
-            embed: EmbedStorage::Dense,
         };
         let names: Vec<String> = (tape_weights(&tape, &program, abi)
             .expect("derives")
@@ -802,7 +783,6 @@ mod tests {
             // asserted before these facts were arguments
             WeightAbi {
                 mlp: MlpPacking::Split,
-                embed: EmbedStorage::Dense,
             },
         )
         .expect("derives");
@@ -838,7 +818,6 @@ mod tests {
             // asserted before these facts were arguments
             WeightAbi {
                 mlp: MlpPacking::Split,
-                embed: EmbedStorage::Dense,
             },
         )
         .expect("derives");
@@ -860,7 +839,6 @@ mod tests {
             // asserted before these facts were arguments
             WeightAbi {
                 mlp: MlpPacking::Split,
-                embed: EmbedStorage::Dense,
             },
         )
         .expect("derives");
@@ -903,7 +881,6 @@ mod tests {
             // asserted before these facts were arguments
             WeightAbi {
                 mlp: MlpPacking::Split,
-                embed: EmbedStorage::Dense,
             },
         );
         let err = match err {

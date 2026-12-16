@@ -728,11 +728,11 @@ impl Recording<'_> {
         Ok(vec![WeightSlot { kind, base }])
     }
 
-    /// Gemm op `i`'s site for its weight operand `e`, of the kind its [`GemmWeight`] loads as.
+    /// Gemm op `i`'s site for its weight operand `e`, a linear.
     fn gemm_site(&self, i: usize, e: usize) -> Result<Vec<WeightSlot>, StepRefusal> {
         match *self.op(i) {
-            SubOp::MatmulTile { weight, .. } | SubOp::HeadMatmul { weight, .. } => {
-                self.site(i, weight.weight_kind(), e)
+            SubOp::MatmulTile { .. } | SubOp::HeadMatmul { .. } => {
+                self.site(i, WeightKind::Linear, e)
             }
             _ => Err(self.no(i, Refused::FusionShape)),
         }
@@ -801,7 +801,7 @@ impl Recording<'_> {
         layer: LayerId,
     ) -> Result<(st::KvOffset, Option<WeightSlot>), StepRefusal> {
         let bias = scratchy_subtile::lower::kv_operand_bias(&self.l.input.ops, op);
-        let Some((gemm, weight)) = bias.map_err(|e| self.no(i, Refused::KvBias(e)))? else {
+        let Some(gemm) = bias.map_err(|e| self.no(i, Refused::KvBias(e)))? else {
             return Ok((st::KvOffset::Centered, None));
         };
         let e = self.weight_of(gemm)?;
@@ -815,15 +815,11 @@ impl Recording<'_> {
                 },
             ));
         }
-        let storage = match weight {
-            GemmWeight::Affine { .. } => st::BiasStorage::Affine,
-            GemmWeight::Dense | GemmWeight::Fp8Dynamic => st::BiasStorage::Dense,
-        };
         let linear = WeightSlot {
-            kind: weight.weight_kind(),
-            base: self.read_base(gemm, weight.weight_kind(), e)?,
+            kind: WeightKind::Linear,
+            base: self.read_base(gemm, WeightKind::Linear, e)?,
         };
-        Ok((st::KvOffset::LinearBias(storage), Some(linear)))
+        Ok((st::KvOffset::LinearBias, Some(linear)))
     }
 
     /// The ops of the construct op `i` was expanded from.
@@ -1197,13 +1193,11 @@ impl Recording<'_> {
         let base = self.facts.embed_base.to_string();
         // The embedding table's rows: a drafter reading its target's table writes its target's.
         let width = st::ActivationWidth::of_cols(self.l.input.sources[e].cols.len());
-        let (embed, kind) = match self.facts.embed_quant {
-            Some((gs, bits)) => (
-                MetalStep::AffineEmbed(zero, gs, bits, width),
-                WeightKind::AffineQuantEmbedding,
-            ),
-            None => (MetalStep::Embed(zero, width), WeightKind::Embedding),
+        let embed = match self.facts.embed_quant {
+            Some((gs, bits)) => MetalStep::AffineEmbed(zero, gs, bits, width),
+            None => MetalStep::Embed(zero, width),
         };
+        let kind = WeightKind::Embedding;
         let mut rows = vec![row(em(
             embed,
             &[],
@@ -2044,7 +2038,7 @@ impl Recording<'_> {
         let layer = self.layer(e);
         let k = self.graph.tensors[e].rows.len();
         let (nd, kd) = (st::NDim(n), st::KDim(k));
-        let mut site = self.site(mm, weight.weight_kind(), e)?;
+        let mut site = self.site(mm, WeightKind::Linear, e)?;
         // What the matmul's folds put around its dot: the norm its input passes through (it reads
         // the norm's input and gain), and the residual add its rows feed (it writes the add's
         // buffer, which holds the residual).
@@ -2072,10 +2066,7 @@ impl Recording<'_> {
                     if gate_scale.is_some() {
                         return Err(self.no(mm, Refused::FusionShape));
                     }
-                    ends.bias = bias.map(|_| match weight {
-                        GemmWeight::Affine { .. } => st::BiasStorage::Affine,
-                        GemmWeight::Dense | GemmWeight::Fp8Dynamic => st::BiasStorage::Dense,
-                    });
+                    ends.bias = bias.is_some();
                     if let Some(sc) = scale {
                         let SubOp::ScalarMul { scale } = *self.op(self.op_at(mm, sc)?) else {
                             return Err(self.no(mm, Refused::FusionShape));
@@ -2398,22 +2389,18 @@ impl Recording<'_> {
                 let out = out()?;
                 let up = self.step_arg(i, 0)?;
                 let input = self.colour(up)?;
-                let L::MatmulTile { n, weight } = *self.op(up) else {
+                let L::MatmulTile { n, .. } = *self.op(up) else {
                     let upstream = self.op(up).name();
                     return Err(self.no(i, Refused::BiasUpstream(upstream)));
                 };
                 let e = self.weight_of(up)?;
-                let storage = match weight {
-                    GemmWeight::Affine { .. } => st::BiasStorage::Affine,
-                    _ => st::BiasStorage::Dense,
-                };
                 let layer = self.layer(e);
-                let step = S::MetalBiasAdd(input, out, layer, st::NDim(n), storage);
+                let step = S::MetalBiasAdd(input, out, layer, st::NDim(n));
                 em(
                     step,
                     &[input],
                     &[out],
-                    self.site(up, weight.weight_kind(), e)?,
+                    self.site(up, WeightKind::Linear, e)?,
                 )
             }
             // In place: `Add(delta, out)` accumulates into the out buffer, which aliases the other

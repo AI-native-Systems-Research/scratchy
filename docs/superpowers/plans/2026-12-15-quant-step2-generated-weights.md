@@ -135,3 +135,9 @@ fields) are what keeps fp8 from flowing, and the dense linear has no scheme.
 
 `WeightKind::{AffineLinear, Fp8, AffineQuantEmbedding}` fold into the kind of op that reads the
 weight (`Linear`, `Embedding`), with the storage as its parameter.
+
+Done. The storage is the weight's scheme storage (`schemes.json`'s `dense` without one), and the
+gemm carries the scheme (`GemmWeight`). With the per-format kinds go the macro's accessor/storage
+cross-check and `loads_by_accessor`, `EmbedStorage`, Metal's `UnboundKind`, and `BiasStorage` (a
+bias is its linear's `Bias` role, whatever the storage). Spyre's refusal of an MLX-affine gemm
+moves from its binding's `AffineLinear` arm onto the op.

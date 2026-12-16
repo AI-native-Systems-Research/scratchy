@@ -949,7 +949,7 @@ impl From<crate::tape::step::QmvEnds> for Vec<ConstantValue> {
         let residual = e
             .residual
             .then(|| ConstantValue::boolean(ConstSlot(10), true));
-        let bias = e.bias.map(|_| ConstantValue::boolean(ConstSlot(11), true));
+        let bias = e.bias.then(|| ConstantValue::boolean(ConstSlot(11), true));
         let scale = e.scale.map(|s| ConstantValue::float(ConstSlot(12), s.0));
         norm.chain(residual).chain(bias).chain(scale).collect()
     }
