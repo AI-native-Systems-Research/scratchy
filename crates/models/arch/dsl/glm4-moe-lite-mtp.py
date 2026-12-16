@@ -25,7 +25,7 @@ def glm4_moe_lite_mtp():
         q_a = rmsnorm(gemm(normed, self_attn.q_a_proj[layer]), self_attn.q_a_layernorm[layer])
         q = gemm(q_a, self_attn.q_b_proj[layer])
         kv_a = gemm(normed, self_attn.kv_a_proj_with_mqa[layer])
-        (kv_latent, k_pe) = mla_split(kv_a)
+        (kv_latent, k_pe) = split(kv_a, [kv_lora_rank, qk_rope_head_dim])
         kv_latent = rmsnorm(kv_latent, self_attn.kv_a_layernorm[layer])
         (q, kv_latent, k_pe) = mla_append(q, kv_latent, k_pe, positions, rotary, kv_cache[layer])
         q_latent = head_matmul(q, self_attn.embed_q[layer])

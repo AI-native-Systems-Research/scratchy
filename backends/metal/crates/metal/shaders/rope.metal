@@ -21,7 +21,7 @@ using namespace metal;
 // ---------------------------------------------------------------------------
 // Phase 5.G.3: rope_append_f16_specialized — paged-cache RoPE writer
 //
-// In-place NeoX-style RoPE on Q and K, plus paged write of (rotated K,
+// In-place RoPE on Q and K (pairs as PAIR_OFF / PAIR_STEP say), plus paged write of (rotated K,
 // un-rotated V) into the per-layer KV cache. Mirrors
 // `Instruction::RopeAppend` (CUDA) / `KernelId::RopeAppend` (Metal).
 //
@@ -48,7 +48,7 @@ using namespace metal;
 //   threads_per_threadgroup: (HEAD_DIM, 1, 1)
 //
 // Per (token, q_head) threadgroup:
-//   - Threads with `d < ROT_DIM/2` rotate the (d, d+half) pair of
+//   - Threads with `d < ROT_DIM/2` rotate pair `d` of
 //     `q_inout[token, q_head, :]`.
 //   - Threadgroups whose q_head owns a kv_head (i.e. `q_head %
 //     group_ratio == 0` where `group_ratio = NUM_Q_HEADS / NUM_KV_HEADS`)
@@ -58,7 +58,7 @@ using namespace metal;
 //   - Other q_heads do Q only.
 //
 // No threadgroup_barrier needed: each thread reads-then-writes its own
-// (d, d+half) pair before any other thread touches the same indices,
+// pair before any other thread touches the same indices,
 // and the K/V paged write happens after the K rotation in the same
 // thread (sequential dependency).
 // ---------------------------------------------------------------------------
@@ -80,6 +80,10 @@ SCRATCHY_CONSTANT(uint, ROPE_BLOCKS_PER_CHUNK, 5);
 // `ProportionalRoPE` rotates the first ROT_DIM/2 lanes of EACH head
 // half — pairs span the full head, not the rot window).
 SCRATCHY_CONSTANT(uint, ROPE_PAIR_OFF, 6);
+// The pairing's step (`rope_pair_rotate`): pair `i` is lanes `i · STEP` and `i · STEP + PAIR_OFF`.
+// Unset: 1, the halves. 2 with PAIR_OFF 1: adjacent lanes `(2i, 2i + 1)` (interleaved).
+SCRATCHY_CONSTANT_OPTIONAL(uint, ROPE_PAIR_STEP_FC, 11);
+constant constexpr uint ROPE_PAIR_STEP = ROPE_PAIR_STEP_FC_SET ? ROPE_PAIR_STEP_FC : 1u;
 
 // Norm-prologue fn-consts (rope_append_normed_* only; the plain
 // rope_append_* kernels never reference them).
@@ -155,13 +159,7 @@ kernel void rope_append_f16_specialized(
     const uint pair_off = ROPE_PAIR_OFF;
     device half* q_row = q_inout + t * q_dim + q_head * head_dim;
     if (d < half_dim) {
-        const float c  = float(cos_row[d]);
-        const float s  = float(sin_row[d]);
-        const float x0 = float(q_row[d]);
-        const float x1 = float(q_row[pair_off + d]);
-        const float2 r = rope_rotate(x0, x1, c, s);
-        q_row[d]            = half(r.x);
-        q_row[pair_off + d] = half(r.y);
+        rope_pair_rotate<half>(q_row, d, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
 
     // ── K/V rotation + paged write (only owning q_head per kv_head) ─
@@ -173,18 +171,11 @@ kernel void rope_append_f16_specialized(
 
     // K rotation (in-place), unless this block is stored unrotated (spans).
     if (d < half_dim && !skip_k_rot) {
-        const float c  = float(cos_row[d]);
-        const float s  = float(sin_row[d]);
-        const float x0 = float(k_row[d]);
-        const float x1 = float(k_row[pair_off + d]);
-        const float2 r = rope_rotate(x0, x1, c, s);
-        k_row[d]            = half(r.x);
-        k_row[pair_off + d] = half(r.y);
+        rope_pair_rotate<half>(k_row, d, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
     // Fence the K writes — the paged write below has thread `d` read
-    // `k_row[d]`, which (for d ≥ half_dim) was written by thread
-    // `d - half_dim`. Without the barrier the paged write may see the
-    // pre-rotation half.
+    // `k_row[d]`, which the thread rotating its pair may have written.
+    // Without the barrier the paged write may see the pre-rotation lane.
     threadgroup_barrier(mem_flags::mem_device);
 
     // Paged write: kv_cache layout [num_blocks, NUM_KV_HEADS, BLOCK_SIZE, HEAD_DIM].
@@ -274,13 +265,7 @@ kernel void rope_append_bf16_specialized(
     const uint pair_off = ROPE_PAIR_OFF;
     device bfloat* q_row = q_inout + t * q_dim + q_head * head_dim;
     if (d < half_dim) {
-        const float c  = float(cos_row[d]);
-        const float s  = float(sin_row[d]);
-        const float x0 = float(q_row[d]);
-        const float x1 = float(q_row[pair_off + d]);
-        const float2 r = rope_rotate(x0, x1, c, s);
-        q_row[d]            = bfloat(r.x);
-        q_row[pair_off + d] = bfloat(r.y);
+        rope_pair_rotate<bfloat>(q_row, d, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
 
     if (ROPE_QUERY_ONLY || q_head % group_r != 0) return;
@@ -291,13 +276,7 @@ kernel void rope_append_bf16_specialized(
 
     // K rotation (in-place), unless this block is stored unrotated (spans).
     if (d < half_dim && !skip_k_rot) {
-        const float c  = float(cos_row[d]);
-        const float s  = float(sin_row[d]);
-        const float x0 = float(k_row[d]);
-        const float x1 = float(k_row[pair_off + d]);
-        const float2 r = rope_rotate(x0, x1, c, s);
-        k_row[d]            = bfloat(r.x);
-        k_row[pair_off + d] = bfloat(r.y);
+        rope_pair_rotate<bfloat>(k_row, d, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
     threadgroup_barrier(mem_flags::mem_device);
 

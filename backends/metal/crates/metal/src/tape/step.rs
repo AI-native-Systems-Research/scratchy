@@ -320,8 +320,8 @@ pub enum MetalStep {
     GateSplit(Slot, Slot, Slot),
     /// `(attn, gate, out)`: `attn * sigmoid(gate)`.
     GateApply(Slot, Slot, Slot),
-    /// `(a, b, out, width)`: `out[t] = a[t] ++ b[t]`, each operand `width` wide.
-    Concat(Slot, Slot, Slot, ActivationWidth),
+    /// `(a, b, out, left, right)`: `out[t] = a[t] ++ b[t]`, `a` `left` wide and `b` `right`.
+    Concat(Slot, Slot, Slot, ActivationWidth, ActivationWidth),
     /// `(routed, shared, gate, out)`: `routed + shared * sigmoid(gate)`.
     GateScale(Slot, Slot, Slot, Slot),
     /// `(in, slot)`: `in`'s rows copied into their block of the rows a drafter reads of its

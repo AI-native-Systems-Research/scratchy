@@ -645,8 +645,9 @@ pub mod ops {
         expert_in
     }
 
-    /// `concat(a: [T, D], b: [T, D]) -> [T, D · 2]`: two row sets of one width, side by side.
-    pub fn concat<T, D>(_a: Act<T, D>, _b: Act<T, D>) -> Act<T, Mul<D, Lit<2>>> {
+    /// `concat(a: [T, A], b: [T, B]) -> [T, A + B]`: two row sets side by side, `a`'s columns then
+    /// `b`'s.
+    pub fn concat<T, A, B>(_a: Act<T, A>, _b: Act<T, B>) -> Act<T, Add<A, B>> {
         Act(PhantomData)
     }
 
@@ -834,12 +835,10 @@ pub mod ops {
         Act(PhantomData)
     }
 
-    /// `mla_split(kv_a: [T, Lr + Rd]) -> ([T, Lr], [T, Rd])`: a multi-head latent attention's
-    /// compressed projection, its latent (`kv_lora_rank`) then the one rope key every head shares
-    /// (`qk_rope_head_dim`).
-    pub fn mla_split<T>(
-        _kv_a: Act<T, Add<KvLoraRank, QkRopeHeadDim>>,
-    ) -> (Act<T, KvLoraRank>, Act<T, QkRopeHeadDim>) {
+    /// `split(x: [T, A + B], [A, B]) -> ([T, A], [T, B])`: `x`'s first `A` columns, then its next
+    /// `B`. `S` is `A + B` written in [`canonical_add`]'s order (the typed emit states it), so `x`
+    /// must be exactly that wide.
+    pub fn split<T, A, B, S>(_x: Act<T, S>) -> (Act<T, A>, Act<T, B>) {
         (Act(PhantomData), Act(PhantomData))
     }
 

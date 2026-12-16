@@ -506,11 +506,12 @@ pub enum OpKind {
     /// Qwen2.5-VL vision towers; expected reuse by future ViT-RoPE
     /// architectures.
     VisionRope,
-    /// Multi-head latent attention's kv_a split: `[T, kv_lora_rank + qk_rope_head_dim]` into
-    /// `(kv_latent: [T, kv_lora_rank], k_pe: [T, qk_rope_head_dim])`, the compressed latent then
-    /// the one rope key every head shares. DSL form: `(kv_latent, k_pe) = mla_split(kv_a)`;
-    /// tuple-returning, the 2-target binding handled in `Stmt::AssignTuple`.
-    MlaSplit,
+    /// A column split: `[T, wa + wb]` into its first `wa` columns and its next `wb`. DSL form:
+    /// `(a, b) = split(x, [wa, wb])`, each width a dim over config bounds; the widths are stored
+    /// in [`Program::split_widths`] keyed by each part's local. Like [`Self::Reshape`] it is never
+    /// a call by name: `split(...)` parses to `ast::Expr::Split`, admitted only as a tuple
+    /// assignment's whole RHS.
+    Split,
     /// Multi-head latent attention's cache write: rotates each query head's rope part (its last
     /// `qk_rope_head_dim` lanes, after `qk_nope_head_dim` un-roped ones) and the shared rope key,
     /// pairing lanes `(2i, 2i + 1)`, and writes the token's latent row `[kv_latent | roped k_pe]`
@@ -592,7 +593,7 @@ pub enum OpKind {
     /// `q_proj` output `[T, num_heads*2*head_dim]` (viewed `[T, nh, 2, hd]`)
     /// into `query` (`[:,:,0,:]`) and `gate` (`[:,:,1,:]`), each
     /// `[T, num_heads*head_dim]`. Tuple-returning (`(q, gate) = gate_split(qg)`);
-    /// the 2-target binding is handled in `Stmt::AssignTuple` like `MlaSplit`.
+    /// the 2-target binding is handled in `Stmt::AssignTuple` like `Split`.
     /// Used only by Qwen3.5 full-attention layers (`attn_output_gate=True`).
     GateSplit,
     /// Qwen3.5 attention output gate application: `out = attn * sigmoid(gate)`.
@@ -735,9 +736,8 @@ impl OpKind {
             "mean" => Some(Self::Mean),
             "bias_add" => Some(Self::BiasAdd),
             // `Reshape` is the DSL's `reshape(x, [..])` expression
-            // (`ast::Expr::Reshape`), never a call by name: not listed
-            // in `from_name`.
-            "mla_split" => Some(Self::MlaSplit),
+            // (`ast::Expr::Reshape`) and `Split` its `split(x, [..])` (`ast::Expr::Split`), never
+            // calls by name: not listed in `from_name`.
             "mla_append" => Some(Self::MlaAppend),
             "mla_attention" => Some(Self::MlaAttention),
             "head_matmul" => Some(Self::HeadMatmul),
@@ -797,7 +797,7 @@ impl OpKind {
             Self::BiasAdd => "bias_add",
             Self::Mul => "mul",
             Self::Reshape => "reshape",
-            Self::MlaSplit => "mla_split",
+            Self::Split => "split",
             Self::MlaAppend => "mla_append",
             Self::MlaAttention => "mla_attention",
             Self::HeadMatmul => "head_matmul",
@@ -850,6 +850,9 @@ pub struct Program {
     /// No tile, no shape change: a model compiles through one only where the two widths are equal
     /// (the bake checks it), and the typed program types `x` at `<bound>`.
     pub dim_casts: std::collections::HashMap<LocalId, crate::dim::Dim>,
+    /// `(a, b) = split(x, [wa, wb])`: each part's width, keyed by its local. The typed program
+    /// types `x` at their sum, so rustc holds the split to `x`'s width.
+    pub split_widths: std::collections::HashMap<LocalId, crate::dim::Dim>,
     /// Prelude this program was classified under. `Decoder` for
     /// text-side `#[forward]`, `Vision` for `#[vision_forward]`.
     /// Threaded into codegen for prelude-specific decisions —
@@ -1195,6 +1198,7 @@ mod tests {
             weights: WeightTable::default(),
             reshape_targets: Default::default(),
             dim_casts: Default::default(),
+            split_widths: Default::default(),
             prelude: Prelude::Decoder,
             decoder_safetensors_prefix: None,
             weight_leaf_renames: pairs

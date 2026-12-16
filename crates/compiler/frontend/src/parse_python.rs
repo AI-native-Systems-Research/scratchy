@@ -1393,6 +1393,20 @@ fn lower_call(
             at,
             "`reshape(source, [dim0, dim1, ...])` takes exactly two arguments",
         )),
+        ("split", [source, PyExpr::List(widths, _)]) => match widths.as_slice() {
+            [wa, wb] => Ok(Expr::Split {
+                source: Box::new(lower_expr(source, span)?),
+                widths: [lower_dim(wa, span)?, lower_dim(wb, span)?],
+            }),
+            _ => Err(err(
+                at,
+                "`split(source, [wa, wb])` names exactly two widths",
+            )),
+        },
+        ("split", _) => Err(err(
+            at,
+            "`split(source, [wa, wb])` takes a source and a list of two widths",
+        )),
         _ => Ok(Expr::Call {
             op: ident(op, span),
             args: args
@@ -1424,23 +1438,23 @@ fn lower_dim(e: &PyExpr, span: Span) -> Result<DimSpec, String> {
         PyExpr::Name(n, _) => Ok(DimSpec::Bound(ident(n, span))),
         // Python floor-division `//` is the DSL's integer `/` too.
         PyExpr::BinOp {
-            op: op @ (BinOp::Mul | BinOp::Div | BinOp::FloorDiv),
+            op: op @ (BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Add),
             lhs,
             rhs,
             ..
         } => {
             let lhs = Box::new(lower_dim(lhs, span)?);
             let rhs = Box::new(lower_dim(rhs, span)?);
-            Ok(if *op == BinOp::Mul {
-                DimSpec::Mul(lhs, rhs)
-            } else {
-                DimSpec::Div(lhs, rhs)
+            Ok(match op {
+                BinOp::Mul => DimSpec::Mul(lhs, rhs),
+                BinOp::Add => DimSpec::Add(lhs, rhs),
+                _ => DimSpec::Div(lhs, rhs),
             })
         }
         other => Err(err(
             other.at(),
-            "reshape dim must be an integer literal, a bound identifier, \
-             or a `*` / `/` / `//` arithmetic over those",
+            "a dim must be an integer literal, a bound identifier, \
+             or a `*` / `/` / `//` / `+` arithmetic over those",
         )),
     }
 }
@@ -1932,9 +1946,31 @@ mod tests {
     }
 
     #[test]
+    fn split_parses_its_two_widths() {
+        let ast = body("(a, b) = split(x, [kv_lora_rank, qk_nope_head_dim + qk_rope_head_dim])");
+        match &ast.statements[0] {
+            Stmt::AssignTuple {
+                value:
+                    Expr::Split {
+                        widths: [DimSpec::Bound(_), DimSpec::Add(..)],
+                        ..
+                    },
+                ..
+            } => {}
+            other => panic!("expected a split tuple assignment, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn split_of_three_widths_is_rejected() {
+        let e = body_err("(a, b) = split(x, [p, q, r])");
+        assert!(e.contains("exactly two widths"), "{e}");
+    }
+
+    #[test]
     fn reshape_with_unsupported_binop_is_rejected() {
-        let e = body_err("y = reshape(x, [num_tokens + 4])");
-        assert!(e.contains("`*` / `/`"), "{e}");
+        let e = body_err("y = reshape(x, [num_tokens - 4])");
+        assert!(e.contains("`*` / `/` / `//` / `+`"), "{e}");
     }
 
     /// `;`-separated simple statements on one line are Python, and

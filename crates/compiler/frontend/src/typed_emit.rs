@@ -554,6 +554,13 @@ impl Cx<'_, '_> {
                 );
                 self.line(depth, &text);
             }
+            Stmt::AssignTuple {
+                targets,
+                value: Expr::Call { op, args },
+            } if *op == OpKind::Split => {
+                let text = self.split(targets, args)?;
+                self.line(depth, &text);
+            }
             Stmt::AssignTuple { targets, value } => {
                 let first = targets.first().ok_or("an empty tuple assignment")?;
                 let e = self.top(value, *first)?;
@@ -678,6 +685,42 @@ impl Cx<'_, '_> {
             target.0,
             self.expr(source, &mut Nest::of(target))?,
             self.origin(target)
+        ))
+    }
+
+    /// A DSL `(a, b) = split(x, [wa, wb])`, typed at its widths: `x` must be `wa + wb` wide, in
+    /// [`canonical_add`]'s order (the type every sum of those widths is written as), so rustc
+    /// holds the split to `x`'s width.
+    fn split(&mut self, targets: &[LocalId], args: &[Expr]) -> Result<String, String> {
+        let ([a, b], [source]) = (targets, args) else {
+            return Err(format!(
+                "{}: split binds two parts of one source",
+                self.c.file
+            ));
+        };
+        let width = |part: &LocalId| {
+            (self.c.program.split_widths.get(part))
+                .cloned()
+                .ok_or_else(|| format!("{}: a split part with no width", self.c.file))
+        };
+        let (wa, wb) = (width(a)?, width(b)?);
+        let sum = canonical_add(vec![wa.clone(), wb.clone()]);
+        let mut bounds = std::mem::take(&mut self.bounds);
+        let types = (
+            dim_type(&wa, &mut bounds)?,
+            dim_type(&wb, &mut bounds)?,
+            dim_type(&sum, &mut bounds)?,
+        );
+        self.bounds = bounds;
+        let (ta, tb, ts) = types;
+        Ok(format!(
+            "let ({}, {}) = tr.bind_tuple([{}, {}], ops::split::<_, {ta}, {tb}, {ts}>({}));{}",
+            self.binder(*a),
+            self.binder(*b),
+            a.0,
+            b.0,
+            self.expr(source, &mut Nest::of(*a))?,
+            self.origin(*a)
         ))
     }
 

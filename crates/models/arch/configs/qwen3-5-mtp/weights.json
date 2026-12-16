@@ -4,7 +4,7 @@
   "norm": ["hidden_size"],
   "pre_fc_norm_embedding": ["backbone_hidden_size"],
   "pre_fc_norm_hidden": ["backbone_hidden_size"],
-  "fc": ["2 * backbone_hidden_size", "hidden_size"],
+  "fc": ["backbone_hidden_size + backbone_hidden_size", "hidden_size"],
   "input_layernorm": ["hidden_size"],
   "post_attention_layernorm": ["hidden_size"],
 

@@ -1286,11 +1286,10 @@ def _mla_rotate(t, positions):
     return out
 
 
-def mla_split(kv_a):
-    """(kv_latent, k_pe) = mla_split(kv_a): the compressed latent, then the rope key every head
-    shares."""
-    _, _, _, latent = _mla_dims()
-    return kv_a[:, :latent], kv_a[:, latent:]
+def split(x, widths):
+    """(a, b) = split(x, [wa, wb]): `x`'s first `wa` columns, then its next `wb`."""
+    wa, wb = (int(w) for w in widths)
+    return x[:, :wa], x[:, wa:wa + wb]
 
 
 def mla_append(q, kv_latent, k_pe, positions, rotary, layer_cache):

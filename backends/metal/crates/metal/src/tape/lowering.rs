@@ -24,7 +24,7 @@ use crate::tape::facts::{
 use crate::tape::ids::ArenaSlotIdx as Slot;
 use crate::tape::ids::{QSize, RowStride, SourceIx};
 use crate::tape::kernel_bindings::{CosSinTable, source};
-use crate::tape::kernel_constants::{QueryRows, norm_threads};
+use crate::tape::kernel_constants::{QueryRows, RopeLanes, norm_threads};
 use crate::tape::step::{
     AttnMask, CuSeqlens, ExpertBundle, ExpertMatmul, ExpertProj, GainOffset, GatedAct,
     GatherIndices, HiddenSize, IntermediateSize, KDim, KvOperand, KvWrite, LayerId, LogitOp,
@@ -814,8 +814,9 @@ fn kv_writer_codec(
 }
 
 /// The slots of a decode attention running its KV writer (`attention.metal`'s
-/// `ATTN_FOLD_ROT_DIM` / `ATTN_FOLD_PAIR_OFF`): the writer's rotation, set only on such a command.
-const ATTN_FOLD: (u16, u16) = (19, 20);
+/// `ATTN_FOLD_ROT_DIM` / `ATTN_FOLD_PAIR_OFF` / `ATTN_FOLD_PAIR_STEP`): the writer's rotation, set
+/// only on such a command, the step only when the writer sets its own.
+const ATTN_FOLD: (u16, u16, u16) = (19, 20, 23);
 
 /// Where a decode attention running its KV writer (`attention.metal`'s `ATTN_FOLD`) binds the
 /// writer's buffers, by the writer's binding index (`rope.metal`): `None` where the attention
@@ -837,7 +838,7 @@ const FOLD_WRITER_BINDINGS: [(u8, Option<u8>); 12] = [
 
 /// The decode attention `attention` running its KV `writer`'s work (`MetalFusion::RopedAttention`):
 /// its own constants and bindings, the writer's rotation ([`ATTN_FOLD`], from the writer's slots
-/// 3 / 6), and the writer's buffers where [`FOLD_WRITER_BINDINGS`]
+/// 3 / 6 / 11), and the writer's buffers where [`FOLD_WRITER_BINDINGS`]
 /// places them. `None` when the writer binds a buffer the table has no place for, or one the
 /// attention already binds there to another.
 fn roped_attention_command(
@@ -851,6 +852,7 @@ fn roped_attention_command(
         ConstantValue::uint(ATTN_FOLD.0, rot_dim.bits),
         ConstantValue::uint(ATTN_FOLD.1, pair_off.bits),
     ]);
+    constants.extend(writer_constant(11).map(|step| ConstantValue::uint(ATTN_FOLD.2, step.bits)));
     let mut bindings = attention.bindings.to_vec();
     for b in writer.bindings.iter() {
         let (_, to) = FOLD_WRITER_BINDINGS
@@ -1312,7 +1314,7 @@ fn mla_own_rows(
         window: super::ids::AttnWindow(0),
         debug_mode: Some(super::ids::AttnDebugMode(0)),
         rot_dim: None,
-        pair_off: None,
+        pairing: None,
         rope_on_read: None,
         k_scratch: None,
         self_only: None,
@@ -1908,27 +1910,25 @@ fn route_gdn(
 fn decode_cache(
     p: &ModelFacts,
     of: scratchy_ir::model_facts::AttnClass,
+    form: RopeFormTag,
     chunked: bool,
     w: RowSources<'_>,
 ) -> Result<(super::kernel_constants::DecodeCache, Option<SourceIx>), LoweringError> {
-    use super::kernel_constants::{DecodeCache, PairLanes, RopeOnRead};
+    use super::kernel_constants::{DecodeCache, RopeOnRead};
     use scratchy_ir::model_facts::AttnClass;
     let class = self::class(p, of)?;
     let (window, is_global) = match of {
         AttnClass::Full => (0, true),
         AttnClass::Sliding => (kernel_window(p)?, false),
     };
-    let (rot_dim, pair_off, on, table) = rope_on_read_params(p, is_global);
+    let read = rope_on_read_params(p, is_global, form)?;
     let hd = class.head_dim().get();
-    let lanes = match pair_coresident_param(rot_dim, pair_off, on, hd) {
-        Some(_) => PairLanes::Coresident,
-        None => PairLanes::Shuffled,
-    };
-    let rope_on_read = (rot_dim.zip(pair_off)).map(|(rot_dim, pair_off)| RopeOnRead {
+    let rope_on_read = read.map(|(rot_dim, pairing)| RopeOnRead {
         rot_dim,
-        pair_off,
-        lanes,
+        pairing,
+        lanes: pair_lanes(pairing, hd),
     });
+    let table = read.map(|_| is_global);
     let cache = DecodeCache {
         head_dim: super::ids::HeadDim(hd),
         num_q_heads: super::ids::NumQHeads(q_heads(p)?),
@@ -1967,7 +1967,8 @@ fn int8_decode_shape(
 }
 
 /// The int8 decode attention of the class masked `mask` (`attention_decode_gqa_int8`) over layer
-/// `layer`'s store, query `q` into `out`, and the combine of its splits' partials
+/// `layer`'s store, query `q` into `out`, its span blocks' keys re-roped as their writer paired
+/// them (`form`), and the combine of its splits' partials
 /// (`attention_via_cache_v2_combine`). The cut is [`crate::kv_int8::Int8DecodeShape`]'s, of the
 /// keys a query reads at most at the KV cap rung `block_cap` — the rung's, within the window: a
 /// threadgroup serves a group of query heads of one KV head, each key's codes read once for
@@ -1981,8 +1982,7 @@ fn int8_decode_commands(
     w: RowSources<'_>,
     bucket_m: u32,
     block_cap: u32,
-    (q, out, layer): (u32, u32, u32),
-    mask: AttnMask,
+    (q, out, layer, form, mask): (u32, u32, u32, RopeFormTag, AttnMask),
 ) -> Result<[LoweredCommand; 2], LoweringError> {
     use super::kernel_bindings::{AttentionDecodeCombineBindingSet, AttentionDecodeInt8BindingSet};
     use super::kernel_constants::{
@@ -1990,7 +1990,7 @@ fn int8_decode_commands(
     };
     let (class, shape) = int8_decode_shape(p, mask, block_cap)?;
     let hd = class.head_dim().get();
-    let (cache, rope_on_read) = decode_cache(p, mask.class(), chunked, w)?;
+    let (cache, rope_on_read) = decode_cache(p, mask.class(), form, chunked, w)?;
     let query_rows = QueryRows::for_bucket(bucket_m);
     let (sinks, kv_layer) = (w.sinks(), super::ids::LayerId(layer));
     let symbol = |f16, bf16| pick_specialized_symbol(f16, bf16, p.act_dtype());
@@ -2768,47 +2768,59 @@ fn update_shape_state(step: &MetalStep, m_divisor: &mut u32) {
     }
 }
 
-/// Spans rope-on-read: per-attention-arm rotary params for the kernel
-/// fn-consts (rot_dim/pair_off/rope_on_read) + the BindingSet's
-/// `rope_on_read` flag. Returns all-`None` when the attention does not rope on read
-/// (non-spans → byte-identical lowering). `is_global` selects the
-/// layer class: GLOBAL arms (`AttentionViaCache`/`AttentionPrefillPaged`)
-/// use `GLOBAL_ROT_DIM` + proportional pairing; SLIDING arms use the
-/// base `ROT_DIM` with full-NeoX `rot_dim/2` pairing. MUST match how
-/// `rope_append` rotated that layer (lowering.rs ~2339).
-#[allow(clippy::type_complexity)]
+/// How a rope of a class (global or not, of `class`'s geometry) written as `form` pairs its lanes
+/// (`rope_pairs.h`): interleaved, adjacent lanes; else the halves ([`halves`]).
+fn rope_lanes(
+    p: &ModelFacts,
+    class: &scratchy_ir::model_facts::HeadGeometry,
+    is_global: bool,
+    form: RopeFormTag,
+) -> Result<RopeLanes, LoweringError> {
+    Ok(match form {
+        RopeFormTag::NeoX => RopeLanes::Halves(halves(p, class, is_global)?),
+        RopeFormTag::Interleaved => RopeLanes::Adjacent,
+    })
+}
+
+/// The halves' pairing offset (NeoX): lane `i` pairs with `i + rot_dim/2`, or, for a global
+/// class's proportional rope (Gemma4's, mlx `ProportionalRoPE`, which rotates the first
+/// `rot_dim/2` lanes of EACH head half), with `i + head_dim/2`.
+fn halves(
+    p: &ModelFacts,
+    class: &scratchy_ir::model_facts::HeadGeometry,
+    is_global: bool,
+) -> Result<super::ids::RopePairOff, LoweringError> {
+    Ok(super::ids::RopePairOff(
+        match is_global && proportional(p)? {
+            true => class.head_dim().get() / 2,
+            false => class.rot_dim().get() / 2,
+        },
+    ))
+}
+
+/// Spans rope-on-read: the rotated width and lane pairing an attention of the global class (or
+/// the sliding one) re-ropes its span blocks' keys with, as its writer (`form`) rotated them; the
+/// kernels' slots 8, 9 and 15. `None` when the model's keys are rotated at write (or it has no
+/// rope), which is byte-identical to non-spans.
 fn rope_on_read_params(
     p: &ModelFacts,
     is_global: bool,
-) -> (
-    Option<super::ids::RotDim>,
-    Option<super::ids::RopePairOff>,
-    Option<u32>,
-    Option<bool>,
-) {
-    // A model whose keys are rotated at write (or that has no rope, or no attention) re-ropes
-    // nothing.
-    let (a, rope) = match p.attention() {
-        Some(a) => match a.rope() {
-            Some(rope) if rope.kv_rope() == scratchy_ir::model_facts::KvRope::OnRead => (a, rope),
-            _ => return (None, None, None, None),
+    form: RopeFormTag,
+) -> Result<Option<(super::ids::RotDim, RopeLanes)>, LoweringError> {
+    if !rope_on_read(p)? {
+        return Ok(None);
+    }
+    let class = self::class(
+        p,
+        match is_global {
+            true => scratchy_ir::model_facts::AttnClass::Full,
+            false => scratchy_ir::model_facts::AttnClass::Sliding,
         },
-        None => return (None, None, None, None),
-    };
-    let class = if is_global { a.global() } else { a.base() };
-    let (rd, hd) = (class.rot_dim().get(), class.head_dim().get());
-    let pair_off =
-        if is_global && rope.pairing() == scratchy_ir::model_facts::RopePairing::Proportional {
-            hd / 2
-        } else {
-            rd / 2
-        };
-    (
-        Some(super::ids::RotDim(rd)),
-        Some(super::ids::RopePairOff(pair_off)),
-        Some(1),
-        Some(is_global),
-    )
+    )?;
+    Ok(Some((
+        super::ids::RotDim(class.rot_dim().get()),
+        rope_lanes(p, &class, is_global, form)?,
+    )))
 }
 
 /// The sdpa-paged prefill attention: one threadgroup per (q head, query
@@ -2990,35 +3002,16 @@ fn steel_paged_dispatch(q_heads: u32, bucket_m: u32, bq: u32, threads: u32) -> D
     }
 }
 
-/// Co-resident NeoX-pair lane layout for the decode rope-on-read path
-/// (`AttentionViaCacheConstants::pair_coresident`, shader slot 12). Returns
-/// `Some(1)` when rope-on-read is active AND the NeoX pairing offset is
-/// `head_dim/2` so each lane's `{d, d+head_dim/2}` pair is co-resident —
-/// making the on-read rope in-lane (no `simd_shuffle`). Admits BOTH full
-/// NeoX (`rot_dim == head_dim`, `pair_off == head_dim/2`) AND proportional
-/// rope (`rot_dim < head_dim`, `pair_off == head_dim/2`, gemma4 global
-/// hd512/rot128): for proportional the co-resident layout already pairs
-/// element `d` with `d + head_dim/2`, and the in-lane kernel skips first-side
-/// indices outside the `rot_dim/2` rotary window. The single requirement is
-/// `pair_off == head_dim/2` (so the lane's co-resident `+head_dim/2` partner
-/// IS the rope pair). `None` whenever rope-on-read is off, which is
-/// byte-identical to non-spans.
-fn pair_coresident_param(
-    _rot_dim: Option<super::ids::RotDim>,
-    pair_off: Option<super::ids::RopePairOff>,
-    rope_on_read: Option<u32>,
-    head_dim: u32,
-) -> Option<u32> {
-    if rope_on_read != Some(1) {
-        return None;
-    }
-    // The co-resident lane holds `{d, d+head_dim/2}`; that is the rope pair
-    // iff `pair_off == head_dim/2` (true for full NeoX AND gemma4's
-    // proportional rope, where pair_off is set to head_dim/2 in
-    // `rope_on_read_params`). Any other pairing falls back to the shuffle path.
-    if pair_off.map(|p| p.get()) != Some(head_dim / 2) {
-        return None;
-    }
+/// How a decode lane holds the pairs `pairing` re-ropes on read, for a class of `head_dim`
+/// (`ATTN_PAIR_CORESIDENT`, shader slot 12): co-resident (each lane's `{d, d+head_dim/2}` in its
+/// registers, the rope in-lane with no `simd_shuffle`) when the pairs are the halves across the
+/// head, `pair_off == head_dim/2`. That is full NeoX (`rot_dim == head_dim`) AND proportional
+/// rope (`rot_dim < head_dim`, gemma4 global hd512/rot128): for proportional the co-resident
+/// layout already pairs element `d` with `d + head_dim/2`, and the in-lane kernel skips
+/// first-side indices outside the `rot_dim/2` rotary window. Any other pairing (the halves of a
+/// partial rot window, adjacent lanes) keeps the contiguous slice.
+fn pair_lanes(pairing: RopeLanes, head_dim: u32) -> super::kernel_constants::PairLanes {
+    use super::kernel_constants::PairLanes;
     // The co-resident lane layout splits its `qk_per_thread =
     // head_dim / 32` elements into two EQUAL halves (`np =
     // qk_per_thread / 2` in `attn_elem_off`), one either side of
@@ -3030,10 +3023,14 @@ fn pair_coresident_param(
     // it: 96/32 = 3. Every head_dim that works today is a multiple
     // of 64 (64/128/256/512 → 2/4/8/16), so this excludes nothing
     // that currently runs.
-    if !(head_dim / 32).is_multiple_of(2) {
-        return None;
+    match pairing {
+        RopeLanes::Halves(off)
+            if off.get() == head_dim / 2 && (head_dim / 32).is_multiple_of(2) =>
+        {
+            PairLanes::Coresident
+        }
+        _ => PairLanes::Sliced,
     }
-    Some(1)
 }
 
 /// Lower one step to zero, one, or many `LoweredCommand`s. Most steps
@@ -5047,7 +5044,7 @@ fn lower_one(
             Slot(k_out_slot),
             Slot(v_out_slot),
             LayerId(layer),
-            _pairing,
+            pairing,
             class,
             _kv_offsets,
             write,
@@ -5071,17 +5068,10 @@ fn lower_one(
                 geometry.rot_dim().get(),
                 geometry.page().get(),
             );
-            // Rotation pairing: standard NeoX pairs lane i with
-            // i + rot_dim/2 INSIDE the rot window (full rope and
-            // HF-style partial rope, e.g. Qwen3.5 rot 64 of 256).
-            // Gemma4's proportional rope (mlx `ProportionalRoPE`)
-            // instead rotates the first rot_dim/2 lanes of EACH
-            // head half — lane i pairs with i + head_dim/2.
-            let pair_off = if is_global && proportional(p)? {
-                hd / 2
-            } else {
-                rd / 2
-            };
+            // Rotation pairing ([`rope_lanes`]): the halves inside the rot window (full rope
+            // and HF-style partial rope, e.g. Qwen3.5 rot 64 of 256) or across the head
+            // (Gemma4's proportional rope), or adjacent lanes (interleaved).
+            let pairing = rope_lanes(p, &geometry, is_global, *pairing)?;
             let n_q_heads = q_heads(p)?;
             let query_only = *write == KvWrite::None;
             // The query alone binds its slot, the rotary table and the positions.
@@ -5101,7 +5091,7 @@ fn lower_one(
                     rot_dim: super::ids::RotDim(rd),
                     block_size: super::ids::BlockSize(bs),
                     blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
-                    pair_off: super::ids::RopePairOff(pair_off),
+                    pairing,
                     // Spans: store relocatable K unrotated (skip K-rotation
                     // for flagged blocks). None → byte-identical when off.
                     rope_on_read: if rope_on_read(p)? { Some(1) } else { None },
@@ -5212,11 +5202,7 @@ fn lower_one(
             );
             let staged = super::ids::StagedHeadDim::new(hd)
                 .ok_or(LoweringError::UnstagedHeadDim { head_dim: hd })?;
-            let pair_off = if is_global && proportional(p)? {
-                hd / 2
-            } else {
-                rd / 2
-            };
+            let pair_off = halves(p, &geometry, is_global)?;
             let n_q_heads = q_heads(p)?;
             LoweredCommand {
                 kernel: KernelId::RopeAppendNormed,
@@ -5229,7 +5215,7 @@ fn lower_one(
                     rot_dim: super::ids::RotDim(rd),
                     block_size: super::ids::BlockSize(bs),
                     blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
-                    pair_off: super::ids::RopePairOff(pair_off),
+                    pair_off,
                     rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
                     weight_offset: p.norm_offset().get(),
                     // Spans: store relocatable K NORMED-but-unrotated.
@@ -5267,10 +5253,15 @@ fn lower_one(
         }
 
         // ── Decode-bucket attention (single query token / seq) ─────
-        I::AttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer), _pairing) => {
+        I::AttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer), form) => {
             // Spans rope-on-read (GLOBAL class). All-None when !ROPE_ON_READ.
-            let (cache, rope_table) =
-                decode_cache(p, scratchy_ir::model_facts::AttnClass::Full, chunked, w)?;
+            let (cache, rope_table) = decode_cache(
+                p,
+                scratchy_ir::model_facts::AttnClass::Full,
+                *form,
+                chunked,
+                w,
+            )?;
             // 2D dispatch: (batch, num_q_heads). Each threadgroup
             // computes one head's attention output for one sequence.
             // `bucket_m == batch` for decode buckets.
@@ -5350,9 +5341,8 @@ fn lower_one(
         // 4 block_table, 5 K cache (per-layer), 6 V cache (per-layer).
         // Dispatch matches `AttentionPrefillSdpa` (1 Q per
         // threadgroup, head on grid X, Q on grid Y, 1024 threads).
-        I::AttentionPrefillPaged(Slot(q_slot), Slot(out_slot), LayerId(layer), _pairing)
-        | I::SlidingAttentionPrefillPaged(Slot(q_slot), Slot(out_slot), LayerId(layer), _pairing) =>
-        {
+        I::AttentionPrefillPaged(Slot(q_slot), Slot(out_slot), LayerId(layer), form)
+        | I::SlidingAttentionPrefillPaged(Slot(q_slot), Slot(out_slot), LayerId(layer), form) => {
             // One paged prefill for both attention classes: the GLOBAL class's geometry (on
             // uniform arches the only one), or the SLIDING class's (Gemma's local layers) with its
             // window. A windowed tile kernel skips K-tiles wholly older than the window, making
@@ -5415,8 +5405,13 @@ fn lower_one(
             // one source. Bug class #8 — drift between the three
             // independent `&'static str` fields — can't recur.
             use crate::steel_paged::steel_paged_symbol;
-            // Spans rope-on-read, the class's. All-None when !ROPE_ON_READ.
-            let (ror_rd, ror_po, ror_on, ror_bind) = rope_on_read_params(p, !sliding);
+            // Spans rope-on-read, the class's, as its writer paired it. None when !ROPE_ON_READ.
+            let read = rope_on_read_params(p, !sliding, *form)?;
+            let (ror_rd, ror_on, ror_bind) = (
+                read.map(|(rot_dim, _)| rot_dim),
+                read.map(|_| 1),
+                read.map(|_| !sliding),
+            );
             // Steel attention paged needs an instantiation in
             // `attention_steel_paged.metal` for the model's HEAD_DIM
             // (BD template arg). The instantiation list is owned by
@@ -5534,7 +5529,7 @@ fn lower_one(
                     None
                 },
                 rot_dim: ror_rd,
-                pair_off: ror_po,
+                pairing: read.map(|(_, pairing)| pairing),
                 rope_on_read: if sliding_steel_spans { None } else { ror_on },
                 // Slot 11: gqa_shared reads pre-roped K from the scratch.
                 k_scratch: if gqa_shared_spans { Some(1) } else { None },
@@ -5857,10 +5852,15 @@ fn lower_one(
         // Identical to `AttentionViaCache` except the kernel's
         // `ATTN_WINDOW` function constant carries `p.sliding_window`
         // (the decode kernel skips keys with `kv_len-1 - k >= window`).
-        I::SlidingAttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer), _pairing) => {
+        I::SlidingAttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer), form) => {
             // Spans rope-on-read (SLIDING class). All-None when !ROPE_ON_READ.
-            let (cache, rope_table) =
-                decode_cache(p, scratchy_ir::model_facts::AttnClass::Sliding, chunked, w)?;
+            let (cache, rope_table) = decode_cache(
+                p,
+                scratchy_ir::model_facts::AttnClass::Sliding,
+                *form,
+                chunked,
+                w,
+            )?;
             let n_q_heads = q_heads(p)?;
             // The sliding class serves its own GQA group per threadgroup
             // (the global arm's note), on the sliding geometry.
@@ -6151,7 +6151,7 @@ fn lower_one(
         }
         // The decode attention of its class, reading the int8 store, and the combine of its
         // splits' partials.
-        I::AttnPackedKv(Slot(q), Slot(out), layer, _pairing, mask) => {
+        I::AttnPackedKv(Slot(q), Slot(out), layer, form, mask) => {
             let layer = layer.get() + layer_offset;
             return dispatched(int8_decode_commands(
                 p,
@@ -6159,8 +6159,7 @@ fn lower_one(
                 w,
                 bucket_m,
                 block_cap,
-                (*q, *out, layer),
-                *mask,
+                (*q, *out, layer, *form, *mask),
             )?);
         }
         I::Moe(block, step) => {
@@ -6801,18 +6800,19 @@ fn lower_one(
 
         // ── Row concatenation: out[t] = a[t] ++ b[t] ───────────────
         //
-        // An MTP head's input fusion. One thread per output element over `eff_m * 2 * width`;
+        // An MTP head's input fusion. One thread per output element over `eff_m * (left + right)`;
         // m_scaling shrinks the grid to live num_tokens and the kernel's `gid >= n` guard caps
         // the tail.
-        I::Concat(Slot(a_slot), Slot(b_slot), Slot(out_slot), width) => {
-            let n_elems = eff_m * 2 * width.get();
+        I::Concat(Slot(a_slot), Slot(b_slot), Slot(out_slot), left, right) => {
+            let n_elems = eff_m * (left.get() + right.get());
             LoweredCommand {
                 kernel: KernelId::ConcatRows,
                 library: "elementwise",
                 function: concat_rows_static_name(p.act_dtype()),
                 constants: super::kernel_constants::ConcatRowsConstants {
                     elements: super::ids::ElementCount(n_elems),
-                    width: *width,
+                    left: *left,
+                    right: *right,
                 }
                 .into_baked(),
                 dispatch: {
@@ -10558,7 +10558,7 @@ mod tests {
     }
 
     /// A one-row step's decode attention running its KV writer lowers to ONE attention command:
-    /// the attention's, plus the writer's rotation (`ATTN_FOLD`, from the writer's slots 3 / 6)
+    /// the attention's, plus the writer's rotation (`ATTN_FOLD`, from the writer's slots 3 / 6 / 11)
     /// and the writer's raw K and V, positions, rotary table and slot mapping, where
     /// `FOLD_WRITER_BINDINGS` places them. It is the only KV writer a coded tape needs. Any other
     /// bucket refuses it. Coded, the fold rides the int8 split pair: the split's writer
@@ -10603,10 +10603,48 @@ mod tests {
         assert_eq!(cmd.kernel, KernelId::AttentionViaCache);
         assert_eq!(constant(cmd, ATTN_FOLD.0), constant(writer, 3));
         assert_eq!(constant(cmd, ATTN_FOLD.1), constant(writer, 6));
+        // The halves set no step, the writer's or the fold's.
+        assert_eq!(
+            (constant(writer, 11), constant(cmd, ATTN_FOLD.2)),
+            (None, None)
+        );
         let bound = |i: u8| cmd.bindings.iter().any(|b| b.index() == i);
         for i in [13, 17, 18, 19, 21] {
             assert!(bound(i), "binding {i}");
         }
+        // An interleaved writer pairs adjacent lanes (step 2, offset 1), and the fold ropes as it.
+        let [q, k, v, qo, ko, vo] = [0, 1, 2, 3, 4, 5].map(Slot);
+        let l = LayerId(0);
+        let interleaved = MetalStep::RopeAppend(
+            q,
+            k,
+            v,
+            qo,
+            ko,
+            vo,
+            l,
+            Interleaved,
+            Causal,
+            LLAMA_KV,
+            KvWrite::Pool,
+        );
+        let tape = fold_tape(
+            &interleaved,
+            &attention(MetalStep::AttentionViaCache, 0, Interleaved),
+        );
+        let lowered = lower_subtile_tape_to_metal(&tape, &p, bake_point(1, None))
+            .expect("an interleaved fold lowers");
+        let cmd = &lowered.commands.get(0).lowered();
+        let w = lower_int8(&p, plain(&[interleaved]), 1);
+        let writer = &w.commands.get(0).lowered();
+        assert_eq!(
+            (constant(writer, 6), constant(writer, 11)),
+            (Some(1), Some(2))
+        );
+        assert_eq!(
+            (constant(cmd, ATTN_FOLD.1), constant(cmd, ATTN_FOLD.2)),
+            (Some(1), Some(2))
+        );
         assert!(matches!(
             lower_subtile_tape_to_metal(&tape, &p, bake_point(2, None)),
             Err(LoweringError::OneRowFold { bucket_m: 2 })
@@ -13710,6 +13748,41 @@ mod tests {
             ));
         }
         assert!(route_by_sequence_count(7, vec![rope_once, scratch, reroping]).is_ok());
+    }
+
+    /// A spans model's attention re-ropes its span blocks' keys as their writer paired them
+    /// (`rope_pairs.h`): the halves set their offset alone (slot 9), and a decode lane holds
+    /// them co-resident (slot 12); adjacent lanes set offset 1 and step 2 (slot 15) on every
+    /// command reading the rotation — the decode's slice, the prefill's rope-once scratch and its
+    /// twins — and keep the decode's contiguous slice.
+    #[test]
+    fn rope_on_read_pairs_lanes_as_their_writer() {
+        let p = with_attention(tp(), TP_GEOM, TP_GEOM, None, KvRope::OnRead);
+        let constant = |c: &LoweredCommand, slot: u16| {
+            c.constants.iter().find(|k| k.index == slot).map(|k| k.bits)
+        };
+        let halves = TP_GEOM.rot_dim().get() / 2;
+        for (form, pairing, coresident) in [
+            (NeoX, (Some(halves), None), Some(1)),
+            (Interleaved, (Some(1), Some(2)), None),
+        ] {
+            let decode = attention(MetalStep::AttentionViaCache, 0, form);
+            let prefill = attention(MetalStep::AttentionPrefillPaged, 0, form);
+            for (step, bucket_m) in [(decode, 1), (prefill, 64)] {
+                let tape = lower_int8(&p, plain(&[kv_writer(0, Causal, LLAMA_KV), step]), bucket_m);
+                let reading: Vec<LoweredCommand> = (tape.commands.iter())
+                    .map(|c| c.lowered())
+                    .filter(|c| constant(c, 8).is_some())
+                    .collect();
+                assert_eq!(reading.len(), [1, 4][usize::from(bucket_m > 1)], "{form:?}");
+                for c in &reading {
+                    assert_eq!((constant(c, 9), constant(c, 15)), pairing, "{:?}", c.kernel);
+                }
+                if bucket_m == 1 {
+                    assert_eq!(constant(&reading[0], 12), coresident, "{form:?}");
+                }
+            }
+        }
     }
 
     /// Every binding of `cmd` bound at `index` or later, in order.

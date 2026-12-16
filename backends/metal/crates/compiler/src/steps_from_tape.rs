@@ -2198,10 +2198,18 @@ impl Recording<'_> {
                     Vec::new(),
                 )
             }
-            L::Concat { cols } => {
+            L::Concat { left, right } => {
                 let (a, b, out) = (self.read(i, 0)?, self.read(i, 1)?, out()?);
-                let width = st::ActivationWidth::of_cols(cols / 2);
-                em(S::Concat(a, b, out, width), &[a, b], &[out], Vec::new())
+                let (left, right) = (
+                    st::ActivationWidth::of_cols(left),
+                    st::ActivationWidth::of_cols(right),
+                );
+                em(
+                    S::Concat(a, b, out, left, right),
+                    &[a, b],
+                    &[out],
+                    Vec::new(),
+                )
             }
             L::LoadRows { source, .. } => {
                 em(S::LoadRows(out()?, source), &[], &[out()?], Vec::new())
@@ -2284,7 +2292,7 @@ impl Recording<'_> {
                 };
                 // Prefill runs the paged kernel with K arriving pre-roped: no rotary. Decode's
                 // CosSin is the GLOBAL rotary whatever the class (only the rope uses the local).
-                let neox = RopeFormTag::NeoX;
+                // Both re-rope a span block's keys as the writer paired them.
                 let rotary = || {
                     let base = "rotary".to_string();
                     let site = WeightSlot {
@@ -2297,10 +2305,11 @@ impl Recording<'_> {
                 // `Sliding` matches ANY window size — this dispatch cares only
                 // about the CLASS (which kernel lowers), never the span.
                 let (step, sites) = match (self.l.input.ops[i].m.len() > 1, mask) {
-                    (true, Sliding { .. }) => {
-                        (S::SlidingAttentionPrefillPaged(q, out, layer, neox), vec![])
-                    }
-                    (true, Causal) => (S::AttentionPrefillPaged(q, out, layer, neox), vec![]),
+                    (true, Sliding { .. }) => (
+                        S::SlidingAttentionPrefillPaged(q, out, layer, pairing),
+                        vec![],
+                    ),
+                    (true, Causal) => (S::AttentionPrefillPaged(q, out, layer, pairing), vec![]),
                     (false, Sliding { .. }) => (
                         S::SlidingAttentionViaCache(q, out, layer, pairing),
                         rotary(),

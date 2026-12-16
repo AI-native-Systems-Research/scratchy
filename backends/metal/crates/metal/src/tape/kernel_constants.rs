@@ -28,7 +28,7 @@ use crate::tape::lowered::ActivationWidth;
 use crate::tape::quantized::NaxDequant;
 
 /// Append the spans rope-on-read function constants (slot 8 = rotary
-/// dim, slot 9 = NeoX pairing offset, slot 10 = 0/1 master switch) when
+/// dim, slots 9 and 15 = the lane pairing, slot 10 = 0/1 master switch) when
 /// present. Shared by the attention + rope_append constant builders. When
 /// the fields are `None` (every non-spans dispatch) nothing is pushed, so
 /// the emitted `Vec<ConstantValue>` — and thus the pipeline cache key —
@@ -38,14 +38,14 @@ use crate::tape::quantized::NaxDequant;
 fn push_rope_on_read_consts(
     v: &mut Vec<ConstantValue>,
     rot_dim: Option<RotDim>,
-    pair_off: Option<RopePairOff>,
+    pairing: Option<RopeLanes>,
     rope_on_read: Option<u32>,
 ) {
     if let Some(rd) = rot_dim {
         v.push(ConstantValue::uint(ConstSlot(8), rd.get()));
     }
-    if let Some(po) = pair_off {
-        v.push(ConstantValue::uint(ConstSlot(9), po.get()));
+    if let Some(pairing) = pairing {
+        pairing.push(v, ConstSlot(9), ConstSlot(15));
     }
     if let Some(ror) = rope_on_read {
         v.push(ConstantValue::uint(ConstSlot(10), ror));
@@ -142,18 +142,20 @@ impl From<CopyRowsConstants> for Vec<ConstantValue> {
     }
 }
 
-/// `KernelId::ConcatRows` (`concat_rows_<T>`, `elementwise.metal` slots 6 and 7): the elements
-/// the output holds and the width of each operand's rows.
+/// `KernelId::ConcatRows` (`concat_rows_<T>`, `elementwise.metal` slots 6, 7 and 8): the elements
+/// the output holds, and the width of the first operand's rows and of the second's.
 pub struct ConcatRowsConstants {
     pub elements: ElementCount,
-    pub width: ActivationWidth,
+    pub left: ActivationWidth,
+    pub right: ActivationWidth,
 }
 
 impl From<ConcatRowsConstants> for Vec<ConstantValue> {
     fn from(c: ConcatRowsConstants) -> Self {
         vec![
             ConstantValue::uint(ConstSlot(6), c.elements.get()),
-            ConstantValue::uint(ConstSlot(7), c.width.get()),
+            ConstantValue::uint(ConstSlot(7), c.left.get()),
+            ConstantValue::uint(ConstSlot(8), c.right.get()),
         ]
     }
 }
@@ -256,6 +258,29 @@ impl From<RopeAppendNormedConstants> for Vec<ConstantValue> {
 
 // ── RopeAppend ─────────────────────────────────────────────────────
 
+/// A rope's lane pairing (`rope_pairs.h`): pair `i`, `i` below half the rotary width, rotates
+/// lanes `i · step` and `i · step + off`. A writer sets it in `rope.metal`'s `ROPE_PAIR_OFF` and
+/// `ROPE_PAIR_STEP` (slots 6 and 11), a rope on read in `ATTN_PAIR_OFF` and `ATTN_PAIR_STEP`
+/// (slots 9 and 15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RopeLanes {
+    /// The halves (NeoX), step 1: lane `i` with lane `i + off` (see [`RopePairOff`]).
+    Halves(RopePairOff),
+    /// Adjacent lanes `(2i, 2i + 1)` (interleaved): step 2, off 1.
+    Adjacent,
+}
+
+impl RopeLanes {
+    /// The pairing's offset at slot `off` and, for a step other than the kernels' default 1, its
+    /// step at slot `step`.
+    fn push(self, v: &mut Vec<ConstantValue>, off: ConstSlot, step: ConstSlot) {
+        match self {
+            Self::Halves(o) => v.push(ConstantValue::uint(off, o.get())),
+            Self::Adjacent => v.extend([ConstantValue::uint(off, 1), ConstantValue::uint(step, 2)]),
+        }
+    }
+}
+
 /// `KernelId::RopeAppend` (`rope_append_<dtype>_specialized`).
 pub struct RopeAppendConstants {
     pub head_dim: HeadDim,
@@ -264,9 +289,8 @@ pub struct RopeAppendConstants {
     pub rot_dim: RotDim,
     pub block_size: BlockSize,
     pub blocks_per_chunk: BlocksPerChunk,
-    /// Rotation pairing offset (see [`RopePairOff`]): `rot_dim/2` for
-    /// standard NeoX; `head_dim/2` for Gemma4's proportional rope.
-    pub pair_off: RopePairOff,
+    /// The rotation's lane pairing (slots 6 and 11).
+    pub pairing: RopeLanes,
     /// Spans rope-on-read (slot 9): see [`RopeAppendNormedConstants`].
     pub rope_on_read: Option<u32>,
     /// The int8 encode folded in: see [`RopeAppendNormedConstants`].
@@ -284,8 +308,8 @@ impl From<RopeAppendConstants> for Vec<ConstantValue> {
             ConstantValue::uint(ConstSlot(3), c.rot_dim.get()),
             ConstantValue::uint(ConstSlot(4), c.block_size.get()),
             ConstantValue::uint(ConstSlot(5), c.blocks_per_chunk.get()),
-            ConstantValue::uint(ConstSlot(6), c.pair_off.get()),
         ];
+        c.pairing.push(&mut v, ConstSlot(6), ConstSlot(11));
         if let Some(ror) = c.rope_on_read {
             v.push(ConstantValue::uint(ConstSlot(9), ror));
         }
@@ -388,16 +412,17 @@ impl From<AttentionViaCacheConstants> for Vec<ConstantValue> {
 pub enum PairLanes {
     /// Each lane owns its pairs `{d, d + head_dim / 2}`: the rope is in-lane.
     Coresident,
-    /// A lane's elements are a contiguous slice, its pairs met by shuffles.
-    Shuffled,
+    /// A lane's elements are a contiguous slice, its pairs met by shuffles (the halves) or in
+    /// the slice itself (adjacent lanes).
+    Sliced,
 }
 
-/// A spans model's rope on read (slots 8/9/10, and 12): the class's rotated dims, its pairs'
-/// offset and how a decode lane holds them.
+/// A spans model's rope on read (slots 8/9/10/15, and 12): the class's rotated dims, its lane
+/// pairing and how a decode lane holds the pairs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RopeOnRead {
     pub rot_dim: RotDim,
-    pub pair_off: RopePairOff,
+    pub pairing: RopeLanes,
     pub lanes: PairLanes,
 }
 
@@ -429,7 +454,7 @@ impl DecodeCache {
             ConstantValue::int(ConstSlot(7), self.window.get()),
         ]);
         if let Some(r) = self.rope_on_read {
-            push_rope_on_read_consts(v, Some(r.rot_dim), Some(r.pair_off), Some(1));
+            push_rope_on_read_consts(v, Some(r.rot_dim), Some(r.pairing), Some(1));
             if r.lanes == PairLanes::Coresident {
                 v.push(ConstantValue::uint(ConstSlot(12), 1));
             }
@@ -557,11 +582,11 @@ pub struct AttentionPrefillPagedConstants {
     /// `Some(0)` for the steel kernel (production), `None` for the
     /// sdpa_vector kernel (declares no slot 99).
     pub debug_mode: Option<AttnDebugMode>,
-    /// Spans rope-on-read (slots 8/9/10) — shared by the sdpa-paged,
-    /// gqa_shared, and steel kernels (steel reads them as ATTN_PAGED_*).
+    /// Spans rope-on-read (slots 8/9/10/15) — shared by the sdpa-paged,
+    /// gqa_shared, steel and NAX kernels (steel reads them as ATTN_PAGED_*, NAX as NAXP_*).
     /// `None` on non-spans dispatch → byte-identical emitted Vec.
     pub rot_dim: Option<RotDim>,
-    pub pair_off: Option<RopePairOff>,
+    pub pairing: Option<RopeLanes>,
     pub rope_on_read: Option<u32>,
     /// Spans rope-once-to-scratch (slot 11, `ATTN_K_SCRATCH`) — gqa_shared
     /// only. `Some(1)` makes the gqa_shared kernel read PRE-ROPED K from the
@@ -612,7 +637,7 @@ impl From<AttentionPrefillPagedConstants> for Vec<ConstantValue> {
             ConstantValue::uint(ConstSlot(6), c.blocks_per_chunk.get()),
             ConstantValue::int(ConstSlot(7), c.window.get()),
         ];
-        push_rope_on_read_consts(&mut v, c.rot_dim, c.pair_off, c.rope_on_read);
+        push_rope_on_read_consts(&mut v, c.rot_dim, c.pairing, c.rope_on_read);
         if let Some(ks) = c.k_scratch {
             v.push(ConstantValue::uint(ConstSlot(11), ks));
         }

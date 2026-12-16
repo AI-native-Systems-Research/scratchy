@@ -6902,6 +6902,7 @@ mod fingerprint_tests {
             weights,
             reshape_targets: Default::default(),
             dim_casts: Default::default(),
+            split_widths: Default::default(),
             prelude: crate::classified::Prelude::Decoder,
             decoder_safetensors_prefix: None,
             weight_leaf_renames: Vec::new(),

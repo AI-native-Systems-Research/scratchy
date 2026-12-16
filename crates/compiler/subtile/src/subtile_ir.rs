@@ -1188,7 +1188,7 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
                 }
             }
             SubOp::GateSplit { half_cols } => half_cols.hash(h),
-            SubOp::Concat { cols } => cols.hash(h),
+            SubOp::Concat { left, right } => (left, right).hash(h),
             // A capture's slot is its layer's place among the captured layers, which are spaced
             // unevenly: class, so each keeps its own body.
             SubOp::CaptureHidden { slot, slots } => (slot, slots).hash(h),
@@ -1571,9 +1571,9 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     GateSplit { half_cols: u32 },
     /// Qwen3.5 attention output gate: `out = attn · σ(gate)`. `inputs` = `[attn, gate]`.
     GateApply,
-    /// Row concatenation of two same-width operands: `out[t] = a[t] ++ b[t]`, output `cols`
-    /// wide (each operand `cols / 2`). `inputs` = `[a, b]`.
-    Concat { cols: u32 },
+    /// Row concatenation: `out[t] = a[t] ++ b[t]`, `a` `left` columns wide and `b` `right`, the
+    /// output their sum. `inputs` = `[a, b]`.
+    Concat { left: u32, right: u32 },
     /// Qwen3.5-MoE shared-expert combine: `out = routed + shared · σ(g)`, `g` a `[m, 1]`
     /// row-broadcast. `inputs` = `[routed, shared, g]`.
     GateScale,
@@ -1647,9 +1647,9 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     /// Row mean: `out[m, 1] = mean(x, axis = -1)`. `inputs` = `[x]`.
     Mean,
 
-    // ── Multi-head latent attention (`mla_split`, `mla_append`, `mla_attention`) ──────────
+    // ── Column windows (`split`) and multi-head latent attention (`mla_append`, `mla_attention`) ──
     /// A column window of each row: `out[t] = x[t][offset .. offset + cols]`. `inputs` = `[x]`.
-    /// `mla_split`'s latent and shared rope key, each a window of the compressed projection.
+    /// The DSL's `(a, b) = split(x, [wa, wb])` is two of them.
     SliceCols { offset: u32, cols: u32 },
     /// MLA's query rotation: each of `mla.heads()` query heads rotates its rope part (the
     /// `mla.rope()` lanes after its `mla.nope()` un-rotated ones) at its row's position, lanes
@@ -4106,15 +4106,11 @@ pub fn eval_node<F: RopeForm>(
                 .map(|(&a, &g)| a / (1.0 + (-g).exp()))
                 .collect()
         }
-        SubOp::Concat { cols } => {
-            let (a, ar, ac) = gather(&node.inputs[0], graph, bufs);
-            let (b, br, bc) = gather(&node.inputs[1], graph, bufs);
-            debug_assert_eq!((ar, ac + bc), (out_rows, out_cols), "concat shape");
-            debug_assert_eq!((br, bc), (ar, ac), "concat operands share a shape");
-            debug_assert_eq!(ac + bc, cols, "concat width");
-            let w = ac as usize;
-            a.chunks(w)
-                .zip(b.chunks(w))
+        SubOp::Concat { left, right } => {
+            let (a, _, _) = gather(&node.inputs[0], graph, bufs);
+            let (b, _, _) = gather(&node.inputs[1], graph, bufs);
+            a.chunks(left as usize)
+                .zip(b.chunks(right as usize))
                 .flat_map(|(ra, rb)| ra.iter().chain(rb).copied())
                 .collect()
         }
@@ -4924,7 +4920,7 @@ pub fn lower_region(
             SubOp::ScalarWeightMul => SubOp::ScalarWeightMul,
             SubOp::GateSplit { half_cols } => SubOp::GateSplit { half_cols },
             SubOp::GateApply => SubOp::GateApply,
-            SubOp::Concat { cols } => SubOp::Concat { cols },
+            SubOp::Concat { left, right } => SubOp::Concat { left, right },
             SubOp::GateScale => SubOp::GateScale,
             SubOp::CaptureHidden { slot, slots } => SubOp::CaptureHidden { slot, slots },
             SubOp::DraftConv { stage } => SubOp::DraftConv { stage },

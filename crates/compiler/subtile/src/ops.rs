@@ -31,6 +31,7 @@
 //!     the chained head's out-stick class — one derivation with the mint and
 //!     the host reference, so the stick width cannot drift between them);
 //!   - `[field f]` — output width is the op's own field `f`;
+//!   - `[sum a b]` — output width is the sum of the op's own fields `a` and `b`;
 //!   - `[nz f]` — the op's own non-zero count field `f` (`.get()`);
 //!   - `[pairs in0 k]` / `[pairs f k]` — `(token, expert)` pair rows laid out `[m, k·w]`, `w` the
 //!     width of operand 0 or of the op's field `f`, `k` the op's top-k field;
@@ -141,7 +142,7 @@ macro_rules! for_each_subop {
                 rows = [in0], gemm_w = [none], tp = [whole];
             GateApply [SubOp::GateApply] arity = (|n| n == 2), cols = [in0], rows = [in0],
                 gemm_w = [none], tp = [whole];
-            Concat [SubOp::Concat { .. }] arity = (|n| n == 2), cols = [field cols],
+            Concat [SubOp::Concat { .. }] arity = (|n| n == 2), cols = [sum left right],
                 rows = [in0], gemm_w = [none], tp = [whole];
             GateScale [SubOp::GateScale] arity = (|n| n == 3), cols = [in0], rows = [in0],
                 gemm_w = [none], tp = [whole];
@@ -307,6 +308,9 @@ macro_rules! __out_cols_pat {
     ($kind:ident, $pat:pat, [field $f:ident]) => {
         $crate::subtile_ir::SubOp::$kind { $f, .. }
     };
+    ($kind:ident, $pat:pat, [sum $a:ident $b:ident]) => {
+        $crate::subtile_ir::SubOp::$kind { $a, $b, .. }
+    };
     ($kind:ident, $pat:pat, [q_width_masked $a:ident $m:ident]) => {
         $crate::subtile_ir::SubOp::$kind { $a, $m, .. }
     };
@@ -344,6 +348,9 @@ macro_rules! __out_cols_body {
     };
     ($w:ident, $s:expr, [field $f:ident]) => {
         *$f
+    };
+    ($w:ident, $s:expr, [sum $a:ident $b:ident]) => {
+        *$a + *$b
     };
     ($w:ident, $s:expr, [q_width_masked $a:ident $m:ident]) => {
         $a.class($m.class()).q_width()
