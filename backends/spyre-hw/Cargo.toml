@@ -21,6 +21,7 @@ license = "Apache-2.0"
 
 # The same requirements as the root workspace's rows of the same names (its comments say why).
 [workspace.dependencies]
+tempfile = "3"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"

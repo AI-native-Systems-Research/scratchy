@@ -69,3 +69,7 @@ clap = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 anyhow = { workspace = true }
 dotenvy = { workspace = true }
+
+[dev-dependencies]
+# `tests/tab_completion.rs`'s fake HF cache lives in a tempdir.
+tempfile = { workspace = true }

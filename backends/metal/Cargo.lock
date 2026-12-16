@@ -2911,6 +2911,7 @@ dependencies = [
  "scratchy-quantizations",
  "scratchy-spec",
  "scratchy-target-metal-worker",
+ "tempfile",
  "tokio",
 ]
 

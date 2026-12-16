@@ -119,3 +119,7 @@ libc = { workspace = true }
 [build-dependencies]
 model = { package = "scratchy-models", path = "../../../../crates/models/arch", default-features = false }
 quant = { package = "scratchy-quantizations", path = "../../../../crates/models/quantization", default-features = false }
+
+[dev-dependencies]
+# `tests/tab_completion.rs`'s fake HF cache lives in a tempdir.
+tempfile = { workspace = true }
