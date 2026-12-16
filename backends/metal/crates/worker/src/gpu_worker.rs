@@ -4797,10 +4797,9 @@ fn vocab_suffix_draft(
     // The head's codes, read the way the device stores them — the head family's as-stored vote,
     // the same one the target's tapes baked (`MetalStepTape::as_stored_sources`): the allocator
     // hands back the target's own binding of the range.
-    let codes_read = allocator.affine_codes(suffix.bits);
-    let (buffer, offset) =
-        (allocator.bind_affine_codes(codes.raw_ptr(), codes.size_bytes(), codes_read))
-            .map_err(|e| format!("binding the target's lm_head codes: {e:?}"))?;
+    let codes_read = allocator.codes_layout(suffix.bits);
+    let (buffer, offset) = (allocator.bind_codes(codes.raw_ptr(), codes.size_bytes(), codes_read))
+        .map_err(|e| format!("binding the target's lm_head codes: {e:?}"))?;
     let part = |t: &GpuTensor, what: &str| {
         (allocator.buffer_for(t.raw_ptr()))
             .map(|(buffer, offset)| LmHeadPart { buffer, offset })

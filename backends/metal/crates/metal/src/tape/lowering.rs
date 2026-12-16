@@ -26,11 +26,12 @@ use crate::tape::ids::{QSize, RowStride, SourceIx};
 use crate::tape::kernel_bindings::{CosSinTable, source};
 use crate::tape::kernel_constants::{QueryRows, norm_threads};
 use crate::tape::step::{
-    AffineBits, AffineGroupSize, AffineMatmul, AttnMask, CuSeqlens, ExpertBundle, ExpertMatmul,
-    ExpertProj, GainOffset, GatedAct, GatherIndices, HiddenSize, IntermediateSize, KDim, KvOperand,
-    KvWrite, LayerId, LogitOp, MetalStep, MetalStepTape, MoeBlock, MoeRegion, MoeRows, MoeScores,
-    MoeStep, NDim, QmvBatchLimit, QmvEnds, RopeFormTag, RotaryTables, RouterInput, RowSource,
-    RowsDivisor, RowsPerToken, SampleRowsStep, SampledMatmul, Scale, StepRow, UnaryAct, UngatedAct,
+    AttnMask, CuSeqlens, ExpertBundle, ExpertMatmul, ExpertProj, GainOffset, GatedAct,
+    GatherIndices, HiddenSize, IntermediateSize, KDim, KvOperand, KvWrite, LayerId, LogitOp,
+    MetalStep, MetalStepTape, MoeBlock, MoeRegion, MoeRows, MoeScores, MoeStep, NDim, PackedBits,
+    PackedGroupSize, PackedMatmul, QmvBatchLimit, QmvEnds, RopeFormTag, RotaryTables, RouterInput,
+    RowSource, RowsDivisor, RowsPerToken, SampleRowsStep, SampledMatmul, Scale, StepRow, UnaryAct,
+    UngatedAct,
 };
 use scratchy_ir::model_facts::{AttnClass, ModelFacts};
 use scratchy_subtile::handoff::WeightKind;
@@ -161,9 +162,9 @@ impl<'a> RowSources<'a> {
 /// offending half and surfaces the per-half index.
 /// Each MLX-affine matmul of `steps` with the weight family its commands bind — its row's first
 /// linear source, as the lowering binds it ([`RowSources::of`]) — and the half and row it is.
-pub fn affine_matmul_reads(
+pub fn packed_matmul_reads(
     steps: &MetalStepTape,
-) -> Result<Vec<(TapeHalf, u32, SourceIx, AffineMatmul)>, LoweringError> {
+) -> Result<Vec<(TapeHalf, u32, SourceIx, PackedMatmul)>, LoweringError> {
     let halves = [
         (TapeHalf::Backbone, &steps.backbone, &steps.backbone_sources),
         (TapeHalf::LmHead, &steps.lm_head, &steps.lm_head_sources),
@@ -171,8 +172,8 @@ pub fn affine_matmul_reads(
     let mut reads = Vec::new();
     for (half, rows, sites) in halves {
         for (index, row) in rows.iter().enumerate() {
-            let (StepRow::Step(MetalStep::AffineQmm(g), _)
-            | StepRow::Step(MetalStep::SampleRows(SampledMatmul::Affine(g), _), _)) = row
+            let (StepRow::Step(MetalStep::PackedQmm(g), _)
+            | StepRow::Step(MetalStep::SampleRows(SampledMatmul::Packed(g), _), _)) = row
             else {
                 continue;
             };
@@ -221,7 +222,7 @@ pub fn lower_with_rows(
     // device stores them (`MetalStepTape::as_stored_sources` — the head, the gathered tables),
     // resolved per model from the weights themselves, never from where a reader sits. Every
     // command binding a family's codes reads the family's vote (`codes_for`), so two readers of
-    // one weight cannot vote it two ways — and the load's `MetalAllocator::bind_affine_codes`
+    // one weight cannot vote it two ways — and the load's `MetalAllocator::bind_codes`
     // reuses the weight's one binding.
     let as_stored = AsStoredCodes {
         sources: &steps.as_stored_sources,
@@ -356,8 +357,8 @@ fn sample_rows(
     let ((input, output), (k, n)) = (g.slots(), g.widths());
     let sliced = |c| vec![GatedCommand::gated(c, UnlessEveryRowSampled)];
     let sliced_matmul = match g {
-        SampledMatmul::Affine(a) if slices(&plain, bucket_m) => Some(a),
-        SampledMatmul::Affine(_) | SampledMatmul::Dense(..) => None,
+        SampledMatmul::Packed(a) if slices(&plain, bucket_m) => Some(a),
+        SampledMatmul::Packed(_) | SampledMatmul::Dense(..) => None,
     };
     Ok(match (sliced_matmul, s) {
         (None, R::Matmul) => (plain, Some(LogitsRows::Bucket)),
@@ -462,7 +463,7 @@ fn writes_logits(tape: Option<LogitsRows>, step: Option<LogitsRows>) -> Option<L
 }
 
 /// How a 4-bit MLX-affine weight's codes are stored for the model `p`, rows of `k` inputs: as the
-/// device stores them ([`AffineCodes::of`]), regrouped into planes ([`AffineCodes::planes`]) on
+/// device stores them ([`CodesLayout::of`]), regrouped into planes ([`CodesLayout::planes`]) on
 /// the wide class's target models, where the W4A8 small-M GEMMs read them (Qwen3.8-27B's verify
 /// shapes, 16 rows, µs as written / planes: gate/up 149 / 139, down 144 / 137, gdn qkv 88 / 80,
 /// lm_head 1356 / 1256; the one-row matvec within ±4%).
@@ -483,9 +484,9 @@ fn codes_for(
     ix: SourceIx,
     bits: u32,
     k: u32,
-    group: AffineGroupSize,
-) -> super::kernel_constants::AffineCodes {
-    let codes = super::kernel_constants::AffineCodes::of(profile, bits);
+    group: PackedGroupSize,
+) -> super::kernel_constants::CodesLayout {
+    let codes = super::kernel_constants::CodesLayout::of(profile, bits);
     let planes = !as_stored.reads(ix)
         && class == crate::tape::lowered::GenClass::M5Wide
         && p.drafter().is_none()
@@ -518,10 +519,10 @@ fn slices(plain: &[GatedCommand], bucket_m: u32) -> bool {
         && matches!(
             kernels.as_deref(),
             Some(
-                [KernelId::AffineQmmT | KernelId::AffineQmmTNax]
+                [KernelId::PackedQmmT | KernelId::PackedQmmTNax]
                     | [
-                        KernelId::AffineW4a8Quant,
-                        KernelId::AffineQmmW4a8 | KernelId::AffineQmmW8a8
+                        KernelId::PackedW4a8Quant,
+                        KernelId::PackedQmmW4a8 | KernelId::PackedQmmW8a8
                     ]
             )
         )
@@ -536,12 +537,12 @@ fn slices(plain: &[GatedCommand], bucket_m: u32) -> bool {
 /// `⌈bucket_m/32⌉` qmm_t tiles.
 fn affine_qmv_command(
     p: &ModelFacts,
-    g: &AffineMatmul,
+    g: &PackedMatmul,
     rows: u32,
     set_axis: Option<SetAxis>,
     layer: LayerId,
     ix: SourceIx,
-    codes: super::kernel_constants::AffineCodes,
+    codes: super::kernel_constants::CodesLayout,
     kernel: QmvKernel,
     end_weights: Vec<Binding>,
 ) -> LoweredCommand {
@@ -549,8 +550,8 @@ fn affine_qmv_command(
     let (tg, tpg) = qmv_dispatch_shape(kernel, rows, n, /*B=*/ 1);
     let (kernel_id, constants) = match kernel {
         QmvKernel::Quad { .. } => (
-            KernelId::AffineQmvQuad,
-            super::kernel_constants::AffineQmvConstants {
+            KernelId::PackedQmvQuad,
+            super::kernel_constants::PackedQmvConstants {
                 k: super::ids::KDimI32(k as i32),
                 n: super::ids::NDimI32(n as i32),
                 codes,
@@ -558,8 +559,8 @@ fn affine_qmv_command(
             .into_baked(),
         ),
         QmvKernel::Fast | QmvKernel::FastFold => (
-            KernelId::AffineQmvFast,
-            super::kernel_constants::AffineQmvConstants {
+            KernelId::PackedQmvFast,
+            super::kernel_constants::PackedQmvConstants {
                 k: super::ids::KDimI32(k as i32),
                 n: super::ids::NDimI32(n as i32),
                 codes,
@@ -567,8 +568,8 @@ fn affine_qmv_command(
             .into_baked(),
         ),
         QmvKernel::Generic => (
-            KernelId::AffineQmv,
-            super::kernel_constants::AffineQmvConstants {
+            KernelId::PackedQmv,
+            super::kernel_constants::PackedQmvConstants {
                 k: super::ids::KDimI32(k as i32),
                 n: super::ids::NDimI32(n as i32),
                 codes,
@@ -576,8 +577,8 @@ fn affine_qmv_command(
             .into_baked(),
         ),
         QmvKernel::Tiny => (
-            KernelId::AffineQmvTiny,
-            super::kernel_constants::AffineQmvConstants {
+            KernelId::PackedQmvTiny,
+            super::kernel_constants::PackedQmvConstants {
                 k: super::ids::KDimI32(k as i32),
                 n: super::ids::NDimI32(n as i32),
                 codes,
@@ -585,8 +586,8 @@ fn affine_qmv_command(
             .into_baked(),
         ),
         QmvKernel::Wide { .. } => (
-            KernelId::AffineQmvWide,
-            super::kernel_constants::AffineQmvWideConstants {
+            KernelId::PackedQmvWide,
+            super::kernel_constants::PackedQmvWideConstants {
                 k: super::ids::KDimI32(k as i32),
                 n: super::ids::NDimI32(n as i32),
                 m: super::ids::MDimI32(rows as i32),
@@ -636,7 +637,7 @@ fn affine_qmv_command(
 /// The weights a matvec's ends read ([`QmvEnds`]): its folded norm's gain at 15 — its site's
 /// `RmsNorm` weight at the norm's own layer — and its projection's bias at 16.
 fn qmv_end_weights(
-    g: &AffineMatmul,
+    g: &PackedMatmul,
     w: RowSources<'_>,
     layer_offset: u32,
 ) -> Result<Vec<Binding>, LoweringError> {
@@ -1140,7 +1141,7 @@ fn mla_own_rows(
     moe_scratch_bytes: &mut u32,
 ) -> Result<Vec<LoweredCommand>, LoweringError> {
     use super::ids::{KDimI32, MDimI32, NDimI32, NumQHeads};
-    use super::kernel_constants::{AffineCodes, AffineHeadQmmTConstants, AffineQmmTConstants};
+    use super::kernel_constants::{CodesLayout, PackedHeadQmmTConstants, PackedQmmTConstants};
     let (heads, latent) = (mla.heads().get(), mla.latent().get());
     let (nope, head) = (mla.nope().get(), mla.q_head());
     let nax = profile.filter(|p| crate::targets::is_nax_capable(p.generation));
@@ -1212,12 +1213,12 @@ fn mla_own_rows(
             kernel: KernelId::HeadMatmul,
             library,
             function,
-            constants: AffineHeadQmmTConstants {
-                qmm: AffineQmmTConstants {
+            constants: PackedHeadQmmTConstants {
+                qmm: PackedQmmTConstants {
                     k: KDimI32(latent as i32),
                     n: NDimI32(n as i32),
                     m: MDimI32(bucket_m as i32),
-                    codes: AffineCodes::AsWritten,
+                    codes: CodesLayout::AsWritten,
                 },
                 heads: NumQHeads(heads),
                 in_stride: RowStride(0),
@@ -1430,7 +1431,7 @@ fn route_by_sequence_count(
 }
 
 /// On a NAX device, the small-M matrix-unit twin of an MLX-affine 4-bit
-/// `AffineQmm` in a bucket that can see a `SMALL_M_TOKENS` step: the twin runs
+/// `PackedQmm` in a bucket that can see a `SMALL_M_TOKENS` step: the twin runs
 /// on those steps (`OnlyIfSmallMTokens`) and the instruction's own GEMM on
 /// every other (`UnlessSmallMTokens`). The twin computes the bare product, so a
 /// matmul whose ends were folded into it (its input's norm, its bias, scale or
@@ -1448,18 +1449,18 @@ fn route_small_m(
 ) -> Result<Vec<GatedCommand>, LoweringError> {
     use crate::tape::lowered::RuntimeGate::{OnlyIfSmallMTokens, UnlessSmallMTokens};
     // A sample-rows step lowered its matmul, twin included.
-    let (MetalStep::AffineQmm(g) | MetalStep::SampleRows(SampledMatmul::Affine(g), _)) = *step
+    let (MetalStep::PackedQmm(g) | MetalStep::SampleRows(SampledMatmul::Packed(g), _)) = *step
     else {
         return Ok(cmds);
     };
-    let AffineMatmul {
+    let PackedMatmul {
         input: Slot(in_slot),
         output: Slot(out_slot),
         layer,
         n: NDim(n),
         k: KDim(k),
         group_size: group,
-        bits: AffineBits::B4,
+        bits: PackedBits::B4,
         ends:
             QmvEnds {
                 norm: None,
@@ -1476,7 +1477,7 @@ fn route_small_m(
     // The weight this row's matmul binds — its vote is every reader's (`codes_for`).
     let ix = w.of(WeightKind::Linear, 0)?;
     // The small-M kernels read the codes as stored, signed (offset-8). The bf16 twin
-    // (`AffineQmmSmallM`) reads them row-major only: planes codes take the W4A8 tile below.
+    // (`PackedQmmSmallM`) reads them row-major only: planes codes take the W4A8 tile below.
     let codes = codes_for(p, profile, class, as_stored, ix, 4, k, group);
     let tile = match SmallMTile::for_bucket(bucket_m) {
         Some(tile) if codes.signed() && n.is_multiple_of(SMALL_M_TILE_COLS) => tile,
@@ -1496,7 +1497,7 @@ fn route_small_m(
     }
     let wide = cmds
         .iter()
-        .any(|c| c.command.kernel() == Some(KernelId::AffineQmvWide));
+        .any(|c| c.command.kernel() == Some(KernelId::PackedQmvWide));
     if wide && pick_qmv_kernel_wide(n, k, 4, bucket_m, true).weight_streams(bucket_m) == 1 {
         return Ok(cmds);
     }
@@ -1524,7 +1525,7 @@ fn route_small_m(
     // 1024 x 5120 29 / 16, lm_head 248320 x 5120 2406 / 1361; the pre-pass 8-9 a matmul's
     // activation). Unmeasured below the wide class.
     let w4a8 =
-        (cmds.iter()).find_map(|c| (c.dispatch()).filter(|c| c.kernel == KernelId::AffineQmmW4a8));
+        (cmds.iter()).find_map(|c| (c.dispatch()).filter(|c| c.kernel == KernelId::PackedQmmW4a8));
     let small_w4a8 = (w4a8.zip(W4a8Gemm::for_small_m(n, k, bucket_m)))
         .filter(|_| class == crate::tape::lowered::GenClass::M5Wide);
     if let Some((&gemm, kernel)) = small_w4a8 {
@@ -1540,7 +1541,7 @@ fn route_small_m(
         return Ok(cmds
             .into_iter()
             .map(|c| match c.command.kernel() {
-                Some(KernelId::AffineQmmW4a8) => GatedCommand::gated(c.command, UnlessSmallMTokens),
+                Some(KernelId::PackedQmmW4a8) => GatedCommand::gated(c.command, UnlessSmallMTokens),
                 _ => c,
             })
             .chain([GatedCommand::gated(small_m, OnlyIfSmallMTokens)])
@@ -1569,7 +1570,7 @@ fn route_small_m(
             bucket_m: super::ids::BucketM(bucket_m),
         });
         let quant = LoweredCommand {
-            kernel: KernelId::AffineW4a8Quant,
+            kernel: KernelId::PackedW4a8Quant,
             library: "quantized_qmm_nax",
             function: w4a8_quant_static_name(W4a8Rows::Dense, dtype),
             // The scratch's rows are the tile's: the GEMM reads its chunk scales past them.
@@ -1609,10 +1610,10 @@ fn route_small_m(
             }
         }
         let gemm = LoweredCommand {
-            kernel: KernelId::AffineQmmW4a8,
+            kernel: KernelId::PackedQmmW4a8,
             library: "quantized_qmm_nax",
             function: kernel.static_name(dtype, scale_dtype_for(p), group_size),
-            constants: super::kernel_constants::AffineQmmTConstants {
+            constants: super::kernel_constants::PackedQmmTConstants {
                 k: super::ids::KDimI32(k as i32),
                 n: super::ids::NDimI32(n as i32),
                 m: super::ids::MDimI32(bucket_m as i32),
@@ -1638,11 +1639,11 @@ fn route_small_m(
     }
     // The bf16 twin reads the codes row-major: a planes weight's small-M step keeps the bucket's
     // own matmul.
-    if matches!(codes, super::kernel_constants::AffineCodes::Planes { .. }) {
+    if matches!(codes, super::kernel_constants::CodesLayout::Planes { .. }) {
         return Ok(cmds);
     }
     let small_m = LoweredCommand {
-        kernel: KernelId::AffineQmmSmallM,
+        kernel: KernelId::PackedQmmSmallM,
         library: "quantized_qmm_nax",
         function: small_m_kernel_static_name(
             dequant_dtype_for(p),
@@ -1650,7 +1651,7 @@ fn route_small_m(
             group_size,
             tile,
         ),
-        constants: super::kernel_constants::AffineQmmTConstants {
+        constants: super::kernel_constants::PackedQmmTConstants {
             k: super::ids::KDimI32(k as i32),
             n: super::ids::NDimI32(n as i32),
             m: super::ids::MDimI32(bucket_m as i32),
@@ -2149,7 +2150,7 @@ fn quantizing_norm(norm: &GatedCommand, quant: &GatedCommand) -> Option<GatedCom
     // writes read only on the small-M steps (its other steps' matvecs read the normed rows).
     let gates = norm.gate == quant.gate
         || (norm.gate.is_none() && quant.gate == Some(RuntimeGate::OnlyIfSmallMTokens));
-    let same = q.kernel == KernelId::AffineW4a8Quant
+    let same = q.kernel == KernelId::PackedW4a8Quant
         && gates
         && slot(n, normed).is_some_and(|s| slot(q, 0) == Some(s))
         && constant(q, 0) == Some(hidden)
@@ -2477,17 +2478,17 @@ fn lower(
                         matches!(
                             c.command.kernel(),
                             Some(
-                                KernelId::AffineQmmW4a8
-                                    | KernelId::AffineQmmW8a8
-                                    | KernelId::AffineQmmSmallM
-                                    | KernelId::AffineQmvWide
-                                    | KernelId::AffineQmmT
-                                    | KernelId::AffineQmmTNax
+                                KernelId::PackedQmmW4a8
+                                    | KernelId::PackedQmmW8a8
+                                    | KernelId::PackedQmmSmallM
+                                    | KernelId::PackedQmvWide
+                                    | KernelId::PackedQmmT
+                                    | KernelId::PackedQmmTNax
                             )
                         )
                     };
                     quantized = cmds.split_first().and_then(|(first, rest)| {
-                        let quant = first.command.kernel() == Some(KernelId::AffineW4a8Quant);
+                        let quant = first.command.kernel() == Some(KernelId::PackedW4a8Quant);
                         (quant && rest.iter().all(gemm)).then_some(*first)
                     });
                     quantized_at = quantized.map(|_| commands.len());
@@ -2628,8 +2629,8 @@ fn pair_w4a8_gemms(
     let n_of = |c: &LoweredCommand| (c.constants.iter()).find(|v| v.index == 1).map(|v| v.bits);
     let pairs = |a: &GatedCommand, b: &GatedCommand| -> Option<GatedCommand> {
         let (x, y) = (a.dispatch()?, b.dispatch()?);
-        let same = x.kernel == KernelId::AffineQmmW4a8
-            && y.kernel == KernelId::AffineQmmW4a8
+        let same = x.kernel == KernelId::PackedQmmW4a8
+            && y.kernel == KernelId::PackedQmmW4a8
             && x.function == y.function
             && a.gate == b.gate
             && x.dispatch.threads_per_threadgroup == y.dispatch.threads_per_threadgroup
@@ -2704,7 +2705,7 @@ fn pair_w4a8_gemms(
         .chain([commands.len()]);
     for end in ends.collect::<Vec<_>>() {
         for i in run_start..end {
-            if !keep[i] || commands[i].command.kernel() != Some(KernelId::AffineQmmW4a8) {
+            if !keep[i] || commands[i].command.kernel() != Some(KernelId::PackedQmmW4a8) {
                 continue;
             }
             for j in i + 1..end {
@@ -3037,10 +3038,10 @@ fn pair_coresident_param(
 
 /// Lower one step to zero, one, or many `LoweredCommand`s. Most steps
 /// produce exactly one; the metadata-only `Reshape` produces zero;
-/// `MetalStep::AffineQmm` in the matmul branch produces two when the
+/// `MetalStep::PackedQmm` in the matmul branch produces two when the
 /// dispatcher picks `QmmTKernel::SplitK` (the `affine_qmm_t_splitk`
 /// kernel writes a `[split_k, M, N]` partial into a shared scratch
-/// buffer, then `splitk_reduce_sum` reduces it into the AffineQmm's
+/// buffer, then `splitk_reduce_sum` reduces it into the PackedQmm's
 /// arena slot).
 ///
 /// `layer_offset` is added to each step's own layer at weight-binding
@@ -3049,7 +3050,7 @@ fn pair_coresident_param(
 /// iterations advance the layer at load (`Binding::bump_layer`).
 ///
 /// `splitk_scratch_bytes` is the running max of `split_k * M * N *
-/// elem_size_bytes(dtype)` across every `AffineQmm` in this tape that
+/// elem_size_bytes(dtype)` across every `PackedQmm` in this tape that
 /// picked `SplitK`. The worker uses it to size the shared scratch
 /// buffer that `Binding::Scratch` resolves against.
 /// `commands`, each a [`TapeCommand::Dispatch`].
@@ -3717,7 +3718,7 @@ fn lower_one(
 
         // ── MLX-affine int4 matmul (qmv + qmm_t) ──────────────────
         //
-        // `MetalStep::AffineQmm` covers every per-Linear shape on a
+        // `MetalStep::PackedQmm` covers every per-Linear shape on a
         // metal-quantized model. The dispatcher rule mirrors MLX
         // `quantized.cpp:1387 QuantizedMatmul::eval_gpu`:
         //   * `bucket_m < vector_limit` → matvec (qmv_quad / qmv_fast /
@@ -3739,8 +3740,8 @@ fn lower_one(
         // setBytes — required for dispatch recording.
         //
         // Every sample-rows step lowers its matmul over every row; `sample_rows` realizes it.
-        I::AffineQmm(g) | I::SampleRows(SampledMatmul::Affine(g), _) => {
-            let AffineMatmul {
+        I::PackedQmm(g) | I::SampleRows(SampledMatmul::Packed(g), _) => {
+            let PackedMatmul {
                 input: Slot(in_slot),
                 output: Slot(out_slot),
                 layer: LayerId(layer),
@@ -3837,7 +3838,7 @@ fn lower_one(
                 //     the total threadgroup count up to roughly 512;
                 //     fed by the `splitk_reduce_sum` kernel that
                 //     collapses the `[split_k, M, N]` partial to
-                //     `[M, N]` in the AffineQmm's out slot.
+                //     `[M, N]` in the PackedQmm's out slot.
                 // NAX hardware MMA (`affine_qmm_t_nax`, MPP `matmul2d`):
                 // M5+/A19+ only — `is_nax_capable` gates on arch gen ≥ 17
                 // (MLX `mlx/backend/metal/device.cpp:828`). M4 and earlier
@@ -3882,7 +3883,7 @@ fn lower_one(
                         // A grid too sparse for the wide class's cores splits K instead.
                         let kernel = W4a8Gemm::for_shape(tile, n_v, k_v, bucket_m, gen_class);
                         (
-                            KernelId::AffineQmmW4a8,
+                            KernelId::PackedQmmW4a8,
                             kernel.static_name(dtype, scale_dtype, gs),
                             kernel.cols(),
                             kernel.simdgroups(),
@@ -3897,11 +3898,11 @@ fn lower_one(
                     // the loader's) 2048 rows 1121 / 1161 / 1085.
                     8 if kernel == QmmTKernel::Nax(NaxDequant::Loader)
                         && int8_lane
-                        && codes == super::kernel_constants::AffineCodes::AsWritten
+                        && codes == super::kernel_constants::CodesLayout::AsWritten
                         && n_v.is_multiple_of(crate::quantized::W4A8_SPLIT_K_COLS) =>
                     {
                         Some((
-                            KernelId::AffineQmmW8a8,
+                            KernelId::PackedQmmW8a8,
                             crate::quantized::qmm_w8a8_splitk_static_name(
                                 dtype,
                                 scale_dtype,
@@ -3925,7 +3926,7 @@ fn lower_one(
                         })
                     };
                     let quant = LoweredCommand {
-                        kernel: KernelId::AffineW4a8Quant,
+                        kernel: KernelId::PackedW4a8Quant,
                         library: "quantized_qmm_nax",
                         function: w4a8_quant_static_name(W4a8Rows::Dense, dtype),
                         // No N: the matmuls of one activation share its pre-pass.
@@ -3972,7 +3973,7 @@ fn lower_one(
                         kernel: gemm_kernel,
                         library: "quantized_qmm_nax",
                         function: gemm_function,
-                        constants: super::kernel_constants::AffineQmmTConstants {
+                        constants: super::kernel_constants::PackedQmmTConstants {
                             k: super::ids::KDimI32(k_v as i32),
                             n: super::ids::NDimI32(n_v as i32),
                             m: super::ids::MDimI32(bucket_m as i32),
@@ -3992,10 +3993,10 @@ fn lower_one(
                     QmmTKernel::Nax(_) => {
                         let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_v, /*B=*/ 1);
                         LoweredCommand {
-                            kernel: KernelId::AffineQmmTNax,
+                            kernel: KernelId::PackedQmmTNax,
                             library,
                             function,
-                            constants: super::kernel_constants::AffineQmmTConstants {
+                            constants: super::kernel_constants::PackedQmmTConstants {
                                 k: super::ids::KDimI32(k_v as i32),
                                 n: super::ids::NDimI32(n_v as i32),
                                 m: super::ids::MDimI32(bucket_m as i32),
@@ -4025,10 +4026,10 @@ fn lower_one(
                     QmmTKernel::Standard => {
                         let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_v, /*B=*/ 1);
                         LoweredCommand {
-                            kernel: KernelId::AffineQmmT,
+                            kernel: KernelId::PackedQmmT,
                             library,
                             function,
-                            constants: super::kernel_constants::AffineQmmTConstants {
+                            constants: super::kernel_constants::PackedQmmTConstants {
                                 k: super::ids::KDimI32(k_v as i32),
                                 n: super::ids::NDimI32(n_v as i32),
                                 m: super::ids::MDimI32(bucket_m as i32),
@@ -4064,7 +4065,7 @@ fn lower_one(
                         //   (1) qmm_t_splitk writes the `[split_k, M, N]`
                         //       partial into `Binding::Scratch`.
                         //   (2) splitk_reduce_sum reads scratch and
-                        //       reduces along axis 0 into the AffineQmm's
+                        //       reduces along axis 0 into the PackedQmm's
                         //       arena slot.
                         let elem_bytes = elem_size_bytes(dtype);
                         let scratch_bytes = split_k
@@ -4075,18 +4076,15 @@ fn lower_one(
 
                         let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_v, /*B=*/ 1);
                         let qmm_t_cmd = LoweredCommand {
-                            kernel: KernelId::AffineQmmTSplitK,
+                            kernel: KernelId::PackedQmmTSplitK,
                             library,
                             function,
                             // SplitK needs FOUR function constants:
                             // (0=K, 1=N, 2=M, 3=k_partition_size) per
-                            // `quantized_qmm.metal:80-83`. The
-                            // standalone `MetalAffineQmmT::execute`
-                            // (`quantized.rs:776-781`) emits the same
-                            // four; missing `k_partition_size` (slot 3)
+                            // `quantized_qmm.metal`; missing `k_partition_size` (slot 3)
                             // leaves the partition stride undefined and
                             // every layer's prefill output is garbage.
-                            constants: super::kernel_constants::AffineQmmTSplitKConstants {
+                            constants: super::kernel_constants::PackedQmmTSplitKConstants {
                                 k: super::ids::KDimI32(k_v as i32),
                                 n: super::ids::NDimI32(n_v as i32),
                                 m: super::ids::MDimI32(bucket_m as i32),
@@ -4158,12 +4156,12 @@ fn lower_one(
 
         // ── Fused silu(gate) * up for the decomposed q-MLP path ───
         //
-        // C4 will start emitting `(AffineQmm gate, AffineQmm up,
+        // C4 will start emitting `(PackedQmm gate, PackedQmm up,
         // SiluMul)` from the macro when both gate_proj and up_proj
         // are MLX-affine quantized — `MetalFusedGateUpSiluMulImpl`
         // currently rejects non-Dense storage. SiluMul is the
         // elementwise tail of that decomposition; the gate / up
-        // arena slots hold the two AffineQmm outputs and SiluMul
+        // arena slots hold the two PackedQmm outputs and SiluMul
         // writes `silu(gate) * up` into out_slot. `width` (per-row
         // element count) rides on the instruction — baked at macro
         // time from the claim's solved gate/up Gemm N, NOT from
@@ -4222,7 +4220,7 @@ fn lower_one(
         // ── Fused gelu_tanh(gate) * up — GeGLU q-MLP tail (Gemma) ──
         //
         // GELU sibling of the `SiluMul` arm above: the decomposed
-        // GeGLU MLP emits `(AffineQmm gate, AffineQmm up, GeluMul)`
+        // GeGLU MLP emits `(PackedQmm gate, PackedQmm up, GeluMul)`
         // when gate/up are MLX-affine quantized (Gemma2/3/4). Same
         // shapes, same dispatch, gelu_tanh activation.
         I::GeluMul(Slot(gate_slot), Slot(up_slot), Slot(out_slot)) => {
@@ -4816,7 +4814,7 @@ fn lower_one(
 
         // ── MLX-affine int4 quantized embedding (P6) ─────────────
         //
-        // `MetalStep::AffineEmbed` replaces `MetalStep::Embed`
+        // `MetalStep::PackedEmbed` replaces `MetalStep::Embed`
         // when `model.embed_tokens` ships as a quantized triple
         // `(weight=U32, scales, biases)` — i.e. every
         // `mlx-community/*-4bit` checkpoint. The fused
@@ -4836,17 +4834,16 @@ fn lower_one(
         // e.g. Q_SIZE=2048 → 1024 = 4 × 256, no partial threads —
         // pessimistically still safe).
         //
-        // Bindings (mirror `affine_qmm_bindings` ordering for
-        // consistency with the standalone `MetalAffineEmbed::execute`):
+        // Bindings (`affine_qmm_bindings`' order):
         //   buffer(0) packed weight   buffer(1) scales   buffer(2) biases
         //   buffer(3) input_ids       buffer(4) out (arena[out_slot])
         // hidden_size rides as `[[function_constant(0)]]`.
-        I::AffineEmbed(Slot(out_slot), group_size, bits, width) => {
+        I::PackedEmbed(Slot(out_slot), group_size, bits, width) => {
             let dtype = dequant_dtype_for(p);
             let scale_dtype = scale_dtype_for(p);
             let (group, width_bits) = (*group_size, *bits);
             let bits_v = width_bits.get();
-            // AffineEmbed reads rows of the step's width (the residual-stream width, or a
+            // PackedEmbed reads rows of the step's width (the residual-stream width, or a
             // drafter's target's through its target's table) — NOT `Q_SIZE` (= num_q_heads *
             // head_dim). Llama-3.x / Qwen2.5 have hidden==Q_SIZE so the pre-existing query width
             // worked by coincidence; Qwen3-30B-A3B has hidden=2048, Q_SIZE=4096 — the wrong
@@ -4867,15 +4864,15 @@ fn lower_one(
             };
             let groups_x = packs_per_row.div_ceil(THREADS_PER_GROUP);
             LoweredCommand {
-                kernel: KernelId::AffineEmbed,
+                kernel: KernelId::PackedEmbed,
                 library: "quantized_dequantize",
                 function: affine_embed_kernel_static_name(dtype, scale_dtype, group, width_bits),
-                constants: super::kernel_constants::AffineEmbedConstants {
+                constants: super::kernel_constants::PackedEmbedConstants {
                     hidden_size: super::ids::HiddenSize(hidden_size),
                     // A row gather reads each row's codes whole: as the device stores them,
                     // never planes (its table is its own tensor; a tied lm_head is not 4-bit
                     // W4A8 here).
-                    codes: super::kernel_constants::AffineCodes::of(profile, bits_v),
+                    codes: super::kernel_constants::CodesLayout::of(profile, bits_v),
                 }
                 .into_baked(),
                 dispatch: DispatchShape {
@@ -4953,7 +4950,7 @@ fn lower_one(
                 layer_offset,
             )?
         }
-        I::AffineGatedQmv(g, act) => {
+        I::PackedGatedQmv(g, act) => {
             if bucket_m != 1 {
                 return Err(LoweringError::OneRowFold { bucket_m });
             }
@@ -4968,8 +4965,8 @@ fn lower_one(
                 k,
                 g.group_size,
             );
-            let constants = super::kernel_constants::AffineGatedQmvConstants {
-                qmv: super::kernel_constants::AffineQmvConstants {
+            let constants = super::kernel_constants::PackedGatedQmvConstants {
+                qmv: super::kernel_constants::PackedQmvConstants {
                     k: super::ids::KDimI32(k as i32),
                     n: super::ids::NDimI32(n as i32),
                     codes,
@@ -5009,7 +5006,7 @@ fn lower_one(
                 other => other,
             }));
             LoweredCommand {
-                kernel: KernelId::AffineQmvGated,
+                kernel: KernelId::PackedQmvGated,
                 library: "quantized_qmv",
                 function: leak_symbol(symbol),
                 constants: (Vec::<ConstantValue>::from(constants).into_iter())
@@ -5027,7 +5024,7 @@ fn lower_one(
         // Dense GeGLU (Gemma3 text MLP) — same fused gate/up GEMM +
         // activation-mul kernel as SiLU; the `IS_GELU` fn-const flips
         // the epilogue to gelu_approx (tanh). The quant GeGLU path
-        // decomposes to AffineQmm + GeluMul instead.
+        // decomposes to PackedQmm + GeluMul instead.
         I::FusedGateUpGeluMul(Slot(in_slot), Slot(out_slot), LayerId(layer)) => {
             fused_gate_up_mul_cmd(
                 p,
@@ -6175,7 +6172,7 @@ fn lower_one(
                 is_nax,
                 f16_compute: profile
                     .is_some_and(|p| crate::targets::bf16_simdgroup_is_slow_path(p.generation)),
-                codes: super::kernel_constants::AffineCodesTarget::of(profile),
+                codes: super::kernel_constants::CodesLayoutTarget::of(profile),
             };
             return lower_moe_step(p, block, *step, w, at, moe_scratch_bytes);
         }
@@ -7507,8 +7504,8 @@ fn qmm_t_symbol(
     p: &ModelFacts,
     profile: Option<&crate::targets::MetalTargetProfile>,
     kernel: QmmTKernel,
-    bits: AffineBits,
-    group: AffineGroupSize,
+    bits: PackedBits,
+    group: PackedGroupSize,
     n: u32,
 ) -> (&'static str, &'static str) {
     let dtype = dequant_dtype_for(p);
@@ -7520,7 +7517,7 @@ fn qmm_t_symbol(
         .is_some_and(|p| crate::targets::bf16_simdgroup_is_slow_path(p.generation))
         && dtype == DequantDtype::Bf16
         && !matches!(kernel, QmmTKernel::Nax(_))
-        && bits == AffineBits::B4;
+        && bits == PackedBits::B4;
     let compute = match f16_compute {
         true => DequantDtype::F16,
         false => dtype,
@@ -7557,7 +7554,7 @@ fn lower_head_matmul(
     let n = hm.n.get();
     let n_head = n / heads;
     let k = hm.lanes.k().get();
-    if let HeadWeight::Affine { group_size, bits } = hm.weight
+    if let HeadWeight::Packed { group_size, bits } = hm.weight
         && let Some(profile) = profile
         && bucket_m >= get_qmv_batch_limit(k, n_head, profile.generation)
         // The standard tile's K loop takes whole 32-lane steps.
@@ -7581,12 +7578,12 @@ fn lower_head_matmul(
             kernel: KernelId::HeadMatmul,
             library,
             function,
-            constants: super::kernel_constants::AffineHeadQmmTConstants {
-                qmm: super::kernel_constants::AffineQmmTConstants {
+            constants: super::kernel_constants::PackedHeadQmmTConstants {
+                qmm: super::kernel_constants::PackedQmmTConstants {
                     k: super::ids::KDimI32(k as i32),
                     n: super::ids::NDimI32(n_head as i32),
                     m: super::ids::MDimI32(bucket_m as i32),
-                    codes: super::kernel_constants::AffineCodes::AsWritten,
+                    codes: super::kernel_constants::CodesLayout::AsWritten,
                 },
                 heads: super::ids::NumQHeads(heads),
                 in_stride: hm.lanes.stride(),
@@ -7606,7 +7603,7 @@ fn lower_head_matmul(
         });
     }
     let (function, affine, mut bindings) = match hm.weight {
-        HeadWeight::Affine { group_size, bits } => (
+        HeadWeight::Packed { group_size, bits } => (
             head_qmv_static_name(p.act_dtype(), scale_dtype_for(p)),
             Some((group_size, bits)),
             affine_weight_bindings(ix, layer).to_vec(),
@@ -8032,9 +8029,9 @@ fn scale_dtype_for(p: &ModelFacts) -> ScaleDtype {
     p.scale_dtype()
 }
 
-/// Bindings shared by every `MetalStep::AffineQmm` lowering's qmv
+/// Bindings shared by every `MetalStep::PackedQmm` lowering's qmv
 /// and qmm_t Standard kernels — both bind buffers 0..4 in the same
-/// order: (packed weight, scales, biases, x in, y out), the `Affine*`
+/// order: (packed weight, scales, biases, x in, y out), the codes, scale and offset
 /// [`WeightTensor`]s of a [`SourceRef::Stored`](crate::tape::lowered::SourceRef::Stored).
 fn affine_qmm_bindings(
     in_slot: u32,
@@ -8180,7 +8177,7 @@ fn rope_append_normed_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype
     }
 }
 
-/// Format the kernel symbol name for an `AffineEmbed` lowering.
+/// Format the kernel symbol name for an `PackedEmbed` lowering.
 /// Matches the `DEFINE_AFFINE_EMBED_B{2,3,4,8}` macro invocations in
 /// `shaders/quantized_dequantize.metal`
 /// (`affine_embed_<dtype>_s_<scale_dtype>_gs_<gs>_b_<bits>`). bits=8 is
@@ -8190,8 +8187,8 @@ fn rope_append_normed_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype
 fn affine_embed_kernel_static_name(
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    group_size: AffineGroupSize,
-    bits: AffineBits,
+    group_size: PackedGroupSize,
+    bits: PackedBits,
 ) -> &'static str {
     let (group_size, bits) = (group_size.get(), bits.get());
     let (d, s) = (dequant_infix(dtype), scale_infix(scale_dtype));
@@ -8809,7 +8806,7 @@ fn gather_qmv_kernel(
     k_in: u32,
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    (format, group_size, bits): (CodesFormat, AffineGroupSize, AffineBits),
+    (format, group_size, bits): (CodesFormat, PackedGroupSize, PackedBits),
 ) -> (KernelId, &'static str) {
     let (group_size, bits) = (group_size.get(), bits.get());
     // MLX-native mixed/dynamic quant (OptiQ) ships 8-bit experts on the
@@ -8817,8 +8814,8 @@ fn gather_qmv_kernel(
     // gather-qmv monomorphization.
     let fast = crate::tape::quantized::qmv_fast_covers(n_out, k_in);
     let (id, name) = match kernel {
-        GatherQmv::Plain if fast => (KernelId::AffineGatherQmvFast, "gather_qmv"),
-        GatherQmv::Plain => (KernelId::AffineGatherQmv, "gather_qmv"),
+        GatherQmv::Plain if fast => (KernelId::PackedGatherQmvFast, "gather_qmv"),
+        GatherQmv::Plain => (KernelId::PackedGatherQmv, "gather_qmv"),
         GatherQmv::GateUpAct => (KernelId::MoeGateUpAct, "gather_qmv_gated"),
         GatherQmv::DownCombine => (KernelId::MoeDownCombine, "gather_qmv_combine"),
     };
@@ -8848,7 +8845,7 @@ fn gather_qmm_t_symbol(
     dtype: DequantDtype,
     compute_dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    (format, group_size, bits): (CodesFormat, AffineGroupSize, AffineBits),
+    (format, group_size, bits): (CodesFormat, PackedGroupSize, PackedBits),
     aligned_n: bool,
 ) -> &'static str {
     let (group_size, bits) = (group_size.get(), bits.get());
@@ -8881,7 +8878,7 @@ fn gather_qmm_t_nax_symbol(
     dequant: NaxDequant,
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    (format, group_size, bits): (CodesFormat, AffineGroupSize, AffineBits),
+    (format, group_size, bits): (CodesFormat, PackedGroupSize, PackedBits),
 ) -> Option<&'static str> {
     let (group_size, bits) = (group_size.get(), bits.get());
     format.nax().takes(group_size).then(|| {
@@ -8942,7 +8939,7 @@ struct MoeBake {
     /// MoE twin that dominates MoE prefill. b4 only; the lowering gates it.
     f16_compute: bool,
     /// How this target stores the experts' codes.
-    codes: super::kernel_constants::AffineCodesTarget,
+    codes: super::kernel_constants::CodesLayoutTarget,
 }
 
 /// Whether a grouped bake's expert GEMMs run W4A8 on the matrix unit's int8 lane: the experts'
@@ -8957,7 +8954,7 @@ fn moe_w4a8(b: &MoeBlock, at: MoeBake, s: &MoeScratch) -> bool {
         super::kernel_constants::W4a8Weights::Int4Offset8 => {
             b.quant.widths.uniform().is_some_and(|w| {
                 at.codes.for_codes(codes.format(), w.get())
-                    == super::kernel_constants::AffineCodes::Offset8
+                    == super::kernel_constants::CodesLayout::Offset8
             }) && codes.group().nax().is_some()
         }
         // While the bucket's shortest prompt averages under one tile of the bf16 GEMM an expert,
@@ -9122,10 +9119,9 @@ fn lower_moe_step(
     moe_scratch_bytes: &mut u32,
 ) -> Result<Vec<TapeCommand>, LoweringError> {
     use super::kernel_constants::{
-        AffineCombineQmvConstants, AffineGatedQmvConstants, AffineGatherQmvConstants,
-        AffineQmvConstants, ArgsortConstants, GatedGatherQmvConstants, GatherRows,
-        MoeRouteConstants, MoeTopKConstants, RoutedConstants, ScoresRow, SharedExperts,
-        SoftmaxConstants,
+        ArgsortConstants, GatedGatherQmvConstants, GatherRows, MoeRouteConstants, MoeTopKConstants,
+        PackedCombineQmvConstants, PackedGatedQmvConstants, PackedGatherQmvConstants,
+        PackedQmvConstants, RoutedConstants, ScoresRow, SharedExperts, SoftmaxConstants,
     };
     use crate::tape::lowered::{MScaleAxis as A, MScaling};
     use ConstantValue as C;
@@ -9240,7 +9236,7 @@ fn lower_moe_step(
             constants.push(C::boolean(7, true));
         }
         Ok(cmd(
-            KernelId::AffineGatherW4a8ActQuant,
+            KernelId::PackedGatherW4a8ActQuant,
             "quantized_qmm_nax",
             w4a8_act_quant_static_name(tag, dtype),
             constants,
@@ -9350,7 +9346,7 @@ fn lower_moe_step(
         let biases = b.quant.codes.format().has_biases().then(|| at(tb, 2));
         Ok([at(tw, 0), at(ts, 1)].into_iter().chain(biases).collect())
     };
-    let qmv = |n_out: u32, k_in: u32, codes| AffineQmvConstants {
+    let qmv = |n_out: u32, k_in: u32, codes| PackedQmvConstants {
         k: super::ids::KDimI32(k_in as i32),
         n: super::ids::NDimI32(n_out as i32),
         codes,
@@ -9368,7 +9364,7 @@ fn lower_moe_step(
     };
     // How the experts' codes are stored for their kernels: rewritten (offset-8, planes) only
     // where the format is MLX-affine.
-    let codes_for = |bits: AffineBits| at.codes.for_codes(b.quant.codes.format(), bits.get());
+    let codes_for = |bits: PackedBits| at.codes.for_codes(b.quant.codes.format(), bits.get());
     // The commands of each of `steps`, in order.
     let each_step = |steps: &[MoeStep], bytes: &mut u32| {
         let mut commands = Vec::new();
@@ -9409,7 +9405,7 @@ fn lower_moe_step(
             MoeGrouping::Grouped => None,
         };
         let shape = grid((pairs, inter.div_ceil(8), 1), (32, 4, 1), scaling);
-        let gather = AffineGatherQmvConstants {
+        let gather = PackedGatherQmvConstants {
             qmv: qmv(inter, hidden, codes_for(bits)),
             rows: rows_read(&s, first.rows),
         };
@@ -9420,7 +9416,7 @@ fn lower_moe_step(
             _ => SharedExperts::Apart,
         };
         let qmv = GatedGatherQmvConstants { gather, shared };
-        let mut constants: Vec<ConstantValue> = AffineGatedQmvConstants { qmv, act: body }.into();
+        let mut constants: Vec<ConstantValue> = PackedGatedQmvConstants { qmv, act: body }.into();
         constants.extend(norm);
         if let Some(program) = routed {
             bindings.extend([s.at(10, R::RouterLogits), s.at(11, R::TopKScores)]);
@@ -9737,7 +9733,7 @@ fn lower_moe_step(
             let w4a8 = moe_w4a8(b, at, &s);
             let quant = w4a8.then(|| {
                 cmd(
-                    KernelId::AffineW4a8Quant,
+                    KernelId::PackedW4a8Quant,
                     "quantized_qmm_nax",
                     w4a8_quant_static_name(W4a8Rows::Dense, dtype),
                     vec![C::int(0, hidden as i32), C::int(2, bucket_m as i32)],
@@ -9874,7 +9870,7 @@ fn lower_moe_step(
                     }
                 };
                 let gemm = cmd(
-                    KernelId::AffineGatherQmmW4a8,
+                    KernelId::PackedGatherQmmW4a8,
                     "quantized_qmm_nax",
                     symbol,
                     constants,
@@ -9903,7 +9899,7 @@ fn lower_moe_step(
                     .flatten();
                 let (kernel, library, symbol, tile, threads) = if let Some(symbol) = nax {
                     (
-                        KernelId::AffineGatherQmmTNax,
+                        KernelId::PackedGatherQmmTNax,
                         "quantized_qmm_nax",
                         symbol,
                         64,
@@ -9920,7 +9916,7 @@ fn lower_moe_step(
                     // nibble-specialized, and the symbol builder falls back
                     // to same-compute for any other width.
                     let compute_dtype = if at.f16_compute
-                        && bits == AffineBits::B4
+                        && bits == PackedBits::B4
                         && matches!(dtype, DequantDtype::Bf16)
                     {
                         DequantDtype::F16
@@ -9930,7 +9926,7 @@ fn lower_moe_step(
                     let symbol =
                         gather_qmm_t_symbol(dtype, compute_dtype, scale_dtype, codes, aligned);
                     (
-                        KernelId::AffineGatherQmmT,
+                        KernelId::PackedGatherQmmT,
                         "quantized_qmm",
                         symbol,
                         32,
@@ -9969,7 +9965,7 @@ fn lower_moe_step(
                     MoeGrouping::Grouped => None,
                 };
                 let shape = grid((1, n_out.div_ceil(8), pairs), (32, 2, 1), scaling);
-                let mut qmv: Vec<ConstantValue> = AffineGatherQmvConstants {
+                let mut qmv: Vec<ConstantValue> = PackedGatherQmvConstants {
                     qmv: qmv(n_out, k_in, codes),
                     rows: rows_read(&s, rows),
                 }
@@ -10051,7 +10047,7 @@ fn lower_moe_step(
             }
             // Tokens fastest, as the gate/up's pairs.
             let shape = grid((bucket_m, hidden.div_ceil(4), 1), (32, k, 1), ms(A::X));
-            let mut constants: Vec<ConstantValue> = AffineCombineQmvConstants {
+            let mut constants: Vec<ConstantValue> = PackedCombineQmvConstants {
                 qmv: qmv(hidden, inter, codes_for(bits)),
                 top_k: b.top_k,
                 gate_scale: ends.gate_scale.is_some(),
@@ -12129,13 +12125,13 @@ mod tests {
     fn small_m_twin_serves_decode_batches_on_nax() {
         use crate::tape::lowered::RuntimeGate::{OnlyIfSmallMTokens, UnlessSmallMTokens};
         let gemm = |bits| {
-            MetalStep::AffineQmm(AffineMatmul {
+            MetalStep::PackedQmm(PackedMatmul {
                 input: Slot(0),
                 output: Slot(1),
                 layer: LayerId(0),
                 n: NDim(3072),
                 k: KDim(8192),
-                bits: AffineBits::new(bits).unwrap(),
+                bits: PackedBits::new(bits).unwrap(),
                 vector_limit: QmvBatchLimit(10),
                 ..q_proj()
             })
@@ -12153,16 +12149,16 @@ mod tests {
             // The matvec branch's multi-row pick on NAX is the wide
             // kernel (`qmv_wide`, M ≥ 2) — weight groups dequantized
             // once per threadgroup instead of re-streamed per row.
-            (8, &[KernelId::AffineQmvWide][..], SmallMTile::Rows8),
+            (8, &[KernelId::PackedQmvWide][..], SmallMTile::Rows8),
             (
                 64,
-                &[KernelId::AffineW4a8Quant, KernelId::AffineQmmW4a8][..],
+                &[KernelId::PackedW4a8Quant, KernelId::PackedQmmW4a8][..],
                 SmallMTile::Rows16,
             ),
         ] {
             let tape = lower_at(gemm(4), bucket_m, m5);
             let mut want: Vec<_> = own.iter().map(|&k| (k, Some(UnlessSmallMTokens))).collect();
-            want.push((KernelId::AffineQmmSmallM, Some(OnlyIfSmallMTokens)));
+            want.push((KernelId::PackedQmmSmallM, Some(OnlyIfSmallMTokens)));
             assert_eq!(gated_steps(&tape), want);
             let (gemm_cmd, small) = (
                 &tape.commands.get(own.len() - 1).lowered(),
@@ -12217,7 +12213,7 @@ mod tests {
             assert!(
                 tape.commands
                     .iter()
-                    .all(|c| c.gate.is_none() && c.lowered().kernel != KernelId::AffineQmmSmallM),
+                    .all(|c| c.gate.is_none() && c.lowered().kernel != KernelId::PackedQmmSmallM),
                 "bucket {bucket_m}: no small-M twin"
             );
         }
@@ -12234,17 +12230,17 @@ mod tests {
             ..QmvEnds::default()
         };
         for bucket_m in [4, 8] {
-            let folded = MetalStep::AffineQmm(AffineMatmul {
+            let folded = MetalStep::PackedQmm(PackedMatmul {
                 ends,
                 ..(match gemm(4) {
-                    MetalStep::AffineQmm(g) => g,
-                    _ => unreachable!("gemm is an AffineQmm"),
+                    MetalStep::PackedQmm(g) => g,
+                    _ => unreachable!("gemm is an PackedQmm"),
                 })
             });
             let tape = lower_at(folded, bucket_m, m5);
             assert_eq!(
                 gated_steps(&tape),
-                [(KernelId::AffineQmvWide, None)],
+                [(KernelId::PackedQmvWide, None)],
                 "bucket {bucket_m}"
             );
             let constants = tape.commands.get(0).lowered().constants;
@@ -12264,13 +12260,13 @@ mod tests {
     #[test]
     fn a_narrow_projection_runs_the_fast_matvec_at_verify_buckets() {
         let gemm = |n: u32, bits: u32| {
-            MetalStep::AffineQmm(AffineMatmul {
+            MetalStep::PackedQmm(PackedMatmul {
                 input: Slot(0),
                 output: Slot(1),
                 layer: LayerId(0),
                 n: NDim(n),
                 k: KDim(5120),
-                bits: AffineBits::new(bits).unwrap(),
+                bits: PackedBits::new(bits).unwrap(),
                 vector_limit: QmvBatchLimit(10),
                 ..q_proj()
             })
@@ -12288,7 +12284,7 @@ mod tests {
             let tape = lower_at(gemm(48, 4), bucket_m, m5);
             assert_eq!(
                 gated_steps(&tape),
-                [(KernelId::AffineQmvFast, None)],
+                [(KernelId::PackedQmvFast, None)],
                 "bucket {bucket_m}"
             );
             let d = tape.commands.get(0).lowered().dispatch;
@@ -12303,15 +12299,15 @@ mod tests {
                 .map(|c| c.lowered().kernel)
                 .collect()
         };
-        assert_eq!(kernels(gemm(48, 4), 1, m5), [KernelId::AffineQmvFast]);
-        assert_eq!(kernels(gemm(48, 4), 512, m5), [KernelId::AffineQmmTNax]);
+        assert_eq!(kernels(gemm(48, 4), 1, m5), [KernelId::PackedQmvFast]);
+        assert_eq!(kernels(gemm(48, 4), 512, m5), [KernelId::PackedQmmTNax]);
         for (n, bits, profile) in [
             (128, 4, m5),
             (48, 8, m5),
             (48, 4, Some(&crate::targets::M4_10CORE)),
         ] {
             assert!(
-                !kernels(gemm(n, bits), 64, profile).contains(&KernelId::AffineQmvFast),
+                !kernels(gemm(n, bits), 64, profile).contains(&KernelId::PackedQmvFast),
                 "{n} columns, {bits}-bit: its own kernels"
             );
         }
@@ -12332,14 +12328,14 @@ mod tests {
         let p = tp();
         let (dtype, scale) = (dequant_dtype_for(&p), scale_dtype_for(&p));
         let gemm = |n, k| {
-            row_tape(plain(&[MetalStep::AffineQmm(AffineMatmul {
+            row_tape(plain(&[MetalStep::PackedQmm(PackedMatmul {
                 input: Slot(0),
                 output: Slot(1),
                 layer: LayerId(0),
                 n: NDim(n),
                 k: KDim(k),
-                group_size: AffineGroupSize::new(64).unwrap(),
-                bits: AffineBits::new(4).unwrap(),
+                group_size: PackedGroupSize::new(64).unwrap(),
+                bits: PackedBits::new(4).unwrap(),
                 vector_limit: QmvBatchLimit(10),
                 ends: QmvEnds::default(),
             })]))
@@ -12364,9 +12360,9 @@ mod tests {
             assert_eq!(
                 gated_steps(&tape),
                 [
-                    (KernelId::AffineW4a8Quant, None),
-                    (KernelId::AffineQmmW4a8, Some(UnlessSmallMTokens)),
-                    (KernelId::AffineQmmW4a8, Some(OnlyIfSmallMTokens)),
+                    (KernelId::PackedW4a8Quant, None),
+                    (KernelId::PackedQmmW4a8, Some(UnlessSmallMTokens)),
+                    (KernelId::PackedQmmW4a8, Some(OnlyIfSmallMTokens)),
                 ],
                 "{case}"
             );
@@ -12402,7 +12398,7 @@ mod tests {
             assert_eq!(small.gate, Some(OnlyIfSmallMTokens), "{bucket_m}");
             assert_eq!(
                 small.lowered().kernel,
-                KernelId::AffineQmmSmallM,
+                KernelId::PackedQmmSmallM,
                 "{bucket_m}"
             );
         }
@@ -12426,14 +12422,14 @@ mod tests {
         let p = tp();
         let (dtype, scale) = (dequant_dtype_for(&p), scale_dtype_for(&p));
         let gemm = |n, k, group_size| {
-            row_tape(plain(&[MetalStep::AffineQmm(AffineMatmul {
+            row_tape(plain(&[MetalStep::PackedQmm(PackedMatmul {
                 input: Slot(0),
                 output: Slot(1),
                 layer: LayerId(0),
                 n: NDim(n),
                 k: KDim(k),
-                group_size: AffineGroupSize::new(group_size).unwrap(),
-                bits: AffineBits::new(4).unwrap(),
+                group_size: PackedGroupSize::new(group_size).unwrap(),
+                bits: PackedBits::new(4).unwrap(),
                 vector_limit: QmvBatchLimit(10),
                 ends: QmvEnds::default(),
             })]))
@@ -12455,9 +12451,9 @@ mod tests {
             assert_eq!(
                 gated_steps(&tape),
                 [
-                    (KernelId::AffineW4a8Quant, Some(OnlyIfSmallMTokens)),
-                    (KernelId::AffineQmvWide, Some(UnlessSmallMTokens)),
-                    (KernelId::AffineQmmW4a8, Some(OnlyIfSmallMTokens)),
+                    (KernelId::PackedW4a8Quant, Some(OnlyIfSmallMTokens)),
+                    (KernelId::PackedQmvWide, Some(UnlessSmallMTokens)),
+                    (KernelId::PackedQmmW4a8, Some(OnlyIfSmallMTokens)),
                 ],
                 "{case}"
             );
@@ -12539,7 +12535,7 @@ mod tests {
         // Group size 32: no W4A8 instantiation, the bf16 twin.
         let tape = lower_subtile_tape_to_metal(&gemm(17408, 5120, 32), &p, at).expect("lowers");
         let small = tape.commands.last().expect("a command");
-        assert_eq!(small.lowered().kernel, KernelId::AffineQmmSmallM);
+        assert_eq!(small.lowered().kernel, KernelId::PackedQmmSmallM);
     }
 
     /// On the wide class, a projection whose twin is at most one threadgroup a core of the class's
@@ -12551,27 +12547,27 @@ mod tests {
         use crate::tape::lowered::GenClass;
         use crate::tape::lowered::RuntimeGate::{OnlyIfSmallMTokens, UnlessSmallMTokens};
         let gemm = |n: u32| {
-            MetalStep::AffineQmm(AffineMatmul {
+            MetalStep::PackedQmm(PackedMatmul {
                 input: Slot(0),
                 output: Slot(1),
                 layer: LayerId(0),
                 n: NDim(n),
                 k: KDim(2048),
-                bits: AffineBits::new(4).unwrap(),
+                bits: PackedBits::new(4).unwrap(),
                 vector_limit: QmvBatchLimit(10),
                 ..q_proj()
             })
         };
         let widest = SMALL_M_TILE_COLS * crate::tape::lowered::M5_WIDE_MIN_CORES;
         let twin = vec![
-            (KernelId::AffineQmvWide, Some(UnlessSmallMTokens)),
-            (KernelId::AffineQmmSmallM, Some(OnlyIfSmallMTokens)),
+            (KernelId::PackedQmvWide, Some(UnlessSmallMTokens)),
+            (KernelId::PackedQmmSmallM, Some(OnlyIfSmallMTokens)),
         ];
-        let own = vec![(KernelId::AffineQmvWide, None)];
+        let own = vec![(KernelId::PackedQmvWide, None)];
         let w4a8 = vec![
-            (KernelId::AffineW4a8Quant, Some(OnlyIfSmallMTokens)),
-            (KernelId::AffineQmvWide, Some(UnlessSmallMTokens)),
-            (KernelId::AffineQmmW4a8, Some(OnlyIfSmallMTokens)),
+            (KernelId::PackedW4a8Quant, Some(OnlyIfSmallMTokens)),
+            (KernelId::PackedQmvWide, Some(UnlessSmallMTokens)),
+            (KernelId::PackedQmmW4a8, Some(OnlyIfSmallMTokens)),
         ];
         for (class, n, want) in [
             (GenClass::M5Wide, widest, &own),
@@ -12597,23 +12593,23 @@ mod tests {
     #[test]
     fn the_head_family_never_lowers_as_planes_in_the_backbone() {
         let gemm = |n, k| {
-            MetalStep::AffineQmm(AffineMatmul {
+            MetalStep::PackedQmm(PackedMatmul {
                 input: Slot(0),
                 output: Slot(1),
                 layer: LayerId(0),
                 n: NDim(n),
                 k: KDim(k),
-                group_size: AffineGroupSize::new(64).unwrap(),
-                bits: AffineBits::new(4).unwrap(),
+                group_size: PackedGroupSize::new(64).unwrap(),
+                bits: PackedBits::new(4).unwrap(),
                 vector_limit: QmvBatchLimit(10),
                 ends: QmvEnds::default(),
             })
         };
         let embed = |width| {
-            MetalStep::AffineEmbed(
+            MetalStep::PackedEmbed(
                 Slot(0),
-                AffineGroupSize::new(64).unwrap(),
-                AffineBits::new(4).unwrap(),
+                PackedGroupSize::new(64).unwrap(),
+                PackedBits::new(4).unwrap(),
                 crate::interpreter::metal::lowered::ActivationWidth::of_cols(width),
             )
         };
@@ -12671,7 +12667,7 @@ mod tests {
             profile: &crate::targets::MetalTargetProfile,
         ) -> crate::tape::lowered::LoweredMetalTape {
             lower_subtile_tape_to_metal(
-                &row_tape(plain(&[MetalStep::AffineQmm(q_proj())])),
+                &row_tape(plain(&[MetalStep::PackedQmm(q_proj())])),
                 &tp(),
                 bake_point(/*bucket_m=*/ 8, Some(profile)),
             )
@@ -12681,7 +12677,7 @@ mod tests {
             let command = &lower_at(profile).commands.get(0).lowered();
             assert_eq!(
                 command.kernel,
-                KernelId::AffineQmvWide,
+                KernelId::PackedQmvWide,
                 "the {:?} class bakes the wide band",
                 profile.generation
             );
@@ -12693,7 +12689,7 @@ mod tests {
         let command = &lower_at(&crate::targets::M1_MAX).commands.get(0).lowered();
         assert_eq!(
             command.kernel,
-            KernelId::AffineQmvFast,
+            KernelId::PackedQmvFast,
             "the M1 class keeps the fold twin"
         );
         assert_eq!(
@@ -12704,15 +12700,15 @@ mod tests {
 
     /// Llama-1B's `q_proj` shape (N=K=2048, gs=64, 4-bit, qmv batch limit 18), slot 7 into slot 11
     /// at layer 3.
-    fn q_proj() -> AffineMatmul {
-        AffineMatmul {
+    fn q_proj() -> PackedMatmul {
+        PackedMatmul {
             input: Slot(7),
             output: Slot(11),
             layer: LayerId(3),
             n: NDim(2048),
             k: KDim(2048),
-            group_size: AffineGroupSize::new(64).unwrap(),
-            bits: AffineBits::new(4).unwrap(),
+            group_size: PackedGroupSize::new(64).unwrap(),
+            bits: PackedBits::new(4).unwrap(),
             vector_limit: QmvBatchLimit(18),
             ends: QmvEnds::default(),
         }
@@ -12724,7 +12720,7 @@ mod tests {
         use SampleRowsStep::{AllRows, Gather, Matmul, Scatter};
         let row = |s| {
             StepRow::Step(
-                MetalStep::SampleRows(SampledMatmul::Affine(q_proj()), s),
+                MetalStep::SampleRows(SampledMatmul::Packed(q_proj()), s),
                 None,
             )
         };
@@ -12738,7 +12734,7 @@ mod tests {
 
     /// [`q_proj`] lowered on its own at `at`.
     fn plain_q_proj(at: BakePoint<'_>) -> LoweredMetalTape {
-        let rows = row_tape(plain(&[MetalStep::AffineQmm(q_proj())]));
+        let rows = row_tape(plain(&[MetalStep::PackedQmm(q_proj())]));
         lower_subtile_tape_to_metal(&rows, &tp(), at).expect("lowers")
     }
 
@@ -12761,9 +12757,9 @@ mod tests {
             gated_steps(&tape),
             [
                 (KernelId::GatherSampledRows, Some(UnlessEveryRowSampled)),
-                (KernelId::AffineQmvFast, Some(UnlessEveryRowSampled)),
+                (KernelId::PackedQmvFast, Some(UnlessEveryRowSampled)),
                 (KernelId::PutSampledRowsBack, Some(UnlessEveryRowSampled)),
-                (KernelId::AffineQmmT, Some(OnlyIfEveryRowSampled)),
+                (KernelId::PackedQmmT, Some(OnlyIfEveryRowSampled)),
             ]
         );
         assert_eq!(
@@ -12842,10 +12838,10 @@ mod tests {
         use KernelId as K;
         let m5 = Some(&crate::targets::M5_10CORE);
         let cases = [
-            (1, None, K::AffineQmvFast),
-            (8, None, K::AffineQmvFast),
+            (1, None, K::PackedQmvFast),
+            (8, None, K::PackedQmvFast),
             (64, None, K::SplitKReduceSum),
-            (64, m5, K::AffineQmmSmallM),
+            (64, m5, K::PackedQmmSmallM),
         ];
         for (gather_fences, (bucket_m, profile, last)) in [F::None, F::Coherent]
             .into_iter()
@@ -12904,7 +12900,7 @@ mod tests {
                 })
                 .collect();
             // At the twin's bucket, the twin is the one such later command.
-            if last == K::AffineQmmSmallM {
+            if last == K::PackedQmmSmallM {
                 assert_eq!(flags.last(), Some(&first), "bucket {bucket_m}: the twin");
             }
             assert_eq!(
@@ -12925,27 +12921,27 @@ mod tests {
     /// pair on non-spec steps and keeps it for spec verification.
     #[test]
     fn w4a8_serves_prefill_gemms_on_m5() {
-        use crate::tape::kernel_constants::AffineCodes;
+        use crate::tape::kernel_constants::CodesLayout;
         use crate::tape::lowered::RuntimeGate::{OnlyIfEveryRowSampled, UnlessEveryRowSampled};
-        let gemm = |gs, bits| AffineMatmul {
+        let gemm = |gs, bits| PackedMatmul {
             input: Slot(0),
             output: Slot(1),
             layer: LayerId(0),
             n: NDim(3072),
             k: KDim(8192),
-            group_size: AffineGroupSize::new(gs).unwrap(),
-            bits: AffineBits::new(bits).unwrap(),
+            group_size: PackedGroupSize::new(gs).unwrap(),
+            bits: PackedBits::new(bits).unwrap(),
             vector_limit: QmvBatchLimit(10),
             ends: QmvEnds::default(),
         };
         let lower_at = |rows: MetalStepTape, profile| {
             lower_subtile_tape_to_metal(&rows, &tp(), bake_point(512, profile)).expect("lowers")
         };
-        let backbone = |g| row_tape(plain(&[MetalStep::AffineQmm(g)]));
-        let codes = |tape: &LoweredMetalTape| -> Vec<AffineCodes> {
+        let backbone = |g| row_tape(plain(&[MetalStep::PackedQmm(g)]));
+        let codes = |tape: &LoweredMetalTape| -> Vec<CodesLayout> {
             tape.commands
                 .iter()
-                .map(|c| AffineCodes::of_constants(c.lowered().constants))
+                .map(|c| CodesLayout::of_constants(c.lowered().constants))
                 .collect()
         };
         let m5 = Some(&crate::targets::M5_10CORE);
@@ -12954,8 +12950,8 @@ mod tests {
         assert_eq!(
             gated_steps(&tape),
             [
-                (KernelId::AffineW4a8Quant, None),
-                (KernelId::AffineQmmW4a8, None)
+                (KernelId::PackedW4a8Quant, None),
+                (KernelId::PackedQmmW4a8, None)
             ]
         );
         let (quant, qmm) = (
@@ -12997,22 +12993,22 @@ mod tests {
             tape.barrier_before[0] != Fence::None,
             "the pre-pass waits out the scratch's last reader"
         );
-        assert_eq!(codes(&tape), [AffineCodes::Offset8; 2]);
+        assert_eq!(codes(&tape), [CodesLayout::Offset8; 2]);
 
         for (g, profile, want) in [
-            (gemm(64, 8), m5, AffineCodes::AsWritten),
-            (gemm(32, 4), m5, AffineCodes::Offset8),
+            (gemm(64, 8), m5, CodesLayout::AsWritten),
+            (gemm(32, 4), m5, CodesLayout::Offset8),
             (
                 gemm(64, 4),
                 Some(&crate::targets::M1_8CORE),
-                AffineCodes::AsWritten,
+                CodesLayout::AsWritten,
             ),
         ] {
             let tape = lower_at(backbone(g), profile);
             assert!(
                 tape.commands
                     .iter()
-                    .all(|c| c.lowered().kernel != KernelId::AffineQmmW4a8),
+                    .all(|c| c.lowered().kernel != KernelId::PackedQmmW4a8),
                 "{g:?}: no W4A8"
             );
             assert!(codes(&tape).iter().all(|&c| c == want), "{g:?}");
@@ -13022,7 +13018,7 @@ mod tests {
         // runs, and keep it for one that samples each.
         use SampleRowsStep::{AllRows, Gather, Matmul, Scatter};
         let row = |s| {
-            let g = SampledMatmul::Affine(gemm(64, 4));
+            let g = SampledMatmul::Packed(gemm(64, 4));
             StepRow::Step(MetalStep::SampleRows(g, s), None)
         };
         let sampled = MetalStepTape {
@@ -13034,8 +13030,8 @@ mod tests {
         let steps = gated_steps(&lower_at(sampled, m5));
         assert!(steps.contains(&(KernelId::GatherSampledRows, Some(UnlessEveryRowSampled))));
         assert!(steps.ends_with(&[
-            (KernelId::AffineW4a8Quant, Some(OnlyIfEveryRowSampled)),
-            (KernelId::AffineQmmW4a8, Some(OnlyIfEveryRowSampled)),
+            (KernelId::PackedW4a8Quant, Some(OnlyIfEveryRowSampled)),
+            (KernelId::PackedQmmW4a8, Some(OnlyIfEveryRowSampled)),
         ]));
     }
 
@@ -13054,14 +13050,14 @@ mod tests {
         let p = tp();
         let (dtype, scale) = (dequant_dtype_for(&p), scale_dtype_for(&p));
         let gemm = |n, k| {
-            row_tape(plain(&[MetalStep::AffineQmm(AffineMatmul {
+            row_tape(plain(&[MetalStep::PackedQmm(PackedMatmul {
                 input: Slot(0),
                 output: Slot(1),
                 layer: LayerId(0),
                 n: NDim(n),
                 k: KDim(k),
-                group_size: AffineGroupSize::new(64).unwrap(),
-                bits: AffineBits::new(4).unwrap(),
+                group_size: PackedGroupSize::new(64).unwrap(),
+                bits: PackedBits::new(4).unwrap(),
                 vector_limit: QmvBatchLimit(10),
                 ends: QmvEnds::default(),
             })]))
@@ -13089,7 +13085,7 @@ mod tests {
             let tape = lower_subtile_tape_to_metal(&gemm(n, k), &tp(), at).expect("lowers");
             let qmm = &tape.commands.get(1).lowered();
             let case = format!("{class:?} bucket {bucket_m} n {n} k {k}");
-            assert_eq!(qmm.kernel, KernelId::AffineQmmW4a8, "{case}");
+            assert_eq!(qmm.kernel, KernelId::PackedQmmW4a8, "{case}");
             assert_eq!(qmm.function, kernel.static_name(dtype, scale, 64), "{case}");
             let rows = bucket_m / W4A8_TILE_ROWS;
             assert_eq!(qmm.dispatch.threadgroups, (grid, rows, 1), "{case}");
@@ -13113,16 +13109,16 @@ mod tests {
     #[test]
     fn a_w4a8_pre_pass_after_a_norm_folds_into_the_norm() {
         use crate::tape::lowered::GenClass::M5Wide;
-        use KernelId::{AffineW4a8Quant as Quant, FusedAddRmsNorm, RmsNorm};
+        use KernelId::{FusedAddRmsNorm, PackedW4a8Quant as Quant, RmsNorm};
         let gemm = |input, output, n, k| {
-            MetalStep::AffineQmm(AffineMatmul {
+            MetalStep::PackedQmm(PackedMatmul {
                 input: Slot(input),
                 output: Slot(output),
                 layer: LayerId(0),
                 n: NDim(n),
                 k: KDim(k),
-                group_size: AffineGroupSize::new(64).unwrap(),
-                bits: AffineBits::new(4).unwrap(),
+                group_size: PackedGroupSize::new(64).unwrap(),
+                bits: PackedBits::new(4).unwrap(),
                 vector_limit: QmvBatchLimit(10),
                 ends: QmvEnds::default(),
             })
@@ -13184,7 +13180,7 @@ mod tests {
             assert_eq!(quants.len(), 2, "{case}");
             assert_eq!(
                 kinds[quants[0] - 1],
-                KernelId::AffineQmmW4a8,
+                KernelId::PackedQmmW4a8,
                 "{case}: the out projection's pre-pass follows a GEMM"
             );
             assert_eq!(
@@ -13221,7 +13217,7 @@ mod tests {
                 );
                 // The GEMMs of its rows follow it, the first behind a coherent fence.
                 assert_ne!(kinds[i + 1], Quant, "{case}");
-                assert!(matches!(kinds[i + 1], KernelId::AffineQmmW4a8), "{case}");
+                assert!(matches!(kinds[i + 1], KernelId::PackedQmmW4a8), "{case}");
                 assert_eq!(tape.barrier_before[i + 1], Fence::Coherent, "{case}");
             }
             assert!(
@@ -13262,18 +13258,18 @@ mod tests {
     #[test]
     fn w4a8_matmuls_of_one_activation_share_its_pre_pass() {
         use crate::tape::ids::{BodyLen, LayerStride, LoopIters};
-        use KernelId::{AffineQmmW4a8 as Gemm, AffineW4a8Quant as Quant};
+        use KernelId::{PackedQmmW4a8 as Gemm, PackedW4a8Quant as Quant};
         let m5 = Some(&crate::targets::M5_10CORE);
         let gemm = |input, output, n| {
             StepRow::Step(
-                MetalStep::AffineQmm(AffineMatmul {
+                MetalStep::PackedQmm(PackedMatmul {
                     input: Slot(input),
                     output: Slot(output),
                     layer: LayerId(0),
                     n: NDim(n),
                     k: KDim(2048),
-                    group_size: AffineGroupSize::new(64).unwrap(),
-                    bits: AffineBits::new(4).unwrap(),
+                    group_size: PackedGroupSize::new(64).unwrap(),
+                    bits: PackedBits::new(4).unwrap(),
                     vector_limit: QmvBatchLimit(10),
                     ends: QmvEnds::default(),
                 }),
@@ -13872,7 +13868,7 @@ mod tests {
     /// not generic; K ∉ {64,128} → not quad.
     #[test]
     fn affine_qmm_lowers_to_qmv_fast_at_decode_bucket() {
-        let inst = MetalStep::AffineQmm(q_proj());
+        let inst = MetalStep::PackedQmm(q_proj());
         let mut scratch = 0u32;
         let mut moe_scratch = 0u32;
         let mut roped_k = 0u32;
@@ -13897,7 +13893,7 @@ mod tests {
         assert_eq!(cmds.len(), 1, "qmv branch emits exactly one command");
         assert_eq!(scratch, 0, "qmv branch never allocates splitk scratch");
         let cmd = &cmds[0];
-        assert_eq!(cmd.lowered().kernel, KernelId::AffineQmvFast);
+        assert_eq!(cmd.lowered().kernel, KernelId::PackedQmvFast);
         assert_eq!(cmd.lowered().library, "quantized_qmv");
         assert_eq!(
             cmd.lowered().function,
@@ -13961,13 +13957,13 @@ mod tests {
     }
 
     /// At a bucket_m where `pick_qmm_t_kernel` returns `Standard`
-    /// (current_tgs ≥ 512 → split_k=1), AffineQmm lowers to a single
-    /// `KernelId::AffineQmmT` command. bucket_m=512 with N=K=2048,
+    /// (current_tgs ≥ 512 → split_k=1), PackedQmm lowers to a single
+    /// `KernelId::PackedQmmT` command. bucket_m=512 with N=K=2048,
     /// gs=64 gives n_tiles=64, m_tiles=16 → current_tgs=1024 ≥ 512.
     /// aligned_N=true since N=2048 % 32 == 0.
     #[test]
     fn affine_qmm_lowers_to_qmm_t_standard_when_grid_full() {
-        let inst = MetalStep::AffineQmm(q_proj());
+        let inst = MetalStep::PackedQmm(q_proj());
         let mut scratch = 0u32;
         let mut moe_scratch = 0u32;
         let mut roped_k = 0u32;
@@ -13992,7 +13988,7 @@ mod tests {
         assert_eq!(cmds.len(), 1, "Standard path emits exactly one command");
         assert_eq!(scratch, 0, "Standard path never allocates splitk scratch");
         let cmd = &cmds[0];
-        assert_eq!(cmd.lowered().kernel, KernelId::AffineQmmT);
+        assert_eq!(cmd.lowered().kernel, KernelId::PackedQmmT);
         assert_eq!(cmd.lowered().library, "quantized_qmm");
         assert_eq!(
             cmd.lowered().function,
@@ -14017,14 +14013,14 @@ mod tests {
     }
 
     /// At a bucket_m where `pick_qmm_t_kernel` returns SplitK
-    /// (current_tgs < 512), AffineQmm lowers to TWO commands:
-    /// `AffineQmmTSplitK` writing to the shared scratch buffer +
+    /// (current_tgs < 512), PackedQmm lowers to TWO commands:
+    /// `PackedQmmTSplitK` writing to the shared scratch buffer +
     /// `SplitKReduceSum` reducing `[split_k, M, N]` → `[M, N]`.
     /// bucket_m=64 with N=K=2048, gs=64 → n_tiles=64, m_tiles=2,
     /// current_tgs=128, split_k=4 (gated to 2048 % (4*64) == 0).
     #[test]
     fn affine_qmm_lowers_to_qmm_t_splitk_pair_at_sparse_prefill() {
-        let inst = MetalStep::AffineQmm(q_proj());
+        let inst = MetalStep::PackedQmm(q_proj());
         let mut scratch = 0u32;
         let mut moe_scratch = 0u32;
         let mut roped_k = 0u32;
@@ -14052,7 +14048,7 @@ mod tests {
         assert_eq!(scratch, 4 * 64 * 2048 * 2);
 
         let qmm_t = &cmds[0];
-        assert_eq!(qmm_t.lowered().kernel, KernelId::AffineQmmTSplitK);
+        assert_eq!(qmm_t.lowered().kernel, KernelId::PackedQmmTSplitK);
         assert_eq!(qmm_t.lowered().library, "quantized_qmm");
         assert_eq!(
             qmm_t.lowered().function,
@@ -14186,7 +14182,7 @@ mod tests {
     /// (`pick_qmm_t_kernel` returns SplitK at small bucket_m).
     #[test]
     fn affine_qmm_qmm_t_unaligned_n_picks_unaligned_kernel() {
-        let inst = MetalStep::AffineQmm(AffineMatmul {
+        let inst = MetalStep::PackedQmm(PackedMatmul {
             layer: LayerId(0),
             n: NDim(2050),
             ..q_proj()
@@ -14222,16 +14218,16 @@ mod tests {
         assert_eq!(cmd.lowered().dispatch.threadgroups, (65, 512 / 32, 1));
     }
 
-    /// AffineEmbed lowers to a single command targeting
+    /// PackedEmbed lowers to a single command targeting
     /// `affine_embed_<dtype>_gs_<gs>_b_4` in `quantized_dequantize`,
     /// with hidden_size in function_constant(0) and a 2D dispatch
     /// (bytes_per_row in X, num_tokens in Y).
     #[test]
     fn affine_embed_lowers_to_single_command_with_2d_dispatch() {
-        let inst = MetalStep::AffineEmbed(
+        let inst = MetalStep::PackedEmbed(
             /*out_slot=*/ Slot(0),
-            AffineGroupSize::new(64).unwrap(),
-            AffineBits::new(4).unwrap(),
+            PackedGroupSize::new(64).unwrap(),
+            PackedBits::new(4).unwrap(),
             crate::tape::lowered::ActivationWidth::of_cols(2048),
         );
         let bucket_m = 32u32;
@@ -14256,11 +14252,11 @@ mod tests {
             /*m_divisor=*/ 1,
         )
         .expect("lower");
-        assert_eq!(cmds.len(), 1, "AffineEmbed always emits a single command");
-        assert_eq!(scratch, 0, "AffineEmbed never allocates splitk scratch");
+        assert_eq!(cmds.len(), 1, "PackedEmbed always emits a single command");
+        assert_eq!(scratch, 0, "PackedEmbed never allocates splitk scratch");
 
         let cmd = &cmds[0];
-        assert_eq!(cmd.lowered().kernel, KernelId::AffineEmbed);
+        assert_eq!(cmd.lowered().kernel, KernelId::PackedEmbed);
         assert_eq!(cmd.lowered().library, "quantized_dequantize");
         // TestParams pins Bf16; group_size=64 → bf16 / s_f16 / gs_64 symbol.
         assert_eq!(cmd.lowered().function, "affine_embed_bf16_s_f16_gs_64_b_4");
@@ -14336,10 +14332,10 @@ mod tests {
     /// and 64: 8, 64 and 512 pairs — gathered, sorted and grouped.
     /// Qwen3.6-35B-A3B's MoE block (top 8, raw router input, 4-bit g64 experts) at `experts`.
     fn qwen_moe_block(experts: u32) -> crate::tape::step::MoeBlock {
-        use crate::tape::ids::{AffineBits, HiddenSize, IntermediateSize, NumExperts, TopK};
+        use crate::tape::ids::{HiddenSize, IntermediateSize, NumExperts, PackedBits, TopK};
         use crate::tape::step::{ExpertQuant, ExpertWidths, MoeBlock, RouterInput};
         use scratchy_subtile::subtile_ir::{ExpertBundle, RouterBundle};
-        let four = AffineBits::new(4).unwrap();
+        let four = PackedBits::new(4).unwrap();
         MoeBlock {
             experts: NumExperts(experts),
             top_k: TopK(8),
@@ -14391,10 +14387,10 @@ mod tests {
     /// gpt-oss-120b's MoE block: 128 experts, top 4, SwiGLU-OAI over 3-bit g64 experts with
     /// per-expert LINEAR biases, raw (biased-linear) router input.
     fn gptoss_moe_block() -> crate::tape::step::MoeBlock {
-        use crate::tape::ids::{AffineBits, HiddenSize, IntermediateSize, NumExperts, TopK};
+        use crate::tape::ids::{HiddenSize, IntermediateSize, NumExperts, PackedBits, TopK};
         use crate::tape::step::{ExpertQuant, ExpertWidths, MoeBlock, RouterInput};
         use scratchy_subtile::subtile_ir::{ExpertBundle, RouterBundle};
-        let three = AffineBits::new(3).unwrap();
+        let three = PackedBits::new(3).unwrap();
         MoeBlock {
             experts: NumExperts(128),
             top_k: TopK(4),
@@ -14440,7 +14436,7 @@ mod tests {
     /// measured prefill regime, the NAX grouped GEMMs (is_nax, bits 3, gs 64).
     #[test]
     fn a_grouped_gptoss_bake_binds_its_linear_biases() {
-        use crate::tape::ids::{AffineBits, AffineGroupSize};
+        use crate::tape::ids::{PackedBits, PackedGroupSize};
         use crate::tape::step::{CombineEnds, ExpertMatmul, ExpertWidth, MoeRows, MoeStep};
         use ConstantValue as C;
         use scratchy_subtile::subtile_ir::ExpertProj;
@@ -14451,17 +14447,17 @@ mod tests {
             layer_offset: 0,
             is_nax: true,
             f16_compute: false,
-            codes: super::super::kernel_constants::AffineCodesTarget::of(None),
+            codes: super::super::kernel_constants::CodesLayoutTarget::of(None),
         };
         let lower = |step| {
             lower_moe_step(&p, &block, step, row(), at, &mut 0).expect("a GptOss step lowers")
         };
-        let three = AffineBits::new(3).unwrap();
+        let three = PackedBits::new(3).unwrap();
         let gate = ExpertMatmul {
             rows: MoeRows::Tokens(Slot(1)),
             layer: LayerId(0),
             proj: ExpertProj::Gate,
-            group_size: AffineGroupSize::new(64).unwrap(),
+            group_size: PackedGroupSize::new(64).unwrap(),
             width: ExpertWidth::OpUniform(three),
         };
 
@@ -14517,7 +14513,7 @@ mod tests {
             rows: MoeRows::Scratch(MoeRegion::ExpertGate),
             layer: LayerId(0),
             proj: ExpertProj::Down,
-            group_size: AffineGroupSize::new(64).unwrap(),
+            group_size: PackedGroupSize::new(64).unwrap(),
             width: ExpertWidth::OpUniform(three),
         };
         let commands = lower(MoeStep::DownCombine(down, Slot(2), CombineEnds::default()));
@@ -14564,7 +14560,7 @@ mod tests {
     /// with no quant of its own. The same `moe_w4a8` decides both, so the pair cannot disagree.
     #[test]
     fn a_grouped_w4a8_bake_fuses_the_act_into_the_quant() {
-        use crate::tape::ids::{AffineBits, AffineGroupSize};
+        use crate::tape::ids::{PackedBits, PackedGroupSize};
         use crate::tape::step::{CombineEnds, ExpertMatmul, ExpertWidth, MoeRows, MoeStep};
         use scratchy_subtile::subtile_ir::{ExpertProj, UngatedAct};
         let (block, p) = (qwen_moe_block(256), tp());
@@ -14574,18 +14570,18 @@ mod tests {
             layer_offset: 0,
             is_nax: true,
             f16_compute: false,
-            codes: super::super::kernel_constants::AffineCodesTarget::of(Some(
+            codes: super::super::kernel_constants::CodesLayoutTarget::of(Some(
                 &crate::targets::M5_10CORE,
             )),
         };
         let lower =
             |step| lower_moe_step(&p, &block, step, row(), at, &mut 0).expect("a W4A8 step lowers");
-        let four = AffineBits::new(4).unwrap();
+        let four = PackedBits::new(4).unwrap();
         let gate = ExpertMatmul {
             rows: MoeRows::Tokens(Slot(1)),
             layer: LayerId(0),
             proj: ExpertProj::Gate,
-            group_size: AffineGroupSize::new(64).unwrap(),
+            group_size: PackedGroupSize::new(64).unwrap(),
             width: ExpertWidth::OpUniform(four),
         };
 
@@ -14599,9 +14595,9 @@ mod tests {
         assert_eq!(
             kernels,
             [
-                KernelId::AffineGatherQmmW4a8,
-                KernelId::AffineGatherQmmW4a8,
-                KernelId::AffineGatherW4a8ActQuant,
+                KernelId::PackedGatherQmmW4a8,
+                KernelId::PackedGatherQmmW4a8,
+                KernelId::PackedGatherW4a8ActQuant,
             ],
             "gate GEMM, up GEMM, the fused act+quant"
         );
@@ -14644,14 +14640,14 @@ mod tests {
             rows: MoeRows::Scratch(MoeRegion::ExpertGate),
             layer: LayerId(0),
             proj: ExpertProj::Down,
-            group_size: AffineGroupSize::new(64).unwrap(),
+            group_size: PackedGroupSize::new(64).unwrap(),
             width: ExpertWidth::OpUniform(four),
         };
         let commands = lower(MoeStep::DownCombine(down, Slot(2), CombineEnds::default()));
         let kernels: Vec<KernelId> = commands.iter().map(|c| c.lowered().kernel).collect();
         assert_eq!(
             kernels,
-            [KernelId::AffineGatherQmmW4a8, KernelId::MoeWeightedSum],
+            [KernelId::PackedGatherQmmW4a8, KernelId::MoeWeightedSum],
             "the down GEMM reads the act's scratch — no quant of its own"
         );
 
@@ -14662,7 +14658,7 @@ mod tests {
         assert_eq!(relu2.len(), 1, "one fused command, no elementwise act");
         assert_eq!(
             relu2[0].lowered().kernel,
-            KernelId::AffineGatherW4a8ActQuant
+            KernelId::PackedGatherW4a8ActQuant
         );
         assert_eq!(
             relu2[0].lowered().function,
@@ -14687,10 +14683,10 @@ mod tests {
 
     #[test]
     fn the_router_reads_token_rows_in_every_grouping() {
-        use crate::tape::ids::{AffineBits, AffineGroupSize};
+        use crate::tape::ids::{PackedBits, PackedGroupSize};
         use crate::tape::step::{ExpertMatmul, ExpertWidth, MoeRows, MoeStep};
         use scratchy_subtile::subtile_ir::ExpertProj;
-        let four = AffineBits::new(4).unwrap();
+        let four = PackedBits::new(4).unwrap();
         let block = qwen_moe_block(128);
         let tokens = MoeRows::Tokens(Slot(1));
         let p = tp();
@@ -14706,7 +14702,7 @@ mod tests {
                 layer_offset: 0,
                 is_nax: false,
                 f16_compute: false,
-                codes: super::super::kernel_constants::AffineCodesTarget::of(None),
+                codes: super::super::kernel_constants::CodesLayoutTarget::of(None),
             };
             let lower = |step| {
                 lower_moe_step(&p, &block, step, row(), at, &mut 0).expect("a MoE step lowers")
@@ -14724,7 +14720,7 @@ mod tests {
                 rows: tokens,
                 layer: LayerId(0),
                 proj: ExpertProj::Gate,
-                group_size: AffineGroupSize::new(64).unwrap(),
+                group_size: PackedGroupSize::new(64).unwrap(),
                 width: ExpertWidth::OpUniform(four),
             };
             let (grouping, copy) = sorted_rows(bucket_m);
@@ -14746,7 +14742,7 @@ mod tests {
     /// Nemotron-3-Super's LatentMoE block: an ungated relu² bank of 512 experts at top 22 over a
     /// 1024-wide latent, its router reading the 4096-wide block input, `fc1` 4-bit, `fc2` 2-bit.
     fn latent_relu2_block() -> crate::tape::step::MoeBlock {
-        use crate::tape::ids::{AffineBits, HiddenSize, IntermediateSize, NumExperts, TopK};
+        use crate::tape::ids::{HiddenSize, IntermediateSize, NumExperts, PackedBits, TopK};
         use crate::tape::step::{ExpertQuant, ExpertWidths, RouterInput};
         use scratchy_subtile::subtile_ir::{ExpertBundle, RouterBundle};
         MoeBlock {
@@ -14762,8 +14758,8 @@ mod tests {
                 codes: crate::tape::codes::affine_at(4, 64),
                 widths: ExpertWidths {
                     gate: None,
-                    up: AffineBits::new(4).unwrap(),
-                    down: AffineBits::new(2).unwrap(),
+                    up: PackedBits::new(4).unwrap(),
+                    down: PackedBits::new(2).unwrap(),
                 },
             },
         }
@@ -14775,7 +14771,7 @@ mod tests {
     /// latent the experts read.
     #[test]
     fn an_ungated_bank_runs_its_one_projection_then_relu2() {
-        use crate::tape::ids::{AffineBits, AffineGroupSize};
+        use crate::tape::ids::{PackedBits, PackedGroupSize};
         use crate::tape::step::{ExpertMatmul, ExpertWidth, MoeRows, MoeStep, UngatedAct};
         use scratchy_subtile::subtile_ir::ExpertProj;
         let (block, p) = (latent_relu2_block(), tp());
@@ -14783,8 +14779,8 @@ mod tests {
             rows: MoeRows::Tokens(Slot(1)),
             layer: LayerId(0),
             proj: ExpertProj::Up,
-            group_size: AffineGroupSize::new(64).unwrap(),
-            width: ExpertWidth::Declared(AffineBits::new(4).unwrap()),
+            group_size: PackedGroupSize::new(64).unwrap(),
+            width: ExpertWidth::Declared(PackedBits::new(4).unwrap()),
         };
         let lower = |step, bucket_m| {
             let at = MoeBake {
@@ -14793,7 +14789,7 @@ mod tests {
                 layer_offset: 0,
                 is_nax: false,
                 f16_compute: false,
-                codes: super::super::kernel_constants::AffineCodesTarget::of(None),
+                codes: super::super::kernel_constants::CodesLayoutTarget::of(None),
             };
             lower_moe_step(&p, &block, step, row(), at, &mut 0).expect("a MoE step lowers")
         };
@@ -14821,7 +14817,7 @@ mod tests {
         let kernels: Vec<KernelId> = grouped.iter().map(|c| c.lowered().kernel).collect();
         assert_eq!(
             kernels,
-            [KernelId::AffineGatherQmmT, KernelId::VisionGelu],
+            [KernelId::PackedGatherQmmT, KernelId::VisionGelu],
             "the grouped GEMM, then relu2"
         );
         let relu2 = &grouped[1];
@@ -14872,7 +14868,7 @@ mod tests {
                 layer_offset: 0,
                 is_nax: false,
                 f16_compute: false,
-                codes: super::super::kernel_constants::AffineCodesTarget::of(None),
+                codes: super::super::kernel_constants::CodesLayoutTarget::of(None),
             };
             let router = lower_moe_step(&p, &block, step, row(), at, &mut 0).expect("lowers");
             let [c] = router.as_slice() else {

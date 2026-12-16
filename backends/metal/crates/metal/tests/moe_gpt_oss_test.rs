@@ -18,7 +18,7 @@ use scratchy_target_metal::device::detect_device;
 use scratchy_target_metal::tape::constants::{ConstSlot, ConstantValue};
 use scratchy_target_metal::tape::ids::{KDimI32, NDimI32, NumExperts, TopK};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineGatherQmvConstants, AffineQmvConstants, GatherRows, MoeRouteConstants,
+    CodesLayout, GatherRows, MoeRouteConstants, PackedGatherQmvConstants, PackedQmvConstants,
     RoutedConstants,
 };
 use scratchy_target_metal::tape::step::{LayerId, RoutePost, RoutePre, RouteProgram};
@@ -141,11 +141,11 @@ impl Experts {
     }
 
     fn constants(&self, rows: GatherRows) -> Vec<ConstantValue> {
-        AffineGatherQmvConstants {
-            qmv: AffineQmvConstants {
+        PackedGatherQmvConstants {
+            qmv: PackedQmvConstants {
                 k: KDimI32(self.k_in as i32),
                 n: NDimI32(self.n_out as i32),
-                codes: AffineCodes::AsWritten,
+                codes: CodesLayout::AsWritten,
             },
             rows,
         }

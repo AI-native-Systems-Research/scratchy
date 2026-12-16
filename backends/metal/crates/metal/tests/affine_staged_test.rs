@@ -16,7 +16,7 @@ use scratchy_target_metal::mtl4_dispatch::Mtl4DispatchBatch;
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
-use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize};
+use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
 use scratchy_target_metal::targets::is_nax_capable;
 
 type Device = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn MTLDevice>>;
@@ -426,7 +426,7 @@ fn staged_tiles_on_a_chip_emulated_by_width() {
     };
     use scratchy_target_metal::tape::ids::{KDimI32, MDimI32, NDimI32};
     use scratchy_target_metal::tape::kernel_constants::{
-        AffineCodes, AffineQmmTConstants, AffineQmvWideConstants,
+        CodesLayout, PackedQmmTConstants, PackedQmvWideConstants,
     };
     use scratchy_target_metal::tape::quantized::{
         pick_qmv_kernel_wide, qmv_dispatch_shape, qmv_kernel_static_name,
@@ -445,17 +445,17 @@ fn staged_tiles_on_a_chip_emulated_by_width() {
         .get() as usize;
     let width = EMULATED / cores;
     let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("pipeline cache");
-    let codes = AffineCodes::of(Some(&di.profile), 4);
+    let codes = CodesLayout::of(Some(&di.profile), 4);
     let wide = |n: usize, k: usize, bucket: u32| {
         let kernel = pick_qmv_kernel_wide(n as u32, k as u32, 4, bucket, true);
         let name = qmv_kernel_static_name(
             kernel,
             DequantDtype::Bf16,
             ScaleDtype::Bf16,
-            AffineBits::new(4).unwrap(),
-            AffineGroupSize::new(GROUP as u32).unwrap(),
+            PackedBits::new(4).unwrap(),
+            PackedGroupSize::new(GROUP as u32).unwrap(),
         );
-        let constants: Vec<ConstantValue> = AffineQmvWideConstants {
+        let constants: Vec<ConstantValue> = PackedQmvWideConstants {
             k: KDimI32(k as i32),
             n: NDimI32(n as i32),
             m: MDimI32(bucket as i32),
@@ -471,7 +471,7 @@ fn staged_tiles_on_a_chip_emulated_by_width() {
         let tile = SmallMTile::for_bucket(bucket).expect("a small-M bucket");
         let name =
             small_m_kernel_static_name(DequantDtype::Bf16, ScaleDtype::Bf16, GROUP as u32, tile);
-        let constants: Vec<ConstantValue> = AffineQmmTConstants {
+        let constants: Vec<ConstantValue> = PackedQmmTConstants {
             k: KDimI32(k as i32),
             n: NDimI32(n as i32),
             m: MDimI32(bucket as i32),
@@ -1020,7 +1020,7 @@ fn register_tile_on_a_chip_emulated_by_width() {
     };
     use scratchy_target_metal::tape::ids::{KDimI32, MDimI32, NDimI32};
     use scratchy_target_metal::tape::kernel_constants::{
-        AffineCodes, AffineQmmTConstants, AffineQmvWideConstants,
+        CodesLayout, PackedQmmTConstants, PackedQmvWideConstants,
     };
     use scratchy_target_metal::tape::quantized::{
         pick_qmv_kernel_wide, qmv_dispatch_shape, qmv_kernel_static_name,
@@ -1039,7 +1039,7 @@ fn register_tile_on_a_chip_emulated_by_width() {
         .get() as usize;
     let width = EMULATED / cores;
     let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("pipeline cache");
-    let codes = AffineCodes::of(Some(&di.profile), 4);
+    let codes = CodesLayout::of(Some(&di.profile), 4);
     let bucket = 8u32;
     println!(
         "µs a dispatch, min/median/max of {ROUNDS} rounds, bucket {bucket}, a {EMULATED}-core chip emulated by \
@@ -1079,11 +1079,11 @@ fn register_tile_on_a_chip_emulated_by_width() {
             kernel,
             DequantDtype::Bf16,
             ScaleDtype::Bf16,
-            AffineBits::new(4).unwrap(),
-            AffineGroupSize::new(GROUP as u32).unwrap(),
+            PackedBits::new(4).unwrap(),
+            PackedGroupSize::new(GROUP as u32).unwrap(),
         );
         let mn = (KDimI32(k as i32), NDimI32(n as i32), MDimI32(bucket as i32));
-        let wide_constants: Vec<ConstantValue> = AffineQmvWideConstants {
+        let wide_constants: Vec<ConstantValue> = PackedQmvWideConstants {
             k: mn.0,
             n: mn.1,
             m: mn.2,
@@ -1099,7 +1099,7 @@ fn register_tile_on_a_chip_emulated_by_width() {
         let tile = SmallMTile::for_bucket(bucket).expect("a small-M bucket");
         let twin_name =
             small_m_kernel_static_name(DequantDtype::Bf16, ScaleDtype::Bf16, GROUP as u32, tile);
-        let twin_constants: Vec<ConstantValue> = AffineQmmTConstants {
+        let twin_constants: Vec<ConstantValue> = PackedQmmTConstants {
             k: mn.0,
             n: mn.1,
             m: mn.2,

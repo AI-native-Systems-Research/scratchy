@@ -97,6 +97,17 @@ allocator's codes binding, `static_tape`'s slots and the tape's `GemmRow`/`HeadW
 `SampledMatmul` `Affine` variants (which carry the matched `Codes`) are named by what each
 family reads (packed codes, a gather, a matmul). Symbol strings stay the kernels' own.
 
+Done. A family that reads packed codes is `Packed*`: the 21 `KernelId` families (the gather ones
+run MXFP4 banks as well), the steps (`PackedQmm`, `PackedGatedQmv`, `PackedEmbed`,
+`PackedMatmul`), the nine function-constant structs, `PackedBits`/`PackedGroupSize`, and
+`static_tape`'s slots and their bounds (`PackedSlot`, `packed_codes_agree`, `packed_dims_agree`).
+`GemmRow`, `HeadWeight` and `SampledMatmul` hold `Packed`. How codes sit in memory
+(`AsWritten`/`Offset8`/`Planes`) is `CodesLayout` (`CodesLayoutTarget`), and the allocator
+binds it by `bind_codes` (`CodesBindError`). Kept: `CodesFormat::Affine` (the `codes!` row
+whose dequant carries an offset), the kernels' symbols and the shader's own constant names
+(`AFFINE_CODES_PLANES`, `affine_codes.h`), and the CPU references and tests named after a
+symbol.
+
 **4f. Spyre's names.** The `matmul_fp8` emitters and their rows are renamed by facts (e4m3
 codes, a per-row scale). Spyre CI gates this slice.
 

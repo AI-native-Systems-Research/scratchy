@@ -640,7 +640,7 @@ impl From<AttentionPrefillPagedConstants> for Vec<ConstantValue> {
 // ── MLX-affine code storage ──────────────────────────────────────
 
 /// How the MLX-affine packed codes a command reads are stored. On a
-/// [`GenClass::stores_affine_b4_offset8`](crate::tape::lowered::GenClass::stores_affine_b4_offset8)
+/// [`GenClass::stores_b4_codes_offset8`](crate::tape::lowered::GenClass::stores_b4_codes_offset8)
 /// target every 4-bit weight's codes are stored XOR 0x88; every kernel
 /// that reads them carries this, and on `Offset8` gets `AFFINE_CODES_OFFSET8`
 /// (slot 5) to XOR them back. `Planes` is offset-8 codes regrouped a 64-input chunk at a
@@ -648,51 +648,51 @@ impl From<AttentionPrefillPagedConstants> for Vec<ConstantValue> {
 /// reads under `AFFINE_CODES_PLANES` (slot 24) as well; `k` is the rows' input count, which
 /// the store needs to regroup them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AffineCodes {
+pub enum CodesLayout {
     AsWritten,
     Offset8,
     Planes { k: u32 },
 }
 
-/// The bytes of a 64-input chunk of one 4-bit row: the unit [`AffineCodes::Planes`] regroups.
+/// The bytes of a 64-input chunk of one 4-bit row: the unit [`CodesLayout::Planes`] regroups.
 pub const AFFINE_PLANE_ROW_BYTES: usize = 32;
 
 /// `AFFINE_CODES_PLANES`' constant slot (`affine_codes.h`).
 pub const AFFINE_CODES_PLANES_SLOT: ConstSlot = ConstSlot(24);
 
-impl AffineCodes {
+impl CodesLayout {
     pub fn of(profile: Option<&crate::targets::MetalTargetProfile>, bits: u32) -> Self {
-        AffineCodesTarget::of(profile).for_bits(bits)
+        CodesLayoutTarget::of(profile).for_bits(bits)
     }
 
     /// Slot 5, set on `Offset8` and `Planes`, so every other pipeline keeps its key.
     pub fn constant(self) -> Option<ConstantValue> {
         match self {
-            AffineCodes::Offset8 | AffineCodes::Planes { .. } => {
+            CodesLayout::Offset8 | CodesLayout::Planes { .. } => {
                 Some(ConstantValue::boolean(ConstSlot(5), true))
             }
-            AffineCodes::AsWritten => None,
+            CodesLayout::AsWritten => None,
         }
     }
 
     /// Every constant a kernel reading codes stored this way takes: slot 5 on offset-8 storage,
     /// and slot 24 besides on planes.
     pub fn constants(self) -> impl Iterator<Item = ConstantValue> {
-        let planes = matches!(self, AffineCodes::Planes { .. })
+        let planes = matches!(self, CodesLayout::Planes { .. })
             .then(|| ConstantValue::boolean(AFFINE_CODES_PLANES_SLOT, true));
         self.constant().into_iter().chain(planes)
     }
 
     /// Signed (q - 8) codes: offset-8, as planes or not — what the matrix-unit kernels read.
     pub fn signed(self) -> bool {
-        matches!(self, AffineCodes::Offset8 | AffineCodes::Planes { .. })
+        matches!(self, CodesLayout::Offset8 | CodesLayout::Planes { .. })
     }
 
     /// The same codes regrouped into planes, for rows of `k` inputs: offset-8 storage only
     /// (the planes kernels read signed codes), whole 64-input chunks only.
     pub fn planes(self, k: u32) -> Self {
         match self {
-            AffineCodes::Offset8 if k.is_multiple_of(64) => AffineCodes::Planes { k },
+            CodesLayout::Offset8 if k.is_multiple_of(64) => CodesLayout::Planes { k },
             codes => codes,
         }
     }
@@ -703,49 +703,49 @@ impl AffineCodes {
     pub fn of_constants(constants: &[ConstantValue]) -> Self {
         let has = |c: ConstantValue| constants.contains(&c);
         let planes = ConstantValue::boolean(AFFINE_CODES_PLANES_SLOT, true);
-        match AffineCodes::Offset8.constant() {
+        match CodesLayout::Offset8.constant() {
             Some(c) if has(c) && has(planes) => {
                 let k = (constants.iter()).find(|v| v.index == 0).map(|v| v.bits);
-                AffineCodes::Planes {
+                CodesLayout::Planes {
                     k: k.expect("a planes reader names its input count at slot 0"),
                 }
             }
-            Some(c) if has(c) => AffineCodes::Offset8,
-            _ => AffineCodes::AsWritten,
+            Some(c) if has(c) => CodesLayout::Offset8,
+            _ => CodesLayout::AsWritten,
         }
     }
 }
 
-/// A target's code storage, before a weight's width picks its [`AffineCodes`]
+/// A target's code storage, before a weight's width picks its [`CodesLayout`]
 /// (only 4-bit codes are ever stored offset-8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AffineCodesTarget {
+pub struct CodesLayoutTarget {
     offset8_b4: bool,
 }
 
-impl AffineCodesTarget {
+impl CodesLayoutTarget {
     pub fn of(profile: Option<&crate::targets::MetalTargetProfile>) -> Self {
         Self {
             offset8_b4: profile.is_some_and(|t| {
-                crate::tape::lowered::GenClass::of(t.generation).stores_affine_b4_offset8()
+                crate::tape::lowered::GenClass::of(t.generation).stores_b4_codes_offset8()
             }),
         }
     }
 
-    pub fn for_bits(self, bits: u32) -> AffineCodes {
+    pub fn for_bits(self, bits: u32) -> CodesLayout {
         if self.offset8_b4 && bits == 4 {
-            AffineCodes::Offset8
+            CodesLayout::Offset8
         } else {
-            AffineCodes::AsWritten
+            CodesLayout::AsWritten
         }
     }
 
     /// [`Self::for_bits`] for codes of family `format`: as written unless its kernels read them
     /// rewritten ([`crate::tape::codes::CodesFormat::rewritable`]).
-    pub fn for_codes(self, format: crate::tape::codes::CodesFormat, bits: u32) -> AffineCodes {
+    pub fn for_codes(self, format: crate::tape::codes::CodesFormat, bits: u32) -> CodesLayout {
         match format.rewritable() {
             true => self.for_bits(bits),
-            false => AffineCodes::AsWritten,
+            false => CodesLayout::AsWritten,
         }
     }
 }
@@ -754,7 +754,7 @@ impl AffineCodesTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum W4a8Weights {
     /// As `int4b_format` operands, straight from memory: MLX-affine 4-bit codes stored offset-8
-    /// ([`AffineCodes::Offset8`]), in groups of a [`super::ids::NaxGroupSize`]
+    /// ([`CodesLayout::Offset8`]), in groups of a [`super::ids::NaxGroupSize`]
     /// (`affine_gather_qmm_w4a8`).
     Int4Offset8,
     /// Decoded a chunk at a time into a simdgroup's own threadgroup tile of int8s (MXFP4's E2M1
@@ -811,44 +811,44 @@ pub const AFFINE_K: ConstSlot = ConstSlot(0);
 /// Where every MLX-affine matmul kernel takes its weight's N.
 pub const AFFINE_N: ConstSlot = ConstSlot(1);
 
-/// The kernels an MLX-affine matmul (`AffineMatmul`) lowers to that read its weight: each takes
+/// The kernels an MLX-affine matmul (`PackedMatmul`) lowers to that read its weight: each takes
 /// the weight's K and N at [`AFFINE_K`] and [`AFFINE_N`], signed.
 pub const AFFINE_MATMUL_KERNELS: &[KernelId] = &[
-    KernelId::AffineQmvQuad,
-    KernelId::AffineQmvFast,
-    KernelId::AffineQmv,
-    KernelId::AffineQmvTiny,
-    KernelId::AffineQmvWide,
-    KernelId::AffineQmmT,
-    KernelId::AffineQmmTNax,
-    KernelId::AffineQmmTSplitK,
-    KernelId::AffineQmmW4a8,
-    KernelId::AffineQmmW8a8,
+    KernelId::PackedQmvQuad,
+    KernelId::PackedQmvFast,
+    KernelId::PackedQmv,
+    KernelId::PackedQmvTiny,
+    KernelId::PackedQmvWide,
+    KernelId::PackedQmmT,
+    KernelId::PackedQmmTNax,
+    KernelId::PackedQmmTSplitK,
+    KernelId::PackedQmmW4a8,
+    KernelId::PackedQmmW8a8,
 ];
 
 /// Of [`AFFINE_MATMUL_KERNELS`], those instantiated for int4 codes alone.
-pub const INT4_MATMUL_KERNELS: &[KernelId] = &[KernelId::AffineQmmTSplitK, KernelId::AffineQmmW4a8];
+pub const INT4_MATMUL_KERNELS: &[KernelId] = &[KernelId::PackedQmmTSplitK, KernelId::PackedQmmW4a8];
 
 /// Of [`AFFINE_MATMUL_KERNELS`], those on the matrix unit (`quantized_qmm_nax`), instantiated for
 /// its groups alone.
 pub const NAX_MATMUL_KERNELS: &[KernelId] = &[
-    KernelId::AffineQmmTNax,
-    KernelId::AffineQmmW4a8,
-    KernelId::AffineQmmW8a8,
+    KernelId::PackedQmmTNax,
+    KernelId::PackedQmmW4a8,
+    KernelId::PackedQmmW8a8,
 ];
 
 // ── MLX-affine QMV (decode matvec) ────────────────────────────────
 
-/// `KernelId::AffineQmvQuad` / `AffineQmvFast` / `AffineQmv`
+/// `KernelId::PackedQmvQuad` / `PackedQmvFast` / `PackedQmv`
 /// (`quantized_qmv` library; constants declared as signed `int`).
-pub struct AffineQmvConstants {
+pub struct PackedQmvConstants {
     pub k: KDimI32,
     pub n: NDimI32,
-    pub codes: AffineCodes,
+    pub codes: CodesLayout,
 }
 
-impl From<AffineQmvConstants> for Vec<ConstantValue> {
-    fn from(c: AffineQmvConstants) -> Self {
+impl From<PackedQmvConstants> for Vec<ConstantValue> {
+    fn from(c: PackedQmvConstants) -> Self {
         let mut v = vec![
             ConstantValue::int(AFFINE_K, c.k.get()),
             ConstantValue::int(AFFINE_N, c.n.get()),
@@ -946,11 +946,11 @@ impl From<NormedGemvConstants> for Vec<ConstantValue> {
     }
 }
 
-/// `KernelId::AffineGatherQmvFast` / `AffineGatherQmv` (`affine_gather_qmv[_fast]_*`): the
-/// expert matvec's [`AffineQmvConstants`] and which rows it reads (slot 2: the output rows one
+/// `KernelId::PackedGatherQmvFast` / `PackedGatherQmv` (`affine_gather_qmv[_fast]_*`): the
+/// expert matvec's [`PackedQmvConstants`] and which rows it reads (slot 2: the output rows one
 /// input row feeds).
-pub struct AffineGatherQmvConstants {
-    pub qmv: AffineQmvConstants,
+pub struct PackedGatherQmvConstants {
+    pub qmv: PackedQmvConstants,
     pub rows: GatherRows,
 }
 
@@ -963,8 +963,8 @@ pub enum GatherRows {
     Pairs,
 }
 
-impl From<AffineGatherQmvConstants> for Vec<ConstantValue> {
-    fn from(c: AffineGatherQmvConstants) -> Self {
+impl From<PackedGatherQmvConstants> for Vec<ConstantValue> {
+    fn from(c: PackedGatherQmvConstants) -> Self {
         let per_row = match c.rows {
             GatherRows::Tokens(k) => k.get(),
             GatherRows::Pairs => 1,
@@ -976,20 +976,20 @@ impl From<AffineGatherQmvConstants> for Vec<ConstantValue> {
 }
 
 /// `KernelId::MoeGateUpAct` (`affine_gather_qmv_gated[_fast]_*`, `Q` =
-/// [`GatedGatherQmvConstants`]) and `KernelId::AffineQmvGated` (`affine_qmv_gated[_fast]_*`,
-/// `Q` = [`AffineQmvConstants`]): the gate projection's matvec constants (the up's are the same)
+/// [`GatedGatherQmvConstants`]) and `KernelId::PackedQmvGated` (`affine_qmv_gated[_fast]_*`,
+/// `Q` = [`PackedQmvConstants`]): the gate projection's matvec constants (the up's are the same)
 /// and the activation (slot 3: 0 SiLU, 1 GELU, 2 SwiGLU-OAI, 3 an ungated expert's relu² of its
 /// one projection — the gather form only, binding no up). The gather form additionally takes
 /// the gpt-oss gate/up LINEAR biases: the lowering binds them at the kernel's buffer 14 and sets
 /// slot 4 (`GATED_LINEAR_BIAS`), which this struct deliberately does NOT own — it is a MoE-bundle
 /// fact, not a matvec one, and only the gathered command ever carries it.
-pub struct AffineGatedQmvConstants<Q> {
+pub struct PackedGatedQmvConstants<Q> {
     pub qmv: Q,
     pub act: scratchy_subtile::subtile_ir::ExpertBody,
 }
 
-impl<Q: Into<Vec<ConstantValue>>> From<AffineGatedQmvConstants<Q>> for Vec<ConstantValue> {
-    fn from(c: AffineGatedQmvConstants<Q>) -> Self {
+impl<Q: Into<Vec<ConstantValue>>> From<PackedGatedQmvConstants<Q>> for Vec<ConstantValue> {
+    fn from(c: PackedGatedQmvConstants<Q>) -> Self {
         use crate::tape::step::{GatedAct, UngatedAct};
         use scratchy_subtile::subtile_ir::ExpertBody;
         let act = match c.act {
@@ -1008,10 +1008,10 @@ impl<Q: Into<Vec<ConstantValue>>> From<AffineGatedQmvConstants<Q>> for Vec<Const
     }
 }
 
-/// The gated MoE gather's matvec constants: the gather's ([`AffineGatherQmvConstants`]) and where
+/// The gated MoE gather's matvec constants: the gather's ([`PackedGatherQmvConstants`]) and where
 /// its pairs that share an expert run (slot 21).
 pub struct GatedGatherQmvConstants {
-    pub gather: AffineGatherQmvConstants,
+    pub gather: PackedGatherQmvConstants,
     pub shared: SharedExperts,
 }
 
@@ -1060,11 +1060,11 @@ impl SharedExperts {
 }
 
 /// `KernelId::MoeDownCombine` (`affine_gather_qmv_combine[_fast]_*`): the down projection's
-/// [`AffineQmvConstants`] and the experts each token chose (slot 2), whose rows it combines. The
+/// [`PackedQmvConstants`] and the experts each token chose (slot 2), whose rows it combines. The
 /// gpt-oss down LINEAR biases ride the same rule as the gated kernel's: the lowering binds them
 /// at buffer 10 and sets slot 6 (`COMBINE_LINEAR_BIAS`), outside this struct.
-pub struct AffineCombineQmvConstants {
-    pub qmv: AffineQmvConstants,
+pub struct PackedCombineQmvConstants {
+    pub qmv: PackedQmvConstants,
     pub top_k: TopK,
     /// What it computes as it stores each row: slot 18 a shared expert's gated rows, slot 19 the
     /// residual add (`COMBINE_GATE_SCALE` / `COMBINE_RESIDUAL`). Unset when it stores the sum alone.
@@ -1075,8 +1075,8 @@ pub struct AffineCombineQmvConstants {
     pub sorted_rows: bool,
 }
 
-impl From<AffineCombineQmvConstants> for Vec<ConstantValue> {
-    fn from(c: AffineCombineQmvConstants) -> Self {
+impl From<PackedCombineQmvConstants> for Vec<ConstantValue> {
+    fn from(c: PackedCombineQmvConstants) -> Self {
         let mut v: Vec<ConstantValue> = c.qmv.into();
         v.push(ConstantValue::int(ConstSlot(2), c.top_k.get() as i32));
         v.extend(
@@ -1095,18 +1095,18 @@ impl From<AffineCombineQmvConstants> for Vec<ConstantValue> {
     }
 }
 
-/// `KernelId::AffineQmvWide` — the small-M band matvec. Same K/N
+/// `KernelId::PackedQmvWide` — the small-M band matvec. Same K/N
 /// slots as the other qmv kernels plus the bucket's M at slot 7
 /// (`QMV_WIDE_M`), baked like K/N.
-pub struct AffineQmvWideConstants {
+pub struct PackedQmvWideConstants {
     pub k: KDimI32,
     pub n: NDimI32,
     pub m: MDimI32,
-    pub codes: AffineCodes,
+    pub codes: CodesLayout,
 }
 
-impl From<AffineQmvWideConstants> for Vec<ConstantValue> {
-    fn from(c: AffineQmvWideConstants) -> Self {
+impl From<PackedQmvWideConstants> for Vec<ConstantValue> {
+    fn from(c: PackedQmvWideConstants) -> Self {
         let mut v = vec![
             ConstantValue::int(AFFINE_K, c.k.get()),
             ConstantValue::int(AFFINE_N, c.n.get()),
@@ -1264,18 +1264,18 @@ impl From<RoutedConstants> for Vec<ConstantValue> {
 
 // ── MLX-affine QMM_T (prefill matmul) ─────────────────────────────
 
-/// `KernelId::AffineQmmT` / `AffineQmmTNax`
+/// `KernelId::PackedQmmT` / `PackedQmmTNax`
 /// (`quantized_qmm.metal` / `quantized_qmm_nax.metal`; constants
 /// declared as signed `int`).
-pub struct AffineQmmTConstants {
+pub struct PackedQmmTConstants {
     pub k: KDimI32,
     pub n: NDimI32,
     pub m: MDimI32,
-    pub codes: AffineCodes,
+    pub codes: CodesLayout,
 }
 
-impl From<AffineQmmTConstants> for Vec<ConstantValue> {
-    fn from(c: AffineQmmTConstants) -> Self {
+impl From<PackedQmmTConstants> for Vec<ConstantValue> {
+    fn from(c: PackedQmmTConstants) -> Self {
         let mut v = vec![
             ConstantValue::int(AFFINE_K, c.k.get()),
             ConstantValue::int(AFFINE_N, c.n.get()),
@@ -1290,16 +1290,16 @@ impl From<AffineQmmTConstants> for Vec<ConstantValue> {
 /// (`quantized_qmm.metal`'s QMM_HEADS mode), each
 /// head's `k`-lane part of a `heads * in_stride`-wide input row times its `n`-row weight block
 /// (slots 6 and 8 beside the matmul's; the matrix unit's `affine_qmm_t_nax` takes them alike).
-pub struct AffineHeadQmmTConstants {
-    pub qmm: AffineQmmTConstants,
+pub struct PackedHeadQmmTConstants {
+    pub qmm: PackedQmmTConstants,
     pub heads: NumQHeads,
     pub in_stride: crate::tape::ids::RowStride,
     /// Slot 7: a head's output lanes, where wider than its `n` (unset: `n`).
     pub out_stride: Option<crate::tape::ids::RowStride>,
 }
 
-impl From<AffineHeadQmmTConstants> for Vec<ConstantValue> {
-    fn from(c: AffineHeadQmmTConstants) -> Self {
+impl From<PackedHeadQmmTConstants> for Vec<ConstantValue> {
+    fn from(c: PackedHeadQmmTConstants) -> Self {
         let mut v: Vec<ConstantValue> = c.qmm.into();
         v.push(ConstantValue::int(ConstSlot(6), c.heads.get() as i32));
         if let Some(out) = c.out_stride {
@@ -1312,20 +1312,20 @@ impl From<AffineHeadQmmTConstants> for Vec<ConstantValue> {
 
 // ── MLX-affine QMM_T SplitK ───────────────────────────────────────
 
-/// `KernelId::AffineQmmTSplitK`. The `k_partition_size` slot was the
+/// `KernelId::PackedQmmTSplitK`. The `k_partition_size` slot was the
 /// historical mistake — omitting it leaves the partition stride
 /// undefined and every layer's prefill output is garbage. Exhaustive
 /// struct so it can't be omitted.
-pub struct AffineQmmTSplitKConstants {
+pub struct PackedQmmTSplitKConstants {
     pub k: KDimI32,
     pub n: NDimI32,
     pub m: MDimI32,
     pub k_partition_size: KPartitionSizeI32,
-    pub codes: AffineCodes,
+    pub codes: CodesLayout,
 }
 
-impl From<AffineQmmTSplitKConstants> for Vec<ConstantValue> {
-    fn from(c: AffineQmmTSplitKConstants) -> Self {
+impl From<PackedQmmTSplitKConstants> for Vec<ConstantValue> {
+    fn from(c: PackedQmmTSplitKConstants) -> Self {
         let mut v = vec![
             ConstantValue::int(AFFINE_K, c.k.get()),
             ConstantValue::int(AFFINE_N, c.n.get()),
@@ -1404,8 +1404,8 @@ pub struct HeadMatmulConstants {
     pub simdgroups: crate::tape::ids::SimdgroupCount,
     pub rows_per_simdgroup: crate::tape::ids::RowsPerSimdgroup,
     pub affine: Option<(
-        crate::tape::ids::AffineGroupSize,
-        crate::tape::ids::AffineBits,
+        crate::tape::ids::PackedGroupSize,
+        crate::tape::ids::PackedBits,
     )>,
 }
 
@@ -1792,17 +1792,17 @@ impl From<GateScaleConstants> for Vec<ConstantValue> {
     }
 }
 
-// ── AffineEmbed (MLX-affine int4 embedding lookup) ────────────────
+// ── PackedEmbed (MLX-affine int4 embedding lookup) ────────────────
 
-/// `KernelId::AffineEmbed`
+/// `KernelId::PackedEmbed`
 /// (`quantized_dequantize.metal::affine_embed_<dtype>_gs_<gs>_b_4`).
-pub struct AffineEmbedConstants {
+pub struct PackedEmbedConstants {
     pub hidden_size: HiddenSize,
-    pub codes: AffineCodes,
+    pub codes: CodesLayout,
 }
 
-impl From<AffineEmbedConstants> for Vec<ConstantValue> {
-    fn from(c: AffineEmbedConstants) -> Self {
+impl From<PackedEmbedConstants> for Vec<ConstantValue> {
+    fn from(c: PackedEmbedConstants) -> Self {
         let mut v = vec![ConstantValue::uint(ConstSlot(0), c.hidden_size.get())];
         v.extend(c.codes.constants());
         v

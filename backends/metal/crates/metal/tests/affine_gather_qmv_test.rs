@@ -19,16 +19,16 @@ use scratchy_target_metal::device::detect_device;
 use scratchy_target_metal::quantized::{DequantDtype, ScaleDtype};
 use scratchy_target_metal::tape::ids::{KDimI32, NDimI32, TopK};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineGatherQmvConstants, AffineQmvConstants, GatherRows,
+    CodesLayout, GatherRows, PackedGatherQmvConstants, PackedQmvConstants,
 };
 
 /// The gather matvec's baked constants: K / N, codes as written, `top_k` output rows per x row.
-fn gather_constants(k: u32, n_out: u32, top_k: u32) -> AffineGatherQmvConstants {
-    AffineGatherQmvConstants {
-        qmv: AffineQmvConstants {
+fn gather_constants(k: u32, n_out: u32, top_k: u32) -> PackedGatherQmvConstants {
+    PackedGatherQmvConstants {
+        qmv: PackedQmvConstants {
             k: KDimI32(k as i32),
             n: NDimI32(n_out as i32),
-            codes: AffineCodes::AsWritten,
+            codes: CodesLayout::AsWritten,
         },
         rows: GatherRows::Tokens(TopK(top_k)),
     }
@@ -70,7 +70,7 @@ fn read_bf16(
 /// the production MTL4 path. Replicates the bindings of
 /// `MetalAffineGatherQmv::execute` (buffer 0=packed_w, 1=scales,
 /// 2=biases, 3=x, 4=rhs_indices, 5=y; `top_k` baked with K / N,
-/// `AffineGatherQmvConstants`) and the same Fast-vs-Generic
+/// `PackedGatherQmvConstants`) and the same Fast-vs-Generic
 /// heuristic + `(1, n_out/8, num_tokens*top_k)` grid. `bits` is fixed at
 /// 4 (only width the kernel wires). Returns `false` if the host has no
 /// MTL4 queue (caller should skip).
@@ -1521,7 +1521,7 @@ fn routed_gated_b3_case(num_experts: usize, k: usize, n_out: usize, top_k: usize
     let logits_buf = buf_from_bytes(&mdev.device, bytes_of(&logits));
     let bias_buf = buf_from_bytes(&mdev.device, bytes_f32(&bias));
 
-    // Constants: AffineGatherQmvConstants (K, N, rows) + gated act (3) +
+    // Constants: PackedGatherQmvConstants (K, N, rows) + gated act (3) +
     // RoutedConstants (13-17).
     let mut constants: Vec<ConstantValue> =
         gather_constants(k as u32, n_out as u32, top_k as u32).into();

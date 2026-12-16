@@ -64,7 +64,7 @@ SCRATCHY_KERNEL(block_softmax_precise_bfloat16, softmax_single_row<bfloat, float
 // MLX reference: `mx.softmax(router_logits)` → `take_along_axis(probs, topk_inds)`
 // → `weights = weights / weights.sum(axis=-1, keepdims=True)` (when
 // norm_topk_prob is set). The Metal lowering pulls the top-k gathered
-// scores from `topk_scores` and applies this kernel in-place; AffineGatherQmv
+// scores from `topk_scores` and applies this kernel in-place; PackedGatherQmv
 // downstream consumes the renormalized weights.
 //
 // Dispatch: threadgroups (num_tokens, 1, 1), one threadgroup per row,

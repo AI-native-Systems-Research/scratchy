@@ -515,14 +515,14 @@ fn write_qmm_n_instantiations(out_dir: &std::path::Path) {
         rs.push_str(&format!(
             "];\n\n/// `{name}_FORMATS` as the kernels' own types, `(bits, group)`: a format no \
              affine kernel is instantiated for fails the build here.\n\
-             pub const {name}_TYPED: [(crate::tape::ids::AffineBits, \
-             crate::tape::ids::AffineGroupSize); {n}] = [\n",
+             pub const {name}_TYPED: [(crate::tape::ids::PackedBits, \
+             crate::tape::ids::PackedGroupSize); {n}] = [\n",
             n = formats.len()
         ));
         for &(bits, group) in formats {
             rs.push_str(&format!(
-                "    (crate::tape::ids::AffineBits::of({bits}), \
-                 crate::tape::ids::AffineGroupSize::of({group})),\n"
+                "    (crate::tape::ids::PackedBits::of({bits}), \
+                 crate::tape::ids::PackedGroupSize::of({group})),\n"
             ));
         }
         rs.push_str(&format!(

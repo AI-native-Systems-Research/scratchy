@@ -8,8 +8,8 @@
 //! [`lower_subtile_tape_to_metal`]: super::lowering::lower_subtile_tape_to_metal
 
 pub use super::ids::{
-    AffineBits, AffineGroupSize, ArenaSlotIdx, BodyLen, HiddenSize, IntermediateSize, KDim,
-    LayerId, LayerStride, LoopIters, NDim, NumExperts, QmvBatchLimit, RowsDivisor, RowsPerToken,
+    ArenaSlotIdx, BodyLen, HiddenSize, IntermediateSize, KDim, LayerId, LayerStride, LoopIters,
+    NDim, NumExperts, PackedBits, PackedGroupSize, QmvBatchLimit, RowsDivisor, RowsPerToken,
     SourceIx, TopK,
 };
 pub use scratchy_ir::{KvOffset, KvOffsets};
@@ -136,14 +136,14 @@ pub struct ExpertQuant {
 /// roles apart (a mixed-width bank). An ungated bank has no gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertWidths {
-    pub gate: Option<AffineBits>,
-    pub up: AffineBits,
-    pub down: AffineBits,
+    pub gate: Option<PackedBits>,
+    pub up: PackedBits,
+    pub down: PackedBits,
 }
 
 impl ExpertWidths {
     /// The one width every projection the bank has shares, if they do.
-    pub fn uniform(self) -> Option<AffineBits> {
+    pub fn uniform(self) -> Option<PackedBits> {
         (self.gate.is_none_or(|g| g == self.up) && self.up == self.down).then_some(self.up)
     }
 }
@@ -156,12 +156,12 @@ impl ExpertWidths {
 /// Qwen-MoE roll never proves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpertWidth {
-    OpUniform(AffineBits),
-    Declared(AffineBits),
+    OpUniform(PackedBits),
+    Declared(PackedBits),
 }
 
 impl ExpertWidth {
-    pub fn bits(self) -> AffineBits {
+    pub fn bits(self) -> PackedBits {
         match self {
             Self::OpUniform(b) | Self::Declared(b) => b,
         }
@@ -209,7 +209,7 @@ pub enum MetalStep {
     /// `(out, width)`: token embedding into the hidden.
     Embed(Slot, ActivationWidth),
     /// `(out, group_size, bits, width)`: MLX-affine quantized token embedding.
-    AffineEmbed(Slot, AffineGroupSize, AffineBits, ActivationWidth),
+    PackedEmbed(Slot, PackedGroupSize, PackedBits, ActivationWidth),
     /// `(slot)`: projected vision rows spliced into the embedded hidden, in place.
     SpliceMmEmbeds(Slot),
     /// `(in, out, rows_mult, rows_div)`: a view — no kernel runs; later rows see
@@ -241,7 +241,7 @@ pub enum MetalStep {
     /// `(in, out, layer, n, k)`: dense GEMM.
     Gemm(Slot, Slot, LayerId, NDim, KDim),
     /// MLX-affine GEMM.
-    AffineQmm(AffineMatmul),
+    PackedQmm(PackedMatmul),
     /// `(in, out, layer, n)`: row-broadcast projection bias, its linear's `Bias` role.
     MetalBiasAdd(Slot, Slot, LayerId, NDim),
     /// `(in, out, layer)`: dense fused gate/up GEMM + `silu(gate) * up`.
@@ -251,7 +251,7 @@ pub enum MetalStep {
     /// `(gate, act)`: one row's MLX-affine gate and up matvecs and `act(gate) * up`, written to
     /// the gate matmul's output. The up projection has the gate's shape; its weight is the step's
     /// second linear site.
-    AffineGatedQmv(AffineMatmul, GatedAct),
+    PackedGatedQmv(PackedMatmul, GatedAct),
     /// `(gate, up, out, width)`: `silu(gate) * up`.
     SiluMul(Slot, Slot, Slot, IntermediateSize),
     /// `(gate, up, out)`: `gelu(gate) * up`.
@@ -395,10 +395,10 @@ pub struct ColOffset(pub u32);
 pub enum HeadWeight {
     /// Dense rows in the activation dtype.
     Dense,
-    /// MLX-affine rows packed `bits` wide in groups of `group_size`.
-    Affine {
-        group_size: AffineGroupSize,
-        bits: AffineBits,
+    /// Rows of codes packed `bits` wide, scaled and offset in groups of `group_size`.
+    Packed {
+        group_size: PackedGroupSize,
+        bits: PackedBits,
     },
 }
 
@@ -529,7 +529,7 @@ impl MlaUnabsorbed {
             heads,
             lanes,
             n,
-            weight: HeadWeight::Affine { group_size, bits },
+            weight: HeadWeight::Packed { group_size, bits },
         }
     }
 }
@@ -593,14 +593,14 @@ pub enum RowInstr {
 /// wide in groups of `group_size`; `vector_limit` rows or more take the matrix kernel. `ends`:
 /// what its one-row matvec does around the dot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AffineMatmul {
+pub struct PackedMatmul {
     pub input: Slot,
     pub output: Slot,
     pub layer: LayerId,
     pub n: NDim,
     pub k: KDim,
-    pub group_size: AffineGroupSize,
-    pub bits: AffineBits,
+    pub group_size: PackedGroupSize,
+    pub bits: PackedBits,
     pub vector_limit: QmvBatchLimit,
     pub ends: QmvEnds,
 }
@@ -654,7 +654,7 @@ pub enum SampleRowsStep {
 /// The result matmul a sampled-rows step lowers from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampledMatmul {
-    Affine(AffineMatmul),
+    Packed(PackedMatmul),
     /// `(in, out, layer, n, k)`: dense.
     Dense(Slot, Slot, LayerId, NDim, KDim),
 }
@@ -663,7 +663,7 @@ impl SampledMatmul {
     /// The matmul's input and output.
     pub fn slots(self) -> (Slot, Slot) {
         match self {
-            Self::Affine(g) => (g.input, g.output),
+            Self::Packed(g) => (g.input, g.output),
             Self::Dense(input, output, ..) => (input, output),
         }
     }
@@ -671,7 +671,7 @@ impl SampledMatmul {
     /// The matmul's input width (`k`) and output width (`n`).
     pub fn widths(self) -> (KDim, NDim) {
         match self {
-            Self::Affine(g) => (g.k, g.n),
+            Self::Packed(g) => (g.k, g.n),
             Self::Dense(_, _, _, n, k) => (k, n),
         }
     }
@@ -797,7 +797,7 @@ pub struct ExpertMatmul {
     pub rows: MoeRows,
     pub layer: LayerId,
     pub proj: ExpertProj,
-    pub group_size: AffineGroupSize,
+    pub group_size: PackedGroupSize,
     pub width: ExpertWidth,
 }
 
@@ -814,7 +814,7 @@ impl MetalStep {
             layer.0 += by;
         }
         // A matvec's folded norm reads its own layer's gain, a row program each weight its own.
-        if let MetalStep::AffineQmm(g) | MetalStep::AffineGatedQmv(g, _) = &mut self
+        if let MetalStep::PackedQmm(g) | MetalStep::PackedGatedQmv(g, _) = &mut self
             && let Some(norm) = &mut g.ends.norm
         {
             norm.layer.0 += by;
@@ -875,11 +875,11 @@ impl MetalStep {
             | S::FusedAddRmsNormWithOffset(_, _, l, _)
             | S::ScalarWeightMul(_, _, l)
             | S::Gemm(_, _, l, ..)
-            | S::AffineQmm(AffineMatmul { layer: l, .. })
+            | S::PackedQmm(PackedMatmul { layer: l, .. })
             | S::MetalBiasAdd(_, _, l, ..)
             | S::FusedGateUpSiluMul(_, _, l)
             | S::FusedGateUpGeluMul(_, _, l)
-            | S::AffineGatedQmv(AffineMatmul { layer: l, .. }, _)
+            | S::PackedGatedQmv(PackedMatmul { layer: l, .. }, _)
             | S::AttentionViaCache(_, _, l, _)
             | S::SlidingAttentionViaCache(_, _, l, _)
             | S::AttentionPrefillPaged(_, _, l, _)
@@ -900,7 +900,7 @@ impl MetalStep {
             | S::KvStage(_, l, ..)
             | S::AttnPackedKv(_, _, l, ..)
             | S::SampleRows(
-                SampledMatmul::Affine(AffineMatmul { layer: l, .. })
+                SampledMatmul::Packed(PackedMatmul { layer: l, .. })
                 | SampledMatmul::Dense(_, _, l, ..),
                 SampleRowsStep::Matmul | SampleRowsStep::AllRows,
             )
@@ -929,7 +929,7 @@ impl MetalStep {
                 }),
             ) => Some(l),
             S::Embed(..)
-            | S::AffineEmbed(..)
+            | S::PackedEmbed(..)
             | S::SpliceMmEmbeds(..)
             | S::Reshape(..)
             | S::RmsNormUnit(..)
@@ -1033,7 +1033,7 @@ pub struct WeightBytes {
 
 impl WeightBytes {
     /// An MLX-affine `n x k` weight's bytes: its codes, and a bf16 scale and bias a group.
-    fn affine(n: u32, k: u32, group_size: AffineGroupSize, bits: AffineBits) -> u64 {
+    fn affine(n: u32, k: u32, group_size: PackedGroupSize, bits: PackedBits) -> u64 {
         Self::stored(
             n,
             k,
@@ -1050,7 +1050,7 @@ impl WeightBytes {
         k: u32,
         format: crate::tape::codes::CodesFormat,
         group: u32,
-        bits: AffineBits,
+        bits: PackedBits,
     ) -> u64 {
         let (n, k) = (u64::from(n), u64::from(k));
         let scale = match format.scale() {
@@ -1093,8 +1093,8 @@ impl MetalStepTape {
                     StepRow::Step(step, _) => step,
                 };
                 let (fixed, per_row) = match step {
-                    MetalStep::AffineQmm(g)
-                    | MetalStep::SampleRows(SampledMatmul::Affine(g), _) => (
+                    MetalStep::PackedQmm(g)
+                    | MetalStep::SampleRows(SampledMatmul::Packed(g), _) => (
                         WeightBytes::affine(g.n.get(), g.k.get(), g.group_size, g.bits),
                         0,
                     ),

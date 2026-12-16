@@ -15,7 +15,7 @@ use scratchy_target_metal::specialized_pipeline_cache::{
 };
 use scratchy_target_metal::tape::ids::{KDimI32, NDimI32, TopK};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineGatherQmvConstants, AffineQmvConstants, GatherRows,
+    CodesLayout, GatherRows, PackedGatherQmvConstants, PackedQmvConstants,
 };
 
 const GROUP: usize = 32;
@@ -147,11 +147,11 @@ fn the_gather_matvec_dequantizes_as_mlx() {
         let bank = Bank::new(experts, n, k);
         let x = activations(tokens, k);
         let picks: Vec<u32> = vec![3, 0, 1, 3];
-        let constants = AffineGatherQmvConstants {
-            qmv: AffineQmvConstants {
+        let constants = PackedGatherQmvConstants {
+            qmv: PackedQmvConstants {
                 k: KDimI32(k as i32),
                 n: NDimI32(n as i32),
-                codes: AffineCodes::AsWritten,
+                codes: CodesLayout::AsWritten,
             },
             rows: GatherRows::Tokens(TopK(top_k as u32)),
         };
