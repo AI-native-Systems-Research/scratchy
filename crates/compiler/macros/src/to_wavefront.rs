@@ -2144,7 +2144,7 @@ pub fn lower_decode_to_wavefront(
                     .ok_or(BridgeError::MissingBound {
                         key: "moe_intermediate_size",
                     })? as u32;
-                // The bank at the scheme its storage states (`storage_format_for_weight`: a gpt-oss
+                // The bank at the scheme its storage states (`storage_for_weight`: a gpt-oss
                 // bundle's is its expert bank's). Its kernels read packed codes alone.
                 let scheme = (crate::weight_vocab::weight_scheme_of(node)).unwrap_or(Scheme::DENSE);
                 if scheme.packed().is_none() {
@@ -2475,7 +2475,7 @@ fn affine_gs_bits(fuf: &Fuf, id: u32, index: Option<UnrollIndex>) -> Option<(u32
                 && wid.0 == id
                 && *widx == index
             {
-                return storage.form().affine();
+                return storage.affine();
             }
         }
     }

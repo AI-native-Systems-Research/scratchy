@@ -179,21 +179,21 @@ trait HasSolvedSig {
     fn model_name(&self) -> &str;
 }
 
-/// One stable string per quantization a variant's loader reads: its weight form, every storage
-/// it states and the weights it keeps dense. A storage is the struct `#[forward]` generates for
+/// One stable string per quantization a variant's loader reads: every storage it states, where
+/// each holds, and the weights it keeps dense. A storage is the struct `#[forward]` generates for
 /// its weights and the loader that fills it, so two variants whose storages differ in any role
 /// (fp8 per-tensor vs per-channel scales, a stored vs a dynamic activation scale, a 128×128
 /// block) cannot share a canonical: a shim loads through its canonical's loader.
 ///
-/// The per-role (`bits_overrides`) and per-module (`per_module`) bit assignments are part of
-/// the method: two affine variants that share a default but differ in their per-layer map emit
-/// different forwards (OptiQ's mixed 4/8-bit against the uniform `mlp8-router8`).
+/// The overrides and the per-module map are part of it: two affine variants that share a default
+/// but differ in their per-layer map emit different forwards (OptiQ's mixed 4/8-bit against the
+/// uniform `mlp8-router8`).
 fn dedup_quant_sig(quantization: Option<&crate::quantization::QuantizationConfig>) -> String {
     match quantization {
         None => "q:dense".to_string(),
         Some(qc) => format!(
-            "q:{:?}|s{:?}|i{:?}",
-            qc.method, qc.storages, qc.modules_to_not_convert
+            "q:{:?}|e{}|o{:?}|m{:?}|i{:?}",
+            qc.default, qc.embedding, qc.overrides, qc.modules, qc.modules_to_not_convert
         ),
     }
 }

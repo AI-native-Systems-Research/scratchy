@@ -82,7 +82,7 @@ fn router_affine_rows_follow_the_config_not_a_default() {
         // The row itself, `("…router.proj.weight", 8, 64)`: bits then group,
         // matched on whitespace-collapsed tokens so pretty-printing cannot
         // dodge it. A resolver that misses the drift file's
-        // `bits_overrides` answers the section default (4) here — the
+        // `overrides` answers the scheme default (4) here — the
         // emission-level form of the #202 disagreement.
         let toks: Vec<&str> = mlx.split_whitespace().collect();
         let row = toks

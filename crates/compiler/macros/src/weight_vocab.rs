@@ -11,7 +11,7 @@ use proc_macro2::TokenStream;
 
 use crate::classified::{UnrollIndex, WeightId};
 use crate::fuf::{Fuf, FufInput, FufNode};
-use crate::quantization::StorageFormat;
+use crate::quantization::Storage;
 use crate::shape::{Dim, Shape};
 
 /// Evaluate a `Dim` to a concrete integer using `bounds`.
@@ -70,15 +70,12 @@ pub use scratchy_subtile::handoff::WeightSlot;
 
 pub use scratchy_subtile::handoff::SlotMap;
 
-/// The [`StorageFormat`] of the first weight input of `node`, or
-/// `None` if the node has no weight inputs. Every Gemm tile in the
-/// FUF carries exactly one `FufInput::Weight`; non-Gemm tiles return
-/// `None`. Dense and quant-aware impls alike read this to decide
-/// whether the kernel they emit (dense, FP8 or MLX) can
-/// legally consume the weight's storage.
-pub fn weight_storage_of(node: &FufNode) -> Option<&StorageFormat> {
+/// The [`Storage`] of the first weight input of `node`, or `None` if the node has no weight
+/// inputs. Every Gemm tile in the FUF carries exactly one `FufInput::Weight`; non-Gemm tiles
+/// return `None`.
+pub fn weight_storage_of(node: &FufNode) -> Option<&Storage> {
     node.inputs.iter().find_map(|i| match i {
-        FufInput::Weight { storage, .. } => Some(storage.form()),
+        FufInput::Weight { storage, .. } => Some(&**storage),
         _ => None,
     })
 }

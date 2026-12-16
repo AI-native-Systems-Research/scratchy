@@ -635,12 +635,6 @@ impl BundleLoad {
     /// dequantizes at load, and each bank the checkpoint holds pre-stacked (a bank held per expert
     /// is named per expert).
     pub fn affine_rows(&self) -> Vec<(String, u32, u32)> {
-        let affine = |storage: &Storage| match storage.form() {
-            Ok(crate::quantization::StorageFormat::Mlx(c)) if c.is_affine() => {
-                Some((c.bits(), c.group()))
-            }
-            _ => None,
-        };
         (self.roles.iter())
             .filter_map(|r| {
                 let (name, storage) = match r {
@@ -650,7 +644,7 @@ impl BundleLoad {
                     }
                     _ => return None,
                 };
-                let (bits, group) = affine(storage)?;
+                let (group, bits) = storage.affine()?;
                 Some((format!("{name}.{}", storage.codes.suffix), bits, group))
             })
             .collect()
@@ -977,14 +971,10 @@ impl StoredLoad {
         }
     }
 
-    /// Its MLX-affine codes, `(bits, group)`, when its storage's weight form is theirs.
+    /// Its MLX-affine codes, `(bits, group)`, when its storage's codes are theirs.
     pub fn affine_codes(&self) -> Option<(u32, u32)> {
-        match self.storage.form() {
-            Ok(crate::quantization::StorageFormat::Mlx(c)) if c.is_affine() => {
-                Some((c.bits(), c.group()))
-            }
-            _ => None,
-        }
+        let (group, bits) = self.storage.affine()?;
+        Some((bits, group))
     }
 
     /// Its checkpoint prefixes; none for a tied head.
