@@ -88,7 +88,7 @@ fn tail_ir(m: u32, hidden: u32, vocab: u32) -> SubtileIR {
             1,
             SubOp::MatmulTile {
                 n: vocab,
-                weight: scratchy_subtile::lower::GemmWeight::Dense,
+                weight: scratchy_subtile::lower::GemmWeight::DENSE,
             },
             vec![whole(3), whole(2)],
             whole(4),
@@ -420,7 +420,7 @@ fn the_fold_refuses_a_width_collision_that_feeds_the_result_through_rope() {
         0,
         SubOp::MatmulTile {
             n: qw,
-            weight: scratchy_subtile::lower::GemmWeight::Dense,
+            weight: scratchy_subtile::lower::GemmWeight::DENSE,
         },
         vec![whole(0), whole(1)],
         whole(4),

@@ -31,7 +31,7 @@ use crate::classified::{Program, UnrollIndex, WeightId};
 use crate::to_wavefront::{LoweredDecode, SourceBinding};
 use crate::weight_vocab::{WeightAccessor, WeightKind};
 use scratchy_subtile::handoff::EmbedState;
-use scratchy_subtile::lower::{AffineInt4, GemmWeight, InputRef};
+use scratchy_subtile::lower::InputRef;
 use scratchy_subtile::subtile_ir::{EwKind, SubOp};
 
 /// The weight-binding external of op `op_idx`, if it binds one.
@@ -68,20 +68,33 @@ pub struct WeightAbi {
     pub mlp: MlpPacking,
 }
 
-/// The storage a matmul op reads its weight at — its MLX-affine codes, `None` for other storage;
-/// `None` altogether for an op that is no matmul over a weight of its own.
+/// A matmul op's packed codes: the width a code takes and the columns its scale covers, `None`
+/// for codes that fill their elements; `None` altogether for an op that is no matmul over a weight
+/// of its own.
 fn matmul_codes<E: EmbedState>(
     lowered: &LoweredDecode<E>,
     op_idx: usize,
-) -> Option<Option<AffineInt4>> {
+) -> Option<Option<PackedCodes>> {
     let weight = match &lowered.input.ops[op_idx].op {
         SubOp::MatmulTile { weight, .. } | SubOp::HeadMatmul { weight, .. } => weight,
         _ => return None,
     };
-    Some(match weight {
-        GemmWeight::Affine { affine } => Some(*affine),
-        GemmWeight::Dense | GemmWeight::Fp8Dynamic => None,
-    })
+    let scheme = weight.scheme();
+    Some(scheme.packed().map(|elem| PackedCodes {
+        bits: elem.bits(),
+        group: scheme.scale.and_then(|b| match b.block[1] {
+            scratchy_tensors::stored::Extent::Count(group) => Some(group),
+            scratchy_tensors::stored::Extent::Whole(_) => None,
+        }),
+    }))
+}
+
+/// What a field's handle states of its packed codes as types: a code's width, and the columns a
+/// scale covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackedCodes {
+    bits: u32,
+    group: Option<u32>,
 }
 
 /// The model's weight FAMILIES: what one typed field holds. A family is a weight's every layer —
@@ -102,8 +115,8 @@ pub struct Families {
     split: std::collections::BTreeMap<u32, LayerCodes>,
 }
 
-/// A weight's MLX-affine codes at each layer (`None`: an unquantized layer).
-type LayerCodes = std::collections::BTreeMap<Option<UnrollIndex>, Option<AffineInt4>>;
+/// A weight's packed codes at each layer (`None`: a layer of unpacked codes).
+type LayerCodes = std::collections::BTreeMap<Option<UnrollIndex>, Option<PackedCodes>>;
 
 impl Families {
     /// The families of `program`'s weights as `lowered`'s matmuls read them.
@@ -138,9 +151,11 @@ impl Families {
             .get(&id)
             .and_then(|by_layer| by_layer.get(&index))
         {
-            Some(Some(codes)) => {
-                format!("{base}__b{}g{}", codes.bits().get(), codes.group().get())
-            }
+            Some(Some(PackedCodes {
+                bits,
+                group: Some(group),
+            })) => format!("{base}__b{bits}g{group}"),
+            Some(Some(PackedCodes { bits, group: None })) => format!("{base}__b{bits}"),
             Some(None) => format!("{base}__dense"),
             None => base.clone(),
         }
@@ -555,7 +570,7 @@ mod tests {
         OpDesc::literal(
             SubOp::MatmulTile {
                 n: 8,
-                weight: GemmWeight::Dense,
+                weight: scratchy_subtile::lower::GemmWeight::DENSE,
             },
             1,
             vec![InputRef::Ext(0), InputRef::Ext(w_ext)],
@@ -669,12 +684,13 @@ mod tests {
 
     /// A gemm over weight binding `w_ext` stored MLX-affine at `bits` in groups of 64.
     fn affine_gemm(w_ext: usize, bits: u32) -> OpDesc {
-        let affine = scratchy_subtile::lower::AffineInt4::mint(bits, 64, 64).expect("mints");
+        let params = vec![("bits".into(), bits), ("group_size".into(), 64)];
+        let storage =
+            crate::quantization::Storage::instantiate("mlx-affine", params).expect("reads");
+        let weight =
+            scratchy_subtile::lower::GemmWeight::mint(storage.scheme(), 8, 64).expect("mints");
         OpDesc::literal(
-            SubOp::MatmulTile {
-                n: 8,
-                weight: GemmWeight::Affine { affine },
-            },
+            SubOp::MatmulTile { n: 8, weight },
             1,
             vec![InputRef::Ext(0), InputRef::Ext(w_ext)],
         )

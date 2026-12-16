@@ -42,8 +42,16 @@ use scratchy_target_metal::tape::step::{
     IntermediateSize as Inter, LayerId, MetalStep, MoeRegion, MoeRows, MoeStep,
     RowsPerToken as Rows, StepRow, UnaryAct as Act,
 };
+use scratchy_target_metal::tape::typed::AFFINE_ROW;
 
 use crate::canonical::MetalStepFacts;
+
+/// The row of Metal's gemm kernels a weight runs on, at the facts its kernel is built at.
+#[derive(Clone, Copy)]
+enum GemmRow {
+    Dense,
+    Affine { group_size: Gs, bits: Bits },
+}
 
 /// Why a record could not be built, naming the source op when one is at fault.
 #[derive(Debug)]
@@ -83,7 +91,8 @@ pub enum Refused {
     UnwrittenSlot(u8),
     NoWeight,
     NotAWeight(usize),
-    Fp8Gemm,
+    /// A gemm weight stored at a scheme no row of Metal's gemm kernels computes.
+    NoGemmRow(scratchy_subtile::lower::Scheme),
     KvBias(String),
     KvBiasFromLayer {
         projection: LayerId,
@@ -676,17 +685,33 @@ impl Recording<'_> {
         })
     }
 
+    /// The row of Metal's gemm kernels that computes matmul `i`'s `weight`: the dense row, or the
+    /// MLX-affine one at the weight's code width and group.
+    fn gemm_row(&self, i: usize, weight: GemmWeight) -> Result<GemmRow, StepRefusal> {
+        use scratchy_tensors::stored::{Block, CodesElem, Extent, Row};
+        let scheme = *weight.scheme();
+        if Row::DENSE.accepts(&scheme) {
+            return Ok(GemmRow::Dense);
+        }
+        if AFFINE_ROW.accepts(&scheme)
+            && let CodesElem::Stated { elem, .. } = scheme.codes
+            && let Some(Block {
+                block: [_, Extent::Count(group)],
+                ..
+            }) = scheme.scale
+        {
+            let (group_size, bits) = self.affine(i, group, elem.bits())?;
+            return Ok(GemmRow::Affine { group_size, bits });
+        }
+        Err(self.no(i, Refused::NoGemmRow(scheme)))
+    }
+
     /// How per-head matmul `i`'s `weight` blocks are stored.
     fn head_weight(&self, i: usize, weight: GemmWeight) -> Result<st::HeadWeight, StepRefusal> {
-        match weight {
-            GemmWeight::Dense => Ok(st::HeadWeight::Dense),
-            GemmWeight::Affine { affine } => {
-                let (group_size, bits) =
-                    self.affine(i, affine.group().get(), affine.bits().get())?;
-                Ok(st::HeadWeight::Affine { group_size, bits })
-            }
-            GemmWeight::Fp8Dynamic => Err(self.no(i, Refused::Fp8Gemm)),
-        }
+        Ok(match self.gemm_row(i, weight)? {
+            GemmRow::Dense => st::HeadWeight::Dense,
+            GemmRow::Affine { group_size, bits } => st::HeadWeight::Affine { group_size, bits },
+        })
     }
 
     fn weight_of(&self, i: usize) -> Result<usize, StepRefusal> {
@@ -2086,27 +2111,22 @@ impl Recording<'_> {
             }
         }
         reads.insert(0, input);
-        let plain = match weight {
-            GemmWeight::Dense if ends == st::QmvEnds::default() => {
+        let plain = match self.gemm_row(mm, weight)? {
+            GemmRow::Dense if ends == st::QmvEnds::default() => {
                 MetalStep::Gemm(input, out, layer, nd, kd)
             }
-            GemmWeight::Dense => return Err(self.no(mm, Refused::FusionShape)),
-            GemmWeight::Fp8Dynamic => return Err(self.no(mm, Refused::Fp8Gemm)),
-            GemmWeight::Affine { affine } => {
-                let (group_size, bits) =
-                    self.affine(mm, affine.group().get(), affine.bits().get())?;
-                MetalStep::AffineQmm(st::AffineMatmul {
-                    input,
-                    output: out,
-                    layer,
-                    n: nd,
-                    k: kd,
-                    group_size,
-                    bits,
-                    vector_limit: st::QmvBatchLimit(affine_qmm_vector_limit(k, n)),
-                    ends,
-                })
-            }
+            GemmRow::Dense => return Err(self.no(mm, Refused::FusionShape)),
+            GemmRow::Affine { group_size, bits } => MetalStep::AffineQmm(st::AffineMatmul {
+                input,
+                output: out,
+                layer,
+                n: nd,
+                k: kd,
+                group_size,
+                bits,
+                vector_limit: st::QmvBatchLimit(affine_qmm_vector_limit(k, n)),
+                ends,
+            }),
         };
         let Some(step) = step else {
             return Ok(em(plain, &reads, &[out], site));

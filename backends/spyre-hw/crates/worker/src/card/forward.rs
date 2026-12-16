@@ -2003,7 +2003,7 @@ mod pad_clamp_tests {
             ops: vec![OpDesc::literal(
                 SubOp::MatmulTile {
                     n: 5,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 rows,
                 vec![InputRef::Ext(0), InputRef::Ext(1)],

@@ -426,6 +426,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     let mut tape_accessors_for_struct: Option<Vec<WeightAccessor>> = None;
     // The config params and the typed facts are ONE model — the bridge takes them together.
     let bridge_model = scratchy_forward_compiler_macro::to_wavefront::BridgeModel {
+        program,
         params: model,
         facts: &model_facts,
     };
@@ -689,14 +690,11 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 _ => None,
             }
         });
-        let fused_mlp = l.input.ops.iter().all(|od| {
-            !matches!(
-                od.op,
-                scratchy_subtile::subtile_ir::SubOp::MatmulTile {
-                    weight: scratchy_subtile::lower::GemmWeight::Affine { .. },
-                    ..
-                }
-            )
+        let fused_mlp = l.input.ops.iter().all(|od| match od.op {
+            scratchy_subtile::subtile_ir::SubOp::MatmulTile { weight, .. } => {
+                !scratchy_target_metal::tape::typed::AFFINE_ROW.accepts(weight.scheme())
+            }
+            _ => true,
         });
         // The fields the weights' layers are held in: one value, which the step records' sites
         // and the weights struct below both read.

@@ -350,6 +350,55 @@ kernel_set! {
     /// The groups the affine kernels are instantiated for (`_gs_{32,64,128}`).
     AFFINE_GROUP_SIZES: Group, AffineGroupOf { G32, G64, G128 } => GROUP: AffineGroupSize
 }
+/// The kernel row of an MLX-affine kernel instantiated at the code numbers `$elems` and the groups
+/// `$groups`: those codes packed in `u32` words, a scale and an offset of the checkpoint's element
+/// per `[1, group]`.
+macro_rules! affine_row {
+    ($elems:expr, $groups:expr) => {{
+        use scratchy_tensors::stored::{BlockRow, CodesRow, Extent, Number, Row, ScaleElem};
+        const BLOCK: BlockRow = BlockRow {
+            elem: ScaleElem::Checkpoint,
+            block: [&[Extent::Count(1)], $groups],
+        };
+        Row {
+            codes: CodesRow::Stated {
+                elem: $elems,
+                word: Number::Uint(32),
+            },
+            scale: Some(BLOCK),
+            offset: Some(BLOCK),
+            act: None,
+        }
+    }};
+}
+pub(crate) use affine_row;
+
+/// [`AFFINE_BITS`] as the code numbers they are.
+const AFFINE_CODES: [scratchy_tensors::stored::Number; AFFINE_BITS.len()] = {
+    let mut codes = [scratchy_tensors::stored::Number::Uint(0); AFFINE_BITS.len()];
+    let mut i = 0;
+    while i < codes.len() {
+        codes[i] = scratchy_tensors::stored::Number::Uint(AFFINE_BITS[i] as u8);
+        i += 1;
+    }
+    codes
+};
+
+/// [`AFFINE_GROUP_SIZES`] as the block sides they are.
+const AFFINE_GROUPS: [scratchy_tensors::stored::Extent; AFFINE_GROUP_SIZES.len()] = {
+    let mut groups = [scratchy_tensors::stored::Extent::Count(0); AFFINE_GROUP_SIZES.len()];
+    let mut i = 0;
+    while i < groups.len() {
+        groups[i] = scratchy_tensors::stored::Extent::Count(AFFINE_GROUP_SIZES[i]);
+        i += 1;
+    }
+    groups
+};
+
+/// ⭐ THE MLX-AFFINE KERNELS' ROW: every width of [`AFFINE_BITS`] at every group of
+/// [`AFFINE_GROUP_SIZES`], the schemes the affine qmv and qmm families compute.
+pub const AFFINE_ROW: scratchy_tensors::stored::Row = affine_row!(&AFFINE_CODES, &AFFINE_GROUPS);
+
 kernel_set! {
     /// The width the int4-only kernels are instantiated for.
     INT4_BITS: Bits, Int4 { B4 }

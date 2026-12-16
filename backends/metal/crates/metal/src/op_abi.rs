@@ -19,7 +19,6 @@ use scratchy_subtile::handoff::SourceBinding;
 use scratchy_subtile::kv_codec::{
     After, Before, CodecAround, CodecGuard, GuardGates, Guarded, KvCodecFacts,
 };
-use scratchy_subtile::lower::GemmWeightKind;
 use scratchy_subtile::ops::SubOpKind;
 use scratchy_subtile::sample_rows::SampleRowsFacts;
 use scratchy_subtile::subtile_ir::{
@@ -197,7 +196,10 @@ pub fn metal_colour_rule<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> ColourRul
 /// of its output — the MLX-affine one's computed by the lm_head slice's qmv, a dense one's moved
 /// there after its GEMM.
 pub const METAL_SAMPLE_ROWS: SampleRowsFacts = SampleRowsFacts {
-    weights: &[GemmWeightKind::Affine, GemmWeightKind::Dense],
+    weights: &[
+        crate::tape::typed::AFFINE_ROW,
+        scratchy_tensors::stored::Row::DENSE,
+    ],
 };
 
 // ── The KV codec (int8) ─────────────────────────────────────────────
@@ -499,7 +501,7 @@ const SWEEP_ELEMENTWISE: &[FoldPattern<MetalFusion>] = &[
     },
     FoldPattern::MatvecEpilogue {
         anchor: SubOpKind::MatmulTile,
-        weights: Some(GemmWeightKind::Affine),
+        weights: Some(&[crate::tape::typed::AFFINE_ROW]),
         bias: Some(SubOpKind::BiasAdd),
         scale: Some(SubOpKind::ScalarMul),
         gate_scale: None,
@@ -514,7 +516,7 @@ const SWEEP_ELEMENTWISE: &[FoldPattern<MetalFusion>] = &[
         readers: &[
             NormReader::Matvec {
                 kind: SubOpKind::MatmulTile,
-                weights: Some(GemmWeightKind::Affine),
+                weights: Some(&[crate::tape::typed::AFFINE_ROW]),
             },
             NormReader::Matvec {
                 kind: SubOpKind::RouterLogits,
