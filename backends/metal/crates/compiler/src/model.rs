@@ -1457,9 +1457,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // baked `WeightBundleKind::CosSin` pointer to `runtime.mrope_cos_sin`
     // under the same `W::MROPE_SECTION` gate. Every 1D-rope arch keeps
     // `positions` untouched and passes `mrope_cos_sin: None`. The `[3, n]`
-    // vs broadcast `[n]` positions are disambiguated at runtime by
-    // `ctx.tokens`' positions length (the worker passes `[3, n]` only when image
-    // tokens are present).
+    // vs broadcast `[n]` positions are the two variants of the step's
+    // `Positions` (the worker hands `Mrope` only when image tokens are present).
     // MRoPE (Qwen3.5-VL): the per-token rotary cos/sin rows a forward reads in place of the
     // position-indexed cache, built on the host from its positions (`metal_rope_rows`); `None` on
     // 1D-rope arches, whose rope reads the positions.
@@ -1480,18 +1479,16 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             let w_lit = proc_macro2::Literal::u32_unsuffixed(w);
             let rot_dim_lit2 = proc_macro2::Literal::u32_unsuffixed(rot_dim_val);
             quote! {
-                /// The rotary cos/sin rows a forward of `n` tokens at `positions` (`[n]`, or MRoPE's
+                /// The rotary cos/sin rows a forward at `positions` (one a token, or MRoPE's
                 /// `[3, n]`) reads in place of the position-indexed cache — its positions then each
                 /// row's own index.
                 #[cfg(scratchy_target = "metal")]
                 pub fn metal_rope_rows(
-                    positions: &[u32],
-                    n: usize,
+                    positions: ::scratchy_target_metal::interpreter::metal::Positions<'_>,
                 ) -> ::core::option::Option<::std::vec::Vec<u8>> {
                     ::core::option::Option::Some(
                         ::scratchy_target_metal::interpreter::metal::build_mrope_cos_sin_override(
                             positions,
-                            n,
                             #rot_dim_lit2 as usize,
                             #rope_theta_lit,
                             [#t_lit, #h_lit, #w_lit],
@@ -1505,8 +1502,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             /// None: this model's rope reads the positions.
             #[cfg(scratchy_target = "metal")]
             pub fn metal_rope_rows(
-                _positions: &[u32],
-                _n: usize,
+                _positions: ::scratchy_target_metal::interpreter::metal::Positions<'_>,
             ) -> ::core::option::Option<::std::vec::Vec<u8>> {
                 ::core::option::Option::None
             }
@@ -1514,15 +1510,19 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     };
     let mrope_runtime_block = quote! {
         let mut __mrope_ident_vec: ::std::vec::Vec<u32> = ::std::vec::Vec::new();
-        let __rope_rows = ctx.tokens.and_then(|__t| metal_rope_rows(__t.positions, n));
-        let (positions, mrope_cos_sin): (&[u32], ::core::option::Option<&[u8]>) =
-            match &__rope_rows {
-                ::core::option::Option::Some(rows) => {
-                    __mrope_ident_vec.extend(0..n as u32);
-                    (__mrope_ident_vec.as_slice(), ::core::option::Option::Some(rows.as_slice()))
-                }
-                ::core::option::Option::None => (positions, ::core::option::Option::None),
-            };
+        let __rope_rows = ctx.tokens.and_then(|__t| metal_rope_rows(__t.positions()));
+        let tokens = match (&__rope_rows, ctx.tokens) {
+            (::core::option::Option::Some(_), ::core::option::Option::Some(__t)) => {
+                __mrope_ident_vec.extend(0..__t.num_tokens() as u32);
+                ::core::option::Option::Some(__t.at_positions(
+                    ::scratchy_target_metal::interpreter::metal::Positions::Flat(
+                        __mrope_ident_vec.as_slice(),
+                    ),
+                ))
+            }
+            (_, __tokens) => __tokens,
+        };
+        let mrope_cos_sin = __rope_rows.as_deref();
     };
 
     // What it lends or borrows: a head (its body reads the target's hidden rows) is lent its
@@ -2067,10 +2067,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         /// captures the per-layer `metal::Buffer` Arc-handles from
         /// `ctx.kv_cache` and the `MAX_BLOCKS_PER_SEQ` block-table
         /// stride from `<Weights as CanonicalParams>`); on every call
-        /// reads the runtime input slices off the host-visible
-        /// `ctx.<input>` `TensorView`s — under metal those raw_ptrs
-        /// are `metal::Buffer.contents()` so the slice borrow lives
-        /// as long as the call — hands them to
+        /// hands the host input slices `ctx` borrows to
         /// `MetalWorkerPool::forward`, and copies the tape_index's
         /// terminal arena slot out as a fresh `OwnedTensor` of
         /// `[num_tokens, vocab_size]` f16 logits.
@@ -2099,50 +2096,10 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             num_tokens: u64,
             run: impl FnOnce(&::scratchy_target_metal::interpreter::metal::ForwardInputs<'_>) -> R,
         ) -> ::core::result::Result<R, ::scratchy_target_metal::interpreter::metal::ForwardError> {
-            // ── The step's host input slices, off ctx ────────────
-            //
-            // Token-indexed inputs are read up to the forward's token count; the per-sequence
-            // ones whole. A vision tower carries no token ids / positions / KV tables (`None`):
-            // its tape consumes pixels / freqs / cu_seqlens instead.
+            // The step's host input slices are ctx's: its tokens (a decoder's, already cut to the
+            // step's shape; a vision tower has none) and the rows' bounds, handed on whole.
             let n = num_tokens as usize;
             let cu_seqlens_q = ctx.cu_seqlens_q;
-            // Sliding KV-cache GROUPS (gemma4 SWA): per sliding group, the
-            // per-token slot_mapping + per-block block table, the latter in the full group's
-            // `[num_seqs, stride]` shape. Empty on non-SWA models. Group `s` here is KV-cache
-            // group `s + 1` (group 0 = full).
-            // One `match` on the one `Option`: a decoder's inputs all, a tower's none. The groups'
-            // vecs are collected where `ForwardInputs` is built, below.
-            let (
-                input_ids,
-                positions,
-                slot_mapping,
-                seq_used_k,
-                block_table,
-                sliding_slot_mappings,
-                sliding_block_tables,
-            ) = match ctx.tokens {
-                ::core::option::Option::Some(t) => (
-                    &t.input_ids[..n],
-                    &t.positions[..n],
-                    ::core::option::Option::Some(&t.slot_mapping[..n]),
-                    ::core::option::Option::Some(t.seqused_k),
-                    ::core::option::Option::Some(t.block_table),
-                    t.sliding_slot_mappings,
-                    t.sliding_block_tables,
-                ),
-                ::core::option::Option::None => (
-                    &[][..],
-                    &[][..],
-                    ::core::option::Option::None,
-                    ::core::option::Option::None,
-                    ::core::option::Option::None,
-                    &[][..],
-                    &[][..],
-                ),
-            };
-            let sliding_slot_mappings = sliding_slot_mappings.iter().map(|s| &s[..n]);
-            let block_table_len = block_table.map_or(0, <[u32]>::len);
-            let sliding_block_tables = sliding_block_tables.iter().map(|s| &s[..block_table_len]);
 
             // The rows the forward samples (`None`: each sequence's last), resolved once here
             // for every reader of the inputs: the lm_head leaves their logits at the front of
@@ -2153,7 +2110,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 ::std::option::Option::None => {
                     last_rows = ::scratchy_target_metal::interpreter::metal::ForwardInputs::last_rows(
                         cu_seqlens_q,
-                        num_tokens as u32,
                     )
                     .map_err(::scratchy_target_metal::interpreter::metal::ForwardError::EmptySequence)?;
                     last_rows.rows()
@@ -2193,12 +2149,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             });
             // Qwen2.5-VL windowed-attention externs (i32/u32 byte
             // views; `None` on non-windowed towers and text bodies).
-            let vision_cu_seqlens_full = ctx.vision_cu_seqlens_full.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u8,
-                    tv.as_raw().size_bytes(),
-                )
-            });
+            // A windowed tower's full-attention layers segment by its own `cu_seqlens_q`.
+            let vision_cu_seqlens_full = ctx.vision_cu_seqlens_window.map(|_| cu_seqlens_q);
             let vision_cu_seqlens_window = ctx.vision_cu_seqlens_window.map(|tv| {
                 ::std::slice::from_raw_parts(
                     tv.as_raw().raw_ptr() as *const u8,
@@ -2251,30 +2203,17 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             };
             let mm_dst_rows = ::core::option::Option::Some(__mm_dst_rows_vec.as_slice());
             // MRoPE (Qwen3.5-VL) only: build the per-token cos/sin override
-            // table + identity positions (shadows `positions`); a no-op
-            // `let mrope_cos_sin = None;` on 1D-rope arches.
+            // table and read the tokens at identity positions; `None` (the tokens
+            // as they are) on 1D-rope arches.
             #mrope_runtime_block
             let inputs = ::scratchy_target_metal::interpreter::metal::ForwardInputs {
                 num_tokens: num_tokens as u32,
-                input_ids,
-                positions,
-                // Per-KV-cache-group slot_mappings / block tables (vLLM hybrid
-                // layout): group 0 = full, then the sliding group(s); one entry on
-                // non-SWA models, none on a vision tower.
-                slot_mappings: slot_mapping
-                    .into_iter()
-                    .chain(sliding_slot_mappings)
-                    .collect(),
+                tokens,
                 cu_seqlens_q,
-                seq_used_k,
                 // Block-diagonal span labels — wired from the request's block
                 // annotations via ForwardCtx; `None` until that path is
                 // populated (buffer stays zeroed ⇒ span mask inert).
                 span_ids: ctx.span_ids,
-                block_tables: block_table
-                    .into_iter()
-                    .chain(sliding_block_tables)
-                    .collect(),
                 sampled_rows,
                 gdn_state_indices,
                 gdn_is_fresh,

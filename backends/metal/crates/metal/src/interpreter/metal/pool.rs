@@ -296,6 +296,10 @@ pub struct PooledWorker<W: CanonicalParams> {
     staging: [Staging; 2],
     /// The slot the next checkout takes.
     next_staging: usize,
+    /// The most bytes one forward on this worker staged ([`InputWrites`]): the next one's are
+    /// sized for it up front, so a step's block tables never grow them past their room, which
+    /// copied every byte staged before.
+    staged_peak: std::sync::atomic::AtomicUsize,
 }
 
 /// One of a [`PooledWorker`]'s staging slots: its buffer, and those a larger one replaced, kept
@@ -1490,7 +1494,9 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         ) -> Result<(), ForwardError>,
     {
         let bucket = self.bucket_for(inputs)?;
-        let num_seqs = num_seqs(inputs);
+        // Threaded through the dispatch path so the per-sub-dispatch `RuntimeGate` checks can pick
+        // the lm_head slice (single-seq) vs the full M=bucket_m fallback (multi-seq).
+        let num_seqs = inputs.num_seqs() as u32;
         let sampled_rows = inputs.sampled_row_count();
         self.attach_residency();
 
@@ -1705,6 +1711,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             runtime,
             staging: Default::default(),
             next_staging: 0,
+            staged_peak: Default::default(),
         })
     }
 
@@ -1727,15 +1734,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         // this worker, the others stay blocked.
         self.cv.notify_one();
     }
-}
-
-/// num_seqs = number of sequences packed into this forward, from the staged `cu_seqlens_q` slice
-/// (`batch + 1` entries), threaded through the dispatch path so the per-sub-dispatch `RuntimeGate`
-/// checks can pick the lm_head slice (single-seq) vs the full M=bucket_m fallback (multi-seq).
-/// Defaults to 1 when `cu_seqlens_q` is absent: a decode bucket's single-token forward, never the
-/// slice.
-fn num_seqs(inputs: &ForwardInputs<'_>) -> u32 {
-    (inputs.cu_seqlens_q).map_or(1, |cu| (cu.len().saturating_sub(1)).max(1) as u32)
 }
 
 /// Encode a forward's input writes `ops` onto `enc` — `Staged` bytes copied from `staging`, from
@@ -1891,7 +1889,7 @@ impl<W: CanonicalParams + BakedBuckets> Onto<'_, W> {
         (pooled.worker)
             .run_bucket_mtl4(
                 &bucket,
-                num_seqs(inputs),
+                inputs.num_seqs() as u32,
                 inputs.sampled_row_count(),
                 inputs.reads,
                 enc,
@@ -1994,7 +1992,7 @@ fn begin_step<W: CanonicalParams>(
     diagnostics: &PoolDiagnostics,
 ) -> Result<InputWrites, ForwardError> {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut writes = InputWrites::default();
+    let mut writes = InputWrites::with_capacity(worker.staged_peak.load(Relaxed));
     let runtime = &worker.runtime;
     write_runtime_inputs(
         runtime,
@@ -2010,13 +2008,10 @@ fn begin_step<W: CanonicalParams>(
         .worker
         .draft_cycle
         .store(inputs.draft.is_some_and(|d| d.cycle), Relaxed);
-    // No sequence holds more rows than a verify lane: a one-sequence step holds `num_tokens`.
+    // No sequence holds more rows than a verify lane.
     let lane = crate::op_abi::METAL_LANE_VERIFY_ROWS;
     worker.worker.lane_rows.store(
-        match inputs.cu_seqlens_q {
-            Some(cu) => cu.windows(2).all(|w| w[1].saturating_sub(w[0]) <= lane),
-            None => inputs.num_tokens <= lane,
-        },
+        (inputs.cu_seqlens_q.windows(2)).all(|w| w[1].saturating_sub(w[0]) <= lane),
         Relaxed,
     );
     for (to, bytes) in inputs.deferred.iter().flat_map(|d| &d.host_writes) {
@@ -2113,9 +2108,10 @@ fn begin_step<W: CanonicalParams>(
         Relaxed,
     );
     // A plain sequence over more than one row: a prefill chunk, which the pipelined scan runs.
+    let cu = inputs.cu_seqlens_q;
     let rows = |i: usize| {
-        (inputs.cu_seqlens_q)
-            .and_then(|cu| Some(cu.get(i + 1)?.saturating_sub(*cu.get(i)?)))
+        (cu.get(i + 1).zip(cu.get(i)))
+            .map(|(end, start)| end.saturating_sub(*start))
             .unwrap_or(0)
     };
     worker.worker.gdn_plain_rows.store(
@@ -2124,6 +2120,7 @@ fn begin_step<W: CanonicalParams>(
             .is_none_or(|codes| (codes.iter().enumerate()).any(|(i, c)| plain(c) && rows(i) > 1)),
         Relaxed,
     );
+    worker.staged_peak.fetch_max(writes.staged.len(), Relaxed);
     Ok(writes)
 }
 
@@ -2172,21 +2169,18 @@ fn write_draft_inputs(
 /// Whether some sequence of the step has an unrotated (bit-31, span) block
 /// among the blocks it uses, in the full KV group's block table.
 fn step_has_unrotated_blocks(inputs: &ForwardInputs<'_>, block_size: u32) -> bool {
-    let (Some(table), stride) = (inputs.block_tables.first(), block_table_stride(inputs)) else {
+    let Some(tokens) = inputs.tokens.filter(|t| t.stride() > 0) else {
         return false;
     };
-    let stride = stride as usize;
-    if stride == 0 {
-        return false;
-    }
-    table.chunks(stride).enumerate().any(|(seq, row)| {
-        let used = inputs.seq_used_k.map_or(stride, |k| {
-            (k.get(seq).copied().unwrap_or(0) as usize).div_ceil(block_size.max(1) as usize)
-        });
-        row[..used.min(row.len())]
-            .iter()
-            .any(|b| b & crate::UNROTATED_BLOCK_BIT != 0)
-    })
+    let used = tokens.seqused_k();
+    (tokens.block_table().chunks(tokens.stride()))
+        .zip(used)
+        .any(|(row, &kv)| {
+            let blocks = (kv as usize).div_ceil(block_size.max(1) as usize);
+            row[..blocks.min(row.len())]
+                .iter()
+                .any(|b| b & crate::UNROTATED_BLOCK_BIT != 0)
+        })
 }
 
 /// The grid width, in blocks, of the kernels that walk a sequence's block-table row and exit past
@@ -2196,23 +2190,12 @@ fn step_has_unrotated_blocks(inputs: &ForwardInputs<'_>, block_size: u32) -> boo
 /// block past the longest sequence's is one those kernels exit on. 0 without a block table: the
 /// dispatch keeps its baked grid.
 fn live_block_width(inputs: &ForwardInputs<'_>, block_size: u32) -> u32 {
-    let stride = block_table_stride(inputs);
-    let longest = inputs.seq_used_k.and_then(|k| k.iter().max());
+    let Some(tokens) = inputs.tokens else {
+        return 0;
+    };
+    let stride = tokens.stride() as u32;
+    let longest = tokens.seqused_k().iter().max();
     longest.map_or(stride, |&kv| kv.div_ceil(block_size.max(1)).min(stride))
-}
-
-/// The host block-table ROW STRIDE: the serving worker pads every sequence's row to
-/// `max_blocks_eff` (gpu_worker.rs), so it recovers as `len / num_seqs`.
-fn block_table_stride(inputs: &ForwardInputs<'_>) -> u32 {
-    let num_seqs = inputs
-        .cu_seqlens_q
-        .map(|cu| cu.len().saturating_sub(1).max(1))
-        .unwrap_or(1);
-    inputs
-        .block_tables
-        .first()
-        .map(|b| (b.len() / num_seqs.max(1)) as u32)
-        .unwrap_or(0)
 }
 
 /// Record each present input slice's write into the matching runtime
@@ -2236,16 +2219,21 @@ fn write_runtime_inputs(
                 bytes_available: buffer.length(),
             })
     };
+    // A vision tower has no tokens: its ids and positions are empty, so past nothing, zero.
+    let tokens = inputs.tokens;
+    let (input_ids, positions) = tokens.map_or((&[][..], &[][..]), |t| {
+        (t.input_ids(), t.positions().one_per_token())
+    });
     write(
         "input_ids",
         &runtime.input_ids,
-        bytes_of(inputs.input_ids),
+        bytes_of(input_ids),
         Padding::Zero,
     )?;
     write(
         "positions",
         &runtime.positions,
-        bytes_of(inputs.positions),
+        bytes_of(positions),
         Padding::Zero,
     )?;
     // Per-KV-cache-group slot_mappings (vLLM hybrid layout). Padding lanes
@@ -2255,7 +2243,7 @@ fn write_runtime_inputs(
     // K of position 0 (each padding token has positions[t]=0 / input_ids[t]=0,
     // so they all write K_proj(token 0) to slot 0, racing with — and winning
     // against — the real position-0 write).
-    for (g, s) in inputs.slot_mappings.iter().enumerate() {
+    for (g, s) in tokens.iter().flat_map(|t| t.slot_mappings()).enumerate() {
         write(
             "slot_mapping",
             &runtime.slot_mappings[g],
@@ -2263,19 +2251,17 @@ fn write_runtime_inputs(
             Padding::NoSlot,
         )?;
     }
-    if let Some(s) = inputs.cu_seqlens_q {
-        write(
-            "cu_seqlens_q",
-            &runtime.cu_seqlens_q,
-            bytes_of(s),
-            Padding::Zero,
-        )?;
-    }
-    if let Some(s) = inputs.seq_used_k {
+    write(
+        "cu_seqlens_q",
+        &runtime.cu_seqlens_q,
+        bytes_of(inputs.cu_seqlens_q),
+        Padding::Zero,
+    )?;
+    if let Some(t) = tokens {
         write(
             "seq_used_k",
             &runtime.seq_used_k,
-            bytes_of(s),
+            bytes_of(t.seqused_k()),
             Padding::Zero,
         )?;
     }
@@ -2292,7 +2278,7 @@ fn write_runtime_inputs(
         Padding::Zero,
     )?;
     if diagnostics.trace {
-        if let Some(s) = inputs.block_tables.first() {
+        if let Some(s) = tokens.map(|t| t.block_table()) {
             eprintln!(
                 "[runtime] block_table[0][0..min(8,len)] = {:?} (len={})",
                 &s[..s.len().min(8)],
@@ -2302,14 +2288,14 @@ fn write_runtime_inputs(
         eprintln!(
             "[runtime] num_tokens = {} input_ids[0..min(8,len)] = {:?} positions[0..min(8,len)] = {:?}",
             inputs.num_tokens,
-            &inputs.input_ids[..inputs.input_ids.len().min(8)],
-            &inputs.positions[..inputs.positions.len().min(8)],
+            &input_ids[..input_ids.len().min(8)],
+            &positions[..positions.len().min(8)],
         );
     }
     // Per-KV-cache-group block tables (group 0 = full, then sliding): one row per sequence, each
     // the KV cap rung's width, the stride the tapes read them at.
-    let num_seqs = (inputs.cu_seqlens_q).map_or(1, |cu| cu.len().saturating_sub(1).max(1));
-    for (g, s) in inputs.block_tables.iter().enumerate() {
+    let num_seqs = inputs.num_seqs();
+    for (g, s) in tokens.iter().flat_map(|t| t.block_tables()).enumerate() {
         if !s.is_empty() && s.len() != num_seqs * block_table_stride.get() as usize {
             return Err(ForwardError::BlockTableWidth {
                 len: s.len(),
@@ -2328,7 +2314,7 @@ fn write_runtime_inputs(
     // un-wired, and a GPU read of that hangs past the watchdog rather than faulting.
     if let Some(int8) = &runtime.int8 {
         let mapped = int8.mapped.load(std::sync::atomic::Ordering::Relaxed);
-        let named = (inputs.block_tables.iter())
+        let named = (tokens.iter().flat_map(|t| t.block_tables()))
             .flat_map(|t| t.iter())
             .map(|&b| b & !crate::UNROTATED_BLOCK_BIT)
             .max();
@@ -2403,7 +2389,7 @@ fn write_runtime_inputs(
         write(
             "vision_cu_seqlens_full",
             &runtime.vision_cu_seqlens_full,
-            b,
+            bytes_of(b),
             Padding::Zero,
         )?;
     }
@@ -2473,6 +2459,7 @@ mod tests {
     use crate::interpreter::metal::lowered::{
         Binding, DispatchShape, KernelId, LoweredCommand, LoweredMetalTape, WeightTensor,
     };
+    use crate::interpreter::metal::{KvSlots, Positions, TokenInputs};
     use crate::tape::ids::{LayerId, SourceIx};
     use scratchy_layers::RmsNorm;
     use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
@@ -2482,6 +2469,41 @@ mod tests {
     /// The rows a step of at most 9 one-row sequences samples, its first `n` for `n` rows: every
     /// row, each its sequence's last.
     const EVERY_ROW: [u32; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+
+    /// No KV slot — the sentinel a token's KV write skips — for each token of a test step.
+    const NO_SLOT: [u32; 9] = [u32::MAX; 9];
+
+    /// `ids`' tokens at `positions` as one sequence, its keys its own: writing no KV, reading no
+    /// block table.
+    fn one_sequence<'a>(ids: &'a [u32], positions: &'a [u32]) -> Option<TokenInputs<'a>> {
+        let n = ids.len();
+        let kv = KvSlots {
+            slot_mapping: &NO_SLOT,
+            seqused_k: &bounds_of(ids)[1..],
+            block_table: &[],
+            stride: 0,
+            sliding_slot_mappings: &[],
+            sliding_block_tables: &[],
+        };
+        Some(TokenInputs::new(n, ids, Positions::Flat(positions), kv))
+    }
+
+    /// The row bounds (`cu_seqlens_q`) of [`one_sequence`] over `ids`.
+    fn bounds_of(ids: &[u32]) -> &'static [u32] {
+        const BOUNDS: [[u32; 2]; 10] = [
+            [0, 0],
+            [0, 1],
+            [0, 2],
+            [0, 3],
+            [0, 4],
+            [0, 5],
+            [0, 6],
+            [0, 7],
+            [0, 8],
+            [0, 9],
+        ];
+        &BOUNDS[ids.len()]
+    }
 
     /// The test tapes' variant: `TestWeights`' block capacity.
     const TEST_VARIANT: TapeVariant = TapeVariant {
@@ -3062,12 +3084,8 @@ mod tests {
             let inputs = ForwardInputs {
                 span_ids: None,
                 num_tokens: num_tokens as u32,
-                input_ids: &rows[..num_tokens],
-                positions: &rows[..num_tokens],
-                slot_mappings: Vec::new(),
-                cu_seqlens_q: None,
-                seq_used_k: None,
-                block_tables: Vec::new(),
+                tokens: one_sequence(&rows[..num_tokens], &rows[..num_tokens]),
+                cu_seqlens_q: bounds_of(&rows[..num_tokens]),
                 sampled_rows: &EVERY_ROW[..1],
                 gdn_state_indices: None,
                 gdn_is_fresh: None,
@@ -3144,15 +3162,19 @@ mod tests {
 
     /// A step of one query token per sequence, its `used` keys over `table`'s rows.
     fn step_over<'a>(cu: &'a [u32], used: &'a [u32], table: &'a [u32]) -> ForwardInputs<'a> {
+        let kv = KvSlots {
+            slot_mapping: &NO_SLOT,
+            seqused_k: used,
+            block_table: table,
+            stride: table.len() / used.len(),
+            sliding_slot_mappings: &[],
+            sliding_block_tables: &[],
+        };
         ForwardInputs {
             span_ids: None,
             num_tokens: 2,
-            input_ids: &[0, 0],
-            positions: &[31, 16],
-            slot_mappings: Vec::new(),
-            cu_seqlens_q: Some(cu),
-            seq_used_k: Some(used),
-            block_tables: vec![table],
+            tokens: Some(TokenInputs::new(2, &[0, 0], Positions::Flat(&[31, 16]), kv)),
+            cu_seqlens_q: cu,
             sampled_rows: &EVERY_ROW[..2],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3212,12 +3234,8 @@ mod tests {
         let inputs = ForwardInputs {
             span_ids: None,
             num_tokens: 1,
-            input_ids: &[0u32],
-            positions: &[0u32],
-            slot_mappings: Vec::new(),
-            cu_seqlens_q: None,
-            seq_used_k: None,
-            block_tables: Vec::new(),
+            tokens: one_sequence(&[0u32], &[0u32]),
+            cu_seqlens_q: bounds_of(&[0u32]),
             sampled_rows: &EVERY_ROW[..1],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3313,12 +3331,8 @@ mod tests {
             let inputs = ForwardInputs {
                 span_ids: None,
                 num_tokens: ids.len() as u32,
-                input_ids: ids,
-                positions: &positions,
-                slot_mappings: Vec::new(),
-                cu_seqlens_q: None,
-                seq_used_k: None,
-                block_tables: Vec::new(),
+                tokens: one_sequence(ids, &positions),
+                cu_seqlens_q: bounds_of(ids),
                 sampled_rows: &EVERY_ROW[..ids.len()],
                 gdn_state_indices: None,
                 gdn_is_fresh: None,
@@ -3396,12 +3410,8 @@ mod tests {
         let inputs = ForwardInputs {
             span_ids: None,
             num_tokens: 4,
-            input_ids: &[5, 0, 0, 9],
-            positions: &positions,
-            slot_mappings: Vec::new(),
-            cu_seqlens_q: None,
-            seq_used_k: None,
-            block_tables: Vec::new(),
+            tokens: one_sequence(&[5, 0, 0, 9], &positions),
+            cu_seqlens_q: bounds_of(&[5, 0, 0, 9]),
             sampled_rows: &EVERY_ROW[..4],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3453,15 +3463,19 @@ mod tests {
             )
         };
         let run = |per_seq: &[u32]| {
+            let kv = KvSlots {
+                slot_mapping: &NO_SLOT,
+                seqused_k: per_seq,
+                block_table: &[],
+                stride: 0,
+                sliding_slot_mappings: &[],
+                sliding_block_tables: &[],
+            };
             let inputs = ForwardInputs {
                 span_ids: None,
                 num_tokens: 1,
-                input_ids: &[5],
-                positions: &[0],
-                slot_mappings: Vec::new(),
-                cu_seqlens_q: Some(per_seq),
-                seq_used_k: Some(per_seq),
-                block_tables: Vec::new(),
+                tokens: Some(TokenInputs::new(1, &[5], Positions::Flat(&[0]), kv)),
+                cu_seqlens_q: per_seq,
                 sampled_rows: &EVERY_ROW[..1],
                 gdn_state_indices: None,
                 gdn_is_fresh: None,
@@ -3518,15 +3532,19 @@ mod tests {
         residency.commit();
         let guard = pool.checkout().expect("a worker");
         let token = crate::interpreter::metal::DeviceInput::token((*sampled).clone(), 0, 0);
+        let kv = KvSlots {
+            slot_mapping: &[3],
+            seqused_k: &[4],
+            block_table: &[],
+            stride: 0,
+            sliding_slot_mappings: &[],
+            sliding_block_tables: &[],
+        };
         let inputs = ForwardInputs {
             span_ids: Some(&[0]),
             num_tokens: 1,
-            input_ids: &[5],
-            positions: &[3],
-            slot_mappings: vec![&[3]],
-            cu_seqlens_q: Some(&[0, 1]),
-            seq_used_k: Some(&[4]),
-            block_tables: Vec::new(),
+            tokens: Some(TokenInputs::new(1, &[5], Positions::Flat(&[3]), kv)),
+            cu_seqlens_q: &[0, 1],
             sampled_rows: &EVERY_ROW[..1],
             gdn_state_indices: None,
             gdn_is_fresh: Some(&[0]),
@@ -3605,12 +3623,8 @@ mod tests {
         let inputs = |ids, positions, device_inputs| ForwardInputs {
             span_ids: None,
             num_tokens: <[u32]>::len(ids) as u32,
-            input_ids: ids,
-            positions,
-            slot_mappings: Vec::new(),
-            cu_seqlens_q: None,
-            seq_used_k: None,
-            block_tables: Vec::new(),
+            tokens: one_sequence(ids, positions),
+            cu_seqlens_q: bounds_of(ids),
             sampled_rows: &EVERY_ROW[..<[u32]>::len(ids)],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3711,12 +3725,8 @@ mod tests {
         let inputs = ForwardInputs {
             span_ids: None,
             num_tokens: 0,
-            input_ids: &[],
-            positions: &[],
-            slot_mappings: Vec::new(),
-            cu_seqlens_q: None,
-            seq_used_k: None,
-            block_tables: Vec::new(),
+            tokens: one_sequence(&[], &[]),
+            cu_seqlens_q: bounds_of(&[]),
             sampled_rows: &EVERY_ROW[..0],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3756,12 +3766,8 @@ mod tests {
         let inputs = ForwardInputs {
             span_ids: None,
             num_tokens: 9,
-            input_ids: &big,
-            positions: &big,
-            slot_mappings: Vec::new(),
-            cu_seqlens_q: None,
-            seq_used_k: None,
-            block_tables: Vec::new(),
+            tokens: one_sequence(&big, &big),
+            cu_seqlens_q: bounds_of(&big),
             sampled_rows: &EVERY_ROW[..9],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3811,12 +3817,8 @@ mod tests {
         let inputs = ForwardInputs {
             span_ids: None,
             num_tokens: 1, // the door picks bucket 0 (decode)
-            input_ids: &too_big,
-            positions: &[0u32],
-            slot_mappings: Vec::new(),
-            cu_seqlens_q: None,
-            seq_used_k: None,
-            block_tables: Vec::new(),
+            tokens: one_sequence(&too_big, &too_big),
+            cu_seqlens_q: bounds_of(&too_big),
             sampled_rows: &EVERY_ROW[..1],
             gdn_state_indices: None,
             gdn_is_fresh: None,

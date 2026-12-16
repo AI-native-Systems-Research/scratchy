@@ -41,8 +41,8 @@ use scratchy_target_metal::kv_cache::{BlockElems, KvCachePool};
 use scratchy_target_metal::sparse_kv::{KvMapper, SparseStores};
 use scratchy_target_metal::weights::GpuWeights;
 use scratchy_target_metal::{
-    DType, ForwardCtx, ForwardCtxHandle, ForwardDeviceHandle, GpuDevice, MetalAllocator, MetalMem,
-    PoolMem, TokenInputs, detect_device,
+    DType, ForwardCtx, ForwardCtxHandle, ForwardDeviceHandle, GpuDevice, KvSlots, MetalAllocator,
+    MetalMem, PoolMem, Positions, TokenInputs, detect_device,
 };
 use scratchy_target_metal::{MetalWeights, try_load};
 use sha2::{Digest, Sha256};
@@ -502,17 +502,23 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
     let sliding_slot_mappings: Vec<&[u32]> =
         s.slot_mappings[1..].iter().map(Vec::as_slice).collect();
     let sliding_block_tables: Vec<&[u32]> = s.block_tables[1..].iter().map(Vec::as_slice).collect();
+    let kv_slots = KvSlots {
+        slot_mapping: &s.slot_mappings[0],
+        seqused_k: &s.seqused_k,
+        block_table: &s.block_tables[0],
+        // One sequence: its row is the whole table.
+        stride: s.block_tables[0].len(),
+        sliding_slot_mappings: &sliding_slot_mappings,
+        sliding_block_tables: &sliding_block_tables,
+    };
     let ctx = ForwardCtx {
-        tokens: Some(TokenInputs {
-            input_ids: &s.ids,
-            positions: &s.positions,
-            slot_mapping: &s.slot_mappings[0],
-            seqused_k: &s.seqused_k,
-            block_table: &s.block_tables[0],
-            sliding_slot_mappings: &sliding_slot_mappings,
-            sliding_block_tables: &sliding_block_tables,
-        }),
-        cu_seqlens_q: Some(&s.cu_seqlens_q),
+        tokens: Some(TokenInputs::new(
+            n,
+            &s.ids,
+            Positions::Flat(&s.positions),
+            kv_slots,
+        )),
+        cu_seqlens_q: &s.cu_seqlens_q,
         span_ids: None,
         max_seqlen_q: n,
         max_seqlen_k: s.seqused_k[0] as usize,
@@ -526,7 +532,6 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
         pos_embeds: None,
         target_hidden: None,
         hidden_out: None,
-        vision_cu_seqlens_full: None,
         vision_cu_seqlens_window: None,
         vision_max_seqlen_full: None,
         vision_max_seqlen_window: None,

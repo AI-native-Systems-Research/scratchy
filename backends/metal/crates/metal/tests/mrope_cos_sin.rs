@@ -4,7 +4,9 @@
 //! mrope wiring). Verifies the band-split position selection, the
 //! text-token broadcast, and the row layout / dtype — all without a GPU.
 
-use scratchy_target_metal::interpreter::metal::{MetalDtype, build_mrope_cos_sin_override};
+use scratchy_target_metal::interpreter::metal::{
+    MetalDtype, Positions, Positions::Flat, Positions::Mrope, build_mrope_cos_sin_override,
+};
 
 // Qwen3.5-VL text-decoder rope params (partial rotary 0.25 * head_dim 256).
 const ROT_DIM: usize = 64;
@@ -12,8 +14,8 @@ const HALF: usize = ROT_DIM / 2; // 32 rotary pairs
 const THETA: f64 = 100_000.0;
 const SECTION: [u32; 3] = [11, 11, 10]; // T/H/W pair split (sums to HALF)
 
-fn build(positions: &[u32], n: usize) -> Vec<u8> {
-    build_mrope_cos_sin_override(positions, n, ROT_DIM, THETA, SECTION, MetalDtype::Bf16)
+fn build(positions: Positions<'_>) -> Vec<u8> {
+    build_mrope_cos_sin_override(positions, ROT_DIM, THETA, SECTION, MetalDtype::Bf16)
 }
 
 /// Each rotary pair `i` of a `[3, n]` build must equal pair `i` of a 1D
@@ -22,10 +24,10 @@ fn build(positions: &[u32], n: usize) -> Vec<u8> {
 /// identical angle math (function-vs-function, no external reference).
 #[test]
 fn band_split_picks_the_section_correct_position() {
-    let row_t = build(&[10], 1); // every pair uses pos 10
-    let row_h = build(&[100], 1); // every pair uses pos 100
-    let row_w = build(&[1000], 1); // every pair uses pos 1000
-    let row_3d = build(&[10, 100, 1000], 1); // T=10, H=100, W=1000
+    let row_t = build(Flat(&[10])); // every pair uses pos 10
+    let row_h = build(Flat(&[100])); // every pair uses pos 100
+    let row_w = build(Flat(&[1000])); // every pair uses pos 1000
+    let row_3d = build(Mrope(&[10, 100, 1000])); // T=10, H=100, W=1000
 
     let pair = |buf: &[u8], i: usize| -> ([u8; 2], [u8; 2]) {
         let cos = [buf[2 * i], buf[2 * i + 1]];
@@ -53,9 +55,9 @@ fn band_split_picks_the_section_correct_position() {
 /// macro forward hits for non-image tokens / decode).
 #[test]
 fn text_token_broadcast_equals_1d() {
-    assert_eq!(build(&[7, 7, 7], 1), build(&[7], 1));
+    assert_eq!(build(Mrope(&[7, 7, 7])), build(Flat(&[7])));
     // Multi-token broadcast: [3, 2] with all rows equal == 1D over both.
-    assert_eq!(build(&[3, 9, 3, 9, 3, 9], 2), build(&[3, 9], 2));
+    assert_eq!(build(Mrope(&[3, 9, 3, 9, 3, 9])), build(Flat(&[3, 9])));
 }
 
 /// Row layout / dtype / size: `[n, ROT_DIM]` bf16, `[cos(0..HALF) |
@@ -66,7 +68,7 @@ fn text_token_broadcast_equals_1d() {
 #[test]
 fn one_d_layout_dtype_and_size() {
     let positions = [0u32, 1, 5, 42, 4096];
-    let out = build(&positions, positions.len());
+    let out = build(Flat(&positions));
     assert_eq!(out.len(), positions.len() * ROT_DIM * 2);
 
     let row0 = &out[0..ROT_DIM * 2];

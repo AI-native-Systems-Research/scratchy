@@ -27,7 +27,7 @@ use half::bf16;
 use objc2_metal::MTLCreateSystemDefaultDevice;
 use scratchy_target_metal::kv_cache::KvCachePool;
 use scratchy_target_metal::{
-    DType, ForwardCtx, GpuDevice, GpuWeights, MetalAllocator, TokenInputs,
+    DType, ForwardCtx, GpuDevice, GpuWeights, KvSlots, MetalAllocator, Positions, TokenInputs,
 };
 use std::sync::Arc;
 
@@ -197,17 +197,18 @@ fn qwen3_py_carrier_parity() {
     // samples from.
     let lti: Vec<u32> = vec![n as u32 - 1];
 
+    let kv_slots = KvSlots {
+        slot_mapping: &slot_mapping,
+        seqused_k: &seqused_k,
+        block_table: &block_table,
+        // One sequence: its row is the whole table.
+        stride: block_table.len(),
+        sliding_slot_mappings: &[],
+        sliding_block_tables: &[],
+    };
     let ctx = ForwardCtx {
-        tokens: Some(TokenInputs {
-            input_ids: &ids,
-            positions: &pos,
-            slot_mapping: &slot_mapping,
-            seqused_k: &seqused_k,
-            block_table: &block_table,
-            sliding_slot_mappings: &[],
-            sliding_block_tables: &[],
-        }),
-        cu_seqlens_q: Some(&cu_seqlens),
+        tokens: Some(TokenInputs::new(n, &ids, Positions::Flat(&pos), kv_slots)),
+        cu_seqlens_q: &cu_seqlens,
         span_ids: None,
         max_seqlen_q: n,
         max_seqlen_k: n,
@@ -226,7 +227,6 @@ fn qwen3_py_carrier_parity() {
         pos_embeds: None,
         target_hidden: None,
         hidden_out: None,
-        vision_cu_seqlens_full: None,
         vision_cu_seqlens_window: None,
         vision_max_seqlen_full: None,
         vision_max_seqlen_window: None,

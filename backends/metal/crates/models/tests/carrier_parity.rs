@@ -53,7 +53,8 @@ mod imp {
     use scratchy_target_metal::kv_cache::KvCachePool;
     use scratchy_target_metal::try_load;
     use scratchy_target_metal::{
-        DType, ForwardCtx, GpuDevice, GpuWeights, MetalAllocator, MetalMem, TokenInputs,
+        DType, ForwardCtx, GpuDevice, GpuWeights, KvSlots, MetalAllocator, MetalMem, Positions,
+        TokenInputs,
     };
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -511,24 +512,28 @@ mod imp {
             // on the host into its own runtime buffers.
             let step_sliding_sm: Vec<&[u32]> =
                 (sliding_sm.iter()).map(|sm| &sm[start..end]).collect();
-            let step_sliding_bt: Vec<&[u32]> =
-                (sliding_bt.iter()).map(|bt| &bt[..NUM_BLOCKS]).collect();
+            let step_sliding_bt: Vec<&[u32]> = sliding_bt.iter().map(Vec::as_slice).collect();
+            let kv_slots = KvSlots {
+                slot_mapping: &slot_mapping[start..end],
+                seqused_k: &su,
+                block_table: &block_table,
+                // Row stride = NUM_BLOCKS: the pool is built with
+                // `max_blocks_per_seq = NUM_BLOCKS.max(1)`, and the macro
+                // bakes the kernel's MAX_BLOCKS_PER_SEQ from that same pool
+                // value — so host stride == kernel stride by construction
+                // (the worker's own rule).
+                stride: NUM_BLOCKS,
+                sliding_slot_mappings: &step_sliding_sm,
+                sliding_block_tables: &step_sliding_bt,
+            };
             let ctx = ForwardCtx {
-                tokens: Some(TokenInputs {
-                    input_ids: &ids[start..end],
-                    positions: &pos[start..end],
-                    slot_mapping: &slot_mapping[start..end],
-                    seqused_k: &su,
-                    // Row stride = NUM_BLOCKS: the pool is built with
-                    // `max_blocks_per_seq = NUM_BLOCKS.max(1)`, and the macro
-                    // bakes the kernel's MAX_BLOCKS_PER_SEQ from that same pool
-                    // value — so host stride == kernel stride by construction
-                    // (the worker's own rule).
-                    block_table: &block_table[..NUM_BLOCKS],
-                    sliding_slot_mappings: &step_sliding_sm,
-                    sliding_block_tables: &step_sliding_bt,
-                }),
-                cu_seqlens_q: Some(&cu),
+                tokens: Some(TokenInputs::new(
+                    len,
+                    &ids[start..end],
+                    Positions::Flat(&pos[start..end]),
+                    kv_slots,
+                )),
+                cu_seqlens_q: &cu,
                 span_ids: None,
                 max_seqlen_q: len,
                 max_seqlen_k: end,
@@ -547,7 +552,6 @@ mod imp {
                 pos_embeds: None,
                 target_hidden: None,
                 hidden_out: None,
-                vision_cu_seqlens_full: None,
                 vision_cu_seqlens_window: None,
                 vision_max_seqlen_full: None,
                 vision_max_seqlen_window: None,

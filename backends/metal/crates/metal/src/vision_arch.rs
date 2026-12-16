@@ -20,7 +20,7 @@ use crate::GpuTensor;
 use crate::OwnedTensor;
 use crate::kv_cache::KvCachePool;
 use scratchy_vision::{
-    VisionConfig, bf16_slice_as_bytes, build_cu_seqlens_i32, i32_slice_as_bytes,
+    VisionConfig, bf16_slice_as_bytes, build_cu_seqlens, i32_slice_as_bytes,
     permute_rows_block_grouped_bf16, u32_slice_as_bytes,
 };
 
@@ -158,12 +158,9 @@ impl<W: VisionArchWeights> MultimodalForward for VisionWrapper<W> {
         let half_rot = cfg.half_rot();
         let (cos_host, sin_host) = cfg.build_rope_cos_sin_bf16(&grid_thw, total_l);
 
-        let (cu_seqlens_host, max_seqlen) = build_cu_seqlens_i32(&grid_thw);
-        let cu_seqlens = device.alloc_gpu_tensor_from_host(
-            &[cu_seqlens_host.len()],
-            DType::I32,
-            i32_slice_as_bytes(&cu_seqlens_host),
-        );
+        // The per-image segmentation every layer's attention reads: the forward's own
+        // `cu_seqlens_q` (a windowed tower's full-attention layers too).
+        let (cu_seqlens_q, max_seqlen) = build_cu_seqlens(&grid_thw);
 
         // ── Window-attention dispatch (Qwen2.5-VL family) ──────────
         //
@@ -320,16 +317,13 @@ impl<W: VisionArchWeights> MultimodalForward for VisionWrapper<W> {
                 (None, None, None, None)
             };
 
-        // The segmentation's i32 boundaries, bit for bit as the u32 words the forward writes.
-        let cu_seqlens_q: Vec<u32> = cu_seqlens_host.iter().map(|&c| c as u32).collect();
         let pixels_view = unsafe { pixels.as_view() };
-        let cu_view = unsafe { cu_seqlens.as_view() };
         let cos_view = unsafe { cos.as_view() };
         let sin_view = unsafe { sin.as_view() };
         // A vision encoder has no token ids, positions or paged KV cache.
         let ctx = ForwardCtx {
             tokens: None,
-            cu_seqlens_q: Some(&cu_seqlens_q),
+            cu_seqlens_q: &cu_seqlens_q,
             span_ids: None,
             max_seqlen_q: max_seqlen,
             max_seqlen_k: 0,
@@ -349,10 +343,6 @@ impl<W: VisionArchWeights> MultimodalForward for VisionWrapper<W> {
             pos_embeds: pos_embeds_view,
             target_hidden: None,
             hidden_out: None,
-            // Qwen2.5-VL: `cu_seqlens_full` is the same per-image segmentation
-            // as `cu_seqlens_q` above (the window permutation preserves
-            // per-image boundaries). Reuse the same GpuTensor view.
-            vision_cu_seqlens_full: window_dispatch.as_ref().map(|_| cu_view),
             vision_cu_seqlens_window: cu_window_view,
             vision_max_seqlen_full: window_dispatch.as_ref().map(|_| max_seqlen),
             vision_max_seqlen_window: max_seqlen_window_opt,

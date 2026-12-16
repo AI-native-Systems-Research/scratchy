@@ -22,53 +22,204 @@ use super::worker::WorkerError;
 use crate::tape::ids::MaxBlocksPerSeq;
 use scratchy_core_common::sampled_rows::{EmptySequence, SampledRows};
 
+/// A forward's token positions, cut to its tokens by [`TokenInputs::new`].
+#[derive(Clone, Copy, Debug)]
+pub enum Positions<'a> {
+    /// One position per token, `[num_tokens]`: every rotary band at the token's one position.
+    Flat(&'a [u32]),
+    /// MRoPE's (T, H, W) coordinates, `[3, num_tokens]` row-major: an image-bearing step of an
+    /// MRoPE arch (Qwen3.5-VL), whose rotary bands each read their own row.
+    Mrope(&'a [u32]),
+}
+
+impl<'a> Positions<'a> {
+    /// The positions a step's request holds for `num_tokens` tokens: MRoPE's `[3, num_tokens]`
+    /// rows when it holds three a token (the worker builds those for an image-bearing step of an
+    /// MRoPE arch), else one a token.
+    pub fn of_step(all: &'a [u32], num_tokens: usize) -> Self {
+        if num_tokens > 0 && all.len() == 3 * num_tokens {
+            Self::Mrope(all)
+        } else {
+            Self::Flat(all)
+        }
+    }
+
+    /// The same positions over the first `num_tokens` tokens.
+    fn cut(self, num_tokens: usize) -> Self {
+        match self {
+            Self::Flat(p) => Self::Flat(&p[..num_tokens]),
+            Self::Mrope(p) => Self::Mrope(&p[..3 * num_tokens]),
+        }
+    }
+
+    /// The tokens they position.
+    pub fn num_tokens(self) -> usize {
+        match self {
+            Self::Flat(p) => p.len(),
+            Self::Mrope(p) => p.len() / 3,
+        }
+    }
+
+    /// One position a token — MRoPE's temporal row — what a 1-D rope reads.
+    pub fn one_per_token(self) -> &'a [u32] {
+        match self {
+            Self::Flat(p) => p,
+            Self::Mrope(p) => &p[..p.len() / 3],
+        }
+    }
+
+    /// Token `t`'s (T, H, W) coordinates: its one position in every band when flat.
+    pub fn coordinates(self, t: usize) -> (u32, u32, u32) {
+        match self {
+            Self::Flat(p) => (p[t], p[t], p[t]),
+            Self::Mrope(p) => {
+                let n = p.len() / 3;
+                (p[t], p[n + t], p[2 * n + t])
+            }
+        }
+    }
+}
+
+/// A paged step's KV addressing, whole as its request holds it: what [`TokenInputs::new`] cuts
+/// to the step's tokens and `[num_seqs, stride]` tables.
+#[derive(Clone, Copy)]
+pub struct KvSlots<'a> {
+    /// Group 0's KV slot per token, at least the step's tokens.
+    pub slot_mapping: &'a [u32],
+    /// Each sequence's used KV length, `[num_seqs]`: it names the step's sequences.
+    pub seqused_k: &'a [u32],
+    /// Group 0's block table, at least `[num_seqs, stride]`.
+    pub block_table: &'a [u32],
+    /// Every group's block-table row width.
+    pub stride: usize,
+    /// Sliding KV-cache groups (gemma4 SWA): group `s + 1`'s slot mapping at `s`, as
+    /// [`Self::slot_mapping`]. Empty on a model of one group.
+    pub sliding_slot_mappings: &'a [&'a [u32]],
+    /// Group `s + 1`'s block table at `s`, as [`Self::block_table`].
+    pub sliding_block_tables: &'a [&'a [u32]],
+}
+
+/// A paged decoder forward's step inputs: its tokens' ids, positions and KV slots, and the
+/// per-sequence KV lengths and `[num_seqs, stride]` block tables those slots belong to, every one
+/// a borrowed host slice the forward writes into its runtime input buffers (no device buffer
+/// carries one). [`Self::new`] is the one place they are cut to the step's shape: every reader
+/// reads exactly the step's tokens and rows.
+#[derive(Clone, Copy)]
+pub struct TokenInputs<'a> {
+    input_ids: &'a [u32],
+    positions: Positions<'a>,
+    kv: KvSlots<'a>,
+}
+
+impl<'a> TokenInputs<'a> {
+    /// The step of `num_tokens` tokens over `kv.seqused_k`'s sequences: each per-token input cut
+    /// to `num_tokens`, each block table to `[num_seqs, kv.stride]`.
+    pub fn new(
+        num_tokens: usize,
+        input_ids: &'a [u32],
+        positions: Positions<'a>,
+        kv: KvSlots<'a>,
+    ) -> Self {
+        let table = kv.seqused_k.len() * kv.stride;
+        Self {
+            input_ids: &input_ids[..num_tokens],
+            positions: positions.cut(num_tokens),
+            kv: KvSlots {
+                slot_mapping: &kv.slot_mapping[..num_tokens],
+                block_table: &kv.block_table[..table],
+                ..kv
+            },
+        }
+    }
+
+    /// The same step read at `positions` instead: an MRoPE forward's, whose rope reads each
+    /// token's own rotary row, at its index.
+    pub fn at_positions<'b>(self, positions: Positions<'b>) -> TokenInputs<'b>
+    where
+        'a: 'b,
+    {
+        TokenInputs {
+            input_ids: self.input_ids,
+            positions,
+            kv: self.kv,
+        }
+    }
+
+    /// The step's tokens.
+    pub fn num_tokens(&self) -> usize {
+        self.input_ids.len()
+    }
+
+    /// `[num_tokens]` token ids.
+    pub fn input_ids(&self) -> &'a [u32] {
+        self.input_ids
+    }
+
+    /// The tokens' positions.
+    pub fn positions(&self) -> Positions<'a> {
+        self.positions
+    }
+
+    /// `[num_seqs]` used KV length per sequence.
+    pub fn seqused_k(&self) -> &'a [u32] {
+        self.kv.seqused_k
+    }
+
+    /// Every group's block-table row width.
+    pub fn stride(&self) -> usize {
+        self.kv.stride
+    }
+
+    /// Each KV-cache group's `[num_tokens]` slot mapping, in group order (group 0, then the
+    /// sliding groups).
+    pub fn slot_mappings(&self) -> impl Iterator<Item = &'a [u32]> + use<'a> {
+        let n = self.num_tokens();
+        let sliding = self.kv.sliding_slot_mappings.iter().map(move |s| &s[..n]);
+        std::iter::once(self.kv.slot_mapping).chain(sliding)
+    }
+
+    /// Each KV-cache group's `[num_seqs, stride]` block table, in group order.
+    pub fn block_tables(&self) -> impl Iterator<Item = &'a [u32]> + use<'a> {
+        let len = self.kv.block_table.len();
+        let sliding = self.kv.sliding_block_tables.iter().map(move |t| &t[..len]);
+        std::iter::once(self.kv.block_table).chain(sliding)
+    }
+
+    /// Group 0's (full attention's) `[num_seqs, stride]` block table.
+    pub fn block_table(&self) -> &'a [u32] {
+        self.kv.block_table
+    }
+}
+
 /// One forward step's runtime inputs.
 ///
 /// The bucket chosen at the door ([`super::bucket::bucket`])
 /// determines which slices the active tape's commands consume. Buckets
-/// that don't reference a particular runtime buffer (e.g. a decode
-/// bucket has no `cu_seqlens_q`) accept `None` for that field — the
+/// that don't reference a particular runtime buffer accept `None` for that field — the
 /// forward path only copies fields the caller provides. Validation
 /// against the worker's runtime buffer sizes happens before any GPU
 /// work is submitted, so a malformed input never partially executes.
 ///
 /// `num_tokens` is the *real* token count for this step. It selects
-/// the bucket (smallest `bucket_m >= num_tokens`) and bounds how many
-/// elements of each per-token array (`input_ids`, `positions`,
-/// `slot_mapping`) are meaningful. The shader still processes
+/// the bucket (smallest `bucket_m >= num_tokens`). The shader still processes
 /// `bucket_m` work units — anything past `num_tokens` is padding the
 /// worker fills with whatever was last in the runtime buffer; the
 /// model owns interpreting the result for `[0, num_tokens)` only.
 pub struct ForwardInputs<'a> {
     /// Number of real tokens this step processes.
     pub num_tokens: u32,
-    /// `[num_tokens]` u32 — token ids to embed.
-    pub input_ids: &'a [u32],
-    /// `[num_tokens]` u32 — RoPE position per token.
-    pub positions: &'a [u32],
-    /// Per-KV-cache-GROUP `[num_tokens]` u32 slot_mappings (vLLM hybrid
-    /// layout). One entry per group in group order (group 0 = full); empty
-    /// for buckets that don't append KV. Uniform models pass a single-element
-    /// vec (byte-identical to the pre-hybrid `slot_mapping`); gemma4 SWA passes
-    /// `1 + N` (full encoded with `GLOBAL_BLOCK_SIZE`, sliding with
-    /// `BLOCK_SIZE`). The pool writes `slot_mappings[g]` into
-    /// `RuntimeBindings::slot_mappings[g]`.
-    pub slot_mappings: Vec<&'a [u32]>,
-    /// `[batch+1]` u32 — prefill-only cumulative sequence boundaries.
-    /// `None` for decode buckets.
-    pub cu_seqlens_q: Option<&'a [u32]>,
-    /// `[batch]` u32 — current K-axis used length per sequence.
-    /// Required for decode buckets (read by `AttentionViaCache`);
-    /// `None` for first-token-only prefill.
-    pub seq_used_k: Option<&'a [u32]>,
+    /// A paged decoder's token inputs and KV tables, all at once; `None` on a vision tower, which
+    /// reads pixels / freqs / [`Self::cu_seqlens_q`] instead. The pool writes each KV-cache
+    /// group's slot mapping and block table into `RuntimeBindings::slot_mappings[g]` /
+    /// `block_tables[g]`.
+    pub tokens: Option<TokenInputs<'a>>,
+    /// `[num_seqs + 1]` u32 — cumulative sequence boundaries of the forward's rows (a decoder's
+    /// sequences, a tower's images).
+    pub cu_seqlens_q: &'a [u32],
     /// `[num_logical_blocks]` u32 — per-block SPAN LABEL for block-diagonal
     /// span attention (`0` = shared/query, `k+1` = k-th Relocatable span).
     /// `None` ⇒ no spans ⇒ the kernel's span buffer stays zeroed (mask inert).
     pub span_ids: Option<&'a [u32]>,
-    /// Per-KV-cache-GROUP `[batch, max_blocks]` u32 block tables (group
-    /// order; group 0 = full). Empty when no paged read. Same single-vs-N
-    /// contract as [`Self::slot_mappings`].
-    pub block_tables: Vec<&'a [u32]>,
     /// `[num_sample_rows]` u32 — the rows the forward samples, ascending: each sequence's last,
     /// every row of a sequence verifying drafts. Python vLLM's `logits_indices`. The forward
     /// leaves their logits at the front of its logits buffer, row `i` sampled row `i`'s. A caller
@@ -89,9 +240,9 @@ pub struct ForwardInputs<'a> {
     /// of element dtype.
     pub vision_rope_freqs: Option<&'a [u8]>,
     /// Qwen2.5-VL windowed attention: per-image cu_seqlens for the
-    /// FULL-attention layers (i32 bytes, `cu_seqlens_kind = 1`).
+    /// FULL-attention layers (`cu_seqlens_kind = 1`): the forward's [`Self::cu_seqlens_q`].
     /// `None` for non-windowed towers.
-    pub vision_cu_seqlens_full: Option<&'a [u8]>,
+    pub vision_cu_seqlens_full: Option<&'a [u32]>,
     /// Qwen2.5-VL windowed attention: per-window cu_seqlens for the
     /// window-attention layers (i32 bytes, `cu_seqlens_kind = 2`).
     pub vision_cu_seqlens_window: Option<&'a [u8]>,
@@ -158,17 +309,15 @@ impl ForwardInputs<'_> {
     }
 
     /// The rows a forward samples when its caller names none: each sequence `cu_seqlens_q` bounds'
-    /// last row, as the serving engine's steps sample them ([`SampledRows::of`]) — every row of
-    /// `num_tokens`, a step that names no sequences being one token each. Refused for a sequence
-    /// of no rows, which has none to sample.
-    pub fn last_rows(
-        cu_seqlens_q: Option<&[u32]>,
-        num_tokens: u32,
-    ) -> Result<SampledRows, EmptySequence> {
-        match cu_seqlens_q {
-            Some(cu) => SampledRows::of(cu, |_| false),
-            None => SampledRows::of(&(0..=num_tokens).collect::<Vec<u32>>(), |_| false),
-        }
+    /// last row, as the serving engine's steps sample them ([`SampledRows::of`]). Refused for a
+    /// sequence of no rows, which has none to sample.
+    pub fn last_rows(cu_seqlens_q: &[u32]) -> Result<SampledRows, EmptySequence> {
+        SampledRows::of(cu_seqlens_q, |_| false)
+    }
+
+    /// The sequences the forward's rows belong to, from [`Self::cu_seqlens_q`]: at least one.
+    pub fn num_seqs(&self) -> usize {
+        self.cu_seqlens_q.len().saturating_sub(1).max(1)
     }
 }
 
@@ -454,14 +603,12 @@ impl InFlight {
 /// `f32`, then cast; that builder's angle addition lands on the same bf16),
 /// so the 1D (text) case matches the static table to the bit.
 ///
-/// `positions` is either `[n_tokens]` (1D — every band uses the same
-/// position, e.g. pure-text / decode) or `[3·n_tokens]` (MRoPE: rows
-/// T,H,W). `mrope_section` is the `[T, H, W]` rotary-pair split (sums to
-/// `rot_dim/2`); pair `i` rotates under T if `i < T`, H if `i < T+H`, else
-/// W. No-scaling only (Qwen3.5-VL is partial-rotary with no rope_scaling).
+/// A row a token of `positions`: `Flat` (every band at the token's one position, e.g. pure
+/// text / decode) or `Mrope` (rows T,H,W). `mrope_section` is the `[T, H, W]` rotary-pair split
+/// (sums to `rot_dim/2`); pair `i` rotates under T if `i < T`, H if `i < T+H`, else W.
+/// No-scaling only (Qwen3.5-VL is partial-rotary with no rope_scaling).
 pub fn build_mrope_cos_sin_override(
-    positions: &[u32],
-    n_tokens: usize,
+    positions: Positions<'_>,
     rot_dim: usize,
     rope_theta: f64,
     mrope_section: [u32; 3],
@@ -469,8 +616,7 @@ pub fn build_mrope_cos_sin_override(
 ) -> Vec<u8> {
     use super::lowered::MetalDtype;
     let half = rot_dim / 2;
-    // `[3, n]` (band-split) vs `[n]` (broadcast all bands to one position).
-    let is_3d = positions.len() == 3 * n_tokens;
+    let n_tokens = positions.num_tokens();
     // inv_freq[i] = 1 / θ^(2i/rot_dim) — identical to the RotaryCache builder.
     let inv_freqs: Vec<f64> = (0..half)
         .map(|i| 1.0 / rope_theta.powf(2.0 * i as f64 / rot_dim as f64))
@@ -489,16 +635,7 @@ pub fn build_mrope_cos_sin_override(
         out[idx * 2..idx * 2 + 2].copy_from_slice(&bytes);
     };
     for t in 0..n_tokens {
-        let (pos_t, pos_h, pos_w) = if is_3d {
-            (
-                positions[t],
-                positions[n_tokens + t],
-                positions[2 * n_tokens + t],
-            )
-        } else {
-            let p = positions.get(t).copied().unwrap_or(0);
-            (p, p, p)
-        };
+        let (pos_t, pos_h, pos_w) = positions.coordinates(t);
         let row = t * rot_dim;
         for (i, &inv_f) in inv_freqs.iter().enumerate() {
             let pos = if i < sec0 {

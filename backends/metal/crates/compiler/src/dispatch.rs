@@ -113,7 +113,9 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             let variant_ident = a.variant_ident.clone();
             let model_ident = &a.model_ident;
             quote! {
-                Weights::#variant_ident(_) => #model_ident::metal_rope_rows(positions, positions.len()),
+                Weights::#variant_ident(_) => #model_ident::metal_rope_rows(
+                    ::scratchy_target_metal::interpreter::metal::Positions::Flat(positions),
+                ),
             }
         })
         .collect();

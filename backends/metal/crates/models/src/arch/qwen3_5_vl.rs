@@ -61,7 +61,7 @@ mod green_gate {
     use scratchy_target_metal::kv_cache::KvCachePool;
     use scratchy_target_metal::{DType, GpuDevice, GpuWeights, MetalAllocator};
     use scratchy_target_metal::{ForwardCtx, VisionArchWeights};
-    use scratchy_vision::{bf16_slice_as_bytes, build_cu_seqlens_i32, f32_slice_as_bytes};
+    use scratchy_vision::{bf16_slice_as_bytes, build_cu_seqlens, f32_slice_as_bytes};
     use std::sync::Arc;
 
     const SNAPSHOT: &str = concat!(
@@ -220,7 +220,7 @@ mod green_gate {
         );
 
         // cu_seqlens [0, 256], one segment (the single image).
-        let (cu_host, max_seqlen) = build_cu_seqlens_i32(&grid_thw);
+        let (cu_seqlens_q, max_seqlen) = build_cu_seqlens(&grid_thw);
 
         // kv_cache placeholder — vision body never reads it.
         let kv = KvCachePool::empty_for_vision();
@@ -232,10 +232,9 @@ mod green_gate {
         let cos_view = unsafe { cos.as_view() };
         let sin_view = unsafe { sin.as_view() };
         let freqs_view = unsafe { freqs.as_view() };
-        let cu_seqlens_q: Vec<u32> = cu_host.iter().map(|&c| c as u32).collect();
         let ctx = ForwardCtx {
             tokens: None,
-            cu_seqlens_q: Some(&cu_seqlens_q),
+            cu_seqlens_q: &cu_seqlens_q,
             span_ids: None,
             max_seqlen_q: max_seqlen,
             max_seqlen_k: 0,
@@ -249,7 +248,6 @@ mod green_gate {
             pos_embeds: Some(pos_view),
             target_hidden: None,
             hidden_out: None,
-            vision_cu_seqlens_full: None,
             vision_cu_seqlens_window: None,
             vision_max_seqlen_full: None,
             vision_max_seqlen_window: None,

@@ -3337,20 +3337,23 @@ fn metal_chain_dispatch(
     // sampled rows (each sequence's last) are all of them, and the lm_head
     // runs over every row with no slice to gate.
     // Draft K-step chain is single-group (no SWA ring) — no sliding groups.
-    // Its iter-0 inputs are the request's host slices: one position per token, the step's
-    // `[num_reqs, stride]` block table.
+    // Its iter-0 inputs are the request's host slices, one position a token.
     let ctx = scratchy_target_metal::ForwardCtx {
-        tokens: Some(scratchy_target_metal::TokenInputs {
-            input_ids: req.input_ids,
-            positions: &req.positions[..req.num_tokens],
-            slot_mapping: req.slot_mapping,
-            seqused_k: req.seqused_k,
-            block_table: &req.block_table[..num_reqs * req.block_table_stride],
-            // This path (non-paged / draft warmup) has no sliding groups.
-            sliding_slot_mappings: &[],
-            sliding_block_tables: &[],
-        }),
-        cu_seqlens_q: Some(req.cu_seqlens_q),
+        tokens: Some(scratchy_target_metal::TokenInputs::new(
+            req.num_tokens,
+            req.input_ids,
+            scratchy_target_metal::Positions::Flat(req.positions),
+            scratchy_target_metal::KvSlots {
+                slot_mapping: req.slot_mapping,
+                seqused_k: req.seqused_k,
+                block_table: req.block_table,
+                stride: req.block_table_stride,
+                // This path (non-paged / draft warmup) has no sliding groups.
+                sliding_slot_mappings: &[],
+                sliding_block_tables: &[],
+            },
+        )),
+        cu_seqlens_q: req.cu_seqlens_q,
         span_ids: None,
         max_seqlen_q: req.max_seqlen_q,
         max_seqlen_k: req.max_seqlen_k,
@@ -3365,7 +3368,6 @@ fn metal_chain_dispatch(
         pos_embeds: None,
         target_hidden: None,
         hidden_out: None,
-        vision_cu_seqlens_full: None,
         vision_cu_seqlens_window: None,
         vision_max_seqlen_full: None,
         vision_max_seqlen_window: None,
@@ -3768,8 +3770,6 @@ impl MetalWorker {
         .as_ref()
         .ok_or_else(|| BackendError::Backend("argmax_kernels not built".into()))?;
 
-        let num_reqs = req.cu_seqlens_q.len().saturating_sub(1);
-
         // ── 1. Build ForwardCtx + run forward ────────────────────────────
         // Disjoint borrows: `model_ref`/`kv_cache_ref`/`argmax_kernels`
         // are immutable references into `self`; `device_mut` is a
@@ -3822,19 +3822,23 @@ impl MetalWorker {
             ))
         });
         let hidden_capture = std::cell::RefCell::new(Vec::new());
-        // The step's inputs are the request's host slices: positions whole (MRoPE's `[3, n]`
-        // too), the `[num_reqs, stride]` block table.
+        // The step's inputs are the request's host slices: its own positions (MRoPE's `[3, n]`
+        // on an image-bearing step) and every KV-cache group's tables.
         let ctx = scratchy_target_metal::ForwardCtx {
-            tokens: Some(scratchy_target_metal::TokenInputs {
-                input_ids: req.input_ids,
-                positions: req.positions,
-                slot_mapping: req.slot_mapping,
-                seqused_k: req.seqused_k,
-                block_table: &req.block_table[..num_reqs * req.block_table_stride],
-                sliding_slot_mappings: req.sliding_slot_mappings,
-                sliding_block_tables: req.sliding_block_tables,
-            }),
-            cu_seqlens_q: Some(req.cu_seqlens_q),
+            tokens: Some(scratchy_target_metal::TokenInputs::new(
+                req.num_tokens,
+                req.input_ids,
+                scratchy_target_metal::Positions::of_step(req.positions, req.num_tokens),
+                scratchy_target_metal::KvSlots {
+                    slot_mapping: req.slot_mapping,
+                    seqused_k: req.seqused_k,
+                    block_table: req.block_table,
+                    stride: req.block_table_stride,
+                    sliding_slot_mappings: req.sliding_slot_mappings,
+                    sliding_block_tables: req.sliding_block_tables,
+                },
+            )),
+            cu_seqlens_q: req.cu_seqlens_q,
             span_ids: req.span_ids,
             max_seqlen_q: req.max_seqlen_q,
             max_seqlen_k: req.max_seqlen_k,
@@ -3857,7 +3861,6 @@ impl MetalWorker {
                 rows: hidden_rows,
                 out: &hidden_capture,
             }),
-            vision_cu_seqlens_full: None,
             vision_cu_seqlens_window: None,
             vision_max_seqlen_full: None,
             vision_max_seqlen_window: None,
@@ -5481,21 +5484,24 @@ fn head_ctx<'c>(
     device_inputs: &'c [DeviceInput],
     reads: scratchy_target_metal::ForwardReads,
 ) -> scratchy_target_metal::ForwardCtx<'c> {
-    let (n, num_seqs) = (req.num_tokens, req.seqused_k.len());
-    // The request's host slices, cut to the head's shapes: one position per token, a
-    // `[num_seqs, stride]` block table.
+    let num_seqs = req.seqused_k.len();
+    // The request's host slices, one position a token.
     scratchy_target_metal::ForwardCtx {
-        tokens: Some(scratchy_target_metal::TokenInputs {
-            input_ids: req.input_ids,
-            positions: &req.positions[..n],
-            slot_mapping: req.slot_mapping,
-            seqused_k: req.seqused_k,
-            block_table: &req.block_table[..num_seqs * req.block_table_stride],
-            // A head reading its target's KV reads each layer's group's table (gemma4 SWA).
-            sliding_slot_mappings: req.sliding_slot_mappings,
-            sliding_block_tables: req.sliding_block_tables,
-        }),
-        cu_seqlens_q: Some(&req.cu_seqlens_q[..num_seqs + 1]),
+        tokens: Some(scratchy_target_metal::TokenInputs::new(
+            req.num_tokens,
+            req.input_ids,
+            scratchy_target_metal::Positions::Flat(req.positions),
+            scratchy_target_metal::KvSlots {
+                slot_mapping: req.slot_mapping,
+                seqused_k: req.seqused_k,
+                block_table: req.block_table,
+                stride: req.block_table_stride,
+                // A head reading its target's KV reads each layer's group's table (gemma4 SWA).
+                sliding_slot_mappings: req.sliding_slot_mappings,
+                sliding_block_tables: req.sliding_block_tables,
+            },
+        )),
+        cu_seqlens_q: &req.cu_seqlens_q[..num_seqs + 1],
         span_ids: None,
         max_seqlen_q: req.max_seqlen_q,
         max_seqlen_k: req.max_seqlen_k,
@@ -5509,7 +5515,6 @@ fn head_ctx<'c>(
         pos_embeds: None,
         target_hidden: None,
         hidden_out: None,
-        vision_cu_seqlens_full: None,
         vision_cu_seqlens_window: None,
         vision_max_seqlen_full: None,
         vision_max_seqlen_window: None,
@@ -8523,21 +8528,23 @@ impl Worker for MetalWorker {
                         let dm = unsafe { &*dm_fat_reassembled };
                         let dkv: &KvCachePool =
                             unsafe { &*(dkv_addr as *const KvCachePool) };
-                        // The host slices it reads: one position per token, the step's
-                        // `[num_reqs, stride]` block table.
+                        // The host slices it reads, one position a token.
                         let ctx = scratchy_target_metal::ForwardCtx {
-                            tokens: Some(scratchy_target_metal::TokenInputs {
-                                input_ids: lock_input_ids.as_slice(),
-                                positions: &lock_positions[..lock_num_tokens],
-                                slot_mapping: lock_slot_mapping.as_slice(),
-                                seqused_k: lock_seqused_k.as_slice(),
-                                block_table: &lock_block_table
-                                    [..lock_num_reqs * lock_block_table_stride],
-                                // Spec-9 chain is single-group (no sliding groups).
-                                sliding_slot_mappings: &[],
-                                sliding_block_tables: &[],
-                            }),
-                            cu_seqlens_q: Some(lock_cu_seqlens.as_slice()),
+                            tokens: Some(scratchy_target_metal::TokenInputs::new(
+                                lock_num_tokens,
+                                lock_input_ids,
+                                scratchy_target_metal::Positions::Flat(lock_positions),
+                                scratchy_target_metal::KvSlots {
+                                    slot_mapping: lock_slot_mapping,
+                                    seqused_k: lock_seqused_k,
+                                    block_table: lock_block_table,
+                                    stride: lock_block_table_stride,
+                                    // Spec-9 chain is single-group (no sliding groups).
+                                    sliding_slot_mappings: &[],
+                                    sliding_block_tables: &[],
+                                },
+                            )),
+                            cu_seqlens_q: lock_cu_seqlens,
                             span_ids: None,
                             max_seqlen_q: lock_max_q,
                             max_seqlen_k: lock_max_k,
@@ -8552,7 +8559,6 @@ impl Worker for MetalWorker {
                             pos_embeds: None,
                             target_hidden: None,
                             hidden_out: None,
-                            vision_cu_seqlens_full: None,
                             vision_cu_seqlens_window: None,
                             vision_max_seqlen_full: None,
                             vision_max_seqlen_window: None,

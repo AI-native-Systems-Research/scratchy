@@ -15,6 +15,7 @@
 //! field (metal is single-device).
 
 use crate::TensorView;
+use crate::interpreter::metal::TokenInputs;
 use crate::kv_cache::KvCachePool;
 use scratchy_state_decoder_gdn::pool::GdnStatePool;
 
@@ -28,48 +29,19 @@ pub struct HiddenRowsOut<'a> {
     pub out: &'a std::cell::RefCell<Vec<u8>>,
 }
 
-/// A paged decoder forward's step inputs: the per-token ids, positions and KV slots, and the
-/// per-sequence KV lengths and block tables those slots belong to. Every one is a borrowed host
-/// slice: the forward reads them on the host and writes them into its runtime input buffers, so
-/// no device buffer ever carries one. A forward has all of them or none
-/// ([`ForwardCtx::tokens`]).
-#[derive(Clone, Copy)]
-pub struct TokenInputs<'a> {
-    /// The step's token ids (`[n_tokens]` u32, read up to the forward's token count).
-    pub input_ids: &'a [u32],
-    /// Positions. Text arches: `[n_tokens]` u32. MRoPE arches
-    /// (Qwen2-VL etc.): `[3, n_tokens]` u32 — rows are (T, H, W) coordinates, the slice's
-    /// whole length read for the rope rows.
-    pub positions: &'a [u32],
-    /// `[n_tokens]` u32 KV slot per token (read up to the forward's token count).
-    pub slot_mapping: &'a [u32],
-    /// `[num_seqs]` u32, read whole.
-    pub seqused_k: &'a [u32],
-    /// `[num_seqs, stride]` u32 block ids, read whole: exactly the step's rows.
-    pub block_table: &'a [u32],
-    /// Sliding KV-cache groups (gemma4 SWA): per SLIDING group, the
-    /// slot_mapping + block table for that group's local layers. vLLM's
-    /// group-shared layout has N sliding groups (gemma4: 5); group 0 (full)
-    /// uses [`Self::slot_mapping`] / [`Self::block_table`]. Empty on non-SWA
-    /// models. Index `s` here is KV-cache group `s + 1`. Each group's slot mapping is read up to
-    /// the forward's token count, its block table up to [`Self::block_table`]'s length (every
-    /// group shares its `[num_seqs, stride]` shape).
-    pub sliding_slot_mappings: &'a [&'a [u32]],
-    pub sliding_block_tables: &'a [&'a [u32]],
-}
-
 /// Ambient runtime args the emitted forward fn needs. The caller builds a
 /// `ForwardCtx` per forward call and passes it in. Fields are the union of what
 /// any ported kernel needs at invocation time; new kernels can reference new
 /// fields, which is the extension point. RoPE caches live on the emitted
 /// per-arch `Weights` struct (built inside `Weights::load`), not threaded here.
 pub struct ForwardCtx<'a> {
-    /// A paged decoder's per-token step inputs and the KV tables they address, all at once:
-    /// `Some` on every decoder forward, `None` on a vision tower (which consumes pixels / freqs /
-    /// cu_seqlens instead). One `Option` so the decoder-or-tower fact is stated once.
+    /// A paged decoder's per-token step inputs and the KV tables they address, all at once, cut
+    /// to the step's shape ([`TokenInputs::new`]): `Some` on every decoder forward, `None` on a
+    /// vision tower (which consumes pixels / freqs / cu_seqlens instead).
     pub tokens: Option<TokenInputs<'a>>,
-    /// `[num_seqs + 1]` u32, read whole. Its own field: a vision tower segments by it too.
-    pub cu_seqlens_q: Option<&'a [u32]>,
+    /// `[num_seqs + 1]` u32 cumulative row boundaries, read whole: a decoder's sequences, a
+    /// tower's images. Every forward segments its rows by it.
+    pub cu_seqlens_q: &'a [u32],
     /// Per-TOKEN SPAN LABEL for block-diagonal span attention (`0` =
     /// shared/query — attends everything; `first_token+1` = a Relocatable span —
     /// attends only `[first_token, q_pos]`). One entry per token (NOT per block),
@@ -128,13 +100,11 @@ pub struct ForwardCtx<'a> {
     /// Rows of this forward's final hidden states to copy out — the next input of an MTP head.
     /// `None` for every forward no head reads.
     pub hidden_out: Option<HiddenRowsOut<'a>>,
-    /// Qwen2.5-VL: cu_seqlens for the per-image full-frame segmentation.
-    /// `None` outside windowed-attention vision arches.
-    pub vision_cu_seqlens_full: Option<TensorView<'a>>,
-    /// Qwen2.5-VL: cu_seqlens for the per-window segmentation. Same `None`
-    /// semantics as [`Self::vision_cu_seqlens_full`].
+    /// Qwen2.5-VL: cu_seqlens for the per-window segmentation. `None` outside
+    /// windowed-attention vision arches; `Some`, the tower's full-attention layers read the
+    /// per-image segmentation, [`Self::cu_seqlens_q`].
     pub vision_cu_seqlens_window: Option<TensorView<'a>>,
-    /// Qwen2.5-VL: max segment length under [`Self::vision_cu_seqlens_full`].
+    /// Qwen2.5-VL: max segment length under [`Self::cu_seqlens_q`], on a windowed tower.
     pub vision_max_seqlen_full: Option<usize>,
     /// Qwen2.5-VL: max segment length under [`Self::vision_cu_seqlens_window`].
     pub vision_max_seqlen_window: Option<usize>,
