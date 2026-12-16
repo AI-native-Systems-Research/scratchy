@@ -18,6 +18,9 @@
 
 use crate::extent::{DimId, Dims, Extent};
 use crate::subtile_ir::{Arch, EwKind, NeoX, OpStage, RopeForm, SourceShape, SubOp};
+/// The facts a [`Scheme`] and a kernel [`Row`] are stated in, for a target's row tables.
+pub use scratchy_tensors::stored as facts;
+pub use scratchy_tensors::stored::{BlockLaw, Row, Scheme};
 
 /// One input edge of an op: a prior op's output, or an external source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,45 +31,119 @@ pub enum InputRef {
     Ext(usize),
 }
 
-/// How a [`SubOp::MatmulTile`]'s WEIGHT is stored and matmul'd — the weight's quantization scheme AS A
-/// TYPE. Deliberately NOT a bool: a bool can only say fp8-or-not, and the moment int4 weights land
-/// ("we will have int4 weights soon") a second `weight_int4: bool` makes `weight_fp8 && weight_int4` a
-/// nonsensical-but-constructible state. The `#[forward]` macro maps this at EXPANSION time from the
-/// weight's `StorageFormat` (the scheme is already known at compile time — no need to launder it through
-/// a runtime bool), and the SDSC emitter matches it EXHAUSTIVELY: adding a scheme is a `cargo build`
-/// error at every lowering site until it is handled (guard-driven), never a silent misread-as-dense.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GemmWeight {
-    /// Dense bf16/fp16 weight. Matmul inputs: `[act, weight]` (arity-2). The path every dense model takes.
-    Dense,
-    /// compressed-tensors fp8-dynamic: per-CHANNEL static fp8 weight + per-TOKEN dynamic fp8 activation.
-    /// Matmul inputs: `[act, weight_fp8, weight_scale]` (arity-3). matmulfp8 (fp8×fp8→fp16) + dequant by
-    /// `w_scale[n]·a_scale[m]`. Lowered by the fp8 branch in `lower_subtile_tape_to_superdsc`.
-    Fp8Dynamic,
-    /// MLX-affine packed weight (`bits` codes per element, one scale+bias per
-    /// `group_size` elements of K). Matmul inputs stay arity-2 `[act, weight]`: the
-    /// scales and biases resolve from the SAME weight source under different tensor
-    /// roles, so they are not separate IR operands. A target realizes it with the qmv
-    /// family at decode and qmm_t at prefill. See [`AffineInt4`] for what is checked.
-    Affine { affine: AffineInt4 },
-}
-
-/// A [`GemmWeight`]'s scheme without its parameters — how a target's declared table names one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GemmWeightKind {
-    Dense,
-    Fp8Dynamic,
-    Affine,
+/// ⭐ HOW A GEMM'S WEIGHT IS STORED: THE [`Scheme`] ITS STORAGE STATES, AT THE GEMM'S `(n, k)`.
+///
+/// Minted only by [`GemmWeight::mint`], the one place the scheme's shape law (each counted side
+/// of a block divides the axis it tiles) is checked; nothing downstream re-checks it. A qmv
+/// indexes `scales[n][k / group]`, so a `k` that is no whole number of groups would read the next
+/// row's scales and produce fluent, wrong output rather than fault.
+///
+/// It names no format. A target computes the schemes its kernel rows accept
+/// ([`scratchy_tensors::stored::Row`]); a pass reads the fact it needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GemmWeight {
+    scheme: Scheme,
 }
 
 impl GemmWeight {
-    pub const fn kind(self) -> GemmWeightKind {
-        match self {
-            Self::Dense => GemmWeightKind::Dense,
-            Self::Fp8Dynamic => GemmWeightKind::Fp8Dynamic,
-            Self::Affine { .. } => GemmWeightKind::Affine,
+    /// A dense weight: tiles any shape.
+    pub const DENSE: Self = Self {
+        scheme: Scheme::DENSE,
+    };
+
+    /// A weight of `n` rows and `k` columns stored at `scheme`; `Err` where a block of it does
+    /// not tile the axis it covers.
+    pub fn mint(scheme: Scheme, n: u32, k: u32) -> Result<Self, BlockLaw> {
+        scheme.tiles(n, k)?;
+        Ok(Self { scheme })
+    }
+
+    pub const fn scheme(&self) -> &Scheme {
+        &self.scheme
+    }
+}
+
+/// Schemes and kernel rows the passes' tests run on, stated as `schemes.json` states them.
+#[cfg(test)]
+pub(crate) mod test_schemes {
+    use scratchy_tensors::stored::{
+        ActQuant, ActScale, Axis, Block, BlockRow, CodesElem, CodesRow, Extent, Number, Row,
+        ScaleElem, Scheme,
+    };
+
+    /// `mlx-affine` at `bits` and `group`: `u{bits}` codes in `u32` words, a scale and an offset
+    /// per `[1, group]`.
+    pub(crate) const fn affine(bits: u8, group: u32) -> Scheme {
+        let block = Some(Block {
+            elem: ScaleElem::Checkpoint,
+            block: [Extent::Count(1), Extent::Count(group)],
+        });
+        Scheme {
+            codes: CodesElem::Stated {
+                elem: Number::Uint(bits),
+                word: Number::Uint(32),
+            },
+            scale: block,
+            offset: block,
+            act: None,
         }
     }
+
+    /// `fp8-per-channel-dynamic`: `e4m3` codes, a scale per `[1, K]`, the activation quantized per
+    /// `[1, K]` at forward time.
+    pub(crate) const FP8: Scheme = Scheme {
+        codes: CodesElem::Stated {
+            elem: E4M3,
+            word: E4M3,
+        },
+        scale: Some(Block {
+            elem: ScaleElem::Checkpoint,
+            block: [Extent::Count(1), Extent::Whole(Axis::K)],
+        }),
+        offset: None,
+        act: Some(ActQuant {
+            elem: E4M3,
+            block: [Extent::Count(1), Extent::Whole(Axis::K)],
+            scale: ActScale::Computed,
+        }),
+    };
+
+    const E4M3: Number = Number::Float {
+        signed: true,
+        exp: 4,
+        man: 3,
+    };
+
+    /// A row computing [`FP8`].
+    pub(crate) const FP8_ROW: Row = Row {
+        codes: CodesRow::Stated {
+            elem: &[E4M3],
+            word: E4M3,
+        },
+        scale: Some(BlockRow {
+            elem: ScaleElem::Checkpoint,
+            block: [&[Extent::Count(1)], &[Extent::Whole(Axis::K)]],
+        }),
+        offset: None,
+        act: FP8.act,
+    };
+
+    /// A row computing [`affine`] at 4 bits and a group of 64.
+    pub(crate) const AFFINE_B4_G64: Row = {
+        const BLOCK: BlockRow = BlockRow {
+            elem: ScaleElem::Checkpoint,
+            block: [&[Extent::Count(1)], &[Extent::Count(64)]],
+        };
+        Row {
+            codes: CodesRow::Stated {
+                elem: &[Number::Uint(4)],
+                word: Number::Uint(32),
+            },
+            scale: Some(BLOCK),
+            offset: Some(BLOCK),
+            act: None,
+        }
+    };
 }
 
 /// Bits per packed weight element. Minted only for widths a kernel family exists for,
@@ -91,53 +168,10 @@ impl GroupSize {
     }
 }
 
-/// ⭐ AN MLX-AFFINE INT4 WEIGHT'S QUANTIZATION GEOMETRY — minted only by
-/// [`AffineInt4::mint`], the ONE place `bits`, `group_size` and the matmul's `k` are
-/// checked against each other.
-///
-/// ⛔ THE GROUP MUST TILE K, AND NOTHING DOWNSTREAM RE-CHECKS IT. The qmv kernels index
-/// `scales[n][k / group_size]`; a `k` that is not a whole number of groups reads one
-/// group past the end of the last row — which lands inside the NEXT output channel's
-/// scales, so it dequantizes with a plausible wrong scale and produces fluent, wrong
-/// output rather than faulting. `bits` is checked here for the same reason: the packing
-/// stride is `32 / bits` elements per word, and a width no kernel exists for would
-/// silently unpack at the wrong stride.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AffineInt4 {
-    bits: QuantBits,
-    group: GroupSize,
-}
-
-impl AffineInt4 {
-    /// `Some` iff `bits` names a kernel family and `group_size` tiles `k` exactly.
-    pub const fn mint(bits: u32, group_size: u32, k: u32) -> Option<Self> {
-        if group_size == 0 || k == 0 || !k.is_multiple_of(group_size) {
-            return None;
-        }
-        // Membership mirrors the qmv kernel families (b_2, b_3, b_4, b_8);
-        // a const fn cannot iterate a table, so state it directly.
-        if !matches!(bits, 2 | 3 | 4 | 8) {
-            return None;
-        }
-        Some(Self {
-            bits: QuantBits(bits),
-            group: GroupSize(group_size),
-        })
-    }
-
-    pub const fn bits(self) -> QuantBits {
-        self.bits
-    }
-
-    pub const fn group(self) -> GroupSize {
-        self.group
-    }
-}
-
 /// An MoE expert bundle's storage, AS THE CHECKPOINT DECLARES IT: its [`scratchy_tensors::Codes`]
 /// (format, group and code width — one of a storage format's own combinations).
 ///
-/// ⚠️ NOT an [`AffineInt4`]: nothing checks the group against the projection's `k` or the width
+/// ⚠️ NOT a minted [`GemmWeight`]: nothing checks the group against the projection's `k` or the width
 /// against a kernel family. The expert kernels take the declared storage verbatim, as they always
 /// have; minting would refuse configs that bake today.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +209,7 @@ pub enum ExpertWeight {
     /// MLX packed experts, as the checkpoint declares them: its [`ExpertQuant`] codes, MLX-affine
     /// or MXFP4.
     Affine(ExpertQuant),
-    /// compressed-tensors fp8-dynamic experts ([`GemmWeight::Fp8Dynamic`]'s counterpart): each
+    /// compressed-tensors fp8-dynamic experts (an fp8 gemm's counterpart): each
     /// expert's per-channel fp8 weight and its `weight_scale`. `inputs` = `[rows, routing, bundle,
     /// scale]`, the scale bound as an affine bank's.
     Fp8Dynamic,
@@ -304,7 +338,7 @@ mod additive_offset_tests {
     fn kv_operand_producers_declare_their_offset() {
         let gemm: ArchOp = SubOp::MatmulTile {
             n: 512,
-            weight: GemmWeight::Dense,
+            weight: GemmWeight::DENSE,
         };
         let bias: ArchOp = SubOp::Elementwise(EwKind::BiasAdd);
         assert_eq!(bias.additive_offset(), Some(AdditiveOffset::Bias));

@@ -803,11 +803,11 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         )));
     }
     // fp8 W8A8 weights (SEN143_FP8: 1-byte / 128-elem stick) are the graph's fp8 payloads
-    // (`SubtileIR::fp8_weight_payloads`). Their device footprint is HALF the fp16 weight — this is
+    // (`SubtileIR::quantized_payloads`). Their device footprint is HALF the fp16 weight — this is
     // the unfakeable 1-byte-read proxy: it is what shrinks `seg_bytes[1]` (the weight segment). A
     // dequant-to-f16 transient would NOT shrink it.
     let fp8_weight_tids: std::collections::HashSet<u32> = ir
-        .fp8_weight_payloads()
+        .quantized_payloads()
         .into_iter()
         .map(|t| t.index() as u32)
         .collect();
@@ -3174,7 +3174,7 @@ fn stage_synth_weights<F: RopeForm>(
     for node in &ir.nodes {
         match &node.op {
             SubOp::MatmulTile { weight, .. }
-                if matches!(weight, scratchy_subtile::lower::GemmWeight::Fp8Dynamic)
+                if scratchy_triton_splice::FP8_ROW.accepts(weight.scheme())
                     && node.inputs.len() == 3 =>
             {
                 fp8_payloads.insert(node.inputs[1].tensor.index() as u32);
@@ -3673,7 +3673,7 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
     // the quant model's round trip below already states exactly that grid —
     // pre-rounding here would round-trip the wrong value.
     let fp8_payloads: std::collections::HashSet<usize> = ir
-        .fp8_weight_payloads()
+        .quantized_payloads()
         .into_iter()
         .map(|t| t.index())
         .collect();
@@ -3847,10 +3847,8 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
         // `e4m3_rt` on the raw synth) — re-tripping it would quantize the decoded
         // value a second time at the same scale, so only an UNstaged payload (one
         // the byte staging does not own) takes the round-trip re-eval.
-        if let SubOp::MatmulTile {
-            weight: scratchy_subtile::lower::GemmWeight::Fp8Dynamic,
-            ..
-        } = &node_ref.op
+        if let SubOp::MatmulTile { weight, .. } = &node_ref.op
+            && scratchy_triton_splice::FP8_ROW.accepts(weight.scheme())
             && node_ref.inputs.len() == 3
         {
             let w_tid = node_ref.inputs[1].tensor.index();
@@ -4161,10 +4159,8 @@ fn teacher_forced_walk<F: RopeForm>(
             Some(p) if is_collective(&node_ref.op) => p.collective(node_ref, ir, &tf),
             _ => eval_attn_packed(node_ref, ir, scale_site, &tf, packed),
         };
-        if let SubOp::MatmulTile {
-            weight: scratchy_subtile::lower::GemmWeight::Fp8Dynamic,
-            ..
-        } = &node_ref.op
+        if let SubOp::MatmulTile { weight, .. } = &node_ref.op
+            && scratchy_triton_splice::FP8_ROW.accepts(weight.scheme())
             && node_ref.inputs.len() == 3
         {
             let w_tid = node_ref.inputs[1].tensor.index();
@@ -5337,7 +5333,7 @@ pub fn numeric_gate<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     let mut tainted: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for node in &ir.nodes {
         let crosses = matches!(&node.op,
-            SubOp::MatmulTile { weight, .. } if matches!(weight, GemmWeight::Fp8Dynamic))
+            SubOp::MatmulTile { weight, .. } if scratchy_triton_splice::FP8_ROW.accepts(weight.scheme()))
             || matches!(&node.op,
             SubOp::AllRowsMatmul if node.inputs.len() == 4)
             || node
@@ -10033,6 +10029,12 @@ mod tests {
     }
     use super::*;
     use scratchy_subtile::lower::GemmWeight;
+
+    /// An `n` by `k` weight at the scheme Spyre's fp8 gemm row computes.
+    fn fp8_weight(n: u32, k: u32) -> GemmWeight {
+        let scheme = scratchy_triton_splice::FP8_ROW.only().expect("one scheme");
+        GemmWeight::mint(scheme, n, k).expect("a per-row scale tiles any weight")
+    }
     // ⛔ THIS WHOLE MODULE WAS DEAD. `matmul_opspec`/`matmul_dims`/`matmul_split_map`/
     // `reduce_opspec_df` moved out of this file into `ir::bridge::tiled_op_sdsc_op::{matmul,reduce}`
     // and the `use super::*` no longer reached them, so `cargo test -p scratchy-subtile --lib` failed
@@ -10213,7 +10215,7 @@ mod tests {
             id: SubtileId::from_index(0),
             op: SubOp::MatmulTile {
                 n: 16,
-                weight: GemmWeight::Dense,
+                weight: GemmWeight::DENSE,
             },
             inputs: vec![whole(0, &tensors), whole(1, &tensors)],
             output: whole(2, &tensors),
@@ -10335,7 +10337,7 @@ mod tests {
             ops: vec![OpDesc::literal(
                 SubOp::MatmulTile {
                     n: 5,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 1,
                 vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -10452,7 +10454,7 @@ mod tests {
             ops: vec![OpDesc::literal(
                 SubOp::MatmulTile {
                     n: 5,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 4,
                 vec![InputRef::Ext(0), InputRef::Ext(1)],
@@ -10773,7 +10775,7 @@ mod tests {
                 id: SubtileId::from_index(0),
                 op: SubOp::MatmulTile {
                     n: vocab,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 inputs: vec![whole(0, &tensors), whole(1, &tensors)],
                 output: whole(2, &tensors),
@@ -10980,7 +10982,7 @@ mod tests {
                 region: ts[t].whole(),
             };
             let mut inputs = vec![whole(0, &tensors), whole(1, &tensors)];
-            if matches!(weight, GemmWeight::Fp8Dynamic) {
+            if weight.scheme().act.is_some() {
                 inputs.push(whole(2, &tensors));
             }
             let node = SubtileNode {
@@ -11003,7 +11005,7 @@ mod tests {
         let weight_ids: std::collections::HashSet<u32> = [1u32].into_iter().collect();
         // fp8 (arity-3): the placement reserves the PADDED extent — 2176·2816·1 B, the exact
         // bytes the matmul's tile read addresses (the refusal's access side).
-        let ir = build(GemmWeight::Fp8Dynamic);
+        let ir = build(fp8_weight(n, k));
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
             &crate::routed_block::RoutedBlocks::default(),
@@ -11020,7 +11022,7 @@ mod tests {
             "k=2112 fp8 reserves k_pad=2176 rows × 2816 cols × 1 B"
         );
         // fp16 (arity-2), SAME shape: raw rows — 2112 = 33 whole fp16 sticks, no pad.
-        let ir = build(GemmWeight::Dense);
+        let ir = build(GemmWeight::DENSE);
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
             &crate::routed_block::RoutedBlocks::default(),
@@ -11079,7 +11081,7 @@ mod tests {
                 id: SubtileId::from_index(0),
                 op: SubOp::MatmulTile {
                     n,
-                    weight: GemmWeight::Fp8Dynamic,
+                    weight: fp8_weight(n, k),
                 },
                 inputs: vec![whole(0, &tensors), whole(1, &tensors), whole(2, &tensors)],
                 output: whole(5, &tensors),
@@ -11088,7 +11090,7 @@ mod tests {
                 id: SubtileId::from_index(1),
                 op: SubOp::MatmulTile {
                     n,
-                    weight: GemmWeight::Fp8Dynamic,
+                    weight: fp8_weight(n, k),
                 },
                 // SAME activation t0, DIFFERENT weight/scale/out → the quantize of t0 must be reused.
                 inputs: vec![whole(0, &tensors), whole(3, &tensors), whole(4, &tensors)],
@@ -11368,7 +11370,7 @@ mod tests {
                 id: SubtileId::from_index(0),
                 op: SubOp::MatmulTile {
                     n,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 inputs: vec![whole(0), whole(1)],
                 output: whole(3),
@@ -11383,7 +11385,7 @@ mod tests {
                 id: SubtileId::from_index(2),
                 op: SubOp::MatmulTile {
                     n,
-                    weight: GemmWeight::Dense,
+                    weight: GemmWeight::DENSE,
                 },
                 inputs: vec![whole(4), whole(2)],
                 output: whole(5),
@@ -11434,7 +11436,7 @@ mod tests {
             id: SubtileId::from_index(0),
             op: SubOp::MatmulTile {
                 n,
-                weight: GemmWeight::Dense,
+                weight: GemmWeight::DENSE,
             },
             inputs: vec![whole(0), whole(1)],
             output: whole(2),

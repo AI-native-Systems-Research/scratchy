@@ -30,6 +30,7 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
         struct_of,
     } = *cx;
     let bridge_model = BridgeModel {
+        program,
         params: model,
         facts,
     };
@@ -200,24 +201,25 @@ fn emit_weight_bindings(
     // Function-scoped because every user is in this spyre-gated body: a
     // module-level import would be dead outside spyre (b76516bab).
     use scratchy_subtile::handoff::BundleTensor;
-    use scratchy_subtile::lower::GemmWeight;
-    // An MLX-affine gemm reads its linear's codes, scales and offsets together; spyre's superdsc
-    // emitter has no realization of one.
-    if let Some(at) = lowered.input.ops.iter().position(|od| {
-        matches!(
-            od.op,
-            SubOp::MatmulTile {
-                weight: GemmWeight::Affine { .. },
-                ..
-            } | SubOp::HeadMatmul {
-                weight: GemmWeight::Affine { .. },
-                ..
-            }
-        )
-    }) {
+    // A gemm whose weight no row of spyre's gemm kernels computes (an MLX-affine one, its codes,
+    // scales and offsets read together) has no realization in spyre's superdsc emitter.
+    if let Some((at, weight)) =
+        lowered
+            .input
+            .ops
+            .iter()
+            .enumerate()
+            .find_map(|(at, od)| match od.op {
+                SubOp::MatmulTile { weight, .. } | SubOp::HeadMatmul { weight, .. } => {
+                    Some((at, weight)).filter(|(_, w)| !scratchy_triton_splice::gemm_runs(w))
+                }
+                _ => None,
+            })
+    {
         return Err(format!(
-            "weight_bindings: op {at} is an MLX-affine gemm, which spyre's superdsc emitter has \
-             no realization of"
+            "weight_bindings: op {at} is a gemm stored at {:?}, which no row of spyre's gemm \
+             kernels computes",
+            weight.scheme()
         ));
     }
     // Accessor name → how to reach that field on `w`. The three group shapes

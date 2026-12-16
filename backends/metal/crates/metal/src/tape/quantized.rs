@@ -837,11 +837,11 @@ impl QmmNNax {
     /// The matrix unit's kernel at the simdgroup one's format, for an `n`-wide, `k`-deep matmul;
     /// `None` where it takes no such matmul.
     pub fn at(n: u32, k: u32, simdgroup: QmmN) -> Option<Self> {
-        let format = qmm_n::AFFINE_QMM_N_FORMATS[simdgroup.0];
+        let format = qmm_n::AFFINE_QMM_N_TYPED[simdgroup.0];
         let whole = n.is_multiple_of(Self::TILE) && k.is_multiple_of(Self::TILE);
         whole
             .then(|| {
-                qmm_n::AFFINE_QMM_N_NAX_FORMATS
+                qmm_n::AFFINE_QMM_N_NAX_TYPED
                     .iter()
                     .position(|f| *f == format)
             })

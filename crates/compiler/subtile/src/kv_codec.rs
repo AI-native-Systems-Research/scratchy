@@ -960,7 +960,7 @@ mod tests {
         assert!(matches!(
             x.input.ops[2].op,
             SubOp::MatmulTile {
-                weight: GemmWeight::Dense,
+                weight: GemmWeight::DENSE,
                 ..
             }
         ));
