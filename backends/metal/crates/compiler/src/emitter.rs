@@ -52,10 +52,6 @@ impl TargetEmitter for Metal {
         true
     }
 
-    fn loads_by_accessor(&self) -> bool {
-        true
-    }
-
     fn facade(&self) -> TokenStream {
         quote! { ::scratchy_target_metal }
     }

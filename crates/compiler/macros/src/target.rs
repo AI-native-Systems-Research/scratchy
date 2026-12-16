@@ -178,13 +178,6 @@ pub trait TargetEmitter: Sync {
         false
     }
 
-    /// Whether the target loads each weight through its accessor's own host load plan, so a
-    /// weight's storage must be one its accessor's type loads. A target whose program loads its
-    /// weights itself takes any storage under the dense accessor.
-    fn loads_by_accessor(&self) -> bool {
-        false
-    }
-
     /// A model's weights struct, for a target that derives it itself; `None` takes the shared
     /// emission.
     fn weights_struct(&self, cx: &StructCx<'_>) -> Option<WeightsStruct> {

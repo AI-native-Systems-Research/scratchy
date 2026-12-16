@@ -18,8 +18,8 @@
 pub mod info;
 pub use info::{BackboneDumpRegistration, BucketDump, VariantDump};
 
-pub use scratchy_ir::{BiasStorage, KvOffset, KvOffsets, RowsExtern};
 pub use scratchy_ir::{CanonicalParams, KvCacheScales, KvCodec, model_facts};
+pub use scratchy_ir::{KvOffset, KvOffsets, RowsExtern};
 // A compiled model's per-layer KV geometry (`ScratchyWeights::kv_layer_geometry`), as the macro
 // path `::scratchy_forward_compiler::LayerKvGeometry` names it.
 pub use scratchy_core_config::LayerKvGeometry;

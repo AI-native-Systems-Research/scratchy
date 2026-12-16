@@ -15,14 +15,6 @@ pub mod model_facts;
 
 pub use scratchy_tensors::compiler_ids::RowsExtern;
 
-/// How a projection's learned bias is stored — which accessor reads it: a
-/// dense `Linear`'s `.bias`, or a stored (quantized) linear's `bias` role.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BiasStorage {
-    Dense,
-    Affine,
-}
-
 /// The additive offset one KV operand carries when its writer caches it.
 ///
 /// A per-vector-norm KV codec (TurboQuant) quantizes each cached vector
@@ -36,9 +28,10 @@ pub enum BiasStorage {
 pub enum KvOffset {
     /// A projection, or a norm of one: no additive offset.
     Centered,
-    /// The producing projection's learned bias. K's is rotated with the key
-    /// (RoPE is linear), so at position `t` the offset is `R_t · b`.
-    LinearBias(BiasStorage),
+    /// The producing projection's learned bias (its linear's `bias` role). K's is
+    /// rotated with the key (RoPE is linear), so at position `t` the offset is
+    /// `R_t · b`.
+    LinearBias,
 }
 
 /// [`KvOffset`] of the K and V operands of one KV writer. No default: whoever

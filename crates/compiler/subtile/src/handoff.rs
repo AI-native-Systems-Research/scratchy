@@ -122,13 +122,13 @@ impl BundleTensor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WeightKind {
     RmsNorm,
+    /// An embedding table, at its weight's storage (dense, or its scheme's codes and their
+    /// roles).
     Embedding,
-    /// A dense linear.
+    /// A linear, at its weight's storage: the gemm that reads it carries the scheme
+    /// ([`crate::lower::GemmWeight`]).
     Linear,
-    /// An MLX-affine packed linear: its codes, scales and offsets.
-    AffineLinear,
     LayerNorm,
-    Fp8,
     /// A Mixtral-style routed MoE bundle (`RouterBundle::Fused`): its roles at their storages,
     /// the struct `#[forward]` generates (`__stored`).
     FusedMoe,
@@ -148,8 +148,6 @@ pub enum WeightKind {
     /// Gated-DeltaNet per-layer weight bundle.
     GatedDeltaNet,
     CosSin,
-    /// MLX-affine quantized embedding.
-    AffineQuantEmbedding,
     /// Per-layer attention-sink logits (`[num_attention_heads]`,
     /// dense, never quantized — gpt-oss). An extra softmax column
     /// added unscaled after qk·sm_scale; the sink column is dropped
@@ -597,9 +595,6 @@ impl WeightKind {
             // (`__stored`), a bundle's the struct of its roles at theirs.
             Self::Linear
             | Self::Embedding
-            | Self::AffineLinear
-            | Self::Fp8
-            | Self::AffineQuantEmbedding
             | Self::GemmaSwitchGlu
             | Self::GemmaRouter
             | Self::FusedMoe

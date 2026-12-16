@@ -388,7 +388,7 @@ impl Expander<'_> {
             if let InputRef::Op(producer) = self.operand(i, value)? {
                 let bias = kv_operand_bias(ops, producer);
                 let bias = bias.map_err(|why| KvCodecError::Offset { op: i, why })?;
-                if let Some((gemm, _)) = bias {
+                if let Some(gemm) = bias {
                     inputs.push(self.operand(gemm, 1)?);
                 }
             }

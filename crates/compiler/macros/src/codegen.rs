@@ -359,34 +359,6 @@ impl DerivedBundle {
     }
 }
 
-/// Guard G5b: uniform actionable error for a storage-gated weight-load
-/// arm whose accessor requires a specific on-disk storage the resolved
-/// weight doesn't have. Names the config (`model.source_stem`) and the
-/// offending accessor so the next person knows instantly WHICH config
-/// variant (verbatim vs quantized) and WHICH weight slot tripped it —
-/// the old `custom attribute panicked` text named neither. The
-/// storage-gated panics (a stored linear, an affine embedding) route
-/// through here; they stay HARD ERRORS because their
-/// matchers gate on storage, so a Dense source provably can't select
-/// them — reaching the panic means a real matcher or manifest bug.
-fn storage_requirement_error(
-    model: &ModelParams,
-    accessor: &WeightAccessor,
-    required: &str,
-    got: &str,
-) -> String {
-    format!(
-        "[weights] config `{stem}`: accessor `{acc}` requires {required} weight storage, \
-         but its source resolves to {got}. If this accessor is selected by an op (not by \
-         storage) and the Dense/verbatim config legitimately can't run this specialization on \
-         this backend, tolerate Dense and default the params (see the GemmaMoe arm); otherwise \
-         the solver picked a quant impl for a dense weight (matcher bug) or the weights manifest \
-         mis-declares this tensor's storage.",
-        stem = model.source_stem,
-        acc = accessor.name,
-    )
-}
-
 /// Whether `accessor` is a tied `lm_head`: the model ties its head to its embedding
 /// (`tie_word_embeddings`) and this is the one-source accessor at the head's role, so it loads no
 /// tensor of its own and reads the `embed_tokens` field's.
@@ -417,30 +389,8 @@ fn stored_load(
     // Resolved at the source weight's unrolled layer index — MLX mixed/dynamic quant (OptiQ)
     // varies bits per numbered layer. A tied head is its table's, which is no layer's.
     let at = if tied { None } else { index };
-    let storage = crate::quantization::storage_for_weight(program, fuf, wid, at, model);
-    let dense = matches!(accessor.kind, WeightKind::Linear | WeightKind::Embedding);
-    let storage = match (storage, dense) {
-        (None, true) => crate::quantization::Storage::dense(),
-        (Some(storage), false) => storage,
-        (None, false) => panic!(
-            "{}",
-            storage_requirement_error(
-                model,
-                accessor,
-                "quantized storage",
-                "a dense weight, which the tape reads quantized",
-            )
-        ),
-        (Some(storage), true) => panic!(
-            "{}",
-            storage_requirement_error(
-                model,
-                accessor,
-                "dense storage (the tape reads this weight dense)",
-                &storage.name,
-            )
-        ),
-    };
+    let storage = crate::quantization::storage_for_weight(program, fuf, wid, at, model)
+        .unwrap_or_else(crate::quantization::Storage::dense);
     if tied {
         let embed = syn::Ident::new("embed_tokens", proc_macro2::Span::call_site());
         return FieldLoad::Stored(Box::new(StoredLoad {
@@ -448,10 +398,7 @@ fn stored_load(
             source: StoredSource::Tied(embed),
         }));
     }
-    let table = matches!(
-        accessor.kind,
-        WeightKind::Embedding | WeightKind::AffineQuantEmbedding
-    );
+    let table = accessor.kind == WeightKind::Embedding;
     // Each source: its rows, its inner dim, whether it carries a bias, and its parts.
     let sources = (accessor.source_weights.iter().zip(&prefixes)).map(|(&(wid, _), prefix)| {
         let segments = program.weights.path(wid);
@@ -733,11 +680,7 @@ fn plan_field_load(
         prefix.clone()
     };
     match accessor.kind {
-        WeightKind::Linear
-        | WeightKind::Embedding
-        | WeightKind::AffineLinear
-        | WeightKind::Fp8
-        | WeightKind::AffineQuantEmbedding => {
+        WeightKind::Linear | WeightKind::Embedding => {
             stored_load(accessor, prefixes, program, fuf, model, manifest)
         }
         WeightKind::GemmaSwitchGlu
@@ -1660,48 +1603,6 @@ fn emit_weights_struct(
     emitter: &dyn crate::target::TargetEmitter,
 ) -> (TokenStream, Vec<(String, u32, u32)>) {
     let accessors: Vec<WeightAccessor> = tape_accessors.map(<[_]>::to_vec).unwrap_or_default();
-
-    // Storage-format guard: a given accessor must be
-    // compatible with every one of its source weights' storage
-    // formats. The allowed pairs:
-    //   an `Fp8` linear                         ↔ `Fp8 { .. }`
-    //   every other accessor                   ↔ `Dense` | `Mlx(_)`
-    //
-    // MLX pairs with the embedding and linear accessor types: the
-    // loader dequantizes or keeps the codes packed, and MXFP4 loads as written through
-    // the MoE banks (a generated bank at its storage).
-    //
-    // Any other pair means the solver picked an impl whose
-    // declared accessor type doesn't match the bits on disk — a
-    // matcher bug. Fail at macro-expansion time.
-    for a in &accessors {
-        let ty = a.rust_type.to_string().replace(' ', "");
-        let accessor_is_fp8_any = a.kind == WeightKind::Fp8;
-        for (wid, _idx) in &a.source_weights {
-            let fmt =
-                crate::quantization::storage_format_for_weight(program, fuf, *wid, None, model);
-            let ok = match fmt {
-                crate::quantization::StorageFormat::Fp8 { .. } => accessor_is_fp8_any,
-                crate::quantization::StorageFormat::Dense
-                | crate::quantization::StorageFormat::Mlx(_) => !accessor_is_fp8_any,
-            };
-            // The storage/accessor match only matters for a target that loads each weight
-            // through its accessor's host FieldLoad (`loads_by_accessor`). A target that
-            // runs an embedded fused program loads + dequantizes weights itself
-            // (no host FieldLoad), so the dense accessor is fine for any storage.
-            if !ok && emitter.loads_by_accessor() {
-                let dotted = program.weights.path(*wid).join(".");
-                let msg = format!(
-                    "model `{stem}`: weight `{dotted}` has storage ({fmt:?}) that \
-                     doesn't match accessor `{name}` (type `{ty}`). Add a quant-aware \
-                     Impl + FieldLoad arm for this pair.",
-                    stem = model.source_stem,
-                    name = a.name,
-                );
-                return (quote! { compile_error!(#msg); }, Vec::new());
-            }
-        }
-    }
 
     // Group accessors by base for the Vec<T> compression. Layered
     // groups collapse to one `pub <base>: Vec<T>` field + one
@@ -2706,12 +2607,7 @@ impl ModelDims {
                 match first.kind {
                     // Held by the shape handles below (`W1`, `W2`, `Q2`, `Q3`).
                     WeightKind::Linear
-                    | WeightKind::AffineLinear
-                    // A stored fp8 linear: `[in, out]` with no affine codes, so the rank-2 handle
-                    // (`W2`) holds its generated struct.
-                    | WeightKind::Fp8
                     | WeightKind::Embedding
-                    | WeightKind::AffineQuantEmbedding
                     | WeightKind::RmsNorm
                     | WeightKind::LayerNorm
                     | WeightKind::Tensor
@@ -2728,7 +2624,7 @@ impl ModelDims {
                     }
                     // No tape produces these as a struct field today: the tape's kinds are
                     // `weight_bindings::kind_of`'s, which names none of them (a gemm is a
-                    // `Linear`, an `Fp8` or an `AffineLinear`; the rotary is no field). A producer that starts to
+                    // `Linear`; the rotary is no field). A producer that starts to
                     // emit one gives it a handle here first.
                     WeightKind::CosSin => {
                         return Err(untypable("no tape produces this kind as a field yet"));
@@ -2764,9 +2660,7 @@ impl ModelDims {
                             Some(quote!(#w::Q2<#k, #n, #w::#b, #w::#g, #layer>))
                         }
                         // A per-head matmul's blocks, held as one linear of their rows.
-                        ([h, k, n], Some((bits, group)))
-                            if first.kind == WeightKind::AffineLinear =>
-                        {
+                        ([h, k, n], Some((bits, group))) if first.kind == WeightKind::Linear => {
                             let (h, k, n) = (dim(h)?, dim(k)?, dim(n)?);
                             let (b, g) = (format_ident!("B{bits}"), format_ident!("G{group}"));
                             Some(quote!(#w::Q3<#h, #k, #n, #w::#b, #w::#g, #layer>))
@@ -2778,17 +2672,10 @@ impl ModelDims {
                     // A table is held as its storage's struct, `[vocab, hidden]` as `[hidden, vocab]`:
                     // its `K` is the hidden dim (the one an affine table's groups tile), the
                     // orientation a head tied to it reads.
-                    [table]
-                        if matches!(
-                            first.kind,
-                            WeightKind::Embedding | WeightKind::AffineQuantEmbedding
-                        ) =>
-                    {
-                        match &table[..] {
-                            [vocab, hidden] => ty(&[hidden.clone(), vocab.clone()], layer_codes)?,
-                            _ => None,
-                        }
-                    }
+                    [table] if first.kind == WeightKind::Embedding => match &table[..] {
+                        [vocab, hidden] => ty(&[hidden.clone(), vocab.clone()], layer_codes)?,
+                        _ => None,
+                    },
                     [one] => ty(one, layer_codes)?,
                     // A LayerNorm's weight and bias, each its width.
                     [weight, bias] if first.kind == WeightKind::LayerNorm && weight == bias => {
