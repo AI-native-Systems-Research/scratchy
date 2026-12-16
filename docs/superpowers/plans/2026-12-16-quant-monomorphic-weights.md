@@ -253,3 +253,24 @@ runtime.
   - Each packed field's codes layout is the binder's constant: it is stored once, at its one
     bind, so the reads record and both refusals go.
   - The binder takes the built RoPE tables as an argument, so it cannot bind before they exist.
+- **Steps.**
+  - **M5a: the binder takes the RoPE tables.** Metal's `Weights::rope_tables` builds and returns
+    a generated `RopeTables` (one field per table the model reads). `BindSources::RopeTables` is
+    its type, `bind_sources` takes it, and `MetalWorkerPool::for_buckets` passes it, so a table is
+    bound only once built. Deleted:
+    - `SourceMiss::RopeUnbuilt`;
+    - the `Weights.rotary` / `rotary_local` `OnceLock`s, with their initializers on every target;
+    - the dead `rotary_cos_sin` accessors and standalone `metal_pool`;
+    - Spyre's unread load-time RoPE table, whose values its wiring computes, and its
+      `CudaRotaryExt` stubs.
+  - **Premises that did not hold.** Read at M5a; each needs its own design before code.
+    - *Slots.* A tape keeps its layer loop rolled, and `Binding::bump_layer` advances a source's
+      layer per iteration (loops nest). A slot fixed at expansion therefore has to be affine in
+      the layer. But a sparse family (`LayeredSparse`: Qwen3.5's GDN layers, hybrid attention,
+      gemma-4's global-only tensors) is read at some layers only, so a layer-indexed table has
+      holes. Slots per expanded command fill no holes, but each tape carries one slot per source
+      it binds.
+    - *The codes record.* One field is not always one bind: a drafter is lent its target's
+      embedding and lm_head, the memory the target's binder already stored. The record is what
+      keeps that range from being stored Offset8 (XOR 0x88) twice. Removing it needs a lent
+      tensor to carry its stored codes as a type.

@@ -149,4 +149,3 @@ pub mod weights {
 // backend is special-cased in the macro.
 pub use scratchy_tensors::{DType, GpuTensor, OwnedTensor, dtype, tensor};
 pub mod layers;
-pub mod rotary;

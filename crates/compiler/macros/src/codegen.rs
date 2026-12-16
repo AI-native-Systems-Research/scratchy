@@ -1797,10 +1797,8 @@ fn emit_weights_struct(
         TokenStream::new()
     };
 
-    // Detect whether this arch uses `rotary_local` (dual-rotary,
-    // e.g. Gemma3). If so, emit a `rotary_local: RotaryCache` field
-    // on Weights + its construction in `load`. The global rotary
-    // stays on ForwardCtx; only the local one lives here.
+    // Whether this arch uses `rotary_local` (dual-rotary, e.g. Gemma3): a target that builds RoPE
+    // tables builds that one too.
     let uses_rotary_local = fuf.nodes.iter().any(|n| {
         n.inputs.iter().any(|i| {
             matches!(
@@ -1812,14 +1810,6 @@ fn emit_weights_struct(
             )
         })
     });
-
-    // The RoPE tables are `OnceLock`s: a target builds them at load, or (one whose pool is built after load) when its pool
-    // is built (`build_rope_tables`), for the positions the KV cache's block table reaches.
-    let rotary_local_field: TokenStream = if uses_rotary_local {
-        quote! { pub rotary_local: ::std::sync::OnceLock<crate::__gpu::rotary::RotaryCache<crate::__gpu::weights::Home>>, }
-    } else {
-        quote! {}
-    };
 
     let rotary_local_load: TokenStream = if uses_rotary_local {
         let head_dim = model.text.head_dim.get() as usize;
@@ -1838,18 +1828,9 @@ fn emit_weights_struct(
         quote! {}
     };
 
-    let rotary_local_init: TokenStream = if uses_rotary_local {
-        quote! { rotary_local: ::std::sync::OnceLock::from(rotary_local), }
-    } else {
-        quote! {}
-    };
-
-    // Primary `rotary: RotaryCache` field. Scratchy owns rotary end-
-    // to-end: `ForwardCtx` carries no rotary, the emitted forward
-    // reads `wm.rotary`, and this block picks the right
-    // `RotaryCache` constructor at macro-expansion time from the
-    // manifest. Four cases cross-join `partial_rotary_factor` (None
-    // ⇒ full head_dim, Some(f) ⇒ rotary_dim = f * head_dim) with
+    // The primary RoPE table (`rotary`): `ForwardCtx` carries none, and this block picks its
+    // `RotaryCache` constructor at macro-expansion time from the manifest. Four cases cross-join
+    // `partial_rotary_factor` (None ⇒ full head_dim, Some(f) ⇒ rotary_dim = f * head_dim) with
     // `rope_scaling` (None / Llama3 / LongRope).
     let uses_rotary = fuf.nodes.iter().any(|n| {
         n.inputs.iter().any(|i| {
@@ -1862,12 +1843,6 @@ fn emit_weights_struct(
             )
         })
     });
-
-    let rotary_field: TokenStream = if uses_rotary {
-        quote! { pub rotary: ::std::sync::OnceLock<crate::__gpu::rotary::RotaryCache<crate::__gpu::weights::Home>>, }
-    } else {
-        quote! {}
-    };
 
     // The stream-free rotary load. The
     // `*_from_gpuweights` constructors cover every rope family the
@@ -1890,7 +1865,7 @@ fn emit_weights_struct(
     // `max_model_len` (a chat context of 4-8K on Llama-3.2's 131072 builds
     // 16-32× fewer), capped by `__rope_rows`, the most a request can reach:
     // `max_position_embeddings`. Whatever builds the tables binds `__rope_rows`
-    // ahead of these loads: a target's `load`, or a target's `build_rope_tables`,
+    // ahead of these loads: a target's `load`, or a target's RoPE table build (Metal's `rope_tables`),
     // whose `max_model_len` is also capped at the block table's reach.
     let rope_rows: TokenStream = if uses_rotary || uses_rotary_local {
         let max_pos = *model
@@ -2148,11 +2123,6 @@ fn emit_weights_struct(
         quote! {}
     };
 
-    let rotary_init: TokenStream = if uses_rotary {
-        quote! { rotary: ::std::sync::OnceLock::from(rotary), }
-    } else {
-        quote! {}
-    };
     // A target whose tables wait for its KV cache bounds them by the context `load` was asked for.
     let uses_rope = uses_rotary || uses_rotary_local;
     let rope_context_field: TokenStream = if uses_rope {
@@ -2169,20 +2139,6 @@ fn emit_weights_struct(
     } else {
         quote! {}
     };
-    let rotary_deferred_init: TokenStream = [
-        (
-            uses_rotary,
-            quote! { rotary: ::std::sync::OnceLock::new(), },
-        ),
-        (
-            uses_rotary_local,
-            quote! { rotary_local: ::std::sync::OnceLock::new(), },
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(used, init)| used.then_some(init))
-    .collect();
-
     // Per-arch accessor methods on `Weights`. Group accessor field
     // names by stripping any trailing `_<digits>` suffix; for each
     // base, emit `pub fn <base>(&self, layer: u32) -> &<Ty>` that
@@ -2199,63 +2155,6 @@ fn emit_weights_struct(
     // the same accessors compile everywhere. No backend is special-cased.
     let accessor_methods = emit_weights_accessor_methods(&accessors, dims);
 
-    // Rotary cos_sin accessors for the host-interpreter path. Both
-    // `wm.rotary` and `wm.rotary_local` are conditionally-emitted
-    // fields — the interpreter arm body is a single token stream
-    // shared across every claim of an Impl on this arch, so it
-    // can't directly write `wm.rotary_local.cos_sin_cache` (Llama
-    // would fail to type-check). Per-claim selection rides on a
-    // `cos_sin_fn: for<'a> fn(&'a Weights, u32) -> scratchy_tensors::GpuTensor`
-    // OpInstance field; `fan_out` resolves it to one of these
-    // accessor names. Llama's interpreter never sees `Weights::rotary_local_cos_sin`
-    // because `RotaryLocal` extern doesn't appear in its FUF.
-    let rotary_cos_sin_methods: TokenStream = match &mode {
-        WeightsEmitMode::Canonical => {
-            let main = if uses_rotary {
-                quote! {
-                    #[inline]
-                    #[allow(dead_code)]
-                    pub fn rotary_cos_sin(&self, _layer: u32)
-                        -> crate::__gpu::tensor::GpuTensor<crate::__gpu::weights::Home>
-                    {
-                        self.rotary.get().expect("RoPE tables are built at load, or after it (`build_rope_tables`)").cos_sin_cache
-                    }
-                }
-            } else {
-                quote! {}
-            };
-            let local = if uses_rotary_local {
-                quote! {
-                    #[inline]
-                    #[allow(dead_code)]
-                    pub fn rotary_local_cos_sin(&self, _layer: u32)
-                        -> crate::__gpu::tensor::GpuTensor<crate::__gpu::weights::Home>
-                    {
-                        self.rotary_local.get().expect("RoPE tables are built at load, or after it (`build_rope_tables`)").cos_sin_cache
-                    }
-                }
-            } else {
-                quote! {}
-            };
-            if uses_rotary || uses_rotary_local {
-                quote! {
-                    impl Weights {
-                        #main
-                        #local
-                    }
-                }
-            } else {
-                quote! {}
-            }
-        }
-        // Shims share the canonical's Weights via type alias, so
-        // they inherit these methods automatically.
-        WeightsEmitMode::Shim { .. } => quote! {},
-    };
-    // Rotary cos_sin accessors read `self.rotary*` fields on `Weights`. Emitted
-    // unconditionally for every target — `crate::__gpu` resolves the field type
-    // per backend, so they compile everywhere. No backend is special-cased.
-
     // The `Weights` struct: one field per weight handle, emitted UNCONDITIONALLY
     // for every target. The field types are written through `crate::__gpu::…`,
     // which each backend crate provides — and `scratchy-layers` provides in the
@@ -2270,8 +2169,6 @@ fn emit_weights_struct(
             /// Construct via `load`; the fields are device weight handles.
             pub struct Weights {
                 #(#fields)*
-                #rotary_field
-                #rotary_local_field
                 #rope_context_field
                 #target_fields
             }
@@ -2338,9 +2235,6 @@ fn emit_weights_struct(
         rope_rows: &rope_rows,
         rotary_load: &rotary_load,
         rotary_local_load: &rotary_local_load,
-        rotary_init: &rotary_init,
-        rotary_local_init: &rotary_local_init,
-        rotary_deferred_init: &rotary_deferred_init,
         rope_context_init: &rope_context_init,
     };
     let target_load = emitter.load_fn(&load_cx);
@@ -2361,7 +2255,6 @@ fn emit_weights_struct(
 
             #accessor_methods
 
-            #rotary_cos_sin_methods
 
             #target_weights_impl
 

@@ -205,7 +205,7 @@ impl SourceManifest {
         let m = quote!(::scratchy_target_metal::interpreter::metal);
         let lowered = quote!(::scratchy_target_metal::tape::lowered);
         let mut arms = Vec::new();
-        let (mut binds_any, mut binds_codes) = (false, false);
+        let (mut binds_any, mut binds_codes, mut binds_rope) = (false, false, false);
         for class in crate::static_tape::CLASSES {
             let slots = (bound.classes().iter()).find(|c| c.class == class);
             let slots = slots.map_or(&[][..], |c| c.sources.as_slice());
@@ -214,6 +214,7 @@ impl SourceManifest {
                 let (bind, codes) = self.bind_one(b, typed, dims)?;
                 binds.push(bind);
                 binds_codes |= codes;
+                binds_rope |= self.families[b.ix.0 as usize].kind == WeightKind::CosSin;
             }
             binds_any |= !binds.is_empty();
             let v = format_ident!("{class:?}");
@@ -224,6 +225,11 @@ impl SourceManifest {
         let allocator = match binds_codes {
             true => format_ident!("allocator"),
             false => format_ident!("_allocator"),
+        };
+        // The RoPE tables, which a model binding no rotary table reads nothing of.
+        let rope = match binds_rope {
+            true => format_ident!("rope"),
+            false => format_ident!("_rope"),
         };
         // A model every canonical of which metal refused (dense MoE) binds no source at all.
         let body = if binds_any {
@@ -242,10 +248,13 @@ impl SourceManifest {
         };
         Ok(quote! {
             impl #m::BindSources for Weights {
+                type RopeTables = RopeTables;
+
                 fn bind_sources(
                     &self,
                     #allocator: &::scratchy_target_metal::MetalAllocator,
                     class: #lowered::GenClass,
+                    #rope: &RopeTables,
                 ) -> ::core::result::Result<#m::SourceTable, #m::WorkerError> {
                     #body
                 }
@@ -276,10 +285,6 @@ impl SourceManifest {
         } else {
             (quote!(self.#base(l)), quote!(*self.#base(l)))
         };
-        let absent = |why: &str| {
-            let why = format_ident!("{why}");
-            quote!(at.miss(#m::SourceMiss::#why))
-        };
         let plain = |t: TokenStream| HeldTensor {
             path: t,
             packed: false,
@@ -288,10 +293,7 @@ impl SourceManifest {
         use WeightKind as K;
         use WeightTensor as T;
         let tensor = match (&f.kind, which) {
-            (K::CosSin, T::Weight) => {
-                let unbuilt = absent("RopeUnbuilt");
-                plain(quote!(self.#base.get().ok_or(#unbuilt)?.cos_sin_cache))
-            }
+            (K::CosSin, T::Weight) => plain(quote!(rope.#base.cos_sin_cache)),
             (K::RmsNorm | K::LayerNorm, T::Weight) => plain(quote!(#layer.weight)),
             (K::LayerNorm, T::Bias) => plain(quote!(#layer.bias)),
             (K::AttnSinks | K::Tensor, T::Weight) => plain(value),

@@ -1639,59 +1639,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         #[cfg(scratchy_target = "metal")]
         pub const METAL_VOCAB_SIZE: u64 = #vocab_size_lit;
 
-        /// Build a [`MetalWorkerPool`] for this canonical. Thin
-        /// wrapper over [`MetalWorkerPool::for_buckets`] that threads
-        /// the per-canonical [`METAL_BUCKETS`] static so callers don't
-        /// have to construct the tape_index plan by hand. The arena layout
-        /// is derived from each tape_index's `arena_bytes` field — taking
-        /// the elementwise max so the single per-worker arena fits the
-        /// largest activation across every tape_index.
-        ///
-        /// `weights` is borrowed once: the pool resolves the tapes'
-        /// model sources at construction and keeps only their
-        /// buffers, so it can live as a field on the `Weights` struct
-        /// without an `Arc`-cycle.
-        ///
-        /// [`MetalWorkerPool`]: ::scratchy_target_metal::interpreter::metal::MetalWorkerPool
-        /// [`MetalWorkerPool::for_buckets`]: ::scratchy_target_metal::interpreter::metal::MetalWorkerPool::for_buckets
-        #[cfg(scratchy_target = "metal")]
-        pub fn metal_pool(
-            device: ::std::sync::Arc<
-                ::scratchy_target_metal::interpreter::metal::__re::Device,
-            >,
-            weights: &Weights,
-            allocator: ::std::sync::Arc<crate::__gpu::MetalAllocator>,
-            runtime_factory: ::scratchy_target_metal::interpreter::metal::RuntimeFactory,
-            max_workers: usize,
-            // Runtime per-sequence block-table capacity
-            // (`KvCachePool::max_blocks_per_seq`); picks the KV cap rung.
-            block_cap: usize,
-            addressing: ::scratchy_target_metal::tape::lowered::KvAddressing,
-        ) -> ::core::result::Result<
-            ::scratchy_target_metal::interpreter::metal::MetalWorkerPool<Weights>,
-            ::scratchy_target_metal::interpreter::metal::PoolBuildError,
-        > {
-            ::scratchy_target_metal::interpreter::metal::MetalWorkerPool::for_buckets(
-                device,
-                weights,
-                allocator,
-                &METAL_RUNGS,
-                runtime_factory,
-                max_workers,
-                // Standalone factory: no device-budget context here, so keep
-                // all buckets. The lazy-init path below passes the real cap.
-                None,
-                block_cap,
-                addressing,
-                // Nor the serving engine's batch: every bucket row's decode partials.
-                None,
-                // Its arena is its own.
-                ::scratchy_target_metal::interpreter::metal::ArenaShare::Own,
-                // Its callers read the logits on the host.
-                ::scratchy_target_metal::interpreter::metal::TerminalReads::Host,
-            )
-        }
-
         /// The model's resident metal pool, built on its first forward.
         ///
         /// The factory closure captures (a) the metal device handle
@@ -1716,8 +1663,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             wm.metal_pool.get_or_init(|| {
                 // The RoPE tables the pool binds, for the positions this KV cache's block table
                 // reaches.
-                wm.build_rope_tables(ctx, device)
-                    .expect("Weights::build_rope_tables: RoPE table build failed");
+                let rope = wm.rope_tables(ctx, device)
+                    .expect("Weights::rope_tables: RoPE table build failed");
                 let num_layers = ctx.kv_cache.num_layers;
                 // Reactive (chunked) KV pool: bind the per-layer
                 // chunk-address TABLE buffers (device uint64 arrays of
@@ -2042,6 +1989,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 ::scratchy_target_metal::interpreter::metal::MetalWorkerPool::for_buckets(
                     device.device.clone(),
                     wm,
+                    &rope,
                     device.allocator.clone(),
                     &METAL_RUNGS,
                     factory,

@@ -829,7 +829,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     /// loaded model + its allocator + arena layout + runtime factory.
     ///
     /// This is the runtime-side prerequisite the `#[forward]` macro's
-    /// emitted `metal_pool(...)` calls into. The macro materializes
+    /// emitted resident pool (`resident_metal_pool`) calls into, with the model's RoPE
+    /// tables (`Weights::rope_tables`). The macro materializes
     /// the static slices that back the `bucket_specs` and threads the
     /// loaded `Weights` + the `MetalAllocator` that owns its
     /// `MTLBuffer` arenas; the caller is responsible for the device,
@@ -839,6 +840,9 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     pub fn for_buckets(
         device: Arc<Device>,
         weights: &W,
+        // The model's RoPE tables, built for the positions this pool's KV cache reaches: the
+        // tapes bind them with its weights.
+        rope: &W::RopeTables,
         allocator: Arc<MetalAllocator>,
         // The model's buckets and arena ranks, one model's both.
         rungs: &MetalRungs,
@@ -871,8 +875,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let bucket_arena = rung.bucket_arena(decode_rows);
         let host_slots = rung.host_slots(&share, terminal);
         let ranks = rung.ranks;
-        let sources =
-            (weights.bind_sources(&allocator, rung.gen_class)).map_err(PoolBuildError::Worker)?;
+        let sources = (weights.bind_sources(&allocator, rung.gen_class, rope))
+            .map_err(PoolBuildError::Worker)?;
         let picked = rung.tapes;
 
         let cache = SpecializedPipelineCache::new((*device).clone(), &[])
@@ -2461,10 +2465,13 @@ mod tests {
     /// The synthetic tapes' one model source, as a model's generated impl binds it: the RmsNorm's
     /// weight at layer 0, every class alike.
     impl BindSources for TestWeights {
+        type RopeTables = ();
+
         fn bind_sources(
             &self,
             _allocator: &MetalAllocator,
             _class: crate::tape::lowered::GenClass,
+            (): &(),
         ) -> Result<SourceTable, WorkerError> {
             let mut table = SourceTable::default();
             let at = super::super::worker::SourceAt {
@@ -2678,7 +2685,7 @@ mod tests {
 
         let pool = MetalWorkerPool::<TestWeights>::new(
             device,
-            (weights.bind_sources(&allocator, crate::tape::lowered::GenClass::M1))
+            (weights.bind_sources(&allocator, crate::tape::lowered::GenClass::M1, &()))
                 .expect("sources bind"),
             allocator,
             pipelines,
@@ -2937,7 +2944,7 @@ mod tests {
         });
         let pool = MetalWorkerPool::<TestWeights>::new(
             device,
-            (weights.bind_sources(&allocator, crate::tape::lowered::GenClass::M1))
+            (weights.bind_sources(&allocator, crate::tape::lowered::GenClass::M1, &()))
                 .expect("sources bind"),
             allocator,
             pipelines,
@@ -3870,6 +3877,7 @@ mod tests {
         Some(MetalWorkerPool::<TestWeights>::for_buckets(
             device,
             &weights,
+            &(),
             allocator,
             test_rungs(bucket_specs, ArenaRanks::NONE),
             runtime_factory,
@@ -3903,6 +3911,7 @@ mod tests {
         let res = MetalWorkerPool::<TestWeights>::for_buckets(
             device,
             &weights,
+            &(),
             allocator,
             test_rungs(&[], ArenaRanks::NONE),
             runtime_factory,
@@ -4149,6 +4158,7 @@ mod tests {
             MetalWorkerPool::<TestWeights>::for_buckets(
                 device.clone(),
                 &weights,
+                &(),
                 allocator.clone(),
                 rungs,
                 factory,
