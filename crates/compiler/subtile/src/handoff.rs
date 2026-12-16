@@ -591,8 +591,8 @@ impl WeightKind {
             Self::RmsNorm => "&crate::__gpu::layers::RmsNorm",
             Self::Embedding => "&crate::__gpu::layers::Embedding",
             Self::Linear => "&crate::__gpu::layers::Linear",
-            // A quantized linear's type is the struct its storage generates (`__stored`).
-            Self::AffineLinear | Self::Fp8 => return None,
+            // A quantized weight's type is the struct its storage generates (`__stored`).
+            Self::AffineLinear | Self::Fp8 | Self::AffineQuantEmbedding => return None,
             Self::LayerNorm => "&crate::__gpu::layers::LayerNorm",
             Self::DeepSeekMoe => "&crate::__gpu::layers_moe::DeepSeekV2MoELayer",
             Self::DeepSeekMoeFp8 => "&crate::__gpu::layers_moe::DeepSeekV2Fp8BlockMoELayer",
@@ -604,7 +604,6 @@ impl WeightKind {
             Self::GptOssMoe => "&crate::__gpu::layers_moe::GptOssMoELayer",
             // NOTE: no leading `&` — this one is passed by value.
             Self::CosSin => "crate::__gpu::tensor::GpuTensor",
-            Self::AffineQuantEmbedding => "&crate::__gpu::layers::AffineQuantEmbedding",
             // NOTE: no leading `&` — a per-layer plain dense
             // `[num_heads]` GpuTensor, taken verbatim at load.
             Self::AttnSinks => "crate::__gpu::tensor::GpuTensor",

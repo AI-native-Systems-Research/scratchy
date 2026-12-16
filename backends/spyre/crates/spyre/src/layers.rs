@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Spyre layer runtime surface.
 //!
-//! Re-exports the backend-neutral layer TYPE DEFINITIONS from `scratchy-layers`
-//! and the quant payload TYPES from `scratchy-quantizations`, then provides the
-//! spyre `*Ops` load traits the `#[forward]`-emitted spyre `load` body calls as
+//! Re-exports the backend-neutral layer TYPE DEFINITIONS from `scratchy-layers`,
+//! then provides the spyre `*Ops` load traits the `#[forward]`-emitted spyre `load` body calls as
 //! `crate::__gpu::layers::…`.
 //!
 //! Spyre is a HOST backend (fp16) — loading a weight is "read the bytes out of
@@ -11,16 +10,12 @@
 //! load is therefore allocator-generic: it delegates to the shared neutral free
 //! fns in `scratchy_layers::layers` (the same ones every target uses) or builds
 //! the packed buffer through the allocator-generic `take_cpu` /
-//! `alloc_packed_from_host` host pipeline — no GPU kernels, no stream.
-//!
-//! The quant constructors (MLX-affine int4) are kernel-bound and cannot
-//! be done allocator-generically yet, so they `anyhow::bail!` with a clear
-//! "not yet implemented" runtime error. A bf16/fp16 checkpoint never calls them,
-//! but the macro emits the call site for every model variant so they must
-//! type-check — hence `bail!` (recoverable), never `unimplemented!()`.
+//! `alloc_packed_from_host` host pipeline — no GPU kernels, no stream. A quantized weight is
+//! held at its generated storage (`__stored`), loaded through the neutral
+//! `scratchy_layers::stored` take.
 
 use anyhow::Result;
-use scratchy_tensors::{DType, GpuTensor, LoadStream};
+use scratchy_tensors::{DType, LoadStream};
 
 use crate::weights::GpuWeights;
 
@@ -30,12 +25,6 @@ use crate::weights::GpuWeights;
 // glob — it formerly lived inline in `lib.rs`, moved here so the whole layer
 // surface is in one place, peer to every other target's `layers.rs`.
 pub use scratchy_layers::layers::*;
-
-// The quant payload TYPES live in `scratchy-quantizations` (a neutral leaf,
-// NOT a `targets/` crate). Re-export them under `crate::__gpu::layers::…` so the
-// macro-emitted `AffineQuant*` constructor + field paths keep
-// resolving against the same type every target's arms use.
-pub use scratchy_quantizations::AffineQuantEmbedding;
 
 // ---------------------------------------------------------------------------
 // Linear — dense load Ops
@@ -256,107 +245,12 @@ impl LinearOps for Linear {
     }
 }
 
-// ── MLX-affine int4 → dense host dequant (the P2 slow-reference path) ───────
-//
-// The same helpers the GPU target's `layers_quant.rs` carries, over the SAME
-// frozen `WeightSource` seam: spyre's `GpuWeights` implements it (neutral, in
-// scratchy-layers), so the reads and the `alloc_packed_from_host` writes are
-// allocator-generic with no GPU kernel anywhere. The dequant arithmetic itself
-// is the shared neutral `affine_dequant_b4_to_dtype` (scratchy-quantizations).
-//
-// The embedding's dequant-at-load path, which the macro emits for an `mlx-affine-*` table it
-// keeps dense. A dequantized-then-staged table is fp16 bandwidth, not int4.
-
-/// CPU-dequantize one MLX-affine int4 prefix's `{weight,scales,biases}` triple
-/// to `(dense [N,K] bytes, n, k)` — the shared validation + math half.
-fn affine_dequant_b4_bytes(
-    weights: &mut GpuWeights,
-    prefix: &str,
-    group_size: u32,
-    bits: u32,
-    dtype_out: DType,
-) -> Result<(Vec<u8>, usize, usize)> {
-    anyhow::ensure!(
-        bits == 4 || bits == 8,
-        "affine_dequant_b4: only bits=4 or bits=8 supported, got bits={bits}"
-    );
-    anyhow::ensure!(
-        matches!(dtype_out, DType::F16 | DType::BF16),
-        "affine_dequant_b4: dtype_out must be F16 or BF16, got {dtype_out}"
-    );
-
-    let (w_bytes, w_shape, w_dtype) = weights.take_cpu(&format!("{prefix}.weight"))?;
-    let (s_bytes, s_shape, s_dtype) = weights.take_cpu(&format!("{prefix}.scales"))?;
-    let (b_bytes, b_shape, b_dtype) = weights.take_cpu(&format!("{prefix}.biases"))?;
-
-    anyhow::ensure!(
-        w_dtype == DType::U32,
-        "affine_dequant_b4: `{prefix}.weight` dtype is {w_dtype} (expected U32)",
-    );
-    // mlx-community 4bit repos ship scales/biases as either F16 (older
-    // Llama / Mixtral) or BF16 (newer Qwen3-MoE); the dequant loop decodes
-    // the right bit pattern from the actual dtype.
-    anyhow::ensure!(
-        matches!(s_dtype, DType::F16 | DType::BF16),
-        "affine_dequant_b4: `{prefix}.scales` dtype is {s_dtype} (expected F16 or BF16)",
-    );
-    anyhow::ensure!(
-        b_dtype == s_dtype,
-        "affine_dequant_b4: `{prefix}.biases` dtype is {b_dtype} (expected same as scales {s_dtype})",
-    );
-    anyhow::ensure!(
-        w_shape.len() == 2,
-        "affine_dequant_b4: packed weight shape rank {} (expected 2)",
-        w_shape.len(),
-    );
-
-    // pack_factor = 32 / bits (8 for bits=4 U32-packed nibbles; 4 for bits=8
-    // U32-packed bytes). The packed weight is `[N, K / pack_factor]`.
-    let pack_factor = (32 / bits) as usize;
-    let n = w_shape[0];
-    let k = w_shape[1] * pack_factor;
-    anyhow::ensure!(
-        k.is_multiple_of(group_size as usize),
-        "affine_dequant_b4: K={k} not divisible by group_size={group_size}"
-    );
-    anyhow::ensure!(
-        s_shape == [n, k / group_size as usize],
-        "affine_dequant_b4: scales shape {:?} != [{n}, {}]",
-        s_shape,
-        k / group_size as usize,
-    );
-    anyhow::ensure!(
-        b_shape == s_shape,
-        "affine_dequant_b4: biases shape {:?} != scales shape {:?}",
-        b_shape,
-        s_shape,
-    );
-
-    let out_bytes = scratchy_quantizations::affine_dequant_b4_to_dtype(
-        &w_bytes, &s_bytes, &b_bytes, n, k, group_size, bits, s_dtype, dtype_out,
-    )?;
-    Ok((out_bytes, n, k))
-}
-
-/// Dequantize one MLX-affine int4 prefix into a dense `[N, K]` host tensor.
-fn affine_dequant_b4(
-    weights: &mut GpuWeights,
-    prefix: &str,
-    group_size: u32,
-    bits: u32,
-    dtype_out: DType,
-) -> Result<GpuTensor> {
-    let (out_bytes, n, k) = affine_dequant_b4_bytes(weights, prefix, group_size, bits, dtype_out)?;
-    weights.alloc_packed_from_host(&out_bytes, &[n, k], dtype_out)
-}
-
 // ---------------------------------------------------------------------------
-// Embedding — dense load Ops (real) + affine-dequant constructor (bail)
+// Embedding — dense load Ops
 // ---------------------------------------------------------------------------
 
 /// Spyre load surface for [`Embedding`] (dense table load + vocab-parallel
-/// shard). `load_affine_dequant` is the kernel-bound quant path — `bail!` for
-/// now (a bf16/fp16 checkpoint never reaches it).
+/// shard).
 pub trait EmbeddingOps: Sized {
     fn load(weights: &mut GpuWeights, prefix: &str) -> Result<Self>;
     fn load_sharded(
@@ -364,12 +258,6 @@ pub trait EmbeddingOps: Sized {
         prefix: &str,
         rank: usize,
         world: usize,
-    ) -> Result<Self>;
-    fn load_affine_dequant(
-        weights: &mut GpuWeights,
-        prefix: &str,
-        group_size: u32,
-        bits: u32,
     ) -> Result<Self>;
 }
 
@@ -393,16 +281,6 @@ impl EmbeddingOps for Embedding {
         }
         let weight_name = format!("{prefix}.weight");
         let weight = weights.take_shard(&weight_name, 0, rank, world)?;
-        Ok(Self::new(weight))
-    }
-
-    fn load_affine_dequant(
-        weights: &mut GpuWeights,
-        prefix: &str,
-        group_size: u32,
-        bits: u32,
-    ) -> Result<Self> {
-        let weight = affine_dequant_b4(weights, prefix, group_size, bits, DType::BF16)?;
         Ok(Self::new(weight))
     }
 }

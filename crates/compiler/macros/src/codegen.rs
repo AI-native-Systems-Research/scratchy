@@ -206,34 +206,6 @@ fn translate_digit_suffix(seg: &str) -> String {
 enum FieldLoad {
     /// `Embedding::load(gw, prefix)`.
     Embedding(String),
-    /// MLX-affine int4 quantized embedding. Reads
-    /// `<prefix>.{weight,scales,biases}` and CPU-dequantizes to BF16
-    /// at load time so the rest of the forward path sees a normal
-    /// dense embedding. Used by every `mlx-community/*-4bit` checkpoint
-    /// in the int4 mandate's coverage matrix — they all ship the
-    /// embedding as an affine triple,
-    /// with the sole exception of Gemma-3-MM's language-model
-    /// embedding (Gemma-3-MM is currently absent from the int4 P2
-    /// gate). `group_size` / `bits` are taken from the scheme
-    /// at compile time. Emits `Embedding::load_affine_dequant`.
-    EmbeddingAffine {
-        prefix: String,
-        group_size: u32,
-        bits: u32,
-    },
-    /// Affine-quant embedding loaded into a DENSE `Embedding` by host/CPU
-    /// dequant: `Embedding::load_affine_dequant(gw, prefix, group_size, bits)`.
-    /// Chosen when the embed ACCESSOR is a dense `Embedding` (not the
-    /// `AffineQuantEmbedding`) yet the on-disk storage is Affine — the
-    /// storage-agnostic path `EmbedRefImpl` takes on a host-dequant target (the
-    /// host worker dequantizes the embed weight), so the loaded field type matches the
-    /// dense accessor. Distinct from [`Self::EmbeddingAffine`], which keeps the
-    /// packed `AffineQuantEmbedding` for a fused gather+dequant kernel.
-    EmbeddingAffineDequant {
-        prefix: String,
-        group_size: u32,
-        bits: u32,
-    },
     /// `RmsNorm::load(gw, prefix, eps)`. `eps` is baked in from the
     /// model config (`rms_norm_eps`).
     RmsNorm(String, f32),
@@ -438,18 +410,6 @@ enum FieldLoad {
 fn affine_tensors_of(fl: &FieldLoad) -> Vec<(String, u32, u32)> {
     let one = |p: &str, bits: u32, gs: u32| vec![(format!("{p}.weight"), bits, gs)];
     match fl {
-        FieldLoad::EmbeddingAffine {
-            prefix,
-            group_size,
-            bits,
-            ..
-        }
-        | FieldLoad::EmbeddingAffineDequant {
-            prefix,
-            group_size,
-            bits,
-            ..
-        } => one(prefix, *bits, *group_size),
         FieldLoad::Stored(load) => match load.affine_codes() {
             Some((bits, group)) => (load.prefixes().iter())
                 .map(|p| (format!("{p}.{}", load.storage.codes.suffix), bits, group))
@@ -832,12 +792,12 @@ fn ties_to_embedding(model: &ModelParams, accessor: &WeightAccessor, prefixes: &
                 .is_some_and(|p| p.ends_with('.')))
 }
 
-/// The load of a linear the tape reads quantized ([`WeightKind::AffineLinear`],
-/// [`WeightKind::Fp8`]), held at its storage: a tied head over the embedding's tensors, a
-/// manifest-packed weight's parts' rows in order, or its one source. Its storage is its source
-/// weight's; its rows and inner dim (`K`, which the load checks each tensor's extent against) and
-/// whether it carries a bias are the arch's weights manifest's.
-fn stored_linear_load(
+/// The load of a weight the tape reads quantized ([`WeightKind::AffineLinear`],
+/// [`WeightKind::Fp8`], [`WeightKind::AffineQuantEmbedding`]), held at its storage: a tied head
+/// as its embedding's own struct, a manifest-packed weight's parts' rows in order, or its one
+/// source. Its storage is its source weight's; its rows and inner dim (`K`, which the load checks
+/// each tensor's extent against) and whether it carries a bias are the arch's weights manifest's.
+fn stored_load(
     accessor: &WeightAccessor,
     prefixes: Vec<String>,
     program: &Program,
@@ -854,7 +814,7 @@ fn stored_linear_load(
                 accessor,
                 "one source weight",
                 &format!(
-                    "{} fused sources: a quantized linear loads one source",
+                    "{} fused sources: a quantized weight loads one source",
                     prefixes.len()
                 ),
             )
@@ -901,13 +861,16 @@ fn stored_linear_load(
             )
         }) as u32
     };
-    // `[K, N]`, or a per-head matmul's `[heads, K, N]` blocks, held as their `heads · N` rows.
-    let (rows, k) = match shape.as_slice() {
-        [k, n] => (dim(n), dim(k)),
-        [h, k, n] => (dim(h) * dim(n), dim(k)),
-        _ => panic!(
-            "accessor `{}`: stored source weight `{dotted}` has shape len {} (expected 2 for a \
-             matmul, or 3 for a per-head matmul's blocks)",
+    // A table's `[vocab, hidden]`, its rows the vocab; a matmul's `[K, N]`; or a per-head
+    // matmul's `[heads, K, N]` blocks, held as their `heads · N` rows.
+    let (rows, k) = match (&accessor.kind, shape.as_slice()) {
+        (WeightKind::AffineQuantEmbedding, [vocab, hidden]) => (dim(vocab), dim(hidden)),
+        (WeightKind::AffineLinear | WeightKind::Fp8, [k, n]) => (dim(n), dim(k)),
+        (WeightKind::AffineLinear | WeightKind::Fp8, [h, k, n]) => (dim(h) * dim(n), dim(k)),
+        (kind, _) => panic!(
+            "accessor `{}`: stored source weight `{dotted}` has shape len {} (expected \
+             `[vocab, hidden]` for a table, `[K, N]` for a matmul, or `[heads, K, N]` for a \
+             per-head matmul's blocks; its kind is {kind:?})",
             accessor.name,
             shape.len(),
         ),
@@ -941,14 +904,10 @@ fn stored_linear_load(
 }
 
 /// The MLX-affine codes, `(bits, group)`, a field loaded by `plan` keeps packed on device: a
-/// stored linear's whose storage's form is theirs, and a packed embedding's. `None` for any
-/// other load.
+/// stored weight's whose storage's form is theirs. `None` for any other load.
 fn packed_affine_codes(plan: &FieldLoad) -> Option<(u32, u32)> {
     match plan {
         FieldLoad::Stored(load) => load.affine_codes(),
-        FieldLoad::EmbeddingAffine {
-            group_size, bits, ..
-        } => Some((*bits, *group_size)),
         _ => None,
     }
 }
@@ -990,15 +949,6 @@ fn plan_field_load(
         || ty.ends_with("layers::GatedDeltaNetLayer");
     let is_embedding =
         ty.ends_with("::Embedding") || ty == "Embedding" || ty.ends_with("layers::Embedding");
-    // P6: MLX-affine int4 quantized embedding. Distinct type from
-    // `Embedding` (carries packed U32 weight + F16 scales + F16
-    // affine offsets); the field_load arm always routes to
-    // `EmbeddingAffine` since the storage is known-Affine by
-    // construction (its weight-binding pass gates on
-    // MLX-affine `StorageFormat::Mlx`).
-    let is_affine_quant_embedding = ty.ends_with("::AffineQuantEmbedding")
-        || ty == "AffineQuantEmbedding"
-        || ty.ends_with("layers::AffineQuantEmbedding");
     let is_rmsnorm =
         ty.ends_with("::RmsNorm") || ty == "RmsNorm" || ty.ends_with("layers::RmsNorm");
     let is_layer_norm =
@@ -1017,8 +967,11 @@ fn plan_field_load(
 
     // ⭐ THE KIND DECIDES: the tape reads this weight quantized (`GemmWeight::weight_kind`), so
     // its field is held at its storage. The storage only supplies the roles and their tensors.
-    if matches!(accessor.kind, WeightKind::AffineLinear | WeightKind::Fp8) {
-        return stored_linear_load(accessor, prefixes, program, fuf, model, manifest);
+    if matches!(
+        accessor.kind,
+        WeightKind::AffineLinear | WeightKind::Fp8 | WeightKind::AffineQuantEmbedding
+    ) {
+        return stored_load(accessor, prefixes, program, fuf, model, manifest);
     }
 
     if is_deepseek_v2_fp8_block_moe {
@@ -1313,7 +1266,7 @@ fn plan_field_load(
         return FieldLoad::RawTensor(prefixes.into_iter().next().unwrap());
     }
 
-    if is_embedding || is_affine_quant_embedding {
+    if is_embedding {
         assert_eq!(
             prefixes.len(),
             1,
@@ -1321,45 +1274,18 @@ fn plan_field_load(
             accessor.name,
             prefixes.len()
         );
-        // MLX-affine int4 embedding: detect via the same
-        // `storage_format_for_weight` lookup [`stored_linear_load`] reads. Single source by construction (assertion above).
+        // The tape gathers this table dense (`WeightKind::Embedding`), so its source is stored
+        // dense: a quantized table is gathered by its own kind, held at its storage.
         let only_src = accessor.source_weights[0].0;
-        if let Some((group_size, bits)) =
-            crate::quantization::storage_format_for_weight(program, fuf, only_src, None, model)
-                .affine()
-        {
-            let prefix = prefixes.into_iter().next().unwrap();
-            // The loader follows the ACCESSOR type the solver picked, so the
-            // built field matches the struct field. An `AffineQuantEmbedding`
-            // accessor keeps the packed bundle (`EmbeddingAffine`); a dense
-            // `Embedding` accessor with Affine storage — the storage-agnostic
-            // path `EmbedRefImpl` takes on a host-dequant target — dequantizes host-side.
-            return if is_affine_quant_embedding {
-                FieldLoad::EmbeddingAffine {
-                    prefix,
-                    group_size,
-                    bits,
-                }
-            } else {
-                FieldLoad::EmbeddingAffineDequant {
-                    prefix,
-                    group_size,
-                    bits,
-                }
-            };
-        }
-        // If the accessor type is AffineQuantEmbedding but the source
-        // weight is NOT Affine, the macro / impl pairing is broken —
-        // an affine embedding accessor only binds Affine sources.
-        if is_affine_quant_embedding {
-            let got =
-                crate::quantization::storage_format_for_weight(program, fuf, only_src, None, model);
+        let got =
+            crate::quantization::storage_format_for_weight(program, fuf, only_src, None, model);
+        if got.affine().is_some() {
             panic!(
                 "{}",
                 storage_requirement_error(
                     model,
                     accessor,
-                    "Affine (an affine embedding accessor binds only Affine sources)",
+                    "Dense (the tape gathers this table dense)",
                     &format!("{got:?}"),
                 )
             );
@@ -3375,7 +3301,10 @@ impl ModelDims {
                 return Err(untypable("its layers read different weights"));
             }
             let layer = &g.rust_type;
-            dims.stored |= matches!(kind, WeightKind::AffineLinear | WeightKind::Fp8);
+            dims.stored |= matches!(
+                kind,
+                WeightKind::AffineLinear | WeightKind::Fp8 | WeightKind::AffineQuantEmbedding
+            );
             let def = 'def: {
                 // A bundle an op reads whole: its kind and each role at its derived shape.
                 let bundle = match ids[..] {
@@ -4012,43 +3941,6 @@ fn emit_unindexed_let(
                 quote! {
                     let #name = crate::__gpu::layers::Embedding::load(gw, #prefix)?;
                 }
-            }
-        }
-        FieldLoad::EmbeddingAffine {
-            prefix,
-            group_size,
-            bits,
-        } => {
-            // MLX-affine int4 quantized embedding. P6 lift:
-            // load the packed U32 weight + F16 scales + F16 affine
-            // offsets verbatim into an `AffineQuantEmbedding` bundle;
-            // the forward path emits `Instruction::AffineEmbed`, which
-            // dispatches the fused `affine_embed_*_gs_*_b_4` gather +
-            // dequant kernel (saves ~vocab * hidden * 1.5 bytes of
-            // BF16 arena vs the old load-time CPU-dequant fallback).
-            // No sharded variant — an affine embedding loads on one device.
-            let gs_lit = proc_macro2::Literal::u32_unsuffixed(*group_size);
-            let bits_lit = proc_macro2::Literal::u32_unsuffixed(*bits);
-            quote! {
-                let #name = crate::__gpu::layers::AffineQuantEmbedding::load(
-                    gw, #prefix, #gs_lit, #bits_lit,
-                )?;
-            }
-        }
-        FieldLoad::EmbeddingAffineDequant {
-            prefix,
-            group_size,
-            bits,
-        } => {
-            // Dense `Embedding` accessor + Affine storage (the storage-agnostic
-            // host-dequant embed path): dequantize the affine triple host-side into a dense
-            // embedding table so the loaded value matches the dense field type.
-            let gs_lit = proc_macro2::Literal::u32_unsuffixed(*group_size);
-            let bits_lit = proc_macro2::Literal::u32_unsuffixed(*bits);
-            quote! {
-                let #name = crate::__gpu::layers::Embedding::load_affine_dequant(
-                    gw, #prefix, #gs_lit, #bits_lit,
-                )?;
             }
         }
         FieldLoad::RmsNorm(prefix, eps) => quote! {
@@ -4691,19 +4583,6 @@ fn emit_layered_load_body(
                     crate::__gpu::load_layered_embedding(gw, #n_lit, #dec_root_lit, #suffix)?
                 }
             }
-        }
-        FieldLoad::EmbeddingAffine { .. } | FieldLoad::EmbeddingAffineDequant { .. } => {
-            // No per-arch model in the int4 P2 coverage matrix has a
-            // *layered* affine embedding — `embed_tokens` is top-level
-            // on every Llama / Qwen / Mistral / Gemma / DeepSeek-V3 4bit
-            // checkpoint. The unindexed `emit_unindexed_let` arm covers
-            // every concrete model; if a future arch surfaces a layered
-            // affine embedding, add `load_layered_affine_dequant_embedding`
-            // alongside the existing layered helpers.
-            panic!(
-                "codegen: layered FieldLoad::EmbeddingAffine{{,Dequant}} is not wired — no model \
-                 in the int4 P2 coverage matrix exercises a per-layer affine embedding"
-            );
         }
         FieldLoad::RmsNorm(prefix, eps) => {
             let suffix = layered_suffix(prefix, vision_zero_prefix_ref, decoder_zero_prefix_ref);
