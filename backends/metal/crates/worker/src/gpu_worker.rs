@@ -4503,8 +4503,7 @@ fn vocab_suffix_draft(
     refs: &scratchy_target_metal::weights::TensorRefs,
     weights: &mut GpuWeights,
     kernels: &scratchy_target_metal::off_tape::SuffixKernels<
-        scratchy_target_metal::tape::lowered::BakedKernel,
-        &'static [scratchy_target_metal::tape::lowered::BakedKernel],
+        scratchy_target_metal::off_tape::Binary,
     >,
 ) -> Result<scratchy_target_metal::vocab_suffix::SuffixDraft, String> {
     use scratchy_target_metal::off_tape::OffTapePipeline;

@@ -22,11 +22,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLSize};
 
-use crate::kernel_bindings::GRAMMAR_MASK;
-use crate::off_tape::OffTapePipeline;
+use crate::kernel_bindings::{self as kb, GRAMMAR_MASK};
+use crate::off_tape::{Baked, OffTapePipeline};
 use crate::shader_cache::Device;
 use crate::stream::MetalStreamError;
-use crate::tape::lowered::BakedKernel;
 
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
@@ -42,7 +41,7 @@ pub struct GrammarMaskKernels {
 
 impl GrammarMaskKernels {
     /// `kernel`: a model's [`OffTapeKernels::grammar_mask`](crate::off_tape::OffTape::grammar_mask).
-    pub fn new(device: &Device, kernel: &BakedKernel) -> Result<Self, MetalStreamError> {
+    pub fn new(device: &Device, kernel: &Baked<kb::GrammarMask>) -> Result<Self, MetalStreamError> {
         Ok(Self {
             mask: OffTapePipeline::new(device, kernel)?,
             table: crate::mtl4_dispatch::StepTable::new(device)

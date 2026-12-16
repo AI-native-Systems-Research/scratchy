@@ -196,7 +196,8 @@ fn metal_off_tape_tokens(
     vocab_suffix: Option<scratchy_target_metal::off_tape::VocabSuffix>,
 ) -> TokenStream {
     use scratchy_target_metal::off_tape::{
-        ByCodes, Dflash2Role, OffTape, SuffixKernels, TargetSampling, VocabSuffix,
+        ByCodes, Dflash2Role, OffTape, SamplerStages, SuffixKernels, TabledKernel, TargetSampling,
+        Uniform, VocabSuffix,
     };
     use scratchy_target_metal::tape::ids::{BlockSize, HiddenSize, LogitsWidth, NumDrafts, RotDim};
     use scratchy_target_metal::tape::kernel_constants::{DraftAcceptConstants, MtpChainConstants};
@@ -239,7 +240,12 @@ fn metal_off_tape_tokens(
             (None, None) => Dflash2Role::None,
         },
     );
-    let ids = keys.map(|key| crate::static_tape::kernel_ref(&key));
+    // Each kernel typed by its kind where the binary holds it: `Baked::new` holds the kernel to
+    // the kind its field is of, so one baked as another fails the build.
+    let ids = keys.map(|key| {
+        let kernel = crate::static_tape::kernel_ref(&key);
+        quote!(::scratchy_target_metal::off_tape::Baked::new(#kernel))
+    });
     let OffTape {
         vocab,
         argmax,
@@ -247,6 +253,7 @@ fn metal_off_tape_tokens(
         logprobs,
         grammar_mask,
         sampler,
+        sampler_telemetry,
         chain_advance,
         mtp_chain,
         select_rows,
@@ -313,10 +320,25 @@ fn metal_off_tape_tokens(
         },
     );
     let vocab = vocab.get();
-    let sampler = sampler.iter().map(|row| {
-        let row = row.iter();
-        quote!([#(#row),*])
-    });
+    fn stages<Finalize: TabledKernel>(
+        s: SamplerStages<Uniform<TokenStream>, Finalize>,
+    ) -> TokenStream {
+        let SamplerStages {
+            softmax_reduce,
+            softmax_materialize,
+            descent: [round1, round2],
+            count_compact,
+            finalize,
+        } = s;
+        quote!(::scratchy_target_metal::off_tape::SamplerStages {
+            softmax_reduce: #softmax_reduce,
+            softmax_materialize: #softmax_materialize,
+            descent: [#round1, #round2],
+            count_compact: #count_compact,
+            finalize: #finalize,
+        })
+    }
+    let (sampler, sampler_telemetry) = (stages(sampler), stages(sampler_telemetry));
     let option = |k: Option<TokenStream>| match k {
         Some(k) => quote!(::core::option::Option::Some(#k)),
         None => quote!(::core::option::Option::None),
@@ -338,7 +360,8 @@ fn metal_off_tape_tokens(
                 argmax_dual_write: #argmax_dual_write,
                 logprobs: #logprobs,
                 grammar_mask: #grammar_mask,
-                sampler: [#(#sampler),*],
+                sampler: #sampler,
+                sampler_telemetry: #sampler_telemetry,
                 chain_advance: #chain_advance,
                 mtp_chain: #mtp_chain,
                 select_rows: #select_rows,

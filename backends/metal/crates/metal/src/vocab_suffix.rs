@@ -11,24 +11,11 @@ use objc2_metal::{
 };
 
 use crate::argmax::ARGMAX_DEFAULT_TG_SIZE;
-use crate::kernel_bindings::{
-    AFFINE_QMV, AFFINE_QMV_FAST, AFFINE_QMV_QUAD, AFFINE_QMV_TINY, AFFINE_QMV_WIDE, ARGMAX_SPLIT,
-};
+use crate::kernel_bindings::{ARGMAX_SPLIT, SUFFIX_QMV};
 use crate::mtl4_dispatch::{Buffer, Device, StepTable};
 use crate::off_tape::{OffTapePipeline, VocabSuffix};
 use crate::residency::Pinned;
 use crate::tape::quantized::qmv_dispatch_shape;
-
-/// The binding slots of a suffix's matvec: every matvec [`VocabSuffix::qmv_kernel`] picks
-/// (`affine_qmv`, `_fast`, `_quad`, `_tiny`, `_wide`) declares the same, the build holds them to it.
-pub const SUFFIX_QMV: usize = AFFINE_QMV;
-const _: () = assert!(
-    AFFINE_QMV_FAST == SUFFIX_QMV
-        && AFFINE_QMV_QUAD == SUFFIX_QMV
-        && AFFINE_QMV_TINY == SUFFIX_QMV
-        && AFFINE_QMV_WIDE == SUFFIX_QMV,
-    "every matvec a vocabulary suffix picks declares the same binding slots"
-);
 
 /// The slots of a suffix's matvec it binds: `w`, `scales`, `biases`, `x`, `y`. The rest are the
 /// batch shapes and the gain and bias, which its kernels' constants compile out (`batch_0`, no

@@ -10,10 +10,11 @@ mod common;
 use objc2_metal::{MTLBuffer as _, MTLSize};
 use scratchy_target_metal::aot::{baked_build, baked_kernels};
 use scratchy_target_metal::detect_device;
+use scratchy_target_metal::kernel_bindings::SelectRows;
 use scratchy_target_metal::mtl4_dispatch::{
     Mtl4DispatchBatch, StepTable, read_slice, shared_slice, shared_zeroed,
 };
-use scratchy_target_metal::off_tape::OffTapePipeline;
+use scratchy_target_metal::off_tape::{Baked, OffTapePipeline};
 use scratchy_target_metal::select_rows::{
     SelectFrom, SelectInto, SelectOp, Selection, encode_select_rows,
 };
@@ -125,7 +126,8 @@ fn one_table_rebound_between_dispatches_feeds_each_its_own() {
     };
     let device = di.device.clone();
     let key = PipelineKey::new("select_rows", "select_rows", Vec::new());
-    let pso = OffTapePipeline::new(&device, &baked_kernels(&[key])[0]).expect("select_rows");
+    let kernel = Baked::<SelectRows>::new(baked_kernels(&[key])[0]);
+    let pso = OffTapePipeline::new(&device, &kernel).expect("select_rows");
     let selector = shared_slice(&device, &[0u32]);
     let words = |i: u32| [100 * (i + 1), 100 * (i + 1) + 1];
     let dsts: Vec<_> = (0..3).map(|_| shared_zeroed(&device, 16)).collect();

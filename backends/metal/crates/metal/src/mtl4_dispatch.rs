@@ -322,8 +322,8 @@ pub fn dispatch_threadgroups(
 /// in `tests/select_rows_test.rs` holds Metal to it). `N` is the binding count of the kernel it
 /// dispatches — one past the highest `[[buffer(i)]]` slot its `.metal` signature declares, which
 /// `build.rs` reads into [`crate::kernel_bindings`] — and [`Self::dispatch`] takes only a pipeline
-/// of that count ([`OffTapePipeline<N>`](crate::off_tape::OffTapePipeline), typed by its owner
-/// with its kernel's generated count) and exactly `N` addresses: the table, the pipeline and the
+/// of that count ([`OffTapePipeline<N>`](crate::off_tape::OffTapePipeline), built only from a
+/// baked kernel of a kind generated with that count) and exactly `N` addresses: the table, the pipeline and the
 /// addresses share the one `N` the source declares, so a kernel that gains a slot fails the build
 /// at every dispatch of it, and every dispatch rebinds every slot.
 ///

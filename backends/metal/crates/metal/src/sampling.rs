@@ -25,19 +25,18 @@ use crate::kernel_bindings::{
     SAMPLE_COUNT_COMPACT, SAMPLE_DESCENT_ROUND, SAMPLE_SOFTMAX_MATERIALIZE, SAMPLE_SOFTMAX_REDUCE,
 };
 use crate::mtl4_dispatch::{Buffer, StepTable};
-use crate::off_tape::OffTapePipeline;
+use crate::off_tape::{Baked, Binary, OffTapePipeline, SamplerFinalize, SamplerStages, Tabled};
 use crate::residency::{MetalResidencySet, Pinned};
 use crate::specialized_pipeline_cache::PipelineKey;
 use crate::stream::MetalStreamError;
 use crate::tape::ids::LogitsWidth;
 use crate::tape::kernel_constants::SamplerConstants;
-use crate::tape::lowered::BakedKernel;
 
 pub type ComputePipelineState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 
-/// The finalize's binding slots: with its telemetry spill under `sampler-telemetry`, the stages
-/// [`OffTapeKernels::sampler`](crate::off_tape::OffTapeKernels::sampler) picks then.
+/// The finalize's binding slots: with its telemetry spill under `sampler-telemetry`, as
+/// [`SamplerFinalize`] (its kind, which [`Stage::new`] holds it to) is.
 #[cfg(not(feature = "sampler-telemetry"))]
 const SAMPLE_FINALIZE: usize = crate::kernel_bindings::SAMPLE_FINALIZE;
 #[cfg(feature = "sampler-telemetry")]
@@ -80,16 +79,6 @@ pub enum SamplerStage {
 }
 
 impl SamplerStage {
-    pub const COUNT: usize = 6;
-    pub const ALL: [Self; Self::COUNT] = [
-        Self::SoftmaxReduce,
-        Self::SoftmaxMaterialize,
-        Self::DescentRound1,
-        Self::DescentRound2,
-        Self::CountCompact,
-        Self::Finalize,
-    ];
-
     fn function(self, cast: CastDtype) -> &'static str {
         match (self, cast) {
             (Self::SoftmaxReduce, CastDtype::F16) => "sample_softmax_reduce_f16",
@@ -121,7 +110,7 @@ struct Stage<const N: usize> {
 }
 
 impl<const N: usize> Stage<N> {
-    fn new(device: &Device, kernel: &BakedKernel) -> Result<Self, MetalStreamError> {
+    fn new<M: Tabled<N>>(device: &Device, kernel: &Baked<M>) -> Result<Self, MetalStreamError> {
         Ok(Self {
             pipeline: OffTapePipeline::new(device, kernel)?,
             table: StepTable::new(device).map_err(MetalStreamError::ArgumentTable)?,
@@ -179,21 +168,20 @@ impl SamplerKernels {
     pub fn new(
         device: &Device,
         vocab: LogitsWidth,
-        stages: &[BakedKernel; SamplerStage::COUNT],
+        stages: &SamplerStages<Binary, SamplerFinalize>,
     ) -> Result<Self, MetalStreamError> {
         let slicing = SliceTarget::of(device)?;
-        let stage = |s: SamplerStage| &stages[s as usize];
         let kernels = Self {
             vocab,
             slicing,
-            softmax_reduce: Stage::new(device, stage(SamplerStage::SoftmaxReduce))?,
-            softmax_materialize: Stage::new(device, stage(SamplerStage::SoftmaxMaterialize))?,
+            softmax_reduce: Stage::new(device, &stages.softmax_reduce)?,
+            softmax_materialize: Stage::new(device, &stages.softmax_materialize)?,
             descent: [
-                Stage::new(device, stage(SamplerStage::DescentRound1))?,
-                Stage::new(device, stage(SamplerStage::DescentRound2))?,
+                Stage::new(device, &stages.descent[0])?,
+                Stage::new(device, &stages.descent[1])?,
             ],
-            count_compact: Stage::new(device, stage(SamplerStage::CountCompact))?,
-            finalize: Stage::new(device, stage(SamplerStage::Finalize))?,
+            count_compact: Stage::new(device, &stages.count_compact)?,
+            finalize: Stage::new(device, &stages.finalize)?,
         };
 
         // Fence the one runtime assumption the shaders cannot check themselves:
@@ -941,10 +929,9 @@ mod tests {
     fn baked(device: &Device, vocab: usize, dtype: CastDtype) -> SamplerKernels {
         let vocab = LogitsWidth(vocab as u32);
         let telemetry = cfg!(feature = "sampler-telemetry");
-        let keys = SamplerStage::ALL.map(|s| s.key(vocab, dtype, telemetry));
-        let stages: [BakedKernel; SamplerStage::COUNT] = crate::aot::baked_kernels(&keys)
-            .try_into()
-            .unwrap_or_else(|_| panic!("one baked kernel per stage"));
+        let stages = SamplerStages::<_, SamplerFinalize>::keys(vocab, dtype, telemetry)
+            .map(|key| crate::aot::baked_kernels(&[key])[0])
+            .typed();
         SamplerKernels::new(device, vocab, &stages).expect("sampler kernels")
     }
 

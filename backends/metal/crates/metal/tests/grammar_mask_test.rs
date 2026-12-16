@@ -60,7 +60,10 @@ fn run_grammar_mask_mtl4(
     };
     let key = PipelineKey::new("grammar_mask", function, constants.into());
     let baked = scratchy_target_metal::aot::baked_kernels(&[key]);
-    let kernels = GrammarMaskKernels::new(&device, &baked[0]).expect("grammar_mask kernels");
+    let kernel = scratchy_target_metal::off_tape::Baked::<
+        scratchy_target_metal::kernel_bindings::GrammarMask,
+    >::new(baked[0]);
+    let kernels = GrammarMaskKernels::new(&device, &kernel).expect("grammar_mask kernels");
     common::dispatch_threadgroups(
         &device,
         &kernels.mask,

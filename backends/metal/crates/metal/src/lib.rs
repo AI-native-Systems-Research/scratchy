@@ -14,9 +14,11 @@
 // is allowed for the same shader-table lookup return tuples.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
-/// Each kernel the host binds through a table of its own: its binding count, read by `build.rs`
-/// from its `.metal` signature — the `N` of its [`off_tape::OffTapePipeline`] and
-/// [`mtl4_dispatch::StepTable`], so a kernel's slots are stated once, in its source.
+/// Each kernel the host binds through a table of its own, read by `build.rs` from its `.metal`
+/// source: its binding count, and its kind ([`off_tape::TabledKernel`]) — its shader and the
+/// symbols it is baked under — which is [`off_tape::Tabled`] of that count. A baked kernel is typed
+/// by its kind ([`off_tape::Baked`]), and its pipeline takes its kind's count
+/// ([`off_tape::OffTapePipeline`]), so a kernel's slots are stated once, in its source.
 pub mod kernel_bindings {
     include!(concat!(env!("OUT_DIR"), "/kernel_bindings_generated.rs"));
 }
