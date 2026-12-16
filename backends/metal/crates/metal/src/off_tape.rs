@@ -19,12 +19,12 @@ use crate::shader_cache::{ComputePipelineState, Device, Library, load_baked_libr
 use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey};
 use crate::stream::MetalStreamError;
 use crate::tape::ids::{
-    AffineBits, AffineGroupSize, BitsetWords, BlockSize, KDimI32, LogitsWidth, MDimI32, NDimI32,
+    BitsetWords, BlockSize, KDimI32, LogitsWidth, MDimI32, NDimI32, PackedBits, PackedGroupSize,
 };
 use crate::tape::kernel_constants::{
-    AffineCodes, AffineQmvConstants, AffineQmvWideConstants, ArgmaxConstants,
-    ChainAdvanceConstants, DraftAcceptConstants, GrammarMaskConstants, LogprobsConstants,
-    MtpChainConstants, TargetSamplingConstants,
+    ArgmaxConstants, ChainAdvanceConstants, CodesLayout, DraftAcceptConstants,
+    GrammarMaskConstants, LogprobsConstants, MtpChainConstants, PackedQmvConstants,
+    PackedQmvWideConstants, TargetSamplingConstants,
 };
 use crate::tape::lowered::{BakedKernel, MetalDtype};
 use crate::tape::quantized::{
@@ -43,8 +43,8 @@ pub struct VocabSuffix {
     pub prefix: u32,
     pub rows: u32,
     pub hidden: u32,
-    pub bits: AffineBits,
-    pub group: AffineGroupSize,
+    pub bits: PackedBits,
+    pub group: PackedGroupSize,
     pub scale: ScaleDtype,
     pub verify_rows: u32,
     pub window: u32,
@@ -81,8 +81,8 @@ impl VocabSuffix {
         SuffixKernels {
             suffix: self,
             qmv: ByCodes {
-                as_written: rows(AffineCodes::AsWritten),
-                offset8: rows(AffineCodes::Offset8),
+                as_written: rows(CodesLayout::AsWritten),
+                offset8: rows(CodesLayout::Offset8),
             },
             argmax: PipelineKey::new(
                 "argmax",
@@ -96,25 +96,25 @@ impl VocabSuffix {
     }
 
     /// Its key, `dtype` activations, its codes read as `codes`.
-    fn qmv_key(self, dtype: DequantDtype, codes: AffineCodes, m: u32) -> PipelineKey {
+    fn qmv_key(self, dtype: DequantDtype, codes: CodesLayout, m: u32) -> PipelineKey {
         let kernel = self.qmv_kernel(m);
         let name = qmv_kernel_static_name(kernel, dtype, self.scale, self.bits, self.group);
         let (k, n) = (KDimI32(self.hidden as i32), NDimI32(self.rows as i32));
         let constants: Vec<ConstantValue> = match kernel {
-            QmvKernel::Wide { .. } => AffineQmvWideConstants {
+            QmvKernel::Wide { .. } => PackedQmvWideConstants {
                 k,
                 n,
                 m: MDimI32(m as i32),
                 codes,
             }
             .into(),
-            _ => AffineQmvConstants { k, n, codes }.into(),
+            _ => PackedQmvConstants { k, n, codes }.into(),
         };
         PipelineKey::new("quantized_qmv", name, constants)
     }
 }
 
-/// One of each way a device's kernels read MLX-affine codes ([`AffineCodes`]).
+/// One of each way a device's kernels read MLX-affine codes ([`CodesLayout`]).
 #[derive(Clone, Copy)]
 pub struct ByCodes<T> {
     pub as_written: T,
@@ -124,13 +124,13 @@ pub struct ByCodes<T> {
 impl<T> ByCodes<T> {
     /// The kernels reading codes stored as `codes`. A vocabulary suffix reads rows past its
     /// head's prefix, which planes regroup across: its kernels read the lm_head as the device
-    /// stores 4-bit codes (`MetalAllocator::affine_codes`), never planes — a target whose own
+    /// stores 4-bit codes (`MetalAllocator::codes_layout`), never planes — a target whose own
     /// lm_head binds planes makes that bind refuse (`ReadersDisagree`) before this is asked.
-    pub fn get(&self, codes: AffineCodes) -> &T {
+    pub fn get(&self, codes: CodesLayout) -> &T {
         match codes {
-            AffineCodes::AsWritten => &self.as_written,
-            AffineCodes::Offset8 => &self.offset8,
-            AffineCodes::Planes { .. } => {
+            CodesLayout::AsWritten => &self.as_written,
+            CodesLayout::Offset8 => &self.offset8,
+            CodesLayout::Planes { .. } => {
                 unreachable!("a vocabulary suffix's codes are never stored planes")
             }
         }

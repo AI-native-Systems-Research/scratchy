@@ -22,10 +22,10 @@ use scratchy_target_metal::mtl4_dispatch::{Mtl4DispatchBatch, shared_slice, shar
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
-use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize};
 use scratchy_target_metal::tape::ids::{KDimI32, LayerId, MDimI32, NDimI32};
+use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineQmmTConstants, AffineQmvConstants, AffineQmvWideConstants,
+    CodesLayout, PackedQmmTConstants, PackedQmvConstants, PackedQmvWideConstants,
 };
 use scratchy_target_metal::tape::quantized::{
     DequantDtype, QmvKernel, ScaleDtype, pick_qmv_kernel, pick_qmv_kernel_wide, qmv_dispatch_shape,
@@ -125,20 +125,20 @@ fn qmv_rows_plain_and_normalizing_on_load() {
                     kernel,
                     DequantDtype::Bf16,
                     ScaleDtype::Bf16,
-                    AffineBits::new(s.bits).unwrap(),
-                    AffineGroupSize::new(GROUP).unwrap(),
+                    PackedBits::new(s.bits).unwrap(),
+                    PackedGroupSize::new(GROUP).unwrap(),
                 );
                 let (k_dim, n_dim) = (KDimI32(s.k as i32), NDimI32(s.n as i32));
-                let codes = AffineCodes::AsWritten;
+                let codes = CodesLayout::AsWritten;
                 let mut constants: Vec<ConstantValue> = match kernel {
-                    QmvKernel::Wide { .. } => AffineQmvWideConstants {
+                    QmvKernel::Wide { .. } => PackedQmvWideConstants {
                         k: k_dim,
                         n: n_dim,
                         m: MDimI32(m as i32),
                         codes,
                     }
                     .into(),
-                    _ => AffineQmvConstants {
+                    _ => PackedQmvConstants {
                         k: k_dim,
                         n: n_dim,
                         codes,
@@ -191,8 +191,8 @@ const BUCKET_SHAPES: &[Shape] = &[
 ];
 
 /// A decode bucket's dense matvec, as the tape bakes it at the bucket's rows and codes: the wide
-/// matvec (`AffineQmvWide`, its rows in tiles of at most 5 — one weight stream at 4 rows, two at
-/// 8) against the small-M matrix-unit twin (`AffineQmmSmallM`, one 8-row tile), which the tape
+/// matvec (`PackedQmvWide`, its rows in tiles of at most 5 — one weight stream at 4 rows, two at
+/// 8) against the small-M matrix-unit twin (`PackedQmmSmallM`, one 8-row tile), which the tape
 /// runs instead on a `SMALL_M_TOKENS` step where the bucket's wide matvec streams the weights more
 /// than once (`route_small_m`). A shape's four cells run in alternating rounds, best of `ROUNDS`.
 /// NAX devices only.
@@ -235,7 +235,7 @@ fn qmv_wide_against_small_m_twin_by_bucket() {
         let mut line = format!("{:<22}", s.name);
         // Both kernels read the codes as the tape's do on this device (offset-8 wherever the twin
         // exists).
-        let codes = AffineCodes::of(Some(&di.profile), s.bits);
+        let codes = CodesLayout::of(Some(&di.profile), s.bits);
         let (k_dim, n_dim) = (KDimI32(s.k as i32), NDimI32(s.n as i32));
         let mut cells = Vec::new();
         for bucket in [4u32, 8] {
@@ -245,10 +245,10 @@ fn qmv_wide_against_small_m_twin_by_bucket() {
                 kernel,
                 DequantDtype::Bf16,
                 ScaleDtype::Bf16,
-                AffineBits::new(s.bits).unwrap(),
-                AffineGroupSize::new(GROUP).unwrap(),
+                PackedBits::new(s.bits).unwrap(),
+                PackedGroupSize::new(GROUP).unwrap(),
             );
-            let wide_constants: Vec<ConstantValue> = AffineQmvWideConstants {
+            let wide_constants: Vec<ConstantValue> = PackedQmvWideConstants {
                 k: k_dim,
                 n: n_dim,
                 m,
@@ -268,7 +268,7 @@ fn qmv_wide_against_small_m_twin_by_bucket() {
             let tile = SmallMTile::for_bucket(bucket).expect("a small-M bucket");
             let twin_name =
                 small_m_kernel_static_name(DequantDtype::Bf16, ScaleDtype::Bf16, GROUP, tile);
-            let twin_constants: Vec<ConstantValue> = AffineQmmTConstants {
+            let twin_constants: Vec<ConstantValue> = PackedQmmTConstants {
                 k: k_dim,
                 n: n_dim,
                 m,
@@ -346,7 +346,7 @@ fn norm_folded_into_its_readers_on_a_chip_emulated_by_width() {
         .get() as usize;
     let width = 40 / cores;
     let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("pipeline cache");
-    let codes = AffineCodes::of(Some(&di.profile), 4);
+    let codes = CodesLayout::of(Some(&di.profile), 4);
     let hidden = 2048u32;
     let normed = QmvEnds {
         norm: Some(RowNorm {
@@ -411,10 +411,10 @@ fn norm_folded_into_its_readers_on_a_chip_emulated_by_width() {
                     kernel,
                     DequantDtype::Bf16,
                     ScaleDtype::Bf16,
-                    AffineBits::new(4).unwrap(),
-                    AffineGroupSize::new(GROUP).unwrap(),
+                    PackedBits::new(4).unwrap(),
+                    PackedGroupSize::new(GROUP).unwrap(),
                 );
-                let mut constants: Vec<ConstantValue> = AffineQmvWideConstants {
+                let mut constants: Vec<ConstantValue> = PackedQmvWideConstants {
                     k: KDimI32(hidden as i32),
                     n: NDimI32(n as i32),
                     m: MDimI32(rows as i32),
@@ -534,7 +534,7 @@ fn narrow_projection_at_verify_buckets() {
     }
     let device = di.device.clone();
     let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("pipeline cache");
-    let codes = AffineCodes::of(Some(&di.profile), 4);
+    let codes = CodesLayout::of(Some(&di.profile), 4);
     for &(n, k) in NARROW_SHAPES {
         let bytes = (n * k / 2) as usize;
         let copies = ROTATED_BYTES / bytes + 1;
@@ -566,11 +566,11 @@ fn narrow_projection_at_verify_buckets() {
                 nax,
                 DequantDtype::Bf16,
                 ScaleDtype::Bf16,
-                AffineBits::new(4).unwrap(),
-                AffineGroupSize::new(GROUP).unwrap(),
+                PackedBits::new(4).unwrap(),
+                PackedGroupSize::new(GROUP).unwrap(),
                 n.is_multiple_of(64),
             );
-            let c: Vec<ConstantValue> = AffineQmmTConstants {
+            let c: Vec<ConstantValue> = PackedQmmTConstants {
                 k: k_dim,
                 n: n_dim,
                 m: MDimI32(m as i32),
@@ -585,7 +585,7 @@ fn narrow_projection_at_verify_buckets() {
             {
                 let name =
                     small_m_kernel_static_name(DequantDtype::Bf16, ScaleDtype::Bf16, GROUP, tile);
-                let c: Vec<ConstantValue> = AffineQmmTConstants {
+                let c: Vec<ConstantValue> = PackedQmmTConstants {
                     k: k_dim,
                     n: n_dim,
                     m: MDimI32(m as i32),
@@ -608,18 +608,18 @@ fn narrow_projection_at_verify_buckets() {
                     kernel,
                     DequantDtype::Bf16,
                     ScaleDtype::Bf16,
-                    AffineBits::new(4).unwrap(),
-                    AffineGroupSize::new(GROUP).unwrap(),
+                    PackedBits::new(4).unwrap(),
+                    PackedGroupSize::new(GROUP).unwrap(),
                 );
                 let c: Vec<ConstantValue> = match kernel {
-                    QmvKernel::Wide { .. } => AffineQmvWideConstants {
+                    QmvKernel::Wide { .. } => PackedQmvWideConstants {
                         k: k_dim,
                         n: n_dim,
                         m: MDimI32(m as i32),
                         codes,
                     }
                     .into(),
-                    _ => AffineQmvConstants {
+                    _ => PackedQmvConstants {
                         k: k_dim,
                         n: n_dim,
                         codes,

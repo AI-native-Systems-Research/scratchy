@@ -20,7 +20,7 @@ use scratchy_target_metal::quantized::{
     qmm_t_dispatch_shape, qmm_t_kernel_name, qmv_dispatch_shape, qmv_kernel_name,
 };
 use scratchy_target_metal::specialized_pipeline_cache::{ComputePipelineState, ConstantValue};
-use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize};
+use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
 
 /// `(w, h, d)` triple from a dispatch-shape helper → `MTLSize`.
 fn mtl_size(t: (u32, u32, u32)) -> MTLSize {
@@ -171,8 +171,8 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
                 n as u32,
                 k as u32,
                 1,
-                AffineGroupSize::new(group_size as u32).unwrap(),
-                AffineBits::new(8).unwrap(),
+                PackedGroupSize::new(group_size as u32).unwrap(),
+                PackedBits::new(8).unwrap(),
                 false,
             ) {
                 QmmTKernel::SplitK { .. } => QmmTKernel::Standard,
@@ -406,7 +406,7 @@ fn qwen_shared_expert_gate_b8_bf16_n1() {
 #[test]
 fn qwen_gdn_b8_bf16_nax_prefill_shapes() {
     // Production prefill on M5+ routes 8-bit dense projections to the NAX
-    // qmm_t (the earlier run showed AffineQmmTNax). The GDN in_proj_a/b are
+    // qmm_t (the earlier run showed PackedQmmTNax). The GDN in_proj_a/b are
     // N=32 (< the 64-wide NAX tile) at 8-bit — an unaligned, sub-tile NAX b8
     // shape no other model exercises (gemma's 8-bit is large-N). M=20 prefill
     // is also a partial M-tile. Verify NAX b8 vs CPU ref at the GDN shapes.

@@ -298,8 +298,8 @@ fn metal_off_tape_tokens(
                     prefix: #prefix,
                     rows: #rows,
                     hidden: #hidden,
-                    bits: const { ::scratchy_target_metal::tape::ids::AffineBits::of(#bits) },
-                    group: const { ::scratchy_target_metal::tape::ids::AffineGroupSize::of(#group) },
+                    bits: const { ::scratchy_target_metal::tape::ids::PackedBits::of(#bits) },
+                    group: const { ::scratchy_target_metal::tape::ids::PackedGroupSize::of(#group) },
                     scale: #scale,
                     verify_rows: #verify_rows,
                     window: #window,
@@ -690,7 +690,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         // A preset's widths are the kernels' (`quantization`'s preset check refuses any other),
         // so each mints.
         let affine_bits = |b: u32| {
-            st::AffineBits::new(b).unwrap_or_else(|| {
+            st::PackedBits::new(b).unwrap_or_else(|| {
                 panic!("an affine width of {b} bits, which no kernel is instantiated for")
             })
         };

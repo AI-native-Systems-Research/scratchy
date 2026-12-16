@@ -6,7 +6,7 @@
 // 4-bit weights. With these changes, and no other:
 //
 //   - The weights are read either as MLX keeps them (codes `[N][K/8]` u32, scales and biases `[N][K/G]`, the codes
-//     offset-8 where `AffineCodes::Offset8` stores them so, XORed back first) or, with PLANES, as Splash's af4g64
+//     offset-8 where `CodesLayout::Offset8` stores them so, XORed back first) or, with PLANES, as Splash's af4g64
 //     image, byte for byte (metal/abi/QuantFormat.h): a 64-column tile's group of 32 is its columns' 16 code bytes
 //     side by side, in lane-owned chunk order, and its meta unit their (scale, bias) bf16 pairs. Either decodes as
 //     Splash's `FmtAffine<4, 2>` does, value s * code + z in fp32 rounded once to half.

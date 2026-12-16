@@ -39,8 +39,8 @@ use scratchy_target_metal::tape::codes::{Codes, CodesFormat};
 use scratchy_target_metal::tape::lowered::{Fence, PlayLive, RuntimeGate};
 use scratchy_target_metal::tape::quantized::QmmN;
 use scratchy_target_metal::tape::step::{
-    self as st, AffineBits as Bits, AffineGroupSize as Gs, ArenaSlotIdx as Slot, HiddenSize as W,
-    IntermediateSize as Inter, LayerId, MetalStep, MoeRegion, MoeRows, MoeStep,
+    self as st, ArenaSlotIdx as Slot, HiddenSize as W, IntermediateSize as Inter, LayerId,
+    MetalStep, MoeRegion, MoeRows, MoeStep, PackedBits as Bits, PackedGroupSize as Gs,
     RowsPerToken as Rows, StepRow, UnaryAct as Act,
 };
 
@@ -50,7 +50,7 @@ use crate::canonical::MetalStepFacts;
 #[derive(Clone, Copy)]
 enum GemmRow {
     Dense,
-    Affine { group_size: Gs, bits: Bits },
+    Packed { group_size: Gs, bits: Bits },
 }
 
 /// Why a record could not be built, naming the source op when one is at fault.
@@ -680,7 +680,7 @@ impl Recording<'_> {
             return Ok(GemmRow::Dense);
         }
         match CodesFormat::Affine.instantiate(&scheme) {
-            Some(codes) => Ok(GemmRow::Affine {
+            Some(codes) => Ok(GemmRow::Packed {
                 group_size: codes.group(),
                 bits: codes.bits(),
             }),
@@ -699,7 +699,7 @@ impl Recording<'_> {
     fn head_weight(&self, i: usize, weight: GemmWeight) -> Result<st::HeadWeight, StepRefusal> {
         Ok(match self.gemm_row(i, weight)? {
             GemmRow::Dense => st::HeadWeight::Dense,
-            GemmRow::Affine { group_size, bits } => st::HeadWeight::Affine { group_size, bits },
+            GemmRow::Packed { group_size, bits } => st::HeadWeight::Packed { group_size, bits },
         })
     }
 
@@ -1204,7 +1204,7 @@ impl Recording<'_> {
         // The embedding table's rows: a drafter reading its target's table writes its target's.
         let width = st::ActivationWidth::of_cols(self.l.input.sources[e].cols.len());
         let embed = match self.facts.embed_quant {
-            Some((gs, bits)) => MetalStep::AffineEmbed(zero, gs, bits, width),
+            Some((gs, bits)) => MetalStep::PackedEmbed(zero, gs, bits, width),
             None => MetalStep::Embed(zero, width),
         };
         let kind = WeightKind::Embedding;
@@ -1941,12 +1941,12 @@ impl Recording<'_> {
         let (gate_slot, up_slot) = (self.colour(gate)?, self.colour(up)?);
         match kernel {
             F::FusedGateUpSiluMul | F::FusedGateUpGeluMul
-                if matches!(self.matmul(gate, None)?.step, MetalStep::AffineQmm(_)) =>
+                if matches!(self.matmul(gate, None)?.step, MetalStep::PackedQmm(_)) =>
             {
                 // The gate matvec's command, writing the activation's rows; the up's weight after
                 // the gate's.
                 let (mut g, mut u) = (self.matmul(gate, None)?, self.matmul(up, None)?);
-                let (MetalStep::AffineQmm(mut mm), MetalStep::AffineQmm(um)) = (g.step, u.step)
+                let (MetalStep::PackedQmm(mut mm), MetalStep::PackedQmm(um)) = (g.step, u.step)
                 else {
                     return Err(self.no(i, Refused::FusionShape));
                 };
@@ -1962,7 +1962,7 @@ impl Recording<'_> {
                 };
                 g.sites.append(&mut u.sites);
                 Ok(em(
-                    MetalStep::AffineGatedQmv(mm, act),
+                    MetalStep::PackedGatedQmv(mm, act),
                     &[mm.input],
                     &[out],
                     g.sites,
@@ -2101,7 +2101,7 @@ impl Recording<'_> {
                 MetalStep::Gemm(input, out, layer, nd, kd)
             }
             GemmRow::Dense => return Err(self.no(mm, Refused::FusionShape)),
-            GemmRow::Affine { group_size, bits } => MetalStep::AffineQmm(st::AffineMatmul {
+            GemmRow::Packed { group_size, bits } => MetalStep::PackedQmm(st::PackedMatmul {
                 input,
                 output: out,
                 layer,
@@ -2117,7 +2117,7 @@ impl Recording<'_> {
             return Ok(em(plain, &reads, &[out], site));
         };
         let sampled = match plain {
-            MetalStep::AffineQmm(g) => st::SampledMatmul::Affine(g),
+            MetalStep::PackedQmm(g) => st::SampledMatmul::Packed(g),
             MetalStep::Gemm(input, out, layer, n, k) => {
                 st::SampledMatmul::Dense(input, out, layer, n, k)
             }

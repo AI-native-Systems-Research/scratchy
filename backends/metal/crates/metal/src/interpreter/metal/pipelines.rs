@@ -517,32 +517,32 @@ mod tests {
             (KernelId::Reshape, _) => {
                 return Err(PipelineLookupError::MetadataOnly(KernelId::Reshape));
             }
-            // AffineQmv* / AffineQmmT* aren't exercised through this
+            // PackedQmv* / PackedQmmT* aren't exercised through this
             // synthetic-instruction-stream test helper — production
             // pipeline lookup goes through `pipeline_for_command(cmd)`
             // which keys on `cmd.library` / `cmd.function` directly
             // (the lowering pass bakes both via `qmv_kernel_static_name`
-            // / `qmm_t_kernel_static_name`). When the AffineQmm path
+            // / `qmm_t_kernel_static_name`). When the PackedQmm path
             // wants helper coverage in this module, add arms that return
             // `("quantized_qmv", qmv_kernel_static_name(...))` etc.
             (
-                KernelId::AffineQmvQuad
-                | KernelId::AffineQmvFast
-                | KernelId::AffineQmv
-                | KernelId::AffineQmvGated
-                | KernelId::AffineQmvWide
-                | KernelId::AffineQmvTiny
-                | KernelId::AffineQmmT
-                | KernelId::AffineQmmTSplitK
-                | KernelId::AffineQmmTNax
-                | KernelId::AffineQmmSmallM
-                | KernelId::AffineW4a8Quant
-                | KernelId::AffineQmmW4a8
-                | KernelId::AffineQmmW8a8
-                | KernelId::AffineGatherW4a8Quant
-                | KernelId::AffineGatherW4a8ActQuant
-                | KernelId::AffineGatherQmmW4a8
-                | KernelId::AffineEmbed
+                KernelId::PackedQmvQuad
+                | KernelId::PackedQmvFast
+                | KernelId::PackedQmv
+                | KernelId::PackedQmvGated
+                | KernelId::PackedQmvWide
+                | KernelId::PackedQmvTiny
+                | KernelId::PackedQmmT
+                | KernelId::PackedQmmTSplitK
+                | KernelId::PackedQmmTNax
+                | KernelId::PackedQmmSmallM
+                | KernelId::PackedW4a8Quant
+                | KernelId::PackedQmmW4a8
+                | KernelId::PackedQmmW8a8
+                | KernelId::PackedGatherW4a8Quant
+                | KernelId::PackedGatherW4a8ActQuant
+                | KernelId::PackedGatherQmmW4a8
+                | KernelId::PackedEmbed
                 | KernelId::SiluMul
                 | KernelId::GeluMul
                 | KernelId::SwigluOaiMul
@@ -587,13 +587,13 @@ mod tests {
             | KernelId::ArgPartitionTopK
             | KernelId::TakeAlongAxis
             | KernelId::SliceTrailingColsU32
-            | KernelId::AffineGatherQmvFast
-            | KernelId::AffineGatherQmv
+            | KernelId::PackedGatherQmvFast
+            | KernelId::PackedGatherQmv
             | KernelId::MoeGateUpAct
             | KernelId::MoeDownCombine
             | KernelId::MoeRoute
-            | KernelId::AffineGatherQmmT
-            | KernelId::AffineGatherQmmTNax
+            | KernelId::PackedGatherQmmT
+            | KernelId::PackedGatherQmmTNax
             | KernelId::MoeGroupOffsets
             | KernelId::MoeGroupScatter
             | KernelId::MoeGroupScatterQ8
@@ -623,7 +623,7 @@ mod tests {
                 _,
             ) => {
                 unreachable!(
-                    "kernel_msl_names: Affine*/SiluMul/SplitKReduceSum/BiasAdd not wired into the \
+                    "kernel_msl_names: Packed*/SiluMul/SplitKReduceSum/BiasAdd not wired into the \
                      synthetic test helper — see comment above; production lookup uses \
                      `pipeline_for_command(cmd)` directly"
                 );
@@ -726,23 +726,23 @@ mod tests {
             }
             KernelId::Add | KernelId::ScalarMul => Vec::new(),
             KernelId::Reshape => return Err(PipelineLookupError::MetadataOnly(KernelId::Reshape)),
-            KernelId::AffineQmvQuad
-            | KernelId::AffineQmvFast
-            | KernelId::AffineQmv
-            | KernelId::AffineQmvGated
-            | KernelId::AffineQmvWide
-            | KernelId::AffineQmvTiny
-            | KernelId::AffineQmmT
-            | KernelId::AffineQmmTSplitK
-            | KernelId::AffineQmmTNax
-            | KernelId::AffineQmmSmallM
-            | KernelId::AffineW4a8Quant
-            | KernelId::AffineQmmW4a8
-            | KernelId::AffineQmmW8a8
-            | KernelId::AffineGatherW4a8Quant
-            | KernelId::AffineGatherW4a8ActQuant
-            | KernelId::AffineGatherQmmW4a8
-            | KernelId::AffineEmbed
+            KernelId::PackedQmvQuad
+            | KernelId::PackedQmvFast
+            | KernelId::PackedQmv
+            | KernelId::PackedQmvGated
+            | KernelId::PackedQmvWide
+            | KernelId::PackedQmvTiny
+            | KernelId::PackedQmmT
+            | KernelId::PackedQmmTSplitK
+            | KernelId::PackedQmmTNax
+            | KernelId::PackedQmmSmallM
+            | KernelId::PackedW4a8Quant
+            | KernelId::PackedQmmW4a8
+            | KernelId::PackedQmmW8a8
+            | KernelId::PackedGatherW4a8Quant
+            | KernelId::PackedGatherW4a8ActQuant
+            | KernelId::PackedGatherQmmW4a8
+            | KernelId::PackedEmbed
             | KernelId::SiluMul
             | KernelId::GeluMul
             | KernelId::SwigluOaiMul
@@ -790,13 +790,13 @@ mod tests {
             | KernelId::ArgPartitionTopK
             | KernelId::TakeAlongAxis
             | KernelId::SliceTrailingColsU32
-            | KernelId::AffineGatherQmvFast
-            | KernelId::AffineGatherQmv
+            | KernelId::PackedGatherQmvFast
+            | KernelId::PackedGatherQmv
             | KernelId::MoeGateUpAct
             | KernelId::MoeDownCombine
             | KernelId::MoeRoute
-            | KernelId::AffineGatherQmmT
-            | KernelId::AffineGatherQmmTNax
+            | KernelId::PackedGatherQmmT
+            | KernelId::PackedGatherQmmTNax
             | KernelId::MoeGroupOffsets
             | KernelId::MoeGroupScatter
             | KernelId::MoeGroupScatterQ8
@@ -818,7 +818,7 @@ mod tests {
             | KernelId::AttentionVerifySplit
             | KernelId::BiasAdd => {
                 unreachable!(
-                    "constants_for: Affine*/SiluMul/SplitKReduceSum/BiasAdd/Attn* not wired into \
+                    "constants_for: Packed*/SiluMul/SplitKReduceSum/BiasAdd/Attn* not wired into \
                      the synthetic test helper — production constants ride on the LoweredCommand"
                 );
             }

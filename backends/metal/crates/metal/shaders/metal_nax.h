@@ -986,7 +986,7 @@ inline constexpr short get_bytes_per_pack() {
 // (== T_scale). MLX's loader uses one type; scratchy threads a distinct
 // scale dtype (e.g. bf16 act + f16 scale), so the type is split here.
 // Arithmetic is done in Tdst exactly as the upstream verbatim path.
-// `offset8` (4-bit only): the codes are stored XOR 0x88 (`AffineCodes::
+// `offset8` (4-bit only): the codes are stored XOR 0x88 (`CodesLayout::
 // Offset8`), i.e. each nibble is the signed q - 8. Read signed and fold the 8
 // into the bias: 16·(q - 8) is the byte's high nibble as int8, and its low
 // nibble shifted up; s/16 of that plus (b + 8s) is s·q + b, exactly. A

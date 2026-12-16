@@ -11,7 +11,7 @@
 
 use scratchy_tensors::stored::{Block, CodesElem, Extent, Number, Row, ScaleElem, Scheme};
 
-use super::ids::{AffineBits, AffineGroupSize};
+use super::ids::{PackedBits, PackedGroupSize};
 use super::kernel_constants::{NaxLoader, W4a8Weights};
 
 /// How a family's per-group scale is stored.
@@ -103,7 +103,7 @@ macro_rules! codes {
             }
 
             /// Whether its kernels may read its codes stored otherwise than written (offset-8,
-            /// planes: [`super::kernel_constants::AffineCodesTarget::for_bits`]).
+            /// planes: [`super::kernel_constants::CodesLayoutTarget::for_bits`]).
             pub const fn rewritable(self) -> bool {
                 match self {
                     $(Self::$name => $rewritable,)+
@@ -154,8 +154,8 @@ codes! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Codes {
     format: CodesFormat,
-    bits: AffineBits,
-    group: AffineGroupSize,
+    bits: PackedBits,
+    group: PackedGroupSize,
 }
 
 impl CodesFormat {
@@ -177,8 +177,8 @@ impl CodesFormat {
         };
         Some(Codes {
             format: self,
-            bits: AffineBits::new(elem.bits())?,
-            group: AffineGroupSize::new(group)?,
+            bits: PackedBits::new(elem.bits())?,
+            group: PackedGroupSize::new(group)?,
         })
     }
 
@@ -193,11 +193,11 @@ impl Codes {
         self.format
     }
 
-    pub const fn bits(self) -> AffineBits {
+    pub const fn bits(self) -> PackedBits {
         self.bits
     }
 
-    pub const fn group(self) -> AffineGroupSize {
+    pub const fn group(self) -> PackedGroupSize {
         self.group
     }
 }

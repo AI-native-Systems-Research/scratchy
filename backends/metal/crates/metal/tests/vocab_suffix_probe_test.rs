@@ -18,10 +18,10 @@ use scratchy_target_metal::off_tape::VocabSuffix;
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
-use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize};
 use scratchy_target_metal::tape::ids::{KDimI32, MDimI32, NDimI32};
+use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineQmvConstants, AffineQmvWideConstants,
+    CodesLayout, PackedQmvConstants, PackedQmvWideConstants,
 };
 use scratchy_target_metal::tape::lowered::MetalDtype;
 use scratchy_target_metal::tape::quantized::{
@@ -54,20 +54,20 @@ fn qmv_key(n: u32, m: u32) -> (PipelineKey, QmvKernel) {
         kernel,
         DequantDtype::Bf16,
         ScaleDtype::Bf16,
-        AffineBits::new(4).unwrap(),
-        AffineGroupSize::new(64).unwrap(),
+        PackedBits::new(4).unwrap(),
+        PackedGroupSize::new(64).unwrap(),
     );
     let (k, n_dim) = (KDimI32(H as i32), NDimI32(n as i32));
-    let codes = AffineCodes::AsWritten;
+    let codes = CodesLayout::AsWritten;
     let constants: Vec<ConstantValue> = match kernel {
-        QmvKernel::Wide { .. } => AffineQmvWideConstants {
+        QmvKernel::Wide { .. } => PackedQmvWideConstants {
             k,
             n: n_dim,
             m: MDimI32(m as i32),
             codes,
         }
         .into(),
-        _ => AffineQmvConstants { k, n: n_dim, codes }.into(),
+        _ => PackedQmvConstants { k, n: n_dim, codes }.into(),
     };
     (PipelineKey::new("quantized_qmv", name, constants), kernel)
 }
@@ -86,8 +86,8 @@ fn a_wide_pass_whole_vocabulary_vs_prefix_and_suffix() {
         prefix: P,
         rows: V - P,
         hidden: H,
-        bits: AffineBits::new(4).unwrap(),
-        group: AffineGroupSize::new(64).unwrap(),
+        bits: PackedBits::new(4).unwrap(),
+        group: PackedGroupSize::new(64).unwrap(),
         scale: ScaleDtype::Bf16,
         verify_rows: 8,
         window: 4,

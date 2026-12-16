@@ -124,7 +124,7 @@ SCRATCHY_CONSTANT_OPTIONAL(int, QMM_K_PARTITION_SIZE, 3);
 // tiles whose expert index == QMM_NUM_EXPERTS are sentinels (trailing
 // unused rows) and skip — lets the host pad to a static row bound.
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_NUM_EXPERTS, 4);
-// 5: the 4-bit codes are stored XOR 0x88 (`AffineCodes::Offset8`, matrix-unit
+// 5: the 4-bit codes are stored XOR 0x88 (`CodesLayout::Offset8`, matrix-unit
 // tapes); XOR-ing each loaded byte restores them. Unset: as written.
 // Kernel entries branch on it once, into a loader instantiated for it.
 SCRATCHY_CONSTANT_OPTIONAL(bool, AFFINE_CODES_OFFSET8, 5);

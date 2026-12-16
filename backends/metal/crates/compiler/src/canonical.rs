@@ -32,7 +32,7 @@ use scratchy_target_metal::op_abi::{
 use scratchy_target_metal::tape::ids::{ArenaSlotIdx, SourceIx};
 use scratchy_target_metal::tape::lowered::Fence;
 use scratchy_target_metal::tape::step::{
-    AffineBits, AffineGroupSize, HiddenSize, LayerId, MetalStep, MetalStepTape, RotaryTables,
+    HiddenSize, LayerId, MetalStep, MetalStepTape, PackedBits, PackedGroupSize, RotaryTables,
     RowSource, StepRow,
 };
 
@@ -292,7 +292,7 @@ pub struct MetalStepFacts<'a> {
     /// The embedding table's accessor base (the embed weight is not a tape source).
     pub embed_base: &'a str,
     /// The embedding's MLX-affine storage; `None` = dense.
-    pub embed_quant: Option<(AffineGroupSize, AffineBits)>,
+    pub embed_quant: Option<(PackedGroupSize, PackedBits)>,
     /// The head weight the model's logits read (`codegen::head_weight`: a decoder's terminal
     /// gemm), `None` for an encoder. The head is the one weight a drafter borrows of its target
     /// (`LentWeight::LmHead`), reading its codes as the device stores them — and a tied head is
@@ -309,7 +309,7 @@ pub struct MetalStepFacts<'a> {
 /// A MoE layer's routed-expert projection widths, gate/up/down (`None` = the op's own), for the
 /// bank that DSL weight `WeightId` is (the weight its op reads) at a layer, its projections those
 /// of the expert body's form.
-pub type MoeExpertBits<'f> = dyn Fn(u32, LayerId, ExpertBody) -> [Option<AffineBits>; 3] + 'f;
+pub type MoeExpertBits<'f> = dyn Fn(u32, LayerId, ExpertBody) -> [Option<PackedBits>; 3] + 'f;
 
 /// Which canonical this is, for the log and the refusals.
 #[derive(Clone, Copy)]
@@ -684,7 +684,7 @@ pub fn lower_canonical(
     });
     let mut as_stored_sources = head.into_iter().collect::<Vec<SourceIx>>();
     for (row, sources_of_row) in backbone.iter().zip(&backbone_sources) {
-        if matches!(row, StepRow::Step(MetalStep::AffineEmbed(..), _)) {
+        if matches!(row, StepRow::Step(MetalStep::PackedEmbed(..), _)) {
             as_stored_sources.extend(
                 sources_of_row
                     .iter()
