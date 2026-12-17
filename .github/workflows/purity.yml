@@ -1,0 +1,43 @@
+name: Purity
+
+# Every pull request is judged by the purity metric (crates/testing/purity) against the base it
+# merges into: a regression fails it, and so does a description that does not state, verbatim,
+# the change's measured effect on the metric (the block the report prints). `edited` re-runs it
+# when the description changes, without re-running Rust CI. A change's pins and score.txt are
+# Rust CI's (`cargo test -p scratchy-purity`).
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  purity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The merge ref and its first parent, the base it merges into.
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: purity
+      - name: Purity against the base, and the description's statement of it
+        # `shell: bash` runs with pipefail, so the report's verdict survives the `tee`. The
+        # description reaches the report through the environment, never through the script.
+        shell: bash
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s' "$BODY" > "$RUNNER_TEMP/body.md"
+          cargo run -q -p scratchy-purity -- report HEAD^1 --body "$RUNNER_TEMP/body.md" | tee -a "$GITHUB_STEP_SUMMARY"

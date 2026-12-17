@@ -17,6 +17,10 @@
 //!
 //! A meter that sees less of the base than the base's own pins is listed, not failed: a fixed false
 //! positive and a blinded meter look alike in counts, and the leaf's fixture tells them apart.
+//!
+//! With `--body <file>` (a pull request's description), the change must state its effect on the
+//! metric: the body has to hold the [`effect`] block, verbatim, of what was measured. A body that
+//! lacks it, or states another effect, fails, and the report prints the block to paste in.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -26,7 +30,7 @@ use crate::debt::{self, Pins};
 use crate::leaves::{BLIND, Clause, Leaf, Meter, SKILL, clause_tags};
 use crate::{Key, git, measure, score};
 
-pub(crate) fn run(repo: &Path, base: &str) -> ExitCode {
+pub(crate) fn run(repo: &Path, base: &str, body: Option<&Path>) -> ExitCode {
     let epoch = score::current_epoch(repo);
     let unpinned = git::show(repo, base, score::EPOCH).is_none();
     let measured = measure(&git::Checkout::of(repo, base).dir);
@@ -120,8 +124,25 @@ pub(crate) fn run(repo: &Path, base: &str) -> ExitCode {
         }
         out.push_str("\n</details>\n");
     }
+    let effect = effect(&uber_base, &uber_head, &base_totals, &head_totals);
+    let stated = body.map(|path| {
+        let text =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        normalized(&text).contains(&normalized(&effect))
+    });
+    match stated {
+        Some(true) => {
+            out.push_str("\nThe description states this change's effect on the metric.\n")
+        }
+        Some(false) => out.push_str(&format!(
+            "\n**The description does not state this change's effect on the metric.** Every pull \
+             request's description holds the block below, verbatim; paste it in (an edit re-runs \
+             this check):\n\n```markdown\n{effect}```\n"
+        )),
+        None => out.push_str(&format!("\n{effect}")),
+    }
     println!("{out}");
-    if regressions.is_empty() {
+    if regressions.is_empty() && stated != Some(false) {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -240,4 +261,41 @@ fn removed(repo: &Path, base: &str, regressions: &mut Vec<String>) {
             ));
         }
     }
+}
+
+/// The change's effect on the metric, as its description states it: the uber metric at the base
+/// and here, then each component and each leaf that moved. It names no revision, so the same
+/// change states the same block on whatever base it is measured against.
+fn effect(
+    base: &score::Uber,
+    head: &score::Uber,
+    base_totals: &BTreeMap<Leaf, usize>,
+    head_totals: &BTreeMap<Leaf, usize>,
+) -> String {
+    let mut out = format!(
+        "**Purity:** uber {:.2} → {:.2} ({:+.2})\n",
+        base.total,
+        head.total,
+        head.total - base.total
+    );
+    for ((c, b), (_, h)) in base.components.iter().zip(&head.components) {
+        if format!("{b:.2}") != format!("{h:.2}") {
+            out.push_str(&format!("- {}: {b:.2} → {h:.2}\n", c.name()));
+        }
+    }
+    for (leaf, b) in base_totals {
+        let h = head_totals[leaf];
+        if h != *b {
+            out.push_str(&format!("- `{}`: {b} → {h}\n", leaf.spec().stem));
+        }
+    }
+    out
+}
+
+/// Text as compared for the effect: `\n` line ends, no trailing spaces.
+fn normalized(text: &str) -> String {
+    text.lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
