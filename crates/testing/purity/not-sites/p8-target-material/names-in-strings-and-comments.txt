@@ -1,0 +1,3 @@
+crates/core/fixture/src/p8_denylist.rs
+// A guard that names what it bans, in a string and in prose: CudaGraph, scratchy_target_cuda.
+const BANNED: [&str; 2] = ["scratchy_target_cuda", "CudaGraph"];

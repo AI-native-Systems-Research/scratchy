@@ -191,6 +191,38 @@ The macOS metal CI job runs locally via `scripts/act-local.sh` when present.
 See [`README.md`](README.md) (Building), [`docs/BUILD.md`](docs/BUILD.md), and
 [`docs/MODELS.md`](docs/MODELS.md) for detail.
 
+## Purity metric (`crates/testing/purity`)
+Every pull request is judged by it: CI fails on any leaf that regresses against where the PR forks
+from main (re-measured with the PR's meters), and on a description that misstates the PR's effect.
+```bash
+cargo test -p scratchy-purity                         # the pins hold (Rust CI)
+cargo run -p scratchy-purity -- check                 # which sites differ from their pins
+cargo run -p scratchy-purity -- bless                 # re-pin every leaf
+cargo run -p scratchy-purity -- score                 # the tree's score, each component and leaf
+cargo run -p scratchy-purity -- report upstream/main  # regressions against main (purity.yml)
+cargo run -p scratchy-purity -- effect upstream/main  # the block for the PR description
+```
+- The score (`score`) is the share of files that obey every metered
+  rule, out of 100, with each component and leaf beside it; the clauses nothing meters yet are
+  reported as coverage, not scored. It is computed, never committed.
+- **A change that moves the score** (adds, removes or moves a source file, fixes a site, or changes
+  a meter): run `bless`, commit `crates/testing/purity/debt`, and paste `effect`'s output,
+  verbatim, into the PR description. A change that moves nothing (a lockfile bump, docs) may leave
+  it out; a stated block must be the measured one. The block is measured at the fork point, so
+  main merging others never makes it stale; after a rebase, `bless`, re-run `effect` and re-paste.
+- **Copies** are counted in the baked Metal tapes. Each kernel says whether it only moves values
+  (`KernelId::work`, an exhaustive match: a new kernel must answer). `tape_moves` (macOS CI) pins
+  each model's commands and moves in `backends/metal/crates/models/tape_moves.txt`, and the metric
+  reads that golden. A change that moves a tape renames the `.new` file the test writes over the
+  golden, then runs `bless`. Moves that fall while the tape's commands don't fall as far fail the
+  report: that's a reclassified kernel, not a fused-away copy.
+- `bless` never excuses a rise: `report` compares against the base, not against the pins.
+- A meter that stops counting sites the base counted fails unless the PR adds a not-site,
+  `crates/testing/purity/not-sites/<leaf>/<name>.txt` (first line: the path to plant it at; the
+  rest: its text), that the base's own meter counts and the new one does not.
+- `<base>` is the revision the PR merges into: `upstream/main` in a clone whose `upstream` fetches
+  `AI-native-Systems-Research/scratchy`, `origin/main` in one where `origin` does.
+
 ## Commits & PR titles
 Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) for
 both, scoped to the crate or area touched (`fix(metal): ...`).

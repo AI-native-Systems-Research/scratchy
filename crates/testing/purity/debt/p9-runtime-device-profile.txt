@@ -1,0 +1,2 @@
+4	backends/metal/crates/metal/src/tape/lowered.rs	GenClass
+6	backends/metal/crates/metal/src/tape/targets.rs	MetalTargetProfile

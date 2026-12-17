@@ -3121,6 +3121,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "scratchy-purity"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_json",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "scratchy-quantizations"
 version = "0.1.0"
 dependencies = [
@@ -3263,14 +3273,11 @@ name = "scratchy-subtile"
 version = "0.1.0"
 dependencies = [
  "half",
- "proc-macro2",
- "quote",
  "scratchy-forward-compiler",
  "scratchy-ir",
  "scratchy-tensors",
  "scratchy-tp-world",
  "serde_json",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -3280,7 +3287,6 @@ dependencies = [
  "anyhow",
  "memmap2",
  "serde",
- "serde_json",
  "typenum",
 ]
 

@@ -1,0 +1,6 @@
+1	backends/metal/crates/metal/shaders/argmax.metal	argmax
+1	backends/metal/crates/metal/shaders/argmax.metal	argmax_dual_write
+1	backends/metal/crates/metal/shaders/argmax.metal	argmax_split
+2	backends/metal/crates/metal/shaders/chain_advance.metal	chain_advance
+1	backends/metal/crates/metal/shaders/logprobs.metal	logprobs_topk
+2	backends/metal/crates/metal/shaders/mtp_chain.metal	mtp_chain

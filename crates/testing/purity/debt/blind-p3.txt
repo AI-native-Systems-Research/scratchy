@@ -1,0 +1,6 @@
+1	SKILL.md	P3.a
+1	SKILL.md	P3.c
+1	SKILL.md	P3.d
+1	SKILL.md	P3.f
+1	SKILL.md	P3.g
+1	SKILL.md	P3.h

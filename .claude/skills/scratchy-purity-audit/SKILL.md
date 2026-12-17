@@ -51,21 +51,49 @@ tar -xf "$s/src.tar" -C "$s/src"
   A PR below main's bar is a finding even if it's internally consistent.
 - **Main's known debt is not precedent.** Where main itself breaks a rule (the rule says so, as P9 does), a PR that copies or extends that code is a finding. Don't cite it as the bar, and don't flag main's existing code in a PR's audit.
 
+### Using the metric in an audit
+
+From the PR's worktree at the pinned SHA (`<up>` is the remote that fetches upstream):
+
+```bash
+cargo run -p scratchy-purity -- report <up>/main   # regressions, and the meters that see less
+cargo run -p scratchy-purity -- effect <up>/main   # the block the description must state
+```
+
+- Both measure against where the PR forks from main, so a merge to main never moves them.
+- Cite every regression the report lists; it is already a CI failure.
+- The description's `<!-- purity effect -->` block must equal `effect`'s output. A PR that moves a
+  leaf and states none, or states another, fails `purity.yml`.
+- A PR that touches `crates/testing/purity/src` changes a meter. Read the fixture change
+  (`src/fixtures.rs`), and every added not-site (`not-sites/<leaf>/*.txt`): it must be a real false
+  positive, the shape the old meter counted by mistake, not a site renamed out of view.
+- A PR that touches `src/report.rs`, `src/score.rs` or `.github/workflows/purity.yml` changes the
+  gate that judges it. Read every changed line as a change to the rule: a regression it stops
+  reporting is a finding, whatever the PR says it is for.
+- A PR that changes `KernelId::work` (`backends/metal/crates/metal/src/tape/lowered.rs`) changes the
+  Copies meter. A kernel is `Moves` when every value it writes is one it read, unchanged. Read its
+  shader before accepting a move to `Computes`.
+
 ## 1. The rules
 
 Each rule lists the tells (what to grep) and the fix shape to name. Rank fixes as:
 unrepresentable by structure > rustc type or bound > compile-fail test (nightly checks the error
 code) > anything at runtime. For rules P3 and P4 a runtime check is never an acceptable fix.
 
+Each clause carries a tag (`[P3.e]`). The purity metric (`crates/testing/purity`) meters every
+tagged clause, or lists it in its `BLIND` table with why nothing meters it yet; its test fails on a
+tag that is neither. Start an audit from the PR's metric report (the CI job summary): the leaves
+that moved, and the regressions it already refused. The blind clauses are what the audit reads for.
+
 ### P1. Everything is a constant; `forward_fn` plays the tape and nothing else
 `#[forward]` pins the model, quant and workload rung at build time, so there is no runtime model quantity.
 - What varies is a rung: one baked tape per rung. The runtime only picks the rung and binds per-step data (live request count, page tables, positions, token ids, histories, step index).
-- A kernel never re-derives a rung fact from live data. For example, a split count chosen from `kv_len` is a runtime decision in disguise.
-- No load-time measuring, no runtime lowering or analysis, no mirror types.
+- [P1.a] A kernel never re-derives a rung fact from live data. For example, a split count chosen from `kv_len` is a runtime decision in disguise.
+- [P1.b] No load-time measuring, no runtime lowering or analysis, no mirror types.
 - **Tells:**
-  - kernel or variant choice inside the player (`match` guards on shape fields, `*_takes()`/`*_split*()`/`is_*()` predicates called from `play`/`forward`/`enqueue`);
-  - `validate()` called in `new`/`build` on `&'static` tapes;
-  - scratch or split sizes recomputed at play time.
+  - [P1.c] kernel or variant choice inside the player (`match` guards on shape fields, `*_takes()`/`*_split*()`/`is_*()` predicates called from `play`/`forward`/`enqueue`);
+  - [P1.d] `validate()` called in `new`/`build` on `&'static` tapes;
+  - [P1.e] scratch or split sizes recomputed at play time.
 - **Fix:** the step records the chosen kernel, split and tile as its variant or typed field, emitted once at expansion.
 
 ### P2. Every constant reaches the kernel as a kernel compile-time constant
@@ -74,11 +102,11 @@ Every model, quant, workload and device constant is a kernel constant:
 - **CUDA:** a template argument of an instantiation generated from the tapes at build time (the models crate's `build.rs` already expands the selected models).
 
 Forbidden:
-- runtime shape arguments to a kernel, plus the launcher-side shape refusals that come with them;
-- hand-picked instantiations in kernel source (`EXPERTS_LARGE`/`EXPERTS_SMALL`, one file per head dim);
-- constant tables indexed at runtime;
-- grid or threadgroup reads of a value the lowering knows;
-- a constant stated twice (a Rust `const` and a kernel `constexpr`/`#define`, or the same `constexpr` in several kernel files).
+- [P2.a] runtime shape arguments to a kernel, plus the launcher-side shape refusals that come with them;
+- [P2.b] hand-picked instantiations in kernel source (`EXPERTS_LARGE`/`EXPERTS_SMALL`, one file per head dim);
+- [P2.c] constant tables indexed at runtime;
+- [P2.d] grid or threadgroup reads of a value the lowering knows;
+- [P2.e] a constant stated twice (a Rust `const` and a kernel `constexpr`/`#define`, or the same `constexpr` in several kernel files).
 
 The one sanctioned exception is a staging LUT that an A/B showed faster, and only when the user chose it.
 
@@ -98,14 +126,14 @@ The one sanctioned exception is a staging LUT that an A/B showed faster, and onl
 A runtime `if` check is the commonest second description: the code path re-states, as a check, an invariant some other path already established. **No runtime `if` checks enforcing invariants.** A second description in any other form (a duplicated predicate, a mirrored constant, a re-validation, an assertion) is the same violation.
 
 Forbidden:
-- the same predicate evaluated in two layers (lowering and player, Rust and kernel, expansion and load);
-- a Rust mirror of a kernel rule ("the launcher's rule", "mirrors `split_chunks`");
-- re-validation of something already validated;
-- `if`/`match`-guard checks that re-establish an invariant;
-- `.expect("… already checked …")`, `.expect("`new` made …")`, `unreachable!` for a state a type should exclude, and `debug_assert_eq!(runtime, CONST)`;
-- paired `Option`s whose `Some`-ness must agree (`tape.kv: Option<_>` beside `pool: Option<_>`);
-- a struct shared by several variants whose meaning differs per variant (a "with m = 1" doc comment);
-- a field "`None` on every other step".
+- [P3.a] the same predicate evaluated in two layers (lowering and player, Rust and kernel, expansion and load);
+- [P3.b] a Rust mirror of a kernel rule ("the launcher's rule", "mirrors `split_chunks`");
+- [P3.c] re-validation of something already validated;
+- [P3.d] `if`/`match`-guard checks that re-establish an invariant;
+- [P3.e] `.expect("… already checked …")`, `.expect("`new` made …")`, `unreachable!` for a state a type should exclude, and `debug_assert_eq!(runtime, CONST)`;
+- [P3.f] paired `Option`s whose `Some`-ness must agree (`tape.kv: Option<_>` beside `pool: Option<_>`);
+- [P3.g] a struct shared by several variants whose meaning differs per variant (a "with m = 1" doc comment);
+- [P3.h] a field "`None` on every other step".
 
 **Method:** trace at least one invariant end to end and count every place it is described (Rust const, kernel constant, expansion check, validate, runtime launcher check, `expect`, test copy). Each path that re-states it counts once. The count is the finding. The fix gets it to one type, minted once.
 
@@ -114,10 +142,10 @@ Forbidden:
 
 ### P4. No runtime refusals. Ever.
 A runtime refusal is a deliberate runtime rejection of a model, shape, dtype, device, config, request parameter or capability:
-- `Err(…Shape…)`, `ERR_SHAPE`, `bail!`, `anyhow!("unsupported …")`;
-- a 4xx for a capability the backend lacks (sampling, logprobs, a cache dtype);
-- `NotH100`-style device gates;
-- `Missing`/`Unused`/`TooSmall`/`Disagrees` checks between artifacts the build produced together.
+- [P4.a] `Err(…Shape…)`, `ERR_SHAPE`, `bail!`, `anyhow!("unsupported …")`;
+- [P4.b] a 4xx for a capability the backend lacks (sampling, logprobs, a cache dtype);
+- [P4.c] `NotH100`-style device gates;
+- [P4.d] `Missing`/`Unused`/`TooSmall`/`Disagrees` checks between artifacts the build produced together.
 
 Two fixes only:
 1. make it unrepresentable at build time (type, bound, or expansion-time compile error);
@@ -132,7 +160,7 @@ These are **not** refusals under this rule, and they are the only ones:
 
 Anything else, including a second checkpoint check outside that one door, is a violation. When unsure, it is a violation.
 
-- **Count them, classified.** Find every error enum in the runtime crates (`rg -n '^pub enum \w*(Error|Refusal)\b' <runtime crates>/src`). That includes the ones raised at load, such as a tape validator or a checkpoint loader, not just the launch and forward enums. Read every variant's doc and sort it into exactly one class:
+- [P4.e] **Count them, classified.** Find every error enum in the runtime crates (`rg -n '^pub enum \w*(Error|Refusal)\b' <runtime crates>/src`). That includes the ones raised at load, such as a tape validator or a checkpoint loader, not just the launch and forward enums. Read every variant's doc and sort it into exactly one class:
   - **refusal**: a deliberate rejection of a shape, model, config, request parameter, capability or invariant. Only these count against P4.
   - **operational**: a true runtime failure that is not a decision (`Cuda(cudaError_t)`, a caught host exception, no device present, I/O). Exempt (exception 3). List these separately so the count reproduces, but never add them to the P4 count.
   - **wrapper**: any variant whose payload is another error enum (`Launch { error: KernelError }`, `Tape { error: TapeError }`, `Prepare { error: KernelError }`). Count it under the inner enum, never twice.
@@ -140,36 +168,36 @@ Anything else, including a second checkpoint check outside that one door, is a v
   A loader's checkpoint-header checks are exception 2 only if that one function mints a typed weight that everything downstream takes. If anything downstream re-checks the weight (its bytes, its shape, its presence), there is no door: the header checks count as refusals, and so does the re-check.
 
   Report `<enum>: N refusals (+ M operational, W wrappers)` per enum, with the total of refusals.
-- **Also count:** shape-refusal sites in kernel sources (every form: `return ERR_SHAPE` and ternaries), `Result<(), String>` capability hooks, and refusal seams added to shared serving code.
+- [P4.f] **Also count:** shape-refusal sites in kernel sources (every form: `return ERR_SHAPE` and ternaries), `Result<(), String>` capability hooks, and refusal seams added to shared serving code.
 - Report counts plus the worst examples, not a list of all of them.
 
 ### P5. Newtypes for every quantity; no raw scalars; no strings
-- No naked `u32`/`u64`/`usize`/`f32`/`bool`/`&str` quantity crosses an API: `m`, `n`, `k`, `rows`, `cols`, `head_dim`, `kv_heads`, `top_k`, `bucket_m`, eps and scale are each their own type.
-- A newtype with a `pub` inner field (`struct X(pub u64)`) is not a newtype. The one checking constructor is the only way in, and `get()` is the only exit.
-- Floats stored as bits (`eps_bits: u32`, `theta_bits: u64`) are a raw scalar. Use a newtype that implements `Eq` over its bits internally.
-- No sentinels: no NaN for absent, no `0` for none. Use `Option` or a type.
-- No stringly-typed values: no `&[&str]` tables, `dim: "m"`, refusal `String`s carrying structure, `Vec<(_, String)>`, or arch/stem names past the one parse boundary.
-- `bool` parameters that select behavior (`fn f(fp8: bool)`) become an enum or a type parameter.
+- [P5.a] No naked `u32`/`u64`/`usize`/`f32`/`bool`/`&str` quantity crosses an API: `m`, `n`, `k`, `rows`, `cols`, `head_dim`, `kv_heads`, `top_k`, `bucket_m`, eps and scale are each their own type.
+- [P5.b] A newtype with a `pub` inner field (`struct X(pub u64)`) is not a newtype. The one checking constructor is the only way in, and `get()` is the only exit.
+- [P5.c] Floats stored as bits (`eps_bits: u32`, `theta_bits: u64`) are a raw scalar. Use a newtype that implements `Eq` over its bits internally.
+- [P5.d] No sentinels: no NaN for absent, no `0` for none. Use `Option` or a type.
+- [P5.e] No stringly-typed values: no `&[&str]` tables, `dim: "m"`, refusal `String`s carrying structure, `Vec<(_, String)>`, or arch/stem names past the one parse boundary.
+- [P5.f] `bool` parameters that select behavior (`fn f(fp8: bool)`) become an enum or a type parameter.
 
 ### P6. Const generics: non-cosmetic, never demoted
-- Anything knowable at compile time is a const generic or associated const whose law fails the build. Prefer it over a newtype.
-- **Deletion test:** if the parameter can be deleted and the code still compiles, it is cosmetic. `Vec` plus a runtime count beside a const naming that count is always this bug.
-- Shape constraints are **rustc type constraints**: shapes as const-generic or marker parameters on typed steps, with producer out == consumer in as the same type. `const _: () = assert!(..)` over emitted values is not the goal.
-- Every lockdown is two-sided: hardware bounds the tile, and **the tape's own extent pins the product**. Watch for "did the legal set get bigger or the emitted extent smaller" (type weakened, or a degenerate program that satisfies an honest type).
-- **A PR that demotes a const generic or newtype to a value is changes-requested; that is the verdict, not a finding.** This includes routing around a typed fact by adding a parallel raw-value copy, for example a second facts struct of `u32`s beside `model_facts::Class<…>`, or a second `RopePairing`.
-- **A law names its numbers.** A build-time failure states the declared value, the input it came from, and which side broke ("192× the declared 64, from `n`"), never just "invalid".
-- **A per-model generic design shows its cost.**
+- [P6.a] Anything knowable at compile time is a const generic or associated const whose law fails the build. Prefer it over a newtype.
+- [P6.b] **Deletion test:** if the parameter can be deleted and the code still compiles, it is cosmetic. `Vec` plus a runtime count beside a const naming that count is always this bug.
+- [P6.c] Shape constraints are **rustc type constraints**: shapes as const-generic or marker parameters on typed steps, with producer out == consumer in as the same type. `const _: () = assert!(..)` over emitted values is not the goal.
+- [P6.d] Every lockdown is two-sided: hardware bounds the tile, and **the tape's own extent pins the product**. Watch for "did the legal set get bigger or the emitted extent smaller" (type weakened, or a degenerate program that satisfies an honest type).
+- [P6.e] **A PR that demotes a const generic or newtype to a value is changes-requested; that is the verdict, not a finding.** This includes routing around a typed fact by adding a parallel raw-value copy, for example a second facts struct of `u32`s beside `model_facts::Class<…>`, or a second `RopePairing`.
+- [P6.f] **A law names its numbers.** A build-time failure states the declared value, the input it came from, and which side broke ("192× the declared 64, from `n`"), never just "invalid".
+- [P6.g] **A per-model generic design shows its cost.**
   - It measures cold build time and peak RSS against main, each in a fresh target dir, attributed with `--timings`, before it lands.
   - A compile-time regression is never answered by lowering opt-level or disabling an optimization.
   - The end state is ONE representation shared by every target and the runtime; a design that adds another copy of the facts is not progress.
 
 ### P7. A real compiler ladder: derived, never declared per model
-- No model, arch or stem names in logic: `match arch`, `.contains(&arch)`, `&[&str]` arch or preset allowlists, `RouteProgram::Qwen*`, `GEMMA_PROGRAM` template flags. Name the math ("top-k, scale, softmax"), never the model.
-- A fact that follows from configs the compiler loads is derived in ONE shared place: no new `overrides.json` hand entries, no arch branches, no model-wide "has X anywhere" proxies.
-- A kernel family covers the general shape space through instantiation, with a rung for off-tile shapes. If coverage is exactly the shapes of the checkpoints in hand, that is the finding: head dims {256, 512}, expert counts {128, 256}, "a tiny parity config's GEMMs sit off the tiles".
-- A rule chosen by name when the shape already decides it (picking a tile by arch name rather than by `n`) is a finding.
-- A checked-in model `config.json` is the verbatim checkpoint config: never edited. A sizing or capacity bug is never fixed by bumping a per-model constant until one test passes. That's reward hacking: the fix derives the value once, from the deployment or the config, for every model.
-- **A cost model is derived, never fit (2026-10-01).**
+- [P7.a] No model, arch or stem names in logic: `match arch`, `.contains(&arch)`, `&[&str]` arch or preset allowlists, `RouteProgram::Qwen*`, `GEMMA_PROGRAM` template flags. Name the math ("top-k, scale, softmax"), never the model.
+- [P7.b] A fact that follows from configs the compiler loads is derived in ONE shared place: no new `overrides.json` hand entries, no arch branches, no model-wide "has X anywhere" proxies.
+- [P7.c] A kernel family covers the general shape space through instantiation, with a rung for off-tile shapes. If coverage is exactly the shapes of the checkpoints in hand, that is the finding: head dims {256, 512}, expert counts {128, 256}, "a tiny parity config's GEMMs sit off the tiles".
+- [P7.d] A rule chosen by name when the shape already decides it (picking a tile by arch name rather than by `n`) is a finding.
+- [P7.e] A checked-in model `config.json` is the verbatim checkpoint config: never edited. A sizing or capacity bug is never fixed by bumping a per-model constant until one test passes. That's reward hacking: the fix derives the value once, from the deployment or the config, for every model.
+- [P7.f] **A cost model is derived, never fit (2026-10-01).**
   - An optimizer's cost inputs are tape facts (tiles, threads, bytes, dependencies) plus device facts measured by synthetic microbenchmarks with no model in them.
   - It is validated on several models, never fed one.
   - Each of these is reward hacking:
@@ -177,41 +205,41 @@ Anything else, including a second checkpoint check outside that one door, is a v
     - a cost table measured on one checkpoint;
     - an "optimizer" that reproduces hand-picked widths.
   - A hand-tuned constant is named as one, up front.
-- **Tells:**
+- [P7.g] **Tells:**
   - doc comments justifying a rule with a model ("Gemma's", "the 27B's");
   - tables of per-model shapes in comments;
   - the shared handoff carrying `arch: String` "for per-arch tables".
 
 ### P8. Shared vs target: the target's own surface is opcode lowering only
-- Target ABI facts are **const tables** that the shared passes take as input. They are never logic, and never scattered match arms.
-- No target-private passes after opcode lowering: fusion, liveness, arena or scratch placement, kernel re-selection, inserted ops. Each of those is a shared pass with a table row, or an op in the shared tape (e.g. activation quantization).
-- The lowering is a dumb IR→tape translation; every transform is a pass. No instruction selection.
+- [P8.a] Target ABI facts are **const tables** that the shared passes take as input. They are never logic, and never scattered match arms.
+- [P8.b] No target-private passes after opcode lowering: fusion, liveness, arena or scratch placement, kernel re-selection, inserted ops. Each of those is a shared pass with a table row, or an op in the shared tape (e.g. activation quantization).
+- [P8.c] The lowering is a dumb IR→tape translation; every transform is a pass. No instruction selection.
 - Target material stays in its target's home (`crates/targets/<t>/` or `backends/<t>/`), and neutral code stays out of every target's home:
-  - **Zero target material outside the target homes (2026-11-12).** That means no target `cfg` and no dependency on a target crate. It also rules out any target-named feature, and any target-specific field or type on a neutral item (`ktir_bundle`/`sengraph_bundle` on the neutral registry was the example). Main's `crates/tensors/tests/cfg_neutrality.rs` checks only the `cfg` part. The auditor reads the rest.
-  - Neutral code never lives in a target-named crate. A backend's feature is never on for another backend.
-- No new env-var behavior toggles.
+  - [P8.d] **Zero target material outside the target homes (2026-11-12).** That means no target `cfg` and no dependency on a target crate. It also rules out any target-named feature, and any target-specific field or type on a neutral item (`ktir_bundle`/`sengraph_bundle` on the neutral registry was the example). The metric's `p8-target-material` leaf (`crates/testing/purity`) meters target `cfg`s and names in neutral source, and target features, dependencies and misplaced crates in the manifests. The auditor reads the rest.
+  - [P8.e] Neutral code never lives in a target-named crate. A backend's feature is never on for another backend.
+- [P8.f] No new env-var behavior toggles.
 
 ### P9. The device is a type of its constants
 - **The ruled design (2026-10-09):** the target is the chip's facts as const generics, `AppleGpu<const GEN: u32, const ULTRA: bool>` (the two facts `MTLDevice.architecture.name` carries). Every setting is a formula of them, read in the lowering as `T::…` with `T: MetalTarget`. There's one tape per variant, and the device picks its own at load.
-- **Main doesn't have it yet; this is known P9 debt.** Main's Metal device is `MetalTargetProfile`, a runtime struct of `f64` facts (`backends/metal/crates/metal/src/tape/targets.rs:27`), picked by `profile_for(class: GenClass)` (`backends/metal/crates/compiler/src/static_tape.rs:1261`; `GenClass` at `backends/metal/crates/metal/src/tape/lowered.rs:3155`). That is the class enum this rule forbids. A PR that adds a profile field, a `GenClass` arm or a copy of the pattern for another target is a finding. A PR that moves it toward `AppleGpu<GEN, ULTRA>` is the fix.
-- No hard-coded device numbers in Rust or kernel source (`H100_SXM_SMS = 132`, `TARGET_CTAS = 264`), no per-chip hand tables, and no class enums or bands.
-- **Metal is MTL4 only.** Not a single line of Metal 3, not even in a test, an experiment or a microbench.
+- [P9.a] **Main doesn't have it yet; this is known P9 debt.** Main's Metal device is `MetalTargetProfile`, a runtime struct of `f64` facts (`backends/metal/crates/metal/src/tape/targets.rs:27`), picked by `profile_for(class: GenClass)` (`backends/metal/crates/compiler/src/static_tape.rs:1261`; `GenClass` at `backends/metal/crates/metal/src/tape/lowered.rs:3155`). That is the class enum this rule forbids. A PR that adds a profile field, a `GenClass` arm or a copy of the pattern for another target is a finding. A PR that moves it toward `AppleGpu<GEN, ULTRA>` is the fix.
+- [P9.b] No hard-coded device numbers in Rust or kernel source (`H100_SXM_SMS = 132`, `TARGET_CTAS = 264`), no per-chip hand tables, and no class enums or bands.
+- [P9.c] **Metal is MTL4 only.** Not a single line of Metal 3, not even in a test, an experiment or a microbench.
   - Main defines Metal 3 by the classic call, not the type. That means a command buffer from `queue.commandBuffer()` (MTL4 uses `device.newCommandBuffer()` and `beginCommandBufferWithAllocator`), or a classic `computeCommandEncoderWithDispatchType` or `memoryBarrierWithScope`.
-  - Main enforces the first: `guard_no_classic_mtl3` fails the build (`backends/metal/crates/metal/build.rs:403`), and `clippy.toml:15` bans `MTLCommandQueue::commandBuffer`.
+  - Main enforces the first: `guard_no_classic_mtl3` fails the build (`backends/metal/crates/metal/build.rs:403`), and `clippy.toml:15` bans `MTLCommandQueue::commandBuffer`. The metric's `p9-classic-mtl3` leaf meters all three calls across the tree.
   - A classic call those checks miss (another receiver, or a file outside the guard's scanned directories) is still a finding.
   - A plain `MTLCommandQueue` handle, like main's `MetalDevice.queue`, is not a finding.
 
 ### P10. One source of truth
-- The same edit needed in two callers means the duplication is the bug: consolidate the routine, don't share a helper between the copies.
-- A test that checks a copy against a copy can't catch drift; that counts even under `cfg(test)`.
-- An invented schema in a data file (magic keys, `kind` strings, a second copy of the loader's naming) is a smell to reject.
+- [P10.a] The same edit needed in two callers means the duplication is the bug: consolidate the routine, don't share a helper between the copies.
+- [P10.b] A test that checks a copy against a copy can't catch drift; that counts even under `cfg(test)`.
+- [P10.c] An invented schema in a data file (magic keys, `kind` strings, a second copy of the loader's naming) is a smell to reject.
 
 ### P11. Lock and comment hygiene
 Report these as one grouped line after the rules above.
-- No `#[allow]` anywhere: not at a site, and not in a `[lints]` table. Find the design the lint doesn't flag. (Main's `[lints]` tables only declare check-cfg.)
-- No escape-hatch constructors (`from_untyped`, `conflated_with_*`, a `pub` raw constructor on a checked type).
-- No weakened tests or ratchets ("did the number get smaller?").
-- Comments describe the code as it is, in the present tense:
+- [P11.a] No `#[allow]` anywhere: not at a site, and not in a `[lints]` table. Find the design the lint doesn't flag. (Main's `[lints]` tables only declare check-cfg.)
+- [P11.b] No escape-hatch constructors (`from_untyped`, `conflated_with_*`, a `pub` raw constructor on a checked type).
+- [P11.c] No weakened tests or ratchets ("did the number get smaller?").
+- [P11.d] Comments describe the code as it is, in the present tense:
   - no tombstones ("X used to be here", "these checks are gone");
   - no refactor narration ("now lives here", "moved from X");
   - no `/tmp/…` plan references.
@@ -219,18 +247,18 @@ Report these as one grouped line after the rules above.
   That applies to `Cargo.toml` comments too.
 
 ### P12. Proper tests: in-tree Rust, never standing in for a type
-- A test is never written where a type could carry the fact (the ranking at the top of §1).
-- Type proofs are `compile_fail` doctests that name their error code. Only nightly rustdoc checks the code (stable ignores it), so they're proved by the nightly run.
-- No out-of-tree gate pipelines (Python or shell comparers, tape dumpers, ad-hoc gate scripts): "we are a rust project; we need proper tests".
+- [P12.a] A test is never written where a type could carry the fact (the ranking at the top of §1).
+- [P12.b] Type proofs are `compile_fail` doctests that name their error code. Only nightly rustdoc checks the code (stable ignores it), so they're proved by the nightly run.
+- [P12.c] No out-of-tree gate pipelines (Python or shell comparers, tape dumpers, ad-hoc gate scripts): "we are a rust project; we need proper tests".
   - Instead, the separate gates named at the top of this file check what a PR claims: CI, the nightly doctests, `scr chat` and a quiet perf A/B. This rule judges only that no out-of-tree pipeline stands in for them.
   - "Identical output" means an `OUT_DIR` diff of the emitted code against main.
-- Not proper tests:
+- [P12.d] Not proper tests:
   - a test pinning a fake layer's error strings;
   - a test restating a helper;
   - a test running a mint on null or fake tensors;
   - a test checking a copy against a copy (P10).
-- A golden is a hash (one line per model), never a dump. It is blessed by regeneration, never hand-edited.
-- A test that "X changes the answer" first shows that not-X doesn't.
+- [P12.e] A golden is a hash (one line per model), never a dump. It is blessed by regeneration, never hand-edited.
+- [P12.f] A test that "X changes the answer" first shows that not-X doesn't.
 
 ## 2. The report
 
