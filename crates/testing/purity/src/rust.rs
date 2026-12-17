@@ -123,9 +123,7 @@ pub fn scan(file: &File, text: &str, names: &Names) -> Scanned {
         sites: Vec::new(),
         bodies: Vec::new(),
         extents: Vec::new(),
-        ratchet: ratchet::Root::ALL
-            .iter()
-            .any(|r| file.rel.starts_with(r.text())),
+        ratchet: ratchet::reads(&file.rel),
         mod_dir,
         test_mods: Vec::new(),
     };

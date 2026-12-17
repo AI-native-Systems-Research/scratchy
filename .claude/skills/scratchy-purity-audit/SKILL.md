@@ -66,7 +66,6 @@ cargo run -p scratchy-purity -- effect <up>/main   # the block the description m
 - A PR that touches `crates/testing/purity/src` changes a meter. Read the fixture change
   (`src/fixtures.rs`), and every added not-site (`not-sites/<leaf>/*.txt`): it must be a real false
   positive, the shape the old meter counted by mistake, not a site renamed out of view.
-- An `epoch.txt` commit change resets the score; it is never part of a fix.
 
 ## 1. The rules
 

@@ -8,7 +8,7 @@
 //! one member, a model config, a target home), into a scratch tree that [`crate::measure`] walks
 //! like the repository.
 
-use crate::leaves::Leaf;
+use crate::leaves::{Leaf, Meter};
 use crate::not_sites;
 use crate::plant::{Planted, sites_at};
 
@@ -199,11 +199,13 @@ fn every_meter_finds_its_planted_site() {
         .into_iter()
         .filter_map(|leaf| of(leaf).map(|f| (leaf, f)))
         .collect();
-    let measured = Planted::of("fixtures", fixtures.iter().map(|(_, f)| (f.rel, f.text))).measure();
+    let measurement =
+        Planted::of("fixtures", fixtures.iter().map(|(_, f)| (f.rel, f.text))).measure();
+    let measured = &measurement.sites;
     let wrong: Vec<String> = fixtures
         .iter()
         .filter_map(|(leaf, f)| {
-            let found = sites_at(&measured, *leaf, f.rel);
+            let found = sites_at(measured, *leaf, f.rel);
             (found != f.sites).then(|| {
                 format!(
                     "{}: {found} sites in its fixture {}, which plants {}",
@@ -219,6 +221,30 @@ fn every_meter_finds_its_planted_site() {
         "meters that miss their planted sites:\n{}",
         wrong.join("\n")
     );
+    // A leaf's score is over the files its readers read, so every file holding one of its sites
+    // is one of them: a leaf whose readers miss its fixture's file names the wrong readers.
+    let unread: Vec<String> = fixtures
+        .iter()
+        .filter_map(|(leaf, f)| {
+            let Meter::Counted(_, readers) = leaf.spec().meter else {
+                return None;
+            };
+            let read = readers.iter().any(|r| {
+                measurement
+                    .read
+                    .get(r)
+                    .is_some_and(|files| files.contains_key(f.rel))
+            });
+            (!read).then(|| {
+                format!(
+                    "{}: its readers {readers:?} do not read {}",
+                    leaf.file_name(),
+                    f.rel
+                )
+            })
+        })
+        .collect();
+    assert!(unread.is_empty(), "{}", unread.join("\n"));
 }
 
 #[test]

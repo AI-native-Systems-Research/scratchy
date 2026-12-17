@@ -32,6 +32,11 @@ vocab! {
     }
 }
 
+/// Whether the #1094 meters read the file at `rel`, from the repository root.
+pub(crate) fn reads(rel: &str) -> bool {
+    Root::ALL.iter().any(|r| rel.starts_with(r.text()))
+}
+
 /// One #1094 site, before it is placed in its file.
 pub struct Found {
     pub(crate) leaf: Leaf,

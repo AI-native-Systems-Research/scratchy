@@ -201,16 +201,18 @@ cargo run -p scratchy-purity -- bless                 # re-pin every leaf, re-sc
 cargo run -p scratchy-purity -- report upstream/main  # regressions against main (purity.yml)
 cargo run -p scratchy-purity -- effect upstream/main  # the block for the PR description
 ```
-- **A change that moves a leaf** (fixes a site, or adds one the report then refuses): run `bless`,
-  commit `crates/testing/purity/{debt,epoch.txt,score.txt}`, and paste `effect`'s output, verbatim,
-  into the PR description. A change that moves no leaf may leave it out; a stated block must be
-  the measured one. When main's metric moves, re-run `effect` and re-paste.
+- The score (`crates/testing/purity/score.txt`) is the share of files that obey every metered
+  rule, out of 100, with each component and leaf beside it; the clauses nothing meters yet are
+  reported as coverage, not scored.
+- **A change that moves the score** (adds, removes or moves a source file, fixes a site, or changes
+  a meter): run `bless`, commit `crates/testing/purity/{debt,score.txt}`, and paste `effect`'s
+  output, verbatim, into the PR description. A change that moves nothing (a lockfile bump, docs)
+  may leave it out; a stated block must be the measured one. When main's score moves, rebase,
+  `bless`, re-run `effect` and re-paste.
 - `bless` never excuses a rise: `report` compares against the base, not against the pins.
-- **A meter change** (anything under `crates/testing/purity/src`) needs `bless` too (the anchors
-  carry a hash of the meters). A meter that stops counting sites the base counted fails unless the
-  PR adds a not-site, `crates/testing/purity/not-sites/<leaf>/<name>.txt` (first line: the path to
-  plant it at; the rest: its text), that the base's own meter counts and the new one does not.
-- `epoch <rev>` moves the anchors, resetting the score to 0 there: never as part of a fix.
+- A meter that stops counting sites the base counted fails unless the PR adds a not-site,
+  `crates/testing/purity/not-sites/<leaf>/<name>.txt` (first line: the path to plant it at; the
+  rest: its text), that the base's own meter counts and the new one does not.
 - `<base>` is the revision the PR merges into: `upstream/main` in a clone whose `upstream` fetches
   `AI-native-Systems-Research/scratchy`, `origin/main` in one where `origin` does.
 

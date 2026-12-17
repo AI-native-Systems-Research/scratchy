@@ -1,61 +1,47 @@
-0.00	uber
-0.00	P1 everything is a constant
-0.00	P2 constants reach kernels as kernel constants
-0.00	P3 an invariant is stated once
-0.00	P4 no runtime refusals
-0.00	P5 newtypes, no raw scalars
-0.00	P6 const generics, never demoted
-0.00	P7 a derived ladder, no per-model hacks
-0.00	P8 target surface is opcode lowering only
-0.00	P9 the device is a type
-0.00	P10 one source of truth
-0.00	P11 lock and comment hygiene
-0.00	P12 proper tests
-0.00	Allocs host allocations
-0.00	Copies host copies
-1	p1-validate-calls.txt
-8	p2-kernel-scalar-args.txt
-198	p2-kernel-numeric-constants.txt
-5	p3-mirror-comments.txt
-28	p3-restating-expects.txt
-50	p3-unreachable.txt
-125	p3-debug-asserts.txt
-239	p4-refusal-variants.txt
-391	p4-bail-anyhow.txt
-747	p4-string-errors.txt
-0	p4-kernel-shape-errors.txt
-3833	p5-raw-scalar-api.txt
-90	p5-pub-newtype.txt
-7	p5-float-bits.txt
-63	p5-str-tables.txt
-267	p5-bool-params.txt
-29	p6-law-asserts.txt
-10	p6-value-doors.txt
-18	p7-model-name-literals.txt
-71	p7-overrides.txt
-0	p8-target-material.txt
-51	p8-env-names.txt
-10	p9-runtime-device-profile.txt
-0	p9-classic-mtl3.txt
-10	p10-duplicate-fns.txt
-196	p11-allows.txt
-0	p11-lints-table-allows.txt
-0	p11-escape-hatch.txt
-127	p11-history-comments.txt
-24	p11-tmp-paths.txt
-286	p11-ignored-tests.txt
-21	p12-compile-fail-without-code.txt
-4	blind-p1.txt
-3	blind-p2.txt
-6	blind-p3.txt
-3	blind-p4.txt
-1	blind-p5.txt
-6	blind-p6.txt
-5	blind-p7.txt
-4	blind-p8.txt
-1	blind-p9.txt
-2	blind-p10.txt
-0	blind-p11.txt
-5	blind-p12.txt
-2	blind-allocs.txt
-3	blind-copies.txt
+50.82	uber (26 of 71 clauses metered)
+99.84	P1 everything is a constant
+62.04	P2 constants reach kernels as kernel constants
+87.78	P3 an invariant is stated once
+77.53	P4 no runtime refusals
+47.59	P5 newtypes, no raw scalars
+96.58	P6 const generics, never demoted
+94.94	P7 a derived ladder, no per-model hacks
+97.00	P8 target surface is opcode lowering only
+99.79	P9 the device is a type
+98.55	P10 one source of truth
+82.40	P11 lock and comment hygiene
+99.36	P12 proper tests
+unmetered	Allocs host allocations
+unmetered	Copies host copies
+99.84	p1-validate-calls	1 sites in 1 of 622 files
+96.30	p2-kernel-scalar-args	8 sites in 4 of 108 files
+64.81	p2-kernel-numeric-constants	198 sites in 38 of 108 files
+99.20	p3-mirror-comments	5 sites in 5 of 622 files
+97.11	p3-restating-expects	28 sites in 18 of 622 files
+94.86	p3-unreachable	50 sites in 32 of 622 files
+94.53	p3-debug-asserts	125 sites in 34 of 622 files
+92.93	p4-refusal-variants	239 sites in 44 of 622 files
+94.21	p4-bail-anyhow	391 sites in 36 of 622 files
+83.92	p4-string-errors	747 sites in 100 of 622 files
+100.00	p4-kernel-shape-errors	0 sites in 0 of 108 files
+54.18	p5-raw-scalar-api	3833 sites in 285 of 622 files
+92.77	p5-pub-newtype	90 sites in 45 of 622 files
+99.20	p5-float-bits	7 sites in 5 of 622 files
+94.86	p5-str-tables	63 sites in 32 of 622 files
+85.85	p5-bool-params	267 sites in 88 of 622 files
+97.65	p6-law-asserts	29 sites in 11 of 468 files
+98.72	p6-value-doors	10 sites in 6 of 468 files
+99.52	p7-model-name-literals	18 sites in 3 of 622 files
+0.00	p7-overrides	71 sites in 30 of 30 files
+100.00	p8-target-material	0 sites in 0 of 270 files
+96.78	p8-env-names	51 sites in 20 of 622 files
+99.68	p9-runtime-device-profile	10 sites in 2 of 622 files
+100.00	p9-classic-mtl3	0 sites in 0 of 944 files
+98.55	p10-duplicate-fns	10 sites in 9 of 622 files
+91.31	p11-allows	196 sites in 82 of 944 files
+100.00	p11-lints-table-allows	0 sites in 0 of 73 files
+100.00	p11-escape-hatch	0 sites in 0 of 622 files
+93.60	p11-history-comments	127 sites in 72 of 1125 files
+98.40	p11-tmp-paths	24 sites in 18 of 1125 files
+93.86	p11-ignored-tests	286 sites in 58 of 944 files
+99.36	p12-compile-fail-without-code	21 sites in 6 of 944 files

@@ -5,7 +5,7 @@
 //! blind clauses of a component are that component's blind-spot leaf, pinned like any other, so
 //! the count of unmetered clauses can only fall.
 
-/// The uber metric's components: the skill's twelve rules, and host allocs and copies.
+/// The score's components: the skill's twelve rules, and host allocs and copies.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Component {
     P1,
@@ -138,11 +138,31 @@ pub enum Leaf {
     Blind(Component),
 }
 
+/// What reads a file for a leaf's meter: the files a reader reads are the files the leaf is
+/// scored over.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Reader {
+    /// Every Rust file (`rust::scan`).
+    Rust,
+    /// The Rust files of the #1094 crates ([`crate::ratchet::reads`]).
+    Ratchet,
+    /// The Rust files of the neutral zones outside every target's crate ([`crate::neutral::reads`]).
+    NeutralSource,
+    /// The root workspace's package manifests, as `cargo metadata` lists them.
+    Workspace,
+    /// Every kernel source.
+    Kernel,
+    /// Every `Cargo.toml`.
+    Manifest,
+    /// Every model config's `*.overrides.json`.
+    Overrides,
+}
+
 /// How a leaf is measured.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Meter {
-    /// This crate counts the sites.
-    Counted(Scope),
+    /// This crate counts the sites, in the files its readers read.
+    Counted(Scope, &'static [Reader]),
     /// The component's blind clauses, from [`BLIND`].
     Blind,
 }
@@ -202,230 +222,231 @@ impl Leaf {
     /// measured, and what one site is.
     pub const fn spec(self) -> Spec {
         use Component as C;
+        use Reader as R;
         use Scope::{All, Library};
         let (component, letters, stem, meter, site): (C, &[char], &str, Meter, &str) = match self {
             Leaf::P1ValidateCalls => (
                 C::P1,
                 &['d'],
                 "p1-validate-calls",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a `.validate()` call",
             ),
             Leaf::P2KernelScalarArgs => (
                 C::P2,
                 &['a'],
                 "p2-kernel-scalar-args",
-                Meter::Counted(All),
+                Meter::Counted(All, &[R::Kernel]),
                 "a kernel's `constant T&` scalar argument, read at run time",
             ),
             Leaf::P2KernelNumericConstants => (
                 C::P2,
                 &['e'],
                 "p2-kernel-numeric-constants",
-                Meter::Counted(All),
+                Meter::Counted(All, &[R::Kernel]),
                 "a number written into a kernel source (`#define` or `constexpr`)",
             ),
             Leaf::P3MirrorComments => (
                 C::P3,
                 &['b'],
                 "p3-mirror-comments",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a comment saying the code restates a rule checked elsewhere",
             ),
             Leaf::P3RestatingExpects => (
                 C::P3,
                 &['e'],
                 "p3-restating-expects",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "an `.expect(\"…\")` whose message says the fact was already established",
             ),
             Leaf::P3Unreachable => (
                 C::P3,
                 &['e'],
                 "p3-unreachable",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "an `unreachable!`",
             ),
             Leaf::P3DebugAsserts => (
                 C::P3,
                 &['e'],
                 "p3-debug-asserts",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a `debug_assert*!`",
             ),
             Leaf::P4RefusalVariants => (
                 C::P4,
                 &['e'],
                 "p4-refusal-variants",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a variant of an `*Error`/`*Refusal` enum carrying no other error",
             ),
             Leaf::P4BailAnyhow => (
                 C::P4,
                 &['a'],
                 "p4-bail-anyhow",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a `bail!` or `anyhow!`",
             ),
             Leaf::P4StringErrors => (
                 C::P4,
                 &['f'],
                 "p4-string-errors",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a fn returning `Result<_, String>` or `Result<_, &str>`",
             ),
             Leaf::P4KernelShapeErrors => (
                 C::P4,
                 &['a'],
                 "p4-kernel-shape-errors",
-                Meter::Counted(All),
+                Meter::Counted(All, &[R::Kernel]),
                 "an `ERR_SHAPE` in a kernel source",
             ),
             Leaf::P5RawScalarApi => (
                 C::P5,
                 &['a'],
                 "p5-raw-scalar-api",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a raw integer or float crossing a `pub` fn or a `pub` field",
             ),
             Leaf::P5PubNewtype => (
                 C::P5,
                 &['b'],
                 "p5-pub-newtype",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a one-field tuple struct whose field is visible outside it",
             ),
             Leaf::P5FloatBits => (
                 C::P5,
                 &['c'],
                 "p5-float-bits",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a `*_bits: u32|u64` field",
             ),
             Leaf::P5StrTables => (
                 C::P5,
                 &['e'],
                 "p5-str-tables",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a `const`/`static` table of `&str`",
             ),
             Leaf::P5BoolParams => (
                 C::P5,
                 &['f'],
                 "p5-bool-params",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a `bool` parameter",
             ),
             Leaf::P6LawAsserts => (
                 C::P6,
                 &['c'],
                 "p6-law-asserts",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Ratchet]),
                 "an assert or panic in a `fn new` body (#1094)",
             ),
             Leaf::P6ValueDoors => (
                 C::P6,
                 &['c'],
                 "p6-value-doors",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Ratchet]),
                 "a value constructor beside a typed one, or a value→const match arm (#1094)",
             ),
             Leaf::P7ModelNameLiterals => (
                 C::P7,
                 &['a'],
                 "p7-model-name-literals",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "an arch, model-type or stem name compared, matched or searched for",
             ),
             Leaf::P7Overrides => (
                 C::P7,
                 &['b'],
                 "p7-overrides",
-                Meter::Counted(All),
+                Meter::Counted(All, &[R::Overrides]),
                 "a hand entry in a model's `*.overrides.json`",
             ),
             Leaf::P8TargetMaterial => (
                 C::P8,
                 &['d'],
                 "p8-target-material",
-                Meter::Counted(All),
+                Meter::Counted(All, &[R::NeutralSource, R::Workspace]),
                 "target material outside the target homes: a target `cfg` or name in neutral source, a neutral crate's target feature or dependency, a target's crate outside its home",
             ),
             Leaf::P8EnvNames => (
                 C::P8,
                 &['f'],
                 "p8-env-names",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a `SCRATCHY_*` name in library code",
             ),
             Leaf::P9RuntimeDeviceProfile => (
                 C::P9,
                 &['a'],
                 "p9-runtime-device-profile",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a field of `MetalTargetProfile` or a variant of `GenClass` (the skill's named P9 debt)",
             ),
             Leaf::P9ClassicMtl3 => (
                 C::P9,
                 &['c'],
                 "p9-classic-mtl3",
-                Meter::Counted(All),
+                Meter::Counted(All, &[R::Rust]),
                 "a classic Metal 3 call: `.commandBuffer()`, `computeCommandEncoderWithDispatchType` or `memoryBarrierWithScope`",
             ),
             Leaf::P10DuplicateFns => (
                 C::P10,
                 &['a'],
                 "p10-duplicate-fns",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a fn body that is token-for-token another's (`DUPLICATE_MIN_TOKENS` or more)",
             ),
             Leaf::P11Allows => (
                 C::P11,
                 &['a'],
                 "p11-allows",
-                Meter::Counted(All),
+                Meter::Counted(All, &[R::Rust]),
                 "an `#[allow]`, `#[expect]` or `cfg_attr(…, allow(…))`",
             ),
             Leaf::P11LintsTableAllows => (
                 C::P11,
                 &['a'],
                 "p11-lints-table-allows",
-                Meter::Counted(All),
+                Meter::Counted(All, &[R::Manifest]),
                 "a `[lints]` entry at `allow`",
             ),
             Leaf::P11EscapeHatch => (
                 C::P11,
                 &['b'],
                 "p11-escape-hatch",
-                Meter::Counted(Library),
+                Meter::Counted(Library, &[R::Rust]),
                 "a fn named `from_untyped`, `conflated_with_*` or `*_unchecked`",
             ),
             Leaf::P11HistoryComments => (
                 C::P11,
                 &['d'],
                 "p11-history-comments",
-                Meter::Counted(All),
+                Meter::Counted(All, &[R::Rust, R::Kernel, R::Manifest]),
                 "a comment narrating history",
             ),
             Leaf::P11TmpPaths => (
                 C::P11,
                 &['d'],
                 "p11-tmp-paths",
-                Meter::Counted(All),
+                Meter::Counted(All, &[R::Rust, R::Kernel, R::Manifest]),
                 "a `/tmp/` path in a comment",
             ),
             Leaf::P11IgnoredTests => (
                 C::P11,
                 &['c'],
                 "p11-ignored-tests",
-                Meter::Counted(All),
+                Meter::Counted(All, &[R::Rust]),
                 "an `#[ignore]`d test",
             ),
             Leaf::P12CompileFailWithoutCode => (
                 C::P12,
                 &['b'],
                 "p12-compile-fail-without-code",
-                Meter::Counted(All),
+                Meter::Counted(All, &[R::Rust]),
                 "a `compile_fail` doctest naming no error code",
             ),
             Leaf::Blind(c) => (

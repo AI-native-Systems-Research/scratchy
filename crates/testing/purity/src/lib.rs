@@ -9,9 +9,10 @@
 //!   change claims, is the score of what they measured. `purity report <base>` measures the base with the
 //!   same meters and fails on a regression against it, so a pin cannot be raised to make the first
 //!   half pass, and a sharper meter moves the base with it.
-//! - **The uber metric** is for humans: each leaf's progress since the epoch,
-//!   `1 − ln(1 + d) / ln(1 + a)`, averaged per component and then over the 14 components, × 100
-//!   (`src/score.rs`). It never nets a loss against a gain, because no leaf may regress.
+//! - **The score** (`src/score.rs`) is the share of files that obey the rules, out of 100: per
+//!   leaf, of the files its meter reads; per component and overall, of the files any of their
+//!   leaves reads, a file counting as pure only with no site of any of them. Clauses nothing meters
+//!   yet are reported as coverage beside it.
 
 mod debt;
 mod git;
@@ -32,7 +33,7 @@ mod vocab;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use leaves::{BLIND, Leaf, Meter, Scope};
+use leaves::{BLIND, Leaf, Meter, Reader, Scope};
 use tree::Place;
 
 /// A fn body this long or longer, token for token another's, is a duplicated routine.
@@ -77,13 +78,28 @@ pub(crate) fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
-/// Every leaf's sites in the tree at `repo`.
-pub(crate) fn measure(repo: &Path) -> Measured {
+/// The files each reader read, each with its place.
+pub(crate) type Read = BTreeMap<Reader, BTreeMap<String, Place>>;
+
+/// One measurement of a tree: every leaf's sites, and the files each reader read.
+pub(crate) struct Measurement {
+    pub(crate) sites: Measured,
+    pub(crate) read: Read,
+}
+
+/// Every leaf's sites in the tree at `repo`, and the files each reader read.
+pub(crate) fn measure(repo: &Path) -> Measurement {
     let names = rust::Names::of(repo);
     let targets = neutral::targets(repo);
     let mut sites = Vec::new();
     let mut bodies = Vec::new();
     let mut test_mods = Vec::new();
+    let mut read: Read = BTreeMap::new();
+    let mut reads = |reader: Reader, file: &tree::File| {
+        read.entry(reader)
+            .or_default()
+            .insert(file.rel.clone(), file.place);
+    };
     for file in tree::files(repo) {
         let text =
             std::fs::read_to_string(&file.path).unwrap_or_else(|e| panic!("{}: {e}", file.rel));
@@ -94,13 +110,32 @@ pub(crate) fn measure(repo: &Path) -> Measured {
                 bodies.append(&mut scanned.bodies);
                 test_mods.append(&mut scanned.test_mods);
                 neutral::source(repo, &file, &text, &targets, &mut sites);
+                reads(Reader::Rust, &file);
+                if ratchet::reads(&file.rel) {
+                    reads(Reader::Ratchet, &file);
+                }
+                if neutral::reads(repo, &file.rel, &targets) {
+                    reads(Reader::NeutralSource, &file);
+                }
             }
-            tree::Kind::Kernel => kernel::scan(&file, &text, &mut sites),
-            tree::Kind::Manifest => manifest::scan(&file, &text, &mut sites),
-            tree::Kind::Overrides => manifest::overrides(&file, &text, &mut sites),
+            tree::Kind::Kernel => {
+                kernel::scan(&file, &text, &mut sites);
+                reads(Reader::Kernel, &file);
+            }
+            tree::Kind::Manifest => {
+                manifest::scan(&file, &text, &mut sites);
+                reads(Reader::Manifest, &file);
+            }
+            tree::Kind::Overrides => {
+                manifest::overrides(&file, &text, &mut sites);
+                reads(Reader::Overrides, &file);
+            }
         }
     }
-    neutral::manifests(repo, &targets, &mut sites);
+    let workspace = read.entry(Reader::Workspace).or_default();
+    for manifest in neutral::manifests(repo, &targets, &mut sites) {
+        workspace.insert(manifest, Place::Library);
+    }
     // A file a `#[cfg(test)] mod name;` declares is test code, and so is every file under it.
     let in_test_mod = |file: &str| {
         test_mods
@@ -110,6 +145,11 @@ pub(crate) fn measure(repo: &Path) -> Measured {
     for s in &mut sites {
         if in_test_mod(&s.file) {
             s.place = Place::Test;
+        }
+    }
+    for (file, place) in read.values_mut().flatten() {
+        if in_test_mod(file) {
+            *place = Place::Test;
         }
     }
     bodies.retain(|b| !in_test_mod(&b.file));
@@ -127,8 +167,8 @@ pub(crate) fn measure(repo: &Path) -> Measured {
     let mut measured: Measured = Leaf::ALL.iter().map(|l| (*l, BTreeMap::new())).collect();
     for s in sites {
         let counted = match s.leaf.spec().meter {
-            Meter::Counted(Scope::Library) => s.place == Place::Library,
-            Meter::Counted(Scope::All) | Meter::Blind => true,
+            Meter::Counted(Scope::Library, _) => s.place == Place::Library,
+            Meter::Counted(Scope::All, _) | Meter::Blind => true,
         };
         if counted {
             let by_key = measured.entry(s.leaf).or_default();
@@ -141,7 +181,10 @@ pub(crate) fn measure(repo: &Path) -> Measured {
                 .push(s);
         }
     }
-    measured
+    Measurement {
+        sites: measured,
+        read,
+    }
 }
 
 /// Every body that is token for token another's, each a site naming one other copy.
@@ -167,9 +210,9 @@ fn duplicates(bodies: Vec<Body>, sites: &mut Vec<Site>) {
 
 /// Every leaf whose measured sites differ from its pin, each described with the sites that differ.
 pub(crate) fn check(repo: &Path) -> Vec<String> {
-    let measured = measure(repo);
+    let measurement = measure(repo);
     let mut failures = Vec::new();
-    for (leaf, by_key) in &measured {
+    for (leaf, by_key) in &measurement.sites {
         let found = debt::counts(by_key);
         let Some(pinned) = debt::read(repo, *leaf) else {
             failures.push(format!("{}: no pin file", leaf.file_name()));
@@ -212,11 +255,7 @@ pub(crate) fn check(repo: &Path) -> Vec<String> {
         failures.push(msg);
     }
     // The score the change claims is the score of what was measured.
-    let totals: BTreeMap<Leaf, usize> = measured
-        .iter()
-        .map(|(leaf, by_key)| (*leaf, debt::total(&debt::counts(by_key))))
-        .collect();
-    let scored = score::render(&totals, &score::current_epoch(repo).anchors);
+    let scored = score::render(&score::of(&measurement));
     let path = repo.join(score::SCORE);
     let claimed = std::fs::read_to_string(&path).unwrap_or_default();
     if claimed != scored {
@@ -228,7 +267,7 @@ pub(crate) fn check(repo: &Path) -> Vec<String> {
     failures
 }
 
-/// The command line: `check`, `bless`, `epoch <rev>` or `report <base-rev> [--body <file>]` `effect <base-rev>` or `count <not-site>`. Returns the process's exit
+/// The command line: `check`, `bless`, `report <base-rev> [--body <file>]`, `effect <base-rev>` or `count <not-site>`. Returns the process's exit
 /// code.
 pub fn cli(args: &[String]) -> std::process::ExitCode {
     let repo = repo();
@@ -243,25 +282,13 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
         [cmd] if cmd == "bless" => {
-            let measured = measure(&repo);
-            debt::write_all(&repo, &measured);
-            let at = score::read_epoch(&repo).commit;
-            score::write_epoch(&repo, &at);
-            score::write_score(&repo);
+            let measurement = measure(&repo);
+            debt::write_all(&repo, &measurement.sites);
+            score::write(&repo, &measurement);
             println!(
-                "pinned {} leaves under {}, took the anchors at {at}, scored them in {}",
-                measured.len(),
+                "pinned {} leaves under {}, scored them in {}",
+                measurement.sites.len(),
                 debt::DIR,
-                score::SCORE
-            );
-            std::process::ExitCode::SUCCESS
-        }
-        [cmd, rev] if cmd == "epoch" => {
-            score::write_epoch(&repo, rev);
-            score::write_score(&repo);
-            println!(
-                "took the anchors at {rev}: {}, {}",
-                score::EPOCH,
                 score::SCORE
             );
             std::process::ExitCode::SUCCESS
@@ -277,17 +304,15 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: cargo run -p scratchy-purity -- check | bless | epoch <rev> | report <base-rev> [--body <file>] | effect <base-rev> | count <not-site>\n\
+                "usage: cargo run -p scratchy-purity -- check | bless | report <base-rev> [--body <file>] | effect <base-rev> | count <not-site>\n\
                  check   fail when a leaf's measured sites differ from its pin, or the score from\n\
                          score.txt\n\
-                 bless   pin every leaf at the tree's measured sites, re-take the anchors at their\n\
-                         commit under the current definition, and write the score\n\
-                 epoch   move the anchors to <rev>, and write the score\n\
-                 report  compare the pins with <base-rev> under the current definition, print the\n\
-                         metric, fail on a regression; with --body, also fail unless <file> (a pull\n\
-                         request's description) states the measured effect on the metric\n\
+                 bless   pin every leaf at the tree's measured sites, and write the score\n\
+                 report  compare the pins with <base-rev>, print both trees' scores, fail on a\n\
+                         regression; with --body, also fail unless <file> (a pull request's\n\
+                         description) states the measured effect on the score\n\
                  effect  print, alone, the markdown block a pull request's description holds\n\
-                         verbatim: the change's measured effect on the metric against <base-rev>\n\
+                         verbatim: the change's measured effect on the score against <base-rev>\n\
                  count   how many of its leaf's sites this tree's meter finds in a not-site file\n\
                          (the report asks the base's own build)"
             );

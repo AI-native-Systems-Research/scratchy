@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::leaves::Leaf;
-use crate::{Measured, measure};
+use crate::{Measured, Measurement, measure};
 
 /// What a measurement reads besides the planted files: the roots, a workspace with one member in a
 /// neutral zone, a model config whose names the P7 meter looks for, and a target home.
@@ -75,7 +75,7 @@ impl Planted {
         std::fs::write(&path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     }
 
-    pub(crate) fn measure(&self) -> Measured {
+    pub(crate) fn measure(&self) -> Measurement {
         measure(&self.0)
     }
 }

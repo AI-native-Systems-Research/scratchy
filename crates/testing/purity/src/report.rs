@@ -1,4 +1,4 @@
-//! `purity report <base-rev>`: this tree's pins against the base, the uber metric at both, and the
+//! `purity report <base-rev>`: this tree's pins against the base, the score of both, and the
 //! regressions, as markdown for a CI job summary. A regression fails it.
 //!
 //! A metered leaf compares under this tree's definition: the base's tree is measured again by
@@ -32,26 +32,23 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use crate::debt::{self, Pins};
-use crate::leaves::{BLIND, Clause, Leaf, Meter, SKILL, clause_tags};
+use crate::leaves::{Clause, Leaf, Meter, SKILL, clause_tags};
 use crate::{FILE_OWNER, Key, git, measure, not_sites, score};
 
 /// The base measured with this tree's meters, against this tree's pins.
 struct Compared {
-    epoch: score::Epoch,
     regressions: Vec<String>,
     changes: Vec<String>,
     unseen: Vec<String>,
-    base_totals: BTreeMap<Leaf, usize>,
-    head_totals: BTreeMap<Leaf, usize>,
-    uber_base: score::Uber,
-    uber_head: score::Uber,
+    base_score: score::Score,
+    head_score: score::Score,
 }
 
 fn compared(repo: &Path, base: &str) -> Compared {
-    let epoch = score::current_epoch(repo);
-    let unpinned = git::show(repo, base, score::EPOCH).is_none();
+    let unpinned = git::ls(repo, base, debt::DIR).is_empty();
     let checkout = git::Checkout::of(repo, base);
-    let measured = measure(&checkout.dir);
+    let base_measurement = measure(&checkout.dir);
+    let measured = &base_measurement.sites;
     let skill_path = repo.join(SKILL);
     let skill = std::fs::read_to_string(&skill_path)
         .unwrap_or_else(|e| panic!("{}: {e}", skill_path.display()));
@@ -66,7 +63,7 @@ fn compared(repo: &Path, base: &str) -> Compared {
     let mut regressions = Vec::new();
     let mut changes = Vec::new();
     let mut unseen = Vec::new();
-    for (leaf, by_key) in &measured {
+    for (leaf, by_key) in measured {
         let head = debt::read(repo, *leaf)
             .unwrap_or_else(|| panic!("{}: no pin file; run `purity bless`", leaf.file_name()));
         let path = format!("{}/{}", debt::DIR, leaf.file_name());
@@ -85,7 +82,7 @@ fn compared(repo: &Path, base: &str) -> Compared {
             (Meter::Blind, _) => {
                 blind(*leaf, &before, &head, &tags, &mut regressions, &mut changes)
             }
-            (Meter::Counted(_), pinned) => {
+            (Meter::Counted(..), pinned) => {
                 compare(*leaf, &before, &head, &mut regressions, &mut changes);
                 if let Some(pinned) = pinned {
                     lost(
@@ -107,45 +104,36 @@ fn compared(repo: &Path, base: &str) -> Compared {
     if !unpinned {
         removed(repo, base, &mut regressions);
     }
-    let uber_base = score::uber(&base_totals, &epoch.anchors);
-    let uber_head = score::uber(&head_totals, &epoch.anchors);
     Compared {
-        epoch,
         regressions,
         changes,
         unseen,
-        base_totals,
-        head_totals,
-        uber_base,
-        uber_head,
+        base_score: score::of(&base_measurement),
+        head_score: score::of(&measure(repo)),
     }
 }
 
 /// `purity effect <base-rev>`: the change's effect block, alone, for its description.
 pub(crate) fn print_effect(repo: &Path, base: &str) -> ExitCode {
     let c = compared(repo, base);
-    print!(
-        "{}",
-        effect(&c.uber_base, &c.uber_head, &c.base_totals, &c.head_totals)
-    );
+    print!("{}", effect(&c.base_score, &c.head_score));
     ExitCode::SUCCESS
 }
 
 pub(crate) fn run(repo: &Path, base: &str, body: Option<&Path>) -> ExitCode {
     let Compared {
-        epoch,
         regressions,
         changes,
         unseen,
-        base_totals,
-        head_totals,
-        uber_base,
-        uber_head,
+        base_score,
+        head_score,
     } = compared(repo, base);
     let mut out = format!(
-        "### Purity metric: {:.1} ({:+.1} against `{base}`)\n\n",
-        uber_head.total,
-        uber_head.total - uber_base.total
+        "### Purity: {:.2} ({:+.2} against `{base}`), {} of {} clauses metered\n\n",
+        head_score.total,
+        head_score.total - base_score.total,
+        head_score.metered,
+        head_score.clauses
     );
     if regressions.is_empty() {
         out.push_str("**0 regressions.**\n\n");
@@ -166,17 +154,17 @@ pub(crate) fn run(repo: &Path, base: &str, body: Option<&Path>) -> ExitCode {
         }
         out.push('\n');
     }
-    let metered: BTreeSet<Clause> = Leaf::ALL.iter().flat_map(|l| l.spec().clauses()).collect();
-    out.push_str(&format!(
-        "Clauses metered: {} · listed blind: {} (`crates/testing/purity/src/leaves.rs`, `BLIND`). \
-         Anchored at `{}`.\n\n",
-        metered.len(),
-        BLIND.len(),
-        &epoch.commit[..epoch.commit.len().min(10)]
-    ));
-    out.push_str("| component | base | head |\n|---|---:|---:|\n");
-    for ((c, b), (_, h)) in uber_base.components.iter().zip(&uber_head.components) {
-        out.push_str(&format!("| {} | {b:.1} | {h:.1} |\n", c.name()));
+    out.push_str(
+        "The blind clauses, with why nothing meters each yet: `crates/testing/purity/src/leaves.rs`, \
+         `BLIND`.\n\n| component | base | head |\n|---|---:|---:|\n",
+    );
+    for ((c, b), (_, h)) in base_score.components.iter().zip(&head_score.components) {
+        out.push_str(&format!(
+            "| {} | {} | {} |\n",
+            c.name(),
+            score::shown(*b),
+            score::shown(*h)
+        ));
     }
     if !changes.is_empty() {
         out.push_str("\n<details><summary>Leaves that moved</summary>\n\n");
@@ -185,8 +173,8 @@ pub(crate) fn run(repo: &Path, base: &str, body: Option<&Path>) -> ExitCode {
         }
         out.push_str("\n</details>\n");
     }
-    let effect = effect(&uber_base, &uber_head, &base_totals, &head_totals);
-    let moved = base_totals != head_totals;
+    let effect = effect(&base_score, &head_score);
+    let moved = score::render(&base_score) != score::render(&head_score);
     let stated = body.map(|path| {
         let text =
             std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -412,38 +400,47 @@ fn removed(repo: &Path, base: &str, regressions: &mut Vec<String>) {
     }
 }
 
-/// The change's effect on the metric, as its description states it: the uber metric at the base
-/// and here, then each component and each leaf that moved. Its numbers are the base's as well as
-/// the change's, so a merge to the base that moves one makes the block stale: `purity.yml` then
-/// fails until the description states the block again, which the failure prints.
-fn effect(
-    base: &score::Uber,
-    head: &score::Uber,
-    base_totals: &BTreeMap<Leaf, usize>,
-    head_totals: &BTreeMap<Leaf, usize>,
-) -> String {
+/// The change's effect on the score, as its description states it: the uber score at the base
+/// and here, each component whose score moved, and each leaf whose sites moved. Its numbers are the
+/// base's as well as the change's, so a merge to the base that moves one makes the block stale:
+/// `purity.yml` then fails until the description states the block again, which the failure
+/// prints.
+fn effect(base: &score::Score, head: &score::Score) -> String {
     let mut out = format!(
         "{EFFECT} — `cargo run -p scratchy-purity -- effect <base>`, verbatim; CI checks it -->\n\
-         **Purity:** uber {:.2} → {:.2} ({:+.2})\n",
+         **Purity:** {:.2} → {:.2} ({:+.2}), {} of {} clauses metered\n",
         base.total,
         head.total,
-        head.total - base.total
+        head.total - base.total,
+        head.metered,
+        head.clauses
     );
     for ((c, b), (_, h)) in base.components.iter().zip(&head.components) {
-        if format!("{b:.2}") != format!("{h:.2}") {
-            out.push_str(&format!("- {}: {b:.2} → {h:.2}\n", c.name()));
+        let (b, h) = (score::shown(*b), score::shown(*h));
+        if b != h {
+            out.push_str(&format!("- {}: {b} → {h}\n", c.name()));
         }
     }
     let mut moved = false;
-    for (leaf, b) in base_totals {
-        let h = head_totals[leaf];
-        if h != *b {
+    for (leaf, b) in &base.leaves {
+        let h = &head.leaves[leaf];
+        let (bs, hs) = (score::shown(b.score()), score::shown(h.score()));
+        if b.sites != h.sites {
             moved = true;
-            out.push_str(&format!("- `{}`: {b} → {h}\n", leaf.spec().stem));
+            out.push_str(&format!(
+                "- `{}`: {bs} → {hs} ({} → {} sites; {} of {} → {} of {} files)\n",
+                leaf.spec().stem,
+                b.sites,
+                h.sites,
+                b.dirty,
+                b.read,
+                h.dirty,
+                h.read
+            ));
         }
     }
     if !moved {
-        out.push_str("- no leaf moved\n");
+        out.push_str("- no leaf's sites moved\n");
     }
     out.push_str(EFFECT_END);
     out.push('\n');

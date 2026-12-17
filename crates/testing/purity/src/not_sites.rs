@@ -42,7 +42,7 @@ impl NotSite {
     pub(crate) fn counted(&self) -> usize {
         let (rel, text) = self.read();
         let planted = Planted::of("not-site", [(rel.as_str(), text.as_str())]);
-        sites_at(&planted.measure(), self.leaf, &rel)
+        sites_at(&planted.measure().sites, self.leaf, &rel)
     }
 
     /// The not-site in the file at `path`, under its leaf's directory.

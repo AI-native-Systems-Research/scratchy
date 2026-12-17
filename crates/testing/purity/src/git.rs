@@ -1,5 +1,4 @@
-//! The commits the metric reads besides the working tree: the base a change is judged against, and
-//! the epoch its anchors are taken at.
+//! The commits the metric reads besides the working tree: the base a change is judged against.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -35,21 +34,6 @@ pub(crate) fn ls(repo: &Path, rev: &str, dir: &str) -> Vec<String> {
         .filter_map(|l| l.rsplit('/').next())
         .map(str::to_string)
         .collect()
-}
-
-/// The full hash of the commit `rev` names.
-pub(crate) fn commit(repo: &Path, rev: &str) -> String {
-    let out = git(repo)
-        .args(["rev-parse", "--verify"])
-        .arg(format!("{rev}^{{commit}}"))
-        .output()
-        .unwrap_or_else(|e| panic!("git rev-parse: {e}"));
-    assert!(
-        out.status.success(),
-        "{rev} names no commit: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 /// A commit's tree, the part the meters read, written out to a fresh directory. The directory is

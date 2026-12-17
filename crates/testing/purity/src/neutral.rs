@@ -67,10 +67,7 @@ pub(crate) fn source(
     targets: &[String],
     sites: &mut Vec<Site>,
 ) {
-    let in_zone = Zone::ALL
-        .iter()
-        .any(|z| file.rel.starts_with(&format!("{}/", z.text())));
-    if !in_zone || in_target_crate(repo, &file.rel, targets) {
+    if !reads(repo, &file.rel, targets) {
         return;
     }
     let mut site = |owner: String, line: usize, note: &str| {
@@ -117,11 +114,22 @@ fn names(tokens: proc_macro2::TokenStream, found: &mut impl FnMut(RemovedName, u
     }
 }
 
+/// Whether the source meter reads the Rust file at `rel`: in a neutral zone, outside every
+/// target's own crate.
+pub(crate) fn reads(repo: &Path, rel: &str, targets: &[String]) -> bool {
+    Zone::ALL
+        .iter()
+        .any(|z| rel.starts_with(&format!("{}/", z.text())))
+        && !in_target_crate(repo, rel, targets)
+}
+
 /// Every manifest site of the root workspace, read through `cargo metadata`: a neutral crate's
 /// feature named for a target or enabling one, its dependency on a target's crate or one only some
 /// platforms get, and a crate named for a target outside `backends/<target>/`.
-pub(crate) fn manifests(repo: &Path, targets: &[String], sites: &mut Vec<Site>) {
-    for (manifest, owner) in manifest_sites(&packages(repo), targets) {
+/// Returns every manifest it read.
+pub(crate) fn manifests(repo: &Path, targets: &[String], sites: &mut Vec<Site>) -> Vec<String> {
+    let packages = packages(repo);
+    for (manifest, owner) in manifest_sites(&packages, targets) {
         sites.push(Site {
             leaf: Leaf::P8TargetMaterial,
             file: manifest,
@@ -131,6 +139,7 @@ pub(crate) fn manifests(repo: &Path, targets: &[String], sites: &mut Vec<Site>) 
             place: Place::Library,
         });
     }
+    packages.into_iter().map(|p| p.manifest).collect()
 }
 
 /// One root-workspace member, as `cargo metadata` reports it.

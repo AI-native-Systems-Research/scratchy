@@ -1,11 +1,11 @@
-//! The lockdown: every leaf at exactly its pin, every skill clause metered or listed blind, and the
-//! epoch anchoring every leaf under the current definition.
+//! The lockdown: every leaf at exactly its pin, the score the one measured, and every skill clause
+//! metered or listed blind.
 
 use std::collections::BTreeSet;
 
 use crate::debt;
 use crate::leaves::{BLIND, Clause, Component, Leaf, SKILL, clause_tags};
-use crate::{check, repo, score};
+use crate::{check, repo};
 
 #[test]
 fn every_leaf_holds_its_pin_and_the_score_is_the_measured_one() {
@@ -53,20 +53,5 @@ fn every_skill_clause_is_metered_or_listed_blind() {
     assert!(
         unmetered.is_empty() && untagged.is_empty(),
         "skill clauses with neither a leaf nor a BLIND entry: {unmetered:?}; leaf or BLIND clauses the skill does not tag: {untagged:?}"
-    );
-}
-
-#[test]
-fn the_epoch_anchors_every_leaf_under_the_current_definition() {
-    let epoch = score::current_epoch(&repo());
-    let missing: Vec<String> = Leaf::ALL
-        .iter()
-        .filter(|l| !epoch.anchors.contains_key(l))
-        .map(|l| l.file_name())
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "{}: no anchor for {missing:?}",
-        score::EPOCH
     );
 }
