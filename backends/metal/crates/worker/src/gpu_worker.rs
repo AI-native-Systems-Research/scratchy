@@ -331,9 +331,6 @@ pub struct MetalWorker {
     spec_tail: Option<SpecTail>,
     /// Steps committed without waiting for them, oldest first.
     in_flight: std::collections::VecDeque<::scratchy_serving_engine::executor::Armed<StepRead>>,
-    /// The readbacks of steps committed without waiting ([`StepRead`]), made with the step's room
-    /// (`initialize_cache`) and re-armed in place a step.
-    readbacks: Option<::scratchy_serving_engine::executor::Readbacks<StepRead>>,
     /// The weights being made resident (`make_resident`, then `make_regions_resident`), joined at
     /// shutdown.
     weights_resident: Vec<std::thread::JoinHandle<()>>,
@@ -700,8 +697,6 @@ struct StepScratch {
     sampled: ::scratchy_serving_engine::spec_decode::SampledRows,
     /// The rows a draft model's lockstep forward over the step samples: each sequence's last.
     draft_sampled: ::scratchy_serving_engine::spec_decode::SampledRows,
-    /// Each sequence's full-group block ids, as `u32` — a row each, at most a block-table row.
-    block_ids: scratchy_core_common::RaggedRows<u32>,
     /// Each sequence: verified drafts this step.
     was_spec_decode: Bounded<bool>,
     /// Each sequence's prompt length and its history's (prompt and generated).
@@ -716,6 +711,9 @@ struct StepScratch {
     /// Each sequence's context as a block drafter's step reads it: empty between steps, its room
     /// kept ([`recycled`]).
     dflash_contexts: Vec<::scratchy_serving_engine::spec_decode::block::SequenceContext<'static>>,
+    /// The readbacks of steps committed without waiting ([`StepRead`]), each with room for a row
+    /// of every sequence, re-armed in place a step.
+    readbacks: ::scratchy_serving_engine::executor::Readbacks<StepRead>,
 }
 
 /// `v` emptied, its room kept, for contexts that borrow another step's: an in-place collect of a
@@ -746,7 +744,6 @@ impl StepScratch {
             draft_sampled: ::scratchy_serving_engine::spec_decode::SampledRows::with_room(
                 tokens, seqs,
             ),
-            block_ids: scratchy_core_common::RaggedRows::new(seqs, table),
             was_spec_decode: Bounded::new(seqs),
             prompt_lens: Bounded::new(seqs),
             history_lens: Bounded::new(seqs),
@@ -754,6 +751,9 @@ impl StepScratch {
             block_step: None,
             dflash_saves: Vec::new(),
             dflash_contexts: Vec::with_capacity(seqs.get()),
+            readbacks: ::scratchy_serving_engine::executor::Readbacks::new(|| {
+                StepRead::with_room(seqs)
+            }),
         }
     }
 }
@@ -1135,7 +1135,6 @@ impl MetalWorker {
             spec_tail: None,
             committed: None,
             in_flight: std::collections::VecDeque::new(),
-            readbacks: None,
             weights_resident: Vec::new(),
             regions_resident_pending: false,
             #[cfg(feature = "guided-decoding")]
@@ -2880,12 +2879,13 @@ impl MetalWorker {
 
     fn commit_speculative(
         &mut self,
-        done: InFlight,
-        argmax: Arc<ArgmaxSlot>,
+        // The step's command buffer and the argmax it writes, as `committed` holds them.
+        (done, argmax): (InFlight, Arc<ArgmaxSlot>),
         // Its chain, and whether the step is behind the speculative one before it (`spec_tail`).
         (layout, chain, behind): (ChainLayout, Arc<ChainBuffer>, bool),
         req_ids: &[RequestId],
         q_lens: &[usize],
+        readbacks: &mut ::scratchy_serving_engine::executor::Readbacks<StepRead>,
         out: &mut ModelRunnerOutput,
     ) -> ExecutorResult<()> {
         let (&[req_id], [rows]) = (req_ids, q_lens) else {
@@ -2916,28 +2916,17 @@ impl MetalWorker {
             drafts_at: spec.drafts_at,
             done: Arc::clone(&done),
         });
-        let read = self.arm_read(|read| {
+        let read = readbacks.open(|read| {
             read.rows.clear();
             ArmedRead {
                 done,
                 argmax,
                 kind: ReadKind::Spec(spec),
             }
-        })?;
+        });
         self.in_flight.push_back(read.clone());
         out.rearm_readback([req_id], read);
         Ok(())
-    }
-
-    /// A readback of the worker's ring no step holds, armed by `arm` ([`StepRead`]).
-    fn arm_read(
-        &mut self,
-        arm: impl FnOnce(&mut StepRead) -> ArmedRead,
-    ) -> ExecutorResult<::scratchy_serving_engine::executor::Armed<StepRead>> {
-        let ring = (self.readbacks.as_mut()).ok_or_else(|| {
-            ExecutorError::WorkerExecution("a deferred step before the cache is built".into())
-        })?;
-        Ok(ring.open(arm))
     }
 
     /// This step's GDN state records (`GdnSeqSlots::words`, flattened) and step codes, in batch
@@ -6123,9 +6112,9 @@ impl<'a> HeadEncoder<'a> {
 /// sliding group's (gemma4 SWA) at the sliding one.
 #[derive(Clone, Copy)]
 struct StepBlocks<'a> {
-    full: &'a scratchy_core_common::RaggedRows<usize, scratchy_core_common::Grown>,
+    full: &'a scratchy_core_common::RaggedRows<usize>,
     full_block_size: usize,
-    sliding: &'a [scratchy_core_common::RaggedRows<usize, scratchy_core_common::Grown>],
+    sliding: &'a [scratchy_core_common::RaggedRows<usize>],
     sliding_block_size: usize,
 }
 
@@ -6481,9 +6470,9 @@ struct Fill {
 
 /// ⭐ A STEP COMMITTED WITHOUT WAITING FOR IT: the tokens its rows sampled are on the device until it
 /// is read — by the worker ([`MetalWorker::resolve_oldest`]) and by the engine resolving its output
-/// ([`StepReadback`]). The room of one of the worker's ring ([`MetalWorker::readbacks`]), its rows
+/// ([`StepReadback`]). The room of one of the worker's ring ([`StepScratch::readbacks`]), its rows
 /// taken once and rewritten a step; every holder holds it armed with its step ([`ArmedRead`],
-/// `Armed`), which the ring lets go once nothing holds it.
+/// `Armed`), which the ring lets go when it re-arms the readback.
 struct StepRead {
     /// `(request, argmax row)` of each row a plain step samples a token at ([`ReadKind::Plain`]).
     rows: Bounded<(RequestId, usize)>,
@@ -7623,9 +7612,6 @@ impl Worker for MetalWorker {
         let seqs = Bound::new(self.max_num_seqs_resolved());
         let stride = (self.kv_cache.as_ref()).map_or(1, |p| p.max_blocks_per_seq.max(1));
         self.step_scratch = Some(Box::new(StepScratch::with_room(tokens, seqs, stride, 0)));
-        self.readbacks = Some(::scratchy_serving_engine::executor::Readbacks::new(|| {
-            StepRead::with_room(seqs)
-        }));
         self.gdn_records = GdnRecords::with_room(seqs);
         self.gdn_rows = Bounded::new(seqs);
         self.gdn_saved = Bounded::new(Bound::new(2 * seqs.get()));
@@ -8205,10 +8191,6 @@ impl Worker for MetalWorker {
             while self.in_flight.len() > usize::from(deferrable) {
                 self.resolve_oldest()?;
             }
-            // The readbacks nothing holds any more let their steps go.
-            if let Some(ring) = self.readbacks.as_mut() {
-                ring.sweep();
-            }
 
             // The snapshots leaving for disk this step go first, out of slots the step releases or
             // rewrites, then those coming back, into their slots (`SnapshotDiskOps`), read while the
@@ -8318,7 +8300,6 @@ impl Worker for MetalWorker {
                 scores_prompt,
                 sampled: sampled_rows,
                 draft_sampled,
-                block_ids: block_ids_u32,
                 was_spec_decode,
                 prompt_lens,
                 history_lens,
@@ -8326,6 +8307,7 @@ impl Worker for MetalWorker {
                 block_step: block_scratch,
                 dflash_saves,
                 dflash_contexts,
+                readbacks,
             } = scratch;
             slot_mapping.begin();
             // Spans (rope-on-read): only set bit 31 when the loaded model's
@@ -8423,10 +8405,14 @@ impl Worker for MetalWorker {
                 .unwrap_or_else(|| self.kv_block_cap(usize::MAX));
             let runtime_max_blocks = attn.block_ids.iter().map(|b| b.len()).max().unwrap_or(0);
             // Every row is exactly the stride the forward cuts the table at (the pool's KV cap
-            // rung, this pool's `max_blocks_per_seq`): the scheduler caps admission at
-            // max_model_len, so a sequence never holds more blocks than a row, and a row is never
-            // wider than the tapes read it.
+            // rung, this pool's `max_blocks_per_seq`), and holds every block a forward reads: the
+            // scheduler computes no position past `max_model_len - 1`, and the stride covers
+            // `max_model_len` or every block of the pool. A request's own row may hold more — the
+            // slots it allocates for drafts past the window, within its `TokenBound` — which the
+            // drafters' slots read whole (`StepRows::block_ids`) and no attention reads: a table row
+            // is a request's row cut at the stride, for every KV group alike (`table_len`).
             let max_blocks_eff = kernel_block_table_stride.max(1);
+            let table_len = |blocks: &[usize]| blocks.len().min(max_blocks_eff);
             block_table_u32.clear();
             block_table_u32.resize(num_reqs * max_blocks_eff, 0);
             if runtime_max_blocks > 0 {
@@ -8438,7 +8424,7 @@ impl Worker for MetalWorker {
                     } else {
                         None
                     };
-                    for (j, &bid) in blocks.iter().take(max_blocks_eff).enumerate() {
+                    for (j, &bid) in blocks[..table_len(blocks)].iter().enumerate() {
                         let mut entry = bid as u32;
                         if ann.is_some_and(|a| {
                             a.get(&j)
@@ -8519,11 +8505,7 @@ impl Worker for MetalWorker {
                 bt.clear();
                 bt.resize(num_reqs * max_blocks_eff, 0);
                 for (i, blocks) in sliding.iter().enumerate() {
-                    // Clamp to the row stride, the KV cap rung picked to hold
-                    // `min(max_model_len, pool)` (`kv_block_cap`): the engine caps
-                    // max_model_len at the pool's tokens and the scheduler admits no
-                    // longer sequence, so this only guards the boundary.
-                    for (j, &bid) in blocks.iter().take(max_blocks_eff).enumerate() {
+                    for (j, &bid) in blocks[..table_len(blocks)].iter().enumerate() {
                         bt[i * max_blocks_eff + j] = bid as u32;
                     }
                 }
@@ -8726,12 +8708,6 @@ impl Worker for MetalWorker {
             // target-KV, lockstep writes draft-KV — separate KV pools, no
             // contention. Saves ~15-20 ms / step on the draft chain
             // critical path.
-            // A row a sequence.
-            block_ids_u32.clear();
-            for ids in attn.block_ids.iter() {
-                block_ids_u32.push_row(ids.iter().map(|&b| b as u32));
-            }
-            let block_ids_u32: &scratchy_core_common::RaggedRows<u32> = block_ids_u32;
             prompt_lens.clear();
             history_lens.clear();
             for &r in req_ids_in_order {
@@ -8749,7 +8725,7 @@ impl Worker for MetalWorker {
                 seqused_k: seqused_k_u32,
                 block_table: block_table_u32,
                 block_table_stride: max_blocks_eff,
-                block_ids: block_ids_u32,
+                block_ids: &attn.block_ids,
                 block_size,
                 prompt_lens,
                 history_lens,
@@ -9595,11 +9571,11 @@ impl Worker for MetalWorker {
                 self.sampler_logits = None;
                 if let Some(committed_chain) = self.committed_chain.take() {
                     self.commit_speculative(
-                        done,
-                        argmax,
+                        (done, argmax),
                         committed_chain,
                         req_ids_in_order,
                         q_lens,
+                        readbacks,
                         out,
                     )?;
                     self.finish_fills(fills, out);
@@ -9613,7 +9589,7 @@ impl Worker for MetalWorker {
                     }
                 }
                 let lead = self.lead_of(behind, req_ids_in_order)?;
-                let read = self.arm_read(|read| {
+                let read = readbacks.open(|read| {
                     read.rows.clear();
                     for i in (0..num_reqs).filter(emits) {
                         read.rows.push((req_ids_in_order[i], sampled_rows.last_of(i)));
@@ -9623,7 +9599,7 @@ impl Worker for MetalWorker {
                         argmax,
                         kind: ReadKind::Plain { lead },
                     }
-                })?;
+                });
                 self.in_flight.push_back(read.clone());
                 out.rearm_readback(
                     (0..num_reqs).filter(emits).map(|i| req_ids_in_order[i]),
@@ -9913,7 +9889,9 @@ impl Worker for MetalWorker {
                 max_seqlen_k,
                 num_tokens,
                 req_ids: req_ids_in_order.to_vec(),
-                block_ids: block_ids_u32.iter().map(<[u32]>::to_vec).collect(),
+                block_ids: (attn.block_ids.iter())
+                    .map(|row| row.iter().map(|&b| b as u32).collect())
+                    .collect(),
                 tokens_before: attn.tokens_before.clone(),
                 q_lens: q_lens.to_vec(),
                 was_spec_decode: was_spec_decode.to_vec(),

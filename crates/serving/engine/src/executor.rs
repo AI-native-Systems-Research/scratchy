@@ -525,19 +525,20 @@ impl std::fmt::Debug for DraftRows {
 /// Unlike the Python version which uses parallel arrays optimized for GPU
 /// tensor operations, the Rust version uses per-request maps for clarity.
 ///
-/// ⭐ ONE OUTPUT A [`StepCarrier`], FOR THE ENGINE'S LIFE: its rows are private and take their room
-/// once ([`OutputBound`]), so no crate outside this one writes an output as a literal, and a
-/// worker answers a step by writing the output it is handed ([`Self::lay`], then its rows), never
-/// by building one.
+/// ⭐ ONE OUTPUT A [`StepCarrier`], FOR THE ENGINE'S LIFE: its id list, its index and its rows are
+/// private and take their room once ([`OutputBound`]), so no crate outside this one writes an
+/// output as a literal, and a worker answers a step by writing the output it is handed
+/// ([`Self::lay`], then its rows), never by building one. The ids, the index and the rows change
+/// together, in [`Self::lay`] alone: no writer reorders one without the others.
 ///
 /// Fields related to torch tensors (pooler_output, etc.) are represented
 /// as opaque byte buffers or omitted until Phase 5 (tensor infrastructure).
 pub struct ModelRunnerOutput {
-    /// Ordered list of request IDs that were processed.
-    pub req_ids: Vec<RequestId>,
+    /// Ordered list of request IDs that were processed ([`Self::req_ids`]).
+    req_ids: Vec<RequestId>,
 
-    /// Request ID to index mapping (for fast lookup).
-    pub req_id_to_index: HashMap<RequestId, usize>,
+    /// Request ID to index mapping (for fast lookup, [`Self::index_of`]).
+    req_id_to_index: HashMap<RequestId, usize>,
 
     /// Per-request generated token IDs, a row per request in `req_ids` order.
     ///
@@ -625,10 +626,10 @@ pub struct ModelRunnerOutput {
 /// if that work failed. A worker keeps its readbacks in a ring made once ([`Readbacks`]) and re-arms
 /// one a step, so a deferred step allocates nothing for its read.
 ///
-/// `Self` is a readback's room, kept across the steps it reads; [`Self::Step`] is what it reads
-/// while held, the step's own, let go once nothing holds it ([`Readbacks::sweep`]).
+/// `Self` is a readback's room, kept across the steps it reads; [`Self::Step`] is what it reads,
+/// the step's own, let go when the ring re-arms the readback ([`Readbacks::open`]).
 pub trait StepReadback: Send + Sync + 'static {
-    /// The step a held read reads: what it keeps alive until it is let go.
+    /// The step a read reads: what it keeps alive until its readback is re-armed.
     type Step: Send + Sync + 'static;
     fn read_into(
         &self,
@@ -647,24 +648,13 @@ pub trait StepReadback: Send + Sync + 'static {
 /// nothing holds any more.
 pub const READBACK_DEPTH: usize = 2 * scratchy_core_common::STEPS_IN_FLIGHT.get() + 2;
 
-/// One readback of a [`Readbacks`] ring: its room, and the step it reads while held. Only the
-/// ring sees one: every holder holds an [`Armed`].
+/// One readback of a [`Readbacks`] ring: its room, and the step it reads. It is made armed — the
+/// ring's first open of it ([`Readbacks::open`]) — and every open after re-arms it in place, the
+/// step before let go as the next is written: no state of it holds no step. Only the ring sees
+/// one: every holder holds an [`Armed`].
 struct ReadSlot<R: StepReadback> {
     room: R,
-    /// `None` only once [`Readbacks::sweep`] let it go, which it does only to a slot nothing
-    /// holds — and [`Readbacks::open`] arms it before it hands it out.
-    step: Option<R::Step>,
-}
-
-impl<R: StepReadback> ReadSlot<R> {
-    /// The step it reads: one an [`Armed`] reaches is armed, since the ring disarms only a slot
-    /// that no [`Armed`] or output's read holds (`Arc::get_mut`).
-    fn step(&self) -> &R::Step {
-        match &self.step {
-            Some(step) => step,
-            None => unreachable!("a held readback is armed"),
-        }
-    }
+    step: R::Step,
 }
 
 /// A held read as an output's resolve reads it, whatever its worker ([`D2hResolve::Readback`]).
@@ -674,13 +664,12 @@ trait HeldRead: Send + Sync {
 
 impl<R: StepReadback> HeldRead for ReadSlot<R> {
     fn read_into(&self, rows: &mut StepTokens, drafts: &mut DraftRows) -> Result<(), String> {
-        self.room.read_into(self.step(), rows, drafts)
+        self.room.read_into(&self.step, rows, drafts)
     }
 }
 
-/// ⭐ AN ARMED READ: a readback of a [`Readbacks`] ring as every holder holds it — the step it
-/// reads always there. Minted only by [`Readbacks::open`], and while one exists the ring cannot
-/// let its step go ([`Readbacks::sweep`]).
+/// ⭐ AN ARMED READ: a readback of a [`Readbacks`] ring as every holder holds it, with the step it
+/// reads. Minted only by [`Readbacks::open`], and while one exists the ring cannot re-arm it.
 pub struct Armed<R: StepReadback>(std::sync::Arc<ReadSlot<R>>);
 
 impl<R: StepReadback> Clone for Armed<R> {
@@ -697,7 +686,7 @@ impl<R: StepReadback> Armed<R> {
 
     /// The step it reads.
     pub fn step(&self) -> &R::Step {
-        self.0.step()
+        &self.0.step
     }
 
     /// Its step's tokens into `rows` and drafts into `drafts` ([`StepReadback::read_into`]).
@@ -708,50 +697,50 @@ impl<R: StepReadback> Armed<R> {
 
 /// ⭐ A WORKER'S READBACKS, a ring of [`READBACK_DEPTH`] made when the worker is, opened in turn:
 /// each step's read is the one the step [`READBACK_DEPTH`] steps before it used, re-armed in
-/// place ([`Self::open`]).
+/// place ([`Self::open`]). A readback is made armed, at its first open, from a room made with the
+/// ring; the step it reads is let go when the ring re-arms it.
 pub struct Readbacks<R: StepReadback> {
-    ring: [std::sync::Arc<ReadSlot<R>>; READBACK_DEPTH],
-    /// The steps opened so far: the next opens `ring[opened % READBACK_DEPTH]`.
+    /// The readbacks opened so far, in the order they were first opened: room for all
+    /// [`READBACK_DEPTH`] taken with the ring.
+    ring: Vec<std::sync::Arc<ReadSlot<R>>>,
+    /// The rooms of the readbacks not yet opened, each taken by its first open.
+    rooms: std::array::IntoIter<R, READBACK_DEPTH>,
+    /// The steps opened so far: once every room is taken, the next re-arms
+    /// `ring[opened % READBACK_DEPTH]`.
     opened: usize,
 }
 
 impl<R: StepReadback> Readbacks<R> {
-    /// The ring, each readback's room made by `make`, none armed.
+    /// The ring, each readback's room made by `make`, none opened yet.
     pub fn new(mut make: impl FnMut() -> R) -> Self {
         Self {
-            ring: std::array::from_fn(|_| {
-                std::sync::Arc::new(ReadSlot {
-                    room: make(),
-                    step: None,
-                })
-            }),
+            ring: Vec::with_capacity(READBACK_DEPTH),
+            rooms: std::array::from_fn::<R, READBACK_DEPTH, _>(|_| make()).into_iter(),
             opened: 0,
         }
     }
 
     /// The next readback in turn, armed with the step `arm` returns, which writes its room in
-    /// place.
+    /// place: made armed at its first open, re-armed in place at every open after, the step it
+    /// read before let go.
     ///
     /// # Panics
     /// If something still holds it: a read held past the [`READBACK_DEPTH`] steps the engine's
     /// pipeline keeps — an engine whose depth that constant does not state.
     pub fn open(&mut self, arm: impl FnOnce(&mut R) -> R::Step) -> Armed<R> {
-        let slot = &mut self.ring[self.opened % READBACK_DEPTH];
+        let at = self.opened % READBACK_DEPTH;
         self.opened = self.opened.wrapping_add(1);
+        if let Some(mut room) = self.rooms.next() {
+            let step = arm(&mut room);
+            let slot = std::sync::Arc::new(ReadSlot { room, step });
+            self.ring.push(std::sync::Arc::clone(&slot));
+            return Armed(slot);
+        }
+        let slot = &mut self.ring[at];
         let read = std::sync::Arc::get_mut(slot)
             .expect("a read is held no longer than READBACK_DEPTH steps");
-        read.step = Some(arm(&mut read.room));
+        read.step = arm(&mut read.room);
         Armed(std::sync::Arc::clone(slot))
-    }
-
-    /// Every readback nothing holds any more lets its step go: what a held one keeps alive (the
-    /// step's buffers) is released once the step is read.
-    pub fn sweep(&mut self) {
-        for read in &mut self.ring {
-            if let Some(read) = std::sync::Arc::get_mut(read) {
-                read.step = None;
-            }
-        }
     }
 }
 
@@ -853,9 +842,18 @@ impl ModelRunnerOutput {
 
     /// Get the sampled token IDs for a specific request.
     pub fn get_tokens(&self, req_id: RequestId) -> Option<&[u32]> {
-        self.req_id_to_index
-            .get(&req_id)
-            .and_then(|&idx| self.tokens.get(idx))
+        self.index_of(req_id).and_then(|idx| self.tokens.get(idx))
+    }
+
+    /// The requests the step ran, in the order of its rows.
+    pub fn req_ids(&self) -> &[RequestId] {
+        &self.req_ids
+    }
+
+    /// Where `req_id` sits among the step's requests: its row, and its entry of every per-request
+    /// column (`logprobs`).
+    pub fn index_of(&self, req_id: RequestId) -> Option<usize> {
+        self.req_id_to_index.get(&req_id).copied()
     }
 
     /// Number of requests in this output.
@@ -1610,13 +1608,16 @@ mod tests {
             drop(ring.open(|_| step as u32));
         }
         let held = ring.open(|_| 9);
-        ring.sweep();
+        // The rest of the ring comes round again without touching the held one.
+        for step in 1..READBACK_DEPTH {
+            drop(ring.open(|_| step as u32));
+        }
         let (mut rows, mut drafts) = (
             StepTokens::of(&[&[]], 0),
             DraftRows::with_room(OutputBound::new(1, 0)),
         );
         held.read_into(&mut rows, &mut drafts).expect("reads");
-        assert_eq!(&rows[0], &[9], "a held readback is never let go");
+        assert_eq!(&rows[0], &[9], "a held readback is never re-armed");
         assert_eq!(*held.step(), 9);
     }
 

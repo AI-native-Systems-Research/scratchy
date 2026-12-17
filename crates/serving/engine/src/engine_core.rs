@@ -1118,9 +1118,8 @@ impl EngineCore {
                 .as_ref()
                 .and_then(|lp_vec| {
                     model_output
-                        .req_id_to_index
-                        .get(&req_id)
-                        .and_then(|&idx| lp_vec.get(idx))
+                        .index_of(req_id)
+                        .and_then(|idx| lp_vec.get(idx))
                 })
                 .and_then(|opt| opt.clone());
 

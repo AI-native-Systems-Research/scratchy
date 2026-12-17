@@ -7866,7 +7866,7 @@ mod tests {
                 stalls: Arc::clone(&self.stalls),
             };
             let read = self.readbacks.open(|_| read);
-            let ids = out.req_ids.clone();
+            let ids = out.req_ids().to_vec();
             out.rearm_readback(ids, read);
             Ok(())
         }
@@ -7990,7 +7990,7 @@ mod tests {
                 answered: Arc::clone(&self.answered),
             };
             let read = self.readbacks.open(|_| read);
-            let ids = out.req_ids.clone();
+            let ids = out.req_ids().to_vec();
             out.rearm_readback(ids, read);
             Ok(())
         }

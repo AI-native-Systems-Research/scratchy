@@ -7,7 +7,7 @@
 //! tensors while all other ops (embedding, projections, norms, MLP, lm_head)
 //! run on the full batched tensor.
 
-use scratchy_core_common::{Grown, RaggedRows, RequestId};
+use scratchy_core_common::{RaggedRows, RequestId};
 
 /// One request of a batch, as [`AttentionMetadata::push`] lays it.
 #[derive(Clone, Copy, Debug)]
@@ -46,12 +46,12 @@ pub struct AttentionMetadata {
     pub seq_lens: Vec<usize>,
     /// Per-request paged block IDs for the FULL/global KV-cache group (group 0), a row each,
     /// refilled each step in the room the steps before it grew.
-    pub block_ids: RaggedRows<usize, Grown>,
+    pub block_ids: RaggedRows<usize>,
     /// Per-SLIDING-GROUP, per-request paged block IDs (vLLM group-shared
     /// layout): `sliding_groups[s][req][logical]`. gemma4 has N sliding groups
     /// (group `s` here = KV-cache group `s + 1`); group 0 = full uses
     /// [`Self::block_ids`]. Empty on non-SWA models (every layer → group 0).
-    pub sliding_groups: Vec<RaggedRows<usize, Grown>>,
+    pub sliding_groups: Vec<RaggedRows<usize>>,
     /// Tokens already in block pool per request.
     pub tokens_before: Vec<usize>,
     /// Whether each request is prefill vs decode.
