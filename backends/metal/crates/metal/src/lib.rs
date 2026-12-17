@@ -475,7 +475,7 @@ pub mod forward_ctx;
 pub mod mm_dispatch;
 #[cfg(feature = "vision")]
 pub mod vision_arch;
-pub use forward_ctx::{EmbedPatch, ForwardCtx, HiddenRowsOut};
+pub use forward_ctx::{EmbedPatch, ForwardCtx, HiddenRowsOut, OntoCtx};
 pub use interpreter::metal::{
     ForwardReads, ForwardRows, KvSlots, Positions, StepInputs, StepTokens, TokenInputs,
 };

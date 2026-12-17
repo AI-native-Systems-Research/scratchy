@@ -303,7 +303,7 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         #[cfg(scratchy_target = "metal")]
         pub unsafe fn forward_onto<'w>(
             w: &'w Weights,
-            ctx: &crate::__gpu::ForwardCtx,
+            ctx: &::scratchy_target_metal::OntoCtx<'_>,
             device: &mut crate::__gpu::GpuDevice,
             num_tokens: u64,
             encoder: &::scratchy_target_metal::model::ProtocolObject<
@@ -458,14 +458,13 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
 
             unsafe fn metal_forward_onto<'w>(
                 &'w self,
-                ctx: crate::__gpu::ForwardCtxHandle<'_>,
+                ctx: &::scratchy_target_metal::OntoCtx<'_>,
                 device: crate::__gpu::ForwardDeviceHandle<'_>,
                 num_tokens: u64,
                 encoder: &::scratchy_target_metal::model::ProtocolObject<
                     dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
                 >,
             ) -> ::core::result::Result<::scratchy_target_metal::interpreter::metal::Onto<'w>, ::std::string::String> {
-                let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
                 let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
                 unsafe { forward_onto(self, ctx, device, num_tokens, encoder) }
             }

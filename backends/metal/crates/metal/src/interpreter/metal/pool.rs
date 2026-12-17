@@ -36,14 +36,14 @@ use super::lowered::PlayedTape;
 use super::pipelines::SpecializedPipelines;
 use super::runtime::{
     DeviceWrite, DeviceWrites, DraftInputBuffers, Input, InputSet, Int8KvBuffers, LiveBlocks,
-    Padding, Put, RING_SLOTS, RuntimeBindings, Sink, StagingBound,
+    Padding, Put, RuntimeBindings, SetRole, Sink, StagingBound,
 };
 use super::worker::{
     ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BindSources, GuestArena, HostArena, Hosting,
     MetalWorker, Slot, SourceTable, SparsePlan, TerminalReads, WorkerError,
 };
 use crate::MetalAllocator;
-use crate::forward_ctx::ForwardCtx;
+use crate::forward_ctx::{ForwardCtx, OntoCtx};
 use crate::model::{DraftSelection, OntoOutputs};
 use crate::select_rows::SelectOp;
 use crate::tape::constants::TapeVariant;
@@ -304,25 +304,26 @@ pub struct PooledWorker<W: CanonicalParams> {
     next_staging: usize,
     /// The copies of a staged forward's input writes, until they are written into its region
     /// ([`Staged`]): one forward's at a time, so their room, taken at the worker's spawn for the
-    /// most one stages ([`RuntimeBindings::onto_staging`]), is every forward's.
+    /// most a step's forwards stage in all ([`RuntimeBindings::onto_staging`]), is every forward's.
     staged_ops: Vec<SelectOp>,
     /// Its forwards' device writes ([`DeviceWrites`]), one forward's at a time: each forward clears
     /// and refills them in place, so their room, once grown, is every later forward's.
     device: DeviceWrites,
 }
 
-/// Which step input set a forward reads ([`super::runtime::InputSets`]): the set of the ring slot
-/// its command buffer is committed through, which the host writes in place once that slot's last
-/// command buffer is done ([`MetalWorkerPool::commit`]), or the onto set, which the device writes
-/// at the head of each forward played onto another pool's command buffer
-/// ([`MetalWorkerPool::forward_onto`]). Only the pool makes one, as it writes that set: a forward
-/// is encoded only against a set its inputs were written into.
+/// Which step input set a forward reads ([`super::runtime::InputSets`]): on a pool whose forwards
+/// commit their own command buffers ([`SetRole::Ring`]), the set of the ring slot its command
+/// buffer is committed through, which the host writes in place once that slot's last command
+/// buffer is done ([`MetalWorkerPool::commit`]); on one whose forwards are only played onto
+/// another pool's ([`SetRole::Onto`]), its one set, which the device writes at the head of each
+/// ([`MetalWorkerPool::forward_onto`]). Only the pool makes one, of its own role, as it writes
+/// that set: a forward is encoded only against a set its inputs were written into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetIx(usize);
 
 impl SetIx {
-    /// The set forwards played onto another's command buffer read.
-    const ONTO: Self = Self(RING_SLOTS);
+    /// The one set of a pool whose forwards are played onto another's command buffer.
+    const ONTO: Self = Self(0);
 
     /// The set's index among a worker's sets.
     pub fn get(self) -> usize {
@@ -621,6 +622,9 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     hosting: Arc<HostArena>,
     /// What the pool is to the arena it runs in ([`Self::role`]).
     role: ArenaRole,
+    /// How its model's forwards reach the device, its workers' sets' ([`SetRole`]): the one fact
+    /// a [`SetIx`] it mints is of.
+    sets: SetRole,
     /// Which diagnostic printouts its forwards make, read once when the pool is built.
     diagnostics: PoolDiagnostics,
     /// The kernel copying what a command buffer's head writes from a region ([`Staged`]).
@@ -660,7 +664,7 @@ struct Mtl4Pool {
     /// The commit slots, taken in turn: one is begun again only once its last command buffer is
     /// done, so a forward is encoded while the ones before it run — the one in flight, the one
     /// queued, and this one. Slot `k`'s forwards read their worker's step input set `k`.
-    ring: [CommitSlot; RING_SLOTS],
+    ring: [CommitSlot; super::runtime::RING_SLOTS],
     /// The ring slot the next command buffer takes.
     next: usize,
     shared_event: crate::interpreter::metal::__re::SharedEvent,
@@ -1113,11 +1117,14 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             cv: Condvar::new(),
             hosting: Arc::default(),
             role: share.role(),
+            sets: SetRole::Ring,
             diagnostics: PoolDiagnostics::from_env(),
             select,
             deferred,
         };
         let first = pool.spawn_worker(&share, &ranks)?;
+        // Every worker's sets are its model's, made by the one factory.
+        pool.sets = first.runtime.sets.role();
         pool.hosting = Arc::new(HostArena {
             kv_scratch: first.runtime.int8.as_ref().map(|t| t.scratch.clone()),
             int8: first.runtime.int8.clone(),
@@ -1573,6 +1580,9 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     ) -> Result<(R, Committed), ForwardError> {
         use objc2_metal::MTLSharedEvent;
         use std::ptr::NonNull;
+        if self.sets != SetRole::Ring {
+            return Err(ForwardError::NoSetFor { role: self.sets });
+        }
         let t_pre = std::time::Instant::now();
         let (encoded, t_encoded, in_flight) = {
             let mut slot = self.mtl4.lock().expect("mtl4 mutex");
@@ -1873,7 +1883,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     /// `ctx`'s views point at live memory of the shapes it names, as for the model's forward.
     pub unsafe fn forward_onto(
         &self,
-        ctx: &ForwardCtx<'_>,
+        ctx: &OntoCtx<'_>,
         num_tokens: u64,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<Onto<'_>, ForwardError>
@@ -1882,7 +1892,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     {
         // SAFETY: the caller's.
         unsafe {
-            W::with_forward_inputs(self.stride(), ctx, num_tokens, |inputs| {
+            W::with_forward_inputs(self.stride(), ctx.ctx(), num_tokens, |inputs| {
                 self.begin_onto(inputs, enc)
             })
         }
@@ -1932,6 +1942,9 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         W: BakedBuckets,
     {
         use objc2_metal::{MTL4VisibilityOptions, MTLStages};
+        if self.sets != SetRole::Onto {
+            return Err(ForwardError::NoSetFor { role: self.sets });
+        }
         assert!(
             inputs.deferred.is_none(),
             "a forward played in another's command buffer is waited for with it"
@@ -2035,7 +2048,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             ranks,
             self.sparse_plan.as_ref(),
         )?;
-        // The most a forward played onto another's command buffer stages, in the onto set.
+        // The most a step's forwards played onto another's command buffer stage, in the onto set.
         let onto = runtime.onto_staging;
         Ok(Spawned(Box::new(PooledWorker {
             worker,
@@ -2180,7 +2193,7 @@ impl Onto<'_> {
     /// As [`MetalWorkerPool::forward_onto`].
     pub unsafe fn then(
         &mut self,
-        ctx: &ForwardCtx<'_>,
+        ctx: &OntoCtx<'_>,
         num_tokens: u64,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<(), ForwardError> {
@@ -2231,7 +2244,7 @@ trait OntoPool {
     unsafe fn then(
         &self,
         onto: &mut Onto<'_>,
-        ctx: &ForwardCtx<'_>,
+        ctx: &OntoCtx<'_>,
         num_tokens: u64,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<(), ForwardError>;
@@ -2257,13 +2270,13 @@ impl<W: CanonicalParams + BakedBuckets + ForwardsOnto> OntoPool for MetalWorkerP
     unsafe fn then(
         &self,
         onto: &mut Onto<'_>,
-        ctx: &ForwardCtx<'_>,
+        ctx: &OntoCtx<'_>,
         num_tokens: u64,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<(), ForwardError> {
         // SAFETY: the caller's.
         unsafe {
-            W::with_forward_inputs(self.stride(), ctx, num_tokens, |inputs| {
+            W::with_forward_inputs(self.stride(), ctx.ctx(), num_tokens, |inputs| {
                 let bucket = self.bucket_for(inputs)?;
                 self.encode_onto(onto, bucket, inputs, enc)
             })
@@ -2472,7 +2485,7 @@ fn write_inputs<W: CanonicalParams>(
         sets, int8, draft, ..
     } = runtime;
     // A drafter's cycle inputs in the set.
-    let draft = draft.as_mut().map(|d| &mut d.inputs[set.get()]);
+    let draft = draft.as_mut().map(|d| d.inputs.get_mut(set));
     let set = sets.get_mut(set);
     // The classes' pages: only an attention reads paged KV; a model without one has neither pages
     // nor block tables a reader walks by them.
@@ -2591,7 +2604,7 @@ fn write_draft_inputs(
         sink,
     )?;
     // Each lane's params, `LANE_WORDS` little-endian words, written where they land.
-    const LANE_WORDS: usize = 9;
+    const LANE_WORDS: usize = crate::dflash2::LANE_PARAM_WORDS;
     let len = draft.lane_params.len() * LANE_WORDS * 4;
     write_input_with(
         "draft lane params",
@@ -3001,7 +3014,7 @@ mod tests {
     }
 
     fn empty_runtime(device: &Device, num_layers: usize) -> RuntimeBindings {
-        RuntimeBindings::placeholder(|bytes| alloc(device, bytes), num_layers, 16)
+        RuntimeBindings::placeholder(|bytes| alloc(device, bytes), num_layers, 16, SetRole::Ring)
     }
 
     /// The `select_rows` kernel a model's off-tape kernels bake.
@@ -3385,6 +3398,26 @@ mod tests {
         let device = crate::detect_device().filter(|_| crate::metal4_available())?;
         let device = Arc::new(device.device.clone());
         let (weights, allocator) = build_test_weights(&device);
+        let model = (&*weights, allocator);
+        Some(build_pool_on(
+            device,
+            model,
+            bucket_ms,
+            max_workers,
+            plays_result,
+            SetRole::Ring,
+        ))
+    }
+
+    /// [`build_pool_playing`]'s pool on `device`, of `weights` in `allocator`, its sets `role`'s.
+    fn build_pool_on(
+        device: Arc<Device>,
+        (weights, allocator): (&TestWeights, Arc<MetalAllocator>),
+        bucket_ms: &[u32],
+        max_workers: usize,
+        plays_result: impl Fn(u32) -> bool,
+        role: SetRole,
+    ) -> MetalWorkerPool<TestWeights> {
         let tapes: Arc<[_]> = bucket_ms
             .iter()
             .copied()
@@ -3403,9 +3436,9 @@ mod tests {
         // Per-token runtime arrays sized for max bucket.
         let max_m_bytes = (max_m * 4).max(16);
         let runtime_factory: RuntimeFactory = RuntimeFactory::new(move |d, _| {
-            RuntimeBindings::placeholder(|bytes| alloc(d, bytes), 1, max_m_bytes)
+            RuntimeBindings::placeholder(|bytes| alloc(d, bytes), 1, max_m_bytes, role)
         });
-        let pool = MetalWorkerPool::<TestWeights>::new(
+        MetalWorkerPool::<TestWeights>::new(
             device,
             weights.bind_sources(&()),
             allocator,
@@ -3422,8 +3455,7 @@ mod tests {
             select_kernel(),
             TEST_DEFERRED,
         )
-        .expect("pool builds");
-        Some(pool)
+        .expect("pool builds")
     }
 
     /// The door picks the smallest kept bucket whose rows hold the request, whatever order the
@@ -4107,10 +4139,17 @@ mod tests {
     fn forwards_onto_one_command_buffer_read_their_own_inputs() {
         use crate::interpreter::metal::{DeviceInput, DeviceInputInto};
         use objc2_metal::{MTL4VisibilityOptions, MTLStages};
-        let Some(pool) = build_multi_bucket_pool(&[4], 1) else {
+        let Some(device) = crate::detect_device().filter(|_| crate::metal4_available()) else {
             eprintln!("skipping: no Metal device");
             return;
         };
+        let device = Arc::new(device.device.clone());
+        let (weights, allocator) = build_test_weights(&device);
+        // A pool committing its own command buffer, and one whose forwards are played onto it,
+        // in one allocator's residency (a head's pool shares its target's).
+        let model = || (&*weights, Arc::clone(&allocator));
+        let pool = build_pool_on(device.clone(), model(), &[4], 1, |_| true, SetRole::Ring);
+        let played = build_pool_on(device, model(), &[4], 1, |_| true, SetRole::Onto);
         pool.ensure_mtl4();
         let pin = |buffer| pool.allocator.residency().pin(buffer);
         let src = pin(crate::mtl4_dispatch::shared_bytes(
@@ -4188,12 +4227,13 @@ mod tests {
                         // SAFETY: `onto.worker` is the one `onto.pool` took, held while `onto` is.
                         unsafe { onto.pool.parts(onto.worker) }.1
                     }
-                    let mut onto = pool.begin_onto(&inputs(&[1, 2], &[100, 101], &first), enc)?;
+                    let first = inputs(&[1, 2], &[100, 101], &first);
+                    let mut onto = played.begin_onto(&first, enc)?;
                     record(enc, runtime(&onto), 0);
                     let then = inputs(&[3], &[200], &second);
-                    let bucket = pool.bucket_for(&then)?;
+                    let bucket = played.bucket_for(&then)?;
                     // SAFETY: `onto` holds this pool's worker.
-                    unsafe { pool.encode_onto(&mut onto, bucket, &then, enc) }?;
+                    unsafe { played.encode_onto(&mut onto, bucket, &then, enc) }?;
                     record(enc, runtime(&onto), 48);
                     Ok(())
                 },

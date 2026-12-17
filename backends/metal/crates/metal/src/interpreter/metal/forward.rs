@@ -449,8 +449,8 @@ pub enum ForwardReads {
 #[derive(Default)]
 pub struct Deferral {
     /// The step's sampler inputs, whose buffers an earlier command buffer may still be sampling
-    /// from: written on the device ([`crate::sampling::SamplerArena::prepare_step`]).
-    pub params: Option<crate::sampling::StepParams>,
+    /// from: written on the device ([`crate::sampling::SamplerArena::defer_step`]).
+    pub params: Option<crate::sampling::DeferredParams>,
     /// Inputs that depend on how many drafts the step before it kept, picked on the device after
     /// the writes above ([`crate::select_rows`]).
     pub selections: Vec<crate::select_rows::Selection>,
@@ -949,6 +949,10 @@ pub enum ForwardError {
         bucket_m: u32,
         reads: ForwardReads,
     },
+    /// A forward its pool's model holds no step input set for ([`super::SetRole`]): a command
+    /// buffer of its own on a pool whose forwards are only played onto another's, or a forward
+    /// played onto another's on a pool whose forwards commit their own.
+    NoSetFor { role: super::SetRole },
 }
 
 impl std::fmt::Display for ForwardError {
@@ -1006,6 +1010,11 @@ impl std::fmt::Display for ForwardError {
                 f,
                 "MetalWorkerPool::forward: a forward of {num_tokens} rows reads {reads:?}, but \
                  its bucket of {bucket_m} plays its cache writes alone"
+            ),
+            Self::NoSetFor { role } => write!(
+                f,
+                "MetalWorkerPool::forward: the model's step input sets are a {role:?} pool's, \
+                 which hold none for this forward"
             ),
         }
     }

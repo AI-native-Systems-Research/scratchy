@@ -30,7 +30,7 @@ use super::lowered::{
     Binding, Fence, KernelId, LoweredCommand, PlayedTape, SourceLayer, StepKernel, TapeCommand,
 };
 use super::pipelines::{PipelineLookupError, SpecializedPipelines};
-use super::runtime::{Bound, DraftInputBuffers, INPUT_SETS, RuntimeBindings};
+use super::runtime::{Bound, DraftInputBuffers, RuntimeBindings};
 use crate::sparse_arena::SparseBuffer;
 use crate::tape::ids::SourceSlot;
 use crate::tape::lowered::{PerScratch, ScratchKind};
@@ -1013,7 +1013,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
                 for DraftInputBuffers {
                     ring_slots,
                     lane_params,
-                } in &d.inputs
+                } in d.inputs.iter()
                 {
                     pin(ring_slots.buffer());
                     pin(lane_params.buffer());
@@ -1743,7 +1743,7 @@ fn resolve_bindings(
             } => {
                 let bind = match runtime.bound(*kind) {
                     Bound::Persistent(buf) => Bind::One(buf.clone()),
-                    Bound::PerSet(bufs) => Bind::PerSet(bufs.map(Buffer::clone)),
+                    Bound::PerSet(bufs) => Bind::PerSet(bufs.map(|b| (*b).clone())),
                 };
                 out.push((bind, 0u64, *binding_index as u64));
                 continue;
@@ -1786,7 +1786,7 @@ fn resolve_bindings(
 /// ([`Bound`]) — a dispatch binding one of those is baked once a set.
 pub enum Bind {
     One(Buffer),
-    PerSet([Buffer; INPUT_SETS]),
+    PerSet(super::runtime::PerSet<Buffer>),
 }
 
 /// Evaluate a per-dispatch [`RuntimeGate`] against the step being encoded: `true` when the
@@ -2316,7 +2316,12 @@ mod tests {
     }
 
     fn empty_runtime(device: &Device, num_layers: usize) -> RuntimeBindings {
-        RuntimeBindings::placeholder(|bytes| alloc_buffer(device, bytes), num_layers, 16)
+        RuntimeBindings::placeholder(
+            |bytes| alloc_buffer(device, bytes),
+            num_layers,
+            16,
+            super::super::runtime::SetRole::Ring,
+        )
     }
 
     /// The test weights' RMSNorm constants at `bucket_m` rows.

@@ -143,6 +143,10 @@ impl VerifyRows {
     }
 }
 
+/// The words a lane's [`DraftLaneParams`] take in a step input set, little-endian: temperature,
+/// sampling, maximum, remaining, the seed's two, position, and the cost's two.
+pub const LANE_PARAM_WORDS: usize = 9;
+
 /// One lane's policy for a cycle (`dflash2_cycle.h` `DraftLaneParams`), the request's seed and the
 /// step's verify position its proposals draw their uniforms from ([`draft_uniform`]), and the
 /// cycle's cost line ([`VerifyLine`]).

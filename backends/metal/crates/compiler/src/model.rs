@@ -1440,6 +1440,13 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     };
     // The rows a target captures for its DFlash2 drafter (model dtype, `[max_m, slots · hidden]`;
     // 0 on a model no drafter reads), and a drafter's block (its drafts and their anchor).
+    // How the model's forwards reach the device ([`SetRole`]): a head's — a forward reading its
+    // target's hidden states, as the worker tells a head by (`MetalWeights::reads_target_hidden`)
+    // — only onto its target's command buffer.
+    let set_role = match reads_target_hidden {
+        true => quote! { ::scratchy_target_metal::interpreter::metal::SetRole::Onto },
+        false => quote! { ::scratchy_target_metal::interpreter::metal::SetRole::Ring },
+    };
     let (draft_capture_bytes_lit, draft_rows_lit, captured_rows) = {
         let max_m = num_tokens_points.iter().copied().max().unwrap_or(0);
         let hidden_size = model.bounds.get("hidden_size").copied().unwrap_or(0);
@@ -1727,6 +1734,9 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         #[cfg(scratchy_target = "metal")]
         pub const METAL_INPUT_SET: ::scratchy_target_metal::interpreter::metal::InputSetLayout =
             ::scratchy_target_metal::interpreter::metal::InputSetLayout {
+                // A head's forwards (a model drafting for a target) are only played onto its
+                // target's command buffer; every other model's commit their own.
+                sets: #set_role,
                 max_m: METAL_MAX_BUCKET_M as u64,
                 // A vision tower's: f32 `[max_m, vision_head_dim/2]` angles, model-dtype
                 // `[max_m, vision_in_features]` patches and `[max_m, vision_embed_dim]` learned
@@ -1946,6 +1956,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 );
                 // A DFlash2 drafter's: `ctx` lends it its rings.
                 let __drafter = __draft_rings.is_some();
+                // How the forwards one `Onto` plays come, stashed by the worker that plays them.
+                let __onto_plays = device.onto_plays;
                 let factory: ::scratchy_target_metal::interpreter::metal::RuntimeFactory =
                     ::scratchy_target_metal::interpreter::metal::RuntimeFactory::new(move |dev, host| {
                         let mut alloc = |bytes: u64| {
@@ -1983,10 +1995,15 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                             // The buffers one forward's inputs are written into: one set a ring
                             // slot of the pool's commits, and one its forwards played onto
                             // another's command buffer read.
-                            sets: ::scratchy_target_metal::interpreter::metal::InputSets::new(|| {
-                                METAL_INPUT_SET.set(__tables, &mut alloc)
-                            }),
-                            onto_staging: METAL_INPUT_SET.onto_staging(__tables, __drafter),
+                            sets: ::scratchy_target_metal::interpreter::metal::InputSets::new(
+                                METAL_INPUT_SET.sets,
+                                |_| METAL_INPUT_SET.set(__tables, &mut alloc),
+                            ),
+                            onto_staging: METAL_INPUT_SET.onto_staging(
+                                __tables,
+                                __drafter,
+                                __onto_plays,
+                            ),
                             layer_to_group: kv_layer_to_group.clone(),
                             // Int8: when provisioned, every coded layer's KV points at
                             // the one fp16 scratch (the writers and the per-layer
@@ -2049,9 +2066,10 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                     },
                                     // Its cycle inputs, sized for the largest bucket's lanes, in
                                     // each set.
-                                    inputs: ::std::array::from_fn(|_| {
-                                        METAL_INPUT_SET.draft_inputs(&mut alloc)
-                                    }),
+                                    inputs: ::scratchy_target_metal::interpreter::metal::PerSet::new(
+                                        METAL_INPUT_SET.sets,
+                                        |_| METAL_INPUT_SET.draft_inputs(&mut alloc),
+                                    ),
                                 }
                             }),
                         }
@@ -2400,14 +2418,16 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         #[cfg(scratchy_target = "metal")]
         pub unsafe fn forward_onto<'w>(
             wm: &'w Weights,
-            ctx: &crate::__gpu::ForwardCtx,
+            ctx: &::scratchy_target_metal::OntoCtx<'_>,
             device: &mut crate::__gpu::GpuDevice,
             num_tokens: u64,
             encoder: &::scratchy_target_metal::model::ProtocolObject<
                 dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
             >,
         ) -> ::core::result::Result<::scratchy_target_metal::interpreter::metal::Onto<'w>, ::std::string::String> {
-            unsafe { resident_metal_pool(wm, ctx, device).forward_onto(ctx, num_tokens, encoder) }
+            unsafe {
+                resident_metal_pool(wm, ctx.ctx(), device).forward_onto(ctx, num_tokens, encoder)
+            }
                 .map_err(|e| format!("MetalWorkerPool::forward_onto: {e}"))
         }
 

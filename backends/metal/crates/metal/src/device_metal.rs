@@ -49,6 +49,10 @@ pub struct GpuDevice {
     /// the worker that defers them: each of the lazy pool's ring slot regions' room. None for a
     /// device whose steps are all waited for.
     pub deferred_staging: crate::interpreter::metal::StagingBound,
+    /// How the forwards one `Onto` of this device's pool plays onto another's command buffer come
+    /// (a head's passes over a step), stashed by the worker that plays them: what each of the
+    /// lazy pool's onto regions holds. None for a device whose forwards commit their own.
+    pub onto_plays: crate::interpreter::metal::OntoPlays,
 }
 
 impl GpuDevice {
@@ -67,6 +71,7 @@ impl GpuDevice {
             terminal_reads: Default::default(),
             chain: None,
             deferred_staging: Default::default(),
+            onto_plays: Default::default(),
         }
     }
 

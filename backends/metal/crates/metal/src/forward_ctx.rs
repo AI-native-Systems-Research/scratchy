@@ -132,6 +132,80 @@ pub struct ForwardCtx<'a> {
     pub backbone_rows: Option<&'a [u8]>,
 }
 
+/// What a forward played onto another's command buffer reads ([`crate::interpreter::metal::Onto`]):
+/// a step's tokens and the KV tables they address, the rows it samples, the bytes earlier forwards
+/// wrote on the device, and a block drafter's rings and inputs. Nothing else of a [`ForwardCtx`]
+/// — no host rows of a target's hidden states, no vision, multimodal, recurrent-state or span
+/// inputs — which only a forward of a command buffer of its own reads: what one stages for the
+/// device is bounded by what this holds
+/// ([`InputSetLayout::onto_staging`](crate::interpreter::metal::InputSetLayout::onto_staging)).
+pub struct OntoCtx<'a>(ForwardCtx<'a>);
+
+impl<'a> OntoCtx<'a> {
+    /// A forward over `step`'s tokens, reading `kv_cache` (its KV, or none), sampling
+    /// `sampled_rows`, with `device_inputs` written over its host inputs first, the caller reading
+    /// `reads` of it.
+    pub fn new(
+        step: crate::interpreter::metal::StepTokens<'a>,
+        (max_seqlen_q, max_seqlen_k): (usize, usize),
+        kv_cache: &'a KvCachePool,
+        sampled_rows: &'a [u32],
+        device_inputs: &'a [crate::interpreter::metal::DeviceInput],
+        reads: crate::interpreter::metal::ForwardReads,
+    ) -> Self {
+        Self(ForwardCtx {
+            step: StepInputs::Tokens(step),
+            span_ids: None,
+            max_seqlen_q,
+            max_seqlen_k,
+            kv_cache,
+            mm_embeds: None,
+            embed_patches: &[],
+            vision_rope_cos: None,
+            vision_rope_sin: None,
+            vision_rope_freqs: None,
+            pixels: None,
+            pos_embeds: None,
+            target_hidden: None,
+            hidden_out: None,
+            vision_cu_seqlens_window: None,
+            vision_max_seqlen_full: None,
+            vision_max_seqlen_window: None,
+            vision_window_index: None,
+            vision_reverse_indices: None,
+            vision_position_ids: None,
+            recurrent_state: None,
+            recurrent_state_indices: None,
+            recurrent_is_fresh: None,
+            draft_ring: None,
+            draft: None,
+            sampled_rows,
+            device_inputs,
+            deferred: None,
+            reads,
+            backbone_rows: None,
+        })
+    }
+
+    /// The forward a block drafter plays over its rings `ring`, by `draft`.
+    pub fn with_draft(
+        self,
+        ring: &'a crate::dflash2::DraftRingPool,
+        draft: crate::interpreter::metal::DraftInputs<'a>,
+    ) -> Self {
+        Self(ForwardCtx {
+            draft_ring: Some(ring),
+            draft: Some(draft),
+            ..self.0
+        })
+    }
+
+    /// The forward's context, as every forward's inputs are built from one.
+    pub fn ctx(&self) -> &ForwardCtx<'a> {
+        &self.0
+    }
+}
+
 // `EmbedPatch` (the multimodal embed-splice descriptor) is a cfg-free type in
 // the compiler, re-exported here so `scratchy_target_metal::EmbedPatch` and the
 // `ForwardCtx` field above keep resolving.

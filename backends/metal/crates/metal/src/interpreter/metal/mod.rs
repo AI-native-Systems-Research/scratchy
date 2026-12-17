@@ -53,9 +53,9 @@ pub use pool::{
     WorkerGuard, device_class, host_guest, pick_rung,
 };
 pub use runtime::{
-    BlockTable, DraftBindings, DraftInputBuffers, DraftRuntimeBuffers, INPUT_SETS, Input, InputSet,
-    InputSetLayout, InputSets, InputTables, LiveBlocks, NoSlot, Padding, Put, RING_SLOTS,
-    RuntimeBindings, Sink, StagingBound, Zero,
+    BlockTable, DraftBindings, DraftInputBuffers, DraftRuntimeBuffers, Input, InputSet,
+    InputSetLayout, InputSets, InputTables, LiveBlocks, NoSlot, OntoPlays, Padding, PerSet, Put,
+    RING_SLOTS, RuntimeBindings, SetRole, Sink, StagingBound, Zero,
 };
 pub use worker::{
     Activation, ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BindSources, BoundBuffer,

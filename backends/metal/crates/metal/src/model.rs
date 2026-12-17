@@ -218,7 +218,7 @@ pub trait MetalWeights: ScratchyWeights {
     /// Same as [`Self::forward`].
     unsafe fn metal_forward_onto<'w>(
         &'w self,
-        ctx: ForwardCtxHandle<'_>,
+        ctx: &crate::OntoCtx<'_>,
         device: ForwardDeviceHandle<'_>,
         num_tokens: u64,
         encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,

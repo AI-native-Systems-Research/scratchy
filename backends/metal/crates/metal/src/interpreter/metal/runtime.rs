@@ -66,7 +66,7 @@ pub struct DraftRuntimeBuffers {
 /// shared buffers do.
 pub struct DraftBindings {
     pub persistent: DraftRuntimeBuffers,
-    pub inputs: [DraftInputBuffers; INPUT_SETS],
+    pub inputs: PerSet<DraftInputBuffers>,
 }
 
 impl DraftRuntimeBuffers {
@@ -97,11 +97,13 @@ pub struct KvScratch {
 }
 
 pub struct RuntimeBindings {
-    /// The buffers each forward's inputs are written into, one set a ring slot of the pool's
-    /// commits and one its forwards played onto another's command buffer read ([`InputSets`]).
+    /// The buffers each forward's inputs are written into: one set a ring slot of the pool's
+    /// commits, or the one its forwards played onto another's command buffer read, as the model's
+    /// role is ([`InputSets`]).
     pub sets: InputSets,
-    /// The most a forward played onto another's command buffer stages for the onto set
-    /// ([`InputSetLayout::onto_staging`]): the room each of its worker's onto regions takes.
+    /// The most the forwards one [`super::Onto`] plays stage for the onto set, all of them
+    /// ([`InputSetLayout::onto_staging`]): the room each of its worker's onto regions takes. None
+    /// on a pool whose forwards commit their own command buffers.
     pub onto_staging: StagingBound,
     /// `[num_layers]` u32 — each layer's KV-cache group index, indexing
     /// [`InputSet::slot_mappings`] / [`InputSet::block_tables`]. All-zero on uniform
@@ -151,38 +153,105 @@ pub struct RuntimeBindings {
 /// run — the one in flight, the one queued, and this one.
 pub const RING_SLOTS: usize = 3;
 
-/// How many step input sets a worker holds: one a ring slot, and the one its forwards played onto
-/// another pool's command buffer read ([`super::Onto`]).
-pub const INPUT_SETS: usize = RING_SLOTS + 1;
+/// How a model's forwards reach the device, a fact of the model fixed at expansion
+/// ([`InputSetLayout::sets`]): which fixes how many step input sets its pool's workers hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetRole {
+    /// Its forwards commit command buffers of their own, through its pool's ring: a set a ring
+    /// slot, the host writing each once that slot's last command buffer is done.
+    Ring,
+    /// Its forwards are only played onto another pool's command buffer (an MTP head's, a block
+    /// drafter's: [`super::Onto`]): the one set they read, which the device writes at the head of
+    /// each.
+    Onto,
+}
 
-/// A worker's step input sets ([`InputSet`]), one a ring slot of its pool's commits and the last
-/// its forwards onto another's command buffer read. A commit's forward reads the set of the ring
-/// slot it was committed through, which the host writes once that slot's last command buffer is
-/// done; every dispatch binding a step input is baked once a set.
-pub struct InputSets([InputSet; INPUT_SETS]);
-
-impl InputSets {
-    /// Every set, each built by `set`.
-    pub fn new(set: impl FnMut() -> InputSet) -> Self {
-        let mut set = set;
-        Self(std::array::from_fn(|_| set()))
-    }
-
-    /// The set `ix` names.
-    pub fn get(&self, ix: super::pool::SetIx) -> &InputSet {
-        &self.0[ix.get()]
-    }
-
-    /// The set `ix` names, to write.
-    pub(super) fn get_mut(&mut self, ix: super::pool::SetIx) -> &mut InputSet {
-        &mut self.0[ix.get()]
-    }
-
-    /// Every set, in set order.
-    pub fn iter(&self) -> impl Iterator<Item = &InputSet> {
-        self.0.iter()
+impl SetRole {
+    /// How many step input sets a worker of the role holds.
+    pub const fn count(self) -> usize {
+        match self {
+            Self::Ring => RING_SLOTS,
+            Self::Onto => 1,
+        }
     }
 }
+
+/// One value a step input set of a worker, as many as its role holds ([`SetRole`]), in set order:
+/// its sets, a drafter's cycle inputs in each, a dispatch's binding and argument table in each.
+pub enum PerSet<T> {
+    Ring([T; RING_SLOTS]),
+    Onto(T),
+}
+
+impl<T> PerSet<T> {
+    /// A value a set of a worker of `role`, set `i`'s made by `f(i)`.
+    pub fn new(role: SetRole, mut f: impl FnMut(usize) -> T) -> Self {
+        match role {
+            SetRole::Ring => Self::Ring(std::array::from_fn(f)),
+            SetRole::Onto => Self::Onto(f(0)),
+        }
+    }
+
+    /// A value a set of a worker of `role`, set `i`'s made by `f(i)`; `None` if one is.
+    pub fn try_new(role: SetRole, mut f: impl FnMut(usize) -> Option<T>) -> Option<Self> {
+        Some(match role {
+            SetRole::Ring => {
+                let each: Option<Vec<T>> = (0..RING_SLOTS).map(&mut f).collect();
+                Self::Ring(each?.try_into().ok()?)
+            }
+            SetRole::Onto => Self::Onto(f(0)?),
+        })
+    }
+
+    /// The role whose sets these are.
+    pub fn role(&self) -> SetRole {
+        match self {
+            Self::Ring(_) => SetRole::Ring,
+            Self::Onto(_) => SetRole::Onto,
+        }
+    }
+
+    /// Every set's, in set order.
+    pub fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Ring(each) => each,
+            Self::Onto(one) => std::slice::from_ref(one),
+        }
+    }
+
+    /// Set `ix`'s: an index its pool minted for its role ([`super::pool::SetIx`]).
+    pub fn get(&self, ix: super::pool::SetIx) -> &T {
+        &self.as_slice()[ix.get()]
+    }
+
+    /// Set `ix`'s, to write.
+    pub(super) fn get_mut(&mut self, ix: super::pool::SetIx) -> &mut T {
+        let each: &mut [T] = match self {
+            Self::Ring(each) => each,
+            Self::Onto(one) => std::slice::from_mut(one),
+        };
+        &mut each[ix.get()]
+    }
+
+    /// Every set's, in set order.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.as_slice().iter()
+    }
+
+    /// Each set's `f` of its value, the same role's.
+    pub fn map<'a, U>(&'a self, mut f: impl FnMut(&'a T) -> U) -> PerSet<U> {
+        match self {
+            Self::Ring(each) => PerSet::Ring(std::array::from_fn(|i| f(&each[i]))),
+            Self::Onto(one) => PerSet::Onto(f(one)),
+        }
+    }
+}
+
+/// A worker's step input sets ([`InputSet`]): one a ring slot of its pool's commits, or the one
+/// its forwards onto another's command buffer read ([`SetRole`]). A commit's forward reads the set
+/// of the ring slot it was committed through, which the host writes once that slot's last command
+/// buffer is done; every dispatch binding a step input is baked once a set.
+pub type InputSets = PerSet<InputSet>;
 
 /// The buffers one forward's inputs are written into, each sized for the worker's largest
 /// bucket, its bytes past what the forward wrote holding the input's padding ([`Input`]).
@@ -305,6 +374,8 @@ impl StagingBound {
 /// input set allocates ([`Self::set`]) and what the memory budget prices ([`Self::sets_bytes`]).
 #[derive(Clone, Copy, Debug)]
 pub struct InputSetLayout {
+    /// How the model's forwards reach the device: how many sets its workers hold.
+    pub sets: SetRole,
     /// The compiled ladder's largest bucket's rows, which a DFlash2 drafter's lanes follow.
     pub max_m: u64,
     /// `[vision_head_dim/2]` f32 a row — a vision tower's 2D-RoPE angles.
@@ -345,6 +416,7 @@ pub struct InputTables {
 
 /// Each buffer of one step input set's bytes ([`InputSetLayout::bytes_of`]): as [`InputSet`]'s
 /// fields, a slot mapping and a block table a KV-cache group.
+#[derive(Clone, Copy)]
 struct InputSetBytes {
     input_ids: u64,
     positions: u64,
@@ -370,6 +442,63 @@ struct InputSetBytes {
     vision_window_index: u64,
     vision_reverse_indices: u64,
     vision_position_ids: u64,
+}
+
+impl InputSetBytes {
+    /// The bytes of each input a set holds one of (every one but the slot mappings and block
+    /// tables, which it holds a KV-cache group each).
+    fn singles(&self) -> [u64; 22] {
+        let Self {
+            input_ids,
+            positions,
+            slot_mapping: _,
+            cu_seqlens_q,
+            seq_used_k,
+            span_ids,
+            block_table: _,
+            num_tokens_u32,
+            num_sample_rows_u32,
+            sample_indices,
+            gdn_state_indices,
+            gdn_is_fresh,
+            vision_rope_freqs,
+            pixels,
+            vision_pos_embeds,
+            target_hidden,
+            mm_embeds,
+            mm_dst_rows,
+            mrope_cos_sin,
+            vision_cu_seqlens_full,
+            vision_cu_seqlens_window,
+            vision_window_index,
+            vision_reverse_indices,
+            vision_position_ids,
+        } = *self;
+        [
+            input_ids,
+            positions,
+            cu_seqlens_q,
+            seq_used_k,
+            span_ids,
+            num_tokens_u32,
+            num_sample_rows_u32,
+            sample_indices,
+            gdn_state_indices,
+            gdn_is_fresh,
+            vision_rope_freqs,
+            pixels,
+            vision_pos_embeds,
+            target_hidden,
+            mm_embeds,
+            mm_dst_rows,
+            mrope_cos_sin,
+            vision_cu_seqlens_full,
+            vision_cu_seqlens_window,
+            vision_window_index,
+            vision_reverse_indices,
+            vision_position_ids,
+        ]
+    }
 }
 
 impl InputSetLayout {
@@ -503,61 +632,12 @@ impl InputSetLayout {
         }
     }
 
-    /// The bytes a worker's step inputs hold over `tables`: [`INPUT_SETS`] sets, each with a
-    /// drafter's cycle inputs when the model is one — what [`Self::set`] and
+    /// The bytes a worker's step inputs hold over `tables`: its role's sets ([`Self::sets`]),
+    /// each with a drafter's cycle inputs when the model is one — what [`Self::set`] and
     /// [`Self::draft_inputs`] allocate, which the memory budget prices beside the KV cache.
     pub fn sets_bytes(&self, tables: InputTables, drafter: bool) -> u64 {
-        let InputSetBytes {
-            input_ids,
-            positions,
-            slot_mapping,
-            cu_seqlens_q,
-            seq_used_k,
-            span_ids,
-            block_table,
-            num_tokens_u32,
-            num_sample_rows_u32,
-            sample_indices,
-            gdn_state_indices,
-            gdn_is_fresh,
-            vision_rope_freqs,
-            pixels,
-            vision_pos_embeds,
-            target_hidden,
-            mm_embeds,
-            mm_dst_rows,
-            mrope_cos_sin,
-            vision_cu_seqlens_full,
-            vision_cu_seqlens_window,
-            vision_window_index,
-            vision_reverse_indices,
-            vision_position_ids,
-        } = self.bytes_of(tables);
-        let groups = tables.groups as u64 * (slot_mapping + block_table);
-        let one = [
-            input_ids,
-            positions,
-            cu_seqlens_q,
-            seq_used_k,
-            span_ids,
-            num_tokens_u32,
-            num_sample_rows_u32,
-            sample_indices,
-            gdn_state_indices,
-            gdn_is_fresh,
-            vision_rope_freqs,
-            pixels,
-            vision_pos_embeds,
-            target_hidden,
-            mm_embeds,
-            mm_dst_rows,
-            mrope_cos_sin,
-            vision_cu_seqlens_full,
-            vision_cu_seqlens_window,
-            vision_window_index,
-            vision_reverse_indices,
-            vision_position_ids,
-        ];
+        let bytes = self.bytes_of(tables);
+        let groups = tables.groups as u64 * (bytes.slot_mapping + bytes.block_table);
         let draft = match drafter {
             true => {
                 let (ring_slots, lane_params) = self.draft_bytes();
@@ -565,78 +645,106 @@ impl InputSetLayout {
             }
             false => 0,
         };
-        INPUT_SETS as u64 * (one.iter().sum::<u64>() + groups + draft)
+        self.sets.count() as u64 * (bytes.singles().iter().sum::<u64>() + groups + draft)
     }
 
-    /// The most a forward played onto another's command buffer stages for its set over `tables`
-    /// (the pool's `Staged`): each input written once, at most its buffer's bytes, and its
-    /// stale tail padded once — a block table's, each of its rows — and a drafter's cycle inputs
-    /// so.
-    pub fn onto_staging(&self, tables: InputTables, drafter: bool) -> StagingBound {
-        let InputSetBytes {
-            input_ids,
-            positions,
-            slot_mapping,
-            cu_seqlens_q,
-            seq_used_k,
-            span_ids,
-            block_table: _,
-            num_tokens_u32,
-            num_sample_rows_u32,
-            sample_indices,
-            gdn_state_indices,
-            gdn_is_fresh,
-            vision_rope_freqs,
-            pixels,
-            vision_pos_embeds,
-            target_hidden,
-            mm_embeds,
-            mm_dst_rows,
-            mrope_cos_sin,
-            vision_cu_seqlens_full,
-            vision_cu_seqlens_window,
-            vision_window_index,
-            vision_reverse_indices,
-            vision_position_ids,
-        } = self.bytes_of(tables);
-        let (ring_slots, lane_params) = self.draft_bytes();
-        let draft = match drafter {
-            true => &[ring_slots, lane_params][..],
-            false => &[],
-        };
-        let inputs = [
-            input_ids,
-            positions,
-            cu_seqlens_q,
-            seq_used_k,
-            span_ids,
-            num_tokens_u32,
-            num_sample_rows_u32,
-            sample_indices,
-            gdn_state_indices,
-            gdn_is_fresh,
-            vision_rope_freqs,
-            pixels,
-            vision_pos_embeds,
-            target_hidden,
-            mm_embeds,
-            mm_dst_rows,
-            mrope_cos_sin,
-            vision_cu_seqlens_full,
-            vision_cu_seqlens_window,
-            vision_window_index,
-            vision_reverse_indices,
-            vision_position_ids,
-        ];
-        let groups = tables.groups;
-        // Each group's slot mapping, and each of its block table's rows, a row's blocks.
-        let slots = std::iter::repeat_n(slot_mapping, groups);
-        let rows = std::iter::repeat_n(tables.stride * 4, groups * tables.rows as usize);
-        let writes = (inputs.into_iter().chain(draft.iter().copied()))
-            .chain(slots)
-            .chain(rows);
-        let count = inputs.len() + draft.len() + groups + groups * tables.rows as usize;
-        StagingBound::of(writes.map(|len| len as usize), count)
+    /// The most the forwards one [`super::Onto`] plays stage for its set over `tables`, all of
+    /// them on one command buffer, which none of them reads until every one is encoded: `plays`
+    /// bounds how many there are and the rows and sequences they bring in all ([`OntoPlays`]).
+    /// Each stages at most, of an [`crate::OntoCtx`]'s inputs — all a played forward holds —
+    /// its tokens, positions, slot mappings, sampled rows and MRoPE rows (and the multimodal
+    /// splice's destinations) a row; its cumulative and used KV lengths, its block tables' live
+    /// blocks (each row's at most a row's stride) and a drafter's ring slot and lane params a
+    /// sequence; and every input of the set written once, at 16-aligned room, and its stale tail
+    /// padded once — a block table's, each of its rows.
+    pub fn onto_staging(
+        &self,
+        tables: InputTables,
+        drafter: bool,
+        plays: OntoPlays,
+    ) -> StagingBound {
+        let PlayTotals { plays, rows, seqs } = plays.totals(tables);
+        if plays == 0 {
+            return StagingBound::default();
+        }
+        let groups = tables.groups as u64;
+        let draft = u64::from(drafter);
+        // Every write's 16-aligned room and its op, every pad's word and its op: each input of
+        // the set, its slot mappings, its block tables' rows, a drafter's two, once each.
+        let op = size_of::<crate::select_rows::SelectOp>() as u64;
+        let singles = self.bytes_of(tables).singles().len() as u64;
+        let inputs = singles + groups + groups * tables.rows + 2 * draft;
+        // Its counts' words and `cu_seqlens_q`'s leading zero, and the flush's room.
+        let play = inputs * 2 * (16 + op) + 3 * 4 + 16;
+        let row = 4 * (3 + groups) + self.mrope_cos_sin + 4.max(self.mm_dst_rows);
+        let lane = crate::dflash2::LANE_PARAM_WORDS as u64 * 4;
+        let seq = 4 * 2 + groups * tables.stride * 4 + draft * (4 + lane);
+        let bytes = plays * play + rows * row + seqs * seq;
+        StagingBound(usize::try_from(bytes).expect("an onto region's bytes fit usize"))
+    }
+}
+
+/// How the forwards one [`super::Onto`] plays onto another's command buffer — a step's — come,
+/// a fact of how its pool's owner drafts, fixed at load: what bounds how many there are and the
+/// rows and sequences they bring in all ([`InputSetLayout::onto_staging`]). Each is reckoned over
+/// the pool's step input tables ([`InputTables`]): its widest forward's rows (`max_m`, its
+/// target's prefill cap) and a step's most sequences (`rows`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OntoPlays {
+    /// Its forwards are never played onto another's: it commits its own.
+    #[default]
+    None,
+    /// A multi-token-prediction head's passes over a step: pass 1 over the step's rows no draft
+    /// reads, then over those a draft can read — each at most the step's — then one pass a
+    /// further draft, a row a drafting sequence; `drafts` its most.
+    Chained { drafts: usize },
+    /// A block drafter's passes over a step: the rebuild of each restored sequence's rings from
+    /// its last `window` positions, cut into forwards of the widest bucket's rows; a commit of the
+    /// step's rows a snapshot the step saves of a sequence cuts them at — at most
+    /// [`GDN_SAVES`](scratchy_state_decoder_gdn::pool::GDN_SAVES) a sequence, as the GDN step
+    /// that saves them holds — and the cycle's; and its block draft, `drafts + 1` rows a lane.
+    Block { drafts: usize, window: usize },
+}
+
+/// What the forwards of one [`super::Onto`] bring in all, at most ([`OntoPlays::totals`]).
+struct PlayTotals {
+    plays: u64,
+    rows: u64,
+    seqs: u64,
+}
+
+impl OntoPlays {
+    /// Its forwards' most, over a pool of `tables`.
+    fn totals(self, tables: InputTables) -> PlayTotals {
+        let (widest, seqs) = (tables.max_m.max(1), tables.rows);
+        match self {
+            Self::None => PlayTotals {
+                plays: 0,
+                rows: 0,
+                seqs: 0,
+            },
+            Self::Chained { drafts } => {
+                let (passes, chained) = (drafts as u64 + 1, (drafts as u64).saturating_sub(1));
+                PlayTotals {
+                    plays: passes,
+                    rows: 2 * widest + chained * seqs,
+                    seqs: passes * seqs,
+                }
+            }
+            Self::Block { drafts, window } => {
+                let rebuilt = seqs * window as u64;
+                let chunks = rebuilt.div_ceil(widest);
+                let commits = 1 + scratchy_state_decoder_gdn::pool::GDN_SAVES as u64;
+                let block = seqs * (drafts as u64 + 1);
+                PlayTotals {
+                    plays: chunks + commits + 1,
+                    // The commits' rows are the step's, cut; no more than the widest forward's.
+                    rows: rebuilt + widest + block,
+                    // A sequence cut where a rebuild's forward fills is in both.
+                    seqs: seqs + chunks + commits * seqs + seqs,
+                }
+            }
+        }
     }
 }
 
@@ -936,7 +1044,7 @@ pub enum Bound<'a> {
     /// A buffer every forward shares: a cache, a state pool, a drafter's rings.
     Persistent(&'a Buffer),
     /// A step input: the buffer of each set, in set order.
-    PerSet([&'a Buffer; INPUT_SETS]),
+    PerSet(PerSet<&'a Buffer>),
 }
 
 impl RuntimeBindings {
@@ -970,7 +1078,7 @@ impl RuntimeBindings {
 
     /// The buffer each set holds of a step input, `input` picking it from a set.
     fn per_set(&self, input: impl Fn(&InputSet) -> &Input) -> Bound<'_> {
-        Bound::PerSet(std::array::from_fn(|i| input(&self.sets.0[i]).buffer()))
+        Bound::PerSet(self.sets.map(|set| input(set).buffer()))
     }
 
     /// Resolve a [`RuntimeBindingKind`] to what the worker bakes into the dispatch: a buffer
@@ -981,26 +1089,21 @@ impl RuntimeBindings {
         use Bound::Persistent;
         // A drafter's cycle input, `input` picking it from a set's.
         let draft_input = |input: fn(&DraftInputBuffers) -> &Input| {
-            let inputs = &self.drafter().inputs;
-            Bound::PerSet(std::array::from_fn(|i| input(&inputs[i]).buffer()))
+            Bound::PerSet(self.drafter().inputs.map(|set| input(set).buffer()))
         };
         match kind {
             RuntimeBindingKind::InputIds => self.per_set(|s| &s.input_ids),
             RuntimeBindingKind::Positions => self.per_set(|s| &s.positions),
             RuntimeBindingKind::SlotMapping { layer } => {
                 let group = self.group_of(layer);
-                Bound::PerSet(std::array::from_fn(|i| {
-                    self.sets.0[i].slot_mappings[group].buffer()
-                }))
+                Bound::PerSet(self.sets.map(|set| set.slot_mappings[group].buffer()))
             }
             RuntimeBindingKind::CuSeqlensQ => self.per_set(|s| &s.cu_seqlens_q),
             RuntimeBindingKind::SeqUsedK => self.per_set(|s| &s.seq_used_k),
             RuntimeBindingKind::SpanIds => self.per_set(|s| &s.span_ids),
             RuntimeBindingKind::BlockTable { layer } => {
                 let group = self.group_of(layer);
-                Bound::PerSet(std::array::from_fn(|i| {
-                    self.sets.0[i].block_tables[group].buffer()
-                }))
+                Bound::PerSet(self.sets.map(|set| set.block_tables[group].buffer()))
             }
             RuntimeBindingKind::KvCacheK { layer } => {
                 Persistent(&self.kv_cache_k[layer.get() as usize])
@@ -1074,14 +1177,15 @@ impl RuntimeBindings {
 
 #[cfg(test)]
 impl RuntimeBindings {
-    /// A worker's bindings of `num_layers` placeholder KV layers and no state, each step input
-    /// `bytes` long (its counts 4), every buffer made by `alloc`.
+    /// A `role` worker's bindings of `num_layers` placeholder KV layers and no state, each step
+    /// input `bytes` long (its counts 4), every buffer made by `alloc`.
     pub(super) fn placeholder(
         mut alloc: impl FnMut(u64) -> Buffer,
         num_layers: usize,
         bytes: u64,
+        role: SetRole,
     ) -> Self {
-        let sets = InputSets::new(|| {
+        let sets = InputSets::new(role, |_| {
             let slot_mappings = vec![Input::new(alloc(bytes))];
             let block_tables = vec![BlockTable::new(alloc(bytes), bytes as usize / 4)];
             let mut input = |n: u64| Input::new(alloc(n));

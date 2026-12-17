@@ -68,7 +68,7 @@ pub struct Mtl4Step {
 /// set ([`super::runtime::InputSets`]), each binding that set's buffer.
 pub enum Tables {
     One(Retained<ProtocolObject<dyn MTL4ArgumentTable>>),
-    PerSet([Retained<ProtocolObject<dyn MTL4ArgumentTable>>; super::runtime::INPUT_SETS]),
+    PerSet(super::runtime::PerSet<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>),
 }
 
 impl Tables {
@@ -76,7 +76,7 @@ impl Tables {
     pub fn get(&self, set: super::SetIx) -> &ProtocolObject<dyn MTL4ArgumentTable> {
         match self {
             Self::One(table) => table,
-            Self::PerSet(tables) => &tables[set.get()],
+            Self::PerSet(tables) => tables.get(set),
         }
     }
 }
@@ -449,7 +449,7 @@ pub fn bake_mtl4_steps(steps: &[BucketStep], device: &Device) -> Option<Vec<Mtl4
                         for (bind, off, idx) in cmd_bindings {
                             let buf = match bind {
                                 Bind::One(buf) => buf,
-                                Bind::PerSet(bufs) => &bufs[set],
+                                Bind::PerSet(bufs) => &bufs.as_slice()[set],
                             };
                             // GPU virtual address + caller-supplied byte
                             // offset, bound directly into the argument
@@ -461,17 +461,14 @@ pub fn bake_mtl4_steps(steps: &[BucketStep], device: &Device) -> Option<Vec<Mtl4
                         }
                         Some(table)
                     };
-                    let per_set = (cmd_bindings.iter()).any(|(b, ..)| matches!(b, Bind::PerSet(_)));
-                    tables.push(if per_set {
-                        let sets: [_; super::runtime::INPUT_SETS] = std::array::from_fn(table);
-                        Tables::PerSet(
-                            sets.into_iter()
-                                .collect::<Option<Vec<_>>>()?
-                                .try_into()
-                                .ok()?,
-                        )
-                    } else {
-                        Tables::One(table(0)?)
+                    // The role of the sets the dispatch's step inputs are in: its worker's.
+                    let role = (cmd_bindings.iter()).find_map(|(b, ..)| match b {
+                        Bind::PerSet(bufs) => Some(bufs.role()),
+                        Bind::One(_) => None,
+                    });
+                    tables.push(match role {
+                        Some(role) => Tables::PerSet(super::runtime::PerSet::try_new(role, table)?),
+                        None => Tables::One(table(0)?),
                     });
                 }
                 out.push(Mtl4Step {
