@@ -139,8 +139,8 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             let variant_ident = a.variant_ident.clone();
             let model_ident = &a.model_ident;
             quote! {
-                Weights::#variant_ident(w) => unsafe {
-                    #model_ident::onto_then(w, ctx, num_tokens, encoder)
+                Weights::#variant_ident(_) => unsafe {
+                    #model_ident::onto_then(onto, ctx, num_tokens, encoder)
                 },
             }
         })
@@ -152,18 +152,7 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             let variant_ident = a.variant_ident.clone();
             let model_ident = &a.model_ident;
             quote! {
-                Weights::#variant_ident(w) => #model_ident::onto_read(w, read),
-            }
-        })
-        .collect();
-
-    let onto_release_arms: Vec<proc_macro2::TokenStream> = arms
-        .iter()
-        .map(|a| {
-            let variant_ident = a.variant_ident.clone();
-            let model_ident = &a.model_ident;
-            quote! {
-                Weights::#variant_ident(w) => #model_ident::onto_release(w),
+                Weights::#variant_ident(_) => #model_ident::onto_read(onto),
             }
         })
         .collect();
@@ -322,15 +311,15 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         /// # Safety
         /// Same as [`forward`].
         #[cfg(scratchy_target = "metal")]
-        pub unsafe fn forward_onto(
-            w: &Weights,
+        pub unsafe fn forward_onto<'w>(
+            w: &'w Weights,
             ctx: &crate::__gpu::ForwardCtx,
             device: &mut crate::__gpu::GpuDevice,
             num_tokens: u64,
             encoder: &::scratchy_target_metal::model::ProtocolObject<
                 dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
             >,
-        ) -> ::core::result::Result<(), ::std::string::String> {
+        ) -> ::core::result::Result<::scratchy_target_metal::interpreter::metal::Onto<'w>, ::std::string::String> {
             match w {
                 #(#forward_onto_arms)*
             }
@@ -462,15 +451,15 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 }
             }
 
-            unsafe fn metal_forward_onto(
-                &self,
+            unsafe fn metal_forward_onto<'w>(
+                &'w self,
                 ctx: crate::__gpu::ForwardCtxHandle<'_>,
                 device: crate::__gpu::ForwardDeviceHandle<'_>,
                 num_tokens: u64,
                 encoder: &::scratchy_target_metal::model::ProtocolObject<
                     dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
                 >,
-            ) -> ::core::result::Result<(), ::std::string::String> {
+            ) -> ::core::result::Result<::scratchy_target_metal::interpreter::metal::Onto<'w>, ::std::string::String> {
                 let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
                 let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
                 unsafe { forward_onto(self, ctx, device, num_tokens, encoder) }
@@ -478,6 +467,7 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
 
             unsafe fn metal_onto_then(
                 &self,
+                onto: &mut ::scratchy_target_metal::interpreter::metal::Onto<'_>,
                 ctx: crate::__gpu::ForwardCtxHandle<'_>,
                 num_tokens: u64,
                 encoder: &::scratchy_target_metal::model::ProtocolObject<
@@ -490,18 +480,12 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 }
             }
 
-            fn metal_onto_read(
+            fn metal_onto_read<'o>(
                 &self,
-                read: &mut dyn FnMut(::scratchy_target_metal::model::OntoOutputs<'_>),
-            ) {
+                onto: &'o ::scratchy_target_metal::interpreter::metal::Onto<'_>,
+            ) -> ::scratchy_target_metal::model::OntoOutputs<'o> {
                 match self {
                     #(#onto_read_arms)*
-                }
-            }
-
-            fn metal_onto_release(&self) {
-                match self {
-                    #(#onto_release_arms)*
                 }
             }
 

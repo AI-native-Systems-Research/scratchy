@@ -30,7 +30,7 @@ use crate::specialized_pipeline_cache::SpecializedPipelineCache;
 use super::bucket::{BakedBuckets, Buckets, bucket};
 use super::forward::{
     CommitRecord, Deferral, Delivered, DeviceInputInto, ForwardError, ForwardInputs, ForwardReads,
-    InFlight, StepTokens, TokenInputs,
+    InFlight, TokenStride,
 };
 use super::lowered::PlayedTape;
 use super::pipelines::SpecializedPipelines;
@@ -428,9 +428,6 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     /// (the metal backend is MTL4-only; MTL3 was removed).
     mtl4: Mutex<Option<Mtl4Pool>>,
     inner: Mutex<PoolInner<W>>,
-    /// The worker the pool's one forward onto another's command buffer runs on
-    /// ([`Self::forward_onto`]), out of the pool until [`Self::onto_release`].
-    onto: Mutex<Option<Onto<W>>>,
     cv: Condvar,
     /// What the first worker shares with the pool's guest ([`Self::hosted`]).
     hosting: Arc<HostArena>,
@@ -915,7 +912,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
                 available: Vec::with_capacity(max_workers),
                 total_created: 0,
             }),
-            onto: Mutex::new(None),
             cv: Condvar::new(),
             hosting: Arc::default(),
             role: share.role(),
@@ -1061,24 +1057,24 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     ///
     /// Spawn failures release the reserved slot and are propagated.
     pub fn checkout(&self) -> Result<WorkerGuard<'_, W>, WorkerError> {
+        self.take_worker().map(|pooled| WorkerGuard {
+            pool: self,
+            inner: Some(pooled),
+        })
+    }
+
+    /// [`Self::checkout`]'s worker, out of the pool until it is checked in.
+    fn take_worker(&self) -> Result<Spawned<W>, WorkerError> {
         let mut inner = self.inner.lock().unwrap();
         loop {
             if let Some(pooled) = inner.available.pop() {
-                return Ok(WorkerGuard {
-                    pool: self,
-                    inner: Some(pooled),
-                });
+                return Ok(pooled);
             }
             if inner.total_created < self.max_workers {
                 inner.total_created += 1;
                 drop(inner);
                 match self.spawn_worker(&ArenaShare::Own, &ArenaRanks::NONE) {
-                    Ok(pooled) => {
-                        return Ok(WorkerGuard {
-                            pool: self,
-                            inner: Some(pooled),
-                        });
-                    }
+                    Ok(pooled) => return Ok(pooled),
                     Err(e) => {
                         let mut inner = self.inner.lock().unwrap();
                         inner.total_created -= 1;
@@ -1129,11 +1125,11 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         }
     }
 
-    /// `step` cut to its shape at the KV cap rung this pool's tapes read its block tables at
-    /// ([`TokenInputs::new`]): the one way a forward's token inputs are made, so their tables'
-    /// stride is always the one the forward that writes them reads.
-    pub fn tokens<'a>(&self, step: StepTokens<'a>) -> TokenInputs<'a> {
-        TokenInputs::new(step, self.block_table_stride)
+    /// The KV cap rung this pool's tapes read its block tables at, which cuts a step's token
+    /// inputs to their shape ([`TokenStride::tokens`]): their tables' stride is always the one the
+    /// forward that writes them reads.
+    pub fn stride(&self) -> TokenStride {
+        TokenStride(self.block_table_stride)
     }
 
     /// The bucket a request of `inputs` runs ([`bucket`]: the door), whose logits its bucket's
@@ -1668,78 +1664,102 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
 
     /// Encode one forward onto `enc` — another pool's command buffer, after what is already on it:
     /// typically that pool's forward, whose outputs [`ForwardInputs::device_inputs`] read — with its
-    /// input writes at its head; [`Self::onto_then`] encodes more on the same worker. The pool
-    /// holds the worker out of its others until [`Self::onto_release`], which must wait until that
-    /// command buffer is done: the command buffer reads and writes the worker's buffers. One such
-    /// forward at a time: a second before the first's release is a broken invariant (a panic).
+    /// input writes at its head; [`Onto::then`] encodes more on the same worker. The worker stays
+    /// out of the pool until the returned [`Onto`] drops, which must wait until that command buffer
+    /// is done: the command buffer reads and writes the worker's buffers.
     pub fn forward_onto(
         &self,
         inputs: &ForwardInputs<'_>,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    ) -> Result<(), ForwardError>
+    ) -> Result<Onto<'_>, ForwardError>
     where
         W: BakedBuckets,
     {
         let bucket = self.bucket_for(inputs)?;
         self.attach_residency();
-        let mut guard = self.checkout()?;
-        let slot = guard.next_staging;
-        guard.next_staging ^= 1;
-        guard.staging[slot].retired.clear();
-        let pooled = guard.inner.take().expect("a checkout holds its worker");
-        let mut held = self.onto.lock().unwrap();
-        assert!(
-            held.is_none(),
-            "a pool's forward onto another's command buffer before its last one was released"
-        );
-        let onto = held.insert(Onto {
-            pooled,
+        let Spawned(mut pooled) = self.take_worker()?;
+        let slot = pooled.next_staging;
+        pooled.next_staging ^= 1;
+        pooled.staging[slot].retired.clear();
+        let mut onto = Onto {
+            pool: self,
+            worker: std::ptr::NonNull::from(Box::leak(pooled)).cast(),
+            stride: self.stride(),
             slot,
             row: bucket.row(),
             staged: 0,
-        });
-        onto.encode(self, bucket, inputs, enc)
+        };
+        // SAFETY: `onto` holds this pool's worker, just taken.
+        unsafe { self.encode_onto(&mut onto, bucket, inputs, enc) }?;
+        Ok(onto)
     }
 
-    /// Encode another forward on the worker [`Self::forward_onto`] took onto `enc`, after what is on
-    /// it — the forwards before it among that — with its input writes at its head.
-    pub fn onto_then(
+    /// Encode the forward of `inputs`, which runs `bucket`, onto `enc` on `onto`'s worker, after
+    /// what is on it, with its input writes at its head.
+    ///
+    /// # Safety
+    /// `onto`'s worker is one this pool's [`Self::forward_onto`] took.
+    unsafe fn encode_onto(
         &self,
+        onto: &mut Onto<'_>,
+        bucket: W::Bucket,
         inputs: &ForwardInputs<'_>,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<(), ForwardError>
     where
         W: BakedBuckets,
     {
-        let bucket = self.bucket_for(inputs)?;
-        let mut held = self.onto.lock().unwrap();
-        let onto = held
-            .as_mut()
-            .expect("a forward onto another's command buffer was begun");
-        onto.encode(self, bucket, inputs, enc)
-    }
-
-    /// `read` of what the last forward onto another's command buffer left: the worker whose arena
-    /// holds its outputs once that command buffer is done, the bucket row it ran, and the worker's
-    /// runtime bindings (a DFlash2 drafter's runtime outputs). `None` when the pool holds none.
-    pub fn onto_outputs<R>(
-        &self,
-        read: impl FnOnce(&MetalWorker<W>, &'static MetalBucketSpec, &RuntimeBindings) -> R,
-    ) -> Option<R> {
-        let held = self.onto.lock().unwrap();
-        held.as_ref()
-            .map(|onto| read(&onto.pooled.worker, onto.row, &onto.pooled.runtime))
-    }
-
-    /// The worker [`Self::forward_onto`] took goes back to the pool: the command buffer its
-    /// forwards were encoded onto is done, or at most one other command buffer the pool's forwards
-    /// were played onto still runs (the worker's next forward onto one takes the other staging
-    /// slot). Nothing when the pool holds none.
-    pub fn onto_release(&self) {
-        let onto = self.onto.lock().unwrap().take();
-        if let Some(onto) = onto {
-            self.checkin(onto.pooled);
+        use objc2_metal::{MTL4VisibilityOptions, MTLStages};
+        assert!(
+            inputs.deferred.is_none(),
+            "a forward played in another's command buffer is waited for with it"
+        );
+        // SAFETY: the caller's — `onto` holds a `PooledWorker<W>` of this pool's, out of it.
+        let pooled = unsafe { onto.worker.cast::<PooledWorker<W>>().as_mut() };
+        assert!(
+            !pooled.worker.bucket_has_avg_pool_2d(&bucket),
+            "a serialized forward runs in command buffers of its own"
+        );
+        begin_step(pooled, inputs, &self.diagnostics)?;
+        let (staging, writes) = (&mut pooled.staging[onto.slot], &pooled.writes);
+        let (at, replaced) = self.stage(&mut staging.buffer, onto.staged, &writes.staged);
+        staging.retired.extend(replaced);
+        onto.staged = at + writes.staged.len();
+        // After everything on the encoder so far: it wrote what the device inputs read, and may
+        // read this worker's runtime inputs or run in its arena (a guest's).
+        let all = MTLStages::Dispatch | MTLStages::Blit;
+        enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+            all,
+            all,
+            MTL4VisibilityOptions::Device,
+        );
+        let staging = &mut pooled.staging[onto.slot];
+        encode_input_writes(
+            enc,
+            staging.buffer.as_deref(),
+            &mut staging.select,
+            at,
+            &pooled.writes.ops,
+        );
+        (pooled.worker)
+            .run_bucket_mtl4(
+                &bucket,
+                inputs.num_seqs() as u32,
+                inputs.sampled_row_count(),
+                inputs.reads,
+                enc,
+            )
+            .map_err(ForwardError::Worker)?;
+        if self.diagnostics.trace {
+            let dispatches = pooled.worker.count_dispatches(&bucket);
+            eprintln!(
+                "[forward-onto bucket_m={} num_tokens={} mtl4 dispatches={dispatches}]",
+                bucket.row().bucket_m,
+                bucket.tokens(),
+            );
         }
+        onto.row = bucket.row();
+        Ok(())
     }
 
     /// Lazily commit the allocator's residency sets on the pool's first forward — gated with an
@@ -1934,13 +1954,23 @@ fn bytemuck_words(words: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) }
 }
 
-/// The worker [`MetalWorkerPool::forward_onto`] and [`MetalWorkerPool::onto_then`] encoded
-/// forwards onto another pool's command buffer on, held by its pool until
-/// [`MetalWorkerPool::onto_release`]. It may go back once they are encoded, before that command
-/// buffer is done, only while at most one other command buffer the pool's forwards were played
-/// onto is still running: the worker's next checkout but one takes this one's staging slot again.
-struct Onto<W: CanonicalParams> {
-    pooled: Spawned<W>,
+/// The worker [`MetalWorkerPool::forward_onto`] took to encode forwards onto another pool's
+/// command buffer ([`Self::then`]), out of its pool until this drops — which may be once they are
+/// encoded, before that command buffer is done, only while at most one other command buffer the
+/// pool's forwards were played onto is still running: the worker's next checkout but one takes this
+/// one's staging slot again.
+///
+/// Only [`MetalWorkerPool::forward_onto`] makes one, so every `Onto` holds a worker its pool
+/// took and gives back exactly once: a forward after it before it was begun, a second hand-back
+/// and a forgotten one are none a caller can write. The pool's worker type is erased behind its
+/// pool ([`OntoPool`]) — no box: the worker stays at the address its pool spawned it at.
+pub struct Onto<'p> {
+    /// The pool the worker came from, which alone reads it back as its own type.
+    pool: &'p dyn OntoPool,
+    /// The worker, a `PooledWorker<W>` of `pool`'s `W`, out of its pool.
+    worker: std::ptr::NonNull<()>,
+    /// The pool's block-table stride, which cuts the token inputs of the forwards it encodes.
+    stride: TokenStride,
     /// The worker's staging slot its forwards' input writes take.
     slot: usize,
     /// The bucket row the last forward ran.
@@ -1949,66 +1979,91 @@ struct Onto<W: CanonicalParams> {
     staged: usize,
 }
 
-impl<W: CanonicalParams + BakedBuckets> Onto<W> {
-    /// Encode the forward of `inputs`, which runs `bucket`, onto `enc`, after what is on it, with
-    /// its input writes at its head.
-    fn encode(
+impl Onto<'_> {
+    /// Encode another forward on the same worker onto `enc`, after what is on it — the forwards
+    /// before it among that — with its input writes at its head.
+    pub fn then(
         &mut self,
-        pool: &MetalWorkerPool<W>,
-        bucket: W::Bucket,
         inputs: &ForwardInputs<'_>,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<(), ForwardError> {
-        use objc2_metal::{MTL4VisibilityOptions, MTLStages};
-        assert!(
-            inputs.deferred.is_none(),
-            "a forward played in another's command buffer is waited for with it"
-        );
-        assert!(
-            !self.pooled.worker.bucket_has_avg_pool_2d(&bucket),
-            "a serialized forward runs in command buffers of its own"
-        );
-        begin_step(&mut self.pooled, inputs, &pool.diagnostics)?;
-        let pooled = &mut *self.pooled;
-        let (staging, writes) = (&mut pooled.staging[self.slot], &pooled.writes);
-        let (at, replaced) = pool.stage(&mut staging.buffer, self.staged, &writes.staged);
-        staging.retired.extend(replaced);
-        self.staged = at + writes.staged.len();
-        // After everything on the encoder so far: it wrote what the device inputs read, and may
-        // read this worker's runtime inputs or run in its arena (a guest's).
-        let all = MTLStages::Dispatch | MTLStages::Blit;
-        enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-            all,
-            all,
-            MTL4VisibilityOptions::Device,
-        );
-        let staging = &mut pooled.staging[self.slot];
-        encode_input_writes(
-            enc,
-            staging.buffer.as_deref(),
-            &mut staging.select,
-            at,
-            &pooled.writes.ops,
-        );
-        (pooled.worker)
-            .run_bucket_mtl4(
-                &bucket,
-                inputs.num_seqs() as u32,
-                inputs.sampled_row_count(),
-                inputs.reads,
-                enc,
-            )
-            .map_err(ForwardError::Worker)?;
-        if pool.diagnostics.trace {
-            let dispatches = pooled.worker.count_dispatches(&bucket);
-            eprintln!(
-                "[forward-onto bucket_m={} num_tokens={} mtl4 dispatches={dispatches}]",
-                bucket.row().bucket_m,
-                bucket.tokens(),
-            );
-        }
-        self.row = bucket.row();
-        Ok(())
+        let pool = self.pool;
+        // SAFETY: `self.worker` is the one `pool` took ([`MetalWorkerPool::forward_onto`]).
+        unsafe { pool.then(self, inputs, enc) }
+    }
+
+    /// The stride the worker's pool cuts its forwards' token inputs at
+    /// ([`MetalWorkerPool::stride`]).
+    pub fn stride(&self) -> TokenStride {
+        self.stride
+    }
+
+    /// Where the last forward's outputs are once the command buffer is done: the worker's arena,
+    /// the bucket row it ran, and the worker's runtime bindings (a DFlash2 drafter's runtime
+    /// outputs).
+    pub fn outputs(&self) -> (&[Buffer], &'static MetalBucketSpec, &RuntimeBindings) {
+        // SAFETY: `self.worker` is the one `self.pool` took, held while `self` is.
+        let (arena, runtime) = unsafe { self.pool.parts(self.worker) };
+        (arena, self.row, runtime)
+    }
+}
+
+impl Drop for Onto<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.worker` is the one `self.pool` took, given back once, here.
+        unsafe { self.pool.give_back(self.worker) }
+    }
+}
+
+/// A [`MetalWorkerPool`] as an [`Onto`] reaches it, its worker type erased: each call reads the
+/// worker back as the pool's own.
+trait OntoPool {
+    /// Encode the forward of `inputs` on `onto`'s worker ([`Onto::then`]).
+    ///
+    /// # Safety
+    /// `onto`'s worker is one this pool's [`MetalWorkerPool::forward_onto`] took.
+    unsafe fn then(
+        &self,
+        onto: &mut Onto<'_>,
+        inputs: &ForwardInputs<'_>,
+        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    ) -> Result<(), ForwardError>;
+
+    /// `worker`'s arena and runtime bindings.
+    ///
+    /// # Safety
+    /// As [`Self::then`]; the references live no longer than the worker is out of the pool.
+    unsafe fn parts(&self, worker: std::ptr::NonNull<()>) -> (&[Buffer], &RuntimeBindings);
+
+    /// `worker` goes back to the pool.
+    ///
+    /// # Safety
+    /// As [`Self::then`], once a worker.
+    unsafe fn give_back(&self, worker: std::ptr::NonNull<()>);
+}
+
+impl<W: CanonicalParams + BakedBuckets> OntoPool for MetalWorkerPool<W> {
+    unsafe fn then(
+        &self,
+        onto: &mut Onto<'_>,
+        inputs: &ForwardInputs<'_>,
+        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    ) -> Result<(), ForwardError> {
+        let bucket = self.bucket_for(inputs)?;
+        // SAFETY: the caller's.
+        unsafe { self.encode_onto(onto, bucket, inputs, enc) }
+    }
+
+    unsafe fn parts(&self, worker: std::ptr::NonNull<()>) -> (&[Buffer], &RuntimeBindings) {
+        // SAFETY: the caller's — a `PooledWorker<W>` of this pool's, out of it.
+        let pooled = unsafe { worker.cast::<PooledWorker<W>>().as_ref() };
+        (&pooled.worker.arena, &pooled.runtime)
+    }
+
+    unsafe fn give_back(&self, worker: std::ptr::NonNull<()>) {
+        // SAFETY: the caller's — the box `forward_onto` leaked, reclaimed once.
+        let pooled = unsafe { Box::from_raw(worker.cast::<PooledWorker<W>>().as_ptr()) };
+        self.checkin(Spawned(pooled));
     }
 }
 
@@ -2571,7 +2626,7 @@ mod tests {
     use crate::interpreter::metal::lowered::{
         Binding, DispatchShape, KernelId, LoweredCommand, LoweredMetalTape, WeightTensor,
     };
-    use crate::interpreter::metal::{ForwardRows, KvSlots, Positions, StepTokens, TokenInputs};
+    use crate::interpreter::metal::{ForwardRows, KvSlots, Positions, StepTokens};
     use crate::tape::ids::{LayerId, SourceIx};
     use scratchy_layers::RmsNorm;
     use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
@@ -2587,7 +2642,7 @@ mod tests {
 
     /// A test step's rows: `step` cut to its shape at a test pool's stride.
     fn step_rows(step: StepTokens<'_>) -> ForwardRows<'_> {
-        ForwardRows::Tokens(TokenInputs::new(step, MaxBlocksPerSeq(128)))
+        ForwardRows::Tokens(TokenStride(MaxBlocksPerSeq(128)).tokens(step))
     }
 
     /// `ids`' tokens at `positions` as one sequence, its keys its own: writing no KV, reading no
@@ -3342,7 +3397,7 @@ mod tests {
         let stride = MaxBlocksPerSeq((table.len() / used.len()) as u32);
         ForwardInputs {
             span_ids: None,
-            rows: ForwardRows::Tokens(TokenInputs::new(step, stride)),
+            rows: ForwardRows::Tokens(TokenStride(stride).tokens(step)),
             sampled_rows: &EVERY_ROW[..2],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3883,10 +3938,10 @@ mod tests {
         };
         let ((), committed) = pool
             .commit(None, |enc| {
-                pool.forward_onto(&inputs(&[1, 2], &[100, 101], &first), enc)?;
-                pool.onto_outputs(|_, _, runtime| record(enc, runtime, 0));
-                pool.onto_then(&inputs(&[3], &[200], &second), enc)?;
-                pool.onto_outputs(|_, _, runtime| record(enc, runtime, 48));
+                let mut onto = pool.forward_onto(&inputs(&[1, 2], &[100, 101], &first), enc)?;
+                record(enc, onto.outputs().2, 0);
+                onto.then(&inputs(&[3], &[200], &second), enc)?;
+                record(enc, onto.outputs().2, 48);
                 Ok(())
             })
             .expect("commits");

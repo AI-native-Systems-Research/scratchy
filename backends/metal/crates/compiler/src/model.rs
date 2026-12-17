@@ -2158,7 +2158,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         /// memory of its size.
         #[cfg(scratchy_target = "metal")]
         unsafe fn with_forward_inputs<R>(
-            pool: &::scratchy_target_metal::interpreter::metal::MetalWorkerPool<Weights>,
+            stride: ::scratchy_target_metal::interpreter::metal::TokenStride,
             ctx: &crate::__gpu::ForwardCtx,
             num_tokens: u64,
             run: impl FnOnce(&::scratchy_target_metal::interpreter::metal::ForwardInputs<'_>) -> R,
@@ -2167,7 +2167,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             // pool's block-table stride, or a tower's patch rows and their per-image bounds.
             let rows = match ctx.step {
                 ::scratchy_target_metal::interpreter::metal::StepInputs::Tokens(step) => {
-                    ::scratchy_target_metal::interpreter::metal::ForwardRows::Tokens(pool.tokens(step))
+                    ::scratchy_target_metal::interpreter::metal::ForwardRows::Tokens(stride.tokens(step))
                 }
                 ::scratchy_target_metal::interpreter::metal::StepInputs::Patches { cu_seqlens } => {
                     ::scratchy_target_metal::interpreter::metal::ForwardRows::Patches {
@@ -2333,7 +2333,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             // clone — no copy) as a `TerminalSlot`, and reads
             // `[sampled rows, vocab_size]` logits without taking
             // ownership of the worker's arena.
-            with_forward_inputs(pool, ctx, num_tokens, |inputs| {
+            with_forward_inputs(pool.stride(), ctx, num_tokens, |inputs| {
                 let n = inputs.num_tokens() as usize;
                 let rows = #terminal_rows;
                 // Adapter: pool's tail receives `(encoder, worker, runtime, bucket)`
@@ -2426,80 +2426,64 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
 
         /// One forward encoded onto `encoder` — another model's command buffer, after that model's
         /// forward, whose outputs `ctx.device_inputs` read — with its input writes at its head
-        /// (`MetalWorkerPool::forward_onto`). The pool holds its worker until `onto_release`, once
-        /// that command buffer is done.
+        /// (`MetalWorkerPool::forward_onto`). The returned `Onto` holds its worker out of the pool
+        /// until it drops, once that command buffer is done.
         ///
         /// # Safety
         /// Same as [`forward`].
         #[cfg(scratchy_target = "metal")]
-        pub unsafe fn forward_onto(
-            wm: &Weights,
+        pub unsafe fn forward_onto<'w>(
+            wm: &'w Weights,
             ctx: &crate::__gpu::ForwardCtx,
             device: &mut crate::__gpu::GpuDevice,
             num_tokens: u64,
             encoder: &::scratchy_target_metal::model::ProtocolObject<
                 dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
             >,
-        ) -> ::core::result::Result<(), ::std::string::String> {
+        ) -> ::core::result::Result<::scratchy_target_metal::interpreter::metal::Onto<'w>, ::std::string::String> {
             let pool = resident_metal_pool(wm, ctx, device);
-            with_forward_inputs(pool, ctx, num_tokens, |inputs| pool.forward_onto(inputs, encoder))
+            with_forward_inputs(pool.stride(), ctx, num_tokens, |inputs| pool.forward_onto(inputs, encoder))
                 .map_err(|e| format!("MetalWorkerPool::forward_onto: {e}"))
         }
 
-        /// Another forward on the worker [`forward_onto`] took, onto `encoder`, after what is on it
-        /// (`MetalWorkerPool::onto_then`).
+        /// Another forward on the worker `onto` holds, onto `encoder`, after what is on it
+        /// (`Onto::then`).
         ///
         /// # Safety
         /// Same as [`forward`].
         #[cfg(scratchy_target = "metal")]
         pub unsafe fn onto_then(
-            wm: &Weights,
+            onto: &mut ::scratchy_target_metal::interpreter::metal::Onto<'_>,
             ctx: &crate::__gpu::ForwardCtx,
             num_tokens: u64,
             encoder: &::scratchy_target_metal::model::ProtocolObject<
                 dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
             >,
         ) -> ::core::result::Result<(), ::std::string::String> {
-            let pool = (wm.metal_pool.get())
-                .expect("a forward onto another's command buffer was begun, building the pool");
-            with_forward_inputs(pool, ctx, num_tokens, |inputs| pool.onto_then(inputs, encoder))
-                .map_err(|e| format!("MetalWorkerPool::onto_then: {e}"))
+            with_forward_inputs(onto.stride(), ctx, num_tokens, |inputs| onto.then(inputs, encoder))
+                .map_err(|e| format!("Onto::then: {e}"))
         }
 
-        /// `read` of what the last forward onto another's command buffer left
-        /// (`MetalWorkerPool::onto_outputs`); not called where the pool holds none.
+        /// What the last forward on the worker `onto` holds left (`Onto::outputs`).
         #[cfg(scratchy_target = "metal")]
-        pub fn onto_read(
-            wm: &Weights,
-            read: &mut dyn FnMut(::scratchy_target_metal::model::OntoOutputs<'_>),
-        ) {
-            let ::core::option::Option::Some(pool) = wm.metal_pool.get() else {
-                return;
-            };
-            pool.onto_outputs(|worker, row, runtime| {
-                use ::scratchy_target_metal::dflash2::DraftOutput as O;
-                read(::scratchy_target_metal::model::OntoOutputs {
-                    hidden: &worker.arena[row.backbone_slot as usize],
-                    logits: &worker.arena[row.terminal_slot as usize],
-                    vocab: METAL_VOCAB_SIZE as u32,
-                    draft_selection: runtime.draft.as_ref().map(|d| {
-                        ::scratchy_target_metal::model::DraftSelection {
-                            tokens: d.output(O::Tokens),
-                            candidates: d.output(O::Candidates),
-                            q_probs: d.output(O::QProbs),
-                            confidence: d.output(O::Confidence),
-                            verify_rows: d.output(O::VerifyRows),
-                        }
-                    }),
-                })
-            });
-        }
-
-        /// The worker [`forward_onto`] took goes back to its pool (`MetalWorkerPool::onto_release`).
-        #[cfg(scratchy_target = "metal")]
-        pub fn onto_release(wm: &Weights) {
-            if let ::core::option::Option::Some(pool) = wm.metal_pool.get() {
-                pool.onto_release();
+        pub fn onto_read<'o>(
+            onto: &'o ::scratchy_target_metal::interpreter::metal::Onto<'_>,
+        ) -> ::scratchy_target_metal::model::OntoOutputs<'o> {
+            use ::scratchy_target_metal::dflash2::DraftOutput as O;
+            let (arena, row, runtime) = onto.outputs();
+            ::scratchy_target_metal::model::OntoOutputs {
+                hidden: &arena[row.backbone_slot as usize],
+                logits: &arena[row.terminal_slot as usize],
+                vocab: METAL_VOCAB_SIZE as u32,
+                draft_selection: runtime.draft.as_ref().map(|d| {
+                    ::scratchy_target_metal::model::DraftSelection {
+                        tokens: d.output(O::Tokens),
+                        candidates: d.output(O::Candidates),
+                        q_probs: d.output(O::QProbs),
+                        confidence: d.output(O::Confidence),
+                        verify_rows: d.output(O::VerifyRows),
+                    }
+                }),
             }
         }
 
@@ -2526,7 +2510,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             body: ::scratchy_target_metal::model::MetalChainBody<'_>,
         ) -> ::core::result::Result<(), ::std::string::String> {
             let pool = resident_metal_pool(wm, ctx, device);
-            with_forward_inputs(pool, ctx, num_tokens, |inputs| {
+            with_forward_inputs(pool.stride(), ctx, num_tokens, |inputs| {
                 // The bucket of iter 0's tokens, at the door. The chain's shape is constant across
                 // iters, so every iter plays it, at its tokens.
                 let bucket = pool

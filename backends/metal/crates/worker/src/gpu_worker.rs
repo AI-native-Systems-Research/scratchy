@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use scratchy_core_common::{RequestId, SamplingParams};
 use scratchy_target_metal::interpreter::metal::{GuestArena, TerminalReads};
+use scratchy_target_metal::model::OntoForward;
 // Read only by the metal embeddings path below (it walks a
 // StorageModeShared arena slot via `buf.contents()`), so the import follows
 // that gate rather than being carried on every backend.
@@ -120,18 +121,15 @@ pub struct MetalWorker {
     /// per-step `recurrent_state_indices` / `recurrent_is_fresh` the forward reads.
     gdn_slot_allocator: Option<GdnSlotAllocator>,
     /// Per-step GDN scratch: each batched sequence's state record (`GdnSeqSlots::words`) and step
-    /// code, refilled in `execute_model` in cu_seqlens order and read by the metal
-    /// `forward_argmax_blocking` to populate `ForwardCtx::{recurrent_state_indices,
+    /// code, refilled in `execute_model` in cu_seqlens order ([`GdnRecords::refill`]) and taken
+    /// by the target forward ([`GdnRecords::take`]) to populate `ForwardCtx::{recurrent_state_indices,
     /// recurrent_is_fresh}`. Its room, the most sequences a step brings, is taken once the cache
     /// is (`initialize_cache`).
-    gdn_records: GdnStepRecords,
+    gdn_records: GdnRecords,
     /// The step's rows as `gdn_step` reads them, and the snapshot slots it saves (at most two a
     /// sequence), with the same room.
     gdn_rows: Bounded<GdnRow>,
     gdn_saved: Bounded<(usize, u64)>,
-    /// `gdn_records` hold this step's, not yet read by its forward. False between steps / for
-    /// non-hybrid arches.
-    gdn_pending: bool,
     /// The rows an MTP head's or block drafter's forward samples where its request names none
     /// (each sequence's last), refilled a forward at a time. Its room, the step's, is taken once
     /// the cache is (`initialize_cache`).
@@ -245,7 +243,7 @@ pub struct MetalWorker {
     /// upcoming TARGET forward: `(mm_embeds [n_img_tokens, hidden],
     /// embed_patches)`. Consumed (`.take()`) in `forward_argmax_blocking`
     /// into `ForwardCtx::{mm_embeds, embed_patches}` to drive the
-    /// `Instruction::Embed` splice. Mirrors the `gdn_pending` hand-off.
+    /// `Instruction::Embed` splice. Mirrors the `gdn_records` hand-off ([`GdnRecords::take`]).
     mm_pending: Option<(OwnedTensor, Vec<scratchy_target_metal::EmbedPatch>)>,
     /// The draft for speculative decoding, fixed when it loads: its weights and how it drafts — a
     /// head of the target or a model of its own, on the device it runs on ([`DraftState`]).
@@ -609,6 +607,63 @@ impl StepSlotMapping {
     /// Each token's slot, in order.
     fn slots(&self) -> &[u32] {
         &self.slots
+    }
+}
+
+/// A hybrid arch's GDN step records ([`GdnStepRecords`]) as one value: this step's, not yet read
+/// by its target forward (`Pending`), or no step's (`Idle`) — between steps, after the forward
+/// took them, or for a non-hybrid arch. Their room is kept in either; a reader reaches them only
+/// through `Pending`.
+enum GdnRecords {
+    Idle(GdnStepRecords),
+    Pending(GdnStepRecords),
+}
+
+impl GdnRecords {
+    /// None pending, with room for a step of at most `seqs` sequences.
+    fn with_room(seqs: Bound) -> Self {
+        Self::Idle(GdnStepRecords::with_room(seqs))
+    }
+
+    /// The records, moved into the state `to` makes of them: only their headers move (a store of
+    /// no room, which allocates nothing, stands in during the move).
+    fn moved_to(&mut self, to: fn(GdnStepRecords) -> Self) -> &mut GdnStepRecords {
+        let stand_in = Self::Idle(GdnStepRecords::with_room(Bound::new(0)));
+        let (Self::Idle(records) | Self::Pending(records)) = std::mem::replace(self, stand_in);
+        *self = to(records);
+        let (Self::Idle(records) | Self::Pending(records)) = self;
+        records
+    }
+
+    /// None pending: the step before's, had its forward not taken them, are no step's.
+    fn settle(&mut self) {
+        self.moved_to(Self::Idle);
+    }
+
+    /// This step's records, refilled by `fill`: pending for its forward once `fill` succeeds.
+    fn refill<E>(
+        &mut self,
+        fill: impl FnOnce(&mut GdnStepRecords) -> Result<(), E>,
+    ) -> Result<(), E> {
+        fill(self.moved_to(Self::Idle))?;
+        self.moved_to(Self::Pending);
+        Ok(())
+    }
+
+    /// This step's records, before its forward takes them.
+    fn pending(&self) -> Option<&GdnStepRecords> {
+        match self {
+            Self::Pending(records) => Some(records),
+            Self::Idle(_) => None,
+        }
+    }
+
+    /// This step's records, taken by its target forward: no later reader reads them as pending.
+    fn take(&mut self) -> Option<&GdnStepRecords> {
+        match self {
+            Self::Pending(_) => Some(self.moved_to(Self::Idle)),
+            Self::Idle(_) => None,
+        }
     }
 }
 
@@ -990,10 +1045,9 @@ impl MetalWorker {
             kv_cache: None,
             gdn_state: None,
             gdn_slot_allocator: None,
-            gdn_records: GdnStepRecords::with_room(Bound::new(0)),
+            gdn_records: GdnRecords::with_room(Bound::new(0)),
             gdn_rows: Bounded::new(Bound::new(0)),
             gdn_saved: Bounded::new(Bound::new(0)),
-            gdn_pending: false,
             kv_backing: scratchy_core_common::KvBacking::OnFirstUse,
             step_scratch: None,
             head_sampled: ::scratchy_serving_engine::spec_decode::SampledRows::with_room(
@@ -2532,9 +2586,9 @@ impl MetalWorker {
                 first * 4,
             ),
         });
-        if self.gdn_pending {
+        if let Some(records) = self.gdn_records.pending() {
             // The step starts from the checkpoint after row `a` of the step before it.
-            let code = self.gdn_records.codes()[0] & !0xff;
+            let code = records.codes()[0] & !0xff;
             let starts = variants(&|d| vec![code | (2 + k as u32 - d)]);
             out.push(table(starts, 1, 1, SelectInto::Input(Into::GdnSteps), 0));
         }
@@ -2824,8 +2878,11 @@ impl MetalWorker {
             rows.push(row);
         }
         let alloc = (self.gdn_slot_allocator.as_mut()).expect("a recurrent model's allocator");
-        (alloc.step_into(self.gdn_rows.iter().copied(), &mut self.gdn_records))
-            .map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
+        let rows = self.gdn_rows.iter().copied();
+        (self
+            .gdn_records
+            .refill(|records| alloc.step_into(rows, records)))
+        .map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
         for &(s, key) in self.gdn_saved.iter() {
             self.gdn_snapshot_keys[s] = Some(key);
         }
@@ -3764,7 +3821,7 @@ impl MetalWorker {
         // Whose forward it is decides, in one match, its argmax kernels and what follows it — and
         // what only the target's forward reads: the GDN recurrent state of a hybrid arch (the
         // pool's per-linear-layer conv/ssm buffers, and the per-sequence slot ids / fresh flags
-        // `execute_model` parked in `self.gdn_pending`), the vision-encoder output `execute_model`
+        // `execute_model` left pending in `self.gdn_records`), the vision-encoder output `execute_model`
         // staged (driving the baked `Instruction::Embed` splice; taken so it fires once, on the
         // target prefill) and a step `execute_model` defers (the target forward is committed
         // without waiting for it). The draft is a separate, text-only, non-GDN model, never
@@ -3774,8 +3831,7 @@ impl MetalWorker {
             match forward {
                 Forward::Target(then) => {
                     let gdn_state_ref = self.gdn_state.as_ref();
-                    let pending = std::mem::take(&mut self.gdn_pending);
-                    let gdn_pending = gdn_state_ref.and(pending.then_some(&self.gdn_records));
+                    let gdn_pending = gdn_state_ref.and(self.gdn_records.take());
                     (
                         &mut self.argmax_kernels,
                         match then {
@@ -4021,6 +4077,7 @@ impl MetalWorker {
                         BackendError::Backend("DFlash2 drafter not loaded".into())
                     })?,
                     device,
+                    onto: None,
                 }))
             }
             (Some(Then::Mtp(passes)), Some((model, device))) => {
@@ -4060,12 +4117,11 @@ impl MetalWorker {
                     layout,
                     device,
                     behind,
+                    onto: None,
                 })))
             }
             _ => None,
         };
-        // The worker the passes' model's pool holds goes back on every path out of the step.
-        let _onto_release = head.as_ref().map(|h| OntoRelease(h.model()));
         let head = std::cell::RefCell::new(head);
         let argmax_out_for_closure = &argmax_out;
         let consts_for_closure = &consts_buf;
@@ -4264,7 +4320,7 @@ impl MetalWorker {
                 BackendError::Backend("a deferred forward returned uncommitted".into())
             })?;
             self.committed = Some((in_flight, argmax));
-            // The head's worker goes back now (`OntoRelease`): its staging slot outlives this step.
+            // The head's worker goes back now, as `head` drops: its staging slot outlives this step.
             self.committed_chain = match head.borrow().as_ref() {
                 Some(HeadEncoder::Mtp(h)) => {
                     (h.buffer.clone()).map(|b| (h.layout.clone(), b, h.behind))
@@ -4322,7 +4378,7 @@ impl MetalWorker {
         }
         self.sampler_logits = logits_capture.borrow_mut().take();
         // What the passes left, once the command buffer is done; then the head's worker goes back
-        // (`OntoRelease`).
+        // (its `OntoForward` drops).
         if let Some(h) = head.into_inner() {
             h.outcome_into(outcome);
         }
@@ -4771,9 +4827,9 @@ struct TargetLeft<'t> {
     hosted: &'t Arc<scratchy_target_metal::interpreter::metal::HostArena>,
 }
 
-/// Where the last forward a model's pool encoded onto another's command buffer leaves its outputs
-/// (`MetalWeights::metal_onto_read`): its final hidden states' and logits' device addresses, and
-/// the logits' row width.
+/// Where the last forward a model encoded onto another's command buffer leaves its outputs
+/// ([`OntoForward::read`]): its final hidden states' and logits' device addresses, and the logits'
+/// row width.
 #[derive(Clone, Copy)]
 struct OntoLeft {
     hidden: u64,
@@ -4782,31 +4838,15 @@ struct OntoLeft {
 }
 
 impl OntoLeft {
-    /// `model`'s, which encoded a forward onto another's command buffer — a broken invariant
-    /// (a panic) where it encoded none.
-    fn of(model: &dyn scratchy_target_metal::MetalWeights) -> Self {
+    /// What `onto`'s last forward left.
+    fn of(onto: &OntoForward<'_>) -> Self {
         use ::objc2_metal::MTLBuffer as _;
-        let mut left = None;
-        model.metal_onto_read(&mut |o| {
-            left = Some(Self {
-                hidden: o.hidden.gpuAddress(),
-                logits: o.logits.gpuAddress(),
-                vocab: o.vocab,
-            })
-        });
-        left.expect("a forward onto another's command buffer was encoded before its outputs")
-    }
-}
-
-/// The worker a model's pool holds for its forwards onto another's command buffer
-/// (`MetalWeights::metal_forward_onto`), handed back when this drops — once that command buffer is
-/// done, or, deferred, while at most one other it was played onto still runs — on every path out
-/// of the step, an error's too. Nothing to hand back where none was taken.
-struct OntoRelease<'m>(&'m dyn scratchy_target_metal::MetalWeights);
-
-impl Drop for OntoRelease<'_> {
-    fn drop(&mut self) {
-        self.0.metal_onto_release();
+        let o = onto.read();
+        Self {
+            hidden: o.hidden.gpuAddress(),
+            logits: o.logits.gpuAddress(),
+            vocab: o.vocab,
+        }
     }
 }
 
@@ -4834,6 +4874,10 @@ struct HeadPassesEncoder<'a> {
     /// The step is behind a speculative one in flight: pass 1 reads its positions, slots and used
     /// KV lengths from the chain buffer, where the device picked them.
     behind: bool,
+    /// The passes' forwards on their worker, from the first's: its pool holds the worker until this
+    /// drops — once the command buffer is done, or, deferred, while at most one other it was
+    /// played onto still runs — on every path out of the step, an error's too.
+    onto: Option<OntoForward<'a>>,
 }
 
 impl<'a> HeadPassesEncoder<'a> {
@@ -4853,14 +4897,12 @@ impl<'a> HeadPassesEncoder<'a> {
             (passes.prime.as_ref()).map(|prime| (prime, Reads::CacheWrites)),
             (passes.drafting.as_ref()).map(|d| (&d.one, Reads::Outputs)),
         ];
-        let mut begun = false;
         for (pass, reads) in runs.into_iter().flatten() {
-            self.encode_pass(enc, begun, pass, reads, left)?;
-            begun = true;
+            self.encode_pass(enc, pass, reads, left)?;
         }
-        if !begun {
+        let Some(onto) = self.onto.as_mut() else {
             return Err("MTP head passes with no row".into());
-        }
+        };
         let (Some(drafting), Some(buffer)) = (&passes.drafting, self.buffer.clone()) else {
             return Ok(());
         };
@@ -4899,14 +4941,14 @@ impl<'a> HeadPassesEncoder<'a> {
                 let ctx = head_ctx(self.kv_cache, &creq, &inputs, Reads::Outputs, rows);
                 // SAFETY: as pass 1's.
                 unsafe {
-                    self.model.metal_onto_then(
+                    onto.then(
                         scratchy_target_metal::ForwardCtxHandle::new(&ctx),
                         n as u64,
                         enc,
                     )
                 }?;
             }
-            let left = OntoLeft::of(self.model);
+            let left = OntoLeft::of(onto);
             // The pass's argmax: pass 1's over its window of rows, a later one's over its rows.
             let first = if depth == 1 { layout.window.start } else { 0 };
             let logits = left.logits + u64::from(first) * u64::from(left.vocab) * 2;
@@ -4971,13 +5013,12 @@ impl<'a> HeadPassesEncoder<'a> {
     }
 
     /// A pass-1 forward over `pass`'s rows onto `enc`, reading the target's tokens and final hidden
-    /// states where `pass` names them: the head's first (`begun` false), or after the ones before
+    /// states where `pass` names them: the head's first (no `onto` yet), or after the ones before
     /// it on their worker. A drafting pass behind a speculative step in flight reads its positions,
     /// slots and used KV lengths from the chain buffer, where the device picked them.
     fn encode_pass(
         &mut self,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        begun: bool,
         pass: &::scratchy_serving_engine::spec_decode::PassOne,
         reads: Reads,
         left: TargetLeft<'_>,
@@ -5028,23 +5069,25 @@ impl<'a> HeadPassesEncoder<'a> {
             scratchy_target_metal::ForwardCtxHandle::new(&ctx),
             req.num_tokens,
         );
-        if begun {
+        if let Some(onto) = self.onto.as_mut() {
             // SAFETY: as the first's.
-            return unsafe { self.model.metal_onto_then(ctx, n as u64, enc) };
+            return unsafe { onto.then(ctx, n as u64, enc) };
         }
         // The head's pool is built at its first forward, in the arena of the target's pool, whose
         // forward this rides.
         let device = self.device.in_arena(hosted);
         // SAFETY: every view points at the passes' vectors, alive for the call; the forward is
         // encoded onto `enc`, which the target's command buffer outlives.
-        unsafe {
-            self.model.metal_forward_onto(
+        self.onto = Some(unsafe {
+            OntoForward::begin(
+                self.model,
                 ctx,
                 scratchy_target_metal::ForwardDeviceHandle::new(device),
                 n as u64,
                 enc,
             )
-        }
+        }?);
+        Ok(())
     }
 
     /// The drafts the passes picked, `k` a drafting sequence, into `out`, once the command buffer
@@ -5297,6 +5340,8 @@ struct BlockPassesEncoder<'a> {
     /// The drafter's device ([`HeadDevice`]), lent for the step: reached for a forward in the
     /// arena of the target's pool, which its forward hands the passes.
     device: &'a mut HeadDevice,
+    /// The drafter's forwards on their worker, from the step's first ([`HeadPassesEncoder::onto`]).
+    onto: Option<OntoForward<'a>>,
 }
 
 impl<'a> BlockPassesEncoder<'a> {
@@ -5363,8 +5408,6 @@ impl<'a> BlockPassesEncoder<'a> {
             let accept = layout.accept(base, tokens.gpuAddress());
             (self.dflash2.accept).encode(enc, &accept, lanes as u32);
         }
-        // Whether a drafter forward of the step is on `enc` yet: the first builds the pool.
-        let mut begun = false;
         // 2. The rings a restore gives back: each window from its snapshot, then the rings rebuilt
         // from it (Splash `addDraftRebuild`, Runtime.cpp:1556-1564, ahead of the command's rows).
         let window = self.dflash2.window;
@@ -5414,7 +5457,7 @@ impl<'a> BlockPassesEncoder<'a> {
             unsafe {
                 Self::play(
                     (self.model, &mut *self.device),
-                    &mut begun,
+                    &mut self.onto,
                     &ctx,
                     req.num_tokens as u64,
                     enc,
@@ -5464,7 +5507,7 @@ impl<'a> BlockPassesEncoder<'a> {
                 unsafe {
                     Self::play(
                         (self.model, &mut *self.device),
-                        &mut begun,
+                        &mut self.onto,
                         &ctx,
                         req.num_tokens as u64,
                         enc,
@@ -5526,7 +5569,7 @@ impl<'a> BlockPassesEncoder<'a> {
             unsafe {
                 Self::play(
                     (self.model, &mut *self.device),
-                    &mut begun,
+                    &mut self.onto,
                     &ctx,
                     req.num_tokens as u64,
                     enc,
@@ -5534,9 +5577,9 @@ impl<'a> BlockPassesEncoder<'a> {
                 )
             }?;
         }
-        match begun {
-            true => Ok(()),
-            false => Err("a DFlash2 step that plays no drafter forward".into()),
+        match self.onto {
+            Some(_) => Ok(()),
+            None => Err("a DFlash2 step that plays no drafter forward".into()),
         }
     }
 
@@ -5547,30 +5590,30 @@ impl<'a> BlockPassesEncoder<'a> {
     /// Same as [`scratchy_target_metal::MetalWeights::metal_forward_onto`].
     unsafe fn play(
         (model, device): (&'a dyn scratchy_target_metal::MetalWeights, &mut HeadDevice),
-        begun: &mut bool,
+        onto: &mut Option<OntoForward<'a>>,
         ctx: &scratchy_target_metal::ForwardCtx<'_>,
         num_tokens: u64,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
         hosted: &Arc<scratchy_target_metal::interpreter::metal::HostArena>,
     ) -> Result<(), String> {
         let handle = scratchy_target_metal::ForwardCtxHandle::new(ctx);
-        if *begun {
+        if let Some(onto) = onto {
             // SAFETY: the caller's.
-            return unsafe { model.metal_onto_then(handle, num_tokens, enc) };
+            return unsafe { onto.then(handle, num_tokens, enc) };
         }
         // The drafter's pool is built at its first forward, in the arena of the target's pool,
         // whose forward this rides.
         let device = device.in_arena(hosted);
         // SAFETY: the caller's.
-        unsafe {
-            model.metal_forward_onto(
+        *onto = Some(unsafe {
+            OntoForward::begin(
+                model,
                 handle,
                 scratchy_target_metal::ForwardDeviceHandle::new(device),
                 num_tokens,
                 enc,
             )
-        }?;
-        *begun = true;
+        }?);
         Ok(())
     }
 
@@ -5697,14 +5740,6 @@ impl<'a> HeadEncoder<'a> {
         }
     }
 
-    /// The model the passes run, whose pool holds their worker until [`OntoRelease`] drops.
-    fn model(&self) -> &'a dyn scratchy_target_metal::MetalWeights {
-        match self {
-            Self::Mtp(h) => h.model,
-            Self::Block(b) => b.model,
-        }
-    }
-
     /// What the passes left, into `out` (cleared), once the command buffer they ran in is done:
     /// an MTP head's drafts from its chain buffer, a block drafter's from its last forward's
     /// outputs and its cycle buffer.
@@ -5713,8 +5748,9 @@ impl<'a> HeadEncoder<'a> {
         match self {
             Self::Mtp(h) => h.drafts_into(&mut out.drafts),
             Self::Block(b) => {
-                b.model
-                    .metal_onto_read(&mut |left| b.selection_into(left, out));
+                if let Some(onto) = &b.onto {
+                    b.selection_into(onto.read(), out);
+                }
                 b.verified_into(&mut out.verified);
             }
         }
@@ -7199,7 +7235,7 @@ impl Worker for MetalWorker {
         let seqs = Bound::new(self.max_num_seqs_resolved());
         let stride = (self.kv_cache.as_ref()).map_or(1, |p| p.max_blocks_per_seq.max(1));
         self.step_scratch = Some(Box::new(StepScratch::with_room(tokens, seqs, stride, 0)));
-        self.gdn_records = GdnStepRecords::with_room(seqs);
+        self.gdn_records = GdnRecords::with_room(seqs);
         self.gdn_rows = Bounded::new(seqs);
         self.gdn_saved = Bounded::new(Bound::new(2 * seqs.get()));
         // A head's or drafter's forward samples a row a sequence, and has no more sequences than
@@ -8191,10 +8227,9 @@ impl Worker for MetalWorker {
             // starts from zero instead of a finished sequence's stale data (the degeneration
             // guard); a verify step checkpoints its drafts; a prefix-cache hit's scan starts from
             // its snapshot, and a scan passing a save point stores its state there.
-            self.gdn_pending = false;
+            self.gdn_records.settle();
             if self.gdn_slot_allocator.is_some() {
                 self.gdn_step(scheduler_output, &prepared)?;
-                self.gdn_pending = true;
             }
 
             // ── 5b. Vision encoder for any MM-bearing req at its first

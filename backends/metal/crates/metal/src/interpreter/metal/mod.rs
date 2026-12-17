@@ -45,10 +45,10 @@ pub use bucket::{BakedBucket, BakedBuckets, Buckets, Door, Fits, Picked, bucket,
 pub use forward::{
     Deferral, DeviceInput, DeviceInputInto, DraftInputs, ForwardError, ForwardInputs, ForwardReads,
     ForwardRows, GpuSpan, InFlight, KvSlots, MmDstRows, MropeTable, Positions, RopeRows,
-    StepInputs, StepTokens, TokenInputs, last_gpu_span,
+    StepInputs, StepTokens, TokenInputs, TokenStride, last_gpu_span,
 };
 pub use pool::{
-    FoldBand, MetalBucketSpec, MetalRungs, MetalWorkerPool, PROMPT_SCORING_ROWS, PickedRung,
+    FoldBand, MetalBucketSpec, MetalRungs, MetalWorkerPool, Onto, PROMPT_SCORING_ROWS, PickedRung,
     PoolBuildError, PooledWorker, RuntimeFactory, WorkerGuard, device_class, host_guest, pick_rung,
 };
 pub use runtime::{DraftRuntimeBuffers, RuntimeBindings};

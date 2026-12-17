@@ -8,7 +8,7 @@
 //! newtypes; the per-arch impl recovers the concrete `&ForwardCtx` / `&mut GpuDevice` from them.
 //! Object-safe (no associated types), so `Box<dyn MetalWeights>` is a plain trait object.
 
-use crate::interpreter::metal::MetalDtype;
+use crate::interpreter::metal::{MetalDtype, Onto};
 use scratchy_forward_compiler::{
     ArchLoad, ArchRegistration, HfFingerprint, KvCodec, ScratchyWeights, TargetRegistration,
 };
@@ -193,43 +193,38 @@ pub trait MetalWeights: ScratchyWeights {
 
     /// Encode a forward onto `encoder` — another model's command buffer, after that model's forward,
     /// whose outputs the context's device inputs read — rather than into a command buffer of its
-    /// own. The model's pool holds the worker the command buffer reads and writes, its one forward
-    /// onto another's command buffer, until [`Self::metal_onto_release`], which must wait until
-    /// that command buffer is done; [`Self::metal_onto_then`] encodes more on the same worker.
-    /// One at a time: a second before the first's release is a broken invariant (a panic).
+    /// own. The returned [`Onto`] holds the worker the command buffer reads and writes out of the
+    /// model's pool until it drops, which must wait until that command buffer is done. Callers go
+    /// through [`OntoForward::begin`], which keeps the model with it.
     ///
     /// # Safety
     /// Same as [`Self::forward`].
-    unsafe fn metal_forward_onto(
-        &self,
+    unsafe fn metal_forward_onto<'w>(
+        &'w self,
         ctx: ForwardCtxHandle<'_>,
         device: ForwardDeviceHandle<'_>,
         num_tokens: u64,
         encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    ) -> Result<(), String>;
+    ) -> Result<Onto<'w>, String>;
 
-    /// Encode another forward on the worker [`Self::metal_forward_onto`] took onto `encoder`,
-    /// after what is on it; the outputs [`Self::metal_onto_read`] reads are then its. Only after
-    /// [`Self::metal_forward_onto`]: before it, a broken invariant (a panic).
+    /// Encode another forward on the worker `onto` holds — one this model's
+    /// [`Self::metal_forward_onto`] took — onto `encoder`, after what is on it; the outputs
+    /// [`Self::metal_onto_read`] reads are then its ([`OntoForward::then`]).
     ///
     /// # Safety
     /// Same as [`Self::forward`].
     unsafe fn metal_onto_then(
         &self,
+        onto: &mut Onto<'_>,
         ctx: ForwardCtxHandle<'_>,
         num_tokens: u64,
         encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<(), String>;
 
-    /// Hand `read` what the last forward onto another's command buffer leaves ([`OntoOutputs`]);
-    /// not called when the pool holds no such forward. Its buffers hold the outputs once that
-    /// command buffer is done.
-    fn metal_onto_read(&self, read: &mut dyn FnMut(OntoOutputs<'_>));
-
-    /// The worker [`Self::metal_forward_onto`] took goes back to its pool: the command buffer its
-    /// forwards were encoded onto is done, or at most one other command buffer they were played
-    /// onto still runs (the worker's next forward onto one stages in its other slot).
-    fn metal_onto_release(&self);
+    /// What the last forward `onto`'s worker ran — one this model's [`Self::metal_forward_onto`]
+    /// took — leaves ([`OntoOutputs`]; [`OntoForward::read`]). Its buffers hold the outputs once the
+    /// command buffer it was encoded onto is done.
+    fn metal_onto_read<'o>(&self, onto: &'o Onto<'_>) -> OntoOutputs<'o>;
 
     /// Phase 6 spec-decode K-step chain entry point. Opens ONE MTL4
     /// command buffer on the pool's MTL4 queue and invokes `body`
@@ -370,9 +365,56 @@ pub struct FollowupOutputs<'a> {
     pub vocab: u32,
 }
 
-/// What the last forward [`MetalWeights::metal_forward_onto`] and
-/// [`MetalWeights::metal_onto_then`] encoded onto another model's command buffer leaves, in its
-/// worker's buffers: read once that command buffer is done.
+/// The forwards a model encoded onto another model's command buffer on one worker, with the model
+/// that encoded them: [`Self::begin`] encodes the first, [`Self::then`] each after it, and
+/// [`Self::read`] what the last left. The worker goes back to its model's pool when this drops
+/// ([`Onto`]): only a begun forward has one to give back, and it gives it back once.
+pub struct OntoForward<'w> {
+    model: &'w dyn MetalWeights,
+    onto: Onto<'w>,
+}
+
+impl<'w> OntoForward<'w> {
+    /// Encode `model`'s forward onto `encoder`, after what is on it
+    /// ([`MetalWeights::metal_forward_onto`]).
+    ///
+    /// # Safety
+    /// Same as [`MetalWeights::forward`].
+    pub unsafe fn begin(
+        model: &'w dyn MetalWeights,
+        ctx: ForwardCtxHandle<'_>,
+        device: ForwardDeviceHandle<'_>,
+        num_tokens: u64,
+        encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    ) -> Result<Self, String> {
+        // SAFETY: the caller's.
+        let onto = unsafe { model.metal_forward_onto(ctx, device, num_tokens, encoder) }?;
+        Ok(Self { model, onto })
+    }
+
+    /// Encode another of the model's forwards on the same worker onto `encoder`, after what is on
+    /// it ([`MetalWeights::metal_onto_then`]).
+    ///
+    /// # Safety
+    /// Same as [`MetalWeights::forward`].
+    pub unsafe fn then(
+        &mut self,
+        ctx: ForwardCtxHandle<'_>,
+        num_tokens: u64,
+        encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    ) -> Result<(), String> {
+        // SAFETY: the caller's.
+        unsafe { (self.model).metal_onto_then(&mut self.onto, ctx, num_tokens, encoder) }
+    }
+
+    /// What the last forward left ([`MetalWeights::metal_onto_read`]).
+    pub fn read(&self) -> OntoOutputs<'_> {
+        self.model.metal_onto_read(&self.onto)
+    }
+}
+
+/// What the last forward an [`OntoForward`] encoded onto another model's command buffer leaves, in
+/// its worker's buffers: read once that command buffer is done.
 #[derive(Clone, Copy)]
 pub struct OntoOutputs<'a> {
     /// The final (post-norm) hidden states, `[num_tokens, hidden]` (the bucket's backbone slot).

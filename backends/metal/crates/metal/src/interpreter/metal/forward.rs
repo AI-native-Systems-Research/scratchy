@@ -98,7 +98,7 @@ pub struct KvSlots<'a> {
 }
 
 /// A paged decoder step's inputs, whole as its request holds them: what the pool that runs it
-/// cuts to the step's shape ([`super::MetalWorkerPool::tokens`]).
+/// cuts to the step's shape ([`TokenStride::tokens`]).
 #[derive(Clone, Copy)]
 pub struct StepTokens<'a> {
     /// The step's tokens.
@@ -118,8 +118,7 @@ pub struct StepTokens<'a> {
 /// the forward writes into its runtime input buffers (no device buffer carries one). [`Self::new`]
 /// is the one place they are cut to the step's shape — its tokens from the step's count, its
 /// sequences from `cu_seqlens_q`, its table rows at the stride of the pool that runs it, which
-/// alone mints one ([`super::MetalWorkerPool::tokens`]) — so every reader reads exactly the
-/// step's tokens and rows.
+/// alone mints one ([`TokenStride`]) — so every reader reads exactly the step's tokens and rows.
 #[derive(Clone, Copy)]
 pub struct TokenInputs<'a> {
     input_ids: &'a [u32],
@@ -129,11 +128,26 @@ pub struct TokenInputs<'a> {
     stride: MaxBlocksPerSeq,
 }
 
+/// The KV cap rung a pool's tapes read its steps' block tables at: the row stride a step's tables
+/// are cut to. Only a pool mints one ([`super::MetalWorkerPool::stride`], and the worker a forward
+/// onto another's command buffer took, [`super::Onto::stride`]), so a step's token inputs are cut
+/// at the stride of the pool whose forward reads them.
+#[derive(Clone, Copy)]
+pub struct TokenStride(pub(super) MaxBlocksPerSeq);
+
+impl TokenStride {
+    /// `step` cut to its shape at this stride ([`TokenInputs::new`]): the one way a forward's
+    /// token inputs are made.
+    pub fn tokens(self, step: StepTokens<'_>) -> TokenInputs<'_> {
+        TokenInputs::new(step, self.0)
+    }
+}
+
 impl<'a> TokenInputs<'a> {
     /// `step`, cut to its shape: each per-token input to its tokens, its KV lengths to the
     /// sequences `cu_seqlens_q` bounds, each block table to `[num_seqs, stride]`, `stride` the KV
     /// cap rung the pool's tapes read the tables at.
-    pub(super) fn new(step: StepTokens<'a>, stride: MaxBlocksPerSeq) -> Self {
+    fn new(step: StepTokens<'a>, stride: MaxBlocksPerSeq) -> Self {
         let (n, kv) = (step.num_tokens, step.kv);
         let num_seqs = step.cu_seqlens_q.len().saturating_sub(1);
         // A step addressing no paged block names no table, at any stride.
