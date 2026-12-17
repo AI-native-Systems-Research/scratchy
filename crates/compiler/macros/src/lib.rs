@@ -1226,39 +1226,51 @@ pub fn compile_carrier(
                 }
             }
         };
-        // Per-variant latent KV rows: a multi-head latent attention's cached row, from the mint its
-        // facts carry (`codegen::mla_of`). Emitted only when some variant caches one.
-        let latent_kv_row_tokens = {
-            let stores = |a: &DispatchArm| {
-                let sm = solved.iter().find(|sm| a.model_ident == sm.mod_name);
-                sm.and_then(|sm| codegen::mla_of(&sm.fuf, sm.model))
-                    .map(|mla| (mla.row() as usize, mla.values().store_lanes() as usize))
-            };
-            match arch_dispatch_arms.iter().all(|a| stores(a).is_none()) {
-                true => proc_macro2::TokenStream::new(),
-                false => {
-                    let arms = arch_dispatch_arms.iter().map(|a| {
-                        let variant_ident = pascal_case(&a.model_ident);
-                        let body = match stores(a) {
-                            Some((k, v)) => quote! {
-                                ::core::option::Option::Some(::scratchy_forward_compiler::KvRow {
-                                    kv_heads: 1,
-                                    k_lanes: #k,
-                                    v_lanes: #v,
-                                })
-                            },
-                            None => quote! { ::core::option::Option::None },
-                        };
-                        quote! { Weights::#variant_ident(_) => #body, }
+        // Per-variant KV rows: the row a token of one cached layer takes across the K and V
+        // stores — a latent attention's whole row (`codegen::mla_of`), else a rank's share of the
+        // base class's kv heads at its key and value lanes (`codegen::attention_operands`); none
+        // for a forward that attends nothing it caches.
+        let kv_row_tokens = {
+            let arms = arch_dispatch_arms.iter().map(|a| {
+                let variant_ident = pascal_case(&a.model_ident);
+                let sm = solved
+                    .iter()
+                    .find(|sm| a.model_ident == sm.mod_name)
+                    .unwrap_or_else(|| {
+                        panic!("{}: a dispatch arm with no solved model", a.model_ident)
                     });
-                    quote! {
-                        fn latent_kv_row(
-                            &self,
-                        ) -> ::core::option::Option<::scratchy_forward_compiler::KvRow> {
-                            match self {
-                                #(#arms)*
-                            }
+                let row = match codegen::mla_of(&sm.fuf, sm.model) {
+                    Some(mla) => Some((1, mla.row(), mla.values().store_lanes())),
+                    None => codegen::attention_operands(&sm.fuf, sm.model)
+                        .base()
+                        .map(|base| {
+                            (
+                                base.kv_heads / u32::from(sm.tp_world_size),
+                                base.head_dim,
+                                base.value_dim,
+                            )
+                        }),
+                };
+                let body = match row {
+                    Some((kv_heads, k_lanes, v_lanes)) => {
+                        let [kv_heads, k_lanes, v_lanes] = [kv_heads, k_lanes, v_lanes]
+                            .map(|v| proc_macro2::Literal::usize_unsuffixed(v as usize));
+                        quote! {
+                            ::core::option::Option::Some(::scratchy_forward_compiler::KvRow {
+                                kv_heads: #kv_heads,
+                                k_lanes: #k_lanes,
+                                v_lanes: #v_lanes,
+                            })
                         }
+                    }
+                    None => quote! { ::core::option::Option::None },
+                };
+                quote! { Weights::#variant_ident(_) => #body, }
+            });
+            quote! {
+                fn kv_row(&self) -> ::core::option::Option<::scratchy_forward_compiler::KvRow> {
+                    match self {
+                        #(#arms)*
                     }
                 }
             }
@@ -1513,7 +1525,7 @@ pub fn compile_carrier(
             #recurrent_state_tokens
             #kv_layer_geometry_tokens
             #spec_drafts_tokens
-            #latent_kv_row_tokens
+            #kv_row_tokens
             #rope_on_read_tokens
             #head_tokens
         };

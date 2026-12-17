@@ -39,14 +39,6 @@ pub struct KvRow {
 }
 
 impl KvRow {
-    /// Per-head keys and values: `kv_heads` heads of `head_dim` lanes in each store.
-    pub const fn per_head(kv_heads: usize, head_dim: usize) -> Self {
-        Self {
-            kv_heads,
-            k_lanes: head_dim,
-            v_lanes: head_dim,
-        }
-    }
     /// The elements one token takes in the K store.
     pub const fn k_elems(self) -> usize {
         self.kv_heads * self.k_lanes
@@ -109,15 +101,13 @@ pub trait ScratchyWeights: Send + Sync {
         None
     }
 
-    /// The rows this model's KV pool holds a token of each latent layer as, when they are not
-    /// its attention's per-head keys and values: a multi-head latent attention's cached row, one
-    /// kv head of its whole row in the K store and nothing in the V store (`ModelFacts`' latent
-    /// attention, its values [`scratchy_ir::model_facts::Mla::values`]). The macro
-    /// emits it from the same mint as the facts; the default `None` keeps every other model's
-    /// pool at its `num_key_value_heads` × `head_dim`.
-    fn latent_kv_row(&self) -> Option<KvRow> {
-        None
-    }
+    /// The row this model's KV pool holds a token of one cached layer as, across its K and V
+    /// stores. The macro emits it from the forward's attention: a multi-head latent attention's
+    /// whole row in the K store and nothing in the V store (its values
+    /// [`scratchy_ir::model_facts::Mla::values`]), else a rank's share of its base attention
+    /// class's kv heads, at the key and value lanes the attention's operands state. `None` for a
+    /// forward that attends nothing it caches (every layer recurrent): its pool holds no layer.
+    fn kv_row(&self) -> Option<KvRow>;
 
     /// Spans / position-independent KV caching (`W::ROPE_ON_READ`). When
     /// true, this arch's paged attention + rope_append kernels mask

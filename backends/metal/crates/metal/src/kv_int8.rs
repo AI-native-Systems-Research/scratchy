@@ -26,13 +26,17 @@ const SCRATCH_ELEM_BYTES: usize = 2;
 
 /// Bytes one token's K and V cost in a KV pool of `num_layers` layers of `row` stored as `codec`:
 /// dense, every layer's `dense_elem_bytes`-wide row; int8, every layer's codes and scales plus
-/// the one-layer fp16 scratch — what [`build_int8_provision`] allocates per token.
+/// the one-layer fp16 scratch — what [`build_int8_provision`] allocates per token. A pool with
+/// no row (a forward that caches no attention) costs nothing.
 pub fn kv_bytes_per_token(
     codec: crate::MetalKvCodec,
     num_layers: usize,
-    row: scratchy_forward_compiler::KvRow,
+    row: Option<scratchy_forward_compiler::KvRow>,
     dense_elem_bytes: usize,
 ) -> usize {
+    let Some(row) = row else {
+        return 0;
+    };
     match codec {
         crate::MetalKvCodec::Dense => num_layers * row.elems() * dense_elem_bytes,
         crate::MetalKvCodec::Int8 => {

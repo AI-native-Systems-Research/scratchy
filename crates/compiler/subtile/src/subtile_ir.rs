@@ -1226,7 +1226,6 @@ fn mla_class_key(mla: &Mla, h: &mut impl std::hash::Hasher) {
         mla.nope().get(),
         mla.rope().get(),
         mla.value().get(),
-        mla.scale().get().to_bits(),
     )
         .hash(h);
 }

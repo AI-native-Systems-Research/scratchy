@@ -1685,6 +1685,8 @@ pub enum MlaReach {
 pub struct MlaAttend {
     pub kernel: MlaAttendKernel,
     pub reach: MlaReach,
+    /// The model's softmax scale (its attention's, `Attention::scale`).
+    pub scale: crate::tape::ids::AttnScale,
 }
 
 /// `KernelId::MlaRopeQ` / `MlaAppend` / `MlaAttend` (`mla.metal`): the geometry (slots 0 to 3),
@@ -1756,8 +1758,13 @@ impl From<MlaConstants> for Vec<ConstantValue> {
                 !crate::UNROTATED_BLOCK_BIT,
             ));
         }
-        if let Some(MlaAttend { kernel, reach }) = c.attend {
-            v.push(ConstantValue::float(ConstSlot(7), m.scale().get()));
+        if let Some(MlaAttend {
+            kernel,
+            reach,
+            scale,
+        }) = c.attend
+        {
+            v.push(ConstantValue::float(ConstSlot(7), scale.get()));
             if reach == MlaReach::Prefix {
                 v.push(ConstantValue::uint(ConstSlot(24), 1));
             }
