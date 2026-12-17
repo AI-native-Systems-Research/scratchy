@@ -147,6 +147,15 @@ pub enum Expr {
         source: Box<Expr>,
         target_shape: Vec<DimSpec>,
     },
+    /// `(a, b) = split(source, [wa, wb])`: `source`'s columns, the first `wa` then the next `wb`
+    /// (`wa + wb` is its width). Admitted only as a tuple assignment's whole RHS; `classify`
+    /// threads the widths into [`Program::split_widths`](crate::classified::Program) keyed by
+    /// each bound local, and the classified form is
+    /// `Expr::Call { op: OpKind::Split, args: [source] }`.
+    Split {
+        source: Box<Expr>,
+        widths: [DimSpec; 2],
+    },
 }
 
 /// One dim of a [`Expr::Reshape`] target shape. Each leaf is an
@@ -170,4 +179,7 @@ pub enum DimSpec {
     /// a num_tokens-free integer once `bounds` is known); a divisor
     /// containing `num_tokens` is rejected by `decompose_reshape_dim`.
     Div(Box<DimSpec>, Box<DimSpec>),
+    /// `lhs + rhs` over child dims: a head's parts side by side (a multi-head latent attention's
+    /// query head, `qk_nope_head_dim + qk_rope_head_dim`).
+    Add(Box<DimSpec>, Box<DimSpec>),
 }

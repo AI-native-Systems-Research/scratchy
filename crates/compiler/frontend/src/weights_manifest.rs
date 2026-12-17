@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::dim::{Dim, Shape, canonical_mul};
+use crate::dim::{Dim, Shape, canonical_add, canonical_mul};
 
 /// Parsed `weights.json`. Keys are dotted weight paths (e.g.
 /// `"self_attn.q_proj"`), values are symbolic shapes (`Vec<Dim>`).
@@ -324,7 +324,15 @@ fn parse_shape(v: &serde_json::Value) -> Result<Shape, String> {
     Ok(out)
 }
 
+/// A shape string: a sum (`+`) of products (`*`) of literals and bounds, e.g. the input of a
+/// projection over two rows side by side, `backbone_hidden_size + backbone_hidden_size`.
 fn parse_dim(s: &str) -> Result<Dim, String> {
+    let terms: Vec<Dim> = s.split('+').map(parse_product).collect::<Result<_, _>>()?;
+    // One term collapses to itself.
+    Ok(canonical_add(terms))
+}
+
+fn parse_product(s: &str) -> Result<Dim, String> {
     let factors: Vec<Dim> = s
         .split('*')
         .map(str::trim)

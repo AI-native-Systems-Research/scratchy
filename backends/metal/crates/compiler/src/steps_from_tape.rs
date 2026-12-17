@@ -22,7 +22,7 @@ use scratchy_subtile::kv_codec::CodecGuard;
 use scratchy_subtile::lower::{ExpertWeight, GemmWeight, InputRef};
 use scratchy_subtile::subtile_ir::{
     AttnMask, DraftConvStage, EwKind, ExpertBody, ExpertBundle, ExpertProj, GainConvention,
-    RopeFormTag, RowScale, SubOp, SubtileIR, SubtileId,
+    RowScale, SubOp, SubtileIR, SubtileId,
 };
 use scratchy_subtile::subtile_tape::SlotId;
 use scratchy_subtile::tape_colouring::{Colour, ColourCount, Residency, TapeColouring};
@@ -335,8 +335,8 @@ impl OpColours {
     }
 }
 
-/// A KV codec step's writer: its layer, pairing, class and weight site.
-type CodecWriter = (LayerId, RopeFormTag, AttnMask, Vec<WeightSlot>);
+/// A KV codec step's writer: its layer, class and weight site.
+type CodecWriter = (LayerId, AttnMask, Vec<WeightSlot>);
 
 /// Which arena buffers and KV layers a row touches — what the barrier walk fences on.
 #[derive(Clone, Debug, Default)]
@@ -949,7 +949,7 @@ impl Recording<'_> {
             })
             .ok_or_else(no)?;
         let layer = LayerId(layer as u32);
-        Ok((layer, RopeFormTag::NeoX, class, vec![self.rotary(i)]))
+        Ok((layer, class, vec![self.rotary(i)]))
     }
 
     fn codec_writer(&self, i: usize, encode: usize) -> Result<CodecWriter, StepRefusal> {
@@ -968,14 +968,13 @@ impl Recording<'_> {
             .last()
             .ok_or_else(no)?;
         let e = self.fused(w, f)?;
-        let (layer, pairing, class) = match e.step {
-            MetalStep::RopeAppend(.., l, p, c, _, _)
-            | MetalStep::RopeAppendNormed(.., l, p, c, _) => (l, p, c),
-            // Un-rotated: its cache is read as stored, the attention's convention for it.
-            MetalStep::KvAppend(_, _, l, c, _, _) => (l, RopeFormTag::NeoX, c),
+        let (layer, class) = match e.step {
+            MetalStep::RopeAppend(.., l, c, _, _)
+            | MetalStep::RopeAppendNormed(.., l, c, _)
+            | MetalStep::KvAppend(_, _, l, c, _, _) => (l, c),
             _ => return Err(no()),
         };
-        Ok((layer, pairing, class, e.sites))
+        Ok((layer, class, e.sites))
     }
 
     /// The scratch region the off-arena value op `j` writes (`op_abi::moe_write`).
@@ -1297,7 +1296,7 @@ impl Recording<'_> {
                     k_gain,
                 },
             ) => {
-                let (layer, pairing, class) = self.rope_fields(i)?;
+                let (layer, class) = self.rope_fields(i)?;
                 let [q, k, v] = [
                     self.colour(self.op_at(i, q)?)?,
                     self.colour(self.op_at(i, k)?)?,
@@ -1313,8 +1312,7 @@ impl Recording<'_> {
                 }
                 sites.push(self.rotary(i));
                 let pool = st::KvWrite::Pool;
-                let step =
-                    MetalStep::RopeAppendNormed(q, k, v, q, k, v, layer, pairing, class, pool);
+                let step = MetalStep::RopeAppendNormed(q, k, v, q, k, v, layer, class, pool);
                 let mut e = em(step, &[q, k, v], &[q, k, v], sites);
                 e.sig.kv_w = Some(layer);
                 e.sig.kv_w_reads = Some(vec![k, v]);
@@ -1636,11 +1634,11 @@ impl Recording<'_> {
                 };
                 let packed = st::KvWrite::PoolAndPacked;
                 e.step = match e.step {
-                    MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, p, c, o, _) => {
-                        MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, p, c, o, packed)
+                    MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, _) => {
+                        MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, packed)
                     }
-                    MetalStep::RopeAppendNormed(q, k, v, qo, ko, vo, l, p, c, _) => {
-                        MetalStep::RopeAppendNormed(q, k, v, qo, ko, vo, l, p, c, packed)
+                    MetalStep::RopeAppendNormed(q, k, v, qo, ko, vo, l, c, _) => {
+                        MetalStep::RopeAppendNormed(q, k, v, qo, ko, vo, l, c, packed)
                     }
                     MetalStep::KvAppend(k, v, l, c, o, _) => {
                         MetalStep::KvAppend(k, v, l, c, o, packed)
@@ -1900,21 +1898,16 @@ impl Recording<'_> {
         })
     }
 
-    fn rope_fields(&self, i: usize) -> Result<(LayerId, RopeFormTag, AttnMask), StepRefusal> {
+    fn rope_fields(&self, i: usize) -> Result<(LayerId, AttnMask), StepRefusal> {
         match *self.op(i) {
-            SubOp::RopeAppend {
-                layer,
-                attn,
-                pairing,
-                ..
-            } => Ok((LayerId(layer), pairing, attn)),
+            SubOp::RopeAppend { layer, attn, .. } => Ok((LayerId(layer), attn)),
             _ => Err(self.no(i, Refused::FusionShape)),
         }
     }
 
     /// The rope + paged KV write: q from the folded query rotation, k and v its own operands.
     fn rope(&self, i: usize, rotate: usize) -> Result<Emission, StepRefusal> {
-        let (layer, pairing, class) = self.rope_fields(i)?;
+        let (layer, class) = self.rope_fields(i)?;
         let q = self.colour(self.step_arg(rotate, 0)?)?;
         let (k_op, v_op) = (self.step_arg(i, 0)?, self.step_arg(i, 3)?);
         let (k, v) = (self.colour(k_op)?, self.colour(v_op)?);
@@ -1922,7 +1915,7 @@ impl Recording<'_> {
         let (v_off, v_linear) = self.kv_offset(i, v_op, layer)?;
         let offsets = st::KvOffsets { k: k_off, v: v_off };
         let pool = st::KvWrite::Pool;
-        let step = MetalStep::RopeAppend(q, k, v, q, k, v, layer, pairing, class, offsets, pool);
+        let step = MetalStep::RopeAppend(q, k, v, q, k, v, layer, class, offsets, pool);
         let sites = rope_append_weight_site(self.rotary(i), k_linear, v_linear);
         let mut e = em(step, &[q, k, v], &[q, k, v], sites);
         e.sig.kv_w = Some(layer);
@@ -2198,10 +2191,18 @@ impl Recording<'_> {
                     Vec::new(),
                 )
             }
-            L::Concat { cols } => {
+            L::Concat { left, right } => {
                 let (a, b, out) = (self.read(i, 0)?, self.read(i, 1)?, out()?);
-                let width = st::ActivationWidth::of_cols(cols / 2);
-                em(S::Concat(a, b, out, width), &[a, b], &[out], Vec::new())
+                let (left, right) = (
+                    st::ActivationWidth::of_cols(left),
+                    st::ActivationWidth::of_cols(right),
+                );
+                em(
+                    S::Concat(a, b, out, left, right),
+                    &[a, b],
+                    &[out],
+                    Vec::new(),
+                )
             }
             L::LoadRows { source, .. } => {
                 em(S::LoadRows(out()?, source), &[], &[out()?], Vec::new())
@@ -2259,7 +2260,6 @@ impl Recording<'_> {
                     q,
                     q,
                     layer,
-                    RopeFormTag::NeoX,
                     class,
                     st::KvOffsets::CENTERED,
                     st::KvWrite::None,
@@ -2269,22 +2269,18 @@ impl Recording<'_> {
             L::AttnDecode { mask, .. } => {
                 let out = out()?;
                 let q = self.colour(self.step_arg(i, 0)?)?;
-                // The layer and pairing come from the KV writer whose cache it reads; an
-                // un-rotated writer's cache is read as stored, with no rotary table; an attention
-                // appending nothing reads its cache's layer off its prefix K source.
+                // The layer comes from the KV writer whose cache it reads; an un-rotated writer's
+                // cache is read as stored, with no rotary table; an attention appending nothing
+                // reads its cache's layer off its prefix K source.
                 let writer = self.step_arg(i, 3).ok();
-                let (layer, pairing, rotated) = match writer.map(|w| *self.op(w)) {
-                    Some(L::RopeAppend { layer, pairing, .. }) => (LayerId(layer), pairing, true),
-                    Some(L::KvAppend { layer, .. }) => (LayerId(layer), RopeFormTag::NeoX, false),
-                    _ => (
-                        self.prefix_layer(i).unwrap_or(LayerId(0)),
-                        RopeFormTag::NeoX,
-                        true,
-                    ),
+                let (layer, rotated) = match writer.map(|w| *self.op(w)) {
+                    Some(L::RopeAppend { layer, .. }) => (LayerId(layer), true),
+                    Some(L::KvAppend { layer, .. }) => (LayerId(layer), false),
+                    _ => (self.prefix_layer(i).unwrap_or(LayerId(0)), true),
                 };
                 // Prefill runs the paged kernel with K arriving pre-roped: no rotary. Decode's
                 // CosSin is the GLOBAL rotary whatever the class (only the rope uses the local).
-                let neox = RopeFormTag::NeoX;
+                // Both re-rope a span block's keys as the model's facts pair them.
                 let rotary = || {
                     let base = "rotary".to_string();
                     let site = WeightSlot {
@@ -2298,14 +2294,13 @@ impl Recording<'_> {
                 // about the CLASS (which kernel lowers), never the span.
                 let (step, sites) = match (self.l.input.ops[i].m.len() > 1, mask) {
                     (true, Sliding { .. }) => {
-                        (S::SlidingAttentionPrefillPaged(q, out, layer, neox), vec![])
+                        (S::SlidingAttentionPrefillPaged(q, out, layer), vec![])
                     }
-                    (true, Causal) => (S::AttentionPrefillPaged(q, out, layer, neox), vec![]),
-                    (false, Sliding { .. }) => (
-                        S::SlidingAttentionViaCache(q, out, layer, pairing),
-                        rotary(),
-                    ),
-                    (false, Causal) => (S::AttentionViaCache(q, out, layer, pairing), rotary()),
+                    (true, Causal) => (S::AttentionPrefillPaged(q, out, layer), vec![]),
+                    (false, Sliding { .. }) => {
+                        (S::SlidingAttentionViaCache(q, out, layer), rotary())
+                    }
+                    (false, Causal) => (S::AttentionViaCache(q, out, layer), rotary()),
                 };
                 // gpt-oss attention sinks: the 6-input form's TRAILING
                 // weight input (arg 5) binds the per-layer
@@ -2342,7 +2337,7 @@ impl Recording<'_> {
             }
             // The KV codec: each step's operands are its writer's, its site the writer's.
             L::KvStage { operand } => {
-                let (layer, _, class, sites) = self.codec_operand(i, 0)?;
+                let (layer, class, sites) = self.codec_operand(i, 0)?;
                 let mut e = em(S::KvStage(operand, layer, class), &[], &[], sites);
                 // The layer's packed store in, the staging buffer out.
                 e.sig.kv_r = Some(layer);
@@ -2350,8 +2345,8 @@ impl Recording<'_> {
                 e
             }
             L::AttnPackedKv => {
-                // The layer's decode attention: its writer's layer and pairing.
-                let (layer, pairing, class, mut sites) = self.codec_operand(i, 2)?;
+                // The layer's decode attention: its writer's layer and class.
+                let (layer, class, mut sites) = self.codec_operand(i, 2)?;
                 let (q, out) = (self.read(i, 0)?, out()?);
                 // gpt-oss attention sinks: the twin's TRAILING weight input (arg 4 —
                 // the attention's 6th operand, carried by the codec expansion) binds the
@@ -2369,7 +2364,7 @@ impl Recording<'_> {
                     Ok(InputRef::Op(_)) => return Err(self.no(i, Refused::NotASource(4))),
                     Err(_) => {}
                 }
-                let step = S::AttnPackedKv(q, out, layer, pairing, class);
+                let step = S::AttnPackedKv(q, out, layer, class);
                 let mut e = em(step, &[q, out], &[out], sites);
                 e.sig.kv_r = Some(layer);
                 // A one-row full-attention decode may pass its partials through the op scratch

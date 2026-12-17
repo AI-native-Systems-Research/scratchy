@@ -923,7 +923,7 @@ struct NaxRopeCase {
     name: &'static str,
     head_dim: usize, // a NAX instantiation's: 64, 128, 256 (16-token pages) or 512 (32)
     rot_dim: usize,
-    pair_off: usize,
+    pairs: Pairs,
     num_q_heads: usize,
     num_kv_heads: usize,
     kv_len: usize,
@@ -946,7 +946,7 @@ fn run_rope_on_read_nax_case(case: NaxRopeCase) {
         name,
         head_dim,
         rot_dim,
-        pair_off,
+        pairs,
         num_q_heads,
         num_kv_heads,
         kv_len,
@@ -998,7 +998,8 @@ fn run_rope_on_read_nax_case(case: NaxRopeCase) {
         ConstantValue::uint(6, 128),
         ConstantValue::int(7, 0),
         ConstantValue::uint(8, rot_dim as u32),
-        ConstantValue::uint(9, pair_off as u32),
+        ConstantValue::uint(9, pairs.off as u32), // ATTN_PAIR_OFF
+        ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
         ConstantValue::uint(10, 1),
         ConstantValue::uint(99, 0),
     ];
@@ -1093,7 +1094,7 @@ fn run_rope_on_read_nax_case(case: NaxRopeCase) {
                 cpu_rope_k(
                     &mut k_rot[off..off + head_dim],
                     rot_dim,
-                    pair_off,
+                    pairs,
                     tok,
                     &cos_sin_r,
                 );
@@ -1127,7 +1128,22 @@ fn rope_on_read_nax_full_neox_hd128() {
         name: "full-neox-hd128",
         head_dim: 128,
         rot_dim: 128,
-        pair_off: 64,
+        pairs: halves(64),
+        num_q_heads: 8,
+        num_kv_heads: 8,
+        kv_len: 70,
+        block_size: 16,
+    });
+}
+
+/// Adjacent lanes roped once into the NAX scratch.
+#[test]
+fn rope_on_read_nax_adjacent_hd128() {
+    run_rope_on_read_nax_case(NaxRopeCase {
+        name: "adjacent-hd128",
+        head_dim: 128,
+        rot_dim: 128,
+        pairs: ADJACENT,
         num_q_heads: 8,
         num_kv_heads: 8,
         kv_len: 70,
@@ -1143,7 +1159,7 @@ fn rope_on_read_nax_qwen36_hd256() {
         name: "qwen36-hd256",
         head_dim: 256,
         rot_dim: 64,
-        pair_off: 32,
+        pairs: halves(32),
         num_q_heads: 16,
         num_kv_heads: 2,
         kv_len: 70,
@@ -1161,7 +1177,7 @@ fn rope_on_read_nax_gemma4_global_hd512() {
             name: "gemma4-global-hd512",
             head_dim: 512,
             rot_dim: 128,
-            pair_off: 256,
+            pairs: halves(256),
             num_q_heads: 16,
             num_kv_heads: 2,
             kv_len,
@@ -1178,7 +1194,7 @@ fn rope_on_read_nax_gqa4_hd128() {
         name: "gqa4-hd128",
         head_dim: 128,
         rot_dim: 128,
-        pair_off: 64,
+        pairs: halves(64),
         num_q_heads: 8,
         num_kv_heads: 2,
         kv_len: 70,
@@ -2068,34 +2084,51 @@ fn elementwise_f16_kernels_match_cpu() {
 // read-path rotation in the REAL kernel == a fresh CPU rope at the same
 // position — the only correctness oracle the spans handoff trusts (a
 // mocked rotation can't catch a fn-const / shuffle-pairing bug).
-// Parameterized over the two gemma4 rope variants:
-//   * full NeoX   (sliding hd256): pair_off = rot_dim/2, every dim rotates
-//   * proportional (global hd512): pair_off = head_dim/2 > rot_dim/2, only
+// Parameterized over the rope pairings:
+//   * full NeoX   (sliding hd256): the halves, off = rot_dim/2, every dim rotates
+//   * proportional (global hd512): the halves, off = head_dim/2 > rot_dim/2, only
 //     the first rot_dim/2 of each half rotate; the rest pass through.
+//   * adjacent lanes (interleaved, Command R): pairs (2i, 2i+1).
 
 struct RopeCase {
     name: &'static str,
     head_dim: usize,
     rot_dim: usize,
-    pair_off: usize,
+    pairs: Pairs,
     num_heads: usize,
     kv_len: usize,
 }
 
-/// CPU NeoX rope on one K vector at `pos`, matching `rope_append` and the
-/// kernel's `rope_on_read_k_slice` EXACTLY: pair `d` with `d + pair_off`,
-/// rotary index `d` in `[0, half)`; dims outside `[0,half) ∪
-/// [pair_off, pair_off+half)` pass through (proportional rope).
-fn cpu_rope_k(k: &mut [f32], rot_dim: usize, pair_off: usize, pos: usize, cos_sin: &[f32]) {
+/// A rope's lane pairing as the kernels take it (`rope_pairs.h`): pair `i`, `i` below half the
+/// rotary width, is lanes `i · step` and `i · step + off`.
+#[derive(Clone, Copy)]
+struct Pairs {
+    step: usize,
+    off: usize,
+}
+
+/// The halves (NeoX): lane `i` with lane `i + off`.
+const fn halves(off: usize) -> Pairs {
+    Pairs { step: 1, off }
+}
+
+/// Adjacent lanes `(2i, 2i + 1)` (interleaved).
+const ADJACENT: Pairs = Pairs { step: 2, off: 1 };
+
+/// CPU rope on one K vector at `pos`, matching `rope_append` and the
+/// kernels' rope on read EXACTLY: pair `i` (rotary index `i` in `[0, half)`)
+/// rotates lanes `i·step` and `i·step + off`; every other lane passes through
+/// (proportional rope, a partial rot window).
+fn cpu_rope_k(k: &mut [f32], rot_dim: usize, pairs: Pairs, pos: usize, cos_sin: &[f32]) {
     let half = rot_dim / 2;
     let base = pos * rot_dim;
-    for d in 0..half {
-        let c = cos_sin[base + d];
-        let s = cos_sin[base + half + d];
-        let x0 = k[d];
-        let x1 = k[pair_off + d];
-        k[d] = x0 * c - x1 * s;
-        k[pair_off + d] = x1 * c + x0 * s;
+    for i in 0..half {
+        let c = cos_sin[base + i];
+        let s = cos_sin[base + half + i];
+        let (a, b) = (i * pairs.step, i * pairs.step + pairs.off);
+        let (x0, x1) = (k[a], k[b]);
+        k[a] = x0 * c - x1 * s;
+        k[b] = x1 * c + x0 * s;
     }
 }
 
@@ -2111,7 +2144,7 @@ fn run_rope_on_read_case(case: RopeCase) {
         name,
         head_dim,
         rot_dim,
-        pair_off,
+        pairs,
         num_heads,
         kv_len,
     } = case;
@@ -2150,7 +2183,8 @@ fn run_rope_on_read_case(case: RopeCase) {
         ConstantValue::uint(6, 0),                 // BPC=0 single-buffer fast path
         ConstantValue::int(7, 0),                  // window disabled
         ConstantValue::uint(8, rot_dim as u32),    // ATTN_ROT_DIM
-        ConstantValue::uint(9, pair_off as u32),   // ATTN_PAIR_OFF
+        ConstantValue::uint(9, pairs.off as u32),  // ATTN_PAIR_OFF
+        ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
         ConstantValue::uint(10, 1),                // ATTN_ROPE_ON_READ
     ];
     let key = PipelineKey::new(
@@ -2210,7 +2244,7 @@ fn run_rope_on_read_case(case: RopeCase) {
                 cpu_rope_k(
                     &mut k_rot[off..off + head_dim],
                     rot_dim,
-                    pair_off,
+                    pairs,
                     tok,
                     &cos_sin_r,
                 );
@@ -2259,7 +2293,8 @@ fn run_rope_on_read_case(case: RopeCase) {
             ConstantValue::uint(6, 0),
             ConstantValue::int(7, 0),
             ConstantValue::uint(8, rot_dim as u32),
-            ConstantValue::uint(9, pair_off as u32),
+            ConstantValue::uint(9, pairs.off as u32), // ATTN_PAIR_OFF
+            ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
             ConstantValue::uint(10, 1),
         ];
         let pf_key = PipelineKey::new(
@@ -2335,7 +2370,7 @@ fn rope_on_read_decode_full_neox_hd256() {
         name: "full-neox-hd256",
         head_dim: 256,
         rot_dim: 256,
-        pair_off: 128,
+        pairs: halves(128),
         num_heads: 2,
         kv_len: 40,
     });
@@ -2349,7 +2384,7 @@ fn rope_on_read_decode_proportional_hd512() {
         name: "proportional-hd512",
         head_dim: 512,
         rot_dim: 128,
-        pair_off: 256,
+        pairs: halves(256),
         num_heads: 2,
         kv_len: 40,
     });
@@ -2362,10 +2397,27 @@ fn rope_on_read_decode_full_neox_hd128() {
         name: "full-neox-hd128",
         head_dim: 128,
         rot_dim: 128,
-        pair_off: 64,
+        pairs: halves(64),
         num_heads: 4,
         kv_len: 33,
     });
+}
+
+/// Command R's interleaved rope: adjacent lanes `(2i, 2i+1)`. Every lane rotated, each pair in
+/// one lane's slice (hd 128: 4 lanes a slice), or straddling two slices (hd 32 and 96: 1 and 3),
+/// and a partial rot window whose upper lanes pass through.
+#[test]
+fn rope_on_read_decode_adjacent() {
+    for (head_dim, rot_dim) in [(128, 128), (128, 64), (32, 32), (96, 96)] {
+        run_rope_on_read_case(RopeCase {
+            name: "adjacent",
+            head_dim,
+            rot_dim,
+            pairs: ADJACENT,
+            num_heads: 4,
+            kv_len: 33,
+        });
+    }
 }
 
 /// gqa_shared (global-prefill) rope-on-read: K is staged through smem and
@@ -2375,7 +2427,7 @@ struct GqaRopeCase {
     name: &'static str,
     head_dim: usize,
     rot_dim: usize,
-    pair_off: usize,
+    pairs: Pairs,
     num_q_heads: usize,
     num_kv_heads: usize,
     kv_len: usize,
@@ -2393,7 +2445,7 @@ fn run_rope_on_read_gqa_shared_case(case: GqaRopeCase) {
         name,
         head_dim,
         rot_dim,
-        pair_off,
+        pairs,
         num_q_heads,
         num_kv_heads,
         kv_len,
@@ -2440,7 +2492,8 @@ fn run_rope_on_read_gqa_shared_case(case: GqaRopeCase) {
         ConstantValue::uint(6, 0),
         ConstantValue::int(7, 0),
         ConstantValue::uint(8, rot_dim as u32),
-        ConstantValue::uint(9, pair_off as u32),
+        ConstantValue::uint(9, pairs.off as u32), // ATTN_PAIR_OFF
+        ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
         ConstantValue::uint(10, 1),
     ];
     let key = PipelineKey::new(
@@ -2493,7 +2546,7 @@ fn run_rope_on_read_gqa_shared_case(case: GqaRopeCase) {
                 cpu_rope_k(
                     &mut k_rot[off..off + head_dim],
                     rot_dim,
-                    pair_off,
+                    pairs,
                     tok,
                     &cos_sin_r,
                 );
@@ -2526,7 +2579,7 @@ fn rope_on_read_gqa_shared_full_neox_hd256() {
         name: "full-neox-hd256",
         head_dim: 256,
         rot_dim: 256,
-        pair_off: 128,
+        pairs: halves(128),
         num_q_heads: 8,
         num_kv_heads: 4,
         kv_len: 40,
@@ -2540,9 +2593,23 @@ fn rope_on_read_gqa_shared_proportional_hd512() {
         name: "proportional-hd512",
         head_dim: 512,
         rot_dim: 128,
-        pair_off: 256,
+        pairs: halves(256),
         num_q_heads: 16,
         num_kv_heads: 1,
+        kv_len: 40,
+    });
+}
+
+/// Adjacent lanes rotated in smem.
+#[test]
+fn rope_on_read_gqa_shared_adjacent_hd256() {
+    run_rope_on_read_gqa_shared_case(GqaRopeCase {
+        name: "adjacent-hd256",
+        head_dim: 256,
+        rot_dim: 256,
+        pairs: ADJACENT,
+        num_q_heads: 8,
+        num_kv_heads: 4,
         kv_len: 40,
     });
 }
@@ -2558,7 +2625,7 @@ struct GqaScratchRopeCase {
     name: &'static str,
     head_dim: usize,
     rot_dim: usize,
-    pair_off: usize,
+    pairs: Pairs,
     num_q_heads: usize,
     num_kv_heads: usize,
     block_size: usize,
@@ -2577,7 +2644,7 @@ fn run_rope_once_gqa_shared_case(case: GqaScratchRopeCase) {
         name,
         head_dim,
         rot_dim,
-        pair_off,
+        pairs,
         num_q_heads,
         num_kv_heads,
         block_size,
@@ -2628,7 +2695,8 @@ fn run_rope_once_gqa_shared_case(case: GqaScratchRopeCase) {
         ConstantValue::uint(6, 0),
         ConstantValue::int(7, 0),
         ConstantValue::uint(8, rot_dim as u32),
-        ConstantValue::uint(9, pair_off as u32),
+        ConstantValue::uint(9, pairs.off as u32), // ATTN_PAIR_OFF
+        ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
         ConstantValue::uint(10, 1),
         ConstantValue::uint(11, 1), // ATTN_K_SCRATCH
     ];
@@ -2716,7 +2784,7 @@ fn run_rope_once_gqa_shared_case(case: GqaScratchRopeCase) {
                 cpu_rope_k(
                     &mut k_rot[off..off + head_dim],
                     rot_dim,
-                    pair_off,
+                    pairs,
                     tok,
                     &cos_sin_r,
                 );
@@ -2751,7 +2819,7 @@ fn rope_once_gqa_shared_proportional_hd512_gemma4() {
         name: "proportional-hd512-bs32",
         head_dim: 512,
         rot_dim: 128,
-        pair_off: 256,
+        pairs: halves(256),
         num_q_heads: 16,
         num_kv_heads: 1,
         block_size: 32,
@@ -2766,7 +2834,22 @@ fn rope_once_gqa_shared_full_neox_hd256() {
         name: "full-neox-hd256-bs16",
         head_dim: 256,
         rot_dim: 256,
-        pair_off: 128,
+        pairs: halves(128),
+        num_q_heads: 8,
+        num_kv_heads: 1,
+        block_size: 16,
+        kv_len: 40,
+    });
+}
+
+/// Adjacent lanes roped once into the scratch.
+#[test]
+fn rope_once_gqa_shared_adjacent_hd256() {
+    run_rope_once_gqa_shared_case(GqaScratchRopeCase {
+        name: "adjacent-hd256-bs16",
+        head_dim: 256,
+        rot_dim: 256,
+        pairs: ADJACENT,
         num_q_heads: 8,
         num_kv_heads: 1,
         block_size: 16,
@@ -2785,7 +2868,7 @@ struct SteelRopeCase {
     head_dim: usize,
     bk: usize,
     rot_dim: usize,
-    pair_off: usize,
+    pairs: Pairs,
     num_heads: usize,
     kv_len: usize,
 }
@@ -2803,7 +2886,7 @@ fn run_rope_on_read_steel_case(case: SteelRopeCase) {
         head_dim,
         bk,
         rot_dim,
-        pair_off,
+        pairs,
         num_heads,
         kv_len,
     } = case;
@@ -2853,7 +2936,8 @@ fn run_rope_on_read_steel_case(case: SteelRopeCase) {
         ConstantValue::uint(6, 128),
         ConstantValue::int(7, 0),
         ConstantValue::uint(8, rot_dim as u32),
-        ConstantValue::uint(9, pair_off as u32),
+        ConstantValue::uint(9, pairs.off as u32), // ATTN_PAIR_OFF
+        ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
         ConstantValue::uint(10, 1),
         ConstantValue::uint(99, 0), // DEBUG_MODE
     ];
@@ -2950,7 +3034,7 @@ fn run_rope_on_read_steel_case(case: SteelRopeCase) {
                 cpu_rope_k(
                     &mut k_rot[off..off + head_dim],
                     rot_dim,
-                    pair_off,
+                    pairs,
                     tok,
                     &cos_sin_r,
                 );
@@ -2985,7 +3069,21 @@ fn rope_on_read_steel_full_neox_hd128_bk32() {
         head_dim: 128,
         bk: 32,
         rot_dim: 128,
-        pair_off: 64,
+        pairs: halves(64),
+        num_heads: 8,
+        kv_len: 40,
+    });
+}
+
+/// Adjacent lanes roped once into the steel scratch.
+#[test]
+fn rope_on_read_steel_adjacent_hd128_bk32() {
+    run_rope_on_read_steel_case(SteelRopeCase {
+        name: "adjacent-hd128-bk32",
+        head_dim: 128,
+        bk: 32,
+        rot_dim: 128,
+        pairs: ADJACENT,
         num_heads: 8,
         kv_len: 40,
     });
@@ -2999,7 +3097,7 @@ fn rope_on_read_steel_full_neox_hd256_bk16() {
         head_dim: 256,
         bk: 16,
         rot_dim: 256,
-        pair_off: 128,
+        pairs: halves(128),
         num_heads: 8,
         kv_len: 40,
     });
@@ -3016,7 +3114,7 @@ fn rope_on_read_steel_full_neox_hd64_bk16() {
         head_dim: 64,
         bk: 16,
         rot_dim: 64,
-        pair_off: 32,
+        pairs: halves(32),
         num_heads: 3,
         kv_len: 40,
     });
@@ -3034,7 +3132,7 @@ struct SteelGqaRopeCase {
     head_dim: usize,
     bk: usize,
     rot_dim: usize,
-    pair_off: usize,
+    pairs: Pairs,
     num_q_heads: usize,
     num_kv_heads: usize,
     kv_len: usize,
@@ -3053,7 +3151,7 @@ fn run_rope_on_read_steel_gqa_case(case: SteelGqaRopeCase) {
         head_dim,
         bk,
         rot_dim,
-        pair_off,
+        pairs,
         num_q_heads,
         num_kv_heads,
         kv_len,
@@ -3106,7 +3204,8 @@ fn run_rope_on_read_steel_gqa_case(case: SteelGqaRopeCase) {
         ConstantValue::uint(6, 128),
         ConstantValue::int(7, 0),
         ConstantValue::uint(8, rot_dim as u32),
-        ConstantValue::uint(9, pair_off as u32),
+        ConstantValue::uint(9, pairs.off as u32), // ATTN_PAIR_OFF
+        ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
         ConstantValue::uint(10, 1),
         ConstantValue::uint(99, 0), // DEBUG_MODE
     ];
@@ -3204,7 +3303,7 @@ fn run_rope_on_read_steel_gqa_case(case: SteelGqaRopeCase) {
                 cpu_rope_k(
                     &mut k_rot[off..off + head_dim],
                     rot_dim,
-                    pair_off,
+                    pairs,
                     tok,
                     &cos_sin_r,
                 );
@@ -3240,7 +3339,7 @@ fn rope_on_read_steel_gqa3_hd64_bk16() {
         head_dim: 64,
         bk: 16,
         rot_dim: 64,
-        pair_off: 32,
+        pairs: halves(32),
         num_q_heads: 9,
         num_kv_heads: 3,
         kv_len: 40,
@@ -3256,7 +3355,7 @@ fn rope_on_read_steel_gqa4_hd128_bk32() {
         head_dim: 128,
         bk: 32,
         rot_dim: 128,
-        pair_off: 64,
+        pairs: halves(64),
         num_q_heads: 8,
         num_kv_heads: 2,
         kv_len: 40,
@@ -3270,9 +3369,19 @@ fn rope_on_read_steel_gqa4_hd128_bk32() {
 // GPU cache through the rope-on-read attention kernel reproduces a fresh
 // rope at the reuse position. Also asserts the DEFAULT write path (no
 // ROPE_ON_READ const) is byte-correct (still rotates) — the non-spans
-// parity guard. Full NeoX, hd128, single sequence, identity slot/block.
+// parity guard. hd128, single sequence, identity slot/block; full NeoX, and
+// adjacent lanes (the writer and the reader pairing alike).
 #[test]
 fn rope_append_store_unrotated_then_read_roundtrip() {
+    rope_append_roundtrip(halves(64));
+}
+
+#[test]
+fn rope_append_store_unrotated_then_read_roundtrip_adjacent() {
+    rope_append_roundtrip(ADJACENT);
+}
+
+fn rope_append_roundtrip(pairs: Pairs) {
     let Some(di) = detect_device() else {
         eprintln!("skipping: no Metal device");
         return;
@@ -3282,7 +3391,6 @@ fn rope_append_store_unrotated_then_read_roundtrip() {
 
     let head_dim = 128usize;
     let rot_dim = 128usize;
-    let pair_off = 64usize; // full NeoX
     let num_heads = 4usize; // num_q == num_kv (group 1) for rope_append + decode
     let block_size = 16usize;
     let kv_len = 33usize; // 3 blocks, non-aligned tail
@@ -3330,7 +3438,8 @@ fn rope_append_store_unrotated_then_read_roundtrip() {
             ConstantValue::uint(3, rot_dim as u32),
             ConstantValue::uint(4, block_size as u32),
             ConstantValue::uint(5, bpc),
-            ConstantValue::uint(6, pair_off as u32),
+            ConstantValue::uint(6, pairs.off as u32),
+            ConstantValue::uint(11, pairs.step as u32),
         ];
         if let Some(v) = ror {
             consts.push(ConstantValue::uint(9, v)); // ROPE_ROPE_ON_READ
@@ -3403,7 +3512,7 @@ fn rope_append_store_unrotated_then_read_roundtrip() {
     for tok in 0..kv_len {
         for kvh in 0..num_heads {
             let mut krow: Vec<f32> = (0..head_dim).map(|d| k_in_r[in_idx(tok, kvh, d)]).collect();
-            cpu_rope_k(&mut krow, rot_dim, pair_off, tok, &cos_sin_r);
+            cpu_rope_k(&mut krow, rot_dim, pairs, tok, &cos_sin_r);
             for d in 0..head_dim {
                 let got = stored_rot[cache_idx(tok, kvh, d)];
                 max_c = max_c.max((got - krow[d]).abs());
@@ -3434,7 +3543,8 @@ fn rope_append_store_unrotated_then_read_roundtrip() {
             ConstantValue::uint(3, rot_dim as u32),
             ConstantValue::uint(4, block_size as u32),
             ConstantValue::uint(5, bpc),
-            ConstantValue::uint(6, pair_off as u32),
+            ConstantValue::uint(6, pairs.off as u32),
+            ConstantValue::uint(11, pairs.step as u32),
             ConstantValue::uint(9, 1),
         ];
         let key = PipelineKey::new("rope", "rope_append_f16_specialized", consts);
@@ -3490,7 +3600,8 @@ fn rope_append_store_unrotated_then_read_roundtrip() {
         ConstantValue::uint(6, 0), // BPC=0 single-buffer fast path (attention)
         ConstantValue::int(7, 0),
         ConstantValue::uint(8, rot_dim as u32),
-        ConstantValue::uint(9, pair_off as u32),
+        ConstantValue::uint(9, pairs.off as u32),
+        ConstantValue::uint(15, pairs.step as u32),
         ConstantValue::uint(10, 1),
     ];
     let key = PipelineKey::new(
@@ -3537,7 +3648,7 @@ fn rope_append_store_unrotated_then_read_roundtrip() {
     for tok in 0..kv_len {
         for kvh in 0..num_heads {
             let mut krow: Vec<f32> = (0..head_dim).map(|d| k_in_r[in_idx(tok, kvh, d)]).collect();
-            cpu_rope_k(&mut krow, rot_dim, pair_off, tok, &cos_sin_r);
+            cpu_rope_k(&mut krow, rot_dim, pairs, tok, &cos_sin_r);
             for d in 0..head_dim {
                 k_paged[cache_idx(tok, kvh, d)] = krow[d];
             }

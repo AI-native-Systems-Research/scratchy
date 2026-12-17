@@ -80,13 +80,17 @@ SCRATCHY_CONSTANT_OPTIONAL(int, ATTN_WINDOW, 7);
 //   8  ATTN_ROT_DIM       uint  — rotary dim (full head_dim for NeoX;
 //                                  partial_rotary_factor*head_dim for
 //                                  gemma4 global proportional rope)
-//   9  ATTN_PAIR_OFF      uint  — NeoX pairing offset: rot_dim/2 for full
-//                                  rope, head_dim/2 for proportional rope
-//                                  (MUST match rope_append's ROPE_PAIR_OFF)
+//   9  ATTN_PAIR_OFF      uint  — the pairing's offset (`rope_pairs.h`): rot_dim/2 for the
+//                                  halves, head_dim/2 for proportional rope, 1 for adjacent
+//                                  lanes (MUST match rope_append's ROPE_PAIR_OFF)
 //  10  ATTN_ROPE_ON_READ  uint  — 0/1 master switch
+//  15  ATTN_PAIR_STEP     uint  — the pairing's step: unset 1, the halves; 2, adjacent lanes
+//                                  (MUST match rope_append's ROPE_PAIR_STEP)
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_ROT_DIM, 8);
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAIR_OFF, 9);
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_ROPE_ON_READ, 10);
+SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAIR_STEP_FC, 15);
+constant constexpr uint ATTN_PAIR_STEP = ATTN_PAIR_STEP_FC_SET ? ATTN_PAIR_STEP_FC : 1u;
 constant bool ATTN_ROR_DEFINED  = ATTN_ROPE_ON_READ_SET;
 constant uint ATTN_ROR          = ATTN_ROR_DEFINED ? ATTN_ROPE_ON_READ : 0u;
 
@@ -104,7 +108,7 @@ constant uint ATTN_ROR          = ATTN_ROR_DEFINED ? ATTN_ROPE_ON_READ : 0u;
 //      slot's `_SET` flag folds the scratch path away and
 //      the kernel keeps the in-kernel cos_sin rotation (or, with ROR also
 //      unset, the byte-identical non-spans cache read). The rope-once kernel
-//      itself reads ATTN_ROT_DIM / ATTN_PAIR_OFF / the per-block bit-31 flag.
+//      itself reads ATTN_ROT_DIM / ATTN_PAIR_OFF / ATTN_PAIR_STEP / the per-block bit-31 flag.
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_K_SCRATCH, 11);
 constant bool ATTN_K_SCRATCH_DEF    = ATTN_K_SCRATCH_SET;
 constant uint ATTN_KSCR             = ATTN_K_SCRATCH_DEF ? ATTN_K_SCRATCH : 0u;
@@ -117,8 +121,8 @@ constant uint ATTN_KSCR             = ATTN_K_SCRATCH_DEF ? ATTN_K_SCRATCH : 0u;
 //      `base + (j-np) + half_dim`, where np = qk/2, base = simd_lid*np).
 //      The on-read rope then has BOTH pair members in-lane: no
 //      `simd_shuffle`, no `k_pair[]` staging array (the shuffle was ~45%
-//      of the decode rope overhead). Set by the lowering ONLY for full
-//      NeoX rope (rot_dim == head_dim, pair_off == head_dim/2); the
+//      of the decode rope overhead). Set by the lowering ONLY for the
+//      halves at pair_off == head_dim/2 (full NeoX or proportional rope); the
 //      addressing helpers below fold to the plain contiguous slice when
 //      this is 0 (every non-spans dispatch + the A/B-off case), keeping
 //      that path byte-identical.
@@ -141,61 +145,44 @@ inline uint attn_elem_off(uint simd_lid, uint j, uint qk_per_thread, uint head_d
     return simd_lid * qk_per_thread + j;
 }
 
-// Rotate this lane's contiguous K slice to the reuse position whose
-// cos/sin row is `cos_row`/`sin_row` ([0,half_dim) wide each), matching
-// `rope_append`'s NeoX pairing EXACTLY (rope.metal): element at absolute
-// index `d` pairs with `d + pair_off`; the rotary index into cos/sin is
-// `d` (first side) or `d - pair_off` (second side), both in [0,half_dim).
-// For proportional rope (pair_off > half_dim) the lanes whose elements
-// fall outside the two rotary sub-ranges pass through unchanged.
+// Rotate this lane's contiguous K slice (elements `simd_lid·qk + j`) to the reuse position whose
+// rotary row is `cs` (`half_rot` cosines, then the sines), paired as `rope_pairs.h` says (`step`,
+// `off`); lanes in no pair pass through. Each rotated lane is rounded to `TR`: the cache dtype,
+// so the K bit-matches what `rope_append` STORED and rope-on-read is transparent vs
+// rotate-on-write under greedy decode, or `float` for the int8 store's plain domain.
 //
-// In `attention_via_cache_v2` / `attention_prefill_sdpa_v2_paged`, the 32
-// lanes of a simdgroup split one key's head_dim into `qk_per_thread`-wide
-// contiguous slices, so element `d`'s pair `d + pair_off` lives in lane
-// `simd_lid ± pair_off/qk_per_thread`, same local index — reachable via
-// `simd_shuffle`. MUST be called simdgroup-uniformly; the caller gates on
-// a per-physical-block flag that is uniform across the simdgroup (all
-// lanes process the same key), so there is no shuffle divergence.
-// TK = the KV-cache element type (half / bfloat). The rotated K is rounded
-// back to TK so it bit-matches what `rope_append` STORED — fp16(x0*c - x1*s) —
-// making rope-on-read transparent vs rotate-on-write under greedy decode.
-template <typename TK, typename TCS>
-inline void rope_on_read_k_slice(
-    thread float*    k_loc,          // [qk_per_thread] this lane's K (in/out)
-    uint             qk_per_thread,
-    uint             simd_lid,
-    device const TCS* cos_row,       // cos for the reuse position, [0,half_dim)
-    device const TCS* sin_row,       // sin for the reuse position, [0,half_dim)
-    uint             half_dim,
-    uint             pair_off)
-{
-    const uint base_d        = simd_lid * qk_per_thread;
-    const uint pair_lane_off = pair_off / qk_per_thread;
-    const bool first_side    = base_d < half_dim;
-    const bool second_side   = (base_d >= pair_off) && (base_d < pair_off + half_dim);
-    const uint src_lane      = first_side  ? (simd_lid + pair_lane_off)
-                             : second_side ? (simd_lid - pair_lane_off)
-                                           : simd_lid;
-    // Uniform shuffle: every lane fetches its pair's slice from `src_lane`
-    // (pass-through lanes fetch themselves and discard the result).
-    float k_pair[16];
-    for (uint j = 0; j < qk_per_thread; ++j) {
-        k_pair[j] = simd_shuffle(k_loc[j], src_lane);
-    }
-    if (first_side) {
-        for (uint j = 0; j < qk_per_thread; ++j) {
-            const uint d = base_d + j;                  // rotary index < half_dim
-            const float c = float(cos_row[d]);
-            const float s = float(sin_row[d]);
-            // Round to cache dtype TK to match rope_append's stored fp16.
-            k_loc[j] = float(TK(k_loc[j] * c - k_pair[j] * s)); // x0*c - x1*s
+// The halves meet a partner `off / qk` lanes away, at the same local index. Adjacent lanes meet
+// theirs in this lane's own slice, or, a slice of odd `qk` straddling a pair, as the next lane's
+// first or the previous lane's last. Both read through uniform shuffles: call it
+// simdgroup-uniformly (every caller gates on a per-physical-block flag all lanes share, as they
+// process the same key).
+template <typename TR, typename TCS>
+inline void rope_slice(thread float* x, uint qk, uint simd_lid, device const TCS* cs,
+                       uint half_rot, uint step, uint off) {
+    float p[16];
+    if (step == 1u) {
+        const uint sh = off / qk;
+        const ushort src = ushort(simd_lid * qk < off ? simd_lid + sh : simd_lid - sh);
+        for (uint j = 0; j < qk; ++j) {
+            p[j] = simd_shuffle(x[j], src);
         }
-    } else if (second_side) {
-        for (uint j = 0; j < qk_per_thread; ++j) {
-            const uint d = base_d + j - pair_off;       // rotary index < half_dim
-            const float c = float(cos_row[d]);
-            const float s = float(sin_row[d]);
-            k_loc[j] = float(TK(k_loc[j] * c + k_pair[j] * s)); // x1*c + x0*s
+    } else {
+        const uint s0 = simd_lid * qk;
+        const float next = simd_shuffle_down(x[0], ushort(1));
+        const float prev = simd_shuffle_up(x[qk - 1u], ushort(1));
+        for (uint j = 0; j < qk; ++j) {
+            const uint pe = (s0 + j) ^ 1u;
+            p[j] = pe < s0 ? prev : pe >= s0 + qk ? next : x[pe - s0];
+        }
+    }
+    for (uint j = 0; j < qk; ++j) {
+        const uint e = simd_lid * qk + j;
+        if (rope_first(e, half_rot, step)) {
+            const uint i = e / step;
+            x[j] = float(TR(rope_rotate(x[j], p[j], float(cs[i]), float(cs[half_rot + i])).x));
+        } else if (rope_second(e, half_rot, step, off)) {
+            const uint i = (e - off) / step;
+            x[j] = float(TR(rope_rotate(p[j], x[j], float(cs[i]), float(cs[half_rot + i])).y));
         }
     }
 }
@@ -205,7 +192,7 @@ inline void rope_on_read_k_slice(
 // `base + p` (first side) and k_loc[np + p] = its pair
 // `base + p + head_dim/2` (second side). Both members are in
 // registers, so the rotation needs NO simd_shuffle and NO staging
-// array. Bit-matches `rope_on_read_k_slice` / `rope_append` (round to
+// array. Bit-matches `rope_slice` / `rope_append` (round to
 // the cache dtype TK).
 //
 // FULL NeoX (rot_dim == head_dim): `half_dim == head_dim/2`, so every
@@ -289,15 +276,18 @@ constant constexpr uint ATTN_SPLITS = ATTN_SPLITS_FC_SET ? ATTN_SPLITS_FC : 1u;
 constant constexpr uint ATTN_MERGE_SLICES = 4u;
 constant constexpr uint ATTN_MERGE_STRIDE = 33u;
 
-// 19 / 20  ATTN_FOLD_ROT_DIM / ATTN_FOLD_PAIR_OFF — set: a one-row step's decode attention runs
-//     its KV writer (`MetalFusion::RopedAttention`), roping as the writer would — NeoX pairs
-//     (d, d + pair off), d < rot dim / 2. It ropes its query heads in place, builds the new K/V
-//     row in threadgroup memory, where the key loop reads the step's own key, and the threadgroup
+// 19 / 20 / 23  ATTN_FOLD_ROT_DIM / ATTN_FOLD_PAIR_OFF / ATTN_FOLD_PAIR_STEP — set: a one-row
+//     step's decode attention runs its KV writer (`MetalFusion::RopedAttention`), roping as the
+//     writer would — pair d (d < rot dim / 2) the lanes (d · step, d · step + pair off), the
+//     step 1 when 23 is unset (`rope_pair_rotate`). It ropes its query heads in place, builds
+//     the new K/V row in threadgroup memory, where the key loop reads the step's own key, and the threadgroup
 //     owning the KV head writes the row to the cache and, reading int8, encodes it into the
 //     int8 store, exactly as `rope_append_*` does. Buffers 17, 18, 19, 21: the raw K and V rows,
 //     the positions and the writer's rotary table.
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_FOLD_ROT_DIM, 19);
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_FOLD_PAIR_OFF, 20);
+SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_FOLD_PAIR_STEP_FC, 23);
+constant constexpr uint ATTN_FOLD_PAIR_STEP = ATTN_FOLD_PAIR_STEP_FC_SET ? ATTN_FOLD_PAIR_STEP_FC : 1u;
 constant constexpr bool ATTN_FOLD = ATTN_FOLD_ROT_DIM_SET;
 constant constexpr uint ATTN_FOLD_DIM = ATTN_FOLD ? ATTN_HEAD_DIM : 1u;
 
@@ -365,8 +355,8 @@ inline void attn_rope_on_read(thread float* k_loc, uint qk_per_thread, uint simd
         rope_on_read_k_pairs_inlane<T>(k_loc, qk_per_thread, simd_lid,
                                        cos_row, sin_row, half_dim);
     } else {
-        rope_on_read_k_slice<T>(k_loc, qk_per_thread, simd_lid,
-                                cos_row, sin_row, half_dim, ATTN_PAIR_OFF);
+        rope_slice<T>(k_loc, qk_per_thread, simd_lid, cos_row, half_dim, ATTN_PAIR_STEP,
+                      ATTN_PAIR_OFF);
     }
 }
 
@@ -687,10 +677,7 @@ template <typename T>
         for (uint p = tid; p < heads * half_rot; p += uint(BN * BD)) {
             device T* qh = q_own + (p / half_rot) * head_dim;
             const uint d = p % half_rot;
-            const float2 r = rope_rotate(float(qh[d]), float(qh[pair_off + d]), float(cos_row[d]),
-                                         float(sin_row[d]));
-            qh[d] = T(r.x);
-            qh[pair_off + d] = T(r.y);
+            rope_pair_rotate<T>(qh, d, ATTN_FOLD_PAIR_STEP, pair_off, cos_row, sin_row);
         }
         threadgroup T* fk = fold_kv;
         threadgroup T* fv = fold_kv + ATTN_FOLD_DIM;
@@ -702,10 +689,7 @@ template <typename T>
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const bool skip_k_rot = (ATTN_ROR != 0u) && ((fold_slot & 0x80000000u) != 0u);
         if (tid < half_rot && !skip_k_rot) {
-            const float2 r = rope_rotate(float(fk[tid]), float(fk[pair_off + tid]),
-                                         float(cos_row[tid]), float(sin_row[tid]));
-            fk[tid] = T(r.x);
-            fk[pair_off + tid] = T(r.y);
+            rope_pair_rotate<T>(fk, tid, ATTN_FOLD_PAIR_STEP, pair_off, cos_row, sin_row);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         if (q_head_idx % group_ratio == 0u && fold_slot != 0xFFFFFFFFu) {
@@ -1069,8 +1053,9 @@ template <typename T>
     static_assert(sizeof(T) && D_OK, "a coded head dim (kv_coded_head)");
     static_assert(sizeof(T) && NSG % SG == 0u, "the simdgroups tile into whole key groups");
     static_assert(sizeof(T) && ATTN_BLOCK_SIZE % KB == 0u, "a key block in one KV block");
-    static_assert(sizeof(T) && (ATTN_ROR == 0u || ATTN_PAIR_OFF % QK == 0u),
-                  "a rotary pair's partner a whole lane stride away");
+    static_assert(sizeof(T) &&
+                      (ATTN_ROR == 0u || ATTN_PAIR_STEP != 1u || ATTN_PAIR_OFF % QK == 0u),
+                  "the halves' partner a whole lane stride away");
     const uint num_q = ATTN_NUM_Q_HEADS;
     const uint num_kv = ATTN_NUM_KV_HEADS;
     const uint bs = ATTN_BLOCK_SIZE;
@@ -1113,19 +1098,8 @@ template <typename T>
         if (!ATTN_FOLD) {
             return float(qh[e]);
         }
-        const uint half_rot = ATTN_FOLD_ROT_DIM / 2u;
-        const uint off = ATTN_FOLD_PAIR_OFF;
-        device const T* c = fold_cos_sin + fold_pos * ATTN_FOLD_ROT_DIM;
-        if (e < half_rot) {
-            return float(T(rope_rotate(float(qh[e]), float(qh[off + e]), float(c[e]),
-                                       float(c[half_rot + e])).x));
-        }
-        if (e >= off && e < off + half_rot) {
-            const uint d = e - off;
-            return float(T(rope_rotate(float(qh[d]), float(qh[e]), float(c[d]),
-                                       float(c[half_rot + d])).y));
-        }
-        return float(qh[e]);
+        return rope_lane<T>(qh, e, ATTN_FOLD_ROT_DIM / 2u, ATTN_FOLD_PAIR_STEP, ATTN_FOLD_PAIR_OFF,
+                            fold_cos_sin + fold_pos * ATTN_FOLD_ROT_DIM);
     };
     // The fold's KV row in `fold_kv` (K, then V), K roped unless its block is a span's.
     auto build_row = [&]() {
@@ -1140,10 +1114,7 @@ template <typename T>
         const bool skip_k_rot = (ATTN_ROR != 0u) && ((slot & 0x80000000u) != 0u);
         if (tid < half_rot && !skip_k_rot) {
             device const T* c = fold_cos_sin + fold_pos * ATTN_FOLD_ROT_DIM;
-            const float2 r = rope_rotate(float(fk[tid]), float(fk[off + tid]), float(c[tid]),
-                                         float(c[half_rot + tid]));
-            fk[tid] = T(r.x);
-            fk[off + tid] = T(r.y);
+            rope_pair_rotate<T>(fk, tid, ATTN_FOLD_PAIR_STEP, off, c, c + half_rot);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     };
@@ -1232,23 +1203,10 @@ template <typename T>
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // A plain-domain K row in this lane's elements `lane·QK + j`, re-roped to key `i` when its
-    // block holds K unrotated (the partner of element e sits ATTN_PAIR_OFF / QK lanes away).
+    // block holds K unrotated.
     auto rope_row = [&](thread float* x, uint i) {
-        const uint half_rot = ATTN_ROT_DIM / 2u;
-        const uint sh = ATTN_PAIR_OFF / QK;
-        const bool first = simd_lid * QK < ATTN_PAIR_OFF;
-        const ushort src = ushort(first ? simd_lid + sh : simd_lid - sh);
-        device const T* c = cos_sin + i * ATTN_ROT_DIM;
-        for (uint j = 0; j < QK; ++j) {
-            const uint e = simd_lid * QK + j;
-            const float p = simd_shuffle(x[j], src);
-            if (e < half_rot) {
-                x[j] = rope_rotate(x[j], p, float(c[e]), float(c[half_rot + e])).x;
-            } else if (e >= ATTN_PAIR_OFF && e < ATTN_PAIR_OFF + half_rot) {
-                const uint d = e - ATTN_PAIR_OFF;
-                x[j] = rope_rotate(p, x[j], float(c[d]), float(c[half_rot + d])).y;
-            }
-        }
+        rope_slice<float>(x, QK, simd_lid, cos_sin + i * ATTN_ROT_DIM, ATTN_ROT_DIM / 2u,
+                          ATTN_PAIR_STEP, ATTN_PAIR_OFF);
     };
     // Every query head's score against a plain K row, on every lane.
     auto plain_scores = [&](thread float* x, thread float* s) {
@@ -1739,11 +1697,8 @@ SCRATCHY_KERNEL(attention_decode_gqa_int8_bf16_specialized, attention_decode_gqa
             for (uint j = 0; j < qk_per_thread; ++j) {
                 k_loc[j] = U(k_ptr[j]);
             }
-            const uint half_dim = ATTN_ROT_DIM / 2u;
-            device const half* cos_row = cos_sin + i * ATTN_ROT_DIM;
-            device const half* sin_row = cos_row + half_dim;
-            rope_on_read_k_slice<half>(k_loc, qk_per_thread, simd_lid,
-                                 cos_row, sin_row, half_dim, ATTN_PAIR_OFF);
+            rope_slice<half>(k_loc, qk_per_thread, simd_lid, cos_sin + i * ATTN_ROT_DIM,
+                           ATTN_ROT_DIM / 2u, ATTN_PAIR_STEP, ATTN_PAIR_OFF);
             for (uint j = 0; j < qk_per_thread; ++j) {
                 score += q_reg[j] * k_loc[j];
             }
@@ -1978,11 +1933,8 @@ SCRATCHY_KERNEL(attention_decode_gqa_int8_bf16_specialized, attention_decode_gqa
             for (uint j = 0; j < qk_per_thread; ++j) {
                 k_loc[j] = U(k_ptr[j]);
             }
-            const uint half_dim = ATTN_ROT_DIM / 2u;
-            device const bfloat* cos_row = cos_sin + i * ATTN_ROT_DIM;
-            device const bfloat* sin_row = cos_row + half_dim;
-            rope_on_read_k_slice<bfloat>(k_loc, qk_per_thread, simd_lid,
-                                 cos_row, sin_row, half_dim, ATTN_PAIR_OFF);
+            rope_slice<bfloat>(k_loc, qk_per_thread, simd_lid, cos_sin + i * ATTN_ROT_DIM,
+                           ATTN_ROT_DIM / 2u, ATTN_PAIR_STEP, ATTN_PAIR_OFF);
             for (uint j = 0; j < qk_per_thread; ++j) {
                 score += q_reg[j] * k_loc[j];
             }
@@ -2050,7 +2002,7 @@ SCRATCHY_KERNEL(attention_decode_gqa_int8_bf16_specialized, attention_decode_gqa
 // the gqa_shared twin of `rope_once_{steel,nax}`; head_dim 512 (gemma4 global)
 // has no steel instantiation, so the steel/NAX rope-once symbols don't cover
 // it. Unlike those (template BLOCK_SIZE_), this reads ATTN_HEAD_DIM /
-// ATTN_BLOCK_SIZE / ATTN_NUM_KV_HEADS / ATTN_ROT_DIM / ATTN_PAIR_OFF /
+// ATTN_BLOCK_SIZE / ATTN_NUM_KV_HEADS / ATTN_ROT_DIM / ATTN_PAIR_OFF / ATTN_PAIR_STEP /
 // ATTN_BLOCKS_PER_CHUNK / ATTN_MAX_BLOCKS_PER_SEQ from baked constants, so
 // one symbol covers any (head_dim, block_size) the gqa_shared kernel takes
 // (gemma4 global: hd 512, bs 32).
@@ -2065,7 +2017,7 @@ SCRATCHY_KERNEL(attention_decode_gqa_int8_bf16_specialized, attention_decode_gqa
 //
 // Grid: gid.y = logical block index; gid.x decodes to
 //   (kv_head, token_in_block, rotary pair index d in [0, rot_dim/2)).
-// A thread ropes the PAIR (d, d+pair_off) of one K row. Rows whose block is
+// A thread ropes pair d of one K row (`rope_once_pair`). Rows whose block is
 // NOT flagged unrotated (block_table bit 31 clear) are COPIED through
 // unchanged so the scratch is a complete K image either way (the attention
 // always reads the scratch when ATTN_K_SCRATCH is set). Bit-exact with
@@ -2142,34 +2094,10 @@ inline void rope_once_gqa_shared_body(
     const bool past_len = pos >= kv_len;
     const bool flagged  = (bt_raw & 0x80000000u) != 0u;
 
-    // Pass-through copy of all NON-rotated head dims (proportional rope leaves
-    // dims outside {[0,half_dim) ∪ [pair_off,pair_off+half_dim)} untouched).
-    // Thread d==0 mirrors them once. For full NeoX (rot_dim==head_dim) this
-    // loop is empty (every dim is in a rotary pair).
-    if (d == 0u) {
-        for (uint dd = 0u; dd < head_dim; dd++) {
-            const bool is_low  = dd < half_dim;
-            const bool is_high = (dd >= pair_off) && (dd < pair_off + half_dim);
-            if (!is_low && !is_high) dst_row[dd] = k_row[dd];
-        }
-    }
-
-    if (past_len || !flagged) {
-        // Padding row (attention masks it) OR a block stored rotated already
-        // (non-span) — copy the rotary pair through unchanged.
-        dst_row[d]            = k_row[d];
-        dst_row[pair_off + d] = k_row[pair_off + d];
-        return;
-    }
-
-    // Re-rope the (d, pair_off+d) pair to absolute position `pos`.
-    const device T* cr = cos_sin + pos * rot_dim;
-    const float c  = float(cr[d]);
-    const float s  = float(cr[half_dim + d]);
-    const float x0 = float(k_row[d]);
-    const float x1 = float(k_row[pair_off + d]);
-    dst_row[d]            = T(x0 * c - x1 * s);
-    dst_row[pair_off + d] = T(x1 * c + x0 * s);
+    // Padding rows (attention masks them) and blocks stored rotated already (non-span) are
+    // copied through unchanged.
+    rope_once_pair<T>(dst_row, k_row, head_dim, d, half_dim, ATTN_PAIR_STEP, pair_off,
+                      cos_sin + pos * rot_dim, !past_len && flagged);
 }
 
 #if SCRATCHY_COMPILES(rope_once_gqa_shared_f16_specialized)
@@ -2396,21 +2324,14 @@ kernel void attention_prefill_sdpa_gqa_shared_f16_specialized(
             if (ATTN_ROR != 0u && ATTN_KSCR == 0u) {
                 if (blk_do_rot) {
                     const uint half_dim = ATTN_ROT_DIM / 2u;
-                    const uint pair_off = ATTN_PAIR_OFF;
                     const uint npairs   = stage * half_dim;
                     for (uint idx = tid.x; idx < npairs; idx += tg_threads) {
                         const uint kk  = idx / half_dim;
                         const uint d   = idx % half_dim;
                         const uint key = base_key + kk;
                         device const half* cos_row = cos_sin + key * ATTN_ROT_DIM;
-                        device const half* sin_row = cos_row + half_dim;
-                        const float c  = float(cos_row[d]);
-                        const float s  = float(sin_row[d]);
-                        const uint  b  = kk * head_dim;
-                        const float x0 = float(kv_smem[b + d]);
-                        const float x1 = float(kv_smem[b + pair_off + d]);
-                        kv_smem[b + d]            = half(x0 * c - x1 * s);
-                        kv_smem[b + pair_off + d] = half(x1 * c + x0 * s);
+                        rope_pair_rotate<half>(kv_smem + kk * head_dim, d, ATTN_PAIR_STEP,
+                                              ATTN_PAIR_OFF, cos_row, cos_row + half_dim);
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2676,21 +2597,14 @@ kernel void attention_prefill_sdpa_gqa_shared_bf16_specialized(
             if (ATTN_ROR != 0u && ATTN_KSCR == 0u) {
                 if (blk_do_rot) {
                     const uint half_dim = ATTN_ROT_DIM / 2u;
-                    const uint pair_off = ATTN_PAIR_OFF;
                     const uint npairs   = stage * half_dim;
                     for (uint idx = tid.x; idx < npairs; idx += tg_threads) {
                         const uint kk  = idx / half_dim;
                         const uint d   = idx % half_dim;
                         const uint key = base_key + kk;
                         device const bfloat* cos_row = cos_sin + key * ATTN_ROT_DIM;
-                        device const bfloat* sin_row = cos_row + half_dim;
-                        const float c  = float(cos_row[d]);
-                        const float s  = float(sin_row[d]);
-                        const uint  b  = kk * head_dim;
-                        const float x0 = float(kv_smem[b + d]);
-                        const float x1 = float(kv_smem[b + pair_off + d]);
-                        kv_smem[b + d]            = bfloat(x0 * c - x1 * s);
-                        kv_smem[b + pair_off + d] = bfloat(x1 * c + x0 * s);
+                        rope_pair_rotate<bfloat>(kv_smem + kk * head_dim, d, ATTN_PAIR_STEP,
+                                              ATTN_PAIR_OFF, cos_row, cos_row + half_dim);
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);

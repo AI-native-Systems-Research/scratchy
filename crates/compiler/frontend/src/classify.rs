@@ -16,7 +16,7 @@ use crate::classified::{
     BoolPred, Bound, Expr, ExternKind, LocalId, LocalTable, OpKind, Prelude, Program, Stmt,
     WeightTable,
 };
-use crate::dim::{Dim, canonical_mul};
+use crate::dim::{Dim, canonical_add, canonical_mul};
 
 pub type ClassifyResult<T> = Result<T, syn::Error>;
 
@@ -33,6 +33,7 @@ fn dimspec_to_dim(s: &ast::DimSpec) -> Dim {
         ast::DimSpec::Div(num, den) => {
             Dim::Div(Box::new(dimspec_to_dim(num)), Box::new(dimspec_to_dim(den)))
         }
+        ast::DimSpec::Add(a, b) => canonical_add(vec![dimspec_to_dim(a), dimspec_to_dim(b)]),
     }
 }
 
@@ -75,6 +76,7 @@ pub fn classify_with(ast: &ast::Ast, prelude: Prelude) -> ClassifyResult<Program
         weights: cx.weights,
         reshape_targets: cx.reshape_targets,
         dim_casts: cx.dim_casts,
+        split_widths: cx.split_widths,
         prelude,
         decoder_safetensors_prefix: None,
         weight_leaf_renames: Vec::new(),
@@ -97,6 +99,8 @@ struct Ctx {
     reshape_targets: HashMap<LocalId, Vec<Dim>>,
     /// `x = as_dim(y, <bound>)`s accumulated during classify (`Program::dim_casts`).
     dim_casts: HashMap<LocalId, Dim>,
+    /// Each `(a, b) = split(x, [wa, wb])` part's width (`Program::split_widths`).
+    split_widths: HashMap<LocalId, Dim>,
 }
 
 impl Ctx {
@@ -173,6 +177,33 @@ impl Ctx {
                 value,
                 line,
             } => {
+                // `(a, b) = split(source, [wa, wb])`, the one place an `ast::Expr::Split` is
+                // admitted: each bound local's width is threaded into `program.split_widths`, and
+                // the classified Stmt is a Split OpKind call, as `reshape`'s is above.
+                if let ast::Expr::Split {
+                    source,
+                    widths: [wa, wb],
+                } = value
+                {
+                    let source = self.classify_expr(source)?;
+                    let [ta, tb] = targets.as_slice() else {
+                        return Err(syn::Error::new(
+                            proc_macro2::Span::call_site(),
+                            "`split(source, [wa, wb])` binds its two parts, `(a, b) = …`",
+                        ));
+                    };
+                    let a = self.bind(ta.clone(), *line);
+                    let b = self.bind(tb.clone(), *line);
+                    self.split_widths.insert(a, dimspec_to_dim(wa));
+                    self.split_widths.insert(b, dimspec_to_dim(wb));
+                    return Ok(Stmt::AssignTuple {
+                        targets: vec![a, b],
+                        value: Expr::Call {
+                            op: OpKind::Split,
+                            args: vec![source],
+                        },
+                    });
+                }
                 let value = self.classify_expr(value)?;
                 let ids = targets
                     .iter()
@@ -500,6 +531,11 @@ impl Ctx {
             ast::Expr::Reshape { .. } => Err(syn::Error::new(
                 proc_macro2::Span::call_site(),
                 "`reshape(source, [..])` may only appear as the top-level RHS of an assignment",
+            )),
+            // Likewise `split(...)`: its widths ride the tuple assignment that binds its parts.
+            ast::Expr::Split { .. } => Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "`split(source, [wa, wb])` may only appear as the whole RHS of `(a, b) = …`",
             )),
         }
     }
@@ -1214,6 +1250,44 @@ mod tests {
             }
             other => panic!("expected Dim::Mul for second dim, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn split_records_each_part_width() {
+        let p = classify_src(
+            "x = embed(input_ids, embed_tokens); \
+             (a, b) = split(x, [kv_lora_rank, qk_nope_head_dim + qk_rope_head_dim]);",
+        );
+        let Stmt::AssignTuple {
+            targets,
+            value: Expr::Call { op, .. },
+        } = &p.statements[1]
+        else {
+            panic!(
+                "expected the split's tuple assignment, got {:?}",
+                p.statements[1]
+            );
+        };
+        assert_eq!(*op, OpKind::Split);
+        let widths: Vec<&Dim> = targets.iter().map(|t| &p.split_widths[t]).collect();
+        assert_eq!(widths[0], &Dim::Bound("kv_lora_rank".into()));
+        assert_eq!(
+            widths[1],
+            &canonical_add(vec![
+                Dim::Bound("qk_nope_head_dim".into()),
+                Dim::Bound("qk_rope_head_dim".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn nested_split_is_rejected() {
+        // Nested, a split's parts have no locals to key their widths on.
+        let err = classify_err("y = add(split(input_ids, [p, q]), input_ids);");
+        assert!(
+            err.to_string().contains("whole RHS of `(a, b) = …`"),
+            "{err}"
+        );
     }
 
     #[test]

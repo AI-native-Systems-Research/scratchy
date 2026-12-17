@@ -1,7 +1,7 @@
 {
   "target_embed_tokens": ["vocab_size", "backbone_hidden_size"],
   "lm_head": ["hidden_size", "vocab_size"],
-  "pre_projection": ["2 * backbone_hidden_size", "hidden_size"],
+  "pre_projection": ["backbone_hidden_size + backbone_hidden_size", "hidden_size"],
   "post_projection": ["hidden_size", "backbone_hidden_size"],
   "norm": ["hidden_size"],
   "input_layernorm": ["hidden_size"],

@@ -16,9 +16,10 @@ pub use scratchy_ir::{KvOffset, KvOffsets};
 use scratchy_subtile::handoff::WeightKind;
 /// A KV writer's geometry class on hybrid sliding/global arches is its layer's [`AttnMask`]
 /// (`Causal` takes the `GLOBAL_*` consts, `SlidingWindow` the base ones; on uniform arches the two
-/// are equal), and a rope pairs a head's lanes as its [`RopeFormTag`] says — the tape's own types.
+/// are equal) — the tape's own types. A rope pairs a head's lanes as the model's facts say
+/// (`RopePairing`), for every writer and reader alike, so no step states it.
 pub use scratchy_subtile::subtile_ir::{
-    AttnMask, ExpertBundle, ExpertProj, GatedAct, KvOperand, RopeFormTag, RouterBundle, UngatedAct,
+    AttnMask, ExpertBundle, ExpertProj, GatedAct, KvOperand, RouterBundle, UngatedAct,
 };
 
 pub use super::lowered::ActivationWidth;
@@ -265,8 +266,7 @@ pub enum MetalStep {
     SampledLogits(Slot, Slot, LogitOp, ActivationWidth),
     /// `(delta, residual, width)`: `residual += delta`.
     Add(Slot, Slot, ActivationWidth),
-    /// `(q, k, v, q_out, k_out, v_out, layer, pairing, class, kv_offsets, write)`: rope + paged KV
-    /// write.
+    /// `(q, k, v, q_out, k_out, v_out, layer, class, kv_offsets, write)`: rope + paged KV write.
     RopeAppend(
         Slot,
         Slot,
@@ -275,13 +275,12 @@ pub enum MetalStep {
         Slot,
         Slot,
         LayerId,
-        RopeFormTag,
         AttnMask,
         KvOffsets,
         KvWrite,
     ),
-    /// `(q, k, v, q_out, k_out, v_out, layer, pairing, class, write)`: [`MetalStep::RopeAppend`]
-    /// with the per-head q/k norms and the v unit norm folded in; in-slots are the raw projections.
+    /// `(q, k, v, q_out, k_out, v_out, layer, class, write)`: [`MetalStep::RopeAppend`] with the
+    /// per-head q/k norms and the v unit norm folded in; in-slots are the raw projections.
     RopeAppendNormed(
         Slot,
         Slot,
@@ -290,21 +289,20 @@ pub enum MetalStep {
         Slot,
         Slot,
         LayerId,
-        RopeFormTag,
         AttnMask,
         KvWrite,
     ),
     /// `(k, v, layer, class, offsets, write)`: paged KV write of the un-rotated projections
     /// (and, coded, their encode into the packed store).
     KvAppend(Slot, Slot, LayerId, AttnMask, KvOffsets, KvWrite),
-    /// `(q, out, layer, pairing)`: decode attention over the paged cache.
-    AttentionViaCache(Slot, Slot, LayerId, RopeFormTag),
-    /// `(q, out, layer, pairing)`: sliding-window decode attention.
-    SlidingAttentionViaCache(Slot, Slot, LayerId, RopeFormTag),
-    /// `(q, out, layer, pairing)`: prefill attention over the paged cache.
-    AttentionPrefillPaged(Slot, Slot, LayerId, RopeFormTag),
-    /// `(q, out, layer, pairing)`: sliding-window prefill attention.
-    SlidingAttentionPrefillPaged(Slot, Slot, LayerId, RopeFormTag),
+    /// `(q, out, layer)`: decode attention over the paged cache.
+    AttentionViaCache(Slot, Slot, LayerId),
+    /// `(q, out, layer)`: sliding-window decode attention.
+    SlidingAttentionViaCache(Slot, Slot, LayerId),
+    /// `(q, out, layer)`: prefill attention over the paged cache.
+    AttentionPrefillPaged(Slot, Slot, LayerId),
+    /// `(q, out, layer)`: sliding-window prefill attention.
+    SlidingAttentionPrefillPaged(Slot, Slot, LayerId),
     /// `(q, k, v, out)`: bidirectional encoder attention.
     EncoderAttention(Slot, Slot, Slot, Slot),
     /// `(q, k, v, out, segments)`: vision variable-length attention.
@@ -320,8 +318,8 @@ pub enum MetalStep {
     GateSplit(Slot, Slot, Slot),
     /// `(attn, gate, out)`: `attn * sigmoid(gate)`.
     GateApply(Slot, Slot, Slot),
-    /// `(a, b, out, width)`: `out[t] = a[t] ++ b[t]`, each operand `width` wide.
-    Concat(Slot, Slot, Slot, ActivationWidth),
+    /// `(a, b, out, left, right)`: `out[t] = a[t] ++ b[t]`, `a` `left` wide and `b` `right`.
+    Concat(Slot, Slot, Slot, ActivationWidth, ActivationWidth),
     /// `(routed, shared, gate, out)`: `routed + shared * sigmoid(gate)`.
     GateScale(Slot, Slot, Slot, Slot),
     /// `(in, slot)`: `in`'s rows copied into their block of the rows a drafter reads of its
@@ -369,9 +367,9 @@ pub enum MetalStep {
     /// into the dense scratch its attention of `class` reads, at the class's geometry. Its site is
     /// the writer's.
     KvStage(KvOperand, LayerId, AttnMask),
-    /// `(q, out, layer, pairing, class)`: the decode attention of `class`, read straight off the
-    /// int8 store into `out`. Its site is the writer's.
-    AttnPackedKv(Slot, Slot, LayerId, RopeFormTag, AttnMask),
+    /// `(q, out, layer, class)`: the decode attention of `class`, read straight off the int8 store
+    /// into `out`. Its site is the writer's.
+    AttnPackedKv(Slot, Slot, LayerId, AttnMask),
     /// One step of the result matmul's sampled rows: each lowers from how its matmul does (its
     /// site is the matmul's).
     SampleRows(SampledMatmul, SampleRowsStep),
@@ -880,10 +878,10 @@ impl MetalStep {
             | S::FusedGateUpSiluMul(_, _, l)
             | S::FusedGateUpGeluMul(_, _, l)
             | S::PackedGatedQmv(PackedMatmul { layer: l, .. }, _)
-            | S::AttentionViaCache(_, _, l, _)
-            | S::SlidingAttentionViaCache(_, _, l, _)
-            | S::AttentionPrefillPaged(_, _, l, _)
-            | S::SlidingAttentionPrefillPaged(_, _, l, _)
+            | S::AttentionViaCache(_, _, l)
+            | S::SlidingAttentionViaCache(_, _, l)
+            | S::AttentionPrefillPaged(_, _, l)
+            | S::SlidingAttentionPrefillPaged(_, _, l)
             | S::NormAddScalarMul(_, _, _, l, _)
             | S::NormAdd(_, _, _, RowNorm { layer: l, .. }, _)
             | S::RopeAppend(_, _, _, _, _, _, l, ..)

@@ -90,6 +90,26 @@ impl<A: DimType, B: DimType> DimType for Add<A, B> {
     }
 }
 
+/// A sum written in its parts' order (`Add<A, B>`), as [`canonical_add`] orders `A` before `B`.
+pub enum InOrder {}
+
+/// A sum written in its parts' reverse order (`Add<B, A>`), as [`canonical_add`] orders `B`
+/// before `A`.
+pub enum Reversed {}
+
+/// `Self` is the sum of exactly `A` and `B`, its parts in `Order` ([`InOrder`] or [`Reversed`]):
+/// the law a split's source states. A sum is written in [`canonical_add`]'s order, which need not
+/// be the split's, so the order is a parameter of the law rather than a second sum type.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not the sum of `{A}` and `{B}`",
+    label = "a split's source is exactly its two parts side by side"
+)]
+pub trait SumOf<A, B, Order> {}
+
+impl<A, B> SumOf<A, B, InOrder> for Add<A, B> {}
+
+impl<A, B> SumOf<A, B, Reversed> for Add<B, A> {}
+
 /// A literal dim, `N`.
 pub enum Lit<const N: u64> {}
 
@@ -419,7 +439,7 @@ pub mod ops {
     use super::{Act, Add, BlockTable, CuSeqlens, Div, KvCache, Lit, MaxSeqlen, Mul, PhantomData};
     use super::{ExpertBank, ExpertBiases, Experts, GdnMixer, LatentExperts, MambaMixer};
     use super::{KvLoraRank, NumAttentionHeads, QkNopeHeadDim, QkRopeHeadDim};
-    use super::{Rotary, RowIndex, Scalar, Tokens, W1, W2, W3};
+    use super::{Rotary, RowIndex, Scalar, SumOf, Tokens, W1, W2, W3};
     use super::{RoutedAt, ScaledRouter, Swiglu};
 
     // ── Weight bundles: each kind's constructor over its roles (derived by `bundles::derive`,
@@ -645,8 +665,9 @@ pub mod ops {
         expert_in
     }
 
-    /// `concat(a: [T, D], b: [T, D]) -> [T, D · 2]`: two row sets of one width, side by side.
-    pub fn concat<T, D>(_a: Act<T, D>, _b: Act<T, D>) -> Act<T, Mul<D, Lit<2>>> {
+    /// `concat(a: [T, A], b: [T, B]) -> [T, A + B]`: two row sets side by side, `a`'s columns then
+    /// `b`'s.
+    pub fn concat<T, A, B>(_a: Act<T, A>, _b: Act<T, B>) -> Act<T, Add<A, B>> {
         Act(PhantomData)
     }
 
@@ -834,12 +855,10 @@ pub mod ops {
         Act(PhantomData)
     }
 
-    /// `mla_split(kv_a: [T, Lr + Rd]) -> ([T, Lr], [T, Rd])`: a multi-head latent attention's
-    /// compressed projection, its latent (`kv_lora_rank`) then the one rope key every head shares
-    /// (`qk_rope_head_dim`).
-    pub fn mla_split<T>(
-        _kv_a: Act<T, Add<KvLoraRank, QkRopeHeadDim>>,
-    ) -> (Act<T, KvLoraRank>, Act<T, QkRopeHeadDim>) {
+    /// `split(x: [T, A + B], [A, B]) -> ([T, A], [T, B])`: `x`'s first `A` columns, then its next
+    /// `B`. `x` is exactly `A + B` wide (`S: SumOf<A, B, O>`), written in [`canonical_add`]'s
+    /// order `O`, which the typed emit states.
+    pub fn split<T, A, B, S: SumOf<A, B, O>, O>(_x: Act<T, S>) -> (Act<T, A>, Act<T, B>) {
         (Act(PhantomData), Act(PhantomData))
     }
 

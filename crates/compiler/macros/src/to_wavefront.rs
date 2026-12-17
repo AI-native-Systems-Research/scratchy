@@ -1250,9 +1250,9 @@ pub fn lower_decode_to_wavefront(
                     SubOp::rope_rotate(head_dim),
                     vec![q, InputRef::Ext(cos_q), InputRef::Ext(sin_q)],
                 );
-                let pairing = match node.op {
-                    OpKind::RopeAppendInterleaved => RopeFormTag::Interleaved,
-                    _ => RopeFormTag::NeoX,
+                let pairing = match node.op.ropes_adjacent_lanes() {
+                    true => RopeFormTag::Interleaved,
+                    false => RopeFormTag::NeoX,
                 };
                 let ki = bx.push_op(
                     // `Causal` by default; the consuming attention arm backpatches
@@ -1800,7 +1800,21 @@ pub fn lower_decode_to_wavefront(
                 let a = bx.input_at(tile, 0)?;
                 let b = bx.input_at(tile, 1)?;
                 let cols = bx.out_cols(tile, 0, "concat cols")?;
-                let op = SubOp::Concat { cols: cols.len() };
+                // Each operand's width, off the tile that produces it: `a`'s columns, then `b`'s.
+                let [left, right] = [0, 1].map(|k| match node.inputs.get(k) {
+                    Some(FufInput::Tile { id, slot }) => bx
+                        .out_cols(*id, usize::from(*slot), "concat operand cols")
+                        .map(|w| w.len()),
+                    _ => Err(BridgeError::MalformedOp {
+                        tile,
+                        op: node.op,
+                        detail: "a concat operand is not a tile",
+                    }),
+                });
+                let op = SubOp::Concat {
+                    left: left?,
+                    right: right?,
+                };
                 let idx = bx.push_own(op, vec![a, b], cols.dim());
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
@@ -1813,12 +1827,12 @@ pub fn lower_decode_to_wavefront(
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
-            // mla_split(kv_a) → (kv_latent, k_pe): two column windows of the compressed
-            // projection, the latent then the shared rope key.
-            OpKind::MlaSplit => {
+            // (a, b) = split(x, [wa, wb]): two column windows of `x`, its first `wa` columns then
+            // its next `wb`.
+            OpKind::Split => {
                 let x = bx.input_at(tile, 0)?;
-                let latent = bx.out_cols(tile, 0, "mla_split latent cols")?;
-                let rope = bx.out_cols(tile, 1, "mla_split k_pe cols")?;
+                let latent = bx.out_cols(tile, 0, "split first cols")?;
+                let rope = bx.out_cols(tile, 1, "split second cols")?;
                 let a = bx.push_own(
                     SubOp::SliceCols {
                         offset: 0,

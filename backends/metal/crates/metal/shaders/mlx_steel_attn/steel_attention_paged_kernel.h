@@ -48,6 +48,7 @@
 #include "attn.h"
 #include "paged_loader.h"
 #include "attn_ops.h"
+#include "rope_pairs.h"
 
 using namespace mlx::steel;
 
@@ -99,15 +100,18 @@ SCRATCHY_CONSTANT_OPTIONAL(int, ATTN_PAGED_WINDOW, 7);
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_DEBUG_MODE, 99);
 
 // Rope-on-read (spans): same slots/semantics as ATTN_ROT_DIM /
-// ATTN_PAIR_OFF / ATTN_ROPE_ON_READ in attention.metal. Optional — the
+// ATTN_PAIR_OFF / ATTN_ROPE_ON_READ / ATTN_PAIR_STEP in attention.metal. Optional — the
 // slot's `_SET` flag folds the scratch K-source (and
 // buffer 7, the pre-roped K scratch) away when unset, so non-spans steel
 // pipelines are byte-identical. ROPE_ON_READ selects the scratch K-source
-// in `attention_paged` (the K is pre-roped by `rope_once_steel`); rot_dim/
-// pair_off are consumed only by the `rope_once_steel` kernel.
+// in `attention_paged` (the K is pre-roped by `rope_once_steel`); rot_dim and
+// the pairing (`rope_pairs.h`) are consumed only by the `rope_once_steel` kernel.
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_ROT_DIM, 8);
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_PAIR_OFF, 9);
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_ROPE_ON_READ, 10);
+SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_PAIR_STEP_FC, 15);
+constant constexpr uint ATTN_PAGED_PAIR_STEP =
+    ATTN_PAGED_PAIR_STEP_FC_SET ? ATTN_PAGED_PAIR_STEP_FC : 1u;
 constant bool  ATTN_PAGED_ROR_DEFINED = ATTN_PAGED_ROPE_ON_READ_SET;
 constant uint  ATTN_PAGED_ROR = ATTN_PAGED_ROR_DEFINED ? ATTN_PAGED_ROPE_ON_READ : 0u;
 
@@ -160,8 +164,8 @@ constant bool  ATTN_PAGED_SINKS_ON = ATTN_PAGED_SINKS_SET;
 // is read by `attention_paged` via `PagedBlockLoaderT`'s dense-scratch resolve.
 //
 // Grid: tid.y = logical block index; tid.x decodes to (kv_head, token_in_block,
-// rotary pair index d in [0, rot_dim/2)). A thread ropes the PAIR (d, d+pair_off)
-// of one K row. Rows whose block is NOT flagged unrotated (block_table bit 31
+// rotary pair index d in [0, rot_dim/2)). A thread ropes pair d of one K row
+// (`rope_once_pair`). Rows whose block is NOT flagged unrotated (block_table bit 31
 // clear) are COPIED through unchanged so the scratch is a complete K image
 // either way (the attention always reads the scratch when ROR is on). Bit-exact
 // with `rope_append` / `cpu_rope_k` (round to T on store).
@@ -224,34 +228,10 @@ void rope_once_steel_kernel(
   const bool flagged =
       (uint(row_block_table[logical_block]) & 0x80000000u) != 0u;
 
-  // Pass-through copy of all NON-rotated head dims (proportional rope leaves
-  // dims outside {[0,half_dim) ∪ [pair_off,pair_off+half_dim)} untouched).
-  // Thread d==0 mirrors them once. For full NeoX (rot_dim==head_dim) this
-  // loop is empty (every dim is in a rotary pair).
-  if (d == 0u) {
-    for (uint dd = 0u; dd < uint(BD); dd++) {
-      const bool is_low  = dd < half_dim;
-      const bool is_high = (dd >= pair_off) && (dd < pair_off + half_dim);
-      if (!is_low && !is_high) dst_row[dd] = k_row[dd];
-    }
-  }
-
-  if (past_len || !flagged) {
-    // Padding row (attention masks it) OR a block stored rotated already
-    // (non-span) — copy the rotary pair through unchanged.
-    dst_row[d]            = k_row[d];
-    dst_row[pair_off + d] = k_row[pair_off + d];
-    return;
-  }
-
-  // Re-rope the (d, pair_off+d) pair to absolute position `pos`.
-  const device T* cr = cos_sin + pos * ATTN_PAGED_ROT_DIM;
-  const float c = float(cr[d]);
-  const float s = float(cr[half_dim + d]);
-  const float x0 = float(k_row[d]);
-  const float x1 = float(k_row[pair_off + d]);
-  dst_row[d]            = T(x0 * c - x1 * s);
-  dst_row[pair_off + d] = T(x1 * c + x0 * s);
+  // Padding rows (attention masks them) and blocks stored rotated already (non-span) are
+  // copied through unchanged.
+  rope_once_pair<T>(dst_row, k_row, uint(BD), d, half_dim, ATTN_PAGED_PAIR_STEP, pair_off,
+                    cos_sin + pos * ATTN_PAGED_ROT_DIM, !past_len && flagged);
 }
 
 // clang-format off

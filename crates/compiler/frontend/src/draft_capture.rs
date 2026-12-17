@@ -158,7 +158,7 @@ fn reads(e: &Expr, names: &mut BTreeSet<String>) {
             reads(lhs, names);
             reads(rhs, names);
         }
-        Expr::Reshape { source, .. } => reads(source, names),
+        Expr::Reshape { source, .. } | Expr::Split { source, .. } => reads(source, names),
         Expr::Path(_) | Expr::ScalarLit(_) | Expr::SqrtBound { .. } | Expr::ConfigScalar { .. } => {
         }
     }

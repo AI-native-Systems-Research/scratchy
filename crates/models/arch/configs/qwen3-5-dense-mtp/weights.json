@@ -17,7 +17,7 @@
     "backbone_hidden_size"
   ],
   "fc": [
-    "2 * backbone_hidden_size",
+    "backbone_hidden_size + backbone_hidden_size",
     "hidden_size"
   ],
   "input_layernorm": [

@@ -18,7 +18,9 @@ use scratchy_target_metal::specialized_pipeline_cache::{
 use scratchy_target_metal::tape::ids::{
     BlockSize, BlocksPerChunk, HeadDim, NumKvHeads, NumQHeads, RopePairOff, RotDim,
 };
-use scratchy_target_metal::tape::kernel_constants::{KvInt8Constants, RopeAppendConstants};
+use scratchy_target_metal::tape::kernel_constants::{
+    KvInt8Constants, RopeAppendConstants, RopeLanes,
+};
 
 type Device = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn MTLDevice>>;
 type Buffer = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn MTLBuffer>>;
@@ -41,6 +43,12 @@ impl Dtype {
             Dtype::Bf16 => bf16::from_f32(x).to_bits(),
         }
     }
+    fn value(self, bits: u16) -> f32 {
+        match self {
+            Dtype::F16 => f16::from_bits(bits).to_f32(),
+            Dtype::Bf16 => bf16::from_bits(bits).to_f32(),
+        }
+    }
     fn tag(self) -> &'static str {
         match self {
             Dtype::F16 => "f16",
@@ -56,7 +64,8 @@ struct Case {
     num_q_heads: usize,
     num_kv_heads: usize,
     rot_dim: usize,
-    pair_off: usize,
+    /// The writer's lane pairing.
+    pairing: RopeLanes,
     /// The int8 store, read by `attention_decode_gqa_int8` over this many threadgroups a KV head;
     /// `None`: a dense cache, read by `attention_via_cache_v2`.
     int8: Option<usize>,
@@ -142,6 +151,8 @@ struct Left {
     codes_v: Vec<u8>,
     scales_k: Vec<u32>,
     scales_v: Vec<u32>,
+    /// The query roped on the host, by the model's pairing, before any rounding to the dtype.
+    q_host: Vec<f32>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -182,7 +193,8 @@ fn run(c: &Case, how: Run) -> Option<Left> {
     let mut dt = |n: usize, scale: f32| -> Vec<u16> {
         (0..n).map(|_| c.dtype.bits(rng.next() * scale)).collect()
     };
-    let q = shared(&device, &dt(nq * hd, 2.0));
+    let q_bits = dt(nq * hd, 2.0);
+    let q = shared(&device, &q_bits);
     let k = shared(&device, &dt(nkv * hd, 2.0));
     let v = shared(&device, &dt(nkv * hd, 2.0));
     let half_rot = c.rot_dim / 2;
@@ -199,6 +211,23 @@ fn run(c: &Case, how: Run) -> Option<Left> {
         })
         .map(|x| c.dtype.bits(x))
         .collect();
+    // The query roped on the host at the step's position, by the pairing's own lanes: the halves'
+    // pair `i` is `(i, i + off)`, interleaved's `(2i, 2i + 1)`.
+    let pos = c.ctx - 1;
+    let cs = |i: usize| c.dtype.value(cos_sin[pos * c.rot_dim + i]);
+    let lanes = |i: usize| match c.pairing {
+        RopeLanes::Halves(off) => (i, i + off.get() as usize),
+        RopeLanes::Adjacent => (2 * i, 2 * i + 1),
+    };
+    let mut q_host: Vec<f32> = q_bits.iter().map(|&b| c.dtype.value(b)).collect();
+    for row in q_host.chunks_mut(hd) {
+        for i in 0..half_rot {
+            let (a, b) = lanes(i);
+            let (x0, x1, co, si) = (row[a], row[b], cs(i), cs(half_rot + i));
+            row[a] = x0 * co - x1 * si;
+            row[b] = x1 * co + x0 * si;
+        }
+    }
     let cos_sin = shared(&device, &cos_sin);
     let positions = shared(&device, &[(c.ctx - 1) as u32]);
     let slots = shared(&device, &[slot]);
@@ -228,12 +257,21 @@ fn run(c: &Case, how: Run) -> Option<Left> {
         rot_dim: RotDim(c.rot_dim as u32),
         block_size: BlockSize(BLOCK_SIZE as u32),
         blocks_per_chunk: BlocksPerChunk(c.blocks_per_chunk as u32),
-        pair_off: RopePairOff(c.pair_off as u32),
+        pairing: c.pairing,
         rope_on_read: c.spans.then_some(1),
         int8: c.int8.map(|_| KvInt8Constants),
         query_only: false,
     }
     .into();
+    // The writer's rotation, where a decode attention running it takes it: rotary dim, pair offset
+    // and, when set, pair step.
+    let writer_constant = |slot: u16| writer_constants.iter().find(|k| k.index == slot);
+    let pair_off = writer_constant(6).expect("the pair offset").bits;
+    let pair_step = writer_constant(11).map(|k| k.bits);
+    let fold: Vec<ConstantValue> = [(3, 19), (6, 20), (11, 23)]
+        .into_iter()
+        .filter_map(|(from, to)| writer_constant(from).map(|k| ConstantValue::uint(to, k.bits)))
+        .collect();
     let writer_name: &'static str =
         Box::leak(format!("rope_append_{}_specialized", c.dtype.tag()).into_boxed_str());
     let writer = baked_build(
@@ -255,9 +293,11 @@ fn run(c: &Case, how: Run) -> Option<Left> {
     if c.spans {
         attn_constants.extend([
             ConstantValue::uint(8, c.rot_dim as u32),
-            ConstantValue::uint(9, c.pair_off as u32),
+            ConstantValue::uint(9, pair_off),
             ConstantValue::uint(10, 1),
         ]);
+        // The rope on read pairs as the writer: its step, when set, at slot 15.
+        attn_constants.extend(pair_step.map(|step| ConstantValue::uint(15, step)));
     }
     // The query heads a threadgroup serves: the dense kernel's one, the int8 split's largest
     // divisor of the group the fragment's 8 rows hold.
@@ -282,10 +322,7 @@ fn run(c: &Case, how: Run) -> Option<Left> {
         None => 1,
     };
     if how == Run::Fold {
-        attn_constants.extend([
-            ConstantValue::uint(19, c.rot_dim as u32),
-            ConstantValue::uint(20, c.pair_off as u32),
-        ]);
+        attn_constants.extend(fold);
     }
     let kernel = match c.int8 {
         Some(_) => "attention_decode_gqa_int8",
@@ -405,6 +442,7 @@ fn run(c: &Case, how: Run) -> Option<Left> {
         codes_v: read(&codes_v, n_rows * hd),
         scales_k: read(&scales_k, n_rows),
         scales_v: read(&scales_v, n_rows),
+        q_host,
     })
 }
 
@@ -419,6 +457,14 @@ fn check(name: &str, c: Case) {
         writer.out.iter().any(|&b| b != 0),
         "{name}: an all-zero output"
     );
+    // The writer ropes the query as the model pairs it, within the dtype's rounding.
+    for (i, (&got, &want)) in writer.q.iter().zip(&writer.q_host).enumerate() {
+        let got = c.dtype.value(got);
+        assert!(
+            (got - want).abs() <= 1e-2 * (1.0 + want.abs()),
+            "{name}: roped query element {i}: {got} against the host's {want}"
+        );
+    }
     assert_ne!(
         writer.out, alone.out,
         "{name}: the step's own key changes nothing"
@@ -444,7 +490,7 @@ fn llama(dtype: Dtype, int8: Option<usize>) -> Case {
         num_q_heads: 24,
         num_kv_heads: 8,
         rot_dim: 128,
-        pair_off: 64,
+        pairing: RopeLanes::Halves(RopePairOff(64)),
         int8,
         spans: false,
         write_skipped: false,
@@ -534,7 +580,7 @@ fn partial_rope_at_a_block_edge() {
         "partial rope",
         Case {
             rot_dim: 64,
-            pair_off: 32,
+            pairing: RopeLanes::Halves(RopePairOff(32)),
             ctx: 33,
             ..llama(Dtype::Bf16, Some(3))
         },
@@ -557,7 +603,7 @@ fn glm45_air_dense() {
                 num_q_heads: 96,
                 num_kv_heads: 8,
                 rot_dim: 64,
-                pair_off: 32,
+                pairing: RopeLanes::Halves(RopePairOff(32)),
                 theta: 1e6,
                 spans: true,
                 ctx,
@@ -577,9 +623,32 @@ fn glm45_air_dense_unbiased_no_spans() {
             num_q_heads: 96,
             num_kv_heads: 8,
             rot_dim: 64,
-            pair_off: 32,
+            pairing: RopeLanes::Halves(RopePairOff(32)),
             theta: 1e6,
             ..llama(Dtype::Bf16, None)
         },
     );
+}
+
+/// Adjacent pairs (interleaved, Command R's rope): the writer ropes lanes `(2i, 2i + 1)`, and the
+/// decode attention running it ropes as it does, dense and int8, and re-ropes a span's keys stored
+/// unrotated as it does.
+#[test]
+fn interleaved_adjacent_pairs() {
+    let spans = |c: Case| Case { spans: true, ..c };
+    for (name, case) in [
+        ("interleaved dense bf16", llama(Dtype::Bf16, None)),
+        ("interleaved dense f16", llama(Dtype::F16, None)),
+        ("interleaved int8", llama(Dtype::Bf16, Some(3))),
+        ("interleaved spans dense", spans(llama(Dtype::F16, None))),
+        ("interleaved spans int8", spans(llama(Dtype::Bf16, Some(3)))),
+    ] {
+        check(
+            name,
+            Case {
+                pairing: RopeLanes::Adjacent,
+                ..case
+            },
+        );
+    }
 }

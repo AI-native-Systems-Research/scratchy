@@ -3554,6 +3554,25 @@ pub fn fuf_kv_rope(fuf: &Fuf) -> Option<scratchy_ir::model_facts::KvRope> {
     )
 }
 
+/// How a forward's rope ops pair a head's lanes ([`OpKind::ropes_adjacent_lanes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LanePairs {
+    /// The halves of the rot window (NeoX).
+    Halves,
+    /// Adjacent lanes `(2i, 2i + 1)`.
+    Adjacent,
+}
+
+/// How a forward ropes: where its keys rotate ([`fuf_kv_rope`]) and how its rope ops pair a head's
+/// lanes. `None` for a forward without rotary.
+pub fn fuf_rope(fuf: &Fuf) -> Option<(scratchy_ir::model_facts::KvRope, LanePairs)> {
+    let pairs = match fuf.nodes.iter().any(|n| n.op.ropes_adjacent_lanes()) {
+        true => LanePairs::Adjacent,
+        false => LanePairs::Halves,
+    };
+    fuf_kv_rope(fuf).map(|kv_rope| (kv_rope, pairs))
+}
+
 /// The layers whose ops read or write the paged KV cache, ascending: every layer of a uniform
 /// decoder, a recurrent hybrid's attention layers only (its Mamba / Gated-DeltaNet layers hold
 /// none), no layer of an encoder or a vision tower. The KV pool holds these layers' tensors.
@@ -3968,8 +3987,9 @@ pub fn fuf_reads_target_hidden(fuf: &Fuf) -> bool {
 pub(crate) fn fill_canonical_params(
     model: &ModelParams,
     tp_world_size: u8,
-    // Where the forward's keys rotate ([`fuf_kv_rope`]); `None` for a forward without rotary.
-    kv_rope: Option<scratchy_ir::model_facts::KvRope>,
+    // Where the forward's keys rotate and how its rope ops pair lanes ([`fuf_rope`]); `None` for
+    // a forward without rotary.
+    rope: Option<(scratchy_ir::model_facts::KvRope, LanePairs)>,
     // The latent rows the forward caches its KV as ([`mla_of`]); `None` for per-head K and V.
     latent: Option<scratchy_ir::model_facts::Mla>,
     kv_layers: &KvCacheLayers,
@@ -4298,16 +4318,16 @@ pub(crate) fn fill_canonical_params(
                 (u32::try_from(sliding_window).ok())
                     .and_then(positive)
                     .map(mf::AttnWindow::new),
-                // Where a roped model's keys rotate ([`fuf_kv_rope`]); a model without rope states
-                // none.
-                kv_rope.map(|kv_rope| {
+                // Where a roped model's keys rotate and how its lanes pair ([`fuf_rope`]); a model
+                // without rope states none.
+                rope.map(|(kv_rope, pairs)| {
                     mf::Rope::new(
-                        // A latent attention's rope pairs adjacent lanes: the op's own pairing
-                        // (`OpKind::MlaAppend`).
-                        match (latent.is_some(), rope_proportional) {
-                            (true, _) => mf::RopePairing::Interleaved,
-                            (false, true) => mf::RopePairing::Proportional,
-                            (false, false) => mf::RopePairing::Standard,
+                        // Its rope ops' pairing: adjacent lanes, else the halves (across the head
+                        // for a proportional rope).
+                        match (pairs, rope_proportional) {
+                            (LanePairs::Adjacent, _) => mf::RopePairing::Interleaved,
+                            (LanePairs::Halves, true) => mf::RopePairing::Proportional,
+                            (LanePairs::Halves, false) => mf::RopePairing::Standard,
                         },
                         kv_rope,
                         model.mrope_section.map(mf::MropeSection::new),
@@ -4782,7 +4802,7 @@ pub fn emit_model(
     let model_facts = fill_canonical_params(
         model,
         tp_world_size,
-        fuf_kv_rope(fuf),
+        fuf_rope(fuf),
         mla_of(fuf, model),
         &KvCacheLayers::of(fuf),
         fuf_reads_target_hidden(fuf).then(|| target_width(program, inferred)),
@@ -6917,6 +6937,7 @@ mod fingerprint_tests {
             weights,
             reshape_targets: Default::default(),
             dim_casts: Default::default(),
+            split_widths: Default::default(),
             prelude: crate::classified::Prelude::Decoder,
             decoder_safetensors_prefix: None,
             weight_leaf_renames: Vec::new(),
