@@ -158,9 +158,119 @@ impl<'a, T> IntoIterator for &'a Bounded<T> {
     }
 }
 
+/// ⭐ A RAGGED TABLE IN TWO [`Bounded`] STORES, MADE ONCE: every row's elements end to end, and where
+/// each row ends. A row is appended whole and read as a slice; nothing grows either store, so a table
+/// refilled every step allocates nothing while its rows and elements fit the room it took.
+pub struct BoundedRows<T> {
+    elements: Bounded<T>,
+    ends: Bounded<usize>,
+}
+
+impl<T: Copy> BoundedRows<T> {
+    /// An empty table with room for `rows` rows of `elements` elements between them.
+    pub fn new(rows: Bound, elements: Bound) -> Self {
+        Self {
+            elements: Bounded::new(elements),
+            ends: Bounded::new(rows),
+        }
+    }
+
+    /// Appends a row holding `values`, in order.
+    pub fn push_row(&mut self, values: impl IntoIterator<Item = T>) {
+        for v in values {
+            self.elements.push(v);
+        }
+        self.ends.push(self.elements.len());
+    }
+}
+
+impl<T> BoundedRows<T> {
+    /// Removes every row. The room stays.
+    pub fn clear(&mut self) {
+        self.elements.clear();
+        self.ends.clear();
+    }
+
+    /// How many rows it holds.
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Whether it holds no row.
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// Row `i`, if it holds one.
+    pub fn get(&self, i: usize) -> Option<&[T]> {
+        let end = *self.ends.get(i)?;
+        let start = i.checked_sub(1).map_or(0, |p| self.ends[p]);
+        Some(&self.elements[start..end])
+    }
+
+    /// Its rows, in order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[T]> + '_ {
+        (0..self.len()).map(|i| &self[i])
+    }
+}
+
+impl<T> std::ops::Index<usize> for BoundedRows<T> {
+    type Output = [T];
+
+    fn index(&self, i: usize) -> &[T] {
+        self.get(i).expect("a row the table holds")
+    }
+}
+
+/// A clone has the same room as the original.
+impl<T: Copy> Clone for BoundedRows<T> {
+    fn clone(&self) -> Self {
+        Self {
+            elements: self.elements.clone(),
+            ends: self.ends.clone(),
+        }
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for BoundedRows<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// Tables are equal when they hold the same rows, whatever their room.
+impl<T: PartialEq> PartialEq for BoundedRows<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.ends == other.ends && self.elements == other.elements
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_appends_whole_rows_and_reads_them_back() {
+        let mut t = BoundedRows::<u32>::new(Bound::new(3), Bound::new(5));
+        t.push_row([1, 2]);
+        t.push_row([]);
+        t.push_row([3, 4]);
+        assert_eq!(t.len(), 3);
+        assert_eq!(t.iter().collect::<Vec<_>>(), vec![&[1, 2][..], &[], &[3, 4]]);
+        assert_eq!(t.get(3), None);
+        t.clear();
+        assert!(t.is_empty());
+        t.push_row([9]);
+        assert_eq!(&t[0], &[9]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_table_never_grows_past_its_room() {
+        let mut t = BoundedRows::<u32>::new(Bound::new(1), Bound::new(4));
+        t.push_row([1]);
+        t.push_row([2]);
+    }
 
     #[test]
     fn a_list_writes_within_its_room_and_keeps_it() {

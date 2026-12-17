@@ -56,38 +56,32 @@ pub(crate) struct DecodeScratch {
 }
 
 /// THE STEP EXIT'S BUFFERS, kept across steps: the schedule's request order and each request's
-/// sampled token as the step lays them, and the output the engine handed back
-/// ([`Worker::recycle_output`]) — refilled in place by whichever exit the step takes
+/// sampled token as the step lays them. The step's output is the engine's, lent to the step
+/// ([`Worker::execute_model`]) and refilled in place by whichever exit the step takes
 /// ([`ModelRunnerOutput::refill_ordered`], [`ModelRunnerOutput::rearm_landed`]).
 #[derive(Default)]
 pub(crate) struct ExitScratch {
     order: Vec<RequestId>,
     sampled: Vec<Option<u32>>,
-    spent: Option<ModelRunnerOutput>,
 }
 
 impl ExitScratch {
-    /// The step's output, refilled from the handed-back one (empty — no buffers — before the first
-    /// is handed back), and the order and sampled lists returned for the next step.
+    /// The step's output `out`, refilled by `fill`, and the order and sampled lists returned for
+    /// the next step.
     fn exit(
         &mut self,
+        out: &mut ModelRunnerOutput,
         order: Vec<RequestId>,
         sampled: Vec<Option<u32>>,
         fill: impl FnOnce(&mut ModelRunnerOutput, &[RequestId], &[Option<u32>]),
-    ) -> ModelRunnerOutput {
-        let mut out = self.spent.take().unwrap_or_else(ModelRunnerOutput::empty);
-        fill(&mut out, &order, &sampled);
+    ) {
+        fill(out, &order, &sampled);
         self.order = order;
         self.sampled = sampled;
-        out
     }
 }
 
 impl Worker for SpyreWorker {
-    fn recycle_output(&mut self, spent: ModelRunnerOutput) {
-        self.exit.spent = Some(spent);
-    }
-
     /// The Spyre worker applies no grammar.
     fn set_grammar_vocab(
         &mut self,
@@ -239,7 +233,8 @@ impl Worker for SpyreWorker {
     fn execute_model(
         &mut self,
         scheduler_output: &SchedulerOutput,
-    ) -> ExecutorResult<ModelRunnerOutput> {
+        out: &mut ModelRunnerOutput,
+    ) -> ExecutorResult<()> {
         // ⭐ #32 (c4b) — THE ENTRY-DRAIN IS GONE, AND THE SEED LAW IS WHY. It existed because a
         // decode step's launch read `input_batch.token_at` — step j's pick — to seed step j+1's
         // embed head, so the queue had to be empty before every launch. The device writes the
@@ -945,9 +940,10 @@ impl Worker for SpyreWorker {
                 scratchy_serving_worker::step_segs::record_exit(
                     scratchy_serving_worker::step_segs::ExitSite::Deferred,
                 );
-                return Ok(self.exit.exit(order, sampled, |out, order, _| {
+                self.exit.exit(out, order, sampled, |out, order, _| {
                     out.rearm_landed(order.iter().copied(), landed)
-                }));
+                });
+                return Ok(());
             }
             // NO DRAIN DOOR — a synchronous driver: drain the queue right here, through the
             // SAME pop the knock takes, then read the step's answer.
@@ -978,9 +974,10 @@ impl Worker for SpyreWorker {
 
         // One sampled token per request, in processing order; intermediate
         // prefill chunks (None) carry no token.
-        Ok(self.exit.exit(order, sampled, |out, order, sampled| {
+        self.exit.exit(out, order, sampled, |out, order, sampled| {
             out.refill_ordered(order.iter().copied(), sampled.iter().copied())
-        }))
+        });
+        Ok(())
     }
 
     fn shutdown(&mut self) {

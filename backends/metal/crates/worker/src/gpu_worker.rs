@@ -330,7 +330,10 @@ pub struct MetalWorker {
     /// The last speculative step committed without waiting: what a step behind it reads.
     spec_tail: Option<SpecTail>,
     /// Steps committed without waiting for them, oldest first.
-    in_flight: std::collections::VecDeque<InFlightStep>,
+    in_flight: std::collections::VecDeque<Arc<StepRead>>,
+    /// The readbacks of steps committed without waiting ([`StepRead`]), made with the step's room
+    /// (`initialize_cache`) and re-armed in place a step.
+    readbacks: Option<::scratchy_serving_engine::executor::Readbacks<StepRead, READBACKS>>,
     /// The weights being made resident (`make_resident`, then `make_regions_resident`), joined at
     /// shutdown.
     weights_resident: Vec<std::thread::JoinHandle<()>>,
@@ -695,9 +698,10 @@ struct StepScratch {
     sampled: ::scratchy_serving_engine::spec_decode::SampledRows,
     /// The rows a draft model's lockstep forward over the step samples: each sequence's last.
     draft_sampled: ::scratchy_serving_engine::spec_decode::SampledRows,
-    /// Each sequence's full-group block ids, as `u32` — a row each, its room grown to the longest
-    /// sequence's and kept.
-    block_ids: Vec<Vec<u32>>,
+    /// Each sequence's full-group block ids, as `u32` — a row each, at most a block-table row.
+    block_ids: scratchy_core_common::BoundedRows<u32>,
+    /// Each sequence: verified drafts this step.
+    was_spec_decode: Bounded<bool>,
     /// Each sequence's prompt length and its history's (prompt and generated).
     prompt_lens: Bounded<u32>,
     history_lens: Bounded<u32>,
@@ -739,7 +743,8 @@ impl StepScratch {
             draft_sampled: ::scratchy_serving_engine::spec_decode::SampledRows::with_room(
                 tokens, seqs,
             ),
-            block_ids: Vec::with_capacity(seqs.get()),
+            block_ids: scratchy_core_common::BoundedRows::new(seqs, table),
+            was_spec_decode: Bounded::new(seqs),
             prompt_lens: Bounded::new(seqs),
             history_lens: Bounded::new(seqs),
             head_outcome: HeadOutcome::default(),
@@ -1127,6 +1132,7 @@ impl MetalWorker {
             spec_tail: None,
             committed: None,
             in_flight: std::collections::VecDeque::new(),
+            readbacks: None,
             weights_resident: Vec::new(),
             regions_resident_pending: false,
             #[cfg(feature = "guided-decoding")]
@@ -2367,7 +2373,7 @@ impl MetalWorker {
     fn read_logprobs(
         &mut self,
         req_ids: &[RequestId],
-        sampled_token_ids: &[Vec<u32>],
+        sampled_token_ids: &::scratchy_serving_engine::executor::StepTokens,
     ) -> ExecutorResult<Option<Vec<Option<Vec<scratchy_core_common::LogprobsOutput>>>>> {
         use scratchy_core_common::{LogprobsOutput, TokenLogprob};
         let (Some(step), Some(buffer)) = (self.logprobs_step.take(), self.logprobs_buffer.as_ref())
@@ -2544,25 +2550,21 @@ impl MetalWorker {
     /// sampled to its requests' histories.
     fn resolve_oldest(&mut self) -> ExecutorResult<()> {
         let step = self.in_flight.pop_front().expect("a step in flight");
+        let failed = |e: &dyn std::fmt::Display| {
+            ExecutorError::WorkerExecution(format!("deferred forward: {e}"))
+        };
         if let Some(spec) = &step.spec {
-            let (tokens, _) = (spec.read(&step.done, &step.argmax))
-                .map_err(|e| ExecutorError::WorkerExecution(format!("deferred forward: {e}")))?;
+            let (tokens, _) = (spec.read(step.done(), step.argmax())).map_err(|e| failed(&e))?;
             self.input_batch
-                .resolve_rows(spec.req_id, &tokens, spec.rows);
+                .resolve_rows(spec.req_id, tokens, spec.rows);
             if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
                 alloc.verified(spec.req_id, tokens.len() - 1, spec.rows - 1);
             }
             return Ok(());
         }
-        let tokens = sampled(
-            &step.done,
-            step.lead.as_deref(),
-            &step.argmax,
-            step.rows.iter().map(|&(_, row)| row),
-        )
-        .map_err(|e| ExecutorError::WorkerExecution(format!("deferred forward: {e}")))?;
-        for (&(req_id, _), token) in step.rows.iter().zip(tokens) {
-            self.input_batch.resolve(req_id, token);
+        let words = step.sampled().map_err(|e| failed(&e))?;
+        for &(req_id, row) in step.rows.iter() {
+            self.input_batch.resolve(req_id, words[row]);
         }
         Ok(())
     }
@@ -2876,7 +2878,8 @@ impl MetalWorker {
         (layout, chain, behind): (ChainLayout, Arc<ChainBuffer>, bool),
         req_ids: &[RequestId],
         q_lens: &[usize],
-    ) -> ExecutorResult<ModelRunnerOutput> {
+        out: &mut ModelRunnerOutput,
+    ) -> ExecutorResult<()> {
         let (&[req_id], [rows]) = (req_ids, q_lens) else {
             return Err(ExecutorError::WorkerExecution(format!(
                 "a pipelined speculative step of {} requests",
@@ -2905,26 +2908,27 @@ impl MetalWorker {
             drafts_at: spec.drafts_at,
             done: Arc::clone(&done),
         });
-        let resolver: ::scratchy_serving_engine::executor::SpecResolver = {
-            let (done, argmax, spec) = (Arc::clone(&done), Arc::clone(&argmax), spec.clone());
-            Box::new(move || {
-                let (tokens, drafts) = spec.read(&done, &argmax).map_err(|e| e.to_string())?;
-                let drafts = std::collections::HashMap::from([(spec.req_id, drafts)]);
-                Ok((vec![tokens], drafts))
-            })
-        };
-        self.in_flight.push_back(InFlightStep {
-            done,
-            argmax,
-            rows: Vec::new(),
-            spec: Some(spec),
+        let read = self.arm_read(|read| {
+            read.done = Some(done);
+            read.argmax = Some(argmax);
+            read.spec = Some(spec);
             // Its lead, if any, is the speculative read's (`SpecFlight::lead`).
-            lead: None,
-        });
-        Ok(ModelRunnerOutput::deferred_speculative(
-            vec![req_id],
-            resolver,
-        ))
+        })?;
+        self.in_flight.push_back(Arc::clone(&read));
+        out.rearm_readback([req_id], read);
+        Ok(())
+    }
+
+    /// A readback of the worker's ring no step holds, armed by `arm` ([`StepRead`]).
+    fn arm_read(&mut self, arm: impl FnOnce(&mut StepRead)) -> ExecutorResult<Arc<StepRead>> {
+        let ring = (self.readbacks.as_mut()).ok_or_else(|| {
+            ExecutorError::WorkerExecution("a deferred step before the cache is built".into())
+        })?;
+        ring.open(arm).ok_or_else(|| {
+            ExecutorError::WorkerExecution(format!(
+                "every one of the {READBACKS} readbacks is held: more steps hold a read than are in flight"
+            ))
+        })
     }
 
     /// This step's GDN state records (`GdnSeqSlots::words`, flattened) and step codes, in batch
@@ -2954,7 +2958,7 @@ impl MetalWorker {
         saved.clear();
         for (i, (&req_id, input)) in attn.req_ids.iter().zip(&prepared.req_inputs).enumerate() {
             let (before, q_len) = (attn.tokens_before[i] as u32, attn.q_lens[i] as u32);
-            let drafts = input.spec_token_ids.len();
+            let drafts = input.num_drafts;
             let mut row = GdnRow {
                 refused: self.input_batch.refused(req_id),
                 ..GdnRow::new(req_id, drafts, before)
@@ -3093,7 +3097,9 @@ impl MetalWorker {
         }
         Ok(Fills {
             moves,
-            ahead: self.in_flight.iter().map(|s| Arc::clone(&s.done)).collect(),
+            ahead: (self.in_flight.iter())
+                .map(|s| Arc::clone(s.done.as_ref().expect("a step in flight is armed")))
+                .collect(),
         })
     }
 
@@ -3101,22 +3107,22 @@ impl MetalWorker {
     /// committed and before its output goes back, so the device runs that forward meanwhile: the
     /// request a fill restores runs in a later step, and the step's forward reads no slot a fill
     /// rewrites. A fill rewrites its slot only once the steps that were in flight as the step began
-    /// are done, since one of them may still read it. Returns `output` with the slots that could
-    /// not be read back.
+    /// are done, since one of them may still read it. Writes the slots that could not be read back
+    /// into `output`.
     ///
     /// ⛔ A FILL THAT FAILS FAILS NO STEP. Its slot is left keyed to nothing, and goes back to the
     /// engine (`ModelRunnerOutput::failed_fills`), which forgets it: the request waiting for it
     /// resumes cold.
-    fn finish_fills(&mut self, fills: Fills, mut output: ModelRunnerOutput) -> ModelRunnerOutput {
+    fn finish_fills(&mut self, fills: Fills, output: &mut ModelRunnerOutput) {
         let Fills { moves, ahead } = fills;
-        let mut failed = Vec::new();
+        let failed = &mut output.failed_fills;
         let (Some(disk), Some(stores), Some(gpu)) = (
             self.gdn_snapshot_disk.as_mut(),
             self.gdn_state_stores.as_ref(),
             self.gpu_device.as_ref(),
         ) else {
-            output.failed_fills = moves.iter().map(|f| f.slot).collect();
-            return output;
+            failed.extend(moves.iter().map(|f| f.slot));
+            return;
         };
         let (t, count) = (std::time::Instant::now(), moves.len());
         let mut ahead = Some(&ahead).filter(|a| !a.is_empty());
@@ -3178,8 +3184,6 @@ impl MetalWorker {
                 (total.saturating_sub(reading + waited)).as_secs_f64() * 1e3,
             );
         }
-        output.failed_fills = failed;
-        output
     }
 
     /// Allocate the draft model's KV pool. Mirrors `initialize_cache`'s
@@ -5481,11 +5485,7 @@ impl BlockStep {
     /// No passes yet, no room.
     fn empty() -> Self {
         Self {
-            passes: ::scratchy_serving_engine::spec_decode::BlockPasses {
-                rebuild: None,
-                commits: Vec::new(),
-                block: None,
-            },
+            passes: ::scratchy_serving_engine::spec_decode::BlockPasses::default(),
             rebuilds: Vec::new(),
             restores: Vec::new(),
             saves: Vec::new(),
@@ -5687,7 +5687,7 @@ impl<'a> BlockPassesEncoder<'a> {
         let captured = (outputs.captured).ok_or("a DFlash2 drafter's target captured no rows")?;
         let captured = retained(captured);
         let buffer = self.buffer().clone();
-        let block = step.passes.block.as_ref();
+        let block = step.passes.block();
         let layout = self.layout();
         let base = buffer.gpuAddress();
         // 1. The target's policy over the sampled lanes' verify rows, then the acceptance: their
@@ -5775,7 +5775,7 @@ impl<'a> BlockPassesEncoder<'a> {
         // 4. The commits over the step's rows: the target's captured rows, and a cycle's retained
         // counts. After each, the snapshots whose window its rows complete take those rows.
         let row_bytes = self.dflash2.captured_row_bytes;
-        for ((commit, slots), saved) in (step.passes.commits.iter())
+        for ((commit, slots), saved) in (step.passes.commits().iter())
             .zip(&step.commit_slots)
             .zip(&step.saved_after)
         {
@@ -5948,7 +5948,7 @@ impl<'a> BlockPassesEncoder<'a> {
         out: &mut HeadOutcome,
     ) {
         use ::objc2_metal::MTLBuffer as _;
-        let Some(block) = (self.step.passes.block.as_ref()).filter(|b| b.drafts) else {
+        let Some(block) = (self.step.passes.block()).filter(|b| b.drafts) else {
             return;
         };
         let Some(selection) = left.draft_selection else {
@@ -6114,9 +6114,9 @@ impl<'a> HeadEncoder<'a> {
 /// sliding group's (gemma4 SWA) at the sliding one.
 #[derive(Clone, Copy)]
 struct StepBlocks<'a> {
-    full: &'a [Vec<usize>],
+    full: &'a scratchy_core_model::BlockRows,
     full_block_size: usize,
-    sliding: &'a [Vec<Vec<usize>>],
+    sliding: &'a [scratchy_core_model::BlockRows],
     sliding_block_size: usize,
 }
 
@@ -6470,18 +6470,104 @@ struct Fill {
     behind: Option<Result<crate::snapshot_disk::Reading, String>>,
 }
 
-/// A step committed without waiting for it: the tokens its rows sampled are on the device until it is
-/// resolved.
-struct InFlightStep {
-    done: Arc<InFlight>,
-    argmax: Arc<ArgmaxSlot>,
+/// The readbacks a worker's ring holds ([`StepRead`]): one for each step in flight and each output
+/// the engine holds unresolved (`STEPS_IN_FLIGHT` of each, at most), the step being answered, and a
+/// spare.
+const READBACKS: usize = 2 * scratchy_core_common::STEPS_IN_FLIGHT.get() + 2;
+
+/// ⭐ A STEP COMMITTED WITHOUT WAITING FOR IT: the tokens its rows sampled are on the device until it
+/// is read — by the worker ([`MetalWorker::resolve_oldest`]) and by the engine resolving its output
+/// ([`StepReadback`]). One of the worker's ring ([`MetalWorker::readbacks`]), armed in place a step,
+/// its rows in room taken once, and disarmed once nothing holds it: an armed one keeps its step's
+/// buffers.
+struct StepRead {
+    done: Option<Arc<InFlight>>,
+    argmax: Option<Arc<ArgmaxSlot>>,
     /// `(request, argmax row)` of each row that samples a token.
-    rows: Vec<(RequestId, usize)>,
+    rows: Bounded<(RequestId, usize)>,
     /// A speculative step's: its tokens are the drafts it keeps and the target's next.
     spec: Option<SpecFlight>,
     /// A step's behind a speculative one without a chain of its own: waited on before its tokens
     /// are read ([`MetalWorker::lead_of`]).
     lead: Option<Arc<InFlight>>,
+}
+
+impl StepRead {
+    /// Disarmed, with room for a row of each of `seqs` sequences.
+    fn with_room(seqs: Bound) -> Self {
+        Self {
+            done: None,
+            argmax: None,
+            rows: Bounded::new(seqs),
+            spec: None,
+            lead: None,
+        }
+    }
+
+    /// Nothing held: the step it read is let go.
+    fn disarm(&mut self) {
+        let Self {
+            done,
+            argmax,
+            rows,
+            spec,
+            lead,
+        } = self;
+        (*done, *argmax, *spec, *lead) = (None, None, None, None);
+        rows.clear();
+    }
+
+    fn done(&self) -> &InFlight {
+        self.done.as_deref().expect("a read in use is armed")
+    }
+
+    fn argmax(&self) -> &ArgmaxSlot {
+        self.argmax.as_deref().expect("a read in use is armed")
+    }
+
+    /// Its argmax, whole, once its command buffer is done — and the lead's it is behind, whose
+    /// words its first row was read from on the device.
+    fn sampled(&self) -> Result<&[u32], ForwardError> {
+        if let Some(lead) = &self.lead {
+            lead.wait()?;
+        }
+        self.done().wait()?;
+        Ok(argmax_words(self.argmax()))
+    }
+}
+
+impl ::scratchy_serving_engine::executor::StepReadback for StepRead {
+    fn read_into(
+        &self,
+        rows: &mut ::scratchy_serving_engine::executor::StepTokens,
+        drafts: &mut ::scratchy_serving_engine::executor::DraftRows,
+    ) -> Result<(), String> {
+        match &self.spec {
+            Some(spec) => {
+                let (tokens, d) = (spec.read(self.done(), self.argmax())).map_err(|e| e.to_string())?;
+                rows.row_mut(0).extend_from_slice(tokens);
+                drafts.put(spec.req_id, d);
+            }
+            None => {
+                let words = self.sampled().map_err(|e| e.to_string())?;
+                let tokens = self.rows.iter().map(|&(_, row)| words[row]);
+                ::scratchy_serving_engine::executor::push_one_per_row(rows, tokens);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The words of `argmax`'s buffer, read in place.
+fn argmax_words(argmax: &ArgmaxSlot) -> &[u32] {
+    // SAFETY: the buffer is shared storage of `length()` bytes; the caller reads it once the step
+    // that wrote it is done.
+    unsafe {
+        std::slice::from_raw_parts(
+            argmax.out.contents().as_ptr().cast::<u32>(),
+            argmax.out.length() / size_of::<u32>(),
+        )
+    }
 }
 
 /// A speculative step committed without waiting ([`SpecPipeline`]): its one request's rows, from
@@ -6502,30 +6588,24 @@ struct SpecFlight {
 impl SpecFlight {
     /// Once its command buffer is done: its tokens (the target's at its rows up to the last kept
     /// draft's, and the next), and the drafts its head made.
-    fn read(
-        &self,
+    fn read<'a>(
+        &'a self,
         done: &InFlight,
-        argmax: &ArgmaxSlot,
-    ) -> Result<(Vec<u32>, Vec<u32>), SpecReadError> {
+        argmax: &'a ArgmaxSlot,
+    ) -> Result<(&'a [u32], &'a [u32]), SpecReadError> {
         // A step behind another selected its rows on the device by that one's chain: if that
         // one failed, so does this one, its rows picked by words the failed step never wrote.
         if let Some(lead) = &self.lead {
             lead.wait()?;
         }
         done.wait()?;
-        let words = |at: usize, len: usize| -> Vec<u32> {
+        let chain: &'a ChainBuffer = &self.chain;
+        let words = |at: usize, len: usize| -> &'a [u32] {
             // SAFETY: `at..at + 4 len` lies in the chain's sections, which the done command buffer
             // wrote.
             unsafe {
-                let base = self
-                    .chain
-                    .0
-                    .contents()
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(at)
-                    .cast::<u32>();
-                std::slice::from_raw_parts(base, len).to_vec()
+                let base = chain.0.contents().as_ptr().cast::<u8>().add(at).cast::<u32>();
+                std::slice::from_raw_parts(base, len)
             }
         };
         // The count of drafts kept is the GPU's own word, and sizes an unchecked host read of the
@@ -6538,9 +6618,8 @@ impl SpecFlight {
                 rows: self.rows,
             });
         }
-        let out: Vec<u32> =
-            scratchy_target_metal::mtl4_dispatch::read_slice(&argmax.out, self.first + kept + 1);
-        Ok((out[self.first..].to_vec(), words(self.drafts_at, self.k)))
+        let out = &argmax_words(argmax)[..self.first + kept + 1];
+        Ok((&out[self.first..], words(self.drafts_at, self.k)))
     }
 }
 
@@ -6614,25 +6693,6 @@ fn free_chain_buffer(
     }
     residency.commit();
     buffer
-}
-
-/// The tokens at `rows` of a step's argmax, once its command buffer is done, and the lead's it is
-/// behind, whose words its first row was read from on the device.
-fn sampled(
-    done: &InFlight,
-    lead: Option<&InFlight>,
-    argmax: &ArgmaxSlot,
-    rows: impl Iterator<Item = usize>,
-) -> Result<Vec<u32>, ForwardError> {
-    if let Some(lead) = lead {
-        lead.wait()?;
-    }
-    done.wait()?;
-    let out: Vec<u32> = scratchy_target_metal::mtl4_dispatch::read_slice(
-        &argmax.out,
-        argmax.out.length() / size_of::<u32>(),
-    );
-    Ok(rows.map(|row| out[row]).collect())
 }
 
 /// Grow `slot` to a pinned, zeroed buffer of at least `bytes`, replacing (and
@@ -7568,6 +7628,9 @@ impl Worker for MetalWorker {
         let seqs = Bound::new(self.max_num_seqs_resolved());
         let stride = (self.kv_cache.as_ref()).map_or(1, |p| p.max_blocks_per_seq.max(1));
         self.step_scratch = Some(Box::new(StepScratch::with_room(tokens, seqs, stride, 0)));
+        self.readbacks = Some(::scratchy_serving_engine::executor::Readbacks::new(|| {
+            StepRead::with_room(seqs)
+        }));
         self.gdn_records = GdnRecords::with_room(seqs);
         self.gdn_rows = Bounded::new(seqs);
         self.gdn_saved = Bounded::new(Bound::new(2 * seqs.get()));
@@ -7968,11 +8031,12 @@ impl Worker for MetalWorker {
     fn execute_model(
         &mut self,
         scheduler_output: &SchedulerOutput,
-    ) -> ExecutorResult<ModelRunnerOutput> {
+        out: &mut ModelRunnerOutput,
+    ) -> ExecutorResult<()> {
         // The step's host vectors, lent to it and handed back on every path out of it.
         let mut scratch =
             (self.step_scratch.take()).expect("the cache is built before a step runs");
-        let mut step = |scratch: &mut StepScratch| -> ExecutorResult<ModelRunnerOutput> {
+        let mut step = |scratch: &mut StepScratch| -> ExecutorResult<()> {
             // The engine is ready and the GPU has nothing to run but this forward, which needs the
             // weights resident: finish making them so, a region at a time, in parallel.
             if std::mem::take(&mut self.regions_resident_pending)
@@ -8146,6 +8210,10 @@ impl Worker for MetalWorker {
             while self.in_flight.len() > usize::from(deferrable) {
                 self.resolve_oldest()?;
             }
+            // The readbacks nothing holds any more let their steps go.
+            if let Some(ring) = self.readbacks.as_mut() {
+                ring.sweep(StepRead::disarm);
+            }
 
             // The snapshots leaving for disk this step go first, out of slots the step releases or
             // rewrites, then those coming back, into their slots (`SnapshotDiskOps`), read while the
@@ -8159,7 +8227,9 @@ impl Worker for MetalWorker {
             // Nothing scheduled — an idle batch, or every live request skipped, preempted or finished
             // this step: nothing runs.
             if scheduler_output.total_num_scheduled_tokens == 0 {
-                return Ok(self.finish_fills(fills, ModelRunnerOutput::empty()));
+                out.lay([]);
+                self.finish_fills(fills, out);
+                return Ok(());
             }
 
             // ── 4. Prepare flat batch inputs ─────────────────────────
@@ -8167,7 +8237,7 @@ impl Worker for MetalWorker {
             // scheduled chunk (a verify row is `[last_token, draft_0..K-1]`), so
             // `num_tokens` IS `total_num_scheduled_tokens` — within the budget the
             // engine sized to the largest resident bucket.
-            let mut prepared = self.input_batch.prepare_inputs(scheduler_output);
+            let prepared = self.input_batch.prepare_inputs(scheduler_output);
             // A deferred step reads each token still on the device from the step
             // that samples it, the newest one in flight; a step behind a speculative one picks its
             // own by that step's outcome ([`Self::behind_selections`]).
@@ -8188,7 +8258,7 @@ impl Worker for MetalWorker {
                             .find(|(req_id, _)| *req_id == input.req_id)
                             .expect("an in-flight token is its request's row in the newest step");
                         DeviceInput::token(
-                            &step.argmax.out,
+                            &step.argmax().out,
                             row * size_of::<u32>(),
                             input.flat_index,
                         )
@@ -8227,11 +8297,8 @@ impl Worker for MetalWorker {
                 // store of its own (`hybrid_kv_stores`). An ungrown chunk has a
                 // stale address-table entry and would fault on the write.
                 let max_full_block = attn.block_ids.iter().flatten().copied().max();
-                let max_sliding_block = attn
-                    .sliding_groups
-                    .iter()
-                    .flatten()
-                    .flatten()
+                let max_sliding_block = (attn.sliding_groups.iter())
+                    .flat_map(|g| g.iter().flatten())
                     .copied()
                     .max();
                 let max_block = match self.hybrid_kv_stores() {
@@ -8256,6 +8323,7 @@ impl Worker for MetalWorker {
                 sampled: sampled_rows,
                 draft_sampled,
                 block_ids: block_ids_u32,
+                was_spec_decode,
                 prompt_lens,
                 history_lens,
                 head_outcome,
@@ -8501,7 +8569,7 @@ impl Worker for MetalWorker {
             // The rows the step samples: every row of a request verifying drafts, any other's last.
             // The forward's logits, its argmax and every row read off them are theirs, in order.
             (sampled_rows.refill(&cu_seqlens_u32[..=num_reqs], |i| {
-                !prepared.req_inputs[i].spec_token_ids.is_empty()
+                prepared.req_inputs[i].num_drafts > 0
             }))
             .map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
             let sampled_rows: &::scratchy_serving_engine::spec_decode::SampledRows = sampled_rows;
@@ -8538,7 +8606,7 @@ impl Worker for MetalWorker {
                             let Some(guide) = self.grammar_states.get_mut(req_id) else {
                                 continue;
                             };
-                            let masks = guide.verify_masks(&prepared.req_inputs[i].spec_token_ids);
+                            let masks = guide.verify_masks(prepared.drafts(i));
                             for (row, allowed) in sampled_rows.of_seq(i).zip(masks) {
                                 // `None` => no mask applies (terminated, or thinking); leave the row
                                 // unmasked.
@@ -8637,14 +8705,14 @@ impl Worker for MetalWorker {
             };
             #[cfg(not(feature = "vision"))]
             let mrope_positions_2d: Option<Vec<u32>> = None;
-            let input_ids_u32 = std::mem::take(&mut prepared.flat_token_ids);
+            let input_ids_u32: &[u32] = &prepared.flat_token_ids;
             // `[3, n]` MRoPE override (image batches) or the 1D per-token
             // positions (everything else). `forward_argmax_blocking` hands the
             // forward this whole slice, whose len (3n vs n) the macro forward
             // disambiguates to drive the cos/sin override.
-            let positions_u32 = match mrope_positions_2d {
+            let positions_u32: &[u32] = match &mrope_positions_2d {
                 Some(p) => p,
-                None => std::mem::take(&mut prepared.flat_positions),
+                None => &prepared.flat_positions,
             };
 
             // ── 6. Forward + per-row argmax via SpecDecodeBackend trait ─
@@ -8662,13 +8730,12 @@ impl Worker for MetalWorker {
             // target-KV, lockstep writes draft-KV — separate KV pools, no
             // contention. Saves ~15-20 ms / step on the draft chain
             // critical path.
-            // A row a sequence, each refilled in the room it grew to.
-            block_ids_u32.resize_with(attn.block_ids.len(), Vec::new);
-            for (row, ids) in block_ids_u32.iter_mut().zip(&attn.block_ids) {
-                row.clear();
-                row.extend(ids.iter().map(|&b| b as u32));
+            // A row a sequence.
+            block_ids_u32.clear();
+            for ids in attn.block_ids.iter() {
+                block_ids_u32.push_row(ids.iter().map(|&b| b as u32));
             }
-            let block_ids_u32: &[Vec<u32>] = block_ids_u32;
+            let block_ids_u32: &scratchy_core_common::BoundedRows<u32> = block_ids_u32;
             prompt_lens.clear();
             history_lens.clear();
             for &r in req_ids_in_order {
@@ -8679,8 +8746,8 @@ impl Worker for MetalWorker {
             let (prompt_lens, history_lens): (&[u32], &[u32]) = (prompt_lens, history_lens);
             let step_rows = ::scratchy_serving_engine::spec_decode::StepRows {
                 req_ids: req_ids_in_order,
-                input_ids: &input_ids_u32,
-                positions: &positions_u32,
+                input_ids: input_ids_u32,
+                positions: positions_u32,
                 slot_mapping: slot_mapping_u32,
                 cu_seqlens_q: cu_seqlens_u32,
                 seqused_k: seqused_k_u32,
@@ -8694,9 +8761,10 @@ impl Worker for MetalWorker {
             };
             let head_passes = match self.mtp_drafter {
                 Some(drafter) if !scheduler_output.draft_req_ids.is_empty() => {
+                    let input_batch = &self.input_batch;
                     let history = |r: RequestId| {
-                        let (prompt, generated) = self.input_batch.history(r);
-                        Some([prompt, generated].concat())
+                        let (prompt, reply) = input_batch.history(r);
+                        ::scratchy_serving_engine::spec_decode::History { prompt, reply }
                     };
                     // A hybrid target keeps a drafting sequence's verify rows in a draft lane, held
                     // from here through the step that replays them.
@@ -8763,42 +8831,47 @@ impl Worker for MetalWorker {
                             saves,
                         }
                     }));
-                    let passes =
-                        (d.drafter).passes(&step_rows, &scheduler_output.draft_req_ids, &contexts);
+                    // The step's, replanned in the room the steps before it grew.
+                    let step = block_scratch.get_or_insert_with(BlockStep::empty);
+                    let planned = (d.drafter).passes(
+                        &step_rows,
+                        &scheduler_output.draft_req_ids,
+                        &contexts,
+                        &mut step.passes,
+                    );
                     *dflash_contexts = recycled(contexts);
-                    let passes = passes
+                    let planned = planned
                         .map_err(|e| ExecutorError::WorkerExecution(format!("DFlash2: {e}")))?;
-                    match passes {
-                        Some(passes) => {
+                    match planned {
+                        true => {
+                            let passes = &step.passes;
                             let mut slots_of = |steps: &[usize]| {
                                 (steps.iter())
                                     .map(|&i| d.slots.of(req_ids_in_order[i]))
                                     .collect::<Result<Vec<u32>, String>>()
                                     .map_err(ExecutorError::WorkerExecution)
                             };
-                            let rebuild_steps =
-                                (passes.rebuild.as_ref()).map_or(&[][..], |r| &r.steps);
+                            let rebuild_steps = (passes.rebuild()).map_or(&[][..], |r| &r.steps);
                             let restoring = slots_of(rebuild_steps)?;
                             // The drafter's device takes its target's prefill cap.
                             let widest = (self.metal_prefill_bucket_max_m)
                                 .map_or(usize::MAX, |m| m as usize);
-                            let rebuilds = (passes.rebuild.iter())
+                            let rebuilds = (passes.rebuild().into_iter())
                                 .flat_map(|r| r.chunks(widest))
                                 .map(|chunk| Ok((slots_of(&chunk.steps)?, chunk)))
                                 .map(|r: ExecutorResult<_>| r.map(|(slots, chunk)| (chunk, slots)))
                                 .collect::<ExecutorResult<Vec<_>>>()?;
-                            // The step's, refilled in the room the steps before it grew.
-                            let step = block_scratch.get_or_insert_with(BlockStep::empty);
+                            // The rest of the step's, refilled in the room the steps before it grew.
                             step.commit_slots
-                                .resize_with(passes.commits.len(), Vec::new);
-                            for (c, slots) in passes.commits.iter().zip(&mut step.commit_slots) {
+                                .resize_with(passes.commits().len(), Vec::new);
+                            for (c, slots) in passes.commits().iter().zip(&mut step.commit_slots) {
                                 slots.clear();
                                 for &i in &c.steps {
                                     let slot = d.slots.of(req_ids_in_order[i]);
                                     slots.push(slot.map_err(ExecutorError::WorkerExecution)?);
                                 }
                             }
-                            let lanes = (passes.block.as_ref()).map_or(&[][..], |b| &b.lanes[..]);
+                            let lanes = (passes.block()).map_or(&[][..], |b| &b.lanes[..]);
                             step.block_slots.clear();
                             for l in lanes {
                                 let slot = d.slots.of(req_ids_in_order[l.step]);
@@ -8833,8 +8906,8 @@ impl Worker for MetalWorker {
                                 .collect::<ExecutorResult<Vec<_>>>()?;
                             let window = d.drafter.window as u32;
                             step.saves.clear();
-                            step.saved_after.resize_with(passes.commits.len(), Vec::new);
-                            for (commit, after) in passes.commits.iter().zip(&mut step.saved_after)
+                            step.saved_after.resize_with(passes.commits().len(), Vec::new);
+                            for (commit, after) in passes.commits().iter().zip(&mut step.saved_after)
                             {
                                 after.clear();
                                 for &(i, at) in &commit.saves {
@@ -8855,11 +8928,6 @@ impl Worker for MetalWorker {
                             let rows = d.drafter.budget.drafts as u32 + 1;
                             let candidates_a_lane = d.drafter.budget.drafts
                                 * scratchy_target_metal::dflash2::CANDIDATES as usize;
-                            step.passes = ::scratchy_serving_engine::spec_decode::BlockPasses {
-                                rebuild: None,
-                                commits: passes.commits,
-                                block: None,
-                            };
                             step.rebuilds = rebuilds;
                             step.restores = restores;
                             step.verify.clear();
@@ -8943,10 +9011,9 @@ impl Worker for MetalWorker {
                                     },
                                 );
                             }
-                            step.passes.block = passes.block;
                             Some(&*step)
                         }
-                        None => None,
+                        false => None,
                     }
                 }
                 _ => None,
@@ -8972,7 +9039,7 @@ impl Worker for MetalWorker {
                     ExecutorError::WorkerExecution("a step behind another is not deferred".into())
                 })?;
                 let built = self.behind_selections(
-                    &positions_u32,
+                    positions_u32,
                     seqused_k_u32,
                     StepBlocks {
                         full: &attn.block_ids,
@@ -9033,7 +9100,7 @@ impl Worker for MetalWorker {
             // A scan of the block's lanes, a sequence's verify among them at most once.
             let target_sampled = |i: usize| {
                 (block_step.as_ref()).is_some_and(|s| {
-                    (s.passes.block.as_ref()).is_some_and(|b| {
+                    (s.passes.block()).is_some_and(|b| {
                         (b.lanes.iter().zip(&s.verify)).any(|(l, v)| v.sampling != 0 && l.step == i)
                     })
                 })
@@ -9055,7 +9122,7 @@ impl Worker for MetalWorker {
                 // A sampled request's verify step samples every row from the target, and the
                 // rejection below keeps its drafts while the sampled tokens equal them: rejection
                 // sampling of one-token (greedy) drafts, whose tokens are the target's distribution.
-                match req_slice.spec_token_ids.is_empty() {
+                match req_slice.num_drafts == 0 {
                     true => fused_sample_jobs.push((i, sampled_rows.last_of(i) as u32)),
                     false => {
                         let rows = sampled_rows.of_seq(i);
@@ -9094,7 +9161,7 @@ impl Worker for MetalWorker {
                             .is_some_and(|p| p.logprobs.is_some())
                 })
                 .flat_map(
-                    |(i, _)| match prepared.req_inputs[i].spec_token_ids.is_empty() {
+                    |(i, _)| match prepared.req_inputs[i].num_drafts == 0 {
                         true => vec![(i, sampled_rows.last_of(i) as u32)],
                         false => (sampled_rows.of_seq(i))
                             .map(|row| (i, row as u32))
@@ -9141,8 +9208,8 @@ impl Worker for MetalWorker {
             let forwarded: Forwarded = {
                 use ::scratchy_serving_engine::spec_decode::{ForwardArgmaxRequest, KvPoolHandle};
                 let req = ForwardArgmaxRequest {
-                    input_ids: &input_ids_u32,
-                    positions: &positions_u32,
+                    input_ids: input_ids_u32,
+                    positions: positions_u32,
                     slot_mapping: slot_mapping_u32,
                     cu_seqlens_q: cu_seqlens_u32,
                     seqused_k: seqused_k_u32,
@@ -9173,7 +9240,7 @@ impl Worker for MetalWorker {
                     && prepared
                         .req_inputs
                         .first()
-                        .is_some_and(|r| !r.spec_token_ids.is_empty())
+                        .is_some_and(|r| r.num_drafts > 0)
                     && q_lens.first().copied().unwrap_or(0) >= 2;
                 let spec9_k: usize = if spec9_single_req_eligible {
                     q_lens[0] - 1
@@ -9216,8 +9283,8 @@ impl Worker for MetalWorker {
                                 as usize
                         });
                     // Snapshot host slices the lockstep thread reads.
-                    let lock_input_ids = &input_ids_u32;
-                    let lock_positions = &positions_u32;
+                    let lock_input_ids = input_ids_u32;
+                    let lock_positions = positions_u32;
                     let lock_slot_mapping = slot_mapping_u32;
                     let lock_cu_seqlens = cu_seqlens_u32;
                     let lock_seqused_k = seqused_k_u32;
@@ -9531,48 +9598,40 @@ impl Worker for MetalWorker {
             if let Some((done, argmax)) = self.committed.take() {
                 self.sampler_logits = None;
                 if let Some(committed_chain) = self.committed_chain.take() {
-                    let output = self.commit_speculative(
+                    self.commit_speculative(
                         done,
                         argmax,
                         committed_chain,
                         req_ids_in_order,
                         q_lens,
+                        out,
                     )?;
-                    return Ok(self.finish_fills(fills, output));
+                    self.finish_fills(fills, out);
+                    return Ok(());
                 }
-                let mut rows = Vec::with_capacity(num_reqs);
+                let emits = |i: &usize| prepared.req_inputs[*i].emits_token;
                 for (i, &req_id) in req_ids_in_order.iter().enumerate() {
-                    if prepared.req_inputs[i].emits_token {
-                        self.input_batch.commit_in_flight(req_id, q_lens[i]);
-                        rows.push((req_id, sampled_rows.last_of(i)));
-                    } else {
-                        self.input_batch.commit_step(req_id, &[], q_lens[i], false);
+                    match emits(&i) {
+                        true => self.input_batch.commit_in_flight(req_id, q_lens[i]),
+                        false => self.input_batch.commit_step(req_id, &[], q_lens[i], false),
                     }
                 }
-                let step = InFlightStep {
-                    done: Arc::new(done),
-                    argmax,
-                    rows,
-                    spec: None,
-                    lead: self.lead_of(behind, req_ids_in_order)?,
-                };
-                let (done, lead, argmax) = (
-                    Arc::clone(&step.done),
-                    step.lead.clone(),
-                    Arc::clone(&step.argmax),
+                let lead = self.lead_of(behind, req_ids_in_order)?;
+                let read = self.arm_read(|read| {
+                    read.done = Some(Arc::new(done));
+                    read.argmax = Some(argmax);
+                    read.lead = lead;
+                    for i in (0..num_reqs).filter(emits) {
+                        read.rows.push((req_ids_in_order[i], sampled_rows.last_of(i)));
+                    }
+                })?;
+                self.in_flight.push_back(Arc::clone(&read));
+                out.rearm_readback(
+                    (0..num_reqs).filter(emits).map(|i| req_ids_in_order[i]),
+                    read,
                 );
-                let rows: Vec<usize> = step.rows.iter().map(|&(_, row)| row).collect();
-                let output = ModelRunnerOutput::deferred(
-                    step.rows.iter().map(|&(req_id, _)| req_id).collect(),
-                    Box::new(move |out| {
-                        let tokens = sampled(&done, lead.as_deref(), &argmax, rows.into_iter())
-                            .map_err(|e| e.to_string())?;
-                        scratchy_serving_engine::executor::push_one_per_row(out, tokens);
-                        Ok(())
-                    }),
-                );
-                self.in_flight.push_back(step);
-                return Ok(self.finish_fills(fills, output));
+                self.finish_fills(fills, out);
+                return Ok(());
             }
             let argmax_slice: &[u32] = forwarded.tokens();
             let total_n = argmax_slice.len() as u32;
@@ -9656,33 +9715,29 @@ impl Worker for MetalWorker {
 
             // ── 6.6. Per-request rejection sampling (phase 4.6) ──
             //
-            // Build `sampled_token_ids` + `was_spec_decode` BEFORE the
-            // draft phase so the K-step chain can seed from accepted
-            // (= argmax under greedy) tokens instead of raw target argmax.
-            // For non-spec batches (`ReqSlice.spec_token_ids` empty), grab
-            // the single argmax at the req's last sample position. For
-            // verify batches (K drafts), run `greedy_rejection_sample`
-            // over the K+1 contiguous argmax rows.
-            let mut sampled_token_ids: Vec<Vec<u32>> = Vec::with_capacity(num_reqs);
-            let mut was_spec_decode: Vec<bool> = Vec::with_capacity(num_reqs);
+            // Each request's row of the step's output, and whether it verified drafts, BEFORE the
+            // draft phase so the K-step chain can seed from accepted (= argmax under greedy) tokens
+            // instead of raw target argmax. A request with no drafts takes the single argmax at its
+            // last sample position; one verifying K drafts takes the accepted prefix of its K+1
+            // contiguous argmax rows (`greedy_accepted`), read in place.
+            out.lay(req_ids_in_order.iter().copied());
+            was_spec_decode.clear();
             // A block drafter's lanes are accepted on the device (Splash's `decode_accept_dflash`): each
             // verifying request's retained rows and accepted drafts, its tokens the device's. A scan
             // of the block's lanes, a sequence's among them at most once.
             let device_verified = |i: usize| {
-                (block_step.as_ref().and_then(|s| s.passes.block.as_ref())).and_then(|b| {
+                (block_step.as_ref().and_then(|s| s.passes.block())).and_then(|b| {
                     (b.lanes.iter().zip(&head_outcome.verified))
                         .find(|(lane, _)| lane.drafts > 0 && lane.step == i)
                         .map(|(_, &verified)| verified)
                 })
             };
-            let mut req_id_to_index: std::collections::HashMap<RequestId, usize> =
-                std::collections::HashMap::with_capacity(num_reqs);
             // Non-greedy rows were computed + prepared (`fused_sample_jobs` /
             // `self.pending_sampler`) BEFORE the forward and sampled ON the forward
             // CB, which copied their tokens over the argmax at their rows.
             for (i, &req_id) in req_ids_in_order.iter().enumerate() {
                 let req_slice = &prepared.req_inputs[i];
-                req_id_to_index.insert(req_id, i);
+                let drafts = prepared.drafts(i);
                 // Intermediate chunk: the chunk stops short of the end of the
                 // request's history (a prefill chunk, or a resume re-prefilling
                 // what it had generated — `emits_token` false). Such a chunk
@@ -9701,43 +9756,37 @@ impl Worker for MetalWorker {
                 // chunk's `q_len` (it keys on `input_token_count`, not the token
                 // slice), so an empty emit leaves prefill bookkeeping correct.
                 if !req_slice.emits_token {
-                    sampled_token_ids.push(Vec::new());
                     was_spec_decode.push(false);
                     continue;
                 }
-                if req_slice.spec_token_ids.is_empty() {
-                    let row = sampled_rows.last_of(i);
-                    debug_assert!(row < total_n as usize);
+                let row = out.sampled_mut().row_mut(i);
+                if drafts.is_empty() {
+                    let at = sampled_rows.last_of(i);
+                    debug_assert!(at < total_n as usize);
                     // The row's token: its sampled token for a non-greedy request,
                     // the GPU argmax otherwise (or if the fused sampler was skipped).
-                    sampled_token_ids.push(vec![argmax_slice[row]]);
+                    row.push(argmax_slice[at]);
                     was_spec_decode.push(false);
                 } else {
                     let rows = sampled_rows.of_seq(i);
                     debug_assert!(rows.end <= total_n as usize);
                     let target_ids = &argmax_slice[rows];
-                    let (accepted_tokens, num_accepted_drafts) = match device_verified(i) {
+                    let num_accepted_drafts = match device_verified(i) {
                         Some((retained, accepted)) => {
                             tracing::debug!(
                                 "DFlash2 {req_id}: accepted {accepted} of {} drafts, retained {retained}",
-                                req_slice.spec_token_ids.len()
+                                drafts.len()
                             );
-                            let retained = (retained as usize).clamp(1, target_ids.len());
-                            (target_ids[..retained].to_vec(), retained - 1)
+                            (retained as usize).clamp(1, target_ids.len()) - 1
                         }
-                        None => {
-                            let rejection =
-                                ::scratchy_serving_engine::spec_decode::greedy_rejection_sample(
-                                    target_ids,
-                                    &req_slice.spec_token_ids,
-                                );
-                            (rejection.accepted_tokens, rejection.num_accepted_drafts)
-                        }
+                        None => ::scratchy_serving_engine::spec_decode::greedy_accepted(
+                            target_ids, drafts,
+                        ),
                     };
+                    row.extend_from_slice(&target_ids[..=num_accepted_drafts]);
                     if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
-                        alloc.verified(req_id, num_accepted_drafts, req_slice.spec_token_ids.len());
+                        alloc.verified(req_id, num_accepted_drafts, drafts.len());
                     }
-                    sampled_token_ids.push(accepted_tokens);
                     was_spec_decode.push(true);
                 }
             }
@@ -9759,7 +9808,7 @@ impl Worker for MetalWorker {
                     let Some(guide) = self.grammar_states.get_mut(req_id) else {
                         continue;
                     };
-                    for &tok in &sampled_token_ids[i] {
+                    for &tok in &out.sampled()[i] {
                         if !guide.advance(tok) {
                             tracing::warn!(
                                 "guided-decoding: req {req_id} sampled token {tok} rejected by \
@@ -9779,7 +9828,7 @@ impl Worker for MetalWorker {
                 let q_len = q_lens[i];
                 self.input_batch.commit_step(
                     req_id,
-                    &sampled_token_ids[i],
+                    &out.sampled()[i],
                     q_len,
                     was_spec_decode[i],
                 );
@@ -9788,34 +9837,32 @@ impl Worker for MetalWorker {
             // ── 8. The head's drafts ────────────────────────────────
             // For the requests the engine planned, picked by the head's passes in the step's command
             // buffer, each from its newest row by the tokens just committed; the engine schedules them
-            // into the next step.
+            // into the next step. A head's drafts; a draft model's K-step chain runs host-side, its
+            // proposer filling `set_spec_token_ids` directly.
             // TODO: the step's tokens wait for these passes, so a prompt's first token waits for the
             // head's prime over every prompt row and its newest row's passes (`spec_decode::mtp`'s
             // module docs).
-            let draft_token_ids = match (self.mtp_drafter, head_passes.as_ref()) {
+            match (self.mtp_drafter, head_passes.as_ref()) {
                 (Some(drafter), Some(passes)) => {
-                    let history: std::collections::HashMap<RequestId, Vec<u32>> =
-                        (scheduler_output)
-                            .draft_req_ids
-                            .iter()
-                            .map(|&r| {
-                                let (prompt, generated) = self.input_batch.history(r);
-                                (r, [prompt, generated].concat())
-                            })
-                            .collect();
-                    let history = |r: RequestId| history.get(&r).cloned();
-                    let drafts = (passes.drafting.as_ref()).map(|Drafting { chain, .. }| {
+                    let input_batch = &self.input_batch;
+                    let history = |r: RequestId| {
+                        let (prompt, reply) = input_batch.history(r);
+                        ::scratchy_serving_engine::spec_decode::History { prompt, reply }
+                    };
+                    let (produced, drafts) = out.sampled_and_drafts();
+                    drafts.mark_drafted();
+                    if let Some(Drafting { chain, .. }) = passes.drafting.as_ref() {
                         let picked = &head_outcome.drafts;
-                        drafter.drafts(chain, picked, &step_rows, &sampled_token_ids, &history)
-                    });
-                    Some(drafts.unwrap_or_default())
+                        drafter.drafts(chain, picked, &step_rows, produced, &history, drafts);
+                    }
                 }
                 // A block drafter's, its block's proposals for each lane that got a token; each
                 // lane's cycle waits for the step that verifies its block.
-                _ => match (self.dflash2.as_mut(), block_step.as_ref()) {
-                    (Some(d), Some(step)) => {
-                        let block = (step.passes.block.as_ref()).filter(|b| b.drafts);
-                        let drafts = block.map(|b| {
+                _ => {
+                    if let (Some(d), Some(step)) = (self.dflash2.as_mut(), block_step.as_ref()) {
+                        let (produced, drafts) = out.sampled_and_drafts();
+                        drafts.mark_drafted();
+                        if let Some(b) = (step.passes.block()).filter(|b| b.drafts) {
                             let candidates = d.drafter.budget.drafts
                                 * scratchy_target_metal::dflash2::CANDIDATES as usize;
                             for (lane, l) in b.lanes.iter().enumerate() {
@@ -9834,19 +9881,12 @@ impl Worker for MetalWorker {
                                     .extend_from_slice(&head_outcome.q_probs[span(candidates)]);
                             }
                             let rows = &head_outcome.verify_rows;
-                            d.drafter.drafts(
-                                b,
-                                &head_outcome.drafts,
-                                rows,
-                                &step_rows,
-                                &sampled_token_ids,
-                            )
-                        });
-                        Some(drafts.unwrap_or_default())
+                            let picked = &head_outcome.drafts;
+                            d.drafter.drafts(b, picked, rows, &step_rows, produced, drafts);
+                        }
                     }
-                    _ => None,
-                },
-            };
+                }
+            }
 
             // ── 9. Draft seed bundle ──────────────────────────────
             //
@@ -9859,41 +9899,36 @@ impl Worker for MetalWorker {
             // owned-data the proposer needs into `draft_seed_inputs`; the
             // engine pulls `executor.spec_decode_backend()` and drives the
             // chain in `finalize_step`.
-            let draft_seed_inputs: Option<::scratchy_serving_engine::spec_decode::DraftSeedInputs> =
-                if self.mtp_drafter.is_none()
-                    && self.draft.is_some()
-                    && self.draft_kv_cache.is_some()
-                {
-                    Some(::scratchy_serving_engine::spec_decode::DraftSeedInputs {
-                        input_ids: input_ids_u32,
-                        positions: positions_u32,
-                        slot_mapping: slot_mapping_u32.to_vec(),
-                        cu_seqlens_q: cu_seqlens_u32.to_vec(),
-                        seqused_k: seqused_k_u32.to_vec(),
-                        block_table: block_table_u32.to_vec(),
-                        block_table_stride: max_blocks_eff,
-                        max_seqlen_q,
-                        max_seqlen_k,
-                        num_tokens,
-                        req_ids: req_ids_in_order.to_vec(),
-                        block_ids: block_ids_u32.to_vec(),
-                        tokens_before: attn.tokens_before.clone(),
-                        q_lens: q_lens.to_vec(),
-                        was_spec_decode: was_spec_decode.clone(),
-                        block_size,
-                        // Phase 8: when target verify ran in parallel
-                        // with lockstep prefill on the draft model's queue (above),
-                        // the worker has already waited for both — the
-                        // proposer skips its in-proposer lockstep call.
-                        async_lockstep_done,
-                        speculative_seeds: spec9_seeds_final.clone(),
-                        speculative_chain_drafts: spec9_drafts_final.clone(),
-                    })
-                } else {
-                    None
-                };
+            out.draft_seed_inputs = (self.mtp_drafter.is_none()
+                && self.draft.is_some()
+                && self.draft_kv_cache.is_some())
+            .then(|| ::scratchy_serving_engine::spec_decode::DraftSeedInputs {
+                input_ids: input_ids_u32.to_vec(),
+                positions: positions_u32.to_vec(),
+                slot_mapping: slot_mapping_u32.to_vec(),
+                cu_seqlens_q: cu_seqlens_u32.to_vec(),
+                seqused_k: seqused_k_u32.to_vec(),
+                block_table: block_table_u32.to_vec(),
+                block_table_stride: max_blocks_eff,
+                max_seqlen_q,
+                max_seqlen_k,
+                num_tokens,
+                req_ids: req_ids_in_order.to_vec(),
+                block_ids: block_ids_u32.iter().map(<[u32]>::to_vec).collect(),
+                tokens_before: attn.tokens_before.clone(),
+                q_lens: q_lens.to_vec(),
+                was_spec_decode: was_spec_decode.to_vec(),
+                block_size,
+                // Phase 8: when target verify ran in parallel
+                // with lockstep prefill on the draft model's queue (above),
+                // the worker has already waited for both — the
+                // proposer skips its in-proposer lockstep call.
+                async_lockstep_done,
+                speculative_seeds: spec9_seeds_final.clone(),
+                speculative_chain_drafts: spec9_drafts_final.clone(),
+            });
 
-            let logprobs = self.read_logprobs(req_ids_in_order, &sampled_token_ids)?;
+            out.logprobs = self.read_logprobs(req_ids_in_order, out.sampled())?;
             self.score_prompt_rows(
                 &prompt_rows,
                 &prompt_hidden,
@@ -9902,50 +9937,29 @@ impl Worker for MetalWorker {
             )?;
             // A scoring request whose chunk ends its prompt — the step that emits its first token, the
             // one the engine reports — hands over its prompt logprobs whole.
-            let prompt_logprobs_dict = (0..num_reqs)
-                .filter(|&i| scores_prompt[i] && prepared.req_inputs[i].emits_token)
-                .map(|i| {
-                    let req_id = req_ids_in_order[i];
-                    let scored = self.prompt_logprobs_acc.remove(&req_id).unwrap_or_default();
-                    (req_id, scored)
-                })
-                .collect();
-            let output = ModelRunnerOutput {
-                req_ids: std::mem::take(&mut prepared.attn_meta.req_ids),
-                req_id_to_index,
-                sampled_token_ids,
-                logprobs,
-                prompt_logprobs_dict,
-                // A head's drafts; a draft model's K-step chain runs host-side, its proposer filling
-                // `set_spec_token_ids` directly.
-                draft_token_ids,
-                draft_seed_inputs,
-                pooler_output,
-                // ⛔ EMPTY, AND THE EMPTINESS IS THE STATEMENT. `kv_extent` reports a KV span that has run
-                // ahead of a request's token count, which happens only where a batched write appends every
-                // row of a batch at ONE slot (a collapsed-write paged pool). Here each request is written
-                // at its own `slot_mapping` position, so slot == token, the whole computed prefix is
-                // cacheable, and the scheduler's own arithmetic is already right — reporting would give it
-                // a second source for a number it can derive correctly.
-                //
-                // ⛔⛔ THIS FILE DID NOT COMPILE FOR FOUR COMMITS BECAUSE THE FIELD WAS ADDED WITHOUT IT.
-                // `--features metal` was broken on this branch from cc9d77c1 while every check I ran was
-                // either `--features superdsc` or a host test in another crate. A backend that is not built
-                // is not a backend that is fine: build EVERY feature a shared struct is used by.
-                kv_extent: std::collections::HashMap::new(),
-                // Token-addressed KV: the write slot IS the token count, so a new request's own allocation
-                // already covers the page it writes. Nothing to report.
-                kv_pool_reach: None,
-                kv_backed: None,
-                // The step's fills, which `finish_fills` reports.
-                failed_fills: Vec::new(),
-                d2h_resolver: None,
-            };
-            Ok(self.finish_fills(fills, output))
+            for i in (0..num_reqs).filter(|&i| scores_prompt[i] && prepared.req_inputs[i].emits_token)
+            {
+                let req_id = req_ids_in_order[i];
+                let scored = self.prompt_logprobs_acc.remove(&req_id).unwrap_or_default();
+                out.prompt_logprobs_dict.insert(req_id, scored);
+            }
+            out.pooler_output = pooler_output;
+            // ⛔ `kv_extent` STAYS EMPTY AND `kv_pool_reach` `None`, AND THE EMPTINESS IS THE STATEMENT
+            // (`ModelRunnerOutput::lay` empties them). `kv_extent` reports a KV span that has run ahead
+            // of a request's token count, which happens only where a batched write appends every row
+            // of a batch at ONE slot (a collapsed-write paged pool). Here each request is written at
+            // its own `slot_mapping` position, so slot == token, the whole computed prefix is
+            // cacheable, and the scheduler's own arithmetic is already right — reporting would give it
+            // a second source for a number it can derive correctly. Token-addressed KV: the write slot
+            // IS the token count, so a new request's own allocation already covers the page it writes.
+            //
+            // The step's fills, which `finish_fills` reports.
+            self.finish_fills(fills, out);
+            Ok(())
         };
-        let output = step(&mut scratch);
+        let stepped = step(&mut scratch);
         self.step_scratch = Some(scratch);
-        output
+        stepped
     }
 
     fn compile_or_warm_up_model(&mut self) -> ExecutorResult<()> {
@@ -9959,7 +9973,7 @@ impl Worker for MetalWorker {
         // A step committed without waiting for it finishes before what it reads
         // is released.
         for step in self.in_flight.drain(..) {
-            if let Err(e) = step.done.wait() {
+            if let Err(e) = step.done().wait() {
                 tracing::warn!("deferred forward failed at shutdown: {e}");
             }
         }

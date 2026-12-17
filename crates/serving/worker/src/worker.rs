@@ -59,8 +59,9 @@ impl Worker for StopRecordingWorker {
     fn execute_model(
         &mut self,
         scheduler_output: &SchedulerOutput,
-    ) -> ExecutorResult<ModelRunnerOutput> {
-        self.0.execute_model(scheduler_output)
+        out: &mut ModelRunnerOutput,
+    ) -> ExecutorResult<()> {
+        self.0.execute_model(scheduler_output, out)
     }
     fn set_grammar_vocab(
         &mut self,

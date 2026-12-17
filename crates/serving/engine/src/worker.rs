@@ -12,9 +12,12 @@
 //!
 //! Port of: `vllm/v1/worker/worker_base.py::WorkerBase`
 
+#[cfg(test)]
 use std::collections::HashMap;
 
 use crate::executor::ModelRunnerOutput;
+#[cfg(test)]
+use crate::executor::{OutputBound, StepCarrier};
 use scratchy_serving_scheduler::scheduler::SnapshotBudget;
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 
@@ -81,19 +84,15 @@ pub trait Worker: Send {
 
     /// Execute the model for one step.
     ///
-    /// Takes the scheduler output describing which requests to process
-    /// and returns the generated tokens and optional logprobs.
+    /// Takes the scheduler output describing which requests to process and answers in `out`, the
+    /// step's own output ([`crate::executor::StepCarrier`]): laid for the step's requests
+    /// ([`ModelRunnerOutput::lay`]), then its generated tokens and optional logprobs written in
+    /// place.
     fn execute_model(
         &mut self,
         scheduler_output: &SchedulerOutput,
-    ) -> ExecutorResult<ModelRunnerOutput>;
-
-    /// ⭐ A FINALIZED STEP'S OUTPUT, HANDED BACK for the worker to answer a later step with
-    /// ([`crate::executor::Executor::recycle_output`]). A worker that builds each output afresh
-    /// lets it drop.
-    fn recycle_output(&mut self, spent: ModelRunnerOutput) {
-        drop(spent);
-    }
+        out: &mut ModelRunnerOutput,
+    ) -> ExecutorResult<()>;
 
     /// Compile or warm up the model for inference.
     ///
@@ -501,15 +500,16 @@ impl Worker for NoopWorker {
     fn execute_model(
         &mut self,
         scheduler_output: &SchedulerOutput,
-    ) -> ExecutorResult<ModelRunnerOutput> {
-        let mut token_map = HashMap::new();
-
-        for &req_id in scheduler_output.num_scheduled_tokens.keys() {
-            token_map.insert(req_id, vec![self.next_token_id]);
-            self.next_token_id += 1;
-        }
-
-        Ok(ModelRunnerOutput::from_token_map(token_map))
+        out: &mut ModelRunnerOutput,
+    ) -> ExecutorResult<()> {
+        let first = self.next_token_id;
+        let n = scheduler_output.num_scheduled_tokens.len() as u32;
+        self.next_token_id += n;
+        out.refill_ordered(
+            scheduler_output.num_scheduled_tokens.keys().copied(),
+            (first..first + n).map(Some),
+        );
+        Ok(())
     }
 
     fn shutdown(&mut self) {
@@ -570,8 +570,10 @@ mod tests {
         fn execute_model(
             &mut self,
             _scheduler_output: &SchedulerOutput,
-        ) -> ExecutorResult<ModelRunnerOutput> {
-            Ok(ModelRunnerOutput::from_token_map(HashMap::new()))
+            out: &mut ModelRunnerOutput,
+        ) -> ExecutorResult<()> {
+            out.lay([]);
+            Ok(())
         }
         fn shutdown(&mut self) {}
         fn rank(&self) -> usize {
@@ -699,7 +701,11 @@ mod tests {
             ..SchedulerOutput::make_empty()
         };
 
-        let output = worker.execute_model(&sched_output).unwrap();
+        let mut carrier = StepCarrier::new(OutputBound::new(4, 0));
+        worker
+            .execute_model(&sched_output, carrier.output_mut())
+            .unwrap();
+        let output = carrier.outcome().unwrap();
         assert_eq!(output.num_requests(), 2);
 
         let t1 = output.get_tokens(r1).unwrap();
@@ -725,12 +731,17 @@ mod tests {
             ..SchedulerOutput::make_empty()
         };
 
-        let out1 = worker.execute_model(&sched_output).unwrap();
-        let out2 = worker.execute_model(&sched_output).unwrap();
+        let mut carrier = StepCarrier::new(OutputBound::new(4, 0));
+        worker
+            .execute_model(&sched_output, carrier.output_mut())
+            .unwrap();
+        let t1 = carrier.outcome().unwrap().get_tokens(r1).unwrap()[0];
+        worker
+            .execute_model(&sched_output, carrier.output_mut())
+            .unwrap();
 
         // Token IDs should increment.
-        let t1 = out1.get_tokens(r1).unwrap()[0];
-        let t2 = out2.get_tokens(r1).unwrap()[0];
+        let t2 = carrier.outcome().unwrap().get_tokens(r1).unwrap()[0];
         assert_eq!(t2, t1 + 1);
     }
 

@@ -1270,9 +1270,8 @@ mod tests {
     use scratchy_core_config::{SchedulerConfig, SchedulerPolicy};
     use scratchy_serving_engine::engine_core::EngineCoreConfig;
     use scratchy_serving_engine::error::EngineResult;
-    use scratchy_serving_engine::executor::{Executor, ModelRunnerOutput};
+    use scratchy_serving_engine::executor::{Executor, StepOutput};
     use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn build_batched_completion_request(
@@ -1542,33 +1541,22 @@ mod tests {
         fn execute_model(
             &mut self,
             scheduler_output: &SchedulerOutput,
-        ) -> EngineResult<ModelRunnerOutput> {
+            out: &mut StepOutput,
+        ) -> EngineResult<()> {
             let n = scheduler_output.num_scheduled_tokens.len();
-            let mut req_ids = Vec::with_capacity(n);
-            let mut req_id_to_index = HashMap::with_capacity(n);
-            let mut sampled_token_ids = Vec::with_capacity(n);
-            for (i, &req_id) in scheduler_output.num_scheduled_tokens.keys().enumerate() {
-                req_id_to_index.insert(req_id, i);
-                req_ids.push(req_id);
-                sampled_token_ids.push(vec![self.script[self.next % self.script.len()]]);
-                self.next += 1;
-                self.emitted.fetch_add(1, Ordering::SeqCst);
-            }
-            Ok(ModelRunnerOutput {
-                req_ids,
-                req_id_to_index,
-                sampled_token_ids,
-                logprobs: None,
-                prompt_logprobs_dict: HashMap::new(),
-                draft_token_ids: None,
-                draft_seed_inputs: None,
-                pooler_output: None,
-                kv_extent: HashMap::new(),
-                kv_pool_reach: None,
-                kv_backed: None,
-                failed_fills: Vec::new(),
-                d2h_resolver: None,
-            })
+            let tokens: Vec<u32> = (0..n)
+                .map(|_| {
+                    let t = self.script[self.next % self.script.len()];
+                    self.next += 1;
+                    self.emitted.fetch_add(1, Ordering::SeqCst);
+                    t
+                })
+                .collect();
+            out.refill_ordered(
+                scheduler_output.num_scheduled_tokens.keys().copied(),
+                tokens.into_iter().map(Some),
+            );
+            Ok(())
         }
 
         fn initialize_cache(&mut self, _gpu: usize, _cpu: usize) -> EngineResult<()> {

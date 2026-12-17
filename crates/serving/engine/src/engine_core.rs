@@ -23,6 +23,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
+use scratchy_core_common::bounded::Bounded;
 use scratchy_core_common::{
     EngineCoreOutput, EngineCoreOutputs, FinishReason, KvBlockTokens, Request, RequestId,
     RequestStatus, SchedulerStats, StopReason,
@@ -34,7 +35,7 @@ use scratchy_serving_transport::messages::PauseMode;
 use tracing::{debug, error, info, warn};
 
 use crate::error::{EngineError, EngineResult};
-use crate::executor::{Executor, ModelRunnerOutput};
+use crate::executor::{DraftRows, Executor, ModelRunnerOutput, OutputBound, StepCarrier};
 use crate::spec_decode::{
     DraftModelProposer, MtpProposer, NgramProposer, Proposer, ProposerConfig, ProposerStepCtx,
 };
@@ -102,6 +103,17 @@ pub struct EngineCore {
     /// emptied, for the next step's outputs to fill: a steady step writes each request's tokens
     /// into a list the step before it wrote, and allocates none.
     spent_token_ids: Vec<Vec<u32>>,
+    /// The room every step's output takes ([`OutputBound`]): the scheduler's running width, and
+    /// the proposer's drafts a sequence.
+    output_bound: OutputBound,
+    /// The requests a finalized step scheduled, refilled a step at a time in the room of the
+    /// scheduler's running width.
+    scheduled_req_ids: Bounded<RequestId>,
+    /// The drafts the proposer makes for a finalized step's requests' next ([`Proposer::propose_for_step`]),
+    /// refilled in place.
+    proposed: DraftRows,
+    /// The synchronous [`Self::step`]'s carrier, its schedule and output refilled each step.
+    step_carrier: Option<Box<StepCarrier>>,
 }
 
 /// Configuration for creating an EngineCore.
@@ -320,6 +332,12 @@ impl EngineCore {
             Some(ProposerConfig::Mtp(cfg)) => Some(cfg.num_speculative_tokens),
             _ => None,
         };
+        // Every step's output, and the proposer's drafts, take their room from the scheduler's
+        // running width and the drafts the proposer makes a sequence.
+        let output_bound = OutputBound::new(
+            scheduler.max_num_running_reqs(),
+            (config.proposer_config.as_ref()).map_or(0, ProposerConfig::num_speculative_tokens),
+        );
         let proposer: Option<Box<dyn Proposer + Send>> =
             config.proposer_config.map(|cfg| -> Box<dyn Proposer + Send> {
                 match cfg {
@@ -407,7 +425,16 @@ impl EngineCore {
             pipelines_speculative: false,
             leading: 0,
             spent_token_ids: Vec::new(),
+            output_bound,
+            scheduled_req_ids: Bounded::new(output_bound.seqs()),
+            proposed: DraftRows::with_room(output_bound),
+            step_carrier: None,
         }
+    }
+
+    /// The room every step's output takes ([`StepCarrier::new`]).
+    pub fn output_bound(&self) -> OutputBound {
+        self.output_bound
     }
 
     /// Get the current monotonic timestamp (seconds since engine start).
@@ -568,19 +595,21 @@ impl EngineCore {
         let ttft_phase = std::env::var_os("SCRATCHY_TTFT_PHASE").is_some();
         let _t_sched = std::time::Instant::now();
 
-        // 1. Schedule.
-        let mut scheduler_output = self.scheduler.schedule();
-        self.plan_drafts(&mut scheduler_output);
-        let model_executed = scheduler_output.total_num_scheduled_tokens > 0;
+        // 1. Schedule, into the step's carrier: its schedule and output refilled in place.
+        let mut carrier = StepCarrier::reuse(self.step_carrier.take(), self.output_bound);
+        self.scheduler.schedule_into(&mut carrier.sched);
+        self.plan_drafts(&mut carrier.sched);
+        let model_executed = carrier.sched.total_num_scheduled_tokens > 0;
         let _d_sched = _t_sched.elapsed();
 
         // ⛔ NOTHING SCHEDULED AND NOTHING RETIRED, with requests still outstanding. Naming it
         // `Stalled` rather than handing back an empty map is what forces every caller to say what
         // it does about that — see [`StepOutcome`].
         if !model_executed
-            && scheduler_output.finished_req_ids.is_empty()
-            && scheduler_output.recurrent_state.is_empty()
+            && carrier.sched.finished_req_ids.is_empty()
+            && carrier.sched.recurrent_state.is_empty()
         {
+            self.step_carrier = Some(carrier);
             return Ok(StepOutcome::Stalled);
         }
 
@@ -589,27 +618,27 @@ impl EngineCore {
         let _t_exec = std::time::Instant::now();
         let executor = self.executor.as_mut().expect("checked above");
         // Resolve deferred D2H if present (sync path — resolve immediately).
-        let executed = executor
-            .execute_model(&scheduler_output)
-            .map_err(|e| EngineError::Executor(e.to_string()))
-            .and_then(|mut output| {
-                output.resolve().map_err(EngineError::Executor)?;
-                Ok(output)
+        carrier.execute(&mut **executor);
+        carrier.resolve();
+        if let Some(failed) = carrier.take_failure() {
+            self.abandon_step(&carrier.sched);
+            self.step_carrier = Some(carrier);
+            return Err(match failed {
+                crate::executor::StepFailed::Executing(e) => EngineError::Executor(e.to_string()),
+                crate::executor::StepFailed::Resolving(e) => EngineError::Executor(e),
             });
-        let model_output = match executed {
-            Ok(output) => output,
-            Err(e) => {
-                self.abandon_step(&scheduler_output);
-                return Err(e);
-            }
-        };
+        }
         let _d_exec = _t_exec.elapsed();
 
         // 3. Finalize: process outputs, aborts, ngram, and stats.
         let _t_fin = std::time::Instant::now();
-        let outputs = self.finalize_step(&scheduler_output, &model_output);
+        let model_output = carrier.outcome().expect("the step did not fail");
+        let mut outputs = EngineCoreOutputs::default();
+        let outputs = (self.finalize_step_into(&carrier.sched, model_output, &mut outputs))
+            .is_some()
+            .then_some(outputs);
 
-        if ttft_phase && scheduler_output.total_num_scheduled_tokens > 1 {
+        if ttft_phase && carrier.sched.total_num_scheduled_tokens > 1 {
             eprintln!(
                 "[ttft-step] schedule={:.2}  execute={:.2}  finalize={:.2}  step_total={:.2} ms  \
                  ({} scheduled tokens)",
@@ -617,9 +646,10 @@ impl EngineCore {
                 _d_exec.as_secs_f64() * 1e3,
                 _t_fin.elapsed().as_secs_f64() * 1e3,
                 _t_sched.elapsed().as_secs_f64() * 1e3,
-                scheduler_output.total_num_scheduled_tokens,
+                carrier.sched.total_num_scheduled_tokens,
             );
         }
+        self.step_carrier = Some(carrier);
 
         Ok(StepOutcome::Progressed {
             outputs,
@@ -736,7 +766,10 @@ impl EngineCore {
             return;
         };
         let scheduler = &self.scheduler;
-        sched.draft_req_ids = proposer.plan(sched, &|req_id| takes_drafts(scheduler, req_id));
+        // Into the set the scheduler cleared: its room stays the carrier's.
+        let mut planned = std::mem::take(&mut sched.draft_req_ids);
+        proposer.plan_into(sched, &|req_id| takes_drafts(scheduler, req_id), &mut planned);
+        sched.draft_req_ids = planned;
         // A step whose head reads nothing back runs its pass 1 KV-only — no chain — so the step
         // behind it pre-schedules as behind a plain one: past the gate, or when every planned
         // request runs a prefill chunk short of its prompt's end (a long prompt's every chunk but
@@ -800,38 +833,36 @@ impl EngineCore {
         //    Both shapes funnel through the same `propose_for_step` →
         //    `set_spec_token_ids` flow here.
         if let Some(ref mut proposer) = self.proposer {
-            let scheduled_req_ids: Vec<RequestId> = scheduler_output
-                .num_scheduled_tokens
-                .keys()
-                .copied()
-                .collect();
-            // `get_all_tokens` borrows the scheduler immutably; the
-            // backend borrows the executor mutably. Resolve both into
-            // owned data / a separate borrow before building ctx so
-            // there's no overlap of scheduler + executor borrows.
+            let scheduled_req_ids = &mut self.scheduled_req_ids;
+            scheduled_req_ids.clear();
+            for &req_id in scheduler_output.num_scheduled_tokens.keys() {
+                scheduled_req_ids.push(req_id);
+            }
+            // `get_all_tokens` borrows the scheduler immutably; the backend borrows the executor
+            // mutably — disjoint fields of the engine.
             let scheduler_ref = &self.scheduler;
-            let get_all_tokens = |req_id: RequestId| -> Option<Vec<u32>> {
+            let get_all_tokens = |req_id: RequestId| -> Option<&[u32]> {
                 scheduler_ref.get_request(req_id).and_then(|r| {
                     if r.status.is_finished() {
                         None
                     } else {
-                        Some(r.all_token_ids.to_vec())
+                        Some(&r.all_token_ids[..])
                     }
                 })
             };
             let takes_drafts = |req_id: RequestId| takes_drafts(scheduler_ref, req_id);
             let backend = self.executor.as_mut().and_then(|e| e.spec_decode_backend());
             let mut ctx = ProposerStepCtx {
-                scheduled_req_ids: &scheduled_req_ids,
+                scheduled_req_ids,
                 get_all_tokens: &get_all_tokens,
-                worker_drafts: model_output.draft_token_ids.as_ref(),
+                worker_drafts: (model_output.drafts().drafted()).then(|| model_output.drafts()),
                 backend,
                 draft_seed: model_output.draft_seed_inputs.as_ref(),
-                sampled_token_ids: Some(&model_output.sampled_token_ids),
+                sampled_token_ids: Some(model_output.sampled()),
                 takes_drafts: &takes_drafts,
             };
-            let drafts_map = proposer.propose_for_step(&mut ctx);
-            for (req_id, drafts) in drafts_map {
+            proposer.propose_for_step(&mut ctx, &mut self.proposed);
+            for (req_id, drafts) in self.proposed.iter() {
                 if drafts.is_empty() {
                     continue;
                 }
@@ -844,7 +875,9 @@ impl EngineCore {
                 if !keeps_drafts {
                     continue;
                 }
-                self.scheduler.set_spec_token_ids(req_id, drafts);
+                // The scheduler takes each request's drafts by value: a list a drafting request a
+                // step, its API's to change.
+                self.scheduler.set_spec_token_ids(req_id, drafts.to_vec());
             }
         }
 
@@ -1051,23 +1084,14 @@ impl EngineCore {
                 }
             }
 
-            // Append the new tokens one at a time, checking the stop criteria after each: a verify
-            // step can accept tokens past the one that ends the request, and those are dropped.
-            // Matches Python: scheduler._update_request_with_output().
-            let mut kept = generated.len();
-            let (mut finish_reason, mut stop_reason) = if generated.is_empty() {
-                self.check_stop_criteria(req_id, generated)
-            } else {
-                (None, None)
-            };
-            for (n, token) in generated.iter().enumerate() {
-                let token = std::slice::from_ref(token);
-                self.scheduler.append_output_tokens(req_id, token);
-                (finish_reason, stop_reason) = self.check_stop_criteria(req_id, token);
-                if finish_reason.is_some() {
-                    kept = n + 1;
-                    break;
-                }
+            // The stop criteria after each new token, as if it were appended alone: a verify step
+            // can accept tokens past the one that ends the request, and those are dropped — then
+            // the tokens kept appended at once. Matches Python:
+            // scheduler._update_request_with_output().
+            let (kept, finish_reason, stop_reason) = self.stop_scan(req_id, generated);
+            if kept > 0 {
+                self.scheduler
+                    .append_output_tokens(req_id, &generated[..kept]);
             }
             let new_token_ids_slice = &generated[..kept];
 
@@ -1193,6 +1217,34 @@ impl EngineCore {
         list
     }
 
+    /// The tokens of `generated` a request keeps, and why it finishes: the stop criteria checked
+    /// after each token as if that token alone had just been appended ([`Self::check_stop_at`]),
+    /// up to the first that finishes it — those past it are dropped. A step that generated
+    /// nothing checks the request as it stands ([`Self::check_stop_criteria`]). Appends nothing.
+    fn stop_scan(
+        &mut self,
+        req_id: RequestId,
+        generated: &[u32],
+    ) -> (usize, Option<FinishReason>, Option<StopReason>) {
+        if generated.is_empty() {
+            let (finish, stop) = self.check_stop_criteria(req_id, generated);
+            return (0, finish, stop);
+        }
+        let Some((outputs, total)) = (self.scheduler.get_request(req_id))
+            .map(|r| (r.output_token_ids.len(), r.all_token_ids.len()))
+        else {
+            return (generated.len(), None, None);
+        };
+        for (n, token) in generated.iter().enumerate() {
+            let counts = (outputs + n + 1, total + n + 1);
+            let (finish, stop) = self.check_stop_at(req_id, std::slice::from_ref(token), counts);
+            if finish.is_some() {
+                return (n + 1, finish, stop);
+            }
+        }
+        (generated.len(), None, None)
+    }
+
     /// Check stop criteria for a request given its newly generated tokens.
     ///
     /// Returns `(finish_reason, stop_reason)`.
@@ -1206,17 +1258,33 @@ impl EngineCore {
         req_id: RequestId,
         new_token_ids: &[u32],
     ) -> (Option<FinishReason>, Option<StopReason>) {
+        let Some(counts) = (self.scheduler.get_request(req_id))
+            .map(|r| (r.output_token_ids.len(), r.all_token_ids.len()))
+        else {
+            return (None, None);
+        };
+        self.check_stop_at(req_id, new_token_ids, counts)
+    }
+
+    /// [`Self::check_stop_criteria`] for a request holding `(outputs, total)` tokens — its output
+    /// tokens and its whole history — once `new_token_ids` are among them.
+    fn check_stop_at(
+        &mut self,
+        req_id: RequestId,
+        new_token_ids: &[u32],
+        (outputs, total): (usize, usize),
+    ) -> (Option<FinishReason>, Option<StopReason>) {
         let request = match self.scheduler.get_request(req_id) {
             Some(r) => r,
             None => return (None, None),
         };
 
-        let num_output_tokens = request.output_token_ids.len() as u32;
+        let num_output_tokens = outputs as u32;
         let is_sealed = request.seal;
 
         // 1. For sealed requests in padding mode, check block alignment.
         if is_sealed && self.seal_eos_seen.contains(&req_id) {
-            let total_tokens = request.all_token_ids.len();
+            let total_tokens = total;
             if total_tokens % self.block_size.get() == 0 {
                 self.seal_eos_seen.remove(&req_id);
                 return (Some(FinishReason::Stop), Some(StopReason::Token(0)));
@@ -1226,7 +1294,7 @@ impl EngineCore {
 
         // 2. Check max_tokens. For sealed requests, defer until block-aligned.
         if num_output_tokens >= request.max_tokens {
-            if is_sealed && request.all_token_ids.len() % self.block_size.get() != 0 {
+            if is_sealed && total % self.block_size.get() != 0 {
                 self.seal_eos_seen.insert(req_id);
                 return (None, None);
             }
@@ -1411,11 +1479,24 @@ impl EngineCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::NoopExecutor;
+    use crate::executor::{NoopExecutor, StepOutput};
     use scratchy_core_common::SamplingParams;
     use scratchy_core_common::engine_io::EmbeddingData;
     use scratchy_core_config::SchedulerPolicy;
     use std::collections::HashMap;
+
+    /// `step` run on `executor`, answered in a carrier of `engine`'s room.
+    fn run(
+        engine: &EngineCore,
+        executor: &mut dyn Executor,
+        step: &SchedulerOutput,
+    ) -> Box<StepCarrier> {
+        let mut carrier = StepCarrier::new(engine.output_bound());
+        executor
+            .execute_model(step, carrier.output_mut())
+            .expect("runs");
+        carrier
+    }
 
     /// The test's request by the name it writes it under.
     fn rid(name: &str) -> RequestId {
@@ -1749,6 +1830,81 @@ mod tests {
     /// A verify step can accept tokens past the one that ends the request — an n-gram proposer
     /// drafts the chat template's `<|im_end|>\n<|im_start|>` straight out of the prompt. They are
     /// dropped, as vLLM's `_update_request_with_output` drops them.
+    /// ⭐ THE BATCHED STOP SCAN IS THE PER-TOKEN LOOP IT REPLACED. The oracle appends each new token
+    /// alone and checks the request after it, as finalize did; the scan checks each token at the
+    /// counts that append would have left, then appends the kept tokens at once. Over randomized
+    /// steps — EOS, stop tokens, `max_tokens`, `ignore_eos`, sealed requests padding to a block —
+    /// both keep the same tokens, finish for the same reason, and leave the request and the sealed
+    /// set the same, step after step.
+    #[test]
+    fn the_stop_scan_matches_appending_one_token_at_a_time() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let engine = |seal: bool, params: &SamplingParams, prompt: usize| {
+            let mut config = make_test_config();
+            config.eos_token_ids = vec![1000];
+            let mut engine = EngineCore::new(config, Box::new(NoopExecutor::new(1024)));
+            let mut req = test_request(rid("r"), (0..prompt as u32).collect(), params.clone());
+            req.seal = seal;
+            engine.add_request(req);
+            engine
+        };
+        for case in 0..500 {
+            let params = SamplingParams {
+                max_tokens: Some(1 + next(8) as u32),
+                stop_token_ids: if next(2) == 0 { vec![] } else { vec![1001] },
+                ignore_eos: next(4) == 0,
+                ..Default::default()
+            };
+            let (seal, prompt) = (next(3) == 0, 1 + next(40) as usize);
+            let (mut oracle, mut scan) = (engine(seal, &params, prompt), engine(seal, &params, prompt));
+            for round in 0..4 {
+                let generated: Vec<u32> = (0..next(5))
+                    .map(|_| [5, 6, 1000, 1001][next(4) as usize])
+                    .collect();
+                let mut kept = generated.len();
+                let mut want = if generated.is_empty() {
+                    oracle.check_stop_criteria(rid("r"), &generated)
+                } else {
+                    (None, None)
+                };
+                for (n, token) in generated.iter().enumerate() {
+                    let token = std::slice::from_ref(token);
+                    oracle.scheduler.append_output_tokens(rid("r"), token);
+                    want = oracle.check_stop_criteria(rid("r"), token);
+                    if want.0.is_some() {
+                        kept = n + 1;
+                        break;
+                    }
+                }
+                let (got_kept, finish, stop) = scan.stop_scan(rid("r"), &generated);
+                if got_kept > 0 {
+                    scan.scheduler
+                        .append_output_tokens(rid("r"), &generated[..got_kept]);
+                }
+                let at = format!("case {case}, round {round}, {generated:?}, {params:?}, seal {seal}");
+                assert_eq!((got_kept, finish, stop), (kept, want.0, want.1), "{at}");
+                let held = |e: &EngineCore| {
+                    let r = e.scheduler.get_request(rid("r")).expect("held");
+                    (
+                        r.output_token_ids.to_vec(),
+                        r.all_token_ids.len(),
+                        e.seal_eos_seen.contains(&rid("r")),
+                    )
+                };
+                assert_eq!(held(&scan), held(&oracle), "{at}");
+                if finish.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_tokens_after_the_stop_are_dropped() {
         for (eos, max_tokens, reason) in [
@@ -1765,24 +1921,14 @@ mod tests {
             let req = test_request(rid("req-1"), vec![10, 20], params);
             engine.add_request(req);
             let scheduler_output = engine.scheduler.schedule();
-            let model_output = ModelRunnerOutput {
-                req_ids: vec![rid("req-1")],
-                req_id_to_index: [(rid("req-1"), 0)].into_iter().collect(),
-                sampled_token_ids: vec![vec![42, 1000, 43, 44]],
-                logprobs: None,
-                prompt_logprobs_dict: std::collections::HashMap::new(),
-                draft_token_ids: None,
-                pooler_output: None,
-                d2h_resolver: None,
-                draft_seed_inputs: None,
-                kv_extent: std::collections::HashMap::new(),
-                kv_pool_reach: None,
-                kv_backed: None,
-                failed_fills: Vec::new(),
-            };
+            let mut carrier = StepCarrier::new(OutputBound::new(1, 3));
+            let out = carrier.output_mut();
+            out.lay([rid("req-1")]);
+            out.sampled_mut().row_mut(0).extend_from_slice(&[42, 1000, 43, 44]);
+            let model_output = carrier.outcome().expect("a laid output");
 
             let mut outputs = EngineCoreOutputs::default();
-            assert!(engine.update_from_output(&scheduler_output, &model_output, &mut outputs));
+            assert!(engine.update_from_output(&scheduler_output, model_output, &mut outputs));
             let req_out = &outputs.outputs[0];
             assert_eq!(req_out.new_token_ids, [42, 1000], "{reason:?}");
             assert_eq!(req_out.finish_reason, Some(reason));
@@ -1918,24 +2064,12 @@ mod tests {
             ],
         );
 
-        let model_output = ModelRunnerOutput {
-            req_ids: vec![rid("req-1")],
-            req_id_to_index: [(rid("req-1"), 0)].into_iter().collect(),
-            sampled_token_ids: vec![vec![42]],
-            logprobs: None,
-            prompt_logprobs_dict,
-            draft_token_ids: None,
-            pooler_output: None,
-            d2h_resolver: None,
-            draft_seed_inputs: None,
-            // A test constructor is a CONSTRUCTION SITE: adding `kv_extent` to
-            // ModelRunnerOutput broke these four and nothing noticed, because this
-            // crate's test target was never built while the check ran elsewhere.
-            kv_extent: std::collections::HashMap::new(),
-            kv_pool_reach: None,
-            kv_backed: None,
-            failed_fills: Vec::new(),
-        };
+        let mut carrier = StepCarrier::new(OutputBound::new(1, 3));
+        let out = carrier.output_mut();
+        out.lay([rid("req-1")]);
+        out.sampled_mut().row_mut(0).extend_from_slice(&[42]);
+        out.prompt_logprobs_dict = prompt_logprobs_dict;
+        let model_output = carrier.outcome().expect("a laid output");
 
         // Set up engine.
         let config = make_test_config();
@@ -1951,7 +2085,7 @@ mod tests {
 
         // Manually call update_from_output with our test model_output.
         let mut outputs = EngineCoreOutputs::default();
-        assert!(engine.update_from_output(&scheduler_output, &model_output, &mut outputs));
+        assert!(engine.update_from_output(&scheduler_output, model_output, &mut outputs));
 
         // Check that prompt logprobs are propagated.
         let client_out = &outputs;
@@ -2035,8 +2169,8 @@ mod tests {
         let steps: Vec<(usize, bool, bool, bool)> = (0..3)
             .map(|_| {
                 let step = engine.schedule_next().expect("a chunk");
-                let out = executor.execute_model(&step).expect("runs");
-                let _ = engine.finalize_step(&step, &out);
+                let out = run(&engine, &mut *executor, &step);
+                let _ = engine.finalize_step(&step, out.outcome().expect("runs"));
                 (
                     step.num_scheduled_tokens[&rid("a")],
                     step.draft_req_ids.contains(&rid("a")),
@@ -2096,8 +2230,8 @@ mod tests {
                 "the prompt step drafts"
             );
             assert_eq!(prefill.spec_pipeline, Default::default());
-            let out = executor.execute_model(&prefill).expect("runs");
-            let _ = engine.finalize_step(&prefill, &out);
+            let out = run(engine, &mut **executor, &prefill);
+            let _ = engine.finalize_step(&prefill, out.outcome().expect("runs"));
             engine.scheduler.set_spec_token_ids(rid("a"), vec![7, 8]);
         };
 
@@ -2115,7 +2249,7 @@ mod tests {
         let lead = engine.schedule_next().expect("the first verify");
         assert_eq!(lead.scheduled_spec_decode_tokens[&rid("a")], [7, 8]);
         assert!(lead.spec_pipeline.leads && !lead.spec_pipeline.behind);
-        let out = executor.execute_model(&lead).expect("runs");
+        let out = run(&engine, &mut *executor, &lead);
         let verify = engine
             .schedule_next()
             .expect("scheduled before the lead is finalized");
@@ -2129,10 +2263,10 @@ mod tests {
 
         engine.add_request(request("b", &greedy));
         assert!(engine.schedule_next().is_none(), "b waits behind the leads");
-        let _ = engine.finalize_step(&lead, &out);
+        let _ = engine.finalize_step(&lead, out.outcome().expect("runs"));
         assert!(engine.schedule_next().is_none(), "the verify still leads");
-        let out = executor.execute_model(&verify).expect("runs");
-        let _ = engine.finalize_step(&verify, &out);
+        let out = run(&engine, &mut *executor, &verify);
+        let _ = engine.finalize_step(&verify, out.outcome().expect("runs"));
         let next = engine.schedule_next().expect("b is admitted");
         assert!(next.num_scheduled_tokens.contains_key(&rid("b")));
         assert!(!next.spec_pipeline.leads, "two requests lead nothing");
@@ -2314,8 +2448,8 @@ mod tests {
         // Schedule, then manually execute and finalize.
         let sched = engine.schedule_next().unwrap();
         let mut executor = engine.take_executor().unwrap();
-        let model_output = executor.execute_model(&sched).unwrap();
-        let outputs = engine.finalize_step(&sched, &model_output);
+        let model_output = run(&engine, &mut *executor, &sched);
+        let outputs = engine.finalize_step(&sched, model_output.outcome().unwrap());
 
         // Should have outputs for client 0.
         assert!(outputs.is_some());
@@ -2370,27 +2504,14 @@ mod tests {
         let mut pooler_output = HashMap::new();
         pooler_output.insert(rid("pool-1"), embedding.clone());
 
-        let model_output = ModelRunnerOutput {
-            req_ids: vec![rid("pool-1")],
-            req_id_to_index: [(rid("pool-1"), 0)].into_iter().collect(),
-            sampled_token_ids: vec![vec![]], // No tokens for pooling.
-            logprobs: None,
-            prompt_logprobs_dict: HashMap::new(),
-            draft_token_ids: None,
-            pooler_output: Some(pooler_output),
-            d2h_resolver: None,
-            draft_seed_inputs: None,
-            // A test constructor is a CONSTRUCTION SITE: adding `kv_extent` to
-            // ModelRunnerOutput broke these four and nothing noticed, because this
-            // crate's test target was never built while the check ran elsewhere.
-            kv_extent: std::collections::HashMap::new(),
-            kv_pool_reach: None,
-            kv_backed: None,
-            failed_fills: Vec::new(),
-        };
+        let mut carrier = StepCarrier::new(OutputBound::new(1, 3));
+        let out = carrier.output_mut();
+        out.lay([rid("pool-1")]);
+        out.pooler_output = Some(pooler_output);
+        let model_output = carrier.outcome().expect("a laid output");
 
         let mut outputs = EngineCoreOutputs::default();
-        assert!(engine.update_from_output(&scheduler_output, &model_output, &mut outputs));
+        assert!(engine.update_from_output(&scheduler_output, model_output, &mut outputs));
 
         // Check the output.
         let client_out = &outputs;
@@ -2434,27 +2555,14 @@ mod tests {
         let mut pooler_output = HashMap::new();
         pooler_output.insert(rid("mv-1"), multi_emb.clone());
 
-        let model_output = ModelRunnerOutput {
-            req_ids: vec![rid("mv-1")],
-            req_id_to_index: [(rid("mv-1"), 0)].into_iter().collect(),
-            sampled_token_ids: vec![vec![]],
-            logprobs: None,
-            prompt_logprobs_dict: HashMap::new(),
-            draft_token_ids: None,
-            pooler_output: Some(pooler_output),
-            d2h_resolver: None,
-            draft_seed_inputs: None,
-            // A test constructor is a CONSTRUCTION SITE: adding `kv_extent` to
-            // ModelRunnerOutput broke these four and nothing noticed, because this
-            // crate's test target was never built while the check ran elsewhere.
-            kv_extent: std::collections::HashMap::new(),
-            kv_pool_reach: None,
-            kv_backed: None,
-            failed_fills: Vec::new(),
-        };
+        let mut carrier = StepCarrier::new(OutputBound::new(1, 3));
+        let out = carrier.output_mut();
+        out.lay([rid("mv-1")]);
+        out.pooler_output = Some(pooler_output);
+        let model_output = carrier.outcome().expect("a laid output");
 
         let mut outputs = EngineCoreOutputs::default();
-        assert!(engine.update_from_output(&scheduler_output, &model_output, &mut outputs));
+        assert!(engine.update_from_output(&scheduler_output, model_output, &mut outputs));
         let client_out = &outputs;
         let req_out = client_out
             .outputs
@@ -2486,27 +2594,14 @@ mod tests {
         let scheduler_output = engine.scheduler.schedule();
 
         // Model output with empty pooler_output map.
-        let model_output = ModelRunnerOutput {
-            req_ids: vec![rid("pool-2")],
-            req_id_to_index: [(rid("pool-2"), 0)].into_iter().collect(),
-            sampled_token_ids: vec![vec![]],
-            logprobs: None,
-            prompt_logprobs_dict: HashMap::new(),
-            draft_token_ids: None,
-            pooler_output: Some(HashMap::new()),
-            d2h_resolver: None,
-            draft_seed_inputs: None,
-            // A test constructor is a CONSTRUCTION SITE: adding `kv_extent` to
-            // ModelRunnerOutput broke these four and nothing noticed, because this
-            // crate's test target was never built while the check ran elsewhere.
-            kv_extent: std::collections::HashMap::new(),
-            kv_pool_reach: None,
-            kv_backed: None,
-            failed_fills: Vec::new(),
-        };
+        let mut carrier = StepCarrier::new(OutputBound::new(1, 3));
+        let out = carrier.output_mut();
+        out.lay([rid("pool-2")]);
+        out.pooler_output = Some(HashMap::new());
+        let model_output = carrier.outcome().expect("a laid output");
 
         let mut outputs = EngineCoreOutputs::default();
-        assert!(engine.update_from_output(&scheduler_output, &model_output, &mut outputs));
+        assert!(engine.update_from_output(&scheduler_output, model_output, &mut outputs));
         let client_out = &outputs;
         let req_out = client_out
             .outputs
@@ -2781,8 +2876,9 @@ mod tests {
         fn execute_model(
             &mut self,
             scheduler_output: &SchedulerOutput,
-        ) -> EngineResult<ModelRunnerOutput> {
-            self.0.execute_model(scheduler_output)
+            out: &mut StepOutput,
+        ) -> EngineResult<()> {
+            self.0.execute_model(scheduler_output, out)
         }
         fn initialize_cache(&mut self, gpu: usize, cpu: usize) -> EngineResult<()> {
             self.0.initialize_cache(gpu, cpu)
@@ -2841,8 +2937,9 @@ mod tests {
         fn execute_model(
             &mut self,
             scheduler_output: &SchedulerOutput,
-        ) -> EngineResult<ModelRunnerOutput> {
-            self.0.execute_model(scheduler_output)
+            out: &mut StepOutput,
+        ) -> EngineResult<()> {
+            self.0.execute_model(scheduler_output, out)
         }
         fn initialize_cache(&mut self, gpu: usize, cpu: usize) -> EngineResult<()> {
             self.0.initialize_cache(gpu, cpu)
@@ -2886,8 +2983,8 @@ mod tests {
         assert_eq!(behind.num_scheduled_tokens[&rid("r2")], 600);
 
         for step in [&saving, &behind] {
-            let out = executor.execute_model(step).unwrap();
-            engine.finalize_step(step, &out);
+            let out = run(&engine, &mut *executor, step);
+            engine.finalize_step(step, out.outcome().unwrap());
         }
         engine.add_request(make_request("r3", 600));
         let resumed = engine.schedule_next().unwrap();
@@ -2920,8 +3017,9 @@ mod tests {
         fn execute_model(
             &mut self,
             scheduler_output: &SchedulerOutput,
-        ) -> EngineResult<ModelRunnerOutput> {
-            let mut out = self.0.execute_model(scheduler_output)?;
+            out: &mut StepOutput,
+        ) -> EngineResult<()> {
+            self.0.execute_model(scheduler_output, out)?;
             let fills = &scheduler_output.recurrent_state.disk.fills;
             out.failed_fills = fills.iter().map(|f| f.slot).collect();
             let mut seen = self.1.lock().unwrap();
@@ -2929,7 +3027,7 @@ mod tests {
             for (&req_id, &n) in &scheduler_output.num_scheduled_tokens {
                 seen.first_chunk.entry(req_id).or_insert(n);
             }
-            Ok(out)
+            Ok(())
         }
         fn initialize_cache(&mut self, gpu: usize, cpu: usize) -> EngineResult<()> {
             self.0.initialize_cache(gpu, cpu)

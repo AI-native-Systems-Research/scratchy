@@ -47,7 +47,7 @@ use scratchy_core_common::{
 use scratchy_serving_engine::core_client::{DrainDoor, EngineCoreClient, STEPS_IN_FLIGHT};
 use scratchy_serving_engine::engine_core::StepOutcome;
 use scratchy_serving_engine::error::EngineError;
-use scratchy_serving_engine::executor::{Executor, ModelRunnerOutput, Pumped, StepCarrier};
+use scratchy_serving_engine::executor::{Executor, Pumped, StepCarrier};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 
@@ -2246,13 +2246,13 @@ impl AsyncEngine {
             // tokens that are in-flight on the GPU but not yet finalized.
             // This allows schedule(N+1) to run before finalize(N) without
             // double-scheduling the same position.
-            let mut deferred: Option<(Box<StepCarrier>, ModelRunnerOutput)> = None;
+            let mut deferred: Option<Box<StepCarrier>> = None;
             // Step 4's wait, on the thread this loop owns ([`StepThread`]).
             let mut step_thread = StepThread::spawn();
-            // ⭐ A FINALIZED STEP'S CARRIERS ARE SPENT, NOT DROPPED ([`StepCarrier`]): the next
-            // step sent rides back in this box, with this output for the executor to answer a later
-            // step with.
+            // ⭐ A FINALIZED STEP'S CARRIER IS SPENT, NOT DROPPED ([`StepCarrier`]): the next step
+            // sent rides in this box, its schedule and output written over the finalized one's.
             let mut spent: Option<Box<StepCarrier>> = None;
+            let output_bound = client.output_bound();
             // ⭐ AND SO ARE ITS OUTPUTS: routed, they stay for the next finalized step to write
             // over, and their texts go out in buffers earlier steps' streams gave back
             // ([`TextLender`]).
@@ -2315,11 +2315,12 @@ impl AsyncEngine {
                 // 2. Finalize the previously completed step. The GPU is
                 //    already running (or about to run) the next batch, so
                 //    this CPU work overlaps with GPU execution.
-                if let Some((mut prev, prev_output)) = deferred.take() {
+                if let Some(prev) = deferred.take() {
                     let t_finalize = Instant::now();
                     let finalized_tokens = prev.sched.total_num_scheduled_tokens;
                     let finalized_reqs = prev.sched.num_scheduled_tokens.len();
-                    match client.finalize_step_into(&prev.sched, &prev_output, &mut step_outputs) {
+                    let prev_output = prev.outcome().expect("a deferred step did not fail");
+                    match client.finalize_step_into(&prev.sched, prev_output, &mut step_outputs) {
                         Ok(outputs) => {
                             let stop_string_finished = match outputs {
                                 Some(_) => {
@@ -2358,7 +2359,6 @@ impl AsyncEngine {
                         );
                     }
                     notify.notify_waiters();
-                    prev.spent = Some(prev_output);
                     spent = Some(prev);
                 }
 
@@ -2367,7 +2367,7 @@ impl AsyncEngine {
                 //    correctly accounts for tokens still on the GPU.
                 let t_schedule = Instant::now();
                 while gpu_in_flight < STEPS_IN_FLIGHT.get() && !awaits_step {
-                    let mut carrier = StepCarrier::reuse(spent.take());
+                    let mut carrier = StepCarrier::reuse(spent.take(), output_bound);
                     match client.schedule_next_into(&mut carrier.sched) {
                         Ok(true) => {
                             let speculative = carrier.sched.is_speculative()
@@ -2411,22 +2411,20 @@ impl AsyncEngine {
                 if gpu_in_flight > 0 {
                     let t_recv = Instant::now();
                     let received = match model_rx.recv().await {
-                        Some(ExecutorResult::Model(result, sched)) => {
-                            Some((step_thread.resolve(result).await, sched))
-                        }
+                        Some(ExecutorResult(carrier)) => step_thread.resolve(carrier).await,
                         None => None,
                     };
                     last_exec_wait = t_recv.elapsed();
-                    match received {
-                        Some((Ok(model_output), sched)) => {
-                            deferred = Some((sched, model_output));
+                    match received.map(|mut carrier| (carrier.take_failure(), carrier)) {
+                        Some((None, carrier)) => {
+                            deferred = Some(carrier);
                             gpu_in_flight -= 1;
                         }
-                        Some((Err(e), sched)) => {
+                        Some((Some(e), carrier)) => {
                             error!("Executor error: {}", e);
                             // Aborts the step's requests in the engine, too, and any a step behind
                             // it admitted onto the KV it never wrote.
-                            let aborted = client.abandon_step(&sched.sched);
+                            let aborted = client.abandon_step(&carrier.sched);
                             let err_msg = format!("Executor error: {e}");
                             Self::fail_requests(&mut *requests.lock().await, &err_msg, |id| {
                                 aborted.contains(&id)
@@ -2435,7 +2433,7 @@ impl AsyncEngine {
                             gpu_in_flight -= 1;
                         }
                         None => {
-                            // Executor thread exited.
+                            // The executor thread exited, or the step thread with the step.
                             break;
                         }
                     }
@@ -2524,9 +2522,10 @@ impl AsyncEngine {
             }
 
             // Finalize any remaining deferred output before shutdown.
-            if let Some((prev, prev_output)) = deferred.take() {
+            if let Some(prev) = deferred.take() {
+                let prev_output = prev.outcome().expect("a deferred step did not fail");
                 if let Ok(Some(_)) =
-                    client.finalize_step_into(&prev.sched, &prev_output, &mut step_outputs)
+                    client.finalize_step_into(&prev.sched, prev_output, &mut step_outputs)
                 {
                     let stop_string_finished =
                         route_step_outputs(&requests, &step_outputs, &lender).await;
@@ -3837,8 +3836,6 @@ impl AsyncEngine {
 // Async scheduling types and executor thread
 // ---------------------------------------------------------------------------
 
-use scratchy_serving_engine::error::EngineResult;
-
 /// Work item sent from the step loop to the executor thread.
 enum ExecutorWork {
     /// Execute a model forward pass ([`StepCarrier::execute`]).
@@ -3863,12 +3860,14 @@ enum ExecutorWork {
     Shutdown,
 }
 
-/// Result sent back from the executor thread to the step loop.
-enum ExecutorResult {
-    /// Model forward pass result, together with the carrier of the scheduler output that
-    /// produced it (returned so the step loop can finalize without cloning).
-    Model(EngineResult<ModelRunnerOutput>, Box<StepCarrier>),
-}
+/// Result sent back from the executor thread to the step loop: the step's carrier, its output —
+/// or its failure — written in place, so the step loop finalizes it where it lies.
+struct ExecutorResult(Box<StepCarrier>);
+
+// ⭐ A STEP CROSSES EVERY CHANNEL AS ONE POINTER: its carrier, never its output or its schedule. A
+// by-value payload added to either message fails this build.
+const _: () = assert!(std::mem::size_of::<ExecutorResult>() == std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::size_of::<StepJob>() == std::mem::size_of::<usize>());
 
 /// Owns the async executor thread's channel sender and join handle, so the
 /// thread's teardown is waited out wherever the step loop's future ends —
@@ -3908,7 +3907,7 @@ impl Drop for ExecutorPipeline {
 }
 
 /// ⭐ THE LOOP'S BLOCKING WAIT, ON ONE THREAD THE LOOP OWNS FOR ITS LIFE: step 4's
-/// ([`ModelRunnerOutput::resolve`], which blocks for the step's device work). It does not run on
+/// ([`StepCarrier::resolve`], which blocks for the step's device work). It does not run on
 /// the loop's tokio worker: there it held the streams the loop had just woken until the loop next
 /// yielded, and their chunks went out in bursts; and the worker a `block_in_place` hands off
 /// launches its stand-in through the blocking pool, a task allocated for every step. The loop
@@ -3922,69 +3921,51 @@ impl Drop for ExecutorPipeline {
 /// next. Nothing here needs a teardown: dropping the thread's handle closes its job channel and
 /// the thread ends once its current resolve returns.
 struct StepThread {
-    jobs: tokio::sync::mpsc::Sender<Box<StepResult>>,
-    resolved: tokio::sync::mpsc::Receiver<Box<StepResult>>,
-    /// The home a step's result moves to the thread and back in, made once at [`Self::spawn`]:
-    /// the box moves, never the result itself. Between steps it holds the empty `Err` the last
-    /// result left behind, which the next resolve writes its step's result over before it moves.
-    /// `None` only once the thread is gone, taking the box with it.
-    resolving: Option<Box<StepResult>>,
+    jobs: tokio::sync::mpsc::Sender<StepJob>,
+    resolved: tokio::sync::mpsc::Receiver<StepJob>,
 }
 
-/// A step's result as the [`StepThread`] resolves it: `Err` fails the step.
-type StepResult = Result<ModelRunnerOutput, String>;
+/// A step as the [`StepThread`] resolves it: its carrier, the box moving to the thread and back.
+type StepJob = Box<StepCarrier>;
 
 impl StepThread {
     fn spawn() -> Self {
-        let (jobs, mut job_rx) = tokio::sync::mpsc::channel::<Box<StepResult>>(1);
+        let (jobs, mut job_rx) = tokio::sync::mpsc::channel::<StepJob>(1);
         let (resolved_tx, resolved) = tokio::sync::mpsc::channel(1);
         std::thread::Builder::new()
             .name("scratchy-step-thread".into())
             .spawn(move || {
-                while let Some(mut result) = job_rx.blocking_recv() {
-                    Self::resolve_here(&mut result);
-                    if resolved_tx.blocking_send(result).is_err() {
+                while let Some(mut carrier) = job_rx.blocking_recv() {
+                    Self::resolve_here(&mut carrier);
+                    if resolved_tx.blocking_send(carrier).is_err() {
                         break;
                     }
                 }
             })
             .expect("failed to spawn the step thread");
-        Self {
-            jobs,
-            resolved,
-            resolving: Some(Box::new(Err(String::new()))),
+        Self { jobs, resolved }
+    }
+
+    /// Step 4's job, on this thread: the step's device work waited out, its tokens read back, in
+    /// place. A resolve that fails or panics fails the step.
+    fn resolve_here(carrier: &mut StepCarrier) {
+        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| carrier.resolve())) {
+            carrier.fail(format!(
+                "resolving the step: the resolve panicked: {}",
+                panic_message(&*payload)
+            ));
         }
     }
 
-    /// Step 4's job, on this thread: `result`'s device work waited out, its tokens read back,
-    /// in place. A resolve that fails or panics leaves the step's `Err`.
-    fn resolve_here(result: &mut StepResult) {
-        let Ok(output) = result else {
-            return;
-        };
-        let resolved = std::panic::catch_unwind(AssertUnwindSafe(|| output.resolve()))
-            .unwrap_or_else(|payload| {
-                Err(format!(
-                    "resolving the step: the resolve panicked: {}",
-                    panic_message(&*payload)
-                ))
-            });
-        if let Err(message) = resolved {
-            *result = Err(message);
+    /// `carrier` resolved on the step thread: its device work waited out, its tokens read back
+    /// — or its failure set. `None`: the step thread is gone, and the step with it.
+    async fn resolve(&mut self, carrier: StepJob) -> Option<StepJob> {
+        if let Err(tokio::sync::mpsc::error::SendError(mut carrier)) = self.jobs.send(carrier).await
+        {
+            carrier.fail("resolving the step: the step thread is gone".to_string());
+            return Some(carrier);
         }
-    }
-
-    /// `result` resolved on the step thread: its device work waited out, its tokens read back.
-    /// `Err` fails the step.
-    async fn resolve(&mut self, result: EngineResult<ModelRunnerOutput>) -> StepResult {
-        let gone = || "resolving the step: the step thread is gone".to_string();
-        let mut home = self.resolving.take().ok_or_else(gone)?;
-        *home = result.map_err(|e| e.to_string());
-        self.jobs.send(home).await.map_err(|_| gone())?;
-        let mut home = self.resolved.recv().await.ok_or_else(gone)?;
-        let resolved = std::mem::replace(&mut *home, Err(String::new()));
-        self.resolving = Some(home);
-        resolved
+        self.resolved.recv().await
     }
 }
 
@@ -4001,13 +3982,10 @@ fn dispatch_executor_work(
     work: ExecutorWork,
 ) -> Pumped {
     match work {
-        ExecutorWork::Execute(mut sched) => {
-            let result = sched.execute(executor);
-            // Send the sched back so the step loop can finalize without cloning.
-            if tx
-                .blocking_send(ExecutorResult::Model(result, sched))
-                .is_err()
-            {
+        ExecutorWork::Execute(mut carrier) => {
+            carrier.execute(executor);
+            // Send the carrier back: the step loop finalizes its output where it lies.
+            if tx.blocking_send(ExecutorResult(carrier)).is_err() {
                 // The step loop is gone: the loop's own exit tail runs the
                 // shutdown drain.
                 return Pumped::Stop;
@@ -7159,9 +7137,8 @@ mod tests {
         fn execute_model(
             &mut self,
             _scheduler_output: &scratchy_serving_scheduler::scheduler::output::SchedulerOutput,
-        ) -> scratchy_serving_engine::error::EngineResult<
-            scratchy_serving_engine::executor::ModelRunnerOutput,
-        > {
+            _out: &mut scratchy_serving_engine::executor::StepOutput,
+        ) -> scratchy_serving_engine::error::EngineResult<()> {
             Err(scratchy_serving_engine::error::EngineError::Executor(
                 "simulated forward pass failure".into(),
             ))
@@ -7207,9 +7184,8 @@ mod tests {
         fn execute_model(
             &mut self,
             _scheduler_output: &scratchy_serving_scheduler::scheduler::output::SchedulerOutput,
-        ) -> scratchy_serving_engine::error::EngineResult<
-            scratchy_serving_engine::executor::ModelRunnerOutput,
-        > {
+            _out: &mut scratchy_serving_engine::executor::StepOutput,
+        ) -> scratchy_serving_engine::error::EngineResult<()> {
             panic!("simulated forward pass panic")
         }
 
@@ -7286,6 +7262,11 @@ mod tests {
             _sched: &mut scratchy_serving_scheduler::scheduler::output::SchedulerOutput,
         ) -> scratchy_serving_engine::error::EngineResult<bool> {
             Ok(false)
+        }
+
+        // It schedules nothing: its outputs hold one request's token.
+        fn output_bound(&self) -> scratchy_serving_engine::executor::OutputBound {
+            scratchy_serving_engine::executor::OutputBound::new(1, 0)
         }
 
         fn abort_running_requests(&mut self) {}
@@ -7455,6 +7436,11 @@ mod tests {
             _sched: &mut scratchy_serving_scheduler::scheduler::output::SchedulerOutput,
         ) -> scratchy_serving_engine::error::EngineResult<bool> {
             Ok(false)
+        }
+
+        // It schedules nothing: its outputs hold one request's token.
+        fn output_bound(&self) -> scratchy_serving_engine::executor::OutputBound {
+            scratchy_serving_engine::executor::OutputBound::new(1, 0)
         }
 
         fn abort_running_requests(&mut self) {}
@@ -7816,6 +7802,36 @@ mod tests {
         stalls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    /// A device step's read: its tokens, once the step loop has streamed every step before it —
+    /// or a second has passed, a stall it counts.
+    struct DeviceRead {
+        tokens: Vec<u32>,
+        before: usize,
+        streamed: Arc<std::sync::atomic::AtomicUsize>,
+        stalls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl scratchy_serving_engine::executor::StepReadback for DeviceRead {
+        fn read_into(
+            &self,
+            rows: &mut scratchy_serving_engine::executor::StepTokens,
+            _drafts: &mut scratchy_serving_engine::executor::DraftRows,
+        ) -> Result<(), String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            std::thread::sleep(Duration::from_millis(2));
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while self.streamed.load(SeqCst) < self.before {
+                if Instant::now() > deadline {
+                    self.stalls.fetch_add(1, SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            scratchy_serving_engine::executor::push_one_per_row(rows, self.tokens.iter().copied());
+            Ok(())
+        }
+    }
+
     impl scratchy_serving_engine::executor::Executor for DeviceStepExecutor {
         /// It samples no grammar.
         fn set_grammar_vocab(
@@ -7827,33 +7843,20 @@ mod tests {
         fn execute_model(
             &mut self,
             scheduler_output: &scratchy_serving_scheduler::scheduler::output::SchedulerOutput,
-        ) -> scratchy_serving_engine::error::EngineResult<
-            scratchy_serving_engine::executor::ModelRunnerOutput,
-        > {
-            use std::sync::atomic::Ordering::SeqCst;
-            let output = self.inner.execute_model(scheduler_output)?;
+            out: &mut scratchy_serving_engine::executor::StepOutput,
+        ) -> scratchy_serving_engine::error::EngineResult<()> {
+            self.inner.execute_model(scheduler_output, out)?;
             let before = self.steps;
             self.steps += 1;
-            let (streamed, stalls) = (Arc::clone(&self.streamed), Arc::clone(&self.stalls));
-            let tokens: Vec<u32> = output.sampled_token_ids.into_iter().flatten().collect();
-            Ok(
-                scratchy_serving_engine::executor::ModelRunnerOutput::deferred(
-                    output.req_ids,
-                    Box::new(move |rows| {
-                        std::thread::sleep(Duration::from_millis(2));
-                        let deadline = Instant::now() + Duration::from_secs(1);
-                        while streamed.load(SeqCst) < before {
-                            if Instant::now() > deadline {
-                                stalls.fetch_add(1, SeqCst);
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                        scratchy_serving_engine::executor::push_one_per_row(rows, tokens);
-                        Ok(())
-                    }),
-                ),
-            )
+            let read = DeviceRead {
+                tokens: out.sampled().iter().flatten().copied().collect(),
+                before,
+                streamed: Arc::clone(&self.streamed),
+                stalls: Arc::clone(&self.stalls),
+            };
+            let ids = out.req_ids.clone();
+            out.rearm_readback(ids, Arc::new(read));
+            Ok(())
         }
 
         fn initialize_cache(
@@ -7902,6 +7905,34 @@ mod tests {
         usize,
     );
 
+    /// A deferred step's read: it knocks for its landing, then waits for it, logging both.
+    struct KnockedRead {
+        landed: std::sync::Mutex<Option<scratchy_serving_engine::executor::LandedTokens>>,
+        step: usize,
+        events: Arc<std::sync::Mutex<Vec<String>>>,
+        answered: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl scratchy_serving_engine::executor::StepReadback for KnockedRead {
+        fn read_into(
+            &self,
+            rows: &mut scratchy_serving_engine::executor::StepTokens,
+            _drafts: &mut scratchy_serving_engine::executor::DraftRows,
+        ) -> Result<(), String> {
+            let step = self.step;
+            let landed = (self.landed.lock().unwrap().take()).ok_or("read twice")?;
+            self.events.lock().unwrap().push(format!("knock:{step}"));
+            // A refused knock is the teardown race, not a lost step: the door's weak sender
+            // refuses exactly when the executor thread has finished its shutdown, and the
+            // refusal is the resolver's answer — never parked.
+            let answer = landed.resolve(rows);
+            self.events.lock().unwrap().push(format!("answer:{step}"));
+            self.answered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answer
+        }
+    }
+
     impl scratchy_serving_engine::executor::Executor for KnockingExecutor {
         /// It samples no grammar.
         fn set_grammar_vocab(
@@ -7919,39 +7950,30 @@ mod tests {
         fn execute_model(
             &mut self,
             scheduler_output: &scratchy_serving_scheduler::scheduler::output::SchedulerOutput,
-        ) -> scratchy_serving_engine::error::EngineResult<
-            scratchy_serving_engine::executor::ModelRunnerOutput,
-        > {
-            let output = self.inner.execute_model(scheduler_output)?;
+            out: &mut scratchy_serving_engine::executor::StepOutput,
+        ) -> scratchy_serving_engine::error::EngineResult<()> {
+            self.inner.execute_model(scheduler_output, out)?;
             let Some(door) = self.door.clone() else {
                 // No door, no deferral: the step's tokens resolve in the call, the card runs
                 // at depth 1 — a deferring worker's pure decode on `scr serve` before the wiring.
-                return Ok(output);
+                return Ok(());
             };
-            let tokens = output.sampled_token_ids.into_iter().flatten().collect();
+            let tokens = out.sampled().iter().flatten().copied().collect();
             let open = self.answers.open();
             let step = self.step;
             self.step += 1;
             self.pending
                 .push_back(PendingStep(open.owe(), tokens, step));
             self.events.lock().unwrap().push(format!("exec:{step}"));
-            let (events, answered) = (Arc::clone(&self.events), Arc::clone(&self.answered));
-            let landed = open.defer(door);
-            Ok(
-                scratchy_serving_engine::executor::ModelRunnerOutput::deferred(
-                    output.req_ids,
-                    Box::new(move |rows| {
-                        events.lock().unwrap().push(format!("knock:{step}"));
-                        // A refused knock is the teardown race, not a lost step: the door's
-                        // weak sender refuses exactly when the executor thread has finished
-                        // its shutdown, and the refusal is the resolver's answer — never parked.
-                        let answer = landed.resolve(rows);
-                        events.lock().unwrap().push(format!("answer:{step}"));
-                        answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        answer
-                    }),
-                ),
-            )
+            let read = KnockedRead {
+                landed: std::sync::Mutex::new(Some(open.defer(door))),
+                step,
+                events: Arc::clone(&self.events),
+                answered: Arc::clone(&self.answered),
+            };
+            let ids = out.req_ids.clone();
+            out.rearm_readback(ids, Arc::new(read));
+            Ok(())
         }
 
         /// The knock's answer: run the queue in order — the oldest piece lands first — until

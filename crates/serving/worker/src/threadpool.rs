@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use scratchy_serving_engine::error::EngineResult;
-use scratchy_serving_engine::executor::{Executor, ModelRunnerOutput};
+use scratchy_serving_engine::executor::{Executor, StepOutput};
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 use tracing::info;
 
@@ -33,7 +33,8 @@ use crate::worker::Worker;
 
 /// Message sent from executor to worker thread.
 enum Request {
-    ExecuteModel(Arc<SchedulerOutput>),
+    /// The step, and the output the rank answers it in: lent for the step, its box handed back.
+    ExecuteModel(Arc<SchedulerOutput>, StepOutput),
     InitializeCache {
         num_gpu_blocks: usize,
         num_cpu_blocks: usize,
@@ -48,7 +49,7 @@ enum Request {
 
 /// Response from worker thread to executor.
 enum Response {
-    ModelOutput(Box<ExecutorResult<ModelRunnerOutput>>),
+    ModelOutput(ExecutorResult<()>, StepOutput),
     CacheInitialized(ExecutorResult<()>),
     AvailableMemory(ExecutorResult<usize>),
     GrammarVocabSet,
@@ -72,8 +73,9 @@ fn worker_loop(
 ) {
     while let Ok(request) = rx.recv() {
         let response = match request {
-            Request::ExecuteModel(sched_output) => {
-                Response::ModelOutput(Box::new(worker.execute_model(&sched_output)))
+            Request::ExecuteModel(sched_output, mut out) => {
+                let result = worker.execute_model(&sched_output, &mut out);
+                Response::ModelOutput(result, out)
             }
             Request::InitializeCache {
                 num_gpu_blocks,
@@ -111,6 +113,10 @@ fn worker_loop(
 /// tokio scheduling issues.
 pub struct ThreadPoolExecutor {
     workers: Vec<WorkerThread>,
+    /// Each rank's output between steps: the output rank's, the box the step's own output was
+    /// swapped out of; every other rank's, the one it answers into and the executor discards.
+    /// Each is a twin of the first step's output ([`scratchy_serving_engine::executor::ModelRunnerOutput::twin`]).
+    outputs: Vec<Option<StepOutput>>,
     #[allow(dead_code)]
     parallel_config: ResolvedParallelConfig,
     is_shutdown: bool,
@@ -152,6 +158,7 @@ impl ThreadPoolExecutor {
         );
 
         Self {
+            outputs: handles.iter().map(|_| None).collect(),
             workers: handles,
             parallel_config,
             is_shutdown: false,
@@ -170,29 +177,45 @@ impl ThreadPoolExecutor {
 }
 
 impl Executor for ThreadPoolExecutor {
+    /// Every rank runs the step; the output rank's answer is the step's. Its output's box goes to
+    /// that rank and back, swapped with a spare of the same room meanwhile: the output never moves.
     fn execute_model(
         &mut self,
         scheduler_output: &SchedulerOutput,
-    ) -> EngineResult<ModelRunnerOutput> {
+        out: &mut StepOutput,
+    ) -> EngineResult<()> {
         let shared = Arc::new(scheduler_output.clone());
-        let responses = self.broadcast(|| Request::ExecuteModel(Arc::clone(&shared)));
-
-        // Return output rank's result.
-        for (w, resp) in self.workers.iter().zip(responses) {
-            if w.is_output_rank {
-                return match resp {
-                    Response::ModelOutput(result) => (*result).map_err(|e| {
-                        scratchy_serving_engine::error::EngineError::Executor(e.to_string())
-                    }),
-                    _ => Err(scratchy_serving_engine::error::EngineError::Executor(
-                        "unexpected response".to_string(),
-                    )),
-                };
-            }
+        for (w, held) in self.workers.iter().zip(&mut self.outputs) {
+            let spare = held.take().unwrap_or_else(|| out.twin());
+            let lent = match w.is_output_rank {
+                true => std::mem::replace(out, spare),
+                false => spare,
+            };
+            let _ = w.tx.send(Request::ExecuteModel(Arc::clone(&shared), lent));
         }
-        Err(scratchy_serving_engine::error::EngineError::Executor(
+        let mut answer = Err(scratchy_serving_engine::error::EngineError::Executor(
             "no output rank".to_string(),
-        ))
+        ));
+        for (w, held) in self.workers.iter().zip(&mut self.outputs) {
+            let Response::ModelOutput(result, back) = w.rx.recv().unwrap() else {
+                if w.is_output_rank {
+                    answer = Err(scratchy_serving_engine::error::EngineError::Executor(
+                        "unexpected response".to_string(),
+                    ));
+                }
+                continue;
+            };
+            *held = Some(match w.is_output_rank {
+                true => {
+                    answer = result.map_err(|e| {
+                        scratchy_serving_engine::error::EngineError::Executor(e.to_string())
+                    });
+                    std::mem::replace(out, back)
+                }
+                false => back,
+            });
+        }
+        answer
     }
 
     fn max_concurrent_batches(&self) -> usize {

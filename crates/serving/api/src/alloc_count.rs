@@ -63,8 +63,7 @@ mod tests {
     };
     use scratchy_core_config::{SchedulerConfig, SchedulerPolicy};
     use scratchy_serving_engine::engine_core::{EngineCore, EngineCoreConfig, HybridKvConfig};
-    use scratchy_serving_engine::executor::NoopExecutor;
-    use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
+    use scratchy_serving_engine::executor::{NoopExecutor, StepCarrier};
 
     /// The requests decoding side by side.
     const BATCH: usize = 8;
@@ -141,10 +140,12 @@ mod tests {
         let mut executor = engine.take_executor().expect("an executor");
         let mut outputs = EngineCoreOutputs::default();
         let mut step = |engine: &mut EngineCore, outputs: &mut EngineCoreOutputs| {
-            let sched = engine.schedule_next().expect("decoding");
-            let out = executor.execute_model(&sched).expect("the noop executes");
+            let mut carrier = StepCarrier::new(engine.output_bound());
+            carrier.sched = engine.schedule_next().expect("decoding");
+            carrier.execute(&mut *executor);
+            let out = carrier.outcome().expect("the noop executes");
             allocations(|| {
-                (engine.finalize_step_into(&sched, &out, outputs))
+                (engine.finalize_step_into(&carrier.sched, out, outputs))
                     .map(|outputs| outputs.outputs.len())
             })
         };
@@ -162,8 +163,9 @@ mod tests {
         assert!(steps.iter().all(|&n| n == 0), "per step: {steps:?}");
     }
 
-    /// ⭐ A STEADY DECODE STEP ALLOCATES NOTHING, scheduled into the output the step before it
-    /// used and finalized into the outputs it handed back, on every step: the steps where the
+    /// ⭐ A STEADY DECODE STEP ALLOCATES NOTHING, scheduled into the carrier the step before it
+    /// used, executed into that carrier's output, and finalized into the outputs it handed back,
+    /// on every step: the steps where the
     /// batch's requests cross into a new KV block too, with prefix caching off and on, on one
     /// full-attention group and on a hybrid layout whose sliding group frees the blocks that
     /// leave its window and keeps the prompt's last window. Each store a step writes took its
@@ -182,17 +184,19 @@ mod tests {
         {
             let mut engine = engine(caching, hybrid_kv);
             let mut executor = engine.take_executor().expect("an executor");
-            let mut sched = SchedulerOutput::make_empty();
+            let mut carrier = StepCarrier::new(engine.output_bound());
             let mut outputs = EngineCoreOutputs::default();
             let mut step = |engine: &mut EngineCore| {
-                let (scheduled, scheduling) = allocations(|| engine.schedule_next_into(&mut sched));
+                let (scheduled, scheduling) =
+                    allocations(|| engine.schedule_next_into(&mut carrier.sched));
                 assert!(scheduled, "decoding");
-                let out = executor.execute_model(&sched).expect("the noop executes");
+                let ((), executing) = allocations(|| carrier.execute(&mut *executor));
+                let out = carrier.outcome().expect("the noop executes");
                 let (decoded, finalizing) = allocations(|| {
-                    (engine.finalize_step_into(&sched, &out, &mut outputs))
+                    (engine.finalize_step_into(&carrier.sched, out, &mut outputs))
                         .map(|outputs| outputs.outputs.len())
                 });
-                (decoded, scheduling + finalizing)
+                (decoded, scheduling + executing + finalizing)
             };
             for _ in 0..WARMUP {
                 step(&mut engine);
