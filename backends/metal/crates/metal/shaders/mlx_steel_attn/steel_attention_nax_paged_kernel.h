@@ -118,6 +118,9 @@ SCRATCHY_CONSTANT_OPTIONAL(uint, NAXP_PAIR_OFF, 9);
 SCRATCHY_CONSTANT_OPTIONAL(uint, NAXP_ROPE_ON_READ, 10);
 SCRATCHY_CONSTANT_OPTIONAL(uint, NAXP_PAIR_STEP_FC, 15);
 constant constexpr uint NAXP_PAIR_STEP = NAXP_PAIR_STEP_FC_SET ? NAXP_PAIR_STEP_FC : 1u;
+// The lane the rot window starts at (`rope_pairs.h`'s `at`). Unset: 0.
+SCRATCHY_CONSTANT_OPTIONAL(uint, NAXP_ROT_AT_FC, 17);
+constant constexpr uint NAXP_ROT_AT = NAXP_ROT_AT_FC_SET ? NAXP_ROT_AT_FC : 0u;
 constant bool  NAXP_ROR_DEFINED = NAXP_ROPE_ON_READ_SET;
 constant uint  NAXP_ROR = NAXP_ROR_DEFINED ? NAXP_ROPE_ON_READ : 0u;
 
@@ -228,7 +231,7 @@ void rope_once_nax_kernel(
 
   // Padding rows (attention masks them) and blocks stored rotated already (non-span) are
   // copied through unchanged.
-  rope_once_pair<T>(dst_row, k_row, uint(BD), d, half_dim, NAXP_PAIR_STEP, pair_off,
+  rope_once_pair<T>(dst_row, k_row, uint(BD), d, NAXP_ROT_AT, half_dim, NAXP_PAIR_STEP, pair_off,
                     cos_sin + pos * NAXP_ROT_DIM, !past_len && flagged);
 }
 

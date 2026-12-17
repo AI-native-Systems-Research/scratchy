@@ -1888,7 +1888,7 @@ pub use ktir_superdsc::sdsc_abstract::{
 /// The shared head facts every paged kernel's geometry states — re-exported so the leg and the tests
 /// mint them from the same crate the splice reads them from.
 pub use scratchy_ir::model_facts::{
-    AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads, RotDim,
+    AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads, RotDim, RotStart, RotWindow,
 };
 
 /// An int32 stick (spyre-inference's `INT32_ELEMS_PER_STICK`) — the baked generation's flit in

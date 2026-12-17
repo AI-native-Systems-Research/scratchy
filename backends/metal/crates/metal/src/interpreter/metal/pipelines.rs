@@ -35,6 +35,7 @@
 //! - `2`: `NUM_KV_HEADS` (uint)
 //! - `3`: `ROT_DIM` (uint) — the base class's `rot_dim()`; equals `HEAD_DIM` for full rope
 //! - `4`: `BLOCK_SIZE` (uint) — the base class's `page()`
+//! - `12`: `ROT_AT` (uint) — the base class's rot window's start, set where it is not 0
 //!
 //! ## AttentionViaCache
 //! - `0`: `HEAD_DIM` (uint)
@@ -675,21 +676,29 @@ mod tests {
                 // using Q_SIZE reads the wrong (out-of-bounds) table rows.
                 ConstantValue::uint(1, facts.hidden().get() as u32),
             ],
-            KernelId::RopeAppend => vec![
-                ConstantValue::uint(0, base().head_dim().get()),
-                ConstantValue::uint(1, base().q_heads().get()),
-                ConstantValue::uint(2, base().kv_heads().get()),
-                ConstantValue::uint(3, base().rot_dim().get()),
-                ConstantValue::uint(4, base().page().get()),
-                // Slots 5/6 = `ROPE_BLOCKS_PER_CHUNK` / `ROPE_PAIR_OFF`.
-                // The specialized rope writer references both unconditionally,
-                // so the MTL4 build must bake them (else indeterminate consts
-                // → the kernel mis-indexes the paged cache / skips the write).
-                // Mirrors `RopeAppendConstants` (`kernel_constants.rs`):
-                // standard NeoX pairs lane i with i + rot_dim/2.
-                ConstantValue::uint(5, crate::BLOCKS_PER_CHUNK),
-                ConstantValue::uint(6, base().rot_dim().get() / 2),
-            ],
+            KernelId::RopeAppend => {
+                let mut v = vec![
+                    ConstantValue::uint(0, base().head_dim().get()),
+                    ConstantValue::uint(1, base().q_heads().get()),
+                    ConstantValue::uint(2, base().kv_heads().get()),
+                    ConstantValue::uint(3, base().rot_dim().get()),
+                    ConstantValue::uint(4, base().page().get()),
+                    // Slots 5/6 = `ROPE_BLOCKS_PER_CHUNK` / `ROPE_PAIR_OFF`.
+                    // The specialized rope writer references both unconditionally,
+                    // so the MTL4 build must bake them (else indeterminate consts
+                    // → the kernel mis-indexes the paged cache / skips the write).
+                    // Mirrors `RopeAppendConstants` (`kernel_constants.rs`):
+                    // standard NeoX pairs lane i with i + rot_dim/2.
+                    ConstantValue::uint(5, crate::BLOCKS_PER_CHUNK),
+                    ConstantValue::uint(6, base().rot_dim().get() / 2),
+                ];
+                // Slot 12 = `ROPE_ROT_AT`, where the rot window does not lead the head.
+                let start = base().rot().start().get();
+                if start != 0 {
+                    v.push(ConstantValue::uint(12, start));
+                }
+                v
+            }
             KernelId::AttentionViaCache | KernelId::AttentionPrefillSdpaPaged => {
                 let mut v = vec![
                     ConstantValue::uint(0, base().head_dim().get()),

@@ -9,6 +9,7 @@
 
 use half::{bf16, f16};
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions, MTLSize};
+use scratchy_ir::model_facts::{RotDim, RotStart, RotWindow};
 use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::mtl4_dispatch::Mtl4DispatchBatch;
@@ -16,7 +17,7 @@ use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
 use scratchy_target_metal::tape::ids::{
-    BlockSize, BlocksPerChunk, HeadDim, NumKvHeads, NumQHeads, RopePairOff, RotDim,
+    BlockSize, BlocksPerChunk, HeadDim, NumKvHeads, NumQHeads, RopePairOff,
 };
 use scratchy_target_metal::tape::kernel_constants::{
     KvInt8Constants, RopeAppendConstants, RopeLanes,
@@ -64,6 +65,8 @@ struct Case {
     num_q_heads: usize,
     num_kv_heads: usize,
     rot_dim: usize,
+    /// The lane the rot window starts at.
+    rot_at: usize,
     /// The writer's lane pairing.
     pairing: RopeLanes,
     /// The int8 store, read by `attention_decode_gqa_int8` over this many threadgroups a KV head;
@@ -211,13 +214,14 @@ fn run(c: &Case, how: Run) -> Option<Left> {
         })
         .map(|x| c.dtype.bits(x))
         .collect();
-    // The query roped on the host at the step's position, by the pairing's own lanes: the halves'
-    // pair `i` is `(i, i + off)`, interleaved's `(2i, 2i + 1)`.
+    // The query roped on the host at the step's position, by the pairing's own lanes from the rot
+    // window's start: the halves' pair `i` is `(at + i, at + i + off)`, interleaved's
+    // `(at + 2i, at + 2i + 1)`.
     let pos = c.ctx - 1;
     let cs = |i: usize| c.dtype.value(cos_sin[pos * c.rot_dim + i]);
     let lanes = |i: usize| match c.pairing {
-        RopeLanes::Halves(off) => (i, i + off.get() as usize),
-        RopeLanes::Adjacent => (2 * i, 2 * i + 1),
+        RopeLanes::Halves(off) => (c.rot_at + i, c.rot_at + i + off.get() as usize),
+        RopeLanes::Adjacent => (c.rot_at + 2 * i, c.rot_at + 2 * i + 1),
     };
     let mut q_host: Vec<f32> = q_bits.iter().map(|&b| c.dtype.value(b)).collect();
     for row in q_host.chunks_mut(hd) {
@@ -254,7 +258,10 @@ fn run(c: &Case, how: Run) -> Option<Left> {
         head_dim: HeadDim(hd as u32),
         num_q_heads: NumQHeads(nq as u32),
         num_kv_heads: NumKvHeads(nkv as u32),
-        rot_dim: RotDim(c.rot_dim as u32),
+        rot: RotWindow::new(
+            RotStart::new(c.rot_at as u32),
+            RotDim::new(c.rot_dim as u32),
+        ),
         block_size: BlockSize(BLOCK_SIZE as u32),
         blocks_per_chunk: BlocksPerChunk(c.blocks_per_chunk as u32),
         pairing: c.pairing,
@@ -264,11 +271,12 @@ fn run(c: &Case, how: Run) -> Option<Left> {
     }
     .into();
     // The writer's rotation, where a decode attention running it takes it: rotary dim, pair offset
-    // and, when set, pair step.
+    // and, when set, pair step and window start.
     let writer_constant = |slot: u16| writer_constants.iter().find(|k| k.index == slot);
     let pair_off = writer_constant(6).expect("the pair offset").bits;
     let pair_step = writer_constant(11).map(|k| k.bits);
-    let fold: Vec<ConstantValue> = [(3, 19), (6, 20), (11, 23)]
+    let rot_at = writer_constant(12).map(|k| k.bits);
+    let fold: Vec<ConstantValue> = [(3, 19), (6, 20), (11, 23), (12, 26)]
         .into_iter()
         .filter_map(|(from, to)| writer_constant(from).map(|k| ConstantValue::uint(to, k.bits)))
         .collect();
@@ -296,8 +304,10 @@ fn run(c: &Case, how: Run) -> Option<Left> {
             ConstantValue::uint(9, pair_off),
             ConstantValue::uint(10, 1),
         ]);
-        // The rope on read pairs as the writer: its step, when set, at slot 15.
+        // The rope on read pairs as the writer: its step and window start, when set, at slots 15
+        // and 17.
         attn_constants.extend(pair_step.map(|step| ConstantValue::uint(15, step)));
+        attn_constants.extend(rot_at.map(|at| ConstantValue::uint(17, at)));
     }
     // The query heads a threadgroup serves: the dense kernel's one, the int8 split's largest
     // divisor of the group the fragment's 8 rows hold.
@@ -490,6 +500,7 @@ fn llama(dtype: Dtype, int8: Option<usize>) -> Case {
         num_q_heads: 24,
         num_kv_heads: 8,
         rot_dim: 128,
+        rot_at: 0,
         pairing: RopeLanes::Halves(RopePairOff(64)),
         int8,
         spans: false,
@@ -650,5 +661,37 @@ fn interleaved_adjacent_pairs() {
                 ..case
             },
         );
+    }
+}
+
+/// A rot window of the head's trailing 64 lanes (a latent row's rotated key), the halves and
+/// adjacent lanes: the writer ropes the query's lanes from the window's start, and the decode
+/// attention running it ropes, writes and re-ropes a span's keys as it does, dense and int8.
+#[test]
+fn trailing_rot_window() {
+    let spans = |c: Case| Case { spans: true, ..c };
+    for pairing in [RopeLanes::Halves(RopePairOff(32)), RopeLanes::Adjacent] {
+        for (name, case) in [
+            ("trailing window dense", llama(Dtype::Bf16, None)),
+            ("trailing window int8", llama(Dtype::Bf16, Some(3))),
+            (
+                "trailing window spans dense",
+                spans(llama(Dtype::F16, None)),
+            ),
+            (
+                "trailing window spans int8",
+                spans(llama(Dtype::Bf16, Some(3))),
+            ),
+        ] {
+            check(
+                name,
+                Case {
+                    rot_dim: 64,
+                    rot_at: 64,
+                    pairing,
+                    ..case
+                },
+            );
+        }
     }
 }

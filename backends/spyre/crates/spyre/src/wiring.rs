@@ -43,7 +43,9 @@ pub use ktir_superdsc::sdsc_abstract::{
 };
 // The step's head facts, as the model facts state them — `PagedStep`'s literal names them through
 // this same prefix.
-pub use scratchy_triton_splice::{BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads, RotDim};
+pub use scratchy_triton_splice::{
+    BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads, RotDim, RotStart, RotWindow,
+};
 
 /// ⭐ A SIN SOURCE'S TABLE FORM, AS BAKED — [`SinTable`] over the bake's `&'static` sign list (a
 /// signed table's [`SignedSin::baked`], its width and one sign per stick of it), the fourth field
