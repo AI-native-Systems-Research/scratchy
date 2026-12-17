@@ -60,12 +60,16 @@ cargo run -p scratchy-purity -- report <up>/main   # regressions, and the meters
 cargo run -p scratchy-purity -- effect <up>/main   # the block the description must state
 ```
 
+- Both measure against where the PR forks from main, so a merge to main never moves them.
 - Cite every regression the report lists; it is already a CI failure.
 - The description's `<!-- purity effect -->` block must equal `effect`'s output. A PR that moves a
   leaf and states none, or states another, fails `purity.yml`.
 - A PR that touches `crates/testing/purity/src` changes a meter. Read the fixture change
   (`src/fixtures.rs`), and every added not-site (`not-sites/<leaf>/*.txt`): it must be a real false
   positive, the shape the old meter counted by mistake, not a site renamed out of view.
+- A PR that touches `src/report.rs`, `src/score.rs` or `.github/workflows/purity.yml` changes the
+  gate that judges it. Read every changed line as a change to the rule: a regression it stops
+  reporting is a finding, whatever the PR says it is for.
 - A PR that changes `KernelId::work` (`backends/metal/crates/metal/src/tape/lowered.rs`) changes the
   Copies meter. A kernel is `Moves` when every value it writes is one it read, unchanged. Read its
   shader before accepting a move to `Computes`.

@@ -15,16 +15,10 @@
 //! unit is counted once however many sites it holds.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use crate::Measurement;
 use crate::leaves::{BLIND, Clause, Component, Leaf, Meter, Scope};
 use crate::tree::Place;
-
-/// The score's file, from the repository root: the purity a change claims. `bless` writes it and
-/// the tests fail unless it is the measured one, so every change that moves purity carries its
-/// score in its diff, and `git log -p` of the file is the score's history.
-pub(crate) const SCORE: &str = "crates/testing/purity/score.txt";
 
 /// What a leaf scores over: files, or a golden's models.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -162,7 +156,7 @@ pub(crate) fn shown(score: Option<f64>) -> String {
     score.map_or_else(|| "unmetered".to_string(), |s| format!("{s:.2}"))
 }
 
-/// The score file's text: the uber score with its coverage, each component, and each counted
+/// The score as `purity score` prints it: the uber score with its coverage, each component, and each counted
 /// leaf with its sites and files.
 pub(crate) fn render(score: &Score) -> String {
     let mut text = format!(
@@ -182,11 +176,4 @@ pub(crate) fn render(score: &Score) -> String {
         ));
     }
     text
-}
-
-/// Write the score of `measurement`, the working tree's.
-pub(crate) fn write(repo: &Path, measurement: &Measurement) {
-    let path = repo.join(SCORE);
-    std::fs::write(&path, render(&of(measurement)))
-        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }

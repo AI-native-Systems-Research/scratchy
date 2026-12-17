@@ -33,6 +33,7 @@
 1	backends/spyre/crates/ktir/ktir-optimizer/src/matmul_tile.rs	use
 2	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	Region
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	chain_stage
+1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	elementwise_tests::an_op_mixing_spray_orders_is_refused
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	scalarmul_bound
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	windowed_rmsnorm
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/mod.rs	assemble_convert_band
@@ -67,6 +68,7 @@
 1	backends/spyre/crates/ktir/ktir-superdsc/src/sdsc_abstract.rs	impl BatchSlot
 1	backends/spyre/crates/ktir/ktir-superdsc/src/sdsc_abstract.rs	trait FoldWalker
 1	backends/spyre/crates/ktir/ktir-superdsc/src/superdsc_opspec.rs	use
+1	backends/spyre/crates/ktir/ktir-superdsc/tests/sdsc_kcache_layout.rs	HD128
 1	backends/spyre/crates/ktir/ktir-superdsc/tests/zz_a_block_table_can_only_come_from_the_host.rs	a_prefill_records_one_run_so_a_whole_prompt_stays_cacheable
 1	backends/spyre/crates/ktir/ktir-superdsc/tests/zz_a_block_table_can_only_come_from_the_host.rs	use
 1	backends/spyre/crates/ktir/ktir-superdsc/tests/zz_a_prompt_window_spans_whole_pages.rs	use
@@ -78,11 +80,15 @@
 1	backends/spyre/crates/spyre/src/ir/bridge/mod.rs	use
 1	backends/spyre/crates/spyre/src/ir/island/mod.rs	use
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_ktir.rs	declare_dims
+1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	_
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	bundle_fingerprint_grouped
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	compute_bundle_layout
+1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	eval_golden_buffers
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	ktir_groups
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	lower_subtile_tape_to_superdsc
+1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	stage_gate_probe
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	tests::fp8_half_stick_weight_placement_reserves_the_k_pad
+1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	tests::fp8_shared_activation_quantizes_once
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	tests::minting_program
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	tests::one_request_pair
 2	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	use
@@ -92,7 +98,10 @@
 1	backends/spyre/crates/spyre/tests/chunk_explore_is_the_groups.rs	use
 1	backends/spyre/crates/spyre/tests/fold_request_axis_strides.rs	use
 1	backends/spyre/crates/spyre/tests/zz_the_gather_index_reproduces_the_host_page_address.rs	the_index_is_flat_over_the_scratch_rows_one_block_per_pass
+1	backends/spyre/crates/triton/splice/src/lib.rs	kernel_spec
+1	backends/spyre/crates/triton/splice/src/lib.rs	lower_one
 1	backends/spyre/crates/triton/triton-frontend/src/codegen.rs	CodeGen::visit_expr
+1	backends/spyre/crates/triton/triton-frontend/src/py/census.rs	use
 1	backends/spyre/crates/triton/triton-ktir-superdsc/Cargo.toml	(manifest)
 1	backends/spyre/crates/triton/triton-ktir-superdsc/examples/bake_py.rs	main
 1	backends/spyre/crates/triton/triton-ktir-superdsc/examples/bake_py.rs	use
@@ -101,8 +110,10 @@
 1	backends/spyre/crates/triton/triton-ktir-superdsc/src/layout.rs	scales_for_program_shape
 1	backends/spyre/crates/triton/triton-ktir-superdsc/src/lib.rs	decoder_from_the_fixture::decoder_layer_one_flat
 1	backends/spyre/crates/triton/triton-ktir-superdsc/src/lib.rs	rope_from_the_fixture::a_geometry_that_is_not_this_programs_is_refused
+1	backends/spyre/crates/triton/triton-ktir-superdsc/tests/matmul_fp8_contract.rs	an_fp8_weight_with_the_scale_dropped_is_refused_by_the_counts
 1	backends/spyre/crates/triton/triton-ktir/src/passes/to_ktir.rs	hoist_buffer_views_out_of_work_loops
 1	backends/spyre/crates/triton/triton-ktir/src/passes/to_ktir.rs	use
+1	backends/spyre/crates/triton/triton-ktir/tests/pure_rust_ktir.rs	cases
 1	backends/spyre/crates/triton/triton-ktir/tests/pure_rust_ktir.rs	is_transposed_dot_weight
 2	backends/spyre/crates/triton/triton-ktir/tests/refusals.rs	the_runtime_extent_path_matches_the_cpp
 1	backends/spyre/crates/triton/triton-numeric/src/lib.rs	Comparison
@@ -116,4 +127,5 @@
 1	crates/core/common/src/kv.rs	step_reach_proofs::neither_arm_leaves_the_write_page_unowned
 1	crates/models/build/src/lib.rs	reroot_crate
 1	crates/serving/api/src/init.rs	use
+1	crates/serving/api/src/tool_parser.rs	json_value_to_tool_call
 1	crates/serving/scheduler/tests/zz_kv_extent_spans_the_worker_and_the_allocator.rs	a_shallow_request_under_a_deep_step_reach_holds_blocks_for_the_reach

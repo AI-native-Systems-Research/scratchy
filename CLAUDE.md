@@ -192,23 +192,24 @@ See [`README.md`](README.md) (Building), [`docs/BUILD.md`](docs/BUILD.md), and
 [`docs/MODELS.md`](docs/MODELS.md) for detail.
 
 ## Purity metric (`crates/testing/purity`)
-Every pull request is judged by it: CI fails on any leaf that regresses against the base
-(re-measured with the PR's meters), and on a description that misstates the PR's effect.
+Every pull request is judged by it: CI fails on any leaf that regresses against where the PR forks
+from main (re-measured with the PR's meters), and on a description that misstates the PR's effect.
 ```bash
-cargo test -p scratchy-purity                         # the pins and score.txt hold (Rust CI)
+cargo test -p scratchy-purity                         # the pins hold (Rust CI)
 cargo run -p scratchy-purity -- check                 # which sites differ from their pins
-cargo run -p scratchy-purity -- bless                 # re-pin every leaf, re-score score.txt
+cargo run -p scratchy-purity -- bless                 # re-pin every leaf
+cargo run -p scratchy-purity -- score                 # the tree's score, each component and leaf
 cargo run -p scratchy-purity -- report upstream/main  # regressions against main (purity.yml)
 cargo run -p scratchy-purity -- effect upstream/main  # the block for the PR description
 ```
-- The score (`crates/testing/purity/score.txt`) is the share of files that obey every metered
+- The score (`score`) is the share of files that obey every metered
   rule, out of 100, with each component and leaf beside it; the clauses nothing meters yet are
-  reported as coverage, not scored.
+  reported as coverage, not scored. It is computed, never committed.
 - **A change that moves the score** (adds, removes or moves a source file, fixes a site, or changes
-  a meter): run `bless`, commit `crates/testing/purity/{debt,score.txt}`, and paste `effect`'s
-  output, verbatim, into the PR description. A change that moves nothing (a lockfile bump, docs)
-  may leave it out; a stated block must be the measured one. When main's score moves, rebase,
-  `bless`, re-run `effect` and re-paste.
+  a meter): run `bless`, commit `crates/testing/purity/debt`, and paste `effect`'s output,
+  verbatim, into the PR description. A change that moves nothing (a lockfile bump, docs) may leave
+  it out; a stated block must be the measured one. The block is measured at the fork point, so
+  main merging others never makes it stale; after a rebase, `bless`, re-run `effect` and re-paste.
 - **Copies** are counted in the baked Metal tapes. Each kernel says whether it only moves values
   (`KernelId::work`, an exhaustive match: a new kernel must answer). `tape_moves` (macOS CI) pins
   each model's commands and moves in `backends/metal/crates/models/tape_moves.txt`, and the metric

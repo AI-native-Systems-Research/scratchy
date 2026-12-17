@@ -1,6 +1,11 @@
 //! `purity report <base-rev>`: this tree's pins against the base, the score of both, and the
 //! regressions, as markdown for a CI job summary. A regression fails it.
 //!
+//! The base is where this tree's history forks from `<base-rev>` ([`git::fork`]), so a change is
+//! judged by what it does, and what its description states stays true while `<base-rev>` merges
+//! others. What a merge does to the change's sites is Rust CI's: it runs `check` on the merged
+//! tree, which fails on any leaf whose sites differ from its pin.
+//!
 //! A metered leaf compares under this tree's definition: the base's tree is measured again by
 //! these meters, so a change to a meter moves the base with it. A regression is
 //!
@@ -144,23 +149,25 @@ fn compared(repo: &Path, base: &str) -> Compared {
 
 /// `purity effect <base-rev>`: the change's effect block, alone, for its description.
 pub(crate) fn print_effect(repo: &Path, base: &str) -> ExitCode {
-    let c = compared(repo, base);
+    let c = compared(repo, &git::fork(repo, base));
     print!("{}", effect(&c.base_score, &c.head_score));
     ExitCode::SUCCESS
 }
 
 pub(crate) fn run(repo: &Path, base: &str, body: Option<&Path>) -> ExitCode {
+    let fork = git::fork(repo, base);
     let Compared {
         regressions,
         changes,
         unseen,
         base_score,
         head_score,
-    } = compared(repo, base);
+    } = compared(repo, &fork);
     let mut out = format!(
-        "### Purity: {:.2} ({:+.2} against `{base}`), {} of {} clauses metered\n\n",
+        "### Purity: {:.2} ({:+.2} against `{}`, where it forks from `{base}`), {} of {} clauses metered\n\n",
         head_score.total,
         head_score.total - base_score.total,
+        &fork[..fork.len().min(10)],
         head_score.metered,
         head_score.clauses
     );
@@ -530,11 +537,10 @@ fn removed(repo: &Path, base: &str, regressions: &mut Vec<String>) {
     }
 }
 
-/// The change's effect on the score, as its description states it: the uber score at the base
-/// and here, each component whose score moved, and each leaf whose sites moved. Its numbers are the
-/// base's as well as the change's, so a merge to the base that moves one makes the block stale:
-/// `purity.yml` then fails until the description states the block again, which the failure
-/// prints.
+/// The change's effect on the score, as its description states it: the uber score at the fork
+/// point and here, each component whose score moved, and each leaf whose sites moved. A merge to
+/// the base moves no number in it; a rebase moves the fork point, and `purity.yml` then fails until
+/// the description states the block again, which the failure prints.
 fn effect(base: &score::Score, head: &score::Score) -> String {
     let mut out = format!(
         "{EFFECT} — `cargo run -p scratchy-purity -- effect <base>`, verbatim; CI checks it -->\n\

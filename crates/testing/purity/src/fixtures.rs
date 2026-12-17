@@ -73,8 +73,12 @@ fn of(leaf: Leaf) -> Option<Fixture> {
         ),
         Leaf::P4BailAnyhow => (
             "crates/fixture/src/p4_bail.rs",
-            "fn f() -> anyhow::Result<()> { anyhow::bail!(\"no\") }\n",
-            1,
+            "fn f() -> anyhow::Result<()> { anyhow::bail!(\"no\") }\n\
+             fn g() { todo!() }\n\
+             fn h() { unimplemented!() }\n\
+             fn i() { panic!(\"fp8 is not supported\") }\n\
+             fn j(i: usize) { panic!(\"row {i} past the arena\") }\n",
+            4,
         ),
         Leaf::P4StringErrors => (
             "crates/fixture/src/p4_string.rs",
@@ -170,8 +174,13 @@ fn of(leaf: Leaf) -> Option<Fixture> {
         ),
         Leaf::P11HistoryComments => (
             "crates/fixture/src/p11_history.rs",
-            "// The check was moved here from the loader.\nfn f() {}\n",
-            1,
+            "// The check was moved here from the loader.\nfn f() {}\n\
+             // These checks are gone.\nfn g() {}\n\
+             // Removed: the second loader.\nfn h() {}\n\
+             // One pass (previously two).\nfn i() {}\n\
+             // This table previously said 3.\nfn j() {}\n\
+             // was: `old_call()`\nfn k() {}\n",
+            6,
         ),
         Leaf::P11TmpPaths => (
             "crates/fixture/src/p11_tmp.rs",

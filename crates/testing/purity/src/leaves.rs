@@ -293,7 +293,7 @@ impl Leaf {
                 &['a'],
                 "p4-bail-anyhow",
                 Meter::Counted(Library, &[R::Rust]),
-                "a `bail!` or `anyhow!`",
+                "a `bail!`, `anyhow!`, `todo!`, `unimplemented!`, or a `panic!` calling something unsupported",
             ),
             Leaf::P4StringErrors => (
                 C::P4,

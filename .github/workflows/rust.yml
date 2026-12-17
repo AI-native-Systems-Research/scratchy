@@ -160,9 +160,9 @@ jobs:
 
       # The purity metric (crates/testing/purity) reads every workspace's source, kernels and
       # manifests, and the root workspace's `cargo metadata` (target neutrality), so it runs
-      # here. Its tests fail when a leaf's sites differ from its pin, or score.txt (the purity
-      # the change claims) from the measured score. A pull request's regressions against its
-      # base, and its description's statement of its effect, are judged by purity.yml.
+      # here. Its tests fail when a leaf's sites differ from its pin, on the merged tree. A pull
+      # request's regressions against its fork point, and its description's statement of its
+      # effect, are judged by purity.yml.
       - name: Purity metric
         run: cargo test -p scratchy-purity
 

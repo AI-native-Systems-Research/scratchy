@@ -1,10 +1,10 @@
 name: Purity
 
-# Every pull request is judged by the purity metric (crates/testing/purity) against the base it
-# merges into: a regression fails it, and so does a description that does not state, verbatim,
-# the change's measured effect on the metric (the block the report prints). `edited` re-runs it
-# when the description changes, without re-running Rust CI. A change's pins and score.txt are
-# Rust CI's (`cargo test -p scratchy-purity`).
+# Every pull request is judged by the purity metric (crates/testing/purity) against where it forks
+# from main: a regression fails it, and so does a description that does not state, verbatim, the
+# change's measured effect on the metric (the block the report prints). Judged at the fork point,
+# the block stays true while main merges others. `edited` re-runs it when the description changes,
+# without re-running Rust CI. The merged tree's pins are Rust CI's (`cargo test -p scratchy-purity`).
 on:
   pull_request:
     branches: [main]
@@ -26,18 +26,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # The merge ref and its first parent, the base it merges into.
-          fetch-depth: 2
+          # The change itself, and the history it forks from main by.
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: purity
-      - name: Purity against the base, and the description's statement of it
+      - name: Purity against the fork point, and the description's statement of it
         # `shell: bash` runs with pipefail, so the report's verdict survives the `tee`. The
-        # description reaches the report through the environment, never through the script.
+        # description and the base's name reach the report through the environment, never through
+        # the script.
         shell: bash
         env:
           BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.base_ref }}
         run: |
           printf '%s' "$BODY" > "$RUNNER_TEMP/body.md"
-          cargo run -q -p scratchy-purity -- report HEAD^1 --body "$RUNNER_TEMP/body.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo run -q -p scratchy-purity -- report "origin/$BASE" --body "$RUNNER_TEMP/body.md" | tee -a "$GITHUB_STEP_SUMMARY"

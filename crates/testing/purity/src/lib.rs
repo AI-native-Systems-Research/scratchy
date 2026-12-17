@@ -5,14 +5,14 @@
 //!   *owner* (the item holding the site), never by line, and pinned exactly in `debt/<leaf>.txt`.
 //! - **The gate** has two halves. The crate's tests fail when a leaf's measured sites differ
 //!   from its pin in either direction: a new site is a regression, and a fixed one must lower the
-//!   pin so no later change can add it back. They also fail unless `score.txt`, the score the
-//!   change claims, is the score of what they measured. `purity report <base>` measures the base with the
+//!   pin so no later change can add it back. `purity report <base>` measures the base with the
 //!   same meters and fails on a regression against it, so a pin cannot be raised to make the first
 //!   half pass, and a sharper meter moves the base with it.
 //! - **The score** (`src/score.rs`) is the share of files that obey the rules, out of 100: per
 //!   leaf, of the files its meter reads; per component and overall, of the files any of their
 //!   leaves reads, a file counting as pure only with no site of any of them. Clauses nothing meters
-//!   yet are reported as coverage beside it.
+//!   yet are reported as coverage beside it. It is computed, never stored: a stored score would be
+//!   a second copy of the pins, and every two changes that add a file would conflict in it.
 
 mod debt;
 mod git;
@@ -330,20 +330,10 @@ pub(crate) fn check(repo: &Path) -> Vec<String> {
         }
         failures.push(msg);
     }
-    // The score the change claims is the score of what was measured.
-    let scored = score::render(&score::of(&measurement));
-    let path = repo.join(score::SCORE);
-    let claimed = std::fs::read_to_string(&path).unwrap_or_default();
-    if claimed != scored {
-        failures.push(format!(
-            "{}: claims\n{claimed}\nmeasured\n{scored}\nwrite it with `cargo run -p scratchy-purity -- bless`",
-            score::SCORE
-        ));
-    }
     failures
 }
 
-/// The command line: `check`, `bless`, `report <base-rev> [--body <file>]`, `effect <base-rev>` or `count <not-site>`. Returns the process's exit
+/// The command line: `check`, `bless`, `score`, `report <base-rev> [--body <file>]`, `effect <base-rev>` or `count <not-site>`. Returns the process's exit
 /// code.
 pub fn cli(args: &[String]) -> std::process::ExitCode {
     let repo = repo();
@@ -360,13 +350,15 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
         [cmd] if cmd == "bless" => {
             let measurement = measure(&repo);
             debt::write_all(&repo, &measurement.sites);
-            score::write(&repo, &measurement);
             println!(
-                "pinned {} leaves under {}, scored them in {}",
+                "pinned {} leaves under {}",
                 measurement.sites.len(),
-                debt::DIR,
-                score::SCORE
+                debt::DIR
             );
+            std::process::ExitCode::SUCCESS
+        }
+        [cmd] if cmd == "score" => {
+            print!("{}", score::render(&score::of(&measure(&repo))));
             std::process::ExitCode::SUCCESS
         }
         [cmd, base] if cmd == "report" => report::run(&repo, base, None),
@@ -380,11 +372,11 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: cargo run -p scratchy-purity -- check | bless | report <base-rev> [--body <file>] | effect <base-rev> | count <not-site>\n\
-                 check   fail when a leaf's measured sites differ from its pin, or the score from\n\
-                         score.txt\n\
-                 bless   pin every leaf at the tree's measured sites, and write the score\n\
-                 report  compare the pins with <base-rev>, print both trees' scores, fail on a\n\
+                "usage: cargo run -p scratchy-purity -- check | bless | score | report <base-rev> [--body <file>] | effect <base-rev> | count <not-site>\n\
+                 check   fail when a leaf's measured sites differ from its pin\n\
+                 bless   pin every leaf at the tree's measured sites\n\
+                 score   print the tree's score: the uber score, each component's and each leaf's\n\
+                 report  compare the pins with where the tree forks from <base-rev>, print both trees' scores, fail on a\n\
                          regression; with --body, also fail unless <file> (a pull request's\n\
                          description) states the measured effect on the score\n\
                  effect  print, alone, the markdown block a pull request's description holds\n\

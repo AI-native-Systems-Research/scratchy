@@ -604,7 +604,8 @@ impl Walk<'_> {
                     "debug_assert" | "debug_assert_eq" | "debug_assert_ne" => {
                         Some(Leaf::P3DebugAsserts)
                     }
-                    "bail" | "anyhow" => Some(Leaf::P4BailAnyhow),
+                    "bail" | "anyhow" | "todo" | "unimplemented" => Some(Leaf::P4BailAnyhow),
+                    "panic" if refuses(tts.get(i + 2)) => Some(Leaf::P4BailAnyhow),
                     _ => None,
                 };
                 if let Some(leaf) = leaf {
@@ -850,6 +851,15 @@ vocab! {
         RenamedFrom => "renamed from",
         WasRenamed => "was renamed",
         NoLongerExists => "no longer exists",
+        IsNowGone => "is now gone",
+        AreNowGone => "are now gone",
+        IsGoneFrom => "is gone from",
+        AreGoneFrom => "are gone from",
+        ChecksAreGone => "checks are gone",
+        RemovedColon => "removed:",
+        ParenPreviously => "(previously",
+        PreviouslySaid => "previously said",
+        WasCode => "was: `",
     }
 }
 
@@ -862,6 +872,18 @@ pub(crate) fn comment_sites(text: &str, line: usize, emit: &mut impl FnMut(Leaf,
     if text.contains("/tmp/") {
         emit(Leaf::P11TmpPaths, line, excerpt(text));
     }
+}
+
+/// Whether a `panic!`'s arguments say it refuses a capability: its message calls something
+/// unsupported.
+fn refuses(args: Option<&TokenTree>) -> bool {
+    let Some(TokenTree::Group(g)) = args else {
+        return false;
+    };
+    g.stream().into_iter().any(|t| {
+        matches!(&t, TokenTree::Literal(l)
+            if l.to_string().to_lowercase().contains("support"))
+    })
 }
 
 /// A comment's first line, trimmed and cut to a readable length.

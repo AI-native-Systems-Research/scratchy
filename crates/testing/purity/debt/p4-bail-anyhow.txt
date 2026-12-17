@@ -1,3 +1,4 @@
+1	backends/metal/crates/compiler/src/dispatch.rs	emit
 1	backends/metal/crates/compiler/src/emitter.rs	<Metal as TargetEmitter>::load_fn
 1	backends/metal/crates/e2e/src/client.rs	Client::anthropic_messages
 1	backends/metal/crates/e2e/src/client.rs	Client::anthropic_messages_stream
@@ -20,6 +21,8 @@
 2	backends/metal/crates/metal/src/metal_allocator.rs	MetalAllocator::push_arena_locked
 1	backends/metal/crates/metal/src/metal_allocator.rs	MetalAllocator::register_mmap
 2	backends/metal/crates/metal/src/metal_allocator.rs	MetalAllocator::register_mmap_copy_path
+1	backends/metal/crates/metal/src/tape/quantized.rs	qmm_t_kernel_static_name_with_compute
+2	backends/metal/crates/metal/src/tape/quantized.rs	qmv_kernel_static_name
 1	backends/metal/crates/worker/src/gpu_worker.rs	<MetalWorker as Worker>::initialize_cache
 1	backends/metal/crates/worker/src/gpu_worker.rs	<MetalWorkerFactory as WorkerFactory>::create
 1	backends/metal/crates/worker/src/gpu_worker.rs	MetalWorker::grow_metal_kv_to_cover
@@ -88,6 +91,7 @@
 3	backends/spyre/crates/bundle/src/correction.rs	resolve_dci
 1	backends/spyre/crates/compiler/src/weights.rs	emit_weight_bindings
 1	backends/spyre/crates/compiler/src/weights.rs	weights_struct
+1	backends/spyre/crates/spyre/src/manifest.rs	bytes_to_f32
 2	backends/spyre/crates/spyre/src/runner.rs	SpyreSession::new_multi_floored
 3	backends/spyre/crates/spyre/src/runner.rs	SpyreSession::run_step
 1	backends/spyre/crates/spyre/src/runner.rs	SpyreSession::set_typed_sources
@@ -133,8 +137,10 @@
 1	crates/layers/src/weights.rs	GpuWeights::take_to_cpu_f32
 1	crates/layers/src/weights.rs	f32_as
 2	crates/layers/src/weights.rs	load_shard_into_map
+1	crates/layers/src/weights.rs	read_to_f32
 1	crates/layers/src/weights.rs	safetensors_dtype
 1	crates/layers/src/weights.rs	widened_f32
+1	crates/layers/src/weights.rs	write_from_f32
 1	crates/serving/api/src/augment/embed.rs	<EmbedSender as TokenEmbedder>::embed_tokens
 1	crates/serving/api/src/augment/embed.rs	<InProcessEmbeddingProvider as EmbeddingProvider>::compute_embeddings
 3	crates/serving/api/src/augment/embed.rs	HttpEmbeddingProvider::call_api

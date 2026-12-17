@@ -17,6 +17,22 @@ pub(crate) fn show(repo: &Path, rev: &str, path: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Where this tree's history forks from `base`'s: `git merge-base <base> HEAD`. A change is judged
+/// against its fork point, never against wherever `base` has moved since, so what it states of its
+/// effect stays true while the base merges others.
+pub(crate) fn fork(repo: &Path, base: &str) -> String {
+    let out = git(repo)
+        .args(["merge-base", base, "HEAD"])
+        .output()
+        .unwrap_or_else(|e| panic!("git merge-base: {e}"));
+    assert!(
+        out.status.success(),
+        "git merge-base {base} HEAD: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 /// The names of the files in `dir` at `rev`; empty when `rev` has no such directory.
 pub(crate) fn ls(repo: &Path, rev: &str, dir: &str) -> Vec<String> {
     let out = git(repo)
