@@ -23,7 +23,7 @@ positive! {
     QueryHeads(u32),
     /// Key/value heads (`num_key_value_heads`, sharded).
     KvHeads(u32),
-    /// A rot window's width ([`RotWindow`]): the lanes of a head that rotary rotates.
+    /// The leading lanes of a head that rotary rotates.
     RotDim(u32),
     /// Query heads per kv head — the GQA group size, minted once by
     /// [`HeadGeometry::new`](HeadGeometry::new) beside its divisibility law, so no reader
@@ -181,46 +181,6 @@ impl Values {
     }
 }
 
-/// The lane a rot window starts at ([`RotWindow`]): zero where the window leads its head.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RotStart(u32);
-impl RotStart {
-    /// The lane.
-    pub const fn new(v: u32) -> Self {
-        Self(v)
-    }
-    /// The lane as a number.
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
-
-/// The lanes of a head that rotary rotates: `width` lanes from lane `start`. A rope's pair `i`
-/// lies in it ([`HeadGeometry::rot`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RotWindow {
-    start: RotStart,
-    width: RotDim,
-}
-impl RotWindow {
-    /// `width` lanes from lane `start`.
-    pub const fn new(start: RotStart, width: RotDim) -> Self {
-        Self { start, width }
-    }
-    /// A head's leading `width` lanes.
-    pub const fn leading(width: RotDim) -> Self {
-        Self::new(RotStart::new(0), width)
-    }
-    /// The lane it starts at.
-    pub const fn start(self) -> RotStart {
-        self.start
-    }
-    /// Its lanes.
-    pub const fn width(self) -> RotDim {
-        self.width
-    }
-}
-
 /// One attention class's head geometry. Its constructor divides the GQA group out once, after
 /// proving the division exact, so no reader re-checks it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -229,7 +189,7 @@ pub struct HeadGeometry {
     kv_heads: KvHeads,
     head_dim: HeadDim,
     values: Values,
-    rot: RotWindow,
+    rot_dim: RotDim,
     page: BlockSize,
     gqa: Gqa,
     q_width: u32,
@@ -239,69 +199,58 @@ pub struct HeadGeometry {
 impl HeadGeometry {
     /// The geometry of a model's numbers, as types: its laws are its bounds. The kv heads divide
     /// the query heads (`Kv: Divides<Q>`: an attention over a remainder would read another head's
-    /// keys), and the rot window ends within its head (`R: RotOf<Hd>`). A model's emitted `FACTS`
+    /// keys), and the rot window fits its head (`Rot: FitsIn<Hd>`). A model's emitted `FACTS`
     /// states each class through this, so rustc checks both laws for every model.
     ///
     /// ```
-    /// # use scratchy_ir::model_facts::{BlockSize, HeadGeometry, OwnValues, Rotates};
-    /// # use scratchy_tensors::typed::typenum::{U0, U4, U28, U128};
+    /// # use scratchy_ir::model_facts::{BlockSize, HeadGeometry, OwnValues};
+    /// # use scratchy_tensors::typed::typenum::{U4, U28, U128};
     /// const G: HeadGeometry =
-    ///     HeadGeometry::of::<U28, U4, U128, OwnValues<U128>, Rotates<U0, U128>>(BlockSize::new(16));
+    ///     HeadGeometry::of::<U28, U4, U128, OwnValues<U128>, U128>(BlockSize::new(16));
     /// assert_eq!(G.gqa().get(), 7);
     /// ```
     ///
     /// 29 query heads over 4 kv heads have no GQA grouping (E0277):
     ///
     /// ```compile_fail,E0277
-    /// # use scratchy_ir::model_facts::{BlockSize, HeadGeometry, OwnValues, Rotates};
-    /// # use scratchy_tensors::typed::typenum::{U0, U4, U29, U128};
+    /// # use scratchy_ir::model_facts::{BlockSize, HeadGeometry, OwnValues};
+    /// # use scratchy_tensors::typed::typenum::{U4, U29, U128};
     /// const G: HeadGeometry =
-    ///     HeadGeometry::of::<U29, U4, U128, OwnValues<U128>, Rotates<U0, U128>>(BlockSize::new(16));
+    ///     HeadGeometry::of::<U29, U4, U128, OwnValues<U128>, U128>(BlockSize::new(16));
     /// ```
     ///
     /// a rot window wider than its head rotates lanes the head lacks (E0277):
     ///
     /// ```compile_fail,E0277
-    /// # use scratchy_ir::model_facts::{BlockSize, HeadGeometry, OwnValues, Rotates};
-    /// # use scratchy_tensors::typed::typenum::{U0, U8, U32, U64, U128};
+    /// # use scratchy_ir::model_facts::{BlockSize, HeadGeometry, OwnValues};
+    /// # use scratchy_tensors::typed::typenum::{U8, U32, U64, U128};
     /// const G: HeadGeometry =
-    ///     HeadGeometry::of::<U32, U8, U64, OwnValues<U64>, Rotates<U0, U128>>(BlockSize::new(16));
-    /// ```
-    ///
-    /// as does one that starts too late to end within it (E0277):
-    ///
-    /// ```compile_fail,E0277
-    /// # use scratchy_ir::model_facts::{BlockSize, HeadGeometry, KeyLeading, Rotates};
-    /// # use scratchy_tensors::typed::typenum::{U1, U64, U520, U576};
-    /// const G: HeadGeometry =
-    ///     HeadGeometry::of::<U64, U1, U576, KeyLeading<U520>, Rotates<U520, U64>>(BlockSize::new(16));
+    ///     HeadGeometry::of::<U32, U8, U64, OwnValues<U64>, U128>(BlockSize::new(16));
     /// ```
     ///
     /// and values a key row holds read only lanes the row has (E0277):
     ///
     /// ```compile_fail,E0277
-    /// # use scratchy_ir::model_facts::{BlockSize, HeadGeometry, KeyLeading, Rotates};
-    /// # use scratchy_tensors::typed::typenum::{U1, U64, U512, U576, U640};
+    /// # use scratchy_ir::model_facts::{BlockSize, HeadGeometry, KeyLeading};
+    /// # use scratchy_tensors::typed::typenum::{U1, U64, U576, U640};
     /// const G: HeadGeometry =
-    ///     HeadGeometry::of::<U64, U1, U576, KeyLeading<U640>, Rotates<U512, U64>>(BlockSize::new(16));
+    ///     HeadGeometry::of::<U64, U1, U576, KeyLeading<U640>, U64>(BlockSize::new(16));
     /// ```
-    pub const fn of<Q: Dim, Kv: Divides<Q>, Hd: Dim, V: ValuesOf<Hd>, R: RotOf<Hd>>(
+    pub const fn of<Q: Dim, Kv: Divides<Q>, Hd: Dim, V: ValuesOf<Hd>, Rot: FitsIn<Hd>>(
         page: BlockSize,
     ) -> Self {
         Self::new(
             QueryHeads::new(<Q as DimN>::N),
             KvHeads::new(<Kv as DimN>::N),
             HeadDim::new(<Hd as DimN>::N),
-            R::WINDOW.width(),
+            RotDim::new(<Rot as DimN>::N),
             page,
         )
         .with_values(V::VALUES)
-        .with_rot(R::WINDOW)
     }
 
     /// The geometry of values the fill and the bake read, its values a store of their own at the
-    /// head's width ([`Self::with_values`] states others) and its rot window the head's leading
-    /// `rot_dim` lanes ([`Self::with_rot`] states others), refused when the kv heads do not divide
+    /// head's width ([`Self::with_values`] states others), refused when the kv heads do not divide
     /// the query heads or the rot window is wider than the head: [`HeadGeometry::of`]'s laws, a
     /// panic here (a build error under const evaluation) where the numbers are values.
     pub const fn new(
@@ -332,7 +281,7 @@ impl HeadGeometry {
             kv_heads,
             head_dim,
             values: Values::Own(ValueDim::new(head_dim.get())),
-            rot: RotWindow::leading(rot_dim),
+            rot_dim,
             page,
             gqa: Gqa::new(q_heads.get() / kv_heads.get()),
             q_width,
@@ -351,20 +300,6 @@ impl HeadGeometry {
         }
         Self { values, ..self }
     }
-    /// This geometry, its rot window `rot`, refused when the window ends past the head:
-    /// [`HeadGeometry::of`]'s `R: RotOf<Hd>` law, a panic here where the numbers are values.
-    pub const fn with_rot(self, rot: RotWindow) -> Self {
-        let end = rot
-            .start
-            .get()
-            .checked_add(rot.width.get())
-            .expect("HeadGeometry: a rot window's end fits u32");
-        assert!(
-            end <= self.head_dim.get(),
-            "HeadGeometry: the rot window ends within its head"
-        );
-        Self { rot, ..self }
-    }
     /// The query heads.
     pub const fn q_heads(self) -> QueryHeads {
         self.q_heads
@@ -382,12 +317,8 @@ impl HeadGeometry {
         self.values
     }
     /// The rot window.
-    pub const fn rot(self) -> RotWindow {
-        self.rot
-    }
-    /// The rot window's width.
     pub const fn rot_dim(self) -> RotDim {
-        self.rot.width
+        self.rot_dim
     }
     /// The class's KV page.
     pub const fn page(self) -> BlockSize {
@@ -440,11 +371,10 @@ impl HeadGeometry {
                 QueryHeads::new(lq),
                 KvHeads::new(lkv),
                 self.head_dim,
-                self.rot.width,
+                self.rot_dim,
                 self.page,
             )
-            .with_values(self.values)
-            .with_rot(self.rot),
+            .with_values(self.values),
         )
     }
     /// ⭐ THE KV HEADS A WORLD COPIES RATHER THAN SPLITS: fewer kv heads than `T::RANKS`, dividing
@@ -491,39 +421,15 @@ impl<Hd: Dim, Vd: FitsIn<Hd>> ValuesOf<Hd> for KeyLeading<Vd> {
     const VALUES: Values = Values::KeyLeading(ValueDim::new(<Vd as DimN>::N));
 }
 
-/// A class's rot window: the `W` key lanes from lane `Start` rotated ([`RotWindow`]).
-pub struct Rotates<Start, W>(PhantomData<(Start, W)>);
-
-/// A class's rot window over heads of `Hd` key lanes, its law its bound: the window ends within
-/// the head (`Start + W: FitsIn<Hd>`).
-pub trait RotOf<Hd: Dim> {
-    /// The window's width.
-    type Width: Dim;
-    /// The window as the value [`HeadGeometry`] takes.
-    const WINDOW: RotWindow;
-}
-
-impl<Hd: Dim, Start: Dim, W: Dim> RotOf<Hd> for Rotates<Start, W>
-where
-    Add<Start, W>: FitsIn<Hd>,
-{
-    type Width = W;
-    const WINDOW: RotWindow = RotWindow::new(
-        RotStart::new(<Start as DimN>::N),
-        RotDim::new(<W as DimN>::N),
-    );
-}
-
 /// One attention class's numbers, as types: `Kv` kv heads of `Hd` key lanes, their values `V`
-/// ([`OwnValues`] or [`KeyLeading`]), the key lanes `R` rotated ([`Rotates`]), cached in pages of
+/// ([`OwnValues`] or [`KeyLeading`]), the leading `Rot` key lanes rotated, cached in pages of
 /// `Page` positions. [`ClassOf`] states its laws.
-pub struct Class<Kv, Hd, V, R, Page>(PhantomData<(Kv, Hd, V, R, Page)>);
+pub struct Class<Kv, Hd, V, Rot, Page>(PhantomData<(Kv, Hd, V, Rot, Page)>);
 
 /// An attention class over `Q` query heads, its laws its bounds: the kv heads divide the query
-/// heads, its values fit their store and the rot window ends within its head
-/// ([`HeadGeometry::of`]'s).
+/// heads, its values fit their store and the rot window fits its head ([`HeadGeometry::of`]'s).
 pub trait ClassOf<Q: Dim> {
-    /// The rot window's width.
+    /// The rot window.
     type Rot: Dim;
     /// The elements one KV page holds across the K and V stores: `Page · Kv · RowLanes`.
     type PageElems: Dim;
@@ -531,15 +437,15 @@ pub trait ClassOf<Q: Dim> {
     const GEOMETRY: HeadGeometry;
 }
 
-impl<Q: Dim, Kv: Divides<Q>, Hd: Dim, V: ValuesOf<Hd>, R: RotOf<Hd>, Page: Dim> ClassOf<Q>
-    for Class<Kv, Hd, V, R, Page>
+impl<Q: Dim, Kv: Divides<Q>, Hd: Dim, V: ValuesOf<Hd>, Rot: FitsIn<Hd>, Page: Dim> ClassOf<Q>
+    for Class<Kv, Hd, V, Rot, Page>
 where
     Mul<Mul<Page, Kv>, V::RowLanes>: Dim,
 {
-    type Rot = R::Width;
+    type Rot = Rot;
     type PageElems = Mul<Mul<Page, Kv>, V::RowLanes>;
     const GEOMETRY: HeadGeometry =
-        HeadGeometry::of::<Q, Kv, Hd, V, R>(BlockSize::new(<Page as DimN>::N));
+        HeadGeometry::of::<Q, Kv, Hd, V, Rot>(BlockSize::new(<Page as DimN>::N));
 }
 
 /// An MRoPE section: the rotary pairs the temporal, height and width bands take.
@@ -678,11 +584,11 @@ impl Attention {
     ///
     /// ```
     /// # use scratchy_ir::model_facts::*;
-    /// # use scratchy_tensors::typed::typenum::{U0, U2, U10, U11, U16, U64, U256};
+    /// # use scratchy_tensors::typed::typenum::{U2, U10, U11, U16, U64, U256};
     /// const A: Attention = Attention::of::<
     ///     U16,
-    ///     Class<U2, U256, OwnValues<U256>, Rotates<U0, U64>, U16>,
-    ///     Class<U2, U256, OwnValues<U256>, Rotates<U0, U64>, U16>,
+    ///     Class<U2, U256, OwnValues<U256>, U64, U16>,
+    ///     Class<U2, U256, OwnValues<U256>, U64, U16>,
     ///     Mrope<U11, U11, U10>,
     /// >(AttnScale::new(0.0625), None, None, Some((RopePairing::Standard, KvRope::AtWrite)));
     /// assert_eq!(A.mrope().map(MropeSection::pairs), Some(32));
@@ -693,11 +599,11 @@ impl Attention {
     ///
     /// ```
     /// # use scratchy_ir::model_facts::*;
-    /// # use scratchy_tensors::typed::typenum::{U0, U2, U8, U16, U32, U256, U512};
+    /// # use scratchy_tensors::typed::typenum::{U2, U8, U16, U32, U256, U512};
     /// const A: Attention = Attention::of::<
     ///     U32,
-    ///     Class<U8, U256, OwnValues<U256>, Rotates<U0, U256>, U16>,
-    ///     Class<U2, U512, OwnValues<U512>, Rotates<U0, U512>, U32>,
+    ///     Class<U8, U256, OwnValues<U256>, U256, U16>,
+    ///     Class<U2, U512, OwnValues<U512>, U512, U32>,
     ///     NoMrope,
     /// >(AttnScale::new(1.0), None, None, Some((RopePairing::Proportional, KvRope::AtWrite)));
     /// assert_eq!(A.global().page().get(), 32);
@@ -707,11 +613,11 @@ impl Attention {
     ///
     /// ```compile_fail,E0277
     /// # use scratchy_ir::model_facts::*;
-    /// # use scratchy_tensors::typed::typenum::{U0, U2, U16, U24, U64, U256};
+    /// # use scratchy_tensors::typed::typenum::{U2, U16, U24, U64, U256};
     /// const A: Attention = Attention::of::<
     ///     U16,
-    ///     Class<U2, U256, OwnValues<U256>, Rotates<U0, U64>, U16>,
-    ///     Class<U2, U256, OwnValues<U256>, Rotates<U0, U64>, U16>,
+    ///     Class<U2, U256, OwnValues<U256>, U64, U16>,
+    ///     Class<U2, U256, OwnValues<U256>, U64, U16>,
     ///     Mrope<U16, U24, U24>,
     /// >(AttnScale::new(0.0625), None, None, Some((RopePairing::Standard, KvRope::AtWrite)));
     /// ```
@@ -721,11 +627,11 @@ impl Attention {
     ///
     /// ```compile_fail,E0277
     /// # use scratchy_ir::model_facts::*;
-    /// # use scratchy_tensors::typed::typenum::{U0, U2, U8, U16, U32, U256, U512};
+    /// # use scratchy_tensors::typed::typenum::{U2, U8, U16, U32, U256, U512};
     /// const A: Attention = Attention::of::<
     ///     U32,
-    ///     Class<U8, U256, OwnValues<U256>, Rotates<U0, U256>, U16>,
-    ///     Class<U2, U512, OwnValues<U512>, Rotates<U0, U512>, U16>,
+    ///     Class<U8, U256, OwnValues<U256>, U256, U16>,
+    ///     Class<U2, U512, OwnValues<U512>, U512, U16>,
     ///     NoMrope,
     /// >(AttnScale::new(1.0), None, None, Some((RopePairing::Proportional, KvRope::AtWrite)));
     /// ```
@@ -1017,10 +923,6 @@ impl Mla {
     /// one-head row, its values its keys'.
     pub const fn values(self) -> Values {
         Values::KeyLeading(ValueDim::new(self.latent.get()))
-    }
-    /// Where a cached row's rotated lanes sit: the shared key's, past the latent.
-    pub const fn rot(self) -> RotWindow {
-        RotWindow::new(RotStart::new(self.latent.get()), self.rope)
     }
     /// Whether attending to `rows` causal rows of one step un-absorbed (their keys and values
     /// decompressed per head first) takes fewer multiply-adds than attending to them absorbed. A
@@ -1374,7 +1276,7 @@ pub mod raw {
     /// `ROT_DIM`: the base class's, else `HEAD_DIM`.
     pub const fn rot_dim(f: ModelFacts) -> u32 {
         match f.0.attention {
-            Some(a) => a.base.rot.width.get(),
+            Some(a) => a.base.rot_dim.get(),
             None => head_dim(f),
         }
     }

@@ -3704,11 +3704,10 @@ fn model_facts_tokens(f: scratchy_ir::model_facts::ModelFacts) -> TokenStream {
     };
     let n = |v: u32| unsigned_tokens(u64::from(v));
     let class = |g: scratchy_ir::model_facts::HeadGeometry| {
-        let (kv, hd, rot_start, rot_width, page) = (
+        let (kv, hd, rot, page) = (
             n(g.kv_heads().get()),
             n(g.head_dim().get()),
-            n(g.rot().start().get()),
-            n(g.rot().width().get()),
+            n(g.rot_dim().get()),
             n(g.page().get()),
         );
         let values = match g.values() {
@@ -3721,7 +3720,7 @@ fn model_facts_tokens(f: scratchy_ir::model_facts::ModelFacts) -> TokenStream {
                 quote! { #m::KeyLeading<#d> }
             }
         };
-        quote! { #m::Class<#kv, #hd, #values, #m::Rotates<#rot_start, #rot_width>, #page> }
+        quote! { #m::Class<#kv, #hd, #values, #rot, #page> }
     };
     let attention = opt(f.attention().map(|a: Attention| {
         let (q, base, global) = (
@@ -4329,12 +4328,11 @@ pub(crate) fn fill_canonical_params(
             };
             // A latent attention's classes state the rows its cache holds: one kv head of its whole
             // row, latent then rotated key, its values that row's latent lanes
-            // ([`mf::Mla::values`]) and its rotated lanes the key's ([`mf::Mla::rot`]).
+            // ([`mf::Mla::values`]).
             let (base_class, global_class) = match latent {
                 Some(mla) => {
                     let row = class(None, 1, mla.row(), mla.rope().get(), base_block_size)
-                        .with_values(mla.values())
-                        .with_rot(mla.rot());
+                        .with_values(mla.values());
                     (row, row)
                 }
                 None => (

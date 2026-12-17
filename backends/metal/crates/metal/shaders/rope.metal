@@ -80,14 +80,10 @@ SCRATCHY_CONSTANT(uint, ROPE_BLOCKS_PER_CHUNK, 5);
 // `ProportionalRoPE` rotates the first ROT_DIM/2 lanes of EACH head
 // half — pairs span the full head, not the rot window).
 SCRATCHY_CONSTANT(uint, ROPE_PAIR_OFF, 6);
-// The pairing's step (`rope_pair_rotate`): pair `i` is lanes `AT + i · STEP` and `AT + i · STEP + PAIR_OFF`.
+// The pairing's step (`rope_pair_rotate`): pair `i` is lanes `i · STEP` and `i · STEP + PAIR_OFF`.
 // Unset: 1, the halves. 2 with PAIR_OFF 1: adjacent lanes `(2i, 2i + 1)` (interleaved).
 SCRATCHY_CONSTANT_OPTIONAL(uint, ROPE_PAIR_STEP_FC, 11);
 constant constexpr uint ROPE_PAIR_STEP = ROPE_PAIR_STEP_FC_SET ? ROPE_PAIR_STEP_FC : 1u;
-// The lane the rot window starts at (`rope_pairs.h`'s `at`): pair `i` is lanes `AT + i · STEP` and
-// `AT + i · STEP + PAIR_OFF`. Unset: 0, the window leads the head.
-SCRATCHY_CONSTANT_OPTIONAL(uint, ROPE_ROT_AT_FC, 12);
-constant constexpr uint ROPE_ROT_AT = ROPE_ROT_AT_FC_SET ? ROPE_ROT_AT_FC : 0u;
 
 // Norm-prologue fn-consts (rope_append_normed_* only; the plain
 // rope_append_* kernels never reference them).
@@ -163,7 +159,7 @@ kernel void rope_append_f16_specialized(
     const uint pair_off = ROPE_PAIR_OFF;
     device half* q_row = q_inout + t * q_dim + q_head * head_dim;
     if (d < half_dim) {
-        rope_pair_rotate<half>(q_row, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
+        rope_pair_rotate<half>(q_row, d, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
 
     // ── K/V rotation + paged write (only owning q_head per kv_head) ─
@@ -175,7 +171,7 @@ kernel void rope_append_f16_specialized(
 
     // K rotation (in-place), unless this block is stored unrotated (spans).
     if (d < half_dim && !skip_k_rot) {
-        rope_pair_rotate<half>(k_row, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
+        rope_pair_rotate<half>(k_row, d, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
     // Fence the K writes — the paged write below has thread `d` read
     // `k_row[d]`, which the thread rotating its pair may have written.
@@ -211,7 +207,7 @@ kernel void rope_append_f16_specialized(
 
     // Each thread copies one element of K (rotated, post-write above)
     // and V (un-rotated). For partial-rope models (rot_dim < head_dim),
-    // the lanes outside the rot window of k_row are unrotated and copied
+    // the tail [rot_dim, head_dim) of k_row is unrotated and copied
     // through unchanged.
     k_dst[d] = k_row[d];
     v_dst[d] = v_row[d];
@@ -269,7 +265,7 @@ kernel void rope_append_bf16_specialized(
     const uint pair_off = ROPE_PAIR_OFF;
     device bfloat* q_row = q_inout + t * q_dim + q_head * head_dim;
     if (d < half_dim) {
-        rope_pair_rotate<bfloat>(q_row, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
+        rope_pair_rotate<bfloat>(q_row, d, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
 
     if (ROPE_QUERY_ONLY || q_head % group_r != 0) return;
@@ -280,7 +276,7 @@ kernel void rope_append_bf16_specialized(
 
     // K rotation (in-place), unless this block is stored unrotated (spans).
     if (d < half_dim && !skip_k_rot) {
-        rope_pair_rotate<bfloat>(k_row, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
+        rope_pair_rotate<bfloat>(k_row, d, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
     threadgroup_barrier(mem_flags::mem_device);
 
@@ -457,20 +453,17 @@ template <typename T_act, typename T_scale>
     // All raw-q reads complete before any q_inout write below.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (d < half_dim) {
-        // Pair `d` (`rope_pairs.h`): lanes `AT + d · STEP` and `AT + d · STEP + PAIR_OFF`.
-        const uint a   = ROPE_ROT_AT + d * ROPE_PAIR_STEP;
+        // Pair `d` (`rope_pairs.h`): lanes `d · STEP` and `d · STEP + PAIR_OFF`.
+        const uint a   = d * ROPE_PAIR_STEP;
         const float2 r = rope_rotate(float(q_tg[a]), float(q_tg[a + pair_off]), float(cos_row[d]),
                                      float(sin_row[d]));
         q_row[a]            = T_act(r.x);
         q_row[a + pair_off] = T_act(r.y);
-    }
-    // A lane in no rotation pair passes the normed value through (the lanes before the rot window,
-    // a partial rope's tail, a proportional rope's lanes [half, pair_off) and
-    // [pair_off + half, head_dim)). No thread's pair writes it. A window leading its head has every
-    // such lane at or past `half_dim`, where no thread rotates a pair.
-    if ((ROPE_ROT_AT != 0u || d >= half_dim) &&
-        !rope_first(d, ROPE_ROT_AT, half_dim, ROPE_PAIR_STEP) &&
-        !rope_second(d, ROPE_ROT_AT, half_dim, ROPE_PAIR_STEP, pair_off)) {
+    } else if (!rope_first(d, half_dim, ROPE_PAIR_STEP) &&
+               !rope_second(d, half_dim, ROPE_PAIR_STEP, pair_off)) {
+        // A lane in no rotation pair passes the normed value through (a partial rope's tail, a
+        // proportional rope's lanes [half, pair_off) and [pair_off + half, head_dim)). Every such
+        // lane is at or past `half_dim`, so its own thread rotates no pair.
         q_row[d] = q_tg[d];
     }
 
@@ -503,7 +496,7 @@ template <typename T_act, typename T_scale>
     // K rotation in TG memory (each pair touched by one thread), unless
     // this block is stored unrotated (spans): k_tg keeps the NORMED K.
     if (d < half_dim && !skip_k_rot) {
-        rope_pair_rotate<T_act>(k_tg, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
+        rope_pair_rotate<T_act>(k_tg, d, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
