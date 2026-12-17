@@ -68,7 +68,7 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             let variant_ident = a.variant_ident.clone();
             let model_ident = &a.model_ident;
             quote! {
-                Weights::#variant_ident(_) => #model_ident::metal_rope_rows(
+                Weights::#variant_ident(_) => #model_ident::metal_rope_recipe(
                     ::scratchy_target_metal::interpreter::metal::Positions::Flat(positions),
                 ),
             }
@@ -294,7 +294,10 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 }
             }
 
-            fn metal_rope_rows(&self, positions: &[u32]) -> ::core::option::Option<::std::vec::Vec<u8>> {
+            fn metal_rope_rows<'p>(
+                &self,
+                positions: &'p [u32],
+            ) -> ::core::option::Option<::scratchy_target_metal::interpreter::metal::RopeRows<'p>> {
                 match self {
                     #(#metal_rope_rows_arms)*
                 }

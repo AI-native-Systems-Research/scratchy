@@ -1513,7 +1513,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // MRoPE (Qwen3.5-VL): the per-token rotary cos/sin rows a forward reads in place of the
     // position-indexed cache, built on the host from its positions (`metal_rope_rows`); `None` on
     // 1D-rope arches, whose rope reads the positions.
-    let (metal_rope_rows_fn, mrope_runtime_block) = match model.mrope_section {
+    let (metal_rope_recipe_fn, mrope_runtime_block) = match model.mrope_section {
         Some([t, h, w]) => {
             let head_dim = u64::from(model.text.head_dim.get());
             let rot_dim_val = model
@@ -1603,19 +1603,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 let mrope_cos_sin = ::core::option::Option::None;
             },
         ),
-    };
-    let metal_rope_rows_fn = quote! {
-        #metal_rope_rows_fn
-
-        /// The rotary cos/sin rows a forward at `positions` reads in place of the position-indexed
-        /// cache (`metal_rope_recipe`), in a vector of their own: another forward's device input
-        /// (an MTP head's). `None` on a model whose rope reads the positions.
-        #[cfg(scratchy_target = "metal")]
-        pub fn metal_rope_rows(
-            positions: ::scratchy_target_metal::interpreter::metal::Positions<'_>,
-        ) -> ::core::option::Option<::std::vec::Vec<u8>> {
-            metal_rope_recipe(positions).map(|rows| rows.to_vec())
-        }
     };
 
     // What it lends or borrows: a head (its body reads the target's hidden rows) is lent its
@@ -2645,7 +2632,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             run(&inputs)
         }
 
-        #metal_rope_rows_fn
+        #metal_rope_recipe_fn
 
         #role_entries
     };

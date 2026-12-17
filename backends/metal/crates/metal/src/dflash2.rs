@@ -249,8 +249,15 @@ pub struct TargetSamplingKernels {
     ),
 }
 
-/// Where one step's cycle reads and writes, in one buffer for `lanes` lanes of `rows`-row blocks,
-/// each section 256-aligned. The host writes each lane's [`VerifyLane`], the drafts its verify
+/// The most lanes a cycle verifies and drafts: its worker's sequences (`max_num_seqs`), fixed when
+/// the drafter loads. A cycle's buffer is laid out once at it ([`CycleLayout::of`]), so every
+/// section sits at one address for every step; a step's lanes are only its kernels' count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxLanes(pub u64);
+
+/// Where every step's cycle reads and writes, in one buffer for [`MaxLanes`] lanes of `rows`-row
+/// blocks, each section 256-aligned: a lane's bytes in a section are at its index whatever lanes
+/// a step runs. The host writes each lane's [`VerifyLane`], the drafts its verify
 /// carried (`[lanes][rows - 1]` u32), their candidates and candidate probabilities
 /// (`[lanes][rows - 1][CANDIDATES]`, u32 and f32: the drafter's selection). The device writes the
 /// rows each lane retained and the drafts it accepted (`[lanes]` u32), its next block's input ids
@@ -276,7 +283,7 @@ pub struct CycleLayout {
 }
 
 impl CycleLayout {
-    pub fn of(lanes: u64, rows: u64) -> Self {
+    pub fn of(MaxLanes(lanes): MaxLanes, rows: u64) -> Self {
         let proposals = rows - 1;
         let candidates = lanes * proposals * u64::from(CANDIDATES);
         let verify_rows = lanes * rows;

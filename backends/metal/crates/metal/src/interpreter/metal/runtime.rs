@@ -474,6 +474,13 @@ impl StagingBound {
         Self(count * Staging::OP)
     }
 
+    /// `copies` copies of what earlier forwards wrote on the device, of `words` in all: each one's
+    /// ops ([`crate::select_rows::CHUNK_WORDS`] words an op, its last a part) and no room of their
+    /// own.
+    pub const fn device(copies: usize, words: usize) -> Self {
+        Self((copies + words / crate::select_rows::CHUNK_WORDS) * Staging::OP)
+    }
+
     /// One flush's staging of selections: `tables` (each one's bytes) and `device` copying from
     /// the device.
     pub fn select(tables: impl IntoIterator<Item = usize>, device: usize) -> Self {
@@ -842,10 +849,25 @@ impl InputSetLayout {
         let row = 4 * (3 + groups) + self.mrope_cos_sin + 4.max(self.mm_dst_rows);
         let lane = crate::dflash2::LANE_PARAM_WORDS as u64 * 4;
         let seq = 4 * 2 + groups * tables.stride * 4 + draft * (4 + lane);
+        // Then each play's device inputs, in a dispatch of their own ([`DeviceWrites`]): a token a
+        // row, a run of hidden rows a sequence, and at most [`PLAYED_WHOLE_INPUTS`] whole inputs;
+        // the words they copy, at most what the inputs they land in hold of the plays' rows and
+        // sequences — a row's id, position, slots, hidden row and rope row, a sequence's used
+        // length, Gated-DeltaNet step and retained count — each landing once a play.
+        let copies = rows + seqs + plays * PLAYED_WHOLE_INPUTS;
+        let row_words = 2 + groups + (self.target_hidden + self.mrope_cos_sin) / 4;
+        let device = StagingBound::device(n(copies), n(rows * row_words + 3 * seqs))
+            .then(StagingBound::flushes(n(plays)));
         play.times(n(plays))
             .then(StagingBound::writes(0, n(rows * row + seqs * seq)))
+            .then(device)
     }
 }
+
+/// The most whole inputs one forward played onto another's command buffer copies from the device
+/// besides its tokens and hidden row runs: an MTP head's chained pass's ids, positions (or rope
+/// rows), slots, used lengths and hidden rows.
+const PLAYED_WHOLE_INPUTS: u64 = 5;
 
 /// How the forwards one [`super::Onto`] plays onto another's command buffer — a step's — come,
 /// a fact of how its pool's owner drafts, fixed at load: what bounds how many there are and the
@@ -1175,30 +1197,37 @@ pub trait Sink: Put {
     fn pad(&mut self, to: &Buffer, range: std::ops::Range<usize>, byte: u8);
 }
 
-/// A forward's writes the device makes at the head of its command buffer, after the host's: the
-/// bytes earlier forwards wrote on the device, then what a deferred forward picks there
-/// ([`crate::select_rows`]). A worker keeps one, cleared for each forward it runs: its room, taken
-/// at the worker's spawn for the most a forward makes, is every later forward's.
+/// A forward's writes the device makes at the head of its command buffer, after the host's: at
+/// most two `select_rows` dispatches ([`crate::select_rows`]), the second behind the first — the
+/// bytes the host staged for it (a played forward's inputs, a deferred step's sampler inputs),
+/// then what earlier forwards wrote on the device and what a deferred forward picks there, which
+/// may land over the first's. A worker keeps one, refilled for each forward it runs.
 #[derive(Debug, Default)]
 pub struct DeviceWrites {
-    pub(super) ops: Vec<DeviceWrite>,
+    pub(super) staged: Option<Flushed>,
+    pub(super) device: Option<Flushed>,
 }
 
-/// One of [`DeviceWrites::ops`], in order.
-#[derive(Debug)]
-pub(super) enum DeviceWrite {
-    /// `len` bytes `offset` into `src`, which an earlier forward wrote, to `to` at `at`.
-    Copy {
-        src: Buffer,
-        offset: usize,
-        to: Buffer,
-        at: usize,
-        len: usize,
-    },
-    /// `count` [`SelectOp`](crate::select_rows::SelectOp)s at `ops` (a GPU address), the bytes
-    /// they copy in the region at `region`, run by the pool's `select_rows` after the writes
-    /// before them.
-    Select { region: u64, ops: u64, count: usize },
+impl DeviceWrites {
+    /// None yet.
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Its dispatches, in order.
+    pub(super) fn dispatches(&self) -> impl Iterator<Item = &Flushed> {
+        self.staged.iter().chain(&self.device)
+    }
+}
+
+/// One `select_rows` dispatch of a forward's [`DeviceWrites`]: `count`
+/// [`SelectOp`](crate::select_rows::SelectOp)s at `ops` (a GPU address), in the region at
+/// `region` whose staged bytes they copy.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Flushed {
+    pub(super) region: u64,
+    pub(super) ops: u64,
+    pub(super) count: usize,
 }
 
 /// What a dispatch binding a runtime buffer binds: one buffer, or one a step input set

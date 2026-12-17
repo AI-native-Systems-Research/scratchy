@@ -137,8 +137,10 @@ pub struct MetalWorker {
     /// The rows a forward of the spec-decode backend samples where its request names none (each
     /// sequence's last), and a draft model's K-step chain's: room as [`Self::head_sampled`]'s.
     forward_sampled: ::scratchy_serving_engine::spec_decode::SampledRows,
-    /// A block drafter's commit's device inputs (a captured row run a sequence, and the cycle's
-    /// retained counts), refilled a commit at a time in the room taken once the cache is built.
+    /// A head forward's device inputs — a block drafter's commit's (a captured row run a sequence,
+    /// and the cycle's retained counts), an MTP head's pass 1's (the target's tokens and hidden row
+    /// runs) — refilled a forward at a time in the room taken once the cache is built, grown to
+    /// the widest pass's.
     head_inputs: Vec<DeviceInput>,
     /// How the loaded model's KV stores are backed ([`Worker::kv_backing`]), read off the model
     /// when it loads: a recurrent model's allocated whole at startup, every other's on first use.
@@ -310,6 +312,9 @@ pub struct MetalWorker {
     /// `forward_argmax_blocking` to commit the target forward under, with the
     /// input tokens still on the device; `None` for a step the host waits for.
     deferral: Option<(Deferral, Vec<DeviceInput>)>,
+    /// The room of the last deferred step's [`Deferral`] and device inputs, which the next one's
+    /// are refilled in: its selections' tables and list, and its tokens still on the device.
+    deferral_room: Option<(Deferral, Vec<DeviceInput>)>,
     /// The deferred forward `forward_argmax_blocking` committed, back for
     /// `execute_model`.
     committed: Option<(InFlight, Arc<ArgmaxSlot>)>,
@@ -402,6 +407,9 @@ pub struct MetalWorker {
     /// gate and `max_chunks` (`kv_full_block_size` is nonzero on uniform too, so
     /// it can't distinguish them). Set in `init_cache`.
     kv_is_hybrid: bool,
+    /// What a step behind a speculative one stages that its models fix ([`BehindShape`]), read
+    /// once they are loaded.
+    behind_shape: BehindShape,
     /// Same as `target_kv_stores` for the draft pool. Required so
     /// the `AttentionViaCache` pipeline's `chunk_table[0]` always points
     /// at the layer base — both target's and draft's pipelines see the
@@ -1112,6 +1120,7 @@ impl MetalWorker {
             pending_sampler: None,
             argmax_slots: Vec::new(),
             deferral: None,
+            deferral_room: None,
             pending_chain: None,
             last_forward_end: None,
             committed_chain: None,
@@ -1144,6 +1153,7 @@ impl MetalWorker {
             kv_mapper: None,
             kv_full_block_size: 0,
             kv_is_hybrid: false,
+            behind_shape: BehindShape::default(),
             draft_kv_stores: None,
         }
     }
@@ -1628,19 +1638,23 @@ impl MetalWorker {
     }
 
     /// The most one deferred step stages for its command buffer: its sampler's inputs
-    /// (`SamplerArena::deferred_staging`), then — a step behind a speculative one in flight — its
-    /// selections' tables and ops ([`BehindLayout`]) at its head's most drafts `k`, a chain of `k`
-    /// passes.
+    /// (`SamplerArena::deferred_staging`), then its tokens still on the device and — a step behind
+    /// a speculative one in flight — its selections' tables and ops ([`BehindLayout`]) at its
+    /// head's most drafts `k`, a chain of `k` passes.
     fn deferred_staging(&self) -> scratchy_target_metal::interpreter::metal::StagingBound {
         use scratchy_target_metal::interpreter::metal::StagingBound;
         let sampler =
             (self.sampler_arena.as_ref()).map_or(StagingBound::default(), |a| a.deferred_staging());
+        // Then, in one dispatch, the tokens still on the device — one a sequence — and a step
+        // behind a speculative one's selections.
+        let seqs = self.max_num_seqs_resolved();
+        let tokens = sampler.then(StagingBound::device(seqs, seqs));
         let Some(mtp) = &self.mtp_drafter else {
-            return sampler;
+            return tokens.then(StagingBound::flushes(1));
         };
         let k = mtp.budget.drafts;
         let behind = self.behind_layout(k, Some(k * (k + 1)));
-        sampler.then(StagingBound::select(
+        tokens.then(StagingBound::select(
             (behind.tables().chain(behind.uniforms())).map(|w| 4 * w),
             BehindLayout::DEVICE,
         ))
@@ -1649,6 +1663,22 @@ impl MetalWorker {
     /// The tables a step behind a speculative one of `k` drafts stages ([`BehindLayout`]), a chain
     /// of `next` next-pass entries a kept count, or none.
     fn behind_layout(&self, k: usize, next: Option<usize>) -> BehindLayout {
+        let BehindShape {
+            target_rope,
+            head_rope,
+            sliding,
+        } = self.behind_shape;
+        BehindLayout {
+            k,
+            target_rope,
+            head_rope,
+            sliding,
+            next,
+        }
+    }
+
+    /// What the loaded models fix of a step behind a speculative one ([`BehindShape`]).
+    fn read_behind_shape(&self) -> BehindShape {
         // A position's rope row, in words (0: the forward reads positions).
         let rope = |m: Option<&dyn scratchy_target_metal::MetalWeights>| {
             (m.and_then(|m| m.metal_rope_rows(&[0]))).map_or(0, |row| row.len() / 4)
@@ -1657,12 +1687,10 @@ impl MetalWorker {
         let sliding = (target
             .and_then(|t| hybrid_kv_layout(t, self.config.block_size, METAL_KV_ELEM_BYTES)))
         .map_or(0, |l| l.num_groups().saturating_sub(1));
-        BehindLayout {
-            k,
+        BehindShape {
             target_rope: rope(target),
             head_rope: rope(self.draft_model()),
             sliding,
-            next,
         }
     }
 
@@ -1830,6 +1858,16 @@ impl MetalWorker {
             window.window,
             (2 * layers * slots * slot_bytes + slots * window_bytes) >> 20
         );
+        // Every cycle's buffer, at the most lanes a cycle runs: one a sequence the worker holds.
+        let cycle_layout = scratchy_target_metal::dflash2::CycleLayout::of(
+            scratchy_target_metal::dflash2::MaxLanes(slots as u64),
+            budget.drafts as u64 + 1,
+        );
+        let cycle_buffer = residency.pin(scratchy_target_metal::mtl4_dispatch::shared_zeroed(
+            device,
+            cycle_layout.total as usize,
+        ));
+        residency.commit();
         let target_kernels =
             scratchy_target_metal::off_tape::OffTapeKernels::of(target.metal_off_tape())
                 .map_err(|e| init(&format!("its target's off-tape kernels: {e}")))?;
@@ -1857,7 +1895,8 @@ impl MetalWorker {
                 })
                 .collect(),
             captured_row_bytes: taps * target.hidden_size() as usize * elem_bytes,
-            cycle_buffer: None,
+            cycle_buffer,
+            cycle_layout,
             cost,
             window,
             contexts: HashMap::new(),
@@ -2552,19 +2591,18 @@ impl MetalWorker {
             device.allocator.residency(),
             layout.bytes,
         );
-        layout.write(&drafting.chain, &buffer.0, |positions| {
-            model.metal_rope_rows(positions)
-        });
+        layout.write(&drafting.chain, &buffer.0, model);
         Ok(Some((layout, buffer, behind)))
     }
 
     /// A step behind the speculative step before it (`spec_tail`), which is still in flight: the
     /// selections that pick, by how many of its `k` drafts that step keeps (`a`), what depends on
-    /// it. The step's one sequence is laid out as if every draft were kept — its first row's
-    /// token placeholders, the rest its drafts' — so for each `a` its rows sit `k - a` positions
-    /// earlier: their slots, used KV length and rope rows (or positions), its Gated-DeltaNet start
-    /// (the checkpoint after row `a`), and its head's pass 1 inputs and chain tables. Its first
-    /// token is that step's target token at row `a`, its drafts that step's.
+    /// it, into `out`, each table written once, in place. The step's one sequence is laid out as if
+    /// every draft were kept — its first row's token placeholders, the rest its drafts' — so for
+    /// each `a` its rows sit `k - a` positions earlier: their slots, used KV length and rope rows
+    /// (or positions), its Gated-DeltaNet start (the checkpoint after row `a`), and its head's
+    /// pass 1 inputs and chain tables. Its first token is that step's target token at row `a`,
+    /// its drafts that step's.
     fn behind_selections(
         &self,
         positions: &[u32],
@@ -2572,15 +2610,17 @@ impl MetalWorker {
         blocks: StepBlocks<'_>,
         passes: Option<&::scratchy_serving_engine::spec_decode::HeadPasses>,
         req_ids: &[RequestId],
-    ) -> ExecutorResult<Vec<scratchy_target_metal::select_rows::Selection>> {
+        out: &mut scratchy_target_metal::select_rows::Selections,
+    ) -> ExecutorResult<()> {
         let StepBlocks {
             full: block_ids,
             full_block_size: block_size,
             sliding,
             sliding_block_size,
         } = blocks;
+        use ::objc2_metal::MTLBuffer as _;
         use scratchy_target_metal::interpreter::metal::DeviceInputInto as Into;
-        use scratchy_target_metal::select_rows::{SelectFrom, SelectInto, Selection};
+        use scratchy_target_metal::select_rows::{Pick, SelectInto};
         let fail = |what: &str| {
             ExecutorError::WorkerExecution(format!("a step behind a speculative one: {what}"))
         };
@@ -2605,202 +2645,180 @@ impl MetalWorker {
         };
         let behind = self.behind_layout(k, chain.map(|(_, _, c)| entries(c)));
         let rows = behind.rows();
-        let selector = || ((*tail.chain.0).clone(), tail.accepted_at);
         // The selector is how many of its `k` drafts the step before kept: `0..=k`.
+        let selector = tail.chain.0.gpuAddress() + tail.accepted_at as u64;
         let kept_counts = behind.variants();
-        let table =
-            |words: Vec<u32>, stride: usize, len: usize, to: SelectInto, at: usize| Selection {
-                source: SelectFrom::Table(words),
-                stride,
-                len,
-                selector: selector(),
-                variants: kept_counts,
-                to,
-                at,
-            };
-        // Per kept count `a`, in order, what `f` makes of the rows `k - a` positions earlier.
-        let variants = |f: &dyn Fn(u32) -> Vec<u32>| -> Vec<u32> {
-            (0..=k).flat_map(|a| f((k - a) as u32)).collect()
+        let pick = |stride: usize, len: usize, to: SelectInto, at: usize| Pick {
+            stride,
+            len,
+            selector,
+            variants: kept_counts,
+            to,
+            at,
         };
-        let slot = |p: u32| -> u32 {
-            let (p, bs) = (p as usize, block_size);
-            (block_ids[0].get(p / bs)).map_or(u32::MAX, |&b| (b * bs + p % bs) as u32)
+        let slot_in = |group: &[usize], bs: usize, p: u32| -> u32 {
+            let p = p as usize;
+            (group.get(p / bs)).map_or(u32::MAX, |&b| (b * bs + p % bs) as u32)
         };
-        let slots = variants(&|d| positions.iter().map(|&p| slot(p - d)).collect());
-        // Each sliding KV group's slots (gemma4 SWA), in its own blocks at the sliding block size.
-        let sliding_slots: Vec<Vec<u32>> = (sliding.iter())
-            .map(|group| {
-                let bs = sliding_block_size;
-                let slot = |p: u32| -> u32 {
-                    let p = p as usize;
-                    (group[0].get(p / bs)).map_or(u32::MAX, |&b| (b * bs + p % bs) as u32)
-                };
-                variants(&|d| positions.iter().map(|&p| slot(p - d)).collect())
-            })
-            .collect();
-        let useds = variants(&|d| vec![used[0] - d]);
-        let shifted = variants(&|d| positions.iter().map(|&p| p - d).collect());
-        // Rope rows over the window `k` positions before the first row's through its last: kept
-        // count `a` reads `k + 1` rows from row `a`.
-        let window: Vec<u32> = (0..behind.window() as u32)
-            .map(|j| positions[first] - k as u32 + j)
-            .collect();
-        let words = |bytes: Option<Vec<u8>>| -> Vec<u32> {
-            (bytes.unwrap_or_default().as_chunks::<4>().0.iter())
-                .map(|w| u32::from_ne_bytes(*w))
-                .collect()
+        let slot = |p: u32| slot_in(&block_ids[0], block_size, p);
+        let slots = |d: u32, w: &mut [u32]| {
+            for (w, &p) in w.iter_mut().zip(positions) {
+                *w = slot(p - d);
+            }
         };
+        let useds = |d: u32, w: &mut [u32]| w[0] = used[0] - d;
+        let shifted = |lift: u32| {
+            move |d: u32, w: &mut [u32]| {
+                for (w, &p) in w.iter_mut().zip(positions) {
+                    *w = p - d + lift;
+                }
+            }
+        };
+        // Rope rows over the window `k` positions before the first row's through its last, each
+        // `lift` past: kept count `a` reads `k + 1` rows from row `a`.
+        let window_from = |lift: u32| positions[first] - k as u32 + lift;
+        let input = SelectInto::Input;
         let model = (self.model.as_deref()).ok_or_else(|| fail("no target"))?;
-        let mut out = vec![
-            Selection {
-                source: SelectFrom::Device((*tail.argmax.out).clone(), tail.first * 4),
-                stride: 1,
-                len: 1,
-                selector: selector(),
-                variants: kept_counts,
-                to: SelectInto::Input(Into::InputIds),
-                at: first * 4,
-            },
-            Selection {
-                source: SelectFrom::Device((*tail.chain.0).clone(), tail.drafts_at),
-                stride: 0,
-                len: k,
-                selector: selector(),
-                variants: kept_counts,
-                to: SelectInto::Input(Into::InputIds),
-                at: (first + 1) * 4,
-            },
-            table(
-                slots.clone(),
-                rows,
-                rows,
-                SelectInto::Input(Into::SlotMapping),
-                first * 4,
-            ),
-            table(useds.clone(), 1, 1, SelectInto::Input(Into::SeqUsedK), 0),
-        ];
-        for (n, slots) in sliding_slots.into_iter().enumerate() {
+        out.device(
+            tail.argmax.out.gpuAddress() + (tail.first * 4) as u64,
+            pick(1, 1, input(Into::InputIds), first * 4),
+        );
+        let drafts = tail.chain.0.gpuAddress() + tail.drafts_at as u64;
+        out.device(drafts, pick(0, k, input(Into::InputIds), (first + 1) * 4));
+        out.table(
+            kept_counts * rows,
+            kept_variants(k, rows, &slots),
+            pick(rows, rows, input(Into::SlotMapping), first * 4),
+        );
+        out.table(
+            kept_counts,
+            kept_variants(k, 1, &useds),
+            pick(1, 1, input(Into::SeqUsedK), 0),
+        );
+        // Each sliding KV group's slots (gemma4 SWA), in its own blocks at the sliding block size.
+        for (n, group) in sliding.iter().enumerate() {
             let n = u8::try_from(n).map_err(|_| fail("more sliding KV groups than fit a u8"))?;
-            let into = SelectInto::Input(Into::SlidingSlotMapping(n));
-            out.push(table(slots, rows, rows, into, first * 4));
+            let slots = |d: u32, w: &mut [u32]| {
+                for (w, &p) in w.iter_mut().zip(positions) {
+                    *w = slot_in(&group[0], sliding_block_size, p - d);
+                }
+            };
+            out.table(
+                kept_counts * rows,
+                kept_variants(k, rows, &slots),
+                pick(rows, rows, input(Into::SlidingSlotMapping(n)), first * 4),
+            );
         }
         let (stride, len) = behind.rope(behind.target_rope);
-        out.push(match behind.target_rope {
-            0 => table(
-                shifted.clone(),
-                stride,
-                len,
-                SelectInto::Input(Into::Positions),
-                first * 4,
+        match behind.target_rope {
+            0 => out.table(
+                kept_counts * rows,
+                kept_variants(k, rows, &shifted(0)),
+                pick(stride, len, input(Into::Positions), first * 4),
             ),
-            _ => table(
-                words(model.metal_rope_rows(&window)),
-                stride,
-                len,
-                SelectInto::Input(Into::RopeRows),
-                first * stride * 4,
+            row => out.table(
+                behind.window() * row,
+                rope_window(model, window_from(0), row),
+                pick(stride, len, input(Into::RopeRows), first * stride * 4),
             ),
-        });
+        }
         if let Some(records) = self.gdn_records.pending() {
             // The step starts from the checkpoint after row `a` of the step before it.
             let code = records.codes()[0] & !0xff;
-            let starts = variants(&|d| vec![code | (2 + k as u32 - d)]);
-            out.push(table(starts, 1, 1, SelectInto::Input(Into::GdnSteps), 0));
+            let starts = |d: u32, w: &mut [u32]| w[0] = code | (2 + k as u32 - d);
+            out.table(
+                kept_counts,
+                kept_variants(k, 1, &starts),
+                pick(1, 1, input(Into::GdnSteps), 0),
+            );
         }
         let Some((layout, buffer, chain)) = chain else {
-            return Ok(out);
+            return Ok(());
         };
         let head = (self.draft_model()).ok_or_else(|| fail("no head"))?;
-        let to = || SelectInto::Buffer((*buffer.0).clone());
+        let to = SelectInto::Buffer(buffer.0.gpuAddress());
         let at = |section: usize| layout.at[section];
-        out.push(Selection {
-            source: SelectFrom::Device((*tail.chain.0).clone(), tail.drafts_at),
-            stride: 0,
-            len: k,
-            selector: selector(),
-            variants: kept_counts,
-            to: to(),
-            at: at(ChainLayout::DRAFTED) + first * 4,
-        });
+        out.device(drafts, pick(0, k, to, at(ChainLayout::DRAFTED) + first * 4));
         // A head reading its target's KV writes none, its query one past the row it reads.
         let target_kv = self.head_reads_target_kv();
-        let (slots, shifted) = match target_kv {
-            true => (
-                vec![u32::MAX; slots.len()],
-                shifted.iter().map(|p| p + 1).collect(),
-            ),
-            false => (slots, shifted),
+        let lift = u32::from(target_kv);
+        let head_slots = |d: u32, w: &mut [u32]| match target_kv {
+            true => w.fill(u32::MAX),
+            false => slots(d, w),
         };
-        let head_window: Vec<u32> = window.iter().map(|p| p + u32::from(target_kv)).collect();
-        out.push(table(slots, rows, rows, to(), at(ChainLayout::ONE_SLOTS)));
-        out.push(table(useds, 1, 1, to(), at(ChainLayout::ONE_USED)));
+        out.table(
+            kept_counts * rows,
+            kept_variants(k, rows, &head_slots),
+            pick(rows, rows, to, at(ChainLayout::ONE_SLOTS)),
+        );
+        out.table(
+            kept_counts,
+            kept_variants(k, 1, &useds),
+            pick(1, 1, to, at(ChainLayout::ONE_USED)),
+        );
         let (stride, len) = behind.rope(behind.head_rope);
-        out.push(match behind.head_rope {
-            0 => table(shifted, stride, len, to(), at(ChainLayout::ONE_POSITIONS)),
-            _ => table(
-                words(head.metal_rope_rows(&head_window)),
-                stride,
-                len,
-                to(),
-                at(ChainLayout::ONE_ROPE),
+        match behind.head_rope {
+            0 => out.table(
+                kept_counts * rows,
+                kept_variants(k, rows, &shifted(lift)),
+                pick(stride, len, to, at(ChainLayout::ONE_POSITIONS)),
             ),
-        });
+            row => out.table(
+                behind.window() * row,
+                rope_window(head, window_from(lift), row),
+                pick(stride, len, to, at(ChainLayout::ONE_ROPE)),
+            ),
+        }
         let next_slot = |p: u32| if target_kv { u32::MAX } else { slot(p) };
-        // The chain's next-pass tables: each pass's `[position, slot, used]` per kept count of this
-        // step, the step `k - a` positions earlier (the last pass's zeros stay).
-        let next = |d: u32| -> Vec<Vec<u32>> {
-            (chain.next.iter())
-                .map(|pass| {
-                    (pass.as_chunks::<3>().0.iter())
-                        .flat_map(|&e| match e {
-                            [0, 0, 0] => [0; 3],
-                            [p, _, u] => [p - d, next_slot(p - d), u - d],
-                        })
-                        .collect()
-                })
-                .collect()
+        // The chain's next-pass entries per kept count of this step, the step `k - a` positions
+        // earlier: each pass's `[position, slot, used]` (the last pass's zeros stay).
+        let entry = |d: u32, e: [u32; 3]| match e {
+            [0, 0, 0] => [0; 3],
+            [p, _, u] => [p - d, next_slot(p - d), u - d],
+        };
+        let entries =
+            || (chain.next.iter()).flat_map(|pass| pass.as_chunks::<3>().0.iter().copied());
+        let next = |d: u32, w: &mut [u32]| {
+            for (w, e) in w.as_chunks_mut::<3>().0.iter_mut().zip(entries()) {
+                *w = entry(d, e);
+            }
         };
         let len = behind.next_words();
-        out.push(table(
-            variants(&|d| next(d).concat()),
-            len,
-            len,
-            to(),
-            at(ChainLayout::NEXT),
-        ));
+        out.table(
+            kept_counts * len,
+            kept_variants(k, len, &next),
+            pick(len, len, to, at(ChainLayout::NEXT)),
+        );
         if behind.head_rope > 0 {
-            let rope_rows = |d: u32| -> Vec<u32> {
-                (next(d).iter())
-                    .flat_map(|pass| {
-                        let positions: Vec<u32> =
-                            pass.as_chunks::<3>().0.iter().map(|e| e[0]).collect();
-                        words(head.metal_rope_rows(&positions))
-                    })
-                    .collect()
+            let row = behind.head_rope;
+            let rope = |d: u32, w: &mut [u32]| {
+                for (w, e) in w.chunks_exact_mut(row).zip(entries()) {
+                    rope_row(head, entry(d, e)[0], words_as_bytes_mut(w));
+                }
             };
             let len = behind.next_rope_words();
-            out.push(table(
-                variants(&rope_rows),
-                len,
-                len,
-                to(),
-                at(ChainLayout::ROPE),
-            ));
+            out.table(
+                kept_counts * len,
+                kept_variants(k, len, &rope),
+                pick(len, len, to, at(ChainLayout::ROPE)),
+            );
         }
-        Ok(out)
+        Ok(())
     }
 
     /// A step behind a speculative one in flight: each sampled row's uniform, picked on the device
-    /// by how many of its `k` drafts that step keeps (`a`). An unseeded row's seed follows its
-    /// position — the request's tokens before it — which counts that step's as if it kept every
-    /// draft, `k - a` more than it does. (A seeded request's draws are its own stream's, in step
-    /// order: nothing to pick.)
+    /// by how many of its `k` drafts that step keeps (`a`), into `out`. An unseeded row's seed
+    /// follows its position — the request's tokens before it — which counts that step's as if it
+    /// kept every draft, `k - a` more than it does. (A seeded request's draws are its own stream's,
+    /// in step order: nothing to pick.)
     fn behind_uniforms(
         &self,
         jobs: &[(usize, u32)],
         req_ids: &[RequestId],
-    ) -> ExecutorResult<Vec<scratchy_target_metal::select_rows::Selection>> {
-        use scratchy_target_metal::select_rows::{SelectFrom, SelectInto, Selection};
+        out: &mut scratchy_target_metal::select_rows::Selections,
+    ) -> ExecutorResult<()> {
+        use ::objc2_metal::MTLBuffer as _;
+        use scratchy_target_metal::select_rows::{Pick, SelectInto};
         let fail = |what: &str| {
             ExecutorError::WorkerExecution(format!(
                 "a sampled step behind a speculative one: {what}"
@@ -2808,7 +2826,7 @@ impl MetalWorker {
         };
         let tail = (self.spec_tail.as_ref()).ok_or_else(|| fail("no step before it"))?;
         let arena = (self.sampler_arena.as_ref()).ok_or_else(|| fail("no sampler"))?;
-        let mut out = Vec::new();
+        let selector = tail.chain.0.gpuAddress() + tail.accepted_at as u64;
         for (n, &(i, _)) in jobs.iter().enumerate() {
             let req_id = req_ids[i];
             if self.seeded_rngs.contains_key(&req_id) {
@@ -2818,26 +2836,26 @@ impl MetalWorker {
             let k = (self.input_batch.num_in_flight(req_id).checked_sub(1))
                 .ok_or_else(|| fail("nothing of it in flight"))?;
             let laid = self.input_batch.num_generated(req_id) + ahead;
-            let table: Vec<u32> = (0..=k)
-                .map(|a| {
+            let (buffer, at) = arena.uniform_slot(n);
+            let uniforms = |words: &mut [u32]| {
+                for (a, w) in words.iter_mut().enumerate() {
                     let position = (laid - (k - a)) as u32;
                     let seed = scratchy_core_common::fnv_seed(req_id, position);
-                    scratchy_core_common::seed_to_uniform(seed).to_bits()
-                })
-                .collect();
-            let (buffer, at) = arena.uniform_slot(n);
-            out.push(Selection {
-                source: SelectFrom::Table(table),
+                    *w = scratchy_core_common::seed_to_uniform(seed).to_bits();
+                }
+            };
+            let pick = Pick {
                 stride: 1,
                 len: 1,
-                selector: ((*tail.chain.0).clone(), tail.accepted_at),
+                selector,
                 // One uniform per kept count `0..=k`.
                 variants: k + 1,
-                to: SelectInto::Buffer(buffer),
+                to: SelectInto::Buffer(buffer.gpuAddress()),
                 at,
-            });
+            };
+            out.table(k + 1, uniforms, pick);
         }
-        Ok(out)
+        Ok(())
     }
 
     /// A speculative step the engine pipelined, committed without waiting: its one request's rows
@@ -4054,7 +4072,7 @@ impl MetalWorker {
 
         // The per-step GDN slot ids / fresh flags, read on the host as the step's other inputs.
         let gdn_inputs = gdn_pending;
-        let (mut deferral, device_inputs) = match deferral {
+        let (deferral, device_inputs) = match deferral {
             Some((deferral, inputs)) => (Some(deferral), inputs),
             None => (None, Vec::new()),
         };
@@ -4174,15 +4192,6 @@ impl MetalWorker {
             ),
             Forward::Draft => (None, None),
         };
-        // A block drafter's cycle buffer, for the step's lanes.
-        if let (Some(Then::Block(step)), Some(d)) = (then, self.dflash2.as_mut()) {
-            let rows = d.drafter.budget.drafts as u64 + 1;
-            let lanes = step.verify.len().max(1) as u64;
-            let bytes = scratchy_target_metal::dflash2::CycleLayout::of(lanes, rows).total;
-            if reserve_pinned(&mut d.cycle_buffer, &mtl_device, &residency, bytes as usize) {
-                residency.commit();
-            }
-        }
         let head = match (then, head) {
             (Some(Then::Block(step)), Some((model, device))) => {
                 Some(HeadEncoder::Block(BlockPassesEncoder {
@@ -4222,6 +4231,7 @@ impl MetalWorker {
                 };
                 Some(HeadEncoder::Mtp(Box::new(HeadPassesEncoder {
                     sampled: &mut self.head_sampled,
+                    inputs: &mut self.head_inputs,
                     passes,
                     model,
                     kv_cache: kv_cache
@@ -4436,7 +4446,7 @@ impl MetalWorker {
                 host.unwrap_or(f64::NAN),
             );
         }
-        if let Some(deferral) = deferral.as_mut() {
+        if let Some(mut deferral) = deferral {
             let in_flight = deferral.take_in_flight().ok_or_else(|| {
                 BackendError::Backend("a deferred forward returned uncommitted".into())
             })?;
@@ -4448,6 +4458,8 @@ impl MetalWorker {
                 }
                 _ => None,
             };
+            // Its room is the next deferred step's.
+            self.deferral_room = Some((deferral.recycle(), device_inputs));
             return Ok(Forwarded::default());
         }
 
@@ -4550,6 +4562,16 @@ fn retained(
         )
     }
     .expect("retain a live buffer")
+}
+
+/// What a [`BehindLayout`] takes of its worker's models, the same every step: a position's rope
+/// row in words, the target's and its head's (0: its forward reads positions), and the target's
+/// sliding KV groups (gemma4 SWA).
+#[derive(Clone, Copy, Debug, Default)]
+struct BehindShape {
+    target_rope: usize,
+    head_rope: usize,
+    sliding: usize,
 }
 
 /// What a step behind a speculative one in flight stages, table by table — the lengths
@@ -4752,7 +4774,7 @@ impl ChainLayout {
         &self,
         chain: &::scratchy_serving_engine::spec_decode::Chain,
         buffer: &scratchy_target_metal::mtl4_dispatch::Buffer,
-        rope_rows: impl Fn(&[u32]) -> Option<Vec<u8>>,
+        head: &dyn scratchy_target_metal::MetalWeights,
     ) {
         let put_bytes = |at: usize, bytes: &[u8]| {
             // SAFETY: the buffer holds `self.bytes`, every section sized for what it holds; no
@@ -4775,9 +4797,19 @@ impl ChainLayout {
         if self.rope_bytes > 0 {
             let table = self.n * (self.k + 1) * self.rope_bytes;
             for (d, next) in chain.next.iter().enumerate() {
-                let positions: Vec<u32> = next.chunks(3).map(|c| c[0]).collect();
-                let rows = rope_rows(&positions).expect("an MRoPE head's rope rows");
-                put_bytes(self.at[Self::ROPE] + d * table, &rows);
+                let at = self.at[Self::ROPE] + d * table;
+                for (j, entry) in next.chunks(3).enumerate() {
+                    // SAFETY: as `put_bytes`'s: the rope section holds `table` bytes a pass, a row
+                    // of `rope_bytes` an entry.
+                    let row = unsafe {
+                        let dst = buffer.contents().as_ptr().cast::<u8>();
+                        std::slice::from_raw_parts_mut(
+                            dst.add(at + j * self.rope_bytes),
+                            self.rope_bytes,
+                        )
+                    };
+                    rope_row(head, entry[0], row);
+                }
             }
         }
         let batches = std::iter::once(self.window.len() as u32)
@@ -4803,7 +4835,7 @@ impl ChainLayout {
         len: usize,
         into: scratchy_target_metal::interpreter::metal::DeviceInputInto,
     ) -> DeviceInput {
-        DeviceInput::head(buffer.clone(), self.at[section], len, into)
+        DeviceInput::head(buffer, self.at[section], len, into)
     }
 }
 
@@ -5093,6 +5125,8 @@ impl OntoLeft {
 struct HeadPassesEncoder<'a> {
     /// The rows each pass samples where its request names none: the worker's, lent for the step.
     sampled: &'a mut ::scratchy_serving_engine::spec_decode::SampledRows,
+    /// A pass 1's device inputs, refilled a pass at a time: the worker's, lent for the step.
+    inputs: &'a mut Vec<DeviceInput>,
     passes: &'a ::scratchy_serving_engine::spec_decode::HeadPasses,
     model: &'a scratchy_target_metal::OntoModel,
     kv_cache: &'a KvCachePool,
@@ -5263,18 +5297,16 @@ impl<'a> HeadPassesEncoder<'a> {
             slot,
         } = left;
         let row_bytes = self.layout.hidden_bytes;
+        let device_inputs = &mut *self.inputs;
+        device_inputs.clear();
         // The target's token at a sampled row: `tokens` holds one a sampled row, in order.
-        let token_inputs = (pass.token_rows.iter()).map(|&(row, sampled)| {
-            DeviceInput::token(
-                tokens.clone(),
-                sampled as usize * size_of::<u32>(),
-                row as usize,
-            )
-        });
-        let hidden_inputs = (pass.hidden_rows.iter()).map(|&(row, step_row, rows)| {
+        device_inputs.extend((pass.token_rows.iter()).map(|&(row, sampled)| {
+            DeviceInput::token(tokens, sampled as usize * size_of::<u32>(), row as usize)
+        }));
+        device_inputs.extend((pass.hidden_rows.iter()).map(|&(row, step_row, rows)| {
             let (row, step_row, rows) = (row as usize, step_row as usize, rows as usize);
-            DeviceInput::hidden_rows(hidden.clone(), step_row, row, rows, row_bytes)
-        });
+            DeviceInput::hidden_rows(hidden, step_row, row, rows, row_bytes)
+        }));
         let behind = self.behind && reads == Reads::Outputs;
         let picked = (self.buffer.as_ref()).filter(|_| behind).map(|b| {
             let (l, rows, seqs) = (&self.layout, pass.positions.len(), pass.seqused_k.len());
@@ -5288,16 +5320,14 @@ impl<'a> HeadPassesEncoder<'a> {
                 l.input(&b.0, ChainLayout::ONE_USED, seqs * 4, Into::SeqUsedK),
             ]
         });
-        let device_inputs: Vec<DeviceInput> = (token_inputs.chain(hidden_inputs))
-            .chain(picked.into_iter().flatten())
-            .collect();
+        device_inputs.extend(picked.into_iter().flatten());
         let mut req = pass.request();
         let (tables, slots) = self.sliding.rows(&pass.steps, req.num_tokens);
         let (table_refs, slot_refs) = (refs(&tables), refs(&slots));
         req.sliding_block_tables = &table_refs;
         req.sliding_slot_mappings = &slot_refs;
         let rows = (req.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
-        let ctx = head_ctx(self.kv_cache, &req, &device_inputs, reads, rows);
+        let ctx = head_ctx(self.kv_cache, &req, device_inputs, reads, rows);
         let n = req.num_tokens;
         if let Some(onto) = self.onto.as_mut() {
             // SAFETY: as the first's.
@@ -5493,9 +5523,10 @@ struct Dflash2 {
     cycles: Vec<Cycle>,
     /// A captured row's bytes: the target's hidden state at each layer the drafter reads.
     captured_row_bytes: usize,
-    /// The cycle's buffer ([`CycleLayout`](scratchy_target_metal::dflash2::CycleLayout)), grown to
-    /// the widest step.
-    cycle_buffer: Option<scratchy_target_metal::residency::Pinned>,
+    /// Every cycle's buffer, laid out by `cycle_layout` at the worker's most lanes when the drafter
+    /// loads: its sections at one address for every step.
+    cycle_buffer: scratchy_target_metal::residency::Pinned,
+    cycle_layout: scratchy_target_metal::dflash2::CycleLayout,
     /// What a cycle costs by the rows it verifies, which its verify budget prices rows by.
     cost: scratchy_target_metal::dflash2::VerifyLine,
     /// A ring slot's context window.
@@ -5581,14 +5612,11 @@ impl<'a> BlockPassesEncoder<'a> {
     }
 
     fn layout(&self) -> scratchy_target_metal::dflash2::CycleLayout {
-        let lanes = self.step.verify.len().max(1) as u64;
-        scratchy_target_metal::dflash2::CycleLayout::of(lanes, self.rows() as u64)
+        self.dflash2.cycle_layout
     }
 
-    fn buffer(&self) -> Result<scratchy_target_metal::mtl4_dispatch::Buffer, String> {
-        let pinned = (self.dflash2.cycle_buffer.as_ref())
-            .ok_or("a DFlash2 step without its cycle buffer")?;
-        Ok((**pinned).clone())
+    fn buffer(&self) -> &scratchy_target_metal::mtl4_dispatch::Buffer {
+        &self.dflash2.cycle_buffer
     }
 
     /// Encode the passes onto `enc` after the target's forward, which picked its tokens into
@@ -5604,7 +5632,7 @@ impl<'a> BlockPassesEncoder<'a> {
         let step = self.step;
         let captured = (outputs.captured).ok_or("a DFlash2 drafter's target captured no rows")?;
         let captured = retained(captured);
-        let buffer = self.buffer()?;
+        let buffer = self.buffer().clone();
         let block = step.passes.block.as_ref();
         let lanes = step.verify.len();
         let rows = self.rows();
@@ -5711,13 +5739,13 @@ impl<'a> BlockPassesEncoder<'a> {
                 inputs.clear();
                 inputs.extend((commit.hidden_rows.iter()).map(|&(row, step_row, n)| {
                     let (row, step_row, n) = (row as usize, step_row as usize, n as usize);
-                    DeviceInput::hidden_rows(captured.clone(), step_row, row, n, row_bytes)
+                    DeviceInput::hidden_rows(&captured, step_row, row, n, row_bytes)
                 }));
                 if commit.cycle {
                     let retained_bytes = lanes * size_of::<u32>();
                     let at = layout.retained as usize;
                     inputs.push(DeviceInput::head(
-                        buffer.clone(),
+                        &buffer,
                         at,
                         retained_bytes,
                         Into::DraftRetained,
@@ -5776,13 +5804,8 @@ impl<'a> BlockPassesEncoder<'a> {
             let bytes = lanes * rows * size_of::<u32>();
             let at = |section: u64| section as usize;
             let inputs = [
-                DeviceInput::head(buffer.clone(), at(layout.block_ids), bytes, Into::InputIds),
-                DeviceInput::head(
-                    buffer.clone(),
-                    at(layout.block_positions),
-                    bytes,
-                    Into::Positions,
-                ),
+                DeviceInput::head(&buffer, at(layout.block_ids), bytes, Into::InputIds),
+                DeviceInput::head(&buffer, at(layout.block_positions), bytes, Into::Positions),
             ];
             let req = block.request();
             let draft = DraftInputs {
@@ -5849,7 +5872,7 @@ impl<'a> BlockPassesEncoder<'a> {
     /// Each lane's retained rows and accepted drafts, into `out`, once the command buffer is done.
     fn verified_into(&self, out: &mut Vec<(u32, u32)>) {
         use ::objc2_metal::MTLBuffer as _;
-        let (Some(_), Ok(buffer)) = (self.step.passes.block.as_ref(), self.buffer()) else {
+        let (Some(_), buffer) = (self.step.passes.block.as_ref(), self.buffer()) else {
             return;
         };
         let layout = self.layout();
@@ -5909,6 +5932,50 @@ impl<'a> BlockPassesEncoder<'a> {
         out.verify_rows
             .extend_from_slice(read(selection.verify_rows, block.lanes.len()));
     }
+}
+
+/// Write `model`'s rotary cos/sin row at `position` — an MRoPE model's, which reads it in place of
+/// its position — over `out`, the row's bytes.
+fn rope_row(model: &dyn scratchy_target_metal::MetalWeights, position: u32, out: &mut [u8]) {
+    let rows = model.metal_rope_rows(std::slice::from_ref(&position));
+    rows.expect("an MRoPE model's rope rows").fill(out);
+}
+
+/// A step behind a speculative one's table, per kept count `a` (`0..=k`), in order: a variant of
+/// `row` words, what `f` writes of the rows `d = k - a` positions earlier.
+fn kept_variants(
+    k: usize,
+    row: usize,
+    f: &dyn Fn(u32, &mut [u32]),
+) -> impl FnOnce(&mut [u32]) + '_ {
+    move |words: &mut [u32]| {
+        if row == 0 {
+            return;
+        }
+        for (a, variant) in words.chunks_exact_mut(row).enumerate() {
+            f((k - a) as u32, variant);
+        }
+    }
+}
+
+/// Rope rows of `row` words, one a position from `from` on, filling the table.
+fn rope_window(
+    model: &dyn scratchy_target_metal::MetalWeights,
+    from: u32,
+    row: usize,
+) -> impl FnOnce(&mut [u32]) + '_ {
+    move |words: &mut [u32]| {
+        for (j, w) in words.chunks_exact_mut(row).enumerate() {
+            rope_row(model, from + j as u32, words_as_bytes_mut(w));
+        }
+    }
+}
+
+/// `words`' bytes, written in place.
+fn words_as_bytes_mut(words: &mut [u32]) -> &mut [u8] {
+    // SAFETY: `u32` has no padding and every byte pattern is one; the slice covers exactly the
+    // words' bytes, borrowed mutably for as long.
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), size_of_val(words)) }
 }
 
 /// `values`' bytes.
@@ -6997,8 +7064,9 @@ impl Worker for MetalWorker {
         if let Some(draft) = draft {
             self.load_draft_model_metal(draft)?;
         }
-        // The most one deferred step stages, which the target's pool sizes its ring slot regions
-        // by when it is built.
+        // What its models fix of a step behind a speculative one, then the most one deferred step
+        // stages, which the target's pool sizes its ring slot regions by when it is built.
+        self.behind_shape = self.read_behind_shape();
         let deferred = self.deferred_staging();
         if let Some(dev) = self.gpu_device.as_mut() {
             dev.deferred_staging = deferred;
@@ -8050,10 +8118,12 @@ impl Worker for MetalWorker {
             // that samples it, the newest one in flight; a step behind a speculative one picks its
             // own by that step's outcome ([`Self::behind_selections`]).
             let behind = scheduler_output.spec_pipeline.behind;
-            self.deferral = deferrable.then(|| {
-                let inputs = (prepared.pending.iter())
-                    .filter(|_| !behind)
-                    .map(|input| {
+            // Refilled in the room the deferred steps before it left ([`Self::deferral_room`]).
+            self.deferral = match deferrable {
+                true => {
+                    let (deferral, mut inputs) = self.deferral_room.take().unwrap_or_default();
+                    inputs.clear();
+                    inputs.extend((prepared.pending.iter()).filter(|_| !behind).map(|input| {
                         let step = self
                             .in_flight
                             .back()
@@ -8063,12 +8133,16 @@ impl Worker for MetalWorker {
                             .iter()
                             .find(|(req_id, _)| *req_id == input.req_id)
                             .expect("an in-flight token is its request's row in the newest step");
-                        let src = (*step.argmax.out).clone();
-                        DeviceInput::token(src, row * size_of::<u32>(), input.flat_index)
-                    })
-                    .collect();
-                (Deferral::default(), inputs)
-            });
+                        DeviceInput::token(
+                            &step.argmax.out,
+                            row * size_of::<u32>(),
+                            input.flat_index,
+                        )
+                    }));
+                    Some((deferral, inputs))
+                }
+                false => None,
+            };
             assert!(
                 deferrable || prepared.pending.is_empty(),
                 "a step the host waits for has every token on the host"
@@ -8839,7 +8913,11 @@ impl Worker for MetalWorker {
                 None => None,
             };
             if behind {
-                let selections = self.behind_selections(
+                // Built into the step's deferral, which lends its room for the call.
+                let mut deferral = (self.deferral.take()).ok_or_else(|| {
+                    ExecutorError::WorkerExecution("a step behind another is not deferred".into())
+                })?;
+                let built = self.behind_selections(
                     &positions_u32,
                     seqused_k_u32,
                     StepBlocks {
@@ -8850,11 +8928,10 @@ impl Worker for MetalWorker {
                     },
                     head_passes.as_ref(),
                     req_ids_in_order,
-                )?;
-                let (deferral, _) = (self.deferral.as_mut()).ok_or_else(|| {
-                    ExecutorError::WorkerExecution("a step behind another is not deferred".into())
-                })?;
-                deferral.selections = selections;
+                    &mut deferral.0.selections,
+                );
+                self.deferral = Some(deferral);
+                built?;
             }
             // What the step's passes after its target leave, refilled by its forward.
             head_outcome.clear();
@@ -8940,13 +9017,18 @@ impl Worker for MetalWorker {
                     }
                 }
                 if behind && self.pending_sampler.is_some() {
-                    let uniforms = self.behind_uniforms(&fused_sample_jobs, req_ids_in_order)?;
-                    let (deferral, _) = (self.deferral.as_mut()).ok_or_else(|| {
+                    let mut deferral = (self.deferral.take()).ok_or_else(|| {
                         ExecutorError::WorkerExecution(
                             "a step behind another is not deferred".into(),
                         )
                     })?;
-                    deferral.selections.extend(uniforms);
+                    let built = self.behind_uniforms(
+                        &fused_sample_jobs,
+                        req_ids_in_order,
+                        &mut deferral.0.selections,
+                    );
+                    self.deferral = Some(deferral);
+                    built?;
                 }
             }
             // The rows whose tokens this step scores for logprobs: a request's sampled row, or each of

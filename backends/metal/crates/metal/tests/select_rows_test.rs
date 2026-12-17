@@ -16,7 +16,7 @@ use scratchy_target_metal::mtl4_dispatch::{
 };
 use scratchy_target_metal::off_tape::{Key, OffTapePipeline};
 use scratchy_target_metal::select_rows::{
-    SelectFrom, SelectInto, SelectOp, Selection, encode_select_rows,
+    Pick, SelectFrom, SelectInto, SelectOp, Selections, encode_select_rows,
 };
 use scratchy_target_metal::specialized_pipeline_cache::{PipelineKey, SpecializedPipelineCache};
 
@@ -40,41 +40,44 @@ fn select_rows_copies_the_variant_each_selector_names() {
     let tokens = shared_slice(&device, &[300u32, 301, 302, 303]);
     let drafts = shared_slice(&device, &[400u32, 401]);
     let dsts: Vec<_> = (0..5).map(|_| shared_zeroed(&device, 64)).collect();
-    let selection = |source, stride, len, selector, variants, to: usize, at| Selection {
-        source,
+    let pick = |stride, len, selector: u64, variants, to: usize, at| Pick {
         stride,
         len,
-        selector: (selectors.clone(), selector),
+        selector: selectors.gpuAddress() + selector,
         variants,
-        to: SelectInto::Buffer(dsts[to].clone()),
+        to: SelectInto::Buffer(dsts[to].gpuAddress()),
         at,
     };
-    let selections = [
-        // Three variants of four words.
-        selection(SelectFrom::Table((100..112).collect()), 4, 4, 0, 3, 0, 0),
-        // A window over five two-word rows, three rows a copy, 8 bytes into its destination.
-        selection(SelectFrom::Table((200..210).collect()), 2, 6, 4, 3, 1, 8),
-        // The token at the row sequence 0 kept up to, from row 1 on.
-        selection(SelectFrom::Device(tokens.clone(), 4), 1, 1, 0, 3, 2, 0),
-        // The drafts whole: stride 0.
-        selection(SelectFrom::Device(drafts.clone(), 0), 0, 2, 4, 1, 3, 4),
-        // Sequence 0's selector (2) past two variants of two words: the last, variant 1.
-        selection(SelectFrom::Table((500..504).collect()), 2, 2, 0, 2, 4, 0),
-    ];
-    // The staged region: the ops, then each table.
-    let ops_bytes = selections.len() * size_of::<SelectOp>();
+    let table = |words: std::ops::Range<u32>| {
+        move |out: &mut [u32]| (out.iter_mut().zip(words)).for_each(|(o, w)| *o = w)
+    };
+    let mut selections = Selections::default();
+    // Three variants of four words.
+    selections.table(12, table(100..112), pick(4, 4, 0, 3, 0, 0));
+    // A window over five two-word rows, three rows a copy, 8 bytes into its destination.
+    selections.table(10, table(200..210), pick(2, 6, 4, 3, 1, 8));
+    // The token at the row sequence 0 kept up to, from row 1 on.
+    selections.device(tokens.gpuAddress() + 4, pick(1, 1, 0, 3, 2, 0));
+    // The drafts whole: stride 0.
+    selections.device(drafts.gpuAddress(), pick(0, 2, 4, 1, 3, 4));
+    // Sequence 0's selector (2) past two variants of two words: the last, variant 1.
+    selections.table(4, table(500..504), pick(2, 2, 0, 2, 4, 0));
+    // The staged region: the ops, then the tables, one run.
+    let ops_bytes = selections.iter().count() * size_of::<SelectOp>();
     let mut region = vec![0u8; ops_bytes];
-    let mut ops = Vec::new();
-    for s in &selections {
-        let SelectInto::Buffer(to) = &s.to else {
-            unreachable!("the test's selections land in buffers");
-        };
-        let src_at = region.len();
-        if let SelectFrom::Table(table) = &s.source {
-            region.extend(table.iter().flat_map(|w| w.to_le_bytes()));
-        }
-        ops.push(SelectOp::new(src_at, s, to.gpuAddress() + s.at as u64));
-    }
+    region.extend(selections.words().iter().flat_map(|w| w.to_le_bytes()));
+    let ops: Vec<SelectOp> = (selections.iter())
+        .map(|s| {
+            let SelectInto::Buffer(to) = s.pick.to else {
+                unreachable!("the test's selections land in buffers");
+            };
+            let src_at = match &s.source {
+                SelectFrom::Table(words) => ops_bytes + 4 * words.start,
+                SelectFrom::Device(_) => 0,
+            };
+            SelectOp::new(src_at, s, to + s.pick.at as u64)
+        })
+        .collect();
     for (i, op) in ops.iter().enumerate() {
         let at = i * size_of::<SelectOp>();
         region[at..at + size_of::<SelectOp>()].copy_from_slice(&op.bytes());
@@ -137,16 +140,18 @@ fn one_table_rebound_between_dispatches_feeds_each_its_own() {
     // Each region: its op, then its table.
     let regions: Vec<_> = (dsts.iter().zip(0u32..))
         .map(|(dst, i)| {
-            let selection = Selection {
-                source: SelectFrom::Table(words(i).to_vec()),
+            let mut selections = Selections::default();
+            let pick = Pick {
                 stride: 0,
                 len: 2,
-                selector: (selector.clone(), 0),
+                selector: selector.gpuAddress(),
                 variants: 1,
-                to: SelectInto::Buffer(dst.clone()),
+                to: SelectInto::Buffer(dst.gpuAddress()),
                 at: 0,
             };
-            let op = SelectOp::new(size_of::<SelectOp>(), &selection, dst.gpuAddress());
+            selections.table(2, |out| out.copy_from_slice(&words(i)), pick);
+            let selection = selections.iter().next().expect("one selection");
+            let op = SelectOp::new(size_of::<SelectOp>(), selection, dst.gpuAddress());
             let mut region = op.bytes().to_vec();
             region.extend(words(i).iter().flat_map(|w| w.to_le_bytes()));
             shared_slice(&device, &region)

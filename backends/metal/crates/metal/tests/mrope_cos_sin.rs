@@ -28,11 +28,13 @@ fn table() -> &'static MropeTable {
 }
 
 fn build(positions: Positions<'_>) -> Vec<u8> {
-    RopeRows {
+    let rows = RopeRows {
         positions,
         table: table(),
-    }
-    .to_vec()
+    };
+    let mut out = vec![0u8; rows.len()];
+    rows.fill(&mut out);
+    out
 }
 
 /// The host builder the in-place rows replace (`build_mrope_cos_sin_override`), as it was: the

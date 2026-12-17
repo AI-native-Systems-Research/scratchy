@@ -17,6 +17,7 @@
 //! the worker's per-buffer capacity and copies the bytes through.
 
 use crate::interpreter::metal::__re::MTLCommandBufferStatus;
+use objc2_metal::MTLBuffer as _;
 
 use super::worker::WorkerError;
 use crate::tape::ids::MaxBlocksPerSeq;
@@ -452,12 +453,24 @@ pub struct Deferral {
     /// from: written on the device ([`crate::sampling::SamplerArena::defer_step`]).
     pub params: Option<crate::sampling::DeferredParams>,
     /// Inputs that depend on how many drafts the step before it kept, picked on the device after
-    /// the writes above ([`crate::select_rows`]).
-    pub selections: Vec<crate::select_rows::Selection>,
+    /// the writes above ([`crate::select_rows`]), beside its device inputs.
+    pub selections: crate::select_rows::Selections,
     in_flight: std::sync::OnceLock<InFlight>,
 }
 
 impl Deferral {
+    /// A deferral for the next step in this one's room: no sampler inputs, no selections, never
+    /// committed — the selections' room kept.
+    pub fn recycle(self) -> Self {
+        let mut selections = self.selections;
+        selections.clear();
+        Self {
+            params: None,
+            selections,
+            in_flight: std::sync::OnceLock::new(),
+        }
+    }
+
     /// Record the command buffer this forward was committed in.
     pub(super) fn committed(&self, in_flight: InFlight) {
         assert!(
@@ -474,58 +487,54 @@ impl Deferral {
 
 /// Bytes an earlier forward wrote on the device — in an earlier command buffer, or earlier in this
 /// one ([`super::pool::MetalWorkerPool::forward_onto`]) — for one of this forward's runtime inputs:
-/// `len` bytes `offset` into `src`, to `at` bytes into `into`, over what the host wrote there.
+/// `len` words at GPU address `src`, to `at` bytes into `into`, over what the host wrote there.
+/// The device copies it at the head of the forward ([`crate::select_rows`]), the one way it does.
+#[derive(Clone, Copy, Debug)]
 pub struct DeviceInput {
-    pub src: super::__re::Buffer,
-    pub offset: usize,
-    pub len: usize,
+    pub src: u64,
+    pub len: crate::select_rows::Words,
     pub into: DeviceInputInto,
     pub at: usize,
 }
 
 impl DeviceInput {
     /// `input_ids[flat_index]`: the `u32` token `offset` bytes into `src`.
-    pub fn token(src: super::__re::Buffer, offset: usize, flat_index: usize) -> Self {
-        let len = size_of::<u32>();
-        let (into, at) = (DeviceInputInto::InputIds, flat_index * len);
+    pub fn token(src: &super::__re::Buffer, offset: usize, flat_index: usize) -> Self {
+        let len = crate::select_rows::Words::new(1);
         Self {
-            src,
-            offset,
+            src: src.gpuAddress() + offset as u64,
             len,
-            into,
-            at,
+            into: DeviceInputInto::InputIds,
+            at: flat_index * len.bytes(),
         }
     }
 
     /// `len` bytes `offset` into `src`, to the head of `into`.
     pub fn head(
-        src: super::__re::Buffer,
+        src: &super::__re::Buffer,
         offset: usize,
         len: usize,
         into: DeviceInputInto,
     ) -> Self {
-        let at = 0;
         Self {
-            src,
-            offset,
-            len,
+            src: src.gpuAddress() + offset as u64,
+            len: crate::select_rows::Words::of_bytes(len),
             into,
-            at,
+            at: 0,
         }
     }
 
     /// `rows` rows of `target_hidden` from row `row`: `src`'s from row `src_row`, `row_bytes` each.
     pub fn hidden_rows(
-        src: super::__re::Buffer,
+        src: &super::__re::Buffer,
         src_row: usize,
         row: usize,
         rows: usize,
         row_bytes: usize,
     ) -> Self {
         Self {
-            src,
-            offset: src_row * row_bytes,
-            len: rows * row_bytes,
+            src: src.gpuAddress() + (src_row * row_bytes) as u64,
+            len: crate::select_rows::Words::of_bytes(rows * row_bytes),
             into: DeviceInputInto::TargetHidden,
             at: row * row_bytes,
         }
@@ -854,14 +863,6 @@ impl RopeRows<'_> {
                 write(row + half + i, angle.sin() as f32);
             }
         }
-    }
-
-    /// The rows, in a vector of their own: for a caller that hands them to a forward as another
-    /// forward's device input (an MTP head's), not a forward's own.
-    pub fn to_vec(&self) -> Vec<u8> {
-        let mut out = vec![0u8; self.len()];
-        self.fill(&mut out);
-        out
     }
 }
 

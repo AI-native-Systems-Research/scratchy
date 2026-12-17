@@ -35,9 +35,8 @@ use super::forward::{
 use super::lowered::PlayedTape;
 use super::pipelines::SpecializedPipelines;
 use super::runtime::{
-    DeviceWrite, DeviceWrites, DraftInputBuffers, Input, InputSet, Int8KvBuffers, LiveBlocks,
-    OntoSets, Padding, PerSet, Put, RingSets, RuntimeBindings, SetRole, Sink, Staging,
-    StagingBound,
+    DeviceWrites, DraftInputBuffers, Flushed, Input, InputSet, Int8KvBuffers, LiveBlocks, OntoSets,
+    Padding, PerSet, Put, RingSets, RuntimeBindings, SetRole, Sink, Staging, StagingBound,
 };
 use super::worker::{
     ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BindSources, GuestArena, HostArena, Hosting,
@@ -312,12 +311,12 @@ pub struct PooledWorker<W: CanonicalParams + BakedBuckets> {
     /// region taken. The worker goes back to its pool once its forwards are encoded ([`Onto`]).
     /// No room on a worker whose forwards commit their own ([`RuntimeBindings::onto_staging`]).
     staging: OntoRegions,
-    /// The copies of a staged forward's input writes, until they are written into its region
-    /// ([`Staged`]): one forward's at a time, so their room, taken at the worker's spawn for the
-    /// most a step's forwards stage in all ([`RuntimeBindings::onto_staging`]), is every forward's.
-    staged_ops: Vec<SelectOp>,
-    /// Its forwards' device writes ([`DeviceWrites`]), one forward's at a time: each forward clears
-    /// and refills them in place, so their room, once grown, is every later forward's.
+    /// The copies of a staged forward's input writes and device inputs, until they are written
+    /// into its region ([`Staged`]): one forward's at a time, so their room, taken at the worker's
+    /// spawn for the most a step's forwards stage in all ([`RuntimeBindings::onto_staging`]), is
+    /// every forward's.
+    staged_ops: StagedOps,
+    /// Its forwards' device writes ([`DeviceWrites`]), one forward's at a time, refilled for each.
     device: DeviceWrites,
 }
 
@@ -482,31 +481,78 @@ impl<'w, T> Written<'w, T> {
     }
 }
 
+/// The [`SelectOp`]s staged for a region until a flush writes them into it ([`Staged`]), and where
+/// the device writes among them land: one dispatch runs its ops at once, so a device input or a
+/// selection lands only on bytes no other of the same dispatch does ([`Self::claim`]).
+struct StagedOps {
+    ops: Vec<SelectOp>,
+    claims: Vec<(u64, u64)>,
+}
+
+impl StagedOps {
+    /// Room for `ops` ops, and as many claims.
+    fn with_capacity(ops: usize) -> Self {
+        Self {
+            ops: Vec::with_capacity(ops),
+            claims: Vec::with_capacity(ops),
+        }
+    }
+
+    /// The `bytes` at GPU address `dst` one device write of the next dispatch lands on: its ops run
+    /// at once, so no other device write of it may land on any of them.
+    fn claim(&mut self, dst: u64, bytes: usize) {
+        let end = dst + bytes as u64;
+        assert!(
+            (self.claims.iter()).all(|&(start, stop)| end <= start || stop <= dst),
+            "two device writes of one dispatch land on the same bytes"
+        );
+        self.claims.push((dst, end));
+    }
+
+    /// Copy `len` words at GPU address `src`, an earlier forward's output, to `dst`: an op a
+    /// [`CHUNK_WORDS`](crate::select_rows::CHUNK_WORDS) words, so a long run spreads over as many
+    /// threadgroups.
+    fn copy(&mut self, src: u64, dst: u64, len: crate::select_rows::Words) {
+        use crate::select_rows::CHUNK_WORDS;
+        self.claim(dst, len.bytes());
+        let mut done = 0;
+        while done < len.get() {
+            let words = CHUNK_WORDS.min(len.get() - done);
+            let at = (done * size_of::<u32>()) as u64;
+            self.ops.push(SelectOp::device(src + at, words, dst + at));
+            done += words;
+        }
+    }
+}
+
 /// A [`Sink`] into a [`Region`]: each write's bytes built in the region, and a [`SelectOp`] copying
-/// them (or broadcasting a padding word) to their buffer, until [`Self::flush`] writes the ops into
-/// the region for one `select_rows` dispatch.
+/// them (or broadcasting a padding word) to their buffer — or copying what an earlier forward wrote
+/// on the device ([`StagedOps::copy`]) — until [`Self::flush`] writes the ops into the region for
+/// one `select_rows` dispatch.
 struct Staged<'r> {
     region: &'r mut Region,
-    ops: &'r mut Vec<SelectOp>,
+    ops: &'r mut StagedOps,
 }
 
 impl Staged<'_> {
-    /// The copies staged since the last flush, written into the region: the device write that runs
+    /// The copies staged since the last flush, written into the region: the dispatch that runs
     /// them. `None` if there are none.
-    fn flush(&mut self) -> Option<DeviceWrite> {
-        let count = self.ops.len();
+    fn flush(&mut self) -> Option<Flushed> {
+        let StagedOps { ops, claims } = &mut *self.ops;
+        claims.clear();
+        let count = ops.len();
         if count == 0 {
             return None;
         }
         let (at, len) = self.region.staging.ops(count);
         let out = self.region.bytes(at, len);
         let out = out.as_chunks_mut::<{ size_of::<SelectOp>() }>().0;
-        for (out, op) in out.iter_mut().zip(self.ops.iter()) {
+        for (out, op) in out.iter_mut().zip(ops.iter()) {
             *out = op.bytes();
         }
-        self.ops.clear();
+        ops.clear();
         let region = self.region.address();
-        Some(DeviceWrite::Select {
+        Some(Flushed {
             region,
             ops: region + at as u64,
             count,
@@ -520,8 +566,7 @@ impl Put for Staged<'_> {
         let out = self.region.bytes(from, 4 * words);
         out[len..].fill(byte);
         fill(&mut out[..len]);
-        self.ops
-            .push(SelectOp::copy(from, words, to.gpuAddress() + at as u64));
+        (self.ops.ops).push(SelectOp::copy(from, words, to.gpuAddress() + at as u64));
     }
 }
 
@@ -537,7 +582,7 @@ impl Sink for Staged<'_> {
         let at = self.region.staging.pad();
         self.region.bytes(at, 4).fill(byte);
         let dst = to.gpuAddress() + start as u64;
-        self.ops.push(SelectOp::fill(at, (end - start) / 4, dst));
+        (self.ops.ops).push(SelectOp::fill(at, (end - start) / 4, dst));
     }
 }
 
@@ -742,7 +787,7 @@ struct CommitSlot {
     /// What the device copies at the head of its command buffer ([`Staged`]).
     region: Region,
     /// The copies staged into `region`, until they are written into it.
-    ops: Vec<SelectOp>,
+    ops: StagedOps,
     /// The shared-event value its last command buffer signals.
     signal: u64,
 }
@@ -762,7 +807,7 @@ impl CommitSlot {
             options: None,
             record,
             region: Region::new(device, deferred),
-            ops: Vec::with_capacity(deferred.ops()),
+            ops: StagedOps::with_capacity(deferred.ops()),
             signal: 0,
         }
     }
@@ -2022,11 +2067,13 @@ impl<W: CanonicalParams + BakedBuckets<Sets = OntoSets>> MetalWorkerPool<W> {
             region: staging.get_mut(onto.slot),
             ops: staged_ops,
         };
-        device.ops.clear();
+        device.clear();
         let set = SetIx::ONTO;
         write_inputs(worker, runtime, set, &mut staged, inputs, &self.diagnostics)?;
-        device.ops.extend(staged.flush());
-        device_copies(runtime, set, inputs, device);
+        device.staged = staged.flush();
+        // Then, over what the host wrote, what earlier forwards wrote on the device.
+        device_copies(runtime, set, inputs, &mut staged);
+        device.device = staged.flush();
         // After everything on the encoder so far: it wrote what the device inputs read, and may
         // read this worker's runtime inputs or run in its arena (a guest's).
         let all = MTLStages::Dispatch | MTLStages::Blit;
@@ -2109,7 +2156,7 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
             worker,
             runtime,
             staging: PerSet::new(|_| Region::new(&self.device, onto)),
-            staged_ops: Vec::with_capacity(onto.ops()),
+            staged_ops: StagedOps::with_capacity(onto.ops()),
             device: DeviceWrites::default(),
         })))
     }
@@ -2139,8 +2186,8 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
 }
 
 /// Encode what the device writes at the head of a forward ([`DeviceWrites`]) onto `enc`, in
-/// order — copies of what earlier forwards wrote on the device, and `select`'s dispatches over the
-/// region `table` binds ([`Staged`]) — then a barrier before the dispatches that read them.
+/// order — each `select_rows` dispatch over the region `table` binds ([`Staged`]), behind the
+/// writes before it — then a barrier before the dispatches that read them.
 fn encode_device_writes(
     enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     table: &mut crate::select_rows::SelectTable,
@@ -2148,45 +2195,19 @@ fn encode_device_writes(
     device: &DeviceWrites,
 ) {
     use objc2_metal::{MTL4VisibilityOptions, MTLStages};
-    let barrier = |after, before| {
-        enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-            after,
-            before,
-            MTL4VisibilityOptions::Device,
-        )
-    };
-    // The stage of the last write: each one after a dispatch overwrites what it wrote.
-    let mut last = None;
-    for op in &device.ops {
-        match op {
-            DeviceWrite::Copy {
-                src,
-                offset,
-                to,
-                at,
-                len,
-            } => {
-                if last == Some(MTLStages::Dispatch) {
-                    barrier(MTLStages::Dispatch, MTLStages::Blit);
-                }
-                // SAFETY: every range is inside its buffers, checked when it was recorded.
-                unsafe {
-                    enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                        src, *offset, to, *at, *len,
-                    );
-                }
-                last = Some(MTLStages::Blit);
-            }
-            DeviceWrite::Select { region, ops, count } => {
-                // Its barrier orders it after the writes before it.
-                crate::select_rows::encode_select_rows(select, table, enc, (*region, *ops), *count);
-                last = Some(MTLStages::Dispatch);
-            }
-        }
+    let mut wrote = false;
+    for f in device.dispatches() {
+        // Its barrier orders it after the writes before it.
+        crate::select_rows::encode_select_rows(select, table, enc, (f.region, f.ops), f.count);
+        wrote = true;
     }
     // The forward's dispatches read what they wrote.
-    if let Some(stage) = last {
-        barrier(stage, MTLStages::Dispatch);
+    if wrote {
+        enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+            MTLStages::Dispatch,
+            MTLStages::Dispatch,
+            MTL4VisibilityOptions::Device,
+        );
     }
 }
 
@@ -2450,17 +2471,20 @@ fn write_step<'w, W: CanonicalParams + BakedBuckets<Sets = RingSets>>(
             device,
             ..
         } = &mut *pooled;
-        device.ops.clear();
+        device.clear();
         if let Some(params) = inputs.deferred.and_then(|d| d.params.as_ref()) {
             params.write(staged);
-            device.ops.extend(staged.flush());
+            device.staged = staged.flush();
         }
         write_inputs(worker, runtime, set, &mut InPlace(()), inputs, diagnostics)?;
-        device_copies(runtime, set, inputs, device);
+        // In one dispatch, after the sampler inputs (a selection may land a uniform over theirs):
+        // the bytes earlier forwards wrote on the device, and the selections — none of which lands
+        // on another's bytes ([`StagedOps::claim`]).
+        device_copies(runtime, set, inputs, staged);
         if let Some(d) = inputs.deferred {
             select(runtime, set, &d.selections, staged);
-            device.ops.extend(staged.flush());
         }
+        device.device = staged.flush();
     }
     let pooled: &'w PooledWorker<W> = pooled;
     Ok(Written::Step {
@@ -2491,49 +2515,52 @@ fn device_input<K: SetRole>(
     }
 }
 
-/// The forward's copies of what earlier forwards wrote on the device, into `set`.
+/// Stage the forward's copies of what earlier forwards wrote on the device, into `set`.
 fn device_copies<K: SetRole>(
     runtime: &RuntimeBindings<K>,
     set: SetIx<K>,
     inputs: &ForwardInputs<'_>,
-    device: &mut DeviceWrites,
+    staged: &mut Staged<'_>,
 ) {
     for input in inputs.device_inputs {
-        device.ops.push(DeviceWrite::Copy {
-            src: input.src.clone(),
-            offset: input.offset,
-            to: device_input(runtime, set, input.into).clone(),
-            at: input.at,
-            len: input.len,
-        });
+        let to = device_input(runtime, set, input.into);
+        assert!(
+            input.at + input.len.bytes() <= to.length(),
+            "a device input lands inside its runtime input"
+        );
+        (staged.ops).copy(input.src, to.gpuAddress() + input.at as u64, input.len);
     }
 }
 
-/// Stage a deferred forward's selections: each one's table, then its op.
+/// Stage a deferred forward's selections: their tables, in one run, then each one's op.
 fn select<K: SetRole>(
     runtime: &RuntimeBindings<K>,
     set: SetIx<K>,
-    selections: &[crate::select_rows::Selection],
+    selections: &crate::select_rows::Selections,
     staged: &mut Staged<'_>,
 ) {
     use crate::select_rows::{SelectFrom, SelectInto};
-    for s in selections {
-        let at = match &s.source {
-            SelectFrom::Table(table) => {
-                let bytes = bytemuck_words(table);
-                let at = staged.region.staging.table(bytes.len());
-                staged.region.bytes(at, bytes.len()).copy_from_slice(bytes);
-                at
-            }
-            SelectFrom::Device(..) => 0,
+    let words = bytemuck_words(selections.words());
+    let tables = match words.is_empty() {
+        true => 0,
+        false => {
+            let at = staged.region.staging.table(words.len());
+            staged.region.bytes(at, words.len()).copy_from_slice(words);
+            at
+        }
+    };
+    for s in selections.iter() {
+        let src_at = match &s.source {
+            SelectFrom::Table(table) => tables + table.start * size_of::<u32>(),
+            SelectFrom::Device(_) => 0,
         };
-        let to = match &s.to {
-            SelectInto::Input(into) => device_input(runtime, set, *into),
-            SelectInto::Buffer(b) => b,
+        let to = match s.pick.to {
+            SelectInto::Input(into) => device_input(runtime, set, into).gpuAddress(),
+            SelectInto::Buffer(to) => to,
         };
-        staged
-            .ops
-            .push(SelectOp::new(at, s, to.gpuAddress() + s.at as u64));
+        let dst = to + s.pick.at as u64;
+        staged.ops.claim(dst, s.pick.len * size_of::<u32>());
+        (staged.ops.ops).push(SelectOp::new(src_at, s, dst));
     }
 }
 
@@ -2575,7 +2602,7 @@ fn write_inputs<W: CanonicalParams + BakedBuckets>(
     );
     let device_hidden = (inputs.device_inputs.iter())
         .filter(|d| d.into == DeviceInputInto::TargetHidden)
-        .map(|d| d.at + d.len)
+        .map(|d| d.at + d.len.bytes())
         .max();
     if let (None, Some(len)) = (inputs.target_hidden, device_hidden) {
         let hidden = &mut set.target_hidden;
@@ -3997,7 +4024,7 @@ mod tests {
             input_ids(&guard, set)
         };
         let device_input =
-            crate::interpreter::metal::DeviceInput::token((*sampled).clone(), size_of::<u32>(), 1);
+            crate::interpreter::metal::DeviceInput::token(&sampled, size_of::<u32>(), 1);
         assert_eq!(run(&[5, 0, 9], &[device_input]), [5, 42, 9, 0]);
         assert_eq!(run(&[8], &[]), [8, 0, 0, 0]);
 
@@ -4013,15 +4040,18 @@ mod tests {
         pool.allocator.residency().commit();
         let positions: Vec<u32> = (0..4).collect();
         let mut deferral = crate::interpreter::metal::Deferral::default();
-        deferral.selections = vec![crate::select_rows::Selection {
-            source: crate::select_rows::SelectFrom::Table(vec![60, 61, 70, 71, 80, 81]),
-            stride: 2,
-            len: 2,
-            selector: ((*picked).clone(), 0),
-            variants: 3,
-            to: crate::select_rows::SelectInto::Input(DeviceInputInto::InputIds),
-            at: size_of::<u32>(),
-        }];
+        deferral.selections.table(
+            6,
+            |words| words.copy_from_slice(&[60, 61, 70, 71, 80, 81]),
+            crate::select_rows::Pick {
+                stride: 2,
+                len: 2,
+                selector: picked.gpuAddress(),
+                variants: 3,
+                to: crate::select_rows::SelectInto::Input(DeviceInputInto::InputIds),
+                at: size_of::<u32>(),
+            },
+        );
         let inputs = ForwardInputs {
             span_ids: None,
             rows: one_sequence(&[5, 0, 0, 9], &positions),
@@ -4143,7 +4173,7 @@ mod tests {
         ));
         residency.commit();
         let mut guard = pool.checkout().expect("a worker");
-        let token = crate::interpreter::metal::DeviceInput::token((*sampled).clone(), 0, 0);
+        let token = crate::interpreter::metal::DeviceInput::token(&sampled, 0, 0);
         let kv = KvSlots {
             slot_mapping: &[3],
             seqused_k: &[4],
@@ -4183,17 +4213,47 @@ mod tests {
         };
         let set = commit_step(&pool, &mut guard, &inputs);
         // What the host wrote — every buffer of every set, each one a ring slot's forward or a
-        // forward played onto another's command buffer writes — and the device's copies.
-        let sets = guard.runtime.sets.iter().flat_map(|set| set.buffers());
-        let copies = (guard.device.ops.iter()).flat_map(|op| match op {
-            DeviceWrite::Copy { src, to, .. } => vec![src, to],
-            DeviceWrite::Select { .. } => Vec::new(),
-        });
-        let reached: Vec<&Buffer> = sets.chain(copies).collect();
-        assert!(
-            (guard.device.ops.iter()).any(|op| matches!(op, DeviceWrite::Copy { .. })),
-            "the step copies its device input"
-        );
+        // forward played onto another's command buffer writes — and where the device's copies
+        // read and land: each op of the step's device dispatch, read back from its ring slot's
+        // region.
+        let reached: Vec<&Buffer> = guard
+            .runtime
+            .sets
+            .iter()
+            .flat_map(|set| set.buffers())
+            .collect();
+        let flushed = guard
+            .device
+            .device
+            .expect("the step copies its device input");
+        // Each op's `src` and `dst`, the kernel's layout's two addresses after its four words.
+        let ops: Vec<(u64, u64)> = {
+            let mut mtl4 = pool.mtl4.lock().expect("mtl4 mutex");
+            let ring = mtl4
+                .as_mut()
+                .expect("ensure_mtl4 succeeded")
+                .ring
+                .get_mut(set);
+            let at = (flushed.ops - flushed.region) as usize;
+            let bytes = ring.region.bytes(at, flushed.count * size_of::<SelectOp>());
+            let address = |b: &[u8]| u64::from_ne_bytes(b.try_into().expect("eight bytes"));
+            (bytes.as_chunks::<{ size_of::<SelectOp>() }>().0.iter())
+                .map(|b| (address(&b[16..24]), address(&b[24..32])))
+                .collect()
+        };
+        let within = |address: u64, b: &Buffer| {
+            (b.gpuAddress()..b.gpuAddress() + b.length() as u64).contains(&address)
+        };
+        for &(src, dst) in &ops {
+            assert!(
+                within(src, &sampled),
+                "the device input reads the buffer it names"
+            );
+            assert!(
+                reached.iter().any(|b| within(dst, b)),
+                "the device input lands in a buffer of a step input set"
+            );
+        }
         let runtime = guard.runtime.sets.get(set);
         let named = |b: &Buffer| {
             let fields = [
@@ -4210,7 +4270,7 @@ mod tests {
                 .find(|(_, f)| std::ptr::eq(f.buffer(), b))
                 .map_or("a buffer", |(n, _)| n)
         };
-        for b in reached {
+        for b in reached.into_iter().chain([&*sampled]) {
             assert!(
                 residency.holds(&**b),
                 "the step writes {}, which its command buffer does not hold resident",
@@ -4281,12 +4341,12 @@ mod tests {
             backbone_rows: None,
         };
         let first = [
-            DeviceInput::head((*src).clone(), 0, 8, DeviceInputInto::Positions),
-            DeviceInput::hidden_rows((*src).clone(), 1, 0, 2, 4),
+            DeviceInput::head(&src, 0, 8, DeviceInputInto::Positions),
+            DeviceInput::hidden_rows(&src, 1, 0, 2, 4),
         ];
         let second = [
-            DeviceInput::head((*src).clone(), 16, 4, DeviceInputInto::Positions),
-            DeviceInput::head((*src).clone(), 20, 4, DeviceInputInto::TargetHidden),
+            DeviceInput::head(&src, 16, 4, DeviceInputInto::Positions),
+            DeviceInput::head(&src, 20, 4, DeviceInputInto::TargetHidden),
         ];
         // What each forward's tape read: its input ids, positions and target hidden rows.
         let record = |enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
@@ -4393,11 +4453,13 @@ mod tests {
     /// drafter's rebuild, commits and block draft — at its most, stages no more than its bound
     /// ([`InputSetLayout::onto_staging`]) in its ring slot's region: each play at the rows and
     /// sequences its schedule gives it, each block table row full, then empty, so every input is
-    /// written and re-padded.
+    /// written and re-padded, and its device inputs at their most — a token a row, a run of
+    /// hidden rows a sequence, and whole inputs.
     #[test]
     fn an_onto_schedule_stages_no_more_than_its_bound() {
-        use crate::interpreter::metal::DraftInputs;
+        use crate::interpreter::metal::{DeviceInput, DeviceInputInto, DraftInputs};
         const WIDEST: u64 = 32;
+        const HIDDEN_ROW: usize = 64;
         const SEQS: u64 = 4;
         const DRAFTS: usize = 3;
         const WINDOW: usize = 8;
@@ -4432,12 +4494,20 @@ mod tests {
             vision_rope_freqs: 0,
             pixels: 0,
             vision_pos_embeds: 0,
-            target_hidden: 0,
+            target_hidden: HIDDEN_ROW as u64,
             mm_embeds: 0,
             mm_dst_rows: 0,
             mrope_cos_sin: 0,
             draft_rows: DRAFTS as u64 + 1,
         };
+        // What the device inputs copy from: an earlier forward's rows.
+        let src = allocator
+            .residency()
+            .pin(crate::mtl4_dispatch::shared_zeroed(
+                &device,
+                WIDEST as usize * HIDDEN_ROW,
+            ));
+        allocator.residency().commit();
         // Each schedule's plays' rows, every play over every sequence: the chained passes' two
         // over the step's rows, then a row a sequence a further draft; the block drafter's rebuild
         // of every sequence's window, its commits cutting the step's rows, and its block draft.
@@ -4490,6 +4560,24 @@ mod tests {
                                 (0..=SEQS).map(|s| (s * rows / SEQS) as u32).collect();
                             // Every row full, then none: each re-padded the play after.
                             let used = [if i % 2 == 0 { 1 << 30 } else { 1 }; SEQS as usize];
+                            let (seqs, per) = (SEQS as usize, n / SEQS as usize);
+                            let device_inputs: Vec<DeviceInput> = (0..n)
+                                .map(|r| DeviceInput::token(&src, 4 * r, r))
+                                .chain((0..seqs).map(|q| {
+                                    DeviceInput::hidden_rows(
+                                        &src,
+                                        q * per,
+                                        q * per,
+                                        per,
+                                        HIDDEN_ROW,
+                                    )
+                                }))
+                                .chain([
+                                    DeviceInput::head(&src, 0, 4 * n, DeviceInputInto::Positions),
+                                    DeviceInput::head(&src, 0, 4 * n, DeviceInputInto::SlotMapping),
+                                    DeviceInput::head(&src, 0, 4 * seqs, DeviceInputInto::SeqUsedK),
+                                ])
+                                .collect();
                             let kv = KvSlots {
                                 slot_mapping: &slots,
                                 seqused_k: &used,
@@ -4522,7 +4610,7 @@ mod tests {
                                 mm_dst_rows: None,
                                 mrope_cos_sin: None,
                                 target_hidden: None,
-                                device_inputs: &[],
+                                device_inputs: &device_inputs,
                                 deferred: None,
                                 reads: ForwardReads::Outputs,
                                 backbone_rows: None,
@@ -4553,6 +4641,43 @@ mod tests {
                 .expect("commits");
             committed.in_flight.wait().expect("runs");
         }
+    }
+
+    /// A device input longer than an op copies is cut into ops of
+    /// [`CHUNK_WORDS`](crate::select_rows::CHUNK_WORDS) words, back to back, its last a part: every
+    /// word copied once, from where it sits to where it lands.
+    #[test]
+    fn a_long_device_input_is_cut_into_chunk_ops() {
+        use crate::select_rows::{CHUNK_WORDS, Words};
+        let mut staged = StagedOps::with_capacity(4);
+        let (src, dst) = (0x1000_0000, 0x2000_0000);
+        staged.copy(src, dst, Words::new(2 * CHUNK_WORDS + 3));
+        let ops: Vec<(u64, u32, u64)> =
+            (staged.ops.iter()).map(|o| (o.src, o.len, o.dst)).collect();
+        let chunk = (CHUNK_WORDS * 4) as u64;
+        assert_eq!(
+            ops,
+            [
+                (src, CHUNK_WORDS as u32, dst),
+                (src + chunk, CHUNK_WORDS as u32, dst + chunk),
+                (src + 2 * chunk, 3, dst + 2 * chunk),
+            ]
+        );
+        assert!(
+            staged.ops.iter().all(|o| o.variants == 1 && o.sel == o.src),
+            "a device copy picks nothing"
+        );
+    }
+
+    /// The device writes of one dispatch run at once: two landing on the same bytes are a panic,
+    /// not a race; writes meeting end to end are not.
+    #[test]
+    #[should_panic(expected = "two device writes of one dispatch land on the same bytes")]
+    fn device_writes_of_one_dispatch_never_overlap() {
+        let mut staged = StagedOps::with_capacity(4);
+        staged.claim(0x100, 8);
+        staged.claim(0x108, 4);
+        staged.claim(0x104, 4);
     }
 
     #[test]

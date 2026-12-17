@@ -169,9 +169,15 @@ pub trait MetalWeights: ScratchyWeights {
     fn metal_dtype(&self) -> MetalDtype;
 
     /// The rotary cos/sin rows a forward at `positions` (one a token) reads in place of a
-    /// position-indexed cache — an MRoPE model's, its positions then each row's own index; `None`
-    /// for a model whose rope reads positions.
-    fn metal_rope_rows(&self, positions: &[u32]) -> Option<Vec<u8>>;
+    /// position-indexed cache — an MRoPE model's, its positions then each row's own index — as
+    /// their recipe, which the caller fills into room of its own ([`RopeRows::fill`]); `None` for
+    /// a model whose rope reads positions.
+    ///
+    /// [`RopeRows::fill`]: crate::interpreter::metal::RopeRows::fill
+    fn metal_rope_rows<'p>(
+        &self,
+        positions: &'p [u32],
+    ) -> Option<crate::interpreter::metal::RopeRows<'p>>;
 
     /// How the loaded variant's forwards reach the device, its role's ([`SetRole::Forwards`]): its
     /// entry points, which only a model of its role has — a model of its own's commits, or a head's
