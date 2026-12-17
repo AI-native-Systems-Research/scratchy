@@ -148,6 +148,13 @@ jobs:
       # the serve path — rag alone leaves its engine embedder dead code.
       - name: Lint the rag augment door
         run: cargo clippy -p scratchy-serving-api --features serve,rag -- -D warnings
+      # The server-TLS door (`scratchy-serving-api/tls`, server.rs's `build_tls_config`)
+      # and its tests: no other clippy step lints it. The metal e2e crate compiles it by
+      # default, but there serving-api is not a workspace member, so `-D warnings` never
+      # reaches it — a rustls deprecation (or a provider-less builder installing a second
+      # process-default provider) would pass unseen.
+      - name: Lint the server-TLS door
+        run: cargo clippy -p scratchy-serving-api --features tls --all-targets -- -D warnings
       - name: Lint the probe-weights door
         run: cargo clippy -p scratchy-forward-compiler --features probe -- -D warnings
 
@@ -478,9 +485,11 @@ jobs:
       # - scratchy-serving-api: tool-call parsers (Hermes / Llama / Kimi / Mistral / Jamba /
       #   Granite / Gemma-4), chat-template rendering, the Anthropic `/v1/messages` translation.
       #   Pure logic, no GPU and no real model. `serve` is required: without it `anthropic` and
-      #   `server` are not compiled, so their tests cannot run.
+      #   `server` are not compiled, so their tests cannot run. `tls` (which implies `serve`)
+      #   adds the TLS server's tests: two loopback handshakes on the tree's provider and the
+      #   config refusals.
       - name: Tests (variant gates, serving)
-        run: cargo test -p scratchy-layers -p scratchy-serving-api --features scratchy-serving-api/serve --lib
+        run: cargo test -p scratchy-layers -p scratchy-serving-api --features scratchy-serving-api/tls --lib
 
       # The metal workspace's test code at -D warnings, in one clippy so the models crate expands
       # once: the metal compiler's test targets, which no other step lints; the models crate's

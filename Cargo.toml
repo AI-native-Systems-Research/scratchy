@@ -72,7 +72,7 @@ axum-server = { version = "0.9", default-features = false, features = ["tls-rust
 # 0.23.49 is a floor, not a pin: scratchy-tls-provider's key-exchange order is
 # chosen for 0.23.49's key-share selection (client `KeyShareSelector`, server
 # group ranking) — see its "Group preference" docs.
-rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 tower = "0.5"
 

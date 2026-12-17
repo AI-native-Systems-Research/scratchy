@@ -46,11 +46,12 @@
 //! # Secret handling
 //!
 //! Every secret this crate holds is zeroized on drop: the keygen seed
-//! (it determines the decapsulation key) and the X25519 secret in
-//! `Zeroizing`, the ML-KEM decapsulation key and shared secret by
-//! ml-kem's `zeroize` feature (`ZeroizeOnDrop`), ring's X25519 ephemeral
-//! keys, and rustls's `SharedSecret`, which zeroizes the final
-//! concatenation.
+//! (it determines the decapsulation key) in `Zeroizing`, the ML-KEM
+//! decapsulation key and shared secret by ml-kem's `zeroize` feature
+//! (`ZeroizeOnDrop`), ring's X25519 ephemeral keys, and rustls's
+//! `SharedSecret`, which zeroizes the final concatenation. The X25519
+//! secret is written once, straight into that concatenation's buffer,
+//! which is `Zeroizing` until `SharedSecret` takes it over.
 //!
 //! # The transcribed table
 //!
@@ -79,7 +80,7 @@
 //! rustls (≥ 0.23.49) server offering secp384r1: it ranks secp384r1 above
 //! X25519 whatever the client's order.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport};
 use ml_kem::{DecapsulationKey768, EncapsulationKey768};
@@ -104,11 +105,17 @@ const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 /// The tree's one `CryptoProvider`: ring's suites and verification, with
 /// the RFC 10024 [`X25519MlKem768`] hybrid preferred for key exchange.
 ///
-/// Consumed by every TLS door — see the crate docs. The return is by
-/// value, matching what rustls's own `default_provider` returned, so
-/// callers that need the process default take [`install_default`].
-pub fn crypto_provider() -> CryptoProvider {
-    CryptoProvider {
+/// Consumed by every TLS door — see the crate docs. Built once per process
+/// and shared: every door takes the same `Arc` (rustls's configs and ureq
+/// hold the provider as one), so a door costs a refcount, not two `Vec`s
+/// and a box. Callers that need the process default take
+/// [`install_default`].
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::clone(&PROVIDER)
+}
+
+static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
+    Arc::new(CryptoProvider {
         cipher_suites: rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec(),
         // X25519 second, ahead of ring's own order: the first classical
         // group is the one the client sends a share for, and X25519's
@@ -123,17 +130,22 @@ pub fn crypto_provider() -> CryptoProvider {
         signature_verification_algorithms: SUPPORTED_SIG_ALGS,
         secure_random: &Ring,
         key_provider: &Ring,
-    }
-}
+    })
+});
 
 /// Install [`crypto_provider`] as the process default rustls provider —
 /// the entry points whose HTTP client (reqwest, built `rustls-no-provider`)
 /// has no provider argument of its own call this once. The `Err` arm is
 /// rustls's conflict signal (it hands the provider back, boxed, when
 /// another one already holds the default); call sites that race an earlier
-/// install discard it, as they did `ring::default_provider`'s.
+/// install discard it, as they did `ring::default_provider`'s. A default
+/// already in place is returned before anything is built, so the entry
+/// points that call this on every client cost nothing after the first.
 pub fn install_default() -> Result<(), Arc<CryptoProvider>> {
-    crypto_provider().install_default()
+    if let Some(installed) = CryptoProvider::get_default() {
+        return Err(Arc::clone(installed));
+    }
+    CryptoProvider::clone(&PROVIDER).install_default()
 }
 
 /// The `x25519mlkem768` key exchange group of RFC 10024: X25519 from ring,
@@ -161,15 +173,13 @@ impl SupportedKxGroup for X25519MlKem768 {
         let secret_key = DecapsulationKey768::from_seed((*random_seed::<64>()?).into());
         let x25519 = x25519_generate()?;
 
-        let x25519_pub = x25519_public(&x25519)?.as_ref().to_vec();
         let mut pub_key = Vec::with_capacity(MLKEM768_ENCAP_KEY_LEN + 32);
         pub_key.extend_from_slice(secret_key.encapsulation_key().to_bytes().as_ref());
-        pub_key.extend_from_slice(&x25519_pub);
+        pub_key.extend_from_slice(x25519_public(&x25519)?.as_ref());
 
         Ok(Box::new(Active {
             mlkem_secret_key: secret_key,
             x25519,
-            x25519_pub,
             pub_key,
         }))
     }
@@ -200,16 +210,10 @@ impl SupportedKxGroup for X25519MlKem768 {
         pub_key.extend_from_slice(ciphertext.as_ref());
         pub_key.extend_from_slice(x25519_public(&x25519)?.as_ref());
 
-        let x25519_secret = Zeroizing::new(x25519_agree(x25519, x25519_share)?);
-
-        let mut secret = Vec::with_capacity(64);
-        secret.extend_from_slice(mlkem_secret.as_slice());
-        secret.extend_from_slice(x25519_secret.as_ref());
-
         Ok(CompletedKeyExchange {
             group: self.name(),
             pub_key,
-            secret: SharedSecret::from(secret),
+            secret: hybrid_secret(mlkem_secret.as_slice(), x25519, x25519_share)?,
         })
     }
 }
@@ -220,11 +224,8 @@ impl SupportedKxGroup for X25519MlKem768 {
 struct Active {
     mlkem_secret_key: DecapsulationKey768,
     x25519: ring::agreement::EphemeralPrivateKey,
-    /// The X25519 half of our share, exposed through `hybrid_component` so
-    /// that when a key-share selector picks both the hybrid and X25519,
-    /// rustls sends X25519's share from this one instead of a second
-    /// key exchange.
-    x25519_pub: Vec<u8>,
+    /// Our share: ML-KEM encapsulation key ‖ X25519 public key. Its X25519
+    /// tail is lent out by `hybrid_component`, not copied.
     pub_key: Vec<u8>,
 }
 
@@ -254,12 +255,7 @@ impl ActiveKeyExchange for Active {
         // ML-KEM decapsulation cannot fail (FIPS 203 implicit rejection
         // returns a pseudorandom secret), so there is no error path here.
         let mlkem_secret = self.mlkem_secret_key.decapsulate(&(*ciphertext).into());
-        let x25519_secret = Zeroizing::new(x25519_agree(self.x25519, x25519_share)?);
-
-        let mut secret = Vec::with_capacity(64);
-        secret.extend_from_slice(mlkem_secret.as_slice());
-        secret.extend_from_slice(x25519_secret.as_ref());
-        Ok(SharedSecret::from(secret))
+        hybrid_secret(mlkem_secret.as_slice(), self.x25519, x25519_share)
     }
 
     /// The classical half of our share (what rustls's own aws-lc-rs
@@ -267,7 +263,7 @@ impl ActiveKeyExchange for Active {
     /// alongside the hybrid, rustls sends this as the X25519 share at no
     /// extra key exchange, and a server that chooses X25519 completes on it.
     fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
-        Some((NamedGroup::X25519, &self.x25519_pub))
+        Some((NamedGroup::X25519, &self.pub_key[MLKEM768_ENCAP_KEY_LEN..]))
     }
 
     /// The classical completion: the server chose our X25519 share, so the
@@ -277,7 +273,12 @@ impl ActiveKeyExchange for Active {
         self: Box<Self>,
         peer_pub_key: &[u8],
     ) -> Result<SharedSecret, Error> {
-        Ok(SharedSecret::from(x25519_agree(self.x25519, peer_pub_key)?))
+        // Nothing is written before the agreement can fail, so the buffer
+        // needs no `Zeroizing` guard: it holds the secret only once it is
+        // `SharedSecret`'s, which zeroizes it.
+        let mut secret = Vec::with_capacity(32);
+        x25519_agree_into(self.x25519, peer_pub_key, &mut secret)?;
+        Ok(SharedSecret::from(secret))
     }
 }
 
@@ -329,17 +330,35 @@ fn x25519_public(
         .map_err(|_| Error::General("x25519mlkem768: X25519 public key failed".into()))
 }
 
-/// Consume the ephemeral and agree with the peer's 32-byte X25519 share.
-fn x25519_agree(
+/// Consume the ephemeral, agree with the peer's 32-byte X25519 share, and
+/// append the secret to `out` — written once, straight from ring's stack
+/// buffer into the caller's, with no intermediate copy.
+fn x25519_agree_into(
     ephemeral: ring::agreement::EphemeralPrivateKey,
     peer_share: &[u8],
-) -> Result<Vec<u8>, Error> {
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
     ring::agreement::agree_ephemeral(
         ephemeral,
         &ring::agreement::UnparsedPublicKey::new(&ring::agreement::X25519, peer_share),
-        |secret| secret.to_vec(),
+        |secret| out.extend_from_slice(secret),
     )
     .map_err(|_| Error::General("x25519mlkem768: X25519 agreement failed".into()))
+}
+
+/// The hybrid's shared secret, ML-KEM ‖ X25519, assembled in the one
+/// buffer `SharedSecret` takes over. The buffer is `Zeroizing` until the
+/// handover, so an X25519 failure after the ML-KEM half is written still
+/// wipes it; the handover moves the allocation, it does not copy it.
+fn hybrid_secret(
+    mlkem_secret: &[u8],
+    x25519: ring::agreement::EphemeralPrivateKey,
+    peer_x25519_share: &[u8],
+) -> Result<SharedSecret, Error> {
+    let mut secret = Zeroizing::new(Vec::with_capacity(64));
+    secret.extend_from_slice(mlkem_secret);
+    x25519_agree_into(x25519, peer_x25519_share, &mut secret)?;
+    Ok(SharedSecret::from(std::mem::take(&mut *secret)))
 }
 
 fn ring_rng() -> ring::rand::SystemRandom {
@@ -523,7 +542,7 @@ mod handshake_tests {
     /// the RFC 10024 hybrid rather than falling back to a classical group.
     #[test]
     fn a_full_rustls_handshake_negotiates_the_hybrid() {
-        let (client, server) = handshake(crypto_provider().kx_groups);
+        let (client, server) = handshake(crypto_provider().kx_groups.clone());
 
         assert_eq!(
             client.negotiated_key_exchange_group().unwrap().name(),
@@ -574,14 +593,13 @@ mod handshake_tests {
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert_der.clone()).unwrap();
-        let client_config =
-            rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let client_config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
 
-        let mut server_provider = crypto_provider();
+        let mut server_provider = CryptoProvider::clone(&crypto_provider());
         server_provider.kx_groups = server_kx_groups;
         let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(server_provider))
             .with_protocol_versions(&[&rustls::version::TLS13])

@@ -43,5 +43,5 @@ fn tls_config() -> ureq::tls::TlsConfig {
 
 fn builder() -> ureq::tls::TlsConfigBuilder {
     ureq::tls::TlsConfig::builder()
-        .unversioned_rustls_crypto_provider(scratchy_tls_provider::crypto_provider().into())
+        .unversioned_rustls_crypto_provider(scratchy_tls_provider::crypto_provider())
 }
