@@ -561,9 +561,6 @@ u32_newtype!(
     PartialStride,
     /// The threads of a threadgroup.
     ThreadCount,
-    /// The lanes of a latent attention's cached row one of the paged pool's K and V stores
-    /// holds.
-    HalfRow,
     /// The latent lanes of a tiled latent attention's output one warp accumulates.
     WarpLanes,
     /// The cached rows one warp of a tiled latent attention scores a step: a page group.

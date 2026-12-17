@@ -585,39 +585,41 @@ pub mod ops {
         (q, k, v)
     }
 
-    /// `attention(q: [T, Hd · H], k, v: [T, Hd · Kv], kv_cache, block_table) -> [T, Hd · H]`: one
-    /// attention class, whichever its dims: q, k and v share its head width `Hd`, q is `H` heads
-    /// of it and k and v `Kv`. rustc infers each class's from its projections (a uniform model's
-    /// `HeadDim`, Gemma 4's global class's `GlobalHeadDim`). A product puts the head width first:
-    /// [`canonical_mul`]'s order, which the tests pin for every head-width and head-count bound.
-    pub fn attention<T, Hd, H, Kv>(
-        q: Act<T, Mul<Hd, H>>,
+    /// `attention(q: [T, Hd · H], k: [T, Hd · Kv], v: [T, Vd · Kv], kv_cache, block_table) ->
+    /// [T, Vd · H]`: one attention class, whichever its dims: q and k share its key width `Hd`, v
+    /// is its value width `Vd`, q is `H` heads and k and v `Kv`, and each query head reads out its
+    /// value's width. rustc infers each class's from its projections (a uniform model's `HeadDim`
+    /// for both widths, Gemma 4's global class's `GlobalHeadDim`). A product puts the head width
+    /// first: [`canonical_mul`]'s order, which the tests pin for every head-width and head-count
+    /// bound.
+    pub fn attention<T, Hd, Vd, H, Kv>(
+        _q: Act<T, Mul<Hd, H>>,
         _k: Act<T, Mul<Hd, Kv>>,
-        _v: Act<T, Mul<Hd, Kv>>,
+        _v: Act<T, Mul<Vd, Kv>>,
         _kv_cache: KvCache,
         _block_table: BlockTable,
-    ) -> Act<T, Mul<Hd, H>> {
-        q
+    ) -> Act<T, Mul<Vd, H>> {
+        Act(PhantomData)
     }
 
     /// `attention(q, k, v)`: an encoder's (bidirectional, no KV cache or block table), with
     /// [`attention`]'s q/k/v law.
-    pub fn encoder_attention<T, Hd, H, Kv>(
-        q: Act<T, Mul<Hd, H>>,
+    pub fn encoder_attention<T, Hd, Vd, H, Kv>(
+        _q: Act<T, Mul<Hd, H>>,
         _k: Act<T, Mul<Hd, Kv>>,
-        _v: Act<T, Mul<Hd, Kv>>,
-    ) -> Act<T, Mul<Hd, H>> {
-        q
+        _v: Act<T, Mul<Vd, Kv>>,
+    ) -> Act<T, Mul<Vd, H>> {
+        Act(PhantomData)
     }
 
     /// `sliding_attention(..)`: [`attention`]'s signature, for the sliding class.
-    pub fn sliding_attention<T, Hd, H, Kv>(
+    pub fn sliding_attention<T, Hd, Vd, H, Kv>(
         q: Act<T, Mul<Hd, H>>,
         k: Act<T, Mul<Hd, Kv>>,
-        v: Act<T, Mul<Hd, Kv>>,
+        v: Act<T, Mul<Vd, Kv>>,
         kv_cache: KvCache,
         block_table: BlockTable,
-    ) -> Act<T, Mul<Hd, H>> {
+    ) -> Act<T, Mul<Vd, H>> {
         attention(q, k, v, kv_cache, block_table)
     }
 
@@ -785,27 +787,27 @@ pub mod ops {
 
     /// `sink_attention(q, k, v, sinks: [H], kv_cache, block_table)`: [`attention`]'s law, with one
     /// learned sink logit per query head.
-    pub fn sink_attention<T, Hd, H, Kv>(
+    pub fn sink_attention<T, Hd, Vd, H, Kv>(
         q: Act<T, Mul<Hd, H>>,
-        _k: Act<T, Mul<Hd, Kv>>,
-        _v: Act<T, Mul<Hd, Kv>>,
+        k: Act<T, Mul<Hd, Kv>>,
+        v: Act<T, Mul<Vd, Kv>>,
         _sinks: W1<H>,
-        _kv_cache: KvCache,
-        _block_table: BlockTable,
-    ) -> Act<T, Mul<Hd, H>> {
-        q
+        kv_cache: KvCache,
+        block_table: BlockTable,
+    ) -> Act<T, Mul<Vd, H>> {
+        attention(q, k, v, kv_cache, block_table)
     }
 
     /// `sink_sliding_attention(..)`: [`sink_attention`]'s signature, for the sliding class.
-    pub fn sink_sliding_attention<T, Hd, H, Kv>(
+    pub fn sink_sliding_attention<T, Hd, Vd, H, Kv>(
         q: Act<T, Mul<Hd, H>>,
-        _k: Act<T, Mul<Hd, Kv>>,
-        _v: Act<T, Mul<Hd, Kv>>,
-        _sinks: W1<H>,
-        _kv_cache: KvCache,
-        _block_table: BlockTable,
-    ) -> Act<T, Mul<Hd, H>> {
-        q
+        k: Act<T, Mul<Hd, Kv>>,
+        v: Act<T, Mul<Vd, Kv>>,
+        sinks: W1<H>,
+        kv_cache: KvCache,
+        block_table: BlockTable,
+    ) -> Act<T, Mul<Vd, H>> {
+        sink_attention(q, k, v, sinks, kv_cache, block_table)
     }
 
     /// `gptoss_moe(x: [T, D], mlp) -> [T, D]`: a fused routed MoE with per-expert biases, its bundle at the

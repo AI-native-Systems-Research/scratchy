@@ -3710,7 +3710,17 @@ fn model_facts_tokens(f: scratchy_ir::model_facts::ModelFacts) -> TokenStream {
             n(g.rot_dim().get()),
             n(g.page().get()),
         );
-        quote! { #m::Class<#kv, #hd, #rot, #page> }
+        let values = match g.values() {
+            scratchy_ir::model_facts::Values::Own(d) => {
+                let d = n(d.get());
+                quote! { #m::OwnValues<#d> }
+            }
+            scratchy_ir::model_facts::Values::KeyLeading(d) => {
+                let d = n(d.get());
+                quote! { #m::KeyLeading<#d> }
+            }
+        };
+        quote! { #m::Class<#kv, #hd, #values, #rot, #page> }
     };
     let attention = opt(f.attention().map(|a: Attention| {
         let (q, base, global) = (
@@ -4293,11 +4303,13 @@ pub(crate) fn fill_canonical_params(
                     mf::BlockSize::new(page),
                 )
             };
-            // A latent attention's classes state the rows its cache holds: one kv head of half a
-            // latent row in each of K and V, its rope part rotated ([`mf::Mla::half_row`]).
+            // A latent attention's classes state the rows its cache holds: one kv head of its whole
+            // row, latent then rotated key, its values that row's latent lanes
+            // ([`mf::Mla::values`]).
             let (base_class, global_class) = match latent {
                 Some(mla) => {
-                    let row = class(1, mla.half_row(), mla.rope().get(), base_block_size);
+                    let row = class(1, mla.row(), mla.rope().get(), base_block_size)
+                        .with_values(mla.values());
                     (row, row)
                 }
                 None => (
@@ -4586,15 +4598,18 @@ pub fn emit_kv_layer_geometry_arm_body(
             }
         }
     }
-    // A layer whose cache a multi-head latent attention writes holds one latent row per token, as
-    // the pool's K and V halves of its single kv head ([`mla_of`]'s geometry, the model's KV
-    // fact).
+    // A layer whose cache a multi-head latent attention writes holds one latent row per token in
+    // its single kv head, the whole row in the K store and nothing in the V store ([`mla_of`]'s
+    // geometry, the model's KV fact).
     let latent = mla_of(fuf, model).map(|mla| {
         let layers: std::collections::BTreeSet<usize> = (fuf.nodes.iter())
             .filter(|n| n.op == OpKind::MlaAppend)
             .flat_map(kv_cache_layers_of)
             .collect();
-        (mla.half_row() as usize, layers)
+        (
+            (mla.row() as usize, mla.values().store_lanes() as usize),
+            layers,
+        )
     });
     if !has_sliding && latent.is_none() {
         return None;
@@ -4621,10 +4636,10 @@ pub fn emit_kv_layer_geometry_arm_body(
     };
     let layers = sliding.iter().enumerate().map(|(l, &is_sliding)| {
         let row = (latent.as_ref()).filter(|(_, layers)| layers.contains(&l));
-        let (kv_heads, head_size) = match (row, is_sliding) {
-            (Some(&(half, _)), _) => (1usize, half),
-            (None, true) => (num_kv, head_dim),
-            (None, false) => (g_kv, g_hd),
+        let (kv_heads, head_size, head_size_v) = match (row, is_sliding) {
+            (Some(&((k, v), _)), _) => (1usize, k, quote! { ::core::option::Option::Some(#v) }),
+            (None, true) => (num_kv, head_dim, quote! { ::core::option::Option::None }),
+            (None, false) => (g_kv, g_hd, quote! { ::core::option::Option::None }),
         };
         let sliding_window = match is_sliding {
             true => {
@@ -4638,7 +4653,7 @@ pub fn emit_kv_layer_geometry_arm_body(
                 is_sliding: #is_sliding,
                 num_kv_heads: #kv_heads,
                 head_size: #head_size,
-                head_size_v: ::core::option::Option::None,
+                head_size_v: #head_size_v,
                 sliding_window: #sliding_window,
             }
         }

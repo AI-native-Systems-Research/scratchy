@@ -8,11 +8,12 @@
 //
 // The cache holds one row per token of a layer: the compressed latent
 // (LATENT lanes) then the rotated shared rope key (ROPE lanes), `ROW` wide in
-// all. The paged pool holds the row as its K and V halves, HALF lanes each: lane `e` of a row sits in the K store when `e < HALF`, else at
-// `e - HALF` in the V store, both at the token's slot of the layer's one
-// kv head. A block is `BLOCK_SIZE` rows; a store binding is the layer's chunk
-// table (a physical block derefs `table[block / BLOCKS_PER_CHUNK]`, then block
-// `block % BLOCKS_PER_CHUNK` of it; BLOCKS_PER_CHUNK 0: one base).
+// all. The paged pool's K store holds the whole row at the token's slot of the
+// layer's one kv head; its V store holds nothing, the values being the row's
+// latent lanes. A block is `BLOCK_SIZE` rows; the K store binding is the
+// layer's chunk table (a physical block derefs `table[block /
+// BLOCKS_PER_CHUNK]`, then block `block % BLOCKS_PER_CHUNK` of it;
+// BLOCKS_PER_CHUNK 0: one base).
 //
 // The rope pairs a rope part's lanes as PAIRING says (the model's rope facts:
 // adjacent `(2i, 2i + 1)`, or the halves `(i, i + ROPE / 2)`), each pair rotated
@@ -35,8 +36,6 @@
 //  11 = PARTIAL     a partial's elements: its max, its sum, then its LATENT lanes
 //  12 = MERGE_THREADS  a merge threadgroup's threads
 //  13 = ROW_THREADS a row kernel's threads (the query rotation, the cache write)
-//  14 = HALF        the lanes of a row the pool's K store holds; the rest are
-//                   the V store's
 //  15 = PAIRING     the rope's lane pairing: 0 adjacent `(2i, 2i + 1)`, 1 the
 //                   halves `(i, i + ROPE / 2)` (NeoX)
 //  16 = WARP_LANES  the tiled attention's: the latent lanes of a warp's output
@@ -81,15 +80,13 @@ inline float mla_rotate(device const T* x, uint d, device const T* cos_sin, uint
     return first ? x0 * c - x1 * s : x1 * c + x0 * s;
 }
 
-// The address of lane `e`'s store element at physical slot `slot`: whether it
-// is in the V store, and its index in its chunk; `chunk` is set to its chunk.
-inline uint mla_cache_at(uint slot, uint e, thread uint& chunk, thread bool& in_v) {
+// The index in its chunk of row `slot`'s first element in the K store; `chunk`
+// is set to its chunk.
+inline uint mla_cache_at(uint slot, thread uint& chunk) {
     const uint block = slot / MLA_BLOCK_SIZE;
     chunk = MLA_BLOCKS_PER_CHUNK == 0u ? 0u : block / MLA_BLOCKS_PER_CHUNK;
     const uint blk = MLA_BLOCKS_PER_CHUNK == 0u ? block : block % MLA_BLOCKS_PER_CHUNK;
-    in_v = e >= MLA_HALF;
-    return blk * (MLA_BLOCK_SIZE * MLA_HALF) + (slot % MLA_BLOCK_SIZE) * MLA_HALF
-        + (in_v ? e - MLA_HALF : e);
+    return blk * (MLA_BLOCK_SIZE * MLA_ROW) + (slot % MLA_BLOCK_SIZE) * MLA_ROW;
 }
 
 // ── Query rotation ──────────────────────────────────────────────────────────
@@ -118,7 +115,7 @@ template <typename T>
 // buffer(0) = latent [rows, LATENT], buffer(1) = k_pe [rows, ROPE], buffer(2)
 // = out [rows, ROPE] (the rotated key), buffer(3) = positions [rows],
 // buffer(4) = cos_sin, buffer(5) = slot_mapping [rows] (0xFFFFFFFF: a padding
-// row, written nowhere), buffer(6) / (7) = the layer's K / V chunk tables.
+// row, written nowhere), buffer(6) = the layer's K chunk table.
 // Dispatch: threadgroups (rows, 1, 1), threads (ROW_THREADS, 1, 1), each
 // thread every ROW_THREADS-th lane of its row.
 template <typename T>
@@ -130,7 +127,6 @@ template <typename T>
     device const T*        cos_sin      [[buffer(4)]],
     device const uint*     slot_mapping [[buffer(5)]],
     device const uint64_t* k_cache      [[buffer(6)]],
-    device const uint64_t* v_cache      [[buffer(7)]],
     uint3 tg  [[threadgroup_position_in_grid]],
     uint  tid [[thread_index_in_threadgroup]])
 {
@@ -147,9 +143,8 @@ template <typename T>
         }
         if (slot_raw != 0xFFFFFFFFu) {
             uint chunk;
-            bool in_v;
-            const uint at = mla_cache_at(slot_raw & MLA_BLOCK_MASK, e, chunk, in_v);
-            ((device T*)(in_v ? v_cache[chunk] : k_cache[chunk]))[at] = v;
+            const uint at = mla_cache_at(slot_raw & MLA_BLOCK_MASK, chunk);
+            ((device T*)k_cache[chunk])[at + e] = v;
         }
     }
 }
@@ -179,10 +174,10 @@ template <typename T>
 // buffer(0) = out [rows, HEADS * LATENT], buffer(1) = q_latent [rows, HEADS *
 // LATENT], buffer(2) = q [rows, HEADS * Q_HEAD] (rotated: its rope parts are
 // read), buffer(3) = seq_used_k [seqs], buffer(4) = block_table [seqs,
-// MAX_BLOCKS], buffer(5) / (6) = the layer's K / V chunk tables, buffer(7) =
-// cu_seqlens_q [seqs + 1], buffer(8) = the partials (PARTS > 1): per row,
+// MAX_BLOCKS], buffer(5) = the layer's K chunk table, buffer(6) =
+// cu_seqlens_q [seqs + 1], buffer(7) = the partials (PARTS > 1): per row,
 // head and partition, its softmax max, its sum, then its LATENT weighted
-// lanes, all f32. buffer(9) = the log-sum-exps [rows, HEADS] f32 (PREFIX, one
+// lanes, all f32. buffer(8) = the log-sum-exps [rows, HEADS] f32 (PREFIX, one
 // partition).
 //
 // Row `t` of sequence `s` attends to the first `seq_used_k[s] - (cu[s + 1] -
@@ -215,10 +210,9 @@ template <typename T>
     device const uint*     seq_used_k   [[buffer(3)]],
     device const uint*     block_table  [[buffer(4)]],
     device const uint64_t* k_cache      [[buffer(5)]],
-    device const uint64_t* v_cache      [[buffer(6)]],
-    device const uint*     cu_seqlens_q [[buffer(7)]],
-    device       float*    partials     [[buffer(8)]],
-    device       float*    lse          [[buffer(9)]],
+    device const uint*     cu_seqlens_q [[buffer(6)]],
+    device       float*    partials     [[buffer(7)]],
+    device       float*    lse          [[buffer(8)]],
     uint3 tg   [[threadgroup_position_in_grid]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]])
@@ -264,13 +258,11 @@ template <typename T>
         const uint slot = (blocks[pos / MLA_BLOCK_SIZE] & MLA_BLOCK_MASK) * MLA_BLOCK_SIZE
             + pos % MLA_BLOCK_SIZE;
         uint chunk;
-        bool in_v;
-        const uint at = mla_cache_at(slot, 0u, chunk, in_v);
+        const uint at = mla_cache_at(slot, chunk);
         device const T* k_row = (device const T*)k_cache[chunk] + at;
-        device const T* v_row = (device const T*)v_cache[chunk] + at;
         for (uint j = 0; j < MLA_ELEMS; ++j) {
             const uint e = lane + 32u * j;
-            k[j] = e < MLA_HALF ? float(k_row[e]) : (e < MLA_ROW ? float(v_row[e - MLA_HALF]) : 0.0f);
+            k[j] = e < MLA_ROW ? float(k_row[e]) : 0.0f;
         }
         for (uint h = 0; h < MLA_HPT; ++h) {
             float s = 0.0f;
@@ -361,12 +353,12 @@ template <typename T>
 // and accumulates its WARP_LANES-lane slice of the output. A query fragment
 // loads from the threadgroup's queries, staged once in threadgroup memory
 // where they fit (else from `q_latent` or `q`); a cached row's loads straight
-// from the K or V store (HALF is whole fragments, so no fragment straddles
-// the two). The heads of a row share its keys and its
-// causal limit; a query attends to the cached rows up to its row's position.
+// from the K store, whose rows are whole (ROW lanes); the values are those
+// rows' latent lanes. The heads of a row share its keys and its causal limit;
+// a query attends to the cached rows up to its row's position.
 //
-// Bindings as `mla_attend`'s, less the partials (buffer(8)); PREFIX as
-// `mla_attend`'s, its log-sum-exps at buffer(9).
+// Bindings as `mla_attend`'s, less the partials (buffer(7)); PREFIX as
+// `mla_attend`'s, its log-sum-exps at buffer(8).
 // Dispatch: threadgroups (ceil(rows * HEADS / (BLOCK_ROWS * BLOCKS)), 1, seqs), threads
 // (32 * BLOCKS * LATENT / WARP_LANES, 1, 1); threadgroups past a sequence's
 // queries return.
@@ -386,9 +378,8 @@ void mla_attend_tiles(
     device const uint*     seq_used_k   [[buffer(3)]],
     device const uint*     block_table  [[buffer(4)]],
     device const uint64_t* k_cache      [[buffer(5)]],
-    device const uint64_t* v_cache      [[buffer(6)]],
-    device const uint*     cu_seqlens_q [[buffer(7)]],
-    device       float*    lse          [[buffer(9)]],
+    device const uint*     cu_seqlens_q [[buffer(6)]],
+    device       float*    lse          [[buffer(8)]],
     uint  simd_lane_id  [[thread_index_in_simdgroup]],
     uint  simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid           [[threadgroup_position_in_grid]])
@@ -407,10 +398,9 @@ void mla_attend_tiles(
     constexpr short TK = KQ / kU;
     constexpr int QK_FRAGS = int(MLA_ROW) / kU;
     constexpr int LATENT_FRAGS = int(MLA_LATENT) / kU;
-    constexpr int HALF_FRAGS = int(MLA_HALF) / kU;
     constexpr int ld_lat = int(MLA_LATENT);
     constexpr int ld_q = int(MLA_Q_HEAD);
-    constexpr int ld_row = int(MLA_HALF);
+    constexpr int ld_row = int(MLA_ROW);
 
     const uint seq = tid.z;
     const uint seq_start = cu_seqlens_q[seq];
@@ -461,8 +451,8 @@ void mla_attend_tiles(
     device const uint* blocks = block_table + seq * MLA_MAX_BLOCKS;
     const AccumType scale2 = AccumType(MLA_SCALE) * AccumType(M_LOG2E_F);
 
-    auto rows_at = [&](device const uint64_t* store, int key) -> device const T* {
-        return mla_rows_at<T>(store, blocks, num_pages, key);
+    auto rows_at = [&](int key) -> device const T* {
+        return mla_rows_at<T>(k_cache, blocks, num_pages, key);
     };
 
     // A block's scores of a step, lane by lane (lane-preserving, as the wide kernel's), a buffer
@@ -492,12 +482,11 @@ void mla_attend_tiles(
     }
 
     // S = Q K^T of page group `g` over the whole query: its latent lanes then its rope lanes,
-    // against the rows' lanes in the K store then the V store.
+    // against the rows' whole width.
     auto do_qk_group = [&](int g, thread stile_t& Sg) {
         const short klim = short(clamp(int(kv_len) - g * KQ, 0, KQ));
         const short rows = max(min(lim_rows, ROWS), short(1));
-        device const T* kg = rows_at(k_cache, g * KQ);
-        device const T* vg = rows_at(v_cache, g * KQ);
+        device const T* kg = rows_at(g * KQ);
         STEEL_PRAGMA_UNROLL
         for (short dd = 0; dd < QK_FRAGS; dd++) {
             MMATile<AccumType, TQ, 1> Qt;
@@ -514,8 +503,7 @@ void mla_attend_tiles(
             } else {
                 Qt.template load_safe<T, 1, 1>(qsrc, ld, short2(kU, short(rows - sm)));
             }
-            device const T* ksrc = (dd < HALF_FRAGS ? kg + dd * kU : vg + (dd - HALF_FRAGS) * kU)
-                + int(sm);
+            device const T* ksrc = kg + dd * kU + int(sm);
             STEEL_PRAGMA_UNROLL
             for (short j = 0; j < TK; j++) {
                 const short k0 = j * kU;
@@ -573,17 +561,14 @@ void mla_attend_tiles(
         Otile.template row_bin_op<MulOp>(factor);
     };
 
-    // O += P V over K-tile `kb`: this warp's latent lanes of its rows, from the K store below
-    // HALF, the V store past it.
+    // O += P V over K-tile `kb`: this warp's latent lanes of its rows.
     auto do_pv = [&](int kb, thread stile_t& S) {
         const int key0 = kb * KQ;
-        device const T* kg = rows_at(k_cache, key0);
-        device const T* vg = rows_at(v_cache, key0);
+        device const T* kg = rows_at(key0);
         STEEL_PRAGMA_UNROLL
         for (short id = 0; id < TDW; id++) {
             const int lane = int(wn) * DW + id * kU;
-            device const T* vp = (lane < int(MLA_HALF) ? kg + lane : vg + (lane - int(MLA_HALF)))
-                + int(sn);
+            device const T* vp = kg + lane + int(sn);
             STEEL_PRAGMA_UNROLL
             for (short ik = 0; ik < TK; ik++) {
                 const int k_abs = key0 + ik * kU;
