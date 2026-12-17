@@ -330,7 +330,7 @@ pub struct MetalWorker {
     /// The last speculative step committed without waiting: what a step behind it reads.
     spec_tail: Option<SpecTail>,
     /// Steps committed without waiting for them, oldest first.
-    in_flight: std::collections::VecDeque<Arc<StepRead>>,
+    in_flight: std::collections::VecDeque<::scratchy_serving_engine::executor::Armed<StepRead>>,
     /// The readbacks of steps committed without waiting ([`StepRead`]), made with the step's room
     /// (`initialize_cache`) and re-armed in place a step.
     readbacks: Option<::scratchy_serving_engine::executor::Readbacks<StepRead>>,
@@ -2556,10 +2556,7 @@ impl MetalWorker {
         let failed = |e: &dyn std::fmt::Display| {
             ExecutorError::WorkerExecution(format!("deferred forward: {e}"))
         };
-        // A step in flight is held, so armed.
-        let Some(armed) = &step.armed else {
-            return Ok(());
-        };
+        let armed = step.step();
         match &armed.kind {
             ReadKind::Spec(spec) => {
                 let (tokens, _) =
@@ -2572,7 +2569,7 @@ impl MetalWorker {
             }
             ReadKind::Plain { lead } => {
                 let words = (armed.sampled(lead.as_deref())).map_err(|e| failed(&e))?;
-                for &(req_id, row) in step.rows.iter() {
+                for &(req_id, row) in step.room().rows.iter() {
                     self.input_batch.resolve(req_id, words[row]);
                 }
             }
@@ -2920,19 +2917,23 @@ impl MetalWorker {
             done: Arc::clone(&done),
         });
         let read = self.arm_read(|read| {
-            read.armed = Some(ArmedRead {
+            read.rows.clear();
+            ArmedRead {
                 done,
                 argmax,
                 kind: ReadKind::Spec(spec),
-            });
+            }
         })?;
-        self.in_flight.push_back(Arc::clone(&read));
+        self.in_flight.push_back(read.clone());
         out.rearm_readback([req_id], read);
         Ok(())
     }
 
     /// A readback of the worker's ring no step holds, armed by `arm` ([`StepRead`]).
-    fn arm_read(&mut self, arm: impl FnOnce(&mut StepRead)) -> ExecutorResult<Arc<StepRead>> {
+    fn arm_read(
+        &mut self,
+        arm: impl FnOnce(&mut StepRead) -> ArmedRead,
+    ) -> ExecutorResult<::scratchy_serving_engine::executor::Armed<StepRead>> {
         let ring = (self.readbacks.as_mut()).ok_or_else(|| {
             ExecutorError::WorkerExecution("a deferred step before the cache is built".into())
         })?;
@@ -3106,7 +3107,7 @@ impl MetalWorker {
         Ok(Fills {
             moves,
             ahead: (self.in_flight.iter())
-                .filter_map(|s| s.armed.as_ref().map(|armed| Arc::clone(&armed.done)))
+                .map(|s| Arc::clone(&s.step().done))
                 .collect(),
         })
     }
@@ -6480,17 +6481,15 @@ struct Fill {
 
 /// ⭐ A STEP COMMITTED WITHOUT WAITING FOR IT: the tokens its rows sampled are on the device until it
 /// is read — by the worker ([`MetalWorker::resolve_oldest`]) and by the engine resolving its output
-/// ([`StepReadback`]). One of the worker's ring ([`MetalWorker::readbacks`]), armed in place a step,
-/// its rows in room taken once, and disarmed once nothing holds it: an armed one keeps its step's
-/// buffers ([`ArmedRead`]).
+/// ([`StepReadback`]). The room of one of the worker's ring ([`MetalWorker::readbacks`]), its rows
+/// taken once and rewritten a step; every holder holds it armed with its step ([`ArmedRead`],
+/// `Armed`), which the ring lets go once nothing holds it.
 struct StepRead {
     /// `(request, argmax row)` of each row a plain step samples a token at ([`ReadKind::Plain`]).
     rows: Bounded<(RequestId, usize)>,
-    /// The step it reads; `None` once nothing holds it.
-    armed: Option<ArmedRead>,
 }
 
-/// What a [`StepRead`] reads, while it is armed: its step's command buffer, the argmax it wrote,
+/// What a [`StepRead`] reads, while it is held: its step's command buffer, the argmax it wrote,
 /// and how its tokens lie there.
 struct ArmedRead {
     done: Arc<InFlight>,
@@ -6509,18 +6508,11 @@ enum ReadKind {
 }
 
 impl StepRead {
-    /// Disarmed, with room for a row of each of `seqs` sequences.
+    /// Room for a row of each of `seqs` sequences.
     fn with_room(seqs: Bound) -> Self {
         Self {
             rows: Bounded::new(seqs),
-            armed: None,
         }
-    }
-
-    /// Nothing held: the step it read is let go.
-    fn disarm(&mut self) {
-        self.armed = None;
-        self.rows.clear();
     }
 }
 
@@ -6537,15 +6529,13 @@ impl ArmedRead {
 }
 
 impl ::scratchy_serving_engine::executor::StepReadback for StepRead {
+    type Step = ArmedRead;
     fn read_into(
         &self,
+        armed: &ArmedRead,
         rows: &mut ::scratchy_serving_engine::executor::StepTokens,
         drafts: &mut ::scratchy_serving_engine::executor::DraftRows,
     ) -> Result<(), String> {
-        // Disarmed only once no output holds it: an output reading it finds it armed.
-        let Some(armed) = &self.armed else {
-            return Ok(());
-        };
         match &armed.kind {
             ReadKind::Spec(spec) => {
                 let (tokens, d) =
@@ -8217,7 +8207,7 @@ impl Worker for MetalWorker {
             }
             // The readbacks nothing holds any more let their steps go.
             if let Some(ring) = self.readbacks.as_mut() {
-                ring.sweep(StepRead::disarm);
+                ring.sweep();
             }
 
             // The snapshots leaving for disk this step go first, out of slots the step releases or
@@ -8253,16 +8243,16 @@ impl Worker for MetalWorker {
                     let (deferral, mut inputs) = self.deferral_room.take().unwrap_or_default();
                     inputs.clear();
                     inputs.extend((prepared.pending.iter()).filter(|_| !behind).map(|input| {
-                        let (step, armed) = (self.in_flight.back())
-                            .and_then(|step| Some((step, step.armed.as_ref()?)))
-                            .expect("an in-flight token has an armed step");
+                        let step = (self.in_flight.back())
+                            .expect("an in-flight token has its step in flight");
                         let (_, row) = step
+                            .room()
                             .rows
                             .iter()
                             .find(|(req_id, _)| *req_id == input.req_id)
                             .expect("an in-flight token is its request's row in the newest step");
                         DeviceInput::token(
-                            &armed.argmax.out,
+                            &step.step().argmax.out,
                             row * size_of::<u32>(),
                             input.flat_index,
                         )
@@ -9624,16 +9614,17 @@ impl Worker for MetalWorker {
                 }
                 let lead = self.lead_of(behind, req_ids_in_order)?;
                 let read = self.arm_read(|read| {
-                    read.armed = Some(ArmedRead {
-                        done: Arc::new(done),
-                        argmax,
-                        kind: ReadKind::Plain { lead },
-                    });
+                    read.rows.clear();
                     for i in (0..num_reqs).filter(emits) {
                         read.rows.push((req_ids_in_order[i], sampled_rows.last_of(i)));
                     }
+                    ArmedRead {
+                        done: Arc::new(done),
+                        argmax,
+                        kind: ReadKind::Plain { lead },
+                    }
                 })?;
-                self.in_flight.push_back(Arc::clone(&read));
+                self.in_flight.push_back(read.clone());
                 out.rearm_readback(
                     (0..num_reqs).filter(emits).map(|i| req_ids_in_order[i]),
                     read,
@@ -9981,8 +9972,8 @@ impl Worker for MetalWorker {
         // A step committed without waiting for it finishes before what it reads
         // is released.
         let steps = self.in_flight.drain(..);
-        for done in steps.filter_map(|step| step.armed.as_ref().map(|a| Arc::clone(&a.done))) {
-            if let Err(e) = done.wait() {
+        for step in steps {
+            if let Err(e) = step.step().done.wait() {
                 tracing::warn!("deferred forward failed at shutdown: {e}");
             }
         }

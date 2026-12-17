@@ -624,8 +624,18 @@ pub struct ModelRunnerOutput {
 /// rows (a row a request, in `req_ids` order, laid empty) and its drafts into its draft rows. `Err`
 /// if that work failed. A worker keeps its readbacks in a ring made once ([`Readbacks`]) and re-arms
 /// one a step, so a deferred step allocates nothing for its read.
-pub trait StepReadback: Send + Sync {
-    fn read_into(&self, rows: &mut StepTokens, drafts: &mut DraftRows) -> Result<(), String>;
+///
+/// `Self` is a readback's room, kept across the steps it reads; [`Self::Step`] is what it reads
+/// while held, the step's own, let go once nothing holds it ([`Readbacks::sweep`]).
+pub trait StepReadback: Send + Sync + 'static {
+    /// The step a held read reads: what it keeps alive until it is let go.
+    type Step: Send + Sync + 'static;
+    fn read_into(
+        &self,
+        step: &Self::Step,
+        rows: &mut StepTokens,
+        drafts: &mut DraftRows,
+    ) -> Result<(), String>;
 }
 
 /// ⭐ HOW MANY STEPS' READS CAN BE HELD AT ONCE, the engine's fact, stated once for every worker:
@@ -637,43 +647,109 @@ pub trait StepReadback: Send + Sync {
 /// nothing holds any more.
 pub const READBACK_DEPTH: usize = 2 * scratchy_core_common::STEPS_IN_FLIGHT.get() + 2;
 
+/// One readback of a [`Readbacks`] ring: its room, and the step it reads while held. Only the
+/// ring sees one: every holder holds an [`Armed`].
+struct ReadSlot<R: StepReadback> {
+    room: R,
+    /// `None` only once [`Readbacks::sweep`] let it go, which it does only to a slot nothing
+    /// holds — and [`Readbacks::open`] arms it before it hands it out.
+    step: Option<R::Step>,
+}
+
+impl<R: StepReadback> ReadSlot<R> {
+    /// The step it reads: one an [`Armed`] reaches is armed, since the ring disarms only a slot
+    /// that no [`Armed`] or output's read holds (`Arc::get_mut`).
+    fn step(&self) -> &R::Step {
+        match &self.step {
+            Some(step) => step,
+            None => unreachable!("a held readback is armed"),
+        }
+    }
+}
+
+/// A held read as an output's resolve reads it, whatever its worker ([`D2hResolve::Readback`]).
+trait HeldRead: Send + Sync {
+    fn read_into(&self, rows: &mut StepTokens, drafts: &mut DraftRows) -> Result<(), String>;
+}
+
+impl<R: StepReadback> HeldRead for ReadSlot<R> {
+    fn read_into(&self, rows: &mut StepTokens, drafts: &mut DraftRows) -> Result<(), String> {
+        self.room.read_into(self.step(), rows, drafts)
+    }
+}
+
+/// ⭐ AN ARMED READ: a readback of a [`Readbacks`] ring as every holder holds it — the step it
+/// reads always there. Minted only by [`Readbacks::open`], and while one exists the ring cannot
+/// let its step go ([`Readbacks::sweep`]).
+pub struct Armed<R: StepReadback>(std::sync::Arc<ReadSlot<R>>);
+
+impl<R: StepReadback> Clone for Armed<R> {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl<R: StepReadback> Armed<R> {
+    /// Its room, as its arming wrote it.
+    pub fn room(&self) -> &R {
+        &self.0.room
+    }
+
+    /// The step it reads.
+    pub fn step(&self) -> &R::Step {
+        self.0.step()
+    }
+
+    /// Its step's tokens into `rows` and drafts into `drafts` ([`StepReadback::read_into`]).
+    pub fn read_into(&self, rows: &mut StepTokens, drafts: &mut DraftRows) -> Result<(), String> {
+        self.0.read_into(rows, drafts)
+    }
+}
+
 /// ⭐ A WORKER'S READBACKS, a ring of [`READBACK_DEPTH`] made when the worker is, opened in turn:
 /// each step's read is the one the step [`READBACK_DEPTH`] steps before it used, re-armed in
 /// place ([`Self::open`]).
-pub struct Readbacks<R> {
-    ring: [std::sync::Arc<R>; READBACK_DEPTH],
+pub struct Readbacks<R: StepReadback> {
+    ring: [std::sync::Arc<ReadSlot<R>>; READBACK_DEPTH],
     /// The steps opened so far: the next opens `ring[opened % READBACK_DEPTH]`.
     opened: usize,
 }
 
-impl<R: StepReadback + 'static> Readbacks<R> {
-    /// The ring, each readback made by `make`.
+impl<R: StepReadback> Readbacks<R> {
+    /// The ring, each readback's room made by `make`, none armed.
     pub fn new(mut make: impl FnMut() -> R) -> Self {
         Self {
-            ring: std::array::from_fn(|_| std::sync::Arc::new(make())),
+            ring: std::array::from_fn(|_| {
+                std::sync::Arc::new(ReadSlot {
+                    room: make(),
+                    step: None,
+                })
+            }),
             opened: 0,
         }
     }
 
-    /// The next readback in turn, re-armed by `arm` in place.
+    /// The next readback in turn, armed with the step `arm` returns, which writes its room in
+    /// place.
     ///
     /// # Panics
     /// If something still holds it: a read held past the [`READBACK_DEPTH`] steps the engine's
     /// pipeline keeps — an engine whose depth that constant does not state.
-    pub fn open(&mut self, arm: impl FnOnce(&mut R)) -> std::sync::Arc<R> {
+    pub fn open(&mut self, arm: impl FnOnce(&mut R) -> R::Step) -> Armed<R> {
         let slot = &mut self.ring[self.opened % READBACK_DEPTH];
         self.opened = self.opened.wrapping_add(1);
-        arm(std::sync::Arc::get_mut(slot)
-            .expect("a read is held no longer than READBACK_DEPTH steps"));
-        std::sync::Arc::clone(slot)
+        let read = std::sync::Arc::get_mut(slot)
+            .expect("a read is held no longer than READBACK_DEPTH steps");
+        read.step = Some(arm(&mut read.room));
+        Armed(std::sync::Arc::clone(slot))
     }
 
-    /// Every readback no output holds any more, disarmed in place by `disarm`: what an armed one
-    /// keeps alive (the step's buffers) is let go once the step is read.
-    pub fn sweep(&mut self, mut disarm: impl FnMut(&mut R)) {
+    /// Every readback nothing holds any more lets its step go: what a held one keeps alive (the
+    /// step's buffers) is released once the step is read.
+    pub fn sweep(&mut self) {
         for read in &mut self.ring {
             if let Some(read) = std::sync::Arc::get_mut(read) {
-                disarm(read);
+                read.step = None;
             }
         }
     }
@@ -692,8 +768,11 @@ pub enum D2hResolve {
     /// Its worker's drain lands the step's tokens; resolving knocks for them and waits.
     Landed(LandedTokens),
     /// Its worker's readback waits for the step's device work and reads it back.
-    Readback(std::sync::Arc<dyn StepReadback>),
+    Readback(HeldReadback),
 }
+
+/// An [`Armed`] read as an output holds it, its worker's type erased.
+pub struct HeldReadback(std::sync::Arc<dyn HeldRead>);
 
 impl std::fmt::Debug for ModelRunnerOutput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -739,7 +818,9 @@ impl ModelRunnerOutput {
         match self.d2h_resolver.take() {
             None => {}
             Some(D2hResolve::Landed(landed)) => landed.resolve(&mut self.tokens)?,
-            Some(D2hResolve::Readback(read)) => read.read_into(&mut self.tokens, &mut self.drafts)?,
+            Some(D2hResolve::Readback(HeldReadback(read))) => {
+                read.read_into(&mut self.tokens, &mut self.drafts)?
+            }
         }
         Ok(())
     }
@@ -824,13 +905,13 @@ impl ModelRunnerOutput {
 
     /// ⭐ RE-ARM THE OUTPUT AS A DEFERRED ONE, in place: the rows laid empty, one per request in
     /// `req_ids` order, for `read` to write when the step is resolved ([`Self::resolve`]).
-    pub fn rearm_readback(
+    pub fn rearm_readback<R: StepReadback>(
         &mut self,
         req_ids: impl IntoIterator<Item = RequestId>,
-        read: std::sync::Arc<dyn StepReadback>,
+        read: Armed<R>,
     ) {
         self.lay(req_ids);
-        self.d2h_resolver = Some(D2hResolve::Readback(read));
+        self.d2h_resolver = Some(D2hResolve::Readback(HeldReadback(read.0)));
     }
 
     /// THE ONE LAYING OF AN OUTPUT: every field emptied, its buffers kept — named field by field, so a
@@ -1500,18 +1581,24 @@ mod tests {
     /// the resolve writes the step's rows and drafts in place.
     #[test]
     fn a_readback_is_rearmed_once_no_output_holds_it() {
-        struct Fixed(u32);
+        struct Fixed;
         impl StepReadback for Fixed {
-            fn read_into(&self, rows: &mut StepTokens, drafts: &mut DraftRows) -> Result<(), String> {
-                push_one_per_row(rows, [self.0]);
+            type Step = u32;
+            fn read_into(
+                &self,
+                step: &u32,
+                rows: &mut StepTokens,
+                drafts: &mut DraftRows,
+            ) -> Result<(), String> {
+                push_one_per_row(rows, [*step]);
                 drafts.mark_drafted();
                 Ok(())
             }
         }
-        let mut ring = Readbacks::<Fixed>::new(|| Fixed(0));
+        let mut ring = Readbacks::new(|| Fixed);
         let r1 = RequestId::mint();
         let mut held = StepCarrier::new(OutputBound::new(1, 0));
-        let read = ring.open(|f| f.0 = 7);
+        let read = ring.open(|_| 7);
         held.out.rearm_readback([r1], read);
         held.resolve();
         let settled = held.settle().expect("the read succeeds");
@@ -1520,16 +1607,17 @@ mod tests {
         // Every step after it re-arms the next in turn, and the ring comes round to the first,
         // which the resolved output no longer holds.
         for step in 1..=READBACK_DEPTH {
-            drop(ring.open(|f| f.0 = step as u32));
+            drop(ring.open(|_| step as u32));
         }
-        let held = ring.open(|f| f.0 = 9);
-        ring.sweep(|f| f.0 = 0);
+        let held = ring.open(|_| 9);
+        ring.sweep();
         let (mut rows, mut drafts) = (
             StepTokens::of(&[&[]], 0),
             DraftRows::with_room(OutputBound::new(1, 0)),
         );
         held.read_into(&mut rows, &mut drafts).expect("reads");
-        assert_eq!(&rows[0], &[9], "a held readback is never disarmed");
+        assert_eq!(&rows[0], &[9], "a held readback is never let go");
+        assert_eq!(*held.step(), 9);
     }
 
     #[test]

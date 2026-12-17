@@ -7799,7 +7799,11 @@ mod tests {
         steps: usize,
         streamed: Arc<std::sync::atomic::AtomicUsize>,
         stalls: Arc<std::sync::atomic::AtomicUsize>,
+        readbacks: scratchy_serving_engine::executor::Readbacks<DeviceReads>,
     }
+
+    /// A [`DeviceStepExecutor`]'s readbacks: each holds its step's [`DeviceRead`].
+    struct DeviceReads;
 
     /// A device step's read: its tokens, once the step loop has streamed every step before it —
     /// or a second has passed, a stall it counts.
@@ -7810,12 +7814,21 @@ mod tests {
         stalls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    impl scratchy_serving_engine::executor::StepReadback for DeviceRead {
+    impl scratchy_serving_engine::executor::StepReadback for DeviceReads {
+        type Step = DeviceRead;
         fn read_into(
             &self,
+            step: &DeviceRead,
             rows: &mut scratchy_serving_engine::executor::StepTokens,
             _drafts: &mut scratchy_serving_engine::executor::DraftRows,
         ) -> Result<(), String> {
+            step.read_into(rows);
+            Ok(())
+        }
+    }
+
+    impl DeviceRead {
+        fn read_into(&self, rows: &mut scratchy_serving_engine::executor::StepTokens) {
             use std::sync::atomic::Ordering::SeqCst;
             std::thread::sleep(Duration::from_millis(2));
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -7827,7 +7840,6 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             scratchy_serving_engine::executor::push_one_per_row(rows, self.tokens.iter().copied());
-            Ok(())
         }
     }
 
@@ -7853,8 +7865,9 @@ mod tests {
                 streamed: Arc::clone(&self.streamed),
                 stalls: Arc::clone(&self.stalls),
             };
+            let read = self.readbacks.open(|_| read);
             let ids = out.req_ids.clone();
-            out.rearm_readback(ids, Arc::new(read));
+            out.rearm_readback(ids, read);
             Ok(())
         }
 
@@ -7894,7 +7907,11 @@ mod tests {
         pending: std::collections::VecDeque<PendingStep>,
         events: Arc<std::sync::Mutex<Vec<String>>>,
         answered: Arc<std::sync::atomic::AtomicUsize>,
+        readbacks: scratchy_serving_engine::executor::Readbacks<KnockedReads>,
     }
+
+    /// A [`KnockingExecutor`]'s readbacks: each holds its step's [`KnockedRead`].
+    struct KnockedReads;
 
     /// One deferred step the double holds until its drain looks at it: its owed piece,
     /// its tokens (what the drain lands), and its step number.
@@ -7912,21 +7929,23 @@ mod tests {
         answered: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    impl scratchy_serving_engine::executor::StepReadback for KnockedRead {
+    impl scratchy_serving_engine::executor::StepReadback for KnockedReads {
+        type Step = KnockedRead;
         fn read_into(
             &self,
+            read: &KnockedRead,
             rows: &mut scratchy_serving_engine::executor::StepTokens,
             _drafts: &mut scratchy_serving_engine::executor::DraftRows,
         ) -> Result<(), String> {
-            let step = self.step;
-            let landed = (self.landed.lock().unwrap().take()).ok_or("read twice")?;
-            self.events.lock().unwrap().push(format!("knock:{step}"));
+            let step = read.step;
+            let landed = (read.landed.lock().unwrap().take()).ok_or("read twice")?;
+            read.events.lock().unwrap().push(format!("knock:{step}"));
             // A refused knock is the teardown race, not a lost step: the door's weak sender
             // refuses exactly when the executor thread has finished its shutdown, and the
             // refusal is the resolver's answer — never parked.
             let answer = landed.resolve(rows);
-            self.events.lock().unwrap().push(format!("answer:{step}"));
-            self.answered
+            read.events.lock().unwrap().push(format!("answer:{step}"));
+            read.answered
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             answer
         }
@@ -7970,8 +7989,9 @@ mod tests {
                 events: Arc::clone(&self.events),
                 answered: Arc::clone(&self.answered),
             };
+            let read = self.readbacks.open(|_| read);
             let ids = out.req_ids.clone();
-            out.rearm_readback(ids, Arc::new(read));
+            out.rearm_readback(ids, read);
             Ok(())
         }
 
@@ -8034,6 +8054,7 @@ mod tests {
             steps: 0,
             streamed: Arc::clone(&streamed),
             stalls: Arc::clone(&stalls),
+            readbacks: scratchy_serving_engine::executor::Readbacks::new(|| DeviceReads),
         };
         // The scheduler's own flag too: a step is scheduled behind the one in flight, so the
         // loop's wait for its result is ready at once, as a device step's is.
@@ -8093,6 +8114,7 @@ mod tests {
                 pending: Default::default(),
                 events: Arc::clone(&events),
                 answered: Arc::clone(&answered),
+                readbacks: scratchy_serving_engine::executor::Readbacks::new(|| KnockedReads),
             };
             // The scheduler's own flag too: a step is scheduled behind the one in flight, which is
             // what puts execute(N+1) on the executor thread before N's resolver knocks.
