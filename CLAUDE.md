@@ -191,6 +191,29 @@ The macOS metal CI job runs locally via `scripts/act-local.sh` when present.
 See [`README.md`](README.md) (Building), [`docs/BUILD.md`](docs/BUILD.md), and
 [`docs/MODELS.md`](docs/MODELS.md) for detail.
 
+## Purity metric (`crates/testing/purity`)
+Every pull request is judged by it: CI fails on any leaf that regresses against the base
+(re-measured with the PR's meters), and on a description that misstates the PR's effect.
+```bash
+cargo test -p scratchy-purity                         # the pins and score.txt hold (Rust CI)
+cargo run -p scratchy-purity -- check                 # which sites differ from their pins
+cargo run -p scratchy-purity -- bless                 # re-pin every leaf, re-score score.txt
+cargo run -p scratchy-purity -- report upstream/main  # regressions against main (purity.yml)
+cargo run -p scratchy-purity -- effect upstream/main  # the block for the PR description
+```
+- **A change that moves a leaf** (fixes a site, or adds one the report then refuses): run `bless`,
+  commit `crates/testing/purity/{debt,epoch.txt,score.txt}`, and paste `effect`'s output, verbatim,
+  into the PR description. A change that moves no leaf may leave it out; a stated block must be
+  the measured one. When main's metric moves, re-run `effect` and re-paste.
+- `bless` never excuses a rise: `report` compares against the base, not against the pins.
+- **A meter change** (anything under `crates/testing/purity/src`) needs `bless` too (the anchors
+  carry a hash of the meters). A meter that stops counting sites the base counted fails unless the
+  PR adds a not-site, `crates/testing/purity/not-sites/<leaf>/<name>.txt` (first line: the path to
+  plant it at; the rest: its text), that the base's own meter counts and the new one does not.
+- `epoch <rev>` moves the anchors, resetting the score to 0 there: never as part of a fix.
+- `<base>` is the revision the PR merges into: `upstream/main` in a clone whose `upstream` fetches
+  `AI-native-Systems-Research/scratchy`, `origin/main` in one where `origin` does.
+
 ## Commits & PR titles
 Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) for
 both, scoped to the crate or area touched (`fix(metal): ...`).

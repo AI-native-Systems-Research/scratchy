@@ -51,6 +51,23 @@ tar -xf "$s/src.tar" -C "$s/src"
   A PR below main's bar is a finding even if it's internally consistent.
 - **Main's known debt is not precedent.** Where main itself breaks a rule (the rule says so, as P9 does), a PR that copies or extends that code is a finding. Don't cite it as the bar, and don't flag main's existing code in a PR's audit.
 
+### Using the metric in an audit
+
+From the PR's worktree at the pinned SHA (`<up>` is the remote that fetches upstream):
+
+```bash
+cargo run -p scratchy-purity -- report <up>/main   # regressions, and the meters that see less
+cargo run -p scratchy-purity -- effect <up>/main   # the block the description must state
+```
+
+- Cite every regression the report lists; it is already a CI failure.
+- The description's `<!-- purity effect -->` block must equal `effect`'s output. A PR that moves a
+  leaf and states none, or states another, fails `purity.yml`.
+- A PR that touches `crates/testing/purity/src` changes a meter. Read the fixture change
+  (`src/fixtures.rs`), and every added not-site (`not-sites/<leaf>/*.txt`): it must be a real false
+  positive, the shape the old meter counted by mistake, not a site renamed out of view.
+- An `epoch.txt` commit change resets the score; it is never part of a fix.
+
 ## 1. The rules
 
 Each rule lists the tells (what to grep) and the fix shape to name. Rank fixes as:
