@@ -66,6 +66,9 @@ cargo run -p scratchy-purity -- effect <up>/main   # the block the description m
 - A PR that touches `crates/testing/purity/src` changes a meter. Read the fixture change
   (`src/fixtures.rs`), and every added not-site (`not-sites/<leaf>/*.txt`): it must be a real false
   positive, the shape the old meter counted by mistake, not a site renamed out of view.
+- A PR that changes `KernelId::work` (`backends/metal/crates/metal/src/tape/lowered.rs`) changes the
+  Copies meter. A kernel is `Moves` when every value it writes is one it read, unchanged. Read its
+  shader before accepting a move to `Computes`.
 
 ## 1. The rules
 

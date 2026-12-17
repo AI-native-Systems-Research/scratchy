@@ -81,10 +81,78 @@ pub(crate) fn repo() -> PathBuf {
 /// The files each reader read, each with its place.
 pub(crate) type Read = BTreeMap<Reader, BTreeMap<String, Place>>;
 
-/// One measurement of a tree: every leaf's sites, and the files each reader read.
+/// One model's baked tapes, as a [`Meter::Golden`] leaf's golden pins them: every command they
+/// run, those that are the leaf's sites, and the kernels they run that are no site.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Tapes {
+    pub(crate) commands: usize,
+    pub(crate) sites: usize,
+    pub(crate) clean: std::collections::BTreeSet<String>,
+}
+
+/// Each [`Meter::Golden`] leaf's models, by name.
+pub(crate) type Goldens = BTreeMap<Leaf, BTreeMap<String, Tapes>>;
+
+/// One measurement of a tree: every leaf's sites, the files each reader read, and each golden
+/// leaf's models.
 pub(crate) struct Measurement {
     pub(crate) sites: Measured,
     pub(crate) read: Read,
+    pub(crate) goldens: Goldens,
+}
+
+/// A golden leaf's models, each with its sites, from the golden's text: one
+/// `<model>  <commands> <kernel>:<n> … ~<kernel> …` line per model, each `~` kernel one the tapes
+/// run that is no site.
+fn golden(leaf: Leaf, path: &str, text: &str, sites: &mut Vec<Site>) -> BTreeMap<String, Tapes> {
+    let mut models = BTreeMap::new();
+    for (i, line) in text.lines().enumerate() {
+        let bad = || {
+            panic!(
+                "{path}:{}: not `<model>  <commands> <kernel>:<n> … ~<kernel> …`: {line}",
+                i + 1
+            )
+        };
+        let Some((model, row)) = line.split_once("  ") else {
+            bad()
+        };
+        let mut words = row.split_whitespace();
+        let Some(Ok(commands)) = words.next().map(str::parse::<usize>) else {
+            bad()
+        };
+        let mut n_sites = 0;
+        let mut clean = std::collections::BTreeSet::new();
+        for word in words {
+            if let Some(kernel) = word.strip_prefix('~') {
+                clean.insert(kernel.to_string());
+                continue;
+            }
+            let Some((kernel, Ok(n))) = word.split_once(':').map(|(k, n)| (k, n.parse::<usize>()))
+            else {
+                bad()
+            };
+            n_sites += n;
+            for _ in 0..n {
+                sites.push(Site {
+                    leaf,
+                    file: path.to_string(),
+                    owner: format!("{model} {kernel}"),
+                    line: i + 1,
+                    note: format!("`{kernel}` in {model}'s tapes"),
+                    place: Place::Library,
+                });
+            }
+        }
+        models.insert(
+            model.to_string(),
+            Tapes {
+                commands,
+                sites: n_sites,
+                clean,
+            },
+        );
+    }
+    models
 }
 
 /// Every leaf's sites in the tree at `repo`, and the files each reader read.
@@ -153,6 +221,13 @@ pub(crate) fn measure(repo: &Path) -> Measurement {
         }
     }
     bodies.retain(|b| !in_test_mod(&b.file));
+    let mut goldens = Goldens::new();
+    for leaf in Leaf::ALL {
+        if let Meter::Golden(path) = leaf.spec().meter {
+            let text = std::fs::read_to_string(repo.join(path)).unwrap_or_default();
+            goldens.insert(leaf, golden(leaf, path, &text, &mut sites));
+        }
+    }
     duplicates(bodies, &mut sites);
     for blind in BLIND {
         sites.push(Site {
@@ -168,7 +243,7 @@ pub(crate) fn measure(repo: &Path) -> Measurement {
     for s in sites {
         let counted = match s.leaf.spec().meter {
             Meter::Counted(Scope::Library, _) => s.place == Place::Library,
-            Meter::Counted(Scope::All, _) | Meter::Blind => true,
+            Meter::Counted(Scope::All, _) | Meter::Golden(_) | Meter::Blind => true,
         };
         if counted {
             let by_key = measured.entry(s.leaf).or_default();
@@ -184,6 +259,7 @@ pub(crate) fn measure(repo: &Path) -> Measurement {
     Measurement {
         sites: measured,
         read,
+        goldens,
     }
 }
 
@@ -212,7 +288,7 @@ fn duplicates(bodies: Vec<Body>, sites: &mut Vec<Site>) {
 pub(crate) fn check(repo: &Path) -> Vec<String> {
     let measurement = measure(repo);
     let mut failures = Vec::new();
-    for (leaf, by_key) in &measurement.sites {
+    for (leaf, by_key) in measurement.sites.iter().filter(|(l, _)| l.pinned_here()) {
         let found = debt::counts(by_key);
         let Some(pinned) = debt::read(repo, *leaf) else {
             failures.push(format!("{}: no pin file", leaf.file_name()));

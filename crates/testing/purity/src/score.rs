@@ -1,16 +1,18 @@
-//! The purity score: how pure the tree is, from 0 to 100, as the share of files that obey the
-//! rules.
+//! The purity score: how pure the tree is, from 0 to 100, as the share of what the rules read that
+//! obeys them.
 //!
-//! - A leaf's score is the share of the files its meter reads (in its scope) that hold none of its
-//!   sites: `100 × (1 − dirty / read)`.
-//! - A component's score is the share of the files any of its leaves reads that hold no site of
-//!   any of them, and the uber score is the share of the files any leaf reads that hold no site at
-//!   all: a file is pure only if it obeys every metered rule that reads it.
+//! - A unit is a file, or one model's baked tapes (a [`Meter::Golden`] leaf's). A file is clean of
+//!   a leaf when it holds none of its sites; a model's tapes are as clean as their share of
+//!   commands that are no site.
+//! - A leaf's score is the clean share of the units it reads: `100 × (1 − dirty / read)` over files.
+//! - A component's score is the clean share of the units any of its leaves reads, and the uber
+//!   score of the units any leaf reads, each unit as clean as the least clean leaf that reads it: a
+//!   file is pure only if it obeys every metered rule that reads it.
 //! - A clause nothing meters yet has no score: it is reported as coverage (the clauses metered, of
 //!   all clauses), never counted as pure or impure.
 //!
-//! Every score is a share of files, so no count is ever added to a count of another unit, and a
-//! file is counted once however many sites it holds.
+//! Every score is a share of units, so no count is ever added to a count of another unit, and a
+//! unit is counted once however many sites it holds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -24,25 +26,43 @@ use crate::tree::Place;
 /// score in its diff, and `git log -p` of the file is the score's history.
 pub(crate) const SCORE: &str = "crates/testing/purity/score.txt";
 
-/// One counted leaf: its sites, the files holding them, and the files its meter read.
+/// What a leaf scores over: files, or a golden's models.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Units {
+    /// The files its meter read, `dirty` of them holding a site.
+    Files { dirty: usize },
+    /// Each model's baked tapes, `commands` commands in all, of which the sites are some.
+    Tapes { commands: usize },
+}
+
+/// One counted leaf: its sites, what it scores over, how many of them, and how much of them is
+/// clean (a whole file, or a model's share of commands that are no site).
 pub(crate) struct LeafScore {
     pub(crate) sites: usize,
-    pub(crate) dirty: usize,
+    pub(crate) units: Units,
     pub(crate) read: usize,
+    clean: f64,
 }
 
 impl LeafScore {
-    /// The share of the files read that hold none of the leaf's sites, out of 100; `None` when
-    /// the meter read no file.
+    /// The clean share of what the leaf read, out of 100; `None` when it read nothing.
     pub(crate) fn score(&self) -> Option<f64> {
-        (self.read > 0).then(|| 100.0 * (1.0 - self.dirty as f64 / self.read as f64))
+        (self.read > 0).then(|| 100.0 * self.clean / self.read as f64)
+    }
+
+    /// What it read and how much of it holds a site, as the effect block states it.
+    pub(crate) fn extent(&self) -> String {
+        match self.units {
+            Units::Files { dirty } => format!("{dirty} of {} files", self.read),
+            Units::Tapes { commands } => format!("{commands} commands of {} models", self.read),
+        }
     }
 }
 
 /// The tree's score.
 pub(crate) struct Score {
     pub(crate) leaves: BTreeMap<Leaf, LeafScore>,
-    /// Each component's score; `None` for one with no counted leaf that read a file.
+    /// Each component's score; `None` for one with no counted leaf that read anything.
     pub(crate) components: Vec<(Component, Option<f64>)>,
     pub(crate) total: f64,
     /// The clauses some leaf meters, and all the clauses.
@@ -50,63 +70,77 @@ pub(crate) struct Score {
     pub(crate) clauses: usize,
 }
 
-/// One counted leaf's files: those its meter read, in its scope, and those holding its sites.
-struct Files<'a> {
-    read: BTreeSet<&'a String>,
-    dirty: BTreeSet<&'a String>,
-}
+/// One leaf's units, each with its clean share: 1 for a file with no site, 0 for one with any, and
+/// a model's share of commands that are no site.
+type Clean<'a> = BTreeMap<&'a str, f64>;
 
-/// The share of `read` that is not in `dirty`, out of 100; `None` when nothing was read.
-fn share<'a>(
-    read: impl IntoIterator<Item = &'a String>,
-    dirty: impl IntoIterator<Item = &'a String>,
-) -> Option<f64> {
-    let read: BTreeSet<&String> = read.into_iter().collect();
-    let dirty: BTreeSet<&String> = dirty.into_iter().filter(|f| read.contains(f)).collect();
-    (!read.is_empty()).then(|| 100.0 * (1.0 - dirty.len() as f64 / read.len() as f64))
+/// The clean share of the units any of `chosen` reads, out of 100, a unit counting as clean as
+/// the least clean leaf that reads it says; `None` when none reads anything.
+fn share<'a>(chosen: impl IntoIterator<Item = &'a Clean<'a>>) -> Option<f64> {
+    let mut units: Clean = BTreeMap::new();
+    for clean in chosen {
+        for (unit, c) in clean {
+            let least = units.entry(unit).or_insert(1.0);
+            *least = least.min(*c);
+        }
+    }
+    (!units.is_empty()).then(|| 100.0 * units.values().sum::<f64>() / units.len() as f64)
 }
 
 /// The score of one measurement.
 pub(crate) fn of(m: &Measurement) -> Score {
-    let mut files: BTreeMap<Leaf, Files> = BTreeMap::new();
+    let mut cleans: BTreeMap<Leaf, Clean> = BTreeMap::new();
     let mut leaves = BTreeMap::new();
     for leaf in Leaf::ALL {
-        let Meter::Counted(scope, readers) = leaf.spec().meter else {
-            continue;
-        };
-        let in_scope = |place: &Place| match scope {
-            Scope::Library => *place == Place::Library,
-            Scope::All => true,
-        };
-        let read: BTreeSet<&String> = readers
-            .iter()
-            .filter_map(|r| m.read.get(r))
-            .flatten()
-            .filter(|(_, place)| in_scope(place))
-            .map(|(file, _)| file)
-            .collect();
         let by_key = &m.sites[&leaf];
-        let dirty: BTreeSet<&String> = by_key.keys().map(|k| &k.file).collect();
+        let sites = by_key.values().map(Vec::len).sum();
+        let (clean, units): (Clean, Units) = match leaf.spec().meter {
+            Meter::Blind => continue,
+            Meter::Counted(scope, readers) => {
+                let in_scope = |place: &Place| match scope {
+                    Scope::Library => *place == Place::Library,
+                    Scope::All => true,
+                };
+                let read: BTreeSet<&String> = readers
+                    .iter()
+                    .filter_map(|r| m.read.get(r))
+                    .flatten()
+                    .filter(|(_, place)| in_scope(place))
+                    .map(|(file, _)| file)
+                    .collect();
+                let dirty: BTreeSet<&String> = by_key
+                    .keys()
+                    .map(|k| &k.file)
+                    .filter(|f| read.contains(f))
+                    .collect();
+                let clean = (read.iter())
+                    .map(|f| (f.as_str(), if dirty.contains(f) { 0.0 } else { 1.0 }))
+                    .collect();
+                (clean, Units::Files { dirty: dirty.len() })
+            }
+            Meter::Golden(_) => {
+                let models = m.goldens.get(&leaf);
+                let clean = (models.into_iter().flatten())
+                    .filter(|(_, t)| t.commands > 0)
+                    .map(|(model, t)| (model.as_str(), 1.0 - t.sites as f64 / t.commands as f64))
+                    .collect();
+                let commands = models.into_iter().flatten().map(|(_, t)| t.commands).sum();
+                (clean, Units::Tapes { commands })
+            }
+        };
         leaves.insert(
             leaf,
             LeafScore {
-                sites: by_key.values().map(Vec::len).sum(),
-                dirty: dirty.len(),
-                read: read.len(),
+                sites,
+                units,
+                read: clean.len(),
+                clean: clean.values().sum(),
             },
         );
-        files.insert(leaf, Files { read, dirty });
+        cleans.insert(leaf, clean);
     }
     let union = |pick: &dyn Fn(&Leaf) -> bool| {
-        let chosen: Vec<&Files> = files
-            .iter()
-            .filter(|(l, _)| pick(l))
-            .map(|(_, f)| f)
-            .collect();
-        share(
-            chosen.iter().flat_map(|f| f.read.iter().copied()),
-            chosen.iter().flat_map(|f| f.dirty.iter().copied()),
-        )
+        share(cleans.iter().filter(|(l, _)| pick(l)).map(|(_, c)| c))
     };
     let components: Vec<(Component, Option<f64>)> = Component::ALL
         .iter()
@@ -140,12 +174,11 @@ pub(crate) fn render(score: &Score) -> String {
     }
     for (leaf, s) in &score.leaves {
         text.push_str(&format!(
-            "{}\t{}\t{} sites in {} of {} files\n",
+            "{}\t{}\t{} sites in {}\n",
             shown(s.score()),
             leaf.spec().stem,
             s.sites,
-            s.dirty,
-            s.read
+            s.extent()
         ));
     }
     text

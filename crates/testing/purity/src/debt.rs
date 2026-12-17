@@ -59,7 +59,7 @@ pub(crate) fn read(repo: &Path, leaf: Leaf) -> Option<Pins> {
 pub(crate) fn write_all(repo: &Path, measured: &Measured) {
     let dir = repo.join(DIR);
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-    for (leaf, by_key) in measured {
+    for (leaf, by_key) in measured.iter().filter(|(l, _)| l.pinned_here()) {
         let path = dir.join(leaf.file_name());
         std::fs::write(&path, render(&counts(by_key)))
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));

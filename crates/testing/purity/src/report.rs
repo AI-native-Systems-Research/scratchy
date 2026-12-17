@@ -65,9 +65,13 @@ fn compared(repo: &Path, base: &str) -> Compared {
     let mut regressions = Vec::new();
     let mut changes = Vec::new();
     let mut unseen = Vec::new();
+    let head_measurement = measure(repo);
     for (leaf, by_key) in measured {
-        let head = debt::read(repo, *leaf)
-            .unwrap_or_else(|| panic!("{}: no pin file; run `purity bless`", leaf.file_name()));
+        let head = match leaf.spec().meter {
+            Meter::Golden(_) => debt::counts(&head_measurement.sites[leaf]),
+            Meter::Counted(..) | Meter::Blind => debt::read(repo, *leaf)
+                .unwrap_or_else(|| panic!("{}: no pin file; run `purity bless`", leaf.file_name())),
+        };
         let path = format!("{}/{}", debt::DIR, leaf.file_name());
         let pinned_at_base = (!unpinned).then(|| {
             git::show(repo, base, &path)
@@ -83,6 +87,22 @@ fn compared(repo: &Path, base: &str) -> Compared {
         match (leaf.spec().meter, &pinned_at_base) {
             (Meter::Blind, _) => {
                 blind(*leaf, &before, &head, &tags, &mut regressions, &mut changes)
+            }
+            // A golden the base has no line of is a meter new here: the base's tapes were never
+            // counted, and the target's test holds the golden to every model in its scope.
+            (Meter::Golden(path), _) if base_measurement.goldens[leaf].is_empty() => {
+                changes.push(format!("- `{path}`: metered from here on"));
+            }
+            (Meter::Golden(path), _) => {
+                compare(*leaf, &before, &head, &mut regressions, &mut changes);
+                narrowed(
+                    path,
+                    *leaf,
+                    &base_measurement.goldens[leaf],
+                    &head_measurement.goldens[leaf],
+                    by_key,
+                    &mut regressions,
+                );
             }
             (Meter::Counted(..), pinned) => {
                 compare(*leaf, &before, &head, &mut regressions, &mut changes);
@@ -106,7 +126,6 @@ fn compared(repo: &Path, base: &str) -> Compared {
     if !unpinned {
         removed(repo, base, &mut regressions);
     }
-    let head_measurement = measure(repo);
     let base_score = score::of(&base_measurement);
     let head_score = score::of(&head_measurement);
     fell(
@@ -303,9 +322,61 @@ fn with_deleted(base: &Measurement, head: &Measurement) -> Measurement {
                 .insert(file.clone(), *place);
         }
     }
+    let mut goldens = head.goldens.clone();
+    for (leaf, models) in &base.goldens {
+        let here = goldens.entry(*leaf).or_default();
+        for (model, tapes) in models {
+            here.entry(model.clone()).or_insert(crate::Tapes {
+                commands: tapes.commands,
+                ..crate::Tapes::default()
+            });
+        }
+    }
     Measurement {
         sites: head.sites.clone(),
         read,
+        goldens,
+    }
+}
+
+/// Each model whose golden sites a narrowed meter lost: a kernel the base counted that the tapes
+/// still run, now as no site (a reclassified kernel, whatever else the change fused away), or
+/// sites that fell by more than the commands did (a fused-away move takes its command with it).
+fn narrowed(
+    path: &str,
+    leaf: Leaf,
+    base: &BTreeMap<String, crate::Tapes>,
+    head: &BTreeMap<String, crate::Tapes>,
+    base_sites: &BTreeMap<Key, Vec<crate::Site>>,
+    regressions: &mut Vec<String>,
+) {
+    for (model, b) in base {
+        let Some(h) = head.get(model) else {
+            continue;
+        };
+        let prefix = format!("{model} ");
+        for key in base_sites.keys() {
+            let Some(kernel) = key.owner.strip_prefix(&prefix) else {
+                continue;
+            };
+            if h.clean.contains(kernel) {
+                regressions.push(format!(
+                    "- `{path}`: {model} runs `{kernel}`, a site of `{}` at the base, as no site \
+                     here: the meter narrowed",
+                    leaf.file_name()
+                ));
+            }
+        }
+        let (fell, shed) = (
+            b.sites.saturating_sub(h.sites),
+            b.commands.saturating_sub(h.commands),
+        );
+        if fell > shed {
+            regressions.push(format!(
+                "- `{path}`: {model}'s sites fell by {fell} but its commands by {shed}: a site \
+                 the tapes still run is no longer counted (the meter narrowed)"
+            ));
+        }
     }
 }
 
@@ -315,7 +386,7 @@ fn with_deleted(base: &Measurement, head: &Measurement) -> Measurement {
 fn fell(base: &score::Score, head: &score::Score, regressions: &mut Vec<String>) {
     if head.total < base.total {
         regressions.push(format!(
-            "- the purity score fell: {:.4} → {:.4}",
+            "- the purity score fell: {:.6} → {:.6}",
             base.total, head.total
         ));
     }
@@ -323,7 +394,7 @@ fn fell(base: &score::Score, head: &score::Score, regressions: &mut Vec<String>)
         if let (Some(b), Some(h)) = (b, h)
             && h < b
         {
-            regressions.push(format!("- {} fell: {b:.4} → {h:.4}", c.name()));
+            regressions.push(format!("- {} fell: {b:.6} → {h:.6}", c.name()));
         }
     }
     for (leaf, b) in &base.leaves {
@@ -331,7 +402,7 @@ fn fell(base: &score::Score, head: &score::Score, regressions: &mut Vec<String>)
             && h < b
         {
             regressions.push(format!(
-                "- `{}` fell: {b:.4} → {h:.4} ({})",
+                "- `{}` fell: {b:.6} → {h:.6} ({})",
                 leaf.spec().stem,
                 leaf.spec().site
             ));
@@ -487,14 +558,12 @@ fn effect(base: &score::Score, head: &score::Score) -> String {
         if b.sites != h.sites {
             moved = true;
             out.push_str(&format!(
-                "- `{}`: {bs} → {hs} ({} → {} sites; {} of {} → {} of {} files)\n",
+                "- `{}`: {bs} → {hs} ({} → {} sites; {} → {})\n",
                 leaf.spec().stem,
                 b.sites,
                 h.sites,
-                b.dirty,
-                b.read,
-                h.dirty,
-                h.read
+                b.extent(),
+                h.extent()
             ));
         }
     }

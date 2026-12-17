@@ -571,6 +571,15 @@ pub enum SeqScope {
     RowZero,
 }
 
+/// What a kernel does to the values it writes ([`KernelId::work`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelWork {
+    /// Every value it writes is one it read, unchanged: a copy, however it is indexed.
+    Moves,
+    /// It computes the values it writes.
+    Computes,
+}
+
 impl KernelId {
     /// No wildcard arm: a new kernel must say whether it reads every sequence.
     pub const fn seq_scope(self) -> SeqScope {
@@ -679,6 +688,116 @@ impl KernelId {
             | Self::MlaAttend
             | Self::MlaAttendMerge
             | Self::MlaOwnKeys => SeqScope::AllRows,
+        }
+    }
+
+    /// Whether the kernel only moves values: every value it writes is one it read, unchanged —
+    /// a gather, a slice, a concatenation, a cache write without an encoding. No wildcard arm: a
+    /// new kernel must say which it is. The purity metric counts the moves each baked tape runs
+    /// (`backends/metal/crates/models/tests/tape_moves.rs`).
+    pub const fn work(self) -> KernelWork {
+        match self {
+            Self::Embed
+            | Self::KvAppend
+            | Self::Reshape
+            | Self::GateSplit
+            | Self::SliceCols
+            | Self::MlaOwnKeys
+            | Self::GatherSampledRows
+            | Self::PutSampledRowsBack
+            | Self::TakeAlongAxis
+            | Self::SliceTrailingColsU32
+            | Self::MoeGroupScatter
+            | Self::EmbeddingGather
+            | Self::LoadRows
+            | Self::ConcatRows
+            | Self::MmEmbedSplice
+            | Self::AttentionVerifyPack
+            | Self::CaptureRows
+            | Self::DraftAttentionReorder => KernelWork::Moves,
+            Self::RmsNorm
+            | Self::RmsNormUnit
+            | Self::ScalarWeightMul
+            | Self::NormAddScalarMul
+            | Self::RowProgram
+            | Self::RopeAppendNormed
+            | Self::FusedAddRmsNorm
+            | Self::NormedGemv
+            | Self::FusedGateUpSiluMul
+            | Self::RopeAppend
+            | Self::AttentionViaCache
+            | Self::AttentionPrefillSdpaPaged
+            | Self::RopeOnceNax
+            | Self::RopeOnceSteel
+            | Self::RopeOnceGqaShared
+            | Self::ScalarMul
+            | Self::TanhSoftCap
+            | Self::Add
+            | Self::BiasAdd
+            | Self::PackedQmvQuad
+            | Self::PackedQmvFast
+            | Self::PackedQmv
+            | Self::PackedQmvGated
+            | Self::PackedQmvWide
+            | Self::PackedQmvTiny
+            | Self::PackedQmmT
+            | Self::PackedGatherQmmT
+            | Self::PackedGatherQmmTNax
+            | Self::PackedQmmTSplitK
+            | Self::PackedQmmTNax
+            | Self::PackedQmmSmallM
+            | Self::PackedW4a8Quant
+            | Self::PackedQmmW4a8
+            | Self::PackedQmmW8a8
+            | Self::PackedGatherW4a8Quant
+            | Self::PackedGatherW4a8ActQuant
+            | Self::PackedGatherQmmW4a8
+            | Self::SiluMul
+            | Self::GeluMul
+            | Self::SwigluOaiMul
+            | Self::GateApply
+            | Self::GateScale
+            | Self::GatedDeltaNet
+            | Self::HeadMatmul
+            | Self::MlaRopeQ
+            | Self::MlaAppend
+            | Self::MlaAttend
+            | Self::MlaAttendMerge
+            | Self::SplitKReduceSum
+            | Self::PackedEmbed
+            | Self::Softmax
+            | Self::ArgPartitionTopK
+            | Self::PackedGatherQmvFast
+            | Self::PackedGatherQmv
+            | Self::MoeGateUpAct
+            | Self::MoeDownCombine
+            | Self::MoeRoute
+            | Self::MoeWeightedSum
+            | Self::MoeGroupOffsets
+            | Self::MoeGroupScatterQ8
+            | Self::MoePerExpertScale
+            | Self::VisionLayerNorm
+            | Self::VisionRope
+            | Self::VisionVarlenAttn
+            | Self::AvgPool2d
+            | Self::VisionGelu
+            | Self::KvStage
+            | Self::AttentionDecodeInt8
+            | Self::AttentionDecodeCombine
+            | Self::AttentionVerifySplit
+            | Self::DraftConv
+            | Self::DraftAttentionQkv
+            | Self::DraftAttentionSplit
+            | Self::DraftAttentionReduce
+            | Self::DraftContextCommit
+            | Self::DraftContextPrefill
+            | Self::DraftWindowStoreCommit
+            | Self::DraftWindowStorePrefill
+            | Self::DraftWindowLoad
+            | Self::DraftSelectTop16
+            | Self::DraftSelectEdges
+            | Self::DraftSelectWalk
+            | Self::DraftVerifyRows => KernelWork::Computes,
         }
     }
 }

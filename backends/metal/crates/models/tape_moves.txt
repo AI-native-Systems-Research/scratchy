@@ -1,0 +1,1 @@
+llama::smollm2_135m  187872 Embed:432 GatherSampledRows:384 MmEmbedSplice:432 ~AttentionDecodeCombine ~AttentionDecodeInt8 ~AttentionPrefillSdpaPaged ~AttentionViaCache ~FusedAddRmsNorm ~FusedGateUpSiluMul ~KvStage ~RmsNorm ~RopeAppend ~RopeOnceNax ~RopeOnceSteel ~RowProgram

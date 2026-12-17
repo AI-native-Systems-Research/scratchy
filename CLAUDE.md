@@ -209,6 +209,12 @@ cargo run -p scratchy-purity -- effect upstream/main  # the block for the PR des
   output, verbatim, into the PR description. A change that moves nothing (a lockfile bump, docs)
   may leave it out; a stated block must be the measured one. When main's score moves, rebase,
   `bless`, re-run `effect` and re-paste.
+- **Copies** are counted in the baked Metal tapes. Each kernel says whether it only moves values
+  (`KernelId::work`, an exhaustive match: a new kernel must answer). `tape_moves` (macOS CI) pins
+  each model's commands and moves in `backends/metal/crates/models/tape_moves.txt`, and the metric
+  reads that golden. A change that moves a tape renames the `.new` file the test writes over the
+  golden, then runs `bless`. Moves that fall while the tape's commands don't fall as far fail the
+  report: that's a reclassified kernel, not a fused-away copy.
 - `bless` never excuses a rise: `report` compares against the base, not against the pins.
 - A meter that stops counting sites the base counted fails unless the PR adds a not-site,
   `crates/testing/purity/not-sites/<leaf>/<name>.txt` (first line: the path to plant it at; the

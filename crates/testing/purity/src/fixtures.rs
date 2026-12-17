@@ -188,6 +188,12 @@ fn of(leaf: Leaf) -> Option<Fixture> {
             "/// ```compile_fail\n/// let x: u8 = 256;\n/// ```\nfn f() {}\n",
             1,
         ),
+        Leaf::CopiesTapeMoves => {
+            let Meter::Golden(golden) = leaf.spec().meter else {
+                panic!("{}: a golden leaf with no golden", leaf.file_name())
+            };
+            (golden, "family::model  40 Embed:2 ConcatRows:1\n", 3)
+        }
         Leaf::Blind(_) => return None,
     };
     Some(Fixture { rel, text, sites })

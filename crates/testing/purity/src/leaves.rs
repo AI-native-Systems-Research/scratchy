@@ -58,8 +58,8 @@ impl Component {
             Component::P10 => "P10 one source of truth",
             Component::P11 => "P11 lock and comment hygiene",
             Component::P12 => "P12 proper tests",
-            Component::Allocs => "Allocs host allocations",
-            Component::Copies => "Copies host copies",
+            Component::Allocs => "Allocs allocations per step",
+            Component::Copies => "Copies copies per step",
         }
     }
 
@@ -134,6 +134,7 @@ pub enum Leaf {
     P11TmpPaths,
     P11IgnoredTests,
     P12CompileFailWithoutCode,
+    CopiesTapeMoves,
     /// A component's unmetered clauses.
     Blind(Component),
 }
@@ -163,13 +164,18 @@ pub enum Reader {
 pub enum Meter {
     /// This crate counts the sites, in the files its readers read.
     Counted(Scope, &'static [Reader]),
+    /// A target's test counts the sites and pins them in this golden (from the repository root),
+    /// one `<model>  <commands> <kernel>:<moves> …` line per baked model; the leaf reads the golden,
+    /// which is its pin. Each model's tapes are one unit, scored by the share of its commands that
+    /// compute.
+    Golden(&'static str),
     /// The component's blind clauses, from [`BLIND`].
     Blind,
 }
 
 impl Leaf {
     /// Every leaf, blind-spot leaves last.
-    pub const ALL: [Leaf; 46] = [
+    pub const ALL: [Leaf; 47] = [
         Leaf::P1ValidateCalls,
         Leaf::P2KernelScalarArgs,
         Leaf::P2KernelNumericConstants,
@@ -202,6 +208,7 @@ impl Leaf {
         Leaf::P11TmpPaths,
         Leaf::P11IgnoredTests,
         Leaf::P12CompileFailWithoutCode,
+        Leaf::CopiesTapeMoves,
         Leaf::Blind(Component::P1),
         Leaf::Blind(Component::P2),
         Leaf::Blind(Component::P3),
@@ -442,6 +449,13 @@ impl Leaf {
                 Meter::Counted(All, &[R::Rust]),
                 "an `#[ignore]`d test",
             ),
+            Leaf::CopiesTapeMoves => (
+                C::Copies,
+                &['a'],
+                "copies-tape-moves",
+                Meter::Golden("backends/metal/crates/models/tape_moves.txt"),
+                "a command of a baked tape whose kernel only moves values (`KernelWork::Moves`)",
+            ),
             Leaf::P12CompileFailWithoutCode => (
                 C::P12,
                 &['b'],
@@ -467,6 +481,11 @@ impl Leaf {
     }
 
     /// The pin file's name: `debt/<stem>.txt`, a blind-spot leaf's under `debt/blind-<slug>.txt`.
+    /// Whether `debt/` pins the leaf: a [`Meter::Golden`] leaf's golden is its pin.
+    pub fn pinned_here(self) -> bool {
+        !matches!(self.spec().meter, Meter::Golden(_))
+    }
+
     pub fn file_name(self) -> String {
         match self {
             Leaf::Blind(c) => format!("blind-{}.txt", c.slug()),
@@ -693,16 +712,16 @@ pub const BLIND: &[Blind] = &[
         why: "host allocations per steady decode step: step 3 counts them in process",
     },
     Blind {
-        clause: Clause::new(Component::Copies, 'a'),
-        why: "the copy steps each emitted tape runs per step, and weight bytes rewritten at load: step 2",
-    },
-    Blind {
         clause: Clause::new(Component::Copies, 'b'),
         why: "host `memcpy`/`memmove` calls and bytes per steady decode step: step 3",
     },
     Blind {
         clause: Clause::new(Component::Copies, 'c'),
         why: "copies the compiler inlines never reach a call counter",
+    },
+    Blind {
+        clause: Clause::new(Component::Copies, 'd'),
+        why: "weight bytes the loader rewrites rather than maps, per model and device generation: step 2",
     },
 ];
 

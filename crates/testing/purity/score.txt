@@ -1,4 +1,4 @@
-50.82	uber (26 of 71 clauses metered)
+50.91	uber (27 of 72 clauses metered)
 99.84	P1 everything is a constant
 62.04	P2 constants reach kernels as kernel constants
 87.78	P3 an invariant is stated once
@@ -9,10 +9,10 @@
 97.00	P8 target surface is opcode lowering only
 99.79	P9 the device is a type
 98.55	P10 one source of truth
-82.40	P11 lock and comment hygiene
-99.36	P12 proper tests
-unmetered	Allocs host allocations
-unmetered	Copies host copies
+82.42	P11 lock and comment hygiene
+99.37	P12 proper tests
+unmetered	Allocs allocations per step
+99.34	Copies copies per step
 99.84	p1-validate-calls	1 sites in 1 of 622 files
 96.30	p2-kernel-scalar-args	8 sites in 4 of 108 files
 64.81	p2-kernel-numeric-constants	198 sites in 38 of 108 files
@@ -36,12 +36,13 @@ unmetered	Copies host copies
 100.00	p8-target-material	0 sites in 0 of 270 files
 96.78	p8-env-names	51 sites in 20 of 622 files
 99.68	p9-runtime-device-profile	10 sites in 2 of 622 files
-100.00	p9-classic-mtl3	0 sites in 0 of 944 files
+100.00	p9-classic-mtl3	0 sites in 0 of 945 files
 98.55	p10-duplicate-fns	10 sites in 9 of 622 files
-91.31	p11-allows	196 sites in 82 of 944 files
+91.32	p11-allows	196 sites in 82 of 945 files
 100.00	p11-lints-table-allows	0 sites in 0 of 73 files
 100.00	p11-escape-hatch	0 sites in 0 of 622 files
-93.60	p11-history-comments	127 sites in 72 of 1125 files
-98.40	p11-tmp-paths	24 sites in 18 of 1125 files
-93.86	p11-ignored-tests	286 sites in 58 of 944 files
-99.36	p12-compile-fail-without-code	21 sites in 6 of 944 files
+93.61	p11-history-comments	127 sites in 72 of 1126 files
+98.40	p11-tmp-paths	24 sites in 18 of 1126 files
+93.86	p11-ignored-tests	286 sites in 58 of 945 files
+99.37	p12-compile-fail-without-code	21 sites in 6 of 945 files
+99.34	copies-tape-moves	1248 sites in 187872 commands of 1 models
