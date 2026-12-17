@@ -463,6 +463,16 @@ impl LLM {
         Interrupter(Arc::clone(&self.interrupt))
     }
 
+    /// Quiesce the engine: every in-flight step is waited out and the device's residency
+    /// released; returns once both have happened. The resources themselves are released by the
+    /// engine's drop — or by the OS at process exit, which a one-shot client takes (#1756):
+    /// the driver's per-buffer teardown of a hybrid's mapped KV pool costs seconds that a
+    /// dying process need not pay. An owner that keeps the process alive simply drops the
+    /// engine as before, and pays that release in full.
+    pub fn shutdown(&mut self) {
+        self.client.shutdown().ok();
+    }
+
     /// Whether [`Interrupter::interrupt`] was called since the last generation returned (a running
     /// generation asks between steps).
     fn interrupted(&self) -> bool {

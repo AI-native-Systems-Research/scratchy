@@ -4010,7 +4010,7 @@ fn dispatch_executor_work(
             {
                 // The step loop is gone: the loop's own exit tail runs the
                 // shutdown drain.
-                return Pumped::Stop;
+                return Pumped::Stop(None);
             }
             Pumped::Ran
         }
@@ -4036,7 +4036,7 @@ fn dispatch_executor_work(
             Pumped::Ran
         }
         ExecutorWork::Knock(cell) => Pumped::Knock(cell),
-        ExecutorWork::Shutdown => Pumped::Stop,
+        ExecutorWork::Shutdown => Pumped::Stop(None),
     }
 }
 
@@ -4078,7 +4078,7 @@ fn executor_thread_loop(
                 let answered = drain_knock(&mut *executor, &mut knocks, |ex| match rx.try_recv() {
                     Ok(work) => dispatch_executor_work(ex, &tx, work),
                     Err(TryRecvError::Empty) => Pumped::Idle,
-                    Err(TryRecvError::Disconnected) => Pumped::Stop,
+                    Err(TryRecvError::Disconnected) => Pumped::Stop(None),
                 });
                 if !answered {
                     break;
@@ -4087,7 +4087,7 @@ fn executor_thread_loop(
             // The teardown itself runs once, below the loop: `Shutdown`
             // breaks out of it, and a channel that closed without `Shutdown`
             // must reach the same call.
-            Pumped::Stop => break,
+            Pumped::Stop(_) => break,
             // Only the pump's channel-empty arm produces this; a dispatched
             // message never does.
             Pumped::Idle => {}

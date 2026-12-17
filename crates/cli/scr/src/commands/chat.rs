@@ -136,6 +136,19 @@ impl BenchStats {
     }
 }
 
+/// A one-shot chat's process ends here. The engine is quiesced — every step waited out, the
+/// device's residency released ([`LLM::shutdown`]) — and then the process exits, because the
+/// only work left is the driver's per-buffer teardown of the mapped GPU memory (measured #1756:
+/// 250–300 ms per GiB, serialized — ~6.5 s for a 35B hybrid's whole-pool int8 KV, ~40 % of a
+/// one-shot's wall time), which the OS performs itself at task death. An interactive owner that
+/// keeps its process alive drops the engine instead and pays the release in full.
+#[cfg(feature = "chat")]
+fn exit_after_shutdown(llm: &mut scratchy_serving_api::llm::LLM, code: i32) -> ! {
+    llm.shutdown();
+    let _ = io::stdout().flush();
+    std::process::exit(code);
+}
+
 /// What the in-process chat waits on between turns.
 #[cfg(feature = "chat")]
 enum Input {
@@ -147,7 +160,7 @@ enum Input {
 
 #[cfg(feature = "chat")]
 fn run_chat_inproc(args: &ChatArgs, model: &str) -> Result<()> {
-    use scratchy_serving_api::llm::{ChatMessage, Interrupted, LLM};
+    use scratchy_serving_api::llm::{ChatMessage, LLM};
     use scratchy_serving_api::signal::termination_signal;
 
     // `init_tracing` honors `RUST_LOG` when set; "info" is just the default level so the
@@ -302,9 +315,10 @@ fn run_chat_inproc(args: &ChatArgs, model: &str) -> Result<()> {
             }
 
             conversation.push(ChatMessage::assistant(&output.outputs[0].text));
-            // A signal after the turn's last step: the turn finished, the run ends here.
+            // A signal after the turn's last step: the turn finished, the run ends here —
+            // through the same quiesce-and-exit, at the signal's own code.
             if input.try_recv().is_ok() {
-                return Err(Interrupted.into());
+                exit_after_shutdown(&mut llm, 130);
             }
         }
         // #32 tuning, step 1 — the pipelined step's host-segment table, at chat
@@ -325,7 +339,7 @@ fn run_chat_inproc(args: &ChatArgs, model: &str) -> Result<()> {
         {
             eprintln!("{table}");
         }
-        return Ok(());
+        exit_after_shutdown(&mut llm, 0);
     }
 
     // Lines come from a reader thread, so a signal ends the chat at the prompt too.
@@ -350,7 +364,7 @@ fn run_chat_inproc(args: &ChatArgs, model: &str) -> Result<()> {
             Ok(Input::End) | Err(_) => break,
             Ok(Input::Interrupt) => {
                 println!();
-                return Err(Interrupted.into());
+                exit_after_shutdown(&mut llm, 130);
             }
         };
         if input.is_empty() {
@@ -375,7 +389,7 @@ fn run_chat_inproc(args: &ChatArgs, model: &str) -> Result<()> {
 
         conversation.push(ChatMessage::assistant(&output.outputs[0].text));
     }
-    Ok(())
+    exit_after_shutdown(&mut llm, 0);
 }
 
 // ---------------------------------------------------------------------------

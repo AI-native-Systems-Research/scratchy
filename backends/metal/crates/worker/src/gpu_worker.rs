@@ -9463,28 +9463,12 @@ impl Worker for MetalWorker {
             // set above (WeightResidency::Wired; idempotent via `ended`).
             dev.allocator.weights_residency().shutdown();
         }
-        // Drop order matters: KV cache references device buffers; model
-        // holds Weights backed by `GpuWeights` whose allocator arenas
-        // back every weight tensor. Drop tensors before device.
-        self.kv_cache = None; // drops the file-backed store(s) → Drop msyncs their codes
-        self.model = None;
-        self.argmax_kernels = None;
-        self.logprobs_kernels = None;
-        self.logprobs_buffer = None;
-        self.logprobs_raw = None;
-        self.draft_vocab_suffix = None;
-        self.argmax_slots.clear();
-        #[cfg(feature = "guided-decoding")]
-        {
-            self.grammar_mask_kernels = None;
-            self.grammar_pending = None;
-            self.grammar_buf_allow = None;
-            self.grammar_buf_rows = None;
-            self.grammar_states.clear();
-            self.grammar_factory = None;
-        }
-        self.gpu_device = None;
-        self.metal_device = None;
+        // Nothing more: the worker is quiesced — every step landed, nothing wired — and the
+        // release of what it holds is its drop's to perform, so an owner done with the process
+        // for good can exit here (a one-shot `scr chat` exits rather than pay the release:
+        // #1756, the driver's per-buffer teardown of a whole-pool int8 KV costs seconds the
+        // OS redoes for free at task death), and an owner that stays drops the worker and
+        // pays it in full.
     }
 
     fn rank(&self) -> usize {
@@ -9570,6 +9554,40 @@ impl Worker for MetalWorker {
                 global: coded.unwrap_or(0),
             },
         })
+    }
+}
+
+impl Drop for MetalWorker {
+    /// The release half of teardown: every device resource the worker holds, in the order
+    /// [`MetalWorker::shutdown`]'s quiesce left them. That split is the point — the quiesce
+    /// (steps waited out, residency unwired) is what makes both exits safe, and the release
+    /// (the driver tearing down ~25 GiB of mapped sparse buffers one `ioGPUResourceFinalize`
+    /// each, measured #1756 at 250–300 ms per GiB, serialized) is what a dying process must
+    /// not wait for: the OS performs it at task death. An owner that keeps the process alive
+    /// reaches this drop — through the executor's — and pays it in full.
+    fn drop(&mut self) {
+        // Drop order matters: KV cache references device buffers; model
+        // holds Weights backed by `GpuWeights` whose allocator arenas
+        // back every weight tensor. Drop tensors before device.
+        self.kv_cache = None; // drops the file-backed store(s)
+        self.model = None;
+        self.argmax_kernels = None;
+        self.logprobs_kernels = None;
+        self.logprobs_buffer = None;
+        self.logprobs_raw = None;
+        self.draft_vocab_suffix = None;
+        self.argmax_slots.clear();
+        #[cfg(feature = "guided-decoding")]
+        {
+            self.grammar_mask_kernels = None;
+            self.grammar_pending = None;
+            self.grammar_buf_allow = None;
+            self.grammar_buf_rows = None;
+            self.grammar_states.clear();
+            self.grammar_factory = None;
+        }
+        self.gpu_device = None;
+        self.metal_device = None;
     }
 }
 
