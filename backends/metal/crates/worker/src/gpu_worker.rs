@@ -1682,17 +1682,13 @@ impl MetalWorker {
 
     /// What the loaded models fix of a step behind a speculative one ([`BehindShape`]).
     fn read_behind_shape(&self) -> BehindShape {
-        // A position's rope row, in words (0: the forward reads positions).
-        let rope = |m: Option<&dyn scratchy_target_metal::MetalWeights>| {
-            (m.and_then(|m| m.metal_rope_rows(&[0]))).map_or(0, |row| row.len() / 4)
-        };
         let target = self.model.as_deref();
         let sliding = (target
             .and_then(|t| hybrid_kv_layout(t, self.config.block_size, METAL_KV_ELEM_BYTES)))
         .map_or(0, |l| l.num_groups().saturating_sub(1));
         BehindShape {
-            target_rope: rope(target),
-            head_rope: rope(self.draft_model()),
+            target_rope: RopeRead::of(target),
+            head_rope: RopeRead::of(self.draft_model()),
             sliding,
         }
     }
@@ -2582,19 +2578,18 @@ impl MetalWorker {
             return Ok(None);
         };
         let fail = |what: &str| ExecutorError::WorkerExecution(format!("MTP chain: {what}"));
-        let model = (self.draft.as_ref().map(|d| d.model())).ok_or_else(|| fail("no head"))?;
         let device = (self.gpu_device.as_ref()).ok_or_else(|| fail("no device"))?;
-        let rope_bytes = model.metal_rope_rows(&[0]).map_or(0, |row| row.len());
         // A head's hidden rows, read and exported, are its target's width.
         let target = (self.model.as_deref()).ok_or_else(|| fail("no target"))?;
-        let layout = ChainLayout::of(Some(drafting), target.hidden_size() as usize, rope_bytes);
+        let width = target.hidden_size() as usize;
+        let layout = ChainLayout::of(Some(drafting), width, self.behind_shape.head_rope);
         let buffer = free_chain_buffer(
             &mut self.mtp_chain_buffers,
             &device.device,
             device.allocator.residency(),
             layout.bytes,
         );
-        layout.write(&drafting.chain, &buffer.0, model);
+        layout.write(&drafting.chain, &buffer.0);
         Ok(Some((layout, buffer, behind)))
     }
 
@@ -2680,7 +2675,6 @@ impl MetalWorker {
         // `lift` past: kept count `a` reads `k + 1` rows from row `a`.
         let window_from = |lift: u32| positions[first] - k as u32 + lift;
         let input = SelectInto::Input;
-        let model = (self.model.as_deref()).ok_or_else(|| fail("no target"))?;
         out.device(
             &tail.argmax.out,
             tail.first * 4,
@@ -2715,12 +2709,12 @@ impl MetalWorker {
         }
         let (stride, len) = behind.rope(behind.target_rope);
         match behind.target_rope {
-            0 => out.table(
+            RopeRead::AtPositions => out.table(
                 kept_variants(k, rows, &shifted(0)),
                 pick(stride, len, input(Into::Positions), first * 4),
             ),
-            row => out.table(
-                rope_window(model, window_from(0), row),
+            RopeRead::Rows(table) => out.table(
+                rope_window(table, window_from(0), stride),
                 pick(stride, len, input(Into::RopeRows), first * stride * 4),
             ),
         }
@@ -2736,7 +2730,6 @@ impl MetalWorker {
         let Some((layout, buffer, chain)) = chain else {
             return Ok(());
         };
-        let head = (self.draft_model()).ok_or_else(|| fail("no head"))?;
         let to = || SelectInto::Buffer(buffer.0.clone());
         let at = |section: usize| layout.at[section];
         let drafted = pick(0, k, to(), at(ChainLayout::DRAFTED) + first * 4);
@@ -2758,12 +2751,12 @@ impl MetalWorker {
         );
         let (stride, len) = behind.rope(behind.head_rope);
         match behind.head_rope {
-            0 => out.table(
+            RopeRead::AtPositions => out.table(
                 kept_variants(k, rows, &shifted(lift)),
                 pick(stride, len, to(), at(ChainLayout::ONE_POSITIONS)),
             ),
-            row => out.table(
-                rope_window(head, window_from(lift), row),
+            RopeRead::Rows(table) => out.table(
+                rope_window(table, window_from(lift), stride),
                 pick(stride, len, to(), at(ChainLayout::ONE_ROPE)),
             ),
         }
@@ -2786,11 +2779,11 @@ impl MetalWorker {
             kept_variants(k, len, &next),
             pick(len, len, to(), at(ChainLayout::NEXT)),
         );
-        if behind.head_rope > 0 {
-            let row = behind.head_rope;
+        if let RopeRead::Rows(table) = behind.head_rope {
+            let row = behind.head_rope.row_words();
             let rope = |d: u32, w: &mut [u32]| {
                 for (w, e) in w.chunks_exact_mut(row).zip(entries()) {
-                    rope_row(head, entry(d, e)[0], words_as_bytes_mut(w));
+                    rope_row(table, entry(d, e)[0], words_as_bytes_mut(w));
                 }
             };
             let len = behind.next_rope_words();
@@ -4205,8 +4198,6 @@ impl MetalWorker {
                 }))
             }
             (Some(Then::Mtp(passes)), Some((model, device))) => {
-                // An MRoPE head reads a rotary cos/sin row a token in place of its position.
-                let rope_bytes = model.metal_rope_rows(&[0]).map_or(0, |row| row.len());
                 let (layout, buffer, behind) = match self.pending_chain.take() {
                     Some((layout, buffer, behind)) => (layout, Some(buffer), behind),
                     None => {
@@ -4214,7 +4205,10 @@ impl MetalWorker {
                             .ok_or_else(|| BackendError::Backend("target not loaded".into()))?;
                         let width = target.hidden_size() as usize;
                         let drafting = passes.drafting.as_ref();
-                        (ChainLayout::of(drafting, width, rope_bytes), None, false)
+                        // An MRoPE head reads a rotary cos/sin row a token in place of its
+                        // position.
+                        let rope = self.behind_shape.head_rope;
+                        (ChainLayout::of(drafting, width, rope), None, false)
                     }
                 };
                 // A head reading its target's KV runs on the target's pool, reading each layer's
@@ -4560,14 +4554,45 @@ fn retained(
     .expect("retain a live buffer")
 }
 
-/// What a [`BehindLayout`] takes of its worker's models, the same every step: a position's rope
-/// row in words, the target's and its head's (0: its forward reads positions), and the target's
-/// sliding KV groups (gemma4 SWA).
+/// What a [`BehindLayout`] takes of its worker's models, the same every step: how the target's
+/// and its head's forwards read their rope, and the target's sliding KV groups (gemma4 SWA).
 #[derive(Clone, Copy, Debug, Default)]
 struct BehindShape {
-    target_rope: usize,
-    head_rope: usize,
+    target_rope: RopeRead,
+    head_rope: RopeRead,
     sliding: usize,
+}
+
+/// How a model's forward reads its rope, read once off the model ([`Self::of`]): at its
+/// positions, or — an MRoPE model's — a cos/sin row a token, filled off its rotary table in place
+/// of the position.
+#[derive(Clone, Copy, Debug, Default)]
+enum RopeRead {
+    #[default]
+    AtPositions,
+    Rows(&'static scratchy_target_metal::interpreter::metal::MropeTable),
+}
+
+impl RopeRead {
+    fn of(model: Option<&dyn scratchy_target_metal::MetalWeights>) -> Self {
+        match model.and_then(|m| m.metal_rope_rows(&[0])) {
+            Some(rows) => Self::Rows(rows.table),
+            None => Self::AtPositions,
+        }
+    }
+
+    /// A position's rope row in bytes: none for a forward reading positions.
+    fn row_bytes(self) -> usize {
+        match self {
+            Self::AtPositions => 0,
+            Self::Rows(table) => rope_rows(table, &[0]).len(),
+        }
+    }
+
+    /// A position's rope row in words.
+    fn row_words(self) -> usize {
+        self.row_bytes() / 4
+    }
 }
 
 /// What a step behind a speculative one in flight stages, table by table — the lengths
@@ -4580,10 +4605,9 @@ struct BehindShape {
 struct BehindLayout {
     /// The step before's drafts.
     k: usize,
-    /// A position's rope row in words, the target's and its head's; 0: its forward reads
-    /// positions.
-    target_rope: usize,
-    head_rope: usize,
+    /// How the target's and its head's forwards read their rope.
+    target_rope: RopeRead,
+    head_rope: RopeRead,
     /// The target's sliding KV groups (gemma4 SWA), a slot table each.
     sliding: usize,
     /// A kept count's next-pass entries of the head's chain, `[position, slot, used]` each;
@@ -4611,19 +4635,20 @@ impl BehindLayout {
         2 * self.k + 1
     }
 
-    /// A rope or positions table's variant, by its row's words `row`: its stride and length.
-    fn rope(&self, row: usize) -> (usize, usize) {
-        match row {
-            0 => (self.rows(), self.rows()),
-            row => (row, self.rows() * row),
+    /// A rope or positions table's variant, by how its forward reads its rope: its stride and
+    /// length.
+    fn rope(&self, rope: RopeRead) -> (usize, usize) {
+        match rope {
+            RopeRead::AtPositions => (self.rows(), self.rows()),
+            RopeRead::Rows(_) => (rope.row_words(), self.rows() * rope.row_words()),
         }
     }
 
-    /// A rope or positions table's words, by its row's words.
-    fn rope_words(&self, row: usize) -> usize {
-        match row {
-            0 => self.variants() * self.rows(),
-            row => self.window() * row,
+    /// A rope or positions table's words, by how its forward reads its rope.
+    fn rope_words(&self, rope: RopeRead) -> usize {
+        match rope {
+            RopeRead::AtPositions => self.variants() * self.rows(),
+            RopeRead::Rows(_) => self.window() * rope.row_words(),
         }
     }
 
@@ -4634,7 +4659,7 @@ impl BehindLayout {
 
     /// A variant of the chain's next-pass rope rows, in words.
     fn next_rope_words(&self) -> usize {
-        self.head_rope * self.next.unwrap_or(0)
+        self.head_rope.row_words() * self.next.unwrap_or(0)
     }
 
     /// Each table's words: the target's slots, used length, rope rows or positions,
@@ -4675,8 +4700,8 @@ struct ChainLayout {
     /// Head passes: the drafts each gets.
     passes: usize,
     hidden_bytes: usize,
-    /// An MRoPE head's rotary cos/sin row (0: its rope reads positions).
-    rope_bytes: usize,
+    /// How the head's forward reads its rope: an MRoPE head's rotary cos/sin row a token.
+    rope: RopeRead,
     /// Pass 1's rows its argmax runs: its first token row through its last.
     window: std::ops::Range<u32>,
     /// Byte offsets: `[seqs, drafted, next, consts, picked, accepted, ids, positions, slots,
@@ -4722,8 +4747,9 @@ impl ChainLayout {
     fn of(
         drafting: Option<&::scratchy_serving_engine::spec_decode::Drafting>,
         hidden: usize,
-        rope_bytes: usize,
+        rope: RopeRead,
     ) -> Self {
+        let rope_bytes = rope.row_bytes();
         let token_rows = drafting.map_or(&[][..], |d| &d.one.token_rows);
         let rows = token_rows.iter().map(|&(row, _)| row);
         let window = rows.clone().min().unwrap_or(0)..rows.max().map_or(0, |r| r + 1);
@@ -4766,7 +4792,7 @@ impl ChainLayout {
             k,
             passes,
             hidden_bytes,
-            rope_bytes,
+            rope,
             window,
             at,
             bytes,
@@ -4774,13 +4800,12 @@ impl ChainLayout {
     }
 
     /// The host's tables: the chain's sequences, drafted tokens and next-pass tables — with an
-    /// MRoPE head's rope rows at each next pass's positions (`rope_rows`) — and the constants each
-    /// dispatch reads.
+    /// MRoPE head's rope rows at each next pass's positions — and the constants each dispatch
+    /// reads.
     fn write(
         &self,
         chain: &::scratchy_serving_engine::spec_decode::Chain,
         buffer: &scratchy_target_metal::mtl4_dispatch::Buffer,
-        head: &dyn scratchy_target_metal::MetalWeights,
     ) {
         let put_bytes = |at: usize, bytes: &[u8]| {
             // SAFETY: the buffer holds `self.bytes`, every section sized for what it holds; no
@@ -4800,8 +4825,9 @@ impl ChainLayout {
         put(Self::SEQS, chain.seqs.as_flattened());
         put(Self::DRAFTED, &chain.drafted);
         put(Self::NEXT, &chain.next.concat());
-        if self.rope_bytes > 0 {
-            let table = self.n * (self.k + 1) * self.rope_bytes;
+        if let RopeRead::Rows(rotary) = self.rope {
+            let rope_bytes = self.rope.row_bytes();
+            let table = self.n * (self.k + 1) * rope_bytes;
             for (d, next) in chain.next.iter().enumerate() {
                 let at = self.at[Self::ROPE] + d * table;
                 for (j, entry) in next.chunks(3).enumerate() {
@@ -4809,12 +4835,9 @@ impl ChainLayout {
                     // of `rope_bytes` an entry.
                     let row = unsafe {
                         let dst = buffer.contents().as_ptr().cast::<u8>();
-                        std::slice::from_raw_parts_mut(
-                            dst.add(at + j * self.rope_bytes),
-                            self.rope_bytes,
-                        )
+                        std::slice::from_raw_parts_mut(dst.add(at + j * rope_bytes), rope_bytes)
                     };
-                    rope_row(head, entry[0], row);
+                    rope_row(rotary, entry[0], row);
                 }
             }
         }
@@ -5196,9 +5219,16 @@ impl<'a> HeadPassesEncoder<'a> {
         creq.sliding_slot_mappings = &cslot_refs;
         let n = layout.n;
         // An MRoPE head reads its rope rows in place of positions, which index them.
-        let position = match layout.rope_bytes {
-            0 => layout.input(buffer, ChainLayout::POSITIONS, n * 4, Into::Positions),
-            rope => layout.input(buffer, ChainLayout::NEXT_ROPE, n * rope, Into::RopeRows),
+        let position = match layout.rope {
+            RopeRead::AtPositions => {
+                layout.input(buffer, ChainLayout::POSITIONS, n * 4, Into::Positions)
+            }
+            rope => layout.input(
+                buffer,
+                ChainLayout::NEXT_ROPE,
+                n * rope.row_bytes(),
+                Into::RopeRows,
+            ),
         };
         let inputs: [DeviceInput; ChainLayout::CHAIN_INPUTS] = [
             layout.input(buffer, ChainLayout::IDS, n * 4, Into::InputIds),
@@ -5253,7 +5283,7 @@ impl<'a> HeadPassesEncoder<'a> {
             let at = |section| layout.address(buffer, section);
             let table = (depth - 1) * n * (layout.k + 1);
             let next = at(ChainLayout::NEXT) + (table * 3 * 4) as u64;
-            let rope = at(ChainLayout::ROPE) + (table * layout.rope_bytes) as u64;
+            let rope = at(ChainLayout::ROPE) + (table * layout.rope.row_bytes()) as u64;
             let bindings = [
                 picked,
                 left.hidden,
@@ -5317,9 +5347,16 @@ impl<'a> HeadPassesEncoder<'a> {
         let picked = (self.buffer.as_ref()).filter(|_| behind).map(
             |b| -> [DeviceInput; ChainLayout::ONE_INPUTS] {
                 let (l, rows, seqs) = (&self.layout, pass.positions.len(), pass.seqused_k.len());
-                let position = match l.rope_bytes {
-                    0 => l.input(&b.0, ChainLayout::ONE_POSITIONS, rows * 4, Into::Positions),
-                    rope => l.input(&b.0, ChainLayout::ONE_ROPE, rows * rope, Into::RopeRows),
+                let position = match l.rope {
+                    RopeRead::AtPositions => {
+                        l.input(&b.0, ChainLayout::ONE_POSITIONS, rows * 4, Into::Positions)
+                    }
+                    rope => l.input(
+                        &b.0,
+                        ChainLayout::ONE_ROPE,
+                        rows * rope.row_bytes(),
+                        Into::RopeRows,
+                    ),
                 };
                 [
                     position,
@@ -5944,11 +5981,26 @@ impl<'a> BlockPassesEncoder<'a> {
     }
 }
 
-/// Write `model`'s rotary cos/sin row at `position` — an MRoPE model's, which reads it in place of
+/// The rotary cos/sin rows `table` holds at `positions`, one a position, as their recipe.
+fn rope_rows<'p>(
+    table: &'static scratchy_target_metal::interpreter::metal::MropeTable,
+    positions: &'p [u32],
+) -> scratchy_target_metal::interpreter::metal::RopeRows<'p> {
+    use scratchy_target_metal::interpreter::metal::{Positions, RopeRows};
+    RopeRows {
+        positions: Positions::Flat(positions),
+        table,
+    }
+}
+
+/// Write `table`'s rotary cos/sin row at `position` — an MRoPE model's, which reads it in place of
 /// its position — over `out`, the row's bytes.
-fn rope_row(model: &dyn scratchy_target_metal::MetalWeights, position: u32, out: &mut [u8]) {
-    let rows = model.metal_rope_rows(std::slice::from_ref(&position));
-    rows.expect("an MRoPE model's rope rows").fill(out);
+fn rope_row(
+    table: &'static scratchy_target_metal::interpreter::metal::MropeTable,
+    position: u32,
+    out: &mut [u8],
+) {
+    rope_rows(table, std::slice::from_ref(&position)).fill(out);
 }
 
 /// A step behind a speculative one's table, per kept count `a` (`0..=k`), in order: a variant of
@@ -5968,15 +6020,15 @@ fn kept_variants(
     }
 }
 
-/// Rope rows of `row` words, one a position from `from` on, filling the table.
+/// `table`'s rope rows of `row` words, one a position from `from` on, filling the table.
 fn rope_window(
-    model: &dyn scratchy_target_metal::MetalWeights,
+    table: &'static scratchy_target_metal::interpreter::metal::MropeTable,
     from: u32,
     row: usize,
-) -> impl FnOnce(&mut [u32]) + '_ {
+) -> impl FnOnce(&mut [u32]) {
     move |words: &mut [u32]| {
         for (j, w) in words.chunks_exact_mut(row).enumerate() {
-            rope_row(model, from + j as u32, words_as_bytes_mut(w));
+            rope_row(table, from + j as u32, words_as_bytes_mut(w));
         }
     }
 }
