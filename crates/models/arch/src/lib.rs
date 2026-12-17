@@ -15,3 +15,13 @@ include!(concat!(env!("OUT_DIR"), "/hf_registry.rs"));
 pub fn compiled_hf_registry() -> &'static [&'static str] {
     COMPILED_HF_REGISTRY
 }
+
+/// Whether this build resolved [`COMPILED_HF_REGISTRY`] at build time
+/// (`hf-completions`). A `fetch`-free CLI build turns it on through the CLI's
+/// `default` features — `fetch` is purely additive, never a prerequisite for
+/// completion — and the CLIs' tests assert exactly that, so the wiring cannot
+/// silently regress again (it did once: #1456 moved the query behind `fetch`
+/// and every default build baked an empty registry, #1739 put it back).
+pub fn hf_completions() -> bool {
+    cfg!(feature = "hf-completions")
+}

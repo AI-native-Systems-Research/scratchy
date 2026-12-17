@@ -18,15 +18,20 @@ description = "`scr`: the scratchy CLI on Apple silicon — the common CLI core'
 # It is named here as `model/mtp-heads`, not as a feature of this crate: `model/<feature>` already
 # reaches every scratchy-models feature (see `tests/arch_feature_passthrough.rs`).
 #
-# The default build has no network client at all, at build time or at run time: `fetch` (below)
-# is off.
-default = ["chat", "model/mtp-heads"]
+# The default build has no RUNTIME network client at all: `fetch` (below) is off. The
+# build-time HF query behind tab completion (`model/hf-completions`) is on by default — it is
+# a build-dependency only (never linked into `scr`), runs cache-first out of the target dir,
+# and degrades to the last cached registry or an empty one when huggingface.co is unreachable,
+# so `fetch` stays purely additive: it adds Hub downloads and the client for a running server,
+# never completions. Opt out of the query on an air-gapped machine with
+# `--no-default-features --features chat,model/mtp-heads,model/<stem>`.
+default = ["chat", "model/mtp-heads", "model/hf-completions"]
 
 # The common core's features, here so `scr`'s own build line names them.
 chat = ["scratchy-cli/chat"]
-# Every network client: HuggingFace Hub downloads and the client for a running server
-# (scratchy-cli's `fetch`), and the build-time HF query behind tab completion over real model ids
-# (`model/hf-completions`).
+# Every RUNTIME network client: HuggingFace Hub downloads and the client for a running server
+# (scratchy-cli's `fetch`). The build-time HF query (`model/hf-completions`) rides along so a
+# `fetch` build certainly resolves the registry, but it is on by default (see above).
 fetch = ["scratchy-cli/fetch", "model/hf-completions"]
 serve = ["scratchy-cli/serve", "guided-decoding"]
 claude = ["scratchy-cli/claude", "serve"]
@@ -64,3 +69,7 @@ clap = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 anyhow = { workspace = true }
 dotenvy = { workspace = true }
+
+[dev-dependencies]
+# `tests/tab_completion.rs`'s fake HF cache lives in a tempdir.
+tempfile = { workspace = true }

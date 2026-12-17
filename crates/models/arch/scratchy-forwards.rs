@@ -13,12 +13,14 @@
 use scratchy_models_build::{ScopeMetadata, write_if_changed};
 use std::path::{Path, PathBuf};
 
-// Gated on `hf-completions` (on by default for `scratchy-cli` builds; opt out
-// with `--no-default-features` for an air-gapped build). This module owns every
+// Gated on `hf-completions` (on by default for `scr` builds — the metal CLI's
+// `default` names `model/hf-completions`; opt out with
+// `--no-default-features` for an air-gapped build). This module owns every
 // huggingface.co request the build makes, and its only dependency, `ureq`, is
-// optional — so a build without the feature cannot reach the network from here
-// even by accident. The registry FILE is still written either way
-// (`write_hf_registry_file` below); only its contents differ.
+// a build-dependency — never linked into the binary — and optional, so a build
+// without the feature cannot reach the network from here even by accident. The
+// registry FILE is still written either way (`write_hf_registry_file` below);
+// only its contents differ.
 #[cfg(feature = "hf-completions")]
 #[path = "hf_registry_build.rs"]
 mod hf_registry_build;

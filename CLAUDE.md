@@ -135,10 +135,14 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
 - Multimodal (vision arches + the `image`/`scratchy-vision` decode stack) is
   opt-in via the `multimodal` feature — a plain `chat`-only build never
   compiles image/png/zune-jpeg/etc., and a scope naming a vision arch needs it.
-- Every network client is opt-in via the `fetch` feature: Hub downloads
-  (`scr model pull`, an uncached model id at startup), `chat --url`/`complete`,
-  and the build-time HF query behind tab completion. A default build compiles
-  no HTTP/TLS stack and runs local paths and models already in the HF cache.
+- Every runtime network client is opt-in via the `fetch` feature: Hub downloads
+  (`scr model pull`, an uncached model id at startup) and `chat --url`/`complete`.
+  A default build compiles no HTTP/TLS stack into the binary and runs local
+  paths and models already in the HF cache. Tab completion's build-time HF
+  query (`model/hf-completions`) is on by default for `scr` builds: it is a
+  build-dependency (never linked into the binary), cache-first out of the
+  target dir, and falls back to the last cached registry when offline — so
+  `fetch` is purely additive.
 - List cached models with `scr model ls`; run a model in-process with
   `scr chat -m <model> -q "..."` (no image arg — images need the
   HTTP server, i.e. the `serve` feature + `scr serve ... --kv-cache-dtype ...`).
