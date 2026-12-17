@@ -17,7 +17,7 @@
 //! the worker's per-buffer capacity and copies the bytes through.
 
 use crate::interpreter::metal::__re::MTLCommandBufferStatus;
-use objc2_metal::MTLBuffer as _;
+use crate::select_rows::{DeviceSpan, Words};
 
 use super::worker::WorkerError;
 use crate::tape::ids::MaxBlocksPerSeq;
@@ -487,12 +487,12 @@ impl Deferral {
 
 /// Bytes an earlier forward wrote on the device — in an earlier command buffer, or earlier in this
 /// one ([`super::pool::MetalWorkerPool::forward_onto`]) — for one of this forward's runtime inputs:
-/// `len` words at GPU address `src`, to `at` bytes into `into`, over what the host wrote there.
-/// The device copies it at the head of the forward ([`crate::select_rows`]), the one way it does.
-#[derive(Clone, Copy, Debug)]
+/// the words of `src` ([`DeviceSpan`], inside the buffer it holds), to `at` bytes into `into`, over
+/// what the host wrote there. The device copies it at the head of the forward
+/// ([`crate::select_rows`]), the one way it does.
+#[derive(Clone, Debug)]
 pub struct DeviceInput {
-    pub src: u64,
-    pub len: crate::select_rows::Words,
+    pub src: DeviceSpan,
     pub into: DeviceInputInto,
     pub at: usize,
 }
@@ -500,12 +500,12 @@ pub struct DeviceInput {
 impl DeviceInput {
     /// `input_ids[flat_index]`: the `u32` token `offset` bytes into `src`.
     pub fn token(src: &super::__re::Buffer, offset: usize, flat_index: usize) -> Self {
-        let len = crate::select_rows::Words::new(1);
+        let src = DeviceSpan::word(src, offset);
+        let at = flat_index * src.words().bytes();
         Self {
-            src: src.gpuAddress() + offset as u64,
-            len,
+            src,
             into: DeviceInputInto::InputIds,
-            at: flat_index * len.bytes(),
+            at,
         }
     }
 
@@ -517,8 +517,7 @@ impl DeviceInput {
         into: DeviceInputInto,
     ) -> Self {
         Self {
-            src: src.gpuAddress() + offset as u64,
-            len: crate::select_rows::Words::of_bytes(len),
+            src: DeviceSpan::new(src, offset, Words::of_bytes(len)),
             into,
             at: 0,
         }
@@ -533,8 +532,7 @@ impl DeviceInput {
         row_bytes: usize,
     ) -> Self {
         Self {
-            src: src.gpuAddress() + (src_row * row_bytes) as u64,
-            len: crate::select_rows::Words::of_bytes(rows * row_bytes),
+            src: DeviceSpan::new(src, src_row * row_bytes, Words::of_bytes(rows * row_bytes)),
             into: DeviceInputInto::TargetHidden,
             at: row * row_bytes,
         }

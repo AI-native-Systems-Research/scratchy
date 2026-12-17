@@ -1645,12 +1645,13 @@ impl MetalWorker {
         use scratchy_target_metal::interpreter::metal::StagingBound;
         let sampler =
             (self.sampler_arena.as_ref()).map_or(StagingBound::default(), |a| a.deferred_staging());
-        // Then, in one dispatch, the tokens still on the device — one a sequence — and a step
+        // Then, a dispatch each, the tokens still on the device — one a sequence — and a step
         // behind a speculative one's selections.
         let seqs = self.max_num_seqs_resolved();
-        let tokens = sampler.then(StagingBound::device(seqs, seqs));
+        let tokens =
+            (sampler.then(StagingBound::device(seqs, seqs))).then(StagingBound::flushes(1));
         let Some(mtp) = &self.mtp_drafter else {
-            return tokens.then(StagingBound::flushes(1));
+            return tokens;
         };
         let k = mtp.budget.drafts;
         let behind = self.behind_layout(k, Some(k * (k + 1)));
@@ -1858,9 +1859,9 @@ impl MetalWorker {
             window.window,
             (2 * layers * slots * slot_bytes + slots * window_bytes) >> 20
         );
-        // Every cycle's buffer, at the most lanes a cycle runs: one a sequence the worker holds.
+        // Every cycle's buffer, at the most lanes a cycle runs: one a sequence holding a ring slot.
         let cycle_layout = scratchy_target_metal::dflash2::CycleLayout::of(
-            scratchy_target_metal::dflash2::MaxLanes(slots as u64),
+            rings.max_lanes(),
             budget.drafts as u64 + 1,
         );
         let cycle_buffer = residency.pin(scratchy_target_metal::mtl4_dispatch::shared_zeroed(
@@ -2618,9 +2619,8 @@ impl MetalWorker {
             sliding,
             sliding_block_size,
         } = blocks;
-        use ::objc2_metal::MTLBuffer as _;
         use scratchy_target_metal::interpreter::metal::DeviceInputInto as Into;
-        use scratchy_target_metal::select_rows::{Pick, SelectInto};
+        use scratchy_target_metal::select_rows::{DeviceSpan, Pick, SelectInto};
         let fail = |what: &str| {
             ExecutorError::WorkerExecution(format!("a step behind a speculative one: {what}"))
         };
@@ -2646,12 +2646,12 @@ impl MetalWorker {
         let behind = self.behind_layout(k, chain.map(|(_, _, c)| entries(c)));
         let rows = behind.rows();
         // The selector is how many of its `k` drafts the step before kept: `0..=k`.
-        let selector = tail.chain.0.gpuAddress() + tail.accepted_at as u64;
+        let selector = DeviceSpan::word(&tail.chain.0, tail.accepted_at);
         let kept_counts = behind.variants();
         let pick = |stride: usize, len: usize, to: SelectInto, at: usize| Pick {
             stride,
             len,
-            selector,
+            selector: selector.clone(),
             variants: kept_counts,
             to,
             at,
@@ -2680,11 +2680,16 @@ impl MetalWorker {
         let input = SelectInto::Input;
         let model = (self.model.as_deref()).ok_or_else(|| fail("no target"))?;
         out.device(
-            tail.argmax.out.gpuAddress() + (tail.first * 4) as u64,
+            &tail.argmax.out,
+            tail.first * 4,
             pick(1, 1, input(Into::InputIds), first * 4),
         );
-        let drafts = tail.chain.0.gpuAddress() + tail.drafts_at as u64;
-        out.device(drafts, pick(0, k, input(Into::InputIds), (first + 1) * 4));
+        let drafts = (&*tail.chain.0, tail.drafts_at);
+        out.device(
+            drafts.0,
+            drafts.1,
+            pick(0, k, input(Into::InputIds), (first + 1) * 4),
+        );
         out.table(
             kept_counts * rows,
             kept_variants(k, rows, &slots),
@@ -2736,9 +2741,10 @@ impl MetalWorker {
             return Ok(());
         };
         let head = (self.draft_model()).ok_or_else(|| fail("no head"))?;
-        let to = SelectInto::Buffer(buffer.0.gpuAddress());
+        let to = || SelectInto::Buffer(buffer.0.clone());
         let at = |section: usize| layout.at[section];
-        out.device(drafts, pick(0, k, to, at(ChainLayout::DRAFTED) + first * 4));
+        let drafted = pick(0, k, to(), at(ChainLayout::DRAFTED) + first * 4);
+        out.device(drafts.0, drafts.1, drafted);
         // A head reading its target's KV writes none, its query one past the row it reads.
         let target_kv = self.head_reads_target_kv();
         let lift = u32::from(target_kv);
@@ -2749,24 +2755,24 @@ impl MetalWorker {
         out.table(
             kept_counts * rows,
             kept_variants(k, rows, &head_slots),
-            pick(rows, rows, to, at(ChainLayout::ONE_SLOTS)),
+            pick(rows, rows, to(), at(ChainLayout::ONE_SLOTS)),
         );
         out.table(
             kept_counts,
             kept_variants(k, 1, &useds),
-            pick(1, 1, to, at(ChainLayout::ONE_USED)),
+            pick(1, 1, to(), at(ChainLayout::ONE_USED)),
         );
         let (stride, len) = behind.rope(behind.head_rope);
         match behind.head_rope {
             0 => out.table(
                 kept_counts * rows,
                 kept_variants(k, rows, &shifted(lift)),
-                pick(stride, len, to, at(ChainLayout::ONE_POSITIONS)),
+                pick(stride, len, to(), at(ChainLayout::ONE_POSITIONS)),
             ),
             row => out.table(
                 behind.window() * row,
                 rope_window(head, window_from(lift), row),
-                pick(stride, len, to, at(ChainLayout::ONE_ROPE)),
+                pick(stride, len, to(), at(ChainLayout::ONE_ROPE)),
             ),
         }
         let next_slot = |p: u32| if target_kv { u32::MAX } else { slot(p) };
@@ -2787,7 +2793,7 @@ impl MetalWorker {
         out.table(
             kept_counts * len,
             kept_variants(k, len, &next),
-            pick(len, len, to, at(ChainLayout::NEXT)),
+            pick(len, len, to(), at(ChainLayout::NEXT)),
         );
         if behind.head_rope > 0 {
             let row = behind.head_rope;
@@ -2800,7 +2806,7 @@ impl MetalWorker {
             out.table(
                 kept_counts * len,
                 kept_variants(k, len, &rope),
-                pick(len, len, to, at(ChainLayout::ROPE)),
+                pick(len, len, to(), at(ChainLayout::ROPE)),
             );
         }
         Ok(())
@@ -2817,8 +2823,7 @@ impl MetalWorker {
         req_ids: &[RequestId],
         out: &mut scratchy_target_metal::select_rows::Selections,
     ) -> ExecutorResult<()> {
-        use ::objc2_metal::MTLBuffer as _;
-        use scratchy_target_metal::select_rows::{Pick, SelectInto};
+        use scratchy_target_metal::select_rows::{DeviceSpan, Pick, SelectInto};
         let fail = |what: &str| {
             ExecutorError::WorkerExecution(format!(
                 "a sampled step behind a speculative one: {what}"
@@ -2826,7 +2831,7 @@ impl MetalWorker {
         };
         let tail = (self.spec_tail.as_ref()).ok_or_else(|| fail("no step before it"))?;
         let arena = (self.sampler_arena.as_ref()).ok_or_else(|| fail("no sampler"))?;
-        let selector = tail.chain.0.gpuAddress() + tail.accepted_at as u64;
+        let selector = DeviceSpan::word(&tail.chain.0, tail.accepted_at);
         for (n, &(i, _)) in jobs.iter().enumerate() {
             let req_id = req_ids[i];
             if self.seeded_rngs.contains_key(&req_id) {
@@ -2847,10 +2852,10 @@ impl MetalWorker {
             let pick = Pick {
                 stride: 1,
                 len: 1,
-                selector,
+                selector: selector.clone(),
                 // One uniform per kept count `0..=k`.
                 variants: k + 1,
-                to: SelectInto::Buffer(buffer.gpuAddress()),
+                to: SelectInto::Buffer(buffer.clone()),
                 at,
             };
             out.table(k + 1, uniforms, pick);
@@ -4206,6 +4211,7 @@ impl MetalWorker {
                     })?,
                     device,
                     onto: None,
+                    lanes: None,
                 }))
             }
             (Some(Then::Mtp(passes)), Some((model, device))) => {
@@ -5604,13 +5610,12 @@ struct BlockPassesEncoder<'a> {
     device: &'a mut HeadDevice,
     /// The drafter's forwards on their worker, from the step's first ([`HeadPassesEncoder::onto`]).
     onto: Option<Onto<'a>>,
+    /// The step's cycle lanes, once its inputs are written into the cycle buffer: none for a step
+    /// without a block.
+    lanes: Option<scratchy_target_metal::dflash2::Lanes>,
 }
 
 impl<'a> BlockPassesEncoder<'a> {
-    fn rows(&self) -> usize {
-        self.dflash2.drafter.budget.drafts + 1
-    }
-
     fn layout(&self) -> scratchy_target_metal::dflash2::CycleLayout {
         self.dflash2.cycle_layout
     }
@@ -5634,38 +5639,29 @@ impl<'a> BlockPassesEncoder<'a> {
         let captured = retained(captured);
         let buffer = self.buffer().clone();
         let block = step.passes.block.as_ref();
-        let lanes = step.verify.len();
-        let rows = self.rows();
         let layout = self.layout();
         let base = buffer.gpuAddress();
         // 1. The target's policy over the sampled lanes' verify rows, then the acceptance: their
-        // inputs written by the host first.
-        if let Some(block) = block {
-            // SAFETY: the buffer holds `layout.total` bytes for the widest step's lanes, and no
-            // command buffer reads it (the step before this one is done).
-            unsafe {
-                let at = |section: u64| {
-                    buffer
-                        .contents()
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(section as usize)
-                };
-                let write = |section: u64, bytes: &[u8]| {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), at(section), bytes.len())
-                };
-                write(layout.lanes, as_bytes(&step.verify));
-                write(layout.drafted, as_bytes(&block.drafted));
-                write(layout.draft_ids, as_bytes(&step.candidates));
-                write(layout.draft_probs, as_bytes(&step.q_probs));
-            }
+        // inputs written by the host first, which mints the step's lanes.
+        self.lanes = block.map(|block| {
+            let inputs = scratchy_target_metal::dflash2::CycleInputs {
+                verify: &step.verify,
+                drafted: &block.drafted,
+                candidates: &step.candidates,
+                q_probs: &step.q_probs,
+            };
+            // SAFETY: the buffer is the one laid out by `layout`, and no command buffer reads it
+            // (the step before this one is done).
+            unsafe { layout.write(&buffer, inputs) }
+        });
+        if let Some(lanes) = self.lanes {
             if (step.verify.iter()).any(|l| l.sampling != 0 && l.drafts > 0) {
                 let logits = outputs.logits.gpuAddress();
                 let bindings = layout.sampling(base, logits, tokens.gpuAddress());
-                (self.dflash2.sampling).encode(enc, &bindings, (lanes * rows) as u32);
+                (self.dflash2.sampling).encode(enc, &bindings, lanes);
             }
             let accept = layout.accept(base, tokens.gpuAddress());
-            (self.dflash2.accept).encode(enc, &accept, lanes as u32);
+            (self.dflash2.accept).encode(enc, &accept, lanes);
         }
         // 2. The rings a restore gives back: each window from its snapshot, then the rings rebuilt
         // from it (Splash `addDraftRebuild`, Runtime.cpp:1556-1564, ahead of the command's rows).
@@ -5742,7 +5738,8 @@ impl<'a> BlockPassesEncoder<'a> {
                     DeviceInput::hidden_rows(&captured, step_row, row, n, row_bytes)
                 }));
                 if commit.cycle {
-                    let retained_bytes = lanes * size_of::<u32>();
+                    let lanes = self.lanes.ok_or("a cycle's commit without its block")?;
+                    let retained_bytes = lanes.get() * size_of::<u32>();
                     let at = layout.retained as usize;
                     inputs.push(DeviceInput::head(
                         &buffer,
@@ -5800,8 +5797,8 @@ impl<'a> BlockPassesEncoder<'a> {
             }
         }
         // 5. The block draft over each lane's next block, its tokens and positions the device's.
-        if let Some(block) = block.filter(|b| b.drafts) {
-            let bytes = lanes * rows * size_of::<u32>();
+        if let (Some(block), Some(lanes)) = (block.filter(|b| b.drafts), self.lanes) {
+            let bytes = lanes.verify_rows() as usize * size_of::<u32>();
             let at = |section: u64| section as usize;
             let inputs = [
                 DeviceInput::head(&buffer, at(layout.block_ids), bytes, Into::InputIds),
@@ -5872,11 +5869,11 @@ impl<'a> BlockPassesEncoder<'a> {
     /// Each lane's retained rows and accepted drafts, into `out`, once the command buffer is done.
     fn verified_into(&self, out: &mut Vec<(u32, u32)>) {
         use ::objc2_metal::MTLBuffer as _;
-        let (Some(_), buffer) = (self.step.passes.block.as_ref(), self.buffer()) else {
+        let (Some(lanes), buffer) = (self.lanes, self.buffer()) else {
             return;
         };
         let layout = self.layout();
-        let lanes = self.step.verify.len();
+        let lanes = lanes.get();
         // SAFETY: the buffer holds the retained and accepted counts of `lanes` lanes, written by
         // the command buffer that is done.
         let read = |section: u64| unsafe {
@@ -5976,14 +5973,6 @@ fn words_as_bytes_mut(words: &mut [u32]) -> &mut [u8] {
     // SAFETY: `u32` has no padding and every byte pattern is one; the slice covers exactly the
     // words' bytes, borrowed mutably for as long.
     unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), size_of_val(words)) }
-}
-
-/// `values`' bytes.
-fn as_bytes<T: Copy>(values: &[T]) -> &[u8] {
-    // SAFETY: `T: Copy` plain data, read as the bytes it occupies.
-    unsafe {
-        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
-    }
 }
 
 /// The passes a step runs after its target, as encoded in its command buffer.

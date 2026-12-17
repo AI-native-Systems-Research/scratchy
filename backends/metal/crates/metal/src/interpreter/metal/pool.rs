@@ -315,7 +315,7 @@ pub struct PooledWorker<W: CanonicalParams + BakedBuckets> {
     /// into its region ([`Staged`]): one forward's at a time, so their room, taken at the worker's
     /// spawn for the most a step's forwards stage in all ([`RuntimeBindings::onto_staging`]), is
     /// every forward's.
-    staged_ops: StagedOps,
+    staged_ops: Vec<SelectOp>,
     /// Its forwards' device writes ([`DeviceWrites`]), one forward's at a time, refilled for each.
     device: DeviceWrites,
 }
@@ -481,65 +481,20 @@ impl<'w, T> Written<'w, T> {
     }
 }
 
-/// The [`SelectOp`]s staged for a region until a flush writes them into it ([`Staged`]), and where
-/// the device writes among them land: one dispatch runs its ops at once, so a device input or a
-/// selection lands only on bytes no other of the same dispatch does ([`Self::claim`]).
-struct StagedOps {
-    ops: Vec<SelectOp>,
-    claims: Vec<(u64, u64)>,
-}
-
-impl StagedOps {
-    /// Room for `ops` ops, and as many claims.
-    fn with_capacity(ops: usize) -> Self {
-        Self {
-            ops: Vec::with_capacity(ops),
-            claims: Vec::with_capacity(ops),
-        }
-    }
-
-    /// The `bytes` at GPU address `dst` one device write of the next dispatch lands on: its ops run
-    /// at once, so no other device write of it may land on any of them.
-    fn claim(&mut self, dst: u64, bytes: usize) {
-        let end = dst + bytes as u64;
-        assert!(
-            (self.claims.iter()).all(|&(start, stop)| end <= start || stop <= dst),
-            "two device writes of one dispatch land on the same bytes"
-        );
-        self.claims.push((dst, end));
-    }
-
-    /// Copy `len` words at GPU address `src`, an earlier forward's output, to `dst`: an op a
-    /// [`CHUNK_WORDS`](crate::select_rows::CHUNK_WORDS) words, so a long run spreads over as many
-    /// threadgroups.
-    fn copy(&mut self, src: u64, dst: u64, len: crate::select_rows::Words) {
-        use crate::select_rows::CHUNK_WORDS;
-        self.claim(dst, len.bytes());
-        let mut done = 0;
-        while done < len.get() {
-            let words = CHUNK_WORDS.min(len.get() - done);
-            let at = (done * size_of::<u32>()) as u64;
-            self.ops.push(SelectOp::device(src + at, words, dst + at));
-            done += words;
-        }
-    }
-}
-
 /// A [`Sink`] into a [`Region`]: each write's bytes built in the region, and a [`SelectOp`] copying
 /// them (or broadcasting a padding word) to their buffer — or copying what an earlier forward wrote
-/// on the device ([`StagedOps::copy`]) — until [`Self::flush`] writes the ops into the region for
+/// on the device ([`SelectOp::copies`]) — until [`Self::flush`] writes the ops into the region for
 /// one `select_rows` dispatch.
 struct Staged<'r> {
     region: &'r mut Region,
-    ops: &'r mut StagedOps,
+    ops: &'r mut Vec<SelectOp>,
 }
 
 impl Staged<'_> {
     /// The copies staged since the last flush, written into the region: the dispatch that runs
     /// them. `None` if there are none.
     fn flush(&mut self) -> Option<Flushed> {
-        let StagedOps { ops, claims } = &mut *self.ops;
-        claims.clear();
+        let ops = &mut *self.ops;
         let count = ops.len();
         if count == 0 {
             return None;
@@ -566,7 +521,8 @@ impl Put for Staged<'_> {
         let out = self.region.bytes(from, 4 * words);
         out[len..].fill(byte);
         fill(&mut out[..len]);
-        (self.ops.ops).push(SelectOp::copy(from, words, to.gpuAddress() + at as u64));
+        self.ops
+            .push(SelectOp::copy(from, words, to.gpuAddress() + at as u64));
     }
 }
 
@@ -582,7 +538,7 @@ impl Sink for Staged<'_> {
         let at = self.region.staging.pad();
         self.region.bytes(at, 4).fill(byte);
         let dst = to.gpuAddress() + start as u64;
-        (self.ops.ops).push(SelectOp::fill(at, (end - start) / 4, dst));
+        self.ops.push(SelectOp::fill(at, (end - start) / 4, dst));
     }
 }
 
@@ -787,7 +743,7 @@ struct CommitSlot {
     /// What the device copies at the head of its command buffer ([`Staged`]).
     region: Region,
     /// The copies staged into `region`, until they are written into it.
-    ops: StagedOps,
+    ops: Vec<SelectOp>,
     /// The shared-event value its last command buffer signals.
     signal: u64,
 }
@@ -807,7 +763,7 @@ impl CommitSlot {
             options: None,
             record,
             region: Region::new(device, deferred),
-            ops: StagedOps::with_capacity(deferred.ops()),
+            ops: Vec::with_capacity(deferred.ops()),
             signal: 0,
         }
     }
@@ -2156,7 +2112,7 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
             worker,
             runtime,
             staging: PerSet::new(|_| Region::new(&self.device, onto)),
-            staged_ops: StagedOps::with_capacity(onto.ops()),
+            staged_ops: Vec::with_capacity(onto.ops()),
             device: DeviceWrites::default(),
         })))
     }
@@ -2477,14 +2433,15 @@ fn write_step<'w, W: CanonicalParams + BakedBuckets<Sets = RingSets>>(
             device.staged = staged.flush();
         }
         write_inputs(worker, runtime, set, &mut InPlace(()), inputs, diagnostics)?;
-        // In one dispatch, after the sampler inputs (a selection may land a uniform over theirs):
-        // the bytes earlier forwards wrote on the device, and the selections — none of which lands
-        // on another's bytes ([`StagedOps::claim`]).
+        // Each in a dispatch of its own, behind the one before (a selection may land a uniform
+        // over the sampler inputs', or a token over a device input's): the bytes earlier forwards
+        // wrote on the device, then the selections.
         device_copies(runtime, set, inputs, staged);
+        device.device = staged.flush();
         if let Some(d) = inputs.deferred {
             select(runtime, set, &d.selections, staged);
+            device.selected = staged.flush();
         }
-        device.device = staged.flush();
     }
     let pooled: &'w PooledWorker<W> = pooled;
     Ok(Written::Step {
@@ -2524,11 +2481,7 @@ fn device_copies<K: SetRole>(
 ) {
     for input in inputs.device_inputs {
         let to = device_input(runtime, set, input.into);
-        assert!(
-            input.at + input.len.bytes() <= to.length(),
-            "a device input lands inside its runtime input"
-        );
-        (staged.ops).copy(input.src, to.gpuAddress() + input.at as u64, input.len);
+        (staged.ops).extend(SelectOp::copies(&input.src, to, input.at));
     }
 }
 
@@ -2554,13 +2507,11 @@ fn select<K: SetRole>(
             SelectFrom::Table(table) => tables + table.start * size_of::<u32>(),
             SelectFrom::Device(_) => 0,
         };
-        let to = match s.pick.to {
-            SelectInto::Input(into) => device_input(runtime, set, into).gpuAddress(),
+        let to = match &s.pick.to {
+            SelectInto::Input(into) => device_input(runtime, set, *into),
             SelectInto::Buffer(to) => to,
         };
-        let dst = to + s.pick.at as u64;
-        staged.ops.claim(dst, s.pick.len * size_of::<u32>());
-        (staged.ops.ops).push(SelectOp::new(src_at, s, dst));
+        (staged.ops).push(SelectOp::new(src_at, s, &s.lands(to)));
     }
 }
 
@@ -2602,7 +2553,7 @@ fn write_inputs<W: CanonicalParams + BakedBuckets>(
     );
     let device_hidden = (inputs.device_inputs.iter())
         .filter(|d| d.into == DeviceInputInto::TargetHidden)
-        .map(|d| d.at + d.len.bytes())
+        .map(|d| d.at + d.src.words().bytes())
         .max();
     if let (None, Some(len)) = (inputs.target_hidden, device_hidden) {
         let hidden = &mut set.target_hidden;
@@ -3125,12 +3076,12 @@ mod tests {
         .bake()
     }
 
-    /// The most a test pool's deferred step stages: its sampler's writes, then its selections'
-    /// tables and device copies, a flush each.
+    /// The most a test pool's deferred step stages: its sampler's writes, then its device
+    /// copies, then its selections' tables and device copies, a flush each.
     const TEST_DEFERRED: StagingBound = StagingBound::writes(8, 1 << 12)
         .then(StagingBound::tables(8, 1 << 12))
         .then(StagingBound::selections(8))
-        .then(StagingBound::flushes(2));
+        .then(StagingBound::flushes(3));
 
     /// The pool's `select_rows` pipeline, on the test device.
     fn select_kernel() -> crate::off_tape::OffTapePipeline<{ crate::kernel_bindings::SELECT_ROWS }>
@@ -4046,7 +3997,7 @@ mod tests {
             crate::select_rows::Pick {
                 stride: 2,
                 len: 2,
-                selector: picked.gpuAddress(),
+                selector: crate::select_rows::DeviceSpan::word(&picked, 0),
                 variants: 3,
                 to: crate::select_rows::SelectInto::Input(DeviceInputInto::InputIds),
                 at: size_of::<u32>(),
@@ -4241,12 +4192,16 @@ mod tests {
                 .map(|b| (address(&b[16..24]), address(&b[24..32])))
                 .collect()
         };
-        let within = |address: u64, b: &Buffer| {
+        let within = |address: u64, b: &ProtocolObject<dyn MTLBuffer>| {
             (b.gpuAddress()..b.gpuAddress() + b.length() as u64).contains(&address)
         };
+        // What the step's device inputs read: the buffers their spans hold.
+        let sources: Vec<&ProtocolObject<dyn MTLBuffer>> = (inputs.device_inputs.iter())
+            .map(|d| d.src.buffer())
+            .collect();
         for &(src, dst) in &ops {
             assert!(
-                within(src, &sampled),
+                sources.iter().any(|b| within(src, b)),
                 "the device input reads the buffer it names"
             );
             assert!(
@@ -4270,11 +4225,17 @@ mod tests {
                 .find(|(_, f)| std::ptr::eq(f.buffer(), b))
                 .map_or("a buffer", |(n, _)| n)
         };
-        for b in reached.into_iter().chain([&*sampled]) {
+        for b in reached {
             assert!(
                 residency.holds(&**b),
                 "the step writes {}, which its command buffer does not hold resident",
                 named(b)
+            );
+        }
+        for b in sources {
+            assert!(
+                residency.holds(b),
+                "the step reads a device input its command buffer does not hold resident"
             );
         }
     }
@@ -4641,43 +4602,6 @@ mod tests {
                 .expect("commits");
             committed.in_flight.wait().expect("runs");
         }
-    }
-
-    /// A device input longer than an op copies is cut into ops of
-    /// [`CHUNK_WORDS`](crate::select_rows::CHUNK_WORDS) words, back to back, its last a part: every
-    /// word copied once, from where it sits to where it lands.
-    #[test]
-    fn a_long_device_input_is_cut_into_chunk_ops() {
-        use crate::select_rows::{CHUNK_WORDS, Words};
-        let mut staged = StagedOps::with_capacity(4);
-        let (src, dst) = (0x1000_0000, 0x2000_0000);
-        staged.copy(src, dst, Words::new(2 * CHUNK_WORDS + 3));
-        let ops: Vec<(u64, u32, u64)> =
-            (staged.ops.iter()).map(|o| (o.src, o.len, o.dst)).collect();
-        let chunk = (CHUNK_WORDS * 4) as u64;
-        assert_eq!(
-            ops,
-            [
-                (src, CHUNK_WORDS as u32, dst),
-                (src + chunk, CHUNK_WORDS as u32, dst + chunk),
-                (src + 2 * chunk, 3, dst + 2 * chunk),
-            ]
-        );
-        assert!(
-            staged.ops.iter().all(|o| o.variants == 1 && o.sel == o.src),
-            "a device copy picks nothing"
-        );
-    }
-
-    /// The device writes of one dispatch run at once: two landing on the same bytes are a panic,
-    /// not a race; writes meeting end to end are not.
-    #[test]
-    #[should_panic(expected = "two device writes of one dispatch land on the same bytes")]
-    fn device_writes_of_one_dispatch_never_overlap() {
-        let mut staged = StagedOps::with_capacity(4);
-        staged.claim(0x100, 8);
-        staged.claim(0x108, 4);
-        staged.claim(0x104, 4);
     }
 
     #[test]

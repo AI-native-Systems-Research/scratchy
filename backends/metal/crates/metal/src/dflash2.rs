@@ -249,11 +249,45 @@ pub struct TargetSamplingKernels {
     ),
 }
 
-/// The most lanes a cycle verifies and drafts: its worker's sequences (`max_num_seqs`), fixed when
-/// the drafter loads. A cycle's buffer is laid out once at it ([`CycleLayout::of`]), so every
-/// section sits at one address for every step; a step's lanes are only its kernels' count.
+/// The most lanes a cycle verifies and drafts: one a sequence holding a ring slot, so its rings'
+/// slots ([`DraftRingPool::max_lanes`], the one place it is minted). A cycle's buffer is laid out
+/// once at it ([`CycleLayout::of`]), so every section sits at one address for every step; a step's
+/// lanes are its kernels' count, never more ([`Lanes`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MaxLanes(pub u64);
+pub struct MaxLanes(u64);
+
+/// A step's lanes, `rows` verify rows each: at most its cycle buffer's [`MaxLanes`], minted only
+/// where the step's inputs are written into that buffer ([`CycleLayout::write`]). The kernels'
+/// counts and every read of a lane section take it, never a bare count, so no step's lanes reach
+/// past the sections the buffer was laid out for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lanes {
+    lanes: u32,
+    rows: u32,
+}
+
+impl Lanes {
+    /// How many.
+    pub fn get(self) -> usize {
+        self.lanes as usize
+    }
+
+    /// Their verify rows: `rows` a lane.
+    pub fn verify_rows(self) -> u32 {
+        self.lanes * self.rows
+    }
+}
+
+/// What the host writes of a step's cycle ([`CycleLayout::write`]): each lane's [`VerifyLane`], the
+/// drafts its verify carried (`[lanes][rows - 1]`), and their candidates and candidate
+/// probabilities (`[lanes][rows - 1][CANDIDATES]`).
+#[derive(Clone, Copy, Debug)]
+pub struct CycleInputs<'a> {
+    pub verify: &'a [VerifyLane],
+    pub drafted: &'a [u32],
+    pub candidates: &'a [u32],
+    pub q_probs: &'a [f32],
+}
 
 /// Where every step's cycle reads and writes, in one buffer for [`MaxLanes`] lanes of `rows`-row
 /// blocks, each section 256-aligned: a lane's bytes in a section are at its index whatever lanes
@@ -280,10 +314,14 @@ pub struct CycleLayout {
     pub ranges: u64,
     pub arrivals: u64,
     pub total: u64,
+    /// The lanes it was laid out for, and their rows each.
+    max_lanes: MaxLanes,
+    rows: u64,
 }
 
 impl CycleLayout {
-    pub fn of(MaxLanes(lanes): MaxLanes, rows: u64) -> Self {
+    pub fn of(max_lanes: MaxLanes, rows: u64) -> Self {
+        let MaxLanes(lanes) = max_lanes;
         let proposals = rows - 1;
         let candidates = lanes * proposals * u64::from(CANDIDATES);
         let verify_rows = lanes * rows;
@@ -308,6 +346,54 @@ impl CycleLayout {
             ranges: section(verify_rows * u64::from(VOCABULARY_RANGES) * 8),
             arrivals: section(verify_rows * 4),
             total: at,
+            max_lanes,
+            rows,
+        }
+    }
+
+    /// Write a step's cycle `inputs` into `buffer`, at its sections: their [`Lanes`]. A step of
+    /// more lanes than the buffer was laid out for, or inputs not its lanes' own, is a broken
+    /// worker: a panic here, never a write past a section.
+    ///
+    /// # Safety
+    /// `buffer` holds `self.total` bytes laid out by `self`, and no command buffer reads or writes
+    /// it until this returns.
+    pub unsafe fn write(
+        self,
+        buffer: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>,
+        inputs: CycleInputs<'_>,
+    ) -> Lanes {
+        use objc2_metal::MTLBuffer as _;
+        let lanes = inputs.verify.len();
+        let proposals = lanes * (self.rows as usize - 1);
+        let candidates = proposals * CANDIDATES as usize;
+        assert!(
+            lanes as u64 <= self.max_lanes.0
+                && inputs.drafted.len() == proposals
+                && inputs.candidates.len() == candidates
+                && inputs.q_probs.len() == candidates
+                && buffer.length() as u64 >= self.total,
+            "a step's cycle inputs are at most its buffer's lanes' own"
+        );
+        let base = buffer.contents().as_ptr().cast::<u8>();
+        let write = |section: u64, bytes: &[u8]| {
+            // SAFETY: each section holds its lanes' bytes for `max_lanes` lanes, and these are at
+            // most that many lanes' (checked above); no command buffer touches it (the caller's).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    base.add(section as usize),
+                    bytes.len(),
+                )
+            }
+        };
+        write(self.lanes, bytes_of_slice(inputs.verify));
+        write(self.drafted, bytes_of_slice(inputs.drafted));
+        write(self.draft_ids, bytes_of_slice(inputs.candidates));
+        write(self.draft_probs, bytes_of_slice(inputs.q_probs));
+        Lanes {
+            lanes: lanes as u32,
+            rows: self.rows as u32,
         }
     }
 
@@ -352,6 +438,14 @@ impl CycleLayout {
                 at(self.arrivals),
             ],
         }
+    }
+}
+
+/// `values`' bytes: plain `#[repr(C)]` data, read as the bytes it occupies.
+fn bytes_of_slice<T: Copy>(values: &[T]) -> &[u8] {
+    // SAFETY: `T: Copy` plain data (`VerifyLane` is `#[repr(C)]` of 4-byte fields, no padding).
+    unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
     }
 }
 
@@ -412,15 +506,23 @@ impl DraftAcceptKernel {
             .transpose()
     }
 
-    /// Encode the acceptance of `lanes` lanes onto `encoder`, reading `bindings`
+    /// Encode the acceptance of a step's `lanes` onto `encoder`, reading `bindings`
     /// ([`CycleLayout::accept`]).
     pub fn encode(
         &mut self,
         encoder: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
         bindings: &[u64; DFLASH2_ACCEPT],
-        lanes: u32,
+        lanes: Lanes,
     ) {
-        encode_after(&self.pipeline, &mut self.table, encoder, bindings, lanes, 1);
+        let groups = lanes.lanes;
+        encode_after(
+            &self.pipeline,
+            &mut self.table,
+            encoder,
+            bindings,
+            groups,
+            1,
+        );
     }
 }
 
@@ -442,15 +544,15 @@ impl TargetSamplingKernels {
             .transpose()
     }
 
-    /// Encode the policy over `rows` verify rows (`lanes · ROWS`) onto `encoder`, each stage
-    /// reading its `bindings` ([`CycleLayout::sampling`]); a lane that does not sample returns at
-    /// once.
+    /// Encode the policy over a step's `lanes`' verify rows onto `encoder`, each stage reading its
+    /// `bindings` ([`CycleLayout::sampling`]); a lane that does not sample returns at once.
     pub fn encode(
         &mut self,
         encoder: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
         bindings: &SamplingBindings,
-        rows: u32,
+        lanes: Lanes,
     ) {
+        let rows = lanes.verify_rows();
         let (mass, search, draw) = &mut self.tables;
         encode_after(
             &self.mass,
@@ -627,7 +729,7 @@ pub struct DraftRingPool {
     /// Every slot's context window (`dflash2.metal` `DRAFT_WINDOW_BYTES` a slot): what a
     /// prefix-cache hit rebuilds the slot's rings from (Splash `DFlashContextWindow`).
     windows: crate::PoolMem,
-    pub num_slots: usize,
+    num_slots: usize,
 }
 
 impl DraftRingPool {
@@ -683,6 +785,11 @@ impl DraftRingPool {
 
     pub fn num_layers(&self) -> usize {
         self.keys.len()
+    }
+
+    /// The most lanes a cycle runs: one a sequence holding a slot, so its slots.
+    pub fn max_lanes(&self) -> MaxLanes {
+        MaxLanes(self.num_slots as u64)
     }
 }
 

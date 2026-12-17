@@ -9,8 +9,9 @@
 //! forward's inputs. Baked for every model
 //! ([`crate::off_tape`]); its pool builds it.
 
+use objc2::Message as _;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::MTLSize;
+use objc2_metal::{MTLBuffer, MTLSize};
 
 use crate::kernel_bindings::SELECT_ROWS;
 use crate::off_tape::OffTapePipeline;
@@ -47,24 +48,96 @@ impl Words {
     }
 }
 
-/// The most words one op copies: a longer copy is cut into ops of this many, so a large run (a
-/// prefill commit's captured hidden rows) spreads over as many threadgroups as a blit would use.
+/// The most words one op copies: a longer copy is cut into ops of this many ([`Chunk`]), so a
+/// large run (a prefill commit's captured hidden rows) spreads over as many threadgroups as a blit
+/// would use.
 pub const CHUNK_WORDS: usize = 4096;
+
+/// A run of whole words inside a device buffer, which it holds: what a device copy reads or lands
+/// on, and what a selection picks from or by. Minted only inside its buffer ([`Self::new`]): every
+/// address the device copies through lies in the buffer it names, which lives while the span
+/// does; its address leaves only into an op of this module.
+#[derive(Clone, Debug)]
+pub struct DeviceSpan {
+    buffer: crate::mtl4_dispatch::Buffer,
+    at: usize,
+    words: Words,
+}
+
+impl DeviceSpan {
+    /// `words` words `at` bytes into `buffer`, which holds them.
+    pub fn new(buffer: &ProtocolObject<dyn MTLBuffer>, at: usize, words: Words) -> Self {
+        assert!(
+            at + words.bytes() <= buffer.length(),
+            "a span lies inside its buffer"
+        );
+        Self {
+            buffer: buffer.retain(),
+            at,
+            words,
+        }
+    }
+
+    /// The one word `at` bytes into `buffer`.
+    pub fn word(buffer: &ProtocolObject<dyn MTLBuffer>, at: usize) -> Self {
+        Self::new(buffer, at, Words::new(1))
+    }
+
+    /// Its words.
+    pub fn words(&self) -> Words {
+        self.words
+    }
+
+    /// The buffer it lies in.
+    pub fn buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.buffer
+    }
+
+    /// Its first word's GPU address.
+    fn address(&self) -> u64 {
+        self.buffer.gpuAddress() + self.at as u64
+    }
+}
+
+/// One op's share of a device copy: at most [`CHUNK_WORDS`] words from word `from` of the copy,
+/// minted only by cutting a copy into them ([`SelectOp::copies`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Chunk {
+    from: usize,
+    len: u32,
+}
+
+impl Words {
+    /// Its chunks, back to back: each [`CHUNK_WORDS`] words, the last a part.
+    fn chunks(self) -> impl Iterator<Item = Chunk> {
+        (0..self.0).step_by(CHUNK_WORDS).map(move |from| Chunk {
+            from,
+            len: CHUNK_WORDS.min(self.0 - from) as u32,
+        })
+    }
+}
 
 /// How the device picks a [`Selection`]'s variant, and where it lands: `len` words from word
 /// `*selector · stride` of its source — variants `stride` words apart, overlapping where
 /// `stride < len`; stride 0, a plain copy — to `at` bytes into `to`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Pick {
     pub stride: usize,
     pub len: usize,
-    /// The variant's index: the GPU address of a `u32` an earlier command buffer wrote.
-    pub selector: u64,
+    /// The variant's index: a `u32` an earlier command buffer wrote.
+    pub selector: DeviceSpan,
     /// How many variants there are: the device clamps the selector to them, since a failed
     /// command buffer leaves a stale word there.
     pub variants: usize,
     pub to: SelectInto,
     pub at: usize,
+}
+
+impl Pick {
+    /// The words its variants span in its source: the last's end.
+    fn extent(&self) -> Words {
+        Words::new((self.variants.max(1) - 1) * self.stride + self.len)
+    }
 }
 
 /// One copy the device picks ([`Pick`]), from its source.
@@ -74,24 +147,30 @@ pub struct Selection {
     pub pick: Pick,
 }
 
+impl Selection {
+    /// Where it lands in `to`, the buffer its [`Pick::to`] names: its `len` words `at` bytes in.
+    pub fn lands(&self, to: &ProtocolObject<dyn MTLBuffer>) -> DeviceSpan {
+        DeviceSpan::new(to, self.pick.at, Words::new(self.pick.len))
+    }
+}
+
 /// What a [`Selection`] copies from.
 #[derive(Clone, Debug)]
 pub enum SelectFrom {
     /// Every outcome, laid out by the host: these words of its [`Selections`]' tables, staged
     /// with the step's inputs.
     Table(std::ops::Range<usize>),
-    /// An earlier command buffer's output, at this GPU address.
-    Device(u64),
+    /// An earlier command buffer's output: every variant of it.
+    Device(DeviceSpan),
 }
 
 /// Where a [`Selection`] lands.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum SelectInto {
     /// A runtime input of the forward.
     Input(crate::interpreter::metal::DeviceInputInto),
-    /// A buffer outside the runtime inputs that the forward's command buffer reads, at this GPU
-    /// address.
-    Buffer(u64),
+    /// A buffer outside the runtime inputs that the forward's command buffer reads.
+    Buffer(crate::mtl4_dispatch::Buffer),
 }
 
 /// A step's selections, built in room kept from step to step: each table written in place, once,
@@ -121,10 +200,11 @@ impl Selections {
         });
     }
 
-    /// A selection from an earlier command buffer's output at GPU address `src`.
-    pub fn device(&mut self, src: u64, pick: Pick) {
+    /// A selection from an earlier command buffer's output, `at` bytes into `src`: its variants'
+    /// words there ([`DeviceSpan`]).
+    pub fn device(&mut self, src: &ProtocolObject<dyn MTLBuffer>, at: usize, pick: Pick) {
         self.list.push(Selection {
-            source: SelectFrom::Device(src),
+            source: SelectFrom::Device(DeviceSpan::new(src, at, pick.extent())),
             pick,
         });
     }
@@ -160,39 +240,52 @@ pub struct SelectOp {
 }
 
 impl SelectOp {
-    /// `s`'s op: its table's words staged `src_at` bytes into the region (a device source has
-    /// none).
-    pub fn new(src_at: usize, s: &Selection, dst: u64) -> Self {
+    /// `s`'s op, landing on `dst` ([`Selection::lands`]): its table's words staged `src_at` bytes
+    /// into the region (a device source has none).
+    pub fn new(src_at: usize, s: &Selection, dst: &DeviceSpan) -> Self {
         let words = |n: usize| u32::try_from(n).expect("a selection fits u32 words");
-        let src = match s.source {
+        let src = match &s.source {
             SelectFrom::Table(_) => 0,
-            SelectFrom::Device(src) => src,
+            SelectFrom::Device(src) => src.address(),
         };
         let pick = &s.pick;
         Self {
             src_at: words(src_at),
             stride: words(pick.stride),
-            len: words(pick.len),
+            len: words(dst.words.get()),
             variants: words(pick.variants.max(1)),
             src,
-            dst,
-            sel: pick.selector,
+            dst: dst.address(),
+            sel: pick.selector.address(),
         }
     }
 
-    /// Copy `len` words (at most [`CHUNK_WORDS`]) from GPU address `src`, an earlier forward's
-    /// output, to `dst`: one variant, so the selector it reads (`src`, a word the step's residency
-    /// holds) picks nothing.
-    pub fn device(src: u64, len: usize, dst: u64) -> Self {
-        debug_assert!(len <= CHUNK_WORDS, "a device copy's op is at most a chunk");
+    /// The ops copying all of `src`, an earlier forward's output, `at` bytes into `to`: one a
+    /// [`Chunk`], so a long run spreads over as many threadgroups.
+    pub fn copies(
+        src: &DeviceSpan,
+        to: &ProtocolObject<dyn MTLBuffer>,
+        at: usize,
+    ) -> impl Iterator<Item = Self> + use<> {
+        let dst = DeviceSpan::new(to, at, src.words).address();
+        let src_at = src.address();
+        src.words
+            .chunks()
+            .map(move |c| Self::device(src_at, c, dst))
+    }
+
+    /// Copy chunk `c` of a copy from GPU address `src` to `dst`: one variant, so the selector it
+    /// reads (`src`, a word the step's residency holds) picks nothing.
+    fn device(src: u64, c: Chunk, dst: u64) -> Self {
+        let at = (c.from * size_of::<u32>()) as u64;
         Self {
             src_at: 0,
             stride: 0,
-            len: len as u32,
+            len: c.len,
             variants: 1,
-            src,
-            dst,
-            sel: src,
+            src: src + at,
+            dst: dst + at,
+            sel: src + at,
         }
     }
 
@@ -254,4 +347,41 @@ pub fn encode_select_rows(
         depth: 1,
     };
     table.dispatch(encoder, kernel, &[ops, region], size(count), size(64));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A device copy longer than an op copies is cut into ops of [`CHUNK_WORDS`] words, back to
+    /// back, its last a part: every word copied once, from where it sits to where it lands, and
+    /// none picking a variant.
+    #[test]
+    fn a_long_device_copy_is_cut_into_chunk_ops() {
+        let Some(di) = crate::device::detect_device() else {
+            eprintln!("skipping: no Metal device");
+            return;
+        };
+        let words = 2 * CHUNK_WORDS + 3;
+        let src = crate::mtl4_dispatch::shared_zeroed(&di.device, 4 * (words + 1));
+        let dst = crate::mtl4_dispatch::shared_zeroed(&di.device, 4 * (words + 2));
+        let span = DeviceSpan::new(&src, 4, Words::new(words));
+        let ops: Vec<(u64, u32, u64)> = (SelectOp::copies(&span, &dst, 8))
+            .map(|o| (o.src, o.len, o.dst))
+            .collect();
+        let (from, to) = (src.gpuAddress() + 4, dst.gpuAddress() + 8);
+        let chunk = (CHUNK_WORDS * 4) as u64;
+        assert_eq!(
+            ops,
+            [
+                (from, CHUNK_WORDS as u32, to),
+                (from + chunk, CHUNK_WORDS as u32, to + chunk),
+                (from + 2 * chunk, 3, to + 2 * chunk),
+            ]
+        );
+        assert!(
+            (SelectOp::copies(&span, &dst, 8)).all(|o| o.variants == 1 && o.sel == o.src),
+            "a device copy picks nothing"
+        );
+    }
 }

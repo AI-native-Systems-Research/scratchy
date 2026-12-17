@@ -1198,14 +1198,17 @@ pub trait Sink: Put {
 }
 
 /// A forward's writes the device makes at the head of its command buffer, after the host's: at
-/// most two `select_rows` dispatches ([`crate::select_rows`]), the second behind the first — the
+/// most three `select_rows` dispatches ([`crate::select_rows`]), each behind the one before — the
 /// bytes the host staged for it (a played forward's inputs, a deferred step's sampler inputs),
-/// then what earlier forwards wrote on the device and what a deferred forward picks there, which
-/// may land over the first's. A worker keeps one, refilled for each forward it runs.
+/// then what earlier forwards wrote on the device, then what a deferred forward picks there; each
+/// may land over an earlier one's, never over its own dispatch's (each kind's writes land on rows
+/// of their own: a token a row, a hidden run a sequence, a whole input once, a selection an input
+/// or chain section). A worker keeps one, refilled for each forward it runs.
 #[derive(Debug, Default)]
 pub struct DeviceWrites {
     pub(super) staged: Option<Flushed>,
     pub(super) device: Option<Flushed>,
+    pub(super) selected: Option<Flushed>,
 }
 
 impl DeviceWrites {
@@ -1216,7 +1219,9 @@ impl DeviceWrites {
 
     /// Its dispatches, in order.
     pub(super) fn dispatches(&self) -> impl Iterator<Item = &Flushed> {
-        self.staged.iter().chain(&self.device)
+        (self.staged.iter())
+            .chain(&self.device)
+            .chain(&self.selected)
     }
 }
 
