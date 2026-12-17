@@ -31,13 +31,13 @@ use std::sync::Arc;
 
 use scratchy_core_config::{compact_kv_layer_to_tensor, compute_hybrid_kv_layout};
 use scratchy_core_model::weight::HfModelConfig;
-use scratchy_forward_compiler::{ArchLoad, HfFingerprint, KvRow, hash_json_value};
+use scratchy_forward_compiler::{ArchLoad, HfFingerprint, hash_json_value};
 use scratchy_state_decoder_gdn::pool::{GdnSeqSlots, GdnSlot, GdnStatePool};
 use scratchy_target_metal::gdn_state::GDN_SSM_STATE_DTYPE;
 use scratchy_target_metal::interpreter::metal::{
     BLOCKS_PER_CHUNK, MetalDtype, MetalRungs, TerminalReads,
 };
-use scratchy_target_metal::kv_cache::{BlockElems, KvCachePool};
+use scratchy_target_metal::kv_cache::KvCachePool;
 use scratchy_target_metal::sparse_kv::{KvMapper, SparseStores};
 use scratchy_target_metal::weights::GpuWeights;
 use scratchy_target_metal::{
@@ -279,12 +279,14 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
         }
     };
 
-    // The one stated KV row: a latent model's (its whole row in K, nothing in V), else the
-    // dense kv heads × head dim in each.
-    let row = model.latent_kv_row().unwrap_or(KvRow::per_head(
-        model.num_key_value_heads() as usize,
-        model.head_dim() as usize,
-    ));
+    // The one stated KV row: a latent model's (1, half_row), else the dense (kv_heads, head_dim).
+    let (kv_heads, head_dim) = model.latent_kv_row().map_or(
+        (
+            model.num_key_value_heads() as usize,
+            model.head_dim() as usize,
+        ),
+        |row| (row.kv_heads, row.head_size),
+    );
     let layers = model.num_hidden_layers() as usize;
 
     let cache_dtype = match model.metal_dtype() {
@@ -294,18 +296,12 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
     let elem_bytes = cache_dtype.size_bytes();
     let blocks_per_chunk = BLOCKS_PER_CHUNK as usize;
     let kv_layers = model.kv_layer_geometry();
-    let per_layer_block_elems: Option<Vec<BlockElems>> = kv_layers.as_ref().map(|v| {
+    let per_layer_block_elems: Option<Vec<usize>> = kv_layers.as_ref().map(|v| {
         v.iter()
-            .map(|l| BlockElems {
-                k: l.k_elems() * BLOCK_SIZE,
-                v: l.v_elems() * BLOCK_SIZE,
-            })
+            .map(|l| l.num_kv_heads * l.head_size * BLOCK_SIZE)
             .collect()
     });
-    let block = BlockElems {
-        k: row.k_elems() * BLOCK_SIZE,
-        v: row.v_elems() * BLOCK_SIZE,
-    };
+    let block_bytes = kv_heads * BLOCK_SIZE * head_dim * elem_bytes;
     // The worker's layout (`hybrid_kv_layout`): the model's sliding layers in groups of their own.
     let hybrid = kv_layers.and_then(|geom| {
         compute_hybrid_kv_layout(
@@ -330,12 +326,9 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
     let residency = gpu.allocator.residency().clone();
     let mapper = KvMapper::new(&device).expect("KvMapper");
     let layout: Vec<(usize, bool)> = (0..num_tensors * 2)
-        .map(|slot| {
-            let b = match (&hybrid, &per_layer_block_elems) {
-                (None, Some(v)) => v[slot / 2],
-                _ => block,
-            };
-            ((if slot % 2 == 0 { b.k } else { b.v }) * elem_bytes, false)
+        .map(|slot| match (&hybrid, &per_layer_block_elems) {
+            (None, Some(v)) => (v[slot / 2] * elem_bytes, false),
+            _ => (block_bytes, false),
         })
         .collect();
     let mut kv_stores = SparseStores::new(
@@ -362,7 +355,8 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
             layers,
             NUM_BLOCKS,
             BLOCK_SIZE,
-            block,
+            kv_heads,
+            head_dim,
             block_cap,
             if hybrid.is_some() {
                 None

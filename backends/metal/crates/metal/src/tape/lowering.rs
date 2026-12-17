@@ -986,7 +986,8 @@ fn mla_attend(
             runtime(RuntimeBindingKind::SeqUsedK, 3),
             runtime(RuntimeBindingKind::BlockTable { layer: kv_layer }, 4),
             runtime(RuntimeBindingKind::KvCacheK { layer: kv_layer }, 5),
-            runtime(RuntimeBindingKind::CuSeqlensQ, 6),
+            runtime(RuntimeBindingKind::KvCacheV { layer: kv_layer }, 6),
+            runtime(RuntimeBindingKind::CuSeqlensQ, 7),
         ]
     };
     // A prefill-shaped bucket's queries tile: a threadgroup takes a block of a sequence's
@@ -1010,7 +1011,7 @@ fn mla_attend(
             binding_index: 0,
         }];
         bindings.extend(attend_bindings());
-        bindings.extend(lse(8));
+        bindings.extend(lse(9));
         return Ok(vec![LoweredCommand {
             kernel: KernelId::MlaAttend,
             library,
@@ -1067,7 +1068,7 @@ fn mla_attend(
     let (written, partials) = match parts {
         1 => (output, None),
         _ => (
-            Binding::Scratch { binding_index: 7 },
+            Binding::Scratch { binding_index: 8 },
             Some(4 * bucket_m * mla.heads().get() * parts * tiling.partial.get()),
         ),
     };
@@ -1084,7 +1085,7 @@ fn mla_attend(
         bindings: baked(
             std::iter::once(written)
                 .chain(attend_bindings())
-                .chain(lse(8))
+                .chain(lse(9))
                 .collect(),
         ),
     };
@@ -6247,6 +6248,7 @@ fn lower_one(
                     mla_cos_sin(w, 4)?,
                     runtime(RuntimeBindingKind::SlotMapping { layer: kv_layer }, 5),
                     runtime(RuntimeBindingKind::KvCacheK { layer: kv_layer }, 6),
+                    runtime(RuntimeBindingKind::KvCacheV { layer: kv_layer }, 7),
                 ]),
             }
         }
@@ -7349,8 +7351,8 @@ fn mla_cos_sin(w: RowSources<'_>, binding_index: u8) -> Result<Binding, Lowering
 }
 
 /// The paged cache an MLA kernel addresses: the model's KV page, in chunks of `blocks_per_chunk`
-/// blocks (0: one base), each row its latent then its rope key, all in the K store (the facts'
-/// latent rows, the pool's geometry).
+/// blocks (0: one base), each row its K and V halves (the facts' latent rows, the pool's
+/// geometry).
 fn mla_cache(
     p: &ModelFacts,
     blocks_per_chunk: u32,
@@ -7358,6 +7360,7 @@ fn mla_cache(
     Ok(super::kernel_constants::MlaCacheConstants {
         block_size: super::ids::BlockSize(base(p)?.page().get()),
         blocks_per_chunk: super::ids::BlocksPerChunk(blocks_per_chunk),
+        half_row: super::ids::HalfRow(super::facts::latent(p)?.half_row()),
     })
 }
 

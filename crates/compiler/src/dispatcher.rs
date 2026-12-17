@@ -28,37 +28,12 @@ impl LentWeight {
     pub const ALL: [Self; 2] = [Self::EmbedTokens, Self::LmHead];
 }
 
-/// One token's KV row in one layer of the paged pool: `kv_heads` heads, each `k_lanes` lanes in the
-/// K store and `v_lanes` in the V store (per-head keys and values: both the head dim; a latent
-/// attention's: its whole row, latent then rotated shared key, in K and nothing in V).
+/// One token's KV row in one layer of the paged pool, in each of its K and V stores: `kv_heads`
+/// heads of `head_size` lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvRow {
     pub kv_heads: usize,
-    pub k_lanes: usize,
-    pub v_lanes: usize,
-}
-
-impl KvRow {
-    /// Per-head keys and values: `kv_heads` heads of `head_dim` lanes in each store.
-    pub const fn per_head(kv_heads: usize, head_dim: usize) -> Self {
-        Self {
-            kv_heads,
-            k_lanes: head_dim,
-            v_lanes: head_dim,
-        }
-    }
-    /// The elements one token takes in the K store.
-    pub const fn k_elems(self) -> usize {
-        self.kv_heads * self.k_lanes
-    }
-    /// The elements one token takes in the V store.
-    pub const fn v_elems(self) -> usize {
-        self.kv_heads * self.v_lanes
-    }
-    /// The elements one token takes in both stores.
-    pub const fn elems(self) -> usize {
-        self.k_elems() + self.v_elems()
-    }
+    pub head_size: usize,
 }
 
 /// Arch-agnostic handle for a loaded model. Every
@@ -110,9 +85,8 @@ pub trait ScratchyWeights: Send + Sync {
     }
 
     /// The rows this model's KV pool holds a token of each latent layer as, when they are not
-    /// its attention's per-head keys and values: a multi-head latent attention's cached row, one
-    /// kv head of its whole row in the K store and nothing in the V store (`ModelFacts`' latent
-    /// attention, its values [`scratchy_ir::model_facts::Mla::values`]). The macro
+    /// its attention's per-head keys and values: a multi-head latent attention's cached row,
+    /// as the pool's K and V halves of one kv head (`ModelFacts`' latent attention). The macro
     /// emits it from the same mint as the facts; the default `None` keeps every other model's
     /// pool at its `num_key_value_heads` × `head_dim`.
     fn latent_kv_row(&self) -> Option<KvRow> {

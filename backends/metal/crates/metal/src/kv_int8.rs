@@ -24,20 +24,22 @@ const SCALE_BYTES: usize = 4;
 /// The width of the fp16 scratch prefill attention stages int8 K/V into.
 const SCRATCH_ELEM_BYTES: usize = 2;
 
-/// Bytes one token's K and V cost in a KV pool of `num_layers` layers of `row` stored as `codec`:
-/// dense, every layer's `dense_elem_bytes`-wide row; int8, every layer's codes and scales plus
-/// the one-layer fp16 scratch — what [`build_int8_provision`] allocates per token.
+/// Bytes one token's K and V cost in a KV pool of `num_layers` layers of `num_kv_heads ×
+/// head_dim` stored as `codec`: dense, every layer's `dense_elem_bytes`-wide row; int8, every
+/// layer's codes and scales plus the one-layer fp16 scratch — what
+/// [`build_int8_provision`] allocates per token.
 pub fn kv_bytes_per_token(
     codec: crate::MetalKvCodec,
     num_layers: usize,
-    row: scratchy_forward_compiler::KvRow,
+    num_kv_heads: usize,
+    head_dim: usize,
     dense_elem_bytes: usize,
 ) -> usize {
     match codec {
-        crate::MetalKvCodec::Dense => num_layers * row.elems() * dense_elem_bytes,
+        crate::MetalKvCodec::Dense => num_layers * 2 * num_kv_heads * head_dim * dense_elem_bytes,
         crate::MetalKvCodec::Int8 => {
-            num_layers * (row.elems() + 2 * row.kv_heads * SCALE_BYTES)
-                + scratch_bytes_per_token(row)
+            num_layers * 2 * num_kv_heads * (head_dim + SCALE_BYTES)
+                + scratch_bytes_per_token(num_kv_heads, head_dim)
         }
     }
 }
@@ -80,8 +82,8 @@ impl Int8BlockBytes {
 
 /// Bytes one token costs in an int8 pool's one-layer fp16 scratch, K and V: what a model staging
 /// through another pool's scratch does not pay.
-pub fn scratch_bytes_per_token(row: scratchy_forward_compiler::KvRow) -> usize {
-    row.elems() * SCRATCH_ELEM_BYTES
+pub fn scratch_bytes_per_token(num_kv_heads: usize, head_dim: usize) -> usize {
+    2 * num_kv_heads * head_dim * SCRATCH_ELEM_BYTES
 }
 
 /// What one block of a layer of `class` takes in each store.

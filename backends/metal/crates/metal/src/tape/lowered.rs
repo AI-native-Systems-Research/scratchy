@@ -3004,6 +3004,8 @@ pub enum Lacked {
     FinalSoftcap,
     /// The target a head reads.
     Target,
+    /// A multi-head latent attention's cached rows.
+    Latent,
     /// A roped attention's rotary facts, in a lane pairing its kernels take.
     Rope,
 }

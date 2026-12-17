@@ -358,18 +358,6 @@ pub struct LayerKvGeometry {
     pub sliding_window: Option<usize>,
 }
 
-impl LayerKvGeometry {
-    /// Elements one token of this layer takes in the K store.
-    pub fn k_elems(&self) -> usize {
-        self.num_kv_heads * self.head_size
-    }
-    /// Elements one token of this layer takes in the V store (`head_size_v`, else `head_size`, a
-    /// head).
-    pub fn v_elems(&self) -> usize {
-        self.num_kv_heads * self.head_size_v.unwrap_or(self.head_size)
-    }
-}
-
 /// The physical hybrid KV layout — vLLM's `get_kv_cache_groups` result, plus
 /// the per-layer placement a target's pool/binding needs.
 ///
@@ -499,7 +487,10 @@ pub fn compute_hybrid_kv_layout(
     // Per-block bytes (K+V) for a layer at a given block_size. vLLM:
     // `block_size * num_kv_heads * (head_size + head_size_v) * dtype` — equals
     // `2 * ... * head_size` in the symmetric K/V case.
-    let page_of = |l: &LayerKvGeometry, bs: usize| bs * (l.k_elems() + l.v_elems()) * elem_bytes;
+    let page_of = |l: &LayerKvGeometry, bs: usize| {
+        let hv = l.head_size_v.unwrap_or(l.head_size);
+        bs * l.num_kv_heads * (l.head_size + hv) * elem_bytes
+    };
     let base_page = |l: &LayerKvGeometry| page_of(l, base_block_size.get());
 
     // 1. Page-size unification: scale each layer's block_size up so every
@@ -606,7 +597,7 @@ pub fn compute_hybrid_kv_layout(
                 KVCacheSpecType::FullAttention {
                     num_kv_heads: l.num_kv_heads,
                     head_size: l.head_size,
-                    head_size_v: l.head_size_v,
+                    head_size_v: None,
                     sliding_window: None,
                     attention_chunk_size: None,
                 }

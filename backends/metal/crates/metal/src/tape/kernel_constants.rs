@@ -1462,14 +1462,15 @@ impl From<HeadMatmulConstants> for Vec<ConstantValue> {
     }
 }
 
-/// The paged cache an MLA kernel reads or writes: its block's rows and the chunks it is held in
-/// (`mla.metal` slots 4 to 6; slot 5, the block table's stride, is the tape's KV cap rung; slot 23,
-/// the block index bits of a block-table entry, is [`crate::UNROTATED_BLOCK_BIT`]'s complement). A
-/// row, its latent then its rope key, is the K store's whole; the V store holds none of it.
+/// The paged cache an MLA kernel reads or writes: its block's rows, the chunks it is held in, and
+/// the lanes of a row its K store holds (`mla.metal` slots 4 to 6 and 14; slot 5, the block
+/// table's stride, is the tape's KV cap rung; slot 23, the block index bits of a block-table
+/// entry, is [`crate::UNROTATED_BLOCK_BIT`]'s complement).
 #[derive(Clone, Copy)]
 pub struct MlaCacheConstants {
     pub block_size: BlockSize,
     pub blocks_per_chunk: BlocksPerChunk,
+    pub half_row: crate::tape::ids::HalfRow,
 }
 
 /// How an MLA attention spreads over threadgroups: the query heads one serves, and its
@@ -1588,9 +1589,9 @@ pub struct MlaAttendTiles {
 
 impl MlaAttendTiles {
     /// The tile on `unit` of `mla`'s attention over `cache`'s pages. `None` where the unit's
-    /// kernel does not take the shape: a latent (a cached row's first lanes, its values) not of
-    /// whole warp slices, the rope part (the row's last lanes) not of whole fragments, a page its
-    /// page groups do not tile, more warps than a threadgroup holds.
+    /// kernel does not take the shape: a latent not of whole warp slices, a row's halves or the
+    /// rope part not of whole ops (fragments; the matrix unit's P @ V slices), a page its page
+    /// groups do not tile, more warps than a threadgroup holds.
     pub fn new(
         unit: MlaTileUnit,
         mla: &crate::tape::step::Mla,
@@ -1605,6 +1606,7 @@ impl MlaAttendTiles {
         let warps = unit.blocks() * latent / warp_lanes.max(1);
         let shaped = warp_lanes.is_multiple_of(op)
             && latent.is_multiple_of(warp_lanes)
+            && cache.half_row.get().is_multiple_of(op)
             && mla.rope().get().is_multiple_of(fragment)
             && keys.is_multiple_of(fragment)
             && block_size.is_multiple_of(keys)
@@ -1751,6 +1753,7 @@ impl From<MlaConstants> for Vec<ConstantValue> {
                 ConstSlot(6),
                 cache.blocks_per_chunk.get(),
             ));
+            v.push(ConstantValue::uint(ConstSlot(14), cache.half_row.get()));
             v.push(ConstantValue::uint(
                 ConstSlot(23),
                 !crate::UNROTATED_BLOCK_BIT,
