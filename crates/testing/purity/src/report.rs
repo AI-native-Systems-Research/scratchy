@@ -15,12 +15,14 @@
 //! - a clause blind here that the base metered is a meter dropped. Only a clause new to the skill
 //!   may enter blind.
 //!
-//! A meter that sees less of the base than the base's own pins is listed, not failed: a fixed false
-//! positive and a blinded meter look alike in counts, and the leaf's fixture tells them apart.
+//! - a meter that sees less of the base than the base's own pins, unless the change adds a
+//!   not-site for its leaf ([`crate::not_sites`]): a fixed false positive and a narrowed meter
+//!   look alike in counts, and only the fixed one has a shape to show.
 //!
-//! With `--body <file>` (a pull request's description), the change must state its effect on the
-//! metric: the body has to hold the [`effect`] block, verbatim, of what was measured. A body that
-//! lacks it, or states another effect, fails, and the report prints the block to paste in.
+//! With `--body <file>` (a pull request's description), the change states its effect on the
+//! metric: a change that moves a leaf has to hold the [`effect`] block, verbatim, of what was
+//! measured. A description that lacks it, or states any block other than the measured one, fails,
+//! and the report prints the block to paste in. A change that moves no leaf may state nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -28,9 +30,21 @@ use std::process::ExitCode;
 
 use crate::debt::{self, Pins};
 use crate::leaves::{BLIND, Clause, Leaf, Meter, SKILL, clause_tags};
-use crate::{Key, git, measure, score};
+use crate::{Key, git, measure, not_sites, score};
 
-pub(crate) fn run(repo: &Path, base: &str, body: Option<&Path>) -> ExitCode {
+/// The base measured with this tree's meters, against this tree's pins.
+struct Compared {
+    epoch: score::Epoch,
+    regressions: Vec<String>,
+    changes: Vec<String>,
+    unseen: Vec<String>,
+    base_totals: BTreeMap<Leaf, usize>,
+    head_totals: BTreeMap<Leaf, usize>,
+    uber_base: score::Uber,
+    uber_head: score::Uber,
+}
+
+fn compared(repo: &Path, base: &str) -> Compared {
     let epoch = score::current_epoch(repo);
     let unpinned = git::show(repo, base, score::EPOCH).is_none();
     let measured = measure(&git::Checkout::of(repo, base).dir);
@@ -70,7 +84,15 @@ pub(crate) fn run(repo: &Path, base: &str, body: Option<&Path>) -> ExitCode {
             (Meter::Counted(_), pinned) => {
                 compare(*leaf, &before, &head, &mut regressions, &mut changes);
                 if let Some(pinned) = pinned {
-                    lost(*leaf, pinned, &before, &mut unseen);
+                    lost(
+                        repo,
+                        base,
+                        *leaf,
+                        pinned,
+                        &before,
+                        &mut regressions,
+                        &mut unseen,
+                    );
                 }
             }
         }
@@ -80,6 +102,39 @@ pub(crate) fn run(repo: &Path, base: &str, body: Option<&Path>) -> ExitCode {
     }
     let uber_base = score::uber(&base_totals, &epoch.anchors);
     let uber_head = score::uber(&head_totals, &epoch.anchors);
+    Compared {
+        epoch,
+        regressions,
+        changes,
+        unseen,
+        base_totals,
+        head_totals,
+        uber_base,
+        uber_head,
+    }
+}
+
+/// `purity effect <base-rev>`: the change's effect block, alone, for its description.
+pub(crate) fn print_effect(repo: &Path, base: &str) -> ExitCode {
+    let c = compared(repo, base);
+    print!(
+        "{}",
+        effect(&c.uber_base, &c.uber_head, &c.base_totals, &c.head_totals)
+    );
+    ExitCode::SUCCESS
+}
+
+pub(crate) fn run(repo: &Path, base: &str, body: Option<&Path>) -> ExitCode {
+    let Compared {
+        epoch,
+        regressions,
+        changes,
+        unseen,
+        base_totals,
+        head_totals,
+        uber_base,
+        uber_head,
+    } = compared(repo, base);
     let mut out = format!(
         "### Purity metric: {:.1} ({:+.1} against `{base}`)\n\n",
         uber_head.total,
@@ -96,9 +151,8 @@ pub(crate) fn run(repo: &Path, base: &str, body: Option<&Path>) -> ExitCode {
     }
     if !unseen.is_empty() {
         out.push_str(
-            "**Meters that see less of the base.** A meter changed: each drop is a false positive \
-             fixed or a meter blinded, and the leaf's fixture (`crates/testing/purity/src/fixtures.rs`) \
-             says which.\n",
+            "**Meters that see less of the base, each with the not-sites that show the false \
+             positive it fixed.**\n",
         );
         for u in &unseen {
             out.push_str(&format!("{u}\n"));
@@ -125,29 +179,66 @@ pub(crate) fn run(repo: &Path, base: &str, body: Option<&Path>) -> ExitCode {
         out.push_str("\n</details>\n");
     }
     let effect = effect(&uber_base, &uber_head, &base_totals, &head_totals);
+    let moved = base_totals != head_totals;
     let stated = body.map(|path| {
         let text =
             std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        normalized(&text).contains(&normalized(&effect))
+        let text = normalized(&text);
+        match (
+            text.contains(&normalized(&effect)),
+            text.lines().any(|l| l.starts_with(EFFECT)),
+            moved,
+        ) {
+            (true, _, _) => Statement::Stated,
+            (false, false, false) => Statement::Silent,
+            (false, false, true) => Statement::Missing,
+            (false, true, _) => Statement::Wrong,
+        }
     });
+    let paste = format!("```markdown\n{effect}```\n");
     match stated {
-        Some(true) => {
+        Some(Statement::Stated) => {
             out.push_str("\nThe description states this change's effect on the metric.\n")
         }
-        Some(false) => out.push_str(&format!(
-            "\n**The description does not state this change's effect on the metric.** Every pull \
-             request's description holds the block below, verbatim; paste it in (an edit re-runs \
-             this check):\n\n```markdown\n{effect}```\n"
+        Some(Statement::Silent) => out.push_str(
+            "\nThis change moves no leaf, and its description states no effect on the metric.\n",
+        ),
+        Some(Statement::Missing) => out.push_str(&format!(
+            "\n**This change moves the metric, and its description does not say so.** A pull \
+             request that moves a leaf states the block below in its description, verbatim; paste \
+             it in, or the output of `cargo run -p scratchy-purity -- effect <base>` (an edit \
+             re-runs this check):\n\n{paste}"
+        )),
+        Some(Statement::Wrong) => out.push_str(&format!(
+            "\n**The description states an effect on the metric other than the measured one.** \
+             Replace its block with this one (an edit re-runs this check):\n\n{paste}"
         )),
         None => out.push_str(&format!("\n{effect}")),
     }
     println!("{out}");
-    if regressions.is_empty() && stated != Some(false) {
+    let described = !matches!(stated, Some(Statement::Missing | Statement::Wrong));
+    if regressions.is_empty() && described {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
 }
+
+/// What a description says about the change's effect on the metric.
+enum Statement {
+    /// The measured block, verbatim.
+    Stated,
+    /// No block, from a change that moves no leaf: its silence is the claim of no effect.
+    Silent,
+    /// No block, from a change that moves a leaf.
+    Missing,
+    /// A block that is not the measured one.
+    Wrong,
+}
+
+/// How the effect block opens, which is how a description's block is found, and how it closes.
+const EFFECT: &str = "<!-- purity effect";
+const EFFECT_END: &str = "<!-- /purity effect -->";
 
 /// One metered leaf's regressions and its change, base against head.
 fn compare(
@@ -200,21 +291,40 @@ fn falls<'a>(from: &'a Pins, to: &Pins) -> Vec<(&'a Key, usize)> {
         .collect()
 }
 
-/// The base's sites one leaf's meter no longer sees: the base's pins, taken under its own
-/// definition, against the base's tree measured by this one.
-fn lost(leaf: Leaf, pinned: &Pins, now: &Pins, unseen: &mut Vec<String>) {
+/// A counted leaf whose meter sees less of the base than the base's own pins: a regression,
+/// unless the change adds a not-site for the leaf ([`not_sites`]), the shape it no longer counts.
+fn lost(
+    repo: &Path,
+    base: &str,
+    leaf: Leaf,
+    pinned: &Pins,
+    now: &Pins,
+    regressions: &mut Vec<String>,
+    unseen: &mut Vec<String>,
+) {
     let gone = falls(pinned, now);
     let Some((first, _)) = gone.first() else {
         return;
     };
     let total: usize = gone.iter().map(|(_, d)| d).sum();
-    unseen.push(format!(
-        "- `{}`: {total} at {} keys, `{}` in {} first",
+    let drop = format!(
+        "- `{}`: sees {total} fewer of the base's sites, at {} keys, `{}` in {} first",
         leaf.file_name(),
         gone.len(),
         first.owner,
         first.file
-    ));
+    );
+    let proofs = not_sites::added(repo, base, leaf);
+    if proofs.is_empty() {
+        regressions.push(format!(
+            "{drop}: a meter narrowed, unless a false positive was fixed, which adds the shape it \
+             no longer counts as a not-site under `{}/{}/`",
+            not_sites::DIR,
+            leaf.spec().stem
+        ));
+    } else {
+        unseen.push(format!("{drop}; not-sites added: {}", proofs.join(", ")));
+    }
 }
 
 /// The skill's clause tags at the base and here, as the pins write them.
@@ -264,8 +374,10 @@ fn removed(repo: &Path, base: &str, regressions: &mut Vec<String>) {
 }
 
 /// The change's effect on the metric, as its description states it: the uber metric at the base
-/// and here, then each component and each leaf that moved. It names no revision, so the same
-/// change states the same block on whatever base it is measured against.
+/// and here, then each component and each leaf that moved. Every number in it is on a line of
+/// `score.txt` the change's own diff edits, so a merge to the base that moves one conflicts with
+/// the change, which rebases and states its block again; a merge that moves only other lines
+/// leaves the block as it was.
 fn effect(
     base: &score::Uber,
     head: &score::Uber,
@@ -273,7 +385,8 @@ fn effect(
     head_totals: &BTreeMap<Leaf, usize>,
 ) -> String {
     let mut out = format!(
-        "**Purity:** uber {:.2} → {:.2} ({:+.2})\n",
+        "{EFFECT} — `cargo run -p scratchy-purity -- effect <base>`, verbatim; CI checks it -->\n\
+         **Purity:** uber {:.2} → {:.2} ({:+.2})\n",
         base.total,
         head.total,
         head.total - base.total
@@ -283,12 +396,19 @@ fn effect(
             out.push_str(&format!("- {}: {b:.2} → {h:.2}\n", c.name()));
         }
     }
+    let mut moved = false;
     for (leaf, b) in base_totals {
         let h = head_totals[leaf];
         if h != *b {
+            moved = true;
             out.push_str(&format!("- `{}`: {b} → {h}\n", leaf.spec().stem));
         }
     }
+    if !moved {
+        out.push_str("- no leaf moved\n");
+    }
+    out.push_str(EFFECT_END);
+    out.push('\n');
     out
 }
 

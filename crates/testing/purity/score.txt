@@ -1,4 +1,4 @@
-2.38	uber
+0.00	uber
 0.00	P1 everything is a constant
 0.00	P2 constants reach kernels as kernel constants
 0.00	P3 an invariant is stated once
@@ -6,7 +6,7 @@
 0.00	P5 newtypes, no raw scalars
 0.00	P6 const generics, never demoted
 0.00	P7 a derived ladder, no per-model hacks
-33.33	P8 target surface is opcode lowering only
+0.00	P8 target surface is opcode lowering only
 0.00	P9 the device is a type
 0.00	P10 one source of truth
 0.00	P11 lock and comment hygiene

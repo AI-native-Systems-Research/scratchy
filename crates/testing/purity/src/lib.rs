@@ -20,6 +20,7 @@ mod leaves;
 mod lex;
 mod manifest;
 mod neutral;
+mod not_sites;
 mod ratchet;
 mod report;
 mod rust;
@@ -223,7 +224,7 @@ pub(crate) fn check(repo: &Path) -> Vec<String> {
     failures
 }
 
-/// The command line: `check`, `bless`, `epoch <rev>` or `report <base-rev> [--body <file>]`. Returns the process's exit
+/// The command line: `check`, `bless`, `epoch <rev>` or `report <base-rev> [--body <file>]` or `effect <base-rev>`. Returns the process's exit
 /// code.
 pub fn cli(args: &[String]) -> std::process::ExitCode {
     let repo = repo();
@@ -262,12 +263,13 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         [cmd, base] if cmd == "report" => report::run(&repo, base, None),
+        [cmd, base] if cmd == "effect" => report::print_effect(&repo, base),
         [cmd, base, flag, body] if cmd == "report" && flag == "--body" => {
             report::run(&repo, base, Some(Path::new(body)))
         }
         _ => {
             eprintln!(
-                "usage: cargo run -p scratchy-purity -- check | bless | epoch <rev> | report <base-rev> [--body <file>]\n\
+                "usage: cargo run -p scratchy-purity -- check | bless | epoch <rev> | report <base-rev> [--body <file>] | effect <base-rev>\n\
                  check   fail when a leaf's measured sites differ from its pin, or the score from\n\
                          score.txt\n\
                  bless   pin every leaf at the tree's measured sites, re-take the anchors at their\n\
@@ -275,7 +277,9 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
                  epoch   move the anchors to <rev>, and write the score\n\
                  report  compare the pins with <base-rev> under the current definition, print the\n\
                          metric, fail on a regression; with --body, also fail unless <file> (a pull\n\
-                         request's description) states the measured effect on the metric"
+                         request's description) states the measured effect on the metric\n\
+                 effect  print, alone, the markdown block a pull request's description holds\n\
+                         verbatim: the change's measured effect on the metric against <base-rev>"
             );
             std::process::ExitCode::from(2)
         }

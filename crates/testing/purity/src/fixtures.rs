@@ -1,7 +1,8 @@
 //! What keeps a meter honest: each counted leaf's planted example, which its meter must find
-//! exactly as often as the fixture says. The `match` has no wildcard, so a new leaf does not build
-//! without one, and a change that blinds a meter has to change its fixture too, where a reviewer
-//! reads it.
+//! exactly as often as the fixture says, and each not-site ([`crate::not_sites`]), which its
+//! leaf's meter must not count. The `match` has no wildcard, so a new leaf does not build without
+//! an example. A meter narrowed elsewhere than its example still finds the example: the report
+//! catches that one, as fewer of the base's sites seen with no not-site to show for it.
 //!
 //! The fixtures are written, with the scaffolding a measurement reads (the roots, a workspace with
 //! one member, a model config, a target home), into a scratch tree that [`crate::measure`] walks
@@ -10,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::leaves::Leaf;
-use crate::measure;
+use crate::{measure, not_sites};
 
 /// One leaf's planted example: the file, from the tree's root, and its text, and how many sites
 /// the leaf's meter finds in it.
@@ -129,8 +130,9 @@ fn of(leaf: Leaf) -> Option<Fixture> {
         ),
         Leaf::P8TargetMaterial => (
             "crates/core/fixture/src/p8_cfg.rs",
-            "#[cfg(feature = \"metal\")]\nfn f() {}\n",
-            1,
+            "#[cfg(feature = \"metal\")]\nfn f() {}\nuse scratchy_target_cuda::Graph;\n\
+             // CudaGraph, in prose\nconst DENIED: &str = \"CudaGraph\";\n",
+            2,
         ),
         Leaf::P8EnvNames => (
             "crates/fixture/src/p8_env.rs",
@@ -282,4 +284,62 @@ fn every_meter_finds_its_planted_site() {
         "meters that miss their planted sites:\n{}",
         wrong.join("\n")
     );
+}
+
+#[test]
+fn every_meter_passes_over_its_not_sites() {
+    let root =
+        std::env::temp_dir().join(format!("scratchy-purity-not-sites-{}", std::process::id()));
+    if root.exists() {
+        std::fs::remove_dir_all(&root).unwrap_or_else(|e| panic!("{}: {e}", root.display()));
+    }
+    let tree = Tree(root);
+    let planted = not_sites::all(&crate::repo());
+    for (rel, text) in SCAFFOLD {
+        Tree::write(rel, text, &tree.0);
+    }
+    let mut at = Vec::new();
+    for n in &planted {
+        let content = std::fs::read_to_string(&n.path)
+            .unwrap_or_else(|e| panic!("{}: {e}", n.path.display()));
+        let Some((rel, text)) = content.split_once('\n') else {
+            panic!(
+                "{}: the first line is the path to plant it at, the rest its text",
+                n.path.display()
+            );
+        };
+        let rel = rel.trim().to_string();
+        assert!(
+            !tree.0.join(&rel).exists(),
+            "{rel}: two not-sites, or a not-site and the scaffold, share it"
+        );
+        Tree::write(&rel, text, &tree.0);
+        at.push(rel);
+    }
+    let measured = measure(&tree.0);
+    let counted: Vec<String> = planted
+        .iter()
+        .zip(&at)
+        .filter(|(n, rel)| {
+            measured
+                .get(&n.leaf)
+                .into_iter()
+                .flatten()
+                .any(|(key, _)| key.file == **rel)
+        })
+        .map(|(n, _)| n)
+        .map(|n| {
+            format!(
+                "{}: its meter counts the not-site {}",
+                n.leaf.file_name(),
+                n.name
+            )
+        })
+        .collect();
+    assert!(
+        !planted.is_empty(),
+        "{}: no not-sites to plant",
+        not_sites::DIR
+    );
+    assert!(counted.is_empty(), "{}", counted.join("\n"));
 }

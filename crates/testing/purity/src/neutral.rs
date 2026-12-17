@@ -57,7 +57,7 @@ pub(crate) fn targets(repo: &Path) -> Vec<String> {
     names
 }
 
-/// Every target `cfg` gate and every target name in one Rust file of a neutral zone, its tests
+/// Every target `cfg` gate and every removed target name used as an identifier in one Rust file of a neutral zone, its tests
 /// included. A target's own crate (a directory named for the target, with a `Cargo.toml`) is left
 /// alone: one outside its home is the manifest meter's site.
 pub(crate) fn source(
@@ -88,11 +88,28 @@ pub(crate) fn source(
         if gates_on_target(line, targets) {
             site(format!("cfg {line}"), n + 1, line);
         }
-        for name in RemovedName::ALL
-            .iter()
-            .filter(|name| line.contains(name.text()))
-        {
-            site(format!("names {}", name.text()), n + 1, line);
+    }
+    let tokens: proc_macro2::TokenStream =
+        text.parse().unwrap_or_else(|e| panic!("{}: {e}", file.rel));
+    let lines: Vec<&str> = text.lines().collect();
+    names(tokens, &mut |name, n| {
+        let line = lines.get(n - 1).map_or("", |l| l.trim());
+        site(format!("names {}", name.text()), n, line);
+    });
+}
+
+/// Every identifier in `tokens`, at any depth, that is a [`RemovedName`], with its line. Only code
+/// names a crate or a type: the same word in a string literal or a comment is prose about it.
+fn names(tokens: proc_macro2::TokenStream, found: &mut impl FnMut(RemovedName, usize)) {
+    for t in tokens {
+        match t {
+            proc_macro2::TokenTree::Ident(id) => {
+                if let Some(name) = RemovedName::ALL.iter().find(|n| id == n.text()) {
+                    found(*name, id.span().start().line);
+                }
+            }
+            proc_macro2::TokenTree::Group(g) => names(g.stream(), found),
+            _ => {}
         }
     }
 }
