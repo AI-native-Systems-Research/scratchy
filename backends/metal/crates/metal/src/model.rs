@@ -20,10 +20,10 @@ use scratchy_tensors::{
 /// `objc2`/`objc2_metal` dependency.
 pub use objc2::runtime::ProtocolObject;
 pub use objc2_metal::{MTL4ComputeCommandEncoder, MTLBuffer};
-/// The erased handle to the worker's per-forward `RuntimeBindings` (input-id / position /
-/// KV-cache / GDN buffers), which a [`MetalChainBody`] receives: the worker that constructs the
-/// body and the emitted `forward_chain_with_encoder` that invokes it both name the concrete
-/// `RuntimeBindings` and agree on the recovered type. Same object-safety / lifetime story as
+/// The erased handle to the step input set the chain's forwards read (input-id / position /
+/// slot-mapping / block-table buffers), which a [`MetalChainBody`] receives: the worker that
+/// constructs the body and the emitted `forward_chain_with_encoder` that invokes it both name the
+/// concrete `InputSet` and agree on the recovered type. Same object-safety / lifetime story as
 /// `ForwardCtxHandle` (shared borrow).
 #[derive(Clone, Copy)]
 pub struct MetalRuntimeHandle<'a> {
@@ -32,7 +32,7 @@ pub struct MetalRuntimeHandle<'a> {
 }
 
 impl<'a> MetalRuntimeHandle<'a> {
-    /// Wrap a borrow of the concrete `RuntimeBindings` as the handle.
+    /// Wrap a borrow of the concrete `InputSet` as the handle.
     #[inline]
     pub fn new<T>(runtime: &'a T) -> Self {
         Self {
@@ -41,12 +41,12 @@ impl<'a> MetalRuntimeHandle<'a> {
         }
     }
 
-    /// Recover the concrete `RuntimeBindings` reference.
+    /// Recover the concrete `InputSet` reference.
     ///
     /// # Safety
     /// `T` must be the exact concrete type the handle was built from with
     /// [`Self::new`] (the worker's body closure and the emitted chain caller agree on
-    /// `crate::interpreter::metal::RuntimeBindings`).
+    /// `crate::interpreter::metal::InputSet`).
     #[inline]
     pub unsafe fn as_ref<T>(self) -> &'a T {
         unsafe { &*(self.ptr as *const T) }

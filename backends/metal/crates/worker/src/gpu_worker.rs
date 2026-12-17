@@ -372,9 +372,9 @@ pub struct MetalWorker {
     mtp_chain_kernel: Option<scratchy_target_metal::mtp_chain::MtpChainKernel>,
     /// One a step, free when no step in flight holds it ([`free_chain_buffer`]).
     mtp_chain_buffers: Vec<Arc<ChainBuffer>>,
-    /// A drafting target's pick of a step's inputs by the step before it, which may still be in
-    /// flight ([`scratchy_target_metal::select_rows`]).
-    select_rows_kernel: Option<scratchy_target_metal::select_rows::SelectRowsKernel>,
+    /// Whether the target drafts: a step's inputs may be picked on the device by the step before
+    /// it, which may still be in flight ([`scratchy_target_metal::select_rows`]).
+    drafts: bool,
     /// The target's weight-store refs, snapshot before the target's load consumed them, when a
     /// draft is configured: a multi-token-prediction head is lent the target's token embedding
     /// and lm_head from them (same mmap, so nothing is uploaded twice).
@@ -1135,7 +1135,7 @@ impl MetalWorker {
             draft_chain_advance_kernel: None,
             mtp_chain_kernel: None,
             mtp_chain_buffers: Vec::new(),
-            select_rows_kernel: None,
+            drafts: false,
             target_kv_stores: None,
             target_tensor_refs: None,
             kv_mapper: None,
@@ -3403,8 +3403,8 @@ impl MetalWorker {
             |id| self.input_batch.num_generated(id),
             vocab,
         );
-        let record = self.deferral.as_mut().map(|(d, _)| &mut d.host_writes);
-        Ok(arena.prepare_step(&params, jobs.len() as u32, record))
+        let deferred = self.deferral.as_mut().map(|(d, _)| &mut d.params);
+        Ok(arena.prepare_step(params, jobs.len() as u32, deferred))
     }
 }
 
@@ -3532,23 +3532,23 @@ fn metal_chain_dispatch(
 
     let body: scratchy_target_metal::model::MetalChainBody<'_> =
         Box::new(move |handle, runtime, enc| -> Result<(), String> {
-            // `MetalChainBody` hands the per-forward bindings through the
-            // neutral `MetalRuntimeHandle` (the compiler's chain-body type
-            // names no metal-target struct); recover the concrete metal
-            // `RuntimeBindings` the closure reads buffer addresses off.
-            let runtime: &scratchy_target_metal::interpreter::metal::RuntimeBindings =
+            // `MetalChainBody` hands the step input set iter 0's inputs were written into through
+            // the neutral `MetalRuntimeHandle` (the compiler's chain-body type names no
+            // metal-target struct); recover the concrete metal `InputSet` the closure reads buffer
+            // addresses off.
+            let runtime: &scratchy_target_metal::interpreter::metal::InputSet =
                 unsafe { runtime.as_ref() };
 
             let logits_buf = handle.logits_buf();
             let logits_addr = logits_buf.gpuAddress();
             let consts_addr = consts_buf_for_closure.gpuAddress();
-            let next_in_addr = runtime.input_ids.gpuAddress();
+            let next_in_addr = runtime.input_ids.buffer().gpuAddress();
             let chain_bindings = [
-                runtime.positions.gpuAddress(),
+                runtime.positions.buffer().gpuAddress(),
                 // Spec-9 chain is single-group → KV-cache group 0.
-                runtime.slot_mappings[0].gpuAddress(),
-                runtime.seq_used_k.gpuAddress(),
-                runtime.block_tables[0].gpuAddress(),
+                runtime.slot_mappings[0].buffer().gpuAddress(),
+                runtime.seq_used_k.buffer().gpuAddress(),
+                runtime.block_tables[0].buffer().gpuAddress(),
                 consts_addr + 4,
                 consts_addr,
             ];
@@ -6732,9 +6732,7 @@ impl Worker for MetalWorker {
             );
             self.grammar_mask_kernels = Some(grammar_mask);
         }
-        self.select_rows_kernel =
-            scratchy_target_metal::select_rows::SelectRowsKernel::new(&gpu_device.device, off_tape)
-                .map_err(|e| ExecutorError::WorkerInit(format!("select_rows compile: {e:?}")))?;
+        self.drafts = off_tape.drafts;
 
         self.gpu_device = Some(gpu_device);
         self.model = Some(model);
@@ -8611,12 +8609,10 @@ impl Worker for MetalWorker {
                     head_passes.as_ref(),
                     req_ids_in_order,
                 )?;
-                let select = (self.select_rows_kernel.as_ref()).map(|k| k.pipeline.clone());
                 let (deferral, _) = (self.deferral.as_mut()).ok_or_else(|| {
                     ExecutorError::WorkerExecution("a step behind another is not deferred".into())
                 })?;
                 deferral.selections = selections;
-                deferral.select = select;
             }
             // What the step's passes after its target leave, refilled by its forward.
             head_outcome.clear();
@@ -9664,7 +9660,7 @@ impl Worker for MetalWorker {
     }
 
     fn pipelines_speculative_steps(&self) -> bool {
-        self.mtp_drafter.is_some() && self.select_rows_kernel.is_some()
+        self.mtp_drafter.is_some() && self.drafts
     }
 
     /// An int8 KV cache holds every layer in stores of its own, each mapped through the blocks its

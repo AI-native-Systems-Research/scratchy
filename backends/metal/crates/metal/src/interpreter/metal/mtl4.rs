@@ -18,7 +18,7 @@ use ::objc2_metal::{MTL4ArgumentTable, MTLBuffer};
 
 use super::__re::{ComputePipelineState, Device, MTL4ArgumentTableDescriptor, MTLDevice, MTLSize};
 use super::lowered::Fence;
-use super::worker::BucketStep;
+use super::worker::{Bind, BucketStep};
 
 /// MTL4 argument-table buffer-binding slot cap. The Metal runtime
 /// enforces 31; we exit baking with `None` if any kernel asks for
@@ -39,7 +39,7 @@ pub struct Mtl4Step {
     /// the per-dispatch timing print label.
     pub kernel: super::lowered::StepKernel,
     pub pipeline: ComputePipelineState,
-    pub tables: Vec<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>,
+    pub tables: Vec<Tables>,
     pub dispatches: Vec<(MTLSize, MTLSize)>,
     /// Parallel to `dispatches`: optional per-dispatch m-axis scaling
     /// hint. When `Some`, the runtime patches the named axis of
@@ -62,6 +62,23 @@ pub struct Mtl4Step {
     /// lm_head slice + fallback pair so the right path fires
     /// based on whether the bucket holds one sequence or many.
     pub runtime_gate: Vec<Option<super::lowered::RuntimeGate>>,
+}
+
+/// One dispatch's argument tables: one, or — a dispatch binding a step input — one a step input
+/// set ([`super::runtime::InputSets`]), each binding that set's buffer.
+pub enum Tables {
+    One(Retained<ProtocolObject<dyn MTL4ArgumentTable>>),
+    PerSet([Retained<ProtocolObject<dyn MTL4ArgumentTable>>; super::runtime::INPUT_SETS]),
+}
+
+impl Tables {
+    /// The table a forward reading the step inputs of `set` binds.
+    pub fn get(&self, set: super::SetIx) -> &ProtocolObject<dyn MTL4ArgumentTable> {
+        match self {
+            Self::One(table) => table,
+            Self::PerSet(tables) => &tables[set.get()],
+        }
+    }
 }
 
 // Mtl4Step holds `Retained<ProtocolObject<dyn MTL4ArgumentTable>>`s,
@@ -423,19 +440,39 @@ pub fn bake_mtl4_steps(steps: &[BucketStep], device: &Device) -> Option<Vec<Mtl4
                     if max_idx + 1 > MTL4_MAX_BUFFER_BINDS {
                         return None;
                     }
-                    let desc = MTL4ArgumentTableDescriptor::new();
-                    desc.setMaxBufferBindCount(max_idx + 1);
-                    let table = device.newArgumentTableWithDescriptor_error(&desc).ok()?;
-                    for (buf, off, idx) in cmd_bindings {
-                        // GPU virtual address + caller-supplied byte
-                        // offset, bound directly into the argument
-                        // table.
-                        let addr = buf.gpuAddress() + *off;
-                        unsafe {
-                            table.setAddress_atIndex(addr, *idx as usize);
+                    // The table of the dispatch reading step input set `set` (any, where it binds
+                    // no step input).
+                    let table = |set: usize| {
+                        let desc = MTL4ArgumentTableDescriptor::new();
+                        desc.setMaxBufferBindCount(max_idx + 1);
+                        let table = device.newArgumentTableWithDescriptor_error(&desc).ok()?;
+                        for (bind, off, idx) in cmd_bindings {
+                            let buf = match bind {
+                                Bind::One(buf) => buf,
+                                Bind::PerSet(bufs) => &bufs[set],
+                            };
+                            // GPU virtual address + caller-supplied byte
+                            // offset, bound directly into the argument
+                            // table.
+                            let addr = buf.gpuAddress() + *off;
+                            unsafe {
+                                table.setAddress_atIndex(addr, *idx as usize);
+                            }
                         }
-                    }
-                    tables.push(table);
+                        Some(table)
+                    };
+                    let per_set = (cmd_bindings.iter()).any(|(b, ..)| matches!(b, Bind::PerSet(_)));
+                    tables.push(if per_set {
+                        let sets: [_; super::runtime::INPUT_SETS] = std::array::from_fn(table);
+                        Tables::PerSet(
+                            sets.into_iter()
+                                .collect::<Option<Vec<_>>>()?
+                                .try_into()
+                                .ok()?,
+                        )
+                    } else {
+                        Tables::One(table(0)?)
+                    });
                 }
                 out.push(Mtl4Step {
                     kernel: *kernel,

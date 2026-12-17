@@ -3,36 +3,15 @@
 //! `select_rows` — a speculative step's inputs that depend on how many drafts the step before it
 //! kept, picked on the device (`shaders/select_rows.metal`): the host lays the step out while that
 //! one still runs, so it writes every outcome ([`Selection`]) and the device copies the one that
-//! happened, at the head of the step's command buffer. Baked for a model that drafts
-//! ([`crate::off_tape`]).
+//! happened, at the head of the step's command buffer. The same kernel copies what else the host
+//! stages for a command buffer's head (`MetalWorkerPool`'s regions). Baked for every model
+//! ([`crate::off_tape`]); its pool builds it.
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer as _, MTLSize};
 
 use crate::kernel_bindings::SELECT_ROWS;
-use crate::off_tape::{OffTapeKernels, OffTapePipeline};
-use crate::shader_cache::Device;
-use crate::stream::MetalStreamError;
-
-pub struct SelectRowsKernel {
-    pub pipeline: OffTapePipeline<SELECT_ROWS>,
-}
-
-impl SelectRowsKernel {
-    /// `None` for a model that does not draft.
-    pub fn new(
-        device: &Device,
-        kernels: &OffTapeKernels,
-    ) -> Result<Option<Self>, MetalStreamError> {
-        (kernels.select_rows.as_ref())
-            .map(|k| {
-                Ok(Self {
-                    pipeline: OffTapePipeline::new(device, k)?,
-                })
-            })
-            .transpose()
-    }
-}
+use crate::off_tape::OffTapePipeline;
 
 /// One copy the device picks: `len` words of `source` from word `*selector · stride` — variants
 /// `stride` words apart, overlapping where `stride < len`; stride 0, a plain copy — to `at` bytes
@@ -96,6 +75,30 @@ impl SelectOp {
             src,
             dst,
             sel: s.selector.0.gpuAddress() + s.selector.1 as u64,
+        }
+    }
+
+    /// Copy `words` words `src_at` bytes into the step's region to `dst`: one variant, so the
+    /// selector it reads (`dst`, any word the step's residency holds) picks nothing.
+    pub fn copy(src_at: usize, words: usize, dst: u64) -> Self {
+        let n = |n: usize| u32::try_from(n).expect("a staged write fits u32 words");
+        Self {
+            src_at: n(src_at),
+            stride: 0,
+            len: n(words),
+            variants: 1,
+            src: 0,
+            dst,
+            sel: dst,
+        }
+    }
+
+    /// Fill `words` words at `dst` with the word `src_at` bytes into the step's region: no
+    /// variants, the kernel's broadcast.
+    pub fn fill(src_at: usize, words: usize, dst: u64) -> Self {
+        Self {
+            variants: 0,
+            ..Self::copy(src_at, words, dst)
         }
     }
 

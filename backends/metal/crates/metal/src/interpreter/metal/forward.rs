@@ -292,7 +292,7 @@ impl<'a> ForwardRows<'a> {
 pub struct ForwardInputs<'a> {
     /// The forward's rows: a paged decoder's step inputs and KV tables, all at once, cut to its
     /// shape — the pool writes each KV-cache group's slot mapping and block table into
-    /// `RuntimeBindings::slot_mappings[g]` / `block_tables[g]` — or a vision tower's patch rows,
+    /// `InputSet::slot_mappings[g]` / `block_tables[g]` — or a vision tower's patch rows,
     /// which read pixels / freqs instead. Either names its count and its sequences' bounds.
     pub rows: ForwardRows<'a>,
     /// `[num_logical_blocks]` u32 — per-block SPAN LABEL for block-diagonal
@@ -315,7 +315,7 @@ pub struct ForwardInputs<'a> {
     /// Vision 2D-RoPE angle table (`freqs`, f32) as raw bytes. `None`
     /// for non-vision arches; required for any bucket that runs
     /// `Instruction::VisionRope`. Carried as bytes so the worker copies
-    /// it verbatim into `RuntimeBindings::vision_rope_freqs` regardless
+    /// it verbatim into `InputSet::vision_rope_freqs` regardless
     /// of element dtype.
     pub vision_rope_freqs: Option<&'a [u8]>,
     /// Qwen2.5-VL windowed attention: per-image cu_seqlens for the
@@ -346,7 +346,7 @@ pub struct ForwardInputs<'a> {
     /// `LoadRows(PosEmbeds)`. (Field name matches the macro's
     /// emitted `ForwardInputs { .., pos_embeds }` shorthand, which reads
     /// `ctx.pos_embeds`; the worker copies it into
-    /// `RuntimeBindings::vision_pos_embeds`.)
+    /// `InputSet::vision_pos_embeds`.)
     pub pos_embeds: Option<&'a [u8]>,
     /// A target model's final hidden states (`[num_tokens, hidden_size]`, model dtype) as raw
     /// bytes. `None` for every forward but an MTP head's; required for any bucket that runs
@@ -361,7 +361,7 @@ pub struct ForwardInputs<'a> {
     /// `None` for arches without the splice.
     pub mm_dst_rows: Option<MmDstRows<'a>>,
     /// MRoPE per-token cos/sin override table (`[num_tokens, ROT_DIM]`, model dtype), as its
-    /// recipe ([`RopeRows`]): the pool writes it into `RuntimeBindings::mrope_cos_sin` in place
+    /// recipe ([`RopeRows`]): the pool writes it into `InputSet::mrope_cos_sin` in place
     /// (the rope kernel reads it in place of the static cos/sin cache, with identity positions).
     /// `Some` only on MRoPE text decoders. `None` for 1D-rope arches.
     pub mrope_cos_sin: Option<RopeRows<'a>>,
@@ -443,17 +443,17 @@ pub enum ForwardReads {
 }
 
 /// A forward the host commits without waiting for it, so the next one is queued while it runs. Its
-/// runtime-input writes are made on the device at the head of its command buffer — the forward
-/// before it may still be reading those buffers — and it starts once that forward is done.
+/// step inputs are written into the set of the ring slot it is committed through, which no
+/// command buffer reads by then; what an earlier command buffer may still read is written on the
+/// device at the head of its command buffer, and it starts once the forward before it is done.
 #[derive(Default)]
 pub struct Deferral {
-    /// Bytes for buffers outside the runtime inputs that an earlier command buffer may still be
-    /// reading (the sampler's per-step parameters), written on the device like the runtime inputs.
-    pub host_writes: Vec<(super::__re::Buffer, Vec<u8>)>,
+    /// The step's sampler inputs, whose buffers an earlier command buffer may still be sampling
+    /// from: written on the device ([`crate::sampling::SamplerArena::prepare_step`]).
+    pub params: Option<crate::sampling::StepParams>,
     /// Inputs that depend on how many drafts the step before it kept, picked on the device after
-    /// the writes above ([`crate::select_rows`]), by `select`, the model's kernel for it.
+    /// the writes above ([`crate::select_rows`]).
     pub selections: Vec<crate::select_rows::Selection>,
-    pub select: Option<crate::off_tape::OffTapePipeline<{ crate::kernel_bindings::SELECT_ROWS }>>,
     in_flight: std::sync::OnceLock<InFlight>,
 }
 

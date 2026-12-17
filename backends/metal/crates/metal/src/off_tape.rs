@@ -8,8 +8,7 @@
 //! [`GrammarMaskKernels`](crate::grammar_mask::GrammarMaskKernels),
 //! [`SamplerKernels`](crate::sampling::SamplerKernels),
 //! [`ChainAdvanceKernel`](crate::chain_advance::ChainAdvanceKernel),
-//! [`MtpChainKernel`](crate::mtp_chain::MtpChainKernel) and
-//! [`SelectRowsKernel`](crate::select_rows::SelectRowsKernel) from it.
+//! [`MtpChainKernel`](crate::mtp_chain::MtpChainKernel) and the pool's `select_rows` from it.
 
 use objc2_foundation::NSString;
 use objc2_metal::{MTLDevice as _, MTLLibrary as _};
@@ -415,8 +414,13 @@ pub struct OffTape<F: Form> {
     pub chain_advance: F::Of<kb::ChainAdvance>,
     /// A multi-token-prediction head's chain between its passes; `None` for any other model.
     pub mtp_chain: Option<F::Of<kb::MtpChain>>,
-    /// A drafting model's pick of a step's inputs by the step before it; `None` for any other.
-    pub select_rows: Option<F::Of<kb::SelectRows>>,
+    /// The copies a command buffer's head makes from what the host staged: a drafting model's
+    /// pick of a step's inputs by the step before it, a deferred step's sampler inputs, a forward
+    /// played onto another's command buffer's inputs. Every model's pool runs it.
+    pub select_rows: F::Of<kb::SelectRows>,
+    /// Whether the model drafts: a step's inputs may depend on how many drafts the step before it
+    /// kept, so it may be laid out while that one runs.
+    pub drafts: bool,
     /// A multi-token-prediction head drafting over a prefix of its target's vocabulary: its
     /// kernels past the prefix; `None` for any other model.
     pub vocab_suffix: Option<SuffixKernels<F>>,
@@ -524,10 +528,11 @@ impl OffTape<Keys> {
                 symbol: sym::MtpChain::MTP_CHAIN,
                 constants: c.into(),
             }),
-            select_rows: drafts.then(|| Key {
+            select_rows: Key {
                 symbol: sym::SelectRows::SELECT_ROWS,
                 constants: Vec::new(),
-            }),
+            },
+            drafts,
             vocab_suffix,
             dflash2_accept: accept.map(|c| Key {
                 symbol: sym::Dflash2Accept::DFLASH2_ACCEPT,
@@ -577,7 +582,8 @@ impl OffTape<Keys> {
             sampler_telemetry: self.sampler_telemetry.map(f),
             chain_advance: f.key(self.chain_advance),
             mtp_chain: self.mtp_chain.map(|k| f.key(k)),
-            select_rows: self.select_rows.map(|k| f.key(k)),
+            select_rows: f.key(self.select_rows),
+            drafts: self.drafts,
             vocab_suffix: self.vocab_suffix.map(|s| SuffixKernels {
                 suffix: s.suffix,
                 qmv: s

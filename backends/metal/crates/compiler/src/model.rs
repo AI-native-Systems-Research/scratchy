@@ -269,6 +269,7 @@ fn metal_off_tape_tokens(
         chain_advance,
         mtp_chain,
         select_rows,
+        drafts,
         vocab_suffix,
         dflash2_accept,
         dflash2_sampling,
@@ -355,9 +356,8 @@ fn metal_off_tape_tokens(
         Some(k) => quote!(::core::option::Option::Some(#k)),
         None => quote!(::core::option::Option::None),
     };
-    let (mtp_chain, select_rows, vocab_suffix, dflash2_accept, dflash2_sampling) = (
+    let (mtp_chain, vocab_suffix, dflash2_accept, dflash2_sampling) = (
         option(mtp_chain),
-        option(select_rows),
         option(vocab_suffix),
         option(dflash2_accept),
         option(dflash2_sampling),
@@ -377,6 +377,7 @@ fn metal_off_tape_tokens(
                 chain_advance: #chain_advance,
                 mtp_chain: #mtp_chain,
                 select_rows: #select_rows,
+                drafts: #drafts,
                 vocab_suffix: #vocab_suffix,
                 dflash2_accept: #dflash2_accept,
                 dflash2_sampling: #dflash2_sampling,
@@ -1959,9 +1960,17 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 host.kv_scratch.as_ref(),
                             )
                         });
-                        ::scratchy_target_metal::interpreter::metal::RuntimeBindings {
-                            input_ids: alloc(max_m * 4),
-                            positions: alloc(max_m * 4),
+                        // A step input, every byte of it still to pad.
+                        let input = |bytes: u64| {
+                            ::scratchy_target_metal::interpreter::metal::Input::new(alloc(bytes))
+                        };
+                        let lanes = max_m / METAL_DRAFT_ROWS.max(1);
+                        // The buffers one forward's inputs are written into: one set a ring slot
+                        // of the pool's commits, and one its forwards played onto another's
+                        // command buffer read.
+                        let set = || ::scratchy_target_metal::interpreter::metal::InputSet {
+                            input_ids: input(max_m * 4),
+                            positions: input(max_m * 4),
                             // One slot_mapping + block_table per KV-cache group
                             // (vLLM hybrid layout). Uniform models have one
                             // group; gemma4 SWA has full + N sliding. The worker
@@ -1969,20 +1978,85 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                             // the model's HybridKvLayout at runtime (stage 6);
                             // the default single group is byte-identical to the
                             // pre-hybrid path.
-                            slot_mappings: (0..num_kv_groups).map(|_| alloc(max_m * 4)).collect(),
-                            cu_seqlens_q: alloc((max_m + 1) * 4),
-                            seq_used_k: alloc(max_m * 4),
+                            slot_mappings: (0..num_kv_groups)
+                                .map(|_| ::scratchy_target_metal::interpreter::metal::Input::new(
+                                    alloc(max_m * 4),
+                                ))
+                                .collect(),
+                            cu_seqlens_q: input((max_m + 1) * 4),
+                            seq_used_k: input(max_m * 4),
                             // Per-token span label for block-diagonal span
                             // attention, for a step of one sequence: as many as
                             // its full-attention row reaches, the stride's blocks of
                             // `GLOBAL_BLOCK_SIZE` tokens. All-zero unless the
                             // request carries Relocatable spans.
-                            span_ids: alloc(
+                            span_ids: input(
                                 __global.map_or(0, |g| __bt_stride * g.page().get() as u64 * 4),
                             ),
+                            // Each row written up to its live blocks, its written words its own.
                             block_tables: (0..num_kv_groups)
-                                .map(|_| alloc(__bt_rows * __bt_stride * 4))
+                                .map(|_| ::scratchy_target_metal::interpreter::metal::BlockTable::new(
+                                    alloc(__bt_rows * __bt_stride * 4),
+                                    __bt_rows as usize,
+                                ))
                                 .collect(),
+                            // 4 bytes — worker writes the forward's
+                            // `num_tokens` here before dispatch: the MoE
+                            // sort counts the step's live pairs.
+                            num_tokens_u32: input(4),
+                            // 4 bytes — worker writes the sampled rows'
+                            // count here before dispatch so the lm_head
+                            // slice's gather / scatter know how many rows
+                            // to move.
+                            num_sample_rows_u32: input(4),
+                            // [max_m] u32 — worker writes the sampled
+                            // rows here before dispatch.
+                            sample_indices: input(max_m * 4),
+                            // GDN per-forward indices/fresh flags. Sized to the max bucket
+                            // (num_seqs <= num_tokens <= max_m): a 24-byte `GdnSeqSlots`
+                            // record a sequence, a u32 step code.
+                            gdn_state_indices: input(
+                                max_m
+                                    * ::std::mem::size_of::<
+                                        ::scratchy_state_decoder_gdn::pool::GdnSeqSlots,
+                                    >() as u64,
+                            ),
+                            gdn_is_fresh: input(max_m * 4),
+                            // Vision externs: sized from the baked
+                            // METAL_VISION_*_BYTES consts (16-byte floor
+                            // on non-vision arches). Overwritten per
+                            // forward by `write_runtime_inputs`.
+                            vision_rope_freqs: input(METAL_VISION_FREQS_BYTES),
+                            pixels: input(METAL_VISION_PIXELS_BYTES),
+                            vision_pos_embeds: input(METAL_VISION_POSEMB_BYTES),
+                            target_hidden: input(METAL_TARGET_HIDDEN_BYTES),
+                            mm_embeds: input(METAL_MM_EMBEDS_BYTES),
+                            mm_dst_rows: input(METAL_MM_DST_ROWS_BYTES),
+                            mrope_cos_sin: input(METAL_MROPE_COS_SIN_BYTES),
+                            // Qwen2.5-VL windowed-attention externs:
+                            // i32/u32 rows bounded by the max bucket.
+                            // Tiny — sized unconditionally.
+                            vision_cu_seqlens_full: input((METAL_MAX_BUCKET_M as u64 + 8) * 4),
+                            vision_cu_seqlens_window: input((METAL_MAX_BUCKET_M as u64 + 8) * 4),
+                            vision_window_index: input((METAL_MAX_BUCKET_M as u64 + 8) * 4),
+                            vision_reverse_indices: input((METAL_MAX_BUCKET_M as u64 + 8) * 4),
+                            vision_position_ids: input((METAL_MAX_BUCKET_M as u64 + 8) * 4),
+                            // A DFlash2 drafter's cycle inputs, sized for the largest bucket's
+                            // lanes.
+                            draft: __draft_rings.as_ref().map(|_| {
+                                ::scratchy_target_metal::interpreter::metal::DraftInputBuffers {
+                                    ring_slots: input(lanes * 4),
+                                    lane_params: input(
+                                        lanes
+                                            * ::std::mem::size_of::<
+                                                ::scratchy_target_metal::dflash2::DraftLaneParams,
+                                            >() as u64,
+                                    ),
+                                }
+                            }),
+                        };
+                        ::scratchy_target_metal::interpreter::metal::RuntimeBindings {
+                            sets: ::scratchy_target_metal::interpreter::metal::InputSets::new(set),
                             layer_to_group: kv_layer_to_group.clone(),
                             // Int8: when provisioned, every coded layer's KV points at
                             // the one fp16 scratch (the writers and the per-layer
@@ -2021,89 +2095,28 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 .map(|_| alloc(16))
                                 .collect(),
                             int8: __int8_prov,
-                            // 4 bytes — worker writes the forward's
-                            // `num_tokens` here before dispatch: the MoE
-                            // sort counts the step's live pairs.
-                            num_tokens_u32: alloc(4),
-                            // 4 bytes — worker writes the sampled rows'
-                            // count here before dispatch so the lm_head
-                            // slice's gather / scatter know how many rows
-                            // to move.
-                            num_sample_rows_u32: alloc(4),
-                            // [max_m] u32 — worker writes the sampled
-                            // rows here before dispatch.
-                            sample_indices: alloc(max_m * 4),
-                            // GDN persistent state (per-layer) + per-forward
-                            // indices/fresh flags (Shared, overwritten each
-                            // forward). Index buffers sized to the max bucket
-                            // (num_seqs <= num_tokens <= max_m): a 24-byte
-                            // `GdnSeqSlots` record a sequence, a u32 step code.
+                            // GDN persistent state (per-layer).
                             gdn_state_conv: gdn_conv.clone(),
                             gdn_state_ssm: gdn_ssm.clone(),
                             gdn_lanes_conv: gdn_lanes_conv.clone(),
                             gdn_lanes_ssm: gdn_lanes_ssm.clone(),
-                            gdn_state_indices: alloc(
-                                max_m
-                                    * ::std::mem::size_of::<
-                                        ::scratchy_state_decoder_gdn::pool::GdnSeqSlots,
-                                    >() as u64,
-                            ),
-                            gdn_is_fresh: alloc(max_m * 4),
-                            // Vision externs: sized from the baked
-                            // METAL_VISION_*_BYTES consts (16-byte floor
-                            // on non-vision arches). Overwritten per
-                            // forward by `write_runtime_inputs`.
-                            vision_rope_freqs: alloc(METAL_VISION_FREQS_BYTES),
-                            pixels: alloc(METAL_VISION_PIXELS_BYTES),
-                            vision_pos_embeds: alloc(METAL_VISION_POSEMB_BYTES),
-                            target_hidden: alloc(METAL_TARGET_HIDDEN_BYTES),
-                            mm_embeds: alloc(METAL_MM_EMBEDS_BYTES),
-                            mm_dst_rows: alloc(METAL_MM_DST_ROWS_BYTES),
-                            mrope_cos_sin: alloc(METAL_MROPE_COS_SIN_BYTES),
-                            // Qwen2.5-VL windowed-attention externs:
-                            // i32/u32 rows bounded by the max bucket.
-                            // Tiny — sized unconditionally.
-                            vision_cu_seqlens_full: alloc(
-                                (METAL_MAX_BUCKET_M as u64 + 8) * 4,
-                            ),
-                            vision_cu_seqlens_window: alloc(
-                                (METAL_MAX_BUCKET_M as u64 + 8) * 4,
-                            ),
-                            vision_window_index: alloc(
-                                (METAL_MAX_BUCKET_M as u64 + 8) * 4,
-                            ),
-                            vision_reverse_indices: alloc(
-                                (METAL_MAX_BUCKET_M as u64 + 8) * 4,
-                            ),
-                            vision_position_ids: alloc(
-                                (METAL_MAX_BUCKET_M as u64 + 8) * 4,
-                            ),
                             // The rows a target captures for its DFlash2 drafter: every row of
                             // the largest bucket, a block a captured layer (16-byte floor on a
                             // model no drafter reads).
                             draft_capture: alloc(METAL_DRAFT_CAPTURE_BYTES),
                             // A DFlash2 drafter's buffers: its rings, the pool `ctx` lends (kept
-                            // across forwards, pinned by it), and a cycle's per-lane inputs and
-                            // outputs, sized for the largest bucket's lanes.
+                            // across forwards, pinned by it), the retained counts the device
+                            // writes, and a cycle's outputs, sized for the largest bucket's lanes.
                             draft: __draft_rings.as_ref().map(|(keys, values, windows)| {
-                                let lanes = max_m / METAL_DRAFT_ROWS.max(1);
                                 ::scratchy_target_metal::interpreter::metal::DraftRuntimeBuffers {
                                     ring_keys: keys.clone(),
                                     ring_values: values.clone(),
-                                    ring_slots: alloc(lanes * 4),
                                     windows: windows.clone(),
                                     retained: alloc(lanes * 4),
-                                    lane_params: alloc(
-                                        lanes
-                                            * ::std::mem::size_of::<
-                                                ::scratchy_target_metal::dflash2::DraftLaneParams,
-                                            >() as u64,
-                                    ),
                                     outputs: ::scratchy_target_metal::dflash2::DraftOutput::ALL
                                         .map(|r| alloc(r.bytes(lanes))),
                                 }
                             }),
-                            written: ::std::default::Default::default(),
                         }
                     });
                 ::scratchy_target_metal::interpreter::metal::MetalWorkerPool::for_buckets(
@@ -2134,6 +2147,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     ),
                     // Whether its owner reads the logits on the host (a draft model's seed).
                     device.terminal_reads,
+                    &METAL_OFF_TAPE.select_rows,
                 )
                 .expect("MetalWorkerPool::for_buckets: pool init failed")
             })
@@ -2510,7 +2524,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
 
                 pool.with_chain_encoder(
                     inputs,
-                    |worker, runtime, enc| {
+                    |worker, runtime, set, enc| {
                         // Concrete adapter that satisfies the non-generic
                         // `ChainStepHandle` trait. Holds the worker
                         // borrow + the bucket; calls
@@ -2520,6 +2534,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                             + ::scratchy_target_metal::interpreter::metal::BakedBuckets>
                         {
                             worker: &'a ::scratchy_target_metal::interpreter::metal::MetalWorker<W>,
+                            set: ::scratchy_target_metal::interpreter::metal::SetIx,
                             bucket: W::Bucket,
                             terminal_slot: usize,
                             vocab: u32,
@@ -2543,6 +2558,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                         sampled_rows,
                                         ::scratchy_target_metal::interpreter::metal::ForwardReads::Outputs,
                                         encoder,
+                                        self.set,
                                     )
                                     .map_err(|e| format!("run_bucket_mtl4: {e:?}"))
                             }
@@ -2559,17 +2575,20 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                         }
                         let adapter = Adapter {
                             worker,
+                            set,
                             bucket,
                             terminal_slot,
                             vocab,
                         };
-                        // Erase the metal-typed `&RuntimeBindings` behind the
+                        // Erase the metal-typed `&InputSet` the chain reads behind the
                         // neutral handle so `MetalChainBody` (defined in the
                         // target-free compiler) names no metal-target type; the
-                        // worker's body closure recovers `&RuntimeBindings`.
+                        // worker's body closure recovers `&InputSet`.
                         body(
                             &adapter,
-                            ::scratchy_target_metal::model::MetalRuntimeHandle::new(runtime),
+                            ::scratchy_target_metal::model::MetalRuntimeHandle::new(
+                                runtime.sets.get(set),
+                            ),
                             enc,
                         )
                         .map_err(

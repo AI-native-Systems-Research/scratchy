@@ -30,7 +30,7 @@ use super::lowered::{
     Binding, Fence, KernelId, LoweredCommand, PlayedTape, SourceLayer, StepKernel, TapeCommand,
 };
 use super::pipelines::{PipelineLookupError, SpecializedPipelines};
-use super::runtime::RuntimeBindings;
+use super::runtime::{Bound, INPUT_SETS, RuntimeBindings};
 use crate::sparse_arena::SparseBuffer;
 use crate::tape::ids::SourceSlot;
 use crate::tape::lowered::{PerScratch, ScratchKind};
@@ -412,7 +412,7 @@ pub enum BucketStep {
         /// Pipeline state for this step's kernel(s).
         pipeline: ComputePipelineState,
         /// Per-command explicit bindings: (buffer, offset, index).
-        direct_bindings: Vec<Vec<(Buffer, u64, u64)>>,
+        direct_bindings: Vec<Vec<(Bind, u64, u64)>>,
         /// Per-command dispatch shape: (threadgroups, threads_per_tg).
         direct_dispatch: Vec<(MTLSize, MTLSize)>,
         /// Per-sub-dispatch m-axis scaling hint, parallel to
@@ -950,81 +950,42 @@ impl<W: CanonicalParams> MetalWorker<W> {
             // pinned too, bound by a command or not: the copy lands wherever its
             // stale pages map.
             let RuntimeBindings {
-                input_ids,
-                positions,
-                slot_mappings,
-                cu_seqlens_q,
-                seq_used_k,
-                span_ids,
-                block_tables,
+                // Every step input, a set a ring slot and one the forwards played onto another's
+                // command buffer read: each bound by dispatch-baked gpuAddress, and written by the
+                // host or the device each forward — pinned below, every buffer of every set
+                // ([`InputSet::buffers`](super::runtime::InputSet::buffers) names each once).
+                sets,
                 // Plain `Vec<u32>` metadata, not a GPU buffer — no residency.
                 layer_to_group: _,
                 // Pinned at pool construction by the executor (see below).
                 kv_cache_k: _,
                 kv_cache_v: _,
                 // Spans rope-on-read flags — bound by dispatch-baked address
-                // when W::ROPE_ON_READ, so pinned below like block_tables
+                // when W::ROPE_ON_READ, so pinned below like the block tables
                 // (16-byte placeholder + never bound on non-spans arches).
                 block_unrotated_flags,
-                // The live-row count the MoE sort reads by baked gpuAddress — pinned below.
-                num_tokens_u32,
-                // The sampled rows the gather and its undoing read by baked gpuAddress — pinned
-                // below.
-                num_sample_rows_u32,
-                sample_indices,
                 // GDN persistent state pools and draft lanes — pinned by the GdnStatePool owner.
                 gdn_state_conv: _,
                 gdn_state_ssm: _,
                 gdn_lanes_conv: _,
                 gdn_lanes_ssm: _,
-                gdn_state_indices,
-                gdn_is_fresh,
-                vision_rope_freqs,
-                pixels,
-                vision_pos_embeds,
-                target_hidden,
-                mm_embeds,
-                mm_dst_rows,
-                mrope_cos_sin,
-                vision_cu_seqlens_full,
-                vision_cu_seqlens_window,
-                vision_window_index,
-                vision_reverse_indices,
-                vision_position_ids,
                 // The int8 KV store — its scratch's chunk tables pinned below when Some
                 // (dispatch-bound by baked gpuAddress, same lazy-pager hazard).
                 int8,
                 // A target's captured rows for its drafter: bound by baked gpuAddress (16-byte
                 // placeholder on a model no drafter reads), pinned below.
                 draft_capture,
-                // A drafter's per-forward buffers, pinned below when Some; its ring pools are
-                // pinned by their owner, as the GDN state pools are.
+                // A drafter's retained counts and outputs, pinned below when Some; its ring pools
+                // are pinned by their owner, as the GDN state pools are.
                 draft,
-                // Host bookkeeping of the input buffers' written bytes, not a GPU buffer.
-                written: _,
             } = runtime;
-            pin(input_ids);
-            pin(positions);
-            pin(cu_seqlens_q);
-            pin(seq_used_k);
-            // Span labels: bound by dispatch-baked address on rope-on-read
-            // arches (slot 8 of the prefill attention), so pin like seq_used_k.
-            pin(span_ids);
-            // The forward's num_tokens: the MoE sort binds it by dispatch-baked address, and every
-            // forward's input writes fill it.
-            pin(num_tokens_u32);
-            // The rows the forward samples: the lm_head slice's gather and the logits compaction
-            // bind them by dispatch-baked address, same lazy-pager hazard as the inputs.
-            pin(num_sample_rows_u32);
-            pin(sample_indices);
-            // Per-KV-cache-group slot_mappings + block tables (vLLM hybrid
-            // layout). One group on uniform models; full + N sliding on gemma4
-            // SWA. Each is bound by dispatch-baked gpuAddress (same lazy-pager
-            // hazard as the inputs), so EVERY group buffer must be pinned.
-            for b in slot_mappings {
-                pin(b);
-            }
-            for b in block_tables {
+            // The step inputs. Each is bound by dispatch-baked gpuAddress, never via an encoder
+            // `setBuffer`, so without an explicit residency entry Apple's lazy pager hands the GPU
+            // stale (zeroed) pages: GDN kernels reading `state_indices` as all-zero route every
+            // sequence's recurrent state to slot 0, vision kernels read garbage rope angles. The
+            // factory allocates every one unconditionally (a placeholder where no command binds
+            // it), so the pin is harmless where none does.
+            for b in sets.iter().flat_map(|set| set.buffers()) {
                 pin(b);
             }
             // Spans rope-on-read per-layer flag mirrors (placeholders on
@@ -1032,43 +993,6 @@ impl<W: CanonicalParams> MetalWorker<W> {
             for b in block_unrotated_flags {
                 pin(b);
             }
-            // Gated-DeltaNet per-forward index buffers (hybrid arches:
-            // Qwen3.5 / Qwen3-Next). Same contract as the inputs above —
-            // the GDN conv1d/scan kernels bind them by baked gpuAddress in
-            // the dispatch, never via an encoder `setBuffer`, so without an
-            // explicit residency entry Apple's lazy pager hands the GPU
-            // stale (zeroed) pages: the kernels then read `state_indices`
-            // as all-zero, routing EVERY sequence's recurrent state to
-            // slot 0 (so only the first sequence in a batch keeps its GDN
-            // state; the rest read/write slot 0 and inherit seq-0's
-            // answer). The factory allocates these unconditionally (a
-            // 16 KiB Shared buffer even for non-hybrid arches), so the
-            // insert is a harmless pin when no GDN command binds them.
-            pin(gdn_state_indices);
-            pin(gdn_is_fresh);
-            // Vision per-forward externs (vision towers: Qwen3.5-VL ViT).
-            // Same baked-gpuAddress / lazy-pager hazard as the GDN
-            // buffers above — the `vision_rope_2d` / `vision_varlen_attn`
-            // / `LoadRows` kernels read `freqs` / `cu_seqlens` / `pixels`
-            // by dispatch-baked address, so an un-pinned buffer is served stale
-            // zero pages (garbage rope angles / all-token-0 pixels). The
-            // factory allocates 16-byte placeholders on non-vision arches,
-            // so the pin is harmless when no vision command binds them.
-            pin(vision_rope_freqs);
-            pin(pixels);
-            pin(vision_pos_embeds);
-            // An MTP head's target hidden rows: read by `LoadRows(TargetHidden)` at a
-            // dispatch-baked address, so the same lazy-pager hazard (16-byte placeholder
-            // elsewhere).
-            pin(target_hidden);
-            pin(mm_embeds);
-            pin(mm_dst_rows);
-            pin(mrope_cos_sin);
-            pin(vision_cu_seqlens_full);
-            pin(vision_cu_seqlens_window);
-            pin(vision_window_index);
-            pin(vision_reverse_indices);
-            pin(vision_position_ids);
             // Int8: the fp16 scratch's chunk tables are read by the staging dispatch commands via
             // baked gpuAddress, so pin them (same lazy-pager hazard); the codes, scales and
             // scratch stores pin themselves, and each step of them as it is mapped
@@ -1079,9 +1003,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
             }
             pin(draft_capture);
             if let Some(d) = draft {
-                for b in [&d.ring_slots, &d.retained, &d.lane_params] {
-                    pin(b);
-                }
+                pin(&d.retained);
                 for b in &d.outputs {
                     pin(b);
                 }
@@ -1180,7 +1102,8 @@ impl<W: CanonicalParams> MetalWorker<W> {
     /// residency (its queue's sets), commit, and event-based
     /// wait. Returns an error if MTL4 was not baked for this bucket
     /// (e.g. a kernel exceeds the 31-binding argument-table cap).
-    /// The token count it plays is the bucket's proof's: at most its rows.
+    /// The token count it plays is the bucket's proof's: at most its rows. It reads the step
+    /// inputs of `set`, which the forward's inputs were written into.
     pub fn run_bucket_mtl4(
         &self,
         bucket: &W::Bucket,
@@ -1188,12 +1111,13 @@ impl<W: CanonicalParams> MetalWorker<W> {
         sampled_rows: crate::tape::ids::SampledRowCount,
         reads: super::ForwardReads,
         enc: &ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
+        set: super::SetIx,
     ) -> Result<(), WorkerError>
     where
         W: BakedBuckets,
     {
         let picked = bucket.picked();
-        self.run_bucket_mtl4_inner(picked, num_seqs, sampled_rows, reads, enc, None)
+        self.run_bucket_mtl4_inner(picked, num_seqs, sampled_rows, reads, enc, set, None)
     }
 
     /// Activation-dump replay segment: encode only the flat dispatch
@@ -1208,6 +1132,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         num_seqs: u32,
         sampled_rows: crate::tape::ids::SampledRowCount,
         enc: &ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
+        set: super::SetIx,
         range: std::ops::Range<usize>,
     ) -> Result<(), WorkerError>
     where
@@ -1219,6 +1144,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
             sampled_rows,
             super::ForwardReads::Outputs,
             enc,
+            set,
             Some(range),
         )
     }
@@ -1231,6 +1157,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         sampled_rows: crate::tape::ids::SampledRowCount,
         reads: super::ForwardReads,
         enc: &ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
+        set: super::SetIx,
         range: Option<std::ops::Range<usize>>,
     ) -> Result<(), WorkerError> {
         let (bucket, num_tokens) = (picked.index(), picked.tokens().get());
@@ -1287,9 +1214,8 @@ impl<W: CanonicalParams> MetalWorker<W> {
         let mut carried = Fence::None;
         for step in mtl4_steps {
             enc.setComputePipelineState(&step.pipeline);
-            for ((((table, (tg, tpt)), need_barrier), scaling), gate) in step
-                .tables
-                .iter()
+            for ((((table, (tg, tpt)), need_barrier), scaling), gate) in (step.tables.iter())
+                .map(|t| t.get(set))
                 .zip(step.dispatches.iter())
                 .zip(step.barrier_before.iter())
                 .zip(step.m_scaling.iter())
@@ -1773,8 +1699,8 @@ fn resolve_bindings(
     roped_k_scratch: Option<&Buffer>,
     sources: &SourceTable,
     runtime: &RuntimeBindings,
-) -> Result<Vec<(Buffer, u64, u64)>, WorkerError> {
-    let mut out: Vec<(Buffer, u64, u64)> = Vec::new();
+) -> Result<Vec<(Bind, u64, u64)>, WorkerError> {
+    let mut out: Vec<(Bind, u64, u64)> = Vec::new();
     for binding in bindings {
         let (buf, off, idx) = match &binding {
             Binding::Source {
@@ -1804,8 +1730,12 @@ fn resolve_bindings(
                 kind,
                 binding_index,
             } => {
-                let buf = runtime.buffer_for(*kind).clone();
-                (buf, 0u64, *binding_index as u64)
+                let bind = match runtime.bound(*kind) {
+                    Bound::Persistent(buf) => Bind::One(buf.clone()),
+                    Bound::PerSet(bufs) => Bind::PerSet(bufs.map(Buffer::clone)),
+                };
+                out.push((bind, 0u64, *binding_index as u64));
+                continue;
             }
             Binding::Scratch { binding_index } => {
                 let scratch = splitk_scratch.ok_or(WorkerError::ScratchBufferMissing {
@@ -1836,9 +1766,16 @@ fn resolve_bindings(
                 (buf.clone(), *byte_offset as u64, *binding_index as u64)
             }
         };
-        out.push((buf, off, idx));
+        out.push((Bind::One(buf), off, idx));
     }
     Ok(out)
+}
+
+/// What one of a dispatch's bindings binds: one buffer, or a step input's buffer in each input set
+/// ([`Bound`]) — a dispatch binding one of those is baked once a set.
+pub enum Bind {
+    One(Buffer),
+    PerSet([Buffer; INPUT_SETS]),
 }
 
 /// Evaluate a per-dispatch [`RuntimeGate`] against the step being encoded: `true` when the
@@ -2368,44 +2305,7 @@ mod tests {
     }
 
     fn empty_runtime(device: &Device, num_layers: usize) -> RuntimeBindings {
-        RuntimeBindings {
-            input_ids: alloc_buffer(device, 16),
-            positions: alloc_buffer(device, 16),
-            slot_mappings: vec![alloc_buffer(device, 16)],
-            cu_seqlens_q: alloc_buffer(device, 16),
-            seq_used_k: alloc_buffer(device, 16),
-            span_ids: alloc_buffer(device, 16),
-            block_tables: vec![alloc_buffer(device, 16)],
-            layer_to_group: Vec::new(),
-            kv_cache_k: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            kv_cache_v: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            block_unrotated_flags: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            int8: None,
-            num_tokens_u32: alloc_buffer(device, 4),
-            num_sample_rows_u32: alloc_buffer(device, 4),
-            sample_indices: alloc_buffer(device, 16),
-            gdn_state_conv: ::std::vec::Vec::new(),
-            gdn_state_ssm: ::std::vec::Vec::new(),
-            gdn_lanes_conv: ::std::vec::Vec::new(),
-            gdn_lanes_ssm: ::std::vec::Vec::new(),
-            gdn_state_indices: alloc_buffer(device, 16),
-            gdn_is_fresh: alloc_buffer(device, 16),
-            vision_rope_freqs: alloc_buffer(device, 16),
-            pixels: alloc_buffer(device, 16),
-            vision_pos_embeds: alloc_buffer(device, 16),
-            target_hidden: alloc_buffer(device, 16),
-            mm_embeds: alloc_buffer(device, 16),
-            mm_dst_rows: alloc_buffer(device, 16),
-            mrope_cos_sin: alloc_buffer(device, 16),
-            vision_cu_seqlens_full: alloc_buffer(device, 16),
-            vision_cu_seqlens_window: alloc_buffer(device, 16),
-            vision_window_index: alloc_buffer(device, 16),
-            vision_reverse_indices: alloc_buffer(device, 16),
-            vision_position_ids: alloc_buffer(device, 16),
-            draft_capture: alloc_buffer(device, 16),
-            draft: None,
-            written: Default::default(),
-        }
+        RuntimeBindings::placeholder(|bytes| alloc_buffer(device, bytes), num_layers, 16)
     }
 
     /// The test weights' RMSNorm constants at `bucket_m` rows.
