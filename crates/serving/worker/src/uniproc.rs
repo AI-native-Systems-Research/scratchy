@@ -308,7 +308,7 @@ mod tests {
         let mut carrier = StepCarrier::new(OutputBound::new(4, 0));
         exec.execute_model(&sched_output, carrier.output_mut())
             .unwrap();
-        let output = carrier.outcome().unwrap();
+        let output = carrier.output_mut();
         assert_eq!(output.num_requests(), 2);
         assert!(output.get_tokens(RequestId::named("req-1")).is_some());
         assert!(output.get_tokens(RequestId::named("req-2")).is_some());
@@ -393,10 +393,10 @@ mod tests {
         let mut carrier = StepCarrier::new(OutputBound::new(4, 0));
         exec.execute_model(&sched_output, carrier.output_mut())
             .unwrap();
-        let t1 = carrier.outcome().unwrap().get_tokens(RequestId::named("req-1")).unwrap()[0];
+        let t1 = carrier.output_mut().get_tokens(RequestId::named("req-1")).unwrap()[0];
         exec.execute_model(&sched_output, carrier.output_mut())
             .unwrap();
-        let t2 = carrier.outcome().unwrap().get_tokens(RequestId::named("req-1")).unwrap()[0];
+        let t2 = carrier.output_mut().get_tokens(RequestId::named("req-1")).unwrap()[0];
         assert_ne!(t1, t2);
         assert_eq!(t2, t1 + 1);
     }

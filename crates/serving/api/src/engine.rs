@@ -47,7 +47,7 @@ use scratchy_core_common::{
 use scratchy_serving_engine::core_client::{DrainDoor, EngineCoreClient, STEPS_IN_FLIGHT};
 use scratchy_serving_engine::engine_core::StepOutcome;
 use scratchy_serving_engine::error::EngineError;
-use scratchy_serving_engine::executor::{Executor, Pumped, StepCarrier};
+use scratchy_serving_engine::executor::{Executor, Pumped, SettledStep, StepCarrier};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 
@@ -2246,7 +2246,7 @@ impl AsyncEngine {
             // tokens that are in-flight on the GPU but not yet finalized.
             // This allows schedule(N+1) to run before finalize(N) without
             // double-scheduling the same position.
-            let mut deferred: Option<Box<StepCarrier>> = None;
+            let mut deferred: Option<SettledStep> = None;
             // Step 4's wait, on the thread this loop owns ([`StepThread`]).
             let mut step_thread = StepThread::spawn();
             // ⭐ A FINALIZED STEP'S CARRIER IS SPENT, NOT DROPPED ([`StepCarrier`]): the next step
@@ -2317,10 +2317,10 @@ impl AsyncEngine {
                 //    this CPU work overlaps with GPU execution.
                 if let Some(prev) = deferred.take() {
                     let t_finalize = Instant::now();
-                    let finalized_tokens = prev.sched.total_num_scheduled_tokens;
-                    let finalized_reqs = prev.sched.num_scheduled_tokens.len();
-                    let prev_output = prev.outcome().expect("a deferred step did not fail");
-                    match client.finalize_step_into(&prev.sched, prev_output, &mut step_outputs) {
+                    let finalized_tokens = prev.sched().total_num_scheduled_tokens;
+                    let finalized_reqs = prev.sched().num_scheduled_tokens.len();
+                    match client.finalize_step_into(prev.sched(), prev.output(), &mut step_outputs)
+                    {
                         Ok(outputs) => {
                             let stop_string_finished = match outputs {
                                 Some(_) => {
@@ -2359,7 +2359,7 @@ impl AsyncEngine {
                         );
                     }
                     notify.notify_waiters();
-                    spent = Some(prev);
+                    spent = Some(prev.spend());
                 }
 
                 // 3. Pre-schedule: fill the pipeline up to `STEPS_IN_FLIGHT`
@@ -2415,12 +2415,12 @@ impl AsyncEngine {
                         None => None,
                     };
                     last_exec_wait = t_recv.elapsed();
-                    match received.map(|mut carrier| (carrier.take_failure(), carrier)) {
-                        Some((None, carrier)) => {
-                            deferred = Some(carrier);
+                    match received.map(StepCarrier::settle) {
+                        Some(Ok(settled)) => {
+                            deferred = Some(settled);
                             gpu_in_flight -= 1;
                         }
-                        Some((Some(e), carrier)) => {
+                        Some(Err((e, carrier))) => {
                             error!("Executor error: {}", e);
                             // Aborts the step's requests in the engine, too, and any a step behind
                             // it admitted onto the KV it never wrote.
@@ -2523,9 +2523,8 @@ impl AsyncEngine {
 
             // Finalize any remaining deferred output before shutdown.
             if let Some(prev) = deferred.take() {
-                let prev_output = prev.outcome().expect("a deferred step did not fail");
                 if let Ok(Some(_)) =
-                    client.finalize_step_into(&prev.sched, prev_output, &mut step_outputs)
+                    client.finalize_step_into(prev.sched(), prev.output(), &mut step_outputs)
                 {
                     let stop_string_finished =
                         route_step_outputs(&requests, &step_outputs, &lender).await;

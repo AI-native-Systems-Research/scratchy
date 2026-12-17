@@ -143,9 +143,9 @@ mod tests {
             let mut carrier = StepCarrier::new(engine.output_bound());
             carrier.sched = engine.schedule_next().expect("decoding");
             carrier.execute(&mut *executor);
-            let out = carrier.outcome().expect("the noop executes");
+            let settled = carrier.settle().expect("the noop executes");
             allocations(|| {
-                (engine.finalize_step_into(&carrier.sched, out, outputs))
+                (engine.finalize_step_into(settled.sched(), settled.output(), outputs))
                     .map(|outputs| outputs.outputs.len())
             })
         };
@@ -184,18 +184,21 @@ mod tests {
         {
             let mut engine = engine(caching, hybrid_kv);
             let mut executor = engine.take_executor().expect("an executor");
-            let mut carrier = StepCarrier::new(engine.output_bound());
+            let bound = engine.output_bound();
+            let mut spent = Some(StepCarrier::new(bound));
             let mut outputs = EngineCoreOutputs::default();
             let mut step = |engine: &mut EngineCore| {
+                let mut carrier = StepCarrier::reuse(spent.take(), bound);
                 let (scheduled, scheduling) =
                     allocations(|| engine.schedule_next_into(&mut carrier.sched));
                 assert!(scheduled, "decoding");
                 let ((), executing) = allocations(|| carrier.execute(&mut *executor));
-                let out = carrier.outcome().expect("the noop executes");
+                let settled = carrier.settle().expect("the noop executes");
                 let (decoded, finalizing) = allocations(|| {
-                    (engine.finalize_step_into(&carrier.sched, out, &mut outputs))
+                    (engine.finalize_step_into(settled.sched(), settled.output(), &mut outputs))
                         .map(|outputs| outputs.outputs.len())
                 });
+                spent = Some(settled.spend());
                 (decoded, scheduling + executing + finalizing)
             };
             for _ in 0..WARMUP {

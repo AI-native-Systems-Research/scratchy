@@ -553,14 +553,16 @@ impl InprocClient {
             // The last batch queued is finalized here once none is in flight.
             pipeline.awaits_step &= pipeline.gpu_in_flight > 0;
             carrier.resolve();
-            if let Some(failed) = carrier.take_failure() {
-                engine.abandon_step(&carrier.sched);
-                pipeline.spent = Some(carrier);
-                return Err(failed.into());
-            }
-            let model_output = carrier.outcome().expect("the step did not fail");
-            let outputs = engine.finalize_step(&carrier.sched, model_output);
-            pipeline.spent = Some(carrier);
+            let settled = match carrier.settle() {
+                Ok(settled) => settled,
+                Err((failed, carrier)) => {
+                    engine.abandon_step(&carrier.sched);
+                    pipeline.spent = Some(carrier);
+                    return Err(failed.into());
+                }
+            };
+            let outputs = engine.finalize_step(settled.sched(), settled.output());
+            pipeline.spent = Some(settled.spend());
             return Ok(StepOutcome::Progressed {
                 outputs,
                 model_executed: true,

@@ -7,60 +7,7 @@
 //! tensors while all other ops (embedding, projections, norms, MLP, lm_head)
 //! run on the full batched tensor.
 
-use scratchy_core_common::RequestId;
-
-/// ⭐ EACH REQUEST'S BLOCKS, A ROW A REQUEST, END TO END IN ONE STORE: a step's block table, refilled
-/// in place each step ([`AttentionMetadata::clear`]) in the room the steps before it grew, so a steady
-/// step lays its table without allocating.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BlockRows {
-    blocks: Vec<usize>,
-    ends: Vec<usize>,
-}
-
-impl BlockRows {
-    /// Removes every row. The room stays.
-    pub fn clear(&mut self) {
-        self.blocks.clear();
-        self.ends.clear();
-    }
-
-    /// Appends a row holding `blocks`.
-    pub fn push_row(&mut self, blocks: &[usize]) {
-        self.blocks.extend_from_slice(blocks);
-        self.ends.push(self.blocks.len());
-    }
-
-    /// How many rows it holds.
-    pub fn len(&self) -> usize {
-        self.ends.len()
-    }
-
-    /// Whether it holds no row.
-    pub fn is_empty(&self) -> bool {
-        self.ends.is_empty()
-    }
-
-    /// Row `i`, if it holds one.
-    pub fn get(&self, i: usize) -> Option<&[usize]> {
-        let end = *self.ends.get(i)?;
-        let start = i.checked_sub(1).map_or(0, |p| self.ends[p]);
-        Some(&self.blocks[start..end])
-    }
-
-    /// Its rows, in order.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[usize]> + '_ {
-        (0..self.len()).map(|i| &self[i])
-    }
-}
-
-impl std::ops::Index<usize> for BlockRows {
-    type Output = [usize];
-
-    fn index(&self, i: usize) -> &[usize] {
-        self.get(i).expect("a row the table holds")
-    }
-}
+use scratchy_core_common::{Grown, RaggedRows, RequestId};
 
 /// One request of a batch, as [`AttentionMetadata::push`] lays it.
 #[derive(Clone, Copy, Debug)]
@@ -97,13 +44,14 @@ pub struct AttentionMetadata {
     pub q_lens: Vec<usize>,
     /// Total context length per request (cached + new tokens).
     pub seq_lens: Vec<usize>,
-    /// Per-request paged block IDs for the FULL/global KV-cache group (group 0), a row each.
-    pub block_ids: BlockRows,
+    /// Per-request paged block IDs for the FULL/global KV-cache group (group 0), a row each,
+    /// refilled each step in the room the steps before it grew.
+    pub block_ids: RaggedRows<usize, Grown>,
     /// Per-SLIDING-GROUP, per-request paged block IDs (vLLM group-shared
     /// layout): `sliding_groups[s][req][logical]`. gemma4 has N sliding groups
     /// (group `s` here = KV-cache group `s + 1`); group 0 = full uses
     /// [`Self::block_ids`]. Empty on non-SWA models (every layer → group 0).
-    pub sliding_groups: Vec<BlockRows>,
+    pub sliding_groups: Vec<RaggedRows<usize, Grown>>,
     /// Tokens already in block pool per request.
     pub tokens_before: Vec<usize>,
     /// Whether each request is prefill vs decode.
@@ -120,7 +68,7 @@ impl Default for AttentionMetadata {
             query_start_loc: vec![0],
             q_lens: Vec::new(),
             seq_lens: Vec::new(),
-            block_ids: BlockRows::default(),
+            block_ids: RaggedRows::default(),
             sliding_groups: Vec::new(),
             tokens_before: Vec::new(),
             is_prefill: Vec::new(),
@@ -152,8 +100,8 @@ impl AttentionMetadata {
         q_lens.clear();
         seq_lens.clear();
         block_ids.clear();
-        sliding.resize_with(sliding_groups, BlockRows::default);
-        sliding.iter_mut().for_each(BlockRows::clear);
+        sliding.resize_with(sliding_groups, RaggedRows::default);
+        sliding.iter_mut().for_each(RaggedRows::clear);
         tokens_before.clear();
         is_prefill.clear();
         req_ids.clear();
@@ -167,7 +115,7 @@ impl AttentionMetadata {
         self.query_start_loc.push(self.total_tokens);
         self.q_lens.push(r.q_len);
         self.seq_lens.push(r.tokens_before + r.q_len);
-        self.block_ids.push_row(r.blocks);
+        self.block_ids.push_row(r.blocks.iter().copied());
         self.tokens_before.push(r.tokens_before);
         self.is_prefill.push(r.is_prefill);
         self.req_ids.push(r.req_id);

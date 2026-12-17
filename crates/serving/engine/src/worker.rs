@@ -705,7 +705,7 @@ mod tests {
         worker
             .execute_model(&sched_output, carrier.output_mut())
             .unwrap();
-        let output = carrier.outcome().unwrap();
+        let output = carrier.output_mut();
         assert_eq!(output.num_requests(), 2);
 
         let t1 = output.get_tokens(r1).unwrap();
@@ -735,13 +735,13 @@ mod tests {
         worker
             .execute_model(&sched_output, carrier.output_mut())
             .unwrap();
-        let t1 = carrier.outcome().unwrap().get_tokens(r1).unwrap()[0];
+        let t1 = carrier.output_mut().get_tokens(r1).unwrap()[0];
         worker
             .execute_model(&sched_output, carrier.output_mut())
             .unwrap();
 
         // Token IDs should increment.
-        let t2 = carrier.outcome().unwrap().get_tokens(r1).unwrap()[0];
+        let t2 = carrier.output_mut().get_tokens(r1).unwrap()[0];
         assert_eq!(t2, t1 + 1);
     }
 

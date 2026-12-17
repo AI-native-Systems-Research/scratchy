@@ -360,7 +360,7 @@ pub struct StepRows<'a> {
     pub block_table: &'a [u32],
     pub block_table_stride: usize,
     /// Each sequence's blocks, a row each.
-    pub block_ids: &'a scratchy_core_common::BoundedRows<u32>,
+    pub block_ids: &'a scratchy_core_common::RaggedRows<u32>,
     pub block_size: scratchy_core_common::KvBlockTokens,
     /// Each sequence's prompt length: its tokens before its reply.
     pub prompt_lens: &'a [u32],
@@ -853,10 +853,11 @@ pub(crate) mod tests {
     }
 
     /// A table of each sequence's blocks.
-    pub(crate) fn block_rows(rows: &[&[u32]]) -> scratchy_core_common::BoundedRows<u32> {
+    pub(crate) fn block_rows(rows: &[&[u32]]) -> scratchy_core_common::RaggedRows<u32> {
         use scratchy_core_common::Bound;
         let elements = rows.iter().map(|r| r.len()).sum();
-        let mut t = scratchy_core_common::BoundedRows::new(Bound::new(rows.len()), Bound::new(elements));
+        let mut t =
+            scratchy_core_common::RaggedRows::new(Bound::new(rows.len()), Bound::new(elements));
         for row in rows {
             t.push_row(row.iter().copied());
         }
@@ -868,7 +869,7 @@ pub(crate) mod tests {
     /// of an 8-token prompt.
     struct TwoSequences {
         req_ids: Vec<RequestId>,
-        block_ids: scratchy_core_common::BoundedRows<u32>,
+        block_ids: scratchy_core_common::RaggedRows<u32>,
         history_a: Vec<u32>,
         history_b: Vec<u32>,
         /// `a`'s history once its step commits, as many of it as [`Self::after`] reads.
@@ -937,7 +938,7 @@ pub(crate) mod tests {
     /// 5 of its history (its block 7).
     struct ThreeSequences {
         req_ids: Vec<RequestId>,
-        block_ids: scratchy_core_common::BoundedRows<u32>,
+        block_ids: scratchy_core_common::RaggedRows<u32>,
         history_a: Vec<u32>,
         history_b: Vec<u32>,
         history_c: Vec<u32>,

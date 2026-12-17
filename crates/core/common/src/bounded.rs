@@ -158,15 +158,66 @@ impl<'a, T> IntoIterator for &'a Bounded<T> {
     }
 }
 
-/// ⭐ A RAGGED TABLE IN TWO [`Bounded`] STORES, MADE ONCE: every row's elements end to end, and where
-/// each row ends. A row is appended whole and read as a slice; nothing grows either store, so a table
-/// refilled every step allocates nothing while its rows and elements fit the room it took.
-pub struct BoundedRows<T> {
-    elements: Bounded<T>,
-    ends: Bounded<usize>,
+/// A store a [`RaggedRows`] keeps its elements and its row ends in: appended to, emptied, read as
+/// the slice of what it holds.
+pub trait RowStore<T>: Deref<Target = [T]> {
+    /// Appends `value`.
+    fn push(&mut self, value: T);
+    /// Removes every element. The room stays.
+    fn clear(&mut self);
 }
 
-impl<T: Copy> BoundedRows<T> {
+impl<T> RowStore<T> for Vec<T> {
+    fn push(&mut self, value: T) {
+        Vec::push(self, value);
+    }
+
+    fn clear(&mut self) {
+        Vec::clear(self);
+    }
+}
+
+impl<T: Copy> RowStore<T> for Bounded<T> {
+    fn push(&mut self, value: T) {
+        Bounded::push(self, value);
+    }
+
+    fn clear(&mut self) {
+        Bounded::clear(self);
+    }
+}
+
+/// How a [`RaggedRows`]'s stores get their room: [`Taken`] once, or [`Grown`] by the steps that
+/// fill them.
+pub trait Room {
+    type Store<T: Copy>: RowStore<T>;
+}
+
+/// Room taken once, when the table is made ([`Bounded`]): a write past it is a slice-index panic.
+pub enum Taken {}
+
+impl Room for Taken {
+    type Store<T: Copy> = Bounded<T>;
+}
+
+/// Room grown by the writes that need it and kept after ([`Vec`]): a table refilled in place grows
+/// only past the most any step before it held.
+pub enum Grown {}
+
+impl Room for Grown {
+    type Store<T: Copy> = Vec<T>;
+}
+
+/// ⭐ THE ONE RAGGED TABLE: every row's elements end to end in one store, and where each row ends
+/// in another, both of `R`'s room ([`Taken`] by default, or [`Grown`]). A row is appended whole and
+/// read as a slice, and a table refilled every step keeps its room, so it allocates nothing while
+/// its rows fit the room it holds.
+pub struct RaggedRows<T: Copy, R: Room = Taken> {
+    elements: R::Store<T>,
+    ends: R::Store<usize>,
+}
+
+impl<T: Copy> RaggedRows<T, Taken> {
     /// An empty table with room for `rows` rows of `elements` elements between them.
     pub fn new(rows: Bound, elements: Bound) -> Self {
         Self {
@@ -174,7 +225,19 @@ impl<T: Copy> BoundedRows<T> {
             ends: Bounded::new(rows),
         }
     }
+}
 
+impl<T: Copy> Default for RaggedRows<T, Grown> {
+    /// An empty table, its room grown by the rows it is given.
+    fn default() -> Self {
+        Self {
+            elements: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+}
+
+impl<T: Copy, R: Room> RaggedRows<T, R> {
     /// Appends a row holding `values`, in order.
     pub fn push_row(&mut self, values: impl IntoIterator<Item = T>) {
         for v in values {
@@ -182,9 +245,7 @@ impl<T: Copy> BoundedRows<T> {
         }
         self.ends.push(self.elements.len());
     }
-}
 
-impl<T> BoundedRows<T> {
     /// Removes every row. The room stays.
     pub fn clear(&mut self) {
         self.elements.clear();
@@ -214,7 +275,7 @@ impl<T> BoundedRows<T> {
     }
 }
 
-impl<T> std::ops::Index<usize> for BoundedRows<T> {
+impl<T: Copy, R: Room> std::ops::Index<usize> for RaggedRows<T, R> {
     type Output = [T];
 
     fn index(&self, i: usize) -> &[T] {
@@ -223,7 +284,11 @@ impl<T> std::ops::Index<usize> for BoundedRows<T> {
 }
 
 /// A clone has the same room as the original.
-impl<T: Copy> Clone for BoundedRows<T> {
+impl<T: Copy, R: Room> Clone for RaggedRows<T, R>
+where
+    R::Store<T>: Clone,
+    R::Store<usize>: Clone,
+{
     fn clone(&self) -> Self {
         Self {
             elements: self.elements.clone(),
@@ -232,18 +297,20 @@ impl<T: Copy> Clone for BoundedRows<T> {
     }
 }
 
-impl<T: fmt::Debug> fmt::Debug for BoundedRows<T> {
+impl<T: Copy + fmt::Debug, R: Room> fmt::Debug for RaggedRows<T, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.iter()).finish()
     }
 }
 
 /// Tables are equal when they hold the same rows, whatever their room.
-impl<T: PartialEq> PartialEq for BoundedRows<T> {
+impl<T: Copy + PartialEq, R: Room> PartialEq for RaggedRows<T, R> {
     fn eq(&self, other: &Self) -> bool {
-        self.ends == other.ends && self.elements == other.elements
+        *self.ends == *other.ends && *self.elements == *other.elements
     }
 }
+
+impl<T: Copy + Eq, R: Room> Eq for RaggedRows<T, R> {}
 
 #[cfg(test)]
 mod tests {
@@ -251,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_table_appends_whole_rows_and_reads_them_back() {
-        let mut t = BoundedRows::<u32>::new(Bound::new(3), Bound::new(5));
+        let mut t = RaggedRows::<u32>::new(Bound::new(3), Bound::new(5));
         t.push_row([1, 2]);
         t.push_row([]);
         t.push_row([3, 4]);
@@ -264,10 +331,26 @@ mod tests {
         assert_eq!(&t[0], &[9]);
     }
 
+    /// A grown table reads as a taken one holding the same rows, and keeps its room when emptied.
+    #[test]
+    fn a_grown_table_is_the_same_table() {
+        let mut grown = RaggedRows::<u32, Grown>::default();
+        grown.push_row([1, 2]);
+        grown.push_row([]);
+        let mut taken = RaggedRows::<u32>::new(Bound::new(2), Bound::new(2));
+        taken.push_row([1, 2]);
+        taken.push_row([]);
+        assert_eq!(grown.iter().collect::<Vec<_>>(), taken.iter().collect::<Vec<_>>());
+        let room = grown.elements.capacity();
+        grown.clear();
+        assert!(grown.is_empty());
+        assert_eq!(grown.elements.capacity(), room);
+    }
+
     #[test]
     #[should_panic]
     fn a_table_never_grows_past_its_room() {
-        let mut t = BoundedRows::<u32>::new(Bound::new(1), Bound::new(4));
+        let mut t = RaggedRows::<u32>::new(Bound::new(1), Bound::new(4));
         t.push_row([1]);
         t.push_row([2]);
     }

@@ -620,25 +620,29 @@ impl EngineCore {
         // Resolve deferred D2H if present (sync path — resolve immediately).
         carrier.execute(&mut **executor);
         carrier.resolve();
-        if let Some(failed) = carrier.take_failure() {
-            self.abandon_step(&carrier.sched);
-            self.step_carrier = Some(carrier);
-            return Err(match failed {
-                crate::executor::StepFailed::Executing(e) => EngineError::Executor(e.to_string()),
-                crate::executor::StepFailed::Resolving(e) => EngineError::Executor(e),
-            });
-        }
+        let settled = match carrier.settle() {
+            Ok(settled) => settled,
+            Err((failed, carrier)) => {
+                self.abandon_step(&carrier.sched);
+                self.step_carrier = Some(carrier);
+                return Err(match failed {
+                    crate::executor::StepFailed::Executing(e) => {
+                        EngineError::Executor(e.to_string())
+                    }
+                    crate::executor::StepFailed::Resolving(e) => EngineError::Executor(e),
+                });
+            }
+        };
         let _d_exec = _t_exec.elapsed();
 
         // 3. Finalize: process outputs, aborts, ngram, and stats.
         let _t_fin = std::time::Instant::now();
-        let model_output = carrier.outcome().expect("the step did not fail");
         let mut outputs = EngineCoreOutputs::default();
-        let outputs = (self.finalize_step_into(&carrier.sched, model_output, &mut outputs))
+        let outputs = (self.finalize_step_into(settled.sched(), settled.output(), &mut outputs))
             .is_some()
             .then_some(outputs);
 
-        if ttft_phase && carrier.sched.total_num_scheduled_tokens > 1 {
+        if ttft_phase && settled.sched().total_num_scheduled_tokens > 1 {
             eprintln!(
                 "[ttft-step] schedule={:.2}  execute={:.2}  finalize={:.2}  step_total={:.2} ms  \
                  ({} scheduled tokens)",
@@ -646,10 +650,10 @@ impl EngineCore {
                 _d_exec.as_secs_f64() * 1e3,
                 _t_fin.elapsed().as_secs_f64() * 1e3,
                 _t_sched.elapsed().as_secs_f64() * 1e3,
-                carrier.sched.total_num_scheduled_tokens,
+                settled.sched().total_num_scheduled_tokens,
             );
         }
-        self.step_carrier = Some(carrier);
+        self.step_carrier = Some(settled.spend());
 
         Ok(StepOutcome::Progressed {
             outputs,
@@ -1490,12 +1494,12 @@ mod tests {
         engine: &EngineCore,
         executor: &mut dyn Executor,
         step: &SchedulerOutput,
-    ) -> Box<StepCarrier> {
+    ) -> crate::executor::SettledStep {
         let mut carrier = StepCarrier::new(engine.output_bound());
         executor
             .execute_model(step, carrier.output_mut())
             .expect("runs");
-        carrier
+        carrier.settle().expect("a step that ran has not failed")
     }
 
     /// The test's request by the name it writes it under.
@@ -1925,7 +1929,7 @@ mod tests {
             let out = carrier.output_mut();
             out.lay([rid("req-1")]);
             out.sampled_mut().row_mut(0).extend_from_slice(&[42, 1000, 43, 44]);
-            let model_output = carrier.outcome().expect("a laid output");
+            let model_output = &**carrier.output_mut();
 
             let mut outputs = EngineCoreOutputs::default();
             assert!(engine.update_from_output(&scheduler_output, model_output, &mut outputs));
@@ -2069,7 +2073,7 @@ mod tests {
         out.lay([rid("req-1")]);
         out.sampled_mut().row_mut(0).extend_from_slice(&[42]);
         out.prompt_logprobs_dict = prompt_logprobs_dict;
-        let model_output = carrier.outcome().expect("a laid output");
+        let model_output = &**carrier.output_mut();
 
         // Set up engine.
         let config = make_test_config();
@@ -2170,7 +2174,7 @@ mod tests {
             .map(|_| {
                 let step = engine.schedule_next().expect("a chunk");
                 let out = run(&engine, &mut *executor, &step);
-                let _ = engine.finalize_step(&step, out.outcome().expect("runs"));
+                let _ = engine.finalize_step(&step, out.output());
                 (
                     step.num_scheduled_tokens[&rid("a")],
                     step.draft_req_ids.contains(&rid("a")),
@@ -2231,7 +2235,7 @@ mod tests {
             );
             assert_eq!(prefill.spec_pipeline, Default::default());
             let out = run(engine, &mut **executor, &prefill);
-            let _ = engine.finalize_step(&prefill, out.outcome().expect("runs"));
+            let _ = engine.finalize_step(&prefill, out.output());
             engine.scheduler.set_spec_token_ids(rid("a"), vec![7, 8]);
         };
 
@@ -2263,10 +2267,10 @@ mod tests {
 
         engine.add_request(request("b", &greedy));
         assert!(engine.schedule_next().is_none(), "b waits behind the leads");
-        let _ = engine.finalize_step(&lead, out.outcome().expect("runs"));
+        let _ = engine.finalize_step(&lead, out.output());
         assert!(engine.schedule_next().is_none(), "the verify still leads");
         let out = run(&engine, &mut *executor, &verify);
-        let _ = engine.finalize_step(&verify, out.outcome().expect("runs"));
+        let _ = engine.finalize_step(&verify, out.output());
         let next = engine.schedule_next().expect("b is admitted");
         assert!(next.num_scheduled_tokens.contains_key(&rid("b")));
         assert!(!next.spec_pipeline.leads, "two requests lead nothing");
@@ -2449,7 +2453,7 @@ mod tests {
         let sched = engine.schedule_next().unwrap();
         let mut executor = engine.take_executor().unwrap();
         let model_output = run(&engine, &mut *executor, &sched);
-        let outputs = engine.finalize_step(&sched, model_output.outcome().unwrap());
+        let outputs = engine.finalize_step(&sched, model_output.output());
 
         // Should have outputs for client 0.
         assert!(outputs.is_some());
@@ -2508,7 +2512,7 @@ mod tests {
         let out = carrier.output_mut();
         out.lay([rid("pool-1")]);
         out.pooler_output = Some(pooler_output);
-        let model_output = carrier.outcome().expect("a laid output");
+        let model_output = &**carrier.output_mut();
 
         let mut outputs = EngineCoreOutputs::default();
         assert!(engine.update_from_output(&scheduler_output, model_output, &mut outputs));
@@ -2559,7 +2563,7 @@ mod tests {
         let out = carrier.output_mut();
         out.lay([rid("mv-1")]);
         out.pooler_output = Some(pooler_output);
-        let model_output = carrier.outcome().expect("a laid output");
+        let model_output = &**carrier.output_mut();
 
         let mut outputs = EngineCoreOutputs::default();
         assert!(engine.update_from_output(&scheduler_output, model_output, &mut outputs));
@@ -2598,7 +2602,7 @@ mod tests {
         let out = carrier.output_mut();
         out.lay([rid("pool-2")]);
         out.pooler_output = Some(HashMap::new());
-        let model_output = carrier.outcome().expect("a laid output");
+        let model_output = &**carrier.output_mut();
 
         let mut outputs = EngineCoreOutputs::default();
         assert!(engine.update_from_output(&scheduler_output, model_output, &mut outputs));
@@ -2984,7 +2988,7 @@ mod tests {
 
         for step in [&saving, &behind] {
             let out = run(&engine, &mut *executor, step);
-            engine.finalize_step(step, out.outcome().unwrap());
+            engine.finalize_step(step, out.output());
         }
         engine.add_request(make_request("r3", 600));
         let resumed = engine.schedule_next().unwrap();

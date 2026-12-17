@@ -584,7 +584,7 @@ mod tests {
     }
 
     /// A step's blocks, which no block drafter's pass reads.
-    static NO_BLOCKS: std::sync::LazyLock<scratchy_core_common::BoundedRows<u32>> =
+    static NO_BLOCKS: std::sync::LazyLock<scratchy_core_common::RaggedRows<u32>> =
         std::sync::LazyLock::new(|| crate::spec_decode::mtp::tests::block_rows(&[]));
 
     thread_local! {

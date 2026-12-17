@@ -333,7 +333,7 @@ pub struct MetalWorker {
     in_flight: std::collections::VecDeque<Arc<StepRead>>,
     /// The readbacks of steps committed without waiting ([`StepRead`]), made with the step's room
     /// (`initialize_cache`) and re-armed in place a step.
-    readbacks: Option<::scratchy_serving_engine::executor::Readbacks<StepRead, READBACKS>>,
+    readbacks: Option<::scratchy_serving_engine::executor::Readbacks<StepRead>>,
     /// The weights being made resident (`make_resident`, then `make_regions_resident`), joined at
     /// shutdown.
     weights_resident: Vec<std::thread::JoinHandle<()>>,
@@ -683,6 +683,8 @@ impl GdnRecords {
 /// bucket's, which the engine clamps its batched tokens to), `seqs` the most sequences, `stride`
 /// a block-table row. A write past its room is a slice-index panic ([`Bounded`]).
 struct StepScratch {
+    /// The step's flat inputs, prepared in place ([`PreparedInputs`]).
+    inputs: ::scratchy_serving_worker::input_batch::StepInputs,
     /// The full KV group's slot mapping.
     slot_mapping: StepSlotMapping,
     /// Each sliding KV group's (gemma4 SWA) slot mapping and block table.
@@ -699,7 +701,7 @@ struct StepScratch {
     /// The rows a draft model's lockstep forward over the step samples: each sequence's last.
     draft_sampled: ::scratchy_serving_engine::spec_decode::SampledRows,
     /// Each sequence's full-group block ids, as `u32` — a row each, at most a block-table row.
-    block_ids: scratchy_core_common::BoundedRows<u32>,
+    block_ids: scratchy_core_common::RaggedRows<u32>,
     /// Each sequence: verified drafts this step.
     was_spec_decode: Bounded<bool>,
     /// Each sequence's prompt length and its history's (prompt and generated).
@@ -731,6 +733,7 @@ impl StepScratch {
     fn with_room(tokens: Bound, seqs: Bound, stride: usize, sliding_groups: usize) -> Self {
         let table = Bound::new(seqs.get() * stride);
         Self {
+            inputs: Default::default(),
             slot_mapping: StepSlotMapping::with_room(tokens),
             sliding: (0..sliding_groups)
                 .map(|_| (StepSlotMapping::with_room(tokens), Bounded::new(table)))
@@ -743,7 +746,7 @@ impl StepScratch {
             draft_sampled: ::scratchy_serving_engine::spec_decode::SampledRows::with_room(
                 tokens, seqs,
             ),
-            block_ids: scratchy_core_common::BoundedRows::new(seqs, table),
+            block_ids: scratchy_core_common::RaggedRows::new(seqs, table),
             was_spec_decode: Bounded::new(seqs),
             prompt_lens: Bounded::new(seqs),
             history_lens: Bounded::new(seqs),
@@ -2553,18 +2556,26 @@ impl MetalWorker {
         let failed = |e: &dyn std::fmt::Display| {
             ExecutorError::WorkerExecution(format!("deferred forward: {e}"))
         };
-        if let Some(spec) = &step.spec {
-            let (tokens, _) = (spec.read(step.done(), step.argmax())).map_err(|e| failed(&e))?;
-            self.input_batch
-                .resolve_rows(spec.req_id, tokens, spec.rows);
-            if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
-                alloc.verified(spec.req_id, tokens.len() - 1, spec.rows - 1);
-            }
+        // A step in flight is held, so armed.
+        let Some(armed) = &step.armed else {
             return Ok(());
-        }
-        let words = step.sampled().map_err(|e| failed(&e))?;
-        for &(req_id, row) in step.rows.iter() {
-            self.input_batch.resolve(req_id, words[row]);
+        };
+        match &armed.kind {
+            ReadKind::Spec(spec) => {
+                let (tokens, _) =
+                    (spec.read(&armed.done, &armed.argmax)).map_err(|e| failed(&e))?;
+                self.input_batch
+                    .resolve_rows(spec.req_id, tokens, spec.rows);
+                if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
+                    alloc.verified(spec.req_id, tokens.len() - 1, spec.rows - 1);
+                }
+            }
+            ReadKind::Plain { lead } => {
+                let words = (armed.sampled(lead.as_deref())).map_err(|e| failed(&e))?;
+                for &(req_id, row) in step.rows.iter() {
+                    self.input_batch.resolve(req_id, words[row]);
+                }
+            }
         }
         Ok(())
     }
@@ -2909,10 +2920,11 @@ impl MetalWorker {
             done: Arc::clone(&done),
         });
         let read = self.arm_read(|read| {
-            read.done = Some(done);
-            read.argmax = Some(argmax);
-            read.spec = Some(spec);
-            // Its lead, if any, is the speculative read's (`SpecFlight::lead`).
+            read.armed = Some(ArmedRead {
+                done,
+                argmax,
+                kind: ReadKind::Spec(spec),
+            });
         })?;
         self.in_flight.push_back(Arc::clone(&read));
         out.rearm_readback([req_id], read);
@@ -2924,11 +2936,7 @@ impl MetalWorker {
         let ring = (self.readbacks.as_mut()).ok_or_else(|| {
             ExecutorError::WorkerExecution("a deferred step before the cache is built".into())
         })?;
-        ring.open(arm).ok_or_else(|| {
-            ExecutorError::WorkerExecution(format!(
-                "every one of the {READBACKS} readbacks is held: more steps hold a read than are in flight"
-            ))
-        })
+        Ok(ring.open(arm))
     }
 
     /// This step's GDN state records (`GdnSeqSlots::words`, flattened) and step codes, in batch
@@ -3098,7 +3106,7 @@ impl MetalWorker {
         Ok(Fills {
             moves,
             ahead: (self.in_flight.iter())
-                .map(|s| Arc::clone(s.done.as_ref().expect("a step in flight is armed")))
+                .filter_map(|s| s.armed.as_ref().map(|armed| Arc::clone(&armed.done)))
                 .collect(),
         })
     }
@@ -6114,9 +6122,9 @@ impl<'a> HeadEncoder<'a> {
 /// sliding group's (gemma4 SWA) at the sliding one.
 #[derive(Clone, Copy)]
 struct StepBlocks<'a> {
-    full: &'a scratchy_core_model::BlockRows,
+    full: &'a scratchy_core_common::RaggedRows<usize, scratchy_core_common::Grown>,
     full_block_size: usize,
-    sliding: &'a [scratchy_core_model::BlockRows],
+    sliding: &'a [scratchy_core_common::RaggedRows<usize, scratchy_core_common::Grown>],
     sliding_block_size: usize,
 }
 
@@ -6470,69 +6478,61 @@ struct Fill {
     behind: Option<Result<crate::snapshot_disk::Reading, String>>,
 }
 
-/// The readbacks a worker's ring holds ([`StepRead`]): one for each step in flight and each output
-/// the engine holds unresolved (`STEPS_IN_FLIGHT` of each, at most), the step being answered, and a
-/// spare.
-const READBACKS: usize = 2 * scratchy_core_common::STEPS_IN_FLIGHT.get() + 2;
-
 /// ⭐ A STEP COMMITTED WITHOUT WAITING FOR IT: the tokens its rows sampled are on the device until it
 /// is read — by the worker ([`MetalWorker::resolve_oldest`]) and by the engine resolving its output
 /// ([`StepReadback`]). One of the worker's ring ([`MetalWorker::readbacks`]), armed in place a step,
 /// its rows in room taken once, and disarmed once nothing holds it: an armed one keeps its step's
-/// buffers.
+/// buffers ([`ArmedRead`]).
 struct StepRead {
-    done: Option<Arc<InFlight>>,
-    argmax: Option<Arc<ArgmaxSlot>>,
-    /// `(request, argmax row)` of each row that samples a token.
+    /// `(request, argmax row)` of each row a plain step samples a token at ([`ReadKind::Plain`]).
     rows: Bounded<(RequestId, usize)>,
-    /// A speculative step's: its tokens are the drafts it keeps and the target's next.
-    spec: Option<SpecFlight>,
-    /// A step's behind a speculative one without a chain of its own: waited on before its tokens
-    /// are read ([`MetalWorker::lead_of`]).
-    lead: Option<Arc<InFlight>>,
+    /// The step it reads; `None` once nothing holds it.
+    armed: Option<ArmedRead>,
+}
+
+/// What a [`StepRead`] reads, while it is armed: its step's command buffer, the argmax it wrote,
+/// and how its tokens lie there.
+struct ArmedRead {
+    done: Arc<InFlight>,
+    argmax: Arc<ArgmaxSlot>,
+    kind: ReadKind,
+}
+
+/// How a read step's tokens lie in its argmax.
+enum ReadKind {
+    /// One at each of its read's rows. `lead`: the step it is behind, a speculative one, when it
+    /// has no chain of its own — waited on before its tokens are read ([`MetalWorker::lead_of`]).
+    Plain { lead: Option<Arc<InFlight>> },
+    /// A speculative step's: the drafts it keeps and the target's next ([`SpecFlight`]), its lead
+    /// its own.
+    Spec(SpecFlight),
 }
 
 impl StepRead {
     /// Disarmed, with room for a row of each of `seqs` sequences.
     fn with_room(seqs: Bound) -> Self {
         Self {
-            done: None,
-            argmax: None,
             rows: Bounded::new(seqs),
-            spec: None,
-            lead: None,
+            armed: None,
         }
     }
 
     /// Nothing held: the step it read is let go.
     fn disarm(&mut self) {
-        let Self {
-            done,
-            argmax,
-            rows,
-            spec,
-            lead,
-        } = self;
-        (*done, *argmax, *spec, *lead) = (None, None, None, None);
-        rows.clear();
+        self.armed = None;
+        self.rows.clear();
     }
+}
 
-    fn done(&self) -> &InFlight {
-        self.done.as_deref().expect("a read in use is armed")
-    }
-
-    fn argmax(&self) -> &ArgmaxSlot {
-        self.argmax.as_deref().expect("a read in use is armed")
-    }
-
-    /// Its argmax, whole, once its command buffer is done — and the lead's it is behind, whose
+impl ArmedRead {
+    /// A plain step's argmax, whole, once its command buffer is done — and its `lead`'s, whose
     /// words its first row was read from on the device.
-    fn sampled(&self) -> Result<&[u32], ForwardError> {
-        if let Some(lead) = &self.lead {
+    fn sampled(&self, lead: Option<&InFlight>) -> Result<&[u32], ForwardError> {
+        if let Some(lead) = lead {
             lead.wait()?;
         }
-        self.done().wait()?;
-        Ok(argmax_words(self.argmax()))
+        self.done.wait()?;
+        Ok(argmax_words(&self.argmax))
     }
 }
 
@@ -6542,14 +6542,19 @@ impl ::scratchy_serving_engine::executor::StepReadback for StepRead {
         rows: &mut ::scratchy_serving_engine::executor::StepTokens,
         drafts: &mut ::scratchy_serving_engine::executor::DraftRows,
     ) -> Result<(), String> {
-        match &self.spec {
-            Some(spec) => {
-                let (tokens, d) = (spec.read(self.done(), self.argmax())).map_err(|e| e.to_string())?;
+        // Disarmed only once no output holds it: an output reading it finds it armed.
+        let Some(armed) = &self.armed else {
+            return Ok(());
+        };
+        match &armed.kind {
+            ReadKind::Spec(spec) => {
+                let (tokens, d) =
+                    (spec.read(&armed.done, &armed.argmax)).map_err(|e| e.to_string())?;
                 rows.row_mut(0).extend_from_slice(tokens);
                 drafts.put(spec.req_id, d);
             }
-            None => {
-                let words = self.sampled().map_err(|e| e.to_string())?;
+            ReadKind::Plain { lead } => {
+                let words = (armed.sampled(lead.as_deref())).map_err(|e| e.to_string())?;
                 let tokens = self.rows.iter().map(|&(_, row)| words[row]);
                 ::scratchy_serving_engine::executor::push_one_per_row(rows, tokens);
             }
@@ -8237,7 +8242,7 @@ impl Worker for MetalWorker {
             // scheduled chunk (a verify row is `[last_token, draft_0..K-1]`), so
             // `num_tokens` IS `total_num_scheduled_tokens` — within the budget the
             // engine sized to the largest resident bucket.
-            let prepared = self.input_batch.prepare_inputs(scheduler_output);
+            let prepared = (self.input_batch).prepare_inputs(scheduler_output, &mut scratch.inputs);
             // A deferred step reads each token still on the device from the step
             // that samples it, the newest one in flight; a step behind a speculative one picks its
             // own by that step's outcome ([`Self::behind_selections`]).
@@ -8248,17 +8253,16 @@ impl Worker for MetalWorker {
                     let (deferral, mut inputs) = self.deferral_room.take().unwrap_or_default();
                     inputs.clear();
                     inputs.extend((prepared.pending.iter()).filter(|_| !behind).map(|input| {
-                        let step = self
-                            .in_flight
-                            .back()
-                            .expect("an in-flight token has a step");
+                        let (step, armed) = (self.in_flight.back())
+                            .and_then(|step| Some((step, step.armed.as_ref()?)))
+                            .expect("an in-flight token has an armed step");
                         let (_, row) = step
                             .rows
                             .iter()
                             .find(|(req_id, _)| *req_id == input.req_id)
                             .expect("an in-flight token is its request's row in the newest step");
                         DeviceInput::token(
-                            &step.argmax().out,
+                            &armed.argmax.out,
                             row * size_of::<u32>(),
                             input.flat_index,
                         )
@@ -8314,6 +8318,8 @@ impl Worker for MetalWorker {
             // u32 under metal — the macro-emitted forward reads this as
             // `&[u32]`. Rope kernel checks `slot_mapping[i] != u32::MAX`.
             let StepScratch {
+                // Lent to `prepared` above.
+                inputs: _,
                 slot_mapping,
                 sliding: sliding_scratch,
                 block_table: block_table_u32,
@@ -8735,7 +8741,7 @@ impl Worker for MetalWorker {
             for ids in attn.block_ids.iter() {
                 block_ids_u32.push_row(ids.iter().map(|&b| b as u32));
             }
-            let block_ids_u32: &scratchy_core_common::BoundedRows<u32> = block_ids_u32;
+            let block_ids_u32: &scratchy_core_common::RaggedRows<u32> = block_ids_u32;
             prompt_lens.clear();
             history_lens.clear();
             for &r in req_ids_in_order {
@@ -9618,9 +9624,11 @@ impl Worker for MetalWorker {
                 }
                 let lead = self.lead_of(behind, req_ids_in_order)?;
                 let read = self.arm_read(|read| {
-                    read.done = Some(Arc::new(done));
-                    read.argmax = Some(argmax);
-                    read.lead = lead;
+                    read.armed = Some(ArmedRead {
+                        done: Arc::new(done),
+                        argmax,
+                        kind: ReadKind::Plain { lead },
+                    });
                     for i in (0..num_reqs).filter(emits) {
                         read.rows.push((req_ids_in_order[i], sampled_rows.last_of(i)));
                     }
@@ -9972,8 +9980,9 @@ impl Worker for MetalWorker {
         self.is_shutdown = true;
         // A step committed without waiting for it finishes before what it reads
         // is released.
-        for step in self.in_flight.drain(..) {
-            if let Err(e) = step.done().wait() {
+        let steps = self.in_flight.drain(..);
+        for done in steps.filter_map(|step| step.armed.as_ref().map(|a| Arc::clone(&a.done))) {
+            if let Err(e) = done.wait() {
                 tracing::warn!("deferred forward failed at shutdown: {e}");
             }
         }

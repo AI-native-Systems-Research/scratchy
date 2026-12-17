@@ -628,28 +628,44 @@ pub trait StepReadback: Send + Sync {
     fn read_into(&self, rows: &mut StepTokens, drafts: &mut DraftRows) -> Result<(), String>;
 }
 
-/// ⭐ A WORKER'S READBACKS, a ring of `N` made when the worker is: as many as the steps that can hold
-/// one at once — every step in flight, and the one the engine finalizes — so one is always free.
-/// [`Self::open`] re-arms the first one no output holds any more, in place.
-pub struct Readbacks<R, const N: usize> {
-    ring: [std::sync::Arc<R>; N],
+/// ⭐ HOW MANY STEPS' READS CAN BE HELD AT ONCE, the engine's fact, stated once for every worker:
+/// a read is held by the outputs the engine has not resolved — the steps in flight
+/// ([`scratchy_core_common::STEPS_IN_FLIGHT`]), each resolved as it comes back, before the step
+/// behind it is sent — and by the worker, until it reads the step itself once the steps behind it
+/// run: as many again. Beside them, the step being answered and a spare. A ring of this depth
+/// ([`Readbacks`]) opens a step's read where the read of the step this many before it was, which
+/// nothing holds any more.
+pub const READBACK_DEPTH: usize = 2 * scratchy_core_common::STEPS_IN_FLIGHT.get() + 2;
+
+/// ⭐ A WORKER'S READBACKS, a ring of [`READBACK_DEPTH`] made when the worker is, opened in turn:
+/// each step's read is the one the step [`READBACK_DEPTH`] steps before it used, re-armed in
+/// place ([`Self::open`]).
+pub struct Readbacks<R> {
+    ring: [std::sync::Arc<R>; READBACK_DEPTH],
+    /// The steps opened so far: the next opens `ring[opened % READBACK_DEPTH]`.
+    opened: usize,
 }
 
-impl<R: StepReadback + 'static, const N: usize> Readbacks<R, N> {
+impl<R: StepReadback + 'static> Readbacks<R> {
     /// The ring, each readback made by `make`.
     pub fn new(mut make: impl FnMut() -> R) -> Self {
         Self {
             ring: std::array::from_fn(|_| std::sync::Arc::new(make())),
+            opened: 0,
         }
     }
 
-    /// A readback no output holds, re-armed by `arm` in place; `None` while every one is held — more
-    /// steps holding a read than the ring was made for.
-    pub fn open(&mut self, arm: impl FnOnce(&mut R)) -> Option<std::sync::Arc<R>> {
-        let at = (0..N).find(|&i| std::sync::Arc::get_mut(&mut self.ring[i]).is_some())?;
-        let free = &mut self.ring[at];
-        arm(std::sync::Arc::get_mut(free)?);
-        Some(free.clone())
+    /// The next readback in turn, re-armed by `arm` in place.
+    ///
+    /// # Panics
+    /// If something still holds it: a read held past the [`READBACK_DEPTH`] steps the engine's
+    /// pipeline keeps — an engine whose depth that constant does not state.
+    pub fn open(&mut self, arm: impl FnOnce(&mut R)) -> std::sync::Arc<R> {
+        let slot = &mut self.ring[self.opened % READBACK_DEPTH];
+        self.opened = self.opened.wrapping_add(1);
+        arm(std::sync::Arc::get_mut(slot)
+            .expect("a read is held no longer than READBACK_DEPTH steps"));
+        std::sync::Arc::clone(slot)
     }
 
     /// Every readback no output holds any more, disarmed in place by `disarm`: what an armed one
@@ -910,9 +926,10 @@ impl From<StepFailed> for crate::error::EngineError {
 /// ⭐ ONE STEP, IN ONE BOX THAT CIRCULATES between an engine's step loop and its executor thread:
 /// the schedule the step runs, the output it answers into, and whether it failed. The loop
 /// refills the box it got back with its next schedule ([`Self::reuse`]), the executor writes the
-/// output in place ([`Self::execute`]), and the loop finalizes from it where it lies
-/// ([`Self::outcome`]) — so a steady step moves a pointer, never its schedule or its output, and
-/// allocates neither.
+/// output in place ([`Self::execute`]), and the loop settles it ([`Self::settle`]) and finalizes
+/// from it where it lies ([`SettledStep`]) — so a steady step moves a pointer, never its schedule
+/// or its output, and allocates neither.
+#[derive(Debug)]
 pub struct StepCarrier {
     pub sched: SchedulerOutput,
     out: StepOutput,
@@ -959,22 +976,40 @@ impl StepCarrier {
         self.failed = Some(StepFailed::Resolving(message));
     }
 
-    /// The step's output, or why it has none.
-    pub fn outcome(&self) -> Result<&ModelRunnerOutput, &StepFailed> {
-        match &self.failed {
-            None => Ok(&self.out),
-            Some(failed) => Err(failed),
+    /// ⭐ THE STEP, SETTLED: a [`SettledStep`] whose output is there to finalize, or why the step
+    /// has none, beside its box for the next step to ride in.
+    pub fn settle(mut self: Box<Self>) -> Result<SettledStep, (StepFailed, Box<Self>)> {
+        match self.failed.take() {
+            None => Ok(SettledStep(self)),
+            Some(failed) => Err((failed, self)),
         }
-    }
-
-    /// The step's failure, taken: the box goes on to carry another step.
-    pub fn take_failure(&mut self) -> Option<StepFailed> {
-        self.failed.take()
     }
 
     /// The step's output, for an executor to answer a schedule held elsewhere into.
     pub fn output_mut(&mut self) -> &mut StepOutput {
         &mut self.out
+    }
+}
+
+/// ⭐ A STEP THAT DID NOT FAIL ([`StepCarrier::settle`]): its schedule and its output, read where
+/// they lie, and its box, spent once the step is finalized ([`Self::spend`]).
+#[derive(Debug)]
+pub struct SettledStep(Box<StepCarrier>);
+
+impl SettledStep {
+    /// The schedule the step ran.
+    pub fn sched(&self) -> &SchedulerOutput {
+        &self.0.sched
+    }
+
+    /// The step's output.
+    pub fn output(&self) -> &ModelRunnerOutput {
+        &self.0.out
+    }
+
+    /// The step's box, for the next step to ride in.
+    pub fn spend(self) -> Box<StepCarrier> {
+        self.0
     }
 }
 
@@ -1473,19 +1508,21 @@ mod tests {
                 Ok(())
             }
         }
-        let mut ring = Readbacks::<Fixed, 2>::new(|| Fixed(0));
+        let mut ring = Readbacks::<Fixed>::new(|| Fixed(0));
         let r1 = RequestId::mint();
         let mut held = StepCarrier::new(OutputBound::new(1, 0));
-        let read = ring.open(|f| f.0 = 7).expect("a free readback");
+        let read = ring.open(|f| f.0 = 7);
         held.out.rearm_readback([r1], read);
-        let other = ring.open(|f| f.0 = 8).expect("the second is free");
-        assert!(ring.open(|_| {}).is_none(), "both are held");
-        drop(other);
         held.resolve();
-        assert_eq!(held.outcome().unwrap().get_tokens(r1), Some(&[7][..]));
-        assert!(held.outcome().unwrap().drafts().drafted());
-        assert!(ring.open(|_| {}).is_some(), "the resolved output holds none");
-        let held = ring.open(|f| f.0 = 9).expect("one is free");
+        let settled = held.settle().expect("the read succeeds");
+        assert_eq!(settled.output().get_tokens(r1), Some(&[7][..]));
+        assert!(settled.output().drafts().drafted());
+        // Every step after it re-arms the next in turn, and the ring comes round to the first,
+        // which the resolved output no longer holds.
+        for step in 1..=READBACK_DEPTH {
+            drop(ring.open(|f| f.0 = step as u32));
+        }
+        let held = ring.open(|f| f.0 = 9);
         ring.sweep(|f| f.0 = 0);
         let (mut rows, mut drafts) = (
             StepTokens::of(&[&[]], 0),
@@ -1546,13 +1583,16 @@ mod tests {
         let mut carrier = StepCarrier::new(OutputBound::new(4, 0));
         carrier.sched = sched_output;
         carrier.execute(&mut executor);
-        let output = carrier.outcome().unwrap();
+        let settled = carrier.settle().expect("the noop executes");
+        let output = settled.output();
         assert_eq!(output.num_requests(), 1);
         assert_eq!(output.get_tokens(r1).unwrap(), &[1000]);
 
         // Second execution generates different token IDs.
+        let mut carrier = settled.spend();
         carrier.execute(&mut executor);
-        assert_eq!(carrier.outcome().unwrap().get_tokens(r1).unwrap(), &[1001]);
+        let settled = carrier.settle().expect("the noop executes");
+        assert_eq!(settled.output().get_tokens(r1).unwrap(), &[1001]);
     }
 
     #[test]
@@ -1581,7 +1621,8 @@ mod tests {
         let mut carrier = StepCarrier::new(OutputBound::new(4, 0));
         carrier.sched = sched_output;
         carrier.execute(&mut executor);
-        let output = carrier.outcome().unwrap();
+        let settled = carrier.settle().expect("the noop executes");
+        let output = settled.output();
         assert_eq!(output.num_requests(), 3);
 
         // Each request should get a unique token.
