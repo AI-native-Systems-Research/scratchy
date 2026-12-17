@@ -4,6 +4,7 @@
 //! A metered leaf compares under this tree's definition: the base's tree is measured again by
 //! these meters, so a change to a meter moves the base with it. A regression is
 //!
+//! - a score that fell: the purity score, a component's or a leaf's;
 //! - a leaf whose total rose;
 //! - a site at a key the base did not have (or had fewer of) that no emptied key accounts for: one
 //!   in the same file (an owner renamed) or one with the same owner in another file (an item
@@ -104,12 +105,15 @@ fn compared(repo: &Path, base: &str) -> Compared {
     if !unpinned {
         removed(repo, base, &mut regressions);
     }
+    let base_score = score::of(&base_measurement);
+    let head_score = score::of(&measure(repo));
+    fell(&base_score, &head_score, &mut regressions);
     Compared {
         regressions,
         changes,
         unseen,
-        base_score: score::of(&base_measurement),
-        head_score: score::of(&measure(repo)),
+        base_score,
+        head_score,
     }
 }
 
@@ -274,6 +278,35 @@ fn compare(
                 "- `{name}`: {rise} new at `{}` in {} that no emptied key at the same file or owner accounts for ({})",
                 key.owner,
                 key.file,
+                leaf.spec().site
+            ));
+        }
+    }
+}
+
+/// Every score that fell from the base to here, at any level: the purity score, a component's, a
+/// leaf's. Each is a regression: a change may not lower purity anywhere.
+fn fell(base: &score::Score, head: &score::Score, regressions: &mut Vec<String>) {
+    if head.total < base.total {
+        regressions.push(format!(
+            "- the purity score fell: {:.4} → {:.4}",
+            base.total, head.total
+        ));
+    }
+    for ((c, b), (_, h)) in base.components.iter().zip(&head.components) {
+        if let (Some(b), Some(h)) = (b, h)
+            && h < b
+        {
+            regressions.push(format!("- {} fell: {b:.4} → {h:.4}", c.name()));
+        }
+    }
+    for (leaf, b) in &base.leaves {
+        if let (Some(b), Some(h)) = (b.score(), head.leaves[leaf].score())
+            && h < b
+        {
+            regressions.push(format!(
+                "- `{}` fell: {b:.4} → {h:.4} ({})",
+                leaf.spec().stem,
                 leaf.spec().site
             ));
         }
