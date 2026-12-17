@@ -110,21 +110,10 @@ pub trait MetalWeights: ScratchyWeights {
     /// tensors for these only and sizes its budget by them. `None`: every layer holds KV.
     fn kv_cache_layers(&self) -> Option<&'static [u32]>;
 
-    /// # Safety
-    /// All tensors in `ctx` must be valid GPU memory; `device`
-    /// must be the live device. Same invariants as each
-    /// per-arch `forward`.
-    unsafe fn forward(
-        &self,
-        ctx: ForwardCtxHandle<'_>,
-        device: ForwardDeviceHandle<'_>,
-        num_tokens: u64,
-    ) -> OwnedTensor;
-
     /// Backbone-only forward (skips lm_head).
     ///
     /// # Safety
-    /// Same as [`Self::forward`] — caller guarantees `ctx`
+    /// Same as [`RingForwards::forward`] — caller guarantees `ctx`
     /// tensors and `device` outlive the returned `OwnedTensor`
     /// and that kernel launches on `device.compute_stream` have
     /// completed before the output is read on another stream.
@@ -179,14 +168,47 @@ pub trait MetalWeights: ScratchyWeights {
     /// its KV cache without monomorphizing on `W`.
     fn metal_dtype(&self) -> MetalDtype;
 
-    /// Metal forward + caller-supplied follow-on hook chained on
-    /// the forward CB's shared event. Used by the executor to
-    /// fuse argmax onto the forward CB so there's no host-side
-    /// sync between forward and sampling.
+    /// The rotary cos/sin rows a forward at `positions` (one a token) reads in place of a
+    /// position-indexed cache — an MRoPE model's, its positions then each row's own index; `None`
+    /// for a model whose rope reads positions.
+    fn metal_rope_rows(&self, positions: &[u32]) -> Option<Vec<u8>>;
+
+    /// How the loaded variant's forwards reach the device, its role's ([`SetRole::Forwards`]): its
+    /// entry points, which only a model of its role has — a model of its own's commits, or a head's
+    /// forwards onto its target's command buffer. A worker reads it once, as it loads the model
+    /// ([`Loaded::of`]).
     ///
-    /// Default impl falls back to plain `forward` and ignores the
-    /// hook, for arches that haven't been re-emitted with the
-    /// followup glue.
+    /// [`SetRole::Forwards`]: crate::interpreter::metal::SetRole::Forwards
+    fn forwards(&self) -> Forwards<'_>;
+}
+
+/// A loaded model's entry points, as its role has them ([`MetalWeights::forwards`]): a model whose
+/// forwards commit command buffers of their own, or a head whose forwards are only played onto its
+/// target's. Each is a trait object of its role's entry points alone, so a forward a model's pool
+/// holds no step input set for is none a caller can write.
+#[derive(Clone, Copy)]
+pub enum Forwards<'a> {
+    Ring(&'a (dyn RingForwards + 'static)),
+    Onto(&'a (dyn OntoForwards + 'static)),
+}
+
+/// The entry points of a model whose forwards commit command buffers of their own
+/// ([`crate::interpreter::metal::RingSets`]): its pool's commits.
+pub trait RingForwards: Sync {
+    /// # Safety
+    /// All tensors in `ctx` must be valid GPU memory; `device`
+    /// must be the live device. Same invariants as each
+    /// per-arch `forward`.
+    unsafe fn forward(
+        &self,
+        ctx: ForwardCtxHandle<'_>,
+        device: ForwardDeviceHandle<'_>,
+        num_tokens: u64,
+    ) -> OwnedTensor;
+
+    /// Metal forward + caller-supplied follow-on hook, run on the forward's encoder after its
+    /// dispatches. Used by the executor to fuse argmax onto the forward CB so there's no host-side
+    /// sync between forward and sampling.
     ///
     /// `Err` only when the forward's command buffer failed on the GPU (an
     /// out-of-memory, say): the executor fails the step and goes on. A
@@ -202,28 +224,6 @@ pub trait MetalWeights: ScratchyWeights {
         followup: Option<MetalForwardFollowup<'_>>,
     ) -> Result<TerminalSlot, GpuExecutionFailed>;
 
-    /// The rotary cos/sin rows a forward at `positions` (one a token) reads in place of a
-    /// position-indexed cache — an MRoPE model's, its positions then each row's own index; `None`
-    /// for a model whose rope reads positions.
-    fn metal_rope_rows(&self, positions: &[u32]) -> Option<Vec<u8>>;
-
-    /// Encode a forward onto `encoder` — another model's command buffer, after that model's forward,
-    /// whose outputs the context's device inputs read — rather than into a command buffer of its
-    /// own ([`crate::interpreter::metal::MetalWorkerPool::forward_onto`]). The returned [`Onto`]
-    /// holds the worker the command buffer reads and writes out of the model's pool until it drops,
-    /// which must wait until that command buffer is done; [`Onto::then`] encodes the model's next
-    /// forwards on it and [`Onto::outputs`] reads what the last left, both through its pool.
-    ///
-    /// # Safety
-    /// Same as [`Self::forward`].
-    unsafe fn metal_forward_onto<'w>(
-        &'w self,
-        ctx: &crate::OntoCtx<'_>,
-        device: ForwardDeviceHandle<'_>,
-        num_tokens: u64,
-        encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    ) -> Result<Onto<'w>, String>;
-
     /// Phase 6 spec-decode K-step chain entry point. Opens ONE MTL4
     /// command buffer on the pool's MTL4 queue and invokes `body`
     /// with a [`ChainStepHandle`] (callable K times to encode a
@@ -233,22 +233,131 @@ pub trait MetalWeights: ScratchyWeights {
     /// per-iter argmax + `chain_advance` dispatches between
     /// forwards. One commit, one host wait for the whole chain.
     ///
-    /// Default impl returns `NotImplemented` for arches that
-    /// haven't been re-emitted with the Phase 6 glue.
-    ///
     /// # Safety
     /// Same as [`Self::forward`]; additionally, `body` must not
     /// retain any references to the encoder past its return.
     unsafe fn metal_chain_with_encoder(
         &self,
-        _ctx: ForwardCtxHandle<'_>,
-        _device: ForwardDeviceHandle<'_>,
-        _num_tokens: u64,
-        _body: MetalChainBody<'_>,
-    ) -> Result<(), String> {
-        Err("metal_chain_with_encoder: not implemented for this arch".into())
+        ctx: ForwardCtxHandle<'_>,
+        device: ForwardDeviceHandle<'_>,
+        num_tokens: u64,
+        body: MetalChainBody<'_>,
+    ) -> Result<(), String>;
+}
+
+/// The entry point of a model whose forwards are only played onto another's command buffer
+/// ([`crate::interpreter::metal::OntoSets`]): an MTP head's, a block drafter's.
+pub trait OntoForwards: Sync {
+    /// Encode a forward onto `encoder` — another model's command buffer, committed through its
+    /// pool's ring slot `slot` ([`FollowupOutputs::slot`]), after that model's forward, whose
+    /// outputs the context's device inputs read — rather than into a command buffer of its own
+    /// ([`crate::interpreter::metal::MetalWorkerPool::forward_onto`]). The returned [`Onto`]
+    /// holds the worker the command buffer reads and writes out of the model's pool until it drops,
+    /// which must wait until that command buffer is done; [`Onto::then`] encodes the model's next
+    /// forwards on it and [`Onto::outputs`] reads what the last left, both through its pool.
+    ///
+    /// # Safety
+    /// Same as [`RingForwards::forward`].
+    unsafe fn metal_forward_onto<'w>(
+        &'w self,
+        ctx: &crate::OntoCtx<'_>,
+        device: ForwardDeviceHandle<'_>,
+        num_tokens: u64,
+        encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        slot: RingSlot,
+    ) -> Result<Onto<'w>, String>;
+}
+
+/// The ring slot a command buffer is committed through
+/// ([`crate::interpreter::metal::MetalWorkerPool::commit`]): what a forward played onto it stages
+/// its input writes by ([`OntoForwards::metal_forward_onto`]).
+pub type RingSlot = crate::interpreter::metal::SetIx<crate::interpreter::metal::RingSets>;
+
+/// A loaded model, held by its worker as its role's ([`MetalWeights::forwards`]), read once as it
+/// loads.
+pub enum Loaded {
+    Ring(RingModel),
+    Onto(OntoModel),
+}
+
+impl Loaded {
+    /// `model`, as its role has it.
+    pub fn of(model: Box<dyn MetalWeights>) -> Self {
+        let forwards = match model.forwards() {
+            Forwards::Ring(f) => Ok(std::ptr::NonNull::from(f)),
+            Forwards::Onto(f) => Err(std::ptr::NonNull::from(f)),
+        };
+        match forwards {
+            Ok(forwards) => Self::Ring(RingModel { model, forwards }),
+            Err(forwards) => Self::Onto(OntoModel { model, forwards }),
+        }
     }
 }
+
+/// A loaded model whose forwards commit command buffers of their own, with its entry points
+/// ([`RingForwards`]); everything else of it is its [`MetalWeights`], which it derefs to.
+pub struct RingModel {
+    model: Box<dyn MetalWeights>,
+    /// `model`'s entry points: into the box, which never moves nor is lent mutably while held.
+    forwards: std::ptr::NonNull<dyn RingForwards>,
+}
+
+/// A loaded model whose forwards are only played onto another's command buffer, with its entry
+/// point ([`OntoForwards`]); everything else of it is its [`MetalWeights`], which it derefs to.
+pub struct OntoModel {
+    model: Box<dyn MetalWeights>,
+    /// `model`'s entry point: into the box, which never moves nor is lent mutably while held.
+    forwards: std::ptr::NonNull<dyn OntoForwards>,
+}
+
+impl RingModel {
+    /// Its entry points.
+    pub fn forwards(&self) -> &dyn RingForwards {
+        // SAFETY: a borrow of `*self.model`'s, which lives (unmoved, shared) as long as `self`.
+        unsafe { self.forwards.as_ref() }
+    }
+}
+
+impl OntoModel {
+    /// Its entry point.
+    pub fn forwards(&self) -> &dyn OntoForwards {
+        // SAFETY: a borrow of `*self.model`'s, which lives (unmoved, shared) as long as `self`.
+        unsafe { self.forwards.as_ref() }
+    }
+}
+
+impl std::ops::Deref for RingModel {
+    type Target = dyn MetalWeights;
+    fn deref(&self) -> &(dyn MetalWeights + 'static) {
+        &*self.model
+    }
+}
+
+impl std::ops::Deref for OntoModel {
+    type Target = dyn MetalWeights;
+    fn deref(&self) -> &(dyn MetalWeights + 'static) {
+        &*self.model
+    }
+}
+
+impl AsRef<dyn MetalWeights> for RingModel {
+    fn as_ref(&self) -> &(dyn MetalWeights + 'static) {
+        &*self.model
+    }
+}
+
+impl AsRef<dyn MetalWeights> for OntoModel {
+    fn as_ref(&self) -> &(dyn MetalWeights + 'static) {
+        &*self.model
+    }
+}
+
+// SAFETY: each holds its box — `Send + Sync`, as `MetalWeights: ScratchyWeights` is — and a shared
+// borrow into it, of a `Sync` trait object: sending or sharing it sends or shares those.
+unsafe impl Send for RingModel {}
+unsafe impl Sync for RingModel {}
+unsafe impl Send for OntoModel {}
+unsafe impl Sync for OntoModel {}
 
 /// The row every metal-compiled arch registers its loaders under: the shared
 /// [`ArchRegistration`], over [`MetalWeights`].
@@ -378,6 +487,9 @@ pub struct FollowupOutputs<'a> {
     pub rows: u32,
     /// The logits' row width.
     pub vocab: u32,
+    /// The ring slot the forward's command buffer is committed through: what a model played onto
+    /// it stages by ([`OntoForwards::metal_forward_onto`]).
+    pub slot: RingSlot,
 }
 
 /// What the last forward an [`Onto`] encoded onto another model's command buffer leaves, in its

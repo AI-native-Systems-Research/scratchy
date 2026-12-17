@@ -166,9 +166,12 @@ pub trait Buckets: Copy + Sized + 'static {
     }
 }
 
-/// A model whose forwards play baked buckets: its bucket enum.
+/// A model whose forwards play baked buckets: its bucket enum, and how its forwards reach the
+/// device ([`super::SetRole`]) — which step input sets its pool's workers hold and which of its
+/// pool's entry points exist.
 pub trait BakedBuckets {
     type Bucket: Buckets;
+    type Sets: super::SetRole;
 }
 
 /// ⭐ THE DOOR: the bucket a request of `num_tokens` runs, of the rows `kept` — the smallest whose

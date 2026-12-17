@@ -52,7 +52,7 @@ use sha2::{Digest, Sha256};
 /// prompts and required to give identical bytes.
 #[derive(Clone, Copy, Debug)]
 enum ExecPath {
-    /// One MTL4 dispatch per tape command (`MetalWeights::forward_with_metal_followup`).
+    /// One MTL4 dispatch per tape command (`RingForwards::forward_with_metal_followup`).
     Dispatch,
 }
 
@@ -548,9 +548,12 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
         reads: scratchy_target_metal::ForwardReads::Outputs,
         backbone_rows: None,
     };
+    let scratchy_target_metal::Forwards::Ring(forwards) = l.model.forwards() else {
+        panic!("a head runs only beside its target");
+    };
     let out = match path {
         ExecPath::Dispatch => unsafe {
-            l.model.forward_with_metal_followup(
+            forwards.forward_with_metal_followup(
                 ForwardCtxHandle::new(&ctx),
                 ForwardDeviceHandle::new(&mut l.gpu),
                 n as u64,

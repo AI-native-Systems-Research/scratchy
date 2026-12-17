@@ -33,13 +33,13 @@ pub const MTL4_MAX_BUFFER_BINDS: usize = 31;
 /// dispatch — `tables.len() == dispatches.len()` and matches the
 /// inner length of the corresponding `direct_bindings` /
 /// `direct_dispatch` in the source `BucketStep::Dispatch`.
-pub struct Mtl4Step {
+pub struct Mtl4Step<K: super::SetRole> {
     /// Kernel id of this step's dispatches (one kernel per Dispatch step;
     /// coalescing requires same pipeline = same kernel). Used for
     /// the per-dispatch timing print label.
     pub kernel: super::lowered::StepKernel,
     pub pipeline: ComputePipelineState,
-    pub tables: Vec<Tables>,
+    pub tables: Vec<Tables<K>>,
     pub dispatches: Vec<(MTLSize, MTLSize)>,
     /// Parallel to `dispatches`: optional per-dispatch m-axis scaling
     /// hint. When `Some`, the runtime patches the named axis of
@@ -66,14 +66,14 @@ pub struct Mtl4Step {
 
 /// One dispatch's argument tables: one, or — a dispatch binding a step input — one a step input
 /// set ([`super::runtime::InputSets`]), each binding that set's buffer.
-pub enum Tables {
+pub enum Tables<K: super::SetRole> {
     One(Retained<ProtocolObject<dyn MTL4ArgumentTable>>),
-    PerSet(super::runtime::PerSet<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>),
+    PerSet(super::runtime::PerSet<K, Retained<ProtocolObject<dyn MTL4ArgumentTable>>>),
 }
 
-impl Tables {
+impl<K: super::SetRole> Tables<K> {
     /// The table a forward reading the step inputs of `set` binds.
-    pub fn get(&self, set: super::SetIx) -> &ProtocolObject<dyn MTL4ArgumentTable> {
+    pub fn get(&self, set: super::SetIx<K>) -> &ProtocolObject<dyn MTL4ArgumentTable> {
         match self {
             Self::One(table) => table,
             Self::PerSet(tables) => tables.get(set),
@@ -85,8 +85,8 @@ impl Tables {
 // which aren't `Send`/`Sync` by default (Apple objc objects). The pool
 // checks each worker out under a mutex (see `MetalWorkerPool::checkout`)
 // and the argument tables outlive every forward via Apple ARC.
-unsafe impl Send for Mtl4Step {}
-unsafe impl Sync for Mtl4Step {}
+unsafe impl<K: super::SetRole> Send for Mtl4Step<K> {}
+unsafe impl<K: super::SetRole> Sync for Mtl4Step<K> {}
 
 /// Per-dispatch GPU timestamp probe (`SCRATCHY_METAL_KERNEL_TIME`).
 ///
@@ -378,7 +378,10 @@ pub fn new_registered_kernel_time_heap(
 /// step is a `Gemm` (MPS) or any kernel exceeds the argument-table
 /// binding cap — such a bucket has no MTL4 plan (the pool asserts
 /// `mtl4_steps.is_some()` at forward time).
-pub fn bake_mtl4_steps(steps: &[BucketStep], device: &Device) -> Option<Vec<Mtl4Step>> {
+pub fn bake_mtl4_steps<K: super::SetRole>(
+    steps: &[BucketStep<K>],
+    device: &Device,
+) -> Option<Vec<Mtl4Step<K>>> {
     let mut out = Vec::with_capacity(steps.len());
     for step in steps {
         match step {
@@ -461,14 +464,11 @@ pub fn bake_mtl4_steps(steps: &[BucketStep], device: &Device) -> Option<Vec<Mtl4
                         }
                         Some(table)
                     };
-                    // The role of the sets the dispatch's step inputs are in: its worker's.
-                    let role = (cmd_bindings.iter()).find_map(|(b, ..)| match b {
-                        Bind::PerSet(bufs) => Some(bufs.role()),
-                        Bind::One(_) => None,
-                    });
-                    tables.push(match role {
-                        Some(role) => Tables::PerSet(super::runtime::PerSet::try_new(role, table)?),
-                        None => Tables::One(table(0)?),
+                    // A table a set where the dispatch binds a step input, of its worker's role.
+                    let per_set = (cmd_bindings.iter()).any(|(b, ..)| matches!(b, Bind::PerSet(_)));
+                    tables.push(match per_set {
+                        true => Tables::PerSet(super::runtime::PerSet::try_new(table)?),
+                        false => Tables::One(table(0)?),
                     });
                 }
                 out.push(Mtl4Step {

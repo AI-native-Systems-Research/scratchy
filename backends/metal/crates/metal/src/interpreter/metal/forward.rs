@@ -949,10 +949,6 @@ pub enum ForwardError {
         bucket_m: u32,
         reads: ForwardReads,
     },
-    /// A forward its pool's model holds no step input set for ([`super::SetRole`]): a command
-    /// buffer of its own on a pool whose forwards are only played onto another's, or a forward
-    /// played onto another's on a pool whose forwards commit their own.
-    NoSetFor { role: super::SetRole },
 }
 
 impl std::fmt::Display for ForwardError {
@@ -1010,11 +1006,6 @@ impl std::fmt::Display for ForwardError {
                 f,
                 "MetalWorkerPool::forward: a forward of {num_tokens} rows reads {reads:?}, but \
                  its bucket of {bucket_m} plays its cache writes alone"
-            ),
-            Self::NoSetFor { role } => write!(
-                f,
-                "MetalWorkerPool::forward: the model's step input sets are a {role:?} pool's, \
-                 which hold none for this forward"
             ),
         }
     }

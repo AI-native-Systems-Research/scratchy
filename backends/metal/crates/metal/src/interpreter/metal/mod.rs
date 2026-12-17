@@ -50,12 +50,12 @@ pub use forward::{
 pub use pool::{
     FoldBand, ForwardsOnto, MetalBucketSpec, MetalRungs, MetalWorkerPool, Onto,
     PROMPT_SCORING_ROWS, PickedRung, PoolBuildError, PooledWorker, RuntimeFactory, SetIx,
-    WorkerGuard, device_class, host_guest, pick_rung,
+    WorkerGuard, device_class, host_guest, onto_staging_bytes, pick_rung, ring_staging_bytes,
 };
 pub use runtime::{
     BlockTable, DraftBindings, DraftInputBuffers, DraftRuntimeBuffers, Input, InputSet,
-    InputSetLayout, InputSets, InputTables, LiveBlocks, NoSlot, OntoPlays, Padding, PerSet, Put,
-    RING_SLOTS, RuntimeBindings, SetRole, Sink, StagingBound, Zero,
+    InputSetLayout, InputSets, InputTables, LiveBlocks, NoSlot, OntoPlays, OntoSets, Padding,
+    PerSet, Put, RingSets, RuntimeBindings, SetRole, Sink, StagingBound, Zero,
 };
 pub use worker::{
     Activation, ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BindSources, BoundBuffer,

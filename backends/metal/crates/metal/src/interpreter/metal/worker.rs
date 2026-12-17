@@ -403,7 +403,7 @@ pub enum ArenaRole {
 /// Dense GEMM (f16 and bf16) is a `Dispatch` step like every other
 /// kernel — `gemm_{f16,bf16}_specialized`, or `gemv_{f16,bf16}_specialized`
 /// at one row; no MPS.
-pub enum BucketStep {
+pub enum BucketStep<K: super::SetRole> {
     Dispatch {
         /// Kernel id of every dispatch in this step. Coalescing
         /// requires same pipeline (same kernel), so one id is
@@ -412,7 +412,7 @@ pub enum BucketStep {
         /// Pipeline state for this step's kernel(s).
         pipeline: ComputePipelineState,
         /// Per-command explicit bindings: (buffer, offset, index).
-        direct_bindings: Vec<Vec<(Bind, u64, u64)>>,
+        direct_bindings: Vec<Vec<(Bind<K>, u64, u64)>>,
         /// Per-command dispatch shape: (threadgroups, threads_per_tg).
         direct_dispatch: Vec<(MTLSize, MTLSize)>,
         /// Per-sub-dispatch m-axis scaling hint, parallel to
@@ -451,12 +451,12 @@ pub struct BoundBuffer {
 }
 
 /// One bucket's baked artifacts: the execution plan and MTL4 steps.
-pub struct BucketBaking {
+pub struct BucketBaking<K: super::SetRole> {
     pub bucket_m: u32,
     /// MTL4 steps built from the bake-time `BucketStep` plan. `None` iff
     /// a kernel exceeds the 31-binding argument-table cap (such buckets
     /// have no MTL4 execution path).
-    pub mtl4_steps: Option<Vec<super::mtl4::Mtl4Step>>,
+    pub mtl4_steps: Option<Vec<super::mtl4::Mtl4Step<K>>>,
     /// Per dispatch, in dispatch order, the plays short of the whole forward that play it
     /// ([`LoweredMetalTape::live_expanded`]).
     pub live: Vec<crate::tape::lowered::PlayLive>,
@@ -586,7 +586,7 @@ impl std::error::Error for WorkerError {}
 /// One per concurrent forward. Owns its arena + per-bucket bakings;
 /// borrows the model meta + runtime bindings + pipeline cache via
 /// references threaded through `new`.
-pub struct MetalWorker<W: CanonicalParams> {
+pub struct MetalWorker<W: CanonicalParams + BakedBuckets> {
     pub arena: Vec<Buffer>,
     /// The arena slots as allocated, to share with a guest ([`Self::hosted`]).
     arena_activation: Vec<Activation>,
@@ -594,7 +594,7 @@ pub struct MetalWorker<W: CanonicalParams> {
     hosting: ByRank<Slot>,
     /// Residency pins for every buffer the baked dispatches reach by address.
     _pins: Vec<crate::residency::Pinned>,
-    pub bucket_bakings: Vec<BucketBaking>,
+    pub bucket_bakings: Vec<BucketBaking<W::Sets>>,
     /// The scratch buffers the baked dispatches bind by address, by kind (those some tape needs,
     /// see [`Self::new_with_residency`]), held for them.
     scratch: PerScratch<Option<Activation>>,
@@ -669,7 +669,7 @@ impl SparseActivation {
     }
 }
 
-impl<W: CanonicalParams> MetalWorker<W> {
+impl<W: CanonicalParams + BakedBuckets> MetalWorker<W> {
     /// What this worker shares with its guest ([`HostArena`]): the slot each guest rank takes, and
     /// its scratch. A worker hosting no guest shares no slot.
     pub fn hosted(&self) -> HostArena {
@@ -699,7 +699,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         bucket_tapes: &[PlayedTape],
         pipelines: &SpecializedPipelines,
         sources: &SourceTable,
-        runtime: &RuntimeBindings,
+        runtime: &RuntimeBindings<W::Sets>,
     ) -> Result<Self, WorkerError> {
         Self::new_with_residency(
             device,
@@ -732,7 +732,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         bucket_tapes: &[PlayedTape],
         pipelines: &SpecializedPipelines,
         sources: &SourceTable,
-        runtime: &RuntimeBindings,
+        runtime: &RuntimeBindings<W::Sets>,
         residency: Option<&crate::residency::MetalResidencySet>,
         // The most rows a decode or verify step brings (`GpuDevice::max_decode_rows`): the decode
         // split's partials are reserved for at most these.
@@ -1068,10 +1068,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
     }
 
     /// Count total dispatches across all MTL4 steps in this bucket.
-    pub fn count_dispatches(&self, bucket: &W::Bucket) -> usize
-    where
-        W: BakedBuckets,
-    {
+    pub fn count_dispatches(&self, bucket: &W::Bucket) -> usize {
         self.bucket_bakings
             .get(bucket.picked().index())
             .and_then(|b| b.mtl4_steps.as_ref())
@@ -1091,10 +1088,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
     /// it; only the CB boundary does. The pool serializes such buckets
     /// via [`run_dump_segment`]-style chunked commits. Cheap to scan
     /// (handful of steps) and the result gates a once-per-image path.
-    pub fn bucket_has_avg_pool_2d(&self, bucket: &W::Bucket) -> bool
-    where
-        W: BakedBuckets,
-    {
+    pub fn bucket_has_avg_pool_2d(&self, bucket: &W::Bucket) -> bool {
         self.bucket_bakings
             .get(bucket.picked().index())
             .and_then(|b| b.mtl4_steps.as_ref())
@@ -1122,11 +1116,8 @@ impl<W: CanonicalParams> MetalWorker<W> {
         sampled_rows: crate::tape::ids::SampledRowCount,
         reads: super::ForwardReads,
         enc: &ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        set: super::SetIx,
-    ) -> Result<(), WorkerError>
-    where
-        W: BakedBuckets,
-    {
+        set: super::SetIx<W::Sets>,
+    ) -> Result<(), WorkerError> {
         let picked = bucket.picked();
         self.run_bucket_mtl4_inner(picked, num_seqs, sampled_rows, reads, enc, set, None)
     }
@@ -1143,12 +1134,9 @@ impl<W: CanonicalParams> MetalWorker<W> {
         num_seqs: u32,
         sampled_rows: crate::tape::ids::SampledRowCount,
         enc: &ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        set: super::SetIx,
+        set: super::SetIx<W::Sets>,
         range: std::ops::Range<usize>,
-    ) -> Result<(), WorkerError>
-    where
-        W: BakedBuckets,
-    {
+    ) -> Result<(), WorkerError> {
         self.run_bucket_mtl4_inner(
             bucket.picked(),
             num_seqs,
@@ -1168,7 +1156,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         sampled_rows: crate::tape::ids::SampledRowCount,
         reads: super::ForwardReads,
         enc: &ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        set: super::SetIx,
+        set: super::SetIx<W::Sets>,
         range: Option<std::ops::Range<usize>>,
     ) -> Result<(), WorkerError> {
         let (bucket, num_tokens) = (picked.index(), picked.tokens().get());
@@ -1491,7 +1479,7 @@ fn kernel_kind(id: StepKernel) -> KernelKind {
 
 /// Bake one bucket's execution plan.
 #[allow(clippy::too_many_arguments)]
-fn bake_bucket<W: CanonicalParams>(
+fn bake_bucket<W: CanonicalParams + BakedBuckets>(
     bucket_index: usize,
     tape: &PlayedTape,
     arena: &[Buffer],
@@ -1500,9 +1488,9 @@ fn bake_bucket<W: CanonicalParams>(
     roped_k_scratch: Option<&Buffer>,
     pipelines: &SpecializedPipelines,
     sources: &SourceTable,
-    runtime: &RuntimeBindings,
+    runtime: &RuntimeBindings<W::Sets>,
     device: Arc<Device>,
-) -> Result<BucketBaking, WorkerError> {
+) -> Result<BucketBaking<W::Sets>, WorkerError> {
     // The shared arena is sized to the max colored slot count across
     // buckets; this bucket's tape may reference fewer slots (different
     // buckets pick different fusions). Only a tape demanding MORE slots
@@ -1521,7 +1509,7 @@ fn bake_bucket<W: CanonicalParams>(
     let expanded_commands = tape.commands_expanded();
     let expanded_barriers = tape.barriers_expanded();
 
-    let mut steps: Vec<BucketStep> = Vec::new();
+    let mut steps: Vec<BucketStep<W::Sets>> = Vec::new();
 
     for (cmd_idx, gated) in expanded_commands.iter().enumerate() {
         // Each command's pipeline, buffers, grid and row scaling: a GEMM's from its dims, a
@@ -1700,7 +1688,7 @@ pub trait BindSources {
 /// don't have to thread the [`crate::MetalAllocator`]'s arenas-`Mutex` lock
 /// guard through to the encoder.
 #[allow(clippy::too_many_arguments)]
-fn resolve_bindings(
+fn resolve_bindings<K: super::SetRole>(
     bucket_index: usize,
     command_index: usize,
     bindings: impl IntoIterator<Item = Binding<SourceSlot>>,
@@ -1709,9 +1697,9 @@ fn resolve_bindings(
     moe_scratch: Option<&Buffer>,
     roped_k_scratch: Option<&Buffer>,
     sources: &SourceTable,
-    runtime: &RuntimeBindings,
-) -> Result<Vec<(Bind, u64, u64)>, WorkerError> {
-    let mut out: Vec<(Bind, u64, u64)> = Vec::new();
+    runtime: &RuntimeBindings<K>,
+) -> Result<Vec<(Bind<K>, u64, u64)>, WorkerError> {
+    let mut out: Vec<(Bind<K>, u64, u64)> = Vec::new();
     for binding in bindings {
         let (buf, off, idx) = match &binding {
             Binding::Source {
@@ -1784,9 +1772,9 @@ fn resolve_bindings(
 
 /// What one of a dispatch's bindings binds: one buffer, or a step input's buffer in each input set
 /// ([`Bound`]) — a dispatch binding one of those is baked once a set.
-pub enum Bind {
+pub enum Bind<K: super::SetRole> {
     One(Buffer),
-    PerSet(super::runtime::PerSet<Buffer>),
+    PerSet(super::runtime::PerSet<K, Buffer>),
 }
 
 /// Evaluate a per-dispatch [`RuntimeGate`] against the step being encoded: `true` when the
@@ -2236,6 +2224,27 @@ mod tests {
         );
     }
 
+    /// The test worker's one bucket's arena: the worker tests bake their tapes directly, through
+    /// no door.
+    struct TestArena;
+
+    impl crate::tape::typed::Arena for TestArena {
+        type Rows = scratchy_tensors::typed::typenum::U1;
+        const BYTES: &'static [u64] = &[];
+    }
+
+    crate::baked_buckets! {
+        enum TestBucket {
+            T1 = (scratchy_tensors::typed::typenum::U1, Narrow, TestArena),
+        }
+    }
+
+    /// A model whose forwards commit their own command buffers, through one bucket.
+    impl BakedBuckets for TestWeights {
+        type Bucket = TestBucket;
+        type Sets = super::super::RingSets;
+    }
+
     // The synthetic tapes below bind two model sources: the RmsNorm (0) and the linear's
     // weight (1).
     const RMSNORM: SourceIx = SourceIx(0);
@@ -2315,12 +2324,16 @@ mod tests {
             .expect("newBufferWithLength_options returned nil")
     }
 
-    fn empty_runtime(device: &Device, num_layers: usize) -> RuntimeBindings {
+    /// A ring worker's placeholder bindings: its forwards commit their own, staging nothing onto.
+    fn empty_runtime(
+        device: &Device,
+        num_layers: usize,
+    ) -> RuntimeBindings<super::super::RingSets> {
         RuntimeBindings::placeholder(
             |bytes| alloc_buffer(device, bytes),
             num_layers,
             16,
-            super::super::runtime::SetRole::Ring,
+            super::super::StagingBound::default(),
         )
     }
 
@@ -2426,7 +2439,10 @@ mod tests {
     /// width (one dispatch per coalesced command). Panics if MTL4 was
     /// not baked (a bucket carrying an f16 MPS GEMM has `mtl4_steps ==
     /// None`); the dispatch-only smoke tests below always bake MTL4.
-    fn mtl4_step_dispatch_count(baking: &BucketBaking, step: usize) -> usize {
+    fn mtl4_step_dispatch_count(
+        baking: &BucketBaking<super::super::RingSets>,
+        step: usize,
+    ) -> usize {
         baking
             .mtl4_steps
             .as_ref()

@@ -565,7 +565,10 @@ mod imp {
             // ── RUN the compiled forward (the tape from the .py carrier) ──
             let ctx_h = scratchy_tensors::ForwardCtxHandle::new(&ctx);
             let dev_h = scratchy_tensors::ForwardDeviceHandle::new(&mut device);
-            let out = unsafe { model.forward(ctx_h, dev_h, len as u64) };
+            let scratchy_target_metal::Forwards::Ring(forwards) = model.forwards() else {
+                panic!("{}: a head runs only beside its target", case.stem);
+            };
+            let out = unsafe { forwards.forward(ctx_h, dev_h, len as u64) };
 
             // ── readback: logits bf16 [1, vocab], the one sampled row: the LAST token's ──
             let t = out.as_gpu_tensor();

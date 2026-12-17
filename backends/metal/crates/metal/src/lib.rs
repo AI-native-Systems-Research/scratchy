@@ -355,7 +355,10 @@ pub mod metal_mem;
 pub mod uncached_file;
 // A loaded model as metal runs it (`MetalWeights`), and the registry its loaders live in.
 pub mod model;
-pub use model::{MetalArchRegistration, MetalKvCodec, MetalWeights, try_load};
+pub use model::{
+    Forwards, Loaded, MetalArchRegistration, MetalKvCodec, MetalWeights, OntoForwards, OntoModel,
+    RingForwards, RingModel, try_load,
+};
 pub mod kv_int8;
 pub mod kv_int8_heads;
 pub mod mtl4_dispatch;

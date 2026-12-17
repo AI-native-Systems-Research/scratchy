@@ -64,9 +64,9 @@ pub struct DraftRuntimeBuffers {
 /// A DFlash2 drafter's bindings: its buffers every forward shares, and its cycle inputs in each
 /// step input set, in set order. One value, so a drafter's per-set inputs exist exactly when its
 /// shared buffers do.
-pub struct DraftBindings {
+pub struct DraftBindings<K: SetRole> {
     pub persistent: DraftRuntimeBuffers,
-    pub inputs: PerSet<DraftInputBuffers>,
+    pub inputs: PerSet<K, DraftInputBuffers>,
 }
 
 impl DraftRuntimeBuffers {
@@ -96,11 +96,11 @@ pub struct KvScratch {
     pub chunk_bytes: usize,
 }
 
-pub struct RuntimeBindings {
+pub struct RuntimeBindings<K: SetRole> {
     /// The buffers each forward's inputs are written into: one set a ring slot of the pool's
     /// commits, or the one its forwards played onto another's command buffer read, as the model's
-    /// role is ([`InputSets`]).
-    pub sets: InputSets,
+    /// role `K` is ([`InputSets`]).
+    pub sets: InputSets<K>,
     /// The most the forwards one [`super::Onto`] plays stage for the onto set, all of them
     /// ([`InputSetLayout::onto_staging`]): the room each of its worker's onto regions takes. None
     /// on a pool whose forwards commit their own command buffers.
@@ -145,7 +145,7 @@ pub struct RuntimeBindings {
     pub draft_capture: Buffer,
     /// A DFlash2 drafter's buffers and its cycle inputs in each set — `Some` exactly for a
     /// drafter, the only model whose tapes bind them.
-    pub draft: Option<DraftBindings>,
+    pub draft: Option<DraftBindings<K>>,
 }
 
 /// How many ring slots a pool commits its command buffers through
@@ -153,84 +153,135 @@ pub struct RuntimeBindings {
 /// run — the one in flight, the one queued, and this one.
 pub const RING_SLOTS: usize = 3;
 
-/// How a model's forwards reach the device, a fact of the model fixed at expansion
-/// ([`InputSetLayout::sets`]): which fixes how many step input sets its pool's workers hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SetRole {
-    /// Its forwards commit command buffers of their own, through its pool's ring: a set a ring
-    /// slot, the host writing each once that slot's last command buffer is done.
-    Ring,
-    /// Its forwards are only played onto another pool's command buffer (an MTP head's, a block
-    /// drafter's: [`super::Onto`]): the one set they read, which the device writes at the head of
-    /// each.
-    Onto,
-}
-
-impl SetRole {
+/// How a model's forwards reach the device, a type of the model fixed at expansion
+/// ([`super::BakedBuckets::Sets`]): which fixes how many step input sets its pool's workers hold,
+/// and which of its pool's entry points exist — a [`RingSets`] pool's commits, an [`OntoSets`]
+/// pool's forwards onto another's command buffer — so a forward reading a set its pool holds none
+/// of is none a caller can write.
+pub trait SetRole: sealed::Sealed + Sized + 'static {
+    /// One value a set of a worker of the role, in set order.
+    type Each<T>;
     /// How many step input sets a worker of the role holds.
-    pub const fn count(self) -> usize {
-        match self {
-            Self::Ring => RING_SLOTS,
-            Self::Onto => 1,
-        }
+    const COUNT: usize;
+    /// What a loaded model of the role is to its worker ([`crate::model::Forwards`]): its entry
+    /// points, which only a model of the role has.
+    type Forwards: ?Sized + 'static;
+    /// Set `i`'s made by `f(i)`, each set's.
+    fn each<T>(f: impl FnMut(usize) -> T) -> Self::Each<T>;
+    /// Set `i`'s made by `f(i)`, each set's; `None` if one is.
+    fn try_each<T>(f: impl FnMut(usize) -> Option<T>) -> Option<Self::Each<T>>;
+    /// Every set's, in set order.
+    fn slice<T>(each: &Self::Each<T>) -> &[T];
+    /// Every set's, in set order, to write.
+    fn slice_mut<T>(each: &mut Self::Each<T>) -> &mut [T];
+    /// A loaded model of the role, as its worker reaches it.
+    fn forwards(forwards: &Self::Forwards) -> crate::model::Forwards<'_>;
+}
+
+mod sealed {
+    /// Only the two roles a model's forwards reach the device by.
+    pub trait Sealed {}
+    impl Sealed for super::RingSets {}
+    impl Sealed for super::OntoSets {}
+}
+
+/// Its forwards commit command buffers of their own, through its pool's ring: a set a ring slot,
+/// the host writing each once that slot's last command buffer is done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingSets {}
+
+/// Its forwards are only played onto another pool's command buffer (an MTP head's, a block
+/// drafter's: [`super::Onto`]): the one set they read, which the device writes at the head of
+/// each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OntoSets {}
+
+impl SetRole for RingSets {
+    type Each<T> = [T; RING_SLOTS];
+    const COUNT: usize = RING_SLOTS;
+    type Forwards = dyn crate::model::RingForwards;
+
+    fn each<T>(f: impl FnMut(usize) -> T) -> [T; RING_SLOTS] {
+        std::array::from_fn(f)
+    }
+
+    fn try_each<T>(f: impl FnMut(usize) -> Option<T>) -> Option<[T; RING_SLOTS]> {
+        let each: Vec<T> = (0..RING_SLOTS).map(f).collect::<Option<_>>()?;
+        each.try_into().ok()
+    }
+
+    fn slice<T>(each: &[T; RING_SLOTS]) -> &[T] {
+        each
+    }
+
+    fn slice_mut<T>(each: &mut [T; RING_SLOTS]) -> &mut [T] {
+        each
+    }
+
+    fn forwards(forwards: &Self::Forwards) -> crate::model::Forwards<'_> {
+        crate::model::Forwards::Ring(forwards)
     }
 }
 
-/// One value a step input set of a worker, as many as its role holds ([`SetRole`]), in set order:
-/// its sets, a drafter's cycle inputs in each, a dispatch's binding and argument table in each.
-pub enum PerSet<T> {
-    Ring([T; RING_SLOTS]),
-    Onto(T),
+impl SetRole for OntoSets {
+    type Each<T> = [T; 1];
+    const COUNT: usize = 1;
+    type Forwards = dyn crate::model::OntoForwards;
+
+    fn each<T>(mut f: impl FnMut(usize) -> T) -> [T; 1] {
+        [f(0)]
+    }
+
+    fn try_each<T>(mut f: impl FnMut(usize) -> Option<T>) -> Option<[T; 1]> {
+        Some([f(0)?])
+    }
+
+    fn slice<T>(each: &[T; 1]) -> &[T] {
+        each
+    }
+
+    fn slice_mut<T>(each: &mut [T; 1]) -> &mut [T] {
+        each
+    }
+
+    fn forwards(forwards: &Self::Forwards) -> crate::model::Forwards<'_> {
+        crate::model::Forwards::Onto(forwards)
+    }
 }
 
-impl<T> PerSet<T> {
-    /// A value a set of a worker of `role`, set `i`'s made by `f(i)`.
-    pub fn new(role: SetRole, mut f: impl FnMut(usize) -> T) -> Self {
-        match role {
-            SetRole::Ring => Self::Ring(std::array::from_fn(f)),
-            SetRole::Onto => Self::Onto(f(0)),
-        }
+/// One value a step input set of a worker of role `K`, as many as it holds, in set order: its
+/// sets, a drafter's cycle inputs in each, a dispatch's binding and argument table in each — and,
+/// the ring's own, what each ring slot's command buffer stages through. Only an index its role's
+/// pool minted reads one ([`super::pool::SetIx`]).
+pub struct PerSet<K: SetRole, T>(K::Each<T>);
+
+impl<K: SetRole, T> PerSet<K, T> {
+    /// How many it holds: its role's sets.
+    pub const COUNT: usize = K::COUNT;
+
+    /// A value a set, set `i`'s made by `f(i)`.
+    pub fn new(f: impl FnMut(usize) -> T) -> Self {
+        Self(K::each(f))
     }
 
-    /// A value a set of a worker of `role`, set `i`'s made by `f(i)`; `None` if one is.
-    pub fn try_new(role: SetRole, mut f: impl FnMut(usize) -> Option<T>) -> Option<Self> {
-        Some(match role {
-            SetRole::Ring => {
-                let each: Option<Vec<T>> = (0..RING_SLOTS).map(&mut f).collect();
-                Self::Ring(each?.try_into().ok()?)
-            }
-            SetRole::Onto => Self::Onto(f(0)?),
-        })
-    }
-
-    /// The role whose sets these are.
-    pub fn role(&self) -> SetRole {
-        match self {
-            Self::Ring(_) => SetRole::Ring,
-            Self::Onto(_) => SetRole::Onto,
-        }
+    /// A value a set, set `i`'s made by `f(i)`; `None` if one is.
+    pub fn try_new(f: impl FnMut(usize) -> Option<T>) -> Option<Self> {
+        K::try_each(f).map(Self)
     }
 
     /// Every set's, in set order.
     pub fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Ring(each) => each,
-            Self::Onto(one) => std::slice::from_ref(one),
-        }
+        K::slice(&self.0)
     }
 
-    /// Set `ix`'s: an index its pool minted for its role ([`super::pool::SetIx`]).
-    pub fn get(&self, ix: super::pool::SetIx) -> &T {
+    /// Set `ix`'s: an index its role's pool minted, of a set it holds.
+    pub fn get(&self, ix: super::pool::SetIx<K>) -> &T {
         &self.as_slice()[ix.get()]
     }
 
     /// Set `ix`'s, to write.
-    pub(super) fn get_mut(&mut self, ix: super::pool::SetIx) -> &mut T {
-        let each: &mut [T] = match self {
-            Self::Ring(each) => each,
-            Self::Onto(one) => std::slice::from_mut(one),
-        };
-        &mut each[ix.get()]
+    pub(super) fn get_mut(&mut self, ix: super::pool::SetIx<K>) -> &mut T {
+        &mut K::slice_mut(&mut self.0)[ix.get()]
     }
 
     /// Every set's, in set order.
@@ -238,12 +289,10 @@ impl<T> PerSet<T> {
         self.as_slice().iter()
     }
 
-    /// Each set's `f` of its value, the same role's.
-    pub fn map<'a, U>(&'a self, mut f: impl FnMut(&'a T) -> U) -> PerSet<U> {
-        match self {
-            Self::Ring(each) => PerSet::Ring(std::array::from_fn(|i| f(&each[i]))),
-            Self::Onto(one) => PerSet::Onto(f(one)),
-        }
+    /// Each set's `f` of its value.
+    pub fn map<'a, U>(&'a self, mut f: impl FnMut(&'a T) -> U) -> PerSet<K, U> {
+        let each = self.as_slice();
+        PerSet::new(|i| f(&each[i]))
     }
 }
 
@@ -251,7 +300,7 @@ impl<T> PerSet<T> {
 /// its forwards onto another's command buffer read ([`SetRole`]). A commit's forward reads the set
 /// of the ring slot it was committed through, which the host writes once that slot's last command
 /// buffer is done; every dispatch binding a step input is baked once a set.
-pub type InputSets = PerSet<InputSet>;
+pub type InputSets<K> = PerSet<K, InputSet>;
 
 /// The buffers one forward's inputs are written into, each sized for the worker's largest
 /// bucket, its bytes past what the forward wrote holding the input's padding ([`Input`]).
@@ -336,35 +385,144 @@ pub struct DraftInputBuffers {
 /// buffer there, which its kernels never read.
 const LEAST_BUFFER: u64 = 16;
 
-/// The most bytes one command buffer stages for the device to copy at its head (the pool's
-/// `Region`s): each write's bytes in whole words at 16-aligned room, each padding one word's
-/// room, then the ops copying them ([`crate::select_rows::SelectOp`]), one flush's. Minted where
-/// the fact that stops a command buffer's writes is known — the onto set's buffers
-/// ([`InputSetLayout::onto_staging`]), a pool owner's deferred steps — and the room its region
-/// takes once.
+/// How the bytes one command buffer stages for the device to copy at its head lie in their region
+/// (the pool's `Region`, written by its `Staged`): each write's whole words, each padding's one
+/// word, each selection's table and each flush's ops ([`crate::select_rows::SelectOp`]), every one
+/// at 16-aligned room. The one statement of what a staging takes: a region takes its room by it,
+/// and [`StagingBound`]'s counts are the most it takes.
+#[derive(Debug, Default)]
+pub(super) struct Staging {
+    /// The bytes taken since the region was last taken.
+    used: usize,
+}
+
+impl Staging {
+    /// Where each staged piece starts: a multiple of it.
+    const ALIGN: usize = 16;
+    /// What a write is copied in: whole words.
+    const WORD: usize = size_of::<u32>();
+    /// One op's bytes.
+    const OP: usize = size_of::<crate::select_rows::SelectOp>();
+
+    /// Start over: no command buffer reads any of it.
+    pub(super) fn take(&mut self) {
+        self.used = 0;
+    }
+
+    /// The bytes taken since it was last taken.
+    #[cfg(test)]
+    pub(super) fn used(&self) -> usize {
+        self.used
+    }
+
+    /// `len` bytes past those taken, 16-aligned: where they start.
+    fn room(&mut self, len: usize) -> usize {
+        let at = self.used.next_multiple_of(Self::ALIGN);
+        self.used = at + len;
+        at
+    }
+
+    /// A write of `len` bytes: where its whole words start, and how many there are.
+    pub(super) fn put(&mut self, len: usize) -> (usize, usize) {
+        let words = len.div_ceil(Self::WORD);
+        (self.room(Self::WORD * words), words)
+    }
+
+    /// A padding: where its one word goes.
+    pub(super) fn pad(&mut self) -> usize {
+        self.room(Self::WORD)
+    }
+
+    /// A selection's table of `len` bytes: where it starts.
+    pub(super) fn table(&mut self, len: usize) -> usize {
+        self.room(len)
+    }
+
+    /// A flush of `count` ops: where they start, and their bytes.
+    pub(super) fn ops(&mut self, count: usize) -> (usize, usize) {
+        let len = count * Self::OP;
+        (self.room(len), len)
+    }
+}
+
+/// The most bytes one command buffer stages through a region ([`Staging`]): the sum of its pieces'
+/// most, each counted at the room [`Staging`] gives it. Minted where the fact that stops a
+/// command buffer's writes is known — the onto set's buffers ([`InputSetLayout::onto_staging`]), a
+/// pool owner's deferred steps — and the room its region takes once; its bytes leave only through
+/// [`Self::bytes`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StagingBound(pub usize);
+pub struct StagingBound(usize);
 
 impl StagingBound {
-    /// One flush's staging of `writes` (each one's bytes) and `pads` paddings, an op each.
-    pub fn of(writes: impl IntoIterator<Item = usize>, pads: usize) -> Self {
-        let (mut bytes, mut ops) = (0, pads);
-        for len in writes {
-            bytes += len.next_multiple_of(16);
-            ops += 1;
+    /// `count` writes of `bytes` in all, each its op: each's whole words and its room's alignment.
+    pub const fn writes(count: usize, bytes: usize) -> Self {
+        Self(bytes + count * (Staging::WORD - 1 + Staging::ALIGN - 1 + Staging::OP))
+    }
+
+    /// `count` paddings, each its word and its op.
+    pub const fn pads(count: usize) -> Self {
+        Self(count * (Staging::WORD + Staging::ALIGN - 1 + Staging::OP))
+    }
+
+    /// `count` selections' tables of `bytes` in all, each its op.
+    pub const fn tables(count: usize, bytes: usize) -> Self {
+        Self(bytes + count * (Staging::ALIGN - 1 + Staging::OP))
+    }
+
+    /// `count` selections copying from the device, each its op and no room of its own.
+    pub const fn selections(count: usize) -> Self {
+        Self(count * Staging::OP)
+    }
+
+    /// One flush's staging of selections: `tables` (each one's bytes) and `device` copying from
+    /// the device.
+    pub fn select(tables: impl IntoIterator<Item = usize>, device: usize) -> Self {
+        let (mut count, mut bytes) = (0, 0);
+        for len in tables {
+            count += 1;
+            bytes += len;
         }
-        let op = size_of::<crate::select_rows::SelectOp>();
-        Self(bytes + 16 * pads + (ops * op).next_multiple_of(16))
+        Self::tables(count, bytes)
+            .then(Self::selections(device))
+            .then(Self::flushes(1))
+    }
+
+    /// `count` flushes: each its ops' room's alignment (their bytes are their writes', pads' and
+    /// tables').
+    pub const fn flushes(count: usize) -> Self {
+        Self(count * (Staging::ALIGN - 1))
+    }
+
+    /// One flush's staging of `writes` (each one's bytes), each its op, and `pads` paddings.
+    pub fn of(writes: impl IntoIterator<Item = usize>, pads: usize) -> Self {
+        let (mut count, mut bytes) = (0, 0);
+        for len in writes {
+            count += 1;
+            bytes += len;
+        }
+        Self::writes(count, bytes)
+            .then(Self::pads(pads))
+            .then(Self::flushes(1))
+    }
+
+    /// The staging of one after another's, on one command buffer.
+    pub const fn then(self, next: Self) -> Self {
+        Self(self.0 + next.0)
+    }
+
+    /// `n` of its stagings, on one command buffer.
+    pub const fn times(self, n: usize) -> Self {
+        Self(self.0 * n)
+    }
+
+    /// Its bytes: the room its region takes.
+    pub const fn bytes(self) -> usize {
+        self.0
     }
 
     /// The most ops it stages: each takes room of the bound.
     pub const fn ops(self) -> usize {
-        self.0 / size_of::<crate::select_rows::SelectOp>()
-    }
-
-    /// The staging of one flush after another's, on one command buffer.
-    pub const fn then(self, next: Self) -> Self {
-        Self(self.0 + next.0)
+        self.0 / Staging::OP
     }
 }
 
@@ -374,8 +532,9 @@ impl StagingBound {
 /// input set allocates ([`Self::set`]) and what the memory budget prices ([`Self::sets_bytes`]).
 #[derive(Clone, Copy, Debug)]
 pub struct InputSetLayout {
-    /// How the model's forwards reach the device: how many sets its workers hold.
-    pub sets: SetRole,
+    /// How many step input sets its workers hold: its role's ([`SetRole::COUNT`] of
+    /// [`super::BakedBuckets::Sets`]).
+    pub sets: usize,
     /// The compiled ladder's largest bucket's rows, which a DFlash2 drafter's lanes follow.
     pub max_m: u64,
     /// `[vision_head_dim/2]` f32 a row — a vision tower's 2D-RoPE angles.
@@ -645,7 +804,7 @@ impl InputSetLayout {
             }
             false => 0,
         };
-        self.sets.count() as u64 * (bytes.singles().iter().sum::<u64>() + groups + draft)
+        self.sets as u64 * (bytes.singles().iter().sum::<u64>() + groups + draft)
     }
 
     /// The most the forwards one [`super::Onto`] plays stage for its set over `tables`, all of
@@ -669,18 +828,22 @@ impl InputSetLayout {
         }
         let groups = tables.groups as u64;
         let draft = u64::from(drafter);
-        // Every write's 16-aligned room and its op, every pad's word and its op: each input of
-        // the set, its slot mappings, its block tables' rows, a drafter's two, once each.
-        let op = size_of::<crate::select_rows::SelectOp>() as u64;
+        let n = |n: u64| usize::try_from(n).expect("an onto region's bytes fit usize");
+        // Each play writes and pads each input of the set once — its slot mappings and its block
+        // tables' rows each theirs, a drafter's two — its counts' words and `cu_seqlens_q`'s
+        // leading zero among the writes, and flushes once.
         let singles = self.bytes_of(tables).singles().len() as u64;
-        let inputs = singles + groups + groups * tables.rows + 2 * draft;
-        // Its counts' words and `cu_seqlens_q`'s leading zero, and the flush's room.
-        let play = inputs * 2 * (16 + op) + 3 * 4 + 16;
+        let inputs = n(singles + groups + groups * tables.rows + 2 * draft);
+        let play = (StagingBound::writes(inputs, 3 * 4))
+            .then(StagingBound::pads(inputs))
+            .then(StagingBound::flushes(1));
+        // The bytes the plays' writes hold in all, a row's and a sequence's: their room and ops are
+        // the plays'.
         let row = 4 * (3 + groups) + self.mrope_cos_sin + 4.max(self.mm_dst_rows);
         let lane = crate::dflash2::LANE_PARAM_WORDS as u64 * 4;
         let seq = 4 * 2 + groups * tables.stride * 4 + draft * (4 + lane);
-        let bytes = plays * play + rows * row + seqs * seq;
-        StagingBound(usize::try_from(bytes).expect("an onto region's bytes fit usize"))
+        play.times(n(plays))
+            .then(StagingBound::writes(0, n(rows * row + seqs * seq)))
     }
 }
 
@@ -1040,14 +1203,14 @@ pub(super) enum DeviceWrite {
 
 /// What a dispatch binding a runtime buffer binds: one buffer, or one a step input set
 /// ([`RuntimeBindings::bound`]).
-pub enum Bound<'a> {
+pub enum Bound<'a, K: SetRole> {
     /// A buffer every forward shares: a cache, a state pool, a drafter's rings.
     Persistent(&'a Buffer),
     /// A step input: the buffer of each set, in set order.
-    PerSet(PerSet<&'a Buffer>),
+    PerSet(PerSet<K, &'a Buffer>),
 }
 
-impl RuntimeBindings {
+impl<K: SetRole> RuntimeBindings<K> {
     /// A layer's KV-cache group index. Falls back to group 0 when
     /// `layer_to_group` is empty (placeholder/empty runtimes that never
     /// dispatch a paged-cache kernel) or shorter than `layer` — uniform
@@ -1062,7 +1225,7 @@ impl RuntimeBindings {
 
     /// The drafter bindings a `Draft*` binding, or a drafter's device input, resolves to: only a
     /// drafter's tape binds them, and its factory always provisions them.
-    pub(super) fn drafter(&self) -> &DraftBindings {
+    pub(super) fn drafter(&self) -> &DraftBindings<K> {
         (self.draft.as_ref())
             .expect("a drafter's binding in the tape of a model that is no drafter")
     }
@@ -1077,7 +1240,7 @@ impl RuntimeBindings {
     }
 
     /// The buffer each set holds of a step input, `input` picking it from a set.
-    fn per_set(&self, input: impl Fn(&InputSet) -> &Input) -> Bound<'_> {
+    fn per_set(&self, input: impl Fn(&InputSet) -> &Input) -> Bound<'_, K> {
         Bound::PerSet(self.sets.map(|set| input(set).buffer()))
     }
 
@@ -1085,7 +1248,7 @@ impl RuntimeBindings {
     /// every forward shares, or a step input's buffer in each set. The one place a kind is a step
     /// input or not. Panics if a `KvCache*` layer index exceeds the held `Vec` length — that's a
     /// model-meta bug, not a data-driven failure mode.
-    pub fn bound(&self, kind: RuntimeBindingKind) -> Bound<'_> {
+    pub fn bound(&self, kind: RuntimeBindingKind) -> Bound<'_, K> {
         use Bound::Persistent;
         // A drafter's cycle input, `input` picking it from a set's.
         let draft_input = |input: fn(&DraftInputBuffers) -> &Input| {
@@ -1176,16 +1339,17 @@ impl RuntimeBindings {
 }
 
 #[cfg(test)]
-impl RuntimeBindings {
-    /// A `role` worker's bindings of `num_layers` placeholder KV layers and no state, each step
-    /// input `bytes` long (its counts 4), every buffer made by `alloc`.
+impl<K: SetRole> RuntimeBindings<K> {
+    /// A worker's bindings of `num_layers` placeholder KV layers and no state, each step input
+    /// `bytes` long (its counts 4), every buffer made by `alloc`; its forwards played onto
+    /// another's command buffer stage at most `onto`.
     pub(super) fn placeholder(
         mut alloc: impl FnMut(u64) -> Buffer,
         num_layers: usize,
         bytes: u64,
-        role: SetRole,
+        onto: StagingBound,
     ) -> Self {
-        let sets = InputSets::new(role, |_| {
+        let sets = InputSets::new(|_| {
             let slot_mappings = vec![Input::new(alloc(bytes))];
             let block_tables = vec![BlockTable::new(alloc(bytes), bytes as usize / 4)];
             let mut input = |n: u64| Input::new(alloc(n));
@@ -1218,7 +1382,7 @@ impl RuntimeBindings {
         });
         Self {
             sets,
-            onto_staging: StagingBound(1 << 20),
+            onto_staging: onto,
             layer_to_group: Vec::new(),
             kv_cache_k: (0..num_layers).map(|_| alloc(16)).collect(),
             kv_cache_v: (0..num_layers).map(|_| alloc(16)).collect(),
@@ -1230,6 +1394,62 @@ impl RuntimeBindings {
             gdn_lanes_ssm: Vec::new(),
             draft_capture: alloc(16),
             draft: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Staging, StagingBound};
+
+    /// Whatever order a command buffer stages its pieces in, the room its region takes
+    /// ([`Staging`]) is no more than its bound counts them at ([`StagingBound`]).
+    #[test]
+    fn a_staging_takes_no_more_than_its_bound() {
+        // A small deterministic generator: every piece kind, every length residue.
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % n) as usize
+        };
+        for _ in 0..2000 {
+            let mut staging = Staging::default();
+            let mut bound = StagingBound::default();
+            let mut ops = 0;
+            for _ in 0..next(24) {
+                match next(5) {
+                    0 => {
+                        let len = next(200);
+                        staging.put(len);
+                        (ops, bound) = (ops + 1, bound.then(StagingBound::writes(1, len)));
+                    }
+                    1 => {
+                        staging.pad();
+                        (ops, bound) = (ops + 1, bound.then(StagingBound::pads(1)));
+                    }
+                    2 => {
+                        let len = 4 * next(50);
+                        staging.table(len);
+                        (ops, bound) = (ops + 1, bound.then(StagingBound::tables(1, len)));
+                    }
+                    // A selection copying from the device: its op alone.
+                    3 => (ops, bound) = (ops + 1, bound.then(StagingBound::selections(1))),
+                    _ => {
+                        staging.ops(std::mem::take(&mut ops));
+                        bound = bound.then(StagingBound::flushes(1));
+                    }
+                }
+            }
+            staging.ops(ops);
+            bound = bound.then(StagingBound::flushes(1));
+            assert!(
+                staging.used() <= bound.bytes(),
+                "staged {} bytes past a bound of {}",
+                staging.used(),
+                bound.bytes()
+            );
         }
     }
 }
