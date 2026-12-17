@@ -4,7 +4,8 @@
 //! A metered leaf compares under this tree's definition: the base's tree is measured again by
 //! these meters, so a change to a meter moves the base with it. A regression is
 //!
-//! - a score that fell: the purity score, a component's or a leaf's;
+//! - a score that fell: the purity score, a component's or a leaf's. A file the change deleted
+//!   counts as clean for this: deleting code breaks no rule;
 //! - a leaf whose total rose;
 //! - a site at a key the base did not have (or had fewer of) that no emptied key accounts for: one
 //!   in the same file (an owner renamed) or one with the same owner in another file (an item
@@ -34,7 +35,7 @@ use std::process::ExitCode;
 
 use crate::debt::{self, Pins};
 use crate::leaves::{Clause, Leaf, Meter, SKILL, clause_tags};
-use crate::{FILE_OWNER, Key, git, measure, not_sites, score};
+use crate::{FILE_OWNER, Key, Measurement, git, measure, not_sites, score};
 
 /// The base measured with this tree's meters, against this tree's pins.
 struct Compared {
@@ -105,9 +106,14 @@ fn compared(repo: &Path, base: &str) -> Compared {
     if !unpinned {
         removed(repo, base, &mut regressions);
     }
+    let head_measurement = measure(repo);
     let base_score = score::of(&base_measurement);
-    let head_score = score::of(&measure(repo));
-    fell(&base_score, &head_score, &mut regressions);
+    let head_score = score::of(&head_measurement);
+    fell(
+        &base_score,
+        &score::of(&with_deleted(&base_measurement, &head_measurement)),
+        &mut regressions,
+    );
     Compared {
         regressions,
         changes,
@@ -284,8 +290,28 @@ fn compare(
     }
 }
 
+/// The head's measurement, with every file the change deleted read as it was at the base and
+/// holding no site: deleting code breaks no rule, so a fall that only the deletion explains (a
+/// clean file gone from a share) is no regression, while any other fall still is.
+fn with_deleted(base: &Measurement, head: &Measurement) -> Measurement {
+    let here: BTreeSet<&String> = head.read.values().flat_map(BTreeMap::keys).collect();
+    let mut read = head.read.clone();
+    for (reader, files) in &base.read {
+        for (file, place) in files.iter().filter(|(f, _)| !here.contains(f)) {
+            read.entry(*reader)
+                .or_default()
+                .insert(file.clone(), *place);
+        }
+    }
+    Measurement {
+        sites: head.sites.clone(),
+        read,
+    }
+}
+
 /// Every score that fell from the base to here, at any level: the purity score, a component's, a
-/// leaf's. Each is a regression: a change may not lower purity anywhere.
+/// leaf's, with the files the change deleted read as clean ([`with_deleted`]). Each is a
+/// regression: a change may not lower purity anywhere.
 fn fell(base: &score::Score, head: &score::Score, regressions: &mut Vec<String>) {
     if head.total < base.total {
         regressions.push(format!(
