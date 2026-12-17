@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use scratchy_core_common::{RequestId, SamplingParams};
+use scratchy_target_metal::interpreter::metal::Onto;
 use scratchy_target_metal::interpreter::metal::{GuestArena, TerminalReads};
-use scratchy_target_metal::model::OntoForward;
 // Read only by the metal embeddings path below (it walks a
 // StorageModeShared arena slot via `buf.contents()`), so the import follows
 // that gate rather than being carried on every backend.
@@ -4378,7 +4378,7 @@ impl MetalWorker {
         }
         self.sampler_logits = logits_capture.borrow_mut().take();
         // What the passes left, once the command buffer is done; then the head's worker goes back
-        // (its `OntoForward` drops).
+        // (its `Onto` drops).
         if let Some(h) = head.into_inner() {
             h.outcome_into(outcome);
         }
@@ -4828,7 +4828,7 @@ struct TargetLeft<'t> {
 }
 
 /// Where the last forward a model encoded onto another's command buffer leaves its outputs
-/// ([`OntoForward::read`]): its final hidden states' and logits' device addresses, and the logits'
+/// ([`Onto::outputs`]): its final hidden states' and logits' device addresses, and the logits'
 /// row width.
 #[derive(Clone, Copy)]
 struct OntoLeft {
@@ -4839,9 +4839,9 @@ struct OntoLeft {
 
 impl OntoLeft {
     /// What `onto`'s last forward left.
-    fn of(onto: &OntoForward<'_>) -> Self {
+    fn of(onto: &Onto<'_>) -> Self {
         use ::objc2_metal::MTLBuffer as _;
-        let o = onto.read();
+        let o = onto.outputs();
         Self {
             hidden: o.hidden.gpuAddress(),
             logits: o.logits.gpuAddress(),
@@ -4877,7 +4877,7 @@ struct HeadPassesEncoder<'a> {
     /// The passes' forwards on their worker, from the first's: its pool holds the worker until this
     /// drops — once the command buffer is done, or, deferred, while at most one other it was
     /// played onto still runs — on every path out of the step, an error's too.
-    onto: Option<OntoForward<'a>>,
+    onto: Option<Onto<'a>>,
 }
 
 impl<'a> HeadPassesEncoder<'a> {
@@ -4940,13 +4940,8 @@ impl<'a> HeadPassesEncoder<'a> {
                 let rows = pass_rows(&creq, self.sampled)?;
                 let ctx = head_ctx(self.kv_cache, &creq, &inputs, Reads::Outputs, rows);
                 // SAFETY: as pass 1's.
-                unsafe {
-                    onto.then(
-                        scratchy_target_metal::ForwardCtxHandle::new(&ctx),
-                        n as u64,
-                        enc,
-                    )
-                }?;
+                unsafe { onto.then(&ctx, n as u64, enc) }
+                    .map_err(|e| format!("Onto::then: {e}"))?;
             }
             let left = OntoLeft::of(onto);
             // The pass's argmax: pass 1's over its window of rows, a later one's over its rows.
@@ -5065,13 +5060,11 @@ impl<'a> HeadPassesEncoder<'a> {
         req.sliding_slot_mappings = &slot_refs;
         let rows = pass_rows(&req, self.sampled)?;
         let ctx = head_ctx(self.kv_cache, &req, &device_inputs, reads, rows);
-        let (ctx, n) = (
-            scratchy_target_metal::ForwardCtxHandle::new(&ctx),
-            req.num_tokens,
-        );
+        let n = req.num_tokens;
         if let Some(onto) = self.onto.as_mut() {
             // SAFETY: as the first's.
-            return unsafe { onto.then(ctx, n as u64, enc) };
+            return unsafe { onto.then(&ctx, n as u64, enc) }
+                .map_err(|e| format!("Onto::then: {e}"));
         }
         // The head's pool is built at its first forward, in the arena of the target's pool, whose
         // forward this rides.
@@ -5079,9 +5072,8 @@ impl<'a> HeadPassesEncoder<'a> {
         // SAFETY: every view points at the passes' vectors, alive for the call; the forward is
         // encoded onto `enc`, which the target's command buffer outlives.
         self.onto = Some(unsafe {
-            OntoForward::begin(
-                self.model,
-                ctx,
+            self.model.metal_forward_onto(
+                scratchy_target_metal::ForwardCtxHandle::new(&ctx),
                 scratchy_target_metal::ForwardDeviceHandle::new(device),
                 n as u64,
                 enc,
@@ -5341,7 +5333,7 @@ struct BlockPassesEncoder<'a> {
     /// arena of the target's pool, which its forward hands the passes.
     device: &'a mut HeadDevice,
     /// The drafter's forwards on their worker, from the step's first ([`HeadPassesEncoder::onto`]).
-    onto: Option<OntoForward<'a>>,
+    onto: Option<Onto<'a>>,
 }
 
 impl<'a> BlockPassesEncoder<'a> {
@@ -5590,25 +5582,24 @@ impl<'a> BlockPassesEncoder<'a> {
     /// Same as [`scratchy_target_metal::MetalWeights::metal_forward_onto`].
     unsafe fn play(
         (model, device): (&'a dyn scratchy_target_metal::MetalWeights, &mut HeadDevice),
-        onto: &mut Option<OntoForward<'a>>,
+        onto: &mut Option<Onto<'a>>,
         ctx: &scratchy_target_metal::ForwardCtx<'_>,
         num_tokens: u64,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
         hosted: &Arc<scratchy_target_metal::interpreter::metal::HostArena>,
     ) -> Result<(), String> {
-        let handle = scratchy_target_metal::ForwardCtxHandle::new(ctx);
         if let Some(onto) = onto {
             // SAFETY: the caller's.
-            return unsafe { onto.then(handle, num_tokens, enc) };
+            return unsafe { onto.then(ctx, num_tokens, enc) }
+                .map_err(|e| format!("Onto::then: {e}"));
         }
         // The drafter's pool is built at its first forward, in the arena of the target's pool,
         // whose forward this rides.
         let device = device.in_arena(hosted);
         // SAFETY: the caller's.
         *onto = Some(unsafe {
-            OntoForward::begin(
-                model,
-                handle,
+            model.metal_forward_onto(
+                scratchy_target_metal::ForwardCtxHandle::new(ctx),
                 scratchy_target_metal::ForwardDeviceHandle::new(device),
                 num_tokens,
                 enc,
@@ -5749,7 +5740,7 @@ impl<'a> HeadEncoder<'a> {
             Self::Mtp(h) => h.drafts_into(&mut out.drafts),
             Self::Block(b) => {
                 if let Some(onto) = &b.onto {
-                    b.selection_into(onto.read(), out);
+                    b.selection_into(onto.outputs(), out);
                 }
                 b.verified_into(&mut out.verified);
             }

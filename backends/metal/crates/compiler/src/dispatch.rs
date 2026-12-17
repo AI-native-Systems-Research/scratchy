@@ -133,30 +133,6 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         })
         .collect();
 
-    let onto_then_arms: Vec<proc_macro2::TokenStream> = arms
-        .iter()
-        .map(|a| {
-            let variant_ident = a.variant_ident.clone();
-            let model_ident = &a.model_ident;
-            quote! {
-                Weights::#variant_ident(_) => unsafe {
-                    #model_ident::onto_then(onto, ctx, num_tokens, encoder)
-                },
-            }
-        })
-        .collect();
-
-    let onto_read_arms: Vec<proc_macro2::TokenStream> = arms
-        .iter()
-        .map(|a| {
-            let variant_ident = a.variant_ident.clone();
-            let model_ident = &a.model_ident;
-            quote! {
-                Weights::#variant_ident(_) => #model_ident::onto_read(onto),
-            }
-        })
-        .collect();
-
     // Per-variant `CanonicalParams::ACT_DTYPE` reads.
     let metal_dtype_arms: Vec<proc_macro2::TokenStream> = arms
         .iter()
@@ -463,30 +439,6 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
                 let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
                 unsafe { forward_onto(self, ctx, device, num_tokens, encoder) }
-            }
-
-            unsafe fn metal_onto_then(
-                &self,
-                onto: &mut ::scratchy_target_metal::interpreter::metal::Onto<'_>,
-                ctx: crate::__gpu::ForwardCtxHandle<'_>,
-                num_tokens: u64,
-                encoder: &::scratchy_target_metal::model::ProtocolObject<
-                    dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
-                >,
-            ) -> ::core::result::Result<(), ::std::string::String> {
-                let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
-                match self {
-                    #(#onto_then_arms)*
-                }
-            }
-
-            fn metal_onto_read<'o>(
-                &self,
-                onto: &'o ::scratchy_target_metal::interpreter::metal::Onto<'_>,
-            ) -> ::scratchy_target_metal::model::OntoOutputs<'o> {
-                match self {
-                    #(#onto_read_arms)*
-                }
             }
 
             unsafe fn metal_chain_with_encoder(

@@ -40,6 +40,8 @@ use super::worker::{
     MetalWorker, Slot, SourceTable, SparsePlan, TerminalReads, WorkerError,
 };
 use crate::MetalAllocator;
+use crate::forward_ctx::ForwardCtx;
+use crate::model::{DraftSelection, OntoOutputs};
 use crate::tape::constants::TapeVariant;
 use crate::tape::ids::{DecodeRows, MaxBlocksPerSeq};
 use crate::tape::lowered::PerScratch;
@@ -1662,18 +1664,40 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         Ok(with_output(&guard.worker, &bucket))
     }
 
-    /// Encode one forward onto `enc` — another pool's command buffer, after what is already on it:
-    /// typically that pool's forward, whose outputs [`ForwardInputs::device_inputs`] read — with its
-    /// input writes at its head; [`Onto::then`] encodes more on the same worker. The worker stays
-    /// out of the pool until the returned [`Onto`] drops, which must wait until that command buffer
-    /// is done: the command buffer reads and writes the worker's buffers.
-    pub fn forward_onto(
+    /// Encode the forward of `ctx` onto `enc` — another pool's command buffer, after what is already
+    /// on it: typically that pool's forward, whose outputs the context's device inputs read — with
+    /// its input writes at its head, built by `W` ([`ForwardsOnto`]); [`Onto::then`] encodes more on
+    /// the same worker. The worker stays out of the pool until the returned [`Onto`] drops, which
+    /// must wait until that command buffer is done: the command buffer reads and writes the
+    /// worker's buffers.
+    ///
+    /// # Safety
+    /// `ctx`'s views point at live memory of the shapes it names, as for the model's forward.
+    pub unsafe fn forward_onto(
+        &self,
+        ctx: &ForwardCtx<'_>,
+        num_tokens: u64,
+        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    ) -> Result<Onto<'_>, ForwardError>
+    where
+        W: BakedBuckets + ForwardsOnto,
+    {
+        // SAFETY: the caller's.
+        unsafe {
+            W::with_forward_inputs(self.stride(), ctx, num_tokens, |inputs| {
+                self.begin_onto(inputs, enc)
+            })
+        }
+    }
+
+    /// [`Self::forward_onto`] of the inputs `W` built.
+    fn begin_onto(
         &self,
         inputs: &ForwardInputs<'_>,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<Onto<'_>, ForwardError>
     where
-        W: BakedBuckets,
+        W: BakedBuckets + ForwardsOnto,
     {
         let bucket = self.bucket_for(inputs)?;
         self.attach_residency();
@@ -1684,7 +1708,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let mut onto = Onto {
             pool: self,
             worker: std::ptr::NonNull::from(Box::leak(pooled)).cast(),
-            stride: self.stride(),
             slot,
             row: bucket.row(),
             staged: 0,
@@ -1954,6 +1977,25 @@ fn bytemuck_words(words: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) }
 }
 
+/// What a model's forwards encoded onto another pool's command buffer read of the model itself:
+/// its pool reaches them through its worker type, so an [`Onto`] — which erases that type — reads
+/// them from the pool its worker came from, never from a model its caller names.
+pub trait ForwardsOnto {
+    /// The width of the logits rows a forward leaves (its lm_head's; an encoder's hidden width).
+    const VOCAB: u32;
+
+    /// Run `run` over the forward inputs of `ctx`, its token inputs cut at `stride`.
+    ///
+    /// # Safety
+    /// `ctx`'s views point at live memory of the shapes it names, as for the model's forward.
+    unsafe fn with_forward_inputs<R>(
+        stride: TokenStride,
+        ctx: &ForwardCtx<'_>,
+        num_tokens: u64,
+        run: impl FnOnce(&ForwardInputs<'_>) -> R,
+    ) -> R;
+}
+
 /// The worker [`MetalWorkerPool::forward_onto`] took to encode forwards onto another pool's
 /// command buffer ([`Self::then`]), out of its pool until this drops — which may be once they are
 /// encoded, before that command buffer is done, only while at most one other command buffer the
@@ -1963,14 +2005,14 @@ fn bytemuck_words(words: &[u32]) -> &[u8] {
 /// Only [`MetalWorkerPool::forward_onto`] makes one, so every `Onto` holds a worker its pool
 /// took and gives back exactly once: a forward after it before it was begun, a second hand-back
 /// and a forgotten one are none a caller can write. The pool's worker type is erased behind its
-/// pool ([`OntoPool`]) — no box: the worker stays at the address its pool spawned it at.
+/// pool ([`OntoPool`]) — no box: the worker stays at the address its pool spawned it at — and
+/// everything of that type a forward reads (its inputs, its logits' width) is the pool's, so an
+/// `Onto` needs no model beside it, and none can be the wrong one.
 pub struct Onto<'p> {
     /// The pool the worker came from, which alone reads it back as its own type.
     pool: &'p dyn OntoPool,
     /// The worker, a `PooledWorker<W>` of `pool`'s `W`, out of its pool.
     worker: std::ptr::NonNull<()>,
-    /// The pool's block-table stride, which cuts the token inputs of the forwards it encodes.
-    stride: TokenStride,
     /// The worker's staging slot its forwards' input writes take.
     slot: usize,
     /// The bucket row the last forward ran.
@@ -1980,31 +2022,43 @@ pub struct Onto<'p> {
 }
 
 impl Onto<'_> {
-    /// Encode another forward on the same worker onto `enc`, after what is on it — the forwards
-    /// before it among that — with its input writes at its head.
-    pub fn then(
+    /// Encode the forward of `ctx` on the same worker onto `enc`, after what is on it — the
+    /// forwards before it among that — with its input writes at its head, built by its pool's model
+    /// ([`ForwardsOnto`]).
+    ///
+    /// # Safety
+    /// As [`MetalWorkerPool::forward_onto`].
+    pub unsafe fn then(
         &mut self,
-        inputs: &ForwardInputs<'_>,
+        ctx: &ForwardCtx<'_>,
+        num_tokens: u64,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<(), ForwardError> {
         let pool = self.pool;
-        // SAFETY: `self.worker` is the one `pool` took ([`MetalWorkerPool::forward_onto`]).
-        unsafe { pool.then(self, inputs, enc) }
+        // SAFETY: `self.worker` is the one `pool` took ([`MetalWorkerPool::forward_onto`]); `ctx`
+        // the caller's.
+        unsafe { pool.then(self, ctx, num_tokens, enc) }
     }
 
-    /// The stride the worker's pool cuts its forwards' token inputs at
-    /// ([`MetalWorkerPool::stride`]).
-    pub fn stride(&self) -> TokenStride {
-        self.stride
-    }
-
-    /// Where the last forward's outputs are once the command buffer is done: the worker's arena,
-    /// the bucket row it ran, and the worker's runtime bindings (a DFlash2 drafter's runtime
-    /// outputs).
-    pub fn outputs(&self) -> (&[Buffer], &'static MetalBucketSpec, &RuntimeBindings) {
+    /// What the last forward left, in the worker's buffers once the command buffer is done: its
+    /// final hidden states and logits (the bucket row's backbone and terminal slots), the logits'
+    /// width, and a DFlash2 drafter's selection.
+    pub fn outputs(&self) -> OntoOutputs<'_> {
+        use crate::dflash2::DraftOutput as O;
         // SAFETY: `self.worker` is the one `self.pool` took, held while `self` is.
         let (arena, runtime) = unsafe { self.pool.parts(self.worker) };
-        (arena, self.row, runtime)
+        OntoOutputs {
+            hidden: &arena[self.row.backbone_slot as usize],
+            logits: &arena[self.row.terminal_slot as usize],
+            vocab: self.pool.vocab(),
+            draft_selection: runtime.draft.as_ref().map(|d| DraftSelection {
+                tokens: d.output(O::Tokens),
+                candidates: d.output(O::Candidates),
+                q_probs: d.output(O::QProbs),
+                confidence: d.output(O::Confidence),
+                verify_rows: d.output(O::VerifyRows),
+            }),
+        }
     }
 }
 
@@ -2016,48 +2070,62 @@ impl Drop for Onto<'_> {
 }
 
 /// A [`MetalWorkerPool`] as an [`Onto`] reaches it, its worker type erased: each call reads the
-/// worker back as the pool's own.
+/// worker back as the pool's own, and the model facts as its worker type's ([`ForwardsOnto`]).
 trait OntoPool {
-    /// Encode the forward of `inputs` on `onto`'s worker ([`Onto::then`]).
+    /// Encode the forward of `ctx` on `onto`'s worker ([`Onto::then`]).
     ///
     /// # Safety
-    /// `onto`'s worker is one this pool's [`MetalWorkerPool::forward_onto`] took.
+    /// `onto`'s worker is one this pool's [`MetalWorkerPool::forward_onto`] took; `ctx` as there.
     unsafe fn then(
         &self,
         onto: &mut Onto<'_>,
-        inputs: &ForwardInputs<'_>,
+        ctx: &ForwardCtx<'_>,
+        num_tokens: u64,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<(), ForwardError>;
 
     /// `worker`'s arena and runtime bindings.
     ///
     /// # Safety
-    /// As [`Self::then`]; the references live no longer than the worker is out of the pool.
+    /// `worker` is one this pool's [`MetalWorkerPool::forward_onto`] took; the references live no
+    /// longer than it is out of the pool.
     unsafe fn parts(&self, worker: std::ptr::NonNull<()>) -> (&[Buffer], &RuntimeBindings);
+
+    /// The width of the logits rows its forwards leave ([`ForwardsOnto::VOCAB`]).
+    fn vocab(&self) -> u32;
 
     /// `worker` goes back to the pool.
     ///
     /// # Safety
-    /// As [`Self::then`], once a worker.
+    /// As [`Self::parts`], once a worker.
     unsafe fn give_back(&self, worker: std::ptr::NonNull<()>);
 }
 
-impl<W: CanonicalParams + BakedBuckets> OntoPool for MetalWorkerPool<W> {
+impl<W: CanonicalParams + BakedBuckets + ForwardsOnto> OntoPool for MetalWorkerPool<W> {
     unsafe fn then(
         &self,
         onto: &mut Onto<'_>,
-        inputs: &ForwardInputs<'_>,
+        ctx: &ForwardCtx<'_>,
+        num_tokens: u64,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<(), ForwardError> {
-        let bucket = self.bucket_for(inputs)?;
         // SAFETY: the caller's.
-        unsafe { self.encode_onto(onto, bucket, inputs, enc) }
+        unsafe {
+            W::with_forward_inputs(self.stride(), ctx, num_tokens, |inputs| {
+                let bucket = self.bucket_for(inputs)?;
+                self.encode_onto(onto, bucket, inputs, enc)
+            })
+        }
     }
 
     unsafe fn parts(&self, worker: std::ptr::NonNull<()>) -> (&[Buffer], &RuntimeBindings) {
         // SAFETY: the caller's — a `PooledWorker<W>` of this pool's, out of it.
         let pooled = unsafe { worker.cast::<PooledWorker<W>>().as_ref() };
         (&pooled.worker.arena, &pooled.runtime)
+    }
+
+    fn vocab(&self) -> u32 {
+        W::VOCAB
     }
 
     unsafe fn give_back(&self, worker: std::ptr::NonNull<()>) {
@@ -3938,10 +4006,19 @@ mod tests {
         };
         let ((), committed) = pool
             .commit(None, |enc| {
-                let mut onto = pool.forward_onto(&inputs(&[1, 2], &[100, 101], &first), enc)?;
-                record(enc, onto.outputs().2, 0);
-                onto.then(&inputs(&[3], &[200], &second), enc)?;
-                record(enc, onto.outputs().2, 48);
+                // The inputs a model would build, given to the pool's own steps
+                // (`MetalWorkerPool::forward_onto`, `Onto::then`) as they are.
+                fn runtime<'o>(onto: &'o Onto<'_>) -> &'o RuntimeBindings {
+                    // SAFETY: `onto.worker` is the one `onto.pool` took, held while `onto` is.
+                    unsafe { onto.pool.parts(onto.worker) }.1
+                }
+                let mut onto = pool.begin_onto(&inputs(&[1, 2], &[100, 101], &first), enc)?;
+                record(enc, runtime(&onto), 0);
+                let then = inputs(&[3], &[200], &second);
+                let bucket = pool.bucket_for(&then)?;
+                // SAFETY: `onto` holds this pool's worker.
+                unsafe { pool.encode_onto(&mut onto, bucket, &then, enc) }?;
+                record(enc, runtime(&onto), 48);
                 Ok(())
             })
             .expect("commits");
@@ -4220,6 +4297,21 @@ mod tests {
 
     impl BakedBuckets for TestWeights {
         type Bucket = TestBucket;
+    }
+
+    /// The tests give a pool's forwards their inputs as built ([`MetalWorkerPool::begin_onto`]):
+    /// no test builds a model's context.
+    impl ForwardsOnto for TestWeights {
+        const VOCAB: u32 = TestWeights::Q_SIZE as u32;
+
+        unsafe fn with_forward_inputs<R>(
+            _: TokenStride,
+            _: &ForwardCtx<'_>,
+            _: u64,
+            _: impl FnOnce(&ForwardInputs<'_>) -> R,
+        ) -> R {
+            unreachable!("no pool test builds a model's forward context")
+        }
     }
 
     /// `specs` as one model's rungs, ranked `ranks` (leaked: a pool's rungs are `'static`).

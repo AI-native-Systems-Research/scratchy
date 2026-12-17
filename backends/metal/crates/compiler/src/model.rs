@@ -2441,49 +2441,23 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
             >,
         ) -> ::core::result::Result<::scratchy_target_metal::interpreter::metal::Onto<'w>, ::std::string::String> {
-            let pool = resident_metal_pool(wm, ctx, device);
-            with_forward_inputs(pool.stride(), ctx, num_tokens, |inputs| pool.forward_onto(inputs, encoder))
+            unsafe { resident_metal_pool(wm, ctx, device).forward_onto(ctx, num_tokens, encoder) }
                 .map_err(|e| format!("MetalWorkerPool::forward_onto: {e}"))
         }
 
-        /// Another forward on the worker `onto` holds, onto `encoder`, after what is on it
-        /// (`Onto::then`).
-        ///
-        /// # Safety
-        /// Same as [`forward`].
+        /// What this model's forwards onto another's command buffer read of it, through its pool
+        /// (`Onto::then`, `Onto::outputs`): the inputs it builds, and its logits' width.
         #[cfg(scratchy_target = "metal")]
-        pub unsafe fn onto_then(
-            onto: &mut ::scratchy_target_metal::interpreter::metal::Onto<'_>,
-            ctx: &crate::__gpu::ForwardCtx,
-            num_tokens: u64,
-            encoder: &::scratchy_target_metal::model::ProtocolObject<
-                dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
-            >,
-        ) -> ::core::result::Result<(), ::std::string::String> {
-            with_forward_inputs(onto.stride(), ctx, num_tokens, |inputs| onto.then(inputs, encoder))
-                .map_err(|e| format!("Onto::then: {e}"))
-        }
+        impl ::scratchy_target_metal::interpreter::metal::ForwardsOnto for Weights {
+            const VOCAB: u32 = METAL_VOCAB_SIZE as u32;
 
-        /// What the last forward on the worker `onto` holds left (`Onto::outputs`).
-        #[cfg(scratchy_target = "metal")]
-        pub fn onto_read<'o>(
-            onto: &'o ::scratchy_target_metal::interpreter::metal::Onto<'_>,
-        ) -> ::scratchy_target_metal::model::OntoOutputs<'o> {
-            use ::scratchy_target_metal::dflash2::DraftOutput as O;
-            let (arena, row, runtime) = onto.outputs();
-            ::scratchy_target_metal::model::OntoOutputs {
-                hidden: &arena[row.backbone_slot as usize],
-                logits: &arena[row.terminal_slot as usize],
-                vocab: METAL_VOCAB_SIZE as u32,
-                draft_selection: runtime.draft.as_ref().map(|d| {
-                    ::scratchy_target_metal::model::DraftSelection {
-                        tokens: d.output(O::Tokens),
-                        candidates: d.output(O::Candidates),
-                        q_probs: d.output(O::QProbs),
-                        confidence: d.output(O::Confidence),
-                        verify_rows: d.output(O::VerifyRows),
-                    }
-                }),
+            unsafe fn with_forward_inputs<R>(
+                stride: ::scratchy_target_metal::interpreter::metal::TokenStride,
+                ctx: &crate::__gpu::ForwardCtx<'_>,
+                num_tokens: u64,
+                run: impl FnOnce(&::scratchy_target_metal::interpreter::metal::ForwardInputs<'_>) -> R,
+            ) -> R {
+                unsafe { with_forward_inputs(stride, ctx, num_tokens, run) }
             }
         }
 

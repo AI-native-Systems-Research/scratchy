@@ -213,7 +213,7 @@ impl TargetEmitter for Metal {
             #[cfg(scratchy_target = "metal")]
             pub use super::#canonical::{
                 forward, forward_chain_with_encoder, forward_onto, forward_with_metal_followup,
-                metal_rope_rows, onto_read, onto_then,
+                metal_rope_rows,
                 METAL_BUCKETS, METAL_OFF_TAPE, METAL_RUNGS,
             };
         }

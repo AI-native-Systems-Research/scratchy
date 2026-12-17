@@ -129,9 +129,8 @@ pub struct TokenInputs<'a> {
 }
 
 /// The KV cap rung a pool's tapes read its steps' block tables at: the row stride a step's tables
-/// are cut to. Only a pool mints one ([`super::MetalWorkerPool::stride`], and the worker a forward
-/// onto another's command buffer took, [`super::Onto::stride`]), so a step's token inputs are cut
-/// at the stride of the pool whose forward reads them.
+/// are cut to. Only a pool mints one ([`super::MetalWorkerPool::stride`]), so a step's token inputs
+/// are cut at the stride of the pool whose forward reads them.
 #[derive(Clone, Copy)]
 pub struct TokenStride(pub(super) MaxBlocksPerSeq);
 
