@@ -5,9 +5,12 @@
 //! these meters, so a change to a meter moves the base with it. A regression is
 //!
 //! - a leaf whose total rose;
-//! - a site at a key the base did not have (or had fewer of) that no fall at the same file or the
-//!   same owner accounts for. A move or a rename keeps one of the two; a swap (one site fixed,
-//!   another added elsewhere) keeps neither.
+//! - a site at a key the base did not have (or had fewer of) that no emptied key accounts for: one
+//!   in the same file (an owner renamed) or one with the same owner in another file (an item
+//!   moved), never the file-level owner every file has. A move or a rename empties the key it
+//!   leaves; a swap (one site fixed, another added elsewhere) does not, unless it fixes every site
+//!   of an owner and adds as many in the same file or under the same owner, which counts cannot
+//!   tell from a rename.
 //!
 //! The definition itself compares against the base's pins:
 //!
@@ -30,7 +33,7 @@ use std::process::ExitCode;
 
 use crate::debt::{self, Pins};
 use crate::leaves::{BLIND, Clause, Leaf, Meter, SKILL, clause_tags};
-use crate::{Key, git, measure, not_sites, score};
+use crate::{FILE_OWNER, Key, git, measure, not_sites, score};
 
 /// The base measured with this tree's meters, against this tree's pins.
 struct Compared {
@@ -256,14 +259,19 @@ fn compare(
     if h != b {
         changes.push(format!("- `{name}`: {b} → {h}"));
     }
-    let mut falls = falls(base, head);
+    // Only a key the change emptied can account for a new site: a move or a rename takes every
+    // site of its owner with it. A partial fall beside a new site elsewhere is a swap.
+    let mut falls: Vec<(&Key, usize)> = falls(base, head)
+        .into_iter()
+        .filter(|(k, _)| !head.contains_key(*k))
+        .collect();
     for (key, n) in head {
         let mut rise = n.saturating_sub(base.get(key).copied().unwrap_or(0));
         for (other, room) in falls.iter_mut() {
             if rise == 0 {
                 break;
             }
-            if other.file == key.file || other.owner == key.owner {
+            if other.file == key.file || (other.owner == key.owner && key.owner != FILE_OWNER) {
                 let taken = rise.min(*room);
                 rise -= taken;
                 *room -= taken;
@@ -271,7 +279,7 @@ fn compare(
         }
         if rise > 0 && h <= b {
             regressions.push(format!(
-                "- `{name}`: {rise} new at `{}` in {} that no fall at the same file or owner accounts for ({})",
+                "- `{name}`: {rise} new at `{}` in {} that no emptied key at the same file or owner accounts for ({})",
                 key.owner,
                 key.file,
                 leaf.spec().site

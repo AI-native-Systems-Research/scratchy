@@ -1,12 +1,12 @@
 //! The kernel-source meters (Metal sources and the C headers beside them): run-time scalar
 //! arguments, numbers written into the source, shape errors, and the comment meters.
 
-use crate::Site;
 use crate::leaves::Leaf;
 use crate::lex::{self, Lang};
 use crate::rust::comment_sites;
 use crate::tree::File;
 use crate::vocab::vocab;
+use crate::{FILE_OWNER, Site};
 
 vocab! {
     /// The scalar types a `constant T&` argument can carry.
@@ -48,7 +48,7 @@ pub fn scan(file: &File, text: &str, sites: &mut Vec<Site>) {
     };
     for c in lex::comments(text, Lang::C) {
         comment_sites(&c.text, c.line, &mut |leaf, line, note| {
-            site(leaf, "(file)", line, note)
+            site(leaf, FILE_OWNER, line, note)
         });
     }
     let code = lex::blank(text, Lang::C);
@@ -77,7 +77,7 @@ pub fn scan(file: &File, text: &str, sites: &mut Vec<Site>) {
     for (at, _) in code.match_indices("ERR_SHAPE") {
         site(
             Leaf::P4KernelShapeErrors,
-            "(file)",
+            FILE_OWNER,
             line_of(at),
             "`ERR_SHAPE`".to_string(),
         );

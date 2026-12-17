@@ -12,7 +12,7 @@ use crate::lex::{self, Lang};
 use crate::ratchet::{self, is_ident, is_joint, is_punct};
 use crate::tree::{File, Place};
 use crate::vocab::vocab;
-use crate::{Body, Site};
+use crate::{Body, FILE_OWNER, Site};
 
 /// The names P7 looks for: every arch directory, config stem, `model_type` and architecture class
 /// of the checked-in model configs, read off the tree.
@@ -130,7 +130,7 @@ pub fn scan(file: &File, text: &str, names: &Names) -> Scanned {
         test_mods: Vec::new(),
     };
     let top = Own {
-        name: "(file)".to_string(),
+        name: FILE_OWNER.to_string(),
         place: file.place,
     };
     let inner: TokenStream = ast.attrs.iter().map(ToTokens::to_token_stream).collect();
@@ -800,7 +800,7 @@ impl Walk<'_> {
         };
         inside.or_else(below).map_or_else(
             || Own {
-                name: "(file)".to_string(),
+                name: FILE_OWNER.to_string(),
                 place: self.file.place,
             },
             |e| e.own.clone(),

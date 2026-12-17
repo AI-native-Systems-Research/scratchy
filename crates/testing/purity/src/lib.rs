@@ -68,6 +68,9 @@ pub(crate) struct Key {
 /// Every leaf's sites, by key.
 pub(crate) type Measured = BTreeMap<Leaf, BTreeMap<Key, Vec<Site>>>;
 
+/// The owner of a site outside every item: a file's own comments, a kernel's file-scope code.
+pub(crate) const FILE_OWNER: &str = "(file)";
+
 /// The repository root this crate sits in.
 pub(crate) fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
