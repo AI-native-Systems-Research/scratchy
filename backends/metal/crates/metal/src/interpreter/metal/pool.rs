@@ -3699,13 +3699,11 @@ mod tests {
         // placeholders in the middle of `input_ids`.
         let select = crate::off_tape::OffTapePipeline::new(
             &pool.device,
-            &crate::off_tape::Baked::<crate::kernel_bindings::SelectRows>::new(
-                crate::aot::baked_kernels(&[crate::specialized_pipeline_cache::PipelineKey::new(
-                    "select_rows",
-                    "select_rows",
-                    Vec::new(),
-                )])[0],
-            ),
+            &crate::off_tape::Key::<crate::kernel_bindings::SelectRows> {
+                symbol: crate::kernel_bindings::sym::SelectRows::SELECT_ROWS,
+                constants: Vec::new(),
+            }
+            .bake(),
         )
         .expect("select_rows");
         let picked = pool

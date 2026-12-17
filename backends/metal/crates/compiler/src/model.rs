@@ -196,8 +196,8 @@ fn metal_off_tape_tokens(
     vocab_suffix: Option<scratchy_target_metal::off_tape::VocabSuffix>,
 ) -> TokenStream {
     use scratchy_target_metal::off_tape::{
-        ByCodes, Dflash2Role, OffTape, SamplerStages, SuffixKernels, TabledKernel, TargetSampling,
-        Uniform, VocabSuffix,
+        ByCodes, Dflash2Role, EachKey, Key, OffTape, SamplerStages, SuffixKernels, Symbol as _,
+        TabledKernel, TargetSampling, Uniform, VocabSuffix,
     };
     use scratchy_target_metal::tape::ids::{BlockSize, HiddenSize, LogitsWidth, NumDrafts, RotDim};
     use scratchy_target_metal::tape::kernel_constants::{DraftAcceptConstants, MtpChainConstants};
@@ -240,12 +240,24 @@ fn metal_off_tape_tokens(
             (None, None) => Dflash2Role::None,
         },
     );
-    // Each kernel typed by its kind where the binary holds it: `Baked::new` holds the kernel to
-    // the kind its field is of, so one baked as another fails the build.
-    let ids = keys.map(|key| {
-        let kernel = crate::static_tape::kernel_ref(&key);
-        quote!(::scratchy_target_metal::off_tape::Baked::new(#kernel))
-    });
+    // Each kernel made from its key's symbol, of the kind its key is: `Baked::new` takes a symbol
+    // of the kind its field is of, so one of another kind fails the build. The bake's static gives
+    // what no type states: the metallib and namespace it compiled the kernel in.
+    struct Baked;
+    impl EachKey for Baked {
+        type Out = TokenStream;
+        fn key<M: TabledKernel>(&mut self, key: Key<M>) -> TokenStream {
+            let kernel = crate::static_tape::kernel_ref(&key.pipeline_key());
+            let symbol: TokenStream =
+                (key.symbol.path().parse()).expect("a kernel's symbol spells a Rust expression");
+            quote!(::scratchy_target_metal::off_tape::Baked::new(
+                #symbol,
+                #kernel.metallib,
+                #kernel.namespace,
+            ))
+        }
+    }
+    let ids = keys.map(&mut Baked);
     let OffTape {
         vocab,
         argmax,

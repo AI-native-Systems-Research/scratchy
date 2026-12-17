@@ -27,10 +27,8 @@ use crate::kernel_bindings::{
 use crate::mtl4_dispatch::{Buffer, StepTable};
 use crate::off_tape::{Baked, Binary, OffTapePipeline, SamplerFinalize, SamplerStages, Tabled};
 use crate::residency::{MetalResidencySet, Pinned};
-use crate::specialized_pipeline_cache::PipelineKey;
 use crate::stream::MetalStreamError;
 use crate::tape::ids::LogitsWidth;
-use crate::tape::kernel_constants::SamplerConstants;
 
 pub type ComputePipelineState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -64,42 +62,6 @@ pub enum CastDtype {
     F16,
     Bf16,
     F32,
-}
-
-/// A stage of the sampler pipeline (see `shaders/sampling.metal` for the
-/// dispatch order and binding table).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SamplerStage {
-    SoftmaxReduce,
-    SoftmaxMaterialize,
-    DescentRound1,
-    DescentRound2,
-    CountCompact,
-    Finalize,
-}
-
-impl SamplerStage {
-    fn function(self, cast: CastDtype) -> &'static str {
-        match (self, cast) {
-            (Self::SoftmaxReduce, CastDtype::F16) => "sample_softmax_reduce_f16",
-            (Self::SoftmaxReduce, CastDtype::Bf16) => "sample_softmax_reduce_bf16",
-            (Self::SoftmaxReduce, CastDtype::F32) => "sample_softmax_reduce_f32",
-            (Self::SoftmaxMaterialize, _) => "sample_softmax_materialize",
-            (Self::DescentRound1, _) => "sample_descent_round_1",
-            (Self::DescentRound2, _) => "sample_descent_round_2",
-            (Self::CountCompact, _) => "sample_count_compact",
-            (Self::Finalize, _) => "sample_finalize",
-        }
-    }
-
-    /// The key this stage's kernel is baked under for logits `vocab` wide,
-    /// cast from `cast`; the stages that spill telemetry carry `telemetry`.
-    pub fn key(self, vocab: LogitsWidth, cast: CastDtype, telemetry: bool) -> PipelineKey {
-        let spills = matches!(self, Self::SoftmaxMaterialize | Self::Finalize);
-        let telemetry = spills.then_some(telemetry);
-        let constants = SamplerConstants { vocab, telemetry };
-        PipelineKey::new("sampling", self.function(cast), constants.into())
-    }
 }
 
 /// A sampler stage's kernel of `N` binding slots, and the table it binds them through, bound
@@ -880,6 +842,7 @@ impl PendingSampler {
 mod tests {
     use super::*;
     use crate::mtl4_dispatch::{Mtl4DispatchBatch, read_slice, shared_slice};
+    use crate::off_tape::Keys;
 
     /// A verify step samples a request's every row: each row draws at its own position (the
     /// first at the request's generated count, as a decode step's row does), so the rows' draws
@@ -928,10 +891,7 @@ mod tests {
     /// model's are.
     fn baked(device: &Device, vocab: usize, dtype: CastDtype) -> SamplerKernels {
         let vocab = LogitsWidth(vocab as u32);
-        let telemetry = cfg!(feature = "sampler-telemetry");
-        let stages = SamplerStages::<_, SamplerFinalize>::keys(vocab, dtype, telemetry)
-            .map(|key| crate::aot::baked_kernels(&[key])[0])
-            .typed();
+        let stages = SamplerStages::<Keys, SamplerFinalize>::keys(vocab, dtype).bake();
         SamplerKernels::new(device, vocab, &stages).expect("sampler kernels")
     }
 

@@ -1270,7 +1270,8 @@ pub fn bake_module() -> TokenStream {
             quote::format_ident!("{name}"),
             quote::format_ident!("M{lib}"),
         );
-        let (library, function, entry) = (key.library_name, key.kernel_name, &kernel.entry);
+        let (library, function, namespace) =
+            (key.library_name, key.kernel_name, kernel.namespace.0);
         let constants = crate::const_tokens::const_tokens(&key.constants.as_slice())
             .expect("serialize baked kernel constants");
         statics.push(quote! {
@@ -1279,7 +1280,7 @@ pub fn bake_module() -> TokenStream {
                 function: #function,
                 constants: #constants,
                 metallib: &#metallib,
-                entry: #entry,
+                namespace: __tl::BakedNamespace(#namespace),
             };
         });
     }

@@ -14,8 +14,8 @@
 use objc2_foundation::NSString;
 use objc2_metal::{MTLDevice as _, MTLLibrary as _};
 
-use crate::kernel_bindings as kb;
-use crate::sampling::{CastDtype, SamplerStage};
+use crate::kernel_bindings::{self as kb, sym};
+use crate::sampling::CastDtype;
 use crate::shader_cache::{ComputePipelineState, Device, Library, load_baked_library};
 use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey};
 use crate::stream::MetalStreamError;
@@ -25,12 +25,11 @@ use crate::tape::ids::{
 use crate::tape::kernel_constants::{
     ArgmaxConstants, ChainAdvanceConstants, CodesLayout, DraftAcceptConstants,
     GrammarMaskConstants, LogprobsConstants, MtpChainConstants, PackedQmvConstants,
-    PackedQmvWideConstants, TargetSamplingConstants,
+    PackedQmvWideConstants, SamplerConstants, TargetSamplingConstants,
 };
-use crate::tape::lowered::{BakedKernel, MetalDtype};
+use crate::tape::lowered::{BakedMetallib, BakedNamespace, MetalDtype};
 use crate::tape::quantized::{
-    DequantDtype, QmvKernel, ScaleDtype, pick_qmv_kernel, pick_qmv_kernel_wide,
-    qmv_kernel_static_name,
+    DequantDtype, QmvKernel, QmvSymbol, ScaleDtype, pick_qmv_kernel, pick_qmv_kernel_wide,
 };
 
 /// A multi-token-prediction head drafting over the first `prefix` token ids of its target's
@@ -69,10 +68,10 @@ impl VocabSuffix {
 
     /// The keys of its kernels for `dtype` activations: a matvec for each row count and way of
     /// reading codes, and the argmax across the prefix's logits and the suffix's.
-    pub fn kernel_keys(self, dtype: MetalDtype) -> SuffixKernels<Uniform<PipelineKey>> {
+    pub fn kernel_keys(self, dtype: MetalDtype) -> SuffixKernels<Keys> {
         let (dequant, argmax_split) = match dtype {
-            MetalDtype::F16 => (DequantDtype::F16, "argmax_split_f16"),
-            MetalDtype::Bf16 => (DequantDtype::Bf16, "argmax_split_bf16"),
+            MetalDtype::F16 => (DequantDtype::F16, sym::ArgmaxSplit::ARGMAX_SPLIT_F16),
+            MetalDtype::Bf16 => (DequantDtype::Bf16, sym::ArgmaxSplit::ARGMAX_SPLIT_BF16),
         };
         let rows = |codes| {
             (1..=self.verify_rows)
@@ -85,21 +84,26 @@ impl VocabSuffix {
                 as_written: rows(CodesLayout::AsWritten),
                 offset8: rows(CodesLayout::Offset8),
             },
-            argmax: PipelineKey::new(
-                "argmax",
-                argmax_split,
-                vec![
+            argmax: Key {
+                symbol: argmax_split,
+                constants: vec![
                     ConstantValue::uint(0, self.prefix),
                     ConstantValue::uint(1, self.rows),
                 ],
-            ),
+            },
         }
     }
 
     /// Its key, `dtype` activations, its codes read as `codes`.
-    fn qmv_key(self, dtype: DequantDtype, codes: CodesLayout, m: u32) -> PipelineKey {
+    fn qmv_key(self, dtype: DequantDtype, codes: CodesLayout, m: u32) -> Key<kb::SuffixQmv> {
         let kernel = self.qmv_kernel(m);
-        let name = qmv_kernel_static_name(kernel, dtype, self.scale, self.bits, self.group);
+        let symbol = QmvSymbol {
+            kernel,
+            dtype,
+            scale: self.scale,
+            bits: self.bits,
+            group: self.group,
+        };
         let (k, n) = (KDimI32(self.hidden as i32), NDimI32(self.rows as i32));
         let constants: Vec<ConstantValue> = match kernel {
             QmvKernel::Wide { .. } => PackedQmvWideConstants {
@@ -111,7 +115,7 @@ impl VocabSuffix {
             .into(),
             _ => PackedQmvConstants { k, n, codes }.into(),
         };
-        PipelineKey::new("quantized_qmv", name, constants)
+        Key { symbol, constants }
     }
 }
 
@@ -146,129 +150,143 @@ impl<T> ByCodes<T> {
 }
 
 /// A kind of kernel the host dispatches through an argument table of its own: the shader it is
-/// in, every symbol the bake compiles it under, and — a kernel whose binding slots depend on a
-/// function constant — that constant's slot and whether this kind of it has it set. `build.rs`
-/// generates one per tabled kernel from its `.metal` source ([`crate::kernel_bindings`]).
+/// in, the type of the symbols the bake compiles it under, and — a kernel whose binding slots
+/// depend on a function constant — that constant's slot and whether this kind of it has it set.
+/// `build.rs` generates one per tabled kernel from its `.metal` source ([`crate::kernel_bindings`]).
 pub trait TabledKernel: 'static {
     const SHADER: &'static str;
-    const SYMBOLS: &'static [&'static str];
+    type Symbol: Symbol;
     const WHEN: Option<(u16, bool)>;
+}
+
+/// A symbol a kind of kernel is baked under: a type whose values are that kind's symbols alone
+/// (`kernel_bindings::sym`), so a kernel named by one is of its kind.
+pub trait Symbol: Copy + std::fmt::Debug + Send + Sync + 'static {
+    /// Its name in its shader.
+    fn name(self) -> &'static str;
+    /// It as a Rust expression, as the `#[forward]` macro spells it in a model's `static`.
+    fn path(self) -> String;
 }
 
 /// A [`TabledKernel`] whose signature declares `N` binding slots: generated beside it, the one
 /// `N` it has, so a pipeline of it ([`OffTapePipeline::new`]) is of `N`.
 pub trait Tabled<const N: usize>: TabledKernel {}
 
-/// A baked kernel of kind `M`: made only by [`Self::new`], which holds the kernel to `M`'s shader,
-/// symbols and constant. In a `static` (where the `#[forward]` macro types a model's kernels) a
-/// kernel of another kind fails the build:
+/// A baked kernel of kind `M`: one of `M`'s symbols ([`TabledKernel::Symbol`]) in `M`'s shader, in
+/// the namespace of the metallib its bake compiled it in. Its function is its symbol's, so a
+/// kernel of another kind is no `Baked<M>`: in a `static` (where the `#[forward]` macro types a
+/// model's kernels) it fails the build.
 ///
 /// ```compile_fail
-/// use scratchy_target_metal::kernel_bindings::Argmax;
+/// use scratchy_target_metal::kernel_bindings::{Argmax, sym};
 /// use scratchy_target_metal::off_tape::Baked;
-/// use scratchy_target_metal::tape::lowered::{BakedDictionary, BakedKernel, BakedMetallib};
+/// use scratchy_target_metal::tape::lowered::{BakedDictionary, BakedMetallib, BakedNamespace};
 /// static DICTIONARY: BakedDictionary = BakedDictionary::new(&[]);
 /// static METALLIB: BakedMetallib = BakedMetallib { frame: &[], dictionary: &DICTIONARY, len: 0 };
 /// // The dual-write argmax (4 slots), typed as the argmax (3).
-/// static ARGMAX: Baked<Argmax> = Baked::new(BakedKernel {
-///     library: "argmax",
-///     function: "argmax_f16_dual_write",
-///     constants: &[],
-///     metallib: &METALLIB,
-///     entry: "",
-/// });
+/// static ARGMAX: Baked<Argmax> =
+///     Baked::new(sym::ArgmaxDualWrite::ARGMAX_F16_DUAL_WRITE, &METALLIB, BakedNamespace(0));
 /// ```
 ///
 /// where the kernel of its kind builds:
 ///
 /// ```no_run
-/// use scratchy_target_metal::kernel_bindings::Argmax;
+/// use scratchy_target_metal::kernel_bindings::{Argmax, sym};
 /// use scratchy_target_metal::off_tape::Baked;
-/// use scratchy_target_metal::tape::lowered::{BakedDictionary, BakedKernel, BakedMetallib};
+/// use scratchy_target_metal::tape::lowered::{BakedDictionary, BakedMetallib, BakedNamespace};
 /// static DICTIONARY: BakedDictionary = BakedDictionary::new(&[]);
 /// static METALLIB: BakedMetallib = BakedMetallib { frame: &[], dictionary: &DICTIONARY, len: 0 };
-/// static ARGMAX: Baked<Argmax> = Baked::new(BakedKernel {
-///     library: "argmax",
-///     function: "argmax_f16",
-///     constants: &[],
-///     metallib: &METALLIB,
-///     entry: "",
-/// });
+/// static ARGMAX: Baked<Argmax> =
+///     Baked::new(sym::Argmax::ARGMAX_F16, &METALLIB, BakedNamespace(0));
 /// ```
-#[derive(Clone, Copy)]
-pub struct Baked<M> {
-    kernel: BakedKernel,
-    _kind: std::marker::PhantomData<M>,
+pub struct Baked<M: TabledKernel> {
+    symbol: M::Symbol,
+    metallib: &'static BakedMetallib,
+    namespace: BakedNamespace,
 }
 
-const fn str_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
+impl<M: TabledKernel> Clone for Baked<M> {
+    fn clone(&self) -> Self {
+        *self
     }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
+
+impl<M: TabledKernel> Copy for Baked<M> {}
 
 impl<M: TabledKernel> Baked<M> {
-    /// `kernel` as a kernel of kind `M`: one of `M`'s symbols in `M`'s shader, baked with `M`'s
-    /// constant set as `M` has it. The `#[forward]` macro types each of a model's off-tape kernels
-    /// in its `static` ([`OffTapeKernels`]), so a kernel of another kind fails the build there.
-    pub const fn new(kernel: BakedKernel) -> Self {
-        assert!(
-            str_eq(kernel.library, M::SHADER),
-            "a baked kernel typed as a kind of another shader's"
-        );
-        let mut i = 0;
-        while i < M::SYMBOLS.len() && !str_eq(kernel.function, M::SYMBOLS[i]) {
-            i += 1;
-        }
-        assert!(
-            i < M::SYMBOLS.len(),
-            "a baked kernel typed as a kind it is no instantiation of"
-        );
-        if let Some((slot, set)) = M::WHEN {
-            let (mut i, mut bits) = (0, 0);
-            while i < kernel.constants.len() {
-                if kernel.constants[i].index == slot {
-                    bits = kernel.constants[i].bits;
-                }
-                i += 1;
-            }
-            assert!(
-                (bits != 0) == set,
-                "a baked kernel typed as the kind of its constant it was not baked with"
-            );
-        }
+    /// The kernel of `M`'s `symbol` its bake compiled in `namespace` of `metallib`: the `#[forward]`
+    /// macro makes each of a model's off-tape kernels so in its `static` ([`OffTapeKernels`]),
+    /// from the key it baked ([`Key`]).
+    pub const fn new(
+        symbol: M::Symbol,
+        metallib: &'static BakedMetallib,
+        namespace: BakedNamespace,
+    ) -> Self {
         Self {
-            kernel,
-            _kind: std::marker::PhantomData,
+            symbol,
+            metallib,
+            namespace,
         }
+    }
+
+    /// Its function in its shader.
+    pub fn function(&self) -> &'static str {
+        self.symbol.name()
+    }
+
+    /// The metallib its bake compiled it in.
+    pub fn metallib(&self) -> &'static BakedMetallib {
+        self.metallib
+    }
+
+    /// Its function's name in its metallib.
+    pub fn entry(&self) -> String {
+        self.namespace.entry(self.function())
     }
 }
 
-impl<M> std::ops::Deref for Baked<M> {
-    type Target = BakedKernel;
-    fn deref(&self) -> &BakedKernel {
-        &self.kernel
+/// A kernel of kind `M` to bake: one of its symbols, and the constants it is baked with.
+pub struct Key<M: TabledKernel> {
+    pub symbol: M::Symbol,
+    pub constants: Vec<ConstantValue>,
+}
+
+impl<M: TabledKernel> Key<M> {
+    /// The key the bake compiles it under.
+    pub fn pipeline_key(&self) -> PipelineKey {
+        PipelineKey::new(M::SHADER, self.symbol.name(), self.constants.clone())
     }
+
+    /// Its kernel baked now ([`crate::aot::baked_kernels`]), as kernel tests bake theirs.
+    pub fn bake(&self) -> Baked<M> {
+        let kernel = crate::aot::baked_kernels(&[self.pipeline_key()])[0];
+        Baked::new(self.symbol, kernel.metallib, kernel.namespace)
+    }
+}
+
+/// What one pass over a model's off-tape [`Key`]s makes of each, whatever its kind.
+pub trait EachKey {
+    type Out;
+    fn key<M: TabledKernel>(&mut self, key: Key<M>) -> Self::Out;
 }
 
 /// What an off-tape kernel of kind `M` is in each form [`OffTape`] takes: its key at expansion
-/// ([`Uniform`]), its [`Baked`] kernel in the binary ([`Binary`]); `List<M>` a list of them.
+/// ([`Keys`]), its [`Baked`] kernel in the binary ([`Binary`]), one `K` whatever its kind
+/// ([`Uniform`]); `List<M>` a list of them.
 pub trait Form {
     type Of<M: TabledKernel>;
     type List<M: TabledKernel>;
 }
 
-/// Every kernel as one `K`, whatever its kind: its key at expansion, the tokens naming its baked
-/// static in the compiler.
+/// Every kernel as its [`Key`], typed by its kind.
+pub struct Keys;
+
+impl Form for Keys {
+    type Of<M: TabledKernel> = Key<M>;
+    type List<M: TabledKernel> = Vec<Key<M>>;
+}
+
+/// Every kernel as one `K`, whatever its kind: the tokens naming its baked kernel in the compiler.
 pub struct Uniform<K>(std::marker::PhantomData<K>);
 
 impl<K> Form for Uniform<K> {
@@ -311,53 +329,76 @@ pub type SamplerFinalize = kb::SampleFinalize;
 #[cfg(feature = "sampler-telemetry")]
 pub type SamplerFinalize = kb::SampleFinalizeSamplerTelemetry;
 
-impl<Finalize: TabledKernel> SamplerStages<Uniform<PipelineKey>, Finalize> {
-    /// The keys of the stages for logits `vocab` wide, cast from `cast`, the stages that spill
-    /// telemetry compiled with it or not.
-    pub fn keys(vocab: LogitsWidth, cast: CastDtype, telemetry: bool) -> Self {
-        let key = |s: SamplerStage| s.key(vocab, cast, telemetry);
+impl<Finalize: TabledKernel<Symbol = sym::SampleFinalize>> SamplerStages<Keys, Finalize> {
+    /// The keys of the stages for logits `vocab` wide, cast from `cast`: the stages that spill
+    /// telemetry compiled with it as `Finalize` has its constant set.
+    pub fn keys(vocab: LogitsWidth, cast: CastDtype) -> Self {
+        let telemetry = Finalize::WHEN.is_some_and(|(_, set)| set);
+        let constants = |spills: bool| {
+            let telemetry = spills.then_some(telemetry);
+            SamplerConstants { vocab, telemetry }.into()
+        };
+        let reduce = match cast {
+            CastDtype::F16 => sym::SampleSoftmaxReduce::SAMPLE_SOFTMAX_REDUCE_F16,
+            CastDtype::Bf16 => sym::SampleSoftmaxReduce::SAMPLE_SOFTMAX_REDUCE_BF16,
+            CastDtype::F32 => sym::SampleSoftmaxReduce::SAMPLE_SOFTMAX_REDUCE_F32,
+        };
+        let round = |symbol| Key {
+            symbol,
+            constants: constants(false),
+        };
         Self {
-            softmax_reduce: key(SamplerStage::SoftmaxReduce),
-            softmax_materialize: key(SamplerStage::SoftmaxMaterialize),
+            softmax_reduce: Key {
+                symbol: reduce,
+                constants: constants(false),
+            },
+            softmax_materialize: Key {
+                symbol: sym::SampleSoftmaxMaterialize::SAMPLE_SOFTMAX_MATERIALIZE,
+                constants: constants(true),
+            },
             descent: [
-                key(SamplerStage::DescentRound1),
-                key(SamplerStage::DescentRound2),
+                round(sym::SampleDescentRound::SAMPLE_DESCENT_ROUND_1),
+                round(sym::SampleDescentRound::SAMPLE_DESCENT_ROUND_2),
             ],
-            count_compact: key(SamplerStage::CountCompact),
-            finalize: key(SamplerStage::Finalize),
+            count_compact: Key {
+                symbol: sym::SampleCountCompact::SAMPLE_COUNT_COMPACT,
+                constants: constants(false),
+            },
+            finalize: Key {
+                symbol: sym::SampleFinalize::SAMPLE_FINALIZE,
+                constants: constants(true),
+            },
         }
     }
 }
 
-impl<K, Finalize: TabledKernel> SamplerStages<Uniform<K>, Finalize> {
-    pub fn map<U>(self, mut f: impl FnMut(K) -> U) -> SamplerStages<Uniform<U>, Finalize> {
+impl<Finalize: TabledKernel> SamplerStages<Keys, Finalize> {
+    pub fn map<E: EachKey>(self, f: &mut E) -> SamplerStages<Uniform<E::Out>, Finalize> {
+        let [round1, round2] = self.descent;
         SamplerStages {
-            softmax_reduce: f(self.softmax_reduce),
-            softmax_materialize: f(self.softmax_materialize),
-            descent: self.descent.map(&mut f),
-            count_compact: f(self.count_compact),
-            finalize: f(self.finalize),
+            softmax_reduce: f.key(self.softmax_reduce),
+            softmax_materialize: f.key(self.softmax_materialize),
+            descent: [f.key(round1), f.key(round2)],
+            count_compact: f.key(self.count_compact),
+            finalize: f.key(self.finalize),
         }
     }
-}
 
-#[cfg(test)]
-impl<Finalize: TabledKernel> SamplerStages<Uniform<BakedKernel>, Finalize> {
-    /// Each stage's baked kernel typed by its kind ([`Baked::new`]): a kernel baked at run time
-    /// (`crate::aot::baked_kernels`), as the tests bake theirs.
-    pub fn typed(self) -> SamplerStages<Binary, Finalize> {
+    /// Each stage's kernel baked now ([`Key::bake`]), as the tests bake theirs.
+    #[cfg(test)]
+    pub fn bake(&self) -> SamplerStages<Binary, Finalize> {
         SamplerStages {
-            softmax_reduce: Baked::new(self.softmax_reduce),
-            softmax_materialize: Baked::new(self.softmax_materialize),
-            descent: self.descent.map(Baked::new),
-            count_compact: Baked::new(self.count_compact),
-            finalize: Baked::new(self.finalize),
+            softmax_reduce: self.softmax_reduce.bake(),
+            softmax_materialize: self.softmax_materialize.bake(),
+            descent: self.descent.each_ref().map(Key::bake),
+            count_compact: self.count_compact.bake(),
+            finalize: self.finalize.bake(),
         }
     }
 }
 
-/// One model's off-tape kernels: each a [`PipelineKey`] at expansion, a [`Baked`] kernel of its
-/// kind in the binary ([`Form`]).
+/// One model's off-tape kernels: each a [`Key`] at expansion, a [`Baked`] kernel of its kind in
+/// the binary ([`Form`]).
 pub struct OffTape<F: Form> {
     /// Logits per row, compiled into every kernel below.
     pub vocab: LogitsWidth,
@@ -406,7 +447,7 @@ pub struct TargetSampling<F: Form> {
 
 pub type OffTapeKernels = OffTape<Binary>;
 
-impl OffTape<Uniform<PipelineKey>> {
+impl OffTape<Keys> {
     /// The keys of the off-tape kernels reading logits `vocab` wide, of activation `dtype`, over a
     /// KV cache paged in blocks of `block_size`; `head`: a multi-token-prediction head's chain;
     /// `drafts`: the model drafts; `vocab_suffix`: a head drafting over a prefix of its target's
@@ -427,17 +468,17 @@ impl OffTape<Uniform<PipelineKey>> {
         };
         let (argmax, dual_write, logprobs, grammar_mask, cast) = match dtype {
             MetalDtype::F16 => (
-                "argmax_f16",
-                "argmax_f16_dual_write",
-                "logprobs_topk_f16",
-                "grammar_mask_f16",
+                sym::Argmax::ARGMAX_F16,
+                sym::ArgmaxDualWrite::ARGMAX_F16_DUAL_WRITE,
+                sym::LogprobsTopk::LOGPROBS_TOPK_F16,
+                sym::GrammarMask::GRAMMAR_MASK_F16,
                 CastDtype::F16,
             ),
             MetalDtype::Bf16 => (
-                "argmax_bf16",
-                "argmax_bf16_dual_write",
-                "logprobs_topk_bf16",
-                "grammar_mask_bf16",
+                sym::Argmax::ARGMAX_BF16,
+                sym::ArgmaxDualWrite::ARGMAX_BF16_DUAL_WRITE,
+                sym::LogprobsTopk::LOGPROBS_TOPK_BF16,
+                sym::GrammarMask::GRAMMAR_MASK_BF16,
                 CastDtype::Bf16,
             ),
         };
@@ -449,7 +490,7 @@ impl OffTape<Uniform<PipelineKey>> {
             );
             suffix.kernel_keys(dtype)
         });
-        let argmax_key = |f| PipelineKey::new("argmax", f, ArgmaxConstants { vocab }.into());
+        let argmax_constants = || ArgmaxConstants { vocab }.into();
         let words_per_row = BitsetWords(crate::grammar_mask::words_per_row(vocab.get()));
         let grammar = GrammarMaskConstants {
             vocab,
@@ -457,64 +498,98 @@ impl OffTape<Uniform<PipelineKey>> {
         };
         Self {
             vocab,
-            argmax: argmax_key(argmax),
-            argmax_dual_write: argmax_key(dual_write),
-            logprobs: PipelineKey::new("logprobs", logprobs, LogprobsConstants { vocab }.into()),
-            grammar_mask: PipelineKey::new("grammar_mask", grammar_mask, grammar.into()),
-            sampler: SamplerStages::keys(vocab, cast, false),
-            sampler_telemetry: SamplerStages::keys(vocab, cast, true),
-            chain_advance: PipelineKey::new(
-                "chain_advance",
-                "chain_advance",
-                ChainAdvanceConstants { block_size }.into(),
-            ),
-            mtp_chain: head.map(|c| PipelineKey::new("mtp_chain", "mtp_chain", c.into())),
-            select_rows: drafts.then(|| PipelineKey::new("select_rows", "select_rows", Vec::new())),
+            argmax: Key {
+                symbol: argmax,
+                constants: argmax_constants(),
+            },
+            argmax_dual_write: Key {
+                symbol: dual_write,
+                constants: argmax_constants(),
+            },
+            logprobs: Key {
+                symbol: logprobs,
+                constants: LogprobsConstants { vocab }.into(),
+            },
+            grammar_mask: Key {
+                symbol: grammar_mask,
+                constants: grammar.into(),
+            },
+            sampler: SamplerStages::keys(vocab, cast),
+            sampler_telemetry: SamplerStages::keys(vocab, cast),
+            chain_advance: Key {
+                symbol: sym::ChainAdvance::CHAIN_ADVANCE,
+                constants: ChainAdvanceConstants { block_size }.into(),
+            },
+            mtp_chain: head.map(|c| Key {
+                symbol: sym::MtpChain::MTP_CHAIN,
+                constants: c.into(),
+            }),
+            select_rows: drafts.then(|| Key {
+                symbol: sym::SelectRows::SELECT_ROWS,
+                constants: Vec::new(),
+            }),
             vocab_suffix,
-            dflash2_accept: accept
-                .map(|c| PipelineKey::new("dflash2_accept", "dflash2_accept", c.into())),
+            dflash2_accept: accept.map(|c| Key {
+                symbol: sym::Dflash2Accept::DFLASH2_ACCEPT,
+                constants: c.into(),
+            }),
             dflash2_sampling: block_rows.map(|rows| {
-                let key = |f16, bf16| {
-                    let symbol = match dtype {
-                        MetalDtype::F16 => f16,
-                        _ => bf16,
-                    };
-                    let constants = TargetSamplingConstants { vocab, rows };
-                    PipelineKey::new("dflash2_target_sampling", symbol, constants.into())
+                let constants = || TargetSamplingConstants { vocab, rows }.into();
+                let (mass, search, draw) = match dtype {
+                    MetalDtype::F16 => (
+                        sym::Dflash2SampleMass::DFLASH2_SAMPLE_MASS_F16,
+                        sym::Dflash2SampleSearch::DFLASH2_SAMPLE_SEARCH_F16,
+                        sym::Dflash2SampleDraw::DFLASH2_SAMPLE_DRAW_F16,
+                    ),
+                    MetalDtype::Bf16 => (
+                        sym::Dflash2SampleMass::DFLASH2_SAMPLE_MASS_BF16,
+                        sym::Dflash2SampleSearch::DFLASH2_SAMPLE_SEARCH_BF16,
+                        sym::Dflash2SampleDraw::DFLASH2_SAMPLE_DRAW_BF16,
+                    ),
                 };
                 TargetSampling {
-                    mass: key("dflash2_sample_mass_f16", "dflash2_sample_mass_bf16"),
-                    search: key("dflash2_sample_search_f16", "dflash2_sample_search_bf16"),
-                    draw: key("dflash2_sample_draw_f16", "dflash2_sample_draw_bf16"),
+                    mass: Key {
+                        symbol: mass,
+                        constants: constants(),
+                    },
+                    search: Key {
+                        symbol: search,
+                        constants: constants(),
+                    },
+                    draw: Key {
+                        symbol: draw,
+                        constants: constants(),
+                    },
                 }
             }),
         }
     }
-}
 
-impl<K> OffTape<Uniform<K>> {
-    pub fn map<U>(self, mut f: impl FnMut(K) -> U) -> OffTape<Uniform<U>> {
+    /// Each key as `f` makes it, whatever its kind.
+    pub fn map<E: EachKey>(self, f: &mut E) -> OffTape<Uniform<E::Out>> {
         OffTape {
             vocab: self.vocab,
-            argmax: f(self.argmax),
-            argmax_dual_write: f(self.argmax_dual_write),
-            logprobs: f(self.logprobs),
-            grammar_mask: f(self.grammar_mask),
-            sampler: self.sampler.map(&mut f),
-            sampler_telemetry: self.sampler_telemetry.map(&mut f),
-            chain_advance: f(self.chain_advance),
-            mtp_chain: self.mtp_chain.map(&mut f),
-            select_rows: self.select_rows.map(&mut f),
+            argmax: f.key(self.argmax),
+            argmax_dual_write: f.key(self.argmax_dual_write),
+            logprobs: f.key(self.logprobs),
+            grammar_mask: f.key(self.grammar_mask),
+            sampler: self.sampler.map(f),
+            sampler_telemetry: self.sampler_telemetry.map(f),
+            chain_advance: f.key(self.chain_advance),
+            mtp_chain: self.mtp_chain.map(|k| f.key(k)),
+            select_rows: self.select_rows.map(|k| f.key(k)),
             vocab_suffix: self.vocab_suffix.map(|s| SuffixKernels {
                 suffix: s.suffix,
-                qmv: s.qmv.map(|rows| rows.into_iter().map(&mut f).collect()),
-                argmax: f(s.argmax),
+                qmv: s
+                    .qmv
+                    .map(|rows| rows.into_iter().map(|k| f.key(k)).collect()),
+                argmax: f.key(s.argmax),
             }),
-            dflash2_accept: self.dflash2_accept.map(&mut f),
+            dflash2_accept: self.dflash2_accept.map(|k| f.key(k)),
             dflash2_sampling: self.dflash2_sampling.map(|s| TargetSampling {
-                mass: f(s.mass),
-                search: f(s.search),
-                draw: f(s.draw),
+                mass: f.key(s.mass),
+                search: f.key(s.search),
+                draw: f.key(s.draw),
             }),
         }
     }
@@ -582,12 +657,12 @@ impl<const N: usize> OffTapePipeline<N> {
     /// }
     /// ```
     pub fn new<M: Tabled<N>>(device: &Device, kernel: &Baked<M>) -> Result<Self, MetalStreamError> {
-        let name = format!("{}.{}", kernel.library, kernel.function);
+        let name = format!("{}.{}", M::SHADER, kernel.function());
         let fail =
             |what: &str| MetalStreamError::ShaderCompilationFailed(format!("{name}: {what}"));
-        let library = load_baked_library(device, kernel.metallib).map_err(|e| fail(&e))?;
+        let library = load_baked_library(device, kernel.metallib()).map_err(|e| fail(&e))?;
         let function = library
-            .newFunctionWithName(&NSString::from_str(kernel.entry))
+            .newFunctionWithName(&NSString::from_str(&kernel.entry()))
             .ok_or_else(|| fail("function missing"))?;
         let turn = crate::specialized_pipeline_cache::pipeline_build_turn();
         let pipeline = device

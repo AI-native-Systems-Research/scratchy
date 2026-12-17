@@ -3314,8 +3314,33 @@ pub struct BakedKernel {
     pub constants: &'static [ConstantValue],
     /// The metallib of the bake compile that holds the kernel, with the rest of its batch.
     pub metallib: &'static BakedMetallib,
-    /// The kernel's function in `metallib`.
-    pub entry: &'static str,
+    /// The namespace `metallib` holds the kernel's `function` in.
+    pub namespace: BakedNamespace,
+}
+
+impl BakedKernel {
+    /// Its function's name in its metallib.
+    pub fn entry(&self) -> String {
+        self.namespace.entry(self.function)
+    }
+}
+
+/// The namespace a bake compile includes one of its kernels in, the `i`-th of its batch: `k<i>`
+/// ([`crate::aot::bake`]), which a metallib's function is named under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct BakedNamespace(pub u16);
+
+impl BakedNamespace {
+    /// The name of `function` under it in its metallib.
+    pub fn entry(self, function: &str) -> String {
+        format!("{self}::{function}")
+    }
+}
+
+impl std::fmt::Display for BakedNamespace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "k{}", self.0)
+    }
 }
 
 /// A bake compile's metallib as the binary holds it: one zstd frame, compressed against the

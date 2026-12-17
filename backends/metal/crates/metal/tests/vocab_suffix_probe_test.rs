@@ -11,13 +11,13 @@
 #![cfg(target_os = "macos")]
 
 use objc2_metal::{MTLBuffer as _, MTLSize};
-use scratchy_target_metal::aot::{baked_build, baked_kernels};
+use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::kernel_bindings::{ArgmaxSplit, SuffixQmv};
 use scratchy_target_metal::mtl4_dispatch::{
     Device, Mtl4DispatchBatch, shared_slice, shared_zeroed,
 };
-use scratchy_target_metal::off_tape::{Baked, OffTapePipeline, Tabled, VocabSuffix};
+use scratchy_target_metal::off_tape::{Key, OffTapePipeline, Tabled, VocabSuffix};
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
@@ -75,13 +75,9 @@ fn qmv_key(n: u32, m: u32) -> (PipelineKey, QmvKernel) {
     (PipelineKey::new("quantized_qmv", name, constants), kernel)
 }
 
-/// `key`'s kernel, baked, typed as a kernel of kind `M` (`N` binding slots), as a pipeline.
-fn off_tape<M: Tabled<N>, const N: usize>(
-    device: &Device,
-    key: &PipelineKey,
-) -> OffTapePipeline<N> {
-    let kernel = Baked::<M>::new(baked_kernels(std::slice::from_ref(key))[0]);
-    OffTapePipeline::new(device, &kernel).expect("pipeline")
+/// `key`'s kernel, baked, a kernel of kind `M` (`N` binding slots), as a pipeline.
+fn off_tape<M: Tabled<N>, const N: usize>(device: &Device, key: &Key<M>) -> OffTapePipeline<N> {
+    OffTapePipeline::new(device, &key.bake()).expect("pipeline")
 }
 
 #[test]

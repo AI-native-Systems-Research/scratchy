@@ -449,10 +449,11 @@ fn constant_slot(src: &str, macro_name: &str) -> u16 {
 }
 
 /// The kernels the host binds as one: kernels of one shader that declare the same binding slots
-/// (`build.rs` holds them to it), any of which a host dispatch site may hold. Each is generated
-/// as one kind ([`write_kernel_bindings_rs`]) under its name: a vocabulary suffix's matvec, every
-/// matvec `VocabSuffix::qmv_kernel` picks.
-const TABLED_GROUPS: &[(&str, &str, &[&str])] = &[(
+/// (`build.rs` holds them to it), any of which a host dispatch site may hold, and the type of a
+/// symbol of one of them — a value naming its kernel by what picks it, as every matvec
+/// `VocabSuffix::qmv_kernel` picks is named by its `QmvSymbol`. Each is generated as one kind
+/// ([`write_kernel_bindings_rs`]) under its name: a vocabulary suffix's matvec.
+const TABLED_GROUPS: &[(&str, &str, &[&str], &str)] = &[(
     "suffix_qmv",
     "quantized_qmv",
     &[
@@ -462,6 +463,7 @@ const TABLED_GROUPS: &[(&str, &str, &[&str])] = &[(
         "affine_qmv_tiny",
         "affine_qmv_wide",
     ],
+    "crate::tape::quantized::QmvSymbol",
 )];
 
 /// `snake_case` as `CamelCase`.
@@ -527,13 +529,14 @@ fn buffer_slots(name: &str, params: &str) -> Slots {
 }
 
 /// One kind of tabled kernel [`write_kernel_bindings_rs`] generates: its name (`snake_case`),
-/// its shader, its binding count, the symbols it is baked under, and the function-constant slot
-/// (and whether it is set) that kind of it is compiled with, if its slots depend on one.
+/// its shader, its binding count, the type of the symbols it is baked under, and the
+/// function-constant slot (and whether it is set) that kind of it is compiled with, if its slots
+/// depend on one.
 struct Kind<'a> {
     name: String,
     stem: &'a str,
     count: usize,
-    symbols: Vec<String>,
+    symbol: String,
     when: Option<(u16, bool)>,
 }
 
@@ -542,7 +545,6 @@ impl Kind<'_> {
     /// `Tabled<count>`.
     fn rust(&self, doc: &str) -> String {
         let (upper, ty) = (self.name.to_uppercase(), camel(&self.name));
-        let symbols: Vec<String> = self.symbols.iter().map(|s| format!("{s:?}")).collect();
         let when = match self.when {
             Some((slot, set)) => format!("Some(({slot}, {set}))"),
             None => "None".to_owned(),
@@ -555,28 +557,63 @@ impl Kind<'_> {
              pub struct {ty};\n\
              impl crate::off_tape::TabledKernel for {ty} {{\n    \
                  const SHADER: &'static str = {stem:?};\n    \
-                 const SYMBOLS: &'static [&'static str] = &[{symbols}];\n    \
+                 type Symbol = {symbol};\n    \
                  const WHEN: Option<(u16, bool)> = {when};\n\
              }}\n\
              impl crate::off_tape::Tabled<{count}> for {ty} {{}}\n",
             count = self.count,
             stem = self.stem,
-            symbols = symbols.join(", "),
+            symbol = self.symbol,
         )
     }
+}
+
+/// The symbol type of kernel `name` (`{doc}`), baked under `symbols`: `sym::<Kernel>`, whose
+/// values are its constants, one a symbol, named as the symbol in upper case — its one field
+/// private to `sym`, so no other value of it exists.
+fn symbol_type(name: &str, doc: &str, symbols: &[String]) -> String {
+    let ty = camel(name);
+    let mut consts = HashSet::new();
+    let values: String = (symbols.iter())
+        .map(|symbol| {
+            let upper = symbol.to_uppercase();
+            assert!(
+                consts.insert(upper.clone()),
+                "kernel `{name}`: two symbols `{upper}`"
+            );
+            format!(
+                "        /// `{symbol}`.\n        pub const {upper}: Self = Self({symbol:?});\n"
+            )
+        })
+        .collect();
+    format!(
+        "    /// A symbol {doc} is baked under.\n\
+         \x20   #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         \x20   pub struct {ty}(&'static str);\n\
+         \x20   impl {ty} {{\n{values}    }}\n\
+         \x20   impl crate::off_tape::Symbol for {ty} {{\n\
+         \x20       fn name(self) -> &'static str {{\n\
+         \x20           self.0\n\
+         \x20       }}\n\
+         \x20       fn path(self) -> String {{\n\
+         \x20           format!(\"::scratchy_target_metal::kernel_bindings::sym::{ty}::{{}}\", self.0.to_uppercase())\n\
+         \x20       }}\n\
+         \x20   }}\n"
+    )
 }
 
 /// `kernel_bindings_generated.rs`, included by `src/lib.rs` as `kernel_bindings`: for each kernel
 /// of [`TABLED_SHADERS`] (and each group of [`TABLED_GROUPS`]), its binding count — one past the
 /// highest `[[buffer(i)]]` slot its signature declares, the slots an argument table of it holds —
 /// as `<KERNEL>` in upper case, and its kind as `<Kernel>` in camel case: a
-/// `off_tape::TabledKernel` naming its shader and every symbol its `SCRATCHY_KERNEL`
-/// instantiations bake it under (itself, a kernel with none), and `off_tape::Tabled<count>`. A
-/// kernel declaring slots under `#if <macro>` (`#define <macro> SCRATCHY_CONSTANT_<i>`) has
-/// `<KERNEL>_<MACRO>` / `<Kernel><Macro>` too — its kind with constant `i` set, the base kind
-/// with it unset. A baked kernel is typed by its kind only where the symbol and constants it was
-/// baked with are that kind's (`off_tape::Baked::new`), and a pipeline of it has its kind's count
-/// (`OffTapePipeline::new`), so a host table binds every slot of the kernel it dispatches.
+/// `off_tape::TabledKernel` naming its shader and the type of its symbols — `sym::<Kernel>`, whose
+/// values are the symbols its `SCRATCHY_KERNEL` instantiations bake it under (itself, a kernel
+/// with none) — and `off_tape::Tabled<count>`. A kernel declaring slots under `#if <macro>`
+/// (`#define <macro> SCRATCHY_CONSTANT_<i>`) has `<KERNEL>_<MACRO>` / `<Kernel><Macro>` too — its
+/// kind with constant `i` set, the base kind with it unset, both of its symbols. A baked kernel of
+/// a kind is made from one of that kind's symbols (`off_tape::Baked::new`), so no kernel of another
+/// is one, and a pipeline of it has its kind's count (`OffTapePipeline::new`), so a host table
+/// binds every slot of the kernel it dispatches.
 fn write_kernel_bindings_rs(out_dir: &Path, shader_dir: &Path) {
     let mut s = String::from(
         "// SPDX-License-Identifier: Apache-2.0\n\
@@ -584,6 +621,11 @@ fn write_kernel_bindings_rs(out_dir: &Path, shader_dir: &Path) {
     );
     let mut seen = HashSet::new();
     let mut kinds: Vec<Kind> = Vec::new();
+    let mut sym = String::from(
+        "/// The symbols each tabled kernel is baked under, one type a kernel: a kind's\n\
+         /// [`TabledKernel::Symbol`](crate::off_tape::TabledKernel::Symbol).\n\
+         pub mod sym {\n",
+    );
     let count = |slots: &[usize]| slots.iter().max().map_or(0, |&m| m + 1);
     for stem in TABLED_SHADERS {
         let file = shader_dir.join(format!("{stem}.metal"));
@@ -603,12 +645,14 @@ fn write_kernel_bindings_rs(out_dir: &Path, shader_dir: &Path) {
                 symbols.push(name.clone());
             }
             let doc = format!("`{name}` (`{stem}.metal`)");
+            sym.push_str(&symbol_type(&name, &doc, &symbols));
+            let symbol = format!("sym::{}", camel(&name));
             let slot = under.as_ref().map(|(m, _)| constant_slot(&src, m));
             let kind = Kind {
                 name: name.clone(),
                 stem,
                 count: count(&always),
-                symbols: symbols.clone(),
+                symbol: symbol.clone(),
                 when: slot.map(|slot| (slot, false)),
             };
             s.push_str(&kind.rust(&doc));
@@ -619,14 +663,14 @@ fn write_kernel_bindings_rs(out_dir: &Path, shader_dir: &Path) {
                     name: format!("{name}_{}", macro_name.to_lowercase()),
                     stem,
                     count: count(&all),
-                    symbols,
+                    symbol,
                     when: Some((slot, true)),
                 };
                 s.push_str(&kind.rust(&format!("{doc} with its slots under `#if {macro_name}`")));
             }
         }
     }
-    for (group, stem, members) in TABLED_GROUPS {
+    for (group, stem, members, symbol) in TABLED_GROUPS {
         let of: Vec<&Kind> = (members.iter())
             .map(|m| {
                 (kinds.iter())
@@ -643,11 +687,13 @@ fn write_kernel_bindings_rs(out_dir: &Path, shader_dir: &Path) {
             name: (*group).to_owned(),
             stem,
             count,
-            symbols: of.iter().flat_map(|k| k.symbols.clone()).collect(),
+            symbol: (*symbol).to_owned(),
             when: None,
         };
         s.push_str(&kind.rust(&format!("`{group}` (any of `{}`)", members.join("`, `"))));
     }
+    sym.push_str("}\n");
+    s.push_str(&sym);
     std::fs::write(out_dir.join("kernel_bindings_generated.rs"), s)
         .expect("write kernel_bindings_generated.rs");
 }

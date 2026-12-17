@@ -23,8 +23,8 @@ use crate::specialized_pipeline_cache::{
 use crate::stream::MetalStreamError;
 use crate::tape::constants::TapeVariant;
 use crate::tape::lowered::{
-    BakedDictionary, BakedKernel, BakedMetallib, Gemm, LoweredMetalTape, MetalDtype, TapeCommand,
-    baked,
+    BakedDictionary, BakedKernel, BakedMetallib, BakedNamespace, Gemm, LoweredMetalTape,
+    MetalDtype, TapeCommand, baked,
 };
 
 /// A library whose kernels compile only in the bake ([`bake`]).
@@ -168,7 +168,7 @@ pub fn bake_keys<L: crate::tape::lowered::SourceLayer>(
 #[derive(Clone)]
 pub struct BakedEntry {
     pub metallib: Arc<[u8]>,
-    pub entry: String,
+    pub namespace: BakedNamespace,
 }
 
 /// What one [`bake`] compiled.
@@ -220,14 +220,21 @@ pub fn bake(keys: &[PipelineKey]) -> Bake {
                 kept_compile(hash, library, &source, &flags).into()
             });
             let entries = batch.iter().enumerate().map(|(i, (key, _))| {
-                let entry = format!("k{i}::{}", key.kernel_name);
+                let namespace = BakedNamespace(u16::try_from(i).expect("a batch's kernels"));
+                let entry = namespace.entry(key.kernel_name);
                 let named = metallib.windows(entry.len()).any(|w| w == entry.as_bytes());
                 assert!(
                     named || metallib.is_empty(),
                     "bake: no instantiation of `{library}.metal` is named `{entry}`"
                 );
                 let metallib = metallib.clone();
-                (*key, BakedEntry { metallib, entry })
+                (
+                    *key,
+                    BakedEntry {
+                        metallib,
+                        namespace,
+                    },
+                )
             });
             entries.collect()
         })
@@ -265,7 +272,8 @@ fn batch_source(library: &str, batch: &[(&PipelineKey, Macros)]) -> String {
         .map(|h| format!("#include {h}\n"))
         .collect();
     for (i, (_, macros)) in batch.iter().enumerate() {
-        let ns = ("SCRATCHY_NS".to_owned(), format!("k{i}"));
+        let namespace = BakedNamespace(u16::try_from(i).expect("a batch's kernels"));
+        let ns = ("SCRATCHY_NS".to_owned(), namespace.to_string());
         let macros = || macros.iter().chain([&ns]);
         source.extend(macros().map(|(name, value)| format!("#define {name} {value}\n")));
         source += &format!("namespace SCRATCHY_NS {{\n#include \"{library}.metal\"\n}}\n");
@@ -392,7 +400,7 @@ pub fn baked_kernels(keys: &[PipelineKey]) -> Vec<BakedKernel> {
             function: key.kernel_name,
             constants: baked(key.constants.clone()),
             metallib: by_ptr[&Arc::as_ptr(&kernel.metallib).cast::<u8>()],
-            entry: Box::leak(kernel.entry.into_boxed_str()),
+            namespace: kernel.namespace,
         })
         .collect()
 }

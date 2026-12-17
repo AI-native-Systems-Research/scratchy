@@ -14,6 +14,7 @@ use objc2_metal::{
     MTL4Compiler, MTL4CompilerDescriptor, MTL4ComputePipelineDescriptor,
     MTL4LibraryFunctionDescriptor, MTLComputePipelineState, MTLDevice, MTLLibrary,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -123,7 +124,7 @@ impl SpecializedPipelineCache {
     fn baked_function(
         &self,
         key: &PipelineKey,
-    ) -> Result<Option<(Library, &'static str)>, MetalStreamError> {
+    ) -> Result<Option<(Library, Cow<'static, str>)>, MetalStreamError> {
         let Baked { libraries, kernels } = &mut *self.baked.lock().unwrap();
         let Some(k) = kernels.get(key) else {
             return Ok(None);
@@ -134,13 +135,13 @@ impl SpecializedPipelineCache {
                 let library = load_baked_library(&self.device, k.metallib).map_err(|e| {
                     MetalStreamError::ShaderCompilationFailed(format!(
                         "load baked `{}`: {e}",
-                        k.entry
+                        k.entry()
                     ))
                 })?;
                 slot.insert(library).clone()
             }
         };
-        Ok(Some((library, k.entry)))
+        Ok(Some((library, Cow::Owned(k.entry()))))
     }
 
     pub fn len(&self) -> usize {
@@ -168,7 +169,7 @@ impl SpecializedPipelineCache {
             self.baked_function(key)?
         } else if key.constants.is_empty() {
             let library = self.libraries.get(key.library_name).cloned();
-            library.map(|library| (library, key.kernel_name))
+            library.map(|library| (library, Cow::Borrowed(key.kernel_name)))
         } else {
             None
         };
@@ -182,7 +183,7 @@ impl SpecializedPipelineCache {
         // MTL4 function-descriptor chain: the library function (library + entry-point name) in
         // the descriptor the compiler consumes, which carries the MTL4 dispatch-support flag.
         let lib_fn_desc = MTL4LibraryFunctionDescriptor::new();
-        lib_fn_desc.setName(Some(&NSString::from_str(function)));
+        lib_fn_desc.setName(Some(&NSString::from_str(&function)));
         lib_fn_desc.setLibrary(Some(&library));
         let pipe_desc = MTL4ComputePipelineDescriptor::new();
         let lib_fn_super: &::objc2_metal::MTL4FunctionDescriptor = &lib_fn_desc;
