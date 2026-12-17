@@ -10,7 +10,7 @@
 //! different units are never added; and a halving of any leaf's count is worth about the same.
 //!
 //! The anchors carry the definition that took them, a hash of this crate's source: a change to a
-//! meter re-takes them at the same commit (`purity epoch`), or the tests fail.
+//! meter re-takes them at the same commit (`purity bless`), or the tests fail.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -56,7 +56,7 @@ pub(crate) fn current_epoch(repo: &Path) -> Epoch {
     assert_eq!(
         epoch.definition, now,
         "{EPOCH}: the meters changed since the anchors were taken at {}; re-take them there under \
-         the current definition: `cargo run -p scratchy-purity -- epoch`",
+         the current definition: `cargo run -p scratchy-purity -- bless`",
         epoch.commit
     );
     epoch
@@ -168,4 +168,39 @@ pub(crate) fn uber(totals: &BTreeMap<Leaf, usize>, anchors: &BTreeMap<Leaf, usiz
         .collect();
     let total = components.iter().map(|(_, s)| s).sum::<f64>() / components.len() as f64;
     Uber { components, total }
+}
+
+/// The score's file, from the repository root: the purity a change claims. `bless` writes it and
+/// the tests fail unless it is the measured one, so every change that moves purity carries its
+/// score in its diff, and `git log -p` of the file is the metric's history.
+pub(crate) const SCORE: &str = "crates/testing/purity/score.txt";
+
+/// The score file's text for leaf totals `totals`: the uber metric, each component, and each
+/// leaf's total.
+pub(crate) fn render(totals: &BTreeMap<Leaf, usize>, anchors: &BTreeMap<Leaf, usize>) -> String {
+    let u = uber(totals, anchors);
+    let mut text = format!("{:.2}\tuber\n", u.total);
+    for (c, s) in &u.components {
+        text.push_str(&format!("{s:.2}\t{}\n", c.name()));
+    }
+    for (leaf, n) in totals {
+        text.push_str(&format!("{n}\t{}\n", leaf.file_name()));
+    }
+    text
+}
+
+/// Write the score of the working tree's pins against its anchors.
+pub(crate) fn write_score(repo: &Path) {
+    let epoch = current_epoch(repo);
+    let totals: BTreeMap<Leaf, usize> = Leaf::ALL
+        .into_iter()
+        .map(|leaf| {
+            let pins = debt::read(repo, leaf)
+                .unwrap_or_else(|| panic!("{}: no pin file", leaf.file_name()));
+            (leaf, debt::total(&pins))
+        })
+        .collect();
+    let path = repo.join(SCORE);
+    std::fs::write(&path, render(&totals, &epoch.anchors))
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }

@@ -5,7 +5,8 @@
 //!   *owner* (the item holding the site), never by line, and pinned exactly in `debt/<leaf>.txt`.
 //! - **The gate** has two halves. The crate's tests fail when a leaf's measured sites differ
 //!   from its pin in either direction: a new site is a regression, and a fixed one must lower the
-//!   pin so no later change can add it back. `purity report <base>` measures the base with the
+//!   pin so no later change can add it back. They also fail unless `score.txt`, the score the
+//!   change claims, is the score of what they measured. `purity report <base>` measures the base with the
 //!   same meters and fails on a regression against it, so a pin cannot be raised to make the first
 //!   half pass, and a sharper meter moves the base with it.
 //! - **The uber metric** is for humans: each leaf's progress since the epoch,
@@ -204,10 +205,24 @@ pub(crate) fn check(repo: &Path) -> Vec<String> {
         }
         failures.push(msg);
     }
+    // The score the change claims is the score of what was measured.
+    let totals: BTreeMap<Leaf, usize> = measured
+        .iter()
+        .map(|(leaf, by_key)| (*leaf, debt::total(&debt::counts(by_key))))
+        .collect();
+    let scored = score::render(&totals, &score::current_epoch(repo).anchors);
+    let path = repo.join(score::SCORE);
+    let claimed = std::fs::read_to_string(&path).unwrap_or_default();
+    if claimed != scored {
+        failures.push(format!(
+            "{}: claims\n{claimed}\nmeasured\n{scored}\nwrite it with `cargo run -p scratchy-purity -- bless`",
+            score::SCORE
+        ));
+    }
     failures
 }
 
-/// The command line: `check`, `bless`, `epoch` or `report <base-rev>`. Returns the process's exit
+/// The command line: `check`, `bless`, `epoch <rev>` or `report <base-rev>`. Returns the process's exit
 /// code.
 pub fn cli(args: &[String]) -> std::process::ExitCode {
     let repo = repo();
@@ -224,28 +239,36 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
         [cmd] if cmd == "bless" => {
             let measured = measure(&repo);
             debt::write_all(&repo, &measured);
-            println!("pinned {} leaves under {}", measured.len(), debt::DIR);
-            std::process::ExitCode::SUCCESS
-        }
-        [cmd] if cmd == "epoch" => {
             let at = score::read_epoch(&repo).commit;
             score::write_epoch(&repo, &at);
-            println!("re-took the anchors at {at}: {}", score::EPOCH);
+            score::write_score(&repo);
+            println!(
+                "pinned {} leaves under {}, took the anchors at {at}, scored them in {}",
+                measured.len(),
+                debt::DIR,
+                score::SCORE
+            );
             std::process::ExitCode::SUCCESS
         }
         [cmd, rev] if cmd == "epoch" => {
             score::write_epoch(&repo, rev);
-            println!("took the anchors at {rev}: {}", score::EPOCH);
+            score::write_score(&repo);
+            println!(
+                "took the anchors at {rev}: {}, {}",
+                score::EPOCH,
+                score::SCORE
+            );
             std::process::ExitCode::SUCCESS
         }
         [cmd, base] if cmd == "report" => report::run(&repo, base),
         _ => {
             eprintln!(
-                "usage: cargo run -p scratchy-purity -- check | bless | epoch [<rev>] | report <base-rev>\n\
-                 check   fail when a leaf's measured sites differ from its pin\n\
-                 bless   pin every leaf at the tree's measured sites\n\
-                 epoch   re-take the uber metric's anchors at their commit (or move them to <rev>),\n\
-                         under the current definition\n\
+                "usage: cargo run -p scratchy-purity -- check | bless | epoch <rev> | report <base-rev>\n\
+                 check   fail when a leaf's measured sites differ from its pin, or the score from\n\
+                         score.txt\n\
+                 bless   pin every leaf at the tree's measured sites, re-take the anchors at their\n\
+                         commit under the current definition, and write the score\n\
+                 epoch   move the anchors to <rev>, and write the score\n\
                  report  compare the pins with <base-rev> under the current definition, print the\n\
                          metric, fail on a regression"
             );

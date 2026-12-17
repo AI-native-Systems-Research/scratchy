@@ -164,9 +164,10 @@ jobs:
 
       # The purity metric (crates/testing/purity) reads every workspace's source, kernels and
       # manifests, and the root workspace's `cargo metadata` (target neutrality), so it runs
-      # here. Its tests fail when a leaf's sites differ from its pin. The report measures the
-      # commit before this one (the base, on a PR's merge ref) with this tree's meters, fails on a
-      # regression against it, and writes the metric to the job summary.
+      # here. Its tests fail when a leaf's sites differ from its pin, or score.txt (the purity
+      # the change claims) from the measured score. The report measures the commit before this one
+      # (the base, on a PR's merge ref) with this tree's meters, fails on a regression against it,
+      # and writes the metric to the job summary.
       - name: Purity metric
         # `shell: bash` runs with pipefail, so the report's verdict survives the `tee`.
         shell: bash
