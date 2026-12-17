@@ -89,7 +89,8 @@ pub struct LoadCx<'a> {
 }
 
 /// What a target's emission of one canonical model reads: the model, its facts and fused graph,
-/// the workload points it compiles, and the shared emission of its weights struct.
+/// the workload points it compiles, and the shared emission of its weights struct and its
+/// `CanonicalParams` impl.
 pub struct ModelCx<'a> {
     pub program: &'a Program,
     pub model: &'a ModelParams,
@@ -102,6 +103,8 @@ pub struct ModelCx<'a> {
     /// Where a bake writes its device inputs when the build asked (`superdsc-dump`); `None`
     /// writes nothing.
     pub dump_dir: Option<&'a Path>,
+    /// The model's `CanonicalParams` impl (its `FACTS`), for a target whose emitted code reads it.
+    pub canonical_params_impl: &'a TokenStream,
     /// The shared struct emission over an accessor set (`None`: no accessors) and the dims its
     /// fields' handles are typed by.
     pub struct_with: &'a dyn Fn(

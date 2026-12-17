@@ -363,8 +363,14 @@ mod imp {
 
         // ── pools, sized from the loaded model (no per-arch constants) ──
         let layers = model.num_hidden_layers() as usize;
-        // The model's compiled KV row, across its K and V stores (none: it caches no attention).
-        let row = model.kv_row();
+        // The one stated KV row: a latent model's (its whole row in K, nothing in V), else the
+        // dense kv heads × head dim in each.
+        let row = model
+            .latent_kv_row()
+            .unwrap_or(scratchy_forward_compiler::KvRow::per_head(
+                model.num_key_value_heads() as usize,
+                model.head_dim() as usize,
+            ));
         let kv_layers = model.kv_layer_geometry();
         // Hybrid KV (every model with sliding-window layers): the SAME shared layout the worker
         // builds — `compute_hybrid_kv_layout` over the compiled per-layer geometry
@@ -385,8 +391,8 @@ mod imp {
                 NUM_BLOCKS,
                 BLOCK_SIZE,
                 scratchy_target_metal::kv_cache::BlockElems {
-                    k: row.map_or(0, |r| r.k_elems()) * BLOCK_SIZE,
-                    v: row.map_or(0, |r| r.v_elems()) * BLOCK_SIZE,
+                    k: row.k_elems() * BLOCK_SIZE,
+                    v: row.v_elems() * BLOCK_SIZE,
                 },
                 NUM_BLOCKS.max(1),
                 // Page-unified elems on the hybrid path (uniform size, so

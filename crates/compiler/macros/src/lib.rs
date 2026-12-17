@@ -1226,21 +1226,39 @@ pub fn compile_carrier(
                 }
             }
         };
-        // Per-variant KV rows, each read off its variant's `FACTS` (`KvRow::of`).
-        let kv_row_tokens = {
-            let arms = arch_dispatch_arms.iter().map(|a| {
-                let variant_ident = pascal_case(&a.model_ident);
-                let model_ident = &a.model_ident;
-                quote! {
-                    Weights::#variant_ident(_) => ::scratchy_forward_compiler::KvRow::of(
-                        <#model_ident::Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS,
-                    ),
-                }
-            });
-            quote! {
-                fn kv_row(&self) -> ::core::option::Option<::scratchy_forward_compiler::KvRow> {
-                    match self {
-                        #(#arms)*
+        // Per-variant latent KV rows: a multi-head latent attention's cached row, from the mint its
+        // facts carry (`codegen::mla_of`). Emitted only when some variant caches one.
+        let latent_kv_row_tokens = {
+            let stores = |a: &DispatchArm| {
+                let sm = solved.iter().find(|sm| a.model_ident == sm.mod_name);
+                sm.and_then(|sm| codegen::mla_of(&sm.fuf, sm.model))
+                    .map(|mla| (mla.row() as usize, mla.values().store_lanes() as usize))
+            };
+            match arch_dispatch_arms.iter().all(|a| stores(a).is_none()) {
+                true => proc_macro2::TokenStream::new(),
+                false => {
+                    let arms = arch_dispatch_arms.iter().map(|a| {
+                        let variant_ident = pascal_case(&a.model_ident);
+                        let body = match stores(a) {
+                            Some((k, v)) => quote! {
+                                ::core::option::Option::Some(::scratchy_forward_compiler::KvRow {
+                                    kv_heads: 1,
+                                    k_lanes: #k,
+                                    v_lanes: #v,
+                                })
+                            },
+                            None => quote! { ::core::option::Option::None },
+                        };
+                        quote! { Weights::#variant_ident(_) => #body, }
+                    });
+                    quote! {
+                        fn latent_kv_row(
+                            &self,
+                        ) -> ::core::option::Option<::scratchy_forward_compiler::KvRow> {
+                            match self {
+                                #(#arms)*
+                            }
+                        }
                     }
                 }
             }
@@ -1495,7 +1513,7 @@ pub fn compile_carrier(
             #recurrent_state_tokens
             #kv_layer_geometry_tokens
             #spec_drafts_tokens
-            #kv_row_tokens
+            #latent_kv_row_tokens
             #rope_on_read_tokens
             #head_tokens
         };

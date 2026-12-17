@@ -682,16 +682,27 @@ fn kv_per_block_bytes(model: &dyn scratchy_target_metal::MetalWeights, block_siz
     ))
 }
 
-/// One paged block of one layer of `model`'s pool, in each of its K and V stores (its
-/// compiled `kv_row`).
+/// The KV row `model`'s pool holds one token of one layer as, across its K and V stores: its
+/// stated latent row (`ScratchyWeights::latent_kv_row`, a multi-head latent attention's), else its
+/// attention's KV heads × head dim in each. The one reader of a model's KV geometry for the pool.
+fn kv_row(model: &dyn scratchy_target_metal::MetalWeights) -> scratchy_forward_compiler::KvRow {
+    model
+        .latent_kv_row()
+        .unwrap_or(scratchy_forward_compiler::KvRow::per_head(
+            model.num_key_value_heads() as usize,
+            model.head_dim() as usize,
+        ))
+}
+
+/// One paged block of one layer of `model`'s pool, in each of its K and V stores ([`kv_row`]).
 fn store_block(
     model: &dyn scratchy_target_metal::MetalWeights,
     block_size: usize,
 ) -> scratchy_target_metal::kv_cache::BlockElems {
-    let row = model.kv_row();
+    let row = kv_row(model);
     scratchy_target_metal::kv_cache::BlockElems {
-        k: row.map_or(0, |r| r.k_elems()) * block_size,
-        v: row.map_or(0, |r| r.v_elems()) * block_size,
+        k: row.k_elems() * block_size,
+        v: row.v_elems() * block_size,
     }
 }
 
@@ -708,7 +719,7 @@ fn pool_bytes_per_token(
         model
             .kv_cache_layers()
             .map_or(model.num_hidden_layers() as usize, <[u32]>::len),
-        model.kv_row(),
+        kv_row(model),
         dense_elem_bytes,
     )
 }
@@ -828,7 +839,7 @@ fn draft_block_bytes(
     let lent = match scratch {
         DraftScratch::Own => 0,
         DraftScratch::Target => {
-            (model.kv_row()).map_or(0, scratchy_target_metal::kv_int8::scratch_bytes_per_token)
+            scratchy_target_metal::kv_int8::scratch_bytes_per_token(kv_row(model))
         }
     };
     let per_token = pool_bytes_per_token(model, codec, METAL_KV_ELEM_BYTES).saturating_sub(lent);
@@ -1594,7 +1605,7 @@ impl MetalWorker {
                 self.draft_is_head()
                     && int8_kv(target)
                     && int8_kv(draft)
-                    && target.kv_row() == draft.kv_row()
+                    && kv_row(target) == kv_row(draft)
             }
             _ => false,
         };
@@ -6338,9 +6349,19 @@ impl Worker for MetalWorker {
     }
 
     fn kv_block_bytes(&self, block: scratchy_core_common::KvBlockTokens) -> Option<usize> {
-        // This worker's pool states its own block, from the model's compiled KV row, codec and
-        // layout — the same cost the draft split in `determine_available_memory` divides by.
-        Some(target_block_bytes(self.model.as_deref()?, block))
+        // A uniform int8 model's blocks are codes, and a hybrid
+        // model's are group-shared pages plus its int8 global store — not
+        // the dense rows the engine would derive. The same cost the draft split
+        // in `determine_available_memory` divides by.
+        // A Gated-DeltaNet hybrid's dense pool holds its attention layers alone, which the
+        // engine's every-layer row would overcount; a latent attention's pool holds its latent
+        // rows (`latent_kv_row`), which the config's heads do not describe.
+        let model = self.model.as_deref()?;
+        (int8_kv(model)
+            || hybrid_kv_layout(model, block, METAL_KV_ELEM_BYTES).is_some()
+            || model.kv_cache_layers().is_some()
+            || model.latent_kv_row().is_some())
+        .then(|| target_block_bytes(model, block))
     }
 
     fn kv_layer_geometry(&self) -> Option<Vec<scratchy_core_config::LayerKvGeometry>> {

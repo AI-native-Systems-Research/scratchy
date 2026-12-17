@@ -842,14 +842,18 @@ impl Vision {
 /// A multi-head latent attention's geometry: `heads` query heads, each a `nope`-wide part and a
 /// `rope`-wide rotated part, over one cached row per token of a `latent`-wide compressed latent
 /// then a `rope`-wide shared key; each head's attended latent decompresses to `value` lanes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mla {
     heads: QueryHeads,
     latent: LatentRank,
     nope: HeadDim,
     rope: RotDim,
     value: HeadDim,
+    scale: AttnScale,
 }
+
+// Its scale is finite (`AttnScale`'s law), so equality is reflexive.
+impl Eq for Mla {}
 
 /// A law [`Mla::new`] refuses a geometry by, with the numbers that broke it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -878,6 +882,7 @@ impl Mla {
         nope: HeadDim,
         rope: RotDim,
         value: HeadDim,
+        scale: AttnScale,
     ) -> Result<Self, MlaLaw> {
         if !rope.get().is_multiple_of(2) {
             return Err(MlaLaw::OddRope { rope: rope.get() });
@@ -888,6 +893,7 @@ impl Mla {
             nope,
             rope,
             value,
+            scale,
         })
     }
     /// The query heads.
@@ -909,6 +915,10 @@ impl Mla {
     /// A head's value width.
     pub const fn value(self) -> HeadDim {
         self.value
+    }
+    /// The softmax scale.
+    pub const fn scale(self) -> AttnScale {
+        self.scale
     }
     /// One query head's width: its un-rotated then its rotated part.
     pub const fn q_head(self) -> u32 {

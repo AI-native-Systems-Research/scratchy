@@ -958,7 +958,6 @@ fn mla_attend(
     splitk_scratch_bytes: &mut u32,
 ) -> Result<Vec<LoweredCommand>, LoweringError> {
     use super::kernel_constants::MlaReach;
-    let scale = super::ids::AttnScale(attention(p)?.scale().get());
     let reach = match lse {
         Some(_) => MlaReach::Prefix,
         None => MlaReach::Causal,
@@ -1022,7 +1021,6 @@ fn mla_attend(
                 attend: Some(super::kernel_constants::MlaAttend {
                     kernel: super::kernel_constants::MlaAttendKernel::Tiles(tiles),
                     reach,
-                    scale,
                 }),
                 row: None,
             }
@@ -1051,7 +1049,6 @@ fn mla_attend(
             attend: Some(super::kernel_constants::MlaAttend {
                 kernel: super::kernel_constants::MlaAttendKernel::Rows(tiling),
                 reach,
-                scale,
             }),
             row: None,
         }
@@ -1309,7 +1306,7 @@ fn mla_own_rows(
         head_dim: super::ids::HeadDim(head),
         num_q_heads: NumQHeads(heads),
         num_kv_heads: super::ids::NumKvHeads(heads),
-        attn_scale: super::ids::AttnScale(attention(p)?.scale().get()),
+        attn_scale: super::ids::AttnScale(mla.scale().get()),
         block_size: cache.block_size,
         blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
         window: super::ids::AttnWindow(0),

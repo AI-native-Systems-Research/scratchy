@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use scratchy_core_config::{compact_kv_layer_to_tensor, compute_hybrid_kv_layout};
 use scratchy_core_model::weight::HfModelConfig;
-use scratchy_forward_compiler::{ArchLoad, HfFingerprint, hash_json_value};
+use scratchy_forward_compiler::{ArchLoad, HfFingerprint, KvRow, hash_json_value};
 use scratchy_state_decoder_gdn::pool::{GdnSeqSlots, GdnSlot, GdnStatePool};
 use scratchy_target_metal::gdn_state::GDN_SSM_STATE_DTYPE;
 use scratchy_target_metal::interpreter::metal::{
@@ -279,8 +279,12 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
         }
     };
 
-    // The model's compiled KV row, across its K and V stores (none: it caches no attention).
-    let row = model.kv_row();
+    // The one stated KV row: a latent model's (its whole row in K, nothing in V), else the
+    // dense kv heads × head dim in each.
+    let row = model.latent_kv_row().unwrap_or(KvRow::per_head(
+        model.num_key_value_heads() as usize,
+        model.head_dim() as usize,
+    ));
     let layers = model.num_hidden_layers() as usize;
 
     let cache_dtype = match model.metal_dtype() {
@@ -299,8 +303,8 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
             .collect()
     });
     let block = BlockElems {
-        k: row.map_or(0, |r| r.k_elems()) * BLOCK_SIZE,
-        v: row.map_or(0, |r| r.v_elems()) * BLOCK_SIZE,
+        k: row.k_elems() * BLOCK_SIZE,
+        v: row.v_elems() * BLOCK_SIZE,
     };
     // The worker's layout (`hybrid_kv_layout`): the model's sliding layers in groups of their own.
     let hybrid = kv_layers.and_then(|geom| {

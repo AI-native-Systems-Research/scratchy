@@ -29,37 +29,23 @@ impl LentWeight {
 }
 
 /// One token's KV row in one layer of the paged pool: `kv_heads` heads, each `k_lanes` lanes in the
-/// K store and `v_lanes` in the V store. Read off a model's facts ([`KvRow::of`]): its attention's
-/// base class, whose per-head keys and values are both the head dim, and whose latent row (a
-/// multi-head latent attention's: latent then rotated shared key) is all in K, nothing in V.
+/// K store and `v_lanes` in the V store (per-head keys and values: both the head dim; a latent
+/// attention's: its whole row, latent then rotated shared key, in K and nothing in V).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvRow {
-    kv_heads: usize,
-    k_lanes: usize,
-    v_lanes: usize,
+    pub kv_heads: usize,
+    pub k_lanes: usize,
+    pub v_lanes: usize,
 }
 
 impl KvRow {
-    /// The row `facts`' pool holds a token of one cached layer as: its attention's base class —
-    /// a rank's kv heads, each its key lanes in K and its values' stored lanes in V
-    /// ([`scratchy_ir::model_facts::Values::store_lanes`]). `None` for a model whose facts state
-    /// no attention: its pool holds no layer.
-    pub const fn of(facts: scratchy_ir::model_facts::ModelFacts) -> Option<Self> {
-        match facts.attention() {
-            Some(attention) => {
-                let class = attention.base();
-                Some(Self {
-                    kv_heads: class.kv_heads().get() as usize,
-                    k_lanes: class.head_dim().get() as usize,
-                    v_lanes: class.values().store_lanes() as usize,
-                })
-            }
-            None => None,
+    /// Per-head keys and values: `kv_heads` heads of `head_dim` lanes in each store.
+    pub const fn per_head(kv_heads: usize, head_dim: usize) -> Self {
+        Self {
+            kv_heads,
+            k_lanes: head_dim,
+            v_lanes: head_dim,
         }
-    }
-    /// The kv heads.
-    pub const fn kv_heads(self) -> usize {
-        self.kv_heads
     }
     /// The elements one token takes in the K store.
     pub const fn k_elems(self) -> usize {
@@ -123,9 +109,15 @@ pub trait ScratchyWeights: Send + Sync {
         None
     }
 
-    /// The row this model's KV pool holds a token of one cached layer as, across its K and V
-    /// stores: its facts' ([`KvRow::of`]). The macro emits it from each variant's `FACTS`.
-    fn kv_row(&self) -> Option<KvRow>;
+    /// The rows this model's KV pool holds a token of each latent layer as, when they are not
+    /// its attention's per-head keys and values: a multi-head latent attention's cached row, one
+    /// kv head of its whole row in the K store and nothing in the V store (`ModelFacts`' latent
+    /// attention, its values [`scratchy_ir::model_facts::Mla::values`]). The macro
+    /// emits it from the same mint as the facts; the default `None` keeps every other model's
+    /// pool at its `num_key_value_heads` × `head_dim`.
+    fn latent_kv_row(&self) -> Option<KvRow> {
+        None
+    }
 
     /// Spans / position-independent KV caching (`W::ROPE_ON_READ`). When
     /// true, this arch's paged attention + rope_append kernels mask

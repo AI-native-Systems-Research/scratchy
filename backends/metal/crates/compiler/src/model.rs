@@ -429,6 +429,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         workloads,
         inferred,
         tp_world_size,
+        canonical_params_impl,
         ..
     } = *cx;
     let model_facts = *cx.facts;
@@ -2686,6 +2687,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     };
 
     let items = quote! {
+        #canonical_params_impl
+
         #[cfg(scratchy_target = "metal")]
         #resolver_tokens
 

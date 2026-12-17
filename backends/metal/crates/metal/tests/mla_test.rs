@@ -568,6 +568,7 @@ impl Geom {
             mf::HeadDim::new(self.nope as u32),
             mf::RotDim::new(self.rope as u32),
             mf::HeadDim::new(self.nope as u32),
+            mf::AttnScale::new(self.scale()),
         )
         .expect("the geometry's latent attention")
     }
@@ -930,7 +931,6 @@ fn mla_attend_matches_reference() {
                     attend: Some(MlaAttend {
                         kernel: MlaAttendKernel::Rows(tiling),
                         reach,
-                        scale: ids::AttnScale(g.scale()),
                     }),
                     row: None,
                 },
@@ -1201,7 +1201,6 @@ fn mla_attend_tiles_matches_reference() {
                 attend: Some(MlaAttend {
                     kernel: MlaAttendKernel::Tiles(tile),
                     reach,
-                    scale: ids::AttnScale(g.scale()),
                 }),
                 row: None,
             },

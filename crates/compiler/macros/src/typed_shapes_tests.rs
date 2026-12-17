@@ -478,12 +478,12 @@ fn head_facts(
     model: &crate::config::ModelParams,
 ) -> scratchy_ir::model_facts::ModelFacts {
     let width = crate::codegen::target_width(program, inferred);
-    let cfg = crate::cfg::build_cfg(program, model).expect("cfg");
-    let fuf = crate::fuf::unroll(&cfg, inferred).expect("unroll");
     crate::codegen::fill_canonical_params(
         model,
         1,
-        &fuf,
+        None,
+        None,
+        &Default::default(),
         Some(width),
         crate::target::KvStore::Dense,
     )
