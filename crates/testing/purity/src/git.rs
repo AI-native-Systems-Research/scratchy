@@ -68,7 +68,7 @@ impl Checkout {
         let mut archive = git(repo)
             .args(["archive", "--format=tar", rev])
             .args(tree::Root::ALL.iter().map(|r| r.text()))
-            .arg("Cargo.toml")
+            .args(["Cargo.toml", "Cargo.lock"])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap_or_else(|e| panic!("git archive: {e}"));

@@ -98,14 +98,17 @@ pub(crate) fn source(
     });
 }
 
-/// Every identifier in `tokens`, at any depth, that is a [`RemovedName`], with its line. Only code
-/// names a crate or a type: the same word in a string literal or a comment is prose about it.
+/// Every identifier in `tokens`, at any depth, that holds a [`RemovedName`] (`CudaGraphPool`,
+/// `scratchy_target_cuda_sys`), with its line. Only code names a crate or a type: the same word
+/// in a string literal or a comment is prose about it.
 fn names(tokens: proc_macro2::TokenStream, found: &mut impl FnMut(RemovedName, usize)) {
     for t in tokens {
         match t {
-            proc_macro2::TokenTree::Ident(id) => {
-                if let Some(name) = RemovedName::ALL.iter().find(|n| id == n.text()) {
-                    found(*name, id.span().start().line);
+            proc_macro2::TokenTree::Ident(ident) => {
+                let line = ident.span().start().line;
+                let id = ident.to_string();
+                if let Some(name) = RemovedName::ALL.iter().find(|n| id.contains(n.text())) {
+                    found(*name, line);
                 }
             }
             proc_macro2::TokenTree::Group(g) => names(g.stream(), found),

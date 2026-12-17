@@ -50,7 +50,8 @@ struct Compared {
 fn compared(repo: &Path, base: &str) -> Compared {
     let epoch = score::current_epoch(repo);
     let unpinned = git::show(repo, base, score::EPOCH).is_none();
-    let measured = measure(&git::Checkout::of(repo, base).dir);
+    let checkout = git::Checkout::of(repo, base);
+    let measured = measure(&checkout.dir);
     let skill_path = repo.join(SKILL);
     let skill = std::fs::read_to_string(&skill_path)
         .unwrap_or_else(|e| panic!("{}: {e}", skill_path.display()));
@@ -88,8 +89,11 @@ fn compared(repo: &Path, base: &str) -> Compared {
                 compare(*leaf, &before, &head, &mut regressions, &mut changes);
                 if let Some(pinned) = pinned {
                     lost(
-                        repo,
-                        base,
+                        &Base {
+                            repo,
+                            rev: base,
+                            tree: &checkout.dir,
+                        },
                         *leaf,
                         pinned,
                         &before,
@@ -299,11 +303,19 @@ fn falls<'a>(from: &'a Pins, to: &Pins) -> Vec<(&'a Key, usize)> {
         .collect()
 }
 
+/// The base a change is compared with: the repository, the base's revision, and its tree checked
+/// out.
+struct Base<'a> {
+    repo: &'a Path,
+    rev: &'a str,
+    tree: &'a Path,
+}
+
 /// A counted leaf whose meter sees less of the base than the base's own pins: a regression,
-/// unless the change adds a not-site for the leaf ([`not_sites`]), the shape it no longer counts.
+/// unless the change adds a not-site for the leaf ([`not_sites`]) that proves it: the base's own
+/// meter (built from the base's tree) counts it, and this tree's does not.
 fn lost(
-    repo: &Path,
-    base: &str,
+    base: &Base,
     leaf: Leaf,
     pinned: &Pins,
     now: &Pins,
@@ -322,16 +334,35 @@ fn lost(
         first.owner,
         first.file
     );
-    let proofs = not_sites::added(repo, base, leaf);
+    let (proofs, vacuous): (Vec<_>, Vec<_>) = not_sites::added(base.repo, base.rev, leaf)
+        .into_iter()
+        .partition(|n| not_sites::counted_at_base(base.tree, n) > 0 && n.counted() == 0);
+    let named = |ns: &[not_sites::NotSite]| {
+        ns.iter()
+            .map(|n| format!("`{}/{}/{}`", not_sites::DIR, leaf.spec().stem, n.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if proofs.is_empty() {
+        let vacuous = if vacuous.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " ({} added, but the base's meter does not count it either)",
+                named(&vacuous)
+            )
+        };
         regressions.push(format!(
             "{drop}: a meter narrowed, unless a false positive was fixed, which adds the shape it \
-             no longer counts as a not-site under `{}/{}/`",
+             no longer counts, and the base's meter does, as a not-site under `{}/{}/`{vacuous}",
             not_sites::DIR,
             leaf.spec().stem
         ));
     } else {
-        unseen.push(format!("{drop}; not-sites added: {}", proofs.join(", ")));
+        unseen.push(format!(
+            "{drop}; proved by the not-sites {}",
+            named(&proofs)
+        ));
     }
 }
 
@@ -382,10 +413,9 @@ fn removed(repo: &Path, base: &str, regressions: &mut Vec<String>) {
 }
 
 /// The change's effect on the metric, as its description states it: the uber metric at the base
-/// and here, then each component and each leaf that moved. Every number in it is on a line of
-/// `score.txt` the change's own diff edits, so a merge to the base that moves one conflicts with
-/// the change, which rebases and states its block again; a merge that moves only other lines
-/// leaves the block as it was.
+/// and here, then each component and each leaf that moved. Its numbers are the base's as well as
+/// the change's, so a merge to the base that moves one makes the block stale: `purity.yml` then
+/// fails until the description states the block again, which the failure prints.
 fn effect(
     base: &score::Uber,
     head: &score::Uber,

@@ -21,6 +21,7 @@ mod lex;
 mod manifest;
 mod neutral;
 mod not_sites;
+mod plant;
 mod ratchet;
 mod report;
 mod rust;
@@ -227,7 +228,7 @@ pub(crate) fn check(repo: &Path) -> Vec<String> {
     failures
 }
 
-/// The command line: `check`, `bless`, `epoch <rev>` or `report <base-rev> [--body <file>]` or `effect <base-rev>`. Returns the process's exit
+/// The command line: `check`, `bless`, `epoch <rev>` or `report <base-rev> [--body <file>]` `effect <base-rev>` or `count <not-site>`. Returns the process's exit
 /// code.
 pub fn cli(args: &[String]) -> std::process::ExitCode {
     let repo = repo();
@@ -267,12 +268,16 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
         }
         [cmd, base] if cmd == "report" => report::run(&repo, base, None),
         [cmd, base] if cmd == "effect" => report::print_effect(&repo, base),
+        [cmd, not_site] if cmd == "count" => {
+            println!("{}", not_sites::NotSite::at(Path::new(not_site)).counted());
+            std::process::ExitCode::SUCCESS
+        }
         [cmd, base, flag, body] if cmd == "report" && flag == "--body" => {
             report::run(&repo, base, Some(Path::new(body)))
         }
         _ => {
             eprintln!(
-                "usage: cargo run -p scratchy-purity -- check | bless | epoch <rev> | report <base-rev> [--body <file>] | effect <base-rev>\n\
+                "usage: cargo run -p scratchy-purity -- check | bless | epoch <rev> | report <base-rev> [--body <file>] | effect <base-rev> | count <not-site>\n\
                  check   fail when a leaf's measured sites differ from its pin, or the score from\n\
                          score.txt\n\
                  bless   pin every leaf at the tree's measured sites, re-take the anchors at their\n\
@@ -282,7 +287,9 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
                          metric, fail on a regression; with --body, also fail unless <file> (a pull\n\
                          request's description) states the measured effect on the metric\n\
                  effect  print, alone, the markdown block a pull request's description holds\n\
-                         verbatim: the change's measured effect on the metric against <base-rev>"
+                         verbatim: the change's measured effect on the metric against <base-rev>\n\
+                 count   how many of its leaf's sites this tree's meter finds in a not-site file\n\
+                         (the report asks the base's own build)"
             );
             std::process::ExitCode::from(2)
         }

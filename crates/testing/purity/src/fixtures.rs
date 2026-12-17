@@ -8,10 +8,9 @@
 //! one member, a model config, a target home), into a scratch tree that [`crate::measure`] walks
 //! like the repository.
 
-use std::path::{Path, PathBuf};
-
 use crate::leaves::Leaf;
-use crate::{measure, not_sites};
+use crate::not_sites;
+use crate::plant::{Planted, sites_at};
 
 /// One leaf's planted example: the file, from the tree's root, and its text, and how many sites
 /// the leaf's meter finds in it.
@@ -131,8 +130,8 @@ fn of(leaf: Leaf) -> Option<Fixture> {
         Leaf::P8TargetMaterial => (
             "crates/core/fixture/src/p8_cfg.rs",
             "#[cfg(feature = \"metal\")]\nfn f() {}\nuse scratchy_target_cuda::Graph;\n\
-             // CudaGraph, in prose\nconst DENIED: &str = \"CudaGraph\";\n",
-            2,
+             struct CudaGraphPool;\n// CudaGraph, in prose\nconst DENIED: &str = \"CudaGraph\";\n",
+            3,
         ),
         Leaf::P8EnvNames => (
             "crates/fixture/src/p8_env.rs",
@@ -194,81 +193,17 @@ fn of(leaf: Leaf) -> Option<Fixture> {
     Some(Fixture { rel, text, sites })
 }
 
-/// What a measurement reads besides the fixtures: the roots, a workspace with one member in a
-/// neutral zone, a model config whose names the P7 meter looks for, and a target home.
-const SCAFFOLD: &[(&str, &str)] = &[
-    (
-        "Cargo.toml",
-        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core/fixture\"]\n",
-    ),
-    (
-        "crates/core/fixture/Cargo.toml",
-        "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
-    ),
-    ("crates/core/fixture/src/lib.rs", ""),
-    (
-        "crates/models/arch/configs/fixturearch/fixture-model.json",
-        "{\"model_type\": \"fixturemodel\"}\n",
-    ),
-    ("backends/metal/crates/.keep", ""),
-    ("tools/.keep", ""),
-];
-
-/// A scratch tree, removed when the value drops.
-struct Tree(PathBuf);
-
-impl Tree {
-    fn write(rel: &str, text: &str, root: &Path) {
-        let path = root.join(rel);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-        }
-        std::fs::write(&path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    }
-}
-
-impl Drop for Tree {
-    fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.0) {
-            eprintln!("{}: {e}", self.0.display());
-        }
-    }
-}
-
 #[test]
 fn every_meter_finds_its_planted_site() {
-    let root =
-        std::env::temp_dir().join(format!("scratchy-purity-fixtures-{}", std::process::id()));
-    if root.exists() {
-        std::fs::remove_dir_all(&root).unwrap_or_else(|e| panic!("{}: {e}", root.display()));
-    }
-    let tree = Tree(root);
     let fixtures: Vec<(Leaf, Fixture)> = Leaf::ALL
         .into_iter()
         .filter_map(|leaf| of(leaf).map(|f| (leaf, f)))
         .collect();
-    for (rel, text) in SCAFFOLD {
-        Tree::write(rel, text, &tree.0);
-    }
-    for (_, f) in &fixtures {
-        assert!(
-            !tree.0.join(f.rel).exists(),
-            "{}: two fixtures, or a fixture and the scaffold, share it",
-            f.rel
-        );
-        Tree::write(f.rel, f.text, &tree.0);
-    }
-    let measured = measure(&tree.0);
+    let measured = Planted::of("fixtures", fixtures.iter().map(|(_, f)| (f.rel, f.text))).measure();
     let wrong: Vec<String> = fixtures
         .iter()
         .filter_map(|(leaf, f)| {
-            let found: usize = measured
-                .get(leaf)
-                .into_iter()
-                .flatten()
-                .filter(|(key, _)| key.file == f.rel)
-                .map(|(_, sites)| sites.len())
-                .sum();
+            let found = sites_at(&measured, *leaf, f.rel);
             (found != f.sites).then(|| {
                 format!(
                     "{}: {found} sites in its fixture {}, which plants {}",
@@ -288,46 +223,15 @@ fn every_meter_finds_its_planted_site() {
 
 #[test]
 fn every_meter_passes_over_its_not_sites() {
-    let root =
-        std::env::temp_dir().join(format!("scratchy-purity-not-sites-{}", std::process::id()));
-    if root.exists() {
-        std::fs::remove_dir_all(&root).unwrap_or_else(|e| panic!("{}: {e}", root.display()));
-    }
-    let tree = Tree(root);
     let planted = not_sites::all(&crate::repo());
-    for (rel, text) in SCAFFOLD {
-        Tree::write(rel, text, &tree.0);
-    }
-    let mut at = Vec::new();
-    for n in &planted {
-        let content = std::fs::read_to_string(&n.path)
-            .unwrap_or_else(|e| panic!("{}: {e}", n.path.display()));
-        let Some((rel, text)) = content.split_once('\n') else {
-            panic!(
-                "{}: the first line is the path to plant it at, the rest its text",
-                n.path.display()
-            );
-        };
-        let rel = rel.trim().to_string();
-        assert!(
-            !tree.0.join(&rel).exists(),
-            "{rel}: two not-sites, or a not-site and the scaffold, share it"
-        );
-        Tree::write(&rel, text, &tree.0);
-        at.push(rel);
-    }
-    let measured = measure(&tree.0);
+    assert!(
+        !planted.is_empty(),
+        "{}: no not-sites to plant",
+        not_sites::DIR
+    );
     let counted: Vec<String> = planted
         .iter()
-        .zip(&at)
-        .filter(|(n, rel)| {
-            measured
-                .get(&n.leaf)
-                .into_iter()
-                .flatten()
-                .any(|(key, _)| key.file == **rel)
-        })
-        .map(|(n, _)| n)
+        .filter(|n| n.counted() > 0)
         .map(|n| {
             format!(
                 "{}: its meter counts the not-site {}",
@@ -336,10 +240,5 @@ fn every_meter_passes_over_its_not_sites() {
             )
         })
         .collect();
-    assert!(
-        !planted.is_empty(),
-        "{}: no not-sites to plant",
-        not_sites::DIR
-    );
     assert!(counted.is_empty(), "{}", counted.join("\n"));
 }
