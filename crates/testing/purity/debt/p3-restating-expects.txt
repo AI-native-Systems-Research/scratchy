@@ -18,5 +18,7 @@
 1	backends/spyre/crates/triton/triton-ktir/src/passes/to_ktir_emit.rs	generic_as_reduce
 2	backends/spyre/crates/triton/triton-ktir/src/passes/to_ktir_emit.rs	indirect_access_tile
 1	backends/spyre/crates/triton/triton-ktir/src/text/print.rs	print_float
+1	crates/core/tls-provider/src/lib.rs	<Active as ActiveKeyExchange>::complete
+1	crates/core/tls-provider/src/lib.rs	<X25519MlKem768 as SupportedKxGroup>::start_and_complete
 1	crates/serving/api/src/engine.rs	ExecutorPipeline::tx
 1	crates/serving/engine/src/engine_core.rs	EngineCore::step

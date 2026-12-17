@@ -1,10 +1,10 @@
-commit	1ea6179f15802ee7f951d58f25e4e1986b411b5d
+commit	221c057ae303565c7f752f52c1392ced46cf2b0e
 definition	2d569b6db372183d
 1	p1-validate-calls.txt
 8	p2-kernel-scalar-args.txt
 198	p2-kernel-numeric-constants.txt
 5	p3-mirror-comments.txt
-26	p3-restating-expects.txt
+28	p3-restating-expects.txt
 50	p3-unreachable.txt
 125	p3-debug-asserts.txt
 239	p4-refusal-variants.txt
