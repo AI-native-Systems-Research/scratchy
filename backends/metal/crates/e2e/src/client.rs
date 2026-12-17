@@ -31,7 +31,7 @@ impl Client {
         // reqwest is built with `rustls-no-provider` (see the workspace
         // manifest); without this it panics in `build()`. The binary does the
         // same in main() — tests do not run main().
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = scratchy_tls_provider::install_default();
         Self {
             inner: reqwest::Client::new(),
             base_url: base_url.trim_end_matches('/').to_string(),
