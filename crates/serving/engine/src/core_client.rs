@@ -205,7 +205,14 @@ enum PipelineMsg {
     /// would never close it — the thread would outlive the client and a join
     /// would deadlock. This message ends the loop; the thread then runs the
     /// worker's own shutdown (whose drain flushes every in-flight step).
-    Shutdown,
+    ///
+    /// The sender is the ack channel of [`InprocClient::shutdown`] when that
+    /// is how the teardown was asked for — it fires once the worker's shutdown
+    /// (the device idle, its residency released) has run, before the release
+    /// walk the executor's drop then performs — or `None` from
+    /// [`InprocClient`]'s own drop, which joins the thread instead and waits
+    /// the walk out.
+    Shutdown(Option<std::sync::mpsc::SyncSender<()>>),
 }
 
 /// ⭐ #32 (C) — THE DRAIN DOOR: the knock a deferred output's resolver sends
@@ -289,7 +296,7 @@ fn dispatch_pipeline_msg(
             if tx.send(PipelineResult::Step(carrier, result)).is_err() {
                 // The client is gone: the loop's own exit tail runs the
                 // shutdown drain.
-                return Pumped::Stop;
+                return Pumped::Stop(None);
             }
             Pumped::Ran
         }
@@ -298,7 +305,7 @@ fn dispatch_pipeline_msg(
             Pumped::Ran
         }
         PipelineMsg::Knock(cell) => Pumped::Knock(cell),
-        PipelineMsg::Shutdown => Pumped::Stop,
+        PipelineMsg::Shutdown(ack) => Pumped::Stop(ack),
     }
 }
 
@@ -320,6 +327,11 @@ fn executor_bg_loop(
     // The pending knocks, one buffer for the thread's life: a knock's drain returns only once every
     // knock it held is answered, so each knock starts from an empty set.
     let mut knocks = Vec::new();
+    // The ack a teardown was asked for, carried out of the loop by [`Pumped::Stop`] and fired
+    // by this tail once the executor's shutdown — the device idle, its residency released —
+    // has run. It fires BEFORE the executor's drop performs the release walk, so its sender
+    // ([`InprocClient::shutdown`]) can exit a one-shot process without paying that walk.
+    let mut shutdown_ack = None;
     while let Ok(msg) = rx.recv() {
         match dispatch_pipeline_msg(&mut *executor, &tx, msg) {
             Pumped::Ran => {}
@@ -336,19 +348,25 @@ fn executor_bg_loop(
                 let answered = drain_knock(&mut *executor, &mut knocks, |ex| match rx.try_recv() {
                     Ok(msg) => dispatch_pipeline_msg(ex, &tx, msg),
                     Err(TryRecvError::Empty) => Pumped::Idle,
-                    Err(TryRecvError::Disconnected) => Pumped::Stop,
+                    Err(TryRecvError::Disconnected) => Pumped::Stop(None),
                 });
                 if !answered {
                     break;
                 }
             }
-            Pumped::Stop => break,
+            Pumped::Stop(ack) => {
+                shutdown_ack = ack;
+                break;
+            }
             // Only the pump's channel-empty arm produces this; a dispatched
             // message never does.
             Pumped::Idle => {}
         }
     }
     executor.shutdown();
+    if let Some(ack) = shutdown_ack {
+        let _ = ack.send(());
+    }
 }
 
 impl Drop for InprocClient {
@@ -372,7 +390,7 @@ impl Drop for InprocClient {
             // open and the join below deadlocked. The message ends the loop;
             // the thread's own exit path then runs the worker's shutdown
             // drain (every in-flight step's fence and bookkeeping).
-            let _ = sched_tx.send(PipelineMsg::Shutdown);
+            let _ = sched_tx.send(PipelineMsg::Shutdown(None));
             drop(sched_tx);
             let _ = _thread.join();
         }
@@ -629,8 +647,29 @@ impl EngineCoreClient for InprocClient {
         self.engine.abort_running_requests();
     }
 
+    /// Quiesce the engine: the scheduler stopped, the executor's shutdown — every in-flight
+    /// step waited out, the device's residency released — run to completion, and this returns
+    /// the moment it has (a pipeline's teardown message carries the ack its loop's tail fires
+    /// between its quiesce and the release). The release of the resources themselves is NOT
+    /// waited for: it is the executor's drop tearing the worker's buffers down one driver call
+    /// each (measured #1756: ~250–300 ms per mapped GiB, ~6.5 s for a 35B hybrid's whole-pool
+    /// int8 KV), which the OS performs itself at task death — so an owner that is done with
+    /// the process for good (a one-shot `scr chat`) exits now, and every owner that stays
+    /// drops this client, whose join waits the release out in full.
+    ///
+    /// A send that fails means the thread is already gone; its drop then joins whatever
+    /// teardown remains.
     fn shutdown(&mut self) -> EngineResult<()> {
+        // The scheduler's half runs here; the executor's is the pipeline's message (its
+        // executor was taken by the thread) or, with no pipeline, `EngineCore::shutdown`'s own
+        // in-place call — idempotent, so both orders are safe.
         self.engine.shutdown();
+        if let Some(pipeline) = self.pipeline.as_ref() {
+            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+            if pipeline.sched_tx.send(PipelineMsg::Shutdown(Some(ack_tx))).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
         Ok(())
     }
 
@@ -724,6 +763,8 @@ mod tests {
     use crate::executor::NoopExecutor;
     use scratchy_core_common::{KvBlockTokens, SamplingParams};
     use scratchy_core_config::{SchedulerConfig, SchedulerPolicy};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
 
     fn make_test_config() -> EngineCoreConfig {
         EngineCoreConfig {
@@ -863,6 +904,88 @@ mod tests {
 
         client.shutdown().unwrap();
         assert!(client.engine().is_shutdown());
+    }
+
+    /// A shutdown over the pipeline asks the thread for its teardown and waits out the ack
+    /// that fires between the executor's shutdown and its drop's release walk — so it returns
+    /// only once the worker's shutdown has run (the `shut_down` flag below is set before the
+    /// ack, so it is always set when the shutdown returns), WITHOUT waiting for the release:
+    /// the executor parks in its drop until the test releases it, standing in for a worker's
+    /// slow release walk (the driver's per-buffer teardown, #1756), and the shutdown returns
+    /// while that park holds. A shutdown made to wait the walk out instead (joining the
+    /// thread) deadlocks here.
+    #[test]
+    fn test_inproc_shutdown_over_pipeline_waits_the_ack() {
+        let mut config = make_test_config();
+        config.async_scheduling = true;
+        config.scheduler_config.async_scheduling = Some(true);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let shut_down = Arc::new(AtomicBool::new(false));
+        let executor = Box::new(ParkedDropExecutor {
+            inner: NoopExecutor::new(1024),
+            release: Arc::clone(&release),
+            shut_down: Arc::clone(&shut_down),
+        });
+        let mut client = InprocClient::new(config, executor);
+        client.start_pipeline();
+        assert!(client.pipeline.is_some(), "the pipeline thread is running");
+
+        client.shutdown().unwrap();
+        assert!(client.engine().is_shutdown());
+        assert!(
+            shut_down.load(Ordering::SeqCst),
+            "the executor's shutdown ran before the client's shutdown returned"
+        );
+
+        // Let the thread's drop walk finish, so the test's own drop joins a dead thread.
+        {
+            let (lock, cvar) = &*release;
+            let mut released = lock.lock().unwrap();
+            *released = true;
+            cvar.notify_all();
+        }
+        drop(client);
+    }
+
+    /// An executor that parks in its drop until released (standing in for a worker whose
+    /// release walk is slow) and flags its shutdown, so a test can see which ran.
+    struct ParkedDropExecutor {
+        inner: NoopExecutor,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        shut_down: Arc<AtomicBool>,
+    }
+
+    impl Drop for ParkedDropExecutor {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+    }
+
+    impl Executor for ParkedDropExecutor {
+        fn set_grammar_vocab(&mut self, vocab: Option<&crate::grammar_vocab::GrammarVocab>) {
+            self.inner.set_grammar_vocab(vocab);
+        }
+
+        fn execute_model(&mut self, sched: &SchedulerOutput) -> EngineResult<ModelRunnerOutput> {
+            self.inner.execute_model(sched)
+        }
+
+        fn initialize_cache(&mut self, gpu: usize, cpu: usize) -> EngineResult<()> {
+            self.inner.initialize_cache(gpu, cpu)
+        }
+
+        fn determine_available_memory(&mut self) -> EngineResult<Vec<usize>> {
+            self.inner.determine_available_memory()
+        }
+
+        fn shutdown(&mut self) {
+            self.inner.shutdown();
+            self.shut_down.store(true, Ordering::SeqCst);
+        }
     }
 
     #[test]
