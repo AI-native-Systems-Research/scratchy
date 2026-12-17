@@ -330,7 +330,25 @@ fn select_table(
 /// underlying [`PooledWorker`] to the pool on drop.
 pub struct WorkerGuard<'pool, W: CanonicalParams> {
     pool: &'pool MetalWorkerPool<W>,
-    inner: Option<PooledWorker<W>>,
+    inner: Option<Spawned<W>>,
+}
+
+/// A worker at the address [`MetalWorkerPool::spawn_worker`] made it at, for as long as the pool
+/// holds it: a checkout, a checkin and a forward onto another's command buffer move this pointer,
+/// never the worker's bytes.
+struct Spawned<W: CanonicalParams>(Box<PooledWorker<W>>);
+
+impl<W: CanonicalParams> std::ops::Deref for Spawned<W> {
+    type Target = PooledWorker<W>;
+    fn deref(&self) -> &PooledWorker<W> {
+        &self.0
+    }
+}
+
+impl<W: CanonicalParams> std::ops::DerefMut for Spawned<W> {
+    fn deref_mut(&mut self) -> &mut PooledWorker<W> {
+        &mut self.0
+    }
 }
 
 impl<W: CanonicalParams> std::ops::Deref for WorkerGuard<'_, W> {
@@ -410,6 +428,9 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     /// (the metal backend is MTL4-only; MTL3 was removed).
     mtl4: Mutex<Option<Mtl4Pool>>,
     inner: Mutex<PoolInner<W>>,
+    /// The worker the pool's one forward onto another's command buffer runs on
+    /// ([`Self::forward_onto`]), out of the pool until [`Self::onto_release`].
+    onto: Mutex<Option<Onto<W>>>,
     cv: Condvar,
     /// What the first worker shares with the pool's guest ([`Self::hosted`]).
     hosting: Arc<HostArena>,
@@ -535,8 +556,9 @@ unsafe impl<W: CanonicalParams + Send + Sync> Sync for MetalWorkerPool<W> {}
 struct PoolInner<W: CanonicalParams> {
     /// Workers ready to be handed out. `pop()` order is FIFO-ish
     /// (vec semantics: LIFO), which is fine — pool callers don't
-    /// care about ordering.
-    available: Vec<PooledWorker<W>>,
+    /// care about ordering. Its room is `max_workers`, taken when the pool is built: a checkin
+    /// never grows it.
+    available: Vec<Spawned<W>>,
     /// Total workers ever created. `in_use = total_created - available.len()`.
     /// Capped at `max_workers`.
     total_created: usize,
@@ -890,9 +912,10 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             residency_attached: std::sync::atomic::AtomicBool::new(false),
             mtl4: Mutex::new(None),
             inner: Mutex::new(PoolInner {
-                available: Vec::new(),
+                available: Vec::with_capacity(max_workers),
                 total_created: 0,
             }),
+            onto: Mutex::new(None),
             cv: Condvar::new(),
             hosting: Arc::default(),
             role: share.role(),
@@ -1645,14 +1668,15 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
 
     /// Encode one forward onto `enc` — another pool's command buffer, after what is already on it:
     /// typically that pool's forward, whose outputs [`ForwardInputs::device_inputs`] read — with its
-    /// input writes at its head; [`Onto::then`] encodes more on the same worker. The worker stays
-    /// out of the pool until the returned [`Onto`] drops, which must wait until that command buffer
-    /// is done: the command buffer reads and writes the worker's buffers.
+    /// input writes at its head; [`Self::onto_then`] encodes more on the same worker. The pool
+    /// holds the worker out of its others until [`Self::onto_release`], which must wait until that
+    /// command buffer is done: the command buffer reads and writes the worker's buffers. One such
+    /// forward at a time: a second before the first's release is a broken invariant (a panic).
     pub fn forward_onto(
         &self,
         inputs: &ForwardInputs<'_>,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    ) -> Result<Onto<'_, W>, ForwardError>
+    ) -> Result<(), ForwardError>
     where
         W: BakedBuckets,
     {
@@ -1662,14 +1686,60 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let slot = guard.next_staging;
         guard.next_staging ^= 1;
         guard.staging[slot].retired.clear();
-        let mut onto = Onto {
-            guard,
+        let pooled = guard.inner.take().expect("a checkout holds its worker");
+        let mut held = self.onto.lock().unwrap();
+        assert!(
+            held.is_none(),
+            "a pool's forward onto another's command buffer before its last one was released"
+        );
+        let onto = held.insert(Onto {
+            pooled,
             slot,
-            bucket,
+            row: bucket.row(),
             staged: 0,
-        };
-        onto.encode(bucket, inputs, enc)?;
-        Ok(onto)
+        });
+        onto.encode(self, bucket, inputs, enc)
+    }
+
+    /// Encode another forward on the worker [`Self::forward_onto`] took onto `enc`, after what is on
+    /// it — the forwards before it among that — with its input writes at its head.
+    pub fn onto_then(
+        &self,
+        inputs: &ForwardInputs<'_>,
+        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    ) -> Result<(), ForwardError>
+    where
+        W: BakedBuckets,
+    {
+        let bucket = self.bucket_for(inputs)?;
+        let mut held = self.onto.lock().unwrap();
+        let onto = held
+            .as_mut()
+            .expect("a forward onto another's command buffer was begun");
+        onto.encode(self, bucket, inputs, enc)
+    }
+
+    /// `read` of what the last forward onto another's command buffer left: the worker whose arena
+    /// holds its outputs once that command buffer is done, the bucket row it ran, and the worker's
+    /// runtime bindings (a DFlash2 drafter's runtime outputs). `None` when the pool holds none.
+    pub fn onto_outputs<R>(
+        &self,
+        read: impl FnOnce(&MetalWorker<W>, &'static MetalBucketSpec, &RuntimeBindings) -> R,
+    ) -> Option<R> {
+        let held = self.onto.lock().unwrap();
+        held.as_ref()
+            .map(|onto| read(&onto.pooled.worker, onto.row, &onto.pooled.runtime))
+    }
+
+    /// The worker [`Self::forward_onto`] took goes back to the pool: the command buffer its
+    /// forwards were encoded onto is done, or at most one other command buffer the pool's forwards
+    /// were played onto still runs (the worker's next forward onto one takes the other staging
+    /// slot). Nothing when the pool holds none.
+    pub fn onto_release(&self) {
+        let onto = self.onto.lock().unwrap().take();
+        if let Some(onto) = onto {
+            self.checkin(onto.pooled);
+        }
     }
 
     /// Lazily commit the allocator's residency sets on the pool's first forward — gated with an
@@ -1732,7 +1802,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         &self,
         share: &ArenaShare,
         ranks: &ArenaRanks,
-    ) -> Result<PooledWorker<W>, WorkerError> {
+    ) -> Result<Spawned<W>, WorkerError> {
         let host = match share {
             ArenaShare::In(host) => &**host,
             ArenaShare::Own | ArenaShare::Hosts(_) => &HostArena::default(),
@@ -1751,13 +1821,13 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             ranks,
             self.sparse_plan.as_ref(),
         )?;
-        Ok(PooledWorker {
+        Ok(Spawned(Box::new(PooledWorker {
             worker,
             runtime,
             staging: [Staging::new(&self.device), Staging::new(&self.device)],
             next_staging: 0,
             writes: InputWrites::default(),
-        })
+        })))
     }
 
     /// What the first worker shares with the pool's guest ([`HostArena`]), out of the pool or not:
@@ -1773,8 +1843,10 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         self.role
     }
 
-    fn checkin(&self, pooled: PooledWorker<W>) {
+    fn checkin(&self, pooled: Spawned<W>) {
         let mut inner = self.inner.lock().unwrap();
+        // At most `max_workers` were ever spawned, the room `available` was built with.
+        debug_assert!(inner.available.len() < inner.available.capacity());
         inner.available.push(pooled);
         // Wake exactly one waiter — at most one of them can claim
         // this worker, the others stay blocked.
@@ -1862,36 +1934,27 @@ fn bytemuck_words(words: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) }
 }
 
-/// The forwards [`MetalWorkerPool::forward_onto`] and [`Self::then`] encoded onto another pool's
-/// command buffer, and the worker they run on, out of its pool until this drops. It may drop once
-/// they are encoded, before that command buffer is done, only while at most one other command
-/// buffer the pool's forwards were played onto is still running: the worker's next checkout but
-/// one takes this one's staging slot again.
-pub struct Onto<'p, W: CanonicalParams + BakedBuckets> {
-    guard: WorkerGuard<'p, W>,
+/// The worker [`MetalWorkerPool::forward_onto`] and [`MetalWorkerPool::onto_then`] encoded
+/// forwards onto another pool's command buffer on, held by its pool until
+/// [`MetalWorkerPool::onto_release`]. It may go back once they are encoded, before that command
+/// buffer is done, only while at most one other command buffer the pool's forwards were played
+/// onto is still running: the worker's next checkout but one takes this one's staging slot again.
+struct Onto<W: CanonicalParams> {
+    pooled: Spawned<W>,
     /// The worker's staging slot its forwards' input writes take.
     slot: usize,
-    /// The bucket the last forward ran.
-    bucket: W::Bucket,
+    /// The bucket row the last forward ran.
+    row: &'static MetalBucketSpec,
     /// The bytes of the slot's buffer the forwards' input writes take.
     staged: usize,
 }
 
-impl<'p, W: CanonicalParams + BakedBuckets> Onto<'p, W> {
-    /// Encode another forward on the same worker onto `enc`, after what is on it — the forwards
-    /// before it among that — with its input writes at its head.
-    pub fn then(
-        &mut self,
-        inputs: &ForwardInputs<'_>,
-        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    ) -> Result<(), ForwardError> {
-        let bucket = self.guard.pool.bucket_for(inputs)?;
-        self.encode(bucket, inputs, enc)
-    }
-
-    /// Encode the forward of `inputs`, which runs `bucket`, as [`Self::then`] does.
+impl<W: CanonicalParams + BakedBuckets> Onto<W> {
+    /// Encode the forward of `inputs`, which runs `bucket`, onto `enc`, after what is on it, with
+    /// its input writes at its head.
     fn encode(
         &mut self,
+        pool: &MetalWorkerPool<W>,
         bucket: W::Bucket,
         inputs: &ForwardInputs<'_>,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
@@ -1901,13 +1964,12 @@ impl<'p, W: CanonicalParams + BakedBuckets> Onto<'p, W> {
             inputs.deferred.is_none(),
             "a forward played in another's command buffer is waited for with it"
         );
-        let pool = self.guard.pool;
         assert!(
-            !self.guard.worker.bucket_has_avg_pool_2d(&bucket),
+            !self.pooled.worker.bucket_has_avg_pool_2d(&bucket),
             "a serialized forward runs in command buffers of its own"
         );
-        begin_step(&mut self.guard, inputs, &pool.diagnostics)?;
-        let pooled = &mut *self.guard;
+        begin_step(&mut self.pooled, inputs, &pool.diagnostics)?;
+        let pooled = &mut *self.pooled;
         let (staging, writes) = (&mut pooled.staging[self.slot], &pooled.writes);
         let (at, replaced) = pool.stage(&mut staging.buffer, self.staged, &writes.staged);
         staging.retired.extend(replaced);
@@ -1945,30 +2007,8 @@ impl<'p, W: CanonicalParams + BakedBuckets> Onto<'p, W> {
                 bucket.tokens(),
             );
         }
-        self.bucket = bucket;
+        self.row = bucket.row();
         Ok(())
-    }
-
-    /// The pool the worker came from, which mints its forwards' step inputs
-    /// ([`MetalWorkerPool::tokens`]).
-    pub fn pool(&self) -> &'p MetalWorkerPool<W> {
-        self.guard.pool
-    }
-
-    /// The worker whose arena holds the last forward's outputs once the command buffer is done.
-    pub fn worker(&self) -> &MetalWorker<W> {
-        &self.guard.worker
-    }
-
-    /// The bucket the last forward ran.
-    pub fn bucket(&self) -> &W::Bucket {
-        &self.bucket
-    }
-
-    /// The worker's runtime bindings, which hold its last forward's runtime outputs (a DFlash2
-    /// drafter's).
-    pub fn runtime(&self) -> &RuntimeBindings {
-        &self.guard.runtime
     }
 }
 
@@ -2186,33 +2226,52 @@ fn write_draft_inputs(
         bytes_needed: 1,
         bytes_available: 0,
     })?;
-    let as_bytes = |words: &[u32]| bytemuck_words(words).to_vec();
-    let lanes: Vec<u8> = (draft.lane_params.iter())
-        .flat_map(|p| {
-            let [seed_lo, seed_hi] = p.seed.words();
-            let (fixed, per_row) = (p.cost.fixed.to_bits(), p.cost.per_row.to_bits());
-            let words = [p.temperature.to_bits(), p.sampling, p.maximum, p.remaining];
-            (words.into_iter())
-                .chain([seed_lo, seed_hi, p.position, fixed, per_row])
-                .flat_map(u32::to_le_bytes)
-        })
-        .collect();
-    for (kind, to, bytes) in [
-        (
-            "draft ring slots",
-            &buffers.ring_slots,
-            as_bytes(draft.ring_slots),
-        ),
-        ("draft lane params", &buffers.lane_params, lanes),
-    ] {
-        (runtime.written)
-            .write(to, &bytes, Padding::Zero, writes)
-            .map_err(|bytes_needed| ForwardError::BufferTooSmall {
-                kind,
-                bytes_needed,
-                bytes_available: to.length(),
-            })?;
+    fn too_small<'b>(
+        kind: &'static str,
+        to: &'b Buffer,
+    ) -> impl FnOnce(usize) -> ForwardError + 'b {
+        move |bytes_needed| ForwardError::BufferTooSmall {
+            kind,
+            bytes_needed,
+            bytes_available: to.length(),
+        }
     }
+    let ring_slots = &buffers.ring_slots;
+    (runtime.written)
+        .write(
+            ring_slots,
+            bytemuck_words(draft.ring_slots),
+            Padding::Zero,
+            writes,
+        )
+        .map_err(too_small("draft ring slots", ring_slots))?;
+    // Each lane's params, `LANE_WORDS` little-endian words, written where they are staged.
+    const LANE_WORDS: usize = 9;
+    let lane_params = &buffers.lane_params;
+    let len = draft.lane_params.len() * LANE_WORDS * 4;
+    (runtime.written)
+        .write_with(lane_params, len, Padding::Zero, writes, |out| {
+            let lanes = out.as_chunks_mut::<{ LANE_WORDS * 4 }>().0;
+            for (p, out) in (draft.lane_params.iter()).zip(lanes) {
+                let [seed_lo, seed_hi] = p.seed.words();
+                let (fixed, per_row) = (p.cost.fixed.to_bits(), p.cost.per_row.to_bits());
+                let words: [u32; LANE_WORDS] = [
+                    p.temperature.to_bits(),
+                    p.sampling,
+                    p.maximum,
+                    p.remaining,
+                    seed_lo,
+                    seed_hi,
+                    p.position,
+                    fixed,
+                    per_row,
+                ];
+                for (out, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                    *out = word.to_le_bytes();
+                }
+            }
+        })
+        .map_err(too_small("draft lane params", lane_params))?;
     Ok(())
 }
 
@@ -2472,18 +2531,29 @@ fn write_runtime_inputs(
     if let Some(b) = inputs.mm_embeds {
         write("mm_embeds", &runtime.mm_embeds, b, Padding::Zero)?;
     }
+    // Each recipe's bytes, `len` of them, written by `fill` where they are staged
+    // ([`WrittenExtents::write_with`]), every byte past them `padding`.
+    let mut write_with =
+        |kind: &'static str, buffer: &Buffer, len: usize, fill: &dyn Fn(&mut [u8])| {
+            (runtime.written)
+                .write_with(buffer, len, Padding::Zero, writes, fill)
+                .map_err(|bytes_needed| ForwardError::BufferTooSmall {
+                    kind,
+                    bytes_needed,
+                    bytes_available: buffer.length(),
+                })
+        };
     if let Some(d) = inputs.mm_dst_rows {
-        write(
-            "mm_dst_rows",
-            &runtime.mm_dst_rows,
-            bytes_of(d),
-            Padding::Zero,
-        )?;
+        write_with("mm_dst_rows", &runtime.mm_dst_rows, d.len(), &|out| {
+            d.fill(out)
+        })?;
     }
     // MRoPE cos/sin override (MRoPE text decoders only). Bytes in the
     // rope kernel's element dtype; the worker binds it at the cos/sin slot.
-    if let Some(b) = inputs.mrope_cos_sin {
-        write("mrope_cos_sin", &runtime.mrope_cos_sin, b, Padding::Zero)?;
+    if let Some(r) = inputs.mrope_cos_sin {
+        write_with("mrope_cos_sin", &runtime.mrope_cos_sin, r.len(), &|out| {
+            r.fill(out)
+        })?;
     }
     Ok(())
 }
@@ -3108,6 +3178,44 @@ mod tests {
                 max_bucket: 8,
             })
         ));
+    }
+
+    /// Of every bucket whose rows hold the request, the door hands out the one of fewest rows, and
+    /// among buckets of equal rows the first of the model's row order (`TestBucket`'s declaration
+    /// order) — a minimum over every fitting bucket, first of equals — at every request size,
+    /// whatever order its kept rows come in.
+    #[test]
+    fn the_door_picks_the_first_of_equal_buckets_in_row_order() {
+        let wide = |m| {
+            &*Box::leak(Box::new(MetalBucketSpec {
+                band: FoldBand::Wide,
+                ..*test_spec(m, true)
+            }))
+        };
+        let kept = [
+            wide(8),
+            test_spec(64, true),
+            wide(1),
+            test_spec(8, true),
+            test_spec(1, true),
+            test_spec(4, true),
+            test_spec(32, true),
+        ];
+        let declared = [
+            (1, FoldBand::Narrow),
+            (1, FoldBand::Wide),
+            (4, FoldBand::Narrow),
+            (8, FoldBand::Narrow),
+            (8, FoldBand::Wide),
+            (32, FoldBand::Narrow),
+            (64, FoldBand::Narrow),
+        ];
+        for n in 1..=64u32 {
+            let fitting = declared.iter().filter(|&&(m, _)| m >= n);
+            let first_smallest = fitting.min_by_key(|&&(m, _)| m).copied();
+            let got = bucket::<TestBucket>(&kept, n).map(|b| (b.row().bucket_m, b.row().band));
+            assert_eq!(got.ok(), first_smallest, "a request of {n} tokens");
+        }
     }
 
     /// A row no bucket type of the model is — a band its rows have no bucket of, an arena not its
@@ -3775,10 +3883,10 @@ mod tests {
         };
         let ((), committed) = pool
             .commit(None, |enc| {
-                let mut onto = pool.forward_onto(&inputs(&[1, 2], &[100, 101], &first), enc)?;
-                record(enc, &onto.guard.runtime, 0);
-                onto.then(&inputs(&[3], &[200], &second), enc)?;
-                record(enc, &onto.guard.runtime, 48);
+                pool.forward_onto(&inputs(&[1, 2], &[100, 101], &first), enc)?;
+                pool.onto_outputs(|_, _, runtime| record(enc, runtime, 0));
+                pool.onto_then(&inputs(&[3], &[200], &second), enc)?;
+                pool.onto_outputs(|_, _, runtime| record(enc, runtime, 48));
                 Ok(())
             })
             .expect("commits");

@@ -20,7 +20,6 @@ use crate::interpreter::metal::__re::MTLCommandBufferStatus;
 
 use super::worker::WorkerError;
 use crate::tape::ids::MaxBlocksPerSeq;
-use scratchy_core_common::sampled_rows::{EmptySequence, SampledRows};
 
 /// A forward's token positions, cut to its tokens by [`TokenInputs::new`].
 #[derive(Clone, Copy, Debug)]
@@ -289,8 +288,8 @@ pub struct ForwardInputs<'a> {
     pub span_ids: Option<&'a [u32]>,
     /// `[num_sample_rows]` u32 — the rows the forward samples, ascending: each sequence's last,
     /// every row of a sequence verifying drafts. Python vLLM's `logits_indices`. The forward
-    /// leaves their logits at the front of its logits buffer, row `i` sampled row `i`'s. A caller
-    /// that names none samples each sequence's last ([`Self::last_rows`]).
+    /// leaves their logits at the front of its logits buffer, row `i` sampled row `i`'s. Every
+    /// caller names them ([`scratchy_core_common::sampled_rows::SampledRows`]).
     pub sampled_rows: &'a [u32],
     /// `[num_seqs * 6]` i32 — a [`GdnSeqSlots`](scratchy_state_decoder_gdn::pool::GdnSeqSlots)
     /// record per batched sequence (cu_seqlens order), flattened as `GdnSeqSlots::words`. `None`
@@ -345,17 +344,14 @@ pub struct ForwardInputs<'a> {
     /// forwards / non-MM arches.
     pub mm_embeds: Option<&'a [u8]>,
     /// Per-`mm_embeds`-row destination text-embedding row (`u32::MAX` =
-    /// skip), `[num_tokens]`. Built by the worker from `embed_patches`;
+    /// skip), `[num_tokens]`, as its recipe ([`MmDstRows`]): the pool writes it in place.
     /// `None` for arches without the splice.
-    pub mm_dst_rows: Option<&'a [u32]>,
-    /// MRoPE per-token cos/sin override table (`[num_tokens, ROT_DIM]`,
-    /// model dtype) as raw bytes. `Some` only on MRoPE text decoders
-    /// (`W::MROPE_SECTION.is_some()`), where the macro forward builds it
-    /// from the `[3, num_tokens]` positions each forward and the worker
-    /// copies it into `RuntimeBindings::mrope_cos_sin` (the rope kernel
-    /// reads it in place of the static cos/sin cache, with identity
-    /// positions). `None` for 1D-rope arches.
-    pub mrope_cos_sin: Option<&'a [u8]>,
+    pub mm_dst_rows: Option<MmDstRows<'a>>,
+    /// MRoPE per-token cos/sin override table (`[num_tokens, ROT_DIM]`, model dtype), as its
+    /// recipe ([`RopeRows`]): the pool writes it into `RuntimeBindings::mrope_cos_sin` in place
+    /// (the rope kernel reads it in place of the static cos/sin cache, with identity positions).
+    /// `Some` only on MRoPE text decoders. `None` for 1D-rope arches.
+    pub mrope_cos_sin: Option<RopeRows<'a>>,
     /// A DFlash2 drafter's per-forward inputs; `None` for every other model's forward.
     pub draft: Option<DraftInputs<'a>>,
     /// Bytes earlier forwards wrote on the device, for this one's runtime inputs.
@@ -388,13 +384,6 @@ impl<'a> ForwardInputs<'a> {
     /// How many rows the forward samples ([`Self::sampled_rows`]).
     pub fn sampled_row_count(&self) -> crate::tape::ids::SampledRowCount {
         crate::tape::ids::SampledRowCount(self.sampled_rows.len() as u32)
-    }
-
-    /// The rows a forward samples when its caller names none: each sequence `cu_seqlens_q` bounds'
-    /// last row, as the serving engine's steps sample them ([`SampledRows::of`]). Refused for a
-    /// sequence of no rows, which has none to sample.
-    pub fn last_rows(cu_seqlens_q: &[u32]) -> Result<SampledRows, EmptySequence> {
-        SampledRows::of(cu_seqlens_q, |_| false)
     }
 
     /// The sequences the forward's rows belong to, from [`Self::cu_seqlens_q`]: at least one.
@@ -771,68 +760,129 @@ impl InFlight {
     }
 }
 
-/// Build the per-token MRoPE cos/sin override table for the text decoder
-/// (option (b): per-token table + identity positions).
+/// An MRoPE text decoder's rotary table, emitted as a `static` by its `#[forward]` bake: its rotary
+/// width, its `[T, H, W]` band split, `inv_freq[i] = θ^(-2i/rot_dim)` for each rotary pair (exact
+/// literals of the angle math `RotaryCache::new_partial_from_gpuweights` uses), and the rope
+/// kernel's element type. [`RopeRows`] fills a forward's per-token cos/sin rows from it.
+#[derive(Debug)]
+pub struct MropeTable {
+    pub rot_dim: usize,
+    /// The `[T, H, W]` rotary-pair split (sums to `rot_dim / 2`): pair `i` rotates under T if
+    /// `i < T`, H if `i < T + H`, else W.
+    pub section: [u32; 3],
+    /// `[rot_dim / 2]` — each rotary pair's inverse frequency.
+    pub inv_freq: &'static [f64],
+    pub dtype: super::lowered::MetalDtype,
+}
+
+/// A forward's per-token MRoPE cos/sin override rows (option (b): per-token table + identity
+/// positions), as their recipe: the rows `positions` read off `table`, filled where they are
+/// written ([`Self::fill`]).
 ///
-/// Returns `[n_tokens, rot_dim]` rows in `dtype` (the rope kernel's
-/// element type), laid out `[cos(0..half) | sin(half..rot_dim)]` per row —
-/// byte-identical to a single row of the static
-/// `scratchy_layers::rotary::RotaryCache` cos/sin cache, so binding it
-/// in place of that cache (with `positions[t] = t`) is a no-op for the
-/// kernel math. The angle math is
-/// `RotaryCache::new_partial_from_gpuweights`'s
-/// (`inv_freq[i] = θ^(-2i/rot_dim)`, `angle = pos·inv_freq[i]`, cos/sin in
-/// `f32`, then cast; that builder's angle addition lands on the same bf16),
-/// so the 1D (text) case matches the static table to the bit.
+/// The rows are `[n_tokens, rot_dim]` in the table's dtype (the rope kernel's element type), laid
+/// out `[cos(0..half) | sin(half..rot_dim)]` per row — byte-identical to a single row of the static
+/// `scratchy_layers::rotary::RotaryCache` cos/sin cache, so binding them in place of that cache
+/// (with `positions[t] = t`) is a no-op for the kernel math: `angle = pos·inv_freq[i]`, cos/sin
+/// in `f64`, then cast through `f32`, so the 1D (text) case matches the static table to the bit.
 ///
-/// A row a token of `positions`: `Flat` (every band at the token's one position, e.g. pure
-/// text / decode) or `Mrope` (rows T,H,W). `mrope_section` is the `[T, H, W]` rotary-pair split
-/// (sums to `rot_dim/2`); pair `i` rotates under T if `i < T`, H if `i < T+H`, else W.
-/// No-scaling only (Qwen3.5-VL is partial-rotary with no rope_scaling).
-pub fn build_mrope_cos_sin_override(
-    positions: Positions<'_>,
-    rot_dim: usize,
-    rope_theta: f64,
-    mrope_section: [u32; 3],
-    dtype: super::lowered::MetalDtype,
-) -> Vec<u8> {
-    use super::lowered::MetalDtype;
-    let half = rot_dim / 2;
-    let n_tokens = positions.num_tokens();
-    // inv_freq[i] = 1 / θ^(2i/rot_dim) — identical to the RotaryCache builder.
-    let inv_freqs: Vec<f64> = (0..half)
-        .map(|i| 1.0 / rope_theta.powf(2.0 * i as f64 / rot_dim as f64))
-        .collect();
-    let sec0 = mrope_section[0] as usize;
-    let sec01 = (mrope_section[0] + mrope_section[1]) as usize;
-    let elem_bytes: usize = match dtype {
-        MetalDtype::F16 | MetalDtype::Bf16 => 2,
-    };
-    let mut out = vec![0u8; n_tokens * rot_dim * elem_bytes];
-    let write = |out: &mut [u8], idx: usize, v: f32| {
-        let bytes: [u8; 2] = match dtype {
-            MetalDtype::F16 => half::f16::from_f32(v).to_bits().to_ne_bytes(),
-            MetalDtype::Bf16 => half::bf16::from_f32(v).to_bits().to_ne_bytes(),
-        };
-        out[idx * 2..idx * 2 + 2].copy_from_slice(&bytes);
-    };
-    for t in 0..n_tokens {
-        let (pos_t, pos_h, pos_w) = positions.coordinates(t);
-        let row = t * rot_dim;
-        for (i, &inv_f) in inv_freqs.iter().enumerate() {
-            let pos = if i < sec0 {
-                pos_t
-            } else if i < sec01 {
-                pos_h
-            } else {
-                pos_w
+/// A row a token of `positions`: `Flat` (every band at the token's one position, e.g. pure text /
+/// decode) or `Mrope` (rows T,H,W). No-scaling only (Qwen3.5-VL is partial-rotary with no
+/// rope_scaling).
+#[derive(Clone, Copy, Debug)]
+pub struct RopeRows<'a> {
+    pub positions: Positions<'a>,
+    pub table: &'static MropeTable,
+}
+
+impl RopeRows<'_> {
+    /// The rows' bytes: `[n_tokens, rot_dim]` 2-byte elements.
+    pub fn len(&self) -> usize {
+        self.positions.num_tokens() * self.table.rot_dim * 2
+    }
+
+    /// No tokens, no rows.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Write the rows over `out`, exactly [`Self::len`] bytes.
+    pub fn fill(&self, out: &mut [u8]) {
+        use super::lowered::MetalDtype;
+        let MropeTable {
+            rot_dim,
+            section,
+            inv_freq,
+            dtype,
+        } = *self.table;
+        let half = rot_dim / 2;
+        let sec0 = section[0] as usize;
+        let sec01 = (section[0] + section[1]) as usize;
+        let out = &mut out[..self.len()];
+        let mut write = |idx: usize, v: f32| {
+            let bytes: [u8; 2] = match dtype {
+                MetalDtype::F16 => half::f16::from_f32(v).to_bits().to_ne_bytes(),
+                MetalDtype::Bf16 => half::bf16::from_f32(v).to_bits().to_ne_bytes(),
             };
-            let angle = pos as f64 * inv_f;
-            write(&mut out, row + i, angle.cos() as f32);
-            write(&mut out, row + half + i, angle.sin() as f32);
+            out[idx * 2..idx * 2 + 2].copy_from_slice(&bytes);
+        };
+        for t in 0..self.positions.num_tokens() {
+            let (pos_t, pos_h, pos_w) = self.positions.coordinates(t);
+            let row = t * rot_dim;
+            for (i, &inv_f) in inv_freq.iter().enumerate() {
+                let pos = if i < sec0 {
+                    pos_t
+                } else if i < sec01 {
+                    pos_h
+                } else {
+                    pos_w
+                };
+                let angle = pos as f64 * inv_f;
+                write(row + i, angle.cos() as f32);
+                write(row + half + i, angle.sin() as f32);
+            }
         }
     }
-    out
+
+    /// The rows, in a vector of their own: for a caller that hands them to a forward as another
+    /// forward's device input (an MTP head's), not a forward's own.
+    pub fn to_vec(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.len()];
+        self.fill(&mut out);
+        out
+    }
+}
+
+/// A forward's multimodal splice destinations (`[num_tokens]` u32, `u32::MAX` = skip), as their
+/// recipe: row `k` of the image embeddings `patches` name, in order, goes to text row
+/// `token_offset + k` of its patch. Written in place ([`Self::fill`]); every decoder forward
+/// writes them, text-only ones all-skip, because the splice command sits in every decoder tape.
+#[derive(Clone, Copy, Debug)]
+pub struct MmDstRows<'a> {
+    /// The forward's rows.
+    pub rows: usize,
+    pub patches: &'a [crate::forward_ctx::EmbedPatch],
+}
+
+impl MmDstRows<'_> {
+    /// The destinations' bytes.
+    pub fn len(&self) -> usize {
+        self.rows * 4
+    }
+
+    /// No rows, no destinations.
+    pub fn is_empty(&self) -> bool {
+        self.rows == 0
+    }
+
+    /// Write the destinations over `out`, exactly [`Self::len`] bytes.
+    pub fn fill(&self, out: &mut [u8]) {
+        let mut dst = (self.patches.iter()).flat_map(|p| (0..p.length).map(|k| p.token_offset + k));
+        // One pass over the rows, each written once: its patch row's destination, or the skip once
+        // the patches are spent.
+        for row in out[..self.len()].as_chunks_mut::<4>().0 {
+            *row = dst.next().unwrap_or(u32::MAX).to_ne_bytes();
+        }
+    }
 }
 
 /// Errors produced by [`super::pool::MetalWorkerPool::forward`] before
@@ -886,8 +936,6 @@ pub enum ForwardError {
         bucket_m: u32,
         reads: ForwardReads,
     },
-    /// A step's sequence of no rows, which has no last row to sample.
-    EmptySequence(EmptySequence),
 }
 
 impl std::fmt::Display for ForwardError {
@@ -946,7 +994,6 @@ impl std::fmt::Display for ForwardError {
                 "MetalWorkerPool::forward: a forward of {num_tokens} rows reads {reads:?}, but \
                  its bucket of {bucket_m} plays its cache writes alone"
             ),
-            Self::EmptySequence(e) => write!(f, "MetalWorkerPool::forward: {e}"),
         }
     }
 }
@@ -961,7 +1008,44 @@ impl From<WorkerError> for ForwardError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommitRecord, Delivered, GpuSpan, Heard};
+    use super::{CommitRecord, Delivered, GpuSpan, Heard, MmDstRows};
+    use crate::forward_ctx::EmbedPatch;
+
+    /// `rows` destinations as `fill` writes them over bytes that were not zero.
+    fn mm_dst_rows(rows: usize, patches: &[EmbedPatch]) -> Vec<u32> {
+        let recipe = MmDstRows { rows, patches };
+        let mut out = vec![0xa5; recipe.len()];
+        recipe.fill(&mut out);
+        (out.as_chunks::<4>().0.iter())
+            .map(|b| u32::from_ne_bytes(*b))
+            .collect()
+    }
+
+    /// A text-only forward's every row skips the splice — the first too.
+    #[test]
+    fn text_only_rows_all_skip() {
+        assert_eq!(mm_dst_rows(3, &[]), vec![u32::MAX; 3]);
+    }
+
+    /// Each patch's rows go to its text rows in order, then every row past them skips; patch rows
+    /// past the forward's are dropped.
+    #[test]
+    fn patch_rows_then_skips() {
+        let patches = [
+            EmbedPatch {
+                token_offset: 2,
+                length: 2,
+                ..EmbedPatch::default()
+            },
+            EmbedPatch {
+                token_offset: 7,
+                length: 1,
+                ..EmbedPatch::default()
+            },
+        ];
+        assert_eq!(mm_dst_rows(5, &patches), vec![2, 3, 7, u32::MAX, u32::MAX]);
+        assert_eq!(mm_dst_rows(2, &patches), vec![2, 3]);
+    }
 
     /// A wait that starts before the commit feedback arrives, as it can once the shared event has
     /// fired, waits for it, and every wait after sees the same: a failed command buffer is never

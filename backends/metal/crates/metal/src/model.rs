@@ -183,10 +183,8 @@ pub trait MetalWeights: ScratchyWeights {
         ctx: ForwardCtxHandle<'_>,
         device: ForwardDeviceHandle<'_>,
         num_tokens: u64,
-        _followup: Option<MetalForwardFollowup<'_>>,
-    ) -> Result<OwnedTensor, GpuExecutionFailed> {
-        Ok(unsafe { self.forward(ctx, device, num_tokens) })
-    }
+        followup: Option<MetalForwardFollowup<'_>>,
+    ) -> Result<TerminalSlot, GpuExecutionFailed>;
 
     /// The rotary cos/sin rows a forward at `positions` (one a token) reads in place of a
     /// position-indexed cache — an MRoPE model's, its positions then each row's own index; `None`
@@ -195,18 +193,43 @@ pub trait MetalWeights: ScratchyWeights {
 
     /// Encode a forward onto `encoder` — another model's command buffer, after that model's forward,
     /// whose outputs the context's device inputs read — rather than into a command buffer of its
-    /// own. The returned forward holds the worker the command buffer reads and writes until it
-    /// drops, which must wait until that command buffer is done.
+    /// own. The model's pool holds the worker the command buffer reads and writes, its one forward
+    /// onto another's command buffer, until [`Self::metal_onto_release`], which must wait until
+    /// that command buffer is done; [`Self::metal_onto_then`] encodes more on the same worker.
+    /// One at a time: a second before the first's release is a broken invariant (a panic).
     ///
     /// # Safety
     /// Same as [`Self::forward`].
-    unsafe fn metal_forward_onto<'w>(
-        &'w self,
+    unsafe fn metal_forward_onto(
+        &self,
         ctx: ForwardCtxHandle<'_>,
         device: ForwardDeviceHandle<'_>,
         num_tokens: u64,
         encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    ) -> Result<Box<dyn MetalForwardOnto + 'w>, String>;
+    ) -> Result<(), String>;
+
+    /// Encode another forward on the worker [`Self::metal_forward_onto`] took onto `encoder`,
+    /// after what is on it; the outputs [`Self::metal_onto_read`] reads are then its. Only after
+    /// [`Self::metal_forward_onto`]: before it, a broken invariant (a panic).
+    ///
+    /// # Safety
+    /// Same as [`Self::forward`].
+    unsafe fn metal_onto_then(
+        &self,
+        ctx: ForwardCtxHandle<'_>,
+        num_tokens: u64,
+        encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    ) -> Result<(), String>;
+
+    /// Hand `read` what the last forward onto another's command buffer leaves ([`OntoOutputs`]);
+    /// not called when the pool holds no such forward. Its buffers hold the outputs once that
+    /// command buffer is done.
+    fn metal_onto_read(&self, read: &mut dyn FnMut(OntoOutputs<'_>));
+
+    /// The worker [`Self::metal_forward_onto`] took goes back to its pool: the command buffer its
+    /// forwards were encoded onto is done, or at most one other command buffer they were played
+    /// onto still runs (the worker's next forward onto one stages in its other slot).
+    fn metal_onto_release(&self);
 
     /// Phase 6 spec-decode K-step chain entry point. Opens ONE MTL4
     /// command buffer on the pool's MTL4 queue and invokes `body`
@@ -283,22 +306,48 @@ impl std::fmt::Display for GpuExecutionFailed {
 
 impl std::error::Error for GpuExecutionFailed {}
 
-/// Box for a Metal forward-encoder tail hook. Invoked on the same
-/// MTL4 compute encoder used to encode the forward, AFTER the
-/// forward dispatches and BEFORE `endEncoding`. The callee can
-/// append additional dispatches (e.g. argmax sampling, an MTP head's
-/// forward) so they run inside the same command buffer with one
-/// commit and one host wait. Receives the MTL4 compute encoder to append dispatches onto and
-/// what the forward left ([`FollowupOutputs`]).
+/// A Metal forward-encoder tail hook, borrowed from the caller (nothing boxes it). Invoked once,
+/// on the same MTL4 compute encoder used to encode the forward, AFTER the forward dispatches and
+/// BEFORE `endEncoding`. The callee can append additional dispatches (e.g. argmax sampling, an MTP
+/// head's forward) so they run inside the same command buffer with one commit and one host wait.
+/// Receives the MTL4 compute encoder to append dispatches onto and what the forward left
+/// ([`FollowupOutputs`]).
 ///
 /// MTL4 only.
-pub type MetalForwardFollowup<'a> = Box<
-    dyn FnOnce(
-            &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-            FollowupOutputs<'_>,
-        ) -> Result<(), String>
-        + 'a,
->;
+pub type MetalForwardFollowup<'a> = &'a mut dyn FnMut(
+    &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    FollowupOutputs<'_>,
+) -> Result<(), String>;
+
+/// What a forward leaves its caller: the bucket's terminal arena slot — the logits of the rows the
+/// step samples, at its front, `[rows, width]` in `dtype`; a pooling encoder's hidden states —
+/// held by its buffer's reference count, the arena slot the next forward on the worker overwrites.
+pub struct TerminalSlot {
+    pub buffer: crate::mtl4_dispatch::Buffer,
+    pub rows: usize,
+    pub width: usize,
+    pub dtype: crate::dtype::DType,
+}
+
+impl TerminalSlot {
+    /// The slot's bytes as the host reads them; null where the slot is sparse (private), which a
+    /// pool whose owner reads it on the host keeps shared (`TerminalReads::Host`).
+    pub fn host_ptr(&self) -> *mut u8 {
+        crate::sparse_arena::host_ptr(&self.buffer).cast()
+    }
+
+    /// The slot as the neutral [`OwnedTensor`], holding its buffer: what a caller of the shared
+    /// `forward` surface reads.
+    pub fn into_owned(self) -> OwnedTensor {
+        let shape = [self.rows, self.width];
+        let bytes = self.rows * self.width * self.dtype.size_bytes();
+        // SAFETY: the slot's contents (null where it is private, which the host never reads),
+        // `[rows, width]` of `dtype`, held by the buffer the tensor holds.
+        let inner =
+            unsafe { scratchy_tensors::GpuTensor::new(self.host_ptr().cast(), &shape, self.dtype) };
+        crate::owned_metal::owned_from_metal_buffer(inner, self.buffer, bytes)
+    }
+}
 
 /// What a forward leaves its [`MetalForwardFollowup`].
 #[derive(Clone, Copy)]
@@ -321,34 +370,20 @@ pub struct FollowupOutputs<'a> {
     pub vocab: u32,
 }
 
-/// The forwards [`MetalWeights::metal_forward_onto`] and [`Self::then`] encoded onto another
-/// model's command buffer, on one worker. Their outputs are read once that command buffer is done;
-/// dropping it returns the worker.
-pub trait MetalForwardOnto {
-    /// Encode another forward on the same worker onto `encoder`, after what is on it; the outputs
-    /// below are then its.
-    ///
-    /// # Safety
-    /// Same as [`MetalWeights::forward`].
-    unsafe fn then(
-        &mut self,
-        ctx: ForwardCtxHandle<'_>,
-        num_tokens: u64,
-        encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    ) -> Result<(), String>;
-
+/// What the last forward [`MetalWeights::metal_forward_onto`] and
+/// [`MetalWeights::metal_onto_then`] encoded onto another model's command buffer leaves, in its
+/// worker's buffers: read once that command buffer is done.
+#[derive(Clone, Copy)]
+pub struct OntoOutputs<'a> {
     /// The final (post-norm) hidden states, `[num_tokens, hidden]` (the bucket's backbone slot).
-    fn hidden(&self) -> &ProtocolObject<dyn MTLBuffer>;
-
+    pub hidden: &'a ProtocolObject<dyn MTLBuffer>,
     /// The lm_head output (the bucket's terminal arena slot): the logits of the rows the forward
     /// sampled, at its front, `vocab` wide.
-    fn logits(&self) -> &ProtocolObject<dyn MTLBuffer>;
-
+    pub logits: &'a ProtocolObject<dyn MTLBuffer>,
     /// The logits' row width.
-    fn vocab(&self) -> u32;
-
+    pub vocab: u32,
     /// What a DFlash2 drafter's last block draft selected; `None` for any other model.
-    fn draft_selection(&self) -> Option<DraftSelection<'_>>;
+    pub draft_selection: Option<DraftSelection<'a>>,
 }
 
 /// A DFlash2 drafter's selection ([`crate::dflash2::DraftOutput`]): its proposals,

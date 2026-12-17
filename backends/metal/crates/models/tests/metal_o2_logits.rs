@@ -542,7 +542,7 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
         recurrent_is_fresh: l.gdn.as_ref().map(|_| s.gdn_fresh.as_slice()),
         draft_ring: None,
         draft: None,
-        sampled_rows: Some(&s.sampled_rows),
+        sampled_rows: &s.sampled_rows,
         device_inputs: &[],
         deferred: None,
         reads: scratchy_target_metal::ForwardReads::Outputs,
@@ -559,15 +559,10 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
         }
         .expect("forward"),
     };
-    let t = out.as_gpu_tensor();
-    let shape = t.shape().to_vec();
-    assert_eq!(
-        shape.len(),
-        2,
-        "terminal slot is not [rows, width]: {shape:?}"
-    );
-    let (rows, width) = (shape[0] as usize, shape[1] as usize);
-    let bytes = unsafe { std::slice::from_raw_parts(t.raw_ptr() as *const u8, rows * width * 2) };
+    let (rows, width) = (out.rows, out.width);
+    let at = out.host_ptr();
+    assert!(!at.is_null(), "the terminal slot is host-readable");
+    let bytes = unsafe { std::slice::from_raw_parts(at.cast_const(), rows * width * 2) };
     (bytes.to_vec(), width)
 }
 

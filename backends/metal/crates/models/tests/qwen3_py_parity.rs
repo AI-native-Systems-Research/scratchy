@@ -238,7 +238,7 @@ fn qwen3_py_carrier_parity() {
         vision_window_index: None,
         vision_reverse_indices: None,
         vision_position_ids: None,
-        sampled_rows: Some(&lti),
+        sampled_rows: &lti,
         device_inputs: &[],
         deferred: None,
         reads: scratchy_target_metal::ForwardReads::Outputs,

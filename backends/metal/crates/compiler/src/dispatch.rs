@@ -133,6 +133,41 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         })
         .collect();
 
+    let onto_then_arms: Vec<proc_macro2::TokenStream> = arms
+        .iter()
+        .map(|a| {
+            let variant_ident = a.variant_ident.clone();
+            let model_ident = &a.model_ident;
+            quote! {
+                Weights::#variant_ident(w) => unsafe {
+                    #model_ident::onto_then(w, ctx, num_tokens, encoder)
+                },
+            }
+        })
+        .collect();
+
+    let onto_read_arms: Vec<proc_macro2::TokenStream> = arms
+        .iter()
+        .map(|a| {
+            let variant_ident = a.variant_ident.clone();
+            let model_ident = &a.model_ident;
+            quote! {
+                Weights::#variant_ident(w) => #model_ident::onto_read(w, read),
+            }
+        })
+        .collect();
+
+    let onto_release_arms: Vec<proc_macro2::TokenStream> = arms
+        .iter()
+        .map(|a| {
+            let variant_ident = a.variant_ident.clone();
+            let model_ident = &a.model_ident;
+            quote! {
+                Weights::#variant_ident(w) => #model_ident::onto_release(w),
+            }
+        })
+        .collect();
+
     // Per-variant `CanonicalParams::ACT_DTYPE` reads.
     let metal_dtype_arms: Vec<proc_macro2::TokenStream> = arms
         .iter()
@@ -275,30 +310,27 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             device: &mut crate::__gpu::GpuDevice,
             num_tokens: u64,
             followup: ::core::option::Option<::scratchy_target_metal::model::MetalForwardFollowup<'_>>,
-        ) -> ::core::result::Result<crate::__gpu::OwnedTensor, ::scratchy_target_metal::model::GpuExecutionFailed> {
+        ) -> ::core::result::Result<::scratchy_target_metal::model::TerminalSlot, ::scratchy_target_metal::model::GpuExecutionFailed> {
             match w {
                 #(#forward_with_followup_arms)*
             }
         }
 
         /// One forward encoded onto another model's command buffer. See
-        /// `::scratchy_forward_compiler::ScratchyWeights::metal_forward_onto`.
+        /// `::scratchy_target_metal::MetalWeights::metal_forward_onto`.
         ///
         /// # Safety
         /// Same as [`forward`].
         #[cfg(scratchy_target = "metal")]
-        pub unsafe fn forward_onto<'w>(
-            w: &'w Weights,
+        pub unsafe fn forward_onto(
+            w: &Weights,
             ctx: &crate::__gpu::ForwardCtx,
             device: &mut crate::__gpu::GpuDevice,
             num_tokens: u64,
             encoder: &::scratchy_target_metal::model::ProtocolObject<
                 dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
             >,
-        ) -> ::core::result::Result<
-            ::std::boxed::Box<dyn ::scratchy_target_metal::model::MetalForwardOnto + 'w>,
-            ::std::string::String,
-        > {
+        ) -> ::core::result::Result<(), ::std::string::String> {
             match w {
                 #(#forward_onto_arms)*
             }
@@ -418,7 +450,7 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 device: crate::__gpu::ForwardDeviceHandle<'_>,
                 num_tokens: u64,
                 followup: ::core::option::Option<::scratchy_target_metal::model::MetalForwardFollowup<'_>>,
-            ) -> ::core::result::Result<crate::__gpu::OwnedTensor, ::scratchy_target_metal::model::GpuExecutionFailed> {
+            ) -> ::core::result::Result<::scratchy_target_metal::model::TerminalSlot, ::scratchy_target_metal::model::GpuExecutionFailed> {
                 let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
                 let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
                 unsafe { forward_with_metal_followup(self, ctx, device, num_tokens, followup) }
@@ -430,21 +462,47 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 }
             }
 
-            unsafe fn metal_forward_onto<'w>(
-                &'w self,
+            unsafe fn metal_forward_onto(
+                &self,
                 ctx: crate::__gpu::ForwardCtxHandle<'_>,
                 device: crate::__gpu::ForwardDeviceHandle<'_>,
                 num_tokens: u64,
                 encoder: &::scratchy_target_metal::model::ProtocolObject<
                     dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
                 >,
-            ) -> ::core::result::Result<
-                ::std::boxed::Box<dyn ::scratchy_target_metal::model::MetalForwardOnto + 'w>,
-                ::std::string::String,
-            > {
+            ) -> ::core::result::Result<(), ::std::string::String> {
                 let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
                 let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
                 unsafe { forward_onto(self, ctx, device, num_tokens, encoder) }
+            }
+
+            unsafe fn metal_onto_then(
+                &self,
+                ctx: crate::__gpu::ForwardCtxHandle<'_>,
+                num_tokens: u64,
+                encoder: &::scratchy_target_metal::model::ProtocolObject<
+                    dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
+                >,
+            ) -> ::core::result::Result<(), ::std::string::String> {
+                let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
+                match self {
+                    #(#onto_then_arms)*
+                }
+            }
+
+            fn metal_onto_read(
+                &self,
+                read: &mut dyn FnMut(::scratchy_target_metal::model::OntoOutputs<'_>),
+            ) {
+                match self {
+                    #(#onto_read_arms)*
+                }
+            }
+
+            fn metal_onto_release(&self) {
+                match self {
+                    #(#onto_release_arms)*
+                }
             }
 
             unsafe fn metal_chain_with_encoder(

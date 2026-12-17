@@ -260,6 +260,24 @@ impl WrittenExtents {
         Ok(())
     }
 
+    /// Record `len` bytes `fill` writes in place, in room staged for the head of `buffer`, every
+    /// byte past them the `padding`: [`Self::write`] of bytes no caller holds. `Err`: `len`, more
+    /// than the buffer holds.
+    pub fn write_with(
+        &self,
+        buffer: &Buffer,
+        len: usize,
+        padding: Padding,
+        writes: &mut InputWrites,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), usize> {
+        self.cover(buffer, len, padding, writes)?;
+        if len > 0 {
+            writes.stage_with(buffer, len, fill);
+        }
+        Ok(())
+    }
+
     /// Record the head `len` bytes of `buffer` as this forward's — written by the caller — and
     /// every byte past them the `padding`. `Err`: `len`, more than the buffer holds.
     pub fn cover(
@@ -302,6 +320,14 @@ impl InputWrites {
     pub(super) fn stage(&mut self, to: &Buffer, src: &[u8]) {
         let at = self.raw(src);
         let (to, len) = (to.clone(), src.len());
+        self.ops.push(InputWrite::Staged { to, at, len });
+    }
+
+    /// `len` bytes `fill` writes where they are staged, for the head of `to`.
+    pub(super) fn stage_with(&mut self, to: &Buffer, len: usize, fill: impl FnOnce(&mut [u8])) {
+        let at = self.reserve(len);
+        fill(&mut self.staged[at..at + len]);
+        let to = to.clone();
         self.ops.push(InputWrite::Staged { to, at, len });
     }
 

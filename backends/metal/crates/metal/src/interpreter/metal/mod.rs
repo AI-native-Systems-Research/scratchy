@@ -44,11 +44,11 @@ pub use crate::BLOCKS_PER_CHUNK;
 pub use bucket::{BakedBucket, BakedBuckets, Buckets, Door, Fits, Picked, bucket, bucket_row};
 pub use forward::{
     Deferral, DeviceInput, DeviceInputInto, DraftInputs, ForwardError, ForwardInputs, ForwardReads,
-    ForwardRows, GpuSpan, InFlight, KvSlots, Positions, StepInputs, StepTokens, TokenInputs,
-    build_mrope_cos_sin_override, last_gpu_span,
+    ForwardRows, GpuSpan, InFlight, KvSlots, MmDstRows, MropeTable, Positions, RopeRows,
+    StepInputs, StepTokens, TokenInputs, last_gpu_span,
 };
 pub use pool::{
-    FoldBand, MetalBucketSpec, MetalRungs, MetalWorkerPool, Onto, PROMPT_SCORING_ROWS, PickedRung,
+    FoldBand, MetalBucketSpec, MetalRungs, MetalWorkerPool, PROMPT_SCORING_ROWS, PickedRung,
     PoolBuildError, PooledWorker, RuntimeFactory, WorkerGuard, device_class, host_guest, pick_rung,
 };
 pub use runtime::{DraftRuntimeBuffers, RuntimeBindings};

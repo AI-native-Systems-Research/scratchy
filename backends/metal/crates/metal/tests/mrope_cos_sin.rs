@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Unit tests for the MRoPE per-token cos/sin override builder
-//! (`build_mrope_cos_sin_override`, option (b) of the Qwen3.5-VL metal
-//! mrope wiring). Verifies the band-split position selection, the
-//! text-token broadcast, and the row layout / dtype — all without a GPU.
+//! Unit tests for the MRoPE per-token cos/sin override rows (`RopeRows`, option (b) of the
+//! Qwen3.5-VL metal mrope wiring). Verifies the band-split position selection, the text-token
+//! broadcast, the row layout / dtype, and that the rows filled in place are the bytes the host
+//! builder they replace made — all without a GPU.
 
 use scratchy_target_metal::interpreter::metal::{
-    MetalDtype, Positions, Positions::Flat, Positions::Mrope, build_mrope_cos_sin_override,
+    MetalDtype, MropeTable, Positions, Positions::Flat, Positions::Mrope, RopeRows,
 };
 
 // Qwen3.5-VL text-decoder rope params (partial rotary 0.25 * head_dim 256).
@@ -14,8 +14,65 @@ const HALF: usize = ROT_DIM / 2; // 32 rotary pairs
 const THETA: f64 = 100_000.0;
 const SECTION: [u32; 3] = [11, 11, 10]; // T/H/W pair split (sums to HALF)
 
+/// The table a model's bake emits as a `static`: `inv_freq[i] = 1 / θ^(2i/rot_dim)`.
+fn table() -> &'static MropeTable {
+    let inv_freq: Vec<f64> = (0..HALF)
+        .map(|i| 1.0 / THETA.powf(2.0 * i as f64 / ROT_DIM as f64))
+        .collect();
+    Box::leak(Box::new(MropeTable {
+        rot_dim: ROT_DIM,
+        section: SECTION,
+        inv_freq: Box::leak(inv_freq.into_boxed_slice()),
+        dtype: MetalDtype::Bf16,
+    }))
+}
+
 fn build(positions: Positions<'_>) -> Vec<u8> {
-    build_mrope_cos_sin_override(positions, ROT_DIM, THETA, SECTION, MetalDtype::Bf16)
+    RopeRows {
+        positions,
+        table: table(),
+    }
+    .to_vec()
+}
+
+/// The host builder the in-place rows replace (`build_mrope_cos_sin_override`), as it was: the
+/// bytes every MRoPE forward wrote before.
+fn host_built(positions: Positions<'_>) -> Vec<u8> {
+    let inv_freqs: Vec<f64> = (0..HALF)
+        .map(|i| 1.0 / THETA.powf(2.0 * i as f64 / ROT_DIM as f64))
+        .collect();
+    let (sec0, sec01) = (SECTION[0] as usize, (SECTION[0] + SECTION[1]) as usize);
+    let n_tokens = positions.num_tokens();
+    let mut out = vec![0u8; n_tokens * ROT_DIM * 2];
+    let write = |out: &mut [u8], idx: usize, v: f32| {
+        out[idx * 2..idx * 2 + 2].copy_from_slice(&half::bf16::from_f32(v).to_bits().to_ne_bytes());
+    };
+    for t in 0..n_tokens {
+        let (pos_t, pos_h, pos_w) = positions.coordinates(t);
+        let row = t * ROT_DIM;
+        for (i, &inv_f) in inv_freqs.iter().enumerate() {
+            let pos = if i < sec0 {
+                pos_t
+            } else if i < sec01 {
+                pos_h
+            } else {
+                pos_w
+            };
+            let angle = pos as f64 * inv_f;
+            write(&mut out, row + i, angle.cos() as f32);
+            write(&mut out, row + HALF + i, angle.sin() as f32);
+        }
+    }
+    out
+}
+
+/// The rows filled in place are the host builder's bytes, for a `[n]` and a `[3, n]` forward.
+#[test]
+fn in_place_rows_are_the_host_builders_bytes() {
+    let flat = [0u32, 1, 5, 42, 4096, 70_000];
+    assert_eq!(build(Flat(&flat)), host_built(Flat(&flat)));
+    let mrope = [3u32, 9, 27, 81, 3, 100, 200, 300, 3, 1000, 2000, 3000];
+    assert_eq!(build(Mrope(&mrope)), host_built(Mrope(&mrope)));
 }
 
 /// Each rotary pair `i` of a `[3, n]` build must equal pair `i` of a 1D

@@ -117,8 +117,9 @@ pub struct ForwardCtx<'a> {
     pub vision_position_ids: Option<TensorView<'a>>,
     /// The rows the forward samples, `[num_sample_rows]` u32 ascending: each
     /// sequence's last, every row of a sequence verifying drafts. Their logits
-    /// lead the forward's logits, in order. `None`: each sequence's last row.
-    pub sampled_rows: Option<&'a [u32]>,
+    /// lead the forward's logits, in order. Every caller names them
+    /// ([`scratchy_core_common::sampled_rows::SampledRows`]).
+    pub sampled_rows: &'a [u32],
     /// Bytes earlier forwards wrote on the device, for this one's runtime inputs.
     pub device_inputs: &'a [crate::interpreter::metal::DeviceInput],
     /// `Some`: the host does not wait for this forward

@@ -61,6 +61,14 @@ impl<T: Copy> Bounded<T> {
     pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
         self.slots.retain(keep);
     }
+
+    /// Holds `len` elements: the first `len` it holds, then `value` up to `len`.
+    pub fn resize(&mut self, len: usize, value: T) {
+        // As `extend_from_slice`: the slots it grows into come from the room not yet written.
+        let grows = len.saturating_sub(self.slots.len());
+        let _ = &self.slots.spare_capacity_mut()[..grows];
+        self.slots.resize(len, value);
+    }
 }
 
 impl<T> Bounded<T> {
@@ -164,6 +172,10 @@ mod tests {
         assert_eq!(list, vec![2, 4]);
         list.truncate(1);
         assert_eq!(list, vec![2]);
+        list.resize(3, 9);
+        assert_eq!(list, vec![2, 9, 9]);
+        list.resize(1, 0);
+        assert_eq!(list, vec![2]);
         list.clear();
         assert!(list.is_empty());
         assert_eq!(list.bound(), Bound::new(4));
@@ -187,6 +199,13 @@ mod tests {
             (clone.bound(), clone.as_slice()),
             (Bound::new(3), &[Page(7)][..])
         );
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_resize_past_the_bound_is_a_slice_index_panic() {
+        let mut list = Bounded::<u32>::new(Bound::new(2));
+        list.resize(3, 0);
     }
 
     #[test]

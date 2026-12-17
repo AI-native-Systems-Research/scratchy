@@ -261,6 +261,9 @@ mod green_gate {
         let cos_view = unsafe { cos.as_view() };
         let sin_view = unsafe { sin.as_view() };
         let freqs_view = unsafe { freqs.as_view() };
+        // Each image's last patch row: the rows a tower's forward names as sampled.
+        let sampled = scratchy_core_common::sampled_rows::SampledRows::of(&cu_seqlens_q, |_| false)
+            .expect("every image has patches");
         let ctx = ForwardCtx {
             step: scratchy_target_metal::StepInputs::Patches {
                 cu_seqlens: &cu_seqlens_q,
@@ -284,7 +287,7 @@ mod green_gate {
             vision_window_index: None,
             vision_reverse_indices: None,
             vision_position_ids: None,
-            sampled_rows: None,
+            sampled_rows: sampled.rows(),
             recurrent_state: None,
             recurrent_state_indices: None,
             recurrent_is_fresh: None,

@@ -4,18 +4,24 @@
 //! The rows a step samples (Python vLLM's `logits_indices`): the one definition of a step's
 //! sampled rows the serving engine schedules and a backend's forward defaults to.
 
+use crate::bounded::{Bound, Bounded};
+
 /// The rows a step samples: each sequence's last, or — a sequence verifying drafts — every one of
 /// its rows, each of which can be its newest. A sequence's sampled rows are its last rows, so
 /// sampled row `j` of sequence `i` is step row `cu_seqlens_q[i + 1] - (count_i - j)`. The logits
 /// the forward leaves, and every row read off them (argmax, sampler, grammar mask), are these
 /// rows', in order.
+///
+/// Its stores take their room once ([`Bounded`]): a step's own ([`Self::of`]), or the most rows and
+/// sequences a caller's steps bring ([`Self::with_room`]), whose [`Self::refill`] rewrites them in
+/// place, step after step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SampledRows {
     /// Each sampled row's step row, ascending (Python vLLM's `logits_indices`).
-    rows: Vec<u32>,
+    rows: Bounded<u32>,
     /// Cumulative sampled rows per sequence, `num_seqs + 1` long, strictly ascending: sequence
     /// `i`'s are `cu[i]..cu[i + 1]`, at least one.
-    cu: Vec<u32>,
+    cu: Bounded<u32>,
 }
 
 /// A step's sequence of no rows: it has no last row to sample, so no step holds one.
@@ -43,8 +49,35 @@ impl SampledRows {
         cu_seqlens_q: &[u32],
         every_row: impl Fn(usize) -> bool,
     ) -> Result<Self, EmptySequence> {
-        let mut rows = Vec::new();
-        let mut cu = vec![0];
+        // A step samples at most its rows, which end at its last bound.
+        let rows = Bound::new(cu_seqlens_q.last().map_or(0, |&end| end as usize));
+        let seqs = Bound::new(cu_seqlens_q.len().saturating_sub(1));
+        let mut sampled = Self::with_room(rows, seqs);
+        sampled.refill(cu_seqlens_q, every_row)?;
+        Ok(sampled)
+    }
+
+    /// None yet, with room for the sampled rows of any step of at most `rows` rows and `seqs`
+    /// sequences: what [`Self::refill`] rewrites, step after step.
+    pub fn with_room(rows: Bound, seqs: Bound) -> Self {
+        Self {
+            rows: Bounded::new(rows),
+            cu: Bounded::new(Bound::new(seqs.get() + 1)),
+        }
+    }
+
+    /// The sampled rows of the step whose sequences' rows `cu_seqlens_q` bounds, as [`Self::of`]
+    /// makes them, written over this one's in its room: a step of more rows or sequences than its
+    /// room is a slice-index panic ([`Bounded`]). Refused for a sequence of no rows.
+    pub fn refill(
+        &mut self,
+        cu_seqlens_q: &[u32],
+        every_row: impl Fn(usize) -> bool,
+    ) -> Result<(), EmptySequence> {
+        let Self { rows, cu } = self;
+        rows.clear();
+        cu.clear();
+        cu.push(0);
         for (i, seq) in cu_seqlens_q.windows(2).enumerate() {
             let (start, end) = (seq[0], seq[1]);
             if end <= start {
@@ -54,10 +87,12 @@ impl SampledRows {
                 true => start,
                 false => end - 1,
             };
-            rows.extend(first..end);
+            for row in first..end {
+                rows.push(row);
+            }
             cu.push(rows.len() as u32);
         }
-        Ok(Self { rows, cu })
+        Ok(())
     }
 
     /// Each sampled row's step row, ascending.
@@ -112,6 +147,36 @@ mod tests {
         assert_eq!(sampled.index(2, 9), Some(4));
         assert_eq!(sampled.index(2, 8), None);
         assert_eq!(sampled.index(0, 1), None);
+    }
+
+    /// A refill rewrites the rows in the room it was made with: each step's are what [`SampledRows::of`]
+    /// makes of it, whatever the step before held.
+    #[test]
+    fn a_refill_is_the_step_s_own_rows() {
+        use crate::bounded::Bound;
+        let mut sampled = SampledRows::with_room(Bound::new(10), Bound::new(3));
+        for (cu, every) in [
+            (&[0, 1, 4, 10][..], 1),
+            (&[0, 2][..], 0),
+            (&[0, 3, 4][..], 0),
+        ] {
+            sampled
+                .refill(cu, |i| i == every)
+                .expect("no empty sequence");
+            assert_eq!(
+                sampled,
+                SampledRows::of(cu, |i| i == every).expect("no empty sequence")
+            );
+        }
+    }
+
+    /// A step of more rows than the room a refill was made with is a slice-index panic.
+    #[test]
+    #[should_panic]
+    fn a_refill_past_its_room_panics() {
+        use crate::bounded::Bound;
+        let mut sampled = SampledRows::with_room(Bound::new(2), Bound::new(1));
+        let _ = sampled.refill(&[0, 3], |_| true);
     }
 
     /// A sequence of no rows has no last row to sample, whether or not it verifies drafts: the

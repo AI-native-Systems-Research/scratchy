@@ -40,6 +40,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use scratchy_core_common::RequestId;
+use scratchy_core_common::bounded::{Bound, Bounded};
 
 use crate::pool::{
     CheckpointRows, DraftLane, DraftLanes, GDN_SAVES, GdnSave, GdnSeqSlots, GdnSlot, GdnStart,
@@ -100,7 +101,7 @@ impl std::fmt::Display for GdnStepError {
     }
 }
 
-/// One sequence of a step, as [`GdnSlotAllocator::step`] takes it.
+/// One sequence of a step, as [`GdnSlotAllocator::step_into`] takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdnRow {
     pub request_id: RequestId,
@@ -131,6 +132,36 @@ impl GdnRow {
     }
 }
 
+/// One step's GDN inputs, as its forward reads them ([`GdnSlotAllocator::step_into`]): each
+/// sequence's [`GdnSeqSlots::words`] (`state_indices`), flattened, and its [`GdnStep`] code, in
+/// `cu_seqlens` order. Its stores take their room once, for the most sequences a step brings, and
+/// each step rewrites them in place.
+#[derive(Debug)]
+pub struct GdnStepRecords {
+    words: Bounded<i32>,
+    codes: Bounded<u32>,
+}
+
+impl GdnStepRecords {
+    /// None yet, with room for a step of at most `seqs` sequences.
+    pub fn with_room(seqs: Bound) -> Self {
+        Self {
+            words: Bounded::new(Bound::new(seqs.get() * GdnSeqSlots::WORDS)),
+            codes: Bounded::new(seqs),
+        }
+    }
+
+    /// `[num_seqs * GdnSeqSlots::WORDS]`: each sequence's record.
+    pub fn words(&self) -> &[i32] {
+        &self.words
+    }
+
+    /// `[num_seqs]`: each sequence's step code.
+    pub fn codes(&self) -> &[u32] {
+        &self.codes
+    }
+}
+
 /// Maps live request/sequence ids to GDN state slots, recycling on release.
 #[derive(Debug)]
 pub struct GdnSlotAllocator {
@@ -141,6 +172,9 @@ pub struct GdnSlotAllocator {
     free: Vec<u32>,
     /// Free draft lanes (LIFO stack).
     free_lanes: Vec<DraftLane>,
+    /// The lanes a step's sequences give back, held until every sequence's inputs are built
+    /// (module docs): room for every lane, taken when the allocator is made.
+    released: Bounded<DraftLane>,
     /// request_id → owned slot and its state, for the request's lifetime.
     assigned: HashMap<RequestId, (u32, SlotState)>,
 }
@@ -160,17 +194,19 @@ impl GdnSlotAllocator {
         // Hand out low ids first (descending stack so pop() yields 0,1,2,…).
         let free = (0..num_slots as u32).rev().collect();
         let free_lanes = lanes.into_iter().flat_map(|l| l.lanes().rev()).collect();
+        let released = Bounded::new(Bound::new(lanes.map_or(0, |l| usize::from(l.count()))));
         Self {
             num_slots,
             lanes,
             free,
             free_lanes,
+            released,
             assigned: HashMap::new(),
         }
     }
 
-    /// One step's GDN inputs, for its sequences in `cu_seqlens` order: each sequence's
-    /// [`GdnSeqSlots`] (`state_indices`) and its [`GdnStep`] code. A verify step (`drafts > 0`)
+    /// One step's GDN inputs, for its sequences in `cu_seqlens` order, written over `out`'s: each
+    /// sequence's [`GdnSeqSlots`] (`state_indices`) and its [`GdnStep`] code. A verify step (`drafts > 0`)
     /// keeps what a rejected draft needs undone (`pool` module docs) in the sequence's draft
     /// lane; a sequence whose step does not verify gives its lane back, once every sequence's
     /// inputs are built (module docs).
@@ -184,23 +220,25 @@ impl GdnSlotAllocator {
     ///   step after a verify step);
     /// * a refused sequence starts from zero with no snapshot work: its output is dropped;
     /// * anything else has no state to start from: [`GdnStepError::MissingState`].
-    pub fn step(
+    pub fn step_into(
         &mut self,
         rows: impl IntoIterator<Item = GdnRow>,
-    ) -> Result<(Vec<GdnSeqSlots>, Vec<u32>), GdnStepError> {
-        let mut released = Vec::new();
-        let built = self.build_step(rows, &mut released);
-        self.free_lanes.extend(released);
+        out: &mut GdnStepRecords,
+    ) -> Result<(), GdnStepError> {
+        out.words.clear();
+        out.codes.clear();
+        let built = self.build_step(rows, out);
+        self.free_lanes.extend_from_slice(&self.released);
+        self.released.clear();
         built
     }
 
-    /// [`Self::step`]'s inputs, the lanes its sequences give back in `released`.
+    /// [`Self::step_into`]'s inputs, the lanes its sequences give back in `self.released`.
     fn build_step(
         &mut self,
         rows: impl IntoIterator<Item = GdnRow>,
-        released: &mut Vec<DraftLane>,
-    ) -> Result<(Vec<GdnSeqSlots>, Vec<u32>), GdnStepError> {
-        let (mut entries, mut steps) = (Vec::new(), Vec::new());
+        out: &mut GdnStepRecords,
+    ) -> Result<(), GdnStepError> {
         let capacity = self.num_slots;
         let lane_rows = self.lanes.map_or(CheckpointRows::NONE, DraftLanes::rows);
         let lane_capacity = self.lanes.map_or(0, DraftLanes::count);
@@ -253,13 +291,14 @@ impl GdnSlotAllocator {
                 // held its lane through this step.
                 (true, None) => unreachable!("request {request_id} replays without its lane"),
             };
-            entries.push(match (row.refused, row.restore) {
+            let entry = match (row.refused, row.restore) {
                 (true, _) => GdnSeqSlots::plain(slot),
                 (false, None) => GdnSeqSlots::plain(slot).saving(row.saves),
                 (false, Some(source)) => {
                     GdnSeqSlots::plain(slot).restoring(source).saving(row.saves)
                 }
-            });
+            };
+            out.words.extend_from_slice(&entry.words());
             let step = GdnStep {
                 start,
                 checkpoint_rows,
@@ -267,12 +306,12 @@ impl GdnSlotAllocator {
                 lane,
             };
             state.records = step.after();
-            if drafts == 0 {
-                released.extend(state.lane.take());
+            if let Some(lane) = state.lane.take_if(|_| drafts == 0) {
+                self.released.push(lane);
             }
-            steps.push(step.encode());
+            out.codes.push(step.encode());
         }
-        Ok((entries, steps))
+        Ok(())
     }
 
     /// Hold a draft lane for `request_id`, which drafts in the step being built: `false` when it
@@ -309,7 +348,7 @@ impl GdnSlotAllocator {
     /// The slot `request_id` owns — claiming a free one the first time — and the slot's state:
     /// its draft lane and record area, and where its next step starts as the slot knows it
     /// ([`GdnStart::Slot`], or [`GdnStart::Checkpoint`] after a verify step, [`Self::verified`]).
-    /// [`Self::step`] decides the start from where the sequence stands and overrides this where it
+    /// [`Self::step_into`] decides the start from where the sequence stands and overrides this where it
     /// must.
     ///
     /// Returns `None` when the pool is exhausted — the scheduler must never
@@ -363,19 +402,24 @@ impl GdnSlotAllocator {
 mod tests {
     use super::*;
 
+    /// One step of `a` over `rows`: its records' words and codes.
+    fn step(
+        a: &mut GdnSlotAllocator,
+        rows: impl IntoIterator<Item = GdnRow>,
+    ) -> Result<(Vec<i32>, Vec<u32>), GdnStepError> {
+        let mut out = GdnStepRecords::with_room(Bound::new(8));
+        a.step_into(rows, &mut out)?;
+        Ok((out.words().to_vec(), out.codes().to_vec()))
+    }
+
     /// The slot `request_id` steps in at `tokens_before` and where it starts, through `step`.
     fn take_start(
         a: &mut GdnSlotAllocator,
         request_id: u64,
         tokens_before: u32,
     ) -> Option<(u32, GdnStart)> {
-        let (entries, codes) = a
-            .step([GdnRow::new(id(request_id), 0, tokens_before)])
-            .ok()?;
-        Some((
-            entries[0].slot().index() as u32,
-            GdnStep::decode(codes[0]).start,
-        ))
+        let (words, codes) = step(a, [GdnRow::new(id(request_id), 0, tokens_before)]).ok()?;
+        Some((words[0] as u32, GdnStep::decode(codes[0]).start))
     }
 
     /// A sequence's row past its first token, drafting `drafts`.
@@ -388,11 +432,11 @@ mod tests {
         RequestId::named(&n.to_string())
     }
 
-    /// The records of plain slots `slots`.
-    fn plain(slots: &[usize]) -> Vec<GdnSeqSlots> {
+    /// The records' words of plain slots `slots`.
+    fn plain(slots: &[usize]) -> Vec<i32> {
         slots
             .iter()
-            .map(|&s| GdnSeqSlots::plain(GdnSlot::new(s)))
+            .flat_map(|&s| GdnSeqSlots::plain(GdnSlot::new(s)).words())
             .collect()
     }
 
@@ -463,7 +507,7 @@ mod tests {
         assert!(take_start(&mut a, 2, 0).is_some());
         // Third distinct request with no release → exhausted.
         assert_eq!(
-            a.step([GdnRow::new(id(3), 0, 0)]),
+            step(&mut a, [GdnRow::new(id(3), 0, 0)]),
             Err(GdnStepError::Exhausted { capacity: 2 })
         );
         // But an already-assigned request still resolves.
@@ -528,14 +572,13 @@ mod tests {
             saves,
             ..GdnRow::new(id(5), 0, 512)
         };
-        let (entries, codes) = a.step([row]).unwrap();
+        let (words, codes) = step(&mut a, [row]).unwrap();
         assert_eq!(
-            entries,
-            vec![
-                GdnSeqSlots::plain(GdnSlot::new(0))
-                    .restoring(GdnSlot::new(7))
-                    .saving(saves)
-            ]
+            words,
+            GdnSeqSlots::plain(GdnSlot::new(0))
+                .restoring(GdnSlot::new(7))
+                .saving(saves)
+                .words()
         );
         assert_eq!(GdnStep::decode(codes[0]).start, GdnStart::Slot);
         // Its next step continues in its own slot.
@@ -546,7 +589,7 @@ mod tests {
     fn a_sequence_past_token_zero_with_no_state_is_refused() {
         let mut a = GdnSlotAllocator::new(2, None);
         assert_eq!(
-            a.step([GdnRow::new(id(5), 0, 256)]),
+            step(&mut a, [GdnRow::new(id(5), 0, 256)]),
             Err(GdnStepError::MissingState { tokens_before: 256 })
         );
         assert_eq!(a.num_active(), 0, "a refused row claims nothing");
@@ -561,8 +604,8 @@ mod tests {
             saves: [save(16, 4), None],
             ..GdnRow::new(id(5), 0, 256)
         };
-        let (entries, codes) = a.step([row]).unwrap();
-        assert_eq!(entries, plain(&[0]));
+        let (words, codes) = step(&mut a, [row]).unwrap();
+        assert_eq!(words, plain(&[0]));
         assert_eq!(GdnStep::decode(codes[0]).start, GdnStart::Fresh);
     }
 
@@ -574,7 +617,7 @@ mod tests {
             saves: [save(1, 4), None],
             ..at(5, 2)
         };
-        assert_eq!(a.step([row]), Err(GdnStepError::SnapshotInVerify));
+        assert_eq!(step(&mut a, [row]), Err(GdnStepError::SnapshotInVerify));
     }
 
     /// A verify step makes the request's next step — and only that one — replay its rows through
@@ -591,27 +634,27 @@ mod tests {
         let none = CheckpointRows::NONE;
         let fresh = code(GdnStart::Fresh, none, R0, None);
         assert_eq!(
-            a.step([GdnRow::new(id(5), 0, 0), GdnRow::new(id(6), 0, 0)]),
+            step(&mut a, [GdnRow::new(id(5), 0, 0), GdnRow::new(id(6), 0, 0)]),
             Ok((plain(&[0, 1]), vec![fresh; 2]))
         );
         let ok = |start, records| Ok((plain(&[0]), vec![code(start, rows, records, lane)]));
-        assert_eq!(a.step([at(5, 3)]), ok(GdnStart::Slot, R0));
+        assert_eq!(step(&mut a, [at(5, 3)]), ok(GdnStart::Slot, R0));
         a.verified(id(5), 1, 3);
         // Replay R1's rows 0..=1, record to R0.
-        assert_eq!(a.step([at(5, 3)]), ok(GdnStart::Checkpoint(1), R1));
+        assert_eq!(step(&mut a, [at(5, 3)]), ok(GdnStart::Checkpoint(1), R1));
         a.verified(id(5), 3, 3);
         // Every draft kept: still a replay, of all four rows.
-        assert_eq!(a.step([at(5, 3)]), ok(GdnStart::Checkpoint(3), R0));
+        assert_eq!(step(&mut a, [at(5, 3)]), ok(GdnStart::Checkpoint(3), R0));
         a.verified(id(5), 0, 3);
         // A decode after a verify step replays and updates the slot in place.
         let decode = code(GdnStart::Checkpoint(0), none, R1, lane);
-        assert_eq!(a.step([at(5, 0)]), Ok((plain(&[0]), vec![decode])));
+        assert_eq!(step(&mut a, [at(5, 0)]), Ok((plain(&[0]), vec![decode])));
         let slot = code(GdnStart::Slot, none, R1, None);
-        assert_eq!(a.step([at(5, 0)]), Ok((plain(&[0]), vec![slot])));
+        assert_eq!(step(&mut a, [at(5, 0)]), Ok((plain(&[0]), vec![slot])));
         assert_eq!(a.free_lanes.len(), 2, "the replay gave the lane back");
 
         assert_eq!(
-            a.step([at(6, 4)]),
+            step(&mut a, [at(6, 4)]),
             Err(GdnStepError::Drafts {
                 drafts: 4,
                 checkpoint_rows: rows
@@ -628,17 +671,17 @@ mod tests {
         let lane = lanes.and_then(|l| l.lanes().next());
         let first = [GdnRow::new(id(1), 0, 0), GdnRow::new(id(2), 0, 0)];
         let mut a = GdnSlotAllocator::new(3, lanes);
-        assert!(a.step(first).is_ok());
-        assert!(a.step([at(1, 2)]).is_ok());
+        assert!(step(&mut a, first).is_ok());
+        assert!(step(&mut a, [at(1, 2)]).is_ok());
         a.verified(id(1), 2, 2);
         // 1 replays its one lane while 2 would verify: no lane is left for 2.
         assert_eq!(
-            a.step([at(1, 0), at(2, 2)]),
+            step(&mut a, [at(1, 0), at(2, 2)]),
             Err(GdnStepError::Lanes { capacity: 1 })
         );
         let mut a = GdnSlotAllocator::new(3, lanes);
-        assert!(a.step(first).is_ok());
-        assert!(a.step([at(1, 2)]).is_ok());
+        assert!(step(&mut a, first).is_ok());
+        assert!(step(&mut a, [at(1, 2)]).is_ok());
         a.verified(id(1), 2, 2);
         let replay = code(
             GdnStart::Checkpoint(2),
@@ -653,12 +696,12 @@ mod tests {
             None,
         );
         assert_eq!(
-            a.step([at(1, 0), at(2, 0)]),
+            step(&mut a, [at(1, 0), at(2, 0)]),
             Ok((plain(&[0, 1]), vec![replay, slot]))
         );
         // The step after it: 2 verifies in the lane 1 replayed.
         let verify = code(GdnStart::Slot, rows, RecordArea::First, lane);
-        assert_eq!(a.step([at(2, 2)]), Ok((plain(&[1]), vec![verify])));
+        assert_eq!(step(&mut a, [at(2, 2)]), Ok((plain(&[1]), vec![verify])));
     }
 
     /// A sequence holds a lane from the step it drafts in, across steps it does not run, until a
@@ -670,7 +713,7 @@ mod tests {
         let lanes = DraftLanes::new(rows, 2);
         let mut a = GdnSlotAllocator::new(4, lanes);
         let first = [1, 2, 3].map(|n| GdnRow::new(id(n), 0, 0));
-        assert!(a.step(first).is_ok());
+        assert!(step(&mut a, first).is_ok());
         assert!(
             !a.hold_lane(id(9)),
             "a request without a slot drafts nothing"
@@ -682,11 +725,11 @@ mod tests {
         assert!(a.hold_lane(id(2)));
         assert!(!a.hold_lane(id(3)), "both lanes are held");
         // 1 is skipped for a step; 2 runs one without its drafts and gives its lane back.
-        assert!(a.step([at(2, 0)]).is_ok());
+        assert!(step(&mut a, [at(2, 0)]).is_ok());
         assert!(a.hold_lane(id(3)));
         let first = lanes.and_then(|l| l.lanes().next());
         let verify = code(GdnStart::Slot, rows, RecordArea::First, first);
-        assert_eq!(a.step([at(1, 2)]), Ok((plain(&[0]), vec![verify])));
+        assert_eq!(step(&mut a, [at(1, 2)]), Ok((plain(&[0]), vec![verify])));
         a.release(id(1));
         assert_eq!(a.free_lanes, Vec::from_iter(first));
     }

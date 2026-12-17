@@ -320,6 +320,9 @@ impl<W: VisionArchWeights> MultimodalForward for VisionWrapper<W> {
         let pixels_view = unsafe { pixels.as_view() };
         let cos_view = unsafe { cos.as_view() };
         let sin_view = unsafe { sin.as_view() };
+        // Each image's last patch row: the rows a tower's forward names as sampled.
+        let sampled = scratchy_core_common::sampled_rows::SampledRows::of(&cu_seqlens_q, |_| false)
+            .expect("every image has patches");
         // A vision encoder has no token ids, positions or paged KV cache.
         let ctx = ForwardCtx {
             step: crate::StepInputs::Patches {
@@ -352,7 +355,7 @@ impl<W: VisionArchWeights> MultimodalForward for VisionWrapper<W> {
             vision_position_ids: position_ids_view,
             // The vision tape is text-/GDN-free, so the decoder-specific slots
             // are inert.
-            sampled_rows: None,
+            sampled_rows: sampled.rows(),
             device_inputs: &[],
             deferred: None,
             reads: crate::ForwardReads::Outputs,
