@@ -1,0 +1,19 @@
+1	backends/metal/crates/models/tests/metal_o2_logits.rs	extern crate scratchy_target_metal_models
+1	backends/metal/crates/models/tests/metal_o2_logits.rs	run_case
+1	backends/spyre-hw/crates/card/src/bundle_run.rs	split_const
+1	backends/spyre/crates/ktir/ktir-core/src/dtypes.rs	DType::as_str
+2	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	convert
+1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/mod.rs	emit_sdsc
+1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/opspec.rs	matmul_opspec_off_operands_phys_gathered
+1	backends/spyre/crates/ktir/ktir-superdsc/src/placement.rs	BundleLayout
+1	backends/spyre/crates/ktir/ktir-superdsc/src/superdsc_opspec.rs	GatherIndex::of_scratch_rows
+1	backends/spyre/crates/ktir/ktir-superdsc/tests/zz_the_gather_op_is_kernel_less.rs	use
+1	backends/spyre/crates/ktir/ktir-superdsc/tests/zz_the_index_tensors_shape_is_the_paged_dims.rs	the_batch_invariant_matmul_form_is_refused_at_build_time
+1	backends/spyre/crates/ktir/ktir-superdsc/tests/zz_the_token_plane_gathered_matmul_is_the_probe_form.rs	use
+2	backends/spyre/crates/ktir/ktir-superdsc/tests/zz_the_transpose_door_carries_a_two_dim_output_stick.rs	use
+1	backends/spyre/crates/spyre/src/pc.rs	use
+1	backends/spyre/crates/spyre/tests/superdsc_time_tile.rs	time1_bundle_mlir_is_byte_identical_to_flat
+1	backends/spyre/crates/triton/triton-ktir-superdsc/examples/bake_py.rs	use
+4	backends/spyre/crates/triton/triton-ktir-superdsc/tests/transpose_shape_probe.rs	use
+1	backends/spyre/crates/triton/triton-ktir/examples/emit_ktir.rs	use
+1	crates/serving/api/src/detokenizer.rs	IncrementalDetokenizer::decode_next

@@ -1,0 +1,7 @@
+1	backends/spyre/crates/ktir/ktir-superdsc/src/sdsc_abstract.rs	with_baked_rung
+2	backends/spyre/crates/ktir/ktir-superdsc/src/superdsc_opspec.rs	OpSpec::attach_index
+3	backends/spyre/crates/spyre/src/wiring.rs	cut_source_bytes
+1	crates/compiler/ir/src/model_facts.rs	Attention::new
+1	crates/compiler/ir/src/model_facts.rs	HeadGeometry::new
+1	crates/compiler/subtile/src/model_geometry.rs	with_config_head_dim
+1	crates/state/decoder/gdn/src/geometry.rs	Gdn::new

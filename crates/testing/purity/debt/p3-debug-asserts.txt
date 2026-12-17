@@ -1,0 +1,66 @@
+1	backends/metal/crates/metal/src/device_metal.rs	GpuDevice::alloc_gpu_tensor_from_host
+4	backends/metal/crates/metal/src/interpreter/metal/mtl4.rs	bake_mtl4_steps
+1	backends/metal/crates/metal/src/metal_allocator.rs	<MetalAllocator as DeviceAllocator>::alloc_and_copy_host_aligned
+1	backends/metal/crates/metal/src/metal_allocator.rs	MetalAllocator::alloc_uninit_in
+3	backends/metal/crates/metal/src/tape/lowering.rs	lower
+5	backends/metal/crates/metal/src/vision_arch.rs	<VisionWrapper as MultimodalForward>::vision_forward
+2	backends/metal/crates/worker/src/gpu_worker.rs	<MetalWorker as Worker>::execute_model
+1	backends/spyre-hw/crates/worker/src/card/forward.rs	run_card_launch
+2	backends/spyre/crates/ktir/ktir-core/src/affine.rs	AffineMap::eval
+1	backends/spyre/crates/ktir/ktir-core/src/codec.rs	bf16_to_f16_into
+1	backends/spyre/crates/ktir/ktir-core/src/codec.rs	bf16_to_f32_into
+1	backends/spyre/crates/ktir/ktir-core/src/codec.rs	decode_f16_into
+1	backends/spyre/crates/ktir/ktir-core/src/codec.rs	encode_f16_into
+1	backends/spyre/crates/ktir/ktir-core/src/tile.rs	Tile::compute
+1	backends/spyre/crates/ktir/ktir-core/src/tile.rs	Tile::compute_dlf16
+1	backends/spyre/crates/ktir/ktir-core/src/tile.rs	Tile::from_decoded
+1	backends/spyre/crates/ktir/ktir-emulator/src/machine_state/memory.rs	HBMSimulator::allocate
+1	backends/spyre/crates/ktir/ktir-emulator/src/metal.rs	UnifiedBuffer::as_mut_slice
+1	backends/spyre/crates/ktir/ktir-emulator/src/metal.rs	UnifiedBuffer::as_slice
+1	backends/spyre/crates/ktir/ktir-emulator/src/metal.rs	UnifiedBuffer::f16_from_raw
+4	backends/spyre/crates/ktir/ktir-emulator/src/metal.rs	run_matmul_loop_gpu
+1	backends/spyre/crates/ktir/ktir-optimizer/src/matmul_tile.rs	recognize
+1	backends/spyre/crates/ktir/ktir-superdsc/src/addr/mod.rs	View::off
+1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/whole_function.rs	presented_flat
+1	backends/spyre/crates/ktir/ktir-superdsc/src/sdsc_abstract.rs	dev_off_stk
+1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_ktir.rs	lower_subtile_tape_to_ktir
+1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	per_layer_external_tids
+1	backends/spyre/crates/triton/triton-numeric/src/bounds.rs	fold_depth
+1	backends/spyre/crates/triton/triton-numeric/src/bounds.rs	gamma_f32
+1	crates/compiler/macros/src/to_wavefront.rs	lower_decode_to_wavefront
+1	crates/compiler/subtile/src/lower.rs	fuse_silu_mul
+1	crates/compiler/subtile/src/ops.rs	__derive_registry!
+1	crates/compiler/subtile/src/paged_kv_layout.rs	PagedKvLayout::chunk_decompose
+2	crates/compiler/subtile/src/subtile_ir.rs	eval_dag
+32	crates/compiler/subtile/src/subtile_ir.rs	eval_node
+2	crates/compiler/subtile/src/subtile_ir.rs	lower_region
+3	crates/compiler/subtile/src/subtile_ir.rs	rope_eval
+1	crates/compiler/subtile/src/subtile_ir.rs	scatter
+1	crates/compiler/subtile/src/subtile_tape.rs	TapeBuilder::compute_to_per_layer
+1	crates/compiler/subtile/src/subtile_tape.rs	reroll_subtile_tape
+1	crates/compiler/subtile/src/tensor_parallel.rs	shard_copying
+1	crates/compiler/subtile/src/tensor_parallel.rs	slice_source
+1	crates/core/hf-hub-downloader/src/fetch.rs	ResumeLog::get
+1	crates/core/hf-hub-downloader/src/fetch.rs	ResumeLog::set
+1	crates/layers/src/layers.rs	RmsNorm::new
+2	crates/models/vision/src/lib.rs	VisionConfig::bicubic_pos_embed_interpolate
+3	crates/models/vision/src/lib.rs	VisionConfig::build_rope_cos_sin_bf16
+3	crates/models/vision/src/lib.rs	VisionConfig::build_rope_freqs_f32
+2	crates/models/vision/src/lib.rs	VisionConfig::fast_pos_embed_interpolate
+1	crates/models/vision/src/lib.rs	VisionConfig::patches_from_normalized_chw
+1	crates/models/vision/src/lib.rs	build_qwen2_5_window_dispatch
+3	crates/models/vision/src/lib.rs	permute_rows_block_grouped_bf16
+3	crates/models/vision/src/lib.rs	permute_rows_block_grouped_f32
+1	crates/serving/engine/src/spec_decode/draft_context.rs	DraftContextPlan::dispatch
+1	crates/serving/scheduler/src/scheduler/core.rs	<SimpleBlockTracker as KVCacheManagerOps>::allocate_slots
+1	crates/serving/scheduler/src/scheduler/core.rs	<SimpleBlockTracker as KVCacheManagerOps>::commit_written
+1	crates/serving/scheduler/src/scheduler/core.rs	<SimpleBlockTracker as KVCacheManagerOps>::free
+1	crates/serving/scheduler/src/scheduler/core.rs	<SimpleBlockTracker as KVCacheManagerOps>::free_volatile
+1	crates/serving/scheduler/src/scheduler/core.rs	<SimpleBlockTracker as KVCacheManagerOps>::set_kv_backed
+1	crates/serving/scheduler/src/scheduler/core.rs	SimpleBlockTracker::free_hybrid_blocks
+1	crates/state/decoder/gdn/src/pool.rs	GdnStep::encode
+1	crates/state/decoder/gdn/src/slots.rs	GdnSlotAllocator::verified
+1	crates/tensors/src/tensor.rs	GpuTensor::dim
+1	crates/tensors/src/tensor.rs	GpuTensor::narrow_dim0
+1	crates/tensors/src/tensor.rs	GpuTensor::reshape
+1	crates/tensors/src/tensor.rs	dims

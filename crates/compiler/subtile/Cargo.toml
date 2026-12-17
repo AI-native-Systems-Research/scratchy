@@ -45,12 +45,6 @@ serde_json = { workspace = true }
 # back-edge. scratchy-forward-compiler builds backend-agnostic here (no
 # target feature), so the tests stay host-runnable on any platform.
 scratchy-forward-compiler = { workspace = true }
-# `tests/value_door_ratchet.rs` parses the compiler, tensor, layer, target and triton crates'
-# source to count #1094's remaining law asserts and value→type doors. The versions are the
-# macro crate's, so the test adds no crate to the lock.
-syn = { version = "3", features = ["full"] }
-quote = "1"
-proc-macro2 = "1"
 
 # The proof harnesses here compile only under the model checker, so `cfg(kani)` is a real name a normal
 # build never defines. DECLARED rather than silenced: an undeclared cfg is how ~100 commits of "the proofs

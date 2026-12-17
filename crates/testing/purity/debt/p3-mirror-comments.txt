@@ -1,0 +1,5 @@
+1	backends/metal/crates/metal/src/cpu_reference.rs	affine_dequantize_b4
+1	backends/spyre/crates/ktir/ktir-superdsc/src/sdsc_abstract.rs	PagePlaneExtent
+1	backends/spyre/crates/triton/triton-ktir/src/consumer.rs	use
+1	backends/spyre/crates/triton/triton-ktir/src/passes/dot_to_linalg.rs	run
+1	backends/spyre/crates/triton/triton-ktir/src/passes/to_ktir.rs	convert_reshape

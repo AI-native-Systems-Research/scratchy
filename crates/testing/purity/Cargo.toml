@@ -1,0 +1,16 @@
+[package]
+name = "scratchy-purity"
+description = "The purity metric: every rule of the purity skill, plus host allocs and copies, as leaves pinned at main's debt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# The versions are the macro crate's, so the metric adds no crate to the lock. `span-locations` gives
+# each parsed item its lines, which place a comment in the item that holds it.
+syn = { version = "3", features = ["full"] }
+quote = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+serde_json = { workspace = true }

@@ -1,0 +1,5 @@
+1	backends/spyre/crates/ktir/ktir-superdsc/src/superdsc_opspec.rs	SamvCoordinateMask
+1	backends/spyre/crates/spyre/src/wiring.rs	Geometry
+2	crates/compiler/macros/src/quantization.rs	PackedWidth
+1	crates/core/model/src/baked_tokenizer.rs	Tables
+2	crates/layers/src/weights.rs	PackedRow

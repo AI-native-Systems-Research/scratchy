@@ -19,7 +19,7 @@ can't silently delete. The fifth keeps it.
 | **T1** | a compile-time fact re-derived at test time: a layout, offset, stride, arena size, slot colour, barrier class, trip count | `const _: () = assert!(…);` in the module that owns the fact. It fails the build, costs no test time, and can't be `#[ignore]`d. |
 | **T2** | that two copies of the same arithmetic agree (`crates/compiler/subtile/tests/addr_one_law.rs` is the archetype) | one typed constructor and no second copy. Element counts and byte offsets become newtypes, not `usize`; residency, dtype and rank become typestate; target-ABI tables become sealed traits, not open matches. |
 | **T3** | that the macro or a config parser rejects bad input (`rejects_*`, `*_is_error`, `bad_*`) | a `compile_error!` and a `trybuild` compile-fail fixture pinning the diagnostic |
-| **T4** | an architectural guard that walks the source tree when someone runs it (`crates/tensors/tests/cfg_neutrality.rs`, `crates/cli/scr/tests/arch_feature_passthrough.rs`, the metal build's MTL3 guard) | a lint (`clippy.toml`, or the custom lint crate, #12 / #16), so the violation surfaces where it's typed |
+| **T4** | an architectural guard that walks the source tree when someone runs it (the purity metric's leaves, `crates/testing/purity`, `crates/cli/scr/tests/arch_feature_passthrough.rs`, the metal build's MTL3 guard) | a lint (`clippy.toml`, or the custom lint crate, #12 / #16), so the violation surfaces where it's typed |
 | **T5** | behaviour no type can state | **stays a test, protected (below)** |
 
 When moving an invariant out of a test, take the cheapest rung that can express it:

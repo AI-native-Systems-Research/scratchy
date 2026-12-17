@@ -44,6 +44,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The purity metric's report measures the commit before this one: on a PR's merge ref,
+          # the base it merges into.
+          fetch-depth: 2
 
       # The card workspace (backends/spyre-hw) resolves flex-rs by path into the in-tree
       # senlib-rs checkout (IBM-internal git — a card host fact), so this runner
@@ -158,18 +162,17 @@ jobs:
       - name: Lint the probe-weights door
         run: cargo clippy -p scratchy-forward-compiler --features probe -- -D warnings
 
-      # The separation-of-concerns guard: outside the target home (backends/,
-      # `TARGET_HOMES` in the test), no crate gates on a target's cfg, has a feature
-      # named for one, or depends on one, and every crate named for a target lives under its
-      # home's <target>/. It reads source and `cargo metadata`, so it builds nothing but
-      # scratchy-tensors.
-      - name: Target-neutrality guard
-        run: cargo test -p scratchy-tensors --test cfg_neutrality
-
-      # The law-assert and value-door ratchet reads every backend's source, so it runs here, not
-      # only in the spyre-gated splice job.
-      - name: Value-door ratchet
-        run: cargo test -p scratchy-subtile --test value_door_ratchet
+      # The purity metric (crates/testing/purity) reads every workspace's source, kernels and
+      # manifests, and the root workspace's `cargo metadata` (target neutrality), so it runs
+      # here. Its tests fail when a leaf's sites differ from its pin. The report measures the
+      # commit before this one (the base, on a PR's merge ref) with this tree's meters, fails on a
+      # regression against it, and writes the metric to the job summary.
+      - name: Purity metric
+        # `shell: bash` runs with pipefail, so the report's verdict survives the `tee`.
+        shell: bash
+        run: |
+          cargo test -p scratchy-purity
+          cargo run -q -p scratchy-purity -- report HEAD^1 | tee -a "$GITHUB_STEP_SUMMARY"
 
       # The multi-node control plane, the rank rendezvous and the channel
       # that carries `ControlMessage` to followers, is plain TCP + serde: no

@@ -1,0 +1,260 @@
+//! The purity metric: every rule of the purity skill
+//! (`.claude/skills/scratchy-purity-audit/SKILL.md`), plus host allocs and copies, as one tree.
+//!
+//! - **Leaves** (`Leaf`, `src/leaves.rs`) are meters, one unit each. A leaf's sites are keyed by file and
+//!   *owner* (the item holding the site), never by line, and pinned exactly in `debt/<leaf>.txt`.
+//! - **The gate** has two halves. The crate's tests fail when a leaf's measured sites differ
+//!   from its pin in either direction: a new site is a regression, and a fixed one must lower the
+//!   pin so no later change can add it back. `purity report <base>` measures the base with the
+//!   same meters and fails on a regression against it, so a pin cannot be raised to make the first
+//!   half pass, and a sharper meter moves the base with it.
+//! - **The uber metric** is for humans: each leaf's progress since the epoch,
+//!   `1 − ln(1 + d) / ln(1 + a)`, averaged per component and then over the 14 components, × 100
+//!   (`src/score.rs`). It never nets a loss against a gain, because no leaf may regress.
+
+mod debt;
+mod git;
+mod kernel;
+mod leaves;
+mod lex;
+mod manifest;
+mod neutral;
+mod ratchet;
+mod report;
+mod rust;
+mod score;
+mod tree;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use leaves::{BLIND, Leaf, Meter, Scope};
+use tree::Place;
+
+/// A fn body this long or longer, token for token another's, is a duplicated routine.
+pub(crate) const DUPLICATE_MIN_TOKENS: usize = 64;
+
+/// One site: what it is, where, and the item that holds it.
+#[derive(Debug, Clone)]
+pub(crate) struct Site {
+    pub(crate) leaf: Leaf,
+    pub(crate) file: String,
+    pub(crate) owner: String,
+    pub(crate) line: usize,
+    pub(crate) note: String,
+    pub(crate) place: Place,
+}
+
+/// A fn body, for the duplicate meter.
+pub(crate) struct Body {
+    pub(crate) file: String,
+    pub(crate) owner: String,
+    pub(crate) line: usize,
+    pub(crate) text: String,
+}
+
+/// A site's key: its file and its owner, never its line.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) struct Key {
+    /// The path from the repository root.
+    pub(crate) file: String,
+    /// The item holding the site.
+    pub(crate) owner: String,
+}
+
+/// Every leaf's sites, by key.
+pub(crate) type Measured = BTreeMap<Leaf, BTreeMap<Key, Vec<Site>>>;
+
+/// The repository root this crate sits in.
+pub(crate) fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+/// Every leaf's sites in the tree at `repo`.
+pub(crate) fn measure(repo: &Path) -> Measured {
+    let names = rust::Names::of(repo);
+    let targets = neutral::targets(repo);
+    let mut sites = Vec::new();
+    let mut bodies = Vec::new();
+    let mut test_mods = Vec::new();
+    for file in tree::files(repo) {
+        let text =
+            std::fs::read_to_string(&file.path).unwrap_or_else(|e| panic!("{}: {e}", file.rel));
+        match file.kind {
+            tree::Kind::Rust => {
+                let mut scanned = rust::scan(&file, &text, &names);
+                sites.append(&mut scanned.sites);
+                bodies.append(&mut scanned.bodies);
+                test_mods.append(&mut scanned.test_mods);
+                neutral::source(repo, &file, &text, &targets, &mut sites);
+            }
+            tree::Kind::Kernel => kernel::scan(&file, &text, &mut sites),
+            tree::Kind::Manifest => manifest::scan(&file, &text, &mut sites),
+            tree::Kind::Overrides => manifest::overrides(&file, &text, &mut sites),
+        }
+    }
+    neutral::manifests(repo, &targets, &mut sites);
+    // A file a `#[cfg(test)] mod name;` declares is test code, and so is every file under it.
+    let in_test_mod = |file: &str| {
+        test_mods
+            .iter()
+            .any(|m| file == m || (m.ends_with('/') && file.starts_with(m.as_str())))
+    };
+    for s in &mut sites {
+        if in_test_mod(&s.file) {
+            s.place = Place::Test;
+        }
+    }
+    bodies.retain(|b| !in_test_mod(&b.file));
+    duplicates(bodies, &mut sites);
+    for blind in BLIND {
+        sites.push(Site {
+            leaf: Leaf::Blind(blind.clause.component),
+            file: "SKILL.md".to_string(),
+            owner: blind.clause.to_string(),
+            line: 0,
+            note: blind.why.to_string(),
+            place: Place::Library,
+        });
+    }
+    let mut measured: Measured = Leaf::ALL.iter().map(|l| (*l, BTreeMap::new())).collect();
+    for s in sites {
+        let counted = match s.leaf.spec().meter {
+            Meter::Counted(Scope::Library) => s.place == Place::Library,
+            Meter::Counted(Scope::All) | Meter::Blind => true,
+        };
+        if counted {
+            let by_key = measured.entry(s.leaf).or_default();
+            by_key
+                .entry(Key {
+                    file: s.file.clone(),
+                    owner: s.owner.clone(),
+                })
+                .or_default()
+                .push(s);
+        }
+    }
+    measured
+}
+
+/// Every body that is token for token another's, each a site naming one other copy.
+fn duplicates(bodies: Vec<Body>, sites: &mut Vec<Site>) {
+    let mut groups: BTreeMap<&str, Vec<&Body>> = BTreeMap::new();
+    for b in &bodies {
+        groups.entry(b.text.as_str()).or_default().push(b);
+    }
+    for group in groups.values().filter(|g| g.len() > 1) {
+        for (k, b) in group.iter().enumerate() {
+            let other = group[if k == 0 { 1 } else { 0 }];
+            sites.push(Site {
+                leaf: Leaf::P10DuplicateFns,
+                file: b.file.clone(),
+                owner: b.owner.clone(),
+                line: b.line,
+                note: format!("the same body as `{}` in {}", other.owner, other.file),
+                place: Place::Library,
+            });
+        }
+    }
+}
+
+/// Every leaf whose measured sites differ from its pin, each described with the sites that differ.
+pub(crate) fn check(repo: &Path) -> Vec<String> {
+    let measured = measure(repo);
+    let mut failures = Vec::new();
+    for (leaf, by_key) in &measured {
+        let found = debt::counts(by_key);
+        let Some(pinned) = debt::read(repo, *leaf) else {
+            failures.push(format!("{}: no pin file", leaf.file_name()));
+            continue;
+        };
+        if found == pinned {
+            continue;
+        }
+        let mut msg = format!(
+            "{} ({}): {} found, {} pinned.",
+            leaf.file_name(),
+            leaf.spec().site,
+            debt::total(&found),
+            debt::total(&pinned)
+        );
+        for (key, sites) in by_key {
+            let pin = pinned.get(key).copied().unwrap_or(0);
+            if sites.len() > pin {
+                msg.push_str(&format!(
+                    "\n  NEW at `{}` in {} ({} found, {pin} pinned): a change may not add one",
+                    key.owner,
+                    key.file,
+                    sites.len()
+                ));
+                for s in sites {
+                    msg.push_str(&format!("\n    {}:{} {}", s.file, s.line, s.note));
+                }
+            }
+        }
+        for (key, pin) in &pinned {
+            let n = found.get(key).copied().unwrap_or(0);
+            if n < *pin {
+                msg.push_str(&format!(
+                    "\n  FIXED at `{}` in {} ({n} found, {pin} pinned): lower the pin \
+                     (`cargo run -p scratchy-purity -- bless`) so no later change can add it back",
+                    key.owner, key.file
+                ));
+            }
+        }
+        failures.push(msg);
+    }
+    failures
+}
+
+/// The command line: `check`, `bless`, `epoch` or `report <base-rev>`. Returns the process's exit
+/// code.
+pub fn cli(args: &[String]) -> std::process::ExitCode {
+    let repo = repo();
+    match args {
+        [cmd] if cmd == "check" => {
+            let failures = check(&repo);
+            if failures.is_empty() {
+                println!("every leaf holds its pin");
+                return std::process::ExitCode::SUCCESS;
+            }
+            eprintln!("{}", failures.join("\n\n"));
+            std::process::ExitCode::FAILURE
+        }
+        [cmd] if cmd == "bless" => {
+            let measured = measure(&repo);
+            debt::write_all(&repo, &measured);
+            println!("pinned {} leaves under {}", measured.len(), debt::DIR);
+            std::process::ExitCode::SUCCESS
+        }
+        [cmd] if cmd == "epoch" => {
+            let at = score::read_epoch(&repo).commit;
+            score::write_epoch(&repo, &at);
+            println!("re-took the anchors at {at}: {}", score::EPOCH);
+            std::process::ExitCode::SUCCESS
+        }
+        [cmd, rev] if cmd == "epoch" => {
+            score::write_epoch(&repo, rev);
+            println!("took the anchors at {rev}: {}", score::EPOCH);
+            std::process::ExitCode::SUCCESS
+        }
+        [cmd, base] if cmd == "report" => report::run(&repo, base),
+        _ => {
+            eprintln!(
+                "usage: cargo run -p scratchy-purity -- check | bless | epoch [<rev>] | report <base-rev>\n\
+                 check   fail when a leaf's measured sites differ from its pin\n\
+                 bless   pin every leaf at the tree's measured sites\n\
+                 epoch   re-take the uber metric's anchors at their commit (or move them to <rev>),\n\
+                         under the current definition\n\
+                 report  compare the pins with <base-rev> under the current definition, print the\n\
+                         metric, fail on a regression"
+            );
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod gate;
