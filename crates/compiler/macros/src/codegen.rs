@@ -4994,13 +4994,15 @@ pub fn emit_model(
         inferred,
         tp_world_size,
         dump_dir,
-        canonical_params_impl: &canonical_params_impl,
         struct_with: &emit_struct,
         dims_of: &model_dims,
     });
     let (weights, weights_packed_rows) = weights;
+    // Every target's canonical states its `FACTS`: the dispatch reads them for every variant.
     let tokens = quote! {
         #weights
+
+        #canonical_params_impl
 
         #items
     };
