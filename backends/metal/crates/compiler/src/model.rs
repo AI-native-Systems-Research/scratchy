@@ -1562,18 +1562,25 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             .filter(|a| a.source_weights.iter().all(|(_, index)| index.is_none()))
             .map(|a| a.name.to_string())
             .collect();
-    // The model's binder: every tensor its tapes bind, read straight off its field.
+    // The model's binder: every slot its played tapes read, straight off its field.
+    let slots = metal_tape_cmds.slots();
     let binder = (metal_sources.binder(
         &resolver.typed,
         &dims,
         metal_tape_cmds.bound(),
+        slots.blocks(),
         &lent,
         &unindexed,
     ))
     .unwrap_or_else(|e| panic!("[metal binder] {}: {e}", model.source_stem));
     {
         let table = metal_tape_cmds
-            .into_tokens(&resolver.typed, &resolver.named, &dims.weight_markers)
+            .into_tokens(
+                &slots,
+                &resolver.typed,
+                &resolver.named,
+                &dims.weight_markers,
+            )
             .unwrap_or_else(|e| {
                 panic!(
                     "[metal static tape] {}: command table: {e}",

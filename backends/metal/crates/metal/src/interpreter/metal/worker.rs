@@ -26,15 +26,13 @@ use ::objc2::rc::Retained;
 use ::objc2::runtime::ProtocolObject;
 
 use super::bucket::{BakedBuckets, Buckets, Picked};
-use super::ids::LayerId;
 use super::lowered::{
-    Binding, Fence, KernelId, LoweredCommand, LoweredMetalTape, StepKernel, TapeCommand,
-    WeightTensor,
+    Binding, Fence, KernelId, LoweredCommand, PlayedTape, SourceLayer, StepKernel, TapeCommand,
 };
 use super::pipelines::{PipelineLookupError, SpecializedPipelines};
 use super::runtime::RuntimeBindings;
 use crate::sparse_arena::SparseBuffer;
-use crate::tape::ids::SourceIx;
+use crate::tape::ids::SourceSlot;
 use crate::tape::lowered::{PerScratch, ScratchKind};
 #[cfg(feature = "forward-telemetry")]
 use scratchy_core_common::forward_telemetry::{
@@ -42,7 +40,6 @@ use scratchy_core_common::forward_telemetry::{
 };
 use scratchy_ir::CanonicalParams;
 use scratchy_tensors::GpuTensor;
-use std::collections::HashMap;
 
 /// Byte size of each arena slot, by slot: the shared slot colouring's per-colour shape × dtype at
 /// the bucket's rows.
@@ -474,14 +471,6 @@ pub enum WorkerError {
     },
     /// A per-bucket scratch or inline buffer a binding needs was not provisioned.
     WeightLookupFailed { reason: &'static str },
-    /// A model source a tape binds did not resolve at load.
-    SourceUnresolved {
-        ix: SourceIx,
-        source: &'static str,
-        which: WeightTensor,
-        layer: LayerId,
-        why: SourceMiss,
-    },
     /// A command referenced `Binding::Scratch` but the worker has no
     /// SplitK scratch buffer allocated. Indicates a lowering /
     /// `LoweredMetalTape::splitk_scratch_bytes` accounting bug —
@@ -542,18 +531,6 @@ impl std::fmt::Display for WorkerError {
             Self::WeightLookupFailed { reason } => {
                 write!(f, "MetalWorker: weight lookup: {reason}")
             }
-            Self::SourceUnresolved {
-                ix,
-                source,
-                which,
-                layer,
-                why,
-            } => write!(
-                f,
-                "MetalWorker: model source #{} `{source}` {which:?} at layer {}: {why:?}",
-                ix.get(),
-                layer.get()
-            ),
             Self::ScratchBufferMissing {
                 bucket_index,
                 command_index,
@@ -596,13 +573,6 @@ impl std::fmt::Display for WorkerError {
 }
 
 impl std::error::Error for WorkerError {}
-
-/// Why a [`WorkerError::SourceUnresolved`] source did not bind.
-#[derive(Debug)]
-pub enum SourceMiss {
-    /// A bake met a binding its pool did not bind.
-    NotResolved,
-}
 
 /// One per concurrent forward. Owns its arena + per-bucket bakings;
 /// borrows the model meta + runtime bindings + pipeline cache via
@@ -717,7 +687,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
     pub fn new(
         device: Arc<Device>,
         arena_layout: &ArenaLayout,
-        bucket_tapes: &[LoweredMetalTape],
+        bucket_tapes: &[PlayedTape],
         pipelines: &SpecializedPipelines,
         sources: &SourceTable,
         runtime: &RuntimeBindings,
@@ -750,7 +720,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
     pub fn new_with_residency(
         device: Arc<Device>,
         arena_layout: &ArenaLayout,
-        bucket_tapes: &[LoweredMetalTape],
+        bucket_tapes: &[PlayedTape],
         pipelines: &SpecializedPipelines,
         sources: &SourceTable,
         runtime: &RuntimeBindings,
@@ -914,7 +884,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
                     plan.bucket_arena.iter().map(bytes).collect()
                 };
                 let scratch_needs = |kind: ScratchKind| -> Vec<usize> {
-                    let bytes = |t: &LoweredMetalTape| t.scratch_bytes(decode_rows)[kind] as usize;
+                    let bytes = |t: &PlayedTape| t.scratch_bytes(decode_rows)[kind] as usize;
                     bucket_tapes.iter().map(bytes).collect()
                 };
                 let arena_sparse = arena_activation.iter().enumerate();
@@ -1579,7 +1549,7 @@ fn kernel_kind(id: StepKernel) -> KernelKind {
 #[allow(clippy::too_many_arguments)]
 fn bake_bucket<W: CanonicalParams>(
     bucket_index: usize,
-    tape: &LoweredMetalTape,
+    tape: &PlayedTape,
     arena: &[Buffer],
     splitk_scratch: Option<&Buffer>,
     moe_scratch: Option<&Buffer>,
@@ -1661,7 +1631,7 @@ fn bake_bucket<W: CanonicalParams>(
                 // symbol picks happen at lowering time, so this layer is a
                 // thin cache lookup.
                 let pipeline = pipelines
-                    .pipeline_for_command::<W>(&cmd)
+                    .pipeline_for_command::<W, _>(&cmd)
                     .map_err(WorkerError::PipelineLookup)?;
                 let bindings_for_cmd = resolve_bindings(
                     bucket_index,
@@ -1737,69 +1707,28 @@ fn bake_bucket<W: CanonicalParams>(
     })
 }
 
-/// Every model tensor a pool's tapes bind, bound ONCE at load by the model's generated
-/// [`BindSources`] impl: `(source, tensor, layer)` → the buffer and offset holding it. Workers
-/// bake from this table; nothing resolves per dispatch record, and a worker never touches the
-/// weights.
+/// Every model tensor a pool's played tapes bind, bound ONCE by the model's generated
+/// [`BindSources`] impl, in slot order ([`crate::tape::slots::Slots::blocks`]): each slot's
+/// buffer and offset. Workers bake from it; nothing resolves per dispatch record, and a worker
+/// never touches the weights.
 #[derive(Default)]
-pub struct SourceTable(HashMap<(SourceIx, WeightTensor, LayerId), (Buffer, u64)>);
-
-/// One tensor a model's tapes bind: `which` tensor of source family `ix` (its accessor `source`)
-/// at `layer`.
-#[derive(Clone, Copy, Debug)]
-pub struct SourceAt {
-    pub ix: SourceIx,
-    pub source: &'static str,
-    pub which: WeightTensor,
-    pub layer: LayerId,
-}
-
-impl SourceAt {
-    /// Why it was not bound, as the load reports it.
-    pub fn miss(self, why: SourceMiss) -> WorkerError {
-        let Self {
-            ix,
-            source,
-            which,
-            layer,
-        } = self;
-        WorkerError::SourceUnresolved {
-            ix,
-            source,
-            which,
-            layer,
-            why,
-        }
-    }
-}
+pub struct SourceTable(Vec<(Buffer, u64)>);
 
 impl SourceTable {
-    /// Bind `tensor` as `at`: the buffer its allocator placed it in.
-    pub fn bind(&mut self, at: SourceAt, tensor: GpuTensor<crate::MetalHome>) {
-        self.0
-            .insert((at.ix, at.which, at.layer), tensor.home().binding());
+    /// Bind `tensor` in the next slot: the buffer its allocator placed it in.
+    pub fn push(&mut self, tensor: GpuTensor<crate::MetalHome>) {
+        self.0.push(tensor.home().binding());
     }
 
-    fn get(
-        &self,
-        ix: SourceIx,
-        which: WeightTensor,
-        layer: LayerId,
-    ) -> Result<(Buffer, u64), WorkerError> {
-        let hit = self.0.get(&(ix, which, layer)).cloned();
-        hit.ok_or(WorkerError::SourceUnresolved {
-            ix,
-            source: "?",
-            which,
-            layer,
-            why: SourceMiss::NotResolved,
-        })
+    /// The buffer and offset bound in `slot`.
+    fn get(&self, slot: SourceSlot) -> (Buffer, u64) {
+        self.0[slot.get()].clone()
     }
 }
 
 /// A model's tensors bound for its tapes — implemented per model by the `#[forward]` macro from
-/// the tensors its baked tapes read: per `(family, tensor)`, a straight read of its field at each
-/// layer a tape of `class` reads it at.
+/// the slots its played tapes read: per block of slots, a straight read of its field at each of
+/// the block's layers.
 pub trait BindSources {
     /// The model's RoPE tables, built for the positions its pool's KV cache reaches: none for a
     /// model with no rotary embedding.
@@ -1813,12 +1742,8 @@ pub trait BindSources {
     /// Called once, by the load that placed the codes, before any command reads them.
     unsafe fn store_codes(&self, class: crate::tape::lowered::GenClass);
 
-    /// Bind every tensor the tapes of `class` read, the RoPE tables `rope`'s.
-    fn bind_sources(
-        &self,
-        class: crate::tape::lowered::GenClass,
-        rope: &Self::RopeTables,
-    ) -> SourceTable;
+    /// Bind every slot the played tapes read, in slot order, the RoPE tables `rope`'s.
+    fn bind_sources(&self, rope: &Self::RopeTables) -> SourceTable;
 
     /// The packed codes of each weight this model lends a multi-token-prediction head (its
     /// embedding, its lm_head), by the name a lend relocates, as its load placed and stored them:
@@ -1834,7 +1759,7 @@ pub trait BindSources {
 fn resolve_bindings(
     bucket_index: usize,
     command_index: usize,
-    bindings: impl IntoIterator<Item = Binding>,
+    bindings: impl IntoIterator<Item = Binding<SourceSlot>>,
     arena: &[Buffer],
     splitk_scratch: Option<&Buffer>,
     moe_scratch: Option<&Buffer>,
@@ -1846,12 +1771,11 @@ fn resolve_bindings(
     for binding in bindings {
         let (buf, off, idx) = match &binding {
             Binding::Source {
-                ix,
-                which,
-                layer,
+                layer: slot,
                 binding_index,
+                ..
             } => {
-                let (b, off) = sources.get(*ix, *which, *layer)?;
+                let (b, off) = sources.get(*slot);
                 (b, off, *binding_index as u64)
             }
             Binding::ArenaSlot {
@@ -2042,7 +1966,7 @@ fn pipeline_is_gemv(shape: &super::lowered::DispatchShape, dims: super::lowered:
     dims.m <= super::pipelines::GEMV_MAX_ROWS && shape.threads_per_threadgroup == (256, 1, 1)
 }
 
-fn mtl_size_pair(cmd: &LoweredCommand) -> (MTLSize, MTLSize) {
+fn mtl_size_pair<L: SourceLayer>(cmd: &LoweredCommand<L>) -> (MTLSize, MTLSize) {
     let tg = MTLSize {
         width: cmd.dispatch.threadgroups.0 as usize,
         height: cmd.dispatch.threadgroups.1 as usize,
@@ -2071,11 +1995,12 @@ mod tests {
     use super::*;
     use crate::MetalAllocator;
     use crate::interpreter::metal::lowered::{
-        Binding, DispatchShape, GatedCommand, LoweredCommand, RuntimeBindingKind, RuntimeGate,
-        WeightTensor,
+        Binding, DispatchShape, GatedCommand, LoweredCommand, LoweredMetalTape, PlayedTape,
+        RuntimeBindingKind, RuntimeGate, WeightTensor,
     };
     use crate::specialized_pipeline_cache::{ConstantValue, SpecializedPipelineCache};
     use crate::tape::constants::TapeVariant;
+    use crate::tape::ids::{LayerId, SourceIx};
     use scratchy_ir::CanonicalParams;
     use scratchy_layers::RmsNorm;
     use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
@@ -2361,33 +2286,22 @@ mod tests {
     const RMSNORM: SourceIx = SourceIx(0);
     const LINEAR: SourceIx = SourceIx(1);
 
-    /// `tapes`' model sources, bound as a model's generated `BindSources` impl binds them: each
-    /// tensor a tape reads, at each layer it reads it.
-    fn sources(w: &TestWeights, tapes: &[LoweredMetalTape]) -> SourceTable {
+    /// `tapes`, played as a model's expansion plays them, and their slots, bound as its generated
+    /// `BindSources` impl binds them: each block's tensor, at each layer of the block.
+    fn play(w: &TestWeights, tapes: &[LoweredMetalTape]) -> (Vec<PlayedTape>, SourceTable) {
+        let (played, slots) = crate::tape::slots::play_tapes(tapes);
         let mut table = SourceTable::default();
-        for c in tapes.iter().flat_map(LoweredMetalTape::commands_expanded) {
-            for b in c.command.bindings() {
-                let Binding::Source {
-                    ix, which, layer, ..
-                } = b
-                else {
-                    continue;
-                };
-                let (source, tensor) = match ix {
-                    RMSNORM => ("rmsnorm", w.rmsnorm_layer.weight),
-                    LINEAR => ("linear", w.linear_weight),
-                    other => panic!("the test tapes bind no source {other:?}"),
-                };
-                let at = SourceAt {
-                    ix,
-                    source,
-                    which,
-                    layer,
-                };
-                table.bind(at, tensor);
+        for block in slots.blocks() {
+            let tensor = match block.ix {
+                RMSNORM => w.rmsnorm_layer.weight,
+                LINEAR => w.linear_weight,
+                other => panic!("the test tapes bind no source {other:?}"),
+            };
+            for _ in &block.layers {
+                table.push(tensor);
             }
         }
-        table
+        (played, table)
     }
 
     /// Build a `TestWeights` + the `MetalAllocator` that owns its
@@ -2620,12 +2534,14 @@ mod tests {
         .expect("pipelines");
         let arena_layout: ArenaLayout = vec![4 * 1024, 4 * 1024];
 
+        let (played, sources) = play(&weights, &tapes);
+
         let worker = MetalWorker::<TestWeights>::new(
             device,
             &arena_layout,
-            &tapes,
+            &played,
             &pipelines,
-            &sources(&weights, &tapes),
+            &sources,
             &runtime,
         )
         .expect("worker builds");
@@ -2779,12 +2695,13 @@ mod tests {
                      tapes: &[LoweredMetalTape],
                      share: &ArenaShare,
                      ranks: &ArenaRanks| {
+            let (played, sources) = play(&weights, tapes);
             MetalWorker::<TestWeights>::new_with_residency(
                 device.clone(),
                 layout,
-                tapes,
+                &played,
                 &pipelines,
-                &sources(&weights, tapes),
+                &sources,
                 &runtime,
                 None,
                 None,
@@ -2884,12 +2801,13 @@ mod tests {
 
         // Layout has only 1 slot — should error.
         let bad_layout: ArenaLayout = vec![4 * 1024];
+        let (played, sources) = play(&weights, &tapes);
         let err = MetalWorker::<TestWeights>::new(
             device,
             &bad_layout,
-            &tapes,
+            &played,
             &pipelines,
-            &sources(&weights, &tapes),
+            &sources,
             &runtime,
         )
         .err()
@@ -2994,12 +2912,14 @@ mod tests {
         )
         .expect("pipelines");
 
+        let (played, sources) = play(&weights, &[tape]);
+
         let worker = MetalWorker::<TestWeights>::new(
             device,
             &vec![1024, 1024],
-            &[tape],
+            &played,
             &pipelines,
-            &sources(&weights, &[tape]),
+            &sources,
             &runtime,
         )
         .expect("worker bakes attention command");
@@ -3063,13 +2983,14 @@ mod tests {
             TEST_VARIANT,
         )
         .expect("pipelines");
+        let (played, sources) = play(&weights, &[tape]);
         let worker = MetalWorker::<TestWeights>::new(
             device,
             // Q-size buffers (2048 f16 = 4096 bytes; pad up).
             &vec![64 * 1024, 64 * 1024],
-            &[tape],
+            &played,
             &pipelines,
-            &sources(&weights, &[tape]),
+            &sources,
             &runtime,
         )
         .expect("worker bakes GEMM command");
@@ -3234,12 +3155,14 @@ mod tests {
         )
         .expect("pipelines");
 
+        let (played, sources) = play(&weights, &[tape]);
+
         let worker = MetalWorker::<TestWeights>::new(
             device,
             &vec![64 * 1024, 64 * 1024],
-            &[tape],
+            &played,
             &pipelines,
-            &sources(&weights, &[tape]),
+            &sources,
             &runtime,
         )
         .expect("worker bakes mixed tape");

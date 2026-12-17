@@ -178,9 +178,9 @@ impl SpecializedPipelines {
     /// is [`Self::pipeline_for_gemm`]'s pick from its dims.
     ///
     /// [`SpecializedPipelineCache::get_or_build`]: crate::specialized_pipeline_cache::SpecializedPipelineCache::get_or_build
-    pub fn pipeline_for_command<W: CanonicalParams>(
+    pub fn pipeline_for_command<W: CanonicalParams, L: crate::tape::lowered::SourceLayer>(
         &self,
-        cmd: &LoweredCommand,
+        cmd: &LoweredCommand<L>,
     ) -> Result<ComputePipelineState, PipelineLookupError> {
         let constants = (cmd.constants.iter())
             .map(|c| c.resolve(self.variant))

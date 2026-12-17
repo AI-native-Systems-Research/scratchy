@@ -49,7 +49,6 @@ pub const METAL_MODULES: ModuleTable = ModuleTable {
                 "GemmAt",
                 "GemmOperands",
                 "Activation",
-                "PackedLayer",
                 "WeightTensor",
                 "RuntimeBindingKind",
                 "ActivationWidth",
@@ -79,6 +78,7 @@ pub const METAL_MODULES: ModuleTable = ModuleTable {
             types: &[
                 "BucketM",
                 "LayerId",
+                "SourceSlot",
                 "SourceIx",
                 "ArenaSlotIdx",
                 "PhysicalBlockIdx",

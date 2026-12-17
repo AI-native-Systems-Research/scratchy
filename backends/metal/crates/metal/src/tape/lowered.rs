@@ -17,7 +17,58 @@
 use crate::tape::constants::ConstantValue;
 use crate::tape::ids::{
     BucketM, CommandIx, DecodeRows, LayerId, MaxBlocksPerSeq, PartArray, PartIx, SourceIx,
+    SourceSlot,
 };
+
+/// What a [`Binding::Source`] names its tensor's layer by: the [`LayerId`] the lowering names it
+/// at, the run of layers the expansion plays it along ([`crate::tape::slots::RunId`]), or, in a
+/// played tape, the [`SourceSlot`] the model's binder bound it in
+/// ([`crate::tape::slots::SourceSlots`]).
+pub trait SourceLayer:
+    Copy + Eq + std::hash::Hash + std::fmt::Debug + serde::Serialize + 'static
+{
+}
+
+/// A [`SourceLayer`] a rolled loop's iteration advances ([`Self::in_iteration`]): a layer, or a
+/// played slot. A run names every iteration at once, so none advances it.
+pub trait Advances: SourceLayer {
+    /// This in loop iteration `it`.
+    fn in_iteration(self, it: Iteration) -> Self;
+}
+
+/// A rolled loop iteration as a command in it sees it: the layers every enclosing loop has
+/// advanced it by, and its ordinal among the iterations of those loops (outermost first, each
+/// loop's iterations innermost-fastest).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Iteration {
+    pub layers: u32,
+    pub ordinal: u32,
+}
+
+impl Iteration {
+    /// The baked iteration: no loop has advanced it.
+    pub const FIRST: Self = Self {
+        layers: 0,
+        ordinal: 0,
+    };
+}
+
+impl SourceLayer for LayerId {}
+
+impl Advances for LayerId {
+    fn in_iteration(self, it: Iteration) -> Self {
+        self.advance(it.layers)
+    }
+}
+
+impl SourceLayer for SourceSlot {}
+
+impl Advances for SourceSlot {
+    /// A binding's slots run along the iterations of the loops around it, one each.
+    fn in_iteration(self, it: Iteration) -> Self {
+        SourceSlot(self.0 + it.ordinal)
+    }
+}
 
 /// One-of identifier for the kernel a `LoweredCommand` invokes.
 ///
@@ -925,20 +976,21 @@ impl ActivationWidth {
 /// [`BindSources`](crate::interpreter::metal::BindSources) impl. No fn pointers live here, so
 /// `Binding` is fully backend-neutral.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
-pub enum Binding {
+pub enum Binding<L = LayerId> {
     /// `MetalWorker.arena[slot]` — the worker's private tile-arena
     /// buffer for this slot, sized by the shared slot colouring.
     ArenaSlot { slot: u32, binding_index: u8 },
-    /// A model tensor: `which` tensor of source family `ix` at `layer`. The family is the
-    /// model's source manifest entry (a weight bundle, every layer); the model's generated
-    /// [`BindSources`](crate::interpreter::metal::BindSources) impl binds each `(ix, which,
-    /// layer)` its tapes read ONCE at load, reading its field straight — no locator, no
-    /// accessor table, no per-dispatch lookup. A rolled loop's later iterations advance only
-    /// `layer` ([`Binding::bump_layer`]).
+    /// A model tensor: `which` tensor of source family `ix` at `layer` — the [`LayerId`] as the
+    /// lowering names it, its [`SourceSlot`] in a played tape ([`SourceLayer`]). The family is
+    /// the model's source manifest entry (a weight bundle, every layer); the model's generated
+    /// [`BindSources`](crate::interpreter::metal::BindSources) impl binds each slot its tapes
+    /// read ONCE at load, reading its field straight — no locator, no accessor table, no
+    /// per-dispatch lookup. A rolled loop's later iterations advance only `layer`
+    /// ([`Binding::in_iteration`]).
     Source {
         ix: SourceIx,
         which: WeightTensor,
-        layer: LayerId,
+        layer: L,
         binding_index: u8,
     },
     /// A buffer drawn from `ForwardCtx`-equivalent runtime state at
@@ -1325,36 +1377,36 @@ pub enum Fence {
 /// arrays: a model's thousands of distinct commands are combinations of a few hundred constant
 /// sets, dispatch shapes and binding lists and a few dozen kernel symbols, each held once.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize)]
-pub struct PackedCommand {
-    pub kind: PackedKind,
+pub struct PackedCommand<L: 'static = LayerId> {
+    pub kind: PackedKind<L>,
     pub gate: PartIx<Option<RuntimeGate>>,
 }
 
 /// A [`TapeCommand`] as a command table holds it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize)]
-pub enum PackedKind {
+pub enum PackedKind<L: 'static = LayerId> {
     /// Its GEMM in [`CommandTable::gemms`].
-    Gemm(PartIx<GemmAt>),
+    Gemm(PartIx<GemmAt<L>>),
     Dispatch {
         kernel: KernelId,
         /// `(library, function)` in [`CommandTable::symbols`].
         symbol: PartIx<(&'static str, &'static str)>,
         constants: PartIx<&'static [ConstantValue]>,
         dispatch: PartIx<DispatchShape>,
-        bindings: PartIx<&'static [Binding]>,
+        bindings: PartIx<&'static [Binding<L>]>,
     },
 }
 
 // A distinct command costs its table twelve bytes: a GEMM's tag is a value its kernel never takes.
-const _: [(); 12] = [(); std::mem::size_of::<PackedCommand>()];
+const _: [(); 12] = [(); std::mem::size_of::<PackedCommand<SourceSlot>>()];
 
 /// A GEMM as a command table holds it: its entry in [`CommandTable::gemm_entries`] (its dims and
 /// the weight family it reads, which a GEMM of every layer shares), its weight's layer and its
 /// activations in [`CommandTable::gemm_operands`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize)]
-pub struct GemmAt {
+pub struct GemmAt<L = LayerId> {
     pub entry: PartIx<GemmEntry>,
-    pub layer: PackedLayer,
+    pub layer: L,
     pub operands: PartIx<GemmOperands>,
 }
 
@@ -1365,37 +1417,22 @@ pub struct GemmOperands {
     pub input: Activation,
 }
 
-/// A GEMM weight's layer, as a command table holds it: two bytes, which every model's layer
-/// count fits (a model of more refuses its table).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize)]
-pub struct PackedLayer(pub u16);
-
-impl PackedLayer {
-    pub fn of(layer: LayerId) -> Option<Self> {
-        u16::try_from(layer.0).ok().map(Self)
-    }
-
-    pub fn layer(self) -> LayerId {
-        LayerId(u32::from(self.0))
-    }
-}
-
 /// Each distinct command of a model's baked tapes once ([`PackedCommand`]), beside each distinct
 /// value of its bulky fields once. A tape lists [`CommandIx`]es into it ([`TapeCommands`]).
 #[derive(Clone, Copy, serde::Serialize)]
-pub struct CommandTable {
-    pub commands: &'static [PackedCommand],
+pub struct CommandTable<L: 'static = LayerId> {
+    pub commands: &'static [PackedCommand<L>],
     pub symbols: PartArray<(&'static str, &'static str)>,
     pub constants: PartArray<&'static [ConstantValue]>,
     pub dispatches: PartArray<DispatchShape>,
-    pub bindings: PartArray<&'static [Binding]>,
-    pub gemms: PartArray<GemmAt>,
+    pub bindings: PartArray<&'static [Binding<L>]>,
+    pub gemms: PartArray<GemmAt<L>>,
     pub gemm_entries: PartArray<GemmEntry>,
     pub gemm_operands: PartArray<GemmOperands>,
     pub gates: PartArray<Option<RuntimeGate>>,
 }
 
-impl CommandTable {
+impl<L: SourceLayer> CommandTable<L> {
     /// No commands.
     pub const EMPTY: Self = Self {
         commands: &[],
@@ -1410,13 +1447,13 @@ impl CommandTable {
     };
 
     /// The command at `ix`, its fields read out of the part arrays.
-    pub fn get(&self, ix: CommandIx) -> GatedCommand {
+    pub fn get(&self, ix: CommandIx) -> GatedCommand<L> {
         let p = self.commands[ix.get()];
         let command = match p.kind {
             PackedKind::Gemm(g) => {
                 let g = *self.gemms.get(g);
                 let operands = *self.gemm_operands.get(g.operands);
-                TapeCommand::Gemm(self.gemm_entries.get(g.entry).at(g.layer.layer(), operands))
+                TapeCommand::Gemm(self.gemm_entries.get(g.entry).at(g.layer, operands))
             }
             PackedKind::Dispatch {
                 kernel,
@@ -1473,36 +1510,52 @@ impl<T: std::hash::Hash + Eq + Copy> Parts<T> {
 /// A [`CommandTable`] being filled: each distinct command interned once, its fields into the part
 /// arrays. The one place a table is built, for a tape lowered at run time ([`baked_commands`]) and
 /// for a model's baked tapes alike.
-#[derive(Default)]
-pub struct CommandTableBuilder {
-    at: std::collections::HashMap<GatedCommand, CommandIx>,
-    commands: Vec<PackedCommand>,
+pub struct CommandTableBuilder<L: 'static = LayerId> {
+    at: std::collections::HashMap<GatedCommand<L>, CommandIx>,
+    commands: Vec<PackedCommand<L>>,
     symbols: Parts<(&'static str, &'static str)>,
     constants: Parts<&'static [ConstantValue]>,
     dispatches: Parts<DispatchShape>,
-    bindings: Parts<&'static [Binding]>,
-    gemms: Parts<GemmAt>,
+    bindings: Parts<&'static [Binding<L>]>,
+    gemms: Parts<GemmAt<L>>,
     gemm_entries: Parts<GemmEntry>,
     gemm_operands: Parts<GemmOperands>,
     gates: Parts<Option<RuntimeGate>>,
 }
 
+impl<L> Default for CommandTableBuilder<L> {
+    fn default() -> Self {
+        Self {
+            at: Default::default(),
+            commands: Vec::new(),
+            symbols: Parts::default(),
+            constants: Parts::default(),
+            dispatches: Parts::default(),
+            bindings: Parts::default(),
+            gemms: Parts::default(),
+            gemm_entries: Parts::default(),
+            gemm_operands: Parts::default(),
+            gates: Parts::default(),
+        }
+    }
+}
+
 /// A [`CommandTableBuilder`]'s table, its arrays owned.
-pub struct CommandTableParts {
-    pub commands: Vec<PackedCommand>,
+pub struct CommandTableParts<L: 'static = LayerId> {
+    pub commands: Vec<PackedCommand<L>>,
     pub symbols: Vec<(&'static str, &'static str)>,
     pub constants: Vec<&'static [ConstantValue]>,
     pub dispatches: Vec<DispatchShape>,
-    pub bindings: Vec<&'static [Binding]>,
-    pub gemms: Vec<GemmAt>,
+    pub bindings: Vec<&'static [Binding<L>]>,
+    pub gemms: Vec<GemmAt<L>>,
     pub gemm_entries: Vec<GemmEntry>,
     pub gemm_operands: Vec<GemmOperands>,
     pub gates: Vec<Option<RuntimeGate>>,
 }
 
-impl CommandTableBuilder {
+impl<L: SourceLayer> CommandTableBuilder<L> {
     /// The position of `cmd` in the table, interned on first sight.
-    pub fn intern(&mut self, cmd: GatedCommand) -> Result<CommandIx, TooManyCommands> {
+    pub fn intern(&mut self, cmd: GatedCommand<L>) -> Result<CommandIx, TooManyCommands> {
         if let Some(&ix) = self.at.get(&cmd) {
             return Ok(ix);
         }
@@ -1515,7 +1568,7 @@ impl CommandTableBuilder {
             TapeCommand::Gemm(g) => {
                 let at = GemmAt {
                     entry: self.gemm_entries.intern(g.entry()).ok_or(too_many)?,
-                    layer: PackedLayer::of(g.weight.layer).ok_or(too_many)?,
+                    layer: g.weight.layer,
                     operands: self.gemm_operands.intern(g.operands()).ok_or(too_many)?,
                 };
                 PackedKind::Gemm(self.gemms.intern(at).ok_or(too_many)?)
@@ -1544,7 +1597,7 @@ impl CommandTableBuilder {
         self.commands.is_empty()
     }
 
-    pub fn finish(self) -> CommandTableParts {
+    pub fn finish(self) -> CommandTableParts<L> {
         CommandTableParts {
             commands: self.commands,
             symbols: self.symbols.values,
@@ -1559,9 +1612,9 @@ impl CommandTableBuilder {
     }
 }
 
-impl CommandTableParts {
+impl<L: SourceLayer> CommandTableParts<L> {
     /// The table, leaked for the life of the process (a tape lowered at run time).
-    pub fn leak(self) -> &'static CommandTable {
+    pub fn leak(self) -> &'static CommandTable<L> {
         Box::leak(Box::new(CommandTable {
             commands: baked(self.commands),
             symbols: PartArray::of(baked(self.symbols)),
@@ -1580,12 +1633,12 @@ impl CommandTableParts {
 /// (each distinct command once), so a command every rung runs is stored once and each rung pays
 /// two bytes for it. Compared and hashed by the commands it lists, whatever table holds them.
 #[derive(Clone, Copy, serde::Serialize)]
-pub struct TapeCommands {
-    pub table: &'static CommandTable,
+pub struct TapeCommands<L: 'static = LayerId> {
+    pub table: &'static CommandTable<L>,
     pub ixs: &'static [CommandIx],
 }
 
-impl TapeCommands {
+impl<L: SourceLayer> TapeCommands<L> {
     /// No commands.
     pub const EMPTY: Self = Self {
         table: &CommandTable::EMPTY,
@@ -1600,34 +1653,34 @@ impl TapeCommands {
         self.ixs.is_empty()
     }
 
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = GatedCommand> + Clone + use<> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = GatedCommand<L>> + Clone + use<L> {
         let table = self.table;
         self.ixs.iter().map(move |&ix| table.get(ix))
     }
 
     /// The command at `position` of the tape.
-    pub fn get(&self, position: usize) -> GatedCommand {
+    pub fn get(&self, position: usize) -> GatedCommand<L> {
         self.table.get(self.ixs[position])
     }
 
-    pub fn first(&self) -> Option<GatedCommand> {
+    pub fn first(&self) -> Option<GatedCommand<L>> {
         self.iter().next()
     }
 
-    pub fn last(&self) -> Option<GatedCommand> {
+    pub fn last(&self) -> Option<GatedCommand<L>> {
         self.iter().last()
     }
 }
 
-impl PartialEq for TapeCommands {
+impl<L: SourceLayer> PartialEq for TapeCommands<L> {
     fn eq(&self, other: &Self) -> bool {
         self.iter().eq(other.iter())
     }
 }
 
-impl Eq for TapeCommands {}
+impl<L: SourceLayer> Eq for TapeCommands<L> {}
 
-impl std::hash::Hash for TapeCommands {
+impl<L: SourceLayer> std::hash::Hash for TapeCommands<L> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.len().hash(state);
         self.iter().for_each(|c| c.hash(state));
@@ -1641,7 +1694,9 @@ pub struct TooManyCommands {
 }
 
 /// `v` as a tape holds it: each distinct command once in the table, the list as positions in it.
-pub fn baked_commands(v: Vec<GatedCommand>) -> Result<TapeCommands, TooManyCommands> {
+pub fn baked_commands<L: SourceLayer>(
+    v: Vec<GatedCommand<L>>,
+) -> Result<TapeCommands<L>, TooManyCommands> {
     let mut table = CommandTableBuilder::default();
     let ixs = (v.into_iter()).map(|c| table.intern(c));
     let ixs = baked(ixs.collect::<Result<_, _>>()?);
@@ -1666,9 +1721,9 @@ impl<E, T: Into<Vec<E>>> IntoBaked<E> for T {
 /// What a tape runs at one of its positions: a dense GEMM, whose kernel the worker picks from
 /// its dims, or a dispatch of the kernel the lowering named.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
-pub enum TapeCommand {
-    Gemm(Gemm),
-    Dispatch(LoweredCommand),
+pub enum TapeCommand<L: 'static = LayerId> {
+    Gemm(Gemm<L>),
+    Dispatch(LoweredCommand<L>),
 }
 
 /// What a baked step's dispatches run: a dense GEMM's kernel (the worker's pick from its dims) or
@@ -1688,21 +1743,21 @@ impl std::fmt::Debug for StepKernel {
     }
 }
 
-impl From<LoweredCommand> for TapeCommand {
-    fn from(command: LoweredCommand) -> Self {
+impl<L> From<LoweredCommand<L>> for TapeCommand<L> {
+    fn from(command: LoweredCommand<L>) -> Self {
         Self::Dispatch(command)
     }
 }
 
-impl From<Gemm> for TapeCommand {
-    fn from(gemm: Gemm) -> Self {
+impl<L> From<Gemm<L>> for TapeCommand<L> {
+    fn from(gemm: Gemm<L>) -> Self {
         Self::Gemm(gemm)
     }
 }
 
-impl TapeCommand {
+impl<L: SourceLayer> TapeCommand<L> {
     /// The dispatch it is, if it is one.
-    pub fn dispatch(&self) -> Option<&LoweredCommand> {
+    pub fn dispatch(&self) -> Option<&LoweredCommand<L>> {
         match self {
             Self::Dispatch(c) => Some(c),
             Self::Gemm(_) => None,
@@ -1724,8 +1779,8 @@ impl TapeCommand {
 
     /// Every buffer it binds, at the index it binds it: a dispatch's list, a GEMM's
     /// [`Gemm::bindings`].
-    pub fn bindings(&self) -> impl Iterator<Item = Binding> + Clone + use<> {
-        let (listed, gemm): (&'static [Binding], _) = match *self {
+    pub fn bindings(&self) -> impl Iterator<Item = Binding<L>> + Clone + use<L> {
+        let (listed, gemm): (&'static [Binding<L>], _) = match *self {
             Self::Dispatch(c) => (c.bindings, None),
             Self::Gemm(g) => (&[], Some(g.bindings())),
         };
@@ -1741,20 +1796,41 @@ impl TapeCommand {
         }
     }
 
-    /// This command in loop iteration `by`: every layer it names, advanced.
-    pub fn bump_layer(self, by: u32) -> Self {
+    /// The same command, each tensor's layer it binds named as `f` names it.
+    pub fn map_layers<M: SourceLayer>(
+        self,
+        mut f: impl FnMut(SourceIx, WeightTensor, L) -> M,
+    ) -> TapeCommand<M> {
+        match self {
+            Self::Dispatch(c) => TapeCommand::Dispatch(LoweredCommand {
+                kernel: c.kernel,
+                library: c.library,
+                function: c.function,
+                constants: c.constants,
+                dispatch: c.dispatch,
+                bindings: baked((c.bindings.iter()).map(|b| b.map_layer(&mut f)).collect()),
+            }),
+            Self::Gemm(g) => TapeCommand::Gemm(g.map_layer(f)),
+        }
+    }
+
+    /// This command in loop iteration `it`: every layer it names, advanced.
+    pub fn in_iteration(self, it: Iteration) -> Self
+    where
+        L: Advances,
+    {
         match self {
             Self::Dispatch(mut c) => {
-                c.bindings = baked(c.bindings.iter().map(|b| b.bump_layer(by)).collect());
+                c.bindings = baked(c.bindings.iter().map(|b| b.in_iteration(it)).collect());
                 Self::Dispatch(c)
             }
-            Self::Gemm(g) => Self::Gemm(g.bump_layer(by)),
+            Self::Gemm(g) => Self::Gemm(g.in_iteration(it)),
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
-pub struct LoweredCommand {
+pub struct LoweredCommand<L: 'static = LayerId> {
     pub kernel: KernelId,
     /// The shader library the kernel symbol lives in (`shaders/<library>.metal`; a baked one,
     /// [`crate::aot::baked_library`], compiles per command).
@@ -1767,7 +1843,7 @@ pub struct LoweredCommand {
     /// (e.g. `Add`, `ScalarMul`).
     pub constants: &'static [ConstantValue],
     pub dispatch: DispatchShape,
-    pub bindings: &'static [Binding],
+    pub bindings: &'static [Binding<L>],
 }
 
 impl LoweredCommand {
@@ -1795,7 +1871,9 @@ impl LoweredCommand {
             bindings: baked(bindings.into()),
         }
     }
+}
 
+impl<L: SourceLayer> LoweredCommand<L> {
     /// Row zero if its kernel or any buffer it binds is.
     pub fn seq_scope(&self) -> SeqScope {
         match self
@@ -1818,40 +1896,54 @@ impl LoweredCommand {
 /// or let drift out of sync with the commands. `gate == None` (the common
 /// case) means "always dispatch." A GEMM's gate is played like a dispatch's.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
-pub struct GatedCommand {
-    pub command: TapeCommand,
+pub struct GatedCommand<L: 'static = LayerId> {
+    pub command: TapeCommand<L>,
     pub gate: Option<RuntimeGate>,
 }
 
-impl GatedCommand {
+impl<L: SourceLayer> GatedCommand<L> {
     /// The dispatch it runs, if it is one.
-    pub fn dispatch(&self) -> Option<&LoweredCommand> {
+    pub fn dispatch(&self) -> Option<&LoweredCommand<L>> {
         self.command.dispatch()
     }
 
-    /// This command as it appears in loop iteration `by`: every layer it names, advanced.
-    pub fn with_layer_bumped(&self, by: u32) -> GatedCommand {
-        if by == 0 {
+    /// The same command, each tensor's layer it binds named as `f` names it.
+    pub fn map_layers<M: SourceLayer>(
+        self,
+        f: impl FnMut(SourceIx, WeightTensor, L) -> M,
+    ) -> GatedCommand<M> {
+        GatedCommand {
+            command: self.command.map_layers(f),
+            gate: self.gate,
+        }
+    }
+
+    /// This command as it appears in loop iteration `it`: every layer it names, advanced.
+    pub fn in_iteration(&self, it: Iteration) -> Self
+    where
+        L: Advances,
+    {
+        if it == Iteration::FIRST {
             return *self;
         }
         Self {
-            command: self.command.bump_layer(by),
+            command: self.command.in_iteration(it),
             gate: self.gate,
         }
     }
 
     /// An ungated command — always dispatches (the common case).
-    pub fn ungated(command: impl Into<TapeCommand>) -> Self {
+    pub fn ungated(command: impl Into<TapeCommand<L>>) -> Self {
         Self::gated_by(command, None)
     }
 
     /// Apply a gate to a command.
-    pub fn gated(command: impl Into<TapeCommand>, gate: RuntimeGate) -> Self {
+    pub fn gated(command: impl Into<TapeCommand<L>>, gate: RuntimeGate) -> Self {
         Self::gated_by(command, Some(gate))
     }
 
     /// A command under `gate`, or always dispatched.
-    pub fn gated_by(command: impl Into<TapeCommand>, gate: Option<RuntimeGate>) -> Self {
+    pub fn gated_by(command: impl Into<TapeCommand<L>>, gate: Option<RuntimeGate>) -> Self {
         Self {
             command: command.into(),
             gate,
@@ -1859,14 +1951,14 @@ impl GatedCommand {
     }
 }
 
-impl From<LoweredCommand> for GatedCommand {
-    fn from(command: LoweredCommand) -> Self {
+impl<L: SourceLayer> From<LoweredCommand<L>> for GatedCommand<L> {
+    fn from(command: LoweredCommand<L>) -> Self {
         Self::ungated(command)
     }
 }
 
-impl From<TapeCommand> for GatedCommand {
-    fn from(command: TapeCommand) -> Self {
+impl<L: SourceLayer> From<TapeCommand<L>> for GatedCommand<L> {
+    fn from(command: TapeCommand<L>) -> Self {
         Self::ungated(command)
     }
 }
@@ -1875,9 +1967,9 @@ impl From<TapeCommand> for GatedCommand {
 /// reads and writes. The worker picks and bakes its kernel from `dims` and binds its buffers where
 /// [`Gemm::bindings`] says, which is the one statement of the GEMM kernels' ABI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
-pub struct Gemm {
+pub struct Gemm<L = LayerId> {
     pub dims: GemmDims,
-    pub weight: GemmWeight,
+    pub weight: GemmWeight<L>,
     pub out: Activation,
     pub input: Activation,
 }
@@ -1885,10 +1977,10 @@ pub struct Gemm {
 /// A GEMM's weight: `which` tensor of source family `ix` at `layer`, as a
 /// [`Binding::Source`] would name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
-pub struct GemmWeight {
+pub struct GemmWeight<L = LayerId> {
     pub ix: SourceIx,
     pub which: WeightTensor,
-    pub layer: LayerId,
+    pub layer: L,
 }
 
 /// A GEMM's input or output rows: an arena slot, or a region of the MoE scratch (a router's
@@ -1901,7 +1993,7 @@ pub enum Activation {
 
 impl Activation {
     /// This buffer as a binding at `binding_index`.
-    pub const fn at(self, binding_index: u8) -> Binding {
+    pub const fn at<L>(self, binding_index: u8) -> Binding<L> {
         match self {
             Self::Arena { slot } => Binding::ArenaSlot {
                 slot,
@@ -1933,7 +2025,7 @@ pub struct GemmEntry {
 
 impl GemmEntry {
     /// The GEMM of this entry's weight at `layer`, over `operands`.
-    pub fn at(self, layer: LayerId, operands: GemmOperands) -> Gemm {
+    pub fn at<L>(self, layer: L, operands: GemmOperands) -> Gemm<L> {
         let Self { dims, ix, which } = self;
         let GemmOperands { out, input } = operands;
         Gemm {
@@ -1945,10 +2037,10 @@ impl GemmEntry {
     }
 }
 
-impl Gemm {
+impl<L: SourceLayer> Gemm<L> {
     /// The buffers it binds: its output at [`GEMM_OUT_BINDING`], its input at
     /// [`GEMM_IN_BINDING`] and its weight at [`GEMM_WEIGHT_BINDING`].
-    pub const fn bindings(self) -> [Binding; 3] {
+    pub const fn bindings(self) -> [Binding<L>; 3] {
         let GemmWeight { ix, which, layer } = self.weight;
         [
             self.out.at(GEMM_OUT_BINDING),
@@ -1962,14 +2054,37 @@ impl Gemm {
         ]
     }
 
-    /// This GEMM in loop iteration `by`: its weight's layer advanced.
-    pub fn bump_layer(self, by: u32) -> Self {
+    /// The same GEMM, its weight's layer named as `f` names it.
+    pub fn map_layer<M>(self, f: impl FnOnce(SourceIx, WeightTensor, L) -> M) -> Gemm<M> {
+        let Self {
+            dims,
+            weight: GemmWeight { ix, which, layer },
+            out,
+            input,
+        } = self;
+        Gemm {
+            dims,
+            weight: GemmWeight {
+                ix,
+                which,
+                layer: f(ix, which, layer),
+            },
+            out,
+            input,
+        }
+    }
+
+    /// This GEMM in loop iteration `it`: its weight's layer advanced.
+    pub fn in_iteration(self, it: Iteration) -> Self
+    where
+        L: Advances,
+    {
         let GemmWeight { ix, which, layer } = self.weight;
         Self {
             weight: GemmWeight {
                 ix,
                 which,
-                layer: layer.advance(by),
+                layer: layer.in_iteration(it),
             },
             ..self
         }
@@ -2101,7 +2216,49 @@ impl RuntimeBindingKind {
     }
 }
 
-impl Binding {
+impl<L> Binding<L> {
+    /// The same binding, its tensor's layer named as `f` names it.
+    pub fn map_layer<M>(self, f: impl FnOnce(SourceIx, WeightTensor, L) -> M) -> Binding<M> {
+        match self {
+            Self::Source {
+                ix,
+                which,
+                layer,
+                binding_index,
+            } => Binding::Source {
+                ix,
+                which,
+                layer: f(ix, which, layer),
+                binding_index,
+            },
+            Self::ArenaSlot {
+                slot,
+                binding_index,
+            } => Binding::ArenaSlot {
+                slot,
+                binding_index,
+            },
+            Self::Runtime {
+                kind,
+                binding_index,
+            } => Binding::Runtime {
+                kind,
+                binding_index,
+            },
+            Self::Scratch { binding_index } => Binding::Scratch { binding_index },
+            Self::RopedKScratch { binding_index } => Binding::RopedKScratch { binding_index },
+            Self::MoeScratch {
+                binding_index,
+                byte_offset,
+            } => Binding::MoeScratch {
+                binding_index,
+                byte_offset,
+            },
+        }
+    }
+}
+
+impl<L: SourceLayer> Binding<L> {
     /// The buffer index it binds at.
     pub const fn index(self) -> u8 {
         match self {
@@ -2143,8 +2300,11 @@ impl Binding {
         }
     }
 
-    /// Advance every layer this binding names by `by` loop iterations.
-    pub fn bump_layer(self, by: u32) -> Self {
+    /// This binding in loop iteration `it`: every layer it names advanced.
+    pub fn in_iteration(self, it: Iteration) -> Self
+    where
+        L: Advances,
+    {
         match self {
             Self::Source {
                 ix,
@@ -2154,14 +2314,14 @@ impl Binding {
             } => Self::Source {
                 ix,
                 which,
-                layer: layer.advance(by),
+                layer: layer.in_iteration(it),
                 binding_index,
             },
             Self::Runtime {
                 kind,
                 binding_index,
             } => Self::Runtime {
-                kind: kind.bump_layer(by),
+                kind: kind.bump_layer(it.layers),
                 binding_index,
             },
             Self::ArenaSlot { .. }
@@ -2190,7 +2350,7 @@ impl Binding {
 /// only thing that differs between iterations is the layer — `lower_one`'s `layer_offset` is
 /// used in exactly one pattern, `LayerId(literal + layer_offset)`, and a weight's source family
 /// is the same every iteration (the roll proof checks it). So iteration `i` is the baked
-/// body with every [`LayerId`] advanced by `i`, which is what [`Binding::bump_layer`] does.
+/// body with every [`LayerId`] advanced by `i`, which is what [`Binding::in_iteration`] does.
 ///
 /// Unrolling at bake time is what made the emitted tape enormous: five llama configs came to
 /// 14.3M lines of `const` struct literals, 328k of them `LayerId`s, and rustc's single-threaded
@@ -2278,7 +2438,37 @@ impl<T> std::ops::Index<ScratchKind> for PerScratch<T> {
     }
 }
 
-impl LoweredMetalTape {
+impl<L: SourceLayer> LoweredMetalTape<L> {
+    /// The same tape over `commands`.
+    pub fn with_commands<M: SourceLayer>(self, commands: TapeCommands<M>) -> LoweredMetalTape<M> {
+        let Self {
+            bucket_m,
+            num_arena_slots,
+            commands: _,
+            barrier_before,
+            loops,
+            splitk_scratch_bytes,
+            moe_scratch_bytes,
+            decode_partials,
+            roped_k_scratch_bytes,
+            logits_rows,
+            live,
+        } = self;
+        LoweredMetalTape {
+            bucket_m,
+            num_arena_slots,
+            commands,
+            barrier_before,
+            loops,
+            splitk_scratch_bytes,
+            moe_scratch_bytes,
+            decode_partials,
+            roped_k_scratch_bytes,
+            logits_rows,
+            live,
+        }
+    }
+
     /// The tape's commands with the layer loop played out: prologue, then the body once per
     /// iteration with every `LayerId` advanced, then the tail.
     ///
@@ -2333,12 +2523,18 @@ impl LoweredMetalTape {
         (writes > holds).then_some(LogitsOverflow { writes, holds })
     }
 
-    pub fn commands_expanded(&self) -> Vec<GatedCommand> {
+    pub fn commands_expanded(&self) -> Vec<GatedCommand<L>>
+    where
+        L: Advances,
+    {
         let mut out = Vec::with_capacity(self.commands.len());
         let cmds = self.commands;
-        Self::walk(self.loops, 0..cmds.len(), 0, &mut |pos, off| {
-            out.push(cmds.get(pos).with_layer_bumped(off))
-        });
+        walk(
+            self.loops,
+            0..cmds.len(),
+            Iteration::FIRST,
+            &mut |pos, it| out.push(cmds.get(pos).in_iteration(it)),
+        );
         out
     }
 
@@ -2350,9 +2546,12 @@ impl LoweredMetalTape {
     pub fn barriers_expanded(&self) -> Vec<Fence> {
         let mut out = Vec::with_capacity(self.barrier_before.len());
         let flags = self.barrier_before;
-        Self::walk(self.loops, 0..self.commands.len(), 0, &mut |pos, _| {
-            out.push(flags.get(pos).copied().unwrap_or(Fence::Coherent))
-        });
+        walk(
+            self.loops,
+            0..self.commands.len(),
+            Iteration::FIRST,
+            &mut |pos, _| out.push(flags.get(pos).copied().unwrap_or(Fence::Coherent)),
+        );
         out
     }
 
@@ -2361,36 +2560,46 @@ impl LoweredMetalTape {
     pub fn live_expanded(&self) -> Vec<PlayLive> {
         let mut out = Vec::with_capacity(self.commands.len());
         let live = self.live;
-        Self::walk(self.loops, 0..self.commands.len(), 0, &mut |pos, _| {
-            out.push(live.get(pos).copied().unwrap_or(PlayLive::EVERY))
-        });
+        walk(
+            self.loops,
+            0..self.commands.len(),
+            Iteration::FIRST,
+            &mut |pos, _| out.push(live.get(pos).copied().unwrap_or(PlayLive::EVERY)),
+        );
         out
     }
+}
 
-    /// THE ONE WALK. Emitted rows, in order, each with the layer offset every enclosing loop
-    /// contributes. Loops are outermost-first and nest by containment of `[start, start+period)`.
-    fn walk(
-        loops: &[TapeLoop],
-        range: std::ops::Range<usize>,
-        base: u32,
-        f: &mut impl FnMut(usize, u32),
-    ) {
-        let mut pos = range.start;
-        while pos < range.end {
-            match loops.iter().enumerate().find(|(_, l)| {
-                l.start as usize == pos && (l.start + l.period) as usize <= range.end
-            }) {
-                Some((i, l)) => {
-                    let body = pos..pos + l.period as usize;
-                    for it in 0..l.iters {
-                        Self::walk(&loops[i + 1..], body.clone(), base + it * l.layer_stride, f);
-                    }
-                    pos = body.end;
+/// THE ONE WALK. A rolled tape's positions in played order, each with the iteration of the loops
+/// around it ([`Iteration`]: the layers each has advanced it by, its ordinal among them). Loops
+/// are outermost-first and nest by containment of `[start, start+period)`.
+pub fn walk(
+    loops: &[TapeLoop],
+    range: std::ops::Range<usize>,
+    at: Iteration,
+    f: &mut impl FnMut(usize, Iteration),
+) {
+    let mut pos = range.start;
+    while pos < range.end {
+        match loops
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.start as usize == pos && (l.start + l.period) as usize <= range.end)
+        {
+            Some((i, l)) => {
+                let body = pos..pos + l.period as usize;
+                for it in 0..l.iters {
+                    let inner = Iteration {
+                        layers: at.layers + it * l.layer_stride,
+                        ordinal: at.ordinal * l.iters + it,
+                    };
+                    walk(&loops[i + 1..], body.clone(), inner, f);
                 }
-                None => {
-                    f(pos, base);
-                    pos += 1;
-                }
+                pos = body.end;
+            }
+            None => {
+                f(pos, at);
+                pos += 1;
             }
         }
     }
@@ -2521,10 +2730,14 @@ pub fn scaled_groups(baseline: u64, live: u64, bucket_m: u64) -> u64 {
         .div_ceil(bucket_m)
 }
 
+/// A tape as a worker plays it: each weight binding names the slot the model's binder bound it
+/// in ([`crate::tape::slots::SourceSlots`]).
+pub type PlayedTape = LoweredMetalTape<SourceSlot>;
+
 /// One bucket's lowered tape — the input the `MetalWorker` walks at
 /// init time to record its per-bucket dispatch.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
-pub struct LoweredMetalTape {
+pub struct LoweredMetalTape<L: SourceLayer = LayerId> {
     /// Bucket M (number of tokens this tape was specialized for).
     /// Used by the worker to pick the right specialized pipeline
     /// (Phase 5.B) and the right runtime-buffer shapes.
@@ -2535,7 +2748,7 @@ pub struct LoweredMetalTape {
     pub num_arena_slots: u32,
     /// The tape's commands, positions in a command table ([`baked_commands`]; a baked model's tapes
     /// share one).
-    pub commands: TapeCommands,
+    pub commands: TapeCommands<L>,
     /// The fence before each command (`None`/`Ordered`/`Coherent` — see
     /// [`Fence`]), mirroring `commands.len()`. Sourced from the macro-emitted
     /// `MetalBucketSpec::{backbone,lm_head}_barriers` slice (one fence per
@@ -2549,7 +2762,7 @@ pub struct LoweredMetalTape {
     pub barrier_before: &'static [Fence],
     /// The layer loops the bake kept ROLLED, OUTERMOST FIRST: `commands[start..start+period]`
     /// is one body copy that runs `iters` times, iteration `i` being that body with every
-    /// `LayerId` advanced by `i * layer_stride` ([`Binding::bump_layer`]). Empty = straight-line.
+    /// `LayerId` advanced by `i * layer_stride` ([`Binding::in_iteration`]). Empty = straight-line.
     ///
     /// ⛔ A LIST BECAUSE LOOPS NEST. gemma-4's repeating unit is a six-layer `SSSSSG` cell, and
     /// the five sliding layers inside it are themselves a loop — so a row's layer is the SUM of
@@ -2948,14 +3161,14 @@ pub struct ClassedTape {
     /// The KV cap rung: the blocks per sequence the tape's block-table stride, scratch sizes and
     /// dispatches are baked for. It serves every capacity up to it.
     pub cap: MaxBlocksPerSeq,
-    pub tape: LoweredMetalTape,
+    pub tape: PlayedTape,
 }
 
 impl ClassedTape {
     /// The rung `(gen_class, addressing, cap)` of `body`, the tape its rungs share, with
     /// the roped-K scratch bytes its cap sizes.
     pub const fn rung(
-        body: LoweredMetalTape,
+        body: PlayedTape,
         gen_class: GenClass,
         addressing: KvAddressing,
         cap: MaxBlocksPerSeq,
