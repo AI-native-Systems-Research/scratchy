@@ -39,11 +39,20 @@
 //!
 //! Everything here is network I/O, so the whole module is gated (see
 //! `scratchy-forwards.rs`) and its only dependency, `ureq`, is an optional
-//! build-dependency. Graceful degradation is not enough on its own: verifying
-//! candidates costs one `config.json` GET each, ~160 for a single small arch and
-//! hundreds per arch at `all` scope, which an air-gapped build would pay as
-//! timeouts before falling back to an empty list anyway. Off by default, that
-//! cost is never paid and the registry is simply emitted empty.
+//! build-dependency. The CLIs turn the feature ON by default (`scr`/`spyre`
+//! builds bake the registry; `fetch` stays purely a runtime-network feature),
+//! so the query is BOUNDED: short timeouts on the agent, and a one-strike
+//! breaker — the first request to fail on the NETWORK (a transport failure,
+//! never a status code: a 401/403 is a healthy Hub refusing a gated repo, a
+//! 429 is one rate-limiting a big verify sweep) trips it and every later
+//! request in this build returns immediately from the cache-or-empty fallback.
+//! A build without internet therefore pays ONE connect timeout, not a stall
+//! per request; measured at granite scope, its traffic sent to a black-hole
+//! proxy with the registry cache deleted: a cold no-network `cargo check` of
+//! `scratchy-models` finishes in 3.6 s against 1.5 s networked — the breaker
+//! turns what was a 114 s stall into the one connect timeout. The deliberate air-gapped opt-out
+//! (`--no-default-features --features chat,model/<stem>` on the CLI) skips the
+//! module entirely and emits the registry empty.
 
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -452,8 +461,52 @@ enum Fetch {
 /// The agents below take the tree's one client-TLS door (scratchy-tls): ureq
 /// is built rustls-no-provider, so a bare `ureq::get` one-shot
 /// would panic — it has no provider to fall back to.
+///
+/// Bounded, because this runs in a BUILD SCRIPT that default CLI builds
+/// execute: a host that drops outgoing traffic must not stall the build —
+/// ureq's own defaults are no timeouts at all, and a black-holed connect or a
+/// connection that never answers would hang every one of the ~100+ requests a
+/// scope resolves (measured: 114 s for a cold no-network granite check before
+/// these timeouts existed). Three seconds to connect, ten per read; the
+/// one-strike breaker ([`NETWORK_DOWN`]) is what keeps the TOTAL no-network
+/// cost at one failed connect, not one per request.
 fn agent() -> ureq::Agent {
-    scratchy_tls::agent_config().build().into()
+    scratchy_tls::agent_config()
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_per_read(Some(Duration::from_secs(10)))
+        .build()
+        .into()
+}
+
+/// Set by the first request that fails on the network — a transport failure
+/// ([`hub_unreachable`]), never a status code: a 401/403 is a healthy Hub
+/// refusing a gated repo, a 429 is one rate-limiting a big verify sweep, and
+/// neither says the network is down. Once tripped, every later request in
+/// THIS build returns immediately and the callers'
+/// fall-back-to-cache-or-empty degradation takes over: a build without
+/// internet pays ONE connect timeout, not a stall per request.
+static NETWORK_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn network_down() -> bool {
+    NETWORK_DOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn mark_network_down() {
+    NETWORK_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the failure is the NETWORK's, not the Hub's: only a transport
+/// failure — an I/O error, a hit timeout (`Error::Timeout`, which ureq
+/// keeps apart from `Io`), or a hostname that won't resolve — trips the
+/// breaker. A status code is a healthy Hub ANSWERING and must not: the
+/// verify sweep's ~100 `config.json` requests are routinely rate-limited
+/// (429), and a breaker that read those as a dead network silently emptied
+/// the whole registry on a fully networked build.
+fn hub_unreachable(e: &ureq::Error) -> bool {
+    matches!(
+        e,
+        ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::HostNotFound
+    )
 }
 
 /// Fetches with `HF_TOKEN` (same env var `hf-hub-downloader` reads at
@@ -465,19 +518,31 @@ fn agent() -> ureq::Agent {
 /// all), the same gate that's already been cleared for real usage is cleared
 /// here too.
 fn fetch_config(id: &str) -> Result<String, Fetch> {
+    if network_down() {
+        return Err(Fetch::Failed);
+    }
     let url = format!("https://huggingface.co/{id}/raw/main/config.json");
     let mut req = agent().get(&url);
     if let Some(token) = std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty()) {
         req = req.header("Authorization", format!("Bearer {token}"));
     }
-    let res = req.call().map_err(|e| match e {
-        ureq::Error::StatusCode(401 | 403) => Fetch::Gated,
-        _ => Fetch::Failed,
+    let res = req.call().map_err(|e| {
+        if hub_unreachable(&e) {
+            mark_network_down();
+        }
+        match e {
+            ureq::Error::StatusCode(401 | 403) => Fetch::Gated,
+            _ => Fetch::Failed,
+        }
     })?;
     let mut body = String::new();
-    std::io::Read::read_to_string(&mut res.into_body().into_reader(), &mut body)
-        .map_err(|_| Fetch::Failed)?;
-    Ok(body)
+    match std::io::Read::read_to_string(&mut res.into_body().into_reader(), &mut body) {
+        Ok(_) => Ok(body),
+        Err(_) => {
+            mark_network_down();
+            Err(Fetch::Failed)
+        }
+    }
 }
 
 /// The decoder's own shape.
@@ -669,6 +734,9 @@ fn sanitize(tag: &str) -> String {
 /// `filter=` params) with their download counts, most downloaded first.
 /// `None` on any network/parse failure — the caller falls back to cache.
 fn query_hub(tags: &[&str]) -> Option<Vec<Ranked>> {
+    if network_down() {
+        return None;
+    }
     let filters: String = tags
         .iter()
         .map(|t| format!("filter={}", urlencoding_minimal(t)))
@@ -677,9 +745,20 @@ fn query_hub(tags: &[&str]) -> Option<Vec<Ranked>> {
     let url = format!(
         "https://huggingface.co/api/models?{filters}&sort=downloads&direction=-1&limit=200"
     );
-    let res = agent().get(&url).call().ok()?;
+    let res = match agent().get(&url).call() {
+        Ok(res) => res,
+        Err(e) => {
+            if hub_unreachable(&e) {
+                mark_network_down();
+            }
+            return None;
+        }
+    };
     let mut body = String::new();
-    std::io::Read::read_to_string(&mut res.into_body().into_reader(), &mut body).ok()?;
+    if std::io::Read::read_to_string(&mut res.into_body().into_reader(), &mut body).is_err() {
+        mark_network_down();
+        return None;
+    }
     let json: serde_json::Value = serde_json::from_str(&body).ok()?;
     let arr = json.as_array()?;
     Some(

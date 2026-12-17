@@ -21,7 +21,9 @@ description = "`scr`: the scratchy CLI on Apple silicon — the common CLI core'
 # The default build has no RUNTIME network client at all: `fetch` (below) is off. The
 # build-time HF query behind tab completion (`model/hf-completions`) is on by default — it is
 # a build-dependency only (never linked into `scr`), runs cache-first out of the target dir,
-# and degrades to the last cached registry or an empty one when huggingface.co is unreachable,
+# and degrades to the last cached registry or an empty one when huggingface.co is unreachable
+# (bounded: short timeouts plus a one-strike breaker — a no-network build pays one ~3 s
+# connect timeout, not a stall),
 # so `fetch` stays purely additive: it adds Hub downloads and the client for a running server,
 # never completions. Opt out of the query on an air-gapped machine with
 # `--no-default-features --features chat,model/mtp-heads,model/<stem>`.

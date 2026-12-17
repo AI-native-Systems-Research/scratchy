@@ -716,12 +716,16 @@ mtp = ["mtp-heads"]
 # library crate): the build script resolves the candidate list by querying
 # huggingface.co (one tag search per compiled arch, then one `config.json` per
 # candidate to verify shape + quant family), which is hundreds of HTTPS
-# requests at `all` scope. A default-off feature at this level is what keeps an
-# air-gapped build — and CI, which names scratchy-models features directly —
-# completely network-free, rather than relying on the query's own
-# fall-back-to-empty degradation. `scr` builds turn it ON: the metal CLI's
-# `default` names `model/hf-completions` (the query is a build-dependency,
-# never linked into the binary, and runs cache-first out of the target dir).
+# requests at `all` scope — about 100 and ~1 s at one-model scope, networked.
+# The CLIs turn it ON (`scr`/`spyre` default features name
+# `model/hf-completions`; the query is a build-dependency, never linked into
+# the binary, cache-first out of the target dir), which means the CI steps
+# that build those CLIs with default features run the query too — bounded:
+# short timeouts and a one-strike breaker (`hf_registry_build.rs`), so a
+# no-network build pays ONE connect timeout (~3 s), not a stall, and every
+# step that names scratchy-models features directly (the root, spyre and
+# metal clippy legs) stays network-free, as does the deliberate air-gapped
+# opt-out (`--no-default-features --features chat,model/<stem>` on the CLI).
 # With the feature off the registry is emitted EMPTY (never absent:
 # `src/lib.rs` includes it unconditionally and `compiled_hf_registry()` is
 # public API), and `scr model names` then completes no model names at all.
