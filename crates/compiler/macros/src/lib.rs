@@ -1226,46 +1226,16 @@ pub fn compile_carrier(
                 }
             }
         };
-        // Per-variant KV rows: the row a token of one cached layer takes across the K and V
-        // stores — a latent attention's whole row (`codegen::mla_of`), else a rank's share of the
-        // base class's kv heads at its key and value lanes (`codegen::attention_operands`); none
-        // for a forward that attends nothing it caches.
+        // Per-variant KV rows, each read off its variant's `FACTS` (`KvRow::of`).
         let kv_row_tokens = {
             let arms = arch_dispatch_arms.iter().map(|a| {
                 let variant_ident = pascal_case(&a.model_ident);
-                let sm = solved
-                    .iter()
-                    .find(|sm| a.model_ident == sm.mod_name)
-                    .unwrap_or_else(|| {
-                        panic!("{}: a dispatch arm with no solved model", a.model_ident)
-                    });
-                let row = match codegen::mla_of(&sm.fuf, sm.model) {
-                    Some(mla) => Some((1, mla.row(), mla.values().store_lanes())),
-                    None => codegen::attention_operands(&sm.fuf, sm.model)
-                        .base()
-                        .map(|base| {
-                            (
-                                base.kv_heads / u32::from(sm.tp_world_size),
-                                base.head_dim,
-                                base.value_dim,
-                            )
-                        }),
-                };
-                let body = match row {
-                    Some((kv_heads, k_lanes, v_lanes)) => {
-                        let [kv_heads, k_lanes, v_lanes] = [kv_heads, k_lanes, v_lanes]
-                            .map(|v| proc_macro2::Literal::usize_unsuffixed(v as usize));
-                        quote! {
-                            ::core::option::Option::Some(::scratchy_forward_compiler::KvRow {
-                                kv_heads: #kv_heads,
-                                k_lanes: #k_lanes,
-                                v_lanes: #v_lanes,
-                            })
-                        }
-                    }
-                    None => quote! { ::core::option::Option::None },
-                };
-                quote! { Weights::#variant_ident(_) => #body, }
+                let model_ident = &a.model_ident;
+                quote! {
+                    Weights::#variant_ident(_) => ::scratchy_forward_compiler::KvRow::of(
+                        <#model_ident::Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS,
+                    ),
+                }
             });
             quote! {
                 fn kv_row(&self) -> ::core::option::Option<::scratchy_forward_compiler::KvRow> {

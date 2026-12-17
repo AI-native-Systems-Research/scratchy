@@ -40,7 +40,7 @@ pub fn kv_bytes_per_token(
     match codec {
         crate::MetalKvCodec::Dense => num_layers * row.elems() * dense_elem_bytes,
         crate::MetalKvCodec::Int8 => {
-            num_layers * (row.elems() + 2 * row.kv_heads * SCALE_BYTES)
+            num_layers * (row.elems() + 2 * row.kv_heads() * SCALE_BYTES)
                 + scratch_bytes_per_token(row)
         }
     }

@@ -4306,9 +4306,10 @@ pub(crate) fn fill_canonical_params(
             ConvDim, ConvKernel, Gdn, GdnHeadDim, GdnHeads,
         };
         let positive = |v: u32| (v > 0).then_some(v);
-        // A decoder's attention. A vision-only body's text consts above carry its tower's numbers
-        // (`is_vision_only`); it has no decoder attention, and its tower is `vision`.
-        let attention = (!is_vision_only && head_dim > 0).then(|| {
+        // A decoder's attention: a forward's when it attends a cache (a latent attention's, or
+        // an attention op's, [`attention_operands`]). A vision tower's (its tower is `vision`) or
+        // an every-layer-recurrent forward's attends none.
+        let attention = (latent.is_some() || base.is_some()).then(|| {
             // A class's value lanes, its ops' (`operands`), else a head's.
             let class = |of: Option<ClassOperands>,
                          kv_heads: u32,
