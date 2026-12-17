@@ -1682,6 +1682,8 @@
 1	crates/compiler/ir/src/model_facts.rs	Mla::row
 1	crates/compiler/ir/src/model_facts.rs	Mla::unabsorbing_pays
 1	crates/compiler/ir/src/model_facts.rs	MropeSection::pairs
+1	crates/compiler/ir/src/model_facts.rs	RotStart::get
+1	crates/compiler/ir/src/model_facts.rs	RotStart::new
 1	crates/compiler/ir/src/model_facts.rs	TokenId::get
 1	crates/compiler/ir/src/model_facts.rs	TokenId::new
 1	crates/compiler/ir/src/model_facts.rs	Values::store_lanes

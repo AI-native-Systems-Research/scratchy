@@ -1,4 +1,4 @@
-//! The lockdown: every leaf at exactly its pin, the score the one measured, and every skill clause
+//! The lockdown: every leaf at exactly its pin, and every skill clause
 //! metered or listed blind.
 
 use std::collections::BTreeSet;
@@ -8,7 +8,7 @@ use crate::leaves::{BLIND, Clause, Component, Leaf, SKILL, clause_tags};
 use crate::{check, repo};
 
 #[test]
-fn every_leaf_holds_its_pin_and_the_score_is_the_measured_one() {
+fn every_leaf_holds_its_pin() {
     let failures = check(&repo());
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
