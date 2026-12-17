@@ -113,18 +113,30 @@ impl StoredCodes {
     }
 }
 
+/// The slice one store worker takes: big enough that a pass over a multi-GiB model's codes keeps
+/// every core busy, small enough that a single layer's projection parallelizes too.
+const STORE_CHUNK: usize = 4 * 1024 * 1024;
+
 /// Store `len` bytes of as-written codes at `ptr` the way `how` says, in place: XOR 0x88, and
 /// for planes regroup them a 64-input chunk at a time (`affine_codes.h`) through a scratch of
-/// `len` bytes.
+/// `len` bytes. Every pass is chunk-parallel over the global pool — the statements a load's
+/// store walk makes touch disjoint ranges, and a whole model's codes are GiB of pure bandwidth:
+/// on one thread that is ~1.8 s of Qwen3.6-35B-A3B's startup (#1742).
 ///
 /// # Safety
 /// `ptr..ptr + len` must be writable and not concurrently accessed.
 unsafe fn store_codes(ptr: *mut u8, len: usize, how: StoredCodes) {
+    use rayon::prelude::*;
     unsafe { xor_codes_0x88(ptr, len) };
     if let StoredCodes::Planes { k } = how {
         let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
         let planes = codes_to_planes(bytes, k as usize);
-        bytes.copy_from_slice(&planes);
+        // The copy-back, at the same chunking the fill ran at; the slices are the same
+        // length by the construction three lines up.
+        bytes
+            .par_chunks_mut(STORE_CHUNK)
+            .zip(planes.par_chunks(STORE_CHUNK))
+            .for_each(|(d, s)| d.copy_from_slice(s));
     }
 }
 
@@ -145,38 +157,46 @@ pub unsafe fn store_affine_codes(range: GpuTensor<MetalHome>, codes: CodesLayout
 }
 
 /// Rows of `k` inputs' 4-bit codes (`k / 2` bytes a row, as written) regrouped into planes:
-/// chunk `c`'s 32 bytes of every row, row after row (`affine_codes.h`).
+/// chunk `c`'s 32 bytes of every row, row after row (`affine_codes.h`). Chunk-parallel: every
+/// `c` writes its own contiguous span of the output, so the chunks never touch each other's
+/// bytes.
 fn codes_to_planes(rows: &[u8], k: usize) -> Vec<u8> {
     use crate::tape::kernel_constants::AFFINE_PLANE_ROW_BYTES as P;
+    use rayon::prelude::*;
     let row = k / 2;
     assert!(
         k.is_multiple_of(64) && rows.len().is_multiple_of(row),
         "whole 64-input chunks"
     );
-    let (n, chunks) = (rows.len() / row, k / 64);
+    let n = rows.len() / row;
     let mut out = vec![0u8; rows.len()];
-    for r in 0..n {
-        for c in 0..chunks {
-            out[(c * n + r) * P..][..P].copy_from_slice(&rows[r * row + c * P..][..P]);
-        }
-    }
+    out.par_chunks_mut(n * P)
+        .enumerate()
+        .for_each(|(c, out_c)| {
+            for r in 0..n {
+                out_c[r * P..][..P].copy_from_slice(&rows[r * row + c * P..][..P]);
+            }
+        });
     out
 }
 
 /// XOR 0x88 into every byte of `len` bytes at `ptr`: stores MLX-affine
-/// 4-bit codes as signed q - 8 (and back).
+/// 4-bit codes as signed q - 8 (and back). Chunk-parallel, every chunk aligned on its own.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be writable and not concurrently accessed.
 unsafe fn xor_codes_0x88(ptr: *mut u8, len: usize) {
+    use rayon::prelude::*;
     let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-    let (head, words, tail) = unsafe { bytes.align_to_mut::<u64>() };
-    for b in head.iter_mut().chain(tail.iter_mut()) {
-        *b ^= 0x88;
-    }
-    for w in words {
-        *w ^= 0x8888_8888_8888_8888;
-    }
+    bytes.par_chunks_mut(STORE_CHUNK).for_each(|chunk| {
+        let (head, words, tail) = unsafe { chunk.align_to_mut::<u64>() };
+        for b in head.iter_mut().chain(tail.iter_mut()) {
+            *b ^= 0x88;
+        }
+        for w in words {
+            *w ^= 0x8888_8888_8888_8888;
+        }
+    });
 }
 
 /// Per-tensor record stored in the parent `MmapRegion`. Each tensor's
