@@ -67,7 +67,7 @@ impl Checkout {
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
         let mut archive = git(repo)
             .args(["archive", "--format=tar", rev])
-            .args(tree::ROOTS)
+            .args(tree::Root::ALL.iter().map(|r| r.text()))
             .arg("Cargo.toml")
             .stdout(Stdio::piped())
             .spawn()

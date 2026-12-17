@@ -11,6 +11,7 @@ use crate::leaves::Leaf;
 use crate::lex::{self, Lang};
 use crate::ratchet::{self, is_ident, is_joint, is_punct};
 use crate::tree::{File, Place};
+use crate::vocab::vocab;
 use crate::{Body, Site};
 
 /// The names P7 looks for: every arch directory, config stem, `model_type` and architecture class
@@ -122,7 +123,9 @@ pub fn scan(file: &File, text: &str, names: &Names) -> Scanned {
         sites: Vec::new(),
         bodies: Vec::new(),
         extents: Vec::new(),
-        ratchet: ratchet::ROOTS.iter().any(|r| file.rel.starts_with(r)),
+        ratchet: ratchet::Root::ALL
+            .iter()
+            .any(|r| file.rel.starts_with(r.text())),
         mod_dir,
         test_mods: Vec::new(),
     };
@@ -249,13 +252,11 @@ impl Walk<'_> {
             syn::Item::Const(c) => {
                 let own = child(c.ident.to_string(), &c.attrs);
                 self.enter(c.span(), &own);
-                self.table(&c.ty, &own, c.span());
                 self.owner_tokens(c.to_token_stream(), &own);
             }
             syn::Item::Static(s) => {
                 let own = child(s.ident.to_string(), &s.attrs);
                 self.enter(s.span(), &own);
-                self.table(&s.ty, &own, s.span());
                 self.owner_tokens(s.to_token_stream(), &own);
             }
             syn::Item::Macro(m) => {
@@ -439,7 +440,7 @@ impl Walk<'_> {
                 Leaf::P5RawScalarApi,
                 own,
                 line,
-                format!("returns `{scalar}`"),
+                format!("returns `{}`", scalar.text()),
             );
         }
     }
@@ -492,7 +493,7 @@ impl Walk<'_> {
                             Leaf::P5RawScalarApi,
                             own,
                             fline,
-                            format!("field `{fname}: {scalar}`"),
+                            format!("field `{fname}: {}`", scalar.text()),
                         );
                     }
                     if s.ident == "MetalTargetProfile" {
@@ -538,11 +539,29 @@ impl Walk<'_> {
         }
     }
 
-    /// A `const`/`static` whose type is a table of `&str`.
-    fn table(&mut self, ty: &syn::Type, own: &Own, span: proc_macro2::Span) {
-        if str_table(ty) {
+    /// A `const`/`static` at `tts[i]`, at any depth of its owner (a module item, an impl's or a
+    /// trait's, one inside a fn body or a macro body), whose type is a table of `&str`.
+    fn table(&mut self, tts: &[TokenTree], i: usize, own: &Own, line: usize) {
+        let mut at = i + 1;
+        if tts.get(at).is_some_and(|t| is_ident(t, "mut")) {
+            at += 1;
+        }
+        let (Some(TokenTree::Ident(_)), Some(colon)) = (tts.get(at), tts.get(at + 1)) else {
+            return;
+        };
+        if !is_punct(colon, ':') {
+            return;
+        }
+        let ty: TokenStream = tts[at + 2..]
+            .iter()
+            .take_while(|t| !is_punct(t, '=') && !is_punct(t, ';'))
+            .cloned()
+            .collect();
+        if let Ok(ty) = syn::parse2::<syn::Type>(ty)
+            && str_table(&ty)
+        {
             let ty = ty.to_token_stream().to_string();
-            self.site(Leaf::P5StrTables, own, span.start().line, format!("`{ty}`"));
+            self.site(Leaf::P5StrTables, own, line, format!("`{ty}`"));
         }
     }
 
@@ -593,6 +612,9 @@ impl Walk<'_> {
                 if let Some(leaf) = leaf {
                     self.site(leaf, own, line, format!("`{id}!`"));
                 }
+            }
+            if is_ident(t, "const") || is_ident(t, "static") {
+                self.table(tts, i, own, line);
             }
             if let TokenTree::Literal(l) = t {
                 self.literal(tts, i, &l.to_string(), own, line);
@@ -659,7 +681,7 @@ impl Walk<'_> {
             "expect" => {
                 if let Some(TokenTree::Literal(l)) = args.first() {
                     let message = l.to_string().to_lowercase();
-                    if RESTATING.iter().any(|w| message.contains(w)) {
+                    if Restating::ALL.iter().any(|w| message.contains(w.text())) {
                         self.site(
                             Leaf::P3RestatingExpects,
                             own,
@@ -734,7 +756,7 @@ impl Walk<'_> {
         for c in lex::comments(text, Lang::Rust) {
             let own = self.place(c.line);
             let lower = c.text.to_lowercase();
-            if MIRRORS.iter().any(|w| lower.contains(w)) {
+            if Mirror::ALL.iter().any(|w| lower.contains(w.text())) {
                 self.site(Leaf::P3MirrorComments, &own, c.line, excerpt(&c.text));
             }
             comment_sites(&c.text, c.line, &mut |leaf, line, note| {
@@ -786,51 +808,57 @@ impl Walk<'_> {
     }
 }
 
-/// Words in an `.expect` message saying the fact was established elsewhere.
-const RESTATING: &[&str] = &[
-    "already",
-    "checked",
-    "validated",
-    "guarantee",
-    "made",
-    "ensured",
-    "verified",
-];
+vocab! {
+    /// Words in an `.expect` message saying the fact was established elsewhere.
+    enum Restating {
+        Already => "already",
+        Checked => "checked",
+        Validated => "validated",
+        Guarantee => "guarantee",
+        Made => "made",
+        Ensured => "ensured",
+        Verified => "verified",
+    }
+}
 
-/// Words in a comment saying the code restates a rule kept elsewhere.
-const MIRRORS: &[&str] = &[
-    "already checked",
-    "already refuses",
-    "already validated",
-    "launcher's rule",
-    "mirrors the kernel",
-    "the kernel's rule",
-];
+vocab! {
+    /// Phrases in a comment saying the code restates a rule kept elsewhere.
+    enum Mirror {
+        AlreadyChecked => "already checked",
+        AlreadyRefuses => "already refuses",
+        AlreadyValidated => "already validated",
+        LaunchersRule => "launcher's rule",
+        MirrorsTheKernel => "mirrors the kernel",
+        TheKernelsRule => "the kernel's rule",
+    }
+}
 
-/// Phrases that narrate history rather than describe the code as it is.
-const HISTORY: &[&str] = &[
-    "used to be",
-    "used to live",
-    "now lives",
-    "now live in",
-    "was moved",
-    "were moved",
-    "has been moved",
-    "moved here from",
-    "was removed",
-    "were removed",
-    "has been removed",
-    "have been removed",
-    "formerly",
-    "renamed from",
-    "was renamed",
-    "no longer exists",
-];
+vocab! {
+    /// Phrases that narrate history rather than describe the code as it is.
+    enum History {
+        UsedToBe => "used to be",
+        UsedToLive => "used to live",
+        NowLives => "now lives",
+        NowLiveIn => "now live in",
+        WasMoved => "was moved",
+        WereMoved => "were moved",
+        HasBeenMoved => "has been moved",
+        MovedHereFrom => "moved here from",
+        WasRemoved => "was removed",
+        WereRemoved => "were removed",
+        HasBeenRemoved => "has been removed",
+        HaveBeenRemoved => "have been removed",
+        Formerly => "formerly",
+        RenamedFrom => "renamed from",
+        WasRenamed => "was renamed",
+        NoLongerExists => "no longer exists",
+    }
+}
 
 /// The history and temp-directory meters on one comment, in any language.
 pub(crate) fn comment_sites(text: &str, line: usize, emit: &mut impl FnMut(Leaf, usize, String)) {
     let lower = text.to_lowercase();
-    if HISTORY.iter().any(|w| lower.contains(w)) {
+    if History::ALL.iter().any(|w| lower.contains(w.text())) {
         emit(Leaf::P11HistoryComments, line, excerpt(text));
     }
     if text.contains("/tmp/") {
@@ -943,13 +971,32 @@ fn is_path(ty: &syn::Type, name: &str) -> bool {
     matches!(ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident(name))
 }
 
+vocab! {
+    /// Rust's raw integers and floats.
+    enum RawScalar {
+        U8 => "u8",
+        U16 => "u16",
+        U32 => "u32",
+        U64 => "u64",
+        U128 => "u128",
+        Usize => "usize",
+        I8 => "i8",
+        I16 => "i16",
+        I32 => "i32",
+        I64 => "i64",
+        I128 => "i128",
+        Isize => "isize",
+        F32 => "f32",
+        F64 => "f64",
+    }
+}
+
 /// The raw integer or float `ty` is, if it is one.
-fn raw_scalar(ty: &syn::Type) -> Option<&'static str> {
-    const SCALARS: &[&str] = &[
-        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
-        "f32", "f64",
-    ];
-    SCALARS.iter().copied().find(|s| is_path(ty, s))
+fn raw_scalar(ty: &syn::Type) -> Option<RawScalar> {
+    RawScalar::ALL
+        .iter()
+        .copied()
+        .find(|s| is_path(ty, s.text()))
 }
 
 /// The error type of a `Result<_, String>` or `Result<_, &str>`.

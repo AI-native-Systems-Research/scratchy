@@ -17,17 +17,20 @@
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 
 use crate::leaves::Leaf;
+use crate::vocab::vocab;
 
-/// The crates the #1094 meters read, from the repository root.
-pub const ROOTS: &[&str] = &[
-    "crates/compiler/",
-    "crates/tensors/",
-    "crates/layers/",
-    "crates/state/",
-    "backends/metal/crates/",
-    "backends/spyre/crates/",
-    "backends/spyre-hw/crates/",
-];
+vocab! {
+    /// The crates the #1094 meters read, from the repository root.
+    pub enum Root {
+        Compiler => "crates/compiler/",
+        Tensors => "crates/tensors/",
+        Layers => "crates/layers/",
+        State => "crates/state/",
+        Metal => "backends/metal/crates/",
+        Spyre => "backends/spyre/crates/",
+        SpyreHw => "backends/spyre-hw/crates/",
+    }
+}
 
 /// One #1094 site, before it is placed in its file.
 pub struct Found {

@@ -1,5 +1,5 @@
 commit	1ea6179f15802ee7f951d58f25e4e1986b411b5d
-definition	c03b6e1647fb8555
+definition	7d4a5f430283ec5f
 1	p1-validate-calls.txt
 8	p2-kernel-scalar-args.txt
 198	p2-kernel-numeric-constants.txt
@@ -14,13 +14,13 @@ definition	c03b6e1647fb8555
 3833	p5-raw-scalar-api.txt
 90	p5-pub-newtype.txt
 7	p5-float-bits.txt
-54	p5-str-tables.txt
+63	p5-str-tables.txt
 267	p5-bool-params.txt
 29	p6-law-asserts.txt
 10	p6-value-doors.txt
 18	p7-model-name-literals.txt
 71	p7-overrides.txt
-0	p8-target-material.txt
+5	p8-target-material.txt
 51	p8-env-names.txt
 10	p9-runtime-device-profile.txt
 0	p9-classic-mtl3.txt

@@ -1,12 +1,12 @@
--0.05	uber
+2.38	uber
 0.00	P1 everything is a constant
 0.00	P2 constants reach kernels as kernel constants
 0.00	P3 an invariant is stated once
 0.00	P4 no runtime refusals
--0.76	P5 newtypes, no raw scalars
+0.00	P5 newtypes, no raw scalars
 0.00	P6 const generics, never demoted
 0.00	P7 a derived ladder, no per-model hacks
-0.00	P8 target surface is opcode lowering only
+33.33	P8 target surface is opcode lowering only
 0.00	P9 the device is a type
 0.00	P10 one source of truth
 0.00	P11 lock and comment hygiene
@@ -27,7 +27,7 @@
 3833	p5-raw-scalar-api.txt
 90	p5-pub-newtype.txt
 7	p5-float-bits.txt
-65	p5-str-tables.txt
+63	p5-str-tables.txt
 267	p5-bool-params.txt
 29	p6-law-asserts.txt
 10	p6-value-doors.txt

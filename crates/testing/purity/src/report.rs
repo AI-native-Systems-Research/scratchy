@@ -28,7 +28,7 @@ use crate::{Key, git, measure, score};
 
 pub(crate) fn run(repo: &Path, base: &str) -> ExitCode {
     let epoch = score::current_epoch(repo);
-    let entering = git::show(repo, base, score::EPOCH).is_none();
+    let unpinned = git::show(repo, base, score::EPOCH).is_none();
     let measured = measure(&git::Checkout::of(repo, base).dir);
     let skill_path = repo.join(SKILL);
     let skill = std::fs::read_to_string(&skill_path)
@@ -48,7 +48,7 @@ pub(crate) fn run(repo: &Path, base: &str) -> ExitCode {
         let head = debt::read(repo, *leaf)
             .unwrap_or_else(|| panic!("{}: no pin file; run `purity bless`", leaf.file_name()));
         let path = format!("{}/{}", debt::DIR, leaf.file_name());
-        let pinned_at_base = (!entering).then(|| {
+        let pinned_at_base = (!unpinned).then(|| {
             git::show(repo, base, &path)
                 .map(|t| debt::parse(&t, &format!("{base}:{path}")))
                 .unwrap_or_default()
@@ -71,7 +71,7 @@ pub(crate) fn run(repo: &Path, base: &str) -> ExitCode {
             }
         }
     }
-    if !entering {
+    if !unpinned {
         removed(repo, base, &mut regressions);
     }
     let uber_base = score::uber(&base_totals, &epoch.anchors);
@@ -81,12 +81,6 @@ pub(crate) fn run(repo: &Path, base: &str) -> ExitCode {
         uber_head.total,
         uber_head.total - uber_base.total
     );
-    if entering {
-        out.push_str(&format!(
-            "`{base}` has no metric: it enters here, and its gate starts at the next change. \
-             What would have failed it is listed below, and does not fail this one.\n\n"
-        ));
-    }
     if regressions.is_empty() {
         out.push_str("**0 regressions.**\n\n");
     } else {
@@ -127,7 +121,7 @@ pub(crate) fn run(repo: &Path, base: &str) -> ExitCode {
         out.push_str("\n</details>\n");
     }
     println!("{out}");
-    if regressions.is_empty() || entering {
+    if regressions.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

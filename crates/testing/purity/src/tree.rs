@@ -2,15 +2,34 @@
 
 use std::path::{Path, PathBuf};
 
-/// The directories the walk starts from, from the repository root. Each backend's workspace is
-/// under `backends`.
-pub(crate) const ROOTS: &[&str] = &["crates", "backends", "tools"];
+use crate::vocab::vocab;
 
-/// Directory names the walk never enters: build output, and anything hidden.
-const NOT_SOURCE: &[&str] = &["target", "node_modules"];
+vocab! {
+    /// The directories the walk starts from, from the repository root. Each backend's workspace is
+    /// under `backends`.
+    pub(crate) enum Root {
+        Crates => "crates",
+        Backends => "backends",
+        Tools => "tools",
+    }
+}
 
-/// Directory names whose files are not library code.
-const NOT_LIBRARY: &[&str] = &["tests", "benches", "examples"];
+vocab! {
+    /// Directory names the walk never enters (as it never enters a hidden one): build output.
+    enum Output {
+        Target => "target",
+        NodeModules => "node_modules",
+    }
+}
+
+vocab! {
+    /// Directory names whose files are not library code: Cargo's test, bench and example targets.
+    enum TestDir {
+        Tests => "tests",
+        Benches => "benches",
+        Examples => "examples",
+    }
+}
 
 /// What a file is, which decides how it is read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,10 +61,10 @@ pub struct File {
     pub(crate) place: Place,
 }
 
-/// Every file under [`ROOTS`] plus the root manifest, sorted by path.
+/// Every file under a [`Root`] plus the root manifest, sorted by path.
 pub fn files(repo: &Path) -> Vec<File> {
     let mut out = Vec::new();
-    for root in ROOTS {
+    for root in Root::ALL.iter().map(|r| r.text()) {
         let dir = repo.join(root);
         assert!(
             dir.is_dir(),
@@ -73,10 +92,10 @@ fn walk(repo: &Path, dir: &Path, place: Place, out: &mut Vec<File>) {
             continue;
         }
         if path.is_dir() {
-            if NOT_SOURCE.contains(&name.as_str()) {
+            if Output::ALL.iter().any(|o| o.text() == name) {
                 continue;
             }
-            let inner = if NOT_LIBRARY.contains(&name.as_str()) {
+            let inner = if TestDir::ALL.iter().any(|t| t.text() == name) {
                 Place::Test
             } else {
                 place

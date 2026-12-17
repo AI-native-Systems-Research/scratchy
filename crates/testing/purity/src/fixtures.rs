@@ -103,8 +103,8 @@ fn of(leaf: Leaf) -> Option<Fixture> {
         ),
         Leaf::P5StrTables => (
             "crates/fixture/src/p5_table.rs",
-            "const DIMS: &[&str] = &[\"m\", \"n\"];\n",
-            1,
+            "const DIMS: &[&str] = &[\"m\", \"n\"];\nfn f() {\n    static KINDS: [&str; 1] = [\"k\"];\n}\n",
+            2,
         ),
         Leaf::P5BoolParams => ("crates/fixture/src/p5_bool.rs", "fn f(fp8: bool) {}\n", 1),
         Leaf::P6LawAsserts => (

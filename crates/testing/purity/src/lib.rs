@@ -25,6 +25,7 @@ mod report;
 mod rust;
 mod score;
 mod tree;
+mod vocab;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

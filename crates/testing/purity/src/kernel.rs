@@ -6,13 +6,33 @@ use crate::leaves::Leaf;
 use crate::lex::{self, Lang};
 use crate::rust::comment_sites;
 use crate::tree::File;
+use crate::vocab::vocab;
 
-/// The scalar types a `constant T&` argument can carry.
-const SCALARS: &[&str] = &[
-    "bool", "char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "half", "float",
-    "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t",
-    "size_t",
-];
+vocab! {
+    /// The scalar types a `constant T&` argument can carry.
+    enum KernelScalar {
+        Bool => "bool",
+        Char => "char",
+        UChar => "uchar",
+        Short => "short",
+        UShort => "ushort",
+        Int => "int",
+        UInt => "uint",
+        Long => "long",
+        ULong => "ulong",
+        Half => "half",
+        Float => "float",
+        Int8 => "int8_t",
+        UInt8 => "uint8_t",
+        Int16 => "int16_t",
+        UInt16 => "uint16_t",
+        Int32 => "int32_t",
+        UInt32 => "uint32_t",
+        Int64 => "int64_t",
+        UInt64 => "uint64_t",
+        Size => "size_t",
+    }
+}
 
 /// Every site in one kernel source.
 pub fn scan(file: &File, text: &str, sites: &mut Vec<Site>) {
@@ -150,7 +170,7 @@ fn scalar_ref(param: &str) -> bool {
     if next == Some("const") {
         next = words.next();
     }
-    SCALARS.contains(&ty) && next == Some("&")
+    KernelScalar::ALL.iter().any(|s| s.text() == ty) && next == Some("&")
 }
 
 /// Every number written into the source as a named constant: `#define NAME <number>`, and

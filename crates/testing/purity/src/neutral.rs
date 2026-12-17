@@ -14,32 +14,33 @@ use std::path::Path;
 use crate::Site;
 use crate::leaves::Leaf;
 use crate::tree::{File, Place};
+use crate::vocab::vocab;
 
 /// Where the targets live, from the repository root: the backends, each a workspace of its own.
 const TARGET_HOME: &str = "backends";
 
-/// The neutral zones whose source may not gate on a target's `cfg`.
-const CFG_ZONES: &[&str] = &[
-    "crates/compiler",
-    "crates/serving",
-    "crates/models",
-    "crates/core",
-    "crates/cli",
-    "crates/layers",
-    "crates/tensors",
-];
+vocab! {
+    /// The neutral zones, from the repository root, whose source may neither gate on a target's
+    /// `cfg` nor name a [`RemovedName`].
+    enum Zone {
+        Compiler => "crates/compiler",
+        Serving => "crates/serving",
+        Models => "crates/models",
+        Core => "crates/core",
+        Cli => "crates/cli",
+        Layers => "crates/layers",
+        Tensors => "crates/tensors",
+    }
+}
 
-/// The neutral zones whose source may not name a target at all, with the names: the removed CUDA
-/// backend's crates and concepts (CUDA graphs), so they do not creep back in.
-const NAME_ZONES: &[&str] = &[
-    "crates/serving",
-    "crates/compiler",
-    "crates/models",
-    "crates/cli",
-    "crates/layers",
-    "crates/core",
-];
-const NAMES: &[&str] = &["scratchy_target_cuda", "scratchy_serving_cuda", "CudaGraph"];
+vocab! {
+    /// The removed CUDA backend's crates and concepts (CUDA graphs), so they do not creep back in.
+    enum RemovedName {
+        TargetCrate => "scratchy_target_cuda",
+        ServingCrate => "scratchy_serving_cuda",
+        CudaGraph => "CudaGraph",
+    }
+}
 
 /// The targets' names: each directory under [`TARGET_HOME`], read off the tree so a new target is
 /// metered without a word here. A home that is gone fails here, rather than its targets silently
@@ -66,9 +67,10 @@ pub(crate) fn source(
     targets: &[String],
     sites: &mut Vec<Site>,
 ) {
-    let in_zone = |zones: &[&str]| zones.iter().any(|z| file.rel.starts_with(&format!("{z}/")));
-    let (cfg, names) = (in_zone(CFG_ZONES), in_zone(NAME_ZONES));
-    if !(cfg || names) || in_target_crate(repo, &file.rel, targets) {
+    let in_zone = Zone::ALL
+        .iter()
+        .any(|z| file.rel.starts_with(&format!("{}/", z.text())));
+    if !in_zone || in_target_crate(repo, &file.rel, targets) {
         return;
     }
     let mut site = |owner: String, line: usize, note: &str| {
@@ -83,11 +85,14 @@ pub(crate) fn source(
     };
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
-        if cfg && gates_on_target(line, targets) {
+        if gates_on_target(line, targets) {
             site(format!("cfg {line}"), n + 1, line);
         }
-        for name in NAMES.iter().filter(|name| names && line.contains(*name)) {
-            site(format!("names {name}"), n + 1, line);
+        for name in RemovedName::ALL
+            .iter()
+            .filter(|name| line.contains(name.text()))
+        {
+            site(format!("names {}", name.text()), n + 1, line);
         }
     }
 }
