@@ -1698,6 +1698,7 @@
 1	crates/compiler/ir/src/model_facts.rs	raw::rot_dim
 1	crates/compiler/ir/src/model_facts.rs	raw::sliding_window
 1	crates/compiler/ir/src/model_facts.rs	raw::target_hidden_width
+3	crates/compiler/macros/src/codegen.rs	ClassOperands
 1	crates/compiler/macros/src/codegen.rs	KvCacheLayers::count
 1	crates/compiler/macros/src/codegen.rs	KvCacheLayers::proper_subset
 6	crates/compiler/macros/src/codegen.rs	RecurrentDims
@@ -1734,10 +1735,9 @@
 1	crates/compiler/src/arch_registry.rs	ScratchyMmRegistration
 3	crates/compiler/src/arch_registry.rs	try_load
 3	crates/compiler/src/arch_registry.rs	try_load_mm
-3	crates/compiler/src/dispatcher.rs	KvRow
 1	crates/compiler/src/dispatcher.rs	KvRow::elems
 1	crates/compiler/src/dispatcher.rs	KvRow::k_elems
-2	crates/compiler/src/dispatcher.rs	KvRow::per_head
+1	crates/compiler/src/dispatcher.rs	KvRow::kv_heads
 1	crates/compiler/src/dispatcher.rs	KvRow::v_elems
 1	crates/compiler/src/dispatcher.rs	ScratchyWeights::head_dim
 1	crates/compiler/src/dispatcher.rs	ScratchyWeights::hidden_size
