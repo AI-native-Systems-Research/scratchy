@@ -151,32 +151,47 @@ inline uint attn_elem_off(uint simd_lid, uint j, uint qk_per_thread, uint head_d
 // so the K bit-matches what `rope_append` STORED and rope-on-read is transparent vs
 // rotate-on-write under greedy decode, or `float` for the int8 store's plain domain.
 //
-// The halves meet a partner `off / qk` lanes away, at the same local index. Adjacent lanes meet
-// theirs in this lane's own slice, or, a slice of odd `qk` straddling a pair, as the next lane's
-// first or the previous lane's last. Both read through uniform shuffles: call it
-// simdgroup-uniformly (every caller gates on a per-physical-block flag all lanes share, as they
-// process the same key).
+// The halves meet a partner `off / qk` lanes away, at the same local index. A slice lies on one
+// side, and inside the rotary width or past it, whole (`off` and half the rotary width both
+// multiples of `qk`), so its side is the lane's own, decided once. Adjacent lanes meet theirs in
+// this lane's own slice, or, a slice of odd `qk` straddling a pair, as the next lane's first or
+// the previous lane's last. Both read through uniform shuffles: call it simdgroup-uniformly
+// (every caller gates on a per-physical-block flag all lanes share, as they process the same
+// key).
 template <typename TR, typename TCS>
 inline void rope_slice(thread float* x, uint qk, uint simd_lid, device const TCS* cs,
                        uint half_rot, uint step, uint off) {
     float p[16];
+    const uint s0 = simd_lid * qk;
     if (step == 1u) {
+        const bool first = s0 < half_rot;
+        const bool second = s0 >= off && s0 < off + half_rot;
         const uint sh = off / qk;
-        const ushort src = ushort(simd_lid * qk < off ? simd_lid + sh : simd_lid - sh);
+        const ushort src = ushort(first ? simd_lid + sh : second ? simd_lid - sh : simd_lid);
         for (uint j = 0; j < qk; ++j) {
             p[j] = simd_shuffle(x[j], src);
         }
-    } else {
-        const uint s0 = simd_lid * qk;
-        const float next = simd_shuffle_down(x[0], ushort(1));
-        const float prev = simd_shuffle_up(x[qk - 1u], ushort(1));
-        for (uint j = 0; j < qk; ++j) {
-            const uint pe = (s0 + j) ^ 1u;
-            p[j] = pe < s0 ? prev : pe >= s0 + qk ? next : x[pe - s0];
+        if (first || second) {
+            // The slice's first pair: a first side's own lanes, a second side's its partner's.
+            const uint i0 = first ? s0 : s0 - off;
+            for (uint j = 0; j < qk; ++j) {
+                const uint i = i0 + j;
+                const float c = float(cs[i]);
+                const float sn = float(cs[half_rot + i]);
+                x[j] = first ? float(TR(rope_rotate(x[j], p[j], c, sn).x))
+                             : float(TR(rope_rotate(p[j], x[j], c, sn).y));
+            }
         }
+        return;
+    }
+    const float next = simd_shuffle_down(x[0], ushort(1));
+    const float prev = simd_shuffle_up(x[qk - 1u], ushort(1));
+    for (uint j = 0; j < qk; ++j) {
+        const uint pe = (s0 + j) ^ 1u;
+        p[j] = pe < s0 ? prev : pe >= s0 + qk ? next : x[pe - s0];
     }
     for (uint j = 0; j < qk; ++j) {
-        const uint e = simd_lid * qk + j;
+        const uint e = s0 + j;
         if (rope_first(e, half_rot, step)) {
             const uint i = e / step;
             x[j] = float(TR(rope_rotate(x[j], p[j], float(cs[i]), float(cs[half_rot + i])).x));
@@ -1053,9 +1068,10 @@ template <typename T>
     static_assert(sizeof(T) && D_OK, "a coded head dim (kv_coded_head)");
     static_assert(sizeof(T) && NSG % SG == 0u, "the simdgroups tile into whole key groups");
     static_assert(sizeof(T) && ATTN_BLOCK_SIZE % KB == 0u, "a key block in one KV block");
-    static_assert(sizeof(T) &&
-                      (ATTN_ROR == 0u || ATTN_PAIR_STEP != 1u || ATTN_PAIR_OFF % QK == 0u),
-                  "the halves' partner a whole lane stride away");
+    static_assert(sizeof(T) && (ATTN_ROR == 0u || ATTN_PAIR_STEP != 1u ||
+                                (ATTN_PAIR_OFF % QK == 0u && (ATTN_ROT_DIM / 2u) % QK == 0u)),
+                  "the halves' partner a whole lane stride away, a lane's slice inside the "
+                  "rotary width or past it");
     const uint num_q = ATTN_NUM_Q_HEADS;
     const uint num_kv = ATTN_NUM_KV_HEADS;
     const uint bs = ATTN_BLOCK_SIZE;
