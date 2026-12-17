@@ -9,10 +9,10 @@ description = "`spyre`: the scratchy CLI on IBM Spyre — the shared commands, s
 # The in-process engine (`spyre chat`); `serve` adds the HTTP server. The
 # build-time HF query behind tab completion (`model/hf-completions`) is on by
 # default — a build-dependency only (never linked into `spyre`), cache-first
-# out of the target dir, falling back to the last cached registry when
-# huggingface.co is unreachable, so an air-gapped card host never fails a
-# build over it; opt out with `--no-default-features --features
-# chat,model/<stem>`.
+# out of the target dir, and BOUNDED: short timeouts plus a one-strike
+# breaker, so a no-network card host pays one ~3 s connect timeout and falls
+# back to the last cached registry (or empty) rather than stalling; opt out
+# with `--no-default-features --features chat,model/<stem>`.
 default = ["chat", "model/hf-completions"]
 chat = ["scratchy-cli/chat"]
 serve = ["scratchy-cli/serve"]

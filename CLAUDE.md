@@ -139,10 +139,14 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
   (`scr model pull`, an uncached model id at startup) and `chat --url`/`complete`.
   A default build compiles no HTTP/TLS stack into the binary and runs local
   paths and models already in the HF cache. Tab completion's build-time HF
-  query (`model/hf-completions`) is on by default for `scr` builds: it is a
-  build-dependency (never linked into the binary), cache-first out of the
-  target dir, and falls back to the last cached registry when offline — so
-  `fetch` is purely additive.
+  query (`model/hf-completions`) is on by default for `scr`/`spyre` builds: it
+  is a build-dependency (never linked into the binary), cache-first out of the
+  target dir, and bounded — short timeouts plus a one-strike breaker, so a
+  no-network build pays one connect timeout (~3 s) and falls back to the last
+  cached registry or empty. The CI steps that build those CLIs with default
+  features run the query (bounded, ~1 s networked); every step that names
+  scratchy-models features directly stays network-free. So `fetch` is purely
+  additive.
 - List cached models with `scr model ls`; run a model in-process with
   `scr chat -m <model> -q "..."` (no image arg — images need the
   HTTP server, i.e. the `serve` feature + `scr serve ... --kv-cache-dtype ...`).
