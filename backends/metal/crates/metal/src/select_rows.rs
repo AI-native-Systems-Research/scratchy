@@ -189,9 +189,11 @@ impl Selections {
         self.words.clear();
     }
 
-    /// A selection from a table of `words` words, which `fill` writes in place.
-    pub fn table(&mut self, words: usize, fill: impl FnOnce(&mut [u32]), pick: Pick) {
+    /// A selection from a table of its pick's variants' words ([`Pick::extent`]), which `fill`
+    /// writes in place: a table holds every variant its pick can read, by construction.
+    pub fn table(&mut self, fill: impl FnOnce(&mut [u32]), pick: Pick) {
         let start = self.words.len();
+        let words = pick.extent().get();
         self.words.resize(start + words, 0);
         fill(&mut self.words[start..]);
         self.list.push(Selection {
@@ -289,27 +291,28 @@ impl SelectOp {
         }
     }
 
-    /// Copy `words` words `src_at` bytes into the step's region to `dst`: one variant, so the
-    /// selector it reads (`dst`, any word the step's residency holds) picks nothing.
-    pub fn copy(src_at: usize, words: usize, dst: u64) -> Self {
+    /// Copy `dst`'s words from `src_at` bytes into the step's region onto it: one variant, so the
+    /// selector it reads (`dst`'s first word, which the step's residency holds) picks nothing.
+    pub(crate) fn copy(src_at: usize, dst: &DeviceSpan) -> Self {
         let n = |n: usize| u32::try_from(n).expect("a staged write fits u32 words");
+        let at = dst.address();
         Self {
             src_at: n(src_at),
             stride: 0,
-            len: n(words),
+            len: n(dst.words.get()),
             variants: 1,
             src: 0,
-            dst,
-            sel: dst,
+            dst: at,
+            sel: at,
         }
     }
 
-    /// Fill `words` words at `dst` with the word `src_at` bytes into the step's region: no
-    /// variants, the kernel's broadcast.
-    pub fn fill(src_at: usize, words: usize, dst: u64) -> Self {
+    /// Fill `dst`'s words with the word `src_at` bytes into the step's region: no variants, the
+    /// kernel's broadcast.
+    pub(crate) fn fill(src_at: usize, dst: &DeviceSpan) -> Self {
         Self {
             variants: 0,
-            ..Self::copy(src_at, words, dst)
+            ..Self::copy(src_at, dst)
         }
     }
 

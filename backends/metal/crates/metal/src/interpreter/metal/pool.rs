@@ -45,7 +45,7 @@ use super::worker::{
 use crate::MetalAllocator;
 use crate::forward_ctx::{ForwardCtx, OntoCtx};
 use crate::model::{DraftSelection, OntoOutputs};
-use crate::select_rows::SelectOp;
+use crate::select_rows::{DeviceSpan, SelectOp, Words};
 use crate::tape::constants::TapeVariant;
 use crate::tape::ids::{DecodeRows, MaxBlocksPerSeq};
 use crate::tape::lowered::PerScratch;
@@ -521,8 +521,8 @@ impl Put for Staged<'_> {
         let out = self.region.bytes(from, 4 * words);
         out[len..].fill(byte);
         fill(&mut out[..len]);
-        self.ops
-            .push(SelectOp::copy(from, words, to.gpuAddress() + at as u64));
+        let dst = DeviceSpan::new(to, at, Words::new(words));
+        self.ops.push(SelectOp::copy(from, &dst));
     }
 }
 
@@ -537,8 +537,8 @@ impl Sink for Staged<'_> {
         }
         let at = self.region.staging.pad();
         self.region.bytes(at, 4).fill(byte);
-        let dst = to.gpuAddress() + start as u64;
-        self.ops.push(SelectOp::fill(at, (end - start) / 4, dst));
+        let dst = DeviceSpan::new(to, start, Words::new((end - start) / 4));
+        self.ops.push(SelectOp::fill(at, &dst));
     }
 }
 
@@ -3992,7 +3992,6 @@ mod tests {
         let positions: Vec<u32> = (0..4).collect();
         let mut deferral = crate::interpreter::metal::Deferral::default();
         deferral.selections.table(
-            6,
             |words| words.copy_from_slice(&[60, 61, 70, 71, 80, 81]),
             crate::select_rows::Pick {
                 stride: 2,
@@ -4424,6 +4423,8 @@ mod tests {
         const SEQS: u64 = 4;
         const DRAFTS: usize = 3;
         const WINDOW: usize = 8;
+        // The whole inputs each play copies from the device: the length of the array it builds.
+        const WHOLE: usize = 3;
         let Some(device) = crate::detect_device().filter(|_| crate::metal4_available()) else {
             eprintln!("skipping: no Metal device");
             return;
@@ -4484,11 +4485,19 @@ mod tests {
             .collect();
         block.push(SEQS * (DRAFTS as u64 + 1));
         let schedules: [(OntoPlays, Vec<u64>, bool); 2] = [
-            (OntoPlays::Chained { drafts: DRAFTS }, chained, false),
+            (
+                OntoPlays::Chained {
+                    drafts: DRAFTS,
+                    whole_inputs: WHOLE,
+                },
+                chained,
+                false,
+            ),
             (
                 OntoPlays::Block {
                     drafts: DRAFTS,
                     window: WINDOW,
+                    whole_inputs: WHOLE,
                 },
                 block,
                 true,
@@ -4533,7 +4542,7 @@ mod tests {
                                         HIDDEN_ROW,
                                     )
                                 }))
-                                .chain([
+                                .chain::<[DeviceInput; WHOLE]>([
                                     DeviceInput::head(&src, 0, 4 * n, DeviceInputInto::Positions),
                                     DeviceInput::head(&src, 0, 4 * n, DeviceInputInto::SlotMapping),
                                     DeviceInput::head(&src, 0, 4 * seqs, DeviceInputInto::SeqUsedK),

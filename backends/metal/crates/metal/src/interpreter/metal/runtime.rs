@@ -829,7 +829,12 @@ impl InputSetLayout {
         drafter: bool,
         plays: OntoPlays,
     ) -> StagingBound {
-        let PlayTotals { plays, rows, seqs } = plays.totals(tables);
+        let PlayTotals {
+            plays,
+            rows,
+            seqs,
+            whole,
+        } = plays.totals(tables);
         if plays == 0 {
             return StagingBound::default();
         }
@@ -850,11 +855,11 @@ impl InputSetLayout {
         let lane = crate::dflash2::LANE_PARAM_WORDS as u64 * 4;
         let seq = 4 * 2 + groups * tables.stride * 4 + draft * (4 + lane);
         // Then each play's device inputs, in a dispatch of their own ([`DeviceWrites`]): a token a
-        // row, a run of hidden rows a sequence, and at most [`PLAYED_WHOLE_INPUTS`] whole inputs;
+        // row, a run of hidden rows a sequence, and at most its drafter's whole inputs;
         // the words they copy, at most what the inputs they land in hold of the plays' rows and
         // sequences — a row's id, position, slots, hidden row and rope row, a sequence's used
         // length, Gated-DeltaNet step and retained count — each landing once a play.
-        let copies = rows + seqs + plays * PLAYED_WHOLE_INPUTS;
+        let copies = rows + seqs + plays * whole;
         let row_words = 2 + groups + (self.target_hidden + self.mrope_cos_sin) / 4;
         let device = StagingBound::device(n(copies), n(rows * row_words + 3 * seqs))
             .then(StagingBound::flushes(n(plays)));
@@ -863,11 +868,6 @@ impl InputSetLayout {
             .then(device)
     }
 }
-
-/// The most whole inputs one forward played onto another's command buffer copies from the device
-/// besides its tokens and hidden row runs: an MTP head's chained pass's ids, positions (or rope
-/// rows), slots, used lengths and hidden rows.
-const PLAYED_WHOLE_INPUTS: u64 = 5;
 
 /// How the forwards one [`super::Onto`] plays onto another's command buffer — a step's — come,
 /// a fact of how its pool's owner drafts, fixed at load: what bounds how many there are and the
@@ -881,14 +881,22 @@ pub enum OntoPlays {
     None,
     /// A multi-token-prediction head's passes over a step: pass 1 over the step's rows no draft
     /// reads, then over those a draft can read — each at most the step's — then one pass a
-    /// further draft, a row a drafting sequence; `drafts` its most.
-    Chained { drafts: usize },
+    /// further draft, a row a drafting sequence; `drafts` its most. `whole_inputs`: the whole
+    /// inputs a pass copies from the device besides its tokens and hidden row runs — the length
+    /// of the array its drafter builds them in.
+    Chained { drafts: usize, whole_inputs: usize },
     /// A block drafter's passes over a step: the rebuild of each restored sequence's rings from
     /// its last `window` positions, cut into forwards of the widest bucket's rows; a commit of the
     /// step's rows a snapshot the step saves of a sequence cuts them at — at most
     /// [`GDN_SAVES`](scratchy_state_decoder_gdn::pool::GDN_SAVES) a sequence, as the GDN step
     /// that saves them holds — and the cycle's; and its block draft, `drafts + 1` rows a lane.
-    Block { drafts: usize, window: usize },
+    /// `whole_inputs`: the most whole inputs one of them copies from the device besides its
+    /// hidden row runs — the longest array its drafter builds them in.
+    Block {
+        drafts: usize,
+        window: usize,
+        whole_inputs: usize,
+    },
 }
 
 /// What the forwards of one [`super::Onto`] bring in all, at most ([`OntoPlays::totals`]).
@@ -896,6 +904,8 @@ struct PlayTotals {
     plays: u64,
     rows: u64,
     seqs: u64,
+    /// The whole inputs one of them copies from the device, at most.
+    whole: u64,
 }
 
 impl OntoPlays {
@@ -907,16 +917,25 @@ impl OntoPlays {
                 plays: 0,
                 rows: 0,
                 seqs: 0,
+                whole: 0,
             },
-            Self::Chained { drafts } => {
+            Self::Chained {
+                drafts,
+                whole_inputs,
+            } => {
                 let (passes, chained) = (drafts as u64 + 1, (drafts as u64).saturating_sub(1));
                 PlayTotals {
                     plays: passes,
                     rows: 2 * widest + chained * seqs,
                     seqs: passes * seqs,
+                    whole: whole_inputs as u64,
                 }
             }
-            Self::Block { drafts, window } => {
+            Self::Block {
+                drafts,
+                window,
+                whole_inputs,
+            } => {
                 let rebuilt = seqs * window as u64;
                 let chunks = rebuilt.div_ceil(widest);
                 let commits = 1 + scratchy_state_decoder_gdn::pool::GDN_SAVES as u64;
@@ -927,6 +946,7 @@ impl OntoPlays {
                     rows: rebuilt + widest + block,
                     // A sequence cut where a rebuild's forward fills is in both.
                     seqs: seqs + chunks + commits * seqs + seqs,
+                    whole: whole_inputs as u64,
                 }
             }
         }

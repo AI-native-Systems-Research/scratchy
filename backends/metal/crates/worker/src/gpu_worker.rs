@@ -1629,9 +1629,11 @@ impl MetalWorker {
             (_, Some(d)) => OntoPlays::Block {
                 drafts: d.drafter.budget.drafts,
                 window: d.drafter.window,
+                whole_inputs: Dflash2::BLOCK_INPUTS.max(Dflash2::COMMIT_INPUTS),
             },
             (Some(mtp), None) => OntoPlays::Chained {
                 drafts: mtp.budget.drafts,
+                whole_inputs: ChainLayout::CHAIN_INPUTS.max(ChainLayout::ONE_INPUTS),
             },
             (None, None) => OntoPlays::None,
         }
@@ -2691,12 +2693,10 @@ impl MetalWorker {
             pick(0, k, input(Into::InputIds), (first + 1) * 4),
         );
         out.table(
-            kept_counts * rows,
             kept_variants(k, rows, &slots),
             pick(rows, rows, input(Into::SlotMapping), first * 4),
         );
         out.table(
-            kept_counts,
             kept_variants(k, 1, &useds),
             pick(1, 1, input(Into::SeqUsedK), 0),
         );
@@ -2709,7 +2709,6 @@ impl MetalWorker {
                 }
             };
             out.table(
-                kept_counts * rows,
                 kept_variants(k, rows, &slots),
                 pick(rows, rows, input(Into::SlidingSlotMapping(n)), first * 4),
             );
@@ -2717,12 +2716,10 @@ impl MetalWorker {
         let (stride, len) = behind.rope(behind.target_rope);
         match behind.target_rope {
             0 => out.table(
-                kept_counts * rows,
                 kept_variants(k, rows, &shifted(0)),
                 pick(stride, len, input(Into::Positions), first * 4),
             ),
             row => out.table(
-                behind.window() * row,
                 rope_window(model, window_from(0), row),
                 pick(stride, len, input(Into::RopeRows), first * stride * 4),
             ),
@@ -2732,7 +2729,6 @@ impl MetalWorker {
             let code = records.codes()[0] & !0xff;
             let starts = |d: u32, w: &mut [u32]| w[0] = code | (2 + k as u32 - d);
             out.table(
-                kept_counts,
                 kept_variants(k, 1, &starts),
                 pick(1, 1, input(Into::GdnSteps), 0),
             );
@@ -2753,24 +2749,20 @@ impl MetalWorker {
             false => slots(d, w),
         };
         out.table(
-            kept_counts * rows,
             kept_variants(k, rows, &head_slots),
             pick(rows, rows, to(), at(ChainLayout::ONE_SLOTS)),
         );
         out.table(
-            kept_counts,
             kept_variants(k, 1, &useds),
             pick(1, 1, to(), at(ChainLayout::ONE_USED)),
         );
         let (stride, len) = behind.rope(behind.head_rope);
         match behind.head_rope {
             0 => out.table(
-                kept_counts * rows,
                 kept_variants(k, rows, &shifted(lift)),
                 pick(stride, len, to(), at(ChainLayout::ONE_POSITIONS)),
             ),
             row => out.table(
-                behind.window() * row,
                 rope_window(head, window_from(lift), row),
                 pick(stride, len, to(), at(ChainLayout::ONE_ROPE)),
             ),
@@ -2791,7 +2783,6 @@ impl MetalWorker {
         };
         let len = behind.next_words();
         out.table(
-            kept_counts * len,
             kept_variants(k, len, &next),
             pick(len, len, to(), at(ChainLayout::NEXT)),
         );
@@ -2804,7 +2795,6 @@ impl MetalWorker {
             };
             let len = behind.next_rope_words();
             out.table(
-                kept_counts * len,
                 kept_variants(k, len, &rope),
                 pick(len, len, to(), at(ChainLayout::ROPE)),
             );
@@ -2858,7 +2848,7 @@ impl MetalWorker {
                 to: SelectInto::Buffer(buffer.clone()),
                 at,
             };
-            out.table(k + 1, uniforms, pick);
+            out.table(uniforms, pick);
         }
         Ok(())
     }
@@ -4718,6 +4708,16 @@ impl ChainLayout {
     const ONE_SLOTS: usize = 15;
     const ONE_USED: usize = 16;
     const ONE_ROPE: usize = 17;
+    /// The whole inputs a chain pass copies from the device: its ids, positions (or rope rows),
+    /// slots, used lengths and hidden rows — the length of the array it builds them in. With
+    /// [`Self::ONE_INPUTS`], what bounds its onto staging ([`OntoPlays::Chained`]).
+    ///
+    /// [`OntoPlays::Chained`]: scratchy_target_metal::interpreter::metal::OntoPlays::Chained
+    const CHAIN_INPUTS: usize = 5;
+    /// The whole inputs pass 1 copies from the device behind a speculative step in flight besides
+    /// its tokens and hidden row runs: its positions (or rope rows), slots and used KV lengths —
+    /// the length of the array it builds them in.
+    const ONE_INPUTS: usize = 3;
 
     fn of(
         drafting: Option<&::scratchy_serving_engine::spec_decode::Drafting>,
@@ -5200,7 +5200,7 @@ impl<'a> HeadPassesEncoder<'a> {
             0 => layout.input(buffer, ChainLayout::POSITIONS, n * 4, Into::Positions),
             rope => layout.input(buffer, ChainLayout::NEXT_ROPE, n * rope, Into::RopeRows),
         };
-        let inputs = [
+        let inputs: [DeviceInput; ChainLayout::CHAIN_INPUTS] = [
             layout.input(buffer, ChainLayout::IDS, n * 4, Into::InputIds),
             position,
             layout.input(buffer, ChainLayout::SLOTS, n * 4, Into::SlotMapping),
@@ -5314,18 +5314,20 @@ impl<'a> HeadPassesEncoder<'a> {
             DeviceInput::hidden_rows(hidden, step_row, row, rows, row_bytes)
         }));
         let behind = self.behind && reads == Reads::Outputs;
-        let picked = (self.buffer.as_ref()).filter(|_| behind).map(|b| {
-            let (l, rows, seqs) = (&self.layout, pass.positions.len(), pass.seqused_k.len());
-            let position = match l.rope_bytes {
-                0 => l.input(&b.0, ChainLayout::ONE_POSITIONS, rows * 4, Into::Positions),
-                rope => l.input(&b.0, ChainLayout::ONE_ROPE, rows * rope, Into::RopeRows),
-            };
-            [
-                position,
-                l.input(&b.0, ChainLayout::ONE_SLOTS, rows * 4, Into::SlotMapping),
-                l.input(&b.0, ChainLayout::ONE_USED, seqs * 4, Into::SeqUsedK),
-            ]
-        });
+        let picked = (self.buffer.as_ref()).filter(|_| behind).map(
+            |b| -> [DeviceInput; ChainLayout::ONE_INPUTS] {
+                let (l, rows, seqs) = (&self.layout, pass.positions.len(), pass.seqused_k.len());
+                let position = match l.rope_bytes {
+                    0 => l.input(&b.0, ChainLayout::ONE_POSITIONS, rows * 4, Into::Positions),
+                    rope => l.input(&b.0, ChainLayout::ONE_ROPE, rows * rope, Into::RopeRows),
+                };
+                [
+                    position,
+                    l.input(&b.0, ChainLayout::ONE_SLOTS, rows * 4, Into::SlotMapping),
+                    l.input(&b.0, ChainLayout::ONE_USED, seqs * 4, Into::SeqUsedK),
+                ]
+            },
+        );
         device_inputs.extend(picked.into_iter().flatten());
         let mut req = pass.request();
         let (tables, slots) = self.sliding.rows(&pass.steps, req.num_tokens);
@@ -5570,6 +5572,16 @@ struct WindowSave {
 }
 
 impl Dflash2 {
+    /// The whole inputs a cycle's commit copies from the device besides its hidden row runs: its
+    /// retained counts — the length of the array it builds them in.
+    const COMMIT_INPUTS: usize = 1;
+    /// The whole inputs its block draft copies from the device: its tokens and positions — the
+    /// length of the array it builds them in. With [`Self::COMMIT_INPUTS`], what bounds its onto
+    /// staging ([`OntoPlays::Block`]); a rebuild copies none.
+    ///
+    /// [`OntoPlays::Block`]: scratchy_target_metal::interpreter::metal::OntoPlays::Block
+    const BLOCK_INPUTS: usize = 2;
+
     /// The seed request `req_id`'s kernels draw its uniforms from (`dflash2::draft_uniform`): the
     /// request's own (Splash's `SamplingConfig::seed`), or one of its id when it sets none.
     fn seed(
@@ -5741,12 +5753,13 @@ impl<'a> BlockPassesEncoder<'a> {
                     let lanes = self.lanes.ok_or("a cycle's commit without its block")?;
                     let retained_bytes = lanes.get() * size_of::<u32>();
                     let at = layout.retained as usize;
-                    inputs.push(DeviceInput::head(
+                    let retained: [DeviceInput; Dflash2::COMMIT_INPUTS] = [DeviceInput::head(
                         &buffer,
                         at,
                         retained_bytes,
                         Into::DraftRetained,
-                    ));
+                    )];
+                    inputs.extend(retained);
                 }
                 let req = commit.request();
                 let draft = DraftInputs {
@@ -5800,7 +5813,7 @@ impl<'a> BlockPassesEncoder<'a> {
         if let (Some(block), Some(lanes)) = (block.filter(|b| b.drafts), self.lanes) {
             let bytes = lanes.verify_rows() as usize * size_of::<u32>();
             let at = |section: u64| section as usize;
-            let inputs = [
+            let inputs: [DeviceInput; Dflash2::BLOCK_INPUTS] = [
                 DeviceInput::head(&buffer, at(layout.block_ids), bytes, Into::InputIds),
                 DeviceInput::head(&buffer, at(layout.block_positions), bytes, Into::Positions),
             ];

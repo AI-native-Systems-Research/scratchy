@@ -53,15 +53,15 @@ fn select_rows_copies_the_variant_each_selector_names() {
     };
     let mut selections = Selections::default();
     // Three variants of four words.
-    selections.table(12, table(100..112), pick(4, 4, 0, 3, 0, 0));
+    selections.table(table(100..112), pick(4, 4, 0, 3, 0, 0));
     // A window over five two-word rows, three rows a copy, 8 bytes into its destination.
-    selections.table(10, table(200..210), pick(2, 6, 4, 3, 1, 8));
+    selections.table(table(200..210), pick(2, 6, 4, 3, 1, 8));
     // The token at the row sequence 0 kept up to, from row 1 on.
     selections.device(&tokens, 4, pick(1, 1, 0, 3, 2, 0));
     // The drafts whole: stride 0.
     selections.device(&drafts, 0, pick(0, 2, 4, 1, 3, 4));
     // Sequence 0's selector (2) past two variants of two words: the last, variant 1.
-    selections.table(4, table(500..504), pick(2, 2, 0, 2, 4, 0));
+    selections.table(table(500..504), pick(2, 2, 0, 2, 4, 0));
     // The staged region: the ops, then the tables, one run.
     let ops_bytes = selections.iter().count() * size_of::<SelectOp>();
     let mut region = vec![0u8; ops_bytes];
@@ -149,7 +149,7 @@ fn one_table_rebound_between_dispatches_feeds_each_its_own() {
                 to: SelectInto::Buffer(dst.clone()),
                 at: 0,
             };
-            selections.table(2, |out| out.copy_from_slice(&words(i)), pick);
+            selections.table(|out| out.copy_from_slice(&words(i)), pick);
             let selection = selections.iter().next().expect("one selection");
             let op = SelectOp::new(size_of::<SelectOp>(), selection, &selection.lands(dst));
             let mut region = op.bytes().to_vec();
